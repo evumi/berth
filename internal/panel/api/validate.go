@@ -53,7 +53,6 @@ func trimSlug(s string, n int) string {
 var (
 	branchRe     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
 	volumeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
-	varKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 	shaRe        = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 	labelRe      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
@@ -111,10 +110,12 @@ func validHostname(h string) bool {
 	return err != nil
 }
 
+const varKeyErrMessage = core.VarKeyErrMessage + " and must not start with BERTH_"
+
 // Lowercase keys are allowed: imported apps (e.g. Ghost's database__client) use them. The
 // BERTH_ prefix is reserved in any case.
 func validVarKey(k string) bool {
-	return varKeyRe.MatchString(k) && !strings.HasPrefix(strings.ToUpper(k), "BERTH_")
+	return core.ValidVarKey(k) && !strings.HasPrefix(strings.ToUpper(k), "BERTH_")
 }
 
 // localImagePrefix is where Berth tags the images it builds without a registry (deploy's

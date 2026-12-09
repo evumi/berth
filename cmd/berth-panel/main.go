@@ -1375,7 +1375,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}
 	}()
 	go func() { errc <- srv.Serve(ctx, grpcLis) }()
-	go func() { errc <- orch.Run(ctx) }()
+	orchDone := make(chan struct{})
+	go func() {
+		defer close(orchDone)
+		if err := orch.Run(ctx); err != nil {
+			errc <- err
+		}
+	}()
 	if remoteBuilds != nil {
 		go remoteBuilds.Run(ctx)
 	}
@@ -1409,7 +1415,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
 	go cleanupMgr.Run(ctx)
-	// Ahead of the nightly cleanup, a worker whose disk is nearly full gets an image-only one.
+	// Ahead of the nightly cleanup, a worker or builder whose disk is nearly full gets an image-only one.
 	diskGuard := diskguard.New(diskguard.Config{
 		Nodes: func(ctx context.Context) ([]diskguard.Node, error) {
 			all, err := db.System().ListNodes(ctx)
@@ -1418,7 +1424,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			}
 			var out []diskguard.Node
 			for _, n := range all {
-				if n.Worker && reg.Connected(n.ID) {
+				if (n.Worker || n.Builder) && reg.Connected(n.ID) {
 					out = append(out, diskguard.Node{ID: n.ID, Name: n.Name})
 				}
 			}
@@ -1428,7 +1434,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Clean: cleanupMgr.CleanImages,
 		Log:   log.With("component", "diskguard"),
 	})
-	go diskGuard.Run(ctx)
+	diskGuardDone := make(chan struct{})
+	go func() {
+		defer close(diskGuardDone)
+		diskGuard.Run(ctx)
+	}()
 	edgeLogCtx, stopEdgeLogs := context.WithCancel(ctx)
 	edgeLogDone := make(chan struct{})
 	go func() { defer close(edgeLogDone); edgeLogMgr.Run(edgeLogCtx) }()
@@ -1490,6 +1500,20 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	drainWebhooks(webhook, 30*time.Second, log)
 	drainWebhooks(gitHook, 30*time.Second, log)
 	stopRuntime()
+	// Wait (bounded) for in-flight deployment shutdown handling (including restart-retries) and
+	// disk guard cleanups to finish before defers close the store.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer drainCancel()
+	select {
+	case <-orchDone:
+	case <-drainCtx.Done():
+		log.Warn("shutdown: deploy orchestrator did not finish in time")
+	}
+	select {
+	case <-diskGuardDone:
+	case <-drainCtx.Done():
+		log.Warn("shutdown: disk guard did not finish in time")
+	}
 	return nil
 }
 

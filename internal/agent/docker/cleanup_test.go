@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/core"
@@ -108,8 +110,9 @@ func TestPruneImagesHonorsProtection(t *testing.T) {
 			if req.URL.Query().Get("noprune") != "1" {
 				t.Error("image removal may prune protected parent images")
 			}
-			removed = append(removed, req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:])
-			body = []any{}
+			id := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+			removed = append(removed, id)
+			body = []image.DeleteResponse{{Deleted: id}}
 		default:
 			return nil, fmt.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
 		}
@@ -149,5 +152,43 @@ func TestPrunableKeepsPinnedCopies(t *testing.T) {
 		if got := prunable(tc.im, map[string]bool{}, cutoff, keep); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRemoveOrphanVolumeAnonymousGuards(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	anonOld := strings.Repeat("aa", 32)
+	anonYoung := strings.Repeat("bb", 32)
+	anonBuildkit := strings.Repeat("cc", 32)
+	anonMissing := strings.Repeat("dd", 32)
+
+	f := &storageDocker{
+		volumes: []volume.Volume{
+			{Name: anonOld, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+			{Name: anonYoung, CreatedAt: now.Add(-10 * time.Minute).Format(time.RFC3339Nano)},
+			{Name: anonBuildkit, CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano), Labels: map[string]string{labelBuildkit: "1"}},
+		},
+	}
+	r := f.runtime(t)
+	r.nowFn = func() time.Time { return now }
+	ctx := context.Background()
+
+	if err := r.RemoveOrphanVolume(ctx, anonYoung); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("young anonymous volume err = %v, want ErrInvalid", err)
+	}
+	if err := r.RemoveOrphanVolume(ctx, anonBuildkit); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("buildkit anonymous volume err = %v, want ErrInvalid", err)
+	}
+	if err := r.RemoveOrphanVolume(ctx, anonMissing); err != nil {
+		t.Fatalf("missing anonymous volume err = %v, want nil", err)
+	}
+	if len(f.removed) != 0 {
+		t.Fatalf("unexpected removals: %v", f.removed)
+	}
+	if err := r.RemoveOrphanVolume(ctx, anonOld); err != nil {
+		t.Fatalf("old unmounted anonymous volume err = %v", err)
+	}
+	if !slices.Equal(f.removed, []string{"volume:" + anonOld}) {
+		t.Fatalf("removed = %v, want [%s]", f.removed, "volume:"+anonOld)
 	}
 }

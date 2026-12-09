@@ -31,6 +31,7 @@ type exitLog struct {
 	at         []time.Time
 	suppressed bool
 	lastOOM    time.Time
+	lastDie137 time.Time
 	started    time.Time // the container's last start event; zero until one is seen
 }
 
@@ -95,9 +96,17 @@ func (o *Orchestrator) decideExit(instID, action string, code int32) exitDecisio
 		o.exitLogs[instID] = l
 	}
 	if action == "oom" {
+		if !l.lastDie137.IsZero() && now.Sub(l.lastDie137) < oomDedup {
+			l.lastDie137 = time.Time{}
+			return exitSkip // the die(137) event of the same kill already told it
+		}
 		l.lastOOM = now
-	} else if code == 137 && !l.lastOOM.IsZero() && now.Sub(l.lastOOM) < oomDedup {
-		return exitSkip // the oom event already told it
+	} else if code == 137 {
+		if !l.lastOOM.IsZero() && now.Sub(l.lastOOM) < oomDedup {
+			l.lastOOM = time.Time{}
+			return exitSkip // the oom event already told it
+		}
+		l.lastDie137 = now
 	}
 	kept := l.at[:0]
 	for _, at := range l.at {

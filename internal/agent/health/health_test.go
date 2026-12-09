@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -337,5 +338,67 @@ func TestHTTPHostHeaderFallsBackToBackendAddress(t *testing.T) {
 	defer mu.Unlock()
 	if len(hosts) < 2 || hosts[0] != "new.example.com" || hosts[1] != addrOf(srv) {
 		t.Fatalf("hosts tried = %v, want the name first, then the backend address", hosts)
+	}
+}
+
+func TestHTTPHostHeaderNeverFallsBackOn5xx(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Host == "app.example.com" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// Default/IP vhost answers 200; must NOT mask a 503 on the public host.
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := &Checker{State: running(), Unit: 10 * time.Millisecond}
+	res := c.Check(context.Background(), &agentpb.CheckHealth{
+		BackendAddr: addrOf(srv), Path: "/", Host: "app.example.com",
+		HealthyThreshold: 1, StartTimeoutSeconds: 8, TimeoutSeconds: 5, IntervalSeconds: 5,
+	})
+	if res.GetHealthy() || !strings.Contains(res.GetDetail(), "http status 503") {
+		t.Fatalf("expected unhealthy 503 without fallback, got %+v", res)
+	}
+}
+
+func TestHTTPHostFallbackFailurePreservesFirstStatusAndSharesTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "app.example.com" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	client := &http.Client{Timeout: time.Second}
+	start := time.Now()
+	err := probeHTTP(context.Background(), client, srv.URL+"/", "app.example.com", 80*time.Millisecond)
+	if err == nil || err.Error() != "http status 400" {
+		t.Fatalf("probeHTTP err = %v, want http status 400", err)
+	}
+	if el := time.Since(start); el > 350*time.Millisecond {
+		t.Fatalf("fallback did not share per-probe timeout: took %v", el)
+	}
+}
+
+type failingRestarter struct{ fakeState }
+
+func (f *failingRestarter) RestartCleanExit(context.Context, string) (bool, error) {
+	return false, errors.New("engine denied restart")
+}
+
+func TestRestartCleanExitErrorIncludedInDetail(t *testing.T) {
+	st := &failingRestarter{}
+	c := &Checker{State: st, Unit: 10 * time.Millisecond}
+	res := c.Check(context.Background(), &agentpb.CheckHealth{
+		BackendAddr: "127.0.0.1:1", ContainerId: "c1", RestartExited: true, StartTimeoutSeconds: 100,
+	})
+	if res.GetHealthy() || !strings.Contains(res.GetDetail(), "restart failed: engine denied restart") {
+		t.Fatalf("restart error discarded from detail: %+v", res)
 	}
 }

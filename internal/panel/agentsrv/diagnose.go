@@ -17,6 +17,16 @@ const diagnoseTimeout = 30 * time.Second
 // An agent that does not know the command answers "unknown command": that is
 // core.ErrDiagnosticsUnsupported, not a hang.
 func (r *Registry) DiagnoseInstance(ctx context.Context, nodeID, instanceID, containerID string) (*core.InstanceDiagnostics, error) {
+	// Fail fast for pre-rc.1 connected agents that advertise neither InstanceDiagnostics nor
+	// ServiceConfig; rc.1-rc.8 agents advertise ServiceConfig before Hello.instance_diagnostics
+	// existed, so they still probe through Send and fall back on the error string below.
+	r.mu.Lock()
+	c := r.conns[nodeID]
+	unsupported := c != nil && !c.caps.InstanceDiagnostics && !c.caps.ServiceConfig
+	r.mu.Unlock()
+	if unsupported {
+		return nil, core.ErrDiagnosticsUnsupported
+	}
 	ctx, cancel := context.WithTimeout(ctx, diagnoseTimeout)
 	defer cancel()
 	res, err := r.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DiagnoseInstance{
@@ -28,7 +38,7 @@ func (r *Registry) DiagnoseInstance(ctx context.Context, nodeID, instanceID, con
 	if !res.GetOk() {
 		msg := res.GetError()
 		switch {
-		case strings.Contains(msg, "unknown command") || strings.Contains(msg, "unsupported command"):
+		case strings.Contains(msg, "unknown command") || strings.Contains(msg, "unsupported command") || strings.Contains(msg, "not available on this node"):
 			return nil, core.ErrDiagnosticsUnsupported
 		case strings.Contains(msg, "not on this node"):
 			return nil, core.ErrDiagnosticsGone
@@ -48,14 +58,19 @@ func diagnosticsFromProto(instanceID string, p *agentpb.DiagnoseInstanceResult) 
 	}
 	out := &core.InstanceDiagnostics{
 		CollectedAt: time.Unix(p.GetCollectedAtUnix(), 0).UTC(), State: p.GetState(),
-		StartedAt: unix(p.GetStartedAtUnix()), FinishedAt: unix(p.GetFinishedAtUnix()),
+		StartedAt: unix(p.GetStartedAtUnix()),
 		RestartCount: int(p.GetRestartCount()), OOMKilled: p.GetOomKilled(), EngineError: p.GetEngineError(),
 		Image: p.GetImage(), ImageID: p.GetImageId(), RepoDigests: p.GetRepoDigests(),
-		Entrypoint: p.GetEntrypoint(), Command: p.GetCommand(), Runtime: p.GetRuntime(),
+		Entrypoint: p.GetEntrypoint(), Command: p.GetCommand(), CommandOmitted: p.GetCommandOmitted(),
+		Runtime: p.GetRuntime(),
 		Mounts: []core.DiagnosticMount{}, Ports: []core.DiagnosticPort{},
 		MemoryLimitBytes: p.GetMemoryLimitBytes(), ProcessTitles: p.GetProcessTitles(), Notes: p.GetNotes(),
 	}
-	if out.FinishedAt != nil {
+	state := strings.ToLower(p.GetState())
+	startedAt := p.GetStartedAtUnix()
+	finishedAt := p.GetFinishedAtUnix()
+	if state != "running" && finishedAt > 0 && (state == "exited" || state == "dead" || finishedAt > startedAt) {
+		out.FinishedAt = unix(finishedAt)
 		code := int(p.GetExitCode())
 		out.ExitCode = &code
 		action := ""

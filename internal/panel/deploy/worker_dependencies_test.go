@@ -60,7 +60,7 @@ func TestWorkerDatabaseReadiness(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			err := waitWorkerDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, time.Millisecond)
+			err := waitWorkerDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, time.Millisecond, nil)
 			switch scenario {
 			case "unlinked external", "healthy live":
 				if err != nil {
@@ -103,7 +103,9 @@ func TestWorkerDatabaseWaitsForQueuedDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	go func() { result <- waitWorkerDatabases(ctx, os, svc, previewEnv, time.Second, time.Millisecond) }()
+	go func() {
+		result <- waitWorkerDatabases(ctx, os, svc, previewEnv, time.Second, time.Millisecond, nil)
+	}()
 	select {
 	case err := <-result:
 		t.Fatalf("returned before dependency ready: %v", err)
@@ -172,7 +174,7 @@ func TestLinkedDatabaseWait(t *testing.T) {
 			var events []string
 			parks := &parkCount{}
 			start := time.Now()
-			err := waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, 30*time.Millisecond, time.Millisecond, parks.park, func(m string) { events = append(events, m) })
+			err := waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, 30*time.Millisecond, time.Millisecond, nil, parks.park, func(m string) { events = append(events, m) })
 			if tc.failed {
 				if err == nil || !strings.Contains(err.Error(), "database pg failed to deploy") || time.Since(start) > 25*time.Millisecond {
 					t.Fatalf("wanted an immediate failure naming the database, got %v", err)
@@ -214,7 +216,7 @@ func TestLinkedDatabaseWaitsThenProceeds(t *testing.T) {
 	parks := &parkCount{}
 	result := make(chan error, 1)
 	go func() {
-		result <- waitLinkedDatabases(ctx, os, app, previewEnv, time.Second, time.Second, time.Millisecond, parks.park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
+		result <- waitLinkedDatabases(ctx, os, app, previewEnv, time.Second, time.Second, time.Millisecond, nil, parks.park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
 	}()
 	select {
 	case err := <-result:
@@ -248,19 +250,37 @@ func TestLinkedDatabaseWaitSkipsWorkersAndDatabases(t *testing.T) {
 	}
 	for _, src := range []core.Source{{Type: core.SourceWorker}, {Type: core.SourceDatabase, DatabaseKind: "postgres"}} {
 		svc := &core.Service{ID: "app", ProjectID: "project", Source: src}
-		if err := waitLinkedDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, 10*time.Millisecond, time.Millisecond, (&parkCount{}).park, func(string) { t.Fatal("event") }); err != nil {
+		if err := waitLinkedDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, 10*time.Millisecond, time.Millisecond, nil, (&parkCount{}).park, func(string) { t.Fatal("event") }); err != nil {
 			t.Fatalf("%s: %v", src.Type, err)
 		}
 	}
 }
 
-// parkCount counts park calls and releases.
-type parkCount struct{ parks, open int }
+// parkCount counts park calls, unparks, and releases.
+type parkCount struct{ parks, unparks, open int }
 
-func (p *parkCount) park() func() {
+func (p *parkCount) park() (func(context.Context) error, func()) {
 	p.parks++
 	p.open++
-	return func() { p.open-- }
+	active := true
+	unpark := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if active {
+			p.unparks++
+			p.open--
+			active = false
+		}
+		return nil
+	}
+	release := func() {
+		if active {
+			p.open--
+			active = false
+		}
+	}
+	return unpark, release
 }
 
 // A database whose deployment is in progress in another environment is not this app's
@@ -272,7 +292,7 @@ func TestLinkedDatabaseWaitIgnoresOtherEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	parks := &parkCount{}
-	if err := waitLinkedDatabases(ctx, os, app, previewEnv, 10*time.Millisecond, 10*time.Millisecond, time.Millisecond, parks.park, func(string) { t.Fatal("event") }); err != nil || parks.parks != 0 {
+	if err := waitLinkedDatabases(ctx, os, app, previewEnv, 10*time.Millisecond, 10*time.Millisecond, time.Millisecond, nil, parks.park, func(string) { t.Fatal("event") }); err != nil || parks.parks != 0 {
 		t.Fatalf("err %v parks %d", err, parks.parks)
 	}
 }
@@ -291,7 +311,7 @@ func TestLinkedDatabaseQueuedLongerThanActiveBound(t *testing.T) {
 	result := make(chan error, 1)
 	// 30ms of running time allowed, 5s overall: queued for 150ms is five times the old bound.
 	go func() {
-		result <- waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, 5*time.Second, time.Millisecond, (&parkCount{}).park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
+		result <- waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, 5*time.Second, time.Millisecond, nil, (&parkCount{}).park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
 	}()
 	select {
 	case err := <-result:
@@ -322,7 +342,7 @@ func TestLinkedDatabaseGivesUpNamingTheState(t *testing.T) {
 				t.Fatal(err)
 			}
 			var events []string
-			err := waitLinkedDatabases(ctx, os, app, previewEnv, 20*time.Millisecond, 40*time.Millisecond, time.Millisecond, (&parkCount{}).park, func(m string) { events = append(events, m) })
+			err := waitLinkedDatabases(ctx, os, app, previewEnv, 20*time.Millisecond, 40*time.Millisecond, time.Millisecond, nil, (&parkCount{}).park, func(m string) { events = append(events, m) })
 			if err == nil || !strings.Contains(err.Error(), "database pg is not ready: its deployment is "+tc.state) {
 				t.Fatalf("error %v, want it to name database pg and say %q", err, tc.state)
 			}
@@ -343,7 +363,7 @@ func TestLinkedDatabaseFailedNamesDatabase(t *testing.T) {
 	}
 	var events []string
 	parks := &parkCount{}
-	err := waitLinkedDatabases(ctx, os, app, previewEnv, time.Minute, time.Hour, time.Millisecond, parks.park, func(m string) { events = append(events, m) })
+	err := waitLinkedDatabases(ctx, os, app, previewEnv, time.Minute, time.Hour, time.Millisecond, nil, parks.park, func(m string) { events = append(events, m) })
 	if err == nil || !strings.Contains(err.Error(), "database pg failed to deploy") || !strings.Contains(err.Error(), "dep") {
 		t.Fatalf("error %v", err)
 	}

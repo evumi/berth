@@ -3,7 +3,6 @@ package databases
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -134,14 +133,17 @@ func TestPgBouncerScriptHasReadEntry(t *testing.T) {
 }
 
 // The ProxySQL script carries a version line (so proxies of the old script are replaced), lists
-// every possible member in the read hostgroup and defines the read user there.
+// active members in the read hostgroup and defines the read user there.
 func TestProxySQLScriptHasReadUser(t *testing.T) {
 	dir := t.TempDir()
 	script := strings.ReplaceAll(proxysqlScript, "/etc/proxysql", dir+"/proxysql")
-	i := strings.Index(script, "\nberth_park_missing &")
+	i := strings.Index(script, "\nexec proxysql")
+	if i < 0 {
+		t.Fatal("proxysqlScript missing exec proxysql")
+	}
 	script = script[:i] + "\ncat " + dir + "/proxysql.cnf"
 	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"BERTH_SLUG=db", "BERTH_MAX_ORDINAL=2", "MYSQL_USER=app", "MYSQL_PASSWORD=pw", "MYSQL_ROOT_PASSWORD=root", "PATH=/usr/bin:/bin"}
+	cmd.Env = []string{"BERTH_SLUG=db", "BERTH_MAX_ORDINAL=2", MySQLMembersEnv + "=0,1", "MYSQL_USER=app", "MYSQL_PASSWORD=pw", "MYSQL_ROOT_PASSWORD=root", "PATH=/usr/bin:/bin"}
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +153,9 @@ func TestProxySQLScriptHasReadUser(t *testing.T) {
 		t.Fatalf("first line %q, want the version %q", first, ProxyConfigVersion("mysql"))
 	}
 	for _, want := range []string{
+		`{ address="db--m0", port=3306, hostgroup=20, max_connections=1000 }`,
 		`{ address="db--m0", port=3306, hostgroup=30, max_connections=1000 }`,
+		`{ address="db--m1", port=3306, hostgroup=20, max_connections=1000 }`,
 		`{ address="db--m1", port=3306, hostgroup=30, max_connections=1000 }`,
 		`{ username="app_ro", password="pw", default_hostgroup=30, transaction_persistent=1 }`,
 		`{ username="app", password="pw", default_hostgroup=10, transaction_persistent=1 }`,
@@ -165,59 +169,72 @@ func TestProxySQLScriptHasReadUser(t *testing.T) {
 	}
 }
 
-// A one-member database must not have its monitor probe the pre-provisioned aliases that do not
-// exist: they are parked OFFLINE_HARD until they first resolve, then put back ONLINE once.
-func TestProxySQLParksUnresolvableSlots(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	if err := os.Mkdir(bin, 0o755); err != nil {
-		t.Fatal(err)
+// Inactive pre-provisioned slots are rendered OFFLINE_HARD deterministically from
+// BERTH_MYSQL_MEMBERS (defaulting to member 0) without any background watcher process, and
+// invalid BERTH_SLUG or BERTH_MYSQL_MEMBERS values are rejected before config rendering.
+func TestProxySQLSlotStatesAndValidation(t *testing.T) {
+	if strings.Contains(proxysqlScript, "berth_park_missing") {
+		t.Fatal("proxysqlScript must not run a background berth_park_missing watcher")
 	}
-	write := func(name, body string) {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	render := func(extraEnv ...string) (string, error) {
+		dir := t.TempDir()
+		script := strings.ReplaceAll(proxysqlScript, "/etc/proxysql", dir+"/proxysql")
+		i := strings.Index(script, "\nexec proxysql")
+		script = script[:i] + "\ncat " + dir + "/proxysql.cnf"
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = append([]string{"BERTH_SLUG=db", "BERTH_MAX_ORDINAL=4", "MYSQL_USER=app", "MYSQL_PASSWORD=pw", "MYSQL_ROOT_PASSWORD=root", "PATH=/usr/bin:/bin"}, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
 	}
-	hosts, log, ticks := filepath.Join(dir, "hosts"), filepath.Join(dir, "log"), filepath.Join(dir, "ticks")
-	if err := os.WriteFile(hosts, []byte("db--m0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	write("getent", `grep -qx "$2" `+hosts)
-	gone := filepath.Join(dir, "gone")
-	write("mysql", `[ "$MYSQL_PWD" = root ] || exit 3
-shift 9
-echo "$2" >> `+log+`
-[ "$2" = "SELECT 1" ] && [ -f `+gone+` ] && exit 1
-exit 0`)
-	// The member db--m2 appears before the second pass. The second sleep fails: the watcher must
-	// go on. From the third sleep on the admin interface is gone, which ends the watcher, and the
-	// slots it parked go back ONLINE on the way out.
-	write("sleep", `echo x >> `+ticks+`
-n=$(($(wc -l < `+ticks+`)))
-[ "$n" = 1 ] && echo db--m2 >> `+hosts+`
-[ "$n" -ge 3 ] && : > `+gone+`
-[ "$n" != 2 ]`)
-	script := strings.ReplaceAll(proxysqlScript, "/etc/proxysql", dir+"/proxysql")
-	i := strings.Index(script, "\nberth_park_missing &")
-	script = script[:i] + "\nberth_park_missing"
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"BERTH_SLUG=db", "BERTH_MAX_ORDINAL=4", "MYSQL_USER=app", "MYSQL_PASSWORD=pw", "MYSQL_ROOT_PASSWORD=root", "PATH=" + bin + ":/usr/bin:/bin"}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
-	raw, err := os.ReadFile(log)
+	// Default (unset BERTH_MYSQL_MEMBERS): slot 0 active in HG 20 & 30; slots 1..3 OFFLINE_HARD in HG 20 only.
+	conf, err := render()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("default render: %v\n%s", err, conf)
 	}
-	var got []string
-	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		if strings.HasPrefix(l, "UPDATE") {
-			got = append(got, strings.Fields(strings.SplitN(l, "SET status=", 2)[1])[0]+" "+strings.Split(strings.SplitN(l, "hostname='", 2)[1], "'")[0])
+	for _, want := range []string{
+		`{ address="db--m0", port=3306, hostgroup=20, max_connections=1000 }`,
+		`{ address="db--m0", port=3306, hostgroup=30, max_connections=1000 }`,
+		`{ address="db--m1", port=3306, hostgroup=20, status="OFFLINE_HARD", max_connections=1000 }`,
+		`{ address="db--m2", port=3306, hostgroup=20, status="OFFLINE_HARD", max_connections=1000 }`,
+		`{ address="db--m3", port=3306, hostgroup=20, status="OFFLINE_HARD", max_connections=1000 }`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("default proxysql.cnf lacks %s\n%s", want, conf)
 		}
 	}
-	want := []string{"'OFFLINE_HARD' db--m1", "'OFFLINE_HARD' db--m2", "'OFFLINE_HARD' db--m3", "'ONLINE' db--m2",
-		"'ONLINE' db--m1", "'ONLINE' db--m2", "'ONLINE' db--m3"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("admin updates %q, want %q (db--m0 resolves and is never touched; db--m2 comes back once, a failed sleep does not end the watcher, and the exit puts every parked slot back)", got, want)
+	for _, forbid := range []string{
+		`{ address="db--m1", port=3306, hostgroup=30`,
+		`{ address="db--m2", port=3306, hostgroup=30`,
+		`{ address="db--m3", port=3306, hostgroup=30`,
+	} {
+		if strings.Contains(conf, forbid) {
+			t.Errorf("default proxysql.cnf must not include inactive slot in HG 30: %s\n%s", forbid, conf)
+		}
+	}
+	// Non-contiguous active members (e.g. after scale-down and re-add): 0 and 2 active, 1 and 3 parked.
+	conf, err = render(MySQLMembersEnv + "=0,2")
+	if err != nil {
+		t.Fatalf("0,2 render: %v\n%s", err, conf)
+	}
+	for _, want := range []string{
+		`{ address="db--m0", port=3306, hostgroup=20, max_connections=1000 }`,
+		`{ address="db--m0", port=3306, hostgroup=30, max_connections=1000 }`,
+		`{ address="db--m1", port=3306, hostgroup=20, status="OFFLINE_HARD", max_connections=1000 }`,
+		`{ address="db--m2", port=3306, hostgroup=20, max_connections=1000 }`,
+		`{ address="db--m2", port=3306, hostgroup=30, max_connections=1000 }`,
+		`{ address="db--m3", port=3306, hostgroup=20, status="OFFLINE_HARD", max_connections=1000 }`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("0,2 proxysql.cnf lacks %s\n%s", want, conf)
+		}
+	}
+	if _, err := render(`BERTH_SLUG=bad"slug`); err == nil {
+		t.Error("invalid BERTH_SLUG was accepted")
+	}
+	if _, err := render("BERTH_SLUG="); err == nil {
+		t.Error("empty BERTH_SLUG was accepted")
+	}
+	if _, err := render(MySQLMembersEnv + "=0;rm"); err == nil {
+		t.Error("invalid BERTH_MYSQL_MEMBERS was accepted")
 	}
 }

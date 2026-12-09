@@ -63,6 +63,14 @@ func New(values []string) *Redactor { return NewSplit(values, nil) }
 // NewSplit is New with tokenOnly values (see the package comment) whose plain form matches
 // whole tokens only. A value in both lists is strict.
 func NewSplit(values, tokenOnly []string) *Redactor {
+	return NewSplitMinLen(values, tokenOnly, MinLen)
+}
+
+// NewSplitMinLen is NewSplit with an explicit minimum pattern length (clamped to >= 1).
+func NewSplitMinLen(values, tokenOnly []string, minLen int) *Redactor {
+	if minLen < 1 {
+		minLen = 1
+	}
 	seen := map[string]bool{} // pattern -> whole token only
 	add := func(p string, token bool) {
 		if old, ok := seen[p]; !ok || old && !token {
@@ -71,7 +79,7 @@ func NewSplit(values, tokenOnly []string) *Redactor {
 	}
 	for _, v := range values {
 		for _, p := range variants(v) {
-			if len(p) >= MinLen {
+			if len(p) >= minLen {
 				add(p, false)
 			}
 		}
@@ -82,14 +90,14 @@ func NewSplit(values, tokenOnly []string) *Redactor {
 	for _, v := range tokenOnly {
 		if !core.LogTokenOnly(v) {
 			for _, p := range variants(v) {
-				if len(p) >= MinLen {
+				if len(p) >= minLen {
 					add(p, false)
 				}
 			}
 			continue
 		}
 		for i, p := range variants(v) {
-			if len(p) >= MinLen && (i == 0 || p != v) { // an escape that equals v is v
+			if len(p) >= minLen && (i == 0 || p != v) { // an escape that equals v is v
 				add(p, i == 0)
 			}
 		}

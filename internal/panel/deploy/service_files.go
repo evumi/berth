@@ -22,6 +22,20 @@ func (r *run) loadConfigFiles(ctx context.Context, svc *core.Service, env *core.
 // decryptConfigFiles is loadConfigFiles without the deployment log line (command jobs of a
 // running deployment must not write into its log).
 func (r *run) decryptConfigFiles(ctx context.Context, svc *core.Service, env *core.Environment) ([]*agentpb.ContainerFile, error) {
+	if res, ok := r.o.secrets.(ServiceFileResolver); ok {
+		files, err := res.ResolveServiceFiles(ctx, r.os, env.ID, svc.ID)
+		if err != nil {
+			return nil, fmt.Errorf("could not decrypt the service's config files: %w", err)
+		}
+		if len(files) == 0 {
+			return nil, nil
+		}
+		out := make([]*agentpb.ContainerFile, 0, len(files))
+		for _, f := range files {
+			out = append(out, &agentpb.ContainerFile{Path: f.File.Path, Content: f.Content, Mode: int32(f.File.Mode), Uid: int32(f.File.UID), Gid: int32(f.File.GID)})
+		}
+		return out, nil
+	}
 	stored, err := r.os.ServiceFiles(ctx, env.ID, svc.ID)
 	if err != nil {
 		return nil, fmt.Errorf("could not load the service's config files: %w", err)
@@ -29,17 +43,5 @@ func (r *run) decryptConfigFiles(ctx context.Context, svc *core.Service, env *co
 	if len(stored) == 0 {
 		return nil, nil
 	}
-	res, ok := r.o.secrets.(ServiceFileResolver)
-	if !ok {
-		return nil, fmt.Errorf("the service has %d config files but this panel cannot decrypt them", len(stored))
-	}
-	files, err := res.ResolveServiceFiles(ctx, r.os, env.ID, svc.ID)
-	if err != nil {
-		return nil, fmt.Errorf("could not decrypt the service's config files: %w", err)
-	}
-	out := make([]*agentpb.ContainerFile, 0, len(files))
-	for _, f := range files {
-		out = append(out, &agentpb.ContainerFile{Path: f.File.Path, Content: f.Content, Mode: int32(f.File.Mode), Uid: int32(f.File.UID), Gid: int32(f.File.GID)})
-	}
-	return out, nil
+	return nil, fmt.Errorf("the service has %d config files but this panel cannot decrypt them", len(stored))
 }

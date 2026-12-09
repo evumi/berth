@@ -412,10 +412,7 @@ func (r *Runtime) startSandboxProcess(ctx context.Context, req *agentpb.SandboxP
 		ring:        newProcRingBuffer(sandboxProcLogRingBytes),
 		status:      "running",
 	}
-	r.removedMu.Lock()
-	_, wasRemoved := r.removed["sbx:"+req.GetSandboxId()]
-	r.removedMu.Unlock()
-	if wasRemoved {
+	if r.wasRemoved("sbx:" + req.GetSandboxId()) {
 		return nil, ErrSandboxNotFound
 	}
 	r.sbxProcsMu.Lock()

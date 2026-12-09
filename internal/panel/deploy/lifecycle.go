@@ -143,36 +143,64 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 		}
 		o.stopInstance(ctx, os, i, grace, state)
 	}
-	// The message says what really serves and whether a retry follows, so the retry is planned
-	// before the status is written (a retry exists only when nothing was kept).
-	var retry *core.Deployment
-	if len(keep) == 0 && !d.Status.Terminal() {
-		retry = o.planRetry(ctx, os, d, svc, news)
-	}
-	earlier := oldServing > 0 || len(e.Old) > 0 || len(e.Stopped) > 0 || o.hadEarlierVersion(ctx, os, d)
-	msg := interruptedMessage(len(keep), oldServing, earlier, len(e.Old) > 0 || len(e.Stopped) > 0, retry != nil)
+	// The message says what really serves and whether a retry follows, so the retry is created
+	// in the same transaction as the failure status: a failed CreateDeployment never leaves a
+	// false promise in the message.
+	hadStopped := len(e.Old) > 0 || len(e.Stopped) > 0
 	if !d.Status.Terminal() {
-		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now()); err == nil {
+		ds, dsErr := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 100)
+		var retry *core.Deployment
+		if len(keep) == 0 {
+			retry = o.planRetryWith(ctx, os, d, svc, news, ds, dsErr)
+		}
+		earlier := oldServing > 0 || hadStopped || o.hadEarlierVersionWith(ctx, os, d, ds, dsErr)
+		var msg string
+		var retried bool
+		err := o.store.Tx(ctx, func(tx store.Store) error {
+			txo := tx.Org(e.OrgID)
+			cur, err := txo.Deployment(ctx, d.ID)
+			if err != nil {
+				return err
+			}
+			if cur.Status != d.Status {
+				return core.ErrConflict
+			}
+			if retry != nil {
+				if cerr := txo.CreateDeployment(ctx, retry); cerr != nil {
+					o.log.Warn("queue retry of interrupted deployment", "deployment", d.ID, "err", cerr)
+				} else {
+					retried = true
+				}
+			}
+			msg = interruptedMessage(len(keep), oldServing, earlier, hadStopped, retried)
+			return txo.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now())
+		})
+		if err == nil {
 			o.event(ctx, os, d.ID, core.DeployFailed, msg)
 			o.recovered(ctx, os, d, svc)
-			if retry != nil {
-				o.queueRetry(ctx, os, d, retry)
+			if retried {
+				o.announceRetry(ctx, os, d, retry)
 			}
 		}
 	}
 	o.log.Info("recovered interrupted deployment", "deployment", d.ID, "was", d.Status, "kept_serving", len(keep), "old_serving", oldServing)
 }
 
-// planRetry plans one retry (queueRetry stores it) of a deployment a panel restart interrupted (a panel
-// upgrade restarts the panel, so any deployment in flight would otherwise fail). It runs only
-// when the same artifact can be deployed again and nothing has overtaken the deployment: it
-// had its image or static bundle, it is still the newest of its service and environment, the
-// service is active, and it was not itself such a retry (a deployment that crashes the panel
-// must not loop). Nothing is rebuilt and no ref is re-resolved: RollbackOf makes the run reuse
-// the interrupted deployment's recorded artifact. The release policy and preview pinning ran
-// for the original and the artifact is identical, so neither is re-run (the trigger is not a
-// release, see Deployment.IsRelease).
+// planRetry plans one retry (stored with CreateDeployment and announced via announceRetry) of a
+// deployment a panel restart interrupted (a panel upgrade restarts the panel, so any deployment
+// in flight would otherwise fail). It runs only when the same artifact can be deployed again and
+// nothing has overtaken the deployment: it had its image or static bundle, it is still the
+// newest of its service and environment, the service is active, and it was not itself such a
+// retry (a deployment that crashes the panel must not loop). Nothing is rebuilt and no ref is
+// re-resolved: RollbackOf makes the run reuse the interrupted deployment's recorded artifact.
+// The release policy and preview pinning ran for the original and the artifact is identical, so
+// neither is re-run (the trigger is not a release, see Deployment.IsRelease).
 func (o *Orchestrator) planRetry(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance) *core.Deployment {
+	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 100)
+	return o.planRetryWith(ctx, os, d, svc, news, ds, err)
+}
+
+func (o *Orchestrator) planRetryWith(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance, ds []core.Deployment, dsErr error) *core.Deployment {
 	switch d.Trigger {
 	case core.TriggerRestartRetry, core.TriggerScale, core.TriggerMigrate:
 		return nil // scale and migrate have their own flows; a retry is never retried
@@ -191,8 +219,7 @@ func (o *Orchestrator) planRetry(ctx context.Context, os store.OrgStore, d *core
 	if err != nil || env.Status != core.EnvActive {
 		return nil
 	}
-	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
-	if err != nil {
+	if dsErr != nil {
 		return nil
 	}
 	for _, x := range ds {
@@ -216,22 +243,26 @@ func (o *Orchestrator) planRetry(ctx context.Context, os store.OrgStore, d *core
 	return r
 }
 
-// queueRetry stores the planned retry and links it to the interrupted deployment.
-func (o *Orchestrator) queueRetry(ctx context.Context, os store.OrgStore, d, r *core.Deployment) {
-	if err := os.CreateDeployment(ctx, r); err != nil {
-		o.log.Warn("queue retry of interrupted deployment", "deployment", d.ID, "err", err)
-		return
-	}
+// announceRetry links a stored restart-retry deployment to the interrupted deployment on both
+// timelines and wakes the queue.
+func (o *Orchestrator) announceRetry(ctx context.Context, os store.OrgStore, d, r *core.Deployment) {
 	o.event(ctx, os, d.ID, core.DeployFailed, "Re-queued as "+r.ID+" after the panel restart.")
 	o.event(ctx, os, r.ID, core.DeployQueued, "Retry of "+d.ID+", interrupted by a panel restart.")
 	o.Kick()
 }
 
-// hadEarlierVersion reports whether the service in this environment ever had a deployment that
-// went live before d.
-func (o *Orchestrator) hadEarlierVersion(ctx context.Context, os store.OrgStore, d *core.Deployment) bool {
-	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
-	if err != nil {
+// hadEarlierVersionWith reports whether the service in this environment ever had a deployment
+// that went live before d. It checks LiveDeployment first so many failed attempts never hide
+// an earlier live version.
+func (o *Orchestrator) hadEarlierVersionWith(ctx context.Context, os store.OrgStore, d *core.Deployment, ds []core.Deployment, dsErr error) bool {
+	if live, err := os.LiveDeployment(ctx, d.ServiceID, d.EnvironmentID); err == nil {
+		if live.ID != d.ID {
+			return true
+		}
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return true // unknown: keep the long-standing wording
+	}
+	if dsErr != nil {
 		return true // unknown: keep the long-standing wording
 	}
 	for _, x := range ds {
@@ -606,14 +637,7 @@ func movedExtra(stored map[int]string, reported map[int32]string) (map[int]strin
 // without a fixed port, by an older agent). Wire it as agentsrv.Hooks.OnEvent.
 func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	switch ev.GetAction() {
-	case "die", "oom", "stop":
-	case "start":
-		o.noteStart(ev.GetInstanceId())
-		o.cancelRecovery(nodeID, ev.GetInstanceId(), ev.GetContainerId())
-		o.clearReasonOnStart(nodeID, ev)
-		if ev.GetBackendAddr() == "" && len(ev.GetExtraBackendAddrs()) == 0 {
-			return
-		}
+	case "die", "oom", "stop", "start":
 	default:
 		return
 	}
@@ -625,8 +649,17 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 		return
 	}
 	i := *ip
+	if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
+		return
+	}
 	if ev.GetAction() == "start" {
-		if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
+		o.noteStart(i.ID)
+		kind := o.cancelRecovery(nodeID, i.ID, ev.GetContainerId())
+		if i.HealthReason != "" {
+			o.clearStoppedReason(ctx, &i, kind)
+		}
+		if (ev.GetBackendAddr() != "" || len(ev.GetExtraBackendAddrs()) > 0) &&
+			o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
 			rctx, rcancel := context.WithTimeout(context.Background(), o.cfg.RouteTimeout)
 			if err := o.router.RefreshRoutes(rctx); err != nil {
 				o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)
@@ -634,9 +667,6 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			o.syncPublicTCP(rctx)
 			rcancel()
 		}
-		return
-	}
-	if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
 		return
 	}
 	if ev.GetAction() == "stop" {
@@ -664,31 +694,23 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	}
 }
 
-// clearReasonOnStart clears a stop or budget reason when the container was started again by hand
-// (or by the engine). It reads one instance row, only for an instance that carries such a reason.
-func (o *Orchestrator) clearReasonOnStart(nodeID string, ev *agentpb.ContainerEvent) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ip, err := o.store.System().LiveInstance(ctx, ev.GetInstanceId())
-	if err != nil || ip.HealthReason == "" || ip.NodeID != nodeID || (ip.ContainerID != "" && ip.ContainerID != ev.GetContainerId()) {
-		return
-	}
-	i := *ip
-	o.clearStoppedReason(ctx, &i)
-}
-
-// pruneStaleRecoveries drops armed recoveries of instances that are no longer live, as
-// pruneRecoveries does, reading only those instances instead of every live one.
+// pruneStaleRecoveries drops armed recoveries and exit logs of instances that are no longer
+// live, as pruneRecoveries does, reading only those instances instead of every live one.
 func (o *Orchestrator) pruneStaleRecoveries(ctx context.Context, keep string) {
 	o.recoverMu.Lock()
-	ids := make([]string, 0, len(o.recoveries))
+	seen := make(map[string]bool, len(o.recoveries)+len(o.exitLogs))
 	for id := range o.recoveries {
 		if id != keep {
-			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	for id := range o.exitLogs {
+		if id != keep {
+			seen[id] = true
 		}
 	}
 	o.recoverMu.Unlock()
-	for _, id := range ids {
+	for id := range seen {
 		if _, err := o.store.System().LiveInstance(ctx, id); !errors.Is(err, core.ErrNotFound) {
 			continue
 		}
@@ -699,6 +721,7 @@ func (o *Orchestrator) pruneStaleRecoveries(ctx context.Context, keep string) {
 			}
 			delete(o.recoveries, id)
 		}
+		delete(o.exitLogs, id)
 		o.recoverMu.Unlock()
 	}
 }

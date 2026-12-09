@@ -436,6 +436,31 @@ func authSecrets(a *agentpb.RegistryAuth) []string {
 	return []string{a.GetPassword()}
 }
 
+// runContainerRedactor builds a split redactor for a RunContainer request: non-env secrets
+// (redact list, registry auth password, container file contents) stay strict substring patterns
+// and are never downgraded by core.SplitLogValues even if a short non-secret env var shares the
+// same value.
+func runContainerRedactor(req *agentpb.RunContainer) *redact.Redactor {
+	if req == nil {
+		return nil
+	}
+	strict := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
+	for _, f := range req.GetFiles() {
+		if len(f.GetContent()) > 0 {
+			strict = append(strict, string(f.GetContent()))
+		}
+	}
+	var envVals []string
+	for k, v := range req.GetEnv() {
+		if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
+			envVals = append(envVals, v)
+		}
+	}
+	envStrict, tokenOnly := core.SplitLogValues(envVals, req.GetEnv())
+	strict = append(strict, envStrict...)
+	return redact.NewSplit(strict, tokenOnly)
+}
+
 func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelMessage) (res *agentpb.CommandResult) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -461,18 +486,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 				d.otel.UnregisterInstance(req.GetInstanceId())
 			}
 		}()
-		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
-		for k, v := range req.GetEnv() {
-			if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
-				vals = append(vals, v)
-			}
-		}
-		for _, f := range req.GetFiles() {
-			if len(f.GetContent()) > 0 {
-				vals = append(vals, string(f.GetContent()))
-			}
-		}
-		red := redact.NewSplit(core.SplitLogValues(vals, req.GetEnv()))
+		red := runContainerRedactor(req)
 		if err := d.trustRegistry(req.GetRegistryAuth()); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}

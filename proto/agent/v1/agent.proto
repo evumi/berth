@@ -310,9 +310,8 @@ message Hello {
   bool sandbox_checkpoint = 463;
   string cpu_signature = 464;
   int32 sandbox_data_port = 465;
-  // Understands RunContainer.config_files and RunContainer.entrypoint. An older agent would
-  // start the container without its files or with the image's entrypoint, so the panel refuses
-  // the start instead.
+  // Understands RunContainer.config_files, RunContainer.entrypoint and RunContainer.user. An older
+  // agent would start the container without them, so the panel refuses the start instead.
   bool service_config = 466;
   // Applies RunContainer.user, entrypoint and config_files to RunJob containers too (service_config
   // alone covers instances). An older agent would run the job without them, so the panel refuses.
@@ -321,6 +320,8 @@ message Hello {
   // volume that is neither the container's own service's nor named by from_service. An older
   // agent would mount it unchecked, so the panel refuses to start a follower on it.
   bool shared_volumes = 468;
+  // Supports DiagnoseInstance (read-only engine diagnostics for an instance's container).
+  bool instance_diagnostics = 469;
 }
 
 message RunningJob {
@@ -703,6 +704,8 @@ message DiagnoseInstanceResult {
   repeated DiagnoseProcess processes = 21;
   repeated string notes = 22;
   int64 collected_at_unix = 23;
+  // True when entrypoint and command were withheld because redaction values could not be loaded.
+  bool command_omitted = 24;
 }
 
 // DiagnoseMount: no host paths. kind: volume | anonymous_volume | tmpfs | bind (a bind
@@ -764,9 +767,8 @@ message RunContainerResult {
   repeated string extra_backend_addrs = 4;
   // Set only after the image label listed RunContainer.required_writer.
   string verified_writer = 5;
-  // run_user echoes RunContainer.user once the agent applied it, so the panel can tell an
-  // agent that predates the field (empty although a user was asked for).
-  string run_user = 6;
+  reserved 6;
+  reserved "run_user";
   // image_volumes: container paths the image declares as VOLUME that no named volume of the
   // request covers; the engine gave the container an anonymous volume for each. Paths only.
   repeated string image_volumes = 7;
@@ -1465,7 +1467,7 @@ message RunContainer {
   repeated string entrypoint = 32;
   // user is the container's run-as user: uid[:gid] or names as the image defines them
   // (core.ValidRunUser). Empty: the image's USER. Passed to the engine as a field, never through
-  // a shell. Older agents ignore it (RunContainerResult.run_user then comes back empty).
+  // a shell. Agents with Hello.service_config only.
   string user = 40;
 }
 message ContainerFile {

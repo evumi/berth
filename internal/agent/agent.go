@@ -1047,6 +1047,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		ServiceConfig:           supportsContainerFiles(a.rt),
 		JobServiceConfig:        supportsContainerFiles(a.rt),
 		SharedVolumes:           supportsContainerFiles(a.rt), // the volume owner check is the Docker runtime's
+		InstanceDiagnostics:     supportsDiagnostics(a.rt),
 		ExtraPorts:              supportsExtraPorts(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),
@@ -1089,6 +1090,11 @@ func supportsWriterCheck(rt Runtime) bool {
 
 func supportsRecovery(rt Runtime) bool {
 	_, ok := rt.(ContainerRecoverer)
+	return ok
+}
+
+func supportsDiagnostics(rt Runtime) bool {
+	_, ok := rt.(InstanceDiagnoser)
 	return ok
 }
 

@@ -239,13 +239,14 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 	wait := r.cli.ContainerWait(wctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
 	start := time.Now()
 	if err := r.startContainer(ctx, id); err != nil {
-		return nil, fmt.Errorf("start container: %w", err)
+		return nil, fmt.Errorf("start container: %w", withRunscStartHint(err))
 	}
 	unlock()
 	unlock = func() {}
-	vals := append([]string(nil), c.GetRedact()...)
-	vals = append(vals, envSecrets(envList(c.GetEnv()), strings.Join(redactEnvKeys(c.GetEnv()), ","))...)
-	red := redact.New(vals)
+	strict := append(append([]string(nil), c.GetRedact()...), fileSecrets(c.GetFiles())...)
+	env := envList(c.GetEnv())
+	envVals := envSecrets(env, strings.Join(redactEnvKeys(c.GetEnv()), ","))
+	red := containerRedactor(strict, envVals, env)
 	logsDone := make(chan struct{})
 	go func() {
 		defer close(logsDone)

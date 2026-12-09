@@ -163,7 +163,7 @@ func TestOrdinaryConfigInContainerLogs(t *testing.T) {
 		"BACKUP_DIR": "/backups", "UPLOAD_NOTE": "/backups", // the second shares the path with a non-path key
 		"ADMIN_NAME": "admin", "API_KEY": "/Zm9vYmFy+bGFyZ2U=",
 	}
-	r := containerRedactor(envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
+	r := containerRedactor(nil, envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
 	in := "mkdir /home/node/.flowise debug=true workers=4 backup /backups user=admin administrator key=/Zm9vYmFy+bGFyZ2U="
 	want := "mkdir /home/node/.flowise debug=true workers=4 backup *** user=*** administrator key=***"
 	if got := r.String(in); got != want {
@@ -279,7 +279,7 @@ func TestCreateOptionsExecCommand(t *testing.T) {
 
 func TestDeploymentMetadataLogRedaction(t *testing.T) {
 	env := map[string]string{"BERTH_PROJECT_PRODUCTION_URL": "https://app.example.com", "BERTH": "1", "BERTH_ENV": "preview", "BERTH_DEPLOYMENT_ID": "dep_123", "BERTH_GIT_COMMIT_SHA": "commit", "BERTH_CONFIG_TOKEN": "private-token", "BERTH_UNKNOWN": "private-value", "PASSWORD": "commit"}
-	r := containerRedactor(envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
+	r := containerRedactor(nil, envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
 	if got := r.String("1 preview dep_123 commit private-token private-value https://app.example.com"); got != "1 preview dep_123 *** *** *** https://app.example.com" {
 		t.Fatal(got)
 	}

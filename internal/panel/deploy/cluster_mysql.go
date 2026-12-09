@@ -10,7 +10,8 @@ import (
 // mysqlEngine: ProxySQL pauses the old primary, so its writer hostgroup is empty and new writes
 // wait. The old primary is fenced (read_only, its GTID set is the position), the target is
 // promoted once it has replayed that set, and the proxies resume against it. ProxySQL lists
-// every possible member up front, so a member joining or leaving needs no proxy change.
+// every possible member slot up front with inactive slots parked OFFLINE_HARD; joined resumes
+// new replicas to ONLINE and leaving parks removed replicas back to OFFLINE_HARD.
 type mysqlEngine struct{}
 
 // mysqlFollowRetry bounds how long a replaced member on its own data is asked to follow before
@@ -43,6 +44,16 @@ func (mysqlEngine) joined(ctx context.Context, c *cluster, m int, fresh bool) er
 	for {
 		_, err := c.control(ctx, inst, "follow", primary, "")
 		if err == nil {
+			if fresh {
+				// Pre-provisioned slots beyond BERTH_MYSQL_MEMBERS start OFFLINE_HARD;
+				// resume the newly added member on every running proxy so it enters
+				// rotation immediately without restarting proxies.
+				for _, p := range c.proxyList() {
+					if _, rerr := c.control(ctx, p, "proxy_resume", c.alias(m), ""); rerr != nil {
+						return fmt.Errorf("could not resume member %d on proxy %s: %w", m, p.ID, rerr)
+					}
+				}
+			}
 			return nil
 		}
 		if !c.r.now().Before(deadline) {
@@ -54,7 +65,15 @@ func (mysqlEngine) joined(ctx context.Context, c *cluster, m int, fresh bool) er
 	}
 }
 
-func (mysqlEngine) leaving(context.Context, *cluster, int) error { return nil }
+// leaving parks a removed replica OFFLINE_HARD on every running proxy so ProxySQL stops
+// probing an alias that will no longer exist. Best-effort so older agents without
+// proxy_offline never block scale-down.
+func (mysqlEngine) leaving(ctx context.Context, c *cluster, m int) error {
+	for _, p := range c.proxyList() {
+		_, _ = c.control(ctx, p, "proxy_offline", c.alias(m), "")
+	}
+	return nil
+}
 func (mysqlEngine) switchNote() string                           { return "the proxies hold queries meanwhile." }
 
 func (mysqlEngine) hold(ctx context.Context, c *cluster) error {

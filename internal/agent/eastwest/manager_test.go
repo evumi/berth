@@ -240,8 +240,8 @@ func TestManagerLifecycle(t *testing.T) {
 	// A new service gets a container of its own; db's is not touched.
 	apply("0004", env("env_a", svc("db", 5432, "100.64.0.2:32001", "100.64.0.3:32002"), svc("cache", 6379, "100.64.0.2:32003")),
 		env("env_b", svc("api", 8080, "100.64.0.4:32004")))
-	want := "create berth-envproxy-env_a-cache cache,cache.agent.berth.internal; create berth-envproxy-env_b-api api,api.agent.berth.internal; " +
-		"reload berth-envproxy-env_a-cache; reload berth-envproxy-env_b-api"
+	want := "create berth-envproxy-env_a-cache cache,cache.agent.berth.internal; reload berth-envproxy-env_a-cache; " +
+		"create berth-envproxy-env_b-api api,api.agent.berth.internal; reload berth-envproxy-env_b-api"
 	if got := fd.takeOps(); got != want {
 		t.Fatalf("ops = %s\nwant  %s", got, want)
 	}

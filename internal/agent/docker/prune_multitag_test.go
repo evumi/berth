@@ -43,6 +43,14 @@ func (f *multiTagEngine) serve(req *http.Request) (*http.Response, error) {
 		return reply(200, out)
 	case strings.HasSuffix(p, "/system/df"):
 		return reply(200, map[string]any{"ImageUsage": map[string]any{}})
+	case req.Method == http.MethodGet && strings.HasSuffix(p, "/json") && strings.Contains(p, "/images/"):
+		ref := strings.TrimSuffix(p[strings.Index(p, "/images/")+len("/images/"):], "/json")
+		for id, tags := range f.tags {
+			if id == ref || slices.Contains(tags, ref) {
+				return reply(200, map[string]any{"Id": id})
+			}
+		}
+		return reply(404, map[string]string{"message": "no such image"})
 	case req.Method == http.MethodDelete && strings.Contains(p, "/images/"):
 		if req.URL.Query().Get("force") == "1" {
 			return nil, errors.New("image removal must not force")
@@ -54,13 +62,17 @@ func (f *multiTagEngine) serve(req *http.Request) (*http.Response, error) {
 			}
 			f.tags[ref] = nil
 			f.removed = append(f.removed, ref)
-			return reply(200, []any{})
+			return reply(200, []image.DeleteResponse{{Deleted: ref}})
 		}
 		for id, tags := range f.tags {
 			if i := slices.Index(tags, ref); i >= 0 {
 				f.tags[id] = slices.Delete(slices.Clone(tags), i, i+1)
 				f.removed = append(f.removed, ref)
-				return reply(200, []any{})
+				resp := []image.DeleteResponse{{Untagged: ref}}
+				if len(f.tags[id]) == 0 {
+					resp = append(resp, image.DeleteResponse{Deleted: id})
+				}
+				return reply(200, resp)
 			}
 		}
 		return reply(404, map[string]string{"message": "no such image"})
@@ -87,7 +99,8 @@ func TestPruneRemovesMultiTagImageTagByTag(t *testing.T) {
 		if len(f.tags["img_two"]) != 0 || len(f.tags["img_one"]) != 0 {
 			t.Errorf("status %d: tags left %v", status, f.tags)
 		}
-		for _, want := range []string{"berth/svc_a:dep_1", "berth/svc_a:latest", "berth/svc_b:dep_1", "img_untagged"} {
+		// Multi-tag image goes tag by tag; single-tag and untagged images go by immutable ID.
+		for _, want := range []string{"berth/svc_a:dep_1", "berth/svc_a:latest", "img_one", "img_untagged"} {
 			if !slices.Contains(f.removed, want) {
 				t.Errorf("status %d: %s not removed (%v)", status, want, f.removed)
 			}

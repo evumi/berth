@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -523,6 +525,9 @@ func (m *Manager) RestoreVolume(ctx context.Context, orgID, serviceID, backupID 
 
 	now := m.cfg.Now().UTC()
 	if mode == "in_place" {
+		if err := m.checkInPlaceShareNode(ctx, os, svc, env.ID, targetNodeID); err != nil {
+			return nil, err
+		}
 		// Prevent overlapping in-place restores and volume backups on the same service/env.
 		bk := svc.ID + "|" + env.ID
 		rk := "volrestore|" + bk
@@ -591,10 +596,13 @@ func (m *Manager) RestoreVolume(ctx context.Context, orgID, serviceID, backupID 
 		Kind:               svc.Kind,
 		Build:              cloneBuild(svc.Build),
 		Port:               svc.Port,
-		Command:            append([]string(nil), svc.Command...),
+		ExtraPorts:         slices.Clone(svc.ExtraPorts),
+		Command:            slices.Clone(svc.Command),
+		Entrypoint:         slices.Clone(svc.Entrypoint),
+		User:               svc.User,
 		Resources:          svc.Resources,
 		Health:             svc.Health,
-		Volumes:            append([]core.Volume(nil), svc.Volumes...),
+		Volumes:            append([]core.Volume(nil), svc.OwnVolumes()...),
 		Replicas:           1,
 		Strategy:           svc.Strategy,
 		Stateful:           true,
@@ -841,6 +849,67 @@ func (m *Manager) pickRestoreNode(ctx context.Context, os store.OrgStore, svc *c
 		}
 	}
 	return "", &InputError{Msg: "no online worker node is available for restore"}
+}
+
+// checkInPlaceShareNode enforces shared-volume co-location rules before an in-place volume
+// restore pins or moves a service across nodes.
+func (m *Manager) checkInPlaceShareNode(ctx context.Context, os store.OrgStore, svc *core.Service, envID, targetNodeID string) error {
+	currentNode := func(serviceID string) (string, error) {
+		pin, err := os.VolumeNode(ctx, serviceID, envID)
+		if err != nil {
+			return "", err
+		}
+		if pin != "" {
+			return pin, nil
+		}
+		insts, err := os.ServiceInstances(ctx, serviceID, envID)
+		if err != nil {
+			return "", err
+		}
+		for _, i := range insts {
+			if i.State == core.InstanceHealthy && i.NodeID != "" {
+				return i.NodeID, nil
+			}
+		}
+		return "", nil
+	}
+	if svc.SharesVolumes() {
+		ownerPin, err := currentNode(svc.VolumeOwner())
+		if err != nil {
+			return err
+		}
+		if ownerPin == "" || targetNodeID != ownerPin {
+			return &InputError{Field: "target_node_id", Msg: "in-place restore of a service that shares volumes must run on the shared volume owner's node; restore there or clone into a new service"}
+		}
+	}
+	all, err := os.Services(ctx, svc.ProjectID)
+	if err != nil {
+		return err
+	}
+	followers := core.VolumeFollowers(svc.ID, all)
+	if len(followers) == 0 {
+		return nil
+	}
+	prevPin, err := currentNode(svc.ID)
+	if err != nil {
+		return err
+	}
+	if prevPin == "" || targetNodeID == prevPin {
+		return nil
+	}
+	for _, f := range followers {
+		if f.HasOwnVolumes() {
+			return &InputError{Field: "target_node_id", Msg: fmt.Sprintf("cannot restore onto another node: follower service %s has its own volumes pinned to %s; clone into a new service instead", f.Name, prevPin)}
+		}
+		ports, err := os.ServicePublicPorts(ctx, f.ID)
+		if err != nil {
+			return err
+		}
+		if dbexternal.HasDirectPorts(ports) {
+			return &InputError{Field: "target_node_id", Msg: fmt.Sprintf("cannot restore onto another node: follower service %s uses direct public ports pinned to %s; clone into a new service instead", f.Name, prevPin)}
+		}
+	}
+	return nil
 }
 
 func cloneBuild(b core.Build) core.Build {

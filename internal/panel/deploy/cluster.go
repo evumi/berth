@@ -1269,6 +1269,17 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			env[databases.PostgresPoolModeEnv] = databases.PostgresPoolMode(r.svc)
 			env[databases.PostgresMajorEnv] = strconv.Itoa(databases.PostgresMajor(r.svc))
 		}
+		if c.kind == "mysql" {
+			ords := c.ordinals()
+			parts := make([]string, len(ords))
+			for i, o := range ords {
+				parts[i] = strconv.Itoa(o)
+			}
+			if len(parts) == 0 {
+				parts = []string{strconv.Itoa(c.primary())}
+			}
+			env[databases.MySQLMembersEnv] = strings.Join(parts, ",")
+		}
 		aliases := []string{r.svc.Slug}
 		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: aliases,
 			member: databases.ProxyMember, resources: databases.ProxyResources(c.kind), external: external, execCommand: true}

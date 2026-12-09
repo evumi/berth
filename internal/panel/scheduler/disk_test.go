@@ -221,3 +221,87 @@ func TestMemoryFitBeatsLowDiskAndPrefer(t *testing.T) {
 }
 
 func sorted(s []string) []string { out := slices.Clone(s); slices.Sort(out); return out }
+
+func TestBuildNodeAvoidsLowDiskAfterBuilderBeforeFreeMB(t *testing.T) {
+	ctx := context.Background()
+	full := [2]int{100 << 10, 1 << 10}
+	roomy := [2]int{100 << 10, 60 << 10}
+
+	// Between two workers (neither a builder), the roomy node wins even with less free RAM.
+	ns := nodes{
+		{ID: "w_big_full", Worker: true, MemoryMB: 16384, Status: core.NodeOnline},
+		{ID: "w_small_roomy", Worker: true, MemoryMB: 4096, Status: core.NodeOnline},
+	}
+	s := scheduler.New(ns, diskUsage{disk: map[string][2]int{"w_big_full": full, "w_small_roomy": roomy}})
+	if got, err := s.BuildNode(ctx, scheduler.BuildOpts{}); err != nil || got.ID != "w_small_roomy" {
+		t.Fatalf("BuildNode workers = %s, %v; want w_small_roomy", got.ID, err)
+	}
+
+	// Between two builders, the roomy builder wins over a fuller builder with more RAM.
+	bs := nodes{
+		{ID: "b_big_full", Builder: true, MemoryMB: 16384, Status: core.NodeOnline},
+		{ID: "b_small_roomy", Builder: true, MemoryMB: 4096, Status: core.NodeOnline},
+		{ID: "w_huge_roomy", Worker: true, MemoryMB: 32768, Status: core.NodeOnline},
+	}
+	s = scheduler.New(bs, diskUsage{disk: map[string][2]int{"b_big_full": full, "b_small_roomy": roomy, "w_huge_roomy": roomy}})
+	if got, err := s.BuildNode(ctx, scheduler.BuildOpts{}); err != nil || got.ID != "b_small_roomy" {
+		t.Fatalf("BuildNode builders = %s, %v; want b_small_roomy", got.ID, err)
+	}
+
+	// Dedicated builder still takes precedence over a non-builder worker even if low disk.
+	mixed := nodes{
+		{ID: "b_full", Builder: true, MemoryMB: 4096, Status: core.NodeOnline},
+		{ID: "w_roomy", Worker: true, MemoryMB: 16384, Status: core.NodeOnline},
+	}
+	s = scheduler.New(mixed, diskUsage{disk: map[string][2]int{"b_full": full, "w_roomy": roomy}})
+	if got, err := s.BuildNode(ctx, scheduler.BuildOpts{}); err != nil || got.ID != "b_full" {
+		t.Fatalf("BuildNode builder vs worker = %s, %v; want b_full", got.ID, err)
+	}
+}
+
+func TestPlaceAndReservePlaceAgreeOnTieBreakAndTogetherNoStore(t *testing.T) {
+	ctx := context.Background()
+	full := [2]int{100 << 10, 1 << 10}
+	roomy := [2]int{100 << 10, 60 << 10}
+	ns := nodes{
+		{ID: "z_fit_full", MemoryMB: 8192, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "a_nofit_roomy", MemoryMB: 512, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "m_fit_roomy", MemoryMB: 4096, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "b_fit_roomy_same", MemoryMB: 4096, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+	}
+	u := diskUsage{disk: map[string][2]int{"z_fit_full": full, "a_nofit_roomy": roomy, "m_fit_roomy": roomy, "b_fit_roomy_same": roomy}}
+	st := newMem(t, ns)
+	s := scheduler.New(st.System(), u)
+	s.SetReservationStore(st)
+
+	// Tie-break order: count -> fit -> !lowDisk -> prefer -> free -> nodeID.
+	// Replica 1: b_fit_roomy_same beats m_fit_roomy by nodeID; both beat z_fit_full by !lowDisk,
+	// and z_fit_full beats a_nofit_roomy by fit.
+	p, err := s.Place(ctx, 4, 1024, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, release, err := s.ReservePlace(ctx, 4, core.Resources{CPUMilli: 100, CPURequestMilli: 100, MemoryMB: 1024}, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release("", nil)
+	want := []string{"b_fit_roomy_same", "m_fit_roomy", "z_fit_full", "a_nofit_roomy"}
+	if !reflect.DeepEqual(ids(p), want) || !reflect.DeepEqual(ids(r), want) {
+		t.Fatalf("Place=%v ReservePlace=%v want=%v", ids(p), ids(r), want)
+	}
+
+	// Without a reservation store, together && replicas > 1 checks combined memory (mem * replicas).
+	noStore := scheduler.New(nodes{
+		{ID: "small", MemoryMB: 1500, Worker: true, Status: core.NodeOnline},
+		{ID: "big", MemoryMB: 4096, Worker: true, Status: core.NodeOnline},
+	}, nil)
+	got, rel, err := noStore.ReservePlace(scheduler.WithPrefer(ctx, []string{"small"}), 2, core.Resources{MemoryMB: 1024}, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel("", nil)
+	if !reflect.DeepEqual(ids(got), []string{"big", "big"}) {
+		t.Fatalf("together without store = %v, want [big big] (combined 2048 MB does not fit on small)", ids(got))
+	}
+}

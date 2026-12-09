@@ -16,7 +16,7 @@ func TestPublicLogVariable(t *testing.T) {
 		{"PORT", "+8080", false}, {"PORT", "8080\n", false}, {"PORT", "private-value", false},
 		{"PASSWORD", "8080", false}, {"API_TOKEN", "6379", false}, {"SECRET_PORT", "5432", false},
 		{"PASSWORD", "123456", false}, {"PORT", "123456", false},
-		{"NODE_ENV", "production", true}, {"NODE_ENV", "private-value", true},
+		{"NODE_ENV", "production", true}, {"NODE_ENV", "private-value", false},
 		{"LOG_LEVEL", "INFO", true}, {"LOG_LEVEL", "private-value", false},
 		{"SECRET", "production", false}, {"CUSTOM", "info", false},
 		{"DATABASE_URL", "postgres://user:credential@localhost:5432/db", false},
@@ -88,16 +88,29 @@ func TestLogBooleansAndConnectionMetadata(t *testing.T) {
 		{"DB_PASSWORD", "truely", false}, {"API_TOKEN", "12", false},
 		{"POSTGRES_DB", "dawarich", true}, {"DATABASE_USERNAME", "postgres", true}, {"DB_USER", "postgres", true},
 		{"MYSQL_DATABASE", "app", true}, {"APP_DB_NAME", "app", true}, {"DB_HOST", "db.internal", true},
-		{"REDIS_HOSTNAME", "cache", true}, {"DB_PORT", "not-a-port", true}, {"FOO_SCHEME", "https", true},
-		{"FOO_PROTOCOL", "https", true}, {"RAILS_ENV", "production", true}, {"APP_ENV", "staging", true},
-		{"ENV", "prod", true}, {"ENVIRONMENT", "prod", true}, {"PHP_ENV", "x", true}, {"FLASK_ENV", "x", true},
-		{"DJANGO_ENV", "x", true}, {"NODE_ENV", "x", true}, {"MY_ENV", "x", true}, {"db_user", "postgres", true},
+		{"REDIS_HOSTNAME", "cache", true}, {"DB_PORT", "5432", true}, {"DB_PORT", "not-a-port", false},
+		{"DB_PORT", "700000", false}, {"FOO_SCHEME", "https", true}, {"FOO_PROTOCOL", "https", true},
+		{"OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", true}, {"OTEL_EXPORTER_OTLP_PROTOCOL", "secret-val", false},
+		{"RAILS_ENV", "production", true}, {"APP_ENV", "staging", true},
+		{"ENV", "prod", true}, {"ENVIRONMENT", "prod", true}, {"PHP_ENV", "dev", true}, {"FLASK_ENV", "test", true},
+		{"DJANGO_ENV", "local", true}, {"NODE_ENV", "staging", true}, {"MY_ENV", "live", true},
+		{"EXTRA_ENV", "SECRET=hunter2", false}, {"APP_ENV", "private-secret-value", false},
+		{"db_user", "postgres", true},
+		// credentials stuffed into connection-metadata keys must never be exempted
+		{"REDIS_HOST", "redis://:s3cr3t@redis:6379", false},
+		{"ELASTICSEARCH_HOST", "https://elastic:myPass@es:9200", false},
+		{"SMTP_USER", "user:pass", false},
+		{"SMTP_USER", "AKIAIOSFODNN7EXAMPLE", false},
+		{"SMTP_USER", "AbCdEfGh12345678", false},
+		{"MONGO_DATABASE", "mongodb://admin:s3cr3t@host/db", false},
+		{"DB_HOST", "db.internal:5432", true}, {"DB_HOST", "[::1]:5432", true},
 		// exact bare names: PROTOCOL and SCHEME count, HOST, USER and DB do not
 		{"PROTOCOL", "https", true}, {"SCHEME", "https", true},
 		{"HOST", "db.internal", false}, {"USER", "postgres", false}, {"DB", "dawarich", false},
-		// a secret marker wins
+		// a secret marker wins (lowercase pwd is also a secret marker; only POSIX PWD is exempt)
+		{"pwd", "12345", false}, {"pwd", "secret", false},
 		{"WEBHOOK_HOST", "hooks.example.com", false}, {"DB_PASSWORD_HOST", "x", false}, {"API_KEY_USER", "x", false},
-		{"SESSION_ENV", "x", false}, {"DATABASE_URL", "postgres://u:p@h/db", false},
+		{"SESSION_ENV", "prod", false}, {"DATABASE_URL", "postgres://u:p@h/db", false},
 		// a database name is connection metadata; a general _NAME suffix is not
 		{"DATABASE_NAME", "dawarich", true}, {"APP_DATABASE_NAME", "dawarich", true}, {"APP_NAME", "x", false},
 		// other suffixes and lookalikes stay private
@@ -136,7 +149,7 @@ func TestLogTokenFits(t *testing.T) {
 
 func TestLogSecretName(t *testing.T) {
 	for name, want := range map[string]bool{
-		"DB_PASSWORD": true, "db_pass": true, "PWD": false, "OLDPWD": true, "MY_PWD": true,
+		"DB_PASSWORD": true, "db_pass": true, "PWD": false, "pwd": true, "OLDPWD": true, "MY_PWD": true,
 		"API_KEY": true, "AUTH_HEADER": true, "CREDENTIALS": true, "PRIVATE_ID": true, "SALT": true,
 		"PIN": true, "OTP_SEED": true, "ZIP_CODE": true, "WEBHOOK": true, "SIGNING": true,
 		"SESSION_ID": true, "COOKIE": true, "HASH": true, "TLS_CERT": true, "SENTRY_DSN": true,
@@ -180,5 +193,44 @@ func TestStopGraceDefault(t *testing.T) {
 		if s.StopGrace != tc.want {
 			t.Errorf("%s: StopGrace = %d, want %d", tc.name, s.StopGrace, tc.want)
 		}
+	}
+}
+
+func TestValidateServiceFileAndOverlap(t *testing.T) {
+	if err := ValidateServiceFile("/etc/app.conf", 0o444, 0, 0, -1); err == nil {
+		t.Fatal("negative size must fail")
+	}
+	if !PathsOverlap("/data", "/data") || !PathsOverlap("/data/a", "/data") || !PathsOverlap("/data", "/data/a") {
+		t.Fatal("PathsOverlap must match both directions")
+	}
+	if PathsOverlap("/data", "/data2") || PathsOverlap("/data2", "/data") {
+		t.Fatal("PathsOverlap matched sibling prefix")
+	}
+}
+
+func TestPublicHostnameOrderIndependentAndSkipsWildcard(t *testing.T) {
+	svc := &Service{ID: "svc_1", Public: true}
+	t1 := Deployment{}.CreatedAt.Add(1)
+	t2 := t1.Add(1)
+	t3 := t2.Add(1)
+	domsByCreated := []Domain{
+		{ID: "dom_1", ServiceID: "svc_1", EnvironmentID: "env_1", Hostname: "z-app.example.com", Generated: false, CreatedAt: t1},
+		{ID: "dom_2", ServiceID: "svc_1", EnvironmentID: "env_1", Hostname: "a-alias.example.com", Generated: false, CreatedAt: t2},
+		{ID: "dom_3", ServiceID: "svc_1", EnvironmentID: "env_1", Hostname: "*.example.com", Generated: false, CreatedAt: t3},
+	}
+	domsByHostname := []Domain{domsByCreated[2], domsByCreated[1], domsByCreated[0]}
+	if got := PublicHostname(svc, "env_1", domsByCreated); got != "z-app.example.com" {
+		t.Fatalf("created order: got %q, want z-app.example.com", got)
+	}
+	if got := PublicHostname(svc, "env_1", domsByHostname); got != "z-app.example.com" {
+		t.Fatalf("hostname order: got %q, want z-app.example.com", got)
+	}
+	// Wildcard created earliest must not shadow a concrete custom or generated domain.
+	wildFirst := []Domain{
+		{ID: "dom_w", ServiceID: "svc_1", EnvironmentID: "env_1", Hostname: "*.example.com", Generated: false, CreatedAt: t1},
+		{ID: "dom_g", ServiceID: "svc_1", EnvironmentID: "env_1", Hostname: "app.berth.app", Generated: true, CreatedAt: t2},
+	}
+	if got := PublicHostname(svc, "env_1", wildFirst); got != "app.berth.app" {
+		t.Fatalf("wildcard first: got %q, want app.berth.app", got)
 	}
 }

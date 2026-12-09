@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
 import { ApiError } from '@/lib/api'
 import { q } from '@/lib/queries'
-import { argvLine, cpuCores, imageDigest, isGvisor, memoryPercent } from '@/lib/diagnostics'
+import { argvLine, commandState, cpuCores, imageDigest, isGvisor, memoryPercent } from '@/lib/diagnostics'
 import type { DiagnosticMount, InstanceDiagnostics } from '@/lib/types'
 import { fmtBytes } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
@@ -88,8 +88,7 @@ function DiagnosticsBody({ d }: { d: InstanceDiagnostics }) {
   const lang = useLang()
   const pct = memoryPercent(d)
   const digest = imageDigest(d)
-  const hasCommand = (d.entrypoint?.length ?? 0) + (d.command?.length ?? 0) > 0
-  const commandLeftOut = d.entrypoint === undefined && d.command === undefined
+  const cmdState = commandState(d)
   return (
     <>
       <Section title={D.sections.state}>
@@ -138,9 +137,9 @@ function DiagnosticsBody({ d }: { d: InstanceDiagnostics }) {
       </Section>
 
       <Section title={D.sections.command}>
-        {commandLeftOut ? (
+        {cmdState === 'omitted' ? (
           <p className="font-desc text-sm text-description">{D.commandHidden}</p>
-        ) : hasCommand ? (
+        ) : cmdState === 'present' ? (
           <>
             <dl className="flex flex-col gap-2.5">
               {(d.entrypoint?.length ?? 0) > 0 && (
@@ -203,11 +202,11 @@ function DiagnosticsBody({ d }: { d: InstanceDiagnostics }) {
         <Processes d={d} />
       </Section>
 
-      {d.notes && d.notes.some((n) => !n.startsWith('under gVisor')) && (
+      {d.notes && d.notes.length > 0 && (
         <Section title={D.sections.notes}>
           <ul className="flex flex-col gap-1.5">
-            {d.notes.filter((n) => !n.startsWith('under gVisor')).map((n) => (
-              <li key={n}>
+            {d.notes.map((n, i) => (
+              <li key={`${i}:${n}`}>
                 <Callout tone="info">{n}</Callout>
               </li>
             ))}
@@ -253,12 +252,13 @@ function Processes({ d }: { d: InstanceDiagnostics }) {
   return (
     <>
       {rows.length === 0 ? (
-        <p className="font-desc text-sm text-description">{D.noProcesses}</p>
+        <p className="font-desc text-sm text-description">{isGvisor(d) ? D.gvisorProcesses : D.noProcesses}</p>
       ) : (
-        <DataTable columns={columns} data={rows} getRowId={(r) => r.join('\u0000')} />
+        <>
+          <DataTable columns={columns} data={rows} getRowId={(r) => r.join('\u0000')} />
+          {isGvisor(d) && <p className="font-desc text-xs text-description">{D.gvisorProcesses}</p>}
+        </>
       )}
-      {/* the agent's own English note on this is left out: this one is translated */}
-      {isGvisor(d) && <p className="font-desc text-xs text-description">{D.gvisorProcesses}</p>}
     </>
   )
 }

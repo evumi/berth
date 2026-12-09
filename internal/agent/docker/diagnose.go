@@ -8,7 +8,9 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -51,10 +53,14 @@ func (r *Runtime) DiagnoseInstance(ctx context.Context, req *agentpb.DiagnoseIns
 		return nil, ErrExecNotFound
 	}
 
+	var finishedAt int64
+	if !ins.State.Running && ins.State.Status != container.StateRunning {
+		finishedAt = engineTime(ins.State.FinishedAt)
+	}
 	out := &agentpb.DiagnoseInstanceResult{
 		ContainerId: ins.ID, State: string(ins.State.Status), RestartCount: int32(ins.RestartCount),
 		ExitCode: int32(ins.State.ExitCode), OomKilled: ins.State.OOMKilled,
-		StartedAtUnix: engineTime(ins.State.StartedAt), FinishedAtUnix: engineTime(ins.State.FinishedAt),
+		StartedAtUnix: engineTime(ins.State.StartedAt), FinishedAtUnix: finishedAt,
 		Image: ins.Config.Image, ImageId: ins.Image,
 		MemoryUsageBytes: -1, CpuMilli: -1, CollectedAtUnix: time.Now().Unix(),
 	}
@@ -80,9 +86,10 @@ func (r *Runtime) DiagnoseInstance(ctx context.Context, req *agentpb.DiagnoseIns
 	// Everything below that can echo user data needs the redaction values.
 	red, rerr := r.diagRedactor(ctx, ins)
 	if rerr != nil {
+		out.CommandOmitted = true
 		out.Notes = append(out.Notes, "the command, process list and engine error are left out: the values to redact could not be loaded")
 	} else {
-		out.EngineError = red.String(ins.State.Error)
+		out.EngineError = diagSanitize(red.String(ins.State.Error), diagMaxArgLen)
 		out.Entrypoint = redactArgs(red, ins.Config.Entrypoint)
 		out.Command = redactArgs(red, ins.Config.Cmd)
 	}
@@ -102,20 +109,32 @@ func (r *Runtime) DiagnoseInstance(ctx context.Context, req *agentpb.DiagnoseIns
 }
 
 // diagRedactor builds the redactor of the container's logs, from the same three sources Exec
-// uses.
+// uses, keeping non-env secrets strictly separate from env split classification.
 func (r *Runtime) diagRedactor(ctx context.Context, ins container.InspectResponse) (*redact.Redactor, error) {
 	instance := ins.Config.Labels[LabelInstance]
-	var values []string
+	var strict []string
 	r.redactMu.Lock()
-	values = append(values, r.redact[instance]...)
+	strict = append(strict, r.redact[instance]...)
 	r.redactMu.Unlock()
-	values = append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...)
 	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
 	if err != nil {
 		return nil, err
 	}
-	values = append(values, fv...)
-	return containerRedactor(values, ins.Config.Env), nil
+	strict = append(strict, fv...)
+	envVals := envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])
+	return containerRedactor(strict, envVals, ins.Config.Env), nil
+}
+
+func diagSanitize(s string, maxBytes int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 func redactArgs(red *redact.Redactor, args []string) []string {
@@ -125,11 +144,7 @@ func redactArgs(red *redact.Redactor, args []string) []string {
 			out = append(out, "...")
 			break
 		}
-		a = red.String(a)
-		if len(a) > diagMaxArgLen {
-			a = a[:diagMaxArgLen] + "..."
-		}
-		out = append(out, a)
+		out = append(out, diagSanitize(red.String(a), diagMaxArgLen))
 	}
 	return out
 }
@@ -235,8 +250,14 @@ func (r *Runtime) diagStats(ctx context.Context, id string, out *agentpb.Diagnos
 	}
 }
 
-// diagProcesses is the engine's top call, redacted: arguments can carry secrets.
+// diagProcesses is the engine's top call, redacted: arguments can carry secrets. Under gVisor
+// (runsc), ContainerTop returns host-side runsc-sandbox/runsc-gofer command lines carrying host
+// paths (--root=, --bundle=), so we never call it and report a note instead.
 func (r *Runtime) diagProcesses(ctx context.Context, id string, red *redact.Redactor, out *agentpb.DiagnoseInstanceResult) {
+	if out.Runtime == RuntimeGVisor {
+		out.Notes = append(out.Notes, "process listing is not available under gVisor")
+		return
+	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	top, err := r.cli.ContainerTop(tctx, id, client.ContainerTopOptions{})
@@ -246,7 +267,10 @@ func (r *Runtime) diagProcesses(ctx context.Context, id string, red *redact.Reda
 		}
 		return
 	}
-	out.ProcessTitles = top.Titles
+	out.ProcessTitles = make([]string, len(top.Titles))
+	for i, title := range top.Titles {
+		out.ProcessTitles[i] = diagSanitize(title, diagMaxCell)
+	}
 	for _, p := range top.Processes {
 		if len(out.Processes) >= diagMaxProcesses {
 			out.Notes = append(out.Notes, "more processes than listed")
@@ -254,15 +278,8 @@ func (r *Runtime) diagProcesses(ctx context.Context, id string, red *redact.Reda
 		}
 		cells := make([]string, len(p))
 		for i, c := range p {
-			c = red.String(c)
-			if len(c) > diagMaxCell {
-				c = c[:diagMaxCell] + "..."
-			}
-			cells[i] = c
+			cells[i] = diagSanitize(red.String(c), diagMaxCell)
 		}
 		out.Processes = append(out.Processes, &agentpb.DiagnoseProcess{Cells: cells})
-	}
-	if out.Runtime == "runsc" {
-		out.Notes = append(out.Notes, "under gVisor the engine lists the sandbox's processes on the host, which may not include the application's own processes")
 	}
 }

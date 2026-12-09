@@ -119,12 +119,13 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 		delete(o.runs, d.ID)
 		o.mu.Unlock()
 	}()
+	wroteTerminal := true
 	defer func() {
 		r.mu.Lock()
 		draining := r.draining
 		r.mu.Unlock()
-		if draining {
-			return // a crash mid-drain must still find the old instances in the journal
+		if draining || !wroteTerminal {
+			return // a crash mid-drain or failed shutdown write must still find the entry in the journal
 		}
 		if err := o.journal.remove(d.ID); err != nil {
 			o.log.Warn("deploy journal", "err", err)
@@ -160,11 +161,14 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 		cause := context.Cause(wctx)
 		if errors.Is(cause, errServiceStopped) || errors.Is(cause, errEnvironmentStopped) || errors.Is(cause, errServicePaused) {
 			r.fail(cause)
+		} else if !o.shuttingDown() && cause != nil && !errors.Is(cause, context.Canceled) {
+			r.fail(cause)
 		} else if r.dep.BuildExecutor == core.BuildExecutorActions && r.status.PreStart() {
 			// Persisted remote intent survives a graceful shutdown as well as a crash.
+			wroteTerminal = false
 			return
 		} else {
-			r.fail(errors.New("the panel shut down while this deployment was in progress"))
+			wroteTerminal = r.failShutdown(wctx)
 		}
 	default:
 		r.fail(err)
@@ -287,6 +291,16 @@ func (r *run) execute(ctx context.Context) error {
 		return err
 	}
 
+	waitedOwner := false
+	if r.svc.SharesVolumes() && r.o.reg == nil {
+		// Without a registry a Git build stays on its build node, so resolve and wait for the
+		// shared volume owner first and build on the node holding the owner's volumes.
+		if err := r.waitVolumeOwner(ctx); err != nil {
+			return err
+		}
+		waitedOwner = true
+	}
+
 	if err := r.resolveImage(ctx); err != nil {
 		return err
 	}
@@ -301,9 +315,12 @@ func (r *run) execute(ctx context.Context) error {
 		if r.o.cfg.ReconcileResources == nil {
 			return errors.New("resource declarations: resource manager is unavailable")
 		}
-		unpark := r.o.park() // platform provisioning needs a deployment worker slot
+		unpark, release := r.o.parkSlot() // platform provisioning needs a deployment worker slot
 		err := r.o.cfg.ReconcileResources(ctx, r.dep, svc, env, r.jobCfg, func(msg string) { r.event(ctx, "", msg); r.logf(ctx, "%s", msg) })
-		unpark()
+		if err == nil {
+			err = unpark(ctx)
+		}
+		release()
 		if err != nil {
 			return err
 		}
@@ -317,7 +334,7 @@ func (r *run) execute(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("could not load the service's variables: %w", err)
 	}
-	r.red = r.red.Add(red...).Relax(vars)
+	r.red = r.red.AddFromEnv(red, vars)
 	r.vars = vars
 	if r.configFiles, err = r.loadConfigFiles(ctx, svc, env); err != nil {
 		return err
@@ -375,22 +392,22 @@ func (r *run) execute(ctx context.Context) error {
 	}
 
 	if svc.Source.Type == core.SourceWorker {
-		unpark := r.o.park() // the database must be able to deploy even with one worker slot
-		err := waitWorkerDatabases(ctx, r.os, svc, env, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll)
-		unpark()
+		err := waitWorkerDatabases(ctx, r.os, svc, env, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll, r.o.parkSlot)
 		if err != nil {
 			return err
 		}
 	}
 
 	if svc.Source.Type != core.SourceWorker && svc.Source.Type != core.SourceDatabase {
-		err := waitLinkedDatabases(ctx, r.os, svc, env, r.o.cfg.PullTimeout+r.o.cfg.RunTimeout, r.o.cfg.BuildTimeout, r.o.cfg.CancelPoll, r.o.park, func(msg string) { r.event(ctx, "", msg) })
+		err := waitLinkedDatabases(ctx, r.os, svc, env, r.o.cfg.PullTimeout+r.o.cfg.RunTimeout, r.o.cfg.BuildTimeout, r.o.cfg.CancelPoll, r.o.cfg.Now, r.o.parkSlot, func(msg string) { r.event(ctx, "", msg) })
 		if err != nil {
 			return err
 		}
 	}
-	if err := r.waitVolumeOwner(ctx); err != nil {
-		return err
+	if !waitedOwner {
+		if err := r.waitVolumeOwner(ctx); err != nil {
+			return err
+		}
 	}
 
 	if r.dep.Trigger == core.TriggerMigrate {
@@ -979,7 +996,7 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 		}
 	} else {
 		if together {
-			if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB, only); err == nil {
+			if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB*n, only); err == nil {
 				only = []string{first[0].ID}
 			}
 		}
@@ -1134,12 +1151,12 @@ func (r *run) legacyVolumeNode(ctx context.Context) (string, error) {
 	}
 }
 
-// pinVolumes records the node a copy of a service with volumes got a container on.
+// pinVolumes records the node a copy of a service with its own volumes got a container on.
 func (r *run) pinVolumes(ctx context.Context, node string) {
 	r.mu.Lock()
 	same := r.volPin == node
 	r.mu.Unlock()
-	if len(r.svc.Volumes) == 0 || same {
+	if !r.svc.HasOwnVolumes() || same {
 		return
 	}
 	if err := r.os.SetVolumeNode(context.WithoutCancel(ctx), r.svc.ID, r.env.ID, node); err != nil {
@@ -1841,22 +1858,38 @@ func (r *run) confirmBeforeLive(ctx context.Context) (context.Context, error) {
 	if doms, err := r.os.Domains(ctx, r.svc.ID, r.env.ID); err == nil && len(doms) == 0 && r.svc.Source.Type != core.SourceDatabase {
 		return ctx, nil
 	}
-	unpark := r.o.park() // waiting for an ingress must not hold a worker slot
+	unpark, release := r.o.parkSlot() // waiting for an ingress must not hold a worker slot
+	defer release()
 	err := r.confirmBeforeDrain(ctx)
-	unpark()
 	if errors.Is(err, errConfirmTimeout) {
+		if uerr := unpark(ctx); uerr != nil {
+			if r.o.shuttingDown() && errors.Is(context.Cause(ctx), context.Canceled) {
+				ctx = context.WithoutCancel(ctx)
+				r.event(ctx, "", "Warning: the panel is shutting down before every ingress node confirmed the new routes. The deployment is marked live anyway; the routes are written on every node.")
+				return ctx, nil
+			}
+			return ctx, uerr
+		}
 		r.event(ctx, "", fmt.Sprintf("Warning: not every connected ingress node confirmed the new routes within %s. The deployment is marked live anyway; an ingress that has not caught up answers the not-ready page for this service until it does.", r.o.cfg.ConfirmTimeout))
 		return ctx, nil
 	}
-	if err != nil && ctx.Err() != nil {
-		cause := context.Cause(ctx)
-		if !errors.Is(cause, errServiceStopped) && !errors.Is(cause, errEnvironmentStopped) && !errors.Is(cause, errServicePaused) {
+	if err != nil {
+		if ctx.Err() != nil && r.o.shuttingDown() && errors.Is(context.Cause(ctx), context.Canceled) {
 			ctx = context.WithoutCancel(ctx)
 			r.event(ctx, "", "Warning: the panel is shutting down before every ingress node confirmed the new routes. The deployment is marked live anyway; the routes are written on every node.")
 			return ctx, nil
 		}
+		return ctx, err
 	}
-	return ctx, err
+	if uerr := unpark(ctx); uerr != nil {
+		if r.o.shuttingDown() && errors.Is(context.Cause(ctx), context.Canceled) {
+			ctx = context.WithoutCancel(ctx)
+			r.event(ctx, "", "Warning: the panel is shutting down before every ingress node confirmed the new routes. The deployment is marked live anyway; the routes are written on every node.")
+			return ctx, nil
+		}
+		return ctx, uerr
+	}
+	return ctx, nil
 }
 
 // confirmedNow is the non-blocking check between rolling batches: after one more push, are
@@ -2051,6 +2084,12 @@ func (r *run) rolling(ctx context.Context) error {
 		r.mu.Unlock()
 		r.event(ctx, "", fmt.Sprintf("Batch %d of %d is serving traffic.", b+1, nb))
 		if b == nb-1 {
+			if nOld == 0 {
+				var err error
+				if ctx, err = r.confirmBeforeLive(ctx); err != nil {
+					return err
+				}
+			}
 			if err := r.to(ctx, core.DeployLive, "Deployment is live."); err != nil {
 				return err
 			}
@@ -2140,15 +2179,26 @@ func (r *run) recreate(ctx context.Context) error {
 		if err := r.applyRoutes(ctx, changes); err != nil {
 			return err
 		}
-		unpark := r.o.park() // waiting for an ingress must not hold a worker slot
+		unpark, release := r.o.parkSlot() // waiting for an ingress must not hold a worker slot
 		err := r.confirmBeforeDrain(ctx)
-		unpark()
 		if errors.Is(err, errConfirmTimeout) {
+			if uerr := unpark(ctx); uerr != nil {
+				release()
+				return uerr
+			}
+			release()
 			// The new version cannot start next to the old one (one copy of a volume), and
 			// the service is down during a recreate anyway: go on, loudly.
 			r.event(ctx, "", fmt.Sprintf("Warning: not every connected ingress node confirmed the routes within %s. Stopping the previous version anyway (recreate strategy); an ingress that has not caught up returns errors for this service until it does.", r.o.cfg.ConfirmTimeout))
 		} else if err != nil {
+			release()
 			return err
+		} else {
+			if uerr := unpark(ctx); uerr != nil {
+				release()
+				return uerr
+			}
+			release()
 		}
 		takeLeftovers()
 		if err := r.stopOld(append(old, leftovers...)); err != nil {
@@ -2445,6 +2495,89 @@ func (r *run) failureNote() string {
 	return ""
 }
 
+// failShutdown marks a deployment failed on graceful panel shutdown and queues one
+// restart-retry (matching startup recovery) when nothing new was kept serving. It reports
+// whether a terminal status was persisted (false leaves the journal entry for startup recovery).
+func (r *run) failShutdown(wctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(wctx), r.o.cfg.RouteTimeout+30*time.Second)
+	defer cancel()
+	r.revertRoutes(ctx)
+	r.cleanupNew(core.InstanceFailed)
+	if r.status.Terminal() {
+		return true
+	}
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(wctx), 5*time.Second)
+	defer scancel()
+	r.mu.Lock()
+	keptServing := len(r.serving)
+	news := make([]core.Instance, len(r.newInsts))
+	for i, inst := range r.newInsts {
+		news[i] = *inst
+	}
+	r.mu.Unlock()
+
+	var fresh *core.Deployment
+	var retry *core.Deployment
+	if keptServing == 0 {
+		if d, err := r.os.Deployment(sctx, r.dep.ID); err == nil {
+			fresh = d
+			svc := r.svc
+			if svc == nil {
+				svc, _ = r.os.Service(sctx, d.ServiceID)
+			}
+			retry = r.o.planRetry(sctx, r.os, d, svc, news)
+		}
+	}
+	baseMsg := r.red.String(humanize(errors.New("the panel shut down while this deployment was in progress"))) + r.failureNote()
+	var msg string
+	var retried bool
+	err := r.o.store.Tx(sctx, func(tx store.Store) error {
+		txo := tx.Org(r.dep.OrgID)
+		cur, err := txo.Deployment(sctx, r.dep.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Status != r.status {
+			return core.ErrConflict
+		}
+		if retry != nil {
+			if cerr := txo.CreateDeployment(sctx, retry); cerr != nil {
+				r.o.log.Warn("queue retry of interrupted deployment", "deployment", r.dep.ID, "err", cerr)
+			} else {
+				retried = true
+			}
+		}
+		msg = baseMsg
+		if retried {
+			msg += " The deployment will be retried once."
+		}
+		return txo.UpdateDeploymentStatus(sctx, r.dep.ID, r.status, core.DeployFailed, msg, r.now())
+	})
+	if err != nil {
+		if d, gerr := r.os.Deployment(sctx, r.dep.ID); gerr == nil && d.Status == core.DeployCancelled {
+			r.event(sctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
+			r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployCancelled})
+			r.progress(core.DeployCancelled)
+			return true
+		}
+		r.o.log.Error("mark deployment failed", "deployment", r.dep.ID, "err", err)
+		return false
+	}
+	r.status = core.DeployFailed
+	r.logStatus(sctx, core.DeployFailed, msg)
+	r.event(sctx, core.DeployFailed, msg)
+	r.finished(core.DeployFailed, msg)
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployFailed})
+	r.o.log.Info("deployment failed", "deployment", r.dep.ID, "reason", msg)
+	if retried {
+		if fresh == nil {
+			fresh = r.dep
+		}
+		r.o.announceRetry(sctx, r.os, fresh, retry)
+	}
+	return true
+}
+
 func (r *run) fail(cause error) {
 	ctx, cancel := context.WithTimeout(context.Background(), r.o.cfg.RouteTimeout+30*time.Second)
 	defer cancel()
@@ -2518,13 +2651,10 @@ func (r *run) recordExtra(ctx context.Context, inst *core.Instance, node core.No
 	return nil
 }
 
-// noteRunResult puts what the agent reported about the new container on the timeline: a run-as
-// user an older agent did not apply, and image VOLUME paths with no named volume behind them.
-// Neither is an error; both are things the owner would otherwise not see.
+// noteRunResult puts what the agent reported about the new container on the timeline:
+// image VOLUME paths with no named volume behind them. Not an error; something the owner
+// would otherwise not see.
 func (r *run) noteRunResult(ctx context.Context, node core.Node, inst *core.Instance, run *agentpb.RunContainerResult) {
-	if want := r.svc.User; want != "" && run.GetRunUser() != want {
-		r.event(ctx, "", fmt.Sprintf("Node %s did not apply the service's user setting (its agent is too old), so instance %s runs as the image's user. Upgrade the node's agent.", nodeName(node), shortInstance(inst.ID)))
-	}
 	// Managed databases lay out their own storage; the note is for services the owner defines.
 	if paths := run.GetImageVolumes(); len(paths) > 0 && r.svc.Source.DatabaseKind == "" && r.svc.Platform == "" {
 		r.imageVolumesOnce.Do(func() { r.event(ctx, "", imageVolumesEvent(paths)) })

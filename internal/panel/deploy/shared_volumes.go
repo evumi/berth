@@ -87,19 +87,44 @@ func (r *run) waitVolumeOwner(ctx context.Context) error {
 	if poll <= 0 {
 		poll = time.Second
 	}
-	grace := 30 * poll
+	grace := min(30*time.Second, 30*poll)
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
-	started := time.Now()
+	started := r.o.cfg.Now()
 	last := started
 	var running time.Duration
-	announced, parked := false, false
+	announced := false
+	var unpark func(context.Context) error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for {
 		node, err := ownerVolumeNode(ctx, r.os, ownerID, r.env.ID)
 		if err != nil {
 			return fmt.Errorf("could not load the node of the shared volume: %w", err)
 		}
+		removedPin := ""
 		if node != "" {
+			n, nerr := r.o.store.System().Node(ctx, node)
+			switch {
+			case errors.Is(nerr, core.ErrNotFound) || nerr == nil && !n.Worker && n.CertSerial == "":
+				// The owner's volume pin points at a removed node. Wait if the owner is deploying
+				// (about to re-pin on a live node), or fail clearly once grace expires.
+				removedPin = node
+				node = ""
+			case nerr != nil:
+				return fmt.Errorf("could not load node %s: %w", node, nerr)
+			}
+		}
+		if node != "" {
+			if unpark != nil {
+				if err := unpark(ctx); err != nil {
+					return fmt.Errorf("waiting for %s: %w", owner, err)
+				}
+			}
 			gen, err := r.os.VolumeGeneration(ctx, ownerID, r.env.ID)
 			if err != nil {
 				return fmt.Errorf("could not load the shared volume's generation: %w", err)
@@ -116,7 +141,7 @@ func (r *run) waitVolumeOwner(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("could not load the deployments of %s: %w", owner, err)
 		}
-		now := time.Now()
+		now := r.o.cfg.Now()
 		waited := now.Sub(started)
 		switch {
 		case len(newest) > 0 && newest[0].Status == core.DeployFailed:
@@ -128,14 +153,15 @@ func (r *run) waitVolumeOwner(ctx context.Context) error {
 				announced = true
 				r.event(ctx, "", fmt.Sprintf("Waiting for %s to create volume %s, which this service mounts, in this environment", owner, vol))
 			}
-			if !parked {
-				parked = true
-				defer r.o.park()() // the owner must be able to deploy even with one worker slot
-			}
 			if newest[0].Status != core.DeployQueued {
 				running += now.Sub(last)
 			}
 		case waited >= grace:
+			if removedPin != "" {
+				msg := fmt.Sprintf("volume %s is shared from %s, whose volumes were on node %s, which has been removed; deploy %s first (it starts on a new, empty volume), then this service", vol, owner, removedPin, owner)
+				r.event(ctx, "", "Not starting: "+msg)
+				return errors.New(msg)
+			}
 			msg := fmt.Sprintf("volume %s is shared from %s, which has not run in this environment, so the volume does not exist here yet: deploy %s first, then this service", vol, owner, owner)
 			r.event(ctx, "", "Not starting: "+msg)
 			return errors.New(msg)
@@ -145,6 +171,9 @@ func (r *run) waitVolumeOwner(ctx context.Context) error {
 			msg := fmt.Sprintf("gave up waiting for %s to create volume %s after %s (%s of it deploying)", owner, vol, waited.Round(time.Second), running.Round(time.Second))
 			r.event(ctx, "", "Not starting: "+msg)
 			return errors.New(msg)
+		}
+		if unpark == nil {
+			unpark, release = r.o.parkSlot() // park during both grace and active owner waits so the owner can take a slot
 		}
 		select {
 		case <-ctx.Done():

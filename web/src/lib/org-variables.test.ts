@@ -30,7 +30,11 @@ describe('org variable form', () => {
   })
   it('validates key, value, environment class and scope', () => {
     expect(formError({ ...formOf(), key: 'BERTH_X', value: 'v' })).toBe('key')
+    expect(formError({ ...formOf(), key: 'berth_x', value: 'v' })).toBe('key')
     expect(formError({ ...formOf(), key: '1X', value: 'v' })).toBe('key')
+    expect(formError({ ...formOf(), key: 'bad key', value: 'v' })).toBe('key')
+    expect(formError({ ...formOf(), key: 'discovery.type', value: 'v' })).toBeNull()
+    expect(formError({ ...formOf(), key: 'my-var', value: 'v' })).toBeNull()
     expect(formError({ ...formOf(), key: 'X' })).toBe('value')
     expect(formError({ ...formOf(), key: 'X', value: 'v', production: false })).toBe('class')
     expect(formError({ ...formOf(), key: 'X', value: 'v', allProjects: false })).toBe('scope')

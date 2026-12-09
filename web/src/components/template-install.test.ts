@@ -1,7 +1,7 @@
 import { Bird, Package, Waypoints } from 'lucide-react'
 import { describe, expect, it } from 'vitest'
 import type { TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
-import { defaultDBChoiceMode, isDBChoiceMissing, templateIcon } from './template-install'
+import { defaultDBChoiceMode, isDBChoiceMissing, templateIcon, templateVariableHint } from './template-install'
 
 const existing: TemplateDatabase = { name: 'db', kind: 'postgres', link_to: ['app'], env_prefix: 'DATABASE', bind: 'existing' }
 const either: TemplateDatabase = { name: 'db2', kind: 'redis', link_to: ['app'], env_prefix: 'CACHE', bind: 'either' }
@@ -51,5 +51,17 @@ describe('templateIcon', () => {
     expect(templateIcon({ id: 'brand-new', icon: 'brand-new' })).toBe(Package)
     expect(templateIcon({ id: 'x', icon: '' })).toBe(Package)
     expect(templateIcon({ id: 'constructor', icon: 'toString' })).toBe(Package)
+  })
+})
+
+describe('templateVariableHint', () => {
+  const derivedFrom = (from: string) => `Derived from ${from}`
+  it('appends the derived source for bcrypt variables with from', () => {
+    expect(templateVariableHint('Admin hash', { generate: 'bcrypt', from: 'ADMIN_PASSWORD' }, derivedFrom)).toBe('Admin hash · Derived from ADMIN_PASSWORD')
+    expect(templateVariableHint('', { generate: 'bcrypt', from: 'ADMIN_PASSWORD' }, derivedFrom)).toBe('Derived from ADMIN_PASSWORD')
+  })
+  it('leaves non-bcrypt or sourceless variables unchanged', () => {
+    expect(templateVariableHint('Admin pass', { generate: 'password' }, derivedFrom)).toBe('Admin pass')
+    expect(templateVariableHint('Admin hash', { generate: 'bcrypt' }, derivedFrom)).toBe('Admin hash')
   })
 })

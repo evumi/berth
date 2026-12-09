@@ -65,7 +65,7 @@ func (b *Box) RevealOrgVariable(ctx context.Context, os store.OrgStore, id strin
 
 // orgRef matches an explicit reference to an org variable inside an environment or service
 // variable's value: ${{ org.NAME }}.
-var orgRef = regexp.MustCompile(`\$\{\{\s*org\.([A-Za-z_][A-Za-z0-9_]{0,127})\s*\}\}`)
+var orgRef = regexp.MustCompile(`\$\{\{\s*org\.([A-Za-z_][A-Za-z0-9_.-]{0,127})\s*\}\}`)
 
 // orgLayer is the org variables a service sees in env, decrypted on demand. Only variables
 // whose scope and environment class admit the service are ever decrypted.

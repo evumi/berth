@@ -85,7 +85,7 @@ func New(c Config) *Guard {
 	return &Guard{cfg: c, last: map[string]time.Time{}}
 }
 
-// Run checks until ctx ends.
+// Run checks until ctx ends and waits for in-flight cleanups to finish.
 func (g *Guard) Run(ctx context.Context) {
 	t := time.NewTicker(g.cfg.Interval)
 	defer t.Stop()
@@ -93,6 +93,7 @@ func (g *Guard) Run(ctx context.Context) {
 		g.Check(ctx)
 		select {
 		case <-ctx.Done():
+			g.wg.Wait()
 			return
 		case <-t.C:
 		}
@@ -108,6 +109,17 @@ func (g *Guard) Check(ctx context.Context) {
 		g.cfg.Log.Warn("disk guard: list nodes", "err", err)
 		return
 	}
+	present := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		present[n.ID] = true
+	}
+	g.mu.Lock()
+	for id := range g.last {
+		if !present[id] {
+			delete(g.last, id)
+		}
+	}
+	g.mu.Unlock()
 	now := g.cfg.Now()
 	for _, n := range nodes {
 		total, free, ok := g.cfg.Disk(n.ID)
@@ -115,7 +127,8 @@ func (g *Guard) Check(ctx context.Context) {
 			continue
 		}
 		g.mu.Lock()
-		due := now.Sub(g.last[n.ID]) >= g.cfg.Cooldown
+		last, seen := g.last[n.ID]
+		due := !seen || now.Sub(last) >= g.cfg.Cooldown
 		if due {
 			g.last[n.ID] = now
 		}
@@ -123,13 +136,15 @@ func (g *Guard) Check(ctx context.Context) {
 		if !due {
 			continue
 		}
-		g.cfg.Log.Warn("node disk is low; cleaning unused images ahead of schedule", "node", n.ID, "name", n.Name, "disk", Describe(total, free))
+		diskDesc := Describe(total, free)
 		// A cleanup can take minutes; it must not hold up the check of the other nodes.
 		g.wg.Go(func() {
 			if err := g.cfg.Clean(ctx, n.ID); errors.Is(err, ErrCleanupDisabled) {
-				g.cfg.Log.Warn("node disk is low but node cleanup is disabled; no images were deleted", "node", n.ID, "name", n.Name)
+				g.cfg.Log.Warn("node disk is low but node cleanup is disabled; no images were deleted", "node", n.ID, "name", n.Name, "disk", diskDesc)
 			} else if err != nil {
-				g.cfg.Log.Warn("disk guard: image cleanup", "node", n.ID, "err", err)
+				g.cfg.Log.Warn("disk guard: image cleanup", "node", n.ID, "name", n.Name, "disk", diskDesc, "err", err)
+			} else {
+				g.cfg.Log.Warn("node disk is low; cleaned unused images ahead of schedule", "node", n.ID, "name", n.Name, "disk", diskDesc)
 			}
 		})
 	}

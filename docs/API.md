@@ -420,7 +420,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?}]`, one entry per non-deleted environment (see below) |
-| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, entrypoint, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. `entrypoint` is an argv (no shell; at most 64 arguments of 4 KiB, a non-empty program): it replaces the image's entrypoint and `command` becomes its arguments; empty uses the image's. It is passed to the agent as the container's entrypoint, so a node agent that predates it refuses the start ("service config refused"). Jobs (predeploy, cron) keep the image's entrypoint. Does not deploy. |
+| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, entrypoint, user, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. `entrypoint` is an argv (no shell; at most 64 arguments of 4 KiB, a non-empty program): it replaces the image's entrypoint and `command` becomes its arguments; empty uses the image's. It is passed to the agent as the container's entrypoint, so a node agent that predates it refuses the start ("service config refused"). Predeploy and cron command jobs receive the service's files, entrypoint and user. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available, engines?}], next: ""}` (below); `engines` lists the distinct container engines of the region's nodes (`docker`, `podman`), sorted |
 | GET | `/orgs/{org}/services/{service}/placement?environment=` | viewer: placement plan for the saved `deployment_regions` (below); environment defaults to production |
@@ -501,8 +501,9 @@ Service body rules:
   `uid[:gid]` or `name[:group]` (a name as the image's `/etc/passwd` and `/etc/group` define it).
   Letters, digits, `_`, `.`, `-` only; otherwise 422 `user`. It is passed to the engine as a
   field, never through a shell, and set with `PATCH` like `command`. Compose `user:` fills it.
-  An agent that predates it ignores it: the deployment notes that on its timeline and the
-  container runs as the image's user. The terminal runs as the container's user.
+  A node agent without `Hello.service_config` refuses the start ("service config refused:
+  upgrade this node agent"), so a service with `user` never silently runs as the image's user.
+  The terminal runs as the container's user.
 - `source`: `{type: git, repo_url, branch?, subdir?, dockerfile_path?}` or
   `{type: image, image, registry_credential_id?}`; fields of the other type are dropped.
   Only owners can attach or change an image pull credential. It must belong to the same org
@@ -934,6 +935,8 @@ while the volume pin is on that node.
 | GET | `/orgs/{org}/environments/{env}/services/{service}/files` | the service's config files in that environment (below): list of `{id, environment_id, service_id, path, mode, uid, gid, size, updated_at, updated_by}`, never the content |
 | PUT | `/orgs/{org}/environments/{env}/services/{service}/files` | member (same write rules as variables): `{path, content, mode?, uid?, gid?}` creates or replaces the file at `path` → 200 the stored row (no content). `mode` defaults to `0444` (an integer, e.g. `416` for `0640`), `uid`/`gid` to 0 |
 | DELETE | `/orgs/{org}/environments/{env}/services/{service}/files/{file}` | member → 204 |
+| POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...], from_service_id?, to_service_id?}` copies selected keys server side in the same project. Supply both service IDs to copy effective source-service values into the target service, including within one environment. Service overrides take precedence over environment-wide values. Hidden platform services are unavailable. Values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
+| POST | `/orgs/{org}/environments/{env}/variables/{variable}/reveal` | member: `{id,value}` for this exact saved variable; session/CSRF, 20 requests/5 min/user, `no-store`, value-free audit. List/write responses still omit values. The UI keeps the value only in local state and hides it after 60 s, on hidden tab, scope change or unmount. |
 
 **Config files.** A service can bring up to 16 files (64 KiB each, 256 KiB in total) that the
 panel writes into the container's own filesystem before it starts: for apps that are configured
@@ -955,8 +958,6 @@ agent that predates them refuses the start with "service config refused: upgrade
 agent", so a service is never started without its files (the same refusal applies to a service with a `user` or an `entrypoint`). CLI: `berth service-file list|set|delete`
 (`set` takes `--path`, `--content` or `--content-file`, `--mode` in octal, `--uid`, `--gid`).
 Bearer scopes: `variables:read` / `variables:write`.
-| POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...], from_service_id?, to_service_id?}` copies selected keys server side in the same project. Supply both service IDs to copy effective source-service values into the target service, including within one environment. Service overrides take precedence over environment-wide values. Hidden platform services are unavailable. Values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
-| POST | `/orgs/{org}/environments/{env}/variables/{variable}/reveal` | member: `{id,value}` for this exact saved variable; session/CSRF, 20 requests/5 min/user, `no-store`, value-free audit. List/write responses still omit values. The UI keeps the value only in local state and hides it after 60 s, on hidden tab, scope change or unmount. |
 
 Keys: `^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`, not starting with `BERTH_` (any case). Dots and dashes allow names such as OpenSearch's `discovery.type`; they are passed to the container as written, but a dotted name cannot be referenced as `${KEY}` in a compose file, and it is not passed to builds as a build secret or build variable. Values up to 64 KiB.
 `last4` is the last 4 characters of values of 20 characters or more, the last 2 for 12–19, and
@@ -2338,7 +2339,7 @@ they were). A browser already signed in as a member keeps that login.
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, category?, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session, image?}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|password_symbols\|secret\|uuid\|base64\|bcrypt, from?, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped. `category` is optional, one of `ai, analytics, automation, cms, communication, database, development, files, finance, identity, media, monitoring, productivity, search, security, other` (a built-in template or a custom install with any other value is refused; in the remote catalog an unknown value is dropped with a warning, so a later catalog may add categories). The remote catalog is decoded leniently: a field this panel version does not know is ignored (the built-in catalog and custom installs stay strict), so a catalog may add fields once panels that tolerate them are out. Integrity does not depend on the decoder: the pointer (signed when required) names the catalog's sha256 and size |
-| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); a generated `password` is 24 alphanumeric characters and always contains an upper-case letter, a lower-case letter and a digit (so an application's password policy accepts it; database passwords follow the same rule); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, public_ports?, warnings}`. Secrets marked `generate` are created server side (given values win); a generated `password` is 24 alphanumeric characters and always contains an upper-case letter, a lower-case letter and a digit (so an application's password policy accepts it; database passwords follow the same rule); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
 | POST | `/orgs/{org}/projects/{project}/custom-template` | platform admin (403 otherwise; bearer scope `platform:admin`): install a template that is not in any catalog. `{template: "<template YAML>", variables?, databases?, registry_credentials?, variable_environment?}` (the last four exactly as above) → 201 / `?dry_run=true` 200 like the catalog install. The document goes through the same strict loader as the built-in catalog (unknown fields, unpinned images, bad `category`, bad `from`, ... are 422 `field: template` with the loader's own message) and the same installer, quota and plan checks. The whole body is limited to 256 KiB (413). The project is looked up in the org first (404). Audited as `service.create` with `custom_template: true` in the metadata, never a value. The CLI is `berth project install-custom-template --template-file FILE [--dry-run true]` |
 
 Template image services automatically select the organization's saved pull credential when
@@ -2672,8 +2673,10 @@ Service overview and project/service cards expose visit links only for a live de
 
 - No value is decrypted here (rule 3; values come only from `.../reveal`): `user` and
   `database` are the generated defaults (`app`/`app` for Postgres and MySQL, `default`/`0` for
-  Redis, `root`/`admin` for MongoDB, empty for libSQL; a MongoDB created with an application
-  database reports `app`, and its `url_template` names it), `password_variable` names the database
+  Redis, `root`/empty for MongoDB — its application database is stored in the encrypted
+  `MONGO_INITDB_DATABASE` variable, so `internal.database` is empty and `url_template` carries
+  `<MONGO_INITDB_DATABASE>` when present; `.../reveal` returns the real name — and empty for
+  libSQL), `password_variable` names the database
   service's variable that holds the password (`POSTGRES_PASSWORD`, `MYSQL_PASSWORD`,
   `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_PASSWORD`; for libSQL the auth token,
   `LIBSQL_AUTH_TOKEN`), and `url_template` is the connection URL with the literal placeholder
@@ -2888,8 +2891,8 @@ process environment (unset variables become empty and are reported).
   referenced as `${KEY}` in compose interpolation. Other names that do not match
   `^[A-Za-z_][A-Za-z0-9_.-]*$` are dropped with a warning.
 - Every other key is a warning naming the key and why: `privileged`, `cap_add`, `devices`,
-  `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `configs`, `restart`,
-  `user`, `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
+  `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `restart`,
+  `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
   compose are a 422.
 - Services retain compatibility aliases by service slug: a compose name that is not a valid slug
   (`my_db`) is renamed (`my-db`) with a warning.

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -26,56 +27,55 @@ var teardownIDRE = regexp.MustCompile(`^[a-z]+_[a-z0-9]{1,64}$`)
 // svc_<org slug, 5-8 [a-z0-9]>_<6 base32>. Still no '-', so the prefix stays exact.
 var teardownServiceIDRE = regexp.MustCompile(`^(?:[a-z]+_[a-z0-9]{1,64}|svc_[a-z0-9]{5,8}_[a-z2-7]{6})$`)
 
+// ttlSet records short-lived string marks (removed instances, panel-stopped containers) and
+// prunes expired entries on write.
+type ttlSet struct {
+	mu      sync.Mutex
+	entries map[string]time.Time
+}
+
+func (s *ttlSet) add(key string, ttl time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = map[string]time.Time{}
+	}
+	now := time.Now()
+	for id, at := range s.entries {
+		if now.Sub(at) > ttl {
+			delete(s.entries, id)
+		}
+	}
+	s.entries[key] = now
+}
+
+func (s *ttlSet) has(key string, ttl time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at, ok := s.entries[key]
+	return ok && time.Since(at) <= ttl
+}
+
+func (s *ttlSet) delete(key string) {
+	s.mu.Lock()
+	delete(s.entries, key)
+	s.mu.Unlock()
+}
+
 // removedTTL is how long a removed instance id refuses RunContainer: longer than the command
 // cache (10 min), so no duplicate of the start can arrive after it.
 const removedTTL = time.Hour
 
-func (r *Runtime) markRemoved(instanceID string) {
-	r.removedMu.Lock()
-	defer r.removedMu.Unlock()
-	if r.removed == nil {
-		r.removed = map[string]time.Time{}
-	}
-	now := time.Now()
-	for id, at := range r.removed {
-		if now.Sub(at) > removedTTL {
-			delete(r.removed, id)
-		}
-	}
-	r.removed[instanceID] = now
-}
-
-func (r *Runtime) wasRemoved(instanceID string) bool {
-	r.removedMu.Lock()
-	defer r.removedMu.Unlock()
-	at, ok := r.removed[instanceID]
-	return ok && time.Since(at) <= removedTTL
-}
+func (r *Runtime) markRemoved(instanceID string)     { r.removed.add(instanceID, removedTTL) }
+func (r *Runtime) wasRemoved(instanceID string) bool { return r.removed.has(instanceID, removedTTL) }
 
 // panelStoppedTTL is how long a stop by the panel refuses the start-up check's restart of a
 // cleanly exited container: the removal that follows a cancelled deployment comes within seconds.
 const panelStoppedTTL = 5 * time.Minute
 
-func (r *Runtime) markPanelStopped(instanceID string) {
-	r.removedMu.Lock()
-	defer r.removedMu.Unlock()
-	if r.panelStopped == nil {
-		r.panelStopped = map[string]time.Time{}
-	}
-	now := time.Now()
-	for id, at := range r.panelStopped {
-		if now.Sub(at) > panelStoppedTTL {
-			delete(r.panelStopped, id)
-		}
-	}
-	r.panelStopped[instanceID] = now
-}
-
+func (r *Runtime) markPanelStopped(instanceID string) { r.panelStopped.add(instanceID, panelStoppedTTL) }
 func (r *Runtime) wasPanelStopped(instanceID string) bool {
-	r.removedMu.Lock()
-	defer r.removedMu.Unlock()
-	at, ok := r.panelStopped[instanceID]
-	return ok && time.Since(at) <= panelStoppedTTL
+	return r.panelStopped.has(instanceID, panelStoppedTTL)
 }
 
 // RemoveInstance force-removes every managed container of the instance. It holds the instance's

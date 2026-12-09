@@ -201,6 +201,10 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		r.unhealthySince = time.Time{}
 		r.nextRestart = time.Time{}
 		r.failures, r.holding = 0, false
+		r.exhausted = false
+		r.spentReason = ""
+		r.attempts = nil
+		r.reasonKind = reasonNone
 		o.recoverMu.Unlock()
 		o.setHealthReason(ctx, os, i, "") // passing again: the console shows it healthy
 		// A background service (no port) has no traffic to restore.
@@ -237,6 +241,13 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		if spent != "" && !stopped {
 			return spent // the budget ran out: that is what the operator must act on
 		}
+		if !stopped {
+			o.recoverMu.Lock()
+			if cur := o.recoveries[i.ID]; cur == r && cur.reasonKind == reasonNone {
+				cur.reasonKind = reasonProbeFailed
+			}
+			o.recoverMu.Unlock()
+		}
 		return runtimeFailureReason(outcome, stopped, last)
 	}
 	if i.Weight == 0 || i.BackendAddr == "" || stopped {
@@ -268,7 +279,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if stopped || !due || outcome == "restarting" || ctx.Err() != nil {
 		return
 	}
-	n, ok, report := o.reserveAttempt(i.ID)
+	n, ok, report := o.reserveAttempt(i.ID, false)
 	if !ok {
 		if report {
 			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is still unhealthy: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.", i.ID, n, o.cfg.RecoverWindow))
@@ -282,7 +293,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	result, err = call()
 	o.markRestarting(i.NodeID, i.ID, i.ContainerID, o.cfg.Now().Add(restartWindow))
 	o.recoverMu.Lock()
-	r.nextRestart = o.cfg.Now().Add(max(o.recoveryDelayUnlocked(r), time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second))
+	r.nextRestart = o.cfg.Now().Add(max(o.recoveryDelayLocked(r), time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second))
 	o.recoverMu.Unlock()
 	if err != nil {
 		o.refundAttempt(i.ID)
@@ -297,16 +308,6 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	} else {
 		o.refundAttempt(i.ID)
 	}
-}
-
-func (o *Orchestrator) recoveryDelayUnlocked(r *recovery) time.Duration {
-	d := o.cfg.RecoverGrace
-	for _, at := range r.attempts {
-		if o.cfg.Now().Sub(at) < o.cfg.RecoverWindow {
-			d *= 4
-		}
-	}
-	return d
 }
 
 // UnhealthyInstances returns, by instance id, when runtime health checks of each instance

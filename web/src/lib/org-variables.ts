@@ -1,3 +1,4 @@
+import { validVarKey } from './form'
 import type { OrgVariable, OrgVariableInput, OrgVariableTarget } from './types'
 
 /** The form state of one org variable. The value is typed here and never cached. */
@@ -41,8 +42,7 @@ export function inputOf(f: OrgVariableForm, existing?: OrgVariable): OrgVariable
 }
 
 export function formError(f: OrgVariableForm, existing?: OrgVariable): 'key' | 'value' | 'class' | 'scope' | null {
-  if (!existing && !/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(f.key)) return 'key'
-  if (!existing && /^berth_/i.test(f.key)) return 'key'
+  if (!existing && !validVarKey(f.key)) return 'key'
   if (!existing && f.value === '') return 'value'
   if (!f.production && !f.previews) return 'class'
   if (!f.allProjects && f.project_ids.length === 0 && f.service_ids.length === 0) return 'scope'

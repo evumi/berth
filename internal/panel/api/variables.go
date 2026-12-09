@@ -102,7 +102,7 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 		f := "items[" + itoa(i) + "]"
 		switch {
 		case !validVarKey(it.Key):
-			s.writeError(w, r, invalid(f+".key", "keys match ^[A-Za-z_][A-Za-z0-9_.-]{0,127}$ and must not start with BERTH_"))
+			s.writeError(w, r, invalid(f+".key", varKeyErrMessage))
 			return
 		case it.Value == nil:
 			s.writeError(w, r, invalid(f+".value", "value is required"))

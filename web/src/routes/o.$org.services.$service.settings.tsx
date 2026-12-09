@@ -13,7 +13,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, Database, GitBranch, Globe, Info, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/lib/types'
+import { ownVolumes, type DuckDB, type DuckDBStorage, type DuckDBWriter, type Service, type Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
@@ -596,7 +596,7 @@ function SettingsTab() {
             ))}
             {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
             {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
-            {tabMounted('resources') && me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+            {tabMounted('resources') && me.platform_admin && ownVolumes(svc).length > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
           </>
         )}
       </ServiceSettingsPanel>

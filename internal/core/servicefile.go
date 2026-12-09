@@ -19,7 +19,8 @@ const (
 
 // ServiceFile is a file the panel writes into a service's container before it starts. Like a
 // Variable it belongs to one (environment, service), is encrypted at rest and leaves the server
-// only as metadata plus a digest: the content travels to the agent over the mTLS stream.
+// only as metadata (never the content or a content digest): the content travels to the agent
+// over the mTLS stream.
 type ServiceFile struct {
 	ID            string `json:"id"`
 	OrgID         string `json:"org_id"`
@@ -69,8 +70,29 @@ func ValidateServiceFile(p string, mode, uid, gid, size int) error {
 		return fmt.Errorf("file mode must be between 0 and 0777")
 	case uid < 0 || gid < 0 || uid > 1<<31-1 || gid > 1<<31-1:
 		return fmt.Errorf("file uid and gid must not be negative")
-	case size > MaxServiceFileBytes:
+	case size < 0 || size > MaxServiceFileBytes:
 		return fmt.Errorf("a file is limited to %d KiB", MaxServiceFileBytes>>10)
+	}
+	return nil
+}
+
+// PathsOverlap reports whether clean absolute paths a and b are equal or one is an ancestor
+// directory of the other.
+func PathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// CheckServiceFileVolumes rejects a config file path that overlaps any volume mount path in
+// either direction (a file under a volume is hidden by it; a file above a volume prevents the
+// mount directory from existing).
+func CheckServiceFileVolumes(filePath string, vols []Volume) error {
+	for _, v := range vols {
+		if v.MountPath == "" {
+			continue
+		}
+		if PathsOverlap(filePath, v.MountPath) {
+			return fmt.Errorf("path %s overlaps the volume mounted at %s", filePath, v.MountPath)
+		}
 	}
 	return nil
 }

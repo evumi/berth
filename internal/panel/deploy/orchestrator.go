@@ -308,7 +308,7 @@ type Orchestrator struct {
 	nodeOps    sync.Mutex // serializes administrative online/offline transitions
 	failoverMu sync.Mutex // serializes failover queue deduplication
 	failoverWG sync.WaitGroup
-	parked     int                 // active runs waiting for route confirmations (no worker slot)
+	parked     int                 // active runs waiting for confirmations, builds, or dependencies (no worker slot)
 	kept       map[string]keptInst // old instance id -> kept running until routes are confirmed
 	runs       map[string]*run     // deployment id -> run in progress (address updates)
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
@@ -810,20 +810,62 @@ func (o *Orchestrator) stopRunsN(ctx context.Context, hold string, cause error) 
 	}, len(wait)
 }
 
+func (o *Orchestrator) shuttingDown() bool {
+	o.mu.Lock()
+	c := o.runCtx
+	o.mu.Unlock()
+	return c != nil && c.Err() != nil
+}
+
 // ---------- waiting for route confirmations ----------
 
-// park removes a waiting run from the Concurrency count, allowing ingress recovery and
-// dependency provisioning to proceed. Call the returned function when the wait is over.
-func (o *Orchestrator) park() (unpark func()) {
+// parkSlot releases a waiting run's worker slot, then admits it back under the same
+// concurrency limit when unpark is called. Defer release so early error or cancellation paths
+// always restore the parked count.
+func (o *Orchestrator) parkSlot() (unpark func(context.Context) error, release func()) {
 	o.mu.Lock()
 	o.parked++
+	parked := true
 	o.mu.Unlock()
 	o.Kick()
-	return func() {
+	release = func() {
 		o.mu.Lock()
-		o.parked--
+		if parked {
+			o.parked--
+			parked = false
+		}
 		o.mu.Unlock()
 	}
+	unpark = func(ctx context.Context) error {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			limit := o.concurrencyLimit(ctx)
+			o.mu.Lock()
+			if !parked {
+				o.mu.Unlock()
+				return nil
+			}
+			if len(o.active)-o.parked < limit {
+				o.parked--
+				parked = false
+				o.mu.Unlock()
+				return nil
+			}
+			wake := o.bcast
+			o.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wake:
+			case <-ticker.C:
+			}
+		}
+	}
+	return unpark, release
 }
 
 // keptInst is an old instance left running (draining, weight 0) because not every connected
@@ -971,49 +1013,7 @@ func (o *Orchestrator) noteAddr(instanceID, addr string) {
 // parkRemote releases a build wait's worker slot, then admits the artifact back under the
 // same concurrency limit. release balances the accounting when waiting is cancelled.
 func (o *Orchestrator) parkRemote() (resume func(context.Context) error, release func()) {
-	o.mu.Lock()
-	o.parked++
-	parked := true
-	o.mu.Unlock()
-	o.Kick()
-	release = func() {
-		o.mu.Lock()
-		if parked {
-			o.parked--
-			parked = false
-		}
-		o.mu.Unlock()
-	}
-	resume = func(ctx context.Context) error {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			limit := o.concurrencyLimit(ctx)
-			o.mu.Lock()
-			if !parked {
-				o.mu.Unlock()
-				return nil
-			}
-			if len(o.active)-o.parked < limit {
-				o.parked--
-				parked = false
-				o.mu.Unlock()
-				return nil
-			}
-			wake := o.bcast
-			o.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-wake:
-			case <-ticker.C:
-			}
-		}
-	}
-	return resume, release
+	return o.parkSlot()
 }
 
 // Bounds of the automatic deployment limit: per online node, floor and ceiling.

@@ -20,9 +20,16 @@ export function imageDigest(d: Pick<InstanceDiagnostics, 'repo_digests' | 'image
   return d.image_id ?? ''
 }
 
-/** The sandbox is gVisor's: the process list is then the sandbox's own, not the application's. */
+/** The sandbox is gVisor's: the engine only sees the sandbox's own processes, so process listing is omitted. */
 export function isGvisor(d: Pick<InstanceDiagnostics, 'runtime'>): boolean {
   return d.runtime === 'runsc'
+}
+
+/** Whether entrypoint/command were withheld for redaction, present, or left at the image default. */
+export function commandState(d: Pick<InstanceDiagnostics, 'entrypoint' | 'command' | 'command_omitted'>): 'omitted' | 'present' | 'none' {
+  if (d.command_omitted) return 'omitted'
+  if ((d.entrypoint?.length ?? 0) + (d.command?.length ?? 0) > 0) return 'present'
+  return 'none'
 }
 
 /** Cores with at most two decimals, from milli-cores. */

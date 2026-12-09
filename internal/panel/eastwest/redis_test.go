@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	agenteastwest "github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
@@ -355,5 +356,76 @@ func TestManagerRedisProbePasswordCheckPerEnvironment(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no production redis route")
+	}
+}
+
+// A forwarder node with a local replicated Redis proxy must not emit the Redis slug in both
+// Services (via withRedisRoutes) and LocalServices: agent Plan and PlanForward reject duplicate
+// aliases.
+func TestComputeRedisForwarderValidForAgentPlan(t *testing.T) {
+	const h = core.InstanceHealthy
+	services := map[string]core.Service{
+		"svc_r":   redisSvc("svc_r", "org1", "prj1", "cache"),
+		"svc_app": svc("svc_app", "org1", "prj1", "app", 3000),
+		"svc_api": svc("svc_api", "org1", "prj1", "api", 8080),
+	}
+	insts := []core.Instance{
+		member("m0", "org1", "svc_r", "env_prod", "A", "10.0.0.1:32000", 0, h),
+		member("m1", "org1", "svc_r", "env_prod", "B", "10.0.0.2:32001", 1, h),
+		// Local proxy of replicated Redis on forwarder node A:
+		member("pA", "org1", "svc_r", "env_prod", "A", "10.0.0.1:32100", -1, h),
+		member("pB", "org1", "svc_r", "env_prod", "B", "10.0.0.2:32101", -1, h),
+		// Normal local service on A and remote service on B:
+		inst("appA", "org1", "svc_app", "env_prod", "A", "10.0.0.1:3000", h, 100),
+		inst("apiB", "org1", "svc_api", "env_prod", "B", "10.0.0.2:8080", h, 100),
+	}
+	sets := Compute(Input{
+		Instances: insts,
+		Services:  services,
+		Nodes:     []string{"A", "B"},
+		Forwarder: map[string]bool{"A": true, "B": true},
+		Redis:     map[string]RedisInfo{redisKey("svc_r", "env_prod"): {Primary: 0, ProbePassword: "probe-secret"}},
+	})
+	for _, node := range []string{"A", "B"} {
+		req := &agentpb.ApplyEnvProxies{Version: "1", Envs: sets[node]}
+		if _, err := agenteastwest.Plan(req); err != nil {
+			t.Fatalf("node %s: agent Plan failed: %v", node, err)
+		}
+		fwd, err := agenteastwest.PlanForward(req)
+		if err != nil {
+			t.Fatalf("node %s: agent PlanForward failed: %v", node, err)
+		}
+		if len(fwd) == 0 {
+			t.Fatalf("node %s: expected forwarder routes", node)
+		}
+	}
+	// Verify on node A: cache is in Services (with Redis route) and NOT in LocalServices,
+	// while normal local service app IS in LocalServices.
+	if len(sets["A"]) != 1 {
+		t.Fatalf("node A envs = %d, want 1", len(sets["A"]))
+	}
+	envA := sets["A"][0]
+	for _, ls := range envA.GetLocalServices() {
+		if ls.GetAlias() == "cache" {
+			t.Fatalf("replicated Redis slug %q appeared in LocalServices", ls.GetAlias())
+		}
+	}
+	hasLocalApp := false
+	for _, ls := range envA.GetLocalServices() {
+		if ls.GetAlias() == "app" {
+			hasLocalApp = true
+		}
+	}
+	if !hasLocalApp {
+		t.Fatal("normal local service app missing from LocalServices on forwarder node A")
+	}
+	hasRedisCache := false
+	for _, s := range envA.GetServices() {
+		if s.GetAlias() == "cache" && s.GetRedis() != nil {
+			hasRedisCache = true
+		}
+	}
+	if !hasRedisCache {
+		t.Fatal("replicated Redis route for cache missing from Services on forwarder node A")
 	}
 }

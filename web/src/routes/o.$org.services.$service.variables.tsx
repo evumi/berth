@@ -252,9 +252,9 @@ function VariablesTab() {
         <Info className="size-3.5 shrink-0" />
         {t.variables.pendingDeploy}
       </p>
-      {svc.source.type !== 'database' && <InheritedVariablesCard key={env.id} org={org} svc={svc} env={env} canWrite={canWrite} />}
+      {svc.source.type !== 'database' && <InheritedVariablesCard key={`${svc.id}:${env.id}`} org={org} svc={svc} env={env} canWrite={canWrite} />}
       {svc.source.type !== 'database' && <SharedDatabasesCard org={org} svc={svc} canWrite={canLinkDB} />}
-      {svc.source.type !== 'database' && <ServiceFilesCard key={env.id} org={org} svc={svc} env={env} canWrite={canWrite} />}
+      {svc.source.type !== 'database' && svc.kind !== 'static' && <ServiceFilesCard key={`${svc.id}:${env.id}`} org={org} svc={svc} env={env} canWrite={canWrite} />}
 
       <ConfirmDialog
         open={blocker.status === 'blocked'}
@@ -306,7 +306,7 @@ function DraftRow({
           autoFocus
           placeholder="DATABASE_URL"
           value={draft.key}
-          onChange={(e) => onChange({ ...draft, key: e.target.value.replace(/[^A-Za-z0-9_]/g, '_') })}
+          onChange={(e) => onChange({ ...draft, key: e.target.value })}
           aria-label={t.variables.key}
           aria-invalid={!!errors.key}
           className="font-mono"

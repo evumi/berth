@@ -228,3 +228,77 @@ func TestTemplateDeclaresGRPCKind(t *testing.T) {
 		t.Fatalf("kind %q", res.Planned[0].Service.Kind)
 	}
 }
+
+// A derived bcrypt hash used only inside an inline config file (not in environment, command,
+// or entrypoint) still stores the plaintext source variable on that service.
+func TestDerivedSourceStoredWhenUsedOnlyInInlineConfig(t *testing.T) {
+	ctx := context.Background()
+	doc := derivedHead + `compose: |
+  services:
+    app:
+      image: nginx:1.27
+      ports: ["8080"]
+      configs:
+        - source: web
+          target: /etc/app/web.yml
+    other:
+      image: nginx:1.27
+      environment:
+        UNRELATED: x
+  configs:
+    web:
+      content: "admin_hash: ${ADMIN_PASSWORD_HASH}\n"
+variables:
+  - key: ADMIN_PASSWORD
+    description: {en: e, zh: z}
+    generate: password
+  - key: ADMIN_PASSWORD_HASH
+    description: {en: e, zh: z}
+    generate: bcrypt
+    from: ADMIN_PASSWORD
+`
+	ms, org, p, env, in := setup(t)
+	tpl, err := ParseCustom([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"ADMIN_PASSWORD": "correct horse"}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]map[string]string{}
+	for _, s := range res.Services {
+		got[s.Slug] = map[string]string{}
+	}
+	vars, _ := ms.Org(org).Variables(ctx, env.ID)
+	for _, v := range vars {
+		for _, s := range res.Services {
+			if v.ServiceID == s.ID {
+				got[s.Slug][v.Key] = string(v.Ciphertext)
+			}
+		}
+	}
+	if got["app"]["ADMIN_PASSWORD"] != "correct horse" {
+		t.Fatalf("app variables %v: plaintext source missing when hash is in inline config", got["app"])
+	}
+	if _, ok := got["other"]["ADMIN_PASSWORD"]; ok {
+		t.Fatal("unrelated service received derived source variable")
+	}
+}
+
+func TestGeneratedValuesUsesDefaultSourceForDerived(t *testing.T) {
+	def := "initial-default-pass"
+	tpl := &Template{
+		Variables: []Variable{
+			{Key: "ADMIN_PASS", Default: &def},
+			{Key: "ADMIN_HASH", Generate: "bcrypt", From: "ADMIN_PASS"},
+		},
+	}
+	fresh := tpl.generatedValues()
+	if err := bcrypt.CompareHashAndPassword([]byte(fresh["ADMIN_HASH"]), []byte(def)); err != nil {
+		t.Fatalf("generatedValues hash %q does not match default %q: %v", fresh["ADMIN_HASH"], def, err)
+	}
+	if _, ok := fresh["ADMIN_PASS"]; ok {
+		t.Fatal("non-generated variable should not be in generatedValues output")
+	}
+}

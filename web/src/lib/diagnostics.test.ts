@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { argvLine, cpuCores, imageDigest, isGvisor, memoryPercent } from './diagnostics'
+import { argvLine, commandState, cpuCores, imageDigest, isGvisor, memoryPercent } from './diagnostics'
 
 describe('diagnostics helpers', () => {
   it('memoryPercent needs a limit and a reading', () => {
@@ -26,5 +26,13 @@ describe('diagnostics helpers', () => {
     expect(cpuCores(500)).toBe('0.5')
     expect(cpuCores(20)).toBe('0.02')
     expect(cpuCores(1500)).toBe('1.5')
+  })
+  it('commandState distinguishes omitted, present and unset image defaults', () => {
+    expect(commandState({ command_omitted: true })).toBe('omitted')
+    expect(commandState({ command_omitted: true, entrypoint: ['/app'] })).toBe('omitted')
+    expect(commandState({ entrypoint: ['/app'] })).toBe('present')
+    expect(commandState({ command: ['serve'] })).toBe('present')
+    expect(commandState({})).toBe('none')
+    expect(commandState({ entrypoint: [], command: [] })).toBe('none')
   })
 })

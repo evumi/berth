@@ -36,7 +36,7 @@ func (s *Scheduler) reservePlace(ctx context.Context, replicas int, resources co
 	}
 	if s.reservationStore == nil {
 		if together && replicas > 1 {
-			first, err := s.Place(ctx, 1, resources.MemoryRequest(), only)
+			first, err := s.Place(ctx, 1, resources.MemoryRequest()*replicas, only)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -147,8 +147,16 @@ func (s *Scheduler) reservePlace(ctx context.Context, replicas int, resources co
 					best = i
 					continue
 				}
-				b := ws[best].Node
-				if rs.less(c.Node, b, h.pending[c.Node.ID]+existing[c.Node.ID], h.pending[b.ID]+existing[b.ID], c.FreeMB, ws[best].FreeMB, c.Prefer, ws[best].Prefer, c.FreeMB >= memNeed*count, ws[best].FreeMB >= memNeed*count, c.LowDisk, ws[best].LowDisk) {
+				b := ws[best]
+				sa := candidateScore{
+					nodeID: c.Node.ID, count: h.pending[c.Node.ID] + existing[c.Node.ID], free: c.FreeMB,
+					fit: c.FreeMB >= memNeed*count, lowDisk: c.LowDisk, prefer: c.Prefer,
+				}
+				sb := candidateScore{
+					nodeID: b.Node.ID, count: h.pending[b.Node.ID] + existing[b.Node.ID], free: b.FreeMB,
+					fit: b.FreeMB >= memNeed*count, lowDisk: b.LowDisk, prefer: b.Prefer,
+				}
+				if rs.less(c.Node, b.Node, sa, sb) {
 					best = i
 				}
 				continue
@@ -210,20 +218,14 @@ func (s *Scheduler) reservePlace(ctx context.Context, replicas int, resources co
 }
 
 // reserveBetter orders candidates without regions: fewest copies first (spreading), then a node
-// with room for the memory request, a disk that is not low, the node that runs the service, and
-// the most free memory. Only the first is a rule; the rest break ties.
+// with room for the memory request, a disk that is not low, the node that runs the service, the
+// most free memory, and finally node id. Only the first is a rule; the rest break ties.
 func reserveBetter(c, b Candidate, pendC, pendB, mem int) bool {
-	if pendC != pendB {
-		return pendC < pendB
-	}
-	if fc, fb := c.FreeMB >= mem, b.FreeMB >= mem; fc != fb {
-		return fc
-	}
-	if c.LowDisk != b.LowDisk {
-		return b.LowDisk
-	}
-	if c.Prefer != b.Prefer {
-		return c.Prefer
-	}
-	return c.FreeMB > b.FreeMB
+	return (candidateScore{
+		nodeID: c.Node.ID, count: pendC, free: c.FreeMB,
+		fit: c.FreeMB >= mem, lowDisk: c.LowDisk, prefer: c.Prefer,
+	}).better(candidateScore{
+		nodeID: b.Node.ID, count: pendB, free: b.FreeMB,
+		fit: b.FreeMB >= mem, lowDisk: b.LowDisk, prefer: b.Prefer,
+	})
 }

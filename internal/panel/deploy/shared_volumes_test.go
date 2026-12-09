@@ -61,8 +61,8 @@ func TestSharedVolumeFollowerOnOwnerNodeMountsOwnerVolume(t *testing.T) {
 	if ov := serviceRuns(e, "svc_web")[0].msg.GetRun().GetVolumes(); len(ov) != 1 || ov[0].GetName() != want || ov[0].GetFromService() != "" {
 		t.Fatalf("owner mounts %+v", ov)
 	}
-	if pin, _ := e.st.Org(e.org).VolumeNode(context.Background(), "svc_worker", e.env); pin != home {
-		t.Fatalf("follower's pin %q, want %s", pin, home)
+	if pin, _ := e.st.Org(e.org).VolumeNode(context.Background(), "svc_worker", e.env); pin != "" {
+		t.Fatalf("pure follower recorded a volume pin %q, want empty", pin)
 	}
 }
 
@@ -229,10 +229,8 @@ func TestSharedVolumeTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range e.agents.cmds("removevolumes") {
-		if rv := s.msg.GetRemoveVolumes(); rv.GetServiceId() != "svc_worker" {
-			t.Fatalf("follower delete removed volumes of %s", rv.GetServiceId())
-		}
+	if cmds := e.agents.cmds("removevolumes"); len(cmds) != 0 {
+		t.Fatalf("pure follower delete emitted removevolumes commands: %+v", cmds)
 	}
 	for _, v := range rep.VolumesRemoved {
 		if strings.Contains(v, "svc_web") {
@@ -309,4 +307,85 @@ func TestSharedVolumeQuiesceHoldsFollowers(t *testing.T) {
 			t.Fatalf("follower not restarted after resume: %+v", ds)
 		}
 	}
+}
+
+// Without a cluster registry, a Git-built follower waits for the owner before building so its
+// local image is built on the owner's pinned node rather than an arbitrary build node.
+func TestSharedVolumeGitFollowerBuildsOnOwnerNodeWithoutRegistry(t *testing.T) {
+	e := newTestEnv(t, 2)
+	e.service("svc_web", sharingOwner)
+	e.service("svc_worker", func(s *core.Service) {
+		sharingFollower(s)
+		s.Source = core.Source{Type: core.SourceGit, RepoURL: "https://example.com/app.git", Branch: "main"}
+	})
+	release := make(chan struct{})
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetPull() != nil {
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+		}
+		return nil, nil, false
+	})
+	dw := e.queue("svc_web", nil)
+	df := e.queue("svc_worker", nil)
+	waitEvent(t, e, df.ID, "Waiting for web to create volume uploads")
+	close(release)
+	e.wait(dw.ID, core.DeployLive)
+	e.wait(df.ID, core.DeployLive)
+	home := e.instances(dw.ID)[0].NodeID
+	builds := e.agents.cmds("build")
+	if len(builds) != 1 || builds[0].node != home {
+		t.Fatalf("follower built on %+v, owner pinned on %s", builds, home)
+	}
+	if got := e.instances(df.ID)[0].NodeID; got != home {
+		t.Fatalf("follower placed on %s, want %s", got, home)
+	}
+}
+
+// When the owner's pinned node has been removed, a follower waits if the owner is actively
+// redeploying onto a live node, and fails with a removed-node error if the owner is not.
+func TestSharedVolumeFollowerHandlesRemovedOwnerNode(t *testing.T) {
+	t.Run("waits for redeploying owner to re-pin on a live node", func(t *testing.T) {
+		e := newTestEnv(t, 2)
+		e.service("svc_web", sharingOwner)
+		e.service("svc_worker", sharingFollower)
+		ctx := context.Background()
+		if err := e.st.Org(e.org).SetVolumeNode(ctx, "svc_web", e.env, "node_gone"); err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+			if m.GetPull() != nil && m.GetPull().GetImage() == "nginx:1.27" {
+				select {
+				case <-release:
+				case <-time.After(10 * time.Second):
+				}
+			}
+			return nil, nil, false
+		})
+		dw := e.queue("svc_web", nil)
+		df := e.queue("svc_worker", nil)
+		waitEvent(t, e, df.ID, "Waiting for web to create volume uploads")
+		close(release)
+		e.wait(dw.ID, core.DeployLive)
+		e.wait(df.ID, core.DeployLive)
+		home := e.instances(dw.ID)[0].NodeID
+		if got := e.instances(df.ID)[0].NodeID; got != home {
+			t.Fatalf("follower placed on %s, owner re-pinned on %s", got, home)
+		}
+	})
+	t.Run("fails clearly when owner is not deploying", func(t *testing.T) {
+		e := newTestEnv(t, 1)
+		e.service("svc_web", sharingOwner)
+		e.service("svc_worker", sharingFollower)
+		if err := e.st.Org(e.org).SetVolumeNode(context.Background(), "svc_web", e.env, "node_gone"); err != nil {
+			t.Fatal(err)
+		}
+		d := e.wait(e.queue("svc_worker", nil).ID, core.DeployFailed)
+		if !strings.Contains(d.Error, "node node_gone, which has been removed") {
+			t.Fatalf("error = %q", d.Error)
+		}
+	})
 }

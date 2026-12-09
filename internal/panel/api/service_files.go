@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // serviceFileBodySize bounds a put: 64 KiB of content, JSON-escaped.
@@ -110,6 +112,14 @@ func (s *server) putServiceFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("service", "config files are not supported on this database: it starts as cluster members, which are never given config files"))
 		return
 	}
+	if svc.Kind == core.ServiceKindStatic {
+		s.writeError(w, r, invalid("service", "config files are not supported on static site services"))
+		return
+	}
+	if svc.Source.Type == core.SourceWorker {
+		s.writeError(w, r, invalid("service", "config files are not supported on Worker services"))
+		return
+	}
 	var req putServiceFileReq
 	if err := decode(w, r, &req, serviceFileBodySize); err != nil {
 		s.writeError(w, r, err)
@@ -127,11 +137,9 @@ func (s *server) putServiceFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("path", err.Error()))
 		return
 	}
-	for _, v := range svc.Volumes {
-		if req.Path == v.MountPath || len(req.Path) > len(v.MountPath) && req.Path[:len(v.MountPath)+1] == v.MountPath+"/" {
-			s.writeError(w, r, invalid("path", "the path is under the volume mounted at "+v.MountPath+", which would hide the file"))
-			return
-		}
+	if err := core.CheckServiceFileVolumes(req.Path, svc.Volumes); err != nil {
+		s.writeError(w, r, invalid("path", err.Error()))
+		return
 	}
 	f := &core.ServiceFile{OrgID: os.OrgID(), ProjectID: env.ProjectID, EnvironmentID: env.ID, ServiceID: svc.ID, Path: req.Path,
 		Mode: mode, UID: req.UID, GID: req.GID, UpdatedBy: s.user(r).ID, UpdatedAt: s.now()}
@@ -139,12 +147,55 @@ func (s *server) putServiceFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := os.SetServiceFile(ctx, f); err != nil {
+	// Serialize writes per org so concurrent puts cannot race past the 16-file / 256-KiB /
+	// parent-child path invariants (under PostgreSQL READ COMMITTED) or a concurrent patchService
+	// adding an overlapping volume.
+	unlock := lockQuota(os.OrgID())
+	cur, err := os.Service(ctx, svc.ID)
+	if err == nil {
+		if cur.ProjectID != env.ProjectID || cur.Deleting {
+			err = notFound("service")
+		} else if cur.Kind == core.ServiceKindStatic {
+			err = invalid("service", "config files are not supported on static site services")
+		} else if cur.Source.Type == core.SourceWorker {
+			err = invalid("service", "config files are not supported on Worker services")
+		} else if verr := core.CheckServiceFileVolumes(req.Path, cur.Volumes); verr != nil {
+			err = invalid("path", verr.Error())
+		} else {
+			err = os.SetServiceFile(ctx, f)
+		}
+	}
+	unlock()
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	s.audit(r, os, "service_file.set", "service_file:"+f.ID, map[string]any{"path": f.Path, "environment_id": env.ID, "service_id": svc.ID, "size": f.Size})
 	writeJSON(w, http.StatusOK, viewServiceFile(f))
+}
+
+// checkServiceFileVolumeOverlap refuses a volume list change when any saved config file of svc
+// in any non-deleted environment overlaps one of the new volume mount paths.
+func checkServiceFileVolumeOverlap(ctx context.Context, os store.OrgStore, svc *core.Service) error {
+	envs, err := os.Environments(ctx, svc.ProjectID)
+	if err != nil {
+		return err
+	}
+	for _, e := range envs {
+		if e.Status == core.EnvDeleted {
+			continue
+		}
+		files, err := os.ServiceFiles(ctx, e.ID, svc.ID)
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			if verr := core.CheckServiceFileVolumes(f.Path, svc.Volumes); verr != nil {
+				return invalid("volumes", fmt.Sprintf("config file %s in environment %s: %v", f.Path, e.Name, verr))
+			}
+		}
+	}
+	return nil
 }
 
 func (s *server) deleteServiceFile(w http.ResponseWriter, r *http.Request) {

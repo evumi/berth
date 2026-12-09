@@ -10,41 +10,18 @@ import (
 // PublicLogVariable recognizes ordinary diagnostic settings by both name and value.
 // Unknown variables remain private. Boolean words are public under any name (two possible
 // values carry no secret). Integers of at most 5 digits, clean paths under location-like names
-// and the values of connection-metadata and run-mode names (LogConnectionName) are public too,
-// but never under a secret-looking name (LogSecretMarkers, log_redaction.go);
+// and validated connection-metadata / run-mode values (LogConnectionPublic) are public too,
+// never under a secret-looking name (LogSecretMarkers, log_redaction.go);
 // a value that another, non-public variable also holds is still redacted through that variable.
 // This affects log matching only, not variable storage, reveal APIs or build secret mounts.
 func PublicLogVariable(key, value string) bool {
-	if LogShapePublicFor(key, value) || LogPathPublic(key, value) || LogConnectionName(key) {
+	if LogShapePublicFor(key, value) || LogPathPublic(key, value) || LogConnectionPublic(key, value) {
 		return true
 	}
 	switch key {
-	case "PORT", "APP_PORT", "HTTP_PORT", "HTTPS_PORT", "SERVER_PORT", "TCP_PORT", "UDP_PORT",
-		"METRICS_PORT", "HEALTH_PORT", "DB_PORT", "DATABASE_PORT", "POSTGRES_PORT", "PGPORT",
-		"MYSQL_PORT", "REDIS_PORT", "MONGO_PORT", "MONGODB_PORT":
-		if len(value) == 0 || len(value) > 5 {
-			return false
-		}
-		for _, c := range value {
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-		port, err := strconv.Atoi(value)
-		return err == nil && port <= 65535
-	case "NODE_ENV":
-		switch value {
-		case "production", "development", "test":
-			return true
-		}
 	case "LOG_LEVEL", "OTEL_LOG_LEVEL":
 		switch strings.ToLower(value) {
-		case "trace", "debug", "info", "warn", "warning", "error", "fatal", "panic", "silent", "off":
-			return true
-		}
-	case "OTEL_EXPORTER_OTLP_PROTOCOL":
-		switch value {
-		case "http/protobuf", "http/json", "grpc":
+		case "trace", "debug", "info", "warn", "warning", "error", "fatal", "panic", "silent":
 			return true
 		}
 	case "OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER":

@@ -263,3 +263,33 @@ func (o userOrg) PublicPortHolds(ctx context.Context, serviceID string) ([]core.
 	}
 	return o.OrgStore.PublicPortHolds(ctx, serviceID)
 }
+
+func (o userOrg) ServiceFile(ctx context.Context, id string) (*core.ServiceFile, error) {
+	f, err := o.OrgStore.ServiceFile(ctx, id)
+	if err == nil && o.platform(ctx, f.ServiceID) {
+		return nil, fmt.Errorf("service file %s: %w", id, core.ErrNotFound)
+	}
+	return f, err
+}
+
+func (o userOrg) ServiceFiles(ctx context.Context, environmentID, serviceID string) ([]core.ServiceFile, error) {
+	if o.platform(ctx, serviceID) {
+		return nil, hidden(serviceID)
+	}
+	return o.OrgStore.ServiceFiles(ctx, environmentID, serviceID)
+}
+
+func (o userOrg) SetServiceFile(ctx context.Context, f *core.ServiceFile) error {
+	if o.platform(ctx, f.ServiceID) {
+		return hidden(f.ServiceID)
+	}
+	return o.OrgStore.SetServiceFile(ctx, f)
+}
+
+func (o userOrg) DeleteServiceFile(ctx context.Context, id string) error {
+	f, err := o.OrgStore.ServiceFile(ctx, id)
+	if err == nil && o.platform(ctx, f.ServiceID) {
+		return fmt.Errorf("service file %s: %w", id, core.ErrNotFound)
+	}
+	return o.OrgStore.DeleteServiceFile(ctx, id)
+}

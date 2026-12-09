@@ -1231,13 +1231,14 @@ func (o *orgStore) SetServiceFile(ctx context.Context, f *core.ServiceFile) erro
 	if !ok || svc.OrgID != o.org || svc.ProjectID != env.ProjectID {
 		return notFound("service", f.ServiceID)
 	}
+	var existingID string
 	set := []core.ServiceFile{*f}
 	for id, x := range o.s.serviceFiles {
 		if x.OrgID != o.org || x.EnvironmentID != f.EnvironmentID || x.ServiceID != f.ServiceID {
 			continue
 		}
 		if x.Path == f.Path {
-			delete(o.s.serviceFiles, id)
+			existingID = id
 			continue
 		}
 		set = append(set, *x)
@@ -1247,9 +1248,13 @@ func (o *orgStore) SetServiceFile(ctx context.Context, f *core.ServiceFile) erro
 	}
 	f2 := cp(f)
 	f2.OrgID, f2.ProjectID = o.org, env.ProjectID
-	f2.ID = fmt.Sprintf("sfl_%d", len(o.s.serviceFiles)+1)
-	for o.s.serviceFiles[f2.ID] != nil {
-		f2.ID += "x"
+	if existingID != "" {
+		f2.ID = existingID
+	} else {
+		f2.ID = fmt.Sprintf("sfl_%d", len(o.s.serviceFiles)+1)
+		for o.s.serviceFiles[f2.ID] != nil {
+			f2.ID += "x"
+		}
 	}
 	o.s.serviceFiles[f2.ID] = f2
 	f.ID, f.OrgID, f.ProjectID = f2.ID, f2.OrgID, f2.ProjectID

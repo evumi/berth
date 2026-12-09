@@ -240,7 +240,7 @@ func (o *Orchestrator) JobContainer(ctx context.Context, orgID, serviceID, envID
 	if err != nil {
 		return nil, fmt.Errorf("could not load the service's variables: %w", err)
 	}
-	r.red = r.red.Add(red...).Relax(vars)
+	r.red = r.red.AddFromEnv(red, vars)
 	r.vars = vars
 	if r.configFiles, err = r.decryptConfigFiles(ctx, svc, env); err != nil {
 		return nil, err

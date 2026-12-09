@@ -789,24 +789,37 @@ func TestProxySQLQuietLogSettings(t *testing.T) {
 	}
 }
 
-// Proxies of every earlier release keep read-route maintenance (readroute.go skips a proxy that
-// is not current), so the hashes of those scripts are pinned here: computed from the code at
-// each revision, not from the current templates.
-func TestProxyConfigCurrentAcceptsEarlierReleases(t *testing.T) {
+// Proxies of earlier releases keep read-route maintenance (ProxyReadRouteCompatible) while an
+// explicit deployment upgrades f810632fbc7a and 484751ee0ddb to the fixed scripts
+// (ProxyConfigCurrent returns false for them). The hashes are pinned from those revisions, not
+// computed from the current templates.
+func TestProxyReadRouteCompatibleAndCurrent(t *testing.T) {
 	pg := func(mode string) *core.Service {
 		return &core.Service{Source: core.Source{DatabaseKind: "postgres", DatabasePoolMode: mode}}
 	}
 	my := &core.Service{Source: core.Source{DatabaseKind: "mysql"}}
-	for _, h := range []string{"3a68738aa46c", "f810632fbc7a"} {
-		line := "# berth-postgres-proxy " + h
+	for _, tc := range []struct {
+		hash    string
+		current bool
+	}{
+		{"3a68738aa46c", true},  // v0.2.1 kept across redeploy
+		{"f810632fbc7a", false}, // pre PG 15-17 search_path fix: read-route ok, redeploy upgrades
+	} {
+		line := "# berth-postgres-proxy " + tc.hash
 		if line == ProxyConfigVersion("postgres") {
-			t.Fatalf("%s is the current script; drop it from the compatible list", h)
+			t.Fatalf("%s is the current script; drop it from the compatible list", tc.hash)
 		}
-		if !ProxyConfigCurrent(pg(""), line) || !ProxyConfigCurrent(pg("session"), line+" session") || ProxyConfigCurrent(pg("session"), line) {
-			t.Errorf("postgres proxy %s", h)
+		if !ProxyReadRouteCompatible(pg(""), line) || !ProxyReadRouteCompatible(pg("session"), line+" session") || ProxyReadRouteCompatible(pg("session"), line) {
+			t.Errorf("ProxyReadRouteCompatible postgres %s", tc.hash)
 		}
-		if ProxyConfigCurrent(my, line) {
-			t.Errorf("a PostgreSQL hash is not a MySQL proxy: %s", h)
+		if ProxyReadRouteCompatible(my, line) {
+			t.Errorf("a PostgreSQL hash is not a MySQL proxy: %s", tc.hash)
+		}
+		if got := ProxyConfigCurrent(pg(""), line); got != tc.current {
+			t.Errorf("ProxyConfigCurrent(postgres, %s) = %v, want %v", tc.hash, got, tc.current)
+		}
+		if got := ProxyConfigCurrent(pg("session"), line+" session"); got != tc.current {
+			t.Errorf("ProxyConfigCurrent(postgres session, %s) = %v, want %v", tc.hash, got, tc.current)
 		}
 	}
 	for _, h := range []string{"484751ee0ddb"} {
@@ -814,11 +827,18 @@ func TestProxyConfigCurrentAcceptsEarlierReleases(t *testing.T) {
 		if line == ProxyConfigVersion("mysql") {
 			t.Fatalf("%s is the current script; drop it from the compatible list", h)
 		}
-		if !ProxyConfigCurrent(my, line) {
-			t.Errorf("mysql proxy %s", h)
+		if !ProxyReadRouteCompatible(my, line) {
+			t.Errorf("ProxyReadRouteCompatible mysql %s", h)
+		}
+		if ProxyConfigCurrent(my, line) {
+			t.Errorf("ProxyConfigCurrent(mysql, %s) = true, want false so redeploy upgrades it", h)
 		}
 	}
-	if ProxyConfigCurrent(my, "# berth-mysql-proxy 000000000000") || ProxyConfigCurrent(pg(""), "# berth-postgres-proxy 000000000000") {
-		t.Error("an unknown script version is current")
+	if !ProxyReadRouteCompatible(my, ProxyConfigVersion("mysql")) || !ProxyReadRouteCompatible(pg(""), ProxyConfigVersion("postgres")) {
+		t.Error("current scripts must be read-route compatible")
+	}
+	if ProxyConfigCurrent(my, "# berth-mysql-proxy 000000000000") || ProxyConfigCurrent(pg(""), "# berth-postgres-proxy 000000000000") ||
+		ProxyReadRouteCompatible(my, "# berth-mysql-proxy 000000000000") || ProxyReadRouteCompatible(pg(""), "# berth-postgres-proxy 000000000000") {
+		t.Error("an unknown script version was accepted")
 	}
 }

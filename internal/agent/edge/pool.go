@@ -105,7 +105,7 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 	if b := p.pickPrimaryLocked(choose, healthy, geo); b != nil {
 		return b
 	}
-	return choose(failOpen)
+	return p.pickPrimaryLocked(choose, failOpen, geo)
 }
 
 // pickPrimaryLocked is the pick among backends that pass ok, in geo order.
@@ -156,7 +156,7 @@ func (p *pool) setTimeout(d time.Duration) {
 // pool, and a backend that was failing must not take traffic again just because another one
 // joined. New backends start in the pool (the deployment checked them) and are checked first.
 func (p *pool) inherit(old *pool) {
-	if p.health != old.health {
+	if p.health != old.health || p.host != old.host {
 		return
 	}
 	old.mu.Lock()
@@ -193,12 +193,12 @@ func (p *pool) release(b *backend) {
 	p.mu.Unlock()
 }
 
-// record applies one active check. One failed check (a slow answer, a restart, a planned
-// writer handoff) does not take a backend out: it is checked again after retry, and leaves
-// after failures consecutive failures. It returns on the first success. When every backend
-// is out the edge still answers 503: an instance that reports not ready may not be allowed
-// to serve (it lost its writer role), so the edge never sends traffic to one anyway.
-func (p *pool) record(b *backend, ok bool, failures int, now time.Time, interval, retry time.Duration) (was, is bool, fails int) {
+// record applies one active check under a single lock. One failed check (a slow answer, a
+// restart, a planned writer handoff) does not take a backend out: it is checked again after
+// retry, and leaves after failures consecutive failures. It returns on the first success. When
+// every backend is out the edge still answers 503: an instance that reports not ready may not
+// be allowed to serve (it lost its writer role), so the edge never sends traffic to one anyway.
+func (p *pool) record(b *backend, ok bool, reason string, failures int, now time.Time, interval, retry time.Duration) (was, is bool, fails int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	was = !b.unhealthy
@@ -206,6 +206,14 @@ func (p *pool) record(b *backend, ok bool, failures int, now time.Time, interval
 	if ok {
 		b.unhealthy, b.fails, b.streak, b.reason, b.slow, b.nextCheck = false, 0, 0, "", false, now.Add(interval)
 	} else {
+		b.reason = reason
+		// Fail open needs the whole streak to be timeouts: one "not ready" answer (or a refused or
+		// unreachable dial) that took the backend out must not be forgotten by a later slow check.
+		if reason != "timeout" {
+			b.slow = false
+		} else if b.streak == 0 {
+			b.slow = true
+		}
 		if b.fails < failures {
 			b.fails++
 		}
@@ -225,21 +233,6 @@ func retryBackoff(retry, interval time.Duration, streak int) time.Duration {
 		d *= 2
 	}
 	return min(d, max(interval, retry))
-}
-
-// noteReason records why the check in flight for b failed (before record, which clears it on
-// success).
-func (p *pool) noteReason(b *backend, reason string) {
-	p.mu.Lock()
-	b.reason = reason
-	// Fail open needs the whole streak to be timeouts: one "not ready" answer (or a refused or
-	// unreachable dial) that took the backend out must not be forgotten by a later slow check.
-	if reason != "timeout" {
-		b.slow = false
-	} else if b.streak == 0 {
-		b.slow = true
-	}
-	p.mu.Unlock()
 }
 
 type poolKey struct{}
@@ -358,8 +351,7 @@ func (s *Server) healthLoop(ctx context.Context) {
 						p.release(b)
 						return
 					}
-					p.noteReason(b, res.reason)
-					was, is, fails := p.record(b, res.ok, s.cfg.HealthFailures, time.Now(), s.cfg.HealthInterval, s.cfg.HealthRetry)
+					was, is, fails := p.record(b, res.ok, res.reason, s.cfg.HealthFailures, time.Now(), s.cfg.HealthInterval, s.cfg.HealthRetry)
 					s.logCheck(host, b, res, timeout, was, is, fails)
 				}(hp.host, hp.p, b)
 			}
@@ -397,9 +389,18 @@ func check(ctx context.Context, c *http.Client, addr, path string, timeout time.
 	return checkHost(ctx, c, addr, path, "", timeout)
 }
 
-// checkHost is check with a Host: tried first, for apps that refuse any other name. When the
-// app answers it with an error status the backend address is tried as Host, like the agent's
-// probe, so an app that was healthy without the name stays healthy. One timeout covers both.
+// isHostMismatchStatus reports HTTP statuses that can mean the backend rejected an unexpected
+// virtual-host Host header (never 5xx readiness/server failures).
+func isHostMismatchStatus(code int) bool {
+	return code == http.StatusBadRequest || code == http.StatusNotFound || code == http.StatusMisdirectedRequest
+}
+
+// checkHost is check with a Host: tried first, for apps that refuse any other name. Only when
+// the app answers with a host-mismatch status (400/404/421) is the backend address tried as
+// Host, like the agent's probe, so an app that was healthy without the name stays healthy
+// without masking a 5xx readiness failure. If the fallback also fails (including a timeout),
+// the first attempt's result is returned so fail-open never mistakes a status failure for a
+// timeout. One timeout covers both attempts.
 func checkHost(ctx context.Context, c *http.Client, addr, path, host string, timeout time.Duration) (res checkResult) {
 	start := time.Now()
 	defer func() { res.took = time.Since(start) }()
@@ -409,11 +410,14 @@ func checkHost(ctx context.Context, c *http.Client, addr, path, host string, tim
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if host != "" {
-		if r := checkOnce(ctx, c, addr, path, host); r.ok {
-			return r
-		} else if r.reason != "status" {
+		r := checkOnce(ctx, c, addr, path, host)
+		if r.ok || r.reason != "status" || !isHostMismatchStatus(r.status) {
 			return r
 		}
+		if fb := checkOnce(ctx, c, addr, path, ""); fb.ok {
+			return fb
+		}
+		return r
 	}
 	return checkOnce(ctx, c, addr, path, "")
 }

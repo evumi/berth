@@ -34,10 +34,11 @@ type InstanceDiagnostics struct {
 	Image       string   `json:"image"`
 	ImageID     string   `json:"image_id,omitempty"`
 	RepoDigests []string `json:"repo_digests,omitempty"`
-	// Entrypoint and Command are what the container was created with, redacted. Absent when the
-	// agent could not load the values to redact.
-	Entrypoint []string `json:"entrypoint,omitempty"`
-	Command    []string `json:"command,omitempty"`
+	// Entrypoint and Command are what the container was created with, redacted. CommandOmitted is
+	// true when the agent withheld them because the values to redact could not be loaded.
+	Entrypoint     []string `json:"entrypoint,omitempty"`
+	Command        []string `json:"command,omitempty"`
+	CommandOmitted bool     `json:"command_omitted,omitempty"`
 	// Runtime is the OCI runtime: runsc (gVisor), runc, crun or empty for the engine default.
 	Runtime string `json:"runtime,omitempty"`
 

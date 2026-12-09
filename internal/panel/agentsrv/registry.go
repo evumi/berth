@@ -494,6 +494,8 @@ type Capabilities struct {
 	// SharedVolumes: understands VolumeMount.from_service and checks a container's volumes
 	// against its service (Hello.shared_volumes).
 	SharedVolumes bool
+	// InstanceDiagnostics: understands DiagnoseInstance (Hello.instance_diagnostics).
+	InstanceDiagnostics bool
 	// ContainerHealthcheck: understands RunContainer.healthcheck_command (probe "container").
 	ContainerHealthcheck bool
 	// ExtraPorts: understands RunContainer.extra_ports.

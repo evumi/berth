@@ -475,6 +475,8 @@ export interface Service {
   drain_seconds: number
   stop_grace_seconds: number
   command?: string[]
+  /** Container run-as user (`uid[:gid]` or `name[:group]`); empty runs the image's USER. */
+  user?: string
   /** Replaces the image’s entrypoint; the start command is then its arguments. Empty: the image’s. */
   entrypoint?: string[]
   stateful: boolean
@@ -800,6 +802,7 @@ export type CreateServiceInput = Partial<
     | 'canary_percent'
     | 'resources'
     | 'command'
+    | 'user'
     | 'entrypoint'
     | 'volumes'
     | 'stateful'
@@ -948,9 +951,10 @@ export interface InstanceDiagnostics {
   image: string
   image_id?: string
   repo_digests?: string[]
-  /** Redacted; absent when the agent could not load the values to redact. */
+  /** Redacted; `command_omitted` is true when the agent could not load the values to redact. */
   entrypoint?: string[]
   command?: string[]
+  command_omitted?: boolean
   /** runsc (gVisor), runc, crun or empty. */
   runtime?: string
   mounts: DiagnosticMount[]
@@ -1056,7 +1060,7 @@ export interface Variable {
   updated_by?: string
 }
 
-/** A config file a service brings (metadata and a digest; the content never leaves the server). */
+/** A config file a service brings (metadata only; the content never leaves the server). */
 export interface ServiceFile {
   id: string
   environment_id: string
@@ -1493,6 +1497,8 @@ export interface TemplateVariable {
   description: LocalText
   /** Created server side when no value is given. */
   generate?: 'password' | 'password_symbols' | 'secret' | 'uuid' | 'base64' | 'bcrypt'
+  /** Source variable hashed by a derived generator (bcrypt). */
+  from?: string
   default?: string
   required: boolean
 }
@@ -1537,6 +1543,8 @@ export interface TemplateDatabase {
   /** "new" always creates one; "existing" must bind one of the project's own; "either": the
    * installer chooses (TemplateDatabaseChoice). Only postgres, redis and libsql support existing/either. */
   bind: 'new' | 'existing' | 'either'
+  /** Digest-pinned custom image replacing the kind's default (public only; ignored on existing bind). */
+  image?: string
 }
 
 /** POST .../templates/{t} body field `databases`, keyed by env_prefix, for every database whose
@@ -1552,12 +1560,37 @@ export interface ImportWarning {
   message: string
 }
 
+export interface PlannedFile {
+  path: string
+  mode: number
+  uid: number
+  gid: number
+  size: number
+}
+
+export interface PlannedPublicPort {
+  container_port: number
+  protocol: PublicPortProtocol
+}
+
+export interface AllocatedPublicPort {
+  service: string
+  container_port: number
+  protocol: PublicPortProtocol
+  host_port: number
+  mode: PublicPortMode
+}
+
 export interface PlannedService {
   service: Service
   /** Keys stored for the service; values are never returned. */
   variables: string[]
   depends_on?: string[]
+  /** Config files stored for the service (metadata only, never content). */
+  files?: PlannedFile[]
   compose_name: string
+  /** Public TCP/UDP ports declared via x-berth-public-ports. */
+  public_ports?: PlannedPublicPort[]
 }
 
 /** POST .../templates/{t} and .../compose; with ?dry_run=1 `services` is empty and `planned` set. */
@@ -1566,6 +1599,8 @@ export interface ImportResult {
   deployment?: Deployment
   services: Service[]
   planned?: PlannedService[]
+  /** Public TCP/UDP ports created from x-berth-public-ports, with their allocated host ports. */
+  public_ports?: AllocatedPublicPort[]
   database?: Service
   /** Every database this install created ("new"), database's own entry included. */
   databases?: Service[]
@@ -2917,11 +2952,21 @@ export interface NodeCleanupResult {
   error?: string
 }
 
+export interface NodeEarlyCleanup {
+  node_id: string
+  started_at: string
+  finished_at: string
+  images_removed: number
+  image_bytes: number
+  error?: string
+}
+
 export interface NodeCleanupState {
   settings: NodeCleanupSettings
   running: boolean
   timezone: string
   results: NodeCleanupResult[]
+  early_cleanups?: NodeEarlyCleanup[]
 }
 /** Storage page (System settings → Storage). Categories do not overlap; -1 bytes is unknown. */
 export type StorageKind =

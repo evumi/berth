@@ -88,14 +88,8 @@ func mapConfigs(sc types.ServiceConfig, project *types.Project, svc *core.Servic
 			fail(fmt.Sprintf("config %q at %s: %v", ref.Source, strconv.Quote(target), err))
 			continue
 		}
-		for _, v := range svc.Volumes {
-			if target == v.MountPath || strings.HasPrefix(target, v.MountPath+"/") {
-				fail(fmt.Sprintf("config %q at %s is under the volume mounted at %s, which would hide it", ref.Source, target, v.MountPath))
-				bad = true
-				break
-			}
-		}
-		if bad {
+		if err := core.CheckServiceFileVolumes(target, svc.Volumes); err != nil {
+			fail(fmt.Sprintf("config %q: %v", ref.Source, err))
 			continue
 		}
 		out = append(out, PlannedFile{Path: target, Mode: mode, UID: uid, GID: gid, Size: len(def.Content), content: def.Content})

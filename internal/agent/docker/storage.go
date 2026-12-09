@@ -72,17 +72,32 @@ func (s ServiceScope) volume(name string) bool {
 	return s.all() || strings.HasPrefix(name, "berth-"+s.Org+"-"+s.Service+"-")
 }
 
+// tagService extracts the Berth service id from a local image tag ("berth/<svc>:<dep>" or
+// "docker.io/berth/<svc>:<dep>").
+func tagService(t string) (string, bool) {
+	t = strings.TrimPrefix(t, "docker.io/")
+	rest, ok := strings.CutPrefix(t, LocalImagePrefix)
+	if !ok {
+		return "", false
+	}
+	svc, _, ok := strings.Cut(rest, ":")
+	if !ok || !idRE.MatchString(svc) {
+		return "", false
+	}
+	return svc, true
+}
+
+func matchesService(ref, svc string) bool {
+	s, ok := tagService(ref)
+	return ok && s == svc
+}
+
 // localServices are the services of the berth/<service>:<deployment> tags of an image built
 // on this node.
 func localServices(tags []string) []string {
 	var out []string
 	for _, t := range tags {
-		t = strings.TrimPrefix(t, "docker.io/")
-		rest, ok := strings.CutPrefix(t, LocalImagePrefix)
-		if !ok {
-			continue
-		}
-		if svc, _, ok := strings.Cut(rest, ":"); ok && idRE.MatchString(svc) && !slices.Contains(out, svc) {
+		if svc, ok := tagService(t); ok && !slices.Contains(out, svc) {
 			out = append(out, svc)
 		}
 	}
@@ -468,7 +483,7 @@ func (r *Runtime) removeOrphan(ctx context.Context, name string, known []string,
 	}
 	v := ins.Volume
 	v.Name = name
-	if !orphan(v, mounted, known) && !(anon && anonymousOrphan(v, mounted, time.Now())) {
+	if !orphan(v, mounted, known) && !(anon && anonymousOrphan(v, mounted, r.now())) {
 		return -1, ErrNotOrphan
 	}
 	if dryRun {
@@ -498,7 +513,7 @@ func (r *Runtime) pruneImagesScoped(ctx context.Context, keep map[string]bool, s
 		}
 		n, errs := 0, []error(nil)
 		for _, im := range cands {
-			gone, err := r.removeImage(ctx, im)
+			gone, err := r.removeImage(ctx, im, scope)
 			if gone {
 				n++
 			}
@@ -525,36 +540,101 @@ func (r *Runtime) pruneImagesScoped(ctx context.Context, keep map[string]bool, s
 	return len(cands), bytes, nil
 }
 
-// removeImage removes one candidate without force and reports whether it got rid of anything.
-// An image with several tags is removed tag by tag, the image going with its last tag: removing
-// it by ID is refused (Docker: 409, Podman: another error) while more than one tag points at it.
-// An untagged image goes by ID. Missing images and conflicts are skipped, as before.
-func (r *Runtime) removeImage(ctx context.Context, im image.Summary) (bool, error) {
+// removeImage removes one candidate without force and reports whether the underlying image was
+// deleted (an ImageRemove response carried a Deleted entry, not merely Untagged). Single-tag
+// and untagged images are removed by immutable im.ID so a concurrent pull/re-tag cannot be hit.
+// Multi-tag (or multi-digest) images must be untagged ref by ref because the engine refuses
+// removal by ID while several refs point at it: in a service-scoped cleanup only refs belonging
+// to scope.Service are untagged (protecting sibling services sharing an image ID), and each ref
+// is locked via pulls.lockImage and re-verified with ImageInspect before removal so a tag that
+// moved to a newer image ID is never removed.
+func (r *Runtime) removeImage(ctx context.Context, im image.Summary, scope ServiceScope) (bool, error) {
 	refs := imageRemovalRefs(im)
+	multiRef := len(refs) > 1
+	if multiRef && !scope.all() {
+		var scoped []string
+		for _, ref := range refs {
+			if matchesService(ref, scope.Service) {
+				scoped = append(scoped, ref)
+			}
+		}
+		refs = scoped
+	}
 	gone := false
 	var errs []error
 	for _, ref := range refs {
-		_, err := r.cli.ImageRemove(ctx, ref, client.ImageRemoveOptions{PruneChildren: false})
+		if multiRef {
+			var unlock func()
+			if r.pulls != nil {
+				unlock = r.pulls.lockImage(ref)
+			}
+			ins, err := r.cli.ImageInspect(ctx, ref)
+			if err != nil {
+				if unlock != nil {
+					unlock()
+				}
+				if cerrdefs.IsNotFound(err) {
+					continue
+				}
+				errs = append(errs, fmt.Errorf("inspect %s: %w", ref, err))
+				continue
+			}
+			if ins.ID != im.ID {
+				if unlock != nil {
+					unlock()
+				}
+				continue // tag moved to a different image since ImageList
+			}
+			res, err := r.cli.ImageRemove(ctx, ref, client.ImageRemoveOptions{PruneChildren: false})
+			if unlock != nil {
+				unlock()
+			}
+			switch {
+			case err == nil:
+				if imageDeleted(res.Items) {
+					gone = true
+				}
+			case cerrdefs.IsNotFound(err), cerrdefs.IsConflict(err):
+			default:
+				errs = append(errs, fmt.Errorf("tag %s: %w", ref, err))
+			}
+			continue
+		}
+		res, err := r.cli.ImageRemove(ctx, ref, client.ImageRemoveOptions{PruneChildren: false})
 		switch {
 		case err == nil:
-			gone = true
+			if imageDeleted(res.Items) {
+				gone = true
+			}
 		case cerrdefs.IsNotFound(err), cerrdefs.IsConflict(err):
 		default:
-			errs = append(errs, fmt.Errorf("tag %s: %w", ref, err))
+			errs = append(errs, fmt.Errorf("image %s: %w", ref, err))
 		}
 	}
 	return gone, errors.Join(errs...)
 }
 
-// imageRemovalRefs are the references to remove one by one so the image goes with the last:
-// its tags; without tags, its repo@digest references when several repositories point at it
-// (removal by ID is refused then, as for several tags); otherwise the ID.
-func imageRemovalRefs(im image.Summary) []string {
-	if refs := imageTagRefs(im); len(refs) > 0 {
-		return refs
+func imageDeleted(items []image.DeleteResponse) bool {
+	for _, it := range items {
+		if it.Deleted != "" {
+			return true
+		}
 	}
-	if len(im.RepoDigests) > 1 {
-		return slices.Clone(im.RepoDigests)
+	return false
+}
+
+// imageRemovalRefs are the references to remove: when multiple real tags point at the image,
+// those tags (removing by ID is refused while several tags exist); without tags, multiple real
+// repo@digest references when several repositories point at it; otherwise (single tag, single
+// digest, or dangling) the immutable image ID.
+func imageRemovalRefs(im image.Summary) []string {
+	if refs := imageTagRefs(im); len(refs) > 1 {
+		return refs
+	} else if len(refs) == 1 {
+		return []string{im.ID}
+	}
+	if digests := imageDigestRefs(im); len(digests) > 1 {
+		return digests
 	}
 	return []string{im.ID}
 }
@@ -565,6 +645,17 @@ func imageTagRefs(im image.Summary) []string {
 	for _, t := range im.RepoTags {
 		if t != "" && t != "<none>:<none>" {
 			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// imageDigestRefs are the real repo@digest references of an image (not "<none>@<none>").
+func imageDigestRefs(im image.Summary) []string {
+	var out []string
+	for _, d := range im.RepoDigests {
+		if d != "" && d != "<none>@<none>" {
+			out = append(out, d)
 		}
 	}
 	return out

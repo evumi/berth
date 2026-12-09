@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 
@@ -187,5 +188,65 @@ func TestServiceFilesRefusedOnClusterDatabases(t *testing.T) {
 		if want == 422 && !strings.Contains(string(r.body), "cluster members") {
 			t.Errorf("%s: message %s", kind, r.body)
 		}
+	}
+}
+
+func TestServiceFilesBidirectionalOverlapStaticWorkerAndPlatform(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	ctx := context.Background()
+
+	// 1. Bidirectional volume overlap on PUT (file above volume mount) and on PATCH (new volume overlapping existing file).
+	filesURL := "/orgs/" + w.orgA + "/environments/" + w.prod + "/services/" + w.svc + "/files"
+	svcURL := "/orgs/" + w.orgA + "/services/" + w.svc
+	w.owner.must(200, "PATCH", svcURL, map[string]any{"volumes": []map[string]any{{"name": "sub", "mount_path": "/data/sub"}}}, nil)
+	if r := w.owner.do("PUT", filesURL, map[string]any{"path": "/data", "content": "x"}); r.status != 422 || !strings.Contains(string(r.body), "overlaps") {
+		t.Fatalf("file above volume mount: %d %s", r.status, r.body)
+	}
+	w.owner.must(200, "PUT", filesURL, map[string]any{"path": "/app/conf/settings.yml", "content": "x"}, nil)
+	// Adding a volume at /app (ancestor of file) must be refused.
+	if r := w.owner.do("PATCH", svcURL, map[string]any{"volumes": []map[string]any{{"name": "sub", "mount_path": "/data/sub"}, {"name": "app", "mount_path": "/app"}}}); r.status != 422 || !strings.Contains(string(r.body), "overlaps") {
+		t.Fatalf("patch volume above config file: %d %s", r.status, r.body)
+	}
+	// Adding a volume at /app/conf/settings.yml/child (descendant of file) must be refused.
+	if r := w.owner.do("PATCH", svcURL, map[string]any{"volumes": []map[string]any{{"name": "sub", "mount_path": "/data/sub"}, {"name": "child", "mount_path": "/app/conf/settings.yml/child"}}}); r.status != 422 || !strings.Contains(string(r.body), "overlaps") {
+		t.Fatalf("patch volume below config file: %d %s", r.status, r.body)
+	}
+
+	// 2. Static site and Worker services refuse config files.
+	staticSvc := &core.Service{ProjectID: w.project, Slug: "site", Name: "site", Kind: core.ServiceKindStatic, Source: core.Source{Type: core.SourceGit, RepoURL: "https://github.com/acme/site"}}
+	staticSvc.Defaults()
+	must(t, h.db.Org(w.orgA).CreateService(ctx, staticSvc))
+	if r := w.owner.do("PUT", "/orgs/"+w.orgA+"/environments/"+w.prod+"/services/"+staticSvc.ID+"/files", map[string]any{"path": "/etc/x", "content": "x"}); r.status != 422 || !strings.Contains(string(r.body), "static") {
+		t.Fatalf("static site put file: %d %s", r.status, r.body)
+	}
+
+	workerSvc := &core.Service{ProjectID: w.project, Slug: "wk", Name: "wk", Source: core.Source{Type: core.SourceWorker}}
+	workerSvc.Defaults()
+	must(t, h.db.Org(w.orgA).CreateService(ctx, workerSvc))
+	if r := w.owner.do("PUT", "/orgs/"+w.orgA+"/environments/"+w.prod+"/services/"+workerSvc.ID+"/files", map[string]any{"path": "/etc/x", "content": "x"}); r.status != 422 || !strings.Contains(string(r.body), "Worker") {
+		t.Fatalf("worker put file: %d %s", r.status, r.body)
+	}
+
+	// 3. userOrg hides platform service config files across all 4 store methods.
+	plat := &core.Service{ProjectID: w.project, Slug: "plat-valkey", Name: "plat-valkey", Platform: core.PlatformValkey, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "valkey"}}
+	plat.Defaults()
+	must(t, h.db.Org(w.orgA).CreateService(ctx, plat))
+	pf := &core.ServiceFile{OrgID: w.orgA, ProjectID: w.project, EnvironmentID: w.prod, ServiceID: plat.ID, Path: "/etc/valkey.conf", Mode: 0o444}
+	must(t, h.box.EncryptServiceFile(ctx, pf, []byte("secret")))
+	must(t, h.db.Org(w.orgA).SetServiceFile(ctx, pf))
+
+	uo := userStore{h.db}.Org(w.orgA)
+	if _, err := uo.ServiceFile(ctx, pf.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("userOrg.ServiceFile(platform): got %v, want ErrNotFound", err)
+	}
+	if _, err := uo.ServiceFiles(ctx, w.prod, plat.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("userOrg.ServiceFiles(platform): got %v, want ErrNotFound", err)
+	}
+	if err := uo.SetServiceFile(ctx, pf); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("userOrg.SetServiceFile(platform): got %v, want ErrNotFound", err)
+	}
+	if err := uo.DeleteServiceFile(ctx, pf.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("userOrg.DeleteServiceFile(platform): got %v, want ErrNotFound", err)
 	}
 }

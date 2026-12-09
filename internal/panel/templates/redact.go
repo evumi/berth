@@ -1,34 +1,32 @@
 package templates
 
 import (
-	"reflect"
+	"errors"
 	"sort"
 	"strings"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/compose"
 )
 
-// redactPlanned is the dry run's view of a plan: every variable value that Compose
-// interpolation put into the planned service (command, entrypoint, health command, ...) becomes a
-// ${KEY} reference, so generated and supplied values never leave the panel except through the
-// reveal endpoints. values holds every interpolated variable, database credentials included.
-// A value shorter than 4 bytes is replaced only as a whole field or list element: a substring
-// replace of "1" would corrupt the plan, and such a value is no secret worth a brute force.
-func redactPlanned(in []*compose.Planned, values map[string]string) []*compose.Planned {
+// newScrubber returns a function that replaces every variable value from values with a ${KEY}
+// reference (longest value first so a value containing another is replaced whole). Values
+// shorter than 4 bytes are replaced only when equal to the entire string so small numbers or
+// flags do not corrupt unrelated text.
+func newScrubber(values map[string]string) func(string) string {
 	keys := make([]string, 0, len(values))
 	for k, v := range values {
 		if v != "" {
 			keys = append(keys, k)
 		}
 	}
-	// Longest value first, so a value that contains another is replaced whole.
 	sort.Slice(keys, func(a, b int) bool {
 		if la, lb := len(values[keys[a]]), len(values[keys[b]]); la != lb {
 			return la > lb
 		}
 		return keys[a] < keys[b]
 	})
-	scrub := func(s string) string {
+	return func(s string) string {
 		for _, k := range keys {
 			v := values[k]
 			if len(v) < 4 {
@@ -41,59 +39,101 @@ func redactPlanned(in []*compose.Planned, values map[string]string) []*compose.P
 		}
 		return s
 	}
+}
+
+func redactText(s string, values map[string]string) string {
+	return newScrubber(values)(s)
+}
+
+func redactSlice(in []string, scrub func(string) string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = scrub(s)
+	}
+	return out
+}
+
+// redactPlanned is the dry run's view of a plan: only the fields Compose interpolation can
+// populate (command, entrypoint, user, image, health path/command, and config file paths) are
+// cloned and scrubbed so generated and supplied values never leave the panel except through the
+// reveal endpoints, while structural fields like Strategy, Kind and Volumes[].Name are never
+// corrupted if a variable happens to equal "recreate", "http" or "data".
+func redactPlanned(in []*compose.Planned, values map[string]string) []*compose.Planned {
+	scrub := newScrubber(values)
 	out := make([]*compose.Planned, len(in))
 	for i, p := range in {
 		c := *p // the unexported values are not serialized
-		scrubValue(reflect.ValueOf(&c.Service).Elem(), scrub)
+		c.Service.Command = redactSlice(c.Service.Command, scrub)
+		c.Service.Entrypoint = redactSlice(c.Service.Entrypoint, scrub)
+		c.Service.User = scrub(c.Service.User)
+		c.Service.Source.Image = scrub(c.Service.Source.Image)
+		c.Service.Health.Path = scrub(c.Service.Health.Path)
+		c.Service.Health.Command = redactSlice(c.Service.Health.Command, scrub)
+		if len(c.Files) > 0 {
+			files := make([]compose.PlannedFile, len(c.Files))
+			for j, f := range c.Files {
+				f.Path = scrub(f.Path)
+				files[j] = f
+			}
+			c.Files = files
+		}
 		out[i] = &c
 	}
 	return out
 }
 
-// scrubValue applies scrub to every string reachable from v (slices and maps are copied first,
-// so the real plan the install writes is untouched).
-func scrubValue(v reflect.Value, scrub func(string) string) {
-	switch v.Kind() {
-	case reflect.String:
-		if v.CanSet() {
-			v.SetString(scrub(v.String()))
-		}
-	case reflect.Struct:
-		for i := 0; i < v.NumField(); i++ {
-			if v.Type().Field(i).IsExported() {
-				scrubValue(v.Field(i), scrub)
-			}
-		}
-	case reflect.Pointer:
-		if !v.IsNil() {
-			c := reflect.New(v.Type().Elem())
-			c.Elem().Set(v.Elem())
-			scrubValue(c.Elem(), scrub)
-			if v.CanSet() {
-				v.Set(c)
-			}
-		}
-	case reflect.Slice:
-		if v.IsNil() || !v.CanSet() {
-			return
-		}
-		c := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-		reflect.Copy(c, v)
-		for i := 0; i < c.Len(); i++ {
-			scrubValue(c.Index(i), scrub)
-		}
-		v.Set(c)
-	case reflect.Map:
-		if v.IsNil() || !v.CanSet() || v.Type().Key().Kind() != reflect.String {
-			return
-		}
-		c := reflect.MakeMapWithSize(v.Type(), v.Len())
-		for _, k := range v.MapKeys() {
-			e := reflect.New(v.Type().Elem()).Elem()
-			e.Set(v.MapIndex(k))
-			scrubValue(e, scrub)
-			c.SetMapIndex(k, e)
-		}
-		v.Set(c)
+// redactWarnings returns a copy of ws with variable values scrubbed from each warning's key and
+// message so interpolated secrets never leak through compose import warnings.
+func redactWarnings(ws []compose.Warning, values map[string]string) []compose.Warning {
+	if len(ws) == 0 {
+		return ws
 	}
+	scrub := newScrubber(values)
+	out := make([]compose.Warning, len(ws))
+	for i, w := range ws {
+		w.Key = scrub(w.Key)
+		w.Message = scrub(w.Message)
+		out[i] = w
+	}
+	return out
+}
+
+type redactedSentinelError struct {
+	msg      string
+	sentinel error
+}
+
+func (e *redactedSentinelError) Error() string { return e.msg }
+func (e *redactedSentinelError) Unwrap() error { return e.sentinel }
+
+// redactError scrubs interpolated variable values from errors returned by compose parsing or
+// validation while preserving typed errors (*compose.Error, *InputError) and core sentinels so
+// HTTP status mapping is unaffected and the raw secret-bearing error cannot be unwrapped.
+func redactError(err error, values map[string]string) error {
+	if err == nil {
+		return nil
+	}
+	scrub := newScrubber(values)
+	var ce *compose.Error
+	if errors.As(err, &ce) {
+		probs := make([]compose.Problem, len(ce.Problems))
+		for i, p := range ce.Problems {
+			probs[i] = compose.Problem{Service: p.Service, Message: scrub(p.Message)}
+		}
+		return &compose.Error{Problems: probs}
+	}
+	var ie *InputError
+	if errors.As(err, &ie) {
+		return &InputError{Field: ie.Field, Msg: scrub(ie.Msg)}
+	}
+	msg := scrub(err.Error())
+	for _, sentinel := range []error{core.ErrInvalid, core.ErrConflict, core.ErrNotFound} {
+		if errors.Is(err, sentinel) {
+			return &redactedSentinelError{msg: msg, sentinel: sentinel}
+		}
+	}
+	return errors.New(msg)
 }

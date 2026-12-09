@@ -34,6 +34,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,7 +66,7 @@ type Planned struct {
 	// Variables lists the keys stored for the service (values are never returned).
 	Variables []string `json:"variables"`
 	DependsOn []string `json:"depends_on,omitempty"`
-	// Files lists the config files stored for the service (metadata and a digest, never content).
+	// Files lists the config files stored for the service (metadata only, never content or a digest).
 	Files []PlannedFile `json:"files,omitempty"`
 	// ComposeName is the service's name in the file.
 	ComposeName string `json:"compose_name"`
@@ -136,8 +137,6 @@ type Options struct {
 }
 
 var (
-	// Lowercase names are accepted because some images need them (Ghost reads database__client).
-	varKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 	volumeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
 	healthURLRe  = regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::([0-9]{1,5}))?(/[^\s'"|;&>)]*)?`)
 )
@@ -449,8 +448,8 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 		switch {
 		case strings.HasPrefix(strings.ToUpper(k), "BERTH_"):
 			warn("environment", "variable "+k+" is ignored: the BERTH_ prefix is reserved")
-		case !varKeyRe.MatchString(k):
-			warn("environment", "variable "+strconv.Quote(k)+" is ignored: names must match ^[A-Za-z_][A-Za-z0-9_.-]*$")
+		case !core.ValidVarKey(k):
+			warn("environment", "variable "+strconv.Quote(k)+" is ignored: "+core.VarKeyErrMessage)
 		case v == nil:
 			warn("environment", "variable "+k+" has no value in the file; set it in the service's variables")
 		case len(*v) > 64<<10:
@@ -500,7 +499,7 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 				warn("volumes", fmt.Sprintf("the anonymous volume at %s became the named volume %s", v.Target, src))
 			} else if tv, ok := project.Volumes[src]; ok {
 				if tv.External {
-					warn("volumes", "external volume "+src+" is not shared; the service gets its own volume of that name")
+					warn("volumes", "external volume "+src+" is not read from the host; Berth creates a managed volume of that name")
 				}
 				if tv.Driver != "" && tv.Driver != "local" || len(tv.DriverOpts) > 0 {
 					warn("volumes", "the driver settings of volume "+src+" are ignored; Berth uses local named volumes")
@@ -613,7 +612,7 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			fail("x-berth-public-ports publishes direct host ports, which need a single replica: remove deploy.replicas")
 		}
 		for _, pp := range pubPorts {
-			if pp.Protocol == core.PublicPortTCP && pp.ContainerPort != svc.Port && seenExtra[pp.ContainerPort] {
+			if pp.Protocol == core.PublicPortTCP && pp.ContainerPort != svc.Port && slices.Contains(svc.ExtraPorts, pp.ContainerPort) {
 				fail(fmt.Sprintf("x-berth-public-ports: container port %d is also an internal port (expose or a second ports entry); a public port cannot also be an internal extra port: remove it from expose/ports and keep it in x-berth-public-ports", pp.ContainerPort))
 			}
 		}

@@ -26,12 +26,14 @@ import (
 // storageDocker is a fake Docker API: a fixed set of containers, images and volumes, and a
 // record of every removal asked for.
 type storageDocker struct {
-	mu         sync.Mutex
-	containers []container.Summary
-	images     []image.Summary
-	volumes    []volume.Volume
-	logPaths   map[string]string // container id -> LogPath
-	removed    []string          // "image:<id>" / "volume:<name>"
+	mu          sync.Mutex
+	containers  []container.Summary
+	images      []image.Summary
+	volumes     []volume.Volume
+	logPaths    map[string]string                // container id -> LogPath
+	inspectIDs  map[string]string                // ref -> image ID override for ImageInspect
+	deleteResps map[string][]image.DeleteResponse // ref -> custom ImageRemove response
+	removed     []string                         // "image:<id>" / "volume:<name>"
 }
 
 func (f *storageDocker) runtime(t *testing.T) *Runtime {
@@ -69,12 +71,37 @@ func (f *storageDocker) serve(req *http.Request) (*http.Response, error) {
 	case req.Method == http.MethodGet && strings.HasSuffix(p, "/json") && strings.Contains(p, "/containers/"):
 		id := strings.TrimSuffix(p[strings.Index(p, "/containers/")+len("/containers/"):], "/json")
 		body = map[string]any{"Id": id, "LogPath": f.logPaths[id]}
+	case req.Method == http.MethodGet && strings.HasSuffix(p, "/json") && strings.Contains(p, "/images/"):
+		ref := strings.TrimSuffix(p[strings.Index(p, "/images/")+len("/images/"):], "/json")
+		if id, ok := f.inspectIDs[ref]; ok {
+			if id == "" {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"message":"no such image"}`))}, nil
+			}
+			body = map[string]any{"Id": id}
+		} else {
+			found := ""
+			for _, im := range f.images {
+				if im.ID == ref || slices.Contains(im.RepoTags, ref) || slices.Contains(im.RepoDigests, ref) {
+					found = im.ID
+					break
+				}
+			}
+			if found == "" {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"message":"no such image"}`))}, nil
+			}
+			body = map[string]any{"Id": found}
+		}
 	case req.Method == http.MethodDelete && strings.Contains(p, "/images/"):
 		if req.URL.Query().Get("force") == "1" || req.URL.Query().Get("noprune") != "1" {
 			return nil, fmt.Errorf("image removal must be non-forcing and non-recursive: %s", req.URL.RawQuery)
 		}
-		f.removed = append(f.removed, "image:"+p[strings.LastIndex(p, "/")+1:])
-		body = []any{}
+		ref := p[strings.Index(p, "/images/")+len("/images/"):]
+		f.removed = append(f.removed, "image:"+ref)
+		if resp, ok := f.deleteResps[ref]; ok {
+			body = resp
+		} else {
+			body = []image.DeleteResponse{{Deleted: ref}}
+		}
 	case req.Method == http.MethodGet && strings.Contains(p, "/volumes/"):
 		name := p[strings.LastIndex(p, "/")+1:]
 		i := slices.IndexFunc(f.volumes, func(v volume.Volume) bool { return v.Name == name })
@@ -251,15 +278,15 @@ func TestStorageCleanupImageProtection(t *testing.T) {
 	if s := r.StorageCleanup(ctx, &agentpb.StorageCleanup{DryRun: true, Images: true, OrgId: "org_b2", ServiceId: "svc_live"}, nil); s.Images != 0 {
 		t.Fatalf("cross-org scope %+v", s)
 	}
-	r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, KeepImages: keep, OrgId: orgA, ServiceId: "svc_live"}, nil)
-	if !slices.Equal(f.removed, []string{"image:svc_live:dep_old"}) {
-		t.Fatalf("scoped removal %v", f.removed)
+	res := r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, KeepImages: keep, OrgId: orgA, ServiceId: "svc_live"}, nil)
+	if res.Images != 1 || !slices.Equal(f.removed, []string{"image:img_old"}) {
+		t.Fatalf("scoped removal count=%d removed=%v", res.Images, f.removed)
 	}
 	f.removed = nil
-	r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, KeepImages: keep}, nil)
+	res = r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, KeepImages: keep}, nil)
 	slices.Sort(f.removed)
-	if !slices.Equal(f.removed, []string{"image:img_dangling", "image:svc_live:dep_old", "image:svc_other:dep_9"}) {
-		t.Fatalf("removed %v", f.removed)
+	if res.Images != 3 || !slices.Equal(f.removed, []string{"image:img_dangling", "image:img_old", "image:img_other"}) {
+		t.Fatalf("removed count=%d %v", res.Images, f.removed)
 	}
 	if s := r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, OrgId: "Org-A", ServiceId: "x"}, nil); len(s.Warnings) == 0 {
 		t.Fatal("an invalid scope was accepted")
@@ -342,5 +369,78 @@ func TestLocalServicesAndOwner(t *testing.T) {
 	}
 	if !(ServiceScope{}).volume(orphanV) || (ServiceScope{orgA, "svc_g"}).volume(orphanV) {
 		t.Error("volume scope must match whole ids")
+	}
+}
+
+func TestImageRemovalRefsFiltering(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		im   image.Summary
+		want []string
+	}{
+		{"single tag removes by immutable ID", image.Summary{ID: "sha256:1", RepoTags: []string{"app:v1"}}, []string{"sha256:1"}},
+		{"single real tag plus none placeholder removes by ID", image.Summary{ID: "sha256:1", RepoTags: []string{"app:v1", "<none>:<none>"}}, []string{"sha256:1"}},
+		{"multi-tag removes by tags", image.Summary{ID: "sha256:2", RepoTags: []string{"app:v1", "app:v2"}}, []string{"app:v1", "app:v2"}},
+		{"no tags and single real digest plus <none>@<none> removes by ID", image.Summary{ID: "sha256:3", RepoDigests: []string{"", "<none>@<none>", "repo@sha256:aaa"}}, []string{"sha256:3"}},
+		{"no tags and multiple real digests removes by digests", image.Summary{ID: "sha256:4", RepoDigests: []string{"<none>@<none>", "r1@sha256:aaa", "r2@sha256:aaa"}}, []string{"r1@sha256:aaa", "r2@sha256:aaa"}},
+		{"dangling removes by ID", image.Summary{ID: "sha256:5", RepoTags: []string{"<none>:<none>"}, RepoDigests: []string{"<none>@<none>"}}, []string{"sha256:5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := imageRemovalRefs(tc.im); !slices.Equal(got, tc.want) {
+				t.Fatalf("imageRemovalRefs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoveImageMultiTagScopedReverifyAndDeletedCount(t *testing.T) {
+	old := time.Now().Add(-48 * time.Hour).Unix()
+	ctx := context.Background()
+
+	// 1. Scoped cleanup on a multi-tag image shared with a sibling service only untags the scoped
+	// service's tag, leaves the sibling untouched, and does not count Untagged-only as Deleted.
+	f := &storageDocker{
+		images: []image.Summary{{
+			ID: "sha256:shared", Created: old, Size: 500,
+			RepoTags: []string{"berth/svc_live:dep_1", "berth/svc_sibling:dep_2"},
+			Labels:   map[string]string{LabelOrg: orgA},
+		}},
+		deleteResps: map[string][]image.DeleteResponse{
+			"berth/svc_live:dep_1": {{Untagged: "berth/svc_live:dep_1"}},
+		},
+	}
+	r := f.runtime(t)
+	r.pulls = NewPullLedger("", nil)
+	res := r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, OrgId: orgA, ServiceId: "svc_live"}, nil)
+	if !slices.Equal(f.removed, []string{"image:berth/svc_live:dep_1"}) {
+		t.Fatalf("scoped multi-tag removed %v, want only svc_live tag", f.removed)
+	}
+	if res.Images != 0 {
+		t.Fatalf("untag-only counted as deleted: images=%d", res.Images)
+	}
+
+	// 2. Whole-node cleanup on a multi-tag image skips any tag whose ImageInspect now points at
+	// a different image ID (concurrent pull/re-tag), and counts gone=true only when Deleted is returned.
+	f2 := &storageDocker{
+		images: []image.Summary{{
+			ID: "sha256:oldmulti", Created: old, Size: 500,
+			RepoTags: []string{"app:moved", "app:stale"},
+		}},
+		inspectIDs: map[string]string{
+			"app:moved": "sha256:brandnew",
+			"app:stale": "sha256:oldmulti",
+		},
+		deleteResps: map[string][]image.DeleteResponse{
+			"app:stale": {{Untagged: "app:stale"}, {Deleted: "sha256:oldmulti"}},
+		},
+	}
+	r2 := f2.runtime(t)
+	r2.pulls = NewPullLedger("", nil)
+	res2 := r2.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true}, nil)
+	if !slices.Equal(f2.removed, []string{"image:app:stale"}) {
+		t.Fatalf("moved tag was not skipped: removed=%v", f2.removed)
+	}
+	if res2.Images != 1 {
+		t.Fatalf("deleted image not counted: images=%d", res2.Images)
 	}
 }

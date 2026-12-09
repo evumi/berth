@@ -2,6 +2,8 @@ import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { FileText, Pencil, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { utf8Length } from '@/lib/dotenv'
+import { plainSecretTextProps } from '@/lib/form'
 import { q, qk } from '@/lib/queries'
 import type { Environment, Service, ServiceFile, ServiceFileInput } from '@/lib/types'
 import { errorText, useT } from '@/i18n'
@@ -16,6 +18,16 @@ import { Callout, toast } from '@/components/ui/feedback'
 import { SEC_HEAD } from '@/components/project-settings'
 
 const MAX_FILE = 64 * 1024
+const MAX_PATH_BYTES = 512
+
+/** Mirrors core.ValidServiceFilePath on the trimmed path. */
+export function validatePath(raw: string): boolean {
+  const p = raw.trim()
+  if (!p.startsWith('/') || p === '/' || utf8Length(p) > MAX_PATH_BYTES) return false
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(p)) return false
+  if (/^\/(proc|sys|dev)(\/|$)/.test(p)) return false
+  return p.slice(1).split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..')
+}
 
 /**
  * The PUT body for a save. A save replaces the whole row, so what the user left blank keeps the
@@ -52,13 +64,13 @@ export function ServiceFilesCard({ org, svc, env, canWrite }: { org: string; svc
   const items = files.data?.items ?? []
   const refresh = () => qc.invalidateQueries({ queryKey: qk.serviceFiles(org, env.id, svc.id) })
 
-  const pathOk = /^\/[^\0]*[^/\0]$/.test(path.trim()) && !/^\/(proc|sys|dev)(\/|$)/.test(path.trim()) && !path.includes('//')
+  const pathOk = validatePath(path)
   const modeOk = mode.trim() === '' || (/^[0-7]{1,4}$/.test(mode.trim()) && parseInt(mode, 8) <= 0o777)
   const idOk = (v: string) => v.trim() === '' || (/^\d{1,10}$/.test(v.trim()) && parseInt(v, 10) <= 2147483647)
   const ownerOk = idOk(uid) && idOk(gid)
-  const sizeOk = new Blob([content]).size <= MAX_FILE
+  const sizeOk = utf8Length(content) <= MAX_FILE
   const save = useMutation({
-    mutationFn: () => api.putServiceFile(org, env.id, svc.id, fileInput(items, { path, content, mode, uid, gid })),
+    mutationFn: (input: ServiceFileInput) => api.putServiceFile(org, env.id, svc.id, input),
     // The content is a secret: never keep it in the mutation cache.
     gcTime: 0,
     onSuccess: (f) => {
@@ -83,8 +95,11 @@ export function ServiceFilesCard({ org, svc, env, canWrite }: { org: string; svc
   })
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
+    if (files.isPending) return
     setAttempted(true)
-    if (pathOk && modeOk && ownerOk && sizeOk) save.mutate()
+    if (pathOk && modeOk && ownerOk && sizeOk) {
+      save.mutate(fileInput(items, { path, content, mode, uid, gid }))
+    }
   }
 
   return (
@@ -156,10 +171,10 @@ export function ServiceFilesCard({ org, svc, env, canWrite }: { org: string; svc
             </Field>
           </div>
           <Field label={s.content} hint={s.contentHint} error={attempted && !sizeOk ? s.tooLarge : undefined} htmlFor="sf-content">
-            <Textarea id="sf-content" value={content} rows={8} spellCheck={false} autoComplete="off" onChange={(e) => setContent(e.target.value)} className="font-mono text-sm" />
+            <Textarea id="sf-content" {...plainSecretTextProps} value={content} rows={8} onChange={(e) => setContent(e.target.value)} className="font-mono text-sm" />
           </Field>
           <div>
-            <Button type="submit" loading={save.isPending}>
+            <Button type="submit" disabled={files.isPending} loading={save.isPending}>
               {s.add}
             </Button>
           </div>

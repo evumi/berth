@@ -3,13 +3,17 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // interruptedRestart seeds a deployment the previous panel process left in progress and
@@ -211,4 +215,128 @@ func interruptedKept(t *testing.T) *tenv {
 	}
 	e.settle()
 	return e
+}
+
+// Graceful panel shutdown (runCtx cancelled while a deployment is in flight) must queue a
+// restart-retry deployment just like crash recovery, and the retry goes live after restart.
+func TestGracefulShutdownQueuesRestartRetry(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.service("svc_rt", nil)
+	inHealth := make(chan struct{})
+	var once bool
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetHealth() != nil && !once {
+			once = true
+			close(inHealth)
+			e.o.mu.Lock()
+			rctx := e.o.runCtx
+			e.o.mu.Unlock()
+			<-rctx.Done()
+			return nil, rctx.Err(), true
+		}
+		return nil, nil, false
+	})
+	d := e.queue("svc_rt", nil)
+	select {
+	case <-inHealth:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deployment did not reach health check")
+	}
+	e.stop()
+	got := e.dep(d.ID)
+	if got.Status != core.DeployFailed || !strings.Contains(got.Error, "The deployment will be retried once.") {
+		t.Fatalf("original after graceful shutdown = %s %q", got.Status, got.Error)
+	}
+	rs := e.retriesOf(d.ID)
+	if len(rs) != 1 || rs[0].Trigger != core.TriggerRestartRetry || rs[0].RollbackOf != d.ID {
+		t.Fatalf("retries = %+v, want one restart-retry", rs)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.dir, "deploy-journal.json")); string(b) != "[]" {
+		t.Fatalf("journal not cleared after terminal shutdown write: %s", string(b))
+	}
+	e.agents.setHook(nil)
+	e.start()
+	e.wait(rs[0].ID, core.DeployLive)
+}
+
+// More than 20 failed deployments after a live one must not hide the live version from
+// hadEarlierVersionWith.
+func TestHadEarlierVersionChecksLiveDeploymentBeyond20Failures(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	ctx := context.Background()
+	e.service("svc_rt", nil)
+	os := e.st.Org(e.org)
+	base := time.Now().Add(-time.Hour)
+	if err := os.CreateDeployment(ctx, &core.Deployment{
+		ID: "dep_live_old", OrgID: e.org, ProjectID: e.proj, ServiceID: "svc_rt", EnvironmentID: e.env,
+		Status: core.DeployLive, Image: "nginx:1.26", CreatedAt: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 25 {
+		if err := os.CreateDeployment(ctx, &core.Deployment{
+			ID: fmt.Sprintf("dep_fail_%02d", i), OrgID: e.org, ProjectID: e.proj, ServiceID: "svc_rt", EnvironmentID: e.env,
+			Status: core.DeployFailed, Image: "nginx:1.27", CreatedAt: base.Add(time.Duration(i+1) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur := &core.Deployment{
+		ID: "dep_cur", OrgID: e.org, ProjectID: e.proj, ServiceID: "svc_rt", EnvironmentID: e.env,
+		Status: core.DeployStarting, Image: "nginx:1.27", CreatedAt: base.Add(time.Minute),
+	}
+	if err := os.CreateDeployment(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	// Pass only the newest 20 deployments (all failed) to prove LiveDeployment is consulted.
+	ds, err := os.Deployments(ctx, "svc_rt", e.env, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.o.hadEarlierVersionWith(ctx, os, cur, ds, nil) {
+		t.Fatal("hadEarlierVersionWith returned false despite a live deployment older than 20 failures")
+	}
+}
+
+type failRetryCreateStore struct{ store.Store }
+type failRetryCreateOrg struct{ store.OrgStore }
+
+func (s failRetryCreateStore) Org(id string) store.OrgStore {
+	return failRetryCreateOrg{s.Store.Org(id)}
+}
+func (s failRetryCreateStore) Tx(ctx context.Context, fn func(store.Store) error) error {
+	return s.Store.Tx(ctx, func(tx store.Store) error { return fn(failRetryCreateStore{tx}) })
+}
+func (o failRetryCreateOrg) CreateDeployment(ctx context.Context, d *core.Deployment) error {
+	if d.Trigger == core.TriggerRestartRetry {
+		return errors.New("injected create failure")
+	}
+	return o.OrgStore.CreateDeployment(ctx, d)
+}
+
+// If queueing the retry deployment fails inside the transaction, recoverOne still marks the
+// original deployment failed and does not promise a retry in its error text.
+func TestRecoverOneDoesNotPromiseRetryWhenCreateFails(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.service("svc_rt", nil)
+	e.stop()
+	ctx := context.Background()
+	d := &core.Deployment{
+		ID: "dep_fail_retry", OrgID: e.org, ProjectID: e.proj, ServiceID: "svc_rt", EnvironmentID: e.env,
+		Status: core.DeployStarting, Trigger: "push", Image: "nginx:1.27", CreatedAt: time.Now().Add(-time.Minute),
+	}
+	if err := e.st.Org(e.org).CreateDeployment(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	e.o.store = failRetryCreateStore{e.st}
+	e.o.recoverOne(ctx, journalEntry{OrgID: e.org, DeploymentID: d.ID, ServiceID: "svc_rt", EnvID: e.env})
+	got := e.dep(d.ID)
+	if got.Status != core.DeployFailed {
+		t.Fatalf("status = %s, want failed", got.Status)
+	}
+	if strings.Contains(got.Error, "retried") {
+		t.Fatalf("promised a retry after CreateDeployment failed: %q", got.Error)
+	}
+	assertNoRetry(t, e)
 }

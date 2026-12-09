@@ -110,7 +110,7 @@ func TestRecordThresholds(t *testing.T) {
 	b := &backend{addr: "a"}
 	p := newPool([]*backend{b}, "/ready")
 	now := time.Unix(100, 0)
-	step := func(ok bool) (bool, bool, int) { return p.record(b, ok, 3, now, 10*time.Second, time.Second) }
+	step := func(ok bool) (bool, bool, int) { return p.record(b, ok, "status", 3, now, 10*time.Second, time.Second) }
 	for i := 1; i <= 2; i++ {
 		if was, is, fails := step(false); !was || !is || fails != i {
 			t.Fatalf("failure %d took the backend out: was=%v is=%v fails=%d", i, was, is, fails)
@@ -434,8 +434,7 @@ func TestAllBackendsEjectedFailsOpenOnlyForTimeouts(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := e.tab.Load().hosts[host].pool
-			p.noteReason(p.backends[0], tc.reason)
-			p.setHealthy(p.backends[0], false)
+			p.record(p.backends[0], false, tc.reason, 1, time.Now(), time.Second, time.Second)
 			rec := httptest.NewRecorder()
 			e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
 			if rec.Code != tc.want || rec.Header().Get("X-Berth-Error") != tc.wantErr {
@@ -472,8 +471,7 @@ func TestNewBackendStartsHealthy(t *testing.T) {
 		return e.tab.Load().hosts[host].pool
 	}
 	old := apply("1", "http://10.255.255.1:80")
-	old.noteReason(old.backends[0], "status")
-	old.setHealthy(old.backends[0], false)
+	old.record(old.backends[0], false, "status", 1, time.Now(), time.Second, time.Second)
 	p := apply("2", "http://10.255.255.1:80", url)
 	if p == old {
 		t.Fatal("a new backend kept the old pool")
@@ -517,8 +515,7 @@ func TestFailOpenDecidedByWholeStreak(t *testing.T) {
 			b := p.backends[0]
 			now := time.Now()
 			for _, r := range tc.reasons {
-				p.noteReason(b, r)
-				p.record(b, false, 3, now, time.Second, time.Second)
+				p.record(b, false, r, 3, now, time.Second, time.Second)
 			}
 			if !b.unhealthy {
 				t.Fatal("backend still in the pool")
@@ -566,14 +563,98 @@ func TestCheckHostHeader(t *testing.T) {
 	if res := checkHost(context.Background(), c, addr, "/ready", "", time.Second); !res.ok || hosts[0] != addr {
 		t.Fatalf("no hostname keeps the backend address: %+v %v", res, hosts)
 	}
-	// An app that rejects the public name but serves the backend address stays healthy.
-	rej := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// An app that rejects the public name with 400/404/421 but serves the backend address stays healthy.
+	for _, code := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusMisdirectedRequest} {
+		rej := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == "app.example.org" {
+				w.WriteHeader(code)
+			}
+		}))
+		res := checkHost(context.Background(), c, strings.TrimPrefix(rej.URL, "http://"), "/ready", "app.example.org", time.Second)
+		rej.Close()
+		if !res.ok {
+			t.Fatalf("status %d fallback to backend address failed: %+v", code, res)
+		}
+	}
+
+	// A 503 on the virtual host must NEVER fall back to the backend IP (even if the IP answers 200).
+	var calls atomic.Int32
+	unhealthyVhost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		if r.Host == "app.example.org" {
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer unhealthyVhost.Close()
+	if res := checkHost(context.Background(), c, strings.TrimPrefix(unhealthyVhost.URL, "http://"), "/ready", "app.example.org", time.Second); res.ok || res.reason != "status" || res.status != 503 {
+		t.Fatalf("503 fell back or masked status: %+v", res)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("503 made %d requests, want 1 (no fallback)", calls.Load())
+	}
+
+	// If a 400 triggers fallback and the fallback times out, preserve the original status failure
+	// so fail-open never mistakes a status failure for a slow backend.
+	slowFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "app.example.org" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
 		}
 	}))
-	defer rej.Close()
-	if res := checkHost(context.Background(), c, strings.TrimPrefix(rej.URL, "http://"), "/ready", "app.example.org", time.Second); !res.ok {
-		t.Fatalf("fallback to the backend address: %+v", res)
+	defer slowFallback.Close()
+	if res := checkHost(context.Background(), c, strings.TrimPrefix(slowFallback.URL, "http://"), "/ready", "app.example.org", 80*time.Millisecond); res.ok || res.reason != "status" || res.status != 400 {
+		t.Fatalf("fallback timeout overwrote first status result: %+v", res)
+	}
+}
+
+func TestPickGeoPreservesAffinityInFailOpen(t *testing.T) {
+	far := &backend{addr: "10.0.0.1:80", node: "n-far", region: "eu", weight: 1}
+	near := &backend{addr: "10.0.0.2:80", node: "n-near", region: "us", weight: 1}
+	p := newPool([]*backend{far, near}, "/ready")
+	now := time.Now()
+	p.record(far, false, "timeout", 1, now, time.Second, time.Second)
+	p.record(near, false, "timeout", 1, now, time.Second, time.Second)
+	geo := &geoChoice{regions: []string{"us"}, localNode: "n-near"}
+	for range 5 {
+		if got := p.pickGeo(now, nil, geo); got != near {
+			t.Fatalf("fail-open pickGeo = %+v, want near backend %+v", got, near)
+		}
+	}
+}
+
+func TestApplyResetsHealthOnHostChangeAndValidatesHealthHost(t *testing.T) {
+	logs := &syncBuf{}
+	e := New(Config{Log: slog.New(slog.NewTextHandler(logs, nil))})
+	apply := func(v, healthHost string) *pool {
+		t.Helper()
+		if err := e.Apply(&agentpb.ApplyEdge{Version: v, Hosts: []*agentpb.EdgeHost{{
+			Host: host, Backends: []*agentpb.EdgeBackend{{Url: "http://10.0.0.1:80"}},
+			HealthPath: "/ready", HealthHost: healthHost,
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		return e.tab.Load().hosts[host].pool
+	}
+	p1 := apply("1", "old.example.org")
+	p1.record(p1.backends[0], false, "status", 1, time.Now(), time.Second, time.Second)
+	if unhealthyCount(p1) != 1 {
+		t.Fatal("expected backend unhealthy")
+	}
+	p2 := apply("2", "new.example.org")
+	if unhealthyCount(p2) != 0 || p2.host != "new.example.org" {
+		t.Fatalf("changing HealthHost kept stale state or wrong host: unhealthy=%d host=%q", unhealthyCount(p2), p2.host)
+	}
+	p3 := apply("3", "bad host\r\nX-Injected: 1")
+	if p3.host != "" {
+		t.Fatalf("invalid health host accepted: %q", p3.host)
+	}
+	if !strings.Contains(logs.String(), "invalid health host skipped") {
+		t.Fatalf("expected warning for invalid health host, got %q", logs.String())
 	}
 }

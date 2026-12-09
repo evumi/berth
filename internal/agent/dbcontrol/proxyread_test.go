@@ -143,9 +143,10 @@ func TestMySQLProxyReadCreatesTheUserAndFillsTheHostgroup(t *testing.T) {
 	if f.ran("ON *.*") != 0 {
 		t.Fatal("the read user must not get a global grant")
 	}
-	if f.ran("DELETE FROM mysql_servers WHERE hostgroup_id = 30") != 1 ||
-		f.ran("(30, 'db--m1', 3306, 1000, 1000)") != 1 || f.ran("(30, 'db--m2', 3306, 1000, 1000)") != 1 || f.ran("LOAD MYSQL SERVERS TO RUNTIME") != 1 {
-		t.Fatalf("hostgroup 30 not rewritten: %+v", f.steps)
+	if f.ran("BEGIN;\nDELETE FROM mysql_servers WHERE hostgroup_id = 30") != 1 ||
+		f.ran("(30, 'db--m1', 3306, 1000, 1000)") != 1 || f.ran("(30, 'db--m2', 3306, 1000, 1000)") != 1 ||
+		f.ran("COMMIT;\nLOAD MYSQL SERVERS TO RUNTIME;") != 1 {
+		t.Fatalf("hostgroup 30 not rewritten atomically: %+v", f.steps)
 	}
 	for _, s := range f.steps {
 		if strings.Contains(strings.Join(s.argv, " "), secret) {

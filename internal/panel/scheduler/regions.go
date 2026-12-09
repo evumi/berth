@@ -155,8 +155,8 @@ func (s *Scheduler) regionErr(nodes []core.Node, only, regions []string) error {
 }
 
 // regionSpread orders candidates for region-aware placement: fewest copies in the node's
-// region, then the region listed first, then fewest copies on the node, then a preferred node, then most free
-// memory, then id.
+// region, then the region listed first, then fewest copies on the node, then memory fit, then
+// a disk that is not low, then a preferred node, then most free memory, then id.
 type regionSpread struct {
 	rank        map[string]int
 	regionCount map[string]int
@@ -179,31 +179,14 @@ func newRegionSpread(regions []string, nodes []core.Node, existing []string) *re
 	return rs
 }
 
-func (rs *regionSpread) less(a, b core.Node, countA, countB, freeA, freeB int, preferA, preferB bool, fitA, fitB, lowA, lowB bool) bool {
+func (rs *regionSpread) less(a, b core.Node, sa, sb candidateScore) bool {
 	if ra, rb := rs.regionCount[a.Region], rs.regionCount[b.Region]; ra != rb {
 		return ra < rb
 	}
 	if ra, rb := rs.rank[a.Region], rs.rank[b.Region]; ra != rb {
 		return ra < rb
 	}
-	if countA != countB {
-		return countA < countB
-	}
-	// Past spreading, the rest only breaks ties: memory fit, then a disk that is not low,
-	// then the node that runs the service, then free memory.
-	if fitA != fitB {
-		return fitA
-	}
-	if lowA != lowB {
-		return lowB
-	}
-	if preferA != preferB {
-		return preferA
-	}
-	if freeA != freeB {
-		return freeA > freeB
-	}
-	return a.ID < b.ID
+	return sa.better(sb)
 }
 
 func (rs *regionSpread) add(n core.Node, copies int) { rs.regionCount[n.Region] += copies }

@@ -201,36 +201,98 @@ func oneLine(s string) string {
 
 // checkHealthWithOutput runs the start-up health check and streams the container's output (from
 // its start until the result) as deployment log lines. Lines come from Runtime.Logs, so they are
-// redacted like StreamLogs, and again with CheckHealth.redact and the container's secrets.
+// redacted like StreamLogs, and again with CheckHealth.redact and the container's split secrets
+// (keeping CheckHealth.redact and file secrets strict without re-applying strict substring
+// redaction over whole-token-only env values).
 func (d *dispatcher) checkHealthWithOutput(ctx context.Context, id string, req *agentpb.CheckHealth) *agentpb.HealthResult {
 	// Rule 5: the values the panel names plus the container's own secrets (what StreamLogs
 	// redacts with), in case the Runtime's log reader is not the one that already did.
-	vals := append([]string(nil), req.GetRedact()...)
-	if cs, ok := d.rt.(health.ContainerSecrets); ok {
+	strict := append([]string(nil), req.GetRedact()...)
+	var tokenOnly []string
+	var drt *docker.Runtime
+	switch rt := d.rt.(type) {
+	case *docker.Runtime:
+		drt = rt
+	case *meshRuntime:
+		drt = rt.rt()
+	}
+	if drt != nil {
+		if s, t, err := drt.ContainerLogSecrets(ctx, req.GetContainerId()); err == nil {
+			strict = append(strict, s...)
+			tokenOnly = append(tokenOnly, t...)
+		}
+	} else if cs, ok := d.rt.(health.ContainerSecrets); ok {
 		if v, err := cs.ContainerSecrets(ctx, req.GetContainerId()); err == nil {
-			vals = append(vals, v...)
+			strict = append(strict, v...)
 		}
 	}
-	red := redact.New(vals)
+	red := redact.NewSplit(strict, tokenOnly)
 	out := newStartupOutput(startupMaxLines, startupMaxBytes, startupTail, func(stderr bool, line []byte) {
 		d.deployLine(ctx, id, stderr, line)
 	})
 	lctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	restarted := make(chan struct{}, health.MaxCleanExitRestarts)
+	checkDone := make(chan struct{})
 	logDone := make(chan struct{})
 	go func() {
 		defer close(logDone)
 		// since=1 means "from the start", with every line of a fresh container.
-		err := d.rt.Logs(lctx, &agentpb.StreamLogs{ContainerId: req.GetContainerId(), Follow: true, SinceUnix: 1}, func(l docker.LogLine) {
-			out.line(l.Stderr, red.Redact(l.Data))
-		})
-		if err != nil && lctx.Err() == nil {
-			d.log.Debug("start-up output", "container", req.GetContainerId(), "err", err)
+		since := int64(1)
+		var prevLastAt time.Time
+		restarts := 0
+		for {
+			lastAt := prevLastAt
+			err := d.rt.Logs(lctx, &agentpb.StreamLogs{ContainerId: req.GetContainerId(), Follow: true, SinceUnix: since, Redact: req.GetRedact()}, func(l docker.LogLine) {
+				if !prevLastAt.IsZero() && !l.At.IsZero() && !l.At.After(prevLastAt) {
+					return
+				}
+				if l.At.After(lastAt) {
+					lastAt = l.At
+				}
+				out.line(l.Stderr, red.Redact(l.Data))
+			})
+			if err != nil && lctx.Err() == nil {
+				d.log.Debug("start-up output", "container", req.GetContainerId(), "err", err)
+			}
+			if lctx.Err() != nil || restarts >= health.MaxCleanExitRestarts {
+				return
+			}
+			select {
+			case <-restarted:
+				restarts++
+				prevLastAt = lastAt
+				if !lastAt.IsZero() {
+					since = lastAt.Unix()
+				}
+				continue
+			default:
+			}
+			select {
+			case <-restarted:
+				restarts++
+				prevLastAt = lastAt
+				if !lastAt.IsZero() {
+					since = lastAt.Unix()
+				}
+			case <-checkDone:
+				return
+			case <-lctx.Done():
+				return
+			}
 		}
 	}()
-	// A restart of an exited container is part of the start-up output, in order with its lines.
-	hctx := health.WithNotice(ctx, func(msg string) { d.deployLine(ctx, id, false, []byte("[berth] "+msg+"\n")) })
+	// A restart of an exited container is part of the start-up output, in order with its lines,
+	// and wakes the log reader to reconnect if follow ended when the container exited.
+	hctx := health.WithNotice(ctx, func(msg string) {
+		d.deployLine(ctx, id, false, []byte("[berth] "+msg+"\n"))
+		select {
+		case restarted <- struct{}{}:
+		default:
+		}
+	})
 	h := d.health.Check(hctx, req)
+	close(checkDone)
 	grace := startupHealthyGrace
 	if !h.GetHealthy() {
 		grace = startupFailedGrace

@@ -26,9 +26,12 @@ func validateConfigFiles(req *agentpb.RunContainer) error {
 		}
 		files = append(files, core.ServiceFile{Path: f.GetPath(), Size: len(f.GetContent())})
 		for _, v := range req.GetVolumes() {
-			if m := v.GetMountPath(); f.GetPath() == m || strings.HasPrefix(f.GetPath(), m+"/") {
-				return invalid("config file %q is under the volume mounted at %s, which would hide it", f.GetPath(), m)
+			if m := v.GetMountPath(); core.PathsOverlap(f.GetPath(), m) {
+				return invalid("config file %q overlaps the volume mounted at %s, which would hide or conflict with it", f.GetPath(), m)
 			}
+		}
+		if len(req.GetFiles()) > 0 && core.PathsOverlap(f.GetPath(), FilesDir) {
+			return invalid("config file %q must not overlap container TLS files (%s)", f.GetPath(), FilesDir)
 		}
 	}
 	if err := core.ValidateServiceFileSet(files); err != nil {
@@ -62,10 +65,14 @@ func configFilesArchive(files []*agentpb.ContainerFile) (*bytes.Buffer, error) {
 	tw := tar.NewWriter(&buf)
 	mod := time.Unix(0, 0)
 	for _, f := range files {
+		mode := int64(f.GetMode())
+		if mode == 0 {
+			mode = core.DefaultServiceFileMode
+		}
 		h := &tar.Header{
 			Typeflag: tar.TypeReg,
 			Name:     strings.TrimPrefix(path.Clean(f.GetPath()), "/"),
-			Mode:     int64(f.GetMode()),
+			Mode:     mode,
 			Size:     int64(len(f.GetContent())),
 			Uid:      int(f.GetUid()),
 			Gid:      int(f.GetGid()),

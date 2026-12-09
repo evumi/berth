@@ -336,7 +336,9 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 					// A routed copy runs here, which Docker DNS answers for the bare slug. A
 					// forwarder node also answers the search-domain form with those copies (an
 					// instance alias is dialled by the proxy of the lease, not by name).
-					if in.Forwarder[node] && !e.instance[id] && e.serviceID[id] != "" {
+					// Replicated Redis slugs are routed in ps via withRedisRoutes, so they must
+					// not also appear in locals (agent Plan rejects duplicate aliases).
+					if in.Forwarder[node] && !e.instance[id] && e.serviceID[id] != "" && e.redis[id] == "" {
 						if p := build(id, true); p != nil {
 							locals = append(locals, p)
 						}

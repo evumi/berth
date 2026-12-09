@@ -15,7 +15,7 @@ import (
 
 // waitWorkerDatabases gates migrations and startup on managed libSQL dependencies. Explicit
 // external LIBSQL_URL values without a managed link have no platform deployment to await.
-func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, timeout, poll time.Duration) error {
+func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, timeout, poll time.Duration, park func() (func(context.Context) error, func())) error {
 	if svc.Source.Type != core.SourceWorker {
 		return nil
 	}
@@ -36,39 +36,33 @@ func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 	if poll <= 0 {
 		poll = time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
+	var unpark func(context.Context) error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := wctx.Err(); err != nil {
 			return fmt.Errorf("waiting for managed libSQL database readiness: %w", err)
 		}
 		ready := true
 		for _, db := range dependencies {
 			envID := where[db.ID]
-			live, err := os.LiveDeployment(ctx, db.ID, envID)
-			if err != nil && !errors.Is(err, core.ErrNotFound) {
+			healthy, err := routable(wctx, os, &db, envID)
+			if err != nil {
 				return err
-			}
-			healthy := false
-			if err == nil {
-				instances, err := os.Instances(ctx, live.ID)
-				if err != nil {
-					return err
-				}
-				for _, inst := range instances {
-					if inst.ServiceID == db.ID && inst.EnvironmentID == envID && inst.State == core.InstanceHealthy && inst.Weight > 0 {
-						healthy = true
-						break
-					}
-				}
 			}
 			if healthy {
 				continue
 			}
 			ready = false
-			deployments, err := os.Deployments(ctx, db.ID, envID, 1)
+			deployments, err := os.Deployments(wctx, db.ID, envID, 1)
 			if err != nil {
 				return err
 			}
@@ -82,11 +76,19 @@ func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 			}
 		}
 		if ready {
+			if unpark != nil {
+				if err := unpark(ctx); err != nil {
+					return fmt.Errorf("waiting for managed libSQL database readiness: %w", err)
+				}
+			}
 			return nil
 		}
+		if unpark == nil && park != nil {
+			unpark, release = park() // the database must be able to deploy even with one worker slot
+		}
 		select {
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for managed libSQL database readiness: %w", ctx.Err())
+		case <-wctx.Done():
+			return fmt.Errorf("waiting for managed libSQL database readiness: %w", wctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -158,10 +160,10 @@ func routable(ctx context.Context, os store.OrgStore, db *core.Service, envID st
 // either runs out the error and the deployment event name the database and say whether its
 // deployment is queued or in progress.
 //
-// park is called once, only when there is something to wait for, and its release runs on every
-// return path: a deploy with nothing to wait for keeps its worker slot and does not kick the
-// scheduler into admitting another run.
-func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, active, maxWait, poll time.Duration, park func() (unpark func()), event func(string)) error {
+// park is called once, only when there is something to wait for: its unpark re-acquires a
+// deploy concurrency slot before returning, and its release runs on every return path so a
+// cancelled or failed wait never leaks a parked slot.
+func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, active, maxWait, poll time.Duration, nowFn func() time.Time, park func() (func(context.Context) error, func()), event func(string)) error {
 	if svc.Source.Type == core.SourceWorker || svc.Source.Type == core.SourceDatabase {
 		return nil
 	}
@@ -185,6 +187,9 @@ func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 	maxWait = max(maxWait, active)
 	if poll <= 0 {
 		poll = time.Second
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
@@ -227,26 +232,36 @@ func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 		}
 		return out, nil
 	}
-	started := time.Now()
+	started := nowFn()
 	last := started
 	var running time.Duration // time with a waited-for deployment out of the queue
-	parked := false
+	var unpark func(context.Context) error
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	for {
 		waits, err := pending()
 		if err != nil {
 			return err
 		}
-		if len(waits) > 0 && !parked {
-			parked = true
-			defer park()() // the database must be able to deploy even with one worker slot
+		if len(waits) > 0 && unpark == nil && park != nil {
+			unpark, release = park() // the database must be able to deploy even with one worker slot
 		}
 		if len(waits) == 0 {
+			if unpark != nil {
+				if err := unpark(ctx); err != nil {
+					return err
+				}
+			}
 			if len(announced) > 0 {
 				event("Done waiting for linked databases")
 			}
 			return nil
 		}
-		now := time.Now()
+		now := nowFn()
 		if slices.ContainsFunc(waits, func(w waiting) bool { return !w.queued }) {
 			running += now.Sub(last)
 		}

@@ -86,6 +86,7 @@ func TestParseConfigsRefused(t *testing.T) {
 		"proc":         "services:\n  a:\n    image: x\n    configs: [{source: c, target: /proc/x}]\nconfigs:\n  c: {content: x}\n",
 		"too large":    "services:\n  a:\n    image: x\n    configs: [c]\nconfigs:\n  c: {content: \"" + strings.Repeat("a", 65<<10) + "\"}\n",
 		"under volume": "services:\n  a:\n    image: x\n    volumes: [\"d:/data\"]\n    configs: [{source: c, target: /data/c.yml}]\nconfigs:\n  c: {content: x}\nvolumes:\n  d: {}\n",
+		"above volume": "services:\n  a:\n    image: x\n    volumes: [\"d:/data/sub\"]\n    configs: [{source: c, target: /data}]\nconfigs:\n  c: {content: x}\nvolumes:\n  d: {}\n",
 	} {
 		if _, err := Parse(t.Context(), []byte(doc), Options{}); err == nil {
 			t.Errorf("%s accepted", name)

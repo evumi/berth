@@ -9,12 +9,19 @@ export type ImpactLine = { tone: 'danger' | 'info'; text: string }
 /** What deleting a service does, as the API carries it out (ARCHITECTURE §17). */
 export function serviceDeleteImpact(
   t: Dict,
-  svc: Pick<Service, 'source' | 'volumes'>,
-  opts: { linked?: string[]; linkVariables?: string[]; externalPort?: number; siblings?: readonly { id: string; name: string }[] },
+  svc: Pick<Service, 'source' | 'volumes'> & { id?: string },
+  opts: { linked?: string[]; linkVariables?: string[]; externalPort?: number; siblings?: readonly { id: string; name: string; volumes?: Service['volumes'] }[] },
 ): ImpactLine[] {
   const out: ImpactLine[] = [{ tone: 'info', text: t.deleteImpact.containers }]
   const vols = ownVolumes(svc).map((v) => v.name)
-  if (vols.length > 0) out.push({ tone: 'danger', text: t.deleteImpact.volumes(vols) })
+  if (vols.length > 0) {
+    // An owner whose volumes are still mounted by sibling services cannot be deleted (409).
+    const followers = svc.id
+      ? (opts.siblings ?? []).filter((s) => s.id !== svc.id && (s.volumes ?? []).some((v) => v.from_service === svc.id)).map((s) => s.name)
+      : []
+    if (followers.length > 0) out.push({ tone: 'danger', text: t.deleteImpact.volumeFollowers(followers) })
+    out.push({ tone: 'danger', text: t.deleteImpact.volumes(vols) })
+  }
   // Shared entries belong to the owner and survive this delete.
   const kept = (svc.volumes ?? []).filter((v) => v.from_service).map((v) => `${v.name} (${sharedVolumeOwnerName(v, opts.siblings ?? [])})`)
   if (kept.length > 0) out.push({ tone: 'info', text: t.deleteImpact.volumesShared(kept) })
@@ -57,11 +64,12 @@ export function ImpactList({ lines }: { lines: ImpactLine[] }) {
 export function ServiceDeleteImpact({ org, svc, envs }: { org: string; svc: Service; envs: Environment[] }) {
   const t = useT()
   const isDb = svc.source.type === 'database'
+  const hasOwn = ownVolumes(svc).length > 0
   const hasShared = (svc.volumes ?? []).some((v) => v.from_service)
   const prod = envs.find((e) => e.kind === 'production')
   const links = useQuery({ ...q.links(org, svc.id), enabled: isDb })
   const conn = useQuery({ ...q.connection(org, svc.id, prod?.id ?? ''), enabled: isDb && !!prod })
-  const services = useQuery({ ...q.services(org, svc.project_id), enabled: isDb || hasShared })
+  const services = useQuery({ ...q.services(org, svc.project_id), enabled: isDb || hasShared || hasOwn })
   const names = new Map((services.data?.items ?? []).map((s: ServiceWithStatus) => [s.id, s.name]))
   const linked = (links.data?.link_to ?? []).map((id) => names.get(id) ?? id)
   const ext = conn.data?.external

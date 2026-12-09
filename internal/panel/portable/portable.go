@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -186,8 +188,7 @@ func Ref(project, env, service, key string) string {
 }
 
 var (
-	slugRE   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
-	varKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
+	slugRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 )
 
 // ValidSlug reports whether s is a project or service slug.
@@ -195,7 +196,7 @@ func ValidSlug(s string) bool { return slugRE.MatchString(s) }
 
 // ValidVarKey is the variable API's key rule.
 func ValidVarKey(k string) bool {
-	return varKeyRE.MatchString(k) && !strings.HasPrefix(strings.ToUpper(k), "BERTH_")
+	return core.ValidVarKey(k) && !strings.HasPrefix(strings.ToUpper(k), "BERTH_")
 }
 
 // Error is a problem with the document itself, safe to show.
@@ -362,7 +363,7 @@ func (d *Document) Validate() error {
 				vars++
 				switch {
 				case !ValidVarKey(v.Key):
-					add("%s.key must match ^[A-Za-z_][A-Za-z0-9_.-]{0,127}$ and must not start with BERTH_", vf)
+					add("%s.key: %s and must not start with BERTH_", vf, core.VarKeyErrMessage)
 				case v.Value != nil:
 					add("%s.value must be null: plaintext values are never accepted, export with an encryption passphrase instead", vf)
 				case v.Service != "" && !services[v.Service]:
@@ -380,13 +381,16 @@ func (d *Document) Validate() error {
 				cff := fmt.Sprintf("%s.config_files[%d]", ef, ci)
 				if err := core.ValidateServiceFile(cf.Path, cf.Mode, cf.UID, cf.GID, cf.Size); err != nil {
 					add("%s: %s", cff, err.Error())
-				} else if !services[cf.Service] {
+					continue
+				}
+				if !services[cf.Service] {
 					add("%s.service %s is not a service of the project", cff, cf.Service)
+					continue
 				}
 				perService[cf.Service] = append(perService[cf.Service], core.ServiceFile{Path: cf.Path, Size: cf.Size})
 			}
-			for slug, files := range perService {
-				if err := core.ValidateServiceFileSet(files); err != nil {
+			for _, slug := range slices.Sorted(maps.Keys(perService)) {
+				if err := core.ValidateServiceFileSet(perService[slug]); err != nil {
 					add("%s.config_files of %s: %s", ef, slug, err.Error())
 				}
 			}

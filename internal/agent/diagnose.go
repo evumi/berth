@@ -37,4 +37,7 @@ func (d *dispatcher) diagnoseInstance(ctx context.Context, req *agentpb.Diagnose
 	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DiagnoseInstance{DiagnoseInstance: res}}
 }
 
-var _ InstanceDiagnoser = (*docker.Runtime)(nil)
+var (
+	_ InstanceDiagnoser = (*docker.Runtime)(nil)
+	_ InstanceDiagnoser = (*meshRuntime)(nil)
+)

@@ -466,3 +466,127 @@ func TestComputeWithdrawnMemberKeepsItsAlias(t *testing.T) {
 		t.Errorf("got %s want %s", got, want)
 	}
 }
+
+type waitBlockingSender struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *waitBlockingSender) Send(ctx context.Context, _ string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	b.mu.Lock()
+	b.calls++
+	n := b.calls
+	b.mu.Unlock()
+	if n == 1 && b.started != nil {
+		close(b.started)
+	}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_EnvProxies{
+		EnvProxies: &agentpb.EnvProxiesResult{Version: cmd.GetEnvProxies().GetVersion()},
+	}}, nil
+}
+
+func TestManagerRunPushSkipsAckedAndNodeGoneCleansUp(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	bs := &waitBlockingSender{started: make(chan struct{}), release: make(chan struct{})}
+	m := New(st, bs, capNodes{nodes{"nA"}, map[string]bool{}}, Config{Log: quiet(), Debounce: 5 * time.Millisecond, Resync: time.Hour})
+
+	// Seed warned maps to verify NodeGone clears them.
+	m.sentMu.Lock()
+	m.warned = map[string]bool{"nA": true}
+	m.warnedInstance = map[string]bool{"nA": true}
+	m.sentMu.Unlock()
+
+	p := push{node: "nA", hash: "h1", msg: &agentpb.ApplyEnvProxies{Version: "0000000000000002-aaaaaaaaaaaa"}}
+	m.sentMu.Lock()
+	m.sent["nA"] = sentState{hash: p.hash, version: p.msg.GetVersion()}
+	m.sentMu.Unlock()
+
+	// Start two concurrent runPushes of the same version: the second must see acked and skip the RPC.
+	res1Ch := make(chan pushResult, 1)
+	go func() { res1Ch <- m.runPush(ctx, p) }()
+	<-bs.started
+	res2Ch := make(chan pushResult, 1)
+	go func() { res2Ch <- m.runPush(ctx, p) }()
+	time.Sleep(15 * time.Millisecond)
+	close(bs.release)
+
+	if r1 := <-res1Ch; r1.err != nil {
+		t.Fatalf("first push failed: %v", r1.err)
+	}
+	if r2 := <-res2Ch; r2.err != nil {
+		t.Fatalf("second push failed: %v", r2.err)
+	}
+	bs.mu.Lock()
+	calls := bs.calls
+	bs.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("sender calls = %d, want 1 (duplicate acked version must be skipped)", calls)
+	}
+
+	m.NodeGone("nA")
+	m.sentMu.Lock()
+	_, hasSent := m.sent["nA"]
+	_, hasWarn := m.warned["nA"]
+	_, hasWarnInst := m.warnedInstance["nA"]
+	m.sentMu.Unlock()
+	m.pushMu.Lock()
+	_, hasWorker := m.workers["nA"]
+	_, hasPushLock := m.pushing["nA"]
+	m.pushMu.Unlock()
+	if hasSent || hasWarn || hasWarnInst || hasWorker || hasPushLock {
+		t.Fatalf("NodeGone left state behind: sent=%v warn=%v warnInst=%v worker=%v pushLock=%v",
+			hasSent, hasWarn, hasWarnInst, hasWorker, hasPushLock)
+	}
+}
+
+func TestManagerRunWaitsForWorkers(t *testing.T) {
+	st := memstore.New()
+	bs := &waitBlockingSender{started: make(chan struct{}), release: make(chan struct{})}
+	m := New(st, bs, nodes{"nA"}, Config{Log: quiet(), Debounce: 5 * time.Millisecond, Resync: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = m.Run(ctx); close(done) }()
+	m.Trigger()
+	<-bs.started
+	cancel()
+	// Run must wait for the background enqueue worker to finish (its ctx cancels immediately).
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after cancel")
+	}
+	m.pushMu.Lock()
+	nWorkers := len(m.workers)
+	m.pushMu.Unlock()
+	if nWorkers != 0 {
+		t.Fatalf("workers map still has %d entries after Run returned", nWorkers)
+	}
+}
+
+type fakeRouterInner struct{ calls int }
+
+func (f *fakeRouterInner) RefreshRoutes(context.Context) error       { f.calls++; return nil }
+func (f *fakeRouterInner) RefreshNode(context.Context, string) error { return nil }
+func (f *fakeRouterInner) Converge(context.Context) error            { return nil }
+
+func TestRouterRefreshRoutesTriggersOnce(t *testing.T) {
+	m := New(memstore.New(), &fakeSender{}, nodes{}, Config{Log: quiet()})
+	triggers := 0
+	m.OnTrigger(func() { triggers++ })
+	inner := &fakeRouterInner{}
+	r := Router{Inner: inner, EW: m}
+	if err := r.RefreshRoutes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if inner.calls != 1 || triggers != 1 {
+		t.Fatalf("inner=%d triggers=%d, want 1 and 1", inner.calls, triggers)
+	}
+}

@@ -121,7 +121,7 @@ type Manager struct {
 	// give up when its context ends.
 	planning chan struct{}
 	pushMu   sync.Mutex
-	pushing  map[string]chan struct{}
+	pushing  map[string]*nodePushLock
 	seq      int64
 
 	// reqSeq numbers sync requests. A computation that started after a request arrived
@@ -134,6 +134,7 @@ type Manager struct {
 	firstTrig atomic.Int64
 	fan       chan struct{} // bounds pushes in flight (cap MaxParallelPushes)
 	workers   map[string]*pushWorker
+	wg        sync.WaitGroup
 
 	sentMu sync.Mutex
 	sent   map[string]sentState
@@ -244,7 +245,7 @@ func New(st store.Store, sender Sender, nodes Connected, cfg Config) *Manager {
 	}
 	m := &Manager{fan: make(chan struct{}, cfg.MaxParallelPushes), workers: map[string]*pushWorker{},
 		store: st, sender: sender, nodes: nodes, cfg: cfg, now: time.Now,
-		trigger: make(chan struct{}, 1), planning: make(chan struct{}, 1), pushing: map[string]chan struct{}{},
+		trigger: make(chan struct{}, 1), planning: make(chan struct{}, 1), pushing: map[string]*nodePushLock{},
 		sent: map[string]sentState{}}
 	m.clock = presence.Clock{Now: func() time.Time { return m.now() }, Grace: cfg.DisconnectGrace}
 	return m
@@ -280,12 +281,23 @@ func (m *Manager) NodeConnected(nodeID string) {
 func (m *Manager) NodeGone(nodeID string) {
 	m.sentMu.Lock()
 	delete(m.sent, nodeID)
+	delete(m.warned, nodeID)
+	delete(m.warnedInstance, nodeID)
 	m.sentMu.Unlock()
+	m.pushMu.Lock()
+	if w := m.workers[nodeID]; w != nil {
+		w.pending = nil
+		if !w.running {
+			delete(m.workers, nodeID)
+		}
+	}
+	m.pushMu.Unlock()
 	m.Trigger()
 }
 
 // Run syncs on triggers and every Resync until ctx ends.
 func (m *Manager) Run(ctx context.Context) error {
+	defer m.wg.Wait()
 	t := time.NewTicker(m.cfg.Resync)
 	defer t.Stop()
 	for {
@@ -549,15 +561,37 @@ func lockCtx(ctx context.Context, ch chan struct{}) error {
 	}
 }
 
-func (m *Manager) nodeLock(id string) chan struct{} {
+type nodePushLock struct {
+	ch   chan struct{}
+	refs int
+}
+
+func (m *Manager) acquireNodeLock(ctx context.Context, id string) (func(), error) {
 	m.pushMu.Lock()
-	defer m.pushMu.Unlock()
-	ch := m.pushing[id]
-	if ch == nil {
-		ch = make(chan struct{}, 1)
-		m.pushing[id] = ch
+	l := m.pushing[id]
+	if l == nil {
+		l = &nodePushLock{ch: make(chan struct{}, 1)}
+		m.pushing[id] = l
 	}
-	return ch
+	l.refs++
+	m.pushMu.Unlock()
+
+	releaseRef := func() {
+		m.pushMu.Lock()
+		l.refs--
+		if l.refs == 0 && m.pushing[id] == l {
+			delete(m.pushing, id)
+		}
+		m.pushMu.Unlock()
+	}
+	if err := lockCtx(ctx, l.ch); err != nil {
+		releaseRef()
+		return nil, err
+	}
+	return func() {
+		<-l.ch
+		releaseRef()
+	}, nil
 }
 
 // round says why a sync runs and how long its trigger waited for it.
@@ -668,12 +702,19 @@ func (m *Manager) runPush(ctx context.Context, p push) pushResult {
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.PushTimeout)
 	defer cancel()
 	start := time.Now()
-	lock := m.nodeLock(p.node)
-	if err := lockCtx(cctx, lock); err != nil {
+	unlock, err := m.acquireNodeLock(cctx, p.node)
+	if err != nil {
 		res.err, res.waited = fmt.Errorf("%s: %w", p.node, err), time.Since(start)
 		return res
 	}
-	defer func() { <-lock }()
+	defer unlock()
+	m.sentMu.Lock()
+	st, ok := m.sent[p.node]
+	m.sentMu.Unlock()
+	if ok && st.acked && st.version >= p.msg.GetVersion() {
+		res.waited = time.Since(start)
+		return res
+	}
 	select {
 	case m.fan <- struct{}{}:
 		defer func() { <-m.fan }()
@@ -685,6 +726,16 @@ func (m *Manager) runPush(ctx context.Context, p push) pushResult {
 	sent := time.Now()
 	res.err = m.pushOne(cctx, p.node, p.msg)
 	res.took = time.Since(sent)
+	if res.err == nil {
+		// Mark acked before releasing the per-node lock so a concurrent push of the same or
+		// older version waiting on the lock sees it and skips the duplicate RPC.
+		m.sentMu.Lock()
+		if cur, ok := m.sent[p.node]; ok && cur.version == res.version {
+			cur.acked = true
+			m.sent[p.node] = cur
+		}
+		m.sentMu.Unlock()
+	}
 	return res
 }
 
@@ -728,8 +779,10 @@ func (m *Manager) enqueue(ctx context.Context, p push) {
 		return
 	}
 	w.running, w.inflight = true, p.msg.GetVersion()
+	m.wg.Add(1)
 	m.pushMu.Unlock()
 	go func() {
+		defer m.wg.Done()
 		for {
 			r := m.runPush(ctx, p)
 			m.record(r)
@@ -739,6 +792,9 @@ func (m *Manager) enqueue(ctx context.Context, p push) {
 			m.pushMu.Lock()
 			if w.pending == nil || ctx.Err() != nil {
 				w.running, w.pending = false, nil
+				if m.workers[p.node] == w {
+					delete(m.workers, p.node)
+				}
 				m.pushMu.Unlock()
 				return
 			}
@@ -927,14 +983,12 @@ type Router struct {
 	EW    *Manager
 }
 
-// The sync is asked for before the refresh as well as after it: the table is computed from the
-// stored weights, which a refresh does not change, so a service that just went live gets its
-// name pushed to the other nodes while its routes are still being rendered.
+// The sync is asked for before the refresh: the table is computed from the stored weights,
+// which a refresh does not change, so a service that just went live gets its name pushed to
+// the other nodes while its routes are still being rendered.
 func (r Router) RefreshRoutes(ctx context.Context) error {
 	r.EW.Trigger()
-	err := r.Inner.RefreshRoutes(ctx)
-	r.EW.Trigger()
-	return err
+	return r.Inner.RefreshRoutes(ctx)
 }
 
 func (r Router) RefreshNode(ctx context.Context, nodeID string) error {

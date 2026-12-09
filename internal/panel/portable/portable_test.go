@@ -194,4 +194,9 @@ func TestUserRoundTripAndConfigFileValidation(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// Unknown service config files must not trigger spurious ValidateServiceFileSet errors.
+	_, err := Parse([]byte(withFile(`{"service":"ghost","path":"/etc/a","mode":292,"size":3},{"service":"ghost","path":"/etc/a","mode":292,"size":3}`)))
+	if err == nil || !strings.Contains(err.Error(), "not a service") || strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("unknown service config files: %v", err)
+	}
 }

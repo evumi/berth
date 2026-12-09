@@ -120,6 +120,9 @@ func TestGitCatalogValidation(t *testing.T) {
 	if _, err := load(fstest.MapFS{"catalog/test.yaml": &fstest.MapFile{Data: []byte(good + "variables: [{key: discovery.type}, {key: my-key}]\n")}}); err != nil {
 		t.Fatalf("dotted variable names are valid: %v", err)
 	}
+	if _, err := load(fstest.MapFS{"catalog/test.yaml": &fstest.MapFile{Data: []byte(good + "variables:\n  - {key: PW, generate: password_symbols}\n  - {key: KEY, generate: base64}\n  - {key: PW_HASH, generate: bcrypt, from: PW}\n")}}); err != nil {
+		t.Fatalf("git templates must accept password_symbols, base64, and bcrypt generators: %v", err)
+	}
 }
 func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 	ctx := context.Background()

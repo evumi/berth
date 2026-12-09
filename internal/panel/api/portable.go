@@ -1273,6 +1273,16 @@ func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.P
 		return nil
 	}
 	if it.Action == actionUpdate {
+		if err := checkVolumeShares(ctx, im.os, sp.next); err != nil {
+			return fail(err)
+		}
+		if pubPorts, err := im.os.ServicePublicPorts(ctx, sp.next.ID); err != nil {
+			return err
+		} else if len(pubPorts) > 0 {
+			if err := directPortExtraConflict("extra_ports", sp.next, pubPorts); err != nil {
+				return fail(err)
+			}
+		}
 		if err := im.os.UpdateService(ctx, sp.next); err != nil {
 			return fail(err)
 		}

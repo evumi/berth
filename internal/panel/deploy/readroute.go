@@ -294,7 +294,7 @@ func (o *Orchestrator) checkReadProxy(ctx context.Context, k redisTarget, p *cor
 		next.retry = now.Add(readCheckDelay(next.failures))
 		o.log.Debug("read route pass: proxy configuration unread", "service", k.svc.ID, "proxy", p.ID, "failures", next.failures, "err", err)
 	} else {
-		next.answered, next.current = true, databases.ProxyConfigCurrent(k.svc, got)
+		next.answered, next.current = true, databases.ProxyReadRouteCompatible(k.svc, got)
 		if !next.current {
 			o.log.Info("read route pass: proxy runs an older configuration; it gets read entries after the database's next deployment replaces it",
 				"service", k.svc.ID, "environment", k.env, "proxy", p.ID)

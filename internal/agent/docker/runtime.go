@@ -69,10 +69,12 @@ type Runtime struct {
 	locks keyedMutex
 	ports portPicks
 
-	runscMu   sync.Mutex
-	runscAt   time.Time
-	runscHave bool
-	runscOnce sync.Once
+	runscMu      sync.Mutex
+	runscAt      time.Time
+	runscHave    bool
+	runscOnce    sync.Once
+	rootlessOnce sync.Once
+	rootless     bool
 
 	// Podman only: the runsc API service gVisor containers are created through, and the native
 	// API for what the Docker-compatible one does not report (engine/libpod.go).
@@ -89,9 +91,8 @@ type Runtime struct {
 
 	volUsage volumeUsageCache
 
-	removedMu          sync.Mutex
-	removed            map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
-	panelStopped       map[string]time.Time // instance id -> stopped by the panel (StopContainer), short-lived
+	removed            ttlSet // instance id -> removed by RemoveInstance (teardown.go)
+	panelStopped       ttlSet // instance id -> stopped by the panel (StopContainer), short-lived
 	jobState           *jobJournal
 	jobStop            context.CancelFunc
 	jobDone            chan struct{}
@@ -101,6 +102,7 @@ type Runtime struct {
 	warmMu             sync.Mutex           // protects warmClaims map only (never held across I/O)
 	warmClaims         map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
 	sbxNow             func() time.Time
+	nowFn              func() time.Time
 	sbxCheckpointDir   string
 	sbxVolumeDir       string
 	sbxCheckpointProbe func(context.Context) bool
@@ -417,7 +419,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 					return nil, err
 				}
 			}
-			id, created, err = r.createInstance(ctx, req, runtime, ports)
+			id, created, err = r.createInstance(ctx, req, runtime, ports, freshVolumes)
 			if err != nil {
 				release()
 				return nil, err
@@ -438,9 +440,8 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		break
 	}
 
-	imageVolumes := r.imageVolumePaths(ctx, id, req)
 	if req.GetContainerPort() <= 0 && len(req.GetExternalPorts()) == 0 {
-		return &agentpb.RunContainerResult{ContainerId: id, RunUser: req.GetUser(), ImageVolumes: imageVolumes}, nil
+		return &agentpb.RunContainerResult{ContainerId: id, ImageVolumes: r.imageVolumePaths(ctx, id, req)}, nil
 	}
 	// The binding appears once the container is running; it can lag start by a moment.
 	deadline := time.Now().Add(5 * time.Second)
@@ -453,12 +454,14 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 			if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
 				if extra, ok := extraBackendAddrs(ins.Container, req.GetExtraPorts(), r.backendIP); ok {
 					return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr, ExtraBackendAddrs: extra,
-						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts()), RunUser: req.GetUser(), ImageVolumes: imageVolumes}, nil
+						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts()),
+						ImageVolumes:      imageVolumePathsFromMounts(ins.Container.Mounts, req)}, nil
 				}
 			}
 		} else {
 			if ext := publishedExternal(ins.Container, req.GetExternalPorts()); len(ext) == len(req.GetExternalPorts()) {
-				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext, RunUser: req.GetUser(), ImageVolumes: imageVolumes}, nil
+				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext,
+					ImageVolumes: imageVolumePathsFromMounts(ins.Container.Mounts, req)}, nil
 			}
 		}
 		if st := ins.Container.State; st != nil && !st.Running && !st.Restarting {
@@ -478,7 +481,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 // createInstance creates the container of req (hostPorts: its fixed backend port, then one per
 // extra port; empty or 0 for Docker's pick). created is false when a container of the instance
 // already had the name.
-func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPorts []uint16) (id string, created bool, err error) {
+func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPorts []uint16, freshVolumes map[string]bool) (id string, created bool, err error) {
 	org := req.GetLabels()[LabelOrg]
 	unlockImg := r.pulls.lockImage(req.GetImage())
 	defer unlockImg() // held through create, so the tag checked is the tag created from
@@ -495,7 +498,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 	}
 	opts := createOptions(req, r.backendIP, runtime)
 	r.engineLogConfig(opts.HostConfig)
-	if r.engine.EngineKind() == engine.Podman && len(req.GetVolumes()) > 0 {
+	if r.engine.EngineKind() == engine.Podman && len(freshVolumes) > 0 {
 		user := req.GetUser()
 		if user == "" {
 			// The image's USER; an image that cannot be read keeps the default mounts.
@@ -503,7 +506,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 				user = im.Config.User
 			}
 		}
-		podmanOwnedVolumes(opts.HostConfig, req, user)
+		podmanOwnedVolumes(opts.HostConfig, req, user, freshVolumes, r.log)
 	}
 	opts.Config.Image = imgRef // a pinned platform image found under another name: its id
 	withResolver(&opts, r.containerDNS(ctx, req.GetNetwork()))
@@ -620,9 +623,9 @@ func (r *Runtime) startStopped(ctx context.Context, id string, req *agentpb.RunC
 	return nil
 }
 
-// runscStartHint explains gVisor's opaque start failure: runsc exits 128 when it cannot exec
-// the container's command, which is almost always a missing program in the image.
-const runscStartHint = "the most likely cause is that the command or entrypoint program does not exist in the image (for example no /bin/sh in a distroless image)"
+// runscStartHint explains gVisor's opaque start failure: runsc exits 128 on container start
+// failures, often when the command or entrypoint binary does not exist in the image.
+const runscStartHint = "exit status 128; often a missing command or entrypoint binary (for example no /bin/sh in a distroless image), or another OCI start error"
 
 // withRunscStartHint appends runscStartHint to a runsc "exit status 128" start error and keeps
 // the original wrapped; any other error is returned unchanged.
@@ -981,6 +984,27 @@ func (r *Runtime) ContainerEnv(ctx context.Context, containerID, key string) (st
 		}
 	}
 	return "", false, nil
+}
+
+// ContainerLogSecrets splits the container's secrets the same way Logs does: non-env secrets
+// (RunContainer.redact, container files) and secret-named env values stay strict, while short
+// non-secret-named env values are returned in tokenOnly (whole-token matching).
+func (r *Runtime) ContainerLogSecrets(ctx context.Context, containerID string) (strict, tokenOnly []string, err error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found || ins.Config == nil {
+		return nil, nil, err
+	}
+	r.redactMu.Lock()
+	base := append([]string(nil), r.redact[ins.Config.Labels[LabelInstance]]...)
+	r.redactMu.Unlock()
+	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
+	if err != nil {
+		return nil, nil, err
+	}
+	base = append(base, fv...)
+	envVals := envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])
+	strict, tokenOnly = splitContainerSecrets(base, envVals, ins.Config.Env)
+	return strict, tokenOnly, nil
 }
 
 // ContainerSecrets implements health.ContainerSecrets: the values the agent redacts from this

@@ -38,8 +38,8 @@ function TerminalTab() {
       </Card>
     )
   }
-  // A new environment is a new picker and a new session.
-  return <TerminalPanel key={env.id} org={org} service={svc.id} env={env.id} />
+  // A new service or environment is a new picker and a new session.
+  return <TerminalPanel key={`${svc.id}:${env.id}`} org={org} service={svc.id} env={env.id} />
 }
 
 type Phase = 'idle' | 'connecting' | 'open' | 'exited' | 'error' | 'closed'
@@ -106,7 +106,10 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
     session.current?.close()
     session.current = null
   }, [])
-  React.useEffect(() => stop, [stop])
+  React.useEffect(() => () => {
+    stop()
+    sessionInstance.current = undefined
+  }, [stop])
 
   // The cursor is kept through a resize (lib/terminal-cursor). The mark has to be taken before
   // the terminal resizes its grid, so this observer is created first: observers of one element
@@ -202,12 +205,14 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
 
   function disconnect() {
     stop()
+    sessionInstance.current = undefined
     setPhase('closed')
   }
 
   const active = phase === 'connecting' || phase === 'open'
   const showTerm = mounted && core !== null
   const shown = sessionInstance.current ?? instance
+  const diagInstance = (active ? sessionInstance.current : undefined) ?? instance
 
   if (instancesQ.isPending) return <Skeleton className="h-64 w-full rounded-xl" />
   if (!instances.length && !active && !mounted) {
@@ -241,7 +246,10 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           aria-label={t.terminal.instance}
           value={instance?.id ?? ''}
           disabled={active}
-          onChange={(e) => setPicked(e.target.value)}
+          onChange={(e) => {
+            sessionInstance.current = undefined
+            setPicked(e.target.value)
+          }}
           className="sm:w-72"
         >
           {instances.map((i) => (
@@ -260,7 +268,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           <option value="ash">/bin/ash</option>
         </NativeSelect>
         <div className="flex gap-2 sm:ml-auto">
-          <Button variant="outline" className="bg-surface" onClick={() => setShowDiag((v) => !v)} disabled={!instance} aria-pressed={showDiag} data-testid="diagnostics-toggle">
+          <Button variant="outline" className="bg-surface" onClick={() => setShowDiag((v) => !v)} disabled={!diagInstance} aria-pressed={showDiag} data-testid="diagnostics-toggle">
             <Activity />
             {showDiag ? t.diagnostics.hide : t.diagnostics.open}
           </Button>
@@ -384,7 +392,14 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
         )}
       </div>
       <p className="font-desc text-xs text-description">{t.terminal.limits}</p>
-      {showDiag && shown && <InstanceDiagnosticsView key={shown.id} org={org} instanceId={shown.id} noShell={error === 'no_shell'} />}
+      {showDiag && diagInstance && (
+        <InstanceDiagnosticsView
+          key={diagInstance.id}
+          org={org}
+          instanceId={diagInstance.id}
+          noShell={phase === 'error' && error === 'no_shell' && sessionInstance.current?.id === diagInstance.id}
+        />
+      )}
     </div>
   )
 }

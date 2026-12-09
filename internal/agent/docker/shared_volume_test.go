@@ -36,11 +36,19 @@ func TestCheckVolumeOwners(t *testing.T) {
 	}{
 		{"own volume", func(*agentpb.RunContainer) {}, ""},
 		{"own volume, later generation and member", func(r *agentpb.RunContainer) { r.Volumes[0].Name += "-g2-m1" }, ""},
+		{"own volume in 3-part project resources env", func(r *agentpb.RunContainer) {
+			r.Labels["berth.env"] = "env_resources_prj_abc"
+			r.Volumes[0].Name = "berth-org_a-svc_worker-env_resources_prj_abc-data"
+		}, ""},
 		{"shared from the named owner", shared("berth-org_a-svc_web-env_prod-uploads", "svc_web"), ""},
 		{"owner ids may have a second part", func(r *agentpb.RunContainer) {
 			shared("berth-org_a-svc_acme1_abcdef-env_prod-uploads", "svc_acme1_abcdef")(r)
 		}, ""},
 		{"another service's volume without from_service", shared("berth-org_a-svc_web-env_prod-uploads", ""), "belongs to another service"},
+		{"foreign 3-part env_resources_prj volume without from_service", shared("berth-org_a-svc_other-env_resources_prj_abc-data", ""), "belongs to another service"},
+		{"platform buildkit volume rejected for service container", shared("berth-buildkit-org_other", ""), "only mount its own service's Berth volumes"},
+		{"platform registry volume rejected for service container", shared("berth-registry-data", ""), "only mount its own service's Berth volumes"},
+		{"arbitrary non-berth volume rejected for service container", shared("registry-data", ""), "only mount its own service's Berth volumes"},
 		{"from_service names a different service", shared("berth-org_a-svc_db-env_prod-data", "svc_web"), "belongs to another service"},
 		{"owner's volume of another environment (production from a preview)", shared("berth-org_a-svc_web-env_other-uploads", "svc_web"), "belongs to another service, organization or environment"},
 		{"another org's volume", shared("berth-org_b-svc_web-env_prod-uploads", "svc_web"), "belongs to another service, organization or environment"},
@@ -91,7 +99,11 @@ func TestSharedVolumeMount(t *testing.T) {
 		t.Fatalf("mounts %+v binds %v", opts.HostConfig.Mounts, opts.HostConfig.Binds)
 	}
 	hc := &container.HostConfig{Mounts: append([]mount.Mount(nil), opts.HostConfig.Mounts...)}
-	podmanOwnedVolumes(hc, r, "1000")
+	fresh := map[string]bool{
+		"berth-org_a-svc_worker-env_prod-tmp":    true,
+		"berth-org_a-svc_web-env_prod-uploads":   true,
+	}
+	podmanOwnedVolumes(hc, r, "1000", fresh, nil)
 	if len(hc.Binds) != 1 || !strings.HasPrefix(hc.Binds[0], "berth-org_a-svc_worker-env_prod-tmp:") {
 		t.Fatalf("Podman binds %v: only the follower's own volume takes the U option", hc.Binds)
 	}

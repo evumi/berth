@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/oauth2"
 
@@ -354,4 +355,30 @@ func readValueFile(p string) (string, error) {
 		return "", errors.New("values are limited to 64 KiB")
 	}
 	return strings.TrimRight(string(b), "\r\n"), nil
+}
+
+// readTextFile reads a UTF-8 file or stdin verbatim, up to maxBytes.
+func readTextFile(p string, maxBytes int) (string, error) {
+	var r io.Reader
+	if p == "-" {
+		r = os.Stdin
+	} else {
+		f, err := os.Open(p)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxBytes {
+		return "", fmt.Errorf("file is limited to %d KiB", maxBytes>>10)
+	}
+	if !utf8.Valid(b) {
+		return "", errors.New("file must be valid UTF-8")
+	}
+	return string(b), nil
 }

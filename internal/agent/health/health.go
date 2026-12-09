@@ -220,7 +220,7 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 		case path == "":
 			return probeTCP(ctx, addr, timeout)
 		default:
-			return probeHTTP(ctx, client, "http://"+addr+path, req.GetHost())
+			return probeHTTP(ctx, client, "http://"+addr+path, req.GetHost(), timeout)
 		}
 	}
 
@@ -241,6 +241,8 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 							notice(fmt.Sprintf("Container exited (%s); restarting it (%d of %d).", detail, restarts, MaxCleanExitRestarts))
 						}
 						running = true
+					} else if rerr != nil {
+						detail += fmt.Sprintf(" (restart failed: %v)", rerr)
 					}
 				}
 				if !running {
@@ -313,12 +315,22 @@ func probeTCP(ctx context.Context, addr string, timeout time.Duration) error {
 	return errors.New("tcp connect: connection closed by the backend (is the app listening yet?)")
 }
 
+func isHostMismatchStatus(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusMisdirectedRequest
+}
+
 // probeHTTP gets url. A non-empty host is tried first as the request's Host, for apps that refuse
 // a Host other than their public name; the connection still goes to the backend address in url.
-// When the app answers that with an error status, the backend address is tried as Host, as
-// before the field existed: an app that was healthy without the name stays healthy when the
-// name is one it does not serve (a custom domain added after its last deployment).
-func probeHTTP(ctx context.Context, client *http.Client, url, host string) error {
+// Only when the app answers with a host-mismatch status (400/404/421) is the backend address
+// tried as Host, sharing one per-probe timeout across both attempts: an app that was healthy
+// without the name stays healthy when the name is one it does not serve, without masking 5xx
+// readiness failures. If the fallback also fails, the first attempt's status error is returned.
+func probeHTTP(ctx context.Context, client *http.Client, url, host string, timeout time.Duration) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	if host != "" {
 		status, err := httpStatus(ctx, client, url, host)
 		if err != nil {
@@ -327,6 +339,14 @@ func probeHTTP(ctx context.Context, client *http.Client, url, host string) error
 		if status >= 200 && status < 400 {
 			return nil
 		}
+		if !isHostMismatchStatus(status) {
+			return fmt.Errorf("http status %d", status)
+		}
+		fbStatus, fbErr := httpStatus(ctx, client, url, "")
+		if fbErr == nil && fbStatus >= 200 && fbStatus < 400 {
+			return nil
+		}
+		return fmt.Errorf("http status %d", status)
 	}
 	status, err := httpStatus(ctx, client, url, "")
 	if err != nil {

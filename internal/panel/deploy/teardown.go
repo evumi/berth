@@ -43,27 +43,36 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), teardownTimeout)
 	defer cancel()
 	os := o.store.Org(orgID)
-	svc, err := os.Service(ctx, serviceID)
+	var svc *core.Service
+	err := o.store.Tx(ctx, func(tx store.Store) error {
+		txo := tx.Org(orgID)
+		var err error
+		svc, err = txo.Service(ctx, serviceID)
+		if err != nil {
+			return err
+		}
+		// Its volumes would be removed under the services that mount them (Shared volumes). A
+		// follower's delete removes only its own volumes: the agent removes the volumes named for it.
+		if !svc.Deleting {
+			followers, err := volumeFollowersOf(ctx, txo, svc)
+			if err != nil {
+				return err
+			}
+			if len(followers) > 0 {
+				names := make([]string, len(followers))
+				for i, f := range followers {
+					names[i] = f.Name
+				}
+				return fmt.Errorf("%s shares its volumes with %s; delete them first, or remove the shared volume from them: %w", svc.Name, strings.Join(names, ", "), core.ErrConflict)
+			}
+		}
+		if err := txo.MarkServiceDeleting(ctx, svc.ID); err != nil {
+			return fmt.Errorf("mark the service deleted: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	// Its volumes would be removed under the services that mount them (Shared volumes). A
-	// follower's delete removes only its own volumes: the agent removes the volumes named for it.
-	if !svc.Deleting {
-		followers, err := volumeFollowersOf(ctx, os, svc)
-		if err != nil {
-			return nil, err
-		}
-		if len(followers) > 0 {
-			names := make([]string, len(followers))
-			for i, f := range followers {
-				names[i] = f.Name
-			}
-			return nil, fmt.Errorf("%s shares its volumes with %s; delete them first, or remove the shared volume from them: %w", svc.Name, strings.Join(names, ", "), core.ErrConflict)
-		}
-	}
-	if err := os.MarkServiceDeleting(ctx, svc.ID); err != nil {
-		return nil, fmt.Errorf("mark the service deleted: %w", err)
 	}
 	rep := &core.TeardownReport{Services: []string{svc.ID}}
 	if f := o.hooks.ServiceResourcesDeleting; f != nil {
@@ -243,8 +252,9 @@ func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, s
 		}
 	}
 	// Volumes: every node that held them, queued before anything stops (crash safety). The
-	// reaper removes them once the containers are gone.
-	if len(svc.Volumes) > 0 || o.hasPins(ctx, os, svc.ID, envs) {
+	// reaper removes them once the containers are gone. Pure shared-volume followers have no
+	// volumes of their own.
+	if svc.HasOwnVolumes() || o.hasPins(ctx, os, svc.ID, envs) {
 		for n := range o.volumeNodes(ctx, nodes) {
 			o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: os.OrgID(), svc: svc.ID})
 			volNodes[n] = true
@@ -512,7 +522,7 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 		for n := range got {
 			nodes[n] = true
 		}
-		if !keep[svc.ID] && (len(svc.Volumes) > 0 || pin != "") {
+		if !keep[svc.ID] && (svc.HasOwnVolumes() || pin != "") {
 			for n := range o.volumeNodes(ctx, got) {
 				volNodes[n] = true
 				if err := o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: orgID, svc: svc.ID, env: env.ID}); err != nil {

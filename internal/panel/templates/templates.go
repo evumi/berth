@@ -320,12 +320,21 @@ func loadWith(fsys fs.FS, strict bool) ([]Template, error) {
 				return nil, fmt.Errorf("template %s: unknown category %q (use one of %s)", t.ID, t.Category, strings.Join(Categories, ", "))
 			}
 		}
+		if len(t.Variables) > maxTemplateVariables {
+			return nil, fmt.Errorf("template %s: at most %d variables are allowed", t.ID, maxTemplateVariables)
+		}
+		bcryptVars := 0
 		for _, v := range t.Variables {
 			switch v.Generate {
-			case "", "password", "password_symbols", "secret", "uuid", "base64", "bcrypt":
+			case "", "password", "password_symbols", "secret", "uuid", "base64":
+			case "bcrypt":
+				bcryptVars++
 			default:
 				return nil, fmt.Errorf("template %s: variable %s: unknown generator %q", t.ID, v.Key, v.Generate)
 			}
+		}
+		if bcryptVars > maxTemplateBcryptVariables {
+			return nil, fmt.Errorf("template %s: at most %d bcrypt variables are allowed", t.ID, maxTemplateBcryptVariables)
 		}
 		if err := validateDerived(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", t.ID, err)
@@ -681,17 +690,23 @@ func derive(kind, from string) (string, error) {
 }
 
 // generatedValues returns a fresh value for every generated variable (derived ones hash the
-// fresh value of their source), for environments other than the one the caller filled in.
+// fresh value of their source, or its default when the source is not generated), for
+// environments other than the one the caller filled in.
 func (t *Template) generatedValues() map[string]string {
 	out := map[string]string{}
+	src := map[string]string{}
 	for _, v := range t.Variables {
 		if v.Generate != "" && !derivedGenerators[v.Generate] {
-			out[v.Key] = generate(v.Generate)
+			val := generate(v.Generate)
+			out[v.Key] = val
+			src[v.Key] = val
+		} else if v.Generate == "" && v.Default != nil {
+			src[v.Key] = *v.Default
 		}
 	}
 	for _, v := range t.Variables {
 		if derivedGenerators[v.Generate] {
-			out[v.Key], _ = derive(v.Generate, out[v.From])
+			out[v.Key], _ = derive(v.Generate, src[v.From])
 		}
 	}
 	return out
@@ -724,18 +739,28 @@ func generate(kind string) string {
 const (
 	// PasswordSymbols are the symbols of generate: password_symbols. None of them is special in
 	// a shell-free env value, YAML, Compose interpolation ($) or URL userinfo (@ : / ? # %).
-	PasswordSymbols = "-_.~!*+="
-	alnumChars      = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	PasswordSymbols            = "-_.~!*+="
+	alnumChars                 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	allPasswordChars           = alnumChars + PasswordSymbols
+	maxTemplateVariables       = 256
+	maxTemplateBcryptVariables = 16
 )
 
-// passwordWithSymbols draws n characters that always include an upper-case letter, a lower-case
-// letter, a digit and a symbol (apps with a password policy refuse plain alphanumerics). The
-// first character is alphanumeric so the value never looks like a flag. A draw missing a class
-// is repeated, which keeps the rest uniform.
+var (
+	alnumBound       = big.NewInt(int64(len(alnumChars)))
+	allPasswordBound = big.NewInt(int64(len(allPasswordChars)))
+)
+
+// passwordWithSymbols draws n characters (clamped to at least 4 so every class can appear) that
+// always include an upper-case letter, a lower-case letter, a digit and a symbol (apps with a
+// password policy refuse plain alphanumerics). The first character is alphanumeric so the value
+// never looks like a flag. A draw missing a class is repeated, which keeps the rest uniform.
 func passwordWithSymbols(n int) string {
-	all := alnumChars + PasswordSymbols
-	pick := func(set string) byte {
-		v, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+	if n < 4 {
+		n = 4
+	}
+	pick := func(set string, bound *big.Int) byte {
+		v, err := rand.Int(rand.Reader, bound)
 		if err != nil {
 			panic("templates: crypto/rand failed: " + err.Error())
 		}
@@ -746,9 +771,9 @@ func passwordWithSymbols(n int) string {
 		var upper, lower, digit, symbol bool
 		for i := range b {
 			if i == 0 {
-				b[i] = pick(alnumChars)
+				b[i] = pick(alnumChars, alnumBound)
 			} else {
-				b[i] = pick(all)
+				b[i] = pick(allPasswordChars, allPasswordBound)
 			}
 			switch c := b[i]; {
 			case c >= 'A' && c <= 'Z':
@@ -980,7 +1005,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	}
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, redactError(err, env)
 	}
 	t.keepDerivedSources(plan, vars)
 	for _, p := range plan.Services {
@@ -1013,7 +1038,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		return nil, nil, nil, err
 	}
 	if err := in.Importer.Check(ctx, os, projectID, plan); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, redactError(err, env)
 	}
 	var existingServices []core.Service
 	for i := range resolved {
@@ -1058,8 +1083,8 @@ func (t *Template) keepDerivedSources(plan *compose.Plan, vars map[string]string
 	}
 }
 
-// receives reports whether the planned service gets value in a variable, its command or its
-// entrypoint.
+// receives reports whether the planned service gets value in a variable, its command, its
+// entrypoint, or an inline config file.
 func receives(p *compose.Planned, value string) bool {
 	for _, x := range p.Values() {
 		if strings.Contains(x, value) {
@@ -1068,6 +1093,11 @@ func receives(p *compose.Planned, value string) bool {
 	}
 	for _, a := range [][]string{p.Service.Command, p.Service.Entrypoint} {
 		if strings.Contains(strings.Join(a, " "), value) {
+			return true
+		}
+	}
+	for _, f := range p.Files {
+		if c, ok := p.FileContent(f.Path); ok && strings.Contains(c, value) {
 			return true
 		}
 	}
@@ -1138,7 +1168,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 			return nil, err
 		}
 	}
-	res := &Result{Warnings: plan.Warnings, Services: []core.Service{}}
+	res := &Result{Warnings: redactWarnings(plan.Warnings, env), Services: []core.Service{}}
 	addPlanned := func(pd plannedDB) {
 		if pd.service != nil {
 			res.Databases = append(res.Databases, *pd.service)
@@ -1301,9 +1331,9 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 	return res, nil
 }
 
-// checkVolumeTargets applies the API's mount path rule to a service's named and anonymous
-// volumes at load time, so a bad catalog entry fails at startup instead of at install.
-// Bind mounts are refused by the compose importer.
+// checkVolumeTargets applies the API's mount path rule to a service's volumes at load time, so
+// a bad catalog or custom template fails immediately instead of at install. Bind mounts are
+// refused here too (matching the compose importer).
 func checkVolumeTargets(service map[string]any) error {
 	vols, _ := service["volumes"].([]any)
 	for _, v := range vols {
@@ -1314,16 +1344,27 @@ func checkVolumeTargets(service map[string]any) error {
 			switch {
 			case len(parts) == 1:
 				target = parts[0]
-			case strings.HasPrefix(parts[0], "/") || strings.HasPrefix(parts[0], "."):
-				continue // a bind mount
+			case strings.HasPrefix(parts[0], "/") || strings.HasPrefix(parts[0], ".") || strings.HasPrefix(parts[0], "~"):
+				return fmt.Errorf("bind mount %q is not allowed; use a named volume", x)
 			default:
 				target = parts[1]
 			}
 		case map[string]any:
-			if typ, _ := x["type"].(string); typ != "" && typ != "volume" {
+			typ, _ := x["type"].(string)
+			switch typ {
+			case "", "volume":
+				target, _ = x["target"].(string)
+			case "tmpfs":
 				continue
+			default:
+				return fmt.Errorf("volume type %q is not allowed; use a named volume", typ)
 			}
-			target, _ = x["target"].(string)
+		default:
+			return fmt.Errorf("invalid volume entry %v", v)
+		}
+		if strings.Contains(target, "${") {
+			// Interpolated mount paths are validated after substitution in compose.Parse.
+			continue
 		}
 		if err := core.ValidMountPath(target); err != nil {
 			return fmt.Errorf("volume at %q: %w", target, err)

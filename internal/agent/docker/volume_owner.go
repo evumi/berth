@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path"
 	"regexp"
 	"slices"
@@ -50,30 +51,35 @@ import (
 // libpod's fixVolumePermissions chowns a new, empty named volume to the container user and then,
 // unless the mount has the U option, chowns it again to the owner of the mount target in the
 // image (and copies its mode), so for a target that exists in the image as root the volume
-// ends up root-owned and a later extraction is overwritten. With U the second step is skipped.
-// podmanOwnedVolumes therefore passes the volumes as named-volume binds with U on Podman. The
-// decision stays libpod's: it chowns only a volume that has never been used and is empty (or
-// was just copied up), as the container's resolved user, so existing data and owners stay.
+// ends up root-owned and a later extraction is overwritten. With U libpod recursively chowns
+// the volume on container create, which would recursively rewrite ownership of existing data on
+// every redeploy if applied unconditionally. podmanOwnedVolumes therefore restricts the U bind
+// option strictly to volumes in fresh (brand-new volumes that did not exist before create).
 
-// podmanOwnedVolumes moves the named volumes of a Podman container from HostConfig.Mounts to
-// HostConfig.Binds with the U option ("name:/path:U"), the only way the Docker-compatible API
-// carries that option. A volume name is never a path (the agent generates it), and a mount path
-// the bind syntax cannot carry stays a plain mount. user is the container's effective user (the
-// service's run-as user, else the image's USER): only a non-root one gets U. A container that
-// runs as root (an empty USER included) keeps libpod's default, under which a new volume takes
-// the owner of the image's directory: images that start as root and drop privileges (gosu to
-// the owner of their data directory) rely on that.
-func podmanOwnedVolumes(hc *container.HostConfig, req *agentpb.RunContainer, user string) {
-	if hc == nil || user == "" || core.RunUserIsRoot(user) {
+// podmanOwnedVolumes moves brand-new named volumes (those present in fresh) of a Podman
+// container from HostConfig.Mounts to HostConfig.Binds with the U option ("name:/path:U"), the
+// only way the Docker-compatible API carries that option. Because libpod's :U recursively chowns
+// on container create, existing volumes (not in fresh) and volumes shared from another service
+// stay plain mounts so existing data and owners are never rewritten. A volume name or mount path
+// the bind syntax cannot carry stays a plain mount (and logs a warning). user is the container's
+// effective user (the service's run-as user, else the image's USER): only a non-root one gets U.
+// A container that runs as root (an empty USER included) keeps libpod's default, under which a
+// new volume takes the owner of the image's directory: images that start as root and drop
+// privileges (gosu to the owner of their data directory) rely on that.
+func podmanOwnedVolumes(hc *container.HostConfig, req *agentpb.RunContainer, user string, fresh map[string]bool, log *slog.Logger) {
+	if hc == nil || user == "" || core.RunUserIsRoot(user) || len(fresh) == 0 {
 		return
 	}
 	for _, v := range req.GetVolumes() {
 		n, p := v.GetName(), v.GetMountPath()
-		if n == "" || strings.ContainsAny(n, ":,/.") || !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ":,") {
-			continue
+		if v.GetFromService() != "" || !fresh[n] {
+			continue // another service's volume or an existing volume: never recursively chown
 		}
-		if v.GetFromService() != "" {
-			continue // another service's volume: its owner, which created it, set its ownership
+		if n == "" || strings.HasPrefix(n, ".") || strings.Contains(n, "..") || strings.ContainsAny(n, ":,/") || !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ":,") {
+			if n != "" && log != nil {
+				log.Warn("podman volume ownership skipped: bind syntax cannot carry volume name or mount path", "instance", req.GetInstanceId(), "volume", n, "mount", p)
+			}
+			continue
 		}
 		i := slices.IndexFunc(hc.Mounts, func(m mount.Mount) bool { return m.Type == mount.TypeVolume && m.Source == n && m.Target == p })
 		if i < 0 {
@@ -86,7 +92,7 @@ func podmanOwnedVolumes(hc *container.HostConfig, req *agentpb.RunContainer, use
 
 // newVolumes returns the named volumes of req that do not exist yet (create makes them).
 func (r *Runtime) newVolumes(ctx context.Context, req *agentpb.RunContainer) map[string]bool {
-	if r.engine.EngineKind() == engine.Podman || req.GetUser() != "" && core.RunUserIsRoot(req.GetUser()) {
+	if req.GetUser() != "" && core.RunUserIsRoot(req.GetUser()) {
 		return nil
 	}
 	var out map[string]bool
@@ -94,27 +100,51 @@ func (r *Runtime) newVolumes(ctx context.Context, req *agentpb.RunContainer) map
 		if v.GetFromService() != "" {
 			continue // another service's volume: never given to this container's user
 		}
-		if _, err := r.cli.VolumeInspect(ctx, v.GetName(), client.VolumeInspectOptions{}); cerrdefs.IsNotFound(err) {
+		_, err := r.cli.VolumeInspect(ctx, v.GetName(), client.VolumeInspectOptions{})
+		if cerrdefs.IsNotFound(err) {
 			if out == nil {
 				out = map[string]bool{}
 			}
 			out[v.GetName()] = true
+		} else if err != nil && r.log != nil {
+			r.log.Warn("could not inspect volume before container create; leaving volume ownership unchanged", "instance", req.GetInstanceId(), "volume", v.GetName(), "err", err)
 		}
 	}
 	return out
 }
 
+func (r *Runtime) isRootless(ctx context.Context) bool {
+	r.rootlessOnce.Do(func() {
+		info, err := r.cli.Info(ctx, client.InfoOptions{})
+		if err != nil {
+			if r.log != nil {
+				r.log.Warn("could not inspect engine info for rootless mode; skipping new volume ownership fix", "err", err)
+			}
+			r.rootless = true
+			return
+		}
+		r.rootless = slices.ContainsFunc(info.Info.SecurityOptions, func(o string) bool { return strings.Contains(o, "rootless") })
+	})
+	return r.rootless
+}
+
 // fixNewVolumes runs between create and start. Failures are logged and never fail the start:
 // the container then behaves as it did before (the volume stays root-owned).
 func (r *Runtime) fixNewVolumes(ctx context.Context, id string, req *agentpb.RunContainer, fresh map[string]bool) {
-	if len(fresh) == 0 {
+	if r.engine.EngineKind() == engine.Podman || len(fresh) == 0 {
 		return
 	}
-	if info, err := r.cli.Info(ctx, client.InfoOptions{}); err != nil || slices.ContainsFunc(info.Info.SecurityOptions, func(o string) bool { return strings.Contains(o, "rootless") }) {
+	if r.isRootless(ctx) {
 		return
 	}
 	ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
-	if err != nil || ins.Container.Config == nil || ins.Container.Config.User == "" || core.RunUserIsRoot(ins.Container.Config.User) {
+	if err != nil {
+		if !cerrdefs.IsNotFound(err) && r.log != nil {
+			r.log.Warn("could not inspect container before fixing new volume ownership", "instance", req.GetInstanceId(), "container", id, "err", err)
+		}
+		return
+	}
+	if ins.Container.Config == nil || ins.Container.Config.User == "" || core.RunUserIsRoot(ins.Container.Config.User) {
 		return // root (the image's USER or ours): nothing to fix
 	}
 	for _, v := range req.GetVolumes() {
@@ -122,15 +152,17 @@ func (r *Runtime) fixNewVolumes(ctx context.Context, id string, req *agentpb.Run
 			continue
 		}
 		if err := r.chownVolumeRoot(ctx, id, v.GetMountPath(), ins.Container.Config.User); err != nil {
-			r.log.Warn("could not give a new volume to the container's user; it stays owned by root", "instance", req.GetInstanceId(), "volume", v.GetName(), "err", err)
+			if r.log != nil {
+				r.log.Warn("could not give a new volume to the container's user; it stays owned by root", "instance", req.GetInstanceId(), "volume", v.GetName(), "err", err)
+			}
 		}
 	}
 }
 
 var errVolumeNotFresh = errors.New("volume root is not an empty directory owned by root")
 
-// chownVolumeRoot extracts a tar entry for mountPath itself, with copyUIDGID, when the
-// directory is empty and owned by root:root, with the ids of user.
+// chownVolumeRoot extracts a tar entry for mountPath itself when the directory is empty and
+// owned by root:root, with the resolved uid and gid of user.
 func (r *Runtime) chownVolumeRoot(ctx context.Context, id, mountPath, user string) error {
 	hdr, err := r.volumeRootHeader(ctx, id, mountPath)
 	if err != nil {
@@ -142,6 +174,9 @@ func (r *Runtime) chownVolumeRoot(ctx context.Context, id, mountPath, user strin
 	uid, gid, err := r.resolveRunUser(ctx, id, user)
 	if err != nil {
 		return err
+	}
+	if uid == 0 && gid == 0 {
+		return nil
 	}
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -155,29 +190,45 @@ func (r *Runtime) chownVolumeRoot(ctx context.Context, id, mountPath, user strin
 	return err
 }
 
+// maxUnixID matches core.ValidRunUser (UINT32_MAX - 1; 4294967295 is invalid in Linux userns).
+const maxUnixID = 4294967294
+
+func parseUnixID(s string) (int, bool) {
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n > maxUnixID {
+		return 0, false
+	}
+	return int(n), true
+}
+
 // resolveRunUser turns a container user ("name", "uid", "name:group", "uid:gid") into ids. A
 // number needs no lookup; a name is read from the container's /etc/passwd and /etc/group. A
 // uid without a known passwd entry keeps gid 0, as docker run does.
 func (r *Runtime) resolveRunUser(ctx context.Context, id, user string) (uid, gid int, err error) {
 	name, group, _ := strings.Cut(user, ":")
 	if name != "" {
-		n, numErr := strconv.ParseUint(name, 10, 31)
-		e, ok, err := r.passwdEntry(ctx, id, "/etc/passwd", name, numErr == nil)
-		if err != nil {
-			return 0, 0, err
-		}
-		switch {
-		case ok:
-			uid, gid = e[0], e[1]
-		case numErr == nil:
-			uid = int(n)
-		default:
-			return 0, 0, fmt.Errorf("user %q is not in the container's /etc/passwd", name)
+		n, isNum := parseUnixID(name)
+		if isNum && group != "" {
+			// Group is given explicitly below, so /etc/passwd is not needed at all.
+			uid = n
+		} else {
+			e, ok, err := r.passwdEntry(ctx, id, "/etc/passwd", name, isNum)
+			if err != nil {
+				return 0, 0, err
+			}
+			switch {
+			case ok:
+				uid, gid = e[0], e[1]
+			case isNum:
+				uid = n
+			default:
+				return 0, 0, fmt.Errorf("user %q is not in the container's /etc/passwd", name)
+			}
 		}
 	}
 	if group != "" {
-		if n, numErr := strconv.ParseUint(group, 10, 31); numErr == nil {
-			gid = int(n)
+		if n, isNum := parseUnixID(group); isNum {
+			gid = n
 		} else {
 			e, ok, err := r.passwdEntry(ctx, id, "/etc/group", group, false)
 			if err != nil {
@@ -196,34 +247,76 @@ func (r *Runtime) resolveRunUser(ctx context.Context, id, user string) (uid, gid
 // container. For passwd it returns uid and gid, for group the gid in [0]. ok is false when the
 // file or the entry does not exist (a missing file is not an error: scratch images have none).
 func (r *Runtime) passwdEntry(ctx context.Context, id, file, name string, byID bool) (ids [2]int, ok bool, err error) {
-	res, err := r.cli.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{SourcePath: file})
-	if err != nil {
-		if cerrdefs.IsNotFound(err) {
-			return ids, false, nil
+	const maxSymlinkHops = 4
+	cur := file
+	var data []byte
+	for hops := 0; ; hops++ {
+		res, err := r.cli.CopyFromContainer(ctx, id, client.CopyFromContainerOptions{SourcePath: cur})
+		if err != nil {
+			if cerrdefs.IsNotFound(err) {
+				return ids, false, nil
+			}
+			return ids, false, err
 		}
-		return ids, false, err
-	}
-	defer res.Content.Close()
-	tr := tar.NewReader(res.Content)
-	if _, err := tr.Next(); err != nil {
-		return ids, false, err
-	}
-	data, err := io.ReadAll(io.LimitReader(tr, 1<<20))
-	if err != nil {
-		return ids, false, err
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Split(line, ":")
-		if len(f) < 3 || strings.HasPrefix(line, "#") {
+		tr := tar.NewReader(res.Content)
+		hdr, herr := tr.Next()
+		if herr != nil {
+			res.Content.Close()
+			return ids, false, herr
+		}
+		if hdr.Typeflag == tar.TypeSymlink {
+			res.Content.Close()
+			if hops >= maxSymlinkHops {
+				return ids, false, fmt.Errorf("%s: too many symlinks", file)
+			}
+			target := hdr.Linkname
+			if target == "" {
+				return ids, false, fmt.Errorf("%s: empty symlink target", file)
+			}
+			if strings.HasPrefix(target, "/") {
+				cur = path.Clean(target)
+			} else {
+				cur = path.Clean(path.Join(path.Dir(cur), target))
+			}
+			if !strings.HasPrefix(cur, "/") || cur == "/" {
+				return ids, false, fmt.Errorf("%s: invalid symlink target %q", file, target)
+			}
 			continue
 		}
-		n, _ := strconv.Atoi(f[2])
+		if hdr.Typeflag != tar.TypeReg {
+			res.Content.Close()
+			return ids, false, fmt.Errorf("%s: not a regular file (type %d)", file, hdr.Typeflag)
+		}
+		data, err = io.ReadAll(io.LimitReader(tr, 1<<20))
+		res.Content.Close()
+		if err != nil {
+			return ids, false, err
+		}
+		break
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Split(line, ":")
+		if len(f) < 3 {
+			continue
+		}
 		switch {
 		case file == "/etc/group" && f[0] == name:
+			n, valid := parseUnixID(f[2])
+			if !valid {
+				return ids, false, fmt.Errorf("invalid gid %q for group %q in %s", f[2], name, file)
+			}
 			return [2]int{n, 0}, true, nil
 		case file == "/etc/passwd" && len(f) >= 4 && (!byID && f[0] == name || byID && f[2] == name):
-			g, _ := strconv.Atoi(f[3])
-			return [2]int{n, g}, true, nil
+			u, uok := parseUnixID(f[2])
+			g, gok := parseUnixID(f[3])
+			if !uok || !gok {
+				return ids, false, fmt.Errorf("invalid uid/gid (%q:%q) for user %q in %s", f[2], f[3], name, file)
+			}
+			return [2]int{u, g}, true, nil
 		}
 	}
 	return ids, false, nil
@@ -264,12 +357,16 @@ func (r *Runtime) imageVolumePaths(ctx context.Context, id string, req *agentpb.
 	if err != nil {
 		return nil
 	}
+	return imageVolumePathsFromMounts(ins.Container.Mounts, req)
+}
+
+func imageVolumePathsFromMounts(mounts []container.MountPoint, req *agentpb.RunContainer) []string {
 	covered := map[string]bool{}
 	for _, v := range req.GetVolumes() {
 		covered[path.Clean(v.GetMountPath())] = true
 	}
 	var out []string
-	for _, m := range ins.Container.Mounts {
+	for _, m := range mounts {
 		if m.Type != mount.TypeVolume || covered[path.Clean(m.Destination)] || !safeEventPath(m.Destination) {
 			continue
 		}

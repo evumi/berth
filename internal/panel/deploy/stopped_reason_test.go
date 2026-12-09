@@ -94,3 +94,84 @@ func TestOwnRestartStopEventIsNotAnOperatorStop(t *testing.T) {
 		t.Fatalf("an operator stop after the restart: %q", r)
 	}
 }
+
+// A manual start after the restart budget was exhausted clears exhausted/spentReason/attempts
+// so the container is recoverable again and does not stay permanently stuck.
+func TestManualStartAfterExhaustedBudgetResetsRecoveryState(t *testing.T) {
+	e := newTestEnv(t, 1, func(c *Config) {
+		c.Sleep = func(ctx context.Context, d time.Duration) error { return ctx.Err() }
+	})
+	ra, d, inst := liveOne(t, e, "svc_manual_reset", func(s *core.Service) {
+		s.Kind, s.Port, s.Public = core.ServiceBackground, 0, false
+	})
+	if err := e.st.Org(e.org).UpdateInstanceAddr(context.Background(), inst.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= e.o.cfg.RecoverMaxAttempts; n++ {
+		die(e, "node1", inst, 1)
+		waitRecovers(t, e, ra, n)
+	}
+	die(e, "node1", inst, 1)
+	e.o.bg.Wait()
+	if r := instanceReason(t, e, d.ID); !strings.Contains(r, "automatic restarts stopped") {
+		t.Fatalf("reason = %q, want automatic restarts stopped", r)
+	}
+	// Wrong node or wrong container start must not clear state or record an exitLog entry.
+	e.o.OnEvent("node2", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: "ctr-wrong", Action: "start"})
+	e.o.recoverMu.Lock()
+	stillExhausted := e.o.recoveries[inst.ID].exhausted
+	e.o.recoverMu.Unlock()
+	if !stillExhausted {
+		t.Fatal("start from wrong node/container cleared exhausted state")
+	}
+	// Real manual start clears the exhausted budget and health reason.
+	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+	if r := instanceReason(t, e, d.ID); r != "" {
+		t.Fatalf("reason after manual start = %q, want empty", r)
+	}
+	e.o.recoverMu.Lock()
+	r := e.o.recoveries[inst.ID]
+	exhausted, spent, attempts, kind := r.exhausted, r.spentReason, len(r.attempts), r.reasonKind
+	e.o.recoverMu.Unlock()
+	if exhausted || spent != "" || attempts != 0 || kind != reasonNone {
+		t.Fatalf("recovery state not reset: exhausted=%t spent=%q attempts=%d kind=%v", exhausted, spent, attempts, kind)
+	}
+	// Another crash is recovered again.
+	die(e, "node1", inst, 1)
+	waitRecovers(t, e, ra, e.o.cfg.RecoverMaxAttempts+1)
+}
+
+// OnEvent("start") validates the instance before calling noteStart, and pruneStaleRecoveries
+// removes stale exitLogs entries alongside recoveries so exitLogs never leaks.
+func TestStartValidationAndExitLogPruning(t *testing.T) {
+	e := newTestEnv(t, 1)
+	_, _, inst := liveOne(t, e, "svc_exit_prune", nil)
+	// Bogus start events must not create exitLogs entries.
+	e.o.OnEvent("node2", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: "ins_unknown", ContainerId: "ctr-x", Action: "start"})
+	e.o.recoverMu.Lock()
+	nBefore := len(e.o.exitLogs)
+	e.o.recoverMu.Unlock()
+	if nBefore != 0 {
+		t.Fatalf("invalid start events polluted exitLogs: %d entries", nBefore)
+	}
+	// Valid start records exitLogs entry, and pruning removes it once the instance is stopped.
+	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+	e.o.recoverMu.Lock()
+	_, exists := e.o.exitLogs[inst.ID]
+	e.o.recoverMu.Unlock()
+	if !exists {
+		t.Fatal("valid start did not record exitLog")
+	}
+	if err := e.st.Org(e.org).UpdateInstanceRouting(context.Background(), inst.ID, core.InstanceHealthy, core.InstanceStopped, 0); err != nil {
+		t.Fatal(err)
+	}
+	e.o.pruneStaleRecoveries(context.Background(), "")
+	e.o.recoverMu.Lock()
+	_, stillExists := e.o.exitLogs[inst.ID]
+	e.o.recoverMu.Unlock()
+	if stillExists {
+		t.Fatal("pruneStaleRecoveries leaked stopped instance in exitLogs")
+	}
+}

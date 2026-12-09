@@ -28,9 +28,9 @@ var variableSpecs = []*spec{
 		}},
 	{name: "variable reveal", use: "Show one variable's value (scope secrets:reveal; audited, rate limited)", method: "POST", path: envP + "/variables/{variable}/reveal", scope: "secrets:reveal"},
 
-	{name: "service-file list", use: "A service's config files in an environment (path, mode, size and SHA-256, never the content)", method: "GET", path: envP + "/services/{service}/files", scope: "variables:read"},
+	{name: "service-file list", use: "A service's config files in an environment (path, mode, owner, size and updated_at, never the content)", method: "GET", path: envP + "/services/{service}/files", scope: "variables:read"},
 	{name: "service-file set", use: "Create or replace one config file; takes effect at the next deployment", method: "PUT", path: envP + "/services/{service}/files", scope: "variables:write",
-		body: []field{req("path", "path", "Absolute path inside the container"), str("content", "_.content", "Content (prefer --content-file over the command line)"), file("content-file", "_.content-file", "Read the content from a file (- for stdin; ends with one newline)"),
+		body: []field{req("path", "path", "Absolute path inside the container"), str("content", "_.content", "Content (prefer --content-file over the command line)"), file("content-file", "_.content-file", "Read the content from a file (- for stdin)"),
 			str("mode", "_.mode", "Octal mode (default 0444)"), num("uid", "uid", "Owner user ID (default 0)"), num("gid", "gid", "Owner group ID (default 0)")},
 		before: serviceFileBody},
 	{name: "service-file delete", use: "Delete a config file; takes effect at the next deployment", method: "DELETE", path: envP + "/services/{service}/files/{file}", scope: "variables:write"},
@@ -126,10 +126,6 @@ func serviceFileBody(in *invocation) error {
 		s, ok := b.(string)
 		if !ok {
 			return errors.New("--content-file: loader returned no text")
-		}
-		// The loader drops trailing newlines (it is made for values); a text file ends in one.
-		if s != "" {
-			s += "\n"
 		}
 		content, hasContent = s, true
 	}

@@ -190,6 +190,13 @@ func shortID(id string) string {
 	return id
 }
 
+func (r *Runtime) now() time.Time {
+	if r != nil && r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
 // orphanVolumes lists service volumes that no container mounts and whose service and
 // environment the panel no longer knows. Nothing is removed.
 func (r *Runtime) orphanVolumes(ctx context.Context, known []string) ([]*agentpb.OrphanVolume, error) {
@@ -202,9 +209,10 @@ func (r *Runtime) orphanVolumes(ctx context.Context, known []string) ([]*agentpb
 	if err != nil {
 		return nil, fmt.Errorf("volume disk usage: %w", err)
 	}
+	now := r.now()
 	var out []*agentpb.OrphanVolume
 	for _, v := range du.Volumes.Items {
-		if orphan(v, inUse, known) || anonymousOrphan(v, inUse, time.Now()) {
+		if orphan(v, inUse, known) || anonymousOrphan(v, inUse, now) {
 			out = append(out, &agentpb.OrphanVolume{Name: v.Name, SizeBytes: volumeSize(v), CreatedAt: v.CreatedAt})
 		}
 	}
@@ -228,10 +236,12 @@ func (r *Runtime) mountedVolumes(ctx context.Context) (map[string]bool, error) {
 	return used, nil
 }
 
-// RemoveOrphanVolume removes one service volume an admin confirmed. Anything that is not a
-// service volume, or that a container (running or stopped) mounts, is refused.
+// RemoveOrphanVolume removes one service or anonymous orphan volume an admin confirmed.
+// Anything that is not a service volume or a qualifying anonymous orphan (age >= 1h, not
+// buildkit state), or that a container (running or stopped) mounts, is refused.
 func (r *Runtime) RemoveOrphanVolume(ctx context.Context, name string) error {
-	if !serviceVolumeRE.MatchString(name) && !anonymousVolumeRE.MatchString(name) {
+	anon := anonymousVolumeRE.MatchString(name)
+	if !serviceVolumeRE.MatchString(name) && !anon {
 		return invalid("not a service volume")
 	}
 	unlock := r.locks.lock("vol:" + name)
@@ -242,6 +252,20 @@ func (r *Runtime) RemoveOrphanVolume(ctx context.Context, name string) error {
 	}
 	if inUse[name] {
 		return fmt.Errorf("volume %s is used by a container", name)
+	}
+	if anon {
+		ins, err := r.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
+		if cerrdefs.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect volume %s: %w", name, err)
+		}
+		v := ins.Volume
+		v.Name = name
+		if !anonymousOrphan(v, inUse, r.now()) {
+			return invalid("volume %s is not an orphan anonymous volume", name)
+		}
 	}
 	_, err = r.cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{})
 	switch {

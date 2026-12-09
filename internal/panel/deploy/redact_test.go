@@ -103,4 +103,10 @@ func TestRedactorValuesArePlain(t *testing.T) {
 	if s := r.Add("admin").String("administrator admin"); s != "***istrator ***" {
 		t.Fatalf("a value added without names is strict: got %q", s)
 	}
+	// A value added via Add (e.g. build/git/registry secret) must stay strict even if a later
+	// AddFromEnv/Relax holds the same short value under a non-secret env var name.
+	rStrict := NewRedactor().Add("ab>?").AddFromEnv([]string{"ab>?"}, map[string]string{"APP_TAG": "ab>?"})
+	if got := rStrict.String("xab>?y rawurl=" + base64.RawURLEncoding.EncodeToString([]byte("ab>?"))); got != "x***y rawurl=***" {
+		t.Fatalf("strict value downgraded or RawURLEncoding missed: got %q", got)
+	}
 }

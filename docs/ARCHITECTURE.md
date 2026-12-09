@@ -966,36 +966,27 @@ credentials stay hidden, and environment-only copies preserve their previous sco
 - Log matching excludes validated public diagnostic settings (`core.PublicLogVariable`):
   known port keys with decimal values 0–65535, standard `NODE_ENV` modes and `LOG_LEVEL` levels.
   Unknown keys and nonstandard values stay private. A few narrow relaxations keep ordinary
-  configuration readable (`internal/core/log_redaction.go`, one definition for the agent
-  redactor, the panel's and diagnostics), and they apply only to variables whose name carries no
-  secret marker (`core.LogSecretMarkers`: `PASS`, `PWD` except the exact name `PWD`, `SECRET`,
-  `TOKEN`, `KEY`, `AUTH`, `CRED`, `PRIVATE`, `SALT`, `PIN`, `OTP`, `CODE`, `HOOK`, `SIGN`,
-  `SESSION`, `COOKIE`, `HASH`, `CERT`, `DSN`, `URL`, `URI`, `CONN`, case-insensitive): a
-  variable with a marker is redacted by plain substring matching of every form, with no
-  exemption, except that boolean words (`true/false/yes/no/on/off`, any case) are never
-  redacted under any name (two possible values carry no secret). Without a marker: decimal integers of at most 5 digits are public; a
-  clean absolute path (every segment 1-64 bytes of `[A-Za-z0-9._-]`, one with a letter) is public
-  under a name ending `_DIR`, `_DIRECTORY`, `_FOLDER`, `_HOME`, `_ROOT`, `_PATH`, `_FILE` or
-  named `HOME`, `PWD`, `TMPDIR`; any value under a name ending `_USER`, `_USERNAME`, `_DB`,
-  `_DATABASE`, `_DB_NAME`, `_DATABASE_NAME`, `_HOST`, `_HOSTNAME`, `_PORT`, `_SCHEME`, `_PROTOCOL`,
-  `_ENV`, or named `PROTOCOL`, `SCHEME`, `DATABASE_NAME`, `ENV`, `ENVIRONMENT`, `NODE_ENV`,
-  `RAILS_ENV`, `APP_ENV`, `PHP_ENV`, `FLASK_ENV`, `DJANGO_ENV`, is public (connection metadata and
-  run modes; a database name equal to part of an image name no longer blanks
-  `Pulling vendor/***@sha256`; bare `HOST`, `USER`, `DB` and a general `_NAME` suffix are not on
-  the list); the plain form of a value shorter than 8
-  characters is replaced only where it is not embedded in a longer run of `[A-Za-z0-9_]` (`admin` under `ADMIN_NAME` is
-  hidden in `user=admin`, not in `administrator`; under `ADMIN_PASSWORD` it is hidden there
-  too). The base64 and URL-encoded forms of every value, however short, are always substring
-  matches, so an `Authorization: Basic` header carrying `admin:hunter2` is masked. A value also
-  held by a secret-named variable, or by a non-public one the relaxation does not cover, is
-  redacted in full (a `_HOST` value that `DB_PASSWORD` also holds stays masked). Redactors see values, not names: callers drop public variables by name
-  (`PublicLogVariable`) and pass the short unmarked values separately (`redact.NewSplit`,
+  configuration readable, defined once in `internal/core/log_redaction.go` (shared by the agent,
+  panel and diagnostics redactors): boolean words (`true/false/yes/no/on/off`, any case) are
+  never redacted under any name, and variables whose name carries no secret marker
+  (`core.LogSecretMarkers`, case-insensitive; exact uppercase `PWD` excluded) may be relaxed
+  only when both name and value qualify: decimal integers of at most 5 digits
+  (`LogShapePublicFor`), clean absolute paths under location-like names (`LogPathPublic`), and
+  validated connection metadata or run-mode words (`LogConnectionPublic`: safe ports, hostnames,
+  identifiers, protocols and known run modes, never URLs or credentials; bare `HOST`, `USER`,
+  `DB` and a general `_NAME` suffix do not qualify). The plain form of any other unmarked value
+  shorter than 8 bytes (`LogTokenMaxLen`) is replaced only as a whole token (`LogTokenFits`,
+  never inside a longer run of `[A-Za-z0-9_]`), while base64 and URL-encoded forms of every
+  value stay plain substring matches. A non-boolean value also held by a secret-named variable,
+  a non-public variable or a strict non-env source (git/registry/build credentials) is redacted
+  in full. Redactors see values, not names: callers drop public variables by name
+  (`PublicLogVariable`) and pass short unmarked values separately (`redact.NewSplit`,
   `core.SplitLogValues`, panel `Redactor.Relax`); a plain value list (`redact.New`, the
-  `Redact` field the panel sends, `deploy.NewRedactor`) is all substring, so a panel that
-  does not know the names over-redacts rather than leaks. A token that touches the edge of a
-  streamed chunk is treated as bounded there, so streaming may hide slightly more than a
-  whole-text pass, never less. These rules apply to runtime, build and job logs; variables
-  remain encrypted, hidden in bulk APIs and mounted as build secrets.
+  `Redact` field the panel sends, `deploy.NewRedactor`) is all substring, so a caller without
+  names over-redacts rather than leaks. A token touching a streamed chunk edge is treated as
+  bounded there, so streaming may hide slightly more than a whole-text pass, never less. These
+  rules apply to runtime, build and job logs; variables remain encrypted, hidden in bulk APIs
+  and mounted as build secrets.
 - The agent also redacts every other non-system env value of a container; it records which env keys to
   redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
   shorter than 4 characters are not redacted (too many false positives). Output is matched per
@@ -3194,17 +3185,14 @@ rate), the engine's `top`, and the size of each service volume from the cached v
 (`VolumeUsage`; the first call may not have it). Environment values are never read into the
 answer. The configured entrypoint/command, the engine's error text and the process rows go
 through the redactor of the container's logs (the `RunContainer` values, the `berth.redact-env`
-values and the files' contents); if those cannot be loaded the three are omitted with a note.
+values and `berth.files` TLS file contents, not user `config_files`); if those cannot be loaded
+the three are omitted with `command_omitted: true` and a note.
 Mounts carry the target, kind (named volume, anonymous volume, tmpfs, bind), the volume's name
 and read-only flag, never a host path. The wording of the exit comes from
 `core.InstanceExitMessage`, shared with the deployment timeline. An old agent answers "unknown
-command", which the panel maps to `agent_too_old` (501) at once, not a hang. What was not
-verified against a real gVisor node: stats and `top` come from the engine, which lists host
-processes in the container's cgroup; under runsc those are likely the sandbox's own processes
-rather than the application's, so the answer carries a note (inspect, image inspect, mounts,
-ports and cgroup memory do not depend on the sandbox). `size_bytes` and the memory figures were
-not exercised on a real Podman node either; the engine calls are the ones the agent already
-uses for metrics and volume usage.
+command", which the panel maps to `agent_too_old` (501) at once, not a hang. Under gVisor
+(`runsc`), `ContainerTop` is skipped because the engine lists host sandbox processes rather than
+the application's; inspect, image inspect, mounts, ports and cgroup stats remain available.
 
 **File access in gVisor containers.** Under gVisor the root filesystem lives in the sandbox,
 so Podman's archive API cannot read or write a running container (and Docker's writes to
@@ -3994,16 +3982,17 @@ only a new or changed member count is checked, so an existing two-member cluster
   by the external-port node's dataplane, §14). MongoDB has no proxy: the slug is a seed and drivers follow the replica set; the link and revealed internal URLs name it (`replicaSet=rs0`, and, for a MongoDB created with an application database, that database: `/app?authSource=admin`, `MONGO_INITDB_DATABASE` on the database service is the marker and `<PREFIX>_NAME` its value; a MongoDB without the variable keeps the URL without a database name, which drivers read as `test`; the user stays `root`; not for a legacy standalone container that no deployment has migrated yet, which rejects the option: `databases.RunsAsReplicaSet`), so mongosh and other clients that treat a single seed as a direct connection follow the primary too (a shared preview gateway keeps `directConnection=true`). Members are
   reached as `<slug>--m<k>` (`MemberAlias`; `--` never appears in a slug) through the east-west
   proxy. Proxies list every ordinal below `MaxOrdinal` up front, so adding or removing a member
-  never restarts a proxy. For ProxySQL that is by design: its monitor keeps trying the member
-  aliases that do not exist yet (a one-member database logs errors for `--m1` and up) because
-  restarting it would drop its clients. ProxySQL's monitor probes every server in its table, so
-  the proxy script parks a slot whose alias has never resolved as `OFFLINE_HARD` (the monitor
-  skips it; ProxySQL selects monitored servers with `status != 3`) and puts it back `ONLINE`
-  the first time the alias resolves, from a watcher loop inside the proxy container (getent plus
-  the admin interface; it only moves slots between those two states, so when it cannot run
-  every slot stays online as before; a failed `sleep` only skips a wait, the watcher ends when the admin interface has not answered for 30 passes, and on any exit an `EXIT` trap puts every slot it parked back `ONLINE`). A one-member database therefore logs nothing for `--m1`
-  and up. A member removed later is not parked again until its proxy is replaced.
-  ProxySQL runs with `log_unhealthy_connections=false` (the runtime health probe reads the greeting and leaves without logging in, which it otherwise logs as a warning each time) and `hostgroup_manager_verbose=0` (every `LOAD MYSQL SERVERS TO RUNTIME`, including the read-route refresh every few minutes, otherwise dumps about 125 lines of server tables); behaviour is unchanged. Not run against a live ProxySQL 3.0.11 here.
+  never restarts a proxy. To keep ProxySQL's monitor from probing slots that do not exist, the
+  panel passes the active member ordinals in `BERTH_MYSQL_MEMBERS` at startup: active slots
+  start `ONLINE` and unused slots start `OFFLINE_HARD` (skipped by ProxySQL's monitor, which
+  selects servers with `status != 3`). When members are added or removed on a running cluster,
+  the orchestrator transitions slots deterministically over the admin interface with
+  `proxy_resume` (`ONLINE`) and `proxy_offline` (`OFFLINE_HARD`), keeping unused slots quiet
+  without restarting the proxy or running an in-container watcher loop.
+  ProxySQL runs with `log_unhealthy_connections=false` (the runtime health probe reads the
+  greeting and leaves without logging in, which it otherwise logs as a warning each time) and
+  `hostgroup_manager_verbose=0` (every `LOAD MYSQL SERVERS TO RUNTIME`, including the read-route
+  refresh every few minutes, otherwise dumps about 125 lines of server tables).
   PgBouncer (1.26.1) sets `track_extra_parameters = IntervalStyle` and, only for a database on
   PostgreSQL 18 or later, `IntervalStyle, search_path` (the panel passes the major version to the
   proxy as `BERTH_PG_MAJOR`; an unknown version counts as 0). `IntervalStyle` is tracked by default
@@ -4419,11 +4408,9 @@ API contract in API.md "Deleting a service or a project".
   shell). Nothing in the agent depends on the image's user: the health probes are TCP/HTTP from
   outside or Docker's own exec of the configured command, log collection reads the engine's
   log files, the terminal's exec runs as the container's configured user, and volume copy uses
-  its own helper image. The result echoes the applied user in `run_user`; an agent that
-  predates the field leaves it empty and the panel notes it on the timeline instead of
-  failing; an agent without `Hello.service_config` is refused a service with a `user` outright (the
-  field is dropped by an agent that predates it, and the container would run as the image's
-  user), so that note is only a fallback. A new named volume is owned by root, and a mount target that does not exist in the
+  its own helper image. An agent without `Hello.service_config` is refused a service with a
+  `user` outright (an older agent would drop the field and run the container as the image's
+  user). A new named volume is owned by root, and a mount target that does not exist in the
   image gets no copy-up, so an image that runs as another user cannot write it. On Docker the
   agent, between create and start, finds the volumes that did not exist before this
   `RunContainer`, and for each whose root (read through the archive API of the created
@@ -4451,8 +4438,8 @@ API contract in API.md "Deleting a service or a project".
   directory still get a volume owned like that directory;
   libpod resolves the user itself and chowns only a never-used volume that is empty or just
   copied up, so existing data and owners stay (a volume Podman already marked as chowned, for
-  example one a start before this change left root-owned, stays root-owned). Unverified on a
-  real Podman at the time of writing. A rootless Docker is skipped too (not verified there). Failure is logged and never fails the start. A volume created
+  example one a start before this change left root-owned, stays root-owned). Rootless Docker is
+  skipped. Failure is logged and never fails the start. A volume created
   before this behaviour exists, or by a failed earlier start whose chown did not happen, stays
   root-owned: run the image as root with `user: "0"` or recreate the volume.
 - **Linked services**: the link variables a deleted database set on them (`LinkKeys`) are

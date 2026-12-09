@@ -151,14 +151,15 @@ type Config struct {
 	NodeTimeout time.Duration
 }
 type Manager struct {
-	cfg     Config
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	running bool
-	closed  bool
-	wg      sync.WaitGroup
-	storage storageCache
+	cfg         Config
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	running     bool
+	earlyActive map[string]chan struct{}
+	closed      bool
+	wg          sync.WaitGroup
+	storage     storageCache
 	// storageWait: see nodeStorage (tests shorten it).
 	storageWait time.Duration
 }
@@ -175,7 +176,7 @@ func New(ctx context.Context, c Config) *Manager {
 		c.NodeTimeout = 11 * time.Minute
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &Manager{cfg: c, ctx: ctx, cancel: cancel, storageWait: storageWait}
+	return &Manager{cfg: c, ctx: ctx, cancel: cancel, earlyActive: map[string]chan struct{}{}, storageWait: storageWait}
 }
 
 // Close cancels accepted work and waits before the application's store is closed.
@@ -396,9 +397,24 @@ func (m *Manager) CleanImages(ctx context.Context, nodeID string) error {
 		m.mu.Unlock()
 		return ErrUnavailable
 	}
+	if m.running || m.earlyActive[nodeID] != nil {
+		m.mu.Unlock()
+		return core.ErrConflict
+	}
+	if m.earlyActive == nil {
+		m.earlyActive = map[string]chan struct{}{}
+	}
+	ch := make(chan struct{})
+	m.earlyActive[nodeID] = ch
 	m.wg.Add(1)
 	m.mu.Unlock()
-	defer m.wg.Done()
+	defer func() {
+		m.mu.Lock()
+		delete(m.earlyActive, nodeID)
+		close(ch)
+		m.mu.Unlock()
+		m.wg.Done()
+	}()
 	rec := EarlyCleanup{NodeID: nodeID, StartedAt: time.Now().UTC()}
 	err := m.cleanImages(ctx, nodeID, &rec)
 	rec.FinishedAt = time.Now().UTC()
@@ -435,14 +451,22 @@ func (m *Manager) cleanImages(ctx context.Context, nodeID string, rec *EarlyClea
 	if err != nil {
 		return fmt.Errorf("cleanup protection list: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, m.cfg.NodeTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, m.cfg.NodeTimeout)
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
 	defer cancel()
-	res, err := m.cfg.Agents.Send(ctx, nodeID, &agentpb.PanelMessage{RequestId: fmt.Sprintf("cleanup-images-%s-%d", nodeID, time.Now().UnixNano()),
+	res, err := m.cfg.Agents.Send(callCtx, nodeID, &agentpb.PanelMessage{RequestId: fmt.Sprintf("cleanup-images-%s-%d", nodeID, time.Now().UnixNano()),
 		Cmd: &agentpb.PanelMessage_NodeCleanup{NodeCleanup: &agentpb.NodeCleanup{KeepImages: images, PruneImages: true}}})
 	if err != nil {
 		return fmt.Errorf("node cleanup request: %w", err)
 	}
-	if res == nil || !res.Ok {
+	if res == nil {
+		return errors.New("node returned no cleanup result")
+	}
+	if !res.Ok {
+		if msg := strings.TrimSpace(res.GetError()); msg != "" {
+			return errors.New(msg)
+		}
 		return errors.New("node refused image cleanup")
 	}
 	if c := res.GetNodeCleanup(); c != nil {
@@ -479,6 +503,16 @@ func (m *Manager) execute(s Settings, slot string) {
 	}
 	req.LogMaxAgeSeconds, req.LogMaxBytes = int64(s.LogDays)*24*60*60, int64(s.LogMB)<<20
 	for _, n := range nodes {
+		m.mu.Lock()
+		earlyDone := m.earlyActive[n.ID]
+		m.mu.Unlock()
+		if earlyDone != nil {
+			select {
+			case <-earlyDone:
+			case <-m.ctx.Done():
+				return
+			}
+		}
 		r := Result{NodeID: n.ID, Status: "failed", StartedAt: time.Now().UTC()}
 		r.normalize()
 		switch {

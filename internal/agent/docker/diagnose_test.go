@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/moby/moby/client"
 
@@ -26,7 +28,13 @@ const (
 // diagEngine is an engine with one instance container whose command and processes carry a
 // secret. labels/state override the defaults.
 func diagEngine(t *testing.T, mutate func(c map[string]any)) *Runtime {
+	r, _ := diagEngineWithTopCount(t, mutate)
+	return r
+}
+
+func diagEngineWithTopCount(t *testing.T, mutate func(c map[string]any)) (*Runtime, *atomic.Int32) {
 	t.Helper()
+	var topCalls atomic.Int32
 	ctr := map[string]any{
 		"Id": "ctr1", "Image": "sha256:img1", "RestartCount": 3,
 		"State": map[string]any{
@@ -38,7 +46,7 @@ func diagEngine(t *testing.T, mutate func(c map[string]any)) *Runtime {
 			"Env":    []string{"API_TOKEN=" + diagSecret, "DEBUG=true"},
 			"Labels": map[string]string{LabelInstance: "ins_1", LabelRedactEnv: "API_TOKEN"},
 		},
-		"HostConfig": map[string]any{"Runtime": "runsc", "Memory": 512 << 20},
+		"HostConfig": map[string]any{"Runtime": "runc", "Memory": 512 << 20},
 		"Mounts": []map[string]any{
 			{"Type": "volume", "Name": diagVolume, "Source": "/var/lib/docker/volumes/x/_data", "Destination": "/app/data", "RW": true},
 			{"Type": "volume", "Name": strings.Repeat("ab", 32), "Source": "/var/lib/docker/volumes/y/_data", "Destination": "/anon", "RW": true},
@@ -70,6 +78,7 @@ func diagEngine(t *testing.T, mutate func(c map[string]any)) *Runtime {
 				"memory_stats": map[string]any{"usage": 300 << 20, "stats": map[string]any{"inactive_file": 44 << 20}},
 			})
 		case strings.HasSuffix(p, "/containers/ctr1/top"):
+			topCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Titles":    []string{"PID", "CMD"},
 				"Processes": [][]string{{"1", "/app/vikunja --token " + diagSecret}, {"7", "sleep 1"}},
@@ -85,17 +94,23 @@ func diagEngine(t *testing.T, mutate func(c map[string]any)) *Runtime {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Runtime{cli: cli, log: slog.New(slog.DiscardHandler), redact: map[string][]string{}}
+	return &Runtime{cli: cli, log: slog.New(slog.DiscardHandler), redact: map[string][]string{}}, &topCalls
 }
 
 func TestDiagnoseInstance(t *testing.T) {
-	r := diagEngine(t, nil)
+	r, topCalls := diagEngineWithTopCount(t, nil)
 	out, err := r.DiagnoseInstance(context.Background(), &agentpb.DiagnoseInstance{InstanceId: "ins_1", ContainerId: "ctr1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.State != "running" || out.RestartCount != 3 || out.ExitCode != 137 || out.OomKilled || out.Runtime != "runsc" {
+	if out.State != "running" || out.RestartCount != 3 || out.ExitCode != 137 || out.OomKilled || out.Runtime != "runc" {
 		t.Fatalf("state %+v", out)
+	}
+	if out.FinishedAtUnix != 0 {
+		t.Fatalf("running container must not populate FinishedAtUnix, got %d", out.FinishedAtUnix)
+	}
+	if out.CommandOmitted {
+		t.Fatal("CommandOmitted set unexpectedly")
 	}
 	if want := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).Unix(); out.StartedAtUnix != want {
 		t.Fatalf("started %d", out.StartedAtUnix)
@@ -120,15 +135,8 @@ func TestDiagnoseInstance(t *testing.T) {
 	if out.EngineError != "boom ***" {
 		t.Fatalf("engine error %q", out.EngineError)
 	}
-	if len(out.Processes) != 2 || out.Processes[0].Cells[1] != "/app/vikunja --token ***" || out.Processes[1].Cells[1] != "sleep 1" {
-		t.Fatalf("processes %+v", out.Processes)
-	}
-	found := false
-	for _, n := range out.Notes {
-		found = found || strings.Contains(n, "gVisor")
-	}
-	if !found {
-		t.Fatalf("no gVisor note: %v", out.Notes)
+	if topCalls.Load() != 1 || len(out.Processes) != 2 || out.Processes[0].Cells[1] != "/app/vikunja --token ***" || out.Processes[1].Cells[1] != "sleep 1" {
+		t.Fatalf("processes topCalls=%d %+v", topCalls.Load(), out.Processes)
 	}
 
 	// mounts: sorted by target; named, anonymous, read-only, tmpfs; size only for the named volume
@@ -172,8 +180,8 @@ func TestDiagnoseInstanceLeavesOutWhatItCannotRedact(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the files archive is not served by the fake: the redaction values cannot be loaded
-	if len(out.Command) != 0 || len(out.Entrypoint) != 0 || len(out.Processes) != 0 {
-		t.Fatalf("unredacted data returned: %+v", out)
+	if len(out.Command) != 0 || len(out.Entrypoint) != 0 || len(out.Processes) != 0 || !out.CommandOmitted {
+		t.Fatalf("unredacted data returned or CommandOmitted unset: %+v", out)
 	}
 	if out.State != "exited" || !out.OomKilled || out.FinishedAtUnix == 0 || out.MemoryUsageBytes != -1 || out.CpuMilli != -1 {
 		t.Fatalf("exited container %+v", out)
@@ -211,10 +219,31 @@ func TestDiagnoseInstanceRefusals(t *testing.T) {
 	}
 }
 
+// Under gVisor (runsc), ContainerTop must NOT be called at all so host runsc-sandbox/gofer
+// command lines and --root=/--bundle= paths are never exposed.
+func TestDiagnoseInstanceGVisorSkipsTop(t *testing.T) {
+	r, topCalls := diagEngineWithTopCount(t, func(c map[string]any) {
+		c["HostConfig"].(map[string]any)["Runtime"] = RuntimeGVisor
+	})
+	out, err := r.DiagnoseInstance(context.Background(), &agentpb.DiagnoseInstance{InstanceId: "ins_1", ContainerId: "ctr1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topCalls.Load() != 0 {
+		t.Fatalf("ContainerTop called %d times under gVisor, want 0", topCalls.Load())
+	}
+	if len(out.Processes) != 0 || len(out.ProcessTitles) != 0 {
+		t.Fatalf("gVisor returned processes %+v", out.Processes)
+	}
+	if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "gVisor") }) {
+		t.Fatalf("no gVisor note: %v", out.Notes)
+	}
+}
+
 // On Podman the compat inspect reports the runtime as "oci"; the answer names the runtime the
-// native inspect reports, and a gVisor container gets the note about its process list.
+// native inspect reports, and a gVisor container skips ContainerTop and gets the gVisor note.
 func TestDiagnoseInstancePodmanRuntime(t *testing.T) {
-	r := diagEngine(t, func(c map[string]any) {
+	r, topCalls := diagEngineWithTopCount(t, func(c map[string]any) {
 		c["HostConfig"] = map[string]any{"Runtime": "oci", "Memory": 512 << 20}
 	})
 	lp := newPodmanFake(t, "/usr/local/bin/runsc")
@@ -226,7 +255,27 @@ func TestDiagnoseInstancePodmanRuntime(t *testing.T) {
 	if out.Runtime != "runsc" {
 		t.Fatalf("runtime %q, want runsc from the native inspect", out.Runtime)
 	}
+	if topCalls.Load() != 0 || len(out.Processes) != 0 {
+		t.Fatalf("Podman runsc called ContainerTop (%d) or returned processes (%+v)", topCalls.Load(), out.Processes)
+	}
 	if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "gVisor") }) {
 		t.Fatalf("no gVisor note: %v", out.Notes)
+	}
+}
+
+func TestDiagnoseSanitizeUTF8AndRuneSafeClipping(t *testing.T) {
+	// Multi-byte 4-byte rune repeated across diagMaxArgLen and diagMaxCell boundaries, plus invalid UTF-8.
+	longUTF8 := "a" + strings.Repeat("🔥", 300) + "\xff\xfe"
+	clippedArg := diagSanitize(longUTF8, diagMaxArgLen)
+	if !utf8.ValidString(clippedArg) || !strings.HasSuffix(clippedArg, "...") || len(clippedArg) > diagMaxArgLen+3 {
+		t.Fatalf("arg clip invalid UTF-8 or bad length: valid=%v len=%d", utf8.ValidString(clippedArg), len(clippedArg))
+	}
+	clippedCell := diagSanitize(longUTF8, diagMaxCell)
+	if !utf8.ValidString(clippedCell) || !strings.HasSuffix(clippedCell, "...") || len(clippedCell) > diagMaxCell+3 {
+		t.Fatalf("cell clip invalid UTF-8 or bad length: valid=%v len=%d", utf8.ValidString(clippedCell), len(clippedCell))
+	}
+	sanitized := diagSanitize("bad\xffbyte", diagMaxArgLen)
+	if !utf8.ValidString(sanitized) || sanitized != "bad\uFFFDbyte" {
+		t.Fatalf("invalid UTF-8 not replaced: %q", sanitized)
 	}
 }

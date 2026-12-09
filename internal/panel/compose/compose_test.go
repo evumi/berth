@@ -552,6 +552,12 @@ func TestPublicPortsExtension(t *testing.T) {
 	// The same container port may be the service port and public (HTTP and TCP), and a UDP port
 	// may share a number with an internal TCP extra port.
 	parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    expose: [\"53\"]\n    x-berth-public-ports: [\"3000\", \"53/udp\"]\n", Options{})
+	// A 5th exposed port dropped by the 4-extra-port cap is not in Service.ExtraPorts and must
+	// not be falsely rejected from x-berth-public-ports.
+	p5 := parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    expose: [\"4001\", \"4002\", \"4003\", \"4004\", \"4005\"]\n    x-berth-public-ports: [\"4005/tcp\"]\n", Options{})
+	if got := find(p5, "a").PublicPorts; len(got) != 1 || got[0].ContainerPort != 4005 {
+		t.Fatalf("overflowed expose port in public ports = %+v", got)
+	}
 }
 
 func TestStopGraceDefaultsByVolumes(t *testing.T) {

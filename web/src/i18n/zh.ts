@@ -11,6 +11,7 @@ import { pitrZh } from './pitr'
 import { dbPromoteZh } from './db-promote'
 import { extensionsZh } from './extensions'
 import { alertsZh, uptimeZh } from './alerts'
+import type { TemplateCategory } from '@/lib/template-categories'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
 export const zh = {
   kvCells: kvCellsZh,
@@ -1237,6 +1238,7 @@ export const zh = {
     containers: '停掉并删除它在所有环境（生产和预览）里的容器，正在进行的部署和构建会被取消。',
     volumes: (names: readonly string[]) => `删除数据卷 ${names.join('、')}（所有环境、所有机器上的数据），删掉就找不回来。`,
     volumesShared: (items: readonly string[]) => `共享的数据卷留在所属服务：${items.join('、')}。`,
+    volumeFollowers: (names: readonly string[]) => `以下服务正在挂载它的数据卷，无法直接删除：${names.join('、')}。请先解除共享挂载或删除这些服务。`,
     backupsKept: '已经存到 S3 的备份会保留在你的存储桶里，之后不再自动备份。',
     externalPort: (port: number) => `关闭对外端口 ${port}。`,
     linked: (names: readonly string[], keys: readonly string[]) =>
@@ -2478,7 +2480,7 @@ export const zh = {
     search: '搜索模板',
     categoryFilter: '按分类筛选',
     categoryAll: '全部',
-    categories: { ai: 'AI', analytics: '分析', automation: '自动化', cms: '内容管理', communication: '通信', database: '数据库', development: '开发', files: '文件', finance: '财务', identity: '身份认证', media: '媒体', monitoring: '监控', productivity: '效率', search: '搜索', security: '安全', other: '其他' } as Record<string, string>,
+    categories: { ai: 'AI', analytics: '分析', automation: '自动化', cms: '内容管理', communication: '通信', database: '数据库', development: '开发', files: '文件', finance: '财务', identity: '身份认证', media: '媒体', monitoring: '监控', productivity: '效率', search: '搜索', security: '安全', other: '其他' } satisfies Record<TemplateCategory, string>,
     noMatch: '没有匹配的模板',
     empty: '这台面板还没有可用的模板',
     serviceCount: (n: number) => `${n} 个服务`,
@@ -2489,6 +2491,7 @@ export const zh = {
     noVariables: '这个模板不需要填写任何设置。',
     required: '必填',
     generated: (kind: string) => `自动生成${kind}`,
+    derivedFrom: (from: string) => `由 ${from} 哈希生成`,
     generateKinds: { password: '密码', password_symbols: '含符号的密码', secret: '密钥', uuid: 'UUID', bcrypt: 'bcrypt 哈希' } as Record<string, string>,
     generatedPlaceholder: '留空会自动生成',
     preview: '查看将创建的内容',
@@ -2768,12 +2771,11 @@ export const zh = {
     readWrite: '读写',
     kinds: { volume: '卷', anonymous_volume: '匿名卷', tmpfs: '内存（tmpfs）', bind: '绑定' } as Record<string, string>,
     noMounts: '没有挂载。容器写入的内容在它被替换时会丢失。',
-    portContainer: '容器端口',
     portHost: '节点上的发布端口',
     notPublished: '未发布',
     noPorts: '镜像没有声明端口。',
     noProcesses: '引擎没有列出进程。',
-    gvisorProcesses: '在 gVisor 下，引擎列出的是沙箱自身的进程，可能不包含应用的进程。',
+    gvisorProcesses: '在 gVisor 下已省略进程列表，因为引擎只能看到沙箱自身的进程，看不到应用的进程。',
   },
   terminal: {
     diagnosticsFromError: '查看诊断信息',

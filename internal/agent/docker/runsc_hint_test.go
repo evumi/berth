@@ -22,7 +22,7 @@ func TestWithRunscStartHint(t *testing.T) {
 		if !errors.Is(got, orig) {
 			t.Errorf("%s: original error not wrapped", tc.name)
 		}
-		if has := strings.Contains(got.Error(), "does not exist in the image"); has != tc.hint {
+		if has := strings.Contains(got.Error(), runscStartHint); has != tc.hint {
 			t.Errorf("%s: hint=%v, want %v (%q)", tc.name, has, tc.hint, got)
 		}
 	}

@@ -39,6 +39,8 @@ func TestValidateConfigFiles(t *testing.T) {
 		{"file inside file", []*agentpb.ContainerFile{f("/a"), f("/a/b")}, nil, "cannot be inside"},
 		{"setuid", []*agentpb.ContainerFile{{Path: "/a", Mode: 0o4755}}, nil, "mode"},
 		{"under a volume", []*agentpb.ContainerFile{f("/data/c.yml")}, []*agentpb.VolumeMount{{Name: "v", MountPath: "/data"}}, "hide"},
+		{"parent of a volume", []*agentpb.ContainerFile{f("/data")}, []*agentpb.VolumeMount{{Name: "v", MountPath: "/data/sub"}}, "overlaps"},
+		{"equal to a volume", []*agentpb.ContainerFile{f("/data")}, []*agentpb.VolumeMount{{Name: "v", MountPath: "/data"}}, "overlaps"},
 		{"beside a volume", []*agentpb.ContainerFile{f("/database.yml")}, []*agentpb.VolumeMount{{Name: "v", MountPath: "/data"}}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,12 +75,29 @@ func TestValidateConfigFiles(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	})
+	t.Run("rejects overlap with container TLS files dir when Files non-empty", func(t *testing.T) {
+		for _, p := range []string{FilesDir + "/ca.crt", FilesDir, "/etc"} {
+			req := validReq()
+			req.Files = []*agentpb.ContainerFile{{Path: FilesDir + "/ca.crt", Content: []byte("pem"), Mode: 0o400}}
+			req.ConfigFiles = []*agentpb.ContainerFile{f(p)}
+			if err := validateRun(req); err == nil || !strings.Contains(err.Error(), "container TLS files") {
+				t.Fatalf("path %s: err = %v, want TLS files overlap error", p, err)
+			}
+		}
+		// Allowed when req.Files is empty.
+		req := validReq()
+		req.ConfigFiles = []*agentpb.ContainerFile{f(FilesDir + "/app.conf")}
+		if err := validateRun(req); err != nil {
+			t.Fatalf("without req.Files, %s should be allowed: %v", FilesDir+"/app.conf", err)
+		}
+	})
 }
 
 func TestConfigFilesArchive(t *testing.T) {
 	buf, err := configFilesArchive([]*agentpb.ContainerFile{
 		{Path: "/etc/prometheus/prometheus.yml", Content: []byte("global: {}\n"), Mode: 0o444, Uid: 65534, Gid: 65534},
 		{Path: "/app.cfg", Content: []byte("k=v"), Mode: 0o600},
+		{Path: "/default-mode.cfg", Content: []byte("d=1"), Mode: 0},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +123,7 @@ func TestConfigFilesArchive(t *testing.T) {
 		b, _ := io.ReadAll(tr)
 		got[h.Name] = ent{h.Mode, h.Uid, h.Gid, string(b)}
 	}
-	if len(got) != 2 || got["etc/prometheus/prometheus.yml"] != (ent{0o444, 65534, 65534, "global: {}\n"}) || got["app.cfg"] != (ent{0o600, 0, 0, "k=v"}) {
+	if len(got) != 3 || got["etc/prometheus/prometheus.yml"] != (ent{0o444, 65534, 65534, "global: {}\n"}) || got["app.cfg"] != (ent{0o600, 0, 0, "k=v"}) || got["default-mode.cfg"] != (ent{0o444, 0, 0, "d=1"}) {
 		t.Fatalf("archive: %+v", got)
 	}
 }

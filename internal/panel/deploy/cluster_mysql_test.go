@@ -236,8 +236,12 @@ func TestClusterMySQLScaleDown(t *testing.T) {
 	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("live %+v", live)
 	}
-	want := []string{"proxy_pause>x--m0", "proxy_pause>x--m0", "proxy_pause>x--m0", "promote",
-		"proxy_resume>x--m0", "proxy_resume>x--m0", "proxy_resume>x--m0"}
+	want := []string{
+		"proxy_offline>x--m2", "proxy_offline>x--m2", "proxy_offline>x--m2",
+		"proxy_offline>x--m1", "proxy_offline>x--m1", "proxy_offline>x--m1",
+		"proxy_pause>x--m0", "proxy_pause>x--m0", "proxy_pause>x--m0", "promote",
+		"proxy_resume>x--m0", "proxy_resume>x--m0", "proxy_resume>x--m0",
+	}
 	if got := e.controls(); !slices.Equal(got, want) {
 		t.Fatalf("controls\n got %v\nwant %v", got, want)
 	}

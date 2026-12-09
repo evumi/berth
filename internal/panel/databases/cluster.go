@@ -225,10 +225,14 @@ const MaxOrdinal = 2 * MaxMembers
 
 const PostgresPoolModeEnv = "BERTH_PG_POOL_MODE"
 
-// PostgresMajorEnv tells the PgBouncer script the managed database's PostgreSQL major version:
-// the script tracks search_path only from 18 (see pgbouncerTemplate). It is not part of the
-// configuration hash; an unknown or unparsable version reads as 0, which never tracks it.
+// PostgresMajorEnv passes the PostgreSQL major version to the PgBouncer script (it ignores
+// search_path below 18 and tracks it from 18). An older proxy's script hash does not depend on
+// it; an unknown or unparsable version reads as 0, which never tracks it.
 const PostgresMajorEnv = "BERTH_PG_MAJOR"
+
+// MySQLMembersEnv passes the sorted comma-separated ordinals of the active MySQL members to the
+// ProxySQL startup script so inactive pre-provisioned slots start OFFLINE_HARD.
+const MySQLMembersEnv = "BERTH_MYSQL_MEMBERS"
 
 // PostgresMajor is the PostgreSQL major version svc runs, 0 when unknown.
 func PostgresMajor(svc *core.Service) int {
@@ -272,34 +276,37 @@ func ServiceProxyConfigVersion(svc *core.Service) string {
 	return ProxyConfigVersion(svc.Source.DatabaseKind)
 }
 
-// compatiblePgBouncerConfigs are earlier PgBouncer script versions a running proxy may keep:
-// they differ from the current script only where a new container is not needed (v0.2.1 ran
-// PgBouncer itself as PID 1, which does not reap; the agent no longer leaves it periodic
-// orphans). Such a proxy is replaced only when it is replaced anyway, so the upgrade closes no
-// client connection; containers started from now on get the current script.
-//
-// f810632fbc7a is the script of the releases before search_path/IntervalStyle tracking. It serves read entries (<db>_ro, <user>_ro) exactly as the current script
-// does, and the read-route pass (deploy/readroute.go) skips a proxy that is not "current": were
-// it missing here, every existing cluster would stop repointing its read entry at a replica
-// that fell behind or went away until its database was redeployed, which also drops the
-// clients. What that proxy lacks is only the extra tracked parameters (a client's search_path
-// from "options" on PostgreSQL 18, IntervalStyle on the server connection a statement lands on).
+// compatiblePgBouncerConfigs are earlier PgBouncer script versions a running proxy may keep
+// even across an explicit redeploy: they differ from the current script only where a new
+// container is not needed (v0.2.1 ran PgBouncer itself as PID 1, which does not reap; the agent
+// no longer leaves it periodic orphans). Such a proxy is replaced only when it is replaced
+// anyway, so the upgrade closes no client connection; containers started from now on get the
+// current script.
 var compatiblePgBouncerConfigs = []string{
 	"# berth-postgres-proxy 3a68738aa46c",
+}
+
+// readRoutePgBouncerConfigs are earlier PgBouncer script versions that serve read entries
+// (<db>_ro) the same way as the current script, so the periodic read-route pass
+// (deploy/readroute.go) keeps maintaining them until an explicit deployment upgrades the proxy.
+// ProxyConfigCurrent does not accept them so a redeploy applies the newer script: f810632fbc7a
+// predates the PostgreSQL 15-17 search_path fix (ignoring search_path below PG 18 and tracking
+// it on PG 18+, plus tracking IntervalStyle).
+var readRoutePgBouncerConfigs = []string{
 	"# berth-postgres-proxy f810632fbc7a",
 }
 
-// compatibleProxySQLConfigs are earlier ProxySQL script versions, kept for the same reason; they
-// route read entries the same way. 484751ee0ddb (the releases before this one) lacks the watcher
-// that parks member slots whose name does not resolve yet: ProxySQL keeps health-checking an
-// unresolvable name, as it always did, until the proxy is replaced.
-var compatibleProxySQLConfigs = []string{
+// readRouteProxySQLConfigs are earlier ProxySQL script versions that route hostgroup 30 read
+// entries the same way as the current script, so the read-route pass keeps maintaining them
+// until an explicit deployment upgrades the proxy. 484751ee0ddb predates deterministic
+// OFFLINE_HARD pre-provisioned slots and quiet health-probe logging.
+var readRouteProxySQLConfigs = []string{
 	"# berth-mysql-proxy 484751ee0ddb",
 }
 
 // ProxyConfigCurrent reports whether a proxy that reports the configuration version got
-// (proxy_config) serves svc as it is configured: the current version, or a compatible earlier
-// one with the same pooling mode.
+// (proxy_config) is up to date for svc during deployment: the current version, or an explicitly
+// compatible earlier one with the same pooling mode.
 func ProxyConfigCurrent(svc *core.Service, got string) bool {
 	want := ServiceProxyConfigVersion(svc)
 	if got == want {
@@ -308,16 +315,38 @@ func ProxyConfigCurrent(svc *core.Service, got string) bool {
 	if got == "" {
 		return false
 	}
-	switch svc.Source.DatabaseKind {
-	case "postgres":
+	if svc.Source.DatabaseKind == "postgres" {
 		mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
 		for _, c := range compatiblePgBouncerConfigs {
 			if got == c+mode {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// ProxyReadRouteCompatible reports whether a proxy reporting got (proxy_config) supports the
+// current read-entry contract so the read-route pass can keep updating its read targets while
+// waiting for an explicit redeploy to upgrade it.
+func ProxyReadRouteCompatible(svc *core.Service, got string) bool {
+	if ProxyConfigCurrent(svc, got) {
+		return true
+	}
+	if got == "" {
+		return false
+	}
+	switch svc.Source.DatabaseKind {
+	case "postgres":
+		want := ServiceProxyConfigVersion(svc)
+		mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
+		for _, c := range readRoutePgBouncerConfigs {
+			if got == c+mode {
+				return true
+			}
+		}
 	case "mysql":
-		return slices.Contains(compatibleProxySQLConfigs, got)
+		return slices.Contains(readRouteProxySQLConfigs, got)
 	}
 	return false
 }
@@ -809,20 +838,30 @@ no_ctl() { case "$1" in *"$nl"*|*"$cr"*) echo "invalid control character in data
 no_ctl "${MYSQL_ROOT_PASSWORD:-}"
 no_ctl "${MYSQL_USER:-}"
 no_ctl "${MYSQL_PASSWORD:-}"
+case "${BERTH_SLUG:-}" in ''|*[!a-z0-9-]*) echo "invalid slug" >&2; exit 1 ;; esac
+members="${BERTH_MYSQL_MEMBERS:-0}"
+case "$members" in ''|*[!0-9,]*) echo "invalid BERTH_MYSQL_MEMBERS" >&2; exit 1 ;; esac
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 umask 077
 servers=""
 i=0
 while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
-	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, max_connections=1000 },"
-	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=` + proxysqlReadHG + `, max_connections=1000 },"
+	case ",$members," in
+	*",$i,"*)
+		servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, max_connections=1000 },"
+		servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=` + proxysqlReadHG + `, max_connections=1000 },"
+		;;
+	*)
+		servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, status=\"OFFLINE_HARD\", max_connections=1000 },"
+		;;
+	esac
 	i=$((i + 1))
 done
 # log_unhealthy_connections=false: the runtime health probe connects, reads the greeting and
 # leaves without logging in, which ProxySQL logs as "Closing unhealthy client connection ...
 # user 'unknown'" every probe. hostgroup_manager_verbose=0: every LOAD MYSQL SERVERS TO RUNTIME
-# (the read-route refresh every few minutes, the watcher below) dumped about 125 lines of server
-# tables at the default 1; 0 keeps the one-line notice.
+# (the read-route refresh and scale events) dumped about 125 lines of server tables at the
+# default 1; 0 keeps the one-line notice.
 cat > /etc/proxysql.cnf <<EOF
 # @CONFIG@
 datadir="/var/lib/proxysql"
@@ -876,62 +915,6 @@ ext=$!
 sleep 1
 kill -0 "$ext"
 fi
-# Pre-provisioned slots whose alias has never resolved are parked OFFLINE_HARD: the monitor skips
-# them (ProxySQL monitors only servers that are not OFFLINE_HARD), so a database with fewer
-# members than slots does not log connect and read_only errors for names that do not exist. The
-# first time an alias resolves its slot goes back ONLINE and stays so (a member that later goes
-# away is handled by the monitor exactly as before). The watcher only moves slots between those
-# two states, so when it cannot run (no getent or mysql client, admin not answering) every slot
-# stays ONLINE, the previous behaviour. Membership changes still need no proxy restart.
-# A failed sleep (a signal, memory pressure) only skips a wait: the watcher ends when the admin
-# interface has not answered for good (30 passes), and whenever it ends it puts every slot it
-# parked back ONLINE (EXIT trap), so a slot is never left parked with nobody to unpark it.
-berth_park_missing() {
-	set +e
-	command -v getent >/dev/null 2>&1 || return 0
-	command -v mysql >/dev/null 2>&1 || return 0
-	command -v sleep >/dev/null 2>&1 || return 0
-	admin() { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h 127.0.0.1 -P 6032 -uberth --connect-timeout=3 --batch --skip-column-names -e "$1"; }
-	until admin 'SELECT 1' >/dev/null 2>&1; do sleep 1 || :; done
-	seen=" "
-	parked=" "
-	berth_unpark() {
-		for i in $parked; do
-			admin "UPDATE mysql_servers SET status='ONLINE' WHERE hostname='$BERTH_SLUG--m$i' AND status='OFFLINE_HARD';" >/dev/null 2>&1
-		done
-		[ "$parked" = " " ] || admin 'LOAD MYSQL SERVERS TO RUNTIME;' >/dev/null 2>&1
-	}
-	trap berth_unpark EXIT
-	gone=0
-	while :; do
-		i=0
-		while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
-			h="$BERTH_SLUG--m$i"
-			case "$seen" in
-			*" $i "*) ;;
-			*)
-				if getent hosts "$h" >/dev/null 2>&1; then
-					case "$parked" in
-					*" $i "*)
-						if admin "UPDATE mysql_servers SET status='ONLINE' WHERE hostname='$h' AND status='OFFLINE_HARD'; LOAD MYSQL SERVERS TO RUNTIME;" >/dev/null 2>&1; then seen="$seen$i "; fi ;;
-					*) seen="$seen$i " ;;
-					esac
-				else
-					case "$parked" in
-					*" $i "*) ;;
-					*)
-						if admin "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname='$h' AND status='ONLINE'; LOAD MYSQL SERVERS TO RUNTIME;" >/dev/null 2>&1; then parked="$parked$i "; fi ;;
-					esac
-				fi ;;
-			esac
-			i=$((i + 1))
-		done
-		sleep 2 || :
-		if admin 'SELECT 1' >/dev/null 2>&1; then gone=0; else gone=$((gone + 1)); fi
-		[ "$gone" -lt 30 ] || return 0
-	done
-}
-berth_park_missing &
 exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 
 // AgentSearchDomain is the agent forwarder's DNS domain (vipdns.SearchDomain), which it adds to
