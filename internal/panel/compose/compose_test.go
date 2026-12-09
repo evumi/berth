@@ -467,3 +467,29 @@ func TestParsePortVariableWarning(t *testing.T) {
 		})
 	}
 }
+
+func TestComposeKindExtension(t *testing.T) {
+	doc := `
+services:
+  rpc:
+    image: grpc:1
+    ports: ["50051"]
+    x-berth-kind: grpc
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:50051/health"]
+  web:
+    image: nginx:1.27
+    ports: ["8080"]
+`
+	p := parse(t, doc, Options{})
+	rpc, web := find(p, "rpc"), find(p, "web")
+	if rpc.Service.Kind != core.ServiceGRPC || rpc.Service.Health.Path != "" || rpc.Service.Port != 50051 {
+		t.Fatalf("grpc service: %+v", rpc.Service)
+	}
+	if web.Service.Kind != core.ServiceHTTP {
+		t.Fatalf("default kind %q", web.Service.Kind)
+	}
+	if _, err := Parse(context.Background(), []byte("services:\n  a:\n    image: a:1\n    ports: [\"1\"]\n    x-berth-kind: tcp\n"), Options{}); err == nil || !strings.Contains(err.Error(), "x-berth-kind") {
+		t.Fatalf("bad kind: %v", err)
+	}
+}

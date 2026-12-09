@@ -191,3 +191,54 @@ func TestRenderEdgeHealthTimeout(t *testing.T) {
 		t.Fatalf("timeouts %v", got)
 	}
 }
+
+// Health checks (Traefik's and the edge's) send the service's public hostname as Host, the
+// same one the agent's probe uses, so an app that validates Host keeps its backends.
+func TestRenderHealthCheckHost(t *testing.T) {
+	in := edgeInput()
+	r, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, h := range r.Edge.Hosts {
+		if !h.Wake {
+			got[h.Host] = h.HealthHost
+		}
+	}
+	if got["shop.example.org"] != "shop.example.org" || got["web-pr-1.acme.preview.example.com"] != "web-pr-1.acme.preview.example.com" || got["api.example.org"] != "" {
+		t.Fatalf("edge health hosts %v", got)
+	}
+
+	// Traefik's check: the production web service has a custom domain, the preview one a generated host.
+	in = edgeInput()
+	in.Edge = nil
+	for _, env := range []string{"env_prod", "env_pr1"} {
+		want := map[string]string{"env_prod": "shop.example.org", "env_pr1": "web-pr-1.acme.preview.example.com"}[env]
+		out, err := Render(in, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(out.YAML), "hostname: "+want+"\n") {
+			t.Errorf("%s: traefik health check lacks hostname %s:\n%s", env, want, out.YAML)
+		}
+	}
+	if strings.Contains(string(mustRender(t, in).YAML), "hostname: api.example.org") {
+		t.Errorf("a service without a health path has no check, so no hostname")
+	}
+
+	// A wildcard domain is no Host a request carries: no hostname.
+	in.Domains = []core.Domain{{ID: "dom_w", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_prod", Hostname: "*.example.org"}}
+	if strings.Contains(string(mustRender(t, in).YAML), "hostname:") {
+		t.Error("wildcard domain became a health check hostname")
+	}
+}
+
+func mustRender(t *testing.T, in Input) *Rendered {
+	t.Helper()
+	r, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}

@@ -337,9 +337,10 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			bs = append(bs, &backend{addr: u.Host, weight: w, node: b.GetNodeId(), region: b.GetRegion()})
 		}
 		p := s.pools[host]
-		if p == nil || !p.same(bs, h.GetHealthPath()) {
+		if p == nil || !p.same(bs, h.GetHealthPath(), h.GetHealthHost()) {
 			old := p
 			p = newPool(bs, h.GetHealthPath())
+			p.host = h.GetHealthHost()
 			if old != nil {
 				p.inherit(old)
 			}

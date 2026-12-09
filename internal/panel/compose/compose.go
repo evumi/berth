@@ -72,6 +72,18 @@ type Planned struct {
 // Values returns the variable values to store (callers encrypt them immediately).
 func (p *Planned) Values() map[string]string { return p.values }
 
+// SetVariable stores key=value for the service unless the service already has the key.
+func (p *Planned) SetVariable(key, value string) {
+	if _, ok := p.values[key]; ok {
+		return
+	}
+	if p.values == nil {
+		p.values = map[string]string{}
+	}
+	p.values[key] = value
+	p.Variables = sortedKeys(p.values)
+}
+
 // Plan is the result of Parse: services in creation order (dependencies first) and warnings.
 type Plan struct {
 	Services []*Planned `json:"services"`
@@ -560,6 +572,21 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			fail("x-berth-otel: " + err.Error())
 		} else {
 			svc.OTel = otelCfg
+		}
+	}
+	if raw, ok := sc.Extensions["x-berth-kind"]; ok && raw != nil {
+		switch kind, _ := raw.(string); kind {
+		case "grpc":
+			svc.Kind = core.ServiceGRPC
+			if svc.Health.Path != "" {
+				// grpc services are checked with grpc.health.v1, never a path.
+				warn("healthcheck", "x-berth-kind: grpc services are checked with grpc.health.v1; the HTTP health path is dropped")
+				svc.Health.Path = ""
+			}
+		case "http":
+			svc.Kind = core.ServiceHTTP
+		default:
+			fail("x-berth-kind must be grpc or http")
 		}
 	}
 	files := mapConfigs(sc, project, &svc, fail)

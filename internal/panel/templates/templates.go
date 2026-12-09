@@ -832,23 +832,23 @@ func (in *Installer) resolveDatabases(ctx context.Context, os store.OrgStore, t 
 // never baked in: see databases.LinkExisting and ARCHITECTURE "template databases"), so any
 // ${<EnvPrefix>_...} reference in the file resolves to an empty string with a warning until
 // Install sets the real, live values afterward through the ordinary ServiceLink mechanism.
-func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, projectID string, given map[string]string, choices map[string]DatabaseChoice) (*compose.Plan, []plannedDB, error) {
+func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, projectID string, given map[string]string, choices map[string]DatabaseChoice) (*compose.Plan, []plannedDB, map[string]string, error) {
 	vars, err := t.Resolve(given)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	env := map[string]string{}
 	maps.Copy(env, vars)
 	resolved, err := in.resolveDatabases(ctx, os, t, projectID, choices)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var org *core.Org
 	var prodHost func(serviceID string) (string, error)
 	if len(resolved) > 0 {
 		environments, err := os.Environments(ctx, projectID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		prodEnvID := ""
 		for _, environment := range environments {
@@ -858,7 +858,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 			}
 		}
 		if prodEnvID == "" {
-			return nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
+			return nil, nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
 		}
 		prodHost = func(serviceID string) (string, error) {
 			// The database is only planned here, so no persisted DNS identity or live alias
@@ -874,7 +874,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		if org == nil {
 			o, err := os.Get(ctx)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			org = o
 		}
@@ -885,17 +885,17 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		db.Replicas = pd.spec.Replicas
 		db.Defaults()
 		if err := databases.Normalize(db); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if in.ValidateDatabase != nil {
 			if err := in.ValidateDatabase(db); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		c := databases.Generate(k.Name)
 		host, err := prodHost(db.ID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		p := pd.spec.EnvPrefix
 		env[p+"_HOST"], env[p+"_PORT"], env[p+"_USER"], env[p+"_PASSWORD"], env[p+"_NAME"] = host, strconv.Itoa(k.Port), c.User, c.Password, c.Database
@@ -904,8 +904,9 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	}
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+	t.keepDerivedSources(plan, vars)
 	for _, p := range plan.Services {
 		if t.Integration != nil && p.ComposeName == t.Integration.Service {
 			p.Service.Integration = t.Integration.Kind
@@ -925,18 +926,18 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 			}
 			p.Service.Defaults()
 			if r.Strategy != "" && p.Service.Strategy != r.Strategy {
-				return nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
+				return nil, nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
 			}
 		}
 	}
 	if err := t.applyDuckDB(plan, vars); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := in.applyRegistryCredentials(ctx, os, plan); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := in.Importer.Check(ctx, os, projectID, plan); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var existingServices []core.Service
 	for i := range resolved {
@@ -946,21 +947,55 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		}
 		for _, p := range plan.Services {
 			if p.Service.Slug == db.Slug {
-				return nil, nil, fmt.Errorf("template %s: database name clashes with a service: %w", t.ID, core.ErrInvalid)
+				return nil, nil, nil, fmt.Errorf("template %s: database name clashes with a service: %w", t.ID, core.ErrInvalid)
 			}
 		}
 		if existingServices == nil {
 			if existingServices, err = os.Services(ctx, projectID); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		for _, s := range existingServices {
 			if s.Slug == db.Slug {
-				return nil, nil, &compose.Error{Problems: []compose.Problem{{Service: db.Name, Message: "a service named " + db.Slug + " already exists in the project"}}}
+				return nil, nil, nil, &compose.Error{Problems: []compose.Problem{{Service: db.Name, Message: "a service named " + db.Slug + " already exists in the project"}}}
 			}
 		}
 	}
-	return plan, resolved, nil
+	return plan, resolved, env, nil
+}
+
+// keepDerivedSources stores the source of a derived variable (the plaintext behind a bcrypt
+// hash) on every service that receives the derived value, as a regular hidden variable, whether
+// or not the compose references it: otherwise the generated plaintext is stored nowhere and
+// nobody can sign in. A service that already has the key keeps its own value.
+func (t *Template) keepDerivedSources(plan *compose.Plan, vars map[string]string) {
+	for _, v := range t.Variables {
+		derived, plain := vars[v.Key], vars[v.From]
+		if !derivedGenerators[v.Generate] || derived == "" || plain == "" {
+			continue
+		}
+		for _, p := range plan.Services {
+			if receives(p, derived) {
+				p.SetVariable(v.From, plain)
+			}
+		}
+	}
+}
+
+// receives reports whether the planned service gets value in a variable, its command or its
+// entrypoint.
+func receives(p *compose.Planned, value string) bool {
+	for _, x := range p.Values() {
+		if strings.Contains(x, value) {
+			return true
+		}
+	}
+	for _, a := range [][]string{p.Service.Command, p.Service.Entrypoint} {
+		if strings.Contains(strings.Join(a, " "), value) {
+			return true
+		}
+	}
+	return false
 }
 
 // linkToPlanIndices returns, for each name in names, the plan.Services indices whose compose
@@ -1009,7 +1044,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		return in.installApp(ctx, orgID, projectID, by, t, given, dryRun)
 	}
 	os := in.Store.Org(orgID)
-	plan, planned, err := in.plan(ctx, os, t, projectID, given, dbChoices)
+	plan, planned, env, err := in.plan(ctx, os, t, projectID, given, dbChoices)
 	if err != nil {
 		return nil, err
 	}
@@ -1039,7 +1074,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		}
 	}
 	if dryRun {
-		res.Planned = plan.Services
+		res.Planned = redactPlanned(plan.Services, env)
 		for _, pd := range planned {
 			addPlanned(pd)
 		}

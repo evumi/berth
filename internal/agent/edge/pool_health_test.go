@@ -542,3 +542,38 @@ func TestCheckDialTimeoutIsConnect(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 }
+
+// The check sends the service's public hostname as Host; an app that answers it with an error
+// is asked again with the backend address, like the agent's probe.
+func TestCheckHostHeader(t *testing.T) {
+	var hosts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts = append(hosts, r.Host)
+		if r.Header.Get("User-Agent") != core.HealthUserAgent {
+			t.Errorf("user agent %q", r.Header.Get("User-Agent"))
+		}
+		if r.Host != "app.example.org" && r.URL.Query().Get("strict") == "1" {
+			w.WriteHeader(400)
+		}
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	c := &http.Client{}
+	if res := checkHost(context.Background(), c, addr, "/ready?strict=1", "app.example.org", time.Second); !res.ok || len(hosts) != 1 || hosts[0] != "app.example.org" {
+		t.Fatalf("host-validating app: %+v hosts %v", res, hosts)
+	}
+	hosts = nil
+	if res := checkHost(context.Background(), c, addr, "/ready", "", time.Second); !res.ok || hosts[0] != addr {
+		t.Fatalf("no hostname keeps the backend address: %+v %v", res, hosts)
+	}
+	// An app that rejects the public name but serves the backend address stays healthy.
+	rej := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "app.example.org" {
+			w.WriteHeader(400)
+		}
+	}))
+	defer rej.Close()
+	if res := checkHost(context.Background(), c, strings.TrimPrefix(rej.URL, "http://"), "/ready", "app.example.org", time.Second); !res.ok {
+		t.Fatalf("fallback to the backend address: %+v", res)
+	}
+}

@@ -35,6 +35,7 @@ type backend struct {
 // ones. When none is healthy the edge returns the platform availability page.
 type pool struct {
 	health   string
+	host     string // Host of the active check; "" sends the backend address
 	mu       sync.Mutex
 	timeout  time.Duration // active check timeout (pool.mu)
 	backends []*backend
@@ -57,8 +58,8 @@ func newPool(bs []*backend, healthPath string) *pool { return &pool{backends: bs
 
 // same reports whether the pool already has exactly these backends, so Apply keeps its
 // health state across tables.
-func (p *pool) same(bs []*backend, healthPath string) bool {
-	if p.health != healthPath || len(p.backends) != len(bs) {
+func (p *pool) same(bs []*backend, healthPath, host string) bool {
+	if p.health != healthPath || p.host != host || len(p.backends) != len(bs) {
 		return false
 	}
 	for i := range bs {
@@ -352,7 +353,7 @@ func (s *Server) healthLoop(ctx context.Context) {
 				}
 				go func(host string, p *pool, b *backend) {
 					defer func() { <-sem }()
-					res := check(ctx, client, b.addr, p.health, timeout)
+					res := checkHost(ctx, client, b.addr, p.health, p.host, timeout)
 					if ctx.Err() != nil {
 						p.release(b)
 						return
@@ -392,7 +393,14 @@ type checkResult struct {
 	took   time.Duration
 }
 
-func check(ctx context.Context, c *http.Client, addr, path string, timeout time.Duration) (res checkResult) {
+func check(ctx context.Context, c *http.Client, addr, path string, timeout time.Duration) checkResult {
+	return checkHost(ctx, c, addr, path, "", timeout)
+}
+
+// checkHost is check with a Host: tried first, for apps that refuse any other name. When the
+// app answers it with an error status the backend address is tried as Host, like the agent's
+// probe, so an app that was healthy without the name stays healthy. One timeout covers both.
+func checkHost(ctx context.Context, c *http.Client, addr, path, host string, timeout time.Duration) (res checkResult) {
 	start := time.Now()
 	defer func() { res.took = time.Since(start) }()
 	if path == "" || path[0] != '/' {
@@ -400,11 +408,25 @@ func check(ctx context.Context, c *http.Client, addr, path string, timeout time.
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if host != "" {
+		if r := checkOnce(ctx, c, addr, path, host); r.ok {
+			return r
+		} else if r.reason != "status" {
+			return r
+		}
+	}
+	return checkOnce(ctx, c, addr, path, "")
+}
+
+func checkOnce(ctx context.Context, c *http.Client, addr, path, host string) checkResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 	if err != nil {
 		return checkResult{reason: "connect"}
 	}
 	req.Header.Set("User-Agent", core.HealthUserAgent)
+	if host != "" {
+		req.Host = host
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		var ne net.Error

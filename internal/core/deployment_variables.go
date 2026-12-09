@@ -88,5 +88,9 @@ func PublicHostname(s *Service, envID string, domains []Domain) string {
 		return ""
 	}
 	public, _ := publicURLs(s, envID, domains)
-	return strings.TrimPrefix(public, "https://")
+	host := strings.TrimPrefix(public, "https://")
+	if strings.Contains(host, "*") {
+		return "" // a wildcard pattern is not a Host a request carries
+	}
+	return host
 }

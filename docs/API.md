@@ -2781,6 +2781,11 @@ process environment (unset variables become empty and are reported).
   compose-go; there is no shell). `entrypoint` replaces the image's entrypoint and `command` is
   its arguments; the image's default command is not used then, as in Compose. An empty
   `entrypoint: []` (clearing the image's) is not supported and is reported.
+- `x-berth-kind: grpc` on a service sets its `kind` to `grpc` (native gRPC through the ingress:
+  HTTP/2 with TLS at the ingress, h2c to the container, `grpc.health.v1` checks); `http` is the
+  default. Any other value is a 422. A compose `healthcheck` URL path is dropped for a grpc service
+  (reported), since grpc services are not checked with a path. The service needs a port
+  (`ports` or `expose`). Templates declare it in their `compose` document the same way.
 - `configs` with inline `content:` become the service's config files (see "Config files"
   under Variables): the short form puts the file at `/<name>` and the long form takes `target`,
   `mode` (default `0444`), `uid` and `gid`. `${VAR}` in `content` is interpolated like the rest

@@ -421,6 +421,12 @@ type healthCheck struct {
 	Path     string `yaml:"path"`
 	Interval string `yaml:"interval"`
 	Timeout  string `yaml:"timeout"`
+	// Hostname is sent as Host (empty: the backend address).
+	Hostname string `yaml:"hostname,omitempty"`
+	// FollowRedirects is always false: a 3xx answer is healthy, as for the agent's and the
+	// edge proxy's checks. Followed, a redirect to https://<public host>/ would send the check
+	// out through the public ingress instead of to the backend.
+	FollowRedirects bool `yaml:"followRedirects"`
 	// Headers are sent with every HTTP check: the fixed probe User-Agent, so an app can leave
 	// Traefik's checks out of its access log.
 	Headers map[string]string `yaml:"headers,omitempty"`
@@ -614,14 +620,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				if near, far := nearFar(in, in.NodeRegions[opt.NodeID], urls, backendNodes[k]); cluster[k] && len(near) > 0 && len(far) > 0 {
 					// A storage cluster pool with members in the ingress node's region and elsewhere:
 					// prefer the region, and cross it only for the share a weight leaves or when it is down.
-					hc := healthFor(sv, p.kind, opt)
+					hc := healthFor(sv, p.kind, opt, probeHost(in, sv, k.env))
 					d.HTTP.Services[name+"-near"] = service{LoadBalancer: lb(near, hc)}
 					d.HTTP.Services[name+"-far"] = service{LoadBalancer: lb(far, hc)}
 					d.HTTP.Services[name] = service{Weighted: &weighted{HealthCheck: &struct{}{}, Services: []weightedRef{
 						{Name: name + "-near", Weight: storageNearWeight}, {Name: name + "-far", Weight: storageFarWeight}}}}
 					expect = append(expect, name+"-far", name+"-near")
 				} else {
-					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
+					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(in, sv, k.env)))}
 				}
 			}
 			expect = append(expect, name)
@@ -654,7 +660,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			if split {
 				weight = p.weight * len(urls) * (m / count[p.weight])
 			}
-			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
+			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(in, sv, k.env)))}
 			w.Services = append(w.Services, weightedRef{Name: child, Weight: weight})
 			expect = append(expect, child)
 		}
@@ -919,6 +925,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 					}
 				}
 				h.HealthPath = sv.Health.Path
+				if sv.Health.Path != "" {
+					h.HealthHost = probeHost(in, sv, dm.EnvironmentID)
+				}
 				// The same timeout Traefik's check gets (healthFor); the agent defaults 0 to 2 s.
 				if sv.Health.Path != "" {
 					h.HealthTimeoutSeconds = int32(sv.Health.TimeoutSeconds)
@@ -1264,7 +1273,10 @@ func backendScheme(kind core.ServiceKind) string {
 }
 
 // healthFor is the Traefik health check of a pool of instances created as kind.
-func healthFor(sv core.Service, kind core.ServiceKind, opt Options) *healthCheck {
+//
+// host is the service's public hostname in the environment ("" for none): Traefik's check sends
+// it as Host, as the agent's probe does, so an app that validates Host keeps its backends.
+func healthFor(sv core.Service, kind core.ServiceKind, opt Options, host string) *healthCheck {
 	timeout := sv.Health.TimeoutSeconds
 	if timeout <= 0 {
 		timeout = 2
@@ -1282,8 +1294,19 @@ func healthFor(sv core.Service, kind core.ServiceKind, opt Options) *healthCheck
 		Path:     sv.Health.Path,
 		Interval: opt.HealthInterval.String(),
 		Timeout:  (time.Duration(timeout) * time.Second).String(),
+		Hostname: host,
 		Headers:  map[string]string{"User-Agent": core.HealthUserAgent},
 	}
+}
+
+// probeHost is the Host health checks of sv send in env: the same choice as the agent's probe
+// (core.PublicHostname). Empty without a domain there, so such a check keeps the backend address.
+func probeHost(in Input, sv core.Service, envID string) string {
+	h := core.PublicHostname(&sv, envID, in.Domains)
+	if !validHost.MatchString(h) {
+		return "" // routers skip such a host too; never put it in the document
+	}
+	return h
 }
 
 func hostRule(h string) string { return "Host(`" + h + "`)" }

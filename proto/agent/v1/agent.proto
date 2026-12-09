@@ -1804,6 +1804,9 @@ message EdgeHost {
   // Active check timeout: the service's health.timeout_seconds, as Traefik's check uses.
   // 0 (an older panel): 2 s. An older agent ignores the field and keeps its fixed 2 s.
   int32 health_timeout_seconds = 17;
+  // Host the active check sends (the service's public hostname, as the agent's own probe does).
+  // Empty: the backend address. An older agent ignores the field.
+  string health_host = 20;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
   // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.

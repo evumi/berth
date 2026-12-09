@@ -16,7 +16,8 @@
       "deployment": {
         "env_name": "production",
         "env_kind": "production"
-      }
+      },
+      "health_host": "shop.example.org"
     },
     {
       "host": "web-pr-1.acme.preview.example.com",
@@ -40,7 +41,8 @@
         "env_name": "pr-1",
         "env_kind": "preview",
         "status": "live"
-      }
+      },
+      "health_host": "web-pr-1.acme.preview.example.com"
     },
     {
       "host": "web-pr-2.acme.preview.example.com",

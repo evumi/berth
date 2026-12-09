@@ -12976,6 +12976,9 @@ type EdgeHost struct {
 	// Active check timeout: the service's health.timeout_seconds, as Traefik's check uses.
 	// 0 (an older panel): 2 s. An older agent ignores the field and keeps its fixed 2 s.
 	HealthTimeoutSeconds int32 `protobuf:"varint,17,opt,name=health_timeout_seconds,json=healthTimeoutSeconds,proto3" json:"health_timeout_seconds,omitempty"`
+	// Host the active check sends (the service's public hostname, as the agent's own probe does).
+	// Empty: the backend address. An older agent ignores the field.
+	HealthHost string `protobuf:"bytes,20,opt,name=health_host,json=healthHost,proto3" json:"health_host,omitempty"`
 	// Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
 	OtelRumJson []byte `protobuf:"bytes,18,opt,name=otel_rum_json,json=otelRumJson,proto3" json:"otel_rum_json,omitempty"`
 	// Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -13142,6 +13145,13 @@ func (x *EdgeHost) GetHealthTimeoutSeconds() int32 {
 		return x.HealthTimeoutSeconds
 	}
 	return 0
+}
+
+func (x *EdgeHost) GetHealthHost() string {
+	if x != nil {
+		return x.HealthHost
+	}
+	return ""
 }
 
 func (x *EdgeHost) GetOtelRumJson() []byte {
@@ -24657,7 +24667,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tEdgePurge\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x16\n" +
-	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\x84\a\n" +
+	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\xa5\a\n" +
 	"\bEdgeHost\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x15\n" +
 	"\x06org_id\x18\x02 \x01(\tR\x05orgId\x12\x15\n" +
@@ -24680,7 +24690,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x10geo_profile_json\x18\x0e \x01(\fR\x0egeoProfileJson\x12\x1b\n" +
 	"\tcache_off\x18\x0f \x01(\bR\bcacheOff\x12;\n" +
 	"\tanalytics\x18\x10 \x01(\v2\x1d.berth.agent.v1.EdgeAnalyticsR\tanalytics\x124\n" +
-	"\x16health_timeout_seconds\x18\x11 \x01(\x05R\x14healthTimeoutSeconds\x12\"\n" +
+	"\x16health_timeout_seconds\x18\x11 \x01(\x05R\x14healthTimeoutSeconds\x12\x1f\n" +
+	"\vhealth_host\x18\x14 \x01(\tR\n" +
+	"healthHost\x12\"\n" +
 	"\rotel_rum_json\x18\x12 \x01(\fR\votelRumJson\x12:\n" +
 	"\tredirects\x18\x13 \x03(\v2\x1c.berth.agent.v1.EdgeRedirectR\tredirects\x126\n" +
 	"\astorage\x18\xdc\x01 \x01(\v2\x1b.berth.agent.v1.EdgeStorageR\astorage\x123\n" +

@@ -159,3 +159,72 @@ func TestCategories(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// Nothing in the compose references ${ADMIN_PASSWORD}, yet the plaintext behind the hash must be
+// stored on the service that receives the hash, or nobody can sign in.
+func TestDerivedSourceStoredWhenUnreferenced(t *testing.T) {
+	ctx := context.Background()
+	doc := derivedHead + `compose: |
+  services:
+    app:
+      image: nginx:1.27
+      ports: ["8080"]
+      environment:
+        HASH: ${ADMIN_PASSWORD_HASH}
+    other:
+      image: nginx:1.27
+      environment:
+        UNRELATED: x
+variables:
+  - key: ADMIN_PASSWORD
+    description: {en: e, zh: z}
+    generate: password
+  - key: ADMIN_PASSWORD_HASH
+    description: {en: e, zh: z}
+    generate: bcrypt
+    from: ADMIN_PASSWORD
+`
+	ms, org, p, env, in := setup(t)
+	tpl, err := ParseCustom([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"ADMIN_PASSWORD": "correct horse"}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := map[string]map[string]bool{}
+	for _, s := range res.Services {
+		has[s.Slug] = map[string]bool{}
+	}
+	vars, _ := ms.Org(org).Variables(ctx, env.ID)
+	for _, v := range vars {
+		for _, s := range res.Services {
+			if v.ServiceID == s.ID {
+				has[s.Slug][v.Key] = true
+			}
+		}
+	}
+	if !has["app"]["ADMIN_PASSWORD"] || !has["app"]["HASH"] {
+		t.Fatalf("app variables %v: the plaintext source is missing", has["app"])
+	}
+	if has["other"]["ADMIN_PASSWORD"] {
+		t.Fatal("a service that gets no derived value received the source")
+	}
+}
+
+func TestTemplateDeclaresGRPCKind(t *testing.T) {
+	doc := derivedHead + "compose: |\n  services:\n    rpc:\n      image: a:1\n      ports: [\"50051\"]\n      x-berth-kind: grpc\n"
+	tpl, err := ParseCustom([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, org, p, _, inst := setup(t)
+	res, err := inst.Install(context.Background(), org, p.ID, "usr_x", tpl, nil, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Planned[0].Service.Kind != "grpc" {
+		t.Fatalf("kind %q", res.Planned[0].Service.Kind)
+	}
+}

@@ -132,3 +132,26 @@ func TestInstallCustomTemplate(t *testing.T) {
 		t.Fatal("no audit record")
 	}
 }
+
+// Hard rule 3: the dry run never returns a generated or supplied variable value; the plan shows
+// ${KEY} references in the command, entrypoint and environment instead.
+func TestCustomTemplateDryRunHidesValues(t *testing.T) {
+	_, w, _ := p2Harness(t)
+	path := "/orgs/" + w.orgA + "/projects/" + w.project + "/custom-template?dry_run=true"
+	doc := strings.Replace(customTemplateDoc, "      ports:", "      entrypoint: [\"/run\", \"--token=${API_TOKEN}\"]\n      command: [\"serve\", \"--password\", \"${ADMIN_PASSWORD}\", \"--hash\", \"${ADMIN_PASSWORD_HASH}\"]\n      ports:", 1)
+	doc = strings.Replace(doc, "        ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH}\n", "        ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH}\n        TOKEN: ${API_TOKEN}\n", 1)
+	doc += "  - key: API_TOKEN\n    description: {en: e, zh: z}\n    generate: secret\n"
+	var dry importResult
+	r := w.owner.must(200, "POST", path, map[string]any{"template": doc, "variables": map[string]string{"ADMIN_PASSWORD": "correct horse battery"}}, &dry)
+	body := string(r.body)
+	if strings.Contains(body, "correct horse battery") || strings.Contains(body, "$2a$") || strings.Contains(body, "$2b$") {
+		t.Fatalf("dry run returned a variable value: %s", body)
+	}
+	if len(dry.Planned) != 1 {
+		t.Fatalf("planned %s", body)
+	}
+	svc := dry.Planned[0].Service
+	if strings.Join(svc.Command, " ") != "serve --password ${ADMIN_PASSWORD} --hash ${ADMIN_PASSWORD_HASH}" || strings.Join(svc.Entrypoint, " ") != "/run --token=${API_TOKEN}" {
+		t.Fatalf("command %v entrypoint %v", svc.Command, svc.Entrypoint)
+	}
+}
