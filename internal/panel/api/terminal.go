@@ -718,7 +718,7 @@ func endMessage(e core.TerminalEnd) string {
 	case "max_duration":
 		return "the terminal was closed after 1 hour"
 	case "no_shell":
-		return "no shell was found in the container"
+		return "no shell was found in the container; GET /orgs/{org}/instances/{instance}/diagnostics shows what the engine reports about it"
 	case "not_found":
 		return "the instance's container is not running"
 	case "output_overflow":

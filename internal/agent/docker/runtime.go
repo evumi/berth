@@ -495,6 +495,16 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 	}
 	opts := createOptions(req, r.backendIP, runtime)
 	r.engineLogConfig(opts.HostConfig)
+	if r.engine.EngineKind() == engine.Podman && len(req.GetVolumes()) > 0 {
+		user := req.GetUser()
+		if user == "" {
+			// The image's USER; an image that cannot be read keeps the default mounts.
+			if im, err := r.cli.ImageInspect(ctx, imgRef); err == nil && im.Config != nil {
+				user = im.Config.User
+			}
+		}
+		podmanOwnedVolumes(opts.HostConfig, req, user)
+	}
 	opts.Config.Image = imgRef // a pinned platform image found under another name: its id
 	withResolver(&opts, r.containerDNS(ctx, req.GetNetwork()))
 	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {

@@ -221,3 +221,44 @@ func TestImageVolumePaths(t *testing.T) {
 		t.Fatalf("paths %v", got)
 	}
 }
+
+// On Podman the volumes of a non-root container travel as "name:/path:U" binds (libpod then
+// keeps the container user as owner instead of copying the image directory's owner).
+func TestPodmanOwnedVolumes(t *testing.T) {
+	vols := []*agentpb.VolumeMount{{Name: "berth-a-data", MountPath: "/srv"}, {Name: "berth-a-cfg", MountPath: "/etc/app"}}
+	for _, tc := range []struct {
+		name      string
+		user      string // the service's run-as user
+		imageUser string // the image's USER
+		vols      []*agentpb.VolumeMount
+		wantBinds []string
+		wantMnts  int
+	}{
+		{name: "image user", imageUser: "node", vols: vols, wantBinds: []string{"berth-a-data:/srv:U", "berth-a-cfg:/etc/app:U"}},
+		{name: "numeric service user", user: "1000:1000", vols: vols, wantBinds: []string{"berth-a-data:/srv:U", "berth-a-cfg:/etc/app:U"}},
+		{name: "named service user", user: "node", vols: vols[:1], wantBinds: []string{"berth-a-data:/srv:U"}},
+		{name: "root", user: "0", vols: vols, wantMnts: 2},
+		{name: "service user root over a non-root image", user: "root", imageUser: "node", vols: vols, wantMnts: 2},
+		{name: "image runs as root (empty USER)", vols: vols, wantMnts: 2},
+		{name: "image USER 0:0", imageUser: "0:0", vols: vols, wantMnts: 2},
+		{name: "path the bind syntax cannot carry", imageUser: "node", vols: []*agentpb.VolumeMount{{Name: "v", MountPath: "/a:b"}}, wantMnts: 1},
+		{name: "name that is a path", imageUser: "node", vols: []*agentpb.VolumeMount{{Name: "/host", MountPath: "/a"}}, wantMnts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rq := &agentpb.RunContainer{InstanceId: "i", Name: "n", Image: "a:1", User: tc.user, Volumes: tc.vols}
+			hc := createOptions(rq, netip.Addr{}, "").HostConfig
+			user := tc.user
+			if user == "" {
+				user = tc.imageUser
+			}
+			podmanOwnedVolumes(hc, rq, user)
+			if strings.Join(hc.Binds, ",") != strings.Join(tc.wantBinds, ",") {
+				t.Fatalf("binds = %v, want %v", hc.Binds, tc.wantBinds)
+			}
+			if len(hc.Mounts) != tc.wantMnts {
+				t.Fatalf("mounts = %v, want %d left", hc.Mounts, tc.wantMnts)
+			}
+		})
+	}
+	podmanOwnedVolumes(nil, &agentpb.RunContainer{}, "node") // no panic
+}

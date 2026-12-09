@@ -293,6 +293,10 @@ func (m *meshRuntime) VolumeUsage(ctx context.Context, names []string) (map[stri
 	return m.rt().VolumeUsage(ctx, names)
 }
 
+func (m *meshRuntime) DiagnoseInstance(ctx context.Context, req *agentpb.DiagnoseInstance) (*agentpb.DiagnoseInstanceResult, error) {
+	return m.rt().DiagnoseInstance(ctx, req)
+}
+
 // The teardown commands must reach Docker through the runtime the agent really uses.
 var (
 	_ InstanceRemover     = (*meshRuntime)(nil)

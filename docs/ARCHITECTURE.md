@@ -4333,10 +4333,20 @@ API contract in API.md "Deleting a service or a project".
   engine version and are mapped through the daemon's user namespace. If the lookup or the
   extraction fails, the failure is logged and the volume stays root-owned. Never touched: a volume that existed, one with content (Docker's copy-up of the
   image directory already gave it the image's owner), one not owned by root, a container that
-  runs as root. Engine API only; no host path, shell or helper. Podman does the same itself
-  before the runtime starts (libpod `fixVolumePermissions`: a new, empty named volume is
-  chowned to the container's user, then takes the owner of the image directory if it exists), so
-  the agent skips it there, runsc included (this hand-over is Docker-only); a rootless Docker is skipped too (not verified there). Failure is logged and never fails the start. A volume created
+  runs as root. Engine API only; no host path, shell or helper. On Podman the
+  archive step would be overwritten: at start libpod `fixVolumePermissions` chowns a new, empty
+  named volume to the container's user and then, unless the mount has the `U` option, chowns it
+  again to the owner of the mount target in the image (root for most images, which is the
+  `Permission denied`). So on Podman the agent sends the named volumes of a container whose
+  effective user (the service's `user`, else the image's `USER`) is not root as `Binds` entries
+  `name:/path:U` instead of `Mounts` (the compat API carries `U` only there; the name is always
+  an agent-generated volume name, never a path). A container that runs as root keeps plain
+  mounts, so images that start as root and drop privileges to the owner of their data
+  directory still get a volume owned like that directory;
+  libpod resolves the user itself and chowns only a never-used volume that is empty or just
+  copied up, so existing data and owners stay (a volume Podman already marked as chowned, for
+  example one a start before this change left root-owned, stays root-owned). Unverified on a
+  real Podman at the time of writing. A rootless Docker is skipped too (not verified there). Failure is logged and never fails the start. A volume created
   before this behaviour exists, or by a failed earlier start whose chown did not happen, stays
   root-owned: run the image as root with `user: "0"` or recreate the volume.
 - **Linked services**: the link variables a deleted database set on them (`LinkKeys`) are

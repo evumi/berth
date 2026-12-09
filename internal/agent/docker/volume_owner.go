@@ -15,6 +15,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
@@ -43,9 +44,42 @@ import (
 //
 // What is never touched: a volume that existed before this start (existing data and owners
 // stay), a volume with any content (Docker's copy-up put it there), a volume whose root is not
-// owned by root:root. Podman does the equivalent itself before the runtime starts (libpod
-// fixVolumePermissions: a new, empty named volume is chowned to the container's user), so the
-// agent leaves it alone there, and also on a rootless Docker, whose daemon cannot do it.
+// owned by root:root. On a rootless Docker the daemon cannot do it, so the agent leaves it alone.
+//
+// Podman has its own mechanism, which this archive step cannot beat. At container init (start)
+// libpod's fixVolumePermissions chowns a new, empty named volume to the container user and then,
+// unless the mount has the U option, chowns it again to the owner of the mount target in the
+// image (and copies its mode), so for a target that exists in the image as root the volume
+// ends up root-owned and a later extraction is overwritten. With U the second step is skipped.
+// podmanOwnedVolumes therefore passes the volumes as named-volume binds with U on Podman. The
+// decision stays libpod's: it chowns only a volume that has never been used and is empty (or
+// was just copied up), as the container's resolved user, so existing data and owners stay.
+
+// podmanOwnedVolumes moves the named volumes of a Podman container from HostConfig.Mounts to
+// HostConfig.Binds with the U option ("name:/path:U"), the only way the Docker-compatible API
+// carries that option. A volume name is never a path (the agent generates it), and a mount path
+// the bind syntax cannot carry stays a plain mount. user is the container's effective user (the
+// service's run-as user, else the image's USER): only a non-root one gets U. A container that
+// runs as root (an empty USER included) keeps libpod's default, under which a new volume takes
+// the owner of the image's directory: images that start as root and drop privileges (gosu to
+// the owner of their data directory) rely on that.
+func podmanOwnedVolumes(hc *container.HostConfig, req *agentpb.RunContainer, user string) {
+	if hc == nil || user == "" || core.RunUserIsRoot(user) {
+		return
+	}
+	for _, v := range req.GetVolumes() {
+		n, p := v.GetName(), v.GetMountPath()
+		if n == "" || strings.ContainsAny(n, ":,/.") || !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ":,") {
+			continue
+		}
+		i := slices.IndexFunc(hc.Mounts, func(m mount.Mount) bool { return m.Type == mount.TypeVolume && m.Source == n && m.Target == p })
+		if i < 0 {
+			continue
+		}
+		hc.Mounts = slices.Delete(hc.Mounts, i, i+1)
+		hc.Binds = append(hc.Binds, n+":"+p+":U")
+	}
+}
 
 // newVolumes returns the named volumes of req that do not exist yet (create makes them).
 func (r *Runtime) newVolumes(ctx context.Context, req *agentpb.RunContainer) map[string]bool {
