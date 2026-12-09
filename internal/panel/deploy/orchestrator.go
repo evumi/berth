@@ -300,6 +300,7 @@ type Orchestrator struct {
 	flushLocks map[string]*sync.Mutex   // one queue run per node at a time; later callers wait
 	loaded     chan struct{}            // closed once Run has loaded the persisted cleanup queue
 	waiting    map[string]bool          // deployments told they wait for a node
+	queuedWhy  map[string]string        // deployment id -> the queued-state reason last put on its timeline
 	offline    map[string]*time.Timer   // node -> pending failover (P1)
 	failovers  map[string]*failoverAttempt
 	withdrawn  map[string]bool // nodes whose backends a disconnect took out of the routes
@@ -324,6 +325,7 @@ type Orchestrator struct {
 
 	recoverMu  sync.Mutex           // taken before mu, never while holding it
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
+	exitLogs   map[string]*exitLog  // instance id -> recorded exits (exits.go), guarded by recoverMu
 
 	fw forwarderState // cluster_forwarder.go
 	rr readRouteState // readroute.go
@@ -357,7 +359,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
-		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
+		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{}, queuedWhy: map[string]string{},
 		kept: map[string]keptInst{}, runs: map[string]*run{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
 		recoveries:    map[string]*recovery{},
@@ -465,6 +467,20 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		}
 		return
 	}
+	if len(pairs) < 500 {
+		// A deployment that left the queue without a run (the user cancelled it) keeps no entry.
+		queued := make(map[string]bool, len(pairs))
+		for _, p := range pairs {
+			queued[p[1]] = true
+		}
+		o.mu.Lock()
+		for id := range o.queuedWhy {
+			if !queued[id] {
+				delete(o.queuedWhy, id)
+			}
+		}
+		o.mu.Unlock()
+	}
 	groups := map[string][]*core.Deployment{}
 	for _, p := range pairs {
 		d, err := o.store.Org(p[0]).Deployment(ctx, p[1])
@@ -504,14 +520,32 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 			}
 		}
 		o.mu.Lock()
-		busy := o.active[k] != nil || o.heldLocked(newest.ServiceID, newest.EnvironmentID)
-		full := len(o.active)-o.parked >= o.cfg.Concurrency
+		held := o.heldLocked(newest.ServiceID, newest.EnvironmentID)
+		cur := o.active[k]
+		busy := cur != nil || held
+		own := cur != nil && cur.dep == newest.ID // its own run, which has not left "queued" yet
+		running := len(o.active) - o.parked
+		full := running >= o.cfg.Concurrency
 		if busy || full || ctx.Err() != nil {
 			o.mu.Unlock()
+			if ctx.Err() == nil {
+				switch {
+				case held:
+					o.noteQueued(ctx, newest, "held", "Waiting: this service or environment is being stopped, moved or deleted; the deployment starts when that is done.")
+				case own:
+				case cur != nil && cur.recovery:
+					o.noteQueued(ctx, newest, "recovery", "Waiting: a health check or restart of this service is in progress; the deployment starts when it is done.")
+				case busy:
+					o.noteQueued(ctx, newest, "busy", "Waiting for the deployment of this service that is already running to finish; deployments of one service run one at a time.")
+				default:
+					o.noteQueued(ctx, newest, "slots", fmt.Sprintf("Waiting for a free deployment slot: %d of %d deployments are running (the panel runs at most %d at once). This one starts as soon as one finishes.", running, o.cfg.Concurrency, o.cfg.Concurrency))
+				}
+			}
 			continue
 		}
+		delete(o.queuedWhy, newest.ID)
 		wctx, cancel := context.WithCancelCause(ctx)
-		ar := &activeRun{cancel: cancel, done: make(chan struct{})}
+		ar := &activeRun{cancel: cancel, done: make(chan struct{}), dep: newest.ID}
 		o.active[k] = ar
 		delete(o.waiting, newest.ID)
 		o.wg.Add(1)
@@ -521,6 +555,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 			defer func() {
 				o.mu.Lock()
 				delete(o.active, k)
+				delete(o.queuedWhy, d.ID)
 				o.mu.Unlock()
 				cancel(nil)
 				close(ar.done)
@@ -543,11 +578,26 @@ func (o *Orchestrator) noteWaiting(ctx context.Context, d *core.Deployment) {
 	}
 }
 
+// noteQueued puts the reason a deployment is still queued on its timeline, once per reason, so
+// a long wait is explained without one entry per poll.
+func (o *Orchestrator) noteQueued(ctx context.Context, d *core.Deployment, why, msg string) {
+	o.mu.Lock()
+	seen := o.queuedWhy[d.ID] == why
+	o.queuedWhy[d.ID] = why
+	o.mu.Unlock()
+	if !seen {
+		o.event(ctx, o.store.Org(d.OrgID), d.ID, "", msg)
+	}
+}
+
 func (o *Orchestrator) cancelQueued(ctx context.Context, d *core.Deployment, newer string) {
 	os := o.store.Org(d.OrgID)
 	if err := os.UpdateDeploymentStatus(ctx, d.ID, core.DeployQueued, core.DeployCancelled, "", o.cfg.Now()); err != nil {
 		return
 	}
+	o.mu.Lock()
+	delete(o.queuedWhy, d.ID)
+	o.mu.Unlock()
 	o.event(ctx, os, d.ID, core.DeployCancelled, fmt.Sprintf("Cancelled because a newer deployment (%s) of this service was queued.", newer))
 	o.hub.publish(d.OrgID, d.ID, core.DeployUpdate{Status: core.DeployCancelled})
 }
@@ -645,7 +695,8 @@ func (o *Orchestrator) refresh(ctx context.Context) error {
 type activeRun struct {
 	cancel   context.CancelCauseFunc
 	done     chan struct{}
-	recovery bool // a container recovery (claimRecovery), not a deployment
+	recovery bool   // a container recovery (claimRecovery), not a deployment
+	dep      string // the deployment this run processes ("" for a recovery)
 }
 
 // bgGroup tracks background goroutines like sync.WaitGroup while allowing Add from zero

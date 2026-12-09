@@ -18,6 +18,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // One-off job containers (RunJob: Cron commands, pre-deploy commands). They are not instances:
@@ -98,6 +99,17 @@ func validateJob(req *agentpb.RunJob) error {
 	}
 	if _, ok := c.GetLabels()[LabelInstance]; ok {
 		return invalid("a job has no %s label", LabelInstance)
+	}
+	// The same checks as a service: an agent must not trust the stream (user, entrypoint and
+	// config files reach the engine as they are).
+	if !core.ValidRunUser(c.GetUser()) {
+		return invalid("user must be uid[:gid] or user[:group]")
+	}
+	if err := validateEntrypoint(c); err != nil {
+		return err
+	}
+	if err := validateConfigFiles(c); err != nil {
+		return err
 	}
 	return nil
 }
@@ -308,6 +320,11 @@ func (r *Runtime) createJob(ctx context.Context, c *agentpb.RunContainer, opts c
 		return "", fmt.Errorf("create container: %w", err)
 	}
 	if err := r.checkRuntime(ctx, res.ID, opts.HostConfig.Runtime); err != nil {
+		return "", err
+	}
+	// The service's config files, as for an instance (startStopped): before the start.
+	if err := r.copyConfigFiles(ctx, res.ID, c.GetConfigFiles()); err != nil {
+		_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		return "", err
 	}
 	return res.ID, nil

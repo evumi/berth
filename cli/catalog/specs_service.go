@@ -31,6 +31,7 @@ var serviceSpecs = []*spec{
 	{name: "service production", use: "Production status", method: "GET", path: svcP + "/production", scope: "services:read"},
 	{name: "service instances", use: "Running instances", method: "GET", path: svcP + "/instances", scope: "services:read", query: []qparam{envQuery}},
 	{name: "service terminal", use: "Open a shell in a running instance (scope terminal, step-up)", method: "GET", path: orgP + "/instances/{instance}/terminal", scope: "terminal", out: OutTerminal, aliases: []string{"ssh", "service ssh"}},
+	{name: "service diagnostics", use: "Read-only engine view of a running instance: state, exit code, image digest, command, mounts, ports, memory, CPU, processes; works without a shell in the image (scope terminal, step-up)", method: "GET", path: orgP + "/instances/{instance}/diagnostics", scope: "terminal"},
 	{name: "service metrics", use: "CPU, memory and network per instance (1-minute points)", method: "GET", path: svcP + "/metrics", scope: "services:read",
 		query: []qparam{envQuery, q("since", "since", "RFC 3339 start (default 1 h ago, at most 7 days)")}},
 	{name: "service build-integration", use: "GitHub Actions build integration (owner)", method: "GET", path: svcP + "/build/integration", scope: "services:read"},

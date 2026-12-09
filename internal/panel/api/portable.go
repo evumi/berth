@@ -263,7 +263,7 @@ type importReq struct {
 }
 
 type planItem struct {
-	Kind        string   `json:"kind"` // project | environment | service | variable | domain
+	Kind        string   `json:"kind"` // project | environment | service | variable | config_file | domain
 	Project     string   `json:"project"`
 	Environment string   `json:"environment,omitempty"`
 	Service     string   `json:"service,omitempty"`
@@ -933,9 +933,43 @@ func (im *importer) contents(ctx context.Context, dp *portable.Project, p *core.
 		if err := im.variables(ctx, dp, e, prod, ids); err != nil {
 			return err
 		}
+		if err := im.configFiles(ctx, dp, e, prod, ids); err != nil {
+			return err
+		}
 		if err := im.domains(ctx, dp, e, prod, ids); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// configFiles reports the config files the document lists. Their content is never exported, so
+// each one the target service does not have yet is skipped as missing, like a variable
+// without a value: the user adds it after the import (the service fails to start without it).
+func (im *importer) configFiles(ctx context.Context, dp *portable.Project, e *portable.Environment, prod *core.Environment, ids map[string]string) error {
+	have := map[[2]string]bool{}
+	for _, cf := range e.ConfigFiles {
+		it := im.add(planItem{Kind: "config_file", Project: dp.Slug, Environment: e.Name, Service: cf.Service, Name: cf.Path})
+		serviceID, ok := ids[cf.Service]
+		if !ok {
+			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "its service was not imported"
+			continue
+		}
+		if _, loaded := have[[2]string{serviceID, ""}]; !loaded {
+			files, err := im.os.ServiceFiles(ctx, prod.ID, serviceID)
+			if err != nil {
+				return err
+			}
+			have[[2]string{serviceID, ""}] = true
+			for _, f := range files {
+				have[[2]string{serviceID, f.Path}] = true
+			}
+		}
+		if have[[2]string{serviceID, cf.Path}] {
+			it.Status, it.Action = statusUnchanged, actionNone
+			continue
+		}
+		it.Status, it.Action, it.Reason = statusCreate, actionSkip, "the file lists the config file without its content; add it to the service after the import"
 	}
 	return nil
 }
@@ -968,7 +1002,7 @@ var lockedFields = []string{"volumes", "volume_overlap", "duckdb", "instance_add
 
 func serviceDetails(s *core.Service) map[string]any {
 	ps, _ := portable.FromService(s)
-	d := map[string]any{"source": ps.Source, "command": nonNil(ps.Command), "build": ps.Build, "port": ps.Port, "public": ps.Public}
+	d := map[string]any{"source": ps.Source, "command": nonNil(ps.Command), "entrypoint": nonNil(ps.Entrypoint), "user": ps.User, "build": ps.Build, "port": ps.Port, "public": ps.Public}
 	if len(s.ExtraPorts) > 0 {
 		d["extra_ports"] = slices.Clone(s.ExtraPorts)
 	}
@@ -1048,6 +1082,8 @@ func serverWarning(project, service, msg string) portable.Warning {
 func applySafe(cur *core.Service, want *core.Service) core.Service {
 	next := *cur
 	next.Command = slices.Clone(want.Command)
+	next.Entrypoint = slices.Clone(want.Entrypoint)
+	next.User = want.User
 	next.Volumes = slices.Clone(cur.Volumes)
 	next.DeploymentRegions = slices.Clone(cur.DeploymentRegions)
 	next.Name, next.Kind, next.Port, next.Public, next.Replicas, next.Strategy, next.Canary = want.Name, want.Kind, want.Port, want.Public, want.Replicas, want.Strategy, want.Canary

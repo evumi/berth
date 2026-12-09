@@ -86,6 +86,11 @@ func (s *Store) cascadeServiceLocked(id string) {
 			delete(s.variables, k)
 		}
 	}
+	for k, f := range s.serviceFiles {
+		if f.ServiceID == id {
+			delete(s.serviceFiles, k)
+		}
+	}
 	for k, d := range s.domains {
 		if d.ServiceID == id {
 			delete(s.domains, k)

@@ -252,13 +252,13 @@ func TestStorageCleanupImageProtection(t *testing.T) {
 		t.Fatalf("cross-org scope %+v", s)
 	}
 	r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, KeepImages: keep, OrgId: orgA, ServiceId: "svc_live"}, nil)
-	if !slices.Equal(f.removed, []string{"image:img_old"}) {
+	if !slices.Equal(f.removed, []string{"image:svc_live:dep_old"}) {
 		t.Fatalf("scoped removal %v", f.removed)
 	}
 	f.removed = nil
 	r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, KeepImages: keep}, nil)
 	slices.Sort(f.removed)
-	if !slices.Equal(f.removed, []string{"image:img_dangling", "image:img_old", "image:img_other"}) {
+	if !slices.Equal(f.removed, []string{"image:img_dangling", "image:svc_live:dep_old", "image:svc_other:dep_9"}) {
 		t.Fatalf("removed %v", f.removed)
 	}
 	if s := r.StorageCleanup(ctx, &agentpb.StorageCleanup{Images: true, OrgId: "Org-A", ServiceId: "x"}, nil); len(s.Warnings) == 0 {

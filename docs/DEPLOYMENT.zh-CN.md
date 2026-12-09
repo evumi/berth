@@ -887,6 +887,8 @@ sudo systemctl start berth-panel
 | 城市请求头（`X-Berth-Client-City`）不出现 | 平台 geo 设置里的 `city`、节点的 geo 状态（`city`、`city_database`）、节点日志里的 `GeoIP city database download failed` | City Lite（约 130 MB）是第二个下载，失败会按退避重试；国家请求头不依赖它。见 [GEO-ROUTING](GEO-ROUTING.zh-CN.md) |
 | WAF 节点显示 `rules_only` | 平台 WAF 页的节点状态和原因 | 没有插件可部署：用带 `berth-waf` 的发布包，或与面板版本一致的签名发布；期间自定义规则和限流仍然生效 |
 | 用户被两步验证拦在登录外 | 他们的恢复码；审计日志 | 用恢复码登录（每个只能用一次）。平台管理员可以为他们关闭两步验证（用户的“重置两步验证”，即 `DELETE /platform/accounts/users/{user}/two-factor`，需二次验证）；用户会收到邮件，并可再次开启 |
+| 容器带卷、内存上限接近 1 GiB，启动后不久被杀（`container.oom`），容器内 `free` 显示的已用内存比上限还多 | 服务的内存上限；应用是否映射大文件（LMDB：Meilisearch 及捆绑它的应用） | 调高内存上限（Meilisearch 给 3 GiB）；见下文“已知的 gVisor 行为” |
+| .NET 应用在 Docker 节点上启动即失败，报 `NetworkInformationException (95)` / `NetworkChange.CreateSocket` | 节点的容器引擎（Docker，不是 Podman） | 关闭应用的网络变化检测（Jellyfin：`JELLYFIN_DetectNetworkChange=false`）；见下文“已知的 gVisor 行为” |
 
 ### 升级后部署仍使用 HAProxy
 
@@ -949,6 +951,14 @@ scp haproxy.tar node:/tmp/ && ssh node docker load -i /tmp/haproxy.tar
 **升级前创建的 PgBouncer / ProxySQL。** 它们会在所属数据库的下一次部署中被替换一次（事件 `… is replaced (it was created before the agent resolver …)`）：
 先启动新连接池，再暂停旧的（正在执行的查询跑完；仅限事务模式的 PgBouncer 和 ProxySQL，会话模式的 PgBouncer 不暂停，会话在停止时结束），然后停止；旧连接池上的空闲客户端连接重连一次。之后，等环境里的服务都重新部署过，
 节点会在最后一个遗留容器消失 15 秒后撤掉该环境的 HAProxy envproxy。
+
+### 已知的 gVisor 行为
+
+节点有 gVisor（`runsc`）时，服务运行在它之下，有三处与普通 Docker 主机不同：
+
+- **卷上的内存映射文件按整段映射计入内存上限。** 第一次访问卷上被映射的文件，就按整个映射长度计费，而不是按实际访问的页，所以映射大文件的数据库（LMDB：Meilisearch 及捆绑它的应用；Qdrant 的磁盘模式和 ClickHouse 程度较轻）需要比普通 Docker 更大的内存上限，容器内 `free` 的数字也会虚高。卷上的 Meilisearch 空闲时 1 GiB 就会被杀，建索引时 2 GiB 也会被杀，3 GiB 能正常运行，建议给 3 GiB。宿主机为什么计入这么多内存尚未完全弄清；节点内存就是预算，小节点上每个节点放一个这样的服务。
+- **Docker 节点收不到网络变化通知。** Docker 节点上 netlink 路由套接字不能订阅（Podman 节点可以），.NET 的 `NetworkChange` 因此失败。Jellyfin：设置 `JELLYFIN_DetectNetworkChange=false`。
+- **ClickHouse 26.3** 需要设置 `skip_binary_checksum_checks`。
 
 ## 13. 下载受限环境
 

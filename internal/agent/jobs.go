@@ -139,7 +139,7 @@ func (d *dispatcher) runJob(ctx context.Context, id string, req *agentpb.RunJob)
 			vals = append(vals, v)
 		}
 	}
-	red := redact.New(vals)
+	red := redact.NewSplit(core.SplitLogValues(vals, c.GetEnv()))
 	jr, okJR := d.rt.(JobRunner)
 	if !okJR {
 		return &agentpb.CommandResult{Error: "one-off jobs are not available on this node"}

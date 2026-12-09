@@ -27,9 +27,12 @@ func (plainBox) Resolve(ctx context.Context, os store.OrgStore, envID, serviceID
 		return nil, nil, err
 	}
 	out := map[string]string{}
-	for _, v := range vars {
-		if v.ServiceID == "" || v.ServiceID == serviceID {
-			out[v.Key] = string(v.Ciphertext)
+	// Like the real box: the service's own values override environment-wide ones.
+	for pass := range 2 {
+		for _, v := range vars {
+			if (pass == 0 && v.ServiceID == "") || (pass == 1 && v.ServiceID == serviceID && serviceID != "") {
+				out[v.Key] = string(v.Ciphertext)
+			}
 		}
 	}
 	return out, nil, nil
@@ -95,7 +98,7 @@ func TestURLs(t *testing.T) {
 		"postgres": "postgres://app:p%40ss%2Fw%3Ard@db:5432/app?sslmode=disable",
 		"mysql":    "mysql://app:p%40ss%2Fw%3Ard@db:3306/app",
 		"redis":    "redis://app:p%40ss%2Fw%3Ard@db:6379/0",
-		"mongodb":  "mongodb://app:p%40ss%2Fw%3Ard@db:27017/?authSource=admin&replicaSet=rs0",
+		"mongodb":  "mongodb://app:p%40ss%2Fw%3Ard@db:27017/app?authSource=admin&replicaSet=rs0",
 	} {
 		got := URL(kind, "db", c)
 		if got != want {
@@ -340,5 +343,132 @@ func TestMongoLinkNamesReplicaSetOnlyWhenItRuns(t *testing.T) {
 	}
 	if u := link(t); !strings.Contains(u, "replicaSet=rs0") {
 		t.Fatalf("with members: %q", u)
+	}
+}
+
+func TestPasswordHasEveryCharacterClass(t *testing.T) {
+	for _, n := range []int{3, 8, 24, 32, 64} {
+		for range 5000 {
+			p := Password(n)
+			if len(p) != n {
+				t.Fatalf("len %d, want %d", len(p), n)
+			}
+			var upper, lower, digit bool
+			for _, c := range p {
+				switch {
+				case c >= 'A' && c <= 'Z':
+					upper = true
+				case c >= 'a' && c <= 'z':
+					lower = true
+				case c >= '0' && c <= '9':
+					digit = true
+				default:
+					t.Fatalf("non-alphanumeric %q in %q", c, p)
+				}
+			}
+			if !upper || !lower || !digit {
+				t.Fatalf("Password(%d) = %q lacks a character class", n, p)
+			}
+		}
+	}
+}
+
+// A MongoDB with an application database names it in every URL and in <PREFIX>_NAME; one without
+// (created before MongoDatabaseKey) keeps the URL it always had. The marker is the stored variable.
+func TestMongoApplicationDatabase(t *testing.T) {
+	legacy := Credentials{User: "root", Password: "pw", RootPassword: "pw"}
+	named := legacy
+	named.Database = "app"
+	for _, tc := range []struct {
+		name string
+		c    Credentials
+		url  string
+	}{
+		{"legacy", legacy, "mongodb://root:pw@db:27017/?authSource=admin&replicaSet=rs0"},
+		{"named", named, "mongodb://root:pw@db:27017/app?authSource=admin&replicaSet=rs0"},
+	} {
+		if got := LinkVariables("mongodb", "", "db", tc.c)["MONGODB_URL"]; got != tc.url {
+			t.Errorf("%s link %q, want %q", tc.name, got, tc.url)
+		}
+		p := PrefixedLinkVariables("mongodb", "MONGO", "db", 27017, tc.c)
+		if p["MONGO_NAME"] != tc.c.Database || !strings.HasPrefix(p["MONGO_URL"], "mongodb://root:pw@db:27017/"+tc.c.Database+"?authSource=admin") {
+			t.Errorf("%s prefixed %v", tc.name, p)
+		}
+		if got := SharedLinkVariables("mongodb", "", "gw", 7310, tc.c)["MONGODB_URL"]; got != "mongodb://root:pw@gw:7310/"+tc.c.Database+"?authSource=admin&directConnection=true" {
+			t.Errorf("%s gateway %q", tc.name, got)
+		}
+		// Stored variables round trip: the marker exists only when a name does.
+		vars := ServiceVariables("mongodb", tc.c)
+		if _, has := vars[MongoDatabaseKey]; has != (tc.c.Database != "") {
+			t.Errorf("%s stores %v", tc.name, vars)
+		}
+		vars["MONGO_INITDB_ROOT_USERNAME"] = "root"
+		back, ok := CredentialsFromEnv("mongodb", vars)
+		if !ok || back.Database != tc.c.Database {
+			t.Errorf("%s read back %+v", tc.name, back)
+		}
+	}
+	if g := Generate("mongodb"); g.Database != DefaultDatabaseName {
+		t.Errorf("a new MongoDB generates database %q", g.Database)
+	}
+	if URLTemplate("mongodb", "db", 27017) != "mongodb://root:"+PasswordPlaceholder+"@db:27017/?authSource=admin" ||
+		URLTemplateIn("mongodb", "db", 27017, "app") != "mongodb://root:"+PasswordPlaceholder+"@db:27017/app?authSource=admin" {
+		t.Error("URL templates")
+	}
+	for _, bad := range []string{"", "a/b", "a b", "a.b", "a$b", "a\"b"} {
+		if ValidateCredentialVariable("mongodb", MongoDatabaseKey, bad) == nil {
+			t.Errorf("database name %q accepted", bad)
+		}
+	}
+	if err := ValidateCredentialVariable("mongodb", MongoDatabaseKey, "my-app_2"); err != nil {
+		t.Error(err)
+	}
+}
+
+// The application database comes only from the MongoDB's own variable: an environment-wide
+// MONGO_INITDB_DATABASE (set for another container) is not its marker or its value.
+func TestMongoApplicationDatabaseIsServiceScoped(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	db := f.newDB(t, "mongodb")
+	put := func(serviceID, value string) {
+		v := core.Variable{ID: ids.New(ids.Variable), EnvironmentID: f.prod.ID, ProjectID: f.project.ID, ServiceID: serviceID, Key: MongoDatabaseKey, Ciphertext: []byte(value), Nonce: []byte("n")}
+		if err := f.os.SetVariable(ctx, &v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := func() Credentials {
+		c, err := f.m.ensureCredentials(ctx, f.os, db, f.prod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if c := got(); c.Database != "app" {
+		t.Fatalf("a new MongoDB names %q", c.Database)
+	}
+	if d, err := f.m.ApplicationDatabase(ctx, f.os, db, f.prod.ID); err != nil || d != "app" {
+		t.Fatalf("application database %q, %v", d, err)
+	}
+	// A MongoDB from before the marker, next to an environment-wide variable.
+	all, _ := f.os.Variables(ctx, f.prod.ID)
+	for _, v := range all {
+		if v.ServiceID == db.ID && v.Key == MongoDatabaseKey {
+			if err := f.os.DeleteVariable(ctx, v.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	put("", "shared")
+	if c := got(); c.Database != "" {
+		t.Fatalf("an environment-wide variable named the database %q", c.Database)
+	}
+	if d, err := f.m.ApplicationDatabase(ctx, f.os, db, f.prod.ID); err != nil || d != "" {
+		t.Fatalf("application database of a legacy MongoDB %q, %v", d, err)
+	}
+	// Its own variable wins over the environment-wide one.
+	put(db.ID, "shop")
+	if c := got(); c.Database != "shop" {
+		t.Fatalf("own variable ignored: %q", c.Database)
 	}
 }

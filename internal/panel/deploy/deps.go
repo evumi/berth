@@ -43,6 +43,14 @@ type ReservingPlacer interface {
 	ReservePlace(context.Context, int, core.Resources, []string, []string, bool) ([]core.Node, func(string, func() error) (bool, error), error)
 }
 
+// DiskPlacer knows each node's disk from its last heartbeat (the production scheduler
+// implements it). Without one placement does not look at disks and no disk warning is raised.
+type DiskPlacer interface {
+	// LowDisk reports whether the node's free disk is below the placement threshold, with the
+	// figures (total 0: the agent reports none, never low).
+	LowDisk(nodeID string) (totalMB, freeMB int, low bool)
+}
+
 // ArchPlacer knows worker architectures (the production scheduler implements it). Without one
 // builds are native and placement ignores architecture.
 type ArchPlacer interface {
@@ -69,6 +77,13 @@ type SecretResolver interface {
 	// Certificate private keys, encrypted with the master key (AAD = cert id).
 	SealCertKey(certID string, keyPEM []byte) (cipherText, nonce []byte, err error)
 	OpenCertKey(certID string, cipherText, nonce []byte) ([]byte, error)
+}
+
+// ServiceFileResolver is implemented by the SecretResolver that can decrypt a service's config
+// files (*secrets.Box). A resolver without it has no files to give; a service that has files
+// is then refused rather than started without them.
+type ServiceFileResolver interface {
+	ResolveServiceFiles(ctx context.Context, os store.OrgStore, envID, serviceID string) ([]core.ServiceFileContent, error)
 }
 
 // ImageRegistry is the panel's private registry (P1, internal/panel/registry). With one, builds

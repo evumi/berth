@@ -154,6 +154,7 @@ import type {
   ApiTokenPermission,
   ServiceWithStatus,
   ServiceInstance,
+  InstanceDiagnostics,
   DatabaseMembers,
   PromotionAssessment,
   PromotionOutcome,
@@ -196,6 +197,8 @@ import type {
   UpdateSettingsInput,
   UpdateStatus,
   User,
+  ServiceFile,
+  ServiceFileInput,
   Variable,
   VariableInput,
 } from './types'
@@ -844,6 +847,8 @@ export const api = {
   /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
   instances: (org: string, service: string, environment?: string) =>
     list<ServiceInstance>(`${o(org)}/services/${id(service)}/instances`, { environment }),
+  /** What the container engine reports about a running instance; needs nothing inside the image. */
+  instanceDiagnostics: (org: string, instance: string) => request<InstanceDiagnostics>(`${o(org)}/instances/${id(instance)}/diagnostics`),
   /** Members of a clustered database (primary and replicas) in an environment. */
   databaseMembers: (org: string, service: string, environment?: string) =>
     request<DatabaseMembers>(`${o(org)}/services/${id(service)}/members`, { query: { environment } }),
@@ -889,6 +894,12 @@ export const api = {
     request<{ id: string; value: string }>(`${o(org)}/environments/${id(env)}/variables/${id(variable)}/reveal`, { method: 'POST', signal }),
   putVariables: (org: string, env: string, items: VariableInput[]) =>
     request<List<Variable>>(`${o(org)}/environments/${id(env)}/variables`, { method: 'PUT', body: { items } }),
+  serviceFiles: (org: string, env: string, service: string) =>
+    list<ServiceFile>(`${o(org)}/environments/${id(env)}/services/${id(service)}/files`),
+  putServiceFile: (org: string, env: string, service: string, body: ServiceFileInput) =>
+    request<ServiceFile>(`${o(org)}/environments/${id(env)}/services/${id(service)}/files`, { method: 'PUT', body }),
+  deleteServiceFile: (org: string, env: string, service: string, file: string) =>
+    request<void>(`${o(org)}/environments/${id(env)}/services/${id(service)}/files/${id(file)}`, { method: 'DELETE' }),
   deleteVariable: (org: string, variable: string) =>
     request<void>(`${o(org)}/variables/${id(variable)}`, { method: 'DELETE' }),
   copyVariables: (org: string, env: string, body: { from_environment: string; keys: string[] }) =>

@@ -58,7 +58,7 @@ func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(L
 	if err != nil {
 		return err
 	}
-	red := redact.New(append(values, fv...))
+	red := containerRedactor(append(values, fv...), ins.Config.Env)
 
 	opts := client.ContainerLogsOptions{
 		ShowStdout: true, ShowStderr: true, Timestamps: true, Follow: req.GetFollow(),
@@ -97,6 +97,18 @@ func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(L
 		return fmt.Errorf("container logs: %w", err)
 	}
 	return nil
+}
+
+// containerRedactor matches values by substring, except the plain form of short values that the
+// container's env holds only under names without a secret marker (whole token, core.SplitLogValues).
+func containerRedactor(values, env []string) *redact.Redactor {
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return redact.NewSplit(core.SplitLogValues(values, m))
 }
 
 // envSecrets returns the values of the env keys listed in the redact-env label.

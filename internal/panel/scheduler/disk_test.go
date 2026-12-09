@@ -1,0 +1,223 @@
+package scheduler_test
+
+import (
+	"context"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/scheduler"
+)
+
+type nodes []core.Node
+
+func (n nodes) ListNodes(context.Context) ([]core.Node, error) { return n, nil }
+
+func newMem(t *testing.T, ns nodes) *memstore.Store {
+	t.Helper()
+	st := memstore.New()
+	for _, n := range ns {
+		n := n
+		if err := st.System().UpsertNode(context.Background(), &n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st
+}
+
+type diskUsage struct {
+	disk map[string][2]int // node -> total, free (MiB)
+	used map[string]int    // node -> memory in use (MiB); absent: unknown
+}
+
+func (diskUsage) Connected(string) bool { return true }
+func (u diskUsage) MemoryUsedMB(id string) (int, bool) {
+	v, ok := u.used[id]
+	return v, ok
+}
+func (diskUsage) Isolation(string) (bool, string) { return true, "" }
+
+func (u diskUsage) DiskMB(id string) (int, int, bool) {
+	d, ok := u.disk[id]
+	return d[0], d[1], ok
+}
+
+func workers(ids ...string) nodes {
+	var out nodes
+	for _, id := range ids {
+		out = append(out, core.Node{ID: id, Name: id, MemoryMB: 8192, CPUMilli: 4000, Worker: true, Status: core.NodeOnline})
+	}
+	return out
+}
+
+func TestPlaceAvoidsLowDisk(t *testing.T) {
+	ctx := context.Background()
+	full := [2]int{100 << 10, 1 << 10}
+	roomy := [2]int{100 << 10, 60 << 10}
+	tests := []struct {
+		name string
+		disk map[string][2]int
+		only []string
+		want []string
+	}{
+		{"a full node is passed over", map[string][2]int{"a": full, "b": roomy}, nil, []string{"b"}},
+		{"every node full: placement proceeds as before", map[string][2]int{"a": full, "b": full}, nil, []string{"a"}},
+		{"an agent without disk figures counts as roomy", map[string][2]int{"a": full}, nil, []string{"b"}},
+		{"pinned to the full node: not moved", map[string][2]int{"a": full, "b": roomy}, []string{"a"}, []string{"a"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := scheduler.New(workers("a", "b"), diskUsage{disk: tt.disk})
+			got, err := s.Place(ctx, 1, 100, tt.only)
+			if err != nil || !reflect.DeepEqual(ids(got), tt.want) {
+				t.Fatalf("placed %v, %v; want %v", ids(got), err, tt.want)
+			}
+		})
+	}
+}
+
+func TestReservePlaceAvoidsLowDiskButFallsBackOnCPU(t *testing.T) {
+	ctx := context.Background()
+	st := newMem(t, workers("a", "b"))
+	s := scheduler.New(st.System(), diskUsage{disk: map[string][2]int{"a": {100 << 10, 1 << 10}, "b": {100 << 10, 60 << 10}}})
+	s.SetReservationStore(st)
+	res := core.Resources{CPUMilli: 1000, CPURequestMilli: 1000, MemoryMB: 128}
+	got, release, err := s.ReservePlace(ctx, 1, res, nil, nil, false)
+	if err != nil || ids(got)[0] != "b" {
+		t.Fatalf("placed %v, %v; want b", ids(got), err)
+	}
+	// b's CPU budget (3600 of 4000) is used up by three more; the fourth falls back to the full node.
+	for range 2 {
+		if _, _, err := s.ReservePlace(ctx, 1, res, nil, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _, err = s.ReservePlace(ctx, 1, res, nil, nil, false)
+	if err != nil || ids(got)[0] != "a" {
+		t.Fatalf("placed %v, %v; want the full node a once b has no CPU room", ids(got), err)
+	}
+	release("", nil)
+}
+
+func TestPreferBreaksTiesOnly(t *testing.T) {
+	ctx := scheduler.WithPrefer(context.Background(), []string{"small"})
+	ns := nodes{
+		{ID: "big", MemoryMB: 16000, Worker: true, Status: core.NodeOnline},
+		{ID: "small", MemoryMB: 4000, Worker: true, Status: core.NodeOnline},
+	}
+	s := scheduler.New(ns, nil)
+	got, err := s.Place(ctx, 1, 100, nil)
+	if err != nil || ids(got)[0] != "small" {
+		t.Fatalf("one replica: %v, %v; want the preferred node over the one with more memory", ids(got), err)
+	}
+	got, err = s.Place(ctx, 2, 100, nil)
+	if err != nil || !reflect.DeepEqual(ids(got), []string{"small", "big"}) {
+		t.Fatalf("two replicas: %v, %v; want spreading kept", ids(got), err)
+	}
+	// A preferred node that does not fit is not chosen.
+	got, err = s.Place(ctx, 1, 5000, nil)
+	if err != nil || ids(got)[0] != "big" {
+		t.Fatalf("preferred node without room: %v, %v", ids(got), err)
+	}
+	// The preference never moves work onto a node that is out of the candidates.
+	got, err = s.Place(ctx, 1, 100, []string{"big"})
+	if err != nil || ids(got)[0] != "big" {
+		t.Fatalf("pinned: %v, %v", ids(got), err)
+	}
+}
+
+func TestPreferWithRegionsAndReservations(t *testing.T) {
+	ns := nodes{
+		{ID: "big", Region: "hk", MemoryMB: 16000, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "small", Region: "hk", MemoryMB: 4000, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "other", Region: "us", MemoryMB: 16000, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+	}
+	ctx := scheduler.WithPrefer(scheduler.WithRegions(context.Background(), []string{"hk"}), []string{"small"})
+	got, err := scheduler.New(ns, nil).Place(ctx, 1, 100, nil)
+	if err != nil || ids(got)[0] != "small" {
+		t.Fatalf("region placement: %v, %v", ids(got), err)
+	}
+	st := newMem(t, ns)
+	s := scheduler.New(st.System(), nil)
+	s.SetReservationStore(st)
+	got, release, err := s.ReservePlace(scheduler.WithPrefer(context.Background(), []string{"small"}), 1, core.Resources{CPUMilli: 100, MemoryMB: 128}, nil, nil, false)
+	if err != nil || ids(got)[0] != "small" {
+		t.Fatalf("reserved placement: %v, %v", ids(got), err)
+	}
+	release("", nil)
+}
+
+func TestLowDiskIsATieBreakNotAFilter(t *testing.T) {
+	ctx := context.Background()
+	full := [2]int{100 << 10, 1 << 10}
+	roomy := [2]int{100 << 10, 60 << 10}
+	disk := map[string][2]int{"a": full, "b": roomy}
+	// Two replicas keep spreading over both nodes although a is low.
+	got, err := scheduler.New(workers("a", "b"), diskUsage{disk: disk}).Place(ctx, 2, 100, nil)
+	if err != nil || !reflect.DeepEqual(sorted(ids(got)), []string{"a", "b"}) {
+		t.Fatalf("Place: %v, %v; want one replica on each node", ids(got), err)
+	}
+	st := newMem(t, workers("a", "b"))
+	s := scheduler.New(st.System(), diskUsage{disk: disk})
+	s.SetReservationStore(st)
+	got, release, err := s.ReservePlace(ctx, 2, core.Resources{CPUMilli: 100, MemoryMB: 128}, nil, nil, false)
+	if err != nil || !reflect.DeepEqual(sorted(ids(got)), []string{"a", "b"}) {
+		t.Fatalf("ReservePlace: %v, %v; want one replica on each node", ids(got), err)
+	}
+	release("", nil)
+	// Regions keep spreading: the only node of the second region is low.
+	ns := nodes{
+		{ID: "a", Region: "hk", MemoryMB: 8192, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "b", Region: "us", MemoryMB: 8192, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+	}
+	rctx := scheduler.WithRegions(ctx, []string{"hk", "us"})
+	got, err = scheduler.New(ns, diskUsage{disk: map[string][2]int{"b": full, "a": roomy}}).Place(rctx, 2, 100, nil)
+	if err != nil || !reflect.DeepEqual(sorted(ids(got)), []string{"a", "b"}) {
+		t.Fatalf("regions: %v, %v; want both regions used", ids(got), err)
+	}
+}
+
+func TestMemoryFitBeatsLowDiskAndPrefer(t *testing.T) {
+	ctx := context.Background()
+	full := [2]int{100 << 10, 1 << 10}
+	roomy := [2]int{100 << 10, 60 << 10}
+	ns := nodes{
+		{ID: "a", MemoryMB: 8192, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+		{ID: "b", MemoryMB: 8192, CPUMilli: 4000, Worker: true, Status: core.NodeOnline},
+	}
+	usage := diskUsage{disk: map[string][2]int{"a": full, "b": roomy}, used: map[string]int{"b": 8000}}
+	// b has a fine disk but 192 MB free; a is low with 8 GiB free for a 2 GiB copy.
+	got, err := scheduler.New(ns, usage).Place(ctx, 1, 2048, nil)
+	if err != nil || ids(got)[0] != "a" {
+		t.Fatalf("Place: %v, %v; want the node with the memory", ids(got), err)
+	}
+	st := newMem(t, ns)
+	s := scheduler.New(st.System(), usage)
+	s.SetReservationStore(st)
+	got, release, err := s.ReservePlace(ctx, 1, core.Resources{CPUMilli: 100, MemoryMB: 2048}, nil, nil, false)
+	if err != nil || ids(got)[0] != "a" {
+		t.Fatalf("ReservePlace: %v, %v; want the node with the memory", ids(got), err)
+	}
+	release("", nil)
+	// Prefer does not beat memory fit in ReservePlace: a runs the service but has 2.7 GiB free,
+	// b has 8 GiB, the copy needs 5 GiB.
+	usage = diskUsage{used: map[string]int{"a": 8192 - 2700}}
+	st = newMem(t, ns)
+	s = scheduler.New(st.System(), usage)
+	s.SetReservationStore(st)
+	got, release, err = s.ReservePlace(scheduler.WithPrefer(ctx, []string{"a"}), 1, core.Resources{CPUMilli: 100, MemoryMB: 5120}, nil, nil, false)
+	if err != nil || ids(got)[0] != "b" {
+		t.Fatalf("prefer vs memory: %v, %v; want b", ids(got), err)
+	}
+	release("", nil)
+	// With room on both, the preferred node still wins.
+	got, release, err = s.ReservePlace(scheduler.WithPrefer(ctx, []string{"a"}), 1, core.Resources{CPUMilli: 100, MemoryMB: 1024}, nil, nil, false)
+	if err != nil || ids(got)[0] != "a" {
+		t.Fatalf("prefer with room: %v, %v; want a", ids(got), err)
+	}
+	release("", nil)
+}
+
+func sorted(s []string) []string { out := slices.Clone(s); slices.Sort(out); return out }

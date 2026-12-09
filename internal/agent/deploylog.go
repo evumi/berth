@@ -228,7 +228,9 @@ func (d *dispatcher) checkHealthWithOutput(ctx context.Context, id string, req *
 			d.log.Debug("start-up output", "container", req.GetContainerId(), "err", err)
 		}
 	}()
-	h := d.health.Check(ctx, req)
+	// A restart of an exited container is part of the start-up output, in order with its lines.
+	hctx := health.WithNotice(ctx, func(msg string) { d.deployLine(ctx, id, false, []byte("[berth] "+msg+"\n")) })
+	h := d.health.Check(hctx, req)
 	grace := startupHealthyGrace
 	if !h.GetHealthy() {
 		grace = startupFailedGrace

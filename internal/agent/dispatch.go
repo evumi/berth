@@ -306,7 +306,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil || msg.GetSandboxFileOp() != nil || msg.GetSandboxUsage() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil || msg.GetDiagnoseInstance() != nil || msg.GetSandboxFileOp() != nil || msg.GetSandboxUsage() != nil {
 			keep = false
 		} // database rows, live sandbox stats, and sandbox file contents must not remain in the result cache; reports have their own
 		if isLogs {
@@ -472,7 +472,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 				vals = append(vals, string(f.GetContent()))
 			}
 		}
-		red := redact.New(vals)
+		red := redact.NewSplit(core.SplitLogValues(vals, req.GetEnv()))
 		if err := d.trustRegistry(req.GetRegistryAuth()); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}
@@ -569,6 +569,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_VolumeUsage:
 		return d.volumeUsage(ctx, c.VolumeUsage)
+
+	case *agentpb.PanelMessage_DiagnoseInstance:
+		return d.diagnoseInstance(ctx, c.DiagnoseInstance)
 
 	case *agentpb.PanelMessage_ExportVolume:
 		if d.volumes == nil {

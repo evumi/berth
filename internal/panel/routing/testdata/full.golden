@@ -147,7 +147,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-cffd32da637dde5a2d515df10b4c9887e2216cd335ac386ee7d5b567ac69044c:
+    berth-config-ed3e49ce5a8af0a04c86fa534f3ace10eddc9a480a9dba7bbf95bdbd4d01eb04:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1
@@ -187,6 +187,8 @@ http:
           path: /healthz
           interval: 10s
           timeout: 3s
+          headers:
+            User-Agent: berth-health/1
         serversTransport: berth-backends
   serversTransports:
     berth-backends:

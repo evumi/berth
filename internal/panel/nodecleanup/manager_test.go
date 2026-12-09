@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -355,5 +356,44 @@ func TestLogLimitsFromOlderSettings(t *testing.T) {
 	s.data[settingsKey] = []byte(`not json`)
 	if got := LogMaxBytes(context.Background(), s); got != 0 {
 		t.Fatalf("LogMaxBytes on a bad setting = %d, want the agent default", got)
+	}
+}
+
+func TestCleanImagesIsImageOnlyAndKeepsInFlightImages(t *testing.T) {
+	m, s, a := fixture(t)
+	if err := m.Put(context.Background(), Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	s.images = []string{"app:live", "app:in-flight"}
+	if err := m.CleanImages(context.Background(), "nod_a"); err != nil {
+		t.Fatal(err)
+	}
+	if a.count() != 1 {
+		t.Fatalf("calls = %d", a.count())
+	}
+	req := a.calls[0].GetNodeCleanup()
+	if req == nil || !req.PruneImages || len(req.KeepImages) != 2 || req.KeepImages[1] != "app:in-flight" {
+		t.Fatalf("request %+v", req)
+	}
+	if req.PruneBuildCache || req.PruneStoppedContainers || req.TempDirMaxAgeSeconds != 0 || req.LogMaxAgeSeconds != 0 || req.LogMaxBytes != 0 || req.ReportOrphanVolumes {
+		t.Fatalf("early cleanup must only prune images: %+v", req)
+	}
+	if _, err := s.SystemSetting(context.Background(), resultPrefix+"nod_a"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("early cleanup replaced the scheduled run's stored result")
+	}
+	if err := m.CleanImages(context.Background(), "nod_off"); err == nil || a.count() != 1 {
+		t.Fatalf("offline node: %v, calls %d", err, a.count())
+	}
+	s.protectErr = errors.New("db")
+	if err := m.CleanImages(context.Background(), "nod_a"); err == nil || a.count() != 1 {
+		t.Fatalf("without the keep list nothing may be pruned: %v, calls %d", err, a.count())
+	}
+}
+
+func TestCleanImagesDoesNothingWhileCleanupIsDisabled(t *testing.T) {
+	m, _, a := fixture(t)
+	// Defaults: node cleanup is off.
+	if err := m.CleanImages(context.Background(), "nod_a"); !errors.Is(err, diskguard.ErrCleanupDisabled) || a.count() != 0 {
+		t.Fatalf("err %v, calls %d; want ErrCleanupDisabled and no agent request", err, a.count())
 	}
 }

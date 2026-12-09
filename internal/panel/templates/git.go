@@ -222,11 +222,15 @@ func (in *Installer) installApp(ctx context.Context, orgID, projectID, by string
 				continue
 			}
 			selected := env.ID == target.ID
+			var fresh map[string]string
+			if !selected {
+				fresh = t.generatedValues()
+			}
 			for _, v := range t.Variables {
 				value := values[v.Key]
 				if !selected {
 					if v.Generate != "" {
-						value = generate(v.Generate)
+						value = fresh[v.Key]
 					} else if v.Default != nil {
 						value = *v.Default
 					} else {

@@ -111,6 +111,9 @@ export interface NodeResources {
   available: NullableResources
   last_seen: string | null
   capacity_reported_at: string | null
+  /** Data disk in MiB from the last heartbeat; null when not reported (offline node, older agent, older panel). */
+  disk_total_mb?: number | null
+  disk_free_mb?: number | null
 }
 
 export interface NodeResourceList {
@@ -459,6 +462,8 @@ export interface Service {
   drain_seconds: number
   stop_grace_seconds: number
   command?: string[]
+  /** Replaces the image’s entrypoint; the start command is then its arguments. Empty: the image’s. */
+  entrypoint?: string[]
   stateful: boolean
   volumes?: Volume[]
   /** Two copies may mount the volumes at once during a deploy (zero downtime). Never for databases. */
@@ -782,6 +787,7 @@ export type CreateServiceInput = Partial<
     | 'canary_percent'
     | 'resources'
     | 'command'
+    | 'entrypoint'
     | 'volumes'
     | 'stateful'
     | 'volume_overlap'
@@ -890,6 +896,8 @@ export interface Instance {
   backend_addr: string
   state: InstanceState
   weight: number
+  /** Why a healthy-state instance is failing right now (runtime probe, spent restarts, stopped outside Berth); absent when nothing is wrong. */
+  health_reason?: string
   created_at: string
 }
 
@@ -903,10 +911,60 @@ export interface ServiceInstance {
   state: 'starting' | 'healthy' | 'draining'
   /** False when an instance with a backend has no routing weight (withdrawn from traffic); absent when nothing is routed to it. */
   routed?: boolean
+  /** Why a healthy-state instance is failing right now; absent when nothing is wrong. */
+  health_reason?: string
   created_at: string
   /** Clustered databases: the member ordinal. Absent for proxies. */
   member?: number
   role?: 'primary' | 'replica' | 'syncing' | 'proxy'
+}
+
+/** GET /orgs/{org}/instances/{instance}/diagnostics: the engine's read-only view of a running instance. */
+export interface InstanceDiagnostics {
+  collected_at: string
+  /** The engine's state: running, restarting, exited, ... */
+  state: string
+  started_at?: string
+  finished_at?: string
+  restart_count: number
+  /** Last exit; present once the container has exited at least once. */
+  exit_code?: number
+  exit_message?: string
+  oom_killed: boolean
+  engine_error?: string
+  image: string
+  image_id?: string
+  repo_digests?: string[]
+  /** Redacted; absent when the agent could not load the values to redact. */
+  entrypoint?: string[]
+  command?: string[]
+  /** runsc (gVisor), runc, crun or empty. */
+  runtime?: string
+  mounts: DiagnosticMount[]
+  ports: DiagnosticPort[]
+  memory_usage_bytes?: number
+  /** 0: no memory limit. */
+  memory_limit_bytes: number
+  /** 1000 per core. */
+  cpu_milli?: number
+  process_titles?: string[]
+  processes?: string[][]
+  notes?: string[]
+}
+
+export interface DiagnosticMount {
+  target: string
+  kind: 'volume' | 'anonymous_volume' | 'tmpfs' | 'bind' | string
+  name?: string
+  read_only: boolean
+  size_bytes?: number
+}
+
+export interface DiagnosticPort {
+  container_port: number
+  protocol: string
+  /** 0 or absent: not published. */
+  host_port?: number
 }
 
 export type DatabaseMemberRole = 'primary' | 'replica' | 'syncing'
@@ -983,6 +1041,28 @@ export interface Variable {
   build_time: boolean
   updated_at: string
   updated_by?: string
+}
+
+/** A config file a service brings (metadata and a digest; the content never leaves the server). */
+export interface ServiceFile {
+  id: string
+  environment_id: string
+  service_id: string
+  path: string
+  mode: number
+  uid: number
+  gid: number
+  size: number
+  updated_at: string
+  updated_by?: string
+}
+
+export interface ServiceFileInput {
+  path: string
+  content: string
+  mode?: number
+  uid?: number
+  gid?: number
 }
 
 export interface CopyVariablesResult {
@@ -1414,6 +1494,8 @@ export interface Template {
   name: string
   description: LocalText
   icon: string
+  /** One of the fixed categories (template-categories.ts); absent for older catalogs. */
+  category?: string
   website?: string
   /** Compose service names. */
   services: string[]

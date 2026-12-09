@@ -16,6 +16,7 @@ var nounUse = map[string]string{
 	"deployment":        "Deployments: queue, list, inspect, roll back, cancel, logs",
 	"logs":              "Stream a service's container logs",
 	"variable":          "Environment variables (values are hidden unless revealed)",
+	"service-file":      "Config files a service brings: written into its container before it starts (content is hidden)",
 	"org-variable":      "Organization variables inherited by services (values are hidden unless revealed)",
 	"config":            "Project configuration documents and their versions",
 	"domain":            "Custom domains of a service",

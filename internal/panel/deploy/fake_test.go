@@ -50,6 +50,12 @@ type fakeAgents struct {
 	// nodes, when set, makes a started container publish on its node's backend IP (what an
 	// agent started with --backend-ip reports); a node without one publishes on loopback.
 	nodes store.SystemStore
+	// imageVolumes is what a started container reports as the image's uncovered VOLUME paths;
+	// oldUserAgent makes the agent behave like one that predates RunContainer.user.
+	imageVolumes []string
+	oldUserAgent bool
+	// disk is each node's heartbeat disk (total, free MiB); a node not listed reports none.
+	disk map[string][2]int
 }
 
 func newFakeAgents(t *testing.T) *fakeAgents {
@@ -99,6 +105,21 @@ func okRes(m *agentpb.PanelMessage) *agentpb.CommandResult {
 	return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true}
 }
 
+func (f *fakeAgents) runUser(u string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.oldUserAgent {
+		return ""
+	}
+	return u
+}
+
+func (f *fakeAgents) imageVolumesCopy() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.imageVolumes...)
+}
+
 func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	if m.RequestId == "" {
 		m.RequestId = newID("req_")
@@ -116,6 +137,10 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 	f.mu.Unlock()
 	if off {
 		return nil, fmt.Errorf("node %s: %w", node, errOffline)
+	}
+	// The registry's refusal for an agent without Hello.service_config.
+	if f.runUser("x") == "" && (m.GetRun().GetUser() != "" || m.GetRunJob().GetContainer().GetUser() != "") {
+		return nil, errors.New("service config refused: upgrade this node agent to support config files, entrypoint and user overrides")
 	}
 	if hook != nil {
 		if res, err, ok := hook(node, m); ok {
@@ -153,7 +178,7 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 			f.mu.Unlock()
 		}
 		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("%s:%d", ip, port), ExternalHostPorts: ext, ExtraBackendAddrs: extra,
-			VerifiedWriter: c.Run.GetRequiredWriter()}}
+			VerifiedWriter: c.Run.GetRequiredWriter(), RunUser: f.runUser(c.Run.GetUser()), ImageVolumes: f.imageVolumesCopy()}}
 	case *agentpb.PanelMessage_Health:
 		res.Result = &agentpb.CommandResult_Health{Health: &agentpb.HealthResult{Healthy: true}}
 	case *agentpb.PanelMessage_DatabaseControl:
@@ -332,7 +357,7 @@ const secretValue = "hunter2-very-secret"
 const buildSecret = "npm-build-secret-42"
 
 func (fakeSecrets) Resolve(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
-	return map[string]string{"DB_PASSWORD": secretValue, "PORT": "1"}, []string{secretValue}, nil
+	return map[string]string{"DB_PASSWORD": secretValue}, []string{secretValue}, nil
 }
 func (fakeSecrets) ResolveBuild(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
 	return map[string]string{"NPM_TOKEN": buildSecret}, []string{buildSecret}, nil
@@ -576,6 +601,12 @@ func (f *fakeAgents) Connected(id string) bool {
 	return !f.offline[id]
 }
 func (f *fakeAgents) MemoryUsedMB(string) (int, bool) { return 0, false }
+func (f *fakeAgents) DiskMB(id string) (int, int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d, ok := f.disk[id]
+	return d[0], d[1], ok
+}
 
 func (f *fakeAgents) Isolation(string) (bool, string) { return true, "" }
 func (f *fakeAgents) PreviewBuildIsolation(id string) bool {

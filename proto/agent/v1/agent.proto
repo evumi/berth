@@ -310,6 +310,13 @@ message Hello {
   bool sandbox_checkpoint = 463;
   string cpu_signature = 464;
   int32 sandbox_data_port = 465;
+  // Understands RunContainer.config_files and RunContainer.entrypoint. An older agent would
+  // start the container without its files or with the image's entrypoint, so the panel refuses
+  // the start instead.
+  bool service_config = 466;
+  // Applies RunContainer.user, entrypoint and config_files to RunJob containers too (service_config
+  // alone covers instances). An older agent would run the job without them, so the panel refuses.
+  bool job_service_config = 467;
 }
 
 message RunningJob {
@@ -652,8 +659,66 @@ message CommandResult {
     StartSandboxResult start_sandbox = 88;
     SandboxProcessResult sandbox_process = 89;
     SandboxCodeResult sandbox_code = 90;
+    DiagnoseInstanceResult diagnose_instance = 91;
   }
 }
+// DiagnoseInstance asks for what the container engine reports about one service instance's
+// container: state, image, configured command, mounts, ports, memory, CPU and processes. Read
+// only and nothing runs inside the container, so it works for images without a shell. The
+// container must be the berth.instance named by instance_id (anything else is not_found, like
+// ExecStart). Environment values are never part of the answer.
+message DiagnoseInstance {
+  string instance_id = 1;
+  string container_id = 2;
+}
+
+// DiagnoseInstanceResult. Strings that can carry user data (command, process cells, engine
+// error) are redacted with the container's secrets like its logs. Byte counts of -1 are
+// unknown; notes says what could not be collected.
+message DiagnoseInstanceResult {
+  string container_id = 1;
+  string state = 2;              // created | running | paused | restarting | removing | exited | dead
+  int64 started_at_unix = 3;     // 0: never started
+  int64 finished_at_unix = 4;    // 0: still running or never ran
+  int32 restart_count = 5;
+  int32 exit_code = 6;           // of the last exit; meaningful when finished_at_unix > 0
+  bool oom_killed = 7;           // the engine's flag; gVisor does not always set it
+  string engine_error = 8;
+  string image = 9;              // the reference the container was created from
+  string image_id = 10;          // sha256:... of the image
+  repeated string repo_digests = 11;
+  repeated string entrypoint = 12;
+  repeated string command = 13;
+  string runtime = 14;           // runsc | runc | crun | "" (engine default)
+  repeated DiagnoseMount mounts = 15;
+  repeated DiagnosePort ports = 16;
+  int64 memory_usage_bytes = 17; // -1 unknown; like docker stats (reclaimable cache excluded)
+  int64 memory_limit_bytes = 18; // 0: none
+  int32 cpu_milli = 19;          // -1 unknown; 1000 = one core, from the engine's stats
+  repeated string process_titles = 20;
+  repeated DiagnoseProcess processes = 21;
+  repeated string notes = 22;
+  int64 collected_at_unix = 23;
+}
+
+// DiagnoseMount: no host paths. kind: volume | anonymous_volume | tmpfs | bind (a bind
+// carries neither source nor name).
+message DiagnoseMount {
+  string target = 1;
+  string kind = 2;
+  string name = 3;               // volume name; empty for the other kinds
+  bool read_only = 4;
+  int64 size_bytes = 5;          // volumes the agent could size, else -1
+}
+
+message DiagnosePort {
+  int32 container_port = 1;
+  string protocol = 2;           // tcp | udp | sctp
+  int32 host_port = 3;           // 0: not published
+}
+
+message DiagnoseProcess { repeated string cells = 1; } // one per title
+
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
 message VolumeTransferResult {
   int64 size_bytes = 1;
@@ -695,6 +760,12 @@ message RunContainerResult {
   repeated string extra_backend_addrs = 4;
   // Set only after the image label listed RunContainer.required_writer.
   string verified_writer = 5;
+  // run_user echoes RunContainer.user once the agent applied it, so the panel can tell an
+  // agent that predates the field (empty although a user was asked for).
+  string run_user = 6;
+  // image_volumes: container paths the image declares as VOLUME that no named volume of the
+  // request covers; the engine gave the container an anonymous volume for each. Paths only.
+  repeated string image_volumes = 7;
 }
 
 message BuildResult {
@@ -959,6 +1030,8 @@ message PanelMessage {
     SyncSandboxAuth sync_sandbox_auth = 96;
     SandboxProcessOp sandbox_process_op = 97;
     SandboxCodeOp sandbox_code_op = 98;
+    // Read-only engine facts about one instance's container (no shell needed in the image).
+    DiagnoseInstance diagnose_instance = 99;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1378,6 +1451,18 @@ message RunContainer {
   int32 healthcheck_start_period_seconds = 29;
   // OpenTelemetry bridge gateway injection and instance identity (Agents with Hello.otel).
   OtelContainerSpec otel = 30;
+  // config_files are a service's own files (Service config files), written into the created
+  // container before it starts like files, but anywhere outside /proc, /sys and /dev: nothing
+  // is mounted. At most 16, 64 KiB each, 256 KiB together. The content is never logged and not
+  // part of any error. Agents with Hello.service_config only.
+  repeated ContainerFile config_files = 31;
+  // entrypoint is the container's entrypoint as an argv; command is then its arguments. Empty:
+  // the image's. Agents with Hello.service_config only.
+  repeated string entrypoint = 32;
+  // user is the container's run-as user: uid[:gid] or names as the image defines them
+  // (core.ValidRunUser). Empty: the image's USER. Passed to the engine as a field, never through
+  // a shell. Older agents ignore it (RunContainerResult.run_user then comes back empty).
+  string user = 40;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container
@@ -1621,6 +1706,15 @@ message CheckHealth {
   // e.g. one created before the service got a health command) counts as healthy while it runs,
   // unless this is set (a deploy waiting for its own check, which must have one).
   bool container_health_required = 13;
+  // Host header for the HTTP probe (path set, no engine/grpc/container probe); empty means the
+  // backend address as before. An agent without this field ignores it and keeps sending the
+  // backend address; a panel without it sends none, so an empty host is always valid.
+  string host = 14;
+  // restart_exited (start-up check of a service): a container that exited with code 0 is started
+  // again (a bounded number of times within this check) instead of failing the check at once;
+  // the restart is written to the deployment log. Older agents ignore it and fail fast, as
+  // before; a panel without it sends false, which keeps that behaviour.
+  bool restart_exited = 15;
 }
 
 // ApplyRoutes replaces the whole dynamic config on an ingress node.
@@ -1942,6 +2036,13 @@ message EnvProxy {
   repeated ProxiedService services = 4;
   string dns_code = 5;           // immutable six-character base32 environment namespace
   string environment_kind = 6;   // production adds pro. before env-<dns_code>
+  // Services with a routed copy on this node, for agents with the forwarder: it answers
+  // `<alias>.agent.berth.internal` (that name only, never the bare alias, which the engine's DNS
+  // answers with the local containers) with a virtual IP that forwards to these backends, which
+  // are the routed copies on this node (alias, port, backends, extra_ports, service_id as in
+  // services). Never given to HAProxy proxies. Older agents ignore the field, and the name then
+  // resolves only through the engine's alias.
+  repeated ProxiedService local_services = 7;
 }
 
 message ProxiedService {

@@ -26,6 +26,7 @@ import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { SharedDatabasesCard } from '@/components/shared-databases'
+import { ServiceFilesCard } from '@/components/service-files'
 import { InheritedVariablesCard } from '@/components/org-variables'
 import { SEC_HEAD } from '@/components/project-settings'
 
@@ -253,6 +254,7 @@ function VariablesTab() {
       </p>
       {svc.source.type !== 'database' && <InheritedVariablesCard key={env.id} org={org} svc={svc} env={env} canWrite={canWrite} />}
       {svc.source.type !== 'database' && <SharedDatabasesCard org={org} svc={svc} canWrite={canLinkDB} />}
+      {svc.source.type !== 'database' && <ServiceFilesCard key={env.id} org={org} svc={svc} env={env} canWrite={canWrite} />}
 
       <ConfirmDialog
         open={blocker.status === 'blocked'}

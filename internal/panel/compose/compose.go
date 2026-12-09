@@ -6,7 +6,10 @@
 //   - the first container port of ports (else expose) becomes Service.Port; host ports are
 //     never published and are reported; services with ports are public
 //   - environment values become encrypted variables of the service in production
-//   - command (entrypoint is reported: Berth keeps the image entrypoint)
+//   - command and entrypoint (an argv; the string form is split as compose-go parses it)
+//   - configs with inline content: become config files written into the container before it
+//     starts (file:, external: and environment: sources are refused)
+//   - user (uid[:gid] or names; the container runs as it instead of the image's USER)
 //   - healthcheck: a curl/wget URL on localhost becomes the HTTP path, anything else TCP
 //   - depends_on orders creation only; Berth deploys services independently
 //   - named volumes only (bind mounts and host paths are rejected per service); services with
@@ -58,6 +61,8 @@ type Planned struct {
 	// Variables lists the keys stored for the service (values are never returned).
 	Variables []string `json:"variables"`
 	DependsOn []string `json:"depends_on,omitempty"`
+	// Files lists the config files stored for the service (metadata and a digest, never content).
+	Files []PlannedFile `json:"files,omitempty"`
 	// ComposeName is the service's name in the file.
 	ComposeName string `json:"compose_name"`
 
@@ -216,7 +221,34 @@ func Parse(ctx context.Context, doc []byte, opt Options) (*Plan, error) {
 		return nil, err
 	}
 	plan.Services = order
+	plan.Warnings = append(plan.Warnings, sharedVolumeWarnings(project)...)
 	return plan, nil
+}
+
+// sharedVolumeWarnings flags a named volume used by several services: Berth creates one volume
+// per service and may place them on different nodes, so nothing is shared. Anonymous volumes
+// have no name to share.
+func sharedVolumeWarnings(project *types.Project) []Warning {
+	users := map[string][]string{}
+	for _, name := range sortedKeys(project.Services) {
+		seen := map[string]bool{}
+		for _, v := range project.Services[name].Volumes {
+			n := strings.ToLower(v.Source)
+			if v.Type != types.VolumeTypeVolume || n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			users[n] = append(users[n], name)
+		}
+	}
+	var out []Warning
+	for _, n := range sortedKeys(users) {
+		if len(users[n]) < 2 {
+			continue
+		}
+		out = append(out, Warning{Service: users[n][0], Key: "volumes", Message: fmt.Sprintf("volume %s is used by %s; each service gets its own volume (possibly on a different node), so its data is not shared", n, strings.Join(users[n], ", "))})
+	}
+	return out
 }
 
 func loaderMessage(err error) string {
@@ -423,8 +455,19 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 	if len(sc.Command) > 0 {
 		svc.Command = append([]string(nil), sc.Command...)
 	}
-	if len(sc.Entrypoint) > 0 {
-		warn("entrypoint", "overriding the entrypoint is not supported; the image's entrypoint runs with the command")
+	switch {
+	case len(sc.Entrypoint) > 0:
+		svc.Entrypoint = append([]string(nil), sc.Entrypoint...)
+	case sc.Entrypoint != nil:
+		warn("entrypoint", "an empty entrypoint (to clear the image's) is not supported; the image's entrypoint runs")
+	}
+
+	// User: uid[:gid] or names the image defines; empty keeps the image's USER.
+	if sc.User != "" {
+		if !core.ValidRunUser(sc.User) {
+			fail("user " + strconv.Quote(sc.User) + " must be uid[:gid] or user[:group] (letters, digits, '_', '.', '-')")
+		}
+		svc.User = sc.User
 	}
 
 	// Health check.
@@ -455,6 +498,10 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			}
 			if v.ReadOnly {
 				warn("volumes", "volume "+n+" is mounted read-write (read_only is not supported)")
+			}
+			if err := core.ValidMountPath(v.Target); err != nil {
+				fail(fmt.Sprintf("volume %s at %s: %v", n, strconv.Quote(v.Target), err))
+				continue
 			}
 			svc.Volumes = append(svc.Volumes, core.Volume{Name: n, MountPath: v.Target})
 		case types.VolumeTypeBind:
@@ -515,8 +562,9 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			svc.OTel = otelCfg
 		}
 	}
+	files := mapConfigs(sc, project, &svc, fail)
 	svc.Defaults()
-	p := &Planned{Service: svc, DependsOn: deps, ComposeName: name, values: values}
+	p := &Planned{Service: svc, DependsOn: deps, ComposeName: name, values: values, Files: files}
 	p.Variables = sortedKeys(values)
 	if p.Variables == nil {
 		p.Variables = []string{}
@@ -611,8 +659,8 @@ func rawModel(doc []byte) (map[string]any, error) {
 var (
 	supportedService = map[string]bool{
 		"image": true, "build": true, "ports": true, "expose": true, "environment": true, "env_file": true,
-		"command": true, "entrypoint": true, "healthcheck": true, "depends_on": true, "volumes": true,
-		"deploy": true, "scale": true, "cpus": true, "mem_limit": true, "stop_grace_period": true,
+		"command": true, "entrypoint": true, "configs": true, "healthcheck": true, "depends_on": true, "volumes": true,
+		"deploy": true, "scale": true, "cpus": true, "mem_limit": true, "stop_grace_period": true, "user": true,
 	}
 	supportedDeploy = map[string]bool{"replicas": true, "resources": true}
 	// Keys that weaken isolation get an explicit explanation.
@@ -633,7 +681,6 @@ var (
 		"dns_search":          "custom DNS search domains are not supported",
 		"dns_opt":             "custom DNS options are not supported",
 		"secrets":             "secret files are not mounted; store secrets as variables",
-		"configs":             "config files are not mounted; use variables or bake them into the image",
 		"security_opt":        "security options are managed by Berth",
 		"sysctls":             "sysctls are not supported",
 		"ulimits":             "ulimits are not supported",
@@ -647,7 +694,6 @@ var (
 		"container_name":      "container names are assigned by Berth",
 		"hostname":            "hostnames are assigned by Berth (the service name)",
 		"restart":             "Berth manages restarts",
-		"user":                "running as another user is not supported; set USER in the image",
 		"working_dir":         "the working directory comes from the image",
 		"labels":              "container labels are assigned by Berth",
 		"logging":             "logs are collected by Berth",
@@ -674,7 +720,6 @@ var (
 	topLevel = map[string]string{
 		"networks": "custom networks are ignored; each environment has one network",
 		"secrets":  "secret files are not read; store secrets as variables",
-		"configs":  "config files are not read",
 		"include":  "included files are not read; paste their services into this file",
 		"models":   "models are not supported",
 	}
@@ -686,7 +731,7 @@ func scanKeys(raw map[string]any) []Warning {
 	var out []Warning
 	for _, k := range sortedKeys(raw) {
 		switch {
-		case k == "services" || k == "volumes" || k == "name" || k == "version" || strings.HasPrefix(k, "x-"):
+		case k == "services" || k == "volumes" || k == "configs" || k == "name" || k == "version" || strings.HasPrefix(k, "x-"):
 		case topLevel[k] != "":
 			out = append(out, Warning{Key: k, Message: topLevel[k]})
 		default:

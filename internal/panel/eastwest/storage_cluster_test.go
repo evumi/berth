@@ -57,3 +57,24 @@ func TestComputeStorageClusterExtraPorts(t *testing.T) {
 		}
 	}
 }
+
+// An ordinary service's declared extra ports (compose `expose`) are forwarded across nodes on its
+// slug alias; a published address the service does not declare (a public TCP port) is not.
+func TestComputeServiceExtraPorts(t *testing.T) {
+	const h = core.InstanceHealthy
+	s := svc("s1", "org1", "prj1", "db", 8123)
+	s.ExtraPorts = []int{9000}
+	i := inst("i1", "org1", "s1", "production", "B", "10.0.0.2:40000", h, 100)
+	i.ExtraBackends = map[int]string{9000: "10.0.0.2:40001", 5432: "10.0.0.2:40002"}
+	other := svc("s2", "org1", "prj1", "web", 80)
+	w := inst("i2", "org1", "s2", "production", "A", "10.0.0.1:40000", h, 100)
+	in := Input{
+		Instances: []core.Instance{i, w},
+		Services:  map[string]core.Service{"s1": s, "s2": other},
+		Nodes:     []string{"A"},
+	}
+	got := render(Compute(in), "A")
+	if want := "A: production[org1/prj1]{db:8123=10.0.0.2:40000+9000=10.0.0.2:40001}\n"; got != want {
+		t.Errorf("got %s want %s", got, want)
+	}
+}

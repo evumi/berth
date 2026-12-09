@@ -91,6 +91,7 @@ type Runtime struct {
 
 	removedMu          sync.Mutex
 	removed            map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
+	panelStopped       map[string]time.Time // instance id -> stopped by the panel (StopContainer), short-lived
 	jobState           *jobJournal
 	jobStop            context.CancelFunc
 	jobDone            chan struct{}
@@ -402,6 +403,10 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	if err != nil {
 		return nil, err
 	}
+	var freshVolumes map[string]bool
+	if id == "" {
+		freshVolumes = r.newVolumes(ctx, req)
+	}
 	for attempt := 1; ; attempt++ {
 		created := false
 		release := func() {}
@@ -418,6 +423,9 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 				return nil, err
 			}
 		}
+		if created {
+			r.fixNewVolumes(ctx, id, req, freshVolumes)
+		}
 		err = r.startStopped(ctx, id, req, created)
 		release()
 		if err != nil && created && portTaken(err) && attempt < 3 {
@@ -430,8 +438,9 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		break
 	}
 
+	imageVolumes := r.imageVolumePaths(ctx, id, req)
 	if req.GetContainerPort() <= 0 && len(req.GetExternalPorts()) == 0 {
-		return &agentpb.RunContainerResult{ContainerId: id}, nil
+		return &agentpb.RunContainerResult{ContainerId: id, RunUser: req.GetUser(), ImageVolumes: imageVolumes}, nil
 	}
 	// The binding appears once the container is running; it can lag start by a moment.
 	deadline := time.Now().Add(5 * time.Second)
@@ -444,12 +453,12 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 			if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
 				if extra, ok := extraBackendAddrs(ins.Container, req.GetExtraPorts(), r.backendIP); ok {
 					return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr, ExtraBackendAddrs: extra,
-						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts()), RunUser: req.GetUser(), ImageVolumes: imageVolumes}, nil
 				}
 			}
 		} else {
 			if ext := publishedExternal(ins.Container, req.GetExternalPorts()); len(ext) == len(req.GetExternalPorts()) {
-				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext}, nil
+				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext, RunUser: req.GetUser(), ImageVolumes: imageVolumes}, nil
 			}
 		}
 		if st := ins.Container.State; st != nil && !st.Running && !st.Restarting {
@@ -551,7 +560,7 @@ func (r *Runtime) checkRuntime(ctx context.Context, id, want string) error {
 	if err == nil && got == want {
 		return nil
 	}
-	_, _ = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	_, _ = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	if err != nil {
 		return fmt.Errorf("inspect the new container's runtime: %w", err)
 	}
@@ -586,13 +595,36 @@ func (r *Runtime) startStopped(ctx context.Context, id string, req *agentpb.RunC
 		}
 		return err
 	}
+	if err := r.copyConfigFiles(ctx, id, req.GetConfigFiles()); err != nil {
+		if created {
+			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		}
+		return err
+	}
 	if err := r.startContainer(ctx, id); err != nil {
 		if created {
 			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		}
-		return fmt.Errorf("start container: %w", err)
+		return fmt.Errorf("start container: %w", withRunscStartHint(err))
 	}
 	return nil
+}
+
+// runscStartHint explains gVisor's opaque start failure: runsc exits 128 when it cannot exec
+// the container's command, which is almost always a missing program in the image.
+const runscStartHint = "the most likely cause is that the command or entrypoint program does not exist in the image (for example no /bin/sh in a distroless image)"
+
+// withRunscStartHint appends runscStartHint to a runsc "exit status 128" start error and keeps
+// the original wrapped; any other error is returned unchanged.
+func withRunscStartHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "runsc") || !strings.Contains(msg, "exit status 128") {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, runscStartHint)
 }
 
 // copyFiles writes the instance's files into the stopped container before it starts. It is a
@@ -814,6 +846,14 @@ func (r *Runtime) StopContainer(ctx context.Context, req *agentpb.StopContainer)
 	if grace <= 0 {
 		grace = defaultStopWait
 	}
+	// Under the instance lock, with a mark RestartCleanExit refuses: the start-up check that is
+	// still running (nothing cancels it when the panel gives up on the deployment) must not start
+	// the container again between this stop and the removal that follows.
+	if inst := ins.Config.Labels[LabelInstance]; containerName.MatchString(inst) {
+		unlock := r.locks.lock("inst:" + inst)
+		defer unlock()
+		r.markPanelStopped(inst)
+	}
 	_, err = r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
@@ -864,6 +904,36 @@ func (r *Runtime) ContainerRunning(ctx context.Context, containerID string) (boo
 		detail += ", out of memory"
 	}
 	return false, detail, nil
+}
+
+// RestartCleanExit implements health.ContainerRestarter. Inspect and start happen under the
+// instance lock, like RecoverContainer, so a removal or a redeploy cannot interleave.
+func (r *Runtime) RestartCleanExit(ctx context.Context, containerID string) (bool, error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found {
+		return false, err
+	}
+	inst := ins.Config.Labels[LabelInstance]
+	if !containerName.MatchString(inst) {
+		return false, nil
+	}
+	unlock := r.locks.lock("inst:" + inst)
+	defer unlock()
+	if r.wasRemoved(inst) || r.wasPanelStopped(inst) {
+		return false, nil
+	}
+	ins, found, err = r.inspectManaged(ctx, containerID)
+	if err != nil || !found {
+		return false, err
+	}
+	st := ins.State
+	if st == nil || st.Running || st.Restarting || st.Paused || st.Status != "exited" || st.ExitCode != 0 {
+		return false, nil
+	}
+	if err := r.startContainer(ctx, ins.ID); err != nil {
+		return false, fmt.Errorf("start container: %w", err)
+	}
+	return true, nil
 }
 
 // ContainerHealth implements health.ContainerHealth: Docker's health status of a managed

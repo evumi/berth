@@ -122,7 +122,7 @@ func (r *Runtime) removeStoppedInstances(ctx context.Context, keep map[string]bo
 		if !removableStopped(c, keep) {
 			continue
 		}
-		_, err := r.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{})
+		_, err := r.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{RemoveVolumes: true})
 		switch {
 		case err == nil:
 			n++
@@ -204,7 +204,7 @@ func (r *Runtime) orphanVolumes(ctx context.Context, known []string) ([]*agentpb
 	}
 	var out []*agentpb.OrphanVolume
 	for _, v := range du.Volumes.Items {
-		if orphan(v, inUse, known) {
+		if orphan(v, inUse, known) || anonymousOrphan(v, inUse, time.Now()) {
 			out = append(out, &agentpb.OrphanVolume{Name: v.Name, SizeBytes: volumeSize(v), CreatedAt: v.CreatedAt})
 		}
 	}
@@ -231,7 +231,7 @@ func (r *Runtime) mountedVolumes(ctx context.Context) (map[string]bool, error) {
 // RemoveOrphanVolume removes one service volume an admin confirmed. Anything that is not a
 // service volume, or that a container (running or stopped) mounts, is refused.
 func (r *Runtime) RemoveOrphanVolume(ctx context.Context, name string) error {
-	if !serviceVolumeRE.MatchString(name) {
+	if !serviceVolumeRE.MatchString(name) && !anonymousVolumeRE.MatchString(name) {
 		return invalid("not a service volume")
 	}
 	unlock := r.locks.lock("vol:" + name)

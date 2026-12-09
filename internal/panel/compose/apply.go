@@ -15,6 +15,12 @@ type Encrypter interface {
 	EncryptVariable(ctx context.Context, v *core.Variable, value []byte) error
 }
 
+// FileEncrypter stores config file content (*secrets.Box satisfies it). A plan with files
+// needs an Encrypter that also implements it.
+type FileEncrypter interface {
+	EncryptServiceFile(ctx context.Context, f *core.ServiceFile, content []byte) error
+}
+
 // Importer creates the services of a plan.
 type Importer struct {
 	Secrets Encrypter
@@ -97,6 +103,21 @@ func (im *Importer) Apply(ctx context.Context, st store.Store, orgID, projectID,
 				}
 				if err := os.SetVariable(ctx, v); err != nil {
 					return err
+				}
+			}
+			for _, pf := range p.Files {
+				fe, ok := im.Secrets.(FileEncrypter)
+				if !ok {
+					return fmt.Errorf("service %s: config files cannot be encrypted by this panel", svc.Name)
+				}
+				content, _ := p.FileContent(pf.Path)
+				f := &core.ServiceFile{ID: ids.New(ids.ServiceFile), OrgID: orgID, ProjectID: projectID, EnvironmentID: prod.ID, ServiceID: svc.ID,
+					Path: pf.Path, Mode: pf.Mode, UID: pf.UID, GID: pf.GID, UpdatedBy: by, UpdatedAt: im.now()}
+				if err := fe.EncryptServiceFile(ctx, f, []byte(content)); err != nil {
+					return err
+				}
+				if err := os.SetServiceFile(ctx, f); err != nil {
+					return fmt.Errorf("service %s: config file %s: %w", svc.Name, pf.Path, err)
 				}
 			}
 			p.Service.ID = svc.ID

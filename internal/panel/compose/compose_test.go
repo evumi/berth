@@ -83,6 +83,9 @@ volumes:
 	if web.Replicas != 3 || web.Resources.CPUMilli != 500 || web.Resources.MemoryMB != 256 || web.Stateful {
 		t.Errorf("web resources: %+v", web)
 	}
+	if got := strings.Join(web.Entrypoint, "|"); got != "/bin/tini|--" {
+		t.Errorf("entrypoint = %q", got)
+	}
 	if got := strings.Join(web.Command, "|"); got != "npm|run|start|--|--port|3000" {
 		t.Errorf("command = %q", got)
 	}
@@ -101,7 +104,7 @@ volumes:
 	if db.Health.Path != "" {
 		t.Error("pg_isready must become TCP")
 	}
-	for _, w := range [][2]string{{"web", "ports"}, {"web", "environment"}, {"web", "entrypoint"}, {"web", "depends_on"},
+	for _, w := range [][2]string{{"web", "ports"}, {"web", "environment"}, {"web", "depends_on"},
 		{"db", "healthcheck"}, {"db", "deploy.replicas"}} {
 		if !hasWarning(p, w[0], w[1]) {
 			t.Errorf("missing warning %v; got %+v", w, p.Warnings)
@@ -128,7 +131,6 @@ services:
     ipc: host
     extra_hosts: ["a:1.2.3.4"]
     secrets: [tok]
-    configs: [cfg]
     restart: always
     user: "0"
     sysctls: {net.core.somaxconn: 1024}
@@ -137,20 +139,18 @@ services:
     x-custom: ok
 secrets:
   tok: {file: /etc/shadow}
-configs:
-  cfg: {file: /etc/passwd}
 networks:
   front: {}
 x-anchors: {}
 `
 	p := parse(t, doc, Options{})
 	for _, k := range []string{"privileged", "cap_add", "devices", "network_mode", "pid", "ipc", "extra_hosts", "secrets",
-		"configs", "restart", "user", "sysctls", "deploy.placement"} {
+		"restart", "sysctls", "deploy.placement"} {
 		if !hasWarning(p, "app", k) {
 			t.Errorf("no warning for %s: %+v", k, p.Warnings)
 		}
 	}
-	for _, k := range []string{"secrets", "configs", "networks"} {
+	for _, k := range []string{"secrets", "networks"} {
 		if !hasWarning(p, "", k) {
 			t.Errorf("no top-level warning for %s", k)
 		}
@@ -168,6 +168,7 @@ func TestParseRejects(t *testing.T) {
 		{"build without repo", "services:\n  api:\n    build: .\n", "give repo_url", Options{}},
 		{"bind mount", "services:\n  api:\n    image: a:1\n    volumes: ['./data:/data']\n", "bind mount", Options{}},
 		{"absolute host path", "services:\n  api:\n    image: a:1\n    volumes: ['/var/run/docker.sock:/var/run/docker.sock']\n", "bind mount", Options{}},
+		{"system mount", "services:\n  api:\n    image: a:1\n    volumes: ['data:/etc/app/data']\nvolumes:\n  data: {}\n", "outside system directories", Options{}},
 		{"no image", "services:\n  api:\n    command: [x]\n", "neither an image nor a build", Options{}},
 		{"cycle", "services:\n  a:\n    image: a:1\n    depends_on: [b]\n  b:\n    image: b:1\n    depends_on: [a]\n", "cycle", Options{}},
 		{"remote build context", "services:\n  api:\n    build: https://github.com/x/y.git\n", "remote URL", Options{RepoURL: "https://github.com/acme/app"}},
@@ -388,5 +389,54 @@ services:
 	}
 	if hasWarning(p, "otel-lgtm", "expose") || hasWarning(p, "victoriatraces", "expose") || hasWarning(p, "jaeger", "expose") {
 		t.Fatalf("unexpected expose warning on OTel templates: %+v", p.Warnings)
+	}
+}
+
+func TestSharedNamedVolumeWarns(t *testing.T) {
+	doc := `
+services:
+  web:
+    image: a:1
+    volumes: [uploads:/uploads, solo:/solo]
+  worker:
+    image: a:1
+    volumes: [uploads:/uploads]
+  other:
+    image: a:1
+    volumes: ['/anon', 'xvol:/x']
+volumes:
+  uploads: {}
+  solo: {}
+  xvol: {}
+`
+	p := parse(t, doc, Options{})
+	var got []Warning
+	for _, w := range p.Warnings {
+		if w.Key == "volumes" && strings.Contains(w.Message, "not shared") {
+			got = append(got, w)
+		}
+	}
+	if len(got) != 1 || !strings.Contains(got[0].Message, "uploads") || !strings.Contains(got[0].Message, "web, worker") {
+		t.Fatalf("warnings = %+v", p.Warnings)
+	}
+}
+
+func TestParseUser(t *testing.T) {
+	for _, c := range []struct{ user, want string }{{"1000:1000", "1000:1000"}, {"node", "node"}, {"0", "0"}, {"", ""}} {
+		doc := "services:\n  app:\n    image: a:1\n"
+		if c.user != "" {
+			doc += "    user: \"" + c.user + "\"\n"
+		}
+		p := parse(t, doc, Options{})
+		if got := find(p, "app").Service.User; got != c.want {
+			t.Errorf("user %q: service user %q, want %q", c.user, got, c.want)
+		}
+		if hasWarning(p, "app", "user") {
+			t.Errorf("user %q: unexpected warning", c.user)
+		}
+	}
+	_, err := Parse(context.Background(), []byte("services:\n  app:\n    image: a:1\n    user: \"a b;c\"\n"), Options{})
+	if err == nil || !strings.Contains(err.Error(), "user") {
+		t.Fatalf("invalid user accepted: %v", err)
 	}
 }

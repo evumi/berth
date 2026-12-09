@@ -15,6 +15,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -353,6 +354,59 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 	}
 }
+
+// CleanImages removes unused images from one node ahead of the scheduled cleanup, for a node
+// whose disk is nearly full. It is the same request as the scheduled run's image step, built
+// from the same keep list (live, in-flight and the last successful deployments) with the same
+// agent-side rules (images used by a container, pinned platform images and images younger than
+// an hour stay), and nothing else: no build cache, stopped containers, temp dirs or logs. The
+// agent refuses it while another cleanup runs there. It does not replace the node's stored
+// last result, which stays the scheduled run's. With node cleanup disabled it deletes nothing
+// and returns diskguard.ErrCleanupDisabled.
+func (m *Manager) CleanImages(ctx context.Context, nodeID string) error {
+	m.mu.Lock()
+	if m.closed || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return ErrUnavailable
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	defer m.wg.Done()
+	if m.cfg.Agents == nil || !m.cfg.Agents.Connected(nodeID) {
+		return errors.New("node is offline")
+	}
+	s, err := m.settings(ctx)
+	if err != nil {
+		return err
+	}
+	// The scheduled run's switch governs this one too: with cleanup off nothing is deleted
+	// (the node.disk_high alert still tells the operator). The request below is the scheduled
+	// run's image step, scope included (none: every unused image not in the keep list).
+	if !s.Enabled {
+		return diskguard.ErrCleanupDisabled
+	}
+	// Read at the moment of the request: an image a deployment recorded since the scheduled
+	// run's snapshot is kept too.
+	images, err := m.cfg.Store.RetainedImages(ctx, s.KeepDeployments)
+	if err != nil {
+		return fmt.Errorf("cleanup protection list: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.NodeTimeout)
+	defer cancel()
+	res, err := m.cfg.Agents.Send(ctx, nodeID, &agentpb.PanelMessage{RequestId: fmt.Sprintf("cleanup-images-%s-%d", nodeID, time.Now().UnixNano()),
+		Cmd: &agentpb.PanelMessage_NodeCleanup{NodeCleanup: &agentpb.NodeCleanup{KeepImages: images, PruneImages: true}}})
+	if err != nil {
+		return fmt.Errorf("node cleanup request: %w", err)
+	}
+	if res == nil || !res.Ok {
+		return errors.New("node refused image cleanup")
+	}
+	if c := res.GetNodeCleanup(); c != nil {
+		m.cfg.Log.Info("early image cleanup", "node", nodeID, "images_removed", c.ImagesRemoved, "image_bytes", c.ImageBytes)
+	}
+	return nil
+}
+
 func prefixes(scopes []store.DeployScope) []string {
 	out := make([]string, 0, len(scopes))
 	for _, s := range scopes {
@@ -440,7 +494,10 @@ func (m *Manager) execute(s Settings, slot string) {
 // second part (svc_<org slug>_<rand>). Three-part environment ids (env_resources_prj_<id>,
 // the project resources environment) match neither this nor the agent's form, so their
 // volumes are never deletable here.
-var volumeName = regexp.MustCompile(`^berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+//
+// An anonymous volume (an image's VOLUME declaration; the engine's 64-hex id) is deletable too
+// once it is reported as an orphan: no container mounts it and it is over an hour old.
+var volumeName = regexp.MustCompile(`^(?:berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-zA-Z0-9][a-zA-Z0-9_.-]*|[0-9a-f]{64})$`)
 
 func (m *Manager) DeleteVolume(ctx context.Context, node, name, confirm string) error {
 	if name != confirm {

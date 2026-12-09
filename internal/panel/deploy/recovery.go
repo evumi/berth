@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -30,8 +31,9 @@ type recovery struct {
 	unhealthySince time.Time
 	nextRestart    time.Time
 	weight         int
-	failures       int  // consecutive failed runtime health checks
-	holding        bool // kept routed as the last replica while failing; reported once
+	failures       int       // consecutive failed runtime health checks
+	holding        bool      // kept routed as the last replica while failing; reported once
+	restartingTill time.Time // Berth's own restart is in flight: the stop event it causes is not an operator's
 }
 
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
@@ -125,7 +127,6 @@ func (o *Orchestrator) pruneRecoveries(live []core.Instance) {
 		ids[i.ID] = true
 	}
 	o.recoverMu.Lock()
-	defer o.recoverMu.Unlock()
 	for id, r := range o.recoveries {
 		if !ids[id] {
 			if r.cancel != nil {
@@ -134,6 +135,8 @@ func (o *Orchestrator) pruneRecoveries(live []core.Instance) {
 			delete(o.recoveries, id)
 		}
 	}
+	o.recoverMu.Unlock()
+	o.forgetExits(ids)
 }
 
 // reserveAttempt counts one attempt against the budget. It returns false, and whether the
@@ -293,6 +296,7 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
 				"Instance %s keeps exiting: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.",
 				inst.ID, n, o.cfg.RecoverWindow))
+			o.setHealthReason(rctx, os, inst, fmt.Sprintf("Not running: automatic restarts stopped after %d attempts within %s. Redeploy the service to start it again.", n, o.cfg.RecoverWindow))
 			o.log.Warn("container recovery budget spent", "instance", inst.ID, "attempts", n)
 		}
 		return
@@ -363,4 +367,41 @@ func autoPromoting(svc *core.Service) bool {
 		return true
 	}
 	return false
+}
+
+// restartWindow is how long after Berth's own container restart a stop event of that container
+// is still taken as Berth's (the engine emits stop, then start, for a restart).
+const restartWindow = 10 * time.Second
+
+// markRestarting records that Berth restarts the instance's container until the given time.
+func (o *Orchestrator) markRestarting(nodeID, instID, containerID string, until time.Time) {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || r.container != containerID || r.node != nodeID {
+		r = &recovery{node: nodeID, container: containerID}
+		o.recoveries[instID] = r
+	}
+	r.restartingTill = until
+}
+
+// restartInFlight reports whether a stop event belongs to a restart Berth itself made.
+func (o *Orchestrator) restartInFlight(nodeID, instID, containerID string) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	return r != nil && r.container == containerID && r.node == nodeID && o.cfg.Now().Before(r.restartingTill)
+}
+
+// clearStoppedReason removes the "stopped outside Berth" reason of an instance that was started
+// again, and the "restarts stopped" one when nothing else will (an instance without a runtime
+// probe: a passing probe is what clears the reason of the others).
+func (o *Orchestrator) clearStoppedReason(ctx context.Context, i *core.Instance) {
+	switch {
+	case strings.HasPrefix(i.HealthReason, "Stopped outside Berth"):
+	case !probed(i) && strings.Contains(i.HealthReason, "utomatic restarts stopped"):
+	default:
+		return
+	}
+	o.setHealthReason(ctx, o.store.Org(i.OrgID), i, "")
 }

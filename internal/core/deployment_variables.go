@@ -1,6 +1,9 @@
 package core
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // DeploymentVariable identifies public, platform-owned metadata, not capability credentials.
 // Keep this explicit: BERTH_* also contains tokens and connection strings.
@@ -33,29 +36,7 @@ func DeploymentVariables(d *Deployment, s *Service, e *Environment, domains []Do
 		vars["PR_NUMBER"] = vars["BERTH_PR_NUMBER"]
 	}
 	if s.Public {
-		first, custom, generated := "", "", ""
-		for _, domain := range domains {
-			if domain.ServiceID != s.ID || domain.EnvironmentID != e.ID || domain.Hostname == "" {
-				continue
-			}
-			url := "https://" + domain.Hostname
-			if first == "" {
-				first = url
-			}
-			if !domain.Generated && custom == "" {
-				custom = url
-			}
-			if domain.Generated && generated == "" {
-				generated = url
-			}
-		}
-		public, preview := custom, generated
-		if public == "" {
-			public = first
-		}
-		if preview == "" {
-			preview = first
-		}
+		public, preview := publicURLs(s, e.ID, domains)
 		if public != "" {
 			vars["BERTH_PUBLIC_URL"] = public
 			if e.Kind == EnvProduction {
@@ -68,4 +49,44 @@ func DeploymentVariables(d *Deployment, s *Service, e *Environment, domains []Do
 		}
 	}
 	return vars
+}
+
+// publicURLs picks the service's public URL in an environment (a custom domain first, else the
+// generated one) and its preview URL (the generated one first). Both are empty without a domain.
+func publicURLs(s *Service, envID string, domains []Domain) (public, preview string) {
+	first, custom, generated := "", "", ""
+	for _, domain := range domains {
+		if domain.ServiceID != s.ID || domain.EnvironmentID != envID || domain.Hostname == "" {
+			continue
+		}
+		url := "https://" + domain.Hostname
+		if first == "" {
+			first = url
+		}
+		if !domain.Generated && custom == "" {
+			custom = url
+		}
+		if domain.Generated && generated == "" {
+			generated = url
+		}
+	}
+	public, preview = custom, generated
+	if public == "" {
+		public = first
+	}
+	if preview == "" {
+		preview = first
+	}
+	return public, preview
+}
+
+// PublicHostname is the host of BERTH_PUBLIC_URL for s in the environment: what the app is told
+// its public name is, and so what a Host-validating app expects. Empty for a service that is not
+// public or has no domain there.
+func PublicHostname(s *Service, envID string, domains []Domain) string {
+	if !s.Public {
+		return ""
+	}
+	public, _ := publicURLs(s, envID, domains)
+	return strings.TrimPrefix(public, "https://")
 }

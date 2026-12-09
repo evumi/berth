@@ -179,7 +179,6 @@ func TestRemoteRejects(t *testing.T) {
 		{"unpinned image", catalogBody(t, entry(t, "memos", "remote-memos", func(m map[string]any) {
 			m["compose"] = imageTag.ReplaceAllString(m["compose"].(string), "image: neosmemo/memos:latest")
 		})), nil, "pinned tag"},
-		{"unknown field", catalogBody(t, entry(t, "memos", "remote-memos", func(m map[string]any) { m["source"] = "builtin" })), nil, "not found"},
 		{"duplicate remote id", catalogBody(t, entry(t, "memos", "remote-memos", nil), entry(t, "memos", "remote-memos", nil)), nil, "duplicate id"},
 		{"bad database bind", catalogBody(t, entry(t, "vaultwarden", "remote-vaultwarden", func(m map[string]any) {
 			m["databases"] = []any{map[string]any{"name": "db", "kind": "postgres", "link_to": []any{"vaultwarden"}, "bind": "sometimes"}}
@@ -423,5 +422,37 @@ func TestAllMergesRemote(t *testing.T) {
 	}
 	if now, _ := Get("aaa-remote"); now.Services[0] == "memos" {
 		t.Fatal("catalog did not move on")
+	}
+}
+
+// A published catalog may carry fields a newer format added: an old panel ignores them
+// instead of rejecting the whole catalog, while the strict loader (built-in catalog and
+// custom installs) still refuses them. Integrity does not depend on the decoder: the pointer
+// and sha256 checks above run first.
+func TestRemoteIgnoresUnknownFields(t *testing.T) {
+	cs := newCatalogServer(t)
+	cs.publish(t, catalogBody(t, entry(t, "memos", "remote-memos", func(m map[string]any) {
+		m["future_field"] = map[string]any{"x": 1}
+		m["category"] = "productivity"
+	})), nil)
+	r := newTestRemote(t, cs, cs.url(), "", nil)
+	if err := r.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := r.Templates()
+	if len(got) != 1 || got[0].Category != "productivity" {
+		t.Fatalf("templates = %+v", got)
+	}
+	// A category from a newer catalog is dropped (with a log line), not a reason to reject every
+	// template; the strict loader (custom installs, built-in catalog) still refuses it
+	// (derived_test.go).
+	cs2 := newCatalogServer(t)
+	cs2.publish(t, catalogBody(t, entry(t, "memos", "remote-memos", func(m map[string]any) { m["category"] = "nonsense" })), nil)
+	r2 := newTestRemote(t, cs2, cs2.url(), "", nil)
+	if err := r2.Refresh(context.Background()); err != nil {
+		t.Fatalf("an unknown category rejected the catalog: %v", err)
+	}
+	if got := r2.Templates(); len(got) != 1 || got[0].ID != "remote-memos" || got[0].Category != "" {
+		t.Fatalf("templates = %+v", got)
 	}
 }

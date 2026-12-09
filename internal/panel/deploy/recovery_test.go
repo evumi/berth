@@ -246,7 +246,9 @@ func TestRecreateConfirmWaitReleasesWorker(t *testing.T) {
 	d2 := e.queue("svc_db", nil)
 	waitEvent(t, e, d2.ID, "keeps running until every connected ingress node confirms")
 	other := e.queue("svc_web", nil)
-	e.wait(other.ID, core.DeployLive)
+	// The other service gets a worker while the recreate waits. It has no earlier version
+	// serving, so it too waits for the ingress before it is marked live.
+	e.wait(other.ID, core.DeploySwitching)
 	if st := e.dep(d2.ID).Status; st != core.DeploySwitching {
 		t.Fatalf("recreate = %s", st)
 	}
@@ -254,6 +256,7 @@ func TestRecreateConfirmWaitReleasesWorker(t *testing.T) {
 	e.agents.unconfirmed = false
 	e.agents.mu.Unlock()
 	e.wait(d2.ID, core.DeployLive)
+	e.wait(other.ID, core.DeployLive)
 }
 
 // A truncated or garbled journal (a crash before the data reached the disk) must not keep the

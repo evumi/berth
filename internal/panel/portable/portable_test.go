@@ -170,3 +170,28 @@ func TestExtraPortsRoundTripAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestUserRoundTripAndConfigFileValidation(t *testing.T) {
+	ps, _ := FromService(&core.Service{Name: "api", Slug: "api", Port: 80, Source: core.Source{Type: core.SourceImage, Image: "a:1"}, User: "1000:1000"})
+	if ps.User != "1000:1000" || ps.ToCore().User != "1000:1000" {
+		t.Fatalf("user %q -> %q", ps.User, ps.ToCore().User)
+	}
+	withFile := func(cf string) string {
+		return strings.Replace(minimal, `"domains":[`, `"config_files":[`+cf+`],"domains":[`, 1)
+	}
+	for name, tc := range map[string]struct {
+		cf  string
+		bad string
+	}{
+		"ok":          {`{"service":"web","path":"/etc/a.yml","mode":292,"uid":0,"gid":0,"size":3}`, ""},
+		"bad path":    {`{"service":"web","path":"etc/a.yml","mode":292,"size":3}`, "config_files[0]"},
+		"setuid mode": {`{"service":"web","path":"/etc/a","mode":2541,"size":3}`, "mode"},
+		"no service":  {`{"service":"nope","path":"/etc/a","mode":292,"size":3}`, "not a service"},
+		"duplicate":   {`{"service":"web","path":"/etc/a","mode":292,"size":3},{"service":"web","path":"/etc/a","mode":292,"size":3}`, "duplicate"},
+	} {
+		_, err := Parse([]byte(withFile(tc.cf)))
+		if tc.bad == "" && err != nil || tc.bad != "" && (err == nil || !strings.Contains(err.Error(), tc.bad)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

@@ -224,7 +224,7 @@ func TestServices(t *testing.T) {
 
 	s := &core.Service{ProjectID: g.project.ID, Slug: "db", Name: "db", Stateful: true, Port: 5432,
 		Source:  core.Source{Type: core.SourceImage, Image: "postgres:17"},
-		Command: []string{"postgres", "-c", "fsync=off"},
+		Command: []string{"postgres", "-c", "fsync=off"}, User: "999:999",
 		Volumes: []core.Volume{{Name: "data", MountPath: "/var/lib/postgresql/data"}},
 		Health:  core.HealthCheck{Path: "/healthz"},
 		DuckDB:  &core.DuckDB{MountPath: "/data/duckdb", Storage: core.DuckDBStorageLocal}}
@@ -244,7 +244,11 @@ func TestServices(t *testing.T) {
 	got.Name, got.Replicas, got.Source.GitHubRepoID, got.InstanceAddressing = "database", 1, 43, true
 	got.DuckDB = &core.DuckDB{MountPath: "/data/duckdb", Storage: core.DuckDBStorageR2, Writer: "handoff-v1",
 		R2: &core.DuckDBR2{Bucket: "bkt", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "app"}}
+	got.User = "postgres"
 	must(t, os.UpdateService(ctx, got))
+	if updated, _ := os.Service(ctx, s.ID); updated.User != "postgres" {
+		t.Fatalf("user update %q", updated.User)
+	}
 	if updated, _ := os.Service(ctx, s.ID); updated.DuckDB == nil || updated.DuckDB.R2 == nil || updated.DuckDB.R2.Prefix != "app" || updated.DuckDB.Writer != "handoff-v1" || !updated.InstanceAddressing {
 		t.Fatalf("duckdb update %+v", updated.DuckDB)
 	}
@@ -477,6 +481,15 @@ func TestInstancesAndMetrics(t *testing.T) {
 	if got, _ := os.Instance(ctx, j.ID); got.ContainerID != "c2" || got.BackendAddr != "127.0.0.1:3" || got.State != core.InstanceStopped ||
 		got.ExtraBackends[5001] != "100.64.0.2:40001" {
 		t.Fatalf("field-level writes: %+v", got)
+	}
+	must(t, os.SetInstanceHealthReason(ctx, j.ID, "probe failed"))
+	isErr(t, os.SetInstanceHealthReason(ctx, "ins_missing", "x"), core.ErrNotFound)
+	if got, _ := os.Instance(ctx, j.ID); got.HealthReason != "probe failed" || got.ContainerID != "c2" {
+		t.Fatalf("health reason write: %+v", got)
+	}
+	must(t, os.SetInstanceHealthReason(ctx, j.ID, ""))
+	if got, _ := os.Instance(ctx, j.ID); got.HealthReason != "" {
+		t.Fatalf("health reason not cleared: %+v", got)
 	}
 	all, _ := os.Instances(ctx, g.deployment.ID)
 	active, _ := os.ServiceInstances(ctx, g.service.ID, g.prod.ID)

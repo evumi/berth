@@ -106,6 +106,8 @@ type Service struct {
 	DrainSeconds       int              `json:"drain_seconds"`
 	StopGraceSeconds   int              `json:"stop_grace_seconds"`
 	Command            []string         `json:"command,omitempty"`
+	Entrypoint         []string         `json:"entrypoint,omitempty"`
+	User               string           `json:"user,omitempty"`
 	Volumes            []core.Volume    `json:"volumes,omitempty"`
 	VolumeOverlap      bool             `json:"volume_overlap,omitempty"`
 	DuckDB             *core.DuckDB     `json:"duckdb,omitempty"`
@@ -142,6 +144,20 @@ type Environment struct {
 	Name      string     `json:"name"`
 	Variables []Variable `json:"variables"`
 	Domains   []Domain   `json:"domains"`
+	// ConfigFiles lists the services' config files without their content, like variables
+	// without values: an import reports them as missing and the user adds them again.
+	ConfigFiles []ConfigFile `json:"config_files,omitempty"`
+}
+
+// ConfigFile is the metadata of a service's config file. Its content (and any digest of it)
+// is never exported.
+type ConfigFile struct {
+	Service string `json:"service"`
+	Path    string `json:"path"`
+	Mode    int    `json:"mode"`
+	UID     int    `json:"uid"`
+	GID     int    `json:"gid"`
+	Size    int    `json:"size"`
 }
 
 // Variable is a variable's name and metadata. Value is always null: a file never carries a
@@ -357,6 +373,21 @@ func (d *Document) Validate() error {
 				seen[[2]string{v.Service, v.Key}] = true
 				if v.Encrypted {
 					encrypted++
+				}
+			}
+			perService := map[string][]core.ServiceFile{}
+			for ci, cf := range e.ConfigFiles {
+				cff := fmt.Sprintf("%s.config_files[%d]", ef, ci)
+				if err := core.ValidateServiceFile(cf.Path, cf.Mode, cf.UID, cf.GID, cf.Size); err != nil {
+					add("%s: %s", cff, err.Error())
+				} else if !services[cf.Service] {
+					add("%s.service %s is not a service of the project", cff, cf.Service)
+				}
+				perService[cf.Service] = append(perService[cf.Service], core.ServiceFile{Path: cf.Path, Size: cf.Size})
+			}
+			for slug, files := range perService {
+				if err := core.ValidateServiceFileSet(files); err != nil {
+					add("%s.config_files of %s: %s", ef, slug, err.Error())
 				}
 			}
 			hosts := map[string]bool{}

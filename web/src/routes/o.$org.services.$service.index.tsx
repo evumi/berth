@@ -538,8 +538,11 @@ function Instances({ org, liveId }: { org: string; liveId?: string }) {
           <ul className="-mx-2">
             {list.map((i) => (
               <li key={i.id} className="flex items-center gap-2.5 rounded-md px-2 py-2 text-sm text-title transition-colors hover:bg-fill-weak">
-                <Dot tone={i.state === 'healthy' ? 'ok' : i.state === 'failed' ? 'danger' : i.state === 'starting' ? 'progress' : 'neutral'} />
+                <Dot tone={i.state === 'healthy' ? (i.health_reason ? 'danger' : 'ok') : i.state === 'failed' ? 'danger' : i.state === 'starting' ? 'progress' : 'neutral'} />
                 <span title={i.id} className="min-w-0 truncate font-mono">{shortId(i.id)}</span>
+                {i.state === 'healthy' && i.health_reason ? (
+                  <span title={i.health_reason} className="min-w-0 truncate font-desc text-xs text-danger-fg">{t.deployments.instanceUnhealthy}: {i.health_reason}</span>
+                ) : null}
                 <span className="ml-auto inline-flex items-center gap-1 truncate font-desc text-xs text-description">
                   <Server className="size-3 shrink-0" />
                   <span className="truncate" title={nodeName(i.node_id)}>{nodeName(i.node_id)}</span>

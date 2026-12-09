@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -65,7 +66,8 @@ func TestPlanPerServiceAndConfig(t *testing.T) {
 		names = append(names, p.Name+"="+strings.Join(p.Aliases(), ","))
 	}
 	// One container per service, even where two share a port.
-	want := "berth-envproxy-env_a-api=api berth-envproxy-env_a-db=db berth-envproxy-env_a-web=web berth-envproxy-env_b-db=db"
+	// Each also answers its name in the forwarder's search domain (a node without the forwarder).
+	want := "berth-envproxy-env_a-api=api,api.agent.berth.internal berth-envproxy-env_a-db=db,db.agent.berth.internal berth-envproxy-env_a-web=web,web.agent.berth.internal berth-envproxy-env_b-db=db,db.agent.berth.internal"
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("plan = %s, want %s", got, want)
 	}
@@ -123,7 +125,7 @@ func TestStableHostnameSharesProxyAndValidatesIdentity(t *testing.T) {
 		t.Fatalf("want two services, not four alias proxies: %v %v", plan, err)
 	}
 	for _, p := range plan {
-		if len(p.Aliases()) != 2 || len(p.Services) != 1 {
+		if len(p.Aliases()) != 3 || len(p.Services) != 1 {
 			t.Fatalf("alias grouping: %+v", p)
 		}
 	}
@@ -156,7 +158,7 @@ func TestShortDNSNamespaceValidation(t *testing.T) {
 	for _, kind := range []string{"production", "preview"} {
 		e.DnsCode, e.EnvironmentKind = "def567", kind
 		plan, err := Plan(req)
-		if err != nil || len(plan) != 1 || len(plan[0].Aliases()) != 3 {
+		if err != nil || len(plan) != 1 || len(plan[0].Aliases()) != 4 {
 			t.Fatalf("aliases: %v %v", plan, err)
 		}
 		prefix := ""
@@ -188,7 +190,7 @@ func TestServiceShortDNSKeepsBothLegacyAliases(t *testing.T) {
 	e.EnvironmentKind = "production"
 	req := &agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{e}}
 	p, err := Plan(req)
-	if err != nil || len(p) != 1 || len(p[0].Aliases()) != 4 {
+	if err != nil || len(p) != 1 || len(p[0].Aliases()) != 5 {
 		t.Fatalf("aliases: %v %v", p, err)
 	}
 	if p[0].Services[0].Hostname != "svc-alpha-abc234.pro.env-def567.berth.internal" {
@@ -279,7 +281,7 @@ func TestPlanInstanceProxies(t *testing.T) {
 		t.Fatal("the redis container changed with the instance aliases")
 	}
 	p, ok := byName[ProxyName("env_a", "an--ibbb")]
-	if !ok || len(p.Services) != 1 || strings.Join(p.Aliases(), ",") != "an--ibbb" {
+	if !ok || len(p.Services) != 1 || strings.Join(p.Aliases(), ",") != "an--ibbb,an--ibbb.agent.berth.internal" {
 		t.Fatalf("instance proxy: %+v", p)
 	}
 
@@ -322,5 +324,56 @@ func TestPlanIsolatesServices(t *testing.T) {
 		if got[n].Key(DefaultImage) != base[n].Key(DefaultImage) || got[n].Name != n || len(got) != 1+len(others) {
 			t.Errorf("%s: rdc--m2's container changed: %+v", name, got[n])
 		}
+	}
+}
+
+// A node served by HAProxy proxies (no forwarder, hence no agent DNS and no search list) still
+// answers the fully qualified sibling name, so one name works on every node.
+func TestProxyAnswersSearchDomainName(t *testing.T) {
+	ps, err := Plan(&agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{env("env_a", svc("api", 8080, "100.64.0.2:1"))}})
+	if err != nil || len(ps) != 1 {
+		t.Fatalf("plan: %v %v", ps, err)
+	}
+	if !slices.Contains(ps[0].Aliases(), "api.agent.berth.internal") {
+		t.Fatalf("aliases %v lack the search-domain name", ps[0].Aliases())
+	}
+}
+
+// A local service (a routed copy on this node) gets a forwarder route under its search-domain
+// name only, never a HAProxy proxy and never the bare alias, which the engine answers.
+func TestLocalServiceIsForwarderOnlyAndSearchDomainOnly(t *testing.T) {
+	e := env("env_a", svc("db", 5432, "100.64.0.2:1"))
+	e.LocalServices = []*agentpb.ProxiedService{svc("api", 8080, "100.64.0.1:2")}
+	req := &agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{e}}
+	ps, err := Plan(req)
+	if err != nil || len(ps) != 1 || ps[0].Services[0].Alias != "db" {
+		t.Fatalf("HAProxy plan must hold the remote service only: %v %v", ps, err)
+	}
+	fs, err := PlanForward(req)
+	if err != nil || len(fs) != 2 {
+		t.Fatalf("forward plan: %v %v", fs, err)
+	}
+	for _, f := range fs {
+		switch f.Alias {
+		case "api":
+			if !slices.Equal(f.Names, []string{"api.agent.berth.internal"}) || len(f.Ports) != 1 || f.Ports[0].Backends[0].String() != "100.64.0.1:2" {
+				t.Errorf("local route: %+v", f)
+			}
+		case "db":
+			if !slices.Contains(f.Names, "db") {
+				t.Errorf("remote route lost its bare name: %+v", f)
+			}
+		}
+	}
+	// The same alias both remote and local, or a local instance alias, is refused.
+	e.LocalServices = []*agentpb.ProxiedService{svc("db", 5432, "100.64.0.1:2")}
+	if _, err := PlanForward(req); err == nil {
+		t.Error("an alias listed as remote and local must be refused")
+	}
+	local := svc("an--ibbb", 9001, "100.64.0.1:3")
+	local.Instance = true
+	e.LocalServices = []*agentpb.ProxiedService{local}
+	if _, err := PlanForward(req); err == nil {
+		t.Error("a local instance alias must be refused")
 	}
 }

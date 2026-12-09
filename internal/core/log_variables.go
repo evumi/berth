@@ -8,9 +8,15 @@ import (
 )
 
 // PublicLogVariable recognizes ordinary diagnostic settings by both name and value.
-// Unknown variables remain private; a numeric credential must never be mistaken for a port.
+// Unknown variables remain private. Values that cannot be secrets by shape (booleans, integers
+// of at most 5 digits) and clean paths under location-like names are public too, but never under
+// a secret-looking name (LogSecretMarkers, log_redaction.go);
+// a value that another, non-public variable also holds is still redacted through that variable.
 // This affects log matching only, not variable storage, reveal APIs or build secret mounts.
 func PublicLogVariable(key, value string) bool {
+	if LogShapePublicFor(key, value) || LogPathPublic(key, value) {
+		return true
+	}
 	switch key {
 	case "PORT", "APP_PORT", "HTTP_PORT", "HTTPS_PORT", "SERVER_PORT", "TCP_PORT", "UDP_PORT",
 		"METRICS_PORT", "HEALTH_PORT", "DB_PORT", "DATABASE_PORT", "POSTGRES_PORT", "PGPORT",

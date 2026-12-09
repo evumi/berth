@@ -57,6 +57,7 @@ var serviceCases = []specCase{
 	{spec: "service check", args: []string{"service", "check", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/check"},
 	{spec: "service production", args: []string{"service", "production", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/production"},
 	{spec: "service instances", args: []string{"service", "instances", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/instances?environment=env_1"},
+	{spec: "service diagnostics", args: []string{"service", "diagnostics", "--org", "org_1", "--instance", "ins_1"}, method: "GET", uri: "/api/v1/orgs/org_1/instances/ins_1/diagnostics"},
 	{spec: "service metrics", args: []string{"service", "metrics", "--org", "org_1", "--service", "svc_1", "--since", "2026-01-01T00:00:00Z"}, method: "GET", uri: svc + "/metrics?since=2026-01-01T00%3A00%3A00Z"},
 	{spec: "service build-integration", args: []string{"service", "build-integration", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/build/integration"},
 	{spec: "service build-workflow", args: []string{"service", "build-workflow", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/build/workflow"},

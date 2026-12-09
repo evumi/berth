@@ -630,3 +630,76 @@ func TestExportRefusesFilesImportWouldRefuse(t *testing.T) {
 	// Names alone still fit.
 	exportDoc(t, w.owner, w.orgA, map[string]any{"project_ids": []string{w.project}})
 }
+
+// The run-as user travels with the service, and config files are listed without their content
+// (like variables without values) and reported as missing by the import.
+func TestExportImportUserAndConfigFiles(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	w.owner.must(200, "PATCH", "/orgs/"+w.orgA+"/services/"+w.svc, map[string]any{"user": "1000:1000"}, nil)
+	files := "/orgs/" + w.orgA + "/environments/" + w.prod + "/services/" + w.svc + "/files"
+	const content = "password: hunter3-very-secret\n"
+	w.owner.must(200, "PUT", files, map[string]any{"path": "/etc/app/app.yml", "content": content, "mode": 0o440, "uid": 1000, "gid": 1000}, nil)
+
+	doc, r := exportDoc(t, w.owner, w.orgA, map[string]any{"project_ids": []string{w.project}})
+	if strings.Contains(string(r.body), "hunter3") {
+		t.Fatal("export carries file content")
+	}
+	var web *portable.Service
+	for i := range doc.Projects[0].Services {
+		if doc.Projects[0].Services[i].Slug == "web-frontend" {
+			web = &doc.Projects[0].Services[i]
+		}
+	}
+	if web == nil || web.User != "1000:1000" {
+		t.Fatalf("exported service %+v", web)
+	}
+	cfs := doc.Projects[0].Environments[0].ConfigFiles
+	if len(cfs) != 1 || cfs[0] != (portable.ConfigFile{Service: "web-frontend", Path: "/etc/app/app.yml", Mode: 0o440, UID: 1000, GID: 1000, Size: len(content)}) {
+		t.Fatalf("config files %+v", cfs)
+	}
+	if !slices.ContainsFunc(doc.Metadata.Warnings, func(x portable.Warning) bool {
+		return x.Service == "web-frontend" && strings.Contains(x.Message, "config file")
+	}) {
+		t.Fatalf("warnings %+v", doc.Metadata.Warnings)
+	}
+
+	other := newOrg(t, w.owner, "Other")
+	plan := importDoc(t, w.owner, other, 200, map[string]any{"document": doc}, false)
+	it := plan.find(t, "config_file", "/etc/app/app.yml")
+	if it.Status != statusCreate || it.Action != actionSkip || it.Service != "web-frontend" || !strings.Contains(it.Reason, "without its content") {
+		t.Fatalf("config file item %+v", it)
+	}
+	var svcs list[core.Service]
+	var projects list[core.Project]
+	w.owner.must(200, "GET", "/orgs/"+other+"/projects", nil, &projects)
+	w.owner.must(200, "GET", "/orgs/"+other+"/projects/"+projects.Items[0].ID+"/services", nil, &svcs)
+	var imported *core.Service
+	for i := range svcs.Items {
+		if svcs.Items[i].Slug == "web-frontend" {
+			imported = &svcs.Items[i]
+		}
+	}
+	if imported == nil || imported.User != "1000:1000" {
+		t.Fatalf("imported service %+v", imported)
+	}
+	// Once the file is added on the target the item is unchanged.
+	prod := ""
+	for _, e := range mustEnvs(t, h, other, projects.Items[0].ID) {
+		if e.Kind == core.EnvProduction {
+			prod = e.ID
+		}
+	}
+	w.owner.must(200, "PUT", "/orgs/"+other+"/environments/"+prod+"/services/"+imported.ID+"/files", map[string]any{"path": "/etc/app/app.yml", "content": content}, nil)
+	plan = importDoc(t, w.owner, other, 200, map[string]any{"document": doc}, true)
+	if it := plan.find(t, "config_file", "/etc/app/app.yml"); it.Status != statusUnchanged {
+		t.Fatalf("after adding the file: %+v", it)
+	}
+}
+
+func mustEnvs(t *testing.T, h *harness, org, project string) []core.Environment {
+	t.Helper()
+	envs, err := h.db.Org(org).Environments(context.Background(), project)
+	must(t, err)
+	return envs
+}

@@ -192,3 +192,13 @@ func TestNormalizeServiceExtraPortsAndOTel(t *testing.T) {
 		t.Fatalf("platform service rejected otel mode=off: %v", err)
 	}
 }
+
+func TestNormalizeServiceRunUser(t *testing.T) {
+	for user, ok := range map[string]bool{"": true, "1000": true, "1000:1000": true, "node": true, "a b": false, "x;y": false, "1:2:3": false} {
+		s := core.Service{Name: "app", Slug: "app", Source: core.Source{Type: core.SourceImage, Image: "nginx:1.27"}, Port: 3000, User: user}
+		s.Defaults()
+		if err := normalizeService(&s); (err == nil) != ok {
+			t.Errorf("user %q: err %v, want ok=%v", user, err, ok)
+		}
+	}
+}

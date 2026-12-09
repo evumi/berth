@@ -720,3 +720,219 @@ func TestVolumeRemovalOfScopedServiceIDsLeavesTheQueue(t *testing.T) {
 		t.Fatalf("removed prefixes %v", prefixes)
 	}
 }
+
+func volumeRemovalNodes(e *tenv, svc string) []string {
+	var out []string
+	for _, c := range e.agents.cmds("removevolumes") {
+		if c.msg.GetRemoveVolumes().GetServiceId() == svc {
+			out = append(out, c.node)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// A deployment that failed to start leaves an instance row with no container id; the agent may
+// have created the named volumes before it failed. Deleting the service still asks that node
+// (and every other one) to remove them.
+func TestDeleteServiceAfterFailedDeploymentRemovesVolumes(t *testing.T) {
+	e := newTestEnv(t, 2)
+	ctx := context.Background()
+	e.service("svc_fail", withVolumes)
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetRun() != nil {
+			return nil, errors.New("runsc start: exit status 128"), true
+		}
+		return nil, nil, false
+	})
+	d := e.queue("svc_fail", nil)
+	e.wait(d.ID, core.DeployFailed)
+	e.settle()
+	insts := e.instances(d.ID)
+	if len(insts) == 0 || insts[0].ContainerID != "" || insts[0].State != core.InstanceFailed {
+		t.Fatalf("want a failed instance without a container: %+v", insts)
+	}
+	e.agents.setHook(nil)
+	e.agents.reset()
+	if _, err := e.o.DeleteService(ctx, e.org, "svc_fail"); err != nil {
+		t.Fatal(err)
+	}
+	// The node the failed start went to is waited for, so its removal is done at return; the
+	// other node's removal runs in the background and may or may not have run yet
+	// (TestDeleteServiceDoesNotWaitOnNodesThatNeverRanIt holds it to prove it is not waited on).
+	if got := volumeRemovalNodes(e, "svc_fail"); !slices.Contains(got, "node1") {
+		t.Fatalf("volume removals at return on %v", got)
+	}
+	e.settle()
+	if got := volumeRemovalNodes(e, "svc_fail"); !slices.Equal(got, []string{"node1", "node2"}) {
+		t.Fatalf("volume removals on %v", got)
+	}
+	if len(e.removals()) != 0 {
+		t.Fatalf("queue left: %+v", e.removals())
+	}
+}
+
+// A service that moved leaves volumes on the node it left. Even when no row names that node any
+// more (history pruned, a failed placement), deleting the service reaches it: every node is
+// asked, and the agent removes only volumes named for this org and service.
+func TestDeleteServiceReachesNodesNoRowNames(t *testing.T) {
+	e := newTestEnv(t, 3)
+	ctx := context.Background()
+	e.service("svc_moved", withVolumes)
+	e.wait(e.queue("svc_moved", nil).ID, core.DeployLive)
+	e.settle()
+	e.agents.reset()
+	rep, err := e.o.DeleteService(ctx, e.org, "svc_moved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.settle()
+	if got := volumeRemovalNodes(e, "svc_moved"); !slices.Equal(got, []string{"node1", "node2", "node3"}) {
+		t.Fatalf("volume removals on %v (report %+v)", got, rep)
+	}
+	for _, c := range e.agents.cmds("removevolumes") {
+		r := c.msg.GetRemoveVolumes()
+		if r.GetOrgId() != e.org || r.GetServiceId() != "svc_moved" || r.GetEnvironmentId() != "" {
+			t.Fatalf("removal scope %+v", r)
+		}
+	}
+}
+
+// A node that is offline when the service is deleted keeps a durable removal and gets it when
+// it reconnects, even though no row ever named it.
+func TestDeleteServiceOfflineNodeGetsRemovalOnHello(t *testing.T) {
+	e := newTestEnv(t, 2)
+	ctx := context.Background()
+	e.service("svc_off", withVolumes)
+	e.wait(e.queue("svc_off", nil).ID, core.DeployLive)
+	e.settle()
+	e.agents.mu.Lock()
+	e.agents.offline["node2"] = true
+	e.agents.mu.Unlock()
+	e.agents.reset()
+	if _, err := e.o.DeleteService(ctx, e.org, "svc_off"); err != nil {
+		t.Fatal(err)
+	}
+	e.settle()
+	var onNode2 int
+	for _, r := range e.removals() {
+		if r.NodeID == "node2" && r.Kind == core.RemoveVolumesKind && r.ServiceID == "svc_off" {
+			onNode2++
+		}
+	}
+	if onNode2 != 1 {
+		t.Fatalf("durable queue %+v", e.removals())
+	}
+	e.agents.mu.Lock()
+	e.agents.offline["node2"] = false
+	e.agents.mu.Unlock()
+	e.agents.reset()
+	e.hello("node2")
+	if got := volumeRemovalNodes(e, "svc_off"); !slices.Equal(got, []string{"node2"}) {
+		t.Fatalf("removals after hello: %v", got)
+	}
+	if len(e.removals()) != 0 {
+		t.Fatalf("queue left: %+v", e.removals())
+	}
+}
+
+// The run-as user goes to the agent in RunContainer.user; an agent that does not echo it back
+// (an older one) gets a timeline note and the deployment still goes live.
+func TestRunAsUserReachesTheAgent(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.service("svc_u", func(s *core.Service) { s.User = "1000:1000" })
+	d := e.queue("svc_u", nil)
+	e.wait(d.ID, core.DeployLive)
+	runs := e.agents.cmds("run")
+	if len(runs) == 0 || runs[0].msg.GetRun().GetUser() != "1000:1000" {
+		t.Fatalf("run requests %v", e.agents.kinds())
+	}
+}
+
+// An agent that cannot apply the run-as user is never given the service: it would run as the
+// image's user, often root. The deployment fails with the refusal's explanation.
+func TestRunAsUserRefusedByOldAgent(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.agents.mu.Lock()
+	e.agents.oldUserAgent = true
+	e.agents.mu.Unlock()
+	e.service("svc_u", func(s *core.Service) { s.User = "1000:1000" })
+	d := e.queue("svc_u", nil)
+	got := e.wait(d.ID, core.DeployFailed)
+	if !strings.Contains(got.Error+e.events(d.ID), "service config refused") || !strings.Contains(got.Error+e.events(d.ID), "upgrade") {
+		t.Fatalf("error %q\n%s", got.Error, e.events(d.ID))
+	}
+	for _, c := range e.agents.cmds("run") {
+		if c.msg.GetRun().GetUser() != "" && e.agents.runUser("x") != "" {
+			t.Fatal("started on an old agent")
+		}
+	}
+	// A service without a user still runs there.
+	e.service("svc_plain", nil)
+	e.wait(e.queue("svc_plain", nil).ID, core.DeployLive)
+}
+
+// Image VOLUME paths without a named volume behind them show up once on the timeline, as paths
+// only.
+func TestImageVolumesEvent(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.agents.mu.Lock()
+	e.agents.imageVolumes = []string{"/usr/src/app/media", "/usr/src/app/data"}
+	e.agents.mu.Unlock()
+	e.service("svc_iv", func(s *core.Service) { s.Replicas = 2 })
+	d := e.queue("svc_iv", nil)
+	e.wait(d.ID, core.DeployLive)
+	ev := e.events(d.ID)
+	if n := strings.Count(ev, "The image declares VOLUME"); n != 1 {
+		t.Fatalf("%d notes\n%s", n, ev)
+	}
+	if !strings.Contains(ev, "/usr/src/app/data, /usr/src/app/media") || !strings.Contains(ev, "lost when the instance is replaced") {
+		t.Fatalf("note text\n%s", ev)
+	}
+}
+
+// A registered node that never ran the service must not hold the delete: its removal is queued
+// durably and flushed in the background, and it is not counted in the report.
+func TestDeleteServiceDoesNotWaitOnNodesThatNeverRanIt(t *testing.T) {
+	e := newTestEnv(t, 3)
+	ctx := context.Background()
+	e.service("svc_slow", withVolumes)
+	d := e.queue("svc_slow", nil)
+	e.wait(d.ID, core.DeployLive)
+	e.settle()
+	ran := map[string]bool{}
+	for _, i := range e.instances(d.ID) {
+		ran[i.NodeID] = true
+	}
+	var slow string
+	for _, n := range []string{"node1", "node2", "node3"} {
+		if !ran[n] {
+			slow = n
+			break
+		}
+	}
+	release := make(chan struct{})
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if node == slow && m.GetRemoveVolumes() != nil {
+			<-release
+		}
+		return nil, nil, false
+	})
+	e.agents.reset()
+	done := make(chan error, 1)
+	go func() { _, err := e.o.DeleteService(ctx, e.org, "svc_slow"); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("DeleteService waited on a node that never ran the service")
+	}
+	close(release)
+	e.settle()
+	if got := volumeRemovalNodes(e, "svc_slow"); len(got) != 3 {
+		t.Fatalf("volume removals on %v", got)
+	}
+}

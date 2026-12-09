@@ -698,6 +698,44 @@ func (o scopedOrg) DeleteVariable(ctx context.Context, id string) error {
 	return o.OrgStore.DeleteVariable(ctx, id)
 }
 
+func (o scopedOrg) ServiceFiles(ctx context.Context, envID, serviceID string) ([]core.ServiceFile, error) {
+	if _, err := o.envProject(ctx, envID); err != nil {
+		return nil, err
+	}
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.ServiceFiles(ctx, envID, serviceID)
+}
+
+func (o scopedOrg) ServiceFile(ctx context.Context, id string) (*core.ServiceFile, error) {
+	f, err := o.OrgStore.ServiceFile(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := o.envProject(ctx, f.EnvironmentID); err != nil {
+		return nil, fmt.Errorf("service file %s: %w", id, core.ErrNotFound)
+	}
+	return f, nil
+}
+
+func (o scopedOrg) SetServiceFile(ctx context.Context, f *core.ServiceFile) error {
+	if _, err := o.envProject(ctx, f.EnvironmentID); err != nil {
+		return err
+	}
+	if _, err := o.serviceProject(ctx, f.ServiceID); err != nil {
+		return err
+	}
+	return o.OrgStore.SetServiceFile(ctx, f)
+}
+
+func (o scopedOrg) DeleteServiceFile(ctx context.Context, id string) error {
+	if _, err := o.ServiceFile(ctx, id); err != nil {
+		return err
+	}
+	return o.OrgStore.DeleteServiceFile(ctx, id)
+}
+
 func (o scopedOrg) Domains(ctx context.Context, serviceID, envID string) ([]core.Domain, error) {
 	if serviceID != "" {
 		if _, err := o.serviceProject(ctx, serviceID); err != nil {

@@ -238,6 +238,15 @@ func (m *Manager) RestoreDatabase(ctx context.Context, orgID, serviceID, backupI
 				}
 			}
 		}
+		if ns.Source.DatabaseKind == "mongodb" {
+			// Keep the source's naming: a MongoDB without the marker restores without it,
+			// so the URL of the applications linked to the restored copy stays the same.
+			d, derr := m.dbs.ApplicationDatabase(ctx, os, svc, srcEnv.ID)
+			if derr != nil {
+				return nil, derr
+			}
+			c.Database = d
+		}
 		credsOpt = &c
 	}
 

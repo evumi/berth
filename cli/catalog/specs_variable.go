@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"strconv"
 )
 
 var variableSpecs = []*spec{
@@ -27,6 +28,12 @@ var variableSpecs = []*spec{
 		}},
 	{name: "variable reveal", use: "Show one variable's value (scope secrets:reveal; audited, rate limited)", method: "POST", path: envP + "/variables/{variable}/reveal", scope: "secrets:reveal"},
 
+	{name: "service-file list", use: "A service's config files in an environment (path, mode, size and SHA-256, never the content)", method: "GET", path: envP + "/services/{service}/files", scope: "variables:read"},
+	{name: "service-file set", use: "Create or replace one config file; takes effect at the next deployment", method: "PUT", path: envP + "/services/{service}/files", scope: "variables:write",
+		body: []field{req("path", "path", "Absolute path inside the container"), str("content", "_.content", "Content (prefer --content-file over the command line)"), file("content-file", "_.content-file", "Read the content from a file (- for stdin; ends with one newline)"),
+			str("mode", "_.mode", "Octal mode (default 0444)"), num("uid", "uid", "Owner user ID (default 0)"), num("gid", "gid", "Owner group ID (default 0)")},
+		before: serviceFileBody},
+	{name: "service-file delete", use: "Delete a config file; takes effect at the next deployment", method: "DELETE", path: envP + "/services/{service}/files/{file}", scope: "variables:write"},
 	{name: "variable inherited", use: "Org variables a service inherits in an environment (metadata only, with the level that overrides each)", method: "GET", path: svcP + "/inherited-variables", scope: "variables:read", query: []qparam{envQuery}},
 
 	// ---- org variables ----
@@ -100,6 +107,43 @@ func variableSetBody(in *invocation) error {
 		item["build_time"] = bt
 	}
 	in.body["items"] = []any{item}
+	return nil
+}
+
+// serviceFileBody fills content from --content-file and turns --mode (octal text) into a number.
+func serviceFileBody(in *invocation) error {
+	scratch, _ := in.body["_"].(map[string]any)
+	delete(in.body, "_")
+	content, hasContent := scratch["content"].(string)
+	if f, ok := scratch["content-file"]; ok {
+		if hasContent {
+			return errors.New("--content and --content-file are exclusive")
+		}
+		b, err := load(f, "content-file")
+		if err != nil {
+			return err
+		}
+		s, ok := b.(string)
+		if !ok {
+			return errors.New("--content-file: loader returned no text")
+		}
+		// The loader drops trailing newlines (it is made for values); a text file ends in one.
+		if s != "" {
+			s += "\n"
+		}
+		content, hasContent = s, true
+	}
+	if !hasContent {
+		return errors.New("--content or --content-file is required")
+	}
+	in.body["content"] = content
+	if m, ok := scratch["mode"].(string); ok && m != "" {
+		n, err := strconv.ParseUint(m, 8, 32)
+		if err != nil || n > 0o777 {
+			return errors.New("--mode must be an octal number up to 0777")
+		}
+		in.body["mode"] = int(n)
+	}
 	return nil
 }
 

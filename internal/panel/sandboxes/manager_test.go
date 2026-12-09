@@ -2825,13 +2825,13 @@ func TestSecretHygieneBasicAuthUTF8AuditSummaryAndCustomTemplateAudit(t *testing
 	}
 	// Shared value with a private variable IS redacted (Hard Rule 5).
 	shared := auditExecSummary(core.SandboxExecRequest{
-		Cmd: "echo 8080",
+		Cmd: "echo /data/shared",
 		Env: map[string]string{
-			"PORT":       "8080",
-			"SECRET_NUM": "8080",
+			"DATA_DIR":   "/data/shared",
+			"SECRET_NUM": "/data/shared",
 		},
 	})
-	if strings.Contains(shared, "8080") {
+	if strings.Contains(shared, "/data/shared") {
 		t.Fatalf("auditExecSummary did not redact value shared with private variable: %q", shared)
 	}
 

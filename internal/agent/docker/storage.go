@@ -288,6 +288,13 @@ func (r *Runtime) StorageUsage(ctx context.Context, req *agentpb.StorageReport, 
 		case v.Labels[labelBuildkit] != "":
 			out.BuildkitVolumes = append(out.BuildkitVolumes, buildkitVolume(v))
 			continue
+		case anonymousOrphan(v, mounted, now):
+			c := get(KindVolumesOrphaned)
+			c.Count++
+			c.Bytes += max(size, 0)
+			c.ReclaimableBytes += max(size, 0)
+			out.Orphans = append(out.Orphans, &agentpb.OrphanVolume{Name: v.Name, SizeBytes: size, CreatedAt: v.CreatedAt})
+			continue
 		case !ownedVolumeRE.MatchString(v.Name):
 			c := get(KindVolumesPlatform)
 			c.Count++
@@ -442,7 +449,8 @@ var ErrNotOrphan = errors.New("not an orphan service volume")
 // takes it), is what stops a container created meanwhile from losing the volume. The size is
 // -1 (inspect does not measure; the caller fills it from its last report).
 func (r *Runtime) removeOrphan(ctx context.Context, name string, known []string, scope ServiceScope, dryRun bool) (int64, error) {
-	if !serviceVolumeRE.MatchString(name) || !scope.volume(name) {
+	anon := anonymousVolumeRE.MatchString(name) && scope.all() // anonymous volumes belong to no service
+	if !anon && (!serviceVolumeRE.MatchString(name) || !scope.volume(name)) {
 		return -1, ErrNotOrphan
 	}
 	unlock := r.locks.lock("vol:" + name)
@@ -460,7 +468,7 @@ func (r *Runtime) removeOrphan(ctx context.Context, name string, known []string,
 	}
 	v := ins.Volume
 	v.Name = name
-	if !orphan(v, mounted, known) {
+	if !orphan(v, mounted, known) && !(anon && anonymousOrphan(v, mounted, time.Now())) {
 		return -1, ErrNotOrphan
 	}
 	if dryRun {
@@ -490,12 +498,11 @@ func (r *Runtime) pruneImagesScoped(ctx context.Context, keep map[string]bool, s
 		}
 		n, errs := 0, []error(nil)
 		for _, im := range cands {
-			_, err := r.cli.ImageRemove(ctx, im.ID, client.ImageRemoveOptions{PruneChildren: false})
-			switch {
-			case err == nil:
+			gone, err := r.removeImage(ctx, im)
+			if gone {
 				n++
-			case cerrdefs.IsNotFound(err), cerrdefs.IsConflict(err):
-			default:
+			}
+			if err != nil {
 				errs = append(errs, fmt.Errorf("remove %s: %w", shortID(im.ID), err))
 			}
 		}
@@ -516,6 +523,51 @@ func (r *Runtime) pruneImagesScoped(ctx context.Context, keep map[string]bool, s
 		bytes += uniqueSize(im)
 	}
 	return len(cands), bytes, nil
+}
+
+// removeImage removes one candidate without force and reports whether it got rid of anything.
+// An image with several tags is removed tag by tag, the image going with its last tag: removing
+// it by ID is refused (Docker: 409, Podman: another error) while more than one tag points at it.
+// An untagged image goes by ID. Missing images and conflicts are skipped, as before.
+func (r *Runtime) removeImage(ctx context.Context, im image.Summary) (bool, error) {
+	refs := imageRemovalRefs(im)
+	gone := false
+	var errs []error
+	for _, ref := range refs {
+		_, err := r.cli.ImageRemove(ctx, ref, client.ImageRemoveOptions{PruneChildren: false})
+		switch {
+		case err == nil:
+			gone = true
+		case cerrdefs.IsNotFound(err), cerrdefs.IsConflict(err):
+		default:
+			errs = append(errs, fmt.Errorf("tag %s: %w", ref, err))
+		}
+	}
+	return gone, errors.Join(errs...)
+}
+
+// imageRemovalRefs are the references to remove one by one so the image goes with the last:
+// its tags; without tags, its repo@digest references when several repositories point at it
+// (removal by ID is refused then, as for several tags); otherwise the ID.
+func imageRemovalRefs(im image.Summary) []string {
+	if refs := imageTagRefs(im); len(refs) > 0 {
+		return refs
+	}
+	if len(im.RepoDigests) > 1 {
+		return slices.Clone(im.RepoDigests)
+	}
+	return []string{im.ID}
+}
+
+// imageTagRefs are the real tags of an image (not the "<none>:<none>" placeholder).
+func imageTagRefs(im image.Summary) []string {
+	var out []string
+	for _, t := range im.RepoTags {
+		if t != "" && t != "<none>:<none>" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // imageCandidates are the images cleanup removes: unused by any container, not kept, not

@@ -97,6 +97,12 @@ var coreSpecs = []*spec{
 		query: []qparam{q("dry-run", "dry_run", "1 to plan without writing")},
 		body: []field{raw("variables", "variables", "JSON object of template variables"), raw("databases", "databases", "JSON object {ENV_PREFIX: {mode: new|existing, service_id}}"),
 			raw("registry-credentials", "registry_credentials", "JSON object {compose service: registry credential ID}")}},
+	{name: "project install-custom-template", use: "Install a template from a YAML document that is not in the catalog (platform admin; same validation and installer as install-template)", method: "POST", path: projP + "/custom-template", scope: "platform:admin", dataFile: true,
+		query: []qparam{q("dry-run", "dry_run", "true to validate and plan without writing")},
+		body: []field{str("template", "template", "The template YAML text (or --template-file)"), file("template-file", "_.template-file", "Read the template YAML from a file (- for stdin)"),
+			raw("variables", "variables", "JSON object of template variables"), raw("databases", "databases", "JSON object {ENV_PREFIX: {mode: new|existing, service_id}}"),
+			raw("registry-credentials", "registry_credentials", "JSON object {compose service: registry credential ID}")},
+		before: templateSource},
 	{name: "template list", use: "List service templates", method: "GET", path: "/templates", scope: "projects:read", aliases: []string{"templates"}},
 
 	// ---- environments and previews ----

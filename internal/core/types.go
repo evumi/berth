@@ -360,6 +360,12 @@ type Service struct {
 	DrainSecs int         `json:"drain_seconds"`
 	StopGrace int         `json:"stop_grace_seconds"`
 	Command   []string    `json:"command,omitempty"`
+	// User is the container's run-as user: uid[:gid] or names the image defines (core.ValidRunUser).
+	// Empty runs the image's USER.
+	User      string      `json:"user,omitempty"`
+	// Entrypoint is the container's entrypoint as an argv (never a shell string); Command is its
+	// arguments. Empty: the image's entrypoint and, without a Command, its default command.
+	Entrypoint []string `json:"entrypoint,omitempty"`
 	Stateful  bool        `json:"stateful"` // forces recreate, never two copies
 	Volumes   []Volume    `json:"volumes,omitempty"`
 	// VolumeOverlap: the app tolerates two copies mounting its volumes at the same time (uploads,
@@ -682,8 +688,13 @@ type Instance struct {
 	Healthcheck bool `json:"healthcheck,omitempty"`
 	// GRPCService is the health.grpc_service a grpc instance is probed with, fixed at creation
 	// like Kind: a wrong name edited in later never fails (and restarts) running instances.
-	GRPCService string    `json:"grpc_service,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	GRPCService string `json:"grpc_service,omitempty"`
+	// HealthReason is why a serving instance is not healthy right now (its runtime probe
+	// failed and its traffic was withdrawn, its restart budget is spent, its container was
+	// stopped outside Berth). Empty: nothing is wrong. State stays healthy while it is set;
+	// the console shows the instance as unhealthy with this text.
+	HealthReason string    `json:"health_reason,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // ServiceKind is the kind the instance was created as (http for rows from before kinds).

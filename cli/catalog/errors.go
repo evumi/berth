@@ -31,7 +31,7 @@ var knownErrorCodes = map[string]bool{
 	// Storage clusters (docs/API.md "Object storage"): one change at a time, majority rules.
 	"cluster_busy": true, "quorum": true,
 	// Nodes and agents.
-	"agent_outdated": true, "deregistered": true, "node_busy": true, "node_offline": true, "node_unreachable": true,
+	"agent_outdated": true, "agent_too_old": true, "deregistered": true, "node_busy": true, "node_offline": true, "node_unreachable": true,
 	"instance_conflict": true, "instance_unverified": true, "ipv6_unverified": true, "not_running": true, "not_ready": true,
 	"still_finishing": true, "timeout": true, "output_overflow": true, "system_resolver": true,
 	// Other documented codes.

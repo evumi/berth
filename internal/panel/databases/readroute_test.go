@@ -3,6 +3,7 @@ package databases
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -137,8 +138,8 @@ func TestPgBouncerScriptHasReadEntry(t *testing.T) {
 func TestProxySQLScriptHasReadUser(t *testing.T) {
 	dir := t.TempDir()
 	script := strings.ReplaceAll(proxysqlScript, "/etc/proxysql", dir+"/proxysql")
-	i := strings.Index(script, "exec proxysql")
-	script = script[:i] + "cat " + dir + "/proxysql.cnf"
+	i := strings.Index(script, "\nberth_park_missing &")
+	script = script[:i] + "\ncat " + dir + "/proxysql.cnf"
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{"BERTH_SLUG=db", "BERTH_MAX_ORDINAL=2", "MYSQL_USER=app", "MYSQL_PASSWORD=pw", "MYSQL_ROOT_PASSWORD=root", "PATH=/usr/bin:/bin"}
 	out, err := cmd.Output()
@@ -161,5 +162,62 @@ func TestProxySQLScriptHasReadUser(t *testing.T) {
 	}
 	if ServiceProxyConfigVersion(&core.Service{Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "mysql"}}) != ProxyConfigVersion("mysql") {
 		t.Error("a MySQL proxy has no version to compare")
+	}
+}
+
+// A one-member database must not have its monitor probe the pre-provisioned aliases that do not
+// exist: they are parked OFFLINE_HARD until they first resolve, then put back ONLINE once.
+func TestProxySQLParksUnresolvableSlots(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hosts, log, ticks := filepath.Join(dir, "hosts"), filepath.Join(dir, "log"), filepath.Join(dir, "ticks")
+	if err := os.WriteFile(hosts, []byte("db--m0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write("getent", `grep -qx "$2" `+hosts)
+	gone := filepath.Join(dir, "gone")
+	write("mysql", `[ "$MYSQL_PWD" = root ] || exit 3
+shift 9
+echo "$2" >> `+log+`
+[ "$2" = "SELECT 1" ] && [ -f `+gone+` ] && exit 1
+exit 0`)
+	// The member db--m2 appears before the second pass. The second sleep fails: the watcher must
+	// go on. From the third sleep on the admin interface is gone, which ends the watcher, and the
+	// slots it parked go back ONLINE on the way out.
+	write("sleep", `echo x >> `+ticks+`
+n=$(($(wc -l < `+ticks+`)))
+[ "$n" = 1 ] && echo db--m2 >> `+hosts+`
+[ "$n" -ge 3 ] && : > `+gone+`
+[ "$n" != 2 ]`)
+	script := strings.ReplaceAll(proxysqlScript, "/etc/proxysql", dir+"/proxysql")
+	i := strings.Index(script, "\nberth_park_missing &")
+	script = script[:i] + "\nberth_park_missing"
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"BERTH_SLUG=db", "BERTH_MAX_ORDINAL=4", "MYSQL_USER=app", "MYSQL_PASSWORD=pw", "MYSQL_ROOT_PASSWORD=root", "PATH=" + bin + ":/usr/bin:/bin"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.HasPrefix(l, "UPDATE") {
+			got = append(got, strings.Fields(strings.SplitN(l, "SET status=", 2)[1])[0]+" "+strings.Split(strings.SplitN(l, "hostname='", 2)[1], "'")[0])
+		}
+	}
+	want := []string{"'OFFLINE_HARD' db--m1", "'OFFLINE_HARD' db--m2", "'OFFLINE_HARD' db--m3", "'ONLINE' db--m2",
+		"'ONLINE' db--m1", "'ONLINE' db--m2", "'ONLINE' db--m3"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("admin updates %q, want %q (db--m0 resolves and is never touched; db--m2 comes back once, a failed sleep does not end the watcher, and the exit puts every parked slot back)", got, want)
 	}
 }

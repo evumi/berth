@@ -1890,6 +1890,24 @@ on('PUT', '/orgs/:org/environments/:env/variables', (m, b: { items: VariableInpu
   }
   return json(200, { items: [] })
 })
+// Config files: metadata only, like variables; the mock keeps nothing but the size.
+const mockFiles: Array<{ id: string; environment_id: string; service_id: string; path: string; mode: number; uid: number; gid: number; size: number; updated_at: string; updated_by: string }> = []
+on('GET', '/orgs/:org/environments/:env/services/:svc/files', (m) => list(mockFiles.filter((f) => f.environment_id === m[2] && f.service_id === m[3])))
+on('PUT', '/orgs/:org/environments/:env/services/:svc/files', (m, b: { path: string; content: string; mode?: number; uid?: number; gid?: number }) => {
+  if (!b.path?.startsWith('/') || /^\/(proc|sys|dev)(\/|$)/.test(b.path)) return err(422, 'invalid', 'bad path', 'path')
+  const ex = mockFiles.find((f) => f.environment_id === m[2] && f.service_id === m[3] && f.path === b.path)
+  const row = { path: b.path, mode: b.mode ?? 0o444, uid: b.uid ?? 0, gid: b.gid ?? 0, size: b.content.length, updated_at: new Date().toISOString(), updated_by: ME }
+  if (ex) { Object.assign(ex, row); return json(200, ex) }
+  const f = { ...row, id: rid('sfl'), environment_id: m[2]!, service_id: m[3]! }
+  mockFiles.push(f)
+  return json(200, f)
+})
+on('DELETE', '/orgs/:org/environments/:env/services/:svc/files/:file', (m) => {
+  const i = mockFiles.findIndex((x) => x.id === m[4])
+  if (i < 0) return err(404, 'not_found', 'file not found')
+  mockFiles.splice(i, 1)
+  return json(204, undefined)
+})
 on('DELETE', '/orgs/:org/variables/:v', (m) => {
   const i = F.variables.findIndex((x) => x.id === m[2])
   if (i < 0) return err(404, 'not_found', 'variable not found')
@@ -2166,6 +2184,43 @@ on('GET', '/orgs/:org/services/:s/instances', (m, _b, url) => {
         }
       }),
   )
+})
+
+// Engine-reported diagnostics of an instance (docs/API.md "Instance diagnostics").
+on('GET', '/orgs/:org/instances/:i/diagnostics', (m) => {
+  const ins = F.instances.find((i) => i.id === m[2] && i.org_id === m[1])
+  if (!ins) return err(404, 'not_found', 'instance not found')
+  const node = F.nodes.find((n) => n.id === ins.node_id)
+  if (!node || node.status !== 'online') return err(503, 'node_offline', 'the instance\'s node is offline')
+  const svc = F.services.find((x) => x.id === ins.service_id)
+  return json(200, {
+    collected_at: new Date().toISOString(),
+    state: 'running',
+    started_at: ins.created_at,
+    restart_count: 1,
+    exit_code: 137,
+    finished_at: ins.created_at,
+    exit_message: `Instance ${ins.id} was killed (exit code 137, usually out of memory; its container memory limit is 512 MB).`,
+    oom_killed: false,
+    image: svc?.source?.image ?? 'ghcr.io/example/app:1.0',
+    image_id: 'sha256:5f1c0d3a9b7e4c2d8a6f1e0b3c5d7a9e1b2c4d6f8a0b1c3d5e7f9a1b3c5d7e9f',
+    repo_digests: ['ghcr.io/example/app@sha256:9a8b7c6d5e4f30211a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081'],
+    entrypoint: ['/app/server'],
+    command: ['--config', '/app/config.yml', '--token', '***'],
+    runtime: 'runsc',
+    mounts: [
+      { target: '/app/data', kind: 'volume', name: 'berth-vol-app-data', read_only: false, size_bytes: 48_234_496 },
+      { target: '/var/cache', kind: 'anonymous_volume', read_only: false },
+      { target: '/tmp', kind: 'tmpfs', read_only: false },
+    ],
+    ports: [{ container_port: 3456, protocol: 'tcp', host_port: 32768 }],
+    memory_usage_bytes: 301_989_888,
+    memory_limit_bytes: 536_870_912,
+    cpu_milli: 40,
+    process_titles: ['PID', 'USER', 'COMMAND'],
+    processes: [['1', 'root', 'runsc-sandbox --root /var/run/docker/runtime-runsc'], ['2', 'root', 'runsc-gofer']],
+    notes: ['under gVisor the engine lists the sandbox\'s processes on the host, which may not include the application\'s own processes'],
+  })
 })
 
 // ---------- metrics ----------

@@ -62,6 +62,11 @@ type Node struct {
 	Available          KnownResources  `json:"available"`
 	LastSeen           *time.Time      `json:"last_seen"`
 	CapacityReportedAt *time.Time      `json:"capacity_reported_at"`
+	// DiskTotalMB and DiskFreeMB are the data disk from the node's last heartbeat (MiB, as df
+	// counts it); null for a node that has not reported one (offline, or an older agent).
+	// Disk is not part of the CPU and memory budget: placement only avoids a nearly full one.
+	DiskTotalMB *int `json:"disk_total_mb"`
+	DiskFreeMB  *int `json:"disk_free_mb"`
 }
 
 type Snapshot struct {
@@ -252,6 +257,13 @@ func (s Service) inventory(ctx context.Context) (Snapshot, error) {
 		r := Node{ID: n.ID, Name: n.Name, Status: n.Status, Worker: n.Worker, Ingress: n.Ingress,
 			Hardware: KnownResources{positive(n.CPUMilli), positive(n.MemoryMB)},
 			LastSeen: timestamp(n.LastSeen), CapacityReportedAt: timestamp(n.CapacityReportedAt)}
+		if d, ok := s.Scheduler.(interface {
+			DiskMB(string) (int, int, bool)
+		}); ok && n.Status == core.NodeOnline {
+			if total, free, ok := d.DiskMB(n.ID); ok && total > 0 {
+				r.DiskTotalMB, r.DiskFreeMB = &total, &free
+			}
+		}
 		r.Reserved = KnownResources{reserve(r.Hardware.CPUMilli), reserve(r.Hardware.MemoryMB)}
 		r.Allocatable = KnownResources{remaining(r.Hardware.CPUMilli, r.Reserved.CPUMilli), remaining(r.Hardware.MemoryMB, r.Reserved.MemoryMB)}
 		switch {

@@ -190,6 +190,9 @@ func validateRun(req *agentpb.RunContainer) error {
 	if err := checkImageRef(req.GetImage()); err != nil {
 		return err
 	}
+	if !core.ValidRunUser(req.GetUser()) {
+		return invalid("user must be uid[:gid] or user[:group]")
+	}
 	if n := req.GetNetwork(); n != "" {
 		if err := validateNetworkName(n); err != nil {
 			return err
@@ -243,6 +246,12 @@ func validateRun(req *agentpb.RunContainer) error {
 		return err
 	}
 	if err := validateHealthcheck(req); err != nil {
+		return err
+	}
+	if err := validateConfigFiles(req); err != nil {
+		return err
+	}
+	if err := validateEntrypoint(req); err != nil {
 		return err
 	}
 	if len(req.GetFiles()) > 0 {
@@ -396,7 +405,15 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 		}
 	}
 
+	if len(req.GetEntrypoint()) > 0 {
+		// The service's own entrypoint; command (possibly none: the image's default command is
+		// not inherited, as in Compose) is its arguments.
+		cfg.Entrypoint = append([]string(nil), req.GetEntrypoint()...)
+		cfg.Cmd = append([]string(nil), req.GetCommand()...)
+	}
+
 	cfg.Healthcheck = healthcheck(req)
+	cfg.User = req.GetUser() // validated by validateRun; empty keeps the image's USER
 
 	host := &container.HostConfig{
 		LogConfig: logConfig(req.GetLogMaxBytes()),

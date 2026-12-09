@@ -27,6 +27,10 @@ func (s *Scheduler) SetReservationStore(st store.Store) { s.reservationStore = s
 func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources core.Resources, only, replace []string, together bool) ([]core.Node, func(string, func() error) (bool, error), error) {
 	s.reservationMu.Lock()
 	defer s.reservationMu.Unlock()
+	return s.reservePlace(ctx, replicas, resources, only, replace, together)
+}
+
+func (s *Scheduler) reservePlace(ctx context.Context, replicas int, resources core.Resources, only, replace []string, together bool) ([]core.Node, func(string, func() error) (bool, error), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -122,6 +126,7 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 		allowed[id] = true
 	}
 	var nodes []core.Node
+	memNeed := resources.MemoryRequest()
 	count := 1
 	if together {
 		count = replicas
@@ -143,12 +148,12 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 					continue
 				}
 				b := ws[best].Node
-				if rs.less(c.Node, b, h.pending[c.Node.ID]+existing[c.Node.ID], h.pending[b.ID]+existing[b.ID], c.FreeMB, ws[best].FreeMB) {
+				if rs.less(c.Node, b, h.pending[c.Node.ID]+existing[c.Node.ID], h.pending[b.ID]+existing[b.ID], c.FreeMB, ws[best].FreeMB, c.Prefer, ws[best].Prefer, c.FreeMB >= memNeed*count, ws[best].FreeMB >= memNeed*count, c.LowDisk, ws[best].LowDisk) {
 					best = i
 				}
 				continue
 			}
-			if best < 0 || h.pending[c.Node.ID] < h.pending[ws[best].Node.ID] || h.pending[c.Node.ID] == h.pending[ws[best].Node.ID] && c.FreeMB > ws[best].FreeMB {
+			if best < 0 || reserveBetter(c, ws[best], h.pending[c.Node.ID], h.pending[ws[best].Node.ID], memNeed*count) {
 				best = i
 			}
 		}
@@ -202,4 +207,23 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 		}
 		return true, nil
 	}, nil
+}
+
+// reserveBetter orders candidates without regions: fewest copies first (spreading), then a node
+// with room for the memory request, a disk that is not low, the node that runs the service, and
+// the most free memory. Only the first is a rule; the rest break ties.
+func reserveBetter(c, b Candidate, pendC, pendB, mem int) bool {
+	if pendC != pendB {
+		return pendC < pendB
+	}
+	if fc, fb := c.FreeMB >= mem, b.FreeMB >= mem; fc != fb {
+		return fc
+	}
+	if c.LowDisk != b.LowDisk {
+		return b.LowDisk
+	}
+	if c.Prefer != b.Prefer {
+		return c.Prefer
+	}
+	return c.FreeMB > b.FreeMB
 }

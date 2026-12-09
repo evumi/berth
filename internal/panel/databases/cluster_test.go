@@ -668,3 +668,70 @@ func TestProxyConfigCurrentAcceptsV021(t *testing.T) {
 		}
 	}
 }
+
+// Clients that send these as startup parameters are not refused; the pooler ignores them.
+func TestPgBouncerIgnoresTimeoutStartupParameters(t *testing.T) {
+	const want = "ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout\n"
+	if n := strings.Count(pgbouncerScript, want); n != 2 {
+		t.Fatalf("%d listeners ignore the timeout startup parameters, want 2 (internal and external)", n)
+	}
+	dir := t.TempDir() + "/"
+	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
+	script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ncat "+dir+"pgbouncer.ini &", 1)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg-0", "PATH=/usr/bin:/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), want) {
+		t.Fatalf("generated pgbouncer.ini lacks %q:\n%s", want, out)
+	}
+}
+
+// options=-c search_path=x must reach the server connection on both listeners (Wiki.js 3), and
+// search_path must not be in the ignore list (PgBouncer 1.26.1 lets the ignore list win).
+func TestPgBouncerTracksSearchPathFromOptions(t *testing.T) {
+	if n := strings.Count(pgbouncerScript, "\ntrack_extra_parameters = IntervalStyle, search_path\n"); n != 2 {
+		t.Fatalf("%d listeners track IntervalStyle and search_path, want 2", n)
+	}
+	for _, line := range strings.Split(pgbouncerScript, "\n") {
+		if strings.HasPrefix(line, "ignore_startup_parameters") && strings.Contains(line, "search_path") {
+			t.Fatalf("search_path is ignored: %s", line)
+		}
+	}
+}
+
+// Proxies of every earlier release keep read-route maintenance (readroute.go skips a proxy that
+// is not current), so the hashes of those scripts are pinned here: computed from the code at
+// each revision, not from the current templates.
+func TestProxyConfigCurrentAcceptsEarlierReleases(t *testing.T) {
+	pg := func(mode string) *core.Service {
+		return &core.Service{Source: core.Source{DatabaseKind: "postgres", DatabasePoolMode: mode}}
+	}
+	my := &core.Service{Source: core.Source{DatabaseKind: "mysql"}}
+	for _, h := range []string{"3a68738aa46c", "f810632fbc7a"} {
+		line := "# berth-postgres-proxy " + h
+		if line == ProxyConfigVersion("postgres") {
+			t.Fatalf("%s is the current script; drop it from the compatible list", h)
+		}
+		if !ProxyConfigCurrent(pg(""), line) || !ProxyConfigCurrent(pg("session"), line+" session") || ProxyConfigCurrent(pg("session"), line) {
+			t.Errorf("postgres proxy %s", h)
+		}
+		if ProxyConfigCurrent(my, line) {
+			t.Errorf("a PostgreSQL hash is not a MySQL proxy: %s", h)
+		}
+	}
+	for _, h := range []string{"484751ee0ddb"} {
+		line := "# berth-mysql-proxy " + h
+		if line == ProxyConfigVersion("mysql") {
+			t.Fatalf("%s is the current script; drop it from the compatible list", h)
+		}
+		if !ProxyConfigCurrent(my, line) {
+			t.Errorf("mysql proxy %s", h)
+		}
+	}
+	if ProxyConfigCurrent(my, "# berth-mysql-proxy 000000000000") || ProxyConfigCurrent(pg(""), "# berth-postgres-proxy 000000000000") {
+		t.Error("an unknown script version is current")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -282,5 +283,59 @@ func TestZeroFieldsUseDefaultsWithoutOverflow(t *testing.T) {
 	c.check(ctx, &agentpb.CheckHealth{BackendAddr: ln.Addr().String()}, nil)
 	if el := time.Since(begin); el < time.Second {
 		t.Fatalf("returned after %v: a zero start timeout overflowed to a negative duration", el)
+	}
+}
+
+// A request's host becomes the HTTP probe's Host header; the connection still goes to the backend
+// address. An empty host keeps the backend address, and TCP probes ignore it.
+func TestHTTPHostHeader(t *testing.T) {
+	var seen atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Store(r.Host)
+		if r.Host != "app.example.com" {
+			http.Error(w, "bad host", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	c := &Checker{State: running(), Unit: 10 * time.Millisecond}
+	req := func(host string) *agentpb.CheckHealth {
+		return &agentpb.CheckHealth{BackendAddr: addrOf(srv), Path: "/", Host: host, HealthyThreshold: 1, StartTimeoutSeconds: 2, TimeoutSeconds: 1}
+	}
+	if res := c.Check(context.Background(), req("app.example.com")); !res.GetHealthy() {
+		t.Fatalf("with host: %+v", res)
+	}
+	if res := c.Check(context.Background(), req("")); res.GetHealthy() || seen.Load() != addrOf(srv) {
+		t.Fatalf("without host: %+v saw %v", res, seen.Load())
+	}
+	tcp := &agentpb.CheckHealth{BackendAddr: addrOf(srv), Host: "ignored", HealthyThreshold: 1, StartTimeoutSeconds: 2, TimeoutSeconds: 1}
+	if res := c.Check(context.Background(), tcp); !res.GetHealthy() {
+		t.Fatalf("tcp: %+v", res)
+	}
+}
+
+// An app that only answers its backend address (it does not serve the name the panel sent,
+// e.g. a custom domain added after its last deployment) must stay healthy.
+func TestHTTPHostHeaderFallsBackToBackendAddress(t *testing.T) {
+	var hosts []string
+	var mu sync.Mutex
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hosts = append(hosts, r.Host)
+		mu.Unlock()
+		if r.Host != addrOf(srv) {
+			http.Error(w, "unknown host", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := &Checker{State: running(), Unit: 10 * time.Millisecond}
+	res := c.Check(context.Background(), &agentpb.CheckHealth{BackendAddr: addrOf(srv), Path: "/", Host: "new.example.com", HealthyThreshold: 1, StartTimeoutSeconds: 2, TimeoutSeconds: 1})
+	if !res.GetHealthy() {
+		t.Fatalf("fallback: %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hosts) < 2 || hosts[0] != "new.example.com" || hosts[1] != addrOf(srv) {
+		t.Fatalf("hosts tried = %v, want the name first, then the backend address", hosts)
 	}
 }

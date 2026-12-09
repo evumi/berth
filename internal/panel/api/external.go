@@ -341,9 +341,23 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 		return nil, err
 	}
 	c := databases.ConnectionOf(kind)
+	// A MongoDB created with an application database names it in its URL; older ones do not.
+	mongoDB := ""
+	if kind == "mongodb" {
+		vars, err := os.Variables(ctx, env.ID)
+		if err != nil {
+			return nil, err
+		}
+		if databases.HasMongoDatabase(vars, svc.ID) {
+			// The name is the service's own encrypted variable and can be any valid name:
+			// show the variable, never a name this handler cannot know (the reveal has it).
+			mongoDB = databases.MongoDatabasePlaceholder
+			c.Database = ""
+		}
+	}
 	v := &connectionView{EnvironmentID: env.ID, Internal: internalConn{
 		Host: host, Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
-		URLTemplate: databases.URLTemplate(kind, host, port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind, ""),
+		URLTemplate: databases.URLTemplateIn(kind, host, port, mongoDB), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind, ""),
 	}}
 	live, err := os.LiveDeployment(ctx, svc.ID, env.ID)
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
@@ -451,7 +465,7 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 			ext.Host, ext.HostSource = s.externalHost(node)
 		}
 		if ext.Host != "" && ext.Port > 0 {
-			ext.URLTemplate = databases.URLTemplate(kind, ext.Host, ext.Port)
+			ext.URLTemplate = databases.URLTemplateIn(kind, ext.Host, ext.Port, mongoDB)
 			if issuer == tlsIssuerPlatform {
 				ext.URLTemplate = platformTLSURL(kind, ext.URLTemplate)
 			} else {

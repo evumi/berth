@@ -100,11 +100,11 @@ func runMsg(id, inst string) *agentpb.PanelMessage {
 
 func TestRunErrorPreservesPublicLogSettings(t *testing.T) {
 	s := newSink()
-	rt := &fakeRuntime{runErr: errors.New("listen :8080 production info credential=6379 encoded=" + base64.StdEncoding.EncodeToString([]byte("6379")))}
+	rt := &fakeRuntime{runErr: errors.New("listen :8080 production info credential=637912 encoded=" + base64.StdEncoding.EncodeToString([]byte("637912")))}
 	d := newTestDispatcher(t, rt, s)
 	msg := runMsg("public-settings", "i1")
 	msg.GetRun().Env = map[string]string{
-		"PORT": "8080", "NODE_ENV": "production", "LOG_LEVEL": "info", "PASSWORD": "6379",
+		"PORT": "8080", "NODE_ENV": "production", "LOG_LEVEL": "info", "PASSWORD": "637912",
 	}
 	ctx := context.Background()
 	d.handle(ctx, ctx, msg)

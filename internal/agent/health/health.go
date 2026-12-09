@@ -14,6 +14,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // Defaults match core.Service.Defaults so a zero field behaves like the platform default.
@@ -47,6 +48,28 @@ const tcpCloseWait = 100 * time.Millisecond
 // instead of after the whole start timeout.
 type ContainerState interface {
 	ContainerRunning(ctx context.Context, containerID string) (running bool, detail string, err error)
+}
+
+// ContainerRestarter is implemented by a ContainerState that can start a container again that
+// exited with code 0. Such an app (a configuration saved, a first-run setup done) expects its
+// supervisor to start it again, and the engine's on-failure policy does not.
+type ContainerRestarter interface {
+	// RestartCleanExit starts the container again when it is stopped after exit code 0 and
+	// reports whether it did. A container the engine runs or restarts, or that exited with
+	// another code, is left alone.
+	RestartCleanExit(ctx context.Context, containerID string) (restarted bool, err error)
+}
+
+// MaxCleanExitRestarts bounds the restarts of one start-up check (CheckHealth.restart_exited);
+// the panel's runtime recovery has its own budget afterwards.
+const MaxCleanExitRestarts = 3
+
+type noticeKey struct{}
+
+// WithNotice makes Check report what it does besides probing (a restart of an exited
+// container) to fn, one human line each; the dispatcher turns them into deployment log lines.
+func WithNotice(ctx context.Context, fn func(string)) context.Context {
+	return context.WithValue(ctx, noticeKey{}, fn)
 }
 
 // ContainerEnv is implemented by a ContainerState that can read one variable of a managed
@@ -197,18 +220,35 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 		case path == "":
 			return probeTCP(ctx, addr, timeout)
 		default:
-			return probeHTTP(ctx, client, "http://"+addr+path)
+			return probeHTTP(ctx, client, "http://"+addr+path, req.GetHost())
 		}
 	}
 
 	passes := 0
 	last := "no probe completed"
 	var failGap time.Duration
+	restarts := 0
+	notice, _ := ctx.Value(noticeKey{}).(func(string))
 	for attempt := 1; ; attempt++ {
 		if c.State != nil && req.GetContainerId() != "" {
 			running, detail, err := c.State.ContainerRunning(ctx, req.GetContainerId())
 			if err == nil && !running {
-				return &agentpb.HealthResult{Detail: "container is not running: " + detail}
+				if rs, ok := c.State.(ContainerRestarter); ok && req.GetRestartExited() && restarts < MaxCleanExitRestarts {
+					if again, rerr := rs.RestartCleanExit(ctx, req.GetContainerId()); rerr == nil && again {
+						restarts++
+						passes = 0
+						if notice != nil {
+							notice(fmt.Sprintf("Container exited (%s); restarting it (%d of %d).", detail, restarts, MaxCleanExitRestarts))
+						}
+						running = true
+					}
+				}
+				if !running {
+					if restarts > 0 {
+						detail += fmt.Sprintf(" after %d restart(s)", restarts)
+					}
+					return &agentpb.HealthResult{Detail: "container is not running: " + detail}
+				}
 			}
 		}
 		err := probe()
@@ -273,22 +313,48 @@ func probeTCP(ctx context.Context, addr string, timeout time.Duration) error {
 	return errors.New("tcp connect: connection closed by the backend (is the app listening yet?)")
 }
 
-func probeHTTP(ctx context.Context, client *http.Client, url string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// probeHTTP gets url. A non-empty host is tried first as the request's Host, for apps that refuse
+// a Host other than their public name; the connection still goes to the backend address in url.
+// When the app answers that with an error status, the backend address is tried as Host, as
+// before the field existed: an app that was healthy without the name stays healthy when the
+// name is one it does not serve (a custom domain added after its last deployment).
+func probeHTTP(ctx context.Context, client *http.Client, url, host string) error {
+	if host != "" {
+		status, err := httpStatus(ctx, client, url, host)
+		if err != nil {
+			return err
+		}
+		if status >= 200 && status < 400 {
+			return nil
+		}
+	}
+	status, err := httpStatus(ctx, client, url, "")
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "berth-health/1")
+	if status >= 200 && status < 400 {
+		return nil
+	}
+	return fmt.Errorf("http status %d", status)
+}
+
+// httpStatus does one GET and returns the status code. An empty host leaves the URL's.
+func httpStatus(ctx context.Context, client *http.Client, url, host string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", core.HealthUserAgent)
+	if host != "" {
+		req.Host = host
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("http get: %w", stripAddr(err))
+		return 0, fmt.Errorf("http get: %w", stripAddr(err))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		return nil
-	}
-	return fmt.Errorf("http status %d", resp.StatusCode)
+	return resp.StatusCode, nil
 }
 
 // stripAddr keeps the probe detail short and stable ("connection refused").

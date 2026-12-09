@@ -57,8 +57,9 @@ func validate(s *core.Service) error {
 	if s.Source.Type == core.SourceImage && (!pinned.MatchString(s.Source.Image) || strings.HasSuffix(s.Source.Image, ":latest")) {
 		return errors.New("image not pinned: " + s.Source.Image)
 	}
-	if s.Port <= 0 {
-		return errors.New("template services must expose a port")
+	// The real normalizeService accepts port 0 (a background service), so templates may too.
+	if s.Port < 0 {
+		return errors.New("negative port")
 	}
 	return nil
 }
@@ -525,5 +526,111 @@ func TestOTelLGTM(t *testing.T) {
 	}
 	if got["GF_SECURITY_ADMIN_USER"] != "admin" || len(got["GF_SECURITY_ADMIN_PASSWORD"]) != 24 {
 		t.Fatalf("variables = %v", got)
+	}
+}
+
+func loadOne(t *testing.T, compose, extra string) (*Template, error) {
+	t.Helper()
+	data := "id: test\nname: test\ncompose: |\n" + compose + extra + "\n"
+	all, err := load(fstest.MapFS{"catalog/test.yaml": &fstest.MapFile{Data: []byte(data)}})
+	if err != nil {
+		return nil, err
+	}
+	return &all[0], nil
+}
+
+const rolloutCompose = "  services:\n    app:\n      image: example/app:1\n      ports: ['8080']\n    worker:\n      image: example/app:1\n      volumes: ['qvol:/data']\n  volumes:\n    qvol: {}\n"
+
+func TestRolloutOptionalStrategyAndStartTimeout(t *testing.T) {
+	tpl, err := loadOne(t, rolloutCompose, "rollouts: {app: {health_path: /up, start_timeout_seconds: 600}, worker: {volume_overlap: true}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	_, org, p, _, in := setup(t)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range res.Services {
+		switch s.Name {
+		case "app":
+			if s.Strategy != core.StrategyBlueGreen || s.Health.Path != "/up" || s.Health.StartTimeoutSecs != 600 {
+				t.Fatalf("app = %+v %+v", s.Strategy, s.Health)
+			}
+		case "worker":
+			if s.Strategy != core.StrategyBlueGreen || s.Stateful || s.Port != 0 {
+				t.Fatalf("worker overlap = %+v stateful=%v port=%d", s.Strategy, s.Stateful, s.Port)
+			}
+		}
+	}
+}
+
+func TestRolloutEmptyStrategyUsesDefaultsForVolumes(t *testing.T) {
+	tpl, err := loadOne(t, rolloutCompose, "rollouts: {worker: {health_path: /x}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, org, p, _, in := setup(t)
+	res, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range res.Services {
+		if s.Name == "worker" && s.Strategy != core.StrategyRecreate {
+			t.Fatalf("worker strategy = %s", s.Strategy)
+		}
+	}
+}
+
+func TestRolloutStrategyAndTimeoutValidation(t *testing.T) {
+	_, err := loadOne(t, rolloutCompose, "rollouts: {app: {strategy: magic}}")
+	if err == nil || !strings.Contains(err.Error(), "bluegreen, rolling or recreate") {
+		t.Fatalf("bad strategy: %v", err)
+	}
+	for _, n := range []string{"5", "119", "3601", "-1"} {
+		if _, err := loadOne(t, rolloutCompose, "rollouts: {app: {start_timeout_seconds: "+n+"}}"); err == nil {
+			t.Errorf("start_timeout_seconds %s accepted", n)
+		}
+	}
+	if _, err := loadOne(t, rolloutCompose, "rollouts: {app: {start_timeout_seconds: 3600}}"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A template service without ports or expose is a background service, as in a plain import.
+func TestTemplatePortlessServiceInstalls(t *testing.T) {
+	tpl, err := loadOne(t, "  services:\n    worker:\n      image: example/app:1\n", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, org, p, _, in := setup(t)
+	res, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl, nil, false, nil)
+	if err != nil || len(res.Services) != 1 || res.Services[0].Port != 0 {
+		t.Fatalf("install: %v %+v", err, res)
+	}
+}
+
+func TestLoadRejectsSystemMountPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, vol string
+		ok        bool
+	}{
+		{"system dir", "data:/etc/app/data", false},
+		{"long syntax", "{type: volume, source: data, target: /usr/share/x}", false},
+		{"anonymous", "/proc/x", false},
+		{"data", "data:/data", true},
+		{"mode suffix", "data:/data:ro", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := "id: test\nname: test\ncompose: |\n  services:\n    app:\n      image: example/app:1\n      volumes: [" + tc.vol + "]\n"
+			_, err := load(fstest.MapFS{"catalog/test.yaml": &fstest.MapFile{Data: []byte(data)}})
+			if tc.ok != (err == nil) {
+				t.Fatalf("err = %v", err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "outside system directories") {
+				t.Fatalf("unclear message: %v", err)
+			}
+		})
 	}
 }

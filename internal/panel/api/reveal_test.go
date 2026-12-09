@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -84,9 +85,44 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 	if v.User != "default" || v.Database != "0" || !strings.HasPrefix(v.InternalURL, "redis://default:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, rd.ID, w.prod)+":6379/0") {
 		t.Fatalf("redis %+v", v)
 	}
+	// A MongoDB created now names its application database; the URL keeps authSource and the set.
 	member.must(200, "POST", reveal(mg.ID), nil, &v)
-	if v.User != "root" || v.Database != "" || !strings.HasPrefix(v.InternalURL, "mongodb://root:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, mg.ID, w.prod)+":27017/?authSource=admin&replicaSet=rs0") {
+	if v.User != "root" || v.Database != "app" || !strings.HasPrefix(v.InternalURL, "mongodb://root:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, mg.ID, w.prod)+":27017/app?authSource=admin&replicaSet=rs0") {
 		t.Fatalf("mongodb %+v", v)
+	}
+	var conn struct {
+		Internal struct {
+			Database    string `json:"database"`
+			URLTemplate string `json:"url_template"`
+		} `json:"internal"`
+	}
+	c.must(200, "GET", o+"/services/"+mg.ID+"/connection", nil, &conn)
+	// The name is an encrypted service variable: the view points at it instead of guessing.
+	if conn.Internal.Database != "" || !strings.Contains(conn.Internal.URLTemplate, ":27017/"+databases.MongoDatabasePlaceholder+"?authSource=admin") {
+		t.Fatalf("mongodb connection %+v", conn)
+	}
+	// A name the user chose is what link variables and the reveal use; the view never says "app".
+	member.must(200, "PUT", o+"/environments/"+w.prod+"/variables", map[string]any{"items": []map[string]any{
+		{"key": databases.MongoDatabaseKey, "value": "shop", "service_id": mg.ID}}}, nil)
+	member.must(200, "POST", reveal(mg.ID), nil, &v)
+	if v.Database != "shop" || !strings.Contains(v.InternalURL, ":27017/shop?authSource=admin") {
+		t.Fatalf("named mongodb reveal %+v", v)
+	}
+	c.must(200, "GET", o+"/services/"+mg.ID+"/connection", nil, &conn)
+	if strings.Contains(conn.Internal.URLTemplate, "/app") || conn.Internal.Database == "app" {
+		t.Fatalf("named mongodb connection %+v", conn)
+	}
+	// A MongoDB from before the marker keeps the URL it always had.
+	vars, err := h.db.Org(w.orgA).Variables(ctx, w.prod)
+	must(t, err)
+	for _, x := range vars {
+		if x.ServiceID == mg.ID && x.Key == databases.MongoDatabaseKey {
+			must(t, h.db.Org(w.orgA).DeleteVariable(ctx, x.ID))
+		}
+	}
+	c.must(200, "GET", o+"/services/"+mg.ID+"/connection", nil, &conn)
+	if conn.Internal.Database != "admin" || !strings.Contains(conn.Internal.URLTemplate, ":27017/?authSource=admin") {
+		t.Fatalf("legacy mongodb connection %+v", conn)
 	}
 
 	// Only database services; other orgs' ids are not found; environments of other projects too.
@@ -120,16 +156,16 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 			t.Fatalf("audit carries a credential: %s", e.Meta)
 		}
 	}
-	if n != 5 {
-		t.Fatalf("reveal audit entries = %d, want 5", n)
+	if n != 6 {
+		t.Fatalf("reveal audit entries = %d, want 6", n)
 	}
 	// Nothing else ever carried a value: every response with the password was a reveal.
 	if strings.Contains(string(h.rawDB()), "my-own-password") {
 		t.Fatal("password stored in plain text")
 	}
 
-	// Rate limit per user: the member has used 5 of revealLimit.
-	for i := 5; i < revealLimit; i++ {
+	// Rate limit per user: the member has used 6 of revealLimit.
+	for i := 6; i < revealLimit; i++ {
 		member.must(200, "POST", reveal(pg.ID), nil, nil)
 	}
 	r = member.do("POST", reveal(pg.ID), nil)

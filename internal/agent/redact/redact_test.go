@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 func TestRedact(t *testing.T) {
@@ -37,17 +39,17 @@ func TestRedact(t *testing.T) {
 }
 
 func TestOverlappingAndNested(t *testing.T) {
-	r := New([]string{"abcdef", "cdefgh", "defg"})
+	r := rawRedactor([]string{"abcdef", "cdefgh", "defg"})
 	if got := r.String("xxabcdefghyy"); got != "xx***yy" {
 		t.Fatalf("got %q", got)
 	}
 	// a short pattern inside a long one
-	r = New([]string{"password123", "word"})
+	r = rawRedactor([]string{"password123", "word"})
 	if got := r.String("my password123 and word"); got != "my *** and ***" {
 		t.Fatalf("got %q", got)
 	}
 	// a long pattern that starts before several earlier short matches
-	r = New([]string{"bcde", "fghi", "abcdefghijk"})
+	r = rawRedactor([]string{"bcde", "fghi", "abcdefghijk"})
 	if got := r.String("-abcdefghijk-"); got != "-***-" {
 		t.Fatalf("got %q", got)
 	}
@@ -187,5 +189,88 @@ func BenchmarkRedact(b *testing.B) {
 	b.SetBytes(int64(len(line)))
 	for i := 0; i < b.N; i++ {
 		r.Redact(line)
+	}
+}
+
+// fromEnv builds a Redactor the way the agent does for a container: public variables are
+// dropped by name and value, short values held only under unmarked names are token-only.
+func fromEnv(env map[string]string) *Redactor {
+	var vals []string
+	for k, v := range env {
+		if v != "" && !core.PublicLogVariable(k, v) {
+			vals = append(vals, v)
+		}
+	}
+	return NewSplit(core.SplitLogValues(vals, env))
+}
+
+func basic(userpass string) string {
+	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(userpass))
+}
+
+func TestRedactionRules(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+		in   string
+		want string
+	}{
+		// finding 1: encoded forms are substrings, whatever the value length
+		{"basic auth with a 7 byte password", map[string]string{"DB_PASSWORD": "hunter2"}, basic("admin:hunter2"), "Authorization: Basic YWRtaW46***"},
+		{"basic auth, password under an unmarked name", map[string]string{"SOME_VALUE": "hunter2"}, basic("admin:hunter2"), "Authorization: Basic YWRtaW46***"},
+		{"basic auth, token-only value (unpadded form)", map[string]string{"ADMIN_USER": "admin"}, basic("admin:x"), "Authorization: Basic ***6eA=="},
+		{"url-encoded form is a substring", map[string]string{"ADMIN_USER": "a b-cd"}, "q=a%20b-cdx a%20b-cdx", "q=***x ***x"},
+		{"query-escaped form is a substring", map[string]string{"ADMIN_USER": "a b-cd"}, "q=a+b-cdx", "q=***x"},
+		// secret names: plain substring, no exemption
+		{"PIN is redacted", map[string]string{"PIN": "4821"}, "pin 4821 accepted", "pin *** accepted"},
+		{"PIN inside a longer number", map[string]string{"ADMIN_PIN": "4821"}, "id=148219", "id=1***9"},
+		{"bool under a secret name", map[string]string{"API_TOKEN": "true"}, "t=true", "t=***"},
+		{"admin password inside a word", map[string]string{"ADMIN_PASSWORD": "admin"}, "administrator", "***istrator"},
+		{"webhook path", map[string]string{"WEBHOOK_PATH": "/hooks/x"}, "POST /hooks/x ok", "POST *** ok"},
+		{"secret value shared with a public-looking name", map[string]string{"RETRIES": "7777", "API_KEY": "7777"}, "n=7777", "n=***"},
+		// ordinary configuration stays readable
+		{"RETRIES is public", map[string]string{"RETRIES": "3"}, "retries 3 of 3", "retries 3 of 3"},
+		{"4 digit setting is public", map[string]string{"WORKERS": "1234"}, "w=1234", "w=1234"},
+		{"boolean is public", map[string]string{"DEBUG": "true"}, "debug true", "debug true"},
+		{"data dir is public", map[string]string{"DATA_DIR": "/data/app"}, "open /data/app/db", "open /data/app/db"},
+		{"long segment path is private", map[string]string{"DATA_DIR": "/" + strings.Repeat("aB3x", 20)}, "open /" + strings.Repeat("aB3x", 20), "open ***"},
+		{"admin user is not redacted inside a word", map[string]string{"ADMIN_USER": "admin"}, "administrator sysadmin", "administrator sysadmin"},
+		{"admin user is redacted as a token", map[string]string{"ADMIN_USER": "admin"}, "user=admin, administrator", "user=***, administrator"},
+		{"7 bytes is short", map[string]string{"NAME": "secret7"}, "secret7s secret7", "secret7s ***"},
+		{"8 bytes is substring", map[string]string{"NAME": "secret78"}, "xsecret78y", "x***y"},
+		{"short value shared with a secret name is substring", map[string]string{"ADMIN_USER": "admin", "ADMIN_PASSWORD": "admin"}, "administrator", "***istrator"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := fromEnv(tt.env)
+			if got := r.String(tt.in); got != tt.want {
+				t.Fatalf("got %q want %q", got, tt.want)
+			}
+			// the stream agrees with the one-shot result at every split
+			for k := 0; k <= len(tt.in); k++ {
+				if _, got := feed(NewStream(r), tt.in[:k], tt.in[k:]); got != tt.want {
+					t.Fatalf("split at %d: got %q want %q", k, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestNewIsAllSubstring(t *testing.T) {
+	for _, v := range []string{"true", "8080", "admin", "123456"} {
+		r := New([]string{v})
+		if r.Empty() {
+			t.Errorf("%q should be a pattern", v)
+		}
+		if got := r.String("x" + v + "y"); got != "x***y" {
+			t.Errorf("%q: got %q", v, got)
+		}
+	}
+}
+
+func TestStrictWinsOverTokenOnly(t *testing.T) {
+	r := NewSplit([]string{"admin"}, []string{"admin"})
+	if got := r.String("administrator"); got != "***istrator" {
+		t.Fatalf("got %q", got)
 	}
 }

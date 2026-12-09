@@ -13,6 +13,10 @@ var variableCases = []specCase{
 	{args: []string{"variable", "copy", "--org", "org_1", "--env", "env_1", "--from", "env_1", "--from-service", "svc_old", "--keys", "KEY"}, errContains: "required together"},
 	{spec: "variable reveal", args: []string{"variable", "reveal", "--org", "org_1", "--env", "env_1", "--variable", "var_1"}, method: "POST", uri: org + "/environments/env_1/variables/var_1/reveal"},
 
+	{spec: "service-file list", args: []string{"service-file", "list", "--org", "org_1", "--env", "env_1", "--service", "svc_1"}, method: "GET", uri: org + "/environments/env_1/services/svc_1/files"},
+	{spec: "service-file set", args: []string{"service-file", "set", "--org", "org_1", "--env", "env_1", "--service", "svc_1", "--path", "/etc/app.yml", "--content-file", "@FILE@", "--mode", "0640", "--uid", "65534"}, file: "a: 1\n", method: "PUT", uri: org + "/environments/env_1/services/svc_1/files", body: `{"content":"a: 1\n","mode":416,"path":"/etc/app.yml","uid":65534}`},
+	{args: []string{"service-file", "set", "--org", "org_1", "--env", "env_1", "--service", "svc_1", "--path", "/etc/app.yml"}, errContains: "--content or --content-file is required"},
+	{spec: "service-file delete", args: []string{"service-file", "delete", "--org", "org_1", "--env", "env_1", "--service", "svc_1", "--file", "sfl_1"}, method: "DELETE", uri: org + "/environments/env_1/services/svc_1/files/sfl_1"},
 	{spec: "variable inherited", args: []string{"variable", "inherited", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: org + "/services/svc_1/inherited-variables?environment=env_1"},
 	{spec: "org-variable list", args: []string{"org-variable", "list", "--org", "org_1"}, method: "GET", uri: org + "/org-variables"},
 	{spec: "org-variable set", args: []string{"org-variable", "set", "--org", "org_1", "--key", "API_KEY", "--value", "v1"}, method: "POST", uri: org + "/org-variables", body: `{"key":"API_KEY","value":"v1"}`},

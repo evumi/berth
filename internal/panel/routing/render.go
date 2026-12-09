@@ -421,6 +421,9 @@ type healthCheck struct {
 	Path     string `yaml:"path"`
 	Interval string `yaml:"interval"`
 	Timeout  string `yaml:"timeout"`
+	// Headers are sent with every HTTP check: the fixed probe User-Agent, so an app can leave
+	// Traefik's checks out of its access log.
+	Headers map[string]string `yaml:"headers,omitempty"`
 }
 
 type weighted struct {
@@ -1279,6 +1282,7 @@ func healthFor(sv core.Service, kind core.ServiceKind, opt Options) *healthCheck
 		Path:     sv.Health.Path,
 		Interval: opt.HealthInterval.String(),
 		Timeout:  (time.Duration(timeout) * time.Second).String(),
+		Headers:  map[string]string{"User-Agent": core.HealthUserAgent},
 	}
 }
 

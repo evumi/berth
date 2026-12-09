@@ -46,6 +46,8 @@ func TestRuntimeHealthVerifiesRestartBeforeRestoringTraffic(t *testing.T) {
 	check()
 	if got := e.instances(d.ID)[0]; got.Weight != 0 || restarts != 1 {
 		t.Fatalf("a due restart should drain first: %+v restarts=%d", got, restarts)
+	} else if !strings.Contains(got.HealthReason, "fails its runtime health check") || got.State != core.InstanceHealthy {
+		t.Fatalf("a withdrawn instance must say why (state stays healthy): %+v", got)
 	}
 	// The start event is NOT readiness; the second process is still broken.
 	e.o.OnEvent(inst.NodeID, &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
@@ -62,6 +64,8 @@ func TestRuntimeHealthVerifiesRestartBeforeRestoringTraffic(t *testing.T) {
 	check()
 	if got := e.instances(d.ID)[0]; got.Weight != inst.Weight {
 		t.Fatalf("healthy did not restore weight: %+v", got)
+	} else if got.HealthReason != "" {
+		t.Fatalf("a passing probe must clear the reason: %q", got.HealthReason)
 	}
 	if !strings.Contains(e.events(d.ID), "passed runtime health checks") {
 		t.Fatal("missing recovery event")
@@ -133,6 +137,11 @@ func TestRuntimeHealthWithdrawsStoppedInstance(t *testing.T) {
 	if weight() != 0 || restarts != 0 {
 		t.Fatalf("stopped instance: weight %d, restarts %d; want withdrawn, not restarted", weight(), restarts)
 	}
+	for _, x := range e.instances(d.ID) {
+		if x.ID == inst.ID && !strings.Contains(x.HealthReason, "Stopped outside Berth") {
+			t.Fatalf("stopped instance shows no reason: %+v", x)
+		}
+	}
 	e.o.cancelRecovery(inst.NodeID, inst.ID, inst.ContainerID) // the operator's start
 	healthy = true
 	cur := inst
@@ -141,6 +150,11 @@ func TestRuntimeHealthWithdrawsStoppedInstance(t *testing.T) {
 	e.o.bg.Wait()
 	if weight() == 0 || restarts != 0 {
 		t.Fatalf("started again: weight %d, restarts %d; want traffic back", weight(), restarts)
+	}
+	for _, x := range e.instances(d.ID) {
+		if x.ID == inst.ID && x.HealthReason != "" {
+			t.Fatalf("reason kept after recovery: %+v", x)
+		}
 	}
 }
 

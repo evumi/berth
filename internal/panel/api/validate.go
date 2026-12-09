@@ -98,19 +98,7 @@ func validRelPath(p string) bool {
 	return c == p && c != "." && c != ".." && !strings.HasPrefix(c, "../")
 }
 
-var forbiddenMounts = []string{"/proc", "/sys", "/dev", "/etc", "/run", "/var/run", "/boot", "/bin", "/sbin", "/lib", "/lib64", "/usr"}
-
-func validMountPath(p string) bool {
-	if len(p) > 512 || !strings.HasPrefix(p, "/") || path.Clean(p) != p || p == "/" || strings.ContainsFunc(p, isControl) || strings.Contains(p, ":") {
-		return false
-	}
-	for _, f := range forbiddenMounts {
-		if p == f || strings.HasPrefix(p, f+"/") {
-			return false
-		}
-	}
-	return true
-}
+func validMountPath(p string) bool { return core.ValidMountPath(p) == nil }
 
 // validHostname checks a fully qualified lowercase DNS name with at least two labels.
 func validHostname(h string) bool {
@@ -389,6 +377,17 @@ func normalizeService(s *core.Service) error {
 			return invalid("command", "command arguments must be under 4 KiB and contain no NUL")
 		}
 	}
+	if !core.ValidRunUser(s.User) {
+		return invalid("user", "user must be a uid[:gid] or a user[:group] name (letters, digits, '_', '.', '-'), or empty for the image's user")
+	}
+	if len(s.Entrypoint) > 64 {
+		return invalid("entrypoint", "entrypoint has too many arguments")
+	}
+	for i, a := range s.Entrypoint {
+		if len(a) > 4096 || strings.ContainsRune(a, 0) || i == 0 && a == "" {
+			return invalid("entrypoint", "entrypoint arguments must be under 4 KiB and contain no NUL, and the program must not be empty")
+		}
+	}
 	if len(s.Volumes) > 16 {
 		return invalid("volumes", "at most 16 volumes")
 	}
@@ -399,7 +398,7 @@ func normalizeService(s *core.Service) error {
 			return invalid("volumes", "volume names are lowercase letters, digits, '.', '_' or '-' (host paths are not allowed)")
 		}
 		if !validMountPath(v.MountPath) {
-			return invalid("volumes", "mount_path must be a clean absolute path outside system directories")
+			return invalid("volumes", core.MountPathProblem)
 		}
 		if names[v.Name] || mounts[v.MountPath] {
 			return invalid("volumes", "volume names and mount paths must be unique")

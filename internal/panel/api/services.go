@@ -200,13 +200,18 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 	if live := ps.live[k]; live != nil {
 		st.LiveID = live.ID
 		// Healthy instances are active, so the pair's active instances hold every one counted.
+		// An instance with a health reason (runtime probe failing, restarts spent, stopped
+		// outside Berth) is not counted, and makes a background service degraded as well.
+		failing := false
 		for _, in := range ps.active[k] {
-			if in.DeploymentID == live.ID && in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
+			if in.DeploymentID == live.ID && in.State == core.InstanceHealthy && in.HealthReason != "" {
+				failing = true
+			} else if in.DeploymentID == live.ID && in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
 				st.Instances++
 			}
 		}
 		// A paused service runs nothing on purpose: that is not a degraded runtime.
-		if svc.Port > 0 && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
+		if (svc.Port > 0 || failing) && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -277,13 +282,16 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 		if err != nil {
 			return st, err
 		}
+		failing := false
 		for _, in := range ins {
-			if in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
+			if in.State == core.InstanceHealthy && in.HealthReason != "" {
+				failing = true
+			} else if in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
 				st.Instances++
 			}
 		}
 		// A paused service runs nothing on purpose: that is not a degraded runtime.
-		if svc.Port > 0 && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
+		if (svc.Port > 0 || failing) && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -437,6 +445,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	next := *cur
 	next.Command = append([]string(nil), cur.Command...)
+	next.Entrypoint = append([]string(nil), cur.Entrypoint...)
 	next.Health.Command = append([]string(nil), cur.Health.Command...)
 	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
 	next.ExtraPorts = slices.Clone(cur.ExtraPorts)

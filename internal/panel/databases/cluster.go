@@ -256,7 +256,25 @@ func ServiceProxyConfigVersion(svc *core.Service) string {
 // PgBouncer itself as PID 1, which does not reap; the agent no longer leaves it periodic
 // orphans). Such a proxy is replaced only when it is replaced anyway, so the upgrade closes no
 // client connection; containers started from now on get the current script.
-var compatiblePgBouncerConfigs = []string{"# berth-postgres-proxy 3a68738aa46c"}
+//
+// f810632fbc7a is the script of the releases before search_path/IntervalStyle tracking. It serves read entries (<db>_ro, <user>_ro) exactly as the current script
+// does, and the read-route pass (deploy/readroute.go) skips a proxy that is not "current": were
+// it missing here, every existing cluster would stop repointing its read entry at a replica
+// that fell behind or went away until its database was redeployed, which also drops the
+// clients. What that proxy lacks is only the extra tracked parameters (a client's search_path
+// from "options" on PostgreSQL 18, IntervalStyle on the server connection a statement lands on).
+var compatiblePgBouncerConfigs = []string{
+	"# berth-postgres-proxy 3a68738aa46c",
+	"# berth-postgres-proxy f810632fbc7a",
+}
+
+// compatibleProxySQLConfigs are earlier ProxySQL script versions, kept for the same reason; they
+// route read entries the same way. 484751ee0ddb (the releases before this one) lacks the watcher
+// that parks member slots whose name does not resolve yet: ProxySQL keeps health-checking an
+// unresolvable name, as it always did, until the proxy is replaced.
+var compatibleProxySQLConfigs = []string{
+	"# berth-mysql-proxy 484751ee0ddb",
+}
 
 // ProxyConfigCurrent reports whether a proxy that reports the configuration version got
 // (proxy_config) serves svc as it is configured: the current version, or a compatible earlier
@@ -266,14 +284,19 @@ func ProxyConfigCurrent(svc *core.Service, got string) bool {
 	if got == want {
 		return true
 	}
-	if svc.Source.DatabaseKind != "postgres" || got == "" {
+	if got == "" {
 		return false
 	}
-	mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
-	for _, c := range compatiblePgBouncerConfigs {
-		if got == c+mode {
-			return true
+	switch svc.Source.DatabaseKind {
+	case "postgres":
+		mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
+		for _, c := range compatiblePgBouncerConfigs {
+			if got == c+mode {
+				return true
+			}
 		}
+	case "mysql":
+		return slices.Contains(compatibleProxySQLConfigs, got)
 	}
 	return false
 }
@@ -651,6 +674,17 @@ printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /
 rodb=${POSTGRES_DB:-app}
 case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
 [ -f ` + PgBouncerReadFile + ` ] || printf '%s_ro = host=%s port=5432 dbname=%s\n' "$rodb" "$BERTH_PRIMARY_HOST" "$rodb" > ` + PgBouncerReadFile + `
+# statement_timeout, idle_in_transaction_session_timeout and lock_timeout are ignored so clients
+# that send them as startup parameters (slonik, some JDBC setups) can connect; the pooler does
+# not apply them, so they must be set with SET or on the role instead.
+# track_extra_parameters names IntervalStyle (PgBouncer's default before 1.26; from 1.26 every
+# parameter PostgreSQL reports is tracked and the option only adds to that, so naming it keeps
+# older images from dropping it) and search_path. PostgreSQL reports search_path itself only from
+# 18, where PgBouncer tracks it fully (options, startup parameter and SET in transaction pooling).
+# On 15 to 17 PgBouncer 1.26 applies the startup value of a listed parameter by name, so a
+# client's options=-c search_path=x does take effect, but a later SET search_path is not tracked:
+# it lasts as long as the server connection (session pooling), not across transactions. Any
+# other parameter inside options stays ignored because options is in the ignore list.
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
 # @CONFIG@$mode_version
 [databases]
@@ -669,7 +703,8 @@ max_client_conn = 4000
 default_pool_size = 40
 max_prepared_statements = 512
 server_reset_query = DISCARD ALL
-ignore_startup_parameters = extra_float_digits,options
+ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout
+track_extra_parameters = IntervalStyle, search_path
 server_connect_timeout = 3
 dns_max_ttl = 1
 server_login_retry = 1
@@ -690,7 +725,8 @@ auth_dbname = postgres
 pool_mode = session
 max_client_conn = 1000
 default_pool_size = 1000
-ignore_startup_parameters = extra_float_digits,options
+ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout
+track_extra_parameters = IntervalStyle, search_path
 server_connect_timeout = 3
 server_login_retry = 1
 unix_socket_dir =
@@ -797,6 +833,62 @@ ext=$!
 sleep 1
 kill -0 "$ext"
 fi
+# Pre-provisioned slots whose alias has never resolved are parked OFFLINE_HARD: the monitor skips
+# them (ProxySQL monitors only servers that are not OFFLINE_HARD), so a database with fewer
+# members than slots does not log connect and read_only errors for names that do not exist. The
+# first time an alias resolves its slot goes back ONLINE and stays so (a member that later goes
+# away is handled by the monitor exactly as before). The watcher only moves slots between those
+# two states, so when it cannot run (no getent or mysql client, admin not answering) every slot
+# stays ONLINE, the previous behaviour. Membership changes still need no proxy restart.
+# A failed sleep (a signal, memory pressure) only skips a wait: the watcher ends when the admin
+# interface has not answered for good (30 passes), and whenever it ends it puts every slot it
+# parked back ONLINE (EXIT trap), so a slot is never left parked with nobody to unpark it.
+berth_park_missing() {
+	set +e
+	command -v getent >/dev/null 2>&1 || return 0
+	command -v mysql >/dev/null 2>&1 || return 0
+	command -v sleep >/dev/null 2>&1 || return 0
+	admin() { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h 127.0.0.1 -P 6032 -uberth --connect-timeout=3 --batch --skip-column-names -e "$1"; }
+	until admin 'SELECT 1' >/dev/null 2>&1; do sleep 1 || :; done
+	seen=" "
+	parked=" "
+	berth_unpark() {
+		for i in $parked; do
+			admin "UPDATE mysql_servers SET status='ONLINE' WHERE hostname='$BERTH_SLUG--m$i' AND status='OFFLINE_HARD';" >/dev/null 2>&1
+		done
+		[ "$parked" = " " ] || admin 'LOAD MYSQL SERVERS TO RUNTIME;' >/dev/null 2>&1
+	}
+	trap berth_unpark EXIT
+	gone=0
+	while :; do
+		i=0
+		while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
+			h="$BERTH_SLUG--m$i"
+			case "$seen" in
+			*" $i "*) ;;
+			*)
+				if getent hosts "$h" >/dev/null 2>&1; then
+					case "$parked" in
+					*" $i "*)
+						if admin "UPDATE mysql_servers SET status='ONLINE' WHERE hostname='$h' AND status='OFFLINE_HARD'; LOAD MYSQL SERVERS TO RUNTIME;" >/dev/null 2>&1; then seen="$seen$i "; fi ;;
+					*) seen="$seen$i " ;;
+					esac
+				else
+					case "$parked" in
+					*" $i "*) ;;
+					*)
+						if admin "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname='$h' AND status='ONLINE'; LOAD MYSQL SERVERS TO RUNTIME;" >/dev/null 2>&1; then parked="$parked$i "; fi ;;
+					esac
+				fi ;;
+			esac
+			i=$((i + 1))
+		done
+		sleep 2 || :
+		if admin 'SELECT 1' >/dev/null 2>&1; then gone=0; else gone=$((gone + 1)); fi
+		[ "$gone" -lt 30 ] || return 0
+	done
+}
+berth_park_missing &
 exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 
 // AgentSearchDomain is the agent forwarder's DNS domain (vipdns.SearchDomain), which it adds to
@@ -1052,6 +1144,13 @@ func ValidateCredentialVariable(kind, key, value string) error {
 	case "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_REPLICA_KEY":
 		if kind == "" || kind == "mongodb" {
 			return checkNoCtl()
+		}
+	case MongoDatabaseKey:
+		// A MongoDB database name: no empty name, no characters MongoDB or a URL path reject.
+		if kind == "" || kind == "mongodb" {
+			if value == "" || len(value) > 38 || strings.ContainsAny(value, "/\\. \"$*<>:|?\x00\r\n") {
+				return fmt.Errorf("%s must be 1 to 38 characters without spaces or any of / \\ . \" $ * < > : | ?", key)
+			}
 		}
 	}
 	return nil

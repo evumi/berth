@@ -52,6 +52,32 @@ func (r *Runtime) wasRemoved(instanceID string) bool {
 	return ok && time.Since(at) <= removedTTL
 }
 
+// panelStoppedTTL is how long a stop by the panel refuses the start-up check's restart of a
+// cleanly exited container: the removal that follows a cancelled deployment comes within seconds.
+const panelStoppedTTL = 5 * time.Minute
+
+func (r *Runtime) markPanelStopped(instanceID string) {
+	r.removedMu.Lock()
+	defer r.removedMu.Unlock()
+	if r.panelStopped == nil {
+		r.panelStopped = map[string]time.Time{}
+	}
+	now := time.Now()
+	for id, at := range r.panelStopped {
+		if now.Sub(at) > panelStoppedTTL {
+			delete(r.panelStopped, id)
+		}
+	}
+	r.panelStopped[instanceID] = now
+}
+
+func (r *Runtime) wasPanelStopped(instanceID string) bool {
+	r.removedMu.Lock()
+	defer r.removedMu.Unlock()
+	at, ok := r.panelStopped[instanceID]
+	return ok && time.Since(at) <= panelStoppedTTL
+}
+
 // RemoveInstance force-removes every managed container of the instance. It holds the instance's
 // lock, so a RunContainer of it that is still creating or starting finishes first and its
 // container is removed here; a RunContainer that arrives later is refused.

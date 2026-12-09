@@ -34,6 +34,7 @@ describe('transfer helpers', () => {
 
   it('labels rows and files', () => {
     expect(itemLabel(item({ kind: 'variable', service: 'web', name: 'TOKEN' }))).toBe('web · TOKEN')
+    expect(itemLabel(item({ kind: 'config_file', service: 'web', name: '/etc/app.yml' }))).toBe('web · /etc/app.yml')
     expect(itemLabel(item({ kind: 'domain', service: 'web', name: 'shop.example.com' }))).toBe('shop.example.com → web')
     expect(exportFileName('shop')).toBe('berth-export-shop.json')
     expect(exportFileName(undefined)).toBe('berth-export.json')

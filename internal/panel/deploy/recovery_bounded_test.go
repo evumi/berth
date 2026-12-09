@@ -264,6 +264,10 @@ func TestRecoveryBudget(t *testing.T) {
 	if n := strings.Count(ev, "automatic recovery stopped after 3 attempts"); n != 1 {
 		t.Fatalf("%d budget notes:\n%s", n, ev)
 	}
+	// A spent budget must not leave the instance looking healthy.
+	if got := e.instances(d.ID)[0]; got.State != core.InstanceHealthy || !strings.Contains(got.HealthReason, "restarts stopped after 3 attempts") {
+		t.Fatalf("exhausted instance shows no reason: %+v", got)
+	}
 	// The budget stays spent for this instance even after the window passes.
 	clock.Lock()
 	now = now.Add(time.Hour)

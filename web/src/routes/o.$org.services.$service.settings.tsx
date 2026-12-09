@@ -61,6 +61,7 @@ const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {
   registryCredential: 'general',
   databasePoolMode: 'general',
   command: 'general',
+  entrypoint: 'general',
   strategy: 'deploy',
   canaryPercent: 'deploy',
   healthPath: 'deploy',
@@ -98,6 +99,7 @@ function toValues(s: Service) {
     cpuRequest: String(s.resources.cpu_request_milli || 0),
     memoryMb: String(s.resources.memory_mb),
     command: [...(s.command ?? [])],
+    entrypoint: [...(s.entrypoint ?? [])],
     public: s.public,
     stateful: s.stateful,
     volumeOverlap: !!s.volume_overlap,
@@ -195,6 +197,7 @@ function SettingsTab() {
         ...(!isStaticNext ? { resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 } } : {}),
         // Only a changed argv goes out, so an untouched command is never rewritten.
         command: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.command, v.command),
+        entrypoint: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.entrypoint, v.entrypoint),
         ...(overlapChanged ? { volume_overlap: v.volumeOverlap } : {}),
       })
     },
@@ -424,6 +427,13 @@ function SettingsTab() {
                     {(f) => (
                       <Field label={t.wizard.command} hint={t.wizard.commandHint}>
                         <CommandEditor id="s-command" disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                      </Field>
+                    )}
+                  </form.Field>
+                  <form.Field name="entrypoint">
+                    {(f) => (
+                      <Field label={t.wizard.entrypoint} hint={t.wizard.entrypointHint}>
+                        <CommandEditor id="s-entrypoint" label={t.wizard.entrypoint} disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
                       </Field>
                     )}
                   </form.Field>

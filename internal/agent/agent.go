@@ -1044,6 +1044,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		VolumeBackup:            a.disp.backup != nil && a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
 		ContainerHealthcheck:    supportsContainerFiles(a.rt), // the same real Docker runtimes
+		ServiceConfig:           supportsContainerFiles(a.rt),
+		JobServiceConfig:        supportsContainerFiles(a.rt),
 		ExtraPorts:              supportsExtraPorts(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),

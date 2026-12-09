@@ -371,7 +371,13 @@ func (s *Server) resolve(l *listener, req *dns.Msg, tcp bool) *dns.Msg {
 	}
 	if q.Qclass == dns.ClassINET {
 		names := *l.names.Load()
-		if ip, ok := names[lookup]; ok {
+		// A name registered in its search-domain form answers that form only: the bare name
+		// stays the engine's (a sibling with a container on this node).
+		ip, ok := names[name]
+		if !ok && searched {
+			ip, ok = names[lookup]
+		}
+		if ok {
 			s.log.Debug("dns answer", "network", network, "name", q.Name, "type", dns.TypeToString[q.Qtype])
 			return s.answer(req, ip)
 		}

@@ -41,6 +41,7 @@ import (
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/dbingress"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/edgecache"
@@ -1263,6 +1264,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelHost:    panelHost,
 		// in-browser terminals (ARCHITECTURE §13)
 		Terminals:     srv.Registry(),
+		Diagnostics:   srv.Registry(),
 		PanelOrigin:   panelOrigin(c.panelURL),
 		ReservedHosts: passthroughHosts(passthrough),
 		Shares:        previewGate,
@@ -1401,6 +1403,26 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
 	go cleanupMgr.Run(ctx)
+	// Ahead of the nightly cleanup, a worker whose disk is nearly full gets an image-only one.
+	diskGuard := diskguard.New(diskguard.Config{
+		Nodes: func(ctx context.Context) ([]diskguard.Node, error) {
+			all, err := db.System().ListNodes(ctx)
+			if err != nil {
+				return nil, err
+			}
+			var out []diskguard.Node
+			for _, n := range all {
+				if n.Worker && reg.Connected(n.ID) {
+					out = append(out, diskguard.Node{ID: n.ID, Name: n.Name})
+				}
+			}
+			return out, nil
+		},
+		Disk:  reg.DiskMB,
+		Clean: cleanupMgr.CleanImages,
+		Log:   log.With("component", "diskguard"),
+	})
+	go diskGuard.Run(ctx)
 	edgeLogCtx, stopEdgeLogs := context.WithCancel(ctx)
 	edgeLogDone := make(chan struct{})
 	go func() { defer close(edgeLogDone); edgeLogMgr.Run(edgeLogCtx) }()

@@ -20,10 +20,12 @@ type Stream struct {
 	// cont: the output so far ends with "***", so a match at the start of held extends it, as
 	// Redact merges adjacent matches.
 	cont bool
+	// prev is the last byte emitted before held (-1: none), the left context of token matches.
+	prev int
 }
 
 // NewStream returns a Stream for r (nil r: nothing is redacted or held).
-func NewStream(r *Redactor) *Stream { return &Stream{R: r} }
+func NewStream(r *Redactor) *Stream { return &Stream{R: r, prev: -1} }
 
 // Write returns the redacted bytes that are safe to emit now (possibly empty). The result does
 // not alias p.
@@ -33,7 +35,7 @@ func (s *Stream) Write(p []byte) []byte {
 	if s.R.Empty() {
 		return buf
 	}
-	sp, st := s.R.scan(buf)
+	sp, st := s.R.scan(buf, s.prev)
 	sp = withForced(sp, s.forced, len(buf))
 	cut := len(buf) - int(s.R.depth[st])
 	// Never cut inside a match: keep the whole match back.
@@ -72,6 +74,7 @@ func (s *Stream) Write(p []byte) []byte {
 	if cut > 0 {
 		out = applyForced(buf[:cut], head, s.cont)
 		s.cont = len(head) > 0 && head[len(head)-1].end == cut
+		s.prev = int(buf[cut-1])
 	}
 	if cut < len(buf) {
 		s.held = append([]byte(nil), buf[cut:]...)
@@ -90,9 +93,11 @@ func (s *Stream) Flush() []byte {
 	if len(b) == 0 {
 		return nil
 	}
-	sp := withForced(s.R.spans(b), s.forced, len(b))
+	sp, _ := s.R.scan(b, s.prev)
+	sp = withForced(sp, s.forced, len(b))
 	cont := s.cont
 	s.forced, s.cont = 0, false
+	s.prev = int(b[len(b)-1])
 	return applyForced(b, sp, cont)
 }
 

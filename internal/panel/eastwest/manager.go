@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -88,7 +89,13 @@ type Config struct {
 	// DisconnectGrace is how long a node that dropped its agent stream keeps its backends in
 	// the proxies (presence.Clock; default 2 min, the orchestrator's OfflineGrace).
 	DisconnectGrace time.Duration
-	Log             *slog.Logger
+	// SlowRound is the duration (a round's wait for its turn, its computation, or one node's
+	// push) past which a round is logged at Info instead of Debug (default 3 s).
+	SlowRound time.Duration
+	// MaxParallelPushes bounds the pushes in flight across nodes (default 16). Each node has at
+	// most one push at a time, and one that is slow or unreachable holds up only itself.
+	MaxParallelPushes int
+	Log               *slog.Logger
 	// Secrets lets forwarder routes of replicated Redis/Valkey carry probe credentials; nil:
 	// routes without them (agents then follow the recorded primary only), and Router reports
 	// no node as forwarder-capable, so the orchestrator keeps HAProxy proxies.
@@ -116,6 +123,17 @@ type Manager struct {
 	pushMu   sync.Mutex
 	pushing  map[string]chan struct{}
 	seq      int64
+
+	// reqSeq numbers sync requests. A computation that started after a request arrived
+	// answers it, so a burst of callers (one per RunContainer of a mass deployment) shares one
+	// computation instead of queueing one each. Guarded by planning (cache) and atomic (reqSeq).
+	reqSeq atomic.Int64
+	cache  buildCache
+	// firstTrig is when the oldest unserved Trigger arrived (unix nanos, 0: none): the time a
+	// round spent queued behind its debounce and the previous round.
+	firstTrig atomic.Int64
+	fan       chan struct{} // bounds pushes in flight (cap MaxParallelPushes)
+	workers   map[string]*pushWorker
 
 	sentMu sync.Mutex
 	sent   map[string]sentState
@@ -174,8 +192,9 @@ func (m *Manager) withoutInstances(nodeID string, envs []*agentpb.EnvProxy) []*a
 }
 
 // withoutExtraPorts drops the extra ports of envs for a node whose agent would ignore them (one
-// rolled back to an older binary), so its proxies are what it can serve, and warns once that D2
-// and storage cluster members there cannot reach peers on other nodes. Called with sentMu held.
+// rolled back to an older binary), so its proxies are what it can serve, and warns once that
+// the services there that declare extra ports (D2 and storage cluster members, compose
+// `expose`) cannot reach their peers on other nodes. Called with sentMu held.
 func (m *Manager) withoutExtraPorts(nodeID string, envs []*agentpb.EnvProxy) []*agentpb.EnvProxy {
 	caps, ok := m.nodes.(ExtraPortsSupport)
 	if !ok || caps.SupportsExtraPorts(nodeID) {
@@ -198,7 +217,7 @@ func (m *Manager) withoutExtraPorts(nodeID string, envs []*agentpb.EnvProxy) []*
 			m.warned = map[string]bool{}
 		}
 		m.warned[nodeID] = true
-		m.cfg.Log.Warn("the node's agent does not forward extra ports: D2 members and storage cluster members there cannot reach their peers on other nodes until it is upgraded", "node", nodeID)
+		m.cfg.Log.Warn("the node's agent does not forward extra ports: services there that declare extra ports (D2 and storage cluster members, ordinary services with expose) cannot be reached on those ports from other nodes, and members cannot reach their peers, until it is upgraded", "node", nodeID)
 	}
 	return out
 }
@@ -214,10 +233,17 @@ func New(st store.Store, sender Sender, nodes Connected, cfg Config) *Manager {
 	if cfg.PushTimeout == 0 {
 		cfg.PushTimeout = 2 * time.Minute
 	}
+	if cfg.SlowRound == 0 {
+		cfg.SlowRound = 3 * time.Second
+	}
+	if cfg.MaxParallelPushes <= 0 {
+		cfg.MaxParallelPushes = 16
+	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	m := &Manager{store: st, sender: sender, nodes: nodes, cfg: cfg, now: time.Now,
+	m := &Manager{fan: make(chan struct{}, cfg.MaxParallelPushes), workers: map[string]*pushWorker{},
+		store: st, sender: sender, nodes: nodes, cfg: cfg, now: time.Now,
 		trigger: make(chan struct{}, 1), planning: make(chan struct{}, 1), pushing: map[string]chan struct{}{},
 		sent: map[string]sentState{}}
 	m.clock = presence.Clock{Now: func() time.Time { return m.now() }, Grace: cfg.DisconnectGrace}
@@ -228,6 +254,7 @@ func New(st store.Store, sender Sender, nodes Connected, cfg Config) *Manager {
 // whatever moves a route (a switch, a drain, a primary change) also moves the database ingress
 // backends, which are computed from the same instances.
 func (m *Manager) Trigger() {
+	m.firstTrig.CompareAndSwap(0, time.Now().UnixNano())
 	select {
 	case m.trigger <- struct{}{}:
 	default:
@@ -262,11 +289,14 @@ func (m *Manager) Run(ctx context.Context) error {
 	t := time.NewTicker(m.cfg.Resync)
 	defer t.Stop()
 	for {
+		kind := "resync"
+		var queued time.Duration
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
 		case <-m.trigger:
+			kind = "trigger"
 			// Debounce: a deployment switch updates several instances and refreshes routes
 			// more than once in a row.
 			timer := time.NewTimer(m.cfg.Debounce)
@@ -280,8 +310,13 @@ func (m *Manager) Run(ctx context.Context) error {
 			case <-m.trigger:
 			default:
 			}
+			if at := m.firstTrig.Swap(0); at != 0 {
+				queued = time.Since(time.Unix(0, at))
+			}
 		}
-		if err := m.Sync(ctx); err != nil && ctx.Err() == nil {
+		// The pushes run on their own per-node workers: a slow or unreachable node never delays
+		// the next round, or the other nodes' pushes.
+		if err := m.sync(ctx, "", false, round{kind: kind, queued: queued}); err != nil && ctx.Err() == nil {
 			m.cfg.Log.Warn("east-west proxies not applied everywhere", "err", err)
 		}
 	}
@@ -289,13 +324,32 @@ func (m *Manager) Run(ctx context.Context) error {
 
 // Build loads the live route table and computes every connected node's set.
 func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, error) {
+	sets, _, err := m.build(ctx)
+	return sets, err
+}
+
+// buildStats is what one computation loaded: its query count is 2 + environments + services
+// (+ the replicated Redis lookups), which is what makes a round on a large fleet slow.
+type buildStats struct {
+	instances, environments, services int
+	reused                            bool // answered by a computation another caller started
+}
+
+type buildCache struct {
+	sets  map[string][]*agentpb.EnvProxy
+	seq   int64 // reqSeq when the computation started
+	stats buildStats
+}
+
+func (m *Manager) build(ctx context.Context) (map[string][]*agentpb.EnvProxy, buildStats, error) {
+	var bs buildStats
 	insts, err := m.store.System().AllLiveInstances(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load instances: %w", err)
+		return nil, bs, fmt.Errorf("load instances: %w", err)
 	}
 	allNodes, err := m.store.System().ListNodes(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load nodes: %w", err)
+		return nil, bs, fmt.Errorf("load nodes: %w", err)
 	}
 	unavailable := map[string]bool{}
 	for _, n := range allNodes {
@@ -321,7 +375,7 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 				continue
 			}
 			if err != nil {
-				return nil, fmt.Errorf("load environment %s: %w", i.EnvironmentID, err)
+				return nil, bs, fmt.Errorf("load environment %s: %w", i.EnvironmentID, err)
 			}
 			environments[env.ID] = *env
 		}
@@ -336,7 +390,7 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("load service %s: %w", i.ServiceID, err)
+			return nil, bs, fmt.Errorf("load service %s: %w", i.ServiceID, err)
 		}
 		services[sv.ID] = *sv
 	}
@@ -369,7 +423,8 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 	if len(in.Forwarder) > 0 {
 		in.Redis = m.redisInfo(ctx, insts, services, environments, in.ExternalTLS)
 	}
-	return Compute(in), nil
+	bs.instances, bs.environments, bs.services = len(insts), len(environments), len(services)
+	return Compute(in), bs, nil
 }
 
 // redisInfo loads the recorded primary and the probe password of every replicated Redis/Valkey
@@ -473,12 +528,17 @@ func (m *Manager) passwordDeployed(ctx context.Context, os store.OrgStore, sv *c
 // redisPasswordVar is the Redis/Valkey password variable of the database service.
 const redisPasswordVar = "REDIS_PASSWORD"
 
-// Sync pushes every connected node's set where it changed. It returns an error naming the
-// nodes that did not apply theirs; they are retried at the next sync.
-func (m *Manager) Sync(ctx context.Context) error { return m.sync(ctx, "") }
+// Sync pushes every connected node's set where it changed and waits for the nodes to apply it.
+// It returns an error naming the nodes that did not apply theirs; they are retried at the next
+// sync.
+func (m *Manager) Sync(ctx context.Context) error {
+	return m.sync(ctx, "", true, round{kind: "sync"})
+}
 
 // SyncNode brings one node up to date (before an instance starts there).
-func (m *Manager) SyncNode(ctx context.Context, nodeID string) error { return m.sync(ctx, nodeID) }
+func (m *Manager) SyncNode(ctx context.Context, nodeID string) error {
+	return m.sync(ctx, nodeID, true, round{kind: "node"})
+}
 
 func lockCtx(ctx context.Context, ch chan struct{}) error {
 	select {
@@ -500,14 +560,60 @@ func (m *Manager) nodeLock(id string) chan struct{} {
 	return ch
 }
 
-func (m *Manager) sync(ctx context.Context, only string) error {
-	if err := lockCtx(ctx, m.planning); err != nil {
-		return err
+// round says why a sync runs and how long its trigger waited for it.
+type round struct {
+	kind   string
+	queued time.Duration // oldest unserved Trigger to the start of the round (debounce included)
+}
+
+// push is one node's set to send, with the version assigned when it was planned.
+type push struct {
+	node string
+	msg  *agentpb.ApplyEnvProxies
+	hash string
+}
+
+// pushWorker is a node's asynchronous pusher (rounds that do not wait): at most one push in
+// flight and one pending, which a later round replaces, so versions only ever go up per node
+// and a node that does not answer collects no goroutines.
+type pushWorker struct {
+	running  bool
+	inflight string // version being pushed (not the hash: see enqueue)
+	pending  *push
+}
+
+// cachedBuild computes the tables, or returns those of a computation that started after this
+// request arrived (it saw everything the request could have changed). Called with planning held.
+func (m *Manager) cachedBuild(ctx context.Context, req int64) (map[string][]*agentpb.EnvProxy, buildStats, error) {
+	if m.cache.sets != nil && m.cache.seq >= req {
+		bs := m.cache.stats
+		bs.reused = true
+		return m.cache.sets, bs, nil
 	}
-	sets, err := m.Build(ctx)
+	seq := m.reqSeq.Load()
+	sets, bs, err := m.build(ctx)
 	if err != nil {
-		<-m.planning
-		return err
+		m.cache = buildCache{}
+		return nil, bs, err
+	}
+	m.cache = buildCache{sets: sets, seq: seq, stats: bs}
+	return sets, bs, nil
+}
+
+// plan loads the table and assigns versions to the sets that must be pushed. It holds planning
+// for that only, so a later snapshot always gets the higher version.
+func (m *Manager) plan(ctx context.Context, only string, req int64) (pushes []push, bs buildStats, wait, compute time.Duration, err error) {
+	entered := time.Now()
+	if err = lockCtx(ctx, m.planning); err != nil {
+		return
+	}
+	defer func() { <-m.planning }()
+	wait = time.Since(entered)
+	started := time.Now()
+	sets, bs, err := m.cachedBuild(ctx, req)
+	compute = time.Since(started)
+	if err != nil {
+		return
 	}
 	if only != "" {
 		if set, ok := sets[only]; ok {
@@ -516,25 +622,18 @@ func (m *Manager) sync(ctx context.Context, only string) error {
 			sets = nil
 		}
 	}
-	type push struct {
-		node string
-		msg  *agentpb.ApplyEnvProxies
-		hash string
-	}
-	var pushes []push
 	ids := make([]string, 0, len(sets))
 	for id := range sets {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	m.sentMu.Lock()
+	defer m.sentMu.Unlock()
 	for _, id := range ids {
 		envs := m.forAgent(id, sets[id])
-		h, err := hashSet(envs, true)
-		if err != nil {
-			m.sentMu.Unlock()
-			<-m.planning
-			return err
+		h, herr := hashSet(envs, true)
+		if herr != nil {
+			return nil, bs, wait, compute, herr
 		}
 		st, ok := m.sent[id]
 		if ok && st.hash == h && st.acked {
@@ -542,47 +641,56 @@ func (m *Manager) sync(ctx context.Context, only string) error {
 		}
 		ver := st.version
 		if !ok || st.hash != h {
-			public, err := hashSet(envs, false)
-			if err != nil {
-				m.sentMu.Unlock()
-				<-m.planning
-				return err
+			public, herr := hashSet(envs, false)
+			if herr != nil {
+				return nil, bs, wait, compute, herr
 			}
 			ver = m.nextVersion(public)
 		}
 		m.sent[id] = sentState{hash: h, version: ver}
 		pushes = append(pushes, push{node: id, hash: h, msg: &agentpb.ApplyEnvProxies{Version: ver, Envs: envs}})
 	}
-	m.sentMu.Unlock()
-	<-m.planning
-	type res struct {
-		node, version string
-		err           error
+	return pushes, bs, wait, compute, nil
+}
+
+// pushResult is one push's outcome and timing.
+type pushResult struct {
+	node, version string
+	err           error
+	waited, took  time.Duration // for the node's turn and fan-out slot; the agent's answer
+}
+
+// runPush sends one node's set under its own timeout: it waits for the node's previous push and
+// for a fan-out slot, then for the agent. A push that was superseded stays harmless: the agent
+// refuses an older version than it applied.
+func (m *Manager) runPush(ctx context.Context, p push) pushResult {
+	res := pushResult{node: p.node, version: p.msg.GetVersion()}
+	cctx, cancel := context.WithTimeout(ctx, m.cfg.PushTimeout)
+	defer cancel()
+	start := time.Now()
+	lock := m.nodeLock(p.node)
+	if err := lockCtx(cctx, lock); err != nil {
+		res.err, res.waited = fmt.Errorf("%s: %w", p.node, err), time.Since(start)
+		return res
 	}
-	out := make(chan res, len(pushes))
-	for _, p := range pushes {
-		go func(p push) {
-			cctx, cancel := context.WithTimeout(ctx, m.cfg.PushTimeout)
-			defer cancel()
-			lock := m.nodeLock(p.node)
-			if err := lockCtx(cctx, lock); err != nil {
-				out <- res{p.node, p.msg.GetVersion(), fmt.Errorf("%s: %w", p.node, err)}
-				return
-			}
-			err := m.pushOne(cctx, p.node, p.msg)
-			<-lock
-			out <- res{p.node, p.msg.GetVersion(), err}
-		}(p)
+	defer func() { <-lock }()
+	select {
+	case m.fan <- struct{}{}:
+		defer func() { <-m.fan }()
+	case <-cctx.Done():
+		res.err, res.waited = fmt.Errorf("%s: %w", p.node, cctx.Err()), time.Since(start)
+		return res
 	}
-	var failed []string
-	var errs []error
-	for range pushes {
-		r := <-out
-		if r.err != nil {
-			failed = append(failed, r.node)
-			errs = append(errs, r.err)
-			continue
-		}
+	res.waited = time.Since(start)
+	sent := time.Now()
+	res.err = m.pushOne(cctx, p.node, p.msg)
+	res.took = time.Since(sent)
+	return res
+}
+
+// record notes a push's result: an acknowledged set is not sent again, and a slow one is logged.
+func (m *Manager) record(r pushResult) {
+	if r.err == nil {
 		m.sentMu.Lock()
 		// A node that reconnected meanwhile was forgotten (NodeConnected): it gets the set again.
 		if st, ok := m.sent[r.node]; ok && st.version == r.version {
@@ -591,6 +699,96 @@ func (m *Manager) sync(ctx context.Context, only string) error {
 		}
 		m.sentMu.Unlock()
 	}
+	level := slog.LevelDebug
+	if r.waited > m.cfg.SlowRound || r.took > m.cfg.SlowRound {
+		level = slog.LevelInfo
+	}
+	m.cfg.Log.Log(context.Background(), level, "east-west push", "node", r.node, "version", r.version,
+		"waited_ms", r.waited.Milliseconds(), "push_ms", r.took.Milliseconds(), "ok", r.err == nil)
+}
+
+// enqueue hands a push to the node's worker without waiting for it (see pushWorker).
+func (m *Manager) enqueue(ctx context.Context, p push) {
+	m.pushMu.Lock()
+	w := m.workers[p.node]
+	if w == nil {
+		w = &pushWorker{}
+		m.workers[p.node] = w
+	}
+	if w.running {
+		// The very push already on its way (same version: the plan reuses a version while the
+		// set is unchanged and unacknowledged) is not queued again; its failure is retried by a
+		// later round. Equal hashes are not enough: a waited push of another set may have
+		// been applied since, and this one returns the node to the set in flight, so it is newer.
+		// The pending push is always the newest one handed over.
+		if w.inflight != p.msg.GetVersion() && (w.pending == nil || w.pending.msg.GetVersion() < p.msg.GetVersion()) {
+			w.pending = &p
+		}
+		m.pushMu.Unlock()
+		return
+	}
+	w.running, w.inflight = true, p.msg.GetVersion()
+	m.pushMu.Unlock()
+	go func() {
+		for {
+			r := m.runPush(ctx, p)
+			m.record(r)
+			if r.err != nil && ctx.Err() == nil {
+				m.cfg.Log.Warn("east-west proxies not applied", "node", r.node, "err", r.err)
+			}
+			m.pushMu.Lock()
+			if w.pending == nil || ctx.Err() != nil {
+				w.running, w.pending = false, nil
+				m.pushMu.Unlock()
+				return
+			}
+			p, w.pending = *w.pending, nil
+			w.inflight = p.msg.GetVersion()
+			m.pushMu.Unlock()
+		}
+	}()
+}
+
+func (m *Manager) sync(ctx context.Context, only string, wait bool, r round) error {
+	req := m.reqSeq.Add(1)
+	began := time.Now()
+	pushes, bs, planWait, compute, err := m.plan(ctx, only, req)
+	if err != nil {
+		return err
+	}
+	var failed []string
+	var errs []error
+	var slowest time.Duration
+	if wait {
+		out := make(chan pushResult, len(pushes))
+		for _, p := range pushes {
+			go func() { out <- m.runPush(ctx, p) }()
+		}
+		for range pushes {
+			res := <-out
+			m.record(res)
+			slowest = max(slowest, res.waited+res.took)
+			if res.err != nil {
+				failed = append(failed, res.node)
+				errs = append(errs, res.err)
+			}
+		}
+	} else {
+		for _, p := range pushes {
+			m.enqueue(ctx, p)
+		}
+	}
+	// One line per round: how long the trigger waited, how long the round waited for the
+	// previous planner, how long the computation took (and what it loaded), and how many
+	// nodes got a new set. Info only when one of the waits is slow, Debug otherwise.
+	level := slog.LevelDebug
+	if r.queued > m.cfg.SlowRound || planWait > m.cfg.SlowRound || compute > m.cfg.SlowRound || slowest > m.cfg.SlowRound {
+		level = slog.LevelInfo
+	}
+	m.cfg.Log.Log(context.Background(), level, "east-west sync", "kind", r.kind, "queued_ms", r.queued.Milliseconds(),
+		"plan_wait_ms", planWait.Milliseconds(), "compute_ms", compute.Milliseconds(), "reused_compute", bs.reused,
+		"instances", bs.instances, "environments", bs.environments, "services", bs.services,
+		"nodes_pushed", len(pushes), "blocking", wait, "total_ms", time.Since(began).Milliseconds())
 	if len(failed) > 0 {
 		sort.Strings(failed)
 		return fmt.Errorf("env proxies not applied by node(s) %v: %w", failed, errors.Join(errs...))
@@ -729,7 +927,11 @@ type Router struct {
 	EW    *Manager
 }
 
+// The sync is asked for before the refresh as well as after it: the table is computed from the
+// stored weights, which a refresh does not change, so a service that just went live gets its
+// name pushed to the other nodes while its routes are still being rendered.
 func (r Router) RefreshRoutes(ctx context.Context) error {
+	r.EW.Trigger()
 	err := r.Inner.RefreshRoutes(ctx)
 	r.EW.Trigger()
 	return err

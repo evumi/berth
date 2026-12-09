@@ -171,10 +171,10 @@ func (o *Orchestrator) stillHealthy(ctx context.Context, svc *core.Service, i co
 	start := max(3*timeout, 10)
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(start+10)*time.Second)
 	defer cancel()
-	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: HealthProbe(svc, &i, &agentpb.CheckHealth{
+	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: WithProbeHost(cctx, o.store.Org(i.OrgID), svc, i.EnvironmentID, HealthProbe(svc, &i, &agentpb.CheckHealth{
 		BackendAddr: i.BackendAddr, Path: h.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout),
 		HealthyThreshold: 1, StartTimeoutSeconds: int32(start), ContainerId: i.ContainerID,
-	})}})
+	}))}})
 	if err != nil {
 		o.log.Warn("recovery: could not health-check a serving instance; keeping it", "instance", i.ID, "node", i.NodeID, "err", err)
 		return true
@@ -497,6 +497,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	case "die", "oom", "stop":
 	case "start":
 		o.cancelRecovery(nodeID, ev.GetInstanceId(), ev.GetContainerId())
+		o.clearReasonOnStart(nodeID, ev)
 		if ev.GetBackendAddr() == "" && len(ev.GetExtraBackendAddrs()) == 0 {
 			return
 		}
@@ -528,19 +529,35 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	if ev.GetAction() == "stop" {
 		// The panel drains an instance before it stops it: a stop of a healthy one came
 		// from outside Berth (docker stop, podman stop), and is left as it is.
-		if i.State == core.InstanceHealthy {
+		if i.State == core.InstanceHealthy && !o.restartInFlight(nodeID, i.ID, ev.GetContainerId()) {
 			o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
+			o.setHealthReason(ctx, o.store.Org(i.OrgID), &i, "Stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.")
 			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
 				"Instance %s was stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.", i.ID))
 		}
 		return
 	}
-	o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
+	o.recordExit(ctx, i, ev)
 	o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+	// A clean exit (code 0), which the engine's on-failure policy never restarts, is started
+	// again after a short wait instead of the engine's grace.
 	if i.State == core.InstanceHealthy {
 		o.pruneStaleRecoveries(ctx, i.ID)
-		o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.recoveryDelay(i.ID))
+		o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.exitRecoveryDelay(i.ID, ev.GetAction(), ev.GetExitCode()))
 	}
+}
+
+// clearReasonOnStart clears a stop or budget reason when the container was started again by hand
+// (or by the engine). It reads one instance row, only for an instance that carries such a reason.
+func (o *Orchestrator) clearReasonOnStart(nodeID string, ev *agentpb.ContainerEvent) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ip, err := o.store.System().LiveInstance(ctx, ev.GetInstanceId())
+	if err != nil || ip.HealthReason == "" || ip.NodeID != nodeID || (ip.ContainerID != "" && ip.ContainerID != ev.GetContainerId()) {
+		return
+	}
+	i := *ip
+	o.clearStoppedReason(ctx, &i)
 }
 
 // pruneStaleRecoveries drops armed recoveries of instances that are no longer live, as
@@ -571,20 +588,17 @@ func (o *Orchestrator) pruneStaleRecoveries(ctx context.Context, keep string) {
 
 // exitMessage words a container event for the timeline. Docker's oom event is the evidence
 // of an out-of-memory kill, against the container's own memory limit (not the node's memory).
-// Exit code 137 alone only says the process got SIGKILL: an OOM kill, a stop timeout or an
-// operator kill all look the same, so it is not reported as out of memory.
-func exitMessage(ev *agentpb.ContainerEvent, res *core.Resources) string {
-	id := ev.GetInstanceId()
-	if ev.GetAction() == "oom" {
-		if res != nil && res.MemoryMB > 0 {
-			return fmt.Sprintf("Instance %s hit its container memory limit (%d MB) and was killed (out of memory).", id, res.MemoryMB)
-		}
-		return fmt.Sprintf("Instance %s hit its container memory limit and was killed (out of memory).", id)
+// Exit code 137 only says the process got SIGKILL: an OOM kill, a stop timeout or an operator
+// kill all look the same. With a memory limit it is reported as "usually out of memory", since
+// gVisor may not raise the oom event; without one it stays a plain SIGKILL. Only an instance
+// that was serving gets that reading: one Berth is draining or starting is killed after its
+// stop grace when it ignores SIGTERM, which is the ordinary end of a version.
+func exitMessage(ev *agentpb.ContainerEvent, res *core.Resources, state core.InstanceState) string {
+	mem := 0
+	if res != nil && (state == core.InstanceHealthy || ev.GetAction() == "oom") {
+		mem = res.MemoryMB
 	}
-	if ev.GetExitCode() == 137 {
-		return fmt.Sprintf("Instance %s exited with code 137 (killed by SIGKILL). Without an out-of-memory event this does not by itself mean it ran out of memory.", id)
-	}
-	return fmt.Sprintf("Instance %s exited with code %d.", id, ev.GetExitCode())
+	return core.InstanceExitMessage(ev.GetInstanceId(), ev.GetAction(), ev.GetExitCode(), mem)
 }
 
 // moveOff queues one redeploy per service with live instances on the node (see failover.go).

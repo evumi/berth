@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // passiveDown is how long a backend that refused a connection is skipped.
@@ -21,7 +23,10 @@ type backend struct {
 	cur       int       // smooth weighted round robin state (pool.mu)
 	downUntil time.Time // passive: a dial failed (pool.mu)
 	unhealthy bool      // out of the pool: HealthFailures active checks failed in a row (pool.mu)
-	fails     int       // consecutive failed active checks (pool.mu)
+	fails     int       // consecutive failed active checks, at most HealthFailures (pool.mu)
+	streak    int       // consecutive failed active checks, drives the retry backoff (pool.mu)
+	reason    string    // why the last active check failed: "connect", "timeout", "status" (pool.mu)
+	slow      bool      // every failed check of the current streak timed out: the app answers slowly (pool.mu)
 	nextCheck time.Time // zero: due now (pool.mu)
 	checking  bool      // an active check is in flight (pool.mu)
 }
@@ -91,6 +96,19 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 		return best
 	}
 	healthy := func(b *backend) bool { return !b.unhealthy && !now.Before(b.downUntil) }
+	// failOpen: a backend taken out only because its checks timed out. A slow answer is a busy
+	// app (a module install, a heavy page), and the app answering slowly itself is better than
+	// the platform's not-ready page. A backend that answered "not ready" (status), refused the
+	// connection or failed a real dial stays out: the app said so, or nothing is there.
+	failOpen := func(b *backend) bool { return b.unhealthy && b.slow && !now.Before(b.downUntil) }
+	if b := p.pickPrimaryLocked(choose, healthy, geo); b != nil {
+		return b
+	}
+	return choose(failOpen)
+}
+
+// pickPrimaryLocked is the pick among backends that pass ok, in geo order.
+func (p *pool) pickPrimaryLocked(choose func(func(*backend) bool) *backend, healthy func(*backend) bool, geo *geoChoice) *backend {
 	if geo != nil {
 		for _, region := range geo.regions {
 			if b := choose(func(b *backend) bool { return b.region == region && healthy(b) }); b != nil {
@@ -146,6 +164,7 @@ func (p *pool) inherit(old *pool) {
 		for _, o := range old.backends {
 			if o.addr == b.addr {
 				b.unhealthy, b.fails, b.downUntil = o.unhealthy, o.fails, o.downUntil
+				b.streak, b.reason, b.slow = o.streak, o.reason, o.slow
 				break
 			}
 		}
@@ -184,14 +203,42 @@ func (p *pool) record(b *backend, ok bool, failures int, now time.Time, interval
 	was = !b.unhealthy
 	b.checking = false
 	if ok {
-		b.unhealthy, b.fails, b.nextCheck = false, 0, now.Add(interval)
+		b.unhealthy, b.fails, b.streak, b.reason, b.slow, b.nextCheck = false, 0, 0, "", false, now.Add(interval)
 	} else {
 		if b.fails < failures {
 			b.fails++
 		}
-		b.unhealthy, b.nextCheck = b.fails >= failures, now.Add(retry)
+		b.streak = min(b.streak+1, 30)
+		b.unhealthy, b.nextCheck = b.fails >= failures, now.Add(retryBackoff(retry, interval, b.streak))
 	}
 	return was, !b.unhealthy, b.fails
+}
+
+// retryBackoff is the wait before the next check of a backend that has failed streak checks in
+// a row: retry, then twice that, and so on, never longer than the normal interval. A backend
+// that stays down is not probed every second (it fills the app's access log and, behind a
+// busy app, adds load), and one that is only slow is still confirmed within a few seconds.
+func retryBackoff(retry, interval time.Duration, streak int) time.Duration {
+	d := retry
+	for i := 1; i < streak && d < interval; i++ {
+		d *= 2
+	}
+	return min(d, max(interval, retry))
+}
+
+// noteReason records why the check in flight for b failed (before record, which clears it on
+// success).
+func (p *pool) noteReason(b *backend, reason string) {
+	p.mu.Lock()
+	b.reason = reason
+	// Fail open needs the whole streak to be timeouts: one "not ready" answer (or a refused or
+	// unreachable dial) that took the backend out must not be forgotten by a later slow check.
+	if reason != "timeout" {
+		b.slow = false
+	} else if b.streak == 0 {
+		b.slow = true
+	}
+	p.mu.Unlock()
 }
 
 type poolKey struct{}
@@ -310,6 +357,7 @@ func (s *Server) healthLoop(ctx context.Context) {
 						p.release(b)
 						return
 					}
+					p.noteReason(b, res.reason)
 					was, is, fails := p.record(b, res.ok, s.cfg.HealthFailures, time.Now(), s.cfg.HealthInterval, s.cfg.HealthRetry)
 					s.logCheck(host, b, res, timeout, was, is, fails)
 				}(hp.host, hp.p, b)
@@ -356,9 +404,14 @@ func check(ctx context.Context, c *http.Client, addr, path string, timeout time.
 	if err != nil {
 		return checkResult{reason: "connect"}
 	}
+	req.Header.Set("User-Agent", core.HealthUserAgent)
 	resp, err := c.Do(req)
 	if err != nil {
 		var ne net.Error
+		// A connect that gets no answer is a node that is down, not a busy app.
+		if isDialError(err) {
+			return checkResult{reason: "connect"}
+		}
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
 			return checkResult{reason: "timeout"}
 		}

@@ -1016,3 +1016,75 @@ func TestKeyVersionUint16CapAndRecoverInterruptedManualBackup(t *testing.T) {
 		t.Fatalf("expected interrupted manual backup to be marked failed, got %+v (err=%v)", got, err)
 	}
 }
+
+// A restored MongoDB keeps the source's naming: the marker and its value come over, and a source
+// from before the marker restores without one (its applications' URL names no database).
+func TestRestoreMongoKeepsApplicationDatabaseNaming(t *testing.T) {
+	for _, tc := range []struct{ name, marker, want string }{
+		{"marker", "shop", "shop"},
+		{"legacy", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newExtEnv(t)
+			ctx := context.Background()
+			e.configureTarget(t, nil)
+			db := &core.Service{ProjectID: e.project.ID, Name: "mg", Slug: "mg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "mongodb"}}
+			db.Defaults()
+			_ = databases.Normalize(db)
+			if err := e.dbs.Create(ctx, e.ms, e.org, db, databases.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			vars, _ := e.ms.Org(e.org).Variables(ctx, e.prod.ID)
+			for _, v := range vars {
+				if v.ServiceID != db.ID || v.Key != databases.MongoDatabaseKey {
+					continue
+				}
+				if tc.marker == "" {
+					if err := e.ms.Org(e.org).DeleteVariable(ctx, v.ID); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err := e.box.EncryptVariable(ctx, &v, []byte(tc.marker)); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.ms.Org(e.org).SetVariable(ctx, &v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bak := &store.Backup{ID: ids.New("bak"), ServiceID: db.ID, EnvironmentID: e.prod.ID,
+				BackupType: store.BackupTypeLogical, Status: store.BackupSucceeded,
+				ObjectKey: e.org + "/" + db.ID + "/" + e.prod.ID + "/dump.gz", At: e.now, FinishedAt: e.now}
+			_ = e.ms.Org(e.org).CreateBackup(ctx, bak)
+			e.m.cfg.Kick = func() {
+				svcs, _ := e.ms.Org(e.org).Services(ctx, e.project.ID)
+				for _, s := range svcs {
+					if s.ID != db.ID {
+						_ = e.ms.Org(e.org).CreateInstance(ctx, &core.Instance{ID: ids.New(ids.Instance), OrgID: e.org, ServiceID: s.ID,
+							EnvironmentID: e.prod.ID, NodeID: "node1", ContainerID: "ctr-new", State: core.InstanceHealthy})
+					}
+				}
+			}
+			e.agents.onSend = func(string, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+				return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Restore{Restore: &agentpb.RestoreResult{AppliedBytes: 1}}}, nil
+			}
+			res, err := e.m.RestoreDatabase(ctx, e.org, db.ID, bak.ID, DBRestoreInput{Name: "mg-copy", By: "u1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.m.Wait()
+			final, _ := e.m.GetBackupRestore(ctx, e.org, db.ID, bak.ID, res.ID)
+			if final.TargetServiceID == "" {
+				t.Fatalf("no target: %+v", final)
+			}
+			got, _, err := e.box.Resolve(ctx, e.ms.Org(e.org), e.prod.ID, final.TargetServiceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, has := got[databases.MongoDatabaseKey]
+			if v != tc.want || has != (tc.want != "") {
+				t.Fatalf("restored %s = %q (present %v), want %q", databases.MongoDatabaseKey, v, has, tc.want)
+			}
+		})
+	}
+}

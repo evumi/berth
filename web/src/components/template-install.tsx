@@ -21,6 +21,7 @@ import { Mono } from '@/components/common'
 import { useWorkerText } from '@/components/worker/text'
 import { can, useOrgRole } from '@/components/shell'
 import { templateRegistryChoices } from '@/components/template-registry'
+import { CATEGORY_ICONS, knownCategory } from '@/lib/template-categories'
 
 /** The mode a database's choice starts in before the caller picks one: "existing" is forced
  * (there is no picker to change it, so defaulting to "new" would hide the service picker and
@@ -112,12 +113,13 @@ const ICONS: Record<string, LucideIcon> = {
   jaeger: Waypoints,
 }
 
-/** Remote catalogs can name icons this build does not know; those get a generic one. */
-export function templateIcon(tpl: Pick<Template, 'id' | 'icon'>): LucideIcon {
-  return (Object.hasOwn(ICONS, tpl.icon) && ICONS[tpl.icon]) || (Object.hasOwn(ICONS, tpl.id) && ICONS[tpl.id]) || Package
+/** Remote catalogs can name icons this build does not know; those get their category's icon, else a generic one. */
+export function templateIcon(tpl: Pick<Template, 'id' | 'icon' | 'category'>): LucideIcon {
+  const category = knownCategory(tpl.category)
+  return (Object.hasOwn(ICONS, tpl.icon) && ICONS[tpl.icon]) || (Object.hasOwn(ICONS, tpl.id) && ICONS[tpl.id]) || (category ? CATEGORY_ICONS[category] : Package)
 }
 
-export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name'>; className?: string }) {
+export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name' | 'category'>; className?: string }) {
   const Icon = templateIcon(tpl)
   return (
     <span
