@@ -25,6 +25,10 @@ const settingsKey = "node_cleanup.settings"
 const slotKey = "node_cleanup.last_slot"
 const resultPrefix = "node_cleanup.last."
 
+// earlyPrefix keys the last early (disk guard) image cleanup of a node. It is kept apart from the
+// scheduled run's result, which the early run never replaces.
+const earlyPrefix = "node_cleanup.early."
+
 // Store is the system-only persistence needed by maintenance.
 type Store interface {
 	SystemSetting(context.Context, string) ([]byte, error)
@@ -119,11 +123,25 @@ func (r *Result) normalize() {
 	}
 }
 
+// EarlyCleanup is the last image cleanup the disk guard started on a node ahead of the schedule
+// (CleanImages), so an operator can see that it ran and what it did. Error is set when it
+// failed, was refused, or was skipped (offline node, cleanup disabled).
+type EarlyCleanup struct {
+	NodeID        string    `json:"node_id"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+	ImagesRemoved int32     `json:"images_removed"`
+	ImageBytes    int64     `json:"image_bytes"`
+	Error         string    `json:"error,omitempty"`
+}
+
 type View struct {
 	Settings Settings `json:"settings"`
 	Running  bool     `json:"running"`
 	Timezone string   `json:"timezone"`
 	Results  []Result `json:"results"`
+	// EarlyCleanups holds the last early image cleanup of each node that had one.
+	EarlyCleanups []EarlyCleanup `json:"early_cleanups"`
 }
 type Config struct {
 	Store       Store
@@ -239,8 +257,16 @@ func (m *Manager) Get(ctx context.Context) (*View, error) {
 	m.mu.Lock()
 	running := m.running
 	m.mu.Unlock()
-	v := &View{Settings: s, Running: running, Timezone: m.cfg.Location.String(), Results: []Result{}}
+	v := &View{Settings: s, Running: running, Timezone: m.cfg.Location.String(), Results: []Result{}, EarlyCleanups: []EarlyCleanup{}}
 	for _, n := range nodes {
+		if b, err := m.cfg.Store.SystemSetting(ctx, earlyPrefix+n.ID); err == nil {
+			var e EarlyCleanup
+			if json.Unmarshal(b, &e) == nil {
+				v.EarlyCleanups = append(v.EarlyCleanups, e)
+			}
+		} else if !errors.Is(err, core.ErrNotFound) {
+			return nil, err
+		}
 		r, err := m.result(ctx, n.ID)
 		if errors.Is(err, core.ErrNotFound) {
 			continue
@@ -251,6 +277,7 @@ func (m *Manager) Get(ctx context.Context) (*View, error) {
 		v.Results = append(v.Results, r)
 	}
 	sort.Slice(v.Results, func(i, j int) bool { return v.Results[i].NodeID < v.Results[j].NodeID })
+	sort.Slice(v.EarlyCleanups, func(i, j int) bool { return v.EarlyCleanups[i].NodeID < v.EarlyCleanups[j].NodeID })
 	return v, nil
 }
 func (m *Manager) acquire() error {
@@ -372,6 +399,23 @@ func (m *Manager) CleanImages(ctx context.Context, nodeID string) error {
 	m.wg.Add(1)
 	m.mu.Unlock()
 	defer m.wg.Done()
+	rec := EarlyCleanup{NodeID: nodeID, StartedAt: time.Now().UTC()}
+	err := m.cleanImages(ctx, nodeID, &rec)
+	rec.FinishedAt = time.Now().UTC()
+	if err != nil {
+		rec.Error = err.Error()
+	}
+	// Recorded for every attempt, so an operator sees one that failed or was skipped as well.
+	// The request's context may be cancelled with the run; the record is not.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if serr := m.save(sctx, earlyPrefix+nodeID, rec); serr != nil {
+		m.cfg.Log.Warn("record early image cleanup", "node", nodeID, "err", serr)
+	}
+	return err
+}
+
+func (m *Manager) cleanImages(ctx context.Context, nodeID string, rec *EarlyCleanup) error {
 	if m.cfg.Agents == nil || !m.cfg.Agents.Connected(nodeID) {
 		return errors.New("node is offline")
 	}
@@ -402,6 +446,7 @@ func (m *Manager) CleanImages(ctx context.Context, nodeID string) error {
 		return errors.New("node refused image cleanup")
 	}
 	if c := res.GetNodeCleanup(); c != nil {
+		rec.ImagesRemoved, rec.ImageBytes = c.ImagesRemoved, c.ImageBytes
 		m.cfg.Log.Info("early image cleanup", "node", nodeID, "images_removed", c.ImagesRemoved, "image_bytes", c.ImageBytes)
 	}
 	return nil

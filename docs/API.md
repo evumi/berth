@@ -2341,10 +2341,11 @@ advisory locks and LISTEN/NOTIFY. Its clients are disconnected during a database
 primary switch and must reconnect and reacquire locks. In-flight transactions may be interrupted.
 
 Startup parameters through the pooler (both modes): `options=-c search_path=x` is applied to the
-connection on every supported PostgreSQL version (15 to 18). `SET search_path` afterwards is
-tracked only on PostgreSQL 18, where the server reports it; on 15 to 17 it lasts for the server
-connection in session mode and is lost after the transaction in transaction mode, so there use
-`options`, session mode or `ALTER ROLE ... SET search_path`. Other parameters inside `options`, and the startup parameters `statement_timeout`,
+connection only on PostgreSQL 18 and later, where the server reports `search_path` and the pooler
+can track it (`SET search_path` is tracked there too). On PostgreSQL 15 to 17 `options` is
+**ignored** (applying it only to some pooled connections was worse than never), so use
+`ALTER ROLE ... SET search_path`, or `SET search_path` in session pool mode (it lasts for the
+server connection; in transaction mode it is lost after the transaction). Other parameters inside `options`, and the startup parameters `statement_timeout`,
 `idle_in_transaction_session_timeout` and `lock_timeout`, are accepted and **ignored** (never
 rejected); set them with `SET` after connecting (session mode keeps them for the connection) or
 with `ALTER ROLE ... SET`. There is no unpooled endpoint for services.
@@ -4319,13 +4320,13 @@ authentication/CSRF checks for writes. Maintenance never automatically deletes v
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/platform/node-cleanup` | Settings, timezone, running flag, and latest per-node results |
+| GET | `/platform/node-cleanup` | Settings, timezone, running flag, latest per-node results, and the last early image cleanup per node |
 | PUT | `/platform/node-cleanup` | Replace and validate cleanup settings |
 | POST | `/platform/node-cleanup/run` | Start a background run; 202 accepted, 409 if already running |
 | DELETE | `/platform/node-cleanup/nodes/{node}/volumes/{name}` | Delete one last-reported orphan; body `{"confirm":"<exact volume name>"}` |
 
 The GET response (also returned after saving settings) has `settings`, `running`, `timezone`,
-and `results`. Settings are:
+`results` and `early_cleanups`. Settings are:
 
 ```json
 {
@@ -4358,6 +4359,14 @@ Each result includes `node_id`, `status` (`ok`, `failed`, `agent_too_old`, or `o
 `started_at`, `finished_at`, `containers_removed`, `images_removed`, `image_bytes`,
 `build_cache_bytes`, `temp_dirs_removed`, `temp_bytes`, `log_files_removed`, `log_bytes`,
 `warnings`, and `orphan_volumes`.
+
+`early_cleanups` lists, for each node the disk guard has tried to clean, the last early image
+cleanup (the one started ahead of the schedule when a node's disk is nearly full; it never replaces
+the node's entry in `results`): `node_id`, `started_at`, `finished_at`, `images_removed`,
+`image_bytes`, and `error` when it failed, was refused by the node, or was skipped (node offline, or
+node cleanup disabled, in which case nothing was deleted). The record is kept in the panel's system
+settings, so it survives a restart; a node never attempted has no entry. Each new attempt replaces
+the previous one for that node.
 Failures may include `error`. Warnings describe partial failures even when the command completed.
 An orphan entry includes `name`, `size_bytes` (-1 if unknown), and `created_at`. Besides
 `berth-<org>-<service>-<environment>-<name>` volumes of services the panel no longer knows, an

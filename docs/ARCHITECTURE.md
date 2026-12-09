@@ -3905,18 +3905,20 @@ only a new or changed member count is checked, so an existing two-member cluster
   the admin interface; it only moves slots between those two states, so when it cannot run
   every slot stays online as before; a failed `sleep` only skips a wait, the watcher ends when the admin interface has not answered for 30 passes, and on any exit an `EXIT` trap puts every slot it parked back `ONLINE`). A one-member database therefore logs nothing for `--m1`
   and up. A member removed later is not parked again until its proxy is replaced.
-  PgBouncer (1.26.1) sets `track_extra_parameters = IntervalStyle, search_path`. `IntervalStyle`
-  is tracked by default from 1.26 and named so an older image keeps tracking it. `search_path`
-  depends on the PostgreSQL version: from 18 the server reports it, so PgBouncer tracks it fully
-  and a client's `options=-c search_path=x`, a startup `search_path` and `SET search_path` all
-  hold in transaction and session pooling. On 15 to 17 the server does not report it, so
-  PgBouncer only knows the startup value: `options=-c search_path=x` is applied to the server
-  connection, but a later `SET search_path` is not tracked and in transaction pooling is gone
-  after the transaction (session pooling keeps it for the connection, which is reset with
-  `DISCARD ALL` when the client leaves). On 15 to 17 use `options`, session pooling or
-  `ALTER ROLE ... SET search_path` (checked against PgBouncer's config documentation and
-  changelog, 1.26.0 "fix parameters listed in `track_extra_parameters` that are not reported by
-  the server"; not run against a PostgreSQL 15 to 17 here). It ignores the startup parameters
+  ProxySQL runs with `log_unhealthy_connections=false` (the runtime health probe reads the greeting and leaves without logging in, which it otherwise logs as a warning each time) and `hostgroup_manager_verbose=0` (every `LOAD MYSQL SERVERS TO RUNTIME`, including the read-route refresh every few minutes, otherwise dumps about 125 lines of server tables); behaviour is unchanged. Not run against a live ProxySQL 3.0.11 here.
+  PgBouncer (1.26.1) sets `track_extra_parameters = IntervalStyle` and, only for a database on
+  PostgreSQL 18 or later, `IntervalStyle, search_path` (the panel passes the major version to the
+  proxy as `BERTH_PG_MAJOR`; an unknown version counts as 0). `IntervalStyle` is tracked by default
+  from 1.26 and named so an older image keeps tracking it. `search_path` depends on the PostgreSQL
+  version: from 18 the server reports it, so PgBouncer tracks it fully and a client's
+  `options=-c search_path=x`, a startup `search_path` and `SET search_path` all hold in transaction
+  and session pooling. On 15 to 17 the server does not report it, and listing it made PgBouncer
+  apply a startup `search_path` only to a fresh server connection, not to a reused one (3 of 30
+  parallel clients on 17.11 with PgBouncer 1.26.1; Wiki.js failed intermittently), which is worse
+  than ignoring it consistently. So on 15 to 17 `options=-c search_path=x` is ignored; use
+  `ALTER ROLE ... SET search_path` (it applies to every connection of the role) or, in session
+  pooling, `SET search_path` (it lasts for the server connection, which is reset with
+  `DISCARD ALL` when the client leaves; in transaction pooling it is gone after the transaction). It ignores the startup parameters
   `extra_float_digits`, `options`, `statement_timeout`, `idle_in_transaction_session_timeout` and
   `lock_timeout` so clients that send them can connect; it does not apply them, and any other
   parameter inside `options` (for example `-c statement_timeout=5000`) is ignored too, never
@@ -6241,7 +6243,9 @@ time. Three things use it.
   disabled, and the `node.disk_high` alert is the only signal. When enabled the request is the
   scheduled run's image step with the same scope (every unused image outside the keep list), at most once per node per 30 minutes (`diskguard.Guard`,
   checked every minute). It sends the scheduled run's keep list (live, in-flight and the last N
-  successful deployments) and prunes images only, and does not replace the stored last result.
+  successful deployments) and prunes images only, and does not replace the stored last result;
+  every attempt is recorded per node (time, images removed, bytes, error; system setting
+  `node_cleanup.early.<node>`) and returned as `early_cleanups` by `GET /platform/node-cleanup`.
   The agent's rules are unchanged: an image younger than an hour stays, but the age is the
   image's own build time (`Created`), not the time the node pulled it; an old image pulled just
   now is protected only by the keep list, which holds every non-terminal deployment's image as

@@ -379,6 +379,30 @@ func TestClusterReplacesOutdatedPgBouncer(t *testing.T) {
 	}
 }
 
+// The PgBouncer script tracks search_path only from PostgreSQL 18, so the proxy is told the
+// major version of the database it fronts (pgCluster runs the default version).
+func TestPostgresProxyReceivesMajorVersion(t *testing.T) {
+	e := newTestEnv(t, 1)
+	svc := pgCluster(e, "svc_major", 1)
+	e.wait(e.queue(svc.ID, nil).ID, core.DeployLive)
+	want := fmt.Sprint(databases.PostgresMajor(svc))
+	if want == "0" {
+		t.Fatal("the test service has no PostgreSQL major version")
+	}
+	n := 0
+	for _, s := range e.agents.cmds("run") {
+		if r := s.msg.GetRun(); r.GetImage() == databases.PgBouncerImage {
+			n++
+			if got := r.GetEnv()[databases.PostgresMajorEnv]; got != want {
+				t.Fatalf("proxy %s = %q, want %q", databases.PostgresMajorEnv, got, want)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("no proxy was started")
+	}
+}
+
 func TestPostgresSessionPoolSwitchover(t *testing.T) {
 	for _, members := range []int{1, 3} {
 		t.Run(fmt.Sprint(members), func(t *testing.T) {

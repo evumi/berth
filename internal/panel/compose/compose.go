@@ -442,7 +442,7 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			fail("variable " + k + " is longer than 64 KiB")
 		default:
 			if k == "PORT" && svc.Port > 0 && *v != strconv.Itoa(svc.Port) {
-				warn("environment", "PORT is set by Berth to the container port; the value from the file is overridden at run time")
+				warn("environment", "PORT is kept as written in the file (Berth sets it only when the file does not); traffic still goes to the container port "+strconv.Itoa(svc.Port)+", so the app must listen there: make them match")
 			}
 			values[k] = *v
 		}

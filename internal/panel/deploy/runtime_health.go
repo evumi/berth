@@ -231,11 +231,18 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	due := now.Sub(r.unhealthySince) >= time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second && !now.Before(r.nextRestart)
 	stopped = r.stopped
 	failures := r.failures
+	spent := r.spentReason
 	o.recoverMu.Unlock()
+	reason := func(last bool) string {
+		if spent != "" && !stopped {
+			return spent // the budget ran out: that is what the operator must act on
+		}
+		return runtimeFailureReason(outcome, stopped, last)
+	}
 	if i.Weight == 0 || i.BackendAddr == "" || stopped {
 		// Not routed (a background service, or one already withdrawn), or stopped outside
 		// Berth: nothing else tells the console.
-		o.setHealthReason(ctx, os, i, runtimeFailureReason(outcome, stopped, false))
+		o.setHealthReason(ctx, os, i, reason(false))
 	}
 	if i.Weight > 0 && i.BackendAddr != "" {
 		if withdraw, last := o.shouldWithdraw(ctx, os, *i, outcome, failures, due); !withdraw {
@@ -244,7 +251,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 			r.holding = r.holding || report
 			o.recoverMu.Unlock()
 			if last {
-				o.setHealthReason(ctx, os, i, runtimeFailureReason(outcome, stopped, true))
+				o.setHealthReason(ctx, os, i, reason(true))
 			}
 			if report {
 				o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is failing runtime health checks (%s) but is the last replica serving traffic; it keeps its traffic and the ingress health check decides per backend. Berth restarts it if it does not recover.", i.ID, outcome))
@@ -253,7 +260,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 			if ctx.Err() != nil || os.UpdateInstanceRouting(ctx, i.ID, core.InstanceHealthy, core.InstanceHealthy, 0) != nil {
 				return
 			}
-			o.setHealthReason(ctx, os, i, runtimeFailureReason(outcome, stopped, false))
+			o.setHealthReason(ctx, os, i, reason(false))
 			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed runtime health checks (%s); traffic withdrawn. Berth will verify recovery before restoring it.", i.ID, outcome))
 			o.settleRoutes()
 		}
@@ -265,7 +272,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if !ok {
 		if report {
 			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is still unhealthy: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.", i.ID, n, o.cfg.RecoverWindow))
-			o.setHealthReason(ctx, os, i, fmt.Sprintf("%s Automatic restarts stopped after %d attempts within %s; redeploy the service to start it again.", runtimeFailureReason(outcome, stopped, false), n, o.cfg.RecoverWindow))
+			o.setSpentReason(ctx, os, i, fmt.Sprintf("%s Automatic restarts stopped after %d attempts within %s; redeploy the service to start it again.", runtimeFailureReason(outcome, stopped, false), n, o.cfg.RecoverWindow))
 		}
 		return
 	}

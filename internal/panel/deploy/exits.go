@@ -31,6 +31,46 @@ type exitLog struct {
 	at         []time.Time
 	suppressed bool
 	lastOOM    time.Time
+	started    time.Time // the container's last start event; zero until one is seen
+}
+
+// cleanExitMinRun: a service container that exits with code 0 after running at least this long
+// asked to be restarted (Hoppscotch exits after its settings change and expects a supervisor to
+// start it again, as Compose's restart: unless-stopped would). Such a restart is not a crash:
+// it does not count against the recovery budget. A clean exit sooner than this is a start-up
+// loop and counts like a crash.
+const cleanExitMinRun = time.Minute
+
+// noteStart records a container start of the instance for cleanRestart.
+func (o *Orchestrator) noteStart(instID string) {
+	now := o.cfg.Now()
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	if o.exitLogs == nil {
+		o.exitLogs = map[string]*exitLog{}
+	}
+	l := o.exitLogs[instID]
+	if l == nil {
+		l = &exitLog{}
+		o.exitLogs[instID] = l
+	}
+	l.started = now
+}
+
+// cleanRestart reports whether an exit is a running service asking to be restarted: a die
+// with code 0 after the container ran for cleanExitMinRun. Without a recorded start (a panel
+// restart since), the instance's creation time stands in for it.
+func (o *Orchestrator) cleanRestart(i core.Instance, action string, code int32) bool {
+	if action != "die" || code != 0 {
+		return false
+	}
+	o.recoverMu.Lock()
+	started := i.CreatedAt
+	if l := o.exitLogs[i.ID]; l != nil && !l.started.IsZero() {
+		started = l.started
+	}
+	o.recoverMu.Unlock()
+	return !started.IsZero() && o.cfg.Now().Sub(started) >= cleanExitMinRun
 }
 
 // exitDecision is what recordExit may do with one exit event.

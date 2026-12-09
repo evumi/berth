@@ -496,6 +496,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	switch ev.GetAction() {
 	case "die", "oom", "stop":
 	case "start":
+		o.noteStart(ev.GetInstanceId())
 		o.cancelRecovery(nodeID, ev.GetInstanceId(), ev.GetContainerId())
 		o.clearReasonOnStart(nodeID, ev)
 		if ev.GetBackendAddr() == "" && len(ev.GetExtraBackendAddrs()) == 0 {
@@ -543,7 +544,11 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	// again after a short wait instead of the engine's grace.
 	if i.State == core.InstanceHealthy {
 		o.pruneStaleRecoveries(ctx, i.ID)
-		o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.exitRecoveryDelay(i.ID, ev.GetAction(), ev.GetExitCode()))
+		if o.cleanRestart(i, ev.GetAction(), ev.GetExitCode()) {
+			o.scheduleCleanRestart(i, nodeID, ev.GetContainerId())
+		} else {
+			o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.exitRecoveryDelay(i.ID, ev.GetAction(), ev.GetExitCode()))
+		}
 	}
 }
 

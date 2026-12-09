@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,5 +140,84 @@ func TestFirstDeploymentGoesLiveAfterConfirmTimeout(t *testing.T) {
 	e.wait(d.ID, core.DeployLive)
 	if ev := e.events(d.ID); !strings.Contains(ev, "marked live anyway") {
 		t.Fatalf("timeline:\n%s", ev)
+	}
+}
+
+// A running service that exits with code 0 asks to be restarted (Hoppscotch after a settings
+// change): every such restart comes after the short wait and none counts against the budget,
+// so more restarts than the budget allows still happen within one window.
+func TestCleanExitOfARunningServiceDoesNotSpendTheBudget(t *testing.T) {
+	var offset atomic.Int64
+	var mu sync.Mutex
+	var waits []time.Duration
+	e := newTestEnv(t, 1, func(c *Config) {
+		c.Now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+		c.Sleep = func(ctx context.Context, d time.Duration) error {
+			mu.Lock()
+			waits = append(waits, d)
+			mu.Unlock()
+			return ctx.Err()
+		}
+	})
+	ra, d, inst := liveOne(t, e, "svc_restarts", nil)
+	runs := e.o.cfg.RecoverMaxAttempts + 2
+	for n := 1; n <= runs; n++ {
+		e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+		offset.Add(int64(2 * time.Minute)) // ran for two minutes, then exited cleanly
+		die(e, "node1", inst, 0)
+		waitRecovers(t, e, ra, n)
+	}
+	mu.Lock()
+	got := append([]time.Duration(nil), waits...)
+	mu.Unlock()
+	for _, w := range got {
+		if w != cleanExitDelay {
+			t.Fatalf("waits %v: every clean restart comes after %s", got, cleanExitDelay)
+		}
+	}
+	ev := e.events(d.ID)
+	if n := strings.Count(ev, "does not count against the restart limit"); n != runs {
+		t.Fatalf("%d clean-restart lines, want %d:\n%s", n, runs, ev)
+	}
+	if strings.Contains(ev, "recovery stopped") || strings.Contains(ev, "attempt ") {
+		t.Fatalf("a clean restart spent the budget:\n%s", ev)
+	}
+	// A clean exit right after a start is a start-up loop: it counts like a crash.
+	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+	die(e, "node1", inst, 0)
+	waitRecovers(t, e, ra, runs+1)
+	if ev := e.events(d.ID); !strings.Contains(ev, "Berth started it again (attempt 1 of 3)") {
+		t.Fatalf("a quick clean exit was not counted:\n%s", ev)
+	}
+}
+
+// Once the budget is spent the instance keeps saying so: the runtime checks that follow do not
+// replace it with a plainer "not running".
+func TestSpentBudgetReasonStays(t *testing.T) {
+	e := newTestEnv(t, 1, func(c *Config) {
+		c.Sleep = func(ctx context.Context, d time.Duration) error { return ctx.Err() }
+	})
+	ra, d, inst := liveOne(t, e, "svc_spent", nil)
+	for n := 1; n <= e.o.cfg.RecoverMaxAttempts; n++ {
+		die(e, "node1", inst, 1)
+		waitRecovers(t, e, ra, n)
+	}
+	die(e, "node1", inst, 1) // the budget is spent: no command, the reason says so
+	e.o.bg.Wait()
+	spent := e.instances(d.ID)[0].HealthReason
+	if !strings.Contains(spent, "automatic restarts stopped") {
+		t.Fatalf("reason after the budget ran out: %q", spent)
+	}
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetRecoverContainer() == nil {
+			return nil, nil, false
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: &agentpb.RecoverContainerResult{Outcome: "exited"}}}, nil, true
+	})
+	cur := e.instances(d.ID)[0]
+	e.o.checkRuntimeHealth(context.Background(), cur)
+	e.o.bg.Wait()
+	if got := e.instances(d.ID)[0].HealthReason; got != spent {
+		t.Fatalf("a runtime check replaced the reason %q with %q", spent, got)
 	}
 }

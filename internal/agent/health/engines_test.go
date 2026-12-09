@@ -269,3 +269,41 @@ func TestBSONOK(t *testing.T) {
 		})
 	}
 }
+
+// The probe reads the whole authentication request before it closes. Closing with unread data
+// is an RST, which Postgres logs ("could not receive data from client: Connection reset by
+// peer") on every probe; a FIN reads as a plain EOF.
+func TestProbePostgresClosesWithoutReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			got <- err
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		var l [4]byte
+		if _, err := io.ReadFull(c, l[:]); err != nil {
+			got <- err
+			return
+		}
+		_, _ = io.CopyN(io.Discard, c, int64(binary.BigEndian.Uint32(l[:]))-4)
+		// AuthenticationSASL: 'R', length 23, mechanism 10, "SCRAM-SHA-256", two NULs.
+		msg := append([]byte{'R', 0, 0, 0, 23, 0, 0, 0, 10}, "SCRAM-SHA-256\x00\x00"...)
+		_, _ = c.Write(msg)
+		_, err = c.Read(make([]byte, 1))
+		got <- err
+	}()
+	if err := probePostgres(context.Background(), ln.Addr().String(), 2*time.Second, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-got; err != io.EOF {
+		t.Fatalf("server saw %v after the probe, want a clean EOF", err)
+	}
+}

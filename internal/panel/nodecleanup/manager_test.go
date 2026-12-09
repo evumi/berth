@@ -397,3 +397,58 @@ func TestCleanImagesDoesNothingWhileCleanupIsDisabled(t *testing.T) {
 		t.Fatalf("err %v, calls %d; want ErrCleanupDisabled and no agent request", err, a.count())
 	}
 }
+
+// The disk guard's early cleanup is visible in the view: what it removed, or why it did not run.
+func TestEarlyCleanupIsRecordedPerNode(t *testing.T) {
+	ctx := context.Background()
+	m, _, a := fixture(t)
+	if v, err := m.Get(ctx); err != nil || len(v.EarlyCleanups) != 0 {
+		t.Fatalf("before any early cleanup: %+v %v", v, err)
+	}
+	// Disabled: nothing deleted, and that is recorded.
+	if err := m.CleanImages(ctx, "nod_a"); !errors.Is(err, diskguard.ErrCleanupDisabled) {
+		t.Fatal(err)
+	}
+	v, _ := m.Get(ctx)
+	if len(v.EarlyCleanups) != 1 || v.EarlyCleanups[0].NodeID != "nod_a" || v.EarlyCleanups[0].Error != diskguard.ErrCleanupDisabled.Error() {
+		t.Fatalf("disabled attempt: %+v", v.EarlyCleanups)
+	}
+	if err := m.Put(ctx, Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{ImagesRemoved: 4, ImageBytes: 1 << 30}}}, nil
+	}
+	before := time.Now().Add(-time.Second)
+	if err := m.CleanImages(ctx, "nod_a"); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.CleanImages(ctx, "nod_off") // offline: recorded with its error
+	v, _ = m.Get(ctx)
+	if len(v.EarlyCleanups) != 2 {
+		t.Fatalf("records %+v", v.EarlyCleanups)
+	}
+	got := v.EarlyCleanups[0]
+	if got.NodeID != "nod_a" || got.ImagesRemoved != 4 || got.ImageBytes != 1<<30 || got.Error != "" || got.StartedAt.Before(before) || got.FinishedAt.Before(got.StartedAt) {
+		t.Fatalf("success record %+v", got)
+	}
+	if off := v.EarlyCleanups[1]; off.NodeID != "nod_off" || off.Error != "node is offline" {
+		t.Fatalf("offline record %+v", off)
+	}
+	// A failed agent request replaces the node's record with the error and zero counts.
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return nil, errors.New("agent gone")
+	}
+	_ = m.CleanImages(ctx, "nod_a")
+	v, _ = m.Get(ctx)
+	if got := v.EarlyCleanups[0]; got.ImagesRemoved != 0 || !strings.Contains(got.Error, "agent gone") {
+		t.Fatalf("failed record %+v", got)
+	}
+	if len(v.Results) != 0 {
+		t.Fatalf("early cleanup replaced the scheduled results: %+v", v.Results)
+	}
+	b, _ := json.Marshal(v)
+	if !strings.Contains(string(b), `"early_cleanups":[`) {
+		t.Fatalf("json %s", b)
+	}
+}

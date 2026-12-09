@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1266,6 +1267,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		maps.Copy(env, databases.ProxyEnv(r.svc.Slug, c.primary()))
 		if c.kind == "postgres" {
 			env[databases.PostgresPoolModeEnv] = databases.PostgresPoolMode(r.svc)
+			env[databases.PostgresMajorEnv] = strconv.Itoa(databases.PostgresMajor(r.svc))
 		}
 		aliases := []string{r.svc.Slug}
 		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: aliases,

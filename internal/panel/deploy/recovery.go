@@ -9,6 +9,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Container recovery: Docker's on-failure policy restarts a crashed container, but not one
@@ -34,11 +35,23 @@ type recovery struct {
 	failures       int       // consecutive failed runtime health checks
 	holding        bool      // kept routed as the last replica while failing; reported once
 	restartingTill time.Time // Berth's own restart is in flight: the stop event it causes is not an operator's
+	free           bool      // the pending attempt restarts a clean exit (cleanRestart): not counted
+	spentReason    string    // the health reason written when the budget ran out; kept while it stays out
 }
 
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
 // instance must not be recovered any more. Only the instance's own node and container count.
 func (o *Orchestrator) scheduleRecovery(inst core.Instance, nodeID, containerID string, delay time.Duration) {
+	o.scheduleRecoveryOf(inst, nodeID, containerID, delay, false)
+}
+
+// scheduleCleanRestart arms the restart of a clean exit (cleanRestart) after cleanExitDelay; the
+// attempt does not count against the budget.
+func (o *Orchestrator) scheduleCleanRestart(inst core.Instance, nodeID, containerID string) {
+	o.scheduleRecoveryOf(inst, nodeID, containerID, cleanExitDelay, true)
+}
+
+func (o *Orchestrator) scheduleRecoveryOf(inst core.Instance, nodeID, containerID string, delay time.Duration, free bool) {
 	if o.cfg.RecoverGrace < 0 || inst.NodeID != nodeID || containerID == "" ||
 		(inst.ContainerID != "" && inst.ContainerID != containerID) {
 		return
@@ -62,6 +75,7 @@ func (o *Orchestrator) scheduleRecovery(inst core.Instance, nodeID, containerID 
 	ctx, cancel := context.WithCancel(parent)
 	r.gen++
 	r.cancel = cancel
+	r.free = free
 	gen := r.gen
 	o.bg.Go(func() {
 		defer cancel()
@@ -148,6 +162,10 @@ func (o *Orchestrator) reserveAttempt(instID string) (n int, ok, report bool) {
 	r := o.recoveries[instID]
 	if r == nil || r.stopped || r.exhausted {
 		return 0, false, false
+	}
+	if r.free {
+		r.free = false
+		return 0, true, false // a clean restart (n 0): not counted
 	}
 	kept := r.attempts[:0]
 	for _, at := range r.attempts {
@@ -296,7 +314,7 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
 				"Instance %s keeps exiting: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.",
 				inst.ID, n, o.cfg.RecoverWindow))
-			o.setHealthReason(rctx, os, inst, fmt.Sprintf("Not running: automatic restarts stopped after %d attempts within %s. Redeploy the service to start it again.", n, o.cfg.RecoverWindow))
+			o.setSpentReason(rctx, os, inst, fmt.Sprintf("Not running: automatic restarts stopped after %d attempts within %s. Redeploy the service to start it again.", n, o.cfg.RecoverWindow))
 			o.log.Warn("container recovery budget spent", "instance", inst.ID, "attempts", n)
 		}
 		return
@@ -307,14 +325,20 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 	if err != nil {
 		// Not delivered (old agent, node away): no attempt was made. The node's next Hello
 		// reports the container again.
-		o.refundAttempt(inst.ID)
+		if n > 0 {
+			o.refundAttempt(inst.ID)
+		}
 		o.log.Info("container recovery not sent", "instance", inst.ID, "node", inst.NodeID, "err", err)
 		return
 	}
 	if !res.GetOk() {
+		attempt := fmt.Sprintf("attempt %d of %d", n, o.cfg.RecoverMaxAttempts)
+		if n == 0 {
+			attempt = "restart after a clean exit"
+		}
 		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-			"Instance %s exited and the container engine did not restart it. Berth could not start it again (attempt %d of %d): %s",
-			inst.ID, n, o.cfg.RecoverMaxAttempts, res.GetError()))
+			"Instance %s exited and the container engine did not restart it. Berth could not start it again (%s): %s",
+			inst.ID, attempt, res.GetError()))
 		o.log.Warn("container recovery failed", "instance", inst.ID, "attempt", n, "err", res.GetError())
 		// Release the service slot before arming the next attempt, including zero-delay clocks.
 		release()
@@ -324,16 +348,37 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 	r := res.GetRecoverContainer()
 	switch r.GetOutcome() {
 	case "started":
-		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-			"Instance %s exited with code %d and the container engine did not restart it. Berth started it again (attempt %d of %d).",
-			inst.ID, r.GetExitCode(), n, o.cfg.RecoverMaxAttempts))
+		if n == 0 {
+			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+				"Instance %s exited with code 0 after running for at least %s; Berth started it again. A running service that exits cleanly is restarted like Compose's restart: unless-stopped, and this does not count against the restart limit.",
+				inst.ID, cleanExitMinRun))
+		} else {
+			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+				"Instance %s exited with code %d and the container engine did not restart it. Berth started it again (attempt %d of %d).",
+				inst.ID, r.GetExitCode(), n, o.cfg.RecoverMaxAttempts))
+		}
 		o.log.Warn("container recovered", "instance", inst.ID, "node", inst.NodeID, "attempt", n, "exit_code", r.GetExitCode(), "oom_killed", r.GetOomKilled())
 	case "running", "restarting":
-		o.refundAttempt(inst.ID) // Docker had it in hand
+		if n > 0 {
+			o.refundAttempt(inst.ID) // Docker had it in hand
+		}
 	default:
-		o.refundAttempt(inst.ID)
+		if n > 0 {
+			o.refundAttempt(inst.ID)
+		}
 		o.log.Info("container recovery found nothing to start", "instance", inst.ID, "outcome", r.GetOutcome())
 	}
+}
+
+// setSpentReason writes the reason shown once the budget ran out and keeps it for the runtime
+// checks that follow, which would otherwise replace it with a plainer one ("not running").
+func (o *Orchestrator) setSpentReason(ctx context.Context, os store.OrgStore, i *core.Instance, reason string) {
+	o.recoverMu.Lock()
+	if r := o.recoveries[i.ID]; r != nil {
+		r.spentReason = reason
+	}
+	o.recoverMu.Unlock()
+	o.setHealthReason(ctx, os, i, reason)
 }
 
 // refundAttempt takes back the newest attempt when nothing was started.

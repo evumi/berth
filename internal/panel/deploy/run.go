@@ -383,7 +383,7 @@ func (r *run) execute(ctx context.Context) error {
 	}
 
 	if svc.Source.Type != core.SourceWorker && svc.Source.Type != core.SourceDatabase {
-		err := waitLinkedDatabases(ctx, r.os, svc, env, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll, r.o.park, func(msg string) { r.event(ctx, "", msg) })
+		err := waitLinkedDatabases(ctx, r.os, svc, env, r.o.cfg.PullTimeout+r.o.cfg.RunTimeout, r.o.cfg.BuildTimeout, r.o.cfg.CancelPoll, r.o.park, func(msg string) { r.event(ctx, "", msg) })
 		if err != nil {
 			return err
 		}

@@ -440,3 +440,30 @@ func TestParseUser(t *testing.T) {
 		t.Fatalf("invalid user accepted: %v", err)
 	}
 }
+
+// A PORT in the file wins at run time, so the import must not say Berth overrides it; a PORT that
+// differs from the container port is still worth a note, because traffic goes to the latter.
+func TestParsePortVariableWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		warns     bool
+	}{
+		{"same as the container port", `PORT: "3000"`, false},
+		{"different", `PORT: "3001"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := parse(t, "services:\n  web:\n    image: ghcr.io/acme/web:1\n    ports: [\"3000\"]\n    environment:\n      "+tc.env+"\n", Options{})
+			if got := hasWarning(p, "web", "environment"); got != tc.warns {
+				t.Fatalf("warning = %v, want %v: %+v", got, tc.warns, p.Warnings)
+			}
+			for _, w := range p.Warnings {
+				if strings.Contains(w.Message, "overridden") || strings.Contains(w.Message, "set by Berth") {
+					t.Fatalf("stale warning: %q", w.Message)
+				}
+				if tc.warns && !strings.Contains(w.Message, "kept as written") {
+					t.Fatalf("warning %q", w.Message)
+				}
+			}
+		})
+	}
+}

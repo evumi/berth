@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -144,12 +145,23 @@ func routable(ctx context.Context, os store.OrgStore, db *core.Service, envID st
 // to it is still being deployed in the same environment: the database's stable hostname does not
 // resolve until it has a routable instance, so an app started earlier exits and burns the
 // engine's quick restarts. It waits only for a database with no routable instance whose newest
-// deployment is queued or in progress; a database without a deployment, or whose newest one
-// failed or was cancelled, is not waited for (the app then fails or runs on its own terms).
+// deployment is queued or in progress. A database without a deployment, or whose newest one was
+// cancelled, is not waited for (the app then fails or runs on its own terms); one whose newest
+// deployment failed fails the app at once, naming the database, because waiting cannot help.
+//
+// Two bounds. active limits the time the database's deployment is running (not queued): it
+// covers the image pull and the start, so the caller passes PullTimeout+RunTimeout. The time the
+// deployment sits in the global deployment queue behind other deployments does not count against
+// it, since that is nothing the app or the database did (a database waited 6 minutes for a slot
+// and the app failed at 5). maxWait bounds the whole wait, queue included, so an app is never
+// held forever; the caller passes BuildTimeout, the longest single stage Berth allows. When
+// either runs out the error and the deployment event name the database and say whether its
+// deployment is queued or in progress.
+//
 // park is called once, only when there is something to wait for, and its release runs on every
 // return path: a deploy with nothing to wait for keeps its worker slot and does not kick the
 // scheduler into admitting another run.
-func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, timeout, poll time.Duration, park func() (unpark func()), event func(string)) error {
+func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, active, maxWait, poll time.Duration, park func() (unpark func()), event func(string)) error {
 	if svc.Source.Type == core.SourceWorker || svc.Source.Type == core.SourceDatabase {
 		return nil
 	}
@@ -164,19 +176,25 @@ func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 	if err != nil {
 		return err
 	}
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
+	if active <= 0 {
+		active = 20 * time.Minute
 	}
+	if maxWait <= 0 {
+		maxWait = time.Hour
+	}
+	maxWait = max(maxWait, active)
 	if poll <= 0 {
 		poll = time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	announced := map[string]bool{}
-	pending := func() ([]string, error) {
-		var names []string
+	type waiting struct {
+		name   string
+		queued bool
+	}
+	pending := func() ([]waiting, error) {
+		var out []waiting
 		for _, db := range dependencies {
 			envID := where[db.ID]
 			ok, err := routable(ctx, os, &db, envID)
@@ -190,37 +208,62 @@ func waitLinkedDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 			if err != nil {
 				return nil, err
 			}
-			if len(newest) == 0 || !newest[0].InProgress() {
+			if len(newest) == 0 {
 				continue
 			}
-			names = append(names, db.Name)
+			if newest[0].Status == core.DeployFailed {
+				msg := "database " + db.Name + " failed to deploy: its newest deployment (" + newest[0].ID + ") failed, so the app cannot reach it; fix the database and deploy again"
+				event("Not starting: " + msg)
+				return nil, errors.New(msg)
+			}
+			if !newest[0].InProgress() {
+				continue
+			}
+			out = append(out, waiting{name: db.Name, queued: newest[0].Status == core.DeployQueued})
 			if !announced[db.ID] {
 				announced[db.ID] = true
 				event("Waiting for database " + db.Name + " to be ready")
 			}
 		}
-		return names, nil
+		return out, nil
 	}
+	started := time.Now()
+	last := started
+	var running time.Duration // time with a waited-for deployment out of the queue
 	parked := false
 	for {
-		names, err := pending()
+		waits, err := pending()
 		if err != nil {
 			return err
 		}
-		if len(names) > 0 && !parked {
+		if len(waits) > 0 && !parked {
 			parked = true
 			defer park()() // the database must be able to deploy even with one worker slot
 		}
-		if len(names) == 0 {
+		if len(waits) == 0 {
 			if len(announced) > 0 {
 				event("Done waiting for linked databases")
 			}
 			return nil
 		}
+		now := time.Now()
+		if slices.ContainsFunc(waits, func(w waiting) bool { return !w.queued }) {
+			running += now.Sub(last)
+		}
+		last = now
+		if waited := now.Sub(started); running >= active || waited >= maxWait {
+			w := waits[0]
+			state := "in progress"
+			if w.queued {
+				state = "queued"
+			}
+			msg := fmt.Sprintf("database %s is not ready: its deployment is still %s after waiting %s (%s of it running)", w.name, state, waited.Round(time.Second), running.Round(time.Second))
+			event("Gave up waiting for database " + w.name + ": its deployment is still " + state)
+			return errors.New(msg)
+		}
 		select {
 		case <-ctx.Done():
-			event("Gave up waiting for database " + names[0] + " to be ready")
-			return fmt.Errorf("waiting for managed database %s readiness: %w", names[0], ctx.Err())
+			return fmt.Errorf("waiting for database %s: %w", waits[0].name, ctx.Err())
 		case <-ticker.C:
 		}
 	}

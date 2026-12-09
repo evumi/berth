@@ -689,15 +689,89 @@ func TestPgBouncerIgnoresTimeoutStartupParameters(t *testing.T) {
 	}
 }
 
-// options=-c search_path=x must reach the server connection on both listeners (Wiki.js 3), and
-// search_path must not be in the ignore list (PgBouncer 1.26.1 lets the ignore list win).
-func TestPgBouncerTracksSearchPathFromOptions(t *testing.T) {
-	if n := strings.Count(pgbouncerScript, "\ntrack_extra_parameters = IntervalStyle, search_path\n"); n != 2 {
-		t.Fatalf("%d listeners track IntervalStyle and search_path, want 2", n)
+// renderPgBouncerINI runs the proxy script with PgBouncer replaced by cat and returns the
+// configuration files it wrote.
+func renderPgBouncerINI(t *testing.T, major string) (main, external string) {
+	t.Helper()
+	dir := t.TempDir() + "/"
+	tls := t.TempDir() + "/"
+	for _, f := range []string{"server.key", "server.crt"} {
+		if err := os.WriteFile(tls+f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, line := range strings.Split(pgbouncerScript, "\n") {
-		if strings.HasPrefix(line, "ignore_startup_parameters") && strings.Contains(line, "search_path") {
-			t.Fatalf("search_path is ignored: %s", line)
+	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
+	script = strings.ReplaceAll(script, ExternalTLSDir, tls)
+	script = strings.Replace(script, "\npgbouncer "+dir+"external.ini &", "\ntrue &", 1)
+	script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ntrue &", 1)
+	script = strings.Replace(script, "kill -0 \"$ext\"", "true", 1)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg--m0", "PATH=/usr/bin:/bin"}
+	if major != "" {
+		cmd.Env = append(cmd.Env, PostgresMajorEnv+"="+major)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	m, err := os.ReadFile(dir + "pgbouncer.ini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := os.ReadFile(dir + "external.ini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(m), string(e)
+}
+
+// search_path is tracked only where PostgreSQL reports it (18 or later). On 15 to 17 PgBouncer 1.26
+// applied a client's options=-c search_path=x to a fresh server connection only (3 of 30 parallel
+// clients on 17.11), which is worse than ignoring it everywhere; search_path must also never be
+// in the ignore list (PgBouncer lets the ignore list win). IntervalStyle is always tracked.
+func TestPgBouncerTracksSearchPathOnlyFromPostgres18(t *testing.T) {
+	for _, tc := range []struct {
+		major string
+		want  string
+	}{
+		{"", "IntervalStyle"}, {"0", "IntervalStyle"}, {"15", "IntervalStyle"}, {"17", "IntervalStyle"}, {"junk", "IntervalStyle"},
+		{"18", "IntervalStyle, search_path"}, {"19", "IntervalStyle, search_path"},
+	} {
+		t.Run("major="+tc.major, func(t *testing.T) {
+			main, external := renderPgBouncerINI(t, tc.major)
+			for name, ini := range map[string]string{"main": main, "external": external} {
+				if !strings.Contains(ini, "\ntrack_extra_parameters = "+tc.want+"\n") {
+					t.Errorf("%s listener: want track_extra_parameters = %s in\n%s", name, tc.want, ini)
+				}
+				for _, line := range strings.Split(ini, "\n") {
+					if strings.HasPrefix(line, "ignore_startup_parameters") && strings.Contains(line, "search_path") {
+						t.Errorf("%s listener ignores search_path: %s", name, line)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPostgresMajor(t *testing.T) {
+	pg := func(v string) *core.Service {
+		return &core.Service{Source: core.Source{DatabaseKind: "postgres", DatabaseVersion: v}}
+	}
+	for _, tc := range []struct {
+		svc  *core.Service
+		want int
+	}{{pg("18"), 18}, {pg("17"), 17}, {pg("15"), 15}, {pg(""), 17}, {pg("99"), 0}, {&core.Service{Source: core.Source{DatabaseKind: "mysql"}}, 0}} {
+		if got := PostgresMajor(tc.svc); got != tc.want {
+			t.Errorf("PostgresMajor(%+v) = %d, want %d", tc.svc.Source, got, tc.want)
+		}
+	}
+}
+
+// The runtime probe leaves ProxySQL without logging in and every LOAD MYSQL SERVERS TO RUNTIME
+// dumps its server tables: both are muted in the log, not in behaviour.
+func TestProxySQLQuietLogSettings(t *testing.T) {
+	for _, want := range []string{"\tlog_unhealthy_connections=false\n", "\thostgroup_manager_verbose=0\n"} {
+		if !strings.Contains(proxysqlScript, want) {
+			t.Errorf("the ProxySQL script lacks %q", strings.TrimSpace(want))
 		}
 	}
 }

@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -150,11 +151,12 @@ func TestLinkedDatabaseWait(t *testing.T) {
 		status  core.DeployStatus // "" = no database deployment
 		timeout bool
 		waits   bool
+		failed  bool
 	}{
-		{name: "queued waits until the wait times out", links: true, status: core.DeployQueued, timeout: true, waits: true},
+		{name: "queued waits until the overall wait times out", links: true, status: core.DeployQueued, timeout: true, waits: true},
 		{name: "building waits", links: true, status: core.DeployBuilding, timeout: true, waits: true},
 		{name: "no database deployment proceeds", links: true},
-		{name: "failed database deployment proceeds", links: true, status: core.DeployFailed},
+		{name: "failed database deployment fails at once", links: true, status: core.DeployFailed, failed: true},
 		{name: "cancelled database deployment proceeds", links: true, status: core.DeployCancelled},
 		{name: "live without instance proceeds", links: true, status: core.DeployLive},
 		{name: "unlinked database is ignored", links: false, status: core.DeployQueued},
@@ -170,9 +172,13 @@ func TestLinkedDatabaseWait(t *testing.T) {
 			var events []string
 			parks := &parkCount{}
 			start := time.Now()
-			err := waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, time.Millisecond, parks.park, func(m string) { events = append(events, m) })
-			if tc.timeout {
-				if !errors.Is(err, context.DeadlineExceeded) {
+			err := waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, 30*time.Millisecond, time.Millisecond, parks.park, func(m string) { events = append(events, m) })
+			if tc.failed {
+				if err == nil || !strings.Contains(err.Error(), "database pg failed to deploy") || time.Since(start) > 25*time.Millisecond {
+					t.Fatalf("wanted an immediate failure naming the database, got %v", err)
+				}
+			} else if tc.timeout {
+				if err == nil || !strings.Contains(err.Error(), "database pg is not ready") {
 					t.Fatalf("wanted bounded wait, got %v", err)
 				}
 			} else if err != nil {
@@ -208,7 +214,7 @@ func TestLinkedDatabaseWaitsThenProceeds(t *testing.T) {
 	parks := &parkCount{}
 	result := make(chan error, 1)
 	go func() {
-		result <- waitLinkedDatabases(ctx, os, app, previewEnv, time.Second, time.Millisecond, parks.park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
+		result <- waitLinkedDatabases(ctx, os, app, previewEnv, time.Second, time.Second, time.Millisecond, parks.park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
 	}()
 	select {
 	case err := <-result:
@@ -242,7 +248,7 @@ func TestLinkedDatabaseWaitSkipsWorkersAndDatabases(t *testing.T) {
 	}
 	for _, src := range []core.Source{{Type: core.SourceWorker}, {Type: core.SourceDatabase, DatabaseKind: "postgres"}} {
 		svc := &core.Service{ID: "app", ProjectID: "project", Source: src}
-		if err := waitLinkedDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, time.Millisecond, (&parkCount{}).park, func(string) { t.Fatal("event") }); err != nil {
+		if err := waitLinkedDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, 10*time.Millisecond, time.Millisecond, (&parkCount{}).park, func(string) { t.Fatal("event") }); err != nil {
 			t.Fatalf("%s: %v", src.Type, err)
 		}
 	}
@@ -266,7 +272,82 @@ func TestLinkedDatabaseWaitIgnoresOtherEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	parks := &parkCount{}
-	if err := waitLinkedDatabases(ctx, os, app, previewEnv, 10*time.Millisecond, time.Millisecond, parks.park, func(string) { t.Fatal("event") }); err != nil || parks.parks != 0 {
+	if err := waitLinkedDatabases(ctx, os, app, previewEnv, 10*time.Millisecond, 10*time.Millisecond, time.Millisecond, parks.park, func(string) { t.Fatal("event") }); err != nil || parks.parks != 0 {
 		t.Fatalf("err %v parks %d", err, parks.parks)
+	}
+}
+
+// The time a database's deployment waits in the global queue does not count against the app: it
+// stays queued for longer than the running bound, then runs, and the app goes ahead.
+func TestLinkedDatabaseQueuedLongerThanActiveBound(t *testing.T) {
+	ctx := context.Background()
+	os, app, db := linkedApp(t, true)
+	dep := &core.Deployment{ID: "dep", ServiceID: db.ID, EnvironmentID: "preview", Status: core.DeployQueued, CreatedAt: time.Now()}
+	if err := os.CreateDeployment(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var events []string
+	result := make(chan error, 1)
+	// 30ms of running time allowed, 5s overall: queued for 150ms is five times the old bound.
+	go func() {
+		result <- waitLinkedDatabases(ctx, os, app, previewEnv, 30*time.Millisecond, 5*time.Second, time.Millisecond, (&parkCount{}).park, func(m string) { mu.Lock(); events = append(events, m); mu.Unlock() })
+	}()
+	select {
+	case err := <-result:
+		t.Fatalf("gave up while the database was only queued: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := os.CreateInstance(ctx, &core.Instance{ID: "instance", DeploymentID: dep.ID, ServiceID: db.ID, EnvironmentID: "preview", State: core.InstanceHealthy, Weight: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.UpdateDeploymentStatus(ctx, dep.ID, core.DeployQueued, core.DeployLive, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Once the deployment runs, the running bound applies and the message says so.
+func TestLinkedDatabaseGivesUpNamingTheState(t *testing.T) {
+	for _, tc := range []struct {
+		status core.DeployStatus
+		state  string
+	}{{core.DeployQueued, "still queued"}, {core.DeployStarting, "still in progress"}} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			ctx := context.Background()
+			os, app, db := linkedApp(t, true)
+			if err := os.CreateDeployment(ctx, &core.Deployment{ID: "dep", ServiceID: db.ID, EnvironmentID: "preview", Status: tc.status, CreatedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			var events []string
+			err := waitLinkedDatabases(ctx, os, app, previewEnv, 20*time.Millisecond, 40*time.Millisecond, time.Millisecond, (&parkCount{}).park, func(m string) { events = append(events, m) })
+			if err == nil || !strings.Contains(err.Error(), "database pg is not ready: its deployment is "+tc.state) {
+				t.Fatalf("error %v, want it to name database pg and say %q", err, tc.state)
+			}
+			if got := events[len(events)-1]; got != "Gave up waiting for database pg: its deployment is "+tc.state {
+				t.Fatalf("last event %q", got)
+			}
+		})
+	}
+}
+
+// A failed newest deployment is reported at once with the database named, even when another
+// linked database is still starting; a routable older instance wins over a failed newer one.
+func TestLinkedDatabaseFailedNamesDatabase(t *testing.T) {
+	ctx := context.Background()
+	os, app, db := linkedApp(t, true)
+	if err := os.CreateDeployment(ctx, &core.Deployment{ID: "dep", ServiceID: db.ID, EnvironmentID: "preview", Status: core.DeployFailed, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	parks := &parkCount{}
+	err := waitLinkedDatabases(ctx, os, app, previewEnv, time.Minute, time.Hour, time.Millisecond, parks.park, func(m string) { events = append(events, m) })
+	if err == nil || !strings.Contains(err.Error(), "database pg failed to deploy") || !strings.Contains(err.Error(), "dep") {
+		t.Fatalf("error %v", err)
+	}
+	if len(events) != 1 || !strings.Contains(events[0], "database pg failed to deploy") || parks.parks != 0 {
+		t.Fatalf("events %q parks %d", events, parks.parks)
 	}
 }

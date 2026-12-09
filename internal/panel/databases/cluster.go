@@ -225,6 +225,27 @@ const MaxOrdinal = 2 * MaxMembers
 
 const PostgresPoolModeEnv = "BERTH_PG_POOL_MODE"
 
+// PostgresMajorEnv tells the PgBouncer script the managed database's PostgreSQL major version:
+// the script tracks search_path only from 18 (see pgbouncerTemplate). It is not part of the
+// configuration hash; an unknown or unparsable version reads as 0, which never tracks it.
+const PostgresMajorEnv = "BERTH_PG_MAJOR"
+
+// PostgresMajor is the PostgreSQL major version svc runs, 0 when unknown.
+func PostgresMajor(svc *core.Service) int {
+	if svc.Source.DatabaseKind != "postgres" {
+		return 0
+	}
+	v, ok := VersionOf(svc)
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(v.ID)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 // ValidatePoolMode keeps the setting limited to PostgreSQL's supported pooling modes.
 func ValidatePoolMode(kind, mode string) error {
 	if mode == "" {
@@ -679,12 +700,18 @@ case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
 # not apply them, so they must be set with SET or on the role instead.
 # track_extra_parameters names IntervalStyle (PgBouncer's default before 1.26; from 1.26 every
 # parameter PostgreSQL reports is tracked and the option only adds to that, so naming it keeps
-# older images from dropping it) and search_path. PostgreSQL reports search_path itself only from
-# 18, where PgBouncer tracks it fully (options, startup parameter and SET in transaction pooling).
-# On 15 to 17 PgBouncer 1.26 applies the startup value of a listed parameter by name, so a
-# client's options=-c search_path=x does take effect, but a later SET search_path is not tracked:
-# it lasts as long as the server connection (session pooling), not across transactions. Any
-# other parameter inside options stays ignored because options is in the ignore list.
+# older images from dropping it) and, only for PostgreSQL 18 or later (BERTH_PG_MAJOR), search_path.
+# PostgreSQL reports search_path itself only from 18, where PgBouncer tracks it fully (options,
+# startup parameter and SET in transaction pooling). On 15 to 17 a listed search_path is applied
+# only to a fresh server connection and not to a reused one (3 of 30 parallel clients on 17.11),
+# which is worse than consistently ignored, so it is not listed there: options=-c search_path=x is
+# ignored, and a SET search_path lasts as long as the server connection (session pooling). Use
+# ALTER ROLE ... SET search_path there. Any other parameter inside options stays ignored because
+# options is in the ignore list.
+pg_major=${BERTH_PG_MAJOR:-0}
+case "$pg_major" in ''|*[!0-9]*) pg_major=0 ;; esac
+track='IntervalStyle'
+[ "$pg_major" -ge 18 ] && track='IntervalStyle, search_path'
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
 # @CONFIG@$mode_version
 [databases]
@@ -704,7 +731,7 @@ default_pool_size = 40
 max_prepared_statements = 512
 server_reset_query = DISCARD ALL
 ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout
-track_extra_parameters = IntervalStyle, search_path
+track_extra_parameters = $track
 server_connect_timeout = 3
 dns_max_ttl = 1
 server_login_retry = 1
@@ -726,7 +753,7 @@ pool_mode = session
 max_client_conn = 1000
 default_pool_size = 1000
 ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout
-track_extra_parameters = IntervalStyle, search_path
+track_extra_parameters = $track
 server_connect_timeout = 3
 server_login_retry = 1
 unix_socket_dir =
@@ -782,6 +809,11 @@ while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
 	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=` + proxysqlReadHG + `, max_connections=1000 },"
 	i=$((i + 1))
 done
+# log_unhealthy_connections=false: the runtime health probe connects, reads the greeting and
+# leaves without logging in, which ProxySQL logs as "Closing unhealthy client connection ...
+# user 'unknown'" every probe. hostgroup_manager_verbose=0: every LOAD MYSQL SERVERS TO RUNTIME
+# (the read-route refresh every few minutes, the watcher below) dumped about 125 lines of server
+# tables at the default 1; 0 keeps the one-line notice.
 cat > /etc/proxysql.cnf <<EOF
 # @CONFIG@
 datadir="/var/lib/proxysql"
@@ -800,6 +832,8 @@ mysql_variables={
 	monitor_local_dns_cache_ttl=1000
 	connect_timeout_server_max=60000
 	shun_on_failures=1000
+	log_unhealthy_connections=false
+	hostgroup_manager_verbose=0
 }
 mysql_servers=( ${servers%,} )
 mysql_replication_hostgroups=( { writer_hostgroup=10, reader_hostgroup=20, check_type="read_only" } )
