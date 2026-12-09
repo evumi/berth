@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // syncBuf is a log sink the health loop's goroutines and the test may use together.
@@ -108,13 +110,13 @@ func TestRecordThresholds(t *testing.T) {
 	b := &backend{addr: "a"}
 	p := newPool([]*backend{b}, "/ready")
 	now := time.Unix(100, 0)
-	step := func(ok bool) (bool, bool, int) { return p.record(b, ok, 3, now, 10*time.Second, time.Second) }
+	step := func(ok bool) (bool, bool, int) { return p.record(b, ok, "status", 3, now, 10*time.Second, time.Second) }
 	for i := 1; i <= 2; i++ {
 		if was, is, fails := step(false); !was || !is || fails != i {
 			t.Fatalf("failure %d took the backend out: was=%v is=%v fails=%d", i, was, is, fails)
 		}
-		if !b.nextCheck.Equal(now.Add(time.Second)) {
-			t.Fatal("a failed check is not retried after HealthRetry")
+		if want := now.Add(time.Second << (i - 1)); !b.nextCheck.Equal(want) {
+			t.Fatalf("failure %d is retried at %v, want the backoff %v", i, b.nextCheck.Sub(now), want.Sub(now))
 		}
 	}
 	// One success in between starts the count again: only consecutive failures count.
@@ -240,7 +242,7 @@ func TestHealthJitterKeepsBackend(t *testing.T) {
 // back on the first good check, found by the fast retry.
 func TestHealthSustainedFailureAndRecovery(t *testing.T) {
 	a, url := newHealthApp(t)
-	e, logs := healthEdge(t, Config{HealthInterval: 10 * time.Second, HealthRetry: 20 * time.Millisecond, HealthFailures: 3},
+	e, logs := healthEdge(t, Config{HealthInterval: 400 * time.Millisecond, HealthRetry: 20 * time.Millisecond, HealthFailures: 3},
 		&agentpb.EdgeHost{Host: host, Backends: []*agentpb.EdgeBackend{{Url: url}}, HealthPath: "/ready"})
 	p := e.tab.Load().hosts[host].pool
 	// Wait for the first check's result to be recorded, not just for the request: resetting
@@ -267,15 +269,16 @@ func TestHealthSustainedFailureAndRecovery(t *testing.T) {
 	}
 	// Staying out is quiet: the outage is logged once, however long it lasts.
 	seen := a.checks.Load()
-	waitFor(t, 2*time.Second, "more failed checks", func() bool { return a.checks.Load() >= seen+5 })
+	waitFor(t, 4*time.Second, "more failed checks", func() bool { return a.checks.Load() >= seen+5 })
 	if out := logs.String(); strings.Count(out, "out of the pool") != 1 || strings.Count(out, "edge: health check failed") != 2 {
 		t.Fatalf("want two failures and one outage logged:\n%s", out)
 	}
 	a.status.Store(200)
 	recovered := time.Now()
 	waitFor(t, 2*time.Second, "the backend to return", func() bool { return unhealthyCount(p) == 0 })
-	if took := time.Since(recovered); took > 500*time.Millisecond {
-		t.Fatalf("recovery took %v: an out backend must be retried fast, not once an interval", took)
+	// An out backend is retried with a backoff capped at the interval (here 400 ms).
+	if took := time.Since(recovered); took > 1500*time.Millisecond {
+		t.Fatalf("recovery took %v: an out backend must be retried at least once an interval", took)
 	}
 	rec = httptest.NewRecorder()
 	e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
@@ -394,5 +397,264 @@ func TestRefusedConnectionStillFailsOver(t *testing.T) {
 		if rec.Code != 200 {
 			t.Fatalf("request %d: %d", i, rec.Code)
 		}
+	}
+}
+
+func TestRetryBackoff(t *testing.T) {
+	retry, interval := time.Second, 10*time.Second
+	for streak, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 3: 4 * time.Second, 4: 8 * time.Second, 5: 10 * time.Second, 30: 10 * time.Second} {
+		if got := retryBackoff(retry, interval, streak); got != want {
+			t.Errorf("streak %d: %v, want %v", streak, got, want)
+		}
+	}
+	if got := retryBackoff(time.Second, 500*time.Millisecond, 3); got != time.Second {
+		t.Errorf("a retry longer than the interval is not shortened below itself: %v", got)
+	}
+}
+
+// The edge's own checks decide only what they can see. A backend out because its checks timed
+// out (a busy app) still takes requests when no other backend is left, since the app answering
+// slowly beats the platform page; one that answered "not ready", or refuses connections, stays
+// out, and a host the panel gave no backend answers DEPLOYMENT_NOT_READY.
+func TestAllBackendsEjectedFailsOpenOnlyForTimeouts(t *testing.T) {
+	_, url := newHealthApp(t)
+	for _, tc := range []struct {
+		name, reason string
+		want         int
+		wantErr      string
+	}{
+		{"timeout fails open", "timeout", 200, ""},
+		{"not ready stays out", "status", 503, "DEPLOYMENT_NOT_READY"},
+		{"refused stays out", "connect", 503, "DEPLOYMENT_NOT_READY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New(Config{Log: slog.New(slog.NewTextHandler(&syncBuf{}, nil))})
+			if err := e.Apply(&agentpb.ApplyEdge{Version: "1", Hosts: []*agentpb.EdgeHost{{Host: host,
+				Backends: []*agentpb.EdgeBackend{{Url: url}}, HealthPath: "/ready"}}}); err != nil {
+				t.Fatal(err)
+			}
+			p := e.tab.Load().hosts[host].pool
+			p.record(p.backends[0], false, tc.reason, 1, time.Now(), time.Second, time.Second)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
+			if rec.Code != tc.want || rec.Header().Get("X-Berth-Error") != tc.wantErr {
+				t.Fatalf("%d %q, want %d %q", rec.Code, rec.Header().Get("X-Berth-Error"), tc.want, tc.wantErr)
+			}
+		})
+	}
+	// Nothing routable from the panel: the page, as before.
+	e := New(Config{Log: slog.New(slog.NewTextHandler(&syncBuf{}, nil))})
+	if err := e.Apply(&agentpb.ApplyEdge{Version: "1", Hosts: []*agentpb.EdgeHost{{Host: host, HealthPath: "/ready"}}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
+	if rec.Code != 503 || rec.Header().Get("X-Berth-Error") != "DEPLOYMENT_NOT_READY" {
+		t.Fatalf("no backend: %d %q", rec.Code, rec.Header().Get("X-Berth-Error"))
+	}
+}
+
+// A backend the panel has just declared healthy serves at once, also when the pool it joins
+// has every other backend ejected: it starts in the pool and is checked first.
+func TestNewBackendStartsHealthy(t *testing.T) {
+	_, url := newHealthApp(t)
+	e := New(Config{Log: slog.New(slog.NewTextHandler(&syncBuf{}, nil))})
+	apply := func(v string, urls ...string) *pool {
+		t.Helper()
+		var bs []*agentpb.EdgeBackend
+		for _, u := range urls {
+			bs = append(bs, &agentpb.EdgeBackend{Url: u})
+		}
+		if err := e.Apply(&agentpb.ApplyEdge{Version: v, Hosts: []*agentpb.EdgeHost{{Host: host, Backends: bs, HealthPath: "/ready"}}}); err != nil {
+			t.Fatal(err)
+		}
+		return e.tab.Load().hosts[host].pool
+	}
+	old := apply("1", "http://10.255.255.1:80")
+	old.record(old.backends[0], false, "status", 1, time.Now(), time.Second, time.Second)
+	p := apply("2", "http://10.255.255.1:80", url)
+	if p == old {
+		t.Fatal("a new backend kept the old pool")
+	}
+	if b := p.pick(time.Now(), nil); b == nil || b.addr == "10.255.255.1:80" {
+		t.Fatalf("picked %+v: the new backend must serve, the ejected one must stay out", b)
+	}
+}
+
+func TestCheckSendsTheProbeUserAgent(t *testing.T) {
+	var ua atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { ua.Store(r.UserAgent()) }))
+	defer srv.Close()
+	res := check(context.Background(), http.DefaultClient, strings.TrimPrefix(srv.URL, "http://"), "/ready", time.Second)
+	if !res.ok || ua.Load() != core.HealthUserAgent || core.HealthUserAgent != "berth-health/1" {
+		t.Fatalf("ok=%v user agent %v", res.ok, ua.Load())
+	}
+}
+
+// The reason a backend left the pool is what decides fail-open, not the last check: a streak
+// that included a "not ready" answer stays out even when a later check only times out.
+func TestFailOpenDecidedByWholeStreak(t *testing.T) {
+	_, url := newHealthApp(t)
+	for _, tc := range []struct {
+		name    string
+		reasons []string
+		want    int
+	}{
+		{"status then timeout stays out", []string{"status", "status", "status", "timeout"}, 503},
+		{"status status timeout stays out", []string{"status", "status", "timeout"}, 503},
+		{"timeouts only fail open", []string{"timeout", "timeout", "timeout", "timeout"}, 200},
+		{"timeouts then status stays out", []string{"timeout", "timeout", "timeout", "status"}, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New(Config{Log: slog.New(slog.NewTextHandler(&syncBuf{}, nil))})
+			if err := e.Apply(&agentpb.ApplyEdge{Version: "1", Hosts: []*agentpb.EdgeHost{{Host: host,
+				Backends: []*agentpb.EdgeBackend{{Url: url}}, HealthPath: "/ready"}}}); err != nil {
+				t.Fatal(err)
+			}
+			p := e.tab.Load().hosts[host].pool
+			b := p.backends[0]
+			now := time.Now()
+			for _, r := range tc.reasons {
+				p.record(b, false, r, 3, now, time.Second, time.Second)
+			}
+			if !b.unhealthy {
+				t.Fatal("backend still in the pool")
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
+			if rec.Code != tc.want {
+				t.Fatalf("%d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+// A connect that never completes (node down, mesh unreachable) is "connect", not "timeout".
+func TestCheckDialTimeoutIsConnect(t *testing.T) {
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, n, a string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: n, Err: os.ErrDeadlineExceeded}
+	}}}
+	res := check(context.Background(), c, "10.255.255.1:80", "/ready", 50*time.Millisecond)
+	if res.ok || res.reason != "connect" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// The check sends the service's public hostname as Host; an app that answers it with an error
+// is asked again with the backend address, like the agent's probe.
+func TestCheckHostHeader(t *testing.T) {
+	var hosts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts = append(hosts, r.Host)
+		if r.Header.Get("User-Agent") != core.HealthUserAgent {
+			t.Errorf("user agent %q", r.Header.Get("User-Agent"))
+		}
+		if r.Host != "app.example.org" && r.URL.Query().Get("strict") == "1" {
+			w.WriteHeader(400)
+		}
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	c := &http.Client{}
+	if res := checkHost(context.Background(), c, addr, "/ready?strict=1", "app.example.org", time.Second); !res.ok || len(hosts) != 1 || hosts[0] != "app.example.org" {
+		t.Fatalf("host-validating app: %+v hosts %v", res, hosts)
+	}
+	hosts = nil
+	if res := checkHost(context.Background(), c, addr, "/ready", "", time.Second); !res.ok || hosts[0] != addr {
+		t.Fatalf("no hostname keeps the backend address: %+v %v", res, hosts)
+	}
+	// An app that rejects the public name with 400/404/421 but serves the backend address stays healthy.
+	for _, code := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusMisdirectedRequest} {
+		rej := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == "app.example.org" {
+				w.WriteHeader(code)
+			}
+		}))
+		res := checkHost(context.Background(), c, strings.TrimPrefix(rej.URL, "http://"), "/ready", "app.example.org", time.Second)
+		rej.Close()
+		if !res.ok {
+			t.Fatalf("status %d fallback to backend address failed: %+v", code, res)
+		}
+	}
+
+	// A 503 on the virtual host must NEVER fall back to the backend IP (even if the IP answers 200).
+	var calls atomic.Int32
+	unhealthyVhost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Host == "app.example.org" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer unhealthyVhost.Close()
+	if res := checkHost(context.Background(), c, strings.TrimPrefix(unhealthyVhost.URL, "http://"), "/ready", "app.example.org", time.Second); res.ok || res.reason != "status" || res.status != 503 {
+		t.Fatalf("503 fell back or masked status: %+v", res)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("503 made %d requests, want 1 (no fallback)", calls.Load())
+	}
+
+	// If a 400 triggers fallback and the fallback times out, preserve the original status failure
+	// so fail-open never mistakes a status failure for a slow backend.
+	slowFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "app.example.org" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowFallback.Close()
+	if res := checkHost(context.Background(), c, strings.TrimPrefix(slowFallback.URL, "http://"), "/ready", "app.example.org", 80*time.Millisecond); res.ok || res.reason != "status" || res.status != 400 {
+		t.Fatalf("fallback timeout overwrote first status result: %+v", res)
+	}
+}
+
+func TestPickGeoPreservesAffinityInFailOpen(t *testing.T) {
+	far := &backend{addr: "10.0.0.1:80", node: "n-far", region: "eu", weight: 1}
+	near := &backend{addr: "10.0.0.2:80", node: "n-near", region: "us", weight: 1}
+	p := newPool([]*backend{far, near}, "/ready")
+	now := time.Now()
+	p.record(far, false, "timeout", 1, now, time.Second, time.Second)
+	p.record(near, false, "timeout", 1, now, time.Second, time.Second)
+	geo := &geoChoice{regions: []string{"us"}, localNode: "n-near"}
+	for range 5 {
+		if got := p.pickGeo(now, nil, geo); got != near {
+			t.Fatalf("fail-open pickGeo = %+v, want near backend %+v", got, near)
+		}
+	}
+}
+
+func TestApplyResetsHealthOnHostChangeAndValidatesHealthHost(t *testing.T) {
+	logs := &syncBuf{}
+	e := New(Config{Log: slog.New(slog.NewTextHandler(logs, nil))})
+	apply := func(v, healthHost string) *pool {
+		t.Helper()
+		if err := e.Apply(&agentpb.ApplyEdge{Version: v, Hosts: []*agentpb.EdgeHost{{
+			Host: host, Backends: []*agentpb.EdgeBackend{{Url: "http://10.0.0.1:80"}},
+			HealthPath: "/ready", HealthHost: healthHost,
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		return e.tab.Load().hosts[host].pool
+	}
+	p1 := apply("1", "old.example.org")
+	p1.record(p1.backends[0], false, "status", 1, time.Now(), time.Second, time.Second)
+	if unhealthyCount(p1) != 1 {
+		t.Fatal("expected backend unhealthy")
+	}
+	p2 := apply("2", "new.example.org")
+	if unhealthyCount(p2) != 0 || p2.host != "new.example.org" {
+		t.Fatalf("changing HealthHost kept stale state or wrong host: unhealthy=%d host=%q", unhealthyCount(p2), p2.host)
+	}
+	p3 := apply("3", "bad host\r\nX-Injected: 1")
+	if p3.host != "" {
+		t.Fatalf("invalid health host accepted: %q", p3.host)
+	}
+	if !strings.Contains(logs.String(), "invalid health host skipped") {
+		t.Fatalf("expected warning for invalid health host, got %q", logs.String())
 	}
 }

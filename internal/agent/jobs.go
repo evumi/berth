@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
-	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"google.golang.org/protobuf/proto"
@@ -131,22 +130,18 @@ func (d *dispatcher) jobLine(ctx context.Context, id string, stderr bool, line [
 // runJob runs a RunJob: its output goes out as LOG_KIND_JOB chunks of the request id (capped,
 // redacted), then eof, then the result.
 func (d *dispatcher) runJob(ctx context.Context, id string, req *agentpb.RunJob) *agentpb.CommandResult {
-	c := req.GetContainer()
-	vals := append([]string(nil), c.GetRedact()...)
-	vals = append(vals, authSecrets(c.GetRegistryAuth())...)
-	for k, v := range c.GetEnv() {
-		if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
-			vals = append(vals, v)
-		}
-	}
-	red := redact.New(vals)
 	jr, okJR := d.rt.(JobRunner)
 	if !okJR {
 		return &agentpb.CommandResult{Error: "one-off jobs are not available on this node"}
 	}
+	c := req.GetContainer()
 	if c != nil {
 		req = proto.Clone(req).(*agentpb.RunJob)
 		req.Container = d.withDatabaseHosts(ctx, d.withS3Host(d.withKVURL(ctx, d.withConfigURL(ctx, c))))
+		c = req.GetContainer()
+	}
+	red := runContainerRedactor(c)
+	if c != nil {
 		if err := d.trustRegistry(c.GetRegistryAuth()); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}

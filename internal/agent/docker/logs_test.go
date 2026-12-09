@@ -86,3 +86,18 @@ func TestLogPipeExactPartial(t *testing.T) {
 		t.Fatalf("got %d bytes, tail %q", len(got), got[max(0, len(got)-40):])
 	}
 }
+
+// Non-env strict secrets (redact list, container files) must never be downgraded to whole-token
+// matching by SplitLogValues even if a short non-secret env variable holds the same value.
+func TestContainerRedactorKeepsStrictSecretsStrict(t *testing.T) {
+	env := []string{"APP_TAG=abcd12", "OTHER_TAG=wxyz89"}
+	red := containerRedactor([]string{"abcd12"}, []string{"abcd12", "wxyz89"}, env)
+	// "abcd12" came from strict (non-env), so it must redact even inside a longer word.
+	if got := red.String("prefixabcd12suffix"); got != "prefix***suffix" {
+		t.Fatalf("strict secret downgraded: got %q", got)
+	}
+	// "wxyz89" came only from a short non-secret env var, so it stays whole-token only.
+	if got := red.String("prefixwxyz89suffix and wxyz89"); got != "prefixwxyz89suffix and ***" {
+		t.Fatalf("token-only env secret mishandled: got %q", got)
+	}
+}

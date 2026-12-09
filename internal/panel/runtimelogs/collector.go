@@ -104,7 +104,15 @@ func (c *Config) defaults() {
 
 type stream struct {
 	cancel context.CancelFunc
+	// leftAt is when the instance stopped being live while its stream still ran; zero while it
+	// is live. A container that exited ends its own follow stream once its last lines are
+	// read, so the stream is cancelled only after drainGrace.
+	leftAt time.Time
 }
+
+// drainGrace is how long the stream of an instance that is no longer live may keep reading
+// the lines the container wrote before it exited (its panic).
+const drainGrace = 15 * time.Second
 
 // drops counts lines lost for one reason; last is the newest lost line (identity and time
 // of the notice).
@@ -260,7 +268,12 @@ func (c *Collector) scan(ctx context.Context) {
 		go c.follow(sctx, inst, c.startAt(inst, now))
 	}
 	for id, s := range c.streams {
-		if !live[id] {
+		switch {
+		case live[id]:
+			s.leftAt = time.Time{}
+		case s.leftAt.IsZero():
+			s.leftAt = now
+		case now.Sub(s.leftAt) >= drainGrace:
 			s.cancel()
 		}
 	}
@@ -317,13 +330,14 @@ func (c *Collector) follow(ctx context.Context, inst core.Instance, since time.T
 		}
 		return
 	}
-	cursor := since
 	for l := range lines {
 		// Nodes apply since with whole-second precision; drop what was already collected.
-		if !l.At.After(cursor) {
+		// Only that replay is filtered: within one stream lines may share a timestamp (one
+		// write of several lines, stdout and stderr interleaved), and a panic's lines must
+		// not be dropped for it.
+		if !l.At.After(since) {
 			continue
 		}
-		cursor = l.At
 		got++
 		c.offer(core.RuntimeLogLine{OrgID: inst.OrgID, ServiceID: inst.ServiceID, EnvironmentID: inst.EnvironmentID,
 			DeploymentID: inst.DeploymentID, InstanceID: inst.ID, NodeID: inst.NodeID, At: l.At, Stderr: l.Stderr, Line: l.Line})

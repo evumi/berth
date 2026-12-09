@@ -158,7 +158,7 @@ func TestCreateInstanceRequiredWriter(t *testing.T) {
 			r := &Runtime{cli: cli, pulls: NewPullLedger("", nil)}
 			req := &agentpb.RunContainer{InstanceId: "ins_1", Name: "berth-svc-ins_1", Image: image, RequiredWriter: tt.writer,
 				Labels: map[string]string{LabelOrg: "org_a"}}
-			_, _, err = r.createInstance(t.Context(), req, "", nil)
+			_, _, err = r.createInstance(t.Context(), req, "", nil, nil)
 			if created != tt.wantCreate || (err == nil) != tt.wantCreate {
 				t.Fatalf("created=%v err=%v", created, err)
 			}

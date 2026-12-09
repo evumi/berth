@@ -58,6 +58,7 @@ export const qk = {
   nodeMigrations: (org: string, s: string, env: string) => ['org', org, 'service', s, 'node-migrations', env] as const,
   placementCheck: (org: string, s: string, env: string, regions: readonly string[]) => ['org', org, 'service', s, 'placement-check', env, ...regions] as const,
   instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,
+  instanceDiagnostics: (org: string, instance: string) => ['org', org, 'instance', instance, 'diagnostics'] as const,
   databaseMembers: (org: string, s: string, env: string) => ['org', org, 'service', s, 'members', env] as const,
   databasePromotion: (org: string, s: string, env: string) => ['org', org, 'service', s, 'promotion', env] as const,
   deployments: (org: string, s: string, env: string) => ['org', org, 'service', s, 'deployments', env] as const,
@@ -81,6 +82,7 @@ export const qk = {
   edgeRedirects: (org: string, s: string) =>
     ['org', org, 'service', s, 'edge-redirects'] as const,
   variables: (org: string, env: string) => ['org', org, 'env', env, 'variables'] as const,
+  serviceFiles: (org: string, env: string, s: string) => ['org', org, 'env', env, 'service', s, 'files'] as const,
   shareLinks: (org: string, env: string) => ['org', org, 'env', env, 'share-links'] as const,
   config: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env] as const,
   configVersions: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env, 'versions'] as const,
@@ -198,6 +200,9 @@ export const q = {
     queryOptions({ queryKey: qk.service(org, s), queryFn: () => api.service(org, s), staleTime: 60_000 }),
   instances: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.instances(org, s, env), queryFn: () => api.instances(org, s, env), refetchInterval: 15_000 }),
+  // Not polled: each fetch makes the node's engine take a stats sample; the page refreshes by hand.
+  instanceDiagnostics: (org: string, instance: string) =>
+    queryOptions({ queryKey: qk.instanceDiagnostics(org, instance), queryFn: () => api.instanceDiagnostics(org, instance), staleTime: 0, gcTime: 0, retry: false }),
   databaseMembers: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.databaseMembers(org, s, env), queryFn: () => api.databaseMembers(org, s, env), refetchInterval: 10_000 }),
   databasePromotion: (org: string, s: string, env: string) =>
@@ -243,6 +248,8 @@ export const q = {
     }),
   variables: (org: string, env: string) =>
     queryOptions({ queryKey: qk.variables(org, env), queryFn: () => api.variables(org, env) }),
+  serviceFiles: (org: string, env: string, s: string) =>
+    queryOptions({ queryKey: qk.serviceFiles(org, env, s), queryFn: () => api.serviceFiles(org, env, s) }),
   shareLinks: (org: string, env: string) =>
     queryOptions({ queryKey: qk.shareLinks(org, env), queryFn: () => api.shareLinks(org, env) }),
   config: (org: string, p: string, env: string) =>

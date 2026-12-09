@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // passiveDown is how long a backend that refused a connection is skipped.
@@ -21,7 +23,10 @@ type backend struct {
 	cur       int       // smooth weighted round robin state (pool.mu)
 	downUntil time.Time // passive: a dial failed (pool.mu)
 	unhealthy bool      // out of the pool: HealthFailures active checks failed in a row (pool.mu)
-	fails     int       // consecutive failed active checks (pool.mu)
+	fails     int       // consecutive failed active checks, at most HealthFailures (pool.mu)
+	streak    int       // consecutive failed active checks, drives the retry backoff (pool.mu)
+	reason    string    // why the last active check failed: "connect", "timeout", "status" (pool.mu)
+	slow      bool      // every failed check of the current streak timed out: the app answers slowly (pool.mu)
 	nextCheck time.Time // zero: due now (pool.mu)
 	checking  bool      // an active check is in flight (pool.mu)
 }
@@ -30,6 +35,7 @@ type backend struct {
 // ones. When none is healthy the edge returns the platform availability page.
 type pool struct {
 	health   string
+	host     string // Host of the active check; "" sends the backend address
 	mu       sync.Mutex
 	timeout  time.Duration // active check timeout (pool.mu)
 	backends []*backend
@@ -52,8 +58,8 @@ func newPool(bs []*backend, healthPath string) *pool { return &pool{backends: bs
 
 // same reports whether the pool already has exactly these backends, so Apply keeps its
 // health state across tables.
-func (p *pool) same(bs []*backend, healthPath string) bool {
-	if p.health != healthPath || len(p.backends) != len(bs) {
+func (p *pool) same(bs []*backend, healthPath, host string) bool {
+	if p.health != healthPath || p.host != host || len(p.backends) != len(bs) {
 		return false
 	}
 	for i := range bs {
@@ -91,6 +97,19 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 		return best
 	}
 	healthy := func(b *backend) bool { return !b.unhealthy && !now.Before(b.downUntil) }
+	// failOpen: a backend taken out only because its checks timed out. A slow answer is a busy
+	// app (a module install, a heavy page), and the app answering slowly itself is better than
+	// the platform's not-ready page. A backend that answered "not ready" (status), refused the
+	// connection or failed a real dial stays out: the app said so, or nothing is there.
+	failOpen := func(b *backend) bool { return b.unhealthy && b.slow && !now.Before(b.downUntil) }
+	if b := p.pickPrimaryLocked(choose, healthy, geo); b != nil {
+		return b
+	}
+	return p.pickPrimaryLocked(choose, failOpen, geo)
+}
+
+// pickPrimaryLocked is the pick among backends that pass ok, in geo order.
+func (p *pool) pickPrimaryLocked(choose func(func(*backend) bool) *backend, healthy func(*backend) bool, geo *geoChoice) *backend {
 	if geo != nil {
 		for _, region := range geo.regions {
 			if b := choose(func(b *backend) bool { return b.region == region && healthy(b) }); b != nil {
@@ -137,7 +156,7 @@ func (p *pool) setTimeout(d time.Duration) {
 // pool, and a backend that was failing must not take traffic again just because another one
 // joined. New backends start in the pool (the deployment checked them) and are checked first.
 func (p *pool) inherit(old *pool) {
-	if p.health != old.health {
+	if p.health != old.health || p.host != old.host {
 		return
 	}
 	old.mu.Lock()
@@ -146,6 +165,7 @@ func (p *pool) inherit(old *pool) {
 		for _, o := range old.backends {
 			if o.addr == b.addr {
 				b.unhealthy, b.fails, b.downUntil = o.unhealthy, o.fails, o.downUntil
+				b.streak, b.reason, b.slow = o.streak, o.reason, o.slow
 				break
 			}
 		}
@@ -173,25 +193,46 @@ func (p *pool) release(b *backend) {
 	p.mu.Unlock()
 }
 
-// record applies one active check. One failed check (a slow answer, a restart, a planned
-// writer handoff) does not take a backend out: it is checked again after retry, and leaves
-// after failures consecutive failures. It returns on the first success. When every backend
-// is out the edge still answers 503: an instance that reports not ready may not be allowed
-// to serve (it lost its writer role), so the edge never sends traffic to one anyway.
-func (p *pool) record(b *backend, ok bool, failures int, now time.Time, interval, retry time.Duration) (was, is bool, fails int) {
+// record applies one active check under a single lock. One failed check (a slow answer, a
+// restart, a planned writer handoff) does not take a backend out: it is checked again after
+// retry, and leaves after failures consecutive failures. It returns on the first success. When
+// every backend is out the edge still answers 503: an instance that reports not ready may not
+// be allowed to serve (it lost its writer role), so the edge never sends traffic to one anyway.
+func (p *pool) record(b *backend, ok bool, reason string, failures int, now time.Time, interval, retry time.Duration) (was, is bool, fails int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	was = !b.unhealthy
 	b.checking = false
 	if ok {
-		b.unhealthy, b.fails, b.nextCheck = false, 0, now.Add(interval)
+		b.unhealthy, b.fails, b.streak, b.reason, b.slow, b.nextCheck = false, 0, 0, "", false, now.Add(interval)
 	} else {
+		b.reason = reason
+		// Fail open needs the whole streak to be timeouts: one "not ready" answer (or a refused or
+		// unreachable dial) that took the backend out must not be forgotten by a later slow check.
+		if reason != "timeout" {
+			b.slow = false
+		} else if b.streak == 0 {
+			b.slow = true
+		}
 		if b.fails < failures {
 			b.fails++
 		}
-		b.unhealthy, b.nextCheck = b.fails >= failures, now.Add(retry)
+		b.streak = min(b.streak+1, 30)
+		b.unhealthy, b.nextCheck = b.fails >= failures, now.Add(retryBackoff(retry, interval, b.streak))
 	}
 	return was, !b.unhealthy, b.fails
+}
+
+// retryBackoff is the wait before the next check of a backend that has failed streak checks in
+// a row: retry, then twice that, and so on, never longer than the normal interval. A backend
+// that stays down is not probed every second (it fills the app's access log and, behind a
+// busy app, adds load), and one that is only slow is still confirmed within a few seconds.
+func retryBackoff(retry, interval time.Duration, streak int) time.Duration {
+	d := retry
+	for i := 1; i < streak && d < interval; i++ {
+		d *= 2
+	}
+	return min(d, max(interval, retry))
 }
 
 type poolKey struct{}
@@ -305,12 +346,12 @@ func (s *Server) healthLoop(ctx context.Context) {
 				}
 				go func(host string, p *pool, b *backend) {
 					defer func() { <-sem }()
-					res := check(ctx, client, b.addr, p.health, timeout)
+					res := checkHost(ctx, client, b.addr, p.health, p.host, timeout)
 					if ctx.Err() != nil {
 						p.release(b)
 						return
 					}
-					was, is, fails := p.record(b, res.ok, s.cfg.HealthFailures, time.Now(), s.cfg.HealthInterval, s.cfg.HealthRetry)
+					was, is, fails := p.record(b, res.ok, res.reason, s.cfg.HealthFailures, time.Now(), s.cfg.HealthInterval, s.cfg.HealthRetry)
 					s.logCheck(host, b, res, timeout, was, is, fails)
 				}(hp.host, hp.p, b)
 			}
@@ -344,7 +385,23 @@ type checkResult struct {
 	took   time.Duration
 }
 
-func check(ctx context.Context, c *http.Client, addr, path string, timeout time.Duration) (res checkResult) {
+func check(ctx context.Context, c *http.Client, addr, path string, timeout time.Duration) checkResult {
+	return checkHost(ctx, c, addr, path, "", timeout)
+}
+
+// isHostMismatchStatus reports HTTP statuses that can mean the backend rejected an unexpected
+// virtual-host Host header (never 5xx readiness/server failures).
+func isHostMismatchStatus(code int) bool {
+	return code == http.StatusBadRequest || code == http.StatusNotFound || code == http.StatusMisdirectedRequest
+}
+
+// checkHost is check with a Host: tried first, for apps that refuse any other name. Only when
+// the app answers with a host-mismatch status (400/404/421) is the backend address tried as
+// Host, like the agent's probe, so an app that was healthy without the name stays healthy
+// without masking a 5xx readiness failure. If the fallback also fails (including a timeout),
+// the first attempt's result is returned so fail-open never mistakes a status failure for a
+// timeout. One timeout covers both attempts.
+func checkHost(ctx context.Context, c *http.Client, addr, path, host string, timeout time.Duration) (res checkResult) {
 	start := time.Now()
 	defer func() { res.took = time.Since(start) }()
 	if path == "" || path[0] != '/' {
@@ -352,13 +409,35 @@ func check(ctx context.Context, c *http.Client, addr, path string, timeout time.
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if host != "" {
+		r := checkOnce(ctx, c, addr, path, host)
+		if r.ok || r.reason != "status" || !isHostMismatchStatus(r.status) {
+			return r
+		}
+		if fb := checkOnce(ctx, c, addr, path, ""); fb.ok {
+			return fb
+		}
+		return r
+	}
+	return checkOnce(ctx, c, addr, path, "")
+}
+
+func checkOnce(ctx context.Context, c *http.Client, addr, path, host string) checkResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 	if err != nil {
 		return checkResult{reason: "connect"}
 	}
+	req.Header.Set("User-Agent", core.HealthUserAgent)
+	if host != "" {
+		req.Host = host
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		var ne net.Error
+		// A connect that gets no answer is a node that is down, not a busy app.
+		if isDialError(err) {
+			return checkResult{reason: "connect"}
+		}
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
 			return checkResult{reason: "timeout"}
 		}

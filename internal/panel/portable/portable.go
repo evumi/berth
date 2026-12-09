@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,6 +108,8 @@ type Service struct {
 	DrainSeconds       int              `json:"drain_seconds"`
 	StopGraceSeconds   int              `json:"stop_grace_seconds"`
 	Command            []string         `json:"command,omitempty"`
+	Entrypoint         []string         `json:"entrypoint,omitempty"`
+	User               string           `json:"user,omitempty"`
 	Volumes            []core.Volume    `json:"volumes,omitempty"`
 	VolumeOverlap      bool             `json:"volume_overlap,omitempty"`
 	DuckDB             *core.DuckDB     `json:"duckdb,omitempty"`
@@ -142,6 +146,20 @@ type Environment struct {
 	Name      string     `json:"name"`
 	Variables []Variable `json:"variables"`
 	Domains   []Domain   `json:"domains"`
+	// ConfigFiles lists the services' config files without their content, like variables
+	// without values: an import reports them as missing and the user adds them again.
+	ConfigFiles []ConfigFile `json:"config_files,omitempty"`
+}
+
+// ConfigFile is the metadata of a service's config file. Its content (and any digest of it)
+// is never exported.
+type ConfigFile struct {
+	Service string `json:"service"`
+	Path    string `json:"path"`
+	Mode    int    `json:"mode"`
+	UID     int    `json:"uid"`
+	GID     int    `json:"gid"`
+	Size    int    `json:"size"`
 }
 
 // Variable is a variable's name and metadata. Value is always null: a file never carries a
@@ -170,8 +188,7 @@ func Ref(project, env, service, key string) string {
 }
 
 var (
-	slugRE   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
-	varKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	slugRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 )
 
 // ValidSlug reports whether s is a project or service slug.
@@ -179,7 +196,7 @@ func ValidSlug(s string) bool { return slugRE.MatchString(s) }
 
 // ValidVarKey is the variable API's key rule.
 func ValidVarKey(k string) bool {
-	return varKeyRE.MatchString(k) && !strings.HasPrefix(strings.ToUpper(k), "BERTH_")
+	return core.ValidVarKey(k) && !strings.HasPrefix(strings.ToUpper(k), "BERTH_")
 }
 
 // Error is a problem with the document itself, safe to show.
@@ -346,7 +363,7 @@ func (d *Document) Validate() error {
 				vars++
 				switch {
 				case !ValidVarKey(v.Key):
-					add("%s.key must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_", vf)
+					add("%s.key: %s and must not start with BERTH_", vf, core.VarKeyErrMessage)
 				case v.Value != nil:
 					add("%s.value must be null: plaintext values are never accepted, export with an encryption passphrase instead", vf)
 				case v.Service != "" && !services[v.Service]:
@@ -357,6 +374,24 @@ func (d *Document) Validate() error {
 				seen[[2]string{v.Service, v.Key}] = true
 				if v.Encrypted {
 					encrypted++
+				}
+			}
+			perService := map[string][]core.ServiceFile{}
+			for ci, cf := range e.ConfigFiles {
+				cff := fmt.Sprintf("%s.config_files[%d]", ef, ci)
+				if err := core.ValidateServiceFile(cf.Path, cf.Mode, cf.UID, cf.GID, cf.Size); err != nil {
+					add("%s: %s", cff, err.Error())
+					continue
+				}
+				if !services[cf.Service] {
+					add("%s.service %s is not a service of the project", cff, cf.Service)
+					continue
+				}
+				perService[cf.Service] = append(perService[cf.Service], core.ServiceFile{Path: cf.Path, Size: cf.Size})
+			}
+			for _, slug := range slices.Sorted(maps.Keys(perService)) {
+				if err := core.ValidateServiceFileSet(perService[slug]); err != nil {
+					add("%s.config_files of %s: %s", ef, slug, err.Error())
 				}
 			}
 			hosts := map[string]bool{}

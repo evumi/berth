@@ -7,7 +7,7 @@ import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { workerKeys } from '@/lib/worker'
-import type { ImportResult, PlannedService, Template, TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
+import type { ImportResult, PlannedService, Template, TemplateDatabase, TemplateDatabaseChoice, TemplateVariable } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { errorText, pickLangWithFallback, useLang, useT } from '@/i18n'
 import { PlannedList, WarningList } from '@/components/import-plan'
@@ -21,6 +21,18 @@ import { Mono } from '@/components/common'
 import { useWorkerText } from '@/components/worker/text'
 import { can, useOrgRole } from '@/components/shell'
 import { templateRegistryChoices } from '@/components/template-registry'
+import { CATEGORY_ICONS, knownCategory } from '@/lib/template-categories'
+
+/** Hint text for one template variable, appending its derived source when generate is bcrypt. */
+export function templateVariableHint(
+  desc: string,
+  v: Pick<TemplateVariable, 'generate' | 'from'>,
+  derivedFrom: (from: string) => string,
+): string {
+  const derived = v.generate === 'bcrypt' && v.from ? derivedFrom(v.from) : ''
+  if (desc && derived) return `${desc} · ${derived}`
+  return desc || derived
+}
 
 /** The mode a database's choice starts in before the caller picks one: "existing" is forced
  * (there is no picker to change it, so defaulting to "new" would hide the service picker and
@@ -112,12 +124,13 @@ const ICONS: Record<string, LucideIcon> = {
   jaeger: Waypoints,
 }
 
-/** Remote catalogs can name icons this build does not know; those get a generic one. */
-export function templateIcon(tpl: Pick<Template, 'id' | 'icon'>): LucideIcon {
-  return (Object.hasOwn(ICONS, tpl.icon) && ICONS[tpl.icon]) || (Object.hasOwn(ICONS, tpl.id) && ICONS[tpl.id]) || Package
+/** Remote catalogs can name icons this build does not know; those get their category's icon, else a generic one. */
+export function templateIcon(tpl: Pick<Template, 'id' | 'icon' | 'category'>): LucideIcon {
+  const category = knownCategory(tpl.category)
+  return (Object.hasOwn(ICONS, tpl.icon) && ICONS[tpl.icon]) || (Object.hasOwn(ICONS, tpl.id) && ICONS[tpl.id]) || (category ? CATEGORY_ICONS[category] : Package)
 }
 
-export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name'>; className?: string }) {
+export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name' | 'category'>; className?: string }) {
   const Icon = templateIcon(tpl)
   return (
     <span
@@ -291,7 +304,7 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
                       </span>
                     }
                     htmlFor={`tv-${v.key}`}
-                    hint={pickLangWithFallback(lang, v.description) || v.description.en}
+                    hint={templateVariableHint(pickLangWithFallback(lang, v.description) || v.description.en, v, t.templates.derivedFrom)}
                     error={fieldErr(v.key)}
                   >
                     <Input

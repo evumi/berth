@@ -1291,9 +1291,7 @@ func (r *Runtime) downloadCheckpointArchive(ctx context.Context, ckptDir string,
 // clearRemovedFence removes sandboxID from the removed fence map so a stopped persistent
 // sandbox can be cleanly started again on the same node.
 func (r *Runtime) clearRemovedFence(sandboxID string) {
-	r.removedMu.Lock()
-	delete(r.removed, "sbx:"+sandboxID)
-	r.removedMu.Unlock()
+	r.removed.delete("sbx:" + sandboxID)
 }
 
 // removeSandboxVolume unmounts any loopback quota filesystem, removes the named Docker/Podman

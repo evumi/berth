@@ -15,14 +15,19 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
+	"math/big"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"testing/fstest"
 
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 
 	"github.com/evumi/berth/internal/core"
@@ -44,12 +49,28 @@ type Text struct {
 
 // Variable is a template input. Generated variables need no input.
 type Variable struct {
-	Key         string  `yaml:"key" json:"key"`
-	Description Text    `yaml:"description" json:"description"`
-	Generate    string  `yaml:"generate,omitempty" json:"generate,omitempty"` // password | secret | uuid | base64
-	Default     *string `yaml:"default,omitempty" json:"default,omitempty"`
-	Required    bool    `yaml:"required,omitempty" json:"required"`
+	Key         string `yaml:"key" json:"key"`
+	Description Text   `yaml:"description" json:"description"`
+	Generate    string `yaml:"generate,omitempty" json:"generate,omitempty"` // password | password_symbols | secret | uuid | base64 | bcrypt
+	// From names the variable a derived generator (bcrypt) hashes. Only valid with a derived
+	// generator; it must name another variable of the template that is not derived itself.
+	From     string  `yaml:"from,omitempty" json:"from,omitempty"`
+	Default  *string `yaml:"default,omitempty" json:"default,omitempty"`
+	Required bool    `yaml:"required,omitempty" json:"required"`
 }
+
+// Categories is the closed list of template categories, defined once: the loader validates
+// against it and the web picker mirrors it (web/src/lib/template-categories.ts).
+var Categories = []string{
+	"ai", "analytics", "automation", "cms", "communication", "database", "development", "files",
+	"finance", "identity", "media", "monitoring", "productivity", "search", "security", "other",
+}
+
+// derivedGenerators compute their value from another variable (Variable.From).
+var derivedGenerators = map[string]bool{"bcrypt": true}
+
+// bcryptCost is the cost of a derived bcrypt hash.
+const bcryptCost = 10
 
 // Database is one of the template's managed databases. A "new" bind gets its credentials baked
 // into the compose file at install time, exactly as before this field existed: ${DB_HOST},
@@ -74,6 +95,14 @@ type Database struct {
 	// at install time). Default "new". Only postgres, redis and libsql support "existing"/"either"
 	// (databases.Bindable); any other kind is refused at catalog load/validation time.
 	Bind string `yaml:"bind,omitempty" json:"bind,omitempty"`
+	// Image runs this image in place of the kind's pinned one, exactly as the API's
+	// database_custom_image: Kind and the (default) version still decide the data directory,
+	// member script, probe, proxy and backups, so the image must be built on that version's
+	// official one (for example pgvector/pgvector or postgis/postgis for postgres). It must be
+	// a valid image reference pinned by digest (name@sha256:...), and not a Berth-built name.
+	// There is no pull credential: a template's image is public. Ignored when the install
+	// binds an existing database (Bind existing, or either with an existing choice).
+	Image string `yaml:"image,omitempty" json:"image,omitempty"`
 }
 
 // bindModes are the valid Database.Bind values.
@@ -120,11 +149,20 @@ type Integration struct {
 
 // Rollout supplies Berth settings that Compose cannot express. VolumeOverlap is an
 // application contract: use it only when old and new processes can share the volumes.
+// Strategy is optional: empty leaves the choice to core.Service.Defaults (bluegreen, or
+// recreate for a service with volumes and no volume_overlap). StartTimeoutSeconds is optional
+// too (0 keeps the default); the bounds match the compose importer's start_period mapping.
 type Rollout struct {
-	Strategy      core.Strategy `yaml:"strategy" json:"strategy"`
-	VolumeOverlap bool          `yaml:"volume_overlap,omitempty" json:"volume_overlap,omitempty"`
-	HealthPath    string        `yaml:"health_path,omitempty" json:"health_path,omitempty"`
+	Strategy            core.Strategy `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+	VolumeOverlap       bool          `yaml:"volume_overlap,omitempty" json:"volume_overlap,omitempty"`
+	HealthPath          string        `yaml:"health_path,omitempty" json:"health_path,omitempty"`
+	StartTimeoutSeconds int           `yaml:"start_timeout_seconds,omitempty" json:"start_timeout_seconds,omitempty"`
 }
+
+const (
+	minRolloutStartTimeout = 120
+	maxRolloutStartTimeout = 3600
+)
 
 // Template is one catalog entry.
 type Template struct {
@@ -137,7 +175,9 @@ type Template struct {
 	Name           string `yaml:"name" json:"name"`
 	Description    Text   `yaml:"description" json:"description"`
 	Icon           string `yaml:"icon" json:"icon"`
-	Website        string `yaml:"website" json:"website,omitempty"`
+	// Category is optional and one of Categories; the picker groups and falls back to an icon by it.
+	Category string `yaml:"category,omitempty" json:"category,omitempty"`
+	Website  string `yaml:"website" json:"website,omitempty"`
 	// Database is the legacy single-database field (compose templates only, or a Git template's
 	// D2 database); Databases is the current, possibly-multiple form. A template declares one or
 	// the other, never both (load rejects it). After a template is loaded, a compose template's
@@ -215,7 +255,12 @@ func Get(id string) (*Template, bool) {
 	return nil, false
 }
 
-func load(fsys fs.FS) ([]Template, error) {
+func load(fsys fs.FS) ([]Template, error) { return loadWith(fsys, true) }
+
+// loadWith is load with a choice of strictness: strict rejects fields this version does not
+// know (the built-in catalog and custom installs); lenient ignores them (the remote catalog,
+// see parseCatalog; it also drops an unknown category instead of failing). Every other rule is identical.
+func loadWith(fsys fs.FS, strict bool) ([]Template, error) {
 	names, err := fs.Glob(fsys, "catalog/*.yaml")
 	if err != nil {
 		return nil, err
@@ -229,7 +274,7 @@ func load(fsys fs.FS) ([]Template, error) {
 		}
 		var t Template
 		dec := yaml.NewDecoder(strings.NewReader(string(b)))
-		dec.KnownFields(true)
+		dec.KnownFields(strict)
 		if err := dec.Decode(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", n, err)
 		}
@@ -265,12 +310,34 @@ func load(fsys fs.FS) ([]Template, error) {
 				return nil, fmt.Errorf("template %s: project variable %s must be a declared input, not a database link", t.ID, key)
 			}
 		}
+		if t.Category != "" && !slices.Contains(Categories, t.Category) {
+			if !strict {
+				// A category a newer catalog added is a display hint: drop it (the console treats
+				// an unknown category as absent) instead of rejecting every template.
+				slog.Warn("template catalog: unknown category dropped", "template", t.ID, "category", t.Category)
+				t.Category = ""
+			} else {
+				return nil, fmt.Errorf("template %s: unknown category %q (use one of %s)", t.ID, t.Category, strings.Join(Categories, ", "))
+			}
+		}
+		if len(t.Variables) > maxTemplateVariables {
+			return nil, fmt.Errorf("template %s: at most %d variables are allowed", t.ID, maxTemplateVariables)
+		}
+		bcryptVars := 0
 		for _, v := range t.Variables {
 			switch v.Generate {
-			case "", "password", "secret", "uuid", "base64":
+			case "", "password", "password_symbols", "secret", "uuid", "base64":
+			case "bcrypt":
+				bcryptVars++
 			default:
 				return nil, fmt.Errorf("template %s: variable %s: unknown generator %q", t.ID, v.Key, v.Generate)
 			}
+		}
+		if bcryptVars > maxTemplateBcryptVariables {
+			return nil, fmt.Errorf("template %s: at most %d bcrypt variables are allowed", t.ID, maxTemplateBcryptVariables)
+		}
+		if err := validateDerived(&t); err != nil {
+			return nil, fmt.Errorf("template %s: %w", t.ID, err)
 		}
 		if err := normalizeDatabases(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", t.ID, err)
@@ -284,6 +351,9 @@ func load(fsys fs.FS) ([]Template, error) {
 		for name, raw := range doc.Services {
 			t.Services = append(t.Services, name)
 			if service, ok := raw.(map[string]any); ok {
+				if err := checkVolumeTargets(service); err != nil {
+					return nil, fmt.Errorf("template %s: service %s: %w", t.ID, name, err)
+				}
 				if image, ok := service["image"].(string); ok && image != "" {
 					if t.Images == nil {
 						t.Images = map[string]string{}
@@ -297,14 +367,17 @@ func load(fsys fs.FS) ([]Template, error) {
 			if _, ok := doc.Services[name]; !ok {
 				return nil, fmt.Errorf("template %s: rollout service %s is missing", t.ID, name)
 			}
-			if r.Strategy != core.StrategyBlueGreen && r.Strategy != core.StrategyRolling && r.Strategy != core.StrategyRecreate {
-				return nil, fmt.Errorf("template %s: invalid rollout strategy for %s", t.ID, name)
+			if r.Strategy != "" && r.Strategy != core.StrategyBlueGreen && r.Strategy != core.StrategyRolling && r.Strategy != core.StrategyRecreate {
+				return nil, fmt.Errorf("template %s: invalid rollout strategy %q for %s (use bluegreen, rolling or recreate, or omit it)", t.ID, r.Strategy, name)
+			}
+			if r.StartTimeoutSeconds != 0 && (r.StartTimeoutSeconds < minRolloutStartTimeout || r.StartTimeoutSeconds > maxRolloutStartTimeout) {
+				return nil, fmt.Errorf("template %s: rollout start_timeout_seconds for %s must be between %d and %d", t.ID, name, minRolloutStartTimeout, maxRolloutStartTimeout)
 			}
 			if r.HealthPath != "" && !strings.HasPrefix(r.HealthPath, "/") {
 				return nil, fmt.Errorf("template %s: rollout health path must start with /", t.ID)
 			}
 			if t.DuckDB != nil && t.DuckDB.Service == name && (t.DuckDB.Writer == "" && (r.VolumeOverlap || r.Strategy != core.StrategyRecreate)) {
-				return nil, fmt.Errorf("template %s: DuckDB owner must use recreate without volume overlap", t.ID)
+				return nil, fmt.Errorf("template %s: DuckDB owner must set strategy recreate without volume overlap", t.ID)
 			}
 		}
 		if err := validateDuckDB(&t); err != nil {
@@ -375,6 +448,17 @@ func normalizeDatabases(t *Template) error {
 			(d.Kind == "mongodb" && d.Replicas == 2) || (d.Kind == "redis" && d.Replicas > 1 && d.Replicas%2 == 0) {
 			return fmt.Errorf("database %s: invalid replicas: %w", d.Name, core.ErrInvalid)
 		}
+		if d.Image != "" {
+			if !core.ValidImageRef(d.Image) {
+				return fmt.Errorf("database %s: image must be a valid image reference, e.g. postgis/postgis:17-3.5@sha256:...: %w", d.Name, core.ErrInvalid)
+			}
+			if !strings.Contains(d.Image, "@sha256:") {
+				return fmt.Errorf("database %s: image must be pinned by digest (name@sha256:...): %w", d.Name, core.ErrInvalid)
+			}
+			if strings.HasPrefix(strings.ToLower(d.Image), "berth/") {
+				return fmt.Errorf("database %s: names under berth/ are reserved for images Berth builds: %w", d.Name, core.ErrInvalid)
+			}
+		}
 		if d.Bind == "" {
 			d.Bind = "new"
 		}
@@ -402,6 +486,47 @@ func normalizeDatabases(t *Template) error {
 		}
 	}
 	return nil
+}
+
+// validateDerived checks the `from` of derived variables: required for a derived generator,
+// refused otherwise, and it must name another variable that is not itself derived (one level
+// only, so there is no ordering or cycle to resolve).
+func validateDerived(t *Template) error {
+	byKey := map[string]Variable{}
+	for _, v := range t.Variables {
+		byKey[v.Key] = v
+	}
+	for _, v := range t.Variables {
+		if !derivedGenerators[v.Generate] {
+			if v.From != "" {
+				return fmt.Errorf("variable %s: from is only valid with generate: bcrypt: %w", v.Key, core.ErrInvalid)
+			}
+			continue
+		}
+		src, ok := byKey[v.From]
+		switch {
+		case v.From == "":
+			return fmt.Errorf("variable %s: generate: %s needs from: <another variable>: %w", v.Key, v.Generate, core.ErrInvalid)
+		case v.From == v.Key || !ok:
+			return fmt.Errorf("variable %s: from %q must name another variable of the template: %w", v.Key, v.From, core.ErrInvalid)
+		case derivedGenerators[src.Generate]:
+			return fmt.Errorf("variable %s: from %q is itself derived: %w", v.Key, v.From, core.ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// ParseCustom loads one template document that is not in a catalog, with exactly the
+// built-in catalog's strict validation (unknown fields are errors). Its Source is
+// SourceCustom. Errors are the loader's own messages.
+func ParseCustom(doc []byte) (*Template, error) {
+	all, err := load(fstest.MapFS{"catalog/custom.yaml": &fstest.MapFile{Data: doc}})
+	if err != nil {
+		return nil, err
+	}
+	t := all[0]
+	t.Source = SourceCustom
+	return &t, nil
 }
 
 func validateDuckDB(t *Template) error {
@@ -498,22 +623,10 @@ func (e *InputError) Unwrap() error { return core.ErrInvalid }
 func (t *Template) Resolve(given map[string]string) (map[string]string, error) {
 	known := map[string]bool{}
 	out := map[string]string{}
-	for _, v := range t.Variables {
-		known[v.Key] = true
-		val, ok := given[v.Key]
-		switch {
-		case ok && val != "":
-		case v.Generate != "":
-			val = generate(v.Generate)
-		case v.Default != nil:
-			val = *v.Default
-		case v.Required:
-			return nil, &InputError{"variables." + v.Key, v.Key + " is required"}
+	for pass := 0; pass < 2; pass++ { // derived variables after the ones they read
+		if err := t.resolvePass(given, known, out, pass == 1); err != nil {
+			return nil, err
 		}
-		if len(val) > 4096 {
-			return nil, &InputError{"variables." + v.Key, v.Key + " is longer than 4096 characters"}
-		}
-		out[v.Key] = val
 	}
 	for k := range given {
 		if !known[k] {
@@ -523,10 +636,88 @@ func (t *Template) Resolve(given map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+func (t *Template) resolvePass(given map[string]string, known map[string]bool, out map[string]string, derived bool) error {
+	for _, v := range t.Variables {
+		if derivedGenerators[v.Generate] != derived {
+			continue
+		}
+		known[v.Key] = true
+		val, ok := given[v.Key]
+		switch {
+		case ok && val != "":
+		case derived:
+			h, err := derive(v.Generate, out[v.From])
+			if err != nil {
+				return &InputError{"variables." + v.From, err.Error()}
+			}
+			val = h
+			if val == "" && v.Default != nil {
+				val = *v.Default
+			}
+			if val == "" && v.Required {
+				return &InputError{"variables." + v.Key, v.Key + " is required"}
+			}
+		case v.Generate != "":
+			val = generate(v.Generate)
+		case v.Default != nil:
+			val = *v.Default
+		case v.Required:
+			return &InputError{"variables." + v.Key, v.Key + " is required"}
+		}
+		if len(val) > 4096 {
+			return &InputError{"variables." + v.Key, v.Key + " is longer than 4096 characters"}
+		}
+		out[v.Key] = val
+	}
+	return nil
+}
+
+// derive computes a derived variable's value from its source's. An empty source gives an
+// empty value (the source was optional and left blank).
+func derive(kind, from string) (string, error) {
+	if from == "" {
+		return "", nil
+	}
+	switch kind {
+	case "bcrypt":
+		h, err := bcrypt.GenerateFromPassword([]byte(from), bcryptCost)
+		if err != nil { // bcrypt refuses more than 72 bytes
+			return "", errors.New("the value cannot be hashed with bcrypt (at most 72 bytes)")
+		}
+		return string(h), nil
+	}
+	return "", fmt.Errorf("unknown derived generator %q", kind)
+}
+
+// generatedValues returns a fresh value for every generated variable (derived ones hash the
+// fresh value of their source, or its default when the source is not generated), for
+// environments other than the one the caller filled in.
+func (t *Template) generatedValues() map[string]string {
+	out := map[string]string{}
+	src := map[string]string{}
+	for _, v := range t.Variables {
+		if v.Generate != "" && !derivedGenerators[v.Generate] {
+			val := generate(v.Generate)
+			out[v.Key] = val
+			src[v.Key] = val
+		} else if v.Generate == "" && v.Default != nil {
+			src[v.Key] = *v.Default
+		}
+	}
+	for _, v := range t.Variables {
+		if derivedGenerators[v.Generate] {
+			out[v.Key], _ = derive(v.Generate, src[v.From])
+		}
+	}
+	return out
+}
+
 func generate(kind string) string {
 	switch kind {
 	case "password":
 		return databases.Password(24)
+	case "password_symbols":
+		return passwordWithSymbols(24)
 	case "uuid":
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
@@ -542,6 +733,62 @@ func generate(kind string) string {
 		b := make([]byte, 32)
 		_, _ = rand.Read(b)
 		return hex.EncodeToString(b)
+	}
+}
+
+const (
+	// PasswordSymbols are the symbols of generate: password_symbols. None of them is special in
+	// a shell-free env value, YAML, Compose interpolation ($) or URL userinfo (@ : / ? # %).
+	PasswordSymbols            = "-_.~!*+="
+	alnumChars                 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	allPasswordChars           = alnumChars + PasswordSymbols
+	maxTemplateVariables       = 256
+	maxTemplateBcryptVariables = 16
+)
+
+var (
+	alnumBound       = big.NewInt(int64(len(alnumChars)))
+	allPasswordBound = big.NewInt(int64(len(allPasswordChars)))
+)
+
+// passwordWithSymbols draws n characters (clamped to at least 4 so every class can appear) that
+// always include an upper-case letter, a lower-case letter, a digit and a symbol (apps with a
+// password policy refuse plain alphanumerics). The first character is alphanumeric so the value
+// never looks like a flag. A draw missing a class is repeated, which keeps the rest uniform.
+func passwordWithSymbols(n int) string {
+	if n < 4 {
+		n = 4
+	}
+	pick := func(set string, bound *big.Int) byte {
+		v, err := rand.Int(rand.Reader, bound)
+		if err != nil {
+			panic("templates: crypto/rand failed: " + err.Error())
+		}
+		return set[v.Int64()]
+	}
+	b := make([]byte, n)
+	for {
+		var upper, lower, digit, symbol bool
+		for i := range b {
+			if i == 0 {
+				b[i] = pick(alnumChars, alnumBound)
+			} else {
+				b[i] = pick(allPasswordChars, allPasswordBound)
+			}
+			switch c := b[i]; {
+			case c >= 'A' && c <= 'Z':
+				upper = true
+			case c >= 'a' && c <= 'z':
+				lower = true
+			case c >= '0' && c <= '9':
+				digit = true
+			default:
+				symbol = true
+			}
+		}
+		if upper && lower && digit && symbol {
+			return string(b)
+		}
 	}
 }
 
@@ -598,6 +845,9 @@ type Result struct {
 	Commit      string             `json:"commit,omitempty"`
 	Deployment  *core.Deployment   `json:"deployment,omitempty"`
 	Planned     []*compose.Planned `json:"planned,omitempty"`
+	// PublicPorts are the public TCP/UDP ports the template's x-berth-public-ports created,
+	// with their host ports.
+	PublicPorts []compose.AllocatedPublicPort `json:"public_ports,omitempty"`
 	// Database is the first newly created database, kept for callers that only know about a
 	// single database; Databases lists every one a "new" bind created, in template order.
 	Database  *core.Service  `json:"database,omitempty"`
@@ -678,23 +928,23 @@ func (in *Installer) resolveDatabases(ctx context.Context, os store.OrgStore, t 
 // never baked in: see databases.LinkExisting and ARCHITECTURE "template databases"), so any
 // ${<EnvPrefix>_...} reference in the file resolves to an empty string with a warning until
 // Install sets the real, live values afterward through the ordinary ServiceLink mechanism.
-func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, projectID string, given map[string]string, choices map[string]DatabaseChoice) (*compose.Plan, []plannedDB, error) {
+func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, projectID string, given map[string]string, choices map[string]DatabaseChoice) (*compose.Plan, []plannedDB, map[string]string, error) {
 	vars, err := t.Resolve(given)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	env := map[string]string{}
 	maps.Copy(env, vars)
 	resolved, err := in.resolveDatabases(ctx, os, t, projectID, choices)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var org *core.Org
 	var prodHost func(serviceID string) (string, error)
 	if len(resolved) > 0 {
 		environments, err := os.Environments(ctx, projectID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		prodEnvID := ""
 		for _, environment := range environments {
@@ -704,7 +954,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 			}
 		}
 		if prodEnvID == "" {
-			return nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
+			return nil, nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
 		}
 		prodHost = func(serviceID string) (string, error) {
 			// The database is only planned here, so no persisted DNS identity or live alias
@@ -720,28 +970,33 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		if org == nil {
 			o, err := os.Get(ctx)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			org = o
 		}
 		k, _ := databases.Lookup(pd.spec.Kind)
 		db := &core.Service{ID: ids.NewService(org.Slug), Name: pd.spec.Name, Slug: compose.Slugify(pd.spec.Name), ProjectID: projectID,
 			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabasePoolMode: pd.spec.PoolMode}}
+		if pd.spec.Image != "" {
+			// As the API's database_custom_image: Normalize keeps the image, ValidateDatabase
+			// (the API's own checks) refuses a reserved one.
+			db.Source.DatabaseCustomImage, db.Source.Image = true, pd.spec.Image
+		}
 		db.Resources.MemoryMB = k.MemoryMB
 		db.Replicas = pd.spec.Replicas
 		db.Defaults()
 		if err := databases.Normalize(db); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if in.ValidateDatabase != nil {
 			if err := in.ValidateDatabase(db); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		c := databases.Generate(k.Name)
 		host, err := prodHost(db.ID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		p := pd.spec.EnvPrefix
 		env[p+"_HOST"], env[p+"_PORT"], env[p+"_USER"], env[p+"_PASSWORD"], env[p+"_NAME"] = host, strconv.Itoa(k.Port), c.User, c.Password, c.Database
@@ -750,8 +1005,9 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	}
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, redactError(err, env)
 	}
+	t.keepDerivedSources(plan, vars)
 	for _, p := range plan.Services {
 		if t.Integration != nil && p.ComposeName == t.Integration.Service {
 			p.Service.Integration = t.Integration.Kind
@@ -760,24 +1016,29 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	for _, p := range plan.Services {
 		if r, ok := t.Rollouts[p.ComposeName]; ok {
 			p.Service.VolumeOverlap = r.VolumeOverlap
+			// Parse already ran Defaults (recreate for a volume service); clear it so the
+			// overlap flag is honoured when the template names no strategy.
 			p.Service.Strategy = r.Strategy
 			if r.HealthPath != "" {
 				p.Service.Health.Path = r.HealthPath
 			}
+			if r.StartTimeoutSeconds > 0 {
+				p.Service.Health.StartTimeoutSecs = r.StartTimeoutSeconds
+			}
 			p.Service.Defaults()
-			if p.Service.Strategy != r.Strategy {
-				return nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
+			if r.Strategy != "" && p.Service.Strategy != r.Strategy {
+				return nil, nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
 			}
 		}
 	}
 	if err := t.applyDuckDB(plan, vars); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := in.applyRegistryCredentials(ctx, os, plan); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := in.Importer.Check(ctx, os, projectID, plan); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, redactError(err, env)
 	}
 	var existingServices []core.Service
 	for i := range resolved {
@@ -787,21 +1048,60 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		}
 		for _, p := range plan.Services {
 			if p.Service.Slug == db.Slug {
-				return nil, nil, fmt.Errorf("template %s: database name clashes with a service: %w", t.ID, core.ErrInvalid)
+				return nil, nil, nil, fmt.Errorf("template %s: database name clashes with a service: %w", t.ID, core.ErrInvalid)
 			}
 		}
 		if existingServices == nil {
 			if existingServices, err = os.Services(ctx, projectID); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		for _, s := range existingServices {
 			if s.Slug == db.Slug {
-				return nil, nil, &compose.Error{Problems: []compose.Problem{{Service: db.Name, Message: "a service named " + db.Slug + " already exists in the project"}}}
+				return nil, nil, nil, &compose.Error{Problems: []compose.Problem{{Service: db.Name, Message: "a service named " + db.Slug + " already exists in the project"}}}
 			}
 		}
 	}
-	return plan, resolved, nil
+	return plan, resolved, env, nil
+}
+
+// keepDerivedSources stores the source of a derived variable (the plaintext behind a bcrypt
+// hash) on every service that receives the derived value, as a regular hidden variable, whether
+// or not the compose references it: otherwise the generated plaintext is stored nowhere and
+// nobody can sign in. A service that already has the key keeps its own value.
+func (t *Template) keepDerivedSources(plan *compose.Plan, vars map[string]string) {
+	for _, v := range t.Variables {
+		derived, plain := vars[v.Key], vars[v.From]
+		if !derivedGenerators[v.Generate] || derived == "" || plain == "" {
+			continue
+		}
+		for _, p := range plan.Services {
+			if receives(p, derived) {
+				p.SetVariable(v.From, plain)
+			}
+		}
+	}
+}
+
+// receives reports whether the planned service gets value in a variable, its command, its
+// entrypoint, or an inline config file.
+func receives(p *compose.Planned, value string) bool {
+	for _, x := range p.Values() {
+		if strings.Contains(x, value) {
+			return true
+		}
+	}
+	for _, a := range [][]string{p.Service.Command, p.Service.Entrypoint} {
+		if strings.Contains(strings.Join(a, " "), value) {
+			return true
+		}
+	}
+	for _, f := range p.Files {
+		if c, ok := p.FileContent(f.Path); ok && strings.Contains(c, value) {
+			return true
+		}
+	}
+	return false
 }
 
 // linkToPlanIndices returns, for each name in names, the plan.Services indices whose compose
@@ -850,7 +1150,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		return in.installApp(ctx, orgID, projectID, by, t, given, dryRun)
 	}
 	os := in.Store.Org(orgID)
-	plan, planned, err := in.plan(ctx, os, t, projectID, given, dbChoices)
+	plan, planned, env, err := in.plan(ctx, os, t, projectID, given, dbChoices)
 	if err != nil {
 		return nil, err
 	}
@@ -868,7 +1168,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 			return nil, err
 		}
 	}
-	res := &Result{Warnings: plan.Warnings, Services: []core.Service{}}
+	res := &Result{Warnings: redactWarnings(plan.Warnings, env), Services: []core.Service{}}
 	addPlanned := func(pd plannedDB) {
 		if pd.service != nil {
 			res.Databases = append(res.Databases, *pd.service)
@@ -880,7 +1180,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		}
 	}
 	if dryRun {
-		res.Planned = plan.Services
+		res.Planned = redactPlanned(plan.Services, env)
 		for _, pd := range planned {
 			addPlanned(pd)
 		}
@@ -977,6 +1277,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 			return err
 		}
 		res.Services = created
+		res.PublicPorts = plan.AllocatedPublicPorts()
 		// Commit every resolved bind now that its service actually exists (created is in plan
 		// order, matching the planIndex each pending entry was resolved against above). Only
 		// store writes happen here - a postgres bind's agent round trip already ran before this
@@ -1028,4 +1329,46 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		in.Databases.PushPreviews(ctx, orgID, projectID)
 	}
 	return res, nil
+}
+
+// checkVolumeTargets applies the API's mount path rule to a service's volumes at load time, so
+// a bad catalog or custom template fails immediately instead of at install. Bind mounts are
+// refused here too (matching the compose importer).
+func checkVolumeTargets(service map[string]any) error {
+	vols, _ := service["volumes"].([]any)
+	for _, v := range vols {
+		target := ""
+		switch x := v.(type) {
+		case string:
+			parts := strings.Split(x, ":")
+			switch {
+			case len(parts) == 1:
+				target = parts[0]
+			case strings.HasPrefix(parts[0], "/") || strings.HasPrefix(parts[0], ".") || strings.HasPrefix(parts[0], "~"):
+				return fmt.Errorf("bind mount %q is not allowed; use a named volume", x)
+			default:
+				target = parts[1]
+			}
+		case map[string]any:
+			typ, _ := x["type"].(string)
+			switch typ {
+			case "", "volume":
+				target, _ = x["target"].(string)
+			case "tmpfs":
+				continue
+			default:
+				return fmt.Errorf("volume type %q is not allowed; use a named volume", typ)
+			}
+		default:
+			return fmt.Errorf("invalid volume entry %v", v)
+		}
+		if strings.Contains(target, "${") {
+			// Interpolated mount paths are validated after substitution in compose.Parse.
+			continue
+		}
+		if err := core.ValidMountPath(target); err != nil {
+			return fmt.Errorf("volume at %q: %w", target, err)
+		}
+	}
+	return nil
 }

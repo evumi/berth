@@ -69,10 +69,12 @@ type Runtime struct {
 	locks keyedMutex
 	ports portPicks
 
-	runscMu   sync.Mutex
-	runscAt   time.Time
-	runscHave bool
-	runscOnce sync.Once
+	runscMu      sync.Mutex
+	runscAt      time.Time
+	runscHave    bool
+	runscOnce    sync.Once
+	rootlessOnce sync.Once
+	rootless     bool
 
 	// Podman only: the runsc API service gVisor containers are created through, and the native
 	// API for what the Docker-compatible one does not report (engine/libpod.go).
@@ -89,8 +91,8 @@ type Runtime struct {
 
 	volUsage volumeUsageCache
 
-	removedMu          sync.Mutex
-	removed            map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
+	removed            ttlSet // instance id -> removed by RemoveInstance (teardown.go)
+	panelStopped       ttlSet // instance id -> stopped by the panel (StopContainer), short-lived
 	jobState           *jobJournal
 	jobStop            context.CancelFunc
 	jobDone            chan struct{}
@@ -100,6 +102,7 @@ type Runtime struct {
 	warmMu             sync.Mutex           // protects warmClaims map only (never held across I/O)
 	warmClaims         map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
 	sbxNow             func() time.Time
+	nowFn              func() time.Time
 	sbxCheckpointDir   string
 	sbxVolumeDir       string
 	sbxCheckpointProbe func(context.Context) bool
@@ -402,6 +405,10 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	if err != nil {
 		return nil, err
 	}
+	var freshVolumes map[string]bool
+	if id == "" {
+		freshVolumes = r.newVolumes(ctx, req)
+	}
 	for attempt := 1; ; attempt++ {
 		created := false
 		release := func() {}
@@ -412,11 +419,14 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 					return nil, err
 				}
 			}
-			id, created, err = r.createInstance(ctx, req, runtime, ports)
+			id, created, err = r.createInstance(ctx, req, runtime, ports, freshVolumes)
 			if err != nil {
 				release()
 				return nil, err
 			}
+		}
+		if created {
+			r.fixNewVolumes(ctx, id, req, freshVolumes)
 		}
 		err = r.startStopped(ctx, id, req, created)
 		release()
@@ -431,7 +441,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	}
 
 	if req.GetContainerPort() <= 0 && len(req.GetExternalPorts()) == 0 {
-		return &agentpb.RunContainerResult{ContainerId: id}, nil
+		return &agentpb.RunContainerResult{ContainerId: id, ImageVolumes: r.imageVolumePaths(ctx, id, req)}, nil
 	}
 	// The binding appears once the container is running; it can lag start by a moment.
 	deadline := time.Now().Add(5 * time.Second)
@@ -444,12 +454,14 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 			if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
 				if extra, ok := extraBackendAddrs(ins.Container, req.GetExtraPorts(), r.backendIP); ok {
 					return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr, ExtraBackendAddrs: extra,
-						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts()),
+						ImageVolumes:      imageVolumePathsFromMounts(ins.Container.Mounts, req)}, nil
 				}
 			}
 		} else {
 			if ext := publishedExternal(ins.Container, req.GetExternalPorts()); len(ext) == len(req.GetExternalPorts()) {
-				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext}, nil
+				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext,
+					ImageVolumes: imageVolumePathsFromMounts(ins.Container.Mounts, req)}, nil
 			}
 		}
 		if st := ins.Container.State; st != nil && !st.Running && !st.Restarting {
@@ -469,7 +481,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 // createInstance creates the container of req (hostPorts: its fixed backend port, then one per
 // extra port; empty or 0 for Docker's pick). created is false when a container of the instance
 // already had the name.
-func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPorts []uint16) (id string, created bool, err error) {
+func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPorts []uint16, freshVolumes map[string]bool) (id string, created bool, err error) {
 	org := req.GetLabels()[LabelOrg]
 	unlockImg := r.pulls.lockImage(req.GetImage())
 	defer unlockImg() // held through create, so the tag checked is the tag created from
@@ -486,6 +498,16 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 	}
 	opts := createOptions(req, r.backendIP, runtime)
 	r.engineLogConfig(opts.HostConfig)
+	if r.engine.EngineKind() == engine.Podman && len(freshVolumes) > 0 {
+		user := req.GetUser()
+		if user == "" {
+			// The image's USER; an image that cannot be read keeps the default mounts.
+			if im, err := r.cli.ImageInspect(ctx, imgRef); err == nil && im.Config != nil {
+				user = im.Config.User
+			}
+		}
+		podmanOwnedVolumes(opts.HostConfig, req, user, freshVolumes, r.log)
+	}
 	opts.Config.Image = imgRef // a pinned platform image found under another name: its id
 	withResolver(&opts, r.containerDNS(ctx, req.GetNetwork()))
 	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {
@@ -551,7 +573,7 @@ func (r *Runtime) checkRuntime(ctx context.Context, id, want string) error {
 	if err == nil && got == want {
 		return nil
 	}
-	_, _ = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	_, _ = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	if err != nil {
 		return fmt.Errorf("inspect the new container's runtime: %w", err)
 	}
@@ -586,13 +608,36 @@ func (r *Runtime) startStopped(ctx context.Context, id string, req *agentpb.RunC
 		}
 		return err
 	}
+	if err := r.copyConfigFiles(ctx, id, req.GetConfigFiles()); err != nil {
+		if created {
+			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		}
+		return err
+	}
 	if err := r.startContainer(ctx, id); err != nil {
 		if created {
 			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		}
-		return fmt.Errorf("start container: %w", err)
+		return fmt.Errorf("start container: %w", withRunscStartHint(err))
 	}
 	return nil
+}
+
+// runscStartHint explains gVisor's opaque start failure: runsc exits 128 on container start
+// failures, often when the command or entrypoint binary does not exist in the image.
+const runscStartHint = "exit status 128; often a missing command or entrypoint binary (for example no /bin/sh in a distroless image), or another OCI start error"
+
+// withRunscStartHint appends runscStartHint to a runsc "exit status 128" start error and keeps
+// the original wrapped; any other error is returned unchanged.
+func withRunscStartHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "runsc") || !strings.Contains(msg, "exit status 128") {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, runscStartHint)
 }
 
 // copyFiles writes the instance's files into the stopped container before it starts. It is a
@@ -814,6 +859,14 @@ func (r *Runtime) StopContainer(ctx context.Context, req *agentpb.StopContainer)
 	if grace <= 0 {
 		grace = defaultStopWait
 	}
+	// Under the instance lock, with a mark RestartCleanExit refuses: the start-up check that is
+	// still running (nothing cancels it when the panel gives up on the deployment) must not start
+	// the container again between this stop and the removal that follows.
+	if inst := ins.Config.Labels[LabelInstance]; containerName.MatchString(inst) {
+		unlock := r.locks.lock("inst:" + inst)
+		defer unlock()
+		r.markPanelStopped(inst)
+	}
 	_, err = r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
@@ -866,6 +919,36 @@ func (r *Runtime) ContainerRunning(ctx context.Context, containerID string) (boo
 	return false, detail, nil
 }
 
+// RestartCleanExit implements health.ContainerRestarter. Inspect and start happen under the
+// instance lock, like RecoverContainer, so a removal or a redeploy cannot interleave.
+func (r *Runtime) RestartCleanExit(ctx context.Context, containerID string) (bool, error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found {
+		return false, err
+	}
+	inst := ins.Config.Labels[LabelInstance]
+	if !containerName.MatchString(inst) {
+		return false, nil
+	}
+	unlock := r.locks.lock("inst:" + inst)
+	defer unlock()
+	if r.wasRemoved(inst) || r.wasPanelStopped(inst) {
+		return false, nil
+	}
+	ins, found, err = r.inspectManaged(ctx, containerID)
+	if err != nil || !found {
+		return false, err
+	}
+	st := ins.State
+	if st == nil || st.Running || st.Restarting || st.Paused || st.Status != "exited" || st.ExitCode != 0 {
+		return false, nil
+	}
+	if err := r.startContainer(ctx, ins.ID); err != nil {
+		return false, fmt.Errorf("start container: %w", err)
+	}
+	return true, nil
+}
+
 // ContainerHealth implements health.ContainerHealth: Docker's health status of a managed
 // container and the output of its latest check. "" unless Berth set the check
 // (LabelHealthcheck): an image's own HEALTHCHECK is not the user's Berth configuration.
@@ -901,6 +984,27 @@ func (r *Runtime) ContainerEnv(ctx context.Context, containerID, key string) (st
 		}
 	}
 	return "", false, nil
+}
+
+// ContainerLogSecrets splits the container's secrets the same way Logs does: non-env secrets
+// (RunContainer.redact, container files) and secret-named env values stay strict, while short
+// non-secret-named env values are returned in tokenOnly (whole-token matching).
+func (r *Runtime) ContainerLogSecrets(ctx context.Context, containerID string) (strict, tokenOnly []string, err error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found || ins.Config == nil {
+		return nil, nil, err
+	}
+	r.redactMu.Lock()
+	base := append([]string(nil), r.redact[ins.Config.Labels[LabelInstance]]...)
+	r.redactMu.Unlock()
+	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
+	if err != nil {
+		return nil, nil, err
+	}
+	base = append(base, fv...)
+	envVals := envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])
+	strict, tokenOnly = splitContainerSecrets(base, envVals, ins.Config.Env)
+	return strict, tokenOnly, nil
 }
 
 // ContainerSecrets implements health.ContainerSecrets: the values the agent redacts from this

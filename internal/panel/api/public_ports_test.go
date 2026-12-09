@@ -531,3 +531,92 @@ func TestPublicPortsRBACAndProjectIsolation(t *testing.T) {
 	qaBearer.must(404, "GET", o+"/services/"+svcB.ID+"/public-ports", nil, nil)
 	qaBearer.must(404, "PUT", o+"/services/"+svcB.ID+"/public-ports", putPayload, nil)
 }
+
+// A direct public port on a container port that is also an extra (internal) port used to be
+// accepted and then failed the next deployment; both orders are 422 now and nothing is saved.
+func TestPublicPortExtraPortConflict(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	h.s.d.PublicPortCaps = fakePublicPortCaps{udp: true}
+	o := "/orgs/" + w.orgA
+	admin := w.owner
+	admin.must(200, "PATCH", o, map[string]any{"max_public_ports": 10}, nil)
+	var svc core.Service
+	admin.must(201, "POST", o+"/projects/"+w.project+"/services", map[string]any{
+		"name": "forgejo", "kind": "http", "port": 3000, "extra_ports": []int{2222},
+		"source": map[string]any{"type": "image", "image": "nginx:alpine"},
+	}, &svc)
+	ports := o + "/services/" + svc.ID + "/public-ports"
+
+	r := admin.must(422, "PUT", ports, map[string]any{"ports": []map[string]any{{"container_port": 2222, "protocol": "tcp", "mode": "direct"}}}, nil)
+	if !strings.Contains(string(r.body), "extra_ports") || !strings.Contains(string(r.body), "2222") {
+		t.Fatalf("message does not say what to change: %s", r.body)
+	}
+	var got publicPortsResponse
+	admin.must(200, "GET", ports, nil, &got)
+	if len(got.Ports) != 0 {
+		t.Fatalf("a refused PUT saved ports: %+v", got.Ports)
+	}
+	// UDP on the same number, the service port itself and an unrelated port are fine.
+	admin.must(200, "PUT", ports, map[string]any{"ports": []map[string]any{
+		{"container_port": 2222, "protocol": "udp", "mode": "direct"},
+		{"container_port": 3000, "protocol": "tcp", "mode": "direct"},
+		{"container_port": 4444, "protocol": "tcp", "mode": "direct"},
+	}}, nil)
+
+	// The other order: a public port exists, then extra_ports is set to it.
+	r = admin.must(422, "PATCH", o+"/services/"+svc.ID, map[string]any{"extra_ports": []int{2222, 4444}}, nil)
+	if !strings.Contains(string(r.body), "4444") || !strings.Contains(string(r.body), "extra_ports") {
+		t.Fatalf("patch message: %s", r.body)
+	}
+	admin.must(200, "PATCH", o+"/services/"+svc.ID, map[string]any{"extra_ports": []int{2222}}, nil)
+}
+
+// The host_port error states the rule the service API enforces, not the database one.
+func TestPublicPortHostPortMessage(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	h.s.d.PublicPortCaps = fakePublicPortCaps{udp: true}
+	o := "/orgs/" + w.orgA
+	var svc core.Service
+	w.owner.must(201, "POST", o+"/projects/"+w.project+"/services", map[string]any{
+		"name": "dns", "kind": "background", "source": map[string]any{"type": "image", "image": "alpine:3"},
+	}, &svc)
+	for _, hp := range []int{53, 5000} {
+		r := w.owner.must(422, "PUT", o+"/services/"+svc.ID+"/public-ports", map[string]any{"ports": []map[string]any{{"container_port": 53, "protocol": "udp", "host_port": hp}}}, nil)
+		body := string(r.body)
+		if !strings.Contains(body, "20000-29999") || strings.Contains(body, "between 1024 and 65535") {
+			t.Fatalf("host_port %d: %s", hp, body)
+		}
+	}
+}
+
+// x-berth-public-ports creates the same public port rows as the API, with allocated host ports
+// reported in the import result.
+func TestComposeImportPublicPorts(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	h.s.d.PublicPortCaps = fakePublicPortCaps{udp: true}
+	o := "/orgs/" + w.orgA
+	w.owner.must(200, "PATCH", o, map[string]any{"max_public_ports": 2}, nil)
+	path := o + "/projects/" + w.project + "/compose"
+	doc := "services:\n  adguard:\n    image: adguard/adguardhome:v0.107.0\n    ports: [\"3000\"]\n    x-berth-public-ports: [\"53/udp\", \"2222/tcp\"]\n"
+	var res importResult
+	w.owner.must(201, "POST", path, map[string]string{"compose_yaml": doc}, &res)
+	if len(res.PublicPorts) != 2 {
+		t.Fatalf("public ports: %+v", res.PublicPorts)
+	}
+	for _, p := range res.PublicPorts {
+		if p.HostPort < 20000 || p.HostPort > 29999 || p.Service != "adguard" || p.Mode != core.PublicPortDirect {
+			t.Fatalf("allocated: %+v", p)
+		}
+	}
+	var got publicPortsResponse
+	w.owner.must(200, "GET", o+"/services/"+res.Services[0].ID+"/public-ports", nil, &got)
+	if len(got.Ports) != 2 {
+		t.Fatalf("stored ports: %+v", got.Ports)
+	}
+	// The org quota (2) is enforced for the import as for the API.
+	doc2 := strings.Replace(strings.Replace(doc, "adguard", "second", 2), "\"2222/tcp\"", "\"2223/tcp\"", 1)
+	r := w.owner.must(422, "POST", path, map[string]string{"compose_yaml": doc2}, nil)
+	if !strings.Contains(string(r.body), "limit") {
+		t.Fatalf("quota: %s", r.body)
+	}
+}

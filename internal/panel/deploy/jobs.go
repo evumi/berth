@@ -87,7 +87,10 @@ func (r *run) jobContainer(ctx context.Context, node core.Node, env map[string]s
 		CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
 		CpuRequestMilli: int32(r.svc.Resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: argv, Redact: r.red.Values(), RegistryAuth: r.registryAuth(),
-		LogMaxBytes: r.o.logMaxBytes(ctx),
+		LogMaxBytes: r.o.logMaxBytes(ctx), User: r.svc.User,
+		// As `docker compose run`: the service's entrypoint with the job's command as its
+		// arguments, and its config files.
+		Entrypoint: r.svc.Entrypoint, ConfigFiles: r.configFiles,
 	}
 }
 
@@ -237,8 +240,11 @@ func (o *Orchestrator) JobContainer(ctx context.Context, orgID, serviceID, envID
 	if err != nil {
 		return nil, fmt.Errorf("could not load the service's variables: %w", err)
 	}
-	r.red = r.red.Add(red...)
+	r.red = r.red.AddFromEnv(red, vars)
 	r.vars = vars
+	if r.configFiles, err = r.decryptConfigFiles(ctx, svc, env); err != nil {
+		return nil, err
+	}
 	return &JobTarget{Node: *node, Container: r.jobContainer(ctx, *node, r.env_(), argv), Deployment: live, Redact: r.red.Values()}, nil
 }
 

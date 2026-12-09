@@ -100,6 +100,9 @@ type Deps struct {
 	// Terminals relays in-browser terminals to node agents. Nil: the terminal answers
 	// "unavailable".
 	Terminals core.TerminalOpener
+	// Diagnostics asks node agents for a running instance's engine-reported state. Nil: the
+	// diagnostics route answers "unavailable".
+	Diagnostics core.InstanceDiagnoser
 	// PanelOrigin (scheme://host[:port] of --panel-url) is accepted as a WebSocket Origin in
 	// addition to the request's own host.
 	PanelOrigin string
@@ -246,6 +249,7 @@ type server struct {
 	termReg       terminalRegistry
 	termCfg       atomic.Pointer[terminalConfig]
 	reveals       revealLimiter
+	diags         revealLimiter
 	scriptTests   revealLimiter
 	scriptHooks   revealLimiter
 	scriptHookIPs *auth.Limiter
@@ -413,6 +417,7 @@ func newServer(d Deps) *server {
 	s.totpAttempts = revealLimiter{limit: totpAttemptLimit, window: totpAttemptWindow}
 	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
 	s.codeSends = revealLimiter{limit: 1, window: loginCodeResend}
+	s.diags = revealLimiter{limit: diagnosticsPerMinute, window: time.Minute}
 	s.sandboxCreates = revealLimiter{limit: sandboxCreatesPerMinute, window: time.Minute}
 	s.sandboxExecs = revealLimiter{limit: sandboxExecsPerMinute, window: time.Minute}
 	s.sandboxFiles = revealLimiter{limit: sandboxFilesPerMinute, window: time.Minute}
@@ -737,6 +742,7 @@ func (s *server) routes() http.Handler {
 				r.With(arch).Delete("/projects/{project}/dependencies/{source}/{target}", s.deleteProjectDependency)
 				r.With(arch).Post("/projects/{project}/services", s.createServiceP2)
 				r.With(arch).Post("/projects/{project}/templates/{template}", s.installTemplate)
+				r.With(arch).Post("/projects/{project}/custom-template", s.installCustomTemplate)
 				r.With(arch).Post("/projects/{project}/compose", s.importCompose)
 
 				r.With(nonViewer).Post("/environments/{env}/approve", s.approvePreview)
@@ -750,6 +756,9 @@ func (s *server) routes() http.Handler {
 				r.With(nonViewer).Post("/environments/{env}/variables/copy", s.copyVariables)
 				r.With(nonViewer).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
 				r.With(nonViewer).Delete("/variables/{variable}", s.deleteVariable)
+				r.Get("/environments/{env}/services/{service}/files", s.listServiceFiles)
+				r.With(nonViewer).Put("/environments/{env}/services/{service}/files", s.putServiceFile)
+				r.With(nonViewer).Delete("/environments/{env}/services/{service}/files/{file}", s.deleteServiceFile)
 				r.With(orgWide).Get("/org-variables", s.listOrgVariables)
 				r.With(orgEng).Post("/org-variables", s.createOrgVariable)
 				r.With(orgEng).Patch("/org-variables/{variable}", s.patchOrgVariable)
@@ -838,6 +847,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/database/promotion", s.databasePromotion)
 				r.With(owner).Post("/services/{service}/database/promote", s.databasePromote)
 				r.Get("/instances/{instance}/terminal", s.terminal)
+				r.Get("/instances/{instance}/diagnostics", s.instanceDiagnostics)
 				r.With(arch).Post("/services/{service}/backups", s.runBackup)
 				r.Get("/services/{service}/backups", s.listBackups)
 				// PostgreSQL point-in-time recovery (pitr.go).

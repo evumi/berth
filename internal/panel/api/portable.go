@@ -263,7 +263,7 @@ type importReq struct {
 }
 
 type planItem struct {
-	Kind        string   `json:"kind"` // project | environment | service | variable | domain
+	Kind        string   `json:"kind"` // project | environment | service | variable | config_file | domain
 	Project     string   `json:"project"`
 	Environment string   `json:"environment,omitempty"`
 	Service     string   `json:"service,omitempty"`
@@ -831,6 +831,9 @@ type servicePlan struct {
 	ds   *portable.Service
 	cur  *core.Service // the existing service (update, skip, unchanged)
 	next *core.Service // what is written (create, rename, update)
+	// shares maps a volume the service mounts from another service to that owner's slug in
+	// the document; writeService resolves it to the owner's id in the target.
+	shares map[string]string
 }
 
 // contents imports the services, variables and domains of dp into p. Services are planned
@@ -896,8 +899,20 @@ func (im *importer) contents(ctx context.Context, dp *portable.Project, p *core.
 	}
 	// target service ID per document service slug; absent when the service was not imported.
 	ids := map[string]string{}
-	for _, sp := range plans {
-		if err := im.writeService(ctx, sp, p); err != nil {
+	ownerID := func(slug string) string {
+		if id := ids[slug]; id != "" {
+			return id
+		}
+		if s := bySlug[slug]; s != nil && !s.Deleting {
+			return s.ID
+		}
+		return ""
+	}
+	// Owners first: a service that mounts another's volume is written once that one has an id.
+	order := slices.Clone(plans)
+	slices.SortStableFunc(order, func(a, b *servicePlan) int { return cmpBool(len(a.shares) > 0, len(b.shares) > 0) })
+	for _, sp := range order {
+		if err := im.writeService(ctx, sp, p, ownerID); err != nil {
 			return err
 		}
 		switch {
@@ -933,9 +948,43 @@ func (im *importer) contents(ctx context.Context, dp *portable.Project, p *core.
 		if err := im.variables(ctx, dp, e, prod, ids); err != nil {
 			return err
 		}
+		if err := im.configFiles(ctx, dp, e, prod, ids); err != nil {
+			return err
+		}
 		if err := im.domains(ctx, dp, e, prod, ids); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// configFiles reports the config files the document lists. Their content is never exported, so
+// each one the target service does not have yet is skipped as missing, like a variable
+// without a value: the user adds it after the import (the service fails to start without it).
+func (im *importer) configFiles(ctx context.Context, dp *portable.Project, e *portable.Environment, prod *core.Environment, ids map[string]string) error {
+	have := map[[2]string]bool{}
+	for _, cf := range e.ConfigFiles {
+		it := im.add(planItem{Kind: "config_file", Project: dp.Slug, Environment: e.Name, Service: cf.Service, Name: cf.Path})
+		serviceID, ok := ids[cf.Service]
+		if !ok {
+			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "its service was not imported"
+			continue
+		}
+		if _, loaded := have[[2]string{serviceID, ""}]; !loaded {
+			files, err := im.os.ServiceFiles(ctx, prod.ID, serviceID)
+			if err != nil {
+				return err
+			}
+			have[[2]string{serviceID, ""}] = true
+			for _, f := range files {
+				have[[2]string{serviceID, f.Path}] = true
+			}
+		}
+		if have[[2]string{serviceID, cf.Path}] {
+			it.Status, it.Action = statusUnchanged, actionNone
+			continue
+		}
+		it.Status, it.Action, it.Reason = statusCreate, actionSkip, "the file lists the config file without its content; add it to the service after the import"
 	}
 	return nil
 }
@@ -968,7 +1017,7 @@ var lockedFields = []string{"volumes", "volume_overlap", "duckdb", "instance_add
 
 func serviceDetails(s *core.Service) map[string]any {
 	ps, _ := portable.FromService(s)
-	d := map[string]any{"source": ps.Source, "command": nonNil(ps.Command), "build": ps.Build, "port": ps.Port, "public": ps.Public}
+	d := map[string]any{"source": ps.Source, "command": nonNil(ps.Command), "entrypoint": nonNil(ps.Entrypoint), "user": ps.User, "build": ps.Build, "port": ps.Port, "public": ps.Public}
 	if len(s.ExtraPorts) > 0 {
 		d["extra_ports"] = slices.Clone(s.ExtraPorts)
 	}
@@ -1048,6 +1097,8 @@ func serverWarning(project, service, msg string) portable.Warning {
 func applySafe(cur *core.Service, want *core.Service) core.Service {
 	next := *cur
 	next.Command = slices.Clone(want.Command)
+	next.Entrypoint = slices.Clone(want.Entrypoint)
+	next.User = want.User
 	next.Volumes = slices.Clone(cur.Volumes)
 	next.DeploymentRegions = slices.Clone(cur.DeploymentRegions)
 	next.Name, next.Kind, next.Port, next.Public, next.Replicas, next.Strategy, next.Canary = want.Name, want.Kind, want.Port, want.Public, want.Replicas, want.Strategy, want.Canary
@@ -1093,6 +1144,15 @@ func (im *importer) planService(ctx context.Context, dp *portable.Project, ds *p
 	}
 	want := ds.ToCore()
 	want.OrgID, want.ProjectID = im.orgID, p.ID
+	for i, v := range want.Volumes {
+		if v.FromService != "" { // the owner's slug in the document, resolved when written
+			if sp.shares == nil {
+				sp.shares = map[string]string{}
+			}
+			sp.shares[v.Name] = v.FromService
+			want.Volumes[i].FromService = ""
+		}
+	}
 	regions, err := im.knownRegions(ctx, dp.Slug, ds.Slug, want.DeploymentRegions)
 	if err != nil {
 		return nil, err
@@ -1129,6 +1189,11 @@ func (im *importer) planService(ctx context.Context, dp *portable.Project, ds *p
 	}
 	have, _ := portable.FromService(cur)
 	applied, _ := portable.FromService(&next)
+	slugOf := map[string]string{}
+	for _, s := range bySlug {
+		slugOf[s.ID] = s.Slug
+	}
+	have.Volumes, applied.Volumes = portable.VolumesBySlug(have.Volumes, slugOf), portable.VolumesBySlug(applied.Volumes, slugOf)
 	it.Changes = serviceChanges(&have, &applied)
 	if !slices.Equal(cur.ExtraPorts, next.ExtraPorts) && !slices.Contains(it.Changes, "extra_ports") {
 		it.Changes = append(it.Changes, "extra_ports")
@@ -1191,7 +1256,7 @@ func (im *importer) planService(ctx context.Context, dp *portable.Project, ds *p
 	return sp, nil
 }
 
-func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.Project) error {
+func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.Project, ownerID func(slug string) string) error {
 	it := sp.it
 	if sp.next == nil {
 		return nil
@@ -1208,6 +1273,16 @@ func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.P
 		return nil
 	}
 	if it.Action == actionUpdate {
+		if err := checkVolumeShares(ctx, im.os, sp.next); err != nil {
+			return fail(err)
+		}
+		if pubPorts, err := im.os.ServicePublicPorts(ctx, sp.next.ID); err != nil {
+			return err
+		} else if len(pubPorts) > 0 {
+			if err := directPortExtraConflict("extra_ports", sp.next, pubPorts); err != nil {
+				return fail(err)
+			}
+		}
 		if err := im.os.UpdateService(ctx, sp.next); err != nil {
 			return fail(err)
 		}
@@ -1216,6 +1291,11 @@ func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.P
 		}
 		im.audit("service.update", "service:"+sp.next.ID, map[string]any{"from": "import", "changes": it.Changes})
 		return nil
+	}
+	if len(sp.shares) > 0 {
+		if err := im.resolveShares(ctx, sp, ownerID); err != nil {
+			return fail(err)
+		}
 	}
 	if err := im.os.CreateService(ctx, sp.next); err != nil {
 		return fail(err)
@@ -1395,4 +1475,34 @@ func (im *importer) afterCommit(ctx context.Context) {
 	if im.otelChanged && im.s.d.OTel != nil {
 		im.s.d.OTel.NotifyConfigChanged()
 	}
+}
+
+// resolveShares points the volumes a created service mounts from another service at that
+// owner's id in the target (the document names it by slug), then checks the share like the
+// service API does. An owner that is neither imported nor in the target project is a conflict.
+func (im *importer) resolveShares(ctx context.Context, sp *servicePlan, ownerID func(slug string) string) error {
+	vols := slices.Clone(sp.next.Volumes)
+	for i, v := range vols {
+		slug, ok := sp.shares[v.Name]
+		if !ok {
+			continue
+		}
+		id := ownerID(slug)
+		if id == "" {
+			return invalid("volumes", "it mounts volume "+v.Name+" of "+slug+", which is neither imported nor a service of the target project")
+		}
+		vols[i].FromService = id
+	}
+	sp.next.Volumes = vols
+	return checkVolumeShares(ctx, im.os, sp.next)
+}
+
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
 }

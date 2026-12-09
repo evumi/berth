@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,12 +43,36 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), teardownTimeout)
 	defer cancel()
 	os := o.store.Org(orgID)
-	svc, err := os.Service(ctx, serviceID)
+	var svc *core.Service
+	err := o.store.Tx(ctx, func(tx store.Store) error {
+		txo := tx.Org(orgID)
+		var err error
+		svc, err = txo.Service(ctx, serviceID)
+		if err != nil {
+			return err
+		}
+		// Its volumes would be removed under the services that mount them (Shared volumes). A
+		// follower's delete removes only its own volumes: the agent removes the volumes named for it.
+		if !svc.Deleting {
+			followers, err := volumeFollowersOf(ctx, txo, svc)
+			if err != nil {
+				return err
+			}
+			if len(followers) > 0 {
+				names := make([]string, len(followers))
+				for i, f := range followers {
+					names[i] = f.Name
+				}
+				return fmt.Errorf("%s shares its volumes with %s; delete them first, or remove the shared volume from them: %w", svc.Name, strings.Join(names, ", "), core.ErrConflict)
+			}
+		}
+		if err := txo.MarkServiceDeleting(ctx, svc.ID); err != nil {
+			return fmt.Errorf("mark the service deleted: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	if err := os.MarkServiceDeleting(ctx, svc.ID); err != nil {
-		return nil, fmt.Errorf("mark the service deleted: %w", err)
 	}
 	rep := &core.TeardownReport{Services: []string{svc.ID}}
 	if f := o.hooks.ServiceResourcesDeleting; f != nil {
@@ -90,7 +115,8 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 	if err != nil {
 		return rep, fmt.Errorf("list environments: %w", err)
 	}
-	nodes, stop, err := o.teardownService(ctx, os, svc, envs, rep)
+	volNodes := map[string]bool{}
+	nodes, stop, err := o.teardownService(ctx, os, svc, envs, rep, volNodes)
 	if err != nil {
 		return rep, err
 	}
@@ -98,7 +124,7 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 	if err := os.DeleteService(ctx, svc.ID); err != nil && !errors.Is(err, core.ErrNotFound) {
 		return rep, fmt.Errorf("delete the service: %w", err)
 	}
-	o.finishTeardown(ctx, rep, nodes, func(c cleanupItem) bool { return c.org == orgID && c.svc == svc.ID })
+	o.finishTeardown(ctx, rep, nodes, volNodes, func(c cleanupItem) bool { return c.org == orgID && c.svc == svc.ID })
 	o.log.Info("service deleted", "org", orgID, "service", svc.ID, "stopped", rep.ContainersStopped, "queued", rep.ContainersQueued,
 		"volumes_removed", len(rep.VolumesRemoved), "volumes_queued", rep.VolumesQueued)
 	return rep, nil
@@ -132,10 +158,11 @@ func (o *Orchestrator) DeleteProject(ctx context.Context, orgID, projectID strin
 		rep.DeploymentsCancelled += n
 	}
 	nodes := map[string]bool{}
+	volNodes := map[string]bool{}
 	var stop []core.Instance
 	grace := map[string]int{}
 	for i := range svcs {
-		got, insts, err := o.teardownService(ctx, os, &svcs[i], envs, rep)
+		got, insts, err := o.teardownService(ctx, os, &svcs[i], envs, rep, volNodes)
 		if err != nil {
 			return rep, err
 		}
@@ -161,7 +188,7 @@ func (o *Orchestrator) DeleteProject(ctx context.Context, orgID, projectID strin
 	for _, s := range svcs {
 		ids[s.ID] = true
 	}
-	o.finishTeardown(ctx, rep, nodes, func(c cleanupItem) bool { return c.org == orgID && ids[c.svc] })
+	o.finishTeardown(ctx, rep, nodes, volNodes, func(c cleanupItem) bool { return c.org == orgID && ids[c.svc] })
 	o.log.Info("project deleted", "org", orgID, "project", p.ID, "services", len(svcs), "stopped", rep.ContainersStopped,
 		"queued", rep.ContainersQueued, "volumes_removed", len(rep.VolumesRemoved), "volumes_queued", rep.VolumesQueued)
 	return rep, nil
@@ -169,8 +196,9 @@ func (o *Orchestrator) DeleteProject(ctx context.Context, orgID, projectID strin
 
 // teardownService does steps 2-3 for one service in every environment of its project and takes
 // its instances out of the routing (draining, weight 0). The caller holds its runs and stops the
-// returned instances (stopTornDown). It returns the nodes that ran something of it.
-func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, svc *core.Service, envs []core.Environment, rep *core.TeardownReport) (map[string]bool, []core.Instance, error) {
+// returned instances (stopTornDown). It returns the nodes that ran something of it; volNodes
+// collects every node a volume removal was queued on (finishTeardown flushes them all).
+func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, svc *core.Service, envs []core.Environment, rep *core.TeardownReport, volNodes map[string]bool) (map[string]bool, []core.Instance, error) {
 	if a, err := os.ExternalAccess(ctx, svc.ID); err == nil && a.Enabled && a.Port > 0 {
 		rep.ExternalPorts = append(rep.ExternalPorts, a.Port)
 	}
@@ -224,10 +252,12 @@ func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, s
 		}
 	}
 	// Volumes: every node that held them, queued before anything stops (crash safety). The
-	// reaper removes them once the containers are gone.
-	if len(svc.Volumes) > 0 || o.hasPins(ctx, os, svc.ID, envs) {
-		for n := range nodes {
+	// reaper removes them once the containers are gone. Pure shared-volume followers have no
+	// volumes of their own.
+	if svc.HasOwnVolumes() || o.hasPins(ctx, os, svc.ID, envs) {
+		for n := range o.volumeNodes(ctx, nodes) {
 			o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: os.OrgID(), svc: svc.ID})
+			volNodes[n] = true
 		}
 	}
 	if svc.Kind == core.ServiceKindStatic {
@@ -343,9 +373,10 @@ func (o *Orchestrator) nodesOf(ctx context.Context, os store.OrgStore, svcID, en
 			return nil, fmt.Errorf("load instances: %w", err)
 		}
 		for _, i := range insts {
-			if i.ContainerID != "" || i.State != core.InstanceFailed {
-				cand[i.NodeID] = true
-			}
+			// A failed instance counts too: the agent creates the named volumes before the
+			// container, so a start that failed (the panel never learned a container id) can
+			// still have left them on that node.
+			cand[i.NodeID] = true
 		}
 	}
 	out := map[string]bool{}
@@ -360,6 +391,39 @@ func (o *Orchestrator) nodesOf(ctx context.Context, os store.OrgStore, svcID, en
 	return out, nil
 }
 
+// volumeNodes are the nodes a service's volume removal is queued on: those the panel's records
+// name (nodesOf) and every other registered node. The records are not enough: deployments beyond
+// the history window, or a volume created on a node no row points at, leave volumes nobody
+// knows about. Asking a node that has none is a prefix lookup that finds nothing; a node that is
+// offline keeps the durable queue entry and gets it on its Hello. The agent removes only
+// volumes named for exactly this org and service.
+func (o *Orchestrator) volumeNodes(ctx context.Context, recorded map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for n := range recorded {
+		out[n] = true
+	}
+	all, err := o.store.System().ListNodes(ctx)
+	if err != nil {
+		o.log.Warn("list nodes for a volume removal; only the recorded nodes are asked", "err", err)
+		return out
+	}
+	for _, n := range all {
+		out[n.ID] = true
+	}
+	return out
+}
+
+// flushInBackground runs the queue of each connected node in all that is not in skip, without
+// waiting: those nodes only hold durable removals that most likely find nothing.
+func (o *Orchestrator) flushInBackground(all, skip map[string]bool) {
+	for n := range all {
+		if skip[n] || !o.connected(n) {
+			continue
+		}
+		o.bg.Go(func() { o.flushCleanup(n) })
+	}
+}
+
 func (o *Orchestrator) hasPins(ctx context.Context, os store.OrgStore, svcID string, envs []core.Environment) bool {
 	for _, e := range envs {
 		if pin, err := os.VolumeNode(ctx, svcID, e.ID); err == nil && pin != "" {
@@ -370,15 +434,18 @@ func (o *Orchestrator) hasPins(ctx context.Context, os store.OrgStore, svcID str
 }
 
 // finishTeardown pushes routes without the deleted hostnames and runs the queue of every
-// connected node involved, so volumes go now when they can. mine selects the report's own
-// data removals among what stays queued.
-func (o *Orchestrator) finishTeardown(ctx context.Context, rep *core.TeardownReport, nodes map[string]bool, mine func(cleanupItem) bool) {
+// connected node that ran something of the deleted data (recorded), so volumes go now when
+// they can. The other nodes in queued only got a durable removal (the agent removes nothing
+// when it has no such volume): their queues are flushed in the background, so a slow node
+// that never ran the service cannot hold the request, and they are not part of the report.
+// mine selects the report's own data removals among what stays queued.
+func (o *Orchestrator) finishTeardown(ctx context.Context, rep *core.TeardownReport, recorded, queued map[string]bool, mine func(cleanupItem) bool) {
 	if err := o.refresh(ctx); err != nil {
 		rep.Warnings = append(rep.Warnings, "routes: "+err.Error())
 	}
 	o.notifyPublicPortsDNS()
-	list := make([]string, 0, len(nodes))
-	for n := range nodes {
+	list := make([]string, 0, len(recorded))
+	for n := range recorded {
 		list = append(list, n)
 	}
 	sort.Strings(list)
@@ -387,6 +454,7 @@ func (o *Orchestrator) finishTeardown(ctx context.Context, rep *core.TeardownRep
 			rep.VolumesRemoved = append(rep.VolumesRemoved, o.flushCleanup(n)...)
 		}
 	}
+	o.flushInBackground(queued, recorded)
 	o.mu.Lock()
 	for _, n := range list {
 		for _, c := range o.cleanup[n] {
@@ -444,6 +512,7 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 		keep[svcs[i].ID] = shared
 	}
 	nodes := map[string]bool{}
+	volNodes := map[string]bool{}
 	for _, svc := range svcs {
 		got, err := o.nodesOf(ctx, os, svc.ID, env.ID)
 		if err != nil {
@@ -452,7 +521,10 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 		pin, _ := os.VolumeNode(ctx, svc.ID, env.ID)
 		for n := range got {
 			nodes[n] = true
-			if !keep[svc.ID] && (len(svc.Volumes) > 0 || pin != "") {
+		}
+		if !keep[svc.ID] && (svc.HasOwnVolumes() || pin != "") {
+			for n := range o.volumeNodes(ctx, got) {
+				volNodes[n] = true
 				if err := o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: orgID, svc: svc.ID, env: env.ID}); err != nil {
 					return fmt.Errorf("persist preview volume cleanup: %w", err)
 				}
@@ -487,6 +559,7 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 			o.flushCleanup(n)
 		}
 	}
+	o.flushInBackground(volNodes, nodes)
 	return stopErr
 }
 

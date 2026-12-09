@@ -39,11 +39,23 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
    only over the mTLS gRPC stream. This explicit reveal contract supersedes write-only
    variables at the owner's request; bulk reads still never return plaintext.
 4. **Build secrets never become build args.** They go in as BuildKit secret mounts.
-5. **Agent logs are redacted** before they leave the agent: private variable values and their
-   base64 and URL-encoded forms become `***`. System variables and validated public diagnostic
-   settings in `core.PublicLogVariable` (known ports, runtime modes, log levels) are excluded
-   from log matching. Unknown settings remain private; a value shared with a private variable
-   is still redacted. This does not change variable API visibility or build secret mounts.
+5. **Agent logs are redacted** before they leave the agent: every private variable value of at
+   least `redact.MinLen` (4) bytes becomes `***`, and so do its base64 (standard and URL
+   alphabet, padded and raw) and URL-encoded forms, by plain substring matching. Boolean words
+   (`true/false/yes/no/on/off`, any case) are never redacted, under any name. Only variables
+   whose name has no secret marker (`core.LogSecretMarkers`, case-insensitive; exact uppercase
+   `PWD` excluded) may be relaxed, and only when both name and value qualify in
+   `internal/core/log_redaction.go`: decimal integers of at most 5 digits; clean absolute paths
+   under location-like names; validated connection metadata (`_USER`, `_DB`, `_HOST`, `_PORT`,
+   `_SCHEME`, `_PROTOCOL`, etc. with safe value shapes, never URLs or credentials) and known
+   run-mode words (`_ENV`, `NODE_ENV`, `RAILS_ENV`, etc.); and whole-token-only plain matching
+   for other unmarked values shorter than 8 bytes (encoded forms stay substring). A non-boolean
+   value also held by a secret-named, non-public, or strict non-env source (git/registry/build
+   credentials) is redacted in full. System variables and known diagnostic settings in
+   `core.PublicLogVariable` are excluded. In doubt, redact. One definition in
+   `internal/core/log_redaction.go` and one automaton in `internal/agent/redact` serve the
+   agent, panel and diagnostics redactors. This does not change variable API visibility or
+   build secret mounts.
 6. **No container engine API socket (Docker or Podman), no host bind mounts, no privileged
    mode** for user containers. User containers run with the gVisor runtime (`runsc`) when the
    node has it, under either engine; a rootless engine is not a substitute for it.

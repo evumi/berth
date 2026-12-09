@@ -4,7 +4,9 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowRight, Database, FileCode2, LayoutTemplate, Search } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
+import { matchesTemplate, usedCategories, type TemplateCategory } from '@/lib/template-categories'
 import type { Template } from '@/lib/types'
+import { cn } from '@/lib/utils'
 import { pickLangWithFallback, useLang, useT } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { ErrorState, PageHeader } from '@/components/common'
@@ -26,11 +28,14 @@ function TemplatesPage() {
   const list = useQuery({ queryKey: qk.templates, queryFn: async () => (await api.templates()).items, staleTime: Infinity })
   const [chosen, setChosen] = React.useState<Template | null>(null)
   const [filter, setFilter] = React.useState('')
+  const [category, setCategory] = React.useState<TemplateCategory | null>(null)
   const needle = filter.trim().toLowerCase()
   // Git templates are workers; they are created from 新建服务 → 新建云函数.
-  const items = (list.data ?? []).filter(
-    (x) => x.kind !== 'git' && (!needle || x.name.toLowerCase().includes(needle) || (pickLangWithFallback(lang, x.description) || x.description.en).toLowerCase().includes(needle)),
-  )
+  const all = (list.data ?? []).filter((x) => x.kind !== 'git')
+  const categories = usedCategories(all)
+  // A category that no longer has templates (the catalog refreshed) is just "All".
+  const active = category && categories.includes(category) ? category : null
+  const items = all.filter((x) => matchesTemplate(x, pickLangWithFallback(lang, x.description) || x.description.en, needle, active))
 
   return (
     <>
@@ -56,6 +61,24 @@ function TemplatesPage() {
           </>
         }
       />
+      {categories.length > 0 && (
+        <div role="group" aria-label={t.templates.categoryFilter} className="mb-4 flex flex-wrap gap-2">
+          {[null, ...categories].map((c) => (
+            <button
+              key={c ?? 'all'}
+              type="button"
+              aria-pressed={active === c}
+              onClick={() => setCategory(c)}
+              className={cn(
+                'inline-flex h-8 items-center rounded-full border border-border bg-surface px-3 text-base text-subtitle transition-colors duration-100 hover:bg-fill-weak hover:text-title focus-visible:shadow-[0_0_0_2px_var(--background),0_0_0_4px_var(--focus)]',
+                active === c && 'border-primary bg-fill-weak text-title',
+              )}
+            >
+              {c ? t.templates.categories[c] ?? c : t.templates.categoryAll}
+            </button>
+          ))}
+        </div>
+      )}
       {list.isPending ? (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {[0, 1, 2, 3, 4, 5].map((i) => (
@@ -71,8 +94,8 @@ function TemplatesPage() {
       ) : items.length === 0 ? (
         <EmptyState
           className="rounded-lg border border-dashed border-border bg-surface-medium"
-          icon={needle ? Search : LayoutTemplate}
-          title={needle ? t.templates.noMatch : t.templates.empty}
+          icon={needle || active ? Search : LayoutTemplate}
+          title={needle || active ? t.templates.noMatch : t.templates.empty}
         />
       ) : (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">

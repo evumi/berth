@@ -49,7 +49,8 @@ func TestSpread(t *testing.T) {
 		{"spread across nodes", []Candidate{c("a", 4000), c("b", 3000), c("c", 2000)}, 3, 512, []string{"a", "b", "c"}, nil},
 		{"most free first, then wrap", []Candidate{c("b", 1000), c("a", 4000)}, 3, 512, []string{"a", "b", "a"}, nil},
 		{"never share when another fits", []Candidate{c("a", 4000), c("b", 600)}, 2, 512, []string{"a", "b"}, nil},
-		{"share when the other does not fit", []Candidate{c("a", 4000), c("b", 100)}, 2, 512, []string{"a", "a"}, nil},
+		{"spread beats fit on fewer copies", []Candidate{c("a", 4000), c("b", 100)}, 2, 512, []string{"a", "b"}, nil},
+		{"fit breaks ties on equal copy count", []Candidate{c("a", 100), c("b", 600)}, 1, 512, []string{"b"}, nil},
 		{"overcommit when nothing fits", []Candidate{c("a", 100), c("b", 200)}, 2, 512, []string{"b", "a"}, nil},
 		{"tie broken by id", []Candidate{c("b", 1000), c("a", 1000)}, 1, 100, []string{"a"}, nil},
 	}

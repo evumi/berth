@@ -13,7 +13,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, Database, GitBranch, Globe, Info, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/lib/types'
+import { ownVolumes, type DuckDB, type DuckDBStorage, type DuckDBWriter, type Service, type Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
@@ -61,6 +61,7 @@ const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {
   registryCredential: 'general',
   databasePoolMode: 'general',
   command: 'general',
+  entrypoint: 'general',
   strategy: 'deploy',
   canaryPercent: 'deploy',
   healthPath: 'deploy',
@@ -98,6 +99,7 @@ function toValues(s: Service) {
     cpuRequest: String(s.resources.cpu_request_milli || 0),
     memoryMb: String(s.resources.memory_mb),
     command: [...(s.command ?? [])],
+    entrypoint: [...(s.entrypoint ?? [])],
     public: s.public,
     stateful: s.stateful,
     volumeOverlap: !!s.volume_overlap,
@@ -195,6 +197,7 @@ function SettingsTab() {
         ...(!isStaticNext ? { resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 } } : {}),
         // Only a changed argv goes out, so an untouched command is never rewritten.
         command: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.command, v.command),
+        entrypoint: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.entrypoint, v.entrypoint),
         ...(overlapChanged ? { volume_overlap: v.volumeOverlap } : {}),
       })
     },
@@ -427,6 +430,13 @@ function SettingsTab() {
                       </Field>
                     )}
                   </form.Field>
+                  <form.Field name="entrypoint">
+                    {(f) => (
+                      <Field label={t.wizard.entrypoint} hint={t.wizard.entrypointHint}>
+                        <CommandEditor id="s-entrypoint" label={t.wizard.entrypoint} disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                      </Field>
+                    )}
+                  </form.Field>
                 </div>
               )}
             </div>
@@ -586,7 +596,7 @@ function SettingsTab() {
             ))}
             {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
             {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
-            {tabMounted('resources') && me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+            {tabMounted('resources') && me.platform_admin && ownVolumes(svc).length > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
           </>
         )}
       </ServiceSettingsPanel>

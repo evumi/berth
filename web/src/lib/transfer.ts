@@ -6,7 +6,7 @@ import { request } from './api'
 export type ConflictPolicy = 'skip' | 'overwrite' | 'rename'
 export type PlanStatus = 'create' | 'update' | 'unchanged' | 'conflict'
 export type PlanAction = 'create' | 'update' | 'rename' | 'skip' | 'none'
-export type PlanKind = 'project' | 'environment' | 'service' | 'variable' | 'domain'
+export type PlanKind = 'project' | 'environment' | 'service' | 'variable' | 'config_file' | 'domain'
 
 export type PlanItem = {
   kind: PlanKind
@@ -92,7 +92,7 @@ export function hasSecrets(text: string): boolean {
 
 export type PlanGroup = { project: string; items: PlanItem[] }
 
-const kindOrder: Record<PlanKind, number> = { project: 0, environment: 1, service: 2, variable: 3, domain: 4 }
+const kindOrder: Record<PlanKind, number> = { project: 0, environment: 1, service: 2, variable: 3, config_file: 4, domain: 5 }
 
 /** Groups a plan by project, keeping the project row first and the server's order otherwise. */
 export function groupPlan(items: PlanItem[]): PlanGroup[] {
@@ -119,6 +119,7 @@ export function detailLines(details: Record<string, unknown> | undefined): strin
 
 export function itemLabel(it: PlanItem): string {
   if (it.kind === 'variable' && it.service) return `${it.service} · ${it.name}`
+  if (it.kind === 'config_file' && it.service) return `${it.service} · ${it.name}`
   if (it.kind === 'domain' && it.service) return `${it.name} → ${it.service}`
   return it.name
 }

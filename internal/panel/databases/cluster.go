@@ -225,6 +225,31 @@ const MaxOrdinal = 2 * MaxMembers
 
 const PostgresPoolModeEnv = "BERTH_PG_POOL_MODE"
 
+// PostgresMajorEnv passes the PostgreSQL major version to the PgBouncer script (it ignores
+// search_path below 18 and tracks it from 18). An older proxy's script hash does not depend on
+// it; an unknown or unparsable version reads as 0, which never tracks it.
+const PostgresMajorEnv = "BERTH_PG_MAJOR"
+
+// MySQLMembersEnv passes the sorted comma-separated ordinals of the active MySQL members to the
+// ProxySQL startup script so inactive pre-provisioned slots start OFFLINE_HARD.
+const MySQLMembersEnv = "BERTH_MYSQL_MEMBERS"
+
+// PostgresMajor is the PostgreSQL major version svc runs, 0 when unknown.
+func PostgresMajor(svc *core.Service) int {
+	if svc.Source.DatabaseKind != "postgres" {
+		return 0
+	}
+	v, ok := VersionOf(svc)
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(v.ID)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 // ValidatePoolMode keeps the setting limited to PostgreSQL's supported pooling modes.
 func ValidatePoolMode(kind, mode string) error {
 	if mode == "" {
@@ -251,29 +276,77 @@ func ServiceProxyConfigVersion(svc *core.Service) string {
 	return ProxyConfigVersion(svc.Source.DatabaseKind)
 }
 
-// compatiblePgBouncerConfigs are earlier PgBouncer script versions a running proxy may keep:
-// they differ from the current script only where a new container is not needed (v0.2.1 ran
-// PgBouncer itself as PID 1, which does not reap; the agent no longer leaves it periodic
-// orphans). Such a proxy is replaced only when it is replaced anyway, so the upgrade closes no
-// client connection; containers started from now on get the current script.
-var compatiblePgBouncerConfigs = []string{"# berth-postgres-proxy 3a68738aa46c"}
+// compatiblePgBouncerConfigs are earlier PgBouncer script versions a running proxy may keep
+// even across an explicit redeploy: they differ from the current script only where a new
+// container is not needed (v0.2.1 ran PgBouncer itself as PID 1, which does not reap; the agent
+// no longer leaves it periodic orphans). Such a proxy is replaced only when it is replaced
+// anyway, so the upgrade closes no client connection; containers started from now on get the
+// current script.
+var compatiblePgBouncerConfigs = []string{
+	"# berth-postgres-proxy 3a68738aa46c",
+}
+
+// readRoutePgBouncerConfigs are earlier PgBouncer script versions that serve read entries
+// (<db>_ro) the same way as the current script, so the periodic read-route pass
+// (deploy/readroute.go) keeps maintaining them until an explicit deployment upgrades the proxy.
+// ProxyConfigCurrent does not accept them so a redeploy applies the newer script: f810632fbc7a
+// predates the PostgreSQL 15-17 search_path fix (ignoring search_path below PG 18 and tracking
+// it on PG 18+, plus tracking IntervalStyle).
+var readRoutePgBouncerConfigs = []string{
+	"# berth-postgres-proxy f810632fbc7a",
+}
+
+// readRouteProxySQLConfigs are earlier ProxySQL script versions that route hostgroup 30 read
+// entries the same way as the current script, so the read-route pass keeps maintaining them
+// until an explicit deployment upgrades the proxy. 484751ee0ddb predates deterministic
+// OFFLINE_HARD pre-provisioned slots and quiet health-probe logging.
+var readRouteProxySQLConfigs = []string{
+	"# berth-mysql-proxy 484751ee0ddb",
+}
 
 // ProxyConfigCurrent reports whether a proxy that reports the configuration version got
-// (proxy_config) serves svc as it is configured: the current version, or a compatible earlier
-// one with the same pooling mode.
+// (proxy_config) is up to date for svc during deployment: the current version, or an explicitly
+// compatible earlier one with the same pooling mode.
 func ProxyConfigCurrent(svc *core.Service, got string) bool {
 	want := ServiceProxyConfigVersion(svc)
 	if got == want {
 		return true
 	}
-	if svc.Source.DatabaseKind != "postgres" || got == "" {
+	if got == "" {
 		return false
 	}
-	mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
-	for _, c := range compatiblePgBouncerConfigs {
-		if got == c+mode {
-			return true
+	if svc.Source.DatabaseKind == "postgres" {
+		mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
+		for _, c := range compatiblePgBouncerConfigs {
+			if got == c+mode {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+// ProxyReadRouteCompatible reports whether a proxy reporting got (proxy_config) supports the
+// current read-entry contract so the read-route pass can keep updating its read targets while
+// waiting for an explicit redeploy to upgrade it.
+func ProxyReadRouteCompatible(svc *core.Service, got string) bool {
+	if ProxyConfigCurrent(svc, got) {
+		return true
+	}
+	if got == "" {
+		return false
+	}
+	switch svc.Source.DatabaseKind {
+	case "postgres":
+		want := ServiceProxyConfigVersion(svc)
+		mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
+		for _, c := range readRoutePgBouncerConfigs {
+			if got == c+mode {
+				return true
+			}
+		}
+	case "mysql":
+		return slices.Contains(readRouteProxySQLConfigs, got)
 	}
 	return false
 }
@@ -651,6 +724,32 @@ printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /
 rodb=${POSTGRES_DB:-app}
 case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
 [ -f ` + PgBouncerReadFile + ` ] || printf '%s_ro = host=%s port=5432 dbname=%s\n' "$rodb" "$BERTH_PRIMARY_HOST" "$rodb" > ` + PgBouncerReadFile + `
+# statement_timeout, idle_in_transaction_session_timeout and lock_timeout are ignored so clients
+# that send them as startup parameters (slonik, some JDBC setups) can connect; the pooler does
+# not apply them, so they must be set with SET or on the role instead.
+# track_extra_parameters names IntervalStyle (PgBouncer's default before 1.26; from 1.26 every
+# parameter PostgreSQL reports is tracked and the option only adds to that, so naming it keeps
+# older images from dropping it) and, for PostgreSQL 18 or later (BERTH_PG_MAJOR), search_path.
+# PostgreSQL reports search_path itself only from 18, where PgBouncer tracks it fully (options,
+# startup parameter and SET in transaction pooling). PgBouncer 1.26 tracks search_path from a
+# hard-coded list whatever this option says, and before 18 it cannot see the server's value: a
+# client's options=-c search_path=x then reached only a brand-new server connection, while a
+# reused one (reset by DISCARD ALL) kept the default because PgBouncer still believed it held x
+# (1 of 50 sequential clients, every new backend of 50 parallel ones, on 17.11). So before 18
+# search_path is also in ignore_startup_parameters: options and startup search_path are ignored
+# consistently, and a client's own SET search_path works for its session (session pooling only:
+# in transaction pooling SET of any session setting can reach other clients). Use ALTER ROLE ...
+# SET search_path there. Any other parameter inside options stays ignored because options is in
+# the ignore list.
+pg_major=${BERTH_PG_MAJOR:-0}
+case "$pg_major" in ''|*[!0-9]*) pg_major=0 ;; esac
+track='IntervalStyle'
+ignore='extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout'
+if [ "$pg_major" -ge 18 ]; then
+  track='IntervalStyle, search_path'
+else
+  ignore="$ignore,search_path"
+fi
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
 # @CONFIG@$mode_version
 [databases]
@@ -669,7 +768,8 @@ max_client_conn = 4000
 default_pool_size = 40
 max_prepared_statements = 512
 server_reset_query = DISCARD ALL
-ignore_startup_parameters = extra_float_digits,options
+ignore_startup_parameters = $ignore
+track_extra_parameters = $track
 server_connect_timeout = 3
 dns_max_ttl = 1
 server_login_retry = 1
@@ -690,7 +790,8 @@ auth_dbname = postgres
 pool_mode = session
 max_client_conn = 1000
 default_pool_size = 1000
-ignore_startup_parameters = extra_float_digits,options
+ignore_startup_parameters = $ignore
+track_extra_parameters = $track
 server_connect_timeout = 3
 server_login_retry = 1
 unix_socket_dir =
@@ -737,15 +838,30 @@ no_ctl() { case "$1" in *"$nl"*|*"$cr"*) echo "invalid control character in data
 no_ctl "${MYSQL_ROOT_PASSWORD:-}"
 no_ctl "${MYSQL_USER:-}"
 no_ctl "${MYSQL_PASSWORD:-}"
+case "${BERTH_SLUG:-}" in ''|*[!a-z0-9-]*) echo "invalid slug" >&2; exit 1 ;; esac
+members="${BERTH_MYSQL_MEMBERS:-0}"
+case "$members" in ''|*[!0-9,]*) echo "invalid BERTH_MYSQL_MEMBERS" >&2; exit 1 ;; esac
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 umask 077
 servers=""
 i=0
 while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
-	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, max_connections=1000 },"
-	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=` + proxysqlReadHG + `, max_connections=1000 },"
+	case ",$members," in
+	*",$i,"*)
+		servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, max_connections=1000 },"
+		servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=` + proxysqlReadHG + `, max_connections=1000 },"
+		;;
+	*)
+		servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, status=\"OFFLINE_HARD\", max_connections=1000 },"
+		;;
+	esac
 	i=$((i + 1))
 done
+# log_unhealthy_connections=false: the runtime health probe connects, reads the greeting and
+# leaves without logging in, which ProxySQL logs as "Closing unhealthy client connection ...
+# user 'unknown'" every probe. hostgroup_manager_verbose=0: every LOAD MYSQL SERVERS TO RUNTIME
+# (the read-route refresh and scale events) dumped about 125 lines of server tables at the
+# default 1; 0 keeps the one-line notice.
 cat > /etc/proxysql.cnf <<EOF
 # @CONFIG@
 datadir="/var/lib/proxysql"
@@ -764,6 +880,8 @@ mysql_variables={
 	monitor_local_dns_cache_ttl=1000
 	connect_timeout_server_max=60000
 	shun_on_failures=1000
+	log_unhealthy_connections=false
+	hostgroup_manager_verbose=0
 }
 mysql_servers=( ${servers%,} )
 mysql_replication_hostgroups=( { writer_hostgroup=10, reader_hostgroup=20, check_type="read_only" } )
@@ -1052,6 +1170,13 @@ func ValidateCredentialVariable(kind, key, value string) error {
 	case "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_REPLICA_KEY":
 		if kind == "" || kind == "mongodb" {
 			return checkNoCtl()
+		}
+	case MongoDatabaseKey:
+		// A MongoDB database name: no empty name, no characters MongoDB or a URL path reject.
+		if kind == "" || kind == "mongodb" {
+			if value == "" || len(value) > 38 || strings.ContainsAny(value, "/\\. \"$*<>:|?\x00\r\n") {
+				return fmt.Errorf("%s must be 1 to 38 characters without spaces or any of / \\ . \" $ * < > : | ?", key)
+			}
 		}
 	}
 	return nil

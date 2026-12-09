@@ -478,6 +478,16 @@ type OrgStore interface {
 	Variables(ctx context.Context, environmentID string) ([]core.Variable, error)
 	DeleteVariable(ctx context.Context, id string) error
 
+	// SetServiceFile inserts or replaces by (environment, service, path). The environment and
+	// service must be this org's and the same project's (core.ErrNotFound otherwise); the
+	// service's files stay within the core.ServiceFile limits (core.ErrInvalid otherwise).
+	// f.ID is set to the row's id.
+	SetServiceFile(ctx context.Context, f *core.ServiceFile) error
+	ServiceFile(ctx context.Context, id string) (*core.ServiceFile, error)
+	// ServiceFiles lists one service's files in one environment, ordered by path.
+	ServiceFiles(ctx context.Context, environmentID, serviceID string) ([]core.ServiceFile, error)
+	DeleteServiceFile(ctx context.Context, id string) error
+
 	// SetOrgVariable inserts or replaces by key. Every scoped project and service must be this
 	// org's (core.ErrNotFound otherwise). v.ID is set to the row's id (the existing one on update).
 	SetOrgVariable(ctx context.Context, v *core.OrgVariable) error
@@ -547,6 +557,9 @@ type OrgStore interface {
 	// UpdateInstanceExtraBackends writes only the extra published addresses (container port ->
 	// host:port) of a started container; nil clears them.
 	UpdateInstanceExtraBackends(ctx context.Context, id string, addrs map[int]string) error
+	// SetInstanceHealthReason writes why a serving instance is not healthy ("" clears it). The
+	// lifecycle state is untouched: it is what the API shows as the instance's health.
+	SetInstanceHealthReason(ctx context.Context, id, reason string) error
 	// UpdateInstanceRouting writes only state and weight, while the stored state is still
 	// `from` (CAS; core.ErrConflict otherwise). from "" writes whatever the stored state is.
 	UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error

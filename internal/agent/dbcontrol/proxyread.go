@@ -189,11 +189,12 @@ func mysqlProxyRead(ctx context.Context, hosts []string, env map[string]string, 
 		}
 	}
 	var b strings.Builder
+	b.WriteString("BEGIN;\n")
 	fmt.Fprintf(&b, "DELETE FROM mysql_servers WHERE hostgroup_id = %d;\n", proxysqlReadHostgroup)
 	for _, h := range hosts {
 		fmt.Fprintf(&b, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, weight, max_connections) VALUES (%d, %s, 3306, 1000, 1000);\n", proxysqlReadHostgroup, sqlString(h))
 	}
-	b.WriteString("LOAD MYSQL SERVERS TO RUNTIME;\n")
+	b.WriteString("COMMIT;\nLOAD MYSQL SERVERS TO RUNTIME;\n")
 	if _, err := exec(ctx, proxysqlAdmin(env, b.String())); err != nil {
 		return nil, err
 	}

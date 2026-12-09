@@ -543,6 +543,14 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("A's instance extra backends changed")
 			}
 		},
+		"SetInstanceHealthReason": func(t *testing.T) {
+			notFound(t, sb.SetInstanceHealthReason(ctx, a.instance.ID, "withdrawn"))
+			i, err := db.Org(a.org.ID).Instance(ctx, a.instance.ID)
+			must(t, err)
+			if i.HealthReason != "" {
+				t.Fatal("A's instance health reason changed")
+			}
+		},
 		"UpdateInstanceRouting": func(t *testing.T) {
 			notFound(t, sb.UpdateInstanceRouting(ctx, a.instance.ID, "", core.InstanceStopped, 0))
 			notFound(t, sb.UpdateInstanceRouting(ctx, a.instance.ID, a.instance.State, core.InstanceStopped, 0))
@@ -846,6 +854,7 @@ func TestCrossTenant(t *testing.T) {
 
 	addRuntimeLogCrossTenantCases(t, db, a, b, cases)
 	addOrgVariableCrossTenantCases(t, db, a, b, cases)
+	addServiceFileCrossTenantCases(t, db, a, b, cases)
 	addDatabaseImportCrossTenantCases(t, db, a, b, cases)
 	addPitrCrossTenantCases(t, db, a, b, cases)
 	addCICrossTenantCases(t, db, a, b, cases)

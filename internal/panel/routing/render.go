@@ -421,6 +421,15 @@ type healthCheck struct {
 	Path     string `yaml:"path"`
 	Interval string `yaml:"interval"`
 	Timeout  string `yaml:"timeout"`
+	// Hostname is sent as Host (empty: the backend address).
+	Hostname string `yaml:"hostname,omitempty"`
+	// FollowRedirects is false on HTTP checks (omitted on gRPC checks): a 3xx answer is healthy,
+	// as for the agent's and the edge proxy's checks. Followed, a redirect to https://<public host>/
+	// would send the check out through the public ingress instead of to the backend.
+	FollowRedirects *bool `yaml:"followRedirects,omitempty"`
+	// Headers are sent with every HTTP check: the fixed probe User-Agent, so an app can leave
+	// Traefik's checks out of its access log.
+	Headers map[string]string `yaml:"headers,omitempty"`
 }
 
 type weighted struct {
@@ -542,6 +551,10 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	// A canary group has one X-Berth-Id: the deployment of its highest-weight instance.
 	deployOf := map[key]string{}
 	topWeight := map[key]int{}
+	// earliestInst tracks the oldest serving instance per group so Traefik health checks do not
+	// switch Host to a brand-new custom domain added after the live instances started (before a
+	// redeploy) when an older concrete domain exists.
+	earliestInst := map[key]time.Time{}
 	storageEndpoints := map[key]bool{}
 	for _, domain := range in.Domains {
 		// A bucket domain's edge host needs the storage service's backends as much as an
@@ -597,6 +610,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		if i.Weight > topWeight[k] {
 			topWeight[k], deployOf[k] = i.Weight, i.DeploymentID
 		}
+		if !i.CreatedAt.IsZero() && (earliestInst[k].IsZero() || i.CreatedAt.Before(earliestInst[k])) {
+			earliestInst[k] = i.CreatedAt
+		}
 	}
 	var expect []string
 	viaEdge := edgeOnly(in, func(svc, env string) bool { return grpc[key{svc, env}] })
@@ -611,14 +627,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				if near, far := nearFar(in, in.NodeRegions[opt.NodeID], urls, backendNodes[k]); cluster[k] && len(near) > 0 && len(far) > 0 {
 					// A storage cluster pool with members in the ingress node's region and elsewhere:
 					// prefer the region, and cross it only for the share a weight leaves or when it is down.
-					hc := healthFor(sv, p.kind, opt)
+					hc := healthFor(sv, p.kind, opt, probeHost(in, sv, k.env, earliestInst[k]))
 					d.HTTP.Services[name+"-near"] = service{LoadBalancer: lb(near, hc)}
 					d.HTTP.Services[name+"-far"] = service{LoadBalancer: lb(far, hc)}
 					d.HTTP.Services[name] = service{Weighted: &weighted{HealthCheck: &struct{}{}, Services: []weightedRef{
 						{Name: name + "-near", Weight: storageNearWeight}, {Name: name + "-far", Weight: storageFarWeight}}}}
 					expect = append(expect, name+"-far", name+"-near")
 				} else {
-					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
+					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(in, sv, k.env, earliestInst[k])))}
 				}
 			}
 			expect = append(expect, name)
@@ -651,7 +667,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			if split {
 				weight = p.weight * len(urls) * (m / count[p.weight])
 			}
-			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
+			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(in, sv, k.env, earliestInst[k])))}
 			w.Services = append(w.Services, weightedRef{Name: child, Weight: weight})
 			expect = append(expect, child)
 		}
@@ -916,6 +932,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 					}
 				}
 				h.HealthPath = sv.Health.Path
+				if sv.Health.Path != "" {
+					h.HealthHost = probeHost(in, sv, dm.EnvironmentID, earliestInst[k])
+				}
 				// The same timeout Traefik's check gets (healthFor); the agent defaults 0 to 2 s.
 				if sv.Health.Path != "" {
 					h.HealthTimeoutSeconds = int32(sv.Health.TimeoutSeconds)
@@ -1187,11 +1206,12 @@ func lb(urls []string, hc *healthCheck) *loadBalancer {
 func panelFailoverChain(backends []string) map[string]service {
 	out := map[string]service{}
 	backend := func(i int) string { return fmt.Sprintf("%s-%d", panelService, i) }
+	noFollow := false
 	for i, u := range backends {
 		out[backend(i)] = service{LoadBalancer: &loadBalancer{
 			Servers:        []server{{URL: u}},
 			PassHostHeader: true,
-			HealthCheck:    &healthCheck{Path: panelHealthPath, Interval: "2s", Timeout: "1s"},
+			HealthCheck:    &healthCheck{Path: panelHealthPath, Interval: "2s", Timeout: "1s", FollowRedirects: &noFollow},
 		}}
 	}
 	// Built from the tail: the last failover's fallback is the last backend itself.
@@ -1261,7 +1281,10 @@ func backendScheme(kind core.ServiceKind) string {
 }
 
 // healthFor is the Traefik health check of a pool of instances created as kind.
-func healthFor(sv core.Service, kind core.ServiceKind, opt Options) *healthCheck {
+//
+// host is the service's public hostname in the environment ("" for none): Traefik's check sends
+// it as Host, as the agent's probe does, so an app that validates Host keeps its backends.
+func healthFor(sv core.Service, kind core.ServiceKind, opt Options, host string) *healthCheck {
 	timeout := sv.Health.TimeoutSeconds
 	if timeout <= 0 {
 		timeout = 2
@@ -1275,11 +1298,40 @@ func healthFor(sv core.Service, kind core.ServiceKind, opt Options) *healthCheck
 	if sv.Health.Path == "" {
 		return nil
 	}
+	noFollow := false
 	return &healthCheck{
-		Path:     sv.Health.Path,
-		Interval: opt.HealthInterval.String(),
-		Timeout:  (time.Duration(timeout) * time.Second).String(),
+		Path:            sv.Health.Path,
+		Interval:        opt.HealthInterval.String(),
+		Timeout:         (time.Duration(timeout) * time.Second).String(),
+		Hostname:        host,
+		FollowRedirects: &noFollow,
+		Headers:         map[string]string{"User-Agent": core.HealthUserAgent},
 	}
+}
+
+// probeHost is the Host health checks of sv send in env: the same choice as the agent's probe
+// (core.PublicHostname), lowercased before validation. When instCreated is non-zero (live
+// instances carry timestamps), domains created after the earliest live instance are skipped if
+// an older concrete domain exists, so adding a new custom domain before redeploying never
+// breaks Traefik's health checks on already-running containers. Empty without a domain there,
+// so such a check keeps the backend address.
+func probeHost(in Input, sv core.Service, envID string, instCreated time.Time) string {
+	if !instCreated.IsZero() {
+		var older []core.Domain
+		for _, d := range in.Domains {
+			if d.CreatedAt.IsZero() || !d.CreatedAt.After(instCreated) {
+				older = append(older, d)
+			}
+		}
+		if h := strings.ToLower(core.PublicHostname(&sv, envID, older)); validHost.MatchString(h) {
+			return h
+		}
+	}
+	h := strings.ToLower(core.PublicHostname(&sv, envID, in.Domains))
+	if !validHost.MatchString(h) {
+		return "" // routers skip such a host too; never put it in the document
+	}
+	return h
 }
 
 func hostRule(h string) string { return "Host(`" + h + "`)" }

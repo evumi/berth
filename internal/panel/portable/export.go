@@ -148,6 +148,14 @@ func exportProject(ctx context.Context, os store.OrgStore, p *core.Project, only
 		out.Services = append(out.Services, es)
 		slugByID[svc.ID] = svc.Slug
 	}
+	// A shared volume names its owner by slug, also when the owner itself is not exported.
+	slugOf := map[string]string{}
+	for i := range svcs {
+		slugOf[svcs[i].ID] = svcs[i].Slug
+	}
+	for i := range out.Services {
+		out.Services[i].Volumes = VolumesBySlug(out.Services[i].Volumes, slugOf)
+	}
 	envs, err := os.Environments(ctx, p.ID)
 	if err != nil {
 		return nil, nil, err
@@ -184,6 +192,25 @@ func exportProject(ctx context.Context, os store.OrgStore, p *core.Project, only
 			}
 			return oe.Variables[a].Key < oe.Variables[b].Key
 		})
+		// Config files are listed (path, owner, mode, size), never their content: like the
+		// variables' values, they are entered again on the target.
+		for j := range svcs {
+			slug, ok := slugByID[svcs[j].ID]
+			if !ok {
+				continue
+			}
+			files, err := os.ServiceFiles(ctx, e.ID, svcs[j].ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, f := range files {
+				oe.ConfigFiles = append(oe.ConfigFiles, ConfigFile{Service: slug, Path: f.Path, Mode: f.Mode, UID: f.UID, GID: f.GID, Size: f.Size})
+			}
+			if len(files) > 0 {
+				*warns = append(*warns, Warning{Project: p.Slug, Service: slug,
+					Message: fmt.Sprintf("%d config file(s) are listed without their content; add them again on the target before it starts", len(files))})
+			}
+		}
 		doms, err := os.ProjectDomains(ctx, p.ID)
 		if err != nil {
 			return nil, nil, err
@@ -242,7 +269,7 @@ func FromService(svc *core.Service) (Service, []string) {
 		Health:       svc.Health,
 		Resources:    Resources{CPUMilli: svc.Resources.CPUMilli, CPURequestMilli: svc.Resources.CPURequestMilli, MemoryMB: svc.Resources.MemoryMB},
 		DrainSeconds: svc.DrainSecs, StopGraceSeconds: svc.StopGrace,
-		Command: slices.Clone(svc.Command), Volumes: slices.Clone(svc.Volumes), VolumeOverlap: svc.VolumeOverlap, DuckDB: duck,
+		Command: slices.Clone(svc.Command), Entrypoint: slices.Clone(svc.Entrypoint), User: svc.User, Volumes: slices.Clone(svc.Volumes), VolumeOverlap: svc.VolumeOverlap, DuckDB: duck,
 		InstanceAddressing: svc.InstanceAddressing, DeploymentRegions: slices.Clone(svc.DeploymentRegions),
 		Build: b, ProductionDeploy: svc.ProductionDeploy, OTel: cloneServiceOTel(svc.OTel),
 	}, warns
@@ -272,7 +299,7 @@ func (s *Service) ToCore() core.Service {
 			DockerfilePath: s.Source.DockerfilePath, Image: s.Source.Image, ComposeFile: s.Source.ComposeFile, ComposeService: s.Source.ComposeService},
 		Kind: s.Kind, Port: s.Port, ExtraPorts: slices.Clone(s.ExtraPorts), Public: s.Public, Replicas: s.Replicas, Strategy: s.Strategy, Canary: s.CanaryPercent, Health: s.Health,
 		Resources: core.Resources{CPUMilli: s.Resources.CPUMilli, CPURequestMilli: s.Resources.CPURequestMilli, MemoryMB: s.Resources.MemoryMB},
-		DrainSecs: s.DrainSeconds, StopGrace: s.StopGraceSeconds, Command: slices.Clone(s.Command), Volumes: slices.Clone(s.Volumes),
+		DrainSecs: s.DrainSeconds, StopGrace: s.StopGraceSeconds, Command: slices.Clone(s.Command), Entrypoint: slices.Clone(s.Entrypoint), User: s.User, Volumes: slices.Clone(s.Volumes),
 		VolumeOverlap: s.VolumeOverlap, DuckDB: duck, InstanceAddressing: s.InstanceAddressing,
 		DeploymentRegions: slices.Clone(s.DeploymentRegions), Build: b, ProductionDeploy: s.ProductionDeploy, OTel: cloneServiceOTel(s.OTel),
 	}

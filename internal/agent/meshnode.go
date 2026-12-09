@@ -293,6 +293,10 @@ func (m *meshRuntime) VolumeUsage(ctx context.Context, names []string) (map[stri
 	return m.rt().VolumeUsage(ctx, names)
 }
 
+func (m *meshRuntime) DiagnoseInstance(ctx context.Context, req *agentpb.DiagnoseInstance) (*agentpb.DiagnoseInstanceResult, error) {
+	return m.rt().DiagnoseInstance(ctx, req)
+}
+
 // The teardown commands must reach Docker through the runtime the agent really uses.
 var (
 	_ InstanceRemover     = (*meshRuntime)(nil)
@@ -331,6 +335,9 @@ func (m *meshRuntime) VerifyImageWriter(ctx context.Context, image, writer strin
 }
 func (m *meshRuntime) ContainerRunning(ctx context.Context, id string) (bool, string, error) {
 	return m.rt().ContainerRunning(ctx, id)
+}
+func (m *meshRuntime) RestartCleanExit(ctx context.Context, id string) (bool, error) {
+	return m.rt().RestartCleanExit(ctx, id)
 }
 func (m *meshRuntime) ContainerHealth(ctx context.Context, id string) (string, string, error) {
 	return m.rt().ContainerHealth(ctx, id)

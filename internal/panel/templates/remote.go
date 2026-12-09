@@ -29,6 +29,8 @@ import (
 const (
 	SourceBuiltin = "builtin"
 	SourceRemote  = "remote"
+	// SourceCustom marks a template installed from a document in the request (ParseCustom).
+	SourceCustom = "custom"
 
 	// DefaultRefresh is how often the pointer is re-read.
 	DefaultRefresh = 10 * time.Minute
@@ -319,7 +321,11 @@ func (r *Remote) parseCatalog(p *pointer, body []byte) (*remoteSnapshot, error) 
 	for i, raw := range doc.Templates {
 		fsys[fmt.Sprintf("catalog/%04d.yaml", i)] = &fstest.MapFile{Data: raw}
 	}
-	loaded, err := load(fsys)
+	// Lenient on fields this version does not know: the published catalog is validated by the
+	// catalog repository's CI with the strict loader, and its integrity is already pinned by
+	// the pointer (signed when required) and the catalog's sha256 above. A new field then
+	// reaches old panels as an ignored one instead of rejecting the whole catalog.
+	loaded, err := loadWith(fsys, false)
 	if err != nil {
 		return nil, err
 	}

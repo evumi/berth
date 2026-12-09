@@ -141,17 +141,33 @@ func TestEnvSecrets(t *testing.T) {
 func TestPublicSettingsInContainerLogs(t *testing.T) {
 	env := map[string]string{
 		"PORT": "8080", "REDIS_PORT": "6379", "NODE_ENV": "production", "LOG_LEVEL": "info",
-		"PASSWORD": "6379", "TOKEN": "private-token",
+		"PASSWORD": "637912", "TOKEN": "private-token",
 	}
 	for _, label := range []string{
 		strings.Join(redactEnvKeys(env), ","),
 		"PORT,REDIS_PORT,NODE_ENV,LOG_LEVEL,PASSWORD,TOKEN", // pre-upgrade label after restart
 	} {
 		r := redact.New(envSecrets(envList(env), label))
-		got := r.String("listen :8080 production info credential=6379 token=private-token encoded=" + base64.StdEncoding.EncodeToString([]byte("6379")))
+		got := r.String("listen :8080 production info credential=637912 token=private-token encoded=" + base64.StdEncoding.EncodeToString([]byte("637912")))
 		if want := "listen :8080 production info credential=*** token=*** encoded=***"; got != want {
 			t.Fatalf("label=%q got=%q want=%q", label, got, want)
 		}
+	}
+}
+
+// Ordinary configuration stays readable in logs; a value another private variable shares is
+// still redacted, and a short secret only as a whole token.
+func TestOrdinaryConfigInContainerLogs(t *testing.T) {
+	env := map[string]string{
+		"FLOWISE_DATA_DIR": "/home/node/.flowise", "DEBUG": "true", "WORKERS": "4",
+		"BACKUP_DIR": "/backups", "UPLOAD_NOTE": "/backups", // the second shares the path with a non-path key
+		"ADMIN_NAME": "admin", "API_KEY": "/Zm9vYmFy+bGFyZ2U=",
+	}
+	r := containerRedactor(nil, envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
+	in := "mkdir /home/node/.flowise debug=true workers=4 backup /backups user=admin administrator key=/Zm9vYmFy+bGFyZ2U="
+	want := "mkdir /home/node/.flowise debug=true workers=4 backup *** user=*** administrator key=***"
+	if got := r.String(in); got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 }
 
@@ -263,7 +279,7 @@ func TestCreateOptionsExecCommand(t *testing.T) {
 
 func TestDeploymentMetadataLogRedaction(t *testing.T) {
 	env := map[string]string{"BERTH_PROJECT_PRODUCTION_URL": "https://app.example.com", "BERTH": "1", "BERTH_ENV": "preview", "BERTH_DEPLOYMENT_ID": "dep_123", "BERTH_GIT_COMMIT_SHA": "commit", "BERTH_CONFIG_TOKEN": "private-token", "BERTH_UNKNOWN": "private-value", "PASSWORD": "commit"}
-	r := redact.New(envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")))
+	r := containerRedactor(nil, envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
 	if got := r.String("1 preview dep_123 commit private-token private-value https://app.example.com"); got != "1 preview dep_123 *** *** *** https://app.example.com" {
 		t.Fatal(got)
 	}

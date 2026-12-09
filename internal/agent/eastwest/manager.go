@@ -642,12 +642,16 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 		m.preparePublicTCPLocked()
 	}
 	// A new proxy joins DNS the moment it runs, and its traffic to the backends is dropped until
-	// its allowlist entry exists: write the rules after each one, not once for all of them (an
-	// upgrade creates one proxy per service).
-	afterCreate := func() {
-		if m.cfg.Isolator != nil {
-			_ = m.isolateLocked(ctx, plan, nets) // the final pass below reports a failure
+	// its allowlist entry exists: write the rules and reload it right away so its backends do not
+	// wait out the remaining proxy creations before becoming healthy.
+	afterCreate := func(id string) bool {
+		if m.cfg.Isolator == nil {
+			return false
 		}
+		if m.isolateLocked(ctx, plan, nets) != nil {
+			return false // the final pass below reports a failure and retries reload
+		}
+		return m.cfg.Docker.Reload(ctx, id) == nil
 	}
 	started, err := m.containersLocked(ctx, plan, existing, netByName, afterCreate)
 	if err != nil {
@@ -681,8 +685,8 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 }
 
 // containersLocked brings the proxy containers in line with plan and returns the ids of the
-// containers it started.
-func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing []ProxyContainer, nets map[string]NetInfo, afterCreate func()) ([]string, error) {
+// containers it started that still need a post-isolation reload.
+func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing []ProxyContainer, nets map[string]NetInfo, afterCreate func(id string) bool) ([]string, error) {
 	var started []string
 	byName := map[string]ProxyContainer{}
 	ids := map[string]bool{}
@@ -774,14 +778,19 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing [
 			continue
 		}
 		m.written[id], m.served[id] = hash, p
-		started = append(started, id)
-		if prev, ok := m.served[c.ID]; have && ok && m.cfg.ReplaceGrace > 0 {
-			m.retiring[c.ID] = retiring{name: p.Name + replacedSuffix, network: prev.Network, backends: prev.Backends(),
+		if have && m.cfg.ReplaceGrace > 0 {
+			network, backends := p.Network, p.Backends()
+			if prev, ok := m.served[c.ID]; ok {
+				network, backends = prev.Network, prev.Backends()
+			}
+			m.retiring[c.ID] = retiring{name: p.Name + replacedSuffix, network: network, backends: backends,
 				until: m.now().Add(m.cfg.ReplaceGrace)}
 			m.after(m.cfg.ReplaceGrace, m.reconcileLater)
 		}
 		m.cfg.Log.Info("env proxy started", "name", p.Name, "aliases", strings.Join(p.Aliases(), ","), "reason", reason)
-		afterCreate()
+		if !afterCreate(id) {
+			started = append(started, id)
+		}
 	}
 	names := make([]string, 0, len(byName))
 	for n := range byName {

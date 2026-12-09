@@ -403,7 +403,7 @@ func TestForwarderLegacyEnvproxies(t *testing.T) {
 	h.m.Init(ctx)
 	kvOnly := redisSvc("kv", 6379, "", "100.64.0.3:1")
 	h.apply(t, "1", env("env_a", svc("db", 5432, "100.64.0.2:32001"), kvOnly), env("env_b", svc("db", 5432, "100.64.0.2:32002")))
-	if got := h.fd.takeOps(); got != "create berth-envproxy-env_a-db db; reload berth-envproxy-env_a-db" {
+	if got := h.fd.takeOps(); got != "create berth-envproxy-env_a-db db,db.agent.berth.internal; reload berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s (only the legacy env, without its Redis-only service)", got)
 	}
 	if got, _ := h.m.LegacyResolvers(ctx); len(got) != 1 || got[0].GetEnvId() != "env_a" || got[0].GetContainers() != 1 || !slices.Equal(got[0].GetInstanceIds(), []string{"ins_old"}) {
@@ -466,7 +466,7 @@ func TestForwarderOffIsHAProxyOnly(t *testing.T) {
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", svc("db", 5432, "100.64.0.2:1"), redisSvc("kv", 6379, "", "100.64.0.3:1"))}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := fd.takeOps(); got != "create berth-envproxy-env_a-db db; reload berth-envproxy-env_a-db" {
+	if got := fd.takeOps(); got != "create berth-envproxy-env_a-db db,db.agent.berth.internal; reload berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s", got)
 	}
 	if lr, _ := m.LegacyResolvers(ctx); m.Forwarder() || lr != nil || m.ContainerResolver(ctx, "berth-env_a") != nil {
@@ -695,5 +695,30 @@ func TestPlanForwardNearBackends(t *testing.T) {
 	ps, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", s)}})
 	if err != nil || len(ps) != 1 || len(ps[0].Services[0].Backends) != 3 {
 		t.Fatalf("HAProxy plan = %+v %v", ps, err)
+	}
+}
+
+// A service with a routed copy on this node is answered in its search-domain form only, with a
+// route to that copy; the bare name stays unanswered (the engine's), and no HAProxy proxy exists.
+func TestForwarderAnswersLocalServiceInSearchDomainOnly(t *testing.T) {
+	ctx := context.Background()
+	h := newFwdHarness(t, DefaultReplaceGrace, "berth-env_a")
+	h.m.Init(ctx)
+	e := env("env_a", svc("db", 5432, "100.64.0.2:32001"))
+	e.LocalServices = []*agentpb.ProxiedService{svc("api", 8080, "100.64.0.1:32002")}
+	h.apply(t, "1", e)
+	vapi, ok := h.alloc.Lookup("env_a|api")
+	if !ok {
+		t.Fatal("no VIP for the local service")
+	}
+	if r := h.routes.byKey()["env_a|api|8080"]; len(r.Backends) != 1 || r.Backends[0].String() != "100.64.0.1:32002" {
+		t.Fatalf("local route = %+v", r)
+	}
+	n, _ := h.dns.get("berth-env_a")
+	if n.Names["api.agent.berth.internal"] != vapi || n.Names["api"].IsValid() || !n.Names["db"].IsValid() {
+		t.Fatalf("names = %v", n.Names)
+	}
+	if got := h.fd.takeOps(); strings.Contains(got, "env_a-api") {
+		t.Fatalf("a local service got a proxy container: %s", got)
 	}
 }

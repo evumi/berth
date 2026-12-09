@@ -24,7 +24,7 @@ var env = map[string]string{
 func TestPlansKeepSecretsOutOfArgv(t *testing.T) {
 	ops := map[string][]string{
 		"postgres": {"status", "unfence", "fence", "promote", "follow", "proxy_pause", "proxy_resume", "proxy_primary"},
-		"mysql":    {"status", "fence", "promote", "follow", "clone", "proxy_pause", "proxy_resume"},
+		"mysql":    {"status", "fence", "promote", "follow", "clone", "proxy_pause", "proxy_resume", "proxy_offline"},
 		"redis":    {"status", "fence", "handover", "promote", "follow", "proxy_config", "probe_user"},
 		"mongodb":  {"status", "rs_sync", "promote"},
 	}
@@ -735,5 +735,19 @@ func TestFileReadsRunWithoutTheTimeoutWrapper(t *testing.T) {
 		if argv := execArgv(p.steps[0]); argv[0] != "timeout" {
 			t.Errorf("%s runs %q without the in-container timeout", op, argv)
 		}
+	}
+}
+
+func TestProxySQLOfflinePlan(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "proxy_offline", Target: "db--m2"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 {
+		t.Fatalf("steps = %d, want 1", len(p.steps))
+	}
+	want := "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname='db--m2' AND hostgroup_id=20;\nLOAD MYSQL SERVERS TO RUNTIME;\n"
+	if p.steps[0].stdin != want {
+		t.Fatalf("stdin = %q, want %q", p.steps[0].stdin, want)
 	}
 }

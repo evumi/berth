@@ -225,14 +225,19 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			e.port[a] = sv.Port
 			if a == sv.Slug {
 				e.serviceID[a] = sv.ID
-				if !core.StorageClusterMember(&sv) {
+				if !core.StorageClusterMember(&sv) && len(sv.ExtraPorts) == 0 {
 					continue
 				}
 			}
 			// Member aliases carry extra ports: a replica dials its primary by member alias. A storage
 			// cluster member is its own service, so its slug alias is a member alias too (its peers
-			// dial it on the Raft port). Any other service's slug alias never carries them.
+			// dial it on the Raft port). Any other service's slug alias carries only the ports the
+			// service declares (Service.ExtraPorts, e.g. a compose `expose`), not public TCP ports
+			// that happen to be published in ExtraBackends.
 			for cp, addr := range i.ExtraBackends {
+				if a == sv.Slug && !core.StorageClusterMember(&sv) && !slices.Contains(sv.ExtraPorts, cp) {
+					continue
+				}
 				xp, err := netip.ParseAddrPort(addr)
 				if err != nil || cp <= 0 || cp > 65535 || cp == sv.Port || xp.Addr().IsLoopback() || xp.Addr().IsUnspecified() {
 					continue
@@ -274,22 +279,21 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				names = append(names, a)
 			}
 			sort.Strings(names) // slugs are unique per project, so every alias is listed once
-			var ps []*agentpb.ProxiedService
-			for _, id := range names {
-				if e.local[node][id] {
-					continue
-				}
+			// build lists id's backends that run elsewhere (local false: the proxy entry) or on
+			// this node (local true: the routed copies a forwarder node answers
+			// `<alias>.agent.berth.internal` with); nil when there are none.
+			build := func(id string, local bool) *agentpb.ProxiedService {
 				seen := map[netip.AddrPort]bool{}
 				var bs []string
 				addrs := make([]netip.AddrPort, 0, len(e.backends[id]))
 				for _, ap := range e.backends[id] {
-					if !seen[ap] && e.nodeOf[id][ap] != node {
+					if !seen[ap] && (e.nodeOf[id][ap] == node) == local {
 						seen[ap] = true
 						addrs = append(addrs, ap)
 					}
 				}
 				if len(addrs) == 0 {
-					continue
+					return nil
 				}
 				sort.Slice(addrs, func(a, b int) bool {
 					if c := addrs[a].Addr().Compare(addrs[b].Addr()); c != 0 {
@@ -310,7 +314,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				for _, cp := range cps {
 					var xs []netip.AddrPort
 					for _, ap := range e.extra[id][cp] {
-						if e.nodeOf[id][ap] != node && !slices.Contains(xs, ap) {
+						if (e.nodeOf[id][ap] == node) == local && !slices.Contains(xs, ap) {
 							xs = append(xs, ap)
 						}
 					}
@@ -324,12 +328,31 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 					}
 					extra = append(extra, x)
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, NearBackends: near, ExtraPorts: extra, Instance: e.instance[id]})
+				return &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, NearBackends: near, ExtraPorts: extra, Instance: e.instance[id]}
+			}
+			var ps, locals []*agentpb.ProxiedService
+			for _, id := range names {
+				if e.local[node][id] {
+					// A routed copy runs here, which Docker DNS answers for the bare slug. A
+					// forwarder node also answers the search-domain form with those copies (an
+					// instance alias is dialled by the proxy of the lease, not by name).
+					// Replicated Redis slugs are routed in ps via withRedisRoutes, so they must
+					// not also appear in locals (agent Plan rejects duplicate aliases).
+					if in.Forwarder[node] && !e.instance[id] && e.serviceID[id] != "" && e.redis[id] == "" {
+						if p := build(id, true); p != nil {
+							locals = append(locals, p)
+						}
+					}
+					continue
+				}
+				if p := build(id, false); p != nil {
+					ps = append(ps, p)
+				}
 			}
 			if in.Forwarder[node] {
 				ps = withRedisRoutes(ps, node, k.env, e.redis, e.redisMembers, in)
 			}
-			if len(ps) == 0 {
+			if len(ps) == 0 && len(locals) == 0 {
 				continue
 			}
 			env := strings.ToLower(k.env)
@@ -338,6 +361,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				Network:         "berth-" + env,
 				Labels:          map[string]string{"berth.org": k.org, "berth.project": e.project, "berth.env": env},
 				Services:        ps,
+				LocalServices:   locals,
 				DnsCode:         in.Environments[k.env].DNSCode,
 				EnvironmentKind: string(in.Environments[k.env].Kind),
 			})

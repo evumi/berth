@@ -31,6 +31,10 @@ type Constraint struct {
 	// e.g. earlier rolling batches or database members that stay. They only steer spreading
 	// across regions and nodes, and only when Regions is set.
 	Existing []string
+	// Prefer are nodes that already hold the work's image (they run or last ran the service).
+	// Among candidates that spreading treats as equal, a preferred node wins over the one with
+	// more free memory; it never overrides spreading, regions or a pin.
+	Prefer []string
 }
 
 type constraintKey struct{}
@@ -39,6 +43,13 @@ type constraintKey struct{}
 func WithRegions(ctx context.Context, regions []string) context.Context {
 	c := ConstraintFrom(ctx)
 	c.Regions = slices.Clone(regions)
+	return context.WithValue(ctx, constraintKey{}, c)
+}
+
+// WithPrefer sets the nodes placement favours on ties, keeping the rest of the constraint.
+func WithPrefer(ctx context.Context, nodeIDs []string) context.Context {
+	c := ConstraintFrom(ctx)
+	c.Prefer = slices.Clone(nodeIDs)
 	return context.WithValue(ctx, constraintKey{}, c)
 }
 
@@ -144,8 +155,8 @@ func (s *Scheduler) regionErr(nodes []core.Node, only, regions []string) error {
 }
 
 // regionSpread orders candidates for region-aware placement: fewest copies in the node's
-// region, then the region listed first, then fewest copies on the node, then most free
-// memory, then id.
+// region, then the region listed first, then fewest copies on the node, then memory fit, then
+// a disk that is not low, then a preferred node, then most free memory, then id.
 type regionSpread struct {
 	rank        map[string]int
 	regionCount map[string]int
@@ -168,20 +179,14 @@ func newRegionSpread(regions []string, nodes []core.Node, existing []string) *re
 	return rs
 }
 
-func (rs *regionSpread) less(a, b core.Node, countA, countB, freeA, freeB int) bool {
+func (rs *regionSpread) less(a, b core.Node, sa, sb candidateScore) bool {
 	if ra, rb := rs.regionCount[a.Region], rs.regionCount[b.Region]; ra != rb {
 		return ra < rb
 	}
 	if ra, rb := rs.rank[a.Region], rs.rank[b.Region]; ra != rb {
 		return ra < rb
 	}
-	if countA != countB {
-		return countA < countB
-	}
-	if freeA != freeB {
-		return freeA > freeB
-	}
-	return a.ID < b.ID
+	return sa.better(sb)
 }
 
 func (rs *regionSpread) add(n core.Node, copies int) { rs.regionCount[n.Region] += copies }

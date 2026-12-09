@@ -135,7 +135,7 @@ func TestResolvePublicLogSettings(t *testing.T) {
 	e := setup(t)
 	for key, value := range map[string]string{
 		"PORT": "8080", "REDIS_PORT": "6379", "NODE_ENV": "production", "LOG_LEVEL": "info",
-		"PASSWORD": "6379", "TOKEN": "private-token", "HTTP_PORT": "not-a-port",
+		"PASSWORD": "637912", "TOKEN": "private-token", "SOME_VALUE": "not-a-port",
 	} {
 		e.set(t, e.a, "", key, value, true)
 	}
@@ -146,11 +146,40 @@ func TestResolvePublicLogSettings(t *testing.T) {
 		}
 		env, red, err := resolve(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
 		must(t, err)
-		if env["PORT"] != "8080" || env["PASSWORD"] != "6379" {
+		if env["PORT"] != "8080" || env["PASSWORD"] != "637912" {
 			t.Fatal("redaction policy changed injected values")
 		}
-		if want := []string{"private-token", "not-a-port", "6379"}; !reflect.DeepEqual(red, want) {
+		if want := []string{"private-token", "not-a-port", "637912"}; !reflect.DeepEqual(red, want) {
 			t.Fatalf("build=%v redact=%v want=%v", build, red, want)
+		}
+	}
+}
+
+// Ordinary configuration is not a redaction pattern; the same value held by a variable that is
+// not public still is.
+func TestResolveOrdinaryConfigNotRedacted(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	for key, value := range map[string]string{
+		"APP_DATA_DIR": "/home/node/.app", "DEBUG": "true", "WORKERS": "4",
+		"BACKUP_DIR": "/backups", "NOTE": "/backups", "API_KEY": "/Zm9vYmFy+bGFyZ2U=", "TOKEN": "private-token",
+	} {
+		e.set(t, e.a, "", key, value, false)
+	}
+	_, red, err := e.box.Resolve(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
+	must(t, err)
+	got := map[string]bool{}
+	for _, v := range red {
+		got[v] = true
+	}
+	for _, want := range []string{"/backups", "/Zm9vYmFy+bGFyZ2U=", "private-token"} {
+		if !got[want] {
+			t.Errorf("%q must be redacted: %v", want, red)
+		}
+	}
+	for _, not := range []string{"/home/node/.app", "true", "4"} {
+		if got[not] {
+			t.Errorf("%q must not be a redaction pattern: %v", not, red)
 		}
 	}
 }
@@ -400,5 +429,25 @@ func TestResolveSettings(t *testing.T) {
 	}
 	if _, err := e.box.ResolveSettings(ctx, e.db.Org(a.org), a.prod, e.b.svc); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("other org's service: %v", err)
+	}
+}
+
+// Dotted and dashed names are valid variables for the container but not build secret or build
+// env names (the builder refuses them), so a build never receives them.
+func TestResolveBuildSkipsNonIdentifierKeys(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	for _, key := range []string{"discovery.type", "my-key", "PLAIN"} {
+		e.set(t, e.a, "", key, "v-"+key, true)
+	}
+	env, _, err := e.box.Resolve(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
+	must(t, err)
+	if env["discovery.type"] != "v-discovery.type" || env["my-key"] != "v-my-key" {
+		t.Fatalf("runtime env lost a dotted key: %v", env)
+	}
+	build, _, err := e.box.ResolveBuild(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
+	must(t, err)
+	if len(build) != 1 || build["PLAIN"] != "v-PLAIN" {
+		t.Fatalf("build env = %v, want only PLAIN", build)
 	}
 }

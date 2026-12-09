@@ -118,3 +118,17 @@ func fromFiles(flags ...fileFlag) func(*invocation) error {
 		return nil
 	}
 }
+
+// templateSource reads --template-file and requires a template document.
+var templateSource = func() func(*invocation) error {
+	files := fromFiles(fileFlag{"template-file", "template", "template"})
+	return func(in *invocation) error {
+		if err := files(in); err != nil {
+			return err
+		}
+		if in.body["template"] == nil {
+			return errors.New("--template or --template-file is required")
+		}
+		return nil
+	}
+}()

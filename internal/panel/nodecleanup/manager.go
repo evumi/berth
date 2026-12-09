@@ -15,6 +15,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -23,6 +24,10 @@ var ErrUnavailable = errors.New("node cleanup is unavailable")
 const settingsKey = "node_cleanup.settings"
 const slotKey = "node_cleanup.last_slot"
 const resultPrefix = "node_cleanup.last."
+
+// earlyPrefix keys the last early (disk guard) image cleanup of a node. It is kept apart from the
+// scheduled run's result, which the early run never replaces.
+const earlyPrefix = "node_cleanup.early."
 
 // Store is the system-only persistence needed by maintenance.
 type Store interface {
@@ -118,11 +123,25 @@ func (r *Result) normalize() {
 	}
 }
 
+// EarlyCleanup is the last image cleanup the disk guard started on a node ahead of the schedule
+// (CleanImages), so an operator can see that it ran and what it did. Error is set when it
+// failed, was refused, or was skipped (offline node, cleanup disabled).
+type EarlyCleanup struct {
+	NodeID        string    `json:"node_id"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+	ImagesRemoved int32     `json:"images_removed"`
+	ImageBytes    int64     `json:"image_bytes"`
+	Error         string    `json:"error,omitempty"`
+}
+
 type View struct {
 	Settings Settings `json:"settings"`
 	Running  bool     `json:"running"`
 	Timezone string   `json:"timezone"`
 	Results  []Result `json:"results"`
+	// EarlyCleanups holds the last early image cleanup of each node that had one.
+	EarlyCleanups []EarlyCleanup `json:"early_cleanups"`
 }
 type Config struct {
 	Store       Store
@@ -132,14 +151,15 @@ type Config struct {
 	NodeTimeout time.Duration
 }
 type Manager struct {
-	cfg     Config
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	running bool
-	closed  bool
-	wg      sync.WaitGroup
-	storage storageCache
+	cfg         Config
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	running     bool
+	earlyActive map[string]chan struct{}
+	closed      bool
+	wg          sync.WaitGroup
+	storage     storageCache
 	// storageWait: see nodeStorage (tests shorten it).
 	storageWait time.Duration
 }
@@ -156,7 +176,7 @@ func New(ctx context.Context, c Config) *Manager {
 		c.NodeTimeout = 11 * time.Minute
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &Manager{cfg: c, ctx: ctx, cancel: cancel, storageWait: storageWait}
+	return &Manager{cfg: c, ctx: ctx, cancel: cancel, earlyActive: map[string]chan struct{}{}, storageWait: storageWait}
 }
 
 // Close cancels accepted work and waits before the application's store is closed.
@@ -238,8 +258,16 @@ func (m *Manager) Get(ctx context.Context) (*View, error) {
 	m.mu.Lock()
 	running := m.running
 	m.mu.Unlock()
-	v := &View{Settings: s, Running: running, Timezone: m.cfg.Location.String(), Results: []Result{}}
+	v := &View{Settings: s, Running: running, Timezone: m.cfg.Location.String(), Results: []Result{}, EarlyCleanups: []EarlyCleanup{}}
 	for _, n := range nodes {
+		if b, err := m.cfg.Store.SystemSetting(ctx, earlyPrefix+n.ID); err == nil {
+			var e EarlyCleanup
+			if json.Unmarshal(b, &e) == nil {
+				v.EarlyCleanups = append(v.EarlyCleanups, e)
+			}
+		} else if !errors.Is(err, core.ErrNotFound) {
+			return nil, err
+		}
 		r, err := m.result(ctx, n.ID)
 		if errors.Is(err, core.ErrNotFound) {
 			continue
@@ -250,6 +278,7 @@ func (m *Manager) Get(ctx context.Context) (*View, error) {
 		v.Results = append(v.Results, r)
 	}
 	sort.Slice(v.Results, func(i, j int) bool { return v.Results[i].NodeID < v.Results[j].NodeID })
+	sort.Slice(v.EarlyCleanups, func(i, j int) bool { return v.EarlyCleanups[i].NodeID < v.EarlyCleanups[j].NodeID })
 	return v, nil
 }
 func (m *Manager) acquire() error {
@@ -353,6 +382,100 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 	}
 }
+
+// CleanImages removes unused images from one node ahead of the scheduled cleanup, for a node
+// whose disk is nearly full. It is the same request as the scheduled run's image step, built
+// from the same keep list (live, in-flight and the last successful deployments) with the same
+// agent-side rules (images used by a container, pinned platform images and images younger than
+// an hour stay), and nothing else: no build cache, stopped containers, temp dirs or logs. The
+// agent refuses it while another cleanup runs there. It does not replace the node's stored
+// last result, which stays the scheduled run's. With node cleanup disabled it deletes nothing
+// and returns diskguard.ErrCleanupDisabled.
+func (m *Manager) CleanImages(ctx context.Context, nodeID string) error {
+	m.mu.Lock()
+	if m.closed || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return ErrUnavailable
+	}
+	if m.running || m.earlyActive[nodeID] != nil {
+		m.mu.Unlock()
+		return core.ErrConflict
+	}
+	if m.earlyActive == nil {
+		m.earlyActive = map[string]chan struct{}{}
+	}
+	ch := make(chan struct{})
+	m.earlyActive[nodeID] = ch
+	m.wg.Add(1)
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.earlyActive, nodeID)
+		close(ch)
+		m.mu.Unlock()
+		m.wg.Done()
+	}()
+	rec := EarlyCleanup{NodeID: nodeID, StartedAt: time.Now().UTC()}
+	err := m.cleanImages(ctx, nodeID, &rec)
+	rec.FinishedAt = time.Now().UTC()
+	if err != nil {
+		rec.Error = err.Error()
+	}
+	// Recorded for every attempt, so an operator sees one that failed or was skipped as well.
+	// The request's context may be cancelled with the run; the record is not.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if serr := m.save(sctx, earlyPrefix+nodeID, rec); serr != nil {
+		m.cfg.Log.Warn("record early image cleanup", "node", nodeID, "err", serr)
+	}
+	return err
+}
+
+func (m *Manager) cleanImages(ctx context.Context, nodeID string, rec *EarlyCleanup) error {
+	if m.cfg.Agents == nil || !m.cfg.Agents.Connected(nodeID) {
+		return errors.New("node is offline")
+	}
+	s, err := m.settings(ctx)
+	if err != nil {
+		return err
+	}
+	// The scheduled run's switch governs this one too: with cleanup off nothing is deleted
+	// (the node.disk_high alert still tells the operator). The request below is the scheduled
+	// run's image step, scope included (none: every unused image not in the keep list).
+	if !s.Enabled {
+		return diskguard.ErrCleanupDisabled
+	}
+	// Read at the moment of the request: an image a deployment recorded since the scheduled
+	// run's snapshot is kept too.
+	images, err := m.cfg.Store.RetainedImages(ctx, s.KeepDeployments)
+	if err != nil {
+		return fmt.Errorf("cleanup protection list: %w", err)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, m.cfg.NodeTimeout)
+	stop := context.AfterFunc(m.ctx, cancel)
+	defer stop()
+	defer cancel()
+	res, err := m.cfg.Agents.Send(callCtx, nodeID, &agentpb.PanelMessage{RequestId: fmt.Sprintf("cleanup-images-%s-%d", nodeID, time.Now().UnixNano()),
+		Cmd: &agentpb.PanelMessage_NodeCleanup{NodeCleanup: &agentpb.NodeCleanup{KeepImages: images, PruneImages: true}}})
+	if err != nil {
+		return fmt.Errorf("node cleanup request: %w", err)
+	}
+	if res == nil {
+		return errors.New("node returned no cleanup result")
+	}
+	if !res.Ok {
+		if msg := strings.TrimSpace(res.GetError()); msg != "" {
+			return errors.New(msg)
+		}
+		return errors.New("node refused image cleanup")
+	}
+	if c := res.GetNodeCleanup(); c != nil {
+		rec.ImagesRemoved, rec.ImageBytes = c.ImagesRemoved, c.ImageBytes
+		m.cfg.Log.Info("early image cleanup", "node", nodeID, "images_removed", c.ImagesRemoved, "image_bytes", c.ImageBytes)
+	}
+	return nil
+}
+
 func prefixes(scopes []store.DeployScope) []string {
 	out := make([]string, 0, len(scopes))
 	for _, s := range scopes {
@@ -380,6 +503,16 @@ func (m *Manager) execute(s Settings, slot string) {
 	}
 	req.LogMaxAgeSeconds, req.LogMaxBytes = int64(s.LogDays)*24*60*60, int64(s.LogMB)<<20
 	for _, n := range nodes {
+		m.mu.Lock()
+		earlyDone := m.earlyActive[n.ID]
+		m.mu.Unlock()
+		if earlyDone != nil {
+			select {
+			case <-earlyDone:
+			case <-m.ctx.Done():
+				return
+			}
+		}
 		r := Result{NodeID: n.ID, Status: "failed", StartedAt: time.Now().UTC()}
 		r.normalize()
 		switch {
@@ -440,7 +573,10 @@ func (m *Manager) execute(s Settings, slot string) {
 // second part (svc_<org slug>_<rand>). Three-part environment ids (env_resources_prj_<id>,
 // the project resources environment) match neither this nor the agent's form, so their
 // volumes are never deletable here.
-var volumeName = regexp.MustCompile(`^berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+//
+// An anonymous volume (an image's VOLUME declaration; the engine's 64-hex id) is deletable too
+// once it is reported as an orphan: no container mounts it and it is over an hour old.
+var volumeName = regexp.MustCompile(`^(?:berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-zA-Z0-9][a-zA-Z0-9_.-]*|[0-9a-f]{64})$`)
 
 func (m *Manager) DeleteVolume(ctx context.Context, node, name, confirm string) error {
 	if name != confirm {

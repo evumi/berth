@@ -78,6 +78,7 @@ func probePostgres(ctx context.Context, addr string, timeout time.Duration, _ st
 	}
 	switch hdr[0] {
 	case 'R', 'v': // authentication request / protocol negotiation: accepting connections
+		drainMessage(conn, hdr)
 		return nil
 	case 'E':
 		n := int(binary.BigEndian.Uint32(hdr[1:])) - 4
@@ -95,6 +96,16 @@ func probePostgres(ctx context.Context, addr string, timeout time.Duration, _ st
 		return nil
 	}
 	return fmt.Errorf("postgres: unexpected reply %q", hdr[0])
+}
+
+// drainMessage reads what is left of the message whose 5-byte header is hdr. Closing a socket
+// with unread data makes the kernel send RST, and Postgres then logs "could not receive data
+// from client: Connection reset by peer" on every probe; a close after everything was read is a
+// plain FIN, which it does not log. Best effort: the probe already has its answer.
+func drainMessage(conn net.Conn, hdr [5]byte) {
+	if n := int64(binary.BigEndian.Uint32(hdr[1:])) - 4; n > 0 && n <= maxReply {
+		_, _ = io.CopyN(io.Discard, conn, n)
+	}
 }
 
 // pgErrorFields extracts the SQLSTATE (C) and message (M) of an ErrorResponse body.

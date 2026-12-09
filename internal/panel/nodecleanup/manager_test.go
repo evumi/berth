@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -355,5 +356,264 @@ func TestLogLimitsFromOlderSettings(t *testing.T) {
 	s.data[settingsKey] = []byte(`not json`)
 	if got := LogMaxBytes(context.Background(), s); got != 0 {
 		t.Fatalf("LogMaxBytes on a bad setting = %d, want the agent default", got)
+	}
+}
+
+func TestCleanImagesIsImageOnlyAndKeepsInFlightImages(t *testing.T) {
+	m, s, a := fixture(t)
+	if err := m.Put(context.Background(), Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	s.images = []string{"app:live", "app:in-flight"}
+	if err := m.CleanImages(context.Background(), "nod_a"); err != nil {
+		t.Fatal(err)
+	}
+	if a.count() != 1 {
+		t.Fatalf("calls = %d", a.count())
+	}
+	req := a.calls[0].GetNodeCleanup()
+	if req == nil || !req.PruneImages || len(req.KeepImages) != 2 || req.KeepImages[1] != "app:in-flight" {
+		t.Fatalf("request %+v", req)
+	}
+	if req.PruneBuildCache || req.PruneStoppedContainers || req.TempDirMaxAgeSeconds != 0 || req.LogMaxAgeSeconds != 0 || req.LogMaxBytes != 0 || req.ReportOrphanVolumes {
+		t.Fatalf("early cleanup must only prune images: %+v", req)
+	}
+	if _, err := s.SystemSetting(context.Background(), resultPrefix+"nod_a"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("early cleanup replaced the scheduled run's stored result")
+	}
+	if err := m.CleanImages(context.Background(), "nod_off"); err == nil || a.count() != 1 {
+		t.Fatalf("offline node: %v, calls %d", err, a.count())
+	}
+	s.protectErr = errors.New("db")
+	if err := m.CleanImages(context.Background(), "nod_a"); err == nil || a.count() != 1 {
+		t.Fatalf("without the keep list nothing may be pruned: %v, calls %d", err, a.count())
+	}
+}
+
+func TestCleanImagesDoesNothingWhileCleanupIsDisabled(t *testing.T) {
+	m, _, a := fixture(t)
+	// Defaults: node cleanup is off.
+	if err := m.CleanImages(context.Background(), "nod_a"); !errors.Is(err, diskguard.ErrCleanupDisabled) || a.count() != 0 {
+		t.Fatalf("err %v, calls %d; want ErrCleanupDisabled and no agent request", err, a.count())
+	}
+}
+
+// The disk guard's early cleanup is visible in the view: what it removed, or why it did not run.
+func TestEarlyCleanupIsRecordedPerNode(t *testing.T) {
+	ctx := context.Background()
+	m, _, a := fixture(t)
+	if v, err := m.Get(ctx); err != nil || len(v.EarlyCleanups) != 0 {
+		t.Fatalf("before any early cleanup: %+v %v", v, err)
+	}
+	// Disabled: nothing deleted, and that is recorded.
+	if err := m.CleanImages(ctx, "nod_a"); !errors.Is(err, diskguard.ErrCleanupDisabled) {
+		t.Fatal(err)
+	}
+	v, _ := m.Get(ctx)
+	if len(v.EarlyCleanups) != 1 || v.EarlyCleanups[0].NodeID != "nod_a" || v.EarlyCleanups[0].Error != diskguard.ErrCleanupDisabled.Error() {
+		t.Fatalf("disabled attempt: %+v", v.EarlyCleanups)
+	}
+	if err := m.Put(ctx, Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{ImagesRemoved: 4, ImageBytes: 1 << 30}}}, nil
+	}
+	before := time.Now().Add(-time.Second)
+	if err := m.CleanImages(ctx, "nod_a"); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.CleanImages(ctx, "nod_off") // offline: recorded with its error
+	v, _ = m.Get(ctx)
+	if len(v.EarlyCleanups) != 2 {
+		t.Fatalf("records %+v", v.EarlyCleanups)
+	}
+	got := v.EarlyCleanups[0]
+	if got.NodeID != "nod_a" || got.ImagesRemoved != 4 || got.ImageBytes != 1<<30 || got.Error != "" || got.StartedAt.Before(before) || got.FinishedAt.Before(got.StartedAt) {
+		t.Fatalf("success record %+v", got)
+	}
+	if off := v.EarlyCleanups[1]; off.NodeID != "nod_off" || off.Error != "node is offline" {
+		t.Fatalf("offline record %+v", off)
+	}
+	// A failed agent request replaces the node's record with the error and zero counts.
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return nil, errors.New("agent gone")
+	}
+	_ = m.CleanImages(ctx, "nod_a")
+	v, _ = m.Get(ctx)
+	if got := v.EarlyCleanups[0]; got.ImagesRemoved != 0 || !strings.Contains(got.Error, "agent gone") {
+		t.Fatalf("failed record %+v", got)
+	}
+	if len(v.Results) != 0 {
+		t.Fatalf("early cleanup replaced the scheduled results: %+v", v.Results)
+	}
+	b, _ := json.Marshal(v)
+	if !strings.Contains(string(b), `"early_cleanups":[`) {
+		t.Fatalf("json %s", b)
+	}
+}
+
+func TestCleanImagesRefusesOverlapAndPreservesRecord(t *testing.T) {
+	ctx := context.Background()
+	m, _, a := fixture(t)
+	if err := m.Put(ctx, Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a successful early cleanup record that overlapping attempts must not overwrite.
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{ImagesRemoved: 2, ImageBytes: 512}}}, nil
+	}
+	if err := m.CleanImages(ctx, "nod_a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// While a scheduled/manual run is active, CleanImages returns ErrConflict and leaves the record intact.
+	schedEntered, schedRelease := make(chan struct{}), make(chan struct{})
+	a.send = func(_ context.Context, _ *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		close(schedEntered)
+		<-schedRelease
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{}}}, nil
+	}
+	if err := m.RunNow(); err != nil {
+		t.Fatal(err)
+	}
+	<-schedEntered
+	if err := m.CleanImages(ctx, "nod_a"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("CleanImages during scheduled run: err = %v, want ErrConflict", err)
+	}
+	close(schedRelease)
+	waitDone(t, m)
+	v, err := m.Get(ctx)
+	if err != nil || len(v.EarlyCleanups) != 1 || v.EarlyCleanups[0].ImagesRemoved != 2 || v.EarlyCleanups[0].Error != "" {
+		t.Fatalf("early cleanup record overwritten by overlap refusal: %+v %v", v.EarlyCleanups, err)
+	}
+
+	// Concurrent CleanImages on the same node also returns ErrConflict without overwriting.
+	earlyEntered, earlyRelease := make(chan struct{}), make(chan struct{})
+	a.send = func(_ context.Context, _ *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		close(earlyEntered)
+		<-earlyRelease
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{ImagesRemoved: 5}}}, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.CleanImages(ctx, "nod_a") }()
+	<-earlyEntered
+	if err := m.CleanImages(ctx, "nod_a"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("concurrent CleanImages: err = %v, want ErrConflict", err)
+	}
+	close(earlyRelease)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	v, err = m.Get(ctx)
+	if err != nil || len(v.EarlyCleanups) != 1 || v.EarlyCleanups[0].ImagesRemoved != 5 || v.EarlyCleanups[0].Error != "" {
+		t.Fatalf("record after concurrent CleanImages: %+v %v", v.EarlyCleanups, err)
+	}
+}
+
+func TestScheduledCleanupWaitsForActiveCleanImages(t *testing.T) {
+	ctx := context.Background()
+	m, _, a := fixture(t)
+	m.cfg.NodeTimeout = 2 * time.Second
+	if err := m.Put(ctx, Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	earlyEntered, earlyRelease := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	schedCalls := 0
+	a.send = func(_ context.Context, p *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		req := p.GetNodeCleanup()
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		isEarly := !req.ReportOrphanVolumes
+		if !isEarly {
+			schedCalls++
+		}
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}()
+		if isEarly {
+			close(earlyEntered)
+			<-earlyRelease
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{}}}, nil
+	}
+	earlyDone := make(chan error, 1)
+	go func() { earlyDone <- m.CleanImages(ctx, "nod_a") }()
+	<-earlyEntered
+	if err := m.RunNow(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	mu.Lock()
+	gotBefore := schedCalls
+	mu.Unlock()
+	if gotBefore != 0 {
+		t.Fatalf("scheduled cleanup ran while CleanImages was still in flight (%d calls)", gotBefore)
+	}
+	close(earlyRelease)
+	if err := <-earlyDone; err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, m)
+	mu.Lock()
+	defer mu.Unlock()
+	if maxInFlight != 1 || schedCalls != 1 {
+		t.Fatalf("maxInFlight=%d schedCalls=%d, want 1 and 1", maxInFlight, schedCalls)
+	}
+}
+
+func TestCloseCancelsInFlightCleanImagesAndPreservesAgentError(t *testing.T) {
+	ctx := context.Background()
+	s := &fakeStore{data: map[string][]byte{}, nodes: []core.Node{{ID: "nod_a"}}, images: []string{"app:live"}}
+	a := &fakeAgents{}
+	m := New(ctx, Config{Store: s, Agents: a, Location: time.UTC, NodeTimeout: 11 * time.Minute})
+	if err := m.Put(ctx, Settings{Enabled: true, Hour: 3, KeepDeployments: 3, LogDays: 7, LogMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Preserve agent error text verbatim when !res.Ok.
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		return &agentpb.CommandResult{Ok: false, Error: "docker daemon busy pruning"}, nil
+	}
+	err := m.CleanImages(ctx, "nod_a")
+	if err == nil || !strings.Contains(err.Error(), "docker daemon busy pruning") {
+		t.Fatalf("CleanImages error = %v, want agent error text", err)
+	}
+	v, _ := m.Get(ctx)
+	if len(v.EarlyCleanups) != 1 || !strings.Contains(v.EarlyCleanups[0].Error, "docker daemon busy pruning") {
+		t.Fatalf("recorded error = %+v", v.EarlyCleanups)
+	}
+
+	// Close cancels an in-flight CleanImages immediately instead of hanging for NodeTimeout.
+	entered := make(chan struct{})
+	a.send = func(c context.Context, _ *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		close(entered)
+		<-c.Done()
+		return nil, c.Err()
+	}
+	resCh := make(chan error, 1)
+	go func() { resCh <- m.CleanImages(context.Background(), "nod_a") }()
+	<-entered
+	start := time.Now()
+	m.Close()
+	select {
+	case err := <-resCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CleanImages after Close: %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CleanImages did not cancel on Manager.Close")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("Close took %s", time.Since(start))
 	}
 }

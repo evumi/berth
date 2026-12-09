@@ -718,7 +718,7 @@ func endMessage(e core.TerminalEnd) string {
 	case "max_duration":
 		return "the terminal was closed after 1 hour"
 	case "no_shell":
-		return "no shell was found in the container"
+		return "no shell was found in the container; GET /orgs/{org}/instances/{instance}/diagnostics shows what the engine reports about it"
 	case "not_found":
 		return "the instance's container is not running"
 	case "output_overflow":
@@ -744,8 +744,10 @@ type instanceView struct {
 	// Routed is false when an instance with a backend has no routing weight: the runtime-health
 	// check withdrew it from traffic, so "healthy" alone does not mean it serves. Absent for
 	// instances nothing is routed to (background services).
-	Routed    *bool     `json:"routed,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Routed *bool `json:"routed,omitempty"`
+	// HealthReason is why a healthy-state instance is failing right now (see core.Instance).
+	HealthReason string    `json:"health_reason,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 	// Member and Role label the instances of a replicated database: a member's ordinal and
 	// replication role, or role "proxy" (no member).
 	Member *int   `json:"member,omitempty"`
@@ -775,7 +777,7 @@ func (s *server) serviceInstances(w http.ResponseWriter, r *http.Request) {
 	nodes := map[string]*core.Node{}
 	out := make([]instanceView, 0, len(ins))
 	for _, in := range slices.Backward(ins) {
-		v := instanceView{ID: in.ID, DeploymentID: in.DeploymentID, NodeID: in.NodeID, State: in.State, CreatedAt: in.CreatedAt.UTC()}
+		v := instanceView{ID: in.ID, DeploymentID: in.DeploymentID, NodeID: in.NodeID, State: in.State, HealthReason: in.HealthReason, CreatedAt: in.CreatedAt.UTC()}
 		if in.BackendAddr != "" {
 			routed := in.Weight > 0
 			v.Routed = &routed

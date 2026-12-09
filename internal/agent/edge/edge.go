@@ -336,10 +336,16 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			}
 			bs = append(bs, &backend{addr: u.Host, weight: w, node: b.GetNodeId(), region: b.GetRegion()})
 		}
+		healthHost := strings.ToLower(strings.TrimSuffix(h.GetHealthHost(), "."))
+		if healthHost != "" && !validHost.MatchString(healthHost) {
+			s.log.Warn("edge: invalid health host skipped", "host", host, "health_host", h.GetHealthHost())
+			healthHost = ""
+		}
 		p := s.pools[host]
-		if p == nil || !p.same(bs, h.GetHealthPath()) {
+		if p == nil || !p.same(bs, h.GetHealthPath(), healthHost) {
 			old := p
 			p = newPool(bs, h.GetHealthPath())
+			p.host = healthHost
 			if old != nil {
 				p.inherit(old)
 			}

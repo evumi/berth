@@ -14,6 +14,12 @@
 // least MinLineLen bytes, trimmed of surrounding whitespace and \r, is therefore also a pattern
 // of its own, which also catches the value behind per-line prefixes (BuildKit's "#5 0.123 ").
 //
+// A Redactor sees values, not names. Callers drop what PublicLogVariable calls public, and use
+// NewSplit for the plain values of at most core.LogTokenMaxLen-1 bytes that core.SplitLogValues
+// finds only under names without a secret marker: their plain form matches only as a whole
+// token, not inside a longer run of [A-Za-z0-9_]. Everything else, and the encoded forms of
+// every value, is matched as a plain substring.
+//
 // Known limits: lines of a multi-line value shorter than MinLineLen survive; base64 of a secret embedded at a non-multiple-of-3 offset inside a larger base64
 // blob encodes differently and is not caught; percent-encoding with lower-case hex is not caught.
 package redact
@@ -23,6 +29,8 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // MinLen is the shortest secret value that is redacted.
@@ -41,23 +49,57 @@ type Redactor struct {
 	// trie states; state 0 is the root
 	next   []map[byte]int32
 	fail   []int32
-	outLen []int32    // longest pattern ending at this state (including via fail links)
-	depth  []int32    // length of the prefix this state stands for
-	root   [256]int32 // dense root transitions; most bytes of normal output stop here
+	outLen []int32           // longest substring pattern ending at this state (including via fail links)
+	tok    map[int32][]int32 // state -> lengths of whole-token-only patterns ending at this state (including via fail links)
+	depth  []int32           // length of the prefix this state stands for
+	root   [256]int32        // dense root transitions; most bytes of normal output stop here
 	maxLen int
 }
 
-// New builds a Redactor for the given secret values and their encoded forms.
-func New(values []string) *Redactor {
-	seen := map[string]struct{}{}
+// New builds a Redactor for the given secret values and their encoded forms; every form is
+// matched as a substring.
+func New(values []string) *Redactor { return NewSplit(values, nil) }
+
+// NewSplit is New with tokenOnly values (see the package comment) whose plain form matches
+// whole tokens only. A value in both lists is strict.
+func NewSplit(values, tokenOnly []string) *Redactor {
+	return NewSplitMinLen(values, tokenOnly, MinLen)
+}
+
+// NewSplitMinLen is NewSplit with an explicit minimum pattern length (clamped to >= 1).
+func NewSplitMinLen(values, tokenOnly []string, minLen int) *Redactor {
+	if minLen < 1 {
+		minLen = 1
+	}
+	seen := map[string]bool{} // pattern -> whole token only
+	add := func(p string, token bool) {
+		if old, ok := seen[p]; !ok || old && !token {
+			seen[p] = token
+		}
+	}
 	for _, v := range values {
 		for _, p := range variants(v) {
-			if len(p) >= MinLen {
-				seen[p] = struct{}{}
+			if len(p) >= minLen {
+				add(p, false)
 			}
 		}
 		for _, l := range Lines(v) {
-			seen[l] = struct{}{}
+			add(l, false)
+		}
+	}
+	for _, v := range tokenOnly {
+		if !core.LogTokenOnly(v) {
+			for _, p := range variants(v) {
+				if len(p) >= minLen {
+					add(p, false)
+				}
+			}
+			continue
+		}
+		for i, p := range variants(v) {
+			if len(p) >= minLen && (i == 0 || p != v) { // an escape that equals v is v
+				add(p, i == 0)
+			}
 		}
 	}
 	patterns := make([]string, 0, len(seen))
@@ -67,7 +109,7 @@ func New(values []string) *Redactor {
 	sort.Strings(patterns) // deterministic automaton
 	r := &Redactor{next: []map[byte]int32{{}}, fail: []int32{0}, outLen: []int32{0}, depth: []int32{0}}
 	for _, p := range patterns {
-		r.insert(p)
+		r.insertPattern(p, seen[p])
 	}
 	r.build()
 	for c := range r.root {
@@ -104,7 +146,9 @@ func variants(v string) []string {
 	}
 }
 
-func (r *Redactor) insert(p string) {
+func (r *Redactor) insert(p string) { r.insertPattern(p, false) }
+
+func (r *Redactor) insertPattern(p string, token bool) {
 	if len(r.depth) == 0 {
 		r.depth = []int32{0}
 	}
@@ -122,7 +166,12 @@ func (r *Redactor) insert(p string) {
 		}
 		s = n
 	}
-	if int32(len(p)) > r.outLen[s] {
+	if token {
+		if r.tok == nil {
+			r.tok = map[int32][]int32{}
+		}
+		r.tok[s] = append(r.tok[s], int32(len(p)))
+	} else if int32(len(p)) > r.outLen[s] {
 		r.outLen[s] = int32(len(p))
 	}
 	if len(p) > r.maxLen {
@@ -155,6 +204,9 @@ func (r *Redactor) build() {
 			if r.outLen[r.fail[n]] > r.outLen[n] {
 				r.outLen[n] = r.outLen[r.fail[n]]
 			}
+			if t := r.tok[r.fail[n]]; len(t) > 0 {
+				r.tok[n] = append(r.tok[n], t...)
+			}
 			queue = append(queue, n)
 		}
 	}
@@ -175,13 +227,16 @@ type span struct{ start, end int }
 
 // spans returns the merged, sorted byte ranges of b covered by matches.
 func (r *Redactor) spans(b []byte) []span {
-	out, _ := r.scan(b)
+	out, _ := r.scan(b, -1)
 	return out
 }
 
 // scan is spans plus the automaton state after the last byte, whose depth is the length of the
 // longest suffix of b that could still grow into a match.
-func (r *Redactor) scan(b []byte) ([]span, int32) {
+//
+// prev is the byte that precedes b (already emitted by a Stream), or -1: whole-token matches
+// need it to tell a token from the end of a longer word.
+func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
 	if r.Empty() {
 		return nil, 0
 	}
@@ -197,7 +252,17 @@ func (r *Redactor) scan(b []byte) ([]span, int32) {
 		} else {
 			r.step(&s, c)
 		}
-		if l := int(r.outLen[s]); l > 0 {
+		l := int(r.outLen[s])
+		var toks []int32
+		if r.tok != nil {
+			toks = r.tok[s]
+		}
+		for _, t := range toks {
+			if int(t) > l && i+1-int(t) >= 0 && r.tokenFits(b, i+1-int(t), i+1, prev) {
+				l = int(t)
+			}
+		}
+		if l > 0 {
 			sp := span{i + 1 - l, i + 1}
 			if k := len(out) - 1; k >= 0 && sp.start <= out[k].end {
 				if sp.start < out[k].start {
@@ -219,6 +284,19 @@ func (r *Redactor) scan(b []byte) ([]span, int32) {
 		}
 	}
 	return out, s
+}
+
+// tokenFits reports whether b[start:end] is not embedded in a longer run of word bytes. The
+// edge of b counts as a boundary, so a buffer that cuts a run only over-redacts.
+func (r *Redactor) tokenFits(b []byte, start, end, prev int) bool {
+	before, after := prev, -1
+	if start > 0 {
+		before = int(b[start-1])
+	}
+	if end < len(b) {
+		after = int(b[end])
+	}
+	return core.LogTokenFits(b[start], b[end-1], before, after)
 }
 
 func (r *Redactor) step(s *int32, c byte) {

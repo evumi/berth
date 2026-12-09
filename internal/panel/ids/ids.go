@@ -19,6 +19,7 @@ const (
 	Instance            = "ins"
 	Variable            = "var"
 	OrgVariable         = "ovr"
+	ServiceFile         = "sfl"
 	Domain              = "dom"
 	Node                = "nod"
 	JoinToken           = "jtk"

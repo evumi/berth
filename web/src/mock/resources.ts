@@ -39,6 +39,7 @@ export function mockNodeResources(): NodeResourceList {
       available: schedulable ? { cpu_milli: Math.max(0, allocatable.cpu_milli! - allocated.cpu_milli), memory_mb: Math.max(0, allocatable.memory_mb! - allocated.memory_mb) } : known ? zero() : { cpu_milli: null, memory_mb: null },
       last_seen: n.last_seen.startsWith('0001-') ? null : n.last_seen,
       capacity_reported_at: n.capacity_reported_at ?? null,
+      disk_total_mb: n.usage?.disk_total_mb || null, disk_free_mb: n.usage?.disk_total_mb ? n.usage.disk_free_mb : null,
     }
   })
   const summary: NodeResourceList['summary'] = { cpu_limit_milli: 0, hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, planning: { cpu_milli: 0, memory_mb: 0 }, planning_nodes: 0, reserve_percent: 10 }

@@ -109,7 +109,8 @@ func (s *server) validateForImport(svc *core.Service) error {
 }
 
 func (s *server) importer() *compose.Importer {
-	return &compose.Importer{Secrets: s.d.Secrets, Validate: s.validateForImport, Now: s.d.Clock}
+	return &compose.Importer{Secrets: s.d.Secrets, Validate: s.validateForImport, Now: s.d.Clock,
+		CheckPublicPorts: s.checkImportPublicPorts, AssignPublicPorts: s.assignImportPublicPorts}
 }
 
 func dryRun(r *http.Request) bool {
@@ -133,7 +134,9 @@ type importResult struct {
 	Commit      string             `json:"commit,omitempty"`
 	Deployment  *core.Deployment   `json:"deployment,omitempty"`
 	Planned     []*compose.Planned `json:"planned,omitempty"`
-	Database    *core.Service      `json:"database,omitempty"`
+	// PublicPorts: the public TCP/UDP ports created from x-berth-public-ports, with their host ports.
+	PublicPorts []compose.AllocatedPublicPort `json:"public_ports,omitempty"`
+	Database    *core.Service                 `json:"database,omitempty"`
 	// Databases and Bound report a multi-database template install: every "new" database
 	// created (Databases includes Database's own entry too) and every "existing" one bound.
 	Databases []core.Service            `json:"databases,omitempty"`
@@ -226,7 +229,7 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 	for _, c := range created {
 		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "from": "compose"})
 	}
-	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: created, Warnings: plan.Warnings}))
+	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: created, PublicPorts: plan.AllocatedPublicPorts(), Warnings: plan.Warnings}))
 }
 
 // ---------- templates ----------
@@ -252,21 +255,74 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("templates"))
 		return
 	}
-	var req struct {
-		Variables           map[string]string `json:"variables"`
-		VariableEnvironment string            `json:"variable_environment"`
-		RegistryCredentials map[string]string `json:"registry_credentials"`
-		// Databases resolves every one of the template's declared databases whose bind is not
-		// fixed to "new" (templates.Database.Bind), keyed by its env_prefix. Never a host, port
-		// or credential: ServiceID is re-read and re-validated server side (templates.Installer).
-		Databases map[string]templates.DatabaseChoice `json:"databases"`
-	}
+	var req templateInstallRequest
 	if r.ContentLength != 0 {
 		if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
 	}
+	s.runTemplateInstall(w, r, os, p, tpl, &req)
+}
+
+// templateInstallRequest is the body of a template install (catalog or custom).
+type templateInstallRequest struct {
+	Variables           map[string]string `json:"variables"`
+	VariableEnvironment string            `json:"variable_environment"`
+	RegistryCredentials map[string]string `json:"registry_credentials"`
+	// Databases resolves every one of the template's declared databases whose bind is not
+	// fixed to "new" (templates.Database.Bind), keyed by its env_prefix. Never a host, port
+	// or credential: ServiceID is re-read and re-validated server side (templates.Installer).
+	Databases map[string]templates.DatabaseChoice `json:"databases"`
+}
+
+// maxCustomTemplateBody bounds a custom install's whole body (the YAML document plus inputs).
+const maxCustomTemplateBody = 256 << 10
+
+// installCustomTemplate installs a template given as a YAML document instead of a catalog id,
+// through the same loader (strict) and installer. It is a platform admin tool: one document can
+// create several services and databases and has not passed the signed catalog's review.
+func (s *server) installCustomTemplate(w http.ResponseWriter, r *http.Request) {
+	if !s.isPlatformAdmin(r.Context(), s.user(r).ID) {
+		s.writeError(w, r, forbidden("platform admin only"))
+		return
+	}
+	os := s.org(r)
+	p, err := os.Project(r.Context(), chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Secrets == nil || s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("templates"))
+		return
+	}
+	var req struct {
+		// Template is the template document (YAML, the catalog's format).
+		Template string `json:"template"`
+		templateInstallRequest
+	}
+	if err := decode(w, r, &req, maxCustomTemplateBody); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if strings.TrimSpace(req.Template) == "" {
+		s.writeError(w, r, invalid("template", "template is required"))
+		return
+	}
+	tpl, err := templates.ParseCustom([]byte(req.Template))
+	if err != nil {
+		// The loader's own message (it never quotes variable values: the document holds none).
+		s.writeError(w, r, invalid("template", err.Error()))
+		return
+	}
+	s.runTemplateInstall(w, r, os, p, tpl, &req.templateInstallRequest)
+}
+
+// runTemplateInstall is the install shared by catalog and custom templates.
+func (s *server) runTemplateInstall(w http.ResponseWriter, r *http.Request, os store.OrgStore, p *core.Project, tpl *templates.Template, reqp *templateInstallRequest) {
+	ctx := r.Context()
+	req := *reqp
 	if len(req.Databases) > 64 {
 		s.writeError(w, r, invalid("databases", "too many database choices"))
 		return
@@ -301,7 +357,9 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		},
-		PreviewQuota: func(ctx context.Context, os store.OrgStore) error { return s.quotaChecker().CheckPreview(ctx, s.quotaOrg(os)) },
+		PreviewQuota: func(ctx context.Context, os store.OrgStore) error {
+			return s.quotaChecker().CheckPreview(ctx, s.quotaOrg(os))
+		},
 		Queue: func(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*core.Deployment, error) {
 			if s.d.Deploys == nil {
 				return nil, unavailable("deployments")
@@ -347,15 +405,18 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, c := range res.Services {
 		meta := map[string]any{"name": c.Name, "project_id": p.ID, "template": tpl.ID}
+		if tpl.Source == templates.SourceCustom {
+			meta["custom_template"] = true
+		}
 		if res.Commit != "" {
 			meta["template_commit"] = res.Commit
 		}
 		s.audit(r, os, "service.create", "service:"+c.ID, meta)
 	}
 	if res.Database != nil {
-		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
+		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID, "custom_template": tpl.Source == templates.SourceCustom})
 	}
-	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: res.Services, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment}))
+	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: res.Services, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment, PublicPorts: res.PublicPorts}))
 }
 
 // ---------- database services ----------

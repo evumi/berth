@@ -99,6 +99,7 @@ function NodeResourceDetail({ node: n }: { node: NodeResources }) {
         <dl className="grid gap-2 font-desc text-xs text-description sm:grid-cols-2">
           <div><dt>{t.resources.reported}</dt><dd className="mt-0.5 text-subtitle">{date(n.capacity_reported_at)}</dd></div>
           <div><dt>{t.resources.lastSeen}</dt><dd className="mt-0.5 text-subtitle">{date(n.last_seen)}</dd></div>
+          <div data-testid={`node-disk-${n.id}`}><dt>{t.resources.disk}</dt><dd className="mt-0.5 text-subtitle">{n.disk_total_mb ? t.resources.diskFree(resourceMemory(n.disk_free_mb ?? 0), resourceMemory(n.disk_total_mb)) : t.resources.unknown}</dd></div>
         </dl>
       </div>
     </details>

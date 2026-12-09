@@ -126,7 +126,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-9f8c0f9d35a1d9099fa679d1f8ea7e491029cb59f900c8862565cc8e0a6e3923:
+    berth-config-4fc2d70d480d512ce52402e2fd54bd67e6088064cdf9d9f6f34cc7f82ccfb787:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

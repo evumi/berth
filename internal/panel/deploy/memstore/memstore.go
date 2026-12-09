@@ -5,6 +5,7 @@ package memstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -73,6 +74,7 @@ type Store struct {
 	envs               map[string]*core.Environment
 	services           map[string]*core.Service
 	variables          map[string]*core.Variable
+	serviceFiles       map[string]*core.ServiceFile
 	orgVariables       map[string]*core.OrgVariable
 	domains            map[string]*core.Domain
 	dnsRecords         []store.OwnedDNSRecord // see dns_records.go
@@ -145,7 +147,7 @@ func New() *Store {
 		certs: map[string]*core.Certificate{}, acme: map[string]acmeToken{},
 		installs: map[string]*core.GitHubInstallation{}, projects: map[string]*core.Project{},
 		envs: map[string]*core.Environment{}, services: map[string]*core.Service{},
-		variables: map[string]*core.Variable{}, orgVariables: map[string]*core.OrgVariable{}, domains: map[string]*core.Domain{},
+		variables: map[string]*core.Variable{}, serviceFiles: map[string]*core.ServiceFile{}, orgVariables: map[string]*core.OrgVariable{}, domains: map[string]*core.Domain{},
 		deployments: map[string]*core.Deployment{}, events: map[string][]core.DeployEvent{},
 		buildLogs: map[string][]byte{}, instances: map[string]*core.Instance{},
 		orgHTTPS: map[string]*store.HTTPSConfig{}, projectHTTPS: map[string]*store.HTTPSConfig{},
@@ -983,6 +985,11 @@ func (o *orgStore) DeleteProject(ctx context.Context, id string) error {
 				delete(o.s.variables, k)
 			}
 		}
+		for k, f := range o.s.serviceFiles {
+			if f.EnvironmentID == eid {
+				delete(o.s.serviceFiles, k)
+			}
+		}
 		for k, l := range o.s.shares {
 			if l.EnvironmentID == eid {
 				delete(o.s.shares, k)
@@ -1208,6 +1215,78 @@ func (o *orgStore) DeleteVariable(ctx context.Context, id string) error {
 		return notFound("variable", id)
 	}
 	delete(o.s.variables, id)
+	return nil
+}
+
+func (o *orgStore) SetServiceFile(ctx context.Context, f *core.ServiceFile) error {
+	defer o.lock()()
+	if err := core.ValidateServiceFile(f.Path, f.Mode, f.UID, f.GID, f.Size); err != nil {
+		return fmt.Errorf("service file: %v: %w", err, core.ErrInvalid)
+	}
+	env, ok := o.s.envs[f.EnvironmentID]
+	if !ok || env.OrgID != o.org {
+		return notFound("environment", f.EnvironmentID)
+	}
+	svc, ok := o.s.services[f.ServiceID]
+	if !ok || svc.OrgID != o.org || svc.ProjectID != env.ProjectID {
+		return notFound("service", f.ServiceID)
+	}
+	var existingID string
+	set := []core.ServiceFile{*f}
+	for id, x := range o.s.serviceFiles {
+		if x.OrgID != o.org || x.EnvironmentID != f.EnvironmentID || x.ServiceID != f.ServiceID {
+			continue
+		}
+		if x.Path == f.Path {
+			existingID = id
+			continue
+		}
+		set = append(set, *x)
+	}
+	if err := core.ValidateServiceFileSet(set); err != nil {
+		return fmt.Errorf("service file: %v: %w", err, core.ErrInvalid)
+	}
+	f2 := cp(f)
+	f2.OrgID, f2.ProjectID = o.org, env.ProjectID
+	if existingID != "" {
+		f2.ID = existingID
+	} else {
+		f2.ID = fmt.Sprintf("sfl_%d", len(o.s.serviceFiles)+1)
+		for o.s.serviceFiles[f2.ID] != nil {
+			f2.ID += "x"
+		}
+	}
+	o.s.serviceFiles[f2.ID] = f2
+	f.ID, f.OrgID, f.ProjectID = f2.ID, f2.OrgID, f2.ProjectID
+	return nil
+}
+
+func (o *orgStore) ServiceFile(ctx context.Context, id string) (*core.ServiceFile, error) {
+	defer o.lock()()
+	if f, ok := o.s.serviceFiles[id]; ok && f.OrgID == o.org {
+		return cp(f), nil
+	}
+	return nil, notFound("service file", id)
+}
+
+func (o *orgStore) ServiceFiles(ctx context.Context, envID, serviceID string) ([]core.ServiceFile, error) {
+	defer o.lock()()
+	var out []core.ServiceFile
+	for _, f := range o.s.serviceFiles {
+		if f.OrgID == o.org && f.EnvironmentID == envID && f.ServiceID == serviceID {
+			out = append(out, *f)
+		}
+	}
+	slices.SortFunc(out, func(a, b core.ServiceFile) int { return cmp.Compare(a.Path, b.Path) })
+	return out, nil
+}
+
+func (o *orgStore) DeleteServiceFile(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.serviceFiles[id]; !ok || x.OrgID != o.org {
+		return notFound("service file", id)
+	}
+	delete(o.s.serviceFiles, id)
 	return nil
 }
 
@@ -1572,6 +1651,18 @@ func (o *orgStore) UpdateInstanceExtraBackends(ctx context.Context, id string, a
 	}
 	i2 := cp(x)
 	i2.ExtraBackends = maps.Clone(addrs)
+	o.s.instances[id] = i2
+	return nil
+}
+
+func (o *orgStore) SetInstanceHealthReason(ctx context.Context, id, reason string) error {
+	defer o.lock()()
+	x, ok := o.s.instances[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("instance", id)
+	}
+	i2 := cp(x)
+	i2.HealthReason = reason
 	o.s.instances[id] = i2
 	return nil
 }

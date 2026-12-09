@@ -115,7 +115,7 @@ function OrgVariableDialog({ org, projects, variable, onClose, onSaved }: {
       <div className="flex flex-col gap-4">
         <Field label={v.key} error={attempted && err === 'key' ? v.keyInvalid : undefined}>
           <Input aria-label={v.key} className="font-mono" placeholder="DATABASE_URL" disabled={!!variable} value={form.key}
-            onChange={(e) => set({ key: e.target.value.replace(/[^A-Za-z0-9_]/g, '_') })} />
+            onChange={(e) => set({ key: e.target.value })} />
         </Field>
         <Field label={v.value} hint={variable ? v.valueKeep : undefined} error={attempted && err === 'value' ? v.valueRequired : undefined}>
           <VariableValueInput compact value={form.value} onChange={(value) => set({ value })} aria-label={v.value} placeholder={variable ? `••••${variable.last4}` : ''} />

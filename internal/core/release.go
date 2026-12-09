@@ -13,7 +13,7 @@ import (
 // purpose before it escapes the policy.
 func (d *Deployment) IsRelease() bool {
 	switch d.Trigger {
-	case "config", "pr", "wake", TriggerMigrate, TriggerScale, TriggerResume:
+	case "config", "pr", "wake", TriggerMigrate, TriggerScale, TriggerResume, TriggerRestartRetry:
 		return false
 	}
 	return true
@@ -22,6 +22,11 @@ func (d *Deployment) IsRelease() bool {
 // TriggerResume is the Deployment.Trigger of resuming a paused service: the image of its last
 // live deployment starts again, with nothing rebuilt.
 const TriggerResume = "resume"
+
+// TriggerRestartRetry is the Deployment.Trigger of the one retry the panel queues for a
+// deployment a panel restart interrupted. It re-runs the same artifact (RollbackOf names the
+// interrupted deployment), so it is not a new release.
+const TriggerRestartRetry = "restart-retry"
 
 // InProgress reports whether the deployment is on its way to an outcome: queued or running,
 // and not held for approval. A held release may wait for hours, so nothing that waits for

@@ -379,6 +379,30 @@ func TestClusterReplacesOutdatedPgBouncer(t *testing.T) {
 	}
 }
 
+// The PgBouncer script tracks search_path only from PostgreSQL 18, so the proxy is told the
+// major version of the database it fronts (pgCluster runs the default version).
+func TestPostgresProxyReceivesMajorVersion(t *testing.T) {
+	e := newTestEnv(t, 1)
+	svc := pgCluster(e, "svc_major", 1)
+	e.wait(e.queue(svc.ID, nil).ID, core.DeployLive)
+	want := fmt.Sprint(databases.PostgresMajor(svc))
+	if want == "0" {
+		t.Fatal("the test service has no PostgreSQL major version")
+	}
+	n := 0
+	for _, s := range e.agents.cmds("run") {
+		if r := s.msg.GetRun(); r.GetImage() == databases.PgBouncerImage {
+			n++
+			if got := r.GetEnv()[databases.PostgresMajorEnv]; got != want {
+				t.Fatalf("proxy %s = %q, want %q", databases.PostgresMajorEnv, got, want)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("no proxy was started")
+	}
+}
+
 func TestPostgresSessionPoolSwitchover(t *testing.T) {
 	for _, members := range []int{1, 3} {
 		t.Run(fmt.Sprint(members), func(t *testing.T) {
@@ -523,6 +547,82 @@ func TestClusterRecoversPendingPromotionThatNeverHappened(t *testing.T) {
 	for _, m := range e.members("svc_pg") {
 		if m.PromotionPending {
 			t.Fatalf("member %d still pending", m.Ordinal)
+		}
+	}
+}
+
+// MySQL proxies receive BERTH_MYSQL_MEMBERS matching the active ordinals; scaling up resumes
+// newly added slots on existing proxies (OFFLINE_HARD -> ONLINE), and scaling down best-effort
+// parks removed slots back to OFFLINE_HARD without failing on older agents.
+func TestClusterMySQLSlotLifecycle(t *testing.T) {
+	e := newTestEnv(t, 3)
+	mysqlCluster(e, "svc_x", 1)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+
+	var initialMembers []string
+	for _, s := range e.agents.cmds("run") {
+		if r := s.msg.GetRun(); r.GetImage() == databases.ProxySQLImage {
+			initialMembers = append(initialMembers, r.GetEnv()[databases.MySQLMembersEnv])
+		}
+	}
+	if !slices.Equal(initialMembers, []string{"0"}) {
+		t.Fatalf("initial proxy %s = %v, want [0]", databases.MySQLMembersEnv, initialMembers)
+	}
+
+	// Scale up 1 -> 3: existing proxy gets proxy_resume for m1 and m2; new proxies get 0,1,2.
+	ctx := context.Background()
+	e.agents.reset()
+	s, err := e.st.Org(e.org).Service(ctx, "svc_x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Replicas = 3
+	if err := e.st.Org(e.org).UpdateService(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+
+	var newProxyMembers []string
+	for _, c := range e.agents.cmds("run") {
+		if r := c.msg.GetRun(); r.GetImage() == databases.ProxySQLImage {
+			newProxyMembers = append(newProxyMembers, r.GetEnv()[databases.MySQLMembersEnv])
+		}
+	}
+	if !slices.Equal(newProxyMembers, []string{"0,1,2", "0,1,2"}) {
+		t.Fatalf("new proxy %s = %v, want [0,1,2 0,1,2]", databases.MySQLMembersEnv, newProxyMembers)
+	}
+	ctrls := e.controls()
+	if !slices.Contains(ctrls, "proxy_resume>x--m1") || !slices.Contains(ctrls, "proxy_resume>x--m2") {
+		t.Fatalf("scale-up did not resume new slots on existing proxy: %v", ctrls)
+	}
+
+	// Scale down 3 -> 1 with older agents rejecting proxy_offline: must still succeed.
+	// The previous rolling deploy switched primary to member 1, so members 2 and 0 leave.
+	primaryBeforeDown := e.primaryOf("svc_x")
+	e.agents.reset()
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_offline" {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Error: "mysql does not support proxy_offline"}, nil, true
+		}
+		return nil, nil, false
+	})
+	s, _ = e.st.Org(e.org).Service(ctx, "svc_x")
+	s.Replicas = 1
+	if err := e.st.Org(e.org).UpdateService(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	downCtrls := e.controls()
+	for o := range 3 {
+		wantOp := fmt.Sprintf("proxy_offline>x--m%d", o)
+		if o == primaryBeforeDown {
+			if slices.Contains(downCtrls, wantOp) {
+				t.Fatalf("scale-down sent proxy_offline for primary %d: %v", o, downCtrls)
+			}
+			continue
+		}
+		if !slices.Contains(downCtrls, wantOp) {
+			t.Fatalf("scale-down did not send %s: %v", wantOp, downCtrls)
 		}
 	}
 }

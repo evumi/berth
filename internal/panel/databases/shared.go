@@ -101,7 +101,7 @@ func (m *Manager) existingCredentials(ctx context.Context, os store.OrgStore, db
 		return Credentials{}, false, err
 	}
 	c, ok := CredentialsFromEnv(db.Source.DatabaseKind, resolved)
-	return c, ok, nil
+	return c.serviceScoped(db.Source.DatabaseKind, vars, db.ID), ok, nil
 }
 
 // linkValues are the link variables db gives a linked service in env, provisioning the

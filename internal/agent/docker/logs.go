@@ -49,16 +49,17 @@ func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(L
 		return invalid("container does not belong to instance %s", req.GetInstanceId())
 	}
 
-	values := append([]string(nil), req.GetRedact()...)
+	strict := append([]string(nil), req.GetRedact()...)
 	r.redactMu.Lock()
-	values = append(values, r.redact[instance]...)
+	strict = append(strict, r.redact[instance]...)
 	r.redactMu.Unlock()
-	values = append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...)
 	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
 	if err != nil {
 		return err
 	}
-	red := redact.New(append(values, fv...))
+	strict = append(strict, fv...)
+	envVals := envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])
+	red := containerRedactor(strict, envVals, ins.Config.Env)
 
 	opts := client.ContainerLogsOptions{
 		ShowStdout: true, ShowStderr: true, Timestamps: true, Follow: req.GetFollow(),
@@ -97,6 +98,30 @@ func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(L
 		return fmt.Errorf("container logs: %w", err)
 	}
 	return nil
+}
+
+// splitContainerSecrets splits a container's secret values into strict (substring-matched)
+// and tokenOnly (whole-token-matched plain form, core.SplitLogValues). Non-env secrets (strict)
+// are kept strictly separate from SplitLogValues so they are never downgraded even if their
+// value happens to coincide with a short non-secret env variable.
+func splitContainerSecrets(strict, envVals, env []string) (allStrict, tokenOnly []string) {
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	envStrict, tokenOnly := core.SplitLogValues(envVals, m)
+	allStrict = make([]string, 0, len(strict)+len(envStrict))
+	allStrict = append(allStrict, strict...)
+	allStrict = append(allStrict, envStrict...)
+	return allStrict, tokenOnly
+}
+
+// containerRedactor matches strict secrets by substring and short non-secret-named env values
+// by whole token (core.SplitLogValues).
+func containerRedactor(strict, envVals, env []string) *redact.Redactor {
+	return redact.NewSplit(splitContainerSecrets(strict, envVals, env))
 }
 
 // envSecrets returns the values of the env keys listed in the redact-env label.

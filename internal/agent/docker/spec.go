@@ -180,6 +180,55 @@ func validateVolume(v *agentpb.VolumeMount) error {
 	return nil
 }
 
+// volumeIDRE is one org or service id of ownedVolumeRE's form (a service id may have a second
+// part). volumeEnvIDRE also admits three-part environment ids (env_resources_prj_<id>). Ids
+// never contain '-', so berth-<org>-<service>-<env>- is an exact prefix.
+var (
+	volumeIDRE    = regexp.MustCompile(`^[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?$`)
+	volumeEnvIDRE = regexp.MustCompile(`^[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64}){0,2}$`)
+)
+
+// checkVolumeOwners enforces deny-by-default volume ownership for service instance containers:
+// every volume mounted by a container with berth.service (or any mount carrying from_service)
+// must match ownedVolumeRE and belong to the container's own org, service (or from_service),
+// and environment (its berth.org, berth.service and berth.env labels). Even when shared via
+// from_service, the org and environment are the container's, so a preview never mounts
+// production's volume, and platform volumes (berth-buildkit-*, berth-registry-*) or foreign
+// three-part env_resources_prj_* volumes are never mounted by a service container. A container
+// without a service label and without from_service is not an instance of a service and is not
+// checked here.
+func checkVolumeOwners(req *agentpb.RunContainer) error {
+	l := req.GetLabels()
+	org, svc, env := strings.ToLower(l[LabelOrg]), strings.ToLower(l[LabelService]), strings.ToLower(l["berth.env"])
+	for _, v := range req.GetVolumes() {
+		from := strings.ToLower(v.GetFromService())
+		if svc == "" && from == "" {
+			continue
+		}
+		name := v.GetName()
+		if !ownedVolumeRE.MatchString(name) {
+			if from != "" {
+				return invalid("volume %q: a volume shared from another service must be that service's Berth volume", name)
+			}
+			return invalid("volume %q: a service container may only mount its own service's Berth volumes (or shared volumes with from_service)", name)
+		}
+		owner := svc
+		if from != "" {
+			if !volumeIDRE.MatchString(from) {
+				return invalid("volume %q: from_service must be a service id", name)
+			}
+			owner = from
+		}
+		if !volumeIDRE.MatchString(org) || !volumeIDRE.MatchString(owner) || !volumeEnvIDRE.MatchString(env) {
+			return invalid("volume %q: the container's org, service and environment labels are needed to mount it", name)
+		}
+		if !strings.HasPrefix(name, "berth-"+org+"-"+owner+"-"+env+"-") {
+			return invalid("volume %q belongs to another service, organization or environment: a container mounts its own service's volumes and the ones the panel shares with it (from_service)", name)
+		}
+	}
+	return nil
+}
+
 func validateRun(req *agentpb.RunContainer) error {
 	if req.GetInstanceId() == "" {
 		return invalid("instance_id is required")
@@ -189,6 +238,9 @@ func validateRun(req *agentpb.RunContainer) error {
 	}
 	if err := checkImageRef(req.GetImage()); err != nil {
 		return err
+	}
+	if !core.ValidRunUser(req.GetUser()) {
+		return invalid("user must be uid[:gid] or user[:group]")
 	}
 	if n := req.GetNetwork(); n != "" {
 		if err := validateNetworkName(n); err != nil {
@@ -224,6 +276,9 @@ func validateRun(req *agentpb.RunContainer) error {
 		}
 		seen[v.GetMountPath()] = true
 	}
+	if err := checkVolumeOwners(req); err != nil {
+		return err
+	}
 	if len(req.GetExternalPorts()) > 0 {
 		if req.GetNetwork() == "" {
 			return invalid("external ports need a network")
@@ -243,6 +298,12 @@ func validateRun(req *agentpb.RunContainer) error {
 		return err
 	}
 	if err := validateHealthcheck(req); err != nil {
+		return err
+	}
+	if err := validateConfigFiles(req); err != nil {
+		return err
+	}
+	if err := validateEntrypoint(req); err != nil {
 		return err
 	}
 	if len(req.GetFiles()) > 0 {
@@ -396,7 +457,15 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 		}
 	}
 
+	if len(req.GetEntrypoint()) > 0 {
+		// The service's own entrypoint; command (possibly none: the image's default command is
+		// not inherited, as in Compose) is its arguments.
+		cfg.Entrypoint = append([]string(nil), req.GetEntrypoint()...)
+		cfg.Cmd = append([]string(nil), req.GetCommand()...)
+	}
+
 	cfg.Healthcheck = healthcheck(req)
+	cfg.User = req.GetUser() // validated by validateRun; empty keeps the image's USER
 
 	host := &container.HostConfig{
 		LogConfig: logConfig(req.GetLogMaxBytes()),

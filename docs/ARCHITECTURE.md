@@ -190,6 +190,55 @@ Variables belong to (project, environment) and optionally a single service.
   The stable hostname survives renames, restarts and deployments;
   deleting and recreating the service creates a new identity. It grants no access across
   projects or environments. Nothing else is attached to the network.
+- **Name resolution.** `<slug>.agent.berth.internal` is the one name to hand to a program with
+  its own resolver (nginx, HAProxy, Envoy, some Go and Java clients: they ignore the search
+  list). It is answered by the agent's DNS only, never by an engine network alias: the engine
+  answers its aliases ahead of the agent, with its local container whatever its state (a
+  starting or draining copy included) and a long TTL (600 s on Docker). Every container's search
+  domain is `agent.berth.internal` with `ndots:15`, so the bare slug is asked as
+  `<slug>.agent.berth.internal` first. What each name gives (on a node whose agent runs the
+  forwarder, the default; see "Agent forwarder" for the others):
+  - *Bare slug, a resolver that does not use the search list.* Asked of the engine directly: the
+    node's own containers of the service (the engine alias, any state, TTL 600 s on Docker),
+    else the agent's virtual IP. This has not changed.
+  - *`<slug>.agent.berth.internal`, and the bare slug through the search list.* The agent's
+    virtual IP of the service in that environment (TTL 5 s), which forwards to the **routed**
+    copies only (healthy, weight above 0, an address). `eastwest.Compute` gives the node a
+    proxy entry (`EnvProxy.services`) while no routed copy runs on it, whose backends are the
+    routed copies on other nodes, and a local entry (`EnvProxy.local_services`) while one does,
+    whose backends are the routed copies on this node. The agent registers a local entry under
+    the search-domain name only (`Service.Local`; the vipdns table key is the full name, so the
+    bare name is not answered from it) and the forwarder dials the local container directly.
+    The virtual IP of an alias is the same whether its entry is proxy or local, so a peer
+    moving between nodes keeps the address.
+  - *During a redeploy.* A starting copy is in no entry (not routed). When the old copy drains
+    (weight 0) it leaves both kinds of entry at the next sync, and the name then follows the
+    routed copies that remain, on this node or another. A resolver that asks the engine
+    directly for the bare slug keeps getting the node's own container, whatever its state, until
+    the container stops, as before.
+  - *Programs without the search list on a node that runs no copy* reach the virtual IP too, as
+    before.
+  A node whose agent predates `local_services` ignores the field: the search-domain name then
+  reaches the agent, finds no entry for a service with a copy on the node, and the resolver
+  falls back to the bare name (engine alias). A node without the forwarder (`--forwarder off`,
+  non-root agent, no :53) has no agent DNS and no search list: its HAProxy proxy container of a
+  remote service carries `<slug>.agent.berth.internal` as a network alias next to the slug, so
+  the name resolves for a remote peer there, and for a sibling on the node itself the engine
+  knows only the bare slug and the `svc-….berth.internal` aliases (the search-domain name does
+  not resolve for a local sibling on such a node; use the bare slug). `BERTH_SERVICE_HOST` is
+  valid everywhere but is injected into the service's own container only; the variable
+  reference language has no reference to a sibling's variables (only `${{ org.NAME }}`), so the
+  hand-written search-domain name is how a compose file or template addresses a sibling.
+  - *Isolation.* The agent's DNS answers a bridge only that environment's names (`vipdns`
+    per-network tables built by `eastwest.Compute` per (org, environment, project), local
+    entries included), and a proxy's aliases live on the environment's own network
+    (`berth-<envid>`), so another project, environment or organization never resolves the name.
+  - A clustered (replicated) database follows the same rule: its slug is carried by its proxy
+    (or members), whose routed copies are the entry; a replicated Redis/Valkey keeps its
+    forwarder routes that track the primary.
+  - A copy published on a loopback address (a container created before the node joined the
+    mesh) is not listed: for such a service the search-domain name stays on the proxy entry
+    (if any) and the bare name works through the engine.
 - `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID`, and `BERTH_SERVICE_HOST` are runtime identity
   variables set by the orchestrator. One proxied service exposes its slug, short DNS name and
   legacy DNS name on the same proxy and port, rather than needing a proxy each. Local DNS keeps the existing Docker
@@ -212,7 +261,8 @@ Variables belong to (project, environment) and optionally a single service.
   environment and project. The separate, authorized shared-preview D2/KV gateways are unchanged.
 - Docker volume per (org, service, environment, volume label):
   `berth-<orgid>-<serviceid>-<envid>-<name>`, built from server-side ids only, so no two
-  services, environments or orgs ever share a volume.
+  environments or orgs ever share a volume, and two services only through an explicit share of
+  the same project environment, still named for the owner ("Shared volumes", §3).
 
 ### Project capability scopes
 
@@ -321,7 +371,14 @@ previous live deployment once the new one is live.
    engine's text stays as detail and no credential is included. The wizard's early warning is
    `POST /orgs/{org}/registry/check` (`internal/panel/registrycheck`): an anonymous token-flow
    probe through the SSRF-guarded `outbound` client, plus whether the org has a credential for the host.
-3. **starting**: the scheduler places `replicas` instances. For each, the panel sends
+3. **starting**: before placing anything, a service that is not a worker or a database waits
+   for the managed databases linked to it that have no routable instance and whose newest
+   deployment is queued or in progress (`waitLinkedDatabases`): the database's stable hostname
+   does not resolve until it has one, and an app that started earlier exits and burns the
+   engine's quick restarts. The wait is bounded by `RunTimeout`, honours cancellation, parks
+   the deployment slot only while it actually waits, and writes one timeline note when it
+   starts and one when it ends. A database with no deployment, or whose newest one failed or was
+   cancelled, is not waited for. The scheduler then places `replicas` instances. For each, the panel sends
    `RunContainer` with the image, env (decrypted variables + system variables), the env
    network, resource limits, runtime (`runsc` if the node advertises it), labels, and the
    container port. The agent publishes the container port on the node's backend address
@@ -348,8 +405,12 @@ previous live deployment once the new one is live.
    same-deployment `volume_overlap` replicas. The agent inspects the container and
    starts it under the instance lock, and only when it exited and Docker is neither running
    nor restarting it. The fresh start re-arms Docker's restart manager. The panel makes at
-   most 3 attempts per instance in 30 minutes, each waiting 4 times longer, then writes one
-   timeline note and stops until a new deployment. An explicit `docker stop` of a serving
+   most 3 attempts per instance in 30 minutes, each waiting 4 times longer but at most a
+   quarter of the window (30 s, 2 min, 7.5 min; a longer wait would let the earlier attempts
+   age out of the window, so a crash loop never ran out), then writes one timeline note, sets
+   the instance's health reason and stops until a new deployment. A service container that
+   exits with code 0 after running at least a minute is restarted after 3 s without counting
+   against these attempts (Compose's restart: unless-stopped). An explicit `docker stop` of a serving
    instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
    are never sent the command.
    After a node reboot every instance the reboot left exited is recovered, not one per
@@ -362,7 +423,9 @@ previous live deployment once the new one is live.
    started again in place; only Redis and libSQL clusters, whose replicas the panel promotes
    when a node goes away, are redeployed (one queued redeploy, unless one is queued or
    running). The agent starts a gVisor container once more when `runsc` refuses the start
-   because a killed sandbox left its overlay filestore behind. The config listener retries
+   because a killed sandbox left its overlay filestore behind. A start that fails under gVisor with
+   `exit status 128` carries a hint: runsc exits 128 when it cannot exec the container's command,
+   usually because the program is missing from the image. The config listener retries
    `EADDRNOTAVAIL` on a bridge gateway quietly for two minutes after a reboot.
    **Runtime health** (`runtime_health.go`). Every 15 seconds (`RuntimeHealthInterval`),
    bounded to four concurrent service checks, the panel checks live application instances
@@ -384,6 +447,44 @@ previous live deployment once the new one is live.
    connection failures are unknown, not application failures. Recovery occupies the service's
    deployment slot, so stop/delete waits for it and deployment cannot race it. Database cluster
    members retain their own recovery. No-port workers retain process-exit recovery.
+   **What the instance shows.** The lifecycle state stays `healthy` (recovery, routing and
+   deployments read it); `instances.health_reason` (migration 0114, `Instance.health_reason`,
+   `core.Instance.HealthReason`) says why it is not serving: runtime probe failing and traffic
+   withdrawn, kept routed only as the last replica, container exited or restarting, the restart
+   budget spent ("Automatic restarts stopped after N attempts"), or stopped outside Berth. A
+   passing probe clears it; so does a start event for an instance that has no runtime probe
+   (the "stopped outside Berth" reason, and the budget reason of an unprobed instance), and a
+   stop event during Berth's own restart of the container (`restartingTill`, ten seconds past
+   the command) is not taken for an outside stop. An instance that is not routed (no backend
+   address, or already withdrawn) gets its reason from the first failing check too. The console shows such an instance with a red dot and the reason,
+   and `runtime_status` of the service counts it as not available. Spent budgets and failing
+   instances raise the existing `UnhealthyInstances` alert hook; an instance stopped outside
+   Berth does not (it is the operator's choice).
+
+   **Clean exits.** The engine restart policy stays `on-failure` (5 retries) so a crash loop
+   ends and the panel sees it. Exit code 0 is not a failure to the engine, so Berth restarts
+   such a service container itself, within the same budget (3 per 30 minutes, then the budget
+   is spent and the instance shows its reason). Compose `restart:` is still ignored: the policy
+   is Berth's, not the file's. While a deployment is starting, the agent's start-up check
+   (`CheckHealth.restart_exited`, set by the panel; older agents ignore it and fail fast as
+   before) starts a container that exited with code 0 again, at most 3 times per check, and
+   writes "Container exited (exited (exit code 0)); restarting it (n of 3)" into the
+   deployment log. After the deployment is live, the exit event arms a recovery attempt after
+   3 s (a short wait so the stop event of `docker stop`, which often ends in code 0, arrives
+   first and cancels it); the next attempts back off as for any exit. Only a `die` event with
+   code 0 gets the short wait: an `oom` event carries no exit code and is a kill, so it waits
+   the engine's grace like any crash. The agent's `StopContainer` takes the instance lock and
+   marks the instance stopped by the panel for 5 minutes; the start-up check's clean-exit
+   restart refuses it, so a cancelled deployment's stop is not undone before the removal.
+
+   **Exits on the timeline.** Every die/oom event of a live instance is a deployment event and
+   a platform line (`system` runtime log line, prefix `[berth]`) in the service's log history,
+   at most 5 per instance per 10 minutes, then one "keeps exiting" note. An oom event and the
+   die event of the same kill are one line. Exit code 137 on a container with a memory limit is
+   worded "killed (exit code 137, usually out of memory; its container memory limit is N MB)",
+   because gVisor does not always raise the engine's OOM flag or event. That wording is used
+   only for an instance that was serving (`healthy`); an instance Berth is draining or starting
+   that ignores SIGTERM and is killed after the stop grace gets the neutral SIGKILL line.
    The API exposes current degradation separately from deployment history. Upgrade agents
    before the panel; older agents reject health-aware recovery rather than silently ignoring it.
 
@@ -403,9 +504,22 @@ previous live deployment once the new one is live.
      `NOAUTH` counts as up); MongoDB `hello` over OP_MSG, ready on `ok: 1`; libSQL has no engine
      probe, its HTTP `/health` path already answers only when sqld serves. They are network
      probes from the agent, never `docker exec`. Other services: the HTTP `path` if set (2xx/3xx;
-     redirects are not followed), else TCP. The TCP probe connects and then waits 100 ms for the
+     redirects are not followed), else TCP. The HTTP probe connects to the backend address but
+     sends the service's public hostname as `Host` (`CheckHealth.host`: the host of
+     `BERTH_PUBLIC_URL`, a custom domain first, else the generated one, read through the
+     org-scoped store), so an app that validates `Host` becomes healthy. When the app answers
+     that name with an error status, the agent repeats the request with the backend address as
+     `Host` and takes that answer: an app that was healthy before the field existed stays
+     healthy when the name is one it does not serve (a custom domain added after its last
+     deployment). A service without a
+     domain (internal services, databases, workers) sends none and the probe's `Host` is the
+     backend address. An older agent ignores the field, and an agent behind an older panel gets
+     an empty host: both keep the backend address. The ingress backend check sends the same
+     host. The TCP probe connects and then waits 100 ms for the
      peer to hang up: Docker's userland proxy accepts on a published port even when nothing
-     listens in the container yet and then closes at once, so a bare connect proved nothing. An
+     listens in the container yet and then closes at once, so a bare connect proved nothing.
+     A TCP-checked service therefore has to keep an accepted connection open for at least 100 ms
+     or speak first; one that closes every connection at once never becomes healthy. An
      agent that does not know a `probe` value (older agents, engines without one) uses the path
      or TCP. The probe's detail (shown on the timeline) is redacted on the agent with the
      container's secret values and the probe password, like its logs (rule 5): an engine error
@@ -422,6 +536,21 @@ previous live deployment once the new one is live.
      after the first seconds. `interval_seconds` is the slowest start-up probe rate, not a fixed
      wait; once an instance is healthy, steady-state checks are Traefik's (every 10 s on the
      health path, §6).
+   - **Probers.** Four things probe a running instance. All of them that Berth controls send
+     `User-Agent: berth-health/1` (`core.HealthUserAgent`), so an app can leave those requests
+     out of its access log. (1) The agent's start-up check: first probe at once, then 100 ms
+     growing 1.25x up to `interval_seconds`, timeout `timeout_seconds`, `healthy_threshold`
+     passes, until `start_timeout_seconds`. (2) The panel's runtime check through the agent
+     (`RecoverContainer`): every 15 s per instance (3 s while one is failing), timeout
+     `timeout_seconds`, one probe window of twice that timeout; routed instances need one
+     pass, withdrawn ones two; a withdrawal needs two failed checks and never takes the last
+     routed replica. Run on the instance's own node, so one prober per instance. (3) Traefik,
+     on every ingress node: every 10 s (`Options.HealthInterval`), timeout
+     `timeout_seconds`, no failure threshold (one failed check takes the server out until its
+     next pass); it sends the User-Agent through the health check's `headers`. (4) The edge
+     proxy, on every ingress node whose hosts go through it: every 10 s, timeout
+     `timeout_seconds`, three consecutive failures take a backend out, retries back off 1 s, 2 s,
+     4 s up to 10 s.
 5. **switching**: the panel updates the route table: the service's servers become the new
    instances (blue-green), a weighted mix (canary), or a growing subset (rolling, batch by
    batch: start batch → healthy → add to routes → drain matching old batch). It renders Traefik
@@ -435,7 +564,12 @@ previous live deployment once the new one is live.
    in-memory copy), so no route write from an older copy undoes an address fix, and no
    address fix undoes a route change. A canary replaces an earlier
    canary: the stable deployment keeps `100 - canary`, earlier canary instances are drained
-   and their deployment is superseded.
+   and their deployment is superseded. When no earlier version serves (the first deployment,
+   a recreate) and an ingress node has not shown the new routes yet, the deployment is not
+   marked `live` until it does, at most `ConfirmTimeout` (then it is marked live with a
+   warning; a service with no hostname does not wait at all, and a panel shutdown during the
+   wait declares live the same way, since the routes are written and the status can no longer
+   be rolled back): live before that is a window in which the entry still answers the not-ready page.
    **Rolling failures**: a batch that fails after earlier batches took traffic removes only
    itself; the serving new instances and the remaining old ones stay routed and the deployment
    is `failed` with "Partially rolled out: N new, M old serving." (never zero routed while a
@@ -450,7 +584,8 @@ previous live deployment once the new one is live.
    left serving, any routed healthy new instance is kept as well (blue-green or recreate
    crashes without a journal).
 6. **live**: after `drain_seconds` (default 30) the old instances get `StopContainer` (SIGTERM,
-   then SIGKILL after `stop_grace_seconds`) and are removed. The previous deployment becomes
+   then SIGKILL after `stop_grace_seconds`, default 10, or 30 for a service created with a volume and
+   no explicit value: stateful apps flush journals on SIGTERM) and are removed. The previous deployment becomes
    `superseded`. Old instances are never stopped while a connected ingress node that must
    confirm has not confirmed the routes that exclude them (an ingress still on the old routes
    would send traffic to a stopped container, whose host port may be reused). The wait never
@@ -492,6 +627,20 @@ previous live deployment once the new one is live.
    and recovery falls back to the store's active deployments. At startup and on every agent
    Hello the panel also stops draining (or healthy, weight 0) instances of superseded, failed
    or cancelled deployments that nothing is draining or keeping.
+
+   **One automatic retry after a panel restart** (`retryInterrupted`, `lifecycle.go`). A panel
+   upgrade restarts the panel, so recovery queues one new deployment (trigger `restart-retry`,
+   `rollback_of` = the interrupted deployment, same creator, same image or static bundle) when:
+   the interrupted deployment was not cancelled, recovery kept none of its new instances (a
+   "partially rolled out" deployment is not retried), it already had its artifact (the retry
+   reuses it through the rollback path: nothing is rebuilt and no ref is re-resolved; a local
+   image needs a recorded node), it is still the newest deployment of its service and
+   environment with nothing queued or running, the service exists and is neither paused nor
+   being deleted, and it was not itself a `restart-retry` (one retry, so a deployment that
+   crashes the panel cannot loop). Scale and migrate deployments are never retried. Both
+   deployments get a timeline event naming the other. The release policy and preview pinning
+   ran for the original and the artifact is identical, so the retry skips them
+   (`Deployment.IsRelease` is false for the trigger).
 
 **An instance is marked stopped (or failed) only once its container is stopped.** Every stop
 (drain, recreate, cleanup of a failed deployment, kept instances, preview close, service
@@ -566,6 +715,60 @@ made existing services with volumes stateful, or `volume_overlap` when they alre
 several replicas on them. On a service without volumes the flag is ignored and does not touch
 `stateful`.
 
+**Shared volumes** (`core.Volume.FromService`, `core.CheckVolumeShares`,
+`deploy/shared_volumes.go`). A service may mount a volume of another service of its project: the
+entry `{name, mount_path, from_service: <owner id>}` mounts the owner's volume `name` at the
+follower's `mount_path` (Mastodon's web and sidekiq sharing uploaded media, a worker sharing a
+web app's uploads, an init service writing a config another service reads). The model is a star:
+one owner, any number of followers; a follower mounts the volumes of one owner, never its own,
+and a service that mounts another's volume cannot have its own volumes shared (no chains). Both
+sides are image or Git services (no databases, Workers, static sites or platform services) and
+run one replica without autoscaling; a DuckDB volume is never shared. The service API and the
+compose importer apply the same rules through the org-scoped store, so an owner id of another
+organization or project is "not a service of this project".
+
+- *Naming and isolation.* A follower mounts `berth-<org>-<owner>-<env>-<name>` (with the owner's
+  Blue-Green volume generation) of the deployment's own environment, built from server-side ids
+  only: a preview pair uses the preview's volume, never production's (rule 7), and no engine
+  volume name or host path comes from the user. `VolumeMount.from_service` (field 3) names the
+  owner; the
+  agent mounts a Berth service volume only when it is the container's own service's (its
+  `berth.org`, `berth.service`, `berth.env` labels) or `from_service`'s, in the container's org
+  and environment (`docker.checkVolumeOwners`), and leaves a shared volume's ownership to its
+  owner (no Podman `U`, no new-volume chown). Agents advertise `Hello.shared_volumes` (468);
+  the registry refuses a follower's start on an older agent, which would mount it unchecked
+  ("shared volume refused: upgrade this node agent ..."). Jobs mount no volumes.
+- *Placement.* The follower runs on the owner's volume node (`run.volumeNode` via
+  `sharedVolumeNode`: the owner's pin, else the node of its newest instance with a container).
+  Before placing, `waitVolumeOwner` waits like a linked database: while an owner deployment in
+  the environment is queued or running (with the worker slot parked; at most the pull plus run
+  timeout of running time and the build timeout overall), and it re-checks the share against the
+  owner as stored now. A failed owner deployment, or none within 30 polls (services deployed
+  together queue a moment apart), fails the follower with what to do ("deploy web first"). A
+  volume node that cannot run the follower fails it ("... is on node N, which cannot run this
+  service now"); it never starts elsewhere, which would create an empty volume. A follower's own
+  volumes must be on the same node. The follower records its own pin like any service with
+  volumes, so drain, failover and region plans treat it as node-local. The owner's first
+  placement does not reserve room for its followers.
+- *Copies.* Each side keeps the per-service rules (stateful: never two copies of one service on
+  its volumes). Owner and followers mount the volume at the same time by design, so the apps
+  must tolerate that, as they do under Compose.
+- *Deletion.* Deleting an owner while a service mounts its volume is refused (409, API and
+  `Orchestrator.DeleteService`): its volumes would be removed under running followers, whose next
+  start would then be on an empty volume, and dropping their mounts silently would change other
+  services' configuration. Delete the followers, or remove the shared entry from them, first. A
+  follower's delete queues `RemoveVolumes` for its own id only (the agent removes names with its
+  `berth-<org>-<follower>-` prefix), so the owner's volume stays. A project delete removes them
+  all together.
+- *Moves and backups.* A service migration and taking a node offline refuse an owner and its
+  followers (`shareBlocker` in `offlineBlocker`): a move copies one service's volumes and stops
+  only its writers. Volume backups cover a service's own volumes; the owner's include the shared
+  one. A quiesced backup of the owner also holds and stops its followers (`holdFollowers`), and a
+  restore (`SwapVolumeGeneration`) stops them first and starts them again once the generation and
+  node are settled, so they mount the restored generation. An export names the owner by slug.
+- *Compose and templates.* A named volume several services mount is shared from the first
+  service of its group in creation order that mounts every volume the group shares (API.md).
+
 Rollback = new deployment of a previous image (no rebuild).
 
 **Deployment log** (`internal/panel/deploy/deploylog.go`). Every deployment, whatever its
@@ -582,6 +785,12 @@ the last 50 lines always sent after a failure). The panel prefixes container lin
 before the result on the same stream, so the panel drains them without waiting; an older agent
 sends none and the log has only the panel's lines. Services without a port are not health
 checked, so their log has no container output.
+
+**Deployment concurrency** (`concurrencyLimit` in `internal/panel/deploy/orchestrator.go`). The
+panel runs at most N deployments at once, on top of the per-service (one at a time) and per-node
+rules. `--deploy-concurrency` / `BERTH_DEPLOY_CONCURRENCY` (0 to 256) sets N exactly. At 0, the
+default, N is 2 per online connected node, at least 4 and at most 16, evaluated at every dispatch
+so nodes joining or leaving count at once. The queued event reports the limit in force.
 
 **Deployment log retention** (`internal/panel/deploy/retention.go`). Deployment rows are kept
 forever (history, rollback). Their build logs (`build_logs`) and timelines (`deploy_events`)
@@ -728,7 +937,7 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   orgStore, envID, serviceID)` decrypts the credential variables of a **database** service
   (only that service's own rows, only the keys `databases.CredentialKeys` lists for its engine:
   `POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD/USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`,
-  `MONGO_INITDB_ROOT_USERNAME/PASSWORD`), so members can connect from outside (§14). A value
+  `MONGO_INITDB_ROOT_USERNAME/PASSWORD/DATABASE`), so members can connect from outside (§14). A value
   the user replaced is revealed as it is now (it is still the credential). The service must
   have been **created as** that database: `services.created_database_kind` (migration 0016) is
   set by the store on insert from the source and never updated, and the reveal requires it to
@@ -739,8 +948,10 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   `ErrInvalid`; the API (`POST .../connection/reveal`, member+) rate limits it per user,
   answers `no-store` and audits `database.credentials_revealed` without values. The web keeps
   revealed values in component state only (never the query cache), masked by default.
-- System variables injected at run time: `BERTH_SERVICE`, `BERTH_ENVIRONMENT`, `PORT`,
-  `BERTH_PUBLIC_URL` (first custom domain, else generated; unset without a domain), and for
+- System variables injected at run time: `BERTH_SERVICE`, `BERTH_ENVIRONMENT`, `PORT` (the
+  service's port, injected only when the service has no `PORT` variable of its own, set or
+  inherited: it is a default, and an image that runs its own proxy in the container needs the
+  user's value), `BERTH_PUBLIC_URL` (first custom domain, else generated; unset without a domain), and for
   previews `PREVIEW_URL`, `PR_NUMBER`. System variables are not secrets and are not redacted
   (`systemEnv` in `agent/docker/spec.go`, `systemEnvKey` in `agent/jobs.go`).
   Platform variables `BERTH_CONFIG_URL` (not secret) and `BERTH_CONFIG_TOKEN` (secret, redacted)
@@ -748,11 +959,34 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20),
   `BERTH_SIGNING_SECRET` and `CRON_SECRET` (secret, redacted) by the cron wrapper when cron is
   on (§21); users cannot set `BERTH_*` keys.
+- Variable names match `^[A-Za-z_][A-Za-z0-9_.-]{0,127}$` (dots and dashes allow OpenSearch-style
+  settings such as `discovery.type`; `BERTH_*` stays reserved). They reach the container
+  unchanged. A dotted name cannot be referenced as `${KEY}` in compose interpolation, and it is
+  never passed to a build (build secrets and build env keep the identifier form).
 - Log matching excludes validated public diagnostic settings (`core.PublicLogVariable`):
   known port keys with decimal values 0–65535, standard `NODE_ENV` modes and `LOG_LEVEL` levels.
-  Unknown keys and nonstandard values stay private. A value also used by a private variable
-  remains redacted, including its encoded forms. This exception applies to runtime, build and
-  job logs; variables remain encrypted, hidden in bulk APIs and mounted as build secrets.
+  Unknown keys and nonstandard values stay private. A few narrow relaxations keep ordinary
+  configuration readable, defined once in `internal/core/log_redaction.go` (shared by the agent,
+  panel and diagnostics redactors): boolean words (`true/false/yes/no/on/off`, any case) are
+  never redacted under any name, and variables whose name carries no secret marker
+  (`core.LogSecretMarkers`, case-insensitive; exact uppercase `PWD` excluded) may be relaxed
+  only when both name and value qualify: decimal integers of at most 5 digits
+  (`LogShapePublicFor`), clean absolute paths under location-like names (`LogPathPublic`), and
+  validated connection metadata or run-mode words (`LogConnectionPublic`: safe ports, hostnames,
+  identifiers, protocols and known run modes, never URLs or credentials; bare `HOST`, `USER`,
+  `DB` and a general `_NAME` suffix do not qualify). The plain form of any other unmarked value
+  shorter than 8 bytes (`LogTokenMaxLen`) is replaced only as a whole token (`LogTokenFits`,
+  never inside a longer run of `[A-Za-z0-9_]`), while base64 and URL-encoded forms of every
+  value stay plain substring matches. A non-boolean value also held by a secret-named variable,
+  a non-public variable or a strict non-env source (git/registry/build credentials) is redacted
+  in full. Redactors see values, not names: callers drop public variables by name
+  (`PublicLogVariable`) and pass short unmarked values separately (`redact.NewSplit`,
+  `core.SplitLogValues`, panel `Redactor.Relax`); a plain value list (`redact.New`, the
+  `Redact` field the panel sends, `deploy.NewRedactor`) is all substring, so a caller without
+  names over-redacts rather than leaks. A token touching a streamed chunk edge is treated as
+  bounded there, so streaming may hide slightly more than a whole-text pass, never less. These
+  rules apply to runtime, build and job logs; variables remain encrypted, hidden in bulk APIs
+  and mounted as build secrets.
 - The agent also redacts every other non-system env value of a container; it records which env keys to
   redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
   shorter than 4 characters are not redacted (too many false positives). Output is matched per
@@ -762,6 +996,69 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   Reading existing container labels rechecks the public-setting policy. Explicit redaction
   lists remain authoritative; upgrade both panel and agents and redeploy to replace old lists.
   Previously stored redacted deployment logs cannot recover their original text.
+
+### Service config files and entrypoint
+
+A service can bring files and its own entrypoint, so apps that are configured only by a file
+(Prometheus, Gatus, PrivateBin, Etherpad) can be deployed from a template.
+
+- **Model.** `core.ServiceFile` (table `service_files`, migration 0115) belongs to one
+  (environment, service) like a variable: a preview environment starts with none (rule 7), and
+  deleting the service or environment deletes the files. Limits (`core/servicefile.go`): 16 files,
+  64 KiB each, 256 KiB per service; the path is a clean absolute path, not under `/proc`, `/sys`
+  or `/dev`, not under another file and not under one of the service's volume mounts. Unlike
+  volume mounts, `/etc` and `/usr` are allowed: nothing is mounted, the file is written into the
+  container's own filesystem. Mode defaults to 0444, owner to root.
+- **Secrecy.** The content is sealed with the org DEK (`secrets.EncryptServiceFile`, AAD
+  `berth-service-file|org|project|env|service|path`, domain-separated from variables). The API
+  returns path, mode, uid, gid, size and `updated_at`, never the content and no digest of it (a
+  hash of a small file is an offline guess oracle; a client compares `updated_at`); audit entries
+  carry path and size only. Only `Box.ResolveServiceFiles` decrypts, at deployment.
+- **Delivery.** `run.loadConfigFiles` decrypts the files of the deployment's environment once
+  per run and `appSpec` puts them in `RunContainer.config_files` (field 31) with
+  `RunContainer.entrypoint` (32). `Hello.service_config` marks an agent that understands both
+  and `RunContainer.user` (the same release); the registry refuses a start that carries any of
+  the three to an agent without it ("service config refused: upgrade this node agent"), so a
+  container never starts without its files, with the wrong entrypoint, or as the image's user
+  (often root) when the owner asked for another. Jobs are gated by `Hello.job_service_config`
+  (467), which an agent sets when it also applies them to `RunJob` containers. A service whose files the panel cannot decrypt fails its deployment.
+- **Agent.** `docker/configfiles.go` validates the same limits (it does not trust the stream),
+  builds a tar of regular files with their modes and owners (no directory entries: the engine
+  creates missing parents root-owned and leaves existing ones such as `/etc` alone) and
+  `CopyToContainer`s it at `/` into the created, stopped container, in
+  `startStopped`, before `ContainerStart`. It never sets `copyUIDGID`: with it the daemon replaces
+  every owner in the archive with the container's user (the run-as user or the image's `USER`)
+  and, on older engines, resolves that user in the host's passwd, so a declared `uid`/`gid`
+  would be ignored and a `USER` the host does not know would fail the start. The tar headers
+  carry the owners (mapped through the daemon's user namespace). This is the engine archive API only: no host path, no
+  bind mount, no shell, nothing on the node's disk. It is the same call database TLS files use
+  (`RunContainer.files`, which stays confined to `/etc/berth-tls` and still makes the command
+  the entrypoint; config files do not). A replaced instance is a new container written at
+  create time; a stopped container the engine or the runtime-health recovery restarts keeps its
+  filesystem, so its files are still there. File content is not added to the redaction list (a
+  file as a whole is not a secret value) and appears in no label, event, log line or error.
+- **Entrypoint.** `Service.Entrypoint` is an argv; the container's entrypoint is set to it and
+  `command` becomes its arguments, with no inherited image command (as in Compose). Empty keeps
+  the image's. It was refused before only because nothing modelled it: `command` was always
+  appended to the image's entrypoint; there is no security reason, since it is exec-form argv
+  like `command` (rule 1). Platform proxies' `exec_command` is unchanged.
+- **Jobs.** Predeploy and cron command jobs of a service run like `docker compose run`: the
+  job container gets the service's `user`, its `entrypoint` (the job's command becomes its
+  arguments) and its config files (`jobContainer`; a cron job decrypts them when it builds its
+  target, without writing to a deployment log). The agent validates `user`, `entrypoint` and
+  files on `RunJob` as it does on `RunContainer` and copies the files between create and start
+  (`createJob`, so both the legacy and the recoverable job path). An agent without
+  `Hello.job_service_config` is refused such a job.
+- **Databases.** A database that starts as cluster members (`databases.Replicated`: every
+  Postgres, MySQL, Redis and MongoDB, a Valkey or D2 with several members) is started from the
+  member spec, which carries no config files, so `PUT .../files` answers 422 for it instead of
+  storing files that are never written. Other databases start through the normal path and take
+  files.
+- **Sources.** The API (`PUT .../files`), compose import and templates. Compose takes top-level
+  `configs` entries with inline `content:` referenced by a service (short form at `/<name>`;
+  long form `target`, `mode`, `uid`, `gid`); `file:`, `external:` and `environment:` sources are
+  refused. `${VAR}` in `content` is interpolated with the rest of the document; `$$` is a literal
+  `$`.
 
 ## 6. Routing and certificates
 
@@ -1369,6 +1666,55 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   network argument loaded in `Info().Runtimes`; an old registration without it is repaired.
   The tagged Docker regression checks DNS, same-environment HTTP, distinct namespaces and
   blocked cross-environment DNS/IP access.
+- **Known gVisor behaviours** (investigated 2026-12-09 on Docker nodes with runsc `--network=host`
+  and Podman nodes with netstack; labels: *measured* on a real node, *source* read in the
+  gVisor, Jellyfin or .NET source, *open* not explained). None needs a platform change, and no
+  runsc flag, annotation or mount hint changes any of them.
+  - *Memory-mapped files on a volume are charged in full.* A volume is a gofer mount with
+    directfs. For a file mapping the sentry asks for the whole mapped range at first touch
+    (`Translate` in `fsimpl/gofer/regular_file.go`; the narrower
+    `limit_host_fd_translation` option exists but only code inside the sentry can set it, so no
+    runsc setting reaches it). *Measured, high confidence:* one touched page of a mapping on a
+    volume makes `/proc/meminfo` `Cached` grow by the whole map length (shared or private,
+    read-only or not, even beyond EOF; 100 GiB maps tested) until `munmap`; the container
+    filesystem and `/tmp` do not do this. The inflation alone never killed a container, and the
+    cgroup files inside the sandbox are stubs the sentry does not enforce. What kills is the host
+    cgroup OOM killer at the container's limit (the engine reports `OOMKilled`, the panel raises
+    `container.oom`): *measured, high confidence* for Meilisearch v1.60.0 (LMDB) on a volume,
+    which dies within seconds at a 1 GiB limit and runs at 1.5 GiB and above (3 GiB for ten
+    minutes; the panel's memory metric shows 1.4 to 1.9 GB real host memory there). *Open:* which
+    host memory that charge corresponds to is not explained. It matches the sentry's first
+    1352 MiB, but synthetic mappings of any size reproduce the inflated figures without
+    residency or a kill, so it may come from the application's own access pattern. It needs
+    `memory.stat` of the container's cgroup on the node. Consequences: storage engines that
+    map large files need a larger memory limit than on a plain Docker host and show inflated
+    memory figures inside the container. LMDB (Meilisearch, and apps that bundle it) is the
+    only case seen to be fatal. Idle, Meilisearch runs at 1.5 GiB; under indexing load (50,000
+    documents of about 4 KB in batches of 5,000) it was killed at 2 GiB, also with
+    `MEILI_MAX_INDEXING_MEMORY=512MiB`, and ran at 3 GiB (panel samples peaked at 2.1 to 2.4
+    GB): *measured*. Give it 3 GiB. Qdrant with `on_disk: true` and
+    ClickHouse show wildly inflated figures but were not killed; Prometheus is unaffected.
+    Without a volume (container filesystem) Meilisearch needs about 336 MiB.
+  - *Netlink route sockets cannot subscribe on Docker nodes.* With hostinet, binding a
+    `NETLINK_ROUTE` socket to any multicast group fails with `ENOTSUP` (errno 95); dumps
+    (`RTM_GETLINK`) work. *Source and measured, high confidence:* gVisor's hostinet stack does
+    not implement interface events (`pkg/sentry/socket/netlink/socket.go`, `checkMcastSupport`),
+    and Podman nodes (netstack) accept every group. Berth uses hostinet on Docker so the
+    embedded DNS stays reachable; switching to netstack would break service-to-service DNS.
+    .NET's `NetworkChange` (event handlers on `NetworkAddressChanged`) needs that
+    subscription and throws `NetworkInformationException (95)` at start-up; dotnet/runtime has
+    no switch to avoid it. Jellyfin has its own: `JELLYFIN_DetectNetworkChange=false` (*measured*:
+    12.4 healthy on Docker and Podman nodes; first-run setup and media libraries were not
+    tested). Other .NET apps need an equivalent option or cannot run on Docker nodes.
+  - *OpenSearch logs `FSService IoStats Or DeviceStats are Missing` every few seconds* (WARN with
+    a `ValidationException` stack trace from its disk usage tracker): the sandbox has no
+    `/proc/diskstats`. Harmless; Berth has no setting to hide it. *Measured* in the template
+    verification.
+  - *OpenSearch and Elasticsearch on a volume* should set `node.store.allow_mmap=false`: they
+    map index files, which gVisor charges in full (first item above). The setting is a dotted
+    environment name, which variables accept since dots and dashes became valid.
+  - *ClickHouse 26.3* exits at start-up (code 246, executable checksum check) under gVisor;
+    `skip_binary_checksum_checks` starts it (*measured* in the template verification).
 - **ACL policy** (rendered from the node list, pushed only when it changes, every 30 s and on
   node changes): one host alias per node with a verified tailnet IP; ingress nodes may reach
   workers' published port range (Docker's ephemeral range, `32768-60999`, configurable);
@@ -2002,17 +2348,24 @@ and `internal/agent/eastwest` (proxies, iptables).
   none on this one, with their container port and those instances' backend addresses (mesh
   IP:published port). Grouping is by (org, environment); a service of another org or an
   environment that would span two projects is never listed. A service with a routed local
-  instance is left to Docker DNS (a proxy alias next to it would split traffic); loopback
-  backends (single host) are skipped. A database member alias may also carry extra ports
+  instance is left to Docker DNS (a proxy alias next to it would split traffic), and a node
+  whose agent has the forwarder gets it under `EnvProxy.local_services` instead (its routed
+  local instances as backends; forwarder only, never a HAProxy proxy; see "Name resolution");
+  loopback backends (single host) are skipped. A database member alias may also carry extra ports
   (`ProxiedService.extra_ports`, e.g. D2's replication port 5001) with their own published
   backends; each gets its own HAProxy frontend in the service's proxy. Extra-port
   servers carry no active `check` (a TCP probe of a TLS listener only logs handshake errors);
   retries and redispatch still cover a failed connect. A node whose agent lacks
   `Hello.extra_ports` (rolled back) is sent its set without extra ports, with one warning per
-  node, instead of a set it would misread. A storage cluster member (below, "Storage clusters")
+  node (naming every service that declares extra ports, not only D2 and storage members),
+  instead of a set it would misread. A storage cluster member (below, "Storage clusters")
   is its own service, so its slug alias carries the Raft port 9001 the same way
   (`core.StorageClusterMember`: a storage service whose command ends in
-  `core.StorageClusterArg`); no other service's slug alias ever carries extra ports.
+  `core.StorageClusterArg`). Any other service's slug alias carries only the ports the service
+  declares in `Service.ExtraPorts` (for example a compose `expose`), so a peer on another node
+  reaches them. An address the instance publishes without the service declaring the port (a
+  public TCP port in `ExtraBackends`) is not forwarded. An agent without `Hello.extra_ports`
+  gets none of them.
 - **Instance aliases**: services with `instance_addressing` (`duckdb.PeerAddressed`; lease
   writers forward to the holder) are reachable one instance at a time. Each container carries
   the alias `<slug>--i<id>` (`duckdb.InstanceAlias`) and Berth sets `BERTH_INSTANCE_HOST` to
@@ -2029,8 +2382,33 @@ and `internal/agent/eastwest` (proxies, iptables).
   container stop/remove, and synchronously (bounded 20 s) before every `RunContainer` (the
   `eastwest.Agents` wrapper; the instance row exists by then, so a new instance can reach a
   database on another node from its first second), on node connect/disconnect/removal/mesh-IP
-  change, and every 30 s. Triggers are debounced (250 ms); syncs are serialized; a node that
-  reconnects is sent its set again.
+  change, and every 30 s. Triggers are debounced (250 ms); a node that reconnects is sent its
+  set again. The `Router` wrapper asks for the sync before the route refresh as well as after
+  it, since the table is computed from stored weights: a service that just turned live has its
+  name on its way to the other nodes while its routes are still being rendered. "Live" does not
+  wait for the push; the pre-start sync (`SyncNode`) is what makes a *new* instance see its
+  peers. A lost trigger cannot be lost for good: `Trigger` holds one buffered token, node
+  connects trigger, and the 30 s resync is the backstop.
+- **Rounds** (`Manager.sync`). Planning is serialized (`planning`): load the table, hash each
+  node's set, assign the next version. Callers that arrive while a computation runs share the
+  next one (`reqSeq`/`buildCache`: a computation that started after a request arrived answers
+  it), so the 20 `RunContainer` syncs of a mass deployment cost two computations, not twenty.
+  The computation loads 2 + (environments with live instances) + (services with live
+  instances) rows (+ the replicated Redis lookups); a batch-by-id store query would cut that
+  to a constant but needs both SQL stores and cross-tenant tests, so it is not done. Pushes run
+  per node, outside the planning lock. The periodic loop does not wait for them: each node has
+  a worker with one push in flight and one pending, which a later round replaces (versions
+  only grow per node; the agent refuses an older one), so a node that is slow or away holds up
+  neither the other nodes nor the next round and collects no goroutines. Each push has its own
+  timeout (`PushTimeout`, 2 min) and takes a slot of `MaxParallelPushes` (16). `Sync` and
+  `SyncNode` still wait for the nodes they push to, because their callers rely on the result.
+  Observability: one `east-west sync` line per round (`kind`, `queued_ms` from the oldest
+  trigger incl. debounce, `plan_wait_ms` behind the previous planner, `compute_ms`,
+  `reused_compute`, `instances`, `environments`, `services`, `nodes_pushed`, `total_ms`) and one
+  `east-west push` line per node (`waited_ms` for its previous push and a slot, `push_ms` the
+  agent's answer, `ok`). Both are Debug, and Info when any wait or push exceeds
+  `Config.SlowRound` (3 s); a failed push is a Warn naming the node. The panel has no metrics
+  registry, so these log fields are the surface.
 - **Proxies** (agent; with `db_forwarder` only for environments with legacy containers, see
   "Agent forwarder" below): per (environment, node, **service**) one system container
   `berth-envproxy-<envid>-<alias>` on `berth-<envid>` with network aliases = the service's slug
@@ -2180,6 +2558,10 @@ that is taken is not rechecked.
   a proxy IP beyond its 15-second retirement grace. Unknown search candidates get authoritative
   NXDOMAIN locally, allowing the original name to resolve through Docker for local containers
   or through upstream DNS for public names. Search candidates never reach public resolvers.
+  A service the panel lists under `EnvProxy.local_services` (a routed copy runs on this node)
+  is registered under the full name `<alias>.agent.berth.internal` only, and the table is
+  consulted for the full name first, so that form is answered with the route's virtual IP and
+  the bare name still falls through to the engine.
   The agent's DNS listens on the gateway (its UDP and TCP sockets bound to the bridge,
   `SO_BINDTODEVICE`, so it does not depend on the isolation rules), which answers the names the
   panel listed for *that bridge's* environment in `ApplyEnvProxies` (slug, stable `<svc>.<env>.berth.internal`
@@ -2785,6 +3167,33 @@ exec with a TTY (`internal/agent/docker/exec.go`). API contract in API.md "Termi
   rate) and the
   real-panel browser suite (`web/e2e-real`, against the devserver's echo shell).
 
+**Instance diagnostics (no shell needed).** The terminal answers `no_shell` for images built
+from scratch or without `/bin/sh`, which are the hardest to debug. `GET
+/orgs/{org}/instances/{instance}/diagnostics` shows what the engine reports instead, so it
+needs nothing inside the image. The panel (`internal/panel/api/diagnostics.go`) applies the
+terminal's checks (org-scoped instance, `core.CanOperateTerminal`, no database proxies, running
+instance on an online node), a per-user rate limit and an `instance.diagnostics` audit entry
+(who and which instance, never content), then sends the agent `DiagnoseInstance`
+(`agentsrv.Registry.DiagnoseInstance`, 30 s cap) and returns `core.InstanceDiagnostics` with
+`Cache-Control: no-store`. The agent (`internal/agent/docker/diagnose.go`, an optional
+`InstanceDiagnoser` on the runtime like `VolumeMeasurer`; the result is never cached) refuses
+containers that are not the named `berth.instance`, system or `berth.no_exec` ones as
+`not_found`, then reads: container inspect (state, started/finished, restart count, exit code,
+OOM flag, engine error, runtime, memory limit, mounts, published ports), image inspect (digest),
+one stats sample with the engine's previous-sample option (memory like `docker stats`, CPU as a
+rate), the engine's `top`, and the size of each service volume from the cached volume usage
+(`VolumeUsage`; the first call may not have it). Environment values are never read into the
+answer. The configured entrypoint/command, the engine's error text and the process rows go
+through the redactor of the container's logs (the `RunContainer` values, the `berth.redact-env`
+values and `berth.files` TLS file contents, not user `config_files`); if those cannot be loaded
+the three are omitted with `command_omitted: true` and a note.
+Mounts carry the target, kind (named volume, anonymous volume, tmpfs, bind), the volume's name
+and read-only flag, never a host path. The wording of the exit comes from
+`core.InstanceExitMessage`, shared with the deployment timeline. An old agent answers "unknown
+command", which the panel maps to `agent_too_old` (501) at once, not a hang. Under gVisor
+(`runsc`), `ContainerTop` is skipped because the engine lists host sandbox processes rather than
+the application's; inspect, image inspect, mounts, ports and cgroup stats remain available.
+
 **File access in gVisor containers.** Under gVisor the root filesystem lives in the sandbox,
 so Podman's archive API cannot read or write a running container (and Docker's writes to
 `/tmp` land beside the sandbox's own `/tmp`). The agent writes temporary files (the MongoDB
@@ -3198,8 +3607,15 @@ protection and toolbar".
   at most 60 s). One failed check keeps the backend: it is checked again after 1 s and leaves
   the pool after 3 consecutive failures, so a slow answer, a restart or a planned writer
   handoff is not an outage. A backend that is out is checked every second and returns on the
-  first success. With every backend out the host still answers the platform 503: an instance
-  that reports not ready may have lost its writer role, so the edge never falls back to one.
+  first success, with a backoff (1 s, 2 s, 4 s, ... never longer than the interval) instead of
+  every second. With every backend out the host still answers the platform 503 when the
+  backends were taken out by an answer ("not ready", a refused connection): an instance that
+  reports not ready may have lost its writer role, so the edge never falls back to one. When
+  every backend is out only because every failed check of its streak timed out (a busy app: a
+  module install, a CPU burst; one "not ready" answer in the streak keeps it out, and a connect
+  that never completes counts as `connect`, not `timeout`), the edge fails open and sends the request to one of them, which answers slowly by
+  itself instead of the platform page. A host the panel gave no backend still answers
+  `DEPLOYMENT_NOT_READY`. A backend that joins a table starts in the pool.
   Checks do not wait for each other, and a deployment's new table keeps the state of the
   backends that stay. Each failure up to the one that removes a backend, and its return, is
   logged with the host, the backend and a reason (`connect`, `timeout`, `status` with the
@@ -3563,10 +3979,48 @@ only a new or changed member count is checked, so an existing two-member cluster
   wait while it is empty), and for Redis the agent forwarder on every node (§11 "Agent
   forwarder": it follows the member answering `ROLE` with `master`; HAProxy proxies only while
   a legacy consumer or a node without `db_forwarder` needs them; the external TLS port is served
-  by the external-port node's dataplane, §14). MongoDB has no proxy: the slug is a seed and drivers follow the replica set; the link and revealed internal URLs name it (`replicaSet=rs0`; not for a legacy standalone container that no deployment has migrated yet, which rejects the option: `databases.RunsAsReplicaSet`), so mongosh and other clients that treat a single seed as a direct connection follow the primary too (a shared preview gateway keeps `directConnection=true`). Members are
+  by the external-port node's dataplane, §14). MongoDB has no proxy: the slug is a seed and drivers follow the replica set; the link and revealed internal URLs name it (`replicaSet=rs0`, and, for a MongoDB created with an application database, that database: `/app?authSource=admin`, `MONGO_INITDB_DATABASE` on the database service is the marker and `<PREFIX>_NAME` its value; a MongoDB without the variable keeps the URL without a database name, which drivers read as `test`; the user stays `root`; not for a legacy standalone container that no deployment has migrated yet, which rejects the option: `databases.RunsAsReplicaSet`), so mongosh and other clients that treat a single seed as a direct connection follow the primary too (a shared preview gateway keeps `directConnection=true`). Members are
   reached as `<slug>--m<k>` (`MemberAlias`; `--` never appears in a slug) through the east-west
   proxy. Proxies list every ordinal below `MaxOrdinal` up front, so adding or removing a member
-  never restarts a proxy.
+  never restarts a proxy. To keep ProxySQL's monitor from probing slots that do not exist, the
+  panel passes the active member ordinals in `BERTH_MYSQL_MEMBERS` at startup: active slots
+  start `ONLINE` and unused slots start `OFFLINE_HARD` (skipped by ProxySQL's monitor, which
+  selects servers with `status != 3`). When members are added or removed on a running cluster,
+  the orchestrator transitions slots deterministically over the admin interface with
+  `proxy_resume` (`ONLINE`) and `proxy_offline` (`OFFLINE_HARD`), keeping unused slots quiet
+  without restarting the proxy or running an in-container watcher loop.
+  ProxySQL runs with `log_unhealthy_connections=false` (the runtime health probe reads the
+  greeting and leaves without logging in, which it otherwise logs as a warning each time) and
+  `hostgroup_manager_verbose=0` (every `LOAD MYSQL SERVERS TO RUNTIME`, including the read-route
+  refresh every few minutes, otherwise dumps about 125 lines of server tables).
+  PgBouncer (1.26.1) sets `track_extra_parameters = IntervalStyle` and, only for a database on
+  PostgreSQL 18 or later, `IntervalStyle, search_path` (the panel passes the major version to the
+  proxy as `BERTH_PG_MAJOR`; an unknown version counts as 0). `IntervalStyle` is tracked by default
+  from 1.26 and named so an older image keeps tracking it. `search_path` depends on the PostgreSQL
+  version: from 18 the server reports it, so PgBouncer tracks it fully and a client's
+  `options=-c search_path=x`, a startup `search_path` and `SET search_path` all hold in transaction
+  and session pooling. On 15 to 17 the server does not report it, yet PgBouncer 1.26.1 tracks
+  `search_path` from a hard-coded list whatever `track_extra_parameters` says: a client's startup
+  `search_path` reached only a brand-new server connection, and a reused one (reset with
+  `DISCARD ALL`) kept the default because PgBouncer still believed it held the value (1 of 50
+  sequential clients, every new backend of 50 parallel ones, on 17.11; Wiki.js failed
+  intermittently), which is worse than ignoring it consistently. So on 15 to 17 `search_path`
+  is also in `ignore_startup_parameters`: `options=-c search_path=x` and a startup
+  `search_path` are ignored on every connection (measured on a PgBouncer 1.26.1 with this
+  configuration: 0 of 50 in every run shape). Use `ALTER ROLE ... SET search_path` (it applies
+  to every connection of the role and survives `DISCARD ALL`) or, in session pooling,
+  `SET search_path` (it lasts for the client's session and does not reach the next client). In
+  transaction pooling do not rely on `SET` of any session setting: on 15 to 17 it can reach
+  other clients. It ignores the startup parameters
+  `extra_float_digits`, `options`, `statement_timeout`, `idle_in_transaction_session_timeout` and
+  `lock_timeout` so clients that send them can connect; it does not apply them, and any other
+  parameter inside `options` (for example `-c statement_timeout=5000`) is ignored too, never
+  rejected: set those with `SET` after connecting or on the role. Berth has no direct, unpooled endpoint
+  of a managed PostgreSQL for services (members are reached as `<slug>--m<k>`, which only the
+  control plane and the proxies use, and which names a fixed member rather than the primary),
+  so a startup parameter other than `search_path` has no supported way through; PgBouncer
+  versions before 1.20 cannot parse `options` at all. Its start-up health check is a TCP connect (it knows no login user
+  for an engine probe).
 - **Scripts**: member and proxy commands are constant scripts; member, role and primary arrive as
   `BERTH_*` variables, credentials as the database's own variables, so no user input or secret
   is in a command line. Control operations (`DatabaseControl`: status, fence, promote, follow,
@@ -3934,6 +4388,60 @@ API contract in API.md "Deleting a service or a project".
   gone. **Backups in S3 are kept** (`[<prefix>/]<org>/<service>/<env>/...`; no new backups and no
   more retention pruning for a deleted service). The web confirmation lists the volumes that go,
   says backups are kept, names linked services and the public port, and requires the name.
+- **Image-declared volumes (anonymous).** An image's own `VOLUME` lines give the container
+  anonymous volumes the service never asked for. Every agent path that removes a service
+  container passes `RemoveVolumes` (`RemoveInstance`, `RemoveContainer`, a failed start,
+  stopped-instance cleanup, the runtime check); a recovery restarts the same container and
+  removes nothing. The volume helper containers of volume copy run an empty image and
+  declare none. The node cleanup report also lists leftovers now: an anonymous volume (64-hex
+  name) that no container mounts and that is over an hour old is an orphan, deletable on an
+  admin's confirmation (`removeOrphan`/`RemoveOrphanVolume` accept that name form only for the
+  whole-node scope, still refusing a mounted volume). When a started container has such mounts
+  that no named volume of the request covers, the agent returns their paths in
+  `RunContainerResult.image_volumes` and the deployment gets one timeline event naming the
+  paths (paths only, at most 8) and saying that data written there is lost when the instance
+  is replaced.
+- **Run-as user and the owner of a new volume** (`Service.user`, migration 0116,
+  `RunContainer.user`; `internal/agent/docker/volume_owner.go`). `user` is `uid[:gid]` or
+  `name[:group]` (`core.ValidRunUser`), set from compose `user:` or the API, empty = the
+  image's `USER`; it becomes `Config.User` of the container (a field of the engine API, no
+  shell). Nothing in the agent depends on the image's user: the health probes are TCP/HTTP from
+  outside or Docker's own exec of the configured command, log collection reads the engine's
+  log files, the terminal's exec runs as the container's configured user, and volume copy uses
+  its own helper image. An agent without `Hello.service_config` is refused a service with a
+  `user` outright (an older agent would drop the field and run the container as the image's
+  user). A new named volume is owned by root, and a mount target that does not exist in the
+  image gets no copy-up, so an image that runs as another user cannot write it. On Docker the
+  agent, between create and start, finds the volumes that did not exist before this
+  `RunContainer`, and for each whose root (read through the archive API of the created
+  container) is an empty directory owned by `0:0` it extracts a tar entry for the mount
+  directory owned by the container's user. The agent resolves the ids itself (a number needs no
+  lookup; a name is read from the container's `/etc/passwd` and `/etc/group` through the archive
+  API) and puts them in the tar header; it does not use the daemon's `copyUIDGID`, which
+  resolves the user in the daemon, not in the container: the moby sources through 28.x/29.x
+  (`daemon/archive_tarcopyoptions_unix.go`) look the name up with `idtools.LookupUser` (up to
+  27) or `moby/sys/user` in the daemon process (28 and later) against the host's passwd, and
+  only the unreleased main branch reads the container's filesystem, so a named `USER` the host
+  lacks fails and one it maps differently gets the wrong owner. Explicit ids work on every
+  engine version and are mapped through the daemon's user namespace. If the lookup or the
+  extraction fails, the failure is logged and the volume stays root-owned. Never touched: a volume that existed, one with content (Docker's copy-up of the
+  image directory already gave it the image's owner), one not owned by root, a container that
+  runs as root. Engine API only; no host path, shell or helper. On Podman the
+  archive step would be overwritten: at start libpod `fixVolumePermissions` chowns a new, empty
+  named volume to the container's user and then, unless the mount has the `U` option, chowns it
+  again to the owner of the mount target in the image (root for most images, which is the
+  `Permission denied`). So on Podman the agent sends the named volumes of a container whose
+  effective user (the service's `user`, else the image's `USER`) is not root as `Binds` entries
+  `name:/path:U` instead of `Mounts` (the compat API carries `U` only there; the name is always
+  an agent-generated volume name, never a path). A container that runs as root keeps plain
+  mounts, so images that start as root and drop privileges to the owner of their data
+  directory still get a volume owned like that directory;
+  libpod resolves the user itself and chowns only a never-used volume that is empty or just
+  copied up, so existing data and owners stay (a volume Podman already marked as chowned, for
+  example one a start before this change left root-owned, stays root-owned). Rootless Docker is
+  skipped. Failure is logged and never fails the start. A volume created
+  before this behaviour exists, or by a failed earlier start whose chown did not happen, stays
+  root-owned: run the image as root with `user: "0"` or recreate the volume.
 - **Linked services**: the link variables a deleted database set on them (`LinkKeys`) are
   removed in every environment, except a key another remaining database of the same kind also
   sets on that service. Like Railway's broken references: the linked services keep running with
@@ -3946,8 +4454,21 @@ API contract in API.md "Deleting a service or a project".
   (`checkEnv`), failing with "the service is being deleted". 2. hold the service's runs and cancel
   them, waiting for their failure handling (a start in flight is removed by instance id, a build
   is cancelled on its node); cancel queued deployments. 3. queue the data removals (volumes,
-  networks) durably for every node that ran something of it (its volume pin, live instances,
-  instances of its last 100 deployments per environment). 4. take every live instance out of the
+  networks) durably. Networks go to every node that ran something of the service (its volume
+  pin, live instances, every instance row of its last 100 deployments per environment, failed
+  ones included). **Volumes are queued on every registered node**: the records are not enough, because
+  the agent creates the named volumes before the container, so a start that failed before the
+  panel learned a container id, an instance row older than the history window, or a node the
+  service moved away from can hold volumes no row points at (the leftover volumes seen after
+  deleting projects with failed or multi-node services). The agent removes only
+  `berth-<org>-<service>-` (the ids contain no `-`, so the prefix names one service of one org),
+  so a node without any finds nothing. Only the nodes the records name (`nodesOf`) are waited for in the request;
+  the other nodes get the durable entry and their queue is flushed in the background (they are not part of
+  the report's counts), so a slow or hung node that never ran the service cannot stall a delete. The removal is sent only when the service row is gone or
+  tombstoned (`targetGone`), never for a service that lives. A node that is offline keeps the
+  durable queue entry (`removals`) and runs it on its Hello; that queue is the pending-work
+  mechanism, and the scheduled node cleanup's orphan report stays the safety net for volumes
+  that predate this (or for a node removed and re-enrolled). 4. take every live instance out of the
   routes, push, stop them in parallel; a node that is not connected is not waited for (its
   containers are queued). 5. the link hook, delete the rows, release the hold, push routes, run
   the queue on the connected nodes. A crash anywhere leaves the tombstone, and `Run` finishes the
@@ -5783,10 +6304,56 @@ only exited/dead managed deployment instances whose images are no longer protect
 job containers, BuildKit daemons, and stopped previews using a retained image. Image deletion
 retains every image used by any running or stopped container, pinned platform images, the
 panel keep list, and images created within the last hour. Deletes are non-forcing and do not
-recursively prune parents; no blanket dangling prune bypasses these guards. Docker conflicts
-are skipped. The one-hour grace period reduces the window in which a deployment created after
+recursively prune parents; no blanket dangling prune bypasses these guards. An image with several
+tags is removed tag by tag, never forced (removing it by ID is refused while more than one tag
+points at it), the image going with its last tag; an untagged image that several repositories
+reference by digest is removed reference by reference the same way, and any other untagged image
+by ID. Docker
+conflicts are skipped. The one-hour grace period reduces the window in which a deployment created after
 the panel snapshot could lose its new image; it does not make cleanup and deployment one
 transaction. Image byte totals are measured from Docker disk usage before and after cleanup.
+
+### Node disk protection
+
+Heartbeats carry `disk_total_mb` and `disk_free_mb` (an agent that reports total 0 is never
+treated as low). `internal/panel/diskguard` holds the one threshold: free below
+max(5 GiB, 10 % of the disk), but never above 25 % of it, so a small disk is not low all the
+time. Three things use it.
+
+- Placement treats a low disk as a tie-break, never a filter. Replica spreading (and, in
+  region mode, region spreading) come first; among candidates equal on those, a node with
+  enough free memory for the request wins, then a node that is not low on disk, then the node
+  that runs the service (`Constraint.Prefer`), then the most free memory. The same order holds
+  in `Place`, `Spread`, the region spread and `ReservePlace`, so a low node never collapses
+  replicas onto one node and never beats a node that fits the memory. Work pinned to one node
+  (volumes, external access, the image's only copy) has no other candidate and stays. When the
+  chosen node is low, the run adds a timeline warning (`run.warnLowDisk`).
+- The panel starts an image-only cleanup (`nodecleanup.Manager.CleanImages`) on a connected
+  worker below the threshold, only while node cleanup is enabled (Settings > node cleanup;
+  off by default). With it disabled the guard deletes nothing: it logs that cleanup is
+  disabled, and the `node.disk_high` alert is the only signal. When enabled the request is the
+  scheduled run's image step with the same scope (every unused image outside the keep list), at most once per node per 30 minutes (`diskguard.Guard`,
+  checked every minute). It sends the scheduled run's keep list (live, in-flight and the last N
+  successful deployments) and prunes images only, and does not replace the stored last result;
+  every attempt is recorded per node (time, images removed, bytes, error; system setting
+  `node_cleanup.early.<node>`) and returned as `early_cleanups` by `GET /platform/node-cleanup`.
+  The agent's rules are unchanged: an image younger than an hour stays, but the age is the
+  image's own build time (`Created`), not the time the node pulled it; an old image pulled just
+  now is protected only by the keep list, which holds every non-terminal deployment's image as
+  soon as the run records it. The existing `node.disk_high` alert (off by default) is the
+  notification; no second alert kind exists.
+- `GET /nodes/resources` returns the disk figures.
+
+Placement also prefers, among candidates that spreading treats as equal and that fit the memory
+request (same replica count, and in region mode the same region rank), the node that runs the
+service's current instance (`scheduler.Constraint.Prefer`, set by `run.place` from the old and
+leftover instances), after the disk tie-break and ahead of the node with the most free memory.
+It never overrides spreading, regions, memory fit or a pin, in `ReservePlace` as in `Place`.
+
+A queued deployment records why it waits (`Orchestrator.noteQueued`: the global concurrency
+limit with its numbers, another deployment of the same service running, or a stop/delete of the
+service in progress), once per reason. In `starting` the timeline shows the pull
+(start and end with the duration), the container creation and the wait for the health check.
 
 BuildKit cache pruning visits each organization's idle daemons (production and preview) under its preparation lock,
 skips active builds, and applies the configured per-daemon keep capacity (zero means all unused
@@ -5994,10 +6561,23 @@ recent authentication; disabling and regenerating also a valid code. A platform 
 another user's enrollment (audited, step-up, not for their own account). No secret, code or recovery
 code is logged or audited; audit entries carry only the user id.
 
+## Template format additions
+
+`category` (optional) is one of `templates.Categories`; the web picker filters by it and uses it
+for the icon of a template whose `icon` is unknown. Variables may be derived: `generate: bcrypt`
+with `from: <other variable>` (`Template.Resolve` resolves plain variables first, then derived
+ones, so a typed password is hashed too). The built-in catalog and custom installs
+(`POST .../custom-template`, platform admin) are decoded strictly; the remote catalog is decoded
+without `KnownFields` (`loadWith(fsys, false)`) because its integrity is the signed pointer plus
+the catalog sha256, and its content is already validated by the catalog repository's CI with the
+strict loader. An older panel therefore ignores fields a newer catalog adds instead of rejecting
+the whole catalog; a field with behaviour (not just metadata like `category`) still needs the
+panel to ship first.
+
 ## Template databases
 
 A compose template may declare more than one managed database (`internal/panel/templates`:
-`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind, pool_mode}`). The legacy
+`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind, pool_mode, image}`). The legacy
 singular `database` field still works unchanged: `load` normalizes it into a one-entry
 `Databases` with `env_prefix: DB, bind: new`, so every installer reads only `Databases` and the
 existing catalog templates retain their installation semantics (same services, same `DB_HOST`/`DB_PORT`/
@@ -6006,7 +6586,15 @@ template that must not collide with a declared `variables`/`project_variables` k
 key's own derived `_HOST`/.../`_DB` suffix). `bind` is `new` (install always creates a fresh
 database), `existing` (install must bind one of the project's own databases of the same kind)
 or `either` (the caller chooses). Only postgres, redis and libsql (not D2) support `existing`/`either`; any
-other kind is refused at catalog load, before it ever reaches a real install. A Git template's
+other kind is refused at catalog load, before it ever reaches a real install. `image` is
+the API's `database_custom_image` for a template: the loader checks it with `core.ValidImageRef`
+(the API's own image syntax check) and requires a digest (`name@sha256:...`) and a name outside
+`berth/`; the installer sets `Source.DatabaseCustomImage` and `Source.Image` before
+`databases.Normalize` and the API's `validateForImport` (which refuses the panel registry's
+names), so `database_version` (the default) still decides the data directory, member script and
+proxy. A template has no pull credential, so the image must be public. Binding an existing
+database (`existing`, or `either` with an existing choice) ignores `image`: that database keeps
+its own. A Git template's
 D2 database keeps its own single-`database` path entirely (`git.go`); `databases` (plural) is
 refused there.
 

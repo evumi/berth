@@ -3,6 +3,7 @@ package dbexternal
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -58,6 +59,24 @@ func TestAllowedForService(t *testing.T) {
 	}
 	if err := pol.AllowedForService(7000, []PortRange{{Min: 7000, Max: 7001}}); !errors.Is(err, ErrPortReserved) {
 		t.Fatalf("7000 should fail ErrPortReserved, got %v", err)
+	}
+}
+
+func TestAllowedForServiceMessageStatesTheRule(t *testing.T) {
+	for _, port := range []int{53, 1023, 65536} {
+		err := (Policy{}).AllowedForService(port, nil)
+		if !errors.Is(err, core.ErrInvalid) {
+			t.Fatalf("%d = %v, want ErrInvalid", port, err)
+		}
+		msg := err.Error()
+		for _, want := range []string{"20000-29999", "platform admin has allowed", "below 1024"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%d message %q misses %q", port, msg, want)
+			}
+		}
+		if strings.Contains(msg, "between 1024 and 65535") {
+			t.Errorf("%d message still states the database rule: %q", port, msg)
+		}
 	}
 }
 

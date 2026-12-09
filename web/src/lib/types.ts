@@ -111,6 +111,9 @@ export interface NodeResources {
   available: NullableResources
   last_seen: string | null
   capacity_reported_at: string | null
+  /** Data disk in MiB from the last heartbeat; null when not reported (offline node, older agent, older panel). */
+  disk_total_mb?: number | null
+  disk_free_mb?: number | null
 }
 
 export interface NodeResourceList {
@@ -358,6 +361,19 @@ export interface Volume {
   mount_path: string
   /** Database volumes: size threshold in GB, compared with usage, never enforced. */
   size_gb?: number
+  /** Id of the sibling service that owns this volume; this entry mounts the owner's volume `name`. */
+  from_service?: string
+}
+
+/** Volumes the service owns; shared entries belong to the owner, so deleting or backing up this service leaves them alone. */
+export function ownVolumes(svc: { volumes?: Volume[] }): Volume[] {
+  return (svc.volumes ?? []).filter((v) => !v.from_service)
+}
+
+/** Display name of the service that owns a shared volume entry; the id when it is not in the list. */
+export function sharedVolumeOwnerName(v: Volume, services: readonly { id: string; name: string }[]): string | undefined {
+  if (!v.from_service) return undefined
+  return services.find((s) => s.id === v.from_service)?.name ?? v.from_service
 }
 
 export interface Build {
@@ -459,6 +475,10 @@ export interface Service {
   drain_seconds: number
   stop_grace_seconds: number
   command?: string[]
+  /** Container run-as user (`uid[:gid]` or `name[:group]`); empty runs the image's USER. */
+  user?: string
+  /** Replaces the image’s entrypoint; the start command is then its arguments. Empty: the image’s. */
+  entrypoint?: string[]
   stateful: boolean
   volumes?: Volume[]
   /** Two copies may mount the volumes at once during a deploy (zero downtime). Never for databases. */
@@ -782,6 +802,8 @@ export type CreateServiceInput = Partial<
     | 'canary_percent'
     | 'resources'
     | 'command'
+    | 'user'
+    | 'entrypoint'
     | 'volumes'
     | 'stateful'
     | 'volume_overlap'
@@ -890,6 +912,8 @@ export interface Instance {
   backend_addr: string
   state: InstanceState
   weight: number
+  /** Why a healthy-state instance is failing right now (runtime probe, spent restarts, stopped outside Berth); absent when nothing is wrong. */
+  health_reason?: string
   created_at: string
 }
 
@@ -903,10 +927,61 @@ export interface ServiceInstance {
   state: 'starting' | 'healthy' | 'draining'
   /** False when an instance with a backend has no routing weight (withdrawn from traffic); absent when nothing is routed to it. */
   routed?: boolean
+  /** Why a healthy-state instance is failing right now; absent when nothing is wrong. */
+  health_reason?: string
   created_at: string
   /** Clustered databases: the member ordinal. Absent for proxies. */
   member?: number
   role?: 'primary' | 'replica' | 'syncing' | 'proxy'
+}
+
+/** GET /orgs/{org}/instances/{instance}/diagnostics: the engine's read-only view of a running instance. */
+export interface InstanceDiagnostics {
+  collected_at: string
+  /** The engine's state: running, restarting, exited, ... */
+  state: string
+  started_at?: string
+  finished_at?: string
+  restart_count: number
+  /** Last exit; present once the container has exited at least once. */
+  exit_code?: number
+  exit_message?: string
+  oom_killed: boolean
+  engine_error?: string
+  image: string
+  image_id?: string
+  repo_digests?: string[]
+  /** Redacted; `command_omitted` is true when the agent could not load the values to redact. */
+  entrypoint?: string[]
+  command?: string[]
+  command_omitted?: boolean
+  /** runsc (gVisor), runc, crun or empty. */
+  runtime?: string
+  mounts: DiagnosticMount[]
+  ports: DiagnosticPort[]
+  memory_usage_bytes?: number
+  /** 0: no memory limit. */
+  memory_limit_bytes: number
+  /** 1000 per core. */
+  cpu_milli?: number
+  process_titles?: string[]
+  processes?: string[][]
+  notes?: string[]
+}
+
+export interface DiagnosticMount {
+  target: string
+  kind: 'volume' | 'anonymous_volume' | 'tmpfs' | 'bind' | string
+  name?: string
+  read_only: boolean
+  size_bytes?: number
+}
+
+export interface DiagnosticPort {
+  container_port: number
+  protocol: string
+  /** 0 or absent: not published. */
+  host_port?: number
 }
 
 export type DatabaseMemberRole = 'primary' | 'replica' | 'syncing'
@@ -983,6 +1058,28 @@ export interface Variable {
   build_time: boolean
   updated_at: string
   updated_by?: string
+}
+
+/** A config file a service brings (metadata only; the content never leaves the server). */
+export interface ServiceFile {
+  id: string
+  environment_id: string
+  service_id: string
+  path: string
+  mode: number
+  uid: number
+  gid: number
+  size: number
+  updated_at: string
+  updated_by?: string
+}
+
+export interface ServiceFileInput {
+  path: string
+  content: string
+  mode?: number
+  uid?: number
+  gid?: number
 }
 
 export interface CopyVariablesResult {
@@ -1399,7 +1496,9 @@ export interface TemplateVariable {
   key: string
   description: LocalText
   /** Created server side when no value is given. */
-  generate?: 'password' | 'secret' | 'uuid' | 'base64'
+  generate?: 'password' | 'password_symbols' | 'secret' | 'uuid' | 'base64' | 'bcrypt'
+  /** Source variable hashed by a derived generator (bcrypt). */
+  from?: string
   default?: string
   required: boolean
 }
@@ -1414,6 +1513,8 @@ export interface Template {
   name: string
   description: LocalText
   icon: string
+  /** One of the fixed categories (template-categories.ts); absent for older catalogs. */
+  category?: string
   website?: string
   /** Compose service names. */
   services: string[]
@@ -1442,6 +1543,8 @@ export interface TemplateDatabase {
   /** "new" always creates one; "existing" must bind one of the project's own; "either": the
    * installer chooses (TemplateDatabaseChoice). Only postgres, redis and libsql support existing/either. */
   bind: 'new' | 'existing' | 'either'
+  /** Digest-pinned custom image replacing the kind's default (public only; ignored on existing bind). */
+  image?: string
 }
 
 /** POST .../templates/{t} body field `databases`, keyed by env_prefix, for every database whose
@@ -1457,12 +1560,37 @@ export interface ImportWarning {
   message: string
 }
 
+export interface PlannedFile {
+  path: string
+  mode: number
+  uid: number
+  gid: number
+  size: number
+}
+
+export interface PlannedPublicPort {
+  container_port: number
+  protocol: PublicPortProtocol
+}
+
+export interface AllocatedPublicPort {
+  service: string
+  container_port: number
+  protocol: PublicPortProtocol
+  host_port: number
+  mode: PublicPortMode
+}
+
 export interface PlannedService {
   service: Service
   /** Keys stored for the service; values are never returned. */
   variables: string[]
   depends_on?: string[]
+  /** Config files stored for the service (metadata only, never content). */
+  files?: PlannedFile[]
   compose_name: string
+  /** Public TCP/UDP ports declared via x-berth-public-ports. */
+  public_ports?: PlannedPublicPort[]
 }
 
 /** POST .../templates/{t} and .../compose; with ?dry_run=1 `services` is empty and `planned` set. */
@@ -1471,6 +1599,8 @@ export interface ImportResult {
   deployment?: Deployment
   services: Service[]
   planned?: PlannedService[]
+  /** Public TCP/UDP ports created from x-berth-public-ports, with their allocated host ports. */
+  public_ports?: AllocatedPublicPort[]
   database?: Service
   /** Every database this install created ("new"), database's own entry included. */
   databases?: Service[]
@@ -2822,11 +2952,21 @@ export interface NodeCleanupResult {
   error?: string
 }
 
+export interface NodeEarlyCleanup {
+  node_id: string
+  started_at: string
+  finished_at: string
+  images_removed: number
+  image_bytes: number
+  error?: string
+}
+
 export interface NodeCleanupState {
   settings: NodeCleanupSettings
   running: boolean
   timezone: string
   results: NodeCleanupResult[]
+  early_cleanups?: NodeEarlyCleanup[]
 }
 /** Storage page (System settings → Storage). Categories do not overlap; -1 bytes is unknown. */
 export type StorageKind =

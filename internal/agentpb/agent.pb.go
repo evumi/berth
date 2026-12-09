@@ -1115,8 +1115,20 @@ type Hello struct {
 	SandboxCheckpoint bool   `protobuf:"varint,463,opt,name=sandbox_checkpoint,json=sandboxCheckpoint,proto3" json:"sandbox_checkpoint,omitempty"`
 	CpuSignature      string `protobuf:"bytes,464,opt,name=cpu_signature,json=cpuSignature,proto3" json:"cpu_signature,omitempty"`
 	SandboxDataPort   int32  `protobuf:"varint,465,opt,name=sandbox_data_port,json=sandboxDataPort,proto3" json:"sandbox_data_port,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Understands RunContainer.config_files, RunContainer.entrypoint and RunContainer.user. An older
+	// agent would start the container without them, so the panel refuses the start instead.
+	ServiceConfig bool `protobuf:"varint,466,opt,name=service_config,json=serviceConfig,proto3" json:"service_config,omitempty"`
+	// Applies RunContainer.user, entrypoint and config_files to RunJob containers too (service_config
+	// alone covers instances). An older agent would run the job without them, so the panel refuses.
+	JobServiceConfig bool `protobuf:"varint,467,opt,name=job_service_config,json=jobServiceConfig,proto3" json:"job_service_config,omitempty"`
+	// Mounts a volume another service shares (VolumeMount.from_service) and refuses a Berth service
+	// volume that is neither the container's own service's nor named by from_service. An older
+	// agent would mount it unchecked, so the panel refuses to start a follower on it.
+	SharedVolumes bool `protobuf:"varint,468,opt,name=shared_volumes,json=sharedVolumes,proto3" json:"shared_volumes,omitempty"`
+	// Supports DiagnoseInstance (read-only engine diagnostics for an instance's container).
+	InstanceDiagnostics bool `protobuf:"varint,469,opt,name=instance_diagnostics,json=instanceDiagnostics,proto3" json:"instance_diagnostics,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1735,6 +1747,34 @@ func (x *Hello) GetSandboxDataPort() int32 {
 		return x.SandboxDataPort
 	}
 	return 0
+}
+
+func (x *Hello) GetServiceConfig() bool {
+	if x != nil {
+		return x.ServiceConfig
+	}
+	return false
+}
+
+func (x *Hello) GetJobServiceConfig() bool {
+	if x != nil {
+		return x.JobServiceConfig
+	}
+	return false
+}
+
+func (x *Hello) GetSharedVolumes() bool {
+	if x != nil {
+		return x.SharedVolumes
+	}
+	return false
+}
+
+func (x *Hello) GetInstanceDiagnostics() bool {
+	if x != nil {
+		return x.InstanceDiagnostics
+	}
+	return false
 }
 
 type RunningJob struct {
@@ -3786,6 +3826,7 @@ type CommandResult struct {
 	//	*CommandResult_StartSandbox
 	//	*CommandResult_SandboxProcess
 	//	*CommandResult_SandboxCode
+	//	*CommandResult_DiagnoseInstance
 	Result        isCommandResult_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4270,6 +4311,15 @@ func (x *CommandResult) GetSandboxCode() *SandboxCodeResult {
 	return nil
 }
 
+func (x *CommandResult) GetDiagnoseInstance() *DiagnoseInstanceResult {
+	if x != nil {
+		if x, ok := x.Result.(*CommandResult_DiagnoseInstance); ok {
+			return x.DiagnoseInstance
+		}
+	}
+	return nil
+}
+
 type isCommandResult_Result interface {
 	isCommandResult_Result()
 }
@@ -4458,6 +4508,10 @@ type CommandResult_SandboxCode struct {
 	SandboxCode *SandboxCodeResult `protobuf:"bytes,90,opt,name=sandbox_code,json=sandboxCode,proto3,oneof"`
 }
 
+type CommandResult_DiagnoseInstance struct {
+	DiagnoseInstance *DiagnoseInstanceResult `protobuf:"bytes,91,opt,name=diagnose_instance,json=diagnoseInstance,proto3,oneof"`
+}
+
 func (*CommandResult_Run) isCommandResult_Result() {}
 
 func (*CommandResult_Build) isCommandResult_Result() {}
@@ -4550,6 +4604,479 @@ func (*CommandResult_SandboxProcess) isCommandResult_Result() {}
 
 func (*CommandResult_SandboxCode) isCommandResult_Result() {}
 
+func (*CommandResult_DiagnoseInstance) isCommandResult_Result() {}
+
+// DiagnoseInstance asks for what the container engine reports about one service instance's
+// container: state, image, configured command, mounts, ports, memory, CPU and processes. Read
+// only and nothing runs inside the container, so it works for images without a shell. The
+// container must be the berth.instance named by instance_id (anything else is not_found, like
+// ExecStart). Environment values are never part of the answer.
+type DiagnoseInstance struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	InstanceId    string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	ContainerId   string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DiagnoseInstance) Reset() {
+	*x = DiagnoseInstance{}
+	mi := &file_agent_v1_agent_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiagnoseInstance) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiagnoseInstance) ProtoMessage() {}
+
+func (x *DiagnoseInstance) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiagnoseInstance.ProtoReflect.Descriptor instead.
+func (*DiagnoseInstance) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *DiagnoseInstance) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
+func (x *DiagnoseInstance) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+// DiagnoseInstanceResult. Strings that can carry user data (command, process cells, engine
+// error) are redacted with the container's secrets like its logs. Byte counts of -1 are
+// unknown; notes says what could not be collected.
+type DiagnoseInstanceResult struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId      string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	State            string                 `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"`                                            // created | running | paused | restarting | removing | exited | dead
+	StartedAtUnix    int64                  `protobuf:"varint,3,opt,name=started_at_unix,json=startedAtUnix,proto3" json:"started_at_unix,omitempty"`    // 0: never started
+	FinishedAtUnix   int64                  `protobuf:"varint,4,opt,name=finished_at_unix,json=finishedAtUnix,proto3" json:"finished_at_unix,omitempty"` // 0: still running or never ran
+	RestartCount     int32                  `protobuf:"varint,5,opt,name=restart_count,json=restartCount,proto3" json:"restart_count,omitempty"`
+	ExitCode         int32                  `protobuf:"varint,6,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`    // of the last exit; meaningful when finished_at_unix > 0
+	OomKilled        bool                   `protobuf:"varint,7,opt,name=oom_killed,json=oomKilled,proto3" json:"oom_killed,omitempty"` // the engine's flag; gVisor does not always set it
+	EngineError      string                 `protobuf:"bytes,8,opt,name=engine_error,json=engineError,proto3" json:"engine_error,omitempty"`
+	Image            string                 `protobuf:"bytes,9,opt,name=image,proto3" json:"image,omitempty"`                     // the reference the container was created from
+	ImageId          string                 `protobuf:"bytes,10,opt,name=image_id,json=imageId,proto3" json:"image_id,omitempty"` // sha256:... of the image
+	RepoDigests      []string               `protobuf:"bytes,11,rep,name=repo_digests,json=repoDigests,proto3" json:"repo_digests,omitempty"`
+	Entrypoint       []string               `protobuf:"bytes,12,rep,name=entrypoint,proto3" json:"entrypoint,omitempty"`
+	Command          []string               `protobuf:"bytes,13,rep,name=command,proto3" json:"command,omitempty"`
+	Runtime          string                 `protobuf:"bytes,14,opt,name=runtime,proto3" json:"runtime,omitempty"` // runsc | runc | crun | "" (engine default)
+	Mounts           []*DiagnoseMount       `protobuf:"bytes,15,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	Ports            []*DiagnosePort        `protobuf:"bytes,16,rep,name=ports,proto3" json:"ports,omitempty"`
+	MemoryUsageBytes int64                  `protobuf:"varint,17,opt,name=memory_usage_bytes,json=memoryUsageBytes,proto3" json:"memory_usage_bytes,omitempty"` // -1 unknown; like docker stats (reclaimable cache excluded)
+	MemoryLimitBytes int64                  `protobuf:"varint,18,opt,name=memory_limit_bytes,json=memoryLimitBytes,proto3" json:"memory_limit_bytes,omitempty"` // 0: none
+	CpuMilli         int32                  `protobuf:"varint,19,opt,name=cpu_milli,json=cpuMilli,proto3" json:"cpu_milli,omitempty"`                           // -1 unknown; 1000 = one core, from the engine's stats
+	ProcessTitles    []string               `protobuf:"bytes,20,rep,name=process_titles,json=processTitles,proto3" json:"process_titles,omitempty"`
+	Processes        []*DiagnoseProcess     `protobuf:"bytes,21,rep,name=processes,proto3" json:"processes,omitempty"`
+	Notes            []string               `protobuf:"bytes,22,rep,name=notes,proto3" json:"notes,omitempty"`
+	CollectedAtUnix  int64                  `protobuf:"varint,23,opt,name=collected_at_unix,json=collectedAtUnix,proto3" json:"collected_at_unix,omitempty"`
+	// True when entrypoint and command were withheld because redaction values could not be loaded.
+	CommandOmitted bool `protobuf:"varint,24,opt,name=command_omitted,json=commandOmitted,proto3" json:"command_omitted,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *DiagnoseInstanceResult) Reset() {
+	*x = DiagnoseInstanceResult{}
+	mi := &file_agent_v1_agent_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiagnoseInstanceResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiagnoseInstanceResult) ProtoMessage() {}
+
+func (x *DiagnoseInstanceResult) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiagnoseInstanceResult.ProtoReflect.Descriptor instead.
+func (*DiagnoseInstanceResult) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *DiagnoseInstanceResult) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *DiagnoseInstanceResult) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *DiagnoseInstanceResult) GetStartedAtUnix() int64 {
+	if x != nil {
+		return x.StartedAtUnix
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetFinishedAtUnix() int64 {
+	if x != nil {
+		return x.FinishedAtUnix
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetRestartCount() int32 {
+	if x != nil {
+		return x.RestartCount
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetOomKilled() bool {
+	if x != nil {
+		return x.OomKilled
+	}
+	return false
+}
+
+func (x *DiagnoseInstanceResult) GetEngineError() string {
+	if x != nil {
+		return x.EngineError
+	}
+	return ""
+}
+
+func (x *DiagnoseInstanceResult) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *DiagnoseInstanceResult) GetImageId() string {
+	if x != nil {
+		return x.ImageId
+	}
+	return ""
+}
+
+func (x *DiagnoseInstanceResult) GetRepoDigests() []string {
+	if x != nil {
+		return x.RepoDigests
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetEntrypoint() []string {
+	if x != nil {
+		return x.Entrypoint
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetCommand() []string {
+	if x != nil {
+		return x.Command
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetRuntime() string {
+	if x != nil {
+		return x.Runtime
+	}
+	return ""
+}
+
+func (x *DiagnoseInstanceResult) GetMounts() []*DiagnoseMount {
+	if x != nil {
+		return x.Mounts
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetPorts() []*DiagnosePort {
+	if x != nil {
+		return x.Ports
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetMemoryUsageBytes() int64 {
+	if x != nil {
+		return x.MemoryUsageBytes
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetMemoryLimitBytes() int64 {
+	if x != nil {
+		return x.MemoryLimitBytes
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetCpuMilli() int32 {
+	if x != nil {
+		return x.CpuMilli
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetProcessTitles() []string {
+	if x != nil {
+		return x.ProcessTitles
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetProcesses() []*DiagnoseProcess {
+	if x != nil {
+		return x.Processes
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetNotes() []string {
+	if x != nil {
+		return x.Notes
+	}
+	return nil
+}
+
+func (x *DiagnoseInstanceResult) GetCollectedAtUnix() int64 {
+	if x != nil {
+		return x.CollectedAtUnix
+	}
+	return 0
+}
+
+func (x *DiagnoseInstanceResult) GetCommandOmitted() bool {
+	if x != nil {
+		return x.CommandOmitted
+	}
+	return false
+}
+
+// DiagnoseMount: no host paths. kind: volume | anonymous_volume | tmpfs | bind (a bind
+// carries neither source nor name).
+type DiagnoseMount struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"` // volume name; empty for the other kinds
+	ReadOnly      bool                   `protobuf:"varint,4,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	SizeBytes     int64                  `protobuf:"varint,5,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"` // volumes the agent could size, else -1
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DiagnoseMount) Reset() {
+	*x = DiagnoseMount{}
+	mi := &file_agent_v1_agent_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiagnoseMount) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiagnoseMount) ProtoMessage() {}
+
+func (x *DiagnoseMount) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiagnoseMount.ProtoReflect.Descriptor instead.
+func (*DiagnoseMount) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *DiagnoseMount) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+func (x *DiagnoseMount) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *DiagnoseMount) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DiagnoseMount) GetReadOnly() bool {
+	if x != nil {
+		return x.ReadOnly
+	}
+	return false
+}
+
+func (x *DiagnoseMount) GetSizeBytes() int64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+type DiagnosePort struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerPort int32                  `protobuf:"varint,1,opt,name=container_port,json=containerPort,proto3" json:"container_port,omitempty"`
+	Protocol      string                 `protobuf:"bytes,2,opt,name=protocol,proto3" json:"protocol,omitempty"`                  // tcp | udp | sctp
+	HostPort      int32                  `protobuf:"varint,3,opt,name=host_port,json=hostPort,proto3" json:"host_port,omitempty"` // 0: not published
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DiagnosePort) Reset() {
+	*x = DiagnosePort{}
+	mi := &file_agent_v1_agent_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiagnosePort) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiagnosePort) ProtoMessage() {}
+
+func (x *DiagnosePort) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiagnosePort.ProtoReflect.Descriptor instead.
+func (*DiagnosePort) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *DiagnosePort) GetContainerPort() int32 {
+	if x != nil {
+		return x.ContainerPort
+	}
+	return 0
+}
+
+func (x *DiagnosePort) GetProtocol() string {
+	if x != nil {
+		return x.Protocol
+	}
+	return ""
+}
+
+func (x *DiagnosePort) GetHostPort() int32 {
+	if x != nil {
+		return x.HostPort
+	}
+	return 0
+}
+
+type DiagnoseProcess struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cells         []string               `protobuf:"bytes,1,rep,name=cells,proto3" json:"cells,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DiagnoseProcess) Reset() {
+	*x = DiagnoseProcess{}
+	mi := &file_agent_v1_agent_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiagnoseProcess) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiagnoseProcess) ProtoMessage() {}
+
+func (x *DiagnoseProcess) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiagnoseProcess.ProtoReflect.Descriptor instead.
+func (*DiagnoseProcess) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *DiagnoseProcess) GetCells() []string {
+	if x != nil {
+		return x.Cells
+	}
+	return nil
+}
+
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
 type VolumeTransferResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -4561,7 +5088,7 @@ type VolumeTransferResult struct {
 
 func (x *VolumeTransferResult) Reset() {
 	*x = VolumeTransferResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[32]
+	mi := &file_agent_v1_agent_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4573,7 +5100,7 @@ func (x *VolumeTransferResult) String() string {
 func (*VolumeTransferResult) ProtoMessage() {}
 
 func (x *VolumeTransferResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[32]
+	mi := &file_agent_v1_agent_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4586,7 +5113,7 @@ func (x *VolumeTransferResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeTransferResult.ProtoReflect.Descriptor instead.
 func (*VolumeTransferResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{32}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *VolumeTransferResult) GetSizeBytes() int64 {
@@ -4624,7 +5151,7 @@ type NodeCleanupResult struct {
 
 func (x *NodeCleanupResult) Reset() {
 	*x = NodeCleanupResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[33]
+	mi := &file_agent_v1_agent_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4636,7 +5163,7 @@ func (x *NodeCleanupResult) String() string {
 func (*NodeCleanupResult) ProtoMessage() {}
 
 func (x *NodeCleanupResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[33]
+	mi := &file_agent_v1_agent_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4649,7 +5176,7 @@ func (x *NodeCleanupResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCleanupResult.ProtoReflect.Descriptor instead.
 func (*NodeCleanupResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{33}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *NodeCleanupResult) GetContainersRemoved() int32 {
@@ -4733,7 +5260,7 @@ type OrphanVolume struct {
 
 func (x *OrphanVolume) Reset() {
 	*x = OrphanVolume{}
-	mi := &file_agent_v1_agent_proto_msgTypes[34]
+	mi := &file_agent_v1_agent_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4745,7 +5272,7 @@ func (x *OrphanVolume) String() string {
 func (*OrphanVolume) ProtoMessage() {}
 
 func (x *OrphanVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[34]
+	mi := &file_agent_v1_agent_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4758,7 +5285,7 @@ func (x *OrphanVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OrphanVolume.ProtoReflect.Descriptor instead.
 func (*OrphanVolume) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{34}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *OrphanVolume) GetName() string {
@@ -4792,7 +5319,7 @@ type RemoveVolumesResult struct {
 
 func (x *RemoveVolumesResult) Reset() {
 	*x = RemoveVolumesResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[35]
+	mi := &file_agent_v1_agent_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4804,7 +5331,7 @@ func (x *RemoveVolumesResult) String() string {
 func (*RemoveVolumesResult) ProtoMessage() {}
 
 func (x *RemoveVolumesResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[35]
+	mi := &file_agent_v1_agent_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4817,7 +5344,7 @@ func (x *RemoveVolumesResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveVolumesResult.ProtoReflect.Descriptor instead.
 func (*RemoveVolumesResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{35}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *RemoveVolumesResult) GetRemoved() []string {
@@ -4838,13 +5365,16 @@ type RunContainerResult struct {
 	ExtraBackendAddrs []string `protobuf:"bytes,4,rep,name=extra_backend_addrs,json=extraBackendAddrs,proto3" json:"extra_backend_addrs,omitempty"`
 	// Set only after the image label listed RunContainer.required_writer.
 	VerifiedWriter string `protobuf:"bytes,5,opt,name=verified_writer,json=verifiedWriter,proto3" json:"verified_writer,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// image_volumes: container paths the image declares as VOLUME that no named volume of the
+	// request covers; the engine gave the container an anonymous volume for each. Paths only.
+	ImageVolumes  []string `protobuf:"bytes,7,rep,name=image_volumes,json=imageVolumes,proto3" json:"image_volumes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RunContainerResult) Reset() {
 	*x = RunContainerResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[36]
+	mi := &file_agent_v1_agent_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4856,7 +5386,7 @@ func (x *RunContainerResult) String() string {
 func (*RunContainerResult) ProtoMessage() {}
 
 func (x *RunContainerResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[36]
+	mi := &file_agent_v1_agent_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4869,7 +5399,7 @@ func (x *RunContainerResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunContainerResult.ProtoReflect.Descriptor instead.
 func (*RunContainerResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{36}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *RunContainerResult) GetContainerId() string {
@@ -4907,6 +5437,13 @@ func (x *RunContainerResult) GetVerifiedWriter() string {
 	return ""
 }
 
+func (x *RunContainerResult) GetImageVolumes() []string {
+	if x != nil {
+		return x.ImageVolumes
+	}
+	return nil
+}
+
 type BuildResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Image         string                 `protobuf:"bytes,1,opt,name=image,proto3" json:"image,omitempty"`
@@ -4937,7 +5474,7 @@ type BuildResult struct {
 
 func (x *BuildResult) Reset() {
 	*x = BuildResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[37]
+	mi := &file_agent_v1_agent_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4949,7 +5486,7 @@ func (x *BuildResult) String() string {
 func (*BuildResult) ProtoMessage() {}
 
 func (x *BuildResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[37]
+	mi := &file_agent_v1_agent_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4962,7 +5499,7 @@ func (x *BuildResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BuildResult.ProtoReflect.Descriptor instead.
 func (*BuildResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{37}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *BuildResult) GetImage() string {
@@ -5080,7 +5617,7 @@ type HealthResult struct {
 
 func (x *HealthResult) Reset() {
 	*x = HealthResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[38]
+	mi := &file_agent_v1_agent_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5092,7 +5629,7 @@ func (x *HealthResult) String() string {
 func (*HealthResult) ProtoMessage() {}
 
 func (x *HealthResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[38]
+	mi := &file_agent_v1_agent_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5105,7 +5642,7 @@ func (x *HealthResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthResult.ProtoReflect.Descriptor instead.
 func (*HealthResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{38}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *HealthResult) GetHealthy() bool {
@@ -5132,7 +5669,7 @@ type ApplyRoutesResult struct {
 
 func (x *ApplyRoutesResult) Reset() {
 	*x = ApplyRoutesResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[39]
+	mi := &file_agent_v1_agent_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5144,7 +5681,7 @@ func (x *ApplyRoutesResult) String() string {
 func (*ApplyRoutesResult) ProtoMessage() {}
 
 func (x *ApplyRoutesResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[39]
+	mi := &file_agent_v1_agent_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5157,7 +5694,7 @@ func (x *ApplyRoutesResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyRoutesResult.ProtoReflect.Descriptor instead.
 func (*ApplyRoutesResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{39}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ApplyRoutesResult) GetVersion() string {
@@ -5187,7 +5724,7 @@ type BackupResult struct {
 
 func (x *BackupResult) Reset() {
 	*x = BackupResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[40]
+	mi := &file_agent_v1_agent_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5199,7 +5736,7 @@ func (x *BackupResult) String() string {
 func (*BackupResult) ProtoMessage() {}
 
 func (x *BackupResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[40]
+	mi := &file_agent_v1_agent_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5212,7 +5749,7 @@ func (x *BackupResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupResult.ProtoReflect.Descriptor instead.
 func (*BackupResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{40}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *BackupResult) GetObjectKey() string {
@@ -5261,7 +5798,7 @@ type RestoreResult struct {
 
 func (x *RestoreResult) Reset() {
 	*x = RestoreResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[41]
+	mi := &file_agent_v1_agent_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5273,7 +5810,7 @@ func (x *RestoreResult) String() string {
 func (*RestoreResult) ProtoMessage() {}
 
 func (x *RestoreResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[41]
+	mi := &file_agent_v1_agent_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5286,7 +5823,7 @@ func (x *RestoreResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreResult.ProtoReflect.Descriptor instead.
 func (*RestoreResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{41}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *RestoreResult) GetDownloadedBytes() int64 {
@@ -5322,7 +5859,7 @@ type VolumeBackupItemResult struct {
 
 func (x *VolumeBackupItemResult) Reset() {
 	*x = VolumeBackupItemResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[42]
+	mi := &file_agent_v1_agent_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5334,7 +5871,7 @@ func (x *VolumeBackupItemResult) String() string {
 func (*VolumeBackupItemResult) ProtoMessage() {}
 
 func (x *VolumeBackupItemResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[42]
+	mi := &file_agent_v1_agent_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5347,7 +5884,7 @@ func (x *VolumeBackupItemResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeBackupItemResult.ProtoReflect.Descriptor instead.
 func (*VolumeBackupItemResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{42}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *VolumeBackupItemResult) GetName() string {
@@ -5390,7 +5927,7 @@ type VolumeBackupResult struct {
 
 func (x *VolumeBackupResult) Reset() {
 	*x = VolumeBackupResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[43]
+	mi := &file_agent_v1_agent_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5402,7 +5939,7 @@ func (x *VolumeBackupResult) String() string {
 func (*VolumeBackupResult) ProtoMessage() {}
 
 func (x *VolumeBackupResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[43]
+	mi := &file_agent_v1_agent_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5415,7 +5952,7 @@ func (x *VolumeBackupResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeBackupResult.ProtoReflect.Descriptor instead.
 func (*VolumeBackupResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{43}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *VolumeBackupResult) GetItems() []*VolumeBackupItemResult {
@@ -5456,7 +5993,7 @@ type VolumeRestoreResult struct {
 
 func (x *VolumeRestoreResult) Reset() {
 	*x = VolumeRestoreResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[44]
+	mi := &file_agent_v1_agent_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5468,7 +6005,7 @@ func (x *VolumeRestoreResult) String() string {
 func (*VolumeRestoreResult) ProtoMessage() {}
 
 func (x *VolumeRestoreResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[44]
+	mi := &file_agent_v1_agent_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5481,7 +6018,7 @@ func (x *VolumeRestoreResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeRestoreResult.ProtoReflect.Descriptor instead.
 func (*VolumeRestoreResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{44}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *VolumeRestoreResult) GetTotalBytes() int64 {
@@ -5514,7 +6051,7 @@ type ImportResult struct {
 
 func (x *ImportResult) Reset() {
 	*x = ImportResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[45]
+	mi := &file_agent_v1_agent_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5526,7 +6063,7 @@ func (x *ImportResult) String() string {
 func (*ImportResult) ProtoMessage() {}
 
 func (x *ImportResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[45]
+	mi := &file_agent_v1_agent_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5539,7 +6076,7 @@ func (x *ImportResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportResult.ProtoReflect.Descriptor instead.
 func (*ImportResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{45}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *ImportResult) GetReceivedBytes() int64 {
@@ -5580,7 +6117,7 @@ type MeshResult struct {
 
 func (x *MeshResult) Reset() {
 	*x = MeshResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[46]
+	mi := &file_agent_v1_agent_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5592,7 +6129,7 @@ func (x *MeshResult) String() string {
 func (*MeshResult) ProtoMessage() {}
 
 func (x *MeshResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[46]
+	mi := &file_agent_v1_agent_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5605,7 +6142,7 @@ func (x *MeshResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MeshResult.ProtoReflect.Descriptor instead.
 func (*MeshResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{46}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *MeshResult) GetMeshIp() string {
@@ -5637,7 +6174,7 @@ type LegacyResolverEnv struct {
 
 func (x *LegacyResolverEnv) Reset() {
 	*x = LegacyResolverEnv{}
-	mi := &file_agent_v1_agent_proto_msgTypes[47]
+	mi := &file_agent_v1_agent_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5649,7 +6186,7 @@ func (x *LegacyResolverEnv) String() string {
 func (*LegacyResolverEnv) ProtoMessage() {}
 
 func (x *LegacyResolverEnv) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[47]
+	mi := &file_agent_v1_agent_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5662,7 +6199,7 @@ func (x *LegacyResolverEnv) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LegacyResolverEnv.ProtoReflect.Descriptor instead.
 func (*LegacyResolverEnv) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{47}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *LegacyResolverEnv) GetEnvId() string {
@@ -5704,7 +6241,7 @@ type EnvProxiesResult struct {
 
 func (x *EnvProxiesResult) Reset() {
 	*x = EnvProxiesResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[48]
+	mi := &file_agent_v1_agent_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5716,7 +6253,7 @@ func (x *EnvProxiesResult) String() string {
 func (*EnvProxiesResult) ProtoMessage() {}
 
 func (x *EnvProxiesResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[48]
+	mi := &file_agent_v1_agent_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5729,7 +6266,7 @@ func (x *EnvProxiesResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvProxiesResult.ProtoReflect.Descriptor instead.
 func (*EnvProxiesResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{48}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *EnvProxiesResult) GetVersion() string {
@@ -5768,7 +6305,7 @@ type LogChunk struct {
 
 func (x *LogChunk) Reset() {
 	*x = LogChunk{}
-	mi := &file_agent_v1_agent_proto_msgTypes[49]
+	mi := &file_agent_v1_agent_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5780,7 +6317,7 @@ func (x *LogChunk) String() string {
 func (*LogChunk) ProtoMessage() {}
 
 func (x *LogChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[49]
+	mi := &file_agent_v1_agent_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5793,7 +6330,7 @@ func (x *LogChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogChunk.ProtoReflect.Descriptor instead.
 func (*LogChunk) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{49}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *LogChunk) GetStreamId() string {
@@ -5863,7 +6400,7 @@ type ContainerEvent struct {
 
 func (x *ContainerEvent) Reset() {
 	*x = ContainerEvent{}
-	mi := &file_agent_v1_agent_proto_msgTypes[50]
+	mi := &file_agent_v1_agent_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5875,7 +6412,7 @@ func (x *ContainerEvent) String() string {
 func (*ContainerEvent) ProtoMessage() {}
 
 func (x *ContainerEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[50]
+	mi := &file_agent_v1_agent_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5888,7 +6425,7 @@ func (x *ContainerEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContainerEvent.ProtoReflect.Descriptor instead.
 func (*ContainerEvent) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{50}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ContainerEvent) GetInstanceId() string {
@@ -5961,7 +6498,7 @@ type ExecOutput struct {
 
 func (x *ExecOutput) Reset() {
 	*x = ExecOutput{}
-	mi := &file_agent_v1_agent_proto_msgTypes[51]
+	mi := &file_agent_v1_agent_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5973,7 +6510,7 @@ func (x *ExecOutput) String() string {
 func (*ExecOutput) ProtoMessage() {}
 
 func (x *ExecOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[51]
+	mi := &file_agent_v1_agent_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5986,7 +6523,7 @@ func (x *ExecOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecOutput.ProtoReflect.Descriptor instead.
 func (*ExecOutput) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{51}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ExecOutput) GetStreamId() string {
@@ -6127,6 +6664,7 @@ type PanelMessage struct {
 	//	*PanelMessage_SyncSandboxAuth
 	//	*PanelMessage_SandboxProcessOp
 	//	*PanelMessage_SandboxCodeOp
+	//	*PanelMessage_DiagnoseInstance
 	Cmd           isPanelMessage_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -6134,7 +6672,7 @@ type PanelMessage struct {
 
 func (x *PanelMessage) Reset() {
 	*x = PanelMessage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[52]
+	mi := &file_agent_v1_agent_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6146,7 +6684,7 @@ func (x *PanelMessage) String() string {
 func (*PanelMessage) ProtoMessage() {}
 
 func (x *PanelMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[52]
+	mi := &file_agent_v1_agent_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6159,7 +6697,7 @@ func (x *PanelMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelMessage.ProtoReflect.Descriptor instead.
 func (*PanelMessage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{52}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *PanelMessage) GetRequestId() string {
@@ -6932,6 +7470,15 @@ func (x *PanelMessage) GetSandboxCodeOp() *SandboxCodeOp {
 	return nil
 }
 
+func (x *PanelMessage) GetDiagnoseInstance() *DiagnoseInstance {
+	if x != nil {
+		if x, ok := x.Cmd.(*PanelMessage_DiagnoseInstance); ok {
+			return x.DiagnoseInstance
+		}
+	}
+	return nil
+}
+
 type isPanelMessage_Cmd interface {
 	isPanelMessage_Cmd()
 }
@@ -7301,6 +7848,11 @@ type PanelMessage_SandboxCodeOp struct {
 	SandboxCodeOp *SandboxCodeOp `protobuf:"bytes,98,opt,name=sandbox_code_op,json=sandboxCodeOp,proto3,oneof"`
 }
 
+type PanelMessage_DiagnoseInstance struct {
+	// Read-only engine facts about one instance's container (no shell needed in the image).
+	DiagnoseInstance *DiagnoseInstance `protobuf:"bytes,99,opt,name=diagnose_instance,json=diagnoseInstance,proto3,oneof"`
+}
+
 func (*PanelMessage_Run) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_Stop) isPanelMessage_Cmd() {}
@@ -7469,6 +8021,8 @@ func (*PanelMessage_SandboxProcessOp) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_SandboxCodeOp) isPanelMessage_Cmd() {}
 
+func (*PanelMessage_DiagnoseInstance) isPanelMessage_Cmd() {}
+
 // HelloAck: this stream is now the node's control stream.
 type HelloAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -7481,7 +8035,7 @@ type HelloAck struct {
 
 func (x *HelloAck) Reset() {
 	*x = HelloAck{}
-	mi := &file_agent_v1_agent_proto_msgTypes[53]
+	mi := &file_agent_v1_agent_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7493,7 +8047,7 @@ func (x *HelloAck) String() string {
 func (*HelloAck) ProtoMessage() {}
 
 func (x *HelloAck) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[53]
+	mi := &file_agent_v1_agent_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7506,7 +8060,7 @@ func (x *HelloAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HelloAck.ProtoReflect.Descriptor instead.
 func (*HelloAck) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{53}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *HelloAck) GetRemoteAddr() string {
@@ -7549,7 +8103,7 @@ type PanelMoveIn struct {
 
 func (x *PanelMoveIn) Reset() {
 	*x = PanelMoveIn{}
-	mi := &file_agent_v1_agent_proto_msgTypes[54]
+	mi := &file_agent_v1_agent_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7561,7 +8115,7 @@ func (x *PanelMoveIn) String() string {
 func (*PanelMoveIn) ProtoMessage() {}
 
 func (x *PanelMoveIn) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[54]
+	mi := &file_agent_v1_agent_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7574,7 +8128,7 @@ func (x *PanelMoveIn) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelMoveIn.ProtoReflect.Descriptor instead.
 func (*PanelMoveIn) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{54}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *PanelMoveIn) GetFrom() []string {
@@ -7614,7 +8168,7 @@ type PanelMoveStatus struct {
 
 func (x *PanelMoveStatus) Reset() {
 	*x = PanelMoveStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[55]
+	mi := &file_agent_v1_agent_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7626,7 +8180,7 @@ func (x *PanelMoveStatus) String() string {
 func (*PanelMoveStatus) ProtoMessage() {}
 
 func (x *PanelMoveStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[55]
+	mi := &file_agent_v1_agent_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7639,7 +8193,7 @@ func (x *PanelMoveStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelMoveStatus.ProtoReflect.Descriptor instead.
 func (*PanelMoveStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{55}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{60}
 }
 
 // PanelMoveHeadscale: the panel leaves this node and takes the Headscale that runs next to it
@@ -7658,7 +8212,7 @@ type PanelMoveHeadscale struct {
 
 func (x *PanelMoveHeadscale) Reset() {
 	*x = PanelMoveHeadscale{}
-	mi := &file_agent_v1_agent_proto_msgTypes[56]
+	mi := &file_agent_v1_agent_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7670,7 +8224,7 @@ func (x *PanelMoveHeadscale) String() string {
 func (*PanelMoveHeadscale) ProtoMessage() {}
 
 func (x *PanelMoveHeadscale) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[56]
+	mi := &file_agent_v1_agent_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7683,7 +8237,7 @@ func (x *PanelMoveHeadscale) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelMoveHeadscale.ProtoReflect.Descriptor instead.
 func (*PanelMoveHeadscale) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{56}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *PanelMoveHeadscale) GetOp() string {
@@ -7728,7 +8282,7 @@ type PanelEpoch struct {
 
 func (x *PanelEpoch) Reset() {
 	*x = PanelEpoch{}
-	mi := &file_agent_v1_agent_proto_msgTypes[57]
+	mi := &file_agent_v1_agent_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7740,7 +8294,7 @@ func (x *PanelEpoch) String() string {
 func (*PanelEpoch) ProtoMessage() {}
 
 func (x *PanelEpoch) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[57]
+	mi := &file_agent_v1_agent_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7753,7 +8307,7 @@ func (x *PanelEpoch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelEpoch.ProtoReflect.Descriptor instead.
 func (*PanelEpoch) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{57}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *PanelEpoch) GetEpoch() uint64 {
@@ -7792,7 +8346,7 @@ type ConfigureIngress struct {
 
 func (x *ConfigureIngress) Reset() {
 	*x = ConfigureIngress{}
-	mi := &file_agent_v1_agent_proto_msgTypes[58]
+	mi := &file_agent_v1_agent_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7804,7 +8358,7 @@ func (x *ConfigureIngress) String() string {
 func (*ConfigureIngress) ProtoMessage() {}
 
 func (x *ConfigureIngress) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[58]
+	mi := &file_agent_v1_agent_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7817,7 +8371,7 @@ func (x *ConfigureIngress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureIngress.ProtoReflect.Descriptor instead.
 func (*ConfigureIngress) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{58}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *ConfigureIngress) GetPublic() bool {
@@ -7882,7 +8436,7 @@ type ExportVolume struct {
 
 func (x *ExportVolume) Reset() {
 	*x = ExportVolume{}
-	mi := &file_agent_v1_agent_proto_msgTypes[59]
+	mi := &file_agent_v1_agent_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7894,7 +8448,7 @@ func (x *ExportVolume) String() string {
 func (*ExportVolume) ProtoMessage() {}
 
 func (x *ExportVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[59]
+	mi := &file_agent_v1_agent_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7907,7 +8461,7 @@ func (x *ExportVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExportVolume.ProtoReflect.Descriptor instead.
 func (*ExportVolume) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{59}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *ExportVolume) GetTransferId() string {
@@ -7945,7 +8499,7 @@ type ImportVolume struct {
 
 func (x *ImportVolume) Reset() {
 	*x = ImportVolume{}
-	mi := &file_agent_v1_agent_proto_msgTypes[60]
+	mi := &file_agent_v1_agent_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7957,7 +8511,7 @@ func (x *ImportVolume) String() string {
 func (*ImportVolume) ProtoMessage() {}
 
 func (x *ImportVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[60]
+	mi := &file_agent_v1_agent_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7970,7 +8524,7 @@ func (x *ImportVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportVolume.ProtoReflect.Descriptor instead.
 func (*ImportVolume) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{60}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *ImportVolume) GetTransferId() string {
@@ -8019,7 +8573,7 @@ type SetPanelEndpoints struct {
 
 func (x *SetPanelEndpoints) Reset() {
 	*x = SetPanelEndpoints{}
-	mi := &file_agent_v1_agent_proto_msgTypes[61]
+	mi := &file_agent_v1_agent_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8031,7 +8585,7 @@ func (x *SetPanelEndpoints) String() string {
 func (*SetPanelEndpoints) ProtoMessage() {}
 
 func (x *SetPanelEndpoints) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[61]
+	mi := &file_agent_v1_agent_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8044,7 +8598,7 @@ func (x *SetPanelEndpoints) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetPanelEndpoints.ProtoReflect.Descriptor instead.
 func (*SetPanelEndpoints) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{61}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *SetPanelEndpoints) GetAddrs() []string {
@@ -8091,7 +8645,7 @@ type NodeCleanup struct {
 
 func (x *NodeCleanup) Reset() {
 	*x = NodeCleanup{}
-	mi := &file_agent_v1_agent_proto_msgTypes[62]
+	mi := &file_agent_v1_agent_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8103,7 +8657,7 @@ func (x *NodeCleanup) String() string {
 func (*NodeCleanup) ProtoMessage() {}
 
 func (x *NodeCleanup) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[62]
+	mi := &file_agent_v1_agent_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8116,7 +8670,7 @@ func (x *NodeCleanup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCleanup.ProtoReflect.Descriptor instead.
 func (*NodeCleanup) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{62}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *NodeCleanup) GetKeepImages() []string {
@@ -8206,7 +8760,7 @@ type StorageReport struct {
 
 func (x *StorageReport) Reset() {
 	*x = StorageReport{}
-	mi := &file_agent_v1_agent_proto_msgTypes[63]
+	mi := &file_agent_v1_agent_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8218,7 +8772,7 @@ func (x *StorageReport) String() string {
 func (*StorageReport) ProtoMessage() {}
 
 func (x *StorageReport) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[63]
+	mi := &file_agent_v1_agent_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8231,7 +8785,7 @@ func (x *StorageReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageReport.ProtoReflect.Descriptor instead.
 func (*StorageReport) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{63}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *StorageReport) GetKeepImages() []string {
@@ -8296,7 +8850,7 @@ type StorageReportResult struct {
 
 func (x *StorageReportResult) Reset() {
 	*x = StorageReportResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[64]
+	mi := &file_agent_v1_agent_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8308,7 +8862,7 @@ func (x *StorageReportResult) String() string {
 func (*StorageReportResult) ProtoMessage() {}
 
 func (x *StorageReportResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[64]
+	mi := &file_agent_v1_agent_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8321,7 +8875,7 @@ func (x *StorageReportResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageReportResult.ProtoReflect.Descriptor instead.
 func (*StorageReportResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{64}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *StorageReportResult) GetDiskTotalBytes() int64 {
@@ -8402,7 +8956,7 @@ type StorageCategory struct {
 
 func (x *StorageCategory) Reset() {
 	*x = StorageCategory{}
-	mi := &file_agent_v1_agent_proto_msgTypes[65]
+	mi := &file_agent_v1_agent_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8414,7 +8968,7 @@ func (x *StorageCategory) String() string {
 func (*StorageCategory) ProtoMessage() {}
 
 func (x *StorageCategory) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[65]
+	mi := &file_agent_v1_agent_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8427,7 +8981,7 @@ func (x *StorageCategory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageCategory.ProtoReflect.Descriptor instead.
 func (*StorageCategory) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{65}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *StorageCategory) GetKind() string {
@@ -8477,7 +9031,7 @@ type ServiceStorage struct {
 
 func (x *ServiceStorage) Reset() {
 	*x = ServiceStorage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[66]
+	mi := &file_agent_v1_agent_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8489,7 +9043,7 @@ func (x *ServiceStorage) String() string {
 func (*ServiceStorage) ProtoMessage() {}
 
 func (x *ServiceStorage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[66]
+	mi := &file_agent_v1_agent_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8502,7 +9056,7 @@ func (x *ServiceStorage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceStorage.ProtoReflect.Descriptor instead.
 func (*ServiceStorage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{66}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *ServiceStorage) GetOrgId() string {
@@ -8587,7 +9141,7 @@ type StorageCleanup struct {
 
 func (x *StorageCleanup) Reset() {
 	*x = StorageCleanup{}
-	mi := &file_agent_v1_agent_proto_msgTypes[67]
+	mi := &file_agent_v1_agent_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8599,7 +9153,7 @@ func (x *StorageCleanup) String() string {
 func (*StorageCleanup) ProtoMessage() {}
 
 func (x *StorageCleanup) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[67]
+	mi := &file_agent_v1_agent_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8612,7 +9166,7 @@ func (x *StorageCleanup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageCleanup.ProtoReflect.Descriptor instead.
 func (*StorageCleanup) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{67}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *StorageCleanup) GetDryRun() bool {
@@ -8721,7 +9275,7 @@ type StorageCleanupResult struct {
 
 func (x *StorageCleanupResult) Reset() {
 	*x = StorageCleanupResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[68]
+	mi := &file_agent_v1_agent_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8733,7 +9287,7 @@ func (x *StorageCleanupResult) String() string {
 func (*StorageCleanupResult) ProtoMessage() {}
 
 func (x *StorageCleanupResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[68]
+	mi := &file_agent_v1_agent_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8746,7 +9300,7 @@ func (x *StorageCleanupResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StorageCleanupResult.ProtoReflect.Descriptor instead.
 func (*StorageCleanupResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{68}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *StorageCleanupResult) GetDryRun() bool {
@@ -8844,7 +9398,7 @@ type RemoveOrphanVolume struct {
 
 func (x *RemoveOrphanVolume) Reset() {
 	*x = RemoveOrphanVolume{}
-	mi := &file_agent_v1_agent_proto_msgTypes[69]
+	mi := &file_agent_v1_agent_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8856,7 +9410,7 @@ func (x *RemoveOrphanVolume) String() string {
 func (*RemoveOrphanVolume) ProtoMessage() {}
 
 func (x *RemoveOrphanVolume) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[69]
+	mi := &file_agent_v1_agent_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8869,7 +9423,7 @@ func (x *RemoveOrphanVolume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveOrphanVolume.ProtoReflect.Descriptor instead.
 func (*RemoveOrphanVolume) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{69}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *RemoveOrphanVolume) GetName() string {
@@ -8891,7 +9445,7 @@ type VolumeUsage struct {
 
 func (x *VolumeUsage) Reset() {
 	*x = VolumeUsage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[70]
+	mi := &file_agent_v1_agent_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8903,7 +9457,7 @@ func (x *VolumeUsage) String() string {
 func (*VolumeUsage) ProtoMessage() {}
 
 func (x *VolumeUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[70]
+	mi := &file_agent_v1_agent_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8916,7 +9470,7 @@ func (x *VolumeUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeUsage.ProtoReflect.Descriptor instead.
 func (*VolumeUsage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{70}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *VolumeUsage) GetVolumes() []string {
@@ -8938,7 +9492,7 @@ type VolumeUsageResult struct {
 
 func (x *VolumeUsageResult) Reset() {
 	*x = VolumeUsageResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[71]
+	mi := &file_agent_v1_agent_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8950,7 +9504,7 @@ func (x *VolumeUsageResult) String() string {
 func (*VolumeUsageResult) ProtoMessage() {}
 
 func (x *VolumeUsageResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[71]
+	mi := &file_agent_v1_agent_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8963,7 +9517,7 @@ func (x *VolumeUsageResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeUsageResult.ProtoReflect.Descriptor instead.
 func (*VolumeUsageResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{71}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *VolumeUsageResult) GetSizeBytes() map[string]int64 {
@@ -9000,7 +9554,7 @@ type InvokeHTTP struct {
 
 func (x *InvokeHTTP) Reset() {
 	*x = InvokeHTTP{}
-	mi := &file_agent_v1_agent_proto_msgTypes[72]
+	mi := &file_agent_v1_agent_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9012,7 +9566,7 @@ func (x *InvokeHTTP) String() string {
 func (*InvokeHTTP) ProtoMessage() {}
 
 func (x *InvokeHTTP) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[72]
+	mi := &file_agent_v1_agent_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9025,7 +9579,7 @@ func (x *InvokeHTTP) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeHTTP.ProtoReflect.Descriptor instead.
 func (*InvokeHTTP) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{72}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *InvokeHTTP) GetBackendAddr() string {
@@ -9091,7 +9645,7 @@ type InvokeHTTPResult struct {
 
 func (x *InvokeHTTPResult) Reset() {
 	*x = InvokeHTTPResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[73]
+	mi := &file_agent_v1_agent_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9103,7 +9657,7 @@ func (x *InvokeHTTPResult) String() string {
 func (*InvokeHTTPResult) ProtoMessage() {}
 
 func (x *InvokeHTTPResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[73]
+	mi := &file_agent_v1_agent_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9116,7 +9670,7 @@ func (x *InvokeHTTPResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeHTTPResult.ProtoReflect.Descriptor instead.
 func (*InvokeHTTPResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{73}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *InvokeHTTPResult) GetHeaders() map[string]string {
@@ -9189,7 +9743,7 @@ type RunJob struct {
 
 func (x *RunJob) Reset() {
 	*x = RunJob{}
-	mi := &file_agent_v1_agent_proto_msgTypes[74]
+	mi := &file_agent_v1_agent_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9201,7 +9755,7 @@ func (x *RunJob) String() string {
 func (*RunJob) ProtoMessage() {}
 
 func (x *RunJob) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[74]
+	mi := &file_agent_v1_agent_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9214,7 +9768,7 @@ func (x *RunJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunJob.ProtoReflect.Descriptor instead.
 func (*RunJob) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{74}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *RunJob) GetJobId() string {
@@ -9274,7 +9828,7 @@ type RunJobResult struct {
 
 func (x *RunJobResult) Reset() {
 	*x = RunJobResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[75]
+	mi := &file_agent_v1_agent_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9286,7 +9840,7 @@ func (x *RunJobResult) String() string {
 func (*RunJobResult) ProtoMessage() {}
 
 func (x *RunJobResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[75]
+	mi := &file_agent_v1_agent_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9299,7 +9853,7 @@ func (x *RunJobResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunJobResult.ProtoReflect.Descriptor instead.
 func (*RunJobResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{75}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *RunJobResult) GetContainerId() string {
@@ -9361,7 +9915,7 @@ type CancelJob struct {
 
 func (x *CancelJob) Reset() {
 	*x = CancelJob{}
-	mi := &file_agent_v1_agent_proto_msgTypes[76]
+	mi := &file_agent_v1_agent_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9373,7 +9927,7 @@ func (x *CancelJob) String() string {
 func (*CancelJob) ProtoMessage() {}
 
 func (x *CancelJob) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[76]
+	mi := &file_agent_v1_agent_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9386,7 +9940,7 @@ func (x *CancelJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelJob.ProtoReflect.Descriptor instead.
 func (*CancelJob) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{76}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *CancelJob) GetRunId() string {
@@ -9413,7 +9967,7 @@ type InspectJob struct {
 
 func (x *InspectJob) Reset() {
 	*x = InspectJob{}
-	mi := &file_agent_v1_agent_proto_msgTypes[77]
+	mi := &file_agent_v1_agent_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9425,7 +9979,7 @@ func (x *InspectJob) String() string {
 func (*InspectJob) ProtoMessage() {}
 
 func (x *InspectJob) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[77]
+	mi := &file_agent_v1_agent_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9438,7 +9992,7 @@ func (x *InspectJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InspectJob.ProtoReflect.Descriptor instead.
 func (*InspectJob) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{77}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *InspectJob) GetRunId() string {
@@ -9465,7 +10019,7 @@ type JobStatus struct {
 
 func (x *JobStatus) Reset() {
 	*x = JobStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[78]
+	mi := &file_agent_v1_agent_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9477,7 +10031,7 @@ func (x *JobStatus) String() string {
 func (*JobStatus) ProtoMessage() {}
 
 func (x *JobStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[78]
+	mi := &file_agent_v1_agent_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9490,7 +10044,7 @@ func (x *JobStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobStatus.ProtoReflect.Descriptor instead.
 func (*JobStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{78}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *JobStatus) GetState() string {
@@ -9529,7 +10083,7 @@ type UpdateAgent struct {
 
 func (x *UpdateAgent) Reset() {
 	*x = UpdateAgent{}
-	mi := &file_agent_v1_agent_proto_msgTypes[79]
+	mi := &file_agent_v1_agent_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9541,7 +10095,7 @@ func (x *UpdateAgent) String() string {
 func (*UpdateAgent) ProtoMessage() {}
 
 func (x *UpdateAgent) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[79]
+	mi := &file_agent_v1_agent_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9554,7 +10108,7 @@ func (x *UpdateAgent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateAgent.ProtoReflect.Descriptor instead.
 func (*UpdateAgent) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{79}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *UpdateAgent) GetVersion() string {
@@ -9612,7 +10166,7 @@ type ExecStart struct {
 
 func (x *ExecStart) Reset() {
 	*x = ExecStart{}
-	mi := &file_agent_v1_agent_proto_msgTypes[80]
+	mi := &file_agent_v1_agent_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9624,7 +10178,7 @@ func (x *ExecStart) String() string {
 func (*ExecStart) ProtoMessage() {}
 
 func (x *ExecStart) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[80]
+	mi := &file_agent_v1_agent_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9637,7 +10191,7 @@ func (x *ExecStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecStart.ProtoReflect.Descriptor instead.
 func (*ExecStart) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{80}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *ExecStart) GetInstanceId() string {
@@ -9699,7 +10253,7 @@ type ExecInput struct {
 
 func (x *ExecInput) Reset() {
 	*x = ExecInput{}
-	mi := &file_agent_v1_agent_proto_msgTypes[81]
+	mi := &file_agent_v1_agent_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9711,7 +10265,7 @@ func (x *ExecInput) String() string {
 func (*ExecInput) ProtoMessage() {}
 
 func (x *ExecInput) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[81]
+	mi := &file_agent_v1_agent_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9724,7 +10278,7 @@ func (x *ExecInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecInput.ProtoReflect.Descriptor instead.
 func (*ExecInput) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{81}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *ExecInput) GetStreamId() string {
@@ -9752,7 +10306,7 @@ type ExecResize struct {
 
 func (x *ExecResize) Reset() {
 	*x = ExecResize{}
-	mi := &file_agent_v1_agent_proto_msgTypes[82]
+	mi := &file_agent_v1_agent_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9764,7 +10318,7 @@ func (x *ExecResize) String() string {
 func (*ExecResize) ProtoMessage() {}
 
 func (x *ExecResize) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[82]
+	mi := &file_agent_v1_agent_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9777,7 +10331,7 @@ func (x *ExecResize) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecResize.ProtoReflect.Descriptor instead.
 func (*ExecResize) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{82}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *ExecResize) GetStreamId() string {
@@ -9812,7 +10366,7 @@ type ExecClose struct {
 
 func (x *ExecClose) Reset() {
 	*x = ExecClose{}
-	mi := &file_agent_v1_agent_proto_msgTypes[83]
+	mi := &file_agent_v1_agent_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9824,7 +10378,7 @@ func (x *ExecClose) String() string {
 func (*ExecClose) ProtoMessage() {}
 
 func (x *ExecClose) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[83]
+	mi := &file_agent_v1_agent_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9837,7 +10391,7 @@ func (x *ExecClose) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecClose.ProtoReflect.Descriptor instead.
 func (*ExecClose) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{83}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *ExecClose) GetStreamId() string {
@@ -9855,7 +10409,7 @@ type Ping struct {
 
 func (x *Ping) Reset() {
 	*x = Ping{}
-	mi := &file_agent_v1_agent_proto_msgTypes[84]
+	mi := &file_agent_v1_agent_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9867,7 +10421,7 @@ func (x *Ping) String() string {
 func (*Ping) ProtoMessage() {}
 
 func (x *Ping) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[84]
+	mi := &file_agent_v1_agent_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9880,7 +10434,7 @@ func (x *Ping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ping.ProtoReflect.Descriptor instead.
 func (*Ping) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{84}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{89}
 }
 
 type EnsureNetwork struct {
@@ -9893,7 +10447,7 @@ type EnsureNetwork struct {
 
 func (x *EnsureNetwork) Reset() {
 	*x = EnsureNetwork{}
-	mi := &file_agent_v1_agent_proto_msgTypes[85]
+	mi := &file_agent_v1_agent_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9905,7 +10459,7 @@ func (x *EnsureNetwork) String() string {
 func (*EnsureNetwork) ProtoMessage() {}
 
 func (x *EnsureNetwork) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[85]
+	mi := &file_agent_v1_agent_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9918,7 +10472,7 @@ func (x *EnsureNetwork) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnsureNetwork.ProtoReflect.Descriptor instead.
 func (*EnsureNetwork) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{85}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *EnsureNetwork) GetName() string {
@@ -10008,14 +10562,26 @@ type RunContainer struct {
 	HealthcheckTimeoutSeconds     int32    `protobuf:"varint,28,opt,name=healthcheck_timeout_seconds,json=healthcheckTimeoutSeconds,proto3" json:"healthcheck_timeout_seconds,omitempty"`
 	HealthcheckStartPeriodSeconds int32    `protobuf:"varint,29,opt,name=healthcheck_start_period_seconds,json=healthcheckStartPeriodSeconds,proto3" json:"healthcheck_start_period_seconds,omitempty"`
 	// OpenTelemetry bridge gateway injection and instance identity (Agents with Hello.otel).
-	Otel          *OtelContainerSpec `protobuf:"bytes,30,opt,name=otel,proto3" json:"otel,omitempty"`
+	Otel *OtelContainerSpec `protobuf:"bytes,30,opt,name=otel,proto3" json:"otel,omitempty"`
+	// config_files are a service's own files (Service config files), written into the created
+	// container before it starts like files, but anywhere outside /proc, /sys and /dev: nothing
+	// is mounted. At most 16, 64 KiB each, 256 KiB together. The content is never logged and not
+	// part of any error. Agents with Hello.service_config only.
+	ConfigFiles []*ContainerFile `protobuf:"bytes,31,rep,name=config_files,json=configFiles,proto3" json:"config_files,omitempty"`
+	// entrypoint is the container's entrypoint as an argv; command is then its arguments. Empty:
+	// the image's. Agents with Hello.service_config only.
+	Entrypoint []string `protobuf:"bytes,32,rep,name=entrypoint,proto3" json:"entrypoint,omitempty"`
+	// user is the container's run-as user: uid[:gid] or names as the image defines them
+	// (core.ValidRunUser). Empty: the image's USER. Passed to the engine as a field, never through
+	// a shell. Agents with Hello.service_config only.
+	User          string `protobuf:"bytes,40,opt,name=user,proto3" json:"user,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RunContainer) Reset() {
 	*x = RunContainer{}
-	mi := &file_agent_v1_agent_proto_msgTypes[86]
+	mi := &file_agent_v1_agent_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10027,7 +10593,7 @@ func (x *RunContainer) String() string {
 func (*RunContainer) ProtoMessage() {}
 
 func (x *RunContainer) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[86]
+	mi := &file_agent_v1_agent_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10040,7 +10606,7 @@ func (x *RunContainer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunContainer.ProtoReflect.Descriptor instead.
 func (*RunContainer) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{86}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *RunContainer) GetInstanceId() string {
@@ -10260,6 +10826,27 @@ func (x *RunContainer) GetOtel() *OtelContainerSpec {
 	return nil
 }
 
+func (x *RunContainer) GetConfigFiles() []*ContainerFile {
+	if x != nil {
+		return x.ConfigFiles
+	}
+	return nil
+}
+
+func (x *RunContainer) GetEntrypoint() []string {
+	if x != nil {
+		return x.Entrypoint
+	}
+	return nil
+}
+
+func (x *RunContainer) GetUser() string {
+	if x != nil {
+		return x.User
+	}
+	return ""
+}
+
 type ContainerFile struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"` // absolute path inside the container
@@ -10273,7 +10860,7 @@ type ContainerFile struct {
 
 func (x *ContainerFile) Reset() {
 	*x = ContainerFile{}
-	mi := &file_agent_v1_agent_proto_msgTypes[87]
+	mi := &file_agent_v1_agent_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10285,7 +10872,7 @@ func (x *ContainerFile) String() string {
 func (*ContainerFile) ProtoMessage() {}
 
 func (x *ContainerFile) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[87]
+	mi := &file_agent_v1_agent_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10298,7 +10885,7 @@ func (x *ContainerFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContainerFile.ProtoReflect.Descriptor instead.
 func (*ContainerFile) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{87}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *ContainerFile) GetPath() string {
@@ -10358,7 +10945,7 @@ type ExternalPort struct {
 
 func (x *ExternalPort) Reset() {
 	*x = ExternalPort{}
-	mi := &file_agent_v1_agent_proto_msgTypes[88]
+	mi := &file_agent_v1_agent_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10370,7 +10957,7 @@ func (x *ExternalPort) String() string {
 func (*ExternalPort) ProtoMessage() {}
 
 func (x *ExternalPort) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[88]
+	mi := &file_agent_v1_agent_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10383,7 +10970,7 @@ func (x *ExternalPort) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExternalPort.ProtoReflect.Descriptor instead.
 func (*ExternalPort) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{88}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *ExternalPort) GetContainerPort() int32 {
@@ -10448,7 +11035,7 @@ type SetExternalAllowlist struct {
 
 func (x *SetExternalAllowlist) Reset() {
 	*x = SetExternalAllowlist{}
-	mi := &file_agent_v1_agent_proto_msgTypes[89]
+	mi := &file_agent_v1_agent_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10460,7 +11047,7 @@ func (x *SetExternalAllowlist) String() string {
 func (*SetExternalAllowlist) ProtoMessage() {}
 
 func (x *SetExternalAllowlist) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[89]
+	mi := &file_agent_v1_agent_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10473,7 +11060,7 @@ func (x *SetExternalAllowlist) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetExternalAllowlist.ProtoReflect.Descriptor instead.
 func (*SetExternalAllowlist) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{89}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *SetExternalAllowlist) GetInstanceId() string {
@@ -10498,16 +11085,22 @@ func (x *SetExternalAllowlist) GetExternalPorts() []*ExternalPort {
 }
 
 type VolumeMount struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	MountPath     string                 `protobuf:"bytes,2,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	MountPath string                 `protobuf:"bytes,2,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	// The service whose volume this is when it is not the container's own: a volume another
+	// service of the same project environment shares with it (ARCHITECTURE "Shared volumes"). The
+	// agent mounts a Berth service volume only when its name is the container's own service's or
+	// this service's, in the container's org and environment (berth.org, berth.service, berth.env
+	// labels). Agents without Hello.shared_volumes are never sent it.
+	FromService   string `protobuf:"bytes,3,opt,name=from_service,json=fromService,proto3" json:"from_service,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VolumeMount) Reset() {
 	*x = VolumeMount{}
-	mi := &file_agent_v1_agent_proto_msgTypes[90]
+	mi := &file_agent_v1_agent_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10519,7 +11112,7 @@ func (x *VolumeMount) String() string {
 func (*VolumeMount) ProtoMessage() {}
 
 func (x *VolumeMount) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[90]
+	mi := &file_agent_v1_agent_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10532,7 +11125,7 @@ func (x *VolumeMount) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeMount.ProtoReflect.Descriptor instead.
 func (*VolumeMount) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{90}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *VolumeMount) GetName() string {
@@ -10549,6 +11142,13 @@ func (x *VolumeMount) GetMountPath() string {
 	return ""
 }
 
+func (x *VolumeMount) GetFromService() string {
+	if x != nil {
+		return x.FromService
+	}
+	return ""
+}
+
 type RegistryAuth struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Server        string                 `protobuf:"bytes,1,opt,name=server,proto3" json:"server,omitempty"`
@@ -10560,7 +11160,7 @@ type RegistryAuth struct {
 
 func (x *RegistryAuth) Reset() {
 	*x = RegistryAuth{}
-	mi := &file_agent_v1_agent_proto_msgTypes[91]
+	mi := &file_agent_v1_agent_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10572,7 +11172,7 @@ func (x *RegistryAuth) String() string {
 func (*RegistryAuth) ProtoMessage() {}
 
 func (x *RegistryAuth) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[91]
+	mi := &file_agent_v1_agent_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10585,7 +11185,7 @@ func (x *RegistryAuth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegistryAuth.ProtoReflect.Descriptor instead.
 func (*RegistryAuth) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{91}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *RegistryAuth) GetServer() string {
@@ -10619,7 +11219,7 @@ type StopContainer struct {
 
 func (x *StopContainer) Reset() {
 	*x = StopContainer{}
-	mi := &file_agent_v1_agent_proto_msgTypes[92]
+	mi := &file_agent_v1_agent_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10631,7 +11231,7 @@ func (x *StopContainer) String() string {
 func (*StopContainer) ProtoMessage() {}
 
 func (x *StopContainer) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[92]
+	mi := &file_agent_v1_agent_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10644,7 +11244,7 @@ func (x *StopContainer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopContainer.ProtoReflect.Descriptor instead.
 func (*StopContainer) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{92}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *StopContainer) GetContainerId() string {
@@ -10679,7 +11279,7 @@ type RecoverContainer struct {
 
 func (x *RecoverContainer) Reset() {
 	*x = RecoverContainer{}
-	mi := &file_agent_v1_agent_proto_msgTypes[93]
+	mi := &file_agent_v1_agent_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10691,7 +11291,7 @@ func (x *RecoverContainer) String() string {
 func (*RecoverContainer) ProtoMessage() {}
 
 func (x *RecoverContainer) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[93]
+	mi := &file_agent_v1_agent_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10704,7 +11304,7 @@ func (x *RecoverContainer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecoverContainer.ProtoReflect.Descriptor instead.
 func (*RecoverContainer) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{93}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *RecoverContainer) GetInstanceId() string {
@@ -10759,7 +11359,7 @@ type RecoverContainerResult struct {
 
 func (x *RecoverContainerResult) Reset() {
 	*x = RecoverContainerResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[94]
+	mi := &file_agent_v1_agent_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10771,7 +11371,7 @@ func (x *RecoverContainerResult) String() string {
 func (*RecoverContainerResult) ProtoMessage() {}
 
 func (x *RecoverContainerResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[94]
+	mi := &file_agent_v1_agent_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10784,7 +11384,7 @@ func (x *RecoverContainerResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecoverContainerResult.ProtoReflect.Descriptor instead.
 func (*RecoverContainerResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{94}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *RecoverContainerResult) GetOutcome() string {
@@ -10843,7 +11443,7 @@ type RemoveContainer struct {
 
 func (x *RemoveContainer) Reset() {
 	*x = RemoveContainer{}
-	mi := &file_agent_v1_agent_proto_msgTypes[95]
+	mi := &file_agent_v1_agent_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10855,7 +11455,7 @@ func (x *RemoveContainer) String() string {
 func (*RemoveContainer) ProtoMessage() {}
 
 func (x *RemoveContainer) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[95]
+	mi := &file_agent_v1_agent_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10868,7 +11468,7 @@ func (x *RemoveContainer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveContainer.ProtoReflect.Descriptor instead.
 func (*RemoveContainer) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{95}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *RemoveContainer) GetContainerId() string {
@@ -10914,7 +11514,7 @@ type RemoveVolumes struct {
 
 func (x *RemoveVolumes) Reset() {
 	*x = RemoveVolumes{}
-	mi := &file_agent_v1_agent_proto_msgTypes[96]
+	mi := &file_agent_v1_agent_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10926,7 +11526,7 @@ func (x *RemoveVolumes) String() string {
 func (*RemoveVolumes) ProtoMessage() {}
 
 func (x *RemoveVolumes) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[96]
+	mi := &file_agent_v1_agent_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10939,7 +11539,7 @@ func (x *RemoveVolumes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveVolumes.ProtoReflect.Descriptor instead.
 func (*RemoveVolumes) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{96}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *RemoveVolumes) GetOrgId() string {
@@ -10975,7 +11575,7 @@ type RemoveNetwork struct {
 
 func (x *RemoveNetwork) Reset() {
 	*x = RemoveNetwork{}
-	mi := &file_agent_v1_agent_proto_msgTypes[97]
+	mi := &file_agent_v1_agent_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10987,7 +11587,7 @@ func (x *RemoveNetwork) String() string {
 func (*RemoveNetwork) ProtoMessage() {}
 
 func (x *RemoveNetwork) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[97]
+	mi := &file_agent_v1_agent_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11000,7 +11600,7 @@ func (x *RemoveNetwork) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveNetwork.ProtoReflect.Descriptor instead.
 func (*RemoveNetwork) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{97}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *RemoveNetwork) GetOrgId() string {
@@ -11035,7 +11635,7 @@ type PullImage struct {
 
 func (x *PullImage) Reset() {
 	*x = PullImage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[98]
+	mi := &file_agent_v1_agent_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11047,7 +11647,7 @@ func (x *PullImage) String() string {
 func (*PullImage) ProtoMessage() {}
 
 func (x *PullImage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[98]
+	mi := &file_agent_v1_agent_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11060,7 +11660,7 @@ func (x *PullImage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullImage.ProtoReflect.Descriptor instead.
 func (*PullImage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{98}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *PullImage) GetImage() string {
@@ -11101,7 +11701,7 @@ type PullImageResult struct {
 
 func (x *PullImageResult) Reset() {
 	*x = PullImageResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[99]
+	mi := &file_agent_v1_agent_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11113,7 +11713,7 @@ func (x *PullImageResult) String() string {
 func (*PullImageResult) ProtoMessage() {}
 
 func (x *PullImageResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[99]
+	mi := &file_agent_v1_agent_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11126,7 +11726,7 @@ func (x *PullImageResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullImageResult.ProtoReflect.Descriptor instead.
 func (*PullImageResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{99}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *PullImageResult) GetVerifiedRevision() string {
@@ -11194,7 +11794,7 @@ type Build struct {
 
 func (x *Build) Reset() {
 	*x = Build{}
-	mi := &file_agent_v1_agent_proto_msgTypes[100]
+	mi := &file_agent_v1_agent_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11206,7 +11806,7 @@ func (x *Build) String() string {
 func (*Build) ProtoMessage() {}
 
 func (x *Build) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[100]
+	mi := &file_agent_v1_agent_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11219,7 +11819,7 @@ func (x *Build) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Build.ProtoReflect.Descriptor instead.
 func (*Build) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{100}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *Build) GetOrgId() string {
@@ -11447,7 +12047,7 @@ type StaticBundleTarget struct {
 
 func (x *StaticBundleTarget) Reset() {
 	*x = StaticBundleTarget{}
-	mi := &file_agent_v1_agent_proto_msgTypes[101]
+	mi := &file_agent_v1_agent_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11459,7 +12059,7 @@ func (x *StaticBundleTarget) String() string {
 func (*StaticBundleTarget) ProtoMessage() {}
 
 func (x *StaticBundleTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[101]
+	mi := &file_agent_v1_agent_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11472,7 +12072,7 @@ func (x *StaticBundleTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StaticBundleTarget.ProtoReflect.Descriptor instead.
 func (*StaticBundleTarget) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{101}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *StaticBundleTarget) GetTransferId() string {
@@ -11525,7 +12125,7 @@ type StageStaticBundle struct {
 
 func (x *StageStaticBundle) Reset() {
 	*x = StageStaticBundle{}
-	mi := &file_agent_v1_agent_proto_msgTypes[102]
+	mi := &file_agent_v1_agent_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11537,7 +12137,7 @@ func (x *StageStaticBundle) String() string {
 func (*StageStaticBundle) ProtoMessage() {}
 
 func (x *StageStaticBundle) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[102]
+	mi := &file_agent_v1_agent_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11550,7 +12150,7 @@ func (x *StageStaticBundle) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StageStaticBundle.ProtoReflect.Descriptor instead.
 func (*StageStaticBundle) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{102}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *StageStaticBundle) GetBundleId() string {
@@ -11614,7 +12214,7 @@ type StageStaticBundleResult struct {
 
 func (x *StageStaticBundleResult) Reset() {
 	*x = StageStaticBundleResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[103]
+	mi := &file_agent_v1_agent_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11626,7 +12226,7 @@ func (x *StageStaticBundleResult) String() string {
 func (*StageStaticBundleResult) ProtoMessage() {}
 
 func (x *StageStaticBundleResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[103]
+	mi := &file_agent_v1_agent_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11639,7 +12239,7 @@ func (x *StageStaticBundleResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StageStaticBundleResult.ProtoReflect.Descriptor instead.
 func (*StageStaticBundleResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{103}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *StageStaticBundleResult) GetBundleId() string {
@@ -11681,7 +12281,7 @@ type PruneStaticBundles struct {
 
 func (x *PruneStaticBundles) Reset() {
 	*x = PruneStaticBundles{}
-	mi := &file_agent_v1_agent_proto_msgTypes[104]
+	mi := &file_agent_v1_agent_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11693,7 +12293,7 @@ func (x *PruneStaticBundles) String() string {
 func (*PruneStaticBundles) ProtoMessage() {}
 
 func (x *PruneStaticBundles) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[104]
+	mi := &file_agent_v1_agent_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11706,7 +12306,7 @@ func (x *PruneStaticBundles) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PruneStaticBundles.ProtoReflect.Descriptor instead.
 func (*PruneStaticBundles) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{104}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *PruneStaticBundles) GetRemoveBundleIds() []string {
@@ -11740,7 +12340,7 @@ type PruneStaticBundlesResult struct {
 
 func (x *PruneStaticBundlesResult) Reset() {
 	*x = PruneStaticBundlesResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[105]
+	mi := &file_agent_v1_agent_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11752,7 +12352,7 @@ func (x *PruneStaticBundlesResult) String() string {
 func (*PruneStaticBundlesResult) ProtoMessage() {}
 
 func (x *PruneStaticBundlesResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[105]
+	mi := &file_agent_v1_agent_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11765,7 +12365,7 @@ func (x *PruneStaticBundlesResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PruneStaticBundlesResult.ProtoReflect.Descriptor instead.
 func (*PruneStaticBundlesResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{105}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *PruneStaticBundlesResult) GetRemoved() int32 {
@@ -11816,13 +12416,22 @@ type CheckHealth struct {
 	// e.g. one created before the service got a health command) counts as healthy while it runs,
 	// unless this is set (a deploy waiting for its own check, which must have one).
 	ContainerHealthRequired bool `protobuf:"varint,13,opt,name=container_health_required,json=containerHealthRequired,proto3" json:"container_health_required,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Host header for the HTTP probe (path set, no engine/grpc/container probe); empty means the
+	// backend address as before. An agent without this field ignores it and keeps sending the
+	// backend address; a panel without it sends none, so an empty host is always valid.
+	Host string `protobuf:"bytes,14,opt,name=host,proto3" json:"host,omitempty"`
+	// restart_exited (start-up check of a service): a container that exited with code 0 is started
+	// again (a bounded number of times within this check) instead of failing the check at once;
+	// the restart is written to the deployment log. Older agents ignore it and fail fast, as
+	// before; a panel without it sends false, which keeps that behaviour.
+	RestartExited bool `protobuf:"varint,15,opt,name=restart_exited,json=restartExited,proto3" json:"restart_exited,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CheckHealth) Reset() {
 	*x = CheckHealth{}
-	mi := &file_agent_v1_agent_proto_msgTypes[106]
+	mi := &file_agent_v1_agent_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11834,7 +12443,7 @@ func (x *CheckHealth) String() string {
 func (*CheckHealth) ProtoMessage() {}
 
 func (x *CheckHealth) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[106]
+	mi := &file_agent_v1_agent_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11847,7 +12456,7 @@ func (x *CheckHealth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckHealth.ProtoReflect.Descriptor instead.
 func (*CheckHealth) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{106}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *CheckHealth) GetBackendAddr() string {
@@ -11941,6 +12550,20 @@ func (x *CheckHealth) GetContainerHealthRequired() bool {
 	return false
 }
 
+func (x *CheckHealth) GetHost() string {
+	if x != nil {
+		return x.Host
+	}
+	return ""
+}
+
+func (x *CheckHealth) GetRestartExited() bool {
+	if x != nil {
+		return x.RestartExited
+	}
+	return false
+}
+
 // ApplyRoutes replaces the whole dynamic config on an ingress node.
 type ApplyRoutes struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
@@ -11966,7 +12589,7 @@ type ApplyRoutes struct {
 
 func (x *ApplyRoutes) Reset() {
 	*x = ApplyRoutes{}
-	mi := &file_agent_v1_agent_proto_msgTypes[107]
+	mi := &file_agent_v1_agent_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11978,7 +12601,7 @@ func (x *ApplyRoutes) String() string {
 func (*ApplyRoutes) ProtoMessage() {}
 
 func (x *ApplyRoutes) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[107]
+	mi := &file_agent_v1_agent_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11991,7 +12614,7 @@ func (x *ApplyRoutes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyRoutes.ProtoReflect.Descriptor instead.
 func (*ApplyRoutes) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{107}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *ApplyRoutes) GetVersion() string {
@@ -12056,7 +12679,7 @@ type PanelRelay struct {
 
 func (x *PanelRelay) Reset() {
 	*x = PanelRelay{}
-	mi := &file_agent_v1_agent_proto_msgTypes[108]
+	mi := &file_agent_v1_agent_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12068,7 +12691,7 @@ func (x *PanelRelay) String() string {
 func (*PanelRelay) ProtoMessage() {}
 
 func (x *PanelRelay) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[108]
+	mi := &file_agent_v1_agent_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12081,7 +12704,7 @@ func (x *PanelRelay) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PanelRelay.ProtoReflect.Descriptor instead.
 func (*PanelRelay) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{108}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *PanelRelay) GetBackends() []string {
@@ -12127,7 +12750,7 @@ type ApplyEdge struct {
 
 func (x *ApplyEdge) Reset() {
 	*x = ApplyEdge{}
-	mi := &file_agent_v1_agent_proto_msgTypes[109]
+	mi := &file_agent_v1_agent_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12139,7 +12762,7 @@ func (x *ApplyEdge) String() string {
 func (*ApplyEdge) ProtoMessage() {}
 
 func (x *ApplyEdge) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[109]
+	mi := &file_agent_v1_agent_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12152,7 +12775,7 @@ func (x *ApplyEdge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyEdge.ProtoReflect.Descriptor instead.
 func (*ApplyEdge) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{109}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *ApplyEdge) GetVersion() string {
@@ -12244,7 +12867,7 @@ type EdgeCacheConfig struct {
 
 func (x *EdgeCacheConfig) Reset() {
 	*x = EdgeCacheConfig{}
-	mi := &file_agent_v1_agent_proto_msgTypes[110]
+	mi := &file_agent_v1_agent_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12256,7 +12879,7 @@ func (x *EdgeCacheConfig) String() string {
 func (*EdgeCacheConfig) ProtoMessage() {}
 
 func (x *EdgeCacheConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[110]
+	mi := &file_agent_v1_agent_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12269,7 +12892,7 @@ func (x *EdgeCacheConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeCacheConfig.ProtoReflect.Descriptor instead.
 func (*EdgeCacheConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{110}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *EdgeCacheConfig) GetEnabled() bool {
@@ -12311,7 +12934,7 @@ type EdgePurge struct {
 
 func (x *EdgePurge) Reset() {
 	*x = EdgePurge{}
-	mi := &file_agent_v1_agent_proto_msgTypes[111]
+	mi := &file_agent_v1_agent_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12323,7 +12946,7 @@ func (x *EdgePurge) String() string {
 func (*EdgePurge) ProtoMessage() {}
 
 func (x *EdgePurge) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[111]
+	mi := &file_agent_v1_agent_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12336,7 +12959,7 @@ func (x *EdgePurge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgePurge.ProtoReflect.Descriptor instead.
 func (*EdgePurge) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{111}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *EdgePurge) GetId() string {
@@ -12384,6 +13007,9 @@ type EdgeHost struct {
 	// Active check timeout: the service's health.timeout_seconds, as Traefik's check uses.
 	// 0 (an older panel): 2 s. An older agent ignores the field and keeps its fixed 2 s.
 	HealthTimeoutSeconds int32 `protobuf:"varint,17,opt,name=health_timeout_seconds,json=healthTimeoutSeconds,proto3" json:"health_timeout_seconds,omitempty"`
+	// Host the active check sends (the service's public hostname, as the agent's own probe does).
+	// Empty: the backend address. An older agent ignores the field.
+	HealthHost string `protobuf:"bytes,20,opt,name=health_host,json=healthHost,proto3" json:"health_host,omitempty"`
 	// Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
 	OtelRumJson []byte `protobuf:"bytes,18,opt,name=otel_rum_json,json=otelRumJson,proto3" json:"otel_rum_json,omitempty"`
 	// Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -12405,7 +13031,7 @@ type EdgeHost struct {
 
 func (x *EdgeHost) Reset() {
 	*x = EdgeHost{}
-	mi := &file_agent_v1_agent_proto_msgTypes[112]
+	mi := &file_agent_v1_agent_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12417,7 +13043,7 @@ func (x *EdgeHost) String() string {
 func (*EdgeHost) ProtoMessage() {}
 
 func (x *EdgeHost) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[112]
+	mi := &file_agent_v1_agent_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12430,7 +13056,7 @@ func (x *EdgeHost) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeHost.ProtoReflect.Descriptor instead.
 func (*EdgeHost) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{112}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *EdgeHost) GetHost() string {
@@ -12552,6 +13178,13 @@ func (x *EdgeHost) GetHealthTimeoutSeconds() int32 {
 	return 0
 }
 
+func (x *EdgeHost) GetHealthHost() string {
+	if x != nil {
+		return x.HealthHost
+	}
+	return ""
+}
+
 func (x *EdgeHost) GetOtelRumJson() []byte {
 	if x != nil {
 		return x.OtelRumJson
@@ -12598,7 +13231,7 @@ type EdgeRedirect struct {
 
 func (x *EdgeRedirect) Reset() {
 	*x = EdgeRedirect{}
-	mi := &file_agent_v1_agent_proto_msgTypes[113]
+	mi := &file_agent_v1_agent_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12610,7 +13243,7 @@ func (x *EdgeRedirect) String() string {
 func (*EdgeRedirect) ProtoMessage() {}
 
 func (x *EdgeRedirect) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[113]
+	mi := &file_agent_v1_agent_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12623,7 +13256,7 @@ func (x *EdgeRedirect) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeRedirect.ProtoReflect.Descriptor instead.
 func (*EdgeRedirect) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{113}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *EdgeRedirect) GetSourcePath() string {
@@ -12661,7 +13294,7 @@ type EdgeStatic struct {
 
 func (x *EdgeStatic) Reset() {
 	*x = EdgeStatic{}
-	mi := &file_agent_v1_agent_proto_msgTypes[114]
+	mi := &file_agent_v1_agent_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12673,7 +13306,7 @@ func (x *EdgeStatic) String() string {
 func (*EdgeStatic) ProtoMessage() {}
 
 func (x *EdgeStatic) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[114]
+	mi := &file_agent_v1_agent_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12686,7 +13319,7 @@ func (x *EdgeStatic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeStatic.ProtoReflect.Descriptor instead.
 func (*EdgeStatic) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{114}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *EdgeStatic) GetBundleId() string {
@@ -12746,7 +13379,7 @@ type EdgeStorage struct {
 
 func (x *EdgeStorage) Reset() {
 	*x = EdgeStorage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[115]
+	mi := &file_agent_v1_agent_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12758,7 +13391,7 @@ func (x *EdgeStorage) String() string {
 func (*EdgeStorage) ProtoMessage() {}
 
 func (x *EdgeStorage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[115]
+	mi := &file_agent_v1_agent_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12771,7 +13404,7 @@ func (x *EdgeStorage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeStorage.ProtoReflect.Descriptor instead.
 func (*EdgeStorage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{115}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *EdgeStorage) GetBucket() string {
@@ -12816,7 +13449,7 @@ type EdgeStorageCache struct {
 
 func (x *EdgeStorageCache) Reset() {
 	*x = EdgeStorageCache{}
-	mi := &file_agent_v1_agent_proto_msgTypes[116]
+	mi := &file_agent_v1_agent_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12828,7 +13461,7 @@ func (x *EdgeStorageCache) String() string {
 func (*EdgeStorageCache) ProtoMessage() {}
 
 func (x *EdgeStorageCache) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[116]
+	mi := &file_agent_v1_agent_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12841,7 +13474,7 @@ func (x *EdgeStorageCache) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeStorageCache.ProtoReflect.Descriptor instead.
 func (*EdgeStorageCache) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{116}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *EdgeStorageCache) GetMode() string {
@@ -12884,7 +13517,7 @@ type EdgeAnalytics struct {
 
 func (x *EdgeAnalytics) Reset() {
 	*x = EdgeAnalytics{}
-	mi := &file_agent_v1_agent_proto_msgTypes[117]
+	mi := &file_agent_v1_agent_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12896,7 +13529,7 @@ func (x *EdgeAnalytics) String() string {
 func (*EdgeAnalytics) ProtoMessage() {}
 
 func (x *EdgeAnalytics) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[117]
+	mi := &file_agent_v1_agent_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12909,7 +13542,7 @@ func (x *EdgeAnalytics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeAnalytics.ProtoReflect.Descriptor instead.
 func (*EdgeAnalytics) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{117}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *EdgeAnalytics) GetScriptUrl() string {
@@ -12952,7 +13585,7 @@ type EdgeBackend struct {
 
 func (x *EdgeBackend) Reset() {
 	*x = EdgeBackend{}
-	mi := &file_agent_v1_agent_proto_msgTypes[118]
+	mi := &file_agent_v1_agent_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12964,7 +13597,7 @@ func (x *EdgeBackend) String() string {
 func (*EdgeBackend) ProtoMessage() {}
 
 func (x *EdgeBackend) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[118]
+	mi := &file_agent_v1_agent_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12977,7 +13610,7 @@ func (x *EdgeBackend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeBackend.ProtoReflect.Descriptor instead.
 func (*EdgeBackend) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{118}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *EdgeBackend) GetUrl() string {
@@ -13029,7 +13662,7 @@ type EdgeDeployment struct {
 
 func (x *EdgeDeployment) Reset() {
 	*x = EdgeDeployment{}
-	mi := &file_agent_v1_agent_proto_msgTypes[119]
+	mi := &file_agent_v1_agent_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13041,7 +13674,7 @@ func (x *EdgeDeployment) String() string {
 func (*EdgeDeployment) ProtoMessage() {}
 
 func (x *EdgeDeployment) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[119]
+	mi := &file_agent_v1_agent_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13054,7 +13687,7 @@ func (x *EdgeDeployment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EdgeDeployment.ProtoReflect.Descriptor instead.
 func (*EdgeDeployment) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{119}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *EdgeDeployment) GetEnvName() string {
@@ -13159,7 +13792,7 @@ type CertFile struct {
 
 func (x *CertFile) Reset() {
 	*x = CertFile{}
-	mi := &file_agent_v1_agent_proto_msgTypes[120]
+	mi := &file_agent_v1_agent_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13171,7 +13804,7 @@ func (x *CertFile) String() string {
 func (*CertFile) ProtoMessage() {}
 
 func (x *CertFile) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[120]
+	mi := &file_agent_v1_agent_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13184,7 +13817,7 @@ func (x *CertFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertFile.ProtoReflect.Descriptor instead.
 func (*CertFile) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{120}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *CertFile) GetName() string {
@@ -13222,7 +13855,7 @@ type StreamLogs struct {
 
 func (x *StreamLogs) Reset() {
 	*x = StreamLogs{}
-	mi := &file_agent_v1_agent_proto_msgTypes[121]
+	mi := &file_agent_v1_agent_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13234,7 +13867,7 @@ func (x *StreamLogs) String() string {
 func (*StreamLogs) ProtoMessage() {}
 
 func (x *StreamLogs) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[121]
+	mi := &file_agent_v1_agent_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13247,7 +13880,7 @@ func (x *StreamLogs) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamLogs.ProtoReflect.Descriptor instead.
 func (*StreamLogs) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{121}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *StreamLogs) GetInstanceId() string {
@@ -13303,7 +13936,7 @@ type StopStream struct {
 
 func (x *StopStream) Reset() {
 	*x = StopStream{}
-	mi := &file_agent_v1_agent_proto_msgTypes[122]
+	mi := &file_agent_v1_agent_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13315,7 +13948,7 @@ func (x *StopStream) String() string {
 func (*StopStream) ProtoMessage() {}
 
 func (x *StopStream) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[122]
+	mi := &file_agent_v1_agent_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13328,7 +13961,7 @@ func (x *StopStream) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopStream.ProtoReflect.Descriptor instead.
 func (*StopStream) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{122}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *StopStream) GetStreamId() string {
@@ -13349,7 +13982,7 @@ type JoinMesh struct {
 
 func (x *JoinMesh) Reset() {
 	*x = JoinMesh{}
-	mi := &file_agent_v1_agent_proto_msgTypes[123]
+	mi := &file_agent_v1_agent_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13361,7 +13994,7 @@ func (x *JoinMesh) String() string {
 func (*JoinMesh) ProtoMessage() {}
 
 func (x *JoinMesh) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[123]
+	mi := &file_agent_v1_agent_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13374,7 +14007,7 @@ func (x *JoinMesh) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JoinMesh.ProtoReflect.Descriptor instead.
 func (*JoinMesh) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{123}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *JoinMesh) GetLoginServer() string {
@@ -13417,7 +14050,7 @@ type BackupEncryption struct {
 
 func (x *BackupEncryption) Reset() {
 	*x = BackupEncryption{}
-	mi := &file_agent_v1_agent_proto_msgTypes[124]
+	mi := &file_agent_v1_agent_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13429,7 +14062,7 @@ func (x *BackupEncryption) String() string {
 func (*BackupEncryption) ProtoMessage() {}
 
 func (x *BackupEncryption) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[124]
+	mi := &file_agent_v1_agent_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13442,7 +14075,7 @@ func (x *BackupEncryption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupEncryption.ProtoReflect.Descriptor instead.
 func (*BackupEncryption) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{124}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *BackupEncryption) GetKey() []byte {
@@ -13518,7 +14151,7 @@ type RunBackup struct {
 
 func (x *RunBackup) Reset() {
 	*x = RunBackup{}
-	mi := &file_agent_v1_agent_proto_msgTypes[125]
+	mi := &file_agent_v1_agent_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13530,7 +14163,7 @@ func (x *RunBackup) String() string {
 func (*RunBackup) ProtoMessage() {}
 
 func (x *RunBackup) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[125]
+	mi := &file_agent_v1_agent_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13543,7 +14176,7 @@ func (x *RunBackup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunBackup.ProtoReflect.Descriptor instead.
 func (*RunBackup) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{125}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *RunBackup) GetContainerId() string {
@@ -13609,7 +14242,7 @@ type RunRestore struct {
 
 func (x *RunRestore) Reset() {
 	*x = RunRestore{}
-	mi := &file_agent_v1_agent_proto_msgTypes[126]
+	mi := &file_agent_v1_agent_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13621,7 +14254,7 @@ func (x *RunRestore) String() string {
 func (*RunRestore) ProtoMessage() {}
 
 func (x *RunRestore) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[126]
+	mi := &file_agent_v1_agent_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13634,7 +14267,7 @@ func (x *RunRestore) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunRestore.ProtoReflect.Descriptor instead.
 func (*RunRestore) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{126}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *RunRestore) GetContainerId() string {
@@ -13711,7 +14344,7 @@ type VolumeBackupEntry struct {
 
 func (x *VolumeBackupEntry) Reset() {
 	*x = VolumeBackupEntry{}
-	mi := &file_agent_v1_agent_proto_msgTypes[127]
+	mi := &file_agent_v1_agent_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13723,7 +14356,7 @@ func (x *VolumeBackupEntry) String() string {
 func (*VolumeBackupEntry) ProtoMessage() {}
 
 func (x *VolumeBackupEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[127]
+	mi := &file_agent_v1_agent_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13736,7 +14369,7 @@ func (x *VolumeBackupEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeBackupEntry.ProtoReflect.Descriptor instead.
 func (*VolumeBackupEntry) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{127}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *VolumeBackupEntry) GetName() string {
@@ -13774,7 +14407,7 @@ type RunVolumeBackup struct {
 
 func (x *RunVolumeBackup) Reset() {
 	*x = RunVolumeBackup{}
-	mi := &file_agent_v1_agent_proto_msgTypes[128]
+	mi := &file_agent_v1_agent_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13786,7 +14419,7 @@ func (x *RunVolumeBackup) String() string {
 func (*RunVolumeBackup) ProtoMessage() {}
 
 func (x *RunVolumeBackup) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[128]
+	mi := &file_agent_v1_agent_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13799,7 +14432,7 @@ func (x *RunVolumeBackup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunVolumeBackup.ProtoReflect.Descriptor instead.
 func (*RunVolumeBackup) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{128}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *RunVolumeBackup) GetVolumes() []*VolumeBackupEntry {
@@ -13849,7 +14482,7 @@ type VolumeRestoreEntry struct {
 
 func (x *VolumeRestoreEntry) Reset() {
 	*x = VolumeRestoreEntry{}
-	mi := &file_agent_v1_agent_proto_msgTypes[129]
+	mi := &file_agent_v1_agent_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13861,7 +14494,7 @@ func (x *VolumeRestoreEntry) String() string {
 func (*VolumeRestoreEntry) ProtoMessage() {}
 
 func (x *VolumeRestoreEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[129]
+	mi := &file_agent_v1_agent_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13874,7 +14507,7 @@ func (x *VolumeRestoreEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VolumeRestoreEntry.ProtoReflect.Descriptor instead.
 func (*VolumeRestoreEntry) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{129}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *VolumeRestoreEntry) GetName() string {
@@ -13919,7 +14552,7 @@ type RunVolumeRestore struct {
 
 func (x *RunVolumeRestore) Reset() {
 	*x = RunVolumeRestore{}
-	mi := &file_agent_v1_agent_proto_msgTypes[130]
+	mi := &file_agent_v1_agent_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13931,7 +14564,7 @@ func (x *RunVolumeRestore) String() string {
 func (*RunVolumeRestore) ProtoMessage() {}
 
 func (x *RunVolumeRestore) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[130]
+	mi := &file_agent_v1_agent_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13944,7 +14577,7 @@ func (x *RunVolumeRestore) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunVolumeRestore.ProtoReflect.Descriptor instead.
 func (*RunVolumeRestore) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{130}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *RunVolumeRestore) GetVolumes() []*VolumeRestoreEntry {
@@ -13999,7 +14632,7 @@ type RunImport struct {
 
 func (x *RunImport) Reset() {
 	*x = RunImport{}
-	mi := &file_agent_v1_agent_proto_msgTypes[131]
+	mi := &file_agent_v1_agent_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14011,7 +14644,7 @@ func (x *RunImport) String() string {
 func (*RunImport) ProtoMessage() {}
 
 func (x *RunImport) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[131]
+	mi := &file_agent_v1_agent_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14024,7 +14657,7 @@ func (x *RunImport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunImport.ProtoReflect.Descriptor instead.
 func (*RunImport) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{131}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *RunImport) GetContainerId() string {
@@ -14111,7 +14744,7 @@ type ImportOptions struct {
 
 func (x *ImportOptions) Reset() {
 	*x = ImportOptions{}
-	mi := &file_agent_v1_agent_proto_msgTypes[132]
+	mi := &file_agent_v1_agent_proto_msgTypes[137]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14123,7 +14756,7 @@ func (x *ImportOptions) String() string {
 func (*ImportOptions) ProtoMessage() {}
 
 func (x *ImportOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[132]
+	mi := &file_agent_v1_agent_proto_msgTypes[137]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14136,7 +14769,7 @@ func (x *ImportOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportOptions.ProtoReflect.Descriptor instead.
 func (*ImportOptions) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{132}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{137}
 }
 
 func (x *ImportOptions) GetClean() bool {
@@ -14194,7 +14827,7 @@ type S3Target struct {
 
 func (x *S3Target) Reset() {
 	*x = S3Target{}
-	mi := &file_agent_v1_agent_proto_msgTypes[133]
+	mi := &file_agent_v1_agent_proto_msgTypes[138]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14206,7 +14839,7 @@ func (x *S3Target) String() string {
 func (*S3Target) ProtoMessage() {}
 
 func (x *S3Target) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[133]
+	mi := &file_agent_v1_agent_proto_msgTypes[138]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14219,7 +14852,7 @@ func (x *S3Target) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use S3Target.ProtoReflect.Descriptor instead.
 func (*S3Target) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{133}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{138}
 }
 
 func (x *S3Target) GetEndpoint() string {
@@ -14272,7 +14905,7 @@ type ApplyEnvProxies struct {
 
 func (x *ApplyEnvProxies) Reset() {
 	*x = ApplyEnvProxies{}
-	mi := &file_agent_v1_agent_proto_msgTypes[134]
+	mi := &file_agent_v1_agent_proto_msgTypes[139]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14284,7 +14917,7 @@ func (x *ApplyEnvProxies) String() string {
 func (*ApplyEnvProxies) ProtoMessage() {}
 
 func (x *ApplyEnvProxies) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[134]
+	mi := &file_agent_v1_agent_proto_msgTypes[139]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14297,7 +14930,7 @@ func (x *ApplyEnvProxies) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyEnvProxies.ProtoReflect.Descriptor instead.
 func (*ApplyEnvProxies) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{134}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{139}
 }
 
 func (x *ApplyEnvProxies) GetVersion() string {
@@ -14322,13 +14955,20 @@ type EnvProxy struct {
 	Services        []*ProxiedService      `protobuf:"bytes,4,rep,name=services,proto3" json:"services,omitempty"`
 	DnsCode         string                 `protobuf:"bytes,5,opt,name=dns_code,json=dnsCode,proto3" json:"dns_code,omitempty"`                         // immutable six-character base32 environment namespace
 	EnvironmentKind string                 `protobuf:"bytes,6,opt,name=environment_kind,json=environmentKind,proto3" json:"environment_kind,omitempty"` // production adds pro. before env-<dns_code>
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Services with a routed copy on this node, for agents with the forwarder: it answers
+	// `<alias>.agent.berth.internal` (that name only, never the bare alias, which the engine's DNS
+	// answers with the local containers) with a virtual IP that forwards to these backends, which
+	// are the routed copies on this node (alias, port, backends, extra_ports, service_id as in
+	// services). Never given to HAProxy proxies. Older agents ignore the field, and the name then
+	// resolves only through the engine's alias.
+	LocalServices []*ProxiedService `protobuf:"bytes,7,rep,name=local_services,json=localServices,proto3" json:"local_services,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EnvProxy) Reset() {
 	*x = EnvProxy{}
-	mi := &file_agent_v1_agent_proto_msgTypes[135]
+	mi := &file_agent_v1_agent_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14340,7 +14980,7 @@ func (x *EnvProxy) String() string {
 func (*EnvProxy) ProtoMessage() {}
 
 func (x *EnvProxy) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[135]
+	mi := &file_agent_v1_agent_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14353,7 +14993,7 @@ func (x *EnvProxy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvProxy.ProtoReflect.Descriptor instead.
 func (*EnvProxy) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{135}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *EnvProxy) GetEnvId() string {
@@ -14398,6 +15038,13 @@ func (x *EnvProxy) GetEnvironmentKind() string {
 	return ""
 }
 
+func (x *EnvProxy) GetLocalServices() []*ProxiedService {
+	if x != nil {
+		return x.LocalServices
+	}
+	return nil
+}
+
 type ProxiedService struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	DnsLabel  string                 `protobuf:"bytes,5,opt,name=dns_label,json=dnsLabel,proto3" json:"dns_label,omitempty"`    // immutable scoped label, separate from service_id
@@ -14426,7 +15073,7 @@ type ProxiedService struct {
 
 func (x *ProxiedService) Reset() {
 	*x = ProxiedService{}
-	mi := &file_agent_v1_agent_proto_msgTypes[136]
+	mi := &file_agent_v1_agent_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14438,7 +15085,7 @@ func (x *ProxiedService) String() string {
 func (*ProxiedService) ProtoMessage() {}
 
 func (x *ProxiedService) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[136]
+	mi := &file_agent_v1_agent_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14451,7 +15098,7 @@ func (x *ProxiedService) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxiedService.ProtoReflect.Descriptor instead.
 func (*ProxiedService) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{136}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *ProxiedService) GetDnsLabel() string {
@@ -14532,7 +15179,7 @@ type ApplyDBIngress struct {
 
 func (x *ApplyDBIngress) Reset() {
 	*x = ApplyDBIngress{}
-	mi := &file_agent_v1_agent_proto_msgTypes[137]
+	mi := &file_agent_v1_agent_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14544,7 +15191,7 @@ func (x *ApplyDBIngress) String() string {
 func (*ApplyDBIngress) ProtoMessage() {}
 
 func (x *ApplyDBIngress) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[137]
+	mi := &file_agent_v1_agent_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14557,7 +15204,7 @@ func (x *ApplyDBIngress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyDBIngress.ProtoReflect.Descriptor instead.
 func (*ApplyDBIngress) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{137}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *ApplyDBIngress) GetVersion() string {
@@ -14599,7 +15246,7 @@ type DBIngressListener struct {
 
 func (x *DBIngressListener) Reset() {
 	*x = DBIngressListener{}
-	mi := &file_agent_v1_agent_proto_msgTypes[138]
+	mi := &file_agent_v1_agent_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14611,7 +15258,7 @@ func (x *DBIngressListener) String() string {
 func (*DBIngressListener) ProtoMessage() {}
 
 func (x *DBIngressListener) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[138]
+	mi := &file_agent_v1_agent_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14624,7 +15271,7 @@ func (x *DBIngressListener) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DBIngressListener.ProtoReflect.Descriptor instead.
 func (*DBIngressListener) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{138}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{143}
 }
 
 func (x *DBIngressListener) GetId() string {
@@ -14715,7 +15362,7 @@ type DBIngressStatus struct {
 
 func (x *DBIngressStatus) Reset() {
 	*x = DBIngressStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[139]
+	mi := &file_agent_v1_agent_proto_msgTypes[144]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14727,7 +15374,7 @@ func (x *DBIngressStatus) String() string {
 func (*DBIngressStatus) ProtoMessage() {}
 
 func (x *DBIngressStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[139]
+	mi := &file_agent_v1_agent_proto_msgTypes[144]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14740,7 +15387,7 @@ func (x *DBIngressStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DBIngressStatus.ProtoReflect.Descriptor instead.
 func (*DBIngressStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{139}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{144}
 }
 
 func (x *DBIngressStatus) GetVersion() string {
@@ -14775,7 +15422,7 @@ type DBIngressListenerStatus struct {
 
 func (x *DBIngressListenerStatus) Reset() {
 	*x = DBIngressListenerStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[140]
+	mi := &file_agent_v1_agent_proto_msgTypes[145]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14787,7 +15434,7 @@ func (x *DBIngressListenerStatus) String() string {
 func (*DBIngressListenerStatus) ProtoMessage() {}
 
 func (x *DBIngressListenerStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[140]
+	mi := &file_agent_v1_agent_proto_msgTypes[145]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14800,7 +15447,7 @@ func (x *DBIngressListenerStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DBIngressListenerStatus.ProtoReflect.Descriptor instead.
 func (*DBIngressListenerStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{140}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{145}
 }
 
 func (x *DBIngressListenerStatus) GetId() string {
@@ -14859,7 +15506,7 @@ type ApplyPublicTCPProxy struct {
 
 func (x *ApplyPublicTCPProxy) Reset() {
 	*x = ApplyPublicTCPProxy{}
-	mi := &file_agent_v1_agent_proto_msgTypes[141]
+	mi := &file_agent_v1_agent_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14871,7 +15518,7 @@ func (x *ApplyPublicTCPProxy) String() string {
 func (*ApplyPublicTCPProxy) ProtoMessage() {}
 
 func (x *ApplyPublicTCPProxy) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[141]
+	mi := &file_agent_v1_agent_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14884,7 +15531,7 @@ func (x *ApplyPublicTCPProxy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyPublicTCPProxy.ProtoReflect.Descriptor instead.
 func (*ApplyPublicTCPProxy) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{141}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *ApplyPublicTCPProxy) GetVersion() string {
@@ -14917,7 +15564,7 @@ type PublicTCPProxyListener struct {
 
 func (x *PublicTCPProxyListener) Reset() {
 	*x = PublicTCPProxyListener{}
-	mi := &file_agent_v1_agent_proto_msgTypes[142]
+	mi := &file_agent_v1_agent_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14929,7 +15576,7 @@ func (x *PublicTCPProxyListener) String() string {
 func (*PublicTCPProxyListener) ProtoMessage() {}
 
 func (x *PublicTCPProxyListener) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[142]
+	mi := &file_agent_v1_agent_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14942,7 +15589,7 @@ func (x *PublicTCPProxyListener) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublicTCPProxyListener.ProtoReflect.Descriptor instead.
 func (*PublicTCPProxyListener) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{142}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *PublicTCPProxyListener) GetId() string {
@@ -15011,7 +15658,7 @@ type PublicTCPProxyStatus struct {
 
 func (x *PublicTCPProxyStatus) Reset() {
 	*x = PublicTCPProxyStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[143]
+	mi := &file_agent_v1_agent_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15023,7 +15670,7 @@ func (x *PublicTCPProxyStatus) String() string {
 func (*PublicTCPProxyStatus) ProtoMessage() {}
 
 func (x *PublicTCPProxyStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[143]
+	mi := &file_agent_v1_agent_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15036,7 +15683,7 @@ func (x *PublicTCPProxyStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublicTCPProxyStatus.ProtoReflect.Descriptor instead.
 func (*PublicTCPProxyStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{143}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *PublicTCPProxyStatus) GetVersion() string {
@@ -15065,7 +15712,7 @@ type PublicTCPProxyListenerStatus struct {
 
 func (x *PublicTCPProxyListenerStatus) Reset() {
 	*x = PublicTCPProxyListenerStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[144]
+	mi := &file_agent_v1_agent_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15077,7 +15724,7 @@ func (x *PublicTCPProxyListenerStatus) String() string {
 func (*PublicTCPProxyListenerStatus) ProtoMessage() {}
 
 func (x *PublicTCPProxyListenerStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[144]
+	mi := &file_agent_v1_agent_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15090,7 +15737,7 @@ func (x *PublicTCPProxyListenerStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublicTCPProxyListenerStatus.ProtoReflect.Descriptor instead.
 func (*PublicTCPProxyListenerStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{144}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{149}
 }
 
 func (x *PublicTCPProxyListenerStatus) GetId() string {
@@ -15143,7 +15790,7 @@ type RedisRoute struct {
 
 func (x *RedisRoute) Reset() {
 	*x = RedisRoute{}
-	mi := &file_agent_v1_agent_proto_msgTypes[145]
+	mi := &file_agent_v1_agent_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15155,7 +15802,7 @@ func (x *RedisRoute) String() string {
 func (*RedisRoute) ProtoMessage() {}
 
 func (x *RedisRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[145]
+	mi := &file_agent_v1_agent_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15168,7 +15815,7 @@ func (x *RedisRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RedisRoute.ProtoReflect.Descriptor instead.
 func (*RedisRoute) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{145}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *RedisRoute) GetMembers() []string {
@@ -15228,7 +15875,7 @@ type ExternalTLSListener struct {
 
 func (x *ExternalTLSListener) Reset() {
 	*x = ExternalTLSListener{}
-	mi := &file_agent_v1_agent_proto_msgTypes[146]
+	mi := &file_agent_v1_agent_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15240,7 +15887,7 @@ func (x *ExternalTLSListener) String() string {
 func (*ExternalTLSListener) ProtoMessage() {}
 
 func (x *ExternalTLSListener) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[146]
+	mi := &file_agent_v1_agent_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15253,7 +15900,7 @@ func (x *ExternalTLSListener) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExternalTLSListener.ProtoReflect.Descriptor instead.
 func (*ExternalTLSListener) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{146}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *ExternalTLSListener) GetPort() int32 {
@@ -15303,7 +15950,7 @@ type RedisProbe struct {
 
 func (x *RedisProbe) Reset() {
 	*x = RedisProbe{}
-	mi := &file_agent_v1_agent_proto_msgTypes[147]
+	mi := &file_agent_v1_agent_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15315,7 +15962,7 @@ func (x *RedisProbe) String() string {
 func (*RedisProbe) ProtoMessage() {}
 
 func (x *RedisProbe) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[147]
+	mi := &file_agent_v1_agent_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15328,7 +15975,7 @@ func (x *RedisProbe) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RedisProbe.ProtoReflect.Descriptor instead.
 func (*RedisProbe) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{147}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{152}
 }
 
 func (x *RedisProbe) GetUser() string {
@@ -15356,7 +16003,7 @@ type ProxiedPort struct {
 
 func (x *ProxiedPort) Reset() {
 	*x = ProxiedPort{}
-	mi := &file_agent_v1_agent_proto_msgTypes[148]
+	mi := &file_agent_v1_agent_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15368,7 +16015,7 @@ func (x *ProxiedPort) String() string {
 func (*ProxiedPort) ProtoMessage() {}
 
 func (x *ProxiedPort) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[148]
+	mi := &file_agent_v1_agent_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15381,7 +16028,7 @@ func (x *ProxiedPort) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxiedPort.ProtoReflect.Descriptor instead.
 func (*ProxiedPort) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{148}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *ProxiedPort) GetPort() int32 {
@@ -15421,7 +16068,7 @@ type SetConfig struct {
 
 func (x *SetConfig) Reset() {
 	*x = SetConfig{}
-	mi := &file_agent_v1_agent_proto_msgTypes[149]
+	mi := &file_agent_v1_agent_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15433,7 +16080,7 @@ func (x *SetConfig) String() string {
 func (*SetConfig) ProtoMessage() {}
 
 func (x *SetConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[149]
+	mi := &file_agent_v1_agent_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15446,7 +16093,7 @@ func (x *SetConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetConfig.ProtoReflect.Descriptor instead.
 func (*SetConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{149}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{154}
 }
 
 func (x *SetConfig) GetUpsert() []*EnvConfig {
@@ -15508,7 +16155,7 @@ type EnvConfig struct {
 
 func (x *EnvConfig) Reset() {
 	*x = EnvConfig{}
-	mi := &file_agent_v1_agent_proto_msgTypes[150]
+	mi := &file_agent_v1_agent_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15520,7 +16167,7 @@ func (x *EnvConfig) String() string {
 func (*EnvConfig) ProtoMessage() {}
 
 func (x *EnvConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[150]
+	mi := &file_agent_v1_agent_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15533,7 +16180,7 @@ func (x *EnvConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvConfig.ProtoReflect.Descriptor instead.
 func (*EnvConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{150}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{155}
 }
 
 func (x *EnvConfig) GetOrgId() string {
@@ -15650,7 +16297,7 @@ type EnvStorage struct {
 
 func (x *EnvStorage) Reset() {
 	*x = EnvStorage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[151]
+	mi := &file_agent_v1_agent_proto_msgTypes[156]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15662,7 +16309,7 @@ func (x *EnvStorage) String() string {
 func (*EnvStorage) ProtoMessage() {}
 
 func (x *EnvStorage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[151]
+	mi := &file_agent_v1_agent_proto_msgTypes[156]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15675,7 +16322,7 @@ func (x *EnvStorage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvStorage.ProtoReflect.Descriptor instead.
 func (*EnvStorage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{151}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{156}
 }
 
 func (x *EnvStorage) GetMembers() []*EnvStorageMember {
@@ -15726,7 +16373,7 @@ type EnvStorageMember struct {
 
 func (x *EnvStorageMember) Reset() {
 	*x = EnvStorageMember{}
-	mi := &file_agent_v1_agent_proto_msgTypes[152]
+	mi := &file_agent_v1_agent_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15738,7 +16385,7 @@ func (x *EnvStorageMember) String() string {
 func (*EnvStorageMember) ProtoMessage() {}
 
 func (x *EnvStorageMember) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[152]
+	mi := &file_agent_v1_agent_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15751,7 +16398,7 @@ func (x *EnvStorageMember) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvStorageMember.ProtoReflect.Descriptor instead.
 func (*EnvStorageMember) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{152}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{157}
 }
 
 func (x *EnvStorageMember) GetAddr() string {
@@ -15799,7 +16446,7 @@ type EnvStorageBinding struct {
 
 func (x *EnvStorageBinding) Reset() {
 	*x = EnvStorageBinding{}
-	mi := &file_agent_v1_agent_proto_msgTypes[153]
+	mi := &file_agent_v1_agent_proto_msgTypes[158]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15811,7 +16458,7 @@ func (x *EnvStorageBinding) String() string {
 func (*EnvStorageBinding) ProtoMessage() {}
 
 func (x *EnvStorageBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[153]
+	mi := &file_agent_v1_agent_proto_msgTypes[158]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15824,7 +16471,7 @@ func (x *EnvStorageBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvStorageBinding.ProtoReflect.Descriptor instead.
 func (*EnvStorageBinding) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{153}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{158}
 }
 
 func (x *EnvStorageBinding) GetId() string {
@@ -15853,7 +16500,7 @@ type EnvStorageKey struct {
 
 func (x *EnvStorageKey) Reset() {
 	*x = EnvStorageKey{}
-	mi := &file_agent_v1_agent_proto_msgTypes[154]
+	mi := &file_agent_v1_agent_proto_msgTypes[159]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15865,7 +16512,7 @@ func (x *EnvStorageKey) String() string {
 func (*EnvStorageKey) ProtoMessage() {}
 
 func (x *EnvStorageKey) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[154]
+	mi := &file_agent_v1_agent_proto_msgTypes[159]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15878,7 +16525,7 @@ func (x *EnvStorageKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvStorageKey.ProtoReflect.Descriptor instead.
 func (*EnvStorageKey) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{154}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{159}
 }
 
 func (x *EnvStorageKey) GetAccessKey() string {
@@ -15929,7 +16576,7 @@ type EnvDatabase struct {
 
 func (x *EnvDatabase) Reset() {
 	*x = EnvDatabase{}
-	mi := &file_agent_v1_agent_proto_msgTypes[155]
+	mi := &file_agent_v1_agent_proto_msgTypes[160]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15941,7 +16588,7 @@ func (x *EnvDatabase) String() string {
 func (*EnvDatabase) ProtoMessage() {}
 
 func (x *EnvDatabase) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[155]
+	mi := &file_agent_v1_agent_proto_msgTypes[160]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15954,7 +16601,7 @@ func (x *EnvDatabase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvDatabase.ProtoReflect.Descriptor instead.
 func (*EnvDatabase) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{155}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{160}
 }
 
 func (x *EnvDatabase) GetServiceId() string {
@@ -16020,7 +16667,7 @@ type DatabaseBackend struct {
 
 func (x *DatabaseBackend) Reset() {
 	*x = DatabaseBackend{}
-	mi := &file_agent_v1_agent_proto_msgTypes[156]
+	mi := &file_agent_v1_agent_proto_msgTypes[161]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16032,7 +16679,7 @@ func (x *DatabaseBackend) String() string {
 func (*DatabaseBackend) ProtoMessage() {}
 
 func (x *DatabaseBackend) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[156]
+	mi := &file_agent_v1_agent_proto_msgTypes[161]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16045,7 +16692,7 @@ func (x *DatabaseBackend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseBackend.ProtoReflect.Descriptor instead.
 func (*DatabaseBackend) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{156}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{161}
 }
 
 func (x *DatabaseBackend) GetAddr() string {
@@ -16080,7 +16727,7 @@ type EnvD2 struct {
 
 func (x *EnvD2) Reset() {
 	*x = EnvD2{}
-	mi := &file_agent_v1_agent_proto_msgTypes[157]
+	mi := &file_agent_v1_agent_proto_msgTypes[162]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16092,7 +16739,7 @@ func (x *EnvD2) String() string {
 func (*EnvD2) ProtoMessage() {}
 
 func (x *EnvD2) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[157]
+	mi := &file_agent_v1_agent_proto_msgTypes[162]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16105,7 +16752,7 @@ func (x *EnvD2) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvD2.ProtoReflect.Descriptor instead.
 func (*EnvD2) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{157}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{162}
 }
 
 func (x *EnvD2) GetBackend() string {
@@ -16163,7 +16810,7 @@ type EnvQueues struct {
 
 func (x *EnvQueues) Reset() {
 	*x = EnvQueues{}
-	mi := &file_agent_v1_agent_proto_msgTypes[158]
+	mi := &file_agent_v1_agent_proto_msgTypes[163]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16175,7 +16822,7 @@ func (x *EnvQueues) String() string {
 func (*EnvQueues) ProtoMessage() {}
 
 func (x *EnvQueues) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[158]
+	mi := &file_agent_v1_agent_proto_msgTypes[163]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16188,7 +16835,7 @@ func (x *EnvQueues) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvQueues.ProtoReflect.Descriptor instead.
 func (*EnvQueues) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{158}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{163}
 }
 
 func (x *EnvQueues) GetResourceEnvironmentId() string {
@@ -16327,7 +16974,7 @@ type QueueCell struct {
 
 func (x *QueueCell) Reset() {
 	*x = QueueCell{}
-	mi := &file_agent_v1_agent_proto_msgTypes[159]
+	mi := &file_agent_v1_agent_proto_msgTypes[164]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16339,7 +16986,7 @@ func (x *QueueCell) String() string {
 func (*QueueCell) ProtoMessage() {}
 
 func (x *QueueCell) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[159]
+	mi := &file_agent_v1_agent_proto_msgTypes[164]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16352,7 +16999,7 @@ func (x *QueueCell) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueCell.ProtoReflect.Descriptor instead.
 func (*QueueCell) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{159}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{164}
 }
 
 func (x *QueueCell) GetRegion() string {
@@ -16423,7 +17070,7 @@ type QueueDef struct {
 
 func (x *QueueDef) Reset() {
 	*x = QueueDef{}
-	mi := &file_agent_v1_agent_proto_msgTypes[160]
+	mi := &file_agent_v1_agent_proto_msgTypes[165]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16435,7 +17082,7 @@ func (x *QueueDef) String() string {
 func (*QueueDef) ProtoMessage() {}
 
 func (x *QueueDef) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[160]
+	mi := &file_agent_v1_agent_proto_msgTypes[165]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16448,7 +17095,7 @@ func (x *QueueDef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueDef.ProtoReflect.Descriptor instead.
 func (*QueueDef) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{160}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{165}
 }
 
 func (x *QueueDef) GetName() string {
@@ -16565,7 +17212,7 @@ type EnvKV struct {
 
 func (x *EnvKV) Reset() {
 	*x = EnvKV{}
-	mi := &file_agent_v1_agent_proto_msgTypes[161]
+	mi := &file_agent_v1_agent_proto_msgTypes[166]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16577,7 +17224,7 @@ func (x *EnvKV) String() string {
 func (*EnvKV) ProtoMessage() {}
 
 func (x *EnvKV) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[161]
+	mi := &file_agent_v1_agent_proto_msgTypes[166]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16590,7 +17237,7 @@ func (x *EnvKV) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvKV.ProtoReflect.Descriptor instead.
 func (*EnvKV) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{161}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{166}
 }
 
 func (x *EnvKV) GetResourceEnvironmentId() string {
@@ -16679,7 +17326,7 @@ type ValkeyExec struct {
 
 func (x *ValkeyExec) Reset() {
 	*x = ValkeyExec{}
-	mi := &file_agent_v1_agent_proto_msgTypes[162]
+	mi := &file_agent_v1_agent_proto_msgTypes[167]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16691,7 +17338,7 @@ func (x *ValkeyExec) String() string {
 func (*ValkeyExec) ProtoMessage() {}
 
 func (x *ValkeyExec) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[162]
+	mi := &file_agent_v1_agent_proto_msgTypes[167]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16704,7 +17351,7 @@ func (x *ValkeyExec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyExec.ProtoReflect.Descriptor instead.
 func (*ValkeyExec) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{162}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{167}
 }
 
 func (x *ValkeyExec) GetContainerId() string {
@@ -16730,7 +17377,7 @@ type ValkeyCommand struct {
 
 func (x *ValkeyCommand) Reset() {
 	*x = ValkeyCommand{}
-	mi := &file_agent_v1_agent_proto_msgTypes[163]
+	mi := &file_agent_v1_agent_proto_msgTypes[168]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16742,7 +17389,7 @@ func (x *ValkeyCommand) String() string {
 func (*ValkeyCommand) ProtoMessage() {}
 
 func (x *ValkeyCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[163]
+	mi := &file_agent_v1_agent_proto_msgTypes[168]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16755,7 +17402,7 @@ func (x *ValkeyCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyCommand.ProtoReflect.Descriptor instead.
 func (*ValkeyCommand) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{163}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{168}
 }
 
 func (x *ValkeyCommand) GetArgs() [][]byte {
@@ -16774,7 +17421,7 @@ type ValkeyResult struct {
 
 func (x *ValkeyResult) Reset() {
 	*x = ValkeyResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[164]
+	mi := &file_agent_v1_agent_proto_msgTypes[169]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16786,7 +17433,7 @@ func (x *ValkeyResult) String() string {
 func (*ValkeyResult) ProtoMessage() {}
 
 func (x *ValkeyResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[164]
+	mi := &file_agent_v1_agent_proto_msgTypes[169]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16799,7 +17446,7 @@ func (x *ValkeyResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyResult.ProtoReflect.Descriptor instead.
 func (*ValkeyResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{164}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{169}
 }
 
 func (x *ValkeyResult) GetReplies() []*ValkeyReply {
@@ -16825,7 +17472,7 @@ type ValkeyReply struct {
 
 func (x *ValkeyReply) Reset() {
 	*x = ValkeyReply{}
-	mi := &file_agent_v1_agent_proto_msgTypes[165]
+	mi := &file_agent_v1_agent_proto_msgTypes[170]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16837,7 +17484,7 @@ func (x *ValkeyReply) String() string {
 func (*ValkeyReply) ProtoMessage() {}
 
 func (x *ValkeyReply) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[165]
+	mi := &file_agent_v1_agent_proto_msgTypes[170]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16850,7 +17497,7 @@ func (x *ValkeyReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyReply.ProtoReflect.Descriptor instead.
 func (*ValkeyReply) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{165}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{170}
 }
 
 func (x *ValkeyReply) GetError() string {
@@ -16912,7 +17559,7 @@ type ConfigTokenHash struct {
 
 func (x *ConfigTokenHash) Reset() {
 	*x = ConfigTokenHash{}
-	mi := &file_agent_v1_agent_proto_msgTypes[166]
+	mi := &file_agent_v1_agent_proto_msgTypes[171]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16924,7 +17571,7 @@ func (x *ConfigTokenHash) String() string {
 func (*ConfigTokenHash) ProtoMessage() {}
 
 func (x *ConfigTokenHash) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[166]
+	mi := &file_agent_v1_agent_proto_msgTypes[171]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16937,7 +17584,7 @@ func (x *ConfigTokenHash) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigTokenHash.ProtoReflect.Descriptor instead.
 func (*ConfigTokenHash) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{166}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{171}
 }
 
 func (x *ConfigTokenHash) GetSha256() []byte {
@@ -16974,7 +17621,7 @@ type DatabaseBrowse struct {
 
 func (x *DatabaseBrowse) Reset() {
 	*x = DatabaseBrowse{}
-	mi := &file_agent_v1_agent_proto_msgTypes[167]
+	mi := &file_agent_v1_agent_proto_msgTypes[172]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16986,7 +17633,7 @@ func (x *DatabaseBrowse) String() string {
 func (*DatabaseBrowse) ProtoMessage() {}
 
 func (x *DatabaseBrowse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[167]
+	mi := &file_agent_v1_agent_proto_msgTypes[172]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16999,7 +17646,7 @@ func (x *DatabaseBrowse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseBrowse.ProtoReflect.Descriptor instead.
 func (*DatabaseBrowse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{167}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{172}
 }
 
 func (x *DatabaseBrowse) GetContainerId() string {
@@ -17088,7 +17735,7 @@ type DatabaseBrowseResult struct {
 
 func (x *DatabaseBrowseResult) Reset() {
 	*x = DatabaseBrowseResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[168]
+	mi := &file_agent_v1_agent_proto_msgTypes[173]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17100,7 +17747,7 @@ func (x *DatabaseBrowseResult) String() string {
 func (*DatabaseBrowseResult) ProtoMessage() {}
 
 func (x *DatabaseBrowseResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[168]
+	mi := &file_agent_v1_agent_proto_msgTypes[173]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17113,7 +17760,7 @@ func (x *DatabaseBrowseResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseBrowseResult.ProtoReflect.Descriptor instead.
 func (*DatabaseBrowseResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{168}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{173}
 }
 
 func (x *DatabaseBrowseResult) GetJson() []byte {
@@ -17142,7 +17789,7 @@ type DatabaseQuery struct {
 
 func (x *DatabaseQuery) Reset() {
 	*x = DatabaseQuery{}
-	mi := &file_agent_v1_agent_proto_msgTypes[169]
+	mi := &file_agent_v1_agent_proto_msgTypes[174]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17154,7 +17801,7 @@ func (x *DatabaseQuery) String() string {
 func (*DatabaseQuery) ProtoMessage() {}
 
 func (x *DatabaseQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[169]
+	mi := &file_agent_v1_agent_proto_msgTypes[174]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17167,7 +17814,7 @@ func (x *DatabaseQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseQuery.ProtoReflect.Descriptor instead.
 func (*DatabaseQuery) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{169}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{174}
 }
 
 func (x *DatabaseQuery) GetContainerId() string {
@@ -17250,7 +17897,7 @@ type DatabaseQueryResult struct {
 
 func (x *DatabaseQueryResult) Reset() {
 	*x = DatabaseQueryResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[170]
+	mi := &file_agent_v1_agent_proto_msgTypes[175]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17262,7 +17909,7 @@ func (x *DatabaseQueryResult) String() string {
 func (*DatabaseQueryResult) ProtoMessage() {}
 
 func (x *DatabaseQueryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[170]
+	mi := &file_agent_v1_agent_proto_msgTypes[175]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17275,7 +17922,7 @@ func (x *DatabaseQueryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseQueryResult.ProtoReflect.Descriptor instead.
 func (*DatabaseQueryResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{170}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{175}
 }
 
 func (x *DatabaseQueryResult) GetJson() []byte {
@@ -17316,7 +17963,7 @@ type DatabaseControl struct {
 
 func (x *DatabaseControl) Reset() {
 	*x = DatabaseControl{}
-	mi := &file_agent_v1_agent_proto_msgTypes[171]
+	mi := &file_agent_v1_agent_proto_msgTypes[176]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17328,7 +17975,7 @@ func (x *DatabaseControl) String() string {
 func (*DatabaseControl) ProtoMessage() {}
 
 func (x *DatabaseControl) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[171]
+	mi := &file_agent_v1_agent_proto_msgTypes[176]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17341,7 +17988,7 @@ func (x *DatabaseControl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseControl.ProtoReflect.Descriptor instead.
 func (*DatabaseControl) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{171}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{176}
 }
 
 func (x *DatabaseControl) GetContainerId() string {
@@ -17438,7 +18085,7 @@ type DatabaseControlResult struct {
 
 func (x *DatabaseControlResult) Reset() {
 	*x = DatabaseControlResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[172]
+	mi := &file_agent_v1_agent_proto_msgTypes[177]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17450,7 +18097,7 @@ func (x *DatabaseControlResult) String() string {
 func (*DatabaseControlResult) ProtoMessage() {}
 
 func (x *DatabaseControlResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[172]
+	mi := &file_agent_v1_agent_proto_msgTypes[177]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17463,7 +18110,7 @@ func (x *DatabaseControlResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseControlResult.ProtoReflect.Descriptor instead.
 func (*DatabaseControlResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{172}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{177}
 }
 
 func (x *DatabaseControlResult) GetRole() string {
@@ -17537,7 +18184,7 @@ type SetWAFPlugin struct {
 
 func (x *SetWAFPlugin) Reset() {
 	*x = SetWAFPlugin{}
-	mi := &file_agent_v1_agent_proto_msgTypes[173]
+	mi := &file_agent_v1_agent_proto_msgTypes[178]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17549,7 +18196,7 @@ func (x *SetWAFPlugin) String() string {
 func (*SetWAFPlugin) ProtoMessage() {}
 
 func (x *SetWAFPlugin) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[173]
+	mi := &file_agent_v1_agent_proto_msgTypes[178]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17562,7 +18209,7 @@ func (x *SetWAFPlugin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetWAFPlugin.ProtoReflect.Descriptor instead.
 func (*SetWAFPlugin) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{173}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{178}
 }
 
 func (x *SetWAFPlugin) GetEnabled() bool {
@@ -17621,7 +18268,7 @@ type SetMoePlugin struct {
 
 func (x *SetMoePlugin) Reset() {
 	*x = SetMoePlugin{}
-	mi := &file_agent_v1_agent_proto_msgTypes[174]
+	mi := &file_agent_v1_agent_proto_msgTypes[179]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17633,7 +18280,7 @@ func (x *SetMoePlugin) String() string {
 func (*SetMoePlugin) ProtoMessage() {}
 
 func (x *SetMoePlugin) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[174]
+	mi := &file_agent_v1_agent_proto_msgTypes[179]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17646,7 +18293,7 @@ func (x *SetMoePlugin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetMoePlugin.ProtoReflect.Descriptor instead.
 func (*SetMoePlugin) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{174}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{179}
 }
 
 func (x *SetMoePlugin) GetEnabled() bool {
@@ -17700,7 +18347,7 @@ type ExecuteMoe struct {
 
 func (x *ExecuteMoe) Reset() {
 	*x = ExecuteMoe{}
-	mi := &file_agent_v1_agent_proto_msgTypes[175]
+	mi := &file_agent_v1_agent_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17712,7 +18359,7 @@ func (x *ExecuteMoe) String() string {
 func (*ExecuteMoe) ProtoMessage() {}
 
 func (x *ExecuteMoe) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[175]
+	mi := &file_agent_v1_agent_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17725,7 +18372,7 @@ func (x *ExecuteMoe) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteMoe.ProtoReflect.Descriptor instead.
 func (*ExecuteMoe) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{175}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{180}
 }
 
 func (x *ExecuteMoe) GetRequestJson() []byte {
@@ -17745,7 +18392,7 @@ type ExecuteMoeResult struct {
 
 func (x *ExecuteMoeResult) Reset() {
 	*x = ExecuteMoeResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[176]
+	mi := &file_agent_v1_agent_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17757,7 +18404,7 @@ func (x *ExecuteMoeResult) String() string {
 func (*ExecuteMoeResult) ProtoMessage() {}
 
 func (x *ExecuteMoeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[176]
+	mi := &file_agent_v1_agent_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17770,7 +18417,7 @@ func (x *ExecuteMoeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteMoeResult.ProtoReflect.Descriptor instead.
 func (*ExecuteMoeResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{176}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{181}
 }
 
 func (x *ExecuteMoeResult) GetOutputJson() []byte {
@@ -17797,7 +18444,7 @@ type RouterHTTPMetric struct {
 
 func (x *RouterHTTPMetric) Reset() {
 	*x = RouterHTTPMetric{}
-	mi := &file_agent_v1_agent_proto_msgTypes[177]
+	mi := &file_agent_v1_agent_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17809,7 +18456,7 @@ func (x *RouterHTTPMetric) String() string {
 func (*RouterHTTPMetric) ProtoMessage() {}
 
 func (x *RouterHTTPMetric) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[177]
+	mi := &file_agent_v1_agent_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17822,7 +18469,7 @@ func (x *RouterHTTPMetric) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterHTTPMetric.ProtoReflect.Descriptor instead.
 func (*RouterHTTPMetric) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{177}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{182}
 }
 
 func (x *RouterHTTPMetric) GetRouter() string {
@@ -17856,7 +18503,7 @@ type SetGeoIP struct {
 
 func (x *SetGeoIP) Reset() {
 	*x = SetGeoIP{}
-	mi := &file_agent_v1_agent_proto_msgTypes[178]
+	mi := &file_agent_v1_agent_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17868,7 +18515,7 @@ func (x *SetGeoIP) String() string {
 func (*SetGeoIP) ProtoMessage() {}
 
 func (x *SetGeoIP) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[178]
+	mi := &file_agent_v1_agent_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17881,7 +18528,7 @@ func (x *SetGeoIP) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetGeoIP.ProtoReflect.Descriptor instead.
 func (*SetGeoIP) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{178}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{183}
 }
 
 func (x *SetGeoIP) GetEnabled() bool {
@@ -17921,7 +18568,7 @@ type ReadEdgeLogs struct {
 
 func (x *ReadEdgeLogs) Reset() {
 	*x = ReadEdgeLogs{}
-	mi := &file_agent_v1_agent_proto_msgTypes[179]
+	mi := &file_agent_v1_agent_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17933,7 +18580,7 @@ func (x *ReadEdgeLogs) String() string {
 func (*ReadEdgeLogs) ProtoMessage() {}
 
 func (x *ReadEdgeLogs) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[179]
+	mi := &file_agent_v1_agent_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17946,7 +18593,7 @@ func (x *ReadEdgeLogs) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadEdgeLogs.ProtoReflect.Descriptor instead.
 func (*ReadEdgeLogs) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{179}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{184}
 }
 
 type SetOtelPlugin struct {
@@ -17965,7 +18612,7 @@ type SetOtelPlugin struct {
 
 func (x *SetOtelPlugin) Reset() {
 	*x = SetOtelPlugin{}
-	mi := &file_agent_v1_agent_proto_msgTypes[180]
+	mi := &file_agent_v1_agent_proto_msgTypes[185]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17977,7 +18624,7 @@ func (x *SetOtelPlugin) String() string {
 func (*SetOtelPlugin) ProtoMessage() {}
 
 func (x *SetOtelPlugin) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[180]
+	mi := &file_agent_v1_agent_proto_msgTypes[185]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17990,7 +18637,7 @@ func (x *SetOtelPlugin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetOtelPlugin.ProtoReflect.Descriptor instead.
 func (*SetOtelPlugin) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{180}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{185}
 }
 
 func (x *SetOtelPlugin) GetEnabled() bool {
@@ -18056,7 +18703,7 @@ type SetOtelConfig struct {
 
 func (x *SetOtelConfig) Reset() {
 	*x = SetOtelConfig{}
-	mi := &file_agent_v1_agent_proto_msgTypes[181]
+	mi := &file_agent_v1_agent_proto_msgTypes[186]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18068,7 +18715,7 @@ func (x *SetOtelConfig) String() string {
 func (*SetOtelConfig) ProtoMessage() {}
 
 func (x *SetOtelConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[181]
+	mi := &file_agent_v1_agent_proto_msgTypes[186]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18081,7 +18728,7 @@ func (x *SetOtelConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetOtelConfig.ProtoReflect.Descriptor instead.
 func (*SetOtelConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{181}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{186}
 }
 
 func (x *SetOtelConfig) GetOrgs() []*OtelOrgConfig {
@@ -18110,7 +18757,7 @@ type OtelOrgConfig struct {
 
 func (x *OtelOrgConfig) Reset() {
 	*x = OtelOrgConfig{}
-	mi := &file_agent_v1_agent_proto_msgTypes[182]
+	mi := &file_agent_v1_agent_proto_msgTypes[187]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18122,7 +18769,7 @@ func (x *OtelOrgConfig) String() string {
 func (*OtelOrgConfig) ProtoMessage() {}
 
 func (x *OtelOrgConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[182]
+	mi := &file_agent_v1_agent_proto_msgTypes[187]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18135,7 +18782,7 @@ func (x *OtelOrgConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelOrgConfig.ProtoReflect.Descriptor instead.
 func (*OtelOrgConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{182}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{187}
 }
 
 func (x *OtelOrgConfig) GetOrgId() string {
@@ -18184,7 +18831,7 @@ type OtelDestConfig struct {
 
 func (x *OtelDestConfig) Reset() {
 	*x = OtelDestConfig{}
-	mi := &file_agent_v1_agent_proto_msgTypes[183]
+	mi := &file_agent_v1_agent_proto_msgTypes[188]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18196,7 +18843,7 @@ func (x *OtelDestConfig) String() string {
 func (*OtelDestConfig) ProtoMessage() {}
 
 func (x *OtelDestConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[183]
+	mi := &file_agent_v1_agent_proto_msgTypes[188]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18209,7 +18856,7 @@ func (x *OtelDestConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelDestConfig.ProtoReflect.Descriptor instead.
 func (*OtelDestConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{183}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{188}
 }
 
 func (x *OtelDestConfig) GetId() string {
@@ -18291,7 +18938,7 @@ type OtelServicePolicy struct {
 
 func (x *OtelServicePolicy) Reset() {
 	*x = OtelServicePolicy{}
-	mi := &file_agent_v1_agent_proto_msgTypes[184]
+	mi := &file_agent_v1_agent_proto_msgTypes[189]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18303,7 +18950,7 @@ func (x *OtelServicePolicy) String() string {
 func (*OtelServicePolicy) ProtoMessage() {}
 
 func (x *OtelServicePolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[184]
+	mi := &file_agent_v1_agent_proto_msgTypes[189]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18316,7 +18963,7 @@ func (x *OtelServicePolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelServicePolicy.ProtoReflect.Descriptor instead.
 func (*OtelServicePolicy) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{184}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{189}
 }
 
 func (x *OtelServicePolicy) GetServiceId() string {
@@ -18392,7 +19039,7 @@ type OtelEdgeRoute struct {
 
 func (x *OtelEdgeRoute) Reset() {
 	*x = OtelEdgeRoute{}
-	mi := &file_agent_v1_agent_proto_msgTypes[185]
+	mi := &file_agent_v1_agent_proto_msgTypes[190]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18404,7 +19051,7 @@ func (x *OtelEdgeRoute) String() string {
 func (*OtelEdgeRoute) ProtoMessage() {}
 
 func (x *OtelEdgeRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[185]
+	mi := &file_agent_v1_agent_proto_msgTypes[190]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18417,7 +19064,7 @@ func (x *OtelEdgeRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelEdgeRoute.ProtoReflect.Descriptor instead.
 func (*OtelEdgeRoute) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{185}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{190}
 }
 
 func (x *OtelEdgeRoute) GetRouter() string {
@@ -18510,7 +19157,7 @@ type OtelContainerSpec struct {
 
 func (x *OtelContainerSpec) Reset() {
 	*x = OtelContainerSpec{}
-	mi := &file_agent_v1_agent_proto_msgTypes[186]
+	mi := &file_agent_v1_agent_proto_msgTypes[191]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18522,7 +19169,7 @@ func (x *OtelContainerSpec) String() string {
 func (*OtelContainerSpec) ProtoMessage() {}
 
 func (x *OtelContainerSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[186]
+	mi := &file_agent_v1_agent_proto_msgTypes[191]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18535,7 +19182,7 @@ func (x *OtelContainerSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelContainerSpec.ProtoReflect.Descriptor instead.
 func (*OtelContainerSpec) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{186}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{191}
 }
 
 func (x *OtelContainerSpec) GetEnabled() bool {
@@ -18677,7 +19324,7 @@ type OtelTelemetryBatch struct {
 
 func (x *OtelTelemetryBatch) Reset() {
 	*x = OtelTelemetryBatch{}
-	mi := &file_agent_v1_agent_proto_msgTypes[187]
+	mi := &file_agent_v1_agent_proto_msgTypes[192]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18689,7 +19336,7 @@ func (x *OtelTelemetryBatch) String() string {
 func (*OtelTelemetryBatch) ProtoMessage() {}
 
 func (x *OtelTelemetryBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[187]
+	mi := &file_agent_v1_agent_proto_msgTypes[192]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18702,7 +19349,7 @@ func (x *OtelTelemetryBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelTelemetryBatch.ProtoReflect.Descriptor instead.
 func (*OtelTelemetryBatch) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{187}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{192}
 }
 
 func (x *OtelTelemetryBatch) GetBatchId() string {
@@ -18738,7 +19385,7 @@ type OtelBatchAck struct {
 
 func (x *OtelBatchAck) Reset() {
 	*x = OtelBatchAck{}
-	mi := &file_agent_v1_agent_proto_msgTypes[188]
+	mi := &file_agent_v1_agent_proto_msgTypes[193]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18750,7 +19397,7 @@ func (x *OtelBatchAck) String() string {
 func (*OtelBatchAck) ProtoMessage() {}
 
 func (x *OtelBatchAck) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[188]
+	mi := &file_agent_v1_agent_proto_msgTypes[193]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18763,7 +19410,7 @@ func (x *OtelBatchAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OtelBatchAck.ProtoReflect.Descriptor instead.
 func (*OtelBatchAck) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{188}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{193}
 }
 
 func (x *OtelBatchAck) GetBatchId() string {
@@ -18815,7 +19462,7 @@ type PitrArchive struct {
 
 func (x *PitrArchive) Reset() {
 	*x = PitrArchive{}
-	mi := &file_agent_v1_agent_proto_msgTypes[189]
+	mi := &file_agent_v1_agent_proto_msgTypes[194]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18827,7 +19474,7 @@ func (x *PitrArchive) String() string {
 func (*PitrArchive) ProtoMessage() {}
 
 func (x *PitrArchive) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[189]
+	mi := &file_agent_v1_agent_proto_msgTypes[194]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18840,7 +19487,7 @@ func (x *PitrArchive) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrArchive.ProtoReflect.Descriptor instead.
 func (*PitrArchive) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{189}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{194}
 }
 
 func (x *PitrArchive) GetOp() string {
@@ -18927,7 +19574,7 @@ type PitrGap struct {
 
 func (x *PitrGap) Reset() {
 	*x = PitrGap{}
-	mi := &file_agent_v1_agent_proto_msgTypes[190]
+	mi := &file_agent_v1_agent_proto_msgTypes[195]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18939,7 +19586,7 @@ func (x *PitrGap) String() string {
 func (*PitrGap) ProtoMessage() {}
 
 func (x *PitrGap) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[190]
+	mi := &file_agent_v1_agent_proto_msgTypes[195]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18952,7 +19599,7 @@ func (x *PitrGap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrGap.ProtoReflect.Descriptor instead.
 func (*PitrGap) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{190}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{195}
 }
 
 func (x *PitrGap) GetTimeline() int32 {
@@ -19019,7 +19666,7 @@ type PitrArchiveStatus struct {
 
 func (x *PitrArchiveStatus) Reset() {
 	*x = PitrArchiveStatus{}
-	mi := &file_agent_v1_agent_proto_msgTypes[191]
+	mi := &file_agent_v1_agent_proto_msgTypes[196]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19031,7 +19678,7 @@ func (x *PitrArchiveStatus) String() string {
 func (*PitrArchiveStatus) ProtoMessage() {}
 
 func (x *PitrArchiveStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[191]
+	mi := &file_agent_v1_agent_proto_msgTypes[196]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19044,7 +19691,7 @@ func (x *PitrArchiveStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrArchiveStatus.ProtoReflect.Descriptor instead.
 func (*PitrArchiveStatus) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{191}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{196}
 }
 
 func (x *PitrArchiveStatus) GetRunning() bool {
@@ -19147,7 +19794,7 @@ type PitrBaseBackup struct {
 
 func (x *PitrBaseBackup) Reset() {
 	*x = PitrBaseBackup{}
-	mi := &file_agent_v1_agent_proto_msgTypes[192]
+	mi := &file_agent_v1_agent_proto_msgTypes[197]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19159,7 +19806,7 @@ func (x *PitrBaseBackup) String() string {
 func (*PitrBaseBackup) ProtoMessage() {}
 
 func (x *PitrBaseBackup) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[192]
+	mi := &file_agent_v1_agent_proto_msgTypes[197]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19172,7 +19819,7 @@ func (x *PitrBaseBackup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrBaseBackup.ProtoReflect.Descriptor instead.
 func (*PitrBaseBackup) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{192}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{197}
 }
 
 func (x *PitrBaseBackup) GetContainerId() string {
@@ -19233,7 +19880,7 @@ type PitrBaseResult struct {
 
 func (x *PitrBaseResult) Reset() {
 	*x = PitrBaseResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[193]
+	mi := &file_agent_v1_agent_proto_msgTypes[198]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19245,7 +19892,7 @@ func (x *PitrBaseResult) String() string {
 func (*PitrBaseResult) ProtoMessage() {}
 
 func (x *PitrBaseResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[193]
+	mi := &file_agent_v1_agent_proto_msgTypes[198]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19258,7 +19905,7 @@ func (x *PitrBaseResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrBaseResult.ProtoReflect.Descriptor instead.
 func (*PitrBaseResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{193}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{198}
 }
 
 func (x *PitrBaseResult) GetObjectKey() string {
@@ -19341,7 +19988,7 @@ type PitrRestorePrepare struct {
 
 func (x *PitrRestorePrepare) Reset() {
 	*x = PitrRestorePrepare{}
-	mi := &file_agent_v1_agent_proto_msgTypes[194]
+	mi := &file_agent_v1_agent_proto_msgTypes[199]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19353,7 +20000,7 @@ func (x *PitrRestorePrepare) String() string {
 func (*PitrRestorePrepare) ProtoMessage() {}
 
 func (x *PitrRestorePrepare) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[194]
+	mi := &file_agent_v1_agent_proto_msgTypes[199]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19366,7 +20013,7 @@ func (x *PitrRestorePrepare) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrRestorePrepare.ProtoReflect.Descriptor instead.
 func (*PitrRestorePrepare) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{194}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{199}
 }
 
 func (x *PitrRestorePrepare) GetVolume() string {
@@ -19446,7 +20093,7 @@ type PitrRestoreResult struct {
 
 func (x *PitrRestoreResult) Reset() {
 	*x = PitrRestoreResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[195]
+	mi := &file_agent_v1_agent_proto_msgTypes[200]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19458,7 +20105,7 @@ func (x *PitrRestoreResult) String() string {
 func (*PitrRestoreResult) ProtoMessage() {}
 
 func (x *PitrRestoreResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[195]
+	mi := &file_agent_v1_agent_proto_msgTypes[200]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19471,7 +20118,7 @@ func (x *PitrRestoreResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrRestoreResult.ProtoReflect.Descriptor instead.
 func (*PitrRestoreResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{195}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{200}
 }
 
 func (x *PitrRestoreResult) GetSizeBytes() int64 {
@@ -19524,7 +20171,7 @@ type PitrRestoreFinish struct {
 
 func (x *PitrRestoreFinish) Reset() {
 	*x = PitrRestoreFinish{}
-	mi := &file_agent_v1_agent_proto_msgTypes[196]
+	mi := &file_agent_v1_agent_proto_msgTypes[201]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19536,7 +20183,7 @@ func (x *PitrRestoreFinish) String() string {
 func (*PitrRestoreFinish) ProtoMessage() {}
 
 func (x *PitrRestoreFinish) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[196]
+	mi := &file_agent_v1_agent_proto_msgTypes[201]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19549,7 +20196,7 @@ func (x *PitrRestoreFinish) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PitrRestoreFinish.ProtoReflect.Descriptor instead.
 func (*PitrRestoreFinish) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{196}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{201}
 }
 
 func (x *PitrRestoreFinish) GetOp() string {
@@ -19591,7 +20238,7 @@ type RunningSandboxPreview struct {
 
 func (x *RunningSandboxPreview) Reset() {
 	*x = RunningSandboxPreview{}
-	mi := &file_agent_v1_agent_proto_msgTypes[197]
+	mi := &file_agent_v1_agent_proto_msgTypes[202]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19603,7 +20250,7 @@ func (x *RunningSandboxPreview) String() string {
 func (*RunningSandboxPreview) ProtoMessage() {}
 
 func (x *RunningSandboxPreview) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[197]
+	mi := &file_agent_v1_agent_proto_msgTypes[202]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19616,7 +20263,7 @@ func (x *RunningSandboxPreview) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunningSandboxPreview.ProtoReflect.Descriptor instead.
 func (*RunningSandboxPreview) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{197}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{202}
 }
 
 func (x *RunningSandboxPreview) GetContainerPort() int32 {
@@ -19656,7 +20303,7 @@ type RunningSandbox struct {
 
 func (x *RunningSandbox) Reset() {
 	*x = RunningSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[198]
+	mi := &file_agent_v1_agent_proto_msgTypes[203]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19668,7 +20315,7 @@ func (x *RunningSandbox) String() string {
 func (*RunningSandbox) ProtoMessage() {}
 
 func (x *RunningSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[198]
+	mi := &file_agent_v1_agent_proto_msgTypes[203]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19681,7 +20328,7 @@ func (x *RunningSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunningSandbox.ProtoReflect.Descriptor instead.
 func (*RunningSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{198}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{203}
 }
 
 func (x *RunningSandbox) GetSandboxId() string {
@@ -19765,7 +20412,7 @@ type CreateSandbox struct {
 
 func (x *CreateSandbox) Reset() {
 	*x = CreateSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[199]
+	mi := &file_agent_v1_agent_proto_msgTypes[204]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19777,7 +20424,7 @@ func (x *CreateSandbox) String() string {
 func (*CreateSandbox) ProtoMessage() {}
 
 func (x *CreateSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[199]
+	mi := &file_agent_v1_agent_proto_msgTypes[204]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -19790,7 +20437,7 @@ func (x *CreateSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandbox.ProtoReflect.Descriptor instead.
 func (*CreateSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{199}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{204}
 }
 
 func (x *CreateSandbox) GetSandboxId() string {
@@ -19984,7 +20631,7 @@ type CreateSandboxResult struct {
 
 func (x *CreateSandboxResult) Reset() {
 	*x = CreateSandboxResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[200]
+	mi := &file_agent_v1_agent_proto_msgTypes[205]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -19996,7 +20643,7 @@ func (x *CreateSandboxResult) String() string {
 func (*CreateSandboxResult) ProtoMessage() {}
 
 func (x *CreateSandboxResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[200]
+	mi := &file_agent_v1_agent_proto_msgTypes[205]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20009,7 +20656,7 @@ func (x *CreateSandboxResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxResult.ProtoReflect.Descriptor instead.
 func (*CreateSandboxResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{200}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{205}
 }
 
 func (x *CreateSandboxResult) GetContainerId() string {
@@ -20029,7 +20676,7 @@ type DestroySandbox struct {
 
 func (x *DestroySandbox) Reset() {
 	*x = DestroySandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[201]
+	mi := &file_agent_v1_agent_proto_msgTypes[206]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20041,7 +20688,7 @@ func (x *DestroySandbox) String() string {
 func (*DestroySandbox) ProtoMessage() {}
 
 func (x *DestroySandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[201]
+	mi := &file_agent_v1_agent_proto_msgTypes[206]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20054,7 +20701,7 @@ func (x *DestroySandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DestroySandbox.ProtoReflect.Descriptor instead.
 func (*DestroySandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{201}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{206}
 }
 
 func (x *DestroySandbox) GetSandboxId() string {
@@ -20089,7 +20736,7 @@ type SandboxExecStart struct {
 
 func (x *SandboxExecStart) Reset() {
 	*x = SandboxExecStart{}
-	mi := &file_agent_v1_agent_proto_msgTypes[202]
+	mi := &file_agent_v1_agent_proto_msgTypes[207]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20101,7 +20748,7 @@ func (x *SandboxExecStart) String() string {
 func (*SandboxExecStart) ProtoMessage() {}
 
 func (x *SandboxExecStart) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[202]
+	mi := &file_agent_v1_agent_proto_msgTypes[207]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20114,7 +20761,7 @@ func (x *SandboxExecStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxExecStart.ProtoReflect.Descriptor instead.
 func (*SandboxExecStart) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{202}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{207}
 }
 
 func (x *SandboxExecStart) GetSandboxId() string {
@@ -20189,7 +20836,7 @@ type SandboxExecCancel struct {
 
 func (x *SandboxExecCancel) Reset() {
 	*x = SandboxExecCancel{}
-	mi := &file_agent_v1_agent_proto_msgTypes[203]
+	mi := &file_agent_v1_agent_proto_msgTypes[208]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20201,7 +20848,7 @@ func (x *SandboxExecCancel) String() string {
 func (*SandboxExecCancel) ProtoMessage() {}
 
 func (x *SandboxExecCancel) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[203]
+	mi := &file_agent_v1_agent_proto_msgTypes[208]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20214,7 +20861,7 @@ func (x *SandboxExecCancel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxExecCancel.ProtoReflect.Descriptor instead.
 func (*SandboxExecCancel) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{203}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{208}
 }
 
 func (x *SandboxExecCancel) GetStreamId() string {
@@ -20241,7 +20888,7 @@ type SandboxExecOutput struct {
 
 func (x *SandboxExecOutput) Reset() {
 	*x = SandboxExecOutput{}
-	mi := &file_agent_v1_agent_proto_msgTypes[204]
+	mi := &file_agent_v1_agent_proto_msgTypes[209]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20253,7 +20900,7 @@ func (x *SandboxExecOutput) String() string {
 func (*SandboxExecOutput) ProtoMessage() {}
 
 func (x *SandboxExecOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[204]
+	mi := &file_agent_v1_agent_proto_msgTypes[209]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20266,7 +20913,7 @@ func (x *SandboxExecOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxExecOutput.ProtoReflect.Descriptor instead.
 func (*SandboxExecOutput) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{204}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{209}
 }
 
 func (x *SandboxExecOutput) GetStreamId() string {
@@ -20347,7 +20994,7 @@ type SandboxFileOp struct {
 
 func (x *SandboxFileOp) Reset() {
 	*x = SandboxFileOp{}
-	mi := &file_agent_v1_agent_proto_msgTypes[205]
+	mi := &file_agent_v1_agent_proto_msgTypes[210]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20359,7 +21006,7 @@ func (x *SandboxFileOp) String() string {
 func (*SandboxFileOp) ProtoMessage() {}
 
 func (x *SandboxFileOp) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[205]
+	mi := &file_agent_v1_agent_proto_msgTypes[210]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20372,7 +21019,7 @@ func (x *SandboxFileOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxFileOp.ProtoReflect.Descriptor instead.
 func (*SandboxFileOp) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{205}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{210}
 }
 
 func (x *SandboxFileOp) GetSandboxId() string {
@@ -20438,7 +21085,7 @@ type SandboxFileEntry struct {
 
 func (x *SandboxFileEntry) Reset() {
 	*x = SandboxFileEntry{}
-	mi := &file_agent_v1_agent_proto_msgTypes[206]
+	mi := &file_agent_v1_agent_proto_msgTypes[211]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20450,7 +21097,7 @@ func (x *SandboxFileEntry) String() string {
 func (*SandboxFileEntry) ProtoMessage() {}
 
 func (x *SandboxFileEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[206]
+	mi := &file_agent_v1_agent_proto_msgTypes[211]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20463,7 +21110,7 @@ func (x *SandboxFileEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxFileEntry.ProtoReflect.Descriptor instead.
 func (*SandboxFileEntry) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{206}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{211}
 }
 
 func (x *SandboxFileEntry) GetName() string {
@@ -20520,7 +21167,7 @@ type SandboxFileResult struct {
 
 func (x *SandboxFileResult) Reset() {
 	*x = SandboxFileResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[207]
+	mi := &file_agent_v1_agent_proto_msgTypes[212]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20532,7 +21179,7 @@ func (x *SandboxFileResult) String() string {
 func (*SandboxFileResult) ProtoMessage() {}
 
 func (x *SandboxFileResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[207]
+	mi := &file_agent_v1_agent_proto_msgTypes[212]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20545,7 +21192,7 @@ func (x *SandboxFileResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxFileResult.ProtoReflect.Descriptor instead.
 func (*SandboxFileResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{207}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{212}
 }
 
 func (x *SandboxFileResult) GetData() []byte {
@@ -20589,7 +21236,7 @@ type SandboxExposePort struct {
 
 func (x *SandboxExposePort) Reset() {
 	*x = SandboxExposePort{}
-	mi := &file_agent_v1_agent_proto_msgTypes[208]
+	mi := &file_agent_v1_agent_proto_msgTypes[213]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20601,7 +21248,7 @@ func (x *SandboxExposePort) String() string {
 func (*SandboxExposePort) ProtoMessage() {}
 
 func (x *SandboxExposePort) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[208]
+	mi := &file_agent_v1_agent_proto_msgTypes[213]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20614,7 +21261,7 @@ func (x *SandboxExposePort) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxExposePort.ProtoReflect.Descriptor instead.
 func (*SandboxExposePort) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{208}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{213}
 }
 
 func (x *SandboxExposePort) GetSandboxId() string {
@@ -20655,7 +21302,7 @@ type SandboxExposePortResult struct {
 
 func (x *SandboxExposePortResult) Reset() {
 	*x = SandboxExposePortResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[209]
+	mi := &file_agent_v1_agent_proto_msgTypes[214]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20667,7 +21314,7 @@ func (x *SandboxExposePortResult) String() string {
 func (*SandboxExposePortResult) ProtoMessage() {}
 
 func (x *SandboxExposePortResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[209]
+	mi := &file_agent_v1_agent_proto_msgTypes[214]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20680,7 +21327,7 @@ func (x *SandboxExposePortResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxExposePortResult.ProtoReflect.Descriptor instead.
 func (*SandboxExposePortResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{209}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{214}
 }
 
 func (x *SandboxExposePortResult) GetHostPort() int32 {
@@ -20713,7 +21360,7 @@ type SandboxSnapshotOp struct {
 
 func (x *SandboxSnapshotOp) Reset() {
 	*x = SandboxSnapshotOp{}
-	mi := &file_agent_v1_agent_proto_msgTypes[210]
+	mi := &file_agent_v1_agent_proto_msgTypes[215]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20725,7 +21372,7 @@ func (x *SandboxSnapshotOp) String() string {
 func (*SandboxSnapshotOp) ProtoMessage() {}
 
 func (x *SandboxSnapshotOp) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[210]
+	mi := &file_agent_v1_agent_proto_msgTypes[215]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20738,7 +21385,7 @@ func (x *SandboxSnapshotOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxSnapshotOp.ProtoReflect.Descriptor instead.
 func (*SandboxSnapshotOp) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{210}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{215}
 }
 
 func (x *SandboxSnapshotOp) GetSandboxId() string {
@@ -20800,7 +21447,7 @@ type SandboxSnapshotResult struct {
 
 func (x *SandboxSnapshotResult) Reset() {
 	*x = SandboxSnapshotResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[211]
+	mi := &file_agent_v1_agent_proto_msgTypes[216]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20812,7 +21459,7 @@ func (x *SandboxSnapshotResult) String() string {
 func (*SandboxSnapshotResult) ProtoMessage() {}
 
 func (x *SandboxSnapshotResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[211]
+	mi := &file_agent_v1_agent_proto_msgTypes[216]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20825,7 +21472,7 @@ func (x *SandboxSnapshotResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxSnapshotResult.ProtoReflect.Descriptor instead.
 func (*SandboxSnapshotResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{211}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{216}
 }
 
 func (x *SandboxSnapshotResult) GetSizeBytes() int64 {
@@ -20854,7 +21501,7 @@ type SandboxPoolSync struct {
 
 func (x *SandboxPoolSync) Reset() {
 	*x = SandboxPoolSync{}
-	mi := &file_agent_v1_agent_proto_msgTypes[212]
+	mi := &file_agent_v1_agent_proto_msgTypes[217]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20866,7 +21513,7 @@ func (x *SandboxPoolSync) String() string {
 func (*SandboxPoolSync) ProtoMessage() {}
 
 func (x *SandboxPoolSync) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[212]
+	mi := &file_agent_v1_agent_proto_msgTypes[217]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20879,7 +21526,7 @@ func (x *SandboxPoolSync) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxPoolSync.ProtoReflect.Descriptor instead.
 func (*SandboxPoolSync) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{212}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{217}
 }
 
 func (x *SandboxPoolSync) GetPrepullImages() []string {
@@ -20917,7 +21564,7 @@ type SandboxStats struct {
 
 func (x *SandboxStats) Reset() {
 	*x = SandboxStats{}
-	mi := &file_agent_v1_agent_proto_msgTypes[213]
+	mi := &file_agent_v1_agent_proto_msgTypes[218]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20929,7 +21576,7 @@ func (x *SandboxStats) String() string {
 func (*SandboxStats) ProtoMessage() {}
 
 func (x *SandboxStats) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[213]
+	mi := &file_agent_v1_agent_proto_msgTypes[218]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20942,7 +21589,7 @@ func (x *SandboxStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxStats.ProtoReflect.Descriptor instead.
 func (*SandboxStats) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{213}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{218}
 }
 
 func (x *SandboxStats) GetSandboxId() string {
@@ -20991,7 +21638,7 @@ type SandboxUsage struct {
 
 func (x *SandboxUsage) Reset() {
 	*x = SandboxUsage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[214]
+	mi := &file_agent_v1_agent_proto_msgTypes[219]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21003,7 +21650,7 @@ func (x *SandboxUsage) String() string {
 func (*SandboxUsage) ProtoMessage() {}
 
 func (x *SandboxUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[214]
+	mi := &file_agent_v1_agent_proto_msgTypes[219]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21016,7 +21663,7 @@ func (x *SandboxUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxUsage.ProtoReflect.Descriptor instead.
 func (*SandboxUsage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{214}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{219}
 }
 
 func (x *SandboxUsage) GetSandboxId() string {
@@ -21047,7 +21694,7 @@ type SandboxMountUsage struct {
 
 func (x *SandboxMountUsage) Reset() {
 	*x = SandboxMountUsage{}
-	mi := &file_agent_v1_agent_proto_msgTypes[215]
+	mi := &file_agent_v1_agent_proto_msgTypes[220]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21059,7 +21706,7 @@ func (x *SandboxMountUsage) String() string {
 func (*SandboxMountUsage) ProtoMessage() {}
 
 func (x *SandboxMountUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[215]
+	mi := &file_agent_v1_agent_proto_msgTypes[220]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21072,7 +21719,7 @@ func (x *SandboxMountUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxMountUsage.ProtoReflect.Descriptor instead.
 func (*SandboxMountUsage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{215}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{220}
 }
 
 func (x *SandboxMountUsage) GetPath() string {
@@ -21130,7 +21777,7 @@ type SandboxUsageResult struct {
 
 func (x *SandboxUsageResult) Reset() {
 	*x = SandboxUsageResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[216]
+	mi := &file_agent_v1_agent_proto_msgTypes[221]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21142,7 +21789,7 @@ func (x *SandboxUsageResult) String() string {
 func (*SandboxUsageResult) ProtoMessage() {}
 
 func (x *SandboxUsageResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[216]
+	mi := &file_agent_v1_agent_proto_msgTypes[221]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21155,7 +21802,7 @@ func (x *SandboxUsageResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxUsageResult.ProtoReflect.Descriptor instead.
 func (*SandboxUsageResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{216}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{221}
 }
 
 func (x *SandboxUsageResult) GetCpuMilli() int32 {
@@ -21210,7 +21857,7 @@ type SandboxEgressSecret struct {
 
 func (x *SandboxEgressSecret) Reset() {
 	*x = SandboxEgressSecret{}
-	mi := &file_agent_v1_agent_proto_msgTypes[217]
+	mi := &file_agent_v1_agent_proto_msgTypes[222]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21222,7 +21869,7 @@ func (x *SandboxEgressSecret) String() string {
 func (*SandboxEgressSecret) ProtoMessage() {}
 
 func (x *SandboxEgressSecret) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[217]
+	mi := &file_agent_v1_agent_proto_msgTypes[222]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21235,7 +21882,7 @@ func (x *SandboxEgressSecret) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxEgressSecret.ProtoReflect.Descriptor instead.
 func (*SandboxEgressSecret) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{217}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{222}
 }
 
 func (x *SandboxEgressSecret) GetName() string {
@@ -21298,7 +21945,7 @@ type StopSandbox struct {
 
 func (x *StopSandbox) Reset() {
 	*x = StopSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[218]
+	mi := &file_agent_v1_agent_proto_msgTypes[223]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21310,7 +21957,7 @@ func (x *StopSandbox) String() string {
 func (*StopSandbox) ProtoMessage() {}
 
 func (x *StopSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[218]
+	mi := &file_agent_v1_agent_proto_msgTypes[223]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21323,7 +21970,7 @@ func (x *StopSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopSandbox.ProtoReflect.Descriptor instead.
 func (*StopSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{218}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{223}
 }
 
 func (x *StopSandbox) GetSandboxId() string {
@@ -21356,7 +22003,7 @@ type StartSandbox struct {
 
 func (x *StartSandbox) Reset() {
 	*x = StartSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[219]
+	mi := &file_agent_v1_agent_proto_msgTypes[224]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21368,7 +22015,7 @@ func (x *StartSandbox) String() string {
 func (*StartSandbox) ProtoMessage() {}
 
 func (x *StartSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[219]
+	mi := &file_agent_v1_agent_proto_msgTypes[224]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21381,7 +22028,7 @@ func (x *StartSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSandbox.ProtoReflect.Descriptor instead.
 func (*StartSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{219}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{224}
 }
 
 func (x *StartSandbox) GetSpec() *CreateSandbox {
@@ -21400,7 +22047,7 @@ type StartSandboxResult struct {
 
 func (x *StartSandboxResult) Reset() {
 	*x = StartSandboxResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[220]
+	mi := &file_agent_v1_agent_proto_msgTypes[225]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21412,7 +22059,7 @@ func (x *StartSandboxResult) String() string {
 func (*StartSandboxResult) ProtoMessage() {}
 
 func (x *StartSandboxResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[220]
+	mi := &file_agent_v1_agent_proto_msgTypes[225]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21425,7 +22072,7 @@ func (x *StartSandboxResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSandboxResult.ProtoReflect.Descriptor instead.
 func (*StartSandboxResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{220}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{225}
 }
 
 func (x *StartSandboxResult) GetContainerId() string {
@@ -21450,7 +22097,7 @@ type PauseSandbox struct {
 
 func (x *PauseSandbox) Reset() {
 	*x = PauseSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[221]
+	mi := &file_agent_v1_agent_proto_msgTypes[226]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21462,7 +22109,7 @@ func (x *PauseSandbox) String() string {
 func (*PauseSandbox) ProtoMessage() {}
 
 func (x *PauseSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[221]
+	mi := &file_agent_v1_agent_proto_msgTypes[226]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21475,7 +22122,7 @@ func (x *PauseSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseSandbox.ProtoReflect.Descriptor instead.
 func (*PauseSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{221}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{226}
 }
 
 func (x *PauseSandbox) GetSandboxId() string {
@@ -21540,7 +22187,7 @@ type PauseSandboxResult struct {
 
 func (x *PauseSandboxResult) Reset() {
 	*x = PauseSandboxResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[222]
+	mi := &file_agent_v1_agent_proto_msgTypes[227]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21552,7 +22199,7 @@ func (x *PauseSandboxResult) String() string {
 func (*PauseSandboxResult) ProtoMessage() {}
 
 func (x *PauseSandboxResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[222]
+	mi := &file_agent_v1_agent_proto_msgTypes[227]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21565,7 +22212,7 @@ func (x *PauseSandboxResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseSandboxResult.ProtoReflect.Descriptor instead.
 func (*PauseSandboxResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{222}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{227}
 }
 
 func (x *PauseSandboxResult) GetSizeBytes() int64 {
@@ -21621,7 +22268,7 @@ type ResumeSandbox struct {
 
 func (x *ResumeSandbox) Reset() {
 	*x = ResumeSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[223]
+	mi := &file_agent_v1_agent_proto_msgTypes[228]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21633,7 +22280,7 @@ func (x *ResumeSandbox) String() string {
 func (*ResumeSandbox) ProtoMessage() {}
 
 func (x *ResumeSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[223]
+	mi := &file_agent_v1_agent_proto_msgTypes[228]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21646,7 +22293,7 @@ func (x *ResumeSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeSandbox.ProtoReflect.Descriptor instead.
 func (*ResumeSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{223}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{228}
 }
 
 func (x *ResumeSandbox) GetSandboxId() string {
@@ -21722,7 +22369,7 @@ type ResumeSandboxResult struct {
 
 func (x *ResumeSandboxResult) Reset() {
 	*x = ResumeSandboxResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[224]
+	mi := &file_agent_v1_agent_proto_msgTypes[229]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21734,7 +22381,7 @@ func (x *ResumeSandboxResult) String() string {
 func (*ResumeSandboxResult) ProtoMessage() {}
 
 func (x *ResumeSandboxResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[224]
+	mi := &file_agent_v1_agent_proto_msgTypes[229]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21747,7 +22394,7 @@ func (x *ResumeSandboxResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeSandboxResult.ProtoReflect.Descriptor instead.
 func (*ResumeSandboxResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{224}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{229}
 }
 
 func (x *ResumeSandboxResult) GetContainerId() string {
@@ -21779,7 +22426,7 @@ type RevertSandbox struct {
 
 func (x *RevertSandbox) Reset() {
 	*x = RevertSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[225]
+	mi := &file_agent_v1_agent_proto_msgTypes[230]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21791,7 +22438,7 @@ func (x *RevertSandbox) String() string {
 func (*RevertSandbox) ProtoMessage() {}
 
 func (x *RevertSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[225]
+	mi := &file_agent_v1_agent_proto_msgTypes[230]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21804,7 +22451,7 @@ func (x *RevertSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevertSandbox.ProtoReflect.Descriptor instead.
 func (*RevertSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{225}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{230}
 }
 
 func (x *RevertSandbox) GetSandboxId() string {
@@ -21867,7 +22514,7 @@ type ForkSandbox struct {
 
 func (x *ForkSandbox) Reset() {
 	*x = ForkSandbox{}
-	mi := &file_agent_v1_agent_proto_msgTypes[226]
+	mi := &file_agent_v1_agent_proto_msgTypes[231]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21879,7 +22526,7 @@ func (x *ForkSandbox) String() string {
 func (*ForkSandbox) ProtoMessage() {}
 
 func (x *ForkSandbox) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[226]
+	mi := &file_agent_v1_agent_proto_msgTypes[231]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21892,7 +22539,7 @@ func (x *ForkSandbox) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForkSandbox.ProtoReflect.Descriptor instead.
 func (*ForkSandbox) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{226}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{231}
 }
 
 func (x *ForkSandbox) GetSourceSandboxId() string {
@@ -21927,7 +22574,7 @@ type SyncSandboxAuth struct {
 
 func (x *SyncSandboxAuth) Reset() {
 	*x = SyncSandboxAuth{}
-	mi := &file_agent_v1_agent_proto_msgTypes[227]
+	mi := &file_agent_v1_agent_proto_msgTypes[232]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21939,7 +22586,7 @@ func (x *SyncSandboxAuth) String() string {
 func (*SyncSandboxAuth) ProtoMessage() {}
 
 func (x *SyncSandboxAuth) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[227]
+	mi := &file_agent_v1_agent_proto_msgTypes[232]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21952,7 +22599,7 @@ func (x *SyncSandboxAuth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSandboxAuth.ProtoReflect.Descriptor instead.
 func (*SyncSandboxAuth) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{227}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{232}
 }
 
 func (x *SyncSandboxAuth) GetPublicKeys() [][]byte {
@@ -21986,7 +22633,7 @@ type RevokedSandboxJTI struct {
 
 func (x *RevokedSandboxJTI) Reset() {
 	*x = RevokedSandboxJTI{}
-	mi := &file_agent_v1_agent_proto_msgTypes[228]
+	mi := &file_agent_v1_agent_proto_msgTypes[233]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21998,7 +22645,7 @@ func (x *RevokedSandboxJTI) String() string {
 func (*RevokedSandboxJTI) ProtoMessage() {}
 
 func (x *RevokedSandboxJTI) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[228]
+	mi := &file_agent_v1_agent_proto_msgTypes[233]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22011,7 +22658,7 @@ func (x *RevokedSandboxJTI) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokedSandboxJTI.ProtoReflect.Descriptor instead.
 func (*RevokedSandboxJTI) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{228}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{233}
 }
 
 func (x *RevokedSandboxJTI) GetJti() string {
@@ -22042,7 +22689,7 @@ type SandboxUsageDelta struct {
 
 func (x *SandboxUsageDelta) Reset() {
 	*x = SandboxUsageDelta{}
-	mi := &file_agent_v1_agent_proto_msgTypes[229]
+	mi := &file_agent_v1_agent_proto_msgTypes[234]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22054,7 +22701,7 @@ func (x *SandboxUsageDelta) String() string {
 func (*SandboxUsageDelta) ProtoMessage() {}
 
 func (x *SandboxUsageDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[229]
+	mi := &file_agent_v1_agent_proto_msgTypes[234]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22067,7 +22714,7 @@ func (x *SandboxUsageDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxUsageDelta.ProtoReflect.Descriptor instead.
 func (*SandboxUsageDelta) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{229}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{234}
 }
 
 func (x *SandboxUsageDelta) GetSandboxId() string {
@@ -22132,7 +22779,7 @@ type SandboxProcessOp struct {
 
 func (x *SandboxProcessOp) Reset() {
 	*x = SandboxProcessOp{}
-	mi := &file_agent_v1_agent_proto_msgTypes[230]
+	mi := &file_agent_v1_agent_proto_msgTypes[235]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22144,7 +22791,7 @@ func (x *SandboxProcessOp) String() string {
 func (*SandboxProcessOp) ProtoMessage() {}
 
 func (x *SandboxProcessOp) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[230]
+	mi := &file_agent_v1_agent_proto_msgTypes[235]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22157,7 +22804,7 @@ func (x *SandboxProcessOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxProcessOp.ProtoReflect.Descriptor instead.
 func (*SandboxProcessOp) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{230}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{235}
 }
 
 func (x *SandboxProcessOp) GetSandboxId() string {
@@ -22259,7 +22906,7 @@ type SandboxProcessInfo struct {
 
 func (x *SandboxProcessInfo) Reset() {
 	*x = SandboxProcessInfo{}
-	mi := &file_agent_v1_agent_proto_msgTypes[231]
+	mi := &file_agent_v1_agent_proto_msgTypes[236]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22271,7 +22918,7 @@ func (x *SandboxProcessInfo) String() string {
 func (*SandboxProcessInfo) ProtoMessage() {}
 
 func (x *SandboxProcessInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[231]
+	mi := &file_agent_v1_agent_proto_msgTypes[236]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22284,7 +22931,7 @@ func (x *SandboxProcessInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxProcessInfo.ProtoReflect.Descriptor instead.
 func (*SandboxProcessInfo) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{231}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{236}
 }
 
 func (x *SandboxProcessInfo) GetId() string {
@@ -22347,7 +22994,7 @@ type SandboxProcessResult struct {
 
 func (x *SandboxProcessResult) Reset() {
 	*x = SandboxProcessResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[232]
+	mi := &file_agent_v1_agent_proto_msgTypes[237]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22359,7 +23006,7 @@ func (x *SandboxProcessResult) String() string {
 func (*SandboxProcessResult) ProtoMessage() {}
 
 func (x *SandboxProcessResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[232]
+	mi := &file_agent_v1_agent_proto_msgTypes[237]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22372,7 +23019,7 @@ func (x *SandboxProcessResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxProcessResult.ProtoReflect.Descriptor instead.
 func (*SandboxProcessResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{232}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{237}
 }
 
 func (x *SandboxProcessResult) GetProcess() *SandboxProcessInfo {
@@ -22413,7 +23060,7 @@ type SandboxCodeOp struct {
 
 func (x *SandboxCodeOp) Reset() {
 	*x = SandboxCodeOp{}
-	mi := &file_agent_v1_agent_proto_msgTypes[233]
+	mi := &file_agent_v1_agent_proto_msgTypes[238]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22425,7 +23072,7 @@ func (x *SandboxCodeOp) String() string {
 func (*SandboxCodeOp) ProtoMessage() {}
 
 func (x *SandboxCodeOp) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[233]
+	mi := &file_agent_v1_agent_proto_msgTypes[238]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22438,7 +23085,7 @@ func (x *SandboxCodeOp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCodeOp.ProtoReflect.Descriptor instead.
 func (*SandboxCodeOp) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{233}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{238}
 }
 
 func (x *SandboxCodeOp) GetSandboxId() string {
@@ -22517,7 +23164,7 @@ type SandboxCodeContext struct {
 
 func (x *SandboxCodeContext) Reset() {
 	*x = SandboxCodeContext{}
-	mi := &file_agent_v1_agent_proto_msgTypes[234]
+	mi := &file_agent_v1_agent_proto_msgTypes[239]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22529,7 +23176,7 @@ func (x *SandboxCodeContext) String() string {
 func (*SandboxCodeContext) ProtoMessage() {}
 
 func (x *SandboxCodeContext) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[234]
+	mi := &file_agent_v1_agent_proto_msgTypes[239]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22542,7 +23189,7 @@ func (x *SandboxCodeContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCodeContext.ProtoReflect.Descriptor instead.
 func (*SandboxCodeContext) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{234}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{239}
 }
 
 func (x *SandboxCodeContext) GetId() string {
@@ -22595,7 +23242,7 @@ type SandboxCodeOutputItem struct {
 
 func (x *SandboxCodeOutputItem) Reset() {
 	*x = SandboxCodeOutputItem{}
-	mi := &file_agent_v1_agent_proto_msgTypes[235]
+	mi := &file_agent_v1_agent_proto_msgTypes[240]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22607,7 +23254,7 @@ func (x *SandboxCodeOutputItem) String() string {
 func (*SandboxCodeOutputItem) ProtoMessage() {}
 
 func (x *SandboxCodeOutputItem) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[235]
+	mi := &file_agent_v1_agent_proto_msgTypes[240]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22620,7 +23267,7 @@ func (x *SandboxCodeOutputItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCodeOutputItem.ProtoReflect.Descriptor instead.
 func (*SandboxCodeOutputItem) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{235}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{240}
 }
 
 func (x *SandboxCodeOutputItem) GetText() string {
@@ -22683,7 +23330,7 @@ type SandboxCodeError struct {
 
 func (x *SandboxCodeError) Reset() {
 	*x = SandboxCodeError{}
-	mi := &file_agent_v1_agent_proto_msgTypes[236]
+	mi := &file_agent_v1_agent_proto_msgTypes[241]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22695,7 +23342,7 @@ func (x *SandboxCodeError) String() string {
 func (*SandboxCodeError) ProtoMessage() {}
 
 func (x *SandboxCodeError) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[236]
+	mi := &file_agent_v1_agent_proto_msgTypes[241]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22708,7 +23355,7 @@ func (x *SandboxCodeError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCodeError.ProtoReflect.Descriptor instead.
 func (*SandboxCodeError) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{236}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{241}
 }
 
 func (x *SandboxCodeError) GetName() string {
@@ -22748,7 +23395,7 @@ type SandboxCodeResult struct {
 
 func (x *SandboxCodeResult) Reset() {
 	*x = SandboxCodeResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[237]
+	mi := &file_agent_v1_agent_proto_msgTypes[242]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22760,7 +23407,7 @@ func (x *SandboxCodeResult) String() string {
 func (*SandboxCodeResult) ProtoMessage() {}
 
 func (x *SandboxCodeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[237]
+	mi := &file_agent_v1_agent_proto_msgTypes[242]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -22773,7 +23420,7 @@ func (x *SandboxCodeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCodeResult.ProtoReflect.Descriptor instead.
 func (*SandboxCodeResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{237}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{242}
 }
 
 func (x *SandboxCodeResult) GetContext() *SandboxCodeContext {
@@ -22897,7 +23544,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatch\x12S\n" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutputB\x05\n" +
-	"\x03msg\"\xeb\x1a\n" +
+	"\x03msg\"\x9e\x1c\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -22995,7 +23642,11 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x11sandboxes_running\x18\xce\x03 \x03(\v2\x1e.berth.agent.v1.RunningSandboxR\x10sandboxesRunning\x12.\n" +
 	"\x12sandbox_checkpoint\x18\xcf\x03 \x01(\bR\x11sandboxCheckpoint\x12$\n" +
 	"\rcpu_signature\x18\xd0\x03 \x01(\tR\fcpuSignature\x12+\n" +
-	"\x11sandbox_data_port\x18\xd1\x03 \x01(\x05R\x0fsandboxDataPort\"s\n" +
+	"\x11sandbox_data_port\x18\xd1\x03 \x01(\x05R\x0fsandboxDataPort\x12&\n" +
+	"\x0eservice_config\x18\xd2\x03 \x01(\bR\rserviceConfig\x12-\n" +
+	"\x12job_service_config\x18\xd3\x03 \x01(\bR\x10jobServiceConfig\x12&\n" +
+	"\x0eshared_volumes\x18\xd4\x03 \x01(\bR\rsharedVolumes\x122\n" +
+	"\x14instance_diagnostics\x18\xd5\x03 \x01(\bR\x13instanceDiagnostics\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -23216,7 +23867,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\fnet_rx_bytes\x18\x04 \x01(\x03R\n" +
 	"netRxBytes\x12 \n" +
 	"\fnet_tx_bytes\x18\x05 \x01(\x03R\n" +
-	"netTxBytes\"\x9a\x1a\n" +
+	"netTxBytes\"\xf1\x1a\n" +
 	"\rCommandResult\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x0e\n" +
@@ -23273,8 +23924,55 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0eresume_sandbox\x18W \x01(\v2#.berth.agent.v1.ResumeSandboxResultH\x00R\rresumeSandbox\x12I\n" +
 	"\rstart_sandbox\x18X \x01(\v2\".berth.agent.v1.StartSandboxResultH\x00R\fstartSandbox\x12O\n" +
 	"\x0fsandbox_process\x18Y \x01(\v2$.berth.agent.v1.SandboxProcessResultH\x00R\x0esandboxProcess\x12F\n" +
-	"\fsandbox_code\x18Z \x01(\v2!.berth.agent.v1.SandboxCodeResultH\x00R\vsandboxCodeB\b\n" +
-	"\x06result\"M\n" +
+	"\fsandbox_code\x18Z \x01(\v2!.berth.agent.v1.SandboxCodeResultH\x00R\vsandboxCode\x12U\n" +
+	"\x11diagnose_instance\x18[ \x01(\v2&.berth.agent.v1.DiagnoseInstanceResultH\x00R\x10diagnoseInstanceB\b\n" +
+	"\x06result\"V\n" +
+	"\x10DiagnoseInstance\x12\x1f\n" +
+	"\vinstance_id\x18\x01 \x01(\tR\n" +
+	"instanceId\x12!\n" +
+	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\"\x84\a\n" +
+	"\x16DiagnoseInstanceResult\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12\x14\n" +
+	"\x05state\x18\x02 \x01(\tR\x05state\x12&\n" +
+	"\x0fstarted_at_unix\x18\x03 \x01(\x03R\rstartedAtUnix\x12(\n" +
+	"\x10finished_at_unix\x18\x04 \x01(\x03R\x0efinishedAtUnix\x12#\n" +
+	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount\x12\x1b\n" +
+	"\texit_code\x18\x06 \x01(\x05R\bexitCode\x12\x1d\n" +
+	"\n" +
+	"oom_killed\x18\a \x01(\bR\toomKilled\x12!\n" +
+	"\fengine_error\x18\b \x01(\tR\vengineError\x12\x14\n" +
+	"\x05image\x18\t \x01(\tR\x05image\x12\x19\n" +
+	"\bimage_id\x18\n" +
+	" \x01(\tR\aimageId\x12!\n" +
+	"\frepo_digests\x18\v \x03(\tR\vrepoDigests\x12\x1e\n" +
+	"\n" +
+	"entrypoint\x18\f \x03(\tR\n" +
+	"entrypoint\x12\x18\n" +
+	"\acommand\x18\r \x03(\tR\acommand\x12\x18\n" +
+	"\aruntime\x18\x0e \x01(\tR\aruntime\x125\n" +
+	"\x06mounts\x18\x0f \x03(\v2\x1d.berth.agent.v1.DiagnoseMountR\x06mounts\x122\n" +
+	"\x05ports\x18\x10 \x03(\v2\x1c.berth.agent.v1.DiagnosePortR\x05ports\x12,\n" +
+	"\x12memory_usage_bytes\x18\x11 \x01(\x03R\x10memoryUsageBytes\x12,\n" +
+	"\x12memory_limit_bytes\x18\x12 \x01(\x03R\x10memoryLimitBytes\x12\x1b\n" +
+	"\tcpu_milli\x18\x13 \x01(\x05R\bcpuMilli\x12%\n" +
+	"\x0eprocess_titles\x18\x14 \x03(\tR\rprocessTitles\x12=\n" +
+	"\tprocesses\x18\x15 \x03(\v2\x1f.berth.agent.v1.DiagnoseProcessR\tprocesses\x12\x14\n" +
+	"\x05notes\x18\x16 \x03(\tR\x05notes\x12*\n" +
+	"\x11collected_at_unix\x18\x17 \x01(\x03R\x0fcollectedAtUnix\x12'\n" +
+	"\x0fcommand_omitted\x18\x18 \x01(\bR\x0ecommandOmitted\"\x8b\x01\n" +
+	"\rDiagnoseMount\x12\x16\n" +
+	"\x06target\x18\x01 \x01(\tR\x06target\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12\x1b\n" +
+	"\tread_only\x18\x04 \x01(\bR\breadOnly\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x05 \x01(\x03R\tsizeBytes\"n\n" +
+	"\fDiagnosePort\x12%\n" +
+	"\x0econtainer_port\x18\x01 \x01(\x05R\rcontainerPort\x12\x1a\n" +
+	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x1b\n" +
+	"\thost_port\x18\x03 \x01(\x05R\bhostPort\"'\n" +
+	"\x0fDiagnoseProcess\x12\x14\n" +
+	"\x05cells\x18\x01 \x03(\tR\x05cells\"M\n" +
 	"\x14VolumeTransferResult\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x01 \x01(\x03R\tsizeBytes\x12\x16\n" +
@@ -23300,13 +23998,14 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x03 \x01(\tR\tcreatedAt\"/\n" +
 	"\x13RemoveVolumesResult\x12\x18\n" +
-	"\aremoved\x18\x01 \x03(\tR\aremoved\"\xe3\x01\n" +
+	"\aremoved\x18\x01 \x03(\tR\aremoved\"\x98\x02\n" +
 	"\x12RunContainerResult\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12!\n" +
 	"\fbackend_addr\x18\x02 \x01(\tR\vbackendAddr\x12.\n" +
 	"\x13external_host_ports\x18\x03 \x03(\x05R\x11externalHostPorts\x12.\n" +
 	"\x13extra_backend_addrs\x18\x04 \x03(\tR\x11extraBackendAddrs\x12'\n" +
-	"\x0fverified_writer\x18\x05 \x01(\tR\x0everifiedWriter\"\xbb\x04\n" +
+	"\x0fverified_writer\x18\x05 \x01(\tR\x0everifiedWriter\x12#\n" +
+	"\rimage_volumes\x18\a \x03(\tR\fimageVolumesJ\x04\b\x06\x10\aR\brun_user\"\xbb\x04\n" +
 	"\vBuildResult\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x12\x1d\n" +
 	"\n" +
@@ -23418,7 +24117,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05error\x18\x05 \x01(\tR\x05error\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x06 \x01(\tR\terrorCode\x12\x14\n" +
-	"\x05shell\x18\a \x01(\tR\x05shell\"\xa8-\n" +
+	"\x05shell\x18\a \x01(\tR\x05shell\"\xf9-\n" +
 	"\fPanelMessage\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x120\n" +
@@ -23523,7 +24222,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\ffork_sandbox\x18_ \x01(\v2\x1b.berth.agent.v1.ForkSandboxH\x00R\vforkSandbox\x12M\n" +
 	"\x11sync_sandbox_auth\x18` \x01(\v2\x1f.berth.agent.v1.SyncSandboxAuthH\x00R\x0fsyncSandboxAuth\x12P\n" +
 	"\x12sandbox_process_op\x18a \x01(\v2 .berth.agent.v1.SandboxProcessOpH\x00R\x10sandboxProcessOp\x12G\n" +
-	"\x0fsandbox_code_op\x18b \x01(\v2\x1d.berth.agent.v1.SandboxCodeOpH\x00R\rsandboxCodeOpB\x05\n" +
+	"\x0fsandbox_code_op\x18b \x01(\v2\x1d.berth.agent.v1.SandboxCodeOpH\x00R\rsandboxCodeOp\x12O\n" +
+	"\x11diagnose_instance\x18c \x01(\v2 .berth.agent.v1.DiagnoseInstanceH\x00R\x10diagnoseInstanceB\x05\n" +
 	"\x03cmd\"|\n" +
 	"\bHelloAck\x12\x1f\n" +
 	"\vremote_addr\x18\x01 \x01(\tR\n" +
@@ -23751,7 +24451,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb4\v\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xaa\f\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -23787,7 +24487,12 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x1chealthcheck_interval_seconds\x18\x1b \x01(\x05R\x1ahealthcheckIntervalSeconds\x12>\n" +
 	"\x1bhealthcheck_timeout_seconds\x18\x1c \x01(\x05R\x19healthcheckTimeoutSeconds\x12G\n" +
 	" healthcheck_start_period_seconds\x18\x1d \x01(\x05R\x1dhealthcheckStartPeriodSeconds\x125\n" +
-	"\x04otel\x18\x1e \x01(\v2!.berth.agent.v1.OtelContainerSpecR\x04otel\x1a6\n" +
+	"\x04otel\x18\x1e \x01(\v2!.berth.agent.v1.OtelContainerSpecR\x04otel\x12@\n" +
+	"\fconfig_files\x18\x1f \x03(\v2\x1d.berth.agent.v1.ContainerFileR\vconfigFiles\x12\x1e\n" +
+	"\n" +
+	"entrypoint\x18  \x03(\tR\n" +
+	"entrypoint\x12\x12\n" +
+	"\x04user\x18( \x01(\tR\x04user\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +
@@ -23814,11 +24519,12 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12C\n" +
-	"\x0eexternal_ports\x18\x03 \x03(\v2\x1c.berth.agent.v1.ExternalPortR\rexternalPorts\"@\n" +
+	"\x0eexternal_ports\x18\x03 \x03(\v2\x1c.berth.agent.v1.ExternalPortR\rexternalPorts\"c\n" +
 	"\vVolumeMount\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"mount_path\x18\x02 \x01(\tR\tmountPath\"^\n" +
+	"mount_path\x18\x02 \x01(\tR\tmountPath\x12!\n" +
+	"\ffrom_service\x18\x03 \x01(\tR\vfromService\"^\n" +
 	"\fRegistryAuth\x12\x16\n" +
 	"\x06server\x18\x01 \x01(\tR\x06server\x12\x1a\n" +
 	"\busername\x18\x02 \x01(\tR\busername\x12\x1a\n" +
@@ -23942,7 +24648,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x18PruneStaticBundlesResult\x12\x18\n" +
 	"\aremoved\x18\x01 \x01(\x05R\aremoved\x12\x1f\n" +
 	"\vfreed_bytes\x18\x02 \x01(\x03R\n" +
-	"freedBytes\"\xfc\x03\n" +
+	"freedBytes\"\xb7\x04\n" +
 	"\vCheckHealth\x12!\n" +
 	"\fbackend_addr\x18\x01 \x01(\tR\vbackendAddr\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12)\n" +
@@ -23957,7 +24663,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	" \x01(\bR\fstreamOutput\x12\x16\n" +
 	"\x06redact\x18\v \x03(\tR\x06redact\x12!\n" +
 	"\fgrpc_service\x18\f \x01(\tR\vgrpcService\x12:\n" +
-	"\x19container_health_required\x18\r \x01(\bR\x17containerHealthRequired\"\xb9\x02\n" +
+	"\x19container_health_required\x18\r \x01(\bR\x17containerHealthRequired\x12\x12\n" +
+	"\x04host\x18\x0e \x01(\tR\x04host\x12%\n" +
+	"\x0erestart_exited\x18\x0f \x01(\bR\rrestartExited\"\xb9\x02\n" +
 	"\vApplyRoutes\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12!\n" +
 	"\ftraefik_yaml\x18\x02 \x01(\fR\vtraefikYaml\x12.\n" +
@@ -23993,7 +24701,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tEdgePurge\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x16\n" +
-	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\x84\a\n" +
+	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\xa5\a\n" +
 	"\bEdgeHost\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x15\n" +
 	"\x06org_id\x18\x02 \x01(\tR\x05orgId\x12\x15\n" +
@@ -24016,7 +24724,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x10geo_profile_json\x18\x0e \x01(\fR\x0egeoProfileJson\x12\x1b\n" +
 	"\tcache_off\x18\x0f \x01(\bR\bcacheOff\x12;\n" +
 	"\tanalytics\x18\x10 \x01(\v2\x1d.berth.agent.v1.EdgeAnalyticsR\tanalytics\x124\n" +
-	"\x16health_timeout_seconds\x18\x11 \x01(\x05R\x14healthTimeoutSeconds\x12\"\n" +
+	"\x16health_timeout_seconds\x18\x11 \x01(\x05R\x14healthTimeoutSeconds\x12\x1f\n" +
+	"\vhealth_host\x18\x14 \x01(\tR\n" +
+	"healthHost\x12\"\n" +
 	"\rotel_rum_json\x18\x12 \x01(\fR\votelRumJson\x12:\n" +
 	"\tredirects\x18\x13 \x03(\v2\x1c.berth.agent.v1.EdgeRedirectR\tredirects\x126\n" +
 	"\astorage\x18\xdc\x01 \x01(\v2\x1b.berth.agent.v1.EdgeStorageR\astorage\x123\n" +
@@ -24213,14 +24923,15 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"secret_key\x18\x05 \x01(\tR\tsecretKey\"Y\n" +
 	"\x0fApplyEnvProxies\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12,\n" +
-	"\x04envs\x18\x02 \x03(\v2\x18.berth.agent.v1.EnvProxyR\x04envs\"\xb6\x02\n" +
+	"\x04envs\x18\x02 \x03(\v2\x18.berth.agent.v1.EnvProxyR\x04envs\"\xfd\x02\n" +
 	"\bEnvProxy\x12\x15\n" +
 	"\x06env_id\x18\x01 \x01(\tR\x05envId\x12\x18\n" +
 	"\anetwork\x18\x02 \x01(\tR\anetwork\x12<\n" +
 	"\x06labels\x18\x03 \x03(\v2$.berth.agent.v1.EnvProxy.LabelsEntryR\x06labels\x12:\n" +
 	"\bservices\x18\x04 \x03(\v2\x1e.berth.agent.v1.ProxiedServiceR\bservices\x12\x19\n" +
 	"\bdns_code\x18\x05 \x01(\tR\adnsCode\x12)\n" +
-	"\x10environment_kind\x18\x06 \x01(\tR\x0fenvironmentKind\x1a9\n" +
+	"\x10environment_kind\x18\x06 \x01(\tR\x0fenvironmentKind\x12E\n" +
+	"\x0elocal_services\x18\a \x03(\v2\x1e.berth.agent.v1.ProxiedServiceR\rlocalServices\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc3\x02\n" +
@@ -25096,7 +25807,7 @@ func file_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 271)
+var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 276)
 var file_agent_v1_agent_proto_goTypes = []any{
 	(LogKind)(0),                         // 0: berth.agent.v1.LogKind
 	(*StaticBundleChunk)(nil),            // 1: berth.agent.v1.StaticBundleChunk
@@ -25131,262 +25842,267 @@ var file_agent_v1_agent_proto_goTypes = []any{
 	(*MemoryBreakdown)(nil),              // 30: berth.agent.v1.MemoryBreakdown
 	(*ContainerStats)(nil),               // 31: berth.agent.v1.ContainerStats
 	(*CommandResult)(nil),                // 32: berth.agent.v1.CommandResult
-	(*VolumeTransferResult)(nil),         // 33: berth.agent.v1.VolumeTransferResult
-	(*NodeCleanupResult)(nil),            // 34: berth.agent.v1.NodeCleanupResult
-	(*OrphanVolume)(nil),                 // 35: berth.agent.v1.OrphanVolume
-	(*RemoveVolumesResult)(nil),          // 36: berth.agent.v1.RemoveVolumesResult
-	(*RunContainerResult)(nil),           // 37: berth.agent.v1.RunContainerResult
-	(*BuildResult)(nil),                  // 38: berth.agent.v1.BuildResult
-	(*HealthResult)(nil),                 // 39: berth.agent.v1.HealthResult
-	(*ApplyRoutesResult)(nil),            // 40: berth.agent.v1.ApplyRoutesResult
-	(*BackupResult)(nil),                 // 41: berth.agent.v1.BackupResult
-	(*RestoreResult)(nil),                // 42: berth.agent.v1.RestoreResult
-	(*VolumeBackupItemResult)(nil),       // 43: berth.agent.v1.VolumeBackupItemResult
-	(*VolumeBackupResult)(nil),           // 44: berth.agent.v1.VolumeBackupResult
-	(*VolumeRestoreResult)(nil),          // 45: berth.agent.v1.VolumeRestoreResult
-	(*ImportResult)(nil),                 // 46: berth.agent.v1.ImportResult
-	(*MeshResult)(nil),                   // 47: berth.agent.v1.MeshResult
-	(*LegacyResolverEnv)(nil),            // 48: berth.agent.v1.LegacyResolverEnv
-	(*EnvProxiesResult)(nil),             // 49: berth.agent.v1.EnvProxiesResult
-	(*LogChunk)(nil),                     // 50: berth.agent.v1.LogChunk
-	(*ContainerEvent)(nil),               // 51: berth.agent.v1.ContainerEvent
-	(*ExecOutput)(nil),                   // 52: berth.agent.v1.ExecOutput
-	(*PanelMessage)(nil),                 // 53: berth.agent.v1.PanelMessage
-	(*HelloAck)(nil),                     // 54: berth.agent.v1.HelloAck
-	(*PanelMoveIn)(nil),                  // 55: berth.agent.v1.PanelMoveIn
-	(*PanelMoveStatus)(nil),              // 56: berth.agent.v1.PanelMoveStatus
-	(*PanelMoveHeadscale)(nil),           // 57: berth.agent.v1.PanelMoveHeadscale
-	(*PanelEpoch)(nil),                   // 58: berth.agent.v1.PanelEpoch
-	(*ConfigureIngress)(nil),             // 59: berth.agent.v1.ConfigureIngress
-	(*ExportVolume)(nil),                 // 60: berth.agent.v1.ExportVolume
-	(*ImportVolume)(nil),                 // 61: berth.agent.v1.ImportVolume
-	(*SetPanelEndpoints)(nil),            // 62: berth.agent.v1.SetPanelEndpoints
-	(*NodeCleanup)(nil),                  // 63: berth.agent.v1.NodeCleanup
-	(*StorageReport)(nil),                // 64: berth.agent.v1.StorageReport
-	(*StorageReportResult)(nil),          // 65: berth.agent.v1.StorageReportResult
-	(*StorageCategory)(nil),              // 66: berth.agent.v1.StorageCategory
-	(*ServiceStorage)(nil),               // 67: berth.agent.v1.ServiceStorage
-	(*StorageCleanup)(nil),               // 68: berth.agent.v1.StorageCleanup
-	(*StorageCleanupResult)(nil),         // 69: berth.agent.v1.StorageCleanupResult
-	(*RemoveOrphanVolume)(nil),           // 70: berth.agent.v1.RemoveOrphanVolume
-	(*VolumeUsage)(nil),                  // 71: berth.agent.v1.VolumeUsage
-	(*VolumeUsageResult)(nil),            // 72: berth.agent.v1.VolumeUsageResult
-	(*InvokeHTTP)(nil),                   // 73: berth.agent.v1.InvokeHTTP
-	(*InvokeHTTPResult)(nil),             // 74: berth.agent.v1.InvokeHTTPResult
-	(*RunJob)(nil),                       // 75: berth.agent.v1.RunJob
-	(*RunJobResult)(nil),                 // 76: berth.agent.v1.RunJobResult
-	(*CancelJob)(nil),                    // 77: berth.agent.v1.CancelJob
-	(*InspectJob)(nil),                   // 78: berth.agent.v1.InspectJob
-	(*JobStatus)(nil),                    // 79: berth.agent.v1.JobStatus
-	(*UpdateAgent)(nil),                  // 80: berth.agent.v1.UpdateAgent
-	(*ExecStart)(nil),                    // 81: berth.agent.v1.ExecStart
-	(*ExecInput)(nil),                    // 82: berth.agent.v1.ExecInput
-	(*ExecResize)(nil),                   // 83: berth.agent.v1.ExecResize
-	(*ExecClose)(nil),                    // 84: berth.agent.v1.ExecClose
-	(*Ping)(nil),                         // 85: berth.agent.v1.Ping
-	(*EnsureNetwork)(nil),                // 86: berth.agent.v1.EnsureNetwork
-	(*RunContainer)(nil),                 // 87: berth.agent.v1.RunContainer
-	(*ContainerFile)(nil),                // 88: berth.agent.v1.ContainerFile
-	(*ExternalPort)(nil),                 // 89: berth.agent.v1.ExternalPort
-	(*SetExternalAllowlist)(nil),         // 90: berth.agent.v1.SetExternalAllowlist
-	(*VolumeMount)(nil),                  // 91: berth.agent.v1.VolumeMount
-	(*RegistryAuth)(nil),                 // 92: berth.agent.v1.RegistryAuth
-	(*StopContainer)(nil),                // 93: berth.agent.v1.StopContainer
-	(*RecoverContainer)(nil),             // 94: berth.agent.v1.RecoverContainer
-	(*RecoverContainerResult)(nil),       // 95: berth.agent.v1.RecoverContainerResult
-	(*RemoveContainer)(nil),              // 96: berth.agent.v1.RemoveContainer
-	(*RemoveVolumes)(nil),                // 97: berth.agent.v1.RemoveVolumes
-	(*RemoveNetwork)(nil),                // 98: berth.agent.v1.RemoveNetwork
-	(*PullImage)(nil),                    // 99: berth.agent.v1.PullImage
-	(*PullImageResult)(nil),              // 100: berth.agent.v1.PullImageResult
-	(*Build)(nil),                        // 101: berth.agent.v1.Build
-	(*StaticBundleTarget)(nil),           // 102: berth.agent.v1.StaticBundleTarget
-	(*StageStaticBundle)(nil),            // 103: berth.agent.v1.StageStaticBundle
-	(*StageStaticBundleResult)(nil),      // 104: berth.agent.v1.StageStaticBundleResult
-	(*PruneStaticBundles)(nil),           // 105: berth.agent.v1.PruneStaticBundles
-	(*PruneStaticBundlesResult)(nil),     // 106: berth.agent.v1.PruneStaticBundlesResult
-	(*CheckHealth)(nil),                  // 107: berth.agent.v1.CheckHealth
-	(*ApplyRoutes)(nil),                  // 108: berth.agent.v1.ApplyRoutes
-	(*PanelRelay)(nil),                   // 109: berth.agent.v1.PanelRelay
-	(*ApplyEdge)(nil),                    // 110: berth.agent.v1.ApplyEdge
-	(*EdgeCacheConfig)(nil),              // 111: berth.agent.v1.EdgeCacheConfig
-	(*EdgePurge)(nil),                    // 112: berth.agent.v1.EdgePurge
-	(*EdgeHost)(nil),                     // 113: berth.agent.v1.EdgeHost
-	(*EdgeRedirect)(nil),                 // 114: berth.agent.v1.EdgeRedirect
-	(*EdgeStatic)(nil),                   // 115: berth.agent.v1.EdgeStatic
-	(*EdgeStorage)(nil),                  // 116: berth.agent.v1.EdgeStorage
-	(*EdgeStorageCache)(nil),             // 117: berth.agent.v1.EdgeStorageCache
-	(*EdgeAnalytics)(nil),                // 118: berth.agent.v1.EdgeAnalytics
-	(*EdgeBackend)(nil),                  // 119: berth.agent.v1.EdgeBackend
-	(*EdgeDeployment)(nil),               // 120: berth.agent.v1.EdgeDeployment
-	(*CertFile)(nil),                     // 121: berth.agent.v1.CertFile
-	(*StreamLogs)(nil),                   // 122: berth.agent.v1.StreamLogs
-	(*StopStream)(nil),                   // 123: berth.agent.v1.StopStream
-	(*JoinMesh)(nil),                     // 124: berth.agent.v1.JoinMesh
-	(*BackupEncryption)(nil),             // 125: berth.agent.v1.BackupEncryption
-	(*RunBackup)(nil),                    // 126: berth.agent.v1.RunBackup
-	(*RunRestore)(nil),                   // 127: berth.agent.v1.RunRestore
-	(*VolumeBackupEntry)(nil),            // 128: berth.agent.v1.VolumeBackupEntry
-	(*RunVolumeBackup)(nil),              // 129: berth.agent.v1.RunVolumeBackup
-	(*VolumeRestoreEntry)(nil),           // 130: berth.agent.v1.VolumeRestoreEntry
-	(*RunVolumeRestore)(nil),             // 131: berth.agent.v1.RunVolumeRestore
-	(*RunImport)(nil),                    // 132: berth.agent.v1.RunImport
-	(*ImportOptions)(nil),                // 133: berth.agent.v1.ImportOptions
-	(*S3Target)(nil),                     // 134: berth.agent.v1.S3Target
-	(*ApplyEnvProxies)(nil),              // 135: berth.agent.v1.ApplyEnvProxies
-	(*EnvProxy)(nil),                     // 136: berth.agent.v1.EnvProxy
-	(*ProxiedService)(nil),               // 137: berth.agent.v1.ProxiedService
-	(*ApplyDBIngress)(nil),               // 138: berth.agent.v1.ApplyDBIngress
-	(*DBIngressListener)(nil),            // 139: berth.agent.v1.DBIngressListener
-	(*DBIngressStatus)(nil),              // 140: berth.agent.v1.DBIngressStatus
-	(*DBIngressListenerStatus)(nil),      // 141: berth.agent.v1.DBIngressListenerStatus
-	(*ApplyPublicTCPProxy)(nil),          // 142: berth.agent.v1.ApplyPublicTCPProxy
-	(*PublicTCPProxyListener)(nil),       // 143: berth.agent.v1.PublicTCPProxyListener
-	(*PublicTCPProxyStatus)(nil),         // 144: berth.agent.v1.PublicTCPProxyStatus
-	(*PublicTCPProxyListenerStatus)(nil), // 145: berth.agent.v1.PublicTCPProxyListenerStatus
-	(*RedisRoute)(nil),                   // 146: berth.agent.v1.RedisRoute
-	(*ExternalTLSListener)(nil),          // 147: berth.agent.v1.ExternalTLSListener
-	(*RedisProbe)(nil),                   // 148: berth.agent.v1.RedisProbe
-	(*ProxiedPort)(nil),                  // 149: berth.agent.v1.ProxiedPort
-	(*SetConfig)(nil),                    // 150: berth.agent.v1.SetConfig
-	(*EnvConfig)(nil),                    // 151: berth.agent.v1.EnvConfig
-	(*EnvStorage)(nil),                   // 152: berth.agent.v1.EnvStorage
-	(*EnvStorageMember)(nil),             // 153: berth.agent.v1.EnvStorageMember
-	(*EnvStorageBinding)(nil),            // 154: berth.agent.v1.EnvStorageBinding
-	(*EnvStorageKey)(nil),                // 155: berth.agent.v1.EnvStorageKey
-	(*EnvDatabase)(nil),                  // 156: berth.agent.v1.EnvDatabase
-	(*DatabaseBackend)(nil),              // 157: berth.agent.v1.DatabaseBackend
-	(*EnvD2)(nil),                        // 158: berth.agent.v1.EnvD2
-	(*EnvQueues)(nil),                    // 159: berth.agent.v1.EnvQueues
-	(*QueueCell)(nil),                    // 160: berth.agent.v1.QueueCell
-	(*QueueDef)(nil),                     // 161: berth.agent.v1.QueueDef
-	(*EnvKV)(nil),                        // 162: berth.agent.v1.EnvKV
-	(*ValkeyExec)(nil),                   // 163: berth.agent.v1.ValkeyExec
-	(*ValkeyCommand)(nil),                // 164: berth.agent.v1.ValkeyCommand
-	(*ValkeyResult)(nil),                 // 165: berth.agent.v1.ValkeyResult
-	(*ValkeyReply)(nil),                  // 166: berth.agent.v1.ValkeyReply
-	(*ConfigTokenHash)(nil),              // 167: berth.agent.v1.ConfigTokenHash
-	(*DatabaseBrowse)(nil),               // 168: berth.agent.v1.DatabaseBrowse
-	(*DatabaseBrowseResult)(nil),         // 169: berth.agent.v1.DatabaseBrowseResult
-	(*DatabaseQuery)(nil),                // 170: berth.agent.v1.DatabaseQuery
-	(*DatabaseQueryResult)(nil),          // 171: berth.agent.v1.DatabaseQueryResult
-	(*DatabaseControl)(nil),              // 172: berth.agent.v1.DatabaseControl
-	(*DatabaseControlResult)(nil),        // 173: berth.agent.v1.DatabaseControlResult
-	(*SetWAFPlugin)(nil),                 // 174: berth.agent.v1.SetWAFPlugin
-	(*SetMoePlugin)(nil),                 // 175: berth.agent.v1.SetMoePlugin
-	(*ExecuteMoe)(nil),                   // 176: berth.agent.v1.ExecuteMoe
-	(*ExecuteMoeResult)(nil),             // 177: berth.agent.v1.ExecuteMoeResult
-	(*RouterHTTPMetric)(nil),             // 178: berth.agent.v1.RouterHTTPMetric
-	(*SetGeoIP)(nil),                     // 179: berth.agent.v1.SetGeoIP
-	(*ReadEdgeLogs)(nil),                 // 180: berth.agent.v1.ReadEdgeLogs
-	(*SetOtelPlugin)(nil),                // 181: berth.agent.v1.SetOtelPlugin
-	(*SetOtelConfig)(nil),                // 182: berth.agent.v1.SetOtelConfig
-	(*OtelOrgConfig)(nil),                // 183: berth.agent.v1.OtelOrgConfig
-	(*OtelDestConfig)(nil),               // 184: berth.agent.v1.OtelDestConfig
-	(*OtelServicePolicy)(nil),            // 185: berth.agent.v1.OtelServicePolicy
-	(*OtelEdgeRoute)(nil),                // 186: berth.agent.v1.OtelEdgeRoute
-	(*OtelContainerSpec)(nil),            // 187: berth.agent.v1.OtelContainerSpec
-	(*OtelTelemetryBatch)(nil),           // 188: berth.agent.v1.OtelTelemetryBatch
-	(*OtelBatchAck)(nil),                 // 189: berth.agent.v1.OtelBatchAck
-	(*PitrArchive)(nil),                  // 190: berth.agent.v1.PitrArchive
-	(*PitrGap)(nil),                      // 191: berth.agent.v1.PitrGap
-	(*PitrArchiveStatus)(nil),            // 192: berth.agent.v1.PitrArchiveStatus
-	(*PitrBaseBackup)(nil),               // 193: berth.agent.v1.PitrBaseBackup
-	(*PitrBaseResult)(nil),               // 194: berth.agent.v1.PitrBaseResult
-	(*PitrRestorePrepare)(nil),           // 195: berth.agent.v1.PitrRestorePrepare
-	(*PitrRestoreResult)(nil),            // 196: berth.agent.v1.PitrRestoreResult
-	(*PitrRestoreFinish)(nil),            // 197: berth.agent.v1.PitrRestoreFinish
-	(*RunningSandboxPreview)(nil),        // 198: berth.agent.v1.RunningSandboxPreview
-	(*RunningSandbox)(nil),               // 199: berth.agent.v1.RunningSandbox
-	(*CreateSandbox)(nil),                // 200: berth.agent.v1.CreateSandbox
-	(*CreateSandboxResult)(nil),          // 201: berth.agent.v1.CreateSandboxResult
-	(*DestroySandbox)(nil),               // 202: berth.agent.v1.DestroySandbox
-	(*SandboxExecStart)(nil),             // 203: berth.agent.v1.SandboxExecStart
-	(*SandboxExecCancel)(nil),            // 204: berth.agent.v1.SandboxExecCancel
-	(*SandboxExecOutput)(nil),            // 205: berth.agent.v1.SandboxExecOutput
-	(*SandboxFileOp)(nil),                // 206: berth.agent.v1.SandboxFileOp
-	(*SandboxFileEntry)(nil),             // 207: berth.agent.v1.SandboxFileEntry
-	(*SandboxFileResult)(nil),            // 208: berth.agent.v1.SandboxFileResult
-	(*SandboxExposePort)(nil),            // 209: berth.agent.v1.SandboxExposePort
-	(*SandboxExposePortResult)(nil),      // 210: berth.agent.v1.SandboxExposePortResult
-	(*SandboxSnapshotOp)(nil),            // 211: berth.agent.v1.SandboxSnapshotOp
-	(*SandboxSnapshotResult)(nil),        // 212: berth.agent.v1.SandboxSnapshotResult
-	(*SandboxPoolSync)(nil),              // 213: berth.agent.v1.SandboxPoolSync
-	(*SandboxStats)(nil),                 // 214: berth.agent.v1.SandboxStats
-	(*SandboxUsage)(nil),                 // 215: berth.agent.v1.SandboxUsage
-	(*SandboxMountUsage)(nil),            // 216: berth.agent.v1.SandboxMountUsage
-	(*SandboxUsageResult)(nil),           // 217: berth.agent.v1.SandboxUsageResult
-	(*SandboxEgressSecret)(nil),          // 218: berth.agent.v1.SandboxEgressSecret
-	(*StopSandbox)(nil),                  // 219: berth.agent.v1.StopSandbox
-	(*StartSandbox)(nil),                 // 220: berth.agent.v1.StartSandbox
-	(*StartSandboxResult)(nil),           // 221: berth.agent.v1.StartSandboxResult
-	(*PauseSandbox)(nil),                 // 222: berth.agent.v1.PauseSandbox
-	(*PauseSandboxResult)(nil),           // 223: berth.agent.v1.PauseSandboxResult
-	(*ResumeSandbox)(nil),                // 224: berth.agent.v1.ResumeSandbox
-	(*ResumeSandboxResult)(nil),          // 225: berth.agent.v1.ResumeSandboxResult
-	(*RevertSandbox)(nil),                // 226: berth.agent.v1.RevertSandbox
-	(*ForkSandbox)(nil),                  // 227: berth.agent.v1.ForkSandbox
-	(*SyncSandboxAuth)(nil),              // 228: berth.agent.v1.SyncSandboxAuth
-	(*RevokedSandboxJTI)(nil),            // 229: berth.agent.v1.RevokedSandboxJTI
-	(*SandboxUsageDelta)(nil),            // 230: berth.agent.v1.SandboxUsageDelta
-	(*SandboxProcessOp)(nil),             // 231: berth.agent.v1.SandboxProcessOp
-	(*SandboxProcessInfo)(nil),           // 232: berth.agent.v1.SandboxProcessInfo
-	(*SandboxProcessResult)(nil),         // 233: berth.agent.v1.SandboxProcessResult
-	(*SandboxCodeOp)(nil),                // 234: berth.agent.v1.SandboxCodeOp
-	(*SandboxCodeContext)(nil),           // 235: berth.agent.v1.SandboxCodeContext
-	(*SandboxCodeOutputItem)(nil),        // 236: berth.agent.v1.SandboxCodeOutputItem
-	(*SandboxCodeError)(nil),             // 237: berth.agent.v1.SandboxCodeError
-	(*SandboxCodeResult)(nil),            // 238: berth.agent.v1.SandboxCodeResult
-	nil,                                  // 239: berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
-	nil,                                  // 240: berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
-	nil,                                  // 241: berth.agent.v1.Heartbeat.RouterRequestsEntry
-	nil,                                  // 242: berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
-	nil,                                  // 243: berth.agent.v1.ImportVolume.LabelsEntry
-	nil,                                  // 244: berth.agent.v1.VolumeUsageResult.SizeBytesEntry
-	nil,                                  // 245: berth.agent.v1.InvokeHTTP.HeadersEntry
-	nil,                                  // 246: berth.agent.v1.InvokeHTTPResult.HeadersEntry
-	nil,                                  // 247: berth.agent.v1.EnsureNetwork.LabelsEntry
-	nil,                                  // 248: berth.agent.v1.RunContainer.EnvEntry
-	nil,                                  // 249: berth.agent.v1.RunContainer.LabelsEntry
-	nil,                                  // 250: berth.agent.v1.Build.BuildSecretsEntry
-	nil,                                  // 251: berth.agent.v1.Build.BuildEnvEntry
-	nil,                                  // 252: berth.agent.v1.Build.WorkerFilesEntry
-	nil,                                  // 253: berth.agent.v1.Build.WorkerDependenciesEntry
-	nil,                                  // 254: berth.agent.v1.RunBackup.DbEnvEntry
-	nil,                                  // 255: berth.agent.v1.RunRestore.DbEnvEntry
-	nil,                                  // 256: berth.agent.v1.RunRestore.VolumeLabelsEntry
-	nil,                                  // 257: berth.agent.v1.RunVolumeRestore.LabelsEntry
-	nil,                                  // 258: berth.agent.v1.RunImport.DbEnvEntry
-	nil,                                  // 259: berth.agent.v1.EnvProxy.LabelsEntry
-	nil,                                  // 260: berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
-	nil,                                  // 261: berth.agent.v1.OtelDestConfig.HeadersEntry
-	nil,                                  // 262: berth.agent.v1.PitrArchive.DbEnvEntry
-	nil,                                  // 263: berth.agent.v1.PitrBaseBackup.DbEnvEntry
-	nil,                                  // 264: berth.agent.v1.PitrRestorePrepare.LabelsEntry
-	nil,                                  // 265: berth.agent.v1.PitrRestoreFinish.DbEnvEntry
-	nil,                                  // 266: berth.agent.v1.CreateSandbox.EnvEntry
-	nil,                                  // 267: berth.agent.v1.SandboxExecStart.EnvEntry
-	nil,                                  // 268: berth.agent.v1.SandboxPoolSync.WarmPoolEntry
-	nil,                                  // 269: berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
-	nil,                                  // 270: berth.agent.v1.SandboxProcessOp.EnvEntry
-	nil,                                  // 271: berth.agent.v1.SandboxCodeOp.EnvEntry
+	(*DiagnoseInstance)(nil),             // 33: berth.agent.v1.DiagnoseInstance
+	(*DiagnoseInstanceResult)(nil),       // 34: berth.agent.v1.DiagnoseInstanceResult
+	(*DiagnoseMount)(nil),                // 35: berth.agent.v1.DiagnoseMount
+	(*DiagnosePort)(nil),                 // 36: berth.agent.v1.DiagnosePort
+	(*DiagnoseProcess)(nil),              // 37: berth.agent.v1.DiagnoseProcess
+	(*VolumeTransferResult)(nil),         // 38: berth.agent.v1.VolumeTransferResult
+	(*NodeCleanupResult)(nil),            // 39: berth.agent.v1.NodeCleanupResult
+	(*OrphanVolume)(nil),                 // 40: berth.agent.v1.OrphanVolume
+	(*RemoveVolumesResult)(nil),          // 41: berth.agent.v1.RemoveVolumesResult
+	(*RunContainerResult)(nil),           // 42: berth.agent.v1.RunContainerResult
+	(*BuildResult)(nil),                  // 43: berth.agent.v1.BuildResult
+	(*HealthResult)(nil),                 // 44: berth.agent.v1.HealthResult
+	(*ApplyRoutesResult)(nil),            // 45: berth.agent.v1.ApplyRoutesResult
+	(*BackupResult)(nil),                 // 46: berth.agent.v1.BackupResult
+	(*RestoreResult)(nil),                // 47: berth.agent.v1.RestoreResult
+	(*VolumeBackupItemResult)(nil),       // 48: berth.agent.v1.VolumeBackupItemResult
+	(*VolumeBackupResult)(nil),           // 49: berth.agent.v1.VolumeBackupResult
+	(*VolumeRestoreResult)(nil),          // 50: berth.agent.v1.VolumeRestoreResult
+	(*ImportResult)(nil),                 // 51: berth.agent.v1.ImportResult
+	(*MeshResult)(nil),                   // 52: berth.agent.v1.MeshResult
+	(*LegacyResolverEnv)(nil),            // 53: berth.agent.v1.LegacyResolverEnv
+	(*EnvProxiesResult)(nil),             // 54: berth.agent.v1.EnvProxiesResult
+	(*LogChunk)(nil),                     // 55: berth.agent.v1.LogChunk
+	(*ContainerEvent)(nil),               // 56: berth.agent.v1.ContainerEvent
+	(*ExecOutput)(nil),                   // 57: berth.agent.v1.ExecOutput
+	(*PanelMessage)(nil),                 // 58: berth.agent.v1.PanelMessage
+	(*HelloAck)(nil),                     // 59: berth.agent.v1.HelloAck
+	(*PanelMoveIn)(nil),                  // 60: berth.agent.v1.PanelMoveIn
+	(*PanelMoveStatus)(nil),              // 61: berth.agent.v1.PanelMoveStatus
+	(*PanelMoveHeadscale)(nil),           // 62: berth.agent.v1.PanelMoveHeadscale
+	(*PanelEpoch)(nil),                   // 63: berth.agent.v1.PanelEpoch
+	(*ConfigureIngress)(nil),             // 64: berth.agent.v1.ConfigureIngress
+	(*ExportVolume)(nil),                 // 65: berth.agent.v1.ExportVolume
+	(*ImportVolume)(nil),                 // 66: berth.agent.v1.ImportVolume
+	(*SetPanelEndpoints)(nil),            // 67: berth.agent.v1.SetPanelEndpoints
+	(*NodeCleanup)(nil),                  // 68: berth.agent.v1.NodeCleanup
+	(*StorageReport)(nil),                // 69: berth.agent.v1.StorageReport
+	(*StorageReportResult)(nil),          // 70: berth.agent.v1.StorageReportResult
+	(*StorageCategory)(nil),              // 71: berth.agent.v1.StorageCategory
+	(*ServiceStorage)(nil),               // 72: berth.agent.v1.ServiceStorage
+	(*StorageCleanup)(nil),               // 73: berth.agent.v1.StorageCleanup
+	(*StorageCleanupResult)(nil),         // 74: berth.agent.v1.StorageCleanupResult
+	(*RemoveOrphanVolume)(nil),           // 75: berth.agent.v1.RemoveOrphanVolume
+	(*VolumeUsage)(nil),                  // 76: berth.agent.v1.VolumeUsage
+	(*VolumeUsageResult)(nil),            // 77: berth.agent.v1.VolumeUsageResult
+	(*InvokeHTTP)(nil),                   // 78: berth.agent.v1.InvokeHTTP
+	(*InvokeHTTPResult)(nil),             // 79: berth.agent.v1.InvokeHTTPResult
+	(*RunJob)(nil),                       // 80: berth.agent.v1.RunJob
+	(*RunJobResult)(nil),                 // 81: berth.agent.v1.RunJobResult
+	(*CancelJob)(nil),                    // 82: berth.agent.v1.CancelJob
+	(*InspectJob)(nil),                   // 83: berth.agent.v1.InspectJob
+	(*JobStatus)(nil),                    // 84: berth.agent.v1.JobStatus
+	(*UpdateAgent)(nil),                  // 85: berth.agent.v1.UpdateAgent
+	(*ExecStart)(nil),                    // 86: berth.agent.v1.ExecStart
+	(*ExecInput)(nil),                    // 87: berth.agent.v1.ExecInput
+	(*ExecResize)(nil),                   // 88: berth.agent.v1.ExecResize
+	(*ExecClose)(nil),                    // 89: berth.agent.v1.ExecClose
+	(*Ping)(nil),                         // 90: berth.agent.v1.Ping
+	(*EnsureNetwork)(nil),                // 91: berth.agent.v1.EnsureNetwork
+	(*RunContainer)(nil),                 // 92: berth.agent.v1.RunContainer
+	(*ContainerFile)(nil),                // 93: berth.agent.v1.ContainerFile
+	(*ExternalPort)(nil),                 // 94: berth.agent.v1.ExternalPort
+	(*SetExternalAllowlist)(nil),         // 95: berth.agent.v1.SetExternalAllowlist
+	(*VolumeMount)(nil),                  // 96: berth.agent.v1.VolumeMount
+	(*RegistryAuth)(nil),                 // 97: berth.agent.v1.RegistryAuth
+	(*StopContainer)(nil),                // 98: berth.agent.v1.StopContainer
+	(*RecoverContainer)(nil),             // 99: berth.agent.v1.RecoverContainer
+	(*RecoverContainerResult)(nil),       // 100: berth.agent.v1.RecoverContainerResult
+	(*RemoveContainer)(nil),              // 101: berth.agent.v1.RemoveContainer
+	(*RemoveVolumes)(nil),                // 102: berth.agent.v1.RemoveVolumes
+	(*RemoveNetwork)(nil),                // 103: berth.agent.v1.RemoveNetwork
+	(*PullImage)(nil),                    // 104: berth.agent.v1.PullImage
+	(*PullImageResult)(nil),              // 105: berth.agent.v1.PullImageResult
+	(*Build)(nil),                        // 106: berth.agent.v1.Build
+	(*StaticBundleTarget)(nil),           // 107: berth.agent.v1.StaticBundleTarget
+	(*StageStaticBundle)(nil),            // 108: berth.agent.v1.StageStaticBundle
+	(*StageStaticBundleResult)(nil),      // 109: berth.agent.v1.StageStaticBundleResult
+	(*PruneStaticBundles)(nil),           // 110: berth.agent.v1.PruneStaticBundles
+	(*PruneStaticBundlesResult)(nil),     // 111: berth.agent.v1.PruneStaticBundlesResult
+	(*CheckHealth)(nil),                  // 112: berth.agent.v1.CheckHealth
+	(*ApplyRoutes)(nil),                  // 113: berth.agent.v1.ApplyRoutes
+	(*PanelRelay)(nil),                   // 114: berth.agent.v1.PanelRelay
+	(*ApplyEdge)(nil),                    // 115: berth.agent.v1.ApplyEdge
+	(*EdgeCacheConfig)(nil),              // 116: berth.agent.v1.EdgeCacheConfig
+	(*EdgePurge)(nil),                    // 117: berth.agent.v1.EdgePurge
+	(*EdgeHost)(nil),                     // 118: berth.agent.v1.EdgeHost
+	(*EdgeRedirect)(nil),                 // 119: berth.agent.v1.EdgeRedirect
+	(*EdgeStatic)(nil),                   // 120: berth.agent.v1.EdgeStatic
+	(*EdgeStorage)(nil),                  // 121: berth.agent.v1.EdgeStorage
+	(*EdgeStorageCache)(nil),             // 122: berth.agent.v1.EdgeStorageCache
+	(*EdgeAnalytics)(nil),                // 123: berth.agent.v1.EdgeAnalytics
+	(*EdgeBackend)(nil),                  // 124: berth.agent.v1.EdgeBackend
+	(*EdgeDeployment)(nil),               // 125: berth.agent.v1.EdgeDeployment
+	(*CertFile)(nil),                     // 126: berth.agent.v1.CertFile
+	(*StreamLogs)(nil),                   // 127: berth.agent.v1.StreamLogs
+	(*StopStream)(nil),                   // 128: berth.agent.v1.StopStream
+	(*JoinMesh)(nil),                     // 129: berth.agent.v1.JoinMesh
+	(*BackupEncryption)(nil),             // 130: berth.agent.v1.BackupEncryption
+	(*RunBackup)(nil),                    // 131: berth.agent.v1.RunBackup
+	(*RunRestore)(nil),                   // 132: berth.agent.v1.RunRestore
+	(*VolumeBackupEntry)(nil),            // 133: berth.agent.v1.VolumeBackupEntry
+	(*RunVolumeBackup)(nil),              // 134: berth.agent.v1.RunVolumeBackup
+	(*VolumeRestoreEntry)(nil),           // 135: berth.agent.v1.VolumeRestoreEntry
+	(*RunVolumeRestore)(nil),             // 136: berth.agent.v1.RunVolumeRestore
+	(*RunImport)(nil),                    // 137: berth.agent.v1.RunImport
+	(*ImportOptions)(nil),                // 138: berth.agent.v1.ImportOptions
+	(*S3Target)(nil),                     // 139: berth.agent.v1.S3Target
+	(*ApplyEnvProxies)(nil),              // 140: berth.agent.v1.ApplyEnvProxies
+	(*EnvProxy)(nil),                     // 141: berth.agent.v1.EnvProxy
+	(*ProxiedService)(nil),               // 142: berth.agent.v1.ProxiedService
+	(*ApplyDBIngress)(nil),               // 143: berth.agent.v1.ApplyDBIngress
+	(*DBIngressListener)(nil),            // 144: berth.agent.v1.DBIngressListener
+	(*DBIngressStatus)(nil),              // 145: berth.agent.v1.DBIngressStatus
+	(*DBIngressListenerStatus)(nil),      // 146: berth.agent.v1.DBIngressListenerStatus
+	(*ApplyPublicTCPProxy)(nil),          // 147: berth.agent.v1.ApplyPublicTCPProxy
+	(*PublicTCPProxyListener)(nil),       // 148: berth.agent.v1.PublicTCPProxyListener
+	(*PublicTCPProxyStatus)(nil),         // 149: berth.agent.v1.PublicTCPProxyStatus
+	(*PublicTCPProxyListenerStatus)(nil), // 150: berth.agent.v1.PublicTCPProxyListenerStatus
+	(*RedisRoute)(nil),                   // 151: berth.agent.v1.RedisRoute
+	(*ExternalTLSListener)(nil),          // 152: berth.agent.v1.ExternalTLSListener
+	(*RedisProbe)(nil),                   // 153: berth.agent.v1.RedisProbe
+	(*ProxiedPort)(nil),                  // 154: berth.agent.v1.ProxiedPort
+	(*SetConfig)(nil),                    // 155: berth.agent.v1.SetConfig
+	(*EnvConfig)(nil),                    // 156: berth.agent.v1.EnvConfig
+	(*EnvStorage)(nil),                   // 157: berth.agent.v1.EnvStorage
+	(*EnvStorageMember)(nil),             // 158: berth.agent.v1.EnvStorageMember
+	(*EnvStorageBinding)(nil),            // 159: berth.agent.v1.EnvStorageBinding
+	(*EnvStorageKey)(nil),                // 160: berth.agent.v1.EnvStorageKey
+	(*EnvDatabase)(nil),                  // 161: berth.agent.v1.EnvDatabase
+	(*DatabaseBackend)(nil),              // 162: berth.agent.v1.DatabaseBackend
+	(*EnvD2)(nil),                        // 163: berth.agent.v1.EnvD2
+	(*EnvQueues)(nil),                    // 164: berth.agent.v1.EnvQueues
+	(*QueueCell)(nil),                    // 165: berth.agent.v1.QueueCell
+	(*QueueDef)(nil),                     // 166: berth.agent.v1.QueueDef
+	(*EnvKV)(nil),                        // 167: berth.agent.v1.EnvKV
+	(*ValkeyExec)(nil),                   // 168: berth.agent.v1.ValkeyExec
+	(*ValkeyCommand)(nil),                // 169: berth.agent.v1.ValkeyCommand
+	(*ValkeyResult)(nil),                 // 170: berth.agent.v1.ValkeyResult
+	(*ValkeyReply)(nil),                  // 171: berth.agent.v1.ValkeyReply
+	(*ConfigTokenHash)(nil),              // 172: berth.agent.v1.ConfigTokenHash
+	(*DatabaseBrowse)(nil),               // 173: berth.agent.v1.DatabaseBrowse
+	(*DatabaseBrowseResult)(nil),         // 174: berth.agent.v1.DatabaseBrowseResult
+	(*DatabaseQuery)(nil),                // 175: berth.agent.v1.DatabaseQuery
+	(*DatabaseQueryResult)(nil),          // 176: berth.agent.v1.DatabaseQueryResult
+	(*DatabaseControl)(nil),              // 177: berth.agent.v1.DatabaseControl
+	(*DatabaseControlResult)(nil),        // 178: berth.agent.v1.DatabaseControlResult
+	(*SetWAFPlugin)(nil),                 // 179: berth.agent.v1.SetWAFPlugin
+	(*SetMoePlugin)(nil),                 // 180: berth.agent.v1.SetMoePlugin
+	(*ExecuteMoe)(nil),                   // 181: berth.agent.v1.ExecuteMoe
+	(*ExecuteMoeResult)(nil),             // 182: berth.agent.v1.ExecuteMoeResult
+	(*RouterHTTPMetric)(nil),             // 183: berth.agent.v1.RouterHTTPMetric
+	(*SetGeoIP)(nil),                     // 184: berth.agent.v1.SetGeoIP
+	(*ReadEdgeLogs)(nil),                 // 185: berth.agent.v1.ReadEdgeLogs
+	(*SetOtelPlugin)(nil),                // 186: berth.agent.v1.SetOtelPlugin
+	(*SetOtelConfig)(nil),                // 187: berth.agent.v1.SetOtelConfig
+	(*OtelOrgConfig)(nil),                // 188: berth.agent.v1.OtelOrgConfig
+	(*OtelDestConfig)(nil),               // 189: berth.agent.v1.OtelDestConfig
+	(*OtelServicePolicy)(nil),            // 190: berth.agent.v1.OtelServicePolicy
+	(*OtelEdgeRoute)(nil),                // 191: berth.agent.v1.OtelEdgeRoute
+	(*OtelContainerSpec)(nil),            // 192: berth.agent.v1.OtelContainerSpec
+	(*OtelTelemetryBatch)(nil),           // 193: berth.agent.v1.OtelTelemetryBatch
+	(*OtelBatchAck)(nil),                 // 194: berth.agent.v1.OtelBatchAck
+	(*PitrArchive)(nil),                  // 195: berth.agent.v1.PitrArchive
+	(*PitrGap)(nil),                      // 196: berth.agent.v1.PitrGap
+	(*PitrArchiveStatus)(nil),            // 197: berth.agent.v1.PitrArchiveStatus
+	(*PitrBaseBackup)(nil),               // 198: berth.agent.v1.PitrBaseBackup
+	(*PitrBaseResult)(nil),               // 199: berth.agent.v1.PitrBaseResult
+	(*PitrRestorePrepare)(nil),           // 200: berth.agent.v1.PitrRestorePrepare
+	(*PitrRestoreResult)(nil),            // 201: berth.agent.v1.PitrRestoreResult
+	(*PitrRestoreFinish)(nil),            // 202: berth.agent.v1.PitrRestoreFinish
+	(*RunningSandboxPreview)(nil),        // 203: berth.agent.v1.RunningSandboxPreview
+	(*RunningSandbox)(nil),               // 204: berth.agent.v1.RunningSandbox
+	(*CreateSandbox)(nil),                // 205: berth.agent.v1.CreateSandbox
+	(*CreateSandboxResult)(nil),          // 206: berth.agent.v1.CreateSandboxResult
+	(*DestroySandbox)(nil),               // 207: berth.agent.v1.DestroySandbox
+	(*SandboxExecStart)(nil),             // 208: berth.agent.v1.SandboxExecStart
+	(*SandboxExecCancel)(nil),            // 209: berth.agent.v1.SandboxExecCancel
+	(*SandboxExecOutput)(nil),            // 210: berth.agent.v1.SandboxExecOutput
+	(*SandboxFileOp)(nil),                // 211: berth.agent.v1.SandboxFileOp
+	(*SandboxFileEntry)(nil),             // 212: berth.agent.v1.SandboxFileEntry
+	(*SandboxFileResult)(nil),            // 213: berth.agent.v1.SandboxFileResult
+	(*SandboxExposePort)(nil),            // 214: berth.agent.v1.SandboxExposePort
+	(*SandboxExposePortResult)(nil),      // 215: berth.agent.v1.SandboxExposePortResult
+	(*SandboxSnapshotOp)(nil),            // 216: berth.agent.v1.SandboxSnapshotOp
+	(*SandboxSnapshotResult)(nil),        // 217: berth.agent.v1.SandboxSnapshotResult
+	(*SandboxPoolSync)(nil),              // 218: berth.agent.v1.SandboxPoolSync
+	(*SandboxStats)(nil),                 // 219: berth.agent.v1.SandboxStats
+	(*SandboxUsage)(nil),                 // 220: berth.agent.v1.SandboxUsage
+	(*SandboxMountUsage)(nil),            // 221: berth.agent.v1.SandboxMountUsage
+	(*SandboxUsageResult)(nil),           // 222: berth.agent.v1.SandboxUsageResult
+	(*SandboxEgressSecret)(nil),          // 223: berth.agent.v1.SandboxEgressSecret
+	(*StopSandbox)(nil),                  // 224: berth.agent.v1.StopSandbox
+	(*StartSandbox)(nil),                 // 225: berth.agent.v1.StartSandbox
+	(*StartSandboxResult)(nil),           // 226: berth.agent.v1.StartSandboxResult
+	(*PauseSandbox)(nil),                 // 227: berth.agent.v1.PauseSandbox
+	(*PauseSandboxResult)(nil),           // 228: berth.agent.v1.PauseSandboxResult
+	(*ResumeSandbox)(nil),                // 229: berth.agent.v1.ResumeSandbox
+	(*ResumeSandboxResult)(nil),          // 230: berth.agent.v1.ResumeSandboxResult
+	(*RevertSandbox)(nil),                // 231: berth.agent.v1.RevertSandbox
+	(*ForkSandbox)(nil),                  // 232: berth.agent.v1.ForkSandbox
+	(*SyncSandboxAuth)(nil),              // 233: berth.agent.v1.SyncSandboxAuth
+	(*RevokedSandboxJTI)(nil),            // 234: berth.agent.v1.RevokedSandboxJTI
+	(*SandboxUsageDelta)(nil),            // 235: berth.agent.v1.SandboxUsageDelta
+	(*SandboxProcessOp)(nil),             // 236: berth.agent.v1.SandboxProcessOp
+	(*SandboxProcessInfo)(nil),           // 237: berth.agent.v1.SandboxProcessInfo
+	(*SandboxProcessResult)(nil),         // 238: berth.agent.v1.SandboxProcessResult
+	(*SandboxCodeOp)(nil),                // 239: berth.agent.v1.SandboxCodeOp
+	(*SandboxCodeContext)(nil),           // 240: berth.agent.v1.SandboxCodeContext
+	(*SandboxCodeOutputItem)(nil),        // 241: berth.agent.v1.SandboxCodeOutputItem
+	(*SandboxCodeError)(nil),             // 242: berth.agent.v1.SandboxCodeError
+	(*SandboxCodeResult)(nil),            // 243: berth.agent.v1.SandboxCodeResult
+	nil,                                  // 244: berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
+	nil,                                  // 245: berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
+	nil,                                  // 246: berth.agent.v1.Heartbeat.RouterRequestsEntry
+	nil,                                  // 247: berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
+	nil,                                  // 248: berth.agent.v1.ImportVolume.LabelsEntry
+	nil,                                  // 249: berth.agent.v1.VolumeUsageResult.SizeBytesEntry
+	nil,                                  // 250: berth.agent.v1.InvokeHTTP.HeadersEntry
+	nil,                                  // 251: berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	nil,                                  // 252: berth.agent.v1.EnsureNetwork.LabelsEntry
+	nil,                                  // 253: berth.agent.v1.RunContainer.EnvEntry
+	nil,                                  // 254: berth.agent.v1.RunContainer.LabelsEntry
+	nil,                                  // 255: berth.agent.v1.Build.BuildSecretsEntry
+	nil,                                  // 256: berth.agent.v1.Build.BuildEnvEntry
+	nil,                                  // 257: berth.agent.v1.Build.WorkerFilesEntry
+	nil,                                  // 258: berth.agent.v1.Build.WorkerDependenciesEntry
+	nil,                                  // 259: berth.agent.v1.RunBackup.DbEnvEntry
+	nil,                                  // 260: berth.agent.v1.RunRestore.DbEnvEntry
+	nil,                                  // 261: berth.agent.v1.RunRestore.VolumeLabelsEntry
+	nil,                                  // 262: berth.agent.v1.RunVolumeRestore.LabelsEntry
+	nil,                                  // 263: berth.agent.v1.RunImport.DbEnvEntry
+	nil,                                  // 264: berth.agent.v1.EnvProxy.LabelsEntry
+	nil,                                  // 265: berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
+	nil,                                  // 266: berth.agent.v1.OtelDestConfig.HeadersEntry
+	nil,                                  // 267: berth.agent.v1.PitrArchive.DbEnvEntry
+	nil,                                  // 268: berth.agent.v1.PitrBaseBackup.DbEnvEntry
+	nil,                                  // 269: berth.agent.v1.PitrRestorePrepare.LabelsEntry
+	nil,                                  // 270: berth.agent.v1.PitrRestoreFinish.DbEnvEntry
+	nil,                                  // 271: berth.agent.v1.CreateSandbox.EnvEntry
+	nil,                                  // 272: berth.agent.v1.SandboxExecStart.EnvEntry
+	nil,                                  // 273: berth.agent.v1.SandboxPoolSync.WarmPoolEntry
+	nil,                                  // 274: berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
+	nil,                                  // 275: berth.agent.v1.SandboxProcessOp.EnvEntry
+	nil,                                  // 276: berth.agent.v1.SandboxCodeOp.EnvEntry
 }
 var file_agent_v1_agent_proto_depIdxs = []int32{
 	13,  // 0: berth.agent.v1.AgentMessage.hello:type_name -> berth.agent.v1.Hello
 	25,  // 1: berth.agent.v1.AgentMessage.heartbeat:type_name -> berth.agent.v1.Heartbeat
 	32,  // 2: berth.agent.v1.AgentMessage.result:type_name -> berth.agent.v1.CommandResult
-	50,  // 3: berth.agent.v1.AgentMessage.log:type_name -> berth.agent.v1.LogChunk
-	51,  // 4: berth.agent.v1.AgentMessage.event:type_name -> berth.agent.v1.ContainerEvent
-	52,  // 5: berth.agent.v1.AgentMessage.exec_output:type_name -> berth.agent.v1.ExecOutput
-	188, // 6: berth.agent.v1.AgentMessage.otel_batch:type_name -> berth.agent.v1.OtelTelemetryBatch
-	205, // 7: berth.agent.v1.AgentMessage.sandbox_exec_output:type_name -> berth.agent.v1.SandboxExecOutput
+	55,  // 3: berth.agent.v1.AgentMessage.log:type_name -> berth.agent.v1.LogChunk
+	56,  // 4: berth.agent.v1.AgentMessage.event:type_name -> berth.agent.v1.ContainerEvent
+	57,  // 5: berth.agent.v1.AgentMessage.exec_output:type_name -> berth.agent.v1.ExecOutput
+	193, // 6: berth.agent.v1.AgentMessage.otel_batch:type_name -> berth.agent.v1.OtelTelemetryBatch
+	210, // 7: berth.agent.v1.AgentMessage.sandbox_exec_output:type_name -> berth.agent.v1.SandboxExecOutput
 	24,  // 8: berth.agent.v1.Hello.containers:type_name -> berth.agent.v1.RunningContainer
 	16,  // 9: berth.agent.v1.Hello.edge:type_name -> berth.agent.v1.EdgeStatus
 	15,  // 10: berth.agent.v1.Hello.config:type_name -> berth.agent.v1.ConfigStatus
 	14,  // 11: berth.agent.v1.Hello.jobs:type_name -> berth.agent.v1.RunningJob
 	29,  // 12: berth.agent.v1.Hello.dataplane:type_name -> berth.agent.v1.DataplaneStatus
-	58,  // 13: berth.agent.v1.Hello.panel_epoch:type_name -> berth.agent.v1.PanelEpoch
-	199, // 14: berth.agent.v1.Hello.sandboxes_running:type_name -> berth.agent.v1.RunningSandbox
+	63,  // 13: berth.agent.v1.Hello.panel_epoch:type_name -> berth.agent.v1.PanelEpoch
+	204, // 14: berth.agent.v1.Hello.sandboxes_running:type_name -> berth.agent.v1.RunningSandbox
 	22,  // 15: berth.agent.v1.EdgeStatus.cache:type_name -> berth.agent.v1.EdgeCacheStatus
 	21,  // 16: berth.agent.v1.EdgeStatus.analytics:type_name -> berth.agent.v1.EdgeAnalyticsHost
 	20,  // 17: berth.agent.v1.EdgeStatus.service_metrics:type_name -> berth.agent.v1.EdgeServiceLatency
@@ -25397,322 +26113,329 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	18,  // 22: berth.agent.v1.EdgeTrafficDelta.status_codes:type_name -> berth.agent.v1.EdgeTrafficCount
 	18,  // 23: berth.agent.v1.EdgeTrafficDelta.top_probes:type_name -> berth.agent.v1.EdgeTrafficCount
 	19,  // 24: berth.agent.v1.EdgeTrafficDelta.top_assets:type_name -> berth.agent.v1.EdgeTrafficAsset
-	239, // 25: berth.agent.v1.EdgeAnalyticsHost.outcomes:type_name -> berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
+	244, // 25: berth.agent.v1.EdgeAnalyticsHost.outcomes:type_name -> berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
 	23,  // 26: berth.agent.v1.EdgeCacheStatus.hosts:type_name -> berth.agent.v1.EdgeCacheHost
-	240, // 27: berth.agent.v1.RunningContainer.extra_backend_addrs:type_name -> berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
+	245, // 27: berth.agent.v1.RunningContainer.extra_backend_addrs:type_name -> berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
 	31,  // 28: berth.agent.v1.Heartbeat.containers:type_name -> berth.agent.v1.ContainerStats
-	241, // 29: berth.agent.v1.Heartbeat.router_requests:type_name -> berth.agent.v1.Heartbeat.RouterRequestsEntry
+	246, // 29: berth.agent.v1.Heartbeat.router_requests:type_name -> berth.agent.v1.Heartbeat.RouterRequestsEntry
 	16,  // 30: berth.agent.v1.Heartbeat.edge:type_name -> berth.agent.v1.EdgeStatus
 	30,  // 31: berth.agent.v1.Heartbeat.memory:type_name -> berth.agent.v1.MemoryBreakdown
-	178, // 32: berth.agent.v1.Heartbeat.router_http:type_name -> berth.agent.v1.RouterHTTPMetric
-	48,  // 33: berth.agent.v1.Heartbeat.legacy_resolvers:type_name -> berth.agent.v1.LegacyResolverEnv
+	183, // 32: berth.agent.v1.Heartbeat.router_http:type_name -> berth.agent.v1.RouterHTTPMetric
+	53,  // 33: berth.agent.v1.Heartbeat.legacy_resolvers:type_name -> berth.agent.v1.LegacyResolverEnv
 	29,  // 34: berth.agent.v1.Heartbeat.dataplane:type_name -> berth.agent.v1.DataplaneStatus
-	140, // 35: berth.agent.v1.Heartbeat.db_ingress:type_name -> berth.agent.v1.DBIngressStatus
+	145, // 35: berth.agent.v1.Heartbeat.db_ingress:type_name -> berth.agent.v1.DBIngressStatus
 	26,  // 36: berth.agent.v1.Heartbeat.s3_gateway:type_name -> berth.agent.v1.S3GatewayStatus
-	214, // 37: berth.agent.v1.Heartbeat.sandbox_stats:type_name -> berth.agent.v1.SandboxStats
-	230, // 38: berth.agent.v1.Heartbeat.sandbox_usage_deltas:type_name -> berth.agent.v1.SandboxUsageDelta
+	219, // 37: berth.agent.v1.Heartbeat.sandbox_stats:type_name -> berth.agent.v1.SandboxStats
+	235, // 38: berth.agent.v1.Heartbeat.sandbox_usage_deltas:type_name -> berth.agent.v1.SandboxUsageDelta
 	27,  // 39: berth.agent.v1.S3GatewayStatus.envs:type_name -> berth.agent.v1.S3GatewayEnv
 	28,  // 40: berth.agent.v1.S3GatewayEnv.members:type_name -> berth.agent.v1.S3GatewayMember
-	37,  // 41: berth.agent.v1.CommandResult.run:type_name -> berth.agent.v1.RunContainerResult
-	38,  // 42: berth.agent.v1.CommandResult.build:type_name -> berth.agent.v1.BuildResult
-	39,  // 43: berth.agent.v1.CommandResult.health:type_name -> berth.agent.v1.HealthResult
-	40,  // 44: berth.agent.v1.CommandResult.routes:type_name -> berth.agent.v1.ApplyRoutesResult
-	41,  // 45: berth.agent.v1.CommandResult.backup:type_name -> berth.agent.v1.BackupResult
-	47,  // 46: berth.agent.v1.CommandResult.mesh:type_name -> berth.agent.v1.MeshResult
-	49,  // 47: berth.agent.v1.CommandResult.env_proxies:type_name -> berth.agent.v1.EnvProxiesResult
-	36,  // 48: berth.agent.v1.CommandResult.remove_volumes:type_name -> berth.agent.v1.RemoveVolumesResult
-	165, // 49: berth.agent.v1.CommandResult.valkey:type_name -> berth.agent.v1.ValkeyResult
-	74,  // 50: berth.agent.v1.CommandResult.invoke_http:type_name -> berth.agent.v1.InvokeHTTPResult
-	76,  // 51: berth.agent.v1.CommandResult.run_job:type_name -> berth.agent.v1.RunJobResult
-	169, // 52: berth.agent.v1.CommandResult.database_browse:type_name -> berth.agent.v1.DatabaseBrowseResult
-	171, // 53: berth.agent.v1.CommandResult.database_query:type_name -> berth.agent.v1.DatabaseQueryResult
-	79,  // 54: berth.agent.v1.CommandResult.job_status:type_name -> berth.agent.v1.JobStatus
-	34,  // 55: berth.agent.v1.CommandResult.node_cleanup:type_name -> berth.agent.v1.NodeCleanupResult
-	100, // 56: berth.agent.v1.CommandResult.pull:type_name -> berth.agent.v1.PullImageResult
-	173, // 57: berth.agent.v1.CommandResult.database_control:type_name -> berth.agent.v1.DatabaseControlResult
-	33,  // 58: berth.agent.v1.CommandResult.volume_transfer:type_name -> berth.agent.v1.VolumeTransferResult
-	95,  // 59: berth.agent.v1.CommandResult.recover_container:type_name -> berth.agent.v1.RecoverContainerResult
-	177, // 60: berth.agent.v1.CommandResult.moe:type_name -> berth.agent.v1.ExecuteMoeResult
-	65,  // 61: berth.agent.v1.CommandResult.storage_report:type_name -> berth.agent.v1.StorageReportResult
-	69,  // 62: berth.agent.v1.CommandResult.storage_cleanup:type_name -> berth.agent.v1.StorageCleanupResult
-	72,  // 63: berth.agent.v1.CommandResult.volume_usage:type_name -> berth.agent.v1.VolumeUsageResult
-	46,  // 64: berth.agent.v1.CommandResult.import:type_name -> berth.agent.v1.ImportResult
-	140, // 65: berth.agent.v1.CommandResult.db_ingress:type_name -> berth.agent.v1.DBIngressStatus
-	192, // 66: berth.agent.v1.CommandResult.pitr_archive:type_name -> berth.agent.v1.PitrArchiveStatus
-	194, // 67: berth.agent.v1.CommandResult.pitr_base:type_name -> berth.agent.v1.PitrBaseResult
-	196, // 68: berth.agent.v1.CommandResult.pitr_restore:type_name -> berth.agent.v1.PitrRestoreResult
-	42,  // 69: berth.agent.v1.CommandResult.restore:type_name -> berth.agent.v1.RestoreResult
-	44,  // 70: berth.agent.v1.CommandResult.volume_backup:type_name -> berth.agent.v1.VolumeBackupResult
-	45,  // 71: berth.agent.v1.CommandResult.volume_restore:type_name -> berth.agent.v1.VolumeRestoreResult
-	104, // 72: berth.agent.v1.CommandResult.stage_static_bundle:type_name -> berth.agent.v1.StageStaticBundleResult
-	106, // 73: berth.agent.v1.CommandResult.prune_static_bundles:type_name -> berth.agent.v1.PruneStaticBundlesResult
-	144, // 74: berth.agent.v1.CommandResult.public_tcp_proxy:type_name -> berth.agent.v1.PublicTCPProxyStatus
-	201, // 75: berth.agent.v1.CommandResult.create_sandbox:type_name -> berth.agent.v1.CreateSandboxResult
-	208, // 76: berth.agent.v1.CommandResult.sandbox_file:type_name -> berth.agent.v1.SandboxFileResult
-	210, // 77: berth.agent.v1.CommandResult.sandbox_expose_port:type_name -> berth.agent.v1.SandboxExposePortResult
-	212, // 78: berth.agent.v1.CommandResult.sandbox_snapshot:type_name -> berth.agent.v1.SandboxSnapshotResult
-	217, // 79: berth.agent.v1.CommandResult.sandbox_usage:type_name -> berth.agent.v1.SandboxUsageResult
-	223, // 80: berth.agent.v1.CommandResult.pause_sandbox:type_name -> berth.agent.v1.PauseSandboxResult
-	225, // 81: berth.agent.v1.CommandResult.resume_sandbox:type_name -> berth.agent.v1.ResumeSandboxResult
-	221, // 82: berth.agent.v1.CommandResult.start_sandbox:type_name -> berth.agent.v1.StartSandboxResult
-	233, // 83: berth.agent.v1.CommandResult.sandbox_process:type_name -> berth.agent.v1.SandboxProcessResult
-	238, // 84: berth.agent.v1.CommandResult.sandbox_code:type_name -> berth.agent.v1.SandboxCodeResult
-	35,  // 85: berth.agent.v1.NodeCleanupResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
-	43,  // 86: berth.agent.v1.VolumeBackupResult.items:type_name -> berth.agent.v1.VolumeBackupItemResult
-	0,   // 87: berth.agent.v1.LogChunk.kind:type_name -> berth.agent.v1.LogKind
-	242, // 88: berth.agent.v1.ContainerEvent.extra_backend_addrs:type_name -> berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
-	87,  // 89: berth.agent.v1.PanelMessage.run:type_name -> berth.agent.v1.RunContainer
-	93,  // 90: berth.agent.v1.PanelMessage.stop:type_name -> berth.agent.v1.StopContainer
-	96,  // 91: berth.agent.v1.PanelMessage.remove:type_name -> berth.agent.v1.RemoveContainer
-	99,  // 92: berth.agent.v1.PanelMessage.pull:type_name -> berth.agent.v1.PullImage
-	101, // 93: berth.agent.v1.PanelMessage.build:type_name -> berth.agent.v1.Build
-	107, // 94: berth.agent.v1.PanelMessage.health:type_name -> berth.agent.v1.CheckHealth
-	108, // 95: berth.agent.v1.PanelMessage.routes:type_name -> berth.agent.v1.ApplyRoutes
-	122, // 96: berth.agent.v1.PanelMessage.logs:type_name -> berth.agent.v1.StreamLogs
-	123, // 97: berth.agent.v1.PanelMessage.stop_stream:type_name -> berth.agent.v1.StopStream
-	86,  // 98: berth.agent.v1.PanelMessage.network:type_name -> berth.agent.v1.EnsureNetwork
-	124, // 99: berth.agent.v1.PanelMessage.mesh:type_name -> berth.agent.v1.JoinMesh
-	85,  // 100: berth.agent.v1.PanelMessage.ping:type_name -> berth.agent.v1.Ping
-	126, // 101: berth.agent.v1.PanelMessage.backup:type_name -> berth.agent.v1.RunBackup
-	135, // 102: berth.agent.v1.PanelMessage.env_proxies:type_name -> berth.agent.v1.ApplyEnvProxies
-	81,  // 103: berth.agent.v1.PanelMessage.exec_start:type_name -> berth.agent.v1.ExecStart
-	82,  // 104: berth.agent.v1.PanelMessage.exec_input:type_name -> berth.agent.v1.ExecInput
-	83,  // 105: berth.agent.v1.PanelMessage.exec_resize:type_name -> berth.agent.v1.ExecResize
-	84,  // 106: berth.agent.v1.PanelMessage.exec_close:type_name -> berth.agent.v1.ExecClose
-	90,  // 107: berth.agent.v1.PanelMessage.external_allowlist:type_name -> berth.agent.v1.SetExternalAllowlist
-	97,  // 108: berth.agent.v1.PanelMessage.remove_volumes:type_name -> berth.agent.v1.RemoveVolumes
-	98,  // 109: berth.agent.v1.PanelMessage.remove_network:type_name -> berth.agent.v1.RemoveNetwork
-	150, // 110: berth.agent.v1.PanelMessage.config:type_name -> berth.agent.v1.SetConfig
-	80,  // 111: berth.agent.v1.PanelMessage.update_agent:type_name -> berth.agent.v1.UpdateAgent
-	163, // 112: berth.agent.v1.PanelMessage.valkey:type_name -> berth.agent.v1.ValkeyExec
-	73,  // 113: berth.agent.v1.PanelMessage.invoke_http:type_name -> berth.agent.v1.InvokeHTTP
-	75,  // 114: berth.agent.v1.PanelMessage.run_job:type_name -> berth.agent.v1.RunJob
-	77,  // 115: berth.agent.v1.PanelMessage.cancel_job:type_name -> berth.agent.v1.CancelJob
-	168, // 116: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
-	170, // 117: berth.agent.v1.PanelMessage.database_query:type_name -> berth.agent.v1.DatabaseQuery
-	78,  // 118: berth.agent.v1.PanelMessage.inspect_job:type_name -> berth.agent.v1.InspectJob
-	73,  // 119: berth.agent.v1.PanelMessage.invoke_worker_http:type_name -> berth.agent.v1.InvokeHTTP
-	63,  // 120: berth.agent.v1.PanelMessage.node_cleanup:type_name -> berth.agent.v1.NodeCleanup
-	70,  // 121: berth.agent.v1.PanelMessage.remove_orphan_volume:type_name -> berth.agent.v1.RemoveOrphanVolume
-	172, // 122: berth.agent.v1.PanelMessage.database_control:type_name -> berth.agent.v1.DatabaseControl
-	62,  // 123: berth.agent.v1.PanelMessage.panel_endpoints:type_name -> berth.agent.v1.SetPanelEndpoints
-	60,  // 124: berth.agent.v1.PanelMessage.export_volume:type_name -> berth.agent.v1.ExportVolume
-	61,  // 125: berth.agent.v1.PanelMessage.import_volume:type_name -> berth.agent.v1.ImportVolume
-	94,  // 126: berth.agent.v1.PanelMessage.recover_container:type_name -> berth.agent.v1.RecoverContainer
-	174, // 127: berth.agent.v1.PanelMessage.waf_plugin:type_name -> berth.agent.v1.SetWAFPlugin
-	175, // 128: berth.agent.v1.PanelMessage.moe_plugin:type_name -> berth.agent.v1.SetMoePlugin
-	176, // 129: berth.agent.v1.PanelMessage.execute_moe:type_name -> berth.agent.v1.ExecuteMoe
-	179, // 130: berth.agent.v1.PanelMessage.geo_ip:type_name -> berth.agent.v1.SetGeoIP
-	180, // 131: berth.agent.v1.PanelMessage.edge_logs:type_name -> berth.agent.v1.ReadEdgeLogs
-	59,  // 132: berth.agent.v1.PanelMessage.configure_ingress:type_name -> berth.agent.v1.ConfigureIngress
-	54,  // 133: berth.agent.v1.PanelMessage.hello_ack:type_name -> berth.agent.v1.HelloAck
-	55,  // 134: berth.agent.v1.PanelMessage.panel_move_in:type_name -> berth.agent.v1.PanelMoveIn
-	56,  // 135: berth.agent.v1.PanelMessage.panel_move_status:type_name -> berth.agent.v1.PanelMoveStatus
-	57,  // 136: berth.agent.v1.PanelMessage.panel_move_headscale:type_name -> berth.agent.v1.PanelMoveHeadscale
-	64,  // 137: berth.agent.v1.PanelMessage.storage_report:type_name -> berth.agent.v1.StorageReport
-	68,  // 138: berth.agent.v1.PanelMessage.storage_cleanup:type_name -> berth.agent.v1.StorageCleanup
-	71,  // 139: berth.agent.v1.PanelMessage.volume_usage:type_name -> berth.agent.v1.VolumeUsage
-	132, // 140: berth.agent.v1.PanelMessage.run_import:type_name -> berth.agent.v1.RunImport
-	138, // 141: berth.agent.v1.PanelMessage.db_ingress:type_name -> berth.agent.v1.ApplyDBIngress
-	190, // 142: berth.agent.v1.PanelMessage.pitr_archive:type_name -> berth.agent.v1.PitrArchive
-	193, // 143: berth.agent.v1.PanelMessage.pitr_base_backup:type_name -> berth.agent.v1.PitrBaseBackup
-	195, // 144: berth.agent.v1.PanelMessage.pitr_restore_prepare:type_name -> berth.agent.v1.PitrRestorePrepare
-	197, // 145: berth.agent.v1.PanelMessage.pitr_restore_finish:type_name -> berth.agent.v1.PitrRestoreFinish
-	181, // 146: berth.agent.v1.PanelMessage.otel_plugin:type_name -> berth.agent.v1.SetOtelPlugin
-	182, // 147: berth.agent.v1.PanelMessage.otel_config:type_name -> berth.agent.v1.SetOtelConfig
-	189, // 148: berth.agent.v1.PanelMessage.otel_batch_ack:type_name -> berth.agent.v1.OtelBatchAck
-	127, // 149: berth.agent.v1.PanelMessage.run_restore:type_name -> berth.agent.v1.RunRestore
-	129, // 150: berth.agent.v1.PanelMessage.run_volume_backup:type_name -> berth.agent.v1.RunVolumeBackup
-	131, // 151: berth.agent.v1.PanelMessage.run_volume_restore:type_name -> berth.agent.v1.RunVolumeRestore
-	103, // 152: berth.agent.v1.PanelMessage.stage_static_bundle:type_name -> berth.agent.v1.StageStaticBundle
-	105, // 153: berth.agent.v1.PanelMessage.prune_static_bundles:type_name -> berth.agent.v1.PruneStaticBundles
-	142, // 154: berth.agent.v1.PanelMessage.public_tcp_proxy:type_name -> berth.agent.v1.ApplyPublicTCPProxy
-	200, // 155: berth.agent.v1.PanelMessage.create_sandbox:type_name -> berth.agent.v1.CreateSandbox
-	202, // 156: berth.agent.v1.PanelMessage.destroy_sandbox:type_name -> berth.agent.v1.DestroySandbox
-	203, // 157: berth.agent.v1.PanelMessage.sandbox_exec_start:type_name -> berth.agent.v1.SandboxExecStart
-	204, // 158: berth.agent.v1.PanelMessage.sandbox_exec_cancel:type_name -> berth.agent.v1.SandboxExecCancel
-	206, // 159: berth.agent.v1.PanelMessage.sandbox_file_op:type_name -> berth.agent.v1.SandboxFileOp
-	209, // 160: berth.agent.v1.PanelMessage.sandbox_expose_port:type_name -> berth.agent.v1.SandboxExposePort
-	211, // 161: berth.agent.v1.PanelMessage.sandbox_snapshot_op:type_name -> berth.agent.v1.SandboxSnapshotOp
-	213, // 162: berth.agent.v1.PanelMessage.sandbox_pool_sync:type_name -> berth.agent.v1.SandboxPoolSync
-	215, // 163: berth.agent.v1.PanelMessage.sandbox_usage:type_name -> berth.agent.v1.SandboxUsage
-	219, // 164: berth.agent.v1.PanelMessage.stop_sandbox:type_name -> berth.agent.v1.StopSandbox
-	220, // 165: berth.agent.v1.PanelMessage.start_sandbox:type_name -> berth.agent.v1.StartSandbox
-	222, // 166: berth.agent.v1.PanelMessage.pause_sandbox:type_name -> berth.agent.v1.PauseSandbox
-	224, // 167: berth.agent.v1.PanelMessage.resume_sandbox:type_name -> berth.agent.v1.ResumeSandbox
-	226, // 168: berth.agent.v1.PanelMessage.revert_sandbox:type_name -> berth.agent.v1.RevertSandbox
-	227, // 169: berth.agent.v1.PanelMessage.fork_sandbox:type_name -> berth.agent.v1.ForkSandbox
-	228, // 170: berth.agent.v1.PanelMessage.sync_sandbox_auth:type_name -> berth.agent.v1.SyncSandboxAuth
-	231, // 171: berth.agent.v1.PanelMessage.sandbox_process_op:type_name -> berth.agent.v1.SandboxProcessOp
-	234, // 172: berth.agent.v1.PanelMessage.sandbox_code_op:type_name -> berth.agent.v1.SandboxCodeOp
-	58,  // 173: berth.agent.v1.HelloAck.panel_epoch:type_name -> berth.agent.v1.PanelEpoch
-	243, // 174: berth.agent.v1.ImportVolume.labels:type_name -> berth.agent.v1.ImportVolume.LabelsEntry
-	66,  // 175: berth.agent.v1.StorageReportResult.categories:type_name -> berth.agent.v1.StorageCategory
-	67,  // 176: berth.agent.v1.StorageReportResult.services:type_name -> berth.agent.v1.ServiceStorage
-	35,  // 177: berth.agent.v1.StorageReportResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
-	244, // 178: berth.agent.v1.VolumeUsageResult.size_bytes:type_name -> berth.agent.v1.VolumeUsageResult.SizeBytesEntry
-	245, // 179: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
-	246, // 180: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
-	87,  // 181: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
-	76,  // 182: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
-	247, // 183: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
-	248, // 184: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
-	249, // 185: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
-	91,  // 186: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
-	92,  // 187: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
-	89,  // 188: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
-	88,  // 189: berth.agent.v1.RunContainer.files:type_name -> berth.agent.v1.ContainerFile
-	187, // 190: berth.agent.v1.RunContainer.otel:type_name -> berth.agent.v1.OtelContainerSpec
-	89,  // 191: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
-	107, // 192: berth.agent.v1.RecoverContainer.health:type_name -> berth.agent.v1.CheckHealth
-	92,  // 193: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
-	250, // 194: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
-	251, // 195: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
-	92,  // 196: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
-	252, // 197: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
-	253, // 198: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
-	102, // 199: berth.agent.v1.Build.static_upload:type_name -> berth.agent.v1.StaticBundleTarget
-	134, // 200: berth.agent.v1.StaticBundleTarget.s3:type_name -> berth.agent.v1.S3Target
-	134, // 201: berth.agent.v1.StageStaticBundle.s3:type_name -> berth.agent.v1.S3Target
-	121, // 202: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
-	110, // 203: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
-	109, // 204: berth.agent.v1.ApplyRoutes.panel_relay:type_name -> berth.agent.v1.PanelRelay
-	113, // 205: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
-	111, // 206: berth.agent.v1.ApplyEdge.cache:type_name -> berth.agent.v1.EdgeCacheConfig
-	112, // 207: berth.agent.v1.ApplyEdge.purge:type_name -> berth.agent.v1.EdgePurge
-	119, // 208: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
-	120, // 209: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
-	118, // 210: berth.agent.v1.EdgeHost.analytics:type_name -> berth.agent.v1.EdgeAnalytics
-	114, // 211: berth.agent.v1.EdgeHost.redirects:type_name -> berth.agent.v1.EdgeRedirect
-	116, // 212: berth.agent.v1.EdgeHost.storage:type_name -> berth.agent.v1.EdgeStorage
-	115, // 213: berth.agent.v1.EdgeHost.static:type_name -> berth.agent.v1.EdgeStatic
-	117, // 214: berth.agent.v1.EdgeStorage.cache:type_name -> berth.agent.v1.EdgeStorageCache
-	254, // 215: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
-	134, // 216: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
-	125, // 217: berth.agent.v1.RunBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
-	255, // 218: berth.agent.v1.RunRestore.db_env:type_name -> berth.agent.v1.RunRestore.DbEnvEntry
-	134, // 219: berth.agent.v1.RunRestore.target:type_name -> berth.agent.v1.S3Target
-	125, // 220: berth.agent.v1.RunRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
-	256, // 221: berth.agent.v1.RunRestore.volume_labels:type_name -> berth.agent.v1.RunRestore.VolumeLabelsEntry
-	128, // 222: berth.agent.v1.RunVolumeBackup.volumes:type_name -> berth.agent.v1.VolumeBackupEntry
-	134, // 223: berth.agent.v1.RunVolumeBackup.target:type_name -> berth.agent.v1.S3Target
-	125, // 224: berth.agent.v1.RunVolumeBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
-	130, // 225: berth.agent.v1.RunVolumeRestore.volumes:type_name -> berth.agent.v1.VolumeRestoreEntry
-	257, // 226: berth.agent.v1.RunVolumeRestore.labels:type_name -> berth.agent.v1.RunVolumeRestore.LabelsEntry
-	134, // 227: berth.agent.v1.RunVolumeRestore.target:type_name -> berth.agent.v1.S3Target
-	125, // 228: berth.agent.v1.RunVolumeRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
-	258, // 229: berth.agent.v1.RunImport.db_env:type_name -> berth.agent.v1.RunImport.DbEnvEntry
-	133, // 230: berth.agent.v1.RunImport.options:type_name -> berth.agent.v1.ImportOptions
-	136, // 231: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
-	259, // 232: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
-	137, // 233: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
-	149, // 234: berth.agent.v1.ProxiedService.extra_ports:type_name -> berth.agent.v1.ProxiedPort
-	146, // 235: berth.agent.v1.ProxiedService.redis:type_name -> berth.agent.v1.RedisRoute
-	139, // 236: berth.agent.v1.ApplyDBIngress.listeners:type_name -> berth.agent.v1.DBIngressListener
-	146, // 237: berth.agent.v1.DBIngressListener.redis:type_name -> berth.agent.v1.RedisRoute
-	141, // 238: berth.agent.v1.DBIngressStatus.listeners:type_name -> berth.agent.v1.DBIngressListenerStatus
-	143, // 239: berth.agent.v1.ApplyPublicTCPProxy.listeners:type_name -> berth.agent.v1.PublicTCPProxyListener
-	145, // 240: berth.agent.v1.PublicTCPProxyStatus.listeners:type_name -> berth.agent.v1.PublicTCPProxyListenerStatus
-	148, // 241: berth.agent.v1.RedisRoute.probe:type_name -> berth.agent.v1.RedisProbe
-	147, // 242: berth.agent.v1.RedisRoute.external:type_name -> berth.agent.v1.ExternalTLSListener
-	151, // 243: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
-	167, // 244: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
-	162, // 245: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
-	159, // 246: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
-	158, // 247: berth.agent.v1.EnvConfig.d2:type_name -> berth.agent.v1.EnvD2
-	156, // 248: berth.agent.v1.EnvConfig.databases:type_name -> berth.agent.v1.EnvDatabase
-	152, // 249: berth.agent.v1.EnvConfig.storage:type_name -> berth.agent.v1.EnvStorage
-	153, // 250: berth.agent.v1.EnvStorage.members:type_name -> berth.agent.v1.EnvStorageMember
-	154, // 251: berth.agent.v1.EnvStorage.bindings:type_name -> berth.agent.v1.EnvStorageBinding
-	155, // 252: berth.agent.v1.EnvStorageBinding.keys:type_name -> berth.agent.v1.EnvStorageKey
-	157, // 253: berth.agent.v1.EnvDatabase.backends:type_name -> berth.agent.v1.DatabaseBackend
-	148, // 254: berth.agent.v1.EnvDatabase.redis_probe:type_name -> berth.agent.v1.RedisProbe
-	157, // 255: berth.agent.v1.EnvDatabase.redis_members:type_name -> berth.agent.v1.DatabaseBackend
-	161, // 256: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
-	157, // 257: berth.agent.v1.EnvQueues.members:type_name -> berth.agent.v1.DatabaseBackend
-	148, // 258: berth.agent.v1.EnvQueues.probe:type_name -> berth.agent.v1.RedisProbe
-	160, // 259: berth.agent.v1.EnvQueues.cells:type_name -> berth.agent.v1.QueueCell
-	157, // 260: berth.agent.v1.QueueCell.members:type_name -> berth.agent.v1.DatabaseBackend
-	148, // 261: berth.agent.v1.QueueCell.probe:type_name -> berth.agent.v1.RedisProbe
-	157, // 262: berth.agent.v1.EnvKV.members:type_name -> berth.agent.v1.DatabaseBackend
-	148, // 263: berth.agent.v1.EnvKV.probe:type_name -> berth.agent.v1.RedisProbe
-	157, // 264: berth.agent.v1.EnvKV.read_members:type_name -> berth.agent.v1.DatabaseBackend
-	164, // 265: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
-	166, // 266: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
-	166, // 267: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
-	260, // 268: berth.agent.v1.RouterHTTPMetric.status_counts:type_name -> berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
-	183, // 269: berth.agent.v1.SetOtelConfig.orgs:type_name -> berth.agent.v1.OtelOrgConfig
-	186, // 270: berth.agent.v1.SetOtelConfig.edge_routes:type_name -> berth.agent.v1.OtelEdgeRoute
-	184, // 271: berth.agent.v1.OtelOrgConfig.destinations:type_name -> berth.agent.v1.OtelDestConfig
-	185, // 272: berth.agent.v1.OtelOrgConfig.services:type_name -> berth.agent.v1.OtelServicePolicy
-	261, // 273: berth.agent.v1.OtelDestConfig.headers:type_name -> berth.agent.v1.OtelDestConfig.HeadersEntry
-	262, // 274: berth.agent.v1.PitrArchive.db_env:type_name -> berth.agent.v1.PitrArchive.DbEnvEntry
-	134, // 275: berth.agent.v1.PitrArchive.target:type_name -> berth.agent.v1.S3Target
-	125, // 276: berth.agent.v1.PitrArchive.encryption:type_name -> berth.agent.v1.BackupEncryption
-	191, // 277: berth.agent.v1.PitrArchiveStatus.gaps:type_name -> berth.agent.v1.PitrGap
-	263, // 278: berth.agent.v1.PitrBaseBackup.db_env:type_name -> berth.agent.v1.PitrBaseBackup.DbEnvEntry
-	134, // 279: berth.agent.v1.PitrBaseBackup.target:type_name -> berth.agent.v1.S3Target
-	125, // 280: berth.agent.v1.PitrBaseBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
-	264, // 281: berth.agent.v1.PitrRestorePrepare.labels:type_name -> berth.agent.v1.PitrRestorePrepare.LabelsEntry
-	134, // 282: berth.agent.v1.PitrRestorePrepare.target:type_name -> berth.agent.v1.S3Target
-	125, // 283: berth.agent.v1.PitrRestorePrepare.encryption:type_name -> berth.agent.v1.BackupEncryption
-	125, // 284: berth.agent.v1.PitrRestorePrepare.decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	265, // 285: berth.agent.v1.PitrRestoreFinish.db_env:type_name -> berth.agent.v1.PitrRestoreFinish.DbEnvEntry
-	198, // 286: berth.agent.v1.RunningSandbox.previews:type_name -> berth.agent.v1.RunningSandboxPreview
-	92,  // 287: berth.agent.v1.CreateSandbox.registry_auth:type_name -> berth.agent.v1.RegistryAuth
-	266, // 288: berth.agent.v1.CreateSandbox.env:type_name -> berth.agent.v1.CreateSandbox.EnvEntry
-	134, // 289: berth.agent.v1.CreateSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
-	125, // 290: berth.agent.v1.CreateSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
-	125, // 291: berth.agent.v1.CreateSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	218, // 292: berth.agent.v1.CreateSandbox.egress_secrets:type_name -> berth.agent.v1.SandboxEgressSecret
-	267, // 293: berth.agent.v1.SandboxExecStart.env:type_name -> berth.agent.v1.SandboxExecStart.EnvEntry
-	207, // 294: berth.agent.v1.SandboxFileResult.entries:type_name -> berth.agent.v1.SandboxFileEntry
-	134, // 295: berth.agent.v1.SandboxSnapshotOp.target:type_name -> berth.agent.v1.S3Target
-	125, // 296: berth.agent.v1.SandboxSnapshotOp.encryption:type_name -> berth.agent.v1.BackupEncryption
-	268, // 297: berth.agent.v1.SandboxPoolSync.warm_pool:type_name -> berth.agent.v1.SandboxPoolSync.WarmPoolEntry
-	216, // 298: berth.agent.v1.SandboxUsageResult.mounts:type_name -> berth.agent.v1.SandboxMountUsage
-	200, // 299: berth.agent.v1.StartSandbox.spec:type_name -> berth.agent.v1.CreateSandbox
-	134, // 300: berth.agent.v1.PauseSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
-	125, // 301: berth.agent.v1.PauseSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
-	134, // 302: berth.agent.v1.ResumeSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
-	125, // 303: berth.agent.v1.ResumeSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
-	125, // 304: berth.agent.v1.ResumeSandbox.archive_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	200, // 305: berth.agent.v1.ResumeSandbox.fallback_spec:type_name -> berth.agent.v1.CreateSandbox
-	134, // 306: berth.agent.v1.RevertSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
-	125, // 307: berth.agent.v1.RevertSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
-	125, // 308: berth.agent.v1.RevertSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	200, // 309: berth.agent.v1.ForkSandbox.target:type_name -> berth.agent.v1.CreateSandbox
-	269, // 310: berth.agent.v1.SyncSandboxAuth.token_epochs:type_name -> berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
-	229, // 311: berth.agent.v1.SyncSandboxAuth.revoked_jtis:type_name -> berth.agent.v1.RevokedSandboxJTI
-	270, // 312: berth.agent.v1.SandboxProcessOp.env:type_name -> berth.agent.v1.SandboxProcessOp.EnvEntry
-	232, // 313: berth.agent.v1.SandboxProcessResult.process:type_name -> berth.agent.v1.SandboxProcessInfo
-	232, // 314: berth.agent.v1.SandboxProcessResult.processes:type_name -> berth.agent.v1.SandboxProcessInfo
-	271, // 315: berth.agent.v1.SandboxCodeOp.env:type_name -> berth.agent.v1.SandboxCodeOp.EnvEntry
-	235, // 316: berth.agent.v1.SandboxCodeResult.context:type_name -> berth.agent.v1.SandboxCodeContext
-	235, // 317: berth.agent.v1.SandboxCodeResult.contexts:type_name -> berth.agent.v1.SandboxCodeContext
-	236, // 318: berth.agent.v1.SandboxCodeResult.results:type_name -> berth.agent.v1.SandboxCodeOutputItem
-	237, // 319: berth.agent.v1.SandboxCodeResult.error:type_name -> berth.agent.v1.SandboxCodeError
-	8,   // 320: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
-	12,  // 321: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
-	10,  // 322: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
-	4,   // 323: berth.agent.v1.AgentService.SendVolume:input_type -> berth.agent.v1.VolumeChunk
-	6,   // 324: berth.agent.v1.AgentService.ReceiveVolume:input_type -> berth.agent.v1.ReceiveVolumeRequest
-	7,   // 325: berth.agent.v1.AgentService.FetchImport:input_type -> berth.agent.v1.FetchImportRequest
-	1,   // 326: berth.agent.v1.AgentService.UploadStaticBundle:input_type -> berth.agent.v1.StaticBundleChunk
-	3,   // 327: berth.agent.v1.AgentService.FetchStaticBundle:input_type -> berth.agent.v1.FetchStaticBundleRequest
-	9,   // 328: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
-	53,  // 329: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
-	11,  // 330: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
-	5,   // 331: berth.agent.v1.AgentService.SendVolume:output_type -> berth.agent.v1.VolumeSendAck
-	4,   // 332: berth.agent.v1.AgentService.ReceiveVolume:output_type -> berth.agent.v1.VolumeChunk
-	4,   // 333: berth.agent.v1.AgentService.FetchImport:output_type -> berth.agent.v1.VolumeChunk
-	2,   // 334: berth.agent.v1.AgentService.UploadStaticBundle:output_type -> berth.agent.v1.StaticBundleAck
-	1,   // 335: berth.agent.v1.AgentService.FetchStaticBundle:output_type -> berth.agent.v1.StaticBundleChunk
-	328, // [328:336] is the sub-list for method output_type
-	320, // [320:328] is the sub-list for method input_type
-	320, // [320:320] is the sub-list for extension type_name
-	320, // [320:320] is the sub-list for extension extendee
-	0,   // [0:320] is the sub-list for field type_name
+	42,  // 41: berth.agent.v1.CommandResult.run:type_name -> berth.agent.v1.RunContainerResult
+	43,  // 42: berth.agent.v1.CommandResult.build:type_name -> berth.agent.v1.BuildResult
+	44,  // 43: berth.agent.v1.CommandResult.health:type_name -> berth.agent.v1.HealthResult
+	45,  // 44: berth.agent.v1.CommandResult.routes:type_name -> berth.agent.v1.ApplyRoutesResult
+	46,  // 45: berth.agent.v1.CommandResult.backup:type_name -> berth.agent.v1.BackupResult
+	52,  // 46: berth.agent.v1.CommandResult.mesh:type_name -> berth.agent.v1.MeshResult
+	54,  // 47: berth.agent.v1.CommandResult.env_proxies:type_name -> berth.agent.v1.EnvProxiesResult
+	41,  // 48: berth.agent.v1.CommandResult.remove_volumes:type_name -> berth.agent.v1.RemoveVolumesResult
+	170, // 49: berth.agent.v1.CommandResult.valkey:type_name -> berth.agent.v1.ValkeyResult
+	79,  // 50: berth.agent.v1.CommandResult.invoke_http:type_name -> berth.agent.v1.InvokeHTTPResult
+	81,  // 51: berth.agent.v1.CommandResult.run_job:type_name -> berth.agent.v1.RunJobResult
+	174, // 52: berth.agent.v1.CommandResult.database_browse:type_name -> berth.agent.v1.DatabaseBrowseResult
+	176, // 53: berth.agent.v1.CommandResult.database_query:type_name -> berth.agent.v1.DatabaseQueryResult
+	84,  // 54: berth.agent.v1.CommandResult.job_status:type_name -> berth.agent.v1.JobStatus
+	39,  // 55: berth.agent.v1.CommandResult.node_cleanup:type_name -> berth.agent.v1.NodeCleanupResult
+	105, // 56: berth.agent.v1.CommandResult.pull:type_name -> berth.agent.v1.PullImageResult
+	178, // 57: berth.agent.v1.CommandResult.database_control:type_name -> berth.agent.v1.DatabaseControlResult
+	38,  // 58: berth.agent.v1.CommandResult.volume_transfer:type_name -> berth.agent.v1.VolumeTransferResult
+	100, // 59: berth.agent.v1.CommandResult.recover_container:type_name -> berth.agent.v1.RecoverContainerResult
+	182, // 60: berth.agent.v1.CommandResult.moe:type_name -> berth.agent.v1.ExecuteMoeResult
+	70,  // 61: berth.agent.v1.CommandResult.storage_report:type_name -> berth.agent.v1.StorageReportResult
+	74,  // 62: berth.agent.v1.CommandResult.storage_cleanup:type_name -> berth.agent.v1.StorageCleanupResult
+	77,  // 63: berth.agent.v1.CommandResult.volume_usage:type_name -> berth.agent.v1.VolumeUsageResult
+	51,  // 64: berth.agent.v1.CommandResult.import:type_name -> berth.agent.v1.ImportResult
+	145, // 65: berth.agent.v1.CommandResult.db_ingress:type_name -> berth.agent.v1.DBIngressStatus
+	197, // 66: berth.agent.v1.CommandResult.pitr_archive:type_name -> berth.agent.v1.PitrArchiveStatus
+	199, // 67: berth.agent.v1.CommandResult.pitr_base:type_name -> berth.agent.v1.PitrBaseResult
+	201, // 68: berth.agent.v1.CommandResult.pitr_restore:type_name -> berth.agent.v1.PitrRestoreResult
+	47,  // 69: berth.agent.v1.CommandResult.restore:type_name -> berth.agent.v1.RestoreResult
+	49,  // 70: berth.agent.v1.CommandResult.volume_backup:type_name -> berth.agent.v1.VolumeBackupResult
+	50,  // 71: berth.agent.v1.CommandResult.volume_restore:type_name -> berth.agent.v1.VolumeRestoreResult
+	109, // 72: berth.agent.v1.CommandResult.stage_static_bundle:type_name -> berth.agent.v1.StageStaticBundleResult
+	111, // 73: berth.agent.v1.CommandResult.prune_static_bundles:type_name -> berth.agent.v1.PruneStaticBundlesResult
+	149, // 74: berth.agent.v1.CommandResult.public_tcp_proxy:type_name -> berth.agent.v1.PublicTCPProxyStatus
+	206, // 75: berth.agent.v1.CommandResult.create_sandbox:type_name -> berth.agent.v1.CreateSandboxResult
+	213, // 76: berth.agent.v1.CommandResult.sandbox_file:type_name -> berth.agent.v1.SandboxFileResult
+	215, // 77: berth.agent.v1.CommandResult.sandbox_expose_port:type_name -> berth.agent.v1.SandboxExposePortResult
+	217, // 78: berth.agent.v1.CommandResult.sandbox_snapshot:type_name -> berth.agent.v1.SandboxSnapshotResult
+	222, // 79: berth.agent.v1.CommandResult.sandbox_usage:type_name -> berth.agent.v1.SandboxUsageResult
+	228, // 80: berth.agent.v1.CommandResult.pause_sandbox:type_name -> berth.agent.v1.PauseSandboxResult
+	230, // 81: berth.agent.v1.CommandResult.resume_sandbox:type_name -> berth.agent.v1.ResumeSandboxResult
+	226, // 82: berth.agent.v1.CommandResult.start_sandbox:type_name -> berth.agent.v1.StartSandboxResult
+	238, // 83: berth.agent.v1.CommandResult.sandbox_process:type_name -> berth.agent.v1.SandboxProcessResult
+	243, // 84: berth.agent.v1.CommandResult.sandbox_code:type_name -> berth.agent.v1.SandboxCodeResult
+	34,  // 85: berth.agent.v1.CommandResult.diagnose_instance:type_name -> berth.agent.v1.DiagnoseInstanceResult
+	35,  // 86: berth.agent.v1.DiagnoseInstanceResult.mounts:type_name -> berth.agent.v1.DiagnoseMount
+	36,  // 87: berth.agent.v1.DiagnoseInstanceResult.ports:type_name -> berth.agent.v1.DiagnosePort
+	37,  // 88: berth.agent.v1.DiagnoseInstanceResult.processes:type_name -> berth.agent.v1.DiagnoseProcess
+	40,  // 89: berth.agent.v1.NodeCleanupResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
+	48,  // 90: berth.agent.v1.VolumeBackupResult.items:type_name -> berth.agent.v1.VolumeBackupItemResult
+	0,   // 91: berth.agent.v1.LogChunk.kind:type_name -> berth.agent.v1.LogKind
+	247, // 92: berth.agent.v1.ContainerEvent.extra_backend_addrs:type_name -> berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
+	92,  // 93: berth.agent.v1.PanelMessage.run:type_name -> berth.agent.v1.RunContainer
+	98,  // 94: berth.agent.v1.PanelMessage.stop:type_name -> berth.agent.v1.StopContainer
+	101, // 95: berth.agent.v1.PanelMessage.remove:type_name -> berth.agent.v1.RemoveContainer
+	104, // 96: berth.agent.v1.PanelMessage.pull:type_name -> berth.agent.v1.PullImage
+	106, // 97: berth.agent.v1.PanelMessage.build:type_name -> berth.agent.v1.Build
+	112, // 98: berth.agent.v1.PanelMessage.health:type_name -> berth.agent.v1.CheckHealth
+	113, // 99: berth.agent.v1.PanelMessage.routes:type_name -> berth.agent.v1.ApplyRoutes
+	127, // 100: berth.agent.v1.PanelMessage.logs:type_name -> berth.agent.v1.StreamLogs
+	128, // 101: berth.agent.v1.PanelMessage.stop_stream:type_name -> berth.agent.v1.StopStream
+	91,  // 102: berth.agent.v1.PanelMessage.network:type_name -> berth.agent.v1.EnsureNetwork
+	129, // 103: berth.agent.v1.PanelMessage.mesh:type_name -> berth.agent.v1.JoinMesh
+	90,  // 104: berth.agent.v1.PanelMessage.ping:type_name -> berth.agent.v1.Ping
+	131, // 105: berth.agent.v1.PanelMessage.backup:type_name -> berth.agent.v1.RunBackup
+	140, // 106: berth.agent.v1.PanelMessage.env_proxies:type_name -> berth.agent.v1.ApplyEnvProxies
+	86,  // 107: berth.agent.v1.PanelMessage.exec_start:type_name -> berth.agent.v1.ExecStart
+	87,  // 108: berth.agent.v1.PanelMessage.exec_input:type_name -> berth.agent.v1.ExecInput
+	88,  // 109: berth.agent.v1.PanelMessage.exec_resize:type_name -> berth.agent.v1.ExecResize
+	89,  // 110: berth.agent.v1.PanelMessage.exec_close:type_name -> berth.agent.v1.ExecClose
+	95,  // 111: berth.agent.v1.PanelMessage.external_allowlist:type_name -> berth.agent.v1.SetExternalAllowlist
+	102, // 112: berth.agent.v1.PanelMessage.remove_volumes:type_name -> berth.agent.v1.RemoveVolumes
+	103, // 113: berth.agent.v1.PanelMessage.remove_network:type_name -> berth.agent.v1.RemoveNetwork
+	155, // 114: berth.agent.v1.PanelMessage.config:type_name -> berth.agent.v1.SetConfig
+	85,  // 115: berth.agent.v1.PanelMessage.update_agent:type_name -> berth.agent.v1.UpdateAgent
+	168, // 116: berth.agent.v1.PanelMessage.valkey:type_name -> berth.agent.v1.ValkeyExec
+	78,  // 117: berth.agent.v1.PanelMessage.invoke_http:type_name -> berth.agent.v1.InvokeHTTP
+	80,  // 118: berth.agent.v1.PanelMessage.run_job:type_name -> berth.agent.v1.RunJob
+	82,  // 119: berth.agent.v1.PanelMessage.cancel_job:type_name -> berth.agent.v1.CancelJob
+	173, // 120: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
+	175, // 121: berth.agent.v1.PanelMessage.database_query:type_name -> berth.agent.v1.DatabaseQuery
+	83,  // 122: berth.agent.v1.PanelMessage.inspect_job:type_name -> berth.agent.v1.InspectJob
+	78,  // 123: berth.agent.v1.PanelMessage.invoke_worker_http:type_name -> berth.agent.v1.InvokeHTTP
+	68,  // 124: berth.agent.v1.PanelMessage.node_cleanup:type_name -> berth.agent.v1.NodeCleanup
+	75,  // 125: berth.agent.v1.PanelMessage.remove_orphan_volume:type_name -> berth.agent.v1.RemoveOrphanVolume
+	177, // 126: berth.agent.v1.PanelMessage.database_control:type_name -> berth.agent.v1.DatabaseControl
+	67,  // 127: berth.agent.v1.PanelMessage.panel_endpoints:type_name -> berth.agent.v1.SetPanelEndpoints
+	65,  // 128: berth.agent.v1.PanelMessage.export_volume:type_name -> berth.agent.v1.ExportVolume
+	66,  // 129: berth.agent.v1.PanelMessage.import_volume:type_name -> berth.agent.v1.ImportVolume
+	99,  // 130: berth.agent.v1.PanelMessage.recover_container:type_name -> berth.agent.v1.RecoverContainer
+	179, // 131: berth.agent.v1.PanelMessage.waf_plugin:type_name -> berth.agent.v1.SetWAFPlugin
+	180, // 132: berth.agent.v1.PanelMessage.moe_plugin:type_name -> berth.agent.v1.SetMoePlugin
+	181, // 133: berth.agent.v1.PanelMessage.execute_moe:type_name -> berth.agent.v1.ExecuteMoe
+	184, // 134: berth.agent.v1.PanelMessage.geo_ip:type_name -> berth.agent.v1.SetGeoIP
+	185, // 135: berth.agent.v1.PanelMessage.edge_logs:type_name -> berth.agent.v1.ReadEdgeLogs
+	64,  // 136: berth.agent.v1.PanelMessage.configure_ingress:type_name -> berth.agent.v1.ConfigureIngress
+	59,  // 137: berth.agent.v1.PanelMessage.hello_ack:type_name -> berth.agent.v1.HelloAck
+	60,  // 138: berth.agent.v1.PanelMessage.panel_move_in:type_name -> berth.agent.v1.PanelMoveIn
+	61,  // 139: berth.agent.v1.PanelMessage.panel_move_status:type_name -> berth.agent.v1.PanelMoveStatus
+	62,  // 140: berth.agent.v1.PanelMessage.panel_move_headscale:type_name -> berth.agent.v1.PanelMoveHeadscale
+	69,  // 141: berth.agent.v1.PanelMessage.storage_report:type_name -> berth.agent.v1.StorageReport
+	73,  // 142: berth.agent.v1.PanelMessage.storage_cleanup:type_name -> berth.agent.v1.StorageCleanup
+	76,  // 143: berth.agent.v1.PanelMessage.volume_usage:type_name -> berth.agent.v1.VolumeUsage
+	137, // 144: berth.agent.v1.PanelMessage.run_import:type_name -> berth.agent.v1.RunImport
+	143, // 145: berth.agent.v1.PanelMessage.db_ingress:type_name -> berth.agent.v1.ApplyDBIngress
+	195, // 146: berth.agent.v1.PanelMessage.pitr_archive:type_name -> berth.agent.v1.PitrArchive
+	198, // 147: berth.agent.v1.PanelMessage.pitr_base_backup:type_name -> berth.agent.v1.PitrBaseBackup
+	200, // 148: berth.agent.v1.PanelMessage.pitr_restore_prepare:type_name -> berth.agent.v1.PitrRestorePrepare
+	202, // 149: berth.agent.v1.PanelMessage.pitr_restore_finish:type_name -> berth.agent.v1.PitrRestoreFinish
+	186, // 150: berth.agent.v1.PanelMessage.otel_plugin:type_name -> berth.agent.v1.SetOtelPlugin
+	187, // 151: berth.agent.v1.PanelMessage.otel_config:type_name -> berth.agent.v1.SetOtelConfig
+	194, // 152: berth.agent.v1.PanelMessage.otel_batch_ack:type_name -> berth.agent.v1.OtelBatchAck
+	132, // 153: berth.agent.v1.PanelMessage.run_restore:type_name -> berth.agent.v1.RunRestore
+	134, // 154: berth.agent.v1.PanelMessage.run_volume_backup:type_name -> berth.agent.v1.RunVolumeBackup
+	136, // 155: berth.agent.v1.PanelMessage.run_volume_restore:type_name -> berth.agent.v1.RunVolumeRestore
+	108, // 156: berth.agent.v1.PanelMessage.stage_static_bundle:type_name -> berth.agent.v1.StageStaticBundle
+	110, // 157: berth.agent.v1.PanelMessage.prune_static_bundles:type_name -> berth.agent.v1.PruneStaticBundles
+	147, // 158: berth.agent.v1.PanelMessage.public_tcp_proxy:type_name -> berth.agent.v1.ApplyPublicTCPProxy
+	205, // 159: berth.agent.v1.PanelMessage.create_sandbox:type_name -> berth.agent.v1.CreateSandbox
+	207, // 160: berth.agent.v1.PanelMessage.destroy_sandbox:type_name -> berth.agent.v1.DestroySandbox
+	208, // 161: berth.agent.v1.PanelMessage.sandbox_exec_start:type_name -> berth.agent.v1.SandboxExecStart
+	209, // 162: berth.agent.v1.PanelMessage.sandbox_exec_cancel:type_name -> berth.agent.v1.SandboxExecCancel
+	211, // 163: berth.agent.v1.PanelMessage.sandbox_file_op:type_name -> berth.agent.v1.SandboxFileOp
+	214, // 164: berth.agent.v1.PanelMessage.sandbox_expose_port:type_name -> berth.agent.v1.SandboxExposePort
+	216, // 165: berth.agent.v1.PanelMessage.sandbox_snapshot_op:type_name -> berth.agent.v1.SandboxSnapshotOp
+	218, // 166: berth.agent.v1.PanelMessage.sandbox_pool_sync:type_name -> berth.agent.v1.SandboxPoolSync
+	220, // 167: berth.agent.v1.PanelMessage.sandbox_usage:type_name -> berth.agent.v1.SandboxUsage
+	224, // 168: berth.agent.v1.PanelMessage.stop_sandbox:type_name -> berth.agent.v1.StopSandbox
+	225, // 169: berth.agent.v1.PanelMessage.start_sandbox:type_name -> berth.agent.v1.StartSandbox
+	227, // 170: berth.agent.v1.PanelMessage.pause_sandbox:type_name -> berth.agent.v1.PauseSandbox
+	229, // 171: berth.agent.v1.PanelMessage.resume_sandbox:type_name -> berth.agent.v1.ResumeSandbox
+	231, // 172: berth.agent.v1.PanelMessage.revert_sandbox:type_name -> berth.agent.v1.RevertSandbox
+	232, // 173: berth.agent.v1.PanelMessage.fork_sandbox:type_name -> berth.agent.v1.ForkSandbox
+	233, // 174: berth.agent.v1.PanelMessage.sync_sandbox_auth:type_name -> berth.agent.v1.SyncSandboxAuth
+	236, // 175: berth.agent.v1.PanelMessage.sandbox_process_op:type_name -> berth.agent.v1.SandboxProcessOp
+	239, // 176: berth.agent.v1.PanelMessage.sandbox_code_op:type_name -> berth.agent.v1.SandboxCodeOp
+	33,  // 177: berth.agent.v1.PanelMessage.diagnose_instance:type_name -> berth.agent.v1.DiagnoseInstance
+	63,  // 178: berth.agent.v1.HelloAck.panel_epoch:type_name -> berth.agent.v1.PanelEpoch
+	248, // 179: berth.agent.v1.ImportVolume.labels:type_name -> berth.agent.v1.ImportVolume.LabelsEntry
+	71,  // 180: berth.agent.v1.StorageReportResult.categories:type_name -> berth.agent.v1.StorageCategory
+	72,  // 181: berth.agent.v1.StorageReportResult.services:type_name -> berth.agent.v1.ServiceStorage
+	40,  // 182: berth.agent.v1.StorageReportResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
+	249, // 183: berth.agent.v1.VolumeUsageResult.size_bytes:type_name -> berth.agent.v1.VolumeUsageResult.SizeBytesEntry
+	250, // 184: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
+	251, // 185: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	92,  // 186: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
+	81,  // 187: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
+	252, // 188: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
+	253, // 189: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
+	254, // 190: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
+	96,  // 191: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
+	97,  // 192: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
+	94,  // 193: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
+	93,  // 194: berth.agent.v1.RunContainer.files:type_name -> berth.agent.v1.ContainerFile
+	192, // 195: berth.agent.v1.RunContainer.otel:type_name -> berth.agent.v1.OtelContainerSpec
+	93,  // 196: berth.agent.v1.RunContainer.config_files:type_name -> berth.agent.v1.ContainerFile
+	94,  // 197: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
+	112, // 198: berth.agent.v1.RecoverContainer.health:type_name -> berth.agent.v1.CheckHealth
+	97,  // 199: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
+	255, // 200: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
+	256, // 201: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
+	97,  // 202: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
+	257, // 203: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
+	258, // 204: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
+	107, // 205: berth.agent.v1.Build.static_upload:type_name -> berth.agent.v1.StaticBundleTarget
+	139, // 206: berth.agent.v1.StaticBundleTarget.s3:type_name -> berth.agent.v1.S3Target
+	139, // 207: berth.agent.v1.StageStaticBundle.s3:type_name -> berth.agent.v1.S3Target
+	126, // 208: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
+	115, // 209: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
+	114, // 210: berth.agent.v1.ApplyRoutes.panel_relay:type_name -> berth.agent.v1.PanelRelay
+	118, // 211: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
+	116, // 212: berth.agent.v1.ApplyEdge.cache:type_name -> berth.agent.v1.EdgeCacheConfig
+	117, // 213: berth.agent.v1.ApplyEdge.purge:type_name -> berth.agent.v1.EdgePurge
+	124, // 214: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
+	125, // 215: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
+	123, // 216: berth.agent.v1.EdgeHost.analytics:type_name -> berth.agent.v1.EdgeAnalytics
+	119, // 217: berth.agent.v1.EdgeHost.redirects:type_name -> berth.agent.v1.EdgeRedirect
+	121, // 218: berth.agent.v1.EdgeHost.storage:type_name -> berth.agent.v1.EdgeStorage
+	120, // 219: berth.agent.v1.EdgeHost.static:type_name -> berth.agent.v1.EdgeStatic
+	122, // 220: berth.agent.v1.EdgeStorage.cache:type_name -> berth.agent.v1.EdgeStorageCache
+	259, // 221: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
+	139, // 222: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
+	130, // 223: berth.agent.v1.RunBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
+	260, // 224: berth.agent.v1.RunRestore.db_env:type_name -> berth.agent.v1.RunRestore.DbEnvEntry
+	139, // 225: berth.agent.v1.RunRestore.target:type_name -> berth.agent.v1.S3Target
+	130, // 226: berth.agent.v1.RunRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
+	261, // 227: berth.agent.v1.RunRestore.volume_labels:type_name -> berth.agent.v1.RunRestore.VolumeLabelsEntry
+	133, // 228: berth.agent.v1.RunVolumeBackup.volumes:type_name -> berth.agent.v1.VolumeBackupEntry
+	139, // 229: berth.agent.v1.RunVolumeBackup.target:type_name -> berth.agent.v1.S3Target
+	130, // 230: berth.agent.v1.RunVolumeBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
+	135, // 231: berth.agent.v1.RunVolumeRestore.volumes:type_name -> berth.agent.v1.VolumeRestoreEntry
+	262, // 232: berth.agent.v1.RunVolumeRestore.labels:type_name -> berth.agent.v1.RunVolumeRestore.LabelsEntry
+	139, // 233: berth.agent.v1.RunVolumeRestore.target:type_name -> berth.agent.v1.S3Target
+	130, // 234: berth.agent.v1.RunVolumeRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
+	263, // 235: berth.agent.v1.RunImport.db_env:type_name -> berth.agent.v1.RunImport.DbEnvEntry
+	138, // 236: berth.agent.v1.RunImport.options:type_name -> berth.agent.v1.ImportOptions
+	141, // 237: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
+	264, // 238: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
+	142, // 239: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
+	142, // 240: berth.agent.v1.EnvProxy.local_services:type_name -> berth.agent.v1.ProxiedService
+	154, // 241: berth.agent.v1.ProxiedService.extra_ports:type_name -> berth.agent.v1.ProxiedPort
+	151, // 242: berth.agent.v1.ProxiedService.redis:type_name -> berth.agent.v1.RedisRoute
+	144, // 243: berth.agent.v1.ApplyDBIngress.listeners:type_name -> berth.agent.v1.DBIngressListener
+	151, // 244: berth.agent.v1.DBIngressListener.redis:type_name -> berth.agent.v1.RedisRoute
+	146, // 245: berth.agent.v1.DBIngressStatus.listeners:type_name -> berth.agent.v1.DBIngressListenerStatus
+	148, // 246: berth.agent.v1.ApplyPublicTCPProxy.listeners:type_name -> berth.agent.v1.PublicTCPProxyListener
+	150, // 247: berth.agent.v1.PublicTCPProxyStatus.listeners:type_name -> berth.agent.v1.PublicTCPProxyListenerStatus
+	153, // 248: berth.agent.v1.RedisRoute.probe:type_name -> berth.agent.v1.RedisProbe
+	152, // 249: berth.agent.v1.RedisRoute.external:type_name -> berth.agent.v1.ExternalTLSListener
+	156, // 250: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
+	172, // 251: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
+	167, // 252: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
+	164, // 253: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
+	163, // 254: berth.agent.v1.EnvConfig.d2:type_name -> berth.agent.v1.EnvD2
+	161, // 255: berth.agent.v1.EnvConfig.databases:type_name -> berth.agent.v1.EnvDatabase
+	157, // 256: berth.agent.v1.EnvConfig.storage:type_name -> berth.agent.v1.EnvStorage
+	158, // 257: berth.agent.v1.EnvStorage.members:type_name -> berth.agent.v1.EnvStorageMember
+	159, // 258: berth.agent.v1.EnvStorage.bindings:type_name -> berth.agent.v1.EnvStorageBinding
+	160, // 259: berth.agent.v1.EnvStorageBinding.keys:type_name -> berth.agent.v1.EnvStorageKey
+	162, // 260: berth.agent.v1.EnvDatabase.backends:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 261: berth.agent.v1.EnvDatabase.redis_probe:type_name -> berth.agent.v1.RedisProbe
+	162, // 262: berth.agent.v1.EnvDatabase.redis_members:type_name -> berth.agent.v1.DatabaseBackend
+	166, // 263: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
+	162, // 264: berth.agent.v1.EnvQueues.members:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 265: berth.agent.v1.EnvQueues.probe:type_name -> berth.agent.v1.RedisProbe
+	165, // 266: berth.agent.v1.EnvQueues.cells:type_name -> berth.agent.v1.QueueCell
+	162, // 267: berth.agent.v1.QueueCell.members:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 268: berth.agent.v1.QueueCell.probe:type_name -> berth.agent.v1.RedisProbe
+	162, // 269: berth.agent.v1.EnvKV.members:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 270: berth.agent.v1.EnvKV.probe:type_name -> berth.agent.v1.RedisProbe
+	162, // 271: berth.agent.v1.EnvKV.read_members:type_name -> berth.agent.v1.DatabaseBackend
+	169, // 272: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
+	171, // 273: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
+	171, // 274: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
+	265, // 275: berth.agent.v1.RouterHTTPMetric.status_counts:type_name -> berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
+	188, // 276: berth.agent.v1.SetOtelConfig.orgs:type_name -> berth.agent.v1.OtelOrgConfig
+	191, // 277: berth.agent.v1.SetOtelConfig.edge_routes:type_name -> berth.agent.v1.OtelEdgeRoute
+	189, // 278: berth.agent.v1.OtelOrgConfig.destinations:type_name -> berth.agent.v1.OtelDestConfig
+	190, // 279: berth.agent.v1.OtelOrgConfig.services:type_name -> berth.agent.v1.OtelServicePolicy
+	266, // 280: berth.agent.v1.OtelDestConfig.headers:type_name -> berth.agent.v1.OtelDestConfig.HeadersEntry
+	267, // 281: berth.agent.v1.PitrArchive.db_env:type_name -> berth.agent.v1.PitrArchive.DbEnvEntry
+	139, // 282: berth.agent.v1.PitrArchive.target:type_name -> berth.agent.v1.S3Target
+	130, // 283: berth.agent.v1.PitrArchive.encryption:type_name -> berth.agent.v1.BackupEncryption
+	196, // 284: berth.agent.v1.PitrArchiveStatus.gaps:type_name -> berth.agent.v1.PitrGap
+	268, // 285: berth.agent.v1.PitrBaseBackup.db_env:type_name -> berth.agent.v1.PitrBaseBackup.DbEnvEntry
+	139, // 286: berth.agent.v1.PitrBaseBackup.target:type_name -> berth.agent.v1.S3Target
+	130, // 287: berth.agent.v1.PitrBaseBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
+	269, // 288: berth.agent.v1.PitrRestorePrepare.labels:type_name -> berth.agent.v1.PitrRestorePrepare.LabelsEntry
+	139, // 289: berth.agent.v1.PitrRestorePrepare.target:type_name -> berth.agent.v1.S3Target
+	130, // 290: berth.agent.v1.PitrRestorePrepare.encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 291: berth.agent.v1.PitrRestorePrepare.decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	270, // 292: berth.agent.v1.PitrRestoreFinish.db_env:type_name -> berth.agent.v1.PitrRestoreFinish.DbEnvEntry
+	203, // 293: berth.agent.v1.RunningSandbox.previews:type_name -> berth.agent.v1.RunningSandboxPreview
+	97,  // 294: berth.agent.v1.CreateSandbox.registry_auth:type_name -> berth.agent.v1.RegistryAuth
+	271, // 295: berth.agent.v1.CreateSandbox.env:type_name -> berth.agent.v1.CreateSandbox.EnvEntry
+	139, // 296: berth.agent.v1.CreateSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
+	130, // 297: berth.agent.v1.CreateSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 298: berth.agent.v1.CreateSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	223, // 299: berth.agent.v1.CreateSandbox.egress_secrets:type_name -> berth.agent.v1.SandboxEgressSecret
+	272, // 300: berth.agent.v1.SandboxExecStart.env:type_name -> berth.agent.v1.SandboxExecStart.EnvEntry
+	212, // 301: berth.agent.v1.SandboxFileResult.entries:type_name -> berth.agent.v1.SandboxFileEntry
+	139, // 302: berth.agent.v1.SandboxSnapshotOp.target:type_name -> berth.agent.v1.S3Target
+	130, // 303: berth.agent.v1.SandboxSnapshotOp.encryption:type_name -> berth.agent.v1.BackupEncryption
+	273, // 304: berth.agent.v1.SandboxPoolSync.warm_pool:type_name -> berth.agent.v1.SandboxPoolSync.WarmPoolEntry
+	221, // 305: berth.agent.v1.SandboxUsageResult.mounts:type_name -> berth.agent.v1.SandboxMountUsage
+	205, // 306: berth.agent.v1.StartSandbox.spec:type_name -> berth.agent.v1.CreateSandbox
+	139, // 307: berth.agent.v1.PauseSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
+	130, // 308: berth.agent.v1.PauseSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
+	139, // 309: berth.agent.v1.ResumeSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
+	130, // 310: berth.agent.v1.ResumeSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 311: berth.agent.v1.ResumeSandbox.archive_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	205, // 312: berth.agent.v1.ResumeSandbox.fallback_spec:type_name -> berth.agent.v1.CreateSandbox
+	139, // 313: berth.agent.v1.RevertSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
+	130, // 314: berth.agent.v1.RevertSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 315: berth.agent.v1.RevertSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	205, // 316: berth.agent.v1.ForkSandbox.target:type_name -> berth.agent.v1.CreateSandbox
+	274, // 317: berth.agent.v1.SyncSandboxAuth.token_epochs:type_name -> berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
+	234, // 318: berth.agent.v1.SyncSandboxAuth.revoked_jtis:type_name -> berth.agent.v1.RevokedSandboxJTI
+	275, // 319: berth.agent.v1.SandboxProcessOp.env:type_name -> berth.agent.v1.SandboxProcessOp.EnvEntry
+	237, // 320: berth.agent.v1.SandboxProcessResult.process:type_name -> berth.agent.v1.SandboxProcessInfo
+	237, // 321: berth.agent.v1.SandboxProcessResult.processes:type_name -> berth.agent.v1.SandboxProcessInfo
+	276, // 322: berth.agent.v1.SandboxCodeOp.env:type_name -> berth.agent.v1.SandboxCodeOp.EnvEntry
+	240, // 323: berth.agent.v1.SandboxCodeResult.context:type_name -> berth.agent.v1.SandboxCodeContext
+	240, // 324: berth.agent.v1.SandboxCodeResult.contexts:type_name -> berth.agent.v1.SandboxCodeContext
+	241, // 325: berth.agent.v1.SandboxCodeResult.results:type_name -> berth.agent.v1.SandboxCodeOutputItem
+	242, // 326: berth.agent.v1.SandboxCodeResult.error:type_name -> berth.agent.v1.SandboxCodeError
+	8,   // 327: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
+	12,  // 328: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
+	10,  // 329: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
+	4,   // 330: berth.agent.v1.AgentService.SendVolume:input_type -> berth.agent.v1.VolumeChunk
+	6,   // 331: berth.agent.v1.AgentService.ReceiveVolume:input_type -> berth.agent.v1.ReceiveVolumeRequest
+	7,   // 332: berth.agent.v1.AgentService.FetchImport:input_type -> berth.agent.v1.FetchImportRequest
+	1,   // 333: berth.agent.v1.AgentService.UploadStaticBundle:input_type -> berth.agent.v1.StaticBundleChunk
+	3,   // 334: berth.agent.v1.AgentService.FetchStaticBundle:input_type -> berth.agent.v1.FetchStaticBundleRequest
+	9,   // 335: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
+	58,  // 336: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
+	11,  // 337: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
+	5,   // 338: berth.agent.v1.AgentService.SendVolume:output_type -> berth.agent.v1.VolumeSendAck
+	4,   // 339: berth.agent.v1.AgentService.ReceiveVolume:output_type -> berth.agent.v1.VolumeChunk
+	4,   // 340: berth.agent.v1.AgentService.FetchImport:output_type -> berth.agent.v1.VolumeChunk
+	2,   // 341: berth.agent.v1.AgentService.UploadStaticBundle:output_type -> berth.agent.v1.StaticBundleAck
+	1,   // 342: berth.agent.v1.AgentService.FetchStaticBundle:output_type -> berth.agent.v1.StaticBundleChunk
+	335, // [335:343] is the sub-list for method output_type
+	327, // [327:335] is the sub-list for method input_type
+	327, // [327:327] is the sub-list for extension type_name
+	327, // [327:327] is the sub-list for extension extendee
+	0,   // [0:327] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_agent_proto_init() }
@@ -25779,8 +26502,9 @@ func file_agent_v1_agent_proto_init() {
 		(*CommandResult_StartSandbox)(nil),
 		(*CommandResult_SandboxProcess)(nil),
 		(*CommandResult_SandboxCode)(nil),
+		(*CommandResult_DiagnoseInstance)(nil),
 	}
-	file_agent_v1_agent_proto_msgTypes[52].OneofWrappers = []any{
+	file_agent_v1_agent_proto_msgTypes[57].OneofWrappers = []any{
 		(*PanelMessage_Run)(nil),
 		(*PanelMessage_Stop)(nil),
 		(*PanelMessage_Remove)(nil),
@@ -25865,6 +26589,7 @@ func file_agent_v1_agent_proto_init() {
 		(*PanelMessage_SyncSandboxAuth)(nil),
 		(*PanelMessage_SandboxProcessOp)(nil),
 		(*PanelMessage_SandboxCodeOp)(nil),
+		(*PanelMessage_DiagnoseInstance)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -25872,7 +26597,7 @@ func file_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_agent_proto_rawDesc), len(file_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   271,
+			NumMessages:   276,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

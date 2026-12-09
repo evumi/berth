@@ -218,6 +218,10 @@ func (in *invocation) loader(flag, path string) catalog.Loader {
 		if in.spec.name == "org import" {
 			return func() (any, error) { return readDocumentFile(path) }
 		}
+	case "content-file":
+		return func() (any, error) { return readTextFile(path, 64<<10) }
+	case "template-file":
+		return func() (any, error) { return readTextFile(path, 256<<10) }
 	case "token-env":
 		return func() (any, error) { return readTokenEnv(path) }
 	case "token-file":

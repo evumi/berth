@@ -182,7 +182,7 @@ func (s *server) createOrgVariable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validVarKey(req.Key) {
-		s.writeError(w, r, invalid("key", "keys match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_"))
+		s.writeError(w, r, invalid("key", varKeyErrMessage))
 		return
 	}
 	if req.Value == nil {

@@ -48,9 +48,16 @@ func (o *Orchestrator) HoldQuiesce(ctx context.Context, orgID, serviceID, envID,
 		release()
 		return nil, fmt.Errorf("service %s is no longer available: %w", serviceID, core.ErrNotFound)
 	}
+	// The services that mount its volumes write to them too.
+	resumeFollowers, err := o.holdFollowers(ctx, os, svc, envID, reason, false)
+	if err != nil {
+		release()
+		return nil, err
+	}
 
 	hadLive, stoppedAny, err := o.stopServiceInstances(ctx, os, svc, envID, false)
 	if err != nil {
+		resumeFollowers(ctx)
 		release()
 		if stoppedAny && !svc.Paused && env.Status == core.EnvActive {
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RouteTimeout)
@@ -64,6 +71,7 @@ func (o *Orchestrator) HoldQuiesce(ctx context.Context, orgID, serviceID, envID,
 	var resumeErr error
 	resume := func(rctx context.Context) error {
 		resumeOnce.Do(func() {
+			defer resumeFollowers(rctx) // after the owner's restart is queued
 			defer release()
 			if !hadLive {
 				return
@@ -144,6 +152,13 @@ func (o *Orchestrator) SwapVolumeGeneration(ctx context.Context, orgID, serviceI
 	if err != nil || svc.Deleting {
 		return fmt.Errorf("service %s is no longer available: %w", serviceID, core.ErrNotFound)
 	}
+	// The services that mount its volumes stop with it and start again once the generation (and
+	// node) is settled, so they mount the one the owner ends up on, never the replaced copy.
+	resumeFollowers, err := o.holdFollowers(ctx, os, svc, env.ID, "switching the owner of its shared volume to a restored volume generation", targetNodeID != "")
+	if err != nil {
+		return err
+	}
+	defer resumeFollowers(context.WithoutCancel(ctx))
 	prevGen, err := os.VolumeGeneration(ctx, svc.ID, env.ID)
 	if err != nil {
 		return fmt.Errorf("load volume generation: %w", err)
@@ -161,7 +176,7 @@ func (o *Orchestrator) SwapVolumeGeneration(ctx context.Context, orgID, serviceI
 		if cleanupNode == "" || !o.connected(cleanupNode) {
 			return
 		}
-		for _, v := range svc.Volumes {
+		for _, v := range svc.OwnVolumes() {
 			name := DockerVolumeNameGen(orgID, svc.ID, env.ID, v.Name, newGen)
 			if _, cerr := o.call(rctx, cleanupNode, &agentpb.PanelMessage{
 				Cmd: &agentpb.PanelMessage_RemoveOrphanVolume{RemoveOrphanVolume: &agentpb.RemoveOrphanVolume{Name: name}},

@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 467 {
-		t.Fatalf("%d commands, want 467", n)
+	if n := len(All()); n != 472 {
+		t.Fatalf("%d commands, want 472", n)
 	}
 }
 
@@ -432,5 +432,70 @@ func TestSandboxSpecs(t *testing.T) {
 	}
 	if body["max_sandboxes"] != float64(20) || body["max_sandbox_cpu_milli"] != float64(16000) || body["max_sandbox_memory_mb"] != float64(16384) {
 		t.Fatalf("org update body = %s", req.Body)
+	}
+}
+
+func TestServiceFileAndTemplateSpecs(t *testing.T) {
+	sfList, ok := Lookup("service-file list")
+	if !ok {
+		t.Fatal("service-file list missing")
+	}
+	if strings.Contains(sfList.Use, "SHA-256") || !strings.Contains(sfList.Use, "updated_at") {
+		t.Errorf("service-file list use = %q", sfList.Use)
+	}
+	sfSet, ok := Lookup("service-file set")
+	if !ok {
+		t.Fatal("service-file set missing")
+	}
+	for _, p := range sfSet.Params {
+		if p.Name == "content-file" && strings.Contains(p.Usage, "newline") {
+			t.Errorf("content-file usage still claims newline mutation: %q", p.Usage)
+		}
+	}
+	// Loader bytes are preserved verbatim (no appended newline).
+	req, err := sfSet.Build(Args{
+		"org": "org_1", "env": "env_1", "service": "svc_1", "path": "/etc/a.conf",
+		"content-file": Loader(func() (any, error) { return "raw-no-nl", nil }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sfBody map[string]any
+	if err := json.Unmarshal(req.Body, &sfBody); err != nil {
+		t.Fatal(err)
+	}
+	if sfBody["content"] != "raw-no-nl" {
+		t.Fatalf("content = %q, want raw-no-nl", sfBody["content"])
+	}
+
+	// Standardised --dry-run usage across compose, install-template and install-custom-template.
+	dryRunUsage := map[string]string{}
+	for _, name := range []string{"project compose", "project install-template", "project install-custom-template"} {
+		c, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing", name)
+		}
+		for _, p := range c.Params {
+			if p.Name == "dry-run" {
+				dryRunUsage[name] = p.Usage
+			}
+		}
+	}
+	if len(dryRunUsage) != 3 || dryRunUsage["project compose"] != dryRunUsage["project install-template"] || dryRunUsage["project compose"] != dryRunUsage["project install-custom-template"] {
+		t.Errorf("inconsistent --dry-run usage: %v", dryRunUsage)
+	}
+
+	// project install-custom-template accepts --variable-environment.
+	ct, _ := Lookup("project install-custom-template")
+	req, err = ct.Build(Args{"org": "org_1", "project": "prj_1", "template": "id: t", "variable-environment": "preview"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ctBody map[string]any
+	if err := json.Unmarshal(req.Body, &ctBody); err != nil {
+		t.Fatal(err)
+	}
+	if ctBody["variable_environment"] != "preview" {
+		t.Fatalf("custom template body = %s", req.Body)
 	}
 }

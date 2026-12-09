@@ -254,8 +254,9 @@ func TestRecoveryBudget(t *testing.T) {
 		now = now.Add(time.Minute)
 		clock.Unlock()
 	}
-	if got := e.o.recoveryDelay(inst.ID); got != 30*time.Second*64 {
-		t.Fatalf("delay after 3 attempts %s, want 32m", got)
+	// 30 s × 4³ = 32 min would outlast the 30 min window; the wait is capped at a quarter of it.
+	if got := e.o.recoveryDelay(inst.ID); got != 30*time.Minute/4 {
+		t.Fatalf("delay after 3 attempts %s, want 7m30s", got)
 	}
 	die(e, "node1", inst, 134)
 	die(e, "node1", inst, 134)
@@ -263,6 +264,10 @@ func TestRecoveryBudget(t *testing.T) {
 	ev := e.events(d.ID)
 	if n := strings.Count(ev, "automatic recovery stopped after 3 attempts"); n != 1 {
 		t.Fatalf("%d budget notes:\n%s", n, ev)
+	}
+	// A spent budget must not leave the instance looking healthy.
+	if got := e.instances(d.ID)[0]; got.State != core.InstanceHealthy || !strings.Contains(got.HealthReason, "restarts stopped after 3 attempts") {
+		t.Fatalf("exhausted instance shows no reason: %+v", got)
 	}
 	// The budget stays spent for this instance even after the window passes.
 	clock.Lock()

@@ -286,3 +286,73 @@ func TestAmbiguousProviderCandidatesShown(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestContentFileAndTemplateFileExactBytesAndCaps(t *testing.T) {
+	for _, k := range []string{"BERTH_ORG", "BERTH_PROJECT", "BERTH_SERVICE", "BERTH_ENV"} {
+		t.Setenv(k, "")
+	}
+	runWithFile := func(t *testing.T, raw []byte, baseArgs []string) (map[string]any, error) {
+		t.Helper()
+		var got map[string]any
+		server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &got)
+			io.WriteString(w, `{"ok":true}`)
+		})
+		s := store{dir: t.TempDir()}
+		seed(t, s, server.URL, false)
+		p := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := append(append([]string{}, baseArgs...), p, "--panel", server.URL, "--config-dir", s.dir)
+		err := Run(context.Background(), args, io.Discard, io.Discard, "test")
+		return got, err
+	}
+
+	sfBase := []string{"service-file", "set", "--org", "org_1", "--env", "env_1", "--service", "svc_1", "--path", "/etc/app.conf", "--content-file"}
+	for name, data := range map[string]string{
+		"empty":             "",
+		"no_newline":        "key=value",
+		"single_newline":    "key=value\n",
+		"multiple_newlines": "a: 1\n\n\n",
+		"crlf":              "a=1\r\nb=2\r\n",
+		"exact_64k":         strings.Repeat("x", 64<<10),
+	} {
+		t.Run("content-file/"+name, func(t *testing.T) {
+			got, err := runWithFile(t, []byte(data), sfBase)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got["content"] != data {
+				t.Fatalf("content len=%d want len=%d (got %q)", len(fmt.Sprint(got["content"])), len(data), got["content"])
+			}
+		})
+	}
+	if _, err := runWithFile(t, []byte(strings.Repeat("x", (64<<10)+1)), sfBase); err == nil || !strings.Contains(err.Error(), "64 KiB") {
+		t.Fatalf("over-64k content-file err = %v", err)
+	}
+	if _, err := runWithFile(t, []byte{0xff, 0xfe, 0x00}, sfBase); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("invalid UTF-8 content-file err = %v", err)
+	}
+
+	tplBase := []string{"project", "install-custom-template", "--org", "org_1", "--project", "prj_1", "--template-file"}
+	for name, size := range map[string]int{
+		"100k":       100 << 10,
+		"exact_256k": 256 << 10,
+	} {
+		t.Run("template-file/"+name, func(t *testing.T) {
+			raw := "id: big\n# " + strings.Repeat("a", size-10)
+			got, err := runWithFile(t, []byte(raw), tplBase)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got["template"] != raw {
+				t.Fatalf("template len=%d want %d", len(fmt.Sprint(got["template"])), len(raw))
+			}
+		})
+	}
+	if _, err := runWithFile(t, []byte(strings.Repeat("a", (256<<10)+1)), tplBase); err == nil || !strings.Contains(err.Error(), "256 KiB") {
+		t.Fatalf("over-256k template-file err = %v", err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -142,21 +143,163 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 		}
 		o.stopInstance(ctx, os, i, grace, state)
 	}
-	msg := restartMsg
-	switch {
-	case len(keep) > 0:
-		msg = fmt.Sprintf("The panel restarted while this deployment was in progress. %d new instance(s) that were already serving passed a health check and keep serving; the other new instances were removed. Partially rolled out: %d new, %d old serving.",
-			len(keep), len(keep), oldServing)
-	case oldServing == 0 && (len(e.Old) > 0 || len(e.Stopped) > 0):
-		msg = "The panel restarted while this deployment was in progress. Its new instances were removed, and the previous version had already been stopped, so nothing serves until a deployment succeeds."
-	}
+	// The message says what really serves and whether a retry follows, so the retry is created
+	// in the same transaction as the failure status: a failed CreateDeployment never leaves a
+	// false promise in the message.
+	hadStopped := len(e.Old) > 0 || len(e.Stopped) > 0
 	if !d.Status.Terminal() {
-		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now()); err == nil {
+		ds, dsErr := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 100)
+		var retry *core.Deployment
+		if len(keep) == 0 {
+			retry = o.planRetryWith(ctx, os, d, svc, news, ds, dsErr)
+		}
+		earlier := oldServing > 0 || hadStopped || o.hadEarlierVersionWith(ctx, os, d, ds, dsErr)
+		var msg string
+		var retried bool
+		err := o.store.Tx(ctx, func(tx store.Store) error {
+			txo := tx.Org(e.OrgID)
+			cur, err := txo.Deployment(ctx, d.ID)
+			if err != nil {
+				return err
+			}
+			if cur.Status != d.Status {
+				return core.ErrConflict
+			}
+			if retry != nil {
+				if cerr := txo.CreateDeployment(ctx, retry); cerr != nil {
+					o.log.Warn("queue retry of interrupted deployment", "deployment", d.ID, "err", cerr)
+				} else {
+					retried = true
+				}
+			}
+			msg = interruptedMessage(len(keep), oldServing, earlier, hadStopped, retried)
+			return txo.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now())
+		})
+		if err == nil {
 			o.event(ctx, os, d.ID, core.DeployFailed, msg)
 			o.recovered(ctx, os, d, svc)
+			if retried {
+				o.announceRetry(ctx, os, d, retry)
+			}
 		}
 	}
 	o.log.Info("recovered interrupted deployment", "deployment", d.ID, "was", d.Status, "kept_serving", len(keep), "old_serving", oldServing)
+}
+
+// planRetry plans one retry (stored with CreateDeployment and announced via announceRetry) of a
+// deployment a panel restart interrupted (a panel upgrade restarts the panel, so any deployment
+// in flight would otherwise fail). It runs only when the same artifact can be deployed again and
+// nothing has overtaken the deployment: it had its image or static bundle, it is still the
+// newest of its service and environment, the service is active, and it was not itself such a
+// retry (a deployment that crashes the panel must not loop). Nothing is rebuilt and no ref is
+// re-resolved: RollbackOf makes the run reuse the interrupted deployment's recorded artifact.
+// The release policy and preview pinning ran for the original and the artifact is identical, so
+// neither is re-run (the trigger is not a release, see Deployment.IsRelease).
+func (o *Orchestrator) planRetry(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance) *core.Deployment {
+	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 100)
+	return o.planRetryWith(ctx, os, d, svc, news, ds, err)
+}
+
+func (o *Orchestrator) planRetryWith(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance, ds []core.Deployment, dsErr error) *core.Deployment {
+	switch d.Trigger {
+	case core.TriggerRestartRetry, core.TriggerScale, core.TriggerMigrate:
+		return nil // scale and migrate have their own flows; a retry is never retried
+	}
+	if svc == nil || svc.Paused || svc.Deleting || d.AwaitingApproval {
+		return nil
+	}
+	if d.Image == "" && d.StaticBundleSHA256 == "" {
+		return nil
+	}
+	if d.Image != "" && strings.HasPrefix(d.Image, o.cfg.LocalImagePrefix) &&
+		!slices.ContainsFunc(news, func(i core.Instance) bool { return i.NodeID != "" }) {
+		return nil // a local image lives on a node the retry could not find
+	}
+	env, err := os.Environment(ctx, d.EnvironmentID)
+	if err != nil || env.Status != core.EnvActive {
+		return nil
+	}
+	if dsErr != nil {
+		return nil
+	}
+	for _, x := range ds {
+		if x.ID != d.ID && (x.CreatedAt.After(d.CreatedAt) || !x.Status.Terminal()) {
+			return nil
+		}
+	}
+	r := &core.Deployment{
+		ID: newID("dep_"), OrgID: d.OrgID, ProjectID: d.ProjectID, ServiceID: d.ServiceID,
+		EnvironmentID: d.EnvironmentID, Status: core.DeployQueued, Trigger: core.TriggerRestartRetry,
+		CreatedBy: d.CreatedBy, RollbackOf: d.ID, Image: d.Image, ImageArch: d.ImageArch,
+		CommitSHA: d.CommitSHA, CommitMessage: d.CommitMessage, CreatedAt: o.cfg.Now(),
+		StaticBundleID: d.StaticBundleID, StaticBundleSHA256: d.StaticBundleSHA256,
+		StaticBundleSize: d.StaticBundleSize, StaticFileCount: d.StaticFileCount,
+		StaticStorageBackend: d.StaticStorageBackend, StaticStorageKey: d.StaticStorageKey,
+		StaticRulesJSON: d.StaticRulesJSON,
+	}
+	if r.ProjectID == "" {
+		r.ProjectID = svc.ProjectID
+	}
+	return r
+}
+
+// announceRetry links a stored restart-retry deployment to the interrupted deployment on both
+// timelines and wakes the queue.
+func (o *Orchestrator) announceRetry(ctx context.Context, os store.OrgStore, d, r *core.Deployment) {
+	o.event(ctx, os, d.ID, core.DeployFailed, "Re-queued as "+r.ID+" after the panel restart.")
+	o.event(ctx, os, r.ID, core.DeployQueued, "Retry of "+d.ID+", interrupted by a panel restart.")
+	o.Kick()
+}
+
+// hadEarlierVersionWith reports whether the service in this environment ever had a deployment
+// that went live before d. It checks LiveDeployment first so many failed attempts never hide
+// an earlier live version.
+func (o *Orchestrator) hadEarlierVersionWith(ctx context.Context, os store.OrgStore, d *core.Deployment, ds []core.Deployment, dsErr error) bool {
+	if live, err := os.LiveDeployment(ctx, d.ServiceID, d.EnvironmentID); err == nil {
+		if live.ID != d.ID {
+			return true
+		}
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return true // unknown: keep the long-standing wording
+	}
+	if dsErr != nil {
+		return true // unknown: keep the long-standing wording
+	}
+	for _, x := range ds {
+		if x.ID == d.ID {
+			continue
+		}
+		switch x.Status {
+		case core.DeployLive, core.DeploySuperseded, core.DeployRolledBack:
+			return true
+		}
+	}
+	return false
+}
+
+// interruptedMessage is the failure text of a deployment a panel restart cut off. earlier says
+// a version existed before it, hadStopped that the run had already stopped the old version.
+func interruptedMessage(kept, oldServing int, earlier, hadStopped, retried bool) string {
+	const head = "The panel restarted while this deployment was in progress."
+	if kept > 0 {
+		return fmt.Sprintf(head+" %d new instance(s) that were already serving passed a health check and keep serving; the other new instances were removed. Partially rolled out: %d new, %d old serving.",
+			kept, kept, oldServing)
+	}
+	var msg string
+	switch {
+	case oldServing > 0:
+		msg = restartMsg
+	case hadStopped:
+		msg = head + " Its new instances were removed, and the previous version had already been stopped, so nothing serves until a deployment succeeds."
+	case !earlier:
+		msg = head + " Its new instances were removed. There was no earlier version, so nothing serves yet."
+	default:
+		msg = head + " Its new instances were removed, and no earlier version is serving, so nothing serves until a deployment succeeds."
+	}
+	if retried {
+		msg += " The deployment will be retried once."
+	}
+	return msg
 }
 
 // stillHealthy health-checks an instance once at recovery. A node that cannot be reached (its
@@ -171,10 +314,10 @@ func (o *Orchestrator) stillHealthy(ctx context.Context, svc *core.Service, i co
 	start := max(3*timeout, 10)
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(start+10)*time.Second)
 	defer cancel()
-	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: HealthProbe(svc, &i, &agentpb.CheckHealth{
+	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: WithProbeHost(cctx, o.store.Org(i.OrgID), svc, i.EnvironmentID, HealthProbe(svc, &i, &agentpb.CheckHealth{
 		BackendAddr: i.BackendAddr, Path: h.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout),
 		HealthyThreshold: 1, StartTimeoutSeconds: int32(start), ContainerId: i.ContainerID,
-	})}})
+	}))}})
 	if err != nil {
 		o.log.Warn("recovery: could not health-check a serving instance; keeping it", "instance", i.ID, "node", i.NodeID, "err", err)
 		return true
@@ -494,12 +637,7 @@ func movedExtra(stored map[int]string, reported map[int32]string) (map[int]strin
 // without a fixed port, by an older agent). Wire it as agentsrv.Hooks.OnEvent.
 func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	switch ev.GetAction() {
-	case "die", "oom", "stop":
-	case "start":
-		o.cancelRecovery(nodeID, ev.GetInstanceId(), ev.GetContainerId())
-		if ev.GetBackendAddr() == "" && len(ev.GetExtraBackendAddrs()) == 0 {
-			return
-		}
+	case "die", "oom", "stop", "start":
 	default:
 		return
 	}
@@ -511,8 +649,17 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 		return
 	}
 	i := *ip
+	if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
+		return
+	}
 	if ev.GetAction() == "start" {
-		if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
+		o.noteStart(i.ID)
+		kind := o.cancelRecovery(nodeID, i.ID, ev.GetContainerId())
+		if i.HealthReason != "" {
+			o.clearStoppedReason(ctx, &i, kind)
+		}
+		if (ev.GetBackendAddr() != "" || len(ev.GetExtraBackendAddrs()) > 0) &&
+			o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
 			rctx, rcancel := context.WithTimeout(context.Background(), o.cfg.RouteTimeout)
 			if err := o.router.RefreshRoutes(rctx); err != nil {
 				o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)
@@ -522,39 +669,48 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 		}
 		return
 	}
-	if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
-		return
-	}
 	if ev.GetAction() == "stop" {
 		// The panel drains an instance before it stops it: a stop of a healthy one came
 		// from outside Berth (docker stop, podman stop), and is left as it is.
-		if i.State == core.InstanceHealthy {
+		if i.State == core.InstanceHealthy && !o.restartInFlight(nodeID, i.ID, ev.GetContainerId()) {
 			o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
+			o.setHealthReason(ctx, o.store.Org(i.OrgID), &i, "Stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.")
 			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
 				"Instance %s was stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.", i.ID))
 		}
 		return
 	}
-	o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
+	o.recordExit(ctx, i, ev)
 	o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+	// A clean exit (code 0), which the engine's on-failure policy never restarts, is started
+	// again after a short wait instead of the engine's grace.
 	if i.State == core.InstanceHealthy {
 		o.pruneStaleRecoveries(ctx, i.ID)
-		o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.recoveryDelay(i.ID))
+		if o.cleanRestart(i, ev.GetAction(), ev.GetExitCode()) {
+			o.scheduleCleanRestart(i, nodeID, ev.GetContainerId())
+		} else {
+			o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.exitRecoveryDelay(i.ID, ev.GetAction(), ev.GetExitCode()))
+		}
 	}
 }
 
-// pruneStaleRecoveries drops armed recoveries of instances that are no longer live, as
-// pruneRecoveries does, reading only those instances instead of every live one.
+// pruneStaleRecoveries drops armed recoveries and exit logs of instances that are no longer
+// live, as pruneRecoveries does, reading only those instances instead of every live one.
 func (o *Orchestrator) pruneStaleRecoveries(ctx context.Context, keep string) {
 	o.recoverMu.Lock()
-	ids := make([]string, 0, len(o.recoveries))
+	seen := make(map[string]bool, len(o.recoveries)+len(o.exitLogs))
 	for id := range o.recoveries {
 		if id != keep {
-			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	for id := range o.exitLogs {
+		if id != keep {
+			seen[id] = true
 		}
 	}
 	o.recoverMu.Unlock()
-	for _, id := range ids {
+	for id := range seen {
 		if _, err := o.store.System().LiveInstance(ctx, id); !errors.Is(err, core.ErrNotFound) {
 			continue
 		}
@@ -565,26 +721,24 @@ func (o *Orchestrator) pruneStaleRecoveries(ctx context.Context, keep string) {
 			}
 			delete(o.recoveries, id)
 		}
+		delete(o.exitLogs, id)
 		o.recoverMu.Unlock()
 	}
 }
 
 // exitMessage words a container event for the timeline. Docker's oom event is the evidence
 // of an out-of-memory kill, against the container's own memory limit (not the node's memory).
-// Exit code 137 alone only says the process got SIGKILL: an OOM kill, a stop timeout or an
-// operator kill all look the same, so it is not reported as out of memory.
-func exitMessage(ev *agentpb.ContainerEvent, res *core.Resources) string {
-	id := ev.GetInstanceId()
-	if ev.GetAction() == "oom" {
-		if res != nil && res.MemoryMB > 0 {
-			return fmt.Sprintf("Instance %s hit its container memory limit (%d MB) and was killed (out of memory).", id, res.MemoryMB)
-		}
-		return fmt.Sprintf("Instance %s hit its container memory limit and was killed (out of memory).", id)
+// Exit code 137 only says the process got SIGKILL: an OOM kill, a stop timeout or an operator
+// kill all look the same. With a memory limit it is reported as "usually out of memory", since
+// gVisor may not raise the oom event; without one it stays a plain SIGKILL. Only an instance
+// that was serving gets that reading: one Berth is draining or starting is killed after its
+// stop grace when it ignores SIGTERM, which is the ordinary end of a version.
+func exitMessage(ev *agentpb.ContainerEvent, res *core.Resources, state core.InstanceState) string {
+	mem := 0
+	if res != nil && (state == core.InstanceHealthy || ev.GetAction() == "oom") {
+		mem = res.MemoryMB
 	}
-	if ev.GetExitCode() == 137 {
-		return fmt.Sprintf("Instance %s exited with code 137 (killed by SIGKILL). Without an out-of-memory event this does not by itself mean it ran out of memory.", id)
-	}
-	return fmt.Sprintf("Instance %s exited with code %d.", id, ev.GetExitCode())
+	return core.InstanceExitMessage(ev.GetInstanceId(), ev.GetAction(), ev.GetExitCode(), mem)
 }
 
 // moveOff queues one redeploy per service with live instances on the node (see failover.go).

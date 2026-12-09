@@ -420,7 +420,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?}]`, one entry per non-deleted environment (see below) |
-| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. Does not deploy. |
+| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, entrypoint, user, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. `entrypoint` is an argv (no shell; at most 64 arguments of 4 KiB, a non-empty program): it replaces the image's entrypoint and `command` becomes its arguments; empty uses the image's. It is passed to the agent as the container's entrypoint, so a node agent that predates it refuses the start ("service config refused"). Predeploy and cron command jobs receive the service's files, entrypoint and user. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available, engines?}], next: ""}` (below); `engines` lists the distinct container engines of the region's nodes (`docker`, `podman`), sorted |
 | GET | `/orgs/{org}/services/{service}/placement?environment=` | viewer: placement plan for the saved `deployment_regions` (below); environment defaults to production |
@@ -431,14 +431,18 @@ environments receive a code during migration; API identifiers remain unchanged.
 
 `instances` counts healthy live-deployment instances eligible for traffic. For services with
 an application port, `runtime_status` is `unhealthy` when none are available, or `degraded`
-when fewer than the configured replicas are available. It is omitted otherwise. `status`
+when fewer than the configured replicas are available. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
 remains the historical latest deployment outcome; it must not be used as current readiness.
 
 **Deleting a service or a project** (ARCHITECTURE §17). In order: the service is marked
 deleting (no deployment is created or started for it any more; a `POST .../deployments` answers
 404), deployments in progress are cancelled (a build is cancelled on its node, a container whose
-start was in flight is removed by instance id), queued ones are cancelled, its volumes (and, for a
-project, its environment networks) are queued for removal on every node that held them, every
+start was in flight is removed by instance id), queued ones are cancelled, its volumes are queued
+for removal on every node of the platform (the agent removes only volumes named for exactly this
+org and service, so a node that holds none finds nothing; this reaches volumes a failed
+deployment created before any instance row recorded a container, and volumes left on a node the
+service moved away from), and a project's environment networks on every node that ran something
+of it; every
 container in every environment is taken out of the routes and stopped, link variables a deleted
 database gave its linked services are removed (`POSTGRES_URL`, `LIBSQL_URL` + `LIBSQL_AUTH_TOKEN`,
 ...; a key another remaining database of the same kind also sets on that service is kept; the
@@ -493,6 +497,13 @@ Service list `environments[]` entries:
 
 Service body rules:
 
+- `user` (optional, default empty = the image's `USER`): the user the container runs as, as
+  `uid[:gid]` or `name[:group]` (a name as the image's `/etc/passwd` and `/etc/group` define it).
+  Letters, digits, `_`, `.`, `-` only; otherwise 422 `user`. It is passed to the engine as a
+  field, never through a shell, and set with `PATCH` like `command`. Compose `user:` fills it.
+  A node agent without `Hello.service_config` refuses the start ("service config refused:
+  upgrade this node agent"), so a service with `user` never silently runs as the image's user.
+  The terminal runs as the container's user.
 - `source`: `{type: git, repo_url, branch?, subdir?, dockerfile_path?}` or
   `{type: image, image, registry_credential_id?}`; fields of the other type are dropped.
   Only owners can attach or change an image pull credential. It must belong to the same org
@@ -504,7 +515,7 @@ Service body rules:
   `stateful`), `health` `{interval_seconds: 2, timeout_seconds: 2, healthy_threshold: 2,
   start_timeout_seconds: 120}` (no `path` = TCP connect; Postgres, MySQL, Redis and MongoDB services use their
   engine's readiness probe instead), `resources` `{cpu_milli: 1000,
-  memory_mb: 512}`, `drain_seconds` 30, `stop_grace_seconds` 10. `canary_percent` (1–99) is
+  memory_mb: 512}`, `drain_seconds` 30, `stop_grace_seconds` 10 (30 when the service has at least one volume and the body sets none, so stateful apps get time to flush on SIGTERM; services created earlier keep their value). `canary_percent` (1–99) is
   required for `canary` and reset to 0 for the other strategies.
 - `kind` (default `http`; migration 0083 made every existing service `http`): the protocol
   the service serves. It is not a Worker (`source.type: worker`, which is always `http`); database
@@ -556,9 +567,11 @@ Service body rules:
   measured load, see "Scaling and autoscaling" below. PATCH replaces it as a whole (a target
   left out is a target removed); `null` turns it off.
 - `extra_ports` (optional, array of up to 4 distinct internal container ports 1–65535, never
-  duplicating `port`): additional internal ports published on the service's backend address and
+  duplicating `port`): additional internal TCP ports published on the service's backend address and
   east-west proxy (for example OTLP `4317`/`4318` imported from Docker Compose `expose:` on
-  self-hosted collector services).
+  self-hosted collector services). TCP only: east-west forwarding has no UDP. A TCP port that is
+  also a direct public port is refused with 422 on PATCH (and `PUT .../public-ports` refuses the
+  reverse), because the container cannot publish one port both ways.
 - `otel` (default `null`): per-service OpenTelemetry settings (`{mode?: "auto"|"on"|"off",
   service_name?, protocol?: "http/protobuf"|"grpc", traces_sampler_ratio? (0–1, default 0.1),
   slow_threshold_ms? (0–60000, default 500), store_normal_ratio? (0–1, default 0.1),
@@ -577,6 +590,26 @@ Service body rules:
   so `interval_seconds` is the slowest start-up probe rate, not a wait per probe. `timeout_seconds`
   bounds one probe, `healthy_threshold` counts passes in a row, `start_timeout_seconds` bounds the
   whole check (ARCHITECTURE §3 step 4).
+- `volumes[].mount_path` must be a clean absolute path (no `..`, no `:`, at most 512 characters)
+  outside the system directories `/proc /sys /dev /etc /run /var/run /boot /bin /sbin /lib /lib64
+  /usr` and anything under them; otherwise 422 `volumes` with `mount_path must be a clean
+  absolute path outside system directories (/proc /sys /dev /etc /run /var/run /boot /bin /sbin
+  /lib /lib64 /usr)`. Compose and template imports apply the same rule per service.
+- `volumes[].from_service` (a service id) makes the entry a mount of the volume `name` of
+  another service of the same project (its owner) at this service's `mount_path`: both mount
+  one volume and run on the owner's node (ARCHITECTURE "Shared volumes"). Checked on create and
+  PATCH against the project's services, the same rules as the compose import, each a 422
+  `volumes` that says what to change: the owner must be a service of this project (an id of
+  another project or organization is "not a service of this project", never found), not being
+  deleted, an image or Git service like the follower (no databases, Workers, static sites or
+  platform services), with an own volume of that `name` that holds no DuckDB database; a
+  service mounts the volumes of one owner only, does not mount its own, and cannot share its
+  own volumes while it mounts another's (no chains); owner and follower run one replica without
+  autoscaling; `size_gb` stays the owner's. A PATCH of an owner that removes or renames a
+  volume a follower mounts, or scales it, is refused naming the follower. Deleting an owner
+  while a service still mounts its volume is 409 (`web shares its volumes with worker; delete
+  them first, or remove the shared volume from them`); deleting a follower removes only its own
+  volumes. In a preview the pair uses the preview's own volume, never production's.
 - A service with `volumes` is always `stateful` (forced `true`, so `recreate` and `replicas` 1;
   a body with `replicas` above 1 gets 422 `replicas`) unless `volume_overlap` is on: two copies
   never share a volume by accident. (Migration 0015 applied this to existing services: those
@@ -871,7 +904,7 @@ its deployment regions and deploy.
 | Method | Path | |
 |---|---|---|
 | GET | `/orgs/{org}/services/{service}/node-migrations?environment=` | admin → `{environment_id, has_volumes, volume_node_id, image_arch, nodes: [{id, name, region, arch, current, eligible, reason}], migrations: [...], retention_hours}`. `environment` defaults to production. `eligible`: an online, in-service, uncordoned worker other than the volume node that can run the service's image. `image_arch` is the architecture of the environment's live image (the one a move starts on the destination; `""` unknown, e.g. a registry image) and `arch` the node's (`""`: an older agent); when both are known and differ the node is not eligible and its `reason` is `arch_mismatch` (`""` otherwise). `migrations` are this environment's, newest first (at most 20) |
-| POST | `/orgs/{org}/services/{service}/node-migrations` | admin: `{node_id, confirm: "exact service name", environment_id?}` → 202 the migration. Wrong name or no node → 422 (`field: confirm` / `node_id`); a service without volumes → 422. 409 with the reason in `message` when it cannot move now: no volumes on any node yet, already on that node, a move already running, the volume node unreachable or being taken offline, the destination not an available worker, without room for every replica of the service, or of another architecture than the service's image, a destination without a region for a service limited to regions, a replicated database, managed object storage, or an image built on the node without a registry. Audited `service.migrate` |
+| POST | `/orgs/{org}/services/{service}/node-migrations` | admin: `{node_id, confirm: "exact service name", environment_id?}` → 202 the migration. Wrong name or no node → 422 (`field: confirm` / `node_id`); a service without volumes → 422. 409 with the reason in `message` when it cannot move now: no volumes on any node yet, already on that node, a move already running, the volume node unreachable or being taken offline, the destination not an available worker, without room for every replica of the service, or of another architecture than the service's image, a destination without a region for a service limited to regions, a replicated database, managed object storage, a service that shares a volume with another service (owner or follower: they stay on one node), or an image built on the node without a registry. Audited `service.migrate` |
 
 A migration: `{id, service_id, environment_id, from_node_id, to_node_id, state, phase, reason,
 volumes, copied_bytes, dormant, created_by, created_at, finished_at, source_cleanup_at,
@@ -899,10 +932,34 @@ while the volume pin is on that node.
 | GET | `/orgs/{org}/environments/{env}/variables` | list of `{id, key, last4, service_id, build_time, updated_at, updated_by}`, never values; `service_id` `""` = all services of the environment |
 | PUT | `/orgs/{org}/environments/{env}/variables` | member: `{items: [{key, value, service_id?, build_time?}]}` upsert 1–500 by (service_id, key); value required. Returns the stored rows as a list (same shape as GET) |
 | DELETE | `/orgs/{org}/variables/{variable}` | member |
+| GET | `/orgs/{org}/environments/{env}/services/{service}/files` | the service's config files in that environment (below): list of `{id, environment_id, service_id, path, mode, uid, gid, size, updated_at, updated_by}`, never the content |
+| PUT | `/orgs/{org}/environments/{env}/services/{service}/files` | member (same write rules as variables): `{path, content, mode?, uid?, gid?}` creates or replaces the file at `path` → 200 the stored row (no content). `mode` defaults to `0444` (an integer, e.g. `416` for `0640`), `uid`/`gid` to 0 |
+| DELETE | `/orgs/{org}/environments/{env}/services/{service}/files/{file}` | member → 204 |
 | POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...], from_service_id?, to_service_id?}` copies selected keys server side in the same project. Supply both service IDs to copy effective source-service values into the target service, including within one environment. Service overrides take precedence over environment-wide values. Hidden platform services are unavailable. Values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
 | POST | `/orgs/{org}/environments/{env}/variables/{variable}/reveal` | member: `{id,value}` for this exact saved variable; session/CSRF, 20 requests/5 min/user, `no-store`, value-free audit. List/write responses still omit values. The UI keeps the value only in local state and hides it after 60 s, on hidden tab, scope change or unmount. |
 
-Keys: `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, not starting with `BERTH_` (any case). Values up to 64 KiB.
+**Config files.** A service can bring up to 16 files (64 KiB each, 256 KiB in total) that the
+panel writes into the container's own filesystem before it starts: for apps that are configured
+by a file (a Prometheus `web.yml`, a Gatus `config.yaml`). `path` is a clean absolute path to a
+file, not under `/proc`, `/sys` or `/dev` and not under one of the service's volume mount paths
+(the volume would hide it); `/etc` and `/usr` are fine, nothing is mounted. Like variables,
+files belong to one (environment, service): a preview environment starts with none, and the
+content is encrypted with the org key, never returned (list and write answer metadata only: no
+digest of the plaintext, because a hash of a small file is an offline guess oracle; compare
+`updated_at` to see a change), never logged, and audited without it (`service_file.set`,
+`service_file.delete`: path and size). A change takes effect at the next deployment.
+422 for a bad path, mode or size, a seventeenth file, a file under another file's path, a path
+under a volume, or a database that starts as cluster members (Postgres, MySQL, Redis, MongoDB,
+a replicated Valkey or D2), which never receives files. A file keeps the `uid`/`gid` it is
+stored with, whatever user the container runs as. Predeploy and cron command jobs get the
+service's files, entrypoint and user. The files travel to the agent in the start command over
+the mTLS stream; a node
+agent that predates them refuses the start with "service config refused: upgrade this node
+agent", so a service is never started without its files (the same refusal applies to a service with a `user` or an `entrypoint`). CLI: `berth service-file list|set|delete`
+(`set` takes `--path`, `--content` or `--content-file`, `--mode` in octal, `--uid`, `--gid`).
+Bearer scopes: `variables:read` / `variables:write`.
+
+Keys: `^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`, not starting with `BERTH_` (any case). Dots and dashes allow names such as OpenSearch's `discovery.type`; they are passed to the container as written, but a dotted name cannot be referenced as `${KEY}` in a compose file, and it is not passed to builds as a build secret or build variable. Values up to 64 KiB.
 `last4` is the last 4 characters of values of 20 characters or more, the last 2 for 12–19, and
 `""` for shorter values, so a hint never gives away a large share of a short secret (the web
 shows `••••` when it is empty). The backup target's `secret_key_last4` follows the same rule.
@@ -945,11 +1002,12 @@ projects:
     services:
       - {name, slug, source: {type: git|image|compose, repo_url, branch, subdir, dockerfile_path, image, compose_file, compose_service},
          kind (http|grpc|background; always exported, absent in older files = http), port, public, replicas, strategy, canary_percent, health, resources: {cpu_milli, cpu_request_milli, memory_mb},
-         drain_seconds, stop_grace_seconds, command, volumes, volume_overlap, duckdb, instance_addressing,
+         drain_seconds, stop_grace_seconds, command, entrypoint, user, volumes, volume_overlap, duckdb, instance_addressing,
          deployment_regions, build, production_deploy}
     environments:
       - name: production
         variables: [{key, service: <service slug, absent = every service>, build_time, value: null, encrypted}]
+        config_files: [{service: <service slug>, path, mode, uid, gid, size}]   # metadata only, never content
         domains: [{hostname, service: <service slug>}]
 secrets: {alg: scrypt+aes-256-gcm, kdf: {name: scrypt, n: 32768, r: 8, p: 1, salt}, nonce, ciphertext}   # only with include_values
 ```
@@ -982,6 +1040,13 @@ off) and an existing one keeps its settings, even with `conflict: overwrite`.
   environments, generated and storage hostnames, GitHub App repository links and registry
   credential IDs (warnings say to reconnect them), cron jobs, config documents, capabilities,
   geo/cache/WAF settings and data.
+- **Config files.** Each service's config files are listed under the environment (`config_files`:
+  service slug, path, mode, uid, gid, size) with a `metadata.warnings` entry per service; the
+  content is never exported, with or without values, like a variable without a value. An import
+  lists every such file as an item of kind `config_file` (`status: create`, `action: skip`,
+  `reason` saying the file has no content and must be added to the service) unless the target
+  service already has a file at that path (`unchanged`). A service that needs its file fails to
+  start until it is added. The run-as `user` is exported and imported with the service.
 - **Matching.** A project is matched by slug in the target org (or `project_id`, loaded through
   the target org: another org's project is 404; the file must hold one project); a service by
   slug in that project; a variable by (service, key) in production; a domain by hostname. An
@@ -993,7 +1058,7 @@ Plan: `{dry_run, conflict, values: none|excluded|encrypted|imported, items: [ite
 {create, update, unchanged, conflict, skipped}, warnings}`. `warnings` are the import's own
 findings (a deployment region no node of this panel has is dropped from the service, with a
 warning); the file's `metadata.warnings` are never echoed. Each item is `{kind: project|
-environment|service|variable|domain, project, environment?, service?, name, status, action,
+environment|service|variable|config_file|domain, project, environment?, service?, name, status, action,
 target?, id?, changes?: [field], details?, reason?}`. `details` shows what a create, rename or
 overwrite writes: for a project `previews` (with `copy_keys`), `protection` and `toolbar`; for a
 service `source` (image, repository), `command`, `build`, `port` and `public`.
@@ -1015,6 +1080,13 @@ they are not validated since they are not applied). `id` is the resource in the 
 empty for creates in a dry run. Services are validated exactly like `POST .../services`
 (`deployment_regions` errors name the region), so the plan's conflicts are the errors the apply
 would hit.
+
+A shared volume (`volumes[].from_service`) names its owner by **slug** in an export (ids belong to one
+panel), also when the owner is not exported. An import writes owners first and resolves the slug to
+the owner's id in the target project (the imported owner, else an existing service with that
+slug), then checks the share like `POST .../services`; a follower whose owner is in neither is a
+`conflict` (`it mounts volume uploads of web, which is neither imported nor a service of the
+target project`).
 
 CLI: `berth export --org ORG [--projects A,B] [--services S] [--format yaml] [--include-values
 --passphrase-file FILE] --output FILE` and `berth import --org ORG --file FILE --dry-run
@@ -1184,7 +1256,9 @@ theirs; running and live deployments always do; panel flags `--deploy-log-keep` 
 `--deploy-log-days`, each at least 1). The deployment itself, and rolling back to it, stay available.
 
 `trigger` is `manual`, `push`, `pr`, `rollback`, `promote`, `webhook`, `config`, `wake`,
-`migrate`, `scale` or `resume`. Release controls add three fields: `awaiting_approval` (bool) and
+`migrate`, `scale`, `resume` or `restart-retry` (the one retry the panel queues for a deployment a
+panel restart interrupted: same artifact, `rollback_of` names the interrupted deployment; see
+ARCHITECTURE "One automatic retry after a panel restart"). Release controls add three fields: `awaiting_approval` (bool) and
 `awaiting_since` (time) are set while a release waits for approval (the status stays `queued`),
 and `override_reason` holds the reason an owner gave to release past a policy. All three are
 omitted when empty.
@@ -1251,7 +1325,7 @@ updated_at}`.
   After either, held releases the policy no longer holds go back to the queue.
 
 **What is a release.** A deployment is a release unless its `trigger` is `config`, `pr`, `wake`,
-`migrate`, `scale` or `resume` (the platform re-running or previewing what is already decided). Policies
+`migrate`, `scale`, `resume` or `restart-retry` (the platform re-running or previewing what is already decided). Policies
 apply to releases to the production environment of application services. Platform services and
 databases are exempt, and so are previews. A trigger the code does not know counts as a release.
 
@@ -1678,7 +1752,7 @@ An interactive shell in a running instance's container (ARCHITECTURE §13).
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, routed?, created_at, member?, role?}`; `routed` (a boolean, present only for instances with a backend address; absent for background services) is `true` when the instance has routing weight and `false` when it is withdrawn from traffic, whatever its `state`: a `healthy` instance whose container exited after a node reboot, or was stopped outside Berth, shows `routed: false` |
+| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, routed?, health_reason?, created_at, member?, role?}`; `routed` (a boolean, present only for instances with a backend address; absent for background services) is `true` when the instance has routing weight and `false` when it is withdrawn from traffic, whatever its `state`: a `healthy` instance whose container exited after a node reboot, or was stopped outside Berth, shows `routed: false`. `health_reason` (a short English text) is present while a `healthy` instance is failing: its runtime probe failed and its traffic was withdrawn (or it is kept only as the last replica), its container is not running, its automatic restarts are spent, or it was stopped outside Berth. Clients show such an instance as unhealthy; the field is cleared when the runtime probe passes again. The same field is on the instances of `GET /deployments/{id}` |
 | GET (WebSocket) | `/orgs/{org}/instances/{instance}/terminal?csrf=&cols=80&rows=24&shell=` | see below |
 
 **Permission.** Owners; members only when the org's `terminal_for_members` is true (default
@@ -1734,6 +1808,14 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 **Audit.** `terminal.open` and `terminal.close` (target `instance:<id>`, meta `instance`,
 `service`, `environment`, `shell`, and on close `duration_seconds`, `exit_code`, `reason`:
 `exit`, `closed`, `revoked` or an error code). Typed input and output are never logged or audited.
+
+### Instance diagnostics
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/instances/{instance}/diagnostics` | what the container engine reports about a running instance, for images without a shell (where the terminal answers `no_shell`) and for any other. Nothing runs in the container. Same roles as the terminal (owners; members while `terminal_for_members`; QA not in production; viewers never) and, for a CLI grant, the `terminal` scope; 403 for database proxy instances. `Cache-Control: no-store`; 20 requests a minute per user (429 `rate_limited`); audited as `instance.diagnostics` (target `instance:<id>`, no meta: never what it showed) |
+
+Answer: `{collected_at, state, started_at?, finished_at?, restart_count, exit_code?, exit_message?, oom_killed, engine_error?, image, image_id?, repo_digests?, entrypoint?, command?, runtime?, mounts: [{target, kind, name?, read_only, size_bytes?}], ports: [{container_port, protocol, host_port?}], memory_usage_bytes?, memory_limit_bytes, cpu_milli?, process_titles?, processes?, notes?}`. `state` is the engine's (`running`, `restarting`, `exited`, ...). `exit_code` and `exit_message` (the wording of the deployment timeline, including "usually out of memory" for 137 under a memory limit) appear once the container has exited at least once; `oom_killed` is the engine's flag, which gVisor does not always set. `entrypoint` and `command` are the argv the container was created with, passed through the redaction of its logs; they are left out (with a note) when the agent cannot load the values to redact. Environment values are never returned. `mounts[].kind` is `volume`, `anonymous_volume`, `tmpfs` or `bind`; there are no host paths, `name` is the volume's name and `size_bytes` its size when the engine has measured it (the engine measures lazily, so the first call may omit it). `memory_limit_bytes` is 0 without a limit; `memory_usage_bytes` excludes reclaimable cache like `docker stats`; `cpu_milli` (1000 per core) is the rate over about one second of the engine's sampling. `processes` are rows of the engine's `top`, redacted, one cell per `process_titles` entry; under gVisor the engine lists the sandbox's processes on the host, which may not include the application's own (a note says so). `notes` says what could not be collected. Errors: 404 an id that is not the org's; 409 the instance is not running or its container is not on the node any more; 503 the node is offline (`node_offline`) or the panel has no agent link; 501 `agent_too_old`: the node's agent predates this command (upgrade it); 502 the agent failed.
 
 ## Nodes (platform; P1, visible to owners of the first org = platform admins)
 
@@ -1819,6 +1901,11 @@ heartbeats advance only `last_seen`. Older rows have an unknown report time unti
 Hello. `/nodes/resources` represents unknown timestamps and unknown CPU/memory as `null`.
 It preserves the last hardware report of offline or ineligible nodes while excluding them
 from available capacity. Removed nodes are absent.
+
+Resource detail also carries `disk_total_mb` and `disk_free_mb` (MiB, the data disk from the
+node's last heartbeat), `null` for an offline node or an agent too old to report them. Disk is not
+part of the CPU and memory budget; placement only avoids a node whose free disk is below the
+threshold (ARCHITECTURE "Node disk protection").
 
 Resource detail contains `id`, `name`, `status`, `worker`, `ingress`, `schedulable`, `reason`,
 `hardware`, `reserved`, `allocatable`, `allocated`, `available`, `last_seen`, and
@@ -2251,8 +2338,9 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
-| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, category?, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session, image?}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|password_symbols\|secret\|uuid\|base64\|bcrypt, from?, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped. `category` is optional, one of `ai, analytics, automation, cms, communication, database, development, files, finance, identity, media, monitoring, productivity, search, security, other` (a built-in template or a custom install with any other value is refused; in the remote catalog an unknown value is dropped with a warning, so a later catalog may add categories). The remote catalog is decoded leniently: a field this panel version does not know is ignored (the built-in catalog and custom installs stay strict), so a catalog may add fields once panels that tolerate them are out. Integrity does not depend on the decoder: the pointer (signed when required) names the catalog's sha256 and size |
+| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, public_ports?, warnings}`. Secrets marked `generate` are created server side (given values win); a generated `password` is 24 alphanumeric characters and always contains an upper-case letter, a lower-case letter and a digit (so an application's password policy accepts it; database passwords follow the same rule); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+| POST | `/orgs/{org}/projects/{project}/custom-template` | platform admin (403 otherwise; bearer scope `platform:admin`): install a template that is not in any catalog. `{template: "<template YAML>", variables?, databases?, registry_credentials?, variable_environment?}` (the last four exactly as above) → 201 / `?dry_run=true` 200 like the catalog install. The document goes through the same strict loader as the built-in catalog (unknown fields, unpinned images, bad `category`, bad `from`, ... are 422 `field: template` with the loader's own message) and the same installer, quota and plan checks. The whole body is limited to 256 KiB (413). The project is looked up in the org first (404). Audited as `service.create` with `custom_template: true` in the metadata, never a value. The CLI is `berth project install-custom-template --template-file FILE [--dry-run true]` |
 
 Template image services automatically select the organization's saved pull credential when
 exactly one matches the resolved image's registry host. No match means anonymous pull;
@@ -2279,6 +2367,18 @@ this setting. Save and deploy the service to activate a change. Session mode sup
 advisory locks and LISTEN/NOTIFY. Its clients are disconnected during a database restart or
 primary switch and must reconnect and reacquire locks. In-flight transactions may be interrupted.
 
+Startup parameters through the pooler (both modes): `options=-c search_path=x` is applied to the
+connection only on PostgreSQL 18 and later, where the server reports `search_path` and the pooler
+can track it (`SET search_path` is tracked there too). On PostgreSQL 15 to 17 a startup
+`search_path` (in `options` or on its own) is **ignored** on every connection (applied, it reached
+only brand-new pooled connections, which was worse than never), so use
+`ALTER ROLE ... SET search_path`, or `SET search_path` in session pool mode (it lasts for the
+client's session). In transaction mode do not rely on `SET` of session settings on 15 to 17: it
+can reach other clients. Other parameters inside `options`, and the startup parameters `statement_timeout`,
+`idle_in_transaction_session_timeout` and `lock_timeout`, are accepted and **ignored** (never
+rejected); set them with `SET` after connecting (session mode keeps them for the connection) or
+with `ALTER ROLE ... SET`. There is no unpooled endpoint for services.
+
 A PostgreSQL template database may specify `pool_mode` with the same two values. New databases
 use that mode. Binding an existing database requires a matching saved setting and verifies all
 serving proxies before creating the isolated role/database. A mismatch is rejected before the
@@ -2295,6 +2395,14 @@ databases of that `kind`; a wrong kind, a service that is not a database, or one
 org/project is 422) or `either` (the caller picks; omitting a choice defaults to `new`). Only
 postgres, redis and libsql support `existing`/`either`; a D2 libSQL database cannot be bound (422). A bound database is never created, deployed or
 deleted by this install; `bound` in the response lists `{env_prefix, service_id}` for each one.
+A `databases` entry may set `image`: the template's database runs that image exactly as an API
+`database_custom_image` (see "Database versions, custom images and volume size"), so the
+template loader requires a valid image reference pinned by digest (`name@sha256:<64 hex>`), not
+under `berth/`, and the install refuses the panel registry's names (422). The image is public
+(a template carries no pull credential). A bound (`existing`) database ignores `image`: it keeps
+the image it already runs. The stock PostgreSQL image has no pgvector, PostGIS or TimescaleDB:
+an app that needs them sets `image: pgvector/pgvector:<tag>@sha256:...` or
+`postgis/postgis:<tag>@sha256:...` (built on the same PostgreSQL major as the default version).
 `databases` in the response lists every database this install created (`new`), alongside the
 legacy singular `database` (its first one, for callers that only know about one). Binding an
 existing postgres database creates a dedicated database/role for this application alone
@@ -2308,7 +2416,30 @@ A compose entry's `duckdb` gives the named compose service a DuckDB database (`d
 Its `r2` names template variables: when the bucket variable is filled the database uses
 `storage: "r2"` and the endpoint, prefix and both credential variables are required (422
 naming the missing one), otherwise `local`. `generate: base64` makes a 32-byte key in
-standard base64.
+standard base64. `generate: password` is 24 letters and digits (at least one of each case and a
+digit); `generate: password_symbols` is 24 characters with an upper-case letter, a lower-case
+letter, a digit and at least one symbol from `-_.~!*+=` (for apps whose password policy demands
+a special character). The symbols are safe in env values, YAML, Compose interpolation and URL
+userinfo, and the first character is always alphanumeric.
+
+A variable with `generate: bcrypt` is derived: `from: OTHER_KEY` names another variable of the
+template that is not derived itself (422 at load otherwise, and `from` is refused on every other
+kind), and the value is the bcrypt hash (cost 10, `$2a$10$...`) of that variable's final value,
+whether it was generated or typed by the caller. A caller-supplied value for the derived
+variable itself wins and is kept as it is. A `from` value longer than 72 bytes is 422 (bcrypt's
+limit). The hash contains `$`; compose interpolation substitutes it exactly once, so `${KEY_HASH}` in the
+compose file reaches the service unchanged. Derived values are secrets like any other (hidden,
+redacted). Other environments of a Git template get their own password and the matching hash.
+
+A compose catalog entry's `rollouts` maps a compose service name to its deploy settings:
+`strategy` (`bluegreen`, `rolling` or `recreate`) is optional, and when omitted the service
+keeps the default rule (recreate for a service with volumes and no `volume_overlap`, otherwise
+`bluegreen`); `volume_overlap`; `health_path`; and `start_timeout_seconds`, an integer from 120
+to 3600 that sets the service's start timeout (omitted: the default). A catalog service may have
+no port (a worker or background process). Template volumes follow the mount path rule too: a
+compose with a volume under a system directory fails to load. Remote catalogs must not use
+`start_timeout_seconds` until panels that know it are deployed: an older panel's strict
+loader rejects the unknown field, so it cannot load that template.
 
 Git catalog entries add `kind: "git"`, `repo`, `branch`, `subdir` and `worker_database` (`none` or `libsql`);
 legacy entries use `kind: "compose"`. Git installation fetches the template repository once
@@ -2364,7 +2495,7 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/backups` | `owner`/`admin`/`eng`, database or volume-backed services: `{environment_id?}` (default production; body optional) → 201 `{id, service_id, environment_id, backup_type, status: running, trigger, object_key, encrypted?, key_version?, at}`; runs in the background. 422 without a target or a running instance, 409 while one runs |
 | GET | `/orgs/{org}/services/{service}/backups?limit=` | newest first: `{items: [{id, at, finished_at, backup_type, status: running\|succeeded\|failed\|expired, trigger: manual\|scheduled, object_key, size_bytes, encrypted, key_version?, error}]}` |
-| GET / PUT | `/orgs/{org}/services/{service}/backup-settings` | Volume backup settings (`consistency_mode: "online"\|"quiesce"`, `exclude_globs: [...]`) for ordinary services with named volumes; PUT requires `owner`/`admin`/`eng` |
+| GET / PUT | `/orgs/{org}/services/{service}/backup-settings` | Volume backup settings (`consistency_mode: "online"\|"quiesce"`, `exclude_globs: [...]`) for ordinary services with named volumes; PUT requires `owner`/`admin`/`eng`. A volume backup covers the service's own volumes (`volumes` lists them): a volume it mounts from another service (`from_service`) is backed up with that owner, and a service whose volumes are all shared has no volume backups (422). `quiesce` on an owner also stops the services that mount its volumes, and a restore of its volumes stops them and starts them again on the restored generation |
 | POST | `/orgs/{org}/services/{service}/backups/{backup}/restore` | owner: one-click restore of a succeeded database backup (into a new database `{name?, version?}`) or volume backup (`{mode: "in_place"\|"clone", confirm?, new_service_name?, target_node_id?}`) → 202 restore record (`rst_*`) |
 | GET | `/orgs/{org}/services/{service}/backups/{backup}/restores` | viewer: list restore history for a backup (`limit` 1–200, default 50); `GET .../restores/{restore}` shows one restore status |
 | POST / GET | `/orgs/{org}/services/{service}/backups/{backup}/download` | owner (scope `secrets:reveal`, `no-store`): `POST` `{format: "raw"\|"decrypted", volume?}` issues a single-use short-lived download token; `GET .../download/{token}` streams the raw or decrypted archive (audited without secrets) |
@@ -2466,6 +2597,17 @@ Redis RDB/AOF, `mongodump --gzip` archives.
   mount. Berth does not read the custom
   image's PG_MAJOR: an image of another major than `database_version` fails at start on an
   existing data directory ("incompatible database files") rather than losing writes.
+- **Extensions of the stock PostgreSQL image.** Without a custom image a managed PostgreSQL is
+  the official `postgres:<major>-alpine` image: contrib extensions only (59 on 17), notably
+  `pg_trgm`, `pgcrypto`, `uuid-ossp`, `hstore`, `citext`, `ltree`, `btree_gin`, `btree_gist`,
+  `unaccent`, `fuzzystrmatch`, `intarray`, `cube`, `earthdistance`, `tablefunc`, `postgres_fdw`,
+  `dblink`, `pg_stat_statements` (listed, but `shared_preload_libraries` is empty so it is
+  unusable), `plperl`, `plpython3u`, `pltcl`. The app role is a superuser of its own database,
+  so `CREATE EXTENSION` works for every extension the image ships. There is no `vector`
+  (pgvector), `postgis` or `timescaledb`: `CREATE EXTENSION` fails with "Could not open
+  extension control file". An app that needs them uses a custom image built on the same major,
+  for example `pgvector/pgvector:<version>` or `postgis/postgis:<version>`, pinned by digest
+  (`database_custom_image` through the API, or `image:` on a template's `databases` entry).
 - **Volume size.** Every database keeps its data in named Docker volumes on its node, one per
   member. Docker local volumes cannot enforce a size, so `volume_size_gb` (on create, on PATCH
   through `volumes[].size_gb`, or PUT `.../storage`) is a threshold: the storage view compares
@@ -2531,7 +2673,10 @@ Service overview and project/service cards expose visit links only for a live de
 
 - No value is decrypted here (rule 3; values come only from `.../reveal`): `user` and
   `database` are the generated defaults (`app`/`app` for Postgres and MySQL, `default`/`0` for
-  Redis, `root`/`admin` for MongoDB, empty for libSQL), `password_variable` names the database
+  Redis, `root`/empty for MongoDB — its application database is stored in the encrypted
+  `MONGO_INITDB_DATABASE` variable, so `internal.database` is empty and `url_template` carries
+  `<MONGO_INITDB_DATABASE>` when present; `.../reveal` returns the real name — and empty for
+  libSQL), `password_variable` names the database
   service's variable that holds the password (`POSTGRES_PASSWORD`, `MYSQL_PASSWORD`,
   `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_PASSWORD`; for libSQL the auth token,
   `LIBSQL_AUTH_TOKEN`), and `url_template` is the connection URL with the literal placeholder
@@ -2676,28 +2821,78 @@ Service overview and project/service cards expose visit links only for a live de
   never edits one.
 
 **Compose mapping.** Parsed with compose-go; no file is ever read (`env_file`, `include`,
-`extends.file`, `secrets`, `configs` are reported, not followed) and `${VAR}` interpolation sees no
+`extends.file` and `secrets` are reported, not followed; `configs` take only inline `content:`) and `${VAR}` interpolation sees no
 process environment (unset variables become empty and are reported).
 
 - `image`, or `build` when `repo_url` is given (git service; `build.context` → `subdir`,
   `build.dockerfile` → `dockerfile_path`). Build-only services without `repo_url` are rejected.
   Image wins when both are set.
-- `ports`: the first container port becomes the service port and makes it public; host ports are
-  never published and are reported. `expose` alone gives an internal port.
+- `ports`: the first TCP container port becomes the service port and makes it public; host ports
+  are never published and are reported. Every further distinct TCP container port, and every
+  `expose` entry, becomes an `extra_ports` entry: an internal port reachable by the other
+  services of the environment through the service name (forwarded across nodes), at most 4. `expose`
+  alone gives an internal service port. UDP and SCTP entries (`53/udp`) in `ports` or `expose`
+  are reported and dropped: between services only TCP is forwarded. A port that is a direct public
+  port as well cannot also be an extra port (see "Public TCP/UDP port exposure").
+- `x-berth-public-ports: ["2222/tcp", "53/udp"]` on a service names container ports (`tcp` is the
+  default protocol, at most 8) to publish on the node as public TCP/UDP ports, in direct mode: the
+  same rows `PUT .../public-ports` creates, with host ports allocated like that API allocates them
+  (auto range, quota `max_public_ports` checked, 422 otherwise). The service needs one replica and
+  must not be `x-berth-kind: grpc`; a TCP port listed here cannot also be in `expose` or a second
+  `ports` entry (422), a UDP port may. The import and template install results carry
+  `public_ports: [{service, container_port, protocol, host_port, mode}]` (a dry run lists the
+  requested `container_port`/`protocol` under `planned[].public_ports`). The host port is kept at the
+  first deploy unless another service holds it on the node chosen then; read the public-ports API for
+  the live value. The node's cloud firewall must still allow it. Edit rules, allowlists or switch to
+  forwarded mode afterwards with `PUT .../public-ports`.
+- Any other `x-berth-*` key on a service is reported (naming it and the known ones: `x-berth-kind`,
+  `x-berth-otel`, `x-berth-public-ports`) and ignored.
 - `environment`: every value becomes an encrypted variable of that service in production.
   Lowercase keys are accepted (some images need them, e.g. Ghost's `database__client`).
-- `command` is kept; `entrypoint` is reported (the image entrypoint runs).
+- `command` and `entrypoint` are kept as argv lists (a string `entrypoint` is split by
+  compose-go; there is no shell). `entrypoint` replaces the image's entrypoint and `command` is
+  its arguments; the image's default command is not used then, as in Compose. An empty
+  `entrypoint: []` (clearing the image's) is not supported and is reported.
+- `x-berth-kind: grpc` on a service sets its `kind` to `grpc` (native gRPC through the ingress:
+  HTTP/2 with TLS at the ingress, h2c to the container, `grpc.health.v1` checks); `http` is the
+  default. Any other value is a 422. A compose `healthcheck` URL path is dropped for a grpc service
+  (reported), since grpc services are not checked with a path. The service needs a port
+  (`ports` or `expose`). Templates declare it in their `compose` document the same way.
+- `configs` with inline `content:` become the service's config files (see "Config files"
+  under Variables): the short form puts the file at `/<name>` and the long form takes `target`,
+  `mode` (default `0444`), `uid` and `gid`. `${VAR}` in `content` is interpolated like the rest
+  of the file; write a literal `$` as `$$`. `file:`, `external:` and `environment:` sources are
+  refused (Berth reads no host files and no import-time environment): paste the content inline.
+- `user` (`uid[:gid]` or `name[:group]`) becomes the service's `user`: the container runs as it
+  instead of the image's `USER`. Any other form is rejected. Use it for an image that runs as
+  root by default but whose data directory needs another owner, or `user: "0"` to run an image
+  whose `USER` cannot write a new volume as root (root in the container holds no host
+  privilege). A **new, empty** named volume whose root is owned by root is handed to the
+  container's user (the image's `USER` or this one) before the first start; a volume that
+  already existed, has content, or is owned by anyone else is never touched (ARCHITECTURE §17).
 - `healthcheck`: a `curl`/`wget` of `http://localhost:<service port>/path` becomes the HTTP
   health path; anything else becomes the TCP check. `interval`, `timeout`, `start_period` map.
 - `depends_on` only orders creation; Berth deploys services independently.
-- Named volumes only; bind mounts and host paths reject the service. Services with volumes are
-  stateful (recreate strategy, one replica); turn on `volume_overlap` afterwards for
-  zero-downtime deploys when the app tolerates two copies on the same volumes.
+- Named volumes only; bind mounts and host paths reject the service, and so does a volume mounted
+  at or under a system directory (same rule as `mount_path` under Services: the message names
+  the directories). A named volume several services mount is **shared** (`volumes[].from_service`
+  under Services): services linked by shared volumes form a group, and its owner is the first
+  of them in creation order (a service another one `depends_on` comes first, then by name) that
+  mounts every volume the group shares; the others mount the owner's volumes and get the
+  `from_service` entries once the owner has an id. A `volumes` warning on the owner says so
+  (`volume uploads is shared: web owns it and worker mounts it; they run on web's node, one
+  replica each`). A group in which no service mounts all of its shared volumes is a 422.
+  Anonymous volumes stay per service. Templates get the same through their compose document.
+  Services with volumes are stateful (recreate strategy, one replica); turn on `volume_overlap`
+  afterwards for zero-downtime deploys when the app tolerates two copies on the same volumes.
 - `deploy.replicas` / `scale`, `deploy.resources.limits` (`cpus`, `memory`), `cpus`,
-  `mem_limit`, `stop_grace_period`.
+  `mem_limit`, `stop_grace_period` (without it, 30 s for a service with a volume, else 10 s).
+- `environment` names may contain dots and dashes (`discovery.type`); a dotted name cannot be
+  referenced as `${KEY}` in compose interpolation. Other names that do not match
+  `^[A-Za-z_][A-Za-z0-9_.-]*$` are dropped with a warning.
 - Every other key is a warning naming the key and why: `privileged`, `cap_add`, `devices`,
-  `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `configs`, `restart`,
-  `user`, `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
+  `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `restart`,
+  `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
   compose are a 422.
 - Services retain compatibility aliases by service slug: a compose name that is not a valid slug
   (`my_db`) is renamed (`my-db`) with a warning.
@@ -2710,9 +2905,18 @@ Always stateful, one replica, recreate, one named volume `data`, TCP health chec
 (create/patch force it, `POST .../domains` is 422). Credentials are random
 per environment (previews get their own the first time they deploy the database) and stored as
 variables of the database service (`POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD`,
-`MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`).
+`MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`, plus `MONGO_INITDB_DATABASE` on a MongoDB created
+with an application database).
 Linked services get `POSTGRES_URL` / `MYSQL_URL` / `REDIS_URL` / `MONGODB_URL` with the database's
-stable service/environment hostname as host (e.g. `postgres://app:…@svc-<id>.env-<id>.berth.internal:5432/app?sslmode=disable`). Changing a password
+stable service/environment hostname as host (e.g. `postgres://app:…@svc-<id>.env-<id>.berth.internal:5432/app?sslmode=disable`).
+A MongoDB created with an application database has `MONGODB_URL`
+`mongodb://root:…@host:27017/app?authSource=admin&replicaSet=rs0`, and a template's
+`${PREFIX_NAME}` is `app`. One created before that has no `MONGO_INITDB_DATABASE` variable and
+keeps its URL exactly (`…:27017/?authSource=admin&replicaSet=rs0`, so a client without a
+database name uses MongoDB's `test`); to give it a name, set `MONGO_INITDB_DATABASE` on the
+database service yourself (only that service's own variable counts, never an environment-wide one of the same name; it changes the URL the next deployment hands out, so only do that
+when the applications can use the new database; existing data stays in the database it was
+written to). `GET .../connection` does not print the application database (the name is the encrypted variable): its `internal.database` is empty and `url_template` carries `<MONGO_INITDB_DATABASE>`; the reveal endpoint returns the real name. A restored MongoDB keeps the source's naming (a source without the variable restores without it). The user stays `root` (a restricted per-application user is not created). Changing a password
 variable later does not change the password inside an initialised database.
 
 **libSQL.** sqld authenticates clients with JWTs (EdDSA). Per environment Berth generates an
@@ -4202,13 +4406,13 @@ authentication/CSRF checks for writes. Maintenance never automatically deletes v
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/platform/node-cleanup` | Settings, timezone, running flag, and latest per-node results |
+| GET | `/platform/node-cleanup` | Settings, timezone, running flag, latest per-node results, and the last early image cleanup per node |
 | PUT | `/platform/node-cleanup` | Replace and validate cleanup settings |
 | POST | `/platform/node-cleanup/run` | Start a background run; 202 accepted, 409 if already running |
 | DELETE | `/platform/node-cleanup/nodes/{node}/volumes/{name}` | Delete one last-reported orphan; body `{"confirm":"<exact volume name>"}` |
 
 The GET response (also returned after saving settings) has `settings`, `running`, `timezone`,
-and `results`. Settings are:
+`results` and `early_cleanups`. Settings are:
 
 ```json
 {
@@ -4233,14 +4437,27 @@ their defaults. Invalid settings return 422. The log limits apply per container:
 trims older and larger container logs, and new deployments get `log_mb` as their Docker log cap. Cache capacity applies
 per organization BuildKit daemon; zero removes all unused cache. Image pruning and orphan
 volume reporting are always part of a run. The settings enable switch controls the scheduler;
-an administrator can still run cleanup manually while scheduling is disabled.
+an administrator can still run cleanup manually while scheduling is disabled. The same switch
+governs the panel's early image cleanup of a node whose disk is nearly full: with it off, that
+cleanup deletes nothing and only logs that cleanup is disabled.
 
 Each result includes `node_id`, `status` (`ok`, `failed`, `agent_too_old`, or `offline`),
 `started_at`, `finished_at`, `containers_removed`, `images_removed`, `image_bytes`,
 `build_cache_bytes`, `temp_dirs_removed`, `temp_bytes`, `log_files_removed`, `log_bytes`,
 `warnings`, and `orphan_volumes`.
+
+`early_cleanups` lists, for each node the disk guard has tried to clean, the last early image
+cleanup (the one started ahead of the schedule when a node's disk is nearly full; it never replaces
+the node's entry in `results`): `node_id`, `started_at`, `finished_at`, `images_removed`,
+`image_bytes`, and `error` when it failed, was refused by the node, or was skipped (node offline, or
+node cleanup disabled, in which case nothing was deleted). The record is kept in the panel's system
+settings, so it survives a restart; a node never attempted has no entry. Each new attempt replaces
+the previous one for that node.
 Failures may include `error`. Warnings describe partial failures even when the command completed.
-An orphan entry includes `name`, `size_bytes` (-1 if unknown), and `created_at`.
+An orphan entry includes `name`, `size_bytes` (-1 if unknown), and `created_at`. Besides
+`berth-<org>-<service>-<environment>-<name>` volumes of services the panel no longer knows, an
+**anonymous volume** (a 64-hex name, created by an image's own `VOLUME` declaration) that no
+container mounts and that is over an hour old is reported and can be deleted the same way.
 
 The image keep policy retains container-referenced and platform images, live and in-progress
 deployments, serving instances, and the last configured number of successful superseded
@@ -4739,6 +4956,21 @@ Exposes non-HTTP TCP/UDP ports on ordinary services via Phase 1 Direct (host por
 service's worker node) or Phase 2 Forwarded (L4 TCP forwarder on a chosen ingress/listener node
 forwarding over the node mesh to the worker). Default allocatable range is `20000–29999` plus
 optional platform-allowlisted custom ports.
+
+`host_port` (optional, 0 = auto) must be in the auto range `20000–29999`, or in the platform
+allowlist (`allowed_custom_public_ports`, a platform admin sets it; empty by default). Ports below
+1024 (so 22, 25, 53, 80, 443), the platform's reserved ports and the ephemeral range
+`32768–60999` are never allowed. Anything else is a 422 naming this rule. A direct TCP public port
+on a container port that is also one of the service's `extra_ports` is a 422 too: remove it from
+`extra_ports`, or use `mode: "forwarded"`.
+
+Changing the set of direct ports (adding, removing or moving a host port) redeploys a running service: the container itself must publish the new host port, so the response carries `redeploy_queued` and a recreate service is unavailable for the length of that deployment. Changing only `allow_cidrs` or the rate limit of ports a running instance already holds is pushed live without a redeploy.
+
+`state` of a port: `active` (direct) and `serving` (forwarded) mean the node listens and forwards
+the port. They do not mean it is reachable from the internet: Berth cannot see the cloud provider's
+firewall or security group, which must allow the host port (the `cloud_firewall` warning is always
+returned with the ports). A cloud firewall that drops everything but 22, 80 and 443 makes an `active`
+port time out. Templates declare public ports with `x-berth-public-ports` (see "Compose mapping").
 
 | Method | Path | Role / Scope | Body / notes |
 |---|---|---|---|

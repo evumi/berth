@@ -47,7 +47,7 @@ func checkPGDATAVariable(ctx context.Context, os store.OrgStore, projectID, serv
 // member or proxy startup config files.
 func checkDatabaseCredentialVariable(ctx context.Context, os store.OrgStore, projectID, serviceID, key, value, field string) error {
 	switch key {
-	case "POSTGRES_USER", "POSTGRES_PASSWORD", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_REPLICA_KEY":
+	case "POSTGRES_USER", "POSTGRES_PASSWORD", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_REPLICA_KEY", "MONGO_INITDB_DATABASE":
 	default:
 		return nil
 	}

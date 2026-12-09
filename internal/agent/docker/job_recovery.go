@@ -11,7 +11,6 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
-	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -45,11 +44,13 @@ func (r *Runtime) runRecoverableJob(ctx context.Context, req *agentpb.RunJob, ca
 	lctx, logCancel := context.WithCancel(ctx)
 	defer logCancel()
 	c := req.GetContainer()
-	vals := append([]string(nil), c.GetRedact()...)
-	vals = append(vals, envSecrets(envList(c.GetEnv()), strings.Join(redactEnvKeys(c.GetEnv()), ","))...)
+	strict := append(append([]string(nil), c.GetRedact()...), fileSecrets(c.GetFiles())...)
+	env := envList(c.GetEnv())
+	envVals := envSecrets(env, strings.Join(redactEnvKeys(c.GetEnv()), ","))
+	red := containerRedactor(strict, envVals, env)
 	logsDone := make(chan struct{})
 	if started {
-		go func() { defer close(logsDone); r.followJobLogs(lctx, id, redact.New(vals), emit) }()
+		go func() { defer close(logsDone); r.followJobLogs(lctx, id, red, emit) }()
 	} else {
 		close(logsDone)
 	}
@@ -149,7 +150,7 @@ func (r *Runtime) startRecoverableJob(ctx context.Context, req *agentpb.RunJob, 
 		return "", false, errors.New("job deadline elapsed before its container could start")
 	}
 	if err := r.startContainer(ctx, id); err != nil {
-		return "", false, fmt.Errorf("start job container: %w", err)
+		return "", false, fmt.Errorf("start job container: %w", withRunscStartHint(err))
 	}
 	return id, true, nil
 }

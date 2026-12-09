@@ -974,6 +974,20 @@ Follow [UNINSTALL](UNINSTALL.md): remove each node from the panel first (drain, 
 | City headers (`X-Berth-Client-City`) are absent | Platform geo setting `city`, the node's geo status (`city`, `city_database`), the node's log for `GeoIP city database download failed` | The City Lite download (about 130 MB) is a second download that retries with backoff; the country header does not depend on it. See [GEO-ROUTING](GEO-ROUTING.md) |
 | A WAF node reports `rules_only` | The platform WAF page's node state and reason | No plugin could be staged: use a release that bundles `berth-waf` or a signed release for the panel's version; custom rules and rate limits still work meanwhile |
 | A user is locked out by two-factor sign-in | Their recovery codes; the audit log | They sign in with a recovery code (each works once). A platform admin can turn it off for them (`DELETE /platform/accounts/users/{user}/two-factor`, step-up) |
+| A container is killed (`container.oom`) soon after start with a volume and a memory limit near 1 GiB, and `free` inside shows more memory used than the limit | The service's memory limit; whether the app maps large files (LMDB: Meilisearch and apps that bundle it) | Raise the memory limit (3 GiB for Meilisearch); see "Known gVisor behaviours" below |
+| A .NET app fails at start with `NetworkInformationException (95)` / `NetworkChange.CreateSocket` on a Docker node | The node's engine (Docker, not Podman) | Turn off the app's network-change detection (Jellyfin: `JELLYFIN_DetectNetworkChange=false`); see "Known gVisor behaviours" below |
+| OpenSearch logs `FSService IoStats Or DeviceStats are Missing` every few seconds | The node runs gVisor (no `/proc/diskstats`) | Harmless; it cannot be hidden. See "Known gVisor behaviours" below |
+| OpenSearch or Elasticsearch on a volume is killed (`container.oom`) or shows inflated memory | Whether `node.store.allow_mmap=false` is set | Add the variable `node.store.allow_mmap=false`; see "Known gVisor behaviours" below |
+
+### Known gVisor behaviours
+
+Services run under gVisor (`runsc`) when the node has it. Five behaviours differ from a plain Docker host:
+
+- **Memory-mapped files on a volume count against the memory limit in full.** The first access to a mapped file on a volume is charged for the whole mapping, not the touched pages, so databases that map large files (LMDB: Meilisearch and apps that bundle it; to a lesser degree Qdrant in on-disk mode and ClickHouse) need a larger memory limit than on plain Docker, and `free` inside the container shows inflated numbers. Meilisearch on a volume is killed at 1 GiB when idle and at 2 GiB while indexing, and runs at 3 GiB; give it 3 GiB. Why the host charges that much memory is not fully understood; the node's memory is the budget, so place one such service per small node.
+- **Docker nodes cannot deliver network-change notifications.** A netlink route socket cannot subscribe on Docker nodes (Podman nodes can), which breaks .NET `NetworkChange`. Jellyfin: set `JELLYFIN_DetectNetworkChange=false`.
+- **ClickHouse 26.3** needs the setting `skip_binary_checksum_checks`.
+- **OpenSearch logs `FSService IoStats Or DeviceStats are Missing`** (a WARN with a `ValidationException` stack trace) every few seconds, because the sandbox has no `/proc/diskstats`. It is harmless and cannot be hidden.
+- **OpenSearch and Elasticsearch on a volume** should set `node.store.allow_mmap=false`, because they map index files and gVisor charges those in full (first item). The name contains dots; variables accept dots and dashes.
 
 ### Deployment still uses HAProxy after an upgrade
 

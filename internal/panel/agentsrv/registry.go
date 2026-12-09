@@ -46,6 +46,10 @@ var ErrHealthcheckUnsupported = errors.New("health command refused: the agent on
 // ErrWriterCheckUnsupported: the node's agent predates RunContainer.required_writer.
 var ErrWriterCheckUnsupported = errors.New("DuckDB writer refused: upgrade this node agent to verify the image's writer label")
 
+// ErrSharedVolumesUnsupported: the node's agent predates VolumeMount.from_service. It would mount
+// the shared volume without checking that the panel shared it with this service.
+var ErrSharedVolumesUnsupported = errors.New("shared volume refused: upgrade this node agent to mount a volume another service shares")
+
 // ErrStaticEdgeUnsupported: the node's agent predates zero-container static site serving.
 var ErrStaticEdgeUnsupported = errors.New("static site staging refused: upgrade this ingress node agent to support static sites")
 
@@ -327,6 +331,19 @@ func (r *Registry) MemoryUsedMB(nodeID string) (int, bool) {
 	return int(hb.GetMemoryUsedMb()), true
 }
 
+// DiskMB returns the node's data disk size and free space from its last known heartbeat (also
+// one from before a reconnect, like MemoryUsedMB). ok is false without a heartbeat or when the
+// agent is too old to report its disk size.
+func (r *Registry) DiskMB(nodeID string) (total, free int, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hb, has := r.heartbeat[nodeID]
+	if !has || hb.GetDiskTotalMb() <= 0 {
+		return 0, 0, false
+	}
+	return int(hb.GetDiskTotalMb()), int(hb.GetDiskFreeMb()), true
+}
+
 // EdgeCacheStatus is a node's edge response cache as of its last heartbeat
 // (docs/EDGE-CACHE.md); false when the node reported none (older agent, not connected).
 type EdgeCacheStatus struct {
@@ -470,6 +487,15 @@ type Capabilities struct {
 	ListenerHandover bool
 	VolumeTransfer   bool
 	ContainerFiles   bool
+	// ServiceConfig: understands RunContainer.config_files and RunContainer.entrypoint.
+	ServiceConfig bool
+	// JobServiceConfig: applies user, entrypoint and config_files to RunJob containers.
+	JobServiceConfig bool
+	// SharedVolumes: understands VolumeMount.from_service and checks a container's volumes
+	// against its service (Hello.shared_volumes).
+	SharedVolumes bool
+	// InstanceDiagnostics: understands DiagnoseInstance (Hello.instance_diagnostics).
+	InstanceDiagnostics bool
 	// ContainerHealthcheck: understands RunContainer.healthcheck_command (probe "container").
 	ContainerHealthcheck bool
 	// ExtraPorts: understands RunContainer.extra_ports.
@@ -753,6 +779,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		if err != nil {
 			return nil, err
 		}
+		if job := cmd.GetRunJob().GetContainer(); (len(job.GetConfigFiles()) > 0 || len(job.GetEntrypoint()) > 0 || job.GetUser() != "") && !c.caps.JobServiceConfig {
+			return nil, errors.New("service config refused: upgrade this node agent to run jobs with the service's config files, entrypoint and user")
+		}
 		if cmd.GetRunJob() != nil {
 			n, err := r.st.System().Node(ctx, nodeID)
 			if err != nil {
@@ -768,6 +797,11 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		// Recheck every retry: a reconnect may replace a capable agent with an older binary.
 		if cmd.GetBuild().GetPreview() && !c.previewBuildIsolation {
 			return nil, errors.New("preview build refused: upgrade this node agent to support preview build cache isolation")
+		}
+		// An older agent drops these fields and would run the service as the image's user (often
+		// root), without its files or with the image's entrypoint.
+		if run := cmd.GetRun(); (len(run.GetConfigFiles()) > 0 || len(run.GetEntrypoint()) > 0 || run.GetUser() != "") && !c.caps.ServiceConfig {
+			return nil, errors.New("service config refused: upgrade this node agent to support config files, entrypoint and user overrides")
 		}
 		if len(cmd.GetRun().GetFiles()) > 0 && !c.caps.ContainerFiles {
 			return nil, errors.New("container files refused: upgrade this node agent to support container file installation")
@@ -787,6 +821,10 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		// An older agent ignores required_writer and would start an unverified writer.
 		if cmd.GetRun().GetRequiredWriter() != "" && !c.caps.DuckDBWriterCheck {
 			return nil, ErrWriterCheckUnsupported
+		}
+		// An older agent would mount another service's volume without the owner check.
+		if !c.caps.SharedVolumes && slices.ContainsFunc(cmd.GetRun().GetVolumes(), func(v *agentpb.VolumeMount) bool { return v.GetFromService() != "" }) {
+			return nil, ErrSharedVolumesUnsupported
 		}
 		if cmd.GetEdgeLogs() != nil && (!c.caps.EdgeLogs || !c.caps.EdgeLogHistory) {
 			return nil, ErrEdgeLogsUnsupported

@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+// HealthUserAgent is the User-Agent of every health probe Berth controls: the agent's start-up
+// and runtime checks, the edge proxy's active checks and Traefik's (through its headers
+// option). An app can leave requests with it out of its access log.
+const HealthUserAgent = "berth-health/1"
+
 // TraefikImage is shared by the installer and in-place node promotion.
 const TraefikImage = "traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad17675776dc8d37359deae3291895bdaa008c1b9972"
 

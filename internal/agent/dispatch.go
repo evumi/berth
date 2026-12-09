@@ -306,7 +306,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil || msg.GetSandboxFileOp() != nil || msg.GetSandboxUsage() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil || msg.GetDiagnoseInstance() != nil || msg.GetSandboxFileOp() != nil || msg.GetSandboxUsage() != nil {
 			keep = false
 		} // database rows, live sandbox stats, and sandbox file contents must not remain in the result cache; reports have their own
 		if isLogs {
@@ -436,6 +436,31 @@ func authSecrets(a *agentpb.RegistryAuth) []string {
 	return []string{a.GetPassword()}
 }
 
+// runContainerRedactor builds a split redactor for a RunContainer request: non-env secrets
+// (redact list, registry auth password, container file contents) stay strict substring patterns
+// and are never downgraded by core.SplitLogValues even if a short non-secret env var shares the
+// same value.
+func runContainerRedactor(req *agentpb.RunContainer) *redact.Redactor {
+	if req == nil {
+		return nil
+	}
+	strict := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
+	for _, f := range req.GetFiles() {
+		if len(f.GetContent()) > 0 {
+			strict = append(strict, string(f.GetContent()))
+		}
+	}
+	var envVals []string
+	for k, v := range req.GetEnv() {
+		if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
+			envVals = append(envVals, v)
+		}
+	}
+	envStrict, tokenOnly := core.SplitLogValues(envVals, req.GetEnv())
+	strict = append(strict, envStrict...)
+	return redact.NewSplit(strict, tokenOnly)
+}
+
 func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelMessage) (res *agentpb.CommandResult) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -461,18 +486,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 				d.otel.UnregisterInstance(req.GetInstanceId())
 			}
 		}()
-		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
-		for k, v := range req.GetEnv() {
-			if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
-				vals = append(vals, v)
-			}
-		}
-		for _, f := range req.GetFiles() {
-			if len(f.GetContent()) > 0 {
-				vals = append(vals, string(f.GetContent()))
-			}
-		}
-		red := redact.New(vals)
+		red := runContainerRedactor(req)
 		if err := d.trustRegistry(req.GetRegistryAuth()); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}
@@ -569,6 +583,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_VolumeUsage:
 		return d.volumeUsage(ctx, c.VolumeUsage)
+
+	case *agentpb.PanelMessage_DiagnoseInstance:
+		return d.diagnoseInstance(ctx, c.DiagnoseInstance)
 
 	case *agentpb.PanelMessage_ExportVolume:
 		if d.volumes == nil {

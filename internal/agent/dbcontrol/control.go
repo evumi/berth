@@ -771,6 +771,8 @@ func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error
 		return &op{steps: []step{set, used}, poll: func(out []byte) bool { return strings.TrimSpace(string(out)) == "0" }, pollFor: 30 * time.Second}, nil
 	case "proxy_resume":
 		return &op{steps: []step{proxysqlAdmin(env, "UPDATE mysql_servers SET status='ONLINE' WHERE hostname="+host+";\nLOAD MYSQL SERVERS TO RUNTIME;\n")}}, nil
+	case "proxy_offline":
+		return &op{steps: []step{proxysqlAdmin(env, "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname="+host+" AND hostgroup_id=20;\nLOAD MYSQL SERVERS TO RUNTIME;\n")}}, nil
 	}
 	return nil, unsupported(q)
 }

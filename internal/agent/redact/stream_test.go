@@ -115,13 +115,13 @@ func randomish(n int) string {
 // However the output is chunked, Stream emits what Redact makes of the whole, so ordinary text
 // is unchanged and a value in it is masked once.
 func TestStreamMatchesRedact(t *testing.T) {
-	secrets := []string{randomish(32), "hunter2-supersecret", "abcd"}
+	secrets := []string{randomish(32), "hunter2-supersecret", "abcd-efgh"}
 	r := New(secrets)
 	var pieces []string
 	for _, v := range secrets {
 		pieces = append(pieces, variants(v)...)
 	}
-	pieces = append(pieces, "a", "ab", "abc", "hunter", " ", "\r\n", "/app # ", "plain text ")
+	pieces = append(pieces, "a", "ab", "abc", "abcd-", "hunter", " ", "\r\n", "/app # ", "plain text ")
 	x := uint32(1)
 	next := func(n int) int {
 		x ^= x << 13

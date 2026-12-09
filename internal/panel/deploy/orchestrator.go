@@ -39,7 +39,9 @@ type Config struct {
 	// CancelPoll is how often an active deployment re-reads its status to notice a cancel
 	// (default 1 s; every Kick also triggers a re-read).
 	CancelPoll time.Duration
-	// Concurrency is the number of deployments processed at once (default 4).
+	// Concurrency is the number of deployments processed at once. Zero (the default) scales
+	// with the cluster: 2 per online node, at least 4 and at most 16, evaluated at every
+	// dispatch. A positive value is used as it is.
 	Concurrency int
 	// LocalImagePrefix marks images built by Berth that exist only in the build node's Docker
 	// store (P0 has no registry): they are never pulled and their instances stay on the nodes
@@ -126,9 +128,6 @@ func (c *Config) defaults() {
 	}
 	if c.CancelPoll == 0 {
 		c.CancelPoll = time.Second
-	}
-	if c.Concurrency == 0 {
-		c.Concurrency = 4
 	}
 	if c.LocalImagePrefix == "" {
 		c.LocalImagePrefix = "berth/"
@@ -300,6 +299,7 @@ type Orchestrator struct {
 	flushLocks map[string]*sync.Mutex   // one queue run per node at a time; later callers wait
 	loaded     chan struct{}            // closed once Run has loaded the persisted cleanup queue
 	waiting    map[string]bool          // deployments told they wait for a node
+	queuedWhy  map[string]string        // deployment id -> the queued-state reason last put on its timeline
 	offline    map[string]*time.Timer   // node -> pending failover (P1)
 	failovers  map[string]*failoverAttempt
 	withdrawn  map[string]bool // nodes whose backends a disconnect took out of the routes
@@ -308,7 +308,7 @@ type Orchestrator struct {
 	nodeOps    sync.Mutex // serializes administrative online/offline transitions
 	failoverMu sync.Mutex // serializes failover queue deduplication
 	failoverWG sync.WaitGroup
-	parked     int                 // active runs waiting for route confirmations (no worker slot)
+	parked     int                 // active runs waiting for confirmations, builds, or dependencies (no worker slot)
 	kept       map[string]keptInst // old instance id -> kept running until routes are confirmed
 	runs       map[string]*run     // deployment id -> run in progress (address updates)
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
@@ -324,6 +324,7 @@ type Orchestrator struct {
 
 	recoverMu  sync.Mutex           // taken before mu, never while holding it
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
+	exitLogs   map[string]*exitLog  // instance id -> recorded exits (exits.go), guarded by recoverMu
 
 	fw forwarderState // cluster_forwarder.go
 	rr readRouteState // readroute.go
@@ -357,7 +358,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
-		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
+		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{}, queuedWhy: map[string]string{},
 		kept: map[string]keptInst{}, runs: map[string]*run{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
 		recoveries:    map[string]*recovery{},
@@ -465,6 +466,20 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		}
 		return
 	}
+	if len(pairs) < 500 {
+		// A deployment that left the queue without a run (the user cancelled it) keeps no entry.
+		queued := make(map[string]bool, len(pairs))
+		for _, p := range pairs {
+			queued[p[1]] = true
+		}
+		o.mu.Lock()
+		for id := range o.queuedWhy {
+			if !queued[id] {
+				delete(o.queuedWhy, id)
+			}
+		}
+		o.mu.Unlock()
+	}
 	groups := map[string][]*core.Deployment{}
 	for _, p := range pairs {
 		d, err := o.store.Org(p[0]).Deployment(ctx, p[1])
@@ -487,6 +502,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true, AllowCordoned: true})
 		noWorker = errors.Is(err, scheduler.ErrNoNode)
 	}
+	limit := o.concurrencyLimit(ctx)
 	for _, k := range keys {
 		g := groups[k]
 		sort.SliceStable(g, func(i, j int) bool { return g[i].CreatedAt.Before(g[j].CreatedAt) })
@@ -504,14 +520,38 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 			}
 		}
 		o.mu.Lock()
-		busy := o.active[k] != nil || o.heldLocked(newest.ServiceID, newest.EnvironmentID)
-		full := len(o.active)-o.parked >= o.cfg.Concurrency
+		held := o.heldLocked(newest.ServiceID, newest.EnvironmentID)
+		cur := o.active[k]
+		busy := cur != nil || held
+		own := cur != nil && cur.dep == newest.ID // its own run, which has not left "queued" yet
+		running := len(o.active) - o.parked
+		full := running >= limit
+		checks := 0 // runtime health checks and container recoveries hold slots too
+		for _, ar := range o.active {
+			if ar.recovery {
+				checks++
+			}
+		}
 		if busy || full || ctx.Err() != nil {
 			o.mu.Unlock()
+			if ctx.Err() == nil {
+				switch {
+				case held:
+					o.noteQueued(ctx, newest, "held", "Waiting: this service or environment is being stopped, moved or deleted; the deployment starts when that is done.")
+				case own:
+				case cur != nil && cur.recovery:
+					o.noteQueued(ctx, newest, "recovery", "Waiting: a health check or restart of this service is in progress; the deployment starts when it is done.")
+				case busy:
+					o.noteQueued(ctx, newest, "busy", "Waiting for the deployment of this service that is already running to finish; deployments of one service run one at a time.")
+				default:
+					o.noteQueued(ctx, newest, "slots", slotsWaitText(running, checks, limit))
+				}
+			}
 			continue
 		}
+		delete(o.queuedWhy, newest.ID)
 		wctx, cancel := context.WithCancelCause(ctx)
-		ar := &activeRun{cancel: cancel, done: make(chan struct{})}
+		ar := &activeRun{cancel: cancel, done: make(chan struct{}), dep: newest.ID}
 		o.active[k] = ar
 		delete(o.waiting, newest.ID)
 		o.wg.Add(1)
@@ -521,6 +561,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 			defer func() {
 				o.mu.Lock()
 				delete(o.active, k)
+				delete(o.queuedWhy, d.ID)
 				o.mu.Unlock()
 				cancel(nil)
 				close(ar.done)
@@ -543,11 +584,36 @@ func (o *Orchestrator) noteWaiting(ctx context.Context, d *core.Deployment) {
 	}
 }
 
+// slotsWaitText says why a deployment waits for a slot. running counts every holder of a slot:
+// deployments and also runtime health checks and container recoveries (checks of them).
+func slotsWaitText(running, checks, limit int) string {
+	deps := max(running-checks, 0)
+	if checks == 0 {
+		return fmt.Sprintf("Waiting for a free deployment slot: %d deployments are running and the panel runs at most %d at once. This one starts as soon as one finishes.", deps, limit)
+	}
+	return fmt.Sprintf("Waiting for a free deployment slot: %d deployments and %d health checks or restarts are running, and the panel runs at most %d at once. This one starts as soon as one finishes.", deps, checks, limit)
+}
+
+// noteQueued puts the reason a deployment is still queued on its timeline, once per reason, so
+// a long wait is explained without one entry per poll.
+func (o *Orchestrator) noteQueued(ctx context.Context, d *core.Deployment, why, msg string) {
+	o.mu.Lock()
+	seen := o.queuedWhy[d.ID] == why
+	o.queuedWhy[d.ID] = why
+	o.mu.Unlock()
+	if !seen {
+		o.event(ctx, o.store.Org(d.OrgID), d.ID, "", msg)
+	}
+}
+
 func (o *Orchestrator) cancelQueued(ctx context.Context, d *core.Deployment, newer string) {
 	os := o.store.Org(d.OrgID)
 	if err := os.UpdateDeploymentStatus(ctx, d.ID, core.DeployQueued, core.DeployCancelled, "", o.cfg.Now()); err != nil {
 		return
 	}
+	o.mu.Lock()
+	delete(o.queuedWhy, d.ID)
+	o.mu.Unlock()
 	o.event(ctx, os, d.ID, core.DeployCancelled, fmt.Sprintf("Cancelled because a newer deployment (%s) of this service was queued.", newer))
 	o.hub.publish(d.OrgID, d.ID, core.DeployUpdate{Status: core.DeployCancelled})
 }
@@ -645,7 +711,8 @@ func (o *Orchestrator) refresh(ctx context.Context) error {
 type activeRun struct {
 	cancel   context.CancelCauseFunc
 	done     chan struct{}
-	recovery bool // a container recovery (claimRecovery), not a deployment
+	recovery bool   // a container recovery (claimRecovery), not a deployment
+	dep      string // the deployment this run processes ("" for a recovery)
 }
 
 // bgGroup tracks background goroutines like sync.WaitGroup while allowing Add from zero
@@ -743,20 +810,62 @@ func (o *Orchestrator) stopRunsN(ctx context.Context, hold string, cause error) 
 	}, len(wait)
 }
 
+func (o *Orchestrator) shuttingDown() bool {
+	o.mu.Lock()
+	c := o.runCtx
+	o.mu.Unlock()
+	return c != nil && c.Err() != nil
+}
+
 // ---------- waiting for route confirmations ----------
 
-// park removes a waiting run from the Concurrency count, allowing ingress recovery and
-// dependency provisioning to proceed. Call the returned function when the wait is over.
-func (o *Orchestrator) park() (unpark func()) {
+// parkSlot releases a waiting run's worker slot, then admits it back under the same
+// concurrency limit when unpark is called. Defer release so early error or cancellation paths
+// always restore the parked count.
+func (o *Orchestrator) parkSlot() (unpark func(context.Context) error, release func()) {
 	o.mu.Lock()
 	o.parked++
+	parked := true
 	o.mu.Unlock()
 	o.Kick()
-	return func() {
+	release = func() {
 		o.mu.Lock()
-		o.parked--
+		if parked {
+			o.parked--
+			parked = false
+		}
 		o.mu.Unlock()
 	}
+	unpark = func(ctx context.Context) error {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			limit := o.concurrencyLimit(ctx)
+			o.mu.Lock()
+			if !parked {
+				o.mu.Unlock()
+				return nil
+			}
+			if len(o.active)-o.parked < limit {
+				o.parked--
+				parked = false
+				o.mu.Unlock()
+				return nil
+			}
+			wake := o.bcast
+			o.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wake:
+			case <-ticker.C:
+			}
+		}
+	}
+	return unpark, release
 }
 
 // keptInst is an old instance left running (draining, weight 0) because not every connected
@@ -904,46 +1013,30 @@ func (o *Orchestrator) noteAddr(instanceID, addr string) {
 // parkRemote releases a build wait's worker slot, then admits the artifact back under the
 // same concurrency limit. release balances the accounting when waiting is cancelled.
 func (o *Orchestrator) parkRemote() (resume func(context.Context) error, release func()) {
-	o.mu.Lock()
-	o.parked++
-	parked := true
-	o.mu.Unlock()
-	o.Kick()
-	release = func() {
-		o.mu.Lock()
-		if parked {
-			o.parked--
-			parked = false
-		}
-		o.mu.Unlock()
+	return o.parkSlot()
+}
+
+// Bounds of the automatic deployment limit: per online node, floor and ceiling.
+const (
+	autoConcurrencyPerNode = 2
+	autoConcurrencyMin     = 4
+	autoConcurrencyMax     = 16
+)
+
+// concurrencyLimit is the number of deployments that may run at once. An explicit
+// Config.Concurrency is returned as set; otherwise it follows the nodes that are online and
+// connected now, so nodes joining or leaving change it without a restart.
+func (o *Orchestrator) concurrencyLimit(ctx context.Context) int {
+	if o.cfg.Concurrency > 0 {
+		return o.cfg.Concurrency
 	}
-	resume = func(ctx context.Context) error {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			o.mu.Lock()
-			if !parked {
-				o.mu.Unlock()
-				return nil
-			}
-			if len(o.active)-o.parked < o.cfg.Concurrency {
-				o.parked--
-				parked = false
-				o.mu.Unlock()
-				return nil
-			}
-			wake := o.bcast
-			o.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-wake:
-			case <-ticker.C:
+	online := 0
+	if nodes, err := o.store.System().ListNodes(ctx); err == nil {
+		for _, n := range nodes {
+			if n.Status == core.NodeOnline && o.agents.Connected(n.ID) {
+				online++
 			}
 		}
 	}
-	return resume, release
+	return min(max(online*autoConcurrencyPerNode, autoConcurrencyMin), autoConcurrencyMax)
 }

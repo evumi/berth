@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -666,5 +667,178 @@ func TestProxyConfigCurrentAcceptsV021(t *testing.T) {
 		if got := ProxyConfigCurrent(tc.svc, tc.got); got != tc.want {
 			t.Errorf("ProxyConfigCurrent(%q mode, %q) = %v, want %v", tc.svc.Source.DatabasePoolMode, tc.got, got, tc.want)
 		}
+	}
+}
+
+// Clients that send these as startup parameters are not refused; the pooler ignores them.
+func TestPgBouncerIgnoresTimeoutStartupParameters(t *testing.T) {
+	for _, major := range []string{"17", "18"} {
+		main, external := renderPgBouncerINI(t, major)
+		for name, ini := range map[string]string{"main": main, "external": external} {
+			var ignore string
+			for _, line := range strings.Split(ini, "\n") {
+				if strings.HasPrefix(line, "ignore_startup_parameters = ") {
+					ignore = strings.TrimPrefix(line, "ignore_startup_parameters = ")
+				}
+			}
+			got := strings.Split(ignore, ",")
+			for _, want := range []string{"extra_float_digits", "options", "statement_timeout", "idle_in_transaction_session_timeout", "lock_timeout"} {
+				if !slices.Contains(got, want) {
+					t.Errorf("major %s, %s listener: %s is not ignored: %q", major, name, want, ignore)
+				}
+			}
+		}
+	}
+}
+
+// renderPgBouncerINI runs the proxy script with PgBouncer replaced by cat and returns the
+// configuration files it wrote.
+func renderPgBouncerINI(t *testing.T, major string) (main, external string) {
+	t.Helper()
+	dir := t.TempDir() + "/"
+	tls := t.TempDir() + "/"
+	for _, f := range []string{"server.key", "server.crt"} {
+		if err := os.WriteFile(tls+f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
+	script = strings.ReplaceAll(script, ExternalTLSDir, tls)
+	script = strings.Replace(script, "\npgbouncer "+dir+"external.ini &", "\ntrue &", 1)
+	script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ntrue &", 1)
+	script = strings.Replace(script, "kill -0 \"$ext\"", "true", 1)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg--m0", "PATH=/usr/bin:/bin"}
+	if major != "" {
+		cmd.Env = append(cmd.Env, PostgresMajorEnv+"="+major)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	m, err := os.ReadFile(dir + "pgbouncer.ini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := os.ReadFile(dir + "external.ini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(m), string(e)
+}
+
+// search_path is tracked only where PostgreSQL reports it (18 or later). On 15 to 17 PgBouncer 1.26
+// applied a client's options=-c search_path=x to a fresh server connection only (3 of 30 parallel
+// clients on 17.11), which is worse than ignoring it everywhere; search_path must also never be
+// in the ignore list (PgBouncer lets the ignore list win). IntervalStyle is always tracked.
+// Below PostgreSQL 18 search_path is ignored as a startup parameter: PgBouncer 1.26 tracks it
+// from a hard-coded list but cannot see the server's value there, so options=-c search_path=x
+// reached only brand-new server connections (measured on 17.11). From 18 it is tracked.
+func TestPgBouncerTracksSearchPathOnlyFromPostgres18(t *testing.T) {
+	for _, tc := range []struct {
+		major  string
+		want   string
+		ignore bool
+	}{
+		{"", "IntervalStyle", true}, {"0", "IntervalStyle", true}, {"15", "IntervalStyle", true}, {"17", "IntervalStyle", true}, {"junk", "IntervalStyle", true},
+		{"18", "IntervalStyle, search_path", false}, {"19", "IntervalStyle, search_path", false},
+	} {
+		t.Run("major="+tc.major, func(t *testing.T) {
+			main, external := renderPgBouncerINI(t, tc.major)
+			for name, ini := range map[string]string{"main": main, "external": external} {
+				if !strings.Contains(ini, "\ntrack_extra_parameters = "+tc.want+"\n") {
+					t.Errorf("%s listener: want track_extra_parameters = %s in\n%s", name, tc.want, ini)
+				}
+				var ignore string
+				for _, line := range strings.Split(ini, "\n") {
+					if strings.HasPrefix(line, "ignore_startup_parameters") {
+						ignore = line
+					}
+				}
+				if !strings.Contains(ignore, "options") || !strings.Contains(ignore, "statement_timeout") {
+					t.Errorf("%s listener: ignore list lost its entries: %q", name, ignore)
+				}
+				if got := strings.Contains(ignore, "search_path"); got != tc.ignore {
+					t.Errorf("%s listener: search_path ignored = %v, want %v: %q", name, got, tc.ignore, ignore)
+				}
+			}
+		})
+	}
+}
+
+func TestPostgresMajor(t *testing.T) {
+	pg := func(v string) *core.Service {
+		return &core.Service{Source: core.Source{DatabaseKind: "postgres", DatabaseVersion: v}}
+	}
+	for _, tc := range []struct {
+		svc  *core.Service
+		want int
+	}{{pg("18"), 18}, {pg("17"), 17}, {pg("15"), 15}, {pg(""), 17}, {pg("99"), 0}, {&core.Service{Source: core.Source{DatabaseKind: "mysql"}}, 0}} {
+		if got := PostgresMajor(tc.svc); got != tc.want {
+			t.Errorf("PostgresMajor(%+v) = %d, want %d", tc.svc.Source, got, tc.want)
+		}
+	}
+}
+
+// The runtime probe leaves ProxySQL without logging in and every LOAD MYSQL SERVERS TO RUNTIME
+// dumps its server tables: both are muted in the log, not in behaviour.
+func TestProxySQLQuietLogSettings(t *testing.T) {
+	for _, want := range []string{"\tlog_unhealthy_connections=false\n", "\thostgroup_manager_verbose=0\n"} {
+		if !strings.Contains(proxysqlScript, want) {
+			t.Errorf("the ProxySQL script lacks %q", strings.TrimSpace(want))
+		}
+	}
+}
+
+// Proxies of earlier releases keep read-route maintenance (ProxyReadRouteCompatible) while an
+// explicit deployment upgrades f810632fbc7a and 484751ee0ddb to the fixed scripts
+// (ProxyConfigCurrent returns false for them). The hashes are pinned from those revisions, not
+// computed from the current templates.
+func TestProxyReadRouteCompatibleAndCurrent(t *testing.T) {
+	pg := func(mode string) *core.Service {
+		return &core.Service{Source: core.Source{DatabaseKind: "postgres", DatabasePoolMode: mode}}
+	}
+	my := &core.Service{Source: core.Source{DatabaseKind: "mysql"}}
+	for _, tc := range []struct {
+		hash    string
+		current bool
+	}{
+		{"3a68738aa46c", true},  // v0.2.1 kept across redeploy
+		{"f810632fbc7a", false}, // pre PG 15-17 search_path fix: read-route ok, redeploy upgrades
+	} {
+		line := "# berth-postgres-proxy " + tc.hash
+		if line == ProxyConfigVersion("postgres") {
+			t.Fatalf("%s is the current script; drop it from the compatible list", tc.hash)
+		}
+		if !ProxyReadRouteCompatible(pg(""), line) || !ProxyReadRouteCompatible(pg("session"), line+" session") || ProxyReadRouteCompatible(pg("session"), line) {
+			t.Errorf("ProxyReadRouteCompatible postgres %s", tc.hash)
+		}
+		if ProxyReadRouteCompatible(my, line) {
+			t.Errorf("a PostgreSQL hash is not a MySQL proxy: %s", tc.hash)
+		}
+		if got := ProxyConfigCurrent(pg(""), line); got != tc.current {
+			t.Errorf("ProxyConfigCurrent(postgres, %s) = %v, want %v", tc.hash, got, tc.current)
+		}
+		if got := ProxyConfigCurrent(pg("session"), line+" session"); got != tc.current {
+			t.Errorf("ProxyConfigCurrent(postgres session, %s) = %v, want %v", tc.hash, got, tc.current)
+		}
+	}
+	for _, h := range []string{"484751ee0ddb"} {
+		line := "# berth-mysql-proxy " + h
+		if line == ProxyConfigVersion("mysql") {
+			t.Fatalf("%s is the current script; drop it from the compatible list", h)
+		}
+		if !ProxyReadRouteCompatible(my, line) {
+			t.Errorf("ProxyReadRouteCompatible mysql %s", h)
+		}
+		if ProxyConfigCurrent(my, line) {
+			t.Errorf("ProxyConfigCurrent(mysql, %s) = true, want false so redeploy upgrades it", h)
+		}
+	}
+	if !ProxyReadRouteCompatible(my, ProxyConfigVersion("mysql")) || !ProxyReadRouteCompatible(pg(""), ProxyConfigVersion("postgres")) {
+		t.Error("current scripts must be read-route compatible")
+	}
+	if ProxyConfigCurrent(my, "# berth-mysql-proxy 000000000000") || ProxyConfigCurrent(pg(""), "# berth-postgres-proxy 000000000000") ||
+		ProxyReadRouteCompatible(my, "# berth-mysql-proxy 000000000000") || ProxyReadRouteCompatible(pg(""), "# berth-postgres-proxy 000000000000") {
+		t.Error("an unknown script version was accepted")
 	}
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -50,8 +51,8 @@ func TestValidators(t *testing.T) {
 			[]string{"example.com", "a.b.example.co", "xn--bcher-kva.example"},
 			[]string{"localhost", "1.2.3.4", "*.example.com", "-a.com", "a..com", "UPPER.com", "a_b.com"}},
 		{"varkey", validVarKey,
-			[]string{"A", "_X", "DATABASE_URL", "K9", "a", "database__client"},
-			[]string{"", "9A", "BERTH_X", "berth_x", "A-B", "a.b"}},
+			[]string{"A", "_X", "DATABASE_URL", "K9", "a", "database__client", "discovery.type", "plugins.security.disabled", "A-B", "a.b"},
+			[]string{"", "9A", "BERTH_X", "berth_x", "a b", "a=b", ".a", "-a", "a\x00b", strings.Repeat("a", 129)}},
 	}
 	for _, c := range cases {
 		for _, s := range c.ok {
@@ -190,5 +191,50 @@ func TestNormalizeServiceExtraPortsAndOTel(t *testing.T) {
 	plat.OTel = &core.ServiceOTel{Mode: core.OTelModeOff}
 	if err := normalizeService(&plat); err != nil {
 		t.Fatalf("platform service rejected otel mode=off: %v", err)
+	}
+}
+
+func TestNormalizeServiceRunUser(t *testing.T) {
+	for user, ok := range map[string]bool{"": true, "1000": true, "1000:1000": true, "node": true, "a b": false, "x;y": false, "1:2:3": false} {
+		s := core.Service{Name: "app", Slug: "app", Source: core.Source{Type: core.SourceImage, Image: "nginx:1.27"}, Port: 3000, User: user}
+		s.Defaults()
+		if err := normalizeService(&s); (err == nil) != ok {
+			t.Errorf("user %q: err %v, want ok=%v", user, err, ok)
+		}
+	}
+}
+
+// A new service with a volume and no stop grace gets 30 s; without a volume 10 s; an explicit
+// value is kept; a PATCH that leaves the stored value alone never changes it.
+func TestServiceStopGraceDefaultByVolumes(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	c := w.owner
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/services"
+	create := func(name string, extra map[string]any) core.Service {
+		body := map[string]any{"name": name, "source": map[string]any{"type": "image", "image": "example/app:1"}, "port": 8080}
+		for k, v := range extra {
+			body[k] = v
+		}
+		var svc core.Service
+		c.must(201, "POST", base, body, &svc)
+		return svc
+	}
+	vol := []any{map[string]any{"name": "data", "mount_path": "/data"}}
+	if s := create("stateful", map[string]any{"volumes": vol}); s.StopGrace != 30 {
+		t.Fatalf("volume service stop grace = %d, want 30", s.StopGrace)
+	}
+	if s := create("plain", nil); s.StopGrace != 10 {
+		t.Fatalf("plain service stop grace = %d, want 10", s.StopGrace)
+	}
+	if s := create("explicit", map[string]any{"volumes": vol, "stop_grace_seconds": 5}); s.StopGrace != 5 {
+		t.Fatalf("explicit stop grace = %d, want 5", s.StopGrace)
+	}
+	// An existing service keeps its 10 s when a volume is added later.
+	plain := create("later", nil)
+	var got core.Service
+	c.must(200, "PATCH", "/orgs/"+w.orgA+"/services/"+plain.ID, map[string]any{"volumes": vol}, &got)
+	if got.StopGrace != 10 {
+		t.Fatalf("existing service stop grace = %d, want 10", got.StopGrace)
 	}
 }

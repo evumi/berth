@@ -1,17 +1,18 @@
 import { pickLang, type Lang } from '@/i18n'
 import type { OTelOverviewItem, OTelServiceMapEdge } from './otel'
 import type { StorageView } from './storage'
-import type {
-  CronJob,
-  D2View,
-  DatabaseView,
-  InferredServiceReference,
-  ProjectCapabilities,
-  Queue,
-  ServiceDependency,
-  ServiceEnvStatus,
-  ServiceWithStatus,
-  SharedDatabase,
+import {
+  sharedVolumeOwnerName,
+  type CronJob,
+  type D2View,
+  type DatabaseView,
+  type InferredServiceReference,
+  type ProjectCapabilities,
+  type Queue,
+  type ServiceDependency,
+  type ServiceEnvStatus,
+  type ServiceWithStatus,
+  type SharedDatabase,
 } from './types'
 import { safeHttpUrl } from './utils'
 
@@ -245,6 +246,7 @@ const topologyCopy = {
     workerBg: '后台任务',
     workerBgPrefix: '后台任务',
     app: '应用',
+    sharedWith: (owner: string) => `与 ${owner} 共享`,
     backupHourly: '每小时备份',
     backupWeekly: (hh: string, mm: string) => `每周 ${hh}:${mm} 备份`,
     backupDaily: (hh: string, mm: string) => `每日 ${hh}:${mm} 备份`,
@@ -269,6 +271,7 @@ const topologyCopy = {
     workerBg: 'Worker · Background',
     workerBgPrefix: 'Worker',
     app: 'Application',
+    sharedWith: (owner: string) => `shared with ${owner}`,
     backupHourly: 'backup hourly',
     backupWeekly: (hh: string, mm: string) => `backup weekly ${hh}:${mm}`,
     backupDaily: (hh: string, mm: string) => `backup daily ${hh}:${mm}`,
@@ -293,6 +296,7 @@ const topologyCopy = {
     workerBg: 'バックグラウンド Worker',
     workerBgPrefix: 'Worker',
     app: 'アプリ',
+    sharedWith: (owner: string) => `${owner} と共有`,
     backupHourly: '毎時バックアップ',
     backupWeekly: (hh: string, mm: string) => `毎週 ${hh}:${mm} バックアップ`,
     backupDaily: (hh: string, mm: string) => `毎日 ${hh}:${mm} バックアップ`,
@@ -317,6 +321,7 @@ const topologyCopy = {
     workerBg: 'Worker · Segundo plano',
     workerBgPrefix: 'Worker',
     app: 'Aplicación',
+    sharedWith: (owner: string) => `compartido con ${owner}`,
     backupHourly: 'respaldo cada hora',
     backupWeekly: (hh: string, mm: string) => `respaldo semanal ${hh}:${mm}`,
     backupDaily: (hh: string, mm: string) => `respaldo diario ${hh}:${mm}`,
@@ -371,11 +376,20 @@ export function shortImageName(image: string): string {
   return last.length > 26 ? `${last.slice(0, 23)}…` : last
 }
 
-export function formatVolumeSummary(svc: ServiceWithStatus): string | undefined {
+export function formatVolumeSummary(
+  svc: ServiceWithStatus,
+  locale: Lang = 'en',
+  services: readonly { id: string; name: string }[] = [],
+): string | undefined {
   const first = svc.volumes?.[0]
   if (!first) return undefined
   const name = first.name || first.mount_path
-  const size = first.size_gb && first.size_gb > 0 ? ` · ${first.size_gb} GB` : ''
+  const owner = sharedVolumeOwnerName(first, services)
+  const size = owner
+    ? ` · ${pickLang(locale, topologyCopy).sharedWith(owner)}`
+    : first.size_gb && first.size_gb > 0
+      ? ` · ${first.size_gb} GB`
+      : ''
   const extra = (svc.volumes?.length ?? 0) > 1 ? ` +${(svc.volumes?.length ?? 0) - 1}` : ''
   return `${name}${size}${extra}`
 }
@@ -497,7 +511,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       replicas,
       readyInstances,
       updatedAt: env?.updated_at,
-      volumeLabel: formatVolumeSummary(svc),
+      volumeLabel: formatVolumeSummary(svc, locale, services),
       backupSummary: formatBackupSummary(dbView, locale),
       tier,
       otel: ov

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -43,6 +44,11 @@ var ErrNotIsolated = errors.New("no node that enforces container network isolati
 type Candidate struct {
 	Node   core.Node
 	FreeMB int
+	// Prefer: the placement's Constraint.Prefer names this node (it runs or last ran the
+	// service, so its image is already there). It breaks ties, never spreading.
+	Prefer bool
+	// LowDisk: the node's disk is below diskguard's threshold (a tie-break, never a filter).
+	LowDisk bool
 }
 
 // Scheduler is safe for concurrent use.
@@ -119,6 +125,25 @@ func (s *Scheduler) Excluded(nodeID string) bool { return s.exclude != nil && s.
 // observations do not affect eligibility: a newly connected worker can report them later.
 func (s *Scheduler) Schedulable(n core.Node) bool {
 	return n.Worker && !n.Cordoned && n.OfflineState == core.NodeInService && s.online(n)
+}
+
+// DiskMB is the node's disk from its last heartbeat when the usage source reports one (ok is
+// false for an agent too old to report a disk size).
+func (s *Scheduler) DiskMB(nodeID string) (total, free int, ok bool) {
+	d, has := s.usage.(interface {
+		DiskMB(string) (int, int, bool)
+	})
+	if !has {
+		return 0, 0, false
+	}
+	total, free, ok = d.DiskMB(nodeID)
+	return total, free, ok && total > 0
+}
+
+// LowDisk reports whether the node is below the disk threshold, with its figures.
+func (s *Scheduler) LowDisk(nodeID string) (total, free int, low bool) {
+	total, free, ok := s.DiskMB(nodeID)
+	return total, free, ok && diskguard.Low(total, free)
 }
 
 func (s *Scheduler) free(n core.Node) int {
@@ -214,13 +239,15 @@ func (s *Scheduler) candidatesAll(ctx context.Context, only []string) ([]Candida
 		allowed[id] = true
 	}
 	regions := regionsOf(ctx)
+	prefer := ConstraintFrom(ctx).Prefer
 	var out []Candidate
 	for _, n := range nodes {
 		if len(only) > 0 && !allowed[n.ID] || !core.InRegions(n.Region, regions) {
 			continue
 		}
 		if s.Schedulable(n) || allowed[n.ID] && n.Worker && s.online(n) {
-			out = append(out, Candidate{Node: n, FreeMB: s.free(n)})
+			_, _, low := s.LowDisk(n.ID)
+			out = append(out, Candidate{Node: n, FreeMB: s.free(n), Prefer: slices.Contains(prefer, n.ID), LowDisk: low})
 		}
 	}
 	sortCandidates(out)
@@ -263,7 +290,8 @@ func (s *Scheduler) PreviewBuildIsolation(nodeID string) bool {
 	return ok && u.PreviewBuildIsolation(nodeID)
 }
 
-// BuildNode picks a builder first, then the online node with the most free memory.
+// BuildNode picks a builder first, then avoids low-disk nodes, then picks the online node with
+// the most free memory.
 func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, error) {
 	nodes, err := s.nodes.ListNodes(ctx)
 	if err != nil {
@@ -286,7 +314,8 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		if opts.Preview && !s.PreviewBuildIsolation(n.ID) {
 			continue
 		}
-		cands = append(cands, Candidate{Node: n, FreeMB: s.free(n)})
+		_, _, low := s.LowDisk(n.ID)
+		cands = append(cands, Candidate{Node: n, FreeMB: s.free(n), LowDisk: low})
 	}
 	if len(cands) == 0 {
 		if err := s.noNode(nodes, func(n core.Node) bool {
@@ -306,6 +335,9 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		a, b := cands[i], cands[j]
 		if a.Node.Builder != b.Node.Builder {
 			return a.Node.Builder
+		}
+		if a.LowDisk != b.LowDisk {
+			return !a.LowDisk
 		}
 		if a.FreeMB != b.FreeMB {
 			return a.FreeMB > b.FreeMB
@@ -351,11 +383,42 @@ func (s *Scheduler) Place(ctx context.Context, replicas, memMB int, only []strin
 	return out, nil
 }
 
+// candidateScore holds the shared ordering inputs used by Place and ReservePlace (with or
+// without deployment regions): spreading (count) first, then memory fit, a disk that is not
+// low, the preferred node, most free memory, and finally node id.
+type candidateScore struct {
+	nodeID  string
+	count   int
+	free    int
+	fit     bool
+	lowDisk bool
+	prefer  bool
+}
+
+func (a candidateScore) better(b candidateScore) bool {
+	if a.count != b.count {
+		return a.count < b.count
+	}
+	if a.fit != b.fit {
+		return a.fit
+	}
+	if a.lowDisk != b.lowDisk {
+		return !a.lowDisk
+	}
+	if a.prefer != b.prefer {
+		return a.prefer
+	}
+	if a.free != b.free {
+		return a.free > b.free
+	}
+	return a.nodeID < b.nodeID
+}
+
 // Spread assigns replicas to candidates. Each replica goes to the node with the fewest replicas
-// of this placement among the nodes where it fits (free memory >= memMB), ties broken by most
-// free memory then id. So two replicas share a node only when no other node fits. When no node
-// fits at all the replica still goes to the least loaded node: Docker enforces the limit and an
-// estimate from a 10 s old heartbeat must not block a deploy.
+// of this placement, ties broken by memory fit (free memory >= memMB), a disk that is not low,
+// the preferred node, most free memory, then id. When no node fits in memory the replica still
+// goes to the best candidate: Docker enforces the limit and an estimate from a 10 s old
+// heartbeat must not block a deploy.
 func Spread(cands []Candidate, replicas, memMB int) ([]string, error) {
 	if len(cands) == 0 {
 		return nil, ErrNoNode
@@ -365,31 +428,23 @@ func Spread(cands []Candidate, replicas, memMB int) ([]string, error) {
 	for i, c := range cands {
 		free[i] = c.FreeMB
 	}
-	better := func(a, b int) bool {
-		if count[a] != count[b] {
-			return count[a] < count[b]
+	score := func(i int) candidateScore {
+		return candidateScore{
+			nodeID:  cands[i].Node.ID,
+			count:   count[i],
+			free:    free[i],
+			fit:     free[i] >= memMB,
+			lowDisk: cands[i].LowDisk,
+			prefer:  cands[i].Prefer,
 		}
-		if free[a] != free[b] {
-			return free[a] > free[b]
-		}
-		return cands[a].Node.ID < cands[b].Node.ID
 	}
 	out := make([]string, 0, replicas)
 	for range replicas {
-		best := -1
-		for i := range cands {
-			if free[i] < memMB {
-				continue
-			}
-			if best < 0 || better(i, best) {
-				best = i
-			}
-		}
-		if best < 0 {
-			for i := range cands {
-				if best < 0 || better(i, best) {
-					best = i
-				}
+		best := 0
+		bestScore := score(0)
+		for i := 1; i < len(cands); i++ {
+			if s := score(i); s.better(bestScore) {
+				best, bestScore = i, s
 			}
 		}
 		count[best]++
@@ -411,25 +466,23 @@ func spreadRegions(cands []Candidate, replicas, memMB int, rs *regionSpread, exi
 		free[i] = c.FreeMB
 		count[i] = existing[c.Node.ID]
 	}
-	better := func(a, b int) bool {
-		return rs.less(cands[a].Node, cands[b].Node, count[a], count[b], free[a], free[b])
+	score := func(i int) candidateScore {
+		return candidateScore{
+			nodeID:  cands[i].Node.ID,
+			count:   count[i],
+			free:    free[i],
+			fit:     free[i] >= memMB,
+			lowDisk: cands[i].LowDisk,
+			prefer:  cands[i].Prefer,
+		}
 	}
 	out := make([]string, 0, replicas)
 	for range replicas {
-		best := -1
-		for i := range cands {
-			if free[i] < memMB {
-				continue
-			}
-			if best < 0 || better(i, best) {
-				best = i
-			}
-		}
-		if best < 0 {
-			for i := range cands {
-				if best < 0 || better(i, best) {
-					best = i
-				}
+		best := 0
+		bestScore := score(0)
+		for i := 1; i < len(cands); i++ {
+			if s := score(i); rs.less(cands[i].Node, cands[best].Node, s, bestScore) {
+				best, bestScore = i, s
 			}
 		}
 		count[best]++

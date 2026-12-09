@@ -226,6 +226,9 @@ func (m *Manager) checkBackend(ctx context.Context, n core.Node, svc *core.Servi
 		// The probe the instance's runtime checks use: grpc.health.v1 over h2c for gRPC.
 		deploy.HealthProbe(svc, &i, req)
 	}
+	// An app that validates Host answers the backend address with an error: probe with the
+	// hostname the ingress routes on, as the deploy's own health check does.
+	deploy.WithProbeHost(cctx, m.c.Store.Org(i.OrgID), svc, i.EnvironmentID, req)
 	res, err := m.c.Agents.Send(cctx, n.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: req}})
 	switch {
 	case err != nil && ctx.Err() != nil:

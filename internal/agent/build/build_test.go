@@ -171,14 +171,14 @@ func TestBuildPublicLogSettings(t *testing.T) {
 	// Invalid org stops before any network or Docker call, after the build redactor is built.
 	_, err := b.Build(context.Background(), &agentpb.Build{
 		BuildSecrets: map[string]string{
-			"PORT": "8080", "NODE_ENV": "production", "LOG_LEVEL": "info", "PASSWORD": "6379",
+			"PORT": "8080", "NODE_ENV": "production", "LOG_LEVEL": "info", "PASSWORD": "637912",
 		},
 		Redact: []string{"explicit-secret"}, GitToken: "git-secret",
 	}, nil)
 	if err == nil || red == nil {
 		t.Fatal("expected validation failure after redactor initialization")
 	}
-	got := string(red.Redact([]byte("listen :8080 production info 6379 explicit-secret git-secret")))
+	got := string(red.Redact([]byte("listen :8080 production info 637912 explicit-secret git-secret")))
 	if want := "listen :8080 production info *** *** ***"; got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}

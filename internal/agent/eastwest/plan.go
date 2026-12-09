@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/vipdns"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
@@ -81,6 +82,10 @@ type Service struct {
 	// Instance: the alias of one instance, which changes with every deployment (it has no
 	// hostnames or extra ports).
 	Instance bool
+	// Local: a service with a routed copy on this node (EnvProxy.local_services). The forwarder
+	// answers its name in the search domain, and only that name, with the local copies; the
+	// bare alias stays the engine's DNS (the containers' own alias). No HAProxy proxy.
+	Local bool
 	// Redis: the agent forwarder follows the member reporting role:master on Port (HAProxy
 	// envproxies never see it; they use Backends, which may be empty).
 	Redis *RedisRoute
@@ -120,6 +125,9 @@ const maxExternalPEM = 64 << 10
 
 // names are the DNS names clients use for s, in the order of its proxy's network aliases.
 func (s Service) names() []string {
+	if s.Local {
+		return []string{s.Alias + "." + vipdns.SearchDomain}
+	}
 	out := []string{s.Alias}
 	if s.EnvironmentHostname != "" && s.EnvironmentHostname != s.Hostname && s.EnvironmentHostname != s.LegacyHostname {
 		out = append(out, s.EnvironmentHostname)
@@ -160,11 +168,15 @@ type Proxy struct {
 	Services []Service         // exactly one
 }
 
-// Aliases are the network aliases of the container.
+// Aliases are the network aliases of the container: the names the forwarder answers, and the
+// alias in the forwarder's search domain too, so `<alias>.agent.berth.internal` resolves on a
+// node served by this proxy as it does behind the forwarder (a node without the forwarder has
+// no agent DNS and no search list, so a program that dials the fully qualified name needs it).
 func (p Proxy) Aliases() []string {
 	var out []string
 	for _, s := range p.Services {
 		out = append(out, s.names()...)
+		out = append(out, s.Alias+"."+vipdns.SearchDomain)
 	}
 	return out
 }
@@ -220,7 +232,7 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 	for _, e := range envs {
 		for _, s := range e.Services {
 			// HAProxy forwards only listed backends; a Redis route without them is the forwarder's.
-			if len(s.Backends) == 0 {
+			if len(s.Backends) == 0 || s.Local {
 				continue
 			}
 			labels := map[string]string{}
@@ -278,12 +290,27 @@ func parseRequest(req *agentpb.ApplyEnvProxies) ([]parsedEnv, error) {
 				return nil, invalid("environment %s: unexpected label %q", envID, k)
 			}
 		}
-		if len(e.GetServices()) > MaxServicesPerEnv {
+		if len(e.GetServices())+len(e.GetLocalServices()) > MaxServicesPerEnv {
 			return nil, invalid("environment %s: more than %d services", envID, MaxServicesPerEnv)
+		}
+		type entry struct {
+			s     *agentpb.ProxiedService
+			local bool
+		}
+		var entries []entry
+		for _, s := range e.GetServices() {
+			entries = append(entries, entry{s, false})
+		}
+		for _, s := range e.GetLocalServices() {
+			if s.GetInstance() || s.GetRedis() != nil {
+				return nil, invalid("environment %s: local service %s is an instance or a Redis route", envID, s.GetAlias())
+			}
+			entries = append(entries, entry{s, true})
 		}
 		var svcs []Service
 		seenAlias := map[string]bool{}
-		for _, s := range e.GetServices() {
+		for _, ent := range entries {
+			s := ent.s
 			alias := s.GetAlias()
 			if !aliasRE.MatchString(alias) {
 				return nil, invalid("environment %s: alias %q", envID, alias)
@@ -369,7 +396,7 @@ func parseRequest(req *agentpb.ApplyEnvProxies) ([]parsedEnv, error) {
 				return nil, invalid("environment %s: %s: Redis read port %d is another listener's", envID, alias, redis.ReadPort)
 			}
 			sort.Slice(extra, func(i, j int) bool { return extra[i].Port < extra[j].Port })
-			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Near: near, Extra: extra, Instance: s.GetInstance(), Redis: redis})
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Near: near, Extra: extra, Instance: s.GetInstance(), Redis: redis, Local: ent.local})
 		}
 		if len(svcs) == 0 {
 			continue

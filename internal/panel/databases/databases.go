@@ -79,6 +79,47 @@ const (
 	dbName = "app"
 )
 
+// DefaultDatabaseName is the application database Berth generates for a database that has one
+// (PostgreSQL, MySQL and, since MongoDatabaseKey, MongoDB).
+const DefaultDatabaseName = dbName
+
+// HasMongoDatabase reports whether the MongoDB service serviceID has an application database in
+// vars (the variables of one environment): true only for a MongoDB created after the marker.
+func HasMongoDatabase(vars []core.Variable, serviceID string) bool {
+	return hasVar(vars, serviceID, MongoDatabaseKey)
+}
+
+// serviceScoped drops a MongoDB application database that does not come from the service's own
+// variable. Resolve merges environment-wide variables in, so an environment-wide
+// MONGO_INITDB_DATABASE (set for another container) would otherwise name a database in the URL
+// of a MongoDB that was created without one.
+func (c Credentials) serviceScoped(kind string, vars []core.Variable, serviceID string) Credentials {
+	if kind == "mongodb" && !HasMongoDatabase(vars, serviceID) {
+		c.Database = ""
+	}
+	return c
+}
+
+// ApplicationDatabase returns the application database of the MongoDB db in envID: the value of
+// its own MONGO_INITDB_DATABASE variable, "" for one created without it (or another engine).
+func (m *Manager) ApplicationDatabase(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (string, error) {
+	if db.Source.DatabaseKind != "mongodb" {
+		return "", nil
+	}
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return "", err
+	}
+	if !HasMongoDatabase(vars, db.ID) {
+		return "", nil
+	}
+	resolved, _, err := m.Secrets.Resolve(ctx, os, envID, db.ID)
+	if err != nil {
+		return "", err
+	}
+	return resolved[MongoDatabaseKey], nil
+}
+
 // Credentials are the values generated for one environment.
 type Credentials struct {
 	User     string
@@ -111,17 +152,34 @@ func Generate(kind string) Credentials {
 const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 // Password returns n random alphanumeric characters (URL-safe, shell-safe, ~5.95 bits each).
+// From n >= 3 it holds at least one upper-case letter, one lower-case letter and one digit, so
+// an application's password policy accepts it; a draw without one is discarded and repeated
+// (about 1.5% of 24-character draws), which keeps the rest uniform.
 func Password(n int) string {
 	b := make([]byte, n)
 	max := big.NewInt(int64(len(alnum)))
-	for i := range b {
-		v, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			panic("databases: crypto/rand failed: " + err.Error())
+	for {
+		var upper, lower, digit bool
+		for i := range b {
+			v, err := rand.Int(rand.Reader, max)
+			if err != nil {
+				panic("databases: crypto/rand failed: " + err.Error())
+			}
+			c := alnum[v.Int64()]
+			b[i] = c
+			switch {
+			case c >= 'A' && c <= 'Z':
+				upper = true
+			case c >= 'a' && c <= 'z':
+				lower = true
+			default:
+				digit = true
+			}
 		}
-		b[i] = alnum[v.Int64()]
+		if n < 3 || upper && lower && digit {
+			return string(b)
+		}
 	}
-	return string(b)
 }
 
 // ServiceVariables are the variables stored on the database service (the image reads them).
@@ -134,7 +192,11 @@ func ServiceVariables(kind string, c Credentials) map[string]string {
 	case "redis":
 		return map[string]string{"REDIS_PASSWORD": c.Password}
 	case "mongodb":
-		return map[string]string{"MONGO_INITDB_ROOT_USERNAME": c.User, "MONGO_INITDB_ROOT_PASSWORD": c.Password, MongoReplicaKey: Password(64)}
+		vals := map[string]string{"MONGO_INITDB_ROOT_USERNAME": c.User, "MONGO_INITDB_ROOT_PASSWORD": c.Password, MongoReplicaKey: Password(64)}
+		if c.Database != "" {
+			vals[MongoDatabaseKey] = c.Database
+		}
+		return vals
 	case "libsql":
 		return libsqlServiceVariables(c)
 	}
@@ -154,7 +216,7 @@ func CredentialKeys(kind string) []string {
 	case "redis":
 		return []string{"REDIS_PASSWORD"}
 	case "mongodb":
-		return []string{"MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD"}
+		return []string{"MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", MongoDatabaseKey}
 	case "libsql":
 		return []string{LibSQLTokenKey}
 	}
@@ -195,7 +257,7 @@ func CredentialsFromEnv(kind string, env map[string]string) (Credentials, bool) 
 	case "redis":
 		c = Credentials{User: "default", Password: env["REDIS_PASSWORD"], Database: "0"}
 	case "mongodb":
-		c = Credentials{User: env["MONGO_INITDB_ROOT_USERNAME"], Password: env["MONGO_INITDB_ROOT_PASSWORD"], RootPassword: env["MONGO_INITDB_ROOT_PASSWORD"]}
+		c = Credentials{User: env["MONGO_INITDB_ROOT_USERNAME"], Password: env["MONGO_INITDB_ROOT_PASSWORD"], RootPassword: env["MONGO_INITDB_ROOT_PASSWORD"], Database: env[MongoDatabaseKey]}
 	case "libsql":
 		c = Credentials{Password: env[LibSQLTokenKey]}
 	default:
@@ -217,6 +279,17 @@ func CredentialsFromEnv(kind string, env map[string]string) (Credentials, bool) 
 func URL(kind, host string, c Credentials) string {
 	return InternalURL(kind, host, kinds[kind].Port, c)
 }
+
+// MongoDatabaseKey is the database service variable that names a MongoDB's application
+// database (the official image's own name for it). It is the marker of a MongoDB created with
+// one: databases from before it have no such variable, so their URLs keep naming no database
+// (their applications already wrote into whatever database that URL led to).
+const MongoDatabaseKey = "MONGO_INITDB_DATABASE"
+
+// MongoDatabasePlaceholder stands for the application database in a URL template: the name is
+// the (encrypted) value of the service's own MONGO_INITDB_DATABASE, which only the reveal
+// endpoint decrypts, so the connection view cannot print it.
+const MongoDatabasePlaceholder = "<MONGO_INITDB_DATABASE>"
 
 // MongoReplicaSet is the replica set every MongoDB member runs (mongoMemberScript).
 const MongoReplicaSet = "rs0"
@@ -271,7 +344,12 @@ func URLAt(kind, host string, port int, c Credentials) string {
 	case "redis":
 		return "redis://" + u + "@" + hp + "/0"
 	case "mongodb":
-		return "mongodb://" + u + "@" + hp + "/?authSource=admin"
+		// The root user authenticates against admin whatever database the URL names.
+		path := "/"
+		if c.Database != "" {
+			path += url.PathEscape(c.Database)
+		}
+		return "mongodb://" + u + "@" + hp + path + "?authSource=admin"
 	}
 	return ""
 }
@@ -763,6 +841,7 @@ func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *
 		return Credentials{}, err
 	}
 	c, ok := CredentialsFromEnv(kind, resolved)
+	c = c.serviceScoped(kind, vars, db.ID)
 	if !ok {
 		return Credentials{}, fmt.Errorf("the credentials of database %s are incomplete in %s: %w", db.Name, env.Name, core.ErrInvalid)
 	}
@@ -1359,7 +1438,11 @@ func ConnectionOf(kind string) Connection {
 
 // URLTemplate is URL for host:port with PasswordPlaceholder instead of the password, so it can
 // be shown (rule 3: the API never decrypts a variable). libSQL's URL has no credentials at all.
-func URLTemplate(kind, host string, port int) string {
+func URLTemplate(kind, host string, port int) string { return URLTemplateIn(kind, host, port, "") }
+
+// URLTemplateIn is URLTemplate for a MongoDB with an application database (database, from
+// MongoDatabaseKey's marker): the URL names it. "" keeps the URL of every other database.
+func URLTemplateIn(kind, host string, port int, database string) string {
 	c := ConnectionOf(kind)
 	hp := net.JoinHostPort(host, strconv.Itoa(port))
 	u := url.User(c.User).String() + ":" + PasswordPlaceholder
@@ -1373,7 +1456,13 @@ func URLTemplate(kind, host string, port int) string {
 	case "redis":
 		return "redis://" + u + "@" + hp + "/0"
 	case "mongodb":
-		return "mongodb://" + u + "@" + hp + "/?authSource=admin"
+		path := "/"
+		if database == MongoDatabasePlaceholder {
+			path += database
+		} else if database != "" {
+			path += url.PathEscape(database)
+		}
+		return "mongodb://" + u + "@" + hp + path + "?authSource=admin"
 	}
 	return ""
 }

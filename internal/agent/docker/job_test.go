@@ -41,6 +41,11 @@ func TestValidateJob(t *testing.T) {
 		"env key":    func(j *agentpb.RunJob) { j.Container.Env["A=B"] = "x" },
 		"label":      func(j *agentpb.RunJob) { j.Container.Labels[LabelInstance] = "ins_x" },
 		"image":      func(j *agentpb.RunJob) { j.Container.Image = "" },
+		"user":       func(j *agentpb.RunJob) { j.Container.User = "a;b c$(id)" },
+		"entrypoint": func(j *agentpb.RunJob) { j.Container.Entrypoint = []string{""} },
+		"config file": func(j *agentpb.RunJob) {
+			j.Container.ConfigFiles = []*agentpb.ContainerFile{{Path: "/proc/x", Content: []byte("x")}}
+		},
 	} {
 		j := validJob()
 		mut(j)
@@ -84,5 +89,21 @@ func TestJobCreateOptions(t *testing.T) {
 	}
 	if ep := o.NetworkingConfig.EndpointsConfig["berth-env_x"]; ep == nil || len(ep.Aliases) > 0 {
 		t.Fatalf("network %+v", o.NetworkingConfig)
+	}
+}
+
+// A job gets the service's user, entrypoint (the job's command becomes its arguments) and
+// config files, as `docker compose run` would.
+func TestJobCarriesServiceConfig(t *testing.T) {
+	j := validJob()
+	j.Container.User = "1000:1000"
+	j.Container.Entrypoint = []string{"/entry.sh"}
+	j.Container.ConfigFiles = []*agentpb.ContainerFile{{Path: "/app/config.yml", Content: []byte("a: b"), Mode: 0o444}}
+	if err := validateJob(j); err != nil {
+		t.Fatal(err)
+	}
+	o := jobCreateOptions(j, "", nil)
+	if o.Config.User != "1000:1000" || !slices.Equal(o.Config.Entrypoint, []string{"/entry.sh"}) || !slices.Equal(o.Config.Cmd, []string{"node", "x.js"}) {
+		t.Fatalf("user %q entrypoint %v cmd %v", o.Config.User, o.Config.Entrypoint, o.Config.Cmd)
 	}
 }

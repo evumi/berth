@@ -19,7 +19,7 @@ import {
 import { clean, defaultSchedule, describeSchedule, sameSchedule } from '@/lib/backup-schedule'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Backup, BackupRestore, BackupSchedule, BackupScheduleView, BackupStatus, DatabaseKind, DatabaseView, PitrRestore, ServiceBackupSettings } from '@/lib/types'
+import { ownVolumes, type Backup, type BackupRestore, type BackupSchedule, type BackupScheduleView, type BackupStatus, type DatabaseKind, type DatabaseView, type PitrRestore, type ServiceBackupSettings } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
@@ -120,7 +120,7 @@ function BackupsTab() {
   const isOwner = can(role, 'owner')
   const isDb = svc.source.type === 'database'
   const isPostgres = isDb && svc.source.database_kind === 'postgres'
-  const hasVolumes = (svc.volumes?.length ?? 0) > 0 && !svc.owner_service_id
+  const hasVolumes = ownVolumes(svc).length > 0 && !svc.owner_service_id
   const isBackupable = isDb || hasVolumes
 
   const tabs = React.useMemo<ServiceBackupTab[]>(

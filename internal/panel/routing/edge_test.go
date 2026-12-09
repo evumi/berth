@@ -5,6 +5,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -190,4 +191,98 @@ func TestRenderEdgeHealthTimeout(t *testing.T) {
 	if got["shop.example.org"] != 10 || got["web-pr-1.acme.preview.example.com"] != 10 || got["api.example.org"] != 0 {
 		t.Fatalf("timeouts %v", got)
 	}
+}
+
+// Health checks (Traefik's and the edge's) send the service's public hostname as Host, the
+// same one the agent's probe uses, so an app that validates Host keeps its backends.
+func TestRenderHealthCheckHost(t *testing.T) {
+	in := edgeInput()
+	r, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, h := range r.Edge.Hosts {
+		if !h.Wake {
+			got[h.Host] = h.HealthHost
+		}
+	}
+	if got["shop.example.org"] != "shop.example.org" || got["web-pr-1.acme.preview.example.com"] != "web-pr-1.acme.preview.example.com" || got["api.example.org"] != "" {
+		t.Fatalf("edge health hosts %v", got)
+	}
+
+	// Traefik's check: the production web service has a custom domain, the preview one a generated host.
+	in = edgeInput()
+	in.Edge = nil
+	for _, env := range []string{"env_prod", "env_pr1"} {
+		want := map[string]string{"env_prod": "shop.example.org", "env_pr1": "web-pr-1.acme.preview.example.com"}[env]
+		out, err := Render(in, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(out.YAML), "hostname: "+want+"\n") {
+			t.Errorf("%s: traefik health check lacks hostname %s:\n%s", env, want, out.YAML)
+		}
+	}
+	if strings.Contains(string(mustRender(t, in).YAML), "hostname: api.example.org") {
+		t.Errorf("a service without a health path has no check, so no hostname")
+	}
+
+	// A wildcard domain is no Host a request carries: no hostname.
+	in.Domains = []core.Domain{{ID: "dom_w", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_prod", Hostname: "*.example.org"}}
+	if strings.Contains(string(mustRender(t, in).YAML), "hostname:") {
+		t.Error("wildcard domain became a health check hostname")
+	}
+
+	// Uppercase custom domain is lowercased before validation and emitted in lowercase.
+	in.Domains = []core.Domain{{ID: "dom_up", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_prod", Hostname: "Shop.Example.ORG"}}
+	if !strings.Contains(string(mustRender(t, in).YAML), "hostname: shop.example.org\n") {
+		t.Fatalf("uppercase domain not lowercased in health check:\n%s", mustRender(t, in).YAML)
+	}
+
+	// Adding a new custom domain AFTER live instances started keeps probing the older concrete
+	// domain until the service redeploys, avoiding an immediate Traefik 503 outage.
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	in = edgeInput()
+	in.Edge = nil
+	for idx := range in.Instances {
+		in.Instances[idx].CreatedAt = t0.Add(10 * time.Minute)
+	}
+	in.Domains = []core.Domain{
+		{ID: "dom_gen", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_prod", Hostname: "web.apps.example.com", Generated: true, CreatedAt: t0},
+		{ID: "dom_new", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_prod", Hostname: "brandnew.example.org", CreatedAt: t0.Add(20 * time.Minute)},
+	}
+	beforeRedeploy := string(mustRender(t, in).YAML)
+	if !strings.Contains(beforeRedeploy, "hostname: web.apps.example.com\n") || strings.Contains(beforeRedeploy, "hostname: brandnew.example.org\n") {
+		t.Fatalf("expected older concrete domain before redeploy:\n%s", beforeRedeploy)
+	}
+	// After redeploy, live instances are newer than the new custom domain, so Traefik switches to it.
+	for idx := range in.Instances {
+		in.Instances[idx].CreatedAt = t0.Add(30 * time.Minute)
+	}
+	afterRedeploy := string(mustRender(t, in).YAML)
+	if !strings.Contains(afterRedeploy, "hostname: brandnew.example.org\n") {
+		t.Fatalf("expected new custom domain after redeploy:\n%s", afterRedeploy)
+	}
+
+	// gRPC health checks omit followRedirects in YAML while HTTP checks keep followRedirects: false.
+	grpcIn := Input{
+		Now:       now,
+		Instances: []core.Instance{{ID: "i1", ServiceID: "svc_g", EnvironmentID: "env_prod", DeploymentID: "d1", State: core.InstanceHealthy, Weight: 100, BackendAddr: "10.0.0.1:50051", Kind: core.ServiceGRPC}},
+		Services:  map[string]core.Service{"svc_g": {ID: "svc_g", Kind: core.ServiceGRPC, Port: 50051, Public: true}},
+		Domains:   []core.Domain{{ID: "dom_g", OrgID: "org1", ServiceID: "svc_g", EnvironmentID: "env_prod", Hostname: "grpc.example.org"}},
+	}
+	grpcYAML := string(mustRender(t, grpcIn).YAML)
+	if strings.Contains(grpcYAML, "followRedirects") {
+		t.Fatalf("gRPC health check unexpectedly emitted followRedirects:\n%s", grpcYAML)
+	}
+}
+
+func mustRender(t *testing.T, in Input) *Rendered {
+	t.Helper()
+	r, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

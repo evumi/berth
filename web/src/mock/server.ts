@@ -41,6 +41,8 @@ import { NOTIFY_EVENTS } from '@/lib/types'
 import type { BackupSchedule, ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, OrgVariable, OrgVariableInput, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
+import { utf8Length } from '@/lib/dotenv'
+import { validVarKey } from '@/lib/form'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
 
 const BASE = '/api/v1'
@@ -324,7 +326,7 @@ on('PATCH', '/orgs/:org/projects/:p', (m, b) => {
   if (b.preview_copy_keys !== undefined) {
     const keys = b.preview_copy_keys as string[]
     if (keys.length > 200) return err(422, 'invalid', 'at most 200 keys', 'preview_copy_keys')
-    const bad = keys.find((k) => !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) || k.toUpperCase().startsWith('BERTH_'))
+    const bad = keys.find((k) => !validVarKey(k))
     if (bad) return err(422, 'invalid', `invalid variable key "${bad}"`, 'preview_copy_keys')
     b.preview_copy_keys = [...new Set(keys)].sort()
   }
@@ -1872,7 +1874,7 @@ on('GET', '/orgs/:org/environments/:env/variables', (m) =>
 )
 on('PUT', '/orgs/:org/environments/:env/variables', (m, b: { items: VariableInput[] }) => {
   for (const it of b.items) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(it.key) || it.key.toUpperCase().startsWith('BERTH_')) return err(422, 'invalid', `bad key ${it.key}`, 'key')
+    if (!validVarKey(it.key)) return err(422, 'invalid', `bad key ${it.key}`, 'key')
     if (!it.value) return err(422, 'invalid', `value required for ${it.key}`, 'value')
   }
   for (const it of b.items) {
@@ -1889,6 +1891,24 @@ on('PUT', '/orgs/:org/environments/:env/variables', (m, b: { items: VariableInpu
     else F.variables.push({ ...row, id: rid('var'), environment_id: m[2]! })
   }
   return json(200, { items: [] })
+})
+// Config files: metadata only, like variables; the mock keeps nothing but the size.
+const mockFiles: Array<{ id: string; environment_id: string; service_id: string; path: string; mode: number; uid: number; gid: number; size: number; updated_at: string; updated_by: string }> = []
+on('GET', '/orgs/:org/environments/:env/services/:svc/files', (m) => list(mockFiles.filter((f) => f.environment_id === m[2] && f.service_id === m[3])))
+on('PUT', '/orgs/:org/environments/:env/services/:svc/files', (m, b: { path: string; content: string; mode?: number; uid?: number; gid?: number }) => {
+  if (!b.path?.startsWith('/') || /^\/(proc|sys|dev)(\/|$)/.test(b.path)) return err(422, 'invalid', 'bad path', 'path')
+  const ex = mockFiles.find((f) => f.environment_id === m[2] && f.service_id === m[3] && f.path === b.path)
+  const row = { path: b.path, mode: b.mode ?? 0o444, uid: b.uid ?? 0, gid: b.gid ?? 0, size: utf8Length(b.content ?? ''), updated_at: new Date().toISOString(), updated_by: ME }
+  if (ex) { Object.assign(ex, row); return json(200, ex) }
+  const f = { ...row, id: rid('sfl'), environment_id: m[2]!, service_id: m[3]! }
+  mockFiles.push(f)
+  return json(200, f)
+})
+on('DELETE', '/orgs/:org/environments/:env/services/:svc/files/:file', (m) => {
+  const i = mockFiles.findIndex((x) => x.id === m[4] && x.environment_id === m[2] && x.service_id === m[3])
+  if (i < 0) return err(404, 'not_found', 'file not found')
+  mockFiles.splice(i, 1)
+  return json(204, undefined)
 })
 on('DELETE', '/orgs/:org/variables/:v', (m) => {
   const i = F.variables.findIndex((x) => x.id === m[2])
@@ -1948,7 +1968,7 @@ const writeOrgVar = (v: MockOrgVar, b: OrgVariableInput) => {
 }
 on('POST', '/orgs/:org/org-variables', (m, b: OrgVariableInput) => {
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
-  if (!b.key || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(b.key) || /^berth_/i.test(b.key)) return err(422, 'invalid', 'bad key', 'key')
+  if (!b.key || !validVarKey(b.key)) return err(422, 'invalid', 'bad key', 'key')
   if (b.value === undefined) return err(422, 'invalid', 'value is required', 'value')
   let v = orgVars.find((x) => x.org === m[1] && x.key === b.key)
   const created = !v
@@ -2166,6 +2186,40 @@ on('GET', '/orgs/:org/services/:s/instances', (m, _b, url) => {
         }
       }),
   )
+})
+
+// Engine-reported diagnostics of an instance (docs/API.md "Instance diagnostics").
+on('GET', '/orgs/:org/instances/:i/diagnostics', (m) => {
+  const ins = F.instances.find((i) => i.id === m[2] && i.org_id === m[1])
+  if (!ins) return err(404, 'not_found', 'instance not found')
+  const node = F.nodes.find((n) => n.id === ins.node_id)
+  if (!node || node.status !== 'online') return err(503, 'node_offline', 'the instance\'s node is offline')
+  const svc = F.services.find((x) => x.id === ins.service_id)
+  return json(200, {
+    collected_at: new Date().toISOString(),
+    state: 'running',
+    started_at: ins.created_at,
+    restart_count: 1,
+    exit_code: 137,
+    finished_at: ins.created_at,
+    exit_message: `Instance ${ins.id} was killed (exit code 137, usually out of memory; its container memory limit is 512 MB).`,
+    oom_killed: false,
+    image: svc?.source?.image ?? 'ghcr.io/example/app:1.0',
+    image_id: 'sha256:5f1c0d3a9b7e4c2d8a6f1e0b3c5d7a9e1b2c4d6f8a0b1c3d5e7f9a1b3c5d7e9f',
+    repo_digests: ['ghcr.io/example/app@sha256:9a8b7c6d5e4f30211a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081'],
+    entrypoint: ['/app/server'],
+    command: ['--config', '/app/config.yml', '--token', '***'],
+    runtime: 'runsc',
+    mounts: [
+      { target: '/app/data', kind: 'volume', name: 'berth-vol-app-data', read_only: false, size_bytes: 48_234_496 },
+      { target: '/var/cache', kind: 'anonymous_volume', read_only: false },
+      { target: '/tmp', kind: 'tmpfs', read_only: false },
+    ],
+    ports: [{ container_port: 3456, protocol: 'tcp', host_port: 32768 }],
+    memory_usage_bytes: 301_989_888,
+    memory_limit_bytes: 536_870_912,
+    cpu_milli: 40,
+  })
 })
 
 // ---------- metrics ----------
@@ -3411,8 +3465,8 @@ on('POST', '/orgs/:org/projects/:p/dependencies', (m, b) => {
   if (src.source.type === 'database' || dst.source.type === 'database') return err(422, 'invalid', 'use database links for database services', 'target_service_id')
   const envKey = typeof b?.env_key === 'string' ? b.env_key.trim() : ''
   if (envKey) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(envKey) || envKey.toUpperCase().startsWith('BERTH_')) {
-      return err(422, 'invalid', 'keys match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_', 'env_key')
+    if (!validVarKey(envKey)) {
+      return err(422, 'invalid', 'keys match ^[A-Za-z_][A-Za-z0-9_.-]{0,127}$ and must not start with BERTH_', 'env_key')
     }
     if (dst.kind === 'static') {
       return err(422, 'invalid', 'static services have no internal container address', 'env_key')

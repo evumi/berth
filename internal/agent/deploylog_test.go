@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -258,5 +260,87 @@ func TestCheckHealthOutputCaps(t *testing.T) {
 				t.Fatalf("%d lines, want %d live + note + 50 tail", len(lines), tc.wantLive)
 			}
 		})
+	}
+}
+
+func TestRunContainerRedactorKeepsNonEnvStrictAndRedactsFiles(t *testing.T) {
+	red := runContainerRedactor(&agentpb.RunContainer{
+		Redact:       []string{"abcd12"},
+		RegistryAuth: &agentpb.RegistryAuth{Password: "regp99"},
+		Files:        []*agentpb.ContainerFile{{Path: "/etc/berth-tls/key", Content: []byte("filek7")}},
+		Env:          map[string]string{"APP_TAG": "abcd12", "REG_TAG": "regp99", "KEY_TAG": "filek7", "MODE_TAG": "wxyz89"},
+	})
+	// Non-env secrets stay strict substring patterns even when coinciding with short non-secret env vars.
+	if got := red.String("xabcd12y xregp99y xfilek7y"); got != "x***y x***y x***y" {
+		t.Fatalf("non-env strict secret downgraded: %q", got)
+	}
+	// Env-only short non-secret stays whole-token only.
+	if got := red.String("xwxyz89y wxyz89"); got != "xwxyz89y ***" {
+		t.Fatalf("token-only env secret mishandled: %q", got)
+	}
+}
+
+type restartFakeRuntime struct {
+	fakeRuntime
+	restarted atomic.Bool
+	logCalls  atomic.Int32
+}
+
+func (r *restartFakeRuntime) ContainerRunning(context.Context, string) (bool, string, error) {
+	if r.restarted.Load() {
+		return true, "", nil
+	}
+	return false, "exited (exit code 0)", nil
+}
+
+func (r *restartFakeRuntime) RestartCleanExit(context.Context, string) (bool, error) {
+	if r.restarted.CompareAndSwap(false, true) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (r *restartFakeRuntime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(docker.LogLine)) error {
+	call := r.logCalls.Add(1)
+	t0 := time.Unix(1000, 100)
+	if call == 1 {
+		emit(docker.LogLine{At: t0, Data: []byte("first-run setup complete\n")})
+		return nil // simulate follow ending when the container exited 0
+	}
+	// Simulate Docker replaying the second containing t0, plus the new post-restart line.
+	emit(docker.LogLine{At: t0, Data: []byte("first-run setup complete\n")})
+	emit(docker.LogLine{At: t0.Add(200 * time.Millisecond), Data: []byte("post-restart server ready\n")})
+	<-ctx.Done()
+	return nil
+}
+
+func TestCheckHealthReconnectsLogsAfterCleanExitRestart(t *testing.T) {
+	rt := &restartFakeRuntime{}
+	s := newSink()
+	d := newTestDispatcher(t, &rt.fakeRuntime, s)
+	d.rt = rt
+	d.health = &health.Checker{State: rt, Unit: 10 * time.Millisecond}
+	ctx := context.Background()
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "hr", Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{
+		BackendAddr: healthyBackend(t), Path: "/", ContainerId: "c1",
+		StreamOutput: true, RestartExited: true, HealthyThreshold: 1, StartTimeoutSeconds: 50,
+	}}})
+	r := s.nextResult(t, "hr")
+	if !r.GetHealth().GetHealthy() {
+		t.Fatalf("health: %+v", r)
+	}
+	lines, eofFirst := deployChunks(t, s, "hr")
+	all := strings.Join(lines, "")
+	if !eofFirst {
+		t.Fatal("expected EOF before result")
+	}
+	if strings.Count(all, "first-run setup complete\n") != 1 {
+		t.Fatalf("first-run log missing or duplicated:\n%s", all)
+	}
+	if !strings.Contains(all, "[berth] Container exited") {
+		t.Fatalf("missing restart notice:\n%s", all)
+	}
+	if !strings.Contains(all, "post-restart server ready\n") {
+		t.Fatalf("missing post-restart logs after reconnect:\n%s", all)
 	}
 }

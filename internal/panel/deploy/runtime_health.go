@@ -180,9 +180,9 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	}
 	request := &agentpb.RecoverContainer{
 		InstanceId: i.ID, ContainerId: i.ContainerID, InspectOnly: true, GraceSeconds: int32(max(svc.StopGrace, 1)),
-		Health: HealthProbe(svc, i, &agentpb.CheckHealth{ContainerId: i.ContainerID, BackendAddr: i.BackendAddr,
+		Health: WithProbeHost(ctx, os, svc, i.EnvironmentID, HealthProbe(svc, i, &agentpb.CheckHealth{ContainerId: i.ContainerID, BackendAddr: i.BackendAddr,
 			Path: svc.Health.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout), HealthyThreshold: threshold,
-			StartTimeoutSeconds: int32(max(2*timeout, 4))}),
+			StartTimeoutSeconds: int32(max(2*timeout, 4))})),
 	}
 	call := func() (*agentpb.CommandResult, error) {
 		cctx, cancel := context.WithTimeout(ctx, time.Duration(int(request.Health.StartTimeoutSeconds)+int(request.GraceSeconds)+15)*time.Second)
@@ -201,7 +201,12 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		r.unhealthySince = time.Time{}
 		r.nextRestart = time.Time{}
 		r.failures, r.holding = 0, false
+		r.exhausted = false
+		r.spentReason = ""
+		r.attempts = nil
+		r.reasonKind = reasonNone
 		o.recoverMu.Unlock()
+		o.setHealthReason(ctx, os, i, "") // passing again: the console shows it healthy
 		// A background service (no port) has no traffic to restore.
 		if i.Weight == 0 && i.BackendAddr != "" {
 			if weight <= 0 {
@@ -230,13 +235,35 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	due := now.Sub(r.unhealthySince) >= time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second && !now.Before(r.nextRestart)
 	stopped = r.stopped
 	failures := r.failures
+	spent := r.spentReason
 	o.recoverMu.Unlock()
+	reason := func(last bool) string {
+		if spent != "" && !stopped {
+			return spent // the budget ran out: that is what the operator must act on
+		}
+		if !stopped {
+			o.recoverMu.Lock()
+			if cur := o.recoveries[i.ID]; cur == r && cur.reasonKind == reasonNone {
+				cur.reasonKind = reasonProbeFailed
+			}
+			o.recoverMu.Unlock()
+		}
+		return runtimeFailureReason(outcome, stopped, last)
+	}
+	if i.Weight == 0 || i.BackendAddr == "" || stopped {
+		// Not routed (a background service, or one already withdrawn), or stopped outside
+		// Berth: nothing else tells the console.
+		o.setHealthReason(ctx, os, i, reason(false))
+	}
 	if i.Weight > 0 && i.BackendAddr != "" {
 		if withdraw, last := o.shouldWithdraw(ctx, os, *i, outcome, failures, due); !withdraw {
 			o.recoverMu.Lock()
 			report := last && !r.holding
 			r.holding = r.holding || report
 			o.recoverMu.Unlock()
+			if last {
+				o.setHealthReason(ctx, os, i, reason(true))
+			}
 			if report {
 				o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is failing runtime health checks (%s) but is the last replica serving traffic; it keeps its traffic and the ingress health check decides per backend. Berth restarts it if it does not recover.", i.ID, outcome))
 			}
@@ -244,6 +271,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 			if ctx.Err() != nil || os.UpdateInstanceRouting(ctx, i.ID, core.InstanceHealthy, core.InstanceHealthy, 0) != nil {
 				return
 			}
+			o.setHealthReason(ctx, os, i, reason(false))
 			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed runtime health checks (%s); traffic withdrawn. Berth will verify recovery before restoring it.", i.ID, outcome))
 			o.settleRoutes()
 		}
@@ -251,17 +279,21 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if stopped || !due || outcome == "restarting" || ctx.Err() != nil {
 		return
 	}
-	n, ok, report := o.reserveAttempt(i.ID)
+	n, ok, report := o.reserveAttempt(i.ID, false)
 	if !ok {
 		if report {
 			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is still unhealthy: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.", i.ID, n, o.cfg.RecoverWindow))
+			o.setSpentReason(ctx, os, i, fmt.Sprintf("%s Automatic restarts stopped after %d attempts within %s; redeploy the service to start it again.", runtimeFailureReason(outcome, stopped, false), n, o.cfg.RecoverWindow))
 		}
 		return
 	}
 	request.InspectOnly = false // agent rechecks health under the instance lock before restarting
+	// The engine's restart emits a stop event: it is Berth's, not an operator's.
+	o.markRestarting(i.NodeID, i.ID, i.ContainerID, o.cfg.Now().Add(time.Duration(int(request.Health.StartTimeoutSeconds)+int(request.GraceSeconds)+15)*time.Second+restartWindow))
 	result, err = call()
+	o.markRestarting(i.NodeID, i.ID, i.ContainerID, o.cfg.Now().Add(restartWindow))
 	o.recoverMu.Lock()
-	r.nextRestart = o.cfg.Now().Add(max(o.recoveryDelayUnlocked(r), time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second))
+	r.nextRestart = o.cfg.Now().Add(max(o.recoveryDelayLocked(r), time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second))
 	o.recoverMu.Unlock()
 	if err != nil {
 		o.refundAttempt(i.ID)
@@ -278,16 +310,6 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	}
 }
 
-func (o *Orchestrator) recoveryDelayUnlocked(r *recovery) time.Duration {
-	d := o.cfg.RecoverGrace
-	for _, at := range r.attempts {
-		if o.cfg.Now().Sub(at) < o.cfg.RecoverWindow {
-			d *= 4
-		}
-	}
-	return d
-}
-
 // UnhealthyInstances returns, by instance id, when runtime health checks of each instance
 // that is failing them started failing (alerting). The state lives in this process only, so
 // it starts empty after a panel restart.
@@ -301,4 +323,20 @@ func (o *Orchestrator) UnhealthyInstances() map[string]time.Time {
 		}
 	}
 	return out
+}
+
+// runtimeFailureReason is the short text the instance shows while a runtime check fails. last:
+// the instance keeps its traffic only because it is its service's last routed replica.
+func runtimeFailureReason(outcome string, stopped, last bool) string {
+	switch {
+	case stopped:
+		return "Stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it."
+	case outcome == "exited":
+		return "The container is not running."
+	case outcome == "restarting":
+		return "The container is restarting."
+	case last:
+		return "The container runs but fails its runtime health check; it keeps its traffic only as the last replica serving."
+	}
+	return "The container runs but fails its runtime health check, so its traffic was withdrawn."
 }

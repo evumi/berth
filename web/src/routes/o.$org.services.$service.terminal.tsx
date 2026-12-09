@@ -3,7 +3,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Terminal, type TerminalHandle } from '@wterm/react'
 import type { GhosttyCore } from '@wterm/ghostty'
-import { Link2Off, Lock, Plug, RotateCw, ServerOff, SquareTerminal } from 'lucide-react'
+import { Activity, Link2Off, Lock, Plug, RotateCw, ServerOff, SquareTerminal } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { canUseTerminal, openTerminal, type Shell, type TerminalErrorCode, type TerminalSession } from '@/lib/terminal'
 import { loadTerminalCore } from '@/lib/terminal-core'
@@ -15,6 +15,7 @@ import { useT } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
 import { useEffectiveProjectRole } from '@/components/shell'
 import { Dot } from '@/components/common'
+import { InstanceDiagnosticsView } from '@/components/instance-diagnostics'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
 import { Card, Tile } from '@/components/ui/card'
@@ -37,8 +38,8 @@ function TerminalTab() {
       </Card>
     )
   }
-  // A new environment is a new picker and a new session.
-  return <TerminalPanel key={env.id} org={org} service={svc.id} env={env.id} />
+  // A new service or environment is a new picker and a new session.
+  return <TerminalPanel key={`${svc.id}:${env.id}`} org={org} service={svc.id} env={env.id} />
 }
 
 type Phase = 'idle' | 'connecting' | 'open' | 'exited' | 'error' | 'closed'
@@ -61,6 +62,8 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
   const instance: ServiceInstance | undefined =
     instances.find((i) => i.id === picked) ?? instances.find((i) => i.node_online) ?? instances[0]
 
+  // The diagnostics view needs no shell; it is offered beside the terminal and where no_shell ends a session.
+  const [showDiag, setShowDiag] = React.useState(false)
   const [phase, setPhase] = React.useState<Phase>('idle')
   const [attempt, setAttempt] = React.useState(0)
   const [mounted, setMounted] = React.useState(false) // the session of this attempt started
@@ -103,7 +106,10 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
     session.current?.close()
     session.current = null
   }, [])
-  React.useEffect(() => stop, [stop])
+  React.useEffect(() => () => {
+    stop()
+    sessionInstance.current = undefined
+  }, [stop])
 
   // The cursor is kept through a resize (lib/terminal-cursor). The mark has to be taken before
   // the terminal resizes its grid, so this observer is created first: observers of one element
@@ -199,12 +205,14 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
 
   function disconnect() {
     stop()
+    sessionInstance.current = undefined
     setPhase('closed')
   }
 
   const active = phase === 'connecting' || phase === 'open'
   const showTerm = mounted && core !== null
   const shown = sessionInstance.current ?? instance
+  const diagInstance = (active ? sessionInstance.current : undefined) ?? instance
 
   if (instancesQ.isPending) return <Skeleton className="h-64 w-full rounded-xl" />
   if (!instances.length && !active && !mounted) {
@@ -238,7 +246,10 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           aria-label={t.terminal.instance}
           value={instance?.id ?? ''}
           disabled={active}
-          onChange={(e) => setPicked(e.target.value)}
+          onChange={(e) => {
+            sessionInstance.current = undefined
+            setPicked(e.target.value)
+          }}
           className="sm:w-72"
         >
           {instances.map((i) => (
@@ -246,7 +257,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
               {shortId(i.id)} · {i.node_name || shortId(i.node_id)}
               {i.role ? ` · ${t.cluster[i.role]}${i.member !== undefined ? ` #${i.member}` : ''}` : ''}
               {i.node_online ? '' : ` (${t.terminal.nodeOffline})`}
-              {i.node_online && i.state === 'healthy' && i.routed === false ? ` (${t.terminal.notServing})` : ''}
+              {i.node_online && i.state === 'healthy' && (i.routed === false || i.health_reason) ? ` (${i.health_reason ? t.deployments.instanceUnhealthy : t.terminal.notServing})` : ''}
             </option>
           ))}
         </NativeSelect>
@@ -257,6 +268,10 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           <option value="ash">/bin/ash</option>
         </NativeSelect>
         <div className="flex gap-2 sm:ml-auto">
+          <Button variant="outline" className="bg-surface" onClick={() => setShowDiag((v) => !v)} disabled={!diagInstance} aria-pressed={showDiag} data-testid="diagnostics-toggle">
+            <Activity />
+            {showDiag ? t.diagnostics.hide : t.diagnostics.open}
+          </Button>
           {active ? (
             <>
               <Button variant="outline" className="bg-surface" onClick={connect}>
@@ -349,7 +364,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           {!showTerm && (
             <div className="absolute inset-0 grid place-items-center p-6 text-center">
               {phase === 'error' && error && !mounted ? (
-                <ErrorPanel code={error} onRetry={connect} />
+                <ErrorPanel code={error} onRetry={connect} onDiagnostics={() => setShowDiag(true)} />
               ) : phase === 'idle' ? (
                 <EmptyState icon={SquareTerminal} title={t.terminal.idle} body={t.terminal.pickHint} className="p-0" />
               ) : (
@@ -377,11 +392,19 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
         )}
       </div>
       <p className="font-desc text-xs text-description">{t.terminal.limits}</p>
+      {showDiag && diagInstance && (
+        <InstanceDiagnosticsView
+          key={diagInstance.id}
+          org={org}
+          instanceId={diagInstance.id}
+          noShell={phase === 'error' && error === 'no_shell' && sessionInstance.current?.id === diagInstance.id}
+        />
+      )}
     </div>
   )
 }
 
-function ErrorPanel({ code, onRetry }: { code: TerminalErrorCode; onRetry: () => void }) {
+function ErrorPanel({ code, onRetry, onDiagnostics }: { code: TerminalErrorCode; onRetry: () => void; onDiagnostics: () => void }) {
   const t = useT()
   const Icon = code === 'node_offline' || code === 'unavailable' ? ServerOff : code === 'forbidden' ? Lock : Link2Off
   return (
@@ -390,10 +413,18 @@ function ErrorPanel({ code, onRetry }: { code: TerminalErrorCode; onRetry: () =>
         <Icon strokeWidth={1.8} />
       </Tile>
       <p className="font-desc text-base text-[var(--tty-fg)]">{t.terminal.errors[code]}</p>
-      <Button size="sm" variant="secondary" onClick={onRetry}>
-        <RotateCw />
-        {t.common.retry}
-      </Button>
+      <div className="flex flex-wrap justify-center gap-2">
+        {code === 'no_shell' && (
+          <Button size="sm" variant="primary" onClick={onDiagnostics} data-testid="no-shell-diagnostics">
+            <Activity />
+            {t.terminal.diagnosticsFromError}
+          </Button>
+        )}
+        <Button size="sm" variant="secondary" onClick={onRetry}>
+          <RotateCw />
+          {t.common.retry}
+        </Button>
+      </div>
     </div>
   )
 }

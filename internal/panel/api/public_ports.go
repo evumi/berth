@@ -399,6 +399,10 @@ func (s *server) putPublicPorts(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	if err := directPortExtraConflict("ports", svc, next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	// Enforce direct-mode service constraints.
 	if hasDirect {
 		if svc.Replicas > 1 {

@@ -45,6 +45,9 @@ func (s *server) backupableService(r *http.Request) (*core.Service, error) {
 		return nil, err
 	}
 	if !backups.IsBackupable(svc) {
+		if svc.SharesVolumes() {
+			return nil, invalid("", "this service's volumes are shared from another service and are backed up with it; back up that service")
+		}
 		return nil, invalid("", "only database services or services with named volumes support backups")
 	}
 	return svc, nil

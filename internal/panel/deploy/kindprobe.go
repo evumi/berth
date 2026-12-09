@@ -1,9 +1,12 @@
 package deploy
 
 import (
+	"context"
+
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Probe names the agent understands for the service kinds (internal/agent/health).
@@ -30,6 +33,10 @@ func HealthProbe(svc *core.Service, inst *core.Instance, req *agentpb.CheckHealt
 	case inst.ServiceKind() == core.ServiceBackground:
 		// Without health.command: if a TCP public port populated BackendAddr, TCP dial probe it
 		// (clear HTTP Path so agent health checker performs TCP connect). Otherwise probed() is false.
+		req.Probe, req.Path = "", ""
+	case inst.Member == databases.ProxyMember && svc != nil && svc.Source.DatabaseKind == "postgres":
+		// PgBouncer does not know the engine probe's login user and logs "no such user" for
+		// every check: a TCP connect is all the pooler can answer.
 		req.Probe, req.Path = "", ""
 	default:
 		req.Probe, req.ProbePasswordEnv = databases.HealthProbe(svc)
@@ -72,4 +79,19 @@ func withHealthcheck(svc *core.Service, req *agentpb.RunContainer) {
 	// Failures in the start period do not count against Docker's retries; the deploy waits
 	// start_timeout_seconds for "healthy", so the two windows match.
 	req.HealthcheckStartPeriodSeconds = int32(max(svc.Health.StartTimeoutSecs, 1))
+}
+
+// WithProbeHost sets the Host header of an HTTP probe to the service's public hostname in the
+// environment (the host of BERTH_PUBLIC_URL), so an app that checks Host becomes healthy. It
+// does nothing for TCP, engine, gRPC and container probes, and for a service without a domain
+// (the agent then sends the backend address as before). Call it after HealthProbe. An agent
+// without CheckHealth.host ignores it; an older panel sends none: both mean the old behaviour.
+func WithProbeHost(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, req *agentpb.CheckHealth) *agentpb.CheckHealth {
+	if svc == nil || !svc.Public || req.GetProbe() != "" || req.GetPath() == "" {
+		return req
+	}
+	if domains, err := os.Domains(ctx, svc.ID, envID); err == nil {
+		req.Host = core.PublicHostname(svc, envID, domains)
+	}
+	return req
 }

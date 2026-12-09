@@ -66,7 +66,7 @@ import {
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { normalizeRole, type Me, type OrgMembership, type ProjectRole, type Role } from '@/lib/types'
+import { normalizeRole, ownVolumes, type Me, type OrgMembership, type ProjectRole, type Role } from '@/lib/types'
 import {
   can,
   canAccessSandboxes,
@@ -916,7 +916,7 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const router = useRouter()
   const isWorker = svc?.source.type === 'worker'
   const otelActive = svc ? serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled) : false
-  const hasVolumes = (svc?.volumes?.length ?? 0) > 0 && !svc?.owner_service_id
+  const hasVolumes = !!svc && ownVolumes(svc).length > 0 && !svc.owner_service_id
   const isBackupable = !!isDb || hasVolumes
   const tabAllowed = React.useCallback((tab: (typeof ALL_TABS)[number]) => {
     if (!('member' in tab)) return true

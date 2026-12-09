@@ -238,7 +238,7 @@ function PlanRow({ it }: { it: PlanItem }) {
   return (
     <li className="flex min-w-0 flex-col gap-1 py-2.5" data-testid={`plan-${it.kind}-${it.name}`}>
       <div className="flex min-w-0 items-center gap-2">
-        <span className="w-16 shrink-0 font-desc text-xs text-description">{x.kind[it.kind]}</span>
+        <span className="w-24 shrink-0 font-desc text-xs text-description">{x.kind[it.kind]}</span>
         <Mono className="min-w-0 flex-1 truncate text-sm text-title">{itemLabel(it)}</Mono>
         <Badge tone={tone[it.status]}>{x.status[it.status]}</Badge>
         <span className="w-16 shrink-0 text-right font-desc text-xs text-subtitle">{x.action[it.action]}</span>

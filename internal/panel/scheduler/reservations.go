@@ -27,12 +27,16 @@ func (s *Scheduler) SetReservationStore(st store.Store) { s.reservationStore = s
 func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources core.Resources, only, replace []string, together bool) ([]core.Node, func(string, func() error) (bool, error), error) {
 	s.reservationMu.Lock()
 	defer s.reservationMu.Unlock()
+	return s.reservePlace(ctx, replicas, resources, only, replace, together)
+}
+
+func (s *Scheduler) reservePlace(ctx context.Context, replicas int, resources core.Resources, only, replace []string, together bool) ([]core.Node, func(string, func() error) (bool, error), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	if s.reservationStore == nil {
 		if together && replicas > 1 {
-			first, err := s.Place(ctx, 1, resources.MemoryRequest(), only)
+			first, err := s.Place(ctx, 1, resources.MemoryRequest()*replicas, only)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -122,6 +126,7 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 		allowed[id] = true
 	}
 	var nodes []core.Node
+	memNeed := resources.MemoryRequest()
 	count := 1
 	if together {
 		count = replicas
@@ -142,13 +147,21 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 					best = i
 					continue
 				}
-				b := ws[best].Node
-				if rs.less(c.Node, b, h.pending[c.Node.ID]+existing[c.Node.ID], h.pending[b.ID]+existing[b.ID], c.FreeMB, ws[best].FreeMB) {
+				b := ws[best]
+				sa := candidateScore{
+					nodeID: c.Node.ID, count: h.pending[c.Node.ID] + existing[c.Node.ID], free: c.FreeMB,
+					fit: c.FreeMB >= memNeed*count, lowDisk: c.LowDisk, prefer: c.Prefer,
+				}
+				sb := candidateScore{
+					nodeID: b.Node.ID, count: h.pending[b.Node.ID] + existing[b.Node.ID], free: b.FreeMB,
+					fit: b.FreeMB >= memNeed*count, lowDisk: b.LowDisk, prefer: b.Prefer,
+				}
+				if rs.less(c.Node, b.Node, sa, sb) {
 					best = i
 				}
 				continue
 			}
-			if best < 0 || h.pending[c.Node.ID] < h.pending[ws[best].Node.ID] || h.pending[c.Node.ID] == h.pending[ws[best].Node.ID] && c.FreeMB > ws[best].FreeMB {
+			if best < 0 || reserveBetter(c, ws[best], h.pending[c.Node.ID], h.pending[ws[best].Node.ID], memNeed*count) {
 				best = i
 			}
 		}
@@ -202,4 +215,17 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 		}
 		return true, nil
 	}, nil
+}
+
+// reserveBetter orders candidates without regions: fewest copies first (spreading), then a node
+// with room for the memory request, a disk that is not low, the node that runs the service, the
+// most free memory, and finally node id. Only the first is a rule; the rest break ties.
+func reserveBetter(c, b Candidate, pendC, pendB, mem int) bool {
+	return (candidateScore{
+		nodeID: c.Node.ID, count: pendC, free: c.FreeMB,
+		fit: c.FreeMB >= mem, lowDisk: c.LowDisk, prefer: c.Prefer,
+	}).better(candidateScore{
+		nodeID: b.Node.ID, count: pendB, free: b.FreeMB,
+		fit: b.FreeMB >= mem, lowDisk: b.LowDisk, prefer: b.Prefer,
+	})
 }

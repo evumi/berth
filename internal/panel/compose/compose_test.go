@@ -47,7 +47,10 @@ services:
       DATABASE_URL: postgres://u:p@db:5432/app
       EMPTY:
       lower_case: x
-      "bad-key": y
+      "bad key": y
+      discovery.type: single-node
+      plugins.security.disabled: "true"
+      my-key: "1"
     command: npm run start -- --port 3000
     entrypoint: ["/bin/tini", "--"]
     healthcheck:
@@ -83,6 +86,9 @@ volumes:
 	if web.Replicas != 3 || web.Resources.CPUMilli != 500 || web.Resources.MemoryMB != 256 || web.Stateful {
 		t.Errorf("web resources: %+v", web)
 	}
+	if got := strings.Join(web.Entrypoint, "|"); got != "/bin/tini|--" {
+		t.Errorf("entrypoint = %q", got)
+	}
 	if got := strings.Join(web.Command, "|"); got != "npm|run|start|--|--port|3000" {
 		t.Errorf("command = %q", got)
 	}
@@ -90,7 +96,7 @@ volumes:
 		t.Errorf("health = %+v", web.Health)
 	}
 	wv := find(p, "web")
-	if strings.Join(wv.Variables, ",") != "DATABASE_URL,lower_case" || wv.Values()["DATABASE_URL"] != "postgres://u:p@db:5432/app" {
+	if strings.Join(wv.Variables, ",") != "DATABASE_URL,discovery.type,lower_case,my-key,plugins.security.disabled" || wv.Values()["DATABASE_URL"] != "postgres://u:p@db:5432/app" {
 		t.Errorf("web vars = %v", wv.Variables)
 	}
 	db := find(p, "db").Service
@@ -101,7 +107,7 @@ volumes:
 	if db.Health.Path != "" {
 		t.Error("pg_isready must become TCP")
 	}
-	for _, w := range [][2]string{{"web", "ports"}, {"web", "environment"}, {"web", "entrypoint"}, {"web", "depends_on"},
+	for _, w := range [][2]string{{"web", "ports"}, {"web", "environment"}, {"web", "depends_on"},
 		{"db", "healthcheck"}, {"db", "deploy.replicas"}} {
 		if !hasWarning(p, w[0], w[1]) {
 			t.Errorf("missing warning %v; got %+v", w, p.Warnings)
@@ -128,7 +134,6 @@ services:
     ipc: host
     extra_hosts: ["a:1.2.3.4"]
     secrets: [tok]
-    configs: [cfg]
     restart: always
     user: "0"
     sysctls: {net.core.somaxconn: 1024}
@@ -137,20 +142,18 @@ services:
     x-custom: ok
 secrets:
   tok: {file: /etc/shadow}
-configs:
-  cfg: {file: /etc/passwd}
 networks:
   front: {}
 x-anchors: {}
 `
 	p := parse(t, doc, Options{})
 	for _, k := range []string{"privileged", "cap_add", "devices", "network_mode", "pid", "ipc", "extra_hosts", "secrets",
-		"configs", "restart", "user", "sysctls", "deploy.placement"} {
+		"restart", "sysctls", "deploy.placement"} {
 		if !hasWarning(p, "app", k) {
 			t.Errorf("no warning for %s: %+v", k, p.Warnings)
 		}
 	}
-	for _, k := range []string{"secrets", "configs", "networks"} {
+	for _, k := range []string{"secrets", "networks"} {
 		if !hasWarning(p, "", k) {
 			t.Errorf("no top-level warning for %s", k)
 		}
@@ -168,6 +171,7 @@ func TestParseRejects(t *testing.T) {
 		{"build without repo", "services:\n  api:\n    build: .\n", "give repo_url", Options{}},
 		{"bind mount", "services:\n  api:\n    image: a:1\n    volumes: ['./data:/data']\n", "bind mount", Options{}},
 		{"absolute host path", "services:\n  api:\n    image: a:1\n    volumes: ['/var/run/docker.sock:/var/run/docker.sock']\n", "bind mount", Options{}},
+		{"system mount", "services:\n  api:\n    image: a:1\n    volumes: ['data:/etc/app/data']\nvolumes:\n  data: {}\n", "outside system directories", Options{}},
 		{"no image", "services:\n  api:\n    command: [x]\n", "neither an image nor a build", Options{}},
 		{"cycle", "services:\n  a:\n    image: a:1\n    depends_on: [b]\n  b:\n    image: b:1\n    depends_on: [a]\n", "cycle", Options{}},
 		{"remote build context", "services:\n  api:\n    build: https://github.com/x/y.git\n", "remote URL", Options{RepoURL: "https://github.com/acme/app"}},
@@ -388,5 +392,198 @@ services:
 	}
 	if hasWarning(p, "otel-lgtm", "expose") || hasWarning(p, "victoriatraces", "expose") || hasWarning(p, "jaeger", "expose") {
 		t.Fatalf("unexpected expose warning on OTel templates: %+v", p.Warnings)
+	}
+}
+
+func TestParseUser(t *testing.T) {
+	for _, c := range []struct{ user, want string }{{"1000:1000", "1000:1000"}, {"node", "node"}, {"0", "0"}, {"", ""}} {
+		doc := "services:\n  app:\n    image: a:1\n"
+		if c.user != "" {
+			doc += "    user: \"" + c.user + "\"\n"
+		}
+		p := parse(t, doc, Options{})
+		if got := find(p, "app").Service.User; got != c.want {
+			t.Errorf("user %q: service user %q, want %q", c.user, got, c.want)
+		}
+		if hasWarning(p, "app", "user") {
+			t.Errorf("user %q: unexpected warning", c.user)
+		}
+	}
+	_, err := Parse(context.Background(), []byte("services:\n  app:\n    image: a:1\n    user: \"a b;c\"\n"), Options{})
+	if err == nil || !strings.Contains(err.Error(), "user") {
+		t.Fatalf("invalid user accepted: %v", err)
+	}
+}
+
+// A PORT in the file wins at run time, so the import must not say Berth overrides it; a PORT that
+// differs from the container port is still worth a note, because traffic goes to the latter.
+func TestParsePortVariableWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		warns     bool
+	}{
+		{"same as the container port", `PORT: "3000"`, false},
+		{"different", `PORT: "3001"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := parse(t, "services:\n  web:\n    image: ghcr.io/acme/web:1\n    ports: [\"3000\"]\n    environment:\n      "+tc.env+"\n", Options{})
+			if got := hasWarning(p, "web", "environment"); got != tc.warns {
+				t.Fatalf("warning = %v, want %v: %+v", got, tc.warns, p.Warnings)
+			}
+			for _, w := range p.Warnings {
+				if strings.Contains(w.Message, "overridden") || strings.Contains(w.Message, "set by Berth") {
+					t.Fatalf("stale warning: %q", w.Message)
+				}
+				if tc.warns && !strings.Contains(w.Message, "kept as written") {
+					t.Fatalf("warning %q", w.Message)
+				}
+			}
+		})
+	}
+}
+
+func TestComposeKindExtension(t *testing.T) {
+	doc := `
+services:
+  rpc:
+    image: grpc:1
+    ports: ["50051"]
+    x-berth-kind: grpc
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:50051/health"]
+  web:
+    image: nginx:1.27
+    ports: ["8080"]
+`
+	p := parse(t, doc, Options{})
+	rpc, web := find(p, "rpc"), find(p, "web")
+	if rpc.Service.Kind != core.ServiceGRPC || rpc.Service.Health.Path != "" || rpc.Service.Port != 50051 {
+		t.Fatalf("grpc service: %+v", rpc.Service)
+	}
+	if web.Service.Kind != core.ServiceHTTP {
+		t.Fatalf("default kind %q", web.Service.Kind)
+	}
+	if _, err := Parse(context.Background(), []byte("services:\n  a:\n    image: a:1\n    ports: [\"1\"]\n    x-berth-kind: tcp\n"), Options{}); err == nil || !strings.Contains(err.Error(), "x-berth-kind") {
+		t.Fatalf("bad kind: %v", err)
+	}
+}
+
+func warningMessage(p *Plan, service, key string) string {
+	for _, w := range p.Warnings {
+		if w.Service == service && w.Key == key {
+			return w.Message
+		}
+	}
+	return ""
+}
+
+// A second ports entry is an internal extra port, exactly like expose, and the warning says so.
+func TestSecondPortsEntryBecomesExtraPort(t *testing.T) {
+	p := parse(t, "services:\n  forgejo:\n    image: f:1\n    ports: [\"3000\", \"2222\", \"2222\", \"3000\"]\n    expose: [\"2222\", \"9000\"]\n", Options{})
+	s := find(p, "forgejo").Service
+	if s.Port != 3000 || !s.Public || len(s.ExtraPorts) != 2 || s.ExtraPorts[0] != 2222 || s.ExtraPorts[1] != 9000 {
+		t.Fatalf("port %d extra %v", s.Port, s.ExtraPorts)
+	}
+	if m := warningMessage(p, "forgejo", "ports"); !strings.Contains(m, "internal extra port") || strings.Contains(m, "only inside the environment network") {
+		t.Fatalf("warning: %q", m)
+	}
+}
+
+// UDP and SCTP between services are not forwarded: they are dropped with a warning, never
+// turned into TCP extra ports.
+func TestUDPAndSCTPPortsAreDroppedWithWarning(t *testing.T) {
+	p := parse(t, "services:\n  dns:\n    image: d:1\n    ports: [\"3000\", \"5353:53/udp\"]\n    expose: [\"53\", \"53/udp\", \"7000/sctp\"]\n", Options{})
+	s := find(p, "dns").Service
+	if len(s.ExtraPorts) != 1 || s.ExtraPorts[0] != 53 {
+		t.Fatalf("extra %v, want only the TCP 53", s.ExtraPorts)
+	}
+	n := 0
+	for _, w := range p.Warnings {
+		if w.Service == "dns" && (w.Key == "expose" || w.Key == "ports") && strings.Contains(w.Message, "x-berth-public-ports") {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("want 3 unsupported-protocol warnings, got %d: %+v", n, p.Warnings)
+	}
+}
+
+func TestUnknownBerthExtensionWarns(t *testing.T) {
+	p := parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"80\"]\n    x-berth-knid: grpc\n    x-other: 1\n    x-berth-kind: http\n", Options{})
+	m := warningMessage(p, "a", "x-berth-knid")
+	if !strings.Contains(m, "x-berth-knid") || !strings.Contains(m, "x-berth-kind") || !strings.Contains(m, "x-berth-public-ports") || !strings.Contains(m, "x-berth-otel") {
+		t.Fatalf("warning: %q", m)
+	}
+	if hasWarning(p, "a", "x-berth-kind") || hasWarning(p, "a", "x-other") {
+		t.Fatalf("known or foreign extension warned: %+v", p.Warnings)
+	}
+}
+
+func TestPublicPortsExtension(t *testing.T) {
+	p := parse(t, "services:\n  dns:\n    image: d:1\n    ports: [\"3000\"]\n    x-berth-public-ports: [\"2222/tcp\", \"53/udp\", 2223, \"25\"]\n", Options{})
+	got := find(p, "dns").PublicPorts
+	want := []PublicPortSpec{{2222, core.PublicPortTCP}, {53, core.PublicPortUDP}, {2223, core.PublicPortTCP}, {25, core.PublicPortTCP}}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %+v want %+v", got, want)
+		}
+	}
+	for name, doc := range map[string]string{
+		"not a list":   "x-berth-public-ports: 2222",
+		"bad protocol": "x-berth-public-ports: [\"2222/sctp\"]",
+		"bad port":     "x-berth-public-ports: [\"70000\"]",
+		"duplicate":    "x-berth-public-ports: [\"22\", \"22/tcp\"]",
+		"expose clash": "expose: [\"2222\"]\n    x-berth-public-ports: [\"2222\"]",
+		"replicas":     "deploy: {replicas: 2}\n    x-berth-public-ports: [\"2222\"]",
+		"grpc":         "x-berth-kind: grpc\n    x-berth-public-ports: [\"2222\"]",
+		"too many":     "x-berth-public-ports: [\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]",
+	} {
+		_, err := Parse(context.Background(), []byte("services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    "+doc+"\n"), Options{})
+		if err == nil || !strings.Contains(err.Error(), "x-berth-public-ports") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if _, err := Parse(context.Background(), []byte("services:\n  a:\n    image: a:1\n    ports: [\"3000\", \"2222\"]\n    x-berth-public-ports: [\"2222\"]\n"), Options{}); err == nil || !strings.Contains(err.Error(), "x-berth-public-ports") {
+		t.Errorf("second ports entry clash: %v", err)
+	}
+	// The same container port may be the service port and public (HTTP and TCP), and a UDP port
+	// may share a number with an internal TCP extra port.
+	parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    expose: [\"53\"]\n    x-berth-public-ports: [\"3000\", \"53/udp\"]\n", Options{})
+	// A 5th exposed port dropped by the 4-extra-port cap is not in Service.ExtraPorts and must
+	// not be falsely rejected from x-berth-public-ports.
+	p5 := parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    expose: [\"4001\", \"4002\", \"4003\", \"4004\", \"4005\"]\n    x-berth-public-ports: [\"4005/tcp\"]\n", Options{})
+	if got := find(p5, "a").PublicPorts; len(got) != 1 || got[0].ContainerPort != 4005 {
+		t.Fatalf("overflowed expose port in public ports = %+v", got)
+	}
+}
+
+func TestStopGraceDefaultsByVolumes(t *testing.T) {
+	p := parse(t, `
+services:
+  db:
+    image: a:1
+    volumes: [data:/data]
+  cache:
+    image: a:1
+  slow:
+    image: a:1
+    volumes: [slow:/sdata]
+    stop_grace_period: 90s
+  quick:
+    image: a:1
+    volumes: [qvol:/qdata]
+    stop_grace_period: 5s
+volumes:
+  data: {}
+  slow: {}
+  qvol: {}
+`, Options{})
+	for name, want := range map[string]int{"db": 30, "cache": 10, "slow": 90, "quick": 5} {
+		if got := find(p, name).Service.StopGrace; got != want {
+			t.Errorf("%s: StopGrace = %d, want %d", name, got, want)
+		}
 	}
 }
