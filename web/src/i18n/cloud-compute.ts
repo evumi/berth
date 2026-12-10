@@ -1,6 +1,22 @@
 import { pickLang, useLang, type Lang } from '.'
 
 const zh = {
+  nav: '云算力',
+  gitTabs: {
+    title: 'Git 配置模块',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runner',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
+  tabs: {
+    title: '云算力模块',
+    providers: '云厂商凭据',
+    pools: '弹性机器池',
+    machines: '云主机实例',
+    killSwitch: '全局熔断开关',
+  },
   platform: {
     title: '云算力与弹性机器',
     description: '统一管理多云凭据（GCP / Vultr / AWS / Hetzner / OCI）、弹性机器池与按需开关机；静态免费节点始终优先，算力不足时自动弹性扩容。',
@@ -9,6 +25,8 @@ const zh = {
       description: '开启后立即暂停所有云上新开机器（包括自动构建与 GitHub Runner 扩容），防止异常费用飙升。',
       pausedBadge: '已熔断暂停',
       activeBadge: '自动弹性正常',
+      pausedBanner: '全局云算力熔断开关已开启，所有云上自动扩容与新开机器已暂停。',
+      pausedBannerLink: '前往熔断开关处理',
       reasonLabel: '熔断原因（可选）',
       reasonPlaceholder: '例如：排查账单异常 / 维护窗口',
       pauseBtn: '暂停云扩容',
@@ -59,7 +77,7 @@ const zh = {
       provisioned: (name: string) => `已创建弹性机器 ${name}`,
       emptyTitle: '还没有弹性机器池',
       emptyBody: '请先添加云厂商，然后定义机器池（规格、区域、Spot、计费粒度与安全复用策略）。',
-      needProviderHint: '请先在上方添加至少一个云厂商凭据。',
+      needProviderHint: '请先在「云厂商凭据」标签页添加至少一个云厂商凭据。',
       nameLabel: '机器池名称',
       namePlaceholder: '例如：gcp-spot-builder / vultr-hourly-ci',
       providerLabel: '所属云厂商',
@@ -193,7 +211,7 @@ const zh = {
       archAny: '不限（amd64 / arm64 均可）',
       poolsLabel: '备用弹性云机器池（按成本优先级回退）',
       poolsManualPlaceholder: '输入机器池 ID（逗号分隔），例如 mpl_xxx',
-      poolsEmptyHint: '未配置云机器池时，仅使用自有静态节点。平台管理员可在「平台设置 → 云算力与弹性机器」中创建池。',
+      poolsEmptyHint: '未配置云机器池时，仅使用自有静态节点。平台管理员可在「设置 → 云算力 → 弹性机器池」中创建池。',
       imageLabel: '容器镜像（可选，仅 Sandbox / Dedicated CI 生效）',
       imagePlaceholder: '留空使用平台默认 Runner 镜像',
       cpuLabel: 'CPU 限额（millicores，如 2000 = 2 核）',
@@ -219,7 +237,7 @@ const zh = {
       ownerOnlyHint: '仅组织 Owner 可创建、修改或删除 Runner Profile。',
     },
     snippet: {
-      title: '快速接入示例（.github/workflows/ci.yml）',
+      title: '快速接入示例',
       note: '直接复制到仓库 workflow 文件即可；Berth 会按「免费自有节点 → 已付费整点复用机 → Spot/按需云机」顺序自动调度。',
     },
     jobs: {
@@ -257,6 +275,22 @@ const zh = {
 }
 
 const en: typeof zh = {
+  nav: 'Cloud Compute',
+  gitTabs: {
+    title: 'Git settings sections',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runners',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
+  tabs: {
+    title: 'Cloud Compute sections',
+    providers: 'Cloud Providers',
+    pools: 'Machine Pools',
+    machines: 'Elastic Machines',
+    killSwitch: 'Kill Switch',
+  },
   platform: {
     title: 'Cloud Compute & Elastic Machines',
     description: 'Manage multi-cloud credentials (GCP / Vultr / AWS / Hetzner / OCI), unified machine pools, and on-demand VM lifecycles. Free static nodes are always scheduled first before bursting to cloud.',
@@ -265,6 +299,8 @@ const en: typeof zh = {
       description: 'Immediately halts all new cloud VM provisioning (builders, workers, and GitHub Runners) to protect against runaway spend.',
       pausedBadge: 'Provisioning Paused',
       activeBadge: 'Auto-Scaling Active',
+      pausedBanner: 'The global cloud compute kill switch is active. All new cloud VM provisioning is paused.',
+      pausedBannerLink: 'Manage kill switch',
       reasonLabel: 'Reason (optional)',
       reasonPlaceholder: 'e.g., Investigating billing spike / maintenance window',
       pauseBtn: 'Pause Provisioning',
@@ -315,7 +351,7 @@ const en: typeof zh = {
       provisioned: (name: string) => `Provisioned elastic machine ${name}`,
       emptyTitle: 'No machine pools yet',
       emptyBody: 'Add a cloud provider first, then define pools with regions, instance types, spot settings, billing units, and reuse policies.',
-      needProviderHint: 'Add at least one cloud provider above first.',
+      needProviderHint: 'Add at least one cloud provider in the Cloud Providers tab first.',
       nameLabel: 'Pool name',
       namePlaceholder: 'e.g., gcp-spot-builder / vultr-hourly-ci',
       providerLabel: 'Cloud provider',
@@ -449,7 +485,7 @@ const en: typeof zh = {
       archAny: 'Any (amd64 / arm64)',
       poolsLabel: 'Fallback elastic machine pools (ordered by cost tier)',
       poolsManualPlaceholder: 'Pool IDs (comma separated), e.g., mpl_xxx',
-      poolsEmptyHint: 'With no cloud pools selected, only static nodes are used. Platform admins can create pools under Platform Settings → Cloud Compute.',
+      poolsEmptyHint: 'With no cloud pools selected, only static nodes are used. Platform admins can create pools under Settings → Cloud Compute → Machine Pools.',
       imageLabel: 'Container image (optional, Sandbox / Dedicated CI only)',
       imagePlaceholder: 'Leave empty for the default runner image',
       cpuLabel: 'CPU limit (millicores, e.g., 2000 = 2 vCPU)',
@@ -475,7 +511,7 @@ const en: typeof zh = {
       ownerOnlyHint: 'Only organization owners can create, edit, or delete runner profiles.',
     },
     snippet: {
-      title: 'Quick-Start Workflow (.github/workflows/ci.yml)',
+      title: 'Quick-Start Workflow',
       note: 'Copy into your repository workflow. Berth schedules Free Static Nodes → Paid Hourly Warm VMs → Elastic Spot/On-Demand VMs automatically.',
     },
     jobs: {
@@ -513,6 +549,22 @@ const en: typeof zh = {
 }
 
 const ja: typeof zh = {
+  nav: 'クラウド計算',
+  gitTabs: {
+    title: 'Git 設定セクション',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runner',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
+  tabs: {
+    title: 'クラウド計算セクション',
+    providers: 'プロバイダー',
+    pools: 'マシンプール',
+    machines: '弾性マシン',
+    killSwitch: 'キルスイッチ',
+  },
   platform: {
     title: 'クラウド計算基盤と弾性マシン',
     description: 'マルチクラウド認証情報（GCP / Vultr / AWS / Hetzner / OCI）、マシンツール、オンデマンド VM ライフサイクルを一元管理します。無料の静的ノードを常に優先し、不足時のみクラウドへ拡張します。',
@@ -521,6 +573,8 @@ const ja: typeof zh = {
       description: '有効にすると新規クラウド VM の作成（ビルダー・ワーカー・GitHub Runner）を即座に停止し、想定外の課金を防ぎます。',
       pausedBadge: '作成一時停止中',
       activeBadge: '自動拡張稼働中',
+      pausedBanner: 'クラウド拡張キルスイッチが有効です。すべての新規クラウド VM の作成が一時停止されています。',
+      pausedBannerLink: 'キルスイッチを管理',
       reasonLabel: '理由（任意）',
       reasonPlaceholder: '例：課金異常の調査 / メンテナンス',
       pauseBtn: 'クラウド拡張を停止',
@@ -571,7 +625,7 @@ const ja: typeof zh = {
       provisioned: (name: string) => `弾性マシン ${name} を作成しました`,
       emptyTitle: 'マシンプールがまだありません',
       emptyBody: 'まずクラウドプロバイダーを追加し、リージョンやインスタンス種別・課金単位を定義してください。',
-      needProviderHint: '先に上のセクションでクラウドプロバイダーを 1 つ以上追加してください。',
+      needProviderHint: '先に「プロバイダー」タブでクラウドプロバイダーを 1 つ以上追加してください。',
       nameLabel: 'プール名',
       namePlaceholder: '例：gcp-spot-builder / vultr-hourly-ci',
       providerLabel: 'クラウドプロバイダー',
@@ -705,7 +759,7 @@ const ja: typeof zh = {
       archAny: '指定なし（amd64 / arm64）',
       poolsLabel: 'フォールバック先弾性マシンプール',
       poolsManualPlaceholder: 'プール ID（カンマ区切り）例: mpl_xxx',
-      poolsEmptyHint: '未指定の場合は静的ノードのみを使用します。プラットフォーム管理者が「プラットフォーム設定 → クラウド計算基盤」で作成できます。',
+      poolsEmptyHint: '未指定の場合は静的ノードのみを使用します。プラットフォーム管理者が「設定 → クラウド計算 → マシンプール」で作成できます。',
       imageLabel: 'コンテナイメージ（任意・Sandbox / Dedicated CI 用）',
       imagePlaceholder: '空欄の場合はデフォルト Runner イメージを使用',
       cpuLabel: 'CPU 上限（millicores、例: 2000 = 2 vCPU）',
@@ -731,7 +785,7 @@ const ja: typeof zh = {
       ownerOnlyHint: 'Runner プロファイルの作成・編集・削除は組織オーナーのみ可能です。',
     },
     snippet: {
-      title: 'クイックスタート（.github/workflows/ci.yml）',
+      title: 'クイックスタート',
       note: 'リポジトリにコピーするだけで利用できます。無料静的ノード → 課金時間内再利用 VM → 弾性クラウド VM の順で自動配置されます。',
     },
     jobs: {
@@ -769,6 +823,22 @@ const ja: typeof zh = {
 }
 
 const es: typeof zh = {
+  nav: 'Cómputo en la nube',
+  gitTabs: {
+    title: 'Secciones de configuración Git',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runners',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
+  tabs: {
+    title: 'Secciones de cómputo en la nube',
+    providers: 'Proveedores',
+    pools: 'Pools de máquinas',
+    machines: 'Máquinas elásticas',
+    killSwitch: 'Interruptor global',
+  },
   platform: {
     title: 'Cómputo en la nube y máquinas elásticas',
     description: 'Administra credenciales multicloud (GCP / Vultr / AWS / Hetzner / OCI), pools de máquinas y ciclos de vida bajo demanda. Los nodos estáticos gratuitos siempre tienen prioridad antes de escalar a la nube.',
@@ -777,6 +847,8 @@ const es: typeof zh = {
       description: 'Detiene de inmediato el aprovisionamiento de nuevas VMs (builders, workers y GitHub Runners) para evitar gastos inesperados.',
       pausedBadge: 'Aprovisionamiento pausado',
       activeBadge: 'Autoescalado activo',
+      pausedBanner: 'El interruptor global está activo. Todo aprovisionamiento nuevo de VMs en la nube está pausado.',
+      pausedBannerLink: 'Gestionar interruptor',
       reasonLabel: 'Motivo (opcional)',
       reasonPlaceholder: 'p. ej., Revisando pico de facturación / mantenimiento',
       pauseBtn: 'Pausar aprovisionamiento',
@@ -827,7 +899,7 @@ const es: typeof zh = {
       provisioned: (name: string) => `Máquina elástica ${name} creada`,
       emptyTitle: 'Aún no hay pools de máquinas',
       emptyBody: 'Agrega un proveedor primero y luego define regiones, tipos de instancia, Spot, facturación y política de reutilización.',
-      needProviderHint: 'Agrega primero al menos un proveedor de nube arriba.',
+      needProviderHint: 'Agrega primero al menos un proveedor en la pestaña Proveedores.',
       nameLabel: 'Nombre del pool',
       namePlaceholder: 'p. ej., gcp-spot-builder / vultr-hourly-ci',
       providerLabel: 'Proveedor de nube',
@@ -961,7 +1033,7 @@ const es: typeof zh = {
       archAny: 'Cualquiera (amd64 / arm64)',
       poolsLabel: 'Pools elásticos de respaldo (por prioridad de costo)',
       poolsManualPlaceholder: 'IDs de pool (separados por coma), p. ej., mpl_xxx',
-      poolsEmptyHint: 'Sin pools seleccionados solo se usarán nodos estáticos. Los administradores pueden crear pools en Configuración de plataforma → Cómputo en la nube.',
+      poolsEmptyHint: 'Sin pools seleccionados solo se usarán nodos estáticos. Los administradores pueden crear pools en Configuración → Cómputo en la nube → Pools de máquinas.',
       imageLabel: 'Imagen de contenedor (opcional, solo Sandbox / CI dedicado)',
       imagePlaceholder: 'Déjalo vacío para la imagen predeterminada',
       cpuLabel: 'Límite CPU (millicores, p. ej., 2000 = 2 vCPU)',
@@ -987,7 +1059,7 @@ const es: typeof zh = {
       ownerOnlyHint: 'Solo los propietarios de la organización pueden crear, editar o eliminar perfiles de runner.',
     },
     snippet: {
-      title: 'Ejemplo rápido (.github/workflows/ci.yml)',
+      title: 'Ejemplo rápido',
       note: 'Copia esto en tu repositorio. Berth programa automáticamente Nodos estáticos gratis → VMs reutilizadas en hora pagada → VMs Spot/bajo demanda.',
     },
     jobs: {

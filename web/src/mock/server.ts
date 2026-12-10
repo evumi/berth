@@ -6,6 +6,7 @@ import { installDbImportMock } from './db-import'
 import { installEdgeCacheMock } from './edge-cache'
 import { installGitConnectionsMock } from './git-connections'
 import { installEdgeOverviewMock } from './edge-overview'
+import { installCloudComputeMock } from './cloud-compute'
 import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
 import { installLogHistoryMock } from './log-history'
@@ -144,6 +145,7 @@ installTransferMock(on)
 installDbImportMock(on, json, err)
 installEdgeCacheMock(on, () => platformAdmin)
 const gitConns = installGitConnectionsMock({ on, json, err, flag, admin: () => platformAdmin, role: () => roleOverride })
+installCloudComputeMock({ on, json, err, admin: () => platformAdmin, role: () => roleOverride })
 installEdgeOverviewMock(on, () => platformAdmin)
 installWAFMock(on, flag, { err, role: () => roleOverride, admin: () => platformAdmin })
 installMoeMock(on)

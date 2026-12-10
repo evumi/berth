@@ -7,6 +7,8 @@ import {
   BookOpen,
   Box,
   ChevronDown,
+  Cloud,
+  Cpu,
   FileCode2,
   Gauge,
   GitBranch,
@@ -203,6 +205,7 @@ export function SiteHeader({
     { label: t.navItemCli, sub: t.navItemCliSub, icon: Terminal, to: '/', hash: 'start' },
     { label: t.navItemMcp, sub: t.navItemMcpSub, icon: ShieldCheck, to: '/', hash: 'mcp' },
     { label: t.navItemSbx, sub: t.navItemSbxSub, icon: Box, to: '/', hash: 'sandboxes' },
+    { label: t.navItemCloud, sub: t.navItemCloudSub, icon: Cloud, to: '/', hash: 'cloud-compute' },
     { label: t.navItemCmd, sub: t.navItemCmdSub, icon: LayoutGrid, to: '/', hash: 'commands' },
   ]
   const productExplore: PanelLink[] = [
@@ -213,6 +216,8 @@ export function SiteHeader({
     { label: t.navItemDocsInstall, sub: t.navItemDocsInstallSub, icon: BookOpen, href: '/docs/cli/install' },
     { label: t.navItemDocsCmd, sub: t.navItemDocsCmdSub, icon: Terminal, href: '/docs/commands' },
     { label: t.navItemDocsMcp, sub: t.navItemDocsMcpSub, icon: ShieldCheck, href: '/docs/mcp/connect' },
+    { label: t.navItemDocsCloud, sub: t.navItemDocsCloudSub, icon: Cloud, href: '/docs/platform/cloud-compute' },
+    { label: t.navItemDocsRunner, sub: t.navItemDocsRunnerSub, icon: Cpu, href: '/docs/platform/github-runners' },
   ]
   const devOpen: PanelLink[] = [
     { label: 'llms.txt', sub: t.navItemLlmsSub, icon: FileCode2, href: '/llms.txt', mono: true },

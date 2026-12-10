@@ -2030,6 +2030,7 @@ export const es: Messages = {
   },
   backupTarget: {
     title: 'Almacenamiento de copias de seguridad',
+    tabs: { target: 'Destino de almacenamiento', encryption: 'Cifrado', restore: 'Restauración manual' },
     subtitle: 'Las copias de seguridad de bases de datos se comprimen y se suben aquí. Funciona con AWS S3, Cloudflare R2, MinIO y otros almacenamientos compatibles con S3.',
     configured: 'Configurado',
     notConfigured: 'No configurado',
@@ -2641,6 +2642,7 @@ export const es: Messages = {
     maxSandboxCpu: 'Límite de CPU de sandbox (millicores, 1000 = 1 núcleo)',
     maxSandboxMemory: 'Límite de memoria de sandbox (MiB)',
     tabs: { system: 'Configuración del sistema', general: 'General', notifications: 'Notificaciones', backups: 'Almacenamiento de copias', platform: 'Plataforma', https: 'Certificados HTTPS', analytics: 'Servicios de analítica' },
+    generalQuotas: 'General y cuotas',
     terminal: 'Terminal',
     terminalForMembers: 'Los miembros también pueden usar la terminal',
     terminalForMembersHint: 'Por defecto, solo los propietarios pueden abrir una terminal en los contenedores. Si está activado, los miembros pueden ejecutar comandos desde la pestaña Terminal de un servicio y ver los valores de las variables de entorno. Los observadores nunca pueden hacerlo.',

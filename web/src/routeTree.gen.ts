@@ -43,6 +43,7 @@ import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.service
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsAnalyticsRouteImport } from './routes/o.$org.settings.analytics'
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
+import { Route as OOrgSettingsCloudRouteImport } from './routes/o.$org.settings.cloud'
 import { Route as OOrgSettingsGitRouteImport } from './routes/o.$org.settings.git'
 import { Route as OOrgSettingsHttpsRouteImport } from './routes/o.$org.settings.https'
 import { Route as OOrgSettingsLogDrainsRouteImport } from './routes/o.$org.settings.log-drains'
@@ -261,6 +262,11 @@ const OOrgSettingsAnalyticsRoute = OOrgSettingsAnalyticsRouteImport.update({
 const OOrgSettingsBackupsRoute = OOrgSettingsBackupsRouteImport.update({
   id: '/backups',
   path: '/backups',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
+const OOrgSettingsCloudRoute = OOrgSettingsCloudRouteImport.update({
+  id: '/cloud',
+  path: '/cloud',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
 const OOrgSettingsGitRoute = OOrgSettingsGitRouteImport.update({
@@ -576,6 +582,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
+  '/o/$org/settings/cloud': typeof OOrgSettingsCloudRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
   '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
@@ -657,6 +664,7 @@ export interface FileRoutesByTo {
   '/o/$org/sandboxes/$sandbox': typeof OOrgSandboxesSandboxRoute
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
+  '/o/$org/settings/cloud': typeof OOrgSettingsCloudRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
   '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
@@ -742,6 +750,7 @@ export interface FileRoutesById {
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
+  '/o/$org/settings/cloud': typeof OOrgSettingsCloudRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
   '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
@@ -829,6 +838,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
+    | '/o/$org/settings/cloud'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
     | '/o/$org/settings/log-drains'
@@ -910,6 +920,7 @@ export interface FileRouteTypes {
     | '/o/$org/sandboxes/$sandbox'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
+    | '/o/$org/settings/cloud'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
     | '/o/$org/settings/log-drains'
@@ -994,6 +1005,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
+    | '/o/$org/settings/cloud'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
     | '/o/$org/settings/log-drains'
@@ -1301,6 +1313,13 @@ declare module '@tanstack/react-router' {
       path: '/backups'
       fullPath: '/o/$org/settings/backups'
       preLoaderRoute: typeof OOrgSettingsBackupsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/cloud': {
+      id: '/o/$org/settings/cloud'
+      path: '/cloud'
+      fullPath: '/o/$org/settings/cloud'
+      preLoaderRoute: typeof OOrgSettingsCloudRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/settings/git': {
@@ -1664,6 +1683,7 @@ const DocsRouteWithChildren = DocsRoute._addFileChildren(DocsRouteChildren)
 interface OOrgSettingsRouteChildren {
   OOrgSettingsAnalyticsRoute: typeof OOrgSettingsAnalyticsRoute
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
+  OOrgSettingsCloudRoute: typeof OOrgSettingsCloudRoute
   OOrgSettingsGitRoute: typeof OOrgSettingsGitRoute
   OOrgSettingsHttpsRoute: typeof OOrgSettingsHttpsRoute
   OOrgSettingsLogDrainsRoute: typeof OOrgSettingsLogDrainsRoute
@@ -1680,6 +1700,7 @@ interface OOrgSettingsRouteChildren {
 const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsAnalyticsRoute: OOrgSettingsAnalyticsRoute,
   OOrgSettingsBackupsRoute: OOrgSettingsBackupsRoute,
+  OOrgSettingsCloudRoute: OOrgSettingsCloudRoute,
   OOrgSettingsGitRoute: OOrgSettingsGitRoute,
   OOrgSettingsHttpsRoute: OOrgSettingsHttpsRoute,
   OOrgSettingsLogDrainsRoute: OOrgSettingsLogDrainsRoute,

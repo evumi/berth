@@ -2030,6 +2030,7 @@ export const ja: Messages = {
   },
   backupTarget: {
     title: 'バックアップストレージ',
+    tabs: { target: 'ストレージ設定', encryption: '暗号化', restore: '手動復元コマンド' },
     subtitle: 'データベースのバックアップは圧縮してここにアップロードされます。AWS S3、Cloudflare R2、MinIO などの S3 互換ストレージに対応しています。',
     configured: '設定済み',
     notConfigured: '未設定',
@@ -2641,6 +2642,7 @@ export const ja: Messages = {
     maxSandboxCpu: 'サンドボックス CPU 上限（ミリコア、1000 = 1 コア）',
     maxSandboxMemory: 'サンドボックスメモリ上限（MiB）',
     tabs: { system: 'システム設定', general: '一般', notifications: '通知', backups: 'バックアップストレージ', platform: 'プラットフォーム', https: 'HTTPS 証明書', analytics: '分析サービス' },
+    generalQuotas: '基本とクォータ',
     terminal: 'ターミナル',
     terminalForMembers: 'メンバーにもターミナルの利用を許可',
     terminalForMembersHint: 'デフォルトではオーナーのみコンテナへのターミナルを開けます。オンにすると、メンバーもサービスの「ターミナル」タブからコマンドを実行でき、環境変数の値を参照できるようになります。閲覧者は常に利用できません。',

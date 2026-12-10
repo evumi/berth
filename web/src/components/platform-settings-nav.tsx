@@ -3,7 +3,7 @@ import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'git', 'staticStorage', 'publicPorts', 'sandboxes', 'cloudCompute'] as const
+export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'git', 'staticStorage', 'publicPorts', 'sandboxes'] as const
 export type PlatformSection = (typeof PLATFORM_SECTIONS)[number]
 
 export function isPlatformSection(value: unknown): value is PlatformSection {

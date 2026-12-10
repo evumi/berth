@@ -13,7 +13,7 @@ Berth combines a **unified multi-cloud VM lifecycle engine** (`cloud_providers`,
 
 ## 2. Built-in Cloud Providers
 
-Add providers in **Platform Settings → Cloud Compute** (`/o/<org>/settings/platform?section=cloudCompute`). Credentials are sealed with the panel key box (`secrets.Box`) and only the last 4 characters are returned afterwards. When creating or editing a Machine Pool, click **Fetch Cloud Catalog** to pull live regions and VM plans directly from the provider API (auto-filling architecture and estimated hourly cost while still allowing custom entries).
+Add providers in **Settings → Cloud Compute → Cloud Providers** (`/o/<org>/settings/cloud`). Credentials are sealed with the panel key box (`secrets.Box`) and only the last 4 characters are returned afterwards. When creating or editing a Machine Pool, click **Fetch Cloud Catalog** to pull live regions and VM plans directly from the provider API (auto-filling architecture and estimated hourly cost while still allowing custom entries).
 
 ### Google Cloud (GCE) — `kind: "gcp"` (Per-second billing, Spot supported)
 - **Credentials JSON**: Standard GCP Service Account key JSON (`type`, `project_id`, `client_email`, `private_key`). Grant `roles/compute.instanceAdmin.v1` and `roles/iam.serviceAccountUser` on the target project.
@@ -119,7 +119,7 @@ If you have an idle free machine (e.g., GCP Free Tier, Oracle Always-Free ARM, o
 2. Configure your GitHub App permissions:
    - **New GitHub App (one-click)**: In **Organization Settings → Git**, enable the optional **"Also enable GitHub Actions Self-Hosted Runners"** switch (`enable_runners: true`) before creating the app—Berth automatically adds `Repository administration: Read & write` and the `workflow_job` event to the manifest.
    - **Existing GitHub App**: In GitHub App settings, subscribe to the **`workflow_job`** webhook event and grant **`Repository administration: Read & write`** (required for `generate-jitconfig`) and **`Actions: Read`**.
-3. In **Organization Settings → Git** (`/o/<org>/settings/git`), scroll to **GitHub Actions Self-Hosted Runners** and create a **Runner Profile**:
+3. In **Organization Settings → Git → GitHub Runners** (`/o/<org>/settings/git?section=runners`), create a **Runner Profile**:
    - **Pure-language fast CI**: `match_labels: ["self-hosted", "berth"]`, `execution_mode: "auto"`, `require_docker: false`.
    - **Full Docker / Compose CI**: `match_labels: ["self-hosted", "berth", "docker"]`, `execution_mode: "auto"`, `require_docker: true`, select your `standalone_runner` fallback pools.
 4. Reference the profile labels in `.github/workflows/ci.yml`:
@@ -177,4 +177,4 @@ berth runner job-cancel --job rjb_xxx
 - **Zero-secret cloud-init**: `user_data` never embeds join tokens, cloud keys, or GitHub JIT configs—only a 3-minute single-use `bootstrap_token` redeemed over HTTPS (`Cache-Control: no-store`).
 - **Hard Rule 6 on shared nodes**: Shared static/elastic Berth nodes run GitHub jobs strictly inside gVisor (`runsc`) with `CapDrop: ALL`, `Privileged: false`, and zero `docker.sock` or host mounts.
 - **Hard Rule 7 on public repos & fork PRs**: Public repos and fork PRs are rejected by default; enabling `allow_public_repos` still fail-closed blocks fork PRs unless `allow_fork_prs` is explicitly enabled.
-- **Emergency Kill Switch & Operational Alerts**: Toggle **Global Cloud Compute Kill Switch** in **Platform Settings → Cloud Compute** (or `berth cloud kill-switch-set --paused true --terminate-all true`) to halt provisioning immediately. Consecutive provisioning failures (3x), orphaned cloud VM cleanups, and emergency terminations automatically alert the platform admin organization's notification channels.
+- **Emergency Kill Switch & Operational Alerts**: Toggle **Global Cloud Compute Kill Switch** in **Settings → Cloud Compute → Kill Switch** (`/o/<org>/settings/cloud?section=killSwitch`, or `berth cloud kill-switch-set --paused true --terminate-all true`) to halt provisioning immediately. Consecutive provisioning failures (3x), orphaned cloud VM cleanups, and emergency terminations automatically alert the platform admin organization's notification channels.

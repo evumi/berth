@@ -11,6 +11,7 @@ import { Steps } from './steps'
 import { Llms } from './llms'
 import { McpGates } from './mcp'
 import { Sandboxes } from './sandboxes'
+import { CloudCompute } from './cloud-compute'
 import { CommandMap, useCommandsData } from './command-map'
 import { TemplatesTeaser } from './templates-teaser'
 import { Closing } from './closing'
@@ -41,6 +42,7 @@ export default function Landing() {
           <Llms />
           <McpGates />
           <Sandboxes />
+          <CloudCompute />
           <CommandMap state={commands} />
           <TemplatesTeaser />
           <Closing total={total} />

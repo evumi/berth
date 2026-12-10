@@ -5,6 +5,7 @@ import {
   gateHops, gateOutcome, gatesFinal, gatesReducer, gatesTimeline, heroFinal, heroFresh, heroReducer, heroTimeline, llmsPath, llmsTimeline,
   mapCells, mapColumns, mcpClients, mcpToolLabel, parseCommands, pipelineSegments, stepPipeline, stepTick, stepsFinal, stepsReducer,
   stepsTimeline, visibleTools, END_COMMANDS, RELEASE_VERSION, buildEndCommands, SANDBOX_COMMANDS, SANDBOX_MODES, SANDBOX_PROBES, sandboxFinal, sandboxReducer, sandboxTimeline,
+  CLOUD_COMPUTE_COMMANDS, CLOUD_COMPUTE_MODES, CLOUD_TRACKS, cloudComputeFinal, cloudComputeReducer, cloudComputeTimeline,
   type GatesEvent, type HeroEvent, type StepEvent,
 } from './logic'
 
@@ -213,6 +214,20 @@ describe('isolated sandboxes', () => {
       expect(end.typed).toBe(SANDBOX_COMMANDS[mode].length)
       expect(end.redacted).toBe(true)
       expect(end.pos).toEqual(SANDBOX_PROBES[mode].map((p) => p.stop))
+    }
+  })
+})
+
+describe('cloud compute timeline', () => {
+  it('types, glides across cost tiers / VM lifecycle, and settles cleanly for every mode', () => {
+    for (const mode of CLOUD_COMPUTE_MODES) {
+      const tl = cloudComputeTimeline([mode])
+      expect(sorted(tl)).toBe(true)
+      const end = tl.reduce((s, x) => cloudComputeReducer(s, x.e), cloudComputeFinal('runner'))
+      expect(end).toEqual(cloudComputeFinal(mode))
+      expect(end.typed).toBe(CLOUD_COMPUTE_COMMANDS[mode].length)
+      expect(end.pos).toEqual(CLOUD_TRACKS[mode].map((r) => r.stop))
+      expect(end.done.every(Boolean)).toBe(true)
     }
   })
 })

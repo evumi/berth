@@ -22,11 +22,10 @@ import { TrustedGitHostsSection } from '@/components/git-connections'
 import { StaticStorageSettingsCard } from '@/components/static-storage-settings'
 import { PlatformPublicPortsSection } from '@/components/public-ports'
 import { PlatformSandboxSettingsSection } from '@/components/sandbox-platform-settings'
-import { PlatformCloudComputeSection } from '@/components/cloud-compute-settings'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
 interface PlatformSearch {
-  section?: PlatformSection | 'maintenance' | 'github'
+  section?: PlatformSection | 'maintenance' | 'github' | 'cloudCompute'
   /** Set by the panel's redirect after the GitHub App was created (docs/API.md "GitHub"). */
   github_app?: 'created' | 'error'
   reason?: string
@@ -34,7 +33,7 @@ interface PlatformSearch {
 
 export const Route = createFileRoute('/o/$org/settings/platform')({
   validateSearch: (s: Record<string, unknown>): PlatformSearch => ({
-    ...((isPlatformSection(s.section) || s.section === 'maintenance' || s.section === 'github') ? { section: s.section } : {}),
+    ...((isPlatformSection(s.section) || s.section === 'maintenance' || s.section === 'github' || s.section === 'cloudCompute') ? { section: s.section } : {}),
     ...(s.github_app === 'created' || s.github_app === 'error' ? { github_app: s.github_app } : {}),
     ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
   }),
@@ -44,6 +43,9 @@ export const Route = createFileRoute('/o/$org/settings/platform')({
     }
     if (search.section === 'maintenance') {
       throw redirect({ to: '/o/$org/settings/system', params, search: { section: 'maintenance' }, replace: true })
+    }
+    if (search.section === 'cloudCompute') {
+      throw redirect({ to: '/o/$org/settings/cloud', params, replace: true })
     }
   },
   component: PlatformSettingsPage,
@@ -95,7 +97,6 @@ function PlatformSections() {
       {section === 'staticStorage' && <StaticStorageSettingsCard scope="platform" org={org} canEdit />}
       {section === 'publicPorts' && <PlatformPublicPortsSection />}
       {section === 'sandboxes' && <PlatformSandboxSettingsSection />}
-      {section === 'cloudCompute' && <PlatformCloudComputeSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>
           <HTTPSSettings key={section} scope="platform" org={org} canWrite section={section} />

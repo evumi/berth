@@ -12,6 +12,8 @@ import {
   runnerWorkflowSnippet,
 } from './cloud-compute'
 import { isPlatformSection, PLATFORM_SECTIONS } from '@/components/platform-settings-nav'
+import { CLOUD_SECTIONS, currentCloudSection, isCloudSection } from '@/components/cloud-settings-nav'
+import { currentGitSection, GIT_SECTIONS, isGitSection } from '@/components/git-settings-nav'
 
 describe('cloud compute helpers', () => {
   it('registers all 5 cloud providers with billing defaults', () => {
@@ -74,8 +76,27 @@ describe('cloud compute helpers', () => {
     expect(runnerWorkflowSnippet([])).toContain('runs-on: ["self-hosted", "berth"]')
   })
 
-  it('registers cloudCompute in platform settings navigation', () => {
-    expect(PLATFORM_SECTIONS).toContain('cloudCompute')
-    expect(isPlatformSection('cloudCompute')).toBe(true)
+  it('moves cloud compute out of platform settings into dedicated tabbed cloud settings', () => {
+    expect(PLATFORM_SECTIONS).not.toContain('cloudCompute')
+    expect(isPlatformSection('cloudCompute')).toBe(false)
+    expect(CLOUD_SECTIONS).toEqual(['providers', 'pools', 'machines', 'killSwitch'])
+    expect(isCloudSection('providers')).toBe(true)
+    expect(isCloudSection('pools')).toBe(true)
+    expect(isCloudSection('machines')).toBe(true)
+    expect(isCloudSection('killSwitch')).toBe(true)
+    expect(isCloudSection('unknown')).toBe(false)
+    expect(currentCloudSection({})).toBe('providers')
+    expect(currentCloudSection({ section: 'machines' })).toBe('machines')
+    expect(currentCloudSection({ section: 'invalid' })).toBe('providers')
+  })
+
+  it('splits git settings into tabs and gates the platform GitHub App tab to admins', () => {
+    expect(GIT_SECTIONS).toEqual(['github', 'app', 'runners', 'gitlab', 'gitea'])
+    expect(isGitSection('runners')).toBe(true)
+    expect(isGitSection('unknown')).toBe(false)
+    expect(currentGitSection({}, true)).toBe('github')
+    expect(currentGitSection({ section: 'runners' }, false)).toBe('runners')
+    expect(currentGitSection({ section: 'app' }, true)).toBe('app')
+    expect(currentGitSection({ section: 'app' }, false)).toBe('github')
   })
 })

@@ -33,6 +33,8 @@ describe('docsTarget', () => {
     expect(docsTarget('platform/otel')).toEqual({ kind: 'guide', path: 'platform/otel' })
     expect(docsTarget('platform/notifications')).toEqual({ kind: 'guide', path: 'platform/notifications' })
     expect(docsTarget('platform/podman')).toEqual({ kind: 'guide', path: 'platform/podman' })
+    expect(docsTarget('platform/cloud-compute')).toEqual({ kind: 'guide', path: 'platform/cloud-compute' })
+    expect(docsTarget('platform/github-runners')).toEqual({ kind: 'guide', path: 'platform/github-runners' })
     expect(docsTarget('platform/benchmark')).toEqual({ kind: 'guide', path: 'platform/benchmark' })
     expect(docsTarget('commands')).toEqual({ kind: 'index' })
     expect(docsTarget('commands/deployment-create')).toEqual({ kind: 'command', slug: 'deployment-create' })
