@@ -346,13 +346,23 @@ func (m *Manager) Ensure(ctx context.Context) (*core.User, string, error) {
 	ttlSec := saved.TTLSeconds
 
 	err = m.cfg.Store.Tx(ctx, func(tx store.Store) error {
+		// Demo Org must strictly sort after First Org in FirstOrgID() even if the host clock
+		// stepped backward between /setup and demo initialization.
+		firstOrg, err := tx.Org(firstOrgID).Get(ctx)
+		if err != nil {
+			return err
+		}
+		orgNow := now
+		if !firstOrg.CreatedAt.IsZero() && !orgNow.After(firstOrg.CreatedAt) {
+			orgNow = firstOrg.CreatedAt.Add(time.Second)
+		}
 		// Create or reuse a dedicated non-admin demo user with an empty password hash so
 		// password login can never match or spend argon2id CPU.
 		demoUser, err = m.ensureDemoUserTx(ctx, tx, firstOrgID, now)
 		if err != nil {
 			return err
 		}
-		demoOrg, err = m.createDemoOrgTx(ctx, tx, adminIDs[0], now)
+		demoOrg, err = m.createDemoOrgTx(ctx, tx, adminIDs[0], orgNow)
 		if err != nil {
 			return err
 		}

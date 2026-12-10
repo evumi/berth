@@ -48,11 +48,12 @@ func setupTestEnv(t *testing.T) (*sqlite.DB, *secrets.Box, string, string) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	admin := &core.User{ID: "usr_admin", Email: "admin@example.com", Name: "Admin", PasswordHash: "hash", CreatedAt: time.Now().UTC()}
+	setupAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	admin := &core.User{ID: "usr_admin", Email: "admin@example.com", Name: "Admin", PasswordHash: "hash", CreatedAt: setupAt}
 	if err := db.System().CreateUser(ctx, admin); err != nil {
 		t.Fatal(err)
 	}
-	firstOrg := &core.Org{ID: "org_first", Slug: "firstorg", Name: "First Org", CreatedAt: time.Now().UTC()}
+	firstOrg := &core.Org{ID: "org_first", Slug: "firstorg", Name: "First Org", CreatedAt: setupAt}
 	orgKey, err := box.NewOrgKey(firstOrg.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -337,5 +338,64 @@ func TestCleanNowAndPeriodicSweepInvokeSandboxCleaner(t *testing.T) {
 	}
 	if rep.SandboxesDeleted != 2 || !rep.NodeCleanupTriggered {
 		t.Fatalf("CleanNow report = %+v, want SandboxesDeleted=2 and NodeCleanupTriggered=true", rep)
+	}
+}
+
+func TestEnsurePreservesFirstOrgWhenClockStepsBackward(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sqlite.Open(filepath.Join(dir, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	box, err := secrets.New(key, db.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// Simulate First Org created 3h ahead of Manager.Now (e.g. backward NTP clock step).
+	firstCreatedAt := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	demoNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	admin := &core.User{ID: "usr_admin", Email: "admin@example.com", Name: "Admin", PasswordHash: "hash", CreatedAt: firstCreatedAt}
+	if err := db.System().CreateUser(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	firstOrg := &core.Org{ID: "org_first", Slug: "firstorg", Name: "First Org", CreatedAt: firstCreatedAt}
+	orgKey, err := box.NewOrgKey(firstOrg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.System().CreateOrg(ctx, firstOrg, admin.ID, orgKey); err != nil {
+		t.Fatal(err)
+	}
+
+	m := New(Config{
+		Enabled: true,
+		Store:   db,
+		Keys:    box,
+		Now:     func() time.Time { return demoNow },
+	})
+	u1, o1, err := m.Ensure(ctx)
+	if err != nil {
+		t.Fatalf("first Ensure: %v", err)
+	}
+	gotFirst, err := db.System().FirstOrgID(ctx)
+	if err != nil || gotFirst != firstOrg.ID {
+		t.Fatalf("FirstOrgID = %q (err=%v), want %q", gotFirst, err, firstOrg.ID)
+	}
+	demoOrg, err := db.Org(o1).Get(ctx)
+	if err != nil {
+		t.Fatalf("load demo org: %v", err)
+	}
+	if !demoOrg.CreatedAt.After(firstCreatedAt) {
+		t.Fatalf("demo org CreatedAt=%v must be after First Org CreatedAt=%v", demoOrg.CreatedAt, firstCreatedAt)
+	}
+	u2, o2, err := m.Ensure(ctx)
+	if err != nil || u2.ID != u1.ID || o2 != o1 {
+		t.Fatalf("second Ensure returned (%v, %q, %v), want (%s, %q, nil)", u2, o2, err, u1.ID, o1)
 	}
 }
