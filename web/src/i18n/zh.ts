@@ -2014,6 +2014,7 @@ export const zh = {
   },
   backupTarget: {
     title: '备份存储',
+    tabs: { target: '存储配置', encryption: '端到端加密', restore: '手动恢复命令' },
     subtitle: '数据库备份会压缩后上传到这里。支持 AWS S3、Cloudflare R2、MinIO 等兼容 S3 的存储。',
     configured: '已设置',
     notConfigured: '未设置',

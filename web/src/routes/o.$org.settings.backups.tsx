@@ -12,6 +12,12 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { BesideTitle, ErrorState } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { RestoreSteps } from '@/components/backups'
+import {
+  BackupSectionNav,
+  currentBackupSection,
+  isBackupSection,
+  type BackupSection,
+} from '@/components/backup-settings-nav'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -21,6 +27,8 @@ import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/settings/backups')({
+  validateSearch: (s: Record<string, unknown>): { section?: BackupSection } =>
+    isBackupSection(s.section) ? { section: s.section } : {},
   component: BackupTargetPage,
 })
 
@@ -40,6 +48,7 @@ function BackupTargetPage() {
   const t = useT()
   const lang = useLang()
   const { org } = Route.useParams()
+  const section = currentBackupSection(Route.useSearch())
   const qc = useQueryClient()
   const isOwner = can(useOrgRole(org), 'owner')
   const target = useQuery(q.backupTarget(org))
@@ -110,159 +119,166 @@ function BackupTargetPage() {
       <BesideTitle>
         {loaded ? <Badge tone="ok">{t.backupTarget.configured}</Badge> : <Badge tone="neutral">{t.backupTarget.notConfigured}</Badge>}
       </BesideTitle>
-      {!isOwner && <Callout>{t.backupTarget.ownerOnly}</Callout>}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault()
-          if (valid) save.mutate()
-        }}
-      >
-        <Card>
-          <CardBody className="grid gap-4 pb-0 pt-0 sm:grid-cols-2">
-            <Field label={t.backupTarget.endpoint} htmlFor="bt-endpoint" hint={t.backupTarget.endpointHint} error={fieldErr('endpoint')} className="sm:col-span-2">
-              <Input id="bt-endpoint" inputMode="url" disabled={!isOwner} value={d.endpoint} onChange={set('endpoint')} placeholder="https://s3.eu-central-1.amazonaws.com" className="font-mono" />
-            </Field>
-            <Field label={t.backupTarget.bucket} htmlFor="bt-bucket" error={fieldErr('bucket')}>
-              <Input id="bt-bucket" disabled={!isOwner} value={d.bucket} onChange={set('bucket')} placeholder="acme-backups" className="font-mono" />
-            </Field>
-            <Field label={t.backupTarget.region} optional={t.common.optional} htmlFor="bt-region" error={fieldErr('region')}>
-              <Input id="bt-region" disabled={!isOwner} value={d.region} onChange={set('region')} placeholder="eu-central-1" className="font-mono" />
-            </Field>
-            <Field label={t.backupTarget.prefix} optional={t.common.optional} htmlFor="bt-prefix" hint={t.backupTarget.prefixHint} error={fieldErr('prefix')}>
-              <Input id="bt-prefix" disabled={!isOwner} value={d.prefix} onChange={set('prefix')} placeholder="berth" className="font-mono" />
-            </Field>
-            <Field label={t.backupTarget.retention} htmlFor="bt-ret" hint={t.backupTarget.retentionHint} error={fieldErr('retention_days')}>
-              <Input id="bt-ret" type="number" min={1} max={3650} disabled={!isOwner} value={d.retention_days} onChange={set('retention_days')} className="w-28" />
-            </Field>
-            <Field label={t.backupTarget.accessKey} htmlFor="bt-ak" error={fieldErr('access_key')}>
-              <Input id="bt-ak" autoComplete="off" disabled={!isOwner} value={d.access_key} onChange={set('access_key')} className="font-mono" />
-            </Field>
-            <Field
-              label={t.backupTarget.secretKey}
-              htmlFor="bt-sk"
-              hint={loaded?.secret_key_last4 ? t.backupTarget.secretKept(loaded.secret_key_last4) : t.backupTarget.secretHint}
-              error={fieldErr('secret_key')}
-            >
-              <Input
-                id="bt-sk"
-                type="password"
-                {...secretInputProps}
-                disabled={!isOwner}
-                value={d.secret_key}
-                onChange={set('secret_key')}
-                placeholder={loaded?.secret_key_last4 ? `••••${loaded.secret_key_last4}` : ''}
-                className="font-mono"
-              />
-            </Field>
-            {save.error != null && !(save.error instanceof ApiError && save.error.field) && (
-              <Callout tone="danger" className="sm:col-span-2">
-                {errorText(t, save.error)}
-              </Callout>
-            )}
-          </CardBody>
-          {isOwner && (
-            <CardFooter className={SEC_FOOT}>
-              <span className="min-w-0 font-desc text-sm text-description">{loaded ? t.backupTarget.updated(fmtDateTime(lang, loaded.updated_at)) : ''}</span>
-              <div className="flex shrink-0 gap-2">
-                {loaded && (
-                  <Button type="button" size="sm" variant="danger-ghost" onClick={() => setRemoving(true)}>
-                    {t.common.delete}
+      <BackupSectionNav org={org} current={section} />
+      {!isOwner && section !== 'restore' && <Callout>{t.backupTarget.ownerOnly}</Callout>}
+
+      {section === 'target' && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (valid) save.mutate()
+          }}
+        >
+          <Card>
+            <CardBody className="grid gap-4 pb-0 pt-0 sm:grid-cols-2">
+              <Field label={t.backupTarget.endpoint} htmlFor="bt-endpoint" hint={t.backupTarget.endpointHint} error={fieldErr('endpoint')} className="sm:col-span-2">
+                <Input id="bt-endpoint" inputMode="url" disabled={!isOwner} value={d.endpoint} onChange={set('endpoint')} placeholder="https://s3.eu-central-1.amazonaws.com" className="font-mono" />
+              </Field>
+              <Field label={t.backupTarget.bucket} htmlFor="bt-bucket" error={fieldErr('bucket')}>
+                <Input id="bt-bucket" disabled={!isOwner} value={d.bucket} onChange={set('bucket')} placeholder="acme-backups" className="font-mono" />
+              </Field>
+              <Field label={t.backupTarget.region} optional={t.common.optional} htmlFor="bt-region" error={fieldErr('region')}>
+                <Input id="bt-region" disabled={!isOwner} value={d.region} onChange={set('region')} placeholder="eu-central-1" className="font-mono" />
+              </Field>
+              <Field label={t.backupTarget.prefix} optional={t.common.optional} htmlFor="bt-prefix" hint={t.backupTarget.prefixHint} error={fieldErr('prefix')}>
+                <Input id="bt-prefix" disabled={!isOwner} value={d.prefix} onChange={set('prefix')} placeholder="berth" className="font-mono" />
+              </Field>
+              <Field label={t.backupTarget.retention} htmlFor="bt-ret" hint={t.backupTarget.retentionHint} error={fieldErr('retention_days')}>
+                <Input id="bt-ret" type="number" min={1} max={3650} disabled={!isOwner} value={d.retention_days} onChange={set('retention_days')} className="w-28" />
+              </Field>
+              <Field label={t.backupTarget.accessKey} htmlFor="bt-ak" error={fieldErr('access_key')}>
+                <Input id="bt-ak" autoComplete="off" disabled={!isOwner} value={d.access_key} onChange={set('access_key')} className="font-mono" />
+              </Field>
+              <Field
+                label={t.backupTarget.secretKey}
+                htmlFor="bt-sk"
+                hint={loaded?.secret_key_last4 ? t.backupTarget.secretKept(loaded.secret_key_last4) : t.backupTarget.secretHint}
+                error={fieldErr('secret_key')}
+              >
+                <Input
+                  id="bt-sk"
+                  type="password"
+                  {...secretInputProps}
+                  disabled={!isOwner}
+                  value={d.secret_key}
+                  onChange={set('secret_key')}
+                  placeholder={loaded?.secret_key_last4 ? `••••${loaded.secret_key_last4}` : ''}
+                  className="font-mono"
+                />
+              </Field>
+              {save.error != null && !(save.error instanceof ApiError && save.error.field) && (
+                <Callout tone="danger" className="sm:col-span-2">
+                  {errorText(t, save.error)}
+                </Callout>
+              )}
+            </CardBody>
+            {isOwner && (
+              <CardFooter className={SEC_FOOT}>
+                <span className="min-w-0 font-desc text-sm text-description">{loaded ? t.backupTarget.updated(fmtDateTime(lang, loaded.updated_at)) : ''}</span>
+                <div className="flex shrink-0 gap-2">
+                  {loaded && (
+                    <Button type="button" size="sm" variant="danger-ghost" onClick={() => setRemoving(true)}>
+                      {t.common.delete}
+                    </Button>
+                  )}
+                  <Button type="submit" size="sm" variant="primary" disabled={!valid} loading={save.isPending}>
+                    {t.common.save}
                   </Button>
-                )}
-                <Button type="submit" size="sm" variant="primary" disabled={!valid} loading={save.isPending}>
-                  {t.common.save}
+                </div>
+              </CardFooter>
+            )}
+          </Card>
+        </form>
+      )}
+
+      {section === 'encryption' && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (passValid) rotateKey.mutate()
+          }}
+        >
+          <Card>
+            <CardHeader
+              className={SEC_HEAD}
+              icon={loaded?.encryption_enabled ? <ShieldCheck /> : <ShieldOff />}
+              title={
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  {t.backupTarget.encryptionTitle}
+                  {loaded?.encryption_enabled ? (
+                    <Badge tone="ok">{t.backupTarget.encryptionEnabled(loaded.encryption_key_version ?? 1)}</Badge>
+                  ) : (
+                    <Badge tone="neutral">{t.backupTarget.encryptionDisabled}</Badge>
+                  )}
+                </span>
+              }
+              description={t.backupTarget.encryptionSubtitle}
+            />
+            <CardBody className={cn(SEC_BODY, 'grid gap-4 sm:grid-cols-2')}>
+              {!loaded && (
+                <Callout className="sm:col-span-2">{t.backupTarget.encryptionNeedsTarget}</Callout>
+              )}
+              {loaded?.encryption_enabled && (
+                <Callout className="sm:col-span-2">{t.backupTarget.encryptionRotateHint}</Callout>
+              )}
+              <Field
+                label={t.backupTarget.encryptionPassphrase}
+                htmlFor="bt-enc-pass"
+                hint={t.backupTarget.encryptionPassphraseHint}
+                error={passTooShort ? t.backupTarget.encryptionMinLen : undefined}
+              >
+                <Input
+                  id="bt-enc-pass"
+                  type="password"
+                  {...secretInputProps}
+                  disabled={!isOwner || !loaded || rotateKey.isPending}
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder={t.backupTarget.encryptionPassphrasePlaceholder}
+                  className="font-mono"
+                />
+              </Field>
+              <Field
+                label={t.backupTarget.encryptionPassphraseConfirm}
+                htmlFor="bt-enc-pass-confirm"
+                error={passMismatch ? t.backupTarget.encryptionMismatch : undefined}
+              >
+                <Input
+                  id="bt-enc-pass-confirm"
+                  type="password"
+                  {...secretInputProps}
+                  disabled={!isOwner || !loaded || rotateKey.isPending}
+                  value={passphraseConfirm}
+                  onChange={(e) => setPassphraseConfirm(e.target.value)}
+                  className="font-mono"
+                />
+              </Field>
+              <p className="rounded-lg bg-fill-weak px-3.5 py-2.5 font-mono text-xs text-subtitle sm:col-span-2 [overflow-wrap:anywhere]">
+                {t.backupTarget.encryptionOfflineHint}
+              </p>
+            </CardBody>
+            {isOwner && (
+              <CardFooter className={SEC_FOOT}>
+                <span className="min-w-0 font-desc text-sm text-description">
+                  {loaded?.encryption_key_updated_at ? t.backupTarget.encryptionUpdated(fmtDateTime(lang, loaded.encryption_key_updated_at)) : ''}
+                </span>
+                <Button type="submit" size="sm" variant="primary" className="shrink-0" disabled={!passValid} loading={rotateKey.isPending}>
+                  {loaded?.encryption_enabled ? t.backupTarget.encryptionRotateAction : t.backupTarget.encryptionEnableAction}
                 </Button>
-              </div>
-            </CardFooter>
-          )}
-        </Card>
-      </form>
+              </CardFooter>
+            )}
+          </Card>
+        </form>
+      )}
 
-      <form
-        className="border-t border-border-light pt-8"
-        onSubmit={(e) => {
-          e.preventDefault()
-          if (passValid) rotateKey.mutate()
-        }}
-      >
+      {section === 'restore' && (
         <Card>
-          <CardHeader
-            className={SEC_HEAD}
-            icon={loaded?.encryption_enabled ? <ShieldCheck /> : <ShieldOff />}
-            title={
-              <span className="inline-flex flex-wrap items-center gap-2">
-                {t.backupTarget.encryptionTitle}
-                {loaded?.encryption_enabled ? (
-                  <Badge tone="ok">{t.backupTarget.encryptionEnabled(loaded.encryption_key_version ?? 1)}</Badge>
-                ) : (
-                  <Badge tone="neutral">{t.backupTarget.encryptionDisabled}</Badge>
-                )}
-              </span>
-            }
-            description={t.backupTarget.encryptionSubtitle}
-          />
-          <CardBody className={cn(SEC_BODY, 'grid gap-4 sm:grid-cols-2')}>
-            {!loaded && (
-              <Callout className="sm:col-span-2">{t.backupTarget.encryptionNeedsTarget}</Callout>
-            )}
-            {loaded?.encryption_enabled && (
-              <Callout className="sm:col-span-2">{t.backupTarget.encryptionRotateHint}</Callout>
-            )}
-            <Field
-              label={t.backupTarget.encryptionPassphrase}
-              htmlFor="bt-enc-pass"
-              hint={t.backupTarget.encryptionPassphraseHint}
-              error={passTooShort ? t.backupTarget.encryptionMinLen : undefined}
-            >
-              <Input
-                id="bt-enc-pass"
-                type="password"
-                {...secretInputProps}
-                disabled={!isOwner || !loaded || rotateKey.isPending}
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                placeholder={t.backupTarget.encryptionPassphrasePlaceholder}
-                className="font-mono"
-              />
-            </Field>
-            <Field
-              label={t.backupTarget.encryptionPassphraseConfirm}
-              htmlFor="bt-enc-pass-confirm"
-              error={passMismatch ? t.backupTarget.encryptionMismatch : undefined}
-            >
-              <Input
-                id="bt-enc-pass-confirm"
-                type="password"
-                {...secretInputProps}
-                disabled={!isOwner || !loaded || rotateKey.isPending}
-                value={passphraseConfirm}
-                onChange={(e) => setPassphraseConfirm(e.target.value)}
-                className="font-mono"
-              />
-            </Field>
-            <p className="rounded-lg bg-fill-weak px-3.5 py-2.5 font-mono text-xs text-subtitle sm:col-span-2 [overflow-wrap:anywhere]">
-              {t.backupTarget.encryptionOfflineHint}
-            </p>
+          <CardHeader className={SEC_HEAD} title={t.backups.restoreTitle} description={t.backups.restoreSubtitle} />
+          <CardBody className={SEC_BODY}>
+            <RestoreSteps />
           </CardBody>
-          {isOwner && (
-            <CardFooter className={SEC_FOOT}>
-              <span className="min-w-0 font-desc text-sm text-description">
-                {loaded?.encryption_key_updated_at ? t.backupTarget.encryptionUpdated(fmtDateTime(lang, loaded.encryption_key_updated_at)) : ''}
-              </span>
-              <Button type="submit" size="sm" variant="primary" className="shrink-0" disabled={!passValid} loading={rotateKey.isPending}>
-                {loaded?.encryption_enabled ? t.backupTarget.encryptionRotateAction : t.backupTarget.encryptionEnableAction}
-              </Button>
-            </CardFooter>
-          )}
         </Card>
-      </form>
-
-      <Card className="border-t border-border-light pt-8">
-        <CardHeader className={SEC_HEAD} title={t.backups.restoreTitle} description={t.backups.restoreSubtitle} />
-        <CardBody className={SEC_BODY}>
-          <RestoreSteps />
-        </CardBody>
-      </Card>
+      )}
 
       <ConfirmDialog
         open={removing}

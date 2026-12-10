@@ -2030,6 +2030,7 @@ export const en: Messages = {
   },
   backupTarget: {
     title: 'Backup storage',
+    tabs: { target: 'Storage target', encryption: 'Encryption', restore: 'Manual restore' },
     subtitle: 'Database backups are compressed and uploaded here. Works with AWS S3, Cloudflare R2, MinIO and other S3-compatible storage.',
     configured: 'Configured',
     notConfigured: 'Not configured',

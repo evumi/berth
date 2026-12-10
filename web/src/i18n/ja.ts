@@ -2030,6 +2030,7 @@ export const ja: Messages = {
   },
   backupTarget: {
     title: 'バックアップストレージ',
+    tabs: { target: 'ストレージ設定', encryption: '暗号化', restore: '手動復元コマンド' },
     subtitle: 'データベースのバックアップは圧縮してここにアップロードされます。AWS S3、Cloudflare R2、MinIO などの S3 互換ストレージに対応しています。',
     configured: '設定済み',
     notConfigured: '未設定',

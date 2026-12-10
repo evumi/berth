@@ -2030,6 +2030,7 @@ export const es: Messages = {
   },
   backupTarget: {
     title: 'Almacenamiento de copias de seguridad',
+    tabs: { target: 'Destino de almacenamiento', encryption: 'Cifrado', restore: 'Restauración manual' },
     subtitle: 'Las copias de seguridad de bases de datos se comprimen y se suben aquí. Funciona con AWS S3, Cloudflare R2, MinIO y otros almacenamientos compatibles con S3.',
     configured: 'Configurado',
     notConfigured: 'No configurado',
