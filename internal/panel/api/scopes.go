@@ -19,6 +19,10 @@ import (
 var bearerScopes = map[string]string{
 	"GET /platform/geo/":                                                                oauth.ScopePlatformAdmin,
 	"PUT /platform/geo/":                                                                oauth.ScopePlatformAdmin,
+	"GET /platform/demo/":                                                               oauth.ScopePlatformAdmin,
+	"PUT /platform/demo/":                                                               oauth.ScopePlatformAdmin,
+	"POST /platform/demo/init":                                                          oauth.ScopePlatformAdmin,
+	"POST /platform/demo/cleanup":                                                       oauth.ScopePlatformAdmin,
 	"GET /orgs/{org}/notifications/scripts":                                             oauth.ScopeOrgAdmin,
 	"GET /orgs/{org}/alerts/kinds":                                                      oauth.ScopeOrgRead,
 	"GET /orgs/{org}/alerts/rules":                                                      oauth.ScopeOrgRead,

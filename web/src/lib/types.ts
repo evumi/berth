@@ -139,6 +139,11 @@ export interface Me {
   /** Platform base domain for generated hostnames; empty means `<…>.<public_ip>.sslip.io`. */
   base_domain: string
   public_ip: string
+  /** Single-VM public demo mode flags (present when berth-panel runs with --demo-mode). */
+  demo_mode?: boolean
+  demo_user?: boolean
+  demo_org_id?: string
+  demo_ttl_seconds?: number
 }
 
 export interface Member {
@@ -188,6 +193,8 @@ export interface Project {
   protection?: ProjectProtection
   /** The floating preview toolbar injected into HTML pages. */
   toolbar?: ProjectToolbar
+  /** Demo mode: read-only showcase project exempt from automatic TTL cleanup. */
+  demo_protected?: boolean
 }
 
 export interface ProjectProtection {
@@ -3372,7 +3379,37 @@ export interface AccountSecurity {
   passkeys: { available: boolean; rp_id: string; items: PasskeyItem[] }
   sso: AccountSso[]
 }
-export interface SignInMethods { passkeys: boolean; sso: { id: SsoProviderId; name: string }[]; email_code?: boolean }
+export interface SignInMethods {
+  passkeys: boolean
+  sso: { id: SsoProviderId; name: string }[]
+  email_code?: boolean
+  demo_mode?: boolean
+  demo_ttl_seconds?: number
+}
+
+export interface DemoSweepReport {
+  ran_at: string
+  projects_deleted: number
+  services_deleted: number
+  sandboxes_deleted?: number
+  node_cleanup_triggered: boolean
+  warnings?: string[]
+}
+
+export interface DemoStatus {
+  enabled: boolean
+  initialized: boolean
+  org_id?: string
+  org_slug?: string
+  org_name?: string
+  user_id?: string
+  user_email?: string
+  ttl_seconds: number
+  protected_projects: number
+  temporary_projects: number
+  temporary_services: number
+  last_sweep?: DemoSweepReport
+}
 /** `{publicKey}` exactly as the server sent it; parsed by lib/webauthn. */
 export interface WebAuthnOptions<P = Record<string, unknown>> { publicKey: P; mediation?: 'conditional' }
 export interface WebAuthnFlow<P = Record<string, unknown>> { flow: string; options: WebAuthnOptions<P> }

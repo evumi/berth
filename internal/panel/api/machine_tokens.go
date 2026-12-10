@@ -427,6 +427,13 @@ func (o projectOrg) Project(ctx context.Context, id string) (*core.Project, erro
 	return o.OrgStore.Project(ctx, id)
 }
 
+func (o projectOrg) SetProjectDemoProtected(ctx context.Context, id string, protected bool) error {
+	if id != o.projectID {
+		return fmt.Errorf("project %s: %w", id, core.ErrNotFound)
+	}
+	return o.OrgStore.SetProjectDemoProtected(ctx, id, protected)
+}
+
 func (o projectOrg) Projects(ctx context.Context) ([]core.Project, error) {
 	p, err := o.OrgStore.Project(ctx, o.projectID)
 	if errors.Is(err, core.ErrNotFound) {

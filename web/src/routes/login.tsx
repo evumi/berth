@@ -1,19 +1,20 @@
 import * as React from 'react'
 import { Link, createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Fingerprint, KeyRound, Lock, Mail, UserRound } from 'lucide-react'
+import { ChevronDown, Fingerprint, KeyRound, Lock, Mail, Sparkles, UserRound } from 'lucide-react'
 import { api, ApiError, ssoStartUrl } from '@/lib/api'
 import type { SignInResult } from '@/lib/types'
 import { sameSitePath } from '@/lib/account-security'
 import { conditionalMediationSupported, getPasskey, webauthnFailure, webauthnSupported } from '@/lib/webauthn'
 import { useSecurityText } from '@/i18n/security'
+import { formatDemoHours, useDemoText } from '@/i18n/demo'
 import { buttonVariants } from '@/components/ui/button'
 import { passkeyErrorText } from '@/components/step-up'
 import { LoginTwoFactorStep } from '@/components/login-two-factor'
 import { cn } from '@/lib/utils'
 import { q } from '@/lib/queries'
 import { loginNext } from '@/lib/protection'
-import { useT, errorText } from '@/i18n'
+import { useLang, useT, errorText } from '@/i18n'
 import { AuthLayout, AuthSkeleton } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 import { Input, Label } from '@/components/ui/input'
@@ -47,18 +48,24 @@ export const Route = createFileRoute('/login')({
 
 function LoginPage() {
   const t = useT()
+  const lang = useLang()
   const sx = useSecurityText()
+  const d = useDemoText()
   const registration = useQuery({queryKey:['registration'], queryFn:api.registration, staleTime:0})
   const methods = useQuery({ queryKey: ['auth-methods'], queryFn: api.signInMethods, staleTime: 0, retry: false })
+  const demoModeOn = !!methods.data?.demo_mode
+  const demoHours = formatDemoHours(lang, methods.data?.demo_ttl_seconds ?? 14400)
+  const { next, sso_error } = Route.useSearch()
+  const [showAdminLogin, setShowAdminLogin] = React.useState(!!sso_error)
   const qc = useQueryClient()
   const navigate = useNavigate()
-  const { next, sso_error } = Route.useSearch()
   const [email, setEmail] = React.useState('')
   const [password, setPassword] = React.useState('')
   const [ssoError, setSsoError] = React.useState<string>()
   React.useEffect(() => {
     if (!sso_error) return
     setSsoError(sso_error)
+    setShowAdminLogin(true)
     void navigate({ to: '/login', search: next ? { next } : {}, replace: true })
   }, [sso_error, next, navigate])
   const signedIn = async () => {
@@ -82,6 +89,11 @@ function LoginPage() {
     mutationFn: () => api.login({ email, password }),
     gcTime: 0,
     onSuccess: afterFirstFactor,
+  })
+  const demoSignIn = useMutation({
+    mutationFn: () => api.demoLogin(),
+    gcTime: 0,
+    onSuccess: signedIn,
   })
   const emailCodeOn = !!methods.data?.email_code
   const [tabPick, setTabPick] = React.useState<'code' | 'password'>('code')
@@ -124,7 +136,7 @@ function LoginPage() {
   const [round, setRound] = React.useState(0)
   const [autofillError, setAutofillError] = React.useState<unknown>(null)
   React.useEffect(() => {
-    if (!passkeysOn) return
+    if (!passkeysOn || (demoModeOn && !showAdminLogin)) return
     const ctl = new AbortController()
     conditional.current = ctl
     void (async () => {
@@ -139,7 +151,7 @@ function LoginPage() {
       if (!ctl.signal.aborted && e instanceof ApiError) setAutofillError(e)
     })
     return () => ctl.abort()
-  }, [passkeysOn, round])
+  }, [passkeysOn, demoModeOn, showAdminLogin, round])
   const passkey = useMutation({
     gcTime: 0,
     mutationFn: async () => {
@@ -181,7 +193,7 @@ function LoginPage() {
         challenge={challenge}
         onDone={signedIn}
         onBack={() => { setChallenge(null); setPassword(''); login.reset(); verify.reset() }}
-        onExpired={() => { setChallenge(null); setPassword(''); setExpired(true); login.reset(); verify.reset(); setStep('ask'); setCode('') }}
+        onExpired={() => { setChallenge(null); setPassword(''); setExpired(true); setShowAdminLogin(true); login.reset(); verify.reset(); setStep('ask'); setCode('') }}
       />
     )
   }
@@ -190,6 +202,36 @@ function LoginPage() {
       <h1 className="text-[26px]/[34px] font-medium tracking-[-0.01em] text-title">{t.auth.loginTitle}</h1>
       <p className="mt-1.5 font-desc text-md/6 text-description">{t.auth.loginSubtitle}</p>
       {methods.isPending ? <SignInSkeleton /> : (<>
+      {demoModeOn && (
+        <div className="mt-6 flex flex-col gap-3 rounded-lg border border-border bg-surface-medium p-4" data-testid="demo-login-card">
+          <div className="inline-flex items-center gap-1.5 text-xs font-medium text-subtitle">
+            <Sparkles aria-hidden className="size-3.5 text-title" />
+            {d.loginBadge}
+          </div>
+          <p className="font-desc text-sm/5 text-description">{d.loginHint(demoHours)}</p>
+          {demoSignIn.error && <Note tone="danger">{errorText(t, demoSignIn.error)}</Note>}
+          <Button
+            type="button"
+            variant="primary"
+            size="lg"
+            className={cn(ctl, 'mt-1')}
+            loading={demoSignIn.isPending}
+            onClick={() => demoSignIn.mutate()}
+          >
+            {!demoSignIn.isPending && <Sparkles aria-hidden />}
+            {demoSignIn.isPending ? d.loginJoining : d.loginCta}
+          </Button>
+          <button
+            type="button"
+            onClick={() => setShowAdminLogin((v) => !v)}
+            className="mt-1 inline-flex items-center justify-center gap-1 font-desc text-xs text-description hover:text-title"
+          >
+            <span>{showAdminLogin ? d.adminSignInHide : d.adminSignInToggle}</span>
+            <ChevronDown aria-hidden className={cn('size-3.5 transition-transform', showAdminLogin && 'rotate-180')} />
+          </button>
+        </div>
+      )}
+      {(!demoModeOn || showAdminLogin) && (<>
       {emailCodeOn && (
         <Segmented
           aria-label={t.auth.loginMethods}
@@ -310,6 +352,7 @@ function LoginPage() {
           )}
         </div>
       )}
+      </>)}
       {registration.data?.allow_registration && (
         <p className="mt-5 font-desc text-base text-description">
           {t.auth.registerPrompt}<Link to="/register" className="font-bold text-title underline underline-offset-[3px]">{t.auth.register}</Link>

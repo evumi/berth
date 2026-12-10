@@ -65,8 +65,9 @@ type patchProjectReq struct {
 	PreviewsEnabled  *bool   `json:"previews_enabled"`
 	PreviewIdleHours *int    `json:"preview_idle_hours"`
 	// Preview protection and toolbar: partial objects, absent fields keep their value.
-	Protection *protectionPatch `json:"protection"`
-	Toolbar    *toolbarPatch    `json:"toolbar"`
+	Protection    *protectionPatch `json:"protection"`
+	Toolbar       *toolbarPatch    `json:"toolbar"`
+	DemoProtected *bool            `json:"demo_protected"`
 }
 
 // patchProject keeps the slug stable on rename so hostnames and URLs do not move.
@@ -100,10 +101,32 @@ func (s *server) patchProject(w http.ResponseWriter, r *http.Request) {
 		}
 		p.PreviewIdleHours = *req.PreviewIdleHours
 	}
+	if req.DemoProtected != nil {
+		if !s.isPlatformAdmin(r.Context(), s.user(r).ID) {
+			s.writeError(w, r, forbidden("only a platform admin can change demo protection"))
+			return
+		}
+		if !s.demoEnabled() || !s.d.Demo.IsDemoOrg(os.OrgID()) {
+			s.writeError(w, r, invalid("demo_protected", "demo protection can only be changed for projects in the demo workspace"))
+			return
+		}
+	}
 	edgeChanged := applyProtection(p, req.Protection, req.Toolbar)
 	if err := os.UpdateProject(r.Context(), p); err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	if req.DemoProtected != nil {
+		if err := os.SetProjectDemoProtected(r.Context(), p.ID, *req.DemoProtected); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		p.DemoProtected = *req.DemoProtected
+		if p.DemoProtected {
+			// Kick any active non-admin terminals or sandbox exec WebSockets on the newly protected showcase.
+			s.termReg.recheck(os.OrgID(), "")
+		}
+		s.audit(r, os, "project.demo_protected", "project:"+p.ID, map[string]any{"demo_protected": p.DemoProtected})
 	}
 	s.audit(r, os, "project.update", "project:"+p.ID, nil)
 	if closePreviews {

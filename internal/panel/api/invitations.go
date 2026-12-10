@@ -185,6 +185,10 @@ func (s *server) inspectInvitation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"email": i.Email, "role": i.Role, "access_scope": core.NormalizeAccessScope(i.AccessScope), "project_grants": i.ProjectGrants, "org_name": org.Name, "existing_user": err == nil, "expires_at": i.ExpiresAt})
 }
 func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
+	if s.demoEnabled() {
+		s.writeError(w, r, forbidden("invitations are disabled in demo mode"))
+		return
+	}
 	if !s.allowAccountAction(w, r, "invite-accept") {
 		return
 	}
@@ -206,7 +210,11 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 	if existing {
 		// Possessing an invitation must never reset an existing account's password or bypass login.
-		ok, e := auth.VerifyPassword(u.PasswordHash, in.Password)
+		ok, e := auth.VerifyPasswordContext(r.Context(), u.PasswordHash, in.Password)
+		if errors.Is(e, auth.ErrHashCanceled) {
+			s.writeError(w, r, e)
+			return
+		}
 		if e != nil || !ok {
 			s.writeError(w, r, errBadLogin)
 			return
@@ -243,7 +251,7 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, e)
 			return
 		}
-		hash, e := auth.HashPassword(in.Password)
+		hash, e := auth.HashPasswordContext(r.Context(), in.Password)
 		if e != nil {
 			s.writeError(w, r, e)
 			return

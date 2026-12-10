@@ -40,6 +40,7 @@ import (
 	"github.com/evumi/berth/internal/panel/d2"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/dbingress"
+	"github.com/evumi/berth/internal/panel/demo"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/diskguard"
@@ -130,6 +131,8 @@ type config struct {
 	disaster          disasterFlags // encrypted control-plane recovery archives
 	logs              logFlags      // runtime log history and log drains (runtimelogs.go)
 	mcp               mcpFlags      // remote MCP endpoint (mcp.go)
+	demoMode          bool          // --demo-mode / BERTH_DEMO_MODE
+	demoTTL           time.Duration // --demo-ttl / BERTH_DEMO_TTL
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -312,6 +315,21 @@ func main() {
 	flag.IntVar(&c.kvMemoryMB, "kv-memory-mb", capabilities.DefaultMemoryMB, "maxmemory (MB) of each new project's Valkey (kv, queues, alarms); writes past it fail (noeviction)")
 	flag.IntVar(&c.queuePerDay, "queue-messages-per-day", queues.DefaultMessagesPerDay, "queue messages and alarms each environment may send per UTC day (0: no limit)")
 	// ---- end project capabilities ----
+	// ---- single-VM demo mode ----
+	demoEnv := strings.ToLower(strings.TrimSpace(os.Getenv("BERTH_DEMO_MODE")))
+	demoDefaultOn := demoEnv == "1" || demoEnv == "true" || demoEnv == "yes"
+	demoDefaultTTL := demo.DefaultTTL
+	var demoTTLEnvErr error
+	if rawTTL := strings.TrimSpace(os.Getenv("BERTH_DEMO_TTL")); rawTTL != "" {
+		if d, err := time.ParseDuration(rawTTL); err == nil {
+			demoDefaultTTL = d
+		} else {
+			demoTTLEnvErr = fmt.Errorf("BERTH_DEMO_TTL=%q: %w", rawTTL, err)
+		}
+	}
+	flag.BoolVar(&c.demoMode, "demo-mode", demoDefaultOn, "enable public demo mode with a shared demo account and automatic TTL cleanup of non-protected projects/services (env BERTH_DEMO_MODE=true)")
+	flag.DurationVar(&c.demoTTL, "demo-ttl", demoDefaultTTL, "lifetime of non-protected demo projects and services before automatic cleanup, e.g. 4h (1h to 24h; env BERTH_DEMO_TTL)")
+	// ---- end single-VM demo mode ----
 	c.gh.register()
 	c.p2.register()
 	c.imports.register()
@@ -353,6 +371,22 @@ func main() {
 	if c.deployConcurrency < 0 || c.deployConcurrency > 256 {
 		fmt.Fprintln(os.Stderr, "berth-panel: --deploy-concurrency / BERTH_DEPLOY_CONCURRENCY must be between 0 and 256")
 		os.Exit(2)
+	}
+	if c.demoMode {
+		demoTTLFlagSet := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "demo-ttl" {
+				demoTTLFlagSet = true
+			}
+		})
+		if demoTTLEnvErr != nil && !demoTTLFlagSet {
+			fmt.Fprintf(os.Stderr, "berth-panel: invalid %v (example: 4h)\n", demoTTLEnvErr)
+			os.Exit(2)
+		}
+		if c.demoTTL < demo.MinTTL || c.demoTTL > demo.MaxTTL {
+			fmt.Fprintf(os.Stderr, "berth-panel: --demo-ttl must be between %s and %s\n", demo.MinTTL, demo.MaxTTL)
+			os.Exit(2)
+		}
 	}
 	if err := checkRetentionFlags(c.deployLogKeep, c.deployLogDays); err != nil {
 		fmt.Fprintln(os.Stderr, "berth-panel:", err)
@@ -1254,8 +1288,62 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	router.SetOnPush(hostDNS.Kick)
 	// ---- end placement-aware generated hostnames ----
 	drainer := sandboxDrainer{inner: orch, sandboxes: sandboxMgr}
+	demoMgr := demo.New(demo.Config{
+		Enabled:     c.demoMode,
+		DefaultTTL:  c.demoTTL,
+		Store:       db,
+		Keys:        box,
+		Teardown:    orch,
+		NodeCleanup: cleanupMgr,
+		CleanSandboxes: func(ctx context.Context, orgID string, olderThan time.Time) (int, error) {
+			if sandboxMgr == nil {
+				return 0, nil
+			}
+			protected := map[string]bool{}
+			if ps, err := db.Org(orgID).Projects(ctx); err == nil {
+				for _, p := range ps {
+					if p.DemoProtected {
+						protected[p.ID] = true
+					}
+				}
+			}
+			sbxs, err := sandboxMgr.List(ctx, orgID, "", "", 200)
+			if err != nil {
+				return 0, err
+			}
+			removed := 0
+			for _, sbx := range sbxs {
+				if sbx.ProjectID != "" && protected[sbx.ProjectID] {
+					continue
+				}
+				if !olderThan.IsZero() && sbx.CreatedAt.After(olderThan) {
+					continue
+				}
+				if sbx.IsActive() {
+					_, _ = sandboxMgr.Kill(ctx, orgID, sbx.ID, "demo cleanup")
+				}
+				if err := sandboxMgr.Delete(ctx, orgID, sbx.ID); err == nil {
+					removed++
+				}
+			}
+			return removed, nil
+		},
+		OnChanged: func() {
+			if certMgr != nil {
+				certMgr.DomainsChanged()
+			}
+		},
+		Log: log.With("component", "demo"),
+	})
+	if c.demoMode {
+		if err := demoMgr.Load(ctx); err != nil {
+			log.Warn("load demo state", "err", err)
+		}
+		log.Info("demo mode enabled", "ttl", demoMgr.TTL())
+	}
 	apiHandler := api.New(api.Deps{
 		Mail:  data.mail,
+		Demo:  demoMgr,
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, EdgeTraffic: srv.Registry(), IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
@@ -1433,6 +1521,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
 	go cleanupMgr.Run(ctx)
+	if c.demoMode {
+		go func() { _ = demoMgr.Run(ctx) }()
+	}
 	// Ahead of the nightly cleanup, a worker or builder whose disk is nearly full gets an image-only one.
 	diskGuard := diskguard.New(diskguard.Config{
 		Nodes: func(ctx context.Context) ([]diskguard.Node, error) {

@@ -557,6 +557,10 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("enabled", "enabled is required"))
 		return
 	}
+	if *req.Enabled && s.demoRestricted(r) {
+		s.writeError(w, r, forbidden("external database ports are disabled in demo mode"))
+		return
+	}
 	pol := s.externalPolicy()
 	if req.Port != 0 {
 		if err := pol.Allowed(req.Port); err != nil {

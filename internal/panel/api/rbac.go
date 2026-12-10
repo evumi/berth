@@ -83,6 +83,22 @@ func (s *server) loadOrgAccess(next http.Handler) http.Handler {
 		for _, pm := range pms {
 			proj[pm.ProjectID] = core.NormalizeRole(pm.Role)
 		}
+		if s.demoEnabled() && !s.isPlatformAdmin(r.Context(), m.UserID) {
+			restricted := core.NormalizeRole(m.Role) != core.RoleOwner &&
+				core.NormalizeAccessScope(m.AccessScope) == core.ScopeSelectedProjects
+			if ps, err := s.d.Store.Org(m.OrgID).Projects(r.Context()); err == nil {
+				for _, p := range ps {
+					if !p.DemoProtected {
+						continue
+					}
+					if !restricted {
+						proj[p.ID] = core.RoleViewer
+					} else if _, ok := proj[p.ID]; ok {
+						proj[p.ID] = core.RoleViewer
+					}
+				}
+			}
+		}
 		ctx := context.WithValue(r.Context(), orgAccessKey, &orgAccess{mem: m, projects: proj})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -135,6 +151,11 @@ func (s *server) effectiveProjectRoleForUser(ctx context.Context, orgID, project
 		}
 	}
 	role, _ := core.EffectiveProjectRole(m.Role, m.AccessScope, projRole, hasGrant)
+	if role != "" && projectID != "" && s.demoEnabled() && !s.isPlatformAdmin(ctx, userID) {
+		if p, err := s.d.Store.Org(orgID).Project(ctx, projectID); err == nil && p.DemoProtected {
+			role = core.RoleViewer
+		}
+	}
 	return m, role, nil
 }
 
@@ -262,6 +283,13 @@ func (s *server) resolveProjectID(r *http.Request) (string, error) {
 func (s *server) requireNonViewer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if accessFrom(r.Context()).isPureViewer() {
+			s.writeError(w, r, forbidden("viewers cannot perform write operations"))
+			return
+		}
+		if pid, err := s.resolveProjectID(r); err != nil {
+			s.writeError(w, r, err)
+			return
+		} else if pid != "" && core.NormalizeRole(s.effectiveRole(r, pid)) == core.RoleViewer {
 			s.writeError(w, r, forbidden("viewers cannot perform write operations"))
 			return
 		}
@@ -460,6 +488,13 @@ func (o scopedOrg) MarkProjectDeleting(ctx context.Context, id string) error {
 		return o.projectNotFound(id)
 	}
 	return o.OrgStore.MarkProjectDeleting(ctx, id)
+}
+
+func (o scopedOrg) SetProjectDemoProtected(ctx context.Context, id string, protected bool) error {
+	if !o.allow(id) {
+		return o.projectNotFound(id)
+	}
+	return o.OrgStore.SetProjectDemoProtected(ctx, id, protected)
 }
 
 func (o scopedOrg) ProjectMembers(ctx context.Context, projectID string) ([]core.ProjectMembership, []core.User, error) {

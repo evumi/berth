@@ -2940,7 +2940,7 @@ export const en: Messages = {
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },
-  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "publicPorts": "Public ports", "sandboxes": "Sandboxes", "cloudCompute": "Cloud Compute", "maintenance": "Maintenance"},
+  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "publicPorts": "Public ports", "sandboxes": "Sandboxes", "demo": "Demo mode", "cloudCompute": "Cloud Compute", "maintenance": "Maintenance"},
   publicPorts: {
     title: 'Public Ports (TCP / UDP)',
     subtitle: 'Expose raw TCP or UDP ports directly on your nodes or through the L4 TCP forwarder. Applies to the production environment only.',

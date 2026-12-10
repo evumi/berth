@@ -1,18 +1,20 @@
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, FileUp, FolderKanban, FolderPlus, GitPullRequest, Search, Server, UserPlus } from 'lucide-react'
+import { ChevronDown, Clock, FileUp, FolderKanban, FolderPlus, GitPullRequest, Search, Server, ShieldCheck, UserPlus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type { Project, ServiceWithStatus } from '@/lib/types'
 import { envStatusKey, type StatusKey } from '@/lib/release'
 import { useLang, useT, errorText, relTime } from '@/i18n'
+import { formatDemoRemaining, useDemoNow, useDemoText } from '@/i18n/demo'
 import { useTransferText } from '@/i18n/transfer'
 import { can, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Dot, PageHeader, statusTone } from '@/components/common'
 import { SourceIcon, SourceLine } from '@/components/source'
 import { visibleEnvs } from '@/components/preview'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Field, IconInput, Input } from '@/components/ui/input'
@@ -136,7 +138,12 @@ function mainService(items: ServiceWithStatus[]): ServiceWithStatus | undefined 
 
 function ProjectCard({ org, project }: { org: string; project: Project }) {
   const t = useT()
+  const d = useDemoText()
   const lang = useLang()
+  const me = useMe()
+  const inDemoOrg = !!me.demo_mode && me.demo_org_id === org
+  const demoNow = useDemoNow(inDemoOrg && !project.demo_protected)
+  const demoLeft = inDemoOrg && !project.demo_protected ? formatDemoRemaining(lang, project.created_at, me.demo_ttl_seconds ?? 14400, demoNow) : null
   const [services, envs] = useQueries({ queries: [q.services(org, project.id), q.environments(org, project.id)] })
   const prod = envs.data?.items.find((e) => e.kind === 'production')
   const previews = visibleEnvs(envs.data?.items ?? []).filter((e) => e.kind === 'preview').length
@@ -195,9 +202,27 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
             {t.common.retry}
           </Button>
         )}
-        {!loading && !unavailable && project.previews_enabled && <span className="ml-auto inline-flex items-center gap-1" title={t.projects.previews(previews)}>
-          <GitPullRequest aria-hidden className="size-3.5" /><span aria-hidden className="tabular-nums">{previews}</span><span className="sr-only">{t.projects.previews(previews)}</span>
-        </span>}
+        {((!loading && !unavailable && project.previews_enabled) || inDemoOrg) && (
+          <div className="ml-auto flex items-center gap-2">
+            {!loading && !unavailable && project.previews_enabled && (
+              <span className="inline-flex items-center gap-1" title={t.projects.previews(previews)}>
+                <GitPullRequest aria-hidden className="size-3.5" /><span aria-hidden className="tabular-nums">{previews}</span><span className="sr-only">{t.projects.previews(previews)}</span>
+              </span>
+            )}
+            {inDemoOrg && project.demo_protected && (
+              <Badge className="inline-flex items-center gap-1">
+                <ShieldCheck aria-hidden className="size-3" />
+                {d.showcaseBadge}
+              </Badge>
+            )}
+            {inDemoOrg && !project.demo_protected && (
+              <span className="inline-flex items-center gap-1 text-description tabular-nums">
+                <Clock aria-hidden className="size-3" />
+                {demoLeft ? d.clearsIn(demoLeft) : d.clearingSoon}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </article>
   )

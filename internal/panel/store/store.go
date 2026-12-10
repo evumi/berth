@@ -48,6 +48,7 @@ type SystemStore interface {
 	CreateSession(ctx context.Context, tokenHash []byte, userID string, expires time.Time) error
 	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (*core.User, error)
 	DeleteSession(ctx context.Context, tokenHash []byte) error
+	DeleteExpiredSessions(ctx context.Context, now time.Time) error
 
 	// ConsumeAnalyticsAuthTx looks up the authorization by state hash and marks it consumed in
 	// one statement, only while it is unconsumed and unexpired. A second call, an unknown state
@@ -443,6 +444,8 @@ type OrgStore interface {
 	// MarkProjectDeleting tombstones the project and every service in it (idempotent): no
 	// service, environment or deployment is created in it any more.
 	MarkProjectDeleting(ctx context.Context, id string) error
+	// SetProjectDemoProtected writes only demo_protected; UpdateProject never overwrites it.
+	SetProjectDemoProtected(ctx context.Context, id string, protected bool) error
 
 	CreateEnvironment(ctx context.Context, e *core.Environment) error
 	Environment(ctx context.Context, id string) (*core.Environment, error)

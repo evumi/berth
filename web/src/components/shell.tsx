@@ -58,6 +58,7 @@ import {
   Server,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
   Users,
   X,
@@ -114,6 +115,7 @@ import { useDocsText } from '@/i18n/docs'
 import { useCliAuthText } from '@/i18n/cli-auth'
 import { useReleaseText } from '@/i18n/release'
 import { useCIText } from '@/i18n/ci'
+import { formatDemoHours, useDemoText } from '@/i18n/demo'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 export function useMe(): Me {
@@ -211,9 +213,40 @@ function SidebarScopeSwitcher({ org, project, service, compact }: { org: string;
   const me = useMe()
   const [creating, setCreating] = React.useState(false)
   return <>
-    <ScopeSwitcher org={org} project={project} service={service} compact={compact} orgs={me.orgs} onCreateOrg={() => setCreating(true)} />
-    <NewOrgDialog open={creating} onOpenChange={setCreating} />
+    <ScopeSwitcher org={org} project={project} service={service} compact={compact} orgs={me.orgs} onCreateOrg={me.demo_user ? undefined : () => setCreating(true)} />
+    {!me.demo_user && <NewOrgDialog open={creating} onOpenChange={setCreating} />}
   </>
+}
+
+function DemoBanner({ org }: { org: string }) {
+  const me = useMe()
+  const lang = useLang()
+  const d = useDemoText()
+  if (!me.demo_mode || !me.demo_org_id || me.demo_org_id !== org) return null
+  const hours = formatDemoHours(lang, me.demo_ttl_seconds ?? 14400)
+  return (
+    <div
+      role="status"
+      data-testid="demo-banner"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-info-border bg-info-bg px-3.5 py-2 font-desc text-sm text-info-fg"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <Sparkles aria-hidden className="size-4 shrink-0" />
+        <span className="font-medium">{d.bannerTitle}</span>
+        <span className="text-info-fg/90">{d.bannerBody(hours)}</span>
+      </div>
+      {me.platform_admin && (
+        <Link
+          to="/o/$org/settings/platform"
+          params={{ org }}
+          search={{ section: 'demo' }}
+          className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80"
+        >
+          {d.bannerManage}
+        </Link>
+      )}
+    </div>
+  )
 }
 
 /** The scope the current URL is in: team, project, or service (whose project comes from the cache). */
@@ -350,7 +383,7 @@ function UserMenu() {
           </div>
         </div>
         <MenuSeparator />
-        {org && (
+        {org && !me.demo_user && (
           <MenuItem asChild>
             <Link to="/o/$org/account" params={{ org }}>
               <UserRound />
@@ -1249,13 +1282,23 @@ export function AppShell({ org, children }: { org: string; children: React.React
                     </div>
                     <div className="flex min-w-0 items-center gap-2.5">
                       {/* The avatar menu is hidden on phones, so this row is the way to the account page. */}
-                      <Link to="/o/$org/account" params={{ org }} onClick={() => setDrawer(false)} aria-label={`${accountText.accountSettings}: ${me.user.email}`} className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1 hover:bg-tertiary-hover">
-                        <Avatar name={me.user.name} />
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-base font-medium text-title">{me.user.name}</div>
-                          <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
+                      {me.demo_user ? (
+                        <div className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 p-1">
+                          <Avatar name={me.user.name} />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-base font-medium text-title">{me.user.name}</div>
+                            <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
+                          </div>
                         </div>
-                      </Link>
+                      ) : (
+                        <Link to="/o/$org/account" params={{ org }} onClick={() => setDrawer(false)} aria-label={`${accountText.accountSettings}: ${me.user.email}`} className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1 hover:bg-tertiary-hover">
+                          <Avatar name={me.user.name} />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-base font-medium text-title">{me.user.name}</div>
+                            <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
+                          </div>
+                        </Link>
+                      )}
                       <Button variant="ghost" className="shrink-0" onClick={() => logout.mutate()}>
                         <LogOut />
                         {t.auth.logout}
@@ -1269,6 +1312,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
         </div>
       </header>
         <main id="content" className={functionsPage ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : cn(containerCls, 'app-content flex flex-1 flex-col gap-6 pb-12 pt-6')}>
+          {!functionsPage && <DemoBanner org={org} />}
           {!functionsPage && <UpdateBanner org={org} />}
           {/* Leaf routes without pendingComponent must never suspend the shell. */}
           <PageTitleSlotProvider><React.Suspense fallback={<PageSkeleton />}>{children}</React.Suspense></PageTitleSlotProvider>

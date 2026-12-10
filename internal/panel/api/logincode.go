@@ -79,7 +79,7 @@ func (s *server) loginCodeSend(w http.ResponseWriter, r *http.Request) {
 	}
 	code := fmt.Sprintf("%06d", n.Int64())
 	data, _ := json.Marshal(loginCodeData{Hash: codeHash(email, code)})
-	if uerr == nil {
+	if uerr == nil && !s.isDemoUser(u.ID) {
 		sys, id := s.d.Store.System(), loginCodeID(email)
 		// A new code replaces the old one; consuming ignores the expiry on purpose.
 		if _, cerr := sys.ConsumeAuthFlow(r.Context(), flowLoginCode, id, time.Unix(0, 0)); cerr != nil && !errors.Is(cerr, core.ErrNotFound) {

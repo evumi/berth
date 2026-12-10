@@ -93,6 +93,11 @@ var withoutCommand = map[string]bool{
 	"DELETE /orgs/{org}/static-storage": true,
 	"GET /platform/static-storage/":     true,
 	"PUT /platform/static-storage/":     true,
+	// Single-VM demo mode settings and manual cleanup (managed via web UI or `berth api`).
+	"GET /platform/demo/":         true,
+	"PUT /platform/demo/":         true,
+	"POST /platform/demo/init":    true,
+	"POST /platform/demo/cleanup": true,
 	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
 	"POST /orgs/{org}/environments/{env}/wake": true,
 	// Public status page management is driven from the Uptime UI and REST API.

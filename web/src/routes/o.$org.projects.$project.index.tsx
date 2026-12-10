@@ -1,14 +1,15 @@
 import * as React from 'react'
 import { Link, createFileRoute, redirect, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutGrid, LayoutTemplate, Link2, Network, Plus, Settings2 } from 'lucide-react'
+import { ChevronDown, Clock, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutGrid, LayoutTemplate, Link2, Network, Plus, Settings2, ShieldCheck } from 'lucide-react'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Environment, ServiceWithStatus } from '@/lib/types'
 import { envStatusKey } from '@/lib/release'
 import { envProtected } from '@/lib/protection'
 import { useLang, useT, relTime } from '@/i18n'
+import { formatDemoRemaining, useDemoNow, useDemoText } from '@/i18n/demo'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
-import { canEditArchitecture, canWriteEnv, useEffectiveProjectRole } from '@/components/shell'
+import { canEditArchitecture, canWriteEnv, useEffectiveProjectRole, useMe } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { DeployStatusBadge, PageHeader, Segmented } from '@/components/common'
 import { PreviewBanner, PreviewList, envLabel, pullRequestUrl, visibleEnvs } from '@/components/preview'
@@ -48,12 +49,18 @@ export const Route = createFileRoute('/o/$org/projects/$project/')({
 
 function ProjectPage() {
   const t = useT()
+  const lang = useLang()
+  const d = useDemoText()
   const ct = useProjectCanvasText()
   const { org, project: projectId } = Route.useParams()
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
+  const me = useMe()
   const effRole = useEffectiveProjectRole(org, projectId)
   const { data: project } = useSuspenseQuery(q.project(org, projectId))
+  const inDemoOrg = !!me.demo_mode && me.demo_org_id === org
+  const demoNow = useDemoNow(inDemoOrg && !project.demo_protected)
+  const demoLeft = inDemoOrg && !project.demo_protected ? formatDemoRemaining(lang, project.created_at, me.demo_ttl_seconds ?? 14400, demoNow) : null
   const { data: envs } = useSuspenseQuery(q.environments(org, projectId))
   const { data: services } = useSuspenseQuery(q.services(org, projectId))
   const previewsTab = useRouterState({ select: (s) => s.location.hash.replace(/^#/, '') === 'previews' })
@@ -92,7 +99,23 @@ function ProjectPage() {
   return (
     <>
       <PageHeader
-        title={project.name}
+        title={
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="truncate">{project.name}</span>
+            {inDemoOrg && project.demo_protected && (
+              <Badge className="inline-flex shrink-0 items-center gap-1">
+                <ShieldCheck aria-hidden className="size-3" />
+                {d.showcaseBadge}
+              </Badge>
+            )}
+            {inDemoOrg && !project.demo_protected && (
+              <Badge className="inline-flex shrink-0 items-center gap-1 tabular-nums">
+                <Clock aria-hidden className="size-3" />
+                {demoLeft ? d.clearsIn(demoLeft) : d.clearingSoon}
+              </Badge>
+            )}
+          </span>
+        }
         description={prodUrl ? (
           <a href={prodUrl} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1.5 rounded-xs font-mono text-sm text-subtitle hover:text-title hover:underline hover:underline-offset-4">
             <ExternalLink className="size-3.5 shrink-0" />

@@ -1,4 +1,6 @@
 import type {
+  DemoStatus,
+  DemoSweepReport,
   DomainDNSRecord,
   PlatformPublicPortsSettings,
   PublicPortInput,
@@ -575,6 +577,8 @@ export const api = {
     request<{ user: User; org?: Org }>('/setup', { method: 'POST', body }),
   login: (body: { email: string; password: string }) =>
     request<SignInResult>('/auth/login', { method: 'POST', body }),
+  demoLogin: () =>
+    request<{ user: User; demo_org_id: string; demo_ttl_seconds: number }>('/auth/demo-login', { method: 'POST', body: {} }),
   /** Second step of a sign-in: one of `code` (authenticator app) or `recovery_code`. */
   loginTwoFactor: (body: { challenge: string; code?: string; recovery_code?: string }) =>
     request<{ user: User }>('/auth/login/2fa', { method: 'POST', body }),
@@ -674,7 +678,7 @@ export const api = {
   updateProject: (
     org: string,
     project: string,
-    body: Partial<Pick<Project, 'name' | 'previews_enabled' | 'preview_idle_hours' | 'preview_copy_keys'>> & {
+    body: Partial<Pick<Project, 'name' | 'previews_enabled' | 'preview_idle_hours' | 'preview_copy_keys' | 'demo_protected'>> & {
       protection?: Partial<ProjectProtection>
       toolbar?: Partial<ProjectToolbar>
     },
@@ -1057,6 +1061,11 @@ export const api = {
   previewStorageVolume: (node: string, name: string) => request<StorageVolumeResult>(`/platform/storage/nodes/${id(node)}/volumes/${id(name)}/preview`, { method: 'POST', body: {} }),
   deleteStorageVolume: (node: string, name: string, confirm: string) => request<StorageVolumeResult>(`/platform/storage/nodes/${id(node)}/volumes/${id(name)}`, { method: 'DELETE', body: { confirm } }),
   panelDomain: () => request<PanelDomainState>('/platform/panel-domain'),
+  platformDemo: () => request<DemoStatus>('/platform/demo'),
+  updatePlatformDemo: (ttl_seconds: number) =>
+    request<DemoStatus>('/platform/demo', { method: 'PUT', body: { ttl_seconds } }),
+  initPlatformDemo: () => request<DemoStatus>('/platform/demo/init', { method: 'POST', body: {} }),
+  cleanupPlatformDemo: () => request<DemoSweepReport>('/platform/demo/cleanup', { method: 'POST', body: {} }),
   platformStaticStorage: () => request<StaticStorageConfigView>('/platform/static-storage'),
   putPlatformStaticStorage: (body: StaticStorageConfigInput) =>
     request<StaticStorageConfigView>('/platform/static-storage', { method: 'PUT', body }),

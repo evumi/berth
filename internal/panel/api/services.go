@@ -355,6 +355,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkDemoService(r, &svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := checkMembers(nil, &svc); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -599,6 +603,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	overlapTransition(cur, &next, body)
 	next.Defaults()
 	if err := s.normalize(&next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkDemoService(r, &next); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

@@ -4,7 +4,7 @@ import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-q
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { useT } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { ProjectDeleteImpact } from '@/components/delete-impact'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
@@ -22,8 +22,10 @@ function DangerZone() {
   const { org, project: projectId } = Route.useParams()
   const qc = useQueryClient()
   const navigate = useNavigate()
-  const isOwner = can(useOrgRole(org), 'owner')
+  const me = useMe()
+  const role = useOrgRole(org)
   const { data: project } = useSuspenseQuery(q.project(org, projectId))
+  const canDelete = can(role, 'owner') || (!!me.demo_mode && me.demo_org_id === org && can(role, 'member') && !project.demo_protected)
   const [confirm, setConfirm] = React.useState('')
   const del = useMutation({
     mutationFn: () => api.deleteProject(org, projectId),
@@ -39,7 +41,7 @@ function DangerZone() {
       <CardHeader className={SEC_HEAD} title={t.project.deleteProject} description={t.project.deleteProjectHint} />
       <CardBody className={SEC_BODY}>
         <ProjectDeleteImpact org={org} project={projectId} />
-        {isOwner && (
+        {canDelete && (
           <form
             className="mt-4 flex flex-col gap-2 sm:max-w-md"
             onSubmit={(e) => {
@@ -55,8 +57,8 @@ function DangerZone() {
         )}
       </CardBody>
       <CardFooter className={SEC_FOOT}>
-        <span className="min-w-0 font-desc text-sm text-description">{isOwner ? t.deleteImpact.offline : t.projectSettings.deleteOwnerOnly}</span>
-        {isOwner && (
+        <span className="min-w-0 font-desc text-sm text-description">{canDelete ? t.deleteImpact.offline : t.projectSettings.deleteOwnerOnly}</span>
+        {canDelete && (
           <Button variant="danger" size="sm" className="shrink-0" disabled={confirm !== project.name} loading={del.isPending} onClick={() => del.mutate()}>
             {t.project.deleteProject}
           </Button>

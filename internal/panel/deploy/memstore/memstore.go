@@ -307,6 +307,18 @@ func (y *system) DeleteSession(ctx context.Context, h []byte) error {
 	return nil
 }
 
+func (y *system) DeleteExpiredSessions(ctx context.Context, now time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, r := range s.sessions {
+		if !r.expires.After(now) {
+			delete(s.sessions, k)
+		}
+	}
+	return nil
+}
+
 func (y *system) CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error {
 	s := y.st()
 	s.mu.Lock()
@@ -957,12 +969,25 @@ func (o *orgStore) Projects(ctx context.Context) ([]core.Project, error) {
 
 func (o *orgStore) UpdateProject(ctx context.Context, p *core.Project) error {
 	defer o.lock()()
-	if x, ok := o.s.projects[p.ID]; !ok || x.OrgID != o.org {
+	x, ok := o.s.projects[p.ID]
+	if !ok || x.OrgID != o.org {
 		return notFound("project", p.ID)
 	}
 	p2 := cp(p)
 	p2.OrgID = o.org
+	p2.DemoProtected = x.DemoProtected // written by SetProjectDemoProtected only
+	p2.Deleting = x.Deleting
 	o.s.projects[p.ID] = p2
+	return nil
+}
+
+func (o *orgStore) SetProjectDemoProtected(ctx context.Context, id string, protected bool) error {
+	defer o.lock()()
+	x, ok := o.s.projects[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("project", id)
+	}
+	x.DemoProtected = protected
 	return nil
 }
 

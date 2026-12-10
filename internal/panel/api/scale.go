@@ -9,6 +9,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/demo"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -106,6 +107,10 @@ func (s *server) scaleService(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Replicas < core.MinReplicas || req.Replicas > core.MaxReplicas {
 		s.writeError(w, r, invalid("replicas", "replicas must be between 1 and 20"))
+		return
+	}
+	if s.demoRestricted(r) && req.Replicas > demo.MaxServiceReplicas {
+		s.writeError(w, r, invalid("replicas", "demo mode limits each service to 1 replica"))
 		return
 	}
 	if svc.Paused {

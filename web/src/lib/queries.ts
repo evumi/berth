@@ -122,6 +122,7 @@ export const qk = {
   platformStaticStorage: ['platform', 'static-storage'] as const,
   orgStaticStorage: (org: string) => ['org', org, 'static-storage'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
+  platformDemo: ['platform', 'demo'] as const,
   platformPublicPorts: ['platform', 'public-ports'] as const,
   platformSandboxSettings: ['platform', 'sandbox-settings'] as const,
   cloudProviders: ['platform', 'cloud-providers'] as const,
@@ -395,6 +396,8 @@ export const q = {
   platformPublicPorts: () => queryOptions({ queryKey: qk.platformPublicPorts, queryFn: api.platformPublicPorts, retry: false }),
   platformSandboxSettings: () =>
     queryOptions({ queryKey: qk.platformSandboxSettings, queryFn: api.platformSandboxSettings, retry: false }),
+  platformDemo: () =>
+    queryOptions({ queryKey: qk.platformDemo, queryFn: api.platformDemo, retry: false }),
   sandboxTemplates: (org: string) =>
     queryOptions({ queryKey: qk.sandboxTemplates(org), queryFn: () => api.sandboxTemplates(org), staleTime: 5 * 60_000 }),
   sandboxes: (org: string, status: SandboxStatus | '' = '') =>

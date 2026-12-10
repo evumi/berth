@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/panel/certs"
 	"github.com/evumi/berth/internal/panel/cloudprov"
 	"github.com/evumi/berth/internal/panel/cron"
+	"github.com/evumi/berth/internal/panel/demo"
 	"github.com/evumi/berth/internal/panel/logdrains"
 	"github.com/evumi/berth/internal/panel/machines"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
@@ -154,7 +155,14 @@ func mapError(err error) *Error {
 	var sbxSt *sandboxes.StateError
 	var sbxUnavail *sandboxes.UnavailableError
 	var qe *quotapkg.Error
+	var de *demo.InputError
 	switch {
+	case errors.As(err, &de):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: de.Message, Field: de.Field}
+	case errors.Is(err, demo.ErrDisabled):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "demo mode is disabled"}
+	case errors.Is(err, demo.ErrNotSetup):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "complete panel setup before initializing demo mode"}
 	case errors.As(err, &sbxIn):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: sbxIn.Message, Field: sbxIn.Field}
 	case errors.As(err, &sbxSt):
@@ -231,6 +239,8 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: pst.Message}
 	case errors.Is(err, templates.ErrUnavailable):
 		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "the template needs a capability this panel does not provide"}
+	case errors.Is(err, auth.ErrHashCanceled):
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "authentication did not complete before the request ended; try again"}
 	case errors.Is(err, auth.ErrReauthRequired):
 		return &Error{Status: http.StatusForbidden, Code: codeReauthRequired, Message: "confirm it's you: enter your password or use a passkey"}
 	case errors.As(err, &ssoIn):

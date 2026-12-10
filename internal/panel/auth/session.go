@@ -17,6 +17,8 @@ const (
 	CSRFHeader        = "X-Berth-CSRF"
 	// SessionTTL is the lifetime of a login session.
 	SessionTTL = 30 * 24 * time.Hour
+	// DemoSessionTTL is the shorter lifetime of a public demo login session.
+	DemoSessionTTL = 6 * time.Hour
 )
 
 // hostCookieName prefixes name with __Host- on TLS requests so sibling subdomains cannot toss
