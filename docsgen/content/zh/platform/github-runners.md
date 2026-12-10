@@ -10,12 +10,20 @@ Berth 可以把你现有的静态服务器与弹性云机器池统一变成**成
 
 在创建任何按量付费云机器之前，Berth 始终优先消耗已有的免费算力：
 
-| 层级 | `tier_used` / 执行模式 | 边际成本 | 隔离边界 | 适用场景 |
-|---|---|---|---|---|
-| **Tier 0a** | `static_free` / `sandbox` | **$0** | 共享静态节点上的 gVisor（`runsc`）一次性容器；非 root、`CapDrop: ALL`、零 `/var/run/docker.sock` | Go / Node / Python / Rust / Java / Ruby / PHP、Lint、单元测试、静态构建 |
-| **Tier 0b** | `static_free` / `dedicated_ci` | **$0** | 专用免费静态 CI 机（`worker=false`、`ingress=false`），与生产业务物理隔离 | 在闲置自有机器上运行完整 Docker / Compose / Testcontainers |
-| **Tier 1** | `hourly_reuse` / `vm` | **已付小时内 $0 增量** | 按小时计费云（Vultr / Hetzner）上启用 `reuse_policy: same_org_hourly` 的 `standalone_runner` 暖机；仅限单组织私有非 Fork 仓库，每次作业后彻底清空 `_work` 与 Docker 容器/卷 | 连续触发 Docker/VM 作业，充分利用已付费整点周期、秒级接管 |
-| **Tier 2** | `elastic_vm` / `elastic_node` | 按秒或按小时计费 | 全新 Spot 或按需云 VM（`ephemeral_vm`），作业结束或空闲到期自动销毁 | 突发并发溢流、隔离 Docker 构建、多架构（`amd64` / `arm64`）CI |
+```diagram:runner-tiers-flow
+GitHub workflow_job Webhook -> 安全策略校验（默认拒绝公开/Fork PR）-> 签发一次性 JIT Config
+  1. Tier 0a（$0）       : static_free / sandbox       — 共享静态节点，gVisor (runsc)，非 root，无 docker.sock
+  2. Tier 0b（$0）       : static_free / dedicated_ci  — 专用免费静态 CI 机（worker=false, ingress=false），原生 Docker
+  3. Tier 1（$0 增量）   : hourly_reuse / vm           — 按小时云已付整点内的暖机复用，作业间彻底清理工作区与 Docker
+  4. Tier 2（按需弹性）  : elastic_vm / elastic_node   — 全新 Spot/按需云 VM，空闲或作业结束自动回收
+```
+
+| 层级与模式 | 边际成本 | 隔离边界与适用场景 |
+|---|---|---|
+| **Tier 0a** · `static_free`（`sandbox`） | **$0** | 共享静态节点上的 gVisor（`runsc`）一次性容器，非 root、`CapDrop: ALL`、无 `docker.sock`。适合 Go / Node / Python / Rust / Java 与单测。 |
+| **Tier 0b** · `static_free`（`dedicated_ci`） | **$0** | 专用免费静态 CI 机（`worker=false`、`ingress=false`），与生产业务物理隔离，可运行完整 Docker、Compose 与 Testcontainers。 |
+| **Tier 1** · `hourly_reuse`（`vm`） | **已付小时内 $0 增量** | Vultr / Hetzner 等按小时云上启用 `same_org_hourly` 的暖机；仅限同组织私有非 Fork 仓库，每次作业后清空 `_work` 与 Docker 容器/卷。 |
+| **Tier 2** · `elastic_vm` / `elastic_node` | 按秒或按小时计费 | 全新 Spot 或按需云 VM（`ephemeral_vm`），作业结束或空闲到期自动销毁。适合突发溢流、Docker 构建与 `amd64` / `arm64` 多架构 CI。 |
 
 ## 前置条件与 GitHub App 配置 {#github-app}
 
@@ -48,6 +56,13 @@ Berth 可以把你现有的静态服务器与弹性云机器池统一变成**成
 ## Runner Profile 与 Workflow 接入 {#profiles}
 
 组织 Owner 可在 **设置 → Git 配置 → GitHub Actions 自托管 Runner**（`/o/<org>/settings/git`）创建路由 Profile：
+
+```diagram:runner-console-preview
+设置 -> Git 配置 -> GitHub Actions 自托管 Runner
+- Runner 路由配置：default-ci（sandbox，self-hosted/berth）、docker-ci（vm，Docker，云池回退）
+- 最近 Runner 作业：免费静态节点 ($0) 21s · 整点复用云机 ($0 增量) 12s · 弹性云 VM 16s
+- 节点计算角色：Runner + Tier 0 免费优先（gVisor）与专用 CI 机配置
+```
 
 - **`match_labels`**：匹配规则；仅当 `workflow_job` 的 `runs-on` 包含这里列出的全部标签时才会命中（例如 `["self-hosted", "berth"]` 或 `["self-hosted", "berth", "docker"]`）。
 - **`execution_mode`**：

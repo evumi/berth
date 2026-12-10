@@ -10,6 +10,15 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 
 平台管理员在左侧菜单 **设置 → 云算力**（`/o/<org>/settings/cloud`）中统一管理，页面与「平台」设置一样按功能拆分为 4 个 Tab：
 
+```diagram:cloud-compute-console
+设置 -> 云算力 (/o/<org>/settings/cloud)
+[ 云厂商凭据 | 弹性机器池 | 云主机实例 | 全局熔断开关 ]
+- 云厂商凭据：GCP / Vultr / AWS / Hetzner / OCI 加密凭据（仅显末 4 位）与限流上限
+- 弹性机器池：berth_node / standalone_runner、Spot、计费粒度与复用策略
+- 云主机实例：开机引导、整点复用作业数、排空（Drain）与销毁
+- 全局熔断开关：一键暂停新开机，或暂停并销毁全部活跃云机器
+```
+
 - **云厂商凭据**（`?section=providers`）：通过面板密钥盒加密保存多云凭据（保存后仅显示末 4 位）、一键校验云端连通性，并配置单云账号并发上限（`max_instances`）与每小时最多创建数（`max_creates_per_hour`）。
 - **弹性机器池**（`?section=pools`）：定义可复用的机器池模板（引导模式、区域、架构、规格、Spot 抢占式、计费粒度与复用策略）。在新建/编辑弹窗中可点击**拉取云端区域与规格**直接读取云 API 实时目录。
 - **云主机实例**（`?section=machines`）：实时查看每台云机器的创建、引导、租约活跃、整点复用作业数和预计回收时间，支持手动排空（Drain）与立即销毁。
@@ -153,10 +162,16 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 
 每个弹性机器池需在两种引导模式中二选一，决定云机器是加入 Berth 集群还是保持在生产网之外：
 
-| 引导模式 | 是否加入 Berth 集群 | 支持负载 | 隔离边界 |
-|---|---|---|---|
-| `berth_node` | 是（标记 `ephemeral: true`，禁止入口与有状态服务） | 镜像构建（`builder`）、无状态服务（`worker`）、gVisor Runner（`runner`）、沙箱（`sandbox`） | 用户容器强制 gVisor（`runsc`）隔离，不能提升为 Ingress 节点 |
-| `standalone_runner` | 否（仅通过面板 HTTPS 引导与轮询接口通信） | 需要原生 Docker / Compose / Testcontainers 的 GitHub Actions Runner | 独立整机隔离，不接入生产集群私网 |
+```diagram:cloud-lifecycle-arch
+berth-panel（云厂商凭据 · 机器池 · Reconciler · 零密钥 HTTPS 引导）
+  ├── mTLS gRPC :7001 / 私网 VPC ──▶ berth_node（ephemeral: true，gVisor runsc，Builder / Worker / Runner / Sandbox）
+  └── 仅 HTTPS 引导与轮询       ──▶ standalone_runner（不入私网，原生 Docker / Compose / Testcontainers，整点复用或用完即毁）
+```
+
+| 引导模式 | 网络与集群边界 | 适用负载与隔离 |
+|---|---|---|
+| `berth_node` | 加入 Berth 集群（`ephemeral: true`），禁止提升为 Ingress | 镜像构建、无状态服务、gVisor Runner 与沙箱；强制 `runsc` 隔离，禁止有状态卷与数据库 |
+| `standalone_runner` | 永不接入生产私网，仅通过面板 HTTPS 引导与轮询通信 | 独立 GitHub Actions Runner 整机，提供原生 Docker / Compose / Testcontainers |
 
 回收策略会按云厂商计费粒度自动适配：
 

@@ -10,6 +10,15 @@ Berth includes a unified multi-cloud VM lifecycle engine (`cloud_providers`, `ma
 
 Platform administrators manage Cloud Compute from **Settings → Cloud Compute** (`/o/<org>/settings/cloud`), organized into four dedicated tabs:
 
+```diagram:cloud-compute-console
+Settings -> Cloud Compute (/o/<org>/settings/cloud)
+[ Cloud Providers | Machine Pools | Elastic Machines | Kill Switch ]
+- Cloud Providers: GCP / Vultr / AWS / Hetzner / OCI sealed credentials (last4) + rate limits
+- Machine Pools: berth_node or standalone_runner, Spot, billing_unit, reuse_policy
+- Elastic Machines: live provisioning, warm reuse counts, Drain / Destroy actions
+- Kill Switch: pause all cloud provisioning or pause & terminate all active VMs
+```
+
 - **Cloud Providers** (`?section=providers`): Store sealed cloud credentials (`secrets.Box`, showing only the last 4 characters after save), validate API connectivity, and configure per-provider concurrency (`max_instances`) and hourly creation (`max_creates_per_hour`) guardrails.
 - **Machine Pools** (`?section=pools`): Define reusable VM templates shared across builders, stateless workers, sandboxes, and GitHub Actions runners. Click **Fetch Cloud Catalog** inside the pool editor to pull live regions and VM plans directly from the provider API.
 - **Elastic Machines** (`?section=machines`): Monitor live VM provisioning, bootstrap progress, active leases, hourly warm reuse counts, and scheduled reclamation, or manually drain and destroy individual VMs.
@@ -153,10 +162,16 @@ Override shape sizing per pool with `provider_config_json`, for example `{"ocpus
 
 Each Machine Pool chooses one of two bootstrap modes depending on whether VMs should join the Berth cluster or stay strictly outside the production mesh:
 
-| Bootstrap mode | Joins Berth mesh | Workloads supported | Typical isolation |
-|---|---|---|---|
-| `berth_node` | Yes (`ephemeral: true`, non-ingress, no stateful/DB placement) | Image builders (`builder`), stateless services (`worker`), gVisor GitHub runners (`runner`), sandboxes (`sandbox`) | Container workloads run under gVisor (`runsc`); never promoted to ingress |
-| `standalone_runner` | No (communicates only over panel HTTPS bootstrap/poll APIs) | Dedicated GitHub Actions runners requiring native Docker, Compose, or Testcontainers | Full VM boundary outside the production cluster mesh |
+```diagram:cloud-lifecycle-arch
+berth-panel (Cloud Providers · Machine Pools · Reconciler · Zero-Secret HTTPS Bootstrap)
+  ├── mTLS gRPC :7001 / Private VPC ──▶ berth_node (ephemeral: true, gVisor runsc, Builder / Worker / Runner / Sandbox)
+  └── HTTPS bootstrap & poll only   ──▶ standalone_runner (no mesh, native Docker / Compose / Testcontainers, hourly reuse or ephemeral_vm)
+```
+
+| Bootstrap mode | Network boundary | Workloads and isolation |
+|---|---|---|
+| `berth_node` | Joins Berth mesh (`ephemeral: true`); never promoted to ingress | Builders, stateless workers, gVisor runners, and sandboxes under `runsc`; stateful volumes and databases are blocked |
+| `standalone_runner` | Outside production mesh; HTTPS bootstrap and poll only | Dedicated GitHub Actions runners with native Docker, Compose, and Testcontainers inside an isolated VM |
 
 Lifecycle reclamation adapts automatically to each cloud's billing unit:
 

@@ -118,9 +118,12 @@
   border-bottom: 0;
 }
 /* A short first column (a transport, a flag, a tool name) must not break mid-word when a long
-   description squeezes it. */
+   description squeezes it. Normal word wrapping prevents English words in multi-column tables
+   from splitting mid-word into narrow vertical columns; wide tables scroll in .docs-scroll. */
 .docs-prose td {
-  min-width: 3.5em;
+  min-width: 6.5rem;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 .docs-prose td:first-child {
   white-space: nowrap;

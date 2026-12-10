@@ -10,12 +10,20 @@ Berth turns your existing static servers and elastic cloud pools into a **cost-f
 
 Berth always attempts free owned capacity before provisioning any paid cloud VM:
 
-| Tier | `tier_used` / mode | Marginal cost | Isolation boundary | Best for |
-|---|---|---|---|---|
-| **Tier 0a** | `static_free` / `sandbox` | **$0** | gVisor (`runsc`) ephemeral container on shared static Berth nodes; non-root, `CapDrop: ALL`, zero `/var/run/docker.sock` | Go, Node, Python, Rust, Java, Ruby, PHP, linting, unit tests, static builds |
-| **Tier 0b** | `static_free` / `dedicated_ci` | **$0** | Dedicated free static host (`worker=false`, `ingress=false`) physically separated from production apps | Full Docker / Compose / Testcontainers on idle owned hardware |
-| **Tier 1** | `hourly_reuse` / `vm` | **$0 within paid hour** | Warm `standalone_runner` VM on hourly-billed clouds (Vultr / Hetzner) with `reuse_policy: same_org_hourly`; single-org private non-fork repos only, `_work` and Docker state wiped between jobs | Consecutive Docker/VM CI jobs without wasting minimum hourly cloud charges |
-| **Tier 2** | `elastic_vm` / `elastic_node` | Pay-per-second or pay-per-hour | Fresh Spot or On-Demand cloud VM (`ephemeral_vm`), destroyed automatically after idle or job completion | Overflow burst capacity, isolated Docker builds, multi-arch (`amd64` / `arm64`) CI |
+```diagram:runner-tiers-flow
+GitHub workflow_job Webhook -> Policy Check (block public/fork PRs) -> Mint Single-Use JIT Config
+  1. Tier 0a ($0)       : static_free / sandbox       — shared static nodes, gVisor (runsc), non-root, no docker.sock
+  2. Tier 0b ($0)       : static_free / dedicated_ci  — dedicated static host (worker=false, ingress=false), full Docker
+  3. Tier 1 ($0 delta)  : hourly_reuse / vm           — warm standalone_runner VM within paid hour, wiped between jobs
+  4. Tier 2 (on-demand) : elastic_vm / elastic_node   — fresh Spot/On-Demand cloud VM, auto-reclaimed after idle or job
+```
+
+| Tier & mode | Marginal cost | Isolation and best-fit workloads |
+|---|---|---|
+| **Tier 0a** · `static_free` (`sandbox`) | **$0** | Ephemeral gVisor (`runsc`) container on shared static nodes (non-root, `CapDrop: ALL`, zero `docker.sock`). Ideal for Go, Node, Python, Rust, Java, lint, and unit tests. |
+| **Tier 0b** · `static_free` (`dedicated_ci`) | **$0** | Dedicated free static host (`worker=false`, `ingress=false`), physically isolated from production apps. Runs full Docker, Compose, and Testcontainers. |
+| **Tier 1** · `hourly_reuse` (`vm`) | **$0 within paid hour** | Warm `standalone_runner` VM on hourly clouds (Vultr / Hetzner) with `same_org_hourly`; private non-fork repos only, `_work` and Docker state wiped between jobs. |
+| **Tier 2** · `elastic_vm` / `elastic_node` | Pay-per-second or per-hour | Fresh Spot or On-Demand cloud VM (`ephemeral_vm`), destroyed automatically on idle or completion. Handles burst overflow, Docker builds, and `amd64` / `arm64` CI. |
 
 ## Prerequisites and GitHub App setup {#github-app}
 
@@ -48,6 +56,13 @@ Configure cloud providers and `standalone_runner` (for full Docker VMs) or `bert
 ## Runner Profiles and workflow usage {#profiles}
 
 Organization owners create Runner Profiles under **Settings → Git → GitHub Actions Self-Hosted Runners** (`/o/<org>/settings/git`):
+
+```diagram:runner-console-preview
+Settings -> Git -> GitHub Actions Self-Hosted Runners
+- Runner Profiles: default-ci (sandbox, self-hosted/berth), docker-ci (vm, Docker, pool fallback)
+- Recent Runner Jobs: Free Static ($0) 21s · Hourly Warm Reuse ($0 delta) 12s · Elastic Cloud VM 16s
+- Nodes: Runner + Tier 0 Free First (gVisor) and Dedicated CI static host configuration
+```
 
 - **`match_labels`**: Every label listed here must appear in a job's `runs-on` array to match (for example `["self-hosted", "berth"]` or `["self-hosted", "berth", "docker"]`).
 - **`execution_mode`**:
