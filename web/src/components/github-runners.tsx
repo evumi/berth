@@ -4,6 +4,7 @@ import {
   Activity,
   Container,
   Cpu,
+  FileCode2,
   PenLine,
   Play,
   Plus,
@@ -67,7 +68,7 @@ export function GitHubRunnersSection({
   const firstLabels = profiles.data?.find((p) => p.enabled)?.match_labels ?? ['self-hosted', 'berth']
 
   return (
-    <section className="flex flex-col gap-6 border-t border-border-light pt-6" data-testid="github-runners-section">
+    <section className="flex flex-col gap-6" data-testid="github-runners-section">
       <div>
         <h2 className="text-lg font-medium text-title">{ct.runners.title}</h2>
         <p className="mt-1 font-desc text-sm text-description">{ct.runners.description}</p>
@@ -79,13 +80,22 @@ export function GitHubRunnersSection({
 
       <RunnerProfilesCard org={org} isOwner={isOwner} />
 
-      <CodeBlock
-        code={runnerWorkflowSnippet(firstLabels)}
-        language="yaml"
-        label={ct.runners.snippet.title}
-        note={ct.runners.snippet.note}
-        testId="runner-workflow-snippet"
-      />
+      <Card data-testid="runner-snippet-card">
+        <CardHeader
+          className={SEC_HEAD}
+          icon={<FileCode2 />}
+          title={ct.runners.snippet.title}
+          description={ct.runners.snippet.note}
+        />
+        <CardBody className={SEC_BODY}>
+          <CodeBlock
+            code={runnerWorkflowSnippet(firstLabels)}
+            language="yaml"
+            label=".github/workflows/ci.yml"
+            testId="runner-workflow-snippet"
+          />
+        </CardBody>
+      </Card>
 
       <RunnerJobsCard org={org} canWrite={canWrite} />
     </section>

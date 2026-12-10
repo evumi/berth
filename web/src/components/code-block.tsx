@@ -104,7 +104,13 @@ export function CodeBlock({
           {copy && <CopyButton value={code} label={copyLabel} className="shrink-0" />}
         </div>
       )}
-      {note}
+      {typeof note === 'string' ? (
+        <p className={cn('px-3.5 pb-2 font-desc text-sm leading-relaxed', terminal ? 'text-term-muted' : 'text-description')}>
+          {note}
+        </p>
+      ) : (
+        note
+      )}
       <pre
         data-testid={testId}
         className={cn(

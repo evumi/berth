@@ -55,7 +55,7 @@ Configure cloud providers and `standalone_runner` (for full Docker VMs) or `bert
 
 ## Runner Profiles and workflow usage {#profiles}
 
-Organization owners create Runner Profiles under **Settings → Git → GitHub Actions Self-Hosted Runners** (`/o/<org>/settings/git`):
+Organization owners create Runner Profiles under **Settings → Git → GitHub Runners** (`/o/<org>/settings/git?section=runners`):
 
 ```diagram:runner-console-preview
 Settings -> Git -> GitHub Actions Self-Hosted Runners

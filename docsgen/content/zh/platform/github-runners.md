@@ -55,7 +55,7 @@ GitHub workflow_job Webhook -> 安全策略校验（默认拒绝公开/Fork PR�
 
 ## Runner Profile 与 Workflow 接入 {#profiles}
 
-组织 Owner 可在 **设置 → Git 配置 → GitHub Actions 自托管 Runner**（`/o/<org>/settings/git`）创建路由 Profile：
+组织 Owner 可在 **设置 → Git 配置 → GitHub Runner**（`/o/<org>/settings/git?section=runners`）创建路由 Profile：
 
 ```diagram:runner-console-preview
 设置 -> Git 配置 -> GitHub Actions 自托管 Runner

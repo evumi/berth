@@ -2,6 +2,14 @@ import { pickLang, useLang, type Lang } from '.'
 
 const zh = {
   nav: '云算力',
+  gitTabs: {
+    title: 'Git 配置模块',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runner',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
   tabs: {
     title: '云算力模块',
     providers: '云厂商凭据',
@@ -229,7 +237,7 @@ const zh = {
       ownerOnlyHint: '仅组织 Owner 可创建、修改或删除 Runner Profile。',
     },
     snippet: {
-      title: '快速接入示例（.github/workflows/ci.yml）',
+      title: '快速接入示例',
       note: '直接复制到仓库 workflow 文件即可；Berth 会按「免费自有节点 → 已付费整点复用机 → Spot/按需云机」顺序自动调度。',
     },
     jobs: {
@@ -268,6 +276,14 @@ const zh = {
 
 const en: typeof zh = {
   nav: 'Cloud Compute',
+  gitTabs: {
+    title: 'Git settings sections',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runners',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
   tabs: {
     title: 'Cloud Compute sections',
     providers: 'Cloud Providers',
@@ -495,7 +511,7 @@ const en: typeof zh = {
       ownerOnlyHint: 'Only organization owners can create, edit, or delete runner profiles.',
     },
     snippet: {
-      title: 'Quick-Start Workflow (.github/workflows/ci.yml)',
+      title: 'Quick-Start Workflow',
       note: 'Copy into your repository workflow. Berth schedules Free Static Nodes → Paid Hourly Warm VMs → Elastic Spot/On-Demand VMs automatically.',
     },
     jobs: {
@@ -534,6 +550,14 @@ const en: typeof zh = {
 
 const ja: typeof zh = {
   nav: 'クラウド計算',
+  gitTabs: {
+    title: 'Git 設定セクション',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runner',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
   tabs: {
     title: 'クラウド計算セクション',
     providers: 'プロバイダー',
@@ -761,7 +785,7 @@ const ja: typeof zh = {
       ownerOnlyHint: 'Runner プロファイルの作成・編集・削除は組織オーナーのみ可能です。',
     },
     snippet: {
-      title: 'クイックスタート（.github/workflows/ci.yml）',
+      title: 'クイックスタート',
       note: 'リポジトリにコピーするだけで利用できます。無料静的ノード → 課金時間内再利用 VM → 弾性クラウド VM の順で自動配置されます。',
     },
     jobs: {
@@ -800,6 +824,14 @@ const ja: typeof zh = {
 
 const es: typeof zh = {
   nav: 'Cómputo en la nube',
+  gitTabs: {
+    title: 'Secciones de configuración Git',
+    github: 'GitHub',
+    app: 'GitHub App',
+    runners: 'GitHub Runners',
+    gitlab: 'GitLab',
+    gitea: 'Gitea',
+  },
   tabs: {
     title: 'Secciones de cómputo en la nube',
     providers: 'Proveedores',
@@ -1027,7 +1059,7 @@ const es: typeof zh = {
       ownerOnlyHint: 'Solo los propietarios de la organización pueden crear, editar o eliminar perfiles de runner.',
     },
     snippet: {
-      title: 'Ejemplo rápido (.github/workflows/ci.yml)',
+      title: 'Ejemplo rápido',
       note: 'Copia esto en tu repositorio. Berth programa automáticamente Nodos estáticos gratis → VMs reutilizadas en hora pagada → VMs Spot/bajo demanda.',
     },
     jobs: {

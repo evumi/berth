@@ -13,6 +13,7 @@ import {
 } from './cloud-compute'
 import { isPlatformSection, PLATFORM_SECTIONS } from '@/components/platform-settings-nav'
 import { CLOUD_SECTIONS, currentCloudSection, isCloudSection } from '@/components/cloud-settings-nav'
+import { currentGitSection, GIT_SECTIONS, isGitSection } from '@/components/git-settings-nav'
 
 describe('cloud compute helpers', () => {
   it('registers all 5 cloud providers with billing defaults', () => {
@@ -87,5 +88,15 @@ describe('cloud compute helpers', () => {
     expect(currentCloudSection({})).toBe('providers')
     expect(currentCloudSection({ section: 'machines' })).toBe('machines')
     expect(currentCloudSection({ section: 'invalid' })).toBe('providers')
+  })
+
+  it('splits git settings into tabs and gates the platform GitHub App tab to admins', () => {
+    expect(GIT_SECTIONS).toEqual(['github', 'app', 'runners', 'gitlab', 'gitea'])
+    expect(isGitSection('runners')).toBe(true)
+    expect(isGitSection('unknown')).toBe(false)
+    expect(currentGitSection({}, true)).toBe('github')
+    expect(currentGitSection({ section: 'runners' }, false)).toBe('runners')
+    expect(currentGitSection({ section: 'app' }, true)).toBe('app')
+    expect(currentGitSection({ section: 'app' }, false)).toBe('github')
   })
 })

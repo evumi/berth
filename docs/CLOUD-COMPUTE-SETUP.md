@@ -119,7 +119,7 @@ If you have an idle free machine (e.g., GCP Free Tier, Oracle Always-Free ARM, o
 2. Configure your GitHub App permissions:
    - **New GitHub App (one-click)**: In **Organization Settings → Git**, enable the optional **"Also enable GitHub Actions Self-Hosted Runners"** switch (`enable_runners: true`) before creating the app—Berth automatically adds `Repository administration: Read & write` and the `workflow_job` event to the manifest.
    - **Existing GitHub App**: In GitHub App settings, subscribe to the **`workflow_job`** webhook event and grant **`Repository administration: Read & write`** (required for `generate-jitconfig`) and **`Actions: Read`**.
-3. In **Organization Settings → Git** (`/o/<org>/settings/git`), scroll to **GitHub Actions Self-Hosted Runners** and create a **Runner Profile**:
+3. In **Organization Settings → Git → GitHub Runners** (`/o/<org>/settings/git?section=runners`), create a **Runner Profile**:
    - **Pure-language fast CI**: `match_labels: ["self-hosted", "berth"]`, `execution_mode: "auto"`, `require_docker: false`.
    - **Full Docker / Compose CI**: `match_labels: ["self-hosted", "berth", "docker"]`, `execution_mode: "auto"`, `require_docker: true`, select your `standalone_runner` fallback pools.
 4. Reference the profile labels in `.github/workflows/ci.yml`:

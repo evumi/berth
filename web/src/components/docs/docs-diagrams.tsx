@@ -1797,11 +1797,11 @@ function RunnerConsolePreview() {
   const [view, setView] = React.useState<ViewKey>('jobs')
 
   const views: { key: ViewKey; label: string; url: string }[] = [
-    { key: 'jobs', label: zh ? '最近 Runner 作业' : 'Recent Runner Jobs', url: 'berth.example.com/o/acme/settings/git' },
-    { key: 'profiles', label: zh ? 'Runner 路由配置' : 'Runner Profiles', url: 'berth.example.com/o/acme/settings/git' },
+    { key: 'jobs', label: zh ? '最近 Runner 作业' : 'Recent Runner Jobs', url: 'berth.example.com/o/acme/settings/git?section=runners' },
+    { key: 'profiles', label: zh ? 'Runner 路由配置' : 'Runner Profiles', url: 'berth.example.com/o/acme/settings/git?section=runners' },
     { key: 'nodes', label: zh ? '节点 Runner 角色' : 'Node Runner Roles', url: 'berth.example.com/o/acme/nodes' },
   ]
-  const curUrl = views.find((v) => v.key === view)?.url ?? 'berth.example.com/o/acme/settings/git'
+  const curUrl = views.find((v) => v.key === view)?.url ?? 'berth.example.com/o/acme/settings/git?section=runners'
 
   return (
     <figure
