@@ -3,6 +3,7 @@ import { useGeoText } from '@/i18n/geo'
 import { serviceOtelActive } from '@/lib/otel'
 import { useOrgVariablesText } from '@/i18n/org-variables'
 import { useEdgeOverviewText } from '@/i18n/edge-overview'
+import { useCloudComputeText } from '@/i18n/cloud-compute'
 import { RouteSkeleton } from './page-skeleton'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
@@ -23,6 +24,7 @@ import {
   UserRound,
   Braces,
   Clock,
+  Cloud,
   Database,
   GitBranch,
   GitPullRequest,
@@ -650,7 +652,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText()
+  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText(), cloud = useCloudComputeText()
   const me = useMe()
   const membership = useOrgMembership(org)
   const role = normalizeRole(membership?.role)
@@ -696,6 +698,7 @@ function useOrgTabs(org: string): TabItem[] {
   if (role === 'owner') items.push({ to: '/o/$org/settings/registry-credentials', label: t.remoteBuild.registries, icon: SlidersHorizontal, nested: true })
   if (me.platform_admin) items.push(
     { to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true },
+    { to: '/o/$org/settings/cloud', label: cloud.nav, icon: Cloud, nested: true },
     { to: '/o/$org/settings/system', label: t.orgSettings.tabs.system, icon: Settings, nested: true },
   )
   return items

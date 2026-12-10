@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
@@ -53,23 +54,32 @@ import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 
-export function PlatformCloudComputeSection() {
+export function CloudKillSwitchBanner({ org }: { org: string }) {
   const ct = useCloudComputeText()
+  const ks = useQuery(q.cloudKillSwitch())
+  if (!ks.data?.paused) return null
   return (
-    <div className="flex flex-col gap-8" data-testid="platform-cloud-compute">
-      <div className="border-b border-border-light pb-4">
-        <h2 className="text-lg font-medium text-title">{ct.platform.title}</h2>
-        <p className="mt-1 font-desc text-sm text-description">{ct.platform.description}</p>
-      </div>
-      <KillSwitchCard />
-      <CloudProvidersCard />
-      <MachinePoolsCard />
-      <ElasticMachinesCard />
-    </div>
+    <Callout
+      tone="danger"
+      title={ct.platform.killSwitch.pausedBadge}
+      action={
+        <Link
+          to="/o/$org/settings/cloud"
+          params={{ org }}
+          search={{ section: 'killSwitch' }}
+          className="text-sm font-medium text-title underline decoration-border underline-offset-4 hover:decoration-current"
+        >
+          {ct.platform.killSwitch.pausedBannerLink}
+        </Link>
+      }
+    >
+      {ct.platform.killSwitch.pausedBanner}
+      {ks.data.reason ? ` (${ks.data.reason})` : ''}
+    </Callout>
   )
 }
 
-function KillSwitchCard() {
+export function CloudKillSwitchCard() {
   const t = useT()
   const ct = useCloudComputeText()
   const lang = useLang()
@@ -191,7 +201,7 @@ function KillSwitchCard() {
   )
 }
 
-function CloudProvidersCard() {
+export function CloudProvidersCard() {
   const t = useT()
   const ct = useCloudComputeText()
   const lang = useLang()
@@ -540,7 +550,7 @@ function CloudProviderDialog({
   )
 }
 
-function MachinePoolsCard() {
+export function MachinePoolsCard() {
   const t = useT()
   const ct = useCloudComputeText()
   const qc = useQueryClient()
@@ -1163,7 +1173,7 @@ function MachinePoolDialog({
   )
 }
 
-function ElasticMachinesCard() {
+export function ElasticMachinesCard() {
   const t = useT()
   const ct = useCloudComputeText()
   const lang = useLang()

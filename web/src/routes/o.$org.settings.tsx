@@ -3,6 +3,7 @@ import { useT } from '@/i18n'
 import { useOrgVariablesText } from '@/i18n/org-variables'
 import { useReleaseText } from '@/i18n/release'
 import { useCIText } from '@/i18n/ci'
+import { useCloudComputeText } from '@/i18n/cloud-compute'
 import { PageHeader } from '@/components/common'
 
 export const Route = createFileRoute('/o/$org/settings')({
@@ -14,6 +15,7 @@ function SettingsLayout() {
   const rel = useReleaseText()
   const vars = useOrgVariablesText()
   const ci = useCIText()
+  const cloud = useCloudComputeText()
   // Each page is titled after its own subject (the word its nav item uses), with what it is
   // for underneath. Pages whose first heading used to repeat that no longer carry it.
   const path = useLocation({ select: (location) => location.pathname })
@@ -26,6 +28,7 @@ function SettingsLayout() {
     notifications: { title: tabs.notifications },
     backups: { title: tabs.backups, description: t.backupTarget.subtitle },
     platform: { title: tabs.platform },
+    cloud: { title: cloud.platform.title, description: cloud.platform.description },
     variables: { title: vars.title, description: vars.subtitle },
     'log-drains': { title: t.logDrains.title, description: t.logDrains.subtitle },
     'registry-credentials': { title: t.remoteBuild.registries, description: t.remoteBuild.registriesHint },

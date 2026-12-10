@@ -45,7 +45,7 @@ var guideList = []struct{ path, section string }{
 	{"cli/install", "start"}, {"cli/login", "start"}, {"cli/first-deploy", "start"},
 	{"mcp/connect", "mcp"}, {"mcp/authorization", "mcp"}, {"mcp/secrets", "mcp"},
 	{"apps/headers", "apps"}, {"apps/services", "apps"}, {"apps/sandboxes", "apps"},
-	{"platform/architecture", "platform"}, {"platform/plugins", "platform"}, {"platform/otel", "platform"}, {"platform/notifications", "platform"}, {"platform/podman", "platform"}, {"platform/benchmark", "platform"},
+	{"platform/architecture", "platform"}, {"platform/plugins", "platform"}, {"platform/otel", "platform"}, {"platform/notifications", "platform"}, {"platform/podman", "platform"}, {"platform/cloud-compute", "platform"}, {"platform/github-runners", "platform"}, {"platform/benchmark", "platform"},
 }
 
 // CommandSlug is the URL slug of a catalog command: "deployment create" is
