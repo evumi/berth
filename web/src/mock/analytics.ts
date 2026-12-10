@@ -147,9 +147,13 @@ export function installAnalyticsMock({ on, json, err, flag }: Hooks) {
     } else {
       dates = []
       let cur = calendarDate(start, tz)
-      const last = calendarDate(end - 1, tz)
+      let last = calendarDate(end - 1, tz)
+      if (interval === 'month') {
+        cur = `${cur.slice(0, 7)}-01`
+        last = `${last.slice(0, 7)}-01`
+      }
       while (cur <= last && dates.length < 120) {
-        dates.push(interval === 'month' ? `${cur.slice(0, 7)}-01` : cur)
+        dates.push(cur)
         if (interval === 'month') {
           const [y, m] = cur.split('-').map(Number)
           cur = new Date(Date.UTC(y!, m!, 1)).toISOString().slice(0, 10)

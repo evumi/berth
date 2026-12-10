@@ -5,6 +5,8 @@ const url = '/o/org_harbor/services/svc_web/analytics?tab=evumi'
 const shotDir = process.env.ANALYTICS_SHOT_DIR
 
 test('analytics report renders clean surface hero chart and proportional breakdown cards', async ({ page }) => {
+  // Freeze wall-clock time so Today always spans multiple hourly buckets deterministically in CI.
+  await page.clock.setFixedTime(new Date('2026-12-10T14:30:00Z'))
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.addInitScript(() => {
     localStorage.setItem('berth_lang', 'zh')
@@ -21,6 +23,7 @@ test('analytics report renders clean surface hero chart and proportional breakdo
 
   const hero = page.getByRole('region', { name: '访问趋势', exact: true })
   await expect(hero.locator('svg path').first()).toBeVisible()
+  await expect(hero.locator('svg text', { hasText: /^\d{2}:00$/ }).first()).toBeVisible()
 
   const pages = page.getByRole('region', { name: '页面', exact: true })
   await expect(pages.getByText('/', { exact: true })).toBeVisible()
@@ -37,10 +40,12 @@ test('analytics report renders clean surface hero chart and proportional breakdo
   await page.getByRole('radio', { name: '24 小时', exact: true }).click()
   await expect(page.getByRole('radio', { name: '24 小时', exact: true })).toHaveAttribute('aria-checked', 'true')
   await expect(hero.locator('svg path').first()).toBeVisible()
+  await expect(hero.locator('svg text', { hasText: /^\d{2}:00$/ }).first()).toBeVisible()
 
   await page.getByRole('radio', { name: '7 天', exact: true }).click()
   await expect(page.getByText('正在刷新报表')).toHaveCount(0)
   await expect(hero.locator('svg path').first()).toBeVisible()
+  await expect(hero.locator('svg text', { hasText: /^12\/\d+$/ }).first()).toBeVisible()
 
   // Click KPI header cell to switch chart series to Pageviews.
   await hero.getByRole('button', { name: /浏览量/ }).click()
@@ -57,6 +62,7 @@ test('analytics report renders clean surface hero chart and proportional breakdo
 })
 
 test('analytics report fits dark theme and 390px mobile without horizontal overflow', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-10T14:30:00Z'))
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.addInitScript(() => {
     localStorage.setItem('berth_lang', 'zh')
@@ -84,4 +90,22 @@ test('analytics report fits dark theme and 390px mobile without horizontal overf
   if (shotDir) {
     await page.screenshot({ path: path.join(shotDir, 'analytics-mobile-dark.png'), fullPage: true })
   }
+})
+
+test('analytics report renders a single-bucket first-hour Today point cleanly with two hourly ticks', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-10T00:05:00Z'))
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => {
+    localStorage.setItem('berth_lang', 'en')
+    localStorage.setItem('berth_theme', 'light')
+    localStorage.setItem('berth.analytics.manual.org_harbor.svc_web', '1')
+  })
+  await page.goto(url)
+  const hero = page.getByRole('region', { name: 'Traffic', exact: true })
+  await expect(hero.locator('svg circle').first()).toBeVisible()
+  await expect(hero.locator('svg text', { hasText: '00:00' })).toBeVisible()
+  await expect(hero.locator('svg text', { hasText: '01:00' })).toBeVisible()
+  // English midnight header uses 00:00 (h23), never 24:00.
+  await expect(hero.getByText(/Dec 10, 00:00/)).toBeVisible()
+  await expect(hero.getByText(/24:00/)).toHaveCount(0)
 })

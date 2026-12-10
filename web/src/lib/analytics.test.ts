@@ -8,6 +8,7 @@ import {
   parseSeriesTimestamp,
   resolveAnalyticsRange,
   resolveTimeXAxis,
+  validTimezone,
 } from './analytics-client'
 
 describe('localReturnTo', () => {
@@ -93,9 +94,37 @@ describe('resolveTimeXAxis', () => {
     const ticks = cleanTimeTicks(start, end, 6, 'Asia/Shanghai', 'hour')
     expect(ticks).toEqual([start, start + 3_600_000, end])
   })
+
+  it('expands a single-bucket first-hour Today point to a full 1-hour axis with two ticks', () => {
+    const start = firstInstantOn('2026-12-10', 'UTC')
+    const end = start + 5 * 60_000 // 00:05 UTC
+    const axis = resolveTimeXAxis([start], { start, end, interval: 'hour' }, 'UTC')
+    expect(axis.domain).toEqual([start, start + 3_600_000])
+    expect(axis.ticks).toEqual([start, start + 3_600_000])
+  })
+
+  it('bounds ticks safely on wide hourly spans and out-of-range timestamps', () => {
+    const start = Date.UTC(2026, 0, 1, 0, 0, 0)
+    const end = Date.UTC(2026, 2, 1, 0, 0, 0) // 59 days with interval='hour'
+    const ticks = cleanTimeTicks(start, end, 6, 'UTC', 'hour')
+    expect(ticks).toBeDefined()
+    expect(ticks!.length).toBeGreaterThanOrEqual(2)
+    expect(ticks!.length).toBeLessThanOrEqual(10)
+    expect(cleanTimeTicks(0, 9_000_000_000_000_000, 6, 'UTC', 'hour')).toBeUndefined()
+    expect(resolveTimeXAxis([9_000_000_000_000_000], { start, end, interval: 'hour' }, 'UTC')).toEqual({
+      span: end - start,
+    })
+  })
 })
 
 describe('Evumi Report API range, parsing, and zero-filling', () => {
+  it('validates IANA timezones safely', () => {
+    expect(validTimezone('Asia/Shanghai')).toBe('Asia/Shanghai')
+    expect(validTimezone('  UTC  ')).toBe('UTC')
+    expect(validTimezone('')).toBeUndefined()
+    expect(validTimezone('Mars/Olympus_Mons')).toBeUndefined()
+  })
+
   it('requests hourly interval for today and 24h and daily interval for multi-day presets', () => {
     const now = Date.UTC(2026, 11, 10, 14, 1, 13) // 2026-12-10 22:01:13 Asia/Shanghai
     const today = resolveAnalyticsRange('today', now, 'Asia/Shanghai')
@@ -117,7 +146,7 @@ describe('Evumi Report API range, parsing, and zero-filling', () => {
     expect(resolveAnalyticsRange('90d', now, 'Asia/Shanghai').interval).toBe('day')
   })
 
-  it('parses Evumi epoch-ms hourly keys, site-local calendar dates, and ISO strings', () => {
+  it('parses Evumi epoch-ms hourly keys, site-local calendar dates, and ISO strings while rejecting out-of-range ms', () => {
     const hourMs = Date.UTC(2026, 11, 10, 6, 0, 0)
     expect(parseSeriesTimestamp(String(hourMs), 'Asia/Shanghai')).toBe(hourMs)
     // Calendar date resolves to midnight in the site timezone, not UTC midnight (08:00 CST).
@@ -125,6 +154,7 @@ describe('Evumi Report API range, parsing, and zero-filling', () => {
     expect(parseSeriesTimestamp('2026-12-10', 'America/New_York')).toBe(Date.UTC(2026, 11, 10, 5, 0, 0))
     expect(parseSeriesTimestamp('2026-12-10T06:00:00.000Z', 'Asia/Shanghai')).toBe(hourMs)
     expect(Number.isNaN(parseSeriesTimestamp('not-a-date', 'UTC'))).toBe(true)
+    expect(Number.isNaN(parseSeriesTimestamp('9999999999999999', 'UTC'))).toBe(true)
   })
 
   it('zero-fills sparse Evumi hourly series for today and 24h in site timezone', () => {
@@ -154,13 +184,13 @@ describe('Evumi Report API range, parsing, and zero-filling', () => {
     expect(filled24h.find((p) => p.date === activeHour)?.visitors).toBe(42)
   })
 
-  it('zero-fills sparse daily series and preserves empty series as empty', () => {
+  it('zero-fills sparse daily series, handles seriesInterval day downgrade, month/minute intervals, extra points, and null metrics', () => {
     const start = Date.UTC(2026, 11, 3, 14, 0, 0) // Dec 3 22:00 CST
     const end = Date.UTC(2026, 11, 10, 14, 0, 0) // Dec 10 22:00 CST
     const scope = { start, end, interval: 'day' as const }
     const filled = fillOverviewSeries(
       [
-        { date: '2026-12-04', visitors: 120, visits: 130, pageviews: 200 },
+        { date: '2026-12-04T00:00:00.000Z', visitors: 120, visits: 130, pageviews: 200 },
         { date: '2026-12-10', visitors: 305, visits: 309, pageviews: 320 },
       ],
       scope,
@@ -180,18 +210,85 @@ describe('Evumi Report API range, parsing, and zero-filling', () => {
     expect(filled[1]?.visitors).toBe(120)
     expect(filled[7]?.visitors).toBe(305)
     expect(fillOverviewSeries([], scope, 'Asia/Shanghai')).toEqual([])
+
+    // Downgraded Today scope (seriesInterval: 'day') stays on the single local day.
+    const now = Date.UTC(2026, 11, 10, 14, 1, 13)
+    const today = resolveAnalyticsRange('today', now, 'Asia/Shanghai')
+    const downgraded = fillOverviewSeries(
+      [{ date: '2026-12-10', visitors: 305 }],
+      { ...today, interval: 'day' },
+      'Asia/Shanghai',
+    )
+    expect(downgraded).toEqual([{ date: '2026-12-10', visitors: 305 }])
+
+    // Out-of-grid numeric bucket is preserved in ascending numeric order, and YYYY-MM-DD under hour avoids UTC drift.
+    const extraBefore = String(today.start - 3_600_000)
+    const withExtra = fillOverviewSeries(
+      [
+        { date: extraBefore, visitors: 7 },
+        { date: '2026-12-10', visitors: 11 },
+      ],
+      today,
+      'Asia/Shanghai',
+    )
+    expect(withExtra[0]).toEqual({ date: extraBefore, visitors: 7 })
+    expect(withExtra[1]).toEqual({ date: String(today.start), visitors: 11 })
+
+    // All-null visitors preserves null in zero-filled buckets while filling present metrics.
+    const nullVisitors = fillOverviewSeries(
+      [{ date: '2026-12-04', visitors: null, pageviews: 50 }],
+      scope,
+      'Asia/Shanghai',
+    )
+    expect(nullVisitors[0]).toEqual({ date: '2026-12-03', visitors: null, pageviews: 0 })
+    expect(nullVisitors[1]).toEqual({ date: '2026-12-04', visitors: null, pageviews: 50 })
+
+    // Month and minute intervals.
+    const months = fillOverviewSeries(
+      [{ date: '2026-02-01', visitors: 10 }],
+      { start: Date.UTC(2026, 0, 15), end: Date.UTC(2026, 2, 15), interval: 'month' },
+      'UTC',
+    )
+    expect(months.map((p) => p.date)).toEqual(['2026-01-01', '2026-02-01', '2026-03-01'])
+
+    const mStart = Date.UTC(2026, 11, 10, 10, 0, 0)
+    const minutes = fillOverviewSeries(
+      [{ date: String(mStart + 60_000), visitors: 3 }],
+      { start: mStart, end: mStart + 3 * 60_000, interval: 'minute' },
+      'UTC',
+    )
+    expect(minutes.map((p) => p.visitors)).toEqual([0, 3, 0])
+
+    // Malformed out-of-range dates alone yield empty output instead of throwing.
+    expect(fillOverviewSeries([{ date: '9999999999999999', visitors: 1 }], today, 'UTC')).toEqual([])
   })
 
-  it('handles half-hour offsets and DST transitions in hourBuckets', () => {
+  it('handles half-hour offsets and spring-forward / fall-back / half-hour DST transitions in hourBuckets', () => {
     // Asia/Kolkata (UTC+5:30): 00:15 UTC is 05:45 IST -> bucket starts at 05:00 IST (23:30 UTC prev day)
     const startIST = Date.UTC(2026, 11, 10, 0, 15, 0)
     const bucketsIST = hourBuckets(startIST, startIST + 3 * 3_600_000, 'Asia/Kolkata')
     expect(bucketsIST[0]).toBe(Date.UTC(2026, 11, 9, 23, 30, 0))
     expect(bucketsIST).toHaveLength(4)
 
-    // America/New_York fall-back DST day (2026-11-01 has 25 local hours)
-    const dstStart = firstInstantOn('2026-11-01', 'America/New_York')
-    const dstEnd = firstInstantOn('2026-11-02', 'America/New_York')
-    expect(hourBuckets(dstStart, dstEnd, 'America/New_York')).toHaveLength(25)
+    // America/New_York spring-forward (23h) and fall-back (25h)
+    expect(
+      hourBuckets(firstInstantOn('2026-03-08', 'America/New_York'), firstInstantOn('2026-03-09', 'America/New_York'), 'America/New_York'),
+    ).toHaveLength(23)
+    expect(
+      hourBuckets(firstInstantOn('2026-11-01', 'America/New_York'), firstInstantOn('2026-11-02', 'America/New_York'), 'America/New_York'),
+    ).toHaveLength(25)
+
+    // Midnight spring-forward (America/Havana 2026-03-08)
+    expect(
+      hourBuckets(firstInstantOn('2026-03-08', 'America/Havana'), firstInstantOn('2026-03-09', 'America/Havana'), 'America/Havana'),
+    ).toHaveLength(23)
+
+    // Half-hour DST (Australia/Lord_Howe: 24.5h fall-back produces 25 buckets; 23.5h spring-forward produces 24 buckets)
+    expect(
+      hourBuckets(firstInstantOn('2026-04-05', 'Australia/Lord_Howe'), firstInstantOn('2026-04-06', 'Australia/Lord_Howe'), 'Australia/Lord_Howe'),
+    ).toHaveLength(25)
+    expect(
+      hourBuckets(firstInstantOn('2026-10-04', 'Australia/Lord_Howe'), firstInstantOn('2026-10-05', 'Australia/Lord_Howe'), 'Australia/Lord_Howe'),
+    ).toHaveLength(24)
   })
 })

@@ -109,18 +109,18 @@ export interface OverviewSeriesPoint {
 }
 
 export interface OverviewReport {
-  visitors: number
-  visits: number
-  pageviews: number
-  events?: number
-  viewsPerVisit?: number
-  bounceRate?: number
-  visitDuration?: number
+  visitors: number | null
+  visits: number | null
+  pageviews: number | null
+  events?: number | null
+  viewsPerVisit?: number | null
+  bounceRate?: number | null
+  visitDuration?: number | null
   rawOnly?: boolean
   seriesInterval?: ReportInterval
   series: OverviewSeriesPoint[]
-  firstEvent?: number
-  watermark?: number
+  firstEvent?: number | null
+  watermark?: number | null
 }
 
 export type BreakdownDimension =
@@ -171,7 +171,10 @@ export interface AnalyticsRange {
 
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
+const MAX_DATE_MS = 8_640_000_000_000_000
+const MAX_TZ_CACHE = 256
 
+const timezoneValidity = new Map<string, boolean>()
 const calendarFormatters = new Map<string, Intl.DateTimeFormat>()
 const offsetFormatters = new Map<string, Intl.DateTimeFormat>()
 
@@ -179,12 +182,18 @@ const offsetFormatters = new Map<string, Intl.DateTimeFormat>()
 export function validTimezone(tz?: string | null): string | undefined {
   const trimmed = tz?.trim()
   if (!trimmed) return undefined
+  const cached = timezoneValidity.get(trimmed)
+  if (cached !== undefined) return cached ? trimmed : undefined
+  let ok = false
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(0)
-    return trimmed
+    ok = true
   } catch {
-    return undefined
+    ok = false
   }
+  if (timezoneValidity.size >= MAX_TZ_CACHE) timezoneValidity.clear()
+  timezoneValidity.set(trimmed, ok)
+  return ok ? trimmed : undefined
 }
 
 /** Formats an instant as YYYY-MM-DD in the given IANA timezone (or local time if omitted). */
@@ -333,12 +342,13 @@ export function parseSeriesTimestamp(date: string, timezone?: string): number {
   if (!trimmed) return Number.NaN
   if (/^\d+$/.test(trimmed)) {
     const n = Number(trimmed)
-    return Number.isFinite(n) ? n : Number.NaN
+    return Number.isFinite(n) && Math.abs(n) <= MAX_DATE_MS ? n : Number.NaN
   }
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
     return firstInstantOn(trimmed, validTimezone(timezone))
   }
-  return Date.parse(trimmed)
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS ? parsed : Number.NaN
 }
 
 /**
@@ -355,15 +365,22 @@ export function fillOverviewSeries(
     return [...series]
   }
   const tz = validTimezone(timezone)
-  const interval: ReportInterval = scope.interval ?? (scope.end - scope.start <= 36 * HOUR_MS ? 'hour' : 'day')
+  // Match Evumi Report API v1: when interval is omitted, numeric keys imply hourly buckets and
+  // calendar keys default to daily buckets.
+  const interval: ReportInterval =
+    scope.interval ?? (series.every((p) => /^\d+$/.test(p.date.trim())) ? 'hour' : 'day')
   const byKey = new Map<string, OverviewSeriesPoint>()
 
-  const normalizeKey = (raw: string): string => {
+  const normalizeKey = (raw: string): string | null => {
     const trimmed = raw.trim()
+    if (!trimmed) return null
     if (interval === 'hour' || interval === 'minute') {
-      if (/^\d+$/.test(trimmed)) return trimmed
-      const instant = Date.parse(trimmed)
-      if (!Number.isFinite(instant)) return trimmed
+      if (/^\d+$/.test(trimmed)) {
+        const n = Number(trimmed)
+        return Number.isFinite(n) && Math.abs(n) <= MAX_DATE_MS ? trimmed : null
+      }
+      const instant = parseSeriesTimestamp(trimmed, tz)
+      if (!Number.isFinite(instant)) return null
       return String(interval === 'hour' ? hourBucketStart(instant, tz) : Math.floor(instant / 60_000) * 60_000)
     }
     if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
@@ -373,18 +390,20 @@ export function fillOverviewSeries(
     if (isoMidnight) {
       return interval === 'month' ? `${isoMidnight[1]!.slice(0, 7)}-01` : isoMidnight[1]!
     }
-    const instant = Date.parse(trimmed)
+    const instant = parseSeriesTimestamp(trimmed, tz)
     if (Number.isFinite(instant)) {
       const cal = calendarDate(instant, tz)
       return interval === 'month' ? `${cal.slice(0, 7)}-01` : cal
     }
-    return trimmed
+    return null
   }
 
   for (const point of series) {
     const key = normalizeKey(point.date)
+    if (key === null) continue
     byKey.set(key, { ...point, date: key })
   }
+  if (byKey.size === 0) return []
 
   const keys: string[] = []
   if (interval === 'hour') {
@@ -429,13 +448,14 @@ export function fillOverviewSeries(
     })
   }
 
+  const hasVisitors = series.some((p) => typeof p.visitors === 'number')
   const hasVisits = series.some((p) => typeof p.visits === 'number')
   const hasPageviews = series.some((p) => typeof p.pageviews === 'number')
   return keys.map(
     (date) =>
       byKey.get(date) ?? {
         date,
-        visitors: 0,
+        visitors: hasVisitors ? 0 : null,
         ...(hasVisits ? { visits: 0 } : {}),
         ...(hasPageviews ? { pageviews: 0 } : {}),
       },
@@ -450,21 +470,29 @@ export function cleanTimeTicks(
   timezone?: string,
   interval?: ReportInterval,
 ): number[] | undefined {
-  if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) return undefined
+  if (
+    !Number.isFinite(minT) ||
+    !Number.isFinite(maxT) ||
+    Math.abs(minT) > MAX_DATE_MS ||
+    Math.abs(maxT) > MAX_DATE_MS ||
+    maxT <= minT
+  ) {
+    return undefined
+  }
   const tz = validTimezone(timezone)
   const span = maxT - minT
   const intraday =
     interval === 'minute' || interval === 'hour'
-      ? true
+      ? span <= 48 * HOUR_MS
       : interval === 'day' || interval === 'month'
         ? false
         : span <= 36 * HOUR_MS
   if (intraday) {
     const steps =
       interval === 'hour'
-        ? [HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS, 6 * HOUR_MS]
-        : [15 * 60_000, 30 * 60_000, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS, 6 * HOUR_MS]
-    const step = steps.find((s) => span / s <= maxTicks) ?? 6 * HOUR_MS
+        ? [HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS, 6 * HOUR_MS, 8 * HOUR_MS, 12 * HOUR_MS]
+        : [15 * 60_000, 30 * 60_000, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS, 6 * HOUR_MS, 8 * HOUR_MS, 12 * HOUR_MS]
+    const step = steps.find((s) => span / s <= maxTicks) ?? 12 * HOUR_MS
     const base = tz
       ? firstInstantOn(calendarDate(minT, tz), tz)
       : (() => {
@@ -474,7 +502,7 @@ export function cleanTimeTicks(
         })()
     const first = base + Math.ceil((minT - base) / step) * step
     const out: number[] = []
-    for (let t = first; t <= maxT; t += step) out.push(t)
+    for (let t = first; t <= maxT && out.length < 100; t += step) out.push(t)
     return out.length >= 2 ? out : undefined
   }
   const daySteps = [1, 2, 3, 5, 7, 14, 15, 30]
@@ -525,22 +553,33 @@ export function resolveTimeXAxis(
   }
   const first = timestamps[0]!
   const last = timestamps[timestamps.length - 1]!
-  if (!Number.isFinite(first) || !Number.isFinite(last)) {
+  if (
+    !Number.isFinite(first) ||
+    !Number.isFinite(last) ||
+    Math.abs(first) > MAX_DATE_MS ||
+    Math.abs(last) > MAX_DATE_MS
+  ) {
     return { span: scopeSpan }
   }
   if (last > first) {
     const span = last - first
     return { domain: [first, last], ticks: cleanTimeTicks(first, last, 6, timezone, scope.interval), span }
   }
+  const tz = validTimezone(timezone)
   let minT = Number.isFinite(scope.start) ? Math.min(scope.start, first) : first
   let maxT = Number.isFinite(scope.end) ? Math.max(scope.end, first) : first
+  // In the first hour of a day (e.g. 00:05), expand a single hourly bucket to a full 1-hour span
+  // so the chart displays clean [00:00, 01:00] ticks instead of a cramped 5-minute axis.
+  if (scope.interval === 'hour' && maxT - minT < HOUR_MS) {
+    maxT = Math.max(maxT, nextHourBucket(first, tz))
+  }
   if (maxT <= minT) {
     const pad = 12 * HOUR_MS
     minT = first - pad
     maxT = first + pad
   }
   const span = maxT - minT
-  return { domain: [minT, maxT], ticks: cleanTimeTicks(minT, maxT, 6, timezone, scope.interval) ?? [first], span }
+  return { domain: [minT, maxT], ticks: cleanTimeTicks(minT, maxT, 6, tz, scope.interval) ?? [first], span }
 }
 
 export class AnalyticsClientError extends Error {

@@ -50,6 +50,7 @@ import { Field, Input, NativeSelect } from '@/components/ui/input'
 type SeriesMetric = 'visitors' | 'visits' | 'pageviews'
 
 const RANGE_PRESETS: AnalyticsRangePreset[] = ['today', '24h', '7d', '30d', '90d']
+const EMPTY_SERIES: OverviewSeriesPoint[] = []
 
 // Same popover tooltip & crosshair chrome as the rest of Berth.
 const chartVars = {
@@ -115,8 +116,8 @@ const monotoneXCurve: ChartCurve = {
   },
 }
 
-function formatCount(n: number | undefined, lang: Lang): string {
-  if (n === undefined || !Number.isFinite(n)) return '—'
+function formatCount(n: number | null | undefined, lang: Lang): string {
+  if (n == null || !Number.isFinite(n)) return '—'
   return new Intl.NumberFormat(localeFor(lang)).format(Math.round(n))
 }
 
@@ -126,14 +127,14 @@ function formatCompact(n: number): string {
   return String(Math.round(n))
 }
 
-function formatPercent(n: number | undefined): string {
-  if (n === undefined || !Number.isFinite(n)) return '—'
+function formatPercent(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return '—'
   const rounded = Math.round(n * 10) / 10
   return `${rounded}%`
 }
 
-function formatDuration(seconds: number | undefined): string {
-  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return '—'
+function formatDuration(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—'
   const total = Math.round(seconds)
   const mins = Math.floor(total / 60)
   const secs = total % 60
@@ -148,7 +149,7 @@ function formatDuration(seconds: number | undefined): string {
 
 function isDayInterval(interval: ReportInterval | undefined, spanMs: number): boolean {
   if (interval === 'day' || interval === 'month') return true
-  if (interval === 'hour' || interval === 'minute') return false
+  if (interval === 'hour' || interval === 'minute') return spanMs > 48 * 3600_000
   return spanMs > 36 * 3600_000
 }
 
@@ -159,7 +160,7 @@ function timeAxisFmt(lang: Lang, spanMs: number, interval?: ReportInterval, time
     lang === 'en' ? 'en-GB' : localeFor(lang),
     day
       ? { month: 'numeric', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
-      : { hour: '2-digit', minute: '2-digit', hour12: false, ...(tz ? { timeZone: tz } : {}) },
+      : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(tz ? { timeZone: tz } : {}) },
   )
   return (v: number) => fmt.format(v)
 }
@@ -174,19 +175,22 @@ function formatRangeSummary(lang: Lang, start: number, end: number, interval?: R
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
       ...(tz ? { timeZone: tz } : {}),
     })
     return `${fmt.format(start)} – ${fmt.format(end)}`
   }
   const endInclusive = Math.max(start, end - 1)
-  const sameYear = calendarDate(start, tz).slice(0, 4) === calendarDate(endInclusive, tz).slice(0, 4)
+  const startDay = calendarDate(start, tz)
+  const endDay = calendarDate(endInclusive, tz)
+  const sameYear = startDay.slice(0, 4) === endDay.slice(0, 4)
   const fmt = new Intl.DateTimeFormat(
     locale,
     sameYear
       ? { month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
       : { year: 'numeric', month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) },
   )
+  if (startDay === endDay) return fmt.format(start)
   return `${fmt.format(start)} – ${fmt.format(endInclusive)}`
 }
 
@@ -197,7 +201,7 @@ function analyticsTooltip(lang: Lang, spanMs: number, metricLabel: string, inter
     localeFor(lang),
     day
       ? { month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
-      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, ...(tz ? { timeZone: tz } : {}) },
+      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(tz ? { timeZone: tz } : {}) },
   )
   return {
     use: tooltip,
@@ -730,10 +734,11 @@ function AnalyticsReport({
   }, [qc, org, service])
 
   const overview = useQuery({
-    queryKey: ['analytics-report', org, service, 'overview', scope.start, scope.end, scope.interval, refreshKey],
+    queryKey: ['analytics-report', org, service, 'overview', scope.start, scope.end, scope.interval, siteTimezone ?? '', refreshKey],
     queryFn: async ({ signal }) => ({
       report: await client.query('overview', scope, { signal }),
       scope,
+      timezone: siteTimezone,
     }),
     placeholderData: keepPreviousData,
     retry: (count, err) => !(err instanceof AnalyticsClientError && err.code === 'analytics_reauth_required') && count < 1,
@@ -751,29 +756,36 @@ function AnalyticsReport({
   const teamName = state.connection?.team?.name
   const data = overview.data?.report
   const reportScope = overview.data?.scope ?? scope
+  const reportTimezone = overview.data?.timezone ?? siteTimezone
   const effectiveInterval = data?.seriesInterval ?? reportScope.interval
   const chartScope = React.useMemo<ReportScope>(
     () => (effectiveInterval ? { ...reportScope, interval: effectiveInterval } : reportScope),
     [reportScope, effectiveInterval],
   )
-  const series = data?.series ?? []
+  const series = data?.series ?? EMPTY_SERIES
+  const hasVisitors = series.some((p) => typeof p.visitors === 'number')
   const hasVisits = series.some((p) => typeof p.visits === 'number')
   const hasPageviews = series.some((p) => typeof p.pageviews === 'number')
+  const fallbackMetric: SeriesMetric = hasVisitors ? 'visitors' : hasPageviews ? 'pageviews' : hasVisits ? 'visits' : 'visitors'
   const effectiveMetric: SeriesMetric =
-    metric === 'visits' && !hasVisits && series.length > 0
-      ? 'visitors'
-      : metric === 'pageviews' && !hasPageviews && series.length > 0
-        ? 'visitors'
-        : metric
+    series.length === 0
+      ? metric
+      : metric === 'visitors' && !hasVisitors
+        ? fallbackMetric
+        : metric === 'visits' && !hasVisits
+          ? fallbackMetric
+          : metric === 'pageviews' && !hasPageviews
+            ? fallbackMetric
+            : metric
 
   const hasSeriesTraffic = series.some(
     (p) => (p.visitors ?? 0) > 0 || (p.visits ?? 0) > 0 || (p.pageviews ?? 0) > 0,
   )
   const hasZeroTraffic =
     data !== undefined &&
-    data.visitors === 0 &&
-    data.visits === 0 &&
-    data.pageviews === 0 &&
+    (data.visitors ?? 0) === 0 &&
+    (data.visits ?? 0) === 0 &&
+    (data.pageviews ?? 0) === 0 &&
     !hasSeriesTraffic
   // Treat an empty placeholder carried over from a previous range as loading so switching from
   // an empty Today view to 7d/30d never falsely claims the new range is empty while fetching.
@@ -789,14 +801,19 @@ function AnalyticsReport({
   )
 
   const viewsPerVisit =
-    data?.viewsPerVisit !== undefined
+    data?.viewsPerVisit != null
       ? data.viewsPerVisit
-      : data && data.visits > 0
+      : data && data.visits != null && data.visits > 0 && data.pageviews != null
         ? data.pageviews / data.visits
         : undefined
 
   const kpis: { key: string; label: string; value: string; seriesKey?: SeriesMetric }[] = [
-    { key: 'visitors', label: r.metrics.visitors, value: formatCount(data?.visitors, lang), seriesKey: isEmptyRange ? undefined : 'visitors' },
+    {
+      key: 'visitors',
+      label: r.metrics.visitors,
+      value: formatCount(data?.visitors, lang),
+      seriesKey: !isEmptyRange && (series.length === 0 || hasVisitors) ? 'visitors' : undefined,
+    },
     {
       key: 'visits',
       label: r.metrics.visits,
@@ -945,8 +962,8 @@ function AnalyticsReport({
               series={series}
               metric={effectiveMetric}
               metricLabel={r.metrics[effectiveMetric]}
-              scope={chartScope}
-              timezone={siteTimezone}
+              scope={isLoadingRange ? scope : chartScope}
+              timezone={isLoadingRange ? siteTimezone : reportTimezone}
               preset={preset}
               onPresetChange={setPreset}
               isPending={isLoadingRange}
@@ -1062,5 +1079,5 @@ export default function AnalyticsPanel({ org, service }: { org: string; service:
   if (!skipped && needsOnboarding(state.data, org, service)) {
     return <AnalyticsOnboarding org={org} service={service} state={state.data} onDone={() => setSkipped(true)} />
   }
-  return <AnalyticsReport org={org} service={service} state={state.data} client={client} />
+  return <AnalyticsReport key={`${org}:${service}`} org={org} service={service} state={state.data} client={client} />
 }
