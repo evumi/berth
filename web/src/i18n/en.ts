@@ -2647,6 +2647,7 @@ export const en: Messages = {
     maxSandboxCpu: 'Sandbox CPU limit (millicores, 1000 = 1 core)',
     maxSandboxMemory: 'Sandbox memory limit (MiB)',
     tabs: { system: 'System settings', general: 'General', notifications: 'Notifications', backups: 'Backup storage', platform: 'Platform', https: 'HTTPS certificates', analytics: 'Analytics services' },
+    generalQuotas: 'General & Quotas',
     terminal: 'Terminal',
     terminalForMembers: 'Members can use the terminal too',
     terminalForMembersHint: 'By default only owners can open a terminal into containers. When on, members can run commands from a service\'s Terminal tab and see environment variable values. Viewers never can.',

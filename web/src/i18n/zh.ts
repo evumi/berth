@@ -2624,6 +2624,7 @@ export const zh = {
     maxSandboxCpu: '沙箱 CPU 总上限（毫核，1000 = 1 核）',
     maxSandboxMemory: '沙箱内存总上限（MiB）',
     tabs: { system: '系统设置', general: '常规', notifications: '通知', backups: '备份存储', platform: '平台', https: 'HTTPS 证书', analytics: '分析服务' },
+    generalQuotas: '基本与配额',
     terminal: '终端',
     terminalForMembers: '成员也可以使用终端',
     terminalForMembersHint: '默认只有所有者能打开容器终端。打开后成员也能在服务页的「终端」里执行命令，并能看到环境变量的值。查看者始终不能使用。',

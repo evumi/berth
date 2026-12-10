@@ -19,15 +19,27 @@ import { githubReturnSearch, type GitHubReturnSearch } from '@/lib/github-nav'
 import { QuotaUsage } from '@/components/quota'
 import { StaticStorageSettingsCard } from '@/components/static-storage-settings'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
+import {
+  OrgGeneralSectionNav,
+  currentOrgGeneralSection,
+  isOrgGeneralSection,
+  type OrgGeneralSection,
+} from '@/components/org-settings-nav'
 
 
-/** Set by the panel's GitHub redirects (docs/API.md "GitHub"). */
-export type SettingsSearch = GitHubReturnSearch
+/** Set by the panel's GitHub redirects (docs/API.md "GitHub") or general settings section tab. */
+export type SettingsSearch = GitHubReturnSearch & { section?: OrgGeneralSection }
 
 export const Route = createFileRoute('/o/$org/settings/')({
-  validateSearch: (s: Record<string, unknown>): SettingsSearch => githubReturnSearch(s),
+  validateSearch: (s: Record<string, unknown>): SettingsSearch => ({
+    ...githubReturnSearch(s),
+    ...(isOrgGeneralSection(s.section) ? { section: s.section } : {}),
+  }),
   beforeLoad: ({ search, params }) => {
-    if (search.github) throw redirect({ to: '/o/$org/settings/git', params, search, replace: true })
+    if (search.github) {
+      const { section: _, ...ghSearch } = search
+      throw redirect({ to: '/o/$org/settings/git', params, search: ghSearch, replace: true })
+    }
   },
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.org(params.org)),
   ...pageDefaults,
@@ -51,6 +63,8 @@ const toValues = (o: Org) => ({
 function OrgSettingsPage() {
   const t = useT()
   const { org } = Route.useParams()
+  const search = Route.useSearch()
+  const section = currentOrgGeneralSection(search)
   const role = useOrgRole(org)
   const qc = useQueryClient()
   const isOwner = can(role, 'owner')
@@ -114,61 +128,64 @@ function OrgSettingsPage() {
 
   return (
     <>
+      <OrgGeneralSectionNav org={org} current={section} />
       {!isOwner && <Callout>{t.orgSettings.ownerOnly}</Callout>}
-      <form
-        className="flex flex-col gap-8"
-        onSubmit={(e) => {
-          e.preventDefault()
-          void form.handleSubmit()
-        }}
-      >
-        <Card>
-          <CardHeader className={SEC_HEAD} title={t.orgSettings.name} description={t.orgSettings.nameHint} />
-          <CardBody className={SEC_BODY}>
-            <form.Field name="name" validators={{ onChange: ({ value }) => (!value.trim() ? t.errors.invalid : undefined) }}>
-              {(f) => (
-                <Field error={fieldError(f)}>
-                  <Input
-                    aria-label={t.orgSettings.name}
-                    disabled={!isOwner}
-                    value={f.state.value}
-                    onBlur={f.handleBlur}
-                    onChange={(e) => f.handleChange(e.target.value)}
-                    className="sm:max-w-md"
-                  />
-                </Field>
+      {section === 'general' && (
+        <form
+          className="flex flex-col gap-8"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void form.handleSubmit()
+          }}
+        >
+          <Card>
+            <CardHeader className={SEC_HEAD} title={t.orgSettings.name} description={t.orgSettings.nameHint} />
+            <CardBody className={SEC_BODY}>
+              <form.Field name="name" validators={{ onChange: ({ value }) => (!value.trim() ? t.errors.invalid : undefined) }}>
+                {(f) => (
+                  <Field error={fieldError(f)}>
+                    <Input
+                      aria-label={t.orgSettings.name}
+                      disabled={!isOwner}
+                      value={f.state.value}
+                      onBlur={f.handleBlur}
+                      onChange={(e) => f.handleChange(e.target.value)}
+                      className="sm:max-w-md"
+                    />
+                  </Field>
+                )}
+              </form.Field>
+            </CardBody>
+            {!canQuota && footer(null)}
+          </Card>
+          <Card>
+            <CardHeader
+              className={SEC_HEAD}
+              title={t.orgSettings.quotas}
+              description={canQuota ? undefined : t.orgSettings.quotasAdminOnly}
+            />
+            <CardBody className={SEC_BODY}>
+              <QuotaUsage org={org} limits={data} />
+              {canQuota && (
+                <div className="mt-5 grid gap-4 border-t border-border-light pt-5 sm:grid-cols-2">
+                  {quotas.map(([name, label]) => (
+                    <form.Field key={name} name={name}>
+                      {(f) => (
+                        <Field label={label} htmlFor={`q-${name}`}>
+                          <Input id={`q-${name}`} type="number" min={0} disabled={!canQuota} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
+                        </Field>
+                      )}
+                    </form.Field>
+                  ))}
+                </div>
               )}
-            </form.Field>
-          </CardBody>
-          {!canQuota && footer(null)}
-        </Card>
-        <Card>
-          <CardHeader
-            className={SEC_HEAD}
-            title={t.orgSettings.quotas}
-            description={canQuota ? undefined : t.orgSettings.quotasAdminOnly}
-          />
-          <CardBody className={SEC_BODY}>
-            <QuotaUsage org={org} limits={data} />
-            {canQuota && (
-              <div className="mt-5 grid gap-4 border-t border-border-light pt-5 sm:grid-cols-2">
-                {quotas.map(([name, label]) => (
-                  <form.Field key={name} name={name}>
-                    {(f) => (
-                      <Field label={label} htmlFor={`q-${name}`}>
-                        <Input id={`q-${name}`} type="number" min={0} disabled={!canQuota} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
-                      </Field>
-                    )}
-                  </form.Field>
-                ))}
-              </div>
-            )}
-          </CardBody>
-          {canQuota && footer(t.orgSettings.quotasHint)}
-        </Card>
-      </form>
-      <TerminalCard org={org} enabled={data.terminal_for_members} canEdit={isOwner} />
-      <StaticStorageSettingsCard scope="org" org={org} canEdit={isOwner} />
+            </CardBody>
+            {canQuota && footer(t.orgSettings.quotasHint)}
+          </Card>
+        </form>
+      )}
+      {section === 'terminal' && <TerminalCard org={org} enabled={data.terminal_for_members} canEdit={isOwner} />}
+      {section === 'staticStorage' && <StaticStorageSettingsCard scope="org" org={org} canEdit={isOwner} />}
     </>
   )
 }
