@@ -34,6 +34,10 @@ test('analytics report renders clean surface hero chart and proportional breakdo
   }
 
   // Switch range: keepPreviousData retains rendered data with no skeleton flash.
+  await page.getByRole('radio', { name: '24 小时', exact: true }).click()
+  await expect(page.getByRole('radio', { name: '24 小时', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await expect(hero.locator('svg path').first()).toBeVisible()
+
   await page.getByRole('radio', { name: '7 天', exact: true }).click()
   await expect(page.getByText('正在刷新报表')).toHaveCount(0)
   await expect(hero.locator('svg path').first()).toBeVisible()

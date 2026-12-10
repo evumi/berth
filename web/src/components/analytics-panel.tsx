@@ -6,17 +6,22 @@ import { crosshair } from '@tanstack/charts/crosshair'
 import { tooltip } from '@tanstack/charts/tooltip'
 import { Chart } from '@tanstack/charts/react'
 import { ChartNoAxesColumn, ExternalLink, RefreshCw, Unplug } from 'lucide-react'
-import { analyticsBase, analyticsFetch, connectOutcome } from '@/lib/analytics'
+import { analyticsBase, analyticsFetch, browserTimezone, connectOutcome } from '@/lib/analytics'
 import {
   AnalyticsClientError,
+  calendarDate,
   createHostClient,
+  fillOverviewSeries,
+  parseSeriesTimestamp,
   resolveAnalyticsRange,
   resolveTimeXAxis,
+  validTimezone,
   type AnalyticsRangePreset,
   type BreakdownDimension,
   type HostClient,
   type HostState,
   type OverviewSeriesPoint,
+  type ReportInterval,
   type ReportScope,
 } from '@/lib/analytics-client'
 import type { TimeRow } from '@/lib/chart-tooltip'
@@ -141,34 +146,58 @@ function formatDuration(seconds: number | undefined): string {
   return `${secs}s`
 }
 
-function timeAxisFmt(lang: Lang, spanMs: number) {
-  const day = spanMs > 36 * 3600_000
+function isDayInterval(interval: ReportInterval | undefined, spanMs: number): boolean {
+  if (interval === 'day' || interval === 'month') return true
+  if (interval === 'hour' || interval === 'minute') return false
+  return spanMs > 36 * 3600_000
+}
+
+function timeAxisFmt(lang: Lang, spanMs: number, interval?: ReportInterval, timezone?: string) {
+  const day = isDayInterval(interval, spanMs)
+  const tz = validTimezone(timezone)
   const fmt = new Intl.DateTimeFormat(
     lang === 'en' ? 'en-GB' : localeFor(lang),
-    day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false },
+    day
+      ? { month: 'numeric', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
+      : { hour: '2-digit', minute: '2-digit', hour12: false, ...(tz ? { timeZone: tz } : {}) },
   )
   return (v: number) => fmt.format(v)
 }
 
-function formatRangeSummary(lang: Lang, start: number, end: number): string {
+function formatRangeSummary(lang: Lang, start: number, end: number, interval?: ReportInterval, timezone?: string): string {
   const spanMs = Math.max(0, end - start)
   const locale = localeFor(lang)
-  if (spanMs <= 36 * 3600_000) {
-    const fmt = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
+  const tz = validTimezone(timezone)
+  if (!isDayInterval(interval, spanMs)) {
+    const fmt = new Intl.DateTimeFormat(locale, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      ...(tz ? { timeZone: tz } : {}),
+    })
     return `${fmt.format(start)} – ${fmt.format(end)}`
   }
-  const sameYear = new Date(start).getFullYear() === new Date(end).getFullYear()
-  const fmt = new Intl.DateTimeFormat(locale, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' })
-  return `${fmt.format(start)} – ${fmt.format(end)}`
+  const endInclusive = Math.max(start, end - 1)
+  const sameYear = calendarDate(start, tz).slice(0, 4) === calendarDate(endInclusive, tz).slice(0, 4)
+  const fmt = new Intl.DateTimeFormat(
+    locale,
+    sameYear
+      ? { month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
+      : { year: 'numeric', month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) },
+  )
+  return `${fmt.format(start)} – ${fmt.format(endInclusive)}`
 }
 
-function analyticsTooltip(lang: Lang, spanMs: number, metricLabel: string) {
-  const day = spanMs > 36 * 3600_000
+function analyticsTooltip(lang: Lang, spanMs: number, metricLabel: string, interval?: ReportInterval, timezone?: string) {
+  const day = isDayInterval(interval, spanMs)
+  const tz = validTimezone(timezone)
   const fmt = new Intl.DateTimeFormat(
     localeFor(lang),
     day
-      ? { month: 'short', day: 'numeric' }
-      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false },
+      ? { month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
+      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, ...(tz ? { timeZone: tz } : {}) },
   )
   return {
     use: tooltip,
@@ -382,6 +411,7 @@ function TrafficChart({
   metric,
   metricLabel,
   scope,
+  timezone,
   preset,
   onPresetChange,
   isPending,
@@ -391,6 +421,7 @@ function TrafficChart({
   metric: SeriesMetric
   metricLabel: string
   scope: ReportScope
+  timezone?: string
   preset: AnalyticsRangePreset
   onPresetChange: (next: AnalyticsRangePreset) => void
   isPending: boolean
@@ -399,23 +430,32 @@ function TrafficChart({
   const r = useT().analyticsReport
 
   const rows = React.useMemo<TimeRow[]>(() => {
+    const filled = fillOverviewSeries(series, scope, timezone)
     const out: TimeRow[] = []
-    for (const point of series) {
-      const ts = Date.parse(point.date)
+    for (const point of filled) {
+      const ts = parseSeriesTimestamp(point.date, timezone)
       if (!Number.isFinite(ts)) continue
-      const val = metric === 'visits' ? (point.visits ?? 0) : metric === 'pageviews' ? (point.pageviews ?? 0) : point.visitors
+      const val =
+        metric === 'visits'
+          ? (point.visits ?? 0)
+          : metric === 'pageviews'
+            ? (point.pageviews ?? 0)
+            : (point.visitors ?? 0)
       out.push({ t: ts, series: metricLabel, v: val })
     }
     return out.sort((a, b) => a.t - b.t)
-  }, [series, metric, metricLabel])
+  }, [series, scope, timezone, metric, metricLabel])
 
   const pointCount = rows.length
   const xAxis = React.useMemo(
-    () => resolveTimeXAxis(rows.map((row) => row.t), scope),
-    [rows, scope],
+    () => resolveTimeXAxis(rows.map((row) => row.t), scope, timezone),
+    [rows, scope, timezone],
   )
   const maxVal = React.useMemo(() => rows.reduce((m, row) => (row.v > m ? row.v : m), 0), [rows])
-  const rangeSummary = React.useMemo(() => formatRangeSummary(lang, scope.start, scope.end), [lang, scope.start, scope.end])
+  const rangeSummary = React.useMemo(
+    () => formatRangeSummary(lang, scope.start, scope.end, scope.interval, timezone),
+    [lang, scope.start, scope.end, scope.interval, timezone],
+  )
 
   const definition = React.useMemo(
     () =>
@@ -445,8 +485,8 @@ function TrafficChart({
             axis: {
               line: false,
               ticks: xAxis.ticks
-                ? { values: xAxis.ticks, format: timeAxisFmt(lang, xAxis.span), size: 0, padding: 10 }
-                : { count: Math.min(6, Math.max(2, pointCount)), format: timeAxisFmt(lang, xAxis.span), size: 0, padding: 10 },
+                ? { values: xAxis.ticks, format: timeAxisFmt(lang, xAxis.span, scope.interval, timezone), size: 0, padding: 10 }
+                : { count: Math.min(6, Math.max(2, pointCount)), format: timeAxisFmt(lang, xAxis.span, scope.interval, timezone), size: 0, padding: 10 },
               tickLabels: { thin: true },
             },
           },
@@ -461,9 +501,9 @@ function TrafficChart({
           },
         },
         focus: 'group-x',
-        tooltip: analyticsTooltip(lang, xAxis.span, metricLabel),
+        tooltip: analyticsTooltip(lang, xAxis.span, metricLabel, scope.interval, timezone),
       }),
-    [rows, pointCount, xAxis, lang, maxVal, metricLabel],
+    [rows, pointCount, xAxis, lang, maxVal, metricLabel, scope.interval, timezone],
   )
 
   const widerPreset: AnalyticsRangePreset | null =
@@ -529,7 +569,7 @@ function BreakdownSection({
   const tabRefs = React.useRef<(HTMLButtonElement | null)[]>([])
 
   const q = useQuery({
-    queryKey: ['analytics-report', org, service, 'breakdown', dim, scope.start, scope.end, refreshKey],
+    queryKey: ['analytics-report', org, service, 'breakdown', dim, scope.start, scope.end, scope.interval, refreshKey],
     queryFn: ({ signal }) => client.query(`breakdown/${dim}`, scope, { signal }),
     placeholderData: keepPreviousData,
     retry: (count, err) => !(err instanceof AnalyticsClientError && err.code === 'analytics_reauth_required') && count < 1,
@@ -675,18 +715,26 @@ function AnalyticsReport({
   const [metric, setMetric] = React.useState<SeriesMetric>('visitors')
   const [refreshKey, setRefreshKey] = React.useState(0)
 
+  const siteTimezone = React.useMemo(
+    () => validTimezone(state.binding?.site.timezone) ?? validTimezone(browserTimezone()),
+    [state.binding?.site.timezone],
+  )
+
   const scope = React.useMemo<ReportScope>(() => {
-    const { start, end } = resolveAnalyticsRange(preset)
-    return { start, end }
-  }, [preset, refreshKey])
+    const { start, end, interval } = resolveAnalyticsRange(preset, Date.now(), siteTimezone)
+    return { start, end, interval }
+  }, [preset, refreshKey, siteTimezone])
 
   const handleReauth = React.useCallback(() => {
     void qc.invalidateQueries({ queryKey: analyticsStateKey(org, service) })
   }, [qc, org, service])
 
   const overview = useQuery({
-    queryKey: ['analytics-report', org, service, 'overview', scope.start, scope.end, refreshKey],
-    queryFn: ({ signal }) => client.query('overview', scope, { signal }),
+    queryKey: ['analytics-report', org, service, 'overview', scope.start, scope.end, scope.interval, refreshKey],
+    queryFn: async ({ signal }) => ({
+      report: await client.query('overview', scope, { signal }),
+      scope,
+    }),
     placeholderData: keepPreviousData,
     retry: (count, err) => !(err instanceof AnalyticsClientError && err.code === 'analytics_reauth_required') && count < 1,
   })
@@ -701,7 +749,13 @@ function AnalyticsReport({
   const providerHref = provider ? safeHttpUrl(provider.url) : null
   const siteDomain = state.binding?.site.domain ?? state.dataDomain ?? ''
   const teamName = state.connection?.team?.name
-  const data = overview.data
+  const data = overview.data?.report
+  const reportScope = overview.data?.scope ?? scope
+  const effectiveInterval = data?.seriesInterval ?? reportScope.interval
+  const chartScope = React.useMemo<ReportScope>(
+    () => (effectiveInterval ? { ...reportScope, interval: effectiveInterval } : reportScope),
+    [reportScope, effectiveInterval],
+  )
   const series = data?.series ?? []
   const hasVisits = series.some((p) => typeof p.visits === 'number')
   const hasPageviews = series.some((p) => typeof p.pageviews === 'number')
@@ -713,7 +767,7 @@ function AnalyticsReport({
         : metric
 
   const hasSeriesTraffic = series.some(
-    (p) => p.visitors > 0 || (p.visits ?? 0) > 0 || (p.pageviews ?? 0) > 0,
+    (p) => (p.visitors ?? 0) > 0 || (p.visits ?? 0) > 0 || (p.pageviews ?? 0) > 0,
   )
   const hasZeroTraffic =
     data !== undefined &&
@@ -729,7 +783,10 @@ function AnalyticsReport({
   const widerPreset: AnalyticsRangePreset | null =
     preset === 'today' || preset === '24h' ? '7d' : preset === '7d' ? '30d' : preset === '30d' ? '90d' : null
 
-  const rangeSummary = React.useMemo(() => formatRangeSummary(lang, scope.start, scope.end), [lang, scope.start, scope.end])
+  const rangeSummary = React.useMemo(
+    () => formatRangeSummary(lang, scope.start, scope.end, scope.interval, siteTimezone),
+    [lang, scope.start, scope.end, scope.interval, siteTimezone],
+  )
 
   const viewsPerVisit =
     data?.viewsPerVisit !== undefined
@@ -888,7 +945,8 @@ function AnalyticsReport({
               series={series}
               metric={effectiveMetric}
               metricLabel={r.metrics[effectiveMetric]}
-              scope={scope}
+              scope={chartScope}
+              timezone={siteTimezone}
               preset={preset}
               onPresetChange={setPreset}
               isPending={isLoadingRange}
