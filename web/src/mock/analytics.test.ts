@@ -15,9 +15,18 @@ it('serves the SDK host and report requests through the mock', async () => {
   expect(ready.status).toBe('ready')
   expect(ready.collection?.mode).toBe('off')
   expect((await client.site()).domain).toBe('shop.example.com')
-  const scope = { start: Date.now() - 7 * 86400_000, end: Date.now() }
+  const scope = { start: Date.now() - 7 * 86400_000, end: Date.now(), interval: 'day' as const }
   const options = { signal: new AbortController().signal }
-  expect((await client.query('overview', scope, options)).series.length).toBeGreaterThan(0)
+  const daily = await client.query('overview', scope, options)
+  expect(daily.series.length).toBeGreaterThan(0)
+  expect(daily.series[0]?.date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+  const h24 = resolveAnalyticsRange('24h', Date.now(), 'UTC')
+  const hourly = await client.query('overview', { start: h24.start, end: h24.end, interval: h24.interval }, options)
+  expect(hourly.series.length).toBeGreaterThanOrEqual(24)
+  expect(hourly.series[0]?.date).toMatch(/^\d+$/)
+  // Without interval, Evumi defaults to daily buckets even for a 24h window.
+  const withoutInterval = await client.query('overview', { start: Date.now() - 12 * 3600_000, end: Date.now() }, options)
+  expect(withoutInterval.series[0]?.date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
   for (const dimension of ['page', 'entry_page', 'exit_page', 'channel', 'source', 'country', 'browser'] as const) {
     const report = await client.query(`breakdown/${dimension}`, scope, options)
     expect(report.dimension).toBe(dimension)
@@ -92,10 +101,11 @@ it('builds the same tracker markup Edge injects', async () => {
 
 it('computes analytics time range presets cleanly', () => {
   const now = Date.UTC(2026, 11, 8, 12, 0, 0)
-  expect(resolveAnalyticsRange('24h', now)).toEqual({ preset: '24h', start: now - 24 * 3600_000, end: now })
-  expect(resolveAnalyticsRange('7d', now)).toEqual({ preset: '7d', start: now - 7 * 86400_000, end: now })
-  const today = resolveAnalyticsRange('today', now)
+  expect(resolveAnalyticsRange('24h', now)).toEqual({ preset: '24h', start: now - 24 * 3600_000, end: now, interval: 'hour' })
+  expect(resolveAnalyticsRange('7d', now)).toEqual({ preset: '7d', start: now - 7 * 86400_000, end: now, interval: 'day' })
+  const today = resolveAnalyticsRange('today', now, 'UTC')
   expect(today.preset).toBe('today')
-  expect(today.start).toBeLessThanOrEqual(now)
-  expect(today.end).toBeGreaterThanOrEqual(now)
+  expect(today.interval).toBe('hour')
+  expect(today.start).toBe(Date.UTC(2026, 11, 8, 0, 0, 0))
+  expect(today.end).toBe(now)
 })

@@ -90,33 +90,37 @@ export interface AnalyticsSiteInfo {
   features?: Record<string, unknown>
 }
 
+export type ReportInterval = 'minute' | 'hour' | 'day' | 'month'
+
 export interface ReportScope {
   start: number
   end: number
+  interval?: ReportInterval
 }
 
 export interface OverviewSeriesPoint {
   date: string
-  visitors: number
-  visits?: number
-  pageviews?: number
-  viewsPerVisit?: number
-  bounceRate?: number
-  visitDuration?: number
+  visitors: number | null
+  visits?: number | null
+  pageviews?: number | null
+  viewsPerVisit?: number | null
+  bounceRate?: number | null
+  visitDuration?: number | null
 }
 
 export interface OverviewReport {
-  visitors: number
-  visits: number
-  pageviews: number
-  events?: number
-  viewsPerVisit?: number
-  bounceRate?: number
-  visitDuration?: number
+  visitors: number | null
+  visits: number | null
+  pageviews: number | null
+  events?: number | null
+  viewsPerVisit?: number | null
+  bounceRate?: number | null
+  visitDuration?: number | null
   rawOnly?: boolean
+  seriesInterval?: ReportInterval
   series: OverviewSeriesPoint[]
-  firstEvent?: number
-  watermark?: number
+  firstEvent?: number | null
+  watermark?: number | null
 }
 
 export type BreakdownDimension =
@@ -162,48 +166,366 @@ export interface AnalyticsRange {
   preset: AnalyticsRangePreset
   start: number
   end: number
+  interval: ReportInterval
 }
 
-export function resolveAnalyticsRange(preset: AnalyticsRangePreset, now = Date.now()): AnalyticsRange {
+const HOUR_MS = 3_600_000
+const DAY_MS = 86_400_000
+const MAX_DATE_MS = 8_640_000_000_000_000
+const MAX_TZ_CACHE = 256
+
+const timezoneValidity = new Map<string, boolean>()
+const calendarFormatters = new Map<string, Intl.DateTimeFormat>()
+const offsetFormatters = new Map<string, Intl.DateTimeFormat>()
+
+/** Returns a trimmed IANA timezone if Intl accepts it, otherwise undefined. */
+export function validTimezone(tz?: string | null): string | undefined {
+  const trimmed = tz?.trim()
+  if (!trimmed) return undefined
+  const cached = timezoneValidity.get(trimmed)
+  if (cached !== undefined) return cached ? trimmed : undefined
+  let ok = false
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(0)
+    ok = true
+  } catch {
+    ok = false
+  }
+  if (timezoneValidity.size >= MAX_TZ_CACHE) timezoneValidity.clear()
+  timezoneValidity.set(trimmed, ok)
+  return ok ? trimmed : undefined
+}
+
+/** Formats an instant as YYYY-MM-DD in the given IANA timezone (or local time if omitted). */
+export function calendarDate(at: number, timezone?: string): string {
+  const key = timezone ?? ''
+  let fmt = calendarFormatters.get(key)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      ...(timezone ? { timeZone: timezone } : {}),
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+    calendarFormatters.set(key, fmt)
+  }
+  let year = ''
+  let month = ''
+  let day = ''
+  for (const part of fmt.formatToParts(at)) {
+    if (part.type === 'year') year = part.value
+    else if (part.type === 'month') month = part.value
+    else if (part.type === 'day') day = part.value
+  }
+  return `${year}-${month}-${day}`
+}
+
+/** Shifts a YYYY-MM-DD calendar date by a whole number of days. */
+export function shiftDate(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T12:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10)
+}
+
+/** First UTC millisecond of a YYYY-MM-DD calendar date in the given timezone (DST-safe). */
+export function firstInstantOn(date: string, timezone?: string): number {
+  if (!timezone) {
+    const [y, m, d] = date.split('-').map(Number)
+    return new Date(y!, m! - 1, d!).getTime()
+  }
+  const utc = Date.parse(`${date}T00:00:00Z`)
+  let low = utc - 2 * DAY_MS
+  let high = utc + 2 * DAY_MS
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (calendarDate(mid, timezone) < date) low = mid + 1
+    else high = mid
+  }
+  return low
+}
+
+/** Local wall-clock time minus UTC at `at`, in milliseconds (matches Evumi's hours.ts). */
+function zoneOffset(at: number, timezone?: string): number {
+  if (!timezone) {
+    return -new Date(at).getTimezoneOffset() * 60_000
+  }
+  let fmt = offsetFormatters.get(timezone)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    offsetFormatters.set(timezone, fmt)
+  }
+  const parts: Record<string, number> = {}
+  for (const part of fmt.formatToParts(at)) parts[part.type] = Number(part.value)
+  const hour = parts.hour === 24 ? 0 : parts.hour!
+  const local = Date.UTC(parts.year!, parts.month! - 1, parts.day!, hour, parts.minute!, parts.second!)
+  return local - Math.floor(at / 1000) * 1000
+}
+
+function offsetChange(from: number, to: number, timezone?: string): number {
+  const before = zoneOffset(from, timezone)
+  let low = Math.floor(from / 1000)
+  let high = Math.ceil(to / 1000)
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2)
+    if (zoneOffset(mid * 1000, timezone) === before) low = mid
+    else high = mid
+  }
+  return high * 1000
+}
+
+/** Start instant of the local-hour bucket containing `at` (handles DST and fractional offsets). */
+export function hourBucketStart(at: number, timezone?: string): number {
+  const offset = zoneOffset(at, timezone)
+  const mark = at - ((((at + offset) % HOUR_MS) + HOUR_MS) % HOUR_MS)
+  return zoneOffset(mark, timezone) === offset ? mark : offsetChange(mark, at, timezone)
+}
+
+function nextHourBucket(start: number, timezone?: string): number {
+  const offset = zoneOffset(start, timezone)
+  const mark = start - ((((start + offset) % HOUR_MS) + HOUR_MS) % HOUR_MS) + HOUR_MS
+  return zoneOffset(mark, timezone) === offset ? mark : offsetChange(start, mark, timezone)
+}
+
+/** Ordered hourly bucket start instants covering [start, end), matching Evumi's server buckets. */
+export function hourBuckets(start: number, end: number, timezone?: string, limit = 10_000): number[] {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return []
+  const out: number[] = []
+  for (let at = hourBucketStart(start, timezone); at < end; at = nextHourBucket(at, timezone)) {
+    if (out.length >= limit) break
+    out.push(at)
+  }
+  return out
+}
+
+export function resolveAnalyticsRange(
+  preset: AnalyticsRangePreset,
+  now = Date.now(),
+  timezone?: string,
+): AnalyticsRange {
+  const endNow = Math.floor(now)
+  const tz = validTimezone(timezone)
   if (preset === 'today') {
-    const startOfDay = new Date(now)
-    startOfDay.setHours(0, 0, 0, 0)
-    return { preset, start: startOfDay.getTime(), end: Math.max(now, startOfDay.getTime() + 60_000) }
+    const start = tz
+      ? firstInstantOn(calendarDate(endNow, tz), tz)
+      : (() => {
+          const d = new Date(endNow)
+          d.setHours(0, 0, 0, 0)
+          return d.getTime()
+        })()
+    return { preset, start, end: Math.max(endNow, start + 60_000), interval: 'hour' }
   }
   const durations: Record<Exclude<AnalyticsRangePreset, 'today'>, number> = {
-    '24h': 24 * 3600_000,
-    '7d': 7 * 86400_000,
-    '30d': 30 * 86400_000,
-    '90d': 90 * 86400_000,
+    '24h': 24 * HOUR_MS,
+    '7d': 7 * DAY_MS,
+    '30d': 30 * DAY_MS,
+    '90d': 90 * DAY_MS,
   }
-  return { preset, start: now - durations[preset], end: now }
+  const interval: ReportInterval = preset === '24h' ? 'hour' : 'day'
+  return { preset, start: endNow - durations[preset], end: endNow, interval }
+}
+
+/**
+ * Parses an Evumi series bucket key into UTC epoch milliseconds:
+ * - Hourly/minute buckets are epoch-ms strings (e.g. `"1796832000000"`).
+ * - Daily/monthly buckets are calendar dates in the site timezone (e.g. `"2026-12-10"`).
+ * - ISO timestamps remain supported as a fallback.
+ */
+export function parseSeriesTimestamp(date: string, timezone?: string): number {
+  const trimmed = date.trim()
+  if (!trimmed) return Number.NaN
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed)
+    return Number.isFinite(n) && Math.abs(n) <= MAX_DATE_MS ? n : Number.NaN
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return firstInstantOn(trimmed, validTimezone(timezone))
+  }
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS ? parsed : Number.NaN
+}
+
+/**
+ * Zero-fills missing hourly or daily buckets across `scope` so sparse Evumi overview responses
+ * expand into a continuous curve matching Evumi's own dashboard. Empty series remain empty.
+ */
+export function fillOverviewSeries(
+  series: readonly OverviewSeriesPoint[],
+  scope: ReportScope,
+  timezone?: string,
+): OverviewSeriesPoint[] {
+  if (series.length === 0) return []
+  if (!Number.isFinite(scope.start) || !Number.isFinite(scope.end) || scope.end <= scope.start) {
+    return [...series]
+  }
+  const tz = validTimezone(timezone)
+  // Match Evumi Report API v1: when interval is omitted, numeric keys imply hourly buckets and
+  // calendar keys default to daily buckets.
+  const interval: ReportInterval =
+    scope.interval ?? (series.every((p) => /^\d+$/.test(p.date.trim())) ? 'hour' : 'day')
+  const byKey = new Map<string, OverviewSeriesPoint>()
+
+  const normalizeKey = (raw: string): string | null => {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    if (interval === 'hour' || interval === 'minute') {
+      if (/^\d+$/.test(trimmed)) {
+        const n = Number(trimmed)
+        return Number.isFinite(n) && Math.abs(n) <= MAX_DATE_MS ? trimmed : null
+      }
+      const instant = parseSeriesTimestamp(trimmed, tz)
+      if (!Number.isFinite(instant)) return null
+      return String(interval === 'hour' ? hourBucketStart(instant, tz) : Math.floor(instant / 60_000) * 60_000)
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return interval === 'month' ? `${trimmed.slice(0, 7)}-01` : trimmed
+    }
+    const isoMidnight = /^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?Z?$/.exec(trimmed)
+    if (isoMidnight) {
+      return interval === 'month' ? `${isoMidnight[1]!.slice(0, 7)}-01` : isoMidnight[1]!
+    }
+    const instant = parseSeriesTimestamp(trimmed, tz)
+    if (Number.isFinite(instant)) {
+      const cal = calendarDate(instant, tz)
+      return interval === 'month' ? `${cal.slice(0, 7)}-01` : cal
+    }
+    return null
+  }
+
+  for (const point of series) {
+    const key = normalizeKey(point.date)
+    if (key === null) continue
+    byKey.set(key, { ...point, date: key })
+  }
+  if (byKey.size === 0) return []
+
+  const keys: string[] = []
+  if (interval === 'hour') {
+    for (const at of hourBuckets(scope.start, scope.end, tz)) keys.push(String(at))
+  } else if (interval === 'minute') {
+    const first = Math.floor(scope.start / 60_000) * 60_000
+    for (let at = first; at < scope.end && keys.length < 1_500; at += 60_000) keys.push(String(at))
+  } else {
+    let cursor = calendarDate(scope.start, tz)
+    let last = calendarDate(scope.end - 1, tz)
+    if (interval === 'month') {
+      cursor = `${cursor.slice(0, 7)}-01`
+      last = `${last.slice(0, 7)}-01`
+    }
+    while (cursor <= last && keys.length < 1_200) {
+      keys.push(cursor)
+      if (interval === 'month') {
+        const [y, m] = cursor.split('-').map(Number)
+        cursor = new Date(Date.UTC(y!, m!, 1)).toISOString().slice(0, 10)
+      } else {
+        cursor = shiftDate(cursor, 1)
+      }
+    }
+  }
+
+  // Zero-filling must never hide a returned bucket that fell outside the generated grid.
+  const known = new Set(keys)
+  const extra: string[] = []
+  for (const key of byKey.keys()) {
+    if (!known.has(key)) extra.push(key)
+  }
+  if (extra.length > 0) {
+    keys.push(...extra)
+    const numeric = interval === 'hour' || interval === 'minute'
+    keys.sort((a, b) => {
+      if (numeric) {
+        const na = Number(a)
+        const nb = Number(b)
+        if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb
+      }
+      return a < b ? -1 : a > b ? 1 : 0
+    })
+  }
+
+  const hasVisitors = series.some((p) => typeof p.visitors === 'number')
+  const hasVisits = series.some((p) => typeof p.visits === 'number')
+  const hasPageviews = series.some((p) => typeof p.pageviews === 'number')
+  return keys.map(
+    (date) =>
+      byKey.get(date) ?? {
+        date,
+        visitors: hasVisitors ? 0 : null,
+        ...(hasVisits ? { visits: 0 } : {}),
+        ...(hasPageviews ? { pageviews: 0 } : {}),
+      },
+  )
 }
 
 /** Picks clean clock-aligned tick timestamps across [minT, maxT], or undefined if none fit. */
-export function cleanTimeTicks(minT: number, maxT: number, maxTicks = 6): number[] | undefined {
-  if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) return undefined
+export function cleanTimeTicks(
+  minT: number,
+  maxT: number,
+  maxTicks = 6,
+  timezone?: string,
+  interval?: ReportInterval,
+): number[] | undefined {
+  if (
+    !Number.isFinite(minT) ||
+    !Number.isFinite(maxT) ||
+    Math.abs(minT) > MAX_DATE_MS ||
+    Math.abs(maxT) > MAX_DATE_MS ||
+    maxT <= minT
+  ) {
+    return undefined
+  }
+  const tz = validTimezone(timezone)
   const span = maxT - minT
-  if (span <= 36 * 3600_000) {
-    const steps = [15 * 60_000, 30 * 60_000, 3600_000, 2 * 3600_000, 3 * 3600_000, 4 * 3600_000, 6 * 3600_000]
-    const step = steps.find((s) => span / s <= maxTicks) ?? 6 * 3600_000
-    const anchor = new Date(minT)
-    anchor.setHours(0, 0, 0, 0)
-    const base = anchor.getTime()
+  const intraday =
+    interval === 'minute' || interval === 'hour'
+      ? span <= 48 * HOUR_MS
+      : interval === 'day' || interval === 'month'
+        ? false
+        : span <= 36 * HOUR_MS
+  if (intraday) {
+    const steps =
+      interval === 'hour'
+        ? [HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS, 6 * HOUR_MS, 8 * HOUR_MS, 12 * HOUR_MS]
+        : [15 * 60_000, 30 * 60_000, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS, 6 * HOUR_MS, 8 * HOUR_MS, 12 * HOUR_MS]
+    const step = steps.find((s) => span / s <= maxTicks) ?? 12 * HOUR_MS
+    const base = tz
+      ? firstInstantOn(calendarDate(minT, tz), tz)
+      : (() => {
+          const anchor = new Date(minT)
+          anchor.setHours(0, 0, 0, 0)
+          return anchor.getTime()
+        })()
     const first = base + Math.ceil((minT - base) / step) * step
     const out: number[] = []
-    for (let t = first; t <= maxT; t += step) out.push(t)
+    for (let t = first; t <= maxT && out.length < 100; t += step) out.push(t)
     return out.length >= 2 ? out : undefined
   }
   const daySteps = [1, 2, 3, 5, 7, 14, 15, 30]
-  const days = span / 86400_000
+  const days = span / DAY_MS
   const stepDays = daySteps.find((d) => days / d <= maxTicks) ?? 30
-  const cursor = new Date(minT)
-  cursor.setHours(0, 0, 0, 0)
-  if (cursor.getTime() < minT) cursor.setDate(cursor.getDate() + 1)
   const out: number[] = []
-  while (cursor.getTime() <= maxT) {
-    out.push(cursor.getTime())
-    cursor.setDate(cursor.getDate() + stepDays)
+  if (tz) {
+    let cur = calendarDate(minT, tz)
+    if (firstInstantOn(cur, tz) < minT) cur = shiftDate(cur, 1)
+    let ts = firstInstantOn(cur, tz)
+    while (ts <= maxT && out.length < 100) {
+      out.push(ts)
+      cur = shiftDate(cur, stepDays)
+      ts = firstInstantOn(cur, tz)
+    }
+  } else {
+    const cursor = new Date(minT)
+    cursor.setHours(0, 0, 0, 0)
+    if (cursor.getTime() < minT) cursor.setDate(cursor.getDate() + 1)
+    while (cursor.getTime() <= maxT && out.length < 100) {
+      out.push(cursor.getTime())
+      cursor.setDate(cursor.getDate() + stepDays)
+    }
   }
   return out.length >= 2 ? out : undefined
 }
@@ -219,7 +541,11 @@ export interface TimeXAxis {
  * has only one point (or collapsed timestamps), expanding to the requested scope avoids a
  * zero-width linear scale that produces bogus axis labels.
  */
-export function resolveTimeXAxis(timestamps: readonly number[], scope: ReportScope): TimeXAxis {
+export function resolveTimeXAxis(
+  timestamps: readonly number[],
+  scope: ReportScope,
+  timezone?: string,
+): TimeXAxis {
   const scopeSpan =
     Number.isFinite(scope.start) && Number.isFinite(scope.end) ? Math.max(0, scope.end - scope.start) : 0
   if (timestamps.length === 0) {
@@ -227,22 +553,33 @@ export function resolveTimeXAxis(timestamps: readonly number[], scope: ReportSco
   }
   const first = timestamps[0]!
   const last = timestamps[timestamps.length - 1]!
-  if (!Number.isFinite(first) || !Number.isFinite(last)) {
+  if (
+    !Number.isFinite(first) ||
+    !Number.isFinite(last) ||
+    Math.abs(first) > MAX_DATE_MS ||
+    Math.abs(last) > MAX_DATE_MS
+  ) {
     return { span: scopeSpan }
   }
   if (last > first) {
     const span = last - first
-    return { domain: [first, last], ticks: cleanTimeTicks(first, last), span }
+    return { domain: [first, last], ticks: cleanTimeTicks(first, last, 6, timezone, scope.interval), span }
   }
+  const tz = validTimezone(timezone)
   let minT = Number.isFinite(scope.start) ? Math.min(scope.start, first) : first
   let maxT = Number.isFinite(scope.end) ? Math.max(scope.end, first) : first
+  // In the first hour of a day (e.g. 00:05), expand a single hourly bucket to a full 1-hour span
+  // so the chart displays clean [00:00, 01:00] ticks instead of a cramped 5-minute axis.
+  if (scope.interval === 'hour' && maxT - minT < HOUR_MS) {
+    maxT = Math.max(maxT, nextHourBucket(first, tz))
+  }
   if (maxT <= minT) {
-    const pad = 12 * 3600_000
+    const pad = 12 * HOUR_MS
     minT = first - pad
     maxT = first + pad
   }
   const span = maxT - minT
-  return { domain: [minT, maxT], ticks: cleanTimeTicks(minT, maxT) ?? [first], span }
+  return { domain: [minT, maxT], ticks: cleanTimeTicks(minT, maxT, 6, tz, scope.interval) ?? [first], span }
 }
 
 export class AnalyticsClientError extends Error {

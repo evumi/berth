@@ -1,4 +1,5 @@
 import * as F from './fixtures'
+import { calendarDate, hourBuckets, shiftDate } from '../lib/analytics-client'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Hooks = {
@@ -128,20 +129,42 @@ export function installAnalyticsMock({ on, json, err, flag }: Hooks) {
     return json(200, state(s))
   })
   register('GET', '/site', (s) => json(200, { ...s.site, goals: [], features: {} }))
-  register('POST', '/reports/overview', (_s, _match, body) => {
+  register('POST', '/reports/overview', (s, _match, body) => {
     const end = Number.isFinite(body?.end) ? body.end : Date.now()
     const start = Number.isFinite(body?.start) && body.start < end ? body.start : end - 7 * 86400_000
-    const span = end - start
-    const hourly = span <= 36 * 3600_000
-    const count = hourly
-      ? Math.min(24, Math.max(2, Math.floor(span / 3600_000) + 1))
-      : Math.min(30, Math.max(2, Math.ceil(span / 86400_000)))
-    const series = Array.from({ length: count }, (_, index) => {
-      const visitors = [92, 96, 102, 110, 105, 99, 113, 120, 116, 124, 129, 118, 112, 125, 135, 143, 137, 130, 145, 151, 146, 140, 155, 162, 150, 158, 168, 160, 154, 165][index]!
-      const ts = hourly && span >= 3600_000
-        ? start + index * 3600_000
-        : start + ((end - start) * index) / Math.max(1, count - 1)
-      return { date: new Date(ts).toISOString(), visitors, visits: visitors + 24, pageviews: visitors * 2, viewsPerVisit: 1.8, bounceRate: 36, visitDuration: 125 }
+    // Mirrors Evumi's Report API v1: interval defaults to day (or month >366d) unless explicitly requested.
+    const interval = body?.interval ?? (end - start > 366 * 86400_000 ? 'month' : 'day')
+    const tz = s.site.timezone || 'UTC'
+    const counts = [92, 96, 102, 110, 105, 99, 113, 120, 116, 124, 129, 118, 112, 125, 135, 143, 137, 130, 145, 151, 146, 140, 155, 162, 150, 158, 168, 160, 154, 165]
+    let dates: string[]
+    if (interval === 'hour') {
+      dates = hourBuckets(start, end, tz, 120).map(String)
+    } else if (interval === 'minute') {
+      dates = []
+      for (let at = Math.floor(start / 60_000) * 60_000; at < end && dates.length < 120; at += 60_000) {
+        dates.push(String(at))
+      }
+    } else {
+      dates = []
+      let cur = calendarDate(start, tz)
+      let last = calendarDate(end - 1, tz)
+      if (interval === 'month') {
+        cur = `${cur.slice(0, 7)}-01`
+        last = `${last.slice(0, 7)}-01`
+      }
+      while (cur <= last && dates.length < 120) {
+        dates.push(cur)
+        if (interval === 'month') {
+          const [y, m] = cur.split('-').map(Number)
+          cur = new Date(Date.UTC(y!, m!, 1)).toISOString().slice(0, 10)
+        } else {
+          cur = shiftDate(cur, 1)
+        }
+      }
+    }
+    const series = dates.map((date, index) => {
+      const visitors = counts[index % counts.length]!
+      return { date, visitors, visits: visitors + 24, pageviews: visitors * 2, viewsPerVisit: 1.8, bounceRate: 36, visitDuration: 125 }
     })
     return json(200, { visitors: 3820, visits: 4310, pageviews: 7640, events: 8300, bounceRate: 36, visitDuration: 125, rawOnly: true, series, firstEvent: end - 365 * 86400_000, watermark: end })
   })
