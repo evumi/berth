@@ -654,3 +654,165 @@ export function sandboxTimeline(modes: readonly SandboxMode[] = SANDBOX_MODES): 
   }
   return out
 }
+
+// ---------------------------------------------------------------------------------------------
+// Cloud Compute & GitHub Actions Runners: 4-tier cost-first routing + multi-cloud VM lifecycle
+
+export type CloudComputeMode = 'runner' | 'cloud'
+export const CLOUD_COMPUTE_MODES: readonly CloudComputeMode[] = ['runner', 'cloud']
+
+export const CLOUD_COMPUTE_COMMANDS: Record<CloudComputeMode, string> = {
+  runner: 'gh workflow run ci.yml --ref main',
+  cloud: 'berth cloud machine-provision --pool vultr-nrt',
+}
+
+export type CloudTrackVerdict =
+  | 'tier0Free'
+  | 'tier2Burst'
+  | 'tier1Warm'
+  | 'spotReaped'
+  | 'hourlyReuse'
+  | 'killPaused'
+
+export interface CloudTrackRow {
+  target: string
+  /** Track stop in [1..4]: Tier 0a..Tier 2 in runner mode; Intent..Reap in cloud mode. */
+  stop: 1 | 2 | 3 | 4
+  /** Left-side card index highlighted when this row lands (0..3 in runner, 0..2 in cloud). */
+  cardIndex: number
+  /** Right-side snippet block highlighted in sync (0 or 1). */
+  snippetBlock: 0 | 1
+  kind: 'pass' | 'blocked'
+  verdict: CloudTrackVerdict
+}
+
+export const CLOUD_TRACKS: Record<CloudComputeMode, readonly CloudTrackRow[]> = {
+  runner: [
+    { target: 'unit-tests', stop: 1, cardIndex: 0, snippetBlock: 0, kind: 'pass', verdict: 'tier0Free' },
+    { target: 'docker-e2e #1', stop: 4, cardIndex: 3, snippetBlock: 1, kind: 'pass', verdict: 'tier2Burst' },
+    { target: 'docker-e2e #2', stop: 3, cardIndex: 2, snippetBlock: 1, kind: 'pass', verdict: 'tier1Warm' },
+  ],
+  cloud: [
+    { target: 'gcp-spot-01', stop: 4, cardIndex: 0, snippetBlock: 0, kind: 'pass', verdict: 'spotReaped' },
+    { target: 'vultr-nrt-01', stop: 3, cardIndex: 1, snippetBlock: 1, kind: 'pass', verdict: 'hourlyReuse' },
+    { target: 'kill-switch', stop: 1, cardIndex: 2, snippetBlock: 1, kind: 'blocked', verdict: 'killPaused' },
+  ],
+}
+
+export interface CloudComputeDemoState {
+  mode: CloudComputeMode
+  typed: number
+  /** 0 typing, 1..4 pipeline steps */
+  stage: number
+  /** Number of visible routing / lifecycle rows (0..3). */
+  shown: number
+  /** Gliding dot stops per row (0..4). */
+  pos: number[]
+  /** Whether each row has reached its final verdict. */
+  done: boolean[]
+  /** Card index currently being probed while a dot glides (-1 if none). */
+  probingCard: number
+  /** Card index matched by the most recent settled row (-1 if none). */
+  activeCard: number
+  /** Code snippet block highlighted in sync (0 or 1, -1 while typing). */
+  activeBlock: number
+}
+
+export type CloudComputeDemoEvent =
+  | { k: 'start'; mode: CloudComputeMode }
+  | { k: 'type'; n: number }
+  | { k: 'stage'; n: number }
+  | { k: 'row-show'; n: number; block: 0 | 1 }
+  | { k: 'row-pos'; i: number; n: number; probeCard: number }
+  | { k: 'row-done'; i: number; card: number }
+
+export function cloudComputeFinal(mode: CloudComputeMode = 'runner'): CloudComputeDemoState {
+  const rows = CLOUD_TRACKS[mode]
+  const last = rows[rows.length - 1]!
+  return {
+    mode,
+    typed: CLOUD_COMPUTE_COMMANDS[mode].length,
+    stage: 4,
+    shown: rows.length,
+    pos: rows.map((r) => r.stop),
+    done: rows.map(() => true),
+    probingCard: -1,
+    activeCard: last.cardIndex,
+    activeBlock: last.snippetBlock,
+  }
+}
+
+export function cloudComputeReducer(s: CloudComputeDemoState, e: CloudComputeDemoEvent): CloudComputeDemoState {
+  switch (e.k) {
+    case 'start':
+      return {
+        mode: e.mode,
+        typed: 0,
+        stage: 0,
+        shown: 0,
+        pos: [0, 0, 0],
+        done: [false, false, false],
+        probingCard: -1,
+        activeCard: -1,
+        activeBlock: -1,
+      }
+    case 'type':
+      return { ...s, typed: e.n }
+    case 'stage':
+      return { ...s, stage: e.n }
+    case 'row-show':
+      return { ...s, shown: e.n, activeBlock: e.block }
+    case 'row-pos':
+      return {
+        ...s,
+        pos: s.pos.map((v, idx) => (idx === e.i ? e.n : v)),
+        probingCard: e.probeCard,
+      }
+    case 'row-done':
+      return {
+        ...s,
+        done: s.done.map((v, idx) => (idx === e.i ? true : v)),
+        probingCard: -1,
+        activeCard: e.card,
+      }
+  }
+}
+
+export function cloudComputeTimeline(
+  modes: readonly CloudComputeMode[] = CLOUD_COMPUTE_MODES,
+): TimelineEvent<CloudComputeDemoEvent>[] {
+  const out: TimelineEvent<CloudComputeDemoEvent>[] = []
+  let t = 0
+  for (const mode of modes) {
+    const cmd = CLOUD_COMPUTE_COMMANDS[mode]
+    const rows = CLOUD_TRACKS[mode]
+    out.push({ at: t, e: { k: 'start', mode } })
+    let step = 0
+    for (let n = 2; n < cmd.length; n += 2) {
+      step++
+      out.push({ at: t + 100 + step * 22, e: { k: 'type', n } })
+    }
+    const typedAt = t + 100 + (step + 1) * 22
+    out.push({ at: typedAt, e: { k: 'type', n: cmd.length } })
+    out.push({ at: typedAt + 160, e: { k: 'stage', n: 1 } })
+    out.push({ at: typedAt + 480, e: { k: 'stage', n: 2 } })
+
+    let pAt = typedAt + 640
+    rows.forEach((row, i) => {
+      if (i === 1) out.push({ at: pAt - 80, e: { k: 'stage', n: 3 } })
+      out.push({ at: pAt, e: { k: 'row-show', n: i + 1, block: row.snippetBlock } })
+      for (let hop = 1; hop <= row.stop; hop++) {
+        const probeCard = mode === 'runner' ? hop - 1 : row.cardIndex
+        out.push({ at: pAt + 140 + (hop - 1) * 230, e: { k: 'row-pos', i, n: hop, probeCard } })
+      }
+      const doneAt = pAt + 180 + row.stop * 230
+      out.push({ at: doneAt, e: { k: 'row-done', i, card: row.cardIndex } })
+      pAt = doneAt + 520
+    })
+
+    const settledAt = pAt + 180
+    out.push({ at: settledAt, e: { k: 'stage', n: 4 } })
+    t = settledAt + 2800
+  }
+  return out
+}
