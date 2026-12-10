@@ -36,6 +36,10 @@ func readAccountPolicy(ctx context.Context, st store.Store) (accountPolicy, erro
 	return p, err
 }
 func (s *server) registrationStatus(w http.ResponseWriter, r *http.Request) {
+	if s.demoEnabled() {
+		writeJSON(w, 200, accountPolicy{AllowRegistration: false})
+		return
+	}
 	p, err := readAccountPolicy(r.Context(), s.d.Store)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -77,6 +81,10 @@ func (s *server) allowAccountAdmin(w http.ResponseWriter, r *http.Request) bool 
 	return ok
 }
 func (s *server) register(w http.ResponseWriter, r *http.Request) {
+	if s.demoEnabled() {
+		s.writeError(w, r, forbidden("registration is disabled in demo mode"))
+		return
+	}
 	if !s.allowAccountAction(w, r, "register") {
 		return
 	}
@@ -110,7 +118,7 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("secrets"))
 		return
 	}
-	hash, err := auth.HashPassword(req.Password)
+	hash, err := auth.HashPasswordContext(r.Context(), req.Password)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -266,6 +274,10 @@ func (s *server) createPasswordReset(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if s.isDemoUser(u.ID) {
+		s.writeError(w, r, forbidden("the shared demo account does not use password login"))
+		return
+	}
 	token, hash := auth.NewToken()
 	expires := s.now().Add(time.Hour)
 	if err := s.d.Store.System().PutPasswordReset(r.Context(), u.ID, hash, expires); err != nil {
@@ -299,7 +311,7 @@ func (s *server) resetPassword(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	hash, err := auth.HashPassword(in.Password)
+	hash, err := auth.HashPasswordContext(r.Context(), in.Password)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

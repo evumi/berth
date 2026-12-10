@@ -4,7 +4,8 @@ import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-q
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { useT } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { useDemoText } from '@/i18n/demo'
+import { canEditArchitecture, toastError, useEffectiveProjectRole, useMe } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { CopyButton } from '@/components/common'
 import { ProjectExport } from '@/components/project-export'
@@ -13,6 +14,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
+import { Switch } from '@/components/ui/menu'
 
 export const Route = createFileRoute('/o/$org/projects/$project/settings/')({
   ...pageDefaults,
@@ -21,9 +23,11 @@ export const Route = createFileRoute('/o/$org/projects/$project/settings/')({
 
 function GeneralSettings() {
   const t = useT()
+  const d = useDemoText()
   const { org, project: projectId } = Route.useParams()
   const qc = useQueryClient()
-  const canWrite = can(useOrgRole(org), 'member')
+  const me = useMe()
+  const canWrite = canEditArchitecture(useEffectiveProjectRole(org, projectId))
   const { data: project } = useSuspenseQuery(q.project(org, projectId))
   const [name, setName] = React.useState(project.name)
   // Follow the stored name while it is not being edited (another tab, a refetch).
@@ -40,6 +44,16 @@ function GeneralSettings() {
       void qc.invalidateQueries({ queryKey: qk.projects(org) })
       setName(p.name)
       toast(t.orgSettings.saveOk)
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const toggleDemoProtect = useMutation({
+    mutationFn: (demo_protected: boolean) => api.updateProject(org, projectId, { demo_protected }),
+    onSuccess: (p) => {
+      qc.setQueryData(qk.project(org, projectId), p)
+      void qc.invalidateQueries({ queryKey: qk.projects(org) })
+      void qc.invalidateQueries({ queryKey: qk.platformDemo })
+      toast(d.protectSaved(!!p.demo_protected))
     },
     onError: (e) => toastError(t, e),
   })
@@ -83,6 +97,21 @@ function GeneralSettings() {
           </div>
         </CardBody>
       </Card>
+      {me.platform_admin && me.demo_mode && me.demo_org_id === org && (
+        <Card>
+          <CardHeader className={SEC_HEAD} title={d.protectTitle} description={d.protectHint} />
+          <CardBody className={SEC_BODY}>
+            <label className="flex items-center justify-between gap-4 sm:max-w-md">
+              <span className="text-base text-title">{d.protectLabel}</span>
+              <Switch
+                checked={!!project.demo_protected}
+                disabled={toggleDemoProtect.isPending}
+                onCheckedChange={(checked) => toggleDemoProtect.mutate(checked)}
+              />
+            </label>
+          </CardBody>
+        </Card>
+      )}
       {canWrite && <ProjectExport org={org} project={projectId} slug={project.slug} />}
     </>
   )

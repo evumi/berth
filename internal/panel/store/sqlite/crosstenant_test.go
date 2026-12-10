@@ -302,6 +302,14 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("org A's project was tombstoned")
 			}
 		},
+		"SetProjectDemoProtected": func(t *testing.T) {
+			notFound(t, sb.SetProjectDemoProtected(ctx, a.project.ID, true))
+			p, err := db.Org(a.org.ID).Project(ctx, a.project.ID)
+			must(t, err)
+			if p.DemoProtected {
+				t.Fatal("org A's project demo_protected was mutated")
+			}
+		},
 		"CreateEnvironment": func(t *testing.T) {
 			notFound(t, sb.CreateEnvironment(ctx, &core.Environment{ProjectID: a.project.ID, Kind: core.EnvPreview, Name: "pr-9"}))
 		},

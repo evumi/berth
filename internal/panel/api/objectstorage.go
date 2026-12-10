@@ -381,6 +381,10 @@ func (s *server) createStorageDomain(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.demoRestricted(r) {
+		s.writeError(w, r, forbidden("custom domains are disabled in demo mode"))
+		return
+	}
 	var in struct {
 		Hostname string `json:"hostname"`
 		Bucket   string `json:"bucket"`

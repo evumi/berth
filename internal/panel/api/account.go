@@ -91,7 +91,7 @@ func (s *server) postSetup(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, firstErr(err, conflict("setup has already been completed")))
 		return
 	}
-	hash, err := auth.HashPassword(req.Password)
+	hash, err := auth.HashPasswordContext(ctx, req.Password)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -168,9 +168,13 @@ func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID
 }
 
 func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.User) error {
+	return s.startSessionWithTTL(w, r, u, auth.SessionTTL, true)
+}
+
+func (s *server) startSessionWithTTL(w http.ResponseWriter, r *http.Request, u *core.User, ttl time.Duration, setDevice bool) error {
 	tok, hash := auth.NewToken()
 	csrf, _ := auth.NewToken()
-	exp := s.now().Add(auth.SessionTTL)
+	exp := s.now().Add(ttl)
 	if err := s.d.Store.Tx(r.Context(), func(st store.Store) error {
 		current, err := st.System().UserByID(r.Context(), u.ID)
 		if err != nil {
@@ -189,9 +193,11 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.Us
 		return err
 	}
 	auth.SetSessionCookies(w, tok, csrf, exp, s.secure(r))
-	// Mark this browser as one that logged in to the account (login limiting, auth/device.go).
-	dexp := s.now().Add(auth.DeviceTTL)
-	auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), dexp, s.secure(r))
+	if setDevice {
+		// Mark this browser as one that logged in to the account (login limiting, auth/device.go).
+		dexp := s.now().Add(auth.DeviceTTL)
+		auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), dexp, s.secure(r))
+	}
 	return nil
 }
 
@@ -226,7 +232,10 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.d.Store.System().UserByEmail(r.Context(), strings.TrimSpace(req.Email))
 	if errors.Is(err, core.ErrNotFound) {
-		auth.DummyVerify(req.Password)
+		if derr := auth.DummyVerifyContext(r.Context(), req.Password); errors.Is(derr, auth.ErrHashCanceled) {
+			s.writeError(w, r, derr)
+			return
+		}
 		s.writeError(w, r, errBadLogin)
 		return
 	}
@@ -234,12 +243,18 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	ok, err := auth.VerifyPassword(u.PasswordHash, req.Password)
+	ok, err := auth.VerifyPasswordContext(r.Context(), u.PasswordHash, req.Password)
+	if errors.Is(err, auth.ErrHashCanceled) {
+		s.writeError(w, r, err)
+		return
+	}
 	if err != nil || !ok {
 		s.writeError(w, r, errBadLogin)
 		return
 	}
 	// With two-factor on the password is only the first step: no cookies yet (twofactor.go).
+	// Legacy rehash is intentionally skipped here so a password-only caller cannot mutate DB
+	// state or invalidate an in-flight 2FA challenge fingerprint before the second factor passes.
 	if handled, err := s.challengeIfTwoFactor(w, r, u, "password"); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -247,8 +262,30 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.startSession(w, r, u); err != nil {
-		s.writeError(w, r, err)
-		return
+		// If a concurrent sibling login for the same legacy account transparently migrated its
+		// password hash while this request was verifying the old hash, confirm the password still
+		// matches the new hash (preserving password-reset rejection) and retry session creation once.
+		if errors.Is(err, errBadLogin) && auth.NeedsRehash(u.PasswordHash) {
+			if cur, uerr := s.d.Store.System().UserByID(r.Context(), u.ID); uerr == nil && cur.PasswordHash != u.PasswordHash {
+				if ok2, verr := auth.VerifyPasswordContext(r.Context(), cur.PasswordHash, req.Password); verr == nil && ok2 {
+					u = cur
+					err = s.startSession(w, r, u)
+				}
+			}
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	// Transparently migrate legacy password hashes (e.g. old 64 MiB parameters) to the current
+	// DefaultParams using compare-and-swap without revoking existing sessions.
+	if auth.NeedsRehash(u.PasswordHash) {
+		if newHash, herr := auth.HashPasswordContext(r.Context(), req.Password); herr == nil {
+			if cerr := s.d.Store.System().ChangePassword(r.Context(), u.ID, u.PasswordHash, newHash, nil, false, s.now()); cerr == nil {
+				u.PasswordHash = newHash
+			}
+		}
 	}
 	s.limiter.LoginSucceeded(r, req.Email)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
@@ -282,6 +319,7 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b := auth.BearerFrom(r.Context())
+	platformAdmin := s.isPlatformAdmin(r.Context(), u.ID)
 	out := make([]orgRole, 0, len(orgs))
 	for i := range orgs {
 		if b != nil && !b.HasOrg(orgs[i].ID) {
@@ -294,6 +332,25 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 				proles[pm.ProjectID] = pm.Role
 			}
 		}
+		if s.demoEnabled() && !platformAdmin {
+			restricted := core.NormalizeRole(ms[i].Role) != core.RoleOwner &&
+				core.NormalizeAccessScope(ms[i].AccessScope) == core.ScopeSelectedProjects
+			if ps, err := s.d.Store.Org(orgs[i].ID).Projects(r.Context()); err == nil {
+				for _, p := range ps {
+					if !p.DemoProtected {
+						continue
+					}
+					if !restricted {
+						if proles == nil {
+							proles = map[string]core.Role{}
+						}
+						proles[p.ID] = core.RoleViewer
+					} else if _, ok := proles[p.ID]; ok {
+						proles[p.ID] = core.RoleViewer
+					}
+				}
+			}
+		}
 		out = append(out, orgRole{
 			Org:          orgs[i],
 			Role:         ms[i].Role,
@@ -302,9 +359,15 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	// base_domain and public_ip let the UI preview generated hostnames (GeneratedHostname).
-	res := map[string]any{"user": u, "orgs": out, "platform_admin": s.isPlatformAdmin(r.Context(), u.ID),
+	res := map[string]any{"user": u, "orgs": out, "platform_admin": platformAdmin,
 		"base_domain": strings.ToLower(s.d.BaseDomain), "public_ip": s.d.PublicIP,
 		"otel_plugin_enabled": s.otelPluginEnabled(r.Context())}
+	if s.demoEnabled() {
+		res["demo_mode"] = true
+		res["demo_user"] = s.isDemoUser(u.ID)
+		res["demo_org_id"] = s.d.Demo.DemoOrgID()
+		res["demo_ttl_seconds"] = int(s.d.Demo.TTL().Seconds())
+	}
 	g, err := s.bearerGrant(r)
 	if err != nil {
 		s.writeError(w, r, err)

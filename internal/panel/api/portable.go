@@ -167,6 +167,22 @@ func (s *server) exportOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.IncludeValues {
+		// Exporting encrypted values acts as a secret reveal: every exported project must permit
+		// revealing production secrets (blocks exfiltrating demo_protected showcase secrets).
+		if allProjects, perr := os.Projects(ctx); perr == nil {
+			bySlug := make(map[string]core.Project, len(allProjects))
+			for _, p := range allProjects {
+				bySlug[p.Slug] = p
+			}
+			for _, dp := range doc.Projects {
+				if p, ok := bySlug[dp.Slug]; ok && !core.CanRevealSecrets(s.effectiveRole(r, p.ID), core.EnvProduction) {
+					s.writeError(w, r, forbidden("you do not have permission to export variable values from a read-only project"))
+					return
+				}
+			}
+		}
+	}
+	if req.IncludeValues {
 		if !s.rateLimitSecrets(w, r) {
 			return
 		}
@@ -722,6 +738,32 @@ func (im *importer) project(ctx context.Context, dp *portable.Project, projects 
 	if cur != nil && cur.Deleting {
 		return conflict("the project is being deleted")
 	}
+	if cur != nil && cur.DemoProtected && im.s.demoRestricted(im.r) {
+		if targetID != "" || im.policy != policyRename {
+			return conflict("protected showcase projects are read-only in demo mode")
+		}
+		if err := validProjectSettings(dp); err != nil {
+			msg, _ := userError(err)
+			return conflict(msg)
+		}
+		name, err := validName("name", dp.Name, 64)
+		if err != nil {
+			msg, _ := userError(err)
+			return conflict(msg)
+		}
+		slug := freeSlug(dp.Slug, taken)
+		if slug == "" {
+			return conflict("no free name to rename it to")
+		}
+		it.Status, it.Action, it.Target = statusUpdate, actionRename, slug
+		taken[slug] = true
+		target, err := im.createProject(ctx, dp, slug, name, it)
+		if err != nil {
+			return err
+		}
+		it.ID = target.ID
+		return im.contents(ctx, dp, target)
+	}
 	if err := validProjectSettings(dp); err != nil {
 		msg, _ := userError(err)
 		return conflict(msg)
@@ -1031,6 +1073,9 @@ func serviceDetails(s *core.Service) map[string]any {
 func (im *importer) prepareService(ctx context.Context, cur, next *core.Service) error {
 	next.Defaults()
 	if err := im.s.normalize(next); err != nil {
+		return err
+	}
+	if err := im.s.checkDemoService(im.r, next); err != nil {
 		return err
 	}
 	if err := checkMembers(cur, next); err != nil {
@@ -1419,6 +1464,9 @@ func (im *importer) domains(ctx context.Context, dp *portable.Project, e *portab
 			continue
 		case im.s.platformHost(host):
 			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "hostnames under the platform domain are assigned automatically"
+			continue
+		case im.s.demoRestricted(im.r):
+			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "custom domains are disabled in demo mode; use the generated hostname instead"
 			continue
 		}
 		if owner, ok := im.hosts[host]; ok {

@@ -2934,7 +2934,7 @@ export const ja: Messages = {
   "rows": "行",
   "notDatabase": "このサービスはデータベースではありません。"
 },
-  platformSections: {"title": "プラットフォーム機能", "domain": "アクセスドメイン", "preview": "プレビュー HTTPS", "providers": "DNS プロバイダー", "certificates": "証明書", "github": "GitHub App", "git": "Git ホスト", "staticStorage": "静的ストレージ", "publicPorts": "公開ポート", "sandboxes": "サンドボックス", "cloudCompute": "クラウド計算", "maintenance": "メンテナンス"},
+  platformSections: {"title": "プラットフォーム機能", "domain": "アクセスドメイン", "preview": "プレビュー HTTPS", "providers": "DNS プロバイダー", "certificates": "証明書", "github": "GitHub App", "git": "Git ホスト", "staticStorage": "静的ストレージ", "publicPorts": "公開ポート", "sandboxes": "サンドボックス", "demo": "デモモード", "cloudCompute": "クラウド計算", "maintenance": "メンテナンス"},
   publicPorts: {
     title: '公開ポート（TCP / UDP）',
     subtitle: '生の TCP または UDP ポートをノード上で直接公開するか、L4 TCP フォワーダー経由で公開します。本番環境のみに適用されます。',

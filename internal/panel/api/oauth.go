@@ -6,6 +6,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -206,7 +207,12 @@ func (s *server) oauthApprove(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, rateLimited(w, wait, "too many password attempts; try again in a few minutes"))
 			return
 		}
-		if ok, err := auth.VerifyPassword(u.PasswordHash, req.Password); err != nil || !ok {
+		ok, err := auth.VerifyPasswordContext(ctx, u.PasswordHash, req.Password)
+		if errors.Is(err, auth.ErrHashCanceled) {
+			s.writeError(w, r, err)
+			return
+		}
+		if err != nil || !ok {
 			s.writeError(w, r, invalid("password", "wrong password"))
 			return
 		}

@@ -81,6 +81,11 @@ func (s *systemStore) DeleteSession(ctx context.Context, tokenHash []byte) error
 	return mapErr(err, "session")
 }
 
+func (s *systemStore) DeleteExpiredSessions(ctx context.Context, at time.Time) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, ts(at))
+	return err
+}
+
 func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error {
 	if o.ID == "" {
 		o.ID = ids.New(ids.Org)

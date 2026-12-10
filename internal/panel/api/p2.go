@@ -115,6 +115,22 @@ func (s *server) importer() *compose.Importer {
 		CheckPublicPorts: s.checkImportPublicPorts, AssignPublicPorts: s.assignImportPublicPorts}
 }
 
+func (s *server) importerFor(r *http.Request) *compose.Importer {
+	im := s.importer()
+	if s.demoRestricted(r) {
+		base := im.CheckPublicPorts
+		im.CheckPublicPorts = func(ctx context.Context, os store.OrgStore, plan *compose.Plan) error {
+			for _, p := range plan.Services {
+				if len(p.PublicPorts) > 0 {
+					return forbidden("public TCP/UDP ports are disabled in demo mode")
+				}
+			}
+			return base(ctx, os, plan)
+		}
+	}
+	return im
+}
+
 func dryRun(r *http.Request) bool {
 	v := r.URL.Query().Get("dry_run")
 	return v == "1" || v == "true"
@@ -199,14 +215,19 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, p2Error(err))
 		return
 	}
-	im := s.importer()
+	im := s.importerFor(r)
 	if err := im.Check(ctx, os, p.ID, plan); err != nil {
 		s.writeError(w, r, p2Error(err))
 		return
 	}
 	svcs := make([]*core.Service, len(plan.Services))
-	for i, ps := range plan.Services {
-		svcs[i] = &ps.Service
+	for i := range plan.Services {
+		if s.demoRestricted(r) && len(plan.Services[i].PublicPorts) > 0 {
+			s.writeError(w, r, forbidden("public TCP/UDP ports are disabled in demo mode"))
+			return
+		}
+		s.clampDemoServiceForImport(r, &plan.Services[i].Service)
+		svcs[i] = &plan.Services[i].Service
 	}
 	unlock := lockQuota(os.OrgID())
 	if err := quotaError(s.quotaChecker().CheckServices(ctx, s.quotaOrg(os), svcs...)); err != nil {
@@ -385,8 +406,11 @@ func (s *server) runTemplateInstall(w http.ResponseWriter, r *http.Request, os s
 		fetcher = &templates.GitHub{}
 	}
 	in := &templates.Installer{
-		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases, D2: s.d.D2, Fetcher: fetcher,
+		Store: s.d.Store, Importer: s.importerFor(r), Databases: s.d.P2.Databases, D2: s.d.D2, Fetcher: fetcher,
 		Quota: func(ctx2 context.Context, os store.OrgStore, svcs ...*core.Service) error {
+			for _, svc := range svcs {
+				s.clampDemoServiceForImport(r, svc)
+			}
 			return s.quotaChecker().CheckServices(ctx2, s.quotaOrg(os), svcs...)
 		},
 		ValidateDatabase:    s.validateForImport,
@@ -551,6 +575,10 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 	svc.Defaults()
 	svc.Volumes = []core.Volume{{Name: "data", SizeGB: req.VolumeSizeGB}}
 	if err := s.normalize(&svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkDemoService(r, &svc); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -832,6 +860,10 @@ func (s *server) createDomainP2(w http.ResponseWriter, r *http.Request) {
 	}
 	if databases.IsDatabase(svc) {
 		s.writeError(w, r, invalid("", "database services are never public and cannot have a domain"))
+		return
+	}
+	if s.demoRestricted(r) {
+		s.writeError(w, r, forbidden("custom domains are disabled in demo mode; use the generated hostname instead"))
 		return
 	}
 	s.createDomain(w, r)

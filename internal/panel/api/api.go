@@ -244,6 +244,8 @@ type Deps struct {
 	Runners *ghrunner.Manager
 	// RunnerCache serves the optional HMAC-authenticated Actions Cache Proxy.
 	RunnerCache *ghrunner.CacheProxy
+	// Demo manages single-VM public demo mode (demo.go). Nil or disabled: off.
+	Demo DemoManager
 }
 
 type server struct {
@@ -327,6 +329,8 @@ type server struct {
 	// sandboxWSCfg holds revocation/ping/idle timings (overridable in tests).
 	sandboxWS    sandboxWSCounter
 	sandboxWSCfg atomic.Pointer[sandboxWSConfig]
+	// demoLoginIPs bounds POST /auth/demo-login per client IP without cross-visitor email lockouts.
+	demoLoginIPs *auth.Limiter
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -435,6 +439,7 @@ func newServer(d Deps) *server {
 	s.sandboxExecs = revealLimiter{limit: sandboxExecsPerMinute, window: time.Minute}
 	s.sandboxFiles = revealLimiter{limit: sandboxFilesPerMinute, window: time.Minute}
 	s.sandboxTokenOps = revealLimiter{limit: sandboxTokenOpsPerMinute, window: time.Minute}
+	s.demoLoginIPs = auth.NewLimiter(30, time.Minute, d.Clock)
 	s.sandboxWSCfg.Store(&sandboxWSConfig{
 		check: sandboxWSCheckInterval,
 		ping:  sandboxWSPingInterval,
@@ -498,6 +503,7 @@ func (s *server) routes() http.Handler {
 		r.Get("/setup", s.getSetup)
 		r.Post("/setup", s.postSetup)
 		r.Post("/auth/login", s.login)
+		r.Post("/auth/demo-login", s.demoLogin)
 		r.Post("/auth/login/2fa", s.loginTwoFactor)
 		r.Get("/auth/registration", s.registrationStatus)
 		r.Post("/auth/register", s.register)
@@ -525,7 +531,7 @@ func (s *server) routes() http.Handler {
 		r.Get("/integrations/jwks.json", s.integrationJWKS)
 
 		r.Group(func(r chi.Router) {
-			r.Use(m.RequireUser, m.RequireCSRF)
+			r.Use(m.RequireUser, m.RequireCSRF, s.blockDemoAccount)
 			r.Post("/auth/logout", s.logout)
 			r.Get("/me", s.me)
 			r.Get("/account/chat-identities", s.listChatIdentities)
@@ -621,6 +627,13 @@ func (s *server) routes() http.Handler {
 			r.Route("/platform/orgs", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getPlatformOrgs)
+			})
+			r.Route("/platform/demo", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformDemo)
+				r.Put("/", s.putPlatformDemo)
+				r.Post("/init", s.initPlatformDemo)
+				r.Post("/cleanup", s.cleanupPlatformDemo)
 			})
 
 			r.Route("/platform/moe", func(r chi.Router) { r.Use(s.requireAdmin); r.Get("/", s.getPlatformMoe); r.Put("/", s.putPlatformMoe) })
@@ -780,7 +793,7 @@ func (s *server) routes() http.Handler {
 				})
 
 				r.With(arch).Patch("/projects/{project}", s.patchProjectP1)
-				r.With(owner).Delete("/projects/{project}", s.deleteProject)
+				r.With(s.requireProjectDelete).Delete("/projects/{project}", s.deleteProject)
 				r.Get("/projects/{project}/environments", s.listEnvironmentsP1)
 				r.Get("/projects/{project}/services", s.listServices)
 				r.Get("/projects/{project}/dependencies", s.listProjectDependencies)

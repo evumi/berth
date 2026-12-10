@@ -200,7 +200,7 @@ func TestOAuthUnavailable(t *testing.T) {
 // their payloads rather than accepting OAuth bearer grants.
 var sessionOnly = map[string]bool{
 	"GET /setup": true, "POST /setup": true,
-	"POST /auth/login": true, "POST /auth/logout": true, "POST /auth/register": true, "GET /auth/registration": true,
+	"POST /auth/login": true, "POST /auth/demo-login": true, "POST /auth/logout": true, "POST /auth/register": true, "GET /auth/registration": true,
 	"POST /auth/invitations/inspect": true, "POST /auth/invitations/accept": true, "POST /auth/reset-password": true,
 	"POST /script-webhooks/{org}/{webhook}":                true,
 	"POST /notify-interactions/{provider}/{org}/{channel}": true,

@@ -139,7 +139,16 @@ func (s *server) signInMethodsPublic(w http.ResponseWriter, r *http.Request) {
 	}
 	_, passkeys := s.passkeyRP(r)
 	emailCode := s.d.Mail != nil && s.d.Mail.Configured(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{"passkeys": passkeys, "sso": providers, "email_code": emailCode})
+	resp := map[string]any{
+		"passkeys":   passkeys,
+		"sso":        providers,
+		"email_code": emailCode,
+		"demo_mode":  s.demoEnabled(),
+	}
+	if s.demoEnabled() {
+		resp["demo_ttl_seconds"] = int(s.d.Demo.TTL().Seconds())
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ssoLoginStart is a top-level navigation from the sign-in page (GET, no CSRF header): it
@@ -317,7 +326,7 @@ func (s *server) ssoFinishLink(w http.ResponseWriter, r *http.Request, f *store.
 	ctx, back := r.Context(), safeNext(data.Next)
 	u := s.user(r)
 	// The flow belongs to the session that started it; another browser or account gets nothing.
-	if u == nil || u.ID != f.UserID || subtle.ConstantTimeCompare(auth.SessionHashFrom(ctx), f.SessionHash) != 1 {
+	if u == nil || s.isDemoUser(u.ID) || u.ID != f.UserID || subtle.ConstantTimeCompare(auth.SessionHashFrom(ctx), f.SessionHash) != 1 {
 		http.Redirect(w, r, withQuery(back, "sso_error", "mismatch"), http.StatusFound)
 		return
 	}

@@ -6,9 +6,11 @@ import { CliGrantsSection } from '@/components/cli-grants'
 import { AgentConnectSection } from '@/components/agent-connect'
 import { ChatIdentitiesSection } from '@/components/chat-identities'
 import { AccountProfileSection, AccountSecuritySection } from '@/components/account-security'
-import { toast } from '@/components/ui/feedback'
+import { useMe } from '@/components/shell'
+import { Callout, toast } from '@/components/ui/feedback'
 import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 import { useCliAuthText } from '@/i18n/cli-auth'
+import { useDemoText } from '@/i18n/demo'
 import { useSecurityText } from '@/i18n/security'
 
 const TABS = ['profile', 'security', 'access'] as const
@@ -28,7 +30,8 @@ export const Route = createFileRoute('/o/$org/account')({
 })
 
 function AccountPage() {
-  const c = useCliAuthText(), s = useSecurityText()
+  const c = useCliAuthText(), s = useSecurityText(), d = useDemoText()
+  const me = useMe()
   const { org } = Route.useParams()
   const search = Route.useSearch()
   const navigate = useNavigate()
@@ -47,6 +50,12 @@ function AccountPage() {
     if (search.sso_error) setLinkError(search.sso_error)
     void navigate({ to: '/o/$org/account', params: { org }, search: { tab: 'security' }, replace: true })
   }, [search.sso, search.sso_error, org, navigate, s.linked])
+  if (me.demo_user) {
+    return <>
+      <PageHeader title={c.account} description={c.accountSub} />
+      <Callout title={d.accountDisabledTitle}>{d.accountDisabledBody}</Callout>
+    </>
+  }
   return <>
     <PageHeader title={c.account} description={c.accountSub} />
     <div className="flex min-w-0 max-w-full flex-col gap-5">

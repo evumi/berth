@@ -180,6 +180,10 @@ func (s *server) putPublicPorts(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("ports", fmt.Sprintf("at most %d public ports per service are allowed", core.MaxPublicPortsPerService)))
 		return
 	}
+	if len(req.Ports) > 0 && s.demoRestricted(r) {
+		s.writeError(w, r, forbidden("public TCP/UDP ports are disabled in demo mode"))
+		return
+	}
 	env, err := productionEnv(ctx, os, svc.ProjectID)
 	if err != nil {
 		s.writeError(w, r, err)

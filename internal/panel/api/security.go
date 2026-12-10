@@ -255,7 +255,12 @@ func (s *server) reauthPassword(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("password", "wrong password"))
 		return
 	}
-	if ok, err := auth.VerifyPassword(cur.PasswordHash, in.Password); err != nil || !ok {
+	ok, err := auth.VerifyPasswordContext(r.Context(), cur.PasswordHash, in.Password)
+	if errors.Is(err, auth.ErrHashCanceled) {
+		s.writeError(w, r, err)
+		return
+	}
+	if err != nil || !ok {
 		s.writeError(w, r, invalid("password", "wrong password"))
 		return
 	}
@@ -404,15 +409,26 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
-	} else if len(in.CurrentPassword) > auth.MaxPasswordLen || !passwordMatches(cur.PasswordHash, in.CurrentPassword) {
-		s.writeError(w, r, invalid("current_password", "wrong password"))
-		return
+	} else {
+		if len(in.CurrentPassword) > auth.MaxPasswordLen {
+			s.writeError(w, r, invalid("current_password", "wrong password"))
+			return
+		}
+		ok, perr := auth.VerifyPasswordContext(ctx, cur.PasswordHash, in.CurrentPassword)
+		if errors.Is(perr, auth.ErrHashCanceled) {
+			s.writeError(w, r, perr)
+			return
+		}
+		if perr != nil || !ok {
+			s.writeError(w, r, invalid("current_password", "wrong password"))
+			return
+		}
 	}
 	// After the password, so a wrong password never spends a code.
 	if !s.requireTwoFactorCode(w, r, in.secondFactor) {
 		return
 	}
-	hash, err := auth.HashPassword(in.NewPassword)
+	hash, err := auth.HashPasswordContext(ctx, in.NewPassword)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -454,10 +470,6 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"signed_out_others": others, "passkeys_remaining": len(keys), "linked_accounts_remaining": len(links)})
 }
 
-func passwordMatches(hash, password string) bool {
-	ok, err := auth.VerifyPassword(hash, password)
-	return err == nil && ok
-}
 
 // securityURL is the absolute link to the account security tab, or "" without a public
 // origin or an organization to open it under (the page lives below /o/{org}).

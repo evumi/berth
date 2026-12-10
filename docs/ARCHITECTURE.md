@@ -62,13 +62,17 @@ the same change.
   "Multi-ingress routing" in §10; STUN on UDP
   3478 on the control node for endpoint discovery; UDP 41641 on every node for direct encrypted peer traffic). The panel talks to it **only** through
   the REST API (`/api/v1`, API key from `BERTH_HEADSCALE_API_KEY`); see §10.
-- **Password hashing** (argon2id, 64 MiB, t=3) allocates its whole memory cost per hash, an
-  order of magnitude more than the panel's steady heap. Hashes (login, setup, the dummy
-  verification for unknown emails) run one at a time and each returns its memory to the OS
-  when it finishes (`debug.FreeOSMemory`), so a burst of logins costs latency, not resident
-  memory: the panel stays near its steady size (~40 MiB with tens of environments) plus at most
-  one 64 MiB work area. `--pprof 127.0.0.1:<port>` (panel and agent, off by default, loopback
-  only) serves Go profiles for memory investigations.
+- **Password hashing** uses OWASP's low-memory equivalent Argon2id tier (`m=7 MiB, t=5, p=1`)
+  and runs concurrently without any application-layer lock or queue, so multiple users logging in
+  at the same time each start password verification immediately while keeping transient heap ~9×
+  smaller than 64 MiB per check and avoiding per-hash goroutine fan-out. Existing hashes
+  (including legacy `m=64 MiB, t=3, p=2` accounts) verify unchanged via their embedded PHC
+  parameters and transparently rehash to the current `DefaultParams` on successful login
+  (`NeedsRehash`). Once all in-flight hashes drain (`activeHashes == 0`), a single debounced
+  `debug.FreeOSMemory` returns the transient work areas to the OS without stalling concurrent
+  logins with back-to-back STW GCs. Public demo logins (`POST /api/v1/auth/demo-login`) skip
+  password hashing completely and rate-limit per client IP. `--pprof 127.0.0.1:<port>` (panel and
+  agent, off by default, loopback only) serves Go profiles for memory investigations.
 - **tailscaled** (P1) on every node, installed by the operator; the agent drives it with the
   `tailscale` CLI (argv only). Containers are never registered as tailnet nodes.
 - **registry** (P1, optional): a pinned `registry:2` container on the control node run by the
@@ -7681,3 +7685,52 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
   - **CLI & MCP (`cli/catalog/specs_cloud_compute.go`):** `berth cloud` and `berth runner`
     commands mirror every platform/org route with `bearerScopes` parity (`cloud provider-create`
     and `provider-update` are marked `secretInputs` so credentials stay CLI-only).
+
+
+## Demo mode (`internal/panel/demo`)
+
+Opt-in single-VM public demo mode gated strictly at process startup (`--demo-mode` /
+`BERTH_DEMO_MODE=true`, `--demo-ttl` / `BERTH_DEMO_TTL`, default `4h`, range `1h–24h`) so
+production panels can never turn on automatic deletion from the UI:
+
+- **Workspace & identity isolation:** Once `/setup` creates First Org (whose `owner`s are
+  `platform_admin`), `demo.Manager.Ensure` creates a separate Demo Org (default slug `demows`,
+  owned by First Org's owners) with tightened default quotas and a dedicated shared demo account
+  (`demo@berth.demo`, empty `password_hash`, `eng` role with `all_projects` scope — never `owner`
+  and never a member of First Org). Binding and runtime TTL override are persisted in
+  `system_settings["demo_mode"]`.
+- **One-click IP-rate-limited sign-in:** `POST /api/v1/auth/demo-login` skips argon2id password
+  verification completely, rate-limits strictly per client IP (`30/min`), and issues a short
+  `auth.DemoSessionTTL` (`6h`) session. Public registration (`/auth/register`) and invitation
+  acceptance (`/auth/invitations/accept`) are force-disabled while demo mode is enabled.
+- **Showcase protection (`projects.demo_protected`, migration `0118`):** Platform admins may pin
+  projects inside the Demo Org via `PATCH /orgs/{org}/projects/{project}` (`demo_protected: true`,
+  written only through `OrgStore.SetProjectDemoProtected`). Non-platform-admins are automatically
+  downgraded to `core.RoleViewer` on protected projects (`loadOrgAccess`, `requireNonViewer`,
+  `effectiveProjectRoleForUser`, and `/me`), preventing edits, deletes, deployments, terminal access,
+  database queries, and variable reveals on showcase apps while allowing read-only inspection.
+- **Shared account & resource guardrails:** The `blockDemoAccount` middleware normalizes paths
+  with `path.Clean` and rejects unsafe mutations by the shared demo user on `/account/*`,
+  `POST /orgs`, `/oauth/*`, `org-variables`, `status-pages`, `uptime`, `alert-silences`,
+  `runner-jobs`, `github/connect`, custom sandbox templates, and sandbox snapshots; password resets
+  for the shared demo user are also refused. Non-platform-admin services are capped at `1024 MB`
+  RAM, `1000m` CPU, `1` replica, no autoscale, no custom service or object-storage domains
+  (generated hostnames only), no public TCP/UDP ports, and no external database ports (enforced
+  across service CRUD, compose import, template install, storage domains, and portable org import);
+  portable org export refuses `include_values` on read-only/protected projects, and portable import
+  refuses mutating `demo_protected` projects. Sandbox create, fork, and timeout extension are
+  clamped to `1h` / `512 MB` / `1000m` / `256 MB` tmpfs disk / `256` PIDs / `ephemeral` / `kill` /
+  `runsc` (blocking template-default bypasses, snapshot restore/revert, pause, and standard runtime),
+  and org-level sandbox write/exec/terminal routes enforce per-project edit permissions on
+  `demo_protected` projects including live WebSocket revocation. Pulling any public Docker image
+  remains allowed. The demo account may delete unprotected temporary projects in Demo Org.
+- **Two-tier TTL sweeper:** `demo.Manager.Run` sweeps every 5 minutes (skipping First Org and
+  `demo_protected=true` projects unconditionally): expired services (`age >= TTL`) are torn down
+  follower-first via `Orchestrator.DeleteService`; unprotected projects that are empty past `TTL`
+  or older than `TTL + 1h` (hard cap) are deleted via `Orchestrator.DeleteProject` (reclaiming
+  networks, KV/Valkey, D2, and storage); expired `sessions` rows are pruned (`DeleteExpiredSessions`);
+  unprotected Demo Org sandboxes older than `TTL` (and all unprotected sandboxes on manual
+  `CleanNow`) are killed and deleted (`SandboxesDeleted`); and
+  `nodecleanup.Manager.RunNow` is triggered on cooldown to reclaim Docker images and BuildKit cache
+  on the single VM. `Ensure` leaves `ttl_seconds = 0` until explicitly overridden via
+  `PUT /platform/demo` so restarting with a new `--demo-ttl` flag takes effect automatically.

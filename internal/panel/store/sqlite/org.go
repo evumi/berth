@@ -230,18 +230,20 @@ func (s *orgStore) RemoveMember(ctx context.Context, userID string) error {
 const projectCols = `id, org_id, slug, name, created_at, previews_enabled, preview_idle_hours,
 	protect_previews, protect_production, protect_forward_user, toolbar_previews, toolbar_production`
 
-// projectSelect adds the tombstone, which INSERT and UPDATE never write.
-const projectSelect = projectCols + `, deleting_at`
+// projectSelect adds the tombstone and admin-owned demo_protected flag, which INSERT and
+// UPDATE never write.
+const projectSelect = projectCols + `, deleting_at, demo_protected`
 
 func scanProject(s scanner) (*core.Project, error) {
 	var p core.Project
 	var created, deleting int64
-	var prev, pp, pprod, pfwd, tp, tprod int
+	var prev, pp, pprod, pfwd, tp, tprod, demoProt int
 	if err := s.Scan(&p.ID, &p.OrgID, &p.Slug, &p.Name, &created, &prev, &p.PreviewIdleHours,
-		&pp, &pprod, &pfwd, &tp, &tprod, &deleting); err != nil {
+		&pp, &pprod, &pfwd, &tp, &tprod, &deleting, &demoProt); err != nil {
 		return nil, err
 	}
 	p.Deleting = deleting != 0
+	p.DemoProtected = demoProt != 0
 	p.CreatedAt, p.PreviewsEnabled = fromTS(created), prev == 1
 	p.Protection = core.Protection{Previews: pp == 1, Production: pprod == 1, ForwardUser: pfwd == 1}
 	p.Toolbar = core.ToolbarSettings{Previews: tp == 1, Production: tprod == 1}
@@ -318,6 +320,11 @@ func (s *orgStore) DeleteProject(ctx context.Context, id string) error {
 		res, err := t.d.q.ExecContext(ctx, `DELETE FROM projects WHERE org_id = ? AND id = ?`, t.org, id)
 		return affected(res, err, "project")
 	})
+}
+
+func (s *orgStore) SetProjectDemoProtected(ctx context.Context, id string, protected bool) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE projects SET demo_protected = ? WHERE org_id = ? AND id = ?`, b2i(protected), s.org, id)
+	return affected(res, err, "project")
 }
 
 func (s *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {

@@ -5063,3 +5063,32 @@ org-scoped cost-first GitHub Actions runners (`runner-profiles`, `runner-jobs`).
 | GET / POST / PATCH | `/internal/runner/cache/*` | internal (`Bearer <hmac_cache_token>`) | Actions Cache API compatible proxy partitioned by `(org_id, repo_id)` with read-only enforcement for PR/public tokens, atomic `index.json` persistence across restarts, 7-day TTL, and 10 GiB LRU disk-cap cleanup |
 
 All platform cloud-compute routes (`platform:admin` scope) and org runner routes (`org:read`, `org:admin`, `deploy` scopes) are also exposed through bearer tokens and the `berth cloud` / `berth runner` CLI & MCP catalog (`cloud provider-create` and `cloud provider-update` are marked `secretInputs` and remain CLI-only). Consecutive provisioning failures (3x), orphaned cloud VM deletions, and emergency `terminate_all` kill-switch actions emit platform alerts via `notify.Notifier.CloudAlert`.
+
+
+## Demo mode
+
+Available when `berth-panel` runs with `--demo-mode` (`BERTH_DEMO_MODE=true`; optional
+`--demo-ttl` / `BERTH_DEMO_TTL`, default `4h`, range `1h–24h`).
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET | `/auth/methods` | public | Includes `demo_mode` (`bool`) and `demo_ttl_seconds` when enabled |
+| POST | `/auth/demo-login` | public (`application/json`) | One-click sign-in into the shared `eng` demo account; skips argon2id, IP-rate-limited (`30/min`), sets a `6h` session cookie, returns `{user, demo_org_id, demo_ttl_seconds}` |
+| GET | `/me` | authenticated | When demo mode is active, adds `demo_mode`, `demo_user`, `demo_org_id`, `demo_ttl_seconds`; `project_roles` maps `demo_protected` projects to `viewer` for non-admins |
+| PATCH | `/orgs/{org}/projects/{project}` | platform admin (for `demo_protected`) | Accepts `demo_protected?: boolean` on projects in the Demo Org (403 for non-admins, 422 outside Demo Org) to pin/unpin a read-only showcase project exempt from TTL cleanup |
+| GET | `/platform/demo` | platform admin (`platform:admin`) | Current demo status (`enabled`, `initialized`, `org_id`, `org_slug`, `org_name`, `user_id`, `user_email`, `ttl_seconds`, `protected_projects`, `temporary_projects`, `temporary_services`, `last_sweep`) |
+| PUT | `/platform/demo` | platform admin (`platform:admin`) | Update runtime TTL (`{ttl_seconds}` between `3600` and `86400`) |
+| POST | `/platform/demo/init` | platform admin (`platform:admin`) | Idempotently initialize the Demo Org and shared demo user after `/setup` |
+| POST | `/platform/demo/cleanup` | platform admin (`platform:admin`) | Immediately delete all non-protected projects, services, and sandboxes in Demo Org and trigger node image/cache cleanup; returns `SweepReport` |
+
+While demo mode is active, `/auth/register` and `/auth/invitations/accept` return `403`,
+non-platform-admin services are capped at `1024 MB` RAM / `1000m` CPU / `1` replica (no autoscale,
+custom service/storage domains, public TCP/UDP ports, or external database ports across CRUD,
+Compose, templates, and portable import; arbitrary public Docker images are permitted), sandbox
+create/fork/timeout are clamped to `1h` / `512 MB` / `1000m` / `256 MB` tmpfs disk / `256` PIDs /
+ephemeral `kill` / `runsc` (no snapshots, pause, revert, or standard runtime, with `demo_protected`
+project isolation and periodic TTL sweep), portable export refuses `include_values` on read-only or
+`demo_protected` projects, and the shared demo account is blocked from modifying `/account/*`,
+creating orgs (`POST /orgs`), or mutating OAuth grants, org-wide variables, status pages, uptime
+monitors, alert silences, runner jobs, GitHub App connections, custom sandbox templates, and sandbox
+snapshots.

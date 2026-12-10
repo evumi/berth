@@ -39,7 +39,7 @@ function PaneSearch({ label, value, onChange, autoFocus }: { label: string; valu
  */
 export function ScopeSwitcher({ org, project, compact, orgs, onCreateOrg }: {
   org: string; project?: string; service?: string; compact: boolean
-  orgs: Me['orgs']; onCreateOrg: () => void
+  orgs: Me['orgs']; onCreateOrg?: () => void
 }) {
   const t = useT()
   const [open, setOpen] = React.useState(false)
@@ -110,11 +110,13 @@ export function ScopeSwitcher({ org, project, compact, orgs, onCreateOrg }: {
               })}
             </ul>
           </div>
-          <div className="shrink-0 border-t border-border-light p-1.5">
-            <button type="button" onClick={() => { close(); onCreateOrg() }} className={footerCls}>
-              <Plus aria-hidden className="size-4 shrink-0" />{t.nav.newOrg}
-            </button>
-          </div>
+          {onCreateOrg && (
+            <div className="shrink-0 border-t border-border-light p-1.5">
+              <button type="button" onClick={() => { close(); onCreateOrg() }} className={footerCls}>
+                <Plus aria-hidden className="size-4 shrink-0" />{t.nav.newOrg}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Projects of the previewed team */}

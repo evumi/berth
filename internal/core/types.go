@@ -79,6 +79,9 @@ type Project struct {
 	// Deleting: the project is being deleted (tombstone, see Service.Deleting); no service or
 	// environment is created in it any more.
 	Deleting bool `json:"deleting,omitempty"`
+	// DemoProtected marks a showcase project in demo mode: skipped by the demo TTL sweeper and
+	// read-only for non-platform-admins. Written by SetProjectDemoProtected only.
+	DemoProtected bool `json:"demo_protected,omitempty"`
 }
 
 // Protection says which environments need a Berth login of an org member (or a share link).
