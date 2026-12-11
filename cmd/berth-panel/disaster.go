@@ -163,6 +163,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		_, err = fmt.Fprintln(out, "Recovery key created. Keep an independent copy outside the panel host.")
 		return true, err
 	}
+	if *final && (command != "backup" || *upload) {
+		return true, errors.New("--final applies to a local backup (backup --output)")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	if command == "backup" && *upload {
@@ -200,9 +203,6 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		return true, err
 	}
 	defer clear(key)
-	if *final && (command != "backup" || *upload) {
-		return true, errors.New("--final applies to a local backup (backup --output)")
-	}
 	var manifest disaster.Manifest
 	if command == "backup" {
 		if err := disaster.ValidateKeyLocation(*dataDir, *keyFile); err != nil {

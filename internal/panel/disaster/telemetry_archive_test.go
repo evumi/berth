@@ -366,6 +366,18 @@ func TestColdArchiveRestoreIntegrityChecks(t *testing.T) {
 	if err := validateTelemetryTree(ctx, dBadPurge, orgMap); err == nil {
 		t.Fatalf("expected empty pending_purges entry to fail validation")
 	}
+
+	// 8. Cross-org tampered remote_key is rejected.
+	dBadRemoteKey := t.TempDir()
+	writeCold(dBadRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/evilorg/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
+	if err := validateTelemetryTree(ctx, dBadRemoteKey, orgMap); err == nil {
+		t.Fatalf("expected cross-org remote_key to fail validation")
+	}
+
+	// 9. Valid org-scoped remote_key passes.
+	dGoodRemoteKey := t.TempDir()
+	writeCold(dGoodRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/acme/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
+	must(t, validateTelemetryTree(ctx, dGoodRemoteKey, orgMap))
 }
 
 type fakeDRRemote struct {
@@ -447,6 +459,19 @@ func TestScheduledDRBackupOnceInvokesBeforeBackupAndIncludesColdArchive(t *testi
 	}
 	if _, err := os.Stat(filepath.Join(restored, "archive", "orgs", "recovery", "waf-events", "dt=2025-05-01", "part-0001.parquet.berth")); err != nil {
 		t.Fatalf("expected cold archive partition in restored DR archive: %v", err)
+	}
+
+	// Control-plane-only DR backup (ExcludeTelemetry=true, IncludeColdArchive=false) skips BeforeBackup.
+	cfgExcl := cfg
+	cfgExcl.ExcludeTelemetry = true
+	cfgExcl.IncludeHotTelemetry = false
+	cfgExcl.IncludeColdArchive = false
+	beforeCalls = 0
+	if _, err := cfgExcl.BackupOnce(ctx); err != nil {
+		t.Fatalf("ExcludeTelemetry BackupOnce: %v", err)
+	}
+	if beforeCalls != 0 {
+		t.Fatalf("expected BeforeBackup skipped when ExcludeTelemetry && !IncludeColdArchive, got %d calls", beforeCalls)
 	}
 }
 

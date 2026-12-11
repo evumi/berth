@@ -3,8 +3,10 @@ package coldarchive
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,11 +45,19 @@ func TestPurgeServiceColdRewritesMixedDeletesExclusiveAndRetriesOfflineS3(t *tes
 		t.Fatal(err)
 	}
 
-	// Day 1 (mixed): svc_a + svc_b traces & WAF events.
+	// Day 1 (mixed): svc_a trace + svc_b trace WITH a child span from svc_a + WAF events for both.
 	// Day 2 (exclusive to svc_a): svc_a only traces & WAF events.
 	if _, err := otelSt.IngestBatch(ctx, "org_a", "acme", "b_d1", nil, []otelwire.TraceBundle{
 		{OrgID: "org_a", OrgSlug: "acme", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RequestID: "req_a1", ServiceID: "svc_a", EnvironmentID: "env_1", RootSpanName: "GET /a", Status: "ok", StartedAtNS: day1.UnixNano(), DurationUS: 1000, SpanCount: 1},
-		{OrgID: "org_a", OrgSlug: "acme", TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequestID: "req_b1", ServiceID: "svc_b", EnvironmentID: "env_1", RootSpanName: "GET /b", Status: "ok", StartedAtNS: day1.UnixNano(), DurationUS: 2000, SpanCount: 1},
+		{
+			OrgID: "org_a", OrgSlug: "acme", TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequestID: "req_b1",
+			ServiceID: "svc_b", EnvironmentID: "env_1", RootSpanName: "GET /b", Status: "ok",
+			StartedAtNS: day1.UnixNano(), DurationUS: 2000, SpanCount: 2, ErrorSpanCount: 1,
+			Spans: []otelwire.SpanWire{
+				{SpanID: "1111111111111111", ServiceID: "svc_b", EnvironmentID: "env_1", Name: "GET /b", Kind: "server", StartUnixNS: day1.UnixNano(), DurationUS: 2000, Status: "ok"},
+				{SpanID: "2222222222222222", ParentSpanID: "1111111111111111", ServiceID: "svc_a", EnvironmentID: "env_1", Name: "CALL /a", Kind: "client", StartUnixNS: day1.UnixNano() + 100, DurationUS: 500, Status: "error"},
+			},
+		},
 		{OrgID: "org_a", OrgSlug: "acme", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa02", RequestID: "req_a2", ServiceID: "svc_a", EnvironmentID: "env_1", RootSpanName: "GET /a2", Status: "ok", StartedAtNS: day2.UnixNano(), DurationUS: 1500, SpanCount: 1},
 	}, now); err != nil {
 		t.Fatal(err)
@@ -85,22 +95,40 @@ func TestPurgeServiceColdRewritesMixedDeletesExclusiveAndRetriesOfflineS3(t *tes
 		t.Fatalf("day2 local trace partition still exists: %v", err)
 	}
 
+	day1OldTraceKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "acme", DatasetOTelTraces, "2026-06-01", "part-0001.parquet.berth")
+	day1NewTraceKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "acme", DatasetOTelTraces, "2026-06-01", "part-0002.parquet.berth")
+	if rem.has(day1OldTraceKey) || !rem.has(day1NewTraceKey) {
+		t.Fatalf("expected Case B rewrite to rotate to part-0002 and delete part-0001 on S3 (old=%v new=%v)", rem.has(day1OldTraceKey), rem.has(day1NewTraceKey))
+	}
+	day1OldLocal := partitionLocalPath(dataDir, "acme", DatasetOTelTraces, "2026-06-01", "part-0001.parquet.berth")
+	day1NewLocal := partitionLocalPath(dataDir, "acme", DatasetOTelTraces, "2026-06-01", "part-0002.parquet.berth")
+	if _, err := os.Stat(day1OldLocal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("superseded local part-0001 still exists: %v", err)
+	}
+	if _, err := os.Stat(day1NewLocal); err != nil {
+		t.Fatalf("expected rewritten local part-0002 to exist: %v", err)
+	}
+
 	parts, err := coldMgr.ListOrgPartitions(ctx, "org_a", "acme", "")
 	if err != nil || len(parts) != 2 {
 		t.Fatalf("remaining partitions after svc_a purge = %d err=%v, want 2 (day1 traces + day1 waf)", len(parts), err)
 	}
 	for _, p := range parts {
-		if p.DayUTC != "2026-06-01" || p.RowCount != 1 {
+		if p.DayUTC != "2026-06-01" || p.RowCount != 1 || p.Part != "part-0002.parquet.berth" {
 			t.Fatalf("unexpected rewritten partition: %+v", p)
 		}
 	}
 
-	// Lookup for svc_a returns empty; lookup for svc_b still succeeds from rewritten encrypted Parquet!
+	// Lookup for svc_a returns empty; lookup for svc_b succeeds AND child span from svc_a is scrubbed!
 	if rows, err := coldMgr.LookupTrace(ctx, "org_a", "acme", "2026-06-01", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ""); err != nil || len(rows) != 0 {
 		t.Fatalf("LookupTrace(svc_a) = %d err=%v, want 0", len(rows), err)
 	}
-	if rows, err := coldMgr.LookupTrace(ctx, "org_a", "acme", "2026-06-01", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ""); err != nil || len(rows) != 1 {
-		t.Fatalf("LookupTrace(svc_b) = %d err=%v, want 1", len(rows), err)
+	bRows, err := coldMgr.LookupTrace(ctx, "org_a", "acme", "2026-06-01", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "")
+	if err != nil || len(bRows) != 1 {
+		t.Fatalf("LookupTrace(svc_b) = %d err=%v, want 1", len(bRows), err)
+	}
+	if bRows[0].SpanCount != 1 || bRows[0].ErrorSpanCount != 0 || strings.Contains(bRows[0].SpansJSON, "svc_a") {
+		t.Fatalf("expected deleted child span from svc_a scrubbed from svc_b trace: %+v", bRows[0])
 	}
 	if rows, err := coldMgr.LookupWAFRequest(ctx, "org_a", "acme", "2026-06-01", "req_b1"); err != nil || len(rows) != 1 {
 		t.Fatalf("LookupWAFRequest(svc_b) = %d err=%v, want 1", len(rows), err)
@@ -140,5 +168,89 @@ func TestPurgeServiceColdRewritesMixedDeletesExclusiveAndRetriesOfflineS3(t *tes
 	if err != nil || len(mf2.PendingPurges) != 0 || len(mf2.Partitions) != 0 {
 		t.Fatalf("expected empty partitions & cleared pending purges after retry, got parts=%d purges=%d err=%v",
 			len(mf2.Partitions), len(mf2.PendingPurges), err)
+	}
+}
+
+func TestPurgeRejectsCrossOrgRemoteKeyAndSyncDownHonorsPendingPurges(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	day1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	dataDir, telMgr, _, coldMgr, rem := setupColdEnv(t, now)
+	cfg, err := telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3
+	cfg.ColdArchive.Encryption = core.ColdArchiveEncEncrypted
+	cfg.ColdArchive.S3.Endpoint = "https://s3.example.test"
+	cfg.ColdArchive.S3.Bucket = "cold-bucket"
+	cfg.ColdArchive.S3.Prefix = "cold"
+	if _, err := telMgr.PutSettings(ctx, telemetry.PlatformSettingsInput{
+		TelemetryPlatform: cfg,
+		S3AccessKey:       "AKIATEST123456789012",
+		S3SecretKey:       "secret-test-key-value",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := telMgr.TelemetryStore().AddWAFEvents(ctx, "org_a", "acme", []core.WAFEvent{
+		{ID: "waf_1", OrgID: "org_a", ProjectID: "prj_1", ServiceID: "svc_victim", EnvironmentID: "env_1", At: day1, RequestID: "req_1", Action: "block"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coldMgr.RunOrgArchive(ctx, "org_a", "acme", cfg, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Tamper manifest.json to point RemoteKey at another org's S3 object: purge must REFUSE to delete it.
+	victimRemoteKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "otherorg", DatasetWAFEvents, "2026-06-01", "part-0001.parquet.berth")
+	rem.mu.Lock()
+	rem.objects[victimRemoteKey] = []byte("do-not-delete-other-org")
+	rem.mu.Unlock()
+
+	mf, err := loadManifest(dataDir, "org_a", "acme")
+	if err != nil || len(mf.Partitions) != 1 {
+		t.Fatalf("loadManifest: parts=%d err=%v", len(mf.Partitions), err)
+	}
+	origKey := mf.Partitions[0].RemoteKey
+	mf.Partitions[0].RemoteKey = victimRemoteKey
+	if err := saveManifest(dataDir, mf); err != nil {
+		t.Fatal(err)
+	}
+	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_victim"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("expected ErrConflict for tampered cross-org RemoteKey, got %v", err)
+	}
+	if !rem.has(victimRemoteKey) {
+		t.Fatalf("tampered cross-org S3 object was deleted!")
+	}
+
+	// 2. Restore valid RemoteKey in remote manifest WITH pending_purges, clear local archive,
+	//    and verify SyncDownOrg applies pending_purges instead of resurrecting deleted rows!
+	mf.Partitions[0].RemoteKey = origKey
+	mf.PendingPurges = []PendingPurge{{ServiceID: "svc_victim", RequestedAt: now}}
+	remoteRaw, err := json.Marshal(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem.mu.Lock()
+	rem.objects[manifestRemoteKey(cfg.ColdArchive.S3.Prefix, "acme")] = remoteRaw
+	rem.mu.Unlock()
+	if err := os.RemoveAll(orgArchiveDir(dataDir, "acme")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coldMgr.SyncDownOrg(ctx, "org_a", "acme", cfg); err != nil {
+		t.Fatalf("SyncDownOrg: %v", err)
+	}
+	after, err := loadManifest(dataDir, "org_a", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Partitions) != 0 || len(after.PendingPurges) != 0 {
+		t.Fatalf("SyncDownOrg resurrected purged partition: parts=%d pending=%d", len(after.Partitions), len(after.PendingPurges))
 	}
 }

@@ -385,14 +385,6 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
     4. 恢复后把 `sealed=1` 的年度分片维持 `0400` 只读权限。
   - 更新 `disaster.NotInBackup()` 提示文案：明确说明热层工作库（除非传入 `--include-hot-telemetry` / `--final`）与冷层原始归档（S3/R2 增量同步，除非传入 `--include-cold-archive`）未打入默认 `.bdr`。
 
-### 7.5 服务 / 项目删除时的全层数据彻底清理
-
-删除服务（`DELETE /orgs/{org}/projects/{project}/services/{service}`）或项目（`DELETE /orgs/{org}/projects/{project}`）时，通过 `deploy.Hooks.ServicesDeleted` 联动 `telemetry.Manager.PurgeService` / `PurgeProject`，确保被删目标的冷热数据无残留：
-
-1. **热层 SQLite**：删除 `telemetry/orgs/<slug>/hot.db` 中对应 `service_id` / `project_id` 的指标、HTTP、Edge 流量与 WAF 事件，以及 `otel/<slug>/{traces,metrics}.db` 中对应的 Traces、Spans、Error Issues / Buckets、RED 指标并重新统计用量与回收空间（`incremental_vacuum`）。
-2. **温层年度分片（含已封档 `0400` 往年分片）**：对活跃与已封档的 `telemetry/orgs/<slug>/stats-<YYYY>.db`、`otel/<slug>/stats-<YYYY>.db` 先只读探测是否命中目标行；未命中则原封不动，命中时由 `telemetry.PurgeSealedShard` 临时 `chmod 0600` → 事务删除 → 校验 `wal_checkpoint(TRUNCATE)` & `journal_mode=DELETE` → `VACUUM` → 清理 `-wal`/`-shm` → 重新 `chmod 0400` 封档。
-3. **冷层 Parquet（本地 + S3/R2，防崩溃/防断网）**：先将删除意图原子持久化至 `manifest.json` 的 `pending_purges`；读/查/导出路径立即按 `pending_purges` 过滤掉已删服务行；随后清理全部受影响分区——全为已删服务行的分区直接从本地与 S3/R2 删除，与其他服务混存的分区则解密过滤后用新派生密钥重写并覆盖本地与 S3/R2 及更新 `manifest.json` 校验和/行数；若当时 S3 不可达或进程异常退出，后台 `SweepAll`（即便 `mode=off`）及 `PrepareBackup` 会持续幂等重试直至清零。
-
 ### 7.2 定时 S3 灾备（`--dr-*`）与冷层增量协同
 
 - **每日 `.bdr`**：体积小、全量自包含（核心控制面 + 3 年温层汇总），维持现有“本地先完整 `Restore` 演练验证 → 上传 S3 → 读回逐字节校验 → 清理过期 `.bdr`”的强验证语义。
@@ -412,6 +404,14 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
 
 - 在 PostgreSQL 面板模式下，独立遥测目录（`telemetry/`、`otel/`、`archive/`）同样存放在控制节点的 `--data-dir` 下，**SQLite 与 PostgreSQL 面板的 3 年分层存储、查询代码路径、配额与冷归档完全一致**。
 - 区别仅在于灾备：PostgreSQL 面板本来就不使用 `berth-panel backup`（见 [POSTGRES.md](../POSTGRES.md)），因此额外提供一个独立的轻量子命令 `berth-panel telemetry-backup` / `telemetry-restore`（复用同一套加密 tar 框架），方便 PG 面板运营者在 `pg_dump` 之外一并备份控制节点的 3 年温层分片。
+
+### 7.5 服务 / 项目删除时的全层数据彻底清理
+
+删除服务（`DELETE /orgs/{org}/services/{service}`）或项目（`DELETE /orgs/{org}/projects/{project}`）时，通过 `deploy.Hooks.ServicesDeleted` 联动 `telemetry.Manager.PurgeService` / `PurgeProject`，确保被删目标的冷热数据无残留：
+
+1. **热层 SQLite**：删除 `telemetry/orgs/<slug>/hot.db` 中对应 `service_id` / `project_id` 的指标、HTTP、Edge 流量与 WAF 事件，以及 `otel/<slug>/{traces,metrics}.db` 中对应的 Traces、Spans、Error Issues / Buckets、RED 指标并重新统计用量与回收空间（`incremental_vacuum`）。
+2. **温层年度分片（含已封档 `0400` 往年分片）**：对活跃与已封档的 `telemetry/orgs/<slug>/stats-<YYYY>.db`、`otel/<slug>/stats-<YYYY>.db` 先只读探测是否命中目标行；未命中则原封不动，命中时由 `telemetry.PurgeSealedShard` 临时 `chmod 0600` → 事务删除 → 校验 `wal_checkpoint(TRUNCATE)` & `journal_mode=DELETE` → `VACUUM` → 清理 `-wal`/`-shm` → 重新 `chmod 0400` 封档。
+3. **冷层 Parquet（本地 + S3/R2，防崩溃/防断网）**：先将删除意图原子持久化至 `manifest.json` 的 `pending_purges`；读/查/导出路径立即按 `pending_purges` 过滤掉已删服务行与跨服务分布式 Trace 中的子 Span；随后清理全部受影响分区——全为已删服务行的分区从本地与 S3/R2 删除并逐分区落盘 `manifest.json`，与其他服务混存的分区则分配新的 `part-NNNN` 文件名与独立派生密钥流式重写、上传至新 S3 key、原子提交 `manifest.json` 后再清理旧分区文件（杜绝原地覆盖导致的崩溃损坏）；若当时 S3 不可达或进程异常退出，后台 `SweepAll`（即便 `mode=off`）、`SyncDownOrg` 及 `PrepareBackup` 会持续幂等重试直至清零。
 
 ---
 

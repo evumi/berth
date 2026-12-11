@@ -528,6 +528,11 @@ func PurgeSealedShard(
 		return nil
 	}
 
+	restoreSealed := func() {
+		if meta.Sealed && !fileExists(path+"-wal") {
+			_ = os.Chmod(path, 0o400)
+		}
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		return fmt.Errorf("chmod rw for purge %s: %w", filepath.Base(path), err)
 	}
@@ -536,11 +541,13 @@ func PurgeSealedShard(
 	v.Add("_pragma", "synchronous(FULL)")
 	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
 	if err != nil {
+		restoreSealed()
 		return fmt.Errorf("open sealed shard for purge %s: %w", filepath.Base(path), err)
 	}
 	db.SetMaxOpenConns(1)
 	closeErr := func(cause error) error {
 		_ = db.Close()
+		restoreSealed()
 		return cause
 	}
 

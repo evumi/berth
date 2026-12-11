@@ -11,6 +11,18 @@ import (
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
+const purgeChunkSize = 500
+
+func forEachChunk(ids []string, fn func(chunk []string) error) error {
+	for start := 0; start < len(ids); start += purgeChunkSize {
+		end := min(start+purgeChunkSize, len(ids))
+		if err := fn(ids[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func dedupIDs(ids []string) []string {
 	if len(ids) == 0 {
 		return nil
@@ -89,7 +101,12 @@ func (s *Store) deleteScopeData(ctx context.Context, orgID, orgSlug, projectID s
 				recordErr(herr)
 			} else {
 				if hasErr && projectID != "" {
-					projectIssueIDs, _ = collectProjectIssueIDs(ctx, tdb, projectID)
+					ids, ierr := collectProjectIssueIDs(ctx, tdb, projectID)
+					if ierr != nil {
+						recordErr(ierr)
+					} else {
+						projectIssueIDs = ids
+					}
 				}
 				if err := purgeOTelTracesDB(ctx, tdb, hasErr, projectID, serviceIDs); err != nil {
 					recordErr(err)
@@ -115,6 +132,9 @@ func (s *Store) deleteScopeData(ctx context.Context, orgID, orgSlug, projectID s
 	}
 
 	// 3. Purge warm yearly shards (otel/<slug>/stats-<YYYY>.db), both active and sealed 0400.
+	if len(serviceIDs) == 0 && len(projectIssueIDs) == 0 {
+		return firstErr
+	}
 	years, err := telemetry.ListShardYears(h.dir)
 	if err != nil {
 		recordErr(err)
@@ -189,38 +209,48 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 	defer func() { _ = tx.Rollback() }()
 
 	if len(serviceIDs) > 0 {
-		ph := placeholders(len(serviceIDs))
-		args := toAny(serviceIDs)
-		// Remove spans owned by the deleted service(s) as well as any child spans attached to
-		// traces rooted in the deleted service(s), then remove summaries and usage counters.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE service_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE trace_row_id IN (SELECT id FROM trace_summaries WHERE service_id IN (`+ph+`))`, args...); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_summaries WHERE service_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_usage WHERE service_id IN (`+ph+`)`, args...); err != nil {
+		if err := forEachChunk(serviceIDs, func(chunk []string) error {
+			ph := placeholders(len(chunk))
+			args := toAny(chunk)
+			// Remove spans owned by the deleted service(s) as well as any child spans attached to
+			// traces rooted in the deleted service(s), then remove summaries and usage counters.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE trace_row_id IN (SELECT id FROM trace_summaries WHERE service_id IN (`+ph+`))`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_summaries WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_usage WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 	}
 
 	if hasErrSchema {
 		if len(serviceIDs) > 0 {
-			ph := placeholders(len(serviceIDs))
-			args := toAny(serviceIDs)
-			if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (SELECT id FROM error_issues WHERE service_id IN (`+ph+`))`, args...); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM error_issue_buckets_1m WHERE issue_id IN (SELECT id FROM error_issues WHERE service_id IN (`+ph+`))`, args...); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE service_id IN (`+ph+`)`, args...); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM error_events_1m WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			if err := forEachChunk(serviceIDs, func(chunk []string) error {
+				ph := placeholders(len(chunk))
+				args := toAny(chunk)
+				if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (SELECT id FROM error_issues WHERE service_id IN (`+ph+`))`, args...); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM error_issue_buckets_1m WHERE issue_id IN (SELECT id FROM error_issues WHERE service_id IN (`+ph+`))`, args...); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE service_id IN (`+ph+`)`, args...); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM error_events_1m WHERE service_id IN (`+ph+`)`, args...); err != nil {
+					return err
+				}
+				return nil
+			}); err != nil {
 				return err
 			}
 		}
@@ -249,12 +279,17 @@ func purgeOTelMetricsDB(ctx context.Context, db *sql.DB, serviceIDs []string) er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	ph := placeholders(len(serviceIDs))
-	args := toAny(serviceIDs)
-	if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1m WHERE service_id IN (`+ph+`)`, args...); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1h WHERE service_id IN (`+ph+`)`, args...); err != nil {
+	if err := forEachChunk(serviceIDs, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		args := toAny(chunk)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1m WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1h WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -278,29 +313,54 @@ func collectProjectIssueIDs(ctx context.Context, db *sql.DB, projectID string) (
 }
 
 func otelYearHasScopeRows(ctx context.Context, db *sql.DB, serviceIDs, issueIDs []string) (bool, error) {
+	found := false
 	if len(serviceIDs) > 0 {
-		ph := placeholders(len(serviceIDs))
-		args := toAny(serviceIDs)
-		for _, tbl := range []string{"service_red_1d", "error_buckets_1d"} {
-			var one int
-			err := db.QueryRowContext(ctx, `SELECT 1 FROM `+tbl+` WHERE service_id IN (`+ph+`) LIMIT 1`, args...).Scan(&one)
-			if err == nil {
-				return true, nil
+		if err := forEachChunk(serviceIDs, func(chunk []string) error {
+			if found {
+				return nil
 			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return false, err
+			ph := placeholders(len(chunk))
+			args := toAny(chunk)
+			for _, tbl := range []string{"service_red_1d", "error_buckets_1d"} {
+				var one int
+				err := db.QueryRowContext(ctx, `SELECT 1 FROM `+tbl+` WHERE service_id IN (`+ph+`) LIMIT 1`, args...).Scan(&one)
+				if err == nil {
+					found = true
+					return nil
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 			}
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
 		}
 	}
 	if len(issueIDs) > 0 {
-		ph := placeholders(len(issueIDs))
-		var one int
-		err := db.QueryRowContext(ctx, `SELECT 1 FROM error_buckets_1d WHERE issue_id IN (`+ph+`) LIMIT 1`, toAny(issueIDs)...).Scan(&one)
-		if err == nil {
-			return true, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if err := forEachChunk(issueIDs, func(chunk []string) error {
+			if found {
+				return nil
+			}
+			ph := placeholders(len(chunk))
+			var one int
+			err := db.QueryRowContext(ctx, `SELECT 1 FROM error_buckets_1d WHERE issue_id IN (`+ph+`) LIMIT 1`, toAny(chunk)...).Scan(&one)
+			if err == nil {
+				found = true
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			return nil
+		}); err != nil {
 			return false, err
+		}
+		if found {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -308,18 +368,28 @@ func otelYearHasScopeRows(ctx context.Context, db *sql.DB, serviceIDs, issueIDs 
 
 func purgeOTelYearTx(ctx context.Context, tx *sql.Tx, serviceIDs, issueIDs []string) error {
 	if len(serviceIDs) > 0 {
-		ph := placeholders(len(serviceIDs))
-		args := toAny(serviceIDs)
-		if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1d WHERE service_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE service_id IN (`+ph+`)`, args...); err != nil {
+		if err := forEachChunk(serviceIDs, func(chunk []string) error {
+			ph := placeholders(len(chunk))
+			args := toAny(chunk)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1d WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 	}
 	if len(issueIDs) > 0 {
-		ph := placeholders(len(issueIDs))
-		if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE issue_id IN (`+ph+`)`, toAny(issueIDs)...); err != nil {
+		if err := forEachChunk(issueIDs, func(chunk []string) error {
+			ph := placeholders(len(chunk))
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE issue_id IN (`+ph+`)`, toAny(chunk)...); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 	}

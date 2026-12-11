@@ -448,7 +448,12 @@ func (m *Manager) PurgeService(ctx context.Context, orgID, serviceID string) err
 		}
 	}
 	if cold := m.coldHook(); cold != nil {
-		if err := cold.PurgeServiceCold(ctx, orgID, slug, serviceID); err != nil {
+		// Bound inline cold-archive scrubbing so large S3 histories never stall service deletion;
+		// PurgeServiceCold persists PendingPurges first (immediately hiding rows on reads) and
+		// SweepAll / PrepareBackup finish any remaining partitions asynchronously.
+		coldCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := cold.PurgeServiceCold(coldCtx, orgID, slug, serviceID); err != nil {
 			m.cfg.Log.Warn("purge cold archive service data (durable retry queued)", "org", slug, "service", serviceID, "err", err)
 			errs = append(errs, err)
 		}
@@ -482,7 +487,9 @@ func (m *Manager) PurgeProject(ctx context.Context, orgID, projectID string, ser
 		}
 	}
 	if cold := m.coldHook(); cold != nil {
-		if err := cold.PurgeProjectCold(ctx, orgID, slug, projectID, svcs); err != nil {
+		coldCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := cold.PurgeProjectCold(coldCtx, orgID, slug, projectID, svcs); err != nil {
 			m.cfg.Log.Warn("purge cold archive project data (durable retry queued)", "org", slug, "project", projectID, "err", err)
 			errs = append(errs, err)
 		}

@@ -639,6 +639,8 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 			SizeBytes    int64  `json:"size_bytes"`
 			SHA256       string `json:"sha256"`
 			LocalPresent bool   `json:"local_present"`
+			RemoteKey    string `json:"remote_key"`
+			RemoteSynced bool   `json:"remote_synced"`
 		} `json:"partitions"`
 		PendingPurges []struct {
 			ServiceID string `json:"service_id"`
@@ -694,6 +696,16 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 		}
 		if p.SizeBytes < 0 {
 			return errors.New("invalid partition size_bytes")
+		}
+		if p.RemoteKey != "" {
+			if strings.Contains(p.RemoteKey, "\\") || strings.Contains(p.RemoteKey, "..") ||
+				strings.HasPrefix(p.RemoteKey, "/") || !fs.ValidPath(p.RemoteKey) {
+				return errors.New("invalid partition remote_key")
+			}
+			wantRel := "orgs/" + slug + "/" + p.Dataset + "/dt=" + p.DayUTC + "/" + p.Part
+			if p.RemoteKey != wantRel && !strings.HasSuffix(p.RemoteKey, "/"+wantRel) {
+				return errors.New("partition remote_key out of org scope")
+			}
 		}
 		rel := p.Dataset + "/dt=" + p.DayUTC + "/" + p.Part
 		if _, dup := expected[rel]; dup {

@@ -217,7 +217,7 @@ func (c Config) BackupOnce(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	if c.BeforeBackup != nil {
+	if c.BeforeBackup != nil && (!c.ExcludeTelemetry || c.IncludeColdArchive) {
 		if err := c.BeforeBackup(ctx); err != nil && c.Log != nil {
 			c.Log.Warn("pre-backup telemetry flush completed with warnings", "err", err)
 		}

@@ -795,7 +795,10 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 		if copyErr != nil {
 			return "", copyErr
 		}
-		filteredPath := filepath.Join(tmpDir, fmt.Sprintf("export-filt-%d.parquet", m.cfg.Now().UnixNano()))
+		filteredPath, err := allocatePrivateTempPath(tmpDir, "export-filt-*.parquet")
+		if err != nil {
+			return "", err
+		}
 		defer os.Remove(filteredPath)
 		n, err := filterPlainParquetFile(dataset, rawPath, filteredPath, pm)
 		if err != nil {
@@ -1005,11 +1008,12 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 			if orgID != "" && row.OrgID != orgID {
 				return nil
 			}
-			if pm.matchTrace(row) {
+			scrubbed, _, drop := pm.scrubTrace(row)
+			if drop {
 				return nil
 			}
-			if (traceID != "" && strings.ToLower(row.TraceID) == traceID) || (requestID != "" && row.RequestID == requestID) {
-				out = append(out, row)
+			if (traceID != "" && strings.ToLower(scrubbed.TraceID) == traceID) || (requestID != "" && scrubbed.RequestID == requestID) {
+				out = append(out, scrubbed)
 				if len(out) >= 100 {
 					return io.EOF
 				}
@@ -1146,6 +1150,7 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 				mf.Watermarks[ds] = wm
 			}
 		}
+		mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
 	}
 
 	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
@@ -1215,6 +1220,11 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 	mf.UpdatedAt = m.cfg.Now().UTC()
 	if err := saveManifest(m.cfg.DataDir, mf); err != nil {
 		return downloaded, err
+	}
+	if len(mf.PendingPurges) > 0 {
+		if err := m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, m.cfg.Now().UTC()); err != nil {
+			return downloaded, err
+		}
 	}
 	return downloaded, nil
 }

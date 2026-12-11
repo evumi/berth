@@ -896,8 +896,19 @@ func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string) (core.Telem
 	if err := ValidateOrgSlug(orgSlug); err != nil {
 		return usage, err
 	}
-	dir := s.orgDir(orgSlug)
-	hotPath := filepath.Join(dir, "hot.db")
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return usage, err
+	}
+	defer release()
+
+	// Hold RLock so sealed-shard purges (which temporarily chmod 0600 + VACUUM) cannot race
+	// with immutable=1 ReadShardMeta calls.
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
+
+	dir := h.dir
+	hotPath := h.hotPath
 	years, err := ListShardYears(dir)
 	if err != nil {
 		return usage, err

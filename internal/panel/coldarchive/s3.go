@@ -142,6 +142,10 @@ func (s *s3Remote) Download(ctx context.Context, key string) (io.ReadCloser, err
 	// Trigger header fetch so missing keys surface immediately.
 	if _, err := obj.Stat(); err != nil {
 		_ = obj.Close()
+		resp := minio.ToErrorResponse(err)
+		if resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("cold archive object %s not found: %w", key, core.ErrNotFound)
+		}
 		return nil, fmt.Errorf("cold archive object %s unavailable: %w", key, err)
 	}
 	return obj, nil
@@ -149,6 +153,10 @@ func (s *s3Remote) Download(ctx context.Context, key string) (io.ReadCloser, err
 
 func (s *s3Remote) Remove(ctx context.Context, key string) error {
 	if err := s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		resp := minio.ToErrorResponse(err)
+		if resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
 		return fmt.Errorf("cold archive delete failed for %s: %w", key, err)
 	}
 	return nil
