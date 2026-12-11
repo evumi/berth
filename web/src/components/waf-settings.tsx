@@ -19,6 +19,7 @@ import { Badge } from './ui/badge'
 import { Field, Input, NativeSelect } from './ui/input'
 import { Callout, toast } from './ui/feedback'
 import { WAFRules } from './waf-rules'
+import { ColdArchivePanel } from './cold-archive-panel'
 import { isCustomRuleCode } from '@/lib/waf-rules'
 
 function Choice({ label, value, onChange, disabled, children }: { label: string; value: string; onChange: (s: string) => void; disabled?: boolean; children: React.ReactNode }) {
@@ -284,6 +285,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
               : writable && <Button key={m.rule_id} type="button" size="sm" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}</Button>)}</div>}
           </li>)}</ul>
           {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
+          <ColdArchivePanel org={org} dataset="waf-events" />
         </div>}
       </CardBody>
       {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={cn(SEC_FOOT, 'justify-end')}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}

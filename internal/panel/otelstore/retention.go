@@ -153,9 +153,17 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 
 	// 1. Time-based retention.
 	traceCutoffNS := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).UnixNano()
+	if wmSec, pause := s.coldTraceGuard(orgSlug); pause {
+		// Compliance pause_prune mode: never prune traces beyond the verified cold archive watermark.
+		if wmSec <= 0 {
+			traceCutoffNS = 0
+		} else if wmNS := wmSec * 1e9; wmNS < traceCutoffNS {
+			traceCutoffNS = wmNS
+		}
+	}
 	errorCutoffMS := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).UnixMilli()
 	error1mCutoffMS := now.Add(-time.Duration(min(retentionDays, errorEvents1mRetainDays)) * 24 * time.Hour).UnixMilli()
-	if tdb != nil {
+	if tdb != nil && traceCutoffNS > 0 {
 		for {
 			n, err := deleteTracesBefore(ctx, tdb, traceCutoffNS, pruneChunkSize)
 			deletedTraces += n

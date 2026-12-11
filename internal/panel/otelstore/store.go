@@ -70,6 +70,28 @@ type Store struct {
 	bySlug  map[string]*orgHandle
 	lru     *list.List // front = most recently used
 	opening map[string]*openFlight
+
+	// coldGuard optionally reports the archived UTC day watermark (seconds) and whether
+	// hot trace pruning should pause before unarchived days (overflow_policy=pause_prune).
+	coldGuard func(orgSlug string) (watermarkSec int64, pausePrune bool)
+}
+
+// SetColdArchiveGuard registers a callback that returns the archived UTC day boundary
+// for otel-traces and whether hot pruning should hold back unarchived days.
+func (s *Store) SetColdArchiveGuard(fn func(orgSlug string) (watermarkSec int64, pausePrune bool)) {
+	s.mu.Lock()
+	s.coldGuard = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) coldTraceGuard(orgSlug string) (int64, bool) {
+	s.mu.Lock()
+	fn := s.coldGuard
+	s.mu.Unlock()
+	if fn == nil {
+		return 0, false
+	}
+	return fn(orgSlug)
 }
 
 type openFlight struct {

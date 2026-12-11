@@ -1,10 +1,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/coldarchive"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
@@ -17,6 +22,15 @@ type TelemetryManager interface {
 	TelemetryStore() *telemetry.Store
 	IsMigrated() bool
 	DeleteOrg(ctx context.Context, orgSlug string) error
+}
+
+// ColdArchiveManager serves org-scoped cold Parquet partition listing, decrypted export, and
+// single-day trace/request lookup (*coldarchive.Manager). Nil: 503.
+type ColdArchiveManager interface {
+	ListOrgPartitions(ctx context.Context, orgID, orgSlug, dataset string) ([]core.ColdArchivePartition, error)
+	ExportPartition(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string, decrypt bool, dst io.Writer) (string, error)
+	LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, traceID, requestID string) ([]coldarchive.OTelTraceRow, error)
+	LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, requestID string) ([]coldarchive.WAFEventRow, error)
 }
 
 func (s *server) telemetryAvailable(w http.ResponseWriter, r *http.Request) bool {
@@ -69,4 +83,117 @@ func (s *server) putPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
 		"cold_overflow_policy": updated.ColdArchive.OverflowPolicy,
 	})
 	s.getPlatformTelemetry(w, r)
+}
+
+func (s *server) listOrgTelemetryArchives(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.ColdArchive == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []core.ColdArchivePartition{}})
+		return
+	}
+	os := s.org(r)
+	org, err := os.Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	dataset := strings.TrimSpace(r.URL.Query().Get("dataset"))
+	if dataset != "" {
+		if err := coldarchive.ValidateDataset(dataset); err != nil {
+			s.writeError(w, r, invalid("dataset", "dataset must be otel-traces or waf-events"))
+			return
+		}
+	}
+	parts, err := s.d.ColdArchive.ListOrgPartitions(r.Context(), os.OrgID(), org.Slug, dataset)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": parts})
+}
+
+func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.ColdArchive == nil {
+		s.writeError(w, r, unavailable("cold telemetry archive"))
+		return
+	}
+	if ok, wait := s.archiveExports.allow("user:"+s.user(r).ID, s.now()); !ok {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", max(1, int(wait.Seconds()))))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many archive export requests"})
+		return
+	}
+	os := s.org(r)
+	org, err := os.Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req struct {
+		Dataset   string `json:"dataset"`
+		DayUTC    string `json:"day_utc"`
+		Part      string `json:"part,omitempty"`
+		TraceID   string `json:"trace_id,omitempty"`
+		RequestID string `json:"request_id,omitempty"`
+	}
+	if err := decode(w, r, &req, 4096); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := coldarchive.ValidateDataset(req.Dataset); err != nil {
+		s.writeError(w, r, invalid("dataset", "dataset must be otel-traces or waf-events"))
+		return
+	}
+	if _, err := coldarchive.ValidateDayUTC(req.DayUTC); err != nil {
+		s.writeError(w, r, invalid("day_utc", "day_utc must be YYYY-MM-DD"))
+		return
+	}
+	if req.Part != "" {
+		if err := coldarchive.ValidatePartName(req.Part); err != nil {
+			s.writeError(w, r, invalid("part", "invalid archive part filename"))
+			return
+		}
+	}
+
+	// Single-day lookup mode when trace_id or request_id is supplied.
+	if strings.TrimSpace(req.TraceID) != "" || strings.TrimSpace(req.RequestID) != "" {
+		s.audit(r, os, "org.telemetry.archive_lookup", "org:"+os.OrgID(), map[string]any{
+			"dataset": req.Dataset,
+			"day_utc": req.DayUTC,
+		})
+		if req.Dataset == core.ColdDatasetOTelTraces {
+			rows, err := s.d.ColdArchive.LookupTrace(r.Context(), os.OrgID(), org.Slug, req.DayUTC, req.TraceID, req.RequestID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
+			return
+		}
+		rows, err := s.d.ColdArchive.LookupWAFRequest(r.Context(), os.OrgID(), org.Slug, req.DayUTC, req.RequestID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
+		return
+	}
+
+	// Full partition download mode: verify/decrypt before committing response headers.
+	var buf bytes.Buffer
+	filename, err := s.d.ColdArchive.ExportPartition(r.Context(), os.OrgID(), org.Slug, req.Dataset, req.DayUTC, req.Part, true, &buf)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "org.telemetry.archive_export", "org:"+os.OrgID(), map[string]any{
+		"dataset": req.Dataset,
+		"day_utc": req.DayUTC,
+		"bytes":   buf.Len(),
+	})
+	w.Header().Set("Content-Type", "application/vnd.apache.parquet")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }

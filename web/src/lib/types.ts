@@ -4509,8 +4509,9 @@ export interface TelemetryPlatformView {
   settings: TelemetryPlatformSettings
   system_hot_bytes: number
   system_warm_bytes: number
-  migrated: boolean
-  org_usage: TelemetryOrgUsage[]
+  system_warm_years?: number[]
+  migrated_from_db: boolean
+  org_storage: TelemetryOrgUsage[]
 }
 
 export interface ColdArchivePartition {

@@ -55,6 +55,7 @@ type TelemetryColdS3Config struct {
 	Bucket                string `json:"bucket,omitempty"`
 	Region                string `json:"region,omitempty"`
 	Prefix                string `json:"prefix,omitempty"`
+	ForcePathStyle        bool   `json:"force_path_style,omitempty"`
 	AllowHTTP             bool   `json:"allow_http,omitempty"`
 	CredentialsConfigured bool   `json:"credentials_configured,omitempty"`
 	AccessKeyLast4        string `json:"access_key_last4,omitempty"`

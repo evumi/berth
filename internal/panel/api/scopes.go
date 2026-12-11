@@ -417,6 +417,8 @@ var bearerScopes = map[string]string{
 	"POST /platform/mail/test":                                                                oauth.ScopePlatformAdmin,
 	"GET /platform/telemetry/":                                                                oauth.ScopePlatformAdmin,
 	"PUT /platform/telemetry/":                                                                oauth.ScopePlatformAdmin,
+	"GET /orgs/{org}/telemetry/archives":                                                      oauth.ScopeProjectsRead,
+	"POST /orgs/{org}/telemetry/archives/export":                                              oauth.ScopeProjectsRead,
 	"GET /platform/waf/":                                                                      oauth.ScopePlatformAdmin,
 	"GET /platform/waf/events":                                                                oauth.ScopePlatformAdmin,
 	"PUT /platform/waf/":                                                                      oauth.ScopePlatformAdmin,

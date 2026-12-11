@@ -42,6 +42,7 @@ import (
 	"github.com/evumi/berth/internal/panel/dbingress"
 	"github.com/evumi/berth/internal/panel/demo"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/coldarchive"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/eastwest"
@@ -816,6 +817,16 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		OTelUsage: otelStore,
 		Log:       log.With("component", "telemetry"),
 	})
+	coldMgr := coldarchive.New(coldarchive.Config{
+		DataDir:   c.dataDir,
+		MainStore: db,
+		Telemetry: telMgr,
+		OTelStore: otelStore,
+		Box:       box,
+		Log:       log.With("component", "coldarchive"),
+	})
+	telMgr.SetColdArchive(coldMgr)
+	otelStore.SetColdArchiveGuard(coldMgr.TracePruneGuard())
 	geoMgr := georouting.New(georouting.Config{Store: db, Agents: reg, Routes: router, Edge: moeMgr, IPs: wafMgr, IsControl: isControlNode})
 	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
 	otelMgr := otel.New(otel.Config{
@@ -1406,6 +1417,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Moe:                   moeMgr,
 		OTel:                  otelMgr,
 		Telemetry:             telMgr,
+		ColdArchive:           coldMgr,
 		StaticStore:           staticMgr,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,

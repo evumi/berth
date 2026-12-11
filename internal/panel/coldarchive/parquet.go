@@ -1,0 +1,185 @@
+package coldarchive
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/compress/zstd"
+
+	"github.com/evumi/berth/internal/panel/disaster"
+)
+
+// writeParquetFile streams rows into a Zstd-compressed Parquet file at dstPath using bounded
+// RowGroups (maxRowsPerGroup). If encryptKey is non-nil (32 bytes), the Parquet stream is
+// wrapped in Berth's XChaCha20-Poly1305 chunked stream format (.parquet.berth).
+// Returns (rowCount, onDiskBytes, sha256Hex, err). If 0 rows are yielded, no file is created.
+func writeParquetFile[T any](dstPath string, encryptKey []byte, produce func(yield func(T) error) error) (int64, int64, string, error) {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, 0, "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".part-*.tmp")
+	if err != nil {
+		return 0, 0, "", err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hash := sha256.New()
+	var onDisk io.Writer = io.MultiWriter(tmp, hash)
+	var encCloser io.Closer
+	var pqOut io.Writer = onDisk
+	if len(encryptKey) > 0 {
+		ew, err := disaster.NewEncryptedWriter(onDisk, encryptKey)
+		if err != nil {
+			return 0, 0, "", err
+		}
+		pqOut = ew
+		encCloser = ew
+	}
+
+	pw := parquet.NewGenericWriter[T](
+		pqOut,
+		parquet.Compression(&zstd.Codec{Level: zstd.DefaultLevel}),
+		parquet.MaxRowsPerRowGroup(maxRowsPerGroup),
+	)
+
+	var count int64
+	buf := make([]T, 0, 256)
+	flush := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
+		if _, err := pw.Write(buf); err != nil {
+			return err
+		}
+		buf = buf[:0]
+		return nil
+	}
+	err = produce(func(row T) error {
+		buf = append(buf, row)
+		count++
+		if len(buf) >= 256 {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if count == 0 {
+		return 0, 0, "", nil
+	}
+	if err := flush(); err != nil {
+		return 0, 0, "", err
+	}
+	if err := pw.Close(); err != nil {
+		return 0, 0, "", err
+	}
+	if encCloser != nil {
+		if err := encCloser.Close(); err != nil {
+			return 0, 0, "", err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return 0, 0, "", err
+	}
+	st, err := tmp.Stat()
+	if err != nil {
+		return 0, 0, "", err
+	}
+	size := st.Size()
+	if err := tmp.Close(); err != nil {
+		return 0, 0, "", err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return 0, 0, "", err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return 0, 0, "", err
+	}
+	ok = true
+	_ = syncDir(dir)
+	return count, size, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// copyAndVerifyStream streams src to dst, verifying expectedSHA256 (if non-empty) on the raw
+// on-disk bytes and optionally decrypting Berth's XChaCha20-Poly1305 stream when encrypted &&
+// len(decryptKey) > 0.
+func copyAndVerifyStream(src io.Reader, expectedSHA256 string, encrypted bool, decryptKey []byte, dst io.Writer) error {
+	rawHash := sha256.New()
+	r := io.TeeReader(src, rawHash)
+	if encrypted && len(decryptKey) > 0 {
+		er, err := disaster.NewEncryptedReader(r, decryptKey)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(dst, er); err != nil {
+			return err
+		}
+		// Drain any trailing bytes so rawHash covers the full authenticated file.
+		_, _ = io.Copy(io.Discard, r)
+	} else {
+		if _, err := io.Copy(dst, r); err != nil {
+			return err
+		}
+	}
+	if expectedSHA256 != "" {
+		got := hex.EncodeToString(rawHash.Sum(nil))
+		if got != expectedSHA256 {
+			return fmt.Errorf("cold archive checksum mismatch: got %s want %s", got, expectedSHA256)
+		}
+	}
+	return nil
+}
+
+// readParquetRows scans a plaintext Parquet file on disk in bounded batches and invokes match
+// for every row. Returning io.EOF from match stops scanning early.
+func readParquetRows[T any](parquetPath string, match func(T) error) error {
+	f, err := os.Open(parquetPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	pf, err := parquet.OpenFile(f, st.Size())
+	if err != nil {
+		return err
+	}
+	r := parquet.NewGenericReader[T](pf)
+	defer r.Close()
+
+	batch := make([]T, 256)
+	for {
+		n, err := r.Read(batch)
+		for i := 0; i < n; i++ {
+			if merr := match(batch[i]); merr != nil {
+				if errors.Is(merr, io.EOF) {
+					return nil
+				}
+				return merr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}

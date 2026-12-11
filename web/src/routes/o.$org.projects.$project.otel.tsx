@@ -22,6 +22,7 @@ import { ErrorState, PageHeader, Segmented } from '@/components/common'
 import { OTelDestinations } from '@/components/otel-destinations'
 import { OTelErrorTrackingView } from '@/components/otel-errors'
 import { OTelDataStatusBadge, OTelSdkQuickstart, OTelServiceMapView, OTelTraceExplorer } from '@/components/otel-explorer'
+import { ColdArchivePanel } from '@/components/cold-archive-panel'
 import { pageDefaults } from '@/components/route-defaults'
 import { canEditArchitecture, toastError, useEffectiveProjectRole, useMe, useOrgMembership } from '@/components/shell'
 import { Badge } from '@/components/ui/badge'
@@ -420,15 +421,18 @@ function ProjectOTelBody({
 
       {/* View 3: Cross-service Trace Search & Waterfall */}
       {tab === 'traces' && (
-        <OTelTraceExplorer
-          org={org}
-          scope="project"
-          projectId={project}
-          environmentId={envId || undefined}
-          range={range}
-          services={items.map((x) => ({ id: x.service_id, name: x.service_name }))}
-          hideTitle
-        />
+        <div className="flex flex-col gap-5">
+          <OTelTraceExplorer
+            org={org}
+            scope="project"
+            projectId={project}
+            environmentId={envId || undefined}
+            range={range}
+            services={items.map((x) => ({ id: x.service_id, name: x.service_name }))}
+            hideTitle
+          />
+          <ColdArchivePanel org={org} dataset="otel-traces" />
+        </div>
       )}
 
       {/* View 3: Phase 3 Service Dependency Map & Auto-Mounted Resource Canvas */}

@@ -83,6 +83,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	if command == "telemetry-backup" || command == "telemetry-restore" {
 		return true, telemetryRecoveryCommand(command, args[1:], out)
 	}
+	if command == "archive" {
+		return true, archiveCommand(args[1:], out)
+	}
 	if command != "backup" && command != "restore" && command != "recovery-key" {
 		return false, nil
 	}

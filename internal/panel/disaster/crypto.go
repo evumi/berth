@@ -38,6 +38,18 @@ type encryptedWriter struct {
 	buf    []byte
 }
 
+// NewEncryptedWriter wraps w in Berth's chunked XChaCha20-Poly1305 authenticated stream
+// (magic "BERTHDR1", 1 MiB frames, mandatory authenticated EOF trailer).
+func NewEncryptedWriter(w io.Writer, key []byte) (io.WriteCloser, error) {
+	return newEncryptedWriter(w, key)
+}
+
+// NewEncryptedReader unwraps a stream written by NewEncryptedWriter and authenticates every
+// chunk including the final EOF trailer.
+func NewEncryptedReader(r io.Reader, key []byte) (io.Reader, error) {
+	return newEncryptedReader(r, key)
+}
+
 func newEncryptedWriter(w io.Writer, key []byte) (*encryptedWriter, error) {
 	a, err := chacha20poly1305.NewX(key)
 	if err != nil {

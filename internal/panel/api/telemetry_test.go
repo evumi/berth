@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/coldarchive"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
@@ -17,7 +19,8 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 	h := newHarness(t)
 	w := setupWorld(t, h)
 
-	telStore, err := telemetry.Open(t.TempDir(), telemetry.Options{
+	telDir := t.TempDir()
+	telStore, err := telemetry.Open(telDir, telemetry.Options{
 		SealGrace: 24 * time.Hour,
 		Now:       func() time.Time { return h.s.now().UTC() },
 	})
@@ -32,10 +35,19 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 		Box:       h.box,
 		Now:       func() time.Time { return h.s.now().UTC() },
 	})
+	coldMgr := coldarchive.New(coldarchive.Config{
+		DataDir:   telDir,
+		MainStore: h.db,
+		Telemetry: telMgr,
+		Box:       h.box,
+		Now:       func() time.Time { return h.s.now().UTC() },
+	})
+	telMgr.SetColdArchive(coldMgr)
 	if err := telMgr.BackfillFromMainStore(ctx); err != nil {
 		t.Fatal(err)
 	}
 	h.s.d.Telemetry = telMgr
+	h.s.d.ColdArchive = coldMgr
 	h.s.d.WAF = fakeWAFManager{}
 
 	// 1. Platform telemetry settings: non-admin rejected, admin updates 3-year limits & seals S3 creds.
@@ -179,14 +191,12 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 	// 7. Cross-tenant isolation: another org cannot query orgA's 3y telemetry.
 	h.createUser("other-org-tel@example.com", "correct-horse-battery-staple")
 	cOther := h.login("other-org-tel@example.com", "correct-horse-battery-staple")
-	var orgBResp struct {
-		Org core.Org `json:"org"`
-	}
-	cOther.must(201, http.MethodPost, "/orgs", map[string]any{"name": "Other Org", "slug": "other123"}, &orgBResp)
-	if r := cOther.do(http.MethodGet, "/orgs/"+orgBResp.Org.ID+"/services/"+w.svc+"/edge-traffic?range=3y", nil); r.status != http.StatusNotFound {
+	var orgB core.Org
+	cOther.must(201, http.MethodPost, "/orgs", map[string]any{"name": "Other Org", "slug": "other123"}, &orgB)
+	if r := cOther.do(http.MethodGet, "/orgs/"+orgB.ID+"/services/"+w.svc+"/edge-traffic?range=3y", nil); r.status != http.StatusNotFound {
 		t.Fatalf("cross-tenant edge-traffic = %d, want 404", r.status)
 	}
-	if r := cOther.do(http.MethodGet, "/orgs/"+orgBResp.Org.ID+"/projects/"+w.project+"/waf/trend?range=3y", nil); r.status != http.StatusNotFound {
+	if r := cOther.do(http.MethodGet, "/orgs/"+orgB.ID+"/projects/"+w.project+"/waf/trend?range=3y", nil); r.status != http.StatusNotFound {
 		t.Fatalf("cross-tenant waf trend = %d, want 404", r.status)
 	}
 
@@ -215,5 +225,78 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 	rNodeM.json(t, &nodeM)
 	if nodeM.ResolutionSeconds != 86400 || nodeM.Tier != "warm" || len(nodeM.Points) != 1 || nodeM.Points[0].UsedMBMax != 4096 {
 		t.Fatalf("unexpected node metrics 3y: %+v", nodeM)
+	}
+
+	// 9. Cold Parquet archive API: archive local WAF events, list partitions, lookup by request_id, export decrypted .parquet, verify cross-tenant isolation.
+	if err := telStore.AddWAFEvents(ctx, w.orgA, orgA.Slug, []core.WAFEvent{
+		{ID: "waf_cold_api_1", OrgID: w.orgA, ProjectID: w.project, ServiceID: w.svc, EnvironmentID: w.prod, At: old400d, RequestID: "req_cold_api_99", Host: "api.test", Method: "POST", Action: "block"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	coldCfg := core.DefaultTelemetryPlatform()
+	coldCfg.ColdArchive.Mode = core.ColdArchiveModeLocal
+	coldCfg.ColdArchive.Datasets = []string{core.ColdDatasetWAFEvents}
+	coldCfg.ColdArchive.RetentionDays = 1095
+	coldCfg.ColdArchive.Encryption = core.ColdArchiveEncEncrypted
+	if err := coldMgr.RunOrgArchive(ctx, w.orgA, orgA.Slug, coldCfg, now); err != nil {
+		t.Fatal(err)
+	}
+
+	rArchList := w.owner.do(http.MethodGet, "/orgs/"+w.orgA+"/telemetry/archives?dataset=waf-events", nil)
+	if rArchList.status != http.StatusOK || rArchList.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET telemetry/archives = %d cc=%q body=%s", rArchList.status, rArchList.header.Get("Cache-Control"), rArchList.body)
+	}
+	var archList struct {
+		Items []core.ColdArchivePartition `json:"items"`
+	}
+	rArchList.json(t, &archList)
+	if len(archList.Items) != 1 || !archList.Items[0].Encrypted {
+		t.Fatalf("unexpected archive list: %+v", archList.Items)
+	}
+	dayUTC := archList.Items[0].DayUTC
+
+	// Single-day lookup by request_id returns matching JSON row.
+	rLookup := w.owner.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/archives/export", map[string]any{
+		"dataset":    "waf-events",
+		"day_utc":    dayUTC,
+		"request_id": "req_cold_api_99",
+	})
+	if rLookup.status != http.StatusOK {
+		t.Fatalf("POST archive lookup = %d: %s", rLookup.status, rLookup.body)
+	}
+	var lookupResp struct {
+		Items []coldarchive.WAFEventRow `json:"items"`
+	}
+	rLookup.json(t, &lookupResp)
+	if len(lookupResp.Items) != 1 || lookupResp.Items[0].EventID != "waf_cold_api_1" {
+		t.Fatalf("unexpected archive lookup: %+v", lookupResp.Items)
+	}
+
+	// Full decrypted Parquet download returns valid PAR1 bytes.
+	rDl := w.owner.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/archives/export", map[string]any{
+		"dataset": "waf-events",
+		"day_utc": dayUTC,
+	})
+	if rDl.status != http.StatusOK || !bytes.HasPrefix(rDl.body, []byte("PAR1")) || !bytes.HasSuffix(rDl.body, []byte("PAR1")) {
+		t.Fatalf("POST archive parquet download = %d len=%d", rDl.status, len(rDl.body))
+	}
+
+	// Cross-tenant isolation: orgB sees 0 partitions and gets 404 exporting orgA's day.
+	rOtherArch := cOther.do(http.MethodGet, "/orgs/"+orgB.ID+"/telemetry/archives", nil)
+	if rOtherArch.status != http.StatusOK {
+		t.Fatalf("orgB list archives = %d", rOtherArch.status)
+	}
+	var otherList struct {
+		Items []core.ColdArchivePartition `json:"items"`
+	}
+	rOtherArch.json(t, &otherList)
+	if len(otherList.Items) != 0 {
+		t.Fatalf("orgB saw %d archives, want 0", len(otherList.Items))
+	}
+	if r := cOther.do(http.MethodPost, "/orgs/"+orgB.ID+"/telemetry/archives/export", map[string]any{
+		"dataset": "waf-events",
+		"day_utc": dayUTC,
+	}); r.status != http.StatusNotFound {
+		t.Fatalf("orgB export orgA day = %d, want 404", r.status)
 	}
 }

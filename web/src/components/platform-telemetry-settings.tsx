@@ -149,7 +149,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   }
 
   const coldUsesS3 = draft.cold_archive.mode === 's3' || draft.cold_archive.mode === 's3_only'
-  const orgUsage = view.org_usage ?? []
+  const orgUsage = view.org_storage ?? []
 
   return (
     <div className="flex flex-col gap-5" data-testid="platform-telemetry">
@@ -163,8 +163,8 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
             <Chip>
               {t.systemWarm}: {fmtBytes(view.system_warm_bytes)}
             </Chip>
-            <Badge tone={view.migrated ? 'ok' : 'progress'}>
-              {t.backfillStatus}: {view.migrated ? t.migrated : t.pending}
+            <Badge tone={view.migrated_from_db ? 'ok' : 'progress'}>
+              {t.backfillStatus}: {view.migrated_from_db ? t.migrated : t.pending}
             </Badge>
           </div>
           {orgUsage.length === 0 ? (
