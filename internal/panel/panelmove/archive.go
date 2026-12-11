@@ -179,7 +179,13 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 						idx = loadOrgManifestIndex(archRoot, slug)
 						manifestCache[slug] = idx
 					}
-					if known, ok := idx[slash]; ok && known.Size == info.Size() {
+					// Only serve partitions referenced by manifest.json so superseded or orphaned
+					// files left on disk are never copied to the move target.
+					known, listed := idx[slash]
+					if !listed {
+						return nil
+					}
+					if known.Size == info.Size() {
 						entries = append(entries, known)
 						return nil
 					}
@@ -372,7 +378,51 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 			_ = os.Remove(tmpPath)
 			return copied, err
 		}
+		if df, derr := os.Open(filepath.Dir(dst)); derr == nil {
+			_ = df.Sync()
+			_ = df.Close()
+		}
 		copied++
+	}
+
+	// Reconcile destination archive tree against source /index: remove stale/purged/rewritten
+	// canonical cold archive files carried over from prep standby that no longer exist on source.
+	keep := make(map[string]bool, len(idx.Files))
+	for _, entry := range idx.Files {
+		keep[entry.Path] = true
+	}
+	orgsRoot := filepath.Join(destRoot, "orgs")
+	if st, err := os.Lstat(orgsRoot); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+		var dirs []string
+		_ = filepath.WalkDir(orgsRoot, func(p string, e fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if e.Type()&os.ModeSymlink != 0 {
+				if e.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if e.IsDir() {
+				if p != orgsRoot {
+					dirs = append(dirs, p)
+				}
+				return nil
+			}
+			rel, err := filepath.Rel(destRoot, p)
+			if err != nil {
+				return nil
+			}
+			slash := filepath.ToSlash(rel)
+			if validColdRelPath(slash) && !keep[slash] {
+				_ = os.Remove(p)
+			}
+			return nil
+		})
+		for i := len(dirs) - 1; i >= 0; i-- {
+			_ = os.Remove(dirs[i]) // succeeds only if empty
+		}
 	}
 	return copied, nil
 }

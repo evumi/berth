@@ -311,19 +311,24 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 	// The old panel stops at the switch and comes back retired, serving its final snapshot.
 	a.status(stepWaiting, nil)
 	// Meanwhile the old registry's images and any local cold telemetry archives are pre-copied
-	// here, so the switch only leaves the final delta. Both stop when the final snapshot is here.
+	// in parallel, so registry retries never stall cold-archive pre-copy before the switch.
 	copyCtx, stopCopy := context.WithCancel(ctx)
-	copied := make(chan struct{})
-	go func() {
-		defer close(copied)
-		if a.registry != nil {
+	var copyWG sync.WaitGroup
+	if a.registry != nil {
+		copyWG.Add(1)
+		go func() {
+			defer copyWG.Done()
 			a.copyRegistry(copyCtx, b, bearer, filepath.Join(a.path(standbyDir), "ca"), "prep", true, time.Now().Add(a.wait))
-		}
+		}()
+	}
+	copyWG.Add(1)
+	go func() {
+		defer copyWG.Done()
 		_ = a.syncColdArchives(copyCtx, "prep", bearer, a.path(standbyDir), time.Now().Add(a.wait))
 	}()
 	err = a.restore(ctx, "final", bearer, key, final, time.Now().Add(a.wait))
 	stopCopy()
-	<-copied
+	copyWG.Wait()
 	if err != nil {
 		return fmt.Errorf("final snapshot: %w", err)
 	}

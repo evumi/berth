@@ -183,6 +183,9 @@ func Create(ctx context.Context, dataDir, output string, key []byte, version str
 // archive inclusion controls.
 func CreateWithOptions(ctx context.Context, dataDir, output string, key []byte, version string, opts CreateOptions) (Manifest, error) {
 	var m Manifest
+	if opts.ExcludeTelemetry && opts.IncludeHotTelemetry {
+		return m, errors.New("cannot combine ExcludeTelemetry with IncludeHotTelemetry")
+	}
 	stage, err := os.MkdirTemp("", "berth-dr-")
 	if err != nil {
 		return m, err

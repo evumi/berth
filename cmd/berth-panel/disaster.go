@@ -179,6 +179,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		if *includeColdArchive {
 			remote.includeColdArchive = true
 		}
+		if remote.excludeTelemetry && remote.includeHotTelemetry {
+			return true, errors.New("cannot combine --exclude-telemetry / --dr-exclude-telemetry with --include-hot-telemetry / --dr-include-hot-telemetry")
+		}
 		c, err := remote.config(*dataDir, nil)
 		if err != nil {
 			return true, err
@@ -212,6 +215,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 			ExcludeTelemetry:    *excludeTelemetry,
 			IncludeHotTelemetry: *includeHotTelemetry,
 			IncludeColdArchive:  *includeColdArchive,
+		}
+		if opts.ExcludeTelemetry && opts.IncludeHotTelemetry {
+			return true, errors.New("cannot combine --exclude-telemetry with --include-hot-telemetry")
 		}
 		if *final {
 			if !opts.ExcludeTelemetry {

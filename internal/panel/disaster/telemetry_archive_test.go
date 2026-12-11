@@ -378,6 +378,21 @@ func TestColdArchiveRestoreIntegrityChecks(t *testing.T) {
 	dGoodRemoteKey := t.TempDir()
 	writeCold(dGoodRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/acme/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
 	must(t, validateTelemetryTree(ctx, dGoodRemoteKey, orgMap))
+
+	// 10. Cross-org tampered pending_deletes remote_key is rejected.
+	dBadPendingDel := t.TempDir()
+	writeCold(dBadPendingDel, `{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[],"pending_deletes":[{"dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","remote_key":"cold/orgs/evilorg/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, nil)
+	if err := validateTelemetryTree(ctx, dBadPendingDel, orgMap); err == nil {
+		t.Fatalf("expected cross-org pending_deletes remote_key to fail validation")
+	}
+
+	// 11. otel/<unknown-org>/warm-state.json is rejected during control-plane restore.
+	dUnknownWarmState := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(dUnknownWarmState, "otel", "ghostorg"), 0o700))
+	must(t, os.WriteFile(filepath.Join(dUnknownWarmState, "otel", "ghostorg", "warm-state.json"), []byte(`{"red_watermark":0}`), 0o600))
+	if err := validateTelemetryTree(ctx, dUnknownWarmState, orgMap); err == nil {
+		t.Fatalf("expected unknown org otel warm-state.json to fail validation")
+	}
 }
 
 type fakeDRRemote struct {
@@ -459,6 +474,14 @@ func TestScheduledDRBackupOnceInvokesBeforeBackupAndIncludesColdArchive(t *testi
 	}
 	if _, err := os.Stat(filepath.Join(restored, "archive", "orgs", "recovery", "waf-events", "dt=2025-05-01", "part-0001.parquet.berth")); err != nil {
 		t.Fatalf("expected cold archive partition in restored DR archive: %v", err)
+	}
+
+	// Contradictory ExcludeTelemetry && IncludeHotTelemetry is rejected.
+	if _, err := CreateWithOptions(ctx, f.dir, filepath.Join(t.TempDir(), "conflict.bdr"), f.key, "test", CreateOptions{
+		ExcludeTelemetry:    true,
+		IncludeHotTelemetry: true,
+	}); err == nil {
+		t.Fatalf("expected ExcludeTelemetry && IncludeHotTelemetry to fail")
 	}
 
 	// Control-plane-only DR backup (ExcludeTelemetry=true, IncludeColdArchive=false) skips BeforeBackup.

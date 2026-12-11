@@ -467,6 +467,11 @@ func validateTelemetryTree(ctx context.Context, dir string, orgIDBySlug map[stri
 				return nil
 			case "otel":
 				if parts[2] == "warm-state.json" {
+					if orgIDBySlug != nil {
+						if _, ok := orgIDBySlug[parts[1]]; !ok {
+							return fmt.Errorf("otel warm state %s belongs to unknown organization", slash)
+						}
+					}
 					if err := validateOTelWarmState(path); err != nil {
 						return fmt.Errorf("invalid otel warm state %s: %w", slash, err)
 					}
@@ -646,6 +651,12 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 			ServiceID string `json:"service_id"`
 			ProjectID string `json:"project_id"`
 		} `json:"pending_purges"`
+		PendingDeletes []struct {
+			Dataset   string `json:"dataset"`
+			DayUTC    string `json:"day_utc"`
+			Part      string `json:"part"`
+			RemoteKey string `json:"remote_key"`
+		} `json:"pending_deletes"`
 	}
 	if err := json.Unmarshal(b, &mf); err != nil {
 		return err
@@ -665,6 +676,30 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 	for _, pp := range mf.PendingPurges {
 		if strings.TrimSpace(pp.ServiceID) == "" && strings.TrimSpace(pp.ProjectID) == "" {
 			return errors.New("invalid pending_purges entry: missing service_id and project_id")
+		}
+	}
+	for _, pd := range mf.PendingDeletes {
+		if pd.Dataset != "otel-traces" && pd.Dataset != "waf-events" {
+			return errors.New("invalid pending_deletes dataset")
+		}
+		if !coldDayUTCRegex.MatchString(pd.DayUTC) {
+			return errors.New("invalid pending_deletes day_utc")
+		}
+		if _, err := time.Parse("2006-01-02", pd.DayUTC); err != nil {
+			return errors.New("invalid pending_deletes calendar day_utc")
+		}
+		if !coldPartFileRegex.MatchString(pd.Part) {
+			return errors.New("invalid pending_deletes filename")
+		}
+		if pd.RemoteKey != "" {
+			if strings.Contains(pd.RemoteKey, "\\") || strings.Contains(pd.RemoteKey, "..") ||
+				strings.HasPrefix(pd.RemoteKey, "/") || !fs.ValidPath(pd.RemoteKey) {
+				return errors.New("invalid pending_deletes remote_key")
+			}
+			wantRel := "orgs/" + slug + "/" + pd.Dataset + "/dt=" + pd.DayUTC + "/" + pd.Part
+			if pd.RemoteKey != wantRel && !strings.HasSuffix(pd.RemoteKey, "/"+wantRel) {
+				return errors.New("pending_deletes remote_key out of org scope")
+			}
 		}
 	}
 	type expectedPart struct {
@@ -754,7 +789,10 @@ func sealRestoredShards(ctx context.Context, dir string) error {
 				return nil
 			}
 			meta, err := telemetry.ReadShardMeta(ctx, path)
-			if err == nil && meta.Sealed {
+			if err != nil {
+				return fmt.Errorf("read restored shard metadata %s: %w", e.Name(), err)
+			}
+			if meta.Sealed {
 				return os.Chmod(path, 0o400)
 			}
 			return nil
@@ -771,6 +809,9 @@ func sealRestoredShards(ctx context.Context, dir string) error {
 // identically on PostgreSQL and SQLite panel deployments.
 func CreateTelemetryArchive(ctx context.Context, dataDir, output string, key []byte, version string, opts CreateOptions) (Manifest, error) {
 	var m Manifest
+	if opts.ExcludeTelemetry && opts.IncludeHotTelemetry {
+		return m, errors.New("cannot combine ExcludeTelemetry with IncludeHotTelemetry")
+	}
 	if opts.ExcludeTelemetry && !opts.IncludeColdArchive {
 		return m, errors.New("nothing selected for telemetry backup")
 	}
@@ -921,8 +962,26 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 			}
 		}
 	}
-	// Publish staged files into dataDir atomically per file.
+	// Publish staged files into dataDir atomically per file, placing cold archive partitions
+	// BEFORE archive/orgs/<slug>/manifest.json so a crash never exposes a manifest referencing
+	// uncopied partition files.
+	ordered := make([]File, 0, len(m.Files))
+	var coldManifestFiles []File
+	restoredColdOrgs := map[string]bool{}
 	for _, f := range m.Files {
+		if strings.HasPrefix(f.Path, "archive/orgs/") && strings.HasSuffix(f.Path, "/manifest.json") {
+			coldManifestFiles = append(coldManifestFiles, f)
+			parts := strings.Split(f.Path, "/")
+			if len(parts) == 4 {
+				restoredColdOrgs[parts[2]] = true
+			}
+		} else {
+			ordered = append(ordered, f)
+		}
+	}
+	ordered = append(ordered, coldManifestFiles...)
+
+	for _, f := range ordered {
 		if err := rejectSymlinkComponents(dataDir, f.Path); err != nil {
 			return m, err
 		}
@@ -931,19 +990,55 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return m, err
 		}
-		if overwrite {
-			// Sealed shards are 0400; make writable before replacing, and remove any stale
-			// WAL/SHM sidecars so SQLite never replays old WAL frames over the restored file.
-			_ = os.Chmod(dst, 0o600)
+		if strings.HasSuffix(f.Path, ".db") {
+			// Always remove any orphaned WAL/SHM sidecars so SQLite never replays old WAL frames
+			// over the restored shard (even when overwrite == false and only sidecars remained).
 			_ = os.Remove(dst + "-wal")
 			_ = os.Remove(dst + "-shm")
-			_ = os.Remove(dst)
+		}
+		if overwrite {
+			// Sealed shards are 0400; POSIX rename(2) replaces them atomically without unlinking.
+			_ = os.Chmod(dst, 0o600)
 		}
 		if err := os.Rename(src, dst); err != nil {
 			return m, err
 		}
 	}
-	if err := syncTree(dataDir); err != nil {
+	// On overwrite, remove preexisting cold partition files in restored orgs that are absent
+	// from the restored manifest so purged/superseded parts do not linger and break backups.
+	if overwrite && len(restoredColdOrgs) > 0 {
+		for slug := range restoredColdOrgs {
+			orgArchDir := filepath.Join(dataDir, "archive", "orgs", slug)
+			_ = filepath.WalkDir(orgArchDir, func(path string, e fs.DirEntry, walkErr error) error {
+				if walkErr != nil || e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				rel, err := filepath.Rel(dataDir, path)
+				if err != nil {
+					return nil
+				}
+				slash := filepath.ToSlash(rel)
+				parts := strings.Split(slash, "/")
+				if len(parts) == 6 && isColdArchivePath(parts) {
+					if _, keep := entries[slash]; !keep {
+						_ = os.Remove(path)
+						_ = os.Remove(filepath.Dir(path))
+					}
+				}
+				return nil
+			})
+		}
+	}
+	// Sync only restored telemetry/otel/archive roots (plus dataDir), avoiding unrelated trees.
+	for _, root := range []string{"telemetry", "otel", "archive"} {
+		p := filepath.Join(dataDir, root)
+		if _, err := os.Lstat(p); err == nil {
+			if err := syncTree(p); err != nil {
+				return m, err
+			}
+		}
+	}
+	if err := syncDir(dataDir); err != nil {
 		return m, err
 	}
 	return m, nil

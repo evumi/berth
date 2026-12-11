@@ -136,6 +136,11 @@ func moveInCommand(args []string, out io.Writer) error {
 		_, err = fmt.Fprintf(out, "Preparatory snapshot restored into %s. Start the panel on it with --standby (BERTH_STANDBY=1): it takes no requests and no agents until the old panel has switched.\n", *output)
 		return err
 	}
+	if copied, serr := panelmove.SyncArchivesFromSource(ctx, nil, base, panelmove.TokenBearer(token), *output); serr != nil {
+		fmt.Fprintf(out, "Warning: cold telemetry archives could not be synced from source (%v); run \"berth-panel archive sync-down\" if using S3 or copy <data-dir>/archive/ manually.\n", serr)
+	} else if copied > 0 {
+		fmt.Fprintf(out, "Synced %d local cold telemetry archive file(s) from source panel.\n", copied)
+	}
 	_, err = fmt.Fprintf(out, "Final snapshot restored into %s (panel epoch %d). Start the panel on it without --standby: the old panel is retired and the nodes follow this one.\n", *output, m.Epoch)
 	return err
 }

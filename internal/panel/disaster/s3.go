@@ -155,6 +155,9 @@ func (c Config) Validate() error {
 	if c.Remote == nil {
 		return errors.New("DR remote is required")
 	}
+	if c.ExcludeTelemetry && c.IncludeHotTelemetry {
+		return errors.New("cannot combine --dr-exclude-telemetry with --dr-include-hot-telemetry")
+	}
 	if c.Interval < time.Hour || c.Retention < c.Interval {
 		return errors.New("DR interval must be at least one hour and retention at least one interval")
 	}
