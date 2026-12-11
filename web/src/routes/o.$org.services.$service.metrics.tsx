@@ -117,7 +117,7 @@ function MonitorView({ range }: { range: Range }) {
   const hasHTTPIngress = !isDatabase && domains.data?.items.some((d) => svc.public || d.storage_endpoint)
   const items = m.data?.items ?? []
   const rollupSeries = m.data?.series ?? []
-  const isRollup = rollupSeries.length > 0 && items.length === 0
+  const isRollup = rollupSeries.length > 0
   const resolutionSeconds = m.data?.resolution_seconds ?? 3600
   const replicaPoints = m.data?.replicas ?? []
   const scaleEvents = m.data?.scale_events ?? []
@@ -164,7 +164,7 @@ function MonitorView({ range }: { range: Range }) {
             icon={<Cpu />}
             title={t.metrics.cpu}
             headline={`${fmtCpu(latest.cpu)} ${t.metrics.cores}`}
-            sub={`/ ${fmtCpu(svc.resources.cpu_milli * Math.max(1, items.length))}`}
+            sub={`/ ${fmtCpu(svc.resources.cpu_milli * Math.max(1, isRollup ? latestReplicas : items.length))}`}
             rows={rows.cpu}
             lang={lang}
             kind="cpu"
@@ -175,7 +175,7 @@ function MonitorView({ range }: { range: Range }) {
             icon={<MemoryStick />}
             title={t.metrics.memory}
             headline={fmtMem(latest.mem)}
-            sub={`/ ${fmtMem(svc.resources.memory_mb * Math.max(1, items.length))}`}
+            sub={`/ ${fmtMem(svc.resources.memory_mb * Math.max(1, isRollup ? latestReplicas : items.length))}`}
             rows={rows.mem}
             lang={lang}
             kind="mem"
@@ -232,9 +232,21 @@ function HTTPMetricsSection({ org, service, environment, since }: { org: string;
   const fmt = new Intl.NumberFormat(localeFor(lang), { maximumFractionDigits: 2 })
   const percent = (v: number) => total ? `${fmt.format(v / total * 100)}%` : '0%'
   const { rows, gaps } = httpMetricSeries(points, data?.resolution_seconds ?? 60)
-  const gapTime = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), {
-    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-  })
+  const httpSpanMs = points.length >= 2 ? Math.abs(Date.parse(points[points.length - 1]!.at) - Date.parse(points[0]!.at)) : 0
+  const isDailyHTTP = (data?.resolution_seconds ?? 60) >= 86400
+  const gapTime = new Intl.DateTimeFormat(
+    lang === 'en' ? 'en-GB' : localeFor(lang),
+    isDailyHTTP
+      ? { year: '2-digit', month: 'numeric', day: 'numeric' }
+      : {
+          ...(httpSpanMs > 200 * 24 * 3600e3 ? { year: '2-digit' as const } : {}),
+          month: 'numeric',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        },
+  )
   return <section className="flex flex-col gap-3 border-b border-border-light pb-6" aria-label={t.metrics.http}>
     <div>
       <h3 className="text-base font-medium text-title">{t.metrics.http}</h3>
@@ -332,9 +344,9 @@ function rollupToRows(series: ServiceMetricRollupPoint[], resolutionSeconds: num
     const at = Date.parse(p.at)
     if (Number.isNaN(at)) continue
     cpu.push({ t: at, series: 'avg', v: p.cpu_milli_avg })
-    if (p.cpu_milli_max > 0) cpu.push({ t: at, series: 'max', v: p.cpu_milli_max })
+    cpu.push({ t: at, series: 'max', v: p.cpu_milli_max })
     mem.push({ t: at, series: 'avg', v: p.memory_mb_avg })
-    if (p.memory_mb_max > 0) mem.push({ t: at, series: 'max', v: p.memory_mb_max })
+    mem.push({ t: at, series: 'max', v: p.memory_mb_max })
     net.push({ t: at, series: 'rx', v: p.net_rx_bytes / secs })
     net.push({ t: at, series: 'tx', v: p.net_tx_bytes / secs })
   }
@@ -412,7 +424,7 @@ function ReplicaOverlayCard({
           y: { scale: scaleLinear().domain([0, maxY]), nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS.replicas, size: 0 } } },
         },
         focus: 'group-x',
-        tooltip: timeTooltip(lang, FORMATS.replicas, label),
+        tooltip: timeTooltip(lang, FORMATS.replicas, label, span),
       }),
     [rows, lang, span, maxY, label],
   )
@@ -502,22 +514,34 @@ function MetricCard({
   className?: string
 }) {
   const span = rows.length ? rows[rows.length - 1]!.t - rows[0]!.t : 0
+  const singleTimestamp = rows.length > 0 && span === 0
+  const xDomain = singleTimestamp ? ([rows[0]!.t - 12 * 3600e3, rows[0]!.t + 12 * 3600e3] as [number, number]) : undefined
   const definition = React.useMemo(
     () =>
       defineChart({
         marks: [
-          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2, ...(kind === 'qps' ? { stroke: 'var(--chart-1)' } : {}) }),
+          lineY(rows, {
+            x: 't',
+            y: 'v',
+            z: 'series',
+            strokeWidth: 2,
+            points: singleTimestamp,
+            ...(kind === 'qps' ? { stroke: 'var(--chart-1)' } : {}),
+          }),
           crosshair({ x: true, y: false }),
         ],
         scales: {
-          x: { scale: scaleLinear, axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } } },
+          x: {
+            scale: xDomain ? scaleLinear().domain(xDomain) : scaleLinear,
+            axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } },
+          },
           y: { scale: kind === 'qps' ? scaleLinear().domain([0, Math.max(1, ...rows.map((r) => r.v))]) : scaleLinear, nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS[kind], size: 0 } } },
         },
         color: legend ? { legend: colorLegend({}) } : undefined,
         focus: 'group-x',
-        tooltip: timeTooltip(lang, FORMATS[kind], kind === 'qps' ? label : undefined),
+        tooltip: timeTooltip(lang, FORMATS[kind], kind === 'qps' ? label : undefined, span),
       }),
-    [rows, lang, span, kind, legend, label],
+    [rows, lang, span, singleTimestamp, xDomain, kind, legend, label],
   )
   return (
     <div className={cn('min-w-0 rounded-lg bg-fill-weak', className)}>

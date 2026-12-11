@@ -96,6 +96,9 @@ const en = {
   coldLookupButton: 'Search day',
   coldLookupNone: 'No matching rows found in this archived day.',
   coldLookupMatches: (n: number) => `${n} matching archived row(s)`,
+  otelHotTraceRetentionTitle: 'Historical RED summary view',
+  otelHotTraceRetentionBody:
+    'RED metrics and latency percentiles span up to 3 years from warm daily rollups. Individual raw traces remain searchable in the hot window (up to 90 days); older traces can be searched or exported below when cold Parquet archiving is enabled.',
 }
 
 type TelemetryDict = typeof en
@@ -196,6 +199,9 @@ const zh: TelemetryDict = {
   coldLookupButton: '查该日归档',
   coldLookupNone: '该归档日期内未找到匹配记录。',
   coldLookupMatches: (n) => `命中 ${n} 条归档记录`,
+  otelHotTraceRetentionTitle: '长周期 RED 汇总视图',
+  otelHotTraceRetentionBody:
+    'RED 请求量与延迟分位曲线来自温层按天汇总（最长 3 年）。单条原始 Trace 仅在热层保留窗口（最长 90 天）内可直接检索；若已开启 Parquet 冷归档，可在下方按日期检索或导出更早的明细。',
 }
 
 const ja: TelemetryDict = {

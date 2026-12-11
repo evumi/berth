@@ -1236,7 +1236,11 @@ export const en: Messages = {
     httpGapsBody: 'Breaks indicate missing samples, not necessarily a service outage. They are not counted as zero requests.',
     httpError: 'Could not load HTTP metrics.',
     retry: 'Retry',
-    httpWindow: (seconds: number) => `${seconds / 60}-minute buckets · gaps are not counted as zero`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) return `${Math.round(seconds / 86400)}-day buckets · gaps are not counted as zero`
+      if (seconds >= 3600) return `${Math.round(seconds / 3600)}-hour buckets · gaps are not counted as zero`
+      return `${Math.round(seconds / 60)}-minute buckets · gaps are not counted as zero`
+    },
     title: 'Metrics',
     cpu: 'CPU',
     memory: 'Memory',
@@ -3767,6 +3771,7 @@ export const en: Messages = {
       hourly: 'Hourly rollup',
       sixHourly: '6-hour rollup',
       daily: 'Daily rollup',
+      weekly: 'Weekly rollup',
       nodes: (n: number) => `${n} ingress ${n === 1 ? 'node' : 'nodes'} merged`,
     },
     lanes: {

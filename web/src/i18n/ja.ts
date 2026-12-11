@@ -1236,7 +1236,11 @@ export const ja: Messages = {
     httpGapsBody: '途切れはサンプルの欠損を示すものであり、必ずしもサービス停止を意味しません。リクエスト数0としては集計されません。',
     httpError: 'HTTPメトリクスを読み込めませんでした。',
     retry: '再試行',
-    httpWindow: (seconds: number) => `${seconds / 60}分単位 · 欠損区間は0として集計されません`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) return `${Math.round(seconds / 86400)}日単位 · 欠損区間は0として集計されません`
+      if (seconds >= 3600) return `${Math.round(seconds / 3600)}時間単位 · 欠損区間は0として集計されません`
+      return `${Math.round(seconds / 60)}分単位 · 欠損区間は0として集計されません`
+    },
     title: 'メトリクス',
     cpu: 'CPU',
     memory: 'メモリ',
@@ -3760,6 +3764,7 @@ export const ja: Messages = {
       hourly: '1 時間集計',
       sixHourly: '6 時間集計',
       daily: '日次集計',
+      weekly: '週次集計',
       nodes: (n: number) => `${n} 台の Ingress ノードを統合`,
     },
     lanes: {

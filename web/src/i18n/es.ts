@@ -1236,7 +1236,18 @@ export const es: Messages = {
     httpGapsBody: 'Las interrupciones indican muestras faltantes, no necesariamente una caída del servicio. No se contabilizan como cero solicitudes.',
     httpError: 'No se pudieron cargar las métricas HTTP.',
     retry: 'Reintentar',
-    httpWindow: (seconds: number) => `Intervalos de ${seconds / 60} ${seconds / 60 === 1 ? 'minuto' : 'minutos'} · los vacíos no cuentan como cero`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) {
+        const d = Math.round(seconds / 86400)
+        return `Intervalos de ${d} ${d === 1 ? 'día' : 'días'} · los vacíos no cuentan como cero`
+      }
+      if (seconds >= 3600) {
+        const h = Math.round(seconds / 3600)
+        return `Intervalos de ${h} ${h === 1 ? 'hora' : 'horas'} · los vacíos no cuentan como cero`
+      }
+      const m = Math.round(seconds / 60)
+      return `Intervalos de ${m} ${m === 1 ? 'minuto' : 'minutos'} · los vacíos no cuentan como cero`
+    },
     title: 'Métricas',
     cpu: 'CPU',
     memory: 'Memoria',
@@ -3761,6 +3772,7 @@ export const es: Messages = {
       hourly: 'Agregación por hora',
       sixHourly: 'Agregación cada 6 horas',
       daily: 'Agregación diaria',
+      weekly: 'Agregación semanal',
       nodes: (n: number) => `${n} ${n === 1 ? 'nodo ingress combinado' : 'nodos ingress combinados'}`,
     },
     lanes: {

@@ -1220,7 +1220,11 @@ export const zh = {
     httpGapsBody: '断线表示这些时间没有采样数据，不等于服务中断，也不按零请求计算。',
     httpError: 'HTTP 监控数据加载失败。',
     retry: '重试',
-    httpWindow: (seconds: number) => `${seconds / 60} 分钟聚合 · 采集缺口不计为零`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) return `${Math.round(seconds / 86400)} 天聚合 · 采集缺口不计为零`
+      if (seconds >= 3600) return `${Math.round(seconds / 3600)} 小时聚合 · 采集缺口不计为零`
+      return `${Math.round(seconds / 60)} 分钟聚合 · 采集缺口不计为零`
+    },
     title: '监控',
     cpu: 'CPU',
     memory: '内存',
@@ -3743,6 +3747,7 @@ export const zh = {
       hourly: '按小时聚合',
       sixHourly: '每 6 小时聚合',
       daily: '按天聚合',
+      weekly: '按周聚合',
       nodes: (n: number) => `${n} 个入口节点合并`,
     },
     lanes: {

@@ -321,13 +321,22 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
   const pagePath = buildSmoothSparklinePaths(pageVals)
   const errPath = buildSmoothSparklinePaths(errVals)
 
-  const peakUnit = report.bucket_seconds <= 3600 ? '/h' : report.bucket_seconds <= 21600 ? '/6h' : '/d'
+  const peakUnit =
+    report.bucket_seconds <= 3600
+      ? '/h'
+      : report.bucket_seconds <= 21600
+        ? '/6h'
+        : report.bucket_seconds >= 604800
+          ? '/w'
+          : '/d'
   const bucketLabel =
     report.bucket_seconds <= 3600
       ? et.bucketMeta.hourly
       : report.bucket_seconds <= 21600
         ? et.bucketMeta.sixHourly
-        : et.bucketMeta.daily
+        : report.bucket_seconds >= 604800
+          ? et.bucketMeta.weekly
+          : et.bucketMeta.daily
   const metaParts = [bucketLabel]
   if (report.ingress_nodes > 0) metaParts.push(et.bucketMeta.nodes(report.ingress_nodes))
 

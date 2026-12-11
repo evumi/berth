@@ -71,8 +71,30 @@ function formatOtelBucketLabel(iso: string, spanMs: number): string {
 }
 
 function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
-  const maxReq = Math.max(1, ...series.map((s) => s.requests))
-  const spanMs = series.length >= 2 ? Math.abs(Date.parse(series[series.length - 1]!.bucket) - Date.parse(series[0]!.bucket)) : 0
+  const buckets = React.useMemo(() => {
+    if (series.length <= 150) return series
+    const stepN = Math.ceil(series.length / 120)
+    const out: OTelRedBucket[] = []
+    for (let i = 0; i < series.length; i += stepN) {
+      const slice = series.slice(i, i + stepN)
+      let requests = 0
+      let errors = 0
+      for (const s of slice) {
+        requests += s.requests
+        errors += s.errors
+      }
+      out.push({
+        ...slice[0]!,
+        requests,
+        errors,
+        error_rate: requests > 0 ? errors / requests : 0,
+      })
+    }
+    return out
+  }, [series])
+
+  const maxReq = Math.max(1, ...buckets.map((s) => s.requests))
+  const spanMs = buckets.length >= 2 ? Math.abs(Date.parse(buckets[buckets.length - 1]!.bucket) - Date.parse(buckets[0]!.bucket)) : 0
   const w = 520
   const h = 136
   const padL = 8
@@ -81,8 +103,8 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
   const padB = 20
   const plotW = w - padL - padR
   const plotH = h - padT - padB
-  const step = plotW / Math.max(1, series.length)
-  const barW = Math.max(2, Math.min(18, step * 0.68))
+  const step = plotW / Math.max(1, buckets.length)
+  const barW = Math.max(1.5, Math.min(18, step * 0.68))
 
   return (
     <svg viewBox={`0 0 ${w} ${h}`} className="h-36 w-full select-none" role="img" aria-label="Requests and errors">
@@ -90,33 +112,40 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
         const y = padT + plotH * (1 - f)
         return <line key={f} x1={padL} x2={w - padR} y1={y} y2={y} stroke="var(--border-light)" strokeWidth="1" />
       })}
-      {series.map((b, i) => {
-        const x = padL + i * step + (step - barW) / 2
-        const reqH = (b.requests / maxReq) * plotH
-        const errH = (b.errors / maxReq) * plotH
-        const yReq = padT + plotH - reqH
-        const yErr = padT + plotH - errH
-        const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
-        return (
-          <g key={b.bucket}>
-            <rect x={x} y={yReq} width={barW} height={Math.max(1, reqH)} rx={2} fill="var(--info)" fillOpacity={0.78}>
+      <g>
+        {buckets.map((b, i) => {
+          const x = padL + i * step + (step - barW) / 2
+          const reqH = (b.requests / maxReq) * plotH
+          const yReq = padT + plotH - reqH
+          const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
+          return (
+            <rect key={b.bucket} x={x} y={yReq} width={barW} height={Math.max(1, reqH)} rx={2} fill="var(--info)" fillOpacity={0.78}>
               <title>{`${timeStr}\nRequests: ${b.requests.toLocaleString()}\nErrors: ${b.errors.toLocaleString()} (${fmtErrorRate(b.error_rate)})`}</title>
             </rect>
-            {b.errors > 0 && (
-              <rect x={x} y={yErr} width={barW} height={Math.max(2, errH)} rx={1.5} fill="var(--danger)">
-                <title>{`${timeStr}\nErrors: ${b.errors.toLocaleString()}`}</title>
-              </rect>
-            )}
-          </g>
-        )
-      })}
-      {series.length > 0 && (
+          )
+        })}
+      </g>
+      <g>
+        {buckets.map((b, i) => {
+          if (b.errors <= 0) return null
+          const x = padL + i * step + (step - barW) / 2
+          const errH = (b.errors / maxReq) * plotH
+          const yErr = padT + plotH - errH
+          const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
+          return (
+            <rect key={`${b.bucket}-err`} x={x} y={yErr} width={barW} height={Math.max(2, errH)} rx={1.5} fill="var(--danger)">
+              <title>{`${timeStr}\nErrors: ${b.errors.toLocaleString()}`}</title>
+            </rect>
+          )
+        })}
+      </g>
+      {buckets.length > 0 && (
         <>
           <text x={padL} y={h - 4} fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {formatOtelBucketLabel(series[0]!.bucket, spanMs)}
+            {formatOtelBucketLabel(buckets[0]!.bucket, spanMs)}
           </text>
           <text x={w - padR} y={h - 4} textAnchor="end" fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {formatOtelBucketLabel(series[series.length - 1]!.bucket, spanMs)}
+            {formatOtelBucketLabel(buckets[buckets.length - 1]!.bucket, spanMs)}
           </text>
         </>
       )}
@@ -146,7 +175,22 @@ function LatencyChart({ series }: { series: OTelRedBucket[] }) {
         const y = padT + plotH * (1 - f)
         return <line key={f} x1={padL} x2={w - padR} y1={y} y2={y} stroke="var(--border-light)" strokeWidth="1" />
       })}
-      {series.length > 0 && (
+      {series.length === 1 && (() => {
+        const b = series[0]!
+        const cx = xAt(0)
+        const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
+        const tip = `${timeStr}\nP50: ${fmtDurationMs(b.p50_ms)}\nP95: ${fmtDurationMs(b.p95_ms)}\nP99: ${fmtDurationMs(b.p99_ms)}`
+        return (
+          <>
+            <circle cx={cx} cy={yAt(b.p99_ms)} r={3.5} fill="var(--danger)"><title>{tip}</title></circle>
+            <circle cx={cx} cy={yAt(b.p95_ms)} r={3.5} fill="var(--warning)"><title>{tip}</title></circle>
+            <circle cx={cx} cy={yAt(b.p50_ms)} r={3.5} fill="var(--info)"><title>{tip}</title></circle>
+            <text x={padL} y={h - 4} fontSize="10" fill="var(--text-helper)" className="font-mono">0 ms</text>
+            <text x={w - padR} y={h - 4} textAnchor="end" fontSize="10" fill="var(--text-helper)" className="font-mono">max {fmtDurationMs(maxMs)}</text>
+          </>
+        )
+      })()}
+      {series.length > 1 && (
         <>
           <path d={linePath((b) => b.p99_ms)} fill="none" stroke="var(--danger)" strokeWidth="1.6" strokeDasharray="3 2" />
           <path d={linePath((b) => b.p95_ms)} fill="none" stroke="var(--warning)" strokeWidth="2" />

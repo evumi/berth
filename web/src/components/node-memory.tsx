@@ -183,7 +183,15 @@ interface Row {
 
 function timeFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600e3
-  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
+  const multiYear = spanMs > 200 * 24 * 3600e3
+  const f = new Intl.DateTimeFormat(
+    lang === 'en' ? 'en-GB' : localeFor(lang),
+    day
+      ? multiYear
+        ? { year: '2-digit', month: 'numeric', day: 'numeric' }
+        : { month: 'numeric', day: 'numeric' }
+      : { hour: '2-digit', minute: '2-digit', hour12: false },
+  )
   return (v: number) => f.format(v)
 }
 
@@ -251,7 +259,7 @@ function MemoryChart({ points, total, lang, label }: { points: NodeMemory[]; tot
           ? { domain: names, range: GROUPS.map((g) => GROUP_COLOR[g]), legend: colorLegend({}) }
           : { domain: names, range: ['var(--chart-1)'] },
         focus: 'group-x',
-        tooltip: timeTooltip(lang, (v: number) => fmtMem(Math.round(v))),
+        tooltip: timeTooltip(lang, (v: number) => fmtMem(Math.round(v)), undefined, span),
       }),
     [rows, names, detailed, lang, span, total],
   )

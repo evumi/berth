@@ -1167,6 +1167,7 @@ export interface HTTPMetricPoint {
   at: string
   requests: number
   qps: number
+  peak_qps?: number
   statuses: Record<string, number>
 }
 

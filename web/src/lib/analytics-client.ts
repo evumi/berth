@@ -508,9 +508,9 @@ export function cleanTimeTicks(
     for (let t = first; t <= maxT && out.length < 100; t += step) out.push(t)
     return out.length >= 2 ? out : undefined
   }
-  const daySteps = [1, 2, 3, 5, 7, 14, 15, 30]
+  const daySteps = [1, 2, 3, 5, 7, 14, 15, 30, 60, 90, 180, 365]
   const days = span / DAY_MS
-  const stepDays = daySteps.find((d) => days / d <= maxTicks) ?? 30
+  const stepDays = daySteps.find((d) => days / d <= maxTicks) ?? 365
   const out: number[] = []
   if (tz) {
     let cur = calendarDate(minT, tz)

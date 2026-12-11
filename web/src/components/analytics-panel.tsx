@@ -199,11 +199,17 @@ function formatRangeSummary(lang: Lang, start: number, end: number, interval?: R
 
 function analyticsTooltip(lang: Lang, spanMs: number, metricLabel: string, interval?: ReportInterval, timezone?: string) {
   const day = isDayInterval(interval, spanMs)
+  const multiYear = spanMs > 200 * 86_400_000
   const tz = validTimezone(timezone)
   const fmt = new Intl.DateTimeFormat(
     localeFor(lang),
     day
-      ? { month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
+      ? {
+          ...(multiYear ? { year: 'numeric' as const } : {}),
+          month: 'short',
+          ...(interval === 'month' ? {} : { day: 'numeric' as const }),
+          ...(tz ? { timeZone: tz } : {}),
+        }
       : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(tz ? { timeZone: tz } : {}) },
   )
   return {
