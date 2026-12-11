@@ -21,20 +21,21 @@ const (
 // trafficRequestHeaders holds read-only request metadata inspected for classification.
 // None of these values are ever persisted or transmitted.
 type trafficRequestHeaders struct {
-	userAgent          string
-	secFetchDest       string
-	secFetchMode       string
-	secFetchSite       string
-	secCHUA            string
-	secPurpose         string
-	purpose            string
-	xMoz               string
-	nextRouterPrefetch string
-	rsc                string
-	accept             string
-	acceptLanguage     string
-	xRequestedWith     string
-	isHTTPS            bool
+	userAgent                 string
+	secFetchDest              string
+	secFetchMode              string
+	secFetchSite              string
+	secCHUA                   string
+	secPurpose                string
+	purpose                   string
+	xMoz                      string
+	nextRouterPrefetch        string
+	nextRouterSegmentPrefetch string
+	rsc                       string
+	accept                    string
+	acceptLanguage            string
+	xRequestedWith            string
+	isHTTPS                   bool
 }
 
 const maxUAMatchBytes = 512
@@ -105,7 +106,12 @@ var botUASubstrings = []string{
 	"baiduspider",
 	"yandexbot",
 	"yandeximages",
-	"sogou",
+	"sogou web spider",
+	"sogou inst spider",
+	"sogou news spider",
+	"sogou pic spider",
+	"sogou orion spider",
+	"sogou head spider",
 	"exabot",
 	"seznambot",
 	"qwantify",
@@ -119,7 +125,7 @@ var botUASubstrings = []string{
 	"meta-externalfetcher",
 	"twitterbot",
 	"linkedinbot",
-	"whatsapp",
+	"whatsapp/",
 	"telegrambot",
 	"discordbot",
 	"slackbot",
@@ -196,7 +202,8 @@ var botUASubstrings = []string{
 	"java/",
 	"okhttp",
 	"apache-httpclient",
-	"ktor",
+	"ktor-client",
+	"ktor client",
 	"dalvik/",
 	"cfnetwork/",
 	"alamofire",
@@ -223,14 +230,14 @@ var botUASubstrings = []string{
 	"httpie/",
 	"k6/",
 	"wrk/",
-	"hey/",
+	"hey/0.",
 	"apachebench",
 	"nuclei",
 	"nikto",
 	"sqlmap",
 	"zgrab",
 	"masscan",
-	"nmap",
+	"nmap scripting engine",
 	"censys",
 	"shodan",
 	"internetmeasurement",
@@ -271,13 +278,10 @@ var botUASubstrings = []string{
 	"crawler",
 	"spider",
 	"scraper",
-	"bot/",
-	"bot;",
-	"bot)",
 }
 
-// inAppOrWebViewUASubstrings exempts embedded WebViews and in-app browsers (WeChat, QQ, iOS/Android
-// app browsers, etc.) from mandatory Fetch Metadata checks since some WebView kernels omit Sec-Fetch-*.
+// inAppOrWebViewUASubstrings exempts embedded WebViews, desktop containers, and in-app/OEM
+// browsers from mandatory Fetch Metadata checks since some WebView kernels omit Sec-Fetch-*.
 var inAppOrWebViewUASubstrings = []string{
 	"; wv)",
 	" wv)",
@@ -297,11 +301,25 @@ var inAppOrWebViewUASubstrings = []string{
 	"ucbrowser",
 	"quark",
 	"samsungbrowser",
+	"huaweibrowser",
+	"miuibrowser",
+	"vivobrowser",
+	"heytapbrowser",
+	"sogoumobilebrowser",
+	"sogoumse",
 	"bytedance",
 	"toutiao",
 	"aweme",
 	"tiktok",
 	"naver",
+	"twitter",
+	"linkedinapp",
+	"snapchat",
+	"pinterest",
+	"reddit",
+	"electron/",
+	"qtwebengine/",
+	"cef/",
 	"crios/",
 	"fxios/",
 	"edgios/",
@@ -404,6 +422,7 @@ func classifyTrafficRequest(lowerCleanPath, method, contentType string, h traffi
 	// 3. Explicit Bot User-Agent or headless Client Hint (empty User-Agent also counts as bot).
 	if strings.TrimSpace(uaPrefix) == "" ||
 		matchesAnySubstring(uaPrefix, botUASubstrings) ||
+		hasGenericBotToken(uaPrefix) ||
 		strings.Contains(lowerPrefix(h.secCHUA, maxUAMatchBytes), "headless") {
 		return classBot
 	}
@@ -418,21 +437,30 @@ func classifyTrafficRequest(lowerCleanPath, method, contentType string, h traffi
 		extRef = isExternalRef[0]
 	}
 
+	dest := strings.ToLower(strings.TrimSpace(h.secFetchDest))
+	mode := strings.ToLower(strings.TrimSpace(h.secFetchMode))
+	site := strings.ToLower(strings.TrimSpace(h.secFetchSite))
+	lowerAccept := strings.ToLower(h.accept)
+	lowerCT := strings.ToLower(contentType)
+
 	// 5. Next.js App Router client navigation (Rsc: 1).
-	if strings.TrimSpace(h.rsc) == "1" {
-		if isBrowserNavigationBot(uaPrefix, h, true, extRef) {
+	if strings.TrimSpace(h.rsc) == "1" && method == http.MethodGet {
+		if isBrowserNavigationBot(uaPrefix, dest, mode, site, lowerAccept, h, true, extRef) {
 			return classBot
+		}
+		if lowerCT != "" && !strings.Contains(lowerCT, "text/x-component") && !isHTMLContentType(lowerCT) {
+			if isAPIContentType(lowerCT) {
+				return classAPI
+			}
+			return classOther
 		}
 		return classPage
 	}
 
 	// 6. Browser Sec-Fetch-Dest / Sec-Fetch-Mode hints.
-	dest := strings.ToLower(strings.TrimSpace(h.secFetchDest))
-	mode := strings.ToLower(strings.TrimSpace(h.secFetchMode))
-	lowerCT := strings.ToLower(contentType)
 	switch dest {
 	case "document":
-		if isBrowserNavigationBot(uaPrefix, h, false, extRef) {
+		if isBrowserNavigationBot(uaPrefix, dest, mode, site, lowerAccept, h, false, extRef) {
 			return classBot
 		}
 		// Direct downloads / feeds / APIs opened in a tab send Sec-Fetch-Dest: document
@@ -446,8 +474,15 @@ func classifyTrafficRequest(lowerCleanPath, method, contentType string, h traffi
 	case "iframe", "frame", "fencedframe", "nested-document":
 		return classOther
 	default:
-		if dest != "" && secFetchAssetDests[dest] {
-			return classAsset
+		if dest != "" {
+			if secFetchAssetDests[dest] {
+				return classAsset
+			}
+			// Unknown non-empty Sec-Fetch-Dest must never fall through into top-level pages.
+			if isBrowserNavigationBot(uaPrefix, dest, mode, site, lowerAccept, h, false, extRef) {
+				return classBot
+			}
+			return classOther
 		}
 	}
 	// Explicit non-navigation fetch (e.g. fetch('/page') with Sec-Fetch-Mode: cors/no-cors/same-origin)
@@ -463,22 +498,63 @@ func classifyTrafficRequest(lowerCleanPath, method, contentType string, h traffi
 	}
 
 	// 7. Fallback based on response Content-Type, Accept, XHR header, and asset extension.
-	lowerAccept := strings.ToLower(h.accept)
-	if method == http.MethodGet && isHTMLContentType(lowerCT) && !strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest") {
-		if isBrowserNavigationBot(uaPrefix, h, false, extRef) {
+	isXHR := strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest")
+	if !isXHR && (method == http.MethodGet || method == http.MethodHead) {
+		isHTML := isHTMLContentType(lowerCT)
+		wantsHTML := acceptsHTML(lowerAccept)
+		if isHTML || wantsHTML {
+			if isBrowserNavigationBot(uaPrefix, dest, mode, site, lowerAccept, h, false, extRef) {
+				return classBot
+			}
+			if method == http.MethodGet && isHTML && wantsHTML {
+				return classPage
+			}
+		} else if h.isHTTPS && !hasFullSecFetch(dest, mode, site) && requiresHTTPSFetchMetadata(uaPrefix) &&
+			!isAPIContentType(lowerCT) && !isAssetExtension(lowerCleanPath) {
+			// Forged modern Chromium/Firefox UA over HTTPS missing Fetch Metadata on a non-HTML
+			// response (e.g. text/plain 404, 301 redirect, or 403 WAF block).
 			return classBot
 		}
-		if acceptsHTML(lowerAccept) {
-			return classPage
-		}
 	}
-	if isAPIContentType(lowerCT) || strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest") {
+	if isAPIContentType(lowerCT) || isXHR {
 		return classAPI
 	}
 	if isAssetExtension(lowerCleanPath) {
 		return classAsset
 	}
 	return classOther
+}
+
+// hasGenericBotToken matches generic "...bot/", "...bot;", and "...bot)" tokens while
+// exempting known real consumer hardware/app tokens ending in "bot" (e.g. CUBOT Android
+// phones and iRobot apps).
+func hasGenericBotToken(lowerUA string) bool {
+	for off := 0; off < len(lowerUA); {
+		rel := strings.Index(lowerUA[off:], "bot")
+		if rel < 0 {
+			return false
+		}
+		idx := off + rel
+		end := idx + 3
+		off = end
+		if end >= len(lowerUA) {
+			return false
+		}
+		next := lowerUA[end]
+		if next != '/' && next != ';' && next != ')' {
+			continue
+		}
+		start := idx
+		for start > 0 && lowerUA[start-1] >= 'a' && lowerUA[start-1] <= 'z' {
+			start--
+		}
+		word := lowerUA[start:end]
+		if word == "cubot" || word == "irobot" {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func isHTMLContentType(lowerCT string) bool {
@@ -496,43 +572,57 @@ func acceptsHTML(lowerAccept string) bool {
 	return strings.Contains(lowerAccept, "text/html") || strings.Contains(lowerAccept, "application/xhtml+xml")
 }
 
-func hasAnySecFetch(h trafficRequestHeaders) bool {
-	return strings.TrimSpace(h.secFetchDest) != "" ||
-		strings.TrimSpace(h.secFetchMode) != "" ||
-		strings.TrimSpace(h.secFetchSite) != ""
+func hasFullSecFetch(dest, mode, site string) bool {
+	return dest != "" && mode != "" && site != ""
+}
+
+func isValidSecFetchSite(site string) bool {
+	switch site {
+	case "same-origin", "same-site", "cross-site", "none":
+		return true
+	default:
+		return false
+	}
 }
 
 // isBrowserNavigationBot detects automated HTTP scrapers that spoof ordinary browser User-Agents
 // on page-navigation candidates while preserving Safari, iOS/Android in-app WebViews (e.g. WeChat),
-// legacy browsers, plain-HTTP development requests, and Next.js Rsc navigations.
-func isBrowserNavigationBot(lowerUA string, h trafficRequestHeaders, isRSC bool, isExternalRef func() bool) bool {
+// legacy browsers, plain-HTTP requests, privacy proxies, and Next.js Rsc navigations.
+func isBrowserNavigationBot(lowerUA, dest, mode, site, lowerAccept string, h trafficRequestHeaders, isRSC bool, isExternalRef func() bool) bool {
 	// C. Every real web browser UA carries Mozilla/ or Opera/.
 	if !strings.Contains(lowerUA, "mozilla/") && !strings.Contains(lowerUA, "opera/") {
 		return true
 	}
 	// D. Over HTTPS, modern non-WebView Chromium (Chrome/Edg >= 85, OPR >= 71) and Firefox >= 95
-	// unconditionally emit Fetch Metadata headers; claiming such a UA with zero Sec-Fetch-* headers
-	// indicates a spoofed HTTP client.
-	if h.isHTTPS && !hasAnySecFetch(h) && requiresHTTPSFetchMetadata(lowerUA) {
+	// unconditionally emit the full Fetch Metadata triad (Sec-Fetch-Dest/Mode/Site); omitting
+	// any part of the triad indicates a spoofed HTTP client.
+	if h.isHTTPS && requiresHTTPSFetchMetadata(lowerUA) && !hasFullSecFetch(dest, mode, site) {
 		return true
 	}
-	// E. Real desktop, mobile, and in-app WebView browsers always send Accept-Language on navigations.
-	if strings.TrimSpace(h.acceptLanguage) == "" {
+	// G0. Any non-empty Sec-Fetch-Site must be one of the four W3C Fetch Metadata values.
+	if site != "" && !isValidSecFetchSite(site) {
 		return true
 	}
-	dest := strings.ToLower(strings.TrimSpace(h.secFetchDest))
-	mode := strings.ToLower(strings.TrimSpace(h.secFetchMode))
-	site := strings.ToLower(strings.TrimSpace(h.secFetchSite))
-	// F. Document navigations (non-RSC) always advertise HTML in Accept.
-	if !isRSC && dest == "document" && !acceptsHTML(strings.ToLower(h.accept)) {
+	// G1. Contradictory Fetch Metadata: document destination never pairs with non-navigate mode.
+	if dest == "document" && mode != "" && mode != "navigate" {
 		return true
 	}
-	// G. Contradictory Fetch Metadata values that real browsers never emit together.
-	if !isRSC && dest == "document" && mode != "" && mode != "navigate" {
-		return true
-	}
+	// G2. Contradictory Fetch Metadata: same-origin never pairs with an external Referer.
 	if site == "same-origin" && isExternalRef != nil && isExternalRef() {
 		return true
+	}
+	// F. Document navigations (non-RSC) always advertise HTML in Accept.
+	if !isRSC && dest == "document" && !acceptsHTML(lowerAccept) {
+		return true
+	}
+	// E. Require Accept-Language unless the request carries a complete, valid browser document
+	// navigation signature (preserving privacy/corporate proxies that strip Accept-Language
+	// while still catching spoofed Safari/WebView/script clients lacking Fetch Metadata).
+	if strings.TrimSpace(h.acceptLanguage) == "" {
+		completeDocNav := !isRSC && dest == "document" && mode == "navigate" && isValidSecFetchSite(site) && acceptsHTML(lowerAccept)
+		if !completeDocNav {
+			return true
+		}
 	}
 	return false
 }
@@ -564,25 +654,37 @@ func requiresHTTPSFetchMetadata(lowerUA string) bool {
 }
 
 func uaMajorVersion(lowerUA, token string) (int, bool) {
-	idx := strings.Index(lowerUA, token)
-	if idx < 0 {
-		return 0, false
-	}
-	rest := lowerUA[idx+len(token):]
-	n := 0
-	digits := 0
-	for i := 0; i < len(rest) && i < 4; i++ {
-		c := rest[i]
-		if c < '0' || c > '9' {
-			break
+	for off := 0; off < len(lowerUA); {
+		rel := strings.Index(lowerUA[off:], token)
+		if rel < 0 {
+			return 0, false
 		}
-		n = n*10 + int(c-'0')
-		digits++
+		idx := off + rel
+		off = idx + len(token)
+		if idx > 0 {
+			prev := lowerUA[idx-1]
+			if prev != ' ' && prev != ';' && prev != '(' && prev != '/' {
+				continue
+			}
+		}
+		rest := lowerUA[off:]
+		n := 0
+		digits := 0
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if c < '0' || c > '9' {
+				break
+			}
+			digits++
+			if n < 10000 {
+				n = n*10 + int(c-'0')
+			}
+		}
+		if digits > 0 {
+			return n, true
+		}
 	}
-	if digits == 0 {
-		return 0, false
-	}
-	return n, true
+	return 0, false
 }
 
 func isAPIPath(lowerPath string) bool {
@@ -614,7 +716,7 @@ func isAssetExtension(lowerPath string) bool {
 }
 
 func isPrefetchRequest(h trafficRequestHeaders) bool {
-	if strings.TrimSpace(h.nextRouterPrefetch) == "1" {
+	if strings.TrimSpace(h.nextRouterPrefetch) == "1" || strings.TrimSpace(h.nextRouterSegmentPrefetch) != "" {
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(h.xMoz), "prefetch") {

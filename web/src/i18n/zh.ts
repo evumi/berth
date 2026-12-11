@@ -3764,7 +3764,7 @@ export const zh = {
       brokenLinksCol: '命中 / 操作',
       topReferrers: '来源域名',
       topReferrersCol: '页面访问',
-      topReferrersHint: '按 HTTP Referer 统计，不含 UTM 参数，已排除同服务域名。',
+      topReferrersHint: '按 HTTP Referer 统计，不含 UTM 参数；同服务域名归入直接访问。',
       statusCodes: '状态码明细',
       statusCodesCol: '响应',
       direct: '（直接访问）',

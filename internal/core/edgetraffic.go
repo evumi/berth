@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -684,33 +687,99 @@ func MergeEdgeTrafficBucket(base, delta EdgeTrafficBucket) EdgeTrafficBucket {
 }
 
 // CanonicalTrafficHost normalizes a hostname for edge traffic referrer matching and display:
-// trims whitespace, strips an optional port, lowercases, trims trailing dots, and strips an
-// optional leading "www." prefix when a dot remains (e.g. "WWW.FluxAIPro.art:443." -> "fluxaipro.art").
-// Returns "" for empty, invalid UTF-8, or control/whitespace-containing inputs.
+// trims whitespace, strips a valid numeric port, normalizes IPs and IDN (to ASCII punycode),
+// lowercases, trims trailing dots, validates hostname syntax, and strips an optional leading
+// "www." prefix only when the remainder is a registrable domain (never corrupting multi-part
+// public suffixes such as "www.co.uk" or "www.com.cn").
+// Returns "" for empty, invalid UTF-8, invalid port, or malformed host inputs.
 func CanonicalTrafficHost(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" || !utf8.ValidString(s) {
 		return ""
 	}
-	if h, _, err := net.SplitHostPort(s); err == nil {
+	if h, port, err := net.SplitHostPort(s); err == nil {
+		if !isASCIIDigits(port) {
+			return ""
+		}
 		s = h
-	}
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
 		s = s[1 : len(s)-1]
 	}
-	s = strings.ToLower(strings.TrimSuffix(s, "."))
+	s = strings.TrimRight(s, ".")
 	if s == "" {
 		return ""
 	}
+	nonASCII := false
 	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] == 0x7f {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
 			return ""
 		}
+		if c >= 0x80 {
+			nonASCII = true
+		}
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().String()
+	}
+	if nonASCII {
+		ascii, err := idna.Lookup.ToASCII(s)
+		if err != nil || ascii == "" {
+			return ""
+		}
+		s = ascii
+	}
+	s = strings.ToLower(strings.TrimRight(s, "."))
+	if !isValidTrafficHostname(s) {
+		return ""
 	}
 	if rest, ok := strings.CutPrefix(s, "www."); ok && strings.Contains(rest, ".") {
-		s = rest
+		if _, err := publicsuffix.EffectiveTLDPlusOne(rest); err == nil {
+			s = rest
+		}
 	}
 	return s
+}
+
+func isASCIIDigits(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidTrafficHostname(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	labelLen := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if labelLen == 0 || s[i-1] == '-' {
+				return false
+			}
+			labelLen = 0
+			continue
+		}
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		labelLen++
+		if labelLen > 63 {
+			return false
+		}
+	}
+	return labelLen > 0 && s[len(s)-1] != '-'
 }
 
 // ExtractReferrerHost parses an HTTP Referer URL and returns the canonical external referrer

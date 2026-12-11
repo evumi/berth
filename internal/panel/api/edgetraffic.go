@@ -144,9 +144,12 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Merge persisted buckets with any unflushed in-memory deltas for near-real-time reads.
+	// Fold self-referrers and www. variants before merging so historical duplicates cannot
+	// crowd out external referrers under MergeEdgeTrafficBucket's 30-entry per-hour cap.
 	byHour := map[int64]core.EdgeTrafficBucket{}
 	storedDays := map[int64]bool{}
 	for _, b := range stored {
+		b = foldBucketReferrers(b, selfHosts)
 		h := b.Hour.UTC().Truncate(time.Hour).Unix()
 		storedDays[(h/86400)*86400] = true
 		if cur, exists := byHour[h]; exists {
@@ -165,6 +168,7 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 		} else if _, exists := byHour[h]; exists {
 			continue
 		}
+		b = foldBucketReferrers(b, selfHosts)
 		if cur, exists := byHour[h]; exists {
 			byHour[h] = core.MergeEdgeTrafficBucket(cur, b)
 		} else {
@@ -173,6 +177,7 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.d.EdgeTraffic != nil {
 		for _, p := range s.d.EdgeTraffic.PendingEdgeTraffic(os.OrgID(), svc.ID, env.ID, from, to) {
+			p = foldBucketReferrers(p, selfHosts)
 			h := p.Hour.UTC().Truncate(time.Hour).Unix()
 			if cur, exists := byHour[h]; exists {
 				byHour[h] = core.MergeEdgeTrafficBucket(cur, p)
@@ -271,6 +276,44 @@ func resolveEdgeTrafficWindow(now time.Time, rng string, tzOffsetMin int) (from,
 	}
 }
 
+func canonicalReferrerKey(raw string, selfHosts map[string]struct{}) string {
+	if raw == "(direct)" {
+		return raw
+	}
+	canon := core.CanonicalTrafficHost(raw)
+	if canon == "" {
+		return "(direct)"
+	}
+	if _, self := selfHosts[canon]; self {
+		return "(direct)"
+	}
+	return canon
+}
+
+func foldBucketReferrers(b core.EdgeTrafficBucket, selfHosts map[string]struct{}) core.EdgeTrafficBucket {
+	if len(b.TopReferrers) == 0 {
+		return b
+	}
+	totals := make(map[string]int64, len(b.TopReferrers))
+	order := make([]string, 0, len(b.TopReferrers))
+	for _, it := range b.TopReferrers {
+		if it.Key == "" || it.Count <= 0 {
+			continue
+		}
+		k := canonicalReferrerKey(it.Key, selfHosts)
+		if _, seen := totals[k]; !seen {
+			order = append(order, k)
+		}
+		totals[k] = core.SatAddInt64(totals[k], it.Count)
+	}
+	folded := make([]core.EdgeTrafficCount, 0, len(order))
+	for _, k := range order {
+		folded = append(folded, core.EdgeTrafficCount{Key: k, Count: totals[k]})
+	}
+	b.TopReferrers = folded
+	return b
+}
+
 func ceilDayUTC(t time.Time) time.Time {
 	u := t.UTC()
 	day := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
@@ -367,17 +410,7 @@ func buildEdgeTrafficReport(
 			if it.Key == "" || it.Count <= 0 {
 				continue
 			}
-			key := it.Key
-			if key != "(direct)" {
-				canon := core.CanonicalTrafficHost(key)
-				if canon == "" {
-					key = "(direct)"
-				} else if _, self := selfHosts[canon]; self {
-					key = "(direct)"
-				} else {
-					key = canon
-				}
-			}
+			key := canonicalReferrerKey(it.Key, selfHosts)
 			refTotals[key] = core.SatAddInt64(refTotals[key], it.Count)
 		}
 		topReferrersOther = core.SatAddInt64(topReferrersOther, max(int64(0), b.TopReferrersOther))

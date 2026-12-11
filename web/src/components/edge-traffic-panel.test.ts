@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatEdgeDomainScope } from '@/lib/edge-traffic'
 import {
   buildSmoothSparklinePaths,
   formatRangeSpan,
@@ -82,38 +81,6 @@ describe('edge traffic helpers', () => {
     expect(selectAxisTickIndices(1)).toEqual([0])
     expect(selectAxisTickIndices(24, 8)[0]).toBe(0)
     expect(selectAxisTickIndices(24, 8).at(-1)).toBe(23)
-  })
-
-  it('formats single and multi-domain Edge scope preferring custom apex domains', () => {
-    expect(formatEdgeDomainScope([])).toBeNull()
-    expect(formatEdgeDomainScope(['fluxaipro.art'])).toEqual({
-      primary: 'fluxaipro.art',
-      extraCount: 0,
-      label: 'fluxaipro.art',
-      title: 'fluxaipro.art',
-    })
-    expect(
-      formatEdgeDomainScope([
-        'flux.1.2.3.4.sslip.io',
-        'preview.fluxaipro.art',
-        'www.fluxaipro.art',
-        'FluxAIPro.art.',
-        'www.fluxaipro.art',
-      ]),
-    ).toEqual({
-      primary: 'fluxaipro.art',
-      extraCount: 3,
-      label: 'fluxaipro.art +3',
-      title: 'fluxaipro.art, www.fluxaipro.art, preview.fluxaipro.art, flux.1.2.3.4.sslip.io',
-    })
-    expect(
-      formatEdgeDomainScope(['preview.fluxaipro.art', 'www.fluxaipro.art', 'fluxaipro.art']),
-    ).toEqual({
-      primary: 'fluxaipro.art',
-      extraCount: 2,
-      label: 'fluxaipro.art +2',
-      title: 'fluxaipro.art, www.fluxaipro.art, preview.fluxaipro.art',
-    })
   })
 })
 

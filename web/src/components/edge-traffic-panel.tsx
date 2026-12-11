@@ -2,6 +2,7 @@ import * as React from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { EDGE_TRAFFIC_RANGES } from '@/lib/edge-traffic'
 import { qk } from '@/lib/queries'
 import type { EdgeRedirect, EdgeTrafficPoint, EdgeTrafficRange, EdgeTrafficReport } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -13,7 +14,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 
-export const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y']
+export { EDGE_TRAFFIC_RANGES }
 
 const HTTP_STATUS_TEXT: Record<string, string> = {
   '200': 'OK',
@@ -789,64 +790,66 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
             {/* 3. Top Referrers */}
             <div className="min-w-0">
               <div className="mb-2 flex h-8 items-center justify-between gap-2">
-                <h2 className="inline-flex min-w-0 items-center gap-2 text-sm font-medium text-title">
-                  <span className="truncate">{et.cards.topReferrers}</span>
-                  <span
-                    className="shrink-0 rounded-full bg-fill px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-description"
-                    title={et.cards.topReferrersHint}
-                  >
+                <div className="flex min-w-0 items-center gap-2">
+                  <h2 className="truncate text-sm font-medium text-title">{et.cards.topReferrers}</h2>
+                  <span className="hidden shrink-0 whitespace-nowrap rounded-full bg-fill px-1.5 py-0.5 font-mono text-[11px] font-medium text-subtitle lg:inline-flex">
                     HTTP Referer
                   </span>
-                </h2>
+                </div>
                 <span className="shrink-0 font-desc text-xs text-helper">{et.cards.topReferrersCol}</span>
               </div>
               {shownRefs.length === 0 && refsOther === 0 ? (
-                <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
+                <div className="py-3">
+                  <p className="font-desc text-xs text-helper">{et.cards.empty}</p>
+                  <p className="mt-1 font-desc text-xs text-description">{et.cards.topReferrersHint}</p>
+                </div>
               ) : (
-                <ul className="flex flex-col gap-1">
-                  {shownRefs.map((row) => {
-                    const isDirect = row.key === '(direct)'
-                    return (
-                      <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                <>
+                  <ul className="flex flex-col gap-1">
+                    {shownRefs.map((row) => {
+                      const isDirect = row.key === '(direct)'
+                      return (
+                        <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                          <span
+                            aria-hidden
+                            className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
+                            style={{ width: `${maxRef > 0 ? Math.max(3, (row.count / maxRef) * 100) : 0}%` }}
+                          />
+                          <span
+                            className={cn('relative min-w-0 truncate text-title', isDirect ? 'text-[13px]' : 'font-mono text-[12.5px]')}
+                            title={isDirect ? et.cards.direct : row.key}
+                          >
+                            {isDirect ? et.cards.direct : row.key}
+                          </span>
+                          <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
+                            <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
+                            <span className="min-w-10 text-right font-mono text-xs text-description">
+                              {formatShare(row.count, totalRefBreakdown)}
+                            </span>
+                          </span>
+                        </li>
+                      )
+                    })}
+                    {refsOther > 0 && (
+                      <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
                         <span
                           aria-hidden
-                          className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
-                          style={{ width: `${maxRef > 0 ? Math.max(3, (row.count / maxRef) * 100) : 0}%` }}
+                          className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                          style={{ width: `${maxRef > 0 ? Math.max(3, (refsOther / maxRef) * 100) : 0}%` }}
                         />
-                        <span
-                          className={cn('relative min-w-0 truncate text-title', isDirect ? 'text-[13px]' : 'font-mono text-[12.5px]')}
-                          title={isDirect ? et.cards.direct : row.key}
-                        >
-                          {isDirect ? et.cards.direct : row.key}
-                        </span>
+                        <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
                         <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
-                          <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
-                          <span className="min-w-10 text-right font-mono text-xs text-description">
-                            {formatShare(row.count, totalRefBreakdown)}
+                          <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(refsOther, lang)}</span>
+                          <span className="min-w-10 text-right font-mono text-xs text-helper">
+                            {formatShare(refsOther, totalRefBreakdown)}
                           </span>
                         </span>
                       </li>
-                    )
-                  })}
-                  {refsOther > 0 && (
-                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
-                      <span
-                        aria-hidden
-                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
-                        style={{ width: `${maxRef > 0 ? Math.max(3, (refsOther / maxRef) * 100) : 0}%` }}
-                      />
-                      <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
-                      <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
-                        <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(refsOther, lang)}</span>
-                        <span className="min-w-10 text-right font-mono text-xs text-helper">
-                          {formatShare(refsOther, totalRefBreakdown)}
-                        </span>
-                      </span>
-                    </li>
-                  )}
-                </ul>
+                    )}
+                  </ul>
+                  <p className="mt-2 font-desc text-xs text-description">{et.cards.topReferrersHint}</p>
+                </>
               )}
-              <p className="mt-2 font-desc text-[11.5px] text-helper">{et.cards.topReferrersHint}</p>
             </div>
 
             {/* 4. Status Codes */}

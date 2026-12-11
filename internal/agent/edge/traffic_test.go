@@ -514,25 +514,45 @@ func TestEdgeTrafficCloudflareIPProtectedRedirectAndDrainChunking(t *testing.T) 
 	// 1) Distinct visitors behind Traefik + the same Cloudflare PoP IP (172.70.0.10) unwrap CF-Connecting-IP.
 	sharedUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 	for i := 0; i < 30; i++ {
-		req := httptest.NewRequest(http.MethodGet, "https://cf.example.com/", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://cf.example.com/", nil)
 		req.Host = "cf.example.com"
 		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Forwarded-Proto", "https")
 		req.Header.Set("X-Forwarded-For", "172.70.0.10")
 		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("198.51.100.%d", i+1))
+		req.Header.Set("CF-Visitor", `{"scheme":"https"}`)
 		req.Header.Set("User-Agent", sharedUA)
 		req.Header.Set("Accept", "text/html")
 		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 		req.Header.Set("Sec-Fetch-Dest", "document")
 		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Site", "none")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 	}
+	// 1b) Plain-HTTP visitor behind Cloudflare Full SSL (Traefik sees HTTPS, CF-Visitor reports http)
+	// legitimately omits Sec-Fetch-* and must still count as a page view, not a bot.
+	cfHTTPReq := httptest.NewRequest(http.MethodGet, "http://cf.example.com/", nil)
+	cfHTTPReq.Host = "cf.example.com"
+	cfHTTPReq.RemoteAddr = "127.0.0.1:54322"
+	cfHTTPReq.Header.Set("X-Forwarded-Proto", "https")
+	cfHTTPReq.Header.Set("X-Forwarded-For", "172.70.0.10")
+	cfHTTPReq.Header.Set("CF-Connecting-IP", "198.51.100.200")
+	cfHTTPReq.Header.Set("CF-Visitor", `{"scheme":"http"}`)
+	cfHTTPReq.Header.Set("User-Agent", sharedUA)
+	cfHTTPReq.Header.Set("Accept", "text/html")
+	cfHTTPReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	srv.ServeHTTP(httptest.NewRecorder(), cfHTTPReq)
+
 	deltas := srv.DrainTrafficDeltas()
 	if len(deltas) != 1 {
 		t.Fatalf("expected 1 delta, got %d", len(deltas))
 	}
-	if est := core.EstimateHLL(deltas[0].GetVisitorHll()); est < 24 || est > 36 {
-		t.Fatalf("expected ~30 unique visitors from CF-Connecting-IP, got %d", est)
+	if deltas[0].GetPages() != 31 || deltas[0].GetBotRequests() != 0 {
+		t.Fatalf("cf traffic pages=%d bots=%d, want pages=31 bots=0", deltas[0].GetPages(), deltas[0].GetBotRequests())
+	}
+	if est := core.EstimateHLL(deltas[0].GetVisitorHll()); est < 24 || est > 38 {
+		t.Fatalf("expected ~31 unique visitors from CF-Connecting-IP, got %d", est)
 	}
 
 	// 2) Protected preview redirect sets Cache-Control: private, no-store once past the gate.
@@ -571,9 +591,18 @@ func TestEdgeTrafficCloudflareIPProtectedRedirectAndDrainChunking(t *testing.T) 
 func TestEdgeTrafficSelfReferrerMultiDomainAndBotFiltering(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("<html>flux</html>"))
+		switch r.URL.Path {
+		case "/missing-text":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("not found"))
+		case "/empty-204":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>flux</html>"))
+		}
 	}))
 	defer backend.Close()
 
@@ -593,11 +622,14 @@ func TestEdgeTrafficSelfReferrerMultiDomainAndBotFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	send := func(host, referer, ip, ua string, hdrs map[string]string) {
-		req := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+	// Use plain http:// URL (req.TLS == nil) + X-Forwarded-Proto to mirror real Traefik -> loopback Edge traffic.
+	sendReq := func(method, host, path, xfp, referer, ip, ua string, hdrs map[string]string) {
+		req := httptest.NewRequest(method, "http://"+host+path, nil)
 		req.Host = host
 		req.RemoteAddr = ip + ":44321"
-		req.Header.Set("X-Forwarded-Proto", "https")
+		if xfp != "" {
+			req.Header.Set("X-Forwarded-Proto", xfp)
+		}
 		if referer != "" {
 			req.Header.Set("Referer", referer)
 		}
@@ -609,6 +641,9 @@ func TestEdgeTrafficSelfReferrerMultiDomainAndBotFiltering(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
+	}
+	send := func(host, referer, ip, ua string, hdrs map[string]string) {
+		sendReq(http.MethodGet, host, "/", "https", referer, ip, ua, hdrs)
 	}
 
 	chromeUA := "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -634,10 +669,12 @@ func TestEdgeTrafficSelfReferrerMultiDomainAndBotFiltering(t *testing.T) {
 	send("fluxaipro.art", "https://www.bing.com/search?q=flux", "203.0.113.5", chromeUA, realChromeHdrs)
 	send("fluxaipro.art", "https://duckduckgo.com/", "203.0.113.6", chromeUA, realChromeHdrs)
 	send("fluxaipro.art", "https://other.example.com/link", "203.0.113.7", chromeUA, realChromeHdrs)
+	// 2b) 204 No Content with Sec-Fetch-Dest: document must NOT count as a page view.
+	sendReq(http.MethodGet, "fluxaipro.art", "/empty-204", "https", "", "203.0.113.8", chromeUA, realChromeHdrs)
 
-	// 3) Spoofed-UA scrapers (forging www.baidu.art, toolnaviq.com, google.com) must count as bots, NOT pages or referrers.
-	// 3a. Modern Chrome UA over HTTPS with no Sec-Fetch-* headers.
-	send("fluxaipro.art", "https://www.baidu.art/fake", "198.51.100.10", chromeUA, map[string]string{
+	// 3) Spoofed-UA scrapers (forging www.baidu.art, toolnaviq.com, google.com) must count as bots, NOT pages, referrers, or broken links.
+	// 3a. Modern Chrome UA over HTTPS (including multi-hop X-Forwarded-Proto) with no Sec-Fetch-* headers.
+	sendReq(http.MethodGet, "fluxaipro.art", "/", "http, https", "https://www.baidu.art/fake", "198.51.100.10", chromeUA, map[string]string{
 		"Accept":          "text/html,application/xhtml+xml,*/*;q=0.8",
 		"Accept-Language": "zh-CN,zh;q=0.9",
 	})
@@ -662,6 +699,10 @@ func TestEdgeTrafficSelfReferrerMultiDomainAndBotFiltering(t *testing.T) {
 		"Sec-Fetch-Site":  "cross-site",
 		"Sec-CH-UA":       `"HeadlessChrome";v="131", "Not_A Brand";v="24"`,
 	})
+	// 3e. Spoofed Chrome hitting 404 text/plain without Sec-Fetch-* must count as bot and NOT pollute BrokenLinks.
+	sendReq(http.MethodGet, "fluxaipro.art", "/missing-text", "https", "", "198.51.100.14", chromeUA, map[string]string{
+		"Accept": "*/*",
+	})
 
 	deltas := srv.DrainTrafficDeltas()
 	if len(deltas) != 1 {
@@ -671,8 +712,11 @@ func TestEdgeTrafficSelfReferrerMultiDomainAndBotFiltering(t *testing.T) {
 	if d.GetPages() != 7 {
 		t.Fatalf("pages=%d, want 7 (3 self-ref + 4 legitimate external humans)", d.GetPages())
 	}
-	if d.GetBotRequests() != 4 {
-		t.Fatalf("bot_requests=%d, want 4 spoofed scrapers", d.GetBotRequests())
+	if d.GetBotRequests() != 5 {
+		t.Fatalf("bot_requests=%d, want 5 spoofed scrapers", d.GetBotRequests())
+	}
+	if len(d.GetBrokenLinks()) != 0 {
+		t.Fatalf("broken_links=%+v, want empty (spoofed 404 must not pollute broken links)", d.GetBrokenLinks())
 	}
 	refs := map[string]uint64{}
 	for _, r := range d.GetTopReferrers() {
@@ -814,9 +858,75 @@ func TestClassifyTrafficRequestBrowserAndBotBoundaries(t *testing.T) {
 				userAgent:      "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
 				accept:         "text/html,application/xhtml+xml,*/*;q=0.8",
 				acceptLanguage: "en-US",
-				secFetchDest:   "document", secFetchMode: "navigate", isHTTPS: true,
+				secFetchDest:   "document", secFetchMode: "navigate", secFetchSite: "same-origin", isHTTPS: true,
 			},
 			want: classOther,
+		},
+		{
+			name: "sogou mobile browser human is page",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.0.0 Mobile Safari/537.36 SogouMobileBrowser/5.30",
+				accept:         "text/html",
+				acceptLanguage: "zh-CN,zh;q=0.9",
+				isHTTPS:        true,
+			},
+			want: classPage,
+		},
+		{
+			name: "cubot android smartphone human is page",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 (Linux; Android 11; CUBOT) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+				accept:         "text/html",
+				acceptLanguage: "en-US",
+				secFetchDest:   "document", secFetchMode: "navigate", secFetchSite: "none", isHTTPS: true,
+			},
+			want: classPage,
+		},
+		{
+			name: "corporate proxy stripping accept-language with complete valid fetch metadata is page",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+				accept:       "text/html,application/xhtml+xml",
+				secFetchDest: "document", secFetchMode: "navigate", secFetchSite: "cross-site", isHTTPS: true,
+			},
+			want: classPage,
+		},
+		{
+			name: "next router segment prefetch is prefetch",
+			path: "/docs", method: http.MethodGet, contentType: "text/x-component",
+			hdrs: trafficRequestHeaders{
+				userAgent:                 "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+				nextRouterSegmentPrefetch: "/_tree",
+				rsc:                       "1",
+			},
+			want: classPrefetch,
+		},
+		{
+			name: "rsc on pdf download is other not page",
+			path: "/brochure.pdf", method: http.MethodGet, contentType: "application/pdf",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+				rsc:            "1",
+				accept:         "*/*",
+				acceptLanguage: "en-US",
+				secFetchDest:   "empty", secFetchMode: "cors", secFetchSite: "same-origin", isHTTPS: true,
+			},
+			want: classOther,
+		},
+		{
+			name: "rsc on post is not page",
+			path: "/submit", method: http.MethodPost, contentType: "application/json",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+				rsc:            "1",
+				accept:         "*/*",
+				acceptLanguage: "en-US",
+				secFetchDest:   "empty", secFetchMode: "cors", secFetchSite: "same-origin", isHTTPS: true,
+			},
+			want: classAPI,
 		},
 		{
 			name: "cors fetch of html page without rsc is other",
@@ -881,7 +991,7 @@ func TestClassifyTrafficRequestBrowserAndBotBoundaries(t *testing.T) {
 				userAgent:      "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36",
 				accept:         "*/*",
 				acceptLanguage: "en-US",
-				secFetchDest:   "document", secFetchMode: "navigate", isHTTPS: true,
+				secFetchDest:   "document", secFetchMode: "navigate", secFetchSite: "cross-site", isHTTPS: true,
 			},
 			want: classBot,
 		},
@@ -892,7 +1002,91 @@ func TestClassifyTrafficRequestBrowserAndBotBoundaries(t *testing.T) {
 				userAgent:      "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36",
 				accept:         "text/html",
 				acceptLanguage: "en-US",
-				secFetchDest:   "document", secFetchMode: "cors", isHTTPS: true,
+				secFetchDest:   "document", secFetchMode: "cors", secFetchSite: "cross-site", isHTTPS: true,
+			},
+			want: classBot,
+		},
+		{
+			name: "partial sec-fetch-mode navigate only cannot bypass rule D",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+				accept:         "text/html",
+				acceptLanguage: "en-US",
+				secFetchMode:   "navigate", isHTTPS: true,
+			},
+			want: classBot,
+		},
+		{
+			name: "bogus sec-fetch-site value is bot",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 Safari/605.1.15",
+				accept:         "text/html",
+				acceptLanguage: "en-US",
+				secFetchSite:   "bogus", isHTTPS: true,
+			},
+			want: classBot,
+		},
+		{
+			name: "unknown sec-fetch-dest cannot fall through into page",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 Safari/605.1.15",
+				accept:         "text/html",
+				acceptLanguage: "en-US",
+				secFetchDest:   "bogus", isHTTPS: true,
+			},
+			want: classOther,
+		},
+		{
+			name: "spoofed chrome head on 404 text/plain without sec-fetch is bot",
+			path: "/missing", method: http.MethodHead, contentType: "text/plain",
+			hdrs: trafficRequestHeaders{
+				userAgent: "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+				accept:    "*/*",
+				isHTTPS:   true,
+			},
+			want: classBot,
+		},
+		{
+			name: "spoofed chrome with leading zeros version chrome/0000131 is still bot",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 (Windows NT 10.0) Chrome/0000131.0 Safari/537.36",
+				accept:         "text/html",
+				acceptLanguage: "en-US",
+				isHTTPS:        true,
+			},
+			want: classBot,
+		},
+		{
+			name: "rsc with contradictory document dest and cors mode is bot",
+			path: "/docs", method: http.MethodGet, contentType: "text/x-component",
+			hdrs: trafficRequestHeaders{
+				userAgent:      "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+				rsc:            "1",
+				accept:         "*/*",
+				acceptLanguage: "en-US",
+				secFetchDest:   "document", secFetchMode: "cors", secFetchSite: "same-origin", isHTTPS: true,
+			},
+			want: classBot,
+		},
+		{
+			name: "sogou spider is still bot",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent: "Sogou web spider/4.0(+http://www.sogou.com/docs/help/webmasters.htm#07)",
+				accept:    "text/html",
+			},
+			want: classBot,
+		},
+		{
+			name: "generic custombot token is still bot",
+			path: "/", method: http.MethodGet, contentType: "text/html",
+			hdrs: trafficRequestHeaders{
+				userAgent: "Mozilla/5.0 (compatible; ExampleBot/1.0)",
+				accept:    "text/html",
 			},
 			want: classBot,
 		},
@@ -931,5 +1125,15 @@ func TestClassifyTrafficRequestBrowserAndBotBoundaries(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: classifyTrafficRequest = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+
+	if v, ok := uaMajorVersion("mozilla/5.0 knowledg/99.0 safari/537.36", "edg/"); ok || v != 0 {
+		t.Errorf("uaMajorVersion matched substring inside knowledg/: got (%d, %v)", v, ok)
+	}
+	if v, ok := uaMajorVersion("mozilla/5.0 chrome/bad chrome/131.0", "chrome/"); !ok || v != 131 {
+		t.Errorf("uaMajorVersion did not advance past invalid match: got (%d, %v), want (131, true)", v, ok)
+	}
+	if v, ok := uaMajorVersion("mozilla/5.0 chrome/0000131.0", "chrome/"); !ok || v != 131 {
+		t.Errorf("uaMajorVersion leading zeros: got (%d, %v), want (131, true)", v, ok)
 	}
 }
