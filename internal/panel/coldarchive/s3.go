@@ -7,15 +7,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"syscall"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
+
+var errBlockedS3Endpoint = errors.New("cold archive S3 endpoint resolves to a private or panel-local address")
 
 // Remote abstracts S3/R2 object storage for incremental cold archive sync.
 type Remote interface {
@@ -29,8 +37,43 @@ type s3Remote struct {
 	bucket string
 }
 
-// NewS3Remote constructs an S3/R2 client for cold archive uploads. Only HTTPS origins are
-// allowed unless allowHTTP is explicitly set (for local test/dev object stores).
+func blockedColdS3IP(ip netip.Addr, local []netip.Addr) bool {
+	if outbound.NonPublic(ip) {
+		return true
+	}
+	ip = ip.Unmap().WithZone("")
+	for _, l := range local {
+		if l.Unmap().WithZone("") == ip {
+			return true
+		}
+	}
+	return false
+}
+
+func coldS3Transport(allowPrivate bool) *http.Transport {
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	if !allowPrivate {
+		d.Control = func(_, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil || blockedColdS3IP(ap.Addr(), outbound.HostAddrs()) {
+				return errBlockedS3Endpoint
+			}
+			return nil
+		}
+	}
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           d.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Minute,
+		MaxIdleConns:          8,
+		IdleConnTimeout:       30 * time.Second,
+	}
+}
+
+// NewS3Remote constructs an S3/R2 client for cold archive uploads. Only HTTPS origins to
+// public hosts are allowed unless allowHTTP is explicitly set (for local test/dev object stores).
 func NewS3Remote(cfg core.TelemetryColdS3Config, creds telemetry.ColdS3Credentials, allowHTTP bool) (Remote, error) {
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
@@ -49,6 +92,7 @@ func NewS3Remote(cfg core.TelemetryColdS3Config, creds telemetry.ColdS3Credentia
 		Secure:       u.Scheme == "https",
 		Region:       cfg.Region,
 		BucketLookup: lookup,
+		Transport:    coldS3Transport(allowHTTP),
 	})
 	if err != nil {
 		return nil, errors.New("invalid cold archive S3 client configuration")

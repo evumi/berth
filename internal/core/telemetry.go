@@ -3,10 +3,13 @@ package core
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 )
+
+var validS3BucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
 // Platform-wide tiered telemetry retention bounds and defaults (up to 3 years).
 const (
@@ -51,12 +54,12 @@ var ColdArchiveDatasets = []string{ColdDatasetOTelTraces, ColdDatasetWAFEvents}
 // Access keys are sealed separately via secrets.Box.SealSystemSecret; API responses expose
 // only CredentialsConfigured and AccessKeyLast4.
 type TelemetryColdS3Config struct {
-	Endpoint              string `json:"endpoint,omitempty"`
-	Bucket                string `json:"bucket,omitempty"`
-	Region                string `json:"region,omitempty"`
-	Prefix                string `json:"prefix,omitempty"`
-	ForcePathStyle        bool   `json:"force_path_style,omitempty"`
-	AllowHTTP             bool   `json:"allow_http,omitempty"`
+	Endpoint              string `json:"endpoint"`
+	Bucket                string `json:"bucket"`
+	Region                string `json:"region"`
+	Prefix                string `json:"prefix"`
+	ForcePathStyle        bool   `json:"force_path_style"`
+	AllowHTTP             bool   `json:"-"` // operator/test-only; never writable via HTTP API
 	CredentialsConfigured bool   `json:"credentials_configured,omitempty"`
 	AccessKeyLast4        string `json:"access_key_last4,omitempty"`
 }
@@ -224,8 +227,14 @@ func NormalizeTelemetryPlatform(p TelemetryPlatform) (TelemetryPlatform, error) 
 	if ca.S3.Prefix == "" {
 		ca.S3.Prefix = "berth-cold-archive"
 	}
-	if strings.Contains(ca.S3.Prefix, "..") {
-		return p, fmt.Errorf("cold_archive.s3.prefix must not contain '..': %w", ErrInvalid)
+	if strings.Contains(ca.S3.Prefix, "..") || strings.ContainsAny(ca.S3.Prefix, "\\\r\n\x00?# ") {
+		return p, fmt.Errorf("cold_archive.s3.prefix contains invalid characters: %w", ErrInvalid)
+	}
+	if ca.S3.Region != "" && strings.ContainsAny(ca.S3.Region, "/\\\r\n\x00?# ") {
+		return p, fmt.Errorf("cold_archive.s3.region contains invalid characters: %w", ErrInvalid)
+	}
+	if ca.S3.Bucket != "" && !validS3BucketName.MatchString(ca.S3.Bucket) {
+		return p, fmt.Errorf("cold_archive.s3.bucket must be a valid bucket name (3–63 lowercase letters, digits, dots, or hyphens): %w", ErrInvalid)
 	}
 	if ca.S3.Endpoint != "" {
 		u, err := url.Parse(ca.S3.Endpoint)

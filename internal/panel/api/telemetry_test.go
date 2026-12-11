@@ -83,19 +83,79 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 				"prefix":   "archive",
 			},
 		},
-		"s3_access_key": "AKIAEXAMPLE1234",
+		"s3_access_key": "AKIAIOSFODNN7EXA1234",
 		"s3_secret_key": "super-secret-value-never-leaked",
 	})
 	if rPut.status != http.StatusOK {
 		t.Fatalf("PUT /platform/telemetry = %d: %s", rPut.status, rPut.body)
 	}
-	if strings.Contains(string(rPut.body), "super-secret-value-never-leaked") || strings.Contains(string(rPut.body), "AKIAEXAMPLE1234") {
+	if strings.Contains(string(rPut.body), "super-secret-value-never-leaked") || strings.Contains(string(rPut.body), "AKIAIOSFODNN7EXA1234") {
 		t.Fatalf("PUT /platform/telemetry leaked secret credentials in response: %s", rPut.body)
 	}
 	var pv telemetry.PlatformView
 	rPut.json(t, &pv)
 	if pv.Settings.EdgeWarmDays != 1095 || !pv.Settings.ColdArchive.S3.CredentialsConfigured || pv.Settings.ColdArchive.S3.AccessKeyLast4 != "1234" {
 		t.Fatalf("unexpected platform view: %+v", pv.Settings)
+	}
+
+	// Changing S3 endpoint without re-entering credentials must fail with 400 (prevents credential exfiltration).
+	rExfil := w.owner.do(http.MethodPut, "/platform/telemetry", map[string]any{
+		"edge_hot_days":       60,
+		"edge_warm_days":      1095,
+		"metrics_1h_days":     90,
+		"metrics_warm_days":   1095,
+		"otel_warm_days":      1095,
+		"waf_warm_days":       1095,
+		"warm_max_mb_per_org": 1024,
+		"cold_archive": map[string]any{
+			"mode":                 "s3",
+			"datasets":             []string{"otel-traces", "waf-events"},
+			"retention_days":       1095,
+			"max_local_mb_per_org": 2048,
+			"encryption":           "encrypted",
+			"overflow_policy":      "fifo_with_alert",
+			"s3": map[string]any{
+				"endpoint": "https://attacker.example.com",
+				"bucket":   "berth-cold",
+				"prefix":   "archive",
+			},
+		},
+	})
+	if rExfil.status != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT /platform/telemetry endpoint change without creds = %d, want 422: %s", rExfil.status, rExfil.body)
+	}
+
+	// Clearing S3 credentials while mode=s3 must fail validation WITHOUT deleting saved credentials!
+	rBadClear := w.owner.do(http.MethodPut, "/platform/telemetry", map[string]any{
+		"edge_hot_days":        60,
+		"edge_warm_days":       1095,
+		"metrics_1h_days":      90,
+		"metrics_warm_days":    1095,
+		"otel_warm_days":       1095,
+		"waf_warm_days":        1095,
+		"warm_max_mb_per_org":  1024,
+		"clear_s3_credentials": true,
+		"cold_archive": map[string]any{
+			"mode":                 "s3",
+			"datasets":             []string{"otel-traces", "waf-events"},
+			"retention_days":       1095,
+			"max_local_mb_per_org": 2048,
+			"encryption":           "encrypted",
+			"overflow_policy":      "fifo_with_alert",
+			"s3": map[string]any{
+				"endpoint": "https://r2.example.com",
+				"bucket":   "berth-cold",
+				"prefix":   "archive",
+			},
+		},
+	})
+	if rBadClear.status != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT /platform/telemetry clear creds while s3 enabled = %d, want 422: %s", rBadClear.status, rBadClear.body)
+	}
+	var pvAfter telemetry.PlatformView
+	w.owner.must(200, http.MethodGet, "/platform/telemetry", nil, &pvAfter)
+	if !pvAfter.Settings.ColdArchive.S3.CredentialsConfigured || pvAfter.Settings.ColdArchive.S3.AccessKeyLast4 != "1234" {
+		t.Fatalf("failed clear_s3_credentials deleted saved credentials: %+v", pvAfter.Settings.ColdArchive.S3)
 	}
 
 	// 2. Seed historical telemetry across 2 years ago (~400d) and roll up into warm yearly shards.

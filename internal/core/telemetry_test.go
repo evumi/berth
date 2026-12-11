@@ -61,6 +61,8 @@ func TestNormalizeTelemetryPlatform(t *testing.T) {
 			p.ColdArchive.S3 = TelemetryColdS3Config{Endpoint: "http://127.0.0.1:9000", Bucket: "b"}
 		}},
 		{"cold s3 prefix traversal", func(p *TelemetryPlatform) { p.ColdArchive.S3.Prefix = "../escape" }},
+		{"cold s3 invalid bucket", func(p *TelemetryPlatform) { p.ColdArchive.S3.Bucket = "bad/bucket?x=1" }},
+		{"cold s3 invalid region", func(p *TelemetryPlatform) { p.ColdArchive.S3.Region = "us-east-1/evil" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

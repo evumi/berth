@@ -98,6 +98,11 @@ func (s *server) putPlatformOTel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.d.OTel.PutSettings(r.Context(), req); err != nil {
+		if errors.Is(err, core.ErrInvalid) {
+			msg := strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())
+			s.writeError(w, r, invalid("", msg))
+			return
+		}
 		s.writeError(w, r, err)
 		return
 	}

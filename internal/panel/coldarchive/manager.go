@@ -2,7 +2,9 @@ package coldarchive
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -24,10 +26,11 @@ import (
 )
 
 const (
-	dataKeySettingKey = "telemetry.cold_archive_data_key"
-	dataKeyPurpose    = "telemetry-cold-archive"
-	dataKeyID         = "parquet-data-key"
-	daySec            = 86400
+	dataKeySettingKey    = "telemetry.cold_archive_data_key"
+	dataKeyPurpose       = "telemetry-cold-archive"
+	dataKeyID            = "parquet-data-key"
+	daySec               = 86400
+	maxRemoteManifestLen = 16 << 20
 )
 
 // Config configures the coldarchive Manager.
@@ -66,7 +69,7 @@ func New(cfg Config) *Manager {
 	}
 	if cfg.RemoteClient == nil {
 		cfg.RemoteClient = func(s3cfg core.TelemetryColdS3Config, creds telemetry.ColdS3Credentials) (Remote, error) {
-			return NewS3Remote(s3cfg, creds, false)
+			return NewS3Remote(s3cfg, creds, s3cfg.AllowHTTP)
 		}
 	}
 	return &Manager{
@@ -87,9 +90,25 @@ func (m *Manager) lockOrg(orgSlug string) func() {
 	return l.Unlock
 }
 
-// ensureDataKey loads or generates the 32-byte XChaCha20-Poly1305 key used to encrypt
-// .parquet.berth partitions. The key is sealed under secrets.Box in system_settings so it
-// travels safely in .bdr backups and panel moves without ever being uploaded to S3/R2.
+// derivePartitionKey binds encryption to (orgID, dataset, dayUTC, part) via HMAC-SHA256
+// so ciphertext copied across orgs, datasets, or days cannot decrypt under another scope.
+func derivePartitionKey(rootKey []byte, orgID, dataset, dayUTC, part string) []byte {
+	mac := hmac.New(sha256.New, rootKey)
+	mac.Write([]byte("berth.coldarchive.v1\x00"))
+	mac.Write([]byte(orgID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(dataset))
+	mac.Write([]byte{0})
+	mac.Write([]byte(dayUTC))
+	mac.Write([]byte{0})
+	mac.Write([]byte(part))
+	return mac.Sum(nil)
+}
+
+// ensureDataKey loads or generates the 32-byte XChaCha20-Poly1305 root key used to derive
+// per-partition encryption keys for .parquet.berth files. The key is sealed under secrets.Box
+// in system_settings so it travels safely in .bdr backups and panel moves without ever being
+// uploaded to S3/R2.
 func (m *Manager) ensureDataKey(ctx context.Context, create bool) ([]byte, error) {
 	if len(m.cfg.KeyOverride) == 32 {
 		out := make([]byte, 32)
@@ -107,7 +126,10 @@ func (m *Manager) ensureDataKey(ctx context.Context, create bool) ([]byte, error
 		return nil, errors.New("cold archive encryption key store is unavailable")
 	}
 	raw, err := m.cfg.MainStore.System().SystemSetting(ctx, dataKeySettingKey)
-	if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+	if err == nil {
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			return nil, errors.New("empty cold archive encryption key envelope")
+		}
 		var env struct {
 			CT    string `json:"ct"`
 			Nonce string `json:"nonce"`
@@ -133,6 +155,9 @@ func (m *Manager) ensureDataKey(ctx context.Context, create bool) ([]byte, error
 		m.dataKey = make([]byte, 32)
 		copy(m.dataKey, key)
 		return key, nil
+	}
+	if !errors.Is(err, core.ErrNotFound) {
+		return nil, fmt.Errorf("read cold archive encryption key: %w", err)
 	}
 	if !create {
 		return nil, core.ErrNotFound
@@ -515,13 +540,22 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	return remoteErr
 }
 
-func (m *Manager) archiveSingleDay(ctx context.Context, orgID, orgSlug, dataset string, dayStart int64, dayStr string, encrypted bool, encryptKey []byte, now time.Time) (*core.ColdArchivePartition, error) {
+func (m *Manager) archiveSingleDay(ctx context.Context, orgID, orgSlug, dataset string, dayStart int64, dayStr string, encrypted bool, rootKey []byte, now time.Time) (*core.ColdArchivePartition, error) {
 	ext := ".parquet"
 	if encrypted {
 		ext = ".parquet.berth"
 	}
 	partName := "part-0001" + ext
 	dstPath := partitionLocalPath(m.cfg.DataDir, orgSlug, dataset, dayStr, partName)
+	if err := rejectSymlinkComponents(filepath.Join(m.cfg.DataDir, "archive"), dstPath); err != nil {
+		return nil, err
+	}
+
+	var partKey []byte
+	if encrypted {
+		partKey = derivePartitionKey(rootKey, orgID, dataset, dayStr, partName)
+		defer clear(partKey)
+	}
 
 	var (
 		rowsCount int64
@@ -534,7 +568,7 @@ func (m *Manager) archiveSingleDay(ctx context.Context, orgID, orgSlug, dataset 
 
 	switch dataset {
 	case DatasetOTelTraces:
-		rowsCount, sizeBytes, sumHex, err = writeParquetFile[OTelTraceRow](dstPath, encryptKey, func(yield func(OTelTraceRow) error) error {
+		rowsCount, sizeBytes, sumHex, err = writeParquetFile[OTelTraceRow](dstPath, partKey, func(yield func(OTelTraceRow) error) error {
 			return m.cfg.OTelStore.ExportTracesInRange(ctx, orgID, orgSlug, dayStart, dayStart+daySec, func(row OTelTraceRow) error {
 				ts := time.Unix(0, row.StartedAtNS).UTC()
 				if minT.IsZero() || ts.Before(minT) {
@@ -547,7 +581,7 @@ func (m *Manager) archiveSingleDay(ctx context.Context, orgID, orgSlug, dataset 
 			})
 		})
 	case DatasetWAFEvents:
-		rowsCount, sizeBytes, sumHex, err = writeParquetFile[WAFEventRow](dstPath, encryptKey, func(yield func(WAFEventRow) error) error {
+		rowsCount, sizeBytes, sumHex, err = writeParquetFile[WAFEventRow](dstPath, partKey, func(yield func(WAFEventRow) error) error {
 			return m.cfg.Telemetry.TelemetryStore().ExportWAFEventsInRange(ctx, orgID, orgSlug, dayStart, dayStart+daySec, func(ev core.WAFEvent) error {
 				if minT.IsZero() || ev.At.Before(minT) {
 					minT = ev.At.UTC()
@@ -655,23 +689,28 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 	if target == nil {
 		return "", core.ErrNotFound
 	}
+	if err := validatePartitionMeta(*target, orgID, orgSlug); err != nil {
+		return "", err
+	}
 
-	var key []byte
+	var partKey []byte
 	if target.Encrypted && decrypt {
-		key, err = m.ensureDataKey(ctx, false)
+		rootKey, err := m.ensureDataKey(ctx, false)
 		if err != nil {
 			return "", err
 		}
-		defer clear(key)
+		partKey = derivePartitionKey(rootKey, target.OrgID, target.Dataset, target.DayUTC, target.Part)
+		clear(rootKey)
+		defer clear(partKey)
 	}
 
-	src, err := m.openPartitionReader(ctx, orgSlug, *target)
+	src, err := m.openPartitionReader(ctx, orgID, orgSlug, *target)
 	if err != nil {
 		return "", err
 	}
 	defer src.Close()
 
-	if err := copyAndVerifyStream(src, target.SHA256, target.Encrypted, key, dst); err != nil {
+	if err := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, dst); err != nil {
 		return "", err
 	}
 	outName := fmt.Sprintf("%s-%s-%s", orgSlug, dataset, dayUTC)
@@ -683,8 +722,14 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 	return outName, nil
 }
 
-func (m *Manager) openPartitionReader(ctx context.Context, orgSlug string, p core.ColdArchivePartition) (io.ReadCloser, error) {
+func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string, p core.ColdArchivePartition) (io.ReadCloser, error) {
+	if err := validatePartitionMeta(p, orgID, orgSlug); err != nil {
+		return nil, err
+	}
 	localPath := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+	if err := rejectSymlinkComponents(filepath.Join(m.cfg.DataDir, "archive"), localPath); err != nil {
+		return nil, err
+	}
 	if p.LocalPresent {
 		if f, err := os.Open(localPath); err == nil {
 			return f, nil
@@ -694,6 +739,10 @@ func (m *Manager) openPartitionReader(ctx context.Context, orgSlug string, p cor
 		cfg, err := m.cfg.Telemetry.Settings(ctx)
 		if err != nil {
 			return nil, err
+		}
+		wantKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
+		if p.RemoteKey != wantKey {
+			return nil, fmt.Errorf("cold archive partition remote_key mismatch: %w", core.ErrConflict)
 		}
 		remote, err := m.openRemote(ctx, cfg)
 		if err != nil {
@@ -747,6 +796,9 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if orgID != "" && row.OrgID != orgID {
+			return nil
+		}
 		if (traceID != "" && row.TraceID == traceID) || (requestID != "" && row.RequestID == requestID) {
 			out = append(out, row)
 			if len(out) >= 100 {
@@ -776,6 +828,9 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if orgID != "" && row.OrgID != orgID {
+			return nil
+		}
 		if row.RequestID == requestID {
 			out = append(out, row)
 			if len(out) >= 100 {
@@ -791,6 +846,9 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg core.TelemetryPlatform) (int, error) {
 	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
 		return 0, err
+	}
+	if orgID == "" {
+		return 0, fmt.Errorf("org_id is required for cold archive sync-down: %w", core.ErrInvalid)
 	}
 	unlock := m.lockOrg(orgSlug)
 	defer unlock()
@@ -809,34 +867,66 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 		return 0, err
 	}
 	if rc, err := remote.Download(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug)); err == nil {
-		var remoteMF OrgManifest
-		decErr := json.NewDecoder(rc).Decode(&remoteMF)
+		raw, rerr := io.ReadAll(io.LimitReader(rc, maxRemoteManifestLen+1))
 		_ = rc.Close()
-		if decErr == nil && len(remoteMF.Partitions) > 0 {
-			byKey := map[string]core.ColdArchivePartition{}
-			for _, p := range mf.Partitions {
-				byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
+		if rerr != nil {
+			return 0, fmt.Errorf("read remote cold archive manifest: %w", rerr)
+		}
+		if int64(len(raw)) > maxRemoteManifestLen {
+			return 0, fmt.Errorf("remote cold archive manifest exceeds %d bytes: %w", maxRemoteManifestLen, core.ErrInvalid)
+		}
+		var remoteMF OrgManifest
+		if err := json.Unmarshal(raw, &remoteMF); err != nil {
+			return 0, fmt.Errorf("parse remote cold archive manifest: %w", err)
+		}
+		if remoteMF.OrgID != orgID || remoteMF.OrgSlug != orgSlug {
+			return 0, fmt.Errorf("remote cold archive manifest org mismatch: %w", core.ErrConflict)
+		}
+		byKey := map[string]core.ColdArchivePartition{}
+		for _, p := range mf.Partitions {
+			byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
+		}
+		for _, rp := range remoteMF.Partitions {
+			if err := validatePartitionMeta(rp, orgID, orgSlug); err != nil {
+				return 0, err
 			}
-			for _, rp := range remoteMF.Partitions {
-				k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
-				if cur, ok := byKey[k]; ok {
-					rp.LocalPresent = cur.LocalPresent
-				} else {
-					rp.LocalPresent = false
+			wantKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug, rp.Dataset, rp.DayUTC, rp.Part)
+			if rp.RemoteSynced || rp.RemoteKey != "" {
+				if rp.RemoteKey != wantKey {
+					return 0, fmt.Errorf("remote cold archive partition key mismatch: %w", core.ErrConflict)
 				}
-				byKey[k] = rp
 			}
-			mf.Partitions = mf.Partitions[:0]
-			for _, p := range byKey {
-				mf.Partitions = append(mf.Partitions, p)
+			rp.OrgSlug = orgSlug
+			k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
+			if cur, ok := byKey[k]; ok {
+				rp.LocalPresent = cur.LocalPresent
+			} else {
+				rp.LocalPresent = false
+			}
+			byKey[k] = rp
+		}
+		mf.Partitions = mf.Partitions[:0]
+		for _, p := range byKey {
+			mf.Partitions = append(mf.Partitions, p)
+		}
+		for ds, wm := range remoteMF.Watermarks {
+			if ValidateDataset(ds) == nil && wm > mf.Watermarks[ds] {
+				mf.Watermarks[ds] = wm
 			}
 		}
 	}
 
+	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
 	downloaded := 0
 	for i := range mf.Partitions {
 		p := &mf.Partitions[i]
+		if err := validatePartitionMeta(*p, orgID, orgSlug); err != nil {
+			return downloaded, err
+		}
 		localPath := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+		if err := rejectSymlinkComponents(archiveRoot, localPath); err != nil {
+			return downloaded, err
+		}
 		if _, err := os.Stat(localPath); err == nil {
 			p.LocalPresent = true
 			continue
@@ -844,11 +934,19 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 		if !p.RemoteSynced || p.RemoteKey == "" {
 			continue
 		}
+		wantKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
+		if p.RemoteKey != wantKey {
+			return downloaded, fmt.Errorf("cold archive partition remote_key mismatch: %w", core.ErrConflict)
+		}
 		rc, err := remote.Download(ctx, p.RemoteKey)
 		if err != nil {
 			return downloaded, err
 		}
 		if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
+			_ = rc.Close()
+			return downloaded, err
+		}
+		if err := rejectSymlinkComponents(archiveRoot, localPath); err != nil {
 			_ = rc.Close()
 			return downloaded, err
 		}

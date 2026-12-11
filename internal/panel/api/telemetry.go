@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -65,6 +66,11 @@ func (s *server) putPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.d.Telemetry.PutSettings(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, core.ErrInvalid) {
+			msg := strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())
+			s.writeError(w, r, invalid("", msg))
+			return
+		}
 		s.writeError(w, r, err)
 		return
 	}

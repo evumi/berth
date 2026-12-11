@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/evumi/berth/internal/otelwire"
 	"github.com/evumi/berth/internal/panel/otelstore"
 	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
@@ -344,5 +347,150 @@ func TestColdArchiveS3OnlySyncDownAnd3YearExpiry(t *testing.T) {
 	}
 	if remote.has(p.RemoteKey) {
 		t.Fatalf("expected expired remote S3 object removed")
+	}
+}
+
+type failingSystemSettingStore struct {
+	store.Store
+	sys store.SystemStore
+}
+
+func (f *failingSystemSettingStore) System() store.SystemStore { return f.sys }
+
+type failingSystemStore struct {
+	store.SystemStore
+	err error
+}
+
+func (f *failingSystemStore) SystemSetting(context.Context, string) ([]byte, error) {
+	return nil, f.err
+}
+
+func TestColdArchiveSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)
+	day1 := time.Date(2026, time.May, 1, 8, 0, 0, 0, time.UTC)
+	dataDir, telMgr, _, coldMgr, remote := setupColdEnv(t, now)
+
+	// 1. ensureDataKey MUST fail (never overwrite key) on transient DB errors.
+	badMgr := New(Config{
+		DataDir: dataDir,
+		MainStore: &failingSystemSettingStore{
+			sys: &failingSystemStore{err: errors.New("database is locked")},
+		},
+		Box: coldMgr.cfg.Box,
+	})
+	if _, err := badMgr.ensureDataKey(ctx, true); err == nil || errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("expected transient DB error from ensureDataKey, got %v", err)
+	}
+
+	// 2. Per-partition HMAC key binding prevents cross-org ciphertext replay.
+	if err := telMgr.TelemetryStore().AddWAFEvents(ctx, "org_a", "alpha", []core.WAFEvent{{
+		ID: "waf_sec_1", OrgID: "org_a", ProjectID: "prj_a", ServiceID: "svc_a", EnvironmentID: "env_a",
+		At: day1, RequestID: "req_sec_1", Host: "alpha.test", Method: "GET", Action: "block",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ColdArchive.Mode = core.ColdArchiveModeLocal
+	cfg.ColdArchive.Encryption = core.ColdArchiveEncEncrypted
+	if err := coldMgr.RunOrgArchive(ctx, "org_a", "alpha", cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	parts, err := coldMgr.ListOrgPartitions(ctx, "org_a", "alpha", DatasetWAFEvents)
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("ListOrgPartitions alpha = %+v err=%v", parts, err)
+	}
+	srcFile := partitionLocalPath(dataDir, "alpha", DatasetWAFEvents, "2026-05-01", parts[0].Part)
+	cipherBytes, err := os.ReadFile(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replay alpha's encrypted partition into beta's directory and manifest claiming org_b.
+	dstFile := partitionLocalPath(dataDir, "beta", DatasetWAFEvents, "2026-05-01", parts[0].Part)
+	if err := os.MkdirAll(filepath.Dir(dstFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstFile, cipherBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	forgedPart := parts[0]
+	forgedPart.OrgID = "org_b"
+	forgedPart.OrgSlug = "beta"
+	if err := saveManifest(dataDir, &OrgManifest{
+		Version:    manifestVersion,
+		OrgID:      "org_b",
+		OrgSlug:    "beta",
+		UpdatedAt:  now,
+		Watermarks: map[string]int64{},
+		Partitions: []core.ColdArchivePartition{forgedPart},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := coldMgr.ExportPartition(ctx, "org_b", "beta", DatasetWAFEvents, "2026-05-01", forgedPart.Part, true, &out); err == nil {
+		t.Fatal("expected decryption failure when org_a ciphertext is replayed under org_b")
+	}
+
+	// 3. loadManifest rejects existing manifest with empty org_id.
+	emptyOrgManifestPath := manifestPath(dataDir, "emptyorg")
+	if err := os.MkdirAll(filepath.Dir(emptyOrgManifestPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyOrgManifestPath, []byte(`{"version":1,"org_id":"","org_slug":"emptyorg","watermarks":{},"partitions":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadManifest(dataDir, "org_x", "emptyorg"); err == nil {
+		t.Fatal("expected loadManifest to reject existing manifest with empty org_id")
+	}
+
+	// 4. SyncDownOrg rejects path traversal, wrong org_id, and forged remote_key in remote manifest.
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3
+	badManifests := []OrgManifest{
+		{
+			Version: 1, OrgID: "org_wrong", OrgSlug: "gamma",
+			Partitions: []core.ColdArchivePartition{},
+		},
+		{
+			Version: 1, OrgID: "org_g", OrgSlug: "gamma",
+			Partitions: []core.ColdArchivePartition{{
+				OrgID: "org_g", OrgSlug: "gamma", Dataset: DatasetWAFEvents,
+				DayUTC: "2026-05-01", Part: "../../../etc/passwd",
+				SHA256: parts[0].SHA256, RemoteSynced: true,
+				RemoteKey: partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "gamma", DatasetWAFEvents, "2026-05-01", "part-0001.parquet"),
+			}},
+		},
+		{
+			Version: 1, OrgID: "org_g", OrgSlug: "gamma",
+			Partitions: []core.ColdArchivePartition{{
+				OrgID: "org_g", OrgSlug: "gamma", Dataset: DatasetWAFEvents,
+				DayUTC: "2026-05-01", Part: "part-0001.parquet",
+				SHA256: parts[0].SHA256, RemoteSynced: true,
+				RemoteKey: "cold/orgs/alpha/waf-events/dt=2026-05-01/part-0001.parquet",
+			}},
+		},
+	}
+	for idx, bm := range badManifests {
+		raw, _ := json.Marshal(bm)
+		remote.mu.Lock()
+		remote.objects[manifestRemoteKey(cfg.ColdArchive.S3.Prefix, "gamma")] = raw
+		remote.mu.Unlock()
+		if _, err := coldMgr.SyncDownOrg(ctx, "org_g", "gamma", cfg); err == nil {
+			t.Fatalf("case %d: expected SyncDownOrg to reject malicious remote manifest", idx)
+		}
+	}
+
+	// 5. SSRF guard blocks private/loopback/metadata IPs on S3 transport.
+	for _, addr := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.5", "192.168.1.1", "::1"} {
+		ip := netip.MustParseAddr(addr)
+		if !blockedColdS3IP(ip, nil) {
+			t.Fatalf("expected private/non-public IP %s to be blocked", addr)
+		}
+	}
+	if blockedColdS3IP(netip.MustParseAddr("1.1.1.1"), nil) {
+		t.Fatal("expected public IP 1.1.1.1 to be allowed")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -178,27 +179,35 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 		return norm, err
 	}
 
-	hasCreds := false
-	if cb, cerr := m.cfg.MainStore.System().SystemSetting(ctx, coldS3CredsKey); cerr == nil && len(cb) > 0 {
-		var rec sealedCredsRecord
-		if json.Unmarshal(cb, &rec) == nil && rec.CipherB64 != "" {
-			hasCreds = true
-		}
-	}
+	prevCfg, _ := m.Settings(ctx)
+	hasCreds := prevCfg.ColdArchive.S3.CredentialsConfigured
 
 	ak := strings.TrimSpace(in.S3AccessKey)
 	sk := strings.TrimSpace(in.S3SecretKey)
 	st := strings.TrimSpace(in.S3SessionToken)
 
+	// Validate all credential & endpoint invariants BEFORE performing any DB write or delete.
+	if !in.ClearS3Credentials && (ak != "" || sk != "") && (ak == "" || sk == "") {
+		return norm, fmt.Errorf("both s3_access_key and s3_secret_key are required: %w", core.ErrInvalid)
+	}
+	// Prevent credential exfiltration by changing the S3 endpoint while reusing sealed keys.
+	if hasCreds && !in.ClearS3Credentials && ak == "" && sk == "" &&
+		prevCfg.ColdArchive.S3.Endpoint != "" && norm.ColdArchive.S3.Endpoint != "" &&
+		!strings.EqualFold(prevCfg.ColdArchive.S3.Endpoint, norm.ColdArchive.S3.Endpoint) {
+		return norm, fmt.Errorf("re-enter S3 credentials when changing cold_archive.s3.endpoint: %w", core.ErrInvalid)
+	}
+	nextHasCreds := hasCreds
 	if in.ClearS3Credentials {
-		if err := m.cfg.MainStore.System().DeleteSystemSetting(ctx, coldS3CredsKey); err != nil && !errors.Is(err, core.ErrNotFound) {
-			return norm, err
-		}
-		hasCreds = false
-	} else if ak != "" || sk != "" {
-		if ak == "" || sk == "" {
-			return norm, fmt.Errorf("both s3_access_key and s3_secret_key are required: %w", core.ErrInvalid)
-		}
+		nextHasCreds = false
+	} else if ak != "" && sk != "" {
+		nextHasCreds = true
+	}
+	if (norm.ColdArchive.Mode == core.ColdArchiveModeS3 || norm.ColdArchive.Mode == core.ColdArchiveModeS3Only) && !nextHasCreds {
+		return norm, fmt.Errorf("cold_archive S3 credentials are required for %s mode: %w", norm.ColdArchive.Mode, core.ErrInvalid)
+	}
+
+	var sealedRec []byte
+	if !in.ClearS3Credentials && ak != "" && sk != "" {
 		if m.cfg.Box == nil {
 			return norm, errors.New("telemetry: secrets box unavailable")
 		}
@@ -211,26 +220,24 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 		if err != nil {
 			return norm, fmt.Errorf("seal cold archive credentials: %w", err)
 		}
-		last4 := ak
-		if len(last4) > 4 {
-			last4 = last4[len(last4)-4:]
-		}
-		recBytes, err := json.Marshal(sealedCredsRecord{
+		sealedRec, err = json.Marshal(sealedCredsRecord{
 			CipherB64: base64.StdEncoding.EncodeToString(ct),
 			NonceB64:  base64.StdEncoding.EncodeToString(nonce),
-			Last4:     last4,
+			Last4:     secrets.Last4(ak),
 		})
 		if err != nil {
 			return norm, err
 		}
-		if err := m.cfg.MainStore.System().PutSystemSetting(ctx, coldS3CredsKey, recBytes); err != nil {
-			return norm, err
-		}
-		hasCreds = true
 	}
 
-	if (norm.ColdArchive.Mode == core.ColdArchiveModeS3 || norm.ColdArchive.Mode == core.ColdArchiveModeS3Only) && !hasCreds {
-		return norm, fmt.Errorf("cold_archive S3 credentials are required for %s mode: %w", norm.ColdArchive.Mode, core.ErrInvalid)
+	if in.ClearS3Credentials {
+		if err := m.cfg.MainStore.System().DeleteSystemSetting(ctx, coldS3CredsKey); err != nil && !errors.Is(err, core.ErrNotFound) {
+			return norm, err
+		}
+	} else if len(sealedRec) > 0 {
+		if err := m.cfg.MainStore.System().PutSystemSetting(ctx, coldS3CredsKey, sealedRec); err != nil {
+			return norm, err
+		}
 	}
 
 	// Never persist computed credential mask flags inside the settings JSON blob.

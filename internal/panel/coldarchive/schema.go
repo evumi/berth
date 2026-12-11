@@ -30,8 +30,9 @@ const (
 )
 
 var (
-	dayUTCRegex   = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
-	partNameRegex = regexp.MustCompile(`^part-[0-9]{4,8}\.parquet(\.berth)?$`)
+	dayUTCRegex    = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+	partNameRegex  = regexp.MustCompile(`^part-[0-9]{4,8}\.parquet(\.berth)?$`)
+	sha256HexRegex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // OTelTraceRow is the Parquet schema for archived OTel traces.
@@ -95,6 +96,80 @@ func ValidatePartName(part string) error {
 	return nil
 }
 
+// ValidateSHA256Hex verifies a 64-character lowercase hexadecimal SHA-256 digest.
+func ValidateSHA256Hex(sum string) error {
+	if !sha256HexRegex.MatchString(sum) {
+		return fmt.Errorf("invalid archive sha256 digest: %w", core.ErrInvalid)
+	}
+	return nil
+}
+
+// validatePartitionMeta verifies partition metadata fields before trusting them for
+// local filesystem paths, remote S3 keys, or checksum verification.
+func validatePartitionMeta(p core.ColdArchivePartition, expectedOrgID, expectedOrgSlug string) error {
+	if p.OrgID == "" {
+		return fmt.Errorf("cold archive partition missing org_id: %w", core.ErrConflict)
+	}
+	if expectedOrgID != "" && p.OrgID != expectedOrgID {
+		return fmt.Errorf("cold archive partition org_id mismatch: %w", core.ErrConflict)
+	}
+	if p.OrgSlug != "" && expectedOrgSlug != "" && p.OrgSlug != expectedOrgSlug {
+		return fmt.Errorf("cold archive partition org_slug mismatch: %w", core.ErrConflict)
+	}
+	if err := ValidateDataset(p.Dataset); err != nil {
+		return err
+	}
+	if _, err := ValidateDayUTC(p.DayUTC); err != nil {
+		return err
+	}
+	if err := ValidatePartName(p.Part); err != nil {
+		return err
+	}
+	if err := ValidateSHA256Hex(p.SHA256); err != nil {
+		return err
+	}
+	return nil
+}
+
+// rejectSymlinkComponents ensures neither root nor any existing path component between
+// root and target is a symbolic link, preventing symlink traversal out of <DataDir>/archive.
+func rejectSymlinkComponents(root, target string) error {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("archive path escapes root: %w", core.ErrInvalid)
+	}
+	cur := cleanRoot
+	if st, err := os.Lstat(cur); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("archive root is a symlink: %w", core.ErrInvalid)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if rel == "." {
+		return nil
+	}
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		st, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink not allowed in cold archive path: %w", core.ErrInvalid)
+		}
+	}
+	return nil
+}
+
 func orgArchiveDir(dataDir, orgSlug string) string {
 	return filepath.Join(dataDir, "archive", "orgs", orgSlug)
 }
@@ -130,6 +205,9 @@ func loadManifest(dataDir, orgID, orgSlug string) (*OrgManifest, error) {
 		return nil, err
 	}
 	p := manifestPath(dataDir, orgSlug)
+	if err := rejectSymlinkComponents(filepath.Join(dataDir, "archive"), p); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return &OrgManifest{
@@ -147,15 +225,16 @@ func loadManifest(dataDir, orgID, orgSlug string) (*OrgManifest, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("parse cold archive manifest for %s: %w", orgSlug, err)
 	}
-	if m.OrgID != "" && orgID != "" && m.OrgID != orgID {
+	if m.OrgID == "" {
+		return nil, fmt.Errorf("cold archive manifest missing org_id for %s: %w", orgSlug, core.ErrConflict)
+	}
+	if orgID != "" && m.OrgID != orgID {
 		return nil, fmt.Errorf("cold archive manifest org_id mismatch for %s: %w", orgSlug, core.ErrConflict)
 	}
-	if m.OrgID == "" {
-		m.OrgID = orgID
+	if m.OrgSlug != "" && m.OrgSlug != orgSlug {
+		return nil, fmt.Errorf("cold archive manifest org_slug mismatch for %s: %w", orgSlug, core.ErrConflict)
 	}
-	if m.OrgSlug == "" {
-		m.OrgSlug = orgSlug
-	}
+	m.OrgSlug = orgSlug
 	if m.Watermarks == nil {
 		m.Watermarks = map[string]int64{}
 	}
@@ -167,6 +246,13 @@ func loadManifest(dataDir, orgID, orgSlug string) (*OrgManifest, error) {
 
 func saveManifest(dataDir string, m *OrgManifest) error {
 	if err := telemetry.ValidateOrgSlug(m.OrgSlug); err != nil {
+		return err
+	}
+	if m.OrgID == "" {
+		return fmt.Errorf("cold archive manifest missing org_id for %s: %w", m.OrgSlug, core.ErrInvalid)
+	}
+	dst := manifestPath(dataDir, m.OrgSlug)
+	if err := rejectSymlinkComponents(filepath.Join(dataDir, "archive"), dst); err != nil {
 		return err
 	}
 	dir := orgArchiveDir(dataDir, m.OrgSlug)
