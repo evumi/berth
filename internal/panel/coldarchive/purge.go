@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -49,7 +50,8 @@ func (pm purgeMatcher) matchTrace(r OTelTraceRow) bool {
 
 // scrubTrace drops a trace rooted in a deleted service, and for traces rooted in a surviving
 // service strips any child spans in SpansJSON that belonged to a deleted service (updating
-// SpanCount and ErrorSpanCount accordingly).
+// SpanCount, ErrorSpanCount, and clearing promoted error fields if no error spans remain).
+// Fails closed on malformed SpansJSON when service purges are active.
 func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bool, drop bool) {
 	if pm.matchTrace(r) {
 		return r, false, true
@@ -58,7 +60,11 @@ func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bo
 		return r, false, false
 	}
 	var rawSpans []json.RawMessage
-	if err := json.Unmarshal([]byte(r.SpansJSON), &rawSpans); err != nil || len(rawSpans) == 0 {
+	if err := json.Unmarshal([]byte(r.SpansJSON), &rawSpans); err != nil {
+		// Fail closed: cannot prove unparseable span payload contains no deleted-service spans.
+		return r, false, true
+	}
+	if len(rawSpans) == 0 {
 		return r, false, false
 	}
 	kept := make([]json.RawMessage, 0, len(rawSpans))
@@ -69,7 +75,11 @@ func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bo
 			ServiceID string `json:"service_id"`
 			Status    string `json:"status"`
 		}
-		if json.Unmarshal(raw, &hdr) == nil && hdr.ServiceID != "" && pm.services[hdr.ServiceID] {
+		if err := json.Unmarshal(raw, &hdr); err != nil {
+			removed = true
+			continue
+		}
+		if hdr.ServiceID != "" && pm.services[hdr.ServiceID] {
 			removed = true
 			continue
 		}
@@ -82,12 +92,22 @@ func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bo
 		return r, false, false
 	}
 	if len(kept) == 0 {
-		r.SpansJSON = "[]"
-	} else if enc, err := json.Marshal(kept); err == nil {
-		r.SpansJSON = string(enc)
+		return r, false, true
 	}
+	enc, err := json.Marshal(kept)
+	if err != nil {
+		return r, false, true
+	}
+	r.SpansJSON = string(enc)
 	r.SpanCount = int32(len(kept))
 	r.ErrorSpanCount = errCount
+	if errCount == 0 {
+		if r.Status == "error" {
+			r.Status = "ok"
+		}
+		r.ErrorType = ""
+		r.ErrorMessage = ""
+	}
 	return r, true, false
 }
 
@@ -118,6 +138,30 @@ func mergePendingPurges(dst *[]PendingPurge, src []PendingPurge) bool {
 	return added
 }
 
+func pendingDeleteKey(pd PendingDelete) string {
+	return pd.Dataset + "|" + pd.DayUTC + "|" + pd.Part + "|" + pd.RemoteKey
+}
+
+func mergePendingDeletes(dst *[]PendingDelete, src []PendingDelete) bool {
+	if len(src) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(*dst))
+	for _, pd := range *dst {
+		seen[pendingDeleteKey(pd)] = true
+	}
+	added := false
+	for _, pd := range src {
+		k := pendingDeleteKey(pd)
+		if !seen[k] {
+			*dst = append(*dst, pd)
+			seen[k] = true
+			added = true
+		}
+	}
+	return added
+}
+
 // validateRemoteKeyScope ensures a partition's remote_key strictly belongs to (orgSlug, dataset,
 // dayUTC, part) and cannot cross tenants or traverse S3 prefixes.
 func validateRemoteKeyScope(remoteKey, prefix string, enforcePrefix bool, orgSlug, dataset, dayUTC, part string) error {
@@ -140,8 +184,9 @@ func validateRemoteKeyScope(remoteKey, prefix string, enforcePrefix bool, orgSlu
 }
 
 // nextRewrittenPartName allocates a fresh part-NNNN.parquet[.berth] filename for (dataset, dayUTC)
-// higher than every existing part sequence so rewritten partitions never overwrite live files in place.
-func nextRewrittenPartName(parts []core.ColdArchivePartition, dataset, dayUTC, oldPart string) (string, error) {
+// higher than every existing part sequence (including pending deletes) so rewritten partitions never
+// collide with or overwrite live files in place.
+func nextRewrittenPartName(parts []core.ColdArchivePartition, deletes []PendingDelete, dataset, dayUTC, oldPart string) (string, error) {
 	ext := ".parquet"
 	if strings.HasSuffix(oldPart, ".parquet.berth") {
 		ext = ".parquet.berth"
@@ -158,6 +203,13 @@ func nextRewrittenPartName(parts []core.ColdArchivePartition, dataset, dayUTC, o
 	for _, p := range parts {
 		if p.Dataset == dataset && p.DayUTC == dayUTC {
 			if n := parseSeq(p.Part); n > maxSeq {
+				maxSeq = n
+			}
+		}
+	}
+	for _, pd := range deletes {
+		if pd.Dataset == dataset && pd.DayUTC == dayUTC {
+			if n := parseSeq(pd.Part); n > maxSeq {
 				maxSeq = n
 			}
 		}
@@ -190,6 +242,33 @@ func allocatePrivateTempPath(tmpDir, pattern string) (string, error) {
 	return name, nil
 }
 
+// uploadManifestShadow serializes mf into a private temp file and uploads it to S3 BEFORE
+// committing local manifest.json, avoiding a crash window where local PendingPurges clears
+// while S3 still holds a stale pre-purge manifest.
+func (m *Manager) uploadManifestShadow(ctx context.Context, rem Remote, prefix, orgSlug string, mf *OrgManifest) error {
+	tmpDir, err := m.ensureTmpDir()
+	if err != nil {
+		return err
+	}
+	tmpPath, err := allocatePrivateTempPath(tmpDir, "manifest-sync-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmpPath)
+
+	clone := *mf
+	clone.Version = manifestVersion
+	clone.Partitions = slices.Clone(mf.Partitions)
+	b, err := json.MarshalIndent(&clone, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmpPath, b, 0o600); err != nil {
+		return err
+	}
+	return rem.UploadFile(ctx, manifestRemoteKey(prefix, orgSlug), tmpPath, "")
+}
+
 // PurgeServiceCold implements telemetry.ColdArchiveHook: durably queues serviceID for purge
 // and immediately scrubs all matching rows from local and S3/R2 cold Parquet partitions.
 func (m *Manager) PurgeServiceCold(ctx context.Context, orgID, orgSlug, serviceID string) error {
@@ -216,8 +295,8 @@ func (m *Manager) PurgeProjectCold(ctx context.Context, orgID, orgSlug, projectI
 	return m.purgeColdScope(ctx, orgID, orgSlug, projectID, svcs)
 }
 
-// FlushOrgPendingPurges retries any pending cold archive purges for orgSlug (for example after
-// a transient S3 outage or right before a scheduled DR backup).
+// FlushOrgPendingPurges retries any pending cold archive purges or superseded-part deletes for
+// orgSlug (for example after a transient S3 outage or right before a scheduled DR backup).
 func (m *Manager) FlushOrgPendingPurges(ctx context.Context, orgID, orgSlug string) error {
 	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
 		return err
@@ -232,14 +311,16 @@ func (m *Manager) FlushOrgPendingPurges(ctx context.Context, orgID, orgSlug stri
 	if err != nil {
 		return err
 	}
-	if len(mf.PendingPurges) == 0 {
+	if len(mf.PendingPurges) == 0 && len(mf.PendingDeletes) == 0 {
 		return nil
 	}
 	var cfg core.TelemetryPlatform
 	if m.cfg.Telemetry != nil {
-		if c, cerr := m.cfg.Telemetry.Settings(ctx); cerr == nil {
-			cfg = c
+		c, cerr := m.cfg.Telemetry.Settings(ctx)
+		if cerr != nil {
+			return cerr
 		}
+		cfg = c
 	}
 	return m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, m.cfg.Now().UTC())
 }
@@ -251,9 +332,82 @@ func (m *Manager) purgeColdScope(ctx context.Context, orgID, orgSlug, projectID 
 	unlock := m.lockOrg(orgSlug)
 	defer unlock()
 
-	if _, err := os.Stat(manifestPath(m.cfg.DataDir, orgSlug)); errors.Is(err, os.ErrNotExist) {
-		return nil
+	var cfg core.TelemetryPlatform
+	if m.cfg.Telemetry != nil {
+		c, cerr := m.cfg.Telemetry.Settings(ctx)
+		if cerr != nil {
+			return cerr
+		}
+		cfg = c
 	}
+	s3Mode := cfg.ColdArchive.Mode == core.ColdArchiveModeS3 || cfg.ColdArchive.Mode == core.ColdArchiveModeS3Only
+
+	_, statErr := os.Stat(manifestPath(m.cfg.DataDir, orgSlug))
+	if errors.Is(statErr, os.ErrNotExist) {
+		if !s3Mode {
+			return nil
+		}
+		// After a DR restore (before sync-down), local manifest.json may be absent while S3 still
+		// holds cold partitions. Pull remote manifest if present, or seed local PendingPurges so
+		// deleted service rows are scrubbed on sync-down and sweeps.
+		var mf *OrgManifest
+		if rem, rerr := m.openRemote(ctx, cfg); rerr == nil && rem != nil {
+			if rc, derr := rem.Download(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug)); derr == nil {
+				raw, rdErr := io.ReadAll(io.LimitReader(rc, maxRemoteManifestLen+1))
+				_ = rc.Close()
+				if rdErr == nil && int64(len(raw)) <= maxRemoteManifestLen {
+					var parsed OrgManifest
+					if json.Unmarshal(raw, &parsed) == nil && parsed.OrgID == orgID && (parsed.OrgSlug == "" || parsed.OrgSlug == orgSlug) {
+						parsed.OrgSlug = orgSlug
+						if parsed.Watermarks == nil {
+							parsed.Watermarks = map[string]int64{}
+						}
+						valid := true
+						for i := range parsed.Partitions {
+							parsed.Partitions[i].LocalPresent = false
+							if err := validatePartitionMeta(parsed.Partitions[i], orgID, orgSlug); err != nil {
+								valid = false
+								break
+							}
+						}
+						if valid {
+							mf = &parsed
+						}
+					}
+				}
+			} else if errors.Is(derr, core.ErrNotFound) {
+				// Confirmed: neither local nor remote manifest exists for this org.
+				return nil
+			}
+		}
+		if mf == nil {
+			mf = &OrgManifest{
+				Version:    manifestVersion,
+				OrgID:      orgID,
+				OrgSlug:    orgSlug,
+				Watermarks: map[string]int64{},
+				Partitions: []core.ColdArchivePartition{},
+			}
+		}
+		now := m.cfg.Now().UTC()
+		var incoming []PendingPurge
+		for _, sid := range serviceIDs {
+			incoming = append(incoming, PendingPurge{ServiceID: sid, RequestedAt: now})
+		}
+		if projectID != "" {
+			incoming = append(incoming, PendingPurge{ProjectID: projectID, RequestedAt: now})
+		}
+		mergePendingPurges(&mf.PendingPurges, incoming)
+		mf.UpdatedAt = now
+		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+			return err
+		}
+		return m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, now)
+	}
+	if statErr != nil {
+		return statErr
+	}
+
 	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
 	if err != nil {
 		return err
@@ -272,24 +426,116 @@ func (m *Manager) purgeColdScope(ctx context.Context, orgID, orgSlug, projectID 
 			return err
 		}
 	}
-
-	var cfg core.TelemetryPlatform
-	if m.cfg.Telemetry != nil {
-		if c, cerr := m.cfg.Telemetry.Settings(ctx); cerr == nil {
-			cfg = c
-		}
-	}
 	return m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, now)
 }
 
+// drainPendingDeletesLocked removes superseded local files and remote S3 objects recorded in
+// mf.PendingDeletes. Any entry whose deletion fails remains in mf.PendingDeletes so retries
+// finish cleanly without ever orphaning un-purged files or breaking cold backups.
+func (m *Manager) drainPendingDeletesLocked(
+	ctx context.Context,
+	orgSlug string,
+	mf *OrgManifest,
+	cfg core.TelemetryPlatform,
+	getRemote func() (Remote, error),
+	now time.Time,
+) (incomplete bool, firstErr error) {
+	if len(mf.PendingDeletes) == 0 {
+		return false, nil
+	}
+	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
+	enforcePrefix := cfg.ColdArchive.S3.Endpoint != ""
+	var remaining []PendingDelete
+	changed := false
+
+	for _, pd := range mf.PendingDeletes {
+		if err := validatePendingDelete(pd, orgSlug); err != nil {
+			remaining = append(remaining, pd)
+			incomplete = true
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if pd.RemoteKey != "" {
+			if err := validateRemoteKeyScope(pd.RemoteKey, cfg.ColdArchive.S3.Prefix, enforcePrefix, orgSlug, pd.Dataset, pd.DayUTC, pd.Part); err != nil {
+				remaining = append(remaining, pd)
+				incomplete = true
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			rem, rerr := getRemote()
+			if rerr != nil || rem == nil {
+				if rerr == nil {
+					rerr = errors.New("cold archive remote S3 unavailable for superseded part cleanup")
+				}
+				remaining = append(remaining, pd)
+				incomplete = true
+				if firstErr == nil {
+					firstErr = rerr
+				}
+				continue
+			}
+			if err := rem.Remove(ctx, pd.RemoteKey); err != nil && !errors.Is(err, core.ErrNotFound) {
+				remaining = append(remaining, pd)
+				incomplete = true
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			pd.RemoteKey = ""
+			changed = true
+		}
+		if pd.LocalPresent {
+			lp := partitionLocalPath(m.cfg.DataDir, orgSlug, pd.Dataset, pd.DayUTC, pd.Part)
+			if err := rejectSymlinkComponents(archiveRoot, lp); err != nil {
+				remaining = append(remaining, pd)
+				incomplete = true
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if err := os.Remove(lp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				remaining = append(remaining, pd)
+				incomplete = true
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			_ = os.Remove(filepath.Dir(lp))
+			pd.LocalPresent = false
+			changed = true
+		}
+	}
+	if changed {
+		mf.PendingDeletes = remaining
+		mf.UpdatedAt = now
+		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+			incomplete = true
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return incomplete, firstErr
+}
+
 // processPendingPurgesLocked rewrites or deletes every cold archive partition containing rows
-// matching mf.PendingPurges. Callers must hold m.lockOrg(orgSlug).
+// matching mf.PendingPurges and drains mf.PendingDeletes. Callers must hold m.lockOrg(orgSlug).
 //
 // Crash-safety invariants:
-//   - Case B (mixed rewrite) writes a NEW part-NNNN file (new derived key & S3 key), atomically
-//     saves manifest.json pointing to the new part, and only then removes the superseded old part.
+//   - Case B (mixed rewrite) writes a NEW part-NNNN file (new derived key & S3 key), records the
+//     superseded old part in mf.PendingDeletes in the SAME atomic saveManifest that switches to
+//     newPart, and then drains PendingDeletes (retaining failed deletes for durable retry).
 //   - Case A (exclusive delete) saves manifest.json per removed partition, and treats confirmed
 //     local+remote NotFound during a pending purge retry as already deleted.
+//   - In S3 mode, the cleared manifest is uploaded to S3 from a shadow file BEFORE clearing local
+//     PendingPurges so a crash never leaves S3 with a stale pre-purge manifest.
 func (m *Manager) processPendingPurgesLocked(
 	ctx context.Context,
 	orgID, orgSlug string,
@@ -298,32 +544,64 @@ func (m *Manager) processPendingPurgesLocked(
 	now time.Time,
 ) error {
 	matcher := newPurgeMatcher(mf.PendingPurges)
-	if matcher.empty() {
+	if matcher.empty() && len(mf.PendingDeletes) == 0 {
 		return nil
 	}
 	s3Mode := cfg.ColdArchive.Mode == core.ColdArchiveModeS3 || cfg.ColdArchive.Mode == core.ColdArchiveModeS3Only
-	if len(mf.Partitions) == 0 {
-		savedPending := slices.Clone(mf.PendingPurges)
-		mf.PendingPurges = nil
-		mf.UpdatedAt = now
-		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
-			return err
+
+	var remote Remote
+	var remoteAttempted bool
+	var remoteInitErr error
+	getRemote := func() (Remote, error) {
+		if !remoteAttempted {
+			remoteAttempted = true
+			remote, remoteInitErr = m.openRemote(ctx, cfg)
 		}
+		return remote, remoteInitErr
+	}
+
+	var firstErr error
+	recordErr := func(e error) {
+		if e != nil && firstErr == nil {
+			firstErr = e
+		}
+	}
+	delIncomplete, delErr := m.drainPendingDeletesLocked(ctx, orgSlug, mf, cfg, getRemote, now)
+	recordErr(delErr)
+
+	if matcher.empty() {
+		if !delIncomplete && s3Mode {
+			if rem, rerr := getRemote(); rerr == nil && rem != nil {
+				_ = m.uploadManifestShadow(ctx, rem, cfg.ColdArchive.S3.Prefix, orgSlug, mf)
+			}
+		}
+		return firstErr
+	}
+
+	if len(mf.Partitions) == 0 {
+		if delIncomplete {
+			return firstErr
+		}
+		cleared := *mf
+		cleared.PendingPurges = nil
+		cleared.PendingDeletes = nil
+		cleared.UpdatedAt = now
 		if s3Mode {
-			if rem, err := m.openRemote(ctx, cfg); err != nil || rem == nil {
-				mf.PendingPurges = savedPending
-				_ = saveManifest(m.cfg.DataDir, mf)
-				if err != nil {
-					return err
+			rem, rerr := getRemote()
+			if rerr != nil || rem == nil {
+				if rerr == nil {
+					rerr = errors.New("cold archive remote S3 unavailable for manifest sync")
 				}
-				return errors.New("cold archive remote S3 unavailable for manifest sync")
-			} else if err := rem.UploadFile(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), ""); err != nil {
-				mf.PendingPurges = savedPending
-				_ = saveManifest(m.cfg.DataDir, mf)
+				return rerr
+			}
+			if err := m.uploadManifestShadow(ctx, rem, cfg.ColdArchive.S3.Prefix, orgSlug, &cleared); err != nil {
 				return err
 			}
 		}
-		return nil
+		mf.PendingPurges = nil
+		mf.PendingDeletes = nil
+		mf.UpdatedAt = now
+		return saveManifest(m.cfg.DataDir, mf)
 	}
 
 	tmpDir, err := m.ensureTmpDir()
@@ -351,17 +629,6 @@ func (m *Manager) processPendingPurgesLocked(
 		}
 	}()
 
-	var remote Remote
-	var remoteAttempted bool
-	var remoteInitErr error
-	getRemote := func() (Remote, error) {
-		if !remoteAttempted {
-			remoteAttempted = true
-			remote, remoteInitErr = m.openRemote(ctx, cfg)
-		}
-		return remote, remoteInitErr
-	}
-
 	parts := slices.Clone(mf.Partitions)
 	deleted := make([]bool, len(parts))
 	rebuildParts := func() []core.ColdArchivePartition {
@@ -376,13 +643,7 @@ func (m *Manager) processPendingPurgesLocked(
 
 	enforcePrefix := cfg.ColdArchive.S3.Endpoint != ""
 	dirty := false
-	incomplete := false
-	var firstErr error
-	recordErr := func(e error) {
-		if e != nil && firstErr == nil {
-			firstErr = e
-		}
-	}
+	incomplete := delIncomplete
 
 	for i := range parts {
 		p := parts[i]
@@ -431,8 +692,6 @@ func (m *Manager) processPendingPurgesLocked(
 			clear(oldPartKey)
 			_ = plainTmp.Close()
 			_ = os.Remove(plainPath)
-			// If both local and remote confirm NotFound (e.g. crash between Case A delete and
-			// saveManifest), drop the ghost entry cleanly instead of pinning pending_purges forever.
 			if errors.Is(serr, core.ErrNotFound) || errors.Is(serr, os.ErrNotExist) {
 				if _, lerr := os.Stat(oldLocalPath); errors.Is(lerr, os.ErrNotExist) {
 					deleted[i] = true
@@ -528,7 +787,11 @@ func (m *Manager) processPendingPurgesLocked(
 				}
 			}
 			if p.LocalPresent {
-				_ = os.Remove(oldLocalPath)
+				if err := os.Remove(oldLocalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					incomplete = true
+					recordErr(err)
+					continue
+				}
 				_ = os.Remove(filepath.Dir(oldLocalPath))
 			}
 			deleted[i] = true
@@ -546,7 +809,8 @@ func (m *Manager) processPendingPurgesLocked(
 		}
 
 		// Case B: partial rewrite — allocate a NEW part-NNNN filename with its own derived key
-		// and remote key, atomically commit manifest.json, and only then delete the superseded part.
+		// and remote key, record old part in PendingDeletes inside the atomic manifest swap,
+		// and drain PendingDeletes so superseded files are never orphaned on crash or S3 error.
 		if p.RemoteSynced && p.RemoteKey != "" {
 			if err := validateRemoteKeyScope(p.RemoteKey, cfg.ColdArchive.S3.Prefix, enforcePrefix, orgSlug, p.Dataset, p.DayUTC, p.Part); err != nil {
 				_ = os.Remove(plainPath)
@@ -555,7 +819,7 @@ func (m *Manager) processPendingPurgesLocked(
 				continue
 			}
 		}
-		newPart, err := nextRewrittenPartName(parts, p.Dataset, p.DayUTC, p.Part)
+		newPart, err := nextRewrittenPartName(parts, mf.PendingDeletes, p.Dataset, p.DayUTC, p.Part)
 		if err != nil {
 			_ = os.Remove(plainPath)
 			incomplete = true
@@ -706,9 +970,21 @@ func (m *Manager) processPendingPurgesLocked(
 		updatedP.MaxTime = maxT
 		parts[i] = updatedP
 		mf.Partitions = rebuildParts()
+		var oldRemoteToDelete string
+		if oldP.RemoteSynced && oldP.RemoteKey != "" && oldP.RemoteKey != newRemoteKey {
+			oldRemoteToDelete = oldP.RemoteKey
+		}
+		if oldP.LocalPresent || oldRemoteToDelete != "" {
+			mergePendingDeletes(&mf.PendingDeletes, []PendingDelete{{
+				Dataset:      oldP.Dataset,
+				DayUTC:       oldP.DayUTC,
+				Part:         oldP.Part,
+				LocalPresent: oldP.LocalPresent,
+				RemoteKey:    oldRemoteToDelete,
+			}})
+		}
 		mf.UpdatedAt = now
 		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
-			// Roll back manifest slot and remove staged new files; old part remains intact.
 			parts[i] = oldP
 			mf.Partitions = rebuildParts()
 			if oldP.LocalPresent {
@@ -722,26 +998,21 @@ func (m *Manager) processPendingPurgesLocked(
 			continue
 		}
 
-		// Manifest now safely points to newPart; remove superseded old local & remote files.
-		if oldP.LocalPresent {
-			_ = os.Remove(oldLocalPath)
+		// Manifest now safely points to newPart and durably tracks oldP in PendingDeletes; drain now.
+		drainInc, drainErr := m.drainPendingDeletesLocked(ctx, orgSlug, mf, cfg, getRemote, now)
+		if drainInc {
+			incomplete = true
 		}
-		if uploadedRemote != nil && oldP.RemoteKey != "" && oldP.RemoteKey != newRemoteKey {
-			if err := uploadedRemote.Remove(ctx, oldP.RemoteKey); err != nil {
-				m.cfg.Log.Warn("cold archive cleanup superseded remote part failed", "org", orgSlug, "key", oldP.RemoteKey, "err", err)
-			}
-		}
+		recordErr(drainErr)
 		dirty = true
 	}
 
 	mf.Partitions = rebuildParts()
-	if !incomplete {
-		savedPending := slices.Clone(mf.PendingPurges)
-		mf.PendingPurges = nil
-		mf.UpdatedAt = now
-		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
-			return err
-		}
+	if !incomplete && len(mf.PendingDeletes) == 0 {
+		cleared := *mf
+		cleared.PendingPurges = nil
+		cleared.PendingDeletes = nil
+		cleared.UpdatedAt = now
 		if s3Mode {
 			rem, rerr := getRemote()
 			if rerr != nil || rem == nil {
@@ -749,17 +1020,24 @@ func (m *Manager) processPendingPurgesLocked(
 					rerr = errors.New("cold archive remote S3 unavailable for manifest sync")
 				}
 				recordErr(rerr)
-				mf.PendingPurges = savedPending
-				_ = saveManifest(m.cfg.DataDir, mf)
-			} else if err := rem.UploadFile(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), ""); err != nil {
-				recordErr(err)
-				mf.PendingPurges = savedPending
-				_ = saveManifest(m.cfg.DataDir, mf)
+				return firstErr
 			}
+			// Upload cleared manifest to S3 FIRST so a crash cannot clear local PendingPurges
+			// while S3 still holds a stale pre-purge manifest.
+			if err := m.uploadManifestShadow(ctx, rem, cfg.ColdArchive.S3.Prefix, orgSlug, &cleared); err != nil {
+				recordErr(err)
+				return firstErr
+			}
+		}
+		mf.PendingPurges = nil
+		mf.PendingDeletes = nil
+		mf.UpdatedAt = now
+		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+			return err
 		}
 	} else if dirty && s3Mode {
 		if rem, err := getRemote(); err == nil && rem != nil {
-			_ = rem.UploadFile(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), "")
+			_ = m.uploadManifestShadow(ctx, rem, cfg.ColdArchive.S3.Prefix, orgSlug, mf)
 		}
 	}
 	return firstErr

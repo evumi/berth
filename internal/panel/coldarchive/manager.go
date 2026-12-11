@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -249,16 +250,36 @@ func (m *Manager) DeleteOrgCold(ctx context.Context, orgSlug string) error {
 		return err
 	}
 	unlock := m.lockOrg(orgSlug)
-	defer unlock()
+	defer func() {
+		unlock()
+		m.mu.Lock()
+		delete(m.orgLocks, orgSlug)
+		m.mu.Unlock()
+	}()
 
-	// Best-effort remote deletion if S3 configured.
+	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
+	orgDir := orgArchiveDir(m.cfg.DataDir, orgSlug)
+	if err := rejectSymlinkComponents(archiveRoot, orgDir); err != nil {
+		return err
+	}
+
+	// Best-effort remote deletion if S3 configured (strictly validated against org scope).
 	if m.cfg.Telemetry != nil {
 		if cfg, err := m.cfg.Telemetry.Settings(ctx); err == nil && (cfg.ColdArchive.Mode == core.ColdArchiveModeS3 || cfg.ColdArchive.Mode == core.ColdArchiveModeS3Only) {
 			if mf, err := loadManifest(m.cfg.DataDir, "", orgSlug); err == nil && mf != nil {
 				if remote, err := m.openRemote(ctx, cfg); err == nil && remote != nil {
 					for _, p := range mf.Partitions {
 						if p.RemoteSynced && p.RemoteKey != "" {
-							_ = remote.Remove(ctx, p.RemoteKey)
+							if validateRemoteKeyScope(p.RemoteKey, cfg.ColdArchive.S3.Prefix, true, orgSlug, p.Dataset, p.DayUTC, p.Part) == nil {
+								_ = remote.Remove(ctx, p.RemoteKey)
+							}
+						}
+					}
+					for _, pd := range mf.PendingDeletes {
+						if pd.RemoteKey != "" {
+							if validateRemoteKeyScope(pd.RemoteKey, cfg.ColdArchive.S3.Prefix, true, orgSlug, pd.Dataset, pd.DayUTC, pd.Part) == nil {
+								_ = remote.Remove(ctx, pd.RemoteKey)
+							}
 						}
 					}
 					_ = remote.Remove(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug))
@@ -266,7 +287,7 @@ func (m *Manager) DeleteOrgCold(ctx context.Context, orgSlug string) error {
 			}
 		}
 	}
-	return os.RemoveAll(orgArchiveDir(m.cfg.DataDir, orgSlug))
+	return os.RemoveAll(orgDir)
 }
 
 func (m *Manager) openRemote(ctx context.Context, cfg core.TelemetryPlatform) (Remote, error) {
@@ -309,11 +330,12 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	if err != nil {
 		return err
 	}
-	if len(mf.PendingPurges) > 0 {
+	if len(mf.PendingPurges) > 0 || len(mf.PendingDeletes) > 0 {
 		if perr := m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, now); perr != nil {
 			m.cfg.Log.Warn("cold archive pending purge retry incomplete", "org", orgSlug, "err", perr)
 		}
 	}
+	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
 	dirty := false
 
 	var encryptKey []byte
@@ -416,15 +438,26 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 		} else if remote != nil {
 			remoteDirty := false
 			lostIdx := map[int]bool{}
+			var s3OnlyCleanup []string
 			for i := range mf.Partitions {
 				p := &mf.Partitions[i]
 				if p.RemoteSynced || !p.LocalPresent {
 					continue
 				}
 				localPath := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+				if err := rejectSymlinkComponents(archiveRoot, localPath); err != nil {
+					remoteErr = err
+					m.cfg.Log.Warn("cold archive symlink rejected before S3 upload", "org", orgSlug, "dataset", p.Dataset, "day", p.DayUTC, "err", err)
+					break
+				}
 				if _, statErr := os.Stat(localPath); errors.Is(statErr, os.ErrNotExist) {
 					m.cfg.Log.Warn("cold archive local file missing before S3 upload; dropping stale manifest entry so day can re-archive",
 						"org", orgSlug, "dataset", p.Dataset, "day", p.DayUTC, "part", p.Part)
+					if dt, derr := ValidateDayUTC(p.DayUTC); derr == nil {
+						if cur, ok := minUnarchivedDay[p.Dataset]; !ok || dt.Unix() < cur {
+							minUnarchivedDay[p.Dataset] = dt.Unix()
+						}
+					}
 					lostIdx[i] = true
 					remoteDirty = true
 					dirty = true
@@ -433,6 +466,11 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				key := partitionRemoteKey(ca.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
 				if err := remote.UploadFile(ctx, key, localPath, p.SHA256); err != nil {
 					if errors.Is(err, os.ErrNotExist) {
+						if dt, derr := ValidateDayUTC(p.DayUTC); derr == nil {
+							if cur, ok := minUnarchivedDay[p.Dataset]; !ok || dt.Unix() < cur {
+								minUnarchivedDay[p.Dataset] = dt.Unix()
+							}
+						}
 						lostIdx[i] = true
 						remoteDirty = true
 						dirty = true
@@ -445,9 +483,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				p.RemoteKey = key
 				p.RemoteSynced = true
 				if ca.Mode == core.ColdArchiveModeS3Only {
-					if err := os.Remove(localPath); err == nil || errors.Is(err, os.ErrNotExist) {
-						p.LocalPresent = false
-					}
+					s3OnlyCleanup = append(s3OnlyCleanup, p.Dataset+"|"+p.DayUTC+"|"+p.Part)
 				}
 				remoteDirty = true
 				dirty = true
@@ -462,12 +498,45 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				mf.Partitions = kept
 			}
 			if remoteDirty {
+				// Persist RemoteSynced: true BEFORE deleting s3_only local copies so a crash
+				// never leaves an uploaded object missing from manifest.json.
 				mf.UpdatedAt = now
 				if err := saveManifest(m.cfg.DataDir, mf); err != nil {
 					return err
 				}
+				if len(s3OnlyCleanup) > 0 {
+					cleanupSet := make(map[string]bool, len(s3OnlyCleanup))
+					for _, k := range s3OnlyCleanup {
+						cleanupSet[k] = true
+					}
+					cleaned := false
+					for i := range mf.Partitions {
+						p := &mf.Partitions[i]
+						if !cleanupSet[p.Dataset+"|"+p.DayUTC+"|"+p.Part] || !p.LocalPresent {
+							continue
+						}
+						lp := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+						if rejectSymlinkComponents(archiveRoot, lp) == nil {
+							if err := os.Remove(lp); err == nil || errors.Is(err, os.ErrNotExist) {
+								p.LocalPresent = false
+								cleaned = true
+							}
+						}
+					}
+					if cleaned {
+						mf.UpdatedAt = now
+						if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+							return err
+						}
+					}
+				}
 				// Mirror updated manifest.json to S3 so remote bucket is self-describing for DR.
-				_ = remote.UploadFile(ctx, manifestRemoteKey(ca.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), "")
+				if err := remote.UploadFile(ctx, manifestRemoteKey(ca.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), ""); err != nil {
+					m.cfg.Log.Warn("cold archive remote manifest sync failed", "org", orgSlug, "err", err)
+					if remoteErr == nil {
+						remoteErr = err
+					}
+				}
 			}
 		}
 	}
@@ -501,12 +570,23 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	for _, p := range mf.Partitions {
 		if p.DayUTC < cutoffDay {
 			if p.LocalPresent {
-				if err := os.Remove(partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)); err == nil || errors.Is(err, os.ErrNotExist) {
+				lp := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+				if err := rejectSymlinkComponents(archiveRoot, lp); err != nil {
+					m.cfg.Log.Warn("cold archive symlink rejected on expiry delete", "org", orgSlug, "err", err)
+					kept = append(kept, p)
+					continue
+				}
+				if err := os.Remove(lp); err == nil || errors.Is(err, os.ErrNotExist) {
 					p.LocalPresent = false
 					dirty = true
 				}
 			}
 			if p.RemoteSynced && p.RemoteKey != "" {
+				if err := validateRemoteKeyScope(p.RemoteKey, ca.S3.Prefix, true, orgSlug, p.Dataset, p.DayUTC, p.Part); err != nil {
+					m.cfg.Log.Warn("cold archive remote_key scope mismatch on expiry delete", "org", orgSlug, "err", err)
+					kept = append(kept, p)
+					continue
+				}
 				if remote == nil {
 					// Keep metadata entry so remote object deletion retries when S3 is reachable.
 					kept = append(kept, p)
@@ -552,10 +632,14 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				}
 				p := &mf.Partitions[i]
 				if p.LocalPresent && p.RemoteSynced {
-					_ = os.Remove(partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part))
-					p.LocalPresent = false
-					localTotal -= p.SizeBytes
-					dirty = true
+					lp := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+					if rejectSymlinkComponents(archiveRoot, lp) == nil {
+						if err := os.Remove(lp); err == nil || errors.Is(err, os.ErrNotExist) {
+							p.LocalPresent = false
+							localTotal -= p.SizeBytes
+							dirty = true
+						}
+					}
 				}
 			}
 			// Pass 2: ONLY in local-only mode + fifo_with_alert, evict oldest local partitions.
@@ -570,10 +654,14 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 					}
 					p := &mf.Partitions[i]
 					if p.LocalPresent && !p.RemoteSynced {
-						_ = os.Remove(partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part))
-						localTotal -= p.SizeBytes
-						drop[i] = true
-						dirty = true
+						lp := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+						if rejectSymlinkComponents(archiveRoot, lp) == nil {
+							if err := os.Remove(lp); err == nil || errors.Is(err, os.ErrNotExist) {
+								localTotal -= p.SizeBytes
+								drop[i] = true
+								dirty = true
+							}
+						}
 					}
 				}
 				if len(drop) > 0 {
@@ -595,7 +683,12 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			return err
 		}
 		if remote != nil {
-			_ = remote.UploadFile(ctx, manifestRemoteKey(ca.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), "")
+			if err := remote.UploadFile(ctx, manifestRemoteKey(ca.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), ""); err != nil {
+				m.cfg.Log.Warn("cold archive remote manifest sync failed", "org", orgSlug, "err", err)
+				if remoteErr == nil {
+					remoteErr = err
+				}
+			}
 		}
 	}
 	return remoteErr
@@ -941,11 +1034,80 @@ func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string
 }
 
 // materializePlainParquet writes a decrypted temporary Parquet file under <DataDir>/archive/.tmp
-// for single-day lookups and returns its path plus a cleanup function.
+// directly (1 temp file, avoiding double rewrite during PendingPurges) for single-day lookups,
+// whose callers already filter rows with pm.
 func (m *Manager) materializePlainParquet(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string) (string, func(), error) {
-	_, tmpPath, _, cleanup, err := m.ExportPartitionToFile(ctx, orgID, orgSlug, dataset, dayUTC, partName, true)
+	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
+		return "", nil, err
+	}
+	if err := ValidateDataset(dataset); err != nil {
+		return "", nil, err
+	}
+	if _, err := ValidateDayUTC(dayUTC); err != nil {
+		return "", nil, err
+	}
+	if partName != "" {
+		if err := ValidatePartName(partName); err != nil {
+			return "", nil, err
+		}
+	}
+	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
 	if err != nil {
 		return "", nil, err
+	}
+	var target *core.ColdArchivePartition
+	for i := range mf.Partitions {
+		p := &mf.Partitions[i]
+		if p.Dataset == dataset && p.DayUTC == dayUTC && (partName == "" || p.Part == partName) {
+			target = p
+			break
+		}
+	}
+	if target == nil {
+		return "", nil, core.ErrNotFound
+	}
+	if target.SizeBytes > maxExportPartitionBytes {
+		return "", nil, fmt.Errorf("cold archive partition exceeds %d byte limit: %w", maxExportPartitionBytes, core.ErrInvalid)
+	}
+	var partKey []byte
+	if target.Encrypted {
+		rootKey, err := m.ensureDataKey(ctx, false)
+		if err != nil {
+			return "", nil, err
+		}
+		partKey = derivePartitionKey(rootKey, target.OrgID, target.Dataset, target.DayUTC, target.Part)
+		clear(rootKey)
+		defer clear(partKey)
+	}
+	src, err := m.openPartitionReader(ctx, orgID, orgSlug, *target)
+	if err != nil {
+		return "", nil, err
+	}
+	defer src.Close()
+
+	dir, err := m.ensureTmpDir()
+	if err != nil {
+		return "", nil, err
+	}
+	tmp, err := os.CreateTemp(dir, "lookup-*.parquet")
+	if err != nil {
+		return "", nil, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", nil, err
+	}
+	copyErr := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, tmp)
+	cerr := tmp.Close()
+	if copyErr != nil || cerr != nil {
+		cleanup()
+		if copyErr != nil {
+			return "", nil, copyErr
+		}
+		return "", nil, cerr
 	}
 	return tmpPath, cleanup, nil
 }
@@ -1118,9 +1280,28 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 		if remoteMF.OrgID != orgID || remoteMF.OrgSlug != orgSlug {
 			return 0, fmt.Errorf("remote cold archive manifest org mismatch: %w", core.ErrConflict)
 		}
+		for _, pd := range remoteMF.PendingDeletes {
+			if err := validatePendingDelete(pd, orgSlug); err != nil {
+				return 0, err
+			}
+		}
+		mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
+		mergePendingDeletes(&mf.PendingDeletes, remoteMF.PendingDeletes)
+		pendingDelParts := map[string]bool{}
+		for _, pd := range mf.PendingDeletes {
+			pendingDelParts[pd.Dataset+"|"+pd.DayUTC+"|"+pd.Part] = true
+		}
+
+		// Track days that already have a higher local part sequence so a stale remote manifest
+		// cannot resurrect a superseded earlier part (e.g. part-0001 alongside local part-0002).
 		byKey := map[string]core.ColdArchivePartition{}
+		localMaxPart := map[string]string{}
 		for _, p := range mf.Partitions {
 			byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
+			dk := p.Dataset + "|" + p.DayUTC
+			if p.Part > localMaxPart[dk] {
+				localMaxPart[dk] = p.Part
+			}
 		}
 		for _, rp := range remoteMF.Partitions {
 			if err := validatePartitionMeta(rp, orgID, orgSlug); err != nil {
@@ -1134,6 +1315,12 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 			}
 			rp.OrgSlug = orgSlug
 			k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
+			if pendingDelParts[k] {
+				continue
+			}
+			if maxLocal := localMaxPart[rp.Dataset+"|"+rp.DayUTC]; maxLocal != "" && rp.Part < maxLocal {
+				continue
+			}
 			if cur, ok := byKey[k]; ok {
 				rp.LocalPresent = cur.LocalPresent
 			} else {
@@ -1150,46 +1337,62 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 				mf.Watermarks[ds] = wm
 			}
 		}
-		mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return 0, fmt.Errorf("download remote cold archive manifest: %w", err)
 	}
 
 	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
 	downloaded := 0
+	persistProgress := func() {
+		if downloaded > 0 {
+			mf.UpdatedAt = m.cfg.Now().UTC()
+			_ = saveManifest(m.cfg.DataDir, mf)
+		}
+	}
 	for i := range mf.Partitions {
 		p := &mf.Partitions[i]
 		if err := validatePartitionMeta(*p, orgID, orgSlug); err != nil {
+			persistProgress()
 			return downloaded, err
 		}
 		localPath := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
 		if err := rejectSymlinkComponents(archiveRoot, localPath); err != nil {
+			persistProgress()
 			return downloaded, err
 		}
-		if _, err := os.Stat(localPath); err == nil {
-			p.LocalPresent = true
-			continue
+		if st, err := os.Lstat(localPath); err == nil && st.Mode().IsRegular() {
+			if sum, herr := sha256RegularFile(localPath); herr == nil && sum == p.SHA256 {
+				p.LocalPresent = true
+				continue
+			}
 		}
 		if !p.RemoteSynced || p.RemoteKey == "" {
 			continue
 		}
 		wantKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
 		if p.RemoteKey != wantKey {
+			persistProgress()
 			return downloaded, fmt.Errorf("cold archive partition remote_key mismatch: %w", core.ErrConflict)
 		}
 		rc, err := remote.Download(ctx, p.RemoteKey)
 		if err != nil {
+			persistProgress()
 			return downloaded, err
 		}
 		if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
 			_ = rc.Close()
+			persistProgress()
 			return downloaded, err
 		}
 		if err := rejectSymlinkComponents(archiveRoot, localPath); err != nil {
 			_ = rc.Close()
+			persistProgress()
 			return downloaded, err
 		}
 		tmp, err := os.CreateTemp(filepath.Dir(localPath), ".sync-*.tmp")
 		if err != nil {
 			_ = rc.Close()
+			persistProgress()
 			return downloaded, err
 		}
 		tmpPath := tmp.Name()
@@ -1201,6 +1404,7 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 		cerr := tmp.Close()
 		if err != nil || cerr != nil {
 			_ = os.Remove(tmpPath)
+			persistProgress()
 			if err != nil {
 				return downloaded, err
 			}
@@ -1208,12 +1412,15 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 		}
 		if err := os.Chmod(tmpPath, 0o600); err != nil {
 			_ = os.Remove(tmpPath)
+			persistProgress()
 			return downloaded, err
 		}
 		if err := os.Rename(tmpPath, localPath); err != nil {
 			_ = os.Remove(tmpPath)
+			persistProgress()
 			return downloaded, err
 		}
+		_ = syncDir(filepath.Dir(localPath))
 		p.LocalPresent = true
 		downloaded++
 	}
@@ -1221,12 +1428,25 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 	if err := saveManifest(m.cfg.DataDir, mf); err != nil {
 		return downloaded, err
 	}
-	if len(mf.PendingPurges) > 0 {
+	if len(mf.PendingPurges) > 0 || len(mf.PendingDeletes) > 0 {
 		if err := m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, m.cfg.Now().UTC()); err != nil {
 			return downloaded, err
 		}
 	}
 	return downloaded, nil
+}
+
+func sha256RegularFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // OrgStatus summarizes one organization's cold archive inventory for CLI status output.

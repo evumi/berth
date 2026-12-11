@@ -125,8 +125,12 @@ func (s *s3Remote) UploadFile(ctx context.Context, key, localPath, expectedSHA25
 	}
 	defer obj.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, obj); err != nil {
+	n, err := io.Copy(h, io.LimitReader(obj, st.Size()+1))
+	if err != nil {
 		return fmt.Errorf("cold archive upload read-back failed for %s: %w", key, err)
+	}
+	if n != st.Size() {
+		return fmt.Errorf("cold archive uploaded object size mismatch for %s: got %d want %d", key, n, st.Size())
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != expectedSHA256 {
 		return fmt.Errorf("cold archive uploaded object checksum mismatch for %s", key)

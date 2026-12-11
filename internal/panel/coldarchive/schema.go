@@ -64,16 +64,27 @@ type PendingPurge struct {
 	RequestedAt time.Time `json:"requested_at"`
 }
 
+// PendingDelete records a superseded cold partition file/object from a Case B rewrite whose
+// local or S3 deletion must complete before cleanup finishes, preventing orphaned files.
+type PendingDelete struct {
+	Dataset      string `json:"dataset"`
+	DayUTC       string `json:"day_utc"`
+	Part         string `json:"part"`
+	LocalPresent bool   `json:"local_present,omitempty"`
+	RemoteKey    string `json:"remote_key,omitempty"`
+}
+
 // OrgManifest is persisted atomically at <DataDir>/archive/orgs/<org-slug>/manifest.json
 // and mirrored to S3/R2 when remote sync is enabled.
 type OrgManifest struct {
-	Version       int                         `json:"version"`
-	OrgID         string                      `json:"org_id"`
-	OrgSlug       string                      `json:"org_slug"`
-	UpdatedAt     time.Time                   `json:"updated_at"`
-	Watermarks    map[string]int64            `json:"watermarks"` // dataset -> next unarchived UTC day start (unix sec)
-	Partitions    []core.ColdArchivePartition `json:"partitions"`
-	PendingPurges []PendingPurge              `json:"pending_purges,omitempty"`
+	Version        int                         `json:"version"`
+	OrgID          string                      `json:"org_id"`
+	OrgSlug        string                      `json:"org_slug"`
+	UpdatedAt      time.Time                   `json:"updated_at"`
+	Watermarks     map[string]int64            `json:"watermarks"` // dataset -> next unarchived UTC day start (unix sec)
+	Partitions     []core.ColdArchivePartition `json:"partitions"`
+	PendingPurges  []PendingPurge              `json:"pending_purges,omitempty"`
+	PendingDeletes []PendingDelete             `json:"pending_deletes,omitempty"`
 }
 
 // ValidateDataset verifies that dataset is one of the supported cold archive datasets.
@@ -137,6 +148,35 @@ func validatePartitionMeta(p core.ColdArchivePartition, expectedOrgID, expectedO
 	}
 	if err := ValidateSHA256Hex(p.SHA256); err != nil {
 		return err
+	}
+	if p.SizeBytes < 0 {
+		return fmt.Errorf("cold archive partition invalid size_bytes: %w", core.ErrInvalid)
+	}
+	if p.Encrypted != strings.HasSuffix(p.Part, ".parquet.berth") {
+		return fmt.Errorf("cold archive partition encryption/extension mismatch: %w", core.ErrConflict)
+	}
+	if p.RemoteKey != "" && expectedOrgSlug != "" {
+		if err := validateRemoteKeyScope(p.RemoteKey, "", false, expectedOrgSlug, p.Dataset, p.DayUTC, p.Part); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePendingDelete(pd PendingDelete, expectedOrgSlug string) error {
+	if err := ValidateDataset(pd.Dataset); err != nil {
+		return err
+	}
+	if _, err := ValidateDayUTC(pd.DayUTC); err != nil {
+		return err
+	}
+	if err := ValidatePartName(pd.Part); err != nil {
+		return err
+	}
+	if pd.RemoteKey != "" && expectedOrgSlug != "" {
+		if err := validateRemoteKeyScope(pd.RemoteKey, "", false, expectedOrgSlug, pd.Dataset, pd.DayUTC, pd.Part); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -250,6 +290,16 @@ func loadManifest(dataDir, orgID, orgSlug string) (*OrgManifest, error) {
 	}
 	if m.Partitions == nil {
 		m.Partitions = []core.ColdArchivePartition{}
+	}
+	for _, p := range m.Partitions {
+		if err := validatePartitionMeta(p, m.OrgID, orgSlug); err != nil {
+			return nil, err
+		}
+	}
+	for _, pd := range m.PendingDeletes {
+		if err := validatePendingDelete(pd, orgSlug); err != nil {
+			return nil, err
+		}
 	}
 	return &m, nil
 }

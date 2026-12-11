@@ -254,3 +254,115 @@ func TestPurgeRejectsCrossOrgRemoteKeyAndSyncDownHonorsPendingPurges(t *testing.
 		t.Fatalf("SyncDownOrg resurrected purged partition: parts=%d pending=%d", len(after.Partitions), len(after.PendingPurges))
 	}
 }
+
+func TestPurgePendingDeletesDurableRetryAndPostDRPurge(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	day1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	dataDir, telMgr, otelSt, coldMgr, rem := setupColdEnv(t, now)
+	cfg, err := telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3
+	cfg.ColdArchive.Encryption = core.ColdArchiveEncEncrypted
+	cfg.ColdArchive.S3.Endpoint = "https://s3.example.test"
+	cfg.ColdArchive.S3.Bucket = "cold-bucket"
+	cfg.ColdArchive.S3.Prefix = "cold"
+	if _, err := telMgr.PutSettings(ctx, telemetry.PlatformSettingsInput{
+		TelemetryPlatform: cfg,
+		S3AccessKey:       "AKIATEST123456789012",
+		S3SecretKey:       "secret-test-key-value",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a trace rooted in svc_b whose error was promoted from a child span in svc_a.
+	if _, err := otelSt.IngestBatch(ctx, "org_a", "acme", "b_err", nil, []otelwire.TraceBundle{
+		{OrgID: "org_a", OrgSlug: "acme", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ServiceID: "svc_a", EnvironmentID: "env_1", RootSpanName: "GET /a", Status: "ok", StartedAtNS: day1.UnixNano(), DurationUS: 1000, SpanCount: 1},
+		{
+			OrgID: "org_a", OrgSlug: "acme", TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ServiceID: "svc_b", EnvironmentID: "env_1",
+			RootSpanName: "GET /b", Status: "error", ErrorType: "ChildSecretErr", ErrorMessage: "secret child error",
+			StartedAtNS: day1.UnixNano(), DurationUS: 2000, SpanCount: 2, ErrorSpanCount: 1,
+			Spans: []otelwire.SpanWire{
+				{SpanID: "1111111111111111", ServiceID: "svc_b", EnvironmentID: "env_1", Name: "GET /b", Kind: "server", StartUnixNS: day1.UnixNano(), DurationUS: 2000, Status: "ok"},
+				{SpanID: "2222222222222222", ParentSpanID: "1111111111111111", ServiceID: "svc_a", EnvironmentID: "env_1", Name: "CALL /a", Kind: "client", StartUnixNS: day1.UnixNano() + 100, DurationUS: 500, Status: "error"},
+			},
+		},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := coldMgr.RunOrgArchive(ctx, "org_a", "acme", cfg, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fail S3 delete during Case B mixed rewrite: new part-0002 commits, old part-0001 stays
+	//    durably tracked in PendingDeletes until S3 recovers!
+	rem.mu.Lock()
+	rem.failDel = true
+	rem.mu.Unlock()
+	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_a"); err == nil {
+		t.Fatal("expected error while S3 delete of superseded part-0001 is failing")
+	}
+	mfMid, err := loadManifest(dataDir, "org_a", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mfMid.Partitions) != 1 || mfMid.Partitions[0].Part != "part-0002.parquet.berth" {
+		t.Fatalf("expected manifest switched to part-0002, got %+v", mfMid.Partitions)
+	}
+	if len(mfMid.PendingDeletes) != 1 || mfMid.PendingDeletes[0].Part != "part-0001.parquet.berth" {
+		t.Fatalf("expected superseded part-0001 tracked in PendingDeletes, got %+v", mfMid.PendingDeletes)
+	}
+	oldKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "acme", DatasetOTelTraces, "2026-06-01", "part-0001.parquet.berth")
+	if !rem.has(oldKey) {
+		t.Fatalf("expected old key still present before S3 recovers")
+	}
+
+	// Recover S3 -> FlushOrgPendingPurges drains PendingDeletes and clears PendingPurges!
+	rem.mu.Lock()
+	rem.failDel = false
+	rem.mu.Unlock()
+	if err := coldMgr.FlushOrgPendingPurges(ctx, "org_a", "acme"); err != nil {
+		t.Fatalf("FlushOrgPendingPurges: %v", err)
+	}
+	if rem.has(oldKey) {
+		t.Fatalf("superseded S3 object %s was not deleted after retry", oldKey)
+	}
+	mfDone, err := loadManifest(dataDir, "org_a", "acme")
+	if err != nil || len(mfDone.PendingDeletes) != 0 || len(mfDone.PendingPurges) != 0 {
+		t.Fatalf("expected cleared PendingDeletes & PendingPurges, got dels=%+v purges=%+v err=%v", mfDone.PendingDeletes, mfDone.PendingPurges, err)
+	}
+	// Surviving svc_b trace must have promoted child ErrorType/ErrorMessage/Status cleared!
+	rows, err := coldMgr.LookupTrace(ctx, "org_a", "acme", "2026-06-01", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("LookupTrace(svc_b) = %d err=%v, want 1", len(rows), err)
+	}
+	if rows[0].Status != "ok" || rows[0].ErrorType != "" || rows[0].ErrorMessage != "" {
+		t.Fatalf("expected promoted error fields from deleted child span cleared, got %+v", rows[0])
+	}
+
+	// 2. Post-DR restore scenario: local archive dir absent, only remote S3 manifest + part-0002 exist.
+	//    PurgeServiceCold(svc_b) must pull remote manifest and scrub S3 partition cleanly!
+	if err := os.RemoveAll(orgArchiveDir(dataDir, "acme")); err != nil {
+		t.Fatal(err)
+	}
+	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_b"); err != nil {
+		t.Fatalf("post-DR PurgeServiceCold(svc_b): %v", err)
+	}
+	newKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "acme", DatasetOTelTraces, "2026-06-01", "part-0002.parquet.berth")
+	if rem.has(newKey) {
+		t.Fatalf("post-DR purge failed to delete remote S3 object %s", newKey)
+	}
+
+	// 3. scrubTrace fails closed on malformed SpansJSON when service purges are active.
+	pm := newPurgeMatcher([]PendingPurge{{ServiceID: "svc_a"}})
+	if _, _, drop := pm.scrubTrace(OTelTraceRow{ServiceID: "svc_b", SpansJSON: "{not-json-array"}); !drop {
+		t.Fatalf("expected malformed SpansJSON to fail closed (drop=true)")
+	}
+}

@@ -210,13 +210,19 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 	if !in.ClearS3Credentials && (ak != "" || sk != "") && (ak == "" || sk == "") {
 		return norm, fmt.Errorf("both s3_access_key and s3_secret_key are required: %w", core.ErrInvalid)
 	}
-	// Prevent credential exfiltration by changing the S3 endpoint (including via a two-PUT
-	// clear-then-repoint sequence) while reusing sealed keys.
+	// Prevent credential exfiltration by changing the S3 endpoint or bucket (including via a
+	// two-PUT clear-then-repoint sequence) while reusing sealed keys.
 	prevEP := strings.TrimRight(prevCfg.ColdArchive.S3.Endpoint, "/")
 	nextEP := strings.TrimRight(norm.ColdArchive.S3.Endpoint, "/")
-	if hasCreds && !in.ClearS3Credentials && ak == "" && sk == "" &&
-		nextEP != "" && !strings.EqualFold(prevEP, nextEP) {
-		return norm, fmt.Errorf("re-enter S3 credentials when changing cold_archive.s3.endpoint: %w", core.ErrInvalid)
+	prevBucket := strings.TrimSpace(prevCfg.ColdArchive.S3.Bucket)
+	nextBucket := strings.TrimSpace(norm.ColdArchive.S3.Bucket)
+	if hasCreds && !in.ClearS3Credentials && ak == "" && sk == "" {
+		if nextEP != "" && !strings.EqualFold(prevEP, nextEP) {
+			return norm, fmt.Errorf("re-enter S3 credentials when changing cold_archive.s3.endpoint: %w", core.ErrInvalid)
+		}
+		if nextBucket != "" && !strings.EqualFold(prevBucket, nextBucket) {
+			return norm, fmt.Errorf("re-enter S3 credentials when changing cold_archive.s3.bucket: %w", core.ErrInvalid)
+		}
 	}
 	nextHasCreds := hasCreds
 	if in.ClearS3Credentials {

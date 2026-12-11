@@ -212,6 +212,31 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 		if err := forEachChunk(serviceIDs, func(chunk []string) error {
 			ph := placeholders(len(chunk))
 			args := toAny(chunk)
+			// Track surviving parent traces that had child spans belonging to the deleted
+			// service(s) so we can recompute span counts and clear promoted error fields.
+			rows, err := tx.QueryContext(ctx,
+				`SELECT DISTINCT ts.trace_row_id FROM trace_spans ts
+				 JOIN trace_summaries s ON s.id = ts.trace_row_id
+				 WHERE ts.service_id IN (`+ph+`) AND s.service_id NOT IN (`+ph+`)`,
+				append(args, args...)...)
+			if err != nil {
+				return err
+			}
+			var affectedTraceRows []int64
+			for rows.Next() {
+				var rowID int64
+				if err := rows.Scan(&rowID); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				affectedTraceRows = append(affectedTraceRows, rowID)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+
 			// Remove spans owned by the deleted service(s) as well as any child spans attached to
 			// traces rooted in the deleted service(s), then remove summaries and usage counters.
 			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE service_id IN (`+ph+`)`, args...); err != nil {
@@ -225,6 +250,38 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_usage WHERE service_id IN (`+ph+`)`, args...); err != nil {
 				return err
+			}
+			for start := 0; start < len(affectedTraceRows); start += purgeChunkSize {
+				end := min(start+purgeChunkSize, len(affectedTraceRows))
+				sub := affectedTraceRows[start:end]
+				idArgs := make([]any, len(sub))
+				for i, id := range sub {
+					idArgs[i] = id
+				}
+				idPH := placeholders(len(sub))
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE trace_summaries
+					SET span_count = (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id),
+					    error_span_count = (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id AND status = 'error'),
+					    status = CASE
+					        WHEN (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id AND status = 'error') = 0 AND status = 'error' THEN 'ok'
+					        ELSE status
+					    END,
+					    error_type = CASE
+					        WHEN (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id AND status = 'error') = 0 THEN ''
+					        ELSE error_type
+					    END,
+					    error_message = CASE
+					        WHEN (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id AND status = 'error') = 0 THEN ''
+					        ELSE error_message
+					    END,
+					    error_group = CASE
+					        WHEN (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id AND status = 'error') = 0 THEN ''
+					        ELSE error_group
+					    END
+					WHERE id IN (`+idPH+`)`, idArgs...); err != nil {
+					return err
+				}
 			}
 			return nil
 		}); err != nil {

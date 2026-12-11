@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/coldarchive"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/secrets"
@@ -23,7 +24,7 @@ import (
 //
 //	berth-panel archive status    --data-dir <dir>
 //	berth-panel archive export    --data-dir <dir> --org <slug> --dataset otel-traces|waf-events --from YYYY-MM-DD --to YYYY-MM-DD --out <dir> [--key-file <path>]
-//	berth-panel archive sync-down --data-dir <dir> [--org <slug>] [--db-url <postgres-dsn>]
+//	berth-panel archive sync-down --data-dir <dir> [--org <slug>] [--database-url <postgres-dsn>]
 func archiveCommand(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: berth-panel archive <status|export|sync-down> [flags]")
@@ -146,6 +147,10 @@ func archiveCommand(args []string, out io.Writer) error {
 			cerr := f.Close()
 			if expErr != nil || cerr != nil {
 				_ = os.Remove(dstPath)
+				if errors.Is(expErr, core.ErrNotFound) {
+					// All rows in this partition were filtered by pending service purges; skip cleanly.
+					continue
+				}
 				if expErr != nil {
 					return expErr
 				}
