@@ -22,6 +22,7 @@ import { TrustedGitHostsSection } from '@/components/git-connections'
 import { StaticStorageSettingsCard } from '@/components/static-storage-settings'
 import { PlatformPublicPortsSection } from '@/components/public-ports'
 import { PlatformSandboxSettingsSection } from '@/components/sandbox-platform-settings'
+import { PlatformTelemetrySettingsSection } from '@/components/platform-telemetry-settings'
 import { PlatformDemoSettingsSection } from '@/components/platform-demo-settings'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
@@ -98,6 +99,7 @@ function PlatformSections() {
       {section === 'staticStorage' && <StaticStorageSettingsCard scope="platform" org={org} canEdit />}
       {section === 'publicPorts' && <PlatformPublicPortsSection />}
       {section === 'sandboxes' && <PlatformSandboxSettingsSection />}
+      {section === 'telemetry' && <PlatformTelemetrySettingsSection />}
       {section === 'demo' && <PlatformDemoSettingsSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>

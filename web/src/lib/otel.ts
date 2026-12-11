@@ -9,6 +9,7 @@ export interface OTelPlatformSettings {
   cpu_limit: number
   memory_limit_mb: number
   retention_days: number
+  warm_retention_days?: number
   max_storage_mb_per_org: number
   grpc_port?: number
 }
@@ -36,6 +37,8 @@ export interface OTelOrgStorage {
   org_slug: string
   traces_bytes: number
   metrics_bytes: number
+  warm_bytes?: number
+  warm_retention_days?: number
   total_bytes: number
   max_bytes: number
   retention_days: number
@@ -126,6 +129,7 @@ export interface OTelOperationStats {
 export interface OTelRedResponse {
   from: string
   to: string
+  resolution_seconds?: number
   total_requests: number
   total_errors: number
   error_rate: number
@@ -334,6 +338,7 @@ export interface OTelErrorIssueDetail extends OTelErrorIssue {
   sample_stacktrace: string
   sample_attrs: Record<string, string>
   buckets_1h: OTelErrorBucket[]
+  buckets_1d?: OTelErrorBucket[]
 }
 
 export interface OTelErrorIssueList {
@@ -423,7 +428,7 @@ export const otelAPI = {
 
 // ---------- Time range helpers ----------
 
-export const OTEL_RANGES = ['15m', '1h', '6h', '24h', '7d', '30d', '90d'] as const
+export const OTEL_RANGES = ['15m', '1h', '6h', '24h', '7d', '30d', '90d', '180d', '1y', '3y'] as const
 export type OTelRange = (typeof OTEL_RANGES)[number]
 
 const RANGE_MS: Record<OTelRange, number> = {
@@ -434,6 +439,9 @@ const RANGE_MS: Record<OTelRange, number> = {
   '7d': 7 * 86_400_000,
   '30d': 30 * 86_400_000,
   '90d': 90 * 86_400_000,
+  '180d': 180 * 86_400_000,
+  '1y': 365 * 86_400_000,
+  '3y': 1095 * 86_400_000,
 }
 
 export function otelRangeWindow(range: OTelRange, now = Date.now()): { from: string; to: string } {

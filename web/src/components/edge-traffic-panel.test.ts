@@ -68,6 +68,12 @@ describe('edge traffic helpers', () => {
     const tick = formatTickLabel('2026-12-08T10:30:00', 'today')
     expect(tick).toBe('10:30')
 
+    // Multi-year ranges include year in tick labels and spans.
+    expect(formatTickLabel(new Date(2024, 4, 15, 12, 0, 0).toISOString(), '3y')).toBe('24/05')
+    const span3y = formatRangeSpan(new Date(2024, 0, 1, 0, 0, 0).toISOString(), new Date(2027, 0, 1, 0, 0, 0).toISOString(), '3y', 'en')
+    expect(span3y).toContain('2024')
+    expect(span3y).toContain('2026')
+
     expect(isSingleUTCDay('2026-12-08T00:00:00Z', '2026-12-09T00:00:00Z')).toBe(true)
     expect(isSingleUTCDay('2026-12-07T16:00:00Z', '2026-12-08T10:00:00Z')).toBe(false)
 

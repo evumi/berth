@@ -58,8 +58,21 @@ export function OTelDataStatusBadge({ status }: { status: OTelDataStatus }) {
 
 // ---------- SVG RED Charts ----------
 
+function formatOtelBucketLabel(iso: string, spanMs: number): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  if (spanMs > 200 * 86_400_000) {
+    return d.toLocaleDateString([], { year: '2-digit', month: '2-digit', day: '2-digit' })
+  }
+  if (spanMs > 48 * 3_600_000) {
+    return d.toLocaleDateString([], { month: '2-digit', day: '2-digit' })
+  }
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
 function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
   const maxReq = Math.max(1, ...series.map((s) => s.requests))
+  const spanMs = series.length >= 2 ? Math.abs(Date.parse(series[series.length - 1]!.bucket) - Date.parse(series[0]!.bucket)) : 0
   const w = 520
   const h = 136
   const padL = 8
@@ -69,7 +82,7 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
   const plotW = w - padL - padR
   const plotH = h - padT - padB
   const step = plotW / Math.max(1, series.length)
-  const barW = Math.max(3, Math.min(18, step * 0.68))
+  const barW = Math.max(2, Math.min(18, step * 0.68))
 
   return (
     <svg viewBox={`0 0 ${w} ${h}`} className="h-36 w-full select-none" role="img" aria-label="Requests and errors">
@@ -83,7 +96,7 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
         const errH = (b.errors / maxReq) * plotH
         const yReq = padT + plotH - reqH
         const yErr = padT + plotH - errH
-        const timeStr = new Date(b.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
         return (
           <g key={b.bucket}>
             <rect x={x} y={yReq} width={barW} height={Math.max(1, reqH)} rx={2} fill="var(--info)" fillOpacity={0.78}>
@@ -100,10 +113,10 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
       {series.length > 0 && (
         <>
           <text x={padL} y={h - 4} fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {new Date(series[0]!.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {formatOtelBucketLabel(series[0]!.bucket, spanMs)}
           </text>
           <text x={w - padR} y={h - 4} textAnchor="end" fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {new Date(series[series.length - 1]!.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {formatOtelBucketLabel(series[series.length - 1]!.bucket, spanMs)}
           </text>
         </>
       )}
@@ -113,6 +126,7 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
 
 function LatencyChart({ series }: { series: OTelRedBucket[] }) {
   const maxMs = Math.max(1, ...series.map((s) => Math.max(s.p99_ms, s.p95_ms, s.p50_ms)))
+  const spanMs = series.length >= 2 ? Math.abs(Date.parse(series[series.length - 1]!.bucket) - Date.parse(series[0]!.bucket)) : 0
   const w = 520
   const h = 136
   const padL = 8
@@ -138,7 +152,7 @@ function LatencyChart({ series }: { series: OTelRedBucket[] }) {
           <path d={linePath((b) => b.p95_ms)} fill="none" stroke="var(--warning)" strokeWidth="2" />
           <path d={linePath((b) => b.p50_ms)} fill="none" stroke="var(--info)" strokeWidth="2" />
           {series.map((b, i) => {
-            const timeStr = new Date(b.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
             return (
               <circle key={b.bucket} cx={xAt(i)} cy={yAt(b.p95_ms)} r={3} fill="var(--warning)" fillOpacity={0.01}>
                 <title>{`${timeStr}\nP50: ${fmtDurationMs(b.p50_ms)}\nP95: ${fmtDurationMs(b.p95_ms)}\nP99: ${fmtDurationMs(b.p99_ms)}`}</title>

@@ -206,6 +206,8 @@ type Deps struct {
 	Moe        MoeManager
 	// OTel coordinates the optional berth-otel plugin, per-org telemetry store, and OTLP destinations.
 	OTel OTelManager
+	// Telemetry manages the physically isolated 3-year hot/warm/cold telemetry store.
+	Telemetry TelemetryManager
 	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
@@ -610,6 +612,11 @@ func (s *server) routes() http.Handler {
 				r.Post("/agents", s.postUpdateAgents)
 			})
 
+			r.Route("/platform/telemetry", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformTelemetry)
+				r.Put("/", s.putPlatformTelemetry)
+			})
 			r.Route("/platform/https", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getHTTPSView)
@@ -766,6 +773,7 @@ func (s *server) routes() http.Handler {
 				r.With(arch).Delete("/projects/{project}/waf/rules/{rule}", s.deleteWAFRule)
 				r.Get("/projects/{project}/waf/events", s.getWAFEvents)
 				r.Get("/projects/{project}/waf/stats", s.getWAFStats)
+				r.Get("/projects/{project}/waf/trend", s.getWAFTrend)
 				r.Get("/projects/{project}/worker", s.getWorker)
 				r.With(arch).Post("/projects/{project}/worker", s.createWorker)
 				r.With(arch).Put("/projects/{project}/worker", s.putWorker)

@@ -44,6 +44,8 @@ import type {
   RunnerProfileInput,
   RunnerJob,
   RunnerJobStatus,
+  TelemetryPlatformPutInput,
+  TelemetryPlatformView,
 } from './types'
 import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
@@ -1013,13 +1015,16 @@ export const api = {
       next: r.next ?? '',
       replicas: r.replicas ?? [],
       scale_events: r.scale_events ?? [],
+      series: r.series ?? [],
+      resolution_seconds: r.resolution_seconds,
+      tier: r.tier,
     })),
 
   // Nodes (platform admin)
   nodes: () => list<BerthNode>('/nodes'),
   nodeResources: () => request<NodeResourceList>('/nodes/resources'),
   nodeMetrics: (node: string, since?: string) =>
-    request<{ points: NodeMemory[] }>(`/nodes/${id(node)}/metrics`, { query: { since } }),
+    request<{ points: NodeMemory[]; resolution_seconds?: number; tier?: string }>(`/nodes/${id(node)}/metrics`, { query: { since } }),
   createJoinToken: (ingress: boolean) =>
     request<JoinTokenResult>('/nodes/join-tokens', { method: 'POST', body: { ingress } }),
   deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),
@@ -1085,6 +1090,9 @@ export const api = {
   platformSandboxSettings: () => request<SandboxPlatformSettings>('/platform/sandboxes/settings'),
   putPlatformSandboxSettings: (body: SandboxPlatformSettings) =>
     request<SandboxPlatformSettings>('/platform/sandboxes/settings', { method: 'PUT', body }),
+  platformTelemetry: () => request<TelemetryPlatformView>('/platform/telemetry'),
+  putPlatformTelemetry: (body: TelemetryPlatformPutInput) =>
+    request<TelemetryPlatformView>('/platform/telemetry', { method: 'PUT', body }),
 
   // Platform Cloud Compute (providers, pools, elastic machines, kill switch)
   cloudProviders: async (): Promise<CloudProvider[]> => {

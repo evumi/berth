@@ -107,7 +107,16 @@ function Swatch({ group }: { group: Group }) {
   return <span aria-hidden className="size-2 shrink-0 rounded-[2px]" style={{ background: GROUP_COLOR[group] }} />
 }
 
-const RANGES = { '1h': 3600e3, '6h': 6 * 3600e3, '24h': 24 * 3600e3, '7d': 7 * 24 * 3600e3 } as const
+const RANGES = {
+  '1h': 3600e3,
+  '6h': 6 * 3600e3,
+  '24h': 24 * 3600e3,
+  '7d': 7 * 24 * 3600e3,
+  '30d': 30 * 24 * 3600e3,
+  '90d': 90 * 24 * 3600e3,
+  '1y': 365 * 24 * 3600e3,
+  '3y': 1095 * 24 * 3600e3,
+} as const
 type Range = keyof typeof RANGES
 
 /** Memory history of one node: a stacked area per group and a table of every part. */

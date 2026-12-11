@@ -21,6 +21,7 @@ const LIMITS = {
   cpu_limit: [1, 16],
   memory_limit_mb: [64, 4096],
   retention_days: [1, 90],
+  warm_retention_days: [30, 1095],
   max_storage_mb_per_org: [32, 102400],
   grpc_port: [0, 65535],
 } as const
@@ -56,6 +57,7 @@ function PlatformForm({ view }: { view: OTelPlatformView }) {
 
   const [draft, setDraft] = React.useState<OTelPlatformSettings>(() => ({
     ...view.settings,
+    warm_retention_days: view.settings.warm_retention_days ?? 365,
     grpc_port: view.settings.grpc_port ?? 0,
   }))
   const [raw, setRaw] = React.useState<Partial<Record<NumberKey, string>>>({})
@@ -64,9 +66,17 @@ function PlatformForm({ view }: { view: OTelPlatformView }) {
   // Adopt refreshed server state only when the user has no unsaved edits.
   React.useEffect(() => {
     if (view.settings === previous.current) return
-    const prevNorm = { ...previous.current, grpc_port: previous.current.grpc_port ?? 0 }
+    const prevNorm = {
+      ...previous.current,
+      warm_retention_days: previous.current.warm_retention_days ?? 365,
+      grpc_port: previous.current.grpc_port ?? 0,
+    }
     if (JSON.stringify(draft) === JSON.stringify(prevNorm)) {
-      setDraft({ ...view.settings, grpc_port: view.settings.grpc_port ?? 0 })
+      setDraft({
+        ...view.settings,
+        warm_retention_days: view.settings.warm_retention_days ?? 365,
+        grpc_port: view.settings.grpc_port ?? 0,
+      })
       setRaw({})
     }
     previous.current = view.settings
@@ -77,7 +87,11 @@ function PlatformForm({ view }: { view: OTelPlatformView }) {
     onSuccess: (v) => {
       qc.setQueryData(qk.otelPlatform, v)
       void qc.invalidateQueries({ queryKey: qk.me })
-      setDraft({ ...v.settings, grpc_port: v.settings.grpc_port ?? 0 })
+      setDraft({
+        ...v.settings,
+        warm_retention_days: v.settings.warm_retention_days ?? 365,
+        grpc_port: v.settings.grpc_port ?? 0,
+      })
       setRaw({})
       toast(t.saved)
     },
@@ -180,6 +194,11 @@ function PlatformForm({ view }: { view: OTelPlatformView }) {
                           <span>
                             {t.metricsDb}: {fmtBytes(org.metrics_bytes)}
                           </span>
+                          {(org.warm_bytes ?? 0) > 0 && (
+                            <span>
+                              {t.warmDb}: {fmtBytes(org.warm_bytes ?? 0)} ({org.warm_retention_days ?? 365}d)
+                            </span>
+                          )}
                           <span className="font-mono text-helper">otel/{org.org_slug}/</span>
                         </p>
                       </li>
@@ -252,6 +271,7 @@ function PlatformForm({ view }: { view: OTelPlatformView }) {
                 {numberField('cpu_limit', t.cpuLimit)}
                 {numberField('memory_limit_mb', t.memoryLimit)}
                 {numberField('retention_days', t.retentionDays, t.retentionHint)}
+                {numberField('warm_retention_days', t.warmRetentionDays, t.warmRetentionHint)}
                 {numberField('max_storage_mb_per_org', t.maxStorage, t.maxStorageHint)}
                 {numberField('grpc_port', t.grpcPort, t.grpcPortHint)}
               </div>

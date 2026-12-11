@@ -160,7 +160,7 @@ export interface ConnectResponse {
   authorizeUrl: string
 }
 
-export type AnalyticsRangePreset = 'today' | '24h' | '7d' | '30d' | '90d'
+export type AnalyticsRangePreset = 'today' | '24h' | '7d' | '30d' | '90d' | '180d' | '1y' | '3y'
 
 export interface AnalyticsRange {
   preset: AnalyticsRangePreset
@@ -326,8 +326,11 @@ export function resolveAnalyticsRange(
     '7d': 7 * DAY_MS,
     '30d': 30 * DAY_MS,
     '90d': 90 * DAY_MS,
+    '180d': 180 * DAY_MS,
+    '1y': 365 * DAY_MS,
+    '3y': 1095 * DAY_MS,
   }
-  const interval: ReportInterval = preset === '24h' ? 'hour' : 'day'
+  const interval: ReportInterval = preset === '24h' ? 'hour' : preset === '3y' ? 'month' : 'day'
   return { preset, start: endNow - durations[preset], end: endNow, interval }
 }
 

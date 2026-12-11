@@ -249,6 +249,9 @@ export const ja: Messages = {
       '7d': '7 日間',
       '30d': '30 日間',
       '90d': '90 日間',
+      '180d': '180 日間',
+      '1y': '1 年',
+      '3y': '3 年',
     },
     metrics: {
       visitors: '訪問者数',
@@ -1240,7 +1243,7 @@ export const ja: Messages = {
     network: 'ネットワーク',
     rx: '受信',
     tx: '送信',
-    range: { '1h': '1時間', '6h': '6時間', '24h': '24時間', '7d': '7日間' },
+    range: { '1h': '1時間', '6h': '6時間', '24h': '24時間', '7d': '7日間', '30d': '30日間', '90d': '90日間', '1y': '1年', '3y': '3年' },
     emptyTitle: 'データはまだありません',
     emptyBody: 'サービスの起動から1〜2分でグラフが表示されます。',
     cores: 'コア',
@@ -2934,7 +2937,7 @@ export const ja: Messages = {
   "rows": "行",
   "notDatabase": "このサービスはデータベースではありません。"
 },
-  platformSections: {"title": "プラットフォーム機能", "domain": "アクセスドメイン", "preview": "プレビュー HTTPS", "providers": "DNS プロバイダー", "certificates": "証明書", "github": "GitHub App", "git": "Git ホスト", "staticStorage": "静的ストレージ", "publicPorts": "公開ポート", "sandboxes": "サンドボックス", "demo": "デモモード", "cloudCompute": "クラウド計算", "maintenance": "メンテナンス"},
+  platformSections: {"title": "プラットフォーム機能", "domain": "アクセスドメイン", "preview": "プレビュー HTTPS", "providers": "DNS プロバイダー", "certificates": "証明書", "github": "GitHub App", "git": "Git ホスト", "staticStorage": "静的ストレージ", "publicPorts": "公開ポート", "sandboxes": "サンドボックス", "telemetry": "テレメトリ保存", "demo": "デモモード", "cloudCompute": "クラウド計算", "maintenance": "メンテナンス"},
   publicPorts: {
     title: '公開ポート（TCP / UDP）',
     subtitle: '生の TCP または UDP ポートをノード上で直接公開するか、L4 TCP フォワーダー経由で公開します。本番環境のみに適用されます。',
@@ -3732,7 +3735,7 @@ export const ja: Messages = {
   edgeTraffic: {
     tabs: { edge: 'Edge', evumi: 'Evumi' },
     rangeLabel: '期間',
-    ranges: { today: '今日', '24h': '24 時間', '7d': '7 日間', '30d': '30 日間' },
+    ranges: { today: '今日', '24h': '24 時間', '7d': '7 日間', '30d': '30 日間', '90d': '90 日間', '180d': '180 日間', '1y': '1 年', '3y': '3 年' },
     refresh: '更新',
     summaryLabel: 'トラフィック概要',
     chartLabel: 'リクエストとエラーの推移',

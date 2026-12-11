@@ -3,12 +3,17 @@ package api
 import (
 	"net/http"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 type httpMetricPoint struct {
 	At       time.Time     `json:"at"`
 	Requests int64         `json:"requests"`
 	QPS      float64       `json:"qps"`
+	PeakQPS  float64       `json:"peak_qps,omitempty"`
 	Statuses map[int]int64 `json:"statuses"`
 }
 type httpMetricsResponse struct {
@@ -16,6 +21,7 @@ type httpMetricsResponse struct {
 	LastSample        *time.Time        `json:"last_sample"`
 	Stale             bool              `json:"stale"`
 	ResolutionSeconds int               `json:"resolution_seconds"`
+	Tier              string            `json:"tier,omitempty"`
 }
 
 func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
@@ -35,9 +41,62 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if since.Before(now.Add(-metricsRetention)) {
-		since = now.Add(-metricsRetention)
+	var ts *telemetry.Store
+	if s.d.Telemetry != nil {
+		ts = s.d.Telemetry.TelemetryStore()
 	}
+	maxRetain := metricsRetention
+	if ts != nil {
+		maxRetain = time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	}
+	if since.Before(now.Add(-maxRetain)) {
+		since = now.Add(-maxRetain)
+	}
+
+	// Long-window (>7d) queries use 1h (<=90d) or 1d (<=3y) rollups from telemetry.Store.
+	if ts != nil && now.Sub(since) > metricsRetention {
+		org, oerr := os.Get(ctx)
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		var rollups []core.HTTPMetricRollupPoint
+		resSec := 3600
+		tier := "hot"
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
+			if now.Sub(since) > 90*24*time.Hour {
+				resSec = 86400
+				tier = "warm"
+				rollups, err = ts.HTTPMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
+			} else {
+				rollups, err = ts.HTTPMetrics1h(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
+				if err == nil && len(rollups) == 0 {
+					resSec = 86400
+					tier = "warm"
+					rollups, err = ts.HTTPMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
+				}
+			}
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+		out := httpMetricsResponse{Points: make([]httpMetricPoint, 0, len(rollups)), Stale: false, ResolutionSeconds: resSec, Tier: tier}
+		for _, p := range rollups {
+			st := p.Statuses
+			if st == nil {
+				st = map[int]int64{}
+			}
+			out.Points = append(out.Points, httpMetricPoint{
+				At: p.At, Requests: p.Requests, QPS: p.AvgQPS, PeakQPS: p.PeakQPS, Statuses: st,
+			})
+			last := p.At
+			out.LastSample = &last
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
 	resolution := time.Minute
 	if now.Sub(since) > 6*time.Hour {
 		resolution = 5 * time.Minute
@@ -45,12 +104,24 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 	if now.Sub(since) > 24*time.Hour {
 		resolution = 15 * time.Minute
 	}
-	ps, err := os.HTTPMetrics(ctx, svc.ID, env.ID, since, resolution)
+	var ps []store.HTTPMetric
+	if ts != nil {
+		if org, oerr := os.Get(ctx); oerr == nil && telemetry.ValidateOrgSlug(org.Slug) == nil {
+			ps, err = ts.HTTPMetrics1m(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, resolution)
+		}
+		if err == nil && !s.d.Telemetry.IsMigrated() {
+			if legacy, lerr := os.HTTPMetrics(ctx, svc.ID, env.ID, since, resolution); lerr == nil && len(legacy) > 0 && len(ps) == 0 {
+				ps = legacy
+			}
+		}
+	} else {
+		ps, err = os.HTTPMetrics(ctx, svc.ID, env.ID, since, resolution)
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := httpMetricsResponse{Points: []httpMetricPoint{}, Stale: true, ResolutionSeconds: int(resolution.Seconds())}
+	out := httpMetricsResponse{Points: []httpMetricPoint{}, Stale: true, ResolutionSeconds: int(resolution.Seconds()), Tier: "hot"}
 	for _, p := range ps {
 		if p.At.After(now) {
 			continue

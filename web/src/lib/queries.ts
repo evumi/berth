@@ -125,6 +125,7 @@ export const qk = {
   platformDemo: ['platform', 'demo'] as const,
   platformPublicPorts: ['platform', 'public-ports'] as const,
   platformSandboxSettings: ['platform', 'sandbox-settings'] as const,
+  platformTelemetry: ['platform', 'telemetry'] as const,
   cloudProviders: ['platform', 'cloud-providers'] as const,
   machinePools: ['platform', 'machine-pools'] as const,
   machines: (includeDeleted = false) => ['platform', 'machines', includeDeleted ? 'all' : 'active'] as const,

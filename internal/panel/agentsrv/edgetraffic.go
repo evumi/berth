@@ -256,6 +256,7 @@ func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 		keysByTarget[t][k] = b
 	}
 
+	ts := m.telemetryStore()
 	var errs []error
 	for t, byHour := range byTarget {
 		buckets := make([]core.EdgeTrafficBucket, 0, len(byHour))
@@ -263,7 +264,22 @@ func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 			buckets = append(buckets, b)
 		}
 		sort.Slice(buckets, func(i, j int) bool { return buckets[i].Hour.Before(buckets[j].Hour) })
-		if err := m.st.Org(t.org).MergeEdgeTraffic(ctx, buckets); err != nil && !errors.Is(err, core.ErrNotFound) {
+		var err error
+		if ts != nil {
+			os := m.st.Org(t.org)
+			svc, serr := os.Service(ctx, t.svc)
+			env, eerr := os.Environment(ctx, t.env)
+			if serr != nil || eerr != nil || svc.ProjectID != env.ProjectID {
+				err = core.ErrNotFound
+			} else if slug, ok := m.orgSlug(ctx, t.org); ok {
+				err = ts.MergeEdgeTraffic(ctx, t.org, slug, buckets)
+			} else {
+				err = core.ErrNotFound
+			}
+		} else {
+			err = m.st.Org(t.org).MergeEdgeTraffic(ctx, buckets)
+		}
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
 			errs = append(errs, err)
 			m.restoreEdgeTraffic(keysByTarget[t])
 		}

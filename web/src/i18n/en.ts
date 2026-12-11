@@ -249,6 +249,9 @@ export const en: Messages = {
       '7d': '7d',
       '30d': '30d',
       '90d': '90d',
+      '180d': '180d',
+      '1y': '1y',
+      '3y': '3y',
     },
     metrics: {
       visitors: 'Visitors',
@@ -1240,7 +1243,7 @@ export const en: Messages = {
     network: 'Network',
     rx: 'In',
     tx: 'Out',
-    range: { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' },
+    range: { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days', '30d': '30 days', '90d': '90 days', '1y': '1 year', '3y': '3 years' },
     emptyTitle: 'No data yet',
     emptyBody: 'Charts appear a minute or two after the service starts.',
     cores: 'cores',
@@ -2940,7 +2943,7 @@ export const en: Messages = {
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },
-  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "publicPorts": "Public ports", "sandboxes": "Sandboxes", "demo": "Demo mode", "cloudCompute": "Cloud Compute", "maintenance": "Maintenance"},
+  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "publicPorts": "Public ports", "sandboxes": "Sandboxes", "telemetry": "Telemetry storage", "demo": "Demo mode", "cloudCompute": "Cloud Compute", "maintenance": "Maintenance"},
   publicPorts: {
     title: 'Public Ports (TCP / UDP)',
     subtitle: 'Expose raw TCP or UDP ports directly on your nodes or through the L4 TCP forwarder. Applies to the production environment only.',
@@ -3739,7 +3742,7 @@ export const en: Messages = {
   edgeTraffic: {
     tabs: { edge: 'Edge', evumi: 'Evumi' },
     rangeLabel: 'Time range',
-    ranges: { today: 'Today', '24h': '24 hours', '7d': '7 days', '30d': '30 days' },
+    ranges: { today: 'Today', '24h': '24 hours', '7d': '7 days', '30d': '30 days', '90d': '90 days', '180d': '180 days', '1y': '1 year', '3y': '3 years' },
     refresh: 'Refresh',
     summaryLabel: 'Traffic overview',
     chartLabel: 'Requests and error trend',

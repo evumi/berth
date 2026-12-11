@@ -18,6 +18,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 // ErrNodeOffline is returned by Send when the node is not connected (and does not reconnect
@@ -1194,9 +1195,21 @@ type agg struct {
 	rx, tx   int64
 }
 
+// SetTelemetryStore routes flushed container, node, HTTP, and edge traffic metrics
+// into the physically isolated <DataDir>/telemetry/ sharded SQLite store instead of berth.db.
+func (r *Registry) SetTelemetryStore(ts *telemetry.Store) {
+	if r == nil || r.metrics == nil {
+		return
+	}
+	r.metrics.mu.Lock()
+	r.metrics.telemetry = ts
+	r.metrics.mu.Unlock()
+}
+
 type metricsAgg struct {
-	st  store.Store
-	log *slog.Logger
+	st        store.Store
+	telemetry *telemetry.Store
+	log       *slog.Logger
 	// isControl picks the node the panel's own memory is recorded on (nil: none); panelMB
 	// samples that memory at flush.
 	isControl func(core.Node) bool
@@ -1205,6 +1218,9 @@ type metricsAgg struct {
 	ctlMu     sync.Mutex // guards the cached control node
 	controlID string
 	controlAt time.Time
+
+	slugMu   sync.Mutex
+	orgSlugs map[string]string
 
 	mu               sync.Mutex
 	aggs             map[aggKey]*agg
@@ -1256,6 +1272,37 @@ func (m *metricsAgg) addAt(nodeID string, at, received time.Time, cs []*agentpb.
 
 // flush writes every bucket older than the current minute. Instances that are not live any more
 // (or never were) are dropped: a metric point needs the org it belongs to.
+func (m *metricsAgg) telemetryStore() *telemetry.Store {
+	m.mu.Lock()
+	ts := m.telemetry
+	m.mu.Unlock()
+	return ts
+}
+
+func (m *metricsAgg) orgSlug(ctx context.Context, orgID string) (string, bool) {
+	if orgID == "" {
+		return "", false
+	}
+	m.slugMu.Lock()
+	if s, ok := m.orgSlugs[orgID]; ok {
+		m.slugMu.Unlock()
+		return s, true
+	}
+	m.slugMu.Unlock()
+
+	o, err := m.st.Org(orgID).Get(ctx)
+	if err != nil || o == nil || telemetry.ValidateOrgSlug(o.Slug) != nil {
+		return "", false
+	}
+	m.slugMu.Lock()
+	if m.orgSlugs == nil {
+		m.orgSlugs = map[string]string{}
+	}
+	m.orgSlugs[orgID] = o.Slug
+	m.slugMu.Unlock()
+	return o.Slug, true
+}
+
 func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 	cur := now.Unix() / 60
 	m.mu.Lock()
@@ -1286,6 +1333,34 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 	for _, i := range insts {
 		byID[i.ID] = i
 	}
+	ts := m.telemetryStore()
+	if ts != nil {
+		byOrg := map[string][]telemetry.ServiceMetricSample{}
+		for k, a := range ready {
+			i, ok := byID[k.instance]
+			if !ok || i.NodeID != a.node {
+				continue
+			}
+			byOrg[i.OrgID] = append(byOrg[i.OrgID], telemetry.ServiceMetricSample{
+				InstanceID: k.instance, ServiceID: i.ServiceID, EnvironmentID: i.EnvironmentID,
+				NodeID: a.node, At: time.Unix(k.minute*60, 0).UTC(),
+				CPUMilli: int(a.cpu / a.n), MemoryMB: int(a.mem / a.n), NetRxBytes: a.rx, NetTxBytes: a.tx,
+			})
+		}
+		var errs []error
+		if nodeErr != nil {
+			errs = append(errs, nodeErr)
+		}
+		for orgID, samples := range byOrg {
+			if slug, ok := m.orgSlug(ctx, orgID); ok {
+				if err := ts.PutServiceMetrics(ctx, orgID, slug, samples); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+		return errors.Join(errs...)
+	}
+
 	var pts []store.MetricPoint
 	for k, a := range ready {
 		i, ok := byID[k.instance]

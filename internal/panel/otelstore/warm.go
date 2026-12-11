@@ -810,6 +810,14 @@ func (h *orgHandle) deleteIssueWarmBucketsLocked(ctx context.Context, issueID st
 	}
 }
 
+// OrgWarmBytes returns total physical bytes occupied by stats-<YYYY>.db warm shards for orgSlug.
+func (s *Store) OrgWarmBytes(orgSlug string) int64 {
+	if ValidateOrgSlug(orgSlug) != nil {
+		return 0
+	}
+	return warmDirDiskBytes(s.orgDir(orgSlug))
+}
+
 func warmDirDiskBytes(dir string) int64 {
 	years, err := telemetry.ListShardYears(dir)
 	if err != nil {

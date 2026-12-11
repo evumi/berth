@@ -18,7 +18,7 @@ import { EmptyState, toast } from '@/components/ui/feedback'
 const EdgeTrafficPanel = React.lazy(() => import('@/components/edge-traffic-panel'))
 const AnalyticsPanel = React.lazy(() => import('@/components/analytics-panel'))
 
-const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d']
+const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y']
 
 type AnalyticsSubTab = 'edge' | 'evumi'
 

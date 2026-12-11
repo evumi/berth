@@ -9,7 +9,7 @@ import { Activity, ArrowDownUp, Cpu, Gauge, MemoryStick } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import { httpMetricSeries } from '@/lib/metrics'
-import type { InstanceMetrics, ReplicaPoint, ScaleEvent } from '@/lib/types'
+import type { InstanceMetrics, ReplicaPoint, ScaleEvent, ServiceMetricRollupPoint } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { fmtDateTime, localeFor, relTime, useLang, useT, type Lang } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
@@ -28,7 +28,16 @@ export const Route = createFileRoute('/o/$org/services/$service/metrics')({
   component: MetricsTab,
 })
 
-const RANGES = { '1h': 3600e3, '6h': 6 * 3600e3, '24h': 24 * 3600e3, '7d': 7 * 24 * 3600e3 } as const
+const RANGES = {
+  '1h': 3600e3,
+  '6h': 6 * 3600e3,
+  '24h': 24 * 3600e3,
+  '7d': 7 * 24 * 3600e3,
+  '30d': 30 * 24 * 3600e3,
+  '90d': 90 * 24 * 3600e3,
+  '1y': 365 * 24 * 3600e3,
+  '3y': 1095 * 24 * 3600e3,
+} as const
 type Range = keyof typeof RANGES
 
 interface Row {
@@ -107,16 +116,29 @@ function MonitorView({ range }: { range: Range }) {
   // Database external ports use TCP; only domain-backed HTTP ingress has these counters.
   const hasHTTPIngress = !isDatabase && domains.data?.items.some((d) => svc.public || d.storage_endpoint)
   const items = m.data?.items ?? []
+  const rollupSeries = m.data?.series ?? []
+  const isRollup = rollupSeries.length > 0 && items.length === 0
+  const resolutionSeconds = m.data?.resolution_seconds ?? 3600
   const replicaPoints = m.data?.replicas ?? []
   const scaleEvents = m.data?.scale_events ?? []
-  const has = items.some((i) => i.points.length > 1)
+  const has = items.some((i) => i.points.length > 1) || rollupSeries.length > 0
   const rows = React.useMemo(() => {
-    const r = toRows(items)
+    const r = isRollup ? rollupToRows(rollupSeries, resolutionSeconds) : toRows(items)
     return { ...r, net: r.net.map((x) => ({ ...x, series: x.series === 'rx' ? t.metrics.rx : t.metrics.tx })) }
-  }, [items, t])
-  const replicaRows = React.useMemo(() => toReplicaStepRows(replicaPoints, t.metrics.replicas), [replicaPoints, t.metrics.replicas])
-  const latestReplicas = replicaPoints.length ? replicaPoints[replicaPoints.length - 1]!.replicas : svc.replicas
-  const latest = summary(items)
+  }, [items, isRollup, rollupSeries, resolutionSeconds, t])
+  const replicaRows = React.useMemo(() => {
+    if (replicaPoints.length > 0) return toReplicaStepRows(replicaPoints, t.metrics.replicas)
+    if (!isRollup) return []
+    return rollupSeries
+      .map((p) => ({ t: Date.parse(p.at), series: t.metrics.replicas, v: Math.round(p.replicas_max || p.replicas_avg) }))
+      .filter((p) => !Number.isNaN(p.t))
+  }, [replicaPoints, isRollup, rollupSeries, t.metrics.replicas])
+  const latestReplicas = replicaPoints.length
+    ? replicaPoints[replicaPoints.length - 1]!.replicas
+    : isRollup
+      ? Math.round(rollupSeries[rollupSeries.length - 1]!.replicas_max || rollupSeries[rollupSeries.length - 1]!.replicas_avg)
+      : svc.replicas
+  const latest = isRollup ? rollupSummary(rollupSeries, resolutionSeconds) : summary(items)
 
   return (
     <div className="flex flex-col gap-6">
@@ -147,7 +169,7 @@ function MonitorView({ range }: { range: Range }) {
             lang={lang}
             kind="cpu"
             label={t.metrics.cpu}
-            legend={items.length > 1}
+            legend={isRollup || items.length > 1}
           />
           <MetricCard
             icon={<MemoryStick />}
@@ -158,7 +180,7 @@ function MonitorView({ range }: { range: Range }) {
             lang={lang}
             kind="mem"
             label={t.metrics.memory}
-            legend={items.length > 1}
+            legend={isRollup || items.length > 1}
           />
           <MetricCard
             icon={<ArrowDownUp />}
@@ -301,6 +323,36 @@ function summary(items: InstanceMetrics[]) {
   return { cpu, mem, rx, tx }
 }
 
+function rollupToRows(series: ServiceMetricRollupPoint[], resolutionSeconds: number) {
+  const cpu: Row[] = []
+  const mem: Row[] = []
+  const net: Row[] = []
+  const secs = Math.max(1, resolutionSeconds || 3600)
+  for (const p of series) {
+    const at = Date.parse(p.at)
+    if (Number.isNaN(at)) continue
+    cpu.push({ t: at, series: 'avg', v: p.cpu_milli_avg })
+    if (p.cpu_milli_max > 0) cpu.push({ t: at, series: 'max', v: p.cpu_milli_max })
+    mem.push({ t: at, series: 'avg', v: p.memory_mb_avg })
+    if (p.memory_mb_max > 0) mem.push({ t: at, series: 'max', v: p.memory_mb_max })
+    net.push({ t: at, series: 'rx', v: p.net_rx_bytes / secs })
+    net.push({ t: at, series: 'tx', v: p.net_tx_bytes / secs })
+  }
+  return { cpu, mem, net }
+}
+
+function rollupSummary(series: ServiceMetricRollupPoint[], resolutionSeconds: number) {
+  const last = series[series.length - 1]
+  if (!last) return { cpu: 0, mem: 0, rx: 0, tx: 0 }
+  const secs = Math.max(1, resolutionSeconds || 3600)
+  return {
+    cpu: last.cpu_milli_avg,
+    mem: last.memory_mb_avg,
+    rx: last.net_rx_bytes / secs,
+    tx: last.net_tx_bytes / secs,
+  }
+}
+
 const FORMATS = {
   qps: (v: number) => `${new Intl.NumberFormat('en', { maximumFractionDigits: 2 }).format(v)}/s`,
   cpu: (v: number) => fmtCpu(v),
@@ -401,7 +453,15 @@ function ReplicaOverlayCard({
 
 function timeFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600e3
-  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
+  const multiYear = spanMs > 200 * 24 * 3600e3
+  const f = new Intl.DateTimeFormat(
+    lang === 'en' ? 'en-GB' : localeFor(lang),
+    day
+      ? multiYear
+        ? { year: '2-digit', month: 'numeric', day: 'numeric' }
+        : { month: 'numeric', day: 'numeric' }
+      : { hour: '2-digit', minute: '2-digit', hour12: false },
+  )
   return (v: number) => f.format(v)
 }
 

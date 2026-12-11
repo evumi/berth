@@ -78,6 +78,7 @@ import (
 	"github.com/evumi/berth/internal/panel/storageproxy"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/panel/telemetry"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/waf"
@@ -795,13 +796,26 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return err
 	}
-	wafMgr := waf.New(waf.Config{Store: db, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
+	telStore, err := telemetry.Open(c.dataDir)
+	if err != nil {
+		return fmt.Errorf("telemetry store: %w", err)
+	}
+	defer telStore.Close()
+	reg.SetTelemetryStore(telStore)
+	wafMgr := waf.New(waf.Config{Store: db, Telemetry: telStore, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	otelStore, err := otelstore.Open(c.dataDir)
 	if err != nil {
 		return fmt.Errorf("otel store: %w", err)
 	}
 	defer otelStore.Close()
+	telMgr := telemetry.NewManager(telemetry.ManagerConfig{
+		MainStore: db,
+		Store:     telStore,
+		Box:       box,
+		OTelUsage: otelStore,
+		Log:       log.With("component", "telemetry"),
+	})
 	geoMgr := georouting.New(georouting.Config{Store: db, Agents: reg, Routes: router, Edge: moeMgr, IPs: wafMgr, IsControl: isControlNode})
 	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
 	otelMgr := otel.New(otel.Config{
@@ -1391,6 +1405,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,
 		OTel:                  otelMgr,
+		Telemetry:             telMgr,
 		StaticStore:           staticMgr,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
@@ -1560,8 +1575,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go wafMgr.Run(ctx)
 	go moeMgr.Run(ctx)
 	go otelMgr.Run(ctx)
+	go telMgr.Run(ctx)
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
-	go pruneMetrics(ctx, db, log)
+	go pruneMetrics(ctx, db, telMgr.IsMigrated, log)
 	go runEdgeSaltMidnightRefresh(ctx, router, log)
 	// ---- service analytics (owner: api/analytics) ----
 	go runAnalytics(ctx, analyticsSvc, router, db, log.With("component", "analytics"))
@@ -1683,7 +1699,7 @@ func bootstrapJoin(ctx context.Context, c config, db *sqlite.DB, srv *agentsrv.S
 	return nil
 }
 
-func pruneMetrics(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
+func pruneMetrics(ctx context.Context, db *sqlite.DB, migrated func() bool, log *slog.Logger) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -1691,6 +1707,9 @@ func pruneMetrics(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if migrated != nil && !migrated() {
+				continue
+			}
 			if err := db.System().PruneMetrics(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
 				log.Warn("prune metrics", "err", err)
 			}

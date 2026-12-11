@@ -248,6 +248,9 @@ export const zh = {
       '7d': '7 天',
       '30d': '30 天',
       '90d': '90 天',
+      '180d': '180 天',
+      '1y': '1 年',
+      '3y': '3 年',
     },
     metrics: {
       visitors: '访客数',
@@ -1224,7 +1227,7 @@ export const zh = {
     network: '网络',
     rx: '接收',
     tx: '发送',
-    range: { '1h': '1 小时', '6h': '6 小时', '24h': '24 小时', '7d': '7 天' } as Record<string, string>,
+    range: { '1h': '1 小时', '6h': '6 小时', '24h': '24 小时', '7d': '7 天', '30d': '30 天', '90d': '90 天', '1y': '1 年', '3y': '3 年' } as Record<string, string>,
     emptyTitle: '还没有数据',
     emptyBody: '服务运行一两分钟后这里就会出现图表。',
     cores: '核',
@@ -2917,7 +2920,7 @@ export const zh = {
   "rows": "行",
   "notDatabase": "此服务不是数据库。"
 },
-  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "staticStorage": "静态站点存储", "publicPorts": "公网端口", "sandboxes": "沙箱", "demo": "演示模式", "cloudCompute": "云算力", "maintenance": "维护"},
+  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "staticStorage": "静态站点存储", "publicPorts": "公网端口", "sandboxes": "沙箱", "telemetry": "遥测存储", "demo": "演示模式", "cloudCompute": "云算力", "maintenance": "维护"},
   publicPorts: {
     title: '公网端口（TCP / UDP）',
     subtitle: '将原始 TCP 或 UDP 端口直接暴露到节点，或通过 L4 TCP 转发器对外提供服务。仅对生产环境生效。',
@@ -3715,7 +3718,7 @@ export const zh = {
   edgeTraffic: {
     tabs: { edge: 'Edge', evumi: 'Evumi' },
     rangeLabel: '时间范围',
-    ranges: { today: '今天', '24h': '24 小时', '7d': '7 天', '30d': '30 天' },
+    ranges: { today: '今天', '24h': '24 小时', '7d': '7 天', '30d': '30 天', '90d': '90 天', '180d': '180 天', '1y': '1 年', '3y': '3 年' },
     refresh: '刷新',
     summaryLabel: '流量概览',
     chartLabel: '请求与异常趋势',

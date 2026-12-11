@@ -13,6 +13,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 // PendingEdgeTrafficSource exposes unflushed edge traffic deltas buffered in agentsrv.Registry.
@@ -45,16 +46,63 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := s.now().UTC()
-	from, to, bucketDur, ok := resolveEdgeTrafficWindow(now, rng, tzOffsetMin)
-	if !ok {
-		s.writeError(w, r, invalid("range", "range must be one of today, 24h, 7d, 30d"))
-		return
+	var (
+		from, to  time.Time
+		bucketDur time.Duration
+		useDaily  bool
+		ok        bool
+	)
+	rawFrom := strings.TrimSpace(r.URL.Query().Get("from"))
+	rawTo := strings.TrimSpace(r.URL.Query().Get("to"))
+	if rawFrom != "" || rawTo != "" {
+		from, to, bucketDur, useDaily, ok = resolveCustomEdgeTrafficWindow(now, rawFrom, rawTo)
+		if !ok {
+			s.writeError(w, r, invalid("from", "from and to must be valid RFC3339 timestamps spanning at most 1095 days"))
+			return
+		}
+		rng = "custom"
+	} else {
+		from, to, bucketDur, useDaily, ok = resolveEdgeTrafficWindow(now, rng, tzOffsetMin)
+		if !ok {
+			s.writeError(w, r, invalid("range", "range must be one of today, 24h, 7d, 30d, 90d, 180d, 1y, 3y"))
+			return
+		}
 	}
 
-	stored, err := os.EdgeTraffic(ctx, svc.ID, env.ID, from, to)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
+	var stored []core.EdgeTrafficBucket
+	var ts *telemetry.Store
+	if s.d.Telemetry != nil {
+		ts = s.d.Telemetry.TelemetryStore()
+	}
+	if ts != nil {
+		org, oerr := os.Get(ctx)
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
+			if useDaily {
+				stored, err = ts.EdgeTrafficDaily(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, from, to)
+			} else {
+				stored, err = ts.EdgeTrafficHourly(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, from, to)
+			}
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+		// Dual-read legacy table while initial startup backfill is still running.
+		if !s.d.Telemetry.IsMigrated() {
+			if legacy, lerr := os.EdgeTraffic(ctx, svc.ID, env.ID, from, to); lerr == nil && len(legacy) > 0 {
+				stored = append(stored, legacy...)
+			}
+		}
+	} else {
+		stored, err = os.EdgeTraffic(ctx, svc.ID, env.ID, from, to)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 	}
 	redirects, err := os.EdgeRedirects(ctx, svc.ID)
 	if err != nil {
@@ -62,11 +110,15 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Merge persisted hourly buckets with any unflushed in-memory deltas for near-real-time reads.
+	// Merge persisted buckets with any unflushed in-memory deltas for near-real-time reads.
 	byHour := map[int64]core.EdgeTrafficBucket{}
 	for _, b := range stored {
 		h := b.Hour.UTC().Truncate(time.Hour).Unix()
-		byHour[h] = b
+		if cur, exists := byHour[h]; exists {
+			byHour[h] = core.MergeEdgeTrafficBucket(cur, b)
+		} else {
+			byHour[h] = b
+		}
 	}
 	if s.d.EdgeTraffic != nil {
 		for _, p := range s.d.EdgeTraffic.PendingEdgeTraffic(os.OrgID(), svc.ID, env.ID, from, to) {
@@ -84,7 +136,42 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-func resolveEdgeTrafficWindow(now time.Time, rng string, tzOffsetMin int) (from, to time.Time, bucket time.Duration, ok bool) {
+func resolveCustomEdgeTrafficWindow(now time.Time, rawFrom, rawTo string) (from, to time.Time, bucket time.Duration, useDaily, ok bool) {
+	to = now.UTC().Truncate(time.Hour).Add(time.Hour)
+	if rawTo != "" {
+		t, err := time.Parse(time.RFC3339Nano, rawTo)
+		if err != nil {
+			return time.Time{}, time.Time{}, 0, false, false
+		}
+		to = ceilHourUTC(t)
+	}
+	if rawFrom == "" {
+		return time.Time{}, time.Time{}, 0, false, false
+	}
+	f, err := time.Parse(time.RFC3339Nano, rawFrom)
+	if err != nil {
+		return time.Time{}, time.Time{}, 0, false, false
+	}
+	from = f.UTC().Truncate(time.Hour)
+	span := to.Sub(from)
+	if span <= 0 || span > time.Duration(core.TelemetryMaxRetentionDays+1)*24*time.Hour {
+		return time.Time{}, time.Time{}, 0, false, false
+	}
+	switch {
+	case span <= 48*time.Hour:
+		return from, to, time.Hour, false, true
+	case span <= 14*24*time.Hour:
+		return from, to, 6 * time.Hour, false, true
+	case span <= 31*24*time.Hour:
+		return from, to, 24 * time.Hour, false, true
+	case span <= 180*24*time.Hour:
+		return from.UTC().Truncate(24 * time.Hour), ceilDayUTC(to), 24 * time.Hour, true, true
+	default:
+		return from.UTC().Truncate(24 * time.Hour), ceilDayUTC(to), 7 * 24 * time.Hour, true, true
+	}
+}
+
+func resolveEdgeTrafficWindow(now time.Time, rng string, tzOffsetMin int) (from, to time.Time, bucket time.Duration, useDaily, ok bool) {
 	curHour := now.UTC().Truncate(time.Hour)
 	to = curHour.Add(time.Hour)
 	switch rng {
@@ -99,26 +186,44 @@ func resolveEdgeTrafficWindow(now time.Time, rng string, tzOffsetMin int) (from,
 		if !from.Before(to) {
 			from = curHour
 		}
-		return from, to, time.Hour, true
+		return from, to, time.Hour, false, true
 	case "24h":
-		return to.Add(-24 * time.Hour), to, time.Hour, true
+		return to.Add(-24 * time.Hour), to, time.Hour, false, true
 	case "7d":
-		// Align to 6-hour buckets across the last 7 days (28 points).
 		end := curHour.Add(time.Hour)
-		return end.Add(-7 * 24 * time.Hour), end, 6 * time.Hour, true
+		return end.Add(-7 * 24 * time.Hour), end, 6 * time.Hour, false, true
 	case "30d":
-		// 30 daily buckets aligned to client local midnight. Ceiling to the next UTC hour
-		// keeps sub-hour timezones (e.g. UTC+05:30) from dropping the current hour or
-		// shifting every local day label one day earlier.
 		loc := time.FixedZone("client", tzOffsetMin*60)
 		localNow := now.In(loc)
 		localNextMidnight := time.Date(localNow.Year(), localNow.Month(), localNow.Day()+1, 0, 0, 0, 0, loc)
 		to = ceilHourUTC(localNextMidnight)
 		from = to.Add(-30 * 24 * time.Hour)
-		return from, to, 24 * time.Hour, true
+		return from, to, 24 * time.Hour, false, true
+	case "90d":
+		to = ceilDayUTC(now)
+		from = to.Add(-90 * 24 * time.Hour)
+		return from, to, 24 * time.Hour, true, true
+	case "180d":
+		to = ceilDayUTC(now)
+		from = to.Add(-180 * 24 * time.Hour)
+		return from, to, 24 * time.Hour, true, true
+	case "1y":
+		to = ceilDayUTC(now)
+		from = to.Add(-365 * 24 * time.Hour)
+		return from, to, 7 * 24 * time.Hour, true, true
+	case "3y":
+		to = ceilDayUTC(now)
+		from = to.Add(-time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour)
+		return from, to, 7 * 24 * time.Hour, true, true
 	default:
-		return time.Time{}, time.Time{}, 0, false
+		return time.Time{}, time.Time{}, 0, false, false
 	}
+}
+
+func ceilDayUTC(t time.Time) time.Time {
+	u := t.UTC()
+	day := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	return day.Add(24 * time.Hour)
 }
 
 func ceilHourUTC(t time.Time) time.Time {

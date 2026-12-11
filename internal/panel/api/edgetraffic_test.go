@@ -229,7 +229,7 @@ func TestResolveEdgeTrafficWindowSubHourTimezone(t *testing.T) {
 	// 2026-12-08 18:15 UTC == 2026-12-08 23:45 IST (UTC+05:30, tz_offset=+330).
 	now := time.Date(2026, 12, 8, 18, 15, 0, 0, time.UTC)
 	curHour := now.Truncate(time.Hour)
-	from, to, bucketDur, ok := resolveEdgeTrafficWindow(now, "30d", 330)
+	from, to, bucketDur, _, ok := resolveEdgeTrafficWindow(now, "30d", 330)
 	if !ok || bucketDur != 24*time.Hour {
 		t.Fatalf("unexpected window result: ok=%v bucket=%v", ok, bucketDur)
 	}

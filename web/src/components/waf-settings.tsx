@@ -2,6 +2,7 @@ import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ShieldCheck } from 'lucide-react'
 import { useT } from '@/i18n'
+import { useTelemetryText } from '@/i18n/telemetry'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, wafStateTone, WAF_RULES_ONLY, type WAFPlatformView, type WAFProjectView, type WAFEnvironment } from '@/lib/waf'
 import { cn } from '@/lib/utils'
@@ -121,11 +122,14 @@ export function ProjectWAFSettings({ org, project }: { org: string; project: str
 }
 
 function ProjectForm({ org, project, view }: { org: string; project: string; view: WAFProjectView }) {
-  const T = useT(), t = T.extensions.waf.project, qc = useQueryClient(), writable = can(useOrgRole(org), 'member')
+  const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), qc = useQueryClient(), writable = can(useOrgRole(org), 'member')
   const [draft, setDraft] = React.useState(view.settings)
   const [rule, setRule] = React.useState(''), [path, setPath] = React.useState(''), [target, setTarget] = React.useState('')
   const [requestID, setRequestID] = React.useState(''), [before, setBefore] = React.useState('')
+  const [trendRange, setTrendRange] = React.useState<'7d' | '30d' | '90d' | '180d' | '1y' | '3y'>('30d')
+  const [tab, setTab] = React.useState<'protection' | 'rules' | 'exclusions' | 'events'>('protection')
   const stats = useQuery({ queryKey: ['waf-stats', org, project], queryFn: () => wafAPI.stats(org, project), refetchInterval: 10000 })
+  const trend = useQuery({ queryKey: ['waf-trend', org, project, trendRange], queryFn: () => wafAPI.trend(org, project, trendRange), enabled: tab === 'events', refetchInterval: 60000 })
   const events = useQuery({ queryKey: ['waf-events', org, project, requestID, before], queryFn: () => wafAPI.events(org, project, requestID, before), refetchInterval: 10000 })
   const services = useQuery(queries.services(org, project))
   const envs = useQuery(queries.environments(org, project))
@@ -134,7 +138,6 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const save = useMutation({ mutationFn: () => { const { rules: _rules, next_rule_code: _next, ...rest } = draft; return wafAPI.putProject(org, project, rest) }, onSuccess: v => { qc.setQueryData(['project-waf', org, project], v); setDraft(v.settings); toast(v.routes_warning || t.saved) }, onError: e => toastError(T, e) })
   const ruleBad = rule !== '' && !/^9\d{5}$/.test(rule)
   const full = draft.exclusions.length >= 200
-  const [tab, setTab] = React.useState<'protection' | 'rules' | 'exclusions' | 'events'>('protection')
   const [focusCode, setFocusCode] = React.useState<number>()
   const ruleCount = view.settings.rules?.length ?? 0
   const ruleName = (code: number) => view.settings.rules?.find(r => r.code === code)?.name
@@ -206,6 +209,61 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
         </section>}
 
         {tab === 'events' && <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-3 rounded-lg bg-fill-weak p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-medium text-subtitle">{telT.wafTrendTitle}</span>
+              <Segmented
+                size="sm"
+                aria-label={telT.wafTrendTitle}
+                value={trendRange}
+                onChange={setTrendRange}
+                options={(['7d', '30d', '90d', '180d', '1y', '3y'] as const).map((r) => ({ value: r, label: r }))}
+              />
+            </div>
+            {(() => {
+              const totals = (trend.data?.items ?? []).filter((d) => d.rule_id === 0)
+              const byDay = new Map<string, { blocked: number; logged: number }>()
+              for (const row of totals) {
+                const key = row.day.slice(0, 10)
+                const cur = byDay.get(key) ?? { blocked: 0, logged: 0 }
+                if (row.action === 'block') cur.blocked += row.count
+                else cur.logged += row.count
+                byDay.set(key, cur)
+              }
+              const days = [...byDay.entries()].sort(([a], [b]) => a.localeCompare(b))
+              if (days.length === 0) {
+                return <p className="font-desc text-xs text-description">{telT.wafTrendEmpty}</p>
+              }
+              const sumBlocked = days.reduce((s, [, v]) => s + v.blocked, 0)
+              const sumLogged = days.reduce((s, [, v]) => s + v.logged, 0)
+              const maxDay = Math.max(1, ...days.map(([, v]) => v.blocked + v.logged))
+              return (
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap gap-4 font-desc text-xs tabular-nums text-description">
+                    <span>{telT.wafTrendBlocked}: <strong className="text-danger-fg">{sumBlocked.toLocaleString()}</strong></span>
+                    <span>{telT.wafTrendLogged}: <strong className="text-title">{sumLogged.toLocaleString()}</strong></span>
+                  </div>
+                  <div className="flex h-16 items-end gap-px overflow-hidden rounded bg-surface px-1 pt-1" aria-label={telT.wafTrendTitle}>
+                    {days.map(([day, v]) => {
+                      const total = v.blocked + v.logged
+                      const hPct = Math.max(6, Math.round((total / maxDay) * 100))
+                      return (
+                        <div
+                          key={day}
+                          className="flex min-w-[2px] flex-1 flex-col justify-end"
+                          style={{ height: `${hPct}%` }}
+                          title={`${day}: ${telT.wafTrendBlocked} ${v.blocked.toLocaleString()}, ${telT.wafTrendLogged} ${v.logged.toLocaleString()}`}
+                        >
+                          {v.blocked > 0 && <div className="w-full bg-danger/80" style={{ flex: v.blocked }} />}
+                          {v.logged > 0 && <div className="w-full bg-info/60" style={{ flex: v.logged }} />}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })()}
+          </div>
           <p className="font-desc text-sm text-description">{t.eventsDescription} {stats.data && t.retained(stats.data.total, stats.data.blocked, stats.data.logged)}</p>
           <Field label={t.filter} htmlFor="waf-request-id"><Input id="waf-request-id" className="font-mono" value={requestID} onChange={e => { setRequestID(e.target.value); setBefore('') }} /></Field>
           {events.isError && <ErrorState error={events.error} onRetry={() => events.refetch()} />}

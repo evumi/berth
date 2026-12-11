@@ -13,7 +13,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 
-export const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d']
+export const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y']
 
 const HTTP_STATUS_TEXT: Record<string, string> = {
   '200': 'OK',
@@ -80,9 +80,13 @@ export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTraff
     const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
     return `${fmt.format(from)} – ${fmt.format(to)}`
   }
-  // [from, to) is half-open; format to - 1ms so inclusive daily ranges (7d/30d) end on today, not tomorrow.
+  // [from, to) is half-open; format to - 1ms so inclusive daily ranges (7d..3y) end on today, not tomorrow.
   const end = new Date(Math.max(from.getTime(), to.getTime() - 1))
-  const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric' })
+  const multiYear = from.getFullYear() !== end.getFullYear() || range === '1y' || range === '3y'
+  const fmt = new Intl.DateTimeFormat(
+    locale,
+    multiYear ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'numeric', day: 'numeric' },
+  )
   return `${fmt.format(from)} – ${fmt.format(end)}`
 }
 
@@ -91,6 +95,9 @@ export function formatTickLabel(iso: string, range: EdgeTrafficRange): string {
   if (Number.isNaN(d.getTime())) return ''
   if (range === 'today' || range === '24h') {
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  }
+  if (range === '1y' || range === '3y') {
+    return `${String(d.getFullYear()).slice(-2)}/${String(d.getMonth() + 1).padStart(2, '0')}`
   }
   return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
 }
@@ -111,7 +118,10 @@ function formatPointTooltipTime(iso: string, range: EdgeTrafficRange, lang: Lang
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
   const locale = localeFor(lang)
-  if (range === '30d') {
+  if (range === '1y' || range === '3y') {
+    return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric' }).format(d)
+  }
+  if (range === '30d' || range === '90d' || range === '180d') {
     return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(d)
   }
   return new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(d)
