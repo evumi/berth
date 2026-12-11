@@ -221,6 +221,13 @@ func (s *server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if s.d.Telemetry != nil {
+		svcIDs := make([]string, 0, len(svcs))
+		for _, svc := range svcs {
+			svcIDs = append(svcIDs, svc.ID)
+		}
+		_ = s.d.Telemetry.PurgeProject(context.WithoutCancel(ctx), os.OrgID(), p.ID, svcIDs)
+	}
 	s.routesChanged(ctx)
 	releaseHooks()
 	s.audit(r, os, "project.delete", "project:"+p.ID, map[string]any{"name": p.Name})

@@ -1,0 +1,327 @@
+package otelstore
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/evumi/berth/internal/panel/telemetry"
+)
+
+func dedupIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func toAny(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}
+
+// DeleteServiceData purges all hot (traces.db, metrics.db) and warm (stats-<YYYY>.db, including
+// sealed 0400 shards) OTel traces, spans, RED rollups, and error tracking data for serviceID.
+func (s *Store) DeleteServiceData(ctx context.Context, orgID, orgSlug, serviceID string) error {
+	serviceID = strings.TrimSpace(serviceID)
+	if serviceID == "" {
+		return nil
+	}
+	return s.deleteScopeData(ctx, orgID, orgSlug, "", []string{serviceID})
+}
+
+// DeleteProjectData purges all hot and warm OTel traces, spans, RED rollups, and error tracking
+// data belonging to projectID and its serviceIDs.
+func (s *Store) DeleteProjectData(ctx context.Context, orgID, orgSlug, projectID string, serviceIDs []string) error {
+	projectID = strings.TrimSpace(projectID)
+	svcs := dedupIDs(serviceIDs)
+	if projectID == "" && len(svcs) == 0 {
+		return nil
+	}
+	return s.deleteScopeData(ctx, orgID, orgSlug, projectID, svcs)
+}
+
+func (s *Store) deleteScopeData(ctx context.Context, orgID, orgSlug, projectID string, serviceIDs []string) error {
+	if err := ValidateOrgSlug(orgSlug); err != nil {
+		return err
+	}
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return err
+	}
+	defer release()
+
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	var firstErr error
+	recordErr := func(e error) {
+		if e != nil && firstErr == nil {
+			firstErr = e
+		}
+	}
+
+	// 1. Purge traces.db (trace_summaries, trace_spans, trace_usage, and error tracking tables),
+	// collecting any project-scoped error issue IDs first so warm error_buckets_1d deletes them too.
+	var projectIssueIDs []string
+	if fileExists(h.tracesPath) {
+		if tdb, err := h.getTracesDB(ctx, false, s.now()); err != nil {
+			recordErr(err)
+		} else if tdb != nil {
+			hasErr, herr := h.hasErrorSchema(ctx, tdb)
+			if herr != nil {
+				recordErr(herr)
+			} else {
+				if hasErr && projectID != "" {
+					projectIssueIDs, _ = collectProjectIssueIDs(ctx, tdb, projectID)
+				}
+				if err := purgeOTelTracesDB(ctx, tdb, hasErr, projectID, serviceIDs); err != nil {
+					recordErr(err)
+				} else {
+					reclaimDB(ctx, tdb)
+				}
+			}
+		}
+	}
+
+	// 2. Purge metrics.db (service_red_1m, service_red_1h) and refresh metric_usage.
+	if fileExists(h.metricsPath) {
+		if mdb, err := h.getMetricsDB(ctx, false, s.now()); err != nil {
+			recordErr(err)
+		} else if mdb != nil {
+			if err := purgeOTelMetricsDB(ctx, mdb, serviceIDs); err != nil {
+				recordErr(err)
+			} else {
+				_ = refreshMetricUsage(ctx, mdb)
+				reclaimDB(ctx, mdb)
+			}
+		}
+	}
+
+	// 3. Purge warm yearly shards (otel/<slug>/stats-<YYYY>.db), both active and sealed 0400.
+	years, err := telemetry.ListShardYears(h.dir)
+	if err != nil {
+		recordErr(err)
+		return firstErr
+	}
+	for _, y := range years {
+		path := filepath.Join(h.dir, telemetry.YearFileName(y))
+		meta, err := telemetry.ReadShardMeta(ctx, path)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				recordErr(err)
+			}
+			continue
+		}
+		expected := telemetry.ShardMeta{
+			Scope:     telemetry.ScopeOrg,
+			OrgID:     orgID,
+			ShardKind: telemetry.ShardKindOTelStatsYear,
+			ShardYear: y,
+		}
+		if meta.Sealed {
+			h.dbMu.Lock()
+			_ = h.closeYearLocked(y)
+			h.dbMu.Unlock()
+			err := telemetry.PurgeSealedShard(
+				ctx,
+				path,
+				expected,
+				func(ctx context.Context, ro *sql.DB) (bool, error) {
+					return otelYearHasScopeRows(ctx, ro, serviceIDs, projectIssueIDs)
+				},
+				func(ctx context.Context, tx *sql.Tx) error {
+					return purgeOTelYearTx(ctx, tx, serviceIDs, projectIssueIDs)
+				},
+			)
+			recordErr(err)
+			continue
+		}
+
+		ydb, err := h.getYearDB(ctx, y, true, s.now())
+		if err != nil {
+			recordErr(err)
+			continue
+		}
+		if ydb == nil {
+			continue
+		}
+		tx, err := ydb.BeginTx(ctx, nil)
+		if err != nil {
+			recordErr(err)
+			continue
+		}
+		if err := purgeOTelYearTx(ctx, tx, serviceIDs, projectIssueIDs); err != nil {
+			_ = tx.Rollback()
+			recordErr(err)
+			continue
+		}
+		if err := tx.Commit(); err != nil {
+			recordErr(err)
+			continue
+		}
+		reclaimDB(ctx, ydb)
+	}
+	return firstErr
+}
+
+func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, projectID string, serviceIDs []string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(serviceIDs) > 0 {
+		ph := placeholders(len(serviceIDs))
+		args := toAny(serviceIDs)
+		// Remove spans owned by the deleted service(s) as well as any child spans attached to
+		// traces rooted in the deleted service(s), then remove summaries and usage counters.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE trace_row_id IN (SELECT id FROM trace_summaries WHERE service_id IN (`+ph+`))`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_summaries WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_usage WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+
+	if hasErrSchema {
+		if len(serviceIDs) > 0 {
+			ph := placeholders(len(serviceIDs))
+			args := toAny(serviceIDs)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (SELECT id FROM error_issues WHERE service_id IN (`+ph+`))`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_issue_buckets_1m WHERE issue_id IN (SELECT id FROM error_issues WHERE service_id IN (`+ph+`))`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_events_1m WHERE service_id IN (`+ph+`)`, args...); err != nil {
+				return err
+			}
+		}
+		if projectID != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (SELECT id FROM error_issues WHERE project_id = ?)`, projectID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_issue_buckets_1m WHERE issue_id IN (SELECT id FROM error_issues WHERE project_id = ?)`, projectID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE project_id = ?`, projectID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func purgeOTelMetricsDB(ctx context.Context, db *sql.DB, serviceIDs []string) error {
+	if len(serviceIDs) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ph := placeholders(len(serviceIDs))
+	args := toAny(serviceIDs)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1m WHERE service_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1h WHERE service_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func collectProjectIssueIDs(ctx context.Context, db *sql.DB, projectID string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id FROM error_issues WHERE project_id = ?`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func otelYearHasScopeRows(ctx context.Context, db *sql.DB, serviceIDs, issueIDs []string) (bool, error) {
+	if len(serviceIDs) > 0 {
+		ph := placeholders(len(serviceIDs))
+		args := toAny(serviceIDs)
+		for _, tbl := range []string{"service_red_1d", "error_buckets_1d"} {
+			var one int
+			err := db.QueryRowContext(ctx, `SELECT 1 FROM `+tbl+` WHERE service_id IN (`+ph+`) LIMIT 1`, args...).Scan(&one)
+			if err == nil {
+				return true, nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+		}
+	}
+	if len(issueIDs) > 0 {
+		ph := placeholders(len(issueIDs))
+		var one int
+		err := db.QueryRowContext(ctx, `SELECT 1 FROM error_buckets_1d WHERE issue_id IN (`+ph+`) LIMIT 1`, toAny(issueIDs)...).Scan(&one)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func purgeOTelYearTx(ctx context.Context, tx *sql.Tx, serviceIDs, issueIDs []string) error {
+	if len(serviceIDs) > 0 {
+		ph := placeholders(len(serviceIDs))
+		args := toAny(serviceIDs)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1d WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE service_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	if len(issueIDs) > 0 {
+		ph := placeholders(len(issueIDs))
+		if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE issue_id IN (`+ph+`)`, toAny(issueIDs)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}

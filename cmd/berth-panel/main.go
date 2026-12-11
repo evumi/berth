@@ -928,6 +928,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		hooks.ServiceDeleting = cronMgr.ServiceDeleting
 	}
 	hooks.ServiceResourcesDeleting = storageMgr.ServiceDeleting
+	hooks.ServicesDeleted = func(ctx context.Context, orgID string, serviceIDs []string, projectID string) {
+		if projectID != "" {
+			_ = telMgr.PurgeProject(ctx, orgID, projectID, serviceIDs)
+			return
+		}
+		for _, sid := range serviceIDs {
+			_ = telMgr.PurgeService(ctx, orgID, sid)
+		}
+	}
 	// ---- end cron ----
 	// ---- end east-west ----
 	gitTok, err := staticGitToken(c.gh, log)

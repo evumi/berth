@@ -55,15 +55,25 @@ type WAFEventRow struct {
 	MatchesJSON   string `parquet:"matches_json" json:"matches_json,omitempty"`
 }
 
+// PendingPurge records a deleted service or project whose cold Parquet rows must be scrubbed
+// from local and S3 partitions. Persisting it in manifest.json guarantees crash-safe retries
+// if S3 is temporarily unreachable at deletion time.
+type PendingPurge struct {
+	ServiceID   string    `json:"service_id,omitempty"`
+	ProjectID   string    `json:"project_id,omitempty"`
+	RequestedAt time.Time `json:"requested_at"`
+}
+
 // OrgManifest is persisted atomically at <DataDir>/archive/orgs/<org-slug>/manifest.json
 // and mirrored to S3/R2 when remote sync is enabled.
 type OrgManifest struct {
-	Version    int                         `json:"version"`
-	OrgID      string                      `json:"org_id"`
-	OrgSlug    string                      `json:"org_slug"`
-	UpdatedAt  time.Time                   `json:"updated_at"`
-	Watermarks map[string]int64            `json:"watermarks"` // dataset -> next unarchived UTC day start (unix sec)
-	Partitions []core.ColdArchivePartition `json:"partitions"`
+	Version       int                         `json:"version"`
+	OrgID         string                      `json:"org_id"`
+	OrgSlug       string                      `json:"org_slug"`
+	UpdatedAt     time.Time                   `json:"updated_at"`
+	Watermarks    map[string]int64            `json:"watermarks"` // dataset -> next unarchived UTC day start (unix sec)
+	Partitions    []core.ColdArchivePartition `json:"partitions"`
+	PendingPurges []PendingPurge              `json:"pending_purges,omitempty"`
 }
 
 // ValidateDataset verifies that dataset is one of the supported cold archive datasets.

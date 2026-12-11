@@ -68,13 +68,29 @@ type OTelUsageSource interface {
 	OrgWarmBytes(orgSlug string) int64
 }
 
+// OTelPurger is optionally satisfied by OTelUsage (*otelstore.Store) so deleting a service or
+// project also clears its hot and warm OTel traces, RED rollups, and error tracking data.
+type OTelPurger interface {
+	DeleteServiceData(ctx context.Context, orgID, orgSlug, serviceID string) error
+	DeleteProjectData(ctx context.Context, orgID, orgSlug, projectID string, serviceIDs []string) error
+}
+
+// OTelWarmRoller is optionally satisfied by OTelUsage (*otelstore.Store) to flush completed
+// OTel daily warm rollups right before a disaster-recovery backup.
+type OTelWarmRoller interface {
+	RollupWarm(ctx context.Context, orgID, orgSlug string, now time.Time) error
+}
+
 // ColdArchiveHook is optionally attached by Phase 4's coldarchive.Manager to enforce
-// Archive-Before-Prune watermarks and report cold usage.
+// Archive-Before-Prune watermarks, report cold usage, and purge deleted services/projects.
 type ColdArchiveHook interface {
 	ColdWatermarkSec(orgSlug, dataset string) int64
 	RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg core.TelemetryPlatform, now time.Time) error
 	OrgColdUsage(orgSlug string) (localBytes, remoteBytes int64, partitions int)
 	DeleteOrgCold(ctx context.Context, orgSlug string) error
+	PurgeServiceCold(ctx context.Context, orgID, orgSlug, serviceID string) error
+	PurgeProjectCold(ctx context.Context, orgID, orgSlug, projectID string, serviceIDs []string) error
+	FlushOrgPendingPurges(ctx context.Context, orgID, orgSlug string) error
 }
 
 // ManagerConfig configures the control-plane telemetry Manager.
@@ -388,6 +404,143 @@ func (m *Manager) DeleteOrg(ctx context.Context, orgSlug string) error {
 		err2 = cold.DeleteOrgCold(ctx, orgSlug)
 	}
 	return errors.Join(err1, err2)
+}
+
+func (m *Manager) resolveOrgSlug(ctx context.Context, orgID string) (string, error) {
+	if m.cfg.MainStore == nil || orgID == "" {
+		return "", nil
+	}
+	org, err := m.cfg.MainStore.Org(orgID).Get(ctx)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if ValidateOrgSlug(org.Slug) != nil {
+		return "", nil
+	}
+	return org.Slug, nil
+}
+
+// PurgeService removes all hot, warm (including sealed past-year shards), OTel, and cold
+// Parquet archive data belonging to serviceID within orgID.
+func (m *Manager) PurgeService(ctx context.Context, orgID, serviceID string) error {
+	serviceID = strings.TrimSpace(serviceID)
+	if orgID == "" || serviceID == "" {
+		return nil
+	}
+	slug, err := m.resolveOrgSlug(ctx, orgID)
+	if err != nil || slug == "" {
+		return err
+	}
+	var errs []error
+	if m.cfg.Store != nil {
+		if err := m.cfg.Store.DeleteServiceData(ctx, orgID, slug, serviceID); err != nil {
+			m.cfg.Log.Warn("purge telemetry hot/warm service data", "org", slug, "service", serviceID, "err", err)
+			errs = append(errs, err)
+		}
+	}
+	if purger, ok := m.cfg.OTelUsage.(OTelPurger); ok && purger != nil {
+		if err := purger.DeleteServiceData(ctx, orgID, slug, serviceID); err != nil {
+			m.cfg.Log.Warn("purge otel hot/warm service data", "org", slug, "service", serviceID, "err", err)
+			errs = append(errs, err)
+		}
+	}
+	if cold := m.coldHook(); cold != nil {
+		if err := cold.PurgeServiceCold(ctx, orgID, slug, serviceID); err != nil {
+			m.cfg.Log.Warn("purge cold archive service data (durable retry queued)", "org", slug, "service", serviceID, "err", err)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// PurgeProject removes all hot, warm (including sealed past-year shards), OTel, and cold
+// Parquet archive data belonging to projectID and its serviceIDs within orgID.
+func (m *Manager) PurgeProject(ctx context.Context, orgID, projectID string, serviceIDs []string) error {
+	projectID = strings.TrimSpace(projectID)
+	svcs := dedupNonEmpty(serviceIDs)
+	if orgID == "" || (projectID == "" && len(svcs) == 0) {
+		return nil
+	}
+	slug, err := m.resolveOrgSlug(ctx, orgID)
+	if err != nil || slug == "" {
+		return err
+	}
+	var errs []error
+	if m.cfg.Store != nil {
+		if err := m.cfg.Store.DeleteProjectData(ctx, orgID, slug, projectID, svcs); err != nil {
+			m.cfg.Log.Warn("purge telemetry hot/warm project data", "org", slug, "project", projectID, "err", err)
+			errs = append(errs, err)
+		}
+	}
+	if purger, ok := m.cfg.OTelUsage.(OTelPurger); ok && purger != nil {
+		if err := purger.DeleteProjectData(ctx, orgID, slug, projectID, svcs); err != nil {
+			m.cfg.Log.Warn("purge otel hot/warm project data", "org", slug, "project", projectID, "err", err)
+			errs = append(errs, err)
+		}
+	}
+	if cold := m.coldHook(); cold != nil {
+		if err := cold.PurgeProjectCold(ctx, orgID, slug, projectID, svcs); err != nil {
+			m.cfg.Log.Warn("purge cold archive project data (durable retry queued)", "org", slug, "project", projectID, "err", err)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// PrepareBackup flushes completed daily warm rollups and any pending cold-archive purges right
+// before a disaster-recovery backup so warm shards are up to date and free of deleted services.
+func (m *Manager) PrepareBackup(ctx context.Context) error {
+	if m.cfg.Store == nil || m.cfg.MainStore == nil {
+		return nil
+	}
+	prepCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	now := m.cfg.Now().UTC()
+	var errs []error
+	if err := m.cfg.Store.RollupNodeMetrics(prepCtx, now); err != nil {
+		errs = append(errs, err)
+	}
+	orgs, err := m.cfg.MainStore.System().ListOrgs(prepCtx)
+	if err != nil {
+		errs = append(errs, err)
+		return errors.Join(errs...)
+	}
+	cold := m.coldHook()
+	otelRoller, _ := m.cfg.OTelUsage.(OTelWarmRoller)
+	for _, o := range orgs {
+		if prepCtx.Err() != nil {
+			break
+		}
+		if ValidateOrgSlug(o.Slug) != nil {
+			continue
+		}
+		if err := m.cfg.Store.RollupEdgeTrafficDaily(prepCtx, o.ID, o.Slug, now); err != nil {
+			errs = append(errs, err)
+		}
+		if err := m.cfg.Store.RollupServiceMetrics(prepCtx, o.ID, o.Slug, now); err != nil {
+			errs = append(errs, err)
+		}
+		if err := m.cfg.Store.RollupHTTPMetrics(prepCtx, o.ID, o.Slug, now); err != nil {
+			errs = append(errs, err)
+		}
+		if err := m.cfg.Store.RollupWAFDaily(prepCtx, o.ID, o.Slug, now); err != nil {
+			errs = append(errs, err)
+		}
+		if otelRoller != nil {
+			if err := otelRoller.RollupWarm(prepCtx, o.ID, o.Slug, now); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if cold != nil {
+			if err := cold.FlushOrgPendingPurges(prepCtx, o.ID, o.Slug); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Run performs startup backfill from legacy main-store tables, then runs periodic

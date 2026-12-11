@@ -287,12 +287,13 @@ func (m *Manager) openRemote(ctx context.Context, cfg core.TelemetryPlatform) (R
 // traces.db and waf_events into daily Parquet files, syncs incrementally to S3/R2 when enabled,
 // enforces 3-year retention expiry, and caps local cache size per org.
 func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg core.TelemetryPlatform, now time.Time) error {
-	ca := cfg.ColdArchive
-	if ca.Mode == core.ColdArchiveModeOff || len(ca.Datasets) == 0 {
-		return nil
-	}
 	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
 		return err
+	}
+	ca := cfg.ColdArchive
+	if ca.Mode == core.ColdArchiveModeOff || len(ca.Datasets) == 0 {
+		// Even when archiving is off, still flush any pending purges on existing partitions.
+		return m.FlushOrgPendingPurges(ctx, orgID, orgSlug)
 	}
 	if now.IsZero() {
 		now = m.cfg.Now().UTC()
@@ -307,6 +308,11 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
 	if err != nil {
 		return err
+	}
+	if len(mf.PendingPurges) > 0 {
+		if perr := m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, now); perr != nil {
+			m.cfg.Log.Warn("cold archive pending purge retry incomplete", "org", orgSlug, "err", perr)
+		}
 	}
 	dirty := false
 
@@ -768,8 +774,49 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 	}
 	defer src.Close()
 
-	if err := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, dst); err != nil {
-		return "", err
+	pm := newPurgeMatcher(mf.PendingPurges)
+	if !pm.empty() {
+		if !decrypt {
+			return "", fmt.Errorf("cold archive has pending service purges; retry export after purge completes: %w", core.ErrConflict)
+		}
+		tmpDir, err := m.ensureTmpDir()
+		if err != nil {
+			return "", err
+		}
+		rawTmp, err := os.CreateTemp(tmpDir, "export-raw-*.parquet")
+		if err != nil {
+			return "", err
+		}
+		rawPath := rawTmp.Name()
+		defer os.Remove(rawPath)
+		_ = os.Chmod(rawPath, 0o600)
+		copyErr := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, rawTmp)
+		_ = rawTmp.Close()
+		if copyErr != nil {
+			return "", copyErr
+		}
+		filteredPath := filepath.Join(tmpDir, fmt.Sprintf("export-filt-%d.parquet", m.cfg.Now().UnixNano()))
+		defer os.Remove(filteredPath)
+		n, err := filterPlainParquetFile(dataset, rawPath, filteredPath, pm)
+		if err != nil {
+			return "", err
+		}
+		if n == 0 {
+			return "", core.ErrNotFound
+		}
+		f, err := os.Open(filteredPath)
+		if err != nil {
+			return "", err
+		}
+		_, copyOutErr := io.Copy(dst, f)
+		_ = f.Close()
+		if copyOutErr != nil {
+			return "", copyOutErr
+		}
+	} else {
+		if err := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, dst); err != nil {
+			return "", err
+		}
 	}
 	partStem := strings.TrimSuffix(strings.TrimSuffix(target.Part, ".berth"), ".parquet")
 	outName := fmt.Sprintf("%s-%s-%s", orgSlug, dataset, dayUTC)
@@ -900,19 +947,19 @@ func (m *Manager) materializePlainParquet(ctx context.Context, orgID, orgSlug, d
 	return tmpPath, cleanup, nil
 }
 
-func (m *Manager) dayParts(orgID, orgSlug, dataset, dayUTC string) ([]string, error) {
+func (m *Manager) dayParts(orgID, orgSlug, dataset, dayUTC string) ([]string, purgeMatcher, error) {
 	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
-		return nil, err
+		return nil, purgeMatcher{}, err
 	}
 	if err := ValidateDataset(dataset); err != nil {
-		return nil, err
+		return nil, purgeMatcher{}, err
 	}
 	if _, err := ValidateDayUTC(dayUTC); err != nil {
-		return nil, err
+		return nil, purgeMatcher{}, err
 	}
 	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
 	if err != nil {
-		return nil, err
+		return nil, purgeMatcher{}, err
 	}
 	var parts []string
 	for _, p := range mf.Partitions {
@@ -921,9 +968,9 @@ func (m *Manager) dayParts(orgID, orgSlug, dataset, dayUTC string) ([]string, er
 		}
 	}
 	if len(parts) == 0 {
-		return nil, core.ErrNotFound
+		return nil, purgeMatcher{}, core.ErrNotFound
 	}
-	return parts, nil
+	return parts, newPurgeMatcher(mf.PendingPurges), nil
 }
 
 // LookupTrace scans all archived otel-traces Parquet parts for one UTC day for matching
@@ -934,7 +981,7 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 	if traceID == "" && requestID == "" {
 		return nil, fmt.Errorf("trace_id or request_id is required: %w", core.ErrInvalid)
 	}
-	parts, err := m.dayParts(orgID, orgSlug, DatasetOTelTraces, dayUTC)
+	parts, pm, err := m.dayParts(orgID, orgSlug, DatasetOTelTraces, dayUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -946,6 +993,9 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 		}
 		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetOTelTraces, dayUTC, partName)
 		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
 			return nil, err
 		}
 		scanErr := readParquetRows[OTelTraceRow](p, func(row OTelTraceRow) error {
@@ -953,6 +1003,9 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 				return ctx.Err()
 			}
 			if orgID != "" && row.OrgID != orgID {
+				return nil
+			}
+			if pm.matchTrace(row) {
 				return nil
 			}
 			if (traceID != "" && strings.ToLower(row.TraceID) == traceID) || (requestID != "" && row.RequestID == requestID) {
@@ -978,7 +1031,7 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 	if requestID == "" {
 		return nil, fmt.Errorf("request_id is required: %w", core.ErrInvalid)
 	}
-	parts, err := m.dayParts(orgID, orgSlug, DatasetWAFEvents, dayUTC)
+	parts, pm, err := m.dayParts(orgID, orgSlug, DatasetWAFEvents, dayUTC)
 	if err != nil {
 		return nil, err
 	}
@@ -990,6 +1043,9 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 		}
 		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetWAFEvents, dayUTC, partName)
 		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
 			return nil, err
 		}
 		scanErr := readParquetRows[WAFEventRow](p, func(row WAFEventRow) error {
@@ -997,6 +1053,9 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 				return ctx.Err()
 			}
 			if orgID != "" && row.OrgID != orgID {
+				return nil
+			}
+			if pm.matchWAF(row) {
 				return nil
 			}
 			if row.RequestID == requestID {

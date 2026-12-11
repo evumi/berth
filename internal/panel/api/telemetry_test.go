@@ -552,3 +552,80 @@ func TestTelemetryS3TwoPutBypassBlockedAndWarmSyncOnFreshPanel(t *testing.T) {
 		t.Fatalf("2-PUT endpoint bypass returned %d, want 422: %s", rB.status, rB.body)
 	}
 }
+
+func TestDeleteServicePurgesHotWarmAndColdTelemetry(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	dataDir := t.TempDir()
+	now := h.s.now().UTC()
+	oldDay := now.Add(-48 * time.Hour).Truncate(time.Hour)
+
+	telStore, err := telemetry.Open(dataDir, telemetry.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = telStore.Close() })
+	telMgr := telemetry.NewManager(telemetry.ManagerConfig{
+		MainStore: h.db,
+		Store:     telStore,
+		Box:       h.box,
+		Now:       func() time.Time { return now },
+	})
+	coldMgr := coldarchive.New(coldarchive.Config{
+		DataDir:   dataDir,
+		MainStore: h.db,
+		Telemetry: telMgr,
+		Box:       h.box,
+		Now:       func() time.Time { return now },
+	})
+	telMgr.SetColdArchive(coldMgr)
+	h.s.d.Telemetry = telMgr
+	h.s.d.ColdArchive = coldMgr
+
+	orgA, err := h.db.Org(w.orgA).Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed hot + warm + cold data for w.svc.
+	if err := telStore.MergeEdgeTraffic(ctx, w.orgA, orgA.Slug, []core.EdgeTrafficBucket{{
+		ServiceID: w.svc, EnvironmentID: w.prod, Hour: oldDay, Requests: 77, Pages: 50,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := telStore.AddWAFEvents(ctx, w.orgA, orgA.Slug, []core.WAFEvent{{
+		ID: "waf_del_1", OrgID: w.orgA, ProjectID: w.project, ServiceID: w.svc, EnvironmentID: w.prod,
+		At: oldDay, RequestID: "req_del_1", Action: "block",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := telStore.RollupEdgeTrafficDaily(ctx, w.orgA, orgA.Slug, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := telStore.RollupWAFDaily(ctx, w.orgA, orgA.Slug, now); err != nil {
+		t.Fatal(err)
+	}
+	cfg := core.DefaultTelemetryPlatform()
+	cfg.ColdArchive.Mode = core.ColdArchiveModeLocal
+	if err := coldMgr.RunOrgArchive(ctx, w.orgA, orgA.Slug, cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	if parts, err := coldMgr.ListOrgPartitions(ctx, w.orgA, orgA.Slug, coldarchive.DatasetWAFEvents); err != nil || len(parts) != 1 {
+		t.Fatalf("expected 1 cold archive partition before delete, got %d err=%v", len(parts), err)
+	}
+
+	// Delete service via HTTP API -> hot, warm, AND cold archive data for w.svc must all be purged!
+	rDel := w.owner.do(http.MethodDelete, "/orgs/"+w.orgA+"/services/"+w.svc, nil)
+	if rDel.status != http.StatusNoContent && rDel.status != http.StatusOK {
+		t.Fatalf("DELETE service = %d: %s", rDel.status, rDel.body)
+	}
+	if got, err := telStore.EdgeTrafficDaily(ctx, w.orgA, orgA.Slug, w.svc, w.prod, oldDay.Add(-24*time.Hour), now); err != nil || len(got) != 0 {
+		t.Fatalf("warm edge traffic remained after DELETE service: %d err=%v", len(got), err)
+	}
+	if got, err := telStore.WAFDailyTrend(ctx, w.orgA, orgA.Slug, w.project, w.svc, w.prod, oldDay.Add(-24*time.Hour), now); err != nil || len(got) != 0 {
+		t.Fatalf("warm waf trend remained after DELETE service: %d err=%v", len(got), err)
+	}
+	if parts, err := coldMgr.ListOrgPartitions(ctx, w.orgA, orgA.Slug, coldarchive.DatasetWAFEvents); err != nil || len(parts) != 0 {
+		t.Fatalf("cold archive partitions remained after DELETE service: %d err=%v", len(parts), err)
+	}
+}

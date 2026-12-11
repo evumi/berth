@@ -24,6 +24,8 @@ type TelemetryManager interface {
 	TelemetryStore() *telemetry.Store
 	IsMigrated() bool
 	DeleteOrg(ctx context.Context, orgSlug string) error
+	PurgeService(ctx context.Context, orgID, serviceID string) error
+	PurgeProject(ctx context.Context, orgID, projectID string, serviceIDs []string) error
 }
 
 // ColdArchiveManager serves org-scoped cold Parquet partition listing, decrypted export, and

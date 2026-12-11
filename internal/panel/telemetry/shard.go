@@ -497,3 +497,91 @@ func SealShard(ctx context.Context, path string, expected ShardMeta, now time.Ti
 	}
 	return nil
 }
+
+// PurgeSealedShard removes rows from a sealed (0400) yearly SQLite shard while keeping it
+// compact and read-only afterward. It first performs a read-only check via hasRows so shards
+// containing no matching data are left completely untouched. Callers must close any pooled
+// connections to path before calling PurgeSealedShard.
+func PurgeSealedShard(
+	ctx context.Context,
+	path string,
+	expected ShardMeta,
+	hasRows func(ctx context.Context, ro *sql.DB) (bool, error),
+	purgeTx func(ctx context.Context, tx *sql.Tx) error,
+) error {
+	if !fileExists(path) {
+		return nil
+	}
+	ro, meta, err := OpenReadOnlyShard(ctx, path, expected)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	found, err := hasRows(ctx, ro)
+	_ = ro.Close()
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("chmod rw for purge %s: %w", filepath.Base(path), err)
+	}
+	v := url.Values{}
+	v.Add("_pragma", "busy_timeout(5000)")
+	v.Add("_pragma", "synchronous(FULL)")
+	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
+	if err != nil {
+		return fmt.Errorf("open sealed shard for purge %s: %w", filepath.Base(path), err)
+	}
+	db.SetMaxOpenConns(1)
+	closeErr := func(cause error) error {
+		_ = db.Close()
+		return cause
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return closeErr(err)
+	}
+	if err := purgeTx(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		return closeErr(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return closeErr(err)
+	}
+
+	var busy, logPages, checkpointed int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
+		return closeErr(fmt.Errorf("wal_checkpoint purge %s: %w", filepath.Base(path), err))
+	}
+	if busy != 0 || logPages != checkpointed {
+		return closeErr(fmt.Errorf("wal_checkpoint incomplete on %s (busy=%d log=%d checkpointed=%d)", filepath.Base(path), busy, logPages, checkpointed))
+	}
+	var journalMode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode = DELETE`).Scan(&journalMode); err != nil {
+		return closeErr(fmt.Errorf("journal_mode delete purge %s: %w", filepath.Base(path), err))
+	}
+	if !strings.EqualFold(journalMode, "delete") {
+		return closeErr(fmt.Errorf("journal_mode purge %s = %q, want delete", filepath.Base(path), journalMode))
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+		return closeErr(fmt.Errorf("vacuum purge %s: %w", filepath.Base(path), err))
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	_ = os.Remove(path + "-wal")
+	_ = os.Remove(path + "-shm")
+	if meta.Sealed {
+		if err := os.Chmod(path, 0o400); err != nil {
+			return fmt.Errorf("re-seal chmod 0400 %s: %w", filepath.Base(path), err)
+		}
+	}
+	return nil
+}
