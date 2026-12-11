@@ -193,3 +193,57 @@ func TestCheckEdgeRedirectLoop(t *testing.T) {
 		t.Fatalf("SatAddInt64 overflow = %d, want MaxInt64", got)
 	}
 }
+
+func TestCanonicalTrafficHostAndExtractReferrerHost(t *testing.T) {
+	canonCases := []struct {
+		in   string
+		want string
+	}{
+		{"fluxaipro.art", "fluxaipro.art"},
+		{"WWW.FluxAIPro.art:443.", "fluxaipro.art"},
+		{"www.google.com", "google.com"},
+		{"www.bing.com:8443", "bing.com"},
+		{"preview.fluxaipro.art", "preview.fluxaipro.art"},
+		{"weixin110.qq.com", "weixin110.qq.com"},
+		{"www.com", "www.com"},
+		{"[::1]:443", "::1"},
+		{"", ""},
+		{"   ", ""},
+		{"bad\xffhost.example", ""},
+		{"evil\nhost.example", ""},
+	}
+	for _, tc := range canonCases {
+		if got := CanonicalTrafficHost(tc.in); got != tc.want {
+			t.Errorf("CanonicalTrafficHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	selfHosts := map[string]struct{}{
+		"fluxaipro.art":         {},
+		"preview.fluxaipro.art": {},
+	}
+	refCases := []struct {
+		name        string
+		referer     string
+		currentHost string
+		want        string
+	}{
+		{"empty", "", "fluxaipro.art", "(direct)"},
+		{"non-http scheme", "android-app://com.tencent.mm/", "fluxaipro.art", "(direct)"},
+		{"same host", "https://fluxaipro.art/pricing", "fluxaipro.art", "(direct)"},
+		{"www to apex self-referrer", "https://www.fluxaipro.art/pricing", "fluxaipro.art", "(direct)"},
+		{"apex to www self-referrer", "https://fluxaipro.art/pricing", "www.fluxaipro.art", "(direct)"},
+		{"uppercase and port self-referrer", "HTTPS://WWW.FLUXAIPRO.ART:8443/home?x=1", "fluxaipro.art:443", "(direct)"},
+		{"preview sibling domain self-referrer", "https://preview.fluxaipro.art/draft", "fluxaipro.art", "(direct)"},
+		{"external www normalized", "https://www.bing.com/search?q=flux", "fluxaipro.art", "bing.com"},
+		{"external google www normalized", "https://WWW.GOOGLE.COM:443/", "fluxaipro.art", "google.com"},
+		{"external wechat preserved", "https://weixin110.qq.com/cgi-bin/mmspamsupport-bin/newredirectconfirmcgi", "fluxaipro.art", "weixin110.qq.com"},
+		{"external duckduckgo preserved", "https://duckduckgo.com/", "fluxaipro.art", "duckduckgo.com"},
+		{"invalid utf8", "https://bad\xff.example/", "fluxaipro.art", "(direct)"},
+	}
+	for _, tc := range refCases {
+		if got := ExtractReferrerHost(tc.referer, tc.currentHost, selfHosts); got != tc.want {
+			t.Errorf("%s: ExtractReferrerHost(%q, %q) = %q, want %q", tc.name, tc.referer, tc.currentHost, got, tc.want)
+		}
+	}
+}

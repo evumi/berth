@@ -128,6 +128,20 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	domains, err := os.Domains(ctx, svc.ID, "")
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var selfHosts map[string]struct{}
+	if len(domains) > 0 {
+		selfHosts = make(map[string]struct{}, len(domains))
+		for _, d := range domains {
+			if canon := core.CanonicalTrafficHost(d.Hostname); canon != "" {
+				selfHosts[canon] = struct{}{}
+			}
+		}
+	}
 
 	// Merge persisted buckets with any unflushed in-memory deltas for near-real-time reads.
 	byHour := map[int64]core.EdgeTrafficBucket{}
@@ -168,7 +182,7 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	report := buildEdgeTrafficReport(rng, from, to, bucketDur, byHour, redirects)
+	report := buildEdgeTrafficReport(rng, from, to, bucketDur, byHour, redirects, selfHosts)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, report)
 }
@@ -278,6 +292,7 @@ func buildEdgeTrafficReport(
 	bucketDur time.Duration,
 	byHour map[int64]core.EdgeTrafficBucket,
 	redirects []core.EdgeRedirect,
+	selfHosts map[string]struct{},
 ) core.EdgeTrafficReport {
 	if redirects == nil {
 		redirects = []core.EdgeRedirect{}
@@ -348,7 +363,23 @@ func buildEdgeTrafficReport(
 		topPagesOther = core.SatAddInt64(topPagesOther, max(int64(0), b.TopPagesOther))
 		addCounts(brokenTotals, b.BrokenLinks)
 		brokenOther = core.SatAddInt64(brokenOther, max(int64(0), b.BrokenLinksOther))
-		addCounts(refTotals, b.TopReferrers)
+		for _, it := range b.TopReferrers {
+			if it.Key == "" || it.Count <= 0 {
+				continue
+			}
+			key := it.Key
+			if key != "(direct)" {
+				canon := core.CanonicalTrafficHost(key)
+				if canon == "" {
+					key = "(direct)"
+				} else if _, self := selfHosts[canon]; self {
+					key = "(direct)"
+				} else {
+					key = canon
+				}
+			}
+			refTotals[key] = core.SatAddInt64(refTotals[key], it.Count)
+		}
 		topReferrersOther = core.SatAddInt64(topReferrersOther, max(int64(0), b.TopReferrersOther))
 		addCounts(codeTotals, b.StatusCodes)
 		statusCodesOther = core.SatAddInt64(statusCodesOther, max(int64(0), b.StatusCodesOther))

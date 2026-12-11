@@ -212,7 +212,7 @@ func TestBuildEdgeTrafficReportDeterministicNonEvictingTopK(t *testing.T) {
 	}
 
 	for run := 0; run < 20; run++ {
-		rep := buildEdgeTrafficReport("30d", from, to, 24*time.Hour, byHour, nil)
+		rep := buildEdgeTrafficReport("30d", from, to, 24*time.Hour, byHour, nil, nil)
 		if len(rep.TopPages) != core.EdgeTrafficMaxPages {
 			t.Fatalf("run %d: expected %d top pages, got %d", run, core.EdgeTrafficMaxPages, len(rep.TopPages))
 		}
@@ -240,5 +240,43 @@ func TestResolveEdgeTrafficWindowSubHourTimezone(t *testing.T) {
 	lastBucketStart := to.Add(-24 * time.Hour).In(ist)
 	if lastBucketStart.Year() != 2026 || lastBucketStart.Month() != time.December || lastBucketStart.Day() != 8 {
 		t.Fatalf("expected final 30d bucket on local 2026-12-08 IST, got %v", lastBucketStart)
+	}
+}
+
+func TestBuildEdgeTrafficReportFoldsHistoricalSelfAndWWWReferrers(t *testing.T) {
+	from := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	byHour := map[int64]core.EdgeTrafficBucket{
+		from.Unix(): {
+			Hour:     from,
+			Requests: 100,
+			Pages:    100,
+			TopReferrers: []core.EdgeTrafficCount{
+				{Key: "(direct)", Count: 30},
+				{Key: "www.fluxaipro.art", Count: 25},
+				{Key: "preview.fluxaipro.art", Count: 10},
+				{Key: "FLUXAIPRO.ART:443", Count: 5},
+				{Key: "www.bing.com", Count: 12},
+				{Key: "bing.com", Count: 8},
+				{Key: "weixin110.qq.com", Count: 10},
+			},
+		},
+	}
+	selfHosts := map[string]struct{}{
+		"fluxaipro.art":         {},
+		"preview.fluxaipro.art": {},
+	}
+	rep := buildEdgeTrafficReport("24h", from, to, time.Hour, byHour, nil, selfHosts)
+	got := map[string]int64{}
+	var sum int64
+	for _, r := range rep.TopReferrers {
+		got[r.Key] = r.Count
+		sum += r.Count
+	}
+	if sum+rep.TopReferrersOther != 100 {
+		t.Fatalf("referrer conservation failed: sum=%d other=%d, want 100", sum, rep.TopReferrersOther)
+	}
+	if got["(direct)"] != 70 || got["bing.com"] != 20 || got["weixin110.qq.com"] != 10 || len(got) != 3 {
+		t.Fatalf("unexpected folded referrers: %+v", got)
 	}
 }

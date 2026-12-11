@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"net"
 	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -679,4 +681,59 @@ func MergeEdgeTrafficBucket(base, delta EdgeTrafficBucket) EdgeTrafficBucket {
 	)
 	out.IngressNodes = MergeIngressNodes(out.IngressNodes, delta.IngressNodes, EdgeTrafficMaxNodes)
 	return out
+}
+
+// CanonicalTrafficHost normalizes a hostname for edge traffic referrer matching and display:
+// trims whitespace, strips an optional port, lowercases, trims trailing dots, and strips an
+// optional leading "www." prefix when a dot remains (e.g. "WWW.FluxAIPro.art:443." -> "fluxaipro.art").
+// Returns "" for empty, invalid UTF-8, or control/whitespace-containing inputs.
+func CanonicalTrafficHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !utf8.ValidString(s) {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
+	}
+	s = strings.ToLower(strings.TrimSuffix(s, "."))
+	if s == "" {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return ""
+		}
+	}
+	if rest, ok := strings.CutPrefix(s, "www."); ok && strings.Contains(rest, ".") {
+		s = rest
+	}
+	return s
+}
+
+// ExtractReferrerHost parses an HTTP Referer URL and returns the canonical external referrer
+// hostname (lowercase, no port, no optional "www."), or "(direct)" when absent, invalid, or
+// matching currentHost / any canonical host in selfHosts.
+func ExtractReferrerHost(referer, currentHost string, selfHosts map[string]struct{}) string {
+	referer = strings.TrimSpace(referer)
+	if referer == "" || !utf8.ValidString(referer) {
+		return "(direct)"
+	}
+	u, err := url.Parse(referer)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "(direct)"
+	}
+	h := CanonicalTrafficHost(u.Hostname())
+	if h == "" {
+		return "(direct)"
+	}
+	if cur := CanonicalTrafficHost(currentHost); cur != "" && h == cur {
+		return "(direct)"
+	}
+	if _, self := selfHosts[h]; self {
+		return "(direct)"
+	}
+	return h
 }

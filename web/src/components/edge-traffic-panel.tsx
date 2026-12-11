@@ -788,9 +788,17 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
             {/* 3. Top Referrers */}
             <div className="min-w-0">
-              <div className="mb-2 flex h-8 items-center justify-between">
-                <h2 className="text-sm font-medium text-title">{et.cards.topReferrers}</h2>
-                <span className="font-desc text-xs text-helper">{et.cards.topReferrersCol}</span>
+              <div className="mb-2 flex h-8 items-center justify-between gap-2">
+                <h2 className="inline-flex min-w-0 items-center gap-2 text-sm font-medium text-title">
+                  <span className="truncate">{et.cards.topReferrers}</span>
+                  <span
+                    className="shrink-0 rounded-full bg-fill px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-description"
+                    title={et.cards.topReferrersHint}
+                  >
+                    HTTP Referer
+                  </span>
+                </h2>
+                <span className="shrink-0 font-desc text-xs text-helper">{et.cards.topReferrersCol}</span>
               </div>
               {shownRefs.length === 0 && refsOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
@@ -838,6 +846,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
                   )}
                 </ul>
               )}
+              <p className="mt-2 font-desc text-[11.5px] text-helper">{et.cards.topReferrersHint}</p>
             </div>
 
             {/* 4. Status Codes */}

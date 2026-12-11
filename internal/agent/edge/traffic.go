@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,6 +141,7 @@ func (c *edgeTrafficCollector) record(
 	hdrs trafficRequestHeaders,
 	status int,
 	respBytes int64,
+	selfHosts ...map[string]struct{},
 ) {
 	if orgID == "" || svcID == "" || envID == "" {
 		return
@@ -197,7 +197,22 @@ func (c *edgeTrafficCollector) record(
 		incBoundedMap(&b.codesMap, &b.codesOther, strconv.Itoa(status), 1, maxTrackedCodesPerWin)
 	}
 
-	cls := classifyTrafficRequest(lowerPath, method, contentType, hdrs)
+	var selfHostSet map[string]struct{}
+	if len(selfHosts) > 0 {
+		selfHostSet = selfHosts[0]
+	}
+	var cachedRef string
+	var refComputed bool
+	getRef := func() string {
+		if !refComputed {
+			cachedRef = extractReferrerHost(referer, host, selfHostSet)
+			refComputed = true
+		}
+		return cachedRef
+	}
+	cls := classifyTrafficRequest(lowerPath, method, contentType, hdrs, func() bool {
+		return getRef() != "(direct)"
+	})
 	switch cls {
 	case classAPI:
 		b.apiRequests++
@@ -229,7 +244,7 @@ func (c *edgeTrafficCollector) record(
 		b.pages++
 		routeKey := core.NormalizeTrafficRoute(cleanPath)
 		incBoundedMap(&b.pagesMap, &b.pagesOther, routeKey, 1, maxTrackedPagesPerWin)
-		ref := extractReferrerHost(referer, host)
+		ref := getRef()
 		incBoundedMap(&b.referrersMap, &b.referrersOther, ref, 1, maxTrackedReferrersPerWin)
 		if clientIP != "" || hdrs.userAgent != "" {
 			salt := c.saltLocked(now)
@@ -460,27 +475,10 @@ func sanitizeTrafficPath(raw string) string {
 	return truncateUTF8(out, maxTrafficPathLen)
 }
 
-func extractReferrerHost(referer, currentHost string) string {
-	referer = strings.TrimSpace(referer)
-	if referer == "" || !utf8.ValidString(referer) {
-		return "(direct)"
-	}
-	u, err := url.Parse(referer)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "(direct)"
-	}
-	rawHost := strings.TrimSuffix(u.Hostname(), ".")
-	if rawHost == "" || !utf8.ValidString(rawHost) {
-		return "(direct)"
-	}
-	h := strings.ToLower(rawHost)
-	if strings.EqualFold(h, strings.TrimSuffix(currentHost, ".")) {
-		return "(direct)"
-	}
-	for i := 0; i < len(h); i++ {
-		if h[i] <= 0x20 || h[i] == 0x7f {
-			return "(direct)"
-		}
+func extractReferrerHost(referer, currentHost string, selfHosts map[string]struct{}) string {
+	h := core.ExtractReferrerHost(referer, currentHost, selfHosts)
+	if h == "(direct)" {
+		return h
 	}
 	return truncateUTF8(h, maxTrafficHostLen)
 }
@@ -655,7 +653,7 @@ func (w *trafficResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hostEntry, host string) (http.ResponseWriter, func()) {
+func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string) (http.ResponseWriter, func()) {
 	if s.traffic == nil || e == nil || e.storage != nil || e.cfg.GetWake() {
 		return w, func() {}
 	}
@@ -664,6 +662,10 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 	envID := e.cfg.GetEnvId()
 	if orgID == "" || svcID == "" || envID == "" {
 		return w, func() {}
+	}
+	var selfHosts map[string]struct{}
+	if t != nil {
+		selfHosts = t.serviceHosts[serviceHostKey{orgID: orgID, serviceID: svcID}]
 	}
 	tw := &trafficResponseWriter{ResponseWriter: w}
 	method := r.Method
@@ -676,13 +678,18 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 	hdrs := trafficRequestHeaders{
 		userAgent:          r.Header.Get("User-Agent"),
 		secFetchDest:       r.Header.Get("Sec-Fetch-Dest"),
+		secFetchMode:       r.Header.Get("Sec-Fetch-Mode"),
+		secFetchSite:       r.Header.Get("Sec-Fetch-Site"),
+		secCHUA:            r.Header.Get("Sec-CH-UA"),
 		secPurpose:         r.Header.Get("Sec-Purpose"),
 		purpose:            r.Header.Get("Purpose"),
 		xMoz:               r.Header.Get("X-Moz"),
 		nextRouterPrefetch: r.Header.Get("Next-Router-Prefetch"),
 		rsc:                r.Header.Get("Rsc"),
 		accept:             r.Header.Get("Accept"),
+		acceptLanguage:     r.Header.Get("Accept-Language"),
 		xRequestedWith:     r.Header.Get("X-Requested-With"),
+		isHTTPS:            isHTTPS(r),
 	}
 	var clientIP string
 	if addr, _, ok := s.clientIP(r, e); ok {
@@ -703,7 +710,7 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 		if ct == "" {
 			ct = tw.Header().Get("Content-Type")
 		}
-		s.traffic.record(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes)
+		s.traffic.record(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes, selfHosts)
 	}
 }
 

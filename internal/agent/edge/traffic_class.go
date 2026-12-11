@@ -23,13 +23,18 @@ const (
 type trafficRequestHeaders struct {
 	userAgent          string
 	secFetchDest       string
+	secFetchMode       string
+	secFetchSite       string
+	secCHUA            string
 	secPurpose         string
 	purpose            string
 	xMoz               string
 	nextRouterPrefetch string
 	rsc                string
 	accept             string
+	acceptLanguage     string
 	xRequestedWith     string
+	isHTTPS            bool
 }
 
 const maxUAMatchBytes = 512
@@ -158,29 +163,61 @@ var botUASubstrings = []string{
 	"archive.org_bot",
 	"ia_archiver",
 	"scrapy",
-	"headlesschrome",
+	"headless",
 	"phantomjs",
 	"puppeteer",
 	"playwright",
 	"selenium",
 	"webdriver",
+	"chromedp",
+	"cypress",
+	"nightwatch",
+	"testcafe",
+	"katalon",
+	"jsdom",
+	"happy-dom",
 	"curl/",
+	"pycurl",
 	"wget/",
 	"python-requests",
 	"python-urllib",
+	"urllib3",
+	"http.client",
 	"httpx/",
 	"aiohttp",
+	"beautifulsoup",
+	"mechanize",
 	"go-http-client",
+	"fasthttp",
+	"colly",
+	"resty",
+	"reqwest",
+	"hyper/",
 	"java/",
 	"okhttp",
 	"apache-httpclient",
+	"ktor",
+	"dalvik/",
+	"cfnetwork/",
+	"alamofire",
+	"dart:io",
 	"libwww-perl",
 	"lwp-trivial",
 	"node-fetch",
 	"undici",
 	"axios/",
 	"got (",
+	"cheerio",
+	"deno/",
+	"bun/",
 	"guzzlehttp",
+	"php/",
+	"symfony",
+	"faraday",
+	"typhoeus",
+	"powershell",
+	"invoke-webrequest",
+	"winhttp",
 	"postmanruntime",
 	"insomnia/",
 	"httpie/",
@@ -197,12 +234,79 @@ var botUASubstrings = []string{
 	"censys",
 	"shodan",
 	"internetmeasurement",
+	"apify",
+	"zyte",
+	"scrapingbee",
+	"zenrows",
+	"brightdata",
+	"oxylabs",
+	"firecrawl",
+	"crawl4ai",
+	"httrack",
+	"nutch",
+	"heritrix",
+	"sitebulb",
+	"oncrawl",
+	"deepcrawl",
+	"lumar",
+	"barkrowler",
+	"blexbot",
+	"dataforseo",
+	"serpstatbot",
+	"seekport",
+	"coccocbot",
+	"yeti/",
+	"babbar",
+	"mojeek",
+	"turnitin",
+	"zoominfobot",
+	"facebookcatalog",
+	"feedly",
+	"inoreader",
+	"miniflux",
+	"freshrss",
+	"newsblur",
+	"tiny tiny rss",
+	"feedparser",
 	"crawler",
 	"spider",
 	"scraper",
 	"bot/",
 	"bot;",
 	"bot)",
+}
+
+// inAppOrWebViewUASubstrings exempts embedded WebViews and in-app browsers (WeChat, QQ, iOS/Android
+// app browsers, etc.) from mandatory Fetch Metadata checks since some WebView kernels omit Sec-Fetch-*.
+var inAppOrWebViewUASubstrings = []string{
+	"; wv)",
+	" wv)",
+	"micromessenger",
+	"mqqbrowser",
+	"qq/",
+	"alipay",
+	"dingtalk",
+	"baiduboxapp",
+	"weibo",
+	"fban/",
+	"fbav/",
+	"fb_iab",
+	"instagram",
+	"line/",
+	"kakaotalk",
+	"ucbrowser",
+	"quark",
+	"samsungbrowser",
+	"bytedance",
+	"toutiao",
+	"aweme",
+	"tiktok",
+	"naver",
+	"crios/",
+	"fxios/",
+	"edgios/",
+	"opios/",
+	"gsa/",
 }
 
 var apiExactOrPrefixes = []string{
@@ -281,7 +385,8 @@ var secFetchAssetDests = map[string]bool{
 
 // classifyTrafficRequest assigns a non-probe HTTP request to one of seven classes
 // using strict priority ordering (first match wins).
-func classifyTrafficRequest(lowerCleanPath, method, contentType string, h trafficRequestHeaders) trafficClass {
+// isExternalRef is optional and invoked lazily only when Sec-Fetch-Site is "same-origin".
+func classifyTrafficRequest(lowerCleanPath, method, contentType string, h trafficRequestHeaders, isExternalRef ...func() bool) trafficClass {
 	// 1. Built-in path rules (API and static asset prefixes/well-known files).
 	if isAPIPath(lowerCleanPath) {
 		return classAPI
@@ -296,8 +401,10 @@ func classifyTrafficRequest(lowerCleanPath, method, contentType string, h traffi
 		return classMonitor
 	}
 
-	// 3. Bot User-Agent (empty User-Agent also counts as bot).
-	if strings.TrimSpace(uaPrefix) == "" || matchesAnySubstring(uaPrefix, botUASubstrings) {
+	// 3. Explicit Bot User-Agent or headless Client Hint (empty User-Agent also counts as bot).
+	if strings.TrimSpace(uaPrefix) == "" ||
+		matchesAnySubstring(uaPrefix, botUASubstrings) ||
+		strings.Contains(lowerPrefix(h.secCHUA, maxUAMatchBytes), "headless") {
 		return classBot
 	}
 
@@ -306,40 +413,176 @@ func classifyTrafficRequest(lowerCleanPath, method, contentType string, h traffi
 		return classPrefetch
 	}
 
+	var extRef func() bool
+	if len(isExternalRef) > 0 {
+		extRef = isExternalRef[0]
+	}
+
 	// 5. Next.js App Router client navigation (Rsc: 1).
 	if strings.TrimSpace(h.rsc) == "1" {
+		if isBrowserNavigationBot(uaPrefix, h, true, extRef) {
+			return classBot
+		}
 		return classPage
 	}
 
-	// 6. Browser Sec-Fetch-Dest hint.
-	switch strings.ToLower(strings.TrimSpace(h.secFetchDest)) {
+	// 6. Browser Sec-Fetch-Dest / Sec-Fetch-Mode hints.
+	dest := strings.ToLower(strings.TrimSpace(h.secFetchDest))
+	mode := strings.ToLower(strings.TrimSpace(h.secFetchMode))
+	lowerCT := strings.ToLower(contentType)
+	switch dest {
 	case "document":
+		if isBrowserNavigationBot(uaPrefix, h, false, extRef) {
+			return classBot
+		}
+		// Direct downloads / feeds / APIs opened in a tab send Sec-Fetch-Dest: document
+		// without returning HTML; keep them out of page views without mislabeling as bots.
+		if lowerCT != "" && !isHTMLContentType(lowerCT) {
+			return classOther
+		}
 		return classPage
 	case "empty":
 		return classAPI
+	case "iframe", "frame", "fencedframe", "nested-document":
+		return classOther
 	default:
-		if dest := strings.ToLower(strings.TrimSpace(h.secFetchDest)); dest != "" && secFetchAssetDests[dest] {
+		if dest != "" && secFetchAssetDests[dest] {
 			return classAsset
 		}
 	}
+	// Explicit non-navigation fetch (e.g. fetch('/page') with Sec-Fetch-Mode: cors/no-cors/same-origin)
+	// must not fall through into top-level page views.
+	if mode != "" && mode != "navigate" {
+		if isAPIContentType(lowerCT) || strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest") {
+			return classAPI
+		}
+		if isAssetExtension(lowerCleanPath) {
+			return classAsset
+		}
+		return classOther
+	}
 
 	// 7. Fallback based on response Content-Type, Accept, XHR header, and asset extension.
-	lowerCT := strings.ToLower(contentType)
 	lowerAccept := strings.ToLower(h.accept)
-	if method == http.MethodGet && strings.Contains(lowerCT, "text/html") && strings.Contains(lowerAccept, "text/html") {
-		return classPage
+	if method == http.MethodGet && isHTMLContentType(lowerCT) && !strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest") {
+		if isBrowserNavigationBot(uaPrefix, h, false, extRef) {
+			return classBot
+		}
+		if acceptsHTML(lowerAccept) {
+			return classPage
+		}
 	}
-	if strings.Contains(lowerCT, "application/json") ||
-		strings.Contains(lowerCT, "+json") ||
-		strings.Contains(lowerCT, "text/event-stream") ||
-		strings.Contains(lowerCT, "application/grpc") ||
-		strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest") {
+	if isAPIContentType(lowerCT) || strings.EqualFold(strings.TrimSpace(h.xRequestedWith), "XMLHttpRequest") {
 		return classAPI
 	}
 	if isAssetExtension(lowerCleanPath) {
 		return classAsset
 	}
 	return classOther
+}
+
+func isHTMLContentType(lowerCT string) bool {
+	return strings.Contains(lowerCT, "text/html") || strings.Contains(lowerCT, "application/xhtml+xml")
+}
+
+func isAPIContentType(lowerCT string) bool {
+	return strings.Contains(lowerCT, "application/json") ||
+		strings.Contains(lowerCT, "+json") ||
+		strings.Contains(lowerCT, "text/event-stream") ||
+		strings.Contains(lowerCT, "application/grpc")
+}
+
+func acceptsHTML(lowerAccept string) bool {
+	return strings.Contains(lowerAccept, "text/html") || strings.Contains(lowerAccept, "application/xhtml+xml")
+}
+
+func hasAnySecFetch(h trafficRequestHeaders) bool {
+	return strings.TrimSpace(h.secFetchDest) != "" ||
+		strings.TrimSpace(h.secFetchMode) != "" ||
+		strings.TrimSpace(h.secFetchSite) != ""
+}
+
+// isBrowserNavigationBot detects automated HTTP scrapers that spoof ordinary browser User-Agents
+// on page-navigation candidates while preserving Safari, iOS/Android in-app WebViews (e.g. WeChat),
+// legacy browsers, plain-HTTP development requests, and Next.js Rsc navigations.
+func isBrowserNavigationBot(lowerUA string, h trafficRequestHeaders, isRSC bool, isExternalRef func() bool) bool {
+	// C. Every real web browser UA carries Mozilla/ or Opera/.
+	if !strings.Contains(lowerUA, "mozilla/") && !strings.Contains(lowerUA, "opera/") {
+		return true
+	}
+	// D. Over HTTPS, modern non-WebView Chromium (Chrome/Edg >= 85, OPR >= 71) and Firefox >= 95
+	// unconditionally emit Fetch Metadata headers; claiming such a UA with zero Sec-Fetch-* headers
+	// indicates a spoofed HTTP client.
+	if h.isHTTPS && !hasAnySecFetch(h) && requiresHTTPSFetchMetadata(lowerUA) {
+		return true
+	}
+	// E. Real desktop, mobile, and in-app WebView browsers always send Accept-Language on navigations.
+	if strings.TrimSpace(h.acceptLanguage) == "" {
+		return true
+	}
+	dest := strings.ToLower(strings.TrimSpace(h.secFetchDest))
+	mode := strings.ToLower(strings.TrimSpace(h.secFetchMode))
+	site := strings.ToLower(strings.TrimSpace(h.secFetchSite))
+	// F. Document navigations (non-RSC) always advertise HTML in Accept.
+	if !isRSC && dest == "document" && !acceptsHTML(strings.ToLower(h.accept)) {
+		return true
+	}
+	// G. Contradictory Fetch Metadata values that real browsers never emit together.
+	if !isRSC && dest == "document" && mode != "" && mode != "navigate" {
+		return true
+	}
+	if site == "same-origin" && isExternalRef != nil && isExternalRef() {
+		return true
+	}
+	return false
+}
+
+// requiresHTTPSFetchMetadata reports whether lowerUA claims a modern non-WebView Chromium or Firefox
+// release that always sends Sec-Fetch-* headers over HTTPS. Safari, iOS browsers/WKWebView, Android
+// WebView, WeChat/QQ/in-app browsers, and legacy releases are explicitly exempted.
+func requiresHTTPSFetchMetadata(lowerUA string) bool {
+	if matchesAnySubstring(lowerUA, inAppOrWebViewUASubstrings) {
+		return false
+	}
+	// Android WebViews occasionally omit "; wv)" while retaining "Version/x.y" alongside "Chrome/".
+	if strings.Contains(lowerUA, "android") && strings.Contains(lowerUA, "version/") {
+		return false
+	}
+	if v, ok := uaMajorVersion(lowerUA, "chrome/"); ok && v >= 85 {
+		return true
+	}
+	if v, ok := uaMajorVersion(lowerUA, "edg/"); ok && v >= 85 {
+		return true
+	}
+	if v, ok := uaMajorVersion(lowerUA, "opr/"); ok && v >= 71 {
+		return true
+	}
+	if v, ok := uaMajorVersion(lowerUA, "firefox/"); ok && v >= 95 {
+		return true
+	}
+	return false
+}
+
+func uaMajorVersion(lowerUA, token string) (int, bool) {
+	idx := strings.Index(lowerUA, token)
+	if idx < 0 {
+		return 0, false
+	}
+	rest := lowerUA[idx+len(token):]
+	n := 0
+	digits := 0
+	for i := 0; i < len(rest) && i < 4; i++ {
+		c := rest[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		n = n*10 + int(c-'0')
+		digits++
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func isAPIPath(lowerPath string) bool {
