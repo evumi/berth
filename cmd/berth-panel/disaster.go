@@ -21,6 +21,7 @@ type disasterFlags struct {
 	keyFile, endpoint, bucket, region, prefix string
 	interval, retention                       time.Duration
 	allowHTTP                                 bool
+	excludeTelemetry, includeHotTelemetry     bool
 }
 
 func (f *disasterFlags) register(fs *flag.FlagSet) {
@@ -32,6 +33,8 @@ func (f *disasterFlags) register(fs *flag.FlagSet) {
 	fs.DurationVar(&f.interval, "dr-interval", 24*time.Hour, "time between verified control-plane backups (minimum 1h)")
 	fs.DurationVar(&f.retention, "dr-retention", 14*24*time.Hour, "retention of successfully uploaded control-plane backups")
 	fs.BoolVar(&f.allowHTTP, "dr-allow-http", false, "allow plaintext HTTP to an operator-controlled local test object store")
+	fs.BoolVar(&f.excludeTelemetry, "dr-exclude-telemetry", os.Getenv("BERTH_DR_EXCLUDE_TELEMETRY") == "1", "exclude warm 3-year telemetry shards from scheduled DR backups")
+	fs.BoolVar(&f.includeHotTelemetry, "dr-include-hot-telemetry", os.Getenv("BERTH_DR_INCLUDE_HOT_TELEMETRY") == "1", "also include active hot telemetry working databases in scheduled DR backups")
 }
 
 func (f disasterFlags) config(dataDir string, log *slog.Logger) (*disaster.Config, error) {
@@ -43,7 +46,18 @@ func (f disasterFlags) config(dataDir string, log *slog.Logger) (*disaster.Confi
 	if err != nil {
 		return nil, err
 	}
-	c := &disaster.Config{DataDir: dataDir, KeyFile: f.keyFile, Version: version, Prefix: f.prefix, Interval: f.interval, Retention: f.retention, Remote: r, Log: log}
+	c := &disaster.Config{
+		DataDir:             dataDir,
+		KeyFile:             f.keyFile,
+		Version:             version,
+		Prefix:              f.prefix,
+		Interval:            f.interval,
+		Retention:           f.retention,
+		ExcludeTelemetry:    f.excludeTelemetry,
+		IncludeHotTelemetry: f.includeHotTelemetry,
+		Remote:              r,
+		Log:                 log,
+	}
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -66,6 +80,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	if command == "move-headscale" {
 		return true, moveHeadscaleCommand(args[1:], out)
 	}
+	if command == "telemetry-backup" || command == "telemetry-restore" {
+		return true, telemetryRecoveryCommand(command, args[1:], out)
+	}
 	if command != "backup" && command != "restore" && command != "recovery-key" {
 		return false, nil
 	}
@@ -78,6 +95,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	upload := fs.Bool("upload", false, "create, verify and upload using the --dr-* options and BERTH_DR_S3_* credentials")
 	minEpoch := fs.Uint64("min-epoch", 0, "restore only: make the restored panel's epoch at least this. Needed when the archive is older than a later restore or panel move: the nodes then follow a higher epoch than this archive would get, refuse the restored panel, and it retires itself. Use the epoch the refusing panel logs as \"newer\", plus one")
 	final := fs.Bool("final", false, "backup only: the last backup of a panel that moves to another machine. Retires the data directory first (the running panel stops and never serves from it again), waits for it to stop writing, then creates the archive. If the archive cannot be created the retirement is undone")
+	excludeTelemetry := fs.Bool("exclude-telemetry", false, "backup only: exclude 3-year warm telemetry shards and keep control-plane data only")
+	includeHotTelemetry := fs.Bool("include-hot-telemetry", false, "backup only: also include active hot telemetry working DBs (enabled automatically with --final)")
+	includeColdArchive := fs.Bool("include-cold-archive", false, "backup only: also include local cold Parquet raw detail archives (<DataDir>/archive/)")
 	var remote disasterFlags
 	remote.register(fs)
 	if err := fs.Parse(args[1:]); err != nil {
@@ -142,6 +162,12 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	defer cancel()
 	if command == "backup" && *upload {
 		remote.keyFile = *keyFile
+		if *excludeTelemetry {
+			remote.excludeTelemetry = true
+		}
+		if *includeHotTelemetry {
+			remote.includeHotTelemetry = true
+		}
 		c, err := remote.config(*dataDir, nil)
 		if err != nil {
 			return true, err
@@ -171,10 +197,18 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		if err := disaster.ValidateKeyLocation(*dataDir, *keyFile); err != nil {
 			return true, err
 		}
+		opts := disaster.CreateOptions{
+			ExcludeTelemetry:    *excludeTelemetry,
+			IncludeHotTelemetry: *includeHotTelemetry,
+			IncludeColdArchive:  *includeColdArchive,
+		}
 		if *final {
-			manifest, err = finalBackup(ctx, *dataDir, *output, key)
+			if !opts.ExcludeTelemetry {
+				opts.IncludeHotTelemetry = true
+			}
+			manifest, err = finalBackup(ctx, *dataDir, *output, key, opts)
 		} else {
-			manifest, err = disaster.Create(ctx, *dataDir, *output, key, version)
+			manifest, err = disaster.CreateWithOptions(ctx, *dataDir, *output, key, version, opts)
 		}
 		if err == nil {
 			// Stdout stays the manifest alone, for scripts that read it.
@@ -198,7 +232,7 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 // finalBackup is "backup --final": the panel is retired before its last snapshot, so nothing is
 // written after it and the old machine cannot bring the panel back (a reboot, systemd's
 // restart). The lock is held while the archive is made: no panel can start in between.
-func finalBackup(ctx context.Context, dataDir, output string, key []byte) (disaster.Manifest, error) {
+func finalBackup(ctx context.Context, dataDir, output string, key []byte, opts disaster.CreateOptions) (disaster.Manifest, error) {
 	if r, _ := disaster.Retired(dataDir); r != nil {
 		return disaster.Manifest{}, errors.New("this data directory is already retired; restore its final backup, or run \"berth-panel retire --undo\" if the move was given up")
 	}
@@ -217,12 +251,68 @@ func finalBackup(ctx context.Context, dataDir, output string, key []byte) (disas
 		return undo(err)
 	}
 	defer unlock()
-	m, err := disaster.Create(ctx, dataDir, output, key, version)
+	m, err := disaster.CreateWithOptions(ctx, dataDir, output, key, version, opts)
 	if err != nil {
 		return undo(err)
 	}
 	fmt.Fprintln(os.Stderr, "Final backup created. This data directory no longer runs a panel; restore the archive on the new machine and start the panel there.")
 	return m, nil
+}
+
+// telemetryRecoveryCommand implements "berth-panel telemetry-backup" and
+// "berth-panel telemetry-restore" so PostgreSQL panel deployments (which use pg_dump for control
+// plane state) can back up and restore local 3-year warm telemetry shards with the same encryption.
+func telemetryRecoveryCommand(command string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	fs.SetOutput(out)
+	dataDir := fs.String("data-dir", "/var/lib/berth/panel", "panel data directory containing telemetry/ and otel/")
+	keyFile := fs.String("key-file", os.Getenv("BERTH_DR_KEY_FILE"), "private recovery key file; never pass key bytes on the command line")
+	input := fs.String("input", "", "encrypted telemetry archive to restore")
+	output := fs.String("output", "", "new telemetry archive file (telemetry-backup)")
+	includeHot := fs.Bool("include-hot-telemetry", false, "telemetry-backup only: also include active hot telemetry DBs")
+	includeCold := fs.Bool("include-cold-archive", false, "telemetry-backup only: also include local cold Parquet archives")
+	overwrite := fs.Bool("overwrite", false, "telemetry-restore only: overwrite existing telemetry shards in --data-dir")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected telemetry recovery arguments")
+	}
+	if *keyFile == "" {
+		return errors.New("--key-file is required")
+	}
+	key, err := disaster.ReadKey(*keyFile)
+	if err != nil {
+		return err
+	}
+	defer clear(key)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	var m disaster.Manifest
+	if command == "telemetry-backup" {
+		if *output == "" {
+			return errors.New("--output must name a new archive file")
+		}
+		if err := disaster.ValidateKeyLocation(*dataDir, *keyFile); err != nil {
+			return err
+		}
+		m, err = disaster.CreateTelemetryArchive(ctx, *dataDir, *output, key, version, disaster.CreateOptions{
+			IncludeHotTelemetry: *includeHot,
+			IncludeColdArchive:  *includeCold,
+		})
+	} else {
+		if *input == "" {
+			return errors.New("--input is required")
+		}
+		m, err = disaster.RestoreTelemetryArchive(ctx, *input, *dataDir, key, *overwrite)
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(m)
 }
 
 // retireCommand is "berth-panel retire": mark a data directory as left by its panel, or with

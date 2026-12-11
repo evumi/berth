@@ -85,6 +85,25 @@ func validateMaterial(ctx context.Context, dir string) error {
 	if err = rows.Err(); err != nil {
 		return errors.New("cannot validate restored organization keys")
 	}
+	orgIDBySlug := map[string]string{}
+	orgRows, err := db.QueryContext(ctx, "SELECT id, slug FROM orgs")
+	if err != nil {
+		return errors.New("cannot validate restored organizations")
+	}
+	defer orgRows.Close()
+	for orgRows.Next() {
+		var id, slug string
+		if err = orgRows.Scan(&id, &slug); err != nil {
+			return errors.New("invalid restored organization row")
+		}
+		orgIDBySlug[slug] = id
+	}
+	if err = orgRows.Err(); err != nil {
+		return errors.New("cannot validate restored organizations")
+	}
+	if err = validateTelemetryTree(ctx, dir, orgIDBySlug); err != nil {
+		return err
+	}
 	return nil
 }
 

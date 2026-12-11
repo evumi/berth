@@ -127,14 +127,16 @@ func (s *s3Remote) Remove(ctx context.Context, key string) error {
 }
 
 type Config struct {
-	DataDir   string
-	KeyFile   string
-	Version   string
-	Prefix    string
-	Interval  time.Duration
-	Retention time.Duration
-	Remote    Remote
-	Log       *slog.Logger
+	DataDir             string
+	KeyFile             string
+	Version             string
+	Prefix              string
+	Interval            time.Duration
+	Retention           time.Duration
+	ExcludeTelemetry    bool
+	IncludeHotTelemetry bool
+	Remote              Remote
+	Log                 *slog.Logger
 }
 
 type Status struct {
@@ -211,7 +213,11 @@ func (c Config) BackupOnce(ctx context.Context) (string, error) {
 	}
 	defer os.RemoveAll(tmp)
 	file := filepath.Join(tmp, "control-plane.bdr")
-	if _, err = Create(ctx, c.DataDir, file, key, c.Version); err != nil {
+	opts := CreateOptions{
+		ExcludeTelemetry:    c.ExcludeTelemetry,
+		IncludeHotTelemetry: c.IncludeHotTelemetry,
+	}
+	if _, err = CreateWithOptions(ctx, c.DataDir, file, key, c.Version, opts); err != nil {
 		return "", err
 	}
 	// The exact uploaded artifact must pass a full restore before it becomes a successful backup.

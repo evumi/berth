@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -32,6 +31,7 @@ type File struct {
 
 type Manifest struct {
 	Format    int       `json:"format"`
+	Kind      string    `json:"kind,omitempty"` // "" = control-plane (+ optional telemetry), "telemetry" = standalone telemetry backup
 	Version   string    `json:"berth_version"`
 	CreatedAt time.Time `json:"created_at"`
 	Files     []File    `json:"files"`
@@ -53,7 +53,7 @@ func allowed(name string) bool {
 			return true
 		}
 	}
-	return false
+	return isTelemetryOrArchivePath(name)
 }
 
 func openDB(path string) (*sql.DB, error) {
@@ -157,10 +157,16 @@ func copyPrivate(source, dest string) error {
 	return cerr
 }
 
-// Create snapshots the live SQLite database without migrating it and encrypts only the
-// control-plane recovery material. output must not already exist. Key bytes never enter it
-// in plaintext; the archive contains master.key, not the independent recovery key.
+// Create snapshots the live SQLite database and 3-year warm telemetry shards without migrating
+// them, and encrypts the recovery material. output must not already exist. Key bytes never enter
+// it in plaintext; the archive contains master.key, not the independent recovery key.
 func Create(ctx context.Context, dataDir, output string, key []byte, version string) (Manifest, error) {
+	return CreateWithOptions(ctx, dataDir, output, key, version, CreateOptions{})
+}
+
+// CreateWithOptions creates a control-plane .bdr archive with explicit telemetry and cold
+// archive inclusion controls.
+func CreateWithOptions(ctx context.Context, dataDir, output string, key []byte, version string, opts CreateOptions) (Manifest, error) {
 	var m Manifest
 	stage, err := os.MkdirTemp("", "berth-dr-")
 	if err != nil {
@@ -213,6 +219,10 @@ func Create(ctx context.Context, dataDir, output string, key []byte, version str
 	if err := os.Chmod(filepath.Join(stage, "berth.db"), 0600); err != nil {
 		return m, err
 	}
+	stagedTel, err := stageTelemetryTree(ctx, dataDir, stage, opts)
+	if err != nil {
+		return m, err
+	}
 	for _, p := range required {
 		if _, err := os.Stat(filepath.Join(stage, filepath.FromSlash(p))); err != nil {
 			return m, fmt.Errorf("missing recovery material %s", p)
@@ -247,92 +257,15 @@ func Create(ctx context.Context, dataDir, output string, key []byte, version str
 			return m, errors.New("control-plane recovery material changed during backup; retry after the active operation")
 		}
 	}
-	m = Manifest{Format: 1, Version: version, CreatedAt: time.Now().UTC()}
-	var total int64
-	err = filepath.WalkDir(stage, func(path string, e fs.DirEntry, err error) error {
-		if err != nil || e.IsDir() {
-			return err
-		}
-		f, err := digestFile(path)
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(stage, path)
-		f.Path = filepath.ToSlash(rel)
-		total += f.Size
-		if total > maxArchiveBytes {
-			return errors.New("recovery material exceeds 32 GiB")
-		}
-		m.Files = append(m.Files, f)
-		if len(m.Files) > 4096 {
-			return errors.New("too many recovery files")
-		}
-		return nil
-	})
-	if err != nil {
-		return m, err
+	format := 1
+	if stagedTel > 0 {
+		format = 2
 	}
-	sort.Slice(m.Files, func(i, j int) bool { return m.Files[i].Path < m.Files[j].Path })
-	f, err := os.OpenFile(output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return m, err
-	}
-	ok := false
-	defer func() {
-		f.Close()
-		if !ok {
-			os.Remove(output)
-		}
-	}()
-	ew, err := newEncryptedWriter(f, key)
-	if err != nil {
-		return m, err
-	}
-	tw := tar.NewWriter(ew)
-	b, err := json.Marshal(m)
-	if err != nil {
-		return m, err
-	}
-	if err = tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(b))}); err != nil {
-		return m, err
-	}
-	if _, err = tw.Write(b); err != nil {
-		return m, err
-	}
-	for _, entry := range m.Files {
-		if ctx.Err() != nil {
-			return m, ctx.Err()
-		}
-		if err = tw.WriteHeader(&tar.Header{Name: entry.Path, Mode: 0600, Size: entry.Size}); err != nil {
-			return m, err
-		}
-		in, err := os.Open(filepath.Join(stage, filepath.FromSlash(entry.Path)))
-		if err != nil {
-			return m, err
-		}
-		_, err = io.Copy(tw, in)
-		in.Close()
-		if err != nil {
-			return m, err
-		}
-	}
-	if err = tw.Close(); err != nil {
-		return m, err
-	}
-	if err = ew.Close(); err != nil {
-		return m, err
-	}
-	if err = f.Sync(); err != nil {
-		return m, err
-	}
-	if err = f.Close(); err != nil {
-		return m, err
-	}
-	if err = syncDir(filepath.Dir(output)); err != nil {
-		return m, err
-	}
-	ok = true
-	return m, nil
+	return writeArchiveFromStage(ctx, stage, output, key, Manifest{
+		Format:    format,
+		Version:   version,
+		CreatedAt: time.Now().UTC(),
+	}, false)
 }
 
 // Restore validates authentication, manifest and every checksum before publishing a new
@@ -358,19 +291,22 @@ func Restore(ctx context.Context, archive, dest string, key []byte) (Manifest, e
 	}
 	tr := tar.NewReader(er)
 	h, err := tr.Next()
-	if err != nil || h.Name != "manifest.json" || h.Typeflag != tar.TypeReg || h.Size > 1<<20 {
+	if err != nil || h.Name != "manifest.json" || h.Typeflag != tar.TypeReg || h.Size > 4<<20 {
 		return m, errors.New("invalid recovery manifest")
 	}
 	if err = json.NewDecoder(tr).Decode(&m); err != nil {
 		return m, errors.New("invalid recovery manifest")
 	}
-	if m.Format != 1 || len(m.Files) == 0 || len(m.Files) > 4096 {
+	if (m.Format != 1 && m.Format != 2) || m.Kind != "" || len(m.Files) == 0 || len(m.Files) > maxArchiveFiles {
 		return m, errors.New("unsupported recovery manifest")
 	}
 	entries := map[string]File{}
 	var total int64
 	for _, f := range m.Files {
 		if !fs.ValidPath(f.Path) || strings.Contains(f.Path, "\\") || !allowed(f.Path) || f.Size < 0 || f.Size > maxArchiveBytes || len(f.SHA256) != 64 {
+			return m, errors.New("invalid recovery file manifest")
+		}
+		if m.Format == 1 && isTelemetryOrArchivePath(f.Path) {
 			return m, errors.New("invalid recovery file manifest")
 		}
 		if _, dup := entries[f.Path]; dup {
@@ -438,6 +374,9 @@ func Restore(ctx context.Context, archive, dest string, key []byte) (Manifest, e
 		return m, errors.New("unexpected archive payload")
 	}
 	if err = validateMaterial(ctx, stage); err != nil {
+		return m, err
+	}
+	if err = sealRestoredShards(ctx, stage); err != nil {
 		return m, err
 	}
 	// After the checks of what the archive carried: the restored data is a new panel epoch.

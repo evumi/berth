@@ -1012,7 +1012,8 @@ func Snapshot(ctx context.Context, dataDir, stage, version string) error {
 	out := archivePath(dataDir, stage)
 	tmp := out + ".tmp"
 	_ = os.Remove(tmp)
-	if _, err := disaster.Create(ctx, dataDir, tmp, key, version); err != nil {
+	opts := disaster.CreateOptions{IncludeHotTelemetry: stage == "final"}
+	if _, err := disaster.CreateWithOptions(ctx, dataDir, tmp, key, version, opts); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
