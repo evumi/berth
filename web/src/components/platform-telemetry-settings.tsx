@@ -20,7 +20,7 @@ import { toastError } from './shell'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from './ui/card'
-import { toast } from './ui/feedback'
+import { Callout, toast } from './ui/feedback'
 import { Field, Input, NativeSelect } from './ui/input'
 
 // Bounds mirror internal/core/telemetry.go so invalid edits are flagged before round-trip.
@@ -293,6 +293,9 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
               </table>
             </div>
           )}
+          <Callout tone="info" title={t.backupLifecycleTitle}>
+            {t.backupLifecycleBody}
+          </Callout>
         </CardBody>
       </Card>
 
@@ -389,6 +392,12 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                 </NativeSelect>
               </Field>
             </div>
+
+            {draft.cold_archive.mode === 'local' && (
+              <Callout tone="warn" title={t.coldLocalBackupWarnTitle}>
+                {t.coldLocalBackupWarnBody}
+              </Callout>
+            )}
 
             {coldEnabled && (
               <div className="flex flex-col gap-3 border-t border-border-light pt-4">

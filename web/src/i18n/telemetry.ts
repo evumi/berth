@@ -109,6 +109,12 @@ const en = {
   otelHotTraceRetentionTitle: 'Historical RED summary view',
   otelHotTraceRetentionBody:
     'RED metrics and latency percentiles span up to 3 years from warm daily rollups. Individual raw traces remain searchable in the hot window (up to 90 days); older traces can be searched or exported below when cold Parquet archiving is enabled.',
+  backupLifecycleTitle: 'Backups & deletion cleanup:',
+  backupLifecycleBody:
+    'Default .bdr backups include 3-year warm shards; hot DBs (hot.db, OTel metrics.db/traces.db) opt in via --include-hot-telemetry, --dr-include-hot-telemetry, backup --final, or panelmove; cold Parquet syncs to S3/R2 or opts in via --include-cold-archive / --dr-include-cold-archive. Deleting a service or project automatically purges all of its hot, warm (including sealed shards), OTel, and cold Parquet data.',
+  coldLocalBackupWarnTitle: 'Local cold archive is not in default .bdr backups',
+  coldLocalBackupWarnBody:
+    'In Local disk only mode, raw Parquet files exist only on this host. Pass --include-cold-archive (or --dr-include-cold-archive for scheduled DR) or switch to S3 / R2 sync so cold partitions survive host loss.',
 }
 
 type TelemetryDict = typeof en
@@ -222,6 +228,12 @@ const zh: TelemetryDict = {
   otelHotTraceRetentionTitle: '长周期 RED 汇总视图',
   otelHotTraceRetentionBody:
     'RED 请求量与延迟分位曲线来自温层按天汇总（最长 3 年）。单条原始 Trace 仅在热层保留窗口（最长 90 天）内可直接检索；若已开启 Parquet 冷归档，可在下方按日期检索或导出更早的明细。',
+  backupLifecycleTitle: '备份策略与删除清理：',
+  backupLifecycleBody:
+    '默认 .bdr 灾备包含 3 年温层年分片；热层库（hot.db、OTel metrics.db / traces.db）通过 --include-hot-telemetry、--dr-include-hot-telemetry、backup --final 或在线迁移纳入；冷层 Parquet 推荐增量同步至 S3/R2，也可通过 --include-cold-archive / --dr-include-cold-archive 打入备份。删除服务或项目时，会自动彻底清空其全部热层、温层（含已封档年分片）、OTel 与冷层 Parquet 数据。',
+  coldLocalBackupWarnTitle: '仅本地冷归档不会自动进入默认 .bdr 备份',
+  coldLocalBackupWarnBody:
+    '当前为「仅本地冷盘归档」模式，原始 Parquet 分区只保存在本机磁盘。请在备份时加上 --include-cold-archive（定时灾备加 --dr-include-cold-archive），或切换为 S3 / R2 同步以防单机故障丢失冷数据。',
 }
 
 const ja: TelemetryDict = {
@@ -333,6 +345,12 @@ const ja: TelemetryDict = {
   otelHotTraceRetentionTitle: '長期 RED 集計ビュー',
   otelHotTraceRetentionBody:
     'RED 指標とレイテンシ分位は日次ウォーム集計から最大 3 年分を表示します。個別の生 Trace はホット保持期間（最大 90 日）内で検索できます。Parquet コールドアーカイブを有効にしている場合は下から過去日分を検索・エクスポートできます。',
+  backupLifecycleTitle: 'バックアップと削除時のクリーンアップ:',
+  backupLifecycleBody:
+    '既定の .bdr バックアップには 3 年分のウォームシャードが含まれます。ホット DB（hot.db、OTel metrics.db / traces.db）は --include-hot-telemetry / --dr-include-hot-telemetry / backup --final / panelmove で含められます。コールド Parquet は S3/R2 同期または --include-cold-archive / --dr-include-cold-archive で保護されます。サービスやプロジェクトを削除すると、ホット・ウォーム（封印済みシャードを含む）・OTel・コールド Parquet データがすべて自動的に消去されます。',
+  coldLocalBackupWarnTitle: 'ローカルコールドアーカイブは既定の .bdr に含まれません',
+  coldLocalBackupWarnBody:
+    '「ローカルディスクのみ」モードでは Parquet ファイルはこのホスト上にのみ保存されます。ホスト障害に備えるには --include-cold-archive（定期 DR は --dr-include-cold-archive）を指定するか、S3 / R2 同期へ切り替えてください。',
 }
 
 const es: TelemetryDict = {
@@ -444,6 +462,12 @@ const es: TelemetryDict = {
   otelHotTraceRetentionTitle: 'Vista histórica de resumen RED',
   otelHotTraceRetentionBody:
     'Las métricas RED y percentiles de latencia abarcan hasta 3 años desde resúmenes diarios cálidos. Las trazas individuales sin procesar permanecen buscables en la ventana caliente (hasta 90 días); las más antiguas pueden consultarse o exportarse abajo si el archivo frío Parquet está activo.',
+  backupLifecycleTitle: 'Copias de seguridad y limpieza al eliminar:',
+  backupLifecycleBody:
+    'Las copias .bdr predeterminadas incluyen fragmentos cálidos de 3 años; las bases calientes (hot.db, OTel metrics.db/traces.db) se añaden con --include-hot-telemetry, --dr-include-hot-telemetry, backup --final o panelmove; el archivo frío Parquet se sincroniza con S3/R2 o se incluye con --include-cold-archive / --dr-include-cold-archive. Al eliminar un servicio o proyecto se purgan automáticamente todos sus datos calientes, cálidos (incluidos fragmentos sellados), OTel y Parquet fríos.',
+  coldLocalBackupWarnTitle: 'El archivo frío local no entra en las copias .bdr predeterminadas',
+  coldLocalBackupWarnBody:
+    'En modo Solo disco local, los archivos Parquet solo residen en este host. Usa --include-cold-archive (o --dr-include-cold-archive en DR programado) o cambia a sincronización S3 / R2 para protegerlos ante pérdida del host.',
 }
 
 export const telemetryText = { en, zh, ja, es } as const

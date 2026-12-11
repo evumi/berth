@@ -371,18 +371,27 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
   - `telemetry/system/stats-<YYYY>.db`（温层系统 3 年汇总）
   - `telemetry/orgs/<org-slug>/stats-<YYYY>.db`（温层组织 3 年汇总）
   - `otel/<org-slug>/stats-<YYYY>.db`（温层 OTel 3 年汇总）
-  - 可选：`telemetry/system/hot.db`、`telemetry/orgs/<org-slug>/hot.db`、`otel/<org-slug>/metrics.db`（用于 `--final` 面板迁移与本地全量备份，确保迁移切换后 7d/30d 细粒度曲线零断档；定时 S3 DR 默认仅打温层 + 可配开关 `--dr-include-hot-telemetry`）。
-  - 显式本地开关：`berth-panel backup --include-cold-archive` 允许将本地 `<DataDir>/archive/**` 一并打入离线 `.bdr`；`--exclude-telemetry` 允许紧急最小化灾备（仅核心 `berth.db` + 密钥）。
+  - 可选：`telemetry/system/hot.db`、`telemetry/orgs/<org-slug>/hot.db`、`otel/<org-slug>/metrics.db`、`otel/<org-slug>/traces.db`（用于 `--include-hot-telemetry`、`--dr-include-hot-telemetry`、`--final` 面板迁移与 `panelmove` 最终快照，确保迁移切换后 7d/30d 细粒度曲线、近期 Trace 与错误追踪状态零断档；定时 S3 DR 默认仅打温层，并在快照前自动触发 `telemetry.Manager.PrepareBackup` 刷新已结束自然日的温层汇总并重试未完成的冷归档清理）。
+  - 显式本地/定时开关：`berth-panel backup --include-cold-archive` 与定时灾备 `--dr-include-cold-archive`（`BERTH_DR_INCLUDE_COLD_ARCHIVE=1`）允许将本地 `<DataDir>/archive/**` 一并打入 `.bdr`（并在检测存在本地冷归档但未传入开关时在 `stderr` 提示）；`--exclude-telemetry` / `--dr-exclude-telemetry` 允许紧急最小化灾备（仅核心 `berth.db` + 密钥）。`Manifest.Telemetry` 记录本次归档包含的 `warm` / `hot` / `cold` 分层布尔与文件数摘要。
 - **快照方式优化（快且一致）**：
   - **已封档往年文件（`sealed=1`）**：只读不可变，直接 `copyPrivate` + SHA-256 校验，**无需 `VACUUM INTO`**，几乎零 CPU/锁开销。
   - **当年活跃 `stats-<YYYY>.db` / `hot.db`**：执行在线 `VACUUM INTO` 生成一致快照（文件通常仅几 MB～几十 MB，耗时毫秒到秒级）。
 - **限制与校验增强**：
   - `maxFiles` 从 `4096` 提升至 `16384`（3 年 × 多组织仍保持严格上限防 zip-bomb）；`maxArchiveBytes` 保持 `32 GiB`（温层 3 年汇总远小于此值）。
-  - `Restore` 同时兼容 `Format == 1`（老备份无遥测目录）与 `Format == 2`（含温层分片），新增校验：
-    1. 对每个恢复的 `telemetry/**.db` 和 `otel/**.db` 执行 `PRAGMA quick_check`；
-    2. 校验 `telemetry_meta.org_id` 与 `berth.db` `orgs` 表中的 `(org_id, slug)` 一致，防止错位或篡改；
-    3. 恢复后把 `sealed=1` 的年度分片维持 `0400` 只读权限。
-  - 更新 `disaster.NotInBackup()` 提示文案：明确说明冷层 S3 归档与热层原始 `traces.db` 未打入默认 `.bdr`（以及对应恢复/同步命令）。
+  - `Restore` 同时兼容 `Format == 1`（老备份无遥测目录）与 `Format == 2`（含温层/热层/冷层分片），新增校验：
+    1. 对每个恢复的 `telemetry/**.db` 和 `otel/**.db`（含 `metrics.db`、`traces.db`）执行 `PRAGMA quick_check`；
+    2. 校验 `telemetry_meta.org_id` / `otel_meta.org_id` 与 `berth.db` `orgs` 表中的 `(org_id, slug)` 一致，防止错位或篡改；
+    3. 对包含的冷归档 `archive/orgs/<slug>/manifest.json` 校验组织归属、`pending_purges` 合法性，以及每个本地 Parquet 分区文件的存在性与 SHA-256 一致性；
+    4. 恢复后把 `sealed=1` 的年度分片维持 `0400` 只读权限。
+  - 更新 `disaster.NotInBackup()` 提示文案：明确说明热层工作库（除非传入 `--include-hot-telemetry` / `--final`）与冷层原始归档（S3/R2 增量同步，除非传入 `--include-cold-archive`）未打入默认 `.bdr`。
+
+### 7.5 服务 / 项目删除时的全层数据彻底清理
+
+删除服务（`DELETE /orgs/{org}/projects/{project}/services/{service}`）或项目（`DELETE /orgs/{org}/projects/{project}`）时，通过 `deploy.Hooks.ServicesDeleted` 联动 `telemetry.Manager.PurgeService` / `PurgeProject`，确保被删目标的冷热数据无残留：
+
+1. **热层 SQLite**：删除 `telemetry/orgs/<slug>/hot.db` 中对应 `service_id` / `project_id` 的指标、HTTP、Edge 流量与 WAF 事件，以及 `otel/<slug>/{traces,metrics}.db` 中对应的 Traces、Spans、Error Issues / Buckets、RED 指标并重新统计用量与回收空间（`incremental_vacuum`）。
+2. **温层年度分片（含已封档 `0400` 往年分片）**：对活跃与已封档的 `telemetry/orgs/<slug>/stats-<YYYY>.db`、`otel/<slug>/stats-<YYYY>.db` 先只读探测是否命中目标行；未命中则原封不动，命中时由 `telemetry.PurgeSealedShard` 临时 `chmod 0600` → 事务删除 → 校验 `wal_checkpoint(TRUNCATE)` & `journal_mode=DELETE` → `VACUUM` → 清理 `-wal`/`-shm` → 重新 `chmod 0400` 封档。
+3. **冷层 Parquet（本地 + S3/R2，防崩溃/防断网）**：先将删除意图原子持久化至 `manifest.json` 的 `pending_purges`；读/查/导出路径立即按 `pending_purges` 过滤掉已删服务行；随后清理全部受影响分区——全为已删服务行的分区直接从本地与 S3/R2 删除，与其他服务混存的分区则解密过滤后用新派生密钥重写并覆盖本地与 S3/R2 及更新 `manifest.json` 校验和/行数；若当时 S3 不可达或进程异常退出，后台 `SweepAll`（即便 `mode=off`）及 `PrepareBackup` 会持续幂等重试直至清零。
 
 ### 7.2 定时 S3 灾备（`--dr-*`）与冷层增量协同
 

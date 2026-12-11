@@ -4955,6 +4955,12 @@ and `series` / `used_mb_max`).
 | GET | `/orgs/{org}/telemetry/archives` | org-wide viewer (`org:admin`) | Requires org-wide membership (`access_scope: all_projects`; project-scoped members get `403`); query `dataset?` (`otel-traces`\|`waf-events`) → `{items: [ColdArchivePartition]}` scoped to the org |
 | POST | `/orgs/{org}/telemetry/archives/export` | org-wide `eng`/`owner` (`org:admin`) | Requires org-wide `eng`/`owner` (`access_scope: all_projects`; `viewer`/`qa`/project-scoped get `403`); rate-limited (`20/min` per user) & audited; `{dataset, day_utc (YYYY-MM-DD), part?, trace_id?, request_id?}`. With `trace_id`/`request_id`, returns `{dataset, day_utc, items}` JSON from that day's archive; otherwise streams a decrypted `application/vnd.apache.parquet` file |
 
+Deleting a service (`DELETE /orgs/{org}/projects/{project}/services/{service}`) or project
+(`DELETE /orgs/{org}/projects/{project}`) automatically purges all matching telemetry rows across
+hot SQLite (`hot.db`, OTel `traces.db`/`metrics.db`), active and sealed (`0400`) warm yearly
+shards, and cold Parquet archives (local + S3/R2, with durable `pending_purges` retry and
+immediate read/export filtering if S3 is temporarily unreachable).
+
 ## Zero-container edge static sites
 
 Services with `kind: "static"` deploy immutable `.site` bundles served directly by Berth Edge

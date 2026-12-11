@@ -7524,7 +7524,18 @@ bounded panel memory:
   under `secrets.Box` in `system_settings`), atomic per-org `manifest.json`, Archive-Before-Prune
   watermarks (`pause_prune` compliance mode), incremental S3/R2 sync, `panelmove` pre-copy
   (`/api/v1/panel-move/archive/`), `berth-panel archive status|export|sync-down`, and org-scoped
-  Parquet download + single-day `trace_id`/`request_id` lookup APIs. See
+  Parquet download + single-day `trace_id`/`request_id` lookup APIs.
+- **Deletion purge & backup consistency**: deleting a service or project (`deploy.Hooks.ServicesDeleted`)
+  synchronously purges all matching rows across hot SQLite (`hot.db`, `otel/{traces,metrics}.db`),
+  active and sealed (`0400`) warm yearly shards (`PurgeSealedShard` checks existence read-only
+  before unsealing, deleting, `VACUUM`ing, removing WAL/SHM, and re-sealing `0400`), and cold
+  Parquet partitions (persisting `pending_purges` in `manifest.json` first for crash/S3-outage
+  durability, filtering reads/exports immediately, rewriting mixed partitions, deleting exclusive
+  partitions locally and on S3, and retrying on sweeps). Scheduled DR (`disaster.Config.BackupOnce`)
+  invokes `telemetry.Manager.PrepareBackup` before snapshotting to flush completed daily warm
+  rollups and pending cold purges, supports `--dr-include-hot-telemetry` (including `traces.db`)
+  and `--dr-include-cold-archive`, records per-tier counts in `Manifest.Telemetry`, and verifies
+  SQLite ownership plus cold Parquet SHA-256 digests against `manifest.json` on restore. See
   [proposals/tiered-telemetry-storage.md](proposals/tiered-telemetry-storage.md).
 
 ## PostgreSQL store (optional)
