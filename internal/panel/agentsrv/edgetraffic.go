@@ -269,12 +269,19 @@ func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 			os := m.st.Org(t.org)
 			svc, serr := os.Service(ctx, t.svc)
 			env, eerr := os.Environment(ctx, t.env)
-			if serr != nil || eerr != nil || svc.ProjectID != env.ProjectID {
+			switch {
+			case serr != nil:
+				err = serr
+			case eerr != nil:
+				err = eerr
+			case svc.ProjectID != env.ProjectID:
 				err = core.ErrNotFound
-			} else if slug, ok := m.orgSlug(ctx, t.org); ok {
-				err = ts.MergeEdgeTraffic(ctx, t.org, slug, buckets)
-			} else {
-				err = core.ErrNotFound
+			default:
+				if slug, oerr := m.orgSlug(ctx, t.org); oerr != nil {
+					err = oerr
+				} else {
+					err = ts.MergeEdgeTraffic(ctx, t.org, slug, buckets)
+				}
 			}
 		} else {
 			err = m.st.Org(t.org).MergeEdgeTraffic(ctx, buckets)

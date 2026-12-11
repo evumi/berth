@@ -88,6 +88,7 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 		from = from.UTC().Truncate(24 * time.Hour)
 		to = ceilDayUTC(to)
 	}
+	var legacyBuckets []core.EdgeTrafficBucket
 	if ts != nil {
 		org, oerr := os.Get(ctx)
 		if oerr != nil {
@@ -105,10 +106,10 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Dual-read legacy table while initial startup backfill is still running.
+		// Dual-read legacy table while initial startup backfill is still running (deduped below).
 		if !s.d.Telemetry.IsMigrated() {
 			if legacy, lerr := os.EdgeTraffic(ctx, svc.ID, env.ID, from, to); lerr == nil && len(legacy) > 0 {
-				stored = append(stored, legacy...)
+				legacyBuckets = legacy
 			}
 		}
 	} else {
@@ -126,8 +127,26 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 
 	// Merge persisted buckets with any unflushed in-memory deltas for near-real-time reads.
 	byHour := map[int64]core.EdgeTrafficBucket{}
+	storedDays := map[int64]bool{}
 	for _, b := range stored {
 		h := b.Hour.UTC().Truncate(time.Hour).Unix()
+		storedDays[(h/86400)*86400] = true
+		if cur, exists := byHour[h]; exists {
+			byHour[h] = core.MergeEdgeTrafficBucket(cur, b)
+		} else {
+			byHour[h] = b
+		}
+	}
+	// Prefer telemetry.Store over legacy rows per hour (or per day in daily mode) to prevent double-counting.
+	for _, b := range legacyBuckets {
+		h := b.Hour.UTC().Truncate(time.Hour).Unix()
+		if useDaily {
+			if storedDays[(h/86400)*86400] {
+				continue
+			}
+		} else if _, exists := byHour[h]; exists {
+			continue
+		}
 		if cur, exists := byHour[h]; exists {
 			byHour[h] = core.MergeEdgeTrafficBucket(cur, b)
 		} else {

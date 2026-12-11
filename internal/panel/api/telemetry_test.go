@@ -413,3 +413,72 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 		t.Fatalf("org viewer POST telemetry/archives/export = %d, want 403", r.status)
 	}
 }
+
+func TestBackfillIdempotentAndDualReadDedup(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	w := setupWorld(t, h)
+
+	now := h.s.now().UTC()
+	curHour := now.Truncate(time.Hour)
+	if err := h.db.Org(w.orgA).MergeEdgeTraffic(ctx, []core.EdgeTrafficBucket{
+		{ServiceID: w.svc, EnvironmentID: w.prod, Hour: curHour, Requests: 123, Pages: 100, Bytes: 4096},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	telDir := t.TempDir()
+	telStore, err := telemetry.Open(telDir, telemetry.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = telStore.Close() })
+
+	telMgr := telemetry.NewManager(telemetry.ManagerConfig{
+		MainStore: h.db,
+		Store:     telStore,
+		Box:       h.box,
+		Now:       func() time.Time { return now },
+	})
+	if err := telMgr.BackfillFromMainStore(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate interrupted migration (global marker deleted) and retry backfill:
+	// per-org backfill_done_v1 in hot.db MUST prevent double-counting edge traffic!
+	if err := h.db.System().DeleteSystemSetting(ctx, "telemetry.migrated_v1"); err != nil {
+		t.Fatal(err)
+	}
+	telMgr2 := telemetry.NewManager(telemetry.ManagerConfig{
+		MainStore: h.db,
+		Store:     telStore,
+		Box:       h.box,
+		Now:       func() time.Time { return now },
+	})
+	// Before telMgr2 runs backfill (IsMigrated() == false), dual-read MUST deduplicate
+	// overlapping hours between telemetry.Store and legacy table (123, not 246)!
+	h.s.d.Telemetry = telMgr2
+	rDual := w.owner.do(http.MethodGet, "/orgs/"+w.orgA+"/services/"+w.svc+"/edge-traffic?range=24h", nil)
+	if rDual.status != http.StatusOK {
+		t.Fatalf("dual-read edge-traffic = %d: %s", rDual.status, rDual.body)
+	}
+	var dualRep core.EdgeTrafficReport
+	rDual.json(t, &dualRep)
+	if dualRep.Summary.Requests != 123 {
+		t.Fatalf("dual-read edge-traffic requests = %d, want 123 (no double-count)", dualRep.Summary.Requests)
+	}
+
+	// Now retry backfill on telMgr2: per-org marker skips orgA, keeping requests == 123!
+	if err := telMgr2.BackfillFromMainStore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rAfter := w.owner.do(http.MethodGet, "/orgs/"+w.orgA+"/services/"+w.svc+"/edge-traffic?range=24h", nil)
+	if rAfter.status != http.StatusOK {
+		t.Fatalf("post-retry edge-traffic = %d: %s", rAfter.status, rAfter.body)
+	}
+	var afterRep core.EdgeTrafficReport
+	rAfter.json(t, &afterRep)
+	if afterRep.Summary.Requests != 123 {
+		t.Fatalf("post-retry edge-traffic requests = %d, want 123 (idempotent backfill)", afterRep.Summary.Requests)
+	}
+}

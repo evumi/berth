@@ -803,8 +803,6 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	defer telStore.Close()
 	reg.SetTelemetryStore(telStore)
-	wafMgr := waf.New(waf.Config{Store: db, Telemetry: telStore, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
-	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	otelStore, err := otelstore.Open(c.dataDir)
 	if err != nil {
 		return fmt.Errorf("otel store: %w", err)
@@ -817,6 +815,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		OTelUsage: otelStore,
 		Log:       log.With("component", "telemetry"),
 	})
+	wafMgr := waf.New(waf.Config{Store: db, Telemetry: telStore, TelemetryMigrated: telMgr.IsMigrated, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
+	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	coldMgr := coldarchive.New(coldarchive.Config{
 		DataDir:   c.dataDir,
 		MainStore: db,

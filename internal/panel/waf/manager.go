@@ -36,6 +36,7 @@ type Agents interface {
 type Config struct {
 	Store                        store.Store
 	Telemetry                    *telemetry.Store
+	TelemetryMigrated            func() bool
 	Agents                       Agents
 	Routes                       core.RouteRefresher
 	Edge                         routing.EdgeSource
@@ -354,10 +355,12 @@ func (m *Manager) sync(ctx context.Context) {
 		delete(m.rulesOnly, n.ID)
 		m.mu.Unlock()
 	}
-	orgs, err := m.c.Store.System().ListOrgs(ctx)
-	if err == nil {
-		for _, o := range orgs {
-			_ = m.c.Store.Org(o.ID).PruneWAFEvents(ctx, time.Now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+	if m.c.Telemetry == nil || m.c.TelemetryMigrated == nil || m.c.TelemetryMigrated() {
+		orgs, err := m.c.Store.System().ListOrgs(ctx)
+		if err == nil {
+			for _, o := range orgs {
+				_ = m.c.Store.Org(o.ID).PruneWAFEvents(ctx, time.Now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+			}
 		}
 	}
 }

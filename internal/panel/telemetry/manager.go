@@ -493,7 +493,8 @@ func (m *Manager) SweepAll(ctx context.Context) {
 
 // BackfillFromMainStore copies any pre-existing hot telemetry rows from the legacy berth.db/PG
 // tables into <DataDir>/telemetry/ once on first startup, rolls up completed days, and records
-// telemetry.migrated_v1 so subsequent restarts skip backfill cleanly.
+// telemetry.migrated_v1 so subsequent restarts skip backfill cleanly. Per-org and system markers
+// in hot.db make partial retries idempotent without double-counting edge traffic.
 func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 	if m.cfg.Store == nil || m.cfg.MainStore == nil {
 		m.migrated.Store(true)
@@ -502,23 +503,41 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 	if _, err := m.cfg.MainStore.System().SystemSetting(ctx, migrationMarkerKey); err == nil {
 		m.migrated.Store(true)
 		return nil
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return err
 	}
 
 	now := m.cfg.Now().UTC()
 	sys := m.cfg.MainStore.System()
 
 	// 1. Node metrics (last 7 days).
-	if nodes, err := sys.ListNodes(ctx); err == nil {
+	if !m.cfg.Store.IsSystemBackfilled(ctx) {
+		nodes, err := sys.ListNodes(ctx)
+		if err != nil {
+			return err
+		}
 		since7d := now.Add(-7 * 24 * time.Hour)
+		sysHadData := false
 		for _, n := range nodes {
 			pts, err := sys.NodeMetrics(ctx, n.ID, since7d)
-			if err == nil && len(pts) > 0 {
+			if err != nil {
+				return err
+			}
+			if len(pts) > 0 {
 				if err := m.cfg.Store.PutNodeMetrics(ctx, pts); err != nil {
 					return err
 				}
+				sysHadData = true
 			}
 		}
-		_ = m.cfg.Store.RollupNodeMetrics(ctx, now)
+		if sysHadData {
+			if err := m.cfg.Store.RollupNodeMetrics(ctx, now); err != nil {
+				return err
+			}
+			if err := m.cfg.Store.MarkSystemBackfilled(ctx, now); err != nil {
+				return err
+			}
+		}
 	}
 
 	// 2. Per-org metrics, HTTP metrics, Edge traffic, and WAF events.
@@ -536,22 +555,30 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 		if ValidateOrgSlug(o.Slug) != nil {
 			continue
 		}
+		if m.cfg.Store.IsOrgBackfilled(ctx, o.ID, o.Slug) {
+			continue
+		}
+		orgHadData := false
 		os := m.cfg.MainStore.Org(o.ID)
 		projects, err := os.Projects(ctx)
 		if err != nil {
-			continue
+			return err
 		}
 		for _, p := range projects {
-			// Backfill WAF events (paged, up to 10k recent rows).
+			// Backfill all legacy WAF events (paged up to the 100k legacy cap).
 			before := ""
-			for page := 0; page < 50; page++ {
+			for page := 0; page < 500; page++ {
 				evs, err := os.WAFEvents(ctx, core.WAFEventFilter{ProjectID: p.ID, Before: before, Limit: 200})
-				if err != nil || len(evs) == 0 {
+				if err != nil {
+					return err
+				}
+				if len(evs) == 0 {
 					break
 				}
 				if err := m.cfg.Store.AddWAFEvents(ctx, o.ID, o.Slug, evs); err != nil {
 					return err
 				}
+				orgHadData = true
 				before = evs[len(evs)-1].ID
 				if len(evs) < 200 {
 					break
@@ -560,11 +587,11 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 
 			envs, err := os.Environments(ctx, p.ID)
 			if err != nil {
-				continue
+				return err
 			}
 			svcs, err := os.Services(ctx, p.ID)
 			if err != nil {
-				continue
+				return err
 			}
 			for _, svc := range svcs {
 				for _, env := range envs {
@@ -572,18 +599,31 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 						continue
 					}
 					// Backfill edge traffic hourly (last 30d).
-					if eb, err := os.EdgeTraffic(ctx, svc.ID, env.ID, since30d, now.Add(time.Hour)); err == nil && len(eb) > 0 {
+					eb, err := os.EdgeTraffic(ctx, svc.ID, env.ID, since30d, now.Add(time.Hour))
+					if err != nil {
+						return err
+					}
+					if len(eb) > 0 {
 						if err := m.cfg.Store.MergeEdgeTraffic(ctx, o.ID, o.Slug, eb); err != nil {
 							return err
 						}
+						orgHadData = true
 					}
 					// Backfill container metrics (last 7d).
-					if ins, err := os.ServiceInstances(ctx, svc.ID, env.ID); err == nil && len(ins) > 0 {
+					ins, err := os.ServiceInstances(ctx, svc.ID, env.ID)
+					if err != nil {
+						return err
+					}
+					if len(ins) > 0 {
 						ids := make([]string, len(ins))
 						for i, in := range ins {
 							ids[i] = in.ID
 						}
-						if mpts, err := os.Metrics(ctx, ids, since7d); err == nil && len(mpts) > 0 {
+						mpts, err := os.Metrics(ctx, ids, since7d)
+						if err != nil {
+							return err
+						}
+						if len(mpts) > 0 {
 							samples := make([]ServiceMetricSample, 0, len(mpts))
 							for _, mp := range mpts {
 								samples = append(samples, ServiceMetricSample{
@@ -595,10 +635,15 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 							if err := m.cfg.Store.PutServiceMetrics(ctx, o.ID, o.Slug, samples); err != nil {
 								return err
 							}
+							orgHadData = true
 						}
 					}
 					// Backfill HTTP metrics (last 7d at 1m resolution).
-					if hpts, err := os.HTTPMetrics(ctx, svc.ID, env.ID, since7d, time.Minute); err == nil && len(hpts) > 0 {
+					hpts, err := os.HTTPMetrics(ctx, svc.ID, env.ID, since7d, time.Minute)
+					if err != nil {
+						return err
+					}
+					if len(hpts) > 0 {
 						for i := range hpts {
 							hpts[i].ServiceID = svc.ID
 							hpts[i].EnvironmentID = env.ID
@@ -618,14 +663,28 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 						if err := m.cfg.Store.PutHTTPMetrics(ctx, o.ID, o.Slug, hpts); err != nil {
 							return err
 						}
+						orgHadData = true
 					}
 				}
 			}
 		}
-		_ = m.cfg.Store.RollupEdgeTrafficDaily(ctx, o.ID, o.Slug, now)
-		_ = m.cfg.Store.RollupServiceMetrics(ctx, o.ID, o.Slug, now)
-		_ = m.cfg.Store.RollupHTTPMetrics(ctx, o.ID, o.Slug, now)
-		_ = m.cfg.Store.RollupWAFDaily(ctx, o.ID, o.Slug, now)
+		if orgHadData {
+			if err := m.cfg.Store.RollupEdgeTrafficDaily(ctx, o.ID, o.Slug, now); err != nil {
+				return err
+			}
+			if err := m.cfg.Store.RollupServiceMetrics(ctx, o.ID, o.Slug, now); err != nil {
+				return err
+			}
+			if err := m.cfg.Store.RollupHTTPMetrics(ctx, o.ID, o.Slug, now); err != nil {
+				return err
+			}
+			if err := m.cfg.Store.RollupWAFDaily(ctx, o.ID, o.Slug, now); err != nil {
+				return err
+			}
+			if err := m.cfg.Store.MarkOrgBackfilled(ctx, o.ID, o.Slug, now); err != nil {
+				return err
+			}
+		}
 	}
 
 	marker, _ := json.Marshal(map[string]any{"migrated_at": now.Format(time.RFC3339)})

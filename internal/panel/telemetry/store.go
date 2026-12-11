@@ -1045,3 +1045,39 @@ func (s *Store) WithSystemYear(ctx context.Context, year int, writable bool, fn 
 	}
 	return fn(db)
 }
+
+const backfillDoneKey = "backfill_done_v1"
+
+// IsSystemBackfilled reports whether system node metrics have already been backfilled from the main store.
+func (s *Store) IsSystemBackfilled(ctx context.Context) bool {
+	var done bool
+	_ = s.WithSystemHot(ctx, false, func(db *sql.DB) error {
+		done = loadWatermark(ctx, db, backfillDoneKey) > 0
+		return nil
+	})
+	return done
+}
+
+// MarkSystemBackfilled records completion of system node metrics backfill in system/hot.db.
+func (s *Store) MarkSystemBackfilled(ctx context.Context, now time.Time) error {
+	return s.WithSystemHot(ctx, true, func(db *sql.DB) error {
+		return saveWatermark(ctx, db, backfillDoneKey, 1, now)
+	})
+}
+
+// IsOrgBackfilled reports whether an organization's legacy hot telemetry has already been backfilled.
+func (s *Store) IsOrgBackfilled(ctx context.Context, orgID, orgSlug string) bool {
+	var done bool
+	_ = s.WithOrgHot(ctx, orgID, orgSlug, false, func(db *sql.DB) error {
+		done = loadWatermark(ctx, db, backfillDoneKey) > 0
+		return nil
+	})
+	return done
+}
+
+// MarkOrgBackfilled records per-org backfill completion in <org>/hot.db so retries never double-count.
+func (s *Store) MarkOrgBackfilled(ctx context.Context, orgID, orgSlug string, now time.Time) error {
+	return s.WithOrgHot(ctx, orgID, orgSlug, true, func(db *sql.DB) error {
+		return saveWatermark(ctx, db, backfillDoneKey, 1, now)
+	})
+}

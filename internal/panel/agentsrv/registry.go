@@ -1279,20 +1279,23 @@ func (m *metricsAgg) telemetryStore() *telemetry.Store {
 	return ts
 }
 
-func (m *metricsAgg) orgSlug(ctx context.Context, orgID string) (string, bool) {
+func (m *metricsAgg) orgSlug(ctx context.Context, orgID string) (string, error) {
 	if orgID == "" {
-		return "", false
+		return "", core.ErrNotFound
 	}
 	m.slugMu.Lock()
 	if s, ok := m.orgSlugs[orgID]; ok {
 		m.slugMu.Unlock()
-		return s, true
+		return s, nil
 	}
 	m.slugMu.Unlock()
 
 	o, err := m.st.Org(orgID).Get(ctx)
-	if err != nil || o == nil || telemetry.ValidateOrgSlug(o.Slug) != nil {
-		return "", false
+	if err != nil {
+		return "", err
+	}
+	if o == nil || telemetry.ValidateOrgSlug(o.Slug) != nil {
+		return "", core.ErrNotFound
 	}
 	m.slugMu.Lock()
 	if m.orgSlugs == nil {
@@ -1300,7 +1303,7 @@ func (m *metricsAgg) orgSlug(ctx context.Context, orgID string) (string, bool) {
 	}
 	m.orgSlugs[orgID] = o.Slug
 	m.slugMu.Unlock()
-	return o.Slug, true
+	return o.Slug, nil
 }
 
 func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
@@ -1352,10 +1355,15 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 			errs = append(errs, nodeErr)
 		}
 		for orgID, samples := range byOrg {
-			if slug, ok := m.orgSlug(ctx, orgID); ok {
-				if err := ts.PutServiceMetrics(ctx, orgID, slug, samples); err != nil {
-					errs = append(errs, err)
+			slug, oerr := m.orgSlug(ctx, orgID)
+			if oerr != nil {
+				if !errors.Is(oerr, core.ErrNotFound) {
+					errs = append(errs, oerr)
 				}
+				continue
+			}
+			if err := ts.PutServiceMetrics(ctx, orgID, slug, samples); err != nil {
+				errs = append(errs, err)
 			}
 		}
 		return errors.Join(errs...)

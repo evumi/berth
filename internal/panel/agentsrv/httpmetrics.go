@@ -247,12 +247,19 @@ func (m *metricsAgg) flushHTTP(ctx context.Context, now time.Time, all bool) err
 			os := m.st.Org(t.org)
 			svc, serr := os.Service(ctx, t.service)
 			env, eerr := os.Environment(ctx, t.environment)
-			if serr != nil || eerr != nil || svc.ProjectID != env.ProjectID {
+			switch {
+			case serr != nil:
+				err = serr
+			case eerr != nil:
+				err = eerr
+			case svc.ProjectID != env.ProjectID:
 				err = core.ErrNotFound
-			} else if slug, ok := m.orgSlug(ctx, t.org); ok {
-				err = ts.PutHTTPMetrics(ctx, t.org, slug, ps)
-			} else {
-				err = core.ErrNotFound
+			default:
+				if slug, oerr := m.orgSlug(ctx, t.org); oerr != nil {
+					err = oerr
+				} else {
+					err = ts.PutHTTPMetrics(ctx, t.org, slug, ps)
+				}
 			}
 		} else {
 			err = m.st.Org(t.org).PutHTTPMetrics(ctx, ps)
