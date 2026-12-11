@@ -117,8 +117,9 @@ type orgHandle struct {
 	yearDBs          map[int]*otelYearShard
 	errorSchemaReady bool
 
-	// writeMu serializes writes and prunes for this org without blocking any other org.
-	writeMu sync.Mutex
+	// writeMu serializes writes, rollups, and prunes for this org while permitting
+	// concurrent read-only queries under RLock without blocking any other org.
+	writeMu sync.RWMutex
 
 	// Pool fields protected by Store.mu.
 	refs     int
@@ -146,7 +147,7 @@ func Open(dataDir string, opts ...Options) (*Store, error) {
 	}
 	if o.SealGrace < 0 {
 		o.SealGrace = 0
-	} else if o.SealGrace == 0 && len(opts) == 0 {
+	} else if o.SealGrace == 0 {
 		o.SealGrace = telemetry.DefaultSealGrace
 	}
 	if o.Now == nil {

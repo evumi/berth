@@ -22,6 +22,7 @@ func (s *Store) AddWAFEvents(ctx context.Context, orgID, orgSlug string, events 
 	}
 	todaySec := utcDayStart(s.now())
 	return s.WithOrgHot(ctx, orgID, orgSlug, true, func(db *sql.DB) error {
+		prunedBefore := loadWatermark(ctx, db, "waf_daily_pruned_before")
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -46,7 +47,7 @@ func (s *Store) AddWAFEvents(ctx context.Context, orgID, orgSlug string, events 
 				e.ID, e.ProjectID, e.EnvironmentID, e.ServiceID, e.At.UTC().UnixNano(), e.Action, e.RequestID, b); err != nil {
 				return err
 			}
-			if d := utcDayStart(e.At); d < todaySec {
+			if d := utcDayStart(e.At); d < todaySec && d >= prunedBefore {
 				dirty[d] = true
 			}
 		}
@@ -127,10 +128,12 @@ func (s *Store) WAFDailyTrend(ctx context.Context, orgID, orgSlug, projectID, se
 		return []core.WAFDailyStat{}, err
 	}
 	defer release()
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
 
 	now := s.now()
-	fromDay := utcDayStart(from)
-	toDay := utcDayStart(to) + daySec
+	fromDay := max(int64(0), utcDayStart(from))
+	toDay := max(fromDay, utcDayStart(to)+daySec)
 
 	type key struct {
 		day     int64
@@ -201,26 +204,52 @@ func (s *Store) WAFDailyTrend(ctx context.Context, orgID, orgSlug, projectID, se
 			delete(coveredDays, d)
 		}
 
-		var q strings.Builder
-		q.WriteString(`SELECT project_id, service_id, environment_id, at, action, event
-			FROM waf_events WHERE project_id = ? AND at >= ? AND at < ?`)
-		args := []any{projectID, fromDay * 1e9, toDay * 1e9}
-		if serviceID != "" {
-			q.WriteString(` AND service_id = ?`)
-			args = append(args, serviceID)
+		// Push watermark and dirty-day filters into SQL so 3-year queries never scan
+		// already-rolled-up hot WAF event blobs.
+		type timeRange struct{ lo, hi int64 }
+		var ranges []timeRange
+		hotStart := max(fromDay, wm)
+		if hotStart < toDay {
+			ranges = append(ranges, timeRange{lo: hotStart, hi: toDay})
 		}
-		if envID != "" {
-			q.WriteString(` AND environment_id = ?`)
-			args = append(args, envID)
+		for d := range dirty {
+			if d >= fromDay && d < toDay && d < hotStart {
+				ranges = append(ranges, timeRange{lo: d, hi: min(d+daySec, toDay)})
+			}
 		}
-		rows, err := hdb.QueryContext(ctx, q.String(), args...)
-		if err == nil {
+
+		if len(ranges) > 0 {
+			var q strings.Builder
+			q.WriteString(`SELECT project_id, service_id, environment_id, at, action, event
+				FROM waf_events WHERE project_id = ? AND (`)
+			args := []any{projectID}
+			for i, rg := range ranges {
+				if i > 0 {
+					q.WriteString(` OR `)
+				}
+				q.WriteString(`(at >= ? AND at < ?)`)
+				args = append(args, rg.lo*1e9, rg.hi*1e9)
+			}
+			q.WriteString(`)`)
+			if serviceID != "" {
+				q.WriteString(` AND service_id = ?`)
+				args = append(args, serviceID)
+			}
+			if envID != "" {
+				q.WriteString(` AND environment_id = ?`)
+				args = append(args, envID)
+			}
+			rows, err := hdb.QueryContext(ctx, q.String(), args...)
+			if err != nil {
+				return nil, err
+			}
 			for rows.Next() {
 				var proj, svc, env, action string
 				var atNS int64
 				var raw []byte
-				if rows.Scan(&proj, &svc, &env, &atNS, &action, &raw) != nil {
-					continue
+				if err := rows.Scan(&proj, &svc, &env, &atNS, &action, &raw); err != nil {
+					_ = rows.Close()
+					return nil, err
 				}
 				day := (atNS / 1e9 / daySec) * daySec
 				if coveredDays[day] && day < wm && !dirty[day] {
@@ -237,6 +266,10 @@ func (s *Store) WAFDailyTrend(ctx context.Context, orgID, orgSlug, projectID, se
 						}
 					}
 				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
 			}
 			_ = rows.Close()
 		}
@@ -293,10 +326,11 @@ func (h *orgHandle) rollupWAFDailyLocked(ctx context.Context, now time.Time) err
 	}
 	todaySec := utcDayStart(now)
 	wm := loadWatermark(ctx, hdb, "waf_daily")
+	prunedBefore := loadWatermark(ctx, hdb, "waf_daily_pruned_before")
 	daysSet := map[int64]bool{}
 
 	rows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (at / 86400000000000) * 86400
-		FROM waf_events WHERE at >= ? AND at < ?`, wm*1e9, todaySec*1e9)
+		FROM waf_events WHERE at >= ? AND at < ?`, max(wm, prunedBefore)*1e9, todaySec*1e9)
 	if err != nil {
 		return err
 	}
@@ -315,6 +349,10 @@ func (h *orgHandle) rollupWAFDailyLocked(ctx context.Context, now time.Time) err
 	_ = rows.Close()
 
 	for d := range loadDirtyDays(ctx, hdb, "waf_daily") {
+		if d < prunedBefore {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'waf_daily' AND day_utc = ?`, d)
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		}
@@ -438,6 +476,9 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 	}
 	if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`, cutoffSec*1e9); err != nil {
 		return err
+	}
+	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); cutoffSec > prev {
+		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", cutoffSec, now)
 	}
 	ReclaimDB(ctx, hdb)
 	return nil

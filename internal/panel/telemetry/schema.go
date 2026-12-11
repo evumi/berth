@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS dirty_days (
 	day_utc INTEGER NOT NULL,
 	PRIMARY KEY (dataset, day_utc)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS dirty_hours (
+	dataset  TEXT NOT NULL,
+	hour_utc INTEGER NOT NULL,
+	PRIMARY KEY (dataset, hour_utc)
+) WITHOUT ROWID;
 `
 	_, err := db.ExecContext(ctx, ddl)
 	return err
@@ -101,6 +107,12 @@ CREATE TABLE IF NOT EXISTS dirty_days (
 	dataset TEXT NOT NULL,
 	day_utc INTEGER NOT NULL,
 	PRIMARY KEY (dataset, day_utc)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS dirty_hours (
+	dataset  TEXT NOT NULL,
+	hour_utc INTEGER NOT NULL,
+	PRIMARY KEY (dataset, hour_utc)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS metrics_1m (

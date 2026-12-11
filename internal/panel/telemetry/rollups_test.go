@@ -2,6 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,8 +94,8 @@ func TestServiceNodeHTTPAndWAFRollups(t *testing.T) {
 		t.Fatalf("ServiceMetrics1h = %+v, err=%v", s1h, err)
 	}
 	s1d, err := st.ServiceMetrics1d(ctx, "org_1", "acme", "svc_a", "env_p", yest.Add(-24*time.Hour), now)
-	if err != nil || len(s1d) != 1 || s1d[0].CPUMilliMax != 300 || s1d[0].NetRxBytes != 3500 {
-		t.Fatalf("ServiceMetrics1d = %+v, err=%v", s1d, err)
+	if err != nil || len(s1d) != 1 || s1d[0].CPUMilliMax != 300 || s1d[0].NetRxBytes != 500 {
+		t.Fatalf("ServiceMetrics1d = %+v, err=%v (want NetRxBytes=500 delta)", s1d, err)
 	}
 
 	// 2. Node memory metrics.
@@ -150,5 +153,124 @@ func TestServiceNodeHTTPAndWAFRollups(t *testing.T) {
 	trend, err := st.WAFDailyTrend(ctx, "org_1", "acme", "prj_1", "", "", yest.Add(-24*time.Hour), now)
 	if err != nil || len(trend) != 4 {
 		t.Fatalf("WAFDailyTrend = %+v, err=%v (want 4 rows: 2 totals + 2 rules)", trend, err)
+	}
+}
+
+func TestLateEventsPrunedBeforeDirtyHoursAndConcurrentReads(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 15, 10, 5, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Verify SealGrace defaulted to DefaultSealGrace even when Options{Now: ...} was passed.
+	if st.sealGrace != DefaultSealGrace {
+		t.Fatalf("sealGrace = %v, want %v", st.sealGrace, DefaultSealGrace)
+	}
+
+	// 1. Late edge traffic event for an already-pruned day MUST NOT wipe out warm daily totals.
+	oldDay := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	if err := st.MergeEdgeTraffic(ctx, "org_p", "pruned", []core.EdgeTrafficBucket{
+		{ServiceID: "svc_1", EnvironmentID: "env_1", Hour: oldDay, Requests: 1000, Pages: 900, Bytes: 50000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PruneEdgeTraffic(ctx, "org_p", "pruned", 30, now); err != nil {
+		t.Fatal(err)
+	}
+	// Late replay arrives for oldDay (which is now pruned from hot.db).
+	if err := st.MergeEdgeTraffic(ctx, "org_p", "pruned", []core.EdgeTrafficBucket{
+		{ServiceID: "svc_1", EnvironmentID: "env_1", Hour: oldDay.Add(time.Hour), Requests: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupEdgeTrafficDaily(ctx, "org_p", "pruned", now); err != nil {
+		t.Fatal(err)
+	}
+	daily, err := st.EdgeTrafficDaily(ctx, "org_p", "pruned", "svc_1", "env_1", oldDay.Add(-24*time.Hour), now)
+	if err != nil || len(daily) != 1 || daily[0].Requests < 1000 {
+		t.Fatalf("late event after hot prune clobbered warm edge traffic: %+v err=%v", daily, err)
+	}
+
+	// 2. Dirty hours + 2-minute hour grace + 24h net counter lookback.
+	hPrev := time.Date(2026, 4, 14, 10, 0, 0, 0, time.UTC)
+	hCur := time.Date(2026, 4, 14, 12, 0, 0, 0, time.UTC) // 2 hours later (outside old 5m lookback)
+	if err := st.PutServiceMetrics(ctx, "org_p", "pruned", []ServiceMetricSample{
+		{InstanceID: "ins_1", ServiceID: "svc_1", EnvironmentID: "env_1", At: hPrev, CPUMilli: 100, MemoryMB: 128, NetRxBytes: 10000},
+		{InstanceID: "ins_1", ServiceID: "svc_1", EnvironmentID: "env_1", At: hCur, CPUMilli: 200, MemoryMB: 256, NetRxBytes: 10600},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupServiceMetrics(ctx, "org_p", "pruned", now); err != nil {
+		t.Fatal(err)
+	}
+	// Late sample for hCur:59 arrives after RollupServiceMetrics already advanced svc_metrics_1h watermark!
+	if err := st.PutServiceMetrics(ctx, "org_p", "pruned", []ServiceMetricSample{
+		{InstanceID: "ins_1", ServiceID: "svc_1", EnvironmentID: "env_1", At: hCur.Add(59 * time.Minute), CPUMilli: 900, MemoryMB: 512, NetRxBytes: 11000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupServiceMetrics(ctx, "org_p", "pruned", now); err != nil {
+		t.Fatal(err)
+	}
+	s1d, err := st.ServiceMetrics1d(ctx, "org_p", "pruned", "svc_1", "env_1", hPrev.Add(-24*time.Hour), now)
+	if err != nil || len(s1d) != 1 || s1d[0].CPUMilliMax != 900 || s1d[0].NetRxBytes != 1000 {
+		t.Fatalf("dirty_hours + 24h net lookback failed: %+v err=%v (want CPUMilliMax=900 NetRxBytes=1000)", s1d, err)
+	}
+
+	// 3. Concurrent readers racing with writers/rollups under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if _, err := st.EdgeTrafficDaily(ctx, "org_p", "pruned", "svc_1", "env_1", oldDay.Add(-24*time.Hour), now); err != nil {
+					t.Errorf("concurrent EdgeTrafficDaily: %v", err)
+				}
+				if _, err := st.ServiceMetrics1d(ctx, "org_p", "pruned", "svc_1", "env_1", hPrev.Add(-24*time.Hour), now); err != nil {
+					t.Errorf("concurrent ServiceMetrics1d: %v", err)
+				}
+			}
+		}()
+	}
+	for j := 0; j < 5; j++ {
+		if err := st.RollupServiceMetrics(ctx, "org_p", "pruned", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+
+	// 4. SealShard interrupted-seal recovery: sealed=1 with lingering -wal file completes checkpoint instead of unlinking WAL.
+	shardPath := filepath.Join(t.TempDir(), "stats-2024.db")
+	meta := ShardMeta{Scope: ScopeOrg, OrgID: "org_p", ShardKind: ShardKindStatsYear, ShardYear: 2024}
+	db, err := OpenWritableShard(ctx, shardPath, meta, true, initOrgYearSchema, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO service_metrics_1d(service_id, environment_id, day_utc, cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max, sample_count) VALUES ('s', 'e', 1704067200, 10, 20, 30, 40, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate crash right after marking sealed=1 while WAL is still active (before checkpoint).
+	if _, err := db.ExecContext(ctx, `UPDATE telemetry_meta SET sealed = 1, sealed_at = ?`, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if err := SealShard(ctx, shardPath, meta, now); err != nil {
+		t.Fatalf("SealShard recovery failed: %v", err)
+	}
+	roDB, gotMeta, err := OpenReadOnlyShard(ctx, shardPath, meta)
+	if err != nil || !gotMeta.Sealed {
+		t.Fatalf("reopen sealed shard failed: meta=%+v err=%v", gotMeta, err)
+	}
+	defer roDB.Close()
+	var cnt int
+	if err := roDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_metrics_1d`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("data lost during interrupted SealShard recovery: cnt=%d err=%v", cnt, err)
+	}
+	if _, err := os.Stat(shardPath + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("expected -wal cleaned up after SealShard recovery, err=%v", err)
 	}
 }

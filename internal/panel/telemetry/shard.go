@@ -427,10 +427,18 @@ func SealShard(ctx context.Context, path string, expected ShardMeta, now time.Ti
 		return err
 	}
 	if meta.Sealed {
-		_ = os.Remove(path + "-wal")
-		_ = os.Remove(path + "-shm")
-		_ = os.Chmod(path, 0o400)
-		return nil
+		st, statErr := os.Stat(path)
+		if statErr == nil && !fileExists(path+"-wal") && st.Mode().Perm() == 0o400 {
+			_ = os.Remove(path + "-shm")
+			return nil
+		}
+		// Previous seal was interrupted before WAL checkpoint / DELETE / chmod 0400:
+		// restore write permission temporarily so SQLite finishes checkpointing safely.
+		if statErr == nil && st.Mode().Perm()&0o200 == 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return fmt.Errorf("chmod for seal recovery %s: %w", filepath.Base(path), err)
+			}
+		}
 	}
 
 	v := url.Values{}
@@ -446,14 +454,24 @@ func SealShard(ctx context.Context, path string, expected ShardMeta, now time.Ti
 		_ = db.Close()
 		return cause
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE telemetry_meta SET sealed = 1, sealed_at = ?`, now.Unix()); err != nil {
-		return closeErr(fmt.Errorf("mark sealed %s: %w", filepath.Base(path), err))
+	if !meta.Sealed {
+		if _, err := db.ExecContext(ctx, `UPDATE telemetry_meta SET sealed = 1, sealed_at = ?`, now.Unix()); err != nil {
+			return closeErr(fmt.Errorf("mark sealed %s: %w", filepath.Base(path), err))
+		}
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+	var busy, logPages, checkpointed int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
 		return closeErr(fmt.Errorf("checkpoint %s: %w", filepath.Base(path), err))
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = DELETE`); err != nil {
+	if busy != 0 || logPages != checkpointed {
+		return closeErr(fmt.Errorf("checkpoint incomplete on %s (busy=%d log=%d checkpointed=%d)", filepath.Base(path), busy, logPages, checkpointed))
+	}
+	var mode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode = DELETE`).Scan(&mode); err != nil {
 		return closeErr(fmt.Errorf("journal_mode DELETE %s: %w", filepath.Base(path), err))
+	}
+	if !strings.EqualFold(mode, "delete") {
+		return closeErr(fmt.Errorf("journal_mode remained %q on %s", mode, filepath.Base(path)))
 	}
 	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
 		return closeErr(fmt.Errorf("vacuum %s: %w", filepath.Base(path), err))

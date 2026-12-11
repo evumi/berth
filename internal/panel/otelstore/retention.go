@@ -181,6 +181,13 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			if err := pruneExpiredErrors(ctx, tdb, errorCutoffMS, error1mCutoffMS); err != nil {
 				return deletedTraces, err
 			}
+			if warmRetentionDays > 0 {
+				st := h.loadWarmState()
+				if sec := errorCutoffMS / 1000; sec > st.ErrorHotPrunedBefore {
+					st.ErrorHotPrunedBefore = sec
+					_ = h.saveWarmState(st)
+				}
+			}
 		}
 		_, _ = tdb.ExecContext(ctx, `DELETE FROM acked_batches WHERE acked_at < ?`, now.Add(-ackRetention).Unix())
 	}
@@ -204,6 +211,13 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 				_ = refreshMetricUsage(ctx, mdb)
 			}
 			return deletedTraces, err
+		}
+		if warmRetentionDays > 0 {
+			st := h.loadWarmState()
+			if red1hCutoff > st.REDHotPrunedBefore {
+				st.REDHotPrunedBefore = red1hCutoff
+				_ = h.saveWarmState(st)
+			}
 		}
 		if deletedMetrics > 0 {
 			if err := refreshMetricUsage(ctx, mdb); err != nil {

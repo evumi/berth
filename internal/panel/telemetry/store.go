@@ -76,7 +76,7 @@ type orgHandle struct {
 	hotDB   *sql.DB
 	yearDBs map[int]*yearShard
 
-	writeMu sync.Mutex
+	writeMu sync.RWMutex
 
 	// Pool fields protected by Store.mu.
 	refs     int
@@ -90,7 +90,7 @@ type systemHandle struct {
 	dir     string
 	hotPath string
 
-	writeMu  sync.Mutex
+	writeMu  sync.RWMutex
 	dbMu     sync.Mutex
 	hotDB    *sql.DB
 	yearDBs  map[int]*yearShard
@@ -114,7 +114,7 @@ func Open(dataDir string, opts ...Options) (*Store, error) {
 	}
 	if o.SealGrace < 0 {
 		o.SealGrace = 0
-	} else if o.SealGrace == 0 && len(opts) == 0 {
+	} else if o.SealGrace == 0 {
 		o.SealGrace = DefaultSealGrace
 	}
 	if o.Now == nil {
@@ -917,7 +917,7 @@ func (s *Store) AllOrgUsage(ctx context.Context, orgs map[string]string) ([]core
 	return out, nil
 }
 
-// WithOrgHot executes fn against the organization's hot.db under writeMu.
+// WithOrgHot executes fn against the organization's hot.db under writeMu (Lock when create, RLock when read-only).
 func (s *Store) WithOrgHot(ctx context.Context, orgID, orgSlug string, create bool, fn func(*sql.DB) error) error {
 	h, release, err := s.acquire(ctx, orgID, orgSlug, create)
 	if err != nil || h == nil {
@@ -927,6 +927,9 @@ func (s *Store) WithOrgHot(ctx context.Context, orgID, orgSlug string, create bo
 	if create {
 		h.writeMu.Lock()
 		defer h.writeMu.Unlock()
+	} else {
+		h.writeMu.RLock()
+		defer h.writeMu.RUnlock()
 	}
 	db, err := h.getHotDB(ctx, create, s.now())
 	if err != nil || db == nil {
@@ -945,6 +948,9 @@ func (s *Store) WithOrgYear(ctx context.Context, orgID, orgSlug string, year int
 	if writable {
 		h.writeMu.Lock()
 		defer h.writeMu.Unlock()
+	} else {
+		h.writeMu.RLock()
+		defer h.writeMu.RUnlock()
 	}
 	db, err := h.getYearDB(ctx, year, writable, s.now())
 	if err != nil || db == nil {
@@ -958,6 +964,9 @@ func (s *Store) WithSystemHot(ctx context.Context, create bool, fn func(*sql.DB)
 	if create {
 		s.sys.writeMu.Lock()
 		defer s.sys.writeMu.Unlock()
+	} else {
+		s.sys.writeMu.RLock()
+		defer s.sys.writeMu.RUnlock()
 	}
 	db, err := s.sys.getHotDB(ctx, create, s.now())
 	if err != nil || db == nil {
@@ -971,6 +980,9 @@ func (s *Store) WithSystemYear(ctx context.Context, year int, writable bool, fn 
 	if writable {
 		s.sys.writeMu.Lock()
 		defer s.sys.writeMu.Unlock()
+	} else {
+		s.sys.writeMu.RLock()
+		defer s.sys.writeMu.RUnlock()
 	}
 	db, err := s.sys.getYearDB(ctx, year, writable, s.now())
 	if err != nil || db == nil {

@@ -137,4 +137,22 @@ func TestWarmYearlyRollupSeal3YearQueryAndExpiry(t *testing.T) {
 	if _, err := os.Stat(p2026); err != nil {
 		t.Fatalf("expected stats-2026.db to remain within 3y retention: %v", err)
 	}
+
+	// Late bucket arriving for an already-pruned day must NOT overwrite warm stats-2026.db!
+	latePrunedDay := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	if _, err := st.IngestBatch(ctx, "org_1", "acme", "n1:late-pruned", []otelwire.REDBucket{
+		{OrgID: "org_1", ServiceID: "svc_api", EnvironmentID: "env_prod", BucketUnix: latePrunedDay.Unix(), Operation: "POST /orders", Requests: 1, DurationSumUS: 1000, Hist: histFromUS(1000)},
+	}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupWarm(ctx, "org_1", "acme", now); err != nil {
+		t.Fatal(err)
+	}
+	sumCheck, err := st.QueryRED(ctx, "org_1", "acme", "svc_api", "env_prod", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumCheck.TotalRequests < 50 {
+		t.Fatalf("late pruned bucket wiped warm day total: got %d, want >= 50", sumCheck.TotalRequests)
+	}
 }

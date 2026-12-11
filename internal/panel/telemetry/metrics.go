@@ -35,13 +35,18 @@ func (s *Store) PutServiceMetrics(ctx context.Context, orgID, orgSlug string, sa
 	if len(samples) == 0 {
 		return nil
 	}
-	todaySec := utcDayStart(s.now())
+	now := s.now()
+	curHour := utcHourStart(now.Add(-2 * time.Minute))
+	todaySec := utcDayStart(now)
 	return s.WithOrgHot(ctx, orgID, orgSlug, true, func(db *sql.DB) error {
+		pruned1m := loadWatermark(ctx, db, "svc_metrics_1m_pruned_before")
+		pruned1h := loadWatermark(ctx, db, "svc_metrics_1h_pruned_before")
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		dirtyHours := map[int64]bool{}
 		dirty := map[int64]bool{}
 		for _, p := range samples {
 			if p.InstanceID == "" || p.At.IsZero() {
@@ -61,9 +66,15 @@ func (s *Store) PutServiceMetrics(ctx context.Context, orgID, orgSlug string, sa
 				p.InstanceID, p.ServiceID, p.EnvironmentID, p.NodeID, atNS, p.CPUMilli, p.MemoryMB, p.NetRxBytes, p.NetTxBytes); err != nil {
 				return err
 			}
-			if d := utcDayStart(p.At); d < todaySec {
+			if hr := utcHourStart(p.At); hr < curHour && hr >= pruned1m {
+				dirtyHours[hr] = true
+			}
+			if d := utcDayStart(p.At); d < todaySec && d >= pruned1h {
 				dirty[d] = true
 			}
+		}
+		for hr := range dirtyHours {
+			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_hours(dataset, hour_utc) VALUES ('svc_metrics_1h', ?)`, hr)
 		}
 		for d := range dirty {
 			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('svc_metrics_1d', ?)`, d)
@@ -114,8 +125,8 @@ func (s *Store) ServiceMetrics1h(ctx context.Context, orgID, orgSlug, serviceID,
 		rows, err := db.QueryContext(ctx, `SELECT hour_utc, cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max,
 			net_rx_bytes, net_tx_bytes, replicas_avg_x10, replicas_max, sample_count
 			FROM service_metrics_1h
-			WHERE service_id = ? AND environment_id = ? AND hour_utc >= ? AND hour_utc < ?
-			ORDER BY hour_utc ASC`, serviceID, envID, utcHourStart(from), to.UTC().Unix()+hourSec)
+			WHERE service_id = ? AND environment_id = ? AND hour_utc >= ? AND hour_utc <= ?
+			ORDER BY hour_utc ASC`, serviceID, envID, utcHourStart(from), utcHourStart(to))
 		if err != nil {
 			return err
 		}
@@ -144,6 +155,8 @@ func (s *Store) ServiceMetrics1d(ctx context.Context, orgID, orgSlug, serviceID,
 		return nil, err
 	}
 	defer release()
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
 
 	now := s.now()
 	fromDay := utcDayStart(from)
@@ -205,30 +218,40 @@ func (s *Store) ServiceMetrics1d(ctx context.Context, orgID, orgSlug, serviceID,
 			FROM service_metrics_1h
 			WHERE service_id = ? AND environment_id = ? AND hour_utc >= ? AND hour_utc < ?
 			GROUP BY day_utc`, serviceID, envID, fromDay, toDay)
-		if err == nil {
-			for rows.Next() {
-				var d, cpuSum, cpuMax, memSum, memMax, rx, tx, repSum, samples int64
-				var repMax int
-				if rows.Scan(&d, &cpuSum, &cpuMax, &memSum, &memMax, &rx, &tx, &repSum, &repMax, &samples) == nil && samples > 0 {
-					if _, exists := byDay[d]; exists && d < watermark && !dirty[d] {
-						continue
-					}
-					byDay[d] = core.ServiceMetricRollupPoint{
-						At:          time.Unix(d, 0).UTC(),
-						CPUMilliAvg: cpuSum / samples,
-						CPUMilliMax: cpuMax,
-						MemoryMBAvg: memSum / samples,
-						MemoryMBMax: memMax,
-						NetRxBytes:  rx,
-						NetTxBytes:  tx,
-						ReplicasAvg: float64(repSum/samples) / 10.0,
-						ReplicasMax: repMax,
-						SampleCount: samples,
-					}
-				}
-			}
-			_ = rows.Close()
+		if err != nil {
+			return nil, err
 		}
+		for rows.Next() {
+			var d, cpuSum, cpuMax, memSum, memMax, rx, tx, repSum, samples int64
+			var repMax int
+			if err := rows.Scan(&d, &cpuSum, &cpuMax, &memSum, &memMax, &rx, &tx, &repSum, &repMax, &samples); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if samples <= 0 {
+				continue
+			}
+			if _, exists := byDay[d]; exists && d < watermark && !dirty[d] {
+				continue
+			}
+			byDay[d] = core.ServiceMetricRollupPoint{
+				At:          time.Unix(d, 0).UTC(),
+				CPUMilliAvg: cpuSum / samples,
+				CPUMilliMax: cpuMax,
+				MemoryMBAvg: memSum / samples,
+				MemoryMBMax: memMax,
+				NetRxBytes:  rx,
+				NetTxBytes:  tx,
+				ReplicasAvg: float64(repSum/samples) / 10.0,
+				ReplicasMax: repMax,
+				SampleCount: samples,
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
 
 	keys := make([]int64, 0, len(byDay))
@@ -267,30 +290,49 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		return err
 	}
 
-	curHour := utcHourStart(now)
+	// Leave a 2-minute grace window after each hour boundary so HH:59 samples flushed late
+	// land in their hour bucket before the hourly watermark advances past it.
+	curHour := utcHourStart(now.Add(-2 * time.Minute))
+	todaySec := utcDayStart(now)
 	wm1h := loadWatermark(ctx, hdb, "svc_metrics_1h")
+	pruned1m := loadWatermark(ctx, hdb, "svc_metrics_1m_pruned_before")
+	pruned1h := loadWatermark(ctx, hdb, "svc_metrics_1h_pruned_before")
 
-	// Step A: metrics_1m -> service_metrics_1h for all completed hours >= wm1h.
+	// Step A: metrics_1m -> service_metrics_1h for all completed hours >= wm1h plus dirty hours.
+	hoursSet := map[int64]bool{}
 	hRows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (at / 3600000000000) * 3600
 		FROM metrics_1m WHERE service_id != '' AND at >= ? AND at < ? ORDER BY 1 ASC`,
-		wm1h*1e9, curHour*1e9)
+		max(wm1h, pruned1m)*1e9, curHour*1e9)
 	if err != nil {
 		return err
 	}
-	var hours []int64
 	for hRows.Next() {
 		var hr int64
 		if err := hRows.Scan(&hr); err != nil {
 			_ = hRows.Close()
 			return err
 		}
-		hours = append(hours, hr)
+		hoursSet[hr] = true
 	}
 	if err := hRows.Err(); err != nil {
 		_ = hRows.Close()
 		return err
 	}
 	_ = hRows.Close()
+	for hr := range loadDirtyHours(ctx, hdb, "svc_metrics_1h") {
+		if hr < pruned1m {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'svc_metrics_1h' AND hour_utc = ?`, hr)
+			continue
+		}
+		if hr < curHour {
+			hoursSet[hr] = true
+		}
+	}
+	hours := make([]int64, 0, len(hoursSet))
+	for hr := range hoursSet {
+		hours = append(hours, hr)
+	}
+	sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
 
 	type svcEnv struct{ svc, env string }
 	type minTotals struct {
@@ -299,53 +341,75 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		replicas int
 	}
 	type netPrev struct{ rx, tx int64 }
+	type sampleRow struct {
+		inst, svc, env          string
+		atNS, cpu, mem, rx, tx int64
+	}
 
 	for _, hr := range hours {
-		// Look back 5 minutes before hr so the first minute of the hour has a net counter predecessor.
 		r, err := hdb.QueryContext(ctx, `SELECT instance_id, service_id, environment_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes
 			FROM metrics_1m
 			WHERE service_id != '' AND at >= ? AND at < ?
-			ORDER BY instance_id, at ASC`, (hr-300)*1e9, (hr+hourSec)*1e9)
+			ORDER BY instance_id, at ASC`, hr*1e9, (hr+hourSec)*1e9)
 		if err != nil {
 			return err
 		}
-		prev := map[string]netPrev{}
-		byScopeMin := map[svcEnv]map[int64]*minTotals{}
-		netRxByScope := map[svcEnv]int64{}
-		netTxByScope := map[svcEnv]int64{}
-		hrStartNS := hr * 1e9
-
+		var hourSamples []sampleRow
+		seenInst := map[string]bool{}
 		for r.Next() {
-			var inst, svc, env string
-			var atNS, cpu, mem, rx, tx int64
-			if err := r.Scan(&inst, &svc, &env, &atNS, &cpu, &mem, &rx, &tx); err != nil {
+			var sr sampleRow
+			if err := r.Scan(&sr.inst, &sr.svc, &sr.env, &sr.atNS, &sr.cpu, &sr.mem, &sr.rx, &sr.tx); err != nil {
 				_ = r.Close()
 				return err
 			}
-			var drx, dtx int64
-			if p, ok := prev[inst]; ok {
-				if rx >= p.rx {
-					drx = rx - p.rx
-				} else {
-					drx = rx
-				}
-				if tx >= p.tx {
-					dtx = tx - p.tx
-				} else {
-					dtx = tx
-				}
-			} else {
-				drx, dtx = rx, tx
-			}
-			prev[inst] = netPrev{rx: rx, tx: tx}
+			hourSamples = append(hourSamples, sr)
+			seenInst[sr.inst] = true
+		}
+		if err := r.Err(); err != nil {
+			_ = r.Close()
+			return err
+		}
+		_ = r.Close()
 
-			if atNS < hrStartNS {
-				continue // lookback point only used for net baseline
+		// Look back up to 24h for the most recent prior sample per instance as net baseline.
+		prev := map[string]netPrev{}
+		hrStartNS := hr * 1e9
+		lookbackNS := (hr - daySec) * 1e9
+		for inst := range seenInst {
+			var prx, ptx int64
+			if err := hdb.QueryRowContext(ctx, `SELECT net_rx_bytes, net_tx_bytes
+				FROM metrics_1m
+				WHERE instance_id = ? AND at < ? AND at >= ?
+				ORDER BY at DESC LIMIT 1`, inst, hrStartNS, lookbackNS).Scan(&prx, &ptx); err == nil {
+				prev[inst] = netPrev{rx: prx, tx: ptx}
 			}
-			sk := svcEnv{svc: svc, env: env}
+		}
+
+		byScopeMin := map[svcEnv]map[int64]*minTotals{}
+		netRxByScope := map[svcEnv]int64{}
+		netTxByScope := map[svcEnv]int64{}
+		for _, sr := range hourSamples {
+			var drx, dtx int64
+			if p, ok := prev[sr.inst]; ok {
+				if sr.rx >= p.rx {
+					drx = sr.rx - p.rx
+				} else {
+					drx = sr.rx
+				}
+				if sr.tx >= p.tx {
+					dtx = sr.tx - p.tx
+				} else {
+					dtx = sr.tx
+				}
+			}
+			// If no prior baseline exists within 24h, treat the first sample as baseline (0 delta)
+			// so lifetime cumulative counters are never attributed to a single hour.
+			prev[sr.inst] = netPrev{rx: sr.rx, tx: sr.tx}
+
+			sk := svcEnv{svc: sr.svc, env: sr.env}
 			netRxByScope[sk] += drx
 			netTxByScope[sk] += dtx
-			minBucket := atNS / 60_000_000_000
+			minBucket := sr.atNS / 60_000_000_000
 			mins := byScopeMin[sk]
 			if mins == nil {
 				mins = map[int64]*minTotals{}
@@ -356,15 +420,10 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 				mt = &minTotals{}
 				mins[minBucket] = mt
 			}
-			mt.cpu += cpu
-			mt.mem += mem
+			mt.cpu += sr.cpu
+			mt.mem += sr.mem
 			mt.replicas++
 		}
-		if err := r.Err(); err != nil {
-			_ = r.Close()
-			return err
-		}
-		_ = r.Close()
 
 		tx, err := hdb.BeginTx(ctx, nil)
 		if err != nil {
@@ -409,6 +468,10 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 				return err
 			}
 		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'svc_metrics_1h' AND hour_utc = ?`, hr)
+		if day := (hr / daySec) * daySec; day < todaySec && day >= pruned1h {
+			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('svc_metrics_1d', ?)`, day)
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -420,11 +483,10 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 	}
 
 	// Step B: service_metrics_1h -> stats-<YYYY>.db service_metrics_1d for completed days.
-	todaySec := utcDayStart(now)
 	wm1d := loadWatermark(ctx, hdb, "svc_metrics_1d")
 	daysSet := map[int64]bool{}
 	dRows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (hour_utc / 86400) * 86400
-		FROM service_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?`, wm1d, todaySec)
+		FROM service_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?`, max(wm1d, pruned1h), todaySec)
 	if err != nil {
 		return err
 	}
@@ -442,6 +504,10 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 	}
 	_ = dRows.Close()
 	for d := range loadDirtyDays(ctx, hdb, "svc_metrics_1d") {
+		if d < pruned1h {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'svc_metrics_1d' AND day_utc = ?`, d)
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		}
@@ -572,11 +638,17 @@ func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM metrics_1m WHERE at < ?`, cut1m*1e9); err != nil {
 			return err
 		}
+		if prev := loadWatermark(ctx, hdb, "svc_metrics_1m_pruned_before"); cut1m > prev {
+			_ = saveWatermark(ctx, hdb, "svc_metrics_1m_pruned_before", cut1m, now)
+		}
 	}
 	if wm1d := loadWatermark(ctx, hdb, "svc_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM service_metrics_1h WHERE hour_utc < ?`, cut1h); err != nil {
 			return err
+		}
+		if prev := loadWatermark(ctx, hdb, "svc_metrics_1h_pruned_before"); cut1h > prev {
+			_ = saveWatermark(ctx, hdb, "svc_metrics_1h_pruned_before", cut1h, now)
 		}
 	}
 	ReclaimDB(ctx, hdb)
@@ -590,13 +662,18 @@ func (s *Store) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoi
 	if len(points) == 0 {
 		return nil
 	}
-	todaySec := utcDayStart(s.now())
+	now := s.now()
+	curHour := utcHourStart(now.Add(-2 * time.Minute))
+	todaySec := utcDayStart(now)
 	return s.WithSystemHot(ctx, true, func(db *sql.DB) error {
+		pruned1m := loadWatermark(ctx, db, "node_metrics_1m_pruned_before")
+		pruned1h := loadWatermark(ctx, db, "node_metrics_1h_pruned_before")
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		dirtyHours := map[int64]bool{}
 		dirty := map[int64]bool{}
 		for _, p := range points {
 			if p.NodeID == "" || p.At.IsZero() {
@@ -619,9 +696,15 @@ func (s *Store) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoi
 				p.IngressMB, p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
 				return err
 			}
-			if d := utcDayStart(p.At); d < todaySec {
+			if hr := utcHourStart(p.At); hr < curHour && hr >= pruned1m {
+				dirtyHours[hr] = true
+			}
+			if d := utcDayStart(p.At); d < todaySec && d >= pruned1h {
 				dirty[d] = true
 			}
+		}
+		for hr := range dirtyHours {
+			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_hours(dataset, hour_utc) VALUES ('node_metrics_1h', ?)`, hr)
 		}
 		for d := range dirty {
 			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('node_metrics_1d', ?)`, d)
@@ -696,8 +779,8 @@ func (s *Store) NodeMetrics1h(ctx context.Context, nodeID string, from, to time.
 		rows, err := db.QueryContext(ctx, `SELECT hour_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
 			workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
 			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count
-			FROM node_metrics_1h WHERE node_id = ? AND hour_utc >= ? AND hour_utc < ? ORDER BY hour_utc ASC`,
-			nodeID, utcHourStart(from), to.UTC().Unix()+hourSec)
+			FROM node_metrics_1h WHERE node_id = ? AND hour_utc >= ? AND hour_utc <= ? ORDER BY hour_utc ASC`,
+			nodeID, utcHourStart(from), utcHourStart(to))
 		if err != nil {
 			return err
 		}
@@ -723,44 +806,58 @@ func (s *Store) NodeMetrics1h(ctx context.Context, nodeID string, from, to time.
 
 // NodeMetrics1d queries daily node rollups across system/stats-<YYYY>.db (up to 3 years).
 func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.Time) ([]core.NodeMetricRollupPoint, error) {
+	s.sys.writeMu.RLock()
+	defer s.sys.writeMu.RUnlock()
+
 	now := s.now()
 	fromDay := utcDayStart(from)
 	toDay := utcDayStart(to) + daySec
 	byDay := map[int64]core.NodeMetricRollupPoint{}
 
 	for _, y := range YearRange(from, to) {
-		if err := s.WithSystemYear(ctx, y, false, func(ydb *sql.DB) error {
-			rows, err := ydb.QueryContext(ctx, `SELECT day_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
-				workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-				registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count
-				FROM node_metrics_1d WHERE node_id = ? AND day_utc >= ? AND day_utc < ? ORDER BY day_utc ASC`,
-				nodeID, fromDay, toDay)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var p core.NodeMetricRollupPoint
-				var d int64
-				var det int
-				if err := rows.Scan(&d, &det, &p.TotalMB, &p.UsedMBAvg, &p.UsedMBMax, &p.WorkloadsMBAvg, &p.WorkloadsMBMax,
-					&p.BuildkitMBAvg, &p.IngressMBAvg, &p.ProxiesMBAvg, &p.RegistryMBAvg, &p.AgentMBAvg, &p.PanelMBAvg,
-					&p.SystemOtherMBAvg, &p.SampleCount); err != nil {
-					return err
-				}
-				p.NodeID = nodeID
-				p.At = time.Unix(d, 0).UTC()
-				p.Detailed = det != 0
-				byDay[d] = p
-			}
-			return rows.Err()
-		}); err != nil {
+		ydb, err := s.sys.getYearDB(ctx, y, false, now)
+		if err != nil {
 			return nil, err
 		}
+		if ydb == nil {
+			continue
+		}
+		rows, err := ydb.QueryContext(ctx, `SELECT day_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
+			workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
+			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count
+			FROM node_metrics_1d WHERE node_id = ? AND day_utc >= ? AND day_utc < ? ORDER BY day_utc ASC`,
+			nodeID, fromDay, toDay)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var p core.NodeMetricRollupPoint
+			var d int64
+			var det int
+			if err := rows.Scan(&d, &det, &p.TotalMB, &p.UsedMBAvg, &p.UsedMBMax, &p.WorkloadsMBAvg, &p.WorkloadsMBMax,
+				&p.BuildkitMBAvg, &p.IngressMBAvg, &p.ProxiesMBAvg, &p.RegistryMBAvg, &p.AgentMBAvg, &p.PanelMBAvg,
+				&p.SystemOtherMBAvg, &p.SampleCount); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			p.NodeID = nodeID
+			p.At = time.Unix(d, 0).UTC()
+			p.Detailed = det != 0
+			byDay[d] = p
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
 
 	// Fold unrolled hours from system/hot.db.
-	_ = s.WithSystemHot(ctx, false, func(hdb *sql.DB) error {
+	hdb, err := s.sys.getHotDB(ctx, false, now)
+	if err != nil {
+		return nil, err
+	}
+	if hdb != nil {
 		wm := loadWatermark(ctx, hdb, "node_metrics_1d")
 		dirty := loadDirtyDays(ctx, hdb, "node_metrics_1d")
 		for d := range dirty {
@@ -777,29 +874,36 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 			FROM node_metrics_1h WHERE node_id = ? AND hour_utc >= ? AND hour_utc < ?
 			GROUP BY day_utc`, nodeID, fromDay, toDay)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var d, det, total, usedS, usedM, wlS, wlM, bkS, ingS, prxS, regS, agS, panS, othS, samples int64
-			if rows.Scan(&d, &det, &total, &usedS, &usedM, &wlS, &wlM, &bkS, &ingS, &prxS, &regS, &agS, &panS, &othS, &samples) == nil && samples > 0 {
-				if _, exists := byDay[d]; exists && d < wm && !dirty[d] {
-					continue
-				}
-				byDay[d] = core.NodeMetricRollupPoint{
-					NodeID: nodeID, At: time.Unix(d, 0).UTC(), Detailed: det != 0, TotalMB: total,
-					UsedMBAvg: usedS / samples, UsedMBMax: usedM,
-					WorkloadsMBAvg: wlS / samples, WorkloadsMBMax: wlM,
-					BuildkitMBAvg: bkS / samples, IngressMBAvg: ingS / samples,
-					ProxiesMBAvg: prxS / samples, RegistryMBAvg: regS / samples,
-					AgentMBAvg: agS / samples, PanelMBAvg: panS / samples,
-					SystemOtherMBAvg: othS / samples, SampleCount: samples,
-				}
+			if err := rows.Scan(&d, &det, &total, &usedS, &usedM, &wlS, &wlM, &bkS, &ingS, &prxS, &regS, &agS, &panS, &othS, &samples); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if samples <= 0 {
+				continue
+			}
+			if _, exists := byDay[d]; exists && d < wm && !dirty[d] {
+				continue
+			}
+			byDay[d] = core.NodeMetricRollupPoint{
+				NodeID: nodeID, At: time.Unix(d, 0).UTC(), Detailed: det != 0, TotalMB: total,
+				UsedMBAvg: usedS / samples, UsedMBMax: usedM,
+				WorkloadsMBAvg: wlS / samples, WorkloadsMBMax: wlM,
+				BuildkitMBAvg: bkS / samples, IngressMBAvg: ingS / samples,
+				ProxiesMBAvg: prxS / samples, RegistryMBAvg: regS / samples,
+				AgentMBAvg: agS / samples, PanelMBAvg: panS / samples,
+				SystemOtherMBAvg: othS / samples, SampleCount: samples,
 			}
 		}
-		return nil
-	})
-	_ = now
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
 
 	keys := make([]int64, 0, len(byDay))
 	for d := range byDay {
@@ -830,34 +934,77 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 	if err != nil || hdb == nil {
 		return err
 	}
-	curHour := utcHourStart(now)
+	curHour := utcHourStart(now.Add(-2 * time.Minute))
+	todaySec := utcDayStart(now)
 	wm1h := loadWatermark(ctx, hdb, "node_metrics_1h")
+	pruned1m := loadWatermark(ctx, hdb, "node_metrics_1m_pruned_before")
+	pruned1h := loadWatermark(ctx, hdb, "node_metrics_1h_pruned_before")
 
-	if _, err := hdb.ExecContext(ctx, `INSERT INTO node_metrics_1h(
-		node_id, hour_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
-		workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-		registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count)
-		SELECT node_id, (at / 3600000000000) * 3600 AS hour_utc,
-			MAX(detailed), MAX(mem_total_mb),
-			CAST(AVG(mem_used_mb) AS INTEGER), MAX(mem_used_mb),
-			CAST(AVG(workloads_mb) AS INTEGER), MAX(workloads_mb),
-			CAST(AVG(buildkit_mb) AS INTEGER), CAST(AVG(ingress_mb) AS INTEGER),
-			CAST(AVG(proxies_mb) AS INTEGER), CAST(AVG(registry_mb) AS INTEGER),
-			CAST(AVG(agent_mb) AS INTEGER), CAST(AVG(panel_mb) AS INTEGER),
-			CAST(AVG(system_other_mb) AS INTEGER), COUNT(*)
-		FROM node_metrics_1m
-		WHERE at >= ? AND at < ?
-		GROUP BY node_id, hour_utc
-		ON CONFLICT(node_id, hour_utc) DO UPDATE SET
-			detailed=excluded.detailed, mem_total_mb=excluded.mem_total_mb,
-			mem_used_mb_avg=excluded.mem_used_mb_avg, mem_used_mb_max=excluded.mem_used_mb_max,
-			workloads_mb_avg=excluded.workloads_mb_avg, workloads_mb_max=excluded.workloads_mb_max,
-			buildkit_mb_avg=excluded.buildkit_mb_avg, ingress_mb_avg=excluded.ingress_mb_avg,
-			proxies_mb_avg=excluded.proxies_mb_avg, registry_mb_avg=excluded.registry_mb_avg,
-			agent_mb_avg=excluded.agent_mb_avg, panel_mb_avg=excluded.panel_mb_avg,
-			system_other_mb_avg=excluded.system_other_mb_avg, sample_count=excluded.sample_count`,
-		wm1h*1e9, curHour*1e9); err != nil {
+	hoursSet := map[int64]bool{}
+	hRows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (at / 3600000000000) * 3600
+		FROM node_metrics_1m WHERE at >= ? AND at < ?`, max(wm1h, pruned1m)*1e9, curHour*1e9)
+	if err != nil {
 		return err
+	}
+	for hRows.Next() {
+		var hr int64
+		if err := hRows.Scan(&hr); err != nil {
+			_ = hRows.Close()
+			return err
+		}
+		hoursSet[hr] = true
+	}
+	if err := hRows.Err(); err != nil {
+		_ = hRows.Close()
+		return err
+	}
+	_ = hRows.Close()
+	for hr := range loadDirtyHours(ctx, hdb, "node_metrics_1h") {
+		if hr < pruned1m {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'node_metrics_1h' AND hour_utc = ?`, hr)
+			continue
+		}
+		if hr < curHour {
+			hoursSet[hr] = true
+		}
+	}
+	hours := make([]int64, 0, len(hoursSet))
+	for hr := range hoursSet {
+		hours = append(hours, hr)
+	}
+	sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
+
+	for _, hr := range hours {
+		if _, err := hdb.ExecContext(ctx, `INSERT INTO node_metrics_1h(
+			node_id, hour_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
+			workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
+			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count)
+			SELECT node_id, (at / 3600000000000) * 3600 AS hour_utc,
+				MAX(detailed), MAX(mem_total_mb),
+				CAST(AVG(mem_used_mb) AS INTEGER), MAX(mem_used_mb),
+				CAST(AVG(workloads_mb) AS INTEGER), MAX(workloads_mb),
+				CAST(AVG(buildkit_mb) AS INTEGER), CAST(AVG(ingress_mb) AS INTEGER),
+				CAST(AVG(proxies_mb) AS INTEGER), CAST(AVG(registry_mb) AS INTEGER),
+				CAST(AVG(agent_mb) AS INTEGER), CAST(AVG(panel_mb) AS INTEGER),
+				CAST(AVG(system_other_mb) AS INTEGER), COUNT(*)
+			FROM node_metrics_1m
+			WHERE at >= ? AND at < ?
+			GROUP BY node_id, hour_utc
+			ON CONFLICT(node_id, hour_utc) DO UPDATE SET
+				detailed=excluded.detailed, mem_total_mb=excluded.mem_total_mb,
+				mem_used_mb_avg=excluded.mem_used_mb_avg, mem_used_mb_max=excluded.mem_used_mb_max,
+				workloads_mb_avg=excluded.workloads_mb_avg, workloads_mb_max=excluded.workloads_mb_max,
+				buildkit_mb_avg=excluded.buildkit_mb_avg, ingress_mb_avg=excluded.ingress_mb_avg,
+				proxies_mb_avg=excluded.proxies_mb_avg, registry_mb_avg=excluded.registry_mb_avg,
+				agent_mb_avg=excluded.agent_mb_avg, panel_mb_avg=excluded.panel_mb_avg,
+				system_other_mb_avg=excluded.system_other_mb_avg, sample_count=excluded.sample_count`,
+			hr*1e9, (hr+hourSec)*1e9); err != nil {
+			return err
+		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'node_metrics_1h' AND hour_utc = ?`, hr)
+		if day := (hr / daySec) * daySec; day < todaySec && day >= pruned1h {
+			_, _ = hdb.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('node_metrics_1d', ?)`, day)
+		}
 	}
 	if wm1h < curHour {
 		if err := saveWatermark(ctx, hdb, "node_metrics_1h", curHour, now); err != nil {
@@ -865,11 +1012,10 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 		}
 	}
 
-	todaySec := utcDayStart(now)
 	wm1d := loadWatermark(ctx, hdb, "node_metrics_1d")
 	daysSet := map[int64]bool{}
 	rows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (hour_utc / 86400) * 86400
-		FROM node_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?`, wm1d, todaySec)
+		FROM node_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?`, max(wm1d, pruned1h), todaySec)
 	if err != nil {
 		return err
 	}
@@ -887,6 +1033,10 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 	}
 	_ = rows.Close()
 	for d := range loadDirtyDays(ctx, hdb, "node_metrics_1d") {
+		if d < pruned1h {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'node_metrics_1d' AND day_utc = ?`, d)
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		}
@@ -1010,11 +1160,17 @@ func (s *Store) PruneNodeMetrics(ctx context.Context, hot1mDays, hot1hDays int, 
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM node_metrics_1m WHERE at < ?`, cut1m*1e9); err != nil {
 			return err
 		}
+		if prev := loadWatermark(ctx, hdb, "node_metrics_1m_pruned_before"); cut1m > prev {
+			_ = saveWatermark(ctx, hdb, "node_metrics_1m_pruned_before", cut1m, now)
+		}
 	}
 	if wm1d := loadWatermark(ctx, hdb, "node_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM node_metrics_1h WHERE hour_utc < ?`, cut1h); err != nil {
 			return err
+		}
+		if prev := loadWatermark(ctx, hdb, "node_metrics_1h_pruned_before"); cut1h > prev {
+			_ = saveWatermark(ctx, hdb, "node_metrics_1h_pruned_before", cut1h, now)
 		}
 	}
 	ReclaimDB(ctx, hdb)
@@ -1028,13 +1184,18 @@ func (s *Store) PutHTTPMetrics(ctx context.Context, orgID, orgSlug string, point
 	if len(points) == 0 {
 		return nil
 	}
-	todaySec := utcDayStart(s.now())
+	now := s.now()
+	curHour := utcHourStart(now.Add(-2 * time.Minute))
+	todaySec := utcDayStart(now)
 	return s.WithOrgHot(ctx, orgID, orgSlug, true, func(db *sql.DB) error {
+		pruned1m := loadWatermark(ctx, db, "http_metrics_1m_pruned_before")
+		pruned1h := loadWatermark(ctx, db, "http_metrics_1h_pruned_before")
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		dirtyHours := map[int64]bool{}
 		dirty := map[int64]bool{}
 		for _, p := range points {
 			if p.Seconds <= 0 || p.Seconds > 120 || math.IsNaN(p.Seconds) || math.IsInf(p.Seconds, 0) || len(p.Statuses) > 500 {
@@ -1057,9 +1218,15 @@ func (s *Store) PutHTTPMetrics(ctx context.Context, orgID, orgSlug string, point
 				p.ServiceID, p.EnvironmentID, p.NodeID, p.Router, p.At.UTC().UnixNano(), p.LastSample.UTC().UnixNano(), p.Seconds, string(b)); err != nil {
 				return err
 			}
-			if d := utcDayStart(p.At); d < todaySec {
+			if hr := utcHourStart(p.At); hr < curHour && hr >= pruned1m {
+				dirtyHours[hr] = true
+			}
+			if d := utcDayStart(p.At); d < todaySec && d >= pruned1h {
 				dirty[d] = true
 			}
+		}
+		for hr := range dirtyHours {
+			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_hours(dataset, hour_utc) VALUES ('http_metrics_1h', ?)`, hr)
 		}
 		for d := range dirty {
 			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('http_metrics_1d', ?)`, d)
@@ -1120,8 +1287,8 @@ func (s *Store) HTTPMetrics1h(ctx context.Context, orgID, orgSlug, serviceID, en
 	err := s.WithOrgHot(ctx, orgID, orgSlug, false, func(db *sql.DB) error {
 		rows, err := db.QueryContext(ctx, `SELECT hour_utc, requests, avg_qps, peak_qps, status_2xx, status_3xx, status_4xx, status_5xx, statuses_json
 			FROM http_metrics_1h
-			WHERE service_id = ? AND environment_id = ? AND hour_utc >= ? AND hour_utc < ?
-			ORDER BY hour_utc ASC`, serviceID, envID, utcHourStart(from), to.UTC().Unix()+hourSec)
+			WHERE service_id = ? AND environment_id = ? AND hour_utc >= ? AND hour_utc <= ?
+			ORDER BY hour_utc ASC`, serviceID, envID, utcHourStart(from), utcHourStart(to))
 		if err != nil {
 			return err
 		}
@@ -1150,6 +1317,8 @@ func (s *Store) HTTPMetrics1d(ctx context.Context, orgID, orgSlug, serviceID, en
 		return nil, err
 	}
 	defer release()
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
 
 	now := s.now()
 	fromDay := utcDayStart(from)
@@ -1205,52 +1374,58 @@ func (s *Store) HTTPMetrics1d(ctx context.Context, orgID, orgSlug, serviceID, en
 		rows, err := hdb.QueryContext(ctx, `SELECT hour_utc, requests, avg_qps, peak_qps, status_2xx, status_3xx, status_4xx, status_5xx, statuses_json
 			FROM http_metrics_1h WHERE service_id = ? AND environment_id = ? AND hour_utc >= ? AND hour_utc < ?
 			ORDER BY hour_utc ASC`, serviceID, envID, fromDay, toDay)
-		if err == nil {
-			type acc struct {
-				p     core.HTTPMetricRollupPoint
-				hours int
+		if err != nil {
+			return nil, err
+		}
+		type acc struct {
+			p     core.HTTPMetricRollupPoint
+			hours int
+		}
+		live := map[int64]*acc{}
+		for rows.Next() {
+			var hr, req, s2, s3, s4, s5 int64
+			var aq, pq float64
+			var stJSON string
+			if err := rows.Scan(&hr, &req, &aq, &pq, &s2, &s3, &s4, &s5, &stJSON); err != nil {
+				_ = rows.Close()
+				return nil, err
 			}
-			live := map[int64]*acc{}
-			for rows.Next() {
-				var hr, req, s2, s3, s4, s5 int64
-				var aq, pq float64
-				var stJSON string
-				if rows.Scan(&hr, &req, &aq, &pq, &s2, &s3, &s4, &s5, &stJSON) != nil {
-					continue
-				}
-				d := (hr / daySec) * daySec
-				if _, exists := byDay[d]; exists && d < wm && !dirty[d] {
-					continue
-				}
-				a := live[d]
-				if a == nil {
-					a = &acc{p: core.HTTPMetricRollupPoint{At: time.Unix(d, 0).UTC(), Statuses: map[int]int64{}}}
-					live[d] = a
-				}
-				a.p.Requests += req
-				a.p.AvgQPS += aq
-				if pq > a.p.PeakQPS {
-					a.p.PeakQPS = pq
-				}
-				a.p.Status2xx += s2
-				a.p.Status3xx += s3
-				a.p.Status4xx += s4
-				a.p.Status5xx += s5
-				var m map[int]int64
-				if json.Unmarshal([]byte(stJSON), &m) == nil {
-					for code, c := range m {
-						a.p.Statuses[code] += c
-					}
-				}
-				a.hours++
+			d := (hr / daySec) * daySec
+			if _, exists := byDay[d]; exists && d < wm && !dirty[d] {
+				continue
 			}
+			a := live[d]
+			if a == nil {
+				a = &acc{p: core.HTTPMetricRollupPoint{At: time.Unix(d, 0).UTC(), Statuses: map[int]int64{}}}
+				live[d] = a
+			}
+			a.p.Requests += req
+			a.p.AvgQPS += aq
+			if pq > a.p.PeakQPS {
+				a.p.PeakQPS = pq
+			}
+			a.p.Status2xx += s2
+			a.p.Status3xx += s3
+			a.p.Status4xx += s4
+			a.p.Status5xx += s5
+			var m map[int]int64
+			if json.Unmarshal([]byte(stJSON), &m) == nil {
+				for code, c := range m {
+					a.p.Statuses[code] += c
+				}
+			}
+			a.hours++
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			for d, a := range live {
-				if a.hours > 0 {
-					a.p.AvgQPS /= float64(a.hours)
-				}
-				byDay[d] = a.p
+			return nil, err
+		}
+		_ = rows.Close()
+		for d, a := range live {
+			if a.hours > 0 {
+				a.p.AvgQPS /= float64(a.hours)
 			}
+			byDay[d] = a.p
 		}
 	}
 
@@ -1288,76 +1463,112 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 	if err != nil || hdb == nil {
 		return err
 	}
-	curHour := utcHourStart(now)
+	curHour := utcHourStart(now.Add(-2 * time.Minute))
+	todaySec := utcDayStart(now)
 	wm1h := loadWatermark(ctx, hdb, "http_metrics_1h")
+	pruned1m := loadWatermark(ctx, hdb, "http_metrics_1m_pruned_before")
+	pruned1h := loadWatermark(ctx, hdb, "http_metrics_1h_pruned_before")
 
-	// Step A: http_metrics_1m -> http_metrics_1h.
-	r, err := hdb.QueryContext(ctx, `SELECT service_id, environment_id, at, seconds, statuses
-		FROM http_metrics_1m WHERE at >= ? AND at < ? ORDER BY at ASC`, wm1h*1e9, curHour*1e9)
+	// Step A: http_metrics_1m -> http_metrics_1h (new completed hours + dirty hours).
+	hoursSet := map[int64]bool{}
+	hRows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (at / 3600000000000) * 3600
+		FROM http_metrics_1m WHERE at >= ? AND at < ?`, max(wm1h, pruned1m)*1e9, curHour*1e9)
 	if err != nil {
 		return err
 	}
+	for hRows.Next() {
+		var hr int64
+		if err := hRows.Scan(&hr); err != nil {
+			_ = hRows.Close()
+			return err
+		}
+		hoursSet[hr] = true
+	}
+	if err := hRows.Err(); err != nil {
+		_ = hRows.Close()
+		return err
+	}
+	_ = hRows.Close()
+	for hr := range loadDirtyHours(ctx, hdb, "http_metrics_1h") {
+		if hr < pruned1m {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'http_metrics_1h' AND hour_utc = ?`, hr)
+			continue
+		}
+		if hr < curHour {
+			hoursSet[hr] = true
+		}
+	}
+	hours := make([]int64, 0, len(hoursSet))
+	for hr := range hoursSet {
+		hours = append(hours, hr)
+	}
+	sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
+
 	type hKey struct {
 		svc, env string
 		hour     int64
 	}
 	type hAgg struct {
-		requests   int64
+		requests       int64
 		s2, s3, s4, s5 int64
-		statuses   map[int]int64
-		minQPS     map[int64]float64
+		statuses       map[int]int64
+		minQPS         map[int64]float64
 	}
-	aggByHour := map[hKey]*hAgg{}
-	for r.Next() {
-		var svc, env, stJSON string
-		var atNS int64
-		var secs float64
-		if err := r.Scan(&svc, &env, &atNS, &secs, &stJSON); err != nil {
+	for _, hr := range hours {
+		r, err := hdb.QueryContext(ctx, `SELECT service_id, environment_id, at, seconds, statuses
+			FROM http_metrics_1m WHERE at >= ? AND at < ? ORDER BY at ASC`, hr*1e9, (hr+hourSec)*1e9)
+		if err != nil {
+			return err
+		}
+		aggByHour := map[hKey]*hAgg{}
+		for r.Next() {
+			var svc, env, stJSON string
+			var atNS int64
+			var secs float64
+			if err := r.Scan(&svc, &env, &atNS, &secs, &stJSON); err != nil {
+				_ = r.Close()
+				return err
+			}
+			var m map[int]int64
+			if json.Unmarshal([]byte(stJSON), &m) != nil || len(m) == 0 {
+				continue
+			}
+			minBucket := atNS / 60_000_000_000
+			k := hKey{svc: svc, env: env, hour: hr}
+			a := aggByHour[k]
+			if a == nil {
+				a = &hAgg{statuses: map[int]int64{}, minQPS: map[int64]float64{}}
+				aggByHour[k] = a
+			}
+			var reqSum int64
+			for code, c := range m {
+				if c <= 0 {
+					continue
+				}
+				reqSum += c
+				a.statuses[code] += c
+				switch code / 100 {
+				case 2:
+					a.s2 += c
+				case 3:
+					a.s3 += c
+				case 4:
+					a.s4 += c
+				case 5:
+					a.s5 += c
+				}
+			}
+			a.requests += reqSum
+			if secs > 0 {
+				a.minQPS[minBucket] += float64(reqSum) / secs
+			}
+		}
+		if err := r.Err(); err != nil {
 			_ = r.Close()
 			return err
 		}
-		var m map[int]int64
-		if json.Unmarshal([]byte(stJSON), &m) != nil || len(m) == 0 {
-			continue
-		}
-		hr := (atNS / 3_600_000_000_000) * 3600
-		minBucket := atNS / 60_000_000_000
-		k := hKey{svc: svc, env: env, hour: hr}
-		a := aggByHour[k]
-		if a == nil {
-			a = &hAgg{statuses: map[int]int64{}, minQPS: map[int64]float64{}}
-			aggByHour[k] = a
-		}
-		var reqSum int64
-		for code, c := range m {
-			if c <= 0 {
-				continue
-			}
-			reqSum += c
-			a.statuses[code] += c
-			switch code / 100 {
-			case 2:
-				a.s2 += c
-			case 3:
-				a.s3 += c
-			case 4:
-				a.s4 += c
-			case 5:
-				a.s5 += c
-			}
-		}
-		a.requests += reqSum
-		if secs > 0 {
-			a.minQPS[minBucket] += float64(reqSum) / secs
-		}
-	}
-	if err := r.Err(); err != nil {
 		_ = r.Close()
-		return err
-	}
-	_ = r.Close()
 
-	if len(aggByHour) > 0 {
 		tx, err := hdb.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -1389,6 +1600,10 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 				return err
 			}
 		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'http_metrics_1h' AND hour_utc = ?`, hr)
+		if day := (hr / daySec) * daySec; day < todaySec && day >= pruned1h {
+			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('http_metrics_1d', ?)`, day)
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -1400,11 +1615,10 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 	}
 
 	// Step B: http_metrics_1h -> stats-<YYYY>.db http_metrics_1d.
-	todaySec := utcDayStart(now)
 	wm1d := loadWatermark(ctx, hdb, "http_metrics_1d")
 	daysSet := map[int64]bool{}
 	dr, err := hdb.QueryContext(ctx, `SELECT DISTINCT (hour_utc / 86400) * 86400
-		FROM http_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?`, wm1d, todaySec)
+		FROM http_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?`, max(wm1d, pruned1h), todaySec)
 	if err != nil {
 		return err
 	}
@@ -1422,6 +1636,10 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 	}
 	_ = dr.Close()
 	for d := range loadDirtyDays(ctx, hdb, "http_metrics_1d") {
+		if d < pruned1h {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'http_metrics_1d' AND day_utc = ?`, d)
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		}
@@ -1562,11 +1780,17 @@ func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM http_metrics_1m WHERE at < ?`, cut1m*1e9); err != nil {
 			return err
 		}
+		if prev := loadWatermark(ctx, hdb, "http_metrics_1m_pruned_before"); cut1m > prev {
+			_ = saveWatermark(ctx, hdb, "http_metrics_1m_pruned_before", cut1m, now)
+		}
 	}
 	if wm1d := loadWatermark(ctx, hdb, "http_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM http_metrics_1h WHERE hour_utc < ?`, cut1h); err != nil {
 			return err
+		}
+		if prev := loadWatermark(ctx, hdb, "http_metrics_1h_pruned_before"); cut1h > prev {
+			_ = saveWatermark(ctx, hdb, "http_metrics_1h_pruned_before", cut1h, now)
 		}
 	}
 	ReclaimDB(ctx, hdb)

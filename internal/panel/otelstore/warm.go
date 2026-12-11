@@ -32,10 +32,12 @@ type otelYearShard struct {
 }
 
 type otelWarmState struct {
-	REDWatermark   int64   `json:"red_watermark"`
-	ErrorWatermark int64   `json:"error_watermark"`
-	REDDirtyDays   []int64 `json:"red_dirty_days,omitempty"`
-	ErrorDirtyDays []int64 `json:"error_dirty_days,omitempty"`
+	REDWatermark         int64   `json:"red_watermark"`
+	ErrorWatermark       int64   `json:"error_watermark"`
+	REDHotPrunedBefore   int64   `json:"red_hot_pruned_before,omitempty"`
+	ErrorHotPrunedBefore int64   `json:"error_hot_pruned_before,omitempty"`
+	REDDirtyDays         []int64 `json:"red_dirty_days,omitempty"`
+	ErrorDirtyDays       []int64 `json:"error_dirty_days,omitempty"`
 }
 
 func (h *orgHandle) warmStatePath() string {
@@ -99,22 +101,30 @@ func (h *orgHandle) markWarmDirtyDays(redDays, errDays map[int64]bool) {
 		redSet[d] = true
 	}
 	for d := range redDays {
-		redSet[d] = true
+		if d >= st.REDHotPrunedBefore {
+			redSet[d] = true
+		}
 	}
 	st.REDDirtyDays = st.REDDirtyDays[:0]
 	for d := range redSet {
-		st.REDDirtyDays = append(st.REDDirtyDays, d)
+		if d >= st.REDHotPrunedBefore {
+			st.REDDirtyDays = append(st.REDDirtyDays, d)
+		}
 	}
 	errSet := make(map[int64]bool, len(st.ErrorDirtyDays)+len(errDays))
 	for _, d := range st.ErrorDirtyDays {
 		errSet[d] = true
 	}
 	for d := range errDays {
-		errSet[d] = true
+		if d >= st.ErrorHotPrunedBefore {
+			errSet[d] = true
+		}
 	}
 	st.ErrorDirtyDays = st.ErrorDirtyDays[:0]
 	for d := range errSet {
-		st.ErrorDirtyDays = append(st.ErrorDirtyDays, d)
+		if d >= st.ErrorHotPrunedBefore {
+			st.ErrorDirtyDays = append(st.ErrorDirtyDays, d)
+		}
 	}
 	_ = h.saveWarmState(st)
 }
@@ -316,7 +326,7 @@ func (h *orgHandle) rollupWarmLocked(ctx context.Context, now time.Time, sealGra
 func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otelWarmState, todaySec int64, now time.Time) (bool, error) {
 	daysSet := map[int64]bool{}
 
-	rows, err := mdb.QueryContext(ctx, `SELECT DISTINCT (bucket_ts / 86400) * 86400 FROM service_red_1h WHERE bucket_ts >= ? AND bucket_ts < ?`, st.REDWatermark, todaySec)
+	rows, err := mdb.QueryContext(ctx, `SELECT DISTINCT (bucket_ts / 86400) * 86400 FROM service_red_1h WHERE bucket_ts >= ? AND bucket_ts < ?`, max(st.REDWatermark, st.REDHotPrunedBefore), todaySec)
 	if err != nil {
 		return false, err
 	}
@@ -336,6 +346,9 @@ func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otel
 
 	var remainingDirty []int64
 	for _, d := range st.REDDirtyDays {
+		if d < st.REDHotPrunedBefore {
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		} else {
@@ -495,7 +508,7 @@ func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otel
 
 func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *otelWarmState, todaySec int64, now time.Time) (bool, error) {
 	todayMS := todaySec * 1000
-	watermarkMS := st.ErrorWatermark * 1000
+	watermarkMS := max(st.ErrorWatermark, st.ErrorHotPrunedBefore) * 1000
 
 	daysSet := map[int64]bool{}
 	rows, err := tdb.QueryContext(ctx, `SELECT DISTINCT (bucket_ts / 86400000) * 86400 FROM error_buckets_1h WHERE bucket_ts >= ? AND bucket_ts < ?`, watermarkMS, todayMS)
@@ -518,6 +531,9 @@ func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *ot
 
 	var remainingDirty []int64
 	for _, d := range st.ErrorDirtyDays {
+		if d < st.ErrorHotPrunedBefore {
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		} else {
@@ -637,6 +653,9 @@ func (h *orgHandle) expireWarmYearsLocked(warmRetentionDays int, now time.Time) 
 }
 
 func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string, from, to time.Time, now time.Time) ([]redRow, error) {
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
+
 	fromDay := (from.UTC().Unix() / daySec) * daySec
 	toDay := (to.UTC().Unix() / daySec) * daySec
 	years := telemetry.YearRange(from, to)
@@ -727,6 +746,9 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 }
 
 func (h *orgHandle) queryIssueBuckets1d(ctx context.Context, tdb *sql.DB, orgID, issueID string, now time.Time) ([]core.OTelErrorBucket, error) {
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
+
 	years, err := telemetry.ListShardYears(h.dir)
 	if err != nil {
 		return nil, err
@@ -763,22 +785,43 @@ func (h *orgHandle) queryIssueBuckets1d(ctx context.Context, tdb *sql.DB, orgID,
 		st := h.loadWarmState()
 		watermark := st.ErrorWatermark
 		todaySec := utcDayStart(now)
-		if watermark == 0 || watermark > todaySec {
+		if watermark > todaySec {
 			watermark = todaySec
 		}
-		rows, err := tdb.QueryContext(ctx, `SELECT (bucket_ts / 86400000) * 86400 AS day_utc, SUM(count)
-			FROM error_buckets_1h
-			WHERE issue_id = ? AND org_id = ? AND bucket_ts >= ?
-			GROUP BY day_utc`, issueID, orgID, watermark*1000)
-		if err == nil {
-			for rows.Next() {
-				var d, c int64
-				if rows.Scan(&d, &c) == nil && c > 0 {
-					byDay[d] = c
-				}
-			}
-			_ = rows.Close()
+		for _, d := range st.ErrorDirtyDays {
+			delete(byDay, d)
 		}
+		// Scan hot error_buckets_1h from watermark (0 if warm rollup has never run yet) plus dirty days.
+		q := `SELECT (bucket_ts / 86400000) * 86400 AS day_utc, SUM(count)
+			FROM error_buckets_1h
+			WHERE issue_id = ? AND org_id = ? AND (bucket_ts >= ?`
+		args := []any{issueID, orgID, watermark * 1000}
+		for _, d := range st.ErrorDirtyDays {
+			if d < watermark {
+				q += ` OR (bucket_ts >= ? AND bucket_ts < ?)`
+				args = append(args, d*1000, (d+daySec)*1000)
+			}
+		}
+		q += `) GROUP BY day_utc`
+		rows, err := tdb.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var d, c int64
+			if err := rows.Scan(&d, &c); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if c > 0 {
+				byDay[d] = c
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
 
 	if len(byDay) == 0 {

@@ -150,6 +150,7 @@ func (s *Store) MergeEdgeTraffic(ctx context.Context, orgID, orgSlug string, buc
 	now := s.now()
 	todaySec := utcDayStart(now)
 	return s.WithOrgHot(ctx, orgID, orgSlug, true, func(db *sql.DB) error {
+		prunedBefore := loadWatermark(ctx, db, "edge_daily_pruned_before")
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -183,7 +184,7 @@ func (s *Store) MergeEdgeTraffic(ctx context.Context, orgID, orgSlug string, buc
 			if err := execEdgeTrafficUpsert(ctx, tx, "edge_traffic_hourly", "hour_unix", merged, hourUnix); err != nil {
 				return err
 			}
-			if day := (hourUnix / daySec) * daySec; day < todaySec {
+			if day := (hourUnix / daySec) * daySec; day < todaySec && day >= prunedBefore {
 				dirtyDays[day] = true
 			}
 		}
@@ -228,6 +229,8 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 		return nil, err
 	}
 	defer release()
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
 
 	now := s.now()
 	fromDay := utcDayStart(from)
@@ -346,10 +349,11 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 	}
 	todaySec := utcDayStart(now)
 	watermark := loadWatermark(ctx, hdb, "edge_daily")
+	prunedBefore := loadWatermark(ctx, hdb, "edge_daily_pruned_before")
 	daysSet := map[int64]bool{}
 
 	rows, err := hdb.QueryContext(ctx, `SELECT DISTINCT (hour_unix / 86400) * 86400
-		FROM edge_traffic_hourly WHERE hour_unix >= ? AND hour_unix < ?`, watermark, todaySec)
+		FROM edge_traffic_hourly WHERE hour_unix >= ? AND hour_unix < ?`, max(watermark, prunedBefore), todaySec)
 	if err != nil {
 		return err
 	}
@@ -368,6 +372,10 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 	_ = rows.Close()
 
 	for d := range loadDirtyDays(ctx, hdb, "edge_daily") {
+		if d < prunedBefore {
+			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc = ?`, d)
+			continue
+		}
 		if d < todaySec {
 			daysSet[d] = true
 		}
@@ -515,8 +523,27 @@ func (s *Store) PruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hot
 	if _, err := hdb.ExecContext(ctx, `DELETE FROM edge_traffic_hourly WHERE hour_unix < ?`, cutoff); err != nil {
 		return err
 	}
+	if prev := loadWatermark(ctx, hdb, "edge_daily_pruned_before"); cutoff > prev {
+		_ = saveWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now)
+	}
 	ReclaimDB(ctx, hdb)
 	return nil
+}
+
+func loadDirtyHours(ctx context.Context, db *sql.DB, dataset string) map[int64]bool {
+	out := map[int64]bool{}
+	rows, err := db.QueryContext(ctx, `SELECT hour_utc FROM dirty_hours WHERE dataset = ?`, dataset)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hr int64
+		if rows.Scan(&hr) == nil {
+			out[hr] = true
+		}
+	}
+	return out
 }
 
 func loadWatermark(ctx context.Context, db *sql.DB, dataset string) int64 {
