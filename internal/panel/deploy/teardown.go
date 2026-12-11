@@ -125,6 +125,9 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 		return rep, fmt.Errorf("delete the service: %w", err)
 	}
 	o.finishTeardown(ctx, rep, nodes, volNodes, func(c cleanupItem) bool { return c.org == orgID && c.svc == svc.ID })
+	if f := o.hooks.ServicesDeleted; f != nil {
+		f(ctx, orgID, []string{svc.ID}, "")
+	}
 	o.log.Info("service deleted", "org", orgID, "service", svc.ID, "stopped", rep.ContainersStopped, "queued", rep.ContainersQueued,
 		"volumes_removed", len(rep.VolumesRemoved), "volumes_queued", rep.VolumesQueued)
 	return rep, nil
@@ -185,10 +188,15 @@ func (o *Orchestrator) DeleteProject(ctx context.Context, orgID, projectID strin
 		return rep, fmt.Errorf("delete the project: %w", err)
 	}
 	ids := map[string]bool{}
+	svcIDs := make([]string, 0, len(svcs))
 	for _, s := range svcs {
 		ids[s.ID] = true
+		svcIDs = append(svcIDs, s.ID)
 	}
 	o.finishTeardown(ctx, rep, nodes, volNodes, func(c cleanupItem) bool { return c.org == orgID && ids[c.svc] })
+	if f := o.hooks.ServicesDeleted; f != nil {
+		f(ctx, orgID, svcIDs, p.ID)
+	}
 	o.log.Info("project deleted", "org", orgID, "project", p.ID, "services", len(svcs), "stopped", rep.ContainersStopped,
 		"queued", rep.ContainersQueued, "volumes_removed", len(rep.VolumesRemoved), "volumes_queued", rep.VolumesQueued)
 	return rep, nil

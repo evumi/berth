@@ -49,7 +49,7 @@ import { Field, Input, NativeSelect } from '@/components/ui/input'
 
 type SeriesMetric = 'visitors' | 'visits' | 'pageviews'
 
-const RANGE_PRESETS: AnalyticsRangePreset[] = ['today', '24h', '7d', '30d', '90d']
+const RANGE_PRESETS: AnalyticsRangePreset[] = ['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y']
 const EMPTY_SERIES: OverviewSeriesPoint[] = []
 
 // Same popover tooltip & crosshair chrome as the rest of Berth.
@@ -155,11 +155,14 @@ function isDayInterval(interval: ReportInterval | undefined, spanMs: number): bo
 
 function timeAxisFmt(lang: Lang, spanMs: number, interval?: ReportInterval, timezone?: string) {
   const day = isDayInterval(interval, spanMs)
+  const multiYear = spanMs > 200 * 86_400_000
   const tz = validTimezone(timezone)
   const fmt = new Intl.DateTimeFormat(
     lang === 'en' ? 'en-GB' : localeFor(lang),
     day
-      ? { month: 'numeric', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
+      ? multiYear
+        ? { year: '2-digit', month: 'numeric', ...(interval === 'month' ? {} : { day: 'numeric' }), ...(tz ? { timeZone: tz } : {}) }
+        : { month: 'numeric', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
       : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(tz ? { timeZone: tz } : {}) },
   )
   return (v: number) => fmt.format(v)
@@ -196,11 +199,17 @@ function formatRangeSummary(lang: Lang, start: number, end: number, interval?: R
 
 function analyticsTooltip(lang: Lang, spanMs: number, metricLabel: string, interval?: ReportInterval, timezone?: string) {
   const day = isDayInterval(interval, spanMs)
+  const multiYear = spanMs > 200 * 86_400_000
   const tz = validTimezone(timezone)
   const fmt = new Intl.DateTimeFormat(
     localeFor(lang),
     day
-      ? { month: 'short', day: 'numeric', ...(tz ? { timeZone: tz } : {}) }
+      ? {
+          ...(multiYear ? { year: 'numeric' as const } : {}),
+          month: 'short',
+          ...(interval === 'month' ? {} : { day: 'numeric' as const }),
+          ...(tz ? { timeZone: tz } : {}),
+        }
       : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(tz ? { timeZone: tz } : {}) },
   )
   return {
@@ -511,7 +520,19 @@ function TrafficChart({
   )
 
   const widerPreset: AnalyticsRangePreset | null =
-    preset === 'today' || preset === '24h' ? '7d' : preset === '7d' ? '30d' : preset === '30d' ? '90d' : null
+    preset === 'today' || preset === '24h'
+      ? '7d'
+      : preset === '7d'
+        ? '30d'
+        : preset === '30d'
+          ? '90d'
+          : preset === '90d'
+            ? '180d'
+            : preset === '180d'
+              ? '1y'
+              : preset === '1y'
+                ? '3y'
+                : null
 
   return (
     <div className="pt-4">
@@ -793,7 +814,19 @@ function AnalyticsReport({
   const isEmptyRange = !isLoadingRange && !overview.isError && hasZeroTraffic
 
   const widerPreset: AnalyticsRangePreset | null =
-    preset === 'today' || preset === '24h' ? '7d' : preset === '7d' ? '30d' : preset === '30d' ? '90d' : null
+    preset === 'today' || preset === '24h'
+      ? '7d'
+      : preset === '7d'
+        ? '30d'
+        : preset === '30d'
+          ? '90d'
+          : preset === '90d'
+            ? '180d'
+            : preset === '180d'
+              ? '1y'
+              : preset === '1y'
+                ? '3y'
+                : null
 
   const rangeSummary = React.useMemo(
     () => formatRangeSummary(lang, scope.start, scope.end, scope.interval, siteTimezone),

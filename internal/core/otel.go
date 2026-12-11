@@ -34,21 +34,23 @@ var OTelSignals = []string{OTelSignalTraces, OTelSignalMetrics, OTelSignalLogs}
 
 // OTelPlatform is the platform-wide configuration of the optional berth-otel plugin.
 type OTelPlatform struct {
-	Enabled             bool `json:"enabled"`
-	CPU                 int  `json:"cpu_limit"`
-	MemoryMB            int  `json:"memory_limit_mb"`
-	RetentionDays       int  `json:"retention_days"`
-	MaxStorageMBPerOrg  int  `json:"max_storage_mb_per_org"`
-	GRPCPort            int  `json:"grpc_port"`
+	Enabled            bool `json:"enabled"`
+	CPU                int  `json:"cpu_limit"`
+	MemoryMB           int  `json:"memory_limit_mb"`
+	RetentionDays      int  `json:"retention_days"`
+	WarmRetentionDays  int  `json:"warm_retention_days,omitempty"`
+	MaxStorageMBPerOrg int  `json:"max_storage_mb_per_org"`
+	GRPCPort           int  `json:"grpc_port"`
 }
 
-// DefaultOTelPlatform returns the safe default settings (disabled, 1 CPU, 128 MiB, 90d / 100 MB per org).
+// DefaultOTelPlatform returns the safe default settings (disabled, 1 CPU, 128 MiB, 90d hot / 365d warm / 100 MB per org).
 func DefaultOTelPlatform() OTelPlatform {
 	return OTelPlatform{
 		Enabled:            false,
 		CPU:                1,
 		MemoryMB:           128,
 		RetentionDays:      OTelDefaultRetainDay,
+		WarmRetentionDays:  TelemetryDefaultWarmDays,
 		MaxStorageMBPerOrg: OTelDefaultMaxMB,
 		GRPCPort:           7303,
 	}
@@ -65,6 +67,9 @@ func NormalizeOTelPlatform(p OTelPlatform) (OTelPlatform, error) {
 	if p.RetentionDays == 0 {
 		p.RetentionDays = OTelDefaultRetainDay
 	}
+	if p.WarmRetentionDays == 0 {
+		p.WarmRetentionDays = TelemetryDefaultWarmDays
+	}
 	if p.MaxStorageMBPerOrg == 0 {
 		p.MaxStorageMBPerOrg = OTelDefaultMaxMB
 	}
@@ -76,6 +81,9 @@ func NormalizeOTelPlatform(p OTelPlatform) (OTelPlatform, error) {
 	}
 	if p.RetentionDays < 1 || p.RetentionDays > 90 {
 		return p, fmt.Errorf("retention_days must be 1 to 90: %w", ErrInvalid)
+	}
+	if p.WarmRetentionDays < TelemetryMinWarmDays || p.WarmRetentionDays > TelemetryMaxRetentionDays {
+		return p, fmt.Errorf("warm_retention_days must be %d to %d: %w", TelemetryMinWarmDays, TelemetryMaxRetentionDays, ErrInvalid)
 	}
 	if p.MaxStorageMBPerOrg < 32 || p.MaxStorageMBPerOrg > OTelMaxStorageMB {
 		return p, fmt.Errorf("max_storage_mb_per_org must be 32 to %d: %w", OTelMaxStorageMB, ErrInvalid)
@@ -475,16 +483,17 @@ type OTelOperationStats struct {
 
 // OTelREDSummary is returned by GET /orgs/{org}/services/{service}/otel/red.
 type OTelREDSummary struct {
-	From          time.Time            `json:"from"`
-	To            time.Time            `json:"to"`
-	TotalRequests int64                `json:"total_requests"`
-	TotalErrors   int64                `json:"total_errors"`
-	ErrorRate     float64              `json:"error_rate"`
-	P50MS         float64              `json:"p50_ms"`
-	P95MS         float64              `json:"p95_ms"`
-	P99MS         float64              `json:"p99_ms"`
-	Series        []OTelREDPoint       `json:"series"`
-	Operations    []OTelOperationStats `json:"operations"`
+	From              time.Time            `json:"from"`
+	To                time.Time            `json:"to"`
+	ResolutionSeconds int                  `json:"resolution_seconds,omitempty"`
+	TotalRequests     int64                `json:"total_requests"`
+	TotalErrors       int64                `json:"total_errors"`
+	ErrorRate         float64              `json:"error_rate"`
+	P50MS             float64              `json:"p50_ms"`
+	P95MS             float64              `json:"p95_ms"`
+	P99MS             float64              `json:"p99_ms"`
+	Series            []OTelREDPoint       `json:"series"`
+	Operations        []OTelOperationStats `json:"operations"`
 }
 
 // OTelServiceOverview is one service row on the Project OTEL tab.
@@ -515,15 +524,17 @@ type OTelServiceMapEdge struct {
 
 // OTelOrgStorageUsage reports one org's isolated <DataDir>/otel/<org-slug>/ disk footprint.
 type OTelOrgStorageUsage struct {
-	OrgID         string     `json:"org_id"`
-	OrgSlug       string     `json:"org_slug"`
-	TracesBytes   int64      `json:"traces_bytes"`
-	MetricsBytes  int64      `json:"metrics_bytes"`
-	TotalBytes    int64      `json:"total_bytes"`
-	MaxBytes      int64      `json:"max_bytes"`
-	RetentionDays int        `json:"retention_days"`
-	TraceCount    int64      `json:"trace_count"`
-	OldestTraceAt *time.Time `json:"oldest_trace_at,omitempty"`
+	OrgID             string     `json:"org_id"`
+	OrgSlug           string     `json:"org_slug"`
+	TracesBytes       int64      `json:"traces_bytes"`
+	MetricsBytes      int64      `json:"metrics_bytes"`
+	WarmBytes         int64      `json:"warm_bytes,omitempty"`
+	TotalBytes        int64      `json:"total_bytes"`
+	MaxBytes          int64      `json:"max_bytes"`
+	RetentionDays     int        `json:"retention_days"`
+	WarmRetentionDays int        `json:"warm_retention_days,omitempty"`
+	TraceCount        int64      `json:"trace_count"`
+	OldestTraceAt     *time.Time `json:"oldest_trace_at,omitempty"`
 }
 
 // ---------- Built-in Lightweight Error Tracking ----------
@@ -595,6 +606,7 @@ type OTelErrorIssueDetail struct {
 	SampleStacktrace string            `json:"sample_stacktrace"`
 	SampleAttrs      map[string]string `json:"sample_attrs"`
 	Buckets1h        []OTelErrorBucket `json:"buckets_1h"`
+	Buckets1d        []OTelErrorBucket `json:"buckets_1d,omitempty"`
 }
 
 // OTelErrorIssueList is returned by project/service error listing endpoints.

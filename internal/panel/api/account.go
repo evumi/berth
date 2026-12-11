@@ -174,7 +174,8 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.Us
 func (s *server) startSessionWithTTL(w http.ResponseWriter, r *http.Request, u *core.User, ttl time.Duration, setDevice bool) error {
 	tok, hash := auth.NewToken()
 	csrf, _ := auth.NewToken()
-	exp := s.now().Add(ttl)
+	now := s.now()
+	exp := now.Add(ttl)
 	if err := s.d.Store.Tx(r.Context(), func(st store.Store) error {
 		current, err := st.System().UserByID(r.Context(), u.ID)
 		if err != nil {
@@ -188,15 +189,15 @@ func (s *server) startSessionWithTTL(w http.ResponseWriter, r *http.Request, u *
 			return err
 		}
 		// A sign-in is a fresh authentication (step-up, security.go).
-		return st.System().MarkSessionAuthenticated(r.Context(), hash, s.now())
+		return st.System().MarkSessionAuthenticated(r.Context(), hash, now)
 	}); err != nil {
 		return err
 	}
-	auth.SetSessionCookies(w, tok, csrf, exp, s.secure(r))
+	auth.SetSessionCookiesAt(w, tok, csrf, now, exp, s.secure(r))
 	if setDevice {
 		// Mark this browser as one that logged in to the account (login limiting, auth/device.go).
-		dexp := s.now().Add(auth.DeviceTTL)
-		auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), dexp, s.secure(r))
+		dexp := now.Add(auth.DeviceTTL)
+		auth.SetDeviceCookieAt(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), now, dexp, s.secure(r))
 	}
 	return nil
 }

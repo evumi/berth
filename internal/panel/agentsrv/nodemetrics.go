@@ -84,6 +84,24 @@ func (m *metricsAgg) flushNodes(ctx context.Context, now time.Time, ready map[no
 		}
 		pts = append(pts, p)
 	}
+	if ts := m.telemetryStore(); ts != nil {
+		// Drop points for nodes deleted since heartbeats were summed.
+		nodes, err := m.st.System().ListNodes(ctx)
+		if err != nil {
+			return err
+		}
+		valid := make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			valid[n.ID] = true
+		}
+		filtered := pts[:0]
+		for _, p := range pts {
+			if valid[p.NodeID] {
+				filtered = append(filtered, p)
+			}
+		}
+		return ts.PutNodeMetrics(ctx, filtered)
+	}
 	return m.st.System().PutNodeMetrics(ctx, pts)
 }
 

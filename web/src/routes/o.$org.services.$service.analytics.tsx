@@ -14,11 +14,11 @@ import { AnalyticsSkeleton } from '@/components/loading-skeleton'
 import { canEditArchitecture, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 import { EmptyState, toast } from '@/components/ui/feedback'
+import { Tooltip } from '@/components/ui/menu'
+import { EDGE_TRAFFIC_RANGES, formatEdgeDomainScope } from '@/lib/edge-traffic'
 
 const EdgeTrafficPanel = React.lazy(() => import('@/components/edge-traffic-panel'))
 const AnalyticsPanel = React.lazy(() => import('@/components/analytics-panel'))
-
-const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d']
 
 type AnalyticsSubTab = 'edge' | 'evumi'
 
@@ -104,7 +104,12 @@ function AnalyticsTab() {
   const evumiAvailable = isWebEligible || evumiTracked
   const tabs: AnalyticsSubTab[] = edgeAvailable ? (evumiAvailable ? ['edge', 'evumi'] : ['edge']) : ['evumi']
   const activeTab: AnalyticsSubTab = !edgeAvailable ? 'evumi' : search.tab === 'evumi' && evumiAvailable ? 'evumi' : 'edge'
-  const primaryDomain = domains.data?.items.find((d) => !d.hostname.endsWith('.sslip.io'))?.hostname ?? domains.data?.items[0]?.hostname
+  const domainScope = formatEdgeDomainScope(domains.data?.items ?? [])
+  const domainScopeTooltip = domainScope
+    ? domainScope.extraCount > 0
+      ? et.domainsScopeTitle(domainScope.title)
+      : domainScope.title
+    : ''
 
   const selectTab = (next: AnalyticsSubTab) => {
     void navigate({
@@ -168,10 +173,17 @@ function AnalyticsTab() {
 
         {activeTab === 'edge' && (
           <div className="flex max-w-full flex-wrap items-center gap-2 pb-2">
-            {primaryDomain && (
-              <span className="hidden max-w-[240px] truncate font-mono text-xs text-description sm:inline" title={primaryDomain}>
-                {primaryDomain}
-              </span>
+            {domainScope && (
+              <Tooltip content={domainScopeTooltip} side="bottom">
+                <button
+                  type="button"
+                  aria-label={domainScopeTooltip}
+                  className="inline-flex max-w-[260px] cursor-default items-center gap-1 rounded-sm font-mono text-xs text-description transition-colors hover:text-subtitle focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                >
+                  <span className="min-w-0 truncate">{domainScope.primary}</span>
+                  {domainScope.extraCount > 0 && <span className="shrink-0">+{domainScope.extraCount}</span>}
+                </button>
+              </Tooltip>
             )}
             <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
               <Segmented

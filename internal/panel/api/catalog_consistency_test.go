@@ -98,6 +98,12 @@ var withoutCommand = map[string]bool{
 	"PUT /platform/demo/":         true,
 	"POST /platform/demo/init":    true,
 	"POST /platform/demo/cleanup": true,
+	// Tiered telemetry retention, WAF 3-year daily trend, and cold Parquet archive export (managed via web UI, `berth api`, or `berth-panel archive`).
+	"GET /platform/telemetry/":                      true,
+	"PUT /platform/telemetry/":                      true,
+	"GET /orgs/{org}/projects/{project}/waf/trend":  true,
+	"GET /orgs/{org}/telemetry/archives":            true,
+	"POST /orgs/{org}/telemetry/archives/export":    true,
 	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
 	"POST /orgs/{org}/environments/{env}/wake": true,
 	// Public status page management is driven from the Uptime UI and REST API.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 // serviceEnv resolves the service and the ?environment= query (default: production).
@@ -109,10 +110,13 @@ type replicaPoint struct {
 }
 
 type serviceMetricsResp struct {
-	Items       []instanceMetrics `json:"items"`
-	Next        string            `json:"next"`
-	Replicas    []replicaPoint    `json:"replicas"`
-	ScaleEvents []core.ScaleEvent `json:"scale_events"`
+	Items             []instanceMetrics               `json:"items"`
+	Next              string                          `json:"next"`
+	Replicas          []replicaPoint                  `json:"replicas"`
+	ScaleEvents       []core.ScaleEvent               `json:"scale_events"`
+	ResolutionSeconds int                             `json:"resolution_seconds,omitempty"`
+	Tier              string                          `json:"tier,omitempty"`
+	Series            []core.ServiceMetricRollupPoint `json:"series,omitempty"`
 }
 
 const (
@@ -166,9 +170,81 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if since.Before(now.Add(-metricsRetention)) {
-		since = now.Add(-metricsRetention)
+	var ts *telemetry.Store
+	if s.d.Telemetry != nil {
+		ts = s.d.Telemetry.TelemetryStore()
 	}
+	maxRetain := metricsRetention
+	if ts != nil {
+		maxRetain = time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	}
+	if since.Before(now.Add(-maxRetain)) {
+		since = now.Add(-maxRetain)
+	}
+
+	// Allow a 5-minute grace window on tier cutoffs so minute-rounded 7d / 90d UI queries stay on
+	// their expected hot tier despite clock skew or network transit.
+	const metricsTierGrace = 5 * time.Minute
+	// Long-window (>7d) queries use pre-aggregated service-level 1h (<=metrics_1h_days) or 1d (<=3y) rollups.
+	if ts != nil && now.Sub(since) > metricsRetention+metricsTierGrace {
+		org, oerr := os.Get(ctx)
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		hot1hDays := core.TelemetryDefaultMetrics1hDays
+		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.Metrics1hDays > 0 {
+			hot1hDays = cfg.Metrics1hDays
+		}
+		var series []core.ServiceMetricRollupPoint
+		resSec := 3600
+		tier := "hot"
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
+			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour+metricsTierGrace {
+				resSec = 86400
+				tier = "warm"
+				series, err = ts.ServiceMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
+			} else {
+				series, err = ts.ServiceMetrics1h(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
+				if err == nil && len(series) == 0 {
+					resSec = 86400
+					tier = "warm"
+					series, err = ts.ServiceMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
+				}
+			}
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+		if series == nil {
+			series = []core.ServiceMetricRollupPoint{}
+		}
+		// Synthesize a service-level item & replica series so older chart components render seamlessly.
+		pts := make([]metricPoint, 0, len(series))
+		reps := make([]replicaPoint, 0, len(series))
+		for _, p := range series {
+			pts = append(pts, metricPoint{
+				At: p.At, CPUMilli: int(p.CPUMilliAvg), MemoryMB: int(p.MemoryMBAvg),
+				NetRxBytes: p.NetRxBytes, NetTxBytes: p.NetTxBytes,
+			})
+			reps = append(reps, replicaPoint{At: p.At, Replicas: p.ReplicasMax})
+		}
+		items := []instanceMetrics{}
+		if len(pts) > 0 {
+			items = []instanceMetrics{{InstanceID: "service", Points: pts}}
+		}
+		writeJSON(w, http.StatusOK, serviceMetricsResp{
+			Items:             items,
+			Replicas:          reps,
+			ScaleEvents:       []core.ScaleEvent{},
+			ResolutionSeconds: resSec,
+			Tier:              tier,
+			Series:            series,
+		})
+		return
+	}
+
 	ins, err := os.ServiceInstances(ctx, svc.ID, env.ID)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -183,7 +259,19 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 		idx[in.ID] = i
 	}
 	// Fetch a little before since so the first returned point has a predecessor to diff with.
-	pts, err := os.Metrics(ctx, ids, since.Add(-metricsLookback))
+	var pts []store.MetricPoint
+	if ts != nil {
+		if org, oerr := os.Get(ctx); oerr == nil && telemetry.ValidateOrgSlug(org.Slug) == nil {
+			pts, err = ts.ServiceMetrics1m(ctx, os.OrgID(), org.Slug, ids, since.Add(-metricsLookback))
+		}
+		if err == nil && !s.d.Telemetry.IsMigrated() {
+			if legacy, lerr := os.Metrics(ctx, ids, since.Add(-metricsLookback)); lerr == nil && len(legacy) > 0 {
+				pts = mergeLegacyMetricPoints(pts, legacy)
+			}
+		}
+	} else {
+		pts, err = os.Metrics(ctx, ids, since.Add(-metricsLookback))
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -219,10 +307,30 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	replicas := buildReplicaSeries(since, now, currentReplicas, envEvents, tsSet)
 	writeJSON(w, http.StatusOK, serviceMetricsResp{
-		Items:       out,
-		Replicas:    replicas,
-		ScaleEvents: windowEvents,
+		Items:             out,
+		Replicas:          replicas,
+		ScaleEvents:       windowEvents,
+		ResolutionSeconds: 60,
+		Tier:              "hot",
 	})
+}
+
+func mergeLegacyMetricPoints(primary, legacy []store.MetricPoint) []store.MetricPoint {
+	type k struct {
+		id string
+		at int64
+	}
+	seen := make(map[k]bool, len(primary))
+	for _, p := range primary {
+		seen[k{p.InstanceID, p.At.UTC().UnixNano()}] = true
+	}
+	merged := append([]store.MetricPoint{}, primary...)
+	for _, p := range legacy {
+		if !seen[k{p.InstanceID, p.At.UTC().UnixNano()}] {
+			merged = append(merged, p)
+		}
+	}
+	return merged
 }
 
 // buildReplicaSeries walks backwards from currentReplicas at now through non-blocked scale events

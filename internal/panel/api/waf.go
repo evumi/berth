@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/telemetry"
 	"github.com/evumi/berth/internal/panel/waf"
 	"github.com/go-chi/chi/v5"
 )
@@ -333,7 +336,44 @@ func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f := core.WAFEventFilter{ProjectID: chi.URLParam(r, "project"), EnvironmentID: q.Get("env"), ServiceID: q.Get("service"), Action: q.Get("action"), RequestID: q.Get("request_id"), Before: q.Get("before"), RuleID: rule, Limit: limit}
-	es, e := s.org(r).WAFEvents(r.Context(), f)
+	var (
+		es []core.WAFEvent
+		e  error
+	)
+	os := s.org(r)
+	if _, err := os.Project(r.Context(), f.ProjectID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
+		if f.EnvironmentID != "" {
+			if env, err := os.Environment(r.Context(), f.EnvironmentID); err != nil || env.ProjectID != f.ProjectID {
+				s.writeError(w, r, core.ErrNotFound)
+				return
+			}
+		}
+		if f.ServiceID != "" {
+			if svc, err := os.Service(r.Context(), f.ServiceID); err != nil || svc.ProjectID != f.ProjectID {
+				s.writeError(w, r, core.ErrNotFound)
+				return
+			}
+		}
+		org, oerr := os.Get(r.Context())
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
+			es, e = s.d.Telemetry.TelemetryStore().WAFEvents(r.Context(), os.OrgID(), org.Slug, f)
+			if e == nil && !s.d.Telemetry.IsMigrated() && len(es) == 0 {
+				if legacy, lerr := os.WAFEvents(r.Context(), f); lerr == nil {
+					es = legacy
+				}
+			}
+		}
+	} else {
+		es, e = os.WAFEvents(r.Context(), f)
+	}
 	if e != nil {
 		s.writeError(w, r, e)
 		return
@@ -349,10 +389,97 @@ func (s *server) getWAFStats(w http.ResponseWriter, r *http.Request) {
 	if !s.wafAvailable(w, r) {
 		return
 	}
-	v, e := s.org(r).WAFStats(r.Context(), chi.URLParam(r, "project"))
+	os := s.org(r)
+	projID := chi.URLParam(r, "project")
+	if _, err := os.Project(r.Context(), projID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var (
+		v core.WAFStats
+		e error
+	)
+	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
+		org, oerr := os.Get(r.Context())
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
+			v, e = s.d.Telemetry.TelemetryStore().WAFStats(r.Context(), os.OrgID(), org.Slug, projID)
+			if e == nil && !s.d.Telemetry.IsMigrated() && v.Total == 0 {
+				if legacy, lerr := os.WAFStats(r.Context(), projID); lerr == nil {
+					v = legacy
+				}
+			}
+		}
+	} else {
+		v, e = os.WAFStats(r.Context(), projID)
+	}
 	if e != nil {
 		s.writeError(w, r, e)
 		return
 	}
 	writeJSON(w, 200, v)
+}
+
+func (s *server) getWAFTrend(w http.ResponseWriter, r *http.Request) {
+	if !s.wafAvailable(w, r) {
+		return
+	}
+	os := s.org(r)
+	projID := chi.URLParam(r, "project")
+	if _, err := os.Project(r.Context(), projID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	q := r.URL.Query()
+	svcID := strings.TrimSpace(q.Get("service"))
+	envID := strings.TrimSpace(q.Get("env"))
+	if svcID != "" {
+		if svc, err := os.Service(r.Context(), svcID); err != nil || svc.ProjectID != projID {
+			s.writeError(w, r, core.ErrNotFound)
+			return
+		}
+	}
+	if envID != "" {
+		if env, err := os.Environment(r.Context(), envID); err != nil || env.ProjectID != projID {
+			s.writeError(w, r, core.ErrNotFound)
+			return
+		}
+	}
+	days := 30
+	rangeName := strings.ToLower(strings.TrimSpace(q.Get("range")))
+	switch rangeName {
+	case "", "30d":
+		rangeName = "30d"
+		days = 30
+	case "7d":
+		days = 7
+	case "90d":
+		days = 90
+	case "180d":
+		days = 180
+	case "1y":
+		days = 365
+	case "3y":
+		days = core.TelemetryMaxRetentionDays
+	default:
+		s.writeError(w, r, invalid("range", "range must be one of 7d, 30d, 90d, 180d, 1y, 3y"))
+		return
+	}
+	now := s.now().UTC()
+	from := now.Add(-time.Duration(days) * 24 * time.Hour)
+	items := []core.WAFDailyStat{}
+	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
+		if org, oerr := os.Get(r.Context()); oerr == nil && telemetry.ValidateOrgSlug(org.Slug) == nil {
+			got, err := s.d.Telemetry.TelemetryStore().WAFDailyTrend(r.Context(), os.OrgID(), org.Slug, projID, svcID, envID, from, now)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			items = got
+		}
+	}
+	writeJSON(w, 200, map[string]any{"range": rangeName, "from": from, "to": now, "items": items})
 }

@@ -9,9 +9,10 @@ import { Activity, ArrowDownUp, Cpu, Gauge, MemoryStick } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import { httpMetricSeries } from '@/lib/metrics'
-import type { InstanceMetrics, ReplicaPoint, ScaleEvent } from '@/lib/types'
+import type { InstanceMetrics, ReplicaPoint, ScaleEvent, ServiceMetricRollupPoint } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { fmtDateTime, localeFor, relTime, useLang, useT, type Lang } from '@/i18n'
+import { useTelemetryText } from '@/i18n/telemetry'
 import { Badge } from '@/components/ui/badge'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceUptimeCard } from '@/components/uptime'
@@ -28,7 +29,16 @@ export const Route = createFileRoute('/o/$org/services/$service/metrics')({
   component: MetricsTab,
 })
 
-const RANGES = { '1h': 3600e3, '6h': 6 * 3600e3, '24h': 24 * 3600e3, '7d': 7 * 24 * 3600e3 } as const
+const RANGES = {
+  '1h': 3600e3,
+  '6h': 6 * 3600e3,
+  '24h': 24 * 3600e3,
+  '7d': 7 * 24 * 3600e3,
+  '30d': 30 * 24 * 3600e3,
+  '90d': 90 * 24 * 3600e3,
+  '1y': 365 * 24 * 3600e3,
+  '3y': 1095 * 24 * 3600e3,
+} as const
 type Range = keyof typeof RANGES
 
 interface Row {
@@ -47,13 +57,15 @@ function MetricsTab() {
   const [range, setRange] = React.useState<Range>('1h')
   // The charts' time range sits at the end of the tab row, where a view's own controls go.
   const ranges = view === 'monitor' && (
-    <Segmented
-      size="sm"
-      aria-label={t.metrics.rangeLabel}
-      value={range}
-      onChange={setRange}
-      options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
-    />
+    <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
+      <Segmented
+        size="sm"
+        aria-label={t.metrics.rangeLabel}
+        value={range}
+        onChange={setRange}
+        options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
+      />
+    </div>
   )
   return (
     <div className="flex flex-col gap-4">
@@ -95,28 +107,42 @@ function MetricsTab() {
 
 function MonitorView({ range }: { range: Range }) {
   const t = useT()
+  const telT = useTelemetryText()
   const lang = useLang()
   const { org, svc, env } = useServiceEnv()
-  // Round to the minute so the query key is stable between renders.
+  // Ceil to the minute so 7d / 90d requests stay inside their expected hot tier boundaries.
   const [clock, setClock] = React.useState(Date.now)
   React.useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 30_000); return () => clearInterval(timer) }, [])
-  const since = new Date(Math.floor((clock - RANGES[range]) / 60e3) * 60e3).toISOString()
+  const since = new Date(Math.ceil((clock - RANGES[range]) / 60e3) * 60e3).toISOString()
   const m = useQuery(q.metrics(org, svc.id, env.id, since))
   const isDatabase = svc.source.type === 'database'
   const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !isDatabase })
   // Database external ports use TCP; only domain-backed HTTP ingress has these counters.
   const hasHTTPIngress = !isDatabase && domains.data?.items.some((d) => svc.public || d.storage_endpoint)
   const items = m.data?.items ?? []
+  const rollupSeries = m.data?.series ?? []
+  const isRollup = rollupSeries.length > 0
+  const resolutionSeconds = m.data?.resolution_seconds ?? 3600
   const replicaPoints = m.data?.replicas ?? []
   const scaleEvents = m.data?.scale_events ?? []
-  const has = items.some((i) => i.points.length > 1)
+  const has = items.some((i) => i.points.length > 1) || rollupSeries.length > 0
   const rows = React.useMemo(() => {
-    const r = toRows(items)
+    const r = isRollup ? rollupToRows(rollupSeries, resolutionSeconds, telT.rollupAvg, telT.rollupMax) : toRows(items)
     return { ...r, net: r.net.map((x) => ({ ...x, series: x.series === 'rx' ? t.metrics.rx : t.metrics.tx })) }
-  }, [items, t])
-  const replicaRows = React.useMemo(() => toReplicaStepRows(replicaPoints, t.metrics.replicas), [replicaPoints, t.metrics.replicas])
-  const latestReplicas = replicaPoints.length ? replicaPoints[replicaPoints.length - 1]!.replicas : svc.replicas
-  const latest = summary(items)
+  }, [items, isRollup, rollupSeries, resolutionSeconds, t, telT.rollupAvg, telT.rollupMax])
+  const replicaRows = React.useMemo(() => {
+    if (replicaPoints.length > 0) return toReplicaStepRows(replicaPoints, t.metrics.replicas)
+    if (!isRollup) return []
+    return rollupSeries
+      .map((p) => ({ t: Date.parse(p.at), series: t.metrics.replicas, v: Math.round(p.replicas_max || p.replicas_avg) }))
+      .filter((p) => !Number.isNaN(p.t))
+  }, [replicaPoints, isRollup, rollupSeries, t.metrics.replicas])
+  const latestReplicas = replicaPoints.length
+    ? replicaPoints[replicaPoints.length - 1]!.replicas
+    : isRollup
+      ? Math.round(rollupSeries[rollupSeries.length - 1]!.replicas_max || rollupSeries[rollupSeries.length - 1]!.replicas_avg)
+      : svc.replicas
+  const latest = isRollup ? rollupSummary(rollupSeries, resolutionSeconds) : summary(items)
 
   return (
     <div className="flex flex-col gap-6">
@@ -142,23 +168,23 @@ function MonitorView({ range }: { range: Range }) {
             icon={<Cpu />}
             title={t.metrics.cpu}
             headline={`${fmtCpu(latest.cpu)} ${t.metrics.cores}`}
-            sub={`/ ${fmtCpu(svc.resources.cpu_milli * Math.max(1, items.length))}`}
+            sub={`/ ${fmtCpu(svc.resources.cpu_milli * Math.max(1, isRollup ? latestReplicas : items.length))}`}
             rows={rows.cpu}
             lang={lang}
             kind="cpu"
             label={t.metrics.cpu}
-            legend={items.length > 1}
+            legend={isRollup || items.length > 1}
           />
           <MetricCard
             icon={<MemoryStick />}
             title={t.metrics.memory}
             headline={fmtMem(latest.mem)}
-            sub={`/ ${fmtMem(svc.resources.memory_mb * Math.max(1, items.length))}`}
+            sub={`/ ${fmtMem(svc.resources.memory_mb * Math.max(1, isRollup ? latestReplicas : items.length))}`}
             rows={rows.mem}
             lang={lang}
             kind="mem"
             label={t.metrics.memory}
-            legend={items.length > 1}
+            legend={isRollup || items.length > 1}
           />
           <MetricCard
             icon={<ArrowDownUp />}
@@ -210,9 +236,21 @@ function HTTPMetricsSection({ org, service, environment, since }: { org: string;
   const fmt = new Intl.NumberFormat(localeFor(lang), { maximumFractionDigits: 2 })
   const percent = (v: number) => total ? `${fmt.format(v / total * 100)}%` : '0%'
   const { rows, gaps } = httpMetricSeries(points, data?.resolution_seconds ?? 60)
-  const gapTime = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), {
-    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-  })
+  const httpSpanMs = points.length >= 2 ? Math.abs(Date.parse(points[points.length - 1]!.at) - Date.parse(points[0]!.at)) : 0
+  const isDailyHTTP = (data?.resolution_seconds ?? 60) >= 86400
+  const gapTime = new Intl.DateTimeFormat(
+    lang === 'en' ? 'en-GB' : localeFor(lang),
+    isDailyHTTP
+      ? { year: '2-digit', month: 'numeric', day: 'numeric' }
+      : {
+          ...(httpSpanMs > 200 * 24 * 3600e3 ? { year: '2-digit' as const } : {}),
+          month: 'numeric',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        },
+  )
   return <section className="flex flex-col gap-3 border-b border-border-light pb-6" aria-label={t.metrics.http}>
     <div>
       <h3 className="text-base font-medium text-title">{t.metrics.http}</h3>
@@ -301,6 +339,36 @@ function summary(items: InstanceMetrics[]) {
   return { cpu, mem, rx, tx }
 }
 
+function rollupToRows(series: ServiceMetricRollupPoint[], resolutionSeconds: number, avgLabel: string, maxLabel: string) {
+  const cpu: Row[] = []
+  const mem: Row[] = []
+  const net: Row[] = []
+  const secs = Math.max(1, resolutionSeconds || 3600)
+  for (const p of series) {
+    const at = Date.parse(p.at)
+    if (Number.isNaN(at)) continue
+    cpu.push({ t: at, series: avgLabel, v: p.cpu_milli_avg })
+    cpu.push({ t: at, series: maxLabel, v: p.cpu_milli_max })
+    mem.push({ t: at, series: avgLabel, v: p.memory_mb_avg })
+    mem.push({ t: at, series: maxLabel, v: p.memory_mb_max })
+    net.push({ t: at, series: 'rx', v: p.net_rx_bytes / secs })
+    net.push({ t: at, series: 'tx', v: p.net_tx_bytes / secs })
+  }
+  return { cpu, mem, net }
+}
+
+function rollupSummary(series: ServiceMetricRollupPoint[], resolutionSeconds: number) {
+  const last = series[series.length - 1]
+  if (!last) return { cpu: 0, mem: 0, rx: 0, tx: 0 }
+  const secs = Math.max(1, resolutionSeconds || 3600)
+  return {
+    cpu: last.cpu_milli_avg,
+    mem: last.memory_mb_avg,
+    rx: last.net_rx_bytes / secs,
+    tx: last.net_tx_bytes / secs,
+  }
+}
+
 const FORMATS = {
   qps: (v: number) => `${new Intl.NumberFormat('en', { maximumFractionDigits: 2 }).format(v)}/s`,
   cpu: (v: number) => fmtCpu(v),
@@ -360,7 +428,7 @@ function ReplicaOverlayCard({
           y: { scale: scaleLinear().domain([0, maxY]), nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS.replicas, size: 0 } } },
         },
         focus: 'group-x',
-        tooltip: timeTooltip(lang, FORMATS.replicas, label),
+        tooltip: timeTooltip(lang, FORMATS.replicas, label, span),
       }),
     [rows, lang, span, maxY, label],
   )
@@ -401,7 +469,15 @@ function ReplicaOverlayCard({
 
 function timeFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600e3
-  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
+  const multiYear = spanMs > 200 * 24 * 3600e3
+  const f = new Intl.DateTimeFormat(
+    lang === 'en' ? 'en-GB' : localeFor(lang),
+    day
+      ? multiYear
+        ? { year: '2-digit', month: 'numeric', day: 'numeric' }
+        : { month: 'numeric', day: 'numeric' }
+      : { hour: '2-digit', minute: '2-digit', hour12: false },
+  )
   return (v: number) => f.format(v)
 }
 
@@ -441,23 +517,45 @@ function MetricCard({
   legend: boolean
   className?: string
 }) {
-  const span = rows.length ? rows[rows.length - 1]!.t - rows[0]!.t : 0
+  const { minT, span, singleTimestamp } = React.useMemo(() => {
+    if (rows.length === 0) return { minT: 0, span: 0, singleTimestamp: false }
+    let lo = Infinity
+    let hi = -Infinity
+    for (const r of rows) {
+      if (r.t < lo) lo = r.t
+      if (r.t > hi) hi = r.t
+    }
+    const s = Math.max(0, hi - lo)
+    return { minT: lo, span: s, singleTimestamp: s === 0 }
+  }, [rows])
   const definition = React.useMemo(
     () =>
       defineChart({
         marks: [
-          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2, ...(kind === 'qps' ? { stroke: 'var(--chart-1)' } : {}) }),
+          lineY(rows, {
+            x: 't',
+            y: 'v',
+            z: 'series',
+            strokeWidth: 2,
+            points: singleTimestamp,
+            ...(kind === 'qps' ? { stroke: 'var(--chart-1)' } : {}),
+          }),
           crosshair({ x: true, y: false }),
         ],
         scales: {
-          x: { scale: scaleLinear, axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } } },
+          x: {
+            scale: singleTimestamp
+              ? scaleLinear().domain([minT - 12 * 3600e3, minT + 12 * 3600e3])
+              : scaleLinear,
+            axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } },
+          },
           y: { scale: kind === 'qps' ? scaleLinear().domain([0, Math.max(1, ...rows.map((r) => r.v))]) : scaleLinear, nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS[kind], size: 0 } } },
         },
         color: legend ? { legend: colorLegend({}) } : undefined,
         focus: 'group-x',
-        tooltip: timeTooltip(lang, FORMATS[kind], kind === 'qps' ? label : undefined),
+        tooltip: timeTooltip(lang, FORMATS[kind], kind === 'qps' ? label : undefined, span),
       }),
-    [rows, lang, span, kind, legend, label],
+    [rows, lang, minT, span, singleTimestamp, kind, legend, label],
   )
   return (
     <div className={cn('min-w-0 rounded-lg bg-fill-weak', className)}>

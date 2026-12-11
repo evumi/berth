@@ -23,6 +23,7 @@ import (
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/selfupdate"
 )
@@ -34,6 +35,8 @@ type Agents interface {
 }
 type Config struct {
 	Store                        store.Store
+	Telemetry                    *telemetry.Store
+	TelemetryMigrated            func() bool
 	Agents                       Agents
 	Routes                       core.RouteRefresher
 	Edge                         routing.EdgeSource
@@ -352,10 +355,12 @@ func (m *Manager) sync(ctx context.Context) {
 		delete(m.rulesOnly, n.ID)
 		m.mu.Unlock()
 	}
-	orgs, err := m.c.Store.System().ListOrgs(ctx)
-	if err == nil {
-		for _, o := range orgs {
-			_ = m.c.Store.Org(o.ID).PruneWAFEvents(ctx, time.Now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+	if m.c.Telemetry == nil || m.c.TelemetryMigrated == nil || m.c.TelemetryMigrated() {
+		orgs, err := m.c.Store.System().ListOrgs(ctx)
+		if err == nil {
+			for _, o := range orgs {
+				_ = m.c.Store.Org(o.ID).PruneWAFEvents(ctx, time.Now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+			}
 		}
 	}
 }
@@ -686,6 +691,12 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 		byOrg[e.OrgID] = append(byOrg[e.OrgID], e)
 	}
 	for org, items := range byOrg {
+		if m.c.Telemetry != nil {
+			if o, err := m.c.Store.Org(org).Get(ctx); err == nil && o != nil && telemetry.ValidateOrgSlug(o.Slug) == nil {
+				_ = m.c.Telemetry.AddWAFEvents(ctx, org, o.Slug, items)
+				continue
+			}
+		}
 		_ = m.c.Store.Org(org).AddWAFEvents(ctx, items)
 	}
 }

@@ -119,6 +119,21 @@ func TestCookies(t *testing.T) {
 		t.Errorf("secure device cookie wrong: %+v", dcs)
 	}
 
+	// Past injected clock must still produce positive Max-Age relative to now (not wall clock).
+	pastNow := time.Date(2020, 1, 1, 12, 0, 0, 0, time.UTC)
+	w = httptest.NewRecorder()
+	SetSessionCookiesAt(w, "sess", "csrf", pastNow, pastNow.Add(DemoSessionTTL), false)
+	for _, c := range w.Result().Cookies() {
+		if c.MaxAge != int(DemoSessionTTL.Seconds()) {
+			t.Errorf("past-clock session cookie %s MaxAge = %d, want %d", c.Name, c.MaxAge, int(DemoSessionTTL.Seconds()))
+		}
+	}
+	w = httptest.NewRecorder()
+	SetDeviceCookieAt(w, "devtok", pastNow, pastNow.Add(DeviceTTL), false)
+	if got := w.Result().Cookies(); len(got) != 1 || got[0].MaxAge != int(DeviceTTL.Seconds()) {
+		t.Errorf("past-clock device cookie wrong: %+v", got)
+	}
+
 	w = httptest.NewRecorder()
 	ClearSessionCookies(w, true)
 	cleared := map[string]bool{}

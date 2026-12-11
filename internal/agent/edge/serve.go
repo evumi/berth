@@ -155,7 +155,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	w, finishTraffic := s.startEdgeTraffic(w, r, e, host)
+	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host)
 	defer finishTraffic()
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()

@@ -20,6 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 const (
@@ -48,25 +49,49 @@ var (
 	validOrgSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 )
 
-// Options tunes the per-org handle pool and clock.
+// Options tunes the per-org handle pool, sealing grace, and clock.
 type Options struct {
 	MaxOpenOrgs int
 	IdleTTL     time.Duration
+	SealGrace   time.Duration
 	Now         func() time.Time
 }
 
 // Store manages lazy-created, physically isolated per-org OTel SQLite stores.
 type Store struct {
-	rootDir string
-	maxOpen int
-	idleTTL time.Duration
-	nowFn   func() time.Time
+	rootDir   string
+	maxOpen   int
+	idleTTL   time.Duration
+	sealGrace time.Duration
+	nowFn     func() time.Time
 
 	mu      sync.Mutex
 	closed  bool
 	bySlug  map[string]*orgHandle
 	lru     *list.List // front = most recently used
 	opening map[string]*openFlight
+
+	// coldGuard optionally reports the archived UTC day watermark (seconds) and whether
+	// hot trace pruning should pause before unarchived days (overflow_policy=pause_prune).
+	coldGuard func(ctx context.Context, orgSlug string) (watermarkSec int64, pausePrune bool)
+}
+
+// SetColdArchiveGuard registers a callback that returns the archived UTC day boundary
+// for otel-traces and whether hot pruning should hold back unarchived days.
+func (s *Store) SetColdArchiveGuard(fn func(ctx context.Context, orgSlug string) (watermarkSec int64, pausePrune bool)) {
+	s.mu.Lock()
+	s.coldGuard = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) coldTraceGuard(ctx context.Context, orgSlug string) (int64, bool) {
+	s.mu.Lock()
+	fn := s.coldGuard
+	s.mu.Unlock()
+	if fn == nil {
+		return 0, false
+	}
+	return fn(ctx, orgSlug)
 }
 
 type openFlight struct {
@@ -85,14 +110,16 @@ type orgHandle struct {
 	tracesPath  string
 	metricsPath string
 
-	// dbMu guards lazy creation of tracesDB/metricsDB within an already-pooled orgHandle.
+	// dbMu guards lazy creation of tracesDB/metricsDB/yearDBs within an already-pooled orgHandle.
 	dbMu             sync.Mutex
 	tracesDB         *sql.DB
 	metricsDB        *sql.DB
+	yearDBs          map[int]*otelYearShard
 	errorSchemaReady bool
 
-	// writeMu serializes writes and prunes for this org without blocking any other org.
-	writeMu sync.Mutex
+	// writeMu serializes writes, rollups, and prunes for this org while permitting
+	// concurrent read-only queries under RLock without blocking any other org.
+	writeMu sync.RWMutex
 
 	// Pool fields protected by Store.mu.
 	refs     int
@@ -118,17 +145,23 @@ func Open(dataDir string, opts ...Options) (*Store, error) {
 	if o.IdleTTL <= 0 {
 		o.IdleTTL = DefaultIdleTTL
 	}
+	if o.SealGrace < 0 {
+		o.SealGrace = 0
+	} else if o.SealGrace == 0 {
+		o.SealGrace = telemetry.DefaultSealGrace
+	}
 	if o.Now == nil {
 		o.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Store{
-		rootDir: filepath.Join(dataDir, "otel"),
-		maxOpen: o.MaxOpenOrgs,
-		idleTTL: o.IdleTTL,
-		nowFn:   o.Now,
-		bySlug:  map[string]*orgHandle{},
-		lru:     list.New(),
-		opening: map[string]*openFlight{},
+		rootDir:   filepath.Join(dataDir, "otel"),
+		maxOpen:   o.MaxOpenOrgs,
+		idleTTL:   o.IdleTTL,
+		sealGrace: o.SealGrace,
+		nowFn:     o.Now,
+		bySlug:    map[string]*orgHandle{},
+		lru:       list.New(),
+		opening:   map[string]*openFlight{},
 	}, nil
 }
 
@@ -226,13 +259,19 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 		s.mu.Unlock()
 		break
 	}
-	defer func() {
+	releaseBarrier := func() {
 		s.mu.Lock()
 		if s.opening[orgSlug] == barrier {
 			delete(s.opening, orgSlug)
 		}
 		close(barrier.done)
 		s.mu.Unlock()
+	}
+	barrierHandedOff := false
+	defer func() {
+		if !barrierHandedOff {
+			releaseBarrier()
+		}
 	}()
 	if closeNow != nil {
 		_ = closeNow.closeDBs()
@@ -241,6 +280,13 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
+			// Keep the opening barrier active until the evicted handle actually finishes closing,
+			// preventing a second orgHandle from opening concurrently on the same SQLite files.
+			barrierHandedOff = true
+			go func() {
+				<-waitCh
+				releaseBarrier()
+			}()
 			return ctx.Err()
 		}
 	}
@@ -409,7 +455,8 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 
 	tracesExists := fileExists(tracesPath)
 	metricsExists := fileExists(metricsPath)
-	if !create && !tracesExists && !metricsExists {
+	warmYears, _ := telemetry.ListShardYears(dir)
+	if !create && !tracesExists && !metricsExists && len(warmYears) == 0 {
 		return nil, nil
 	}
 
@@ -419,6 +466,7 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 		dir:         dir,
 		tracesPath:  tracesPath,
 		metricsPath: metricsPath,
+		yearDBs:     map[int]*otelYearShard{},
 		closedCh:    make(chan struct{}),
 	}
 
@@ -437,6 +485,16 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 			return nil, err
 		}
 		h.metricsDB = db
+	}
+	if !tracesExists && !metricsExists && len(warmYears) > 0 {
+		y := warmYears[len(warmYears)-1]
+		meta, err := telemetry.ReadShardMeta(ctx, filepath.Join(dir, telemetry.YearFileName(y)))
+		if err != nil {
+			return nil, ErrOrgMismatch
+		}
+		if meta.Scope != telemetry.ScopeOrg || meta.OrgID != orgID || meta.ShardKind != telemetry.ShardKindOTelStatsYear || meta.ShardYear != y {
+			return nil, ErrOrgMismatch
+		}
 	}
 	return h, nil
 }
@@ -489,6 +547,8 @@ func (h *orgHandle) closeDBs() error {
 	h.dbMu.Lock()
 	tdb, mdb := h.tracesDB, h.metricsDB
 	h.tracesDB, h.metricsDB = nil, nil
+	years := h.yearDBs
+	h.yearDBs = nil
 	h.errorSchemaReady = false
 	h.dbMu.Unlock()
 
@@ -499,6 +559,11 @@ func (h *orgHandle) closeDBs() error {
 		}
 		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, ys := range years {
+		if err := closeOTelYearShard(ys); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -535,25 +600,31 @@ func openDB(ctx context.Context, path, expectedOrgID string, create bool, initSc
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	failNew := func(cause error) (*sql.DB, error) {
+		_ = db.Close()
+		if !existed {
+			_ = os.Remove(path)
+			_ = os.Remove(path + "-wal")
+			_ = os.Remove(path + "-shm")
+		}
+		return nil, cause
+	}
+
 	if !existed {
 		// Ensure auto_vacuum=INCREMENTAL is set before any table allocates page 2.
 		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
 		}
 		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
 		}
 		if err := initSchema(ctx, db); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("init schema %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("init schema %s: %w", filepath.Base(path), err))
 		}
 	}
 
 	if err := verifyOrInitMeta(ctx, db, expectedOrgID, create && !existed, now); err != nil {
-		_ = db.Close()
-		return nil, err
+		return failNew(err)
 	}
 	if existed {
 		// Ensure any newer columns/tables/indexes exist on an already-owned DB (both read and write paths).

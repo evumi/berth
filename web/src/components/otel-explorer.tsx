@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, AlertTriangle, Clock, Filter, RotateCcw, Search } from 'lucide-react'
-import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
+import { fmtDateTime, localeFor, relTime, useLang, useT, type Lang } from '@/i18n'
 import { useOTelText } from '@/i18n/otel'
 import {
   OTEL_RANGES,
@@ -58,8 +58,54 @@ export function OTelDataStatusBadge({ status }: { status: OTelDataStatus }) {
 
 // ---------- SVG RED Charts ----------
 
-function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
-  const maxReq = Math.max(1, ...series.map((s) => s.requests))
+function formatOtelBucketLabel(iso: string, spanMs: number, resolutionSeconds: number | undefined, lang: Lang): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const locale = localeFor(lang)
+  const isDaily = (resolutionSeconds ?? 0) >= 86400
+  if (spanMs > 200 * 86_400_000) {
+    return d.toLocaleDateString(locale, { year: '2-digit', month: '2-digit', day: '2-digit', ...(isDaily ? { timeZone: 'UTC' } : {}) })
+  }
+  if (isDaily || spanMs > 48 * 3_600_000) {
+    return d.toLocaleDateString(locale, { month: '2-digit', day: '2-digit', ...(isDaily ? { timeZone: 'UTC' } : {}) })
+  }
+  return d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+}
+
+type RedVolumeBin = OTelRedBucket & { endBucket?: string }
+
+function RedVolumeChart({ series, resolutionSeconds, lang }: { series: OTelRedBucket[]; resolutionSeconds?: number; lang: Lang }) {
+  const buckets = React.useMemo<RedVolumeBin[]>(() => {
+    if (series.length <= 150) return series
+    const stepN = Math.ceil(series.length / 120)
+    const out: RedVolumeBin[] = []
+    for (let i = 0; i < series.length; i += stepN) {
+      const slice = series.slice(i, i + stepN)
+      let requests = 0
+      let errors = 0
+      for (const s of slice) {
+        requests += s.requests
+        errors += s.errors
+      }
+      out.push({
+        ...slice[0]!,
+        endBucket: slice.length > 1 ? slice[slice.length - 1]!.bucket : undefined,
+        requests,
+        errors,
+        error_rate: requests > 0 ? errors / requests : 0,
+      })
+    }
+    return out
+  }, [series])
+
+  const maxReq = Math.max(1, ...buckets.map((s) => s.requests))
+  const spanMs = series.length >= 2 ? Math.abs(Date.parse(series[series.length - 1]!.bucket) - Date.parse(series[0]!.bucket)) : 0
+  const binLabel = (b: RedVolumeBin) => {
+    const start = formatOtelBucketLabel(b.bucket, spanMs, resolutionSeconds, lang)
+    if (!b.endBucket) return start
+    const end = formatOtelBucketLabel(b.endBucket, spanMs, resolutionSeconds, lang)
+    return start === end ? start : `${start} – ${end}`
+  }
   const w = 520
   const h = 136
   const padL = 8
@@ -68,8 +114,8 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
   const padB = 20
   const plotW = w - padL - padR
   const plotH = h - padT - padB
-  const step = plotW / Math.max(1, series.length)
-  const barW = Math.max(3, Math.min(18, step * 0.68))
+  const step = plotW / Math.max(1, buckets.length)
+  const barW = Math.max(1.5, Math.min(18, step * 0.68))
 
   return (
     <svg viewBox={`0 0 ${w} ${h}`} className="h-36 w-full select-none" role="img" aria-label="Requests and errors">
@@ -77,33 +123,40 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
         const y = padT + plotH * (1 - f)
         return <line key={f} x1={padL} x2={w - padR} y1={y} y2={y} stroke="var(--border-light)" strokeWidth="1" />
       })}
-      {series.map((b, i) => {
-        const x = padL + i * step + (step - barW) / 2
-        const reqH = (b.requests / maxReq) * plotH
-        const errH = (b.errors / maxReq) * plotH
-        const yReq = padT + plotH - reqH
-        const yErr = padT + plotH - errH
-        const timeStr = new Date(b.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        return (
-          <g key={b.bucket}>
-            <rect x={x} y={yReq} width={barW} height={Math.max(1, reqH)} rx={2} fill="var(--info)" fillOpacity={0.78}>
+      <g>
+        {buckets.map((b, i) => {
+          const x = padL + i * step + (step - barW) / 2
+          const reqH = (b.requests / maxReq) * plotH
+          const yReq = padT + plotH - reqH
+          const timeStr = binLabel(b)
+          return (
+            <rect key={b.bucket} x={x} y={yReq} width={barW} height={Math.max(1, reqH)} rx={2} fill="var(--info)" fillOpacity={0.78}>
               <title>{`${timeStr}\nRequests: ${b.requests.toLocaleString()}\nErrors: ${b.errors.toLocaleString()} (${fmtErrorRate(b.error_rate)})`}</title>
             </rect>
-            {b.errors > 0 && (
-              <rect x={x} y={yErr} width={barW} height={Math.max(2, errH)} rx={1.5} fill="var(--danger)">
-                <title>{`${timeStr}\nErrors: ${b.errors.toLocaleString()}`}</title>
-              </rect>
-            )}
-          </g>
-        )
-      })}
+          )
+        })}
+      </g>
+      <g>
+        {buckets.map((b, i) => {
+          if (b.errors <= 0) return null
+          const x = padL + i * step + (step - barW) / 2
+          const errH = (b.errors / maxReq) * plotH
+          const yErr = padT + plotH - errH
+          const timeStr = binLabel(b)
+          return (
+            <rect key={`${b.bucket}-err`} x={x} y={yErr} width={barW} height={Math.max(2, errH)} rx={1.5} fill="var(--danger)">
+              <title>{`${timeStr}\nErrors: ${b.errors.toLocaleString()}`}</title>
+            </rect>
+          )
+        })}
+      </g>
       {series.length > 0 && (
         <>
           <text x={padL} y={h - 4} fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {new Date(series[0]!.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {formatOtelBucketLabel(series[0]!.bucket, spanMs, resolutionSeconds, lang)}
           </text>
           <text x={w - padR} y={h - 4} textAnchor="end" fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {new Date(series[series.length - 1]!.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {formatOtelBucketLabel(series[series.length - 1]!.bucket, spanMs, resolutionSeconds, lang)}
           </text>
         </>
       )}
@@ -111,8 +164,9 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
   )
 }
 
-function LatencyChart({ series }: { series: OTelRedBucket[] }) {
+function LatencyChart({ series, resolutionSeconds, lang }: { series: OTelRedBucket[]; resolutionSeconds?: number; lang: Lang }) {
   const maxMs = Math.max(1, ...series.map((s) => Math.max(s.p99_ms, s.p95_ms, s.p50_ms)))
+  const spanMs = series.length >= 2 ? Math.abs(Date.parse(series[series.length - 1]!.bucket) - Date.parse(series[0]!.bucket)) : 0
   const w = 520
   const h = 136
   const padL = 8
@@ -132,13 +186,30 @@ function LatencyChart({ series }: { series: OTelRedBucket[] }) {
         const y = padT + plotH * (1 - f)
         return <line key={f} x1={padL} x2={w - padR} y1={y} y2={y} stroke="var(--border-light)" strokeWidth="1" />
       })}
-      {series.length > 0 && (
+      {series.length === 1 && (() => {
+        const b = series[0]!
+        const cx = xAt(0)
+        const timeStr = formatOtelBucketLabel(b.bucket, spanMs, resolutionSeconds, lang)
+        const tip = `${timeStr}\nP50: ${fmtDurationMs(b.p50_ms)}\nP95: ${fmtDurationMs(b.p95_ms)}\nP99: ${fmtDurationMs(b.p99_ms)}`
+        return (
+          <>
+            <circle cx={cx} cy={yAt(b.p99_ms)} r={3.5} fill="var(--danger)"><title>{tip}</title></circle>
+            <circle cx={cx} cy={yAt(b.p95_ms)} r={3.5} fill="var(--warning)"><title>{tip}</title></circle>
+            <circle cx={cx} cy={yAt(b.p50_ms)} r={3.5} fill="var(--info)"><title>{tip}</title></circle>
+            <text x={padL} y={h - 4} fontSize="10" fill="var(--text-helper)" className="font-mono">0 ms</text>
+            <text x={w - padR} y={h - 4} textAnchor="end" fontSize="10" fill="var(--text-helper)" className="font-mono">max {fmtDurationMs(maxMs)}</text>
+          </>
+        )
+      })()}
+      {series.length > 1 && (
         <>
           <path d={linePath((b) => b.p99_ms)} fill="none" stroke="var(--danger)" strokeWidth="1.6" strokeDasharray="3 2" />
           <path d={linePath((b) => b.p95_ms)} fill="none" stroke="var(--warning)" strokeWidth="2" />
           <path d={linePath((b) => b.p50_ms)} fill="none" stroke="var(--info)" strokeWidth="2" />
           {series.map((b, i) => {
-            const timeStr = new Date(b.bucket).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            const stride = Math.max(1, Math.ceil(series.length / 120))
+            if (i % stride !== 0 && i !== series.length - 1) return null
+            const timeStr = formatOtelBucketLabel(b.bucket, spanMs, resolutionSeconds, lang)
             return (
               <circle key={b.bucket} cx={xAt(i)} cy={yAt(b.p95_ms)} r={3} fill="var(--warning)" fillOpacity={0.01}>
                 <title>{`${timeStr}\nP50: ${fmtDurationMs(b.p50_ms)}\nP95: ${fmtDurationMs(b.p95_ms)}\nP99: ${fmtDurationMs(b.p99_ms)}`}</title>
@@ -178,6 +249,7 @@ export function OTelRedDashboard({
   selectedOperation: string
   onSelectOperation: (op: string) => void
 }) {
+  const lang = useLang()
   const ot = useOTelText()
   const t = ot.explorer
   const [clock, setClock] = React.useState(Date.now)
@@ -345,7 +417,7 @@ export function OTelRedDashboard({
                   </span>
                 </div>
               </div>
-              <RedVolumeChart series={data.series} />
+              <RedVolumeChart series={data.series} resolutionSeconds={data.resolution_seconds} lang={lang} />
             </div>
 
             <div className="rounded-lg border border-border-light bg-surface p-4">
@@ -366,7 +438,7 @@ export function OTelRedDashboard({
                   </span>
                 </div>
               </div>
-              <LatencyChart series={data.series} />
+              <LatencyChart series={data.series} resolutionSeconds={data.resolution_seconds} lang={lang} />
             </div>
           </div>
 

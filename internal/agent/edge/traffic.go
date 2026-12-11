@@ -6,10 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,11 +85,13 @@ type trafficBucket struct {
 type edgeTrafficCollector struct {
 	now func() time.Time
 
-	mu         sync.Mutex
+	saltMu     sync.RWMutex
 	panelSalts map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
 	localDay   string
 	localSalt  []byte
-	buckets    map[trafficKey]*trafficBucket
+
+	mu      sync.Mutex
+	buckets map[trafficKey]*trafficBucket
 }
 
 func newEdgeTrafficCollector(now func() time.Time) *edgeTrafficCollector {
@@ -104,8 +106,8 @@ func newEdgeTrafficCollector(now func() time.Time) *edgeTrafficCollector {
 }
 
 func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay string, nextSalt []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.saltMu.Lock()
+	defer c.saltMu.Unlock()
 	if c.panelSalts == nil {
 		c.panelSalts = map[string][]byte{}
 	}
@@ -123,8 +125,22 @@ func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay 
 	}
 }
 
-func (c *edgeTrafficCollector) saltLocked(now time.Time) []byte {
+func (c *edgeTrafficCollector) salt(now time.Time) []byte {
 	day := now.UTC().Format("2006-01-02")
+	c.saltMu.RLock()
+	if salt := c.panelSalts[day]; len(salt) >= 16 {
+		c.saltMu.RUnlock()
+		return salt
+	}
+	if c.localDay == day && len(c.localSalt) >= 16 {
+		salt := c.localSalt
+		c.saltMu.RUnlock()
+		return salt
+	}
+	c.saltMu.RUnlock()
+
+	c.saltMu.Lock()
+	defer c.saltMu.Unlock()
 	if salt := c.panelSalts[day]; len(salt) >= 16 {
 		return salt
 	}
@@ -142,6 +158,7 @@ func (c *edgeTrafficCollector) record(
 	hdrs trafficRequestHeaders,
 	status int,
 	respBytes int64,
+	selfHosts ...map[string]struct{},
 ) {
 	if orgID == "" || svcID == "" || envID == "" {
 		return
@@ -161,6 +178,58 @@ func (c *edgeTrafficCollector) record(
 	now := c.now().UTC()
 	hourUnix := now.Truncate(time.Hour).Unix()
 	key := trafficKey{orgID: orgID, svcID: svcID, envID: envID, hourUnix: hourUnix}
+
+	// Run all pure request classification, referrer parsing, route normalization, and visitor
+	// hashing outside c.mu so concurrent requests do not contend on the global bucket mutex.
+	var (
+		cls            trafficClass
+		statusKey      string
+		isBroken       bool
+		isPageView     bool
+		routeKey       string
+		ref            string
+		hasVisitorHash bool
+		visitorHash    uint64
+	)
+	if !isProbe {
+		if status >= 100 && status <= 599 {
+			statusKey = strconv.Itoa(status)
+		}
+		var selfHostSet map[string]struct{}
+		if len(selfHosts) > 0 {
+			selfHostSet = selfHosts[0]
+		}
+		var cachedRef string
+		var refComputed bool
+		getRef := func() string {
+			if !refComputed {
+				cachedRef = extractReferrerHost(referer, host, selfHostSet)
+				refComputed = true
+			}
+			return cachedRef
+		}
+		cls = classifyTrafficRequest(lowerPath, method, contentType, hdrs, func() bool {
+			return getRef() != "(direct)"
+		})
+		switch cls {
+		case classAPI, classBot, classMonitor, classPrefetch, classAsset:
+			// Handled under lock without route/referrer/HLL work.
+		default:
+			if status == http.StatusNotFound && (method == http.MethodGet || method == http.MethodHead) {
+				isBroken = true
+			} else if cls == classPage && method == http.MethodGet &&
+				status >= 200 && status < 300 &&
+				status != http.StatusNoContent && status != http.StatusResetContent {
+				isPageView = true
+				routeKey = core.NormalizeTrafficRoute(cleanPath)
+				ref = getRef()
+				if clientIP != "" || hdrs.userAgent != "" {
+					visitorHash = hashVisitor(c.salt(now), clientIP, hdrs.userAgent)
+					hasVisitorHash = true
+				}
+			}
+		}
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -193,11 +262,10 @@ func (c *edgeTrafficCollector) record(
 		b.status5xx++
 		b.errors++
 	}
-	if status >= 100 && status <= 599 {
-		incBoundedMap(&b.codesMap, &b.codesOther, strconv.Itoa(status), 1, maxTrackedCodesPerWin)
+	if statusKey != "" {
+		incBoundedMap(&b.codesMap, &b.codesOther, statusKey, 1, maxTrackedCodesPerWin)
 	}
 
-	cls := classifyTrafficRequest(lowerPath, method, contentType, hdrs)
 	switch cls {
 	case classAPI:
 		b.apiRequests++
@@ -219,21 +287,18 @@ func (c *edgeTrafficCollector) record(
 	}
 
 	// Broken links keep raw normalized paths (not route-normalized) so one-click redirects work.
-	if status == http.StatusNotFound && (method == http.MethodGet || method == http.MethodHead) {
+	if isBroken {
 		incBoundedMap(&b.brokenMap, &b.brokenOther, cleanPath, 1, maxTrackedBrokenPerWin)
 		return
 	}
 
-	// Page views and unique visitors count ONLY 2xx GET responses of class page.
-	if cls == classPage && method == http.MethodGet && status >= 200 && status < 300 {
+	// Page views and unique visitors count ONLY 2xx (excluding 204/205) GET responses of class page.
+	if isPageView {
 		b.pages++
-		routeKey := core.NormalizeTrafficRoute(cleanPath)
 		incBoundedMap(&b.pagesMap, &b.pagesOther, routeKey, 1, maxTrackedPagesPerWin)
-		ref := extractReferrerHost(referer, host)
 		incBoundedMap(&b.referrersMap, &b.referrersOther, ref, 1, maxTrackedReferrersPerWin)
-		if clientIP != "" || hdrs.userAgent != "" {
-			salt := c.saltLocked(now)
-			b.hll = core.AddHLL(b.hll, hashVisitor(salt, clientIP, hdrs.userAgent))
+		if hasVisitorHash {
+			b.hll = core.AddHLL(b.hll, visitorHash)
 		}
 	}
 }
@@ -460,27 +525,10 @@ func sanitizeTrafficPath(raw string) string {
 	return truncateUTF8(out, maxTrafficPathLen)
 }
 
-func extractReferrerHost(referer, currentHost string) string {
-	referer = strings.TrimSpace(referer)
-	if referer == "" || !utf8.ValidString(referer) {
-		return "(direct)"
-	}
-	u, err := url.Parse(referer)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "(direct)"
-	}
-	rawHost := strings.TrimSuffix(u.Hostname(), ".")
-	if rawHost == "" || !utf8.ValidString(rawHost) {
-		return "(direct)"
-	}
-	h := strings.ToLower(rawHost)
-	if strings.EqualFold(h, strings.TrimSuffix(currentHost, ".")) {
-		return "(direct)"
-	}
-	for i := 0; i < len(h); i++ {
-		if h[i] <= 0x20 || h[i] == 0x7f {
-			return "(direct)"
-		}
+func extractReferrerHost(referer, currentHost string, selfHosts map[string]struct{}) string {
+	h := core.ExtractReferrerHost(referer, currentHost, selfHosts)
+	if h == "(direct)" {
+		return h
 	}
 	return truncateUTF8(h, maxTrafficHostLen)
 }
@@ -655,7 +703,7 @@ func (w *trafficResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hostEntry, host string) (http.ResponseWriter, func()) {
+func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string) (http.ResponseWriter, func()) {
 	if s.traffic == nil || e == nil || e.storage != nil || e.cfg.GetWake() {
 		return w, func() {}
 	}
@@ -665,6 +713,10 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 	if orgID == "" || svcID == "" || envID == "" {
 		return w, func() {}
 	}
+	var selfHosts map[string]struct{}
+	if t != nil {
+		selfHosts = t.serviceHosts[serviceHostKey{orgID: orgID, serviceID: svcID}]
+	}
 	tw := &trafficResponseWriter{ResponseWriter: w}
 	method := r.Method
 	rawPath := r.URL.RawPath
@@ -672,21 +724,29 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 		rawPath = r.URL.Path
 	}
 	cleanPath := sanitizeTrafficPath(r.URL.Path)
-	referer := r.Header.Get("Referer")
-	hdrs := trafficRequestHeaders{
-		userAgent:          r.Header.Get("User-Agent"),
-		secFetchDest:       r.Header.Get("Sec-Fetch-Dest"),
-		secPurpose:         r.Header.Get("Sec-Purpose"),
-		purpose:            r.Header.Get("Purpose"),
-		xMoz:               r.Header.Get("X-Moz"),
-		nextRouterPrefetch: r.Header.Get("Next-Router-Prefetch"),
-		rsc:                r.Header.Get("Rsc"),
-		accept:             r.Header.Get("Accept"),
-		xRequestedWith:     r.Header.Get("X-Requested-With"),
-	}
 	var clientIP string
-	if addr, _, ok := s.clientIP(r, e); ok {
+	var cloudflare bool
+	if addr, cf, ok := s.clientIP(r, e); ok {
 		clientIP = addr.String()
+		cloudflare = cf
+	}
+	referer := headerFirst(r.Header, "Referer")
+	hdrs := trafficRequestHeaders{
+		userAgent:                 headerFirst(r.Header, "User-Agent"),
+		secFetchDest:              headerFirst(r.Header, "Sec-Fetch-Dest"),
+		secFetchMode:              headerFirst(r.Header, "Sec-Fetch-Mode"),
+		secFetchSite:              headerFirst(r.Header, "Sec-Fetch-Site"),
+		secCHUA:                   headerFirst(r.Header, "Sec-Ch-Ua"),
+		secPurpose:                headerFirst(r.Header, "Sec-Purpose"),
+		purpose:                   headerFirst(r.Header, "Purpose"),
+		xMoz:                      headerFirst(r.Header, "X-Moz"),
+		nextRouterPrefetch:        headerFirst(r.Header, "Next-Router-Prefetch"),
+		nextRouterSegmentPrefetch: headerFirst(r.Header, "Next-Router-Segment-Prefetch"),
+		rsc:                       headerFirst(r.Header, "Rsc"),
+		accept:                    headerFirst(r.Header, "Accept"),
+		acceptLanguage:            headerFirst(r.Header, "Accept-Language"),
+		xRequestedWith:            headerFirst(r.Header, "X-Requested-With"),
+		isHTTPS:                   trafficClientHTTPS(r, cloudflare),
 	}
 	reqCtx := r.Context()
 
@@ -703,7 +763,7 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 		if ct == "" {
 			ct = tw.Header().Get("Content-Type")
 		}
-		s.traffic.record(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes)
+		s.traffic.record(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes, selfHosts)
 	}
 }
 
@@ -721,4 +781,40 @@ func (s *Server) RequeueTrafficDeltas(deltas []*agentpb.EdgeTrafficDelta) {
 		return
 	}
 	s.traffic.requeue(deltas)
+}
+
+// headerFirst reads the first value of an already-canonical HTTP header key without invoking
+// textproto.CanonicalMIMEHeaderKey.
+func headerFirst(h http.Header, canonicalKey string) string {
+	if v := h[canonicalKey]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+// trafficClientHTTPS reports whether the visitor connected over HTTPS for Fetch Metadata
+// classification. When the request arrived from a verified Cloudflare peer, CF-Visitor's
+// scheme takes precedence so plain-HTTP visitors proxied over Cloudflare Full SSL are not
+// misclassified as missing HTTPS Fetch Metadata. For X-Forwarded-Proto chains, the rightmost
+// hop (written by the proxy closest to Edge) is inspected.
+func trafficClientHTTPS(r *http.Request, cloudflare bool) bool {
+	if cloudflare {
+		if v := r.Header["Cf-Visitor"]; len(v) == 1 && len(v[0]) > 0 && len(v[0]) <= 128 {
+			var cfv struct {
+				Scheme string `json:"scheme"`
+			}
+			if json.Unmarshal([]byte(v[0]), &cfv) == nil && cfv.Scheme != "" {
+				return strings.EqualFold(cfv.Scheme, "https")
+			}
+		}
+	}
+	if r.TLS != nil {
+		return true
+	}
+	vals := r.Header["X-Forwarded-Proto"]
+	if len(vals) == 0 {
+		return false
+	}
+	tok := strings.TrimSpace(lastHop(vals[len(vals)-1]))
+	return strings.EqualFold(tok, "https")
 }

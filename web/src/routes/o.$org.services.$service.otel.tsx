@@ -3,8 +3,10 @@ import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Settings2 } from 'lucide-react'
 import { useOTelText } from '@/i18n/otel'
+import { useTelemetryText } from '@/i18n/telemetry'
 import { OTEL_RANGES, serviceOtelActive, type OTelRange } from '@/lib/otel'
 import { q } from '@/lib/queries'
+import { ColdArchivePanel } from '@/components/cold-archive-panel'
 import { Segmented } from '@/components/common'
 import { OTelErrorTrackingView } from '@/components/otel-errors'
 import { OTelRedDashboard, OTelTraceExplorer } from '@/components/otel-explorer'
@@ -30,6 +32,7 @@ export const Route = createFileRoute('/o/$org/services/$service/otel')({
 
 function ServiceOTelPage() {
   const ot = useOTelText()
+  const telT = useTelemetryText()
   const me = useMe()
   const navigate = useNavigate({ from: Route.fullPath })
   const search = Route.useSearch()
@@ -140,6 +143,12 @@ function ServiceOTelPage() {
             onSelectOperation={setOperation}
           />
 
+          {(range === '180d' || range === '1y' || range === '3y') && (
+            <Callout tone="info" title={telT.otelHotTraceRetentionTitle}>
+              {telT.otelHotTraceRetentionBody}
+            </Callout>
+          )}
+
           <OTelTraceExplorer
             org={org}
             scope="service"
@@ -150,6 +159,8 @@ function ServiceOTelPage() {
             operationFilter={operation}
             onOperationFilterChange={setOperation}
           />
+
+          <ColdArchivePanel org={org} dataset="otel-traces" />
         </>
       )}
     </div>

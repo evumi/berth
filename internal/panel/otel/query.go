@@ -384,8 +384,17 @@ func (m *Manager) ServiceRED(ctx context.Context, orgID, serviceID, envID string
 	if err != nil {
 		return nil, err
 	}
-	if from, to = clampTimeRange(from, to, m.now()); m.cfg.Telemetry == nil || !validOrgSlug(org.Slug) {
+	if from, to = clampREDTimeRange(from, to, m.now()); m.cfg.Telemetry == nil || !validOrgSlug(org.Slug) {
 		return &core.OTelREDSummary{From: from, To: to, Series: []core.OTelREDPoint{}, Operations: []core.OTelOperationStats{}}, nil
+	}
+	if rqr, ok := m.cfg.Telemetry.(interface {
+		QueryREDWithRetention(ctx context.Context, orgID, orgSlug, serviceID, envID string, from, to time.Time, hotRetentionDays int) (*core.OTelREDSummary, error)
+	}); ok {
+		hotDays := core.OTelDefaultRetainDay
+		if p, perr := m.Settings(ctx); perr == nil && p.RetentionDays > 0 {
+			hotDays = p.RetentionDays
+		}
+		return rqr.QueryREDWithRetention(ctx, orgID, org.Slug, svc.ID, env.ID, from, to, hotDays)
 	}
 	return m.cfg.Telemetry.QueryRED(ctx, orgID, org.Slug, svc.ID, env.ID, from, to)
 }
@@ -671,13 +680,19 @@ func (m *Manager) OrgStorageUsage(ctx context.Context, orgID string) (core.OTelO
 	maxBytes := int64(p.MaxStorageMBPerOrg) << 20
 	if m.cfg.Telemetry == nil || !validOrgSlug(org.Slug) {
 		return core.OTelOrgStorageUsage{
-			OrgID:         org.ID,
-			OrgSlug:       org.Slug,
-			MaxBytes:      maxBytes,
-			RetentionDays: p.RetentionDays,
+			OrgID:             org.ID,
+			OrgSlug:           org.Slug,
+			MaxBytes:          maxBytes,
+			RetentionDays:     p.RetentionDays,
+			WarmRetentionDays: p.WarmRetentionDays,
 		}, nil
 	}
-	return m.cfg.Telemetry.OrgUsage(ctx, org.ID, org.Slug, maxBytes, p.RetentionDays)
+	u, err := m.cfg.Telemetry.OrgUsage(ctx, org.ID, org.Slug, maxBytes, p.RetentionDays)
+	if err != nil {
+		return u, err
+	}
+	u.WarmRetentionDays = p.WarmRetentionDays
+	return u, nil
 }
 
 // AlertREDSnapshot summarizes a service's RED window plus a sample error trace for alert evaluation.
@@ -786,6 +801,20 @@ func clampTimeRange(from, to, now time.Time) (time.Time, time.Time) {
 	}
 	if to.Sub(from) > 90*24*time.Hour {
 		from = to.Add(-90 * 24 * time.Hour)
+	}
+	return from.UTC(), to.UTC()
+}
+
+func clampREDTimeRange(from, to, now time.Time) (time.Time, time.Time) {
+	if to.IsZero() {
+		to = now
+	}
+	if from.IsZero() || !from.Before(to) {
+		from = to.Add(-time.Hour)
+	}
+	const maxWindow = time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	if to.Sub(from) > maxWindow {
+		from = to.Add(-maxWindow)
 	}
 	return from.UTC(), to.UTC()
 }

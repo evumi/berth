@@ -107,7 +107,16 @@ function Swatch({ group }: { group: Group }) {
   return <span aria-hidden className="size-2 shrink-0 rounded-[2px]" style={{ background: GROUP_COLOR[group] }} />
 }
 
-const RANGES = { '1h': 3600e3, '6h': 6 * 3600e3, '24h': 24 * 3600e3, '7d': 7 * 24 * 3600e3 } as const
+const RANGES = {
+  '1h': 3600e3,
+  '6h': 6 * 3600e3,
+  '24h': 24 * 3600e3,
+  '7d': 7 * 24 * 3600e3,
+  '30d': 30 * 24 * 3600e3,
+  '90d': 90 * 24 * 3600e3,
+  '1y': 365 * 24 * 3600e3,
+  '3y': 1095 * 24 * 3600e3,
+} as const
 type Range = keyof typeof RANGES
 
 /** Memory history of one node: a stacked area per group and a table of every part. */
@@ -126,8 +135,8 @@ function NodeMemoryView({ node }: { node: BerthNode }) {
   const t = useT()
   const lang = useLang()
   const [range, setRange] = React.useState<Range>('1h')
-  // Round to the minute so the query key is stable between renders.
-  const since = React.useMemo(() => new Date(Math.floor((Date.now() - RANGES[range]) / 60e3) * 60e3).toISOString(), [range])
+  // Ceil to the minute so 7d / 90d requests stay inside their expected hot tier boundaries.
+  const since = React.useMemo(() => new Date(Math.ceil((Date.now() - RANGES[range]) / 60e3) * 60e3).toISOString(), [range])
   const res = useQuery(q.nodeMetrics(node.id, since))
   const points = res.data?.points ?? []
   const latest = points[points.length - 1] ?? node.memory ?? undefined
@@ -146,12 +155,14 @@ function NodeMemoryView({ node }: { node: BerthNode }) {
             {total > 0 && <span className="ml-1.5 font-desc text-xs tabular-nums text-description">{t.nodeMemory.of(fmtMem(total))}</span>}
           </span>
         </div>
-        <Segmented
-          size="sm"
-          value={range}
-          onChange={setRange}
-          options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
-        />
+        <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
+          <Segmented
+            size="sm"
+            value={range}
+            onChange={setRange}
+            options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
+          />
+        </div>
       </div>
       {latest && !latest.detailed && <Callout tone="warn">{t.nodeMemory.outdated}</Callout>}
       {res.isPending ? (
@@ -174,7 +185,15 @@ interface Row {
 
 function timeFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600e3
-  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
+  const multiYear = spanMs > 200 * 24 * 3600e3
+  const f = new Intl.DateTimeFormat(
+    lang === 'en' ? 'en-GB' : localeFor(lang),
+    day
+      ? multiYear
+        ? { year: '2-digit', month: 'numeric', day: 'numeric' }
+        : { month: 'numeric', day: 'numeric' }
+      : { hour: '2-digit', minute: '2-digit', hour12: false },
+  )
   return (v: number) => f.format(v)
 }
 
@@ -242,7 +261,7 @@ function MemoryChart({ points, total, lang, label }: { points: NodeMemory[]; tot
           ? { domain: names, range: GROUPS.map((g) => GROUP_COLOR[g]), legend: colorLegend({}) }
           : { domain: names, range: ['var(--chart-1)'] },
         focus: 'group-x',
-        tooltip: timeTooltip(lang, (v: number) => fmtMem(Math.round(v))),
+        tooltip: timeTooltip(lang, (v: number) => fmtMem(Math.round(v)), undefined, span),
       }),
     [rows, names, detailed, lang, span, total],
   )

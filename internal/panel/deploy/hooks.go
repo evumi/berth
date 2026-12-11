@@ -40,6 +40,10 @@ type Hooks struct {
 	// removes the link variables a deleted database gave its linked services). It returns what
 	// it removed ("<service>/<environment>/<key>", never values); an error is a warning only.
 	ServiceDeleting func(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error)
+	// ServicesDeleted runs after one or more services (or an entire project when projectID != "")
+	// have been deleted from the control-plane store so separated hot/warm/OTel/cold telemetry
+	// stores purge all remaining records cleanly.
+	ServicesDeleted func(ctx context.Context, orgID string, serviceIDs []string, projectID string)
 	// DatabaseBackendsChanged is told, in its own goroutine, when a database's proxies stop
 	// being its entry point outside a finished deployment (forwarder mode drained them), so the
 	// database gateways and the KV proxy are re-pushed before the proxies stop (databases.Manager

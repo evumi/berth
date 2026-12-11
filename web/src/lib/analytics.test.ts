@@ -291,4 +291,19 @@ describe('Evumi Report API range, parsing, and zero-filling', () => {
       hourBuckets(firstInstantOn('2026-10-04', 'Australia/Lord_Howe'), firstInstantOn('2026-10-05', 'Australia/Lord_Howe'), 'Australia/Lord_Howe'),
     ).toHaveLength(24)
   })
+
+  it('resolves 180d, 1y, and 3y presets with appropriate intervals', () => {
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0)
+    const r180 = resolveAnalyticsRange('180d', now, 'UTC')
+    expect(r180.interval).toBe('day')
+    expect(r180.end - r180.start).toBe(180 * 86_400_000)
+
+    const r1y = resolveAnalyticsRange('1y', now, 'UTC')
+    expect(r1y.interval).toBe('day')
+    expect(r1y.end - r1y.start).toBe(365 * 86_400_000)
+
+    const r3y = resolveAnalyticsRange('3y', now, 'UTC')
+    expect(r3y.interval).toBe('month')
+    expect(r3y.end - r3y.start).toBe(1095 * 86_400_000)
+  })
 })

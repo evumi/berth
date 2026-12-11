@@ -249,6 +249,9 @@ export const es: Messages = {
       '7d': '7d',
       '30d': '30d',
       '90d': '90d',
+      '180d': '180d',
+      '1y': '1a',
+      '3y': '3a',
     },
     metrics: {
       visitors: 'Visitantes',
@@ -1233,14 +1236,25 @@ export const es: Messages = {
     httpGapsBody: 'Las interrupciones indican muestras faltantes, no necesariamente una caída del servicio. No se contabilizan como cero solicitudes.',
     httpError: 'No se pudieron cargar las métricas HTTP.',
     retry: 'Reintentar',
-    httpWindow: (seconds: number) => `Intervalos de ${seconds / 60} ${seconds / 60 === 1 ? 'minuto' : 'minutos'} · los vacíos no cuentan como cero`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) {
+        const d = Math.round(seconds / 86400)
+        return `Intervalos de ${d} ${d === 1 ? 'día' : 'días'} · los vacíos no cuentan como cero`
+      }
+      if (seconds >= 3600) {
+        const h = Math.round(seconds / 3600)
+        return `Intervalos de ${h} ${h === 1 ? 'hora' : 'horas'} · los vacíos no cuentan como cero`
+      }
+      const m = Math.round(seconds / 60)
+      return `Intervalos de ${m} ${m === 1 ? 'minuto' : 'minutos'} · los vacíos no cuentan como cero`
+    },
     title: 'Métricas',
     cpu: 'CPU',
     memory: 'Memoria',
     network: 'Red',
     rx: 'Entrada',
     tx: 'Salida',
-    range: { '1h': '1 hora', '6h': '6 horas', '24h': '24 horas', '7d': '7 días' },
+    range: { '1h': '1 hora', '6h': '6 horas', '24h': '24 horas', '7d': '7 días', '30d': '30 días', '90d': '90 días', '1y': '1 año', '3y': '3 años' },
     emptyTitle: 'Aún no hay datos',
     emptyBody: 'Los gráficos aparecen uno o dos minutos después de que arranque el servicio.',
     cores: 'núcleos',
@@ -2934,7 +2948,7 @@ export const es: Messages = {
   "rows": "filas",
   "notDatabase": "Este servicio no es una base de datos."
 },
-  platformSections: {"title": "Funciones de la plataforma", "domain": "Dominio de acceso", "preview": "HTTPS de vistas previas", "providers": "Proveedores DNS", "certificates": "Certificados", "github": "GitHub App", "git": "Servidores Git", "staticStorage": "Almacenamiento estático", "publicPorts": "Puertos públicos", "sandboxes": "Sandboxes", "demo": "Modo demo", "cloudCompute": "Cómputo en la nube", "maintenance": "Mantenimiento"},
+  platformSections: {"title": "Funciones de la plataforma", "domain": "Dominio de acceso", "preview": "HTTPS de vistas previas", "providers": "Proveedores DNS", "certificates": "Certificados", "github": "GitHub App", "git": "Servidores Git", "staticStorage": "Almacenamiento estático", "publicPorts": "Puertos públicos", "sandboxes": "Sandboxes", "telemetry": "Telemetría", "demo": "Modo demo", "cloudCompute": "Cómputo en la nube", "maintenance": "Mantenimiento"},
   publicPorts: {
     title: 'Puertos públicos (TCP / UDP)',
     subtitle: 'Expón puertos TCP o UDP sin procesar directamente en tus nodos o mediante el reenviador TCP L4. Se aplica únicamente al entorno de producción.',
@@ -3733,8 +3747,9 @@ export const es: Messages = {
   edgeTraffic: {
     tabs: { edge: 'Edge', evumi: 'Evumi' },
     rangeLabel: 'Rango de tiempo',
-    ranges: { today: 'Hoy', '24h': '24 horas', '7d': '7 días', '30d': '30 días' },
+    ranges: { today: 'Hoy', '24h': '24 horas', '7d': '7 días', '30d': '30 días', '90d': '90 días', '180d': '180 días', '1y': '1 año', '3y': '3 años' },
     refresh: 'Actualizar',
+    domainsScopeTitle: (hosts: string) => `Agregado en todos los dominios de este entorno: ${hosts}`,
     summaryLabel: 'Resumen de tráfico',
     chartLabel: 'Tendencia de solicitudes y errores',
     statusRibbonLabel: 'Distribución de códigos de estado',
@@ -3743,7 +3758,7 @@ export const es: Messages = {
       requestsSub: (probes: string) => `Sin ${probes} escaneos`,
       requestsNoProbes: 'Sin sondeos ni escaneos',
       pages: 'Páginas vistas',
-      pagesSub: 'Páginas humanas GET 2xx',
+      pagesSub: 'HTTP GET 2xx en navegador',
       visitors: 'Visitantes únicos',
       visitorsSub: 'Sin cookies · Estimación HLL',
       visitorsMultiDaySub: 'Suma de estimaciones diarias UTC',
@@ -3758,6 +3773,7 @@ export const es: Messages = {
       hourly: 'Agregación por hora',
       sixHourly: 'Agregación cada 6 horas',
       daily: 'Agregación diaria',
+      weekly: 'Agregación semanal',
       nodes: (n: number) => `${n} ${n === 1 ? 'nodo ingress combinado' : 'nodos ingress combinados'}`,
     },
     lanes: {
@@ -3773,6 +3789,7 @@ export const es: Messages = {
       brokenLinksCol: 'Accesos / Acción',
       topReferrers: 'Principales referentes',
       topReferrersCol: 'Páginas vistas',
+      topReferrersHint: 'Basado en HTTP Referer (sin parámetros UTM; dominios del mismo servicio se agrupan como directo).',
       statusCodes: 'Códigos de estado',
       statusCodesCol: 'Respuestas',
       direct: '(directo)',

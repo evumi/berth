@@ -12,6 +12,7 @@ import (
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 // nodeUsageFresh is how long after the panel last heard from a node its heartbeat still shows
@@ -26,18 +27,20 @@ const nodeMemoryFresh = 5 * time.Minute
 // nodeMemory is one minute of a node's memory by owner (MB). Detailed false: the agent is too
 // old to report a breakdown, so only total, used and panel are known.
 type nodeMemory struct {
-	At          time.Time `json:"at"`
-	Detailed    bool      `json:"detailed"`
-	TotalMB     int       `json:"total_mb"`
-	UsedMB      int       `json:"used_mb"`
-	WorkloadsMB int       `json:"workloads_mb"`
-	BuildkitMB  int       `json:"buildkit_mb"`
-	IngressMB   int       `json:"ingress_mb"`
-	ProxiesMB   int       `json:"proxies_mb"`
-	RegistryMB  int       `json:"registry_mb"`
-	AgentMB     int       `json:"agent_mb"`
-	PanelMB     int       `json:"panel_mb"`
-	OtherMB     int       `json:"other_mb"`
+	At             time.Time `json:"at"`
+	Detailed       bool      `json:"detailed"`
+	TotalMB        int       `json:"total_mb"`
+	UsedMB         int       `json:"used_mb"`
+	UsedMBMax      int       `json:"used_mb_max,omitempty"`
+	WorkloadsMB    int       `json:"workloads_mb"`
+	WorkloadsMBMax int       `json:"workloads_mb_max,omitempty"`
+	BuildkitMB     int       `json:"buildkit_mb"`
+	IngressMB      int       `json:"ingress_mb"`
+	ProxiesMB      int       `json:"proxies_mb"`
+	RegistryMB     int       `json:"registry_mb"`
+	AgentMB        int       `json:"agent_mb"`
+	PanelMB        int       `json:"panel_mb"`
+	OtherMB        int       `json:"other_mb"`
 }
 
 func toNodeMemory(p store.NodeMetricPoint) nodeMemory {
@@ -131,7 +134,25 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	latest, err := s.d.Store.System().LatestNodeMetrics(ctx, s.now().Add(-nodeMemoryFresh))
+	var latest map[string]store.NodeMetricPoint
+	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
+		latest, err = s.d.Telemetry.TelemetryStore().LatestNodeMetrics(ctx, s.now().Add(-nodeMemoryFresh))
+		if err == nil && !s.d.Telemetry.IsMigrated() {
+			if legacy, lerr := s.d.Store.System().LatestNodeMetrics(ctx, s.now().Add(-nodeMemoryFresh)); lerr == nil {
+				if latest == nil {
+					latest = legacy
+				} else {
+					for id, pt := range legacy {
+						if cur, ok := latest[id]; !ok || pt.At.After(cur.At) {
+							latest[id] = pt
+						}
+					}
+				}
+			}
+		}
+	} else {
+		latest, err = s.d.Store.System().LatestNodeMetrics(ctx, s.now().Add(-nodeMemoryFresh))
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -188,10 +209,72 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if since.Before(now.Add(-metricsRetention)) {
-		since = now.Add(-metricsRetention)
+	var ts *telemetry.Store
+	if s.d.Telemetry != nil {
+		ts = s.d.Telemetry.TelemetryStore()
 	}
-	pts, err := s.d.Store.System().NodeMetrics(ctx, id, since)
+	maxRetain := metricsRetention
+	if ts != nil {
+		maxRetain = time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	}
+	if since.Before(now.Add(-maxRetain)) {
+		since = now.Add(-maxRetain)
+	}
+	const metricsTierGrace = 5 * time.Minute
+	if ts != nil && now.Sub(since) > metricsRetention+metricsTierGrace {
+		hot1hDays := core.TelemetryDefaultMetrics1hDays
+		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.Metrics1hDays > 0 {
+			hot1hDays = cfg.Metrics1hDays
+		}
+		var rollups []core.NodeMetricRollupPoint
+		var err error
+		resSec := 3600
+		tier := "hot"
+		if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour+metricsTierGrace {
+			resSec = 86400
+			tier = "warm"
+			rollups, err = ts.NodeMetrics1d(ctx, id, since, now)
+		} else {
+			rollups, err = ts.NodeMetrics1h(ctx, id, since, now)
+			if err == nil && len(rollups) == 0 {
+				resSec = 86400
+				tier = "warm"
+				rollups, err = ts.NodeMetrics1d(ctx, id, since, now)
+			}
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		out := make([]nodeMemory, 0, len(rollups))
+		for _, p := range rollups {
+			berthOwned := p.WorkloadsMBAvg + p.BuildkitMBAvg + p.IngressMBAvg + p.ProxiesMBAvg + p.RegistryMBAvg + p.AgentMBAvg + p.PanelMBAvg + p.SystemOtherMBAvg
+			unattributed := max(int64(0), p.UsedMBAvg-berthOwned)
+			out = append(out, nodeMemory{
+				At: p.At, Detailed: p.Detailed, TotalMB: int(p.TotalMB),
+				UsedMB: int(p.UsedMBAvg), UsedMBMax: int(p.UsedMBMax),
+				WorkloadsMB: int(p.WorkloadsMBAvg), WorkloadsMBMax: int(p.WorkloadsMBMax),
+				BuildkitMB: int(p.BuildkitMBAvg), IngressMB: int(p.IngressMBAvg),
+				ProxiesMB: int(p.ProxiesMBAvg), RegistryMB: int(p.RegistryMBAvg),
+				AgentMB: int(p.AgentMBAvg), PanelMB: int(p.PanelMBAvg),
+				OtherMB: int(unattributed + p.SystemOtherMBAvg),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"points": out, "resolution_seconds": resSec, "tier": tier})
+		return
+	}
+	var pts []store.NodeMetricPoint
+	var err error
+	if ts != nil {
+		pts, err = ts.NodeMetrics1m(ctx, id, since)
+		if err == nil && !s.d.Telemetry.IsMigrated() && len(pts) == 0 {
+			if legacy, lerr := s.d.Store.System().NodeMetrics(ctx, id, since); lerr == nil {
+				pts = legacy
+			}
+		}
+	} else {
+		pts, err = s.d.Store.System().NodeMetrics(ctx, id, since)
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -200,7 +283,7 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 	for i, p := range pts {
 		out[i] = toNodeMemory(p)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"points": out})
+	writeJSON(w, http.StatusOK, map[string]any{"points": out, "resolution_seconds": 60, "tier": "hot"})
 }
 
 func (s *server) createJoinToken(w http.ResponseWriter, r *http.Request) {

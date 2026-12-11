@@ -98,6 +98,11 @@ func (s *server) putPlatformOTel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.d.OTel.PutSettings(r.Context(), req); err != nil {
+		if errors.Is(err, core.ErrInvalid) {
+			msg := strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())
+			s.writeError(w, r, invalid("", msg))
+			return
+		}
 		s.writeError(w, r, err)
 		return
 	}
@@ -106,6 +111,7 @@ func (s *server) putPlatformOTel(w http.ResponseWriter, r *http.Request) {
 		"cpu_limit":              req.CPU,
 		"memory_limit_mb":        req.MemoryMB,
 		"retention_days":         req.RetentionDays,
+		"warm_retention_days":    req.WarmRetentionDays,
 		"max_storage_mb_per_org": req.MaxStorageMBPerOrg,
 	})
 	s.getPlatformOTel(w, r)
@@ -160,8 +166,9 @@ func parseOTelTimeRange(r *http.Request, defWindow time.Duration) (from, to time
 	if !from.Before(to) {
 		return time.Time{}, time.Time{}, invalid("from", "from must be before to")
 	}
-	if to.Sub(from) > 91*24*time.Hour {
-		from = to.Add(-90 * 24 * time.Hour)
+	maxDays := time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	if to.Sub(from) > maxDays+24*time.Hour {
+		from = to.Add(-maxDays)
 	}
 	return from, to, nil
 }

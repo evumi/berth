@@ -249,6 +249,9 @@ export const en: Messages = {
       '7d': '7d',
       '30d': '30d',
       '90d': '90d',
+      '180d': '180d',
+      '1y': '1y',
+      '3y': '3y',
     },
     metrics: {
       visitors: 'Visitors',
@@ -1233,14 +1236,18 @@ export const en: Messages = {
     httpGapsBody: 'Breaks indicate missing samples, not necessarily a service outage. They are not counted as zero requests.',
     httpError: 'Could not load HTTP metrics.',
     retry: 'Retry',
-    httpWindow: (seconds: number) => `${seconds / 60}-minute buckets · gaps are not counted as zero`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) return `${Math.round(seconds / 86400)}-day buckets · gaps are not counted as zero`
+      if (seconds >= 3600) return `${Math.round(seconds / 3600)}-hour buckets · gaps are not counted as zero`
+      return `${Math.round(seconds / 60)}-minute buckets · gaps are not counted as zero`
+    },
     title: 'Metrics',
     cpu: 'CPU',
     memory: 'Memory',
     network: 'Network',
     rx: 'In',
     tx: 'Out',
-    range: { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' },
+    range: { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days', '30d': '30 days', '90d': '90 days', '1y': '1 year', '3y': '3 years' },
     emptyTitle: 'No data yet',
     emptyBody: 'Charts appear a minute or two after the service starts.',
     cores: 'cores',
@@ -2940,7 +2947,7 @@ export const en: Messages = {
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },
-  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "publicPorts": "Public ports", "sandboxes": "Sandboxes", "demo": "Demo mode", "cloudCompute": "Cloud Compute", "maintenance": "Maintenance"},
+  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "publicPorts": "Public ports", "sandboxes": "Sandboxes", "telemetry": "Telemetry storage", "demo": "Demo mode", "cloudCompute": "Cloud Compute", "maintenance": "Maintenance"},
   publicPorts: {
     title: 'Public Ports (TCP / UDP)',
     subtitle: 'Expose raw TCP or UDP ports directly on your nodes or through the L4 TCP forwarder. Applies to the production environment only.',
@@ -3739,8 +3746,9 @@ export const en: Messages = {
   edgeTraffic: {
     tabs: { edge: 'Edge', evumi: 'Evumi' },
     rangeLabel: 'Time range',
-    ranges: { today: 'Today', '24h': '24 hours', '7d': '7 days', '30d': '30 days' },
+    ranges: { today: 'Today', '24h': '24 hours', '7d': '7 days', '30d': '30 days', '90d': '90 days', '180d': '180 days', '1y': '1 year', '3y': '3 years' },
     refresh: 'Refresh',
+    domainsScopeTitle: (hosts: string) => `Aggregated across all domains in this environment: ${hosts}`,
     summaryLabel: 'Traffic overview',
     chartLabel: 'Requests and error trend',
     statusRibbonLabel: 'Status code distribution',
@@ -3749,7 +3757,7 @@ export const en: Messages = {
       requestsSub: (probes: string) => `Excl. ${probes} scans`,
       requestsNoProbes: 'Excl. probes & scans',
       pages: 'Page views',
-      pagesSub: 'GET 2xx human pages',
+      pagesSub: 'HTTP GET 2xx browser pages',
       visitors: 'Unique visitors',
       visitorsSub: 'Cookie-free · HLL estimate',
       visitorsMultiDaySub: 'Sum of daily UTC estimates',
@@ -3764,6 +3772,7 @@ export const en: Messages = {
       hourly: 'Hourly rollup',
       sixHourly: '6-hour rollup',
       daily: 'Daily rollup',
+      weekly: 'Weekly rollup',
       nodes: (n: number) => `${n} ingress ${n === 1 ? 'node' : 'nodes'} merged`,
     },
     lanes: {
@@ -3779,6 +3788,7 @@ export const en: Messages = {
       brokenLinksCol: 'Hits / Action',
       topReferrers: 'Top referrers',
       topReferrersCol: 'Page views',
+      topReferrersHint: 'Based on HTTP Referer (no UTM params; same-service domains count as direct).',
       statusCodes: 'Status codes',
       statusCodesCol: 'Responses',
       direct: '(direct)',

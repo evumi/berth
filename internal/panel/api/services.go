@@ -1053,6 +1053,9 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if s.d.Telemetry != nil {
+		_ = s.d.Telemetry.PurgeService(context.WithoutCancel(ctx), os.OrgID(), svc.ID)
+	}
 	s.routesChanged(ctx)
 	s.releaseGitHook(os.OrgID(), svc.Source.Repo())
 	s.audit(r, os, "service.delete", "service:"+svc.ID, map[string]any{"name": svc.Name})

@@ -32,6 +32,7 @@ let platformSettings: OTelPlatformSettings = {
   cpu_limit: 1,
   memory_limit_mb: 128,
   retention_days: 90,
+  warm_retention_days: 365,
   max_storage_mb_per_org: 100,
   grpc_port: 7303,
 }
@@ -39,6 +40,10 @@ let platformSettings: OTelPlatformSettings = {
 const enabledProjects = new Set<string>(['prj_shop'])
 
 export const otelPluginEnabled = () => platformSettings.enabled
+export const getMockOtelWarmDays = () => platformSettings.warm_retention_days ?? 365
+export const setMockOtelWarmDays = (days: number) => {
+  platformSettings = { ...platformSettings, warm_retention_days: days }
+}
 export const otelCapabilityEnabled = (project: string) => enabledProjects.has(project)
 export const setOtelCapability = (project: string, on: boolean) => {
   if (on) enabledProjects.add(project)
@@ -103,11 +108,14 @@ function orgStorageFor(orgId: string): OTelOrgStorage {
   if (orgId === 'org_harbor') {
     const traces = Math.round(21.4 * 1024 * 1024)
     const metrics = Math.round(3.2 * 1024 * 1024)
+    const warm = Math.round(4.6 * 1024 * 1024)
     return {
       org_id: orgId,
       org_slug: slug,
       traces_bytes: traces,
       metrics_bytes: metrics,
+      warm_bytes: warm,
+      warm_retention_days: platformSettings.warm_retention_days ?? 365,
       total_bytes: traces + metrics,
       max_bytes: maxBytes,
       retention_days: platformSettings.retention_days,
@@ -120,6 +128,8 @@ function orgStorageFor(orgId: string): OTelOrgStorage {
     org_slug: slug,
     traces_bytes: 0,
     metrics_bytes: 0,
+    warm_bytes: 0,
+    warm_retention_days: platformSettings.warm_retention_days ?? 365,
     total_bytes: 0,
     max_bytes: maxBytes,
     retention_days: platformSettings.retention_days,
@@ -482,20 +492,29 @@ function buildMockTraces(): MockTraceRecord[] {
 function mockRed(serviceId: string, fromStr: string, toStr: string): OTelRedResponse {
   const toMs = toStr ? Date.parse(toStr) : Date.now()
   const fromMs = fromStr ? Date.parse(fromStr) : toMs - 3600_000
-  const span = Math.max(60_000, toMs - fromMs)
-  const points = 24
-  const step = Math.floor(span / points)
+  const span = Math.max(60_000, Math.min(1095 * 86_400_000, toMs - fromMs))
+  // Align with internal/panel/otelstore/query.go: >30d -> 1d warm, >48h -> 1h hot, else 1m hot.
+  const resolutionSeconds =
+    span > 30 * 86_400_000 ? 86400 : span > 48 * 3600_000 ? 3600 : 60
+  const points =
+    resolutionSeconds === 86400
+      ? Math.max(2, Math.round(span / 86_400_000))
+      : resolutionSeconds === 3600
+        ? Math.max(24, Math.min(180, Math.round(span / 3600_000)))
+        : 24
+  const startDayMs = Math.floor(fromMs / 86_400_000) * 86_400_000
+  const step = resolutionSeconds === 86400 ? 86_400_000 : Math.floor(span / points)
   const scale = serviceId === 'svc_api' ? 1.4 : serviceId === 'svc_worker' ? 0.45 : 1.0
   const series = Array.from({ length: points }, (_, i) => {
     const wave = Math.sin(i * 0.55) * 0.25 + 1
-    const requests = Math.round(420 * scale * wave)
-    const spike = i === 18 || i === 19 ? 14 : 2
-    const errors = Math.round(spike * scale)
+    const requests = Math.round(420 * scale * wave * (resolutionSeconds / 300))
+    const spike = i === Math.floor(points * 0.75) || i === Math.floor(points * 0.78) ? 14 : 2
+    const errors = Math.round(spike * scale * Math.max(1, resolutionSeconds / 3600))
     const p50 = Math.round((28 + (i % 5) * 4) * (serviceId === 'svc_worker' ? 2.1 : 1))
-    const p95 = Math.round(p50 * 4.2 + (i === 18 ? 280 : 0))
+    const p95 = Math.round(p50 * 4.2 + (i === Math.floor(points * 0.75) ? 280 : 0))
     const p99 = Math.round(p95 * 1.45)
     return {
-      bucket: new Date(fromMs + i * step).toISOString(),
+      bucket: new Date((resolutionSeconds === 86400 ? startDayMs : fromMs) + i * step).toISOString(),
       requests,
       errors,
       error_rate: requests > 0 ? errors / requests : 0,
@@ -547,6 +566,7 @@ function mockRed(serviceId: string, fromStr: string, toStr: string): OTelRedResp
   return {
     from: new Date(fromMs).toISOString(),
     to: new Date(toMs).toISOString(),
+    resolution_seconds: resolutionSeconds,
     total_requests: totalRequests,
     total_errors: totalErrors,
     error_rate: totalRequests > 0 ? totalErrors / totalRequests : 0,
@@ -634,6 +654,10 @@ export function installOTelMock({ on, json, err, flag }: Hooks) {
       cpu_limit: Math.min(16, Math.max(1, Number(body?.cpu_limit) || 1)),
       memory_limit_mb: Math.min(4096, Math.max(64, Number(body?.memory_limit_mb) || 128)),
       retention_days: Math.min(90, Math.max(1, Number(body?.retention_days) || 90)),
+      warm_retention_days:
+        body?.warm_retention_days !== undefined
+          ? Math.min(1095, Math.max(30, Number(body.warm_retention_days) || 365))
+          : (platformSettings.warm_retention_days ?? 365),
       max_storage_mb_per_org: Math.min(102400, Math.max(32, Number(body?.max_storage_mb_per_org) || 100)),
       grpc_port: body?.grpc_port !== undefined ? Number(body.grpc_port) || 0 : platformSettings.grpc_port,
     }

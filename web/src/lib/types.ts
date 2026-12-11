@@ -1167,6 +1167,7 @@ export interface HTTPMetricPoint {
   at: string
   requests: number
   qps: number
+  peak_qps?: number
   statuses: Record<string, number>
 }
 
@@ -1175,9 +1176,10 @@ export interface HTTPMetrics {
   last_sample: string | null
   stale: boolean
   resolution_seconds: number
+  tier?: 'hot' | 'warm'
 }
 
-export type EdgeTrafficRange = 'today' | '24h' | '7d' | '30d'
+export type EdgeTrafficRange = 'today' | '24h' | '7d' | '30d' | '90d' | '180d' | '1y' | '3y'
 
 export interface EdgeRedirect {
   id: string
@@ -1269,11 +1271,27 @@ export interface InstanceMetrics {
   points: MetricPoint[]
 }
 
+export interface ServiceMetricRollupPoint {
+  at: string
+  cpu_milli_avg: number
+  cpu_milli_max: number
+  memory_mb_avg: number
+  memory_mb_max: number
+  net_rx_bytes: number
+  net_tx_bytes: number
+  replicas_avg: number
+  replicas_max: number
+  sample_count: number
+}
+
 export interface ServiceMetricsResponse {
   items: InstanceMetrics[]
   next?: string
   replicas?: ReplicaPoint[]
   scale_events?: ScaleEvent[]
+  series?: ServiceMetricRollupPoint[]
+  resolution_seconds?: number
+  tier?: 'hot' | 'warm'
 }
 
 export type NodeStatus = 'online' | 'offline' | 'pending'
@@ -1476,7 +1494,9 @@ export interface NodeMemory {
   detailed: boolean
   total_mb: number
   used_mb: number
+  used_mb_max?: number
   workloads_mb: number
+  workloads_mb_max?: number
   buildkit_mb: number
   ingress_mb: number
   proxies_mb: number
@@ -4430,4 +4450,103 @@ export interface RunnerJob {
   started_at?: string
   finished_at?: string
   billable_seconds: number
+}
+
+export type ColdArchiveMode = 'off' | 'local' | 's3' | 's3_only'
+export type ColdArchiveEncryption = 'encrypted' | 'plaintext'
+export type ColdArchiveOverflowPolicy = 'fifo_with_alert' | 'pause_prune'
+
+export interface TelemetryColdS3Config {
+  endpoint: string
+  region: string
+  bucket: string
+  prefix: string
+  force_path_style: boolean
+  credentials_configured?: boolean
+  access_key_last4?: string
+}
+
+export interface TelemetryColdArchiveConfig {
+  mode: ColdArchiveMode
+  datasets: string[]
+  retention_days: number
+  max_local_mb_per_org: number
+  encryption: ColdArchiveEncryption
+  overflow_policy: ColdArchiveOverflowPolicy
+  s3: TelemetryColdS3Config
+}
+
+export interface TelemetryPlatformSettings {
+  edge_hot_days: number
+  edge_warm_days: number
+  metrics_1h_days: number
+  metrics_warm_days: number
+  otel_warm_days: number
+  waf_warm_days: number
+  warm_max_mb_per_org: number
+  cold_archive: TelemetryColdArchiveConfig
+}
+
+export interface TelemetryPlatformPutInput extends TelemetryPlatformSettings {
+  s3_access_key?: string
+  s3_secret_key?: string
+  s3_session_token?: string
+  clear_s3_credentials?: boolean
+}
+
+export interface TelemetryOrgUsage {
+  org_id: string
+  org_slug: string
+  hot_bytes: number
+  warm_bytes: number
+  warm_years: number[]
+  otel_warm_bytes: number
+  cold_local_bytes: number
+  cold_remote_bytes: number
+  cold_partitions: number
+  total_bytes: number
+}
+
+export interface TelemetryPlatformView {
+  settings: TelemetryPlatformSettings
+  system_hot_bytes: number
+  system_warm_bytes: number
+  system_warm_years?: number[]
+  migrated_from_db: boolean
+  org_storage: TelemetryOrgUsage[]
+}
+
+export interface ColdArchivePartition {
+  org_id: string
+  org_slug: string
+  dataset: string
+  day_utc: string
+  part: string
+  encrypted: boolean
+  row_count: number
+  size_bytes: number
+  sha256: string
+  min_time: string
+  max_time: string
+  local_present: boolean
+  remote_key?: string
+  remote_synced: boolean
+  created_at: string
+}
+
+export interface WAFDailyStat {
+  day: string
+  project_id: string
+  service_id: string
+  environment_id: string
+  action: string
+  rule_id: number
+  count: number
+}
+
+export interface WAFTrendResponse {
+  range: string
+  from: string
+  to: string
+  items: WAFDailyStat[]
 }

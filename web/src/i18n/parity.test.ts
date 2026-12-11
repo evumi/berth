@@ -16,6 +16,7 @@ import { ingressText } from './ingress'
 import { nodeChartText } from './node-charts-text'
 import { orgVariablesEn, orgVariablesEs, orgVariablesJa, orgVariablesZh } from './org-variables-text'
 import { statusPageText } from './status-pages'
+import { telemetryText } from './telemetry'
 import { transferText } from './transfer'
 import { workerText } from '@/components/worker/text'
 import { strings } from '../../toolbar/src/i18n'
@@ -48,6 +49,7 @@ const DOMAIN_MODULES: readonly { name: string; map: Record<Lang, unknown>; allow
   { name: 'node-charts-text', map: { zh: nodeChartText('zh'), en: nodeChartText('en'), ja: nodeChartText('ja'), es: nodeChartText('es') } },
   { name: 'org-variables-text', map: { zh: orgVariablesZh, en: orgVariablesEn, ja: orgVariablesJa, es: orgVariablesEs } },
   { name: 'status-pages', map: statusPageText },
+  { name: 'telemetry', map: telemetryText },
   { name: 'transfer', map: transferText },
   { name: 'worker/text', map: workerText },
 ]

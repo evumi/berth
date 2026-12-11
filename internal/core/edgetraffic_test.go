@@ -193,3 +193,79 @@ func TestCheckEdgeRedirectLoop(t *testing.T) {
 		t.Fatalf("SatAddInt64 overflow = %d, want MaxInt64", got)
 	}
 }
+
+func TestCanonicalTrafficHostAndExtractReferrerHost(t *testing.T) {
+	canonCases := []struct {
+		in   string
+		want string
+	}{
+		{"fluxaipro.art", "fluxaipro.art"},
+		{"WWW.FluxAIPro.art.:443", "fluxaipro.art"},
+		{"fluxaipro.art..", "fluxaipro.art"},
+		{"www.google.com", "google.com"},
+		{"www.bing.com:8443", "bing.com"},
+		{"preview.fluxaipro.art", "preview.fluxaipro.art"},
+		{"weixin110.qq.com", "weixin110.qq.com"},
+		{"www.com", "www.com"},
+		{"www.com..", "www.com"},
+		{"www.co.uk", "www.co.uk"},
+		{"www.com.cn", "www.com.cn"},
+		{"www.github.io", "www.github.io"},
+		{"www.sub.co.uk", "sub.co.uk"},
+		{"münchen.de", "xn--mnchen-3ya.de"},
+		{"www.münchen.de", "xn--mnchen-3ya.de"},
+		{"[::1]:443", "::1"},
+		{"[::1]", "::1"},
+		{"2001:DB8::1", "2001:db8::1"},
+		{"", ""},
+		{"   ", ""},
+		{"..", ""},
+		{"foo:bar", ""},
+		{"a'b(c);d=e", ""},
+		{"-bad.example.com", ""},
+		{"bad..example.com", ""},
+		{"bad\xffhost.example", ""},
+		{"evil\nhost.example", ""},
+	}
+	for _, tc := range canonCases {
+		if got := CanonicalTrafficHost(tc.in); got != tc.want {
+			t.Errorf("CanonicalTrafficHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	selfHosts := map[string]struct{}{
+		"fluxaipro.art":         {},
+		"preview.fluxaipro.art": {},
+		"xn--mnchen-3ya.de":     {},
+	}
+	refCases := []struct {
+		name        string
+		referer     string
+		currentHost string
+		want        string
+	}{
+		{"empty", "", "fluxaipro.art", "(direct)"},
+		{"non-http scheme", "android-app://com.tencent.mm/", "fluxaipro.art", "(direct)"},
+		{"same host", "https://fluxaipro.art/pricing", "fluxaipro.art", "(direct)"},
+		{"www to apex self-referrer", "https://www.fluxaipro.art/pricing", "fluxaipro.art", "(direct)"},
+		{"apex to www self-referrer", "https://fluxaipro.art/pricing", "www.fluxaipro.art", "(direct)"},
+		{"uppercase and port self-referrer", "HTTPS://WWW.FLUXAIPRO.ART:8443/home?x=1", "fluxaipro.art:443", "(direct)"},
+		{"multi trailing dot self-referrer", "https://fluxaipro.art../home", "fluxaipro.art", "(direct)"},
+		{"idn unicode self-referrer matches punycode", "https://münchen.de/about", "fluxaipro.art", "(direct)"},
+		{"preview sibling domain self-referrer", "https://preview.fluxaipro.art/draft", "fluxaipro.art", "(direct)"},
+		{"external www normalized", "https://www.bing.com/search?q=flux", "fluxaipro.art", "bing.com"},
+		{"external google www normalized", "https://WWW.GOOGLE.COM:443/", "fluxaipro.art", "google.com"},
+		{"external multi-part public suffix preserved", "https://www.co.uk/news", "fluxaipro.art", "www.co.uk"},
+		{"external wechat preserved", "https://weixin110.qq.com/cgi-bin/mmspamsupport-bin/newredirectconfirmcgi", "fluxaipro.art", "weixin110.qq.com"},
+		{"external duckduckgo preserved", "https://duckduckgo.com/", "fluxaipro.art", "duckduckgo.com"},
+		{"userinfo stripped cleanly", "https://user:pass@www.example.org/page", "fluxaipro.art", "example.org"},
+		{"junk dotdot host rejected", "https://../", "fluxaipro.art", "(direct)"},
+		{"junk sub-delim host rejected", "https://a'b(c);d=e/", "fluxaipro.art", "(direct)"},
+		{"invalid utf8", "https://bad\xff.example/", "fluxaipro.art", "(direct)"},
+	}
+	for _, tc := range refCases {
+		if got := ExtractReferrerHost(tc.referer, tc.currentHost, selfHosts); got != tc.want {
+			t.Errorf("%s: ExtractReferrerHost(%q, %q) = %q, want %q", tc.name, tc.referer, tc.currentHost, got, tc.want)
+		}
+	}
+}

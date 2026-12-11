@@ -1012,7 +1012,8 @@ func Snapshot(ctx context.Context, dataDir, stage, version string) error {
 	out := archivePath(dataDir, stage)
 	tmp := out + ".tmp"
 	_ = os.Remove(tmp)
-	if _, err := disaster.Create(ctx, dataDir, tmp, key, version); err != nil {
+	opts := disaster.CreateOptions{IncludeHotTelemetry: stage == "final"}
+	if _, err := disaster.CreateWithOptions(ctx, dataDir, tmp, key, version, opts); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -1061,6 +1062,8 @@ func Handler(dataDir string, rt *Runtime) http.Handler {
 		// between the preparation and the switch.
 		registryPath, isRegistry := strings.CutPrefix(stage, "registry")
 		isRegistry = isRegistry && strings.HasPrefix(registryPath, "/")
+		archiveRest, isArchive := strings.CutPrefix(stage, "archive")
+		isArchive = isArchive && strings.HasPrefix(archiveRest, "/")
 		if stage == "headscale-done" && r.Method == http.MethodPost {
 			// The target runs Headscale and its panel: what this retired panel kept for it
 			// is deleted. Only after the switch, and only once the final snapshot exists
@@ -1082,7 +1085,7 @@ func Handler(dataDir string, rt *Runtime) http.Handler {
 			return
 		}
 		headscale := stage == "headscale" || stage == "headscale-image"
-		if (r.Method != http.MethodGet && !(isRegistry && r.Method == http.MethodHead)) || (stage != "prep" && stage != "final" && !extra && !isRegistry && !headscale) {
+		if (r.Method != http.MethodGet && !((isRegistry || isArchive) && r.Method == http.MethodHead)) || (stage != "prep" && stage != "final" && !extra && !isRegistry && !isArchive && !headscale) {
 			http.NotFound(w, r)
 			return
 		}
@@ -1093,6 +1096,10 @@ func Handler(dataDir string, rt *Runtime) http.Handler {
 		}
 		if isRegistry {
 			serveRegistry(w, r, dataDir, registryPath)
+			return
+		}
+		if isArchive {
+			serveArchive(w, r, dataDir, archiveRest)
 			return
 		}
 		if stage == "binary" {

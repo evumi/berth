@@ -1006,7 +1006,15 @@ func (s *Store) GetErrorIssue(ctx context.Context, orgID, orgSlug, issueID strin
 	if !hasErr {
 		return nil, core.ErrNotFound
 	}
-	return loadErrorIssueDetail(ctx, db, orgID, issueID, s.now())
+	now := s.now()
+	detail, err := loadErrorIssueDetail(ctx, db, orgID, issueID, now)
+	if err != nil {
+		return nil, err
+	}
+	if b1d, berr := h.queryIssueBuckets1d(ctx, db, orgID, issueID, now); berr == nil && len(b1d) > 0 {
+		detail.Buckets1d = b1d
+	}
+	return detail, nil
 }
 
 func loadErrorIssueDetail(ctx context.Context, db queryable, orgID, issueID string, now time.Time) (*core.OTelErrorIssueDetail, error) {
@@ -1255,6 +1263,7 @@ func (s *Store) DeleteErrorIssue(ctx context.Context, orgID, orgSlug, issueID st
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
+	h.deleteIssueWarmBucketsLocked(ctx, issueID, s.now())
 	return serviceID, nil
 }
 

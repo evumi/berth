@@ -127,14 +127,21 @@ func (s *s3Remote) Remove(ctx context.Context, key string) error {
 }
 
 type Config struct {
-	DataDir   string
-	KeyFile   string
-	Version   string
-	Prefix    string
-	Interval  time.Duration
-	Retention time.Duration
-	Remote    Remote
-	Log       *slog.Logger
+	DataDir             string
+	KeyFile             string
+	Version             string
+	Prefix              string
+	Interval            time.Duration
+	Retention           time.Duration
+	ExcludeTelemetry    bool
+	IncludeHotTelemetry bool
+	IncludeColdArchive  bool
+	// BeforeBackup optionally runs right before staging (e.g. flushing completed daily telemetry
+	// rollups into warm shards and retrying pending cold-archive service purges). Errors are logged
+	// and never abort the control-plane backup.
+	BeforeBackup func(ctx context.Context) error
+	Remote       Remote
+	Log          *slog.Logger
 }
 
 type Status struct {
@@ -147,6 +154,9 @@ type Status struct {
 func (c Config) Validate() error {
 	if c.Remote == nil {
 		return errors.New("DR remote is required")
+	}
+	if c.ExcludeTelemetry && c.IncludeHotTelemetry {
+		return errors.New("cannot combine --dr-exclude-telemetry with --dr-include-hot-telemetry")
 	}
 	if c.Interval < time.Hour || c.Retention < c.Interval {
 		return errors.New("DR interval must be at least one hour and retention at least one interval")
@@ -210,8 +220,18 @@ func (c Config) BackupOnce(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
+	if c.BeforeBackup != nil && (!c.ExcludeTelemetry || c.IncludeColdArchive) {
+		if err := c.BeforeBackup(ctx); err != nil && c.Log != nil {
+			c.Log.Warn("pre-backup telemetry flush completed with warnings", "err", err)
+		}
+	}
 	file := filepath.Join(tmp, "control-plane.bdr")
-	if _, err = Create(ctx, c.DataDir, file, key, c.Version); err != nil {
+	opts := CreateOptions{
+		ExcludeTelemetry:    c.ExcludeTelemetry,
+		IncludeHotTelemetry: c.IncludeHotTelemetry,
+		IncludeColdArchive:  c.IncludeColdArchive,
+	}
+	if _, err = CreateWithOptions(ctx, c.DataDir, file, key, c.Version, opts); err != nil {
 		return "", err
 	}
 	// The exact uploaded artifact must pass a full restore before it becomes a successful backup.

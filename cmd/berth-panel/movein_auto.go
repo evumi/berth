@@ -310,21 +310,38 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 
 	// The old panel stops at the switch and comes back retired, serving its final snapshot.
 	a.status(stepWaiting, nil)
-	// Meanwhile the old registry's images are copied here, so the switch only leaves what is
-	// built from now on. The copy stops when the final snapshot is here.
+	// Meanwhile the old registry's images and any local cold telemetry archives are pre-copied
+	// in parallel, so registry retries never stall cold-archive pre-copy before the switch.
 	copyCtx, stopCopy := context.WithCancel(ctx)
-	copied := make(chan struct{})
-	go func() {
-		defer close(copied)
-		if a.registry != nil {
+	var copyWG sync.WaitGroup
+	if a.registry != nil {
+		copyWG.Add(1)
+		go func() {
+			defer copyWG.Done()
 			a.copyRegistry(copyCtx, b, bearer, filepath.Join(a.path(standbyDir), "ca"), "prep", true, time.Now().Add(a.wait))
-		}
+		}()
+	}
+	copyWG.Add(1)
+	go func() {
+		defer copyWG.Done()
+		_ = a.syncColdArchives(copyCtx, "prep", bearer, a.path(standbyDir), time.Now().Add(a.wait))
 	}()
 	err = a.restore(ctx, "final", bearer, key, final, time.Now().Add(a.wait))
 	stopCopy()
-	<-copied
+	copyWG.Wait()
 	if err != nil {
 		return fmt.Errorf("final snapshot: %w", err)
+	}
+	// Seed final/archive from any pre-copied standby archives, then pull the final delta.
+	standbyArch := filepath.Join(a.path(standbyDir), "archive")
+	finalArch := filepath.Join(final, "archive")
+	if _, serr := os.Stat(standbyArch); serr == nil {
+		if _, ferr := os.Stat(finalArch); errors.Is(ferr, os.ErrNotExist) {
+			_ = os.Rename(standbyArch, finalArch)
+		}
+	}
+	if err := a.syncColdArchives(ctx, "final", bearer, final, time.Now().Add(max(a.wait, 10*time.Minute))); err != nil {
+		fmt.Fprintf(a.out, "panel move-in: warning: final cold archive sync incomplete: %v\n", err)
 	}
 	if err := os.WriteFile(filepath.Join(final, moveInMarker), []byte(b.MoveID+"\n"), 0o600); err != nil {
 		return err
@@ -423,6 +440,53 @@ func (a *autoMoveIn) restore(ctx context.Context, stage, bearer string, key []by
 	}
 	_, err = disaster.Restore(ctx, tmp.Name(), dest, key)
 	return err
+}
+
+func (a *autoMoveIn) syncColdArchives(ctx context.Context, stage, bearer, destDir string, deadline time.Time) error {
+	from := a.sources(stage)
+	if len(from) == 0 {
+		return nil
+	}
+	syncCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var last error
+	maxAttempts := 3
+	if stage == "final" {
+		maxAttempts = 8
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if syncCtx.Err() != nil {
+			if last != nil {
+				return last
+			}
+			return syncCtx.Err()
+		}
+		for _, base := range from {
+			n, err := panelmove.SyncArchivesFromSource(syncCtx, nil, base, bearer, destDir)
+			if err == nil {
+				if n > 0 {
+					fmt.Fprintf(a.out, "panel move-in: synced %d cold archive file(s) (%s)\n", n, stage)
+				}
+				return nil
+			}
+			last = err
+		}
+		backoff := time.Duration(attempt+1) * 2 * time.Second
+		if backoff > 10*time.Second {
+			backoff = 10 * time.Second
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-syncCtx.Done():
+			timer.Stop()
+			if last != nil {
+				return last
+			}
+			return syncCtx.Err()
+		case <-timer.C:
+		}
+	}
+	return last
 }
 
 // fetch tries every old panel address until deadline: after the switch the public address may

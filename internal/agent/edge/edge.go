@@ -134,13 +134,19 @@ type Server struct {
 	traffic    *edgeTrafficCollector
 }
 
+type serviceHostKey struct {
+	orgID     string
+	serviceID string
+}
+
 type table struct {
-	version  string
-	hosts    map[string]*hostEntry
-	keys     gatetoken.Keys
-	revoked  map[string]bool
-	panelURL string
-	purged   map[string]bool // cache purge ids this table carried (executed once)
+	version      string
+	hosts        map[string]*hostEntry
+	serviceHosts map[serviceHostKey]map[string]struct{} // (org, service) -> canonical bound hostnames for self-referrer filtering
+	keys         gatetoken.Keys
+	revoked      map[string]bool
+	panelURL     string
+	purged       map[string]bool // cache purge ids this table carried (executed once)
 }
 
 type hostEntry struct {
@@ -223,7 +229,7 @@ func New(cfg Config) *Server {
 			ExpectContinueTimeout: time.Second,
 		}
 	}
-	s.tab.Store(&table{hosts: map[string]*hostEntry{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
+	s.tab.Store(&table{hosts: map[string]*hostEntry{}, serviceHosts: map[serviceHostKey]map[string]struct{}{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
 	s.cache = newEdgeCache(cfg.CacheDir, s.log, cfg.Now)
 	s.staticPool = newStaticBundlePool(cfg.SitesDir, cfg.FetchStatic, s.log)
 	s.loadState()
@@ -296,12 +302,13 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		return fmt.Errorf("%w: %s < %s", ErrStale, ae.GetVersion(), cur.version)
 	}
 	t := &table{
-		version:  ae.GetVersion(),
-		hosts:    map[string]*hostEntry{},
-		keys:     gatetoken.NewKeys(ae.GetGatePublicKeys()...),
-		revoked:  map[string]bool{},
-		panelURL: strings.TrimRight(ae.GetPanelUrl(), "/"),
-		purged:   map[string]bool{},
+		version:      ae.GetVersion(),
+		hosts:        map[string]*hostEntry{},
+		serviceHosts: map[serviceHostKey]map[string]struct{}{},
+		keys:         gatetoken.NewKeys(ae.GetGatePublicKeys()...),
+		revoked:      map[string]bool{},
+		panelURL:     strings.TrimRight(ae.GetPanelUrl(), "/"),
+		purged:       map[string]bool{},
 	}
 	for _, id := range ae.GetRevokedShareIds() {
 		t.revoked[id] = true
@@ -421,6 +428,17 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			e.static = sh
 		}
 		t.hosts[host] = e
+		if orgID, svcID := h.GetOrgId(), h.GetServiceId(); orgID != "" && svcID != "" {
+			if canon := core.CanonicalTrafficHost(host); canon != "" {
+				sk := serviceHostKey{orgID: orgID, serviceID: svcID}
+				set := t.serviceHosts[sk]
+				if set == nil {
+					set = map[string]struct{}{}
+					t.serviceHosts[sk] = set
+				}
+				set[canon] = struct{}{}
+			}
+		}
 	}
 
 	if s.cfg.WAF != nil {

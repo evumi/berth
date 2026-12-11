@@ -249,6 +249,9 @@ export const ja: Messages = {
       '7d': '7 日間',
       '30d': '30 日間',
       '90d': '90 日間',
+      '180d': '180 日間',
+      '1y': '1 年',
+      '3y': '3 年',
     },
     metrics: {
       visitors: '訪問者数',
@@ -1233,14 +1236,18 @@ export const ja: Messages = {
     httpGapsBody: '途切れはサンプルの欠損を示すものであり、必ずしもサービス停止を意味しません。リクエスト数0としては集計されません。',
     httpError: 'HTTPメトリクスを読み込めませんでした。',
     retry: '再試行',
-    httpWindow: (seconds: number) => `${seconds / 60}分単位 · 欠損区間は0として集計されません`,
+    httpWindow: (seconds: number) => {
+      if (seconds >= 86400) return `${Math.round(seconds / 86400)}日単位 · 欠損区間は0として集計されません`
+      if (seconds >= 3600) return `${Math.round(seconds / 3600)}時間単位 · 欠損区間は0として集計されません`
+      return `${Math.round(seconds / 60)}分単位 · 欠損区間は0として集計されません`
+    },
     title: 'メトリクス',
     cpu: 'CPU',
     memory: 'メモリ',
     network: 'ネットワーク',
     rx: '受信',
     tx: '送信',
-    range: { '1h': '1時間', '6h': '6時間', '24h': '24時間', '7d': '7日間' },
+    range: { '1h': '1時間', '6h': '6時間', '24h': '24時間', '7d': '7日間', '30d': '30日間', '90d': '90日間', '1y': '1年', '3y': '3年' },
     emptyTitle: 'データはまだありません',
     emptyBody: 'サービスの起動から1〜2分でグラフが表示されます。',
     cores: 'コア',
@@ -2934,7 +2941,7 @@ export const ja: Messages = {
   "rows": "行",
   "notDatabase": "このサービスはデータベースではありません。"
 },
-  platformSections: {"title": "プラットフォーム機能", "domain": "アクセスドメイン", "preview": "プレビュー HTTPS", "providers": "DNS プロバイダー", "certificates": "証明書", "github": "GitHub App", "git": "Git ホスト", "staticStorage": "静的ストレージ", "publicPorts": "公開ポート", "sandboxes": "サンドボックス", "demo": "デモモード", "cloudCompute": "クラウド計算", "maintenance": "メンテナンス"},
+  platformSections: {"title": "プラットフォーム機能", "domain": "アクセスドメイン", "preview": "プレビュー HTTPS", "providers": "DNS プロバイダー", "certificates": "証明書", "github": "GitHub App", "git": "Git ホスト", "staticStorage": "静的ストレージ", "publicPorts": "公開ポート", "sandboxes": "サンドボックス", "telemetry": "テレメトリ保存", "demo": "デモモード", "cloudCompute": "クラウド計算", "maintenance": "メンテナンス"},
   publicPorts: {
     title: '公開ポート（TCP / UDP）',
     subtitle: '生の TCP または UDP ポートをノード上で直接公開するか、L4 TCP フォワーダー経由で公開します。本番環境のみに適用されます。',
@@ -3732,8 +3739,9 @@ export const ja: Messages = {
   edgeTraffic: {
     tabs: { edge: 'Edge', evumi: 'Evumi' },
     rangeLabel: '期間',
-    ranges: { today: '今日', '24h': '24 時間', '7d': '7 日間', '30d': '30 日間' },
+    ranges: { today: '今日', '24h': '24 時間', '7d': '7 日間', '30d': '30 日間', '90d': '90 日間', '180d': '180 日間', '1y': '1 年', '3y': '3 年' },
     refresh: '更新',
+    domainsScopeTitle: (hosts: string) => `この環境のすべてのドメインを集計：${hosts}`,
     summaryLabel: 'トラフィック概要',
     chartLabel: 'リクエストとエラーの推移',
     statusRibbonLabel: 'ステータスコード分布',
@@ -3742,7 +3750,7 @@ export const ja: Messages = {
       requestsSub: (probes: string) => `スキャン ${probes} 件を除外`,
       requestsNoProbes: '探索・スキャンを除外',
       pages: 'ページビュー',
-      pagesSub: 'GET 2xx の通常ページ',
+      pagesSub: 'HTTP GET 2xx ブラウザページ',
       visitors: 'ユニーク訪問者',
       visitorsSub: 'Cookie レス・HLL 推定',
       visitorsMultiDaySub: 'UTC 日別推定値の合計',
@@ -3757,6 +3765,7 @@ export const ja: Messages = {
       hourly: '1 時間集計',
       sixHourly: '6 時間集計',
       daily: '日次集計',
+      weekly: '週次集計',
       nodes: (n: number) => `${n} 台の Ingress ノードを統合`,
     },
     lanes: {
@@ -3772,6 +3781,7 @@ export const ja: Messages = {
       brokenLinksCol: '件数 / 操作',
       topReferrers: '参照元ドメイン',
       topReferrersCol: 'ページビュー',
+      topReferrersHint: 'HTTP Referer ベース（UTM パラメータは対象外、同一サービスのドメインはダイレクトに集計）。',
       statusCodes: 'ステータスコード',
       statusCodesCol: 'レスポンス',
       direct: '（ダイレクト）',

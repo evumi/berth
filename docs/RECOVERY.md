@@ -74,6 +74,9 @@ BERTH_DR_S3_SECRET_ACCESS_KEY=replace-with-dedicated-secret
 | `--dr-interval` | 默认 `24h`，最少 `1h` |
 | `--dr-retention` | 默认 `336h`，不得短于 interval |
 | `--dr-allow-http` | 默认关闭，仅用于运营者控制的本地测试对象存储 |
+| `--dr-exclude-telemetry` | `BERTH_DR_EXCLUDE_TELEMETRY=1`，跳过 3 年温层遥测分片，仅备份控制面 |
+| `--dr-include-hot-telemetry` | `BERTH_DR_INCLUDE_HOT_TELEMETRY=1`，同时快照活跃热层 `hot.db` 与 `otel/<slug>/{metrics,traces}.db` |
+| `--dr-include-cold-archive` | `BERTH_DR_INCLUDE_COLD_ARCHIVE=1`，同时纳入本地 `<DataDir>/archive/` 冷层 Parquet（适合 `local` 模式） |
 
 key、endpoint、bucket 都为空时定期灾备关闭；只填写部分配置或密钥无效会阻止面板启动。配置完成后重启面板生效，也可以先执行一次完整上传演练。手动 CLI 不会读取 systemd 的 `panel.env`，需通过受控的进程环境提供上述变量，并以能够读取源数据和恢复密钥的用户执行：
 
@@ -94,7 +97,14 @@ berth-panel backup --data-dir /var/lib/berth/panel --upload
 5. 检查 Cron 的 `recovering` / `result_unknown` 记录。命令任务只查询原节点的原容器，不自动重跑。若恢复的是较旧快照，快照之后的执行可能没有记录，应结合外部系统核对业务结果，避免手动重复操作。
 6. 验证新的定期备份成功。恢复演练至少检查登录、加密变量、原节点身份及一项实际部署；不要在未隔离的演练环境中接入生产 agent。
 
-允许归档的内容是 `berth.db`、`master.key`、`ca/ca.crt`、`ca/ca.key`，以及存在时的 `gate/signing.key`、`gate/previous.pub`、`acme/**`、`registry/credentials.json`、`route-seq`、`deploy-journal.json`。日志、二进制、加入令牌文件、更新回滚标记等不打包。归档最多 4096 个文件、总计 32 GiB；格式为分帧 XChaCha20-Poly1305，强制认证结束帧，拒绝截断、篡改、重复路径、符号链接及清单外文件。Linux 与 macOS 支持恢复目录原子发布，其他系统会明确报错。
+允许归档的内容（`.bdr` Format v2，完全向下兼容 v1；清单中附带 `telemetry: {warm, hot, cold, warm_files, hot_files, cold_files}` 分层摘要）包括：`berth.db`、`master.key`、`ca/ca.crt`、`ca/ca.key`，以及存在时的 `gate/signing.key`、`gate/previous.pub`、`acme/**`、`registry/credentials.json`、`route-seq`、`deploy-journal.json`，以及默认纳入的 **3 年温层遥测汇总分片**（`telemetry/system/stats-<YYYY>.db`、`telemetry/orgs/<slug>/stats-<YYYY>.db`、`otel/<slug>/stats-<YYYY>.db`、`otel/<slug>/warm-state.json`）。定时 DR 备份在打快照前会自动执行一次预刷新（将已结束自然日的节点/服务/HTTP/Edge/WAF/OTel 热数据汇总写入温层分片，并重试未完成的已删服务冷归档清理；预刷新异常仅记警告，不会阻断控制面备份）。手动与定时备份还支持 `--exclude-telemetry`（或 `--dr-exclude-telemetry`）、`--include-hot-telemetry`（或 `--dr-include-hot-telemetry`；`backup --final` 与 `panelmove` 最终快照默认自动开启，一并快照 `hot.db`、`otel/<slug>/metrics.db` 与 `otel/<slug>/traces.db`，确保迁移后实时曲线、近期 Trace 与错误追踪状态零断档）以及 `--include-cold-archive`（或 `--dr-include-cold-archive`；纳入本地 `<DataDir>/archive/orgs/<slug>/` 冷层 Parquet 与 `manifest.json`；若检测到本机存在冷层 Parquet 但未传 `--include-cold-archive`，CLI 会在 `stderr` 给出明确提示）。已封存的往年分片直接高速拷贝并在恢复后还原 `0400` 权限；恢复校验会对每个遥测与 OTel SQLite 分片（含 `metrics.db`/`traces.db`）执行 `PRAGMA quick_check` 并核对 `telemetry_meta.org_id` / `otel_meta.org_id` 与 `berth.db` 组织归属一致，对冷归档核对 `manifest.json` 归属、`pending_purges` 合法性以及每个本地 Parquet 分区的存在性与 SHA-256 一致性，拒绝跨租户或内容篡改。默认备份不包含热层库与冷归档；`-wal`/`-shm`、日志、二进制与加入令牌文件永不进入 `.bdr`。归档最多 16384 个文件、总计 32 GiB；格式为分帧 XChaCha20-Poly1305，强制认证结束帧，拒绝截断、篡改、重复路径、符号链接及清单外文件。Linux 与 macOS 支持恢复目录原子发布，其他系统会明确报错。
+
+对于 **冷层 Parquet 原始明细归档**（`<DataDir>/archive/orgs/<slug>/`），生产推荐配置 S3/R2 增量同步而不重复打入每日 `.bdr`；同时提供运营者 CLI：
+- `berth-panel archive status --data-dir <dir>`：查看各组织冷归档分区数与本地/远端字节占用。
+- `berth-panel archive export --data-dir <dir> --org <slug> --dataset otel-traces|waf-events --from YYYY-MM-DD --to YYYY-MM-DD --out <dir>`：导出解密后的标准 `.parquet` 文件，供本地 DuckDB 等外部工具分析。
+- `berth-panel archive sync-down --data-dir <dir>`：从 S3/R2 拉回缺失的冷归档分区到本地目录。
+- `berth-panel telemetry-backup` / `telemetry-restore`：专供 PostgreSQL 面板（或需要单独备份遥测时）对本地 3 年温层分片执行独立加密备份与恢复，不依赖 `berth.db`。
+- 在线 `panelmove` 迁移面板时，旧面板还会通过带 bearer 认证的 `/api/v1/panel-move/archive/` 只读接口提供本地冷归档分片的增量校验预拷贝。
 
 ## 4a. 计划内迁移 panel 到新机器
 

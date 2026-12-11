@@ -42,8 +42,11 @@ import type {
   CloudKillSwitch,
   RunnerProfile,
   RunnerProfileInput,
+  ColdArchivePartition,
   RunnerJob,
   RunnerJobStatus,
+  TelemetryPlatformPutInput,
+  TelemetryPlatformView,
 } from './types'
 import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
@@ -417,6 +420,8 @@ interface RequestOptions {
   query?: Query
   /** Expect text/plain instead of JSON. */
   text?: boolean
+  /** Expect binary Blob instead of JSON. */
+  blob?: boolean
   signal?: AbortSignal
 }
 
@@ -442,7 +447,9 @@ function emitWarnings(res: Response) {
 
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = opts.method ?? 'GET'
-  const headers: Record<string, string> = { Accept: opts.text ? 'text/plain' : 'application/json' }
+  const headers: Record<string, string> = {
+    Accept: opts.blob ? '*/*' : opts.text ? 'text/plain' : 'application/json',
+  }
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
   if (opts.rawBody !== undefined) headers['Content-Type'] = opts.rawBody.type || 'application/octet-stream'
   if (method !== 'GET') {
@@ -465,6 +472,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   }
   if (!res.ok) throw await toApiError(res)
   emitWarnings(res)
+  if (opts.blob) return (await res.blob()) as T
   if (opts.text) return (await res.text()) as T
   if (res.status === 204) return undefined as T
   const raw = await res.text()
@@ -1013,13 +1021,16 @@ export const api = {
       next: r.next ?? '',
       replicas: r.replicas ?? [],
       scale_events: r.scale_events ?? [],
+      series: r.series ?? [],
+      resolution_seconds: r.resolution_seconds,
+      tier: r.tier,
     })),
 
   // Nodes (platform admin)
   nodes: () => list<BerthNode>('/nodes'),
   nodeResources: () => request<NodeResourceList>('/nodes/resources'),
   nodeMetrics: (node: string, since?: string) =>
-    request<{ points: NodeMemory[] }>(`/nodes/${id(node)}/metrics`, { query: { since } }),
+    request<{ points: NodeMemory[]; resolution_seconds?: number; tier?: string }>(`/nodes/${id(node)}/metrics`, { query: { since } }),
   createJoinToken: (ingress: boolean) =>
     request<JoinTokenResult>('/nodes/join-tokens', { method: 'POST', body: { ingress } }),
   deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),
@@ -1085,6 +1096,19 @@ export const api = {
   platformSandboxSettings: () => request<SandboxPlatformSettings>('/platform/sandboxes/settings'),
   putPlatformSandboxSettings: (body: SandboxPlatformSettings) =>
     request<SandboxPlatformSettings>('/platform/sandboxes/settings', { method: 'PUT', body }),
+  platformTelemetry: () => request<TelemetryPlatformView>('/platform/telemetry'),
+  putPlatformTelemetry: (body: TelemetryPlatformPutInput) =>
+    request<TelemetryPlatformView>('/platform/telemetry', { method: 'PUT', body }),
+  orgTelemetryArchives: (org: string, dataset?: 'otel-traces' | 'waf-events') =>
+    request<{ items: ColdArchivePartition[] }>(`${o(org)}/telemetry/archives`, { query: dataset ? { dataset } : undefined }),
+  lookupOrgTelemetryArchive: (
+    org: string,
+    body: { dataset: 'otel-traces' | 'waf-events'; day_utc: string; trace_id?: string; request_id?: string },
+  ) => request<{ dataset: string; day_utc: string; items: Record<string, unknown>[] }>(`${o(org)}/telemetry/archives/export`, { method: 'POST', body }),
+  downloadOrgTelemetryArchive: (
+    org: string,
+    body: { dataset: 'otel-traces' | 'waf-events'; day_utc: string; part?: string },
+  ) => request<Blob>(`${o(org)}/telemetry/archives/export`, { method: 'POST', body, blob: true }),
 
   // Platform Cloud Compute (providers, pools, elastic machines, kill switch)
   cloudProviders: async (): Promise<CloudProvider[]> => {

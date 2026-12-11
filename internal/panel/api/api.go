@@ -206,6 +206,9 @@ type Deps struct {
 	Moe        MoeManager
 	// OTel coordinates the optional berth-otel plugin, per-org telemetry store, and OTLP destinations.
 	OTel OTelManager
+	// Telemetry manages the physically isolated 3-year hot/warm/cold telemetry store.
+	Telemetry   TelemetryManager
+	ColdArchive ColdArchiveManager
 	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
@@ -300,6 +303,10 @@ type server struct {
 	notifyTests revealLimiter
 	// backupDownloads throttles backup download requests per user and backup (backup_ext.go).
 	backupDownloads revealLimiter
+	// archiveExports throttles cold Parquet archive exports/lookups per user (telemetry.go).
+	archiveExports revealLimiter
+	// archiveSem bounds concurrent cold Parquet decrypt/export/lookup operations panel-wide.
+	archiveSem chan struct{}
 	// backupKeyRotations throttles Argon2id backup passphrase rotations per user and org (backup_ext.go, p2.go).
 	backupKeyRotations revealLimiter
 	// staticUploads throttles direct static site uploads per org and per user (static.go).
@@ -412,6 +419,8 @@ func newServer(d Deps) *server {
 	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
+	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
+	s.archiveSem = make(chan struct{}, 4)
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
 	s.staticUploads = revealLimiter{limit: 10, window: time.Minute}
 	s.staticUploadActive = map[string]int{}
@@ -610,6 +619,11 @@ func (s *server) routes() http.Handler {
 				r.Post("/agents", s.postUpdateAgents)
 			})
 
+			r.Route("/platform/telemetry", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformTelemetry)
+				r.Put("/", s.putPlatformTelemetry)
+			})
 			r.Route("/platform/https", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getHTTPSView)
@@ -766,6 +780,7 @@ func (s *server) routes() http.Handler {
 				r.With(arch).Delete("/projects/{project}/waf/rules/{rule}", s.deleteWAFRule)
 				r.Get("/projects/{project}/waf/events", s.getWAFEvents)
 				r.Get("/projects/{project}/waf/stats", s.getWAFStats)
+				r.Get("/projects/{project}/waf/trend", s.getWAFTrend)
 				r.Get("/projects/{project}/worker", s.getWorker)
 				r.With(arch).Post("/projects/{project}/worker", s.createWorker)
 				r.With(arch).Put("/projects/{project}/worker", s.putWorker)
@@ -851,6 +866,8 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/otel/red", s.getServiceOTelRED)
 				r.Get("/services/{service}/otel/traces", s.getServiceOTelTraces)
 				r.Get("/traces/{trace}", s.getOrgOTelTrace)
+				r.With(orgWide).Get("/telemetry/archives", s.listOrgTelemetryArchives)
+				r.With(orgEng).Post("/telemetry/archives/export", s.exportOrgTelemetryArchive)
 				r.Get("/projects/{project}/errors", s.getProjectErrors)
 				r.Get("/services/{service}/errors", s.getServiceErrors)
 				r.Get("/errors/{issue}", s.getOrgError)

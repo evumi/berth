@@ -2,6 +2,7 @@ import * as React from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { EDGE_TRAFFIC_RANGES } from '@/lib/edge-traffic'
 import { qk } from '@/lib/queries'
 import type { EdgeRedirect, EdgeTrafficPoint, EdgeTrafficRange, EdgeTrafficReport } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -13,7 +14,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 
-export const EDGE_TRAFFIC_RANGES: readonly EdgeTrafficRange[] = ['today', '24h', '7d', '30d']
+export { EDGE_TRAFFIC_RANGES }
 
 const HTTP_STATUS_TEXT: Record<string, string> = {
   '200': 'OK',
@@ -71,6 +72,10 @@ export function formatShare(part: number, total: number): string {
   return '<0.1%'
 }
 
+function isUTCDailyRange(range: EdgeTrafficRange): boolean {
+  return range === '90d' || range === '180d' || range === '1y' || range === '3y'
+}
+
 export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTrafficRange, lang: Lang): string {
   const from = new Date(fromIso)
   const to = new Date(toIso)
@@ -80,9 +85,17 @@ export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTraff
     const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
     return `${fmt.format(from)} – ${fmt.format(to)}`
   }
-  // [from, to) is half-open; format to - 1ms so inclusive daily ranges (7d/30d) end on today, not tomorrow.
+  // [from, to) is half-open; format to - 1ms so inclusive daily ranges (7d..3y) end on today, not tomorrow.
   const end = new Date(Math.max(from.getTime(), to.getTime() - 1))
-  const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric' })
+  const utc = isUTCDailyRange(range)
+  const multiYear =
+    (utc ? from.getUTCFullYear() !== end.getUTCFullYear() : from.getFullYear() !== end.getFullYear()) ||
+    range === '1y' ||
+    range === '3y'
+  const fmt = new Intl.DateTimeFormat(locale, {
+    ...(multiYear ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'numeric', day: 'numeric' }),
+    ...(utc ? { timeZone: 'UTC' } : {}),
+  })
   return `${fmt.format(from)} – ${fmt.format(end)}`
 }
 
@@ -92,7 +105,14 @@ export function formatTickLabel(iso: string, range: EdgeTrafficRange): string {
   if (range === 'today' || range === '24h') {
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   }
-  return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+  const utc = isUTCDailyRange(range)
+  const y = utc ? d.getUTCFullYear() : d.getFullYear()
+  const mo = (utc ? d.getUTCMonth() : d.getMonth()) + 1
+  const day = utc ? d.getUTCDate() : d.getDate()
+  if (range === '1y' || range === '3y') {
+    return `${String(y).slice(-2)}/${String(mo).padStart(2, '0')}`
+  }
+  return `${String(mo).padStart(2, '0')}/${String(day).padStart(2, '0')}`
 }
 
 export function isSingleUTCDay(fromIso: string, toIso: string): boolean {
@@ -111,8 +131,12 @@ function formatPointTooltipTime(iso: string, range: EdgeTrafficRange, lang: Lang
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
   const locale = localeFor(lang)
-  if (range === '30d') {
-    return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(d)
+  const utc = isUTCDailyRange(range)
+  if (range === '1y' || range === '3y') {
+    return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric', ...(utc ? { timeZone: 'UTC' } : {}) }).format(d)
+  }
+  if (range === '30d' || range === '90d' || range === '180d') {
+    return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', ...(utc ? { timeZone: 'UTC' } : {}) }).format(d)
   }
   return new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(d)
 }
@@ -311,13 +335,22 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
   const pagePath = buildSmoothSparklinePaths(pageVals)
   const errPath = buildSmoothSparklinePaths(errVals)
 
-  const peakUnit = report.bucket_seconds <= 3600 ? '/h' : report.bucket_seconds <= 21600 ? '/6h' : '/d'
+  const peakUnit =
+    report.bucket_seconds <= 3600
+      ? '/h'
+      : report.bucket_seconds <= 21600
+        ? '/6h'
+        : report.bucket_seconds >= 604800
+          ? '/w'
+          : '/d'
   const bucketLabel =
     report.bucket_seconds <= 3600
       ? et.bucketMeta.hourly
       : report.bucket_seconds <= 21600
         ? et.bucketMeta.sixHourly
-        : et.bucketMeta.daily
+        : report.bucket_seconds >= 604800
+          ? et.bucketMeta.weekly
+          : et.bucketMeta.daily
   const metaParts = [bucketLabel]
   if (report.ingress_nodes > 0) metaParts.push(et.bucketMeta.nodes(report.ingress_nodes))
 
@@ -756,55 +789,66 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
             {/* 3. Top Referrers */}
             <div className="min-w-0">
-              <div className="mb-2 flex h-8 items-center justify-between">
-                <h2 className="text-sm font-medium text-title">{et.cards.topReferrers}</h2>
-                <span className="font-desc text-xs text-helper">{et.cards.topReferrersCol}</span>
+              <div className="mb-2 flex h-8 items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <h2 className="truncate text-sm font-medium text-title">{et.cards.topReferrers}</h2>
+                  <span className="hidden shrink-0 whitespace-nowrap rounded-full bg-fill px-1.5 py-0.5 font-mono text-[11px] font-medium text-subtitle lg:inline-flex">
+                    HTTP Referer
+                  </span>
+                </div>
+                <span className="shrink-0 font-desc text-xs text-helper">{et.cards.topReferrersCol}</span>
               </div>
               {shownRefs.length === 0 && refsOther === 0 ? (
-                <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
+                <div className="py-3">
+                  <p className="font-desc text-xs text-helper">{et.cards.empty}</p>
+                  <p className="mt-1 font-desc text-xs text-description">{et.cards.topReferrersHint}</p>
+                </div>
               ) : (
-                <ul className="flex flex-col gap-1">
-                  {shownRefs.map((row) => {
-                    const isDirect = row.key === '(direct)'
-                    return (
-                      <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                <>
+                  <ul className="flex flex-col gap-1">
+                    {shownRefs.map((row) => {
+                      const isDirect = row.key === '(direct)'
+                      return (
+                        <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                          <span
+                            aria-hidden
+                            className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
+                            style={{ width: `${maxRef > 0 ? Math.max(3, (row.count / maxRef) * 100) : 0}%` }}
+                          />
+                          <span
+                            className={cn('relative min-w-0 truncate text-title', isDirect ? 'text-[13px]' : 'font-mono text-[12.5px]')}
+                            title={isDirect ? et.cards.direct : row.key}
+                          >
+                            {isDirect ? et.cards.direct : row.key}
+                          </span>
+                          <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
+                            <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
+                            <span className="min-w-10 text-right font-mono text-xs text-description">
+                              {formatShare(row.count, totalRefBreakdown)}
+                            </span>
+                          </span>
+                        </li>
+                      )
+                    })}
+                    {refsOther > 0 && (
+                      <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
                         <span
                           aria-hidden
-                          className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
-                          style={{ width: `${maxRef > 0 ? Math.max(3, (row.count / maxRef) * 100) : 0}%` }}
+                          className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                          style={{ width: `${maxRef > 0 ? Math.max(3, (refsOther / maxRef) * 100) : 0}%` }}
                         />
-                        <span
-                          className={cn('relative min-w-0 truncate text-title', isDirect ? 'text-[13px]' : 'font-mono text-[12.5px]')}
-                          title={isDirect ? et.cards.direct : row.key}
-                        >
-                          {isDirect ? et.cards.direct : row.key}
-                        </span>
+                        <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
                         <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
-                          <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
-                          <span className="min-w-10 text-right font-mono text-xs text-description">
-                            {formatShare(row.count, totalRefBreakdown)}
+                          <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(refsOther, lang)}</span>
+                          <span className="min-w-10 text-right font-mono text-xs text-helper">
+                            {formatShare(refsOther, totalRefBreakdown)}
                           </span>
                         </span>
                       </li>
-                    )
-                  })}
-                  {refsOther > 0 && (
-                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
-                      <span
-                        aria-hidden
-                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
-                        style={{ width: `${maxRef > 0 ? Math.max(3, (refsOther / maxRef) * 100) : 0}%` }}
-                      />
-                      <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
-                      <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
-                        <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(refsOther, lang)}</span>
-                        <span className="min-w-10 text-right font-mono text-xs text-helper">
-                          {formatShare(refsOther, totalRefBreakdown)}
-                        </span>
-                      </span>
-                    </li>
-                  )}
-                </ul>
+                    )}
+                  </ul>
+                  <p className="mt-2 font-desc text-xs text-description">{et.cards.topReferrersHint}</p>
+                </>
               )}
             </div>
 

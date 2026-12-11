@@ -1,4 +1,5 @@
 import { request } from './api'
+import type { WAFTrendResponse } from './types'
 import { wafLogsQuery, type PlatformWAFEvents, type WAFLogFilters } from './waf-logs'
 
 export type WAFFailure = 'inherit' | 'open' | 'closed'
@@ -38,6 +39,8 @@ export const wafAPI = {
  project: (org: string, project: string) => request<WAFProjectView>(root(org, project)),
  putProject: (org: string, project: string, body: Partial<WAFSettings>) => request<WAFProjectView>(root(org, project), { method: 'PUT', body }),
  stats: (org:string,project:string) => request<{total:number;blocked:number;logged:number}>(`${root(org,project)}/stats`),
+ trend: (org: string, project: string, range: '7d' | '30d' | '90d' | '180d' | '1y' | '3y' = '30d') =>
+  request<WAFTrendResponse>(`${root(org, project)}/trend`, { query: { range } }),
  presets: (org: string, project: string) => request<{ items: WAFPreset[] }>(`${root(org, project)}/presets`),
  applyPreset: (org: string, project: string, preset: string, body: { params?: Record<string, string[]>; action?: WAFRuleAction }) => request<{ rules: WAFRule[] }>(`${root(org, project)}/presets/${encodeURIComponent(preset)}/apply`, { method: 'POST', body }),
  createRule: (org: string, project: string, body: WAFRuleInput) => request<WAFRule>(`${root(org, project)}/rules`, { method: 'POST', body }),

@@ -2,6 +2,7 @@ import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ShieldCheck } from 'lucide-react'
 import { useT } from '@/i18n'
+import { useTelemetryText } from '@/i18n/telemetry'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, wafStateTone, WAF_RULES_ONLY, type WAFPlatformView, type WAFProjectView, type WAFEnvironment } from '@/lib/waf'
 import { cn } from '@/lib/utils'
@@ -16,8 +17,9 @@ import { TabCount } from './ui/tabs'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { Field, Input, NativeSelect } from './ui/input'
-import { Callout, toast } from './ui/feedback'
+import { Callout, Skeleton, toast } from './ui/feedback'
 import { WAFRules } from './waf-rules'
+import { ColdArchivePanel } from './cold-archive-panel'
 import { isCustomRuleCode } from '@/lib/waf-rules'
 
 function Choice({ label, value, onChange, disabled, children }: { label: string; value: string; onChange: (s: string) => void; disabled?: boolean; children: React.ReactNode }) {
@@ -121,11 +123,14 @@ export function ProjectWAFSettings({ org, project }: { org: string; project: str
 }
 
 function ProjectForm({ org, project, view }: { org: string; project: string; view: WAFProjectView }) {
-  const T = useT(), t = T.extensions.waf.project, qc = useQueryClient(), writable = can(useOrgRole(org), 'member')
+  const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), qc = useQueryClient(), writable = can(useOrgRole(org), 'member')
   const [draft, setDraft] = React.useState(view.settings)
   const [rule, setRule] = React.useState(''), [path, setPath] = React.useState(''), [target, setTarget] = React.useState('')
   const [requestID, setRequestID] = React.useState(''), [before, setBefore] = React.useState('')
+  const [trendRange, setTrendRange] = React.useState<'7d' | '30d' | '90d' | '180d' | '1y' | '3y'>('30d')
+  const [tab, setTab] = React.useState<'protection' | 'rules' | 'exclusions' | 'events'>('protection')
   const stats = useQuery({ queryKey: ['waf-stats', org, project], queryFn: () => wafAPI.stats(org, project), refetchInterval: 10000 })
+  const trend = useQuery({ queryKey: ['waf-trend', org, project, trendRange], queryFn: () => wafAPI.trend(org, project, trendRange), enabled: tab === 'events', refetchInterval: 60000 })
   const events = useQuery({ queryKey: ['waf-events', org, project, requestID, before], queryFn: () => wafAPI.events(org, project, requestID, before), refetchInterval: 10000 })
   const services = useQuery(queries.services(org, project))
   const envs = useQuery(queries.environments(org, project))
@@ -134,7 +139,6 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const save = useMutation({ mutationFn: () => { const { rules: _rules, next_rule_code: _next, ...rest } = draft; return wafAPI.putProject(org, project, rest) }, onSuccess: v => { qc.setQueryData(['project-waf', org, project], v); setDraft(v.settings); toast(v.routes_warning || t.saved) }, onError: e => toastError(T, e) })
   const ruleBad = rule !== '' && !/^9\d{5}$/.test(rule)
   const full = draft.exclusions.length >= 200
-  const [tab, setTab] = React.useState<'protection' | 'rules' | 'exclusions' | 'events'>('protection')
   const [focusCode, setFocusCode] = React.useState<number>()
   const ruleCount = view.settings.rules?.length ?? 0
   const ruleName = (code: number) => view.settings.rules?.find(r => r.code === code)?.name
@@ -206,6 +210,100 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
         </section>}
 
         {tab === 'events' && <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-3 rounded-lg bg-fill-weak p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-medium text-subtitle">{telT.wafTrendTitle}</span>
+              <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
+                <Segmented
+                  size="sm"
+                  aria-label={telT.wafTrendTitle}
+                  value={trendRange}
+                  onChange={setTrendRange}
+                  options={(['7d', '30d', '90d', '180d', '1y', '3y'] as const).map((r) => ({
+                    value: r,
+                    label: T.edgeTraffic.ranges[r] ?? T.metrics.range[r as keyof typeof T.metrics.range] ?? r,
+                  }))}
+                />
+              </div>
+            </div>
+            {(() => {
+              if (trend.isPending) {
+                return <Skeleton className="h-20 w-full rounded" />
+              }
+              if (trend.isError) {
+                return <ErrorState error={trend.error} onRetry={() => trend.refetch()} />
+              }
+              const totals = (trend.data?.items ?? []).filter((d) => d.rule_id === 0)
+              const byDay = new Map<string, { blocked: number; logged: number }>()
+              for (const row of totals) {
+                const key = row.day.slice(0, 10)
+                const cur = byDay.get(key) ?? { blocked: 0, logged: 0 }
+                if (row.action === 'block') cur.blocked += row.count
+                else cur.logged += row.count
+                byDay.set(key, cur)
+              }
+              const days = [...byDay.entries()].sort(([a], [b]) => a.localeCompare(b))
+              if (days.length === 0) {
+                return <p className="font-desc text-xs text-description">{telT.wafTrendEmpty}</p>
+              }
+              const sumBlocked = days.reduce((s, [, v]) => s + v.blocked, 0)
+              const sumLogged = days.reduce((s, [, v]) => s + v.logged, 0)
+              const bars: Array<[string, { blocked: number; logged: number; label: string }]> =
+                days.length > 120
+                  ? (() => {
+                      const byWeek = new Map<string, { blocked: number; logged: number }>()
+                      for (const [day, v] of days) {
+                        const d = new Date(`${day}T00:00:00Z`)
+                        let wk = day
+                        if (!Number.isNaN(d.getTime())) {
+                          d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7))
+                          wk = d.toISOString().slice(0, 10)
+                        }
+                        const cur = byWeek.get(wk) ?? { blocked: 0, logged: 0 }
+                        cur.blocked += v.blocked
+                        cur.logged += v.logged
+                        byWeek.set(wk, cur)
+                      }
+                      return [...byWeek.entries()]
+                        .sort(([a], [b]) => a.localeCompare(b))
+                        .map(([wk, v]) => [wk, { ...v, label: telT.wafTrendWeek(wk) }])
+                    })()
+                  : days.map(([day, v]) => [day, { ...v, label: day }])
+              const maxBar = Math.max(1, ...bars.map(([, v]) => v.blocked + v.logged))
+              return (
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap gap-4 font-desc text-xs tabular-nums text-description">
+                    <span>{telT.wafTrendBlocked}: <strong className="text-danger-fg">{sumBlocked.toLocaleString()}</strong></span>
+                    <span>{telT.wafTrendLogged}: <strong className="text-title">{sumLogged.toLocaleString()}</strong></span>
+                  </div>
+                  <div
+                    role="img"
+                    className={cn(
+                      'flex h-16 items-end overflow-hidden rounded bg-surface px-1 pt-1',
+                      bars.length > 90 ? 'gap-0' : 'gap-px',
+                    )}
+                    aria-label={telT.wafTrendTitle}
+                  >
+                    {bars.map(([key, v]) => {
+                      const total = v.blocked + v.logged
+                      const hPct = Math.max(6, Math.round((total / maxBar) * 100))
+                      return (
+                        <div
+                          key={key}
+                          className="flex min-w-0 flex-1 flex-col justify-end"
+                          style={{ height: `${hPct}%` }}
+                          title={`${v.label}: ${telT.wafTrendBlocked} ${v.blocked.toLocaleString()}, ${telT.wafTrendLogged} ${v.logged.toLocaleString()}`}
+                        >
+                          {v.blocked > 0 && <div className="w-full bg-danger/80" style={{ flex: v.blocked }} />}
+                          {v.logged > 0 && <div className="w-full bg-info/60" style={{ flex: v.logged }} />}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })()}
+          </div>
           <p className="font-desc text-sm text-description">{t.eventsDescription} {stats.data && t.retained(stats.data.total, stats.data.blocked, stats.data.logged)}</p>
           <Field label={t.filter} htmlFor="waf-request-id"><Input id="waf-request-id" className="font-mono" value={requestID} onChange={e => { setRequestID(e.target.value); setBefore('') }} /></Field>
           {events.isError && <ErrorState error={events.error} onRetry={() => events.refetch()} />}
@@ -226,6 +324,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
               : writable && <Button key={m.rule_id} type="button" size="sm" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}</Button>)}</div>}
           </li>)}</ul>
           {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
+          <ColdArchivePanel org={org} dataset="waf-events" />
         </div>}
       </CardBody>
       {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={cn(SEC_FOOT, 'justify-end')}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}

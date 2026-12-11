@@ -67,7 +67,7 @@ PostgreSQL they are refused with a message, not half done:
 
 | Feature | With PostgreSQL |
 |---|---|
-| Scheduled control-plane backups (`--dr-*`), `berth-panel backup` | refused; use `pg_dump` or your provider's backups, and back up `master.key` and `ca/` from the data directory yourself (the database alone cannot be decrypted without `master.key`) |
+| Scheduled control-plane backups (`--dr-*`), `berth-panel backup` | refused; use `pg_dump` or your provider's backups, and back up `master.key` and `ca/` from the data directory yourself (the database alone cannot be decrypted without `master.key`). For the local 3-year tiered telemetry shards under `<DataDir>/telemetry/` and `<DataDir>/otel/`, use `berth-panel telemetry-backup` and `berth-panel telemetry-restore` (same XChaCha20-Poly1305 encryption, no `berth.db` required), and `berth-panel archive` for optional Parquet cold archives |
 | `berth-panel restore` | works as before for archives made on SQLite panels (it writes a new SQLite data directory); there is no archive of a PostgreSQL panel |
 | `--standby`, `berth-panel retire`, `berth-panel move-headscale` | refused (they fence, validate or read `berth.db`) |
 | Panel move to another node (Settings) | refused with the reason in the panel; run a panel on the new machine against the same database after stopping this one |

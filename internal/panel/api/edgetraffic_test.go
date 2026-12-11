@@ -212,7 +212,7 @@ func TestBuildEdgeTrafficReportDeterministicNonEvictingTopK(t *testing.T) {
 	}
 
 	for run := 0; run < 20; run++ {
-		rep := buildEdgeTrafficReport("30d", from, to, 24*time.Hour, byHour, nil)
+		rep := buildEdgeTrafficReport("30d", from, to, 24*time.Hour, byHour, nil, nil)
 		if len(rep.TopPages) != core.EdgeTrafficMaxPages {
 			t.Fatalf("run %d: expected %d top pages, got %d", run, core.EdgeTrafficMaxPages, len(rep.TopPages))
 		}
@@ -229,7 +229,7 @@ func TestResolveEdgeTrafficWindowSubHourTimezone(t *testing.T) {
 	// 2026-12-08 18:15 UTC == 2026-12-08 23:45 IST (UTC+05:30, tz_offset=+330).
 	now := time.Date(2026, 12, 8, 18, 15, 0, 0, time.UTC)
 	curHour := now.Truncate(time.Hour)
-	from, to, bucketDur, ok := resolveEdgeTrafficWindow(now, "30d", 330)
+	from, to, bucketDur, _, ok := resolveEdgeTrafficWindow(now, "30d", 330)
 	if !ok || bucketDur != 24*time.Hour {
 		t.Fatalf("unexpected window result: ok=%v bucket=%v", ok, bucketDur)
 	}
@@ -240,5 +240,134 @@ func TestResolveEdgeTrafficWindowSubHourTimezone(t *testing.T) {
 	lastBucketStart := to.Add(-24 * time.Hour).In(ist)
 	if lastBucketStart.Year() != 2026 || lastBucketStart.Month() != time.December || lastBucketStart.Day() != 8 {
 		t.Fatalf("expected final 30d bucket on local 2026-12-08 IST, got %v", lastBucketStart)
+	}
+}
+
+func TestBuildEdgeTrafficReportFoldsHistoricalSelfAndWWWReferrers(t *testing.T) {
+	from := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	byHour := map[int64]core.EdgeTrafficBucket{
+		from.Unix(): {
+			Hour:     from,
+			Requests: 100,
+			Pages:    100,
+			TopReferrers: []core.EdgeTrafficCount{
+				{Key: "(direct)", Count: 30},
+				{Key: "www.fluxaipro.art", Count: 25},
+				{Key: "preview.fluxaipro.art", Count: 10},
+				{Key: "FLUXAIPRO.ART:443", Count: 5},
+				{Key: "www.bing.com", Count: 12},
+				{Key: "bing.com", Count: 8},
+				{Key: "weixin110.qq.com", Count: 10},
+			},
+		},
+	}
+	selfHosts := map[string]struct{}{
+		"fluxaipro.art":         {},
+		"preview.fluxaipro.art": {},
+	}
+	rep := buildEdgeTrafficReport("24h", from, to, time.Hour, byHour, nil, selfHosts)
+	got := map[string]int64{}
+	var sum int64
+	for _, r := range rep.TopReferrers {
+		got[r.Key] = r.Count
+		sum += r.Count
+	}
+	if sum+rep.TopReferrersOther != 100 {
+		t.Fatalf("referrer conservation failed: sum=%d other=%d, want 100", sum, rep.TopReferrersOther)
+	}
+	if got["(direct)"] != 70 || got["bing.com"] != 20 || got["weixin110.qq.com"] != 10 || len(got) != 3 {
+		t.Fatalf("unexpected folded referrers: %+v", got)
+	}
+}
+
+func TestEdgeTrafficAPIFoldsServiceDomainsBeforeMergeTruncation(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	ctx := context.Background()
+	now := h.s.now().UTC()
+	curHour := now.Truncate(time.Hour)
+
+	// Bind apex + www on prod and preview domain on preview env of the same service.
+	for _, dom := range []*core.Domain{
+		{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "example.art"},
+		{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "www.example.art"},
+		{ServiceID: w.svc, EnvironmentID: w.preview, Hostname: "preview.example.art"},
+	} {
+		if err := h.db.Org(w.orgA).CreateDomain(ctx, dom); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed 28 distinct external referrers plus historical self-referrers in persisted storage,
+	// and a pending delta containing www.-prefixed variants + another self-referrer. Without
+	// pre-merge folding, merging would exceed EdgeTrafficMaxReferrers (30) and evict valid hosts.
+	storedRefs := []core.EdgeTrafficCount{
+		{Key: "(direct)", Count: 10},
+		{Key: "www.example.art", Count: 15},
+		{Key: "preview.example.art", Count: 5},
+	}
+	var totalPages int64 = 30
+	for i := 1; i <= 26; i++ {
+		storedRefs = append(storedRefs, core.EdgeTrafficCount{Key: fmt.Sprintf("ref%02d.example.org", i), Count: 2})
+		totalPages += 2
+	}
+	if err := h.db.Org(w.orgA).MergeEdgeTraffic(ctx, []core.EdgeTrafficBucket{{
+		ServiceID:     w.svc,
+		EnvironmentID: w.prod,
+		Hour:          curHour,
+		Requests:      totalPages,
+		Pages:         totalPages,
+		Status2xx:     totalPages,
+		TopReferrers:  storedRefs,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	pendingRefs := []core.EdgeTrafficCount{
+		{Key: "EXAMPLE.ART:443", Count: 4},
+		{Key: "www.ref01.example.org", Count: 3},
+		{Key: "www.ref27.example.org", Count: 1},
+		{Key: "ref28.example.org", Count: 1},
+	}
+	h.s.d.EdgeTraffic = fakePendingTraffic{
+		buckets: []core.EdgeTrafficBucket{{
+			OrgID:         w.orgA,
+			ServiceID:     w.svc,
+			EnvironmentID: w.prod,
+			Hour:          curHour,
+			Requests:      9,
+			Pages:         9,
+			Status2xx:     9,
+			TopReferrers:  pendingRefs,
+		}},
+	}
+
+	var report core.EdgeTrafficReport
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/services/"+w.svc+"/edge-traffic?range=today", nil, &report)
+
+	got := map[string]int64{}
+	var sum int64
+	for _, r := range report.TopReferrers {
+		got[r.Key] = r.Count
+		sum += r.Count
+	}
+	if report.TopReferrersOther != 0 {
+		t.Fatalf("expected 0 overflow after pre-merge folding (29 total unique referrers <= 30), got other=%d", report.TopReferrersOther)
+	}
+	if sum != totalPages+9 {
+		t.Fatalf("referrer sum=%d, want %d", sum, totalPages+9)
+	}
+	if got["(direct)"] != 34 {
+		t.Fatalf("(direct)=%d, want 34 (10 + 15 + 5 + 4)", got["(direct)"])
+	}
+	if got["ref01.example.org"] != 5 || got["ref27.example.org"] != 1 || got["ref28.example.org"] != 1 {
+		t.Fatalf("expected normalized external referrers preserved, got ref01=%d ref27=%d ref28=%d",
+			got["ref01.example.org"], got["ref27.example.org"], got["ref28.example.org"])
+	}
+	for _, forbidden := range []string{"example.art", "www.example.art", "preview.example.art", "www.ref01.example.org", "www.ref27.example.org"} {
+		if _, exists := got[forbidden]; exists {
+			t.Fatalf("unexpected unfolded/self referrer %q in report", forbidden)
+		}
 	}
 }
