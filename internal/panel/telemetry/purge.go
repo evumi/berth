@@ -166,6 +166,18 @@ func (s *Store) deleteScopeData(ctx context.Context, orgID, orgSlug, projectID s
 	return firstErr
 }
 
+const purgeChunkSize = 500
+
+func forEachPurgeChunk(ids []string, fn func(chunk []string) error) error {
+	for start := 0; start < len(ids); start += purgeChunkSize {
+		end := min(start+purgeChunkSize, len(ids))
+		if err := fn(ids[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func purgeOrgHotDB(ctx context.Context, db *sql.DB, projectID string, serviceIDs []string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -174,19 +186,24 @@ func purgeOrgHotDB(ctx context.Context, db *sql.DB, projectID string, serviceIDs
 	defer func() { _ = tx.Rollback() }()
 
 	if len(serviceIDs) > 0 {
-		ph := sqlPlaceholders(len(serviceIDs))
-		args := toAnySlice(serviceIDs)
-		for _, tbl := range []string{
-			"metrics_1m",
-			"service_metrics_1h",
-			"http_metrics_1m",
-			"http_metrics_1h",
-			"edge_traffic_hourly",
-			"waf_events",
-		} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE service_id IN (`+ph+`)`, args...); err != nil {
-				return err
+		if err := forEachPurgeChunk(serviceIDs, func(chunk []string) error {
+			ph := sqlPlaceholders(len(chunk))
+			args := toAnySlice(chunk)
+			for _, tbl := range []string{
+				"metrics_1m",
+				"service_metrics_1h",
+				"http_metrics_1m",
+				"http_metrics_1h",
+				"edge_traffic_hourly",
+				"waf_events",
+			} {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE service_id IN (`+ph+`)`, args...); err != nil {
+					return err
+				}
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	if projectID != "" {
@@ -199,22 +216,35 @@ func purgeOrgHotDB(ctx context.Context, db *sql.DB, projectID string, serviceIDs
 
 func orgYearHasScopeRows(ctx context.Context, db *sql.DB, projectID string, serviceIDs []string) (bool, error) {
 	if len(serviceIDs) > 0 {
-		ph := sqlPlaceholders(len(serviceIDs))
-		args := toAnySlice(serviceIDs)
-		for _, tbl := range []string{
-			"edge_traffic_daily",
-			"service_metrics_1d",
-			"http_metrics_1d",
-			"waf_daily_stats",
-		} {
-			var one int
-			err := db.QueryRowContext(ctx, `SELECT 1 FROM `+tbl+` WHERE service_id IN (`+ph+`) LIMIT 1`, args...).Scan(&one)
-			if err == nil {
-				return true, nil
+		found := false
+		if err := forEachPurgeChunk(serviceIDs, func(chunk []string) error {
+			if found {
+				return nil
 			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return false, err
+			ph := sqlPlaceholders(len(chunk))
+			args := toAnySlice(chunk)
+			for _, tbl := range []string{
+				"edge_traffic_daily",
+				"service_metrics_1d",
+				"http_metrics_1d",
+				"waf_daily_stats",
+			} {
+				var one int
+				err := db.QueryRowContext(ctx, `SELECT 1 FROM `+tbl+` WHERE service_id IN (`+ph+`) LIMIT 1`, args...).Scan(&one)
+				if err == nil {
+					found = true
+					return nil
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 			}
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
 		}
 	}
 	if projectID != "" {
@@ -232,17 +262,22 @@ func orgYearHasScopeRows(ctx context.Context, db *sql.DB, projectID string, serv
 
 func purgeOrgYearTx(ctx context.Context, tx *sql.Tx, projectID string, serviceIDs []string) error {
 	if len(serviceIDs) > 0 {
-		ph := sqlPlaceholders(len(serviceIDs))
-		args := toAnySlice(serviceIDs)
-		for _, tbl := range []string{
-			"edge_traffic_daily",
-			"service_metrics_1d",
-			"http_metrics_1d",
-			"waf_daily_stats",
-		} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE service_id IN (`+ph+`)`, args...); err != nil {
-				return err
+		if err := forEachPurgeChunk(serviceIDs, func(chunk []string) error {
+			ph := sqlPlaceholders(len(chunk))
+			args := toAnySlice(chunk)
+			for _, tbl := range []string{
+				"edge_traffic_daily",
+				"service_metrics_1d",
+				"http_metrics_1d",
+				"waf_daily_stats",
+			} {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE service_id IN (`+ph+`)`, args...); err != nil {
+					return err
+				}
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	if projectID != "" {

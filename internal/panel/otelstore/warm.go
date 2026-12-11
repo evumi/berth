@@ -729,7 +729,9 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 			}
 		}
 
-		hourlyRows, err := queryREDRows(ctx, mdb, "service_red_1h", 3600, serviceID, envID, from, to)
+		// Query full UTC day boundaries so dirty boundary days on mid-day from/to are never truncated.
+		hourlyRows, err := queryREDRows(ctx, mdb, "service_red_1h", 3600, serviceID, envID,
+			time.Unix(fromDay, 0).UTC(), time.Unix(toDay+daySec-1, 0).UTC())
 		if err != nil {
 			return nil, err
 		}
@@ -837,6 +839,61 @@ func (h *orgHandle) queryIssueBuckets1d(ctx context.Context, tdb *sql.DB, orgID,
 		out = append(out, core.OTelErrorBucket{Bucket: time.Unix(d, 0).UTC(), Count: byDay[d]})
 	}
 	return out, nil
+}
+
+// ExpireWarmOverBytes evicts the oldest completed prior-year otel/<slug>/stats-<YYYY>.db shards
+// when an organization's OTel warm footprint exceeds maxBytes. The active current year is preserved.
+func (s *Store) ExpireWarmOverBytes(ctx context.Context, orgID, orgSlug string, maxBytes int64, now time.Time) ([]int, error) {
+	if maxBytes < 0 {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return nil, err
+	}
+	defer release()
+
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	years, err := telemetry.ListShardYears(h.dir)
+	if err != nil || len(years) == 0 {
+		return nil, err
+	}
+	var total int64
+	sizes := make(map[int]int64, len(years))
+	for _, y := range years {
+		sz := telemetry.DBDiskBytes(filepath.Join(h.dir, telemetry.YearFileName(y)))
+		sizes[y] = sz
+		total += sz
+	}
+	if total <= maxBytes {
+		return nil, nil
+	}
+	curYear := now.Year()
+	var removed []int
+	for _, y := range years {
+		if total <= maxBytes || y >= curYear {
+			break
+		}
+		h.dbMu.Lock()
+		_ = h.closeYearLocked(y)
+		h.dbMu.Unlock()
+		p := filepath.Join(h.dir, telemetry.YearFileName(y))
+		_ = os.Remove(p + "-wal")
+		_ = os.Remove(p + "-shm")
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		total -= sizes[y]
+		removed = append(removed, y)
+	}
+	return removed, nil
 }
 
 func (h *orgHandle) deleteIssueWarmBucketsLocked(ctx context.Context, issueID string, now time.Time) {

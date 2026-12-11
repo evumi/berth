@@ -314,7 +314,16 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 		_ = rows.Close()
 	}
 
-	// Fold unrolled / dirty / current-day hours from hot.db.
+	// Track days covered by warm yearly shards separately from byDay so unbacked past days
+	// (e.g. evicted shards or sealed late arrivals) fold ALL 24 hours from hot.db instead of
+	// stopping after hour 1.
+	warmCovered := make(map[int64]bool, len(byDay))
+	for d := range byDay {
+		warmCovered[d] = true
+	}
+
+	// Fold unrolled / dirty / current-day hours from hot.db over full UTC day boundaries so
+	// dirty boundary days are never truncated by mid-day from/to timestamps.
 	hdb, err := h.getHotDB(ctx, false, now)
 	if err != nil {
 		return nil, err
@@ -324,11 +333,12 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 		dirty := loadDirtyDays(ctx, hdb, "edge_daily")
 		for d := range dirty {
 			delete(byDay, d)
+			delete(warmCovered, d)
 		}
 		rows, err := hdb.QueryContext(ctx, `SELECT hour_unix,`+edgeTrafficCols+`
 			FROM edge_traffic_hourly
 			WHERE service_id = ? AND environment_id = ? AND hour_unix >= ? AND hour_unix < ?
-			ORDER BY hour_unix ASC`, serviceID, envID, from.UTC().Unix(), to.UTC().Unix())
+			ORDER BY hour_unix ASC`, serviceID, envID, fromDay, toDay)
 		if err != nil {
 			return nil, err
 		}
@@ -339,7 +349,7 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 				return nil, err
 			}
 			day := (hb.Hour.UTC().Unix() / daySec) * daySec
-			if _, exists := byDay[day]; exists && day < watermark && !dirty[day] {
+			if warmCovered[day] && day < watermark && !dirty[day] {
 				continue
 			}
 			hb.Hour = time.Unix(day, 0).UTC()

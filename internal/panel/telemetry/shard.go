@@ -251,22 +251,25 @@ func OpenWritableShard(ctx context.Context, path string, expected ShardMeta, cre
 	db.SetMaxIdleConns(1)
 
 	if !existed {
-		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		failNew := func(cause error) (*sql.DB, error) {
 			_ = db.Close()
-			return nil, fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err)
+			_ = os.Remove(path)
+			_ = os.Remove(path + "-wal")
+			_ = os.Remove(path + "-shm")
+			return nil, cause
+		}
+		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+			return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
 		}
 		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
 		}
 		if _, err := db.ExecContext(ctx, telemetryMetaDDL); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("init meta on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("init meta on %s: %w", filepath.Base(path), err))
 		}
 		if initSchema != nil {
 			if err := initSchema(ctx, db); err != nil {
-				_ = db.Close()
-				return nil, fmt.Errorf("init schema on %s: %w", filepath.Base(path), err)
+				return failNew(fmt.Errorf("init schema on %s: %w", filepath.Base(path), err))
 			}
 		}
 		ver := expected.SchemaVersion
@@ -276,8 +279,7 @@ func OpenWritableShard(ctx context.Context, path string, expected ShardMeta, cre
 		if _, err := db.ExecContext(ctx, `INSERT INTO telemetry_meta(scope, org_id, shard_kind, shard_year, schema_version, sealed, sealed_at, created_at)
 			VALUES (?, ?, ?, ?, ?, 0, 0, ?)`,
 			expected.Scope, expected.OrgID, expected.ShardKind, expected.ShardYear, ver, now.Unix()); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("write telemetry_meta on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("write telemetry_meta on %s: %w", filepath.Base(path), err))
 		}
 		_ = os.Chmod(path, 0o600)
 		return db, nil
@@ -581,6 +583,7 @@ func PurgeSealedShard(
 		return closeErr(fmt.Errorf("vacuum purge %s: %w", filepath.Base(path), err))
 	}
 	if err := db.Close(); err != nil {
+		restoreSealed()
 		return err
 	}
 	_ = os.Remove(path + "-wal")

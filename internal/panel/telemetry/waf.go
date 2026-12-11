@@ -499,16 +499,22 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 		if coldWatermarkSec > 0 && cutoffSec > coldWatermarkSec {
 			cutoffSec = coldWatermarkSec
 		}
+		// Bound the 100k row cap to already-rolled days (< wm) so unrolled current-day events
+		// are never dropped before rollupWAFDailyLocked summarizes them.
 		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events
-			WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`,
-			cutoffSec*1e9).Scan(&maxDeletedNS)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`, cutoffSec*1e9); err != nil {
+			WHERE at < ?
+			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
+			cutoffSec*1e9, wm*1e9).Scan(&maxDeletedNS)
+		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events
+			WHERE at < ?
+			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
+			cutoffSec*1e9, wm*1e9); err != nil {
 			return err
 		}
 	}
 	prunedSec := cutoffSec
 	if maxDeletedNS > 0 && maxDeletedNS/1e9+1 > prunedSec {
-		prunedSec = maxDeletedNS/1e9 + 1
+		prunedSec = min(maxDeletedNS/1e9+1, wm)
 	}
 	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); prunedSec > prev {
 		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", prunedSec, now)

@@ -81,6 +81,12 @@ type OTelWarmRoller interface {
 	RollupWarm(ctx context.Context, orgID, orgSlug string, now time.Time) error
 }
 
+// OTelWarmEvictor is optionally satisfied by OTelUsage (*otelstore.Store) so WarmMaxMBPerOrg
+// enforces the combined telemetry + OTel warm quota per organization.
+type OTelWarmEvictor interface {
+	ExpireWarmOverBytes(ctx context.Context, orgID, orgSlug string, maxBytes int64, now time.Time) ([]int, error)
+}
+
 // ColdArchiveHook is optionally attached by Phase 4's coldarchive.Manager to enforce
 // Archive-Before-Prune watermarks, report cold usage, and purge deleted services/projects.
 type ColdArchiveHook interface {
@@ -525,6 +531,7 @@ func (m *Manager) PrepareBackup(ctx context.Context) error {
 	otelRoller, _ := m.cfg.OTelUsage.(OTelWarmRoller)
 	for _, o := range orgs {
 		if prepCtx.Err() != nil {
+			errs = append(errs, prepCtx.Err())
 			break
 		}
 		if ValidateOrgSlug(o.Slug) != nil {
@@ -664,11 +671,27 @@ func (m *Manager) SweepAll(ctx context.Context) {
 			m.cfg.Log.Warn("telemetry expire org shards", "org", o.ID, "err", err)
 		}
 		if cfg.WarmMaxMBPerOrg > 0 {
-			if evicted, err := m.cfg.Store.ExpireWarmOverBytes(ctx, o.ID, o.Slug, int64(cfg.WarmMaxMBPerOrg)<<20, now); err != nil {
+			maxWarmBytes := int64(cfg.WarmMaxMBPerOrg) << 20
+			var otelWarm int64
+			if m.cfg.OTelUsage != nil {
+				otelWarm = m.cfg.OTelUsage.OrgWarmBytes(o.Slug)
+			}
+			telBudget := max(maxWarmBytes-otelWarm, 0)
+			if evicted, err := m.cfg.Store.ExpireWarmOverBytes(ctx, o.ID, o.Slug, telBudget, now); err != nil {
 				m.cfg.Log.Warn("telemetry warm quota eviction failed", "org", o.ID, "err", err)
 			} else if len(evicted) > 0 {
 				m.cfg.Log.Warn("telemetry evicted oldest warm year shards due to warm_max_mb_per_org quota",
 					"org", o.ID, "years", evicted, "max_mb", cfg.WarmMaxMBPerOrg)
+			}
+			if evictor, ok := m.cfg.OTelUsage.(OTelWarmEvictor); ok && evictor != nil {
+				telUsage, _ := m.cfg.Store.OrgUsage(ctx, o.ID, o.Slug)
+				otelBudget := max(maxWarmBytes-telUsage.WarmBytes, 0)
+				if evicted, err := evictor.ExpireWarmOverBytes(ctx, o.ID, o.Slug, otelBudget, now); err != nil {
+					m.cfg.Log.Warn("otel warm quota eviction failed", "org", o.ID, "err", err)
+				} else if len(evicted) > 0 {
+					m.cfg.Log.Warn("otel evicted oldest warm year shards due to warm_max_mb_per_org quota",
+						"org", o.ID, "years", evicted, "max_mb", cfg.WarmMaxMBPerOrg)
+				}
 			}
 		}
 	}

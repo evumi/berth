@@ -243,13 +243,19 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 		s.mu.Unlock()
 		break
 	}
-	defer func() {
+	releaseBarrier := func() {
 		s.mu.Lock()
 		if s.opening[orgSlug] == barrier {
 			delete(s.opening, orgSlug)
 		}
 		close(barrier.done)
 		s.mu.Unlock()
+	}
+	barrierHandedOff := false
+	defer func() {
+		if !barrierHandedOff {
+			releaseBarrier()
+		}
 	}()
 	if closeNow != nil {
 		_ = closeNow.closeDBs()
@@ -258,6 +264,13 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
+			// Keep the opening barrier active until the evicted handle actually finishes closing,
+			// preventing a second orgHandle from opening concurrently on the same SQLite files.
+			barrierHandedOff = true
+			go func() {
+				<-waitCh
+				releaseBarrier()
+			}()
 			return ctx.Err()
 		}
 	}
@@ -945,6 +958,8 @@ func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string) (core.Telem
 
 // SystemUsage reports system/ hot and warm disk bytes and existing shard years.
 func (s *Store) SystemUsage() (hotBytes, warmBytes int64, years []int, err error) {
+	s.sys.writeMu.RLock()
+	defer s.sys.writeMu.RUnlock()
 	years, err = ListShardYears(s.sys.dir)
 	if err != nil {
 		return 0, 0, nil, err

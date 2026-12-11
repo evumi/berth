@@ -204,14 +204,16 @@ func (m *Manager) ColdWatermarkSec(orgSlug, dataset string) int64 {
 }
 
 // TracePruneGuard returns a callback suitable for otelstore.Store.SetColdArchiveGuard.
-func (m *Manager) TracePruneGuard() func(orgSlug string) (int64, bool) {
-	return func(orgSlug string) (int64, bool) {
+// Fails closed (pauses hot trace pruning) if reading platform settings fails transiently.
+func (m *Manager) TracePruneGuard() func(ctx context.Context, orgSlug string) (int64, bool) {
+	return func(ctx context.Context, orgSlug string) (int64, bool) {
 		if m.cfg.Telemetry == nil {
 			return 0, false
 		}
-		cfg, err := m.cfg.Telemetry.Settings(context.Background())
+		cfg, err := m.cfg.Telemetry.Settings(ctx)
 		if err != nil {
-			return 0, false
+			m.cfg.Log.Warn("cold archive trace prune guard failed to read settings; failing closed", "org", orgSlug, "err", err)
+			return 0, true
 		}
 		ca := cfg.ColdArchive
 		if ca.Mode == core.ColdArchiveModeOff || ca.OverflowPolicy != core.ColdArchiveOverflowPause {

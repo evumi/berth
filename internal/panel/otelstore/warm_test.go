@@ -167,7 +167,7 @@ func TestPausePruneProtectsTracesOnSizeCapAndQueryREDWithRetention(t *testing.T)
 	defer st.Close()
 
 	// Pause prune with watermark=0: even under tiny maxBytes (1 byte), unarchived traces MUST NOT be evicted!
-	st.SetColdArchiveGuard(func(string) (int64, bool) { return 0, true })
+	st.SetColdArchiveGuard(func(context.Context, string) (int64, bool) { return 0, true })
 	old20d := now.Add(-20 * 24 * time.Hour)
 	if _, err := st.IngestBatch(ctx, "org_p", "pauseorg", "b1", []otelwire.REDBucket{{
 		OrgID: "org_p", ServiceID: "svc_1", EnvironmentID: "env_1", BucketUnix: old20d.Unix(),

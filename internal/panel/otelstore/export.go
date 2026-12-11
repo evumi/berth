@@ -59,6 +59,9 @@ func (s *Store) TraceDaysBefore(ctx context.Context, orgID, orgSlug string, minD
 	}
 	defer release()
 
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
+
 	tdb, err := h.getTracesDB(ctx, false, s.now())
 	if err != nil || tdb == nil {
 		return nil, err
@@ -90,6 +93,9 @@ func (s *Store) ExportTracesInRange(ctx context.Context, orgID, orgSlug string, 
 		return err
 	}
 	defer release()
+
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
 
 	tdb, err := h.getTracesDB(ctx, false, s.now())
 	if err != nil || tdb == nil {

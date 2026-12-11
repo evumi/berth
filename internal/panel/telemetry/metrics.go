@@ -118,7 +118,7 @@ func (s *Store) ServiceMetrics1m(ctx context.Context, orgID, orgSlug string, ins
 	return out, err
 }
 
-// ServiceMetrics1h returns hourly service-level rollups from hot.db (folding the live current hour).
+// ServiceMetrics1h returns hourly service-level rollups from service_metrics_1h in hot.db.
 func (s *Store) ServiceMetrics1h(ctx context.Context, orgID, orgSlug, serviceID, envID string, from, to time.Time) ([]core.ServiceMetricRollupPoint, error) {
 	var out []core.ServiceMetricRollupPoint
 	err := s.WithOrgHot(ctx, orgID, orgSlug, false, func(db *sql.DB) error {
@@ -290,10 +290,11 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		return err
 	}
 
-	// Leave a 2-minute grace window after each hour boundary so HH:59 samples flushed late
-	// land in their hour bucket before the hourly watermark advances past it.
-	curHour := utcHourStart(now.Add(-2 * time.Minute))
-	todaySec := utcDayStart(now)
+	// Leave a 2-minute grace window after each hour/day boundary so HH:59 samples flushed late
+	// land in their hour bucket before hourly and daily watermarks advance past them.
+	graceNow := now.Add(-2 * time.Minute)
+	curHour := utcHourStart(graceNow)
+	todaySec := utcDayStart(graceNow)
 	wm1h := loadWatermark(ctx, hdb, "svc_metrics_1h")
 	pruned1m := loadWatermark(ctx, hdb, "svc_metrics_1m_pruned_before")
 	pruned1h := loadWatermark(ctx, hdb, "svc_metrics_1h_pruned_before")
@@ -934,8 +935,9 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 	if err != nil || hdb == nil {
 		return err
 	}
-	curHour := utcHourStart(now.Add(-2 * time.Minute))
-	todaySec := utcDayStart(now)
+	graceNow := now.Add(-2 * time.Minute)
+	curHour := utcHourStart(graceNow)
+	todaySec := utcDayStart(graceNow)
 	wm1h := loadWatermark(ctx, hdb, "node_metrics_1h")
 	pruned1m := loadWatermark(ctx, hdb, "node_metrics_1m_pruned_before")
 	pruned1h := loadWatermark(ctx, hdb, "node_metrics_1h_pruned_before")
@@ -1463,8 +1465,9 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 	if err != nil || hdb == nil {
 		return err
 	}
-	curHour := utcHourStart(now.Add(-2 * time.Minute))
-	todaySec := utcDayStart(now)
+	graceNow := now.Add(-2 * time.Minute)
+	curHour := utcHourStart(graceNow)
+	todaySec := utcDayStart(graceNow)
 	wm1h := loadWatermark(ctx, hdb, "http_metrics_1h")
 	pruned1m := loadWatermark(ctx, hdb, "http_metrics_1m_pruned_before")
 	pruned1h := loadWatermark(ctx, hdb, "http_metrics_1h_pruned_before")

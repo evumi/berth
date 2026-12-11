@@ -73,25 +73,25 @@ type Store struct {
 
 	// coldGuard optionally reports the archived UTC day watermark (seconds) and whether
 	// hot trace pruning should pause before unarchived days (overflow_policy=pause_prune).
-	coldGuard func(orgSlug string) (watermarkSec int64, pausePrune bool)
+	coldGuard func(ctx context.Context, orgSlug string) (watermarkSec int64, pausePrune bool)
 }
 
 // SetColdArchiveGuard registers a callback that returns the archived UTC day boundary
 // for otel-traces and whether hot pruning should hold back unarchived days.
-func (s *Store) SetColdArchiveGuard(fn func(orgSlug string) (watermarkSec int64, pausePrune bool)) {
+func (s *Store) SetColdArchiveGuard(fn func(ctx context.Context, orgSlug string) (watermarkSec int64, pausePrune bool)) {
 	s.mu.Lock()
 	s.coldGuard = fn
 	s.mu.Unlock()
 }
 
-func (s *Store) coldTraceGuard(orgSlug string) (int64, bool) {
+func (s *Store) coldTraceGuard(ctx context.Context, orgSlug string) (int64, bool) {
 	s.mu.Lock()
 	fn := s.coldGuard
 	s.mu.Unlock()
 	if fn == nil {
 		return 0, false
 	}
-	return fn(orgSlug)
+	return fn(ctx, orgSlug)
 }
 
 type openFlight struct {
@@ -259,13 +259,19 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 		s.mu.Unlock()
 		break
 	}
-	defer func() {
+	releaseBarrier := func() {
 		s.mu.Lock()
 		if s.opening[orgSlug] == barrier {
 			delete(s.opening, orgSlug)
 		}
 		close(barrier.done)
 		s.mu.Unlock()
+	}
+	barrierHandedOff := false
+	defer func() {
+		if !barrierHandedOff {
+			releaseBarrier()
+		}
 	}()
 	if closeNow != nil {
 		_ = closeNow.closeDBs()
@@ -274,6 +280,13 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 		select {
 		case <-waitCh:
 		case <-ctx.Done():
+			// Keep the opening barrier active until the evicted handle actually finishes closing,
+			// preventing a second orgHandle from opening concurrently on the same SQLite files.
+			barrierHandedOff = true
+			go func() {
+				<-waitCh
+				releaseBarrier()
+			}()
 			return ctx.Err()
 		}
 	}
@@ -587,25 +600,31 @@ func openDB(ctx context.Context, path, expectedOrgID string, create bool, initSc
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	failNew := func(cause error) (*sql.DB, error) {
+		_ = db.Close()
+		if !existed {
+			_ = os.Remove(path)
+			_ = os.Remove(path + "-wal")
+			_ = os.Remove(path + "-shm")
+		}
+		return nil, cause
+	}
+
 	if !existed {
 		// Ensure auto_vacuum=INCREMENTAL is set before any table allocates page 2.
 		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
 		}
 		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
 		}
 		if err := initSchema(ctx, db); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("init schema %s: %w", filepath.Base(path), err)
+			return failNew(fmt.Errorf("init schema %s: %w", filepath.Base(path), err))
 		}
 	}
 
 	if err := verifyOrInitMeta(ctx, db, expectedOrgID, create && !existed, now); err != nil {
-		_ = db.Close()
-		return nil, err
+		return failNew(err)
 	}
 	if existed {
 		// Ensure any newer columns/tables/indexes exist on an already-owned DB (both read and write paths).
