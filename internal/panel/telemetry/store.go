@@ -761,6 +761,61 @@ func (s *Store) ExpireOldYears(ctx context.Context, orgID, orgSlug string, reten
 	return removed, nil
 }
 
+// ExpireWarmOverBytes evicts the oldest completed prior-year stats-<YYYY>.db shards when an
+// organization's warm telemetry footprint exceeds maxBytes. The active current year is preserved.
+func (s *Store) ExpireWarmOverBytes(ctx context.Context, orgID, orgSlug string, maxBytes int64, now time.Time) ([]int, error) {
+	if maxBytes <= 0 {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return nil, err
+	}
+	defer release()
+
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	years, err := ListShardYears(h.dir)
+	if err != nil || len(years) == 0 {
+		return nil, err
+	}
+	var total int64
+	sizes := make(map[int]int64, len(years))
+	for _, y := range years {
+		sz := DBDiskBytes(filepath.Join(h.dir, YearFileName(y)))
+		sizes[y] = sz
+		total += sz
+	}
+	if total <= maxBytes {
+		return nil, nil
+	}
+	curYear := now.Year()
+	var removed []int
+	for _, y := range years {
+		if total <= maxBytes || y >= curYear {
+			break
+		}
+		h.dbMu.Lock()
+		_ = h.closeYearLocked(y)
+		h.dbMu.Unlock()
+		path := filepath.Join(h.dir, YearFileName(y))
+		_ = os.Remove(path + "-wal")
+		_ = os.Remove(path + "-shm")
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		total -= sizes[y]
+		removed = append(removed, y)
+	}
+	return removed, nil
+}
+
 // SealSystemPastYears seals completed prior-year shards under telemetry/system/.
 func (s *Store) SealSystemPastYears(ctx context.Context, now time.Time) ([]int, error) {
 	if now.IsZero() {

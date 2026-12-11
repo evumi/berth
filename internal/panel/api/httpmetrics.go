@@ -53,18 +53,22 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 		since = now.Add(-maxRetain)
 	}
 
-	// Long-window (>7d) queries use 1h (<=90d) or 1d (<=3y) rollups from telemetry.Store.
+	// Long-window (>7d) queries use 1h (<=metrics_1h_days) or 1d (<=3y) rollups from telemetry.Store.
 	if ts != nil && now.Sub(since) > metricsRetention {
 		org, oerr := os.Get(ctx)
 		if oerr != nil {
 			s.writeError(w, r, oerr)
 			return
 		}
+		hot1hDays := core.TelemetryDefaultMetrics1hDays
+		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.Metrics1hDays > 0 {
+			hot1hDays = cfg.Metrics1hDays
+		}
 		var rollups []core.HTTPMetricRollupPoint
 		resSec := 3600
 		tier := "hot"
 		if telemetry.ValidateOrgSlug(org.Slug) == nil {
-			if now.Sub(since) > 90*24*time.Hour {
+			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour {
 				resSec = 86400
 				tier = "warm"
 				rollups, err = ts.HTTPMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
@@ -81,7 +85,7 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		out := httpMetricsResponse{Points: make([]httpMetricPoint, 0, len(rollups)), Stale: false, ResolutionSeconds: resSec, Tier: tier}
+		out := httpMetricsResponse{Points: make([]httpMetricPoint, 0, len(rollups)), Stale: true, ResolutionSeconds: resSec, Tier: tier}
 		for _, p := range rollups {
 			st := p.Statuses
 			if st == nil {
@@ -92,6 +96,9 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 			})
 			last := p.At
 			out.LastSample = &last
+		}
+		if out.LastSample != nil {
+			out.Stale = now.Sub(*out.LastSample) > time.Duration(resSec)*2*time.Second
 		}
 		writeJSON(w, http.StatusOK, out)
 		return

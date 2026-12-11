@@ -71,8 +71,22 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 
 	var stored []core.EdgeTrafficBucket
 	var ts *telemetry.Store
+	edgeHotDays := core.TelemetryDefaultEdgeHotDays
 	if s.d.Telemetry != nil {
 		ts = s.d.Telemetry.TelemetryStore()
+		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.EdgeHotDays > 0 {
+			edgeHotDays = cfg.EdgeHotDays
+		}
+	}
+	// Route to warm daily rollups whenever the window begins before configured hot hourly retention
+	// (covering both reduced edge_hot_days and custom historical ranges).
+	if ts != nil && !useDaily && from.Before(now.Add(-time.Duration(edgeHotDays)*24*time.Hour)) {
+		useDaily = true
+		if bucketDur < 24*time.Hour {
+			bucketDur = 24 * time.Hour
+		}
+		from = from.UTC().Truncate(24 * time.Hour)
+		to = ceilDayUTC(to)
 	}
 	if ts != nil {
 		org, oerr := os.Get(ctx)

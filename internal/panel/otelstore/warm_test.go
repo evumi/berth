@@ -156,3 +156,45 @@ func TestWarmYearlyRollupSeal3YearQueryAndExpiry(t *testing.T) {
 		t.Fatalf("late pruned bucket wiped warm day total: got %d, want >= 50", sumCheck.TotalRequests)
 	}
 }
+
+func TestPausePruneProtectsTracesOnSizeCapAndQueryREDWithRetention(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Pause prune with watermark=0: even under tiny maxBytes (1 byte), unarchived traces MUST NOT be evicted!
+	st.SetColdArchiveGuard(func(string) (int64, bool) { return 0, true })
+	old20d := now.Add(-20 * 24 * time.Hour)
+	if _, err := st.IngestBatch(ctx, "org_p", "pauseorg", "b1", []otelwire.REDBucket{{
+		OrgID: "org_p", ServiceID: "svc_1", EnvironmentID: "env_1", BucketUnix: old20d.Unix(),
+		Operation: "GET /x", Requests: 42, DurationSumUS: 42000, Hist: histFromUS(1000),
+	}}, []otelwire.TraceBundle{{
+		OrgID: "org_p", OrgSlug: "pauseorg", TraceID: "11111111111111111111111111111111",
+		ServiceID: "svc_1", EnvironmentID: "env_1", RootSpanName: "GET /x", Status: "ok",
+		StartedAtNS: old20d.UnixNano(), DurationUS: 1000, SpanCount: 1,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	// Prune with 14d hot retention, 1095d warm, and 1-byte cap:
+	// - Traces stay protected (pause_prune wm=0)
+	// - RED 1h for old20d is rolled up into warm 1d BEFORE hot 1h is pruned at 14d!
+	deleted, err := st.PruneOrgWithWarm(ctx, "org_p", "pauseorg", 14, 1095, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 0 {
+		t.Fatalf("pause_prune size cap deleted %d unarchived traces, want 0", deleted)
+	}
+	// QueryREDWithRetention(hotRetentionDays=14) over 25d (<=30d) MUST route to 1d warm tier and find 42 requests!
+	red, err := st.QueryREDWithRetention(ctx, "org_p", "pauseorg", "svc_1", "env_1", now.Add(-25*24*time.Hour), now, 14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if red.ResolutionSeconds != 86400 || red.TotalRequests != 42 {
+		t.Fatalf("QueryREDWithRetention(14d) = res:%d req:%d, want res:86400 req:42", red.ResolutionSeconds, red.TotalRequests)
+	}
+}

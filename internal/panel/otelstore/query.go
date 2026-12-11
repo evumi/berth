@@ -38,6 +38,15 @@ type TraceFilter struct {
 // Reads on an org with no stored telemetry return an empty summary without
 // creating any files.
 func (s *Store) QueryRED(ctx context.Context, orgID, orgSlug, serviceID, envID string, from, to time.Time) (*core.OTelREDSummary, error) {
+	return s.QueryREDWithRetention(ctx, orgID, orgSlug, serviceID, envID, from, to, DefaultRetentionDays)
+}
+
+// QueryREDWithRetention behaves like QueryRED while respecting the configured hot 1h retention
+// window so windows extending before hotRetentionDays route directly to warm 1d shards.
+func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, serviceID, envID string, from, to time.Time, hotRetentionDays int) (*core.OTelREDSummary, error) {
+	if hotRetentionDays <= 0 {
+		hotRetentionDays = DefaultRetentionDays
+	}
 	if to.IsZero() {
 		to = s.now()
 	} else {
@@ -72,12 +81,12 @@ func (s *Store) QueryRED(ctx context.Context, orgID, orgSlug, serviceID, envID s
 
 	// 3-tier resolution routing:
 	//   - 1m (60s):   windows <= 48h fully inside the 7-day hot 1m retention window
-	//   - 1h (3600s): windows <= 30d inside the 90-day hot 1h retention window
-	//   - 1d (86400s): windows > 30d or starting before 90d (up to 3 years), reading yearly
-	//     warm stats-<YYYY>.db shards and folding live/unrolled hours from service_red_1h.
+	//   - 1h (3600s): windows <= 30d inside the configured hot 1h retention window
+	//   - 1d (86400s): windows > 30d or starting before hotRetentionDays (up to 3 years), reading
+	//     yearly warm stats-<YYYY>.db shards and folding live/unrolled hours from service_red_1h.
 	var rows []redRow
 	resSec := 3600
-	useDaily := to.Sub(from) > 30*24*time.Hour || from.Before(now.Add(-time.Duration(DefaultRetentionDays)*24*time.Hour))
+	useDaily := to.Sub(from) > 30*24*time.Hour || from.Before(now.Add(-time.Duration(hotRetentionDays)*24*time.Hour))
 	useHourly := !useDaily && (to.Sub(from) > 48*time.Hour || from.Before(now.Add(-red1mRetentionDays*24*time.Hour)))
 
 	if !useDaily && !useHourly && db != nil {

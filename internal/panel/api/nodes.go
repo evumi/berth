@@ -221,11 +221,15 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 		since = now.Add(-maxRetain)
 	}
 	if ts != nil && now.Sub(since) > metricsRetention {
+		hot1hDays := core.TelemetryDefaultMetrics1hDays
+		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.Metrics1hDays > 0 {
+			hot1hDays = cfg.Metrics1hDays
+		}
 		var rollups []core.NodeMetricRollupPoint
 		var err error
 		resSec := 3600
 		tier := "hot"
-		if now.Sub(since) > 90*24*time.Hour {
+		if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour {
 			resSec = 86400
 			tier = "warm"
 			rollups, err = ts.NodeMetrics1d(ctx, id, since, now)
@@ -243,6 +247,8 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]nodeMemory, 0, len(rollups))
 		for _, p := range rollups {
+			berthOwned := p.WorkloadsMBAvg + p.BuildkitMBAvg + p.IngressMBAvg + p.ProxiesMBAvg + p.RegistryMBAvg + p.AgentMBAvg + p.PanelMBAvg + p.SystemOtherMBAvg
+			unattributed := max(int64(0), p.UsedMBAvg-berthOwned)
 			out = append(out, nodeMemory{
 				At: p.At, Detailed: p.Detailed, TotalMB: int(p.TotalMB),
 				UsedMB: int(p.UsedMBAvg), UsedMBMax: int(p.UsedMBMax),
@@ -250,7 +256,7 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 				BuildkitMB: int(p.BuildkitMBAvg), IngressMB: int(p.IngressMBAvg),
 				ProxiesMB: int(p.ProxiesMBAvg), RegistryMB: int(p.RegistryMBAvg),
 				AgentMB: int(p.AgentMBAvg), PanelMB: int(p.PanelMBAvg),
-				OtherMB: int(p.SystemOtherMBAvg),
+				OtherMB: int(unattributed + p.SystemOtherMBAvg),
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"points": out, "resolution_seconds": resSec, "tier": tier})

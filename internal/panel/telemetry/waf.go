@@ -444,9 +444,10 @@ func (h *orgHandle) rollupWAFDailyLocked(ctx context.Context, now time.Time) err
 }
 
 // PruneWAFEvents rolls up daily WAF stats first, then deletes hot WAF events older than `before`
-// (and enforces the 100k per-org hot row cap). If coldWatermarkSec > 0, time-based deletion is
-// bounded by coldWatermarkSec so unarchived raw events are never dropped (Archive-Before-Prune).
-func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, before time.Time, coldWatermarkSec int64, now time.Time) error {
+// (and enforces the 100k per-org hot row cap). When pausePrune is true, neither time-based nor
+// row-cap deletion may drop rows at or after coldWatermarkSec (or any rows when coldWatermarkSec <= 0),
+// preserving the Archive-Before-Prune compliance invariant.
+func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, before time.Time, coldWatermarkSec int64, pausePrune bool, now time.Time) error {
 	if now.IsZero() {
 		now = s.now()
 	} else {
@@ -467,15 +468,35 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 	if err != nil || hdb == nil {
 		return err
 	}
+	wm := loadWatermark(ctx, hdb, "waf_daily")
+	if wm <= 0 {
+		return nil
+	}
 	cutoffSec := before.UTC().Unix()
-	if wm := loadWatermark(ctx, hdb, "waf_daily"); wm > 0 && cutoffSec > wm {
+	if cutoffSec > wm {
 		cutoffSec = wm
 	}
-	if coldWatermarkSec > 0 && cutoffSec > coldWatermarkSec {
-		cutoffSec = coldWatermarkSec
-	}
-	if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`, cutoffSec*1e9); err != nil {
-		return err
+	if pausePrune {
+		if coldWatermarkSec <= 0 {
+			return nil
+		}
+		capBoundSec := min(wm, coldWatermarkSec)
+		if cutoffSec > capBoundSec {
+			cutoffSec = capBoundSec
+		}
+		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events
+			WHERE at < ?
+			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
+			cutoffSec*1e9, capBoundSec*1e9); err != nil {
+			return err
+		}
+	} else {
+		if coldWatermarkSec > 0 && cutoffSec > coldWatermarkSec {
+			cutoffSec = coldWatermarkSec
+		}
+		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`, cutoffSec*1e9); err != nil {
+			return err
+		}
 	}
 	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); cutoffSec > prev {
 		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", cutoffSec, now)

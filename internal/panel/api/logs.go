@@ -182,18 +182,22 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 		since = now.Add(-maxRetain)
 	}
 
-	// Long-window (>7d) queries use pre-aggregated service-level 1h (<=90d) or 1d (<=3y) rollups.
+	// Long-window (>7d) queries use pre-aggregated service-level 1h (<=metrics_1h_days) or 1d (<=3y) rollups.
 	if ts != nil && now.Sub(since) > metricsRetention {
 		org, oerr := os.Get(ctx)
 		if oerr != nil {
 			s.writeError(w, r, oerr)
 			return
 		}
+		hot1hDays := core.TelemetryDefaultMetrics1hDays
+		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.Metrics1hDays > 0 {
+			hot1hDays = cfg.Metrics1hDays
+		}
 		var series []core.ServiceMetricRollupPoint
 		resSec := 3600
 		tier := "hot"
 		if telemetry.ValidateOrgSlug(org.Slug) == nil {
-			if now.Sub(since) > 90*24*time.Hour {
+			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour {
 				resSec = 86400
 				tier = "warm"
 				series, err = ts.ServiceMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)

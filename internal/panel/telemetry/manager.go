@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -251,6 +252,18 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 	if err := m.cfg.MainStore.System().PutSystemSetting(ctx, settingsKey, b); err != nil {
 		return norm, err
 	}
+	// Keep OTelPlatform.WarmRetentionDays synchronized with TelemetryPlatform.OTelWarmDays.
+	if ob, oerr := m.cfg.MainStore.System().SystemSetting(ctx, "otel"); oerr == nil && len(ob) > 0 {
+		var op core.OTelPlatform
+		if json.Unmarshal(ob, &op) == nil {
+			op.WarmRetentionDays = max(norm.OTelWarmDays, op.RetentionDays)
+			if opNorm, nerr := core.NormalizeOTelPlatform(op); nerr == nil {
+				if synced, merr := json.Marshal(opNorm); merr == nil {
+					_ = m.cfg.MainStore.System().PutSystemSetting(ctx, "otel", synced)
+				}
+			}
+		}
+	}
 	return m.Settings(ctx)
 }
 
@@ -447,11 +460,15 @@ func (m *Manager) SweepAll(ctx context.Context) {
 		}
 
 		var coldWAFWM int64
-		if cold != nil && cfg.ColdArchive.Mode != core.ColdArchiveModeOff && cfg.ColdArchive.OverflowPolicy == core.ColdArchiveOverflowPause {
+		pauseWAF := cold != nil &&
+			cfg.ColdArchive.Mode != core.ColdArchiveModeOff &&
+			cfg.ColdArchive.OverflowPolicy == core.ColdArchiveOverflowPause &&
+			slices.Contains(cfg.ColdArchive.Datasets, core.ColdDatasetWAFEvents)
+		if pauseWAF {
 			coldWAFWM = cold.ColdWatermarkSec(o.Slug, core.ColdDatasetWAFEvents)
 		}
 		wafBefore := now.Add(-time.Duration(wafRetainDays) * 24 * time.Hour)
-		if err := m.cfg.Store.PruneWAFEvents(ctx, o.ID, o.Slug, wafBefore, coldWAFWM, now); err != nil {
+		if err := m.cfg.Store.PruneWAFEvents(ctx, o.ID, o.Slug, wafBefore, coldWAFWM, pauseWAF, now); err != nil {
 			m.cfg.Log.Warn("telemetry prune waf events", "org", o.ID, "err", err)
 		}
 
@@ -460,6 +477,14 @@ func (m *Manager) SweepAll(ctx context.Context) {
 		}
 		if _, err := m.cfg.Store.ExpireOldYears(ctx, o.ID, o.Slug, maxWarmDays, now); err != nil {
 			m.cfg.Log.Warn("telemetry expire org shards", "org", o.ID, "err", err)
+		}
+		if cfg.WarmMaxMBPerOrg > 0 {
+			if evicted, err := m.cfg.Store.ExpireWarmOverBytes(ctx, o.ID, o.Slug, int64(cfg.WarmMaxMBPerOrg)<<20, now); err != nil {
+				m.cfg.Log.Warn("telemetry warm quota eviction failed", "org", o.ID, "err", err)
+			} else if len(evicted) > 0 {
+				m.cfg.Log.Warn("telemetry evicted oldest warm year shards due to warm_max_mb_per_org quota",
+					"org", o.ID, "years", evicted, "max_mb", cfg.WarmMaxMBPerOrg)
+			}
 		}
 	}
 

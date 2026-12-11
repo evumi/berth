@@ -134,8 +134,16 @@ func TestServiceNodeHTTPAndWAFRollups(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// In pause_prune mode with coldWatermarkSec == 0 (never archived), pruning MUST skip deletion!
+	if err := st.PruneWAFEvents(ctx, "org_1", "acme", now, 0, true, now); err != nil {
+		t.Fatal(err)
+	}
+	keptZero, err := st.WAFEvents(ctx, "org_1", "acme", core.WAFEventFilter{ProjectID: "prj_1", Limit: 10})
+	if err != nil || len(keptZero) != 2 {
+		t.Fatalf("pause_prune with wm=0 failed to protect WAF events: %d, err=%v", len(keptZero), err)
+	}
 	// Prune with coldWatermarkSec older than yest must keep hot waf_events unpruned while still writing warm daily stats!
-	if err := st.PruneWAFEvents(ctx, "org_1", "acme", now, yest.Add(-time.Hour).Unix(), now); err != nil {
+	if err := st.PruneWAFEvents(ctx, "org_1", "acme", now, yest.Add(-time.Hour).Unix(), true, now); err != nil {
 		t.Fatal(err)
 	}
 	kept, err := st.WAFEvents(ctx, "org_1", "acme", core.WAFEventFilter{ProjectID: "prj_1", Limit: 10})
@@ -143,7 +151,7 @@ func TestServiceNodeHTTPAndWAFRollups(t *testing.T) {
 		t.Fatalf("cold watermark failed to protect unarchived WAF events: %d, err=%v", len(kept), err)
 	}
 	// Once coldWatermark advances past yest, prune removes hot events while warm daily stats persist.
-	if err := st.PruneWAFEvents(ctx, "org_1", "acme", now, now.Unix(), now); err != nil {
+	if err := st.PruneWAFEvents(ctx, "org_1", "acme", now, now.Unix(), true, now); err != nil {
 		t.Fatal(err)
 	}
 	afterPrune, err := st.WAFEvents(ctx, "org_1", "acme", core.WAFEventFilter{ProjectID: "prj_1", Limit: 10})
@@ -272,5 +280,33 @@ func TestLateEventsPrunedBeforeDirtyHoursAndConcurrentReads(t *testing.T) {
 	}
 	if _, err := os.Stat(shardPath + "-wal"); !os.IsNotExist(err) {
 		t.Fatalf("expected -wal cleaned up after SealShard recovery, err=%v", err)
+	}
+
+	// 5. ExpireWarmOverBytes evicts oldest completed prior year while preserving current year.
+	dir5 := t.TempDir()
+	now5 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	st5, err := Open(dir5, Options{Now: func() time.Time { return now5 }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st5.Close()
+	if err := st5.MergeEdgeTraffic(ctx, "org_q", "quota", []core.EdgeTrafficBucket{
+		{ServiceID: "s", EnvironmentID: "e", Hour: time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC), Requests: 10},
+		{ServiceID: "s", EnvironmentID: "e", Hour: time.Date(2025, 5, 1, 10, 0, 0, 0, time.UTC), Requests: 20},
+		{ServiceID: "s", EnvironmentID: "e", Hour: time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC), Requests: 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st5.RollupEdgeTrafficDaily(ctx, "org_q", "quota", now5); err != nil {
+		t.Fatal(err)
+	}
+	evicted, err := st5.ExpireWarmOverBytes(ctx, "org_q", "quota", 1, now5)
+	if err != nil || len(evicted) != 2 || evicted[0] != 2024 || evicted[1] != 2025 {
+		t.Fatalf("ExpireWarmOverBytes = %v err=%v, want [2024 2025]", evicted, err)
+	}
+	// Current year 2026 MUST still exist!
+	u5, err := st5.OrgUsage(ctx, "org_q", "quota")
+	if err != nil || len(u5.WarmYears) != 1 || u5.WarmYears[0] != 2026 {
+		t.Fatalf("expected current year 2026 preserved, got %+v err=%v", u5, err)
 	}
 }

@@ -283,7 +283,7 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 		Tier              string       `json:"tier"`
 	}
 	rNodeM.json(t, &nodeM)
-	if nodeM.ResolutionSeconds != 86400 || nodeM.Tier != "warm" || len(nodeM.Points) != 1 || nodeM.Points[0].UsedMBMax != 4096 {
+	if nodeM.ResolutionSeconds != 86400 || nodeM.Tier != "warm" || len(nodeM.Points) != 1 || nodeM.Points[0].UsedMBMax != 4096 || nodeM.Points[0].OtherMB != 2048 {
 		t.Fatalf("unexpected node metrics 3y: %+v", nodeM)
 	}
 
