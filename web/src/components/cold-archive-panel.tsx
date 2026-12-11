@@ -50,8 +50,10 @@ function LookupMatchRow({
     dataset === 'otel-traces'
       ? (() => {
           const traceId = strField(row, 'trace_id')
-          const op = strField(row, 'root_span_name') || strField(row, 'http_route') || 'trace'
+          const rootSpan = strField(row, 'root_span_name')
           const method = strField(row, 'http_method')
+          const route = strField(row, 'http_route')
+          const title = rootSpan || [method, route].filter(Boolean).join(' ') || 'trace'
           const status = strField(row, 'status')
           const httpStatus = numField(row, 'http_status')
           const durUs = numField(row, 'duration_us')
@@ -59,9 +61,7 @@ function LookupMatchRow({
           return (
             <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
               {status && <Badge tone={status === 'error' ? 'danger' : 'ok'}>{status}</Badge>}
-              <span className="truncate font-medium text-title">
-                {method ? `${method} ${op}` : op}
-              </span>
+              <span className="truncate font-medium text-title">{title}</span>
               {httpStatus !== null && httpStatus > 0 && <Chip className="font-mono">{httpStatus}</Chip>}
               {durLabel && <span className="font-mono tabular-nums text-description">{durLabel}</span>}
               {traceId && <span className="truncate font-mono text-helper">{traceId}</span>}
@@ -121,8 +121,8 @@ export function ColdArchivePanel({
   const t = useTelemetryText()
   const membership = useOrgMembership(org)
   const role = normalizeRole(membership?.role)
-  // Cold archives are org-wide; project-scoped members cannot access them.
-  const canRead = role === 'owner' || membership?.access_scope !== 'selected_projects'
+  // Cold archives are org-wide; project-scoped or unauthenticated members cannot access them.
+  const canRead = Boolean(membership) && (role === 'owner' || membership?.access_scope !== 'selected_projects')
   const canExport = canRead && can(role, 'member')
 
   const query = useQuery({
@@ -264,7 +264,7 @@ export function ColdArchivePanel({
               <div className="flex flex-col gap-2">
                 <p className="font-desc text-xs font-medium text-subtitle">{t.coldLookupMatches(matches.length)}</p>
                 <ul className="max-h-72 divide-y divide-border-light overflow-auto rounded bg-surface-medium/60 px-2.5 py-2">
-                  {matches.slice(0, 50).map((row, idx) => (
+                  {matches.map((row, idx) => (
                     <LookupMatchRow
                       key={strField(row, 'trace_id') || strField(row, 'event_id') || idx}
                       dataset={dataset}

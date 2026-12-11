@@ -149,8 +149,9 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   const coldUsesS3 = draft.cold_archive.mode === 's3' || draft.cold_archive.mode === 's3_only'
   const trimmedEndpoint = draft.cold_archive.s3.endpoint.trim()
   const trimmedBucket = draft.cold_archive.s3.bucket.trim()
-  const savedEndpoint = normalizedView.cold_archive.s3.endpoint.trim()
-  const endpointChanged = savedEndpoint !== '' && trimmedEndpoint !== savedEndpoint
+  const savedEndpoint = normalizedView.cold_archive.s3.endpoint.trim().replace(/\/+$/, '')
+  const nextEndpoint = trimmedEndpoint.replace(/\/+$/, '')
+  const endpointChanged = nextEndpoint !== '' && nextEndpoint.toLowerCase() !== savedEndpoint.toLowerCase()
   const akTrim = accessKey.trim()
   const skTrim = secretKey.trim()
 
@@ -160,13 +161,9 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     !invalid.includes('edge_warm_days') &&
     draft.edge_warm_days < draft.edge_hot_days
   const datasetsMissing = coldEnabled && datasets.length === 0
-  const endpointBad =
-    (coldUsesS3 && !validHttpsOrigin(trimmedEndpoint)) ||
-    (!coldUsesS3 && trimmedEndpoint !== '' && !validHttpsOrigin(trimmedEndpoint))
-  const bucketBad =
-    (coldUsesS3 && !S3_BUCKET_RE.test(trimmedBucket)) ||
-    (!coldUsesS3 && trimmedBucket !== '' && !S3_BUCKET_RE.test(trimmedBucket))
-  const credsHalfEntered = (akTrim !== '') !== (skTrim !== '')
+  const endpointBad = coldUsesS3 && !validHttpsOrigin(trimmedEndpoint)
+  const bucketBad = coldUsesS3 && !S3_BUCKET_RE.test(trimmedBucket)
+  const credsHalfEntered = coldUsesS3 && (akTrim !== '') !== (skTrim !== '')
   const hasSavedCredsForEndpoint =
     Boolean(draft.cold_archive.s3.credentials_configured) && !clearCreds && !endpointChanged
   const credsMissingForS3 = coldUsesS3 && !hasSavedCredsForEndpoint && (!akTrim || !skTrim)
@@ -190,7 +187,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     mutationFn: () =>
       api.putPlatformTelemetry({
         ...draft,
-        ...(akTrim || skTrim ? { s3_access_key: akTrim, s3_secret_key: skTrim } : {}),
+        ...(coldUsesS3 && (akTrim || skTrim) ? { s3_access_key: akTrim, s3_secret_key: skTrim } : {}),
         ...(clearCreds ? { clear_s3_credentials: true } : {}),
       }),
     onSuccess: (next) => {
@@ -343,8 +340,15 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                   value={draft.cold_archive.mode}
                   onChange={(e) => {
                     const mode = e.target.value as ColdArchiveMode
-                    patchCold({ mode })
-                    if (mode === 's3' || mode === 's3_only') setClearCreds(false)
+                    if (mode === 's3' || mode === 's3_only') {
+                      patchCold({ mode })
+                      setClearCreds(false)
+                    } else {
+                      // Drop transient S3 credential inputs and unsaved S3 edits when hiding S3 fields.
+                      patchCold({ mode, s3: { ...normalizedView.cold_archive.s3 } })
+                      setAccessKey('')
+                      setSecretKey('')
+                    }
                   }}
                 >
                   {(['off', 'local', 's3', 's3_only'] as const).map((mode) => (

@@ -76,13 +76,33 @@ describe('telemetry mock contract', () => {
         mode: 's3',
         s3: { ...initial.body.settings.cold_archive.s3, endpoint: 'https://r2.example.com', bucket: 'berth-cold' },
       },
-      s3_access_key: 'AKIAEXAMPLE9988',
+      s3_access_key: 'AKIAEXAMPLE123459988',
       s3_secret_key: 'super-secret-value',
     })
     expect(saved.status).toBe(200)
     expect(saved.body.settings.cold_archive.s3.credentials_configured).toBe(true)
     expect(saved.body.settings.cold_archive.s3.access_key_last4).toBe('9988')
     expect(JSON.stringify(saved.body)).not.toContain('super-secret-value')
+
+    // Changing endpoint (even via a two-PUT pause -> repoint) requires re-entering credentials.
+    const paused = await call('PUT', '/platform/telemetry', {
+      ...saved.body.settings,
+      cold_archive: {
+        ...saved.body.settings.cold_archive,
+        mode: 'local',
+        s3: { ...saved.body.settings.cold_archive.s3, endpoint: '', bucket: '' },
+      },
+    })
+    expect(paused.status).toBe(200)
+    const bypass = await call('PUT', '/platform/telemetry', {
+      ...paused.body.settings,
+      cold_archive: {
+        ...paused.body.settings.cold_archive,
+        mode: 's3',
+        s3: { ...paused.body.settings.cold_archive.s3, endpoint: 'https://attacker.example.com', bucket: 'berth-cold' },
+      },
+    })
+    expect(bypass.status).toBe(422)
   })
 
   it('lists archives, handles lookup JSON and Parquet downloads, and enforces export RBAC', async () => {
@@ -99,6 +119,21 @@ describe('telemetry mock contract', () => {
     })
     expect(lookup.status).toBe(200)
     expect(lookup.body.items[0].trace_id).toBe('4bf92f3577b34da6a3ce929d0e0e4736')
+    expect(lookup.body.items[0].started_at_ns).toBeGreaterThan(0)
+
+    const badWafLookup = await call('POST', '/orgs/org_harbor/telemetry/archives/export', {
+      dataset: 'waf-events',
+      day_utc: day,
+      trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+    })
+    expect(badWafLookup.status).toBe(422)
+
+    const badPart = await call('POST', '/orgs/org_harbor/telemetry/archives/export', {
+      dataset: 'otel-traces',
+      day_utc: day,
+      part: 'part-9999.parquet.berth',
+    })
+    expect(badPart.status).toBe(404)
 
     const dl = await raw('POST', '/orgs/org_harbor/telemetry/archives/export', {
       dataset: 'otel-traces',

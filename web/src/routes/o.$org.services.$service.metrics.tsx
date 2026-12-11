@@ -513,9 +513,17 @@ function MetricCard({
   legend: boolean
   className?: string
 }) {
-  const span = rows.length ? rows[rows.length - 1]!.t - rows[0]!.t : 0
-  const singleTimestamp = rows.length > 0 && span === 0
-  const xDomain = singleTimestamp ? ([rows[0]!.t - 12 * 3600e3, rows[0]!.t + 12 * 3600e3] as [number, number]) : undefined
+  const { minT, span, singleTimestamp } = React.useMemo(() => {
+    if (rows.length === 0) return { minT: 0, span: 0, singleTimestamp: false }
+    let lo = Infinity
+    let hi = -Infinity
+    for (const r of rows) {
+      if (r.t < lo) lo = r.t
+      if (r.t > hi) hi = r.t
+    }
+    const s = Math.max(0, hi - lo)
+    return { minT: lo, span: s, singleTimestamp: s === 0 }
+  }, [rows])
   const definition = React.useMemo(
     () =>
       defineChart({
@@ -532,7 +540,9 @@ function MetricCard({
         ],
         scales: {
           x: {
-            scale: xDomain ? scaleLinear().domain(xDomain) : scaleLinear,
+            scale: singleTimestamp
+              ? scaleLinear().domain([minT - 12 * 3600e3, minT + 12 * 3600e3])
+              : scaleLinear,
             axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } },
           },
           y: { scale: kind === 'qps' ? scaleLinear().domain([0, Math.max(1, ...rows.map((r) => r.v))]) : scaleLinear, nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS[kind], size: 0 } } },
@@ -541,7 +551,7 @@ function MetricCard({
         focus: 'group-x',
         tooltip: timeTooltip(lang, FORMATS[kind], kind === 'qps' ? label : undefined, span),
       }),
-    [rows, lang, span, singleTimestamp, xDomain, kind, legend, label],
+    [rows, lang, minT, span, singleTimestamp, kind, legend, label],
   )
   return (
     <div className={cn('min-w-0 rounded-lg bg-fill-weak', className)}>

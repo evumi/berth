@@ -2263,8 +2263,21 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
     })
     return json(200, {
       resolution_seconds: resSec,
-      tier: warm ? 'warm' : 'hot_1h',
-      items: [],
+      tier: warm ? 'warm' : 'hot',
+      replicas,
+      scale_events: [],
+      items: [
+        {
+          instance_id: 'service',
+          points: series.map((pt) => ({
+            at: pt.at,
+            cpu_milli: pt.cpu_milli_avg,
+            memory_mb: pt.memory_mb_avg,
+            net_rx_bytes: pt.net_rx_bytes,
+            net_tx_bytes: pt.net_tx_bytes,
+          })),
+        },
+      ],
       series,
     })
   }
@@ -2307,9 +2320,9 @@ on('GET', '/orgs/:org/services/:s/http-metrics', (m, _b, url) => {
           : span > 21_600_000
             ? 300
             : 60
-  const tier = span > 90 * 86_400_000 ? 'warm' : span > 7 * 86_400_000 ? 'hot_1h' : 'hot_1m'
+  const tier = span > 90 * 86_400_000 ? 'warm' : 'hot'
   const end = Math.floor((now - (stale ? 600_000 : 60_000)) / (resolution * 1000)) * resolution * 1000
-  const n = Math.max(0, Math.min(365, Math.floor((end - since) / (resolution * 1000))))
+  const n = Math.max(0, Math.min(1095, Math.floor((end - since) / (resolution * 1000))))
   return json(200, {
     resolution_seconds: resolution,
     tier,
@@ -2378,7 +2391,7 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   const now = new Date()
   const curHourMs = Math.floor(now.getTime() / 3600_000) * 3600_000
   const longRangeDays: Partial<Record<typeof rng, number>> = { '30d': 30, '90d': 90, '180d': 180, '1y': 365, '3y': 1095 }
-  const bucketSeconds = rng === '3y' ? 604800 : rng in longRangeDays ? 86400 : rng === '7d' ? 21600 : 3600
+  const bucketSeconds = rng === '1y' || rng === '3y' ? 604800 : rng in longRangeDays ? 86400 : rng === '7d' ? 21600 : 3600
   let fromMs: number
   let toMs: number
   if (rng === 'today') {
@@ -2881,7 +2894,7 @@ on('GET', '/nodes/:n/metrics', (m, _b, url) => {
   const since = Math.max(parsed, now - 1095 * 86_400_000)
   const span = Math.max(60_000, now - since)
   const resolution = span > 90 * 86_400_000 ? 86400 : span > 7 * 86_400_000 ? 3600 : 60
-  const tier = span > 90 * 86_400_000 ? 'warm' : span > 7 * 86_400_000 ? 'hot_1h' : 'hot_1m'
+  const tier = span > 90 * 86_400_000 ? 'warm' : 'hot'
   const pts = nodeMemorySeries(n, since).map((pt) =>
     resolution >= 3600
       ? { ...pt, used_mb_max: Math.min(pt.total_mb || pt.used_mb, Math.round(pt.used_mb * 1.12)) }

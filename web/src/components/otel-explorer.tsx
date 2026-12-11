@@ -94,7 +94,7 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
   }, [series])
 
   const maxReq = Math.max(1, ...buckets.map((s) => s.requests))
-  const spanMs = buckets.length >= 2 ? Math.abs(Date.parse(buckets[buckets.length - 1]!.bucket) - Date.parse(buckets[0]!.bucket)) : 0
+  const spanMs = series.length >= 2 ? Math.abs(Date.parse(series[series.length - 1]!.bucket) - Date.parse(series[0]!.bucket)) : 0
   const w = 520
   const h = 136
   const padL = 8
@@ -139,13 +139,13 @@ function RedVolumeChart({ series }: { series: OTelRedBucket[] }) {
           )
         })}
       </g>
-      {buckets.length > 0 && (
+      {series.length > 0 && (
         <>
           <text x={padL} y={h - 4} fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {formatOtelBucketLabel(buckets[0]!.bucket, spanMs)}
+            {formatOtelBucketLabel(series[0]!.bucket, spanMs)}
           </text>
           <text x={w - padR} y={h - 4} textAnchor="end" fontSize="10" fill="var(--text-helper)" className="font-mono">
-            {formatOtelBucketLabel(buckets[buckets.length - 1]!.bucket, spanMs)}
+            {formatOtelBucketLabel(series[series.length - 1]!.bucket, spanMs)}
           </text>
         </>
       )}
@@ -196,6 +196,8 @@ function LatencyChart({ series }: { series: OTelRedBucket[] }) {
           <path d={linePath((b) => b.p95_ms)} fill="none" stroke="var(--warning)" strokeWidth="2" />
           <path d={linePath((b) => b.p50_ms)} fill="none" stroke="var(--info)" strokeWidth="2" />
           {series.map((b, i) => {
+            const stride = Math.max(1, Math.ceil(series.length / 120))
+            if (i % stride !== 0 && i !== series.length - 1) return null
             const timeStr = formatOtelBucketLabel(b.bucket, spanMs)
             return (
               <circle key={b.bucket} cx={xAt(i)} cy={yAt(b.p95_ms)} r={3} fill="var(--warning)" fillOpacity={0.01}>

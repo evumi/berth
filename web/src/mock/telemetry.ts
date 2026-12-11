@@ -33,6 +33,13 @@ function isoDayOffset(daysAgo: number): string {
   return d.toISOString().slice(0, 10)
 }
 
+function maskLast4(s: string): string {
+  const chars = Array.from(s)
+  if (chars.length >= 20) return chars.slice(-4).join('')
+  if (chars.length >= 12) return chars.slice(-2).join('')
+  return ''
+}
+
 function validHttpsOrigin(raw: string): boolean {
   try {
     const u = new URL(raw)
@@ -91,7 +98,7 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
         s3: {
           ...settings.cold_archive.s3,
           credentials_configured: savedCreds !== null,
-          access_key_last4: savedCreds ? savedCreds.accessKey.slice(-4) : '',
+          access_key_last4: savedCreds ? maskLast4(savedCreds.accessKey) : '',
         },
       },
     },
@@ -101,18 +108,25 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     migrated_from_db: true,
     org_storage: F.orgs.map((o) =>
       o.id === 'org_harbor'
-        ? {
-            org_id: o.id,
-            org_slug: o.slug,
-            hot_bytes: 42 * 1024 * 1024,
-            warm_bytes: 14 * 1024 * 1024,
-            warm_years: [thisYear - 1, thisYear],
-            otel_warm_bytes: 5 * 1024 * 1024,
-            cold_local_bytes: 19 * 1024 * 1024,
-            cold_remote_bytes: settings.cold_archive.mode === 's3' || settings.cold_archive.mode === 's3_only' ? 19 * 1024 * 1024 : 0,
-            cold_partitions: 6,
-            total_bytes: 80 * 1024 * 1024,
-          }
+        ? (() => {
+            const coldLocal = settings.cold_archive.mode === 's3_only' ? 0 : 19 * 1024 * 1024
+            const coldRemote =
+              settings.cold_archive.mode === 's3' || settings.cold_archive.mode === 's3_only'
+                ? 19 * 1024 * 1024
+                : 0
+            return {
+              org_id: o.id,
+              org_slug: o.slug,
+              hot_bytes: 42 * 1024 * 1024,
+              warm_bytes: 14 * 1024 * 1024,
+              warm_years: [thisYear - 1, thisYear],
+              otel_warm_bytes: 5 * 1024 * 1024,
+              cold_local_bytes: coldLocal,
+              cold_remote_bytes: coldRemote,
+              cold_partitions: 6,
+              total_bytes: (42 + 14 + 5) * 1024 * 1024 + coldLocal,
+            }
+          })()
         : {
             org_id: o.id,
             org_slug: o.slug,
@@ -152,7 +166,7 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
           min_time: `${day}T00:00:04Z`,
           max_time: `${day}T23:59:51Z`,
           local_present: settings.cold_archive.mode !== 's3_only',
-          ...(remote ? { remote_key: `${settings.cold_archive.s3.prefix}/${org.slug}/otel-traces/${day}/part-0001${ext}` } : {}),
+          ...(remote ? { remote_key: `${settings.cold_archive.s3.prefix}/orgs/${org.slug}/otel-traces/dt=${day}/part-0001${ext}` } : {}),
           remote_synced: remote,
           created_at: `${isoDayOffset(d - 1)}T00:12:00Z`,
         },
@@ -169,7 +183,7 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
           min_time: `${day}T00:01:12Z`,
           max_time: `${day}T23:58:40Z`,
           local_present: settings.cold_archive.mode !== 's3_only',
-          ...(remote ? { remote_key: `${settings.cold_archive.s3.prefix}/${org.slug}/waf-events/${day}/part-0001${ext}` } : {}),
+          ...(remote ? { remote_key: `${settings.cold_archive.s3.prefix}/orgs/${org.slug}/waf-events/dt=${day}/part-0001${ext}` } : {}),
           remote_synced: remote,
           created_at: `${isoDayOffset(d - 1)}T00:13:00Z`,
         },
@@ -253,20 +267,23 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     const ak = String(body.s3_access_key ?? '').trim()
     const sk = String(body.s3_secret_key ?? '').trim()
     const clear = Boolean(body.clear_s3_credentials)
-    if ((ak !== '') !== (sk !== '')) {
+    if (!clear && (ak !== '') !== (sk !== '')) {
       return err(422, 'invalid', 'both s3_access_key and s3_secret_key are required', 's3_access_key')
     }
-    const endpointChanged =
-      settings.cold_archive.s3.endpoint !== '' && endpoint !== settings.cold_archive.s3.endpoint
-    const willHaveCreds = ak && sk ? true : clear ? false : savedCreds !== null && !endpointChanged
+    const prevEP = settings.cold_archive.s3.endpoint.replace(/\/+$/, '')
+    const nextEP = endpoint.replace(/\/+$/, '')
+    if (savedCreds !== null && !clear && ak === '' && sk === '' && nextEP !== '' && prevEP.toLowerCase() !== nextEP.toLowerCase()) {
+      return err(422, 'invalid', 're-enter S3 credentials when changing cold_archive.s3.endpoint', 's3_access_key')
+    }
+    const willHaveCreds = clear ? false : ak && sk ? true : savedCreds !== null
     if (usesS3 && !willHaveCreds) {
       return err(422, 'invalid', 'S3 credentials are required for S3 cold archive mode', 's3_access_key')
     }
 
-    if (ak && sk) {
-      savedCreds = { accessKey: ak, secretKey: sk }
-    } else if (clear || endpointChanged) {
+    if (clear) {
       savedCreds = null
+    } else if (ak && sk) {
+      savedCreds = { accessKey: ak, secretKey: sk }
     }
 
     settings = {
@@ -291,7 +308,7 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
           prefix,
           force_path_style: forcePathStyle,
           credentials_configured: savedCreds !== null,
-          access_key_last4: savedCreds ? savedCreds.accessKey.slice(-4) : '',
+          access_key_last4: savedCreds ? maskLast4(savedCreds.accessKey) : '',
         },
       },
     }
@@ -318,9 +335,14 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     const parts = seededPartitions(orgId).filter((p) => p.dataset === ds && p.day_utc === day)
     if (parts.length === 0) return err(404, 'not_found', 'archive partition not found')
 
+    const partReq = String(body?.part ?? '').trim()
     const traceId = String(body?.trace_id ?? '').trim()
     const requestId = String(body?.request_id ?? '').trim()
+    if (ds === 'waf-events' && traceId && !requestId) {
+      return err(422, 'invalid', 'request_id is required for waf-events lookup', 'request_id')
+    }
     if (traceId || requestId) {
+      const startNS = Date.parse(`${day}T14:22:08Z`) * 1e6
       const items =
         ds === 'otel-traces'
           ? [
@@ -335,18 +357,20 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
                 http_route: '/checkout',
                 http_status: 502,
                 status: 'error',
-                start_unix_ns: Date.parse(`${day}T14:22:08Z`) * 1e6,
+                started_at_ns: startNS,
+                ended_at_ns: startNS + 842_000_000,
                 duration_us: 842_000,
                 span_count: 5,
                 error_span_count: 3,
                 error_type: 'PaymentTimeoutError',
                 error_message: 'stripe charge timed out after 700ms (auth=***)',
+                spans_json: '[]',
               },
             ]
           : [
               {
                 event_id: `wev_arch_${day.replace(/-/g, '')}_1`,
-                at_unix_ms: Date.parse(`${day}T11:04:19Z`),
+                at_ns: Date.parse(`${day}T11:04:19Z`) * 1e6,
                 project_id: 'prj_shop',
                 service_id: 'svc_web',
                 environment_id: 'env_shop_prod',
@@ -362,12 +386,15 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
       return json(200, { dataset: ds, day_utc: day, items })
     }
 
-    const bytes = new TextEncoder().encode(`PAR1\nmock-parquet:${orgId}:${ds}:${day}\nPAR1`)
+    const chosen = partReq ? parts.find((p) => p.part === partReq) : parts[0]
+    if (!chosen) return err(404, 'not_found', 'archive partition not found')
+
+    const bytes = new TextEncoder().encode(`PAR1\nmock-parquet:${orgId}:${ds}:${day}:${chosen.part}\nPAR1`)
     return new Response(bytes, {
       status: 200,
       headers: {
         'Content-Type': 'application/vnd.apache.parquet',
-        'Content-Disposition': `attachment; filename="${parts[0]!.org_slug}-${ds}-${day}.parquet"`,
+        'Content-Disposition': `attachment; filename="${chosen.org_slug}-${ds}-${day}.parquet"`,
         'Cache-Control': 'no-store',
       },
     })
