@@ -705,7 +705,7 @@ func (s *Store) SealPastYears(ctx context.Context, orgID, orgSlug string, now ti
 		if err != nil {
 			return sealed, err
 		}
-		if meta.Sealed {
+		if ShardFullySealed(path, meta) {
 			continue
 		}
 		h.dbMu.Lock()
@@ -837,7 +837,7 @@ func (s *Store) SealSystemPastYears(ctx context.Context, now time.Time) ([]int, 
 		if err != nil {
 			return sealed, err
 		}
-		if meta.Sealed {
+		if ShardFullySealed(path, meta) {
 			continue
 		}
 		s.sys.dbMu.Lock()

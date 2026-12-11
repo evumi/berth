@@ -228,3 +228,48 @@ func TestSystemShardLifecycle(t *testing.T) {
 		t.Fatalf("read sealed system shard = %d, %v", maxMB, err)
 	}
 }
+
+func TestSealPastYearsRecoversInterruptedSeal(t *testing.T) {
+	ctx := context.Background()
+	cur := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{
+		SealGrace: 24 * time.Hour,
+		Now:       func() time.Time { return cur },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.WithOrgYear(ctx, "org_1", "acme", 2026, true, func(db *sql.DB) error {
+		if _, err := db.ExecContext(ctx, `INSERT INTO waf_daily_stats(project_id, service_id, environment_id, day_utc, action, rule_id, count)
+			VALUES ('prj_1', 'svc_1', 'env_1', 1780272000, 'block', 0, 42)`); err != nil {
+			return err
+		}
+		// Simulate crash right after UPDATE telemetry_meta SET sealed = 1 (before checkpoint/DELETE/chmod 0400).
+		_, err := db.ExecContext(ctx, `UPDATE telemetry_meta SET sealed = 1`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cur = time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC)
+	sealed, err := st.SealPastYears(ctx, "org_1", "acme", cur)
+	if err != nil || !reflect.DeepEqual(sealed, []int{2026}) {
+		t.Fatalf("SealPastYears recovery = %v, %v", sealed, err)
+	}
+	shardPath := filepath.Join(st.RootDir(), "orgs", "acme", YearFileName(2026))
+	if _, err := os.Stat(shardPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected WAL removed after recovery, stat err = %v", err)
+	}
+	info, err := os.Stat(shardPath)
+	if err != nil || info.Mode().Perm() != 0o400 {
+		t.Fatalf("expected 0400 perms after recovery, got %v err=%v", info.Mode().Perm(), err)
+	}
+	var got int64
+	if err := st.WithOrgYear(ctx, "org_1", "acme", 2026, false, func(db *sql.DB) error {
+		return db.QueryRowContext(ctx, `SELECT count FROM waf_daily_stats WHERE project_id = 'prj_1'`).Scan(&got)
+	}); err != nil || got != 42 {
+		t.Fatalf("read recovered sealed shard = %d, %v", got, err)
+	}
+}

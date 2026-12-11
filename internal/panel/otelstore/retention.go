@@ -358,12 +358,19 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			if warmRetentionDays == 0 || maxIssueMS > 0 {
 				for _, onlyStale := range []bool{true, false} {
 					for totalBytes > watermark {
-						n, err := deleteOldestErrorIssues(ctx, tdb, onlyStale, maxIssueMS, errorPruneChunkSize)
+						n, maxDelMS, err := deleteOldestErrorIssues(ctx, tdb, onlyStale, maxIssueMS, errorPruneChunkSize)
 						if err != nil {
 							return deletedTraces, err
 						}
 						if n == 0 {
 							break
+						}
+						if warmRetentionDays > 0 && maxDelMS > 0 {
+							nextPruned := maxDelMS/1000 + 1
+							if nextPruned > warmState.ErrorHotPrunedBefore {
+								warmState.ErrorHotPrunedBefore = nextPruned
+								_ = h.saveWarmState(warmState)
+							}
 						}
 						reclaimDB(ctx, tdb)
 						newTracesBytes := dbDiskBytes(h.tracesPath)
@@ -699,14 +706,14 @@ func deleteErrorIssuesBefore(ctx context.Context, db *sql.DB, cutoffMS int64, li
 	return int64(len(idsList)), nil
 }
 
-func deleteOldestErrorIssues(ctx context.Context, db *sql.DB, onlyStale bool, maxLastSeenMS int64, limit int) (int64, error) {
+func deleteOldestErrorIssues(ctx context.Context, db *sql.DB, onlyStale bool, maxLastSeenMS int64, limit int) (int64, int64, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	q := `SELECT id FROM error_issues WHERE 1=1`
+	q := `SELECT id, last_seen_at FROM error_issues WHERE 1=1`
 	var args []any
 	if onlyStale {
 		q += ` AND status IN ('resolved', 'ignored')`
@@ -720,34 +727,39 @@ func deleteOldestErrorIssues(ctx context.Context, db *sql.DB, onlyStale bool, ma
 
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	var idsList []any
+	var maxDelMS int64
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var lastSeenMS int64
+		if err := rows.Scan(&id, &lastSeenMS); err != nil {
 			_ = rows.Close()
-			return 0, err
+			return 0, 0, err
 		}
 		idsList = append(idsList, id)
+		if lastSeenMS > maxDelMS {
+			maxDelMS = lastSeenMS
+		}
 	}
 	if err := rows.Close(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if len(idsList) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	ph := placeholders(len(idsList))
 	if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (`+ph+`)`, idsList...); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE id IN (`+ph+`)`, idsList...); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return int64(len(idsList)), nil
+	return int64(len(idsList)), maxDelMS, nil
 }
 
 // refreshMetricUsage recomputes metric_usage from live rows so it never grows monotonically

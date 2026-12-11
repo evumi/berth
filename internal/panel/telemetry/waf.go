@@ -476,6 +476,7 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 	if cutoffSec > wm {
 		cutoffSec = wm
 	}
+	var maxDeletedNS int64
 	if pausePrune {
 		if coldWatermarkSec <= 0 {
 			return nil
@@ -484,6 +485,10 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 		if cutoffSec > capBoundSec {
 			cutoffSec = capBoundSec
 		}
+		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events
+			WHERE at < ?
+			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
+			cutoffSec*1e9, capBoundSec*1e9).Scan(&maxDeletedNS)
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events
 			WHERE at < ?
 			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
@@ -494,12 +499,19 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 		if coldWatermarkSec > 0 && cutoffSec > coldWatermarkSec {
 			cutoffSec = coldWatermarkSec
 		}
+		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events
+			WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`,
+			cutoffSec*1e9).Scan(&maxDeletedNS)
 		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ? OR id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000)`, cutoffSec*1e9); err != nil {
 			return err
 		}
 	}
-	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); cutoffSec > prev {
-		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", cutoffSec, now)
+	prunedSec := cutoffSec
+	if maxDeletedNS > 0 && maxDeletedNS/1e9+1 > prunedSec {
+		prunedSec = maxDeletedNS/1e9 + 1
+	}
+	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); prunedSec > prev {
+		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", prunedSec, now)
 	}
 	ReclaimDB(ctx, hdb)
 	return nil

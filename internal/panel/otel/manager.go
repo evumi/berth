@@ -148,17 +148,26 @@ func (m *Manager) PutSettings(ctx context.Context, v core.OTelPlatform) error {
 	if err := m.cfg.Store.System().PutSystemSetting(ctx, "otel", b); err != nil {
 		return err
 	}
-	// Keep TelemetryPlatform.OTelWarmDays synchronized with OTelPlatform.WarmRetentionDays.
-	if tb, terr := m.cfg.Store.System().SystemSetting(ctx, "telemetry"); terr == nil && len(tb) > 0 {
-		var tp core.TelemetryPlatform
+	// Keep TelemetryPlatform.OTelWarmDays synchronized with OTelPlatform.WarmRetentionDays
+	// even on fresh panels where the "telemetry" setting has not been persisted yet.
+	var tp core.TelemetryPlatform
+	var syncTP bool
+	tb, terr := m.cfg.Store.System().SystemSetting(ctx, "telemetry")
+	if terr == nil && len(tb) > 0 {
 		if json.Unmarshal(tb, &tp) == nil {
-			tp.OTelWarmDays = norm.WarmRetentionDays
-			if tpNorm, nerr := core.NormalizeTelemetryPlatform(tp); nerr == nil {
-				tpNorm.ColdArchive.S3.CredentialsConfigured = false
-				tpNorm.ColdArchive.S3.AccessKeyLast4 = ""
-				if synced, merr := json.Marshal(tpNorm); merr == nil {
-					_ = m.cfg.Store.System().PutSystemSetting(ctx, "telemetry", synced)
-				}
+			syncTP = true
+		}
+	} else if errors.Is(terr, core.ErrNotFound) {
+		tp = core.DefaultTelemetryPlatform()
+		syncTP = true
+	}
+	if syncTP {
+		tp.OTelWarmDays = norm.WarmRetentionDays
+		if tpNorm, nerr := core.NormalizeTelemetryPlatform(tp); nerr == nil {
+			tpNorm.ColdArchive.S3.CredentialsConfigured = false
+			tpNorm.ColdArchive.S3.AccessKeyLast4 = ""
+			if synced, merr := json.Marshal(tpNorm); merr == nil {
+				_ = m.cfg.Store.System().PutSystemSetting(ctx, "telemetry", synced)
 			}
 		}
 	}

@@ -80,10 +80,15 @@ func archiveCommand(args []string, out io.Writer) error {
 				return err
 			}
 		}
-		if strings.TrimSpace(*outDir) == "" {
+		rawOut := strings.TrimSpace(*outDir)
+		if rawOut == "" {
 			return errors.New("--out directory is required")
 		}
-		if err := os.MkdirAll(*outDir, 0o700); err != nil {
+		cleanOut := filepath.Clean(rawOut)
+		if st, err := os.Lstat(cleanOut); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return errors.New("--out directory cannot be a symlink")
+		}
+		if err := os.MkdirAll(cleanOut, 0o700); err != nil {
 			return err
 		}
 
@@ -96,9 +101,6 @@ func archiveCommand(args []string, out io.Writer) error {
 		parts, err := mgr.ListOrgPartitions(ctx, "", *orgSlug, *dataset)
 		if err != nil {
 			return err
-		}
-		if st, err := os.Lstat(*outDir); err == nil && st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("--out directory cannot be a symlink")
 		}
 		dayCounts := map[string]int{}
 		for _, p := range parts {
@@ -129,7 +131,7 @@ func archiveCommand(args []string, out io.Writer) error {
 			if dayCounts[p.DayUTC] > 1 || (partStem != "" && partStem != "part-0001") {
 				dstName = fmt.Sprintf("%s-%s-%s-%s.parquet", *orgSlug, *dataset, p.DayUTC, partStem)
 			}
-			dstPath := filepath.Join(*outDir, dstName)
+			dstPath := filepath.Join(cleanOut, dstName)
 			if st, err := os.Lstat(dstPath); err == nil && st.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("refusing to overwrite symlink at %s", dstPath)
 			}

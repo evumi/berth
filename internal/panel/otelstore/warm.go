@@ -308,7 +308,7 @@ func (h *orgHandle) rollupWarmLocked(ctx context.Context, now time.Time, sealGra
 		if err != nil {
 			return err
 		}
-		if meta.Sealed {
+		if telemetry.ShardFullySealed(p, meta) {
 			continue
 		}
 		h.dbMu.Lock()

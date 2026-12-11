@@ -409,6 +409,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			m.cfg.Log.Warn("cold archive S3 unavailable", "org", orgSlug, "err", remoteErr)
 		} else if remote != nil {
 			remoteDirty := false
+			lostIdx := map[int]bool{}
 			for i := range mf.Partitions {
 				p := &mf.Partitions[i]
 				if p.RemoteSynced || !p.LocalPresent {
@@ -416,16 +417,18 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				}
 				localPath := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
 				if _, statErr := os.Stat(localPath); errors.Is(statErr, os.ErrNotExist) {
-					m.cfg.Log.Warn("cold archive local file missing before S3 upload",
+					m.cfg.Log.Warn("cold archive local file missing before S3 upload; dropping stale manifest entry so day can re-archive",
 						"org", orgSlug, "dataset", p.Dataset, "day", p.DayUTC, "part", p.Part)
-					p.LocalPresent = false
+					lostIdx[i] = true
+					remoteDirty = true
 					dirty = true
 					continue
 				}
 				key := partitionRemoteKey(ca.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
 				if err := remote.UploadFile(ctx, key, localPath, p.SHA256); err != nil {
 					if errors.Is(err, os.ErrNotExist) {
-						p.LocalPresent = false
+						lostIdx[i] = true
+						remoteDirty = true
 						dirty = true
 						continue
 					}
@@ -442,6 +445,15 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				}
 				remoteDirty = true
 				dirty = true
+			}
+			if len(lostIdx) > 0 {
+				kept := make([]core.ColdArchivePartition, 0, len(mf.Partitions)-len(lostIdx))
+				for i, p := range mf.Partitions {
+					if !lostIdx[i] {
+						kept = append(kept, p)
+					}
+				}
+				mf.Partitions = kept
 			}
 			if remoteDirty {
 				mf.UpdatedAt = now

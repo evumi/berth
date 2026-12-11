@@ -319,7 +319,7 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 		if a.registry != nil {
 			a.copyRegistry(copyCtx, b, bearer, filepath.Join(a.path(standbyDir), "ca"), "prep", true, time.Now().Add(a.wait))
 		}
-		a.syncColdArchives(copyCtx, "prep", bearer, a.path(standbyDir))
+		_ = a.syncColdArchives(copyCtx, "prep", bearer, a.path(standbyDir), time.Now().Add(a.wait))
 	}()
 	err = a.restore(ctx, "final", bearer, key, final, time.Now().Add(a.wait))
 	stopCopy()
@@ -335,7 +335,9 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 			_ = os.Rename(standbyArch, finalArch)
 		}
 	}
-	a.syncColdArchives(ctx, "final", bearer, final)
+	if err := a.syncColdArchives(ctx, "final", bearer, final, time.Now().Add(max(a.wait, 10*time.Minute))); err != nil {
+		fmt.Fprintf(a.out, "panel move-in: warning: final cold archive sync incomplete: %v\n", err)
+	}
 	if err := os.WriteFile(filepath.Join(final, moveInMarker), []byte(b.MoveID+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -435,18 +437,51 @@ func (a *autoMoveIn) restore(ctx context.Context, stage, bearer string, key []by
 	return err
 }
 
-func (a *autoMoveIn) syncColdArchives(ctx context.Context, stage, bearer, destDir string) {
-	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+func (a *autoMoveIn) syncColdArchives(ctx context.Context, stage, bearer, destDir string, deadline time.Time) error {
+	from := a.sources(stage)
+	if len(from) == 0 {
+		return nil
+	}
+	syncCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	for _, base := range a.sources(stage) {
-		n, err := panelmove.SyncArchivesFromSource(syncCtx, nil, base, bearer, destDir)
-		if err == nil {
-			if n > 0 {
-				fmt.Fprintf(a.out, "panel move-in: synced %d cold archive file(s) (%s)\n", n, stage)
+	var last error
+	maxAttempts := 3
+	if stage == "final" {
+		maxAttempts = 8
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if syncCtx.Err() != nil {
+			if last != nil {
+				return last
 			}
-			return
+			return syncCtx.Err()
+		}
+		for _, base := range from {
+			n, err := panelmove.SyncArchivesFromSource(syncCtx, nil, base, bearer, destDir)
+			if err == nil {
+				if n > 0 {
+					fmt.Fprintf(a.out, "panel move-in: synced %d cold archive file(s) (%s)\n", n, stage)
+				}
+				return nil
+			}
+			last = err
+		}
+		backoff := time.Duration(attempt+1) * 2 * time.Second
+		if backoff > 10*time.Second {
+			backoff = 10 * time.Second
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-syncCtx.Done():
+			timer.Stop()
+			if last != nil {
+				return last
+			}
+			return syncCtx.Err()
+		case <-timer.C:
 		}
 	}
+	return last
 }
 
 // fetch tries every old panel address until deadline: after the switch the public address may

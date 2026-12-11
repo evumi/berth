@@ -314,7 +314,7 @@ func OpenReadOnlyShard(ctx context.Context, path string, expected ShardMeta) (*s
 	v.Set("mode", "ro")
 	v.Add("_pragma", "busy_timeout(5000)")
 	v.Add("_pragma", "query_only(1)")
-	if meta.Sealed {
+	if meta.Sealed && !fileExists(path+"-wal") {
 		v.Set("immutable", "1")
 	}
 	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
@@ -404,6 +404,17 @@ func verifyMetaOnDB(ctx context.Context, db *sql.DB, want ShardMeta, rejectSeale
 		return ErrShardSealed
 	}
 	return nil
+}
+
+// ShardFullySealed reports whether a shard has finished every phase of sealing
+// (telemetry_meta.sealed = 1, no lingering -wal sidecar, and 0400 permissions).
+// Shards interrupted mid-seal return false so callers invoke SealShard recovery.
+func ShardFullySealed(path string, meta ShardMeta) bool {
+	if !meta.Sealed || fileExists(path+"-wal") {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().Perm() == 0o400
 }
 
 // SealShard marks a yearly shard sealed=1, checkpoints WAL, switches journal_mode to DELETE,

@@ -180,7 +180,10 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 		return norm, err
 	}
 
-	prevCfg, _ := m.Settings(ctx)
+	prevCfg, err := m.Settings(ctx)
+	if err != nil {
+		return norm, err
+	}
 	hasCreds := prevCfg.ColdArchive.S3.CredentialsConfigured
 
 	ak := strings.TrimSpace(in.S3AccessKey)
@@ -191,10 +194,12 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 	if !in.ClearS3Credentials && (ak != "" || sk != "") && (ak == "" || sk == "") {
 		return norm, fmt.Errorf("both s3_access_key and s3_secret_key are required: %w", core.ErrInvalid)
 	}
-	// Prevent credential exfiltration by changing the S3 endpoint while reusing sealed keys.
+	// Prevent credential exfiltration by changing the S3 endpoint (including via a two-PUT
+	// clear-then-repoint sequence) while reusing sealed keys.
+	prevEP := strings.TrimRight(prevCfg.ColdArchive.S3.Endpoint, "/")
+	nextEP := strings.TrimRight(norm.ColdArchive.S3.Endpoint, "/")
 	if hasCreds && !in.ClearS3Credentials && ak == "" && sk == "" &&
-		prevCfg.ColdArchive.S3.Endpoint != "" && norm.ColdArchive.S3.Endpoint != "" &&
-		!strings.EqualFold(prevCfg.ColdArchive.S3.Endpoint, norm.ColdArchive.S3.Endpoint) {
+		nextEP != "" && !strings.EqualFold(prevEP, nextEP) {
 		return norm, fmt.Errorf("re-enter S3 credentials when changing cold_archive.s3.endpoint: %w", core.ErrInvalid)
 	}
 	nextHasCreds := hasCreds
@@ -252,15 +257,24 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 	if err := m.cfg.MainStore.System().PutSystemSetting(ctx, settingsKey, b); err != nil {
 		return norm, err
 	}
-	// Keep OTelPlatform.WarmRetentionDays synchronized with TelemetryPlatform.OTelWarmDays.
-	if ob, oerr := m.cfg.MainStore.System().SystemSetting(ctx, "otel"); oerr == nil && len(ob) > 0 {
-		var op core.OTelPlatform
+	// Keep OTelPlatform.WarmRetentionDays synchronized with TelemetryPlatform.OTelWarmDays
+	// even on fresh panels where the "otel" setting has not been persisted yet.
+	var op core.OTelPlatform
+	var syncOTel bool
+	ob, oerr := m.cfg.MainStore.System().SystemSetting(ctx, "otel")
+	if oerr == nil && len(ob) > 0 {
 		if json.Unmarshal(ob, &op) == nil {
-			op.WarmRetentionDays = max(norm.OTelWarmDays, op.RetentionDays)
-			if opNorm, nerr := core.NormalizeOTelPlatform(op); nerr == nil {
-				if synced, merr := json.Marshal(opNorm); merr == nil {
-					_ = m.cfg.MainStore.System().PutSystemSetting(ctx, "otel", synced)
-				}
+			syncOTel = true
+		}
+	} else if errors.Is(oerr, core.ErrNotFound) {
+		op = core.DefaultOTelPlatform()
+		syncOTel = true
+	}
+	if syncOTel {
+		op.WarmRetentionDays = max(norm.OTelWarmDays, op.RetentionDays)
+		if opNorm, nerr := core.NormalizeOTelPlatform(op); nerr == nil {
+			if synced, merr := json.Marshal(opNorm); merr == nil {
+				_ = m.cfg.MainStore.System().PutSystemSetting(ctx, "otel", synced)
 			}
 		}
 	}
@@ -559,6 +573,7 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 			continue
 		}
 		orgHadData := false
+		var orgEdgeBuckets []core.EdgeTrafficBucket
 		os := m.cfg.MainStore.Org(o.ID)
 		projects, err := os.Projects(ctx)
 		if err != nil {
@@ -598,15 +613,13 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 					if env.CapabilityScope {
 						continue
 					}
-					// Backfill edge traffic hourly (last 30d).
+					// Collect legacy edge traffic hourly (last 30d); merged once atomically per org.
 					eb, err := os.EdgeTraffic(ctx, svc.ID, env.ID, since30d, now.Add(time.Hour))
 					if err != nil {
 						return err
 					}
 					if len(eb) > 0 {
-						if err := m.cfg.Store.MergeEdgeTraffic(ctx, o.ID, o.Slug, eb); err != nil {
-							return err
-						}
+						orgEdgeBuckets = append(orgEdgeBuckets, eb...)
 						orgHadData = true
 					}
 					// Backfill container metrics (last 7d).
@@ -666,6 +679,11 @@ func (m *Manager) BackfillFromMainStore(ctx context.Context) error {
 						orgHadData = true
 					}
 				}
+			}
+		}
+		if len(orgEdgeBuckets) > 0 {
+			if err := m.cfg.Store.BackfillOrgEdgeTraffic(ctx, o.ID, o.Slug, orgEdgeBuckets, now); err != nil {
+				return err
 			}
 		}
 		if orgHadData {

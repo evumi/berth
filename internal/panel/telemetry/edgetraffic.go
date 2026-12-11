@@ -142,6 +142,46 @@ func execEdgeTrafficUpsert(ctx context.Context, tx *sql.Tx, table, tsCol string,
 	return err
 }
 
+func mergeEdgeTrafficTx(ctx context.Context, tx *sql.Tx, orgID string, buckets []core.EdgeTrafficBucket, todaySec, prunedBefore int64) error {
+	dirtyDays := map[int64]bool{}
+	for _, delta := range buckets {
+		if delta.ServiceID == "" || delta.EnvironmentID == "" || delta.Hour.IsZero() {
+			return core.ErrInvalid
+		}
+		hourUnix := delta.Hour.UTC().Truncate(time.Hour).Unix()
+		row := tx.QueryRowContext(ctx, `SELECT hour_unix,`+edgeTrafficCols+`
+			FROM edge_traffic_hourly WHERE service_id = ? AND environment_id = ? AND hour_unix = ?`,
+			delta.ServiceID, delta.EnvironmentID, hourUnix)
+		existing, err := scanEdgeTrafficRow(row, orgID, delta.ServiceID, delta.EnvironmentID)
+		var merged core.EdgeTrafficBucket
+		switch {
+		case err == nil:
+			merged = core.MergeEdgeTrafficBucket(existing, delta)
+		case errors.Is(err, sql.ErrNoRows):
+			merged = core.MergeEdgeTrafficBucket(core.EdgeTrafficBucket{
+				OrgID:         orgID,
+				ServiceID:     delta.ServiceID,
+				EnvironmentID: delta.EnvironmentID,
+				Hour:          time.Unix(hourUnix, 0).UTC(),
+			}, delta)
+		default:
+			return err
+		}
+		if err := execEdgeTrafficUpsert(ctx, tx, "edge_traffic_hourly", "hour_unix", merged, hourUnix); err != nil {
+			return err
+		}
+		if day := (hourUnix / daySec) * daySec; day < todaySec && day >= prunedBefore {
+			dirtyDays[day] = true
+		}
+	}
+	for d := range dirtyDays {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('edge_daily', ?)`, d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // MergeEdgeTraffic merges hourly edge traffic deltas into <org>/hot.db.
 func (s *Store) MergeEdgeTraffic(ctx context.Context, orgID, orgSlug string, buckets []core.EdgeTrafficBucket) error {
 	if len(buckets) == 0 {
@@ -157,41 +197,45 @@ func (s *Store) MergeEdgeTraffic(ctx context.Context, orgID, orgSlug string, buc
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		dirtyDays := map[int64]bool{}
-		for _, delta := range buckets {
-			if delta.ServiceID == "" || delta.EnvironmentID == "" || delta.Hour.IsZero() {
-				return core.ErrInvalid
-			}
-			hourUnix := delta.Hour.UTC().Truncate(time.Hour).Unix()
-			row := tx.QueryRowContext(ctx, `SELECT hour_unix,`+edgeTrafficCols+`
-				FROM edge_traffic_hourly WHERE service_id = ? AND environment_id = ? AND hour_unix = ?`,
-				delta.ServiceID, delta.EnvironmentID, hourUnix)
-			existing, err := scanEdgeTrafficRow(row, orgID, delta.ServiceID, delta.EnvironmentID)
-			var merged core.EdgeTrafficBucket
-			switch {
-			case err == nil:
-				merged = core.MergeEdgeTrafficBucket(existing, delta)
-			case errors.Is(err, sql.ErrNoRows):
-				merged = core.MergeEdgeTrafficBucket(core.EdgeTrafficBucket{
-					OrgID:         orgID,
-					ServiceID:     delta.ServiceID,
-					EnvironmentID: delta.EnvironmentID,
-					Hour:          time.Unix(hourUnix, 0).UTC(),
-				}, delta)
-			default:
-				return err
-			}
-			if err := execEdgeTrafficUpsert(ctx, tx, "edge_traffic_hourly", "hour_unix", merged, hourUnix); err != nil {
-				return err
-			}
-			if day := (hourUnix / daySec) * daySec; day < todaySec && day >= prunedBefore {
-				dirtyDays[day] = true
-			}
+		if err := mergeEdgeTrafficTx(ctx, tx, orgID, buckets, todaySec, prunedBefore); err != nil {
+			return err
 		}
-		for d := range dirtyDays {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('edge_daily', ?)`, d); err != nil {
-				return err
-			}
+		return tx.Commit()
+	})
+}
+
+const edgeBackfillDoneKey = "edge_backfill_done_v1"
+
+// BackfillOrgEdgeTraffic atomically merges an organization's legacy hourly edge-traffic buckets
+// at most once, guarding against double-counting if a backfill run fails partway and retries.
+func (s *Store) BackfillOrgEdgeTraffic(ctx context.Context, orgID, orgSlug string, buckets []core.EdgeTrafficBucket, now time.Time) error {
+	if len(buckets) == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+	todaySec := utcDayStart(now)
+	return s.WithOrgHot(ctx, orgID, orgSlug, true, func(db *sql.DB) error {
+		if loadWatermark(ctx, db, edgeBackfillDoneKey) > 0 {
+			return nil
+		}
+		prunedBefore := loadWatermark(ctx, db, "edge_daily_pruned_before")
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if err := mergeEdgeTrafficTx(ctx, tx, orgID, buckets, todaySec, prunedBefore); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO rollup_watermarks(dataset, watermark_ts, updated_at)
+			VALUES (?, ?, ?) ON CONFLICT(dataset) DO UPDATE SET watermark_ts = excluded.watermark_ts, updated_at = excluded.updated_at`,
+			edgeBackfillDoneKey, now.Unix(), now.Unix()); err != nil {
+			return err
 		}
 		return tx.Commit()
 	})

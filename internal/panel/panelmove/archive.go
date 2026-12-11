@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -229,8 +230,15 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 // and skipping already-present identical files.
 func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBaseURL, bearer, destDataDir string) (int, error) {
 	if client == nil {
+		tr := &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: time.Minute,
+		}
+		defer tr.CloseIdleConnections()
 		client = &http.Client{
-			Timeout: 5 * time.Minute,
+			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -285,8 +293,21 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 		}
 	}
 
-	copied := 0
+	// Transfer partition data files before manifest.json files so an interrupted pre-copy
+	// never leaves a manifest claiming LocalPresent for partitions not yet copied.
+	ordered := make([]ArchiveFileEntry, 0, len(idx.Files))
+	var manifests []ArchiveFileEntry
 	for _, entry := range idx.Files {
+		if strings.HasSuffix(entry.Path, "/manifest.json") {
+			manifests = append(manifests, entry)
+		} else {
+			ordered = append(ordered, entry)
+		}
+	}
+	ordered = append(ordered, manifests...)
+
+	copied := 0
+	for _, entry := range ordered {
 		if ctx.Err() != nil {
 			return copied, ctx.Err()
 		}

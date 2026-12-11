@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -480,5 +481,74 @@ func TestBackfillIdempotentAndDualReadDedup(t *testing.T) {
 	rAfter.json(t, &afterRep)
 	if afterRep.Summary.Requests != 123 {
 		t.Fatalf("post-retry edge-traffic requests = %d, want 123 (idempotent backfill)", afterRep.Summary.Requests)
+	}
+}
+
+func TestTelemetryS3TwoPutBypassBlockedAndWarmSyncOnFreshPanel(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	ctx := context.Background()
+	telStore, err := telemetry.Open(t.TempDir(), telemetry.Options{
+		Now: h.s.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer telStore.Close()
+	telMgr := telemetry.NewManager(telemetry.ManagerConfig{
+		Store:     telStore,
+		MainStore: h.db,
+		Box:       h.box,
+		Now:       h.s.now,
+	})
+	h.s.d.Telemetry = telMgr
+
+	// Fresh panel: "otel" setting does not exist yet in system_settings.
+	// Saving otel_warm_days = 1095 via PUT /platform/telemetry must synchronize "otel" too.
+	cfg := core.DefaultTelemetryPlatform()
+	cfg.OTelWarmDays = 1095
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3
+	cfg.ColdArchive.S3.Endpoint = "https://r2-good.example.com"
+	cfg.ColdArchive.S3.Bucket = "berth-cold"
+	r1 := w.owner.do(http.MethodPut, "/platform/telemetry", map[string]any{
+		"edge_hot_days":       cfg.EdgeHotDays,
+		"edge_warm_days":      cfg.EdgeWarmDays,
+		"metrics_1h_days":     cfg.Metrics1hDays,
+		"metrics_warm_days":   cfg.MetricsWarmDays,
+		"otel_warm_days":      cfg.OTelWarmDays,
+		"waf_warm_days":       cfg.WAFWarmDays,
+		"warm_max_mb_per_org": cfg.WarmMaxMBPerOrg,
+		"cold_archive":        cfg.ColdArchive,
+		"s3_access_key":       "AKIAINITIAL1234567890",
+		"s3_secret_key":       "secret-initial-value",
+	})
+	if r1.status != http.StatusOK {
+		t.Fatalf("initial PUT /platform/telemetry = %d: %s", r1.status, r1.body)
+	}
+	rawOtel, err := h.db.System().SystemSetting(ctx, "otel")
+	if err != nil {
+		t.Fatalf("expected otel setting created by warm sync, got err=%v", err)
+	}
+	var syncedOtel core.OTelPlatform
+	if err := json.Unmarshal(rawOtel, &syncedOtel); err != nil || syncedOtel.WarmRetentionDays != 1095 {
+		t.Fatalf("synced otel warm_retention_days = %d (err=%v), want 1095", syncedOtel.WarmRetentionDays, err)
+	}
+
+	// Attempt 2-PUT endpoint-change bypass:
+	// PUT A: switch to local and clear endpoint while keeping stored credentials.
+	cfg.ColdArchive.Mode = core.ColdArchiveModeLocal
+	cfg.ColdArchive.S3.Endpoint = ""
+	cfg.ColdArchive.S3.Bucket = ""
+	rA := w.owner.do(http.MethodPut, "/platform/telemetry", cfg)
+	if rA.status != http.StatusOK {
+		t.Fatalf("PUT A (pause to local) = %d: %s", rA.status, rA.body)
+	}
+	// PUT B: repoint to attacker endpoint without re-entering credentials -> MUST be rejected (422).
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3
+	cfg.ColdArchive.S3.Endpoint = "https://attacker.example.com"
+	cfg.ColdArchive.S3.Bucket = "attacker-bucket"
+	rB := w.owner.do(http.MethodPut, "/platform/telemetry", cfg)
+	if rB.status != http.StatusUnprocessableEntity {
+		t.Fatalf("2-PUT endpoint bypass returned %d, want 422: %s", rB.status, rB.body)
 	}
 }

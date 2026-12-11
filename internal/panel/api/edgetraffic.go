@@ -86,7 +86,11 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 			bucketDur = 24 * time.Hour
 		}
 		from = from.UTC().Truncate(24 * time.Hour)
-		to = ceilDayUTC(to)
+		if tr := to.UTC().Truncate(24 * time.Hour); tr.Before(to.UTC()) {
+			to = tr.Add(24 * time.Hour)
+		} else {
+			to = tr
+		}
 	}
 	var legacyBuckets []core.EdgeTrafficBucket
 	if ts != nil {
