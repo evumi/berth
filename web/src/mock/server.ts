@@ -2384,8 +2384,20 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   const svc = F.services.find((s) => s.id === m[2])
   if (!svc) return err(404, 'not_found', 'service not found')
   if (flag('edgetraffic', '') === 'error') return err(503, 'unavailable', 'edge traffic unavailable')
-  const rng = (url.searchParams.get('range') || 'today') as 'today' | '24h' | '7d' | '30d' | '90d' | '180d' | '1y' | '3y'
-  if (!['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y'].includes(rng)) return err(422, 'invalid', 'invalid range')
+  const rawFrom = (url.searchParams.get('from') || '').trim()
+  const rawTo = (url.searchParams.get('to') || '').trim()
+  let rng: 'today' | '24h' | '7d' | '30d' | '90d' | '180d' | '1y' | '3y' | 'custom' = (url.searchParams.get('range') || 'today') as
+    | 'today'
+    | '24h'
+    | '7d'
+    | '30d'
+    | '90d'
+    | '180d'
+    | '1y'
+    | '3y'
+  if (!rawFrom && !rawTo && !['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y'].includes(rng)) {
+    return err(422, 'invalid', 'invalid range')
+  }
   let tzOffsetMin = 0
   const rawTz = url.searchParams.get('tz_offset')
   if (rawTz !== null && rawTz.trim() !== '') {
@@ -2399,10 +2411,41 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   const now = new Date()
   const curHourMs = Math.floor(now.getTime() / 3600_000) * 3600_000
   const longRangeDays: Partial<Record<typeof rng, number>> = { '30d': 30, '90d': 90, '180d': 180, '1y': 365, '3y': 1095 }
-  const bucketSeconds = rng === '1y' || rng === '3y' ? 604800 : rng in longRangeDays ? 86400 : rng === '7d' ? 21600 : 3600
+  let bucketSeconds = rng === '1y' || rng === '3y' ? 604800 : rng in longRangeDays ? 86400 : rng === '7d' ? 21600 : 3600
   let fromMs: number
   let toMs: number
-  if (rng === 'today') {
+  if (rawFrom || rawTo) {
+    if (!rawFrom) return err(422, 'invalid', 'from and to must be valid RFC3339 timestamps spanning at most 1095 days', 'from')
+    const parsedFrom = Date.parse(rawFrom)
+    const parsedTo = rawTo ? Date.parse(rawTo) : curHourMs + 3600_000
+    if (Number.isNaN(parsedFrom) || Number.isNaN(parsedTo)) {
+      return err(422, 'invalid', 'from and to must be valid RFC3339 timestamps spanning at most 1095 days', 'from')
+    }
+    const fHour = Math.floor(parsedFrom / 3600_000) * 3600_000
+    const tHour = rawTo ? Math.ceil(parsedTo / 3600_000) * 3600_000 : curHourMs + 3600_000
+    const spanMs = tHour - fHour
+    if (spanMs <= 0 || spanMs > 1096 * 86_400_000) {
+      return err(422, 'invalid', 'from and to must be valid RFC3339 timestamps spanning at most 1095 days', 'from')
+    }
+    rng = 'custom'
+    if (spanMs <= 48 * 3600_000) {
+      fromMs = fHour
+      toMs = tHour
+      bucketSeconds = 3600
+    } else if (spanMs <= 14 * 86_400_000) {
+      fromMs = fHour
+      toMs = tHour
+      bucketSeconds = 21600
+    } else if (spanMs <= 31 * 86_400_000) {
+      fromMs = fHour
+      toMs = tHour
+      bucketSeconds = 86400
+    } else {
+      fromMs = Math.floor(fHour / 86_400_000) * 86_400_000
+      toMs = Math.ceil(tHour / 86_400_000) * 86_400_000
+      bucketSeconds = spanMs <= 180 * 86_400_000 ? 86400 : 604800
+    }
+  } else if (rng === 'today') {
     const localMs = now.getTime() + tzOffsetMin * 60_000
     const localMidnightUtcMs = Math.floor(localMs / 86_400_000) * 86_400_000 - tzOffsetMin * 60_000
     toMs = curHourMs + 3600_000
@@ -2455,7 +2498,9 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
     })
   }
   const scale =
-    rng === 'today'
+    rng === 'custom'
+      ? Math.max(1, Math.round(((toMs - fromMs) / 86_400_000) * 0.8))
+      : rng === 'today'
       ? 1
       : rng === '24h'
         ? 1.45

@@ -155,6 +155,29 @@ func copyAndVerifyStream(src io.Reader, expectedSHA256 string, encrypted bool, d
 	return nil
 }
 
+const (
+	// maxDecompressedPartitionBytes caps total decompressed row bytes scanned from a single
+	// Parquet partition to protect panel memory against Zstd decompression bombs.
+	maxDecompressedPartitionBytes int64 = 1 << 30 // 1 GiB
+	// maxLookupResponseBytes caps total matched row payload returned by a single HTTP lookup.
+	maxLookupResponseBytes int64 = 32 << 20 // 32 MiB
+)
+
+func estimatedRowBytes(v any) int64 {
+	switch r := v.(type) {
+	case OTelTraceRow:
+		return int64(256 + len(r.OrgID) + len(r.TraceID) + len(r.RequestID) + len(r.ServiceID) +
+			len(r.EnvironmentID) + len(r.DeploymentID) + len(r.RootSpanName) + len(r.HTTPMethod) +
+			len(r.HTTPRoute) + len(r.Status) + len(r.ErrorType) + len(r.ErrorMessage) + len(r.SpansJSON))
+	case WAFEventRow:
+		return int64(192 + len(r.OrgID) + len(r.EventID) + len(r.ProjectID) + len(r.ServiceID) +
+			len(r.EnvironmentID) + len(r.RequestID) + len(r.Host) + len(r.Method) +
+			len(r.ClientIP) + len(r.Action) + len(r.MatchesJSON))
+	default:
+		return 256
+	}
+}
+
 // readParquetRows scans a plaintext Parquet file on disk in bounded batches and invokes match
 // for every row. Returning io.EOF from match stops scanning early.
 func readParquetRows[T any](parquetPath string, match func(T) error) error {
@@ -174,10 +197,15 @@ func readParquetRows[T any](parquetPath string, match func(T) error) error {
 	r := parquet.NewGenericReader[T](pf)
 	defer r.Close()
 
-	batch := make([]T, 256)
+	batch := make([]T, 64)
+	var scannedBytes int64
 	for {
 		n, err := r.Read(batch)
 		for i := 0; i < n; i++ {
+			scannedBytes += estimatedRowBytes(batch[i])
+			if scannedBytes > maxDecompressedPartitionBytes {
+				return fmt.Errorf("cold archive partition exceeds %d byte decompressed scan limit", maxDecompressedPartitionBytes)
+			}
 			if merr := match(batch[i]); merr != nil {
 				if errors.Is(merr, io.EOF) {
 					return nil

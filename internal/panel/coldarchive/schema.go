@@ -29,6 +29,10 @@ const (
 	maxRowsPerGroup = 4096
 )
 
+// ErrPartitionFilteredEmpty wraps core.ErrNotFound when a partition exists in the manifest but
+// contains zero remaining rows after applying pending service/project purges.
+var ErrPartitionFilteredEmpty = fmt.Errorf("cold archive partition has no remaining rows after pending purges: %w", core.ErrNotFound)
+
 var (
 	dayUTCRegex    = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
 	partNameRegex  = regexp.MustCompile(`^part-[0-9]{4,8}\.parquet(\.berth)?$`)
@@ -83,8 +87,9 @@ type OrgManifest struct {
 	UpdatedAt      time.Time                   `json:"updated_at"`
 	Watermarks     map[string]int64            `json:"watermarks"` // dataset -> next unarchived UTC day start (unix sec)
 	Partitions     []core.ColdArchivePartition `json:"partitions"`
-	PendingPurges  []PendingPurge              `json:"pending_purges,omitempty"`
-	PendingDeletes []PendingDelete             `json:"pending_deletes,omitempty"`
+	PendingPurges         []PendingPurge              `json:"pending_purges,omitempty"`
+	PendingDeletes        []PendingDelete             `json:"pending_deletes,omitempty"`
+	RemoteManifestPending bool                        `json:"remote_manifest_pending,omitempty"`
 }
 
 // ValidateDataset verifies that dataset is one of the supported cold archive datasets.

@@ -70,6 +70,7 @@ func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bo
 	kept := make([]json.RawMessage, 0, len(rawSpans))
 	var errCount int32
 	removed := false
+	removedErrSpan := false
 	for _, raw := range rawSpans {
 		var hdr struct {
 			ServiceID string `json:"service_id"`
@@ -77,10 +78,14 @@ func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bo
 		}
 		if err := json.Unmarshal(raw, &hdr); err != nil {
 			removed = true
+			removedErrSpan = true
 			continue
 		}
 		if hdr.ServiceID != "" && pm.services[hdr.ServiceID] {
 			removed = true
+			if hdr.Status == "error" {
+				removedErrSpan = true
+			}
 			continue
 		}
 		if hdr.Status == "error" {
@@ -101,10 +106,10 @@ func (pm purgeMatcher) scrubTrace(r OTelTraceRow) (out OTelTraceRow, modified bo
 	r.SpansJSON = string(enc)
 	r.SpanCount = int32(len(kept))
 	r.ErrorSpanCount = errCount
-	if errCount == 0 {
-		if r.Status == "error" {
-			r.Status = "ok"
-		}
+	if errCount == 0 && r.Status == "error" {
+		r.Status = "ok"
+	}
+	if errCount == 0 || removedErrSpan {
 		r.ErrorType = ""
 		r.ErrorMessage = ""
 	}
@@ -183,6 +188,16 @@ func validateRemoteKeyScope(remoteKey, prefix string, enforcePrefix bool, orgSlu
 	return nil
 }
 
+// parsePartSeq extracts the numeric sequence from part-NNNN.parquet[.berth].
+func parsePartSeq(name string) int {
+	stem := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSuffix(name, ".berth"), ".parquet"), "part-")
+	n, err := strconv.Atoi(stem)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 // nextRewrittenPartName allocates a fresh part-NNNN.parquet[.berth] filename for (dataset, dayUTC)
 // higher than every existing part sequence (including pending deletes) so rewritten partitions never
 // collide with or overwrite live files in place.
@@ -191,25 +206,17 @@ func nextRewrittenPartName(parts []core.ColdArchivePartition, deletes []PendingD
 	if strings.HasSuffix(oldPart, ".parquet.berth") {
 		ext = ".parquet.berth"
 	}
-	parseSeq := func(name string) int {
-		stem := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSuffix(name, ".berth"), ".parquet"), "part-")
-		n, err := strconv.Atoi(stem)
-		if err != nil || n < 0 {
-			return 0
-		}
-		return n
-	}
-	maxSeq := parseSeq(oldPart)
+	maxSeq := parsePartSeq(oldPart)
 	for _, p := range parts {
 		if p.Dataset == dataset && p.DayUTC == dayUTC {
-			if n := parseSeq(p.Part); n > maxSeq {
+			if n := parsePartSeq(p.Part); n > maxSeq {
 				maxSeq = n
 			}
 		}
 	}
 	for _, pd := range deletes {
 		if pd.Dataset == dataset && pd.DayUTC == dayUTC {
-			if n := parseSeq(pd.Part); n > maxSeq {
+			if n := parsePartSeq(pd.Part); n > maxSeq {
 				maxSeq = n
 			}
 		}
@@ -311,7 +318,7 @@ func (m *Manager) FlushOrgPendingPurges(ctx context.Context, orgID, orgSlug stri
 	if err != nil {
 		return err
 	}
-	if len(mf.PendingPurges) == 0 && len(mf.PendingDeletes) == 0 {
+	if len(mf.PendingPurges) == 0 && len(mf.PendingDeletes) == 0 && !mf.RemoteManifestPending {
 		return nil
 	}
 	var cfg core.TelemetryPlatform
@@ -323,6 +330,63 @@ func (m *Manager) FlushOrgPendingPurges(ctx context.Context, orgID, orgSlug stri
 		cfg = c
 	}
 	return m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, m.cfg.Now().UTC())
+}
+
+// fetchRemoteManifest downloads and strictly validates the org's remote S3 manifest.json.
+// Returns core.ErrNotFound (wrapped) when the remote manifest object does not exist.
+func (m *Manager) fetchRemoteManifest(ctx context.Context, rem Remote, prefix, orgID, orgSlug string) (*OrgManifest, error) {
+	rc, err := rem.Download(ctx, manifestRemoteKey(prefix, orgSlug))
+	if err != nil {
+		return nil, err
+	}
+	raw, rdErr := io.ReadAll(io.LimitReader(rc, maxRemoteManifestLen+1))
+	_ = rc.Close()
+	if rdErr != nil {
+		return nil, fmt.Errorf("read remote cold archive manifest: %w", rdErr)
+	}
+	if int64(len(raw)) > maxRemoteManifestLen {
+		return nil, fmt.Errorf("remote cold archive manifest exceeds %d bytes: %w", maxRemoteManifestLen, core.ErrInvalid)
+	}
+	var parsed OrgManifest
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("parse remote cold archive manifest: %w", err)
+	}
+	if parsed.OrgID != orgID || (parsed.OrgSlug != "" && parsed.OrgSlug != orgSlug) {
+		return nil, fmt.Errorf("remote cold archive manifest org mismatch: %w", core.ErrConflict)
+	}
+	parsed.OrgSlug = orgSlug
+	if parsed.Watermarks == nil {
+		parsed.Watermarks = map[string]int64{}
+	}
+	for i := range parsed.Partitions {
+		parsed.Partitions[i].LocalPresent = false
+		if err := validatePartitionMeta(parsed.Partitions[i], orgID, orgSlug); err != nil {
+			return nil, err
+		}
+		if parsed.Partitions[i].RemoteSynced || parsed.Partitions[i].RemoteKey != "" {
+			wantKey := partitionRemoteKey(prefix, orgSlug, parsed.Partitions[i].Dataset, parsed.Partitions[i].DayUTC, parsed.Partitions[i].Part)
+			if parsed.Partitions[i].RemoteKey != wantKey {
+				return nil, fmt.Errorf("remote cold archive partition key mismatch: %w", core.ErrConflict)
+			}
+		}
+	}
+	for _, pp := range parsed.PendingPurges {
+		if strings.TrimSpace(pp.ServiceID) == "" && strings.TrimSpace(pp.ProjectID) == "" {
+			return nil, fmt.Errorf("remote cold archive manifest has empty pending_purge: %w", core.ErrInvalid)
+		}
+	}
+	for _, pd := range parsed.PendingDeletes {
+		if err := validatePendingDelete(pd, orgSlug); err != nil {
+			return nil, err
+		}
+		if pd.RemoteKey != "" {
+			if err := validateRemoteKeyScope(pd.RemoteKey, prefix, true, orgSlug, pd.Dataset, pd.DayUTC, pd.Part); err != nil {
+				return nil, err
+			}
+		}
+	}
+	parsed.RemoteManifestPending = false
+	return &parsed, nil
 }
 
 func (m *Manager) purgeColdScope(ctx context.Context, orgID, orgSlug, projectID string, serviceIDs []string) error {
@@ -348,45 +412,29 @@ func (m *Manager) purgeColdScope(ctx context.Context, orgID, orgSlug, projectID 
 			return nil
 		}
 		// After a DR restore (before sync-down), local manifest.json may be absent while S3 still
-		// holds cold partitions. Pull remote manifest if present, or seed local PendingPurges so
-		// deleted service rows are scrubbed on sync-down and sweeps.
+		// holds cold partitions. Pull remote manifest if present; if S3 is transiently unreachable,
+		// seed a placeholder with RemoteManifestPending=true so future sweeps/sync-down pull the
+		// real remote manifest BEFORE scrubbing and NEVER overwrite S3 with an empty manifest.
 		var mf *OrgManifest
-		if rem, rerr := m.openRemote(ctx, cfg); rerr == nil && rem != nil {
-			if rc, derr := rem.Download(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug)); derr == nil {
-				raw, rdErr := io.ReadAll(io.LimitReader(rc, maxRemoteManifestLen+1))
-				_ = rc.Close()
-				if rdErr == nil && int64(len(raw)) <= maxRemoteManifestLen {
-					var parsed OrgManifest
-					if json.Unmarshal(raw, &parsed) == nil && parsed.OrgID == orgID && (parsed.OrgSlug == "" || parsed.OrgSlug == orgSlug) {
-						parsed.OrgSlug = orgSlug
-						if parsed.Watermarks == nil {
-							parsed.Watermarks = map[string]int64{}
-						}
-						valid := true
-						for i := range parsed.Partitions {
-							parsed.Partitions[i].LocalPresent = false
-							if err := validatePartitionMeta(parsed.Partitions[i], orgID, orgSlug); err != nil {
-								valid = false
-								break
-							}
-						}
-						if valid {
-							mf = &parsed
-						}
-					}
-				}
+		var remoteErr error
+		rem, rerr := m.openRemote(ctx, cfg)
+		if rerr != nil || rem == nil {
+			remoteErr = rerr
+			if remoteErr == nil {
+				remoteErr = errors.New("cold archive remote S3 unavailable")
+			}
+		} else {
+			parsed, derr := m.fetchRemoteManifest(ctx, rem, cfg.ColdArchive.S3.Prefix, orgID, orgSlug)
+			if derr == nil {
+				mf = parsed
 			} else if errors.Is(derr, core.ErrNotFound) {
 				// Confirmed: neither local nor remote manifest exists for this org.
 				return nil
-			}
-		}
-		if mf == nil {
-			mf = &OrgManifest{
-				Version:    manifestVersion,
-				OrgID:      orgID,
-				OrgSlug:    orgSlug,
-				Watermarks: map[string]int64{},
-				Partitions: []core.ColdArchivePartition{},
+			} else if errors.Is(derr, core.ErrInvalid) || errors.Is(derr, core.ErrConflict) {
+				// Remote manifest is corrupted/invalid; fail closed rather than clobbering S3.
+				return derr
+			} else {
+				remoteErr = derr
 			}
 		}
 		now := m.cfg.Now().UTC()
@@ -396,6 +444,22 @@ func (m *Manager) purgeColdScope(ctx context.Context, orgID, orgSlug, projectID 
 		}
 		if projectID != "" {
 			incoming = append(incoming, PendingPurge{ProjectID: projectID, RequestedAt: now})
+		}
+		if mf == nil {
+			mf = &OrgManifest{
+				Version:               manifestVersion,
+				OrgID:                 orgID,
+				OrgSlug:               orgSlug,
+				Watermarks:            map[string]int64{},
+				Partitions:            []core.ColdArchivePartition{},
+				RemoteManifestPending: true,
+			}
+			mergePendingPurges(&mf.PendingPurges, incoming)
+			mf.UpdatedAt = now
+			if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+				return err
+			}
+			return remoteErr
 		}
 		mergePendingPurges(&mf.PendingPurges, incoming)
 		mf.UpdatedAt = now
@@ -544,7 +608,7 @@ func (m *Manager) processPendingPurgesLocked(
 	now time.Time,
 ) error {
 	matcher := newPurgeMatcher(mf.PendingPurges)
-	if matcher.empty() && len(mf.PendingDeletes) == 0 {
+	if matcher.empty() && len(mf.PendingDeletes) == 0 && !mf.RemoteManifestPending {
 		return nil
 	}
 	s3Mode := cfg.ColdArchive.Mode == core.ColdArchiveModeS3 || cfg.ColdArchive.Mode == core.ColdArchiveModeS3Only
@@ -558,6 +622,62 @@ func (m *Manager) processPendingPurgesLocked(
 			remote, remoteInitErr = m.openRemote(ctx, cfg)
 		}
 		return remote, remoteInitErr
+	}
+
+	// If this manifest was seeded locally while S3 was unreachable after a DR restore, pull
+	// the authoritative remote manifest BEFORE draining or uploading so we never wipe S3.
+	if mf.RemoteManifestPending {
+		if !s3Mode {
+			mf.RemoteManifestPending = false
+			mf.UpdatedAt = now
+			if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+				return err
+			}
+		} else {
+			rem, rerr := getRemote()
+			if rerr != nil || rem == nil {
+				if rerr == nil {
+					rerr = errors.New("cold archive remote S3 unavailable to hydrate post-DR manifest")
+				}
+				return rerr
+			}
+			remoteMF, derr := m.fetchRemoteManifest(ctx, rem, cfg.ColdArchive.S3.Prefix, orgID, orgSlug)
+			if derr != nil && !errors.Is(derr, core.ErrNotFound) {
+				return derr
+			}
+			if remoteMF != nil {
+				mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
+				mergePendingDeletes(&mf.PendingDeletes, remoteMF.PendingDeletes)
+				byKey := make(map[string]core.ColdArchivePartition, len(mf.Partitions)+len(remoteMF.Partitions))
+				for _, p := range mf.Partitions {
+					byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
+				}
+				for _, rp := range remoteMF.Partitions {
+					k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
+					if _, ok := byKey[k]; !ok {
+						byKey[k] = rp
+					}
+				}
+				mf.Partitions = mf.Partitions[:0]
+				for _, p := range byKey {
+					mf.Partitions = append(mf.Partitions, p)
+				}
+				if mf.Watermarks == nil {
+					mf.Watermarks = map[string]int64{}
+				}
+				for ds, wm := range remoteMF.Watermarks {
+					if ValidateDataset(ds) == nil && wm > mf.Watermarks[ds] {
+						mf.Watermarks[ds] = wm
+					}
+				}
+				matcher = newPurgeMatcher(mf.PendingPurges)
+			}
+			mf.RemoteManifestPending = false
+			mf.UpdatedAt = now
+			if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+				return err
+			}
+		}
 	}
 
 	var firstErr error
@@ -974,6 +1094,7 @@ func (m *Manager) processPendingPurgesLocked(
 		if oldP.RemoteSynced && oldP.RemoteKey != "" && oldP.RemoteKey != newRemoteKey {
 			oldRemoteToDelete = oldP.RemoteKey
 		}
+		prevPendingDeletes := slices.Clone(mf.PendingDeletes)
 		if oldP.LocalPresent || oldRemoteToDelete != "" {
 			mergePendingDeletes(&mf.PendingDeletes, []PendingDelete{{
 				Dataset:      oldP.Dataset,
@@ -987,6 +1108,7 @@ func (m *Manager) processPendingPurgesLocked(
 		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
 			parts[i] = oldP
 			mf.Partitions = rebuildParts()
+			mf.PendingDeletes = prevPendingDeletes
 			if oldP.LocalPresent {
 				_ = os.Remove(newLocalPath)
 			}

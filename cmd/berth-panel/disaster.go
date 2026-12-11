@@ -114,6 +114,8 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	if fs.NArg() != 0 {
 		return true, errors.New("unexpected recovery command arguments")
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	if *keyFile == "" {
 		*keyFile = remote.keyFile
 	}
@@ -208,6 +210,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	defer clear(key)
 	var manifest disaster.Manifest
 	if command == "backup" {
+		if visited["dr-exclude-telemetry"] || visited["dr-include-hot-telemetry"] || visited["dr-include-cold-archive"] {
+			return true, errors.New("--dr-exclude-telemetry, --dr-include-hot-telemetry, and --dr-include-cold-archive apply only with --upload (use --exclude-telemetry, --include-hot-telemetry, or --include-cold-archive for local backup)")
+		}
 		if err := disaster.ValidateKeyLocation(*dataDir, *keyFile); err != nil {
 			return true, err
 		}

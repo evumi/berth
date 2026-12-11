@@ -26,10 +26,11 @@ import (
 )
 
 type memRemote struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	failUp  bool
-	failDel bool
+	mu       sync.Mutex
+	objects  map[string][]byte
+	failUp   bool
+	failDown bool
+	failDel  bool
 }
 
 func newMemRemote() *memRemote {
@@ -59,6 +60,9 @@ func (r *memRemote) UploadFile(_ context.Context, key, localPath, expectedSHA256
 func (r *memRemote) Download(_ context.Context, key string) (io.ReadCloser, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.failDown {
+		return nil, errors.New("simulated s3 download outage")
+	}
 	b, ok := r.objects[key]
 	if !ok {
 		return nil, core.ErrNotFound

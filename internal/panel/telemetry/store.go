@@ -777,7 +777,7 @@ func (s *Store) ExpireOldYears(ctx context.Context, orgID, orgSlug string, reten
 // ExpireWarmOverBytes evicts the oldest completed prior-year stats-<YYYY>.db shards when an
 // organization's warm telemetry footprint exceeds maxBytes. The active current year is preserved.
 func (s *Store) ExpireWarmOverBytes(ctx context.Context, orgID, orgSlug string, maxBytes int64, now time.Time) ([]int, error) {
-	if maxBytes <= 0 {
+	if maxBytes < 0 {
 		return nil, nil
 	}
 	if now.IsZero() {

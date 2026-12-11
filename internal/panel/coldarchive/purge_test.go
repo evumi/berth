@@ -347,22 +347,60 @@ func TestPurgePendingDeletesDurableRetryAndPostDRPurge(t *testing.T) {
 		t.Fatalf("expected promoted error fields from deleted child span cleared, got %+v", rows[0])
 	}
 
-	// 2. Post-DR restore scenario: local archive dir absent, only remote S3 manifest + part-0002 exist.
-	//    PurgeServiceCold(svc_b) must pull remote manifest and scrub S3 partition cleanly!
+	// 2. Post-DR restore scenario with transient S3 outage: local archive dir absent, S3 manifest
+	//    download fails transiently. PurgeServiceCold must seed RemoteManifestPending=true and
+	//    MUST NOT overwrite remote S3 manifest.json with an empty manifest!
 	if err := os.RemoveAll(orgArchiveDir(dataDir, "acme")); err != nil {
 		t.Fatal(err)
 	}
-	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_b"); err != nil {
-		t.Fatalf("post-DR PurgeServiceCold(svc_b): %v", err)
-	}
 	newKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, "acme", DatasetOTelTraces, "2026-06-01", "part-0002.parquet.berth")
+	rem.mu.Lock()
+	rem.failDown = true
+	rem.mu.Unlock()
+	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_b"); err == nil {
+		t.Fatalf("expected error during post-DR purge when S3 manifest download is failing")
+	}
+	mfPending, err := loadManifest(dataDir, "org_a", "acme")
+	if err != nil || !mfPending.RemoteManifestPending || len(mfPending.PendingPurges) == 0 {
+		t.Fatalf("expected RemoteManifestPending=true with durable PendingPurges, got %+v err=%v", mfPending, err)
+	}
+	// Remote S3 manifest must still list part-0002 untouched (not clobbered with empty manifest!).
+	mfKey := manifestRemoteKey(cfg.ColdArchive.S3.Prefix, "acme")
+	rem.mu.Lock()
+	remMFBytes := append([]byte(nil), rem.objects[mfKey]...)
+	rem.failDown = false
+	rem.mu.Unlock()
+	if !bytes.Contains(remMFBytes, []byte("part-0002.parquet.berth")) {
+		t.Fatalf("remote S3 manifest was clobbered during transient outage: %s", string(remMFBytes))
+	}
+	// Once S3 recovers, FlushOrgPendingPurges hydrates remote manifest and scrubs part-0002 cleanly.
+	if err := coldMgr.FlushOrgPendingPurges(ctx, "org_a", "acme"); err != nil {
+		t.Fatalf("FlushOrgPendingPurges after post-DR S3 recovery: %v", err)
+	}
 	if rem.has(newKey) {
-		t.Fatalf("post-DR purge failed to delete remote S3 object %s", newKey)
+		t.Fatalf("post-DR purge failed to delete remote S3 object %s after S3 recovery", newKey)
+	}
+	mfAfterDR, err := loadManifest(dataDir, "org_a", "acme")
+	if err != nil || mfAfterDR.RemoteManifestPending || len(mfAfterDR.PendingPurges) != 0 {
+		t.Fatalf("expected RemoteManifestPending=false and PendingPurges empty after recovery, got %+v err=%v", mfAfterDR, err)
 	}
 
-	// 3. scrubTrace fails closed on malformed SpansJSON when service purges are active.
+	// 3. scrubTrace fails closed on malformed SpansJSON and clears promoted error fields even when
+	//    both a deleted child span and a surviving span had status="error".
 	pm := newPurgeMatcher([]PendingPurge{{ServiceID: "svc_a"}})
 	if _, _, drop := pm.scrubTrace(OTelTraceRow{ServiceID: "svc_b", SpansJSON: "{not-json-array"}); !drop {
 		t.Fatalf("expected malformed SpansJSON to fail closed (drop=true)")
+	}
+	dualScrubbed, mod, drop := pm.scrubTrace(OTelTraceRow{
+		ServiceID:      "svc_b",
+		Status:         "error",
+		ErrorType:      "DeletedSvcErr",
+		ErrorMessage:   "secret deleted service error",
+		SpanCount:      2,
+		ErrorSpanCount: 2,
+		SpansJSON:      `[{"span_id":"s1","service_id":"svc_b","status":"error"},{"span_id":"s2","service_id":"svc_a","status":"error"}]`,
+	})
+	if drop || !mod || dualScrubbed.Status != "error" || dualScrubbed.ErrorSpanCount != 1 || dualScrubbed.ErrorType != "" || dualScrubbed.ErrorMessage != "" {
+		t.Fatalf("expected deleted child error text cleared while preserving surviving error status, got %+v mod=%v drop=%v", dualScrubbed, mod, drop)
 	}
 }

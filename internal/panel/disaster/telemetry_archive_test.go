@@ -88,7 +88,7 @@ func seedTelemetryAndOTel(t *testing.T, dataDir, orgID, orgSlug string) {
 	coldPayload := []byte("encrypted-cold-payload")
 	coldSum := sha256.Sum256(coldPayload)
 	must(t, os.WriteFile(filepath.Join(coldDir, "part-0001.parquet.berth"), coldPayload, 0o600))
-	manifestJSON := fmt.Sprintf(`{"version":1,"org_id":%q,"org_slug":%q,"partitions":[{"org_id":%q,"org_slug":%q,"dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":true}]}`,
+	manifestJSON := fmt.Sprintf(`{"version":1,"org_id":%q,"org_slug":%q,"partitions":[{"org_id":%q,"org_slug":%q,"dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":true}]}`,
 		orgID, orgSlug, orgID, orgSlug, len(coldPayload), hex.EncodeToString(coldSum[:]))
 	must(t, os.WriteFile(filepath.Join(dataDir, "archive", "orgs", orgSlug, "manifest.json"), []byte(manifestJSON), 0o600))
 }
@@ -321,18 +321,18 @@ func TestColdArchiveRestoreIntegrityChecks(t *testing.T) {
 
 	// 1. Valid local partition + matching SHA-256 + valid pending_purges passes.
 	dOK := t.TempDir()
-	writeCold(dOK, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":true}],"pending_purges":[{"service_id":"svc_gone"}]}`, len(payload), hexSum),
+	writeCold(dOK, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":true}],"pending_purges":[{"service_id":"svc_gone"}]}`, len(payload), hexSum),
 		map[string][]byte{"waf-events/dt=2025-05-01/part-0001.parquet.berth": payload})
 	must(t, validateTelemetryTree(ctx, dOK, orgMap))
 
 	// 2. S3-only manifest (local_present: false, no local file on disk) passes.
 	dS3Only := t.TempDir()
-	writeCold(dS3Only, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"otel-traces","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true}]}`, len(payload), hexSum), nil)
+	writeCold(dS3Only, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"otel-traces","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true}]}`, len(payload), hexSum), nil)
 	must(t, validateTelemetryTree(ctx, dS3Only, orgMap))
 
 	// 3. Tampered local partition (SHA-256 mismatch) is rejected.
 	dTamper := t.TempDir()
-	writeCold(dTamper, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":true}]}`, len(payload), hexSum),
+	writeCold(dTamper, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":true}]}`, len(payload), hexSum),
 		map[string][]byte{"waf-events/dt=2025-05-01/part-0001.parquet.berth": []byte("corrupted-bytes!")})
 	if err := validateTelemetryTree(ctx, dTamper, orgMap); err == nil {
 		t.Fatalf("expected SHA-256 mismatch to fail validation")
@@ -340,7 +340,7 @@ func TestColdArchiveRestoreIntegrityChecks(t *testing.T) {
 
 	// 4. Missing file for local_present: true partition is rejected.
 	dMissing := t.TempDir()
-	writeCold(dMissing, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":true}]}`, len(payload), hexSum), nil)
+	writeCold(dMissing, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":true}]}`, len(payload), hexSum), nil)
 	if err := validateTelemetryTree(ctx, dMissing, orgMap); err == nil {
 		t.Fatalf("expected missing local_present file to fail validation")
 	}
@@ -369,14 +369,14 @@ func TestColdArchiveRestoreIntegrityChecks(t *testing.T) {
 
 	// 8. Cross-org tampered remote_key is rejected.
 	dBadRemoteKey := t.TempDir()
-	writeCold(dBadRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/evilorg/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
+	writeCold(dBadRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/evilorg/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
 	if err := validateTelemetryTree(ctx, dBadRemoteKey, orgMap); err == nil {
 		t.Fatalf("expected cross-org remote_key to fail validation")
 	}
 
 	// 9. Valid org-scoped remote_key passes.
 	dGoodRemoteKey := t.TempDir()
-	writeCold(dGoodRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/acme/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
+	writeCold(dGoodRemoteKey, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":true,"size_bytes":%d,"sha256":%q,"local_present":false,"remote_synced":true,"remote_key":"cold/orgs/acme/waf-events/dt=2025-05-01/part-0001.parquet.berth"}]}`, len(payload), hexSum), nil)
 	must(t, validateTelemetryTree(ctx, dGoodRemoteKey, orgMap))
 
 	// 10. Cross-org tampered pending_deletes remote_key is rejected.
@@ -392,6 +392,14 @@ func TestColdArchiveRestoreIntegrityChecks(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(dUnknownWarmState, "otel", "ghostorg", "warm-state.json"), []byte(`{"red_watermark":0}`), 0o600))
 	if err := validateTelemetryTree(ctx, dUnknownWarmState, orgMap); err == nil {
 		t.Fatalf("expected unknown org otel warm-state.json to fail validation")
+	}
+
+	// 12. Encrypted flag mismatch against .parquet.berth extension is rejected.
+	dBadEnc := t.TempDir()
+	writeCold(dBadEnc, fmt.Sprintf(`{"version":1,"org_id":"org_1","org_slug":"acme","partitions":[{"org_id":"org_1","org_slug":"acme","dataset":"waf-events","day_utc":"2025-05-01","part":"part-0001.parquet.berth","encrypted":false,"size_bytes":%d,"sha256":%q,"local_present":true}]}`, len(payload), hexSum),
+		map[string][]byte{"waf-events/dt=2025-05-01/part-0001.parquet.berth": payload})
+	if err := validateTelemetryTree(ctx, dBadEnc, orgMap); err == nil {
+		t.Fatalf("expected encrypted flag mismatch to fail validation")
 	}
 }
 
@@ -563,5 +571,25 @@ func TestStandaloneTelemetryArchiveForPostgres(t *testing.T) {
 	// validateTelemetryTree rejects unknown org directory not present in berth.db orgIDBySlug map.
 	if err := validateTelemetryTree(ctx, destDir, map[string]string{"other": "org_other"}); err == nil {
 		t.Fatalf("expected validateTelemetryTree to reject shard for org slug absent from berth.db")
+	}
+
+	// Orphaned / pending-delete cold partition on disk not listed in manifest.json must NOT
+	// break backup creation with IncludeColdArchive and must NOT be packaged into the archive.
+	orphanPath := filepath.Join(srcDir, "archive", "orgs", "pgteam", "waf-events", "dt=2025-05-01", "part-0099.parquet.berth")
+	must(t, os.WriteFile(orphanPath, []byte("orphan-pending-delete-part"), 0o600))
+	cleanArch := filepath.Join(t.TempDir(), "clean-cold.bdr")
+	cleanM, err := CreateTelemetryArchive(ctx, srcDir, cleanArch, key, "pg-test", CreateOptions{
+		IncludeColdArchive: true,
+	})
+	must(t, err)
+	cleanPaths := map[string]bool{}
+	for _, p := range manifestPaths(cleanM) {
+		cleanPaths[p] = true
+	}
+	if cleanPaths["archive/orgs/pgteam/waf-events/dt=2025-05-01/part-0099.parquet.berth"] {
+		t.Fatalf("orphan cold partition not in manifest should not be archived: %v", cleanPaths)
+	}
+	if !cleanPaths["archive/orgs/pgteam/waf-events/dt=2025-05-01/part-0001.parquet.berth"] {
+		t.Fatalf("manifest-listed cold partition missing from archive: %v", cleanPaths)
 	}
 }

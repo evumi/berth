@@ -47,6 +47,11 @@ type Config struct {
 	Log          *slog.Logger
 }
 
+type orgLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Manager orchestrates Archive-Before-Prune Parquet cold archiving, S3 incremental upload,
 // 3-year retention expiry, single-day trace/WAF lookup, and decrypted Parquet export.
 type Manager struct {
@@ -54,7 +59,7 @@ type Manager struct {
 
 	// orgLocks serialize manifest + partition updates per org slug.
 	mu       sync.Mutex
-	orgLocks map[string]*sync.Mutex
+	orgLocks map[string]*orgLockEntry
 
 	keyMu   sync.Mutex
 	dataKey []byte
@@ -75,7 +80,7 @@ func New(cfg Config) *Manager {
 	}
 	return &Manager{
 		cfg:      cfg,
-		orgLocks: map[string]*sync.Mutex{},
+		orgLocks: map[string]*orgLockEntry{},
 	}
 }
 
@@ -83,12 +88,21 @@ func (m *Manager) lockOrg(orgSlug string) func() {
 	m.mu.Lock()
 	l, ok := m.orgLocks[orgSlug]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &orgLockEntry{}
 		m.orgLocks[orgSlug] = l
 	}
+	l.refs++
 	m.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		m.mu.Lock()
+		l.refs--
+		if l.refs == 0 && m.orgLocks[orgSlug] == l {
+			delete(m.orgLocks, orgSlug)
+		}
+		m.mu.Unlock()
+	}
 }
 
 // derivePartitionKey binds encryption to (orgID, dataset, dayUTC, part) via HMAC-SHA256
@@ -252,12 +266,7 @@ func (m *Manager) DeleteOrgCold(ctx context.Context, orgSlug string) error {
 		return err
 	}
 	unlock := m.lockOrg(orgSlug)
-	defer func() {
-		unlock()
-		m.mu.Lock()
-		delete(m.orgLocks, orgSlug)
-		m.mu.Unlock()
-	}()
+	defer unlock()
 
 	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
 	orgDir := orgArchiveDir(m.cfg.DataDir, orgSlug)
@@ -332,9 +341,14 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	if err != nil {
 		return err
 	}
-	if len(mf.PendingPurges) > 0 || len(mf.PendingDeletes) > 0 {
+	if len(mf.PendingPurges) > 0 || len(mf.PendingDeletes) > 0 || mf.RemoteManifestPending {
 		if perr := m.processPendingPurgesLocked(ctx, orgID, orgSlug, mf, cfg, now); perr != nil {
 			m.cfg.Log.Warn("cold archive pending purge retry incomplete", "org", orgSlug, "err", perr)
+		}
+		if mf.RemoteManifestPending {
+			// Do not archive or mirror an unhydrated placeholder manifest to S3 until remote
+			// manifest hydration succeeds (avoiding clobbering existing S3 partitions).
+			return errors.New("cold archive remote manifest hydration pending; deferring archive sweep")
 		}
 	}
 	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
@@ -900,7 +914,7 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 			return "", err
 		}
 		if n == 0 {
-			return "", core.ErrNotFound
+			return "", ErrPartitionFilteredEmpty
 		}
 		f, err := os.Open(filteredPath)
 		if err != nil {
@@ -1154,8 +1168,9 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 	}
 
 	out := []OTelTraceRow{}
+	var respBytes int64
 	for _, partName := range parts {
-		if len(out) >= 100 {
+		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
 		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetOTelTraces, dayUTC, partName)
@@ -1177,8 +1192,13 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 				return nil
 			}
 			if (traceID != "" && strings.ToLower(scrubbed.TraceID) == traceID) || (requestID != "" && scrubbed.RequestID == requestID) {
+				rb := estimatedRowBytes(scrubbed)
+				if len(out) > 0 && respBytes+rb > maxLookupResponseBytes {
+					return io.EOF
+				}
 				out = append(out, scrubbed)
-				if len(out) >= 100 {
+				respBytes += rb
+				if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 					return io.EOF
 				}
 			}
@@ -1205,8 +1225,9 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 	}
 
 	out := []WAFEventRow{}
+	var respBytes int64
 	for _, partName := range parts {
-		if len(out) >= 100 {
+		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
 		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetWAFEvents, dayUTC, partName)
@@ -1227,8 +1248,13 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 				return nil
 			}
 			if row.RequestID == requestID {
+				rb := estimatedRowBytes(row)
+				if len(out) > 0 && respBytes+rb > maxLookupResponseBytes {
+					return io.EOF
+				}
 				out = append(out, row)
-				if len(out) >= 100 {
+				respBytes += rb
+				if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 					return io.EOF
 				}
 			}
@@ -1266,27 +1292,7 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 	if err != nil {
 		return 0, err
 	}
-	if rc, err := remote.Download(ctx, manifestRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug)); err == nil {
-		raw, rerr := io.ReadAll(io.LimitReader(rc, maxRemoteManifestLen+1))
-		_ = rc.Close()
-		if rerr != nil {
-			return 0, fmt.Errorf("read remote cold archive manifest: %w", rerr)
-		}
-		if int64(len(raw)) > maxRemoteManifestLen {
-			return 0, fmt.Errorf("remote cold archive manifest exceeds %d bytes: %w", maxRemoteManifestLen, core.ErrInvalid)
-		}
-		var remoteMF OrgManifest
-		if err := json.Unmarshal(raw, &remoteMF); err != nil {
-			return 0, fmt.Errorf("parse remote cold archive manifest: %w", err)
-		}
-		if remoteMF.OrgID != orgID || remoteMF.OrgSlug != orgSlug {
-			return 0, fmt.Errorf("remote cold archive manifest org mismatch: %w", core.ErrConflict)
-		}
-		for _, pd := range remoteMF.PendingDeletes {
-			if err := validatePendingDelete(pd, orgSlug); err != nil {
-				return 0, err
-			}
-		}
+	if remoteMF, err := m.fetchRemoteManifest(ctx, remote, cfg.ColdArchive.S3.Prefix, orgID, orgSlug); err == nil {
 		mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
 		mergePendingDeletes(&mf.PendingDeletes, remoteMF.PendingDeletes)
 		pendingDelParts := map[string]bool{}
@@ -1294,36 +1300,69 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 			pendingDelParts[pd.Dataset+"|"+pd.DayUTC+"|"+pd.Part] = true
 		}
 
-		// Track days that already have a higher local part sequence so a stale remote manifest
-		// cannot resurrect a superseded earlier part (e.g. part-0001 alongside local part-0002).
-		byKey := map[string]core.ColdArchivePartition{}
-		localMaxPart := map[string]string{}
+		// Filter out pending-delete entries from both local and remote manifests, and compare
+		// part sequence numbers numerically so neither a stale remote manifest nor a stale local
+		// manifest can resurrect a superseded part (e.g. part-0001 vs part-0002 or part-9999 vs part-10000).
+		localByKey := map[string]core.ColdArchivePartition{}
+		localMaxSeq := map[string]int{}
 		for _, p := range mf.Partitions {
-			byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
+			k := p.Dataset + "|" + p.DayUTC + "|" + p.Part
+			if pendingDelParts[k] {
+				if p.LocalPresent {
+					mergePendingDeletes(&mf.PendingDeletes, []PendingDelete{{
+						Dataset:      p.Dataset,
+						DayUTC:       p.DayUTC,
+						Part:         p.Part,
+						LocalPresent: true,
+					}})
+				}
+				continue
+			}
+			localByKey[k] = p
 			dk := p.Dataset + "|" + p.DayUTC
-			if p.Part > localMaxPart[dk] {
-				localMaxPart[dk] = p.Part
+			if seq := parsePartSeq(p.Part); seq > localMaxSeq[dk] {
+				localMaxSeq[dk] = seq
 			}
 		}
+		remoteByKey := map[string]core.ColdArchivePartition{}
+		remoteMaxSeq := map[string]int{}
 		for _, rp := range remoteMF.Partitions {
-			if err := validatePartitionMeta(rp, orgID, orgSlug); err != nil {
-				return 0, err
-			}
-			wantKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug, rp.Dataset, rp.DayUTC, rp.Part)
-			if rp.RemoteSynced || rp.RemoteKey != "" {
-				if rp.RemoteKey != wantKey {
-					return 0, fmt.Errorf("remote cold archive partition key mismatch: %w", core.ErrConflict)
-				}
-			}
-			rp.OrgSlug = orgSlug
 			k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
 			if pendingDelParts[k] {
 				continue
 			}
-			if maxLocal := localMaxPart[rp.Dataset+"|"+rp.DayUTC]; maxLocal != "" && rp.Part < maxLocal {
+			remoteByKey[k] = rp
+			dk := rp.Dataset + "|" + rp.DayUTC
+			if seq := parsePartSeq(rp.Part); seq > remoteMaxSeq[dk] {
+				remoteMaxSeq[dk] = seq
+			}
+		}
+
+		byKey := make(map[string]core.ColdArchivePartition, len(localByKey)+len(remoteByKey))
+		for k, lp := range localByKey {
+			dk := lp.Dataset + "|" + lp.DayUTC
+			if _, onRemote := remoteByKey[k]; !onRemote && remoteMaxSeq[dk] > 0 && localMaxSeq[dk] < remoteMaxSeq[dk] && parsePartSeq(lp.Part) < remoteMaxSeq[dk] {
+				// Remote has a strictly newer rewritten part for this day; retire stale local part.
+				if lp.LocalPresent {
+					mergePendingDeletes(&mf.PendingDeletes, []PendingDelete{{
+						Dataset:      lp.Dataset,
+						DayUTC:       lp.DayUTC,
+						Part:         lp.Part,
+						LocalPresent: true,
+					}})
+				}
 				continue
 			}
-			if cur, ok := byKey[k]; ok {
+			byKey[k] = lp
+		}
+		for k, rp := range remoteByKey {
+			dk := rp.Dataset + "|" + rp.DayUTC
+			cur, existsLocally := byKey[k]
+			if !existsLocally && localMaxSeq[dk] > 0 && remoteMaxSeq[dk] < localMaxSeq[dk] && parsePartSeq(rp.Part) < localMaxSeq[dk] {
+				// Local has a strictly newer rewritten part while remote manifest is stale; skip.
+				continue
+			}
+			if existsLocally {
 				rp.LocalPresent = cur.LocalPresent
 			} else {
 				rp.LocalPresent = false
@@ -1339,7 +1378,10 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 				mf.Watermarks[ds] = wm
 			}
 		}
-	} else if !errors.Is(err, core.ErrNotFound) {
+		mf.RemoteManifestPending = false
+	} else if errors.Is(err, core.ErrNotFound) {
+		mf.RemoteManifestPending = false
+	} else {
 		return 0, fmt.Errorf("download remote cold archive manifest: %w", err)
 	}
 

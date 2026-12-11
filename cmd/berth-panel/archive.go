@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/coldarchive"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/secrets"
@@ -147,7 +146,7 @@ func archiveCommand(args []string, out io.Writer) error {
 			cerr := f.Close()
 			if expErr != nil || cerr != nil {
 				_ = os.Remove(dstPath)
-				if errors.Is(expErr, core.ErrNotFound) {
+				if errors.Is(expErr, coldarchive.ErrPartitionFilteredEmpty) {
 					// All rows in this partition were filtered by pending service purges; skip cleanly.
 					continue
 				}

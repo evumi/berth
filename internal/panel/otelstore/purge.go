@@ -213,23 +213,32 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 			ph := placeholders(len(chunk))
 			args := toAny(chunk)
 			// Track surviving parent traces that had child spans belonging to the deleted
-			// service(s) so we can recompute span counts and clear promoted error fields.
+			// service(s) — and whether any removed child span had status='error' — so we can
+			// recompute span counts and clear promoted error fields without leaking deleted
+			// service error text even when another surviving span also errored.
 			rows, err := tx.QueryContext(ctx,
-				`SELECT DISTINCT ts.trace_row_id FROM trace_spans ts
+				`SELECT ts.trace_row_id, MAX(CASE WHEN ts.status = 'error' THEN 1 ELSE 0 END)
+				 FROM trace_spans ts
 				 JOIN trace_summaries s ON s.id = ts.trace_row_id
-				 WHERE ts.service_id IN (`+ph+`) AND s.service_id NOT IN (`+ph+`)`,
+				 WHERE ts.service_id IN (`+ph+`) AND s.service_id NOT IN (`+ph+`)
+				 GROUP BY ts.trace_row_id`,
 				append(args, args...)...)
 			if err != nil {
 				return err
 			}
 			var affectedTraceRows []int64
+			var affectedErrTraceRows []int64
 			for rows.Next() {
 				var rowID int64
-				if err := rows.Scan(&rowID); err != nil {
+				var hadRemovedErr int
+				if err := rows.Scan(&rowID, &hadRemovedErr); err != nil {
 					_ = rows.Close()
 					return err
 				}
 				affectedTraceRows = append(affectedTraceRows, rowID)
+				if hadRemovedErr != 0 {
+					affectedErrTraceRows = append(affectedErrTraceRows, rowID)
+				}
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()
@@ -279,6 +288,21 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 					        WHEN (SELECT COUNT(*) FROM trace_spans WHERE trace_row_id = trace_summaries.id AND status = 'error') = 0 THEN ''
 					        ELSE error_group
 					    END
+					WHERE id IN (`+idPH+`)`, idArgs...); err != nil {
+					return err
+				}
+			}
+			for start := 0; start < len(affectedErrTraceRows); start += purgeChunkSize {
+				end := min(start+purgeChunkSize, len(affectedErrTraceRows))
+				sub := affectedErrTraceRows[start:end]
+				idArgs := make([]any, len(sub))
+				for i, id := range sub {
+					idArgs[i] = id
+				}
+				idPH := placeholders(len(sub))
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE trace_summaries
+					SET error_type = '', error_message = '', error_group = ''
 					WHERE id IN (`+idPH+`)`, idArgs...); err != nil {
 					return err
 				}

@@ -374,42 +374,99 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 	}
 
 	// 4. Optional local cold archive files: archive/orgs/<slug>/...
+	// Stage only manifest.json and partitions listed in each org's manifest so orphaned or
+	// pending-delete files left after an interrupted purge cannot break backup creation.
 	if opts.IncludeColdArchive {
 		if err := rejectSymlinkComponents(dataDir, "archive/orgs"); err != nil {
 			return TelemetrySummary{}, err
 		}
 		archDir := filepath.Join(dataDir, "archive", "orgs")
-		if _, err := os.Lstat(archDir); err == nil {
-			err = filepath.WalkDir(archDir, func(path string, e fs.DirEntry, walkErr error) error {
-				if walkErr != nil {
-					return walkErr
-				}
+		entries, err := os.ReadDir(archDir)
+		if err == nil {
+			for _, e := range entries {
 				if ctx.Err() != nil {
-					return ctx.Err()
+					return TelemetrySummary{}, ctx.Err()
 				}
 				if e.Type()&os.ModeSymlink != 0 {
-					return errors.New("symlinks are not allowed in recovery material")
+					return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
 				}
-				if e.IsDir() {
-					return nil
+				if !e.IsDir() {
+					continue
 				}
-				rel, err := filepath.Rel(dataDir, path)
-				if err != nil {
-					return err
+				slug := e.Name()
+				if telemetry.ValidateOrgSlug(slug) != nil {
+					continue
 				}
-				slash := filepath.ToSlash(rel)
-				if !isColdArchivePath(strings.Split(slash, "/")) {
-					return nil
+				mfRel := filepath.Join("archive", "orgs", slug, "manifest.json")
+				if err := rejectSymlinkComponents(dataDir, filepath.ToSlash(mfRel)); err != nil {
+					return TelemetrySummary{}, err
 				}
-				if err := copyPrivate(path, filepath.Join(stage, rel)); err != nil {
-					return err
+				mfSrc := filepath.Join(dataDir, mfRel)
+				if _, lerr := os.Lstat(mfSrc); errors.Is(lerr, os.ErrNotExist) {
+					continue
+				} else if lerr != nil {
+					return TelemetrySummary{}, lerr
+				}
+				rawMF, rerr := readBoundedFile(mfSrc, maxColdManifestBytes)
+				if rerr != nil {
+					return TelemetrySummary{}, fmt.Errorf("read cold archive manifest %s: %w", slug, rerr)
+				}
+				var mf struct {
+					Partitions []struct {
+						Dataset      string `json:"dataset"`
+						DayUTC       string `json:"day_utc"`
+						Part         string `json:"part"`
+						LocalPresent bool   `json:"local_present"`
+					} `json:"partitions"`
+				}
+				if uerr := json.Unmarshal(rawMF, &mf); uerr != nil {
+					return TelemetrySummary{}, fmt.Errorf("parse cold archive manifest %s: %w", slug, uerr)
+				}
+				if err := copyPrivate(mfSrc, filepath.Join(stage, mfRel)); err != nil {
+					return TelemetrySummary{}, err
 				}
 				summary.Cold = true
 				summary.ColdFiles++
-				return nil
-			})
-			if err != nil {
-				return TelemetrySummary{}, err
+
+				seenParts := make(map[string]bool, len(mf.Partitions))
+				for _, p := range mf.Partitions {
+					if ctx.Err() != nil {
+						return TelemetrySummary{}, ctx.Err()
+					}
+					partSlash := "archive/orgs/" + slug + "/" + p.Dataset + "/dt=" + p.DayUTC + "/" + p.Part
+					if !isColdArchivePath(strings.Split(partSlash, "/")) {
+						return TelemetrySummary{}, fmt.Errorf("invalid cold archive partition path %s in manifest %s", partSlash, slug)
+					}
+					if seenParts[partSlash] {
+						continue
+					}
+					seenParts[partSlash] = true
+					partRel := filepath.FromSlash(partSlash)
+					if err := rejectSymlinkComponents(dataDir, partSlash); err != nil {
+						return TelemetrySummary{}, err
+					}
+					partSrc := filepath.Join(dataDir, partRel)
+					st, serr := os.Lstat(partSrc)
+					if errors.Is(serr, os.ErrNotExist) {
+						if p.LocalPresent {
+							return TelemetrySummary{}, fmt.Errorf("cold archive partition %s marked local_present but missing", partSlash)
+						}
+						continue
+					}
+					if serr != nil {
+						return TelemetrySummary{}, serr
+					}
+					if st.Mode()&os.ModeSymlink != 0 {
+						return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
+					}
+					if !st.Mode().IsRegular() {
+						continue
+					}
+					if err := copyPrivate(partSrc, filepath.Join(stage, partRel)); err != nil {
+						return TelemetrySummary{}, err
+					}
+					summary.ColdFiles++
+				}
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return TelemetrySummary{}, err
@@ -641,6 +698,7 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 			Dataset      string `json:"dataset"`
 			DayUTC       string `json:"day_utc"`
 			Part         string `json:"part"`
+			Encrypted    bool   `json:"encrypted"`
 			SizeBytes    int64  `json:"size_bytes"`
 			SHA256       string `json:"sha256"`
 			LocalPresent bool   `json:"local_present"`
@@ -725,6 +783,9 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 		}
 		if !coldPartFileRegex.MatchString(p.Part) {
 			return errors.New("invalid partition filename")
+		}
+		if p.Encrypted != strings.HasSuffix(p.Part, ".parquet.berth") {
+			return errors.New("partition encrypted flag does not match filename extension")
 		}
 		if !sha256HexRegex.MatchString(p.SHA256) {
 			return errors.New("invalid partition sha256")
