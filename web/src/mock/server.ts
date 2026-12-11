@@ -1,5 +1,6 @@
-import { analyticsEnabled, installAnalyticsMock, setAnalytics } from './analytics'
+import { installAnalyticsMock, analyticsEnabled, setAnalytics } from './analytics'
 import { installOTelMock, otelCapabilityEnabled, otelPluginEnabled, setOtelCapability } from './otel'
+import { installTelemetryMock } from './telemetry'
 import { installGeoMock } from './geo'
 import { installTransferMock } from './transfer'
 import { installDbImportMock } from './db-import'
@@ -127,6 +128,7 @@ const on = (method: string, pattern: string, h: Handler) =>
 
 installAnalyticsMock({ on, json, err, flag })
 installOTelMock({ on, json, err, flag })
+installTelemetryMock({ on, json, err, admin: () => platformAdmin, role: () => roleOverride })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
 const twoFactor = createTwoFactorMock(flag)
@@ -2230,8 +2232,42 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
   if (!s) return err(404, 'not_found', 'service not found')
   const env = url.searchParams.get('environment')
   const ins = F.instances.filter((i) => i.service_id === s.id && (!env || i.environment_id === env))
-  const since = Date.parse(url.searchParams.get('since') ?? '') || Date.now() - 3600_000
-  const span = Date.now() - since
+  const now = Date.now()
+  const maxSpan = 1095 * 86_400_000
+  const parsedSince = Date.parse(url.searchParams.get('since') ?? '') || now - 3600_000
+  const since = Math.max(now - maxSpan, parsedSince)
+  const span = Math.max(60_000, now - since)
+  if (span > 7 * 86_400_000) {
+    const warm = span > 90 * 86_400_000
+    const resSec = warm ? 86400 : 3600
+    const n = Math.min(warm ? 365 : 180, Math.max(2, Math.floor(span / (resSec * 1000))))
+    const step = span / n
+    const replicas = Math.max(1, ins.length)
+    const series = Array.from({ length: n }, (_, j) => {
+      const t = since + j * step
+      const wave = Math.sin(j / 8) * 0.45 + 0.55
+      const cpuAvg = Math.round((140 + wave * 240) * (s.resources.cpu_milli / 1000) * replicas)
+      const memAvg = Math.round(s.resources.memory_mb * (0.42 + 0.08 * Math.sin(j / 12)) * replicas)
+      return {
+        at: new Date(t).toISOString(),
+        cpu_milli_avg: cpuAvg,
+        cpu_milli_max: Math.round(cpuAvg * 1.45),
+        memory_mb_avg: memAvg,
+        memory_mb_max: Math.min(s.resources.memory_mb * replicas, Math.round(memAvg * 1.2)),
+        net_rx_bytes: Math.round((45_000 + wave * 110_000) * (resSec / 60)),
+        net_tx_bytes: Math.round((95_000 + wave * 230_000) * (resSec / 60)),
+        replicas_avg: replicas,
+        replicas_max: replicas,
+        sample_count: Math.round(resSec / 60),
+      }
+    })
+    return json(200, {
+      resolution_seconds: resSec,
+      tier: warm ? 'warm' : 'hot_1h',
+      items: [],
+      series,
+    })
+  }
   const n = 60
   const step = span / n
   return list(
@@ -2258,18 +2294,50 @@ on('GET', '/orgs/:org/services/:s/http-metrics', (m, _b, url) => {
   if (flag('httpmetrics', '') === 'error') return err(503, 'unavailable', 'metrics unavailable')
   const empty = flag('httpmetrics', '') === 'empty' || url.searchParams.get('environment') !== 'env_shop_prod'
   const stale = flag('httpmetrics', '') === 'stale'
-  const since = Date.parse(url.searchParams.get('since') ?? '') || Date.now() - 3600_000
-  const span = Date.now() - since
-  const resolution = span > 86400_000 ? 900 : span > 21600_000 ? 300 : 60
-  const end = Math.floor((Date.now() - (stale ? 600_000 : 60_000)) / (resolution * 1000)) * resolution * 1000
-  const n = Math.max(0, Math.min(672, Math.floor((end - since) / (resolution * 1000))))
-  return json(200, { resolution_seconds: resolution, stale: stale || empty, last_sample: empty ? null : new Date(end).toISOString(), points: empty ? [] : Array.from({ length: n }, (_, i) => {
-    const success = Math.round(1800 + 900 * Math.sin(i / 6))
-    const scale = resolution / 60
-    const statuses = { '200': success * scale, '302': 40 * scale, '404': 18 * scale, '429': 6 * scale, '500': i % 7 === 0 ? 12 * scale : 0 }
-    const requests = Object.values(statuses).reduce((a, b) => a + b, 0)
-    return { at: new Date(end - (n - i) * resolution * 1000).toISOString(), statuses, requests, qps: requests / resolution }
-  }).filter((_, i) => flag('httpmetrics', '') !== 'gap' || i !== n - 6 && i !== n - 5) })
+  const now = Date.now()
+  const since = Math.max(now - 1095 * 86_400_000, Date.parse(url.searchParams.get('since') ?? '') || now - 3600_000)
+  const span = Math.max(60_000, now - since)
+  const resolution =
+    span > 90 * 86_400_000
+      ? 86400
+      : span > 7 * 86_400_000
+        ? 3600
+        : span > 86_400_000
+          ? 900
+          : span > 21_600_000
+            ? 300
+            : 60
+  const tier = span > 90 * 86_400_000 ? 'warm' : span > 7 * 86_400_000 ? 'hot_1h' : 'hot_1m'
+  const end = Math.floor((now - (stale ? 600_000 : 60_000)) / (resolution * 1000)) * resolution * 1000
+  const n = Math.max(0, Math.min(365, Math.floor((end - since) / (resolution * 1000))))
+  return json(200, {
+    resolution_seconds: resolution,
+    tier,
+    stale: stale || empty,
+    last_sample: empty ? null : new Date(end).toISOString(),
+    points: empty
+      ? []
+      : Array.from({ length: n }, (_, i) => {
+          const success = Math.round(1800 + 900 * Math.sin(i / 6))
+          const scale = resolution / 60
+          const statuses = {
+            '200': Math.round(success * scale),
+            '302': Math.round(40 * scale),
+            '404': Math.round(18 * scale),
+            '429': Math.round(6 * scale),
+            '500': i % 7 === 0 ? Math.round(12 * scale) : 0,
+          }
+          const requests = Object.values(statuses).reduce((a, b) => a + b, 0)
+          const qps = requests / resolution
+          return {
+            at: new Date(end - (n - i) * resolution * 1000).toISOString(),
+            statuses,
+            requests,
+            qps,
+            ...(resolution >= 3600 ? { peak_qps: Number((qps * 1.45).toFixed(2)) } : {}),
+          }
+        }).filter((_, i) => flag('httpmetrics', '') !== 'gap' || (i !== n - 6 && i !== n - 5)),
+  })
 })
 
 const mockEdgeRedirects = new Map<string, Array<{
@@ -2295,8 +2363,8 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   const svc = F.services.find((s) => s.id === m[2])
   if (!svc) return err(404, 'not_found', 'service not found')
   if (flag('edgetraffic', '') === 'error') return err(503, 'unavailable', 'edge traffic unavailable')
-  const rng = (url.searchParams.get('range') || 'today') as 'today' | '24h' | '7d' | '30d'
-  if (!['today', '24h', '7d', '30d'].includes(rng)) return err(422, 'invalid', 'invalid range')
+  const rng = (url.searchParams.get('range') || 'today') as 'today' | '24h' | '7d' | '30d' | '90d' | '180d' | '1y' | '3y'
+  if (!['today', '24h', '7d', '30d', '90d', '180d', '1y', '3y'].includes(rng)) return err(422, 'invalid', 'invalid range')
   let tzOffsetMin = 0
   const rawTz = url.searchParams.get('tz_offset')
   if (rawTz !== null && rawTz.trim() !== '') {
@@ -2309,7 +2377,8 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   const redirects = mockEdgeRedirects.get(svc.id) ?? []
   const now = new Date()
   const curHourMs = Math.floor(now.getTime() / 3600_000) * 3600_000
-  const bucketSeconds = rng === '30d' ? 86400 : rng === '7d' ? 21600 : 3600
+  const longRangeDays: Partial<Record<typeof rng, number>> = { '30d': 30, '90d': 90, '180d': 180, '1y': 365, '3y': 1095 }
+  const bucketSeconds = rng === '3y' ? 604800 : rng in longRangeDays ? 86400 : rng === '7d' ? 21600 : 3600
   let fromMs: number
   let toMs: number
   if (rng === 'today') {
@@ -2319,11 +2388,12 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
     fromMs = Math.floor(localMidnightUtcMs / 3600_000) * 3600_000
     if (toMs - fromMs > 24 * 3600_000) fromMs = toMs - 24 * 3600_000
     if (fromMs >= toMs) fromMs = curHourMs
-  } else if (rng === '30d') {
+  } else if (rng in longRangeDays) {
+    const days = longRangeDays[rng]!
     const localMs = now.getTime() + tzOffsetMin * 60_000
     const localNextMidnightUtcMs = (Math.floor(localMs / 86_400_000) + 1) * 86_400_000 - tzOffsetMin * 60_000
     toMs = Math.ceil(localNextMidnightUtcMs / 3600_000) * 3600_000
-    fromMs = toMs - 30 * 86_400_000
+    fromMs = toMs - days * 86_400_000
   } else if (rng === '7d') {
     toMs = curHourMs + 3600_000
     fromMs = toMs - 7 * 86_400_000
@@ -2363,7 +2433,22 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
       redirects,
     })
   }
-  const scale = rng === 'today' ? 1 : rng === '24h' ? 1.45 : rng === '7d' ? 6.8 : 24.5
+  const scale =
+    rng === 'today'
+      ? 1
+      : rng === '24h'
+        ? 1.45
+        : rng === '7d'
+          ? 6.8
+          : rng === '30d'
+            ? 24.5
+            : rng === '90d'
+              ? 72
+              : rng === '180d'
+                ? 142
+                : rng === '1y'
+                  ? 285
+                  : 820
   const series = Array.from({ length: count }, (_, i) => {
     const wave = 0.65 + 0.35 * Math.sin(i * 0.72) + 0.18 * Math.cos(i * 1.4)
     const requests = Math.round((560 * wave * scale) / (count / 16))
@@ -2791,8 +2876,18 @@ on('GET', '/nodes/:n/metrics', (m, _b, url) => {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
   const n = F.nodes.find((x) => x.id === m[1])
   if (!n) return err(404, 'not_found', 'node not found')
-  const since = Date.parse(url.searchParams.get('since') ?? '') || Date.now() - 3600_000
-  return json(200, { points: nodeMemorySeries(n, Math.max(since, Date.now() - 7 * 24 * 3600_000)) })
+  const now = Date.now()
+  const parsed = Date.parse(url.searchParams.get('since') ?? '') || now - 3600_000
+  const since = Math.max(parsed, now - 1095 * 86_400_000)
+  const span = Math.max(60_000, now - since)
+  const resolution = span > 90 * 86_400_000 ? 86400 : span > 7 * 86_400_000 ? 3600 : 60
+  const tier = span > 90 * 86_400_000 ? 'warm' : span > 7 * 86_400_000 ? 'hot_1h' : 'hot_1m'
+  const pts = nodeMemorySeries(n, since).map((pt) =>
+    resolution >= 3600
+      ? { ...pt, used_mb_max: Math.min(pt.total_mb || pt.used_mb, Math.round(pt.used_mb * 1.12)) }
+      : pt,
+  )
+  return json(200, { resolution_seconds: resolution, tier, points: pts })
 })
 on('GET', '/nodes/resources', () => platformAdmin ? json(200, mockNodeResources()) : err(403, 'forbidden', 'platform admin required'))
 on('POST', '/nodes/join-tokens', (_m, b) => {

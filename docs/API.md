@@ -1374,8 +1374,8 @@ Notifications: kind `deployment.release_control` ("Notifications"). Audit action
 | Method | Path | Body / notes |
 |---|---|---|
 | GET (SSE) | `/orgs/{org}/services/{service}/logs?environment=&tail=200&follow=1&instance=&since=` | event `log`: `{instance_id, at, stderr, line}`; `since` (RFC 3339, nanoseconds allowed) starts after that time, so a client reconnects with the `at` of the last line it showed; nodes apply it with whole-second precision, so the rest of that second comes again and the client drops lines it already has; a malformed `since` is 422 |
-| GET | `/orgs/{org}/services/{service}/metrics?environment=&since=` | list of `{instance_id, points: [{at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes}]}` for the instances currently running; `since` defaults to 1 h ago, at most 7 days back |
-| GET | `/orgs/{org}/services/{service}/http-metrics?environment=&since=` | `{points: [{at, requests, qps, statuses}], last_sample, stale, resolution_seconds}`; environment defaults to production; `since` defaults to 1 h and is clamped to 7 days; invalid time is 422, another org/project's service/environment is 404 |
+| GET | `/orgs/{org}/services/{service}/metrics?environment=&since=` | `since` defaults to 1 h ago and accepts up to `1095` days (3 years); for windows within 7 days returns `{items: [{instance_id, points: [{at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes}]}]}`; for windows beyond 7 days returns `{resolution_seconds, tier ("hot_1h"\|"warm"), items: [], series: [{at, cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max, net_rx_bytes, net_tx_bytes, replicas_avg, replicas_max, sample_count}]}` |
+| GET | `/orgs/{org}/services/{service}/http-metrics?environment=&since=` | `{points: [{at, requests, qps, peak_qps?, statuses}], last_sample, stale, resolution_seconds, tier?}`; environment defaults to production; `since` defaults to 1 h and accepts up to `1095` days (3 years, routing >7 d to `hot_1h` / `warm` daily shards); invalid time is 422, another org/project's service/environment is 404 |
 | GET | `/orgs/{org}/services/{service}/edge-traffic?environment=&range=today&tz_offset=0` | viewer; `{range, bucket_seconds, from, to, ingress_nodes, summary, series, top_pages, top_pages_other, broken_links, broken_links_other, top_referrers, top_referrers_other, status_codes, status_codes_other, top_assets, top_assets_other_requests, top_assets_other_bytes, top_probes, top_probes_other, redirects}`; `summary.errors`, `summary.error_rate`, and `series[].errors` count `5xx` responses only (`status_4xx` is reported separately); `summary` also includes `api_requests`, `bot_requests`, `monitor_requests`, `prefetch_requests`, `asset_requests`, `asset_bytes`, `probe_requests`, `pages` (`GET 2xx` page views only), and `visitors` (multi-UTC-day windows sum daily UTC HLL estimates, so returning visitors across UTC days count once per day); `range` is `today`, `24h`, `7d`, `30d`, `90d`, `180d`, `1y`, or `3y` (plus optional RFC 3339 `from`/`to` up to `1095d`, routing >hot windows to daily warm shards, `Cache-Control: no-store`); `tz_offset` is minutes east of UTC (`+480` for UTC+8, opposite of JS `Date.getTimezoneOffset()`); invalid `range` or `tz_offset` (outside `[-720, 840]`) is 422 |
 | GET | `/orgs/{org}/services/{service}/redirects` | viewer; `{redirects: [{id, org_id, service_id, source_path, target_url, status_code, created_by, created_at, updated_at}]}` ordered by `source_path` |
 | POST | `/orgs/{org}/services/{service}/redirects` | engineer/owner; `{source_path, target_url, status_code?}` (301/302/307/308, default 301); creates or updates an exact-path edge redirect rule evaluated on `GET`/`HEAD` requests (max 200 per service, rejects `/_berth/` prefix, protocol-relative targets, self-loops, multi-hop cycles, and chains exceeding 10 hops with 422); incoming query strings pass through when the target has none (stripping `_berth_share` and `_berth_sandbox_token`); refreshes ingress routes and records `service.redirect.upsert` |
@@ -1411,15 +1411,17 @@ two minutes old. This does not certify that every ingress node reported: totals 
 traffic and can be partial during node outages. No per-request payloads, URLs, IPs or logs
 are stored by this feature.
 
-Storage retains at most the same seven-day window as container/node metrics, pruned by the
-existing hourly sweep. Responses use 60-second buckets for up to 6 hours, 300 seconds up to
-24 hours, and 900 seconds beyond that. Coarser buckets sum counts and average their observed
-minute QPS values, excluding missing minutes. Empty `points` means unavailable/no samples,
-not zero traffic. The service Monitoring tab refreshes HTTP data every 30 seconds and uses
-the same environment and 1h/6h/24h/7d range controls as resource metrics. The HTTP section is
-shown and queried only for non-database services with a public HTTP domain in the selected
-environment (including storage HTTP endpoints). Internal services and databases, even with
-external TCP access enabled, keep resource monitoring without the QPS/status section.
+Hot 1-minute samples retain seven days in `hot.db`, with 1-hour rollups (up to 90 days) and
+daily warm yearly shards (up to 1095 days / 3 years) configured via `/platform/telemetry`.
+Responses use 60-second buckets for up to 6 hours, 300 seconds up to 24 hours, 900 seconds up to
+7 days, 3600 seconds up to the `metrics_1h_days` window, and 86400 seconds beyond that. Coarser
+buckets sum counts and average their observed minute QPS values (plus `peak_qps` on rollup tiers),
+excluding missing minutes. Empty `points` means unavailable/no samples, not zero traffic. The
+service Monitoring tab refreshes HTTP data every 30 seconds and uses the same environment and
+1h–3y range controls as resource metrics. The HTTP section is shown and queried only for
+non-database services with a public HTTP domain in the selected environment (including storage
+HTTP endpoints). Internal services and databases, even with external TCP access enabled, keep
+resource monitoring without the QPS/status section.
 
 ### Runtime log search
 
@@ -4948,10 +4950,10 @@ and `series` / `used_mb_max`).
 | Method | Path | Role / Scope | Body / notes |
 |---|---|---|---|
 | GET | `/platform/telemetry` | platform admin (`platform:admin`) | `{settings, system_hot_bytes, system_warm_bytes, system_warm_years, migrated_from_db, org_storage}`; S3 credentials are write-only (only `credentials_configured` + `access_key_last4` returned) |
-| PUT | `/platform/telemetry` | platform admin (`platform:admin`) | Updates hot/warm retention (up to `1095 d`), per-org warm quota, and cold archive config (`mode`: `off`\|`local`\|`s3`\|`s3_only`, `datasets`: `["otel-traces","waf-events"]`, `retention_days`: `30–1095`, `encryption`: `encrypted`\|`plaintext`, `overflow_policy`: `fifo_with_alert`\|`pause_prune`, `s3`, optional write-only `s3_access_key`/`s3_secret_key`/`clear_s3_credentials`). Audited `platform.telemetry.update` without secrets |
+| PUT | `/platform/telemetry` | platform admin (`platform:admin`) | Updates hot/warm retention (up to `1095 d`), per-org warm quota (`64–102400` MB), and cold archive config (`mode`: `off`\|`local`\|`s3`\|`s3_only`, `datasets`: `["otel-traces","waf-events"]`, `retention_days`: `90–1095`, `max_local_mb_per_org`: `64–102400`, `encryption`: `encrypted`\|`plaintext`, `overflow_policy`: `fifo_with_alert`\|`pause_prune`, `s3`, optional write-only `s3_access_key`/`s3_secret_key`/`clear_s3_credentials`). Audited `platform.telemetry.update` without secrets |
 | GET | `/orgs/{org}/projects/{project}/waf/trend` | viewer (`projects:read`) | Query `range?` (`7d`\|`30d`\|`90d`\|`180d`\|`1y`\|`3y`, default `30d`), `service?`, `env?` → `{range, from, to, items: [WAFDailyStat]}` |
-| GET | `/orgs/{org}/telemetry/archives` | viewer (`projects:read`) | Query `dataset?` (`otel-traces`\|`waf-events`) → `{items: [ColdArchivePartition]}` scoped to the org |
-| POST | `/orgs/{org}/telemetry/archives/export` | non-viewer (`projects:read`) | Rate-limited (`20/min` per user) & audited; `{dataset, day_utc (YYYY-MM-DD), part?, trace_id?, request_id?}`. With `trace_id`/`request_id`, returns `{dataset, day_utc, items}` JSON from that day's archive; otherwise streams a decrypted `application/vnd.apache.parquet` file |
+| GET | `/orgs/{org}/telemetry/archives` | org-wide viewer (`org:admin`) | Requires org-wide membership (`access_scope: all_projects`; project-scoped members get `403`); query `dataset?` (`otel-traces`\|`waf-events`) → `{items: [ColdArchivePartition]}` scoped to the org |
+| POST | `/orgs/{org}/telemetry/archives/export` | org-wide `eng`/`owner` (`org:admin`) | Requires org-wide `eng`/`owner` (`access_scope: all_projects`; `viewer`/`qa`/project-scoped get `403`); rate-limited (`20/min` per user) & audited; `{dataset, day_utc (YYYY-MM-DD), part?, trace_id?, request_id?}`. With `trace_id`/`request_id`, returns `{dataset, day_utc, items}` JSON from that day's archive; otherwise streams a decrypted `application/vnd.apache.parquet` file |
 
 ## Zero-container edge static sites
 

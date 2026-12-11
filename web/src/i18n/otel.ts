@@ -276,6 +276,8 @@ const en = {
     storageTraces: (n: number) => `${n.toLocaleString()} stored traces`,
     storageOldest: (when: string) => `Oldest record ${when}`,
     storageBreakdown: (traces: string, metrics: string) => `traces.db ${traces} · metrics.db ${metrics}`,
+    storageWarm: (warm: string, days?: number) =>
+      days ? `Warm rollups ${warm} (${days}d)` : `Warm rollups ${warm}`,
     add: 'Add OTel destination',
     newTitle: 'New OTel destination',
     editTitle: 'Edit OTel destination',
@@ -754,6 +756,8 @@ const zh: typeof en = {
     storageTraces: (n: number) => `已存 ${n.toLocaleString()} 条 Trace`,
     storageOldest: (when: string) => `最早记录 ${when}`,
     storageBreakdown: (traces: string, metrics: string) => `traces.db ${traces} · metrics.db ${metrics}`,
+    storageWarm: (warm: string, days?: number) =>
+      days ? `温层汇总 ${warm}（${days} 天）` : `温层汇总 ${warm}`,
     add: '添加 OTel 目标',
     newTitle: '新建 OTel 外发目标',
     editTitle: '编辑 OTel 外发目标',
@@ -1232,6 +1236,8 @@ const ja: typeof en = {
     storageTraces: (n: number) => `保存済み ${n.toLocaleString()} 件の Trace`,
     storageOldest: (when: string) => `最古レコード ${when}`,
     storageBreakdown: (traces: string, metrics: string) => `traces.db ${traces} · metrics.db ${metrics}`,
+    storageWarm: (warm: string, days?: number) =>
+      days ? `ウォーム集計 ${warm}（${days} 日）` : `ウォーム集計 ${warm}`,
     add: 'OTel エクスポート先を追加',
     newTitle: '新規 OTel エクスポート先',
     editTitle: 'OTel エクスポート先を編集',
@@ -1710,6 +1716,8 @@ const es: typeof en = {
     storageTraces: (n: number) => `${n.toLocaleString()} traces almacenados`,
     storageOldest: (when: string) => `Registro más antiguo: ${when}`,
     storageBreakdown: (traces: string, metrics: string) => `traces.db ${traces} · metrics.db ${metrics}`,
+    storageWarm: (warm: string, days?: number) =>
+      days ? `Resúmenes cálidos ${warm} (${days} d)` : `Resúmenes cálidos ${warm}`,
     add: 'Añadir destino OTel',
     newTitle: 'Nuevo destino OTel',
     editTitle: 'Editar destino OTel',

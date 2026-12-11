@@ -23,24 +23,63 @@ import { Card, CardBody, CardFooter, CardHeader } from './ui/card'
 import { toast } from './ui/feedback'
 import { Field, Input, NativeSelect } from './ui/input'
 
+// Bounds mirror internal/core/telemetry.go so invalid edits are flagged before round-trip.
 const LIMITS = {
-  edge_hot_days: [1, 90],
+  edge_hot_days: [7, 90],
   edge_warm_days: [30, 1095],
   metrics_1h_days: [7, 90],
   metrics_warm_days: [30, 1095],
   otel_warm_days: [30, 1095],
   waf_warm_days: [30, 1095],
-  warm_max_mb_per_org: [32, 102400],
-  cold_retention_days: [30, 1095],
+  warm_max_mb_per_org: [64, 102400],
+  cold_retention_days: [90, 1095],
   cold_max_local_mb: [64, 102400],
 } as const
 
 type LimitKey = keyof typeof LIMITS
 
+const S3_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+
 function outOfRange(key: LimitKey, v: number): boolean {
   if (!Number.isInteger(v)) return true
   const [min, max] = LIMITS[key]
   return v < min || v > max
+}
+
+function validHttpsOrigin(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return (
+      u.protocol === 'https:' &&
+      Boolean(u.host) &&
+      !u.username &&
+      !u.password &&
+      !u.search &&
+      !u.hash &&
+      (u.pathname === '' || u.pathname === '/')
+    )
+  } catch {
+    return false
+  }
+}
+
+function normalizeSettings(s: TelemetryPlatformSettings): TelemetryPlatformSettings {
+  return {
+    ...s,
+    cold_archive: {
+      ...s.cold_archive,
+      datasets: s.cold_archive.datasets ?? [],
+      s3: {
+        endpoint: s.cold_archive.s3?.endpoint ?? '',
+        region: s.cold_archive.s3?.region ?? '',
+        bucket: s.cold_archive.s3?.bucket ?? '',
+        prefix: s.cold_archive.s3?.prefix ?? '',
+        force_path_style: Boolean(s.cold_archive.s3?.force_path_style),
+        credentials_configured: s.cold_archive.s3?.credentials_configured,
+        access_key_last4: s.cold_archive.s3?.access_key_last4,
+      },
+    },
+  }
 }
 
 export function PlatformTelemetrySettingsSection() {
@@ -59,21 +98,31 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   const t = useTelemetryText()
   const qc = useQueryClient()
 
-  const [draft, setDraft] = React.useState<TelemetryPlatformSettings>(view.settings)
+  const normalizedView = React.useMemo(() => normalizeSettings(view.settings), [view.settings])
+  const [draft, setDraft] = React.useState<TelemetryPlatformSettings>(normalizedView)
   const [raw, setRaw] = React.useState<Partial<Record<LimitKey, string>>>({})
   const [accessKey, setAccessKey] = React.useState('')
   const [secretKey, setSecretKey] = React.useState('')
   const [clearCreds, setClearCreds] = React.useState(false)
-  const previous = React.useRef(view.settings)
+  const [submitted, setSubmitted] = React.useState(false)
+  const savedRef = React.useRef(JSON.stringify(normalizedView))
+
+  const isDirty =
+    JSON.stringify(draft) !== savedRef.current ||
+    accessKey !== '' ||
+    secretKey !== '' ||
+    clearCreds
 
   React.useEffect(() => {
-    if (view.settings === previous.current) return
-    if (JSON.stringify(draft) === JSON.stringify(previous.current) && !accessKey && !secretKey && !clearCreds) {
-      setDraft(view.settings)
+    const nextSnap = JSON.stringify(normalizedView)
+    if (nextSnap === savedRef.current) return
+    if (!isDirty) {
+      setDraft(normalizedView)
       setRaw({})
+      setSubmitted(false)
     }
-    previous.current = view.settings
-  }, [view.settings, draft, accessKey, secretKey, clearCreds])
+    savedRef.current = nextSnap
+  }, [normalizedView, isDirty])
 
   const patch = (p: Partial<TelemetryPlatformSettings>) => setDraft((cur) => ({ ...cur, ...p }))
   const patchCold = (p: Partial<TelemetryPlatformSettings['cold_archive']>) =>
@@ -95,34 +144,76 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     else patch({ [key]: n })
   }
 
+  const datasets = draft.cold_archive.datasets ?? []
+  const coldEnabled = draft.cold_archive.mode !== 'off'
+  const coldUsesS3 = draft.cold_archive.mode === 's3' || draft.cold_archive.mode === 's3_only'
+  const trimmedEndpoint = draft.cold_archive.s3.endpoint.trim()
+  const trimmedBucket = draft.cold_archive.s3.bucket.trim()
+  const savedEndpoint = normalizedView.cold_archive.s3.endpoint.trim()
+  const endpointChanged = savedEndpoint !== '' && trimmedEndpoint !== savedEndpoint
+  const akTrim = accessKey.trim()
+  const skTrim = secretKey.trim()
+
   const invalid = (Object.keys(LIMITS) as LimitKey[]).filter((k) => outOfRange(k, valueOf(k)))
+  const edgeWarmTooShort =
+    !invalid.includes('edge_hot_days') &&
+    !invalid.includes('edge_warm_days') &&
+    draft.edge_warm_days < draft.edge_hot_days
+  const datasetsMissing = coldEnabled && datasets.length === 0
+  const endpointBad =
+    (coldUsesS3 && !validHttpsOrigin(trimmedEndpoint)) ||
+    (!coldUsesS3 && trimmedEndpoint !== '' && !validHttpsOrigin(trimmedEndpoint))
+  const bucketBad =
+    (coldUsesS3 && !S3_BUCKET_RE.test(trimmedBucket)) ||
+    (!coldUsesS3 && trimmedBucket !== '' && !S3_BUCKET_RE.test(trimmedBucket))
+  const credsHalfEntered = (akTrim !== '') !== (skTrim !== '')
+  const hasSavedCredsForEndpoint =
+    Boolean(draft.cold_archive.s3.credentials_configured) && !clearCreds && !endpointChanged
+  const credsMissingForS3 = coldUsesS3 && !hasSavedCredsForEndpoint && (!akTrim || !skTrim)
+  const credsError = credsHalfEntered
+    ? t.s3CredsPairRequired
+    : credsMissingForS3
+      ? t.s3CredsRequiredForMode
+      : undefined
+
+  const firstErrorTarget = (): string | null => {
+    if (invalid.length > 0) return `telemetry-${invalid[0]}`
+    if (edgeWarmTooShort) return 'telemetry-edge_warm_days'
+    if (datasetsMissing) return 'telemetry-ds-otel'
+    if (endpointBad) return 'telemetry-s3-endpoint'
+    if (bucketBad) return 'telemetry-s3-bucket'
+    if (credsError) return !akTrim ? 'telemetry-s3-ak' : 'telemetry-s3-sk'
+    return null
+  }
 
   const save = useMutation({
     mutationFn: () =>
       api.putPlatformTelemetry({
         ...draft,
-        ...(accessKey.trim() || secretKey.trim()
-          ? { s3_access_key: accessKey.trim(), s3_secret_key: secretKey.trim() }
-          : {}),
+        ...(akTrim || skTrim ? { s3_access_key: akTrim, s3_secret_key: skTrim } : {}),
         ...(clearCreds ? { clear_s3_credentials: true } : {}),
       }),
     onSuccess: (next) => {
+      const norm = normalizeSettings(next.settings)
+      savedRef.current = JSON.stringify(norm)
       qc.setQueryData(qk.platformTelemetry, next)
-      setDraft(next.settings)
+      setDraft(norm)
       setRaw({})
       setAccessKey('')
       setSecretKey('')
       setClearCreds(false)
+      setSubmitted(false)
       toast(t.saved)
     },
     onError: (e) => toastError(T, e),
   })
 
-  const numberField = (key: LimitKey, label: string, hint: string) => {
+  const numberField = (key: LimitKey, label: string, hint: string, extraError?: string) => {
     const [min, max] = LIMITS[key]
-    const bad = invalid.includes(key)
+    const rangeBad = invalid.includes(key)
+    const errText = rangeBad ? t.range(min, max) : extraError
     return (
-      <Field key={key} label={label} hint={hint} htmlFor={`telemetry-${key}`} error={bad ? t.range(min, max) : undefined}>
+      <Field key={key} label={label} hint={hint} htmlFor={`telemetry-${key}`} error={errText}>
         <Input
           id={`telemetry-${key}`}
           type="number"
@@ -130,7 +221,8 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
           min={min}
           max={max}
           step={1}
-          aria-invalid={bad || undefined}
+          disabled={save.isPending}
+          aria-invalid={Boolean(errText) || undefined}
           value={raw[key] ?? String(valueOf(key))}
           onChange={(e) => {
             const s = e.target.value
@@ -142,14 +234,15 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     )
   }
 
-  const datasets = draft.cold_archive.datasets ?? []
   const toggleDataset = (ds: string, checked: boolean) => {
     const next = checked ? Array.from(new Set([...datasets, ds])) : datasets.filter((d) => d !== ds)
     patchCold({ datasets: next })
   }
 
-  const coldUsesS3 = draft.cold_archive.mode === 's3' || draft.cold_archive.mode === 's3_only'
   const orgUsage = view.org_storage ?? []
+  const showCredsError = Boolean(credsError) && (submitted || credsHalfEntered)
+  const showEndpointError = endpointBad && (submitted || trimmedEndpoint !== '')
+  const showBucketError = bucketBad && (submitted || trimmedBucket !== '')
 
   return (
     <div className="flex flex-col gap-5" data-testid="platform-telemetry">
@@ -210,9 +303,11 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
         noValidate
         onSubmit={(e) => {
           e.preventDefault()
-          if (invalid.length) {
+          setSubmitted(true)
+          const errTarget = firstErrorTarget()
+          if (errTarget) {
             toast(t.fixErrors, 'info')
-            document.getElementById(`telemetry-${invalid[0]}`)?.focus()
+            document.getElementById(errTarget)?.focus()
             return
           }
           save.mutate()
@@ -223,7 +318,12 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
           <CardHeader className={SEC_HEAD} icon={<Database />} title={t.warmSectionTitle} description={t.warmSectionDesc} />
           <CardBody className={`${SEC_BODY} grid gap-4 sm:grid-cols-2`}>
             {numberField('edge_hot_days', t.edgeHotDays, t.edgeHotHint)}
-            {numberField('edge_warm_days', t.edgeWarmDays, t.edgeWarmHint)}
+            {numberField(
+              'edge_warm_days',
+              t.edgeWarmDays,
+              t.edgeWarmHint,
+              edgeWarmTooShort ? t.edgeWarmLessThanHot : undefined,
+            )}
             {numberField('metrics_1h_days', t.metrics1hDays, t.metrics1hHint)}
             {numberField('metrics_warm_days', t.metricsWarmDays, t.metricsWarmHint)}
             {numberField('otel_warm_days', t.otelWarmDays, t.otelWarmHint)}
@@ -239,8 +339,13 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
               <Field label={t.coldMode} htmlFor="telemetry-cold-mode">
                 <NativeSelect
                   id="telemetry-cold-mode"
+                  disabled={save.isPending}
                   value={draft.cold_archive.mode}
-                  onChange={(e) => patchCold({ mode: e.target.value as ColdArchiveMode })}
+                  onChange={(e) => {
+                    const mode = e.target.value as ColdArchiveMode
+                    patchCold({ mode })
+                    if (mode === 's3' || mode === 's3_only') setClearCreds(false)
+                  }}
                 >
                   {(['off', 'local', 's3', 's3_only'] as const).map((mode) => (
                     <option key={mode} value={mode}>
@@ -252,6 +357,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
               <Field label={t.coldEncryption} htmlFor="telemetry-cold-enc">
                 <NativeSelect
                   id="telemetry-cold-enc"
+                  disabled={save.isPending}
                   value={draft.cold_archive.encryption}
                   onChange={(e) => patchCold({ encryption: e.target.value as ColdArchiveEncryption })}
                 >
@@ -267,6 +373,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
               <Field label={t.coldOverflow} htmlFor="telemetry-cold-overflow">
                 <NativeSelect
                   id="telemetry-cold-overflow"
+                  disabled={save.isPending}
                   value={draft.cold_archive.overflow_policy}
                   onChange={(e) => patchCold({ overflow_policy: e.target.value as ColdArchiveOverflowPolicy })}
                 >
@@ -279,31 +386,44 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
               </Field>
             </div>
 
-            {draft.cold_archive.mode !== 'off' && (
+            {coldEnabled && (
               <div className="flex flex-col gap-3 border-t border-border-light pt-4">
                 <span className="text-xs font-medium text-subtitle">{t.coldDatasets}</span>
                 <SwitchRow
                   id="telemetry-ds-otel"
                   label={t.datasetOtelTraces}
+                  disabled={save.isPending}
                   checked={datasets.includes('otel-traces')}
                   onChange={(on) => toggleDataset('otel-traces', on)}
                 />
                 <SwitchRow
                   id="telemetry-ds-waf"
                   label={t.datasetWafEvents}
+                  disabled={save.isPending}
                   checked={datasets.includes('waf-events')}
                   onChange={(on) => toggleDataset('waf-events', on)}
                 />
+                {datasetsMissing && (
+                  <p role="alert" className="font-desc text-xs text-danger-fg">
+                    {t.coldDatasetsRequired}
+                  </p>
+                )}
               </div>
             )}
 
             {coldUsesS3 && (
               <div className="flex flex-col gap-4 border-t border-border-light pt-4">
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label={t.s3Endpoint} htmlFor="telemetry-s3-endpoint">
+                  <Field
+                    label={t.s3Endpoint}
+                    htmlFor="telemetry-s3-endpoint"
+                    error={showEndpointError ? t.s3EndpointInvalid : undefined}
+                  >
                     <Input
                       id="telemetry-s3-endpoint"
                       className="font-mono"
+                      disabled={save.isPending}
+                      aria-invalid={showEndpointError || undefined}
                       placeholder="https://<account>.r2.cloudflarestorage.com"
                       value={draft.cold_archive.s3.endpoint}
                       onChange={(e) => patchS3({ endpoint: e.target.value })}
@@ -313,15 +433,22 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                     <Input
                       id="telemetry-s3-region"
                       className="font-mono"
+                      disabled={save.isPending}
                       placeholder="auto"
                       value={draft.cold_archive.s3.region}
                       onChange={(e) => patchS3({ region: e.target.value })}
                     />
                   </Field>
-                  <Field label={t.s3Bucket} htmlFor="telemetry-s3-bucket">
+                  <Field
+                    label={t.s3Bucket}
+                    htmlFor="telemetry-s3-bucket"
+                    error={showBucketError ? t.s3BucketInvalid : undefined}
+                  >
                     <Input
                       id="telemetry-s3-bucket"
                       className="font-mono"
+                      disabled={save.isPending}
+                      aria-invalid={showBucketError || undefined}
                       placeholder="berth-telemetry-archive"
                       value={draft.cold_archive.s3.bucket}
                       onChange={(e) => patchS3({ bucket: e.target.value })}
@@ -331,7 +458,8 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                     <Input
                       id="telemetry-s3-prefix"
                       className="font-mono"
-                      placeholder="archive"
+                      disabled={save.isPending}
+                      placeholder="berth-cold-archive"
                       value={draft.cold_archive.s3.prefix}
                       onChange={(e) => patchS3({ prefix: e.target.value })}
                     />
@@ -341,6 +469,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                   id="telemetry-s3-path-style"
                   label={t.s3ForcePathStyle}
                   hint={t.s3ForcePathStyleHint}
+                  disabled={save.isPending}
                   checked={draft.cold_archive.s3.force_path_style}
                   onChange={(force_path_style) => patchS3({ force_path_style })}
                 />
@@ -350,11 +479,17 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                     : t.s3CredsUnset}
                 </p>
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label={t.s3AccessKey} htmlFor="telemetry-s3-ak">
+                  <Field
+                    label={t.s3AccessKey}
+                    htmlFor="telemetry-s3-ak"
+                    error={showCredsError && !akTrim ? credsError : undefined}
+                  >
                     <Input
                       id="telemetry-s3-ak"
                       type="password"
                       autoComplete="off"
+                      disabled={save.isPending}
+                      aria-invalid={(showCredsError && !akTrim) || undefined}
                       value={accessKey}
                       onChange={(e) => {
                         setAccessKey(e.target.value)
@@ -362,11 +497,17 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                       }}
                     />
                   </Field>
-                  <Field label={t.s3SecretKey} htmlFor="telemetry-s3-sk">
+                  <Field
+                    label={t.s3SecretKey}
+                    htmlFor="telemetry-s3-sk"
+                    error={showCredsError && Boolean(akTrim) && !skTrim ? credsError : undefined}
+                  >
                     <Input
                       id="telemetry-s3-sk"
                       type="password"
                       autoComplete="off"
+                      disabled={save.isPending}
+                      aria-invalid={(showCredsError && !skTrim) || undefined}
                       value={secretKey}
                       onChange={(e) => {
                         setSecretKey(e.target.value)
@@ -375,20 +516,25 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                     />
                   </Field>
                 </div>
-                {draft.cold_archive.s3.credentials_configured && (
-                  <SwitchRow
-                    id="telemetry-s3-clear"
-                    label={t.s3ClearCreds}
-                    checked={clearCreds}
-                    onChange={(on) => {
-                      setClearCreds(on)
-                      if (on) {
-                        setAccessKey('')
-                        setSecretKey('')
-                      }
-                    }}
-                  />
-                )}
+              </div>
+            )}
+
+            {draft.cold_archive.s3.credentials_configured && (
+              <div className="border-t border-border-light pt-4">
+                <SwitchRow
+                  id="telemetry-s3-clear"
+                  label={t.s3ClearCreds}
+                  hint={coldUsesS3 ? t.s3ClearCredsDisabledHint : undefined}
+                  disabled={save.isPending || coldUsesS3}
+                  checked={clearCreds}
+                  onChange={(on) => {
+                    setClearCreds(on)
+                    if (on) {
+                      setAccessKey('')
+                      setSecretKey('')
+                    }
+                  }}
+                />
               </div>
             )}
           </CardBody>

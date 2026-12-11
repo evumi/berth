@@ -255,7 +255,12 @@ function OrgStorageCard({ storage }: { storage: OTelOrgStorage }) {
           />
         </div>
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 font-desc text-xs text-description">
-          <span>{t.storageBreakdown(fmtBytes(storage.traces_bytes), fmtBytes(storage.metrics_bytes))}</span>
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>{t.storageBreakdown(fmtBytes(storage.traces_bytes), fmtBytes(storage.metrics_bytes))}</span>
+            {(storage.warm_bytes !== undefined || storage.warm_retention_days !== undefined) && (
+              <span>{t.storageWarm(fmtBytes(storage.warm_bytes ?? 0), storage.warm_retention_days)}</span>
+            )}
+          </span>
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
             <span>{t.storageTraces(storage.trace_count)}</span>
             <span>{t.storageRetention(storage.retention_days)}</span>
