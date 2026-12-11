@@ -362,8 +362,9 @@ func (s *server) changeEmail(w http.ResponseWriter, r *http.Request) {
 	if !strings.EqualFold(old, email) {
 		s.auditTarget(r, "user.email.change", "user:"+u.ID, map[string]any{"user_id": u.ID})
 		// The known-device cookie is bound to the email; renew it for the new one.
-		dexp := s.now().Add(auth.DeviceTTL)
-		auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, email, dexp), dexp, s.secure(r))
+		now := s.now()
+		dexp := now.Add(auth.DeviceTTL)
+		auth.SetDeviceCookieAt(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, email, dexp), now, dexp, s.secure(r))
 		s.notifyAccount(old, "Berth · 登录邮箱已修改 / Your sign-in email was changed", emailChangedMail(email, s.now().Format(mailTimeFormat)))
 	}
 	cur, err := s.d.Store.System().UserByID(ctx, u.ID)

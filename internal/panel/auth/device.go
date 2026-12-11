@@ -85,10 +85,15 @@ func DeviceTokenFor(r *http.Request, secure bool) string {
 // SetDeviceCookie sets the known-device cookie. On TLS hosts it uses __Host- with Path=/ so
 // sibling subdomains cannot toss it; on plain HTTP it stays scoped to /api/v1/auth.
 func SetDeviceCookie(w http.ResponseWriter, tok string, exp time.Time, secure bool) {
+	SetDeviceCookieAt(w, tok, time.Now(), exp, secure)
+}
+
+// SetDeviceCookieAt sets the known-device cookie with Max-Age computed relative to now.
+func SetDeviceCookieAt(w http.ResponseWriter, tok string, now, exp time.Time, secure bool) {
 	path := "/api/v1/auth"
 	if secure {
 		path = "/"
 	}
 	http.SetCookie(w, &http.Cookie{Name: hostCookieName(DeviceCookie, secure), Value: tok, Path: path, Expires: exp,
-		MaxAge: int(time.Until(exp).Seconds()), HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode})
+		MaxAge: int(exp.Sub(now).Seconds()), HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode})
 }

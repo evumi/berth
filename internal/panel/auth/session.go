@@ -77,7 +77,13 @@ func HashToken(token string) []byte {
 // SetSessionCookies sets the HttpOnly session cookie and the script-readable CSRF cookie.
 // On TLS hosts (secure=true), cookies carry the __Host- prefix with Path=/.
 func SetSessionCookies(w http.ResponseWriter, session, csrf string, expires time.Time, secure bool) {
-	maxAge := int(time.Until(expires).Seconds())
+	SetSessionCookiesAt(w, session, csrf, time.Now(), expires, secure)
+}
+
+// SetSessionCookiesAt sets the session and CSRF cookies with Max-Age computed relative to now,
+// keeping injected clocks deterministic independent of wall-clock time.
+func SetSessionCookiesAt(w http.ResponseWriter, session, csrf string, now, expires time.Time, secure bool) {
+	maxAge := int(expires.Sub(now).Seconds())
 	http.SetCookie(w, &http.Cookie{Name: hostCookieName(SessionCookie, secure), Value: session, Path: "/", Expires: expires, MaxAge: maxAge,
 		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 	http.SetCookie(w, &http.Cookie{Name: hostCookieName(CSRFCookie, secure), Value: csrf, Path: "/", Expires: expires, MaxAge: maxAge,
