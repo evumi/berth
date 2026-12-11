@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ type memRemote struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	failUp  bool
+	failDel bool
 }
 
 func newMemRemote() *memRemote {
@@ -69,6 +71,9 @@ func (r *memRemote) Download(_ context.Context, key string) (io.ReadCloser, erro
 func (r *memRemote) Remove(_ context.Context, key string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.failDel {
+		return errors.New("simulated s3 delete failure")
+	}
 	delete(r.objects, key)
 	return nil
 }
@@ -492,5 +497,129 @@ func TestColdArchiveSecurityHardening(t *testing.T) {
 	}
 	if blockedColdS3IP(netip.MustParseAddr("1.1.1.1"), nil) {
 		t.Fatal("expected public IP 1.1.1.1 to be allowed")
+	}
+}
+
+func TestColdArchiveLifecycleAndMultiPartLookup(t *testing.T) {
+	ctx := context.Background()
+	day1 := time.Date(2026, time.May, 1, 23, 55, 0, 0, time.UTC)
+	justAfterMidnight := time.Date(2026, time.May, 2, 0, 1, 0, 0, time.UTC)
+	afterGrace := time.Date(2026, time.May, 2, 0, 3, 0, 0, time.UTC)
+	dataDir, telMgr, otelStore, coldMgr, remote := setupColdEnv(t, justAfterMidnight)
+
+	// 1. 2-minute midnight grace holds back yesterday until 00:02 UTC.
+	if _, err := otelStore.IngestBatch(ctx, "org_l", "life", "b1", nil, []otelwire.TraceBundle{{
+		OrgID: "org_l", OrgSlug: "life", TraceID: "abcdef0123456789abcdef0123456789", RequestID: "req_p1",
+		ServiceID: "svc_1", EnvironmentID: "env_1", RootSpanName: "GET /one", Status: "ok",
+		StartedAtNS: day1.UnixNano(), DurationUS: 1000, SpanCount: 1,
+	}}, day1); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ColdArchive.Mode = core.ColdArchiveModeLocal
+	cfg.ColdArchive.Encryption = core.ColdArchiveEncEncrypted
+	if err := coldMgr.RunOrgArchive(ctx, "org_l", "life", cfg, justAfterMidnight); err != nil {
+		t.Fatal(err)
+	}
+	if parts, _ := coldMgr.ListOrgPartitions(ctx, "org_l", "life", DatasetOTelTraces); len(parts) != 0 {
+		t.Fatalf("archived day before 2m midnight grace: %+v", parts)
+	}
+	if err := coldMgr.RunOrgArchive(ctx, "org_l", "life", cfg, afterGrace); err != nil {
+		t.Fatal(err)
+	}
+	parts, err := coldMgr.ListOrgPartitions(ctx, "org_l", "life", DatasetOTelTraces)
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("expected 1 archived partition after grace, got %+v err=%v", parts, err)
+	}
+
+	// 2. Multi-part lookup + case-insensitive trace_id + ExportPartitionToFile private tmp dir.
+	rootKey, err := coldMgr.ensureDataKey(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part2Name := "part-0002.parquet.berth"
+	part2Key := derivePartitionKey(rootKey, "org_l", DatasetOTelTraces, "2026-05-01", part2Name)
+	part2Path := partitionLocalPath(dataDir, "life", DatasetOTelTraces, "2026-05-01", part2Name)
+	rowsCount, sizeBytes, sumHex, err := writeParquetFile[OTelTraceRow](part2Path, part2Key, func(yield func(OTelTraceRow) error) error {
+		return yield(OTelTraceRow{
+			OrgID: "org_l", TraceID: "deadbeef00000000deadbeef00000000", RequestID: "req_p2",
+			ServiceID: "svc_1", EnvironmentID: "env_1", RootSpanName: "POST /two", Status: "ok",
+			StartedAtNS: day1.UnixNano(), DurationUS: 2000, SpanCount: 1,
+		})
+	})
+	if err != nil || rowsCount != 1 {
+		t.Fatalf("write part-0002 failed: rows=%d err=%v", rowsCount, err)
+	}
+	mf, err := loadManifest(dataDir, "org_l", "life")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf.Partitions = append(mf.Partitions, core.ColdArchivePartition{
+		OrgID: "org_l", OrgSlug: "life", Dataset: DatasetOTelTraces, DayUTC: "2026-05-01",
+		Part: part2Name, Encrypted: true, RowCount: rowsCount, SizeBytes: sizeBytes, SHA256: sumHex,
+		LocalPresent: true, CreatedAt: afterGrace,
+	})
+	if err := saveManifest(dataDir, mf); err != nil {
+		t.Fatal(err)
+	}
+	// Uppercase trace_id residing in part-0002 MUST be found!
+	found, err := coldMgr.LookupTrace(ctx, "org_l", "life", "2026-05-01", "DEADBEEF00000000DEADBEEF00000000", "")
+	if err != nil || len(found) != 1 || found[0].RequestID != "req_p2" {
+		t.Fatalf("multi-part case-insensitive LookupTrace = %+v err=%v", found, err)
+	}
+	fname, tmpPath, sz, cleanup, err := coldMgr.ExportPartitionToFile(ctx, "org_l", "life", DatasetOTelTraces, "2026-05-01", part2Name, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fname != "life-otel-traces-2026-05-01-part-0002.parquet" || sz <= 8 {
+		cleanup()
+		t.Fatalf("unexpected ExportPartitionToFile filename=%q size=%d", fname, sz)
+	}
+	if !strings.HasPrefix(filepath.Clean(tmpPath), filepath.Clean(filepath.Join(dataDir, "archive", ".tmp"))+string(filepath.Separator)) {
+		cleanup()
+		t.Fatalf("expected temp file inside private archive/.tmp dir, got %q", tmpPath)
+	}
+	cleanup()
+	if _, err := os.Stat(tmpPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected cleanup to remove temp file %q", tmpPath)
+	}
+
+	// 3. S3 mode + fifo_with_alert MUST NOT FIFO-delete unsynced local partitions during S3 outage.
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3
+	cfg.ColdArchive.OverflowPolicy = core.ColdArchiveOverflowFIFO
+	cfg.ColdArchive.MaxLocalMBOrg = 1 // 1 MiB, simulate partition exceeding quota
+	mf, _ = loadManifest(dataDir, "org_l", "life")
+	mf.Partitions[0].SizeBytes = 2 << 20
+	_ = saveManifest(dataDir, mf)
+	remote.failUp = true
+	_ = coldMgr.RunOrgArchive(ctx, "org_l", "life", cfg, afterGrace)
+	if partsAfterOutage, _ := coldMgr.ListOrgPartitions(ctx, "org_l", "life", DatasetOTelTraces); len(partsAfterOutage) != 2 {
+		t.Fatalf("S3 outage + FIFO deleted unsynced partitions: got %d, want 2", len(partsAfterOutage))
+	}
+
+	// 4. Remote expiry failure retains manifest entry so remote delete retries cleanly next sweep.
+	remote.failUp = false
+	cfg.ColdArchive.MaxLocalMBOrg = 512
+	if err := coldMgr.RunOrgArchive(ctx, "org_l", "life", cfg, afterGrace); err != nil {
+		t.Fatal(err)
+	}
+	remote.failDel = true
+	future := afterGrace.AddDate(0, 0, 1200)
+	if err := coldMgr.RunOrgArchive(ctx, "org_l", "life", cfg, future); err != nil {
+		t.Fatal(err)
+	}
+	partsRetry, _ := coldMgr.ListOrgPartitions(ctx, "org_l", "life", DatasetOTelTraces)
+	if len(partsRetry) != 2 || partsRetry[0].LocalPresent || !partsRetry[0].RemoteSynced {
+		t.Fatalf("expected failed remote delete to retain manifest entries for retry, got %+v", partsRetry)
+	}
+	remote.failDel = false
+	if err := coldMgr.RunOrgArchive(ctx, "org_l", "life", cfg, future); err != nil {
+		t.Fatal(err)
+	}
+	if partsDone, _ := coldMgr.ListOrgPartitions(ctx, "org_l", "life", DatasetOTelTraces); len(partsDone) != 0 {
+		t.Fatalf("expected remote retry to finish expiry, got %+v", partsDone)
 	}
 }

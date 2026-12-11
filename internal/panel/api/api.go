@@ -305,6 +305,8 @@ type server struct {
 	backupDownloads revealLimiter
 	// archiveExports throttles cold Parquet archive exports/lookups per user (telemetry.go).
 	archiveExports revealLimiter
+	// archiveSem bounds concurrent cold Parquet decrypt/export/lookup operations panel-wide.
+	archiveSem chan struct{}
 	// backupKeyRotations throttles Argon2id backup passphrase rotations per user and org (backup_ext.go, p2.go).
 	backupKeyRotations revealLimiter
 	// staticUploads throttles direct static site uploads per org and per user (static.go).
@@ -418,6 +420,7 @@ func newServer(d Deps) *server {
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
 	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
+	s.archiveSem = make(chan struct{}, 4)
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
 	s.staticUploads = revealLimiter{limit: 10, window: time.Minute}
 	s.staticUploadActive = map[string]int{}

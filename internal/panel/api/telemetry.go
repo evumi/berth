@@ -1,12 +1,13 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
@@ -29,7 +30,7 @@ type TelemetryManager interface {
 // single-day trace/request lookup (*coldarchive.Manager). Nil: 503.
 type ColdArchiveManager interface {
 	ListOrgPartitions(ctx context.Context, orgID, orgSlug, dataset string) ([]core.ColdArchivePartition, error)
-	ExportPartition(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string, decrypt bool, dst io.Writer) (string, error)
+	ExportPartitionToFile(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string, decrypt bool) (filename, tmpPath string, size int64, cleanup func(), err error)
 	LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, traceID, requestID string) ([]coldarchive.OTelTraceRow, error)
 	LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, requestID string) ([]coldarchive.WAFEventRow, error)
 }
@@ -137,8 +138,16 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many archive export requests"})
 		return
 	}
-	os := s.org(r)
-	org, err := os.Get(r.Context())
+	select {
+	case s.archiveSem <- struct{}{}:
+		defer func() { <-s.archiveSem }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "archive export concurrency limit reached; try again shortly"})
+		return
+	}
+	orgStore := s.org(r)
+	org, err := orgStore.Get(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -171,12 +180,12 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 
 	// Single-day lookup mode when trace_id or request_id is supplied.
 	if strings.TrimSpace(req.TraceID) != "" || strings.TrimSpace(req.RequestID) != "" {
-		s.audit(r, os, "org.telemetry.archive_lookup", "org:"+os.OrgID(), map[string]any{
+		s.audit(r, orgStore, "org.telemetry.archive_lookup", "org:"+orgStore.OrgID(), map[string]any{
 			"dataset": req.Dataset,
 			"day_utc": req.DayUTC,
 		})
 		if req.Dataset == core.ColdDatasetOTelTraces {
-			rows, err := s.d.ColdArchive.LookupTrace(r.Context(), os.OrgID(), org.Slug, req.DayUTC, req.TraceID, req.RequestID)
+			rows, err := s.d.ColdArchive.LookupTrace(r.Context(), orgStore.OrgID(), org.Slug, req.DayUTC, req.TraceID, req.RequestID)
 			if err != nil {
 				s.writeError(w, r, err)
 				return
@@ -184,7 +193,7 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
 			return
 		}
-		rows, err := s.d.ColdArchive.LookupWAFRequest(r.Context(), os.OrgID(), org.Slug, req.DayUTC, req.RequestID)
+		rows, err := s.d.ColdArchive.LookupWAFRequest(r.Context(), orgStore.OrgID(), org.Slug, req.DayUTC, req.RequestID)
 		if err != nil {
 			s.writeError(w, r, err)
 			return
@@ -193,21 +202,31 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Full partition download mode: verify/decrypt before committing response headers.
-	var buf bytes.Buffer
-	filename, err := s.d.ColdArchive.ExportPartition(r.Context(), os.OrgID(), org.Slug, req.Dataset, req.DayUTC, req.Part, true, &buf)
+	// Full partition download mode: verify/decrypt into private temp file before committing
+	// response headers, then stream via io.Copy so panel memory stays bounded.
+	filename, tmpPath, size, cleanup, err := s.d.ColdArchive.ExportPartitionToFile(r.Context(), orgStore.OrgID(), org.Slug, req.Dataset, req.DayUTC, req.Part, true)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "org.telemetry.archive_export", "org:"+os.OrgID(), map[string]any{
+	defer cleanup()
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	defer f.Close()
+
+	s.audit(r, orgStore, "org.telemetry.archive_export", "org:"+orgStore.OrgID(), map[string]any{
 		"dataset": req.Dataset,
 		"day_utc": req.DayUTC,
-		"bytes":   buf.Len(),
+		"bytes":   size,
 	})
 	w.Header().Set("Content-Type", "application/vnd.apache.parquet")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = io.Copy(w, f)
 }

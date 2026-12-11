@@ -299,6 +299,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	} else {
 		now = now.UTC()
 	}
+	m.cleanupStaleTmp(now)
 
 	unlock := m.lockOrg(orgSlug)
 	defer unlock()
@@ -319,14 +320,25 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 		defer clear(encryptKey)
 	}
 
-	todaySec := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Unix()
+	// Leave a 2-minute midnight grace window so late batches arriving right after 00:00 UTC
+	// finish flushing before yesterday's partition is sealed.
+	graceNow := now.Add(-2 * time.Minute)
+	cutoffToday := time.Date(graceNow.Year(), graceNow.Month(), graceNow.Day(), 0, 0, 0, 0, time.UTC).Unix()
 	existingDays := map[string]bool{}
+	var localBytesNow int64
 	for _, p := range mf.Partitions {
 		existingDays[p.Dataset+"|"+p.DayUTC] = true
+		if p.LocalPresent {
+			localBytesNow += p.SizeBytes
+		}
 	}
+	maxLocalBytes := int64(ca.MaxLocalMBOrg) << 20
+	enforcePauseQuota := ca.Mode == core.ColdArchiveModeLocal && ca.OverflowPolicy == core.ColdArchiveOverflowPause && maxLocalBytes > 0
 
 	// 1. Archive completed UTC days for each enabled dataset.
+	minUnarchivedDay := make(map[string]int64, len(ca.Datasets))
 	for _, dataset := range ca.Datasets {
+		minUnarchivedDay[dataset] = cutoffToday
 		wm := mf.Watermarks[dataset]
 		var days []int64
 		switch dataset {
@@ -334,7 +346,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			if m.cfg.OTelStore == nil {
 				continue
 			}
-			days, err = m.cfg.OTelStore.TraceDaysBefore(ctx, orgID, orgSlug, wm, todaySec)
+			days, err = m.cfg.OTelStore.TraceDaysBefore(ctx, orgID, orgSlug, wm, cutoffToday)
 			if err != nil {
 				return err
 			}
@@ -342,7 +354,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			if m.cfg.Telemetry == nil || m.cfg.Telemetry.TelemetryStore() == nil {
 				continue
 			}
-			days, err = m.cfg.Telemetry.TelemetryStore().WAFEventDaysBefore(ctx, orgID, orgSlug, wm, todaySec)
+			days, err = m.cfg.Telemetry.TelemetryStore().WAFEventDaysBefore(ctx, orgID, orgSlug, wm, cutoffToday)
 			if err != nil {
 				return err
 			}
@@ -358,6 +370,16 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			if existingDays[dataset+"|"+dayStr] {
 				continue
 			}
+			// In local + pause_prune mode, stop archiving new days once local quota is reached
+			// so the cold watermark stays behind unarchived days and pauses hot pruning.
+			if enforcePauseQuota && localBytesNow >= maxLocalBytes {
+				m.cfg.Log.Warn("cold archive local quota reached in pause_prune mode; pausing new archives",
+					"org", orgSlug, "dataset", dataset, "day", dayStr, "local_bytes", localBytesNow, "max_bytes", maxLocalBytes)
+				if dayStart < minUnarchivedDay[dataset] {
+					minUnarchivedDay[dataset] = dayStart
+				}
+				break
+			}
 			part, err := m.archiveSingleDay(ctx, orgID, orgSlug, dataset, dayStart, dayStr, encrypted, encryptKey, now)
 			if err != nil {
 				return err
@@ -365,6 +387,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			if part != nil {
 				mf.Partitions = append(mf.Partitions, *part)
 				existingDays[dataset+"|"+dayStr] = true
+				localBytesNow += part.SizeBytes
 				dirty = true
 			}
 		}
@@ -392,8 +415,20 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 					continue
 				}
 				localPath := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+				if _, statErr := os.Stat(localPath); errors.Is(statErr, os.ErrNotExist) {
+					m.cfg.Log.Warn("cold archive local file missing before S3 upload",
+						"org", orgSlug, "dataset", p.Dataset, "day", p.DayUTC, "part", p.Part)
+					p.LocalPresent = false
+					dirty = true
+					continue
+				}
 				key := partitionRemoteKey(ca.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
 				if err := remote.UploadFile(ctx, key, localPath, p.SHA256); err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						p.LocalPresent = false
+						dirty = true
+						continue
+					}
 					remoteErr = err
 					m.cfg.Log.Warn("cold archive S3 upload failed", "org", orgSlug, "dataset", p.Dataset, "day", p.DayUTC, "err", err)
 					break
@@ -419,10 +454,9 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 		}
 	}
 
-	// 3. Advance watermarks only past verified archived days.
+	// 3. Advance watermarks only past verified archived (and remote-synced, when configured) days.
 	for _, dataset := range ca.Datasets {
-		// Find the earliest day in this dataset that still needs S3 sync (if remote sync is required).
-		minUnsyncedDay := todaySec
+		minUnsyncedDay := minUnarchivedDay[dataset]
 		if ca.Mode == core.ColdArchiveModeS3 || ca.Mode == core.ColdArchiveModeS3Only {
 			for _, p := range mf.Partitions {
 				if p.Dataset != dataset || p.RemoteSynced {
@@ -431,10 +465,6 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 				if dt, err := ValidateDayUTC(p.DayUTC); err == nil && dt.Unix() < minUnsyncedDay {
 					minUnsyncedDay = dt.Unix()
 				}
-			}
-			// If remote failed and there are unsynced partitions, do not advance past them.
-			if remoteErr != nil && minUnsyncedDay == todaySec {
-				// No local partitions failed sync; advance normally to todaySec.
 			}
 		}
 		if minUnsyncedDay > mf.Watermarks[dataset] {
@@ -453,10 +483,23 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	for _, p := range mf.Partitions {
 		if p.DayUTC < cutoffDay {
 			if p.LocalPresent {
-				_ = os.Remove(partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part))
+				if err := os.Remove(partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)); err == nil || errors.Is(err, os.ErrNotExist) {
+					p.LocalPresent = false
+					dirty = true
+				}
 			}
-			if p.RemoteSynced && p.RemoteKey != "" && remote != nil {
-				_ = remote.Remove(ctx, p.RemoteKey)
+			if p.RemoteSynced && p.RemoteKey != "" {
+				if remote == nil {
+					// Keep metadata entry so remote object deletion retries when S3 is reachable.
+					kept = append(kept, p)
+					continue
+				}
+				if err := remote.Remove(ctx, p.RemoteKey); err != nil {
+					m.cfg.Log.Warn("cold archive remote expiry delete failed; will retry",
+						"org", orgSlug, "key", p.RemoteKey, "err", err)
+					kept = append(kept, p)
+					continue
+				}
 			}
 			dirty = true
 			continue
@@ -466,7 +509,6 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	mf.Partitions = kept
 
 	// 5. Enforce local cache byte quota per org (max_local_mb_per_org).
-	maxLocalBytes := int64(ca.MaxLocalMBOrg) << 20
 	if maxLocalBytes > 0 {
 		var localTotal int64
 		for _, p := range mf.Partitions {
@@ -498,8 +540,9 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 					dirty = true
 				}
 			}
-			// Pass 2: if still over quota in local mode + fifo_with_alert, evict oldest local partitions.
-			if localTotal > maxLocalBytes && ca.OverflowPolicy == core.ColdArchiveOverflowFIFO {
+			// Pass 2: ONLY in local-only mode + fifo_with_alert, evict oldest local partitions.
+			// Never delete unsynced partitions in s3/s3_only mode during an S3 outage.
+			if localTotal > maxLocalBytes && ca.Mode == core.ColdArchiveModeLocal && ca.OverflowPolicy == core.ColdArchiveOverflowFIFO {
 				m.cfg.Log.Warn("cold archive local quota exceeded; applying FIFO eviction",
 					"org", orgSlug, "local_bytes", localTotal, "max_bytes", maxLocalBytes)
 				drop := map[int]bool{}
@@ -692,6 +735,9 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 	if err := validatePartitionMeta(*target, orgID, orgSlug); err != nil {
 		return "", err
 	}
+	if target.SizeBytes > maxExportPartitionBytes {
+		return "", fmt.Errorf("cold archive partition exceeds %d byte limit: %w", maxExportPartitionBytes, core.ErrInvalid)
+	}
 
 	var partKey []byte
 	if target.Encrypted && decrypt {
@@ -713,13 +759,89 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 	if err := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, dst); err != nil {
 		return "", err
 	}
+	partStem := strings.TrimSuffix(strings.TrimSuffix(target.Part, ".berth"), ".parquet")
 	outName := fmt.Sprintf("%s-%s-%s", orgSlug, dataset, dayUTC)
+	if partStem != "" && partStem != "part-0001" {
+		outName += "-" + partStem
+	}
 	if target.Encrypted && !decrypt {
 		outName += ".parquet.berth"
 	} else {
 		outName += ".parquet"
 	}
 	return outName, nil
+}
+
+// ExportPartitionToFile verifies and (optionally) decrypts one partition into a private
+// 0600 temporary file under <DataDir>/archive/.tmp so HTTP callers can stream the file
+// directly without buffering the entire Parquet payload in memory.
+func (m *Manager) ExportPartitionToFile(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string, decrypt bool) (filename, tmpPath string, size int64, cleanup func(), err error) {
+	dir, err := m.ensureTmpDir()
+	if err != nil {
+		return "", "", 0, nil, err
+	}
+	tmp, err := os.CreateTemp(dir, "export-*.parquet")
+	if err != nil {
+		return "", "", 0, nil, err
+	}
+	tmpPath = tmp.Name()
+	cleanup = func() { _ = os.Remove(tmpPath) }
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", "", 0, nil, err
+	}
+	filename, err = m.ExportPartition(ctx, orgID, orgSlug, dataset, dayUTC, partName, decrypt, tmp)
+	if err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", "", 0, nil, err
+	}
+	st, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", "", 0, nil, err
+	}
+	size = st.Size()
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", "", 0, nil, err
+	}
+	return filename, tmpPath, size, cleanup, nil
+}
+
+func (m *Manager) ensureTmpDir() (string, error) {
+	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
+	tmpDir := filepath.Join(archiveRoot, ".tmp")
+	if err := rejectSymlinkComponents(archiveRoot, tmpDir); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return "", err
+	}
+	return tmpDir, nil
+}
+
+func (m *Manager) cleanupStaleTmp(now time.Time) {
+	tmpDir := filepath.Join(m.cfg.DataDir, "archive", ".tmp")
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-time.Hour)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
+		}
+	}
 }
 
 func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string, p core.ColdArchivePartition) (io.ReadCloser, error) {
@@ -756,90 +878,129 @@ func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string
 	return nil, core.ErrNotFound
 }
 
-// materializePlainParquet writes a decrypted temporary Parquet file for single-day lookups and
-// returns its path plus a cleanup function.
-func (m *Manager) materializePlainParquet(ctx context.Context, orgID, orgSlug, dataset, dayUTC string) (string, func(), error) {
-	tmp, err := os.CreateTemp("", "berth-cold-lookup-*.parquet")
+// materializePlainParquet writes a decrypted temporary Parquet file under <DataDir>/archive/.tmp
+// for single-day lookups and returns its path plus a cleanup function.
+func (m *Manager) materializePlainParquet(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string) (string, func(), error) {
+	_, tmpPath, _, cleanup, err := m.ExportPartitionToFile(ctx, orgID, orgSlug, dataset, dayUTC, partName, true)
 	if err != nil {
-		return "", nil, err
-	}
-	tmpPath := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpPath) }
-	if _, err := m.ExportPartition(ctx, orgID, orgSlug, dataset, dayUTC, "", true, tmp); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
 		return "", nil, err
 	}
 	return tmpPath, cleanup, nil
 }
 
-// LookupTrace scans a single UTC day's archived otel-traces Parquet partition for matching
-// trace_id or request_id (at most 100 rows returned to keep response bounded).
+func (m *Manager) dayParts(orgID, orgSlug, dataset, dayUTC string) ([]string, error) {
+	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
+		return nil, err
+	}
+	if err := ValidateDataset(dataset); err != nil {
+		return nil, err
+	}
+	if _, err := ValidateDayUTC(dayUTC); err != nil {
+		return nil, err
+	}
+	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	if err != nil {
+		return nil, err
+	}
+	var parts []string
+	for _, p := range mf.Partitions {
+		if p.Dataset == dataset && p.DayUTC == dayUTC {
+			parts = append(parts, p.Part)
+		}
+	}
+	if len(parts) == 0 {
+		return nil, core.ErrNotFound
+	}
+	return parts, nil
+}
+
+// LookupTrace scans all archived otel-traces Parquet parts for one UTC day for matching
+// trace_id (case-insensitive) or request_id (at most 100 rows returned).
 func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, traceID, requestID string) ([]OTelTraceRow, error) {
-	traceID = strings.TrimSpace(traceID)
+	traceID = strings.ToLower(strings.TrimSpace(traceID))
 	requestID = strings.TrimSpace(requestID)
 	if traceID == "" && requestID == "" {
 		return nil, fmt.Errorf("trace_id or request_id is required: %w", core.ErrInvalid)
 	}
-	p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetOTelTraces, dayUTC)
+	parts, err := m.dayParts(orgID, orgSlug, DatasetOTelTraces, dayUTC)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
 
 	out := []OTelTraceRow{}
-	err = readParquetRows[OTelTraceRow](p, func(row OTelTraceRow) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for _, partName := range parts {
+		if len(out) >= 100 {
+			break
 		}
-		if orgID != "" && row.OrgID != orgID {
-			return nil
+		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetOTelTraces, dayUTC, partName)
+		if err != nil {
+			return nil, err
 		}
-		if (traceID != "" && row.TraceID == traceID) || (requestID != "" && row.RequestID == requestID) {
-			out = append(out, row)
-			if len(out) >= 100 {
-				return io.EOF
+		scanErr := readParquetRows[OTelTraceRow](p, func(row OTelTraceRow) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			if orgID != "" && row.OrgID != orgID {
+				return nil
+			}
+			if (traceID != "" && strings.ToLower(row.TraceID) == traceID) || (requestID != "" && row.RequestID == requestID) {
+				out = append(out, row)
+				if len(out) >= 100 {
+					return io.EOF
+				}
+			}
+			return nil
+		})
+		cleanup()
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		return nil
-	})
-	return out, err
+	}
+	return out, nil
 }
 
-// LookupWAFRequest scans a single UTC day's archived waf-events Parquet partition for matching
+// LookupWAFRequest scans all archived waf-events Parquet parts for one UTC day for matching
 // request_id (at most 100 rows returned).
 func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, requestID string) ([]WAFEventRow, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
 		return nil, fmt.Errorf("request_id is required: %w", core.ErrInvalid)
 	}
-	p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetWAFEvents, dayUTC)
+	parts, err := m.dayParts(orgID, orgSlug, DatasetWAFEvents, dayUTC)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
 
 	out := []WAFEventRow{}
-	err = readParquetRows[WAFEventRow](p, func(row WAFEventRow) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for _, partName := range parts {
+		if len(out) >= 100 {
+			break
 		}
-		if orgID != "" && row.OrgID != orgID {
-			return nil
+		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetWAFEvents, dayUTC, partName)
+		if err != nil {
+			return nil, err
 		}
-		if row.RequestID == requestID {
-			out = append(out, row)
-			if len(out) >= 100 {
-				return io.EOF
+		scanErr := readParquetRows[WAFEventRow](p, func(row WAFEventRow) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			if orgID != "" && row.OrgID != orgID {
+				return nil
+			}
+			if row.RequestID == requestID {
+				out = append(out, row)
+				if len(out) >= 100 {
+					return io.EOF
+				}
+			}
+			return nil
+		})
+		cleanup()
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		return nil
-	})
-	return out, err
+	}
+	return out, nil
 }
 
 // SyncDownOrg pulls missing RemoteSynced partitions from S3/R2 down into <DataDir>/archive/orgs/<slug>/.

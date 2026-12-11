@@ -115,19 +115,26 @@ func writeParquetFile[T any](dstPath string, encryptKey []byte, produce func(yie
 	return count, size, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+const maxExportPartitionBytes int64 = 512 << 20
+
 // copyAndVerifyStream streams src to dst, verifying expectedSHA256 (if non-empty) on the raw
-// on-disk bytes and optionally decrypting Berth's XChaCha20-Poly1305 stream when encrypted &&
-// len(decryptKey) > 0.
+// on-disk bytes, capping both raw and output size at maxExportPartitionBytes, and optionally
+// decrypting Berth's XChaCha20-Poly1305 stream when encrypted && len(decryptKey) > 0.
 func copyAndVerifyStream(src io.Reader, expectedSHA256 string, encrypted bool, decryptKey []byte, dst io.Writer) error {
 	rawHash := sha256.New()
-	r := io.TeeReader(src, rawHash)
+	limitedRaw := &io.LimitedReader{R: src, N: maxExportPartitionBytes + 1}
+	r := io.TeeReader(limitedRaw, rawHash)
 	if encrypted && len(decryptKey) > 0 {
 		er, err := disaster.NewEncryptedReader(r, decryptKey)
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(dst, er); err != nil {
+		n, err := io.Copy(dst, io.LimitReader(er, maxExportPartitionBytes+1))
+		if err != nil {
 			return err
+		}
+		if n > maxExportPartitionBytes {
+			return fmt.Errorf("cold archive partition exceeds %d byte limit", maxExportPartitionBytes)
 		}
 		// Drain any trailing bytes so rawHash covers the full authenticated file.
 		_, _ = io.Copy(io.Discard, r)
@@ -135,6 +142,9 @@ func copyAndVerifyStream(src io.Reader, expectedSHA256 string, encrypted bool, d
 		if _, err := io.Copy(dst, r); err != nil {
 			return err
 		}
+	}
+	if limitedRaw.N == 0 {
+		return fmt.Errorf("cold archive partition exceeds %d byte limit", maxExportPartitionBytes)
 	}
 	if expectedSHA256 != "" {
 		got := hex.EncodeToString(rawHash.Sum(nil))

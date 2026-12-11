@@ -324,6 +324,9 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 	if rLookup.status != http.StatusOK {
 		t.Fatalf("POST archive lookup = %d: %s", rLookup.status, rLookup.body)
 	}
+	if !strings.Contains(string(rLookup.body), `"event_id":"waf_cold_api_1"`) || strings.Contains(string(rLookup.body), `"OrgID"`) || strings.Contains(string(rLookup.body), `"org_id"`) {
+		t.Fatalf("expected snake_case lookup JSON without org_id, got %s", rLookup.body)
+	}
 	var lookupResp struct {
 		Items []coldarchive.WAFEventRow `json:"items"`
 	}

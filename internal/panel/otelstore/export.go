@@ -10,28 +10,28 @@ import (
 // ArchivedTraceRow is one flattened OTel trace record (summary + spans JSON)
 // exported to daily cold Parquet archives before hot pruning.
 type ArchivedTraceRow struct {
-	OrgID          string `parquet:"org_id"`
-	TraceID        string `parquet:"trace_id"`
-	RequestID      string `parquet:"request_id"`
-	ServiceID      string `parquet:"service_id"`
-	ServiceName    string `parquet:"service_name"`
-	EnvironmentID  string `parquet:"environment_id"`
-	DeploymentID   string `parquet:"deployment_id"`
-	InstanceID     string `parquet:"instance_id"`
-	RootSpanName   string `parquet:"root_span_name"`
-	RootKind       string `parquet:"root_kind"`
-	HTTPMethod     string `parquet:"http_method"`
-	HTTPRoute      string `parquet:"http_route"`
-	HTTPStatus     int32  `parquet:"http_status"`
-	Status         string `parquet:"status"`
-	StartedAtNS    int64  `parquet:"started_at_ns"`
-	EndedAtNS      int64  `parquet:"ended_at_ns"`
-	DurationUS     int64  `parquet:"duration_us"`
-	SpanCount      int32  `parquet:"span_count"`
-	ErrorSpanCount int32  `parquet:"error_span_count"`
-	ErrorType      string `parquet:"error_type"`
-	ErrorMessage   string `parquet:"error_message"`
-	SpansJSON      string `parquet:"spans_json"`
+	OrgID          string `parquet:"org_id" json:"-"`
+	TraceID        string `parquet:"trace_id" json:"trace_id"`
+	RequestID      string `parquet:"request_id" json:"request_id,omitempty"`
+	ServiceID      string `parquet:"service_id" json:"service_id"`
+	ServiceName    string `parquet:"service_name" json:"service_name,omitempty"`
+	EnvironmentID  string `parquet:"environment_id" json:"environment_id"`
+	DeploymentID   string `parquet:"deployment_id" json:"deployment_id,omitempty"`
+	InstanceID     string `parquet:"instance_id" json:"instance_id,omitempty"`
+	RootSpanName   string `parquet:"root_span_name" json:"root_span_name"`
+	RootKind       string `parquet:"root_kind" json:"root_kind,omitempty"`
+	HTTPMethod     string `parquet:"http_method" json:"http_method,omitempty"`
+	HTTPRoute      string `parquet:"http_route" json:"http_route,omitempty"`
+	HTTPStatus     int32  `parquet:"http_status" json:"http_status,omitempty"`
+	Status         string `parquet:"status" json:"status"`
+	StartedAtNS    int64  `parquet:"started_at_ns" json:"started_at_ns"`
+	EndedAtNS      int64  `parquet:"ended_at_ns" json:"ended_at_ns"`
+	DurationUS     int64  `parquet:"duration_us" json:"duration_us"`
+	SpanCount      int32  `parquet:"span_count" json:"span_count"`
+	ErrorSpanCount int32  `parquet:"error_span_count" json:"error_span_count"`
+	ErrorType      string `parquet:"error_type" json:"error_type,omitempty"`
+	ErrorMessage   string `parquet:"error_message" json:"error_message,omitempty"`
+	SpansJSON      string `parquet:"spans_json" json:"spans_json,omitempty"`
 }
 
 type archivedSpan struct {

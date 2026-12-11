@@ -40,19 +40,19 @@ type OTelTraceRow = otelstore.ArchivedTraceRow
 
 // WAFEventRow is the Parquet schema for archived WAF inspection events.
 type WAFEventRow struct {
-	OrgID         string `parquet:"org_id"`
-	ProjectID     string `parquet:"project_id"`
-	ServiceID     string `parquet:"service_id"`
-	EnvironmentID string `parquet:"environment_id"`
-	EventID       string `parquet:"event_id"`
-	AtNS          int64  `parquet:"at_ns"`
-	RequestID     string `parquet:"request_id"`
-	Host          string `parquet:"host"`
-	Method        string `parquet:"method"`
-	ClientIP      string `parquet:"client_ip"`
-	Action        string `parquet:"action"`
-	Count         int32  `parquet:"count"`
-	MatchesJSON   string `parquet:"matches_json"`
+	OrgID         string `parquet:"org_id" json:"-"`
+	ProjectID     string `parquet:"project_id" json:"project_id"`
+	ServiceID     string `parquet:"service_id" json:"service_id,omitempty"`
+	EnvironmentID string `parquet:"environment_id" json:"environment_id,omitempty"`
+	EventID       string `parquet:"event_id" json:"event_id"`
+	AtNS          int64  `parquet:"at_ns" json:"at_ns"`
+	RequestID     string `parquet:"request_id" json:"request_id,omitempty"`
+	Host          string `parquet:"host" json:"host,omitempty"`
+	Method        string `parquet:"method" json:"method,omitempty"`
+	ClientIP      string `parquet:"client_ip" json:"client_ip,omitempty"`
+	Action        string `parquet:"action" json:"action"`
+	Count         int32  `parquet:"count" json:"count"`
+	MatchesJSON   string `parquet:"matches_json" json:"matches_json,omitempty"`
 }
 
 // OrgManifest is persisted atomically at <DataDir>/archive/orgs/<org-slug>/manifest.json

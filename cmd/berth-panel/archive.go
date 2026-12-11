@@ -97,6 +97,16 @@ func archiveCommand(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if st, err := os.Lstat(*outDir); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return errors.New("--out directory cannot be a symlink")
+		}
+		dayCounts := map[string]int{}
+		for _, p := range parts {
+			if (*fromDay != "" && p.DayUTC < *fromDay) || (*toDay != "" && p.DayUTC > *toDay) {
+				continue
+			}
+			dayCounts[p.DayUTC]++
+		}
 		exported := []string{}
 		for _, p := range parts {
 			if *fromDay != "" && p.DayUTC < *fromDay {
@@ -105,8 +115,24 @@ func archiveCommand(args []string, out io.Writer) error {
 			if *toDay != "" && p.DayUTC > *toDay {
 				continue
 			}
+			if err := coldarchive.ValidateDataset(p.Dataset); err != nil {
+				return err
+			}
+			if _, err := coldarchive.ValidateDayUTC(p.DayUTC); err != nil {
+				return err
+			}
+			if err := coldarchive.ValidatePartName(p.Part); err != nil {
+				return err
+			}
+			partStem := strings.TrimSuffix(strings.TrimSuffix(p.Part, ".berth"), ".parquet")
 			dstName := fmt.Sprintf("%s-%s-%s.parquet", *orgSlug, *dataset, p.DayUTC)
+			if dayCounts[p.DayUTC] > 1 || (partStem != "" && partStem != "part-0001") {
+				dstName = fmt.Sprintf("%s-%s-%s-%s.parquet", *orgSlug, *dataset, p.DayUTC, partStem)
+			}
 			dstPath := filepath.Join(*outDir, dstName)
+			if st, err := os.Lstat(dstPath); err == nil && st.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to overwrite symlink at %s", dstPath)
+			}
 			f, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 			if err != nil {
 				return err
