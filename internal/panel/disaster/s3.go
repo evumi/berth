@@ -135,8 +135,13 @@ type Config struct {
 	Retention           time.Duration
 	ExcludeTelemetry    bool
 	IncludeHotTelemetry bool
-	Remote              Remote
-	Log                 *slog.Logger
+	IncludeColdArchive  bool
+	// BeforeBackup optionally runs right before staging (e.g. flushing completed daily telemetry
+	// rollups into warm shards and retrying pending cold-archive service purges). Errors are logged
+	// and never abort the control-plane backup.
+	BeforeBackup func(ctx context.Context) error
+	Remote       Remote
+	Log          *slog.Logger
 }
 
 type Status struct {
@@ -212,10 +217,16 @@ func (c Config) BackupOnce(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
+	if c.BeforeBackup != nil {
+		if err := c.BeforeBackup(ctx); err != nil && c.Log != nil {
+			c.Log.Warn("pre-backup telemetry flush completed with warnings", "err", err)
+		}
+	}
 	file := filepath.Join(tmp, "control-plane.bdr")
 	opts := CreateOptions{
 		ExcludeTelemetry:    c.ExcludeTelemetry,
 		IncludeHotTelemetry: c.IncludeHotTelemetry,
+		IncludeColdArchive:  c.IncludeColdArchive,
 	}
 	if _, err = CreateWithOptions(ctx, c.DataDir, file, key, c.Version, opts); err != nil {
 		return "", err

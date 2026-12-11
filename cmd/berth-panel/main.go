@@ -1622,6 +1622,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end remote template catalog ----
 	data.run(ctx)
 	if dr != nil {
+		dr.BeforeBackup = telMgr.PrepareBackup
 		go func() { _ = dr.Run(ctx) }()
 	}
 	if err := bootstrapJoin(ctx, c, db, srv, log); err != nil {

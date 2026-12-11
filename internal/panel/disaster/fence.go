@@ -234,6 +234,7 @@ func NotInBackup() string {
 		"Headscale's database, keys and TLS files (/var/lib/berth/headscale, /etc/berth/headscale)",
 		"the panel's environment and key files under /etc/berth",
 		"the image registry's data (Docker volume berth-registry-data)",
+		"hot telemetry working DBs (hot.db, otel metrics.db/traces.db, unless --include-hot-telemetry or --final is passed)",
 		"cold telemetry raw archives (<DataDir>/archive/, synced to S3/R2 unless --include-cold-archive is passed)",
 	}, "; ")
 }

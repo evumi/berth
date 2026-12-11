@@ -41,13 +41,14 @@ var (
 // otel/<slug>/stats-<YYYY>.db) while skipping high-churn hot working databases and cold archives.
 type CreateOptions struct {
 	ExcludeTelemetry    bool // skip all telemetry/ and otel/ warm & hot shards
-	IncludeHotTelemetry bool // also snapshot active hot.db and otel/<slug>/metrics.db
+	IncludeHotTelemetry bool // also snapshot active hot.db, otel/<slug>/metrics.db, and otel/<slug>/traces.db
 	IncludeColdArchive  bool // also include local archive/orgs/<slug>/... Parquet files
 }
 
-// isTelemetryOrArchivePath strictly allows canonical telemetry, OTel warm/metrics, and cold
-// archive relative slash paths. WAL/SHM/journal files, traces.db, tmp files, and traversal
-// segments are rejected.
+// isTelemetryOrArchivePath strictly allows canonical telemetry, OTel, and cold archive relative
+// slash paths. WAL/SHM/journal files, tmp files, unknown filenames, and traversal segments are
+// rejected. Note: hot.db, metrics.db, traces.db, and archive/ are only staged when explicitly
+// enabled via CreateOptions.
 func isTelemetryOrArchivePath(name string) bool {
 	if !fs.ValidPath(name) || strings.Contains(name, "\\") {
 		return false
@@ -78,7 +79,7 @@ func isTelemetryOrArchivePath(name string) bool {
 			if telemetry.ValidateOrgSlug(parts[1]) != nil {
 				return false
 			}
-			if parts[2] == "metrics.db" || parts[2] == "warm-state.json" {
+			if parts[2] == "metrics.db" || parts[2] == "traces.db" || parts[2] == "warm-state.json" {
 				return true
 			}
 			_, ok := telemetry.ParseYearFileName(parts[2])
@@ -168,23 +169,63 @@ func stageSQLiteShard(ctx context.Context, src, dst string, checkSealed bool) er
 	return os.Chmod(dst, 0o600)
 }
 
+// HasLocalColdArchive reports whether dataDir/archive/orgs contains at least one canonical local
+// cold Parquet partition file. Callers use this to warn operators running default backups without
+// --include-cold-archive when local cold archives exist on disk.
+func HasLocalColdArchive(dataDir string) bool {
+	if rejectSymlinkComponents(dataDir, "archive/orgs") != nil {
+		return false
+	}
+	archDir := filepath.Join(dataDir, "archive", "orgs")
+	if _, err := os.Lstat(archDir); err != nil {
+		return false
+	}
+	found := false
+	errFound := errors.New("found")
+	_ = filepath.WalkDir(archDir, func(path string, e fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			if e.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if e.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dataDir, path)
+		if err != nil {
+			return nil
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) == 6 && isColdArchivePath(parts) {
+			found = true
+			return errFound
+		}
+		return nil
+	})
+	return found
+}
+
 // stageTelemetryTree stages warm telemetry/OTel shards (and optional hot/cold data) from dataDir
-// into stage. It returns the count of staged telemetry/archive files.
-func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateOptions) (int, error) {
-	staged := 0
+// into stage. It returns a per-tier summary of staged files.
+func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateOptions) (TelemetrySummary, error) {
+	var summary TelemetrySummary
 	if !opts.ExcludeTelemetry {
 		// 1. telemetry/system/{stats-YYYY.db, optional hot.db}
 		if err := rejectSymlinkComponents(dataDir, "telemetry/system"); err != nil {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 		sysDir := filepath.Join(dataDir, "telemetry", "system")
 		if entries, err := os.ReadDir(sysDir); err == nil {
 			for _, e := range entries {
 				if ctx.Err() != nil {
-					return 0, ctx.Err()
+					return TelemetrySummary{}, ctx.Err()
 				}
 				if e.Type()&os.ModeSymlink != 0 {
-					return 0, errors.New("symlinks are not allowed in recovery material")
+					return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
 				}
 				if e.IsDir() {
 					continue
@@ -198,26 +239,32 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 				src := filepath.Join(sysDir, name)
 				dst := filepath.Join(stage, "telemetry", "system", name)
 				if err := stageSQLiteShard(ctx, src, dst, isYear); err != nil {
-					return 0, fmt.Errorf("snapshot telemetry/system/%s: %w", name, err)
+					return TelemetrySummary{}, fmt.Errorf("snapshot telemetry/system/%s: %w", name, err)
 				}
-				staged++
+				if isHot {
+					summary.Hot = true
+					summary.HotFiles++
+				} else {
+					summary.Warm = true
+					summary.WarmFiles++
+				}
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 
 		// 2. telemetry/orgs/<slug>/{stats-YYYY.db, optional hot.db}
 		if err := rejectSymlinkComponents(dataDir, "telemetry/orgs"); err != nil {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 		orgsDir := filepath.Join(dataDir, "telemetry", "orgs")
 		if orgEntries, err := os.ReadDir(orgsDir); err == nil {
 			for _, oe := range orgEntries {
 				if ctx.Err() != nil {
-					return 0, ctx.Err()
+					return TelemetrySummary{}, ctx.Err()
 				}
 				if oe.Type()&os.ModeSymlink != 0 {
-					return 0, errors.New("symlinks are not allowed in recovery material")
+					return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
 				}
 				if !oe.IsDir() {
 					continue
@@ -229,11 +276,11 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 				orgPath := filepath.Join(orgsDir, slug)
 				entries, err := os.ReadDir(orgPath)
 				if err != nil {
-					return 0, err
+					return TelemetrySummary{}, err
 				}
 				for _, e := range entries {
 					if e.Type()&os.ModeSymlink != 0 {
-						return 0, errors.New("symlinks are not allowed in recovery material")
+						return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
 					}
 					if e.IsDir() {
 						continue
@@ -247,27 +294,33 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 					src := filepath.Join(orgPath, name)
 					dst := filepath.Join(stage, "telemetry", "orgs", slug, name)
 					if err := stageSQLiteShard(ctx, src, dst, isYear); err != nil {
-						return 0, fmt.Errorf("snapshot telemetry/orgs/%s/%s: %w", slug, name, err)
+						return TelemetrySummary{}, fmt.Errorf("snapshot telemetry/orgs/%s/%s: %w", slug, name, err)
 					}
-					staged++
+					if isHot {
+						summary.Hot = true
+						summary.HotFiles++
+					} else {
+						summary.Warm = true
+						summary.WarmFiles++
+					}
 				}
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 
-		// 3. otel/<slug>/{stats-YYYY.db, warm-state.json, optional metrics.db}
+		// 3. otel/<slug>/{stats-YYYY.db, warm-state.json, optional metrics.db & traces.db}
 		if err := rejectSymlinkComponents(dataDir, "otel"); err != nil {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 		otelDir := filepath.Join(dataDir, "otel")
 		if orgEntries, err := os.ReadDir(otelDir); err == nil {
 			for _, oe := range orgEntries {
 				if ctx.Err() != nil {
-					return 0, ctx.Err()
+					return TelemetrySummary{}, ctx.Err()
 				}
 				if oe.Type()&os.ModeSymlink != 0 {
-					return 0, errors.New("symlinks are not allowed in recovery material")
+					return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
 				}
 				if !oe.IsDir() {
 					continue
@@ -279,11 +332,11 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 				orgPath := filepath.Join(otelDir, slug)
 				entries, err := os.ReadDir(orgPath)
 				if err != nil {
-					return 0, err
+					return TelemetrySummary{}, err
 				}
 				for _, e := range entries {
 					if e.Type()&os.ModeSymlink != 0 {
-						return 0, errors.New("symlinks are not allowed in recovery material")
+						return TelemetrySummary{}, errors.New("symlinks are not allowed in recovery material")
 					}
 					if e.IsDir() {
 						continue
@@ -291,33 +344,39 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 					name := e.Name()
 					_, isYear := telemetry.ParseYearFileName(name)
 					isState := name == "warm-state.json"
-					isHotMetrics := name == "metrics.db" && opts.IncludeHotTelemetry
-					if !isYear && !isState && !isHotMetrics {
+					isHotOTel := (name == "metrics.db" || name == "traces.db") && opts.IncludeHotTelemetry
+					if !isYear && !isState && !isHotOTel {
 						continue
 					}
 					src := filepath.Join(orgPath, name)
 					dst := filepath.Join(stage, "otel", slug, name)
 					if isState {
 						if err := copyPrivate(src, dst); err != nil {
-							return 0, fmt.Errorf("copy otel/%s/%s: %w", slug, name, err)
+							return TelemetrySummary{}, fmt.Errorf("copy otel/%s/%s: %w", slug, name, err)
 						}
 					} else {
 						if err := stageSQLiteShard(ctx, src, dst, isYear); err != nil {
-							return 0, fmt.Errorf("snapshot otel/%s/%s: %w", slug, name, err)
+							return TelemetrySummary{}, fmt.Errorf("snapshot otel/%s/%s: %w", slug, name, err)
 						}
 					}
-					staged++
+					if isHotOTel {
+						summary.Hot = true
+						summary.HotFiles++
+					} else {
+						summary.Warm = true
+						summary.WarmFiles++
+					}
 				}
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 	}
 
 	// 4. Optional local cold archive files: archive/orgs/<slug>/...
 	if opts.IncludeColdArchive {
 		if err := rejectSymlinkComponents(dataDir, "archive/orgs"); err != nil {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 		archDir := filepath.Join(dataDir, "archive", "orgs")
 		if _, err := os.Lstat(archDir); err == nil {
@@ -345,23 +404,26 @@ func stageTelemetryTree(ctx context.Context, dataDir, stage string, opts CreateO
 				if err := copyPrivate(path, filepath.Join(stage, rel)); err != nil {
 					return err
 				}
-				staged++
+				summary.Cold = true
+				summary.ColdFiles++
 				return nil
 			})
 			if err != nil {
-				return 0, err
+				return TelemetrySummary{}, err
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return TelemetrySummary{}, err
 		}
 	}
-	return staged, nil
+	return summary, nil
 }
 
-// validateTelemetryTree checks SQLite integrity (PRAGMA quick_check) and tenant metadata ownership
-// on every telemetry/otel shard present in dir. When orgIDBySlug is non-nil (control-plane
-// restore), every org shard's telemetry_meta.org_id must match the org slug in berth.db.
+// validateTelemetryTree checks SQLite integrity (PRAGMA quick_check), tenant metadata ownership,
+// and cold archive manifest/SHA-256 consistency on every telemetry/otel/archive file in dir.
+// When orgIDBySlug is non-nil (control-plane restore), every org shard's org_id must match berth.db.
 func validateTelemetryTree(ctx context.Context, dir string, orgIDBySlug map[string]string) error {
+	coldManifests := map[string]string{}
+	coldFilesByOrg := map[string]map[string]string{}
 	for _, root := range []string{"telemetry", "otel", "archive"} {
 		base := filepath.Join(dir, root)
 		if _, err := os.Lstat(base); errors.Is(err, os.ErrNotExist) {
@@ -393,10 +455,14 @@ func validateTelemetryTree(ctx context.Context, dir string, orgIDBySlug map[stri
 			parts := strings.Split(slash, "/")
 			switch parts[0] {
 			case "archive":
+				slug := parts[2]
 				if len(parts) == 4 && parts[3] == "manifest.json" {
-					if err := validateColdArchiveManifest(path, parts[2], orgIDBySlug); err != nil {
-						return fmt.Errorf("invalid cold archive manifest %s: %w", slash, err)
+					coldManifests[slug] = path
+				} else if len(parts) == 6 {
+					if coldFilesByOrg[slug] == nil {
+						coldFilesByOrg[slug] = map[string]string{}
 					}
+					coldFilesByOrg[slug][parts[3]+"/"+parts[4]+"/"+parts[5]] = path
 				}
 				return nil
 			case "otel":
@@ -409,8 +475,8 @@ func validateTelemetryTree(ctx context.Context, dir string, orgIDBySlug map[stri
 				if err := quickCheckSQLite(ctx, path); err != nil {
 					return fmt.Errorf("corrupt shard %s: %w", slash, err)
 				}
-				if parts[2] == "metrics.db" {
-					return verifyOTelMetricsOwnership(ctx, path, parts[1], orgIDBySlug)
+				if parts[2] == "metrics.db" || parts[2] == "traces.db" {
+					return verifyOTelDBOwnership(ctx, path, parts[1], parts[2], orgIDBySlug)
 				}
 				if year, ok := telemetry.ParseYearFileName(parts[2]); ok {
 					return verifyShardOwnership(ctx, path, telemetry.ScopeOrg, parts[1], telemetry.ShardKindOTelStatsYear, year, orgIDBySlug)
@@ -438,6 +504,29 @@ func validateTelemetryTree(ctx context.Context, dir string, orgIDBySlug map[stri
 		})
 		if err != nil {
 			return err
+		}
+	}
+
+	// Verify cold archive manifests and cross-check every staged cold Parquet partition SHA-256.
+	coldSlugsMap := map[string]struct{}{}
+	for slug := range coldManifests {
+		coldSlugsMap[slug] = struct{}{}
+	}
+	for slug := range coldFilesByOrg {
+		coldSlugsMap[slug] = struct{}{}
+	}
+	coldSlugs := make([]string, 0, len(coldSlugsMap))
+	for slug := range coldSlugsMap {
+		coldSlugs = append(coldSlugs, slug)
+	}
+	sort.Strings(coldSlugs)
+	for _, slug := range coldSlugs {
+		mPath, ok := coldManifests[slug]
+		if !ok {
+			return fmt.Errorf("cold archive for org %s is missing manifest.json", slug)
+		}
+		if err := validateColdArchiveOrg(mPath, slug, coldFilesByOrg[slug], orgIDBySlug); err != nil {
+			return fmt.Errorf("invalid cold archive for org %s: %w", slug, err)
 		}
 	}
 	return nil
@@ -482,7 +571,7 @@ func verifyShardOwnership(ctx context.Context, path, scope, slug, kind string, y
 	return nil
 }
 
-func verifyOTelMetricsOwnership(ctx context.Context, path, slug string, orgIDBySlug map[string]string) error {
+func verifyOTelDBOwnership(ctx context.Context, path, slug, dbName string, orgIDBySlug map[string]string) error {
 	db, err := openReadOnlyDB(path)
 	if err != nil {
 		return err
@@ -490,12 +579,12 @@ func verifyOTelMetricsOwnership(ctx context.Context, path, slug string, orgIDByS
 	defer db.Close()
 	var gotOrgID string
 	if err := db.QueryRowContext(ctx, `SELECT org_id FROM otel_meta LIMIT 1`).Scan(&gotOrgID); err != nil || gotOrgID == "" {
-		return errors.New("otel metrics shard missing otel_meta org_id")
+		return fmt.Errorf("otel %s shard missing otel_meta org_id", dbName)
 	}
 	if orgIDBySlug != nil {
 		expectedID, ok := orgIDBySlug[slug]
 		if !ok || gotOrgID != expectedID {
-			return errors.New("otel metrics shard org_id does not match berth.db organization")
+			return fmt.Errorf("otel %s shard org_id does not match berth.db organization", dbName)
 		}
 	}
 	return nil
@@ -533,7 +622,7 @@ func validateOTelWarmState(path string) error {
 	return json.Unmarshal(b, &st)
 }
 
-func validateColdArchiveManifest(path, slug string, orgIDBySlug map[string]string) error {
+func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgIDBySlug map[string]string) error {
 	b, err := readBoundedFile(path, maxColdManifestBytes)
 	if err != nil {
 		return err
@@ -542,13 +631,19 @@ func validateColdArchiveManifest(path, slug string, orgIDBySlug map[string]strin
 		OrgID      string `json:"org_id"`
 		OrgSlug    string `json:"org_slug"`
 		Partitions []struct {
-			OrgID   string `json:"org_id"`
-			OrgSlug string `json:"org_slug"`
-			Dataset string `json:"dataset"`
-			DayUTC  string `json:"day_utc"`
-			Part    string `json:"part"`
-			SHA256  string `json:"sha256"`
+			OrgID        string `json:"org_id"`
+			OrgSlug      string `json:"org_slug"`
+			Dataset      string `json:"dataset"`
+			DayUTC       string `json:"day_utc"`
+			Part         string `json:"part"`
+			SizeBytes    int64  `json:"size_bytes"`
+			SHA256       string `json:"sha256"`
+			LocalPresent bool   `json:"local_present"`
 		} `json:"partitions"`
+		PendingPurges []struct {
+			ServiceID string `json:"service_id"`
+			ProjectID string `json:"project_id"`
+		} `json:"pending_purges"`
 	}
 	if err := json.Unmarshal(b, &mf); err != nil {
 		return err
@@ -565,6 +660,16 @@ func validateColdArchiveManifest(path, slug string, orgIDBySlug map[string]strin
 			return errors.New("org_id does not match berth.db organization")
 		}
 	}
+	for _, pp := range mf.PendingPurges {
+		if strings.TrimSpace(pp.ServiceID) == "" && strings.TrimSpace(pp.ProjectID) == "" {
+			return errors.New("invalid pending_purges entry: missing service_id and project_id")
+		}
+	}
+	type expectedPart struct {
+		sha256    string
+		sizeBytes int64
+	}
+	expected := make(map[string]expectedPart, len(mf.Partitions))
 	for _, p := range mf.Partitions {
 		if p.OrgID != mf.OrgID {
 			return errors.New("partition org_id mismatch")
@@ -586,6 +691,35 @@ func validateColdArchiveManifest(path, slug string, orgIDBySlug map[string]strin
 		}
 		if !sha256HexRegex.MatchString(p.SHA256) {
 			return errors.New("invalid partition sha256")
+		}
+		if p.SizeBytes < 0 {
+			return errors.New("invalid partition size_bytes")
+		}
+		rel := p.Dataset + "/dt=" + p.DayUTC + "/" + p.Part
+		if _, dup := expected[rel]; dup {
+			return fmt.Errorf("duplicate partition entry %s", rel)
+		}
+		expected[rel] = expectedPart{sha256: p.SHA256, sizeBytes: p.SizeBytes}
+		if p.LocalPresent {
+			if _, ok := diskFiles[rel]; !ok {
+				return fmt.Errorf("partition %s marked local_present but file is missing", rel)
+			}
+		}
+	}
+	for rel, fullPath := range diskFiles {
+		exp, ok := expected[rel]
+		if !ok {
+			return fmt.Errorf("unexpected cold partition %s not listed in manifest", rel)
+		}
+		got, err := digestFile(fullPath)
+		if err != nil {
+			return fmt.Errorf("hash cold partition %s: %w", rel, err)
+		}
+		if got.SHA256 != exp.sha256 {
+			return fmt.Errorf("cold partition %s sha256 mismatch", rel)
+		}
+		if exp.sizeBytes > 0 && got.Size != exp.sizeBytes {
+			return fmt.Errorf("cold partition %s size mismatch", rel)
 		}
 	}
 	return nil
@@ -634,7 +768,8 @@ func CreateTelemetryArchive(ctx context.Context, dataDir, output string, key []b
 	}
 	defer os.RemoveAll(stage)
 
-	if _, err := stageTelemetryTree(ctx, dataDir, stage, opts); err != nil {
+	stagedTel, err := stageTelemetryTree(ctx, dataDir, stage, opts)
+	if err != nil {
 		return m, err
 	}
 	if err := validateTelemetryTree(ctx, stage, nil); err != nil {
@@ -645,6 +780,7 @@ func CreateTelemetryArchive(ctx context.Context, dataDir, output string, key []b
 		Kind:      manifestKindTelemetry,
 		Version:   version,
 		CreatedAt: time.Now().UTC(),
+		Telemetry: &stagedTel,
 	}, true)
 }
 

@@ -18,10 +18,10 @@ import (
 )
 
 type disasterFlags struct {
-	keyFile, endpoint, bucket, region, prefix string
-	interval, retention                       time.Duration
-	allowHTTP                                 bool
-	excludeTelemetry, includeHotTelemetry     bool
+	keyFile, endpoint, bucket, region, prefix            string
+	interval, retention                                  time.Duration
+	allowHTTP                                            bool
+	excludeTelemetry, includeHotTelemetry, includeColdArchive bool
 }
 
 func (f *disasterFlags) register(fs *flag.FlagSet) {
@@ -34,7 +34,8 @@ func (f *disasterFlags) register(fs *flag.FlagSet) {
 	fs.DurationVar(&f.retention, "dr-retention", 14*24*time.Hour, "retention of successfully uploaded control-plane backups")
 	fs.BoolVar(&f.allowHTTP, "dr-allow-http", false, "allow plaintext HTTP to an operator-controlled local test object store")
 	fs.BoolVar(&f.excludeTelemetry, "dr-exclude-telemetry", os.Getenv("BERTH_DR_EXCLUDE_TELEMETRY") == "1", "exclude warm 3-year telemetry shards from scheduled DR backups")
-	fs.BoolVar(&f.includeHotTelemetry, "dr-include-hot-telemetry", os.Getenv("BERTH_DR_INCLUDE_HOT_TELEMETRY") == "1", "also include active hot telemetry working databases in scheduled DR backups")
+	fs.BoolVar(&f.includeHotTelemetry, "dr-include-hot-telemetry", os.Getenv("BERTH_DR_INCLUDE_HOT_TELEMETRY") == "1", "also include active hot telemetry working databases (hot.db, otel metrics.db/traces.db) in scheduled DR backups")
+	fs.BoolVar(&f.includeColdArchive, "dr-include-cold-archive", os.Getenv("BERTH_DR_INCLUDE_COLD_ARCHIVE") == "1", "also include local cold Parquet raw detail archives (<DataDir>/archive/) in scheduled DR backups")
 }
 
 func (f disasterFlags) config(dataDir string, log *slog.Logger) (*disaster.Config, error) {
@@ -55,6 +56,7 @@ func (f disasterFlags) config(dataDir string, log *slog.Logger) (*disaster.Confi
 		Retention:           f.retention,
 		ExcludeTelemetry:    f.excludeTelemetry,
 		IncludeHotTelemetry: f.includeHotTelemetry,
+		IncludeColdArchive:  f.includeColdArchive,
 		Remote:              r,
 		Log:                 log,
 	}
@@ -171,6 +173,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		if *includeHotTelemetry {
 			remote.includeHotTelemetry = true
 		}
+		if *includeColdArchive {
+			remote.includeColdArchive = true
+		}
 		c, err := remote.config(*dataDir, nil)
 		if err != nil {
 			return true, err
@@ -181,6 +186,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		object, err := c.BackupOnce(ctx)
 		if err != nil {
 			return true, err
+		}
+		if !remote.includeColdArchive && disaster.HasLocalColdArchive(*dataDir) {
+			fmt.Fprintln(os.Stderr, "Note: local cold Parquet archives exist under <data-dir>/archive/orgs/ and were not included; configure S3/R2 cold sync or pass --include-cold-archive / --dr-include-cold-archive to back them up.")
 		}
 		return true, json.NewEncoder(out).Encode(map[string]string{"object_key": object, "status": "verified"})
 	}
@@ -216,6 +224,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		if err == nil {
 			// Stdout stays the manifest alone, for scripts that read it.
 			fmt.Fprintln(os.Stderr, "Not in this archive, move them separately if the old machine goes away:", disaster.NotInBackup())
+			if !opts.IncludeColdArchive && disaster.HasLocalColdArchive(*dataDir) {
+				fmt.Fprintln(os.Stderr, "Note: local cold Parquet archives exist under <data-dir>/archive/orgs/ and were not included; configure S3/R2 cold sync or pass --include-cold-archive to back them up.")
+			}
 		}
 	} else {
 		if *input == "" {
@@ -306,6 +317,9 @@ func telemetryRecoveryCommand(command string, args []string, out io.Writer) erro
 			IncludeHotTelemetry: *includeHot,
 			IncludeColdArchive:  *includeCold,
 		})
+		if err == nil && !*includeCold && disaster.HasLocalColdArchive(*dataDir) {
+			fmt.Fprintln(os.Stderr, "Note: local cold Parquet archives exist under <data-dir>/archive/orgs/ and were not included; configure S3/R2 cold sync or pass --include-cold-archive to include them.")
+		}
 	} else {
 		if *input == "" {
 			return errors.New("--input is required")

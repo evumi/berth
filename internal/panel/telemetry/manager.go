@@ -610,9 +610,14 @@ func (m *Manager) SweepAll(ctx context.Context) {
 			continue
 		}
 		// Run Phase 4 cold archive BEFORE hot pruning when enabled (Archive-Before-Prune).
-		if cold != nil && cfg.ColdArchive.Mode != core.ColdArchiveModeOff {
-			if err := cold.RunOrgArchive(ctx, o.ID, o.Slug, cfg, now); err != nil {
-				m.cfg.Log.Warn("telemetry cold archive failed", "org", o.ID, "err", err)
+		// Even when mode is off, flush any durable pending purges left from prior cold partitions.
+		if cold != nil {
+			if cfg.ColdArchive.Mode != core.ColdArchiveModeOff {
+				if err := cold.RunOrgArchive(ctx, o.ID, o.Slug, cfg, now); err != nil {
+					m.cfg.Log.Warn("telemetry cold archive failed", "org", o.ID, "err", err)
+				}
+			} else if err := cold.FlushOrgPendingPurges(ctx, o.ID, o.Slug); err != nil {
+				m.cfg.Log.Warn("telemetry flush pending cold purges failed", "org", o.ID, "err", err)
 			}
 		}
 

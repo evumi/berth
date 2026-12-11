@@ -29,12 +29,27 @@ type File struct {
 	SHA256 string `json:"sha256"`
 }
 
+// TelemetrySummary reports which telemetry storage tiers were packaged into a .bdr archive.
+type TelemetrySummary struct {
+	Warm      bool `json:"warm"`
+	Hot       bool `json:"hot"`
+	Cold      bool `json:"cold"`
+	WarmFiles int  `json:"warm_files,omitempty"`
+	HotFiles  int  `json:"hot_files,omitempty"`
+	ColdFiles int  `json:"cold_files,omitempty"`
+}
+
+func (s TelemetrySummary) total() int {
+	return s.WarmFiles + s.HotFiles + s.ColdFiles
+}
+
 type Manifest struct {
-	Format    int       `json:"format"`
-	Kind      string    `json:"kind,omitempty"` // "" = control-plane (+ optional telemetry), "telemetry" = standalone telemetry backup
-	Version   string    `json:"berth_version"`
-	CreatedAt time.Time `json:"created_at"`
-	Files     []File    `json:"files"`
+	Format    int               `json:"format"`
+	Kind      string            `json:"kind,omitempty"` // "" = control-plane (+ optional telemetry), "telemetry" = standalone telemetry backup
+	Version   string            `json:"berth_version"`
+	CreatedAt time.Time         `json:"created_at"`
+	Files     []File            `json:"files"`
+	Telemetry *TelemetrySummary `json:"telemetry,omitempty"`
 	// Epoch is the panel epoch a restore gave the restored data (fence.go); not in an archive.
 	Epoch uint64 `json:"panel_epoch,omitempty"`
 }
@@ -258,13 +273,16 @@ func CreateWithOptions(ctx context.Context, dataDir, output string, key []byte, 
 		}
 	}
 	format := 1
-	if stagedTel > 0 {
+	var telSummary *TelemetrySummary
+	if stagedTel.total() > 0 {
 		format = 2
+		telSummary = &stagedTel
 	}
 	return writeArchiveFromStage(ctx, stage, output, key, Manifest{
 		Format:    format,
 		Version:   version,
 		CreatedAt: time.Now().UTC(),
+		Telemetry: telSummary,
 	}, false)
 }
 
