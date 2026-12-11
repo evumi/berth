@@ -20,6 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 const (
@@ -48,19 +49,21 @@ var (
 	validOrgSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 )
 
-// Options tunes the per-org handle pool and clock.
+// Options tunes the per-org handle pool, sealing grace, and clock.
 type Options struct {
 	MaxOpenOrgs int
 	IdleTTL     time.Duration
+	SealGrace   time.Duration
 	Now         func() time.Time
 }
 
 // Store manages lazy-created, physically isolated per-org OTel SQLite stores.
 type Store struct {
-	rootDir string
-	maxOpen int
-	idleTTL time.Duration
-	nowFn   func() time.Time
+	rootDir   string
+	maxOpen   int
+	idleTTL   time.Duration
+	sealGrace time.Duration
+	nowFn     func() time.Time
 
 	mu      sync.Mutex
 	closed  bool
@@ -85,10 +88,11 @@ type orgHandle struct {
 	tracesPath  string
 	metricsPath string
 
-	// dbMu guards lazy creation of tracesDB/metricsDB within an already-pooled orgHandle.
+	// dbMu guards lazy creation of tracesDB/metricsDB/yearDBs within an already-pooled orgHandle.
 	dbMu             sync.Mutex
 	tracesDB         *sql.DB
 	metricsDB        *sql.DB
+	yearDBs          map[int]*otelYearShard
 	errorSchemaReady bool
 
 	// writeMu serializes writes and prunes for this org without blocking any other org.
@@ -118,17 +122,23 @@ func Open(dataDir string, opts ...Options) (*Store, error) {
 	if o.IdleTTL <= 0 {
 		o.IdleTTL = DefaultIdleTTL
 	}
+	if o.SealGrace < 0 {
+		o.SealGrace = 0
+	} else if o.SealGrace == 0 && len(opts) == 0 {
+		o.SealGrace = telemetry.DefaultSealGrace
+	}
 	if o.Now == nil {
 		o.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Store{
-		rootDir: filepath.Join(dataDir, "otel"),
-		maxOpen: o.MaxOpenOrgs,
-		idleTTL: o.IdleTTL,
-		nowFn:   o.Now,
-		bySlug:  map[string]*orgHandle{},
-		lru:     list.New(),
-		opening: map[string]*openFlight{},
+		rootDir:   filepath.Join(dataDir, "otel"),
+		maxOpen:   o.MaxOpenOrgs,
+		idleTTL:   o.IdleTTL,
+		sealGrace: o.SealGrace,
+		nowFn:     o.Now,
+		bySlug:    map[string]*orgHandle{},
+		lru:       list.New(),
+		opening:   map[string]*openFlight{},
 	}, nil
 }
 
@@ -409,7 +419,8 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 
 	tracesExists := fileExists(tracesPath)
 	metricsExists := fileExists(metricsPath)
-	if !create && !tracesExists && !metricsExists {
+	warmYears, _ := telemetry.ListShardYears(dir)
+	if !create && !tracesExists && !metricsExists && len(warmYears) == 0 {
 		return nil, nil
 	}
 
@@ -419,6 +430,7 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 		dir:         dir,
 		tracesPath:  tracesPath,
 		metricsPath: metricsPath,
+		yearDBs:     map[int]*otelYearShard{},
 		closedCh:    make(chan struct{}),
 	}
 
@@ -437,6 +449,16 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 			return nil, err
 		}
 		h.metricsDB = db
+	}
+	if !tracesExists && !metricsExists && len(warmYears) > 0 {
+		y := warmYears[len(warmYears)-1]
+		meta, err := telemetry.ReadShardMeta(ctx, filepath.Join(dir, telemetry.YearFileName(y)))
+		if err != nil {
+			return nil, ErrOrgMismatch
+		}
+		if meta.Scope != telemetry.ScopeOrg || meta.OrgID != orgID || meta.ShardKind != telemetry.ShardKindOTelStatsYear || meta.ShardYear != y {
+			return nil, ErrOrgMismatch
+		}
 	}
 	return h, nil
 }
@@ -489,6 +511,8 @@ func (h *orgHandle) closeDBs() error {
 	h.dbMu.Lock()
 	tdb, mdb := h.tracesDB, h.metricsDB
 	h.tracesDB, h.metricsDB = nil, nil
+	years := h.yearDBs
+	h.yearDBs = nil
 	h.errorSchemaReady = false
 	h.dbMu.Unlock()
 
@@ -499,6 +523,11 @@ func (h *orgHandle) closeDBs() error {
 		}
 		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, ys := range years {
+		if err := closeOTelYearShard(ys); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

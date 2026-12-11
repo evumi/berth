@@ -384,7 +384,7 @@ func (m *Manager) ServiceRED(ctx context.Context, orgID, serviceID, envID string
 	if err != nil {
 		return nil, err
 	}
-	if from, to = clampTimeRange(from, to, m.now()); m.cfg.Telemetry == nil || !validOrgSlug(org.Slug) {
+	if from, to = clampREDTimeRange(from, to, m.now()); m.cfg.Telemetry == nil || !validOrgSlug(org.Slug) {
 		return &core.OTelREDSummary{From: from, To: to, Series: []core.OTelREDPoint{}, Operations: []core.OTelOperationStats{}}, nil
 	}
 	return m.cfg.Telemetry.QueryRED(ctx, orgID, org.Slug, svc.ID, env.ID, from, to)
@@ -786,6 +786,20 @@ func clampTimeRange(from, to, now time.Time) (time.Time, time.Time) {
 	}
 	if to.Sub(from) > 90*24*time.Hour {
 		from = to.Add(-90 * 24 * time.Hour)
+	}
+	return from.UTC(), to.UTC()
+}
+
+func clampREDTimeRange(from, to, now time.Time) (time.Time, time.Time) {
+	if to.IsZero() {
+		to = now
+	}
+	if from.IsZero() || !from.Before(to) {
+		from = to.Add(-time.Hour)
+	}
+	const maxWindow = time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	if to.Sub(from) > maxWindow {
+		from = to.Add(-maxWindow)
 	}
 	return from.UTC(), to.UTC()
 }

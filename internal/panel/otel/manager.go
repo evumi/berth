@@ -269,6 +269,9 @@ func (m *Manager) View(ctx context.Context) (*PlatformView, error) {
 			if err != nil {
 				m.cfg.Log.Warn("otel all org usage", "err", err)
 			} else if usage != nil {
+				for i := range usage {
+					usage[i].WarmRetentionDays = p.WarmRetentionDays
+				}
 				out.Storage = usage
 			}
 		}
@@ -854,8 +857,19 @@ func (m *Manager) resolveServiceBackend(ctx context.Context, orgID, serviceID st
 	return "", core.ErrNotFound
 }
 
-// PruneAllOrgs sweeps every org's isolated traces.db/metrics.db under the configured
-// retention_days and max_storage_mb_per_org limits.
+type warmPruner interface {
+	PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, retentionDays, warmRetentionDays int, maxBytes int64, now time.Time) (int64, error)
+}
+
+func (m *Manager) pruneOrgStore(ctx context.Context, orgID, orgSlug string, p core.OTelPlatform, maxBytes int64, now time.Time) (int64, error) {
+	if wp, ok := m.cfg.Telemetry.(warmPruner); ok {
+		return wp.PruneOrgWithWarm(ctx, orgID, orgSlug, p.RetentionDays, p.WarmRetentionDays, maxBytes, now)
+	}
+	return m.cfg.Telemetry.PruneOrg(ctx, orgID, orgSlug, p.RetentionDays, maxBytes, now)
+}
+
+// PruneAllOrgs sweeps every org's isolated traces.db/metrics.db/stats-*.db under the configured
+// retention_days, warm_retention_days and max_storage_mb_per_org limits.
 func (m *Manager) PruneAllOrgs(ctx context.Context) {
 	if m.cfg.Telemetry == nil || m.cfg.Store == nil {
 		return
@@ -877,7 +891,7 @@ func (m *Manager) PruneAllOrgs(ctx context.Context) {
 		if !validOrgSlug(o.Slug) {
 			continue
 		}
-		if _, err := m.cfg.Telemetry.PruneOrg(ctx, o.ID, o.Slug, p.RetentionDays, maxBytes, now); err != nil {
+		if _, err := m.pruneOrgStore(ctx, o.ID, o.Slug, p, maxBytes, now); err != nil {
 			m.cfg.Log.Warn("otel prune org failed", "org", o.ID, "err", err)
 		}
 	}
@@ -892,7 +906,7 @@ func (m *Manager) pruneOneOrg(ctx context.Context, orgID, orgSlug string) {
 		p = core.DefaultOTelPlatform()
 	}
 	maxBytes := int64(p.MaxStorageMBPerOrg) << 20
-	if _, err := m.cfg.Telemetry.PruneOrg(ctx, orgID, orgSlug, p.RetentionDays, maxBytes, m.now()); err != nil {
+	if _, err := m.pruneOrgStore(ctx, orgID, orgSlug, p, maxBytes, m.now()); err != nil {
 		m.cfg.Log.Warn("otel async prune failed", "org", orgID, "err", err)
 	}
 }

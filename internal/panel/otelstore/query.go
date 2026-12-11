@@ -64,27 +64,39 @@ func (s *Store) QueryRED(ctx context.Context, orgID, orgSlug, serviceID, envID s
 	}
 	defer release()
 
-	db, err := h.getMetricsDB(ctx, false, s.now())
+	now := s.now()
+	db, err := h.getMetricsDB(ctx, false, now)
 	if err != nil {
 		return nil, err
 	}
-	if db == nil {
-		return empty, nil
-	}
 
-	// Prefer 1-minute resolution for windows <= 48h that fall completely inside the
-	// 7-day service_red_1m retention window; otherwise use 1-hour rollups so windows
-	// straddling the 7-day boundary never drop their older half.
+	// 3-tier resolution routing:
+	//   - 1m (60s):   windows <= 48h fully inside the 7-day hot 1m retention window
+	//   - 1h (3600s): windows <= 30d inside the 90-day hot 1h retention window
+	//   - 1d (86400s): windows > 30d or starting before 90d (up to 3 years), reading yearly
+	//     warm stats-<YYYY>.db shards and folding live/unrolled hours from service_red_1h.
 	var rows []redRow
-	useHourly := to.Sub(from) > 48*time.Hour || from.Before(s.now().Add(-red1mRetentionDays*24*time.Hour))
-	if !useHourly {
+	resSec := 3600
+	useDaily := to.Sub(from) > 30*24*time.Hour || from.Before(now.Add(-time.Duration(DefaultRetentionDays)*24*time.Hour))
+	useHourly := !useDaily && (to.Sub(from) > 48*time.Hour || from.Before(now.Add(-red1mRetentionDays*24*time.Hour)))
+
+	if !useDaily && !useHourly && db != nil {
+		resSec = 60
 		rows, err = queryREDRows(ctx, db, "service_red_1m", 60, serviceID, envID, from, to)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if useHourly || len(rows) == 0 {
+	if !useDaily && (useHourly || len(rows) == 0) && db != nil {
+		resSec = 3600
 		rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, from, to)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if useDaily || len(rows) == 0 {
+		resSec = 86400
+		rows, err = h.queryRED1dRows(ctx, serviceID, envID, from, to, now)
 		if err != nil {
 			return nil, err
 		}
@@ -183,16 +195,17 @@ func (s *Store) QueryRED(ctx context.Context, orgID, orgSlug, serviceID, envID s
 	})
 
 	return &core.OTelREDSummary{
-		From:          from,
-		To:            to,
-		TotalRequests: totalReq,
-		TotalErrors:   totalErr,
-		ErrorRate:     safeRatio(totalErr, totalReq),
-		P50MS:         otelwire.HistQuantileMS(totalHist, 0.50),
-		P95MS:         otelwire.HistQuantileMS(totalHist, 0.95),
-		P99MS:         otelwire.HistQuantileMS(totalHist, 0.99),
-		Series:        series,
-		Operations:    ops,
+		From:              from,
+		To:                to,
+		ResolutionSeconds: resSec,
+		TotalRequests:     totalReq,
+		TotalErrors:       totalErr,
+		ErrorRate:         safeRatio(totalErr, totalReq),
+		P50MS:             otelwire.HistQuantileMS(totalHist, 0.50),
+		P95MS:             otelwire.HistQuantileMS(totalHist, 0.95),
+		P99MS:             otelwire.HistQuantileMS(totalHist, 0.99),
+		Series:            series,
+		Operations:        ops,
 	}, nil
 }
 

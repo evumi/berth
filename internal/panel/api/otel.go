@@ -160,8 +160,9 @@ func parseOTelTimeRange(r *http.Request, defWindow time.Duration) (from, to time
 	if !from.Before(to) {
 		return time.Time{}, time.Time{}, invalid("from", "from must be before to")
 	}
-	if to.Sub(from) > 91*24*time.Hour {
-		from = to.Add(-90 * 24 * time.Hour)
+	maxDays := time.Duration(core.TelemetryMaxRetentionDays) * 24 * time.Hour
+	if to.Sub(from) > maxDays+24*time.Hour {
+		from = to.Add(-maxDays)
 	}
 	return from, to, nil
 }

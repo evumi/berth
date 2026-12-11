@@ -132,10 +132,16 @@ func (h *orgHandle) ingestRED(ctx context.Context, batchID string, buckets []ote
 	}
 
 	usageDelta := map[[2]string]int64{}
+	todaySec := utcDayStart(now)
+	dirtyDays := map[int64]bool{}
 	for _, b := range buckets {
 		op := normalizeOp(b.Operation)
 		bucket1m := (b.BucketUnix / 60) * 60
 		bucket1h := (b.BucketUnix / 3600) * 3600
+		bucketDay := (b.BucketUnix / daySec) * daySec
+		if bucketDay < todaySec {
+			dirtyDays[bucketDay] = true
+		}
 
 		added1m, err := upsertRED(ctx, tx, "service_red_1m", b.ServiceID, b.EnvironmentID, bucket1m, op, b)
 		if err != nil {
@@ -169,6 +175,9 @@ func (h *orgHandle) ingestRED(ctx context.Context, batchID string, buckets []ote
 
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	if len(dirtyDays) > 0 {
+		h.markWarmDirtyDays(dirtyDays, nil)
 	}
 	return len(buckets), nil
 }
@@ -265,6 +274,16 @@ func (h *orgHandle) ingestTraces(ctx context.Context, batchID string, bundles []
 
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	todaySec := utcDayStart(now)
+	errDirty := map[int64]bool{}
+	for _, tb := range bundles {
+		if day := (tb.StartedAtNS / 1e9 / daySec) * daySec; day > 0 && day < todaySec {
+			errDirty[day] = true
+		}
+	}
+	if len(errDirty) > 0 {
+		h.markWarmDirtyDays(nil, errDirty)
 	}
 	return len(bundles), nil
 }

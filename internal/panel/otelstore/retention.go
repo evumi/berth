@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 const (
@@ -43,6 +44,7 @@ func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes in
 
 	usage.TracesBytes = dbDiskBytes(h.tracesPath)
 	usage.MetricsBytes = dbDiskBytes(h.metricsPath)
+	usage.WarmBytes = warmDirDiskBytes(h.dir)
 	usage.TotalBytes = usage.TracesBytes + usage.MetricsBytes
 
 	tdb, err := h.getTracesDB(ctx, false, s.now())
@@ -75,7 +77,8 @@ func (s *Store) AllOrgUsage(ctx context.Context, orgs map[string]string, maxByte
 			continue
 		}
 		dir := s.orgDir(orgSlug)
-		if !fileExists(filepath.Join(dir, "traces.db")) && !fileExists(filepath.Join(dir, "metrics.db")) {
+		warmYears, _ := telemetry.ListShardYears(dir)
+		if !fileExists(filepath.Join(dir, "traces.db")) && !fileExists(filepath.Join(dir, "metrics.db")) && len(warmYears) == 0 {
 			continue
 		}
 		u, err := s.OrgUsage(ctx, orgID, orgSlug, maxBytes, retentionDays)
@@ -93,10 +96,18 @@ func (s *Store) AllOrgUsage(ctx context.Context, orgs map[string]string, maxByte
 	return out, nil
 }
 
-// PruneOrg enforces dual-trigger FIFO retention (age limit AND per-org byte cap)
-// for a single organization and reclaims physical disk space via incremental
-// vacuum and WAL truncation.
+// PruneOrg enforces hot dual-trigger FIFO retention (age limit AND per-org byte cap)
+// without writing warm yearly shards. Call PruneOrgWithWarm to roll up completed days
+// into stats-<YYYY>.db before pruning hot rows.
 func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDays int, maxBytes int64, now time.Time) (int64, error) {
+	return s.PruneOrgWithWarm(ctx, orgID, orgSlug, retentionDays, 0, maxBytes, now)
+}
+
+// PruneOrgWithWarm optionally rolls up completed UTC days into yearly warm shards
+// stats-<YYYY>.db BEFORE pruning hot traces/1h metrics (when warmRetentionDays > 0),
+// seals completed prior years, enforces hot retention + disk cap, and expires warm
+// yearly shards older than warmRetentionDays.
+func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, retentionDays, warmRetentionDays int, maxBytes int64, now time.Time) (int64, error) {
 	if retentionDays <= 0 {
 		retentionDays = DefaultRetentionDays
 	}
@@ -120,6 +131,13 @@ func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDa
 
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
+
+	// Rollup-Before-Prune: persist completed UTC days into yearly warm shards before any hot deletion.
+	if warmRetentionDays > 0 {
+		if err := h.rollupWarmLocked(ctx, now, s.sealGrace); err != nil {
+			return 0, err
+		}
+	}
 
 	tdb, err := h.getTracesDB(ctx, false, now)
 	if err != nil {
@@ -309,6 +327,13 @@ func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDa
 	// 3. Final incremental vacuum + WAL truncate checkpoint.
 	reclaimDB(ctx, tdb)
 	reclaimDB(ctx, mdb)
+
+	// 4. Expire yearly warm shards older than warmRetentionDays (up to 3 years).
+	if warmRetentionDays > 0 {
+		if _, err := h.expireWarmYearsLocked(warmRetentionDays, now); err != nil {
+			return deletedTraces, err
+		}
+	}
 
 	return deletedTraces, nil
 }

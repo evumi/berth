@@ -1,0 +1,823 @@
+package otelstore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/otelwire"
+	"github.com/evumi/berth/internal/panel/telemetry"
+)
+
+const (
+	daySec = int64(86400)
+	dayMS  = int64(86_400_000)
+
+	// DefaultWarmRetentionDays is the default warm daily rollup retention (1 year, max 3 years).
+	DefaultWarmRetentionDays = core.TelemetryDefaultWarmDays
+)
+
+type otelYearShard struct {
+	year     int
+	path     string
+	db       *sql.DB
+	readOnly bool
+	sealed   bool
+}
+
+type otelWarmState struct {
+	REDWatermark   int64   `json:"red_watermark"`
+	ErrorWatermark int64   `json:"error_watermark"`
+	REDDirtyDays   []int64 `json:"red_dirty_days,omitempty"`
+	ErrorDirtyDays []int64 `json:"error_dirty_days,omitempty"`
+}
+
+func (h *orgHandle) warmStatePath() string {
+	return filepath.Join(h.dir, "warm-state.json")
+}
+
+func (h *orgHandle) loadWarmState() otelWarmState {
+	var st otelWarmState
+	b, err := os.ReadFile(h.warmStatePath())
+	if err != nil {
+		return st
+	}
+	_ = json.Unmarshal(b, &st)
+	return st
+}
+
+func (h *orgHandle) saveWarmState(st otelWarmState) error {
+	if err := os.MkdirAll(h.dir, 0o700); err != nil {
+		return err
+	}
+	sort.Slice(st.REDDirtyDays, func(i, j int) bool { return st.REDDirtyDays[i] < st.REDDirtyDays[j] })
+	sort.Slice(st.ErrorDirtyDays, func(i, j int) bool { return st.ErrorDirtyDays[i] < st.ErrorDirtyDays[j] })
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(h.dir, ".warm-state-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o600)
+	if err := os.Rename(tmpName, h.warmStatePath()); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func (h *orgHandle) markWarmDirtyDays(redDays, errDays map[int64]bool) {
+	if len(redDays) == 0 && len(errDays) == 0 {
+		return
+	}
+	st := h.loadWarmState()
+	redSet := make(map[int64]bool, len(st.REDDirtyDays)+len(redDays))
+	for _, d := range st.REDDirtyDays {
+		redSet[d] = true
+	}
+	for d := range redDays {
+		redSet[d] = true
+	}
+	st.REDDirtyDays = st.REDDirtyDays[:0]
+	for d := range redSet {
+		st.REDDirtyDays = append(st.REDDirtyDays, d)
+	}
+	errSet := make(map[int64]bool, len(st.ErrorDirtyDays)+len(errDays))
+	for _, d := range st.ErrorDirtyDays {
+		errSet[d] = true
+	}
+	for d := range errDays {
+		errSet[d] = true
+	}
+	st.ErrorDirtyDays = st.ErrorDirtyDays[:0]
+	for d := range errSet {
+		st.ErrorDirtyDays = append(st.ErrorDirtyDays, d)
+	}
+	_ = h.saveWarmState(st)
+}
+
+func initOTelYearSchema(ctx context.Context, db *sql.DB) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS service_red_1d (
+	service_id      TEXT NOT NULL,
+	environment_id  TEXT NOT NULL,
+	day_utc         INTEGER NOT NULL,
+	operation_key   TEXT NOT NULL,
+	requests        INTEGER NOT NULL DEFAULT 0,
+	errors          INTEGER NOT NULL DEFAULT 0,
+	duration_sum_us INTEGER NOT NULL DEFAULT 0,
+	duration_max_us INTEGER NOT NULL DEFAULT 0,
+	hist_blob       BLOB NOT NULL,
+	PRIMARY KEY(service_id, environment_id, day_utc, operation_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_red_1d_day ON service_red_1d(day_utc);
+
+CREATE TABLE IF NOT EXISTS error_buckets_1d (
+	issue_id       TEXT NOT NULL,
+	service_id     TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	day_utc        INTEGER NOT NULL,
+	count          INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(issue_id, day_utc)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_error_buckets_1d_svc_day
+	ON error_buckets_1d(service_id, environment_id, day_utc);
+`
+	_, err := db.ExecContext(ctx, ddl)
+	return err
+}
+
+func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now time.Time) (*sql.DB, error) {
+	h.dbMu.Lock()
+	defer h.dbMu.Unlock()
+	if h.yearDBs == nil {
+		h.yearDBs = map[int]*otelYearShard{}
+	}
+	if ys, ok := h.yearDBs[year]; ok {
+		if writable && ys.readOnly {
+			if ys.sealed {
+				return nil, telemetry.ErrShardSealed
+			}
+			_ = closeOTelYearShard(ys)
+			delete(h.yearDBs, year)
+		} else {
+			return ys.db, nil
+		}
+	}
+	path := filepath.Join(h.dir, telemetry.YearFileName(year))
+	expected := telemetry.ShardMeta{
+		Scope:     telemetry.ScopeOrg,
+		OrgID:     h.orgID,
+		ShardKind: telemetry.ShardKindOTelStatsYear,
+		ShardYear: year,
+	}
+	if !writable {
+		if !fileExists(path) {
+			return nil, nil
+		}
+		db, meta, err := telemetry.OpenReadOnlyShard(ctx, path, expected)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			if errors.Is(err, telemetry.ErrOrgMismatch) {
+				return nil, ErrOrgMismatch
+			}
+			return nil, err
+		}
+		h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		return db, nil
+	}
+	db, err := telemetry.OpenWritableShard(ctx, path, expected, true, initOTelYearSchema, now)
+	if err != nil {
+		if errors.Is(err, telemetry.ErrOrgMismatch) {
+			return nil, ErrOrgMismatch
+		}
+		return nil, err
+	}
+	h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readOnly: false, sealed: false}
+	return db, nil
+}
+
+func (h *orgHandle) closeYearLocked(year int) error {
+	if h.yearDBs == nil {
+		return nil
+	}
+	ys, ok := h.yearDBs[year]
+	if !ok {
+		return nil
+	}
+	delete(h.yearDBs, year)
+	return closeOTelYearShard(ys)
+}
+
+func closeOTelYearShard(ys *otelYearShard) error {
+	if ys == nil || ys.db == nil {
+		return nil
+	}
+	if !ys.readOnly {
+		_, _ = ys.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return ys.db.Close()
+}
+
+func utcDayStart(t time.Time) int64 {
+	u := t.UTC()
+	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC).Unix()
+}
+
+// RollupWarm rolls up all completed UTC days from metrics.db (service_red_1h) and traces.db
+// (error_buckets_1h) into yearly warm shards stats-<YYYY>.db and seals completed prior years.
+func (s *Store) RollupWarm(ctx context.Context, orgID, orgSlug string, now time.Time) error {
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return err
+	}
+	defer release()
+
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	return h.rollupWarmLocked(ctx, now, s.sealGrace)
+}
+
+func (h *orgHandle) rollupWarmLocked(ctx context.Context, now time.Time, sealGrace time.Duration) error {
+	todaySec := utcDayStart(now)
+	st := h.loadWarmState()
+	dirtyChanged := false
+
+	mdb, err := h.getMetricsDB(ctx, false, now)
+	if err != nil {
+		return err
+	}
+	if mdb != nil {
+		changed, err := h.rollupRED1dLocked(ctx, mdb, &st, todaySec, now)
+		if err != nil {
+			return err
+		}
+		dirtyChanged = dirtyChanged || changed
+	}
+
+	tdb, err := h.getTracesDB(ctx, false, now)
+	if err != nil {
+		return err
+	}
+	if tdb != nil {
+		if ok, err := h.hasErrorSchema(ctx, tdb); err != nil {
+			return err
+		} else if ok {
+			changed, err := h.rollupError1dLocked(ctx, tdb, &st, todaySec, now)
+			if err != nil {
+				return err
+			}
+			dirtyChanged = dirtyChanged || changed
+		}
+	}
+
+	if dirtyChanged {
+		if err := h.saveWarmState(st); err != nil {
+			return err
+		}
+	}
+
+	// Seal completed prior-year shards after the grace window.
+	years, err := telemetry.ListShardYears(h.dir)
+	if err != nil {
+		return err
+	}
+	for _, y := range telemetry.SealableYears(years, now, sealGrace) {
+		p := filepath.Join(h.dir, telemetry.YearFileName(y))
+		meta, err := telemetry.ReadShardMeta(ctx, p)
+		if err != nil {
+			return err
+		}
+		if meta.Sealed {
+			continue
+		}
+		h.dbMu.Lock()
+		_ = h.closeYearLocked(y)
+		h.dbMu.Unlock()
+		if err := telemetry.SealShard(ctx, p, telemetry.ShardMeta{
+			Scope: telemetry.ScopeOrg, OrgID: h.orgID, ShardKind: telemetry.ShardKindOTelStatsYear, ShardYear: y,
+		}, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otelWarmState, todaySec int64, now time.Time) (bool, error) {
+	daysSet := map[int64]bool{}
+
+	rows, err := mdb.QueryContext(ctx, `SELECT DISTINCT (bucket_ts / 86400) * 86400 FROM service_red_1h WHERE bucket_ts >= ? AND bucket_ts < ?`, st.REDWatermark, todaySec)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var d int64
+		if err := rows.Scan(&d); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		daysSet[d] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	var remainingDirty []int64
+	for _, d := range st.REDDirtyDays {
+		if d < todaySec {
+			daysSet[d] = true
+		} else {
+			remainingDirty = append(remainingDirty, d)
+		}
+	}
+
+	if len(daysSet) == 0 {
+		if st.REDWatermark < todaySec || len(remainingDirty) != len(st.REDDirtyDays) {
+			st.REDWatermark = todaySec
+			st.REDDirtyDays = remainingDirty
+			return true, nil
+		}
+		return false, nil
+	}
+
+	days := make([]int64, 0, len(daysSet))
+	for d := range daysSet {
+		days = append(days, d)
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i] < days[j] })
+
+	type svcEnv struct {
+		svc string
+		env string
+	}
+	type dayOpAgg struct {
+		op     string
+		req    int64
+		errs   int64
+		durSum int64
+		durMax int64
+		hist   []uint32
+	}
+
+	for _, day := range days {
+		year := time.Unix(day, 0).UTC().Year()
+		ydb, err := h.getYearDB(ctx, year, true, now)
+		if errors.Is(err, telemetry.ErrShardSealed) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+
+		r, err := mdb.QueryContext(ctx, `SELECT service_id, environment_id, operation_key, requests, errors, duration_sum_us, duration_max_us, hist_blob
+			FROM service_red_1h WHERE bucket_ts >= ? AND bucket_ts < ?`, day, day+daySec)
+		if err != nil {
+			return false, err
+		}
+		byScope := map[svcEnv]map[string]*dayOpAgg{}
+		for r.Next() {
+			var svc, env, op string
+			var req, errs, durSum, durMax int64
+			var blob []byte
+			if err := r.Scan(&svc, &env, &op, &req, &errs, &durSum, &durMax, &blob); err != nil {
+				_ = r.Close()
+				return false, err
+			}
+			sk := svcEnv{svc: svc, env: env}
+			ops := byScope[sk]
+			if ops == nil {
+				ops = map[string]*dayOpAgg{}
+				byScope[sk] = ops
+			}
+			a := ops[op]
+			if a == nil {
+				a = &dayOpAgg{op: op}
+				ops[op] = a
+			}
+			a.req += req
+			a.errs += errs
+			a.durSum += durSum
+			if durMax > a.durMax {
+				a.durMax = durMax
+			}
+			a.hist = otelwire.MergeHist(a.hist, otelwire.DecodeHist(blob))
+		}
+		if err := r.Err(); err != nil {
+			_ = r.Close()
+			return false, err
+		}
+		_ = r.Close()
+
+		if len(byScope) == 0 {
+			continue
+		}
+
+		tx, err := ydb.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM service_red_1d WHERE day_utc = ?`, day); err != nil {
+			_ = tx.Rollback()
+			return false, err
+		}
+		for sk, ops := range byScope {
+			list := make([]*dayOpAgg, 0, len(ops))
+			var other *dayOpAgg
+			for _, a := range ops {
+				if a.op == OverflowOperation {
+					other = a
+					continue
+				}
+				list = append(list, a)
+			}
+			sort.Slice(list, func(i, j int) bool {
+				if list[i].durSum != list[j].durSum {
+					return list[i].durSum > list[j].durSum
+				}
+				if list[i].req != list[j].req {
+					return list[i].req > list[j].req
+				}
+				return list[i].op < list[j].op
+			})
+			limit := MaxOpsPerBucket
+			if other != nil && limit > 0 {
+				limit--
+			}
+			if len(list) > limit {
+				for _, drop := range list[limit:] {
+					if other == nil {
+						other = &dayOpAgg{op: OverflowOperation}
+					}
+					other.req += drop.req
+					other.errs += drop.errs
+					other.durSum += drop.durSum
+					if drop.durMax > other.durMax {
+						other.durMax = drop.durMax
+					}
+					other.hist = otelwire.MergeHist(other.hist, drop.hist)
+				}
+				list = list[:limit]
+			}
+			if other != nil {
+				list = append(list, other)
+			}
+			for _, a := range list {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO service_red_1d(
+					service_id, environment_id, day_utc, operation_key, requests, errors, duration_sum_us, duration_max_us, hist_blob)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					sk.svc, sk.env, day, a.op, a.req, a.errs, a.durSum, a.durMax, otelwire.EncodeHist(a.hist)); err != nil {
+					_ = tx.Rollback()
+					return false, err
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+	}
+
+	st.REDWatermark = todaySec
+	st.REDDirtyDays = remainingDirty
+	return true, nil
+}
+
+func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *otelWarmState, todaySec int64, now time.Time) (bool, error) {
+	todayMS := todaySec * 1000
+	watermarkMS := st.ErrorWatermark * 1000
+
+	daysSet := map[int64]bool{}
+	rows, err := tdb.QueryContext(ctx, `SELECT DISTINCT (bucket_ts / 86400000) * 86400 FROM error_buckets_1h WHERE bucket_ts >= ? AND bucket_ts < ?`, watermarkMS, todayMS)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var d int64
+		if err := rows.Scan(&d); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		daysSet[d] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	var remainingDirty []int64
+	for _, d := range st.ErrorDirtyDays {
+		if d < todaySec {
+			daysSet[d] = true
+		} else {
+			remainingDirty = append(remainingDirty, d)
+		}
+	}
+
+	if len(daysSet) == 0 {
+		if st.ErrorWatermark < todaySec || len(remainingDirty) != len(st.ErrorDirtyDays) {
+			st.ErrorWatermark = todaySec
+			st.ErrorDirtyDays = remainingDirty
+			return true, nil
+		}
+		return false, nil
+	}
+
+	days := make([]int64, 0, len(daysSet))
+	for d := range daysSet {
+		days = append(days, d)
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i] < days[j] })
+
+	type errDayRow struct {
+		issueID string
+		svcID   string
+		envID   string
+		count   int64
+	}
+
+	for _, day := range days {
+		year := time.Unix(day, 0).UTC().Year()
+		ydb, err := h.getYearDB(ctx, year, true, now)
+		if errors.Is(err, telemetry.ErrShardSealed) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+
+		r, err := tdb.QueryContext(ctx, `SELECT b.issue_id, i.service_id, i.environment_id, SUM(b.count)
+			FROM error_buckets_1h b
+			JOIN error_issues i ON i.id = b.issue_id
+			WHERE b.org_id = ? AND b.bucket_ts >= ? AND b.bucket_ts < ?
+			GROUP BY b.issue_id, i.service_id, i.environment_id`,
+			h.orgID, day*1000, (day+daySec)*1000)
+		if err != nil {
+			return false, err
+		}
+		var batch []errDayRow
+		for r.Next() {
+			var row errDayRow
+			if err := r.Scan(&row.issueID, &row.svcID, &row.envID, &row.count); err != nil {
+				_ = r.Close()
+				return false, err
+			}
+			if row.count > 0 {
+				batch = append(batch, row)
+			}
+		}
+		if err := r.Err(); err != nil {
+			_ = r.Close()
+			return false, err
+		}
+		_ = r.Close()
+
+		if len(batch) == 0 {
+			continue
+		}
+
+		tx, err := ydb.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE day_utc = ?`, day); err != nil {
+			_ = tx.Rollback()
+			return false, err
+		}
+		for _, row := range batch {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO error_buckets_1d(issue_id, service_id, environment_id, day_utc, count)
+				VALUES (?, ?, ?, ?, ?)`, row.issueID, row.svcID, row.envID, day, row.count); err != nil {
+				_ = tx.Rollback()
+				return false, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+	}
+
+	st.ErrorWatermark = todaySec
+	st.ErrorDirtyDays = remainingDirty
+	return true, nil
+}
+
+func (h *orgHandle) expireWarmYearsLocked(warmRetentionDays int, now time.Time) ([]int, error) {
+	if warmRetentionDays <= 0 {
+		warmRetentionDays = DefaultWarmRetentionDays
+	}
+	years, err := telemetry.ListShardYears(h.dir)
+	if err != nil {
+		return nil, err
+	}
+	var removed []int
+	for _, y := range telemetry.ExpiredYears(years, now, warmRetentionDays) {
+		h.dbMu.Lock()
+		_ = h.closeYearLocked(y)
+		h.dbMu.Unlock()
+		p := filepath.Join(h.dir, telemetry.YearFileName(y))
+		_ = os.Remove(p + "-wal")
+		_ = os.Remove(p + "-shm")
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		removed = append(removed, y)
+	}
+	return removed, nil
+}
+
+func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string, from, to time.Time, now time.Time) ([]redRow, error) {
+	fromDay := (from.UTC().Unix() / daySec) * daySec
+	toDay := (to.UTC().Unix() / daySec) * daySec
+	years := telemetry.YearRange(from, to)
+
+	var out []redRow
+	coveredDays := map[int64]bool{}
+	for _, y := range years {
+		ydb, err := h.getYearDB(ctx, y, false, now)
+		if err != nil {
+			return nil, err
+		}
+		if ydb == nil {
+			continue
+		}
+		var (
+			q    string
+			args []any
+		)
+		if envID != "" {
+			q = `SELECT day_utc, operation_key, requests, errors, duration_sum_us, hist_blob
+				FROM service_red_1d
+				WHERE service_id = ? AND environment_id = ? AND day_utc >= ? AND day_utc <= ?`
+			args = []any{serviceID, envID, fromDay, toDay}
+		} else {
+			q = `SELECT day_utc, operation_key, requests, errors, duration_sum_us, hist_blob
+				FROM service_red_1d
+				WHERE service_id = ? AND day_utc >= ? AND day_utc <= ?`
+			args = []any{serviceID, fromDay, toDay}
+		}
+		rows, err := ydb.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r redRow
+			if err := rows.Scan(&r.bucketTS, &r.operation, &r.requests, &r.errors, &r.durSumUS, &r.histBlob); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			coveredDays[r.bucketTS] = true
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	// Merge any live/unrolled days (such as today) from service_red_1h so 3-year queries stay real-time.
+	mdb, err := h.getMetricsDB(ctx, false, now)
+	if err != nil {
+		return nil, err
+	}
+	if mdb != nil {
+		st := h.loadWarmState()
+		dirtyDays := make(map[int64]bool, len(st.REDDirtyDays))
+		for _, d := range st.REDDirtyDays {
+			dirtyDays[d] = true
+		}
+		if len(dirtyDays) > 0 {
+			filtered := out[:0]
+			for _, r := range out {
+				if !dirtyDays[r.bucketTS] {
+					filtered = append(filtered, r)
+				}
+			}
+			out = filtered
+			for d := range dirtyDays {
+				delete(coveredDays, d)
+			}
+		}
+
+		hourlyRows, err := queryREDRows(ctx, mdb, "service_red_1h", 3600, serviceID, envID, from, to)
+		if err != nil {
+			return nil, err
+		}
+		for _, hr := range hourlyRows {
+			day := (hr.bucketTS / daySec) * daySec
+			if coveredDays[day] && day < st.REDWatermark && !dirtyDays[day] {
+				continue
+			}
+			hr.bucketTS = day
+			out = append(out, hr)
+		}
+	}
+	return out, nil
+}
+
+func (h *orgHandle) queryIssueBuckets1d(ctx context.Context, tdb *sql.DB, orgID, issueID string, now time.Time) ([]core.OTelErrorBucket, error) {
+	years, err := telemetry.ListShardYears(h.dir)
+	if err != nil {
+		return nil, err
+	}
+	byDay := map[int64]int64{}
+	for _, y := range years {
+		ydb, err := h.getYearDB(ctx, y, false, now)
+		if err != nil {
+			return nil, err
+		}
+		if ydb == nil {
+			continue
+		}
+		rows, err := ydb.QueryContext(ctx, `SELECT day_utc, count FROM error_buckets_1d WHERE issue_id = ?`, issueID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var d, c int64
+			if err := rows.Scan(&d, &c); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			byDay[d] = c
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	if tdb != nil {
+		st := h.loadWarmState()
+		watermark := st.ErrorWatermark
+		todaySec := utcDayStart(now)
+		if watermark == 0 || watermark > todaySec {
+			watermark = todaySec
+		}
+		rows, err := tdb.QueryContext(ctx, `SELECT (bucket_ts / 86400000) * 86400 AS day_utc, SUM(count)
+			FROM error_buckets_1h
+			WHERE issue_id = ? AND org_id = ? AND bucket_ts >= ?
+			GROUP BY day_utc`, issueID, orgID, watermark*1000)
+		if err == nil {
+			for rows.Next() {
+				var d, c int64
+				if rows.Scan(&d, &c) == nil && c > 0 {
+					byDay[d] = c
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	if len(byDay) == 0 {
+		return nil, nil
+	}
+	keys := make([]int64, 0, len(byDay))
+	for d := range byDay {
+		keys = append(keys, d)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]core.OTelErrorBucket, 0, len(keys))
+	for _, d := range keys {
+		out = append(out, core.OTelErrorBucket{Bucket: time.Unix(d, 0).UTC(), Count: byDay[d]})
+	}
+	return out, nil
+}
+
+func (h *orgHandle) deleteIssueWarmBucketsLocked(ctx context.Context, issueID string, now time.Time) {
+	years, err := telemetry.ListShardYears(h.dir)
+	if err != nil {
+		return
+	}
+	for _, y := range years {
+		ydb, err := h.getYearDB(ctx, y, true, now)
+		if err != nil || ydb == nil {
+			continue
+		}
+		_, _ = ydb.ExecContext(ctx, `DELETE FROM error_buckets_1d WHERE issue_id = ?`, issueID)
+	}
+}
+
+func warmDirDiskBytes(dir string) int64 {
+	years, err := telemetry.ListShardYears(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, y := range years {
+		total += dbDiskBytes(filepath.Join(dir, telemetry.YearFileName(y)))
+	}
+	return total
+}
