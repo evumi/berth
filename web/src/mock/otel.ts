@@ -40,6 +40,10 @@ let platformSettings: OTelPlatformSettings = {
 const enabledProjects = new Set<string>(['prj_shop'])
 
 export const otelPluginEnabled = () => platformSettings.enabled
+export const getMockOtelWarmDays = () => platformSettings.warm_retention_days ?? 365
+export const setMockOtelWarmDays = (days: number) => {
+  platformSettings = { ...platformSettings, warm_retention_days: days }
+}
 export const otelCapabilityEnabled = (project: string) => enabledProjects.has(project)
 export const setOtelCapability = (project: string, on: boolean) => {
   if (on) enabledProjects.add(project)
@@ -489,13 +493,17 @@ function mockRed(serviceId: string, fromStr: string, toStr: string): OTelRedResp
   const toMs = toStr ? Date.parse(toStr) : Date.now()
   const fromMs = fromStr ? Date.parse(fromStr) : toMs - 3600_000
   const span = Math.max(60_000, Math.min(1095 * 86_400_000, toMs - fromMs))
+  // Align with internal/panel/otelstore/query.go: >30d -> 1d warm, >48h -> 1h hot, else 1m hot.
   const resolutionSeconds =
-    span > 7 * 86_400_000 ? 86400 : span > 6 * 3600_000 ? 3600 : 60
+    span > 30 * 86_400_000 ? 86400 : span > 48 * 3600_000 ? 3600 : 60
   const points =
-    span > 7 * 86_400_000
-      ? Math.max(7, Math.min(365, Math.round(span / 86_400_000)))
-      : 24
-  const step = Math.floor(span / points)
+    resolutionSeconds === 86400
+      ? Math.max(2, Math.round(span / 86_400_000))
+      : resolutionSeconds === 3600
+        ? Math.max(24, Math.min(180, Math.round(span / 3600_000)))
+        : 24
+  const startDayMs = Math.floor(fromMs / 86_400_000) * 86_400_000
+  const step = resolutionSeconds === 86400 ? 86_400_000 : Math.floor(span / points)
   const scale = serviceId === 'svc_api' ? 1.4 : serviceId === 'svc_worker' ? 0.45 : 1.0
   const series = Array.from({ length: points }, (_, i) => {
     const wave = Math.sin(i * 0.55) * 0.25 + 1
@@ -506,7 +514,7 @@ function mockRed(serviceId: string, fromStr: string, toStr: string): OTelRedResp
     const p95 = Math.round(p50 * 4.2 + (i === Math.floor(points * 0.75) ? 280 : 0))
     const p99 = Math.round(p95 * 1.45)
     return {
-      bucket: new Date(fromMs + i * step).toISOString(),
+      bucket: new Date((resolutionSeconds === 86400 ? startDayMs : fromMs) + i * step).toISOString(),
       requests,
       errors,
       error_rate: requests > 0 ? errors / requests : 0,

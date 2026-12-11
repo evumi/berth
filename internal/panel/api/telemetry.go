@@ -182,6 +182,10 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 
 	// Single-day lookup mode when trace_id or request_id is supplied.
 	if strings.TrimSpace(req.TraceID) != "" || strings.TrimSpace(req.RequestID) != "" {
+		if req.Dataset == core.ColdDatasetWAFEvents && strings.TrimSpace(req.RequestID) == "" {
+			s.writeError(w, r, invalid("request_id", "request_id is required for waf-events lookup"))
+			return
+		}
 		s.audit(r, orgStore, "org.telemetry.archive_lookup", "org:"+orgStore.OrgID(), map[string]any{
 			"dataset": req.Dataset,
 			"day_utc": req.DayUTC,

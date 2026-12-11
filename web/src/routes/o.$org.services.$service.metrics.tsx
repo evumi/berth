@@ -12,6 +12,7 @@ import { httpMetricSeries } from '@/lib/metrics'
 import type { InstanceMetrics, ReplicaPoint, ScaleEvent, ServiceMetricRollupPoint } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { fmtDateTime, localeFor, relTime, useLang, useT, type Lang } from '@/i18n'
+import { useTelemetryText } from '@/i18n/telemetry'
 import { Badge } from '@/components/ui/badge'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceUptimeCard } from '@/components/uptime'
@@ -56,13 +57,15 @@ function MetricsTab() {
   const [range, setRange] = React.useState<Range>('1h')
   // The charts' time range sits at the end of the tab row, where a view's own controls go.
   const ranges = view === 'monitor' && (
-    <Segmented
-      size="sm"
-      aria-label={t.metrics.rangeLabel}
-      value={range}
-      onChange={setRange}
-      options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
-    />
+    <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
+      <Segmented
+        size="sm"
+        aria-label={t.metrics.rangeLabel}
+        value={range}
+        onChange={setRange}
+        options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
+      />
+    </div>
   )
   return (
     <div className="flex flex-col gap-4">
@@ -104,12 +107,13 @@ function MetricsTab() {
 
 function MonitorView({ range }: { range: Range }) {
   const t = useT()
+  const telT = useTelemetryText()
   const lang = useLang()
   const { org, svc, env } = useServiceEnv()
-  // Round to the minute so the query key is stable between renders.
+  // Ceil to the minute so 7d / 90d requests stay inside their expected hot tier boundaries.
   const [clock, setClock] = React.useState(Date.now)
   React.useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 30_000); return () => clearInterval(timer) }, [])
-  const since = new Date(Math.floor((clock - RANGES[range]) / 60e3) * 60e3).toISOString()
+  const since = new Date(Math.ceil((clock - RANGES[range]) / 60e3) * 60e3).toISOString()
   const m = useQuery(q.metrics(org, svc.id, env.id, since))
   const isDatabase = svc.source.type === 'database'
   const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !isDatabase })
@@ -123,9 +127,9 @@ function MonitorView({ range }: { range: Range }) {
   const scaleEvents = m.data?.scale_events ?? []
   const has = items.some((i) => i.points.length > 1) || rollupSeries.length > 0
   const rows = React.useMemo(() => {
-    const r = isRollup ? rollupToRows(rollupSeries, resolutionSeconds) : toRows(items)
+    const r = isRollup ? rollupToRows(rollupSeries, resolutionSeconds, telT.rollupAvg, telT.rollupMax) : toRows(items)
     return { ...r, net: r.net.map((x) => ({ ...x, series: x.series === 'rx' ? t.metrics.rx : t.metrics.tx })) }
-  }, [items, isRollup, rollupSeries, resolutionSeconds, t])
+  }, [items, isRollup, rollupSeries, resolutionSeconds, t, telT.rollupAvg, telT.rollupMax])
   const replicaRows = React.useMemo(() => {
     if (replicaPoints.length > 0) return toReplicaStepRows(replicaPoints, t.metrics.replicas)
     if (!isRollup) return []
@@ -335,7 +339,7 @@ function summary(items: InstanceMetrics[]) {
   return { cpu, mem, rx, tx }
 }
 
-function rollupToRows(series: ServiceMetricRollupPoint[], resolutionSeconds: number) {
+function rollupToRows(series: ServiceMetricRollupPoint[], resolutionSeconds: number, avgLabel: string, maxLabel: string) {
   const cpu: Row[] = []
   const mem: Row[] = []
   const net: Row[] = []
@@ -343,10 +347,10 @@ function rollupToRows(series: ServiceMetricRollupPoint[], resolutionSeconds: num
   for (const p of series) {
     const at = Date.parse(p.at)
     if (Number.isNaN(at)) continue
-    cpu.push({ t: at, series: 'avg', v: p.cpu_milli_avg })
-    cpu.push({ t: at, series: 'max', v: p.cpu_milli_max })
-    mem.push({ t: at, series: 'avg', v: p.memory_mb_avg })
-    mem.push({ t: at, series: 'max', v: p.memory_mb_max })
+    cpu.push({ t: at, series: avgLabel, v: p.cpu_milli_avg })
+    cpu.push({ t: at, series: maxLabel, v: p.cpu_milli_max })
+    mem.push({ t: at, series: avgLabel, v: p.memory_mb_avg })
+    mem.push({ t: at, series: maxLabel, v: p.memory_mb_max })
     net.push({ t: at, series: 'rx', v: p.net_rx_bytes / secs })
     net.push({ t: at, series: 'tx', v: p.net_tx_bytes / secs })
   }

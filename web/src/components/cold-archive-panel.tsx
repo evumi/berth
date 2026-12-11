@@ -143,6 +143,8 @@ export function ColdArchivePanel({
     [parts],
   )
   const [selectedDay, setSelectedDay] = React.useState('')
+  const activeDayRef = React.useRef('')
+  activeDayRef.current = selectedDay
   const [searchId, setSearchId] = React.useState('')
   const [matches, setMatches] = React.useState<Record<string, unknown>[] | null>(null)
   const [visibleCount, setVisibleCount] = React.useState(PAGE_SIZE)
@@ -181,20 +183,24 @@ export function ColdArchivePanel({
   })
 
   const lookup = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (targetDay: string) => {
       const id = searchId.trim()
-      if (!selectedDay || !id) return { dataset, day_utc: selectedDay, items: [] }
+      if (!targetDay || !id) return { dataset, day_utc: targetDay, items: [] }
       if (dataset === 'otel-traces') {
         const isHexTrace = /^[0-9a-f]{32}$/i.test(id)
+        // For 32-hex inputs, send both trace_id and request_id so 32-hex request IDs also match.
         return api.lookupOrgTelemetryArchive(org, {
           dataset,
-          day_utc: selectedDay,
-          ...(isHexTrace ? { trace_id: id } : { request_id: id }),
+          day_utc: targetDay,
+          ...(isHexTrace ? { trace_id: id, request_id: id } : { request_id: id }),
         })
       }
-      return api.lookupOrgTelemetryArchive(org, { dataset, day_utc: selectedDay, request_id: id })
+      return api.lookupOrgTelemetryArchive(org, { dataset, day_utc: targetDay, request_id: id })
     },
-    onSuccess: (res) => setMatches(res.items ?? []),
+    onSuccess: (res, targetDay) => {
+      if (targetDay !== activeDayRef.current) return
+      setMatches(res.items ?? [])
+    },
     onError: (e) => toastError(T, e),
   })
 
@@ -224,6 +230,7 @@ export function ColdArchivePanel({
           <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               aria-label={t.coldColDay}
+              disabled={lookup.isPending}
               value={selectedDay}
               onChange={(e) => {
                 setSelectedDay(e.target.value)
@@ -238,17 +245,26 @@ export function ColdArchivePanel({
               ))}
             </NativeSelect>
             <Input
+              aria-label={dataset === 'otel-traces' ? t.coldLookupPlaceholderTrace : t.coldLookupPlaceholderWaf}
               className="min-w-56 flex-1 font-mono"
               placeholder={dataset === 'otel-traces' ? t.coldLookupPlaceholderTrace : t.coldLookupPlaceholderWaf}
               value={searchId}
               onChange={(e) => setSearchId(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  if (!lookup.isPending && selectedDay && searchId.trim()) {
+                    lookup.mutate(selectedDay)
+                  }
+                }
+              }}
             />
             <Button
               type="button"
               size="sm"
               loading={lookup.isPending}
               disabled={!selectedDay || !searchId.trim()}
-              onClick={() => lookup.mutate()}
+              onClick={() => lookup.mutate(selectedDay)}
             >
               <Search className="size-3.5" />
               {t.coldLookupButton}
@@ -266,7 +282,7 @@ export function ColdArchivePanel({
                 <ul className="max-h-72 divide-y divide-border-light overflow-auto rounded bg-surface-medium/60 px-2.5 py-2">
                   {matches.map((row, idx) => (
                     <LookupMatchRow
-                      key={strField(row, 'trace_id') || strField(row, 'event_id') || idx}
+                      key={`${strField(row, 'trace_id') || strField(row, 'event_id') || 'row'}-${idx}`}
                       dataset={dataset}
                       row={row}
                       index={idx}

@@ -220,7 +220,8 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 	if since.Before(now.Add(-maxRetain)) {
 		since = now.Add(-maxRetain)
 	}
-	if ts != nil && now.Sub(since) > metricsRetention {
+	const metricsTierGrace = 5 * time.Minute
+	if ts != nil && now.Sub(since) > metricsRetention+metricsTierGrace {
 		hot1hDays := core.TelemetryDefaultMetrics1hDays
 		if cfg, cerr := s.d.Telemetry.Settings(ctx); cerr == nil && cfg.Metrics1hDays > 0 {
 			hot1hDays = cfg.Metrics1hDays
@@ -229,7 +230,7 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 		var err error
 		resSec := 3600
 		tier := "hot"
-		if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour {
+		if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour+metricsTierGrace {
 			resSec = 86400
 			tier = "warm"
 			rollups, err = ts.NodeMetrics1d(ctx, id, since, now)

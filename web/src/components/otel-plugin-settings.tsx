@@ -87,6 +87,7 @@ function PlatformForm({ view }: { view: OTelPlatformView }) {
     onSuccess: (v) => {
       qc.setQueryData(qk.otelPlatform, v)
       void qc.invalidateQueries({ queryKey: qk.me })
+      void qc.invalidateQueries({ queryKey: qk.platformTelemetry })
       setDraft({
         ...v.settings,
         warm_retention_days: v.settings.warm_retention_days ?? 365,

@@ -68,7 +68,7 @@ flowchart TB
 
     subgraph Cold["冷层 Cold（Step 2，Archive-Before-Prune，最长 3 年）"]
         C1["本地暂存 / 本地模式\narchive/orgs/<slug>/{otel-traces,waf-events}/dt=YYYY-MM-DD/*.parquet"]
-        C2["S3 / R2 增量冷归档桶\n<prefix>/<ca-id>/cold-archive/orgs/<slug>/..."]
+        C2["S3 / R2 增量冷归档桶\n<prefix>/orgs/<slug>/<dataset>/dt=YYYY-MM-DD/<part>"]
     end
 
     subgraph Backup["灾备与面板迁移"]
@@ -148,7 +148,7 @@ flowchart TB
 | **节点内存指标** | `node_metrics_1m`（7d）、`node_metrics_1h`（90d） | `node_metrics_1d`：默认 **365d**，可配 **30–1095d（3 年）** | 不需要 |
 | **HTTP 路由指标** | `http_metrics_1m`（7d）、`http_metrics_1h`（90d） | `http_metrics_1d`：默认 **365d**，可配 **30–1095d（3 年）** | 不需要 |
 | **WAF 拦截事件** | `waf_events`：默认 **7d**（可配 1–90d，10 万条上限） | `waf_daily_stats`：默认 **365d**，可配 **30–1095d（3 年）** | `waf-events`：可选开启，可配 **90–1095d（3 年）** + 单组织冷配额 |
-| **Evumi Web 分析** | Evumi 自身 DuckDB（Berth 不落盘） | Berth UI 放开 `180d` / `1y` / `3y` 与自定义日期范围 | 由 Evumi 自身本地卷或 R2 管理 |
+| **Evumi Web 分析** | Evumi 自身 DuckDB（Berth 不落盘） | Berth UI 放开 `180d` / `1y` / `3y` 预设范围 | 由 Evumi 自身本地卷或 R2 管理 |
 
 ### 3.2 3 年温层容量估算（为什么完全不需要 DuckDB）
 
@@ -337,7 +337,7 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
     2. 流式编码为本地临时文件 .part-<uuid>.tmp（同时计算 SHA-256 与行数/最小最大时间）
     3. fsync + 原子 rename 为 archive/orgs/<slug>/<dataset>/dt=YYYY-MM-DD/part-<seq>.parquet.berth
     4. 若启用 S3/R2 冷归档：
-       a) PutObject 上传至 <prefix>/<ca-id>/cold-archive/orgs/<slug>/<dataset>/dt=YYYY-MM-DD/part-<seq>.parquet.berth
+       a) PutObject 上传至 `<prefix>/orgs/<slug>/<dataset>/dt=YYYY-MM-DD/part-<seq>.parquet.berth`（默认 prefix 为 `berth-cold-archive`）
        b) 校验 ETag / SHA-256（或读回校验）
        c) 更新并上传该组织的 manifest.json（带分区、时间范围、行数、大小、SHA-256）
        d) 若模式为 "s3_only"（省控制节点磁盘），上传校验通过后删除本地分片副本，仅保留 manifest 缓存
@@ -345,13 +345,13 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
     6. 仅在步骤 1–5 全部成功后，Prune 才允许删除 hot 库中 <= watermark 的原始明细
 ```
 
-> **故障退避策略**：若 S3/R2 不可达，默认暂存本地 `archive/` 目录（受单组织/平台本地冷暂存上限保护）并指数退避重试，同时通过平台告警通知管理员；本地暂存也满时，按管理员配置策略决定“降级按热库 FIFO 淘汰并告警”还是“暂停清理等待干预”（默认：保护控制节点磁盘不被打满，触发 `telemetry_cold_archive_failed` 告警后降级热库 FIFO）。
+> **故障退避策略**：若 S3/R2 不可达，默认暂存本地 `archive/` 目录（受单组织/平台本地冷暂存上限保护）并随周期 sweep 重试，同时在面板日志记录警告；本地暂存也满时，按管理员配置策略决定“降级按热库 FIFO 淘汰并记录警告（`fifo_with_alert`）”还是“暂停清理等待干预（`pause_prune`）”（默认：`fifo_with_alert`，保护控制节点磁盘不被打满）。
 
 ### 6.3 冷归档配置与读取能力
 
-- **配置复用**：可独立配置冷归档 S3/R2 目标（`BERTH_ARCHIVE_S3_*` 或平台插件/存储设置 UI，凭据用 `secrets.Box.SealSystemSecret` 加密），也支持一键复用/共享 DR 桶下的不同前缀（`cold-archive/`）。
+- **配置与凭据管理**：在「平台设置 → 遥测与冷热归档」（`PUT /api/v1/platform/telemetry`）独立配置冷归档 S3/R2 目标（`endpoint`、`region`、`bucket`、`prefix`，默认前缀 `berth-cold-archive`，可选复用与 DR 同一存储桶下的独立前缀；凭据用 `secrets.Box.SealSystemSecret` 密封保存，仅返回 `credentials_configured` 与 `access_key_last4`，更改 `endpoint` 或 `bucket` 时强制重新输入凭据）。
 - **查询与导出路径**：
-  - **Web UI（组织/项目级）**：在 OTel 与 WAF 页面提供「历史归档分区列表」（按天列出已归档条数、体积、状态），支持按日期范围下载解密后的 `.parquet` 或 `.ndjson.gz`（仅 `owner` / `member`，带审计日志与 `Cache-Control: no-store`），并支持按 `trace_id` / `request_id` 在选定单日分区内做纯 Go RowGroup 裁剪检索。
+  - **Web UI（组织级）**：在 OTel 与 WAF 页面提供「历史归档分区列表」（按天列出已归档条数、体积、状态），支持按天/分区下载解密后的 `.parquet` 文件（仅组织级 `eng` / `owner`，带限流、审计日志与 `Cache-Control: no-store`），并支持按 `trace_id` / `request_id` 在选定单日分区内做纯 Go RowGroup 裁剪检索。
   - **运营者 CLI**：
     - `berth-panel archive status`：查看各组织温/冷用量与远端同步水位；
     - `berth-panel archive export --org <slug> --dataset otel-traces|waf-events --from 2025-01-01 --to 2025-12-31 --out ./export/`：流式拉取并解密为标准 `.parquet` 目录；
@@ -388,7 +388,7 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
 ### 7.2 定时 S3 灾备（`--dr-*`）与冷层增量协同
 
 - **每日 `.bdr`**：体积小、全量自包含（核心控制面 + 3 年温层汇总），维持现有“本地先完整 `Restore` 演练验证 → 上传 S3 → 读回逐字节校验 → 清理过期 `.bdr`”的强验证语义。
-- **冷层 S3 增量归档**：运行在独立的前缀 `<dr-prefix>/<ca-id>/cold-archive/`（或独立冷归档桶），每个分片**只上传一次**、不可变、按 3 年 TTL 滚动删除旧日期目录，避免每天重复上传数十 GB 冷数据。
+- **冷层 S3 增量归档**：运行在独立的前缀 `<prefix>/orgs/<slug>/<dataset>/dt=YYYY-MM-DD/`（默认 `berth-cold-archive`，可复用 DR 桶或指向独立冷归档桶），每个分片**只上传一次**、不可变、按 3 年 TTL 滚动删除旧日期目录，避免每天重复上传数十 GB 冷数据。
 - **故障全量恢复路径**：
   1. `berth-panel restore --input <latest.bdr> ...` → 立刻恢复全部控制面状态 + **完整 3 年趋势汇总图表**，面板即刻上线服务；
   2. 面板启动后自动连接冷归档 S3 桶读取 `manifest.json`（零拷贝即可浏览/下载过去 3 年的冷归档分区），若需要本地副本再异步执行 `berth-panel archive sync-down`。
@@ -434,12 +434,12 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
 |---|---|
 | `GET /api/v1/orgs/{org}/services/{service}/edge-traffic` | `range` 扩展为 `today \| 24h \| 7d \| 30d \| 90d \| 180d \| 1y \| 3y` 及自定义 `from`/`to`（最长 1095d） |
 | `GET /api/v1/orgs/{org}/services/{service}/otel/red` | `parseOTelTimeRange` 上限从 `91d` 放宽至 `1096d`，自动路由 `1m → 1h → 1d`；返回 `resolution_seconds` |
-| `GET /api/v1/orgs/{org}/services/{service}/metrics` | 新增 `range` / 放宽 `since` 至最长 `3y`，自动路由 `1m → 1h → 1d`，响应向后兼容新增 `resolution_seconds`、`cpu_milli_max`、`memory_mb_max` |
+| `GET /api/v1/orgs/{org}/services/{service}/metrics` | 放宽 `since` 至最长 `3y`，自动路由 `1m → 1h → 1d`，响应向后兼容新增 `resolution_seconds`、`tier` 及 `series[]`（含 `cpu_milli_max`、`memory_mb_max`、`replicas_avg/max`） |
 | `GET /api/v1/orgs/{org}/services/{service}/http-metrics` | 放宽 `since` 至最长 `3y`，新增 `1h` / `1d` 分辨率 |
 | `GET /api/v1/nodes/{node}/metrics` | 放宽 `since` 至最长 `3y`，自动路由 `1m → 1h → 1d` |
-| `GET /api/v1/orgs/{org}/projects/{project}/waf/stats` | 新增按天趋势序列查询（最长 `3y`，读 `waf_daily_stats`） |
-| `GET/PUT /api/v1/platform/telemetry` | **新增平台设置接口**（仅平台管理员）：热/温/冷各层保留天数（最高 `1095`）、单组织磁盘配额、冷归档 S3/R2 目标与加密选项、全局与单组织用量总览 |
-| `GET /api/v1/orgs/{org}/telemetry/archives` | **新增冷归档分区列表接口**（`owner`/`member`）：按数据集列出可下载的冷归档分区元数据 |
+| `GET /api/v1/orgs/{org}/projects/{project}/waf/trend` | **新增按天趋势序列查询**（`7d`\|`30d`\|`90d`\|`180d`\|`1y`\|`3y`，最长 `3y`，读 `waf_daily_stats`） |
+| `GET/PUT /api/v1/platform/telemetry` | **新增平台设置接口**（仅平台管理员）：热/温/冷各层保留天数（热 `7–90`、温 `30–1095`、冷 `90–1095`）、单组织磁盘配额、冷归档 S3/R2 目标与加密选项、全局与单组织用量总览 |
+| `GET /api/v1/orgs/{org}/telemetry/archives` | **新增冷归档分区列表接口**（组织级查看权限 `org:admin`、`access_scope: all_projects`）：按数据集列出可下载的冷归档分区元数据 |
 | `POST /api/v1/orgs/{org}/telemetry/archives/export` | **新增冷归档下载/单日检索接口**（带限流、审计、`Cache-Control: no-store`） |
 
 ### 9.2 Web UI
@@ -447,7 +447,7 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
 - **服务「分析」→ Edge / Evumi**：时间范围选择器统一支持 `今天 / 24小时 / 7天 / 30天 / 90天 / 180天 / 1年 / 3年`（Evumi 侧同步扩展 `AnalyticsRangePreset`）。
 - **服务 / 项目 OTel**：RED 与错误趋势支持最长 `3 年` 范围；Traces 页面在所选日期早于热保留期且已开启冷归档时，展示对应日期的冷归档下载/单日检索入口。
 - **服务「指标」/ 节点内存 / WAF**：增加 `30天 / 90天 / 1年 / 3年` 切换，图表 Tooltip 自动展示均值与峰值（avg / max）。
-- **平台设置 → 遥测与冷热归档**：集中管理各层保留天数（1–1095 天）、单组织容量配额、本地/S3 冷归档配置与健康状态、以及各组织热/温/冷磁盘占用明细。
+- **平台设置 → 遥测与冷热归档**：集中管理各层保留天数（热 7–90 天、温 30–1095 天、冷 90–1095 天）、单组织容量配额、本地/S3 冷归档配置与健康状态、以及各组织热/温/冷磁盘占用明细。
 
 ---
 
@@ -455,7 +455,7 @@ CREATE INDEX IF NOT EXISTS idx_waf_daily_proj_day ON waf_daily_stats(project_id,
 
 ### Phase 1：独立遥测存储内核与年度分片引擎（基础设施）
 - 新建 `internal/panel/telemetry` 包：实现通用按组织/系统隔离的 SQLite 句柄池（LRU、5m 空闲关闭、`telemetry_meta` 归属校验）、年度分片打开/封档（Seal）/只读不可变模式/3 年整文件过期删除、以及用量统计。
-- 在 `internal/core` 增加平台遥测保留策略类型（`TelemetryRetentionPlatform`，校验 `1–1095` 天）及校验逻辑。
+- 在 `internal/core` 增加平台遥测保留策略类型（`TelemetryPlatform`，校验热 `7–90` / 温 `30–1095` / 冷 `90–1095` 天）及校验逻辑。
 - 在 `internal/panel/otelstore` 接入年度分片 `stats-<YYYY>.db`（`service_red_1d`、`error_buckets_1d`）与 `QueryRED` 三级路由。
 - **验收**：跨租户隔离测试、并发打开/淘汰句柄测试、封档只读重开测试、1095 天查询基准测试（< 50 ms）全部通过 `go test -race`。
 

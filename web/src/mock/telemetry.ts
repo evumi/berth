@@ -13,11 +13,27 @@ type Hooks = {
   err: (status: number, code: string, message: string, field?: string) => Response
   admin: () => boolean
   role: () => string
+  getOtelWarmDays?: () => number
+  setOtelWarmDays?: (days: number) => void
 }
 
 const VALID_DATASETS = new Set(['otel-traces', 'waf-events'])
 const S3_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+const BAD_REGION_RE = /[/\\\r\n\0?#\s'"]/
+const BAD_PREFIX_RE = /[\\\r\n\0?#\s'"]/
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
+
+const DEFAULTS = {
+  edge_hot_days: 30,
+  edge_warm_days: 365,
+  metrics_1h_days: 90,
+  metrics_warm_days: 365,
+  otel_warm_days: 365,
+  waf_warm_days: 365,
+  warm_max_mb_per_org: 512,
+  cold_retention_days: 365,
+  cold_max_local_mb: 1024,
+} as const
 
 const RANGE_DAYS: Record<string, number> = {
   '7d': 7,
@@ -57,7 +73,7 @@ function validHttpsOrigin(raw: string): boolean {
   }
 }
 
-export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
+export function installTelemetryMock({ on, json, err, admin, role, getOtelWarmDays, setOtelWarmDays }: Hooks) {
   let settings: TelemetryPlatformSettings = {
     edge_hot_days: 30,
     edge_warm_days: 365,
@@ -92,6 +108,7 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
   const platformView = (): TelemetryPlatformView => ({
     settings: {
       ...settings,
+      otel_warm_days: getOtelWarmDays ? getOtelWarmDays() : settings.otel_warm_days,
       cold_archive: {
         ...settings.cold_archive,
         datasets: [...settings.cold_archive.datasets],
@@ -201,14 +218,14 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     if (!admin()) return err(403, 'forbidden', 'platform admin required')
     if (!body || typeof body !== 'object') return err(422, 'invalid', 'invalid JSON body')
 
-    const num = (v: unknown, def: number) => (v === undefined || v === 0 ? def : Number(v))
-    const edgeHot = num(body.edge_hot_days, settings.edge_hot_days)
-    const edgeWarm = num(body.edge_warm_days, settings.edge_warm_days)
-    const m1h = num(body.metrics_1h_days, settings.metrics_1h_days)
-    const mWarm = num(body.metrics_warm_days, settings.metrics_warm_days)
-    const otelWarm = num(body.otel_warm_days, settings.otel_warm_days)
-    const wafWarm = num(body.waf_warm_days, settings.waf_warm_days)
-    const warmMaxMB = num(body.warm_max_mb_per_org, settings.warm_max_mb_per_org)
+    const num = (v: unknown, def: number) => (v === undefined || v === null || v === 0 ? def : Number(v))
+    const edgeHot = num(body.edge_hot_days, DEFAULTS.edge_hot_days)
+    const edgeWarm = num(body.edge_warm_days, DEFAULTS.edge_warm_days)
+    const m1h = num(body.metrics_1h_days, DEFAULTS.metrics_1h_days)
+    const mWarm = num(body.metrics_warm_days, DEFAULTS.metrics_warm_days)
+    const otelWarm = num(body.otel_warm_days, DEFAULTS.otel_warm_days)
+    const wafWarm = num(body.waf_warm_days, DEFAULTS.waf_warm_days)
+    const warmMaxMB = num(body.warm_max_mb_per_org, DEFAULTS.warm_max_mb_per_org)
 
     if (!Number.isInteger(edgeHot) || edgeHot < 7 || edgeHot > 90) return err(422, 'invalid', 'edge_hot_days must be 7 to 90', 'edge_hot_days')
     if (!Number.isInteger(edgeWarm) || edgeWarm < 30 || edgeWarm > 1095) return err(422, 'invalid', 'edge_warm_days must be 30 to 1095', 'edge_warm_days')
@@ -224,8 +241,8 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     if (!['off', 'local', 's3', 's3_only'].includes(mode)) {
       return err(422, 'invalid', 'cold_archive.mode must be off, local, s3, or s3_only', 'cold_archive.mode')
     }
-    const coldRet = num(ca.retention_days, settings.cold_archive.retention_days)
-    const coldMaxMB = num(ca.max_local_mb_per_org, settings.cold_archive.max_local_mb_per_org)
+    const coldRet = num(ca.retention_days, DEFAULTS.cold_retention_days)
+    const coldMaxMB = num(ca.max_local_mb_per_org, DEFAULTS.cold_max_local_mb)
     if (!Number.isInteger(coldRet) || coldRet < 90 || coldRet > 1095) {
       return err(422, 'invalid', 'cold_archive.retention_days must be 90 to 1095', 'cold_archive.retention_days')
     }
@@ -259,6 +276,12 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     if (bucket && !S3_BUCKET_RE.test(bucket)) {
       return err(422, 'invalid', 'cold_archive.s3.bucket must be a valid bucket name', 'cold_archive.s3.bucket')
     }
+    if (region && BAD_REGION_RE.test(region)) {
+      return err(422, 'invalid', 'cold_archive.s3.region contains invalid characters', 'cold_archive.s3.region')
+    }
+    if (prefix.includes('..') || BAD_PREFIX_RE.test(prefix)) {
+      return err(422, 'invalid', 'cold_archive.s3.prefix contains invalid characters', 'cold_archive.s3.prefix')
+    }
     const usesS3 = mode === 's3' || mode === 's3_only'
     if (usesS3 && (!endpoint || !bucket)) {
       return err(422, 'invalid', `cold_archive.s3.endpoint and bucket are required for ${mode} mode`, 'cold_archive.s3')
@@ -272,8 +295,15 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     }
     const prevEP = settings.cold_archive.s3.endpoint.replace(/\/+$/, '')
     const nextEP = endpoint.replace(/\/+$/, '')
-    if (savedCreds !== null && !clear && ak === '' && sk === '' && nextEP !== '' && prevEP.toLowerCase() !== nextEP.toLowerCase()) {
-      return err(422, 'invalid', 're-enter S3 credentials when changing cold_archive.s3.endpoint', 's3_access_key')
+    const prevBucket = settings.cold_archive.s3.bucket.trim()
+    const nextBucket = bucket.trim()
+    if (savedCreds !== null && !clear && ak === '' && sk === '') {
+      if (nextEP !== '' && prevEP.toLowerCase() !== nextEP.toLowerCase()) {
+        return err(422, 'invalid', 're-enter S3 credentials when changing cold_archive.s3.endpoint', 's3_access_key')
+      }
+      if (nextBucket !== '' && prevBucket.toLowerCase() !== nextBucket.toLowerCase()) {
+        return err(422, 'invalid', 're-enter S3 credentials when changing cold_archive.s3.bucket', 's3_access_key')
+      }
     }
     const willHaveCreds = clear ? false : ak && sk ? true : savedCreds !== null
     if (usesS3 && !willHaveCreds) {
@@ -312,6 +342,7 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
         },
       },
     }
+    setOtelWarmDays?.(otelWarm)
     return json(200, platformView())
   })
 
@@ -405,9 +436,11 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
     const projectId = m[2]!
     const proj = F.projects.find((p) => p.org_id === orgId && p.id === projectId)
     if (!proj) return err(404, 'not_found', 'project not found')
-    const rng = (url.searchParams.get('range') || '30d').trim()
+    const rng = (url.searchParams.get('range') || '30d').trim().toLowerCase()
     const days = RANGE_DAYS[rng]
     if (!days) return err(422, 'invalid', 'invalid range', 'range')
+    const serviceFilter = (url.searchParams.get('service') || '').trim()
+    const envFilter = (url.searchParams.get('env') || '').trim()
     const to = new Date()
     const from = new Date(to.getTime() - days * 86_400_000)
     const items: WAFDailyStat[] = []
@@ -418,8 +451,8 @@ export function installTelemetryMock({ on, json, err, admin, role }: Hooks) {
         const blocked = Math.max(1, Math.round(28 * wave))
         const logged = Math.max(1, Math.round(46 * wave))
         items.push(
-          { day, project_id: projectId, service_id: '', environment_id: '', action: 'block', rule_id: 0, count: blocked },
-          { day, project_id: projectId, service_id: '', environment_id: '', action: 'log', rule_id: 0, count: logged },
+          { day, project_id: projectId, service_id: serviceFilter, environment_id: envFilter, action: 'block', rule_id: 0, count: blocked },
+          { day, project_id: projectId, service_id: serviceFilter, environment_id: envFilter, action: 'log', rule_id: 0, count: logged },
         )
       }
     }

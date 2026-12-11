@@ -39,6 +39,16 @@ const LIMITS = {
 type LimitKey = keyof typeof LIMITS
 
 const S3_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+const BAD_REGION_RE = /[/\\\r\n\0?#\s'"]/
+const BAD_PREFIX_RE = /[\\\r\n\0?#\s'"]/
+
+function validRegion(raw: string): boolean {
+  return !BAD_REGION_RE.test(raw)
+}
+
+function validPrefix(raw: string): boolean {
+  return !raw.includes('..') && !BAD_PREFIX_RE.test(raw)
+}
 
 function outOfRange(key: LimitKey, v: number): boolean {
   if (!Number.isInteger(v)) return true
@@ -149,9 +159,14 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   const coldUsesS3 = draft.cold_archive.mode === 's3' || draft.cold_archive.mode === 's3_only'
   const trimmedEndpoint = draft.cold_archive.s3.endpoint.trim()
   const trimmedBucket = draft.cold_archive.s3.bucket.trim()
+  const trimmedRegion = draft.cold_archive.s3.region.trim()
+  const trimmedPrefix = draft.cold_archive.s3.prefix.trim()
   const savedEndpoint = normalizedView.cold_archive.s3.endpoint.trim().replace(/\/+$/, '')
   const nextEndpoint = trimmedEndpoint.replace(/\/+$/, '')
   const endpointChanged = nextEndpoint !== '' && nextEndpoint.toLowerCase() !== savedEndpoint.toLowerCase()
+  const savedBucket = normalizedView.cold_archive.s3.bucket.trim()
+  const bucketChanged = trimmedBucket !== '' && trimmedBucket.toLowerCase() !== savedBucket.toLowerCase()
+  const targetChanged = endpointChanged || bucketChanged
   const akTrim = accessKey.trim()
   const skTrim = secretKey.trim()
 
@@ -163,10 +178,12 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   const datasetsMissing = coldEnabled && datasets.length === 0
   const endpointBad = coldUsesS3 && !validHttpsOrigin(trimmedEndpoint)
   const bucketBad = coldUsesS3 && !S3_BUCKET_RE.test(trimmedBucket)
+  const regionBad = coldUsesS3 && trimmedRegion !== '' && !validRegion(trimmedRegion)
+  const prefixBad = coldUsesS3 && trimmedPrefix !== '' && !validPrefix(trimmedPrefix)
   const credsHalfEntered = coldUsesS3 && (akTrim !== '') !== (skTrim !== '')
-  const hasSavedCredsForEndpoint =
-    Boolean(draft.cold_archive.s3.credentials_configured) && !clearCreds && !endpointChanged
-  const credsMissingForS3 = coldUsesS3 && !hasSavedCredsForEndpoint && (!akTrim || !skTrim)
+  const hasSavedCredsForTarget =
+    Boolean(draft.cold_archive.s3.credentials_configured) && !clearCreds && !targetChanged
+  const credsMissingForS3 = coldUsesS3 && !hasSavedCredsForTarget && (!akTrim || !skTrim)
   const credsError = credsHalfEntered
     ? t.s3CredsPairRequired
     : credsMissingForS3
@@ -178,7 +195,9 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     if (edgeWarmTooShort) return 'telemetry-edge_warm_days'
     if (datasetsMissing) return 'telemetry-ds-otel'
     if (endpointBad) return 'telemetry-s3-endpoint'
+    if (regionBad) return 'telemetry-s3-region'
     if (bucketBad) return 'telemetry-s3-bucket'
+    if (prefixBad) return 'telemetry-s3-prefix'
     if (credsError) return !akTrim ? 'telemetry-s3-ak' : 'telemetry-s3-sk'
     return null
   }
@@ -194,6 +213,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
       const norm = normalizeSettings(next.settings)
       savedRef.current = JSON.stringify(norm)
       qc.setQueryData(qk.platformTelemetry, next)
+      void qc.invalidateQueries({ queryKey: qk.otelPlatform })
       setDraft(norm)
       setRaw({})
       setAccessKey('')
@@ -240,6 +260,8 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   const showCredsError = Boolean(credsError) && (submitted || credsHalfEntered)
   const showEndpointError = endpointBad && (submitted || trimmedEndpoint !== '')
   const showBucketError = bucketBad && (submitted || trimmedBucket !== '')
+  const showRegionError = regionBad && (submitted || trimmedRegion !== '')
+  const showPrefixError = prefixBad && (submitted || trimmedPrefix !== '')
 
   return (
     <div className="flex flex-col gap-5" data-testid="platform-telemetry">
@@ -282,7 +304,11 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                       <td className="py-2.5 pr-4 text-right">{fmtBytes(u.warm_bytes)}</td>
                       <td className="py-2.5 pr-4 text-right">{fmtBytes(u.otel_warm_bytes)}</td>
                       <td className="py-2.5 pr-4 text-right">
-                        {fmtBytes(u.cold_local_bytes + u.cold_remote_bytes)}
+                        {u.cold_local_bytes > 0 && u.cold_remote_bytes > 0
+                          ? `${t.coldLocal} ${fmtBytes(u.cold_local_bytes)} · ${t.coldS3} ${fmtBytes(u.cold_remote_bytes)}`
+                          : u.cold_remote_bytes > 0
+                            ? `${t.coldS3} ${fmtBytes(u.cold_remote_bytes)}`
+                            : fmtBytes(u.cold_local_bytes)}
                       </td>
                       <td className="py-2.5 text-right font-mono text-xs text-description">
                         {u.warm_years?.length ? u.warm_years.join(', ') : '—'}
@@ -442,11 +468,16 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                       onChange={(e) => patchS3({ endpoint: e.target.value })}
                     />
                   </Field>
-                  <Field label={t.s3Region} htmlFor="telemetry-s3-region">
+                  <Field
+                    label={t.s3Region}
+                    htmlFor="telemetry-s3-region"
+                    error={showRegionError ? t.s3RegionInvalid : undefined}
+                  >
                     <Input
                       id="telemetry-s3-region"
                       className="font-mono"
                       disabled={save.isPending}
+                      aria-invalid={showRegionError || undefined}
                       placeholder="auto"
                       value={draft.cold_archive.s3.region}
                       onChange={(e) => patchS3({ region: e.target.value })}
@@ -467,11 +498,16 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                       onChange={(e) => patchS3({ bucket: e.target.value })}
                     />
                   </Field>
-                  <Field label={t.s3Prefix} htmlFor="telemetry-s3-prefix">
+                  <Field
+                    label={t.s3Prefix}
+                    htmlFor="telemetry-s3-prefix"
+                    error={showPrefixError ? t.s3PrefixInvalid : undefined}
+                  >
                     <Input
                       id="telemetry-s3-prefix"
                       className="font-mono"
                       disabled={save.isPending}
+                      aria-invalid={showPrefixError || undefined}
                       placeholder="berth-cold-archive"
                       value={draft.cold_archive.s3.prefix}
                       onChange={(e) => patchS3({ prefix: e.target.value })}
@@ -488,7 +524,9 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                 />
                 <p className="font-desc text-xs text-description">
                   {draft.cold_archive.s3.credentials_configured
-                    ? t.s3CredsConfigured(draft.cold_archive.s3.access_key_last4 || '••••')
+                    ? targetChanged
+                      ? t.s3CredsReenterHint
+                      : t.s3CredsConfigured(draft.cold_archive.s3.access_key_last4 || '••••')
                     : t.s3CredsUnset}
                 </p>
                 <div className="grid gap-4 sm:grid-cols-2">

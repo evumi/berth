@@ -71,6 +71,10 @@ export function formatShare(part: number, total: number): string {
   return '<0.1%'
 }
 
+function isUTCDailyRange(range: EdgeTrafficRange): boolean {
+  return range === '90d' || range === '180d' || range === '1y' || range === '3y'
+}
+
 export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTrafficRange, lang: Lang): string {
   const from = new Date(fromIso)
   const to = new Date(toIso)
@@ -82,11 +86,15 @@ export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTraff
   }
   // [from, to) is half-open; format to - 1ms so inclusive daily ranges (7d..3y) end on today, not tomorrow.
   const end = new Date(Math.max(from.getTime(), to.getTime() - 1))
-  const multiYear = from.getFullYear() !== end.getFullYear() || range === '1y' || range === '3y'
-  const fmt = new Intl.DateTimeFormat(
-    locale,
-    multiYear ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'numeric', day: 'numeric' },
-  )
+  const utc = isUTCDailyRange(range)
+  const multiYear =
+    (utc ? from.getUTCFullYear() !== end.getUTCFullYear() : from.getFullYear() !== end.getFullYear()) ||
+    range === '1y' ||
+    range === '3y'
+  const fmt = new Intl.DateTimeFormat(locale, {
+    ...(multiYear ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'numeric', day: 'numeric' }),
+    ...(utc ? { timeZone: 'UTC' } : {}),
+  })
   return `${fmt.format(from)} – ${fmt.format(end)}`
 }
 
@@ -96,10 +104,14 @@ export function formatTickLabel(iso: string, range: EdgeTrafficRange): string {
   if (range === 'today' || range === '24h') {
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   }
+  const utc = isUTCDailyRange(range)
+  const y = utc ? d.getUTCFullYear() : d.getFullYear()
+  const mo = (utc ? d.getUTCMonth() : d.getMonth()) + 1
+  const day = utc ? d.getUTCDate() : d.getDate()
   if (range === '1y' || range === '3y') {
-    return `${String(d.getFullYear()).slice(-2)}/${String(d.getMonth() + 1).padStart(2, '0')}`
+    return `${String(y).slice(-2)}/${String(mo).padStart(2, '0')}`
   }
-  return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+  return `${String(mo).padStart(2, '0')}/${String(day).padStart(2, '0')}`
 }
 
 export function isSingleUTCDay(fromIso: string, toIso: string): boolean {
@@ -118,11 +130,12 @@ function formatPointTooltipTime(iso: string, range: EdgeTrafficRange, lang: Lang
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
   const locale = localeFor(lang)
+  const utc = isUTCDailyRange(range)
   if (range === '1y' || range === '3y') {
-    return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric' }).format(d)
+    return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric', ...(utc ? { timeZone: 'UTC' } : {}) }).format(d)
   }
   if (range === '30d' || range === '90d' || range === '180d') {
-    return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(d)
+    return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', ...(utc ? { timeZone: 'UTC' } : {}) }).format(d)
   }
   return new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(d)
 }

@@ -4490,6 +4490,7 @@ export interface TelemetryPlatformSettings {
 export interface TelemetryPlatformPutInput extends TelemetryPlatformSettings {
   s3_access_key?: string
   s3_secret_key?: string
+  s3_session_token?: string
   clear_s3_credentials?: boolean
 }
 

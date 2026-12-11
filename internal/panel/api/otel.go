@@ -111,6 +111,7 @@ func (s *server) putPlatformOTel(w http.ResponseWriter, r *http.Request) {
 		"cpu_limit":              req.CPU,
 		"memory_limit_mb":        req.MemoryMB,
 		"retention_days":         req.RetentionDays,
+		"warm_retention_days":    req.WarmRetentionDays,
 		"max_storage_mb_per_org": req.MaxStorageMBPerOrg,
 	})
 	s.getPlatformOTel(w, r)

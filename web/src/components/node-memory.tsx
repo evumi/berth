@@ -135,8 +135,8 @@ function NodeMemoryView({ node }: { node: BerthNode }) {
   const t = useT()
   const lang = useLang()
   const [range, setRange] = React.useState<Range>('1h')
-  // Round to the minute so the query key is stable between renders.
-  const since = React.useMemo(() => new Date(Math.floor((Date.now() - RANGES[range]) / 60e3) * 60e3).toISOString(), [range])
+  // Ceil to the minute so 7d / 90d requests stay inside their expected hot tier boundaries.
+  const since = React.useMemo(() => new Date(Math.ceil((Date.now() - RANGES[range]) / 60e3) * 60e3).toISOString(), [range])
   const res = useQuery(q.nodeMetrics(node.id, since))
   const points = res.data?.points ?? []
   const latest = points[points.length - 1] ?? node.memory ?? undefined
@@ -155,12 +155,14 @@ function NodeMemoryView({ node }: { node: BerthNode }) {
             {total > 0 && <span className="ml-1.5 font-desc text-xs tabular-nums text-description">{t.nodeMemory.of(fmtMem(total))}</span>}
           </span>
         </div>
-        <Segmented
-          size="sm"
-          value={range}
-          onChange={setRange}
-          options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
-        />
+        <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
+          <Segmented
+            size="sm"
+            value={range}
+            onChange={setRange}
+            options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
+          />
+        </div>
       </div>
       {latest && !latest.detailed && <Callout tone="warn">{t.nodeMemory.outdated}</Callout>}
       {res.isPending ? (

@@ -1,5 +1,5 @@
 import { installAnalyticsMock, analyticsEnabled, setAnalytics } from './analytics'
-import { installOTelMock, otelCapabilityEnabled, otelPluginEnabled, setOtelCapability } from './otel'
+import { installOTelMock, otelCapabilityEnabled, otelPluginEnabled, setOtelCapability, getMockOtelWarmDays, setMockOtelWarmDays } from './otel'
 import { installTelemetryMock } from './telemetry'
 import { installGeoMock } from './geo'
 import { installTransferMock } from './transfer'
@@ -128,7 +128,15 @@ const on = (method: string, pattern: string, h: Handler) =>
 
 installAnalyticsMock({ on, json, err, flag })
 installOTelMock({ on, json, err, flag })
-installTelemetryMock({ on, json, err, admin: () => platformAdmin, role: () => roleOverride })
+installTelemetryMock({
+  on,
+  json,
+  err,
+  admin: () => platformAdmin,
+  role: () => roleOverride,
+  getOtelWarmDays: getMockOtelWarmDays,
+  setOtelWarmDays: setMockOtelWarmDays,
+})
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
 const twoFactor = createTwoFactorMock(flag)
@@ -2237,34 +2245,34 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
   const parsedSince = Date.parse(url.searchParams.get('since') ?? '') || now - 3600_000
   const since = Math.max(now - maxSpan, parsedSince)
   const span = Math.max(60_000, now - since)
-  if (span > 7 * 86_400_000) {
-    const warm = span > 90 * 86_400_000
+  if (span > 7 * 86_400_000 + 5 * 60_000) {
+    const warm = span > 90 * 86_400_000 + 5 * 60_000
     const resSec = warm ? 86400 : 3600
     const n = Math.min(warm ? 365 : 180, Math.max(2, Math.floor(span / (resSec * 1000))))
     const step = span / n
-    const replicas = Math.max(1, ins.length)
+    const replicaCount = Math.max(1, ins.length)
     const series = Array.from({ length: n }, (_, j) => {
       const t = since + j * step
       const wave = Math.sin(j / 8) * 0.45 + 0.55
-      const cpuAvg = Math.round((140 + wave * 240) * (s.resources.cpu_milli / 1000) * replicas)
-      const memAvg = Math.round(s.resources.memory_mb * (0.42 + 0.08 * Math.sin(j / 12)) * replicas)
+      const cpuAvg = Math.round((140 + wave * 240) * (s.resources.cpu_milli / 1000) * replicaCount)
+      const memAvg = Math.round(s.resources.memory_mb * (0.42 + 0.08 * Math.sin(j / 12)) * replicaCount)
       return {
         at: new Date(t).toISOString(),
         cpu_milli_avg: cpuAvg,
         cpu_milli_max: Math.round(cpuAvg * 1.45),
         memory_mb_avg: memAvg,
-        memory_mb_max: Math.min(s.resources.memory_mb * replicas, Math.round(memAvg * 1.2)),
+        memory_mb_max: Math.min(s.resources.memory_mb * replicaCount, Math.round(memAvg * 1.2)),
         net_rx_bytes: Math.round((45_000 + wave * 110_000) * (resSec / 60)),
         net_tx_bytes: Math.round((95_000 + wave * 230_000) * (resSec / 60)),
-        replicas_avg: replicas,
-        replicas_max: replicas,
+        replicas_avg: replicaCount,
+        replicas_max: replicaCount,
         sample_count: Math.round(resSec / 60),
       }
     })
     return json(200, {
       resolution_seconds: resSec,
       tier: warm ? 'warm' : 'hot',
-      replicas,
+      replicas: series.map((pt) => ({ at: pt.at, replicas: pt.replicas_max })),
       scale_events: [],
       items: [
         {
@@ -2311,16 +2319,16 @@ on('GET', '/orgs/:org/services/:s/http-metrics', (m, _b, url) => {
   const since = Math.max(now - 1095 * 86_400_000, Date.parse(url.searchParams.get('since') ?? '') || now - 3600_000)
   const span = Math.max(60_000, now - since)
   const resolution =
-    span > 90 * 86_400_000
+    span > 90 * 86_400_000 + 5 * 60_000
       ? 86400
-      : span > 7 * 86_400_000
+      : span > 7 * 86_400_000 + 5 * 60_000
         ? 3600
         : span > 86_400_000
           ? 900
           : span > 21_600_000
             ? 300
             : 60
-  const tier = span > 90 * 86_400_000 ? 'warm' : 'hot'
+  const tier = span > 90 * 86_400_000 + 5 * 60_000 ? 'warm' : 'hot'
   const end = Math.floor((now - (stale ? 600_000 : 60_000)) / (resolution * 1000)) * resolution * 1000
   const n = Math.max(0, Math.min(1095, Math.floor((end - since) / (resolution * 1000))))
   return json(200, {
@@ -2893,11 +2901,15 @@ on('GET', '/nodes/:n/metrics', (m, _b, url) => {
   const parsed = Date.parse(url.searchParams.get('since') ?? '') || now - 3600_000
   const since = Math.max(parsed, now - 1095 * 86_400_000)
   const span = Math.max(60_000, now - since)
-  const resolution = span > 90 * 86_400_000 ? 86400 : span > 7 * 86_400_000 ? 3600 : 60
-  const tier = span > 90 * 86_400_000 ? 'warm' : 'hot'
+  const resolution = span > 90 * 86_400_000 + 5 * 60_000 ? 86400 : span > 7 * 86_400_000 + 5 * 60_000 ? 3600 : 60
+  const tier = span > 90 * 86_400_000 + 5 * 60_000 ? 'warm' : 'hot'
   const pts = nodeMemorySeries(n, since).map((pt) =>
     resolution >= 3600
-      ? { ...pt, used_mb_max: Math.min(pt.total_mb || pt.used_mb, Math.round(pt.used_mb * 1.12)) }
+      ? {
+          ...pt,
+          used_mb_max: Math.min(pt.total_mb || pt.used_mb, Math.round(pt.used_mb * 1.12)),
+          workloads_mb_max: Math.min(pt.total_mb || pt.used_mb, Math.round(pt.workloads_mb * 1.15)),
+        }
       : pt,
   )
   return json(200, { resolution_seconds: resolution, tier, points: pts })

@@ -11,8 +11,11 @@ const en = {
   coldDatasetsRequired: 'Select at least one dataset when cold archiving is enabled.',
   s3EndpointInvalid: 'Enter a valid https:// origin without a path or query.',
   s3BucketInvalid: 'Enter a valid bucket name (3–63 lowercase letters, digits, dots, or hyphens).',
+  s3RegionInvalid: 'Region cannot contain spaces, slashes, quotes, or control characters.',
+  s3PrefixInvalid: 'Prefix cannot contain "..", backslashes, spaces, or query characters.',
   s3CredsPairRequired: 'Enter both Access key ID and Secret access key.',
-  s3CredsRequiredForMode: 'Enter both S3 credentials when enabling S3 sync or changing the endpoint.',
+  s3CredsRequiredForMode: 'Enter both S3 credentials when enabling S3 sync or changing the endpoint or bucket.',
+  s3CredsReenterHint: 'Endpoint or bucket changed — re-enter both S3 credentials to confirm.',
   s3ClearCredsDisabledHint: 'Switch archive mode to Off or Local before clearing stored credentials.',
   warmSectionTitle: 'Hot & warm retention (up to 3 years)',
   warmSectionDesc:
@@ -109,12 +112,15 @@ const en = {
   otelHotTraceRetentionTitle: 'Historical RED summary view',
   otelHotTraceRetentionBody:
     'RED metrics and latency percentiles span up to 3 years from warm daily rollups. Individual raw traces remain searchable in the hot window (up to 90 days); older traces can be searched or exported below when cold Parquet archiving is enabled.',
-  backupLifecycleTitle: 'Backups & deletion cleanup:',
+  backupLifecycleTitle: 'Backups & deletion cleanup',
   backupLifecycleBody:
     'Default .bdr backups include 3-year warm shards; hot DBs (hot.db, OTel metrics.db/traces.db) opt in via --include-hot-telemetry, --dr-include-hot-telemetry, backup --final, or panelmove; cold Parquet syncs to S3/R2 or opts in via --include-cold-archive / --dr-include-cold-archive. Deleting a service or project automatically purges all of its hot, warm (including sealed shards), OTel, and cold Parquet data.',
   coldLocalBackupWarnTitle: 'Local cold archive is not in default .bdr backups',
   coldLocalBackupWarnBody:
     'In Local disk only mode, raw Parquet files exist only on this host. Pass --include-cold-archive (or --dr-include-cold-archive for scheduled DR) or switch to S3 / R2 sync so cold partitions survive host loss.',
+  rollupAvg: 'Avg',
+  rollupMax: 'Peak',
+  wafTrendWeek: (weekStart: string) => `Week of ${weekStart}`,
 }
 
 type TelemetryDict = typeof en
@@ -130,8 +136,11 @@ const zh: TelemetryDict = {
   coldDatasetsRequired: '启用冷归档时至少选择一个归档数据集。',
   s3EndpointInvalid: '请输入有效的 https:// 源地址（不要包含路径或查询参数）。',
   s3BucketInvalid: '请输入有效的 Bucket 名称（3–63 位小写字母、数字、点或连字符）。',
+  s3RegionInvalid: 'Region 不能包含空格、斜杠、引号或控制字符。',
+  s3PrefixInvalid: '对象前缀不能包含 ".."、反斜杠、空格或查询字符。',
   s3CredsPairRequired: '请同时填写 Access Key ID 与 Secret Access Key。',
-  s3CredsRequiredForMode: '启用 S3 同步或修改 Endpoint 时，请填写完整的 S3 凭据。',
+  s3CredsRequiredForMode: '启用 S3 同步或修改 Endpoint / Bucket 时，请填写完整的 S3 凭据。',
+  s3CredsReenterHint: 'Endpoint 或 Bucket 已修改，请重新输入完整的 S3 凭据以确认。',
   s3ClearCredsDisabledHint: '请先将冷归档模式切换为“关闭”或“仅本地”后再清除凭据。',
   warmSectionTitle: '热层与温层保留周期（最长 3 年）',
   warmSectionDesc:
@@ -228,12 +237,15 @@ const zh: TelemetryDict = {
   otelHotTraceRetentionTitle: '长周期 RED 汇总视图',
   otelHotTraceRetentionBody:
     'RED 请求量与延迟分位曲线来自温层按天汇总（最长 3 年）。单条原始 Trace 仅在热层保留窗口（最长 90 天）内可直接检索；若已开启 Parquet 冷归档，可在下方按日期检索或导出更早的明细。',
-  backupLifecycleTitle: '备份策略与删除清理：',
+  backupLifecycleTitle: '备份策略与删除清理',
   backupLifecycleBody:
     '默认 .bdr 灾备包含 3 年温层年分片；热层库（hot.db、OTel metrics.db / traces.db）通过 --include-hot-telemetry、--dr-include-hot-telemetry、backup --final 或在线迁移纳入；冷层 Parquet 推荐增量同步至 S3/R2，也可通过 --include-cold-archive / --dr-include-cold-archive 打入备份。删除服务或项目时，会自动彻底清空其全部热层、温层（含已封档年分片）、OTel 与冷层 Parquet 数据。',
   coldLocalBackupWarnTitle: '仅本地冷归档不会自动进入默认 .bdr 备份',
   coldLocalBackupWarnBody:
     '当前为「仅本地冷盘归档」模式，原始 Parquet 分区只保存在本机磁盘。请在备份时加上 --include-cold-archive（定时灾备加 --dr-include-cold-archive），或切换为 S3 / R2 同步以防单机故障丢失冷数据。',
+  rollupAvg: '均值',
+  rollupMax: '峰值',
+  wafTrendWeek: (weekStart) => `${weekStart} 起当周`,
 }
 
 const ja: TelemetryDict = {
@@ -247,8 +259,11 @@ const ja: TelemetryDict = {
   coldDatasetsRequired: 'コールドアーカイブを有効にする場合はデータセットを 1 つ以上選択してください。',
   s3EndpointInvalid: 'パスやクエリを含まない有効な https:// オリジンを入力してください。',
   s3BucketInvalid: '有効なバケット名を入力してください（3〜63 文字の小文字英数字・ドット・ハイフン）。',
+  s3RegionInvalid: 'リージョンに空白・スラッシュ・引用符・制御文字は使用できません。',
+  s3PrefixInvalid: 'プレフィックスに ".."・バックスラッシュ・空白・クエリ文字は使用できません。',
   s3CredsPairRequired: 'Access Key ID と Secret Access Key の両方を入力してください。',
-  s3CredsRequiredForMode: 'S3 同期を有効化またはエンドポイントを変更する際は S3 認証情報を入力してください。',
+  s3CredsRequiredForMode: 'S3 同期を有効化またはエンドポイント / バケットを変更する際は S3 認証情報を入力してください。',
+  s3CredsReenterHint: 'エンドポイントまたはバケットが変更されました。確認のため S3 認証情報を再入力してください。',
   s3ClearCredsDisabledHint: '保存済み認証情報を削除する前にモードを「オフ」または「ローカルのみ」へ切り替えてください。',
   warmSectionTitle: 'ホット / ウォーム保持期間（最大 3 年）',
   warmSectionDesc:
@@ -345,12 +360,15 @@ const ja: TelemetryDict = {
   otelHotTraceRetentionTitle: '長期 RED 集計ビュー',
   otelHotTraceRetentionBody:
     'RED 指標とレイテンシ分位は日次ウォーム集計から最大 3 年分を表示します。個別の生 Trace はホット保持期間（最大 90 日）内で検索できます。Parquet コールドアーカイブを有効にしている場合は下から過去日分を検索・エクスポートできます。',
-  backupLifecycleTitle: 'バックアップと削除時のクリーンアップ:',
+  backupLifecycleTitle: 'バックアップと削除時のクリーンアップ',
   backupLifecycleBody:
     '既定の .bdr バックアップには 3 年分のウォームシャードが含まれます。ホット DB（hot.db、OTel metrics.db / traces.db）は --include-hot-telemetry / --dr-include-hot-telemetry / backup --final / panelmove で含められます。コールド Parquet は S3/R2 同期または --include-cold-archive / --dr-include-cold-archive で保護されます。サービスやプロジェクトを削除すると、ホット・ウォーム（封印済みシャードを含む）・OTel・コールド Parquet データがすべて自動的に消去されます。',
   coldLocalBackupWarnTitle: 'ローカルコールドアーカイブは既定の .bdr に含まれません',
   coldLocalBackupWarnBody:
     '「ローカルディスクのみ」モードでは Parquet ファイルはこのホスト上にのみ保存されます。ホスト障害に備えるには --include-cold-archive（定期 DR は --dr-include-cold-archive）を指定するか、S3 / R2 同期へ切り替えてください。',
+  rollupAvg: '平均',
+  rollupMax: 'ピーク',
+  wafTrendWeek: (weekStart) => `${weekStart} 週`,
 }
 
 const es: TelemetryDict = {
@@ -364,8 +382,11 @@ const es: TelemetryDict = {
   coldDatasetsRequired: 'Selecciona al menos un conjunto de datos cuando el archivo frío esté activo.',
   s3EndpointInvalid: 'Introduce un origen https:// válido sin ruta ni parámetros de consulta.',
   s3BucketInvalid: 'Introduce un nombre de bucket válido (3–63 letras minúsculas, dígitos, puntos o guiones).',
+  s3RegionInvalid: 'La región no puede contener espacios, barras, comillas ni caracteres de control.',
+  s3PrefixInvalid: 'El prefijo no puede contener "..", barras invertidas, espacios ni caracteres de consulta.',
   s3CredsPairRequired: 'Introduce tanto Access Key ID como Secret Access Key.',
-  s3CredsRequiredForMode: 'Introduce las credenciales S3 al activar la sincronización S3 o cambiar el endpoint.',
+  s3CredsRequiredForMode: 'Introduce las credenciales S3 al activar la sincronización S3 o cambiar el endpoint o bucket.',
+  s3CredsReenterHint: 'El endpoint o bucket cambió; vuelve a introducir ambas credenciales S3 para confirmar.',
   s3ClearCredsDisabledHint: 'Cambia el modo a Desactivado o Local antes de borrar las credenciales guardadas.',
   warmSectionTitle: 'Retención caliente y cálida (hasta 3 años)',
   warmSectionDesc:
@@ -462,12 +483,15 @@ const es: TelemetryDict = {
   otelHotTraceRetentionTitle: 'Vista histórica de resumen RED',
   otelHotTraceRetentionBody:
     'Las métricas RED y percentiles de latencia abarcan hasta 3 años desde resúmenes diarios cálidos. Las trazas individuales sin procesar permanecen buscables en la ventana caliente (hasta 90 días); las más antiguas pueden consultarse o exportarse abajo si el archivo frío Parquet está activo.',
-  backupLifecycleTitle: 'Copias de seguridad y limpieza al eliminar:',
+  backupLifecycleTitle: 'Copias de seguridad y limpieza al eliminar',
   backupLifecycleBody:
     'Las copias .bdr predeterminadas incluyen fragmentos cálidos de 3 años; las bases calientes (hot.db, OTel metrics.db/traces.db) se añaden con --include-hot-telemetry, --dr-include-hot-telemetry, backup --final o panelmove; el archivo frío Parquet se sincroniza con S3/R2 o se incluye con --include-cold-archive / --dr-include-cold-archive. Al eliminar un servicio o proyecto se purgan automáticamente todos sus datos calientes, cálidos (incluidos fragmentos sellados), OTel y Parquet fríos.',
   coldLocalBackupWarnTitle: 'El archivo frío local no entra en las copias .bdr predeterminadas',
   coldLocalBackupWarnBody:
     'En modo Solo disco local, los archivos Parquet solo residen en este host. Usa --include-cold-archive (o --dr-include-cold-archive en DR programado) o cambia a sincronización S3 / R2 para protegerlos ante pérdida del host.',
+  rollupAvg: 'Prom.',
+  rollupMax: 'Pico',
+  wafTrendWeek: (weekStart) => `Semana del ${weekStart}`,
 }
 
 export const telemetryText = { en, zh, ja, es } as const

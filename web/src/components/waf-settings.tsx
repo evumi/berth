@@ -213,13 +213,18 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           <div className="flex flex-col gap-3 rounded-lg bg-fill-weak p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium text-subtitle">{telT.wafTrendTitle}</span>
-              <Segmented
-                size="sm"
-                aria-label={telT.wafTrendTitle}
-                value={trendRange}
-                onChange={setTrendRange}
-                options={(['7d', '30d', '90d', '180d', '1y', '3y'] as const).map((r) => ({ value: r, label: r }))}
-              />
+              <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
+                <Segmented
+                  size="sm"
+                  aria-label={telT.wafTrendTitle}
+                  value={trendRange}
+                  onChange={setTrendRange}
+                  options={(['7d', '30d', '90d', '180d', '1y', '3y'] as const).map((r) => ({
+                    value: r,
+                    label: T.edgeTraffic.ranges[r] ?? T.metrics.range[r as keyof typeof T.metrics.range] ?? r,
+                  }))}
+                />
+              </div>
             </div>
             {(() => {
               if (trend.isPending) {
@@ -261,7 +266,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
                       }
                       return [...byWeek.entries()]
                         .sort(([a], [b]) => a.localeCompare(b))
-                        .map(([wk, v]) => [wk, { ...v, label: `${wk} (7d)` }])
+                        .map(([wk, v]) => [wk, { ...v, label: telT.wafTrendWeek(wk) }])
                     })()
                   : days.map(([day, v]) => [day, { ...v, label: day }])
               const maxBar = Math.max(1, ...bars.map(([, v]) => v.blocked + v.logged))
@@ -272,6 +277,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
                     <span>{telT.wafTrendLogged}: <strong className="text-title">{sumLogged.toLocaleString()}</strong></span>
                   </div>
                   <div
+                    role="img"
                     className={cn(
                       'flex h-16 items-end overflow-hidden rounded bg-surface px-1 pt-1',
                       bars.length > 90 ? 'gap-0' : 'gap-px',

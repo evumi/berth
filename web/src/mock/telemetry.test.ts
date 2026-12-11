@@ -84,6 +84,35 @@ describe('telemetry mock contract', () => {
     expect(saved.body.settings.cold_archive.s3.access_key_last4).toBe('9988')
     expect(JSON.stringify(saved.body)).not.toContain('super-secret-value')
 
+    // Changing bucket without re-entering credentials is also rejected.
+    const bucketBypass = await call('PUT', '/platform/telemetry', {
+      ...saved.body.settings,
+      cold_archive: {
+        ...saved.body.settings.cold_archive,
+        s3: { ...saved.body.settings.cold_archive.s3, bucket: 'other-bucket' },
+      },
+    })
+    expect(bucketBypass.status).toBe(422)
+
+    // Invalid S3 region/prefix characters are rejected.
+    const badRegion = await call('PUT', '/platform/telemetry', {
+      ...saved.body.settings,
+      cold_archive: {
+        ...saved.body.settings.cold_archive,
+        s3: { ...saved.body.settings.cold_archive.s3, region: 'us/east-1' },
+      },
+    })
+    expect(badRegion.status).toBe(422)
+
+    const badPrefix = await call('PUT', '/platform/telemetry', {
+      ...saved.body.settings,
+      cold_archive: {
+        ...saved.body.settings.cold_archive,
+        s3: { ...saved.body.settings.cold_archive.s3, prefix: '../escape' },
+      },
+    })
+    expect(badPrefix.status).toBe(422)
+
     // Changing endpoint (even via a two-PUT pause -> repoint) requires re-entering credentials.
     const paused = await call('PUT', '/platform/telemetry', {
       ...saved.body.settings,

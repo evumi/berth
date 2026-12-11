@@ -53,8 +53,9 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 		since = now.Add(-maxRetain)
 	}
 
+	const metricsTierGrace = 5 * time.Minute
 	// Long-window (>7d) queries use 1h (<=metrics_1h_days) or 1d (<=3y) rollups from telemetry.Store.
-	if ts != nil && now.Sub(since) > metricsRetention {
+	if ts != nil && now.Sub(since) > metricsRetention+metricsTierGrace {
 		org, oerr := os.Get(ctx)
 		if oerr != nil {
 			s.writeError(w, r, oerr)
@@ -68,7 +69,7 @@ func (s *server) serviceHTTPMetrics(w http.ResponseWriter, r *http.Request) {
 		resSec := 3600
 		tier := "hot"
 		if telemetry.ValidateOrgSlug(org.Slug) == nil {
-			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour {
+			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour+metricsTierGrace {
 				resSec = 86400
 				tier = "warm"
 				rollups, err = ts.HTTPMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)

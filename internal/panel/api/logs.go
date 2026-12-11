@@ -182,8 +182,11 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 		since = now.Add(-maxRetain)
 	}
 
+	// Allow a 5-minute grace window on tier cutoffs so minute-rounded 7d / 90d UI queries stay on
+	// their expected hot tier despite clock skew or network transit.
+	const metricsTierGrace = 5 * time.Minute
 	// Long-window (>7d) queries use pre-aggregated service-level 1h (<=metrics_1h_days) or 1d (<=3y) rollups.
-	if ts != nil && now.Sub(since) > metricsRetention {
+	if ts != nil && now.Sub(since) > metricsRetention+metricsTierGrace {
 		org, oerr := os.Get(ctx)
 		if oerr != nil {
 			s.writeError(w, r, oerr)
@@ -197,7 +200,7 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 		resSec := 3600
 		tier := "hot"
 		if telemetry.ValidateOrgSlug(org.Slug) == nil {
-			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour {
+			if now.Sub(since) > time.Duration(hot1hDays)*24*time.Hour+metricsTierGrace {
 				resSec = 86400
 				tier = "warm"
 				series, err = ts.ServiceMetrics1d(ctx, os.OrgID(), org.Slug, svc.ID, env.ID, since, now)
