@@ -70,4 +70,17 @@ func TestColdArchiveIncrementalMoveCopy(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dstDir, "archive", "orgs", "acme", "secret.txt")); !os.IsNotExist(err) {
 		t.Fatalf("disallowed file should not be copied")
 	}
+
+	// Symlink at destination archive path must be rejected cleanly.
+	symDst := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(symDst, "archive", "orgs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(symDst, "archive", "orgs", "acme")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncArchivesFromSource(ctx, srv.Client(), srv.URL, bearer, symDst); err == nil {
+		t.Fatal("expected SyncArchivesFromSource to reject symlink in destination archive tree")
+	}
 }

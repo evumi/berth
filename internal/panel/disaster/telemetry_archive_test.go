@@ -66,7 +66,7 @@ func seedTelemetryAndOTel(t *testing.T, dataDir, orgID, orgSlug string) {
 	coldDir := filepath.Join(dataDir, "archive", "orgs", orgSlug, "waf-events", "dt=2025-05-01")
 	must(t, os.MkdirAll(coldDir, 0o700))
 	must(t, os.WriteFile(filepath.Join(coldDir, "part-0001.parquet.berth"), []byte("encrypted-cold-payload"), 0o600))
-	must(t, os.WriteFile(filepath.Join(dataDir, "archive", "orgs", orgSlug, "manifest.json"), []byte(`{"version":1,"partitions":[]}`), 0o600))
+	must(t, os.WriteFile(filepath.Join(dataDir, "archive", "orgs", orgSlug, "manifest.json"), []byte(`{"version":1,"org_id":"`+orgID+`","org_slug":"`+orgSlug+`","partitions":[]}`), 0o600))
 }
 
 func manifestPaths(m Manifest) []string {
@@ -267,5 +267,32 @@ func TestStandaloneTelemetryArchiveForPostgres(t *testing.T) {
 	must(t, err)
 	if st.Mode().Perm() != 0o400 {
 		t.Fatalf("sealed shard perm after telemetry restore = %o, want 0400", st.Mode().Perm())
+	}
+
+	// RestoreTelemetryArchive MUST refuse while a live panel holds Lock(destDir).
+	release, err := Lock(destDir)
+	must(t, err)
+	if _, err := RestoreTelemetryArchive(ctx, arch, destDir, key, true); err == nil {
+		release()
+		t.Fatalf("expected RestoreTelemetryArchive to refuse while dataDir lock is held")
+	}
+	release()
+
+	// Overwrite restore removes stale -wal/-shm sidecars alongside replaced shards.
+	hotPath := filepath.Join(destDir, "telemetry", "orgs", "pgteam", "hot.db")
+	must(t, os.WriteFile(hotPath+"-wal", []byte("stale-wal"), 0o600))
+	must(t, os.WriteFile(hotPath+"-shm", []byte("stale-shm"), 0o600))
+	_, err = RestoreTelemetryArchive(ctx, arch, destDir, key, true)
+	must(t, err)
+	if _, err := os.Stat(hotPath + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("expected stale -wal removed on overwrite restore, err=%v", err)
+	}
+	if _, err := os.Stat(hotPath + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("expected stale -shm removed on overwrite restore, err=%v", err)
+	}
+
+	// validateTelemetryTree rejects unknown org directory not present in berth.db orgIDBySlug map.
+	if err := validateTelemetryTree(ctx, destDir, map[string]string{"other": "org_other"}); err == nil {
+		t.Fatalf("expected validateTelemetryTree to reject shard for org slug absent from berth.db")
 	}
 }

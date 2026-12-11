@@ -15,17 +15,25 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 // ArchivePath is where the old panel serves local cold Parquet archive files, read-only,
 // to the target during a panel move so cold archives transfer incrementally without bloating .bdr.
-const ArchivePath = PathPrefix + "archive"
+const (
+	ArchivePath          = PathPrefix + "archive"
+	maxArchiveIndexFiles = 16384
+	maxArchiveIndexBytes = 16 << 20
+	maxArchiveFileBytes  = 4 << 30
+	maxArchiveTotalBytes = 32 << 30
+)
 
 var (
-	archiveDayDirRe  = regexp.MustCompile(`^dt=[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+	archiveDayDirRe   = regexp.MustCompile(`^dt=[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
 	archivePartFileRe = regexp.MustCompile(`^part-[0-9]{4,8}\.parquet(\.berth)?$`)
+	archiveSHA256Re   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // ArchiveFileEntry describes one canonical local cold archive file available for pre-copy.
@@ -55,6 +63,69 @@ func validColdRelPath(rel string) bool {
 	return false
 }
 
+func rejectArchiveSymlinks(root, rel string) error {
+	cleanRoot := filepath.Clean(root)
+	if st, err := os.Lstat(cleanRoot); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return errors.New("symlinks are not allowed in cold archive path")
+	}
+	cur := cleanRoot
+	for part := range strings.SplitSeq(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return errors.New("symlinks are not allowed in cold archive path")
+		}
+	}
+	return nil
+}
+
+// loadOrgManifestIndex reads an org's manifest.json to avoid re-hashing gigabytes of sealed
+// Parquet partitions on every /index request. Returns map[relPath]ArchiveFileEntry.
+func loadOrgManifestIndex(archRoot, slug string) map[string]ArchiveFileEntry {
+	out := map[string]ArchiveFileEntry{}
+	rel := fmt.Sprintf("orgs/%s/manifest.json", slug)
+	if rejectArchiveSymlinks(archRoot, rel) != nil {
+		return out
+	}
+	f, err := os.Open(filepath.Join(archRoot, filepath.FromSlash(rel)))
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxArchiveIndexBytes+1))
+	if err != nil || int64(len(raw)) > maxArchiveIndexBytes {
+		return out
+	}
+	var mf struct {
+		Partitions []struct {
+			Dataset   string `json:"dataset"`
+			DayUTC    string `json:"day_utc"`
+			Part      string `json:"part"`
+			SizeBytes int64  `json:"size_bytes"`
+			SHA256    string `json:"sha256"`
+		} `json:"partitions"`
+	}
+	if json.Unmarshal(raw, &mf) != nil {
+		return out
+	}
+	for _, p := range mf.Partitions {
+		pRel := fmt.Sprintf("orgs/%s/%s/dt=%s/%s", slug, p.Dataset, p.DayUTC, p.Part)
+		if validColdRelPath(pRel) && p.SizeBytes >= 0 && archiveSHA256Re.MatchString(p.SHA256) {
+			out[pRel] = ArchiveFileEntry{Path: pRel, Size: p.SizeBytes, SHA256: p.SHA256}
+		}
+	}
+	return out
+}
+
 // serveArchive answers read-only cold archive listing/streaming requests for the move target.
 // Caller has already verified bearerOK(r, sc).
 func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) {
@@ -65,27 +136,61 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 	archRoot := filepath.Join(dataDir, "archive")
 	if rest == "/index" {
 		entries := []ArchiveFileEntry{}
-		if _, err := os.Lstat(archRoot); err == nil {
+		if st, err := os.Lstat(archRoot); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+			manifestCache := map[string]map[string]ArchiveFileEntry{}
+			errStop := errors.New("limit reached")
 			_ = filepath.WalkDir(archRoot, func(p string, e fs.DirEntry, walkErr error) error {
-				if walkErr != nil || e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				if r.Context().Err() != nil {
+					return r.Context().Err()
+				}
+				if walkErr != nil {
 					return nil
+				}
+				if e.Type()&os.ModeSymlink != 0 {
+					if e.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if e.IsDir() {
+					return nil
+				}
+				if len(entries) >= maxArchiveIndexFiles {
+					return errStop
 				}
 				rel, err := filepath.Rel(archRoot, p)
 				if err != nil {
 					return nil
 				}
 				slash := filepath.ToSlash(rel)
-				if !validColdRelPath(slash) {
+				if !validColdRelPath(slash) || rejectArchiveSymlinks(archRoot, slash) != nil {
 					return nil
+				}
+				info, err := os.Lstat(p)
+				if err != nil || !info.Mode().IsRegular() || info.Size() > maxArchiveFileBytes {
+					return nil
+				}
+				parts := strings.Split(slash, "/")
+				slug := parts[1]
+				if len(parts) == 5 {
+					idx, ok := manifestCache[slug]
+					if !ok {
+						idx = loadOrgManifestIndex(archRoot, slug)
+						manifestCache[slug] = idx
+					}
+					if known, ok := idx[slash]; ok && known.Size == info.Size() {
+						entries = append(entries, known)
+						return nil
+					}
 				}
 				f, err := os.Open(p)
 				if err != nil {
 					return nil
 				}
 				h := sha256.New()
-				sz, err := io.Copy(h, f)
+				sz, err := io.Copy(h, io.LimitReader(f, maxArchiveFileBytes+1))
 				_ = f.Close()
-				if err != nil {
+				if err != nil || sz > maxArchiveFileBytes {
 					return nil
 				}
 				entries = append(entries, ArchiveFileEntry{
@@ -96,13 +201,16 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 				return nil
 			})
 		}
+		if r.Context().Err() != nil {
+			return
+		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": entries})
 		return
 	}
 	rel, ok := strings.CutPrefix(rest, "/file/")
-	if !ok || !validColdRelPath(rel) {
+	if !ok || !validColdRelPath(rel) || rejectArchiveSymlinks(archRoot, rel) != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -117,11 +225,16 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 }
 
 // SyncArchivesFromSource incrementally copies local cold archive files from sourceBaseURL
-// (e.g. "https://old-panel:8080") into destDataDir/archive/, verifying SHA-256 and skipping
-// already-present identical files.
+// (e.g. "https://old-panel:8080") into destDataDir/archive/, verifying exact size and SHA-256
+// and skipping already-present identical files.
 func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBaseURL, bearer, destDataDir string) (int, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{
+			Timeout: 5 * time.Minute,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	base := strings.TrimRight(sourceBaseURL, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ArchivePath+"/index", nil)
@@ -140,25 +253,54 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("archive index status %d", resp.StatusCode)
 	}
+	rawIdx, err := io.ReadAll(io.LimitReader(resp.Body, maxArchiveIndexBytes+1))
+	if err != nil {
+		return 0, err
+	}
+	if int64(len(rawIdx)) > maxArchiveIndexBytes {
+		return 0, errors.New("cold archive index exceeds maximum size")
+	}
 	var idx struct {
 		Files []ArchiveFileEntry `json:"files"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&idx); err != nil {
+	if err := json.Unmarshal(rawIdx, &idx); err != nil {
 		return 0, err
 	}
+	if len(idx.Files) > maxArchiveIndexFiles {
+		return 0, errors.New("cold archive index exceeds maximum file count")
+	}
+
+	destRoot := filepath.Join(destDataDir, "archive")
+	var totalBytes int64
+	for _, entry := range idx.Files {
+		if !validColdRelPath(entry.Path) {
+			return 0, errors.New("invalid cold archive path from source panel")
+		}
+		if entry.Size < 0 || entry.Size > maxArchiveFileBytes || !archiveSHA256Re.MatchString(entry.SHA256) {
+			return 0, errors.New("invalid cold archive entry metadata from source panel")
+		}
+		totalBytes += entry.Size
+		if totalBytes > maxArchiveTotalBytes {
+			return 0, errors.New("cold archive transfer exceeds 32 GiB limit")
+		}
+	}
+
 	copied := 0
 	for _, entry := range idx.Files {
 		if ctx.Err() != nil {
 			return copied, ctx.Err()
 		}
-		if !validColdRelPath(entry.Path) {
-			return copied, errors.New("invalid cold archive path from source panel")
+		if err := rejectArchiveSymlinks(destRoot, entry.Path); err != nil {
+			return copied, err
 		}
-		dst := filepath.Join(destDataDir, "archive", filepath.FromSlash(entry.Path))
+		dst := filepath.Join(destRoot, filepath.FromSlash(entry.Path))
 		if existingSHA, err := sha256File(dst); err == nil && existingSHA == entry.SHA256 {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return copied, err
+		}
+		if err := rejectArchiveSymlinks(destRoot, entry.Path); err != nil {
 			return copied, err
 		}
 		freq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+ArchivePath+"/file/"+entry.Path, nil)
@@ -181,8 +323,11 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 		}
 		tmpPath := tmp.Name()
 		h := sha256.New()
-		_, copyErr := io.Copy(io.MultiWriter(tmp, h), fresp.Body)
+		n, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(fresp.Body, entry.Size+1))
 		_ = fresp.Body.Close()
+		if copyErr == nil && n != entry.Size {
+			copyErr = fmt.Errorf("cold archive size mismatch for %s: got %d want %d", entry.Path, n, entry.Size)
+		}
 		if copyErr == nil {
 			copyErr = tmp.Sync()
 		}

@@ -24,12 +24,16 @@ import (
 
 const (
 	maxArchiveFiles       = 16384
+	maxWarmStateBytes     = 1 << 20
+	maxColdManifestBytes  = 16 << 20
 	manifestKindTelemetry = "telemetry"
 )
 
 var (
 	coldDayDirRegex   = regexp.MustCompile(`^dt=[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+	coldDayUTCRegex   = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
 	coldPartFileRegex = regexp.MustCompile(`^part-[0-9]{4,8}\.parquet(\.berth)?$`)
+	sha256HexRegex    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // CreateOptions controls optional telemetry and cold archive data included in a .bdr backup.
@@ -150,8 +154,12 @@ func stageSQLiteShard(ctx context.Context, src, dst string, checkSealed bool) er
 		return err
 	}
 	if checkSealed {
-		if meta, err := telemetry.ReadShardMeta(ctx, src); err == nil && meta.Sealed {
-			return copyPrivate(src, dst)
+		// Fast-copy sealed shards ONLY when metadata is sealed, permissions are 0400,
+		// AND no lingering -wal sidecar exists (otherwise VACUUM INTO folds WAL safely).
+		if _, walErr := os.Lstat(src + "-wal"); errors.Is(walErr, os.ErrNotExist) && st.Mode().Perm() == 0o400 {
+			if meta, err := telemetry.ReadShardMeta(ctx, src); err == nil && meta.Sealed {
+				return copyPrivate(src, dst)
+			}
 		}
 	}
 	if err := snapshotDB(ctx, src, dst); err != nil {
@@ -386,22 +394,23 @@ func validateTelemetryTree(ctx context.Context, dir string, orgIDBySlug map[stri
 			switch parts[0] {
 			case "archive":
 				if len(parts) == 4 && parts[3] == "manifest.json" {
-					b, err := os.ReadFile(path)
-					if err != nil || !json.Valid(b) {
-						return fmt.Errorf("invalid cold archive manifest %s", slash)
+					if err := validateColdArchiveManifest(path, parts[2], orgIDBySlug); err != nil {
+						return fmt.Errorf("invalid cold archive manifest %s: %w", slash, err)
 					}
 				}
 				return nil
 			case "otel":
 				if parts[2] == "warm-state.json" {
-					b, err := os.ReadFile(path)
-					if err != nil || !json.Valid(b) {
-						return fmt.Errorf("invalid otel warm state %s", slash)
+					if err := validateOTelWarmState(path); err != nil {
+						return fmt.Errorf("invalid otel warm state %s: %w", slash, err)
 					}
 					return nil
 				}
 				if err := quickCheckSQLite(ctx, path); err != nil {
 					return fmt.Errorf("corrupt shard %s: %w", slash, err)
+				}
+				if parts[2] == "metrics.db" {
+					return verifyOTelMetricsOwnership(ctx, path, parts[1], orgIDBySlug)
 				}
 				if year, ok := telemetry.ParseYearFileName(parts[2]); ok {
 					return verifyShardOwnership(ctx, path, telemetry.ScopeOrg, parts[1], telemetry.ShardKindOTelStatsYear, year, orgIDBySlug)
@@ -465,8 +474,118 @@ func verifyShardOwnership(ctx context.Context, path, scope, slug, kind string, y
 		return errors.New("org telemetry shard missing org_id")
 	}
 	if orgIDBySlug != nil {
-		if expectedID, ok := orgIDBySlug[slug]; ok && meta.OrgID != expectedID {
+		expectedID, ok := orgIDBySlug[slug]
+		if !ok || meta.OrgID != expectedID {
 			return errors.New("telemetry shard org_id does not match berth.db organization")
+		}
+	}
+	return nil
+}
+
+func verifyOTelMetricsOwnership(ctx context.Context, path, slug string, orgIDBySlug map[string]string) error {
+	db, err := openReadOnlyDB(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var gotOrgID string
+	if err := db.QueryRowContext(ctx, `SELECT org_id FROM otel_meta LIMIT 1`).Scan(&gotOrgID); err != nil || gotOrgID == "" {
+		return errors.New("otel metrics shard missing otel_meta org_id")
+	}
+	if orgIDBySlug != nil {
+		expectedID, ok := orgIDBySlug[slug]
+		if !ok || gotOrgID != expectedID {
+			return errors.New("otel metrics shard org_id does not match berth.db organization")
+		}
+	}
+	return nil
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d byte limit", maxBytes)
+	}
+	return b, nil
+}
+
+func validateOTelWarmState(path string) error {
+	b, err := readBoundedFile(path, maxWarmStateBytes)
+	if err != nil {
+		return err
+	}
+	var st struct {
+		REDWatermark         int64   `json:"red_watermark"`
+		ErrorWatermark       int64   `json:"error_watermark"`
+		REDHotPrunedBefore   int64   `json:"red_hot_pruned_before"`
+		ErrorHotPrunedBefore int64   `json:"error_hot_pruned_before"`
+		REDDirtyDays         []int64 `json:"red_dirty_days"`
+		ErrorDirtyDays       []int64 `json:"error_dirty_days"`
+	}
+	return json.Unmarshal(b, &st)
+}
+
+func validateColdArchiveManifest(path, slug string, orgIDBySlug map[string]string) error {
+	b, err := readBoundedFile(path, maxColdManifestBytes)
+	if err != nil {
+		return err
+	}
+	var mf struct {
+		OrgID      string `json:"org_id"`
+		OrgSlug    string `json:"org_slug"`
+		Partitions []struct {
+			OrgID   string `json:"org_id"`
+			OrgSlug string `json:"org_slug"`
+			Dataset string `json:"dataset"`
+			DayUTC  string `json:"day_utc"`
+			Part    string `json:"part"`
+			SHA256  string `json:"sha256"`
+		} `json:"partitions"`
+	}
+	if err := json.Unmarshal(b, &mf); err != nil {
+		return err
+	}
+	if mf.OrgID == "" {
+		return errors.New("missing org_id")
+	}
+	if mf.OrgSlug != "" && mf.OrgSlug != slug {
+		return errors.New("org_slug mismatch")
+	}
+	if orgIDBySlug != nil {
+		expectedID, ok := orgIDBySlug[slug]
+		if !ok || mf.OrgID != expectedID {
+			return errors.New("org_id does not match berth.db organization")
+		}
+	}
+	for _, p := range mf.Partitions {
+		if p.OrgID != mf.OrgID {
+			return errors.New("partition org_id mismatch")
+		}
+		if p.OrgSlug != "" && p.OrgSlug != slug {
+			return errors.New("partition org_slug mismatch")
+		}
+		if p.Dataset != "otel-traces" && p.Dataset != "waf-events" {
+			return errors.New("invalid partition dataset")
+		}
+		if !coldDayUTCRegex.MatchString(p.DayUTC) {
+			return errors.New("invalid partition day_utc")
+		}
+		if _, err := time.Parse("2006-01-02", p.DayUTC); err != nil {
+			return errors.New("invalid partition calendar day_utc")
+		}
+		if !coldPartFileRegex.MatchString(p.Part) {
+			return errors.New("invalid partition filename")
+		}
+		if !sha256HexRegex.MatchString(p.SHA256) {
+			return errors.New("invalid partition sha256")
 		}
 	}
 	return nil
@@ -537,6 +656,13 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return m, err
 	}
+	// Refuse restoring telemetry shards while a live panel process holds dataDir's lock.
+	releaseLock, err := Lock(dataDir)
+	if err != nil {
+		return m, fmt.Errorf("cannot restore telemetry while berth-panel is running: %w", err)
+	}
+	defer releaseLock()
+
 	stage, err := os.MkdirTemp(dataDir, ".berth-tel-restore-")
 	if err != nil {
 		return m, err
@@ -636,8 +762,11 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 	if err := syncTree(stage); err != nil {
 		return m, err
 	}
-	if !overwrite {
-		for _, f := range m.Files {
+	for _, f := range m.Files {
+		if err := rejectSymlinkComponents(dataDir, f.Path); err != nil {
+			return m, err
+		}
+		if !overwrite {
 			target := filepath.Join(dataDir, filepath.FromSlash(f.Path))
 			if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 				return m, fmt.Errorf("telemetry target already exists: %s (pass --overwrite to replace)", f.Path)
@@ -646,14 +775,20 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 	}
 	// Publish staged files into dataDir atomically per file.
 	for _, f := range m.Files {
+		if err := rejectSymlinkComponents(dataDir, f.Path); err != nil {
+			return m, err
+		}
 		src := filepath.Join(stage, filepath.FromSlash(f.Path))
 		dst := filepath.Join(dataDir, filepath.FromSlash(f.Path))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return m, err
 		}
 		if overwrite {
-			// Sealed shards are 0400; make writable only if removing prior file on platforms that care.
+			// Sealed shards are 0400; make writable before replacing, and remove any stale
+			// WAL/SHM sidecars so SQLite never replays old WAL frames over the restored file.
 			_ = os.Chmod(dst, 0o600)
+			_ = os.Remove(dst + "-wal")
+			_ = os.Remove(dst + "-shm")
 			_ = os.Remove(dst)
 		}
 		if err := os.Rename(src, dst); err != nil {

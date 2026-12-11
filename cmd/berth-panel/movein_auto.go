@@ -310,8 +310,8 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 
 	// The old panel stops at the switch and comes back retired, serving its final snapshot.
 	a.status(stepWaiting, nil)
-	// Meanwhile the old registry's images are copied here, so the switch only leaves what is
-	// built from now on. The copy stops when the final snapshot is here.
+	// Meanwhile the old registry's images and any local cold telemetry archives are pre-copied
+	// here, so the switch only leaves the final delta. Both stop when the final snapshot is here.
 	copyCtx, stopCopy := context.WithCancel(ctx)
 	copied := make(chan struct{})
 	go func() {
@@ -319,6 +319,7 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 		if a.registry != nil {
 			a.copyRegistry(copyCtx, b, bearer, filepath.Join(a.path(standbyDir), "ca"), "prep", true, time.Now().Add(a.wait))
 		}
+		a.syncColdArchives(copyCtx, "prep", bearer, a.path(standbyDir))
 	}()
 	err = a.restore(ctx, "final", bearer, key, final, time.Now().Add(a.wait))
 	stopCopy()
@@ -326,6 +327,15 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("final snapshot: %w", err)
 	}
+	// Seed final/archive from any pre-copied standby archives, then pull the final delta.
+	standbyArch := filepath.Join(a.path(standbyDir), "archive")
+	finalArch := filepath.Join(final, "archive")
+	if _, serr := os.Stat(standbyArch); serr == nil {
+		if _, ferr := os.Stat(finalArch); errors.Is(ferr, os.ErrNotExist) {
+			_ = os.Rename(standbyArch, finalArch)
+		}
+	}
+	a.syncColdArchives(ctx, "final", bearer, final)
 	if err := os.WriteFile(filepath.Join(final, moveInMarker), []byte(b.MoveID+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -423,6 +433,20 @@ func (a *autoMoveIn) restore(ctx context.Context, stage, bearer string, key []by
 	}
 	_, err = disaster.Restore(ctx, tmp.Name(), dest, key)
 	return err
+}
+
+func (a *autoMoveIn) syncColdArchives(ctx context.Context, stage, bearer, destDir string) {
+	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	for _, base := range a.sources(stage) {
+		n, err := panelmove.SyncArchivesFromSource(syncCtx, nil, base, bearer, destDir)
+		if err == nil {
+			if n > 0 {
+				fmt.Fprintf(a.out, "panel move-in: synced %d cold archive file(s) (%s)\n", n, stage)
+			}
+			return
+		}
+	}
 }
 
 // fetch tries every old panel address until deadline: after the switch the public address may
