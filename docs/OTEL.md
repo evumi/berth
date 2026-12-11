@@ -61,13 +61,15 @@ Telemetry is stored exclusively outside `berth.db`, lazily created per organizat
 
 ```text
 <DataDir>/otel/<org-slug>/
-  traces.db     # otel_meta, acked_batches, trace_summaries, trace_spans, trace_usage
-  metrics.db    # otel_meta, acked_batches, service_red_1m (7d), service_red_1h (up to 90d), metric_usage
-  errors.db     # otel_meta, error_issues, error_issue_buckets_1m (7d), error_issue_buckets_1h (90d), error_usage
+  traces.db       # otel_meta, acked_batches, trace_summaries, trace_spans, trace_usage
+  metrics.db      # otel_meta, acked_batches, service_red_1m (7d), service_red_1h (up to 90d), metric_usage
+  errors.db       # otel_meta, error_issues, error_issue_buckets_1m (7d), error_issue_buckets_1h (90d), error_usage
+  stats-<YYYY>.db # yearly warm daily rollups (service_red_1d, error_buckets_1d; up to 3 years / 1095d; prior years sealed 0400)
+  warm-state.json # atomic watermark + dirty-day state (zero schema page overhead in metrics.db/traces.db)
 ```
 
 - **Isolation and handle pool (`internal/panel/otelstore`)**: `Org.Slug` is immutable (`^[a-z0-9][a-z0-9-]{0,62}$`), every open verifies `otel_meta.org_id == orgID` (`ErrOrgMismatch` on mismatch), and deleting an org removes `<DataDir>/otel/<org-slug>/`. An LRU pool bounds open org handle sets to `32` and checkpoints/closes idle handles after `5 minutes`.
-- **Dual-trigger FIFO retention (defaults: `90` days, `100 MB` per org)**: `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `auto_vacuum = INCREMENTAL`, `busy_timeout = 5000`. A `5`-minute background sweep (plus async triggers at `90%` capacity) deletes expired rows (`1m` RED and `1m` error buckets > `7d`, traces, error issues, and `1h` buckets > `retention_days`), then evicts oldest traces down to an `85%` watermark if `traces.db + metrics.db + errors.db` (including `-wal`) exceeds `max_storage_mb_per_org` while protecting `metrics.db` up to `20%` of the budget, finishing with `PRAGMA incremental_vacuum` and `PRAGMA wal_checkpoint(TRUNCATE)`.
+- **Dual-trigger FIFO hot retention + 3-year Rollup-Before-Prune warm retention**: `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `auto_vacuum = INCREMENTAL`, `busy_timeout = 5000`. Before pruning hot rows (`retention_days` `1–90`, `max_storage_mb_per_org` default `100 MB`), `PruneOrgWithWarm` rolls completed UTC days into `stats-<YYYY>.db` (retained `warm_retention_days`, `30–1095`, default `365`), seals prior years (`VACUUM` + `chmod 0400`), and deletes expired year files cleanly. `QueryRED` auto-routes across `1m`, `1h`, and `1d` warm shards (up to `3y`). When Step 2 cold Parquet archiving is enabled for `otel-traces` (`overflow_policy=pause_prune`), hot trace pruning also honors the verified cold archive watermark before deleting raw traces.
 
 ## Lightweight Error Tracking
 
@@ -82,7 +84,7 @@ Built directly on top of `berth-otel` ingestion without requiring a separate SDK
 1. **Platform plugin** (`/o/$org/plugins?plugin=otel`): global toggle, per-node CPU (`1–16`) and memory (`64–4096` MiB), default per-org `retention_days` (`1–90`) and `max_storage_mb_per_org` (`32–102400`), bridge `grpc_port`, node health/RSS table, and per-org storage usage breakdown.
 2. **Project capability & Project `OTEL` tab**: toggle `otel` in Project Settings → Capabilities; opens `/o/$org/projects/$project/otel` with **Services overview**, **Errors**, **Cross-service traces**, **Interactive service map** (`OTelServiceMapView`), **Export targets**, and **SDK quickstart**.
 3. **Service settings `OTEL` tab** (`/o/$org/services/$service/settings?tab=otel`): mode (`auto`/`on`/`off`), `service_name`, `protocol`, `signals`, sampling ratios, `slow_threshold_ms`, `include_previews`, `edge_tracing`, `browser_rum` / `browser_allowed_origins`, owner-only `moejs` hook `ScriptVersion` IDs (`jsv_*`), and live masked `OTEL_*` environment preview.
-4. **Service `OTEL` tab** (`/o/$org/services/$service/otel`): RED trend charts (`15m`–`90d`), Top Operations table, **Errors** triage tab, trace explorer, and Span Waterfall drawer (with one-click **Open logs** filtered by `trace_id` and optional external trace jump). Organization export destinations and storage usage live under **Organization settings → Log drains** (`/o/$org/settings/log-drains`).
+4. **Service `OTEL` tab** (`/o/$org/services/$service/otel`): RED trend charts (`15m`–`3y`), Top Operations table, **Errors** triage tab, trace explorer (plus archived cold Parquet partition export/lookup when enabled), and Span Waterfall drawer (with one-click **Open logs** filtered by `trace_id` and optional external trace jump). Organization export destinations and storage usage live under **Organization settings → Log drains** (`/o/$org/settings/log-drains`).
 
 ## Low-frequency `moejs` hooks, alerts, log correlation and `berth.json`
 

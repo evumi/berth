@@ -1,6 +1,6 @@
 # Berth 3 年冷热分层统计存储与灾备集成设计方案
 
-> **状态**：Proposal（待确认后按 Phase 1–4 分阶段实施）
+> **状态**：Implemented（Phase 1–4 均已实现并交付，等待代码审查）
 > **目标**：在不引入 CGO / DuckDB 依赖的前提下，将 Berth 全量内置分析与监控统计的保留期扩展至最长 **3 年（1095 天）**，与 `berth.db` 物理分离，提供热/温/冷三层存储，并完整纳入控制面灾备（`.bdr`）、恢复演练与面板迁移（`panelmove`）。
 > **相关文档**：[ARCHITECTURE.md](../ARCHITECTURE.md)、[API.md](../API.md)、[OTEL.md](../OTEL.md)、[RECOVERY.md](../RECOVERY.md)、[POSTGRES.md](../POSTGRES.md)、[IDLE-FOOTPRINT.md](../IDLE-FOOTPRINT.md)、[AGENTS.md](../../AGENTS.md)
 

@@ -7495,6 +7495,38 @@ protobuf imports:
   and adds `otel_error_rate`, `otel_p95_latency`, `otel_dropped`, `error_new`, and `error_spike`
   alert rules. See [OTEL.md](OTEL.md) for the complete architecture, storage layout, and workflow.
 
+## Tiered telemetry storage (hot / warm 3-year / cold Parquet)
+
+High-frequency telemetry and analytics are physically isolated from `berth.db` (and PostgreSQL
+control-plane databases) under `--data-dir`, keeping `CGO_ENABLED=0` static compilation and
+bounded panel memory:
+
+- **Hot working DBs (`internal/panel/telemetry`, `internal/panel/otelstore`)**:
+  `<DataDir>/telemetry/system/hot.db` (node metrics `1m`/`1h`) and
+  `<DataDir>/telemetry/orgs/<org-slug>/hot.db` (edge traffic hourly, service metrics `1m`/`1h`,
+  HTTP metrics `1m`/`1h`, WAF events) use SQLite WAL (`synchronous=NORMAL`, LRU handle pool
+  capped at 32 orgs / 5-minute idle TTL). On startup, `telemetry.Manager.BackfillFromMainStore`
+  performs a one-time non-blocking backfill from legacy `berth.db` / PostgreSQL tables and
+  records `telemetry.migrated_v1` in `system_settings`.
+- **Warm 3-year yearly shards (`stats-<YYYY>.db`)**: completed UTC days roll up into yearly
+  SQLite shards under `<DataDir>/telemetry/{system,orgs/<org-slug>}/stats-<YYYY>.db` and
+  `<DataDir>/otel/<org-slug>/stats-<YYYY>.db` (up to `1095` days / 3 years). Every shard stores
+  `telemetry_meta` (`scope`, `org_id`, `shard_kind`, `shard_year`, `sealed`). Prior years seal
+  past Jan 1 + 24h (`VACUUM`, `journal_mode=DELETE`, `chmod 0400`) and open with `immutable=1`;
+  expired years are removed cleanly via `os.Remove`. Warm shards are included by default in
+  `.bdr` v2 backups and `panelmove`, and have dedicated `berth-panel telemetry-backup` /
+  `telemetry-restore` commands for PostgreSQL panels.
+- **Optional Cold Parquet archives (`internal/panel/coldarchive`)**: when enabled under Platform
+  Settings → Telemetry storage (`mode`: `local`, `s3`, or `s3_only`), completed UTC days of raw
+  `otel-traces` and `waf-events` stream via pure-Go `parquet-go` (Zstd, 4,096 rows/RowGroup)
+  into `<DataDir>/archive/orgs/<org-slug>/<dataset>/dt=YYYY-MM-DD/part-NNNN.parquet[.berth]`
+  with optional XChaCha20-Poly1305 encryption (`disaster.NewEncryptedWriter`, data key sealed
+  under `secrets.Box` in `system_settings`), atomic per-org `manifest.json`, Archive-Before-Prune
+  watermarks (`pause_prune` compliance mode), incremental S3/R2 sync, `panelmove` pre-copy
+  (`/api/v1/panel-move/archive/`), `berth-panel archive status|export|sync-down`, and org-scoped
+  Parquet download + single-day `trace_id`/`request_id` lookup APIs. See
+  [proposals/tiered-telemetry-storage.md](proposals/tiered-telemetry-storage.md).
+
 ## PostgreSQL store (optional)
 
 SQLite stays the default: `berth.db` in the data directory, WAL, `synchronous=FULL`. With

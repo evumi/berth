@@ -7,4 +7,4 @@ final contracts are merged into `docs/ARCHITECTURE.md` and `docs/API.md`.
 |---|---|---|
 | [Regional platform services and databases](regional-platform-services.md) | Region-local KV/Queues/Object Storage cells and nearest read-replica selection | Partially implemented (Valkey regional cells shipped; remaining phases open) |
 | [Unified cloud compute lifecycle & GitHub Actions runners](cloud-compute-and-gh-runners.md) | Pluggable multi-cloud VM provisioning/reaping (GCP, Vultr, AWS, Hetzner, OCI) with cost-first GitHub Actions runners | Implemented (full M1–M4, Web UI, CLI/MCP & production hardening shipped) |
-| [3-year tiered telemetry storage & backup integration](tiered-telemetry-storage.md) | Hot/warm/cold storage separated from `berth.db` (up to 3-year daily SQLite shards + Parquet cold archive) with `.bdr` DR & `panelmove` integration | Proposed |
+| [3-year tiered telemetry storage & backup integration](tiered-telemetry-storage.md) | Hot/warm/cold storage separated from `berth.db` (up to 3-year daily SQLite shards + Parquet cold archive) with `.bdr` DR & `panelmove` integration | Implemented |
