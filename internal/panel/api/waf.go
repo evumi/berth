@@ -341,6 +341,10 @@ func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
 		e  error
 	)
 	os := s.org(r)
+	if _, err := os.Project(r.Context(), f.ProjectID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
 		if f.EnvironmentID != "" {
 			if env, err := os.Environment(r.Context(), f.EnvironmentID); err != nil || env.ProjectID != f.ProjectID {
@@ -354,7 +358,12 @@ func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if org, oerr := os.Get(r.Context()); oerr == nil && telemetry.ValidateOrgSlug(org.Slug) == nil {
+		org, oerr := os.Get(r.Context())
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
 			es, e = s.d.Telemetry.TelemetryStore().WAFEvents(r.Context(), os.OrgID(), org.Slug, f)
 			if e == nil && !s.d.Telemetry.IsMigrated() && len(es) == 0 {
 				if legacy, lerr := os.WAFEvents(r.Context(), f); lerr == nil {
@@ -382,12 +391,21 @@ func (s *server) getWAFStats(w http.ResponseWriter, r *http.Request) {
 	}
 	os := s.org(r)
 	projID := chi.URLParam(r, "project")
+	if _, err := os.Project(r.Context(), projID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	var (
 		v core.WAFStats
 		e error
 	)
 	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
-		if org, oerr := os.Get(r.Context()); oerr == nil && telemetry.ValidateOrgSlug(org.Slug) == nil {
+		org, oerr := os.Get(r.Context())
+		if oerr != nil {
+			s.writeError(w, r, oerr)
+			return
+		}
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
 			v, e = s.d.Telemetry.TelemetryStore().WAFStats(r.Context(), os.OrgID(), org.Slug, projID)
 			if e == nil && !s.d.Telemetry.IsMigrated() && v.Total == 0 {
 				if legacy, lerr := os.WAFStats(r.Context(), projID); lerr == nil {

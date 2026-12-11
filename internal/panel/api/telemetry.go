@@ -87,6 +87,10 @@ func (s *server) putPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) listOrgTelemetryArchives(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if s.isProjectScoped(r) {
+		s.writeError(w, r, forbidden("project-scoped tokens cannot access org-wide telemetry archives"))
+		return
+	}
 	if s.d.ColdArchive == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []core.ColdArchivePartition{}})
 		return
@@ -114,6 +118,10 @@ func (s *server) listOrgTelemetryArchives(w http.ResponseWriter, r *http.Request
 
 func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if s.isProjectScoped(r) {
+		s.writeError(w, r, forbidden("project-scoped tokens cannot export org-wide telemetry archives"))
+		return
+	}
 	if s.d.ColdArchive == nil {
 		s.writeError(w, r, unavailable("cold telemetry archive"))
 		return

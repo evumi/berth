@@ -309,6 +309,8 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			"PUT /orgs/{org}/static-storage",
 			"DELETE /orgs/{org}/static-storage",
 			"GET /orgs/{org}/otel-destinations",
+			"GET /orgs/{org}/telemetry/archives",
+			"POST /orgs/{org}/telemetry/archives/export",
 			"GET /orgs/{org}/release-policy",
 			"GET /orgs/{org}/approvals",
 			"GET /orgs/{org}/shared-databases",

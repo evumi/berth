@@ -299,4 +299,54 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 	}); r.status != http.StatusNotFound {
 		t.Fatalf("orgB export orgA day = %d, want 404", r.status)
 	}
+	// Hard Rule #2: cross-org WAF events and stats must 404 even with TelemetryStore enabled.
+	if r := cOther.do(http.MethodGet, "/orgs/"+orgB.ID+"/projects/"+w.project+"/waf/events", nil); r.status != http.StatusNotFound {
+		t.Fatalf("cross-tenant waf events = %d, want 404", r.status)
+	}
+	if r := cOther.do(http.MethodGet, "/orgs/"+orgB.ID+"/projects/"+w.project+"/waf/stats", nil); r.status != http.StatusNotFound {
+		t.Fatalf("cross-tenant waf stats = %d, want 404", r.status)
+	}
+
+	// 10. RBAC isolation: selected_projects member and org viewer cannot export org-wide archives,
+	// and selected_projects member gets 404 on unauthorized project WAF events/stats.
+	var proj2 struct {
+		Project core.Project `json:"project"`
+	}
+	w.owner.must(201, http.MethodPost, "/orgs/"+w.orgA+"/projects", map[string]any{"name": "Project Two", "slug": "proj-two"}, &proj2)
+
+	h.createUser("scoped-member@example.com", "correct-horse-battery-staple")
+	w.owner.must(201, http.MethodPost, "/orgs/"+w.orgA+"/members", map[string]any{
+		"email":        "scoped-member@example.com",
+		"role":         "member",
+		"access_scope": "selected_projects",
+	}, nil)
+	cScoped := h.login("scoped-member@example.com", "correct-horse-battery-staple")
+	if r := cScoped.do(http.MethodGet, "/orgs/"+w.orgA+"/telemetry/archives", nil); r.status != http.StatusForbidden {
+		t.Fatalf("selected_projects GET telemetry/archives = %d, want 403", r.status)
+	}
+	if r := cScoped.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/archives/export", map[string]any{
+		"dataset": "waf-events",
+		"day_utc": dayUTC,
+	}); r.status != http.StatusForbidden {
+		t.Fatalf("selected_projects POST telemetry/archives/export = %d, want 403", r.status)
+	}
+	if r := cScoped.do(http.MethodGet, "/orgs/"+w.orgA+"/projects/"+proj2.Project.ID+"/waf/events", nil); r.status != http.StatusNotFound {
+		t.Fatalf("selected_projects unauthorized project waf events = %d, want 404", r.status)
+	}
+	if r := cScoped.do(http.MethodGet, "/orgs/"+w.orgA+"/projects/"+proj2.Project.ID+"/waf/stats", nil); r.status != http.StatusNotFound {
+		t.Fatalf("selected_projects unauthorized project waf stats = %d, want 404", r.status)
+	}
+
+	h.createUser("org-viewer@example.com", "correct-horse-battery-staple")
+	w.owner.must(201, http.MethodPost, "/orgs/"+w.orgA+"/members", map[string]any{
+		"email": "org-viewer@example.com",
+		"role":  "viewer",
+	}, nil)
+	cViewer := h.login("org-viewer@example.com", "correct-horse-battery-staple")
+	if r := cViewer.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/archives/export", map[string]any{
+		"dataset": "waf-events",
+		"day_utc": dayUTC,
+	}); r.status != http.StatusForbidden {
+		t.Fatalf("org viewer POST telemetry/archives/export = %d, want 403", r.status)
+	}
 }
