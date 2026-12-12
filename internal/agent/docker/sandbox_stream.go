@@ -645,9 +645,14 @@ func execSafeTarExtract(ctx context.Context, cli ExecClient, containerID, user, 
 }
 
 func execStreamOutLimited(ctx context.Context, cli ExecClient, containerID, user string, argv []string, dst io.Writer, maxBytes int64, red *redact.Redactor) (int64, error) {
+	env := []string{systemExecPath}
+	if len(argv) > 0 && (argv[0] == "tar" || argv[0] == "find") {
+		// Sandbox variables must not make an export follow symlinks or run hooks.
+		env = append(env, "TAR_OPTIONS=", "LC_ALL=C")
+	}
 	cr, err := cli.ExecCreate(ctx, containerID, client.ExecCreateOptions{
 		User:         user,
-		Env:          []string{systemExecPath},
+		Env:          env,
 		Cmd:          argv,
 		AttachStdout: true,
 		AttachStderr: true,

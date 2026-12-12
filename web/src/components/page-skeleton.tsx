@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { useRouterState } from '@tanstack/react-router'
+import { useHydrated, useRouterState } from '@tanstack/react-router'
 import { LoadingSkeleton } from './loading'
 import { AnalyticsSkeleton, ConfigEditorSkeleton, EditorSkeleton, ResourceGridSkeleton, SkeletonTabs } from './loading-skeleton'
 import { SettingsSkeleton } from './settings-skeleton'
@@ -12,6 +12,8 @@ import { Skeleton } from './ui/feedback'
  * switches never pay synchronous getBoundingClientRect/getComputedStyle layout work.
  */
 export function RouteSkeleton({ immediate = false }: { immediate?: boolean } = {}) {
+  // The SPA is prerendered once at '/'. Match its first frame even on deep links.
+  const hydrated = useHydrated()
   const path = useRouterState({ select: (state) => state.location.pathname })
   const [mounted, setMounted] = React.useState(() => immediate || typeof window === 'undefined')
   React.useEffect(() => {
@@ -22,7 +24,7 @@ export function RouteSkeleton({ immediate = false }: { immediate?: boolean } = {
   if (!mounted) return null
   return (
     <div className={immediate ? 'min-w-0 [animation:skeleton-appear_1ms_300ms_backwards]' : 'min-w-0 [animation:skeleton-appear_1ms_150ms_backwards]'}>
-      <RouteSkeletonContent path={path} />
+      <RouteSkeletonContent path={hydrated ? path : '/'} />
     </div>
   )
 }

@@ -123,7 +123,7 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
 	switch req.Mode {
 	case "", "rebuild":
-		if svc.Kind == core.ServiceKindStatic && svc.Source.RepoURL == "" {
+		if svc.IsUploadStatic() {
 			s.writeError(w, r, invalid("source.repo_url", "This static site has no Git repository configured. Deploy a local directory with 'berth deploy --service <id> --dir ./dist' or connect a repository."))
 			return
 		}
@@ -244,7 +244,7 @@ func (s *server) rollbackDeployment(w http.ResponseWriter, r *http.Request) {
 		StaticBundleSize: target.StaticBundleSize, StaticFileCount: target.StaticFileCount,
 		StaticStorageBackend: target.StaticStorageBackend, StaticStorageKey: target.StaticStorageKey,
 		StaticRulesJSON: target.StaticRulesJSON,
-		CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
+		CreatedBy:       s.user(r).ID, OverrideReason: req.OverrideReason}
 	if err := s.enqueue(r, os, d); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -477,7 +477,7 @@ func (s *server) streamDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var replay []byte
-	if !d.Status.Terminal() {
+	if !d.Status.Terminal() || d.StaticBundleID != "" {
 		if replay, err = os.BuildLog(ctx, id); err != nil && !errors.Is(err, core.ErrNotFound) {
 			s.writeError(w, r, err)
 			return
@@ -488,10 +488,10 @@ func (s *server) streamDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if es.send("status", statusEvent(d.Status, d.Error)) != nil || d.Status.Terminal() {
+	if es.send("status", statusEvent(d.Status, d.Error)) != nil {
 		return
 	}
-	if len(replay) > 0 && es.send("build_log", map[string]string{"chunk": string(replay)}) != nil {
+	if len(replay) > 0 && es.send("build_log", map[string]string{"chunk": string(replay)}) != nil || d.Status.Terminal() {
 		return
 	}
 	s.pump(ctx, es, updates, func(u core.DeployUpdate) (bool, error) {

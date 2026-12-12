@@ -1,3 +1,5 @@
+import { StaticAnalyticsFields } from '@/components/static-site/traffic'
+import { NewStaticSiteDialog } from '@/components/static-site/new-static-dialog'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
@@ -43,11 +45,10 @@ export const Route = createFileRoute('/o/$org/projects/$project/new')({
   component: Wizard,
 })
 
-type SourceKind = 'git' | 'image' | 'static' | 'template'
+type SourceKind = 'git' | 'image' | 'template'
 
 const defaults = {
   sourceType: 'git' as SourceKind,
-  staticSourceMode: 'git' as 'git' | 'cli',
   staticConfig: defaultStaticForm(),
   // 'github': a repository of the org's GitHub App installations or Git connections (push deploys);
   // 'url': any public https repository (manual deploys).
@@ -134,6 +135,7 @@ function Wizard() {
   const orgSlug = me.orgs.find((m) => m.org.id === org)?.org.slug ?? org
   const [step, setStep] = React.useState(0)
   const [submitError, setSubmitError] = React.useState<unknown>(null)
+  const [staticOpen, setStaticOpen] = React.useState(false)
   const [functionOpen, setFunctionOpen] = React.useState(false)
   const services = useQuery(q.services(org, project))
   const existingWorker = services.data?.items.find((service) => service.source.type === 'worker')
@@ -155,7 +157,11 @@ function Wizard() {
       // The service exists from here on: later failures are reported on its page, since
       // retrying this form would only hit "name already taken".
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
-      if ((value.kind === 'static' || value.sourceType === 'static') && value.staticConfig.storageBackend === 'internal_s3') {
+      if (svc.kind === 'static') {
+        void qc.invalidateQueries({ queryKey: qk.artifacts(org) })
+        void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      }
+      if (value.kind === 'static' && value.staticConfig.storageBackend === 'internal_s3') {
         void qc.invalidateQueries({ queryKey: ['org', org, 'project', project, 'storage'] })
         void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) })
       }
@@ -166,8 +172,7 @@ function Wizard() {
         toastError(t, e)
         return go()
       }
-      const isCliStatic = value.sourceType === 'static' && value.staticSourceMode === 'cli'
-      if (deploy && !isCliStatic && prod) {
+      if (deploy && prod) {
         try {
           await api.deploy(org, svc.id, { environment_id: prod.id })
         } catch (e) {
@@ -177,7 +182,7 @@ function Wizard() {
           return go()
         }
       }
-      toast(deploy && !isCliStatic ? t.wizard.created : t.wizard.createdOnly)
+      toast(deploy ? t.wizard.created : t.wizard.createdOnly)
       go()
     },
   })
@@ -188,7 +193,7 @@ function Wizard() {
   const connId = source === 'github' ? '' : source
   const connection = connections.find((c) => c.id === connId)
   const connRepos = useQuery({ ...q.gitRepos(org, connId), enabled: !!connId && connection?.status !== 'error' })
-  const showGitPicker = v.sourceType === 'git' || (v.sourceType === 'static' && v.staticSourceMode === 'git')
+  const showGitPicker = v.sourceType === 'git'
   const useGitHubRepo = showGitPicker && v.gitMode === 'github' && !!source
   const hasPicker = hasInstallations || connections.length > 0
   const pickerRepos: (PickerRepo & { clone_url: string })[] = connId ? (connRepos.data ?? []) : ghRepos
@@ -212,13 +217,10 @@ function Wizard() {
     if (pick !== v.registryCredential) form.setFieldValue('registryCredential', pick)
   }, [usableCredentials, v.registryCredential, credentialChosen, imageChecked, registry.data?.public, form])
 
-  const isStatic = v.kind === 'static' || v.sourceType === 'static'
-  const isCliStatic = v.sourceType === 'static' && v.staticSourceMode === 'cli'
+  const isStatic = v.kind === 'static'
   const step1Valid =
     RE.serviceName.test(v.name) &&
-    (isCliStatic
-      ? true
-      : showGitPicker
+    (showGitPicker
         ? (useGitHubRepo ? v.repoId > 0 : RE.repoUrl.test(v.repoUrl.trim())) && !!v.branch.trim()
         : v.sourceType === 'image'
           ? RE.image.test(v.image.trim())
@@ -235,7 +237,7 @@ function Wizard() {
   function goNext() {
     if (step === 0) {
       // Touch fields so their errors show.
-      const fieldsToTouch = isCliStatic ? (['name'] as const) : (['name', showGitPicker ? 'repoUrl' : 'image'] as const)
+      const fieldsToTouch = (['name', showGitPicker ? 'repoUrl' : 'image'] as const)
       for (const f of fieldsToTouch) form.setFieldMeta(f, (m) => ({ ...m, isTouched: true }))
       if (useGitHubRepo) setRepoTouched(true)
       if (!step1Valid) return
@@ -309,13 +311,8 @@ function Wizard() {
                         hint={t.wizard.sourceImageHint}
                       />
                       <SourceChoice
-                        active={f.state.value === 'static'}
-                        onClick={() => {
-                          f.handleChange('static')
-                          form.setFieldValue('kind', 'static')
-                          form.setFieldValue('port', '0')
-                          form.setFieldValue('public', true)
-                        }}
+                        active={false}
+                        onClick={() => setStaticOpen(true)}
                         icon={<Globe className="size-4" />}
                         title={t.staticSite.wizardCardTitle}
                         hint={t.staticSite.wizardCardHint}
@@ -361,47 +358,6 @@ function Wizard() {
                     </Link>
                   </Button>
                 </div>
-
-                {v.sourceType === 'static' && (
-                  <div className="flex flex-col gap-3">
-                    <div className="text-sm font-medium text-title">{t.staticSite.sourceModeLabel}</div>
-                    <form.Field name="staticSourceMode">
-                      {(f) => (
-                        <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
-                          {(['git', 'cli'] as const).map((mode) => {
-                            const active = f.state.value === mode
-                            return (
-                              <button
-                                key={mode}
-                                type="button"
-                                role="radio"
-                                aria-checked={active}
-                                onClick={() => f.handleChange(mode)}
-                                className={cn(
-                                  'flex items-start gap-2.5 rounded-md border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
-                                  active && 'border-primary bg-fill-weak hover:border-primary',
-                                )}
-                              >
-                                <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
-                                  {active && <span className="size-2 rounded-full bg-primary" />}
-                                </span>
-                                <span>
-                                  <span className="block text-sm font-medium text-title">
-                                    {mode === 'git' ? t.staticSite.sourceModeGit : t.staticSite.sourceModeCli}
-                                  </span>
-                                  <span className="mt-0.5 block font-desc text-xs text-description">
-                                    {mode === 'git' ? t.staticSite.sourceModeGitHint : t.staticSite.sourceModeCliHint}
-                                  </span>
-                                </span>
-                              </button>
-                            )
-                          })}
-                        </div>
-                      )}
-                    </form.Field>
-                    {v.staticSourceMode === 'cli' && <Callout tone="info">{t.staticSite.cliHint}</Callout>}
-                  </div>
-                )}
 
                 {showGitPicker && <GitHubReturnCallout returned={returned} />}
                 {showGitPicker && useGitHubRepo && (
@@ -660,7 +616,7 @@ function Wizard() {
                   </SummaryRow>
                   <SummaryRow label={t.wizard.confirmSource}>
                     <span className="inline-flex min-w-0 items-center gap-1.5">
-                      {isCliStatic ? (
+                      {isStatic ? (
                         <Globe className="size-3.5 shrink-0" />
                       ) : showGitPicker ? (
                         <GitHubMark className="size-3.5 shrink-0" />
@@ -668,9 +624,7 @@ function Wizard() {
                         <Box className="size-3.5 shrink-0" />
                       )}
                       <Mono className="truncate">
-                        {isCliStatic
-                          ? 'berth deploy --dir'
-                          : showGitPicker
+                        {showGitPicker
                             ? `${useGitHubRepo ? v.repoFullName : v.repoUrl.replace(/^https:\/\//, '')} @ ${v.branch}`
                             : v.image}
                       </Mono>
@@ -721,9 +675,11 @@ function Wizard() {
                           projectId={project}
                           value={f.state.value}
                           onChange={(sc) => f.handleChange(sc)}
-                          showBuildFields={!isCliStatic}
+                          showBuildFields
                           idPrefix="wizard-static"
                         />
+                        <StaticAnalyticsFields org={org} project={project} value={f.state.value.artifact.autoEvumi}
+                          onChange={(autoEvumi) => f.handleChange({ ...f.state.value, artifact: { ...f.state.value.artifact, autoEvumi } })} />
                       </div>
                     )}
                   </form.Field>
@@ -750,7 +706,7 @@ function Wizard() {
                   {t.common.skip}
                 </Button>
               )}
-              {step === 2 && !isCliStatic && (
+              {step === 2 && (
                 <Button type="button" variant="outline" onClick={() => void form.handleSubmit({ deploy: false })} disabled={submitting}>
                   {t.wizard.createOnly}
                 </Button>
@@ -763,13 +719,14 @@ function Wizard() {
               ) : (
                 <Button type="submit" variant="primary" loading={submitting}>
                   {!submitting && <Rocket />}
-                  {submitting ? t.wizard.deploying : isCliStatic ? t.staticSite.createStaticBtn : t.wizard.deploy}
+                  {submitting ? t.wizard.deploying : t.wizard.deploy}
                 </Button>
               )}
             </div>
           </div>
         </Card>
       </form>
+      <NewStaticSiteDialog org={org} project={project} open={staticOpen} onOpenChange={setStaticOpen} />
       <NewFunctionDialog org={org} project={project} open={functionOpen} onOpenChange={setFunctionOpen} />
     </div>
   )
@@ -777,25 +734,21 @@ function Wizard() {
 
 /** `from`: '' (a typed URL), 'github' (a GitHub App repository) or a Git connection's id. */
 function toInput(v: Values, from: string): CreateServiceInput {
-  const isStatic = v.kind === 'static' || v.sourceType === 'static'
-  const isCliStatic = v.sourceType === 'static' && v.staticSourceMode === 'cli'
+  const isStatic = v.kind === 'static'
   const background = v.kind === 'background'
   const port = background || isStatic ? 0 : Math.max(0, Math.floor(Number(v.port) || 0))
   const healthCommand = cleanArgs(v.healthCommand)
-  const gitSource =
-    isCliStatic
-      ? ({ type: 'git' } as const)
-      : ({
-          type: 'git' as const,
-          ...(from === 'github' && v.repoId
-            ? { github_repo_id: v.repoId, repo_url: v.repoCloneUrl }
-            : from && v.repoId
-              ? { git_connection_id: from, git_repo_id: v.repoId, repo_url: v.repoCloneUrl }
-              : { repo_url: v.repoUrl.trim() }),
-          branch: v.branch.trim() || 'main',
-          subdir: v.subdir.trim() || undefined,
-          dockerfile_path: v.dockerfilePath.trim() || undefined,
-        })
+  const gitSource = {
+    type: 'git' as const,
+    ...(from === 'github' && v.repoId
+      ? { github_repo_id: v.repoId, repo_url: v.repoCloneUrl }
+      : from && v.repoId
+        ? { git_connection_id: from, git_repo_id: v.repoId, repo_url: v.repoCloneUrl }
+        : { repo_url: v.repoUrl.trim() }),
+    branch: v.branch.trim() || 'main',
+    subdir: v.subdir.trim() || undefined,
+    dockerfile_path: v.dockerfilePath.trim() || undefined,
+  }
   if (isStatic) {
     return {
       name: v.name,

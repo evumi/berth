@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 495 {
-		t.Fatalf("%d commands, want 495", n)
+	if n := len(All()); n != 504 {
+		t.Fatalf("%d commands, want 504", n)
 	}
 }
 
@@ -545,5 +545,30 @@ func TestCloudComputeAndRunnerSpecs(t *testing.T) {
 	nu, _ := Lookup("node update")
 	if _, err := nu.Build(Args{"node": "nod_1", "runner": true, "dedicated-ci": true, "cost-tier": 0}); err != nil {
 		t.Fatalf("node update compute flags: %v", err)
+	}
+}
+
+func TestArtifactCommands(t *testing.T) {
+	for _, tt := range []struct {
+		name, scope             string
+		destructive, idempotent bool
+	}{
+		{"static patch", "deploy", true, false},
+		{"static list", "services:read", false, true},
+		{"static stats", "services:read", false, true},
+		{"static diff", "services:read", false, true},
+		{"static fork", "services:write", false, false},
+		{"sandbox publish", "sandboxes:write", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd, ok := Lookup(tt.name)
+			if !ok || cmd.Scope != tt.scope || cmd.Destructive != tt.destructive || cmd.Idempotent != tt.idempotent || cmd.HighRisk != (tt.scope == "sandboxes:write") {
+				t.Errorf("%s: scope=%q destructive=%t idempotent=%t high-risk=%t", tt.name, cmd.Scope, cmd.Destructive, cmd.Idempotent, cmd.HighRisk)
+			}
+			matched, ok := MatchRoute(cmd.Method, cmd.Path)
+			if !ok || matched.Name != cmd.Name {
+				t.Errorf("unmatched %s %s", cmd.Method, cmd.Path)
+			}
+		})
 	}
 }

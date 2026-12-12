@@ -181,3 +181,15 @@ func (o *orgStore) DeleteEdgeRedirect(ctx context.Context, serviceID, id string)
 	}
 	return core.ErrNotFound
 }
+
+func (o *orgStore) EdgeTrafficBatch(ctx context.Context, targets map[string]string, from, to time.Time) ([]core.EdgeTrafficBucket, error) {
+	defer o.lock()()
+	var out []core.EdgeTrafficBucket
+	for k, b := range o.s.edgeTraffic {
+		if k.orgID == o.org && targets[k.svcID] == k.envID && !b.Hour.Before(from) && b.Hour.Before(to) {
+			b.VisitorHLL = append([]byte(nil), b.VisitorHLL...)
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}

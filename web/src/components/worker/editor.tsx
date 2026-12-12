@@ -53,8 +53,9 @@ const theme = EditorView.theme({
 
 // An app's packages are not installed in the browser, so the platform's type service would flag
 // every import. Apps get highlighting only; the build is their type check.
-export function WorkerEditor({ projectKey, plain = false, source, target, onNavigate, path, value, provenance, onChange, onSave, readOnly, label, onCursor }: {
-  projectKey: string; plain?: boolean; source: LanguageProject; target?: LanguageDefinition; onNavigate: (target: LanguageDefinition, declaration?: LanguageDeclaration) => void
+const emptySource: LanguageProject = { files: [], dependencies: {} }
+export function WorkerEditor({ projectKey, plain = false, hideLanguageStatus = false, suspended = false, availablePaths, source = emptySource, target, onNavigate, path, value, provenance, onChange, onSave, readOnly, label, onCursor }: {
+  projectKey: string; plain?: boolean; hideLanguageStatus?: boolean; suspended?: boolean; availablePaths?: ReadonlySet<string>; source?: LanguageProject; target?: LanguageDefinition; onNavigate: (target: LanguageDefinition, declaration?: LanguageDeclaration) => void
   path: string; value: string; provenance?: SourceProvenance; onChange: (value: string, provenance: SourceProvenance | undefined) => void; onSave: () => void; readOnly: boolean; label: string
   onCursor?: (line: number, column: number) => void
 }) {
@@ -72,6 +73,9 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
   latest.current = { onChange, onSave, onCursor, onNavigate, value, provenance, readOnly, label, scheme, source, text: w }
   const stateKey = `${projectKey}/${path}`
   const previousSource = React.useRef(source)
+  const files = React.useRef(availablePaths)
+  files.current = availablePaths
+  const hasFile = (name: string) => files.current?.has(name) ?? latest.current.source.files.some(file => file.path === name)
 
   React.useEffect(() => {
     if (plain) return
@@ -86,17 +90,17 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
 
   React.useEffect(() => {
     client.current?.update(source)
-    for (const key of states.current.keys()) if (!source.files.some((file) => key === `${projectKey}/${file.path}`)) states.current.delete(key)
+    for (const key of states.current.keys()) if (!hasFile(key.slice(projectKey.length + 1))) states.current.delete(key)
     const previous = previousSource.current
     previousSource.current = source
     // CodeMirror debounces active typing itself. Recheck immediately when another file/dependency changes.
     if (view.current && previous.files.find((file) => file.path === path)?.content === source.files.find((file) => file.path === path)?.content) forceLinting(view.current)
-  }, [source.files, source.dependencies, projectKey])
+  }, [source.files, source.dependencies, projectKey, availablePaths])
 
   React.useEffect(() => { if (status === 'ready' && view.current) forceLinting(view.current) }, [status])
 
   React.useEffect(() => {
-    if (!host.current) return
+    if (!host.current || suspended) return
     const current = latest.current
     const lang = fileLanguage(path)
     const typed = !plain && (lang === 'typescript' || lang === 'javascript')
@@ -133,8 +137,11 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
     const editor = new EditorView({ state, parent: host.current })
     view.current = editor
     syncSource(editor, current.value, current.provenance)
-    return () => { if (latest.current.source.files.some((file) => file.path === path)) states.current.set(stateKey, editor.state); editor.destroy(); view.current = null }
-  }, [path, stateKey])
+    const pos = editor.state.selection.main.head
+    const line = editor.state.doc.lineAt(pos)
+    current.onCursor?.(line.number, pos - line.from + 1)
+    return () => { if (hasFile(path)) states.current.set(stateKey, editor.state); editor.destroy(); view.current = null }
+  }, [path, stateKey, suspended])
 
   React.useEffect(() => {
     const editor = view.current
@@ -152,7 +159,7 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
     editor.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: 'center' }) })
     editor.focus()
   }, [target, path])
-  return <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"><div ref={host} className="min-h-0 min-w-0 flex-1 overflow-hidden" /><div className="flex h-6 shrink-0 items-center gap-2 border-t border-border-light px-3 text-[10px] text-helper" data-testid="worker-language-status" role="status">{plain ? <span className="truncate" title={w.appTypes}>{w.appTypes}</span> : <><span>{status === 'loading' ? w.typesLoading : status === 'failed' ? w.typesFailed : w.typesReady}</span>{status === 'failed' ? <button className="text-info-fg hover:underline" onClick={() => setAttempt((attempt) => attempt + 1)}>{w.retry}</button> : <><span className="hidden truncate sm:inline" title={w.importNavigation}>{w.importNavigation}</span><span className="ml-auto truncate" title={w.typesBoundary}>{w.typesScope}</span></>}</>}</div></div>
+  return <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"><div ref={host} className="min-h-0 min-w-0 flex-1 overflow-hidden" />{!hideLanguageStatus && <div className="flex h-6 shrink-0 items-center gap-2 border-t border-border-light px-3 text-[10px] text-helper" data-testid="worker-language-status" role="status">{plain ? <span className="truncate" title={w.appTypes}>{w.appTypes}</span> : <><span>{status === 'loading' ? w.typesLoading : status === 'failed' ? w.typesFailed : w.typesReady}</span>{status === 'failed' ? <button className="text-info-fg hover:underline" onClick={() => setAttempt((attempt) => attempt + 1)}>{w.retry}</button> : <><span className="hidden truncate sm:inline" title={w.importNavigation}>{w.importNavigation}</span><span className="ml-auto truncate" title={w.typesBoundary}>{w.typesScope}</span></>}</>}</div>}</div>
 }
 
 function syncSource(editor: EditorView, value: string, provenance: SourceProvenance | undefined) {

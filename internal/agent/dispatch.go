@@ -1248,6 +1248,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.sandboxes == nil {
 			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
 		}
+		if c.SandboxFileOp.GetOp() == "publish-static" {
+			return d.publishSandboxStatic(ctx, c.SandboxFileOp)
+		}
 		r, err := d.sandboxes.FileOp(ctx, c.SandboxFileOp)
 		if err != nil {
 			return fail(err, nil)

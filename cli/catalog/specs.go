@@ -13,6 +13,7 @@ var nounUse = map[string]string{
 	"environment":       "Environments of a project",
 	"preview":           "Preview environments: approve forks, resume, share links",
 	"service":           "Services: configuration, scaling, instances, terminal, metrics, domains, links, backups, placement, edge cache, geo routing",
+	"static":            "List artifacts, inspect traffic, publish, patch, diff and fork snapshots",
 	"deployment":        "Deployments: queue, list, inspect, roll back, cancel, logs",
 	"logs":              "Stream a service's container logs",
 	"variable":          "Environment variables (values are hidden unless revealed)",
@@ -38,7 +39,7 @@ var nounUse = map[string]string{
 	"platform":          "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain, WAF, OTel, edge, storage, sandboxes",
 	"cloud":             "Cloud compute (platform admin): multi-cloud providers, elastic machine pools, VM lifecycle and kill switch",
 	"runner":            "GitHub Actions self-hosted runners: routing profiles and job history",
-	"sandbox":           "Isolated sandboxes: create, run commands, read/write files, preview ports, snapshots",
+	"sandbox":           "Isolated sandboxes: create, run commands, read/write files, preview ports, snapshots, publish static artifacts",
 	"update":            "Panel and agent self-update (platform admin)",
 	"template":          "Service templates",
 	"waf":               "Project web application firewall: settings, rule presets, custom rules, exclusions, events",
@@ -121,7 +122,7 @@ func allOrIDs(in *invocation) error {
 	return nil
 }
 
-var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs, sandboxSpecs, cloudComputeSpecs)
+var specs = concat(coreSpecs, serviceSpecs, staticSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs, sandboxSpecs, cloudComputeSpecs)
 
 func concat(lists ...[]*spec) []*spec {
 	var out []*spec

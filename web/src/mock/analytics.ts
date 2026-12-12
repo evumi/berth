@@ -61,7 +61,12 @@ const ready = (s: Per) => ({
 
 // Mirrors core.Service.IsWeb: a public, port-serving app that is not a database or worker (the web client has no platform field).
 const isWeb = (s: (typeof F.services)[number]) =>
-  s.source.type !== 'database' && s.source.type !== 'worker' && s.port > 0 && s.public
+  s.source.type !== 'database' && s.source.type !== 'worker' && (s.port > 0 || s.kind === 'static') && s.public
+
+export function artifactEvumi(service: string) {
+  const site = per(service)
+  return { tracked: tracked.has(service), bound: site.bound, collecting: site.collection.mode !== 'off' }
+}
 
 export function installAnalyticsMock({ on, json, err, flag }: Hooks) {
   reauth = flag('analytics', 'default') === 'reauth'

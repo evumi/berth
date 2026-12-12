@@ -97,8 +97,8 @@ func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string
 		return fmt.Errorf("org key required: %w", core.ErrInvalid)
 	}
 	return s.d.atomic(ctx, func(t *DB) error {
-		if _, err := t.q.ExecContext(ctx, `INSERT INTO orgs(id, slug, name, created_at, max_services, max_memory_mb, max_cpu_milli, max_previews, max_static_mb, max_public_ports, max_sandboxes, max_sandbox_cpu_milli, max_sandbox_memory_mb, max_paused_sandboxes, max_sandbox_storage_gb)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, o.ID, o.Slug, o.Name, ts(o.CreatedAt), o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB, o.MaxPublicPorts, o.MaxSandboxes, o.MaxSandboxCPUMilli, o.MaxSandboxMemoryMB, o.MaxPausedSandboxes, o.MaxSandboxStorageGB); err != nil {
+		if _, err := t.q.ExecContext(ctx, `INSERT INTO orgs(id, slug, name, created_at, max_services, max_memory_mb, max_cpu_milli, max_previews, max_static_sites, max_static_mb, max_public_ports, max_sandboxes, max_sandbox_cpu_milli, max_sandbox_memory_mb, max_paused_sandboxes, max_sandbox_storage_gb)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, o.ID, o.Slug, o.Name, ts(o.CreatedAt), o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticSites, o.MaxStaticMB, o.MaxPublicPorts, o.MaxSandboxes, o.MaxSandboxCPUMilli, o.MaxSandboxMemoryMB, o.MaxPausedSandboxes, o.MaxSandboxStorageGB); err != nil {
 			return mapErr(err, "org")
 		}
 		if _, err := t.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, access_scope, created_at) VALUES (?,?,?,?,?)`,
@@ -117,12 +117,12 @@ func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string
 	})
 }
 
-const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.max_static_mb, o.max_public_ports, o.max_sandboxes, o.max_sandbox_cpu_milli, o.max_sandbox_memory_mb, o.max_paused_sandboxes, o.max_sandbox_storage_gb, o.terminal_for_members`
+const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.max_static_sites, o.max_static_mb, o.max_public_ports, o.max_sandboxes, o.max_sandbox_cpu_milli, o.max_sandbox_memory_mb, o.max_paused_sandboxes, o.max_sandbox_storage_gb, o.terminal_for_members`
 
 func scanOrg(s scanner, extra ...any) (*core.Org, error) {
 	var o core.Org
 	var created int64
-	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.MaxStaticMB, &o.MaxPublicPorts, &o.MaxSandboxes, &o.MaxSandboxCPUMilli, &o.MaxSandboxMemoryMB, &o.MaxPausedSandboxes, &o.MaxSandboxStorageGB, &o.TerminalForMembers}, extra...)
+	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.MaxStaticSites, &o.MaxStaticMB, &o.MaxPublicPorts, &o.MaxSandboxes, &o.MaxSandboxCPUMilli, &o.MaxSandboxMemoryMB, &o.MaxPausedSandboxes, &o.MaxSandboxStorageGB, &o.TerminalForMembers}, extra...)
 	if err := s.Scan(dest...); err != nil {
 		return nil, err
 	}

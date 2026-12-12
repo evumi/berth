@@ -121,6 +121,7 @@ type Store struct {
 	rl                 *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
 	otelDests          map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
 	staticBundles      map[string]*core.StaticBundle
+	staticExpiredAt    map[string]time.Time
 	staticStorage      map[string]*core.StaticStorageConfig
 	sandboxes          map[string]*core.Sandbox
 	sandboxSnapshots   map[string]*core.SandboxSnapshot
@@ -152,7 +153,7 @@ func New() *Store {
 		deployments: map[string]*core.Deployment{}, events: map[string][]core.DeployEvent{},
 		buildLogs: map[string][]byte{}, instances: map[string]*core.Instance{},
 		orgHTTPS: map[string]*store.HTTPSConfig{}, projectHTTPS: map[string]*store.HTTPSConfig{},
-		analytics: newAnalyticsTables(),
+		analytics: newAnalyticsTables(), staticExpiredAt: map[string]time.Time{},
 	}
 }
 
@@ -816,7 +817,7 @@ func (o *orgStore) UpdateQuotas(ctx context.Context, org *core.Org) error {
 	if !ok {
 		return notFound("org", o.org)
 	}
-	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews, x.MaxStaticMB, x.MaxPublicPorts = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews, org.MaxStaticMB, org.MaxPublicPorts
+	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews, x.MaxStaticSites, x.MaxStaticMB, x.MaxPublicPorts = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews, org.MaxStaticSites, org.MaxStaticMB, org.MaxPublicPorts
 	x.MaxSandboxes, x.MaxSandboxCPUMilli, x.MaxSandboxMemoryMB, x.MaxPausedSandboxes, x.MaxSandboxStorageGB = org.MaxSandboxes, org.MaxSandboxCPUMilli, org.MaxSandboxMemoryMB, org.MaxPausedSandboxes, org.MaxSandboxStorageGB
 	x.Name, x.TerminalForMembers = org.Name, org.TerminalForMembers
 	return nil
@@ -833,6 +834,7 @@ func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 			*dst = *v
 		}
 	}
+	set(&x.MaxStaticSites, u.MaxStaticSites)
 	set(&x.MaxStaticMB, u.MaxStaticMB)
 	if u.Name != nil {
 		x.Name = *u.Name
@@ -1179,6 +1181,9 @@ func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
 	s2.Platform = x.Platform
 	s2.OwnerServiceID = x.OwnerServiceID
 	s2.Paused, s2.PausedAt = x.Paused, x.PausedAt // written by SetServicePaused only
+	if sv.Kind != core.ServiceKindStatic || sv.Static == nil || sv.Static.ExpiresAt == nil || !sv.Static.ExpiresAt.Equal(o.s.staticExpiredAt[sv.ID]) {
+		delete(o.s.staticExpiredAt, sv.ID)
+	}
 	o.s.services[sv.ID] = s2
 	return nil
 }

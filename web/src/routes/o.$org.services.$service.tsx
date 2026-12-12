@@ -1,4 +1,6 @@
-import { Suspense, useState } from 'react'
+import { StaticActions } from '@/components/static-site/workbench'
+import { StaticUploadArea } from '@/components/static-site/upload'
+import { Suspense, useEffect, useState } from 'react'
 import { Link, Outlet, createFileRoute, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { ArrowLeft, ArrowUpRight, Braces, Layers, Rocket } from 'lucide-react'
@@ -24,7 +26,7 @@ import { useWorkerText } from '@/components/worker/text'
 import type { ServiceSettingsTab } from '@/components/service-settings-tabs'
 import type { ServiceBackupTab } from '@/components/service-backup-tabs'
 
-const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'otel', 'terminal', 'settings'] as const
+const SERVICE_TABS = ['overview', 'deployments', 'files', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'otel', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
 
 export interface ServiceSearch {
@@ -79,8 +81,19 @@ function ServiceLayout() {
   // and its environment, so the service-level picker and buttons would only repeat them.
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
   const isWorker = svc.source.type === 'worker'
+  const isStatic = svc.kind === 'static'
+  const staticGit = isStatic && svc.source.type === 'git' && !!svc.source.repo_url
 
-  const production = useQuery({ queryKey: qk.production(org, svc.id), queryFn: () => api.production(org, svc.id), enabled: svc.source.type === 'git' && env.kind === 'production', refetchInterval: 30_000 })
+  // A CLI or MCP publish does not run a browser mutation. Pick up the new log stream
+  // once the polled service summary announces a new version.
+  useEffect(() => {
+    if (!isStatic || !st?.deployment_id) return
+    const key = qk.deployments(org, svc.id, env.id)
+    const list = qc.getQueryData<{items: {id: string}[]}>(key)
+    if (list && !list.items.some(d => d.id === st.deployment_id)) void qc.invalidateQueries({queryKey: key})
+  }, [qc, org, svc.id, env.id, isStatic, st?.deployment_id])
+
+  const production = useQuery({ queryKey: qk.production(org, svc.id), queryFn: () => api.production(org, svc.id), enabled: svc.source.type === 'git' && !!svc.source.repo_url && env.kind === 'production', refetchInterval: 30_000 })
   const pendingSHA = env.kind === 'production' ? production.data?.pending_sha : undefined
   // The release policy governs production only; an owner may release past a freeze with a reason.
   const canArch = canEditArchitecture(effRole)
@@ -113,7 +126,12 @@ function ServiceLayout() {
   })
   const deployUnavailable = deploy.error instanceof ApiError && deploy.error.code === 'unavailable'
 
-  return (
+  // Studio owns the full work area, just like the Worker editor. Keep the
+  // service sidebar and environment context, but only one publish toolbar.
+  const onFiles = isStatic && /\/files\/?$/.test(path)
+  if (onFiles && st?.live_deployment_id) return <Suspense fallback={<PageSkeleton />}><Outlet /></Suspense>
+
+  const content = (
     <>
       {/* Below md the header has no project crumb: the way back is here. */}
       <Link
@@ -137,7 +155,7 @@ function ServiceLayout() {
               <DeployStatusBadge paused={svc.paused} runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
-              <SourceLine source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
+              <SourceLine kind={svc.kind} source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
               <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
                 <Layers className="size-3.5 shrink-0" />
                 <span className="truncate" title={envLabel(t, env)}>{envLabel(t, env)}</span>
@@ -146,7 +164,7 @@ function ServiceLayout() {
           </div>
         </div>
         {!onDeploymentDetail && (
-          <div className="flex min-w-0 max-w-full shrink-0 items-center gap-2">
+          <div className="flex min-w-0 max-w-full shrink flex-wrap items-center gap-2">
             {envs.length > 1 && (
               <NativeSelect
                 inputSize="md"
@@ -190,6 +208,7 @@ function ServiceLayout() {
                 </a>
               </Button>
             )}
+            {isStatic && <StaticActions git={staticGit} />}
             {isWorker ? (
               <Button asChild variant="primary">
                 <Link to="/o/$org/projects/$project/functions" params={{ org, project: svc.project_id }}>
@@ -199,10 +218,10 @@ function ServiceLayout() {
               </Button>
             ) : canArch && svc.paused ? (
               <ResumeServiceButton org={org} svc={svc} />
-            ) : canDeploy && !svc.paused && (
+            ) : canDeploy && !svc.paused && (!isStatic || staticGit) && (
               <Button variant="primary" loading={deploy.isPending && !overrideOpen} onClick={() => (gate.owner && gate.frozen ? setOverrideOpen(true) : deploy.mutate(undefined))} disabled={env.status === 'pending_approval'}>
                 {!deploy.isPending && <Rocket />}
-                {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : svc.source.type === 'git' && st?.status ? t.remoteBuild.rebuild : t.service.deploy}
+                {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : staticGit || (svc.source.type === 'git' && st?.status) ? t.remoteBuild.rebuild : t.service.deploy}
               </Button>
             )}
           </div>
@@ -253,4 +272,6 @@ function ServiceLayout() {
       </div>
     </>
   )
+  const body = onFiles ? <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-auto p-5">{content}</div> : content
+  return isStatic ? <StaticUploadArea key={svc.id + env.id} enabled={canDeploy && !svc.paused && env.status !== 'pending_approval'} liveId={st?.live_deployment_id}>{body}</StaticUploadArea> : content
 }

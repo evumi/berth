@@ -77,6 +77,7 @@ function TrackedServices({ org, project, canWrite }: { org: string; project: str
   const candidates = useQuery({ queryKey: candidatesKey, queryFn: () => api.analyticsCandidates(org, project).then((l) => l.items), enabled: adding })
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: trackedKey })
+    void qc.invalidateQueries({ queryKey: qk.artifacts(org) })
     void qc.invalidateQueries({ queryKey: candidatesKey })
   }
   const track = useMutation({
@@ -127,7 +128,7 @@ function TrackedServices({ org, project, canWrite }: { org: string; project: str
                 </div>
                 <Badge tone={status(t, row).tone}>{status(t, row).label}</Badge>
                 <Button variant="outline" size="sm" asChild>
-                  <Link to="/o/$org/services/$service/analytics" params={{ org, service: row.service_id }}>{t.projectAnalytics.open}</Link>
+                  <Link to="/o/$org/services/$service/analytics" params={{ org, service: row.service_id }} search={{ tab: 'evumi' }}>{t.projectAnalytics.open}</Link>
                 </Button>
                 {canWrite && (
                   <Button variant="danger-ghost" size="sm" aria-label={`${t.projectAnalytics.remove} ${row.service_name}`} onClick={() => setRemoving(row)}>

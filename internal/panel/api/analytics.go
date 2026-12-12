@@ -770,6 +770,9 @@ func (s *server) analyticsCallback(w http.ResponseWriter, r *http.Request) {
 	if s.d.Analytics != nil {
 		q := r.URL.Query()
 		next, err := s.d.Analytics.Callback(r.Context(), analytics.CallbackRequest{
+			AfterConnect: func(org, service, user string) {
+				s.queueStaticAnalytics(&staticAnalyticsJob{org: org, service: service, user: user, afterConnect: true})
+			},
 			UserID: s.user(r).ID,
 			State:  q.Get("state"),
 			Code:   q.Get("code"),

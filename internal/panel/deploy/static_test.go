@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -332,6 +334,20 @@ func TestStaticSiteDeployRollbackRetentionAndTeardown(t *testing.T) {
 	if gotRB.Status != core.DeployLive || gotRB.StaticBundleID != "dep_v2" {
 		t.Fatalf("rollback failed: status=%s bundleID=%s err=%q", gotRB.Status, gotRB.StaticBundleID, gotRB.Error)
 	}
+	for _, id := range []string{"dep_v2", "dep_rb"} {
+		log, err := os1.BuildLog(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, section := range []string{"==> Staging", "==> Switching", "==> Live"} {
+			if !bytes.Contains(log, []byte(section)) {
+				t.Fatalf("%s missing %s in %s", id, section, log)
+			}
+		}
+		if bytes.Contains(log, []byte("==> Build")) != (id != "dep_rb") {
+			t.Fatalf("wrong build step in %s: %s", id, log)
+		}
+	}
 	if agents.builds != buildsBefore {
 		t.Fatalf("rollback should not run a build (builds %d -> %d)", buildsBefore, agents.builds)
 	}
@@ -436,6 +452,18 @@ func TestStaticSiteDeploysOnIngressOnlyClusterAndSyncPrunesUnlisted(t *testing.T
 
 	// Verify syncStaticBundlesToNode also calls PruneStaticBundles(PruneUnlisted: true) on reconnect.
 	orch.process(ctx, dep)
+	log, err := os1.BuildLog(ctx, dep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"==> Staging", "Staged on ingress node_ing_only", "==> Switching", "==> Live"} {
+		if !bytes.Contains(log, []byte(line)) {
+			t.Fatalf("missing %s in %s", line, log)
+		}
+	}
+	if bytes.Contains(log, []byte("==> Build")) {
+		t.Fatalf("unexpected build: %s", log)
+	}
 	orch.runCtx = ctx
 	agents.onPrune = func(p *agentpb.PruneStaticBundles) {
 		if p.GetPruneUnlisted() {
@@ -447,6 +475,52 @@ func TestStaticSiteDeploysOnIngressOnlyClusterAndSyncPrunesUnlisted(t *testing.T
 	if !pruneUnlistedSeen || len(keepSeen) != 1 || keepSeen[0] != "dep_up1" {
 		t.Fatalf("expected PruneUnlisted=true with keep=[dep_up1] on sync, got seen=%v keep=%v", pruneUnlistedSeen, keepSeen)
 	}
+	if err := os1.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{ID: "anb_expiry", ServiceID: svc.ID, EnvironmentID: prod.ID, CollectionMode: core.AnalyticsCollectionHost, CollectionState: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().Add(-time.Minute)
+	svc.Static.ExpiresAt = &due
+	if err := os1.UpdateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	before := router.refreshes
+	orch.sweepStaticExpiry(ctx)
+	orch.sweepStaticExpiry(ctx)
+	if _, err := os1.AnalyticsBinding(ctx, svc.ID, prod.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("expired binding not removed: %v", err)
+	}
+	if err := os1.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{ID: "anb_late", ServiceID: svc.ID, EnvironmentID: prod.ID}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("late callback reattached expired binding: %v", err)
+	}
+	paused, err := os1.Service(ctx, svc.ID)
+	if err != nil || !paused.Paused || router.refreshes <= before {
+		t.Fatalf("expiry did not withdraw site: %+v %v", paused, err)
+	}
+	audit, err := os1.AuditLog(ctx, 50, store.AuditCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiries := 0
+	for _, entry := range audit {
+		if entry.Action == "service.static_expired" {
+			expiries++
+		}
+	}
+	if expiries != 1 {
+		t.Fatalf("expected exactly one expiry audit entry: %+v", audit)
+	}
+	if _, _, err := orch.ResumeService(ctx, svc.OrgID, svc.ID, "usr_1"); err == nil {
+		t.Fatal("resumed expired site")
+	}
+	paused.Static.ExpiresAt = nil
+	if err := os1.UpdateService(ctx, paused); err != nil {
+		t.Fatal(err)
+	}
+	_, resumed, err := orch.ResumeService(ctx, "org_1", svc.ID, "usr_1")
+	if err != nil || len(resumed) != 1 || resumed[0].RollbackOf != dep.ID {
+		t.Fatalf("resume: %+v %v", resumed, err)
+	}
+
 }
 
 func TestStaticBuildRequestLeavesUnsetOutputDirEmpty(t *testing.T) {
@@ -539,5 +613,50 @@ func TestStaticBuildRequestLeavesUnsetOutputDirEmpty(t *testing.T) {
 	orch.process(ctx, dep2)
 	if agents.lastBuild.GetStaticOutputDir() != "public" {
 		t.Fatalf("StaticOutputDir = %q, want public", agents.lastBuild.GetStaticOutputDir())
+	}
+}
+
+func TestStaticBuildCommitHonorsConcurrentStorageQuota(t *testing.T) {
+	ctx := t.Context()
+	db := memstore.New()
+	if err := db.System().CreateOrg(ctx, &core.Org{ID: "org_1", MaxStaticMB: 1}, "usr_1", nil); err != nil {
+		t.Fatal(err)
+	}
+	os := db.Org("org_1")
+	prod, err := os.CreateProject(ctx, &core.Project{ID: "prj_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &core.Service{ID: "svc_site", ProjectID: "prj_1", Kind: core.ServiceKindStatic}
+	if err := os.CreateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	checker := quota.Checker{}
+	r := &run{o: &Orchestrator{store: db, staticQuota: checker}}
+	const size = 700 << 10
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	for _, id := range []string{"dep_1", "dep_2"} {
+		if err := os.CreateDeployment(ctx, &core.Deployment{ID: id, ServiceID: svc.ID, EnvironmentID: prod.ID, Status: core.DeployBuilding}); err != nil {
+			t.Fatal(err)
+		}
+		if err := checker.CheckStaticStorage(ctx, os, size); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			<-start
+			results <- r.recordStaticBuild(ctx, &core.StaticBundle{DeploymentID: id, OrgID: "org_1", ServiceID: svc.ID, EnvironmentID: prod.ID, SizeBytes: size, Backend: core.StaticStorageLocal}, "")
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if a == nil {
+		a, b = b, a
+	}
+	if !errors.Is(a, core.ErrQuotaExceeded) || b != nil {
+		t.Fatalf("commit results: %v, %v", a, b)
+	}
+	if used, err := os.OrgStaticBytes(ctx); err != nil || used != size {
+		t.Fatalf("storage=%d: %v", used, err)
 	}
 }

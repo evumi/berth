@@ -4,7 +4,7 @@ import { clamp, constrainPanels, PANEL_STORAGE_KEY, panelDefaults, readPanelSize
 
 const useBrowserLayoutEffect = typeof window === 'undefined' ? React.useEffect : React.useLayoutEffect
 
-export function useWorkerPanels() {
+export function useWorkerPanels(storageKey = PANEL_STORAGE_KEY) {
   const container = React.useRef<HTMLDivElement>(null)
   const [preferred, setPreferred] = React.useState<PanelSizes>(panelDefaults)
   const latest = React.useRef(preferred)
@@ -12,10 +12,10 @@ export function useWorkerPanels() {
   const sizes = constrainPanels(preferred, bounds.width, bounds.height)
   useBrowserLayoutEffect(() => {
     try {
-      latest.current = readPanelSizes(localStorage.getItem(PANEL_STORAGE_KEY))
+      latest.current = readPanelSizes(localStorage.getItem(storageKey))
       setPreferred(latest.current)
     } catch { /* Storage may be disabled. */ }
-  }, [])
+  }, [storageKey])
   useBrowserLayoutEffect(() => {
     const node = container.current
     if (!node) return
@@ -30,8 +30,8 @@ export function useWorkerPanels() {
     setPreferred(latest.current)
   }, [])
   const commit = React.useCallback(() => {
-    try { localStorage.setItem(PANEL_STORAGE_KEY, JSON.stringify({ version: 1, ...latest.current })) } catch { /* Keep the in-memory preference. */ }
-  }, [])
+    try { localStorage.setItem(storageKey, JSON.stringify({ version: 1, ...latest.current })) } catch { /* Keep the in-memory preference. */ }
+  }, [storageKey])
   return { container, bounds, sizes, update, commit }
 }
 

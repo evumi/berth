@@ -37,6 +37,19 @@ func (o *orgStore) analyticsTarget(ctx context.Context, serviceID, environmentID
 	if err != nil {
 		return err
 	}
+	// A delayed OAuth callback or collection retry must not recreate
+	// the production binding after expiry or teardown.
+	if svc.Kind == core.ServiceKindStatic && (svc.Deleting || svc.Paused && svc.StaticExpired(svc.PausedAt)) {
+		return core.ErrNotFound
+	}
+	if svc.Kind == core.ServiceKindStatic && svc.Paused {
+		unlock := o.lock()
+		_, expired := o.s.staticExpiredAt[serviceID]
+		unlock()
+		if expired {
+			return core.ErrNotFound
+		}
+	}
 	env, err := o.Environment(ctx, environmentID)
 	if err != nil {
 		return err

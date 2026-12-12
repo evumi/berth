@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploymentvars"
+	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
@@ -153,7 +154,11 @@ func (r *run) executeStatic(ctx context.Context) error {
 	}
 
 	// Stage the .site bundle in parallel to all online ingress nodes with Hello.static_edge.
-	if err := r.to(ctx, core.DeployStaging, fmt.Sprintf("Staging static bundle (%d files, %s) to ingress nodes.", bundle.FileCount, humanBytes(bundle.SizeBytes))); err != nil {
+	fileCount := fmt.Sprintf("%d files", bundle.FileCount)
+	if bundle.FileCount == 1 {
+		fileCount = "1 file"
+	}
+	if err := r.to(ctx, core.DeployStaging, fmt.Sprintf("Staging static bundle (%s, %s) to ingress nodes.", fileCount, humanBytes(bundle.SizeBytes))); err != nil {
 		return err
 	}
 	if err := r.stageStaticBundleToAll(ctx, bundle); err != nil {
@@ -204,10 +209,10 @@ func (r *run) executeStatic(ctx context.Context) error {
 	}
 
 	r.status = core.DeployLive
-	msg := fmt.Sprintf("Static site live (%d files, %s, backend %s).", bundle.FileCount, humanBytes(bundle.SizeBytes), bundle.Backend)
+	msg := fmt.Sprintf("Static site live (%s, %s, backend %s).", fileCount, humanBytes(bundle.SizeBytes), bundle.Backend)
 	r.logStatus(ctx, core.DeployLive, msg)
-	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployLive})
 	r.event(ctx, core.DeployLive, msg)
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployLive})
 	r.finished(core.DeployLive, msg)
 	r.cancelHeldOlder(ctx)
 
@@ -467,17 +472,34 @@ func (r *run) buildStatic(ctx context.Context) (*core.StaticBundle, string, erro
 		StorageMetaNonce:  loc.MetaNonce,
 		CreatedAt:         r.now(),
 	}
-	if err := r.os.PutStaticBundle(ctx, bundle); err != nil {
-		_ = r.o.staticStore.Delete(context.WithoutCancel(ctx), bundle)
-		return nil, "", fmt.Errorf("save static bundle metadata: %w", err)
-	}
 	rulesJSON := string(br.GetStaticRulesJson())
-	if err := r.os.SetDeploymentStaticBundle(ctx, r.dep.ID, bundle.DeploymentID, bundle.SHA256, bundle.SizeBytes, bundle.FileCount, bundle.Backend, bundle.StorageKey, rulesJSON); err != nil {
+	if err := r.recordStaticBuild(ctx, bundle, rulesJSON); err != nil {
 		_ = r.o.staticStore.Delete(context.WithoutCancel(ctx), bundle)
-		_ = r.os.DeleteStaticBundle(context.WithoutCancel(ctx), bundle.DeploymentID)
-		return nil, "", fmt.Errorf("record deployment static bundle: %w", err)
+		return nil, "", err
 	}
 	return bundle, rulesJSON, nil
+}
+
+// A concurrent upload or build may have used the remaining storage while
+// the object was in transit. Serialize the final check with direct uploads.
+func (r *run) recordStaticBuild(ctx context.Context, bundle *core.StaticBundle, rulesJSON string) error {
+	unlock := quota.Lock(bundle.OrgID)
+	defer unlock()
+	return r.o.store.Tx(ctx, func(tx store.Store) error {
+		os := tx.Org(bundle.OrgID)
+		if r.o.staticQuota != nil {
+			if err := r.o.staticQuota.CheckStaticStorage(ctx, os, bundle.SizeBytes); err != nil {
+				return err
+			}
+		}
+		if err := os.PutStaticBundle(ctx, bundle); err != nil {
+			return fmt.Errorf("save static bundle metadata: %w", err)
+		}
+		if err := os.SetDeploymentStaticBundle(ctx, bundle.DeploymentID, bundle.DeploymentID, bundle.SHA256, bundle.SizeBytes, bundle.FileCount, bundle.Backend, bundle.StorageKey, rulesJSON); err != nil {
+			return fmt.Errorf("record deployment static bundle: %w", err)
+		}
+		return nil
+	})
 }
 
 func (r *run) stageStaticBundleToAll(ctx context.Context, bundle *core.StaticBundle) error {
@@ -512,11 +534,18 @@ func (r *run) stageStaticBundleToAll(ctx context.Context, bundle *core.StaticBun
 		wg.Add(1)
 		go func(node core.Node) {
 			defer wg.Done()
-			if err := r.o.stageStaticBundleOnNode(ctx, node.ID, bundle, s3Target, s3Key); err != nil {
-				mu.Lock()
+			start := time.Now()
+			err := r.o.stageStaticBundleOnNode(ctx, node.ID, bundle, s3Target, s3Key)
+			elapsed := time.Since(start).Round(time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
 				errs = append(errs, fmt.Sprintf("%s: %v", nodeName(node), err))
-				mu.Unlock()
+				return
 			}
+			msg := fmt.Sprintf("Staged on ingress %s in %s.", node.ID, elapsed)
+			r.logf(ctx, "%s %s", r.now().UTC().Format(time.RFC3339), msg)
+			r.event(ctx, core.DeployStaging, msg)
 		}(n)
 	}
 	wg.Wait()

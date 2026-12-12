@@ -139,7 +139,9 @@ func (s *server) searchLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h := s.d.RuntimeLogs
-	if h == nil || !h.Persist() {
+	// Build logs have their own retention policy and need no runtime collector.
+	build := r.URL.Query().Get("source") == "build"
+	if !build && (h == nil || !h.Persist()) {
 		s.writeError(w, r, unavailable("log history"))
 		return
 	}
@@ -169,8 +171,14 @@ func (s *server) searchLogs(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("from", "from must be before to"))
 		return
 	}
-	if oldest := h.ReceivedSince(); from.Before(oldest) {
-		from = oldest
+	var oldest time.Time
+	var days int
+	if !build {
+		oldest = h.ReceivedSince()
+		days, _, _ = h.Retention()
+		if from.Before(oldest) {
+			from = oldest
+		}
 	}
 	limit, err := queryInt(r, "limit", runtimelogs.DefaultLimit, 1, runtimelogs.MaxLimit)
 	if err != nil {
@@ -179,8 +187,7 @@ func (s *server) searchLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	q := runtimelogs.Query{ServiceID: svc.ID, EnvironmentID: env.ID, InstanceID: qv.Get("instance"), NodeID: qv.Get("node"),
 		Stream: qv.Get("stream"), From: from, To: to, Text: qv.Get("q"), Regex: qv.Get("regex") == "1", Limit: limit,
-		Cursor: qv.Get("cursor"), ReceivedSince: h.ReceivedSince()}
-	days, _, _ := h.Retention()
+		Cursor: qv.Get("cursor"), ReceivedSince: oldest}
 	switch qv.Get("source") {
 	case "", "runtime":
 		p, err := runtimelogs.Search(ctx, os, q)

@@ -5,7 +5,7 @@
 // create/update, compose and template import, database create, deployment creation) calls it.
 //
 // An org field of 0 inherits Defaults, then the online worker capacity for resources.
-// Counts default to 50 services and 10 non-deleted previews.
+// Counts default to 50 container services, 100 static sites and 10 non-deleted previews.
 //
 // Memory limits are ceilings, not reservations, and placement does not admit by memory, so a
 // memory budget inherited from worker hardware only advises: going over it saves and deploys
@@ -29,6 +29,7 @@ var Builtin = core.Org{
 	MaxMemoryMB:         32768,
 	MaxCPUMilli:         32000,
 	MaxPreviews:         10,
+	MaxStaticSites:      core.DefaultMaxStaticSites,
 	MaxStaticMB:         core.DefaultMaxStaticMB,
 	MaxPublicPorts:      5,
 	MaxSandboxes:        core.DefaultMaxSandboxes,
@@ -129,6 +130,7 @@ func (c Checker) Limits(o *core.Org) core.Org {
 		MaxMemoryMB:         pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
 		MaxCPUMilli:         pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
 		MaxPreviews:         pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
+		MaxStaticSites:      pick(o.MaxStaticSites, d.MaxStaticSites, Builtin.MaxStaticSites),
 		MaxStaticMB:         pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
 		MaxPublicPorts:      pick(o.MaxPublicPorts, d.MaxPublicPorts, Builtin.MaxPublicPorts),
 		MaxSandboxes:        pick(o.MaxSandboxes, d.MaxSandboxes, Builtin.MaxSandboxes),
@@ -171,6 +173,7 @@ type Usage struct {
 	CPUMilli         int   `json:"cpu_milli"`
 	CPURequestMilli  int   `json:"cpu_request_milli"`
 	Previews         int   `json:"previews"`
+	StaticSites      int   `json:"static_sites"`
 	StaticBytes      int64 `json:"static_bytes"`
 	PublicPorts      int   `json:"public_ports"`
 	Sandboxes        int   `json:"sandboxes"`
@@ -258,6 +261,10 @@ func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage,
 			if svcs[i].Platform == core.PlatformValkey || skip[svcs[i].ID] {
 				continue
 			}
+			if svcs[i].Kind == core.ServiceKindStatic {
+				u.StaticSites++
+				continue
+			}
 			m, c, request := footprint(&svcs[i])
 			u.Services++
 			u.MemoryMB += m
@@ -298,26 +305,33 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 	if err != nil {
 		return err
 	}
-	existing := u.Services
 	requests := c.CPUAccounting(o) == "requests"
-	added := 0
+	added, addedStatic := 0, 0
 	memGrows, cpuGrows := false, false
 	memAdds := 0
 	for _, s := range svcs {
+		prev, exists := stored(ctx, os, s.ID)
+		if s.Kind == core.ServiceKindStatic {
+			u.StaticSites++
+			if !exists || prev.Kind != core.ServiceKindStatic {
+				addedStatic++
+			}
+			continue
+		}
 		m, cp, request := footprint(s)
 		u.Services++
 		u.MemoryMB += m
 		u.CPUMilli += cp
 		u.CPURequestMilli += request
 		var oldMem, oldCPU int
-		if prev, ok := stored(ctx, os, s.ID); ok {
+		if exists && prev.Kind != core.ServiceKindStatic {
 			pm, pc, pr := footprint(prev)
 			oldMem, oldCPU = pm, pc
 			if requests {
 				oldCPU = pr
 			}
 		} else {
-			// Updates of existing services never fail on the count, only on resources.
+			// Changing kind consumes a slot in the destination quota.
 			added++
 		}
 		newCPU := cp
@@ -329,8 +343,11 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 		cpuGrows = cpuGrows || newCPU > oldCPU
 	}
 	cpu, accounting := c.cpuUsage(o, u)
-	if added > 0 && existing+len(svcs) > q.MaxServices {
-		return &Error{fmt.Sprintf("the org has reached its limit of %d services (it has %d; this would add %d)", q.MaxServices, existing+len(svcs)-added, added)}
+	if addedStatic > 0 && u.StaticSites > q.MaxStaticSites {
+		return &Error{fmt.Sprintf("the org has reached its limit of %d static sites (it has %d; this would add %d)", q.MaxStaticSites, u.StaticSites-addedStatic, addedStatic)}
+	}
+	if added > 0 && u.Services > q.MaxServices {
+		return &Error{fmt.Sprintf("the org has reached its limit of %d services (it has %d; this would add %d)", q.MaxServices, u.Services-added, added)}
 	}
 	if u.MemoryMB > q.MaxMemoryMB && memGrows {
 		what := fmt.Sprintf("the org's configured memory limits would total %d MB (replicas x memory limit, not memory in use)", u.MemoryMB)
@@ -429,8 +446,8 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 		return err
 	}
 	if svc.Kind == core.ServiceKindStatic {
-		if u.Services > q.MaxServices {
-			return &Error{fmt.Sprintf("cannot deploy %s: the org has %d services; the limit is %d", svc.Name, u.Services, q.MaxServices)}
+		if u.StaticSites > q.MaxStaticSites {
+			return &Error{fmt.Sprintf("cannot deploy %s: the org has %d static sites; the limit is %d", svc.Name, u.StaticSites, q.MaxStaticSites)}
 		}
 		return c.CheckStaticStorage(ctx, os, 0)
 	}
@@ -464,7 +481,10 @@ func (c Checker) CheckStaticStorage(ctx context.Context, os store.OrgStore, addB
 	if err != nil {
 		return err
 	}
-	if used+addBytes > limitBytes {
+	if addBytes < 0 {
+		return fmt.Errorf("negative static bundle size: %w", core.ErrInvalid)
+	}
+	if addBytes > limitBytes-used {
 		return &Error{fmt.Sprintf("static storage quota exceeded: org uses %d MiB and this deployment requires %d MiB (limit %d MiB)",
 			(used+(1<<20)-1)>>20, (addBytes+(1<<20)-1)>>20, q.MaxStaticMB)}
 	}

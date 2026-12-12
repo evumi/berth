@@ -51,6 +51,7 @@ var destructivePosts = map[string]bool{
 	"project dependency-add":       true, // --env-key overwrites an existing variable across environments
 	"config rollback":              true,
 	"config rotate-token":          true,
+	"static publish-files":         true, // replaces the published site
 	"deployment rollback":          true,
 	"deployment cancel":            true,
 	"deployment reject":            true, // cancels the held release
@@ -86,6 +87,7 @@ var destructivePosts = map[string]bool{
 	"update upgrade":               true,
 	"update agents":                true,
 	"service backup-restore":       true,
+	"sandbox publish-static":       true, // may replace an existing artifact
 	"sandbox exec":                 true, // executes arbitrary commands inside the sandbox
 	"sandbox kill":                 true, // immediately terminates and destroys the sandbox container
 	"sandbox stop":                 true, // stops the running sandbox container

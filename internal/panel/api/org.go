@@ -46,6 +46,7 @@ type patchOrgReq struct {
 	MaxMemoryMB         *int            `json:"max_memory_mb"`
 	MaxCPUMilli         *int            `json:"max_cpu_milli"`
 	MaxPreviews         *int            `json:"max_previews"`
+	MaxStaticSites      *int            `json:"max_static_sites"`
 	MaxStaticMB         *int            `json:"max_static_mb"`
 	MaxPublicPorts      *int            `json:"max_public_ports"`
 	MaxSandboxes        *int            `json:"max_sandboxes"`
@@ -93,6 +94,7 @@ func (s *server) patchOrg(w http.ResponseWriter, r *http.Request) {
 		{"max_memory_mb", req.MaxMemoryMB, &u.MaxMemoryMB, 1 << 24},
 		{"max_cpu_milli", req.MaxCPUMilli, &u.MaxCPUMilli, 1 << 24},
 		{"max_previews", req.MaxPreviews, &u.MaxPreviews, 10000},
+		{"max_static_sites", req.MaxStaticSites, &u.MaxStaticSites, 10000},
 		{"max_static_mb", req.MaxStaticMB, &u.MaxStaticMB, 1 << 20},
 		{"max_public_ports", req.MaxPublicPorts, &u.MaxPublicPorts, 1000},
 		{"max_sandboxes", req.MaxSandboxes, &u.MaxSandboxes, 10000},
@@ -162,6 +164,7 @@ func orgChanges(old *core.Org, u store.OrgUpdate) map[string]fieldChange {
 		{"max_memory_mb", old.MaxMemoryMB, u.MaxMemoryMB},
 		{"max_cpu_milli", old.MaxCPUMilli, u.MaxCPUMilli},
 		{"max_previews", old.MaxPreviews, u.MaxPreviews},
+		{"max_static_sites", old.MaxStaticSites, u.MaxStaticSites},
 		{"max_static_mb", old.MaxStaticMB, u.MaxStaticMB},
 		{"max_public_ports", old.MaxPublicPorts, u.MaxPublicPorts},
 		{"max_sandboxes", old.MaxSandboxes, u.MaxSandboxes},

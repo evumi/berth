@@ -43,7 +43,8 @@ function AnalyticsTab() {
   const qc = useQueryClient()
 
   const isDb = svc.source.type === 'database'
-  const edgeAvailable = !isDb && Boolean(svc.public) && svc.kind !== 'grpc' && svc.kind !== 'background'
+  const isStatic = svc.kind === 'static'
+  const edgeAvailable = !isDb && (isStatic || Boolean(svc.public)) && svc.kind !== 'grpc' && svc.kind !== 'background'
   const isWebEligible =
     !isDb &&
     !svc.d2 &&
@@ -51,12 +52,15 @@ function AnalyticsTab() {
     (svc.port > 0 || svc.kind === 'static') &&
     Boolean(svc.public)
 
+  const artifacts = useQuery({ ...q.artifacts(org, svc.project_id), enabled: isStatic })
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, svc.project_id),
     queryFn: () => api.analyticsTracked(org, svc.project_id).then((l) => l.items),
-    enabled: !isDb,
+    enabled: !isDb && !isStatic,
   })
-  const evumiTracked = !!tracked.data?.some((s) => s.service_id === svc.id)
+  const evumiTracked = isStatic
+    ? !!artifacts.data?.items.find((s) => s.id === svc.id)?.evumi.tracked
+    : !!tracked.data?.some((s) => s.service_id === svc.id)
   const domains = useQuery({
     ...q.domains(org, svc.id, env.id),
     enabled: edgeAvailable,
@@ -75,6 +79,7 @@ function AnalyticsTab() {
       toast(t.projectAnalytics.tracking(svc.name))
       await Promise.all([
         qc.invalidateQueries({ queryKey: qk.analyticsTracked(org, svc.project_id) }),
+        qc.invalidateQueries({ queryKey: qk.artifacts(org) }),
         qc.invalidateQueries({ queryKey: ['org', org, 'project', svc.project_id, 'analytics', 'candidates'] }),
         qc.invalidateQueries({ queryKey: analyticsStateKey(org, svc.id) }),
       ])
@@ -86,7 +91,7 @@ function AnalyticsTab() {
     },
   })
 
-  const [range, setRange] = React.useState<EdgeTrafficRange>('today')
+  const [range, setRange] = React.useState<EdgeTrafficRange>(isStatic ? '7d' : 'today')
   const isFetchingEdge = useIsFetching({ queryKey: qk.edgeTraffic(org, svc.id, env.id, range) }) > 0
   const tabRefs = React.useRef<Record<AnalyticsSubTab, HTMLButtonElement | null>>({ edge: null, evumi: null })
 
@@ -101,7 +106,9 @@ function AnalyticsTab() {
     }
   }
 
-  const evumiAvailable = isWebEligible || evumiTracked
+  const evumiAvailable = isStatic
+    ? isWebEligible && !!artifacts.data?.evumi_available
+    : isWebEligible || evumiTracked
   const tabs: AnalyticsSubTab[] = edgeAvailable ? (evumiAvailable ? ['edge', 'evumi'] : ['edge']) : ['evumi']
   const activeTab: AnalyticsSubTab = !edgeAvailable ? 'evumi' : search.tab === 'evumi' && evumiAvailable ? 'evumi' : 'edge'
   const domainScope = formatEdgeDomainScope(domains.data?.items ?? [])
@@ -224,9 +231,9 @@ function AnalyticsTab() {
               canEdit={canEdit}
             />
           </React.Suspense>
-        ) : tracked.isPending ? (
+        ) : !isStatic && tracked.isPending ? (
           <AnalyticsSkeleton />
-        ) : tracked.isError ? (
+        ) : !isStatic && tracked.isError ? (
           <ErrorState error={tracked.error} onRetry={() => void tracked.refetch()} />
         ) : !evumiTracked ? (
           <EmptyState

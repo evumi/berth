@@ -50,7 +50,9 @@ type envStatus struct {
 	// RuntimeStatus reflects withdrawn instances without rewriting deployment history.
 	RuntimeStatus string `json:"runtime_status,omitempty"`
 	// Instances counts healthy instances still eligible for traffic.
-	Instances int `json:"instances"`
+	Instances        int   `json:"instances"`
+	StaticFileCount  int   `json:"static_file_count,omitempty"`
+	StaticBundleSize int64 `json:"static_bundle_size,omitempty"`
 }
 
 type serviceView struct {
@@ -135,39 +137,43 @@ type projectSummaries struct {
 }
 
 func loadProjectSummaries(ctx context.Context, os store.OrgStore, sys store.SystemStore, projectID string) (*projectSummaries, error) {
-	ps := &projectSummaries{sys: sys, latest: map[svcEnv]*core.Deployment{}, live: map[svcEnv]*core.Deployment{},
-		active: map[svcEnv][]core.Instance{}, domains: map[svcEnv][]core.Domain{}}
 	latest, err := os.ProjectLatestDeployments(ctx, projectID)
 	if err != nil {
 		return nil, err
-	}
-	for i := range latest {
-		ps.latest[svcEnv{latest[i].ServiceID, latest[i].EnvironmentID}] = &latest[i]
 	}
 	live, err := os.ProjectLiveDeployments(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
-	for i := range live {
-		ps.live[svcEnv{live[i].ServiceID, live[i].EnvironmentID}] = &live[i]
-	}
 	ins, err := os.ProjectServiceInstances(ctx, projectID)
 	if err != nil {
 		return nil, err
-	}
-	for _, in := range ins {
-		k := svcEnv{in.ServiceID, in.EnvironmentID}
-		ps.active[k] = append(ps.active[k], in)
 	}
 	doms, err := os.ProjectDomains(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
+	return indexSummaries(sys, latest, live, ins, doms), nil
+}
+
+func indexSummaries(sys store.SystemStore, latest, live []core.Deployment, ins []core.Instance, doms []core.Domain) *projectSummaries {
+	ps := &projectSummaries{sys: sys, latest: map[svcEnv]*core.Deployment{}, live: map[svcEnv]*core.Deployment{},
+		active: map[svcEnv][]core.Instance{}, domains: map[svcEnv][]core.Domain{}}
+	for i := range latest {
+		ps.latest[svcEnv{latest[i].ServiceID, latest[i].EnvironmentID}] = &latest[i]
+	}
+	for i := range live {
+		ps.live[svcEnv{live[i].ServiceID, live[i].EnvironmentID}] = &live[i]
+	}
+	for _, in := range ins {
+		k := svcEnv{in.ServiceID, in.EnvironmentID}
+		ps.active[k] = append(ps.active[k], in)
+	}
 	for _, d := range doms {
 		k := svcEnv{d.ServiceID, d.EnvironmentID}
 		ps.domains[k] = append(ps.domains[k], d)
 	}
-	return ps, nil
+	return ps
 }
 
 // statusDeployment is the deployment whose status stands for the service in an environment:
@@ -199,6 +205,7 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 	}
 	if live := ps.live[k]; live != nil {
 		st.LiveID = live.ID
+		st.StaticFileCount, st.StaticBundleSize = live.StaticFileCount, live.StaticBundleSize
 		// Healthy instances are active, so the pair's active instances hold every one counted.
 		// An instance with a health reason (runtime probe failing, restarts spent, stopped
 		// outside Berth) is not counted, and makes a background service degraded as well.
@@ -278,6 +285,7 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 	switch {
 	case err == nil:
 		st.LiveID = live.ID
+		st.StaticFileCount, st.StaticBundleSize = live.StaticFileCount, live.StaticBundleSize
 		ins, err := os.Instances(ctx, live.ID)
 		if err != nil {
 			return st, err
@@ -324,10 +332,18 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	var svc core.Service
-	if err := decode(w, r, &svc, defaultBodyLimit); err != nil {
+	var input struct {
+		core.Service
+		Public *bool `json:"public"`
+	}
+	if err := decode(w, r, &input, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	svc := input.Service
+	svc.Public = svc.Kind == core.ServiceKindStatic
+	if input.Public != nil {
+		svc.Public = *input.Public
 	}
 	// Server-owned fields are never taken from the client. GitHubRepoID is accepted only for a
 	// repository of the org's GitHub App installations (checked against GitHub), so a service
@@ -351,6 +367,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	svc.Slug = slugify(svc.Name)
 	svc.OwnerServiceID = ""
 	svc.Defaults()
+	if err := s.validateArtifact(ctx, os, &svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.normalize(&svc); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -406,7 +426,22 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	err = os.CreateService(ctx, &svc)
+	if svc.Kind == core.ServiceKindStatic && svc.Public {
+		err = s.d.Store.Tx(ctx, func(tx store.Store) error {
+			scoped := tx.Org(os.OrgID())
+			if err := scoped.CreateService(ctx, &svc); err != nil {
+				return err
+			}
+			env, err := resolveStaticUploadEnv(ctx, s, scoped, &svc, "")
+			if err != nil {
+				return err
+			}
+			_, err = s.ensureGeneratedDomain(ctx, scoped, &svc, env)
+			return err
+		})
+	} else {
+		err = os.CreateService(ctx, &svc)
+	}
 	unlock()
 	if err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -419,6 +454,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.d.OTel.NotifyConfigChanged()
 	}
 	afterGit()
+	if svc.Kind == core.ServiceKindStatic && svc.Public {
+		s.scheduleStaticAnalytics(r, &svc)
+		s.routesChanged(ctx)
+	}
 	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID})
 	writeJSON(w, http.StatusCreated, outService(&svc))
 }
@@ -473,6 +512,13 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	if cur.Static != nil { // decoded into: never share cur's
 		st := *cur.Static
+		if st.AutoEvumi != nil {
+			st.AutoEvumi = new(*st.AutoEvumi)
+		}
+		if st.ExpiresAt != nil {
+			at := *st.ExpiresAt
+			st.ExpiresAt = &at
+		}
 		st.BuildCommand = append([]string(nil), cur.Static.BuildCommand...)
 		st.Redirects = append([]core.StaticRedirect(nil), cur.Static.Redirects...)
 		st.Headers = append([]core.StaticHeader(nil), cur.Static.Headers...)
@@ -602,6 +648,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	overlapTransition(cur, &next, body)
 	next.Defaults()
+	if err := s.validateArtifact(ctx, os, &next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.normalize(&next); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -782,8 +832,18 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		(next.Public != cur.Public || next.Kind != cur.Kind || !reflect.DeepEqual(next.Static, cur.Static)) {
 		s.routesChanged(ctx)
 	}
+	if next.Kind == core.ServiceKindStatic && (cur.Kind != next.Kind || cur.Public != next.Public || staticAnalyticsChanged(cur.Static, next.Static)) {
+		s.scheduleStaticAnalytics(r, &next)
+	}
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, outService(&next))
+}
+
+func staticAnalyticsChanged(before, after *core.StaticConfig) bool {
+	if before == nil || after == nil {
+		return before != after
+	}
+	return !reflect.DeepEqual(before.AutoEvumi, after.AutoEvumi) || !reflect.DeepEqual(before.ExpiresAt, after.ExpiresAt)
 }
 
 func cloneServiceOTel(in *core.ServiceOTel) *core.ServiceOTel {

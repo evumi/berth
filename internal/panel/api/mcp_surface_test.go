@@ -228,7 +228,10 @@ func TestMCPResourcesAndPrompts(t *testing.T) {
 		}
 	}
 	p, err := s.ListPrompts(t.Context(), nil)
-	if err != nil || len(p.Prompts) != 3 {
+	if err != nil || len(p.Prompts) != 5 {
 		t.Fatalf("prompts %v %v", p, err)
+	}
+	if _, err := s.GetPrompt(t.Context(), &sdk.GetPromptParams{Name: "remix-artifact", Arguments: map[string]string{"org": "org_1", "service": "svc_1", "name": "Remix"}}); err != nil {
+		t.Fatal(err)
 	}
 }

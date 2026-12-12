@@ -204,7 +204,7 @@ var sessionOnly = map[string]bool{
 	"POST /auth/invitations/inspect": true, "POST /auth/invitations/accept": true, "POST /auth/reset-password": true,
 	"POST /script-webhooks/{org}/{webhook}":                true,
 	"POST /notify-interactions/{provider}/{org}/{channel}": true,
-	"POST /deploy-hooks": true, "POST /deploy-hooks/{token}": true,
+	"POST /deploy-hooks":                                   true, "POST /deploy-hooks/{token}": true,
 	"GET /public/status/{slug}": true, "GET /public/status/{slug}/feed.atom": true, "GET /public/templates": true,
 	"POST /github/webhook": true, "GET /github/setup": true, "GET /github/oauth/callback": true,
 	"POST /git/webhook/{connection}": true,
@@ -317,6 +317,11 @@ func cliLogin(t *testing.T, h *harness, op *httptest.Server, approver *client, o
 
 func cliLoginRefresh(t *testing.T, h *harness, op *httptest.Server, approver *client, orgs []string, scopes ...string) (*client, string) {
 	t.Helper()
+	return cliLoginWithPassword(t, h, op, approver, "", orgs, scopes...)
+}
+
+func cliLoginWithPassword(t *testing.T, h *harness, op *httptest.Server, approver *client, password string, orgs []string, scopes ...string) (*client, string) {
+	t.Helper()
 	res, err := http.PostForm(op.URL+oauth.Path+"/device_authorization", url.Values{"client_id": {oauth.ClientID}, "scope": {"openid offline_access"}})
 	must(t, err)
 	var start struct {
@@ -327,7 +332,7 @@ func cliLoginRefresh(t *testing.T, h *harness, op *httptest.Server, approver *cl
 	res.Body.Close()
 	var v oauthView
 	approver.must(200, "GET", "/oauth/device?user_code="+start.UserCode, nil, &v)
-	approver.must(200, "POST", "/oauth/requests/"+v.Request.ID+"/approve", map[string]any{"orgs": orgs, "scopes": scopes, "high_risk_ttl": "1h"}, nil)
+	approver.must(200, "POST", "/oauth/requests/"+v.Request.ID+"/approve", map[string]any{"orgs": orgs, "scopes": scopes, "high_risk_ttl": "1h", "password": password}, nil)
 	res, err = http.PostForm(op.URL+oauth.Path+"/token", url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
 		"device_code": {start.DeviceCode}, "client_id": {oauth.ClientID}})
 	must(t, err)

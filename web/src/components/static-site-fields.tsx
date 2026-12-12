@@ -1,9 +1,11 @@
+import { SiteExpiry } from './static-site/expiry'
+import { StaticRules } from './static-site/rules'
 import * as React from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { HardDrive, Layers } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { storageApi, storageKey } from '@/lib/storage'
-import type { StaticConfig, StaticStorageBackend } from '@/lib/types'
+import type { ArtifactKind, StaticConfig, StaticProxyRoute, StaticRedirect } from '@/lib/types'
 import { cleanArgs } from '@/lib/command'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
@@ -17,12 +19,33 @@ import { Switch } from './ui/menu'
 export const DEFAULT_STATIC_BUCKET = 'static-sites'
 const CREATE_NEW_BUCKET = '__create_new__'
 
+export interface ArtifactForm {
+  autoEvumi: boolean | null
+  kind: ArtifactKind | ''
+  title: string
+  description: string
+  tags: string
+  routes: StaticProxyRoute[]
+  state: boolean
+  publicWrite: boolean
+}
+
+export function artifactTags(raw: string): string[] {
+  return [...new Set(raw.split(/[,，]/).map(tag => tag.trim().replace(/\s+/g, ' ').toLowerCase()).filter(Boolean))]
+}
+
 export interface StaticSiteFormValue {
+  artifact: ArtifactForm
   outputDir: string
   buildCommand: string[]
   spaFallback: boolean
   cleanUrls: boolean
   notFoundPage: string
+  directoryListing: boolean
+  autoViewer: boolean
+  expiresAt: string | null
+  redirects: StaticRedirect[]
+  headers: { path: string; pairs: {name: string; value: string}[] }[]
   /** '' = inherit org/platform default. */
   storageBackend: '' | 'local' | 'internal_s3'
   storageBucket: string
@@ -32,10 +55,25 @@ export interface StaticSiteFormValue {
 export function defaultStaticForm(c?: StaticConfig | null): StaticSiteFormValue {
   const backend = c?.storage_backend === 'local' || c?.storage_backend === 'internal_s3' ? c.storage_backend : ''
   return {
+    artifact: {
+      autoEvumi: c?.auto_evumi ?? null,
+      kind: c?.artifact_kind ?? '',
+      title: c?.title ?? '',
+      description: c?.description ?? '',
+      tags: c?.tags?.join(', ') ?? '',
+      routes: c?.proxy_routes?.map(r => ({ ...r })) ?? [],
+      state: !!c?.state_enabled,
+      publicWrite: !!c?.state_public_write,
+    },
     outputDir: c?.output_dir ?? '',
     buildCommand: [...(c?.build_command ?? [])],
     spaFallback: c ? c.spa_fallback : true,
     cleanUrls: c ? c.clean_urls : true,
+    directoryListing: !!c?.directory_listing,
+    autoViewer: !!c?.auto_viewer,
+    expiresAt: c?.expires_at ?? null,
+    redirects: c?.redirects?.map(r => ({...r})) ?? [],
+    headers: c?.headers?.map(h => ({path:h.path, pairs: Object.entries(h.headers).map(([name, value]) => ({name, value}))})) ?? [],
     notFoundPage: c?.not_found_page ?? '/404.html',
     storageBackend: backend,
     storageBucket: c?.storage_bucket || DEFAULT_STATIC_BUCKET,
@@ -44,19 +82,34 @@ export function defaultStaticForm(c?: StaticConfig | null): StaticSiteFormValue 
 }
 
 export function toStaticConfigInput(v: StaticSiteFormValue, existing?: StaticConfig | null): StaticConfig {
+  const a = v.artifact
+  const tags = artifactTags(a.tags)
   const cmd = cleanArgs(v.buildCommand)
   const internal = v.storageBackend === 'internal_s3'
   const bucket = internal ? (v.storageBucket.trim() || DEFAULT_STATIC_BUCKET) : ''
   return {
+    ...(a.autoEvumi !== null || existing?.auto_evumi != null ? { auto_evumi: a.autoEvumi } : {}),
+    ...(a.kind || existing?.artifact_kind ? { artifact_kind: a.kind } : {}),
+    ...(a.title || existing?.title ? { title: a.title.trim() } : {}),
+    ...(a.description || existing?.description ? { description: a.description.trim() } : {}),
+    ...(tags.length || existing?.tags?.length ? { tags } : {}),
+    ...(a.routes.length || existing?.proxy_routes?.length ? { proxy_routes: a.routes } : {}),
+    ...(a.state || existing?.state_enabled ? { state_enabled: a.state } : {}),
+    ...(a.publicWrite || existing?.state_public_write ? { state_public_write: a.state && a.publicWrite } : {}),
     output_dir: v.outputDir.trim(),
-    ...(cmd.length > 0 ? { build_command: cmd } : {}),
+    ...(cmd.length || existing?.build_command?.length ? { build_command: cmd } : {}),
     spa_fallback: v.spaFallback,
     clean_urls: v.cleanUrls,
     not_found_page: v.notFoundPage.trim() || '/404.html',
-    ...(existing?.redirects?.length ? { redirects: existing.redirects } : {}),
-    ...(existing?.headers?.length ? { headers: existing.headers } : {}),
-    ...(v.storageBackend ? { storage_backend: v.storageBackend as StaticStorageBackend } : {}),
-    ...(internal ? { storage_bucket: bucket, auto_enable_storage: v.autoEnableStorage } : {}),
+    ...(v.directoryListing || existing?.directory_listing ? {directory_listing: v.directoryListing} : {}),
+    ...(v.autoViewer || existing?.auto_viewer ? {auto_viewer: v.autoViewer} : {}),
+    ...(v.expiresAt || existing?.expires_at ? {expires_at: v.expiresAt} : {}),
+    ...(v.redirects.length || existing?.redirects?.length ? { redirects: v.redirects } : {}),
+    ...(v.headers.length || existing?.headers?.length ? { headers: v.headers.map(h => ({
+      path: h.path, headers: Object.fromEntries(h.pairs.map(pair => [pair.name.trim(), pair.value])),
+    })) } : {}),
+    ...(v.storageBackend || existing?.storage_backend === 'internal_s3' || existing?.storage_backend === 'local' ? { storage_backend: v.storageBackend } : {}),
+    ...(internal ? { storage_bucket: bucket, auto_enable_storage: v.autoEnableStorage } : existing?.storage_backend === 'internal_s3' ? { storage_bucket: '' } : {}),
   }
 }
 
@@ -309,6 +362,7 @@ export function StaticSiteFields({
   onChange,
   disabled,
   showBuildFields = true,
+  showStorage = true,
   idPrefix = 'static',
 }: {
   org: string
@@ -317,18 +371,11 @@ export function StaticSiteFields({
   onChange: (v: StaticSiteFormValue) => void
   disabled?: boolean
   showBuildFields?: boolean
+  showStorage?: boolean
   idPrefix?: string
 }) {
   const t = useT()
   const ss = t.staticSite
-  const st = ss.storage
-
-  const storageOptions: { key: '' | 'local' | 'internal_s3'; name: string; hint: string }[] = [
-    { key: '', name: st.backends.inherit.name, hint: st.backends.inherit.hint },
-    { key: 'local', name: st.backends.local.name, hint: st.backends.local.hint },
-    { key: 'internal_s3', name: st.backends.internal_s3.name, hint: st.backends.internal_s3.hint },
-  ]
-
   return (
     <div className="flex flex-col gap-5">
       {showBuildFields && (
@@ -405,68 +452,99 @@ export function StaticSiteFields({
             onCheckedChange={(cleanUrls) => onChange({ ...value, cleanUrls })}
           />
         </div>
-      </div>
-
-      <div className="flex flex-col gap-3 border-t border-border-light pt-5">
-        <div>
-          <div className="flex items-center gap-1.5 text-base font-medium text-title">
-            <Layers className="size-4 text-description" />
-            {st.serviceTitle}
+        {(['autoViewer','directoryListing'] as const).map(key => {
+          const w = ss.workbench
+          const label = key === 'autoViewer' ? w.viewer : w.listing
+          return <div key={key} className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0">
+              <div className="text-base font-medium text-title">{label}</div>
+              <p className="mt-1 font-desc text-xs text-description">{key === 'autoViewer' ? w.viewerNote : w.listingNote}</p>
+            </div>
+            <Switch aria-label={label} disabled={disabled} checked={value[key]} onCheckedChange={checked => onChange({...value, [key]:checked})} />
           </div>
-          <p className="mt-0.5 font-desc text-xs text-description">{st.serviceHint}</p>
-        </div>
-        <div role="radiogroup" aria-label={st.serviceTitle} className="grid gap-2 sm:grid-cols-3">
-          {storageOptions.map((opt) => {
-            const active = value.storageBackend === opt.key
-            return (
-              <button
-                key={opt.key || 'inherit'}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                disabled={disabled}
-                onClick={() =>
-                  onChange({
-                    ...value,
-                    storageBackend: opt.key,
-                    ...(opt.key === 'internal_s3'
-                      ? {
-                          storageBucket: value.storageBucket || DEFAULT_STATIC_BUCKET,
-                          autoEnableStorage: true,
-                        }
-                      : {}),
-                  })
-                }
-                className={cn(
-                  'flex items-start gap-2.5 rounded-md border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
-                  active && 'border-primary bg-fill-weak hover:border-primary',
-                )}
-              >
-                <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
-                  {active && <span className="size-2 rounded-full bg-primary" />}
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-sm font-medium text-title">{opt.name}</span>
-                  <span className="mt-0.5 block font-desc text-xs text-description">{opt.hint}</span>
-                </span>
-              </button>
-            )
-          })}
-        </div>
-
-        {value.storageBackend === 'internal_s3' && (
-          <InternalS3BucketPicker
-            org={org}
-            projectId={projectId}
-            bucket={value.storageBucket}
-            onBucketChange={(storageBucket) => onChange({ ...value, storageBucket })}
-            autoEnable={value.autoEnableStorage}
-            onAutoEnableChange={(autoEnableStorage) => onChange({ ...value, autoEnableStorage })}
-            disabled={disabled}
-            idPrefix={`${idPrefix}-s3`}
-          />
-        )}
+        })}
       </div>
+
+      <SiteExpiry id={idPrefix+'-expiry'} value={value.expiresAt} onChange={expiresAt => onChange({...value, expiresAt})} disabled={disabled} />
+      <StaticRules value={value} onChange={onChange} disabled={disabled} />
+
+      {showStorage && (
+        <StaticStorageFields {...{ org, projectId, value, onChange, disabled, idPrefix }} />
+      )}
+    </div>
+  )
+}
+
+export function StaticStorageFields({
+  org, projectId, value, onChange, disabled, idPrefix,
+}: Pick<React.ComponentProps<typeof StaticSiteFields>, 'org' | 'projectId' | 'value' | 'onChange' | 'disabled'> & { idPrefix: string }) {
+  const st = useT().staticSite.storage
+  const storageOptions: { key: '' | 'local' | 'internal_s3'; name: string; hint: string }[] = [
+    { key: '', name: st.backends.inherit.name, hint: st.backends.inherit.hint },
+    { key: 'local', name: st.backends.local.name, hint: st.backends.local.hint },
+    { key: 'internal_s3', name: st.backends.internal_s3.name, hint: st.backends.internal_s3.hint },
+  ]
+
+  return (
+    <div className="flex flex-col gap-3 border-t border-border-light pt-5">
+      <div>
+        <div className="flex items-center gap-1.5 text-base font-medium text-title">
+          <Layers className="size-4 text-description" />
+          {st.serviceTitle}
+        </div>
+        <p className="mt-0.5 font-desc text-xs text-description">{st.serviceHint}</p>
+      </div>
+      <div role="radiogroup" aria-label={st.serviceTitle} className="grid gap-2 sm:grid-cols-3">
+        {storageOptions.map((opt) => {
+          const active = value.storageBackend === opt.key
+          return (
+            <button
+              key={opt.key || 'inherit'}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              disabled={disabled}
+              onClick={() =>
+                onChange({
+                  ...value,
+                  storageBackend: opt.key,
+                  ...(opt.key === 'internal_s3'
+                    ? {
+                        storageBucket: value.storageBucket || DEFAULT_STATIC_BUCKET,
+                        autoEnableStorage: true,
+                      }
+                    : {}),
+                })
+              }
+              className={cn(
+                'flex items-start gap-2.5 rounded-md border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
+                active && 'border-primary bg-fill-weak hover:border-primary',
+              )}
+            >
+              <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
+                {active && <span className="size-2 rounded-full bg-primary" />}
+              </span>
+              <span className="min-w-0">
+                <span className="block text-sm font-medium text-title">{opt.name}</span>
+                <span className="mt-0.5 block font-desc text-xs text-description">{opt.hint}</span>
+              </span>
+            </button>
+          )
+        })}
+      </div>
+
+      {value.storageBackend === 'internal_s3' && (
+        <InternalS3BucketPicker
+          org={org}
+          projectId={projectId}
+          bucket={value.storageBucket}
+          onBucketChange={(storageBucket) => onChange({ ...value, storageBucket })}
+          autoEnable={value.autoEnableStorage}
+          onAutoEnableChange={(autoEnableStorage) => onChange({ ...value, autoEnableStorage })}
+          disabled={disabled}
+          idPrefix={`${idPrefix}-s3`}
+        />
+      )}
     </div>
   )
 }

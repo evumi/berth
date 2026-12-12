@@ -169,6 +169,7 @@ type Deps struct {
 	// (external_ingress.go). Nil: its routes work on the settings but nothing is configured.
 	// StaticStore manages zero-container static site .site bundle storage (local, internal_s3, external_s3).
 	StaticStore     StaticStorageManager
+	ExportArtifact  func(context.Context, *core.Sandbox, string, func(io.Reader, bool) error) error
 	DatabaseIngress DatabaseIngress
 	// PublicTCPProxy, PublicPortAllowlists, and PublicPortCaps back service public TCP/UDP ports
 	// (public_ports.go). Nil: routes still save settings and redeploy on changes.
@@ -252,22 +253,23 @@ type Deps struct {
 }
 
 type server struct {
-	d             Deps
-	storageStore  store.Store
-	log           *slog.Logger
-	mw            *auth.Middleware
-	limiter       *auth.Limiter
-	heartbeat     time.Duration
-	terms         terminalCounter
-	termReg       terminalRegistry
-	termCfg       atomic.Pointer[terminalConfig]
-	reveals       revealLimiter
-	diags         revealLimiter
-	scriptTests   revealLimiter
-	scriptHooks   revealLimiter
-	scriptHookIPs *auth.Limiter
-	deployHooks   revealLimiter
-	deployHookIPs *auth.Limiter
+	staticAnalytics staticAnalyticsQueue
+	d               Deps
+	storageStore    store.Store
+	log             *slog.Logger
+	mw              *auth.Middleware
+	limiter         *auth.Limiter
+	heartbeat       time.Duration
+	terms           terminalCounter
+	termReg         terminalRegistry
+	termCfg         atomic.Pointer[terminalConfig]
+	reveals         revealLimiter
+	diags           revealLimiter
+	scriptTests     revealLimiter
+	scriptHooks     revealLimiter
+	scriptHookIPs   *auth.Limiter
+	deployHooks     revealLimiter
+	deployHookIPs   *auth.Limiter
 	// registryChecks throttles the wizard's anonymous registry probes, per user.
 	registryChecks revealLimiter
 	// registryChecker is the lazily built default when Deps.RegistryChecker is nil.
@@ -313,6 +315,9 @@ type server struct {
 	staticUploads      revealLimiter
 	staticUploadMu     sync.Mutex
 	staticUploadActive map[string]int
+	staticManifests    staticManifestCache
+	staticReads        revealLimiter
+	staticReadSlots    chan struct{}
 	// chatPairBegins, chatPairChan, chatPairUser throttle chat identity pairing generation
 	// and redemption (chat_identities.go, chat_interactions.go).
 	chatPairBegins revealLimiter
@@ -422,6 +427,8 @@ func newServer(d Deps) *server {
 	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
 	s.archiveSem = make(chan struct{}, 4)
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
+	s.staticReads = revealLimiter{limit: 60, window: time.Minute}
+	s.staticReadSlots = make(chan struct{}, 4)
 	s.staticUploads = revealLimiter{limit: 10, window: time.Minute}
 	s.staticUploadActive = map[string]int{}
 	s.chatPairBegins = revealLimiter{limit: 10, window: time.Minute}
@@ -495,7 +502,7 @@ func (s *server) routes() http.Handler {
 	owner := m.RequireRole(core.RoleOwner)
 
 	s.mux = r
-	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics)      // authenticated by the config token, not a session
+	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics) // authenticated by the config token, not a session
 	r.Post(apiPrefix+"/internal/bootstrap/exchange", s.exchangeMachineBootstrap)
 	r.Post(apiPrefix+"/internal/runner/claim", s.claimStandaloneRunnerJob)
 	r.Post(apiPrefix+"/internal/runner/complete", s.completeStandaloneRunnerJob)
@@ -906,6 +913,12 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/deployments", s.listDeployments)
 				r.With(nonViewer).Post("/services/{service}/deployments", s.createDeployment)
 				r.With(nonViewer).Post("/services/{service}/static-upload", s.uploadStaticSite)
+				r.With(nonViewer).Post("/services/{service}/static-files", s.publishStaticFiles)
+				r.With(nonViewer).Patch("/services/{service}/static-files", s.patchStaticFiles)
+				r.Get("/services/{service}/static-diff", s.staticDiff)
+				r.With(arch).Post("/services/{service}/static-fork", s.forkStatic)
+				r.Get("/deployments/{deployment}/static-files", s.staticManifest)
+				r.Get("/deployments/{deployment}/static-files/*", s.staticFile)
 				r.With(orgWide).Get("/static-storage", s.getOrgStaticStorage)
 				r.With(owner).Put("/static-storage", s.putOrgStaticStorage)
 				r.With(owner).Delete("/static-storage", s.deleteOrgStaticStorage)
@@ -916,6 +929,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/logs/context", s.logContext)
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
 				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
+				r.Get("/artifacts", s.listArtifacts)
 				r.Get("/services/{service}/edge-traffic", s.serviceEdgeTraffic)
 				r.Get("/services/{service}/redirects", s.listServiceRedirects)
 				r.With(arch).Post("/services/{service}/redirects", s.upsertServiceRedirect)

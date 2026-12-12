@@ -2,6 +2,8 @@ package routing
 
 import (
 	"context"
+	"net/netip"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -56,7 +58,7 @@ type EdgeHost struct {
 	WAF    *core.WAFProfile
 	// Analytics is set for production domains of services bound to Evumi in host mode. It is
 	// not fail-closed: a host without an edge still serves its app, just without the script.
-	Analytics   *core.AnalyticsProfile
+	Analytics *core.AnalyticsProfile
 	// OTelRUM enables the first-party Browser RUM OTLP/HTTP trace endpoint (/_berth/otel/v1/traces)
 	// on this domain with strict Origin allowlist checks. Never fail-closed.
 	OTelRUM     *core.OTelRUMProfile
@@ -111,6 +113,11 @@ func (r *Refresher) edgeStorage(nodeID string) bool {
 func (r *Refresher) staticEdge(nodeID string) bool {
 	c, ok := r.relayCaps.(interface{ StaticEdge(string) bool })
 	return ok && c.StaticEdge(nodeID)
+}
+
+func (r *Refresher) staticWaiting(nodeID string) bool {
+	c, ok := r.relayCaps.(interface{ StaticWaiting(string) bool })
+	return ok && c.StaticWaiting(nodeID)
 }
 
 // SetEdge installs the edge source. Call before the first push; nil: no hostname goes through
@@ -276,4 +283,54 @@ func storageEdgeHost(in Input, opt Options, dm core.Domain, host string, sv core
 		}
 	}
 	return h
+}
+
+// Edge rejects the whole host if a proxy has an invalid service ID, even for an empty pool.
+var proxyServiceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+// Resolve from the routed instances, including private HTTP services, without
+// creating a public router for the target. Only same-environment IPs qualify.
+func artifactProxies(in Input, opt Options, site core.Service, env string, routes []core.StaticProxyRoute) []*agentpb.EdgeStaticProxy {
+	var out []*agentpb.EdgeStaticProxy
+	for _, route := range routes {
+		if len(out) >= 10 || !core.ValidStaticProxyPrefix(route.Prefix) {
+			continue
+		}
+		if route.ServiceID == site.ID || !proxyServiceID.MatchString(route.ServiceID) {
+			continue
+		}
+		dst, found := in.Services[route.ServiceID]
+		if found && (dst.ID != route.ServiceID || dst.OrgID != site.OrgID || dst.ProjectID != site.ProjectID) {
+			continue
+		}
+		// The binding owns its prefix until explicitly removed. An unavailable
+		// target must leave an empty pool so a broader route cannot take over.
+		p := &agentpb.EdgeStaticProxy{ServiceId: route.ServiceID, Prefix: route.Prefix, StripPrefix: route.StripPrefix}
+		out = append(out, p)
+		if !found || !site.StaticProxyTarget(&dst) {
+			continue
+		}
+		for _, d := range in.Domains {
+			if d.ServiceID == dst.ID && d.EnvironmentID == env {
+				guard, _ := in.Edge.host(d.ID)
+				p.Protected = p.Protected || guard.Protected
+			}
+		}
+		if dst.Paused || dst.Port <= 0 {
+			continue
+		}
+		for _, i := range in.Instances {
+			if i.ServiceID != dst.ID || i.OrgID != site.OrgID || i.EnvironmentID != env || i.ServiceKind() != core.ServiceHTTP || !Routable(i) || !ReachableFrom(i, opt.NodeID) {
+				continue
+			}
+			addr, err := netip.ParseAddrPort(i.BackendAddr)
+			if err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" || addr.Addr().IsUnspecified() || addr.Addr().IsMulticast() || addr.Addr().IsLinkLocalUnicast() {
+				continue
+			}
+			p.Backends = append(p.Backends, &agentpb.EdgeBackend{Url: "http://" + addr.String(), NodeId: i.NodeID, Weight: int32(i.Weight), Region: in.NodeRegions[i.NodeID]})
+		}
+		sort.Slice(p.Backends, func(a, b int) bool { return p.Backends[a].Url < p.Backends[b].Url })
+	}
+	sort.SliceStable(out, func(a, b int) bool { return len(out[a].Prefix) > len(out[b].Prefix) })
+	return out
 }

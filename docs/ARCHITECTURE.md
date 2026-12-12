@@ -7304,9 +7304,10 @@ Berth serves AI agents over the Model Context Protocol in two forms, built from 
   audits all run unchanged; `internal/panel/mcp` never touches the store and adds no data path
   around the handler chain.
 
-**Tools.** Six meta tools instead of one per route: `berth_context`, `berth_search` (offline,
+**Tools.** Seven tools share the command table, including `berth_context`, `berth_search` (offline,
 over the table), `berth_read` (GET, batches up to 10), `berth_write`, `berth_deploy` (deploys
-and follows the stream to the end) and `berth_logs` (bounded). A few hundred routes as separate
+and follows the stream to the end), `berth_publish_static` (inline replacements, incremental patches or, on local stdio,
+a local build directory, archive or file) and `berth_logs` (bounded). A few hundred routes as separate
 tools would cost more context than most tasks use, and the split by read/write lets a client
 auto-approve reads and confirm writes. Raw `{method, path}` calls are matched against the
 table, so a hidden command is not reachable by its path either. A 2xx body is passed to the
@@ -7314,7 +7315,7 @@ model (cut at 24 KiB by default, still valid JSON); a non-2xx body is never pass
 documented panel error (`catalog.ParsePanelError`) reaches the model, and anything else becomes
 "panel returned HTTP n". Secret values in the `cli` echo are `<redacted>`.
 
-**What is never offered.** Interactive shells, the SQL prompt, binary uploads and downloads,
+**What is never offered.** Interactive shells, the SQL prompt, arbitrary storage file transfers,
 `login`/`logout`/`panel`/`self-update`. On `/mcp`, also every command that needs `terminal` or
 `platform:admin`, scopes a third-party client can never be granted.
 
@@ -7401,13 +7402,113 @@ HTTP service).
   (`ErrHealthcheckUnsupported`), so a mixed fleet fails such a deploy with an upgrade message
   before any container is created. The probe's detail is redacted in full and only then cut to
   300 bytes on a rune boundary.
-- **static** (Zero-Container Edge Static Sites): `port` is `0`, `instances` is `0`, no runtime
-  container is started. Builds (or direct tarball/zip uploads via `/static-upload`) produce
-  content-addressed immutable `.site` archives stored in `panel_local`, S3, or Berth Object
-  Storage (`storage_meta_cipher`/`nonce` sealed per bundle with the org DEK). Berth Edge streams
-  assets directly on every ingress node with pre-compressed Brotli/gzip serving, `clean_urls`,
-  `spa_fallback`, `_redirects`, `_headers` (with service header overrides applied after repo
-  `_headers`), WAF response-header inspection, and instant rollback across prior deployments.
+- **static** uses zero instances and port 0. The same service can accept direct uploads
+  and Git builds when a repository is configured. See [the publishing API](API.md#zero-container-edge-static-sites).
+
+### Static site lifecycle
+
+A direct site uses `source.type: static`. Older static services with a Git source and no
+repository follow the same path. Creating a public site allocates the production hostname
+in the same transaction. Routing emits a waiting `EdgeStatic` until the first live bundle.
+A missing edge capability fails closed. The additive protobuf fields let older agents
+continue serving existing bundles. Agents without `Hello.static_waiting` retain the
+not-ready page until a bundle is available. Upgrade ingress agents for waiting pages, viewers and
+listings. On supported agents the waiting page polls the uncached `/_berth/static-ready`
+endpoint and reloads when the site becomes live.
+
+The browser and CLI pack directories without invoking a shell. Both apply the root
+`.berthignore` before packing, matching Go path patterns per component and treating
+a whole `**` component as zero or more directories. The API accepts raw files,
+archives or JSON file arrays. All publish paths use project authorization, per-user
+and per-org limits, quotas, release policy and one queue. A bearer grant needs `deploy`
+for content and additionally `services:write` for site-wide settings. The packer validates normalized
+paths, link types, expansion size and file counts before producing an immutable `.site`.
+It sorts upload paths, precompresses eligible files and compiles repository rules together
+with service redirects and header overrides. Optional wrapper removal and single HTML
+promotion happen before packing. Git builds use the configured output directory.
+
+The panel persists bundles locally, in a project storage bucket or in external S3, sealing
+storage metadata per bundle with the org DEK. The live SHA-256 and compiled rules decide
+whether an upload can reuse the current deployment. An explicit base version is checked
+before packing and again inside the queue transaction. The transaction records the bundle,
+deployment, initial log and timeline together. Failed transactions discard the new object.
+The API resolves retained snapshots through the caller's OrgStore on every read, including
+cache hits. It checks service, environment and digest against the requested deployment.
+A bounded LRU stores manifests. Opening a bundle verifies its digest and uses a private,
+size-limited temporary file for random access. The API never interprets visitor file
+paths as panel filesystem paths.
+
+Git runs `queued → building → staging → switching → live`. Direct uploads and rollback
+skip building. The orchestrator stages each ingress copy, records timing, switches the live
+pointer and refreshes routes. Rollback reuses a retained bundle and its rules. Web, CLI and
+MCP use the same persisted deployment log, timeline and SSE stream. Build-log search works
+independently of runtime log collection. The service sidebar keeps the usual navigation,
+adds Artifact Studio for static sites and omits container-only views. Overview shows publishing and
+the current deployment. History, logs, snapshot files and settings have separate views.
+
+Edge serves assets with Brotli/gzip negotiation, clean URLs, SPA fallback and WAF response
+inspection. Without an index, the opt-in viewer renders a single supported media asset,
+PDF or escaped text (first 256 KiB). The opt-in directory listing is paginated. Generated
+pages use escaped templates, a nonce-based CSP, `nosniff` and `no-store`. They do not
+inherit uploaded response headers or toolbar scripts. When the production host has
+an active Evumi collection profile, the template loads `/_berth/a.js` with the page
+nonce and posts to `/_berth/a/e`. Both are aliases of the first-party proxy. The CSP
+allows only scripts carrying that nonce and connections to the same origin. Waiting
+pages use the readiness poll alone. The orchestrator scans expiry
+at startup and once per minute. It rechecks the site under the pause lock and transaction,
+records `service.static_expired` and uses the normal pause path to withdraw routes.
+History and retained bundles survive. Clear or extend expiry before resuming.
+
+### Berth Artifacts
+
+Studio, the CLI and MCP patch the same live bundle. The packer reads retained entries
+one at a time and records how many compiled rules came from files so that a later edit
+can replace service rules without losing repository rules. Diff compares verified
+manifest metadata. Fork streams the original verified bytes to the destination's storage.
+Sandbox export reuses a node-bound, single-use upload on the mTLS agent channel. The
+worker filters a tar stream rooted in the workspace, rejects links and special files and
+applies sandbox redaction. The panel validates and packs the result before queueing.
+Only the workspace transfer accepts raw content. Builder transfers still require a
+validated site. New services, domains and deployment records commit together.
+
+Each artifact is a standard static service. A fork gets its own ID, hostname and
+deployment history. The quota checker charges static sites to `max_static_sites`
+(default 100) and retained bytes to `max_static_mb`. Container slots, CPU and memory
+remain independent. Direct uploads and Git builds share the organization lock and
+recheck storage against the final object before committing its metadata.
+
+Explore lists the caller's authorized projects in one organization-wide view. The
+canvas can hide standalone sites while preserving their dependency edges. The panel
+computes production targets from scoped projects, batches service status and groups
+Edge totals by service and day once per telemetry shard. A warm day replaces pruned
+hours. Coverage masks exclude duplicate legacy rows during backfill. The registry
+snapshots pending counters in one pass. Visitors are a union of HLL sketches within
+each UTC day, summed over the window. The seven-day chart always ends today.
+
+An active provider and the site's `auto_evumi` / expiry policy control a background
+job after creation, fork or settings changes. The job rechecks committed state and
+tracks production through the analytics capability. Only a grant for this service
+can supply its Evumi site. The OAuth callback schedules collection after consent.
+Teardown and TTL pause drop the local binding before route withdrawal. Edge metrics
+continue to work when Evumi is unavailable.
+
+Studio shares the Worker workspace's
+CodeMirror editor, file explorer, panel separators, toolbar and narrow-screen navigation.
+Only panel dimensions persist locally. Studio holds edits in memory, reuses the lazy
+Highlights tokenizer and Prettier worker and previews drafts in an opaque
+`allow-scripts` iframe. A dedicated sandboxed document receives the draft through a
+one-use message port. Its CSP blocks network access from draft scripts. Text comparisons
+load only the selected pair of source files.
+
+Edge uses local Markdown parsing and escaped templates for documents and data. Previews
+read up to 256 KiB, tables show at most 200 rows and 32 columns, and galleries paginate
+at 100 items. The panel resolves same-project proxy bindings to reachable numeric instance
+addresses in the site's environment. Edge checks the longest prefix first and retains
+the site's gate and WAF. State requests are limited by service and IP. The authenticated
+ingress forwards them by mTLS to the panel, which checks the current site, domain,
+environment and write policy and uses the existing project KV manager. Storage credentials
+stay inside the platform. See [Artifact settings](API.md#artifact-settings-and-same-origin-endpoints)
+for limits. Upgrade both ingress and sandbox agents when deploying these features.
 
 ## Public TCP/UDP port exposure
 

@@ -24,6 +24,7 @@ type spec struct {
 	method  string
 	path    string // route under /api/v1; {x} is the value of --x
 	escaped []string
+	tail    string // final placeholder for a relative path spanning multiple segments
 	query   []qparam
 	body    []field
 	// dataFile adds --data-file: a JSON object merged under the body flags.
@@ -99,7 +100,7 @@ var placeholder = regexp.MustCompile(`\{([a-z_]+)\}`)
 var envDefaults = map[string]string{"org": "BERTH_ORG", "project": "BERTH_PROJECT", "service": "BERTH_SERVICE", "env": "BERTH_ENV"}
 
 var flagUsage = map[string]string{
-	"org": "Organization ID (or BERTH_ORG)", "project": "Project ID (or BERTH_PROJECT)", "service": "Service ID (or BERTH_SERVICE)",
+	"path": "Relative file path in a static snapshot", "org": "Organization ID (or BERTH_ORG)", "project": "Project ID (or BERTH_PROJECT)", "service": "Service ID (or BERTH_SERVICE)",
 	"env": "Environment ID (or BERTH_ENV)", "deployment": "Deployment ID", "node": "Node ID", "job": "Cron job ID", "run": "Cron run ID",
 	"variable": "Variable ID", "domain": "Domain ID", "share": "Share link ID", "user": "User ID", "invitation": "Invitation ID",
 	"bucket": "Bucket ID", "binding": "Binding ID", "replica": "Replica ID", "credential": "Registry credential ID", "template": "Template ID",
@@ -156,7 +157,12 @@ func (c Command) Build(args Args) (*Request, error) {
 		if v == "" {
 			return nil, fmt.Errorf("--%s: ID is required", p)
 		}
-		if contains(s.escaped, p) {
+		if p == s.tail {
+			v, err = escapeRelativePath(v)
+			if err != nil {
+				return nil, err
+			}
+		} else if contains(s.escaped, p) {
 			if len(v) > 512 || strings.ContainsAny(v, "\r\n\x00") {
 				return nil, fmt.Errorf("--%s: invalid value", p)
 			}
@@ -202,7 +208,7 @@ func (c Command) Build(args Args) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Request{Method: in.method, Path: in.path, Query: in.query, Body: body, Out: s.out}, nil
+	return &Request{Method: in.method, Path: in.path, Query: in.query, Body: body, Out: s.out, CommandName: s.name}, nil
 }
 
 // readData fills the body from --data-file (a Loader) or the data parameter.

@@ -15,6 +15,7 @@ import { IconInput, NativeSelect } from '@/components/ui/input'
 import { Card } from '@/components/ui/card'
 import { Switch } from '@/components/ui/menu'
 import { EmptyState } from '@/components/ui/feedback'
+import { StaticLogs } from '@/components/static-site/logs'
 import { LogSearch } from '@/components/log-search'
 import { parseLogsSearch } from '@/lib/log-search'
 
@@ -31,6 +32,8 @@ const TAG_COLORS = ['#8fb8f2', '#8fd1a8', '#f0b86a', '#c7a6f0', '#7fcfd8', '#f29
 
 function LogsTab() {
   const t = useT()
+  const {svc, env} = useServiceEnv()
+  const isStatic = svc.kind === 'static'
   const view = Route.useSearch({ select: (s) => (s.view === 'search' ? 'search' : 'live') })
   const navigate = useNavigate({ from: Route.fullPath })
   return (
@@ -43,15 +46,15 @@ function LogsTab() {
         onChange={(v) =>
           void navigate({
             // Leaving search drops its filters; the environment (?env) stays.
-            search: (prev) => (v === 'search' ? { ...prev, view: 'search' as const } : { env: (prev as { env?: string }).env }) as never,
+            search: (prev) => (v === 'search' ? { ...prev, view: 'search' as const, ...(isStatic ? {source:'build'} : {}) } : { env: (prev as { env?: string }).env }) as never,
           })
         }
         options={[
-          { value: 'live', label: t.logSearch.live },
-          { value: 'search', label: t.logSearch.search },
+          { value: 'live', label: isStatic ? t.staticSite.workbench.latest : t.logSearch.live },
+          { value: 'search', label: isStatic ? t.staticSite.workbench.search : t.logSearch.search },
         ]}
       />
-      {view === 'search' ? <LogSearch /> : <LiveLogs />}
+      {view === 'search' ? <LogSearch buildOnly={isStatic} /> : isStatic ? <StaticLogs key={env.id} /> : <LiveLogs />}
     </div>
   )
 }

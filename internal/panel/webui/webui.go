@@ -175,6 +175,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if r.URL.Path == "/_berth/artifact-preview" {
+		h.serveArtifactPreview(w, r)
+		return
+	}
 	if h.serveFormatter(w, r) {
 		return
 	}

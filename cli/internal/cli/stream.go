@@ -68,6 +68,15 @@ func checkPath(path string) error {
 	return nil
 }
 
+// Retain only the fields needed for recovery. The original panel message
+// must still pass through the normal terminal sanitization and redaction.
+type panelResponseError struct {
+	error
+	status           int
+	requiredScope    string
+	liveDeploymentID string
+}
+
 func apiError(res *http.Response, b []byte, token string) error {
 	// Only the panel's JSON error envelope is safe to display. Proxy pages and unknown
 	// response formats must not become terminal output.
@@ -77,15 +86,27 @@ func apiError(res *http.Response, b []byte, token string) error {
 		// for the analytics connection's own authorization (sites:write), where berth login
 		// cannot help, so other statuses keep the generic text.
 		hint := ""
+		requiredScope := e.RequiredScope
 		if res.StatusCode == 403 && scopeToken.MatchString(e.RequiredScope) {
 			hint = scopeHint(e.RequiredScope)
 			e.RequiredScope = ""
+		}
+		if e.Code == "version_conflict" {
+			hint = "; check for pending deployments before retrying"
+			if e.LiveDeploymentID != "" {
+				id := strings.ReplaceAll(e.LiveDeploymentID, token, "[redacted]")
+				hint = "; inspect the live snapshot with berth static files --deployment " + id +
+					", then retry with --base-deployment-id " + id + " or use --force to replace it"
+			}
 		}
 		detail := strings.ReplaceAll(catalog.FormatPanelError(e), token, "[redacted]")
 		if ra := res.Header.Get("Retry-After"); ra != "" && res.StatusCode == 429 {
 			detail += fmt.Sprintf(" (retry after %ss)", ra)
 		}
-		return fmt.Errorf("API returned HTTP %d: %s%s", res.StatusCode, detail, hint)
+		return &panelResponseError{
+			error:  fmt.Errorf("API returned HTTP %d: %s%s", res.StatusCode, detail, hint),
+			status: res.StatusCode, requiredScope: requiredScope, liveDeploymentID: e.LiveDeploymentID,
+		}
 	}
 	switch res.StatusCode {
 	case 401:

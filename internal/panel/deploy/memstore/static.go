@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func (o *orgStore) SetDeploymentStaticBundle(ctx context.Context, id, bundleID, sha256 string, sizeBytes int64, fileCount int, backend core.StaticStorageBackend, storageKey, rulesJSON string) error {
@@ -205,4 +206,75 @@ func (y *system) AllStaticBundleIDs(ctx context.Context) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func (o *orgStore) ExpiredStaticServices(ctx context.Context, now time.Time) ([]string, error) {
+	defer o.lock()()
+	var out []string
+	for _, svc := range o.s.services {
+		if _, handled := o.s.staticExpiredAt[svc.ID]; svc.OrgID == o.org && !handled && !svc.Deleting && svc.StaticExpired(now) {
+			out = append(out, svc.ID)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) MarkStaticExpired(ctx context.Context, id string, deadline time.Time) (bool, error) {
+	defer o.lock()()
+	svc, ok := o.s.services[id]
+	if !ok || svc.OrgID != o.org {
+		return false, notFound("service", id)
+	}
+	if _, handled := o.s.staticExpiredAt[id]; handled || svc.Kind != core.ServiceKindStatic || !svc.Paused || svc.Deleting {
+		return false, nil
+	}
+	o.s.staticExpiredAt[id] = deadline
+	return true, nil
+}
+
+func (o *orgStore) StaticSites(ctx context.Context, projects []string) (store.StaticInventory, error) {
+	var inv store.StaticInventory
+	for _, p := range projects {
+		services, err := o.Services(ctx, p)
+		if err != nil {
+			return inv, err
+		}
+		envs, err := o.Environments(ctx, p)
+		if err != nil {
+			return inv, err
+		}
+		targets := map[string]string{}
+		for _, env := range envs {
+			if env.Kind != core.EnvProduction || env.Status == core.EnvDeleted {
+				continue
+			}
+			inv.Production = append(inv.Production, env)
+			for _, svc := range services {
+				if svc.Kind == core.ServiceKindStatic && svc.Platform == "" {
+					inv.Services = append(inv.Services, svc)
+					targets[svc.ID] = env.ID
+				}
+			}
+		}
+		for _, d := range o.newestDeployments(p, false) {
+			if targets[d.ServiceID] == d.EnvironmentID {
+				inv.Latest = append(inv.Latest, d)
+			}
+		}
+		for _, d := range o.newestDeployments(p, true) {
+			if targets[d.ServiceID] == d.EnvironmentID {
+				inv.Live = append(inv.Live, d)
+			}
+		}
+		domains, err := o.ProjectDomains(ctx, p)
+		if err != nil {
+			return inv, err
+		}
+		for _, d := range domains {
+			if targets[d.ServiceID] == d.EnvironmentID {
+				inv.Domains = append(inv.Domains, d)
+			}
+		}
+	}
+	return inv, nil
 }

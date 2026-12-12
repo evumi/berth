@@ -5,6 +5,25 @@ import (
 	"time"
 )
 
+const (
+	TriggerStaticUpload = "upload"
+	TriggerStaticCLI    = "cli"
+	TriggerStaticMCP    = "mcp"
+	MaxStaticTTL        = 365 * 24 * time.Hour
+)
+
+// IsUploadStatic includes sites created before direct uploads had their own source type.
+func (s *Service) IsUploadStatic() bool {
+	return s.Kind == ServiceKindStatic && (s.Source.Type == SourceStatic || s.Source.Type == SourceGit && s.Source.RepoURL == "")
+}
+
+func (s *Service) StaticExpired(now time.Time) bool {
+	return s.Kind == ServiceKindStatic && s.Static != nil && s.Static.ExpiresAt != nil && !s.Static.ExpiresAt.After(now)
+}
+
+// DefaultMaxStaticSites bounds zero-container services independently of compute.
+const DefaultMaxStaticSites = 100
+
 // DefaultMaxStaticMB is the platform default static site storage quota per org (1024 MiB).
 const DefaultMaxStaticMB = 1024
 
@@ -14,13 +33,38 @@ const DefaultStaticRetainCount = 5
 // DefaultStaticBucket is the default VaultS3 bucket name when binding internal_s3.
 const DefaultStaticBucket = "static-sites"
 
+// StaticProxyRoute refers to a sibling HTTP service, never a caller-supplied URL.
+type StaticProxyRoute struct {
+	Prefix      string `json:"prefix"`
+	ServiceID   string `json:"service_id"`
+	StripPrefix bool   `json:"strip_prefix,omitempty"`
+}
+
+// StaticProxyTarget is checked on save and again at render time. A static
+// service cannot target another artifact, a database or a platform endpoint.
+func (s *Service) StaticProxyTarget(target *Service) bool {
+	return target != nil && target.ID != s.ID && target.OrgID == s.OrgID && target.ProjectID == s.ProjectID &&
+		target.Kind == ServiceHTTP && target.Source.Type != SourceDatabase && target.Platform == "" && !target.Deleting
+}
+
 // StaticConfig configures a zero-container static site (Kind == ServiceKindStatic).
 type StaticConfig struct {
+	ArtifactKind      string               `json:"artifact_kind,omitempty"`
+	Title             string               `json:"title,omitempty"`
+	Description       string               `json:"description,omitempty"`
+	Tags              []string             `json:"tags,omitempty"`
+	ProxyRoutes       []StaticProxyRoute   `json:"proxy_routes,omitempty"`
+	StateEnabled      bool                 `json:"state_enabled,omitempty"`
+	StatePublicWrite  bool                 `json:"state_public_write,omitempty"`
 	OutputDir         string               `json:"output_dir,omitempty"`
 	BuildCommand      []string             `json:"build_command,omitempty"`
 	SPAFallback       bool                 `json:"spa_fallback"`
 	CleanURLs         bool                 `json:"clean_urls"`
 	NotFoundPage      string               `json:"not_found_page"`
+	DirectoryListing  bool                 `json:"directory_listing,omitempty"`
+	AutoViewer        bool                 `json:"auto_viewer,omitempty"`
+	AutoEvumi         *bool                `json:"auto_evumi,omitempty"` // nil follows provider availability and TTL
+	ExpiresAt         *time.Time           `json:"expires_at,omitempty"`
 	Redirects         []StaticRedirect     `json:"redirects,omitempty"`
 	Headers           []StaticHeader       `json:"headers,omitempty"`
 	StorageBackend    StaticStorageBackend `json:"storage_backend,omitempty"`     // "" = inherit org/platform default
@@ -45,11 +89,36 @@ func DefaultStaticConfig() *StaticConfig {
 func (c *StaticConfig) UnmarshalJSON(data []byte) error {
 	type alias StaticConfig
 	aux := alias(*c)
-	if c.OutputDir == "" && c.NotFoundPage == "" && len(c.BuildCommand) == 0 &&
+	if c.ArtifactKind == "" && c.Title == "" && c.Description == "" && len(c.Tags) == 0 && len(c.ProxyRoutes) == 0 && !c.StateEnabled && !c.StatePublicWrite && c.OutputDir == "" && c.NotFoundPage == "" && len(c.BuildCommand) == 0 &&
 		!c.SPAFallback && !c.CleanURLs && len(c.Redirects) == 0 && len(c.Headers) == 0 &&
-		c.StorageBackend == "" && c.StorageBucket == "" {
+		c.StorageBackend == "" && c.StorageBucket == "" && !c.DirectoryListing && !c.AutoViewer && c.ExpiresAt == nil && c.AutoEvumi == nil {
 		aux.SPAFallback = true
 		aux.CleanURLs = true
+	}
+	// JSON decoding reuses slice elements, including nested maps. PATCH
+	// replaces supplied rules wholesale, so never decode over existing ones.
+	if len(aux.Redirects) != 0 || len(aux.Headers) != 0 || len(aux.Tags) != 0 || len(aux.ProxyRoutes) != 0 {
+		var fields struct {
+			Tags        json.RawMessage `json:"tags"`
+			ProxyRoutes json.RawMessage `json:"proxy_routes"`
+			Redirects   json.RawMessage `json:"redirects"`
+			Headers     json.RawMessage `json:"headers"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		if fields.Tags != nil {
+			aux.Tags = nil
+		}
+		if fields.ProxyRoutes != nil {
+			aux.ProxyRoutes = nil
+		}
+		if fields.Redirects != nil {
+			aux.Redirects = nil
+		}
+		if fields.Headers != nil {
+			aux.Headers = nil
+		}
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
@@ -99,9 +168,9 @@ type StaticHeader struct {
 type StaticStorageBackend string
 
 const (
-	StaticStorageLocal       StaticStorageBackend = "local"
-	StaticStorageInternalS3  StaticStorageBackend = "internal_s3"
-	StaticStorageExternalS3  StaticStorageBackend = "external_s3"
+	StaticStorageLocal      StaticStorageBackend = "local"
+	StaticStorageInternalS3 StaticStorageBackend = "internal_s3"
+	StaticStorageExternalS3 StaticStorageBackend = "external_s3"
 )
 
 // ValidStaticStorageBackend reports whether b is a supported static storage backend.

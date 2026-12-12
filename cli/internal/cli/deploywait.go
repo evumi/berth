@@ -34,7 +34,7 @@ func deployAndWait(ctx context.Context, s store, panel string, h *http.Client, m
 		return errors.New("API returned a deployment without an ID")
 	}
 	fmt.Fprintf(errOut, "Deployment %s queued; following its log (Ctrl-C stops following, not the deployment).\n", dep.ID)
-	status, msg, err := followDeployment(ctx, s, panel, h, org, dep.ID, errOut)
+	status, msg, err := followDeployment(ctx, s, panel, h, org, dep.ID, errOut, false)
 	if ctx.Err() != nil {
 		fmt.Fprintf(errOut, "Stopped following; deployment %s continues. Check it with berth deployment get --deployment %s.\n", dep.ID, dep.ID)
 		return nil
@@ -63,7 +63,7 @@ func deployAndWait(ctx context.Context, s store, panel string, h *http.Client, m
 // followDeployment writes the deployment's build log to w until its status is terminal. A
 // dropped stream is reopened; each opening replays the log from its start, so only the part
 // not written yet is printed.
-func followDeployment(ctx context.Context, s store, panel string, h *http.Client, org, dep string, w io.Writer) (status, msg string, err error) {
+func followDeployment(ctx context.Context, s store, panel string, h *http.Client, org, dep string, w io.Writer, showStatus bool) (status, msg string, err error) {
 	sh := *h
 	sh.Timeout = 0
 	printed, failures := 0, 0
@@ -94,6 +94,9 @@ func followDeployment(ctx context.Context, s store, panel string, h *http.Client
 					Error  string `json:"error"`
 				}
 				if json.Unmarshal(data, &st) == nil {
+					if showStatus && status != st.Status && st.Status != "" {
+						fmt.Fprintf(w, "Deployment %s: %s\n", dep, sanitize(st.Status))
+					}
 					status, msg = st.Status, st.Error
 					return terminalStatus[st.Status]
 				}

@@ -1,3 +1,4 @@
+import { PublishSandbox } from '@/components/static-site/publish-sandbox'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -448,6 +449,7 @@ function SandboxDetailPage() {
             <>
               {isRunning && (
                 <>
+                  <PublishSandbox org={org} sandbox={sbx} path={currentDir} />
                   <Button
                     type="button"
                     size="sm"

@@ -380,7 +380,7 @@ organizations with legacy slug spellings remain supported without renaming resou
 |---|---|---|
 | GET | `/orgs/{org}` | org |
 | GET | `/orgs/{org}/quota` | viewer: effective `limits`, platform `defaults`, this org's configured `usage`, and a tenant-safe cluster `capacity` summary (below). No other org's services or allocations are returned |
-| PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_memory_mb`, `max_cpu_milli`, `max_previews`, `max_public_ports`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
+| PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_static_sites`, `max_static_mb`, `max_memory_mb`, `max_cpu_milli`, `max_previews`, `max_public_ports`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
 | GET | `/orgs/{org}/members` | org-wide access: list of `{user, role, access_scope, project_grants?}`. Org roles are `owner`, `eng` (legacy `member` aliases `eng`), `qa`, and `viewer`; `access_scope` is `all_projects` (default) or `selected_projects` |
 | POST | `/orgs/{org}/members` | owner: `{email, role, access_scope?, project_grants?}` → 201 `{user, role, access_scope, project_grants?}`; the user must exist (404 `not_found` otherwise; use invitations below for new users), 409 if already a member |
 | PATCH | `/orgs/{org}/members/{user}` | owner: `{role?, access_scope?}` → `{user, role, access_scope}`; `{user}` is the user id; the last owner cannot be demoted (409). Open terminals of that user in the org that the new role does not allow end at once |
@@ -1239,11 +1239,11 @@ characters turned into `-`, at most 32 characters.
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/migrate-backend` | member: `{environment_id, confirm?}` → 201 `{deployment, mode, instances, total, org_id, service_id, service, environment_id}`. Queues a deployment with `trigger: migrate` that reuses the live image and recreates only the routed instances published on a loopback address of a node that has a mesh address (`instances`) and counts every routed instance in `total`. `mode` is `rolling` (a service that may run several copies: one instance at a time on its own node, the new copy is routed before the old one leaves, the others keep serving) or `restart` (a stateful service with volumes or a database: its copy is stopped and started once, a clustered database replaces its members through its own procedure). `restart` without `confirm: true` → 409 `{error, needs_confirm: true, mode, instances, message}` and nothing is queued. Nothing to migrate → 409 `conflict`. Instances that already publish on a mesh address are never touched. Audited `deployment.migrate_backend` |
 | POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, ref?, override_reason?}` → 201 deployment (status queued). A production release is checked against the project's release policy first ("Release controls"): 403 when it is for owners only, 409 `release_frozen` in a freeze; with required approvals the deployment is queued but held. `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
-| POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: body optional `{override_reason?}` → 201 new deployment reusing that deployment's image (422 when it has none); 503 like above. A rollback passes freezes; it needs approvals only when the policy sets `rollback_needs_approval` |
+| POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: body optional `{override_reason?}` → 201 new deployment reusing that deployment's image or retained static bundle; 503 like above. A rollback passes freezes; it needs approvals only when the policy sets `rollback_needs_approval` |
 | POST | `/orgs/{org}/deployments/{deployment}/cancel` | member: no body → the deployment, now `cancelled`; only before `switching` (else 409); a `recreate` deployment enters `switching` before it stops the previous version, so it cannot be cancelled after that |
 | GET | `/orgs/{org}/services/{service}/deployments?environment=&status=&before=&limit=` | newest first, all environments unless `environment` is set; `status` is a comma-separated list of statuses (any of them matches); `limit` 1–100 (default 20). When a full page comes back, `next` is an opaque cursor (the last deployment's time and id) to pass as `before`; deployments that share a timestamp are neither skipped nor repeated. An unknown status or malformed `before` is 422 `invalid` |
 | GET | `/orgs/{org}/deployments/{deployment}` | `{deployment, events, instances}` |
-| GET | `/orgs/{org}/deployments/{deployment}/build-log` | text/plain, the stored deployment log (last 1 MB); empty once the logs were pruned. Every source has one: for a repository source the build output, then for every source the run phase (image pull summary, container start, each instance's start-up output until its health check, prefixed `[<instance short id>] `, redacted, then the route switch). Sections start with `==> ` (`Build`, `Deploy`, `Live`, `Failed`, `Cancelled`). Deployments made before this log existed, or run by older agents, have fewer lines (no pull progress or container output) |
+| GET | `/orgs/{org}/deployments/{deployment}/build-log` | text/plain, the stored deployment log (last 1 MB); empty once the logs were pruned. Every source has one: for a repository source the build output, then for every source the run phase (image pull summary, container start, each instance's start-up output until its health check, prefixed `[<instance short id>] `, redacted, then the route switch). Sections start with `==> ` (`Build`, `Deploy`, `Live`, `Failed`, `Cancelled`). Static sites use the [static deployment pipeline](#zero-container-edge-static-sites). Deployments made before this log existed, or run by older agents, have fewer lines (no pull progress or container output) |
 | GET (SSE) | `/orgs/{org}/deployments/{deployment}/stream` | see below |
 | GET | `/orgs/{org}/services/{service}/deploy-hooks` | viewer: list production deploy hooks (`id`, `name`, `mode`, `allow_ref_override`, `trigger_count`, `last_triggered_at`; never returns hook token) |
 | POST | `/orgs/{org}/services/{service}/deploy-hooks` | `owner`/`admin`/`eng` (scope `deploy`): `{name, mode: "rebuild"\|"redeploy"\|"pull_image", allow_ref_override?, environment_id?}` → 201 `{token, hook}` (`bdh_...` shown once) |
@@ -1256,7 +1256,7 @@ theirs; running and live deployments always do; panel flags `--deploy-log-keep` 
 `--deploy-log-days`, each at least 1). The deployment itself, and rolling back to it, stay available.
 
 `trigger` is `manual`, `push`, `pr`, `rollback`, `promote`, `webhook`, `config`, `wake`,
-`migrate`, `scale`, `resume` or `restart-retry` (the one retry the panel queues for a deployment a
+`migrate`, `scale`, `resume`, `upload`, `cli`, `mcp` or `restart-retry` (the one retry the panel queues for a deployment a
 panel restart interrupted: same artifact, `rollback_of` names the interrupted deployment; see
 ARCHITECTURE "One automatic retry after a panel restart"). Release controls add three fields: `awaiting_approval` (bool) and
 `awaiting_since` (time) are set while a release waits for approval (the status stays `queued`),
@@ -1265,7 +1265,7 @@ omitted when empty.
 
 Deployment stream events, in order:
 
-1. `status` `{status, error?}`: the current status. For a terminal status the stream then closes.
+1. `status` `{status, error?}`: the current status. For a terminal status the stream then closes after replaying any stored log of a static bundle.
 2. For a running deployment with a stored build log: one `build_log` `{chunk}` holding the whole
    log so far, then live events:
    - `status` `{status, error?}` on every transition; `error` (human readable, no secrets) is
@@ -1325,7 +1325,7 @@ updated_at}`.
   After either, held releases the policy no longer holds go back to the queue.
 
 **What is a release.** A deployment is a release unless its `trigger` is `config`, `pr`, `wake`,
-`migrate`, `scale`, `resume` or `restart-retry` (the platform re-running or previewing what is already decided). Policies
+`migrate`, `scale`, `resume`, `upload`, `cli`, `mcp` or `restart-retry` (the platform re-running or previewing what is already decided). Policies
 apply to releases to the production environment of application services. Platform services and
 databases are exempt, and so are previews. A trigger the code does not know counts as a release.
 
@@ -1468,7 +1468,7 @@ the panel has no checkpoint for (a new instance, or the first start after an upg
 a container's whole earlier output.
 
 `source=build` searches the stored deployment logs (Deployments, last 1 MB each, subject to
-deployment log retention). Their lines carry no time of their own, so the range selects
+deployment log retention). This works even when runtime history is disabled. The range selects
 deployments by creation time and each item is `{deployment_id, line_no, at, line, matches}`
 with the deployment's creation time as `at`; `instance`, `node` and `stream` do not apply. One
 request reads at most 20 deployment logs (`partial` and `next` continue).
@@ -4963,17 +4963,183 @@ immediate read/export filtering if S3 is temporarily unreachable).
 
 ## Zero-container edge static sites
 
-Services with `kind: "static"` deploy immutable `.site` bundles served directly by Berth Edge
-with `instances: 0` (no container, no `port`). Static rules support `_redirects`, `_headers`
-(service-level header overrides apply after repo `_headers`), `clean_urls`, `spa_fallback`,
-pre-compressed Brotli/gzip assets, WAF response-header inspection, and instant rollback to any
-prior deployment bundle.
+Create a service with `kind: "static"` and `source: {"type":"static"}` for direct publishing,
+or a Git source with a repository for builds. Existing Git sources with an empty repository
+still accept uploads. The service uses no port or container. Public access defaults to true
+for static sites. When a base domain is available, creation provisions a production hostname
+and sends the waiting route to Edge. Explicit `public: false` disables that route.
+Environment summaries include the live `static_file_count` and `static_bundle_size` in bytes.
 
 | Method | Path | Role / Scope | Body / notes |
 |---|---|---|---|
-| GET / PUT | `/platform/static-storage` | platform admin (`platform:admin`) | Configure the platform-default static bundle storage backend (`panel_local`, `s3`, or `berth_storage`) |
-| GET / PUT / DELETE | `/orgs/{org}/static-storage` | GET org-wide; PUT/DELETE owner | Optional organization-level S3 / storage override for static bundles (credentials sealed per org; per-bundle metadata sealed with DEK) |
-| POST | `/orgs/{org}/services/{service}/static-upload` | non-viewer (`deploy`) | Upload a `.tar.gz` / `.zip` static site bundle directly to publish a new live deployment without Git build |
+| GET / PUT | `/platform/static-storage` | platform admin (`platform:admin`) | Configure the default backend (`local`, `external_s3`, `internal_s3`) |
+| GET / PUT / DELETE | `/orgs/{org}/static-storage` | org-wide read (`org:read`), owner writes (`org:admin`) | Optional org override with sealed credentials |
+| POST | `/orgs/{org}/services/{service}/static-upload` | non-viewer (`deploy`) | Raw tar, tar.gz, ZIP or single file, or multipart with one `file`, `archive` or `bundle` part. Supply a single file's name via `filename`, Content-Disposition or multipart. Query parameters take precedence over form fields |
+| POST | `/orgs/{org}/services/{service}/static-files` | non-viewer (`deploy`) | JSON object with `files: [{path, content, encoding?}]`. Default `utf8`, also accepts `base64`. Limit 16 MiB for the complete request, 1 MiB over remote MCP |
+| PATCH | `/orgs/{org}/services/{service}/static-files` | non-viewer (`deploy`) | Incremental JSON with `upsert` and/or `delete`. Same request limits as POST |
+| GET | `/orgs/{org}/services/{service}/static-diff?from={a}&to={b}` | viewer (`services:read`) | Compare retained deployment IDs belonging to this service |
+| POST | `/orgs/{org}/services/{service}/static-fork` | engineer or above (`services:write` + `deploy`) | Create an independent site from a retained snapshot |
+| POST | `/orgs/{org}/sandboxes/{sandbox}/publish-static` | engineer or above (`sandboxes:write` + `deploy`) | Publish a workspace file or directory. Creating a service or changing settings also needs `services:write` |
+| GET | `/orgs/{org}/deployments/{deployment}/static-files` | viewer (`services:read`) | Retained snapshot as `{deployment_id, sha256, size_bytes, file_count, raw_bytes, backend, files, redirects, headers}`. Files sorted by path carry `path, size, content_type, etag, sha256, br_size?, gz_size?, immutable?` |
+| GET | `/orgs/{org}/deployments/{deployment}/static-files/{path}` | viewer (`services:read`) | Exact, case-sensitive manifest path with each component URL-encoded. Returns an octet-stream attachment up to 4 MiB (413 above this), with `nosniff` and `Cache-Control: no-store` |
+| GET / HEAD | `/_berth/static-ready` | Edge host only | GET returns `{"ready":false}` while waiting, then `{"ready":true}`. Uncached, 404 on other service types |
+
+POST to `static-upload` or `static-files` replaces the whole site. Pass options as query/form fields for uploads or JSON
+properties for inline publishes. A typical inline request is
+
+```json
+{
+  "source": "mcp",
+  "base_deployment_id": "",
+  "ttl_seconds": 86400,
+  "files": [{"path":"report.html","content":"<h1>Daily report</h1>"}]
+}
+```
+
+- `environment_id` defaults to production. `message` is the deployment title.
+  `source` is `web` (default), `cli` or `mcp` and maps to trigger `upload`, `cli` or `mcp`.
+- Archives accept `strip_root=auto` (default), `true` or `false`. Auto and true remove a
+  single common wrapper directory. A lone HTML file becomes `index.html` unless
+  `promote_single_html=false`. Inline paths retain their directories by default.
+- `base_deployment_id` checks the live version. The empty string expects no deployment.
+  A mismatch or pending publish returns 409 `version_conflict` with `live_deployment_id`,
+  `live_trigger` and `live_at` alongside `error`. Inspect the snapshot before retrying.
+  `force=true` bypasses this check and deduplication. Release policy and quotas still apply.
+- A new deployment returns **201** with the deployment fields, `url` and `unchanged: false`
+  in one object. The URL can be empty without a domain. **200** with `unchanged: true`
+  reuses the live deployment when bundle SHA-256 and compiled rules match. New deployments
+  begin queued and may be held for approval.
+- Optional `spa_fallback`, `clean_urls`, `auto_viewer`, `directory_listing`, `auto_evumi` and `ttl_seconds`
+  update service-wide settings even on an unchanged publish. These fields, including
+  explicit `false` and `0`, require architecture edit permission and, for bearer tokens,
+  both `deploy` and `services:write`. Omit them for a content-only publish with `deploy`.
+  TTL is 1–31,536,000 seconds, or 0 to clear. Service PATCH accepts
+  `static.expires_at` as a future RFC 3339 timestamp within 365 days or null to clear.
+  Expiry pauses the service and withdraws routes. Extend or clear the expiry before resuming.
+- `static.redirects` and `static.headers` replace the corresponding rule arrays on PATCH.
+  Empty arrays clear them. They compile with the uploaded or built `_redirects` and
+  `_headers` at the next publish. Rollback reuses the retained bundle and compiled rules.
+  `auto_viewer` and `directory_listing` default off and only apply without an index.
+  Single Markdown, CSV, TSV, JSON and SVG files get an automatic preview unless the
+  artifact is explicitly a `site` with its viewer off. Enabling either option presents
+  image-only collections as galleries.
+
+Direct uploads, inline files, patches, forks and sandbox publishes share a limit of ten requests per minute per user and organization,
+two simultaneous uploads per organization, deployment and storage quotas, and release
+controls. The panel rejects links, unsafe or reserved paths, more than 20,000 files, files
+over 32 MiB and bundles over 256 MiB. Snapshot reads share a limit of 60 per minute per
+user and organization. Foreign or pruned snapshots and absent paths return 404.
+Audit events record deployment and channel metadata without file bodies.
+
+Direct publishing persists `==> Upload` and `==> Validate & Pack` before returning.
+Deployment then appends `==> Staging`, `==> Switching` and `==> Live` or a failure.
+Use the ordinary deployment detail, `/build-log`, `/stream` and
+`/services/{service}/logs/search?source=build` endpoints for all sources.
+
+### Artifact gallery and analytics
+
+Each artifact is one `kind: "static"` service. The organization quota reports
+`usage.static_sites` against `limits.max_static_sites` (100 by default) and
+`usage.static_bytes` against `limits.max_static_mb` (1,024 MiB by default).
+`usage.services` and `limits.max_services` cover container services. A fork uses another
+static slot and a new bundle. Pausing a site preserves its slot and retained data.
+A quota of zero inherits the platform setting.
+
+`GET /orgs/{org}/artifacts?range=7d&project_id={project}` requires viewer access and
+`services:read` for bearer tokens. Both parameters are optional. Supported ranges
+are `24h`, `7d` (default) and `30d`. Other ranges return 422. The response is
+`{items, evumi_available}` with `Cache-Control: no-store`. Each item has the service
+list fields, production environment status and two additional objects.
+
+- `traffic` contains `requests`, `visitors`, `bytes`, `status_2xx`, `status_4xx`,
+  `status_5xx` and `sparkline`. Totals use the service Edge report window and sum
+  daily visitor estimates. The trend always contains seven request counts in UTC
+  day order, oldest first, ending with today. Days without requests are zero.
+- `evumi` contains `tracked`, `bound` and `collecting`. They distinguish local
+  tracking, an authorized site binding and active Edge script injection.
+  `evumi_available` indicates an active provider registered in this organization.
+
+Project-scoped machine tokens and members with `selected_projects` see only allowed
+projects. An inaccessible `project_id` returns 404. Edge counts requests independently
+of Evumi. For the full report use `GET /orgs/{org}/services/{service}/edge-traffic`.
+
+Set `static.auto_evumi` on service creation or PATCH, or `auto_evumi` on publication.
+When omitted on creation, an active provider enables automatic tracking on public sites
+with no expiry or more than 24 hours remaining. `true` includes shorter lifetimes.
+`false` opts out and removes tracking. PATCH with `null` restores the default.
+A fork evaluates its own settings and destination provider. The panel asynchronously
+enables the project capability and tracks production. A bearer token needs
+`services:write` for automatic tracking and `capabilities:write` to enable a
+missing project capability. Insufficient scopes skip provisioning without
+blocking publication. A service needs its own OAuth
+grant to bind or create the Evumi site. After authorization, automatic collection
+uses the service's eligible domain and checks for an existing tracker. Resuming
+or extending the site's lifetime preserves a manual collection opt-out. Provider
+failures do not delay publication. Expiry and deletion remove the Berth binding
+without deleting an Evumi account or its historical reports.
+
+### Artifacts and version history
+
+A PATCH starts from the live snapshot, preserves untouched paths and compiles updated
+rules. It never renames a single HTML file. Use the reviewed deployment ID for optimistic
+concurrency. Omitting the ID pins the live version at the start of the request. After a
+409, compare the two versions and reconcile before retrying.
+
+```json
+{
+  "base_deployment_id": "dep_reviewed",
+  "source": "web",
+  "message": "Refresh the report",
+  "upsert": [{"path":"assets/totals.json","content":"[1,2,3]"}],
+  "delete": ["assets/old.csv"]
+}
+```
+
+Use unique, relative paths across both lists. Empty file content is valid. The resulting
+snapshot must contain a file. The same 201 / 200 response includes `service_id`,
+`deployment_id`, `url`, `status` and `unchanged`. Look for `==> Patch` in the build log for
+per-file changes. Diff returns four path-sorted arrays, `added`, `removed`, `modified`
+and `unchanged`. Entries include `path`, `text`, and the applicable `before_size`,
+`after_size`, `before_sha256` and `after_sha256`. Fetch text on demand from the deployment
+file endpoint. Compiled rules are available on the snapshot manifest.
+
+Fork accepts `{name, project_id?, deployment_id?, environment_id?, message?, ttl_seconds?, auto_evumi?}`. It defaults
+to the same project and the live production version. The environment selects the source.
+The destination gets a separate production deployment, domain and storage object. It
+inherits visibility, metadata, viewer options and site rules. Its project supplies access
+policy and storage. Build credentials, proxy bindings, state and expiry are excluded.
+The audit action is `service.static_fork`.
+
+Sandbox publishing accepts `{path, project_id?, service_id?, name?, env?, message?,
+ttl_seconds?, auto_evumi?, auto_viewer?, directory_listing?}`. Use a path relative to `/home/user` or
+an absolute path there. The sandbox must be running. Choose an existing site by
+`service_id` or create one in the given project (defaulting to the sandbox project).
+`env` accepts an ID or name. For project-scoped sandboxes the equivalent route is
+`/orgs/{org}/projects/{project}/sandboxes/{sandbox}/publish-static`. The panel audits
+`sandbox.publish_static`. The same deployment stream and release gates apply to both flows.
+
+### Artifact settings and same-origin endpoints
+
+Set these fields inside `static` on service create or update. The first four also work
+as top-level options on a direct upload or patch with settings permission.
+
+- `artifact_kind` accepts an empty string for automatic classification, `site`, `doc`,
+  `slides`, `data`, `diagram` or `gallery`. `title` allows 120 characters and `description`
+  allows 500. `tags` accepts up to ten normalized, deduplicated labels of 64 characters each.
+- `proxy_routes` accepts up to ten entries such as
+  `{"prefix":"/api/","service_id":"svc_example","strip_prefix":true}`.
+  Each prefix ends with a slash. The longest matching prefix wins. A target must be an
+  HTTP service or Worker in the same organization and project. Only instances from the
+  current environment are eligible. This exposes the target through the site's origin,
+  including when the target has no public hostname. Keep private APIs authenticated.
+- `state_enabled` requires project KV. GET `/_berth/state/{key}` reads JSON on the
+  published host. PUT stores UTF-8 JSON up to 64 KiB and DELETE removes it. Both return
+  204 on success. Keys match `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`. Access follows the site's
+  gate. Writes require a signed-in member on a protected environment unless
+  `state_public_write` is explicitly enabled. A share link alone grants no member rights.
+  Each ingress allows 60 reads and 20 writes per minute per client IP and service.
+  The environment's KV prefix contains `artifact:<service_id>:<key>`. Data persists across
+  publishes. Use this endpoint only for content intended for the site's visitors.
 
 ## Public TCP/UDP port exposure
 

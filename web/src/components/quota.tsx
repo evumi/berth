@@ -82,6 +82,13 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
       <p className="font-desc text-sm text-description">{t.resources.quotaHint}</p>
       <div className="grid gap-x-8 gap-y-5 sm:grid-cols-2" data-testid="quota-usage">
         <Meter label={t.quota.services} used={u.services} fmt={n} {...eff('max_services')} />
+        <Meter
+          label={t.quota.staticSites}
+          used={u.static_sites ?? 0}
+          fmt={n}
+          isDefault={!limits.max_static_sites}
+          limit={effective.max_static_sites || query.data.defaults.max_static_sites || 100}
+        />
         <Meter label={t.quota.previews} used={u.previews} fmt={n} {...eff('max_previews')} />
         <Meter label={t.quota.publicPorts} used={u.public_ports ?? 0} fmt={n} {...eff('max_public_ports')} />
         <Meter label={t.quota.memory} used={u.memory_mb} fmt={resourceMemory} {...eff('max_memory_mb')} />

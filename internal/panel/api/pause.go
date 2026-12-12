@@ -125,6 +125,9 @@ func (s *server) resumeService(w http.ResponseWriter, r *http.Request) {
 		}
 		meta["not_started"] = stopped
 	}
+	if svc.Kind == core.ServiceKindStatic && svc.Public {
+		s.scheduleStaticAnalytics(r, svc)
+	}
 	s.audit(r, os, "service.resume", "service:"+svc.ID, meta)
 	writeJSON(w, http.StatusOK, resumeResp{Service: outService(svc), Deployments: deps, NotStarted: notStarted})
 }

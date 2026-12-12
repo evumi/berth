@@ -1,0 +1,1 @@
+ALTER TABLE orgs ADD COLUMN max_static_sites BIGINT NOT NULL DEFAULT 0;

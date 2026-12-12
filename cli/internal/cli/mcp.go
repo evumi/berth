@@ -29,7 +29,7 @@ func mcpCommand(ctx context.Context, args []string, errOut io.Writer, version st
 	fs.SetOutput(errOut)
 	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
-	readOnly := fs.Bool("read-only", false, "Offer only read tools (no berth_write or berth_deploy)")
+	readOnly := fs.Bool("read-only", false, "Offer only read tools")
 	highRisk := fs.Bool("enable-high-risk", false, "Show high-risk commands (secret reveal, database data, nodes, platform); the grant's scopes still apply")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -101,6 +101,14 @@ func (d *localDoer) token(ctx context.Context) (string, error) {
 }
 
 func (d *localDoer) send(ctx context.Context, h *http.Client, r *catalog.Request, accept string) (*http.Response, error) {
+	var body io.Reader
+	if len(r.Body) > 0 {
+		body = bytes.NewReader(r.Body)
+	}
+	return d.sendBody(ctx, h, r, accept, body, "application/json", int64(len(r.Body)))
+}
+
+func (d *localDoer) sendBody(ctx context.Context, h *http.Client, r *catalog.Request, accept string, body io.Reader, contentType string, size int64) (*http.Response, error) {
 	path := r.URL()
 	if err := checkPath(path); err != nil {
 		return nil, err
@@ -109,10 +117,6 @@ func (d *localDoer) send(ctx context.Context, h *http.Client, r *catalog.Request
 	if err != nil {
 		return nil, err
 	}
-	var body io.Reader
-	if len(r.Body) > 0 {
-		body = bytes.NewReader(r.Body)
-	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, d.panel+"/api/v1"+path, body)
 	if err != nil {
 		return nil, err
@@ -120,8 +124,9 @@ func (d *localDoer) send(ctx context.Context, h *http.Client, r *catalog.Request
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", d.ua)
-	if len(r.Body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.ContentLength = size
+		req.Header.Set("Content-Type", contentType)
 	}
 	res, err := h.Do(req)
 	if err != nil {
@@ -149,6 +154,10 @@ func (d *localDoer) Do(ctx context.Context, r *catalog.Request) (*mcpserver.Resp
 	if err != nil {
 		return nil, err
 	}
+	return readMCPResponse(res)
+}
+
+func readMCPResponse(res *http.Response) (*mcpserver.Response, error) {
 	defer res.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
 	if err != nil {
@@ -168,4 +177,28 @@ func (d *localDoer) Stream(ctx context.Context, r *catalog.Request) (mcpserver.E
 		return nil, err
 	}
 	return mcpserver.NewSSEReader(res.Body), nil
+}
+
+// Only the CLI can prepare a local snapshot. Remote MCP never has this capability.
+func (d *localDoer) PrepareStatic(ctx context.Context, path string) (mcpserver.StaticUpload, error) {
+	i, err := openStaticInput(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return &localStaticUpload{staticInput: i, doer: d}, nil
+}
+
+type localStaticUpload struct {
+	*staticInput
+	doer *localDoer
+}
+
+func (u *localStaticUpload) Upload(ctx context.Context, req *catalog.Request) (*mcpserver.Response, error) {
+	h := *u.doer.h
+	h.Timeout = 0
+	res, err := u.doer.sendBody(ctx, &h, req, "application/json", u.reader(req.Query), u.contentType, u.size)
+	if err != nil {
+		return nil, err
+	}
+	return readMCPResponse(res)
 }

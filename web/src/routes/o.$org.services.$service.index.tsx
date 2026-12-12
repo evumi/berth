@@ -1,3 +1,7 @@
+import { StaticTrafficOverview } from '@/components/static-site/traffic'
+import { StaticPublishStrip } from '@/components/static-site/upload'
+import { Readiness } from '@/components/service-readiness'
+import { WaitingPreview } from '@/components/static-site/workbench'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, redirect } from '@tanstack/react-router'
@@ -6,16 +10,13 @@ import {
   ArrowRight,
   ArrowUpRight,
   Ban,
-  CircleCheck,
   GitBranch,
   GitCommitHorizontal,
-  Info,
   Package,
   Radio,
   Rocket,
   Server,
   ShieldCheck,
-  TriangleAlert,
   Undo2,
 } from 'lucide-react'
 import { hasDatabaseMembers } from '@/lib/database-cluster'
@@ -29,7 +30,7 @@ import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
 import { canDeployEnv, shouldQueryReleasePolicy, useEffectiveProjectRole, useMe } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
-import { CopyButton, DeployStatusBadge, Dot, Mono, Segmented, statusTone } from '@/components/common'
+import { CopyButton, DeployStatusBadge, Dot, ErrorState, Mono, Segmented, statusTone } from '@/components/common'
 import { SourceLine } from '@/components/source'
 import { ConfirmDialog } from '@/components/confirm'
 import { DeployProgress, deployDuration, useDeploymentDetail, useDeploymentStream } from '@/components/deploy'
@@ -37,6 +38,7 @@ import {
   BuildLogViewer,
   DeployTimeline,
   DeploymentRow,
+  branchFor,
   PrunedNotice,
   cancellable,
   rollbackable,
@@ -63,6 +65,8 @@ export const Route = createFileRoute('/o/$org/services/$service/')({
         throw redirect({ to: '/o/$org/services/$service', params, search: keep, replace: true })
       case 'deployments':
         throw redirect({ to: '/o/$org/services/$service/deployments', params, search: keep, replace: true })
+      case 'files':
+        throw redirect({ to: '/o/$org/services/$service/files', params, search: keep, replace: true })
       case 'logs':
         throw redirect({ to: '/o/$org/services/$service/logs', params, search: keep, replace: true })
       case 'variables':
@@ -114,28 +118,31 @@ function OverviewTab() {
   const liveDetail = useDeploymentDetail(org, liveId && !liveInPage ? liveId : undefined)
   const live = liveInPage ?? (liveDetail.data?.deployment.id === liveId ? liveDetail.data?.deployment : undefined)
   const recent = items.slice(0, 3)
+  const isStatic = svc.kind === 'static'
 
   return (
     <div className="@container/service min-w-0">
-      <div className="grid min-w-0 gap-6 @[72rem]/service:grid-cols-[minmax(0,1fr)_300px]">
+      <div className={cn('grid min-w-0 gap-6', !isStatic && '@[72rem]/service:grid-cols-[minmax(0,1fr)_300px]')}>
         <div className="flex min-w-0 flex-col gap-6">
           <Overview org={org} dep={live ?? current} hostname={summary ? serviceStatusFor(summary, env.id)?.internal_hostname : undefined} loading={deps.isPending || (!!liveId && !live && liveDetail.isPending)} />
+          {isStatic && env.kind === 'production' && <StaticTrafficOverview />}
+          {isStatic && <StaticPublishStrip empty={!current} />}
           {deps.isPending ? (
             <Card className="py-2">
               <Skeleton className="h-5 w-40" />
               <Skeleton className="mt-3 h-4 w-72 max-w-full" />
               <Skeleton className="mt-8 h-10 w-full" />
             </Card>
-          ) : current ? (
+          ) : deps.error ? <ErrorState error={deps.error} onRetry={() => void deps.refetch()} /> : current ? (
             <DeploymentCard
               key={current.id}
               org={org}
               dep={current}
               isCurrentLive={current.id === liveId}
               canWrite={canOperateEnv(env.kind)}
-              skipBuild={svc.source.type !== 'git'}
+              skipBuild={svc.source.type !== 'git' || (isStatic && !svc.source.repo_url)}
             />
-          ) : (
+          ) : isStatic && !svc.paused && env.status !== 'pending_approval' ? <WaitingPreview /> : (
             <Card>
               <EmptyState
                 icon={env.status === 'pending_approval' ? ShieldCheck : Rocket}
@@ -145,7 +152,7 @@ function OverviewTab() {
             </Card>
           )}
 
-          {(deps.isPending || recent.length > 0) && (
+          {!isStatic && (deps.isPending || recent.length > 0) && (
             <section className="flex min-w-0 flex-col gap-3 border-t border-border-light pt-6">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-lg font-medium text-title">{t.deployments.recent}</h2>
@@ -187,11 +194,13 @@ function OverviewTab() {
           )}
         </div>
 
-        <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1 @[72rem]/service:divide-y @[72rem]/service:divide-border-light @[72rem]/service:border-l @[72rem]/service:border-border-light @[72rem]/service:pl-6 @[72rem]/service:[&>*:not(:first-child)]:pt-5">
-          <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} legacyWorkerVolume={svc.source.type === 'worker' && svc.stateful} />
-          {hasDatabaseMembers(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} kind={svc.source.database_kind} regions={svc.deployment_regions} />}
-          <Instances org={org} liveId={liveId} />
-        </aside>
+        {!isStatic && (
+          <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1 @[72rem]/service:divide-y @[72rem]/service:divide-border-light @[72rem]/service:border-l @[72rem]/service:border-border-light @[72rem]/service:pl-6 @[72rem]/service:[&>*:not(:first-child)]:pt-5">
+            <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} legacyWorkerVolume={svc.source.type === 'worker' && svc.stateful} />
+            {hasDatabaseMembers(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} kind={svc.source.database_kind} regions={svc.deployment_regions} />}
+            <Instances org={org} liveId={liveId} />
+          </aside>
+        )}
       </div>
     </div>
   )
@@ -214,10 +223,10 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
   const { svc, env } = useServiceEnv()
   const db = svc.source.type === 'database'
   const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !db })
-  const hosts = dep?.status === 'live' ? (domains.data?.items ?? []).map((d) => d.hostname) : []
+  const hosts = dep?.status === 'live' || svc.kind === 'static' ? (domains.data?.items ?? []).map((d) => d.hostname) : []
   // What the page serves now: the live deployment's status, else the latest one's.
   const status = dep ? statusKey(dep) : 'none'
-  const branch = svc.source.type === 'git' ? svc.source.branch : undefined
+  const branch = branchFor(svc, env, dep)
   return (
     <div className="@container/overview min-w-0 rounded-lg bg-fill-weak p-5">
         <dl className="grid min-w-0 content-start gap-4">
@@ -252,7 +261,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
                         title={h}
                         className="inline-flex max-w-full items-center gap-1 rounded-xs font-mono text-sm text-title underline decoration-border underline-offset-4 hover:decoration-current"
                       >
-                        <span className="truncate">{h}</span>
+                        <span className={svc.kind === 'static' ? 'min-w-0 break-all' : 'truncate'}>{h}</span>
                         <ArrowUpRight className="size-3.5 shrink-0 text-description" />
                       </a>
                     </li>
@@ -284,6 +293,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
             {dep ? (
               <div className="flex min-w-0 flex-col gap-1">
                 <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-sm">
+                  {svc.kind === 'static' && <span>{t.trigger[dep.trigger] ?? dep.trigger}</span>}
                   {branch && (
                     <span title={branch} className="inline-flex min-w-0 items-center gap-1.5">
                       <GitBranch className="size-3.5 shrink-0 text-description" />
@@ -305,7 +315,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
                 {dep.commit_message && <span className="truncate font-desc text-sm text-subtitle">{dep.commit_message}</span>}
               </div>
             ) : (
-              <SourceLine source={svc.source} className="text-sm" />
+              <SourceLine kind={svc.kind} source={svc.source} className="text-sm" />
             )}
           </OverviewItem>
         </dl>
@@ -338,7 +348,7 @@ function DeploymentCard({
   const [view, setView] = React.useState<'log' | 'events'>('log')
   // Open while the deployment runs (its log streams) and after a failure (the log has the crash
   // output); a finished deployment keeps the card compact.
-  const [showLog, setShowLog] = React.useState(active || dep.status === 'failed')
+  const [showLog, setShowLog] = React.useState(svc.kind === 'static' || active || dep.status === 'failed')
   const viewOptions = [
     { value: 'log' as const, label: t.deployments.deployLog },
     { value: 'events' as const, label: t.deployments.timeline },
@@ -406,7 +416,7 @@ function DeploymentCard({
           </div>
         </div>
 
-        <div className="py-1"><DeployProgress deployment={dep} events={events} skipBuild={skipBuild} /></div>
+        <div className="py-1"><DeployProgress staticSite={svc.kind === 'static'} deployment={dep} events={events} skipBuild={skipBuild} /></div>
 
         {dep.status === 'failed' && (
           <Callout tone="danger" title={t.deployments.failedReason}>
@@ -439,7 +449,7 @@ function DeploymentCard({
           {showLog && dep.logs_pruned && <PrunedNotice className="mt-3" />}
           {showLog && !dep.logs_pruned && view === 'log' && (
             <div className="mt-3 animate-fade-in">
-              {!active && stored.isPending ? (
+              {!active && stored.error ? <ErrorState error={stored.error} onRetry={() => void stored.refetch()} /> : !active && stored.isPending ? (
                 <Skeleton className="h-48 w-full rounded-md" />
               ) : logText ? (
                 <BuildLogViewer depId={dep.id} text={logText} className="max-h-80" />
@@ -474,43 +484,6 @@ function DeploymentCard({
         loading={rollback.isPending}
         onConfirm={() => rollback.mutate(undefined, { onSettled: () => setConfirmRollback(false) })}
       />
-    </Card>
-  )
-}
-
-/** legacyWorkerVolume: a Worker still carrying its old /data volume, which keeps it on one replica with recreate deploys. */
-function Readiness({ org, service, database, worker, legacyWorkerVolume }: { org: string; service: string; database: boolean; worker: boolean; legacyWorkerVolume: boolean }) {
-  const t = useT()
-  const w = useWorkerText()
-  const { data, isPending } = useQuery(q.check(org, service))
-  const hints = data?.items ?? []
-  return (
-    <Card>
-      <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={worker ? w.runtimeTitle : t.service.readiness} />
-      <div className="flex flex-col gap-2.5 pt-3">
-        {isPending ? (
-          <>
-            <Skeleton className="h-4 w-full" />
-            <Skeleton className="h-4 w-3/4" />
-          </>
-        ) : hints.length === 0 ? (
-          <div className="flex items-start gap-2 font-desc text-sm text-subtitle">
-            <CircleCheck className="mt-0.5 size-4 shrink-0 text-success" />
-            {t.service.readinessOk}
-          </div>
-        ) : (
-          hints.map((h) => (
-            <div key={h.code} className="flex items-start gap-2 font-desc text-sm">
-              {h.level === 'warn' ? (
-                <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning-fg" />
-              ) : (
-                <Info className="mt-0.5 size-4 shrink-0 text-description" />
-              )}
-              <span className={h.level === 'warn' ? 'text-body' : 'text-description'}>{(legacyWorkerVolume && ['stateful_recreate', 'single_replica_recreate', 'recreate_downtime'].includes(h.code) && w.runtimeHint) || (database && t.hints[`${h.code}_db`]) || t.hints[h.code] || h.message}</span>
-            </div>
-          ))
-        )}
-      </div>
     </Card>
   )
 }

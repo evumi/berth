@@ -79,6 +79,8 @@ type Config struct {
 	SitesDir string
 	// FetchStatic recovers a missing local .site bundle from the panel in the background.
 	FetchStatic func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
+	// ArtifactState hands an authenticated host binding to the panel over mTLS.
+	ArtifactState func(context.Context, *agentpb.ArtifactStateRequest) (*agentpb.ArtifactStateResponse, error)
 }
 
 // Server is the edge proxy. Create it with New; it is safe for concurrent use.
@@ -124,6 +126,8 @@ type Server struct {
 	// wafRate counts requests for custom rules with a rate limit. It lives here, not in a
 	// table, so a count survives route-table updates (wafrate.go).
 	wafRate *wafRateLimiter
+	// State uses a separate, fail-closed budget across all site aliases.
+	stateRate *wafRateLimiter
 
 	running atomic.Bool
 	stopErr atomic.Pointer[string]
@@ -232,6 +236,8 @@ func New(cfg Config) *Server {
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, serviceHosts: map[serviceHostKey]map[string]struct{}{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
 	s.cache = newEdgeCache(cfg.CacheDir, s.log, cfg.Now)
 	s.staticPool = newStaticBundlePool(cfg.SitesDir, cfg.FetchStatic, s.log)
+	s.stateRate = newWAFRateLimiter(cfg.Now)
+	s.stateRate.denyOverflow = true
 	s.loadState()
 	s.loadAnalytics()
 	return s
@@ -420,6 +426,9 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 		if h.GetStatic() != nil {
 			sh, err := newStaticHost(h.GetStatic())
+			if err == nil {
+				err = sh.compileProxies(h)
+			}
 			if err != nil {
 				s.log.Warn("edge: invalid static host skipped", "host", host, "err", err)
 				delete(pools, host)

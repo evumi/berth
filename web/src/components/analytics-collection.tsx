@@ -4,6 +4,7 @@ import { ChartNoAxesColumn, Unplug } from 'lucide-react'
 import type { HostState } from '@/lib/analytics-client'
 import { useT } from '@/i18n'
 import { browserTimezone, connectOutcome } from '@/lib/analytics'
+import { qk } from '@/lib/queries'
 import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { CodeBlock } from '@/components/code-block'
@@ -36,7 +37,10 @@ function useSetCollection(org: string, service: string) {
   const key = analyticsStateKey(org, service)
   return useMutation({
     mutationFn: (enabled: boolean) => request<HostState>(`${path(org, service)}/collection`, { method: 'POST', body: { enabled, timezone: browserTimezone() } }),
-    onSuccess: (next) => qc.setQueryData(key, next),
+    onSuccess: (next) => {
+      qc.setQueryData(key, next)
+      void qc.invalidateQueries({ queryKey: qk.artifacts(org) })
+    },
     onError: (e) => {
       toastError(t, e)
       void qc.invalidateQueries({ queryKey: key })
@@ -66,6 +70,7 @@ export function needsOnboarding(state: HostState, org: string, service: string) 
 }
 
 function invalidateTracked(qc: ReturnType<typeof useQueryClient>, org: string) {
+  void qc.invalidateQueries({ queryKey: qk.artifacts(org) })
   void qc.invalidateQueries({
     predicate: (q) =>
       Array.isArray(q.queryKey) &&

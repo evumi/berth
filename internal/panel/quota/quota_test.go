@@ -166,3 +166,65 @@ func TestCheckPublicPorts(t *testing.T) {
 		t.Fatalf("ReadUsage.PublicPorts = %d, want 3", u.PublicPorts)
 	}
 }
+
+func TestStaticSitesHaveIndependentLimits(t *testing.T) {
+	ctx := t.Context()
+	site := core.Service{Kind: core.ServiceKindStatic, Resources: core.Resources{CPUMilli: 2000, MemoryMB: 512}}
+	web := svc(1, 128, 100)
+	q := Checker{Defaults: core.Org{MaxStaticSites: 2, MaxServices: 1, MaxStaticMB: 1}}
+	os, project := setup(t, core.Org{}, site, site)
+	u, err := ReadUsage(ctx, os)
+	if err != nil || u.StaticSites != 2 || u.Services != 0 || u.MemoryMB != 0 || u.CPUMilli != 0 {
+		t.Fatalf("usage %+v: %v", u, err)
+	}
+	if err := q.CheckServices(ctx, os, &web); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CheckServices(ctx, os, &site); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("third artifact admitted: %v", err)
+	}
+	sites, err := os.Services(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CheckServices(ctx, os, &sites[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CheckStaticStorage(ctx, os, (1<<20)+1); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("storage limit bypassed: %v", err)
+	}
+	os, project = setup(t, core.Org{MaxStaticSites: 1}, web, site)
+	for _, entry := range []core.Service{site, web} {
+		if err := q.CheckDeployment(ctx, os, &entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	existing, err := os.Services(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range existing {
+		if entry.Kind == core.ServiceKindStatic {
+			entry.Kind = core.ServiceHTTP
+		} else {
+			entry.Kind = core.ServiceKindStatic
+		}
+		if err := q.CheckServices(ctx, os, &entry); !errors.Is(err, core.ErrQuotaExceeded) {
+			t.Fatalf("kind conversion bypassed quota: %v", err)
+		}
+	}
+	os, _ = setup(t, core.Org{MaxServices: 1}, web, web)
+	if err := q.CheckServices(ctx, os, &site); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CheckDeployment(ctx, os, &site); err != nil {
+		t.Fatal(err)
+	}
+	os, _ = setup(t, core.Org{MaxStaticSites: 1}, site, site)
+	if err := q.CheckDeployment(ctx, os, &web); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CheckDeployment(ctx, os, &site); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("lowered static limit bypassed: %v", err)
+	}
+}

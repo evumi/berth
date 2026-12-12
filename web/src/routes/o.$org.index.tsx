@@ -179,7 +179,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
       <div className="flex min-h-16 min-w-0 flex-col justify-center gap-2 px-4 py-3">
         {loading ? <Skeleton className="h-5 w-40 max-w-full" /> : unavailable ? (
           <p className="font-desc text-sm text-description">{t.projects.statusRetry}</p>
-        ) : main ? <SourceLine source={main.source} /> : <p className="font-desc text-sm text-description">{t.project.emptyTitle}</p>}
+        ) : main ? <SourceLine kind={main.kind} source={main.source} /> : <p className="font-desc text-sm text-description">{t.project.emptyTitle}</p>}
       </div>
       <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-border-light px-4 py-3 font-desc text-xs text-description">
         {loading ? <Skeleton className="h-4 w-32" /> : unavailable ? (

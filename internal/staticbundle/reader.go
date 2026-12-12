@@ -28,12 +28,24 @@ type entryOffsets struct {
 
 // Entry describes one file ready to be served via io.SectionReader.
 type Entry struct {
-	Path        string
-	Meta        FileMeta
-	rawOffset   int64
-	brOffset    int64
-	gzOffset    int64
-	file        *os.File
+	Path      string
+	Meta      FileMeta
+	rawOffset int64
+	brOffset  int64
+	gzOffset  int64
+	file      *os.File
+}
+
+// ReadManifest reads and validates the manifest and ZIP headers without
+// materializing any asset body or keeping the bundle open.
+func ReadManifest(bundlePath string) (*Manifest, error) {
+	b, err := Open(bundlePath)
+	if err != nil {
+		return nil, err
+	}
+	defer b.Close()
+	m := b.Manifest()
+	return &m, nil
 }
 
 // Open opens a .site bundle on disk, validates its manifest and store-mode ZIP layout,
@@ -62,6 +74,10 @@ func Open(bundlePath string) (*Bundle, error) {
 		if zf.Method != zip.Store {
 			f.Close()
 			return nil, fmt.Errorf("staticbundle: entry %q is not store-mode", zf.Name)
+		}
+		if _, duplicate := zipFiles[zf.Name]; duplicate || !zf.Mode().IsRegular() || zf.CompressedSize64 != zf.UncompressedSize64 {
+			f.Close()
+			return nil, fmt.Errorf("staticbundle: invalid store entry %q", zf.Name)
 		}
 		zipFiles[zf.Name] = zf
 	}

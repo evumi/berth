@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildProjectTopology,
+  canvasArtifacts,
   classifyLogLevel,
   classifyRuntimeState,
   classifyServiceNodeKind,
@@ -45,6 +46,51 @@ function makeService(overrides: Partial<ServiceWithStatus> & Pick<ServiceWithSta
     ...overrides,
   }
 }
+
+describe('standalone artifacts', () => {
+  const site = makeService({ id:'site', name:'notes', kind:'static', port:0 })
+  site.environments[0]!.url = 'https://notes.example'
+  const api = makeService({ id:'api', name:'api' })
+  const config = { clean_urls:true, spa_fallback:false, not_found_page:'/404.html' }
+
+  it('folds a standalone site and its generated domain together without losing the full graph', () => {
+    const full = buildProjectTopology({ services:[site,api] })
+    const { topology, count } = canvasArtifacts(full,false)
+    expect(count).toBe(1)
+    expect(topology.serviceCount).toBe(1)
+    expect(topology.nodes.map(n=>n.id)).toEqual([api.id])
+    expect(topology.nodeMap.size).toBe(1)
+    expect(topology.edges).toHaveLength(0)
+    expect(canvasArtifacts(full,true).topology).toBe(full)
+    expect(full.nodeMap.has('domain:site')).toBe(true)
+  })
+
+  it('keeps incoming references, declared dependencies and static proxies visible', () => {
+    const services = [site,api]
+    const incoming = buildProjectTopology({services,inferredReferences:[{source_service_id:api.id,target_service_id:site.id,via_keys:['LINK'],match_kind:'public_domain'}]})
+    const outgoing = buildProjectTopology({services,declaredDependencies:[{project_id:api.project_id,source_service_id:site.id,target_service_id:api.id,created_at:''}]})
+    const proxy_routes = ['/api/', '/health/'].map(prefix=>({prefix,service_id:api.id}))
+    const proxied = buildProjectTopology({services:[{...site,static:{...config,proxy_routes}},api]})
+    expect(proxied.edges.filter(e=>e.kind==='static_proxy')).toEqual([expect.objectContaining({source:site.id,target:api.id,label:'/api/, /health/'})])
+    for (const graph of [incoming,outgoing,proxied]) {
+      const {topology,count} = canvasArtifacts(graph,false)
+      expect(count).toBe(0)
+      expect(topology.nodeMap.has('domain:site')).toBe(true)
+      expect(topology.nodeMap.has(site.id)).toBe(true)
+    }
+  })
+
+  it('ignores missing and foreign proxy targets, keeps state and object storage links', () => {
+    const proxy_routes = [api.id,'missing'].map(service_id=>({service_id,prefix:'/api/'}))
+    const invalid = buildProjectTopology({services:[{...site,static:{...config,proxy_routes}}, {...api,project_id:'foreign'}]})
+    expect(canvasArtifacts(invalid,false).count).toBe(1)
+    const capabilities = { kv:{enabled:true},storage:{enabled:true},valkey:{status:'ready',memory_limit_mb:128,members:1} } as unknown as ProjectCapabilities
+    const connected = buildProjectTopology({services:[{...site,static:{...config,state_enabled:true,storage_backend:'internal_s3'}}],capabilities})
+    expect(canvasArtifacts(connected,false).count).toBe(0)
+    expect(connected.edges.map(e=>e.kind)).toContain('static_state')
+    expect(connected.edges.map(e=>e.kind)).toContain('storage_binding')
+  })
+})
 
 describe('buildProjectTopology', () => {
   it('auto-discovers domains, database links, OTel service-map traffic, storage, cron, and queues', () => {

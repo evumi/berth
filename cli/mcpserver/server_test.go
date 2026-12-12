@@ -120,7 +120,7 @@ func TestToolsAndModes(t *testing.T) {
 		readOnly bool
 		want     []string
 	}{
-		{false, []string{toolContext, toolDeploy, toolLogs, toolRead, toolSearch, toolWrite}},
+		{false, []string{toolContext, toolDeploy, toolLogs, toolPublishStatic, toolRead, toolSearch, toolWrite}},
 		{true, []string{toolContext, toolLogs, toolRead, toolSearch}},
 	} {
 		cs := connect(t, Options{Doer: &fakeDoer{}, ReadOnly: tc.readOnly})
@@ -132,7 +132,7 @@ func TestToolsAndModes(t *testing.T) {
 		for _, tool := range res.Tools {
 			names = append(names, tool.Name)
 			readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint
-			if readOnly != (tool.Name != toolWrite && tool.Name != toolDeploy) {
+			if readOnly != (tool.Name != toolWrite && tool.Name != toolDeploy && tool.Name != toolPublishStatic) {
 				t.Errorf("%s: readOnlyHint %v", tool.Name, readOnly)
 			}
 		}

@@ -45,6 +45,10 @@ func (r *run) appendLog(ctx context.Context, data []byte) {
 // logStatus writes the deployment log line for a status change, before the status is published
 // (a terminal status closes live streams).
 func (r *run) logStatus(ctx context.Context, next core.DeployStatus, msg string) {
+	static := r.svc != nil && r.svc.Kind == core.ServiceKindStatic
+	if static {
+		msg = r.now().UTC().Format(time.RFC3339) + " " + msg
+	}
 	switch next {
 	case core.DeployBuilding:
 		r.logSection(ctx, "Build")
@@ -52,7 +56,15 @@ func (r *run) logStatus(ctx context.Context, next core.DeployStatus, msg string)
 	case core.DeployStarting:
 		r.logSection(ctx, "Deploy")
 		r.logf(ctx, "%s", msg)
-	case core.DeployHealthy, core.DeploySwitching:
+	case core.DeployStaging:
+		r.logSection(ctx, "Staging")
+		r.logf(ctx, "%s", msg)
+	case core.DeploySwitching:
+		if static {
+			r.logSection(ctx, "Switching")
+		}
+		r.logf(ctx, "%s", msg)
+	case core.DeployHealthy:
 		r.logf(ctx, "%s", msg)
 	case core.DeployLive:
 		r.logSection(ctx, "Live")

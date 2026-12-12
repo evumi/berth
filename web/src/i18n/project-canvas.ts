@@ -7,6 +7,8 @@ const en = {
     grid: 'Grid',
   },
   toolbar: {
+    artifacts: (count: number) => `Standalone sites (${count})`,
+    browse: (count: number) => `Browse hidden sites (${count})`,
     create: 'Create',
     zoomIn: 'Zoom in',
     zoomOut: 'Zoom out',
@@ -123,6 +125,8 @@ const en = {
       edgeKind: {
         domain: 'Ingress',
         db_link: 'DB Link',
+        static_proxy: 'Proxy',
+        static_state: 'State',
         service_dep: 'Service Link',
         env_ref: 'Env Ref',
         otel_trace: 'OTel Live',
@@ -154,6 +158,8 @@ const zh: ProjectCanvasMessages = {
     grid: '卡片',
   },
   toolbar: {
+    artifacts: (count: number) => `独立静态站点（${count}）`,
+    browse: (count: number) => `查看已折叠的 ${count} 个静态站点`,
     create: '新建',
     zoomIn: '放大',
     zoomOut: '缩小',
@@ -269,6 +275,8 @@ const zh: ProjectCanvasMessages = {
       edgeKind: {
         domain: '公网入口',
         db_link: '数据库连接',
+        static_proxy: '代理',
+        static_state: '状态存储',
         service_dep: '服务关联',
         env_ref: '环境变量引用',
         otel_trace: 'OTel 实时流量',
@@ -290,6 +298,8 @@ const ja: ProjectCanvasMessages = {
     grid: 'グリッド',
   },
   toolbar: {
+    artifacts: (count: number) => `単独の静的サイト（${count}）`,
+    browse: (count: number) => `非表示のサイトを表示（${count}）`,
     create: '新規作成',
     zoomIn: '拡大',
     zoomOut: '縮小',
@@ -405,6 +415,8 @@ const ja: ProjectCanvasMessages = {
       edgeKind: {
         domain: 'Ingress',
         db_link: 'DB 接続',
+        static_proxy: 'プロキシ',
+        static_state: '状態',
         service_dep: 'サービス連携',
         env_ref: '環境変数参照',
         otel_trace: 'OTel ライブ',
@@ -426,6 +438,8 @@ const es: ProjectCanvasMessages = {
     grid: 'Cuadrícula',
   },
   toolbar: {
+    artifacts: (count: number) => `Sitios independientes (${count})`,
+    browse: (count: number) => `Ver sitios ocultos (${count})`,
     create: 'Crear',
     zoomIn: 'Acercar',
     zoomOut: 'Alejar',
@@ -542,6 +556,8 @@ const es: ProjectCanvasMessages = {
       edgeKind: {
         domain: 'Ingress',
         db_link: 'Enlace DB',
+        static_proxy: 'Proxy',
+        static_state: 'Estado',
         service_dep: 'Enlace de servicio',
         env_ref: 'Ref. env',
         otel_trace: 'OTel en vivo',

@@ -72,6 +72,9 @@ type Request struct {
 	Query        url.Values
 	Body         []byte
 	Out          OutKind
+	// CommandName is empty for raw API requests, even when the route matches
+	// a command for access checks. Only named commands reshape JSON results.
+	CommandName string
 }
 
 // URL is the path with its encoded query.
@@ -139,7 +142,7 @@ func newCommand(s *spec) Command {
 		Group: strings.SplitN(s.name, " ", 2)[0], Out: s.out, Aliases: s.aliases,
 		HighRisk: highRiskScopes[s.scope], ReadOnly: s.method == "GET", Wait: s.wait, spec: s,
 		Secret: secretAnswers[s.name], SecretInput: secretInputs[s.name], Redact: oneTimeCredentials[s.name],
-		Destructive: isDestructive(s), Idempotent: s.method != "POST",
+		Destructive: isDestructive(s), Idempotent: s.method != "POST" && s.name != "static patch",
 	}
 	envDefault := func(name string, k Kind) string {
 		if k != KindString {
@@ -239,13 +242,20 @@ func MatchRoute(method, path string) (Command, bool) {
 		path = path[:i]
 	}
 	got := routeSegments(path)
+	// Both sandbox publication routes need the same high-risk checks, even
+	// on raw requests from a local client that can reach uncatalogued paths.
+	if method == "POST" && len(got) == 7 && got[0] == "orgs" && got[1] != "" && got[2] == "projects" &&
+		got[3] != "" && got[4] == "sandboxes" && got[5] != "" && got[6] == "publish-static" {
+		return Lookup("sandbox publish-static")
+	}
 	best, bestScore := -1, -1
 	for i, c := range commands {
 		if c.Method != method {
 			continue
 		}
 		want := routeSegments(c.Path)
-		if len(want) != len(got) {
+		// The static file endpoint consumes a validated relative path (chi wildcard).
+		if len(got) < len(want) || len(got) > len(want) && c.spec.tail == "" {
 			continue
 		}
 		score := 0

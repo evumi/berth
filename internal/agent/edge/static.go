@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -44,17 +43,26 @@ var (
 )
 
 type staticHost struct {
-	bundleID     string
-	sha256       string
-	spaFallback  bool
-	cleanURLs    bool
-	notFoundPage string
-	rules        *staticbundle.CompiledRules // optional override/precompiled rules from EdgeHost.static
+	waiting          bool
+	serviceName      string
+	artifactKind     string
+	proxies          []artifactProxy
+	autoViewer       bool
+	directoryListing bool
+	bundleID         string
+	sha256           string
+	spaFallback      bool
+	cleanURLs        bool
+	notFoundPage     string
+	rules            *staticbundle.CompiledRules // optional override/precompiled rules from EdgeHost.static
 }
 
 func newStaticHost(cfg *agentpb.EdgeStatic) (*staticHost, error) {
 	if cfg == nil {
 		return nil, errors.New("nil static config")
+	}
+	if cfg.GetWaiting() {
+		return &staticHost{waiting: true, serviceName: cfg.GetServiceName()}, nil
 	}
 	bid := strings.TrimSpace(cfg.GetBundleId())
 	if !validBundleIDRe.MatchString(bid) {
@@ -80,12 +88,16 @@ func newStaticHost(cfg *agentpb.EdgeStatic) (*staticHost, error) {
 		rules = &r
 	}
 	return &staticHost{
-		bundleID:     bid,
-		sha256:       sum,
-		spaFallback:  cfg.GetSpaFallback(),
-		cleanURLs:    cfg.GetCleanUrls(),
-		notFoundPage: nf,
-		rules:        rules,
+		serviceName:      cfg.GetServiceName(),
+		artifactKind:     cfg.GetArtifactKind(),
+		autoViewer:       cfg.GetAutoViewer(),
+		directoryListing: cfg.GetDirectoryListing(),
+		bundleID:         bid,
+		sha256:           sum,
+		spaFallback:      cfg.GetSpaFallback(),
+		cleanURLs:        cfg.GetCleanUrls(),
+		notFoundPage:     nf,
+		rules:            rules,
 	}, nil
 }
 
@@ -421,15 +433,6 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 		return
 	}
 
-	sh := e.static
-	handle, err := s.staticPool.acquire(sh.bundleID, sh.sha256)
-	if err != nil {
-		s.log.Warn("edge: static bundle unavailable", "host", r.Host, "bundle", sh.bundleID, "err", err)
-		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.DeploymentNotReady, RequestID: rid})
-		return
-	}
-	defer handle.release()
-
 	reqPath, ok := normalizeRequestPath(r.URL.Path)
 	if !ok {
 		if !s.inspectStaticWAFResponse(w, r, e, rid, http.StatusNotFound, http.Header{}) {
@@ -438,6 +441,20 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})
 		return
 	}
+
+	if e.static.waiting {
+		s.serveStaticPage(w, r, e, rid, staticPage{Waiting: true})
+		return
+	}
+
+	sh := e.static
+	handle, err := s.staticPool.acquire(sh.bundleID, sh.sha256)
+	if err != nil {
+		s.log.Warn("edge: static bundle unavailable", "host", r.Host, "bundle", sh.bundleID, "err", err)
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.DeploymentNotReady, RequestID: rid})
+		return
+	}
+	defer handle.release()
 
 	manifest := handle.bundle.Manifest()
 	redirects := manifest.Redirects
@@ -498,6 +515,13 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 		status = forcedStatus
 	}
 
+	if !found && forcedStatus == 0 && (sh.autoViewer || sh.directoryListing || len(manifest.Files) == 1) {
+		if page, ok := sh.directoryPage(handle.bundle, lookupPath, r); ok {
+			s.serveStaticPage(w, r, e, rid, page)
+			return
+		}
+	}
+
 	if !found && forcedStatus == 0 && sh.spaFallback && isSPANavigation(lookupPath, r) {
 		if idx, ok := handle.bundle.Lookup("index.html"); ok {
 			entry = idx
@@ -540,6 +564,23 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 		hdr.Set("Cache-Control", "public, max-age=3600")
 	}
 	staticbundle.ApplyHeaders(headers, reqPath, hdr)
+	// A direct visit to a preview's original file must not execute script,
+	// even with an overriding _headers rule or a sniffed CSV media type.
+	_, sourceType := artifactSource(entry.Path)
+	if sourceType == "image/svg+xml" || sourceType != "" && len(manifest.Files) == 1 && (sh.autoViewer || sh.artifactKind != "site") {
+		hdr.Set("Content-Type", sourceType)
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		hdr.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox")
+	}
+	// Chromium blocks its PDF viewer inside sandboxed frames. Bind this embed
+	// to a single PDF, disallow sniffing and keep site header rules from
+	// turning it into a same-origin HTML document.
+	if sh.autoViewer && len(manifest.Files) == 1 && ct == "application/pdf" && r.URL.Query().Get("_berth_preview") == "pdf" {
+		hdr.Set("Content-Type", "application/pdf")
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		hdr.Set("Content-Disposition", "inline")
+		hdr.Add("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'self'")
+	}
 	if e.cfg.GetProtected() {
 		privatize(hdr)
 	}
@@ -860,6 +901,3 @@ func copyHeaders(dst, src http.Header) {
 		dst[k] = append([]string(nil), vals...)
 	}
 }
-
-// Keep bytes package imported if needed in helpers.
-var _ = bytes.NewReader

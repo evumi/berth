@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,6 +36,15 @@ func (d *dispatcher) staticSitesDir() string {
 // uploadStaticBundle streams a built .site packfile from the builder node to the panel via
 // AgentService.UploadStaticBundle.
 func (d *dispatcher) uploadStaticBundle(ctx context.Context, target *agentpb.StaticBundleTarget, bundlePath, expectedSHA string) error {
+	f, err := os.Open(bundlePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return d.streamStaticUpload(ctx, target, f, expectedSHA)
+}
+
+func (d *dispatcher) streamStaticUpload(ctx context.Context, target *agentpb.StaticBundleTarget, f io.Reader, expectedSHA string) error {
 	if target == nil || target.GetTransferId() == "" || target.GetToken() == "" {
 		return errors.New("static upload: transfer_id and token required")
 	}
@@ -45,12 +55,8 @@ func (d *dispatcher) uploadStaticBundle(ctx context.Context, target *agentpb.Sta
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(bundlePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stream, err := cli.UploadStaticBundle(ctx)
 	if err != nil {
 		return err
@@ -98,6 +104,48 @@ func (d *dispatcher) uploadStaticBundle(ctx context.Context, target *agentpb.Sta
 			return rerr
 		}
 	}
+}
+
+type sandboxArtifactRuntime interface {
+	SandboxPublishStatic(ctx context.Context, sandboxID, orgID, name string, dst io.Writer) (archive bool, err error)
+}
+
+func (d *dispatcher) publishSandboxStatic(ctx context.Context, req *agentpb.SandboxFileOp) *agentpb.CommandResult {
+	rt, ok := d.sandboxes.rt.(sandboxArtifactRuntime)
+	if !ok || req.GetToken() == "" || req.GetTransferId() == "" {
+		return &agentpb.CommandResult{Error: "sandbox export unavailable"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	release, err := d.sandboxes.acquireSandboxOp(ctx, req.GetSandboxId())
+	if err != nil {
+		return &agentpb.CommandResult{Error: "sandbox export busy"}
+	}
+	defer release()
+	reader, writer := io.Pipe()
+	archive := make(chan bool, 1)
+	go func() {
+		buf := bufio.NewWriterSize(writer, staticChunkSize)
+		dir, err := rt.SandboxPublishStatic(ctx, req.GetSandboxId(), req.GetOrgId(), req.GetPath(), buf)
+		if err == nil {
+			err = buf.Flush()
+		}
+		if err != nil {
+			// Never forward a sandbox error or send an EOF for a partial export.
+			err = errors.New("sandbox export failed")
+		}
+		_ = writer.CloseWithError(err)
+		archive <- dir
+	}()
+	target := &agentpb.StaticBundleTarget{TransferId: req.GetTransferId(), Token: req.GetToken()}
+	err = d.streamStaticUpload(ctx, target, reader, "")
+	_ = reader.Close()
+	cancel()
+	dir := <-archive
+	if err != nil {
+		return &agentpb.CommandResult{Error: "sandbox export failed"}
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxFile{SandboxFile: &agentpb.SandboxFileResult{Archive: dir}}}
 }
 
 // stageStaticBundle downloads (or confirms locally cached), SHA-256 verifies, validates, and

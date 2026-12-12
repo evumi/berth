@@ -32,6 +32,23 @@ service AgentService {
   // Separate HTTP/2 streams so bulk bytes never block the Connect control stream.
   rpc UploadStaticBundle(stream StaticBundleChunk) returns (StaticBundleAck);
   rpc FetchStaticBundle(FetchStaticBundleRequest) returns (stream StaticBundleChunk);
+  // Ingress-only access to a live artifact's project KV. No KV credentials leave the panel.
+  rpc ArtifactState(ArtifactStateRequest) returns (ArtifactStateResponse);
+}
+
+message ArtifactStateRequest {
+  string org_id = 1;
+  string service_id = 2;
+  string env_id = 3;
+  string host = 4;
+  string method = 5;
+  string key = 6;
+  bytes value = 7;
+  bool member = 8; // authenticated gate member, never a share link
+}
+message ArtifactStateResponse {
+  int32 status = 1;
+  bytes value = 2;
 }
 
 message StaticBundleChunk {
@@ -285,6 +302,8 @@ message Hello {
   bool static_edge = 420;
   // Supports Build.static_site (zero-image BuildKit tar export and .site packfile creation).
   bool static_build = 421;
+  // Accepts EdgeStatic.waiting without a bundle ID or digest. Older agents require both.
+  bool static_waiting = 422;
   // Reports per-service 30s latency histogram buckets and in-flight request counts in
   // EdgeStatus (tags 25-28) for latency and concurrency autoscaling.
   bool edge_latency_metrics = 430;
@@ -1862,6 +1881,24 @@ message EdgeStatic {
   bool clean_urls = 4;
   string not_found_page = 5;
   bytes rules_json = 6;
+  bool waiting = 7;
+  bool directory_listing = 8;
+  bool auto_viewer = 9;
+  string service_name = 10;
+  repeated EdgeStaticProxy proxy_routes = 11;
+  bool state_enabled = 12;
+  bool state_public_write = 13;
+  string artifact_kind = 14;
+  string title = 15;
+  string description = 16;
+}
+
+message EdgeStaticProxy {
+  string prefix = 1;
+  string service_id = 2;
+  bool strip_prefix = 3;
+  repeated EdgeBackend backends = 4;
+  bool protected = 5;
 }
 
 // EdgeStorage turns an EdgeHost into a public bucket's storage host.
@@ -2855,11 +2892,13 @@ message SandboxExecOutput {
 message SandboxFileOp {
   string sandbox_id = 1;
   string org_id = 2;
-  string op = 3;   // read | write | list | delete
+  string op = 3;   // read | write | list | delete | publish-static
   string path = 4;
   bytes data = 5;  // write only, at most 4 MiB
   int32 mode = 6;  // write only, optional POSIX mode (e.g. 0644)
   int32 depth = 7; // list only, 1..4
+  string transfer_id = 8; // publish-static only, one uploaded file or tar.gz
+  string token = 9;
 }
 
 message SandboxFileEntry {
@@ -2876,6 +2915,7 @@ message SandboxFileResult {
   repeated SandboxFileEntry entries = 2;
   int64 size = 3;
   bool truncated = 4;
+  bool archive = 5; // publish-static streamed a directory as tar.gz
 }
 
 // P1a: expose or unexpose a temporary HTTP preview port on a running sandbox.

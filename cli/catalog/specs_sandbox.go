@@ -3,10 +3,37 @@ package catalog
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 var sandboxSpecs = []*spec{
 	// ---- isolated sandboxes ----
+	{name: "sandbox publish-static", aliases: []string{"sandbox publish"}, use: "Publish a sandbox file or folder (also needs deploy and, for creation or settings, services:write)", method: "POST", path: sbxP + "/publish-static", scope: "sandboxes:write", dataFile: true, wait: true,
+		before: func(in *invocation) error {
+			// The source sandbox and destination service can be in different projects.
+			draft, _ := in.body["_"].(map[string]any)
+			delete(in.body, "_")
+			if project, ok := draft["sandbox-project"].(string); ok {
+				if ValidID(project) != nil {
+					return errors.New("invalid --sandbox-project ID")
+				}
+				in.path = strings.Replace(in.path, "/sandboxes/", "/projects/"+project+"/sandboxes/", 1)
+			}
+			return nil
+		},
+		body: []field{
+			req("path", "path", "Path inside the sandbox workspace under /home/user"),
+			str("sandbox-project", "_.sandbox-project", "Source project ID for project-scoped access to this sandbox"),
+			str("project-id", "project_id", "Destination project ID"),
+			str("service-id", "service_id", "Existing static service ID"),
+			str("name", "name", "Name for a new static service"),
+			str("env", "env", "Destination environment ID"),
+			str("message", "message", "Deployment note"),
+			num("ttl-seconds", "ttl_seconds", "Lifetime in seconds (0 clears it)"),
+			boolean("auto-evumi", "auto_evumi", "Enable automatic Evumi analytics (use =false to disable, needs services:write)"),
+			boolean("auto-viewer", "auto_viewer", "Preview a single asset"),
+			boolean("directory-listing", "directory_listing", "Show directory listings"),
+		}},
 	{name: "sandbox templates", use: "List built-in and organization custom sandbox templates and platform limits", method: "GET", path: orgP + "/sandboxes/templates", scope: "sandboxes:read"},
 	{name: "sandbox template-create", use: "Save an organization custom sandbox template preset", method: "POST", path: orgP + "/sandboxes/templates", scope: "sandboxes:write", dataFile: true,
 		body: []field{

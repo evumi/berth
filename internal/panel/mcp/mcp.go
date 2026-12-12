@@ -161,6 +161,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Doer: d, Version: h.cfg.Version, Panel: strings.TrimSuffix(h.cfg.PanelURL(), "/"),
 		HighRisk: r.URL.Query().Get("high_risk") == "1", Surface: mcpserver.SurfaceRemote,
 		MaxResultBytes: h.cfg.Settings.MaxResultBytes, Logger: h.cfg.Log,
+		GrantedScopes: b.Scopes, MissingScope: func(scope string) {
+			if ch != nil {
+				ch.missing(scope)
+			}
+		},
 	})
 	srv.AddReceivingMiddleware(h.toolCalls(b.User.ID))
 	r = r.WithContext(context.WithValue(r.Context(), serverKey{}, srv))

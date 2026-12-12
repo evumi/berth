@@ -202,6 +202,9 @@ func (m *meshRuntime) SandboxExec(ctx context.Context, req *agentpb.SandboxExecS
 func (m *meshRuntime) SandboxFileOp(ctx context.Context, req *agentpb.SandboxFileOp) (*agentpb.SandboxFileResult, error) {
 	return m.jobs.SandboxFileOp(ctx, req)
 }
+func (m *meshRuntime) SandboxPublishStatic(ctx context.Context, sandboxID, orgID, name string, dst io.Writer) (bool, error) {
+	return m.jobs.SandboxPublishStatic(ctx, sandboxID, orgID, name, dst)
+}
 func (m *meshRuntime) SandboxStreamReadFile(ctx context.Context, sandboxID, orgID, filePath string, archiveTarGz bool, maxBytes int64, dst io.Writer) (int64, error) {
 	return m.jobs.SandboxStreamReadFile(ctx, sandboxID, orgID, filePath, archiveTarGz, maxBytes, dst)
 }

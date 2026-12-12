@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -78,6 +80,7 @@ func (s *server) registerTools(srv *mcp.Server) {
 	srv.AddTool(&mcp.Tool{Name: toolRead, Annotations: readOnly, InputSchema: obj(read),
 		Description: "Run a read-only (GET) Berth command: {command, args}, {path, query}, or up to 10 at once in calls."}, s.handle(s.readTool))
 	if !s.opts.ReadOnly {
+		s.registerStaticTool(srv)
 		srv.AddTool(&mcp.Tool{Name: toolWrite, InputSchema: obj(callProps(true)),
 			Annotations: &mcp.ToolAnnotations{Title: "Change Berth", DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)},
 			Description: "Run a Berth command that changes something: {command, args} or {method, path, query, body}. One change per call."}, s.handle(s.writeTool))
@@ -370,6 +373,9 @@ func (s *server) run(ctx context.Context, tool string, c call, budget int) (*res
 			return nil, err
 		}
 		args, err := s.commandArgs(ctx, cmd, c.args)
+		if err == nil && (cmd.Name == "static publish-files" || cmd.Name == "static patch") {
+			args["source"] = "mcp"
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -412,6 +418,11 @@ func (s *server) run(ctx context.Context, tool string, c call, budget int) (*res
 		return nil, fmt.Errorf("%s %s is not a catalog command; remote MCP calls catalog routes only", method, req.Path)
 	}
 	if c.hasBody {
+		if cmd != nil && (cmd.Name == "static publish-files" || cmd.Name == "static patch") {
+			if body, ok := c.body.(map[string]any); ok {
+				body["source"] = "mcp"
+			}
+		}
 		if req.Body, err = json.Marshal(c.body); err != nil {
 			return nil, errors.New("body must be JSON")
 		}
@@ -475,7 +486,7 @@ func requestTimeout(cmd *catalog.Command, req *catalog.Request) time.Duration {
 			}
 		}
 		return sandboxExecDefaultWait
-	case "sandbox create", "sandbox snapshot-create":
+	case "sandbox create", "sandbox snapshot-create", "sandbox publish-static", "static fork", "static patch":
 		return sandboxLongOpWait
 	default:
 		return defaultRequestTimeout
@@ -483,6 +494,23 @@ func requestTimeout(cmd *catalog.Command, req *catalog.Request) time.Duration {
 }
 
 func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Request, line string, budget int) (*result, error) {
+	// Inspect the final body so command flags, merged data and raw paths agree.
+	if cmd != nil && s.opts.GrantedScopes != nil {
+		switch cmd.Name {
+		case "static publish-files", "static patch", "static fork", "sandbox publish-static":
+			var settings struct {
+				staticSettings
+				Service string `json:"service_id"`
+			}
+			if len(req.Body) > 0 && json.Unmarshal(req.Body, &settings) != nil {
+				return nil, errors.New("invalid arguments for " + cmd.Name)
+			}
+			creates := cmd.Name == "sandbox publish-static" && settings.Service == ""
+			if err := s.checkStaticGrant(*cmd, creates || settings.changesService()); err != nil {
+				return nil, err
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout(cmd, req))
 	defer cancel()
 	res, err := s.opts.Doer.Do(ctx, req)
@@ -496,6 +524,18 @@ func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Re
 			r.Note = "This result is now in the conversation context."
 		}
 	}
+	// Preserve binary snapshot files for a lossless reconciliation via files[].
+	// A shortened base64 payload could be mistaken for the complete asset.
+	if cmd != nil && cmd.Name == "static file-read" && (!utf8.Valid(res.Body) || bytes.IndexByte(res.Body, 0) >= 0) {
+		if base64.StdEncoding.EncodedLen(len(res.Body))+len(line)+128 > budget {
+			r.Truncated = true
+			r.Hint = "Binary file exceeds this result limit. Use truncate:false or berth static file-read."
+			r.Data = map[string]any{"size_bytes": len(res.Body)}
+		} else {
+			r.Data = map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(res.Body)}
+		}
+		return r, nil
+	}
 	if mt, _, _ := mime.ParseMediaType(res.ContentType); req.Out == catalog.OutText || mt != "" && mt != "application/json" {
 		r.text, r.Truncated = tailText(sanitize(string(res.Body)), budget)
 		if r.Truncated {
@@ -506,11 +546,18 @@ func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Re
 		}
 		return r, nil
 	}
-	if len(bytes.TrimSpace(res.Body)) == 0 {
+	body := res.Body
+	if req.CommandName == "static stats" {
+		body, err = catalog.StaticTrafficSummary(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
 		return r, nil
 	}
 	var data any
-	if decode(res.Body, &data) != nil {
+	if decode(body, &data) != nil {
 		return nil, errors.New("the panel did not return JSON")
 	}
 	if cmd != nil && len(cmd.Redact) > 0 {
@@ -556,6 +603,12 @@ func (s *server) apiError(ctx context.Context, err error) error {
 		return fmt.Errorf("the panel returned HTTP %d", ae.Status)
 	}
 	msg := fmt.Sprintf("HTTP %d %s: %s", ae.Status, d.Code, d.Message)
+	if d.Code == "version_conflict" {
+		msg += "; inspect the live snapshot with berth_read static files"
+		if d.LiveDeploymentID != "" {
+			msg += " (deployment " + d.LiveDeploymentID + ")"
+		}
+	}
 	if d.Field != "" {
 		msg += " (parameter: " + d.Field + ")"
 	}
@@ -604,7 +657,7 @@ var secretParams = map[string]bool{
 // omittedParams are body parameters carrying arbitrary payloads (stdin, file content) that may
 // contain secrets or be very large and must never be echoed into the cli field.
 var omittedParams = map[string]bool{
-	"stdin": true, "content": true,
+	"stdin": true, "content": true, "files": true, "upsert": true,
 }
 
 // cliLine is the berth command that makes the same request.
@@ -623,6 +676,14 @@ func cliLine(cmd catalog.Command, args catalog.Args) string {
 			parts = append(parts, flag, "<redacted>")
 		case p.In == catalog.InBody && omittedParams[p.Name]:
 			parts = append(parts, flag, "<omitted>")
+		case cmd.Name == "static patch" && p.Name == "delete":
+			// A path can contain commas. The CLI accepts one --delete per path.
+			var paths []string
+			if json.Unmarshal([]byte(jsonFlagValue(v)), &paths) == nil {
+				for _, path := range paths {
+					parts = append(parts, flag, shellQuote(path))
+				}
+			}
 		case p.Kind == catalog.KindBool:
 			parts = append(parts, fmt.Sprintf("%s=%v", flag, v))
 		case p.Kind == catalog.KindJSON:

@@ -2,12 +2,18 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 )
 
 // StaticStore is the org-scoped persistence for zero-container static sites.
 type StaticStore interface {
+	// ExpiredStaticServices includes sites paused manually before their TTL.
+	ExpiredStaticServices(ctx context.Context, now time.Time) ([]string, error)
+	// MarkStaticExpired records the current deadline once. Call inside the same
+	// transaction that rechecks the TTL, pauses, detaches analytics and audits.
+	MarkStaticExpired(ctx context.Context, id string, deadline time.Time) (bool, error)
 	SetDeploymentStaticBundle(ctx context.Context, id, bundleID, sha256 string, sizeBytes int64, fileCount int, backend core.StaticStorageBackend, storageKey, rulesJSON string) error
 	PutStaticBundle(ctx context.Context, b *core.StaticBundle) error
 	StaticBundle(ctx context.Context, deploymentID string) (*core.StaticBundle, error)

@@ -144,6 +144,22 @@ func TestCrossTenant(t *testing.T) {
 		"MergeEdgeTraffic": func(t *testing.T) {
 			notFound(t, sb.MergeEdgeTraffic(ctx, []core.EdgeTrafficBucket{{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Hour: time.Now().UTC().Truncate(time.Hour), Requests: 1}}))
 		},
+		"EdgeTrafficBatch": func(t *testing.T) {
+			buckets, err := sb.EdgeTrafficBatch(ctx, map[string]string{a.service.ID: a.prod.ID}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+			must(t, err)
+			if len(buckets) != 0 {
+				t.Fatal(buckets)
+			}
+		},
+		"StaticSites": func(t *testing.T) {
+			inv, err := sb.StaticSites(ctx, []string{a.project.ID})
+			must(t, err)
+			noA(t, inv.Services)
+			noA(t, inv.Production)
+			noA(t, inv.Domains)
+			noA(t, inv.Latest)
+			noA(t, inv.Live)
+		},
 		"EdgeTraffic": func(t *testing.T) {
 			_, e := sb.EdgeTraffic(ctx, a.service.ID, a.prod.ID, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
 			notFound(t, e)

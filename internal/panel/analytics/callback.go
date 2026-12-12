@@ -18,11 +18,13 @@ import (
 
 // CallbackRequest is what Evumi sent back to the panel's callback endpoint.
 type CallbackRequest struct {
-	UserID string
-	State  string
-	Code   string
-	Iss    string
-	Error  string
+	// AfterConnect runs only after the grant and binding have been saved.
+	AfterConnect func(orgID, serviceID, userID string)
+	UserID       string
+	State        string
+	Code         string
+	Iss          string
+	Error        string
 }
 
 // Outcomes of a callback, as the query value appended to the return address.
@@ -64,6 +66,9 @@ func (s *Service) Callback(ctx context.Context, req CallbackRequest) (string, er
 	outcome, code := s.complete(ctx, tx, req)
 	if outcome == outcomeFailed {
 		return withOutcome(tx.ReturnTo, outcomeFailed, code), nil
+	}
+	if req.AfterConnect != nil && outcome == outcomeConnected {
+		req.AfterConnect(tx.OrgID, tx.ServiceID, tx.UserID)
 	}
 	return withOutcome(tx.ReturnTo, outcome, ""), nil
 }

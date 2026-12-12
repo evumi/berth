@@ -25,7 +25,7 @@ import {
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Deployment, DeployEvent, DeployStatus, Environment, List, Service } from '@/lib/types'
+import { isDirectStatic, type Deployment, type DeployEvent, type DeployStatus, type Environment, type List, type Service } from '@/lib/types'
 import { cn, fmtBytes, shortId, shortSha } from '@/lib/utils'
 import { localeFor, useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError } from '@/components/shell'
@@ -55,8 +55,9 @@ export const rollbackable = (d: Deployment, liveId?: string) =>
   !isScale(d) && (!!d.image || !!d.static_bundle_id) && d.id !== liveId && (d.status === 'live' || d.status === 'superseded')
 
 /** The branch a deployment came from: the preview's branch, else the service's configured one. */
-export function branchFor(svc: Service, env?: Environment): string | undefined {
+export function branchFor(svc: Service, env?: Environment, dep?: Deployment): string | undefined {
   if (svc.source.type !== 'git') return undefined
+  if (svc.kind === 'static' && (!svc.source.repo_url || (dep && isDirectStatic(dep)))) return undefined
   return env?.kind === 'preview' ? env.branch || undefined : svc.source.branch || undefined
 }
 
@@ -218,7 +219,7 @@ export function RedeployConfirm({
       onConfirm={() => m.mutate(gate.override || undefined, { onSuccess: (nd) => onDone(nd), onError: (e) => { if (!gate.refuse(e)) onDone() } })}
     >
       <div className="flex flex-col gap-3">
-        <div role="radiogroup" aria-label={t.deployments.redeploy} className="flex flex-col gap-2">
+        {svc.kind !== 'static' && <div role="radiogroup" aria-label={t.deployments.redeploy} className="flex flex-col gap-2">
           <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3 py-2.5 text-base font-medium text-title transition-[border-color,background-color] duration-100 hover:border-border has-[:checked]:border-primary has-[:checked]:bg-surface has-[:checked]:shadow-xs">
             <Radio name="deploy-mode" checked={mode === 'rebuild'} onChange={() => setMode('rebuild')} />
             <span>{t.remoteBuild.rebuild}</span>
@@ -227,7 +228,7 @@ export function RedeployConfirm({
             <Radio name="deploy-mode" checked={mode === 'redeploy'} onChange={() => setMode('redeploy')} />
             <span>{t.remoteBuild.reuse}</span>
           </label>
-        </div>
+        </div>}
         <ReleaseNotice gate={gate} />
       </div>
     </ConfirmDialog>
@@ -392,7 +393,7 @@ export function DeploymentRow({
   const sk = statusKey(dep)
   const tone = statusTone(sk)
   const dur = deployDuration(t, dep)
-  const branch = branchFor(svc, env)
+  const branch = branchFor(svc, env, dep)
   const autoscaler = useReleaseText().events.autoscaler
   const who = dep.created_by === 'autoscale' ? autoscaler : dep.created_by ? userName(dep.created_by) : (t.trigger[dep.trigger] ?? dep.trigger)
   const title = dep.commit_message || dep.image || shortId(dep.id)
@@ -400,7 +401,7 @@ export function DeploymentRow({
   const canRollback = canWrite && deployable && rollbackable(dep, liveId)
   // A pause keeps the live deployment row but stops what it ran: nothing is serving.
   const serving = isLive && !svc.paused
-  const canRedeploy = canWrite && deployable && dep.status !== 'queued'
+  const canRedeploy = (svc.kind !== 'static' || !!(svc.source.repo_url && dep.commit_sha)) && canWrite && deployable && dep.status !== 'queued'
   const canCancel = canWrite && cancellable(dep.status)
   const search = { ...envSearch(env), ...back }
   if (isScale(dep)) return <ScaleRow org={org} dep={dep} env={env} who={who} tone={tone} search={search} />

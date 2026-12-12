@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 )
@@ -202,4 +203,54 @@ func (s *systemStore) AllStaticBundleIDs(ctx context.Context) ([]string, error) 
 	}
 	defer rows.Close()
 	return scanStrings(rows)
+}
+
+// Only a changed deadline should re-arm expiry on a settings update.
+func staticDeadline(v *core.Service) any {
+	if v.Kind != core.ServiceKindStatic || v.Static == nil || v.Static.ExpiresAt == nil {
+		return nil
+	}
+	return ts(*v.Static.ExpiresAt)
+}
+
+func (s *orgStore) ExpiredStaticServices(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, static_config FROM services
+ WHERE org_id = ? AND kind = 'static' AND static_expired_at IS NULL AND deleting_at = 0
+ AND static_config LIKE '%"expires_at"%'`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var cfg struct {
+			ExpiresAt *time.Time `json:"expires_at"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("read static expiry: %w", err)
+		}
+		if cfg.ExpiresAt != nil && !cfg.ExpiresAt.After(now) {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) MarkStaticExpired(ctx context.Context, id string, deadline time.Time) (bool, error) {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET static_expired_at = ?
+ WHERE org_id = ? AND id = ? AND kind = 'static' AND paused_at <> 0
+ AND deleting_at = 0 AND static_expired_at IS NULL`, ts(deadline), s.org, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		_, err = s.Service(ctx, id) // already processed, or not this org's
+	}
+	return n > 0, err
 }

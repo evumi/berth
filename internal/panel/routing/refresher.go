@@ -574,6 +574,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	// all, so it changes when any does.
 	type variant struct {
 		remote, noEdge, relay, noWAF, noWAFRules, noWAFRate, noMoe, noEdgeStorage, noStaticEdge bool
+		noStaticWaiting                                                                         bool
 		tag                                                                                     string
 	}
 	// The version covers every ingress node, not only the ones this push targets, so a push to
@@ -590,7 +591,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	renders := map[variant]*Rendered{}
 	of := map[string]variant{}
 	for _, n := range every {
-		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), noWAFRules: !r.wafRules(n.ID), noWAFRate: !r.wafRate(n.ID), noEdgeStorage: !r.edgeStorage(n.ID), noStaticEdge: !r.staticEdge(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
+		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), noWAFRules: !r.wafRules(n.ID), noWAFRate: !r.wafRate(n.ID), noEdgeStorage: !r.edgeStorage(n.ID), noStaticEdge: !r.staticEdge(n.ID), noStaticWaiting: !r.staticWaiting(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
 		if _, ok := renders[v]; ok {
 			continue
@@ -605,6 +606,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		o.NoWAFRate = v.noWAFRate
 		o.NoEdgeStorage = v.noEdgeStorage
 		o.NoStaticEdge = v.noStaticEdge
+		o.NoStaticWaiting = v.noStaticWaiting
 		o.NoMoe = v.noMoe
 		o.NoEdge, o.NodeTag, o.PanelRelay = v.noEdge, v.tag, v.relay
 		o.NodeID = n.ID // the tag is per node, so this variant is this node's alone

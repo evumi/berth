@@ -92,6 +92,10 @@ export function quotaText(t: Messages, msg: string): string | undefined {
   const q = t.quota.errors
   let m = /limit of (\d+) services \(it has (\d+); this would add (\d+)\)/.exec(msg)
   if (m) return q.services(+m[1]!, +m[2]!, +m[3]!)
+  m = /limit of (\d+) static sites \(it has (\d+); this would add (\d+)\)/.exec(msg)
+  if (m) return q.staticSites(+m[1]!, +m[2]!, +m[3]!)
+  m = /cannot deploy (.+?): the org has (\d+) static sites; the limit is (\d+)/.exec(msg)
+  if (m) return q.deployStaticSites(m[1]!, +m[2]!, +m[3]!)
   // No known worker capacity is not a team using up its quota (current panels).
   if (/no worker with a known capacity is registered/.test(msg)) return q.noCapacity
   // Current panels say "configured ... total"; older ones "services would use" / "services use".

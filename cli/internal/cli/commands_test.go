@@ -43,11 +43,22 @@ func runCase(t *testing.T, c specCase) (capture, string) {
 	for k, v := range c.env {
 		t.Setenv(k, v)
 	}
+	if c.spec == "static patch" {
+		t.Chdir(t.TempDir())
+	}
 	var got capture
 	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
 		got.calls++
 		got.method, got.uri, got.contentType, got.length = r.Method, r.URL.RequestURI(), r.Header.Get("Content-Type"), r.ContentLength
 		got.body, _ = io.ReadAll(r.Body)
+		if c.spec == "static patch" {
+			io.WriteString(w, `{"id":"dep_2","status":"live","url":"https://docs.example.test"}`)
+			return
+		}
+		if c.spec == "static stats" {
+			io.WriteString(w, `{"summary":{"pages":123,"visitors":45},"series":[{"requests":999}]}`)
+			return
+		}
 		io.WriteString(w, `{"ok":true}`)
 	})
 	s := store{dir: t.TempDir()}
@@ -79,6 +90,9 @@ func runCase(t *testing.T, c specCase) (capture, string) {
 	}
 	if got.method != c.method || got.uri != c.uri {
 		t.Fatalf("%v: sent %s %s, want %s %s", c.args, got.method, got.uri, c.method, c.uri)
+	}
+	if c.spec == "static stats" && (!strings.Contains(out.String(), "123") || !strings.Contains(out.String(), "45") || strings.Contains(out.String(), "series") || strings.Contains(out.String(), "summary")) {
+		t.Errorf("expected the traffic summary only, got %s", out.String())
 	}
 	if sp := reg.byName[c.spec]; sp != nil && sp.out == outUpload {
 		if string(got.body) != c.file {
