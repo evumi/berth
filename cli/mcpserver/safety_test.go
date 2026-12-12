@@ -16,12 +16,13 @@ import (
 // wantHints is every tool with the annotations it must carry. A new tool fails here until it
 // is listed, so the hints never go stale.
 var wantHints = map[string]struct{ readOnly, destructive, idempotent bool }{
-	toolContext: {readOnly: true, idempotent: true},
-	toolSearch:  {readOnly: true, idempotent: true},
-	toolRead:    {readOnly: true, idempotent: true},
-	toolLogs:    {readOnly: true, idempotent: true},
-	toolWrite:   {destructive: true},
-	toolDeploy:  {destructive: true}, // rollback_of runs deployment rollback
+	toolContext:       {readOnly: true, idempotent: true},
+	toolSearch:        {readOnly: true, idempotent: true},
+	toolRead:          {readOnly: true, idempotent: true},
+	toolLogs:          {readOnly: true, idempotent: true},
+	toolWrite:         {destructive: true},
+	toolPublishStatic: {destructive: true},
+	toolDeploy:        {destructive: true}, // rollback_of runs deployment rollback
 }
 
 func TestEveryToolIsAnnotated(t *testing.T) {
@@ -80,7 +81,7 @@ func TestEveryReachableCommandHasScopeAndHints(t *testing.T) {
 			t.Errorf("%s must be marked destructive", name)
 		}
 	}
-	for _, name := range []string{"org import", "deployment rollback"} {
+	for _, name := range []string{"org import", "deployment rollback", "static publish-files", "static patch", "sandbox publish-static"} {
 		if c, _ := catalog.Lookup(name); !c.Destructive {
 			t.Errorf("%s must be marked destructive", name)
 		}
@@ -113,6 +114,13 @@ func TestToolHintsCoverReachableCommands(t *testing.T) {
 		}
 		reach[toolDeploy] = append(reach[toolDeploy], c)
 	}
+	for _, name := range []string{"service create", "static publish-files", "static patch", "deployment watch", "deployment log"} {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatal(name)
+		}
+		reach[toolPublishStatic] = append(reach[toolPublishStatic], c)
+	}
 	for tool, cmds := range reach {
 		want, ok := wantHints[tool]
 		if !ok {
@@ -141,7 +149,7 @@ func TestIssueSurfaceIsReachable(t *testing.T) {
 		"whoami", "org get", "org update", "project list", "project get", "project create", "project update", "project delete",
 		"service list", "service get", "service create", "service update", "service delete", "service pause", "service resume", "service metrics", "service http-metrics",
 		"deployment create", "deployment list", "deployment get", "deployment rollback", "deployment cancel", "deployment log",
-		"logs", "service log-search", "service log-context",
+		"logs", "service log-search", "service log-context", "static publish-files", "static patch", "static diff", "static fork", "static files", "static file-read",
 		"variable list", "variable set", "variable delete", "org-variable list", "org-variable set", "org-variable delete",
 		"database catalog", "database shared", "database connection",
 		"domain list", "domain add", "domain remove", "domain dns-check", "domain dns-targets", "https get",
@@ -292,7 +300,7 @@ func TestPrompts(t *testing.T) {
 		readOnly bool
 		want     []string
 	}{
-		{false, []string{"deploy-repo", "deploy-service", "diagnose-deployment"}},
+		{false, []string{"deploy-repo", "deploy-service", "diagnose-deployment", "publish-static-site", "remix-artifact"}},
 		{true, []string{"diagnose-deployment"}},
 	} {
 		cs := connect(t, Options{Doer: &fakeDoer{}, ReadOnly: tc.readOnly})
@@ -461,7 +469,7 @@ func TestSandboxesMCPAccessAndSafety(t *testing.T) {
 	highRiskReadCmds := []string{"sandbox file-read", "sandbox file-list"}
 	writeCmds := []string{
 		"sandbox create", "sandbox exec", "sandbox file-write", "sandbox file-delete",
-		"sandbox timeout", "sandbox kill", "sandbox delete",
+		"sandbox timeout", "sandbox kill", "sandbox delete", "sandbox publish-static",
 		"sandbox port-expose", "sandbox port-unexpose",
 		"sandbox snapshot-create", "sandbox snapshot-delete",
 	}

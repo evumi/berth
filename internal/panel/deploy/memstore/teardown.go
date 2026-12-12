@@ -30,6 +30,9 @@ func (o *orgStore) SetServicePaused(ctx context.Context, id string, at time.Time
 		return notFound("service", id)
 	}
 	sv.Paused, sv.PausedAt = !at.IsZero(), at
+	if at.IsZero() {
+		delete(o.s.staticExpiredAt, id)
+	}
 	return nil
 }
 
@@ -51,6 +54,12 @@ func (o *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
 // cascadeServiceLocked drops everything that references the service (ON DELETE CASCADE in
 // sqlite), plus its service-specific variables and its instances' metrics.
 func (s *Store) cascadeServiceLocked(id string) {
+	delete(s.staticExpiredAt, id)
+	for key, b := range s.analytics.bindings {
+		if b.ServiceID == id {
+			delete(s.analytics.bindings, key)
+		}
+	}
 	for project, d := range s.workerDrafts {
 		if d.ServiceID == id {
 			delete(s.workerDrafts, project)

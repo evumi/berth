@@ -1,4 +1,4 @@
-import { installAnalyticsMock, analyticsEnabled, setAnalytics } from './analytics'
+import { artifactEvumi, installAnalyticsMock, analyticsEnabled, setAnalytics } from './analytics'
 import { installOTelMock, otelCapabilityEnabled, otelPluginEnabled, setOtelCapability, getMockOtelWarmDays, setMockOtelWarmDays } from './otel'
 import { installTelemetryMock } from './telemetry'
 import { installGeoMock } from './geo'
@@ -626,6 +626,16 @@ function summary(s: Service) {
       }
     })
 }
+on('GET', '/orgs/:org/artifacts', (m, _b, url) => {
+  const project = url.searchParams.get('project_id')
+  const items = F.services.filter((s) => s.org_id === m[1] && s.kind === 'static' && (!project || s.project_id === project))
+    .map((s) => ({
+      ...s, environments: summary(s).filter((e) => e.kind === 'production'),
+      evumi: artifactEvumi(s.id),
+      traffic: { requests: 0, visitors: 0, bytes: 0, status_2xx: 0, status_4xx: 0, status_5xx: 0, sparkline: [0,0,0,0,0,0,0] },
+    }))
+  return json(200, { items, evumi_available: true })
+})
 on('GET', '/orgs/:org/projects/:p/services', (m) =>
   list(F.services.filter((s) => s.org_id === m[1] && s.project_id === m[2]).map((s) => ({ ...s, environments: summary(s) }))),
 )

@@ -262,6 +262,21 @@ func (s *orgStore) analyticsTarget(ctx context.Context, serviceID, environmentID
 	if err != nil {
 		return err
 	}
+	// A delayed OAuth callback or collection retry must not recreate
+	// the production binding after expiry or teardown.
+	if svc.Kind == core.ServiceKindStatic && (svc.Deleting || svc.Paused && svc.StaticExpired(svc.PausedAt)) {
+		return core.ErrNotFound
+	}
+	if svc.Paused && staticDeadline(svc) != nil {
+		// A manual pause can predate expiry, so PausedAt alone isn't sufficient.
+		var expired bool
+		if err := s.d.q.QueryRowContext(ctx, `SELECT static_expired_at IS NOT NULL FROM services WHERE org_id = ? AND id = ?`, s.org, serviceID).Scan(&expired); err != nil {
+			return mapErr(err, "service")
+		}
+		if expired {
+			return core.ErrNotFound
+		}
+	}
 	env, err := s.Environment(ctx, environmentID)
 	if err != nil {
 		return err

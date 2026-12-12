@@ -28,7 +28,7 @@ func TestPackStaticDirTarGzAndBerthIgnore(t *testing.T) {
 		}
 	}
 
-	mustWrite(".berthignore", "# ignore maps and draft dir\n*.map\ndrafts/\n!keep.map\n")
+	mustWrite(".berthignore", "# ignore maps and draft dir\n*.map\n[Dd]rafts/\n!keep.map\n!Drafts/secret.html\nassets/**/*.txt\n**/tmp/**/x.js\n图?.txt\n")
 	mustWrite(".git/HEAD", "ref: refs/heads/main\n")
 	mustWrite(".DS_Store", "junk")
 	mustWrite("index.html", "<h1>hello</h1>")
@@ -36,6 +36,12 @@ func TestPackStaticDirTarGzAndBerthIgnore(t *testing.T) {
 	mustWrite("assets/app.js.map", "sourcemap")
 	mustWrite("keep.map", "kept")
 	mustWrite("drafts/secret.html", "nope")
+	mustWrite("other/Drafts/secret.html", "nope")
+	mustWrite("assets/x.txt", "nope")
+	mustWrite("assets/a/b/x.txt", "nope")
+	mustWrite("tmp/x.js", "nope")
+	mustWrite("src/tmp/path/sub/x.js", "nope")
+	mustWrite("图𐀀.txt", "nope")
 
 	var buf bytes.Buffer
 	count, total, err := packStaticDirTarGz(root, &buf)

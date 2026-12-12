@@ -77,6 +77,7 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 | `org` | organization, quota, members, invitations, audit log, notifications, deployment `regions`, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
 | `project`, `environment`, `preview`, `template` | projects and their settings, project release policy (`release-policy`, `-set`, `-delete`), environments, fork approval, resume, share links, compose and template imports |
 | `service` | create, update (every service field as a flag, `--autoscale` JSON for autoscaling), `scale` (saves replicas, CPU or memory), `scale-now` (applies a replica count to the running service without a redeploy), `scale-events`, `pause` and `resume` (stop a service everywhere without deleting anything, and start it again), delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode, deployment regions (`placement`, `placement-check`), volume moves between nodes (`node-migrations`, `node-migrate`, platform admin), `migrate-backend`, database volume size (`storage`, `storage-set`), `org-share`, edge `cache` (`cache-set`, `cache-purge`), `geo` routing, `backup-schedule-preview` |
+| `publish`, `static` | Publish a directory, archive, single file or inline JSON. Patch files, compare versions and fork artifacts. Inspect snapshots with `static files` and `static file-read`. |
 | `deployment`, `logs` | queue (`deploy`, `--wait` follows the build to its outcome), list, inspect, roll back (`--wait` too), cancel, `approvals`, `approve` and `reject` for releases held by a release policy, build `log`, `watch` a deployment, stream container logs |
 | `variable`, `config` | environment variables (hidden by default, `reveal` with `secrets:reveal`), configuration documents and versions |
 | `org-variable` | organization variables inherited by services (`set`, `update`, `delete` print the services to redeploy; `affected`; `reveal` with `secrets:reveal`); `variable inherited` shows what a service inherits |
@@ -192,6 +193,86 @@ All data commands print JSON; add `--table` for a table (one row per item, `id` 
 
 `login` requests the panel's default scopes, the read/write scopes of everyday work (projects, services, deploys, logs, variables, previews), which the one-click consent grants. `org:admin`, `projects:delete`, `deploy:approve`, `capabilities:write`, `capabilities:reset` and `api_tokens:write` are not requested by default. To get one, run `berth login --scopes org:admin` (comma- or space-separated; the defaults are always requested too): the one-click review lists each requested extra as an unchecked box, granted only when you tick it. When you are already signed in, this starts a new sign-in that offers your current permissions again (extras unchecked: tick the ones you still want), and other commands keep using the current sign-in while the browser is open, the old sign-in is revoked once the new one is saved, and the CLI then reports what changed (another account, permissions no longer granted, fewer organizations); a plain `berth login` while signed in refuses and says so. A `403` that names a missing scope prints that command. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
 
+## Publish a static site
+
+Run these commands from your project directory with the panel selected.
+
+```sh
+berth publish ./dist --org org_example --project prj_example --name docs
+berth publish -m "Update docs"
+berth static files --org org_example --deployment dep_example
+berth static file-read --org org_example --deployment dep_example --path assets/app.js
+```
+
+The first command creates a public static service. An explicit `--project` or `--name` without `--service` requests a new site even in a linked directory. To update an existing site, use `--service svc_example` or reuse the saved target with `berth publish`. Add `--env` to target a specific environment. The default is production.
+
+Publishing needs `deploy`. Creating a site, editing metadata or setting `--ttl`, `--spa`, `--clean-urls`, `--auto-viewer`, `--auto-evumi` or `--directory-listing` also needs `services:write`, including explicit zero and false values. Following the stream needs `logs:read` and reading a snapshot needs `services:read`.
+
+`berth publish` (also `berth static publish`) accepts a directory, a .zip, .tar or .tar.gz archive, or a single file. Directories are packed according to `.berthignore`. Paths inside the selected folder are preserved, even when it contains only `assets/app.js` or `docs/intro.html`. Publish only a directory of public assets. The CLI skips `.git`, `.berth` and OS metadata and rejects links. The server checks archive contents, with limits of 20,000 files, 32 MiB per file and 256 MiB per bundle. A directly uploaded HTML file becomes `index.html`. Use `--auto-viewer` to preview an asset, `--directory-listing` for folder indexes, or `--spa` and `--clean-urls` to configure routing. A lifetime such as `--ttl 24h` or `--ttl 7d` expires the site automatically. Use `--ttl 0` to clear it.
+
+Directory uploads in the CLI and browser share the same `.berthignore` rules. Patterns use Go `path.Match` syntax per path component. For example, `[Dd]rafts/` skips both directory names and `assets/**/*.map` excludes maps at every depth under `assets`. A later `!` pattern can include a file only if its parent directories are included.
+
+The CLI saves the input path and deployment binding in `.berth/site.json` in the working directory, or next to an outside input. The next `berth publish` reuses it and checks whether the live version changed. Without a saved deployment for this service and environment, publishing requires an empty site by default.
+
+The CLI records accepted uploads separately from the last confirmed live version. If an upload fails or is cancelled, the previous version remains the base. If the panel confirms that the pending upload went live, the CLI can retry once against that exact ID. Changes from other publishers still produce a conflict.
+
+To bind an existing live site or resolve `version_conflict`, review the live snapshot using the deployment ID shown in the error. Reconcile any changes, then publish against that ID.
+
+```sh
+berth static files --org org_example --deployment dep_live
+berth publish ./dist --org org_example --service svc_example --base-deployment-id dep_live
+```
+
+The publish still fails if the live version changes again. If another deployment is pending, wait for it to finish and check the live ID again. Use `--force` only for an intentional overwrite. It skips the version check and content deduplication and cannot be combined with `--base-deployment-id`.
+
+The default output is the live HTTPS URL on stdout and progress on stderr. Use `--json` for deployment metadata or `--no-wait` to return the accepted deployment immediately. If the token lacks `logs:read`, the CLI prints a warning and returns the accepted deployment as JSON. Check that its status is `live` before announcing success.
+
+For CI, `berth deploy --dir ./dist --wait` still works with an explicit service and no state file. For generated content, `berth static publish-files --service svc_example --data-file site.json` accepts a JSON object with a `files` array of `{path, content, encoding?}` entries. The encoding is `utf8` or `base64`. The CLI prints file bytes unchanged. MCP represents binary reads as base64 within the result limit.
+
+### Traffic and analytics
+
+```sh
+berth static list --org org_example --project prj_example --range 7d
+berth static stats --org org_example --service svc_example --range 30d --table
+berth service update --org org_example --service svc_example --auto-evumi=false
+```
+
+Both read commands need `services:read` and default to seven days. `static list` includes accessible projects in the organization unless you select one with `--project` or `BERTH_PROJECT`. `static stats` prints the edge traffic summary as JSON or a table, including page views, estimated visitors, requests and bytes. Use `--env` to select another environment. The available stats windows are `today`, `24h`, `7d`, `30d`, `90d`, `180d`, `1y` and `3y`. Multi-day visitor counts sum daily estimates.
+
+Edge traffic is available independently of Evumi. To opt into automatic Evumi analytics, pass `--auto-evumi` to `publish`, `static publish-files`, `static patch`, `sandbox publish`, `service create --kind static` or `service update`. Use `--auto-evumi=false` to opt out. Omitting the flag keeps an existing site's choice or uses the panel default for a new site. On first publish, the CLI sends your choice and any positive TTL when creating the site. Automatic tracking needs `services:write` and, if analytics is off for the project, `capabilities:write`. Each service needs its own Evumi authorization to collect data. You can still publish and read Edge reports without Evumi.
+
+Platform administrators can use `org update --max-static-sites 50 --max-static-mb 1024` to limit static site count and storage in MiB. `--max-services` excludes static sites. Set any of these limits to `0` to inherit the platform default.
+
+### Edit and remix artifacts
+
+When creating a new site from one file, `berth publish` selects `doc` for Markdown, `data` for CSV, TSV or JSON, and `diagram` for SVG. These defaults enable the viewer. The same detection applies to a directory with just one file after ignore rules. A new upload to an existing site keeps its settings unless you pass overrides.
+
+```sh
+berth publish report.md --org org_example --project prj_example --name report --title "Weekly report" --tags team,metrics
+berth static patch --file report.md=report.md --file images/chart.png=chart.png --delete obsolete.md -m "Correct totals"
+berth static diff --org org_example --service svc_example --from dep_old --to dep_live
+berth static fork --org org_example --service svc_example --deployment dep_live --name report-copy --wait
+```
+
+`static patch` sends only the changed files. Repeat `--file path=localfile` or `--delete path` as needed. The CLI encodes binary files as base64. The complete JSON request must fit in 16 MiB. Alternatively pass `--data-file changes.json` with `upsert` and `delete` arrays. A patch uses the organization, service, environment and last confirmed deployment in the current directory's `.berth/site.json`. It works even when the original build directory is missing. The CLI follows deployment logs by default and saves the new live ID. Use `--no-wait` for the accepted deployment or `--json` for metadata.
+
+For a first patch, pass `--org` and `--service`. The panel checks that the live snapshot it read at the start has not changed. Pass `--base-deployment-id` to guard a specific snapshot you reviewed. On a conflict, compare the two versions with `static diff`, reconcile edits and retry against the new ID. If the directory was linked by a patch, specify the full input path on the first `berth publish`.
+
+A fork creates a separate service, optionally in another `--project`, and needs both `services:write` and `deploy`. Choose the copy's lifetime with `--ttl-seconds` and its analytics preference with `--auto-evumi` or `--auto-evumi=false`. Fork and sandbox commands leave the working directory's binding intact.
+
+Publish and patch accept `--artifact-kind`, `--title`, `--description` and `--tags`. Kinds are `site`, `doc`, `slides`, `data`, `diagram`, `gallery` or an empty string for automatic selection. To change settings independently, use `service create` or `service update` with `--static-artifact-kind`, `--static-title`, `--static-description`, `--static-tags` or `--static-proxy-routes`. Proxy targets must be HTTP services or Workers in the same project. Artifact state requires project KV and `--static-state-enabled`. Only set `--static-state-public-write` when visitors should be able to change the stored state.
+
+### Publish from a sandbox
+
+```sh
+berth sandbox publish --org org_example --sandbox sbx_example --path /home/user/dist --project prj_example --name demo --wait
+berth sandbox publish --org org_example --sandbox sbx_example --path /home/user/dist --service svc_example --wait
+```
+
+`sandbox publish` is an alias of `sandbox publish-static`. The panel reads the selected file or directory from a running sandbox. Choose only content intended for publication. Specify the destination explicitly with `--service` (or `--service-id`) for an update. Without it the panel creates a service in the specified project or the sandbox's own project. The command needs `sandboxes:write` and `deploy`, plus `services:write` for creation or settings changes.
+
+The default sandbox route requires organization-wide access. For project-scoped machine tokens and members with `selected_projects`, add `--sandbox-project prj_example` to address the sandbox through its source project. The destination `--project` remains a separate choice and requires access to that project.
+
 ## MCP
 
 `berth mcp` serves the panel to AI agents (Claude Code, Codex, Cursor and other MCP clients) over stdio. It uses the credentials of `berth login` and the same command table as the CLI, so every command and parameter name in `berth help` works in both.
@@ -200,7 +281,7 @@ All data commands print JSON; add `--table` for a table (one row per item, `id` 
 berth mcp [--panel URL] [--config-dir DIR] [--read-only] [--enable-high-risk]
 ```
 
-Instead of one tool per route, the server offers six:
+The server offers seven tools.
 
 | Tool | What it does |
 |---|---|
@@ -209,13 +290,35 @@ Instead of one tool per route, the server offers six:
 | `berth_read` | Runs a GET command: `{command, args}`, `{path, query}`, or up to 10 at once in `calls` |
 | `berth_write` | Runs one changing command: `{command, args}` or `{method, path, query, body}` |
 | `berth_deploy` | Deploys (or `rollback_of`) and follows to the end with progress notifications; cancelling stops following, not the deployment |
+| `berth_publish_static` | Replace with inline `files` or a local `dir` (stdio only). In `patch` mode, send only `upsert` and `delete` changes. Returns `url`, `service_id`, `deployment_id`, `status`, `file_count`, `size_bytes`, `unchanged` and `log_tail`. |
 | `berth_logs` | Recent container logs (`tail` up to 2000) or a deployment's build log; never follows |
 
-Every tool carries the MCP annotations `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`; `berth_search` also gives each command's own `destructive` and `idempotent`. The server also offers resources (`berth://orgs/{org}/services/{service}`, its deployments, logs and metrics, deployments and their build logs, node metrics for platform admins, `berth://context`) and the prompts `deploy-service`, `deploy-repo` and `diagnose-deployment` (docs/MCP.md).
+Every tool carries the MCP annotations `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`; `berth_search` also gives each command's own `destructive` and `idempotent`. The server also offers resources (`berth://orgs/{org}/services/{service}`, its deployments, logs and metrics, deployments and their build logs, node metrics for platform admins, `berth://context`) and the prompts `deploy-service`, `deploy-repo`, `publish-static-site`, `remix-artifact` and `diagnose-deployment` (docs/MCP.md).
 
-Read and write are separate tools so a client can allow `berth_context`, `berth_search`, `berth_read` and `berth_logs` always and confirm each `berth_write` and `berth_deploy`. `--read-only` leaves the last two out. Results are `{status, command, cli, data, truncated}`: `cli` is the equivalent `berth` command (secret values shown as `<redacted>`). Results over 24 KiB (`BERTH_MCP_MAX_RESULT_BYTES`) are cut, still valid JSON, with `--- TRUNCATED ---` where something was left out; `truncate:false` raises the limit to 8 MiB. Panel errors reach the model only when they are documented errors; a missing scope names the `berth login --scopes` that adds it.
+Read and write are separate tools so a client can allow `berth_context`, `berth_search`, `berth_read` and `berth_logs` always and confirm each `berth_write`, `berth_deploy` and `berth_publish_static`. `--read-only` omits all three changing tools. Catalog results are `{status, command, cli, data, truncated}`: `cli` is the equivalent `berth` command (secret values shown as `<redacted>`). Results over 24 KiB (`BERTH_MCP_MAX_RESULT_BYTES`) are cut, still valid JSON, with `--- TRUNCATED ---` where something was left out; `truncate:false` raises the limit to 8 MiB. Panel errors reach the model only when they are documented errors; a missing scope names the `berth login --scopes` that adds it.
 
-Never available over MCP: interactive shells (`service terminal`), `sql`'s prompt, `login`, `logout`, `panel`, `self-update`, `storage upload` / `storage download`, and the commands whose answer is a secret (`variable reveal`, `org-variable reveal`, `database reveal`, `storage presign`): run those in a terminal. Commands that also hand out a one-time credential (`api-token create`, `org invite`, `org invite-renew`, `preview share`, `node join-token`, `platform reset-password`) work, but the credential in the answer is replaced by `<withheld over MCP>`. Hidden unless the server is started with `--enable-high-risk`: commands that need a high-risk scope (`database query`, `database browse`, `kv`, queue messages, storage objects) and the `node`, `platform` and `update` groups. A secret that reaches the model can be carried off by a prompt injection, so turn this on only for a task that needs it; the grant's scopes still apply. Raw paths are matched against the command table and cannot reach a hidden command. The server writes only protocol messages to stdout, runs no shell and reads no files.
+Never available over MCP: interactive shells (`service terminal`), `sql`'s prompt, `login`, `logout`, `panel`, `self-update`, `storage upload` / `storage download`, and the commands whose answer is a secret (`variable reveal`, `org-variable reveal`, `database reveal`, `storage presign`): run those in a terminal. Commands that also hand out a one-time credential (`api-token create`, `org invite`, `org invite-renew`, `preview share`, `node join-token`, `platform reset-password`) work, but the credential in the answer is replaced by `<withheld over MCP>`. Hidden unless the server is started with `--enable-high-risk`: commands that need a high-risk scope (`database query`, `database browse`, `kv`, queue messages, storage objects) and the `node`, `platform` and `update` groups. A secret that reaches the model can be carried off by a prompt injection, so turn this on only for a task that needs it; the grant's scopes still apply. Raw paths are matched against the command table and cannot reach a hidden command. The server writes only protocol messages to stdout and runs no shell. Only local stdio MCP can read a static input path, when `dir` is supplied to `berth_publish_static`. Remote HTTP MCP accepts inline changes within the 1 MiB request limit. Sandbox publication also requires high-risk mode.
+
+Use the `remix-artifact` prompt to inspect or fork a version before editing. For example, after reading the target snapshot, call `berth_publish_static` with these arguments.
+
+```json
+{
+  "org": "org_example",
+  "service": "svc_example",
+  "mode": "patch",
+  "base_deployment_id": "dep_live",
+  "upsert": [{"path": "report.md", "content": "# Revised report"}],
+  "delete": ["obsolete.md"]
+}
+```
+
+Omitting `mode` selects `replace` and publishes the complete set of files. Both modes accept `artifact_kind`, `title`, `description`, `tags` (an array) and `auto_evumi` (a boolean). Metadata changes and either explicit value of `auto_evumi` require `services:write`. Wait for `status` to reach `live` before sharing the URL.
+
+Use the `service_id` returned by `berth_publish_static` as the `service` argument to `berth_read` for a traffic summary. For the full report with time series and top pages, pass `path` as `/orgs/org_example/services/svc_example/edge-traffic?range=7d` within the normal result size limit. To find other accessible sites, call `berth_read` with command `static list` and an `org` argument.
+
+```json
+{"command":"static stats","args":{"org":"org_example","service":"svc_example","range":"7d"}}
+```
 
 ```bash
 claude mcp add berth -- berth mcp
@@ -237,7 +340,7 @@ Give an agent its own grant: sign in with a separate `BERTH_CONFIG_DIR` and `--n
 
 ### Remote MCP
 
-When the agent cannot run `berth` locally (a hosted agent, another machine), connect it to the panel's own endpoint, `https://<panel>/mcp`. It serves the same six tools; the agent signs in through the browser with OAuth and the panel decides everything as for the CLI.
+When the agent cannot run `berth` locally (a hosted agent, another machine), connect it to the panel's own endpoint, `https://<panel>/mcp`. It serves the same seven tools. For `berth_publish_static`, supply inline `files` within the 1 MiB request limit. The agent signs in through the browser with OAuth, and the panel enforces the same permissions as for the CLI.
 
 ```bash
 claude mcp add --transport http berth https://berth.example.com/mcp
@@ -258,7 +361,7 @@ The first call answers 401 with a pointer to the panel's OAuth metadata; the cli
 - `terminal` and `platform:admin` are never granted to a third-party client, so the `node`, `platform` and `update` groups and the shell are not available remotely.
 - High-risk scopes (`secrets:reveal`, `databases:read`, `databases:query`) need your password on the consent page and last at most a day.
 - High-risk commands stay hidden unless the URL is `https://<panel>/mcp?high_risk=1`.
-- Results are cut at 24 KiB (the panel's `--mcp-max-result-bytes`), at most 1 MiB with `truncate:false`, and `berth_deploy` follows for at most 10 minutes. Tool calls are limited to 120 per user per minute.
+- Results are cut at 24 KiB (the panel's `--mcp-max-result-bytes`), at most 1 MiB with `truncate:false`, and `berth_deploy` and `berth_publish_static` follow deployments for at most 10 minutes. Tool calls are limited to 120 per user per minute.
 
 A `berth login` token also works on `/mcp` as a bearer token. Operators turn the endpoint off with `--mcp=false` and registration with `--mcp-dcr=false` (`docs/API.md`, "OAuth clients and MCP").
 

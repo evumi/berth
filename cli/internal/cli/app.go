@@ -29,6 +29,7 @@ Session:
   logout       Revoke the current CLI grant and remove saved credentials
   whoami       Show your account and authorized organizations
   panel        List saved panels, show the default, or switch with panel use <URL>
+  publish      Publish a static directory, archive or file (berth publish --help)
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
   backup       Offline backup utilities (backup decrypt)
@@ -51,6 +52,7 @@ Examples:
   berth login --panel https://berth.example.com
   berth panel use https://berth.example.com
   berth projects --org org_example
+  berth publish ./dist --org org_example --project prj_example --name docs
   berth deploy --org org_example --service svc_example --env env_example --wait
   berth logs --org org_example --service svc_example --env env_example --follow --plain
   berth ssh --org org_example --service svc_example
@@ -80,6 +82,12 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		return nil
 	}
 	currentVersion = version
+	if args[0] == "publish" {
+		return publishCommand(ctx, args[1:], out, errOut)
+	}
+	if len(args) > 1 && args[0] == "static" && args[1] == "publish" {
+		return publishCommand(ctx, args[2:], out, errOut)
+	}
 	if args[0] == "panel" {
 		return panelCommand(ctx, args[1:], out, errOut)
 	}
@@ -245,6 +253,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if in.spec.name == "deployment create" && in.staticDir != "" {
 		return deployStaticDir(ctx, s, normalized, h, in, out, errOut)
 	}
+	if in.spec.name == "static patch" {
+		return patchStatic(ctx, s, normalized, h, fs, in, out, errOut)
+	}
 	if err := in.resolve(fs); err != nil {
 		return err
 	}
@@ -275,6 +286,31 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	if in.spec.scope == "secrets:reveal" {
 		fmt.Fprintln(errOut, "Revealing a secret value; it is audited and shown once here.")
+	}
+	if in.spec.name == "static stats" {
+		return call(ctx, s, normalized, h, in.method, in.url(), body, out, func(b []byte, w io.Writer) error {
+			summary, err := catalog.StaticTrafficSummary(b)
+			if err != nil {
+				return err
+			}
+			if in.table {
+				return printTable(summary, w)
+			}
+			return printJSON(summary, w)
+		})
+	}
+	if in.spec.name == "static fork" || in.spec.name == "sandbox publish-static" {
+		ch := *h
+		ch.Timeout = 10 * time.Minute
+		h = &ch
+		if in.wait {
+			b, err := callRaw(ctx, s, normalized, h, in.method, in.url(), body)
+			if err != nil {
+				return err
+			}
+			state := staticSiteState{Org: *in.strs["org"]}
+			return state.finish(ctx, s, normalized, h, nil, b, true, true, out, errOut)
+		}
 	}
 	if in.wait {
 		return deployAndWait(ctx, s, normalized, h, in.method, in.url(), body, *in.strs["org"], out, errOut)

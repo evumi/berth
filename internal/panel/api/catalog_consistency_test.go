@@ -80,8 +80,7 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 var withoutCommand = map[string]bool{
 	// Raw chunked upload of a dump; terminals stage imports from a URL (database import-url).
 	"PUT /orgs/{org}/services/{service}/imports/{import}/content": true,
-	// Built-in edge traffic analytics and path redirect rules (managed via web UI or `berth api`).
-	"GET /orgs/{org}/services/{service}/edge-traffic":            true,
+	// Path redirect rules (managed via web UI or `berth api`).
 	"GET /orgs/{org}/services/{service}/redirects":               true,
 	"POST /orgs/{org}/services/{service}/redirects":              true,
 	"DELETE /orgs/{org}/services/{service}/redirects/{redirect}": true,
@@ -99,11 +98,11 @@ var withoutCommand = map[string]bool{
 	"POST /platform/demo/init":    true,
 	"POST /platform/demo/cleanup": true,
 	// Tiered telemetry retention, WAF 3-year daily trend, and cold Parquet archive export (managed via web UI, `berth api`, or `berth-panel archive`).
-	"GET /platform/telemetry/":                      true,
-	"PUT /platform/telemetry/":                      true,
-	"GET /orgs/{org}/projects/{project}/waf/trend":  true,
-	"GET /orgs/{org}/telemetry/archives":            true,
-	"POST /orgs/{org}/telemetry/archives/export":    true,
+	"GET /platform/telemetry/":                     true,
+	"PUT /platform/telemetry/":                     true,
+	"GET /orgs/{org}/projects/{project}/waf/trend": true,
+	"GET /orgs/{org}/telemetry/archives":           true,
+	"POST /orgs/{org}/telemetry/archives/export":   true,
 	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
 	"POST /orgs/{org}/environments/{env}/wake": true,
 	// Public status page management is driven from the Uptime UI and REST API.
@@ -142,6 +141,7 @@ var withoutCommand = map[string]bool{
 	"POST /orgs/{org}/projects/{project}/sandboxes":                                           true,
 	"GET /orgs/{org}/projects/{project}/sandboxes/{sandbox}":                                  true,
 	"GET /orgs/{org}/projects/{project}/sandboxes/{sandbox}/stats":                            true,
+	"POST /orgs/{org}/projects/{project}/sandboxes/{sandbox}/publish-static":                  true,
 	"POST /orgs/{org}/projects/{project}/sandboxes/{sandbox}/exec":                            true,
 	"GET /orgs/{org}/projects/{project}/sandboxes/{sandbox}/exec/ws":                          true,
 	"GET /orgs/{org}/projects/{project}/sandboxes/{sandbox}/terminal":                         true,

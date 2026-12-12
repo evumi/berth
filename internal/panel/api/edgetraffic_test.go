@@ -51,15 +51,15 @@ func TestEdgeTrafficAndRedirectsAPI(t *testing.T) {
 		Status2xx: 180, Status3xx: 6, Status4xx: 10, Status5xx: 4,
 		APIRequests: 35, BotRequests: 18, MonitorRequests: 6, PrefetchRequests: 4,
 		AssetRequests: 60, AssetBytes: 8000, ProbeRequests: 15,
-		VisitorHLL:   hll1,
-		TopPages:     []core.EdgeTrafficCount{{Key: "/", Count: 80}, {Key: "/pricing", Count: 40}},
+		VisitorHLL:    hll1,
+		TopPages:      []core.EdgeTrafficCount{{Key: "/", Count: 80}, {Key: "/pricing", Count: 40}},
 		TopPagesOther: 7,
-		BrokenLinks:  []core.EdgeTrafficCount{{Key: "/old-pricing", Count: 9}},
-		TopReferrers: []core.EdgeTrafficCount{{Key: "(direct)", Count: 90}, {Key: "news.example.com", Count: 30}},
-		StatusCodes:  []core.EdgeTrafficCount{{Key: "200", Count: 180}, {Key: "404", Count: 9}, {Key: "500", Count: 4}},
-		TopProbes:    []core.EdgeTrafficCount{{Key: "/.env", Count: 15}},
-		TopAssets:    []core.EdgeTrafficAsset{{Path: "/assets/app.js", Requests: 60, Bytes: 8000}},
-		IngressNodes: []string{"nod_1"},
+		BrokenLinks:   []core.EdgeTrafficCount{{Key: "/old-pricing", Count: 9}},
+		TopReferrers:  []core.EdgeTrafficCount{{Key: "(direct)", Count: 90}, {Key: "news.example.com", Count: 30}},
+		StatusCodes:   []core.EdgeTrafficCount{{Key: "200", Count: 180}, {Key: "404", Count: 9}, {Key: "500", Count: 4}},
+		TopProbes:     []core.EdgeTrafficCount{{Key: "/.env", Count: 15}},
+		TopAssets:     []core.EdgeTrafficAsset{{Path: "/assets/app.js", Requests: 60, Bytes: 8000}},
+		IngressNodes:  []string{"nod_1"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -370,4 +370,14 @@ func TestEdgeTrafficAPIFoldsServiceDomainsBeforeMergeTruncation(t *testing.T) {
 			t.Fatalf("unexpected unfolded/self referrer %q in report", forbidden)
 		}
 	}
+}
+
+func (f fakePendingTraffic) PendingEdgeTrafficBatch(ctx context.Context, orgID string, targets map[string]string, from, to time.Time) []core.EdgeTrafficBucket {
+	var out []core.EdgeTrafficBucket
+	for _, b := range f.buckets {
+		if b.OrgID == orgID && targets[b.ServiceID] == b.EnvironmentID && !b.Hour.Before(from) && b.Hour.Before(to) {
+			out = append(out, b)
+		}
+	}
+	return out
 }

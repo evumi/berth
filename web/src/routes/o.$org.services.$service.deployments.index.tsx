@@ -1,3 +1,4 @@
+import { CompareVersions } from '@/components/static-site/compare'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { type InfiniteData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -131,6 +132,7 @@ function DeploymentsList() {
           <p className="mt-1 max-w-2xl text-pretty font-desc text-sm text-description">{t.deployments.listSubtitle}</p>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {svc.kind === 'static' && <CompareVersions />}
           {envs.length > 1 && (
             <NativeSelect
               inputSize="md"

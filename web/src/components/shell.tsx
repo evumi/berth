@@ -1,3 +1,4 @@
+import { useArtifacts } from '@/i18n/artifacts'
 import * as React from 'react'
 import { useGeoText } from '@/i18n/geo'
 import { serviceOtelActive } from '@/lib/otel'
@@ -19,6 +20,7 @@ import {
   Globe,
   House,
   LayoutDashboard,
+  LayoutGrid,
   Rocket,
   Terminal,
   UserRound,
@@ -45,6 +47,7 @@ import {
   CircleHelp,
   Command,
   FolderKanban,
+  Files,
   Languages,
   LogOut,
   Menu as MenuIcon,
@@ -685,6 +688,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
+  const artifacts = useArtifacts()
   const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText(), cloud = useCloudComputeText()
   const me = useMe()
   const membership = useOrgMembership(org)
@@ -694,6 +698,7 @@ function useOrgTabs(org: string): TabItem[] {
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
   const nodeWarn = (nodes.data?.items ?? []).filter((n) => n.status !== 'online' || (n.warnings?.length ?? 0) > 0).length
   const items: TabItem[] = [{ to: '/o/$org', label: t.nav.projects, icon: FolderKanban, exact: true }]
+  items.push({ to: '/o/$org/artifacts', label: artifacts.explore, icon: LayoutGrid })
   if (canAccessSandboxes(membership)) items.push({ to: '/o/$org/sandboxes', label: t.nav.sandboxes, icon: Box })
   const updates = useQuery({ ...q.updates(), enabled: me.platform_admin })
   // Firing alerts get the same orange count as nodes that need a look.
@@ -821,7 +826,7 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/advanced', key: 'advanced', icon: Settings },
 ] as const
 
-export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
+export type ProjectTab = 'services' | 'artifacts' | 'previews' | 'config' | CapabilityTab | 'settings'
 
 /**
  * Which project tab the URL shows: a sub-path (`/config`, `/cron`, `/kv`, `/queues`, `/settings/...`),
@@ -830,13 +835,14 @@ export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 's
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['artifacts', 'config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
 }
 
 const PROJECT_TAB_PATHS = {
+  artifacts: '/o/$org/projects/$project/artifacts',
   config: '/o/$org/projects/$project/config',
   cron: '/o/$org/projects/$project/cron',
   kv: '/o/$org/projects/$project/kv',
@@ -851,6 +857,7 @@ const PROJECT_TAB_PATHS = {
 function ProjectTabs({ org, project }: { org: string; project: string }) {
   const t = useT()
   const loc = useRouterState({ select: (s) => ({ pathname: s.location.pathname, hash: s.location.hash }) })
+  const artifacts = useArtifacts()
   const tab = projectTabFor(loc, `/o/${org}/projects/${project}`)
   const router = useRouter()
   const navigate = useNavigate()
@@ -858,6 +865,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
   const caps = useQuery(q.capabilities(org, project))
   const items: { key: ProjectTab; label: string; hash?: string }[] = [
     { key: 'services', label: t.nav.services },
+    { key: 'artifacts', label: artifacts.explore },
     { key: 'previews', label: t.nav.previews, hash: 'previews' },
     { key: 'config', label: t.nav.config },
     ...capabilityTabs(caps.data).map((k) => ({ key: k, label: t.nav[k] })),
@@ -876,7 +884,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             </Link>
           })}
         </SettingsNavGroup>
-        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
+        const Icon = { services: Boxes, artifacts: LayoutGrid, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
@@ -908,11 +916,12 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
   )
 }
 
-const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, analytics: ChartColumn, otel: Activity, settings: Settings }
+const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, files: Files, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, analytics: ChartColumn, otel: Activity, settings: Settings }
 
 const ALL_TABS = [
   { to: '/o/$org/services/$service', key: 'overview', exact: true },
   { to: '/o/$org/services/$service/deployments', key: 'deployments' },
+  { to: '/o/$org/services/$service/files', key: 'files' },
   { to: '/o/$org/services/$service/analytics', key: 'analytics', app: true },
   { to: '/o/$org/services/$service/otel', key: 'otel', app: true },
   { to: '/o/$org/services/$service/logs', key: 'logs' },
@@ -940,6 +949,7 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
   const isDb = svc?.source.type === 'database'
+  const isStatic = svc?.kind === 'static'
   const edgeAvailable = !isDb && Boolean(svc?.public) && svc?.kind !== 'grpc' && svc?.kind !== 'background'
   const caps = useQuery({ ...q.capabilities(org, svc?.project_id ?? ''), enabled: !!svc && !isDb && !!me.otel_plugin_enabled })
   const tracked = useQuery({
@@ -948,18 +958,23 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
     enabled: !!svc && !isDb && !edgeAvailable,
   })
   const analyticsTracked = !!tracked.data?.some((s) => s.service_id === service)
-  const analyticsVisible = edgeAvailable || analyticsTracked
+  const analyticsVisible = isStatic || edgeAvailable || analyticsTracked
   const router = useRouter()
   const isWorker = svc?.source.type === 'worker'
   const otelActive = svc ? serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled) : false
   const hasVolumes = !!svc && ownVolumes(svc).length > 0 && !svc.owner_service_id
   const isBackupable = !!isDb || hasVolumes
   const tabAllowed = React.useCallback((tab: (typeof ALL_TABS)[number]) => {
+    if (isStatic) {
+      const git = svc.source.type === 'git' && !!svc.source.repo_url
+      if (tab.key === 'variables' && !git) return false
+      if (!['overview', 'deployments', 'files', 'logs', 'domains', 'analytics', 'variables', 'settings'].includes(tab.key)) return false
+    } else if (tab.key === 'files') return false
     if (!('member' in tab)) return true
     if (tab.key === 'data') return canQueryDatabase(effRole, 'production', false)
     if (tab.key === 'terminal') return canEditArchitecture(effRole) || normalizeRole(effRole) === 'qa'
     return canEditArchitecture(effRole)
-  }, [effRole])
+  }, [effRole, isStatic, svc?.source.repo_url, svc?.source.type])
   // Warm sibling service tab JS chunks during idle time so switching tabs on high-RTT links
   // never stalls waiting for uncached route modules (child tabs have no blocking loaders).
   React.useEffect(() => {
@@ -1149,6 +1164,8 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const me = useMe()
   const { project, service } = useScope(org)
   // The functions page has no service in its URL; its sidebar is the worker service's nav.
+  const studioPage = useRouterState({ select: state => /^\/o\/[^/]+\/services\/[^/]+\/files\/?$/.test(state.location.pathname) })
+  const workbench = functionsPage || studioPage
   const workerService = useQuery({
     ...q.services(org, project ?? ''),
     enabled: functionsPage && !!project,
@@ -1163,7 +1180,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
   React.useEffect(() => setDrawer(false), [locationKey])
   const [collapsed, setCollapsed] = React.useState(false)
   const [workerExpanded, setWorkerExpanded] = React.useState(false)
-  const rail = functionsPage ? !workerExpanded : collapsed
+  const rail = workbench ? !workerExpanded : collapsed
   // Restore before the first paint, and only turn on the width transition once that restored width
   // has painted, so a persisted rail never animates in on load.
   const [sidebarMotion, setSidebarMotion] = React.useState(false)
@@ -1174,9 +1191,9 @@ export function AppShell({ org, children }: { org: string; children: React.React
     let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => setSidebarMotion(true)) })
     return () => cancelAnimationFrame(frame)
   }, [])
-  React.useEffect(() => { if (!functionsPage) setWorkerExpanded(false) }, [functionsPage])
+  React.useEffect(() => { if (!workbench) setWorkerExpanded(false) }, [workbench])
   const toggleSidebar = () => {
-    if (functionsPage) { setWorkerExpanded((v) => !v); return }
+    if (workbench) { setWorkerExpanded((v) => !v); return }
     setCollapsed((v) => {
       try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(!v)) } catch {}
       setSidebarRootAttr(!v)
@@ -1198,7 +1215,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
   }, [])
 
   return (
-    <div className={cn('app-shell', rail && 'sidebar-rail', functionsPage && 'app-shell-worker')} data-worker-shell={functionsPage ? '' : undefined} data-sidebar-motion={sidebarMotion ? '' : undefined}>
+    <div className={cn('app-shell', rail && 'sidebar-rail', workbench && 'app-shell-worker')} data-worker-shell={functionsPage ? '' : undefined} data-sidebar-motion={sidebarMotion ? '' : undefined}>
       <aside className="app-sidebar">
         <Link to="/o/$org" params={{ org }} className="sidebar-brand" aria-label="Berth">
           <Logo className="size-7 shrink-0" /><span className="scope-label text-lg font-semibold text-title">Berth</span>
@@ -1311,9 +1328,9 @@ export function AppShell({ org, children }: { org: string; children: React.React
           </div>
         </div>
       </header>
-        <main id="content" className={functionsPage ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : cn(containerCls, 'app-content flex flex-1 flex-col gap-6 pb-12 pt-6')}>
-          {!functionsPage && <DemoBanner org={org} />}
-          {!functionsPage && <UpdateBanner org={org} />}
+        <main id="content" className={workbench ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : cn(containerCls, 'app-content flex flex-1 flex-col gap-6 pb-12 pt-6')}>
+          {!workbench && <DemoBanner org={org} />}
+          {!workbench && <UpdateBanner org={org} />}
           {/* Leaf routes without pendingComponent must never suspend the shell. */}
           <PageTitleSlotProvider><React.Suspense fallback={<PageSkeleton />}>{children}</React.Suspense></PageTitleSlotProvider>
         </main>

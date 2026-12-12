@@ -354,6 +354,7 @@ type OrgUpdate struct {
 	MaxMemoryMB         *int
 	MaxCPUMilli         *int
 	MaxPreviews         *int
+	MaxStaticSites      *int
 	MaxStaticMB         *int
 	MaxPublicPorts      *int
 	MaxSandboxes        *int
@@ -362,6 +363,14 @@ type OrgUpdate struct {
 	MaxPausedSandboxes  *int
 	MaxSandboxStorageGB *int
 	TerminalForMembers  *bool
+}
+
+// StaticInventory is a batch of existing services and their production status.
+type StaticInventory struct {
+	Services     []core.Service
+	Production   []core.Environment
+	Latest, Live []core.Deployment
+	Domains      []core.Domain
 }
 
 // OrgStore is every tenant query, already constrained to one org. IDs from other orgs yield
@@ -469,6 +478,7 @@ type OrgStore interface {
 
 	CreateService(ctx context.Context, s *core.Service) error
 	Service(ctx context.Context, id string) (*core.Service, error)
+	StaticSites(ctx context.Context, projectIDs []string) (StaticInventory, error)
 	Services(ctx context.Context, projectID string) ([]core.Service, error)
 	UpdateService(ctx context.Context, s *core.Service) error
 	DeleteService(ctx context.Context, id string) error
@@ -620,6 +630,7 @@ type OrgStore interface {
 
 	// Built-in privacy-preserving edge traffic analytics and service-level edge redirects.
 	MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTrafficBucket) error
+	EdgeTrafficBatch(ctx context.Context, targets map[string]string, from, to time.Time) ([]core.EdgeTrafficBucket, error)
 	EdgeTraffic(ctx context.Context, serviceID, environmentID string, from, to time.Time) ([]core.EdgeTrafficBucket, error)
 	EdgeRedirects(ctx context.Context, serviceID string) ([]core.EdgeRedirect, error)
 	UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect) error

@@ -1,6 +1,7 @@
 import { Outlet, createFileRoute, redirect } from '@tanstack/react-router'
 import { q } from '@/lib/queries'
-import { AppShell, FullPageSkeleton } from '@/components/shell'
+import { AppShell } from '@/components/shell'
+import { RoutePending } from '@/components/landing/skeleton'
 
 export const Route = createFileRoute('/o/$org')({
   beforeLoad: async ({ context, params, location }) => {
@@ -12,7 +13,7 @@ export const Route = createFileRoute('/o/$org')({
       throw redirect({ to: '/console' })
     }
   },
-  pendingComponent: FullPageSkeleton,
+  pendingComponent: RoutePending,
   component: OrgLayout,
 })
 

@@ -27,7 +27,11 @@ import { ServiceDeleteImpact } from '@/components/delete-impact'
 import { ServicePauseCard } from '@/components/service-pause'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindSettings, kindFields, kindPatch } from '@/components/service-kind'
-import { StaticSiteFields, defaultStaticForm, toStaticConfigInput } from '@/components/static-site-fields'
+import { StaticAccessCard, StaticEdgeStatusCard } from '@/components/static-site/workbench'
+import { Readiness } from '@/components/service-readiness'
+import { useArtifacts } from '@/i18n/artifacts'
+import { ArtifactFields } from '@/components/static-site/artifact-fields'
+import { StaticSiteFields, StaticStorageFields, defaultStaticForm, toStaticConfigInput } from '@/components/static-site-fields'
 import { Button } from '@/components/ui/button'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
@@ -139,12 +143,13 @@ function SettingsTab() {
   const search = Route.useSearch()
   const envSearch = search.env ? { env: search.env } : {}
   const showOtel = !!me.otel_plugin_enabled && isOtelConfigurableService(svc)
+  const uploadOnly = svc.kind === 'static' && !svc.source.repo_url
   const tabs: ServiceSettingsTab[] = [
     'general',
     'deploy',
     'networking',
     'resources',
-    ...(showOtel ? (['otel'] as const) : []),
+    ...(showOtel && svc.kind !== 'static' ? (['otel'] as const) : []),
     ...(canWrite ? (['danger'] as const) : []),
   ]
   const tab: ServiceSettingsTab = search.tab && tabs.includes(search.tab) ? search.tab : 'general'
@@ -205,6 +210,8 @@ function SettingsTab() {
       qc.setQueryData(qk.service(org, svc.id), s)
       void qc.invalidateQueries({ queryKey: qk.check(org, svc.id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+      if (svc.kind === 'static' || s.kind === 'static') void qc.invalidateQueries({ queryKey: qk.artifacts(org) })
+      if (s.kind !== svc.kind) void qc.invalidateQueries({ queryKey: qk.quota(org) })
       if (s.kind === 'static' && s.static?.storage_backend === 'internal_s3') {
         void qc.invalidateQueries({ queryKey: ['org', org, 'project', svc.project_id, 'storage'] })
         void qc.invalidateQueries({ queryKey: qk.capabilities(org, svc.project_id) })
@@ -221,13 +228,22 @@ function SettingsTab() {
   // Against the saved service, so a field edited back to its value is not marked.
   const saved = toValues(svc)
   const dirtyTabs = new Set<ServiceSettingsTab>()
-  if (dirty) for (const k of Object.keys(FIELD_TAB) as (keyof FormValues)[]) if (JSON.stringify(v[k]) !== JSON.stringify(saved[k])) dirtyTabs.add(FIELD_TAB[k])
+  if (dirty) for (const k of Object.keys(FIELD_TAB) as (keyof FormValues)[]) {
+    if (k === 'staticConfig') {
+      for (const key of Object.keys(v[k]) as (keyof FormValues['staticConfig'])[]) {
+        if (JSON.stringify(v[k][key]) === JSON.stringify(saved[k][key])) continue
+        dirtyTabs.add(key === 'artifact' ? 'general' : ['storageBackend', 'storageBucket', 'autoEnableStorage'].includes(key) ? 'resources' : 'deploy')
+      }
+    } else if (JSON.stringify(v[k]) !== JSON.stringify(saved[k])) dirtyTabs.add(FIELD_TAB[k])
+  }
   const stateful = effectiveStateful(svc, v)
   const isDb = svc.source.type === 'database'
   const clustered = isReplicableDatabase(svc)
   const isWorker = svc.source.type === 'worker'
   const background = v.kindFields.kind === 'background'
   const isStatic = v.kindFields.kind === 'static'
+  const analytics = useQuery({ ...q.artifacts(org, svc.project_id), enabled: isStatic && tabMounted('networking') })
+  const evumiTracked = !!analytics.data?.evumi_available && !!analytics.data.items.find((s) => s.id === svc.id)?.evumi.tracked
   // Workers deploy like any service; one created before they ran volume-free may drop its unused volume.
   const unusedWorkerVolume = isWorker && svc.stateful && !!svc.volumes?.length
   const dropVolume = useMutation({
@@ -248,6 +264,10 @@ function SettingsTab() {
     mutationFn: () => api.deleteService(org, svc.id),
     onSuccess: () => {
       toast(t.settings.deleteOk)
+      if (svc.kind === 'static') {
+        void qc.invalidateQueries({ queryKey: qk.artifacts(org) })
+        void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      }
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
       navigate({ to: '/o/$org/projects/$project', params: { org, project: svc.project_id } })
     },
@@ -277,7 +297,7 @@ function SettingsTab() {
     <div className="divide-y divide-border-light rounded-lg bg-fill-weak">
       {names.map((name) => {
         const label = name === 'public' ? t.wizard.public : name === 'stateful' ? t.wizard.stateful : t.settings.volumeOverlap
-        const hint = name === 'public' ? t.wizard.publicHint : name === 'stateful' ? t.wizard.statefulHint : t.settings.volumeOverlapHint
+        const hint = name === 'public' ? isStatic ? t.staticSite.workbench.publicHint : t.wizard.publicHint : name === 'stateful' ? t.wizard.statefulHint : t.settings.volumeOverlapHint
         return (
           <form.Field key={name} name={name}>
             {(f) => (
@@ -329,12 +349,20 @@ function SettingsTab() {
   }
   // One save for the whole service form, shown under the open section's fields and naming any
   // other sections that hold unsaved edits.
+  const artifactText = useArtifacts()
+  const labels = isStatic
+    ? { ...t.settings.tabs, general: uploadOnly ? artifactText.metadata : t.settings.tabs.general, deploy: t.staticSite.workbench.rules, resources: t.staticSite.workbench.hosting }
+    : t.settings.tabs
   const otherDirty = tabs.filter((x) => x !== tab && dirtyTabs.has(x))
   const saveBar = (
-    <div data-testid="settings-save-bar" className="sticky bottom-3 z-10 flex flex-col gap-3 rounded-lg bg-surface-blur px-4 py-3 shadow-popover ring-[0.5px] ring-border-light backdrop-blur-md sm:flex-row sm:items-center sm:justify-between">
+    <div data-testid="settings-save-bar" className={cn(
+      'flex flex-col gap-3 rounded-lg px-4 py-3 sm:flex-row sm:items-center sm:justify-between',
+      isStatic ? 'bg-surface ring-1 ring-border-light' : 'bg-surface-blur ring-[0.5px] ring-border-light backdrop-blur-md',
+      (!isStatic || dirty) && 'sticky bottom-3 z-10 shadow-popover',
+    )}>
       <p className={cn('flex min-w-0 items-center gap-1.5 font-desc text-sm', dirty ? 'text-title' : 'text-description')} aria-live="polite">
         <Info className="size-3.5 shrink-0" />
-        {otherDirty.length > 0 ? t.settings.unsavedIn(otherDirty.map((x) => t.settings.tabs[x]).join(', ')) : dirty ? t.settings.unsaved : t.settings.saveHint}
+        {otherDirty.length > 0 ? t.settings.unsavedIn(otherDirty.map((x) => labels[x]).join(', ')) : dirty ? t.settings.unsaved : t.settings.saveHint}
       </p>
       <div className="flex justify-end gap-2">
         <Button type="button" variant="ghost" disabled={!dirty} onClick={() => form.reset()}>
@@ -377,11 +405,16 @@ function SettingsTab() {
   return (
     <div className="flex flex-col gap-6">
       {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
-      <ServiceSettingsTabList org={org} service={svc.id} tabs={tabs} current={tab} labels={t.settings.tabs} dirty={dirtyTabs} label={t.settings.tabsLabel} unsavedLabel={t.settings.unsaved} />
+      <ServiceSettingsTabList org={org} service={svc.id} tabs={tabs} current={tab} labels={labels} dirty={dirtyTabs} label={t.settings.tabsLabel} unsavedLabel={t.settings.unsaved} />
 
       <ServiceSettingsPanel tab="general" current={tab}>
         {sectionForm('general', (
-          <SettingsCard icon={svc.source.type === 'git' ? <GitBranch /> : <Package />} title={t.settings.source} description={t.settings.sourceHint}>
+          <>
+          {isStatic && <ArtifactFields org={org} svc={svc} disabled={!canWrite}
+            value={v.staticConfig.artifact}
+            onChange={(artifact) => form.setFieldValue('staticConfig', { ...v.staticConfig, artifact })}
+          />}
+          {!uploadOnly && <SettingsCard icon={svc.source.type === 'git' ? <GitBranch /> : <Package />} title={t.settings.source} description={isStatic ? undefined : t.settings.sourceHint}>
             <div className="grid gap-5 sm:grid-cols-2">
               {svc.source.type === 'git' ? (
                 <>
@@ -389,13 +422,13 @@ function SettingsTab() {
                     {text(
                       'repoUrl',
                       t.wizard.repoUrl,
-                      isStatic ? t.staticSite.noRepoNote : undefined,
+                      undefined,
                       (x) => (isStatic && !x.trim() ? undefined : !RE.repoUrl.test(x.trim()) ? t.wizard.repoUrlInvalid : undefined),
                     )}
                   </div>
                   {text('branch', t.wizard.branch)}
                   {text('subdir', t.wizard.subdir, t.wizard.subdirHint)}
-                  {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint)}
+                  {!isStatic && text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint)}
                 </>
               ) : svc.source.type === 'image' ? (
                 <>
@@ -440,14 +473,15 @@ function SettingsTab() {
                 </div>
               )}
             </div>
-          </SettingsCard>
+          </SettingsCard>}
+          </>
         ))}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="deploy" current={tab}>
-        {tabMounted('deploy') && svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
+        {tabMounted('deploy') && !uploadOnly && svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
         {sectionForm('deploy', (
-          <SettingsCard icon={<Rocket />} title={t.settings.deployCard} description={t.settings.deployCardHint}>
+          <SettingsCard icon={<Rocket />} title={isStatic ? t.staticSite.sectionTitle : t.settings.deployCard} description={isStatic ? t.staticSite.sectionHint : t.settings.deployCardHint}>
             <div className="flex flex-col gap-6">
               {!isStatic && (
                 <>
@@ -488,7 +522,7 @@ function SettingsTab() {
                   {v.strategy === 'canary' && !stateful && <div className="sm:w-1/2">{num('canaryPercent', t.wizard.canaryPercent)}</div>}
                 </>
               )}
-              {isDb || isWorker ? (
+              {uploadOnly ? null : isDb || isWorker ? (
                 text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)
               ) : (
                 <form.Field name="kindFields">
@@ -513,6 +547,7 @@ function SettingsTab() {
                       onChange={(sc) => f.handleChange(sc)}
                       disabled={!canWrite}
                       showBuildFields={!!v.repoUrl.trim() || !!svc.source.github_repo_id || !!svc.source.git_repo_id}
+                      showStorage={false}
                       idPrefix="settings-static"
                     />
                   )}
@@ -521,13 +556,14 @@ function SettingsTab() {
             </div>
           </SettingsCard>
         ))}
-        {linkRow('/o/$org/services/$service/variables', <SlidersHorizontal />, t.settings.variablesLink, t.settings.variablesOpen)}
-        {tabMounted('deploy') && !isDb && <ServiceDeployHooks org={org} svc={svc} canWrite={canWrite} />}
+        {!uploadOnly && linkRow('/o/$org/services/$service/variables', <SlidersHorizontal />, t.settings.variablesLink, t.settings.variablesOpen)}
+        {tabMounted('deploy') && !isDb && !uploadOnly && <ServiceDeployHooks org={org} svc={svc} canWrite={canWrite} />}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="networking" current={tab}>
+        {tabMounted('networking') && svc.kind === 'static' && <StaticAccessCard />}
         {sectionForm('networking', (
-          <SettingsCard description={t.settings.networkCardHint}>
+          <SettingsCard description={isStatic ? undefined : t.settings.networkCardHint}>
             <div className="flex flex-col gap-6">
               {background ? (
                 <p className="font-desc text-sm text-description">{t.serviceKind.backgroundNote}</p>
@@ -544,17 +580,28 @@ function SettingsTab() {
         ))}
         {!isDb && linkRow('/o/$org/services/$service/domains', <Globe />, t.settings.domainsLink, t.settings.domainsOpen)}
         {tabMounted('networking') && svc.public && (svc.port > 0 || svc.kind === 'static') && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
-        {tabMounted('networking') && svc.public && (svc.port > 0 || svc.kind === 'static') && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
+        {tabMounted('networking') && svc.public && (isStatic ? evumiTracked : svc.port > 0) && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
         {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="resources" current={tab}>
         {isStatic ? (
-          <SettingsCard description={t.staticSite.sectionHint}>
-            <Callout tone="info" title={t.staticSite.zeroContainerTitle}>
-              {t.staticSite.zeroContainerBody}
-            </Callout>
-          </SettingsCard>
+          <>
+            {tabMounted('resources') && <StaticEdgeStatusCard />}
+            {sectionForm('resources', (
+              <StaticStorageFields
+                org={org}
+                projectId={svc.project_id}
+                value={v.staticConfig}
+                onChange={(sc) => form.setFieldValue('staticConfig', sc)}
+                disabled={!canWrite}
+                idPrefix="settings-static"
+              />
+            ))}
+            {tabMounted('resources') && svc.kind === 'static' && (
+              <Readiness org={org} service={svc.id} database={false} worker={false} legacyWorkerVolume={false} />
+            )}
+          </>
         ) : (
           <>
             {sectionForm('resources', (

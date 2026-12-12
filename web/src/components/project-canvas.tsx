@@ -1,3 +1,5 @@
+import { NewStaticSiteDialog } from '@/components/static-site/new-static-dialog'
+import { StaticSummary } from '@/components/static-site/workbench'
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -8,6 +10,8 @@ import {
   Copy,
   Database,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileCode2,
   Globe,
   HardDrive,
@@ -35,6 +39,7 @@ import {
   SERVICE_CARD_H,
   SERVICE_CARD_W,
   buildProjectTopology,
+  canvasArtifacts,
   canvasStorageKey,
   computeCanvasLayout,
   computeEdgeGeometry,
@@ -135,6 +140,7 @@ function nodeIconToneCls(kind: CanvasNodeKind): string {
     case 'compose':
     case 'worker':
       return 'border-warning-border/70 bg-warning-bg/70 text-warning-fg'
+    case 'static':
     case 'storage':
     case 'valkey':
     case 'cron':
@@ -147,6 +153,7 @@ function nodeIconToneCls(kind: CanvasNodeKind): string {
 export function ProjectCanvas({ org, project, env, services, canWrite }: ProjectCanvasProps) {
   const t = useT()
   const lang = useLang()
+  const [staticOpen, setStaticOpen] = React.useState(false)
   const ct = useProjectCanvasText()
   const rr = useReleaseText()
   const me = useMe()
@@ -299,7 +306,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     staleTime: 60_000,
   })
 
-  const topology = React.useMemo(
+  const [showArtifacts, setShowArtifacts] = React.useState(false)
+  const discovered = React.useMemo(
     () =>
       buildProjectTopology({
         services,
@@ -336,6 +344,9 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     ],
   )
 
+  const { topology, count: isolated } = React.useMemo(
+    () => canvasArtifacts(discovered, showArtifacts), [discovered, showArtifacts],
+  )
   const layout = React.useMemo(() => computeCanvasLayout(topology), [topology])
 
   // --- Live ticker for building elapsed timers (only runs while at least one node is building) ---
@@ -400,6 +411,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
   // Reload saved offsets when switching project or environment kind.
   React.useEffect(() => {
     setOffsets(loadCanvasOffsets(storageKeyName))
+    setShowArtifacts(false)
     setSelectedNodeId(null)
     setCtxMenu(null)
     userNavigatedRef.current = false
@@ -807,6 +819,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       if (!drag.moved && dist <= 4) return
       if (!drag.captured) {
         drag.captured = true
+        userNavigatedRef.current = true
         try { viewportRef.current?.setPointerCapture(drag.pointerId) } catch { /* ignore */ }
       }
       drag.moved = true
@@ -1045,6 +1058,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                   {t.project.newService}
                 </Link>
               </MenuItem>
+              <MenuItem onSelect={() => setStaticOpen(true)}><Globe />{t.staticSite.wizardCardTitle}</MenuItem>
               <MenuItem asChild>
                 <Link to="/o/$org/projects/$project/database" params={{ org, project }}>
                   <Database />
@@ -1069,6 +1083,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
         </div>
       )}
 
+      <NewStaticSiteDialog org={org} project={project} open={staticOpen} onOpenChange={setStaticOpen} />
       {/* Pannable & Zoomable Stage */}
       <div
         className="absolute left-0 top-0"
@@ -1153,7 +1168,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
               key={`lbl:${e.id}`}
               style={{ left: geom.mx, top: geom.my }}
               className={cn(
-                'pointer-events-none absolute z-[2] -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums shadow-xs',
+                'pointer-events-none absolute z-[2] -translate-x-1/2 -translate-y-1/2 max-w-48 truncate rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums shadow-xs',
                 e.errored
                   ? 'border-danger-border bg-danger-bg text-danger-fg'
                   : 'border-border-light bg-surface/95 text-subtitle',
@@ -1359,8 +1374,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                       {node.name}
                     </div>
                   )}
-                  <div className="truncate font-desc text-xs text-description" title={node.subtitle}>
-                    {node.subtitle}
+                  <div className="truncate font-desc text-xs text-description" title={node.kind === 'static' ? undefined : node.subtitle}>
+                    {node.kind === 'static' ? <StaticSummary status={node.envStatus} /> : node.subtitle}
                   </div>
                 </div>
               </div>
@@ -1388,7 +1403,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                       {node.runtimeState === 'running'
                         ? node.backupSummary
                           ? `${ct.status.running} · ${node.backupSummary}`
-                          : node.kind === 'compose' || node.replicas > 1
+                          : node.kind !== 'static' && (node.kind === 'compose' || node.replicas > 1)
                             ? `${ct.status.running} · ${ct.status.replicas(node.replicas)}`
                             : ct.status.running
                         : node.runtimeState === 'building'
@@ -1444,7 +1459,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       {/* Bottom-Left Floating Zoom & Fit Toolbar (Screenshot 1: - | 100% | + | [fit] | [reset]) */}
       <div
         data-canvas-ui
-        className="absolute bottom-3.5 left-3.5 z-10 flex cursor-default items-center gap-0.5 rounded-md border border-border-light bg-surface/95 p-1 font-mono text-xs shadow-xs backdrop-blur-xs"
+        className="absolute bottom-3.5 left-3.5 z-10 flex cursor-default items-center gap-0.5 rounded-md border border-border-light bg-surface p-1 font-mono text-xs shadow-xs max-sm:[&_button]:size-10"
       >
         <button
           type="button"
@@ -1458,7 +1473,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
         >
           <Minus className="size-3.5" />
         </button>
-        <span className="min-w-12 text-center text-[11px] tabular-nums text-subtitle">
+        <span className="min-w-12 text-center text-[11px] tabular-nums text-subtitle max-sm:min-w-8">
           {Math.round(zoom * 100)}%
         </span>
         <button
@@ -1496,13 +1511,48 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
         )}
       </div>
 
+      {isolated > 0 && (
+        <div data-canvas-ui className="absolute bottom-3.5 right-3.5 z-10 cursor-default">
+          <Button
+            type="button"
+            data-testid="canvas-artifacts"
+            className="h-10 rounded-md bg-surface px-2 text-sm tabular-nums shadow-xs"
+            variant="outline"
+            aria-pressed={showArtifacts}
+            aria-label={ct.toolbar.artifacts(isolated)}
+            title={ct.toolbar.artifacts(isolated)}
+            onClick={() => {
+              userNavigatedRef.current = false
+              autoFittedKeyRef.current = ''
+              setSelectedNodeId(null)
+              setCtxMenu(null)
+              setShowArtifacts((current) => !current)
+            }}
+          >
+            {showArtifacts ? <Eye /> : <EyeOff />}
+            <span className="hidden sm:inline">{ct.toolbar.artifacts(isolated)}</span>
+            <span className="sm:hidden">{isolated}</span>
+          </Button>
+        </div>
+      )}
+      {topology.nodes.length === 0 && isolated > 0 && (
+        <div data-canvas-ui className="absolute inset-x-4 top-1/2 flex -translate-y-1/2 justify-center">
+          <Link
+            className="flex min-h-10 items-center text-sm text-subtitle underline underline-offset-4 hover:text-title"
+            to="/o/$org/projects/$project/artifacts" params={{ org, project }}
+          >
+            {ct.toolbar.browse(isolated)}
+          </Link>
+        </div>
+      )}
+
       {/* Bottom-Center Subtle Interaction Hint Bar (Screenshot 1) */}
-      <div
+      {!isolated && <div
         data-canvas-ui
         className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 cursor-default whitespace-nowrap rounded-md border border-border-light bg-surface/90 px-3 py-1.5 font-mono text-[10.5px] tracking-wide text-description backdrop-blur-xs lg:block"
       >
         {ct.toolbar.hint}
-      </div>
+      </div>}
 
       {/* Right-Click Context Menu */}
       {ctxMenu && ctxNode && (

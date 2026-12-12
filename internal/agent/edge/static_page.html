@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="{{.Labels.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Site}}{{if .Viewer}} · {{.Viewer.Name}}{{else if .Directory}} · {{.Directory}}{{end}}</title>
+<style nonce="{{.Nonce}}">
+  /* Subset of the panel's semantic tokens, served without any panel origin dependency. */
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fbfaf9, #1d1d1c);
+    --surface: light-dark(#fff, #242321);
+    --fill-weak: light-dark(#60000008, #ffdbb70f);
+    --border-light: light-dark(#60200010, #ffdcc61f);
+    --text-title: light-dark(#161616, #e5dcd9);
+    --text-body: light-dark(#1d1d1c, #dcd2ce);
+    --text-description: light-dark(#7a6f6b, #ab9e9a);
+    --focus: light-dark(#1d1d1c, #faf7f7);
+  }
+  * {box-sizing: border-box}
+  body {margin: 0; padding: 32px 16px; background: var(--bg); color: var(--text-body); font: 14px/20px Onest, system-ui, sans-serif; overflow-wrap: anywhere}
+  main {max-width: 960px; margin: auto}
+  .waiting {display: grid; min-height: 80vh; place-content: center; text-align: center}
+  h1 {margin: 8px 0; color: var(--text-title); font-size: 20px; line-height: 28px; font-weight: 500}
+  p {margin: 0; color: var(--text-description); font-family: Lato, system-ui, sans-serif}
+  a {min-height: 44px; display: inline-flex; align-items: center; gap: 8px; color: var(--text-title); text-underline-offset: 4px}
+  a:hover {text-decoration-thickness: 2px}
+  a:active {color: var(--text-description)}
+  :focus-visible {outline: 2px solid var(--focus); outline-offset: 2px}
+  .preview {margin: 16px auto; display: block; max-width: 100%; max-height: 72vh; border: 0; border-radius: 12px}
+  iframe {width: 100%; height: 72vh}
+  pre.preview {background: var(--surface); padding: 16px; white-space: pre-wrap; overflow: auto; font: 13px/20px "Geist Mono", monospace}
+  table {width: 100%; table-layout: fixed; border-collapse: collapse; margin: 16px 0}
+  th, td {text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border-light)}
+  th {font-weight: 500}
+  th:first-child, td:first-child {width: 50%; padding-left: 0}
+  th:last-child, td:last-child {text-align: right; font-variant-numeric: tabular-nums; padding-right: 0}
+  td:not(:first-child) {color: var(--text-description)}
+  tbody tr:hover {background: var(--fill-weak)}
+  td img {object-fit: contain; flex: none}
+  nav {display: flex; gap: 16px}
+  header {display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--border-light)}
+  header > div {min-width: 0; flex: 1 1 240px}
+  .action {border: 1px solid var(--border-light); padding: 0 16px; border-radius: 24px; min-height: 44px; background: var(--surface); color: var(--text-title); font: inherit; font-weight: 500; cursor: pointer; text-decoration: none}
+  .action:hover, .gallery a:hover {background: var(--fill-weak)}
+  .action:active, .gallery a:active {border-color: var(--focus)}
+  .document {display: flex; gap: 40px; align-items: flex-start; margin: 28px auto}
+  .contents {display: grid; gap: 4px; width: 200px; flex: none; position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; padding: 4px}
+  .contents strong {font-weight: 500; padding: 0 8px 8px}
+  .contents a {display: block; padding: 8px; min-height: 36px; font-size: 13px; text-decoration: none; color: var(--text-description); border-radius: 8px}
+  .contents a:not([data-level="1"]) {padding-left: 20px}
+  .contents a:hover {background: var(--fill-weak); color: var(--text-title)}
+  article {min-width: 0; flex: 1; background: var(--surface); padding: 32px; border-radius: 16px; font-size: 16px; line-height: 28px}
+  article h1, article h2, article h3, article h4, article h5, article h6 {font-weight: 500; margin: 28px 0 12px; scroll-margin-top: 24px}
+  article h1 {font-size: 28px; line-height: 36px}
+  article h2 {font-size: 22px; line-height: 32px}
+  article p {color: inherit; margin: 12px 0; font-family: inherit}
+  article a {display: inline; min-height: 0}
+  article > :first-child {margin-top: 0}
+  article > :last-child {margin-bottom: 0}
+  article :is(code,pre) {font: 13px/20px "Geist Mono", monospace}
+  article pre, article :not(pre) > code {background: var(--fill-weak); padding: 4px; border-radius: 8px}
+  article pre {padding: 16px; overflow: auto; tab-size: 4}
+  article blockquote {margin: 16px 0; padding-left: 16px; border-left: 4px solid var(--border-light)}
+  article hr {border: none; border-top: 1px solid var(--border-light)}
+  .data {overflow: auto; max-height: 72vh; border-radius: 12px; border: 1px solid var(--border-light); background: var(--surface); margin: 20px 0}
+  .data table {margin: 0; table-layout: auto}
+  .data :is(th,td) {width: auto; min-width: 128px; max-width: 400px; text-align: left; color: var(--text-body); padding: 12px 16px; white-space: pre-wrap; font-variant-numeric: tabular-nums}
+  .data th {background: var(--surface); position: sticky; top: 0; color: var(--text-title); font-weight: 600}
+  .gallery {display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); margin: 24px 0}
+  .gallery a {display: grid; align-content: start; padding: 8px; border-radius: 12px; text-decoration: none; border: 1px solid var(--border-light); background: var(--surface)}
+  .gallery span {padding: 4px; font-size: 13px}
+  .gallery img {border-radius: 8px; width: 100%; aspect-ratio: 4/3; object-fit: contain; background: var(--fill-weak)}
+  dialog {background: var(--surface); color: var(--text-body); padding: 16px; border: 1px solid var(--border-light); border-radius: 16px; width: min(960px, 96vw)}
+  dialog::backdrop {background: var(--bg)}
+  dialog header {padding-bottom: 12px; gap: 8px}
+  dialog header strong {flex: 1; min-width: 0}
+  dialog img {display: block; margin: 16px auto 0; object-fit: contain; max-height: 72vh; max-width: 100%}
+  @media(max-width: 768px) {
+    .document {display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 16px}
+    .contents {position: static; max-height: 180px; width: 100%}
+    .contents a {min-height: 44px; padding-block: 12px}
+    article {padding: 20px}
+    .gallery {gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr))}
+  }
+  @media(max-width: 600px) {
+    body {padding: 16px}
+    th, td {padding: 4px; font-size: 12px}
+    td img {display: none}
+    th:first-child {width: 44%}
+    th:nth-child(2) {width: 34%}
+  }
+</style>
+</head>
+<body>
+{{if .Waiting}}
+<main class="waiting">
+  <p>{{.Site}}</p>
+  <h1>{{.Labels.Waiting}}</h1>
+  <p>{{.Labels.Refresh}}</p>
+</main>
+<script nonce="{{.Nonce}}">
+  async function checkSite() {
+    try {
+      const response = await fetch('/_berth/static-ready', {cache: 'no-store', redirect: 'error'})
+      if (response.ok && (await response.json()).ready === true) {
+        window.location.reload()
+        return
+      }
+    } catch {}
+    setTimeout(checkSite, 3000)
+  }
+  setTimeout(checkSite, 3000)
+</script>
+{{else if .Viewer}}
+<main>
+  <header>
+    <div>
+      <p>{{.Site}}</p>
+      <h1>{{.Viewer.Name}}</h1>
+      <p>{{.Viewer.Type}} · {{.Viewer.Size}} B</p>
+      {{if .Description}}<p>{{.Description}}</p>{{end}}
+    </div>
+    <a class="action" href="{{.Viewer.URL}}" download>{{.Labels.Download}}</a>
+  </header>
+  {{if .Document}}
+    <div class="document">
+      {{if .Headings}}<nav class="contents" aria-label="{{.Labels.Contents}}">
+        <strong>{{.Labels.Contents}}</strong>
+        {{range .Headings}}<a data-level="{{.Level}}" href="#{{.ID}}">{{.Title}}</a>{{end}}
+      </nav>{{end}}
+      <article>{{.Document}}</article>
+    </div>
+  {{else if .Table}}
+    <div class="data" tabindex="0" role="region" aria-label="{{.Viewer.Name}}">
+      <table>
+        <thead><tr>{{range .Table.Header}}<th scope="col">{{.}}</th>{{end}}</tr></thead>
+        <tbody>{{range .Table.Rows}}<tr>{{range .}}<td>{{.}}</td>{{end}}</tr>{{end}}</tbody>
+      </table>
+    </div>
+  {{else if eq .Viewer.Kind "image"}}<img class="preview" src="{{.Viewer.URL}}" alt="{{.Viewer.Name}}">
+  {{else if eq .Viewer.Kind "pdf"}}<iframe class="preview" src="{{.Viewer.URL}}?_berth_preview=pdf" title="{{.Viewer.Name}}"></iframe>
+  {{else if eq .Viewer.Kind "audio"}}<audio class="preview" controls preload="metadata" src="{{.Viewer.URL}}"></audio>
+  {{else if eq .Viewer.Kind "video"}}<video class="preview" controls preload="metadata" src="{{.Viewer.URL}}"></video>
+  {{else}}<pre class="preview" tabindex="0">{{.Text}}</pre>
+  {{end}}
+  {{if .Truncated}}<p>{{.Labels.Truncated}}</p>{{end}}
+</main>
+{{else}}
+<main>
+  <h1>{{.Site}}</h1>
+  {{if .Description}}<p>{{.Description}}</p>{{end}}
+  <p>{{.Directory}}</p>
+  {{if .Parent}}<a href="{{.Parent}}">{{.Labels.Parent}}</a>{{end}}
+  {{if .Gallery}}
+  <section class="gallery" aria-label="{{.Labels.Gallery}}">
+    {{range .Rows}}<a href="{{.URL}}" aria-label="{{$.Labels.Enlarge}} {{.Name}}" aria-haspopup="dialog">
+      <img loading="lazy" src="{{.URL}}" alt=""><span>{{.Name}}</span>
+    </a>{{end}}
+  </section>
+  <dialog aria-labelledby="photo">
+    <header>
+      <strong id="photo"></strong>
+      <a class="action" download>{{.Labels.Download}}</a>
+      <button class="action" type="button" autofocus>{{.Labels.Close}}</button>
+    </header>
+    <img alt="">
+  </dialog>
+  <script nonce="{{.Nonce}}">
+    const dialog = document.querySelector('dialog')
+    const image = dialog.querySelector('img')
+    for (const link of document.querySelectorAll('.gallery a')) {
+      link.addEventListener('click', event => {
+        event.preventDefault()
+        const title = link.querySelector('span').textContent
+        dialog.querySelector('strong').textContent = title
+        dialog.querySelector('a').href = link.href
+        image.alt = title
+        image.src = link.href
+        dialog.showModal()
+      })
+    }
+    dialog.querySelector('button').addEventListener('click', () => dialog.close())
+  </script>
+  {{else}}
+  <table>
+    <thead><tr>
+    {{range .Columns}}
+    <th scope="col" aria-sort="{{.Order}}">
+      <a href="{{.URL}}">{{.Title}}
+      {{if ne .Order "none"}}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        {{if eq .Order "descending"}}<path d="M12 4v16m-7-7 7 7 7-7"/>{{else}}<path d="M12 20V4m-7 7 7-7 7 7"/>{{end}}
+      </svg>{{end}}</a>
+    </th>
+    {{end}}
+    </tr></thead>
+    <tbody>
+    {{range .Rows}}
+    <tr>
+      <td><a href="{{.URL}}">{{if eq .Kind "image"}}<img loading="lazy" src="{{.URL}}" width="32" height="32" alt="">{{end}}{{.Name}}</a></td>
+      <td>{{.Type}}</td><td>{{if ne .Kind "folder"}}{{.Size}} B{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{end}}
+  <nav>{{if .Previous}}<a href="{{.Previous}}">{{.Labels.Previous}}</a>{{end}}{{if .Next}}<a href="{{.Next}}">{{.Labels.Next}}</a>{{end}}</nav>
+</main>
+{{end}}
+{{with .Analytics}}<script defer nonce="{{$.Nonce}}" src="{{.ScriptURL}}" data-domain="{{.DataDomain}}" data-api="{{.DataAPI}}" data-berth></script>{{end}}
+</body>
+</html>

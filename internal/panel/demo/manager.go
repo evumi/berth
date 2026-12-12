@@ -55,6 +55,7 @@ var DefaultDemoQuotas = core.Org{
 	MaxMemoryMB:         4096,
 	MaxCPUMilli:         4000,
 	MaxPreviews:         2,
+	MaxStaticSites:      12,
 	MaxStaticMB:         100,
 	MaxPublicPorts:      1, // public ports are additionally blocked for non-admins in demo mode
 	MaxSandboxes:        2,

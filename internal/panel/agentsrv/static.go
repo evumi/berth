@@ -36,15 +36,16 @@ func (s *Server) SetStaticBundleResolver(fn StaticBundleResolver) {
 }
 
 type staticUploadOffer struct {
-	ctx      context.Context
-	node     string
-	token    [sha256.Size]byte
-	path     string
-	mu       sync.Mutex
-	attached bool
-	done     bool
-	size     int64
-	sha256   string
+	workspace bool
+	ctx       context.Context
+	node      string
+	token     [sha256.Size]byte
+	path      string
+	mu        sync.Mutex
+	attached  bool
+	done      bool
+	size      int64
+	sha256    string
 }
 
 // StaticUploadOffer receives a single .site packfile uploaded by a builder node.
@@ -76,6 +77,10 @@ func (o *StaticUploadOffer) Release() { o.release() }
 
 // OfferStaticUpload prepares a one-time upload slot for nodeID to stream a .site packfile.
 func (s *Server) OfferStaticUpload(ctx context.Context, nodeID string) (*StaticUploadOffer, error) {
+	return s.offerUpload(ctx, nodeID, false)
+}
+
+func (s *Server) offerUpload(ctx context.Context, nodeID string, workspace bool) (*StaticUploadOffer, error) {
 	if nodeID == "" {
 		return nil, errors.New("static upload offer: node id required")
 	}
@@ -97,7 +102,7 @@ func (s *Server) OfferStaticUpload(ctx context.Context, nodeID string) (*StaticU
 
 	octx, cancel := context.WithCancel(ctx)
 	id := NewID("stu_")
-	o := &staticUploadOffer{
+	o := &staticUploadOffer{workspace: workspace,
 		ctx:   octx,
 		node:  nodeID,
 		token: sha256.Sum256([]byte(token)),
@@ -208,13 +213,17 @@ func (s *Server) UploadStaticBundle(stream agentpb.AgentService_UploadStaticBund
 				if err := f.Close(); err != nil {
 					return status.Error(codes.Internal, "failed closing static bundle")
 				}
-				// Verify packfile integrity before acknowledging.
-				b, err := staticbundle.Open(o.path)
-				if err != nil {
-					return status.Errorf(codes.InvalidArgument, "invalid static bundle: %v", err)
-				}
-				_ = b.Close()
+				// Workspace inputs are raw files or tar.gz, validated by the
+				// panel packer before they can enter the static store. Builder
+				// offers always require a real .site packfile.
+				if !o.workspace {
+					b, err := staticbundle.Open(o.path)
+					if err != nil {
+						return status.Errorf(codes.InvalidArgument, "invalid static bundle: %v", err)
+					}
+					_ = b.Close()
 
+				}
 				o.mu.Lock()
 				o.size = total
 				o.sha256 = got

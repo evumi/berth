@@ -147,3 +147,42 @@ func TestEdgeTrafficFlushIsolatedPerServiceAndOverflowConserved(t *testing.T) {
 		t.Fatalf("overflow not conserved: sum=%d other=%d want=%d", sum, stored[0].TopPagesOther, len(manyPages)*2)
 	}
 }
+
+func TestPendingEdgeTrafficBatch(t *testing.T) {
+	ctx := t.Context()
+	st, env := httpFixture(t, "svc_a")
+	for _, n := range []*core.Node{{ID: "ingress_a", Ingress: true}, {ID: "ingress_b", Ingress: true}, {ID: "worker"}} {
+		if err := st.System().UpsertNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
+	reg := &Registry{metrics: newMetricsAgg(st, slog.New(slog.DiscardHandler))}
+	push := func(node, org, svc, env string, h time.Time, n uint64) {
+		reg.metrics.addEdgeTraffic(node, at, &agentpb.EdgeStatus{TrafficDeltas: []*agentpb.EdgeTrafficDelta{{
+			OrgId: org, ServiceId: svc, EnvironmentId: env, HourUnix: h.Unix(), Requests: n,
+			VisitorHll: core.AddHLL(nil, 0x0011223344556677),
+		}}})
+	}
+	push("ingress_a", "org", "svc_a", env, at, 5)
+	push("ingress_b", "org", "svc_a", env, at, 2)
+	push("ingress_a", "org", "svc_b", "env_b", at, 4)
+	push("ingress_a", "org", "svc_b", "env_b", at.Add(-time.Hour), 1)
+	push("ingress_a", "org", "svc_b", "env_b", at.Add(time.Hour), 900)
+	push("ingress_a", "org", "svc_a", "env_b", at, 900)
+	push("ingress_a", "org", "svc_c", env, at, 900)
+	push("ingress_a", "org_other", "svc_a", env, at, 900)
+	push("worker", "org", "svc_a", env, at, 900)
+	targets := map[string]string{"svc_a": env, "svc_b": "env_b"}
+	read := func() []core.EdgeTrafficBucket {
+		return reg.PendingEdgeTrafficBatch(ctx, "org", targets, at.Add(-time.Hour), at.Add(time.Hour))
+	}
+	batches := read()
+	if len(batches) != 3 || batches[0].ServiceID != "svc_a" || batches[0].Requests != 7 || batches[1].Requests != 1 || batches[2].Requests != 4 || core.EstimateHLL(batches[0].VisitorHLL) != 1 {
+		t.Fatalf("invalid pending traffic: %+v", batches)
+	}
+	clear(batches[2].VisitorHLL)
+	if core.EstimateHLL(read()[2].VisitorHLL) != 1 {
+		t.Fatal("snapshot mutated the accumulator")
+	}
+}

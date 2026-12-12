@@ -20,8 +20,9 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 	"github.com/evumi/berth/internal/core"
@@ -44,12 +45,13 @@ const (
 
 // Manifest is stored as _berth_manifest.json inside every .site archive.
 type Manifest struct {
-	Version   int                 `json:"version"`
-	Files     map[string]FileMeta `json:"files"`
-	Redirects []RedirectRule      `json:"redirects,omitempty"`
-	Headers   []HeaderRule        `json:"headers,omitempty"`
-	FileCount int                 `json:"file_count"`
-	RawBytes  int64               `json:"raw_bytes"`
+	RuleSources *RuleSources        `json:"rule_sources,omitempty"`
+	Version     int                 `json:"version"`
+	Files       map[string]FileMeta `json:"files"`
+	Redirects   []RedirectRule      `json:"redirects,omitempty"`
+	Headers     []HeaderRule        `json:"headers,omitempty"`
+	FileCount   int                 `json:"file_count"`
+	RawBytes    int64               `json:"raw_bytes"`
 }
 
 // FileMeta describes one static file stored in the packfile.
@@ -65,19 +67,25 @@ type FileMeta struct {
 
 // PackOptions supplies declarative rules that take precedence over _redirects and _headers files.
 type PackOptions struct {
-	Redirects []core.StaticRedirect
-	Headers   []core.StaticHeader
+	fileRedirects []RedirectRule
+	fileHeaders   []HeaderRule
+	Redirects     []core.StaticRedirect
+	Headers       []core.StaticHeader
 	// Ignore allows callers (e.g. CLI .berthignore) to skip relative paths in PackDir.
-	Ignore func(rel string, isDir bool) bool
+	Ignore            func(rel string, isDir bool) bool
+	StripSingleRoot   bool
+	PromoteSingleHTML bool
 }
 
 // PackResult summarizes a generated .site bundle.
 type PackResult struct {
-	SHA256    string
-	SizeBytes int64
-	FileCount int
-	Manifest  *Manifest
-	RulesJSON []byte
+	SHA256       string
+	SizeBytes    int64
+	FileCount    int
+	Manifest     *Manifest
+	RulesJSON    []byte
+	StrippedRoot string // original top-level directory, if removed
+	PromotedHTML string // original relative path, if renamed to index.html
 }
 
 // CompiledRules is the serialized JSON representation of compiled redirects & headers.
@@ -105,21 +113,24 @@ func CleanPath(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("empty path")
 	}
-	if strings.ContainsAny(raw, "\\\x00") {
+	// A ZIP name (including the longest compression prefix) must fit uint16.
+	if len(raw) > (1<<16)-1-len(BrotliPrefix) {
+		return "", errors.New("path too long for a static bundle")
+	}
+	if !utf8.ValidString(raw) || strings.ContainsAny(raw, "\\\x00") {
 		return "", fmt.Errorf("invalid path %q: forbidden character", raw)
 	}
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return "", fmt.Errorf("invalid path %q: control character", raw)
 		}
 	}
 	p := strings.TrimPrefix(raw, "./")
-	p = strings.TrimPrefix(p, "/")
 	if p == "" {
 		return "", errors.New("empty path")
 	}
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." || len(seg) >= 2 && seg[1] == ':' && isASCIILetter(seg[0]) {
 			return "", fmt.Errorf("invalid path %q: illegal segment %q", raw, seg)
 		}
 	}
@@ -133,21 +144,17 @@ func CleanPath(raw string) (string, error) {
 	return cleaned, nil
 }
 
+func isASCIILetter(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
 func isReservedPath(p string) bool {
-	if p == "_berth" || strings.HasPrefix(p, "_berth/") {
-		return true
-	}
-	if p == ManifestName {
-		return true
-	}
-	if p == ".__berth_br" || strings.HasPrefix(p, BrotliPrefix) {
-		return true
-	}
-	if p == ".__berth_gz" || strings.HasPrefix(p, GzipPrefix) {
-		return true
-	}
-	if p == ".git" || strings.HasPrefix(p, ".git/") {
-		return true
+	// Check every component before stripping a wrapper directory.
+	for seg := range strings.SplitSeq(p, "/") {
+		switch seg {
+		case "_berth", ManifestName, ".__berth_br", ".__berth_gz", "._berth_br", "._berth_gz", ".git":
+			return true
+		}
 	}
 	return false
 }
@@ -162,7 +169,12 @@ func PackDir(dir, destPath string, opts PackOptions) (*PackResult, error) {
 		return nil, fmt.Errorf("staticbundle: %q is not a directory", dir)
 	}
 
-	var relPaths []string
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("staticbundle: open source dir: %w", err)
+	}
+	defer root.Close()
+	var inputs packInputs
 	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -185,13 +197,8 @@ func PackDir(dir, destPath string, opts PackOptions) (*PackResult, error) {
 			return fmt.Errorf("staticbundle: symlink %q is not allowed", rel)
 		}
 		if d.IsDir() {
-			if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-				return fmt.Errorf("staticbundle: reserved directory %q is not allowed", rel)
-			}
-			if rel == "_berth" || strings.HasPrefix(rel, "_berth/") {
-				return fmt.Errorf("staticbundle: reserved directory %q is not allowed", rel)
-			}
-			return nil
+			_, err := CleanPath(rel)
+			return err
 		}
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("staticbundle: special file %q (mode %v) is not allowed", rel, d.Type())
@@ -203,45 +210,27 @@ func PackDir(dir, destPath string, opts PackOptions) (*PackResult, error) {
 		if err := checkHardlink(info, rel); err != nil {
 			return err
 		}
-		if _, err := CleanPath(rel); err != nil {
-			return fmt.Errorf("staticbundle: %w", err)
-		}
-		relPaths = append(relPaths, rel)
-		return nil
+		return inputs.add(rel, info.Size(), func() (io.ReadCloser, error) {
+			f, err := root.Open(relOS)
+			if err != nil {
+				return nil, err
+			}
+			fi, err := f.Stat()
+			if err != nil || !fi.Mode().IsRegular() || !os.SameFile(info, fi) {
+				f.Close()
+				return nil, fmt.Errorf("staticbundle: source file %q changed during packing", rel)
+			}
+			if err := checkHardlink(fi, rel); err != nil {
+				f.Close()
+				return nil, err
+			}
+			return f, nil
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(relPaths)
-
-	pw, err := newPackWriter(destPath, opts)
-	if err != nil {
-		return nil, err
-	}
-	defer pw.cleanupOnErr()
-
-	for _, rel := range relPaths {
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		f, err := os.Open(full)
-		if err != nil {
-			return nil, fmt.Errorf("staticbundle: open %q: %w", rel, err)
-		}
-		fi, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		if !fi.Mode().IsRegular() {
-			f.Close()
-			return nil, fmt.Errorf("staticbundle: %q is not a regular file", rel)
-		}
-		addErr := pw.addFile(rel, f, fi.Size())
-		f.Close()
-		if addErr != nil {
-			return nil, addErr
-		}
-	}
-	return pw.finish()
+	return inputs.pack(destPath, opts)
 }
 
 // MaxTarStreamBytes bounds the decompressed tar stream accepted by PackTar (2x MaxBundleBytes).
@@ -278,15 +267,31 @@ func (b *boundedReader) Read(p []byte) (int, error) {
 // PackTar reads a tar stream (e.g. from BuildKit ExporterTar or CLI upload) and writes a validated
 // store-mode .site bundle to destPath.
 func PackTar(r io.Reader, destPath string, opts PackOptions) (*PackResult, error) {
-	tr := tar.NewReader(&boundedReader{r: r, rem: MaxTarStreamBytes})
-	pw, err := newPackWriter(destPath, opts)
-	if err != nil {
-		return nil, err
-	}
-	defer pw.cleanupOnErr()
+	stream := &boundedReader{r: r, rem: MaxTarStreamBytes}
+	tr := tar.NewReader(stream)
 
-	totalEntries := 0
-	for {
+	// Keep BuildKit's default path streaming. Renames require seeing all paths first,
+	// so spool only regular file bytes to one private file, never to uploaded paths.
+	var inputs packInputs
+	var spool *os.File
+	var pw *packWriter
+	var err error
+	if opts.StripSingleRoot || opts.PromoteSingleHTML {
+		spool, err = os.CreateTemp("", "berth-tar-*")
+		if err != nil {
+			return nil, fmt.Errorf("staticbundle: create spool: %w", err)
+		}
+		defer os.Remove(spool.Name())
+		defer spool.Close()
+	} else {
+		pw, err = newPackWriter(destPath, opts)
+		if err != nil {
+			return nil, err
+		}
+		defer pw.cleanupOnErr()
+	}
+
+	for n := 0; ; n++ {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
@@ -294,37 +299,58 @@ func PackTar(r io.Reader, destPath string, opts PackOptions) (*PackResult, error
 		if err != nil {
 			return nil, fmt.Errorf("staticbundle: read tar: %w", err)
 		}
-		totalEntries++
-		if totalEntries > MaxTarEntries {
+		if n >= MaxTarEntries {
 			return nil, fmt.Errorf("staticbundle: tar exceeds %d entry limit", MaxTarEntries)
-		}
-		name := strings.TrimPrefix(hdr.Name, "./")
-		name = strings.TrimPrefix(name, "/")
-		name = strings.TrimSuffix(name, "/")
-		if name == "" || name == "." {
-			continue
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if name == ".git" || strings.HasPrefix(name, ".git/") || name == "_berth" || strings.HasPrefix(name, "_berth/") {
-				return nil, fmt.Errorf("staticbundle: reserved directory %q is not allowed", name)
-			}
-			continue
-		case tar.TypeReg, tar.TypeRegA:
-			if err := pw.addFile(name, tr, hdr.Size); err != nil {
+			if err := checkDirectory(hdr.Name); err != nil {
 				return nil, err
 			}
+		case tar.TypeReg, tar.TypeRegA:
+			name, err := CleanPath(hdr.Name)
+			if err != nil {
+				return nil, fmt.Errorf("staticbundle: %w", err)
+			}
+			if hdr.Size > MaxFileBytes {
+				return nil, fmt.Errorf("staticbundle: file %q exceeds %d MiB", name, MaxFileBytes>>20)
+			}
+			if ignoreArchiveFile(name, opts) {
+				continue
+			}
+			if pw != nil {
+				if err := pw.addFile(name, tr, hdr.Size); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			offset, size := inputs.total, hdr.Size
+			if err := inputs.add(name, size, func() (io.ReadCloser, error) {
+				return io.NopCloser(io.NewSectionReader(spool, offset, size)), nil
+			}); err != nil {
+				return nil, err
+			}
+			if _, err := io.CopyN(spool, tr, size); err != nil {
+				return nil, fmt.Errorf("staticbundle: spool tar: %w", err)
+			}
 		case tar.TypeSymlink:
-			return nil, fmt.Errorf("staticbundle: symlink %q is not allowed", name)
+			return nil, fmt.Errorf("staticbundle: symlink %q is not allowed", hdr.Name)
 		case tar.TypeLink:
-			return nil, fmt.Errorf("staticbundle: hardlink %q is not allowed", name)
-		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+			return nil, fmt.Errorf("staticbundle: hardlink %q is not allowed", hdr.Name)
+		case tar.TypeXGlobalHeader:
 			continue
 		default:
-			return nil, fmt.Errorf("staticbundle: unsupported tar entry %q (type %q)", name, hdr.Typeflag)
+			return nil, fmt.Errorf("staticbundle: unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
 		}
 	}
-	return pw.finish()
+	// Consume padding and verify a gzip trailer through the same decompression cap.
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		return nil, fmt.Errorf("staticbundle: tar trailer: %w", err)
+	}
+	if pw != nil {
+		return pw.finish()
+	}
+	return inputs.pack(destPath, opts)
 }
 
 type packWriter struct {
@@ -405,7 +431,10 @@ func (pw *packWriter) addFile(rawPath string, r io.Reader, declaredSize int64) e
 	}
 	pw.seen[clean] = true
 
-	if declaredSize > MaxFileBytes {
+	if len(pw.seen) > MaxFiles {
+		return fmt.Errorf("staticbundle: exceeds maximum file count of %d", MaxFiles)
+	}
+	if declaredSize < 0 || declaredSize > MaxFileBytes {
 		return fmt.Errorf("staticbundle: file %q exceeds maximum file size of %d MiB", clean, MaxFileBytes>>20)
 	}
 
@@ -421,10 +450,6 @@ func (pw *packWriter) addFile(rawPath string, r io.Reader, declaredSize int64) e
 			pw.headersRaw = data
 		}
 		return nil
-	}
-
-	if pw.manifest.FileCount >= MaxFiles {
-		return fmt.Errorf("staticbundle: exceeds maximum file count of %d", MaxFiles)
 	}
 
 	data, err := readBounded(r, MaxFileBytes, clean)
@@ -485,8 +510,11 @@ func (pw *packWriter) writeStoreEntry(name string, data []byte) error {
 }
 
 func (pw *packWriter) finish() (*PackResult, error) {
+	if pw.manifest.FileCount == 0 {
+		return nil, errors.New("staticbundle: no files to publish")
+	}
 	// Compile redirects: declarative (berth.json / service config) first, then _redirects file.
-	var fileRedirects []RedirectRule
+	fileRedirects := pw.opts.fileRedirects
 	if len(pw.redirectsRaw) > 0 {
 		var err error
 		fileRedirects, err = ParseRedirects(pw.redirectsRaw)
@@ -511,7 +539,7 @@ func (pw *packWriter) finish() (*PackResult, error) {
 
 	// Compile headers: _headers file first, then declarative (berth.json / service config) so declarative
 	// overrides / takes precedence when headers are applied in order.
-	var fileHeaders []HeaderRule
+	fileHeaders := pw.opts.fileHeaders
 	if len(pw.headersRaw) > 0 {
 		fileHeaders, err = ParseHeaders(pw.headersRaw)
 		if err != nil {
@@ -529,10 +557,16 @@ func (pw *packWriter) finish() (*PackResult, error) {
 		return nil, fmt.Errorf("staticbundle: total header rule groups (%d) exceed limit of %d", len(allHeaders), MaxHeaderGroups)
 	}
 	pw.manifest.Headers = allHeaders
+	if len(allHeaders)+len(allRedirects) > 0 {
+		pw.manifest.RuleSources = &RuleSources{Redirects: len(fileRedirects), Headers: len(fileHeaders)}
+	}
 
 	manifestJSON, err := json.Marshal(pw.manifest)
 	if err != nil {
 		return nil, fmt.Errorf("staticbundle: marshal manifest: %w", err)
+	}
+	if len(manifestJSON) > MaxFileBytes {
+		return nil, errors.New("staticbundle: manifest too large")
 	}
 	if err := pw.writeStoreEntry(ManifestName, manifestJSON); err != nil {
 		return nil, err
@@ -637,10 +671,28 @@ func detectContentType(cleanPath string, data []byte) string {
 		return "application/json; charset=utf-8"
 	case ".svg":
 		return "image/svg+xml"
+	case ".pdf":
+		return "application/pdf"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".wav":
+		return "audio/wav"
+	case ".ogg":
+		return "audio/ogg"
+	case ".mp4":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
 	case ".wasm":
 		return "application/wasm"
 	case ".xml":
 		return "application/xml; charset=utf-8"
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
 	case ".txt":
 		return "text/plain; charset=utf-8"
 	case ".ico":

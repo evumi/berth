@@ -180,12 +180,75 @@ func TestStaticSiteStoreAndCrossTenant(t *testing.T) {
 	}
 }
 
+func TestStaticExpiryRollback(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a := buildGraph(t, db, "alpha", 1)
+	org := db.Org(a.org.ID)
+	deadline := time.Now().UTC()
+	site := &core.Service{
+		ProjectID: a.project.ID, Name: "Docs", Slug: "docs", Kind: core.ServiceKindStatic,
+		Source: core.Source{Type: core.SourceStatic}, Static: &core.StaticConfig{ExpiresAt: &deadline},
+	}
+	site.Defaults()
+	must(t, org.CreateService(ctx, site))
+	must(t, org.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{ID: "anb_site", ServiceID: site.ID, EnvironmentID: a.prod.ID}))
+	must(t, org.SetServicePaused(ctx, site.ID, deadline.Add(-time.Hour)))
+	failed := errors.New("audit failed")
+	err := db.Tx(ctx, func(tx store.Store) error {
+		scoped := tx.Org(a.org.ID)
+		marked, err := scoped.MarkStaticExpired(ctx, site.ID, deadline)
+		if err != nil || !marked {
+			t.Errorf("first mark: marked=%v err=%v", marked, err)
+			return err
+		}
+		if err := scoped.DeleteAnalyticsBinding(ctx, site.ID, a.prod.ID); err != nil {
+			return err
+		}
+		return failed
+	})
+	if !errors.Is(err, failed) {
+		t.Fatalf("expiry transaction: %v", err)
+	}
+	if ids, err := org.ExpiredStaticServices(ctx, deadline); err != nil || len(ids) != 1 || ids[0] != site.ID {
+		t.Fatalf("failed expiry not retryable: ids=%v err=%v", ids, err)
+	}
+	_, err = org.AnalyticsBinding(ctx, site.ID, a.prod.ID)
+	must(t, err)
+}
+
 func addStaticSiteCrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[string]func(*testing.T)) {
 	t.Helper()
 	ctx := context.Background()
 	sa := db.Org(a.org.ID)
 	sb := db.Org(b.org.ID)
 
+	cases["ExpiredStaticServices"] = func(t *testing.T) {
+		due := time.Now().UTC().Add(-time.Minute)
+		site := &core.Service{ProjectID: a.project.ID, Name: "Expired", Slug: "expired", Kind: core.ServiceKindStatic, Source: core.Source{Type: core.SourceStatic}, Static: &core.StaticConfig{ExpiresAt: &due}}
+		site.Defaults()
+		must(t, sa.CreateService(ctx, site))
+		own, err := sa.ExpiredStaticServices(ctx, time.Now())
+		must(t, err)
+		other, err := sb.ExpiredStaticServices(ctx, time.Now())
+		must(t, err)
+		if len(own) != 1 || own[0] != site.ID || len(other) != 0 {
+			t.Fatalf("expiry candidates: A=%v B=%v", own, other)
+		}
+	}
+	cases["MarkStaticExpired"] = func(t *testing.T) {
+		due := time.Now().UTC()
+		site := &core.Service{ProjectID: a.project.ID, Name: "Paused", Slug: "paused", Kind: core.ServiceKindStatic, Source: core.Source{Type: core.SourceStatic}, Static: &core.StaticConfig{ExpiresAt: &due}}
+		site.Defaults()
+		must(t, sa.CreateService(ctx, site))
+		must(t, sa.SetServicePaused(ctx, site.ID, due.Add(-time.Hour)))
+		if marked, err := sb.MarkStaticExpired(ctx, site.ID, due); marked || !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("cross-tenant expiry: marked=%v err=%v", marked, err)
+		}
+		if marked, err := sa.MarkStaticExpired(ctx, site.ID, due); !marked || err != nil {
+			t.Fatalf("owner expiry: marked=%v err=%v", marked, err)
+		}
+	}
 	must(t, sa.SetDeploymentStaticBundle(ctx, a.deployment.ID, a.deployment.ID, "sha-alpha", 2048, 4, core.StaticStorageLocal, a.org.ID+"/"+a.deployment.ID+".site", `{}`))
 	must(t, sa.PutStaticBundle(ctx, &core.StaticBundle{
 		DeploymentID:  a.deployment.ID,

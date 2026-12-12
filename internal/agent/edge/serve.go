@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -144,7 +145,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secure := isHTTPS(r)
-	if strings.HasPrefix(r.URL.Path, prefixPath) {
+	// Unlike the gate callback or toolbar, artifact state always passes
+	// through the site's normal gate, traffic accounting and WAF.
+	state := e.static != nil && !e.static.waiting && e.cfg.GetStatic().GetStateEnabled() && strings.HasPrefix(r.URL.Path, statePath)
+	if !state && strings.HasPrefix(r.URL.Path, prefixPath) {
 		s.serveBerth(w, r, t, e, host, secure, rid)
 		return
 	}
@@ -165,6 +169,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.inspectWAF(w, r, e, rid) {
 		return
 	}
+	if state {
+		s.serveArtifactState(w, r, e, v, rid)
+		return
+	}
 	if !s.scriptRequest(w, r, e) {
 		return
 	}
@@ -176,6 +184,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer done()
 	}
 	if e.static != nil {
+		if s.proxyArtifact(w, r, t, e, v, rid) {
+			return
+		}
 		s.serveStatic(w, r, t, e, v, rid)
 		return
 	}
@@ -427,6 +438,21 @@ func isB64(s string) bool {
 func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool, rid string) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	switch r.URL.Path {
+	case "/_berth/static-ready":
+		if e.static == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ready": !e.static.waiting})
+		}
 	case "/_berth/callback":
 		s.callback(w, r, t, e, host, secure)
 	case "/_berth/signin-failed":
@@ -435,7 +461,7 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 			"登录链接无效或已过期，或此网站的 Cookie 被阻止，请重试。", gatetoken.SafeRedirect(r.URL.Query().Get("rd")))
 	case "/_berth/logout":
 		s.logout(w, r, secure)
-	case analyticsScriptPath, analyticsEventPath:
+	case analyticsScriptPath, analyticsEventPath, artifactAnalyticsScriptPath, artifactAnalyticsEventPath:
 		s.serveAnalytics(w, r, e)
 	case otelRUMTracesPath:
 		s.serveOTelRUM(w, r, t, e, host, secure, rid)

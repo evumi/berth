@@ -33,6 +33,8 @@ export type CanvasEdgeKind =
   | 'domain'
   | 'db_link'
   | 'service_dep'
+  | 'static_proxy'
+  | 'static_state'
   | 'env_ref'
   | 'otel_trace'
   | 'storage_binding'
@@ -493,7 +495,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     const host = bareHost(safeUrl)
     const runtimeState = classifyRuntimeState(svc, env)
     const ov = overviewBySvc.get(svc.id)
-    const replicas = Math.max(1, svc.replicas || 1)
+    const replicas = svc.kind === 'static' ? 0 : Math.max(1, svc.replicas || 1)
     const readyInstances = env?.instances ?? (runtimeState === 'running' ? replicas : 0)
 
     nodeMap.set(svc.id, {
@@ -506,7 +508,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       dbView,
       publicUrl: safeUrl,
       domainHost: host,
-      internalHost: env?.internal_hostname,
+      internalHost: svc.kind === 'static' ? undefined : env?.internal_hostname,
       runtimeState,
       replicas,
       readyInstances,
@@ -724,6 +726,14 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       },
       tier: 2,
     })
+    for (const svc of services) {
+      if (svc.kind === 'static' && svc.static?.state_enabled && capabilities?.kv?.enabled) {
+        pushEdge({
+          id: `kv:${svc.id}->${vkId}`, source: svc.id, target: vkId,
+          kind: 'static_state', label: 'KV', animated: false,
+        })
+      }
+    }
     for (const q of queues) {
       if (q.consumer_service_id && serviceIds.has(q.consumer_service_id)) {
         pushEdge({
@@ -854,6 +864,27 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     })
   }
 
+  // Prefixes sharing a backend represent one dependency, not overlapping wires.
+  for (const svc of services) {
+    if (svc.kind !== 'static') continue
+    const proxies = new Map<string, string[]>()
+    for (const route of svc.static?.proxy_routes ?? []) {
+      const target = nodeMap.get(route.service_id)?.service
+      if (!target || target.org_id !== svc.org_id || target.project_id !== svc.project_id) continue
+      proxies.set(target.id, [...(proxies.get(target.id) ?? []), route.prefix])
+    }
+    for (const [target, prefixes] of proxies) {
+      pushEdge({
+        id: `proxy:${svc.id}->${target}`,
+        source: svc.id,
+        target,
+        kind: 'static_proxy',
+        label: prefixes.join(', '),
+        animated: false,
+      })
+    }
+  }
+
   // 7. Auto-discover live service-to-service calls from OTel service map (e.g. web -> api).
   let otelEdgeCount = 0
   for (const e of otelEdges) {
@@ -862,7 +893,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       edges.find((x) => x.id === `db:${e.source_service_id}->${e.target_service_id}`) ??
       edges.find((x) => x.id === `d2:${e.source_service_id}->${e.target_service_id}`) ??
       edges.find((x) => x.id === `dep:${e.source_service_id}->${e.target_service_id}`) ??
-      edges.find((x) => x.id === `ref:${e.source_service_id}->${e.target_service_id}`)
+      edges.find((x) => x.id === `ref:${e.source_service_id}->${e.target_service_id}`) ??
+      edges.find((x) => x.id === `proxy:${e.source_service_id}->${e.target_service_id}`)
     if (existing) {
       // Enrich the existing DB / D2 / service / env-ref edge with live OTel metrics instead of duplicating it.
       existing.animated = true
@@ -957,6 +989,23 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     linkCount,
     otelEdgeCount,
   }
+}
+
+// Generated ingress pills belong to the site. All other edges count in both
+// directions, including inferred links discovered after the first render.
+export function canvasArtifacts(full: ProjectTopology, show: boolean) {
+  const isolated = new Set(full.nodes.filter((n) => n.kind === 'static').map((n) => n.id))
+  for (const edge of full.edges) {
+    if (edge.kind === 'domain') continue
+    isolated.delete(edge.source)
+    isolated.delete(edge.target)
+  }
+  const count = isolated.size
+  if (show || !count) return { topology: full, count }
+  const nodes = full.nodes.filter((n) => !isolated.has(n.targetServiceId ?? n.id))
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]))
+  const edges = full.edges.filter((e) => nodeMap.has(e.source) && nodeMap.has(e.target))
+  return { count, topology: { ...full, nodes, nodeMap, edges, serviceCount: full.serviceCount - count } }
 }
 
 function cardHeightFor(n: ProjectCanvasNode): number {

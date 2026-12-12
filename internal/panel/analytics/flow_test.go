@@ -655,13 +655,15 @@ func (e *testEnv) connectFor(t *testing.T, dataDomain string) string {
 func TestConnectThenCallbackBindsSite(t *testing.T) {
 	e := newTestEnv(t)
 	state := e.connect(t)
+	var connected bool
 	redirect, err := e.svc.Callback(context.Background(), CallbackRequest{
-		UserID: "usr_1", State: state, Code: "code_ok", Iss: e.evu.srv.URL,
+		AfterConnect: func(org, svc, user string) { connected = org == "org_1" && svc == "svc_1" && user == "usr_1" },
+		UserID:       "usr_1", State: state, Code: "code_ok", Iss: e.evu.srv.URL,
 	})
 	if err != nil {
 		t.Fatalf("callback: %v", err)
 	}
-	if redirect != testReturnTo+"?evumi_connect=connected" {
+	if !connected || redirect != testReturnTo+"?evumi_connect=connected" {
 		t.Fatalf("redirect = %q", redirect)
 	}
 	b := e.org.bindings["svc_1|env_1"]

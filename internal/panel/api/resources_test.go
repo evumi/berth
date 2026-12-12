@@ -137,6 +137,7 @@ func TestQuotaCustomDefaultsAndSleepingPreviews(t *testing.T) {
 		MaxMemoryMB:         900,
 		MaxCPUMilli:         2500,
 		MaxPreviews:         3,
+		MaxStaticSites:      core.DefaultMaxStaticSites,
 		MaxStaticMB:         core.DefaultMaxStaticMB,
 		MaxPublicPorts:      5,
 		MaxSandboxes:        core.DefaultMaxSandboxes,

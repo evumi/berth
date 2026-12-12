@@ -479,7 +479,8 @@ type Capabilities struct {
 	// EdgeStorage: serves EdgeHost.storage (public bucket domains as edge storage hosts).
 	EdgeStorage bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
-	StaticEdge bool
+	StaticEdge    bool
+	StaticWaiting bool
 	// StaticBuild: supports Build.static_site (zero-image BuildKit tar export).
 	StaticBuild      bool
 	Moe              bool

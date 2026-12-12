@@ -65,6 +65,10 @@ import type {
   StorageVolumeResult,
   SystemStorage,
   StaticStorageConfigView,
+  ArtifactDiff,
+  ArtifactList,
+  ArtifactPublish,
+  StaticManifest,
   StaticStorageConfigInput,
   RegistryCredential, RegistryCredentialInput, RegistryCheck, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration, DatabaseCatalog, DatabaseStorage,
   AccountPolicy, MailSettings, AccountSecurity, PlatformUser, SignInResult, TotpEnrollment, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
@@ -236,6 +240,7 @@ const MOCK = import.meta.env.VITE_MOCK === '1'
 export type ErrorCode =
   | 'not_found'
   | 'conflict'
+  | 'version_conflict'
   | 'invalid'
   | 'forbidden'
   | 'unauthorized'
@@ -278,6 +283,7 @@ export type ErrorCode =
 const KNOWN_CODES = new Set<string>([
   'not_found',
   'conflict',
+  'version_conflict',
   'invalid',
   'forbidden',
   'unauthorized',
@@ -405,7 +411,8 @@ function withQuery(path: string, q?: Query): string {
   if (!q) return path
   const p = new URLSearchParams()
   for (const [k, v] of Object.entries(q)) {
-    if (v === undefined || v === null || v === '') continue
+    // An explicitly empty base is a compare-and-set for the first publish.
+    if (v === undefined || v === null || (v === '' && k !== 'base_deployment_id')) continue
     p.set(k, String(v))
   }
   const s = p.toString()
@@ -417,6 +424,7 @@ interface RequestOptions {
   body?: unknown
   /** Binary upload; retains the same session, CSRF and error handling as JSON requests. */
   rawBody?: Blob
+  onUploadProgress?: (bytes: number, total: number) => void
   query?: Query
   /** Expect text/plain instead of JSON. */
   text?: boolean
@@ -445,6 +453,27 @@ function emitWarnings(res: Response) {
   }
 }
 
+// XMLHttpRequest exposes upload progress on browsers that buffer fetch request streams.
+// Adapt the result to Response so CSRF, server warnings and API errors stay on the same path.
+function upload(url: string, headers: Record<string, string>, body: Blob, progress: NonNullable<RequestOptions['onUploadProgress']>) {
+  return new Promise<Response>((resolve, reject) => {
+    const req = new XMLHttpRequest()
+    req.open('POST', url)
+    for (const [key, value] of Object.entries(headers)) req.setRequestHeader(key, value)
+    req.upload.onprogress = e => progress(e.loaded, e.lengthComputable ? e.total : body.size)
+    req.onerror = req.onabort = () => reject(new Error('upload interrupted'))
+    req.onload = () => {
+      const responseHeaders = new Headers()
+      for (const name of ['Retry-After', 'Berth-Warnings']) {
+        const value = req.getResponseHeader(name)
+        if (value) responseHeaders.set(name, value)
+      }
+      resolve(new Response(req.responseText || null, { status: req.status, statusText: req.statusText, headers: responseHeaders }))
+    }
+    req.send(body)
+  })
+}
+
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = opts.method ?? 'GET'
   const headers: Record<string, string> = {
@@ -459,13 +488,16 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   const doFetch = await transport()
   let res: Response
   try {
-    res = await doFetch(API_BASE + withQuery(path, opts.query), {
-      method,
-      headers,
-      credentials: 'same-origin',
-      body: opts.rawBody ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
-      signal: opts.signal,
-    })
+    const url = API_BASE + withQuery(path, opts.query)
+    res = !MOCK && method === 'POST' && opts.rawBody && opts.onUploadProgress
+      ? await upload(url, headers, opts.rawBody, opts.onUploadProgress)
+      : await doFetch(url, {
+          method,
+          headers,
+          credentials: 'same-origin',
+          body: opts.rawBody ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
+          signal: opts.signal,
+        })
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e
     throw new ApiError(0, 'network', 'network error')
@@ -641,6 +673,7 @@ export const api = {
         Org,
         | 'name'
         | 'max_services'
+        | 'max_static_sites'
         | 'max_memory_mb'
         | 'max_cpu_milli'
         | 'max_previews'
@@ -839,6 +872,8 @@ export const api = {
   buildIntegration: (org: string, service: string) => request<BuildIntegration>(`${o(org)}/services/${id(service)}/build/integration`),
   buildWorkflow: (org: string, service: string) => request<{ path: string; content: string }>(`${o(org)}/services/${id(service)}/build/workflow`),
   production: (org: string, service: string) => request<ProductionState>(`${o(org)}/services/${id(service)}/production`),
+  artifacts: (org: string, project?: string, signal?: AbortSignal) =>
+    request<ArtifactList>(`${o(org)}/artifacts`, { query: { range: '7d', project_id: project }, signal }),
   // Services
   services: (org: string, project: string) =>
     list<ServiceWithStatus>(`${o(org)}/projects/${id(project)}/services`),
@@ -957,6 +992,30 @@ export const api = {
     request<Domain>(`${o(org)}/services/${id(service)}/domains`, { method: 'POST', body }),
   deleteDomain: (org: string, domain: string) =>
     request<void>(`${o(org)}/domains/${id(domain)}`, { method: 'DELETE' }),
+
+  staticFiles: (org: string, deployment: string) =>
+    request<StaticManifest>(`${o(org)}/deployments/${id(deployment)}/static-files`),
+  staticFile: (org: string, deployment: string, path: string, signal?: AbortSignal) =>
+    request<Blob>(`${o(org)}/deployments/${id(deployment)}/static-files/${path.split('/').map(id).join('/')}`, { blob: true, signal }),
+  patchStatic: (org: string, service: string, body: {
+    environment_id: string; base_deployment_id: string; message?: string
+    upsert: { path: string; content: string }[]; delete: string[]
+  }) => request<ArtifactPublish>(`${o(org)}/services/${id(service)}/static-files`, { method: 'PATCH', body: { ...body, source: 'web' } }),
+  staticDiff: (org: string, service: string, from: string, to: string) =>
+    request<ArtifactDiff>(`${o(org)}/services/${id(service)}/static-diff`, { query: { from, to } }),
+  forkStatic: (org: string, service: string, body: { project_id: string; name: string; deployment_id: string }) =>
+    request<ArtifactPublish>(`${o(org)}/services/${id(service)}/static-fork`, { method: 'POST', body }),
+  publishSandbox: (org: string, project: string | undefined, sandbox: string, body: {
+    path: string; project_id: string; service_id?: string; name?: string; message?: string; auto_viewer?: boolean; directory_listing?: boolean
+  }) => request<ArtifactPublish>(`${o(org)}${project ? `/projects/${id(project)}` : ''}/sandboxes/${id(sandbox)}/publish-static`, { method: 'POST', body }),
+  uploadStatic: (
+    org: string, service: string, file: File,
+    options: { environment_id: string; message?: string; base_deployment_id: string; strip_root: 'auto' | false; promote_single_html?: boolean },
+    onUploadProgress: NonNullable<RequestOptions['onUploadProgress']>,
+  ) =>
+    request<Deployment & {url: string; unchanged?: boolean}>(`${o(org)}/services/${id(service)}/static-upload`, {
+      method: 'POST', rawBody: file, query: { promote_single_html: true, ...options, source: 'web', filename: file.name }, onUploadProgress,
+    }),
 
   // Deployments
   /** `override_reason` (owners): release past a freeze or the approvals. */

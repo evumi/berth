@@ -50,11 +50,12 @@ type wafRateShard struct {
 }
 
 type wafRateLimiter struct {
-	now      func() time.Time
-	seed     maphash.Seed
-	shards   [wafRateShards]wafRateShard
-	perShard int
-	overflow atomic.Uint64
+	now          func() time.Time
+	seed         maphash.Seed
+	shards       [wafRateShards]wafRateShard
+	perShard     int
+	overflow     atomic.Uint64
+	denyOverflow bool // state requests fail closed, unlike WAF rules
 }
 
 func newWAFRateLimiter(now func() time.Time) *wafRateLimiter {
@@ -123,6 +124,9 @@ func (l *wafRateLimiter) hit(code, requests, windowSeconds int, ip netip.Addr) (
 		}
 		if len(sh.records) >= l.perShard {
 			l.overflow.Add(1)
+			if l.denyOverflow {
+				return true, windowSeconds
+			}
 			return false, 0
 		}
 		rec = &wafRateRecord{index: index}

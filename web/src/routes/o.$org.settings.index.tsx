@@ -50,6 +50,7 @@ export const Route = createFileRoute('/o/$org/settings/')({
 const toValues = (o: Org) => ({
   name: o.name,
   max_services: String(o.max_services),
+  max_static_sites: String(o.max_static_sites ?? 0),
   max_memory_mb: String(o.max_memory_mb),
   max_cpu_milli: String(o.max_cpu_milli),
   max_previews: String(o.max_previews),
@@ -77,6 +78,7 @@ function OrgSettingsPage() {
         name: v.name.trim(),
         ...(canQuota && {
           max_services: Number(v.max_services) || 0,
+          max_static_sites: Number(v.max_static_sites) || 0,
           max_memory_mb: Number(v.max_memory_mb) || 0,
           max_cpu_milli: Number(v.max_cpu_milli) || 0,
           max_previews: Number(v.max_previews) || 0,
@@ -100,6 +102,7 @@ function OrgSettingsPage() {
   const dirty = useStore(form.store, (s) => s.isDirty)
   const quotas = [
     ['max_services', t.orgSettings.maxServices],
+    ['max_static_sites', t.orgSettings.maxStaticSites],
     ['max_previews', t.orgSettings.maxPreviews],
     ['max_public_ports', t.orgSettings.maxPublicPorts],
     ['max_memory_mb', t.orgSettings.maxMemory],

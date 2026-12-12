@@ -186,6 +186,8 @@ func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng, projEng func(http.
 	r.With(orgEng).Post("/sandboxes", s.createSandbox)
 	r.With(orgWide).Get("/sandboxes/{sandbox}", s.getSandbox)
 	r.With(orgWide).Get("/sandboxes/{sandbox}/stats", s.getSandboxStats)
+	r.With(orgEng, s.requireSandboxEdit).Post("/sandboxes/{sandbox}/publish-static", s.publishSandboxStatic)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/publish-static", s.publishSandboxStatic)
 	r.With(orgEng, s.requireSandboxEdit).Post("/sandboxes/{sandbox}/exec", s.execSandbox)
 	r.With(orgEng, s.requireSandboxEdit).Get("/sandboxes/{sandbox}/exec/ws", s.execSandboxWS)
 	r.With(orgEng, s.requireSandboxEdit).Get("/sandboxes/{sandbox}/terminal", s.sandboxTerminal)
@@ -1271,6 +1273,16 @@ func (s *server) execSandboxWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.sandboxWS.release(orgID, user.ID, sbx.NodeID)
 
+	// Register before the upgrade is visible to the client. A revocation
+	// immediately after Dial returns must reach the buffered recheck channel.
+	sessionHash := auth.SessionHashFrom(ctx)
+	grantID := ""
+	if bearer != nil {
+		grantID = bearer.GrantID
+	}
+	h := &terminalHandle{org: orgID, user: user.ID, session: sessionHash, grant: grantID, recheck: make(chan struct{}, 1)}
+	defer s.termReg.add(h)()
+
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 		Subprotocols:       []string{sandboxExecSubprotocol},
@@ -1279,14 +1291,6 @@ func (s *server) execSandboxWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.SetReadLimit(sandboxExecWSReadLimit)
-
-	sessionHash := auth.SessionHashFrom(ctx)
-	grantID := ""
-	if bearer != nil {
-		grantID = bearer.GrantID
-	}
-	h := &terminalHandle{org: orgID, user: user.ID, session: sessionHash, grant: grantID, recheck: make(chan struct{}, 1)}
-	defer s.termReg.add(h)()
 
 	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()

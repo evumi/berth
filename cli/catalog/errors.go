@@ -10,7 +10,7 @@ import (
 // Error codes the panel documents with safe English messages (docs/API.md). Anything else is
 // shown as a bare status so a proxy's words never reach the terminal or a model.
 var knownErrorCodes = map[string]bool{
-	"not_found": true, "conflict": true, "invalid": true, "forbidden": true, "unauthorized": true, "quota_exceeded": true,
+	"not_found": true, "version_conflict": true, "conflict": true, "invalid": true, "forbidden": true, "unauthorized": true, "quota_exceeded": true,
 	"internal": true, "rate_limited": true, "unavailable": true, "not_implemented": true, "too_large": true, "durability_unknown": true,
 	"storage_unreachable": true, "capability_disabled": true, "read_only": true, "kv_full": true, "confirm_required": true,
 	"write_outcome_unknown": true, "query_timeout": true, "database_permission": true, "database_busy": true,
@@ -46,7 +46,7 @@ func IsKnownErrorCode(code string) bool { return knownErrorCodes[code] }
 
 // PanelErrorDetail is a documented panel error, safe to show.
 type PanelErrorDetail struct {
-	Code, Message, Field, RequiredScope string
+	Code, Message, Field, RequiredScope, LiveDeploymentID string
 	// Candidates is set for ambiguous_provider only (docs/DNS-PROVIDERS-AND-DB-TLS.md §3.3):
 	// the DNS provider ids the caller can resubmit with --provider.
 	Candidates []string
@@ -60,7 +60,8 @@ func ParsePanelError(contentType string, body []byte) (PanelErrorDetail, bool) {
 		return PanelErrorDetail{}, false
 	}
 	var envelope struct {
-		Error struct {
+		LiveDeploymentID string `json:"live_deployment_id"`
+		Error            struct {
 			Code          string   `json:"code"`
 			Message       string   `json:"message"`
 			Field         string   `json:"field"`
@@ -75,7 +76,10 @@ func ParsePanelError(contentType string, body []byte) (PanelErrorDetail, bool) {
 	if !knownErrorCodes[e.Code] || e.Message == "" {
 		return PanelErrorDetail{}, false
 	}
-	return PanelErrorDetail{Code: e.Code, Message: e.Message, Field: e.Field, RequiredScope: e.RequiredScope, Candidates: e.Candidates}, true
+	if e.Code != "version_conflict" || ValidID(envelope.LiveDeploymentID) != nil {
+		envelope.LiveDeploymentID = ""
+	}
+	return PanelErrorDetail{LiveDeploymentID: envelope.LiveDeploymentID, Code: e.Code, Message: e.Message, Field: e.Field, RequiredScope: e.RequiredScope, Candidates: e.Candidates}, true
 }
 
 // PanelError formats a documented panel error as one quoted line, or "" when the body is not

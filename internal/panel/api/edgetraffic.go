@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -13,12 +14,14 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 // PendingEdgeTrafficSource exposes unflushed edge traffic deltas buffered in agentsrv.Registry.
 // Nil in tests without a running agent registry: API queries read persisted buckets only.
 type PendingEdgeTrafficSource interface {
+	PendingEdgeTrafficBatch(ctx context.Context, orgID string, targets map[string]string, from, to time.Time) []core.EdgeTrafficBucket
 	PendingEdgeTraffic(orgID, serviceID, environmentID string, from, to time.Time) []core.EdgeTrafficBucket
 }
 
@@ -622,4 +625,64 @@ func cleanEdgeRedirectInvalidMsg(err error) string {
 		return "invalid redirect"
 	}
 	return msg
+}
+
+// artifactTraffic uses the same time boundaries as the service report. The
+// chart always shows seven UTC days, even when the requested total is 24h.
+func (s *server) artifactTraffic(ctx context.Context, os store.OrgStore, targets map[string]string, rng string) (map[string]telemetry.EdgeSummary, error) {
+	out := make(map[string]telemetry.EdgeSummary, len(targets))
+	if len(targets) == 0 {
+		return out, nil
+	}
+	now := s.now()
+	from, to, _, _, _ := resolveEdgeTrafficWindow(now, rng, 0)
+	trendFrom := now.Truncate(24*time.Hour).AddDate(0, 0, -6)
+	legacy := true
+	if s.d.Telemetry != nil && s.d.Telemetry.TelemetryStore() != nil {
+		org, err := os.Get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if telemetry.ValidateOrgSlug(org.Slug) == nil {
+			hotDays := core.TelemetryDefaultEdgeHotDays
+			if cfg, err := s.d.Telemetry.Settings(ctx); err == nil && cfg.EdgeHotDays > 0 {
+				hotDays = cfg.EdgeHotDays
+			}
+			if from.Before(now.AddDate(0, 0, -hotDays)) {
+				from = from.Truncate(24 * time.Hour)
+				if !to.Equal(to.Truncate(24 * time.Hour)) {
+					to = ceilDayUTC(to)
+				}
+			}
+			out, err = s.d.Telemetry.TelemetryStore().EdgeTrafficSummaries(ctx, os.OrgID(), org.Slug, targets, from, to, trendFrom)
+			if err != nil {
+				return nil, err
+			}
+			legacy = !s.d.Telemetry.IsMigrated()
+		}
+	}
+	start := from
+	if trendFrom.Before(start) {
+		start = trendFrom
+	}
+	if legacy {
+		buckets, err := os.EdgeTrafficBatch(ctx, targets, start, to)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range buckets {
+			v := out[b.ServiceID]
+			if !v.Covers(b.Hour) {
+				out[b.ServiceID] = v.Add(b, from, to, trendFrom)
+			}
+		}
+	}
+	if s.d.EdgeTraffic != nil {
+		for _, b := range s.d.EdgeTraffic.PendingEdgeTrafficBatch(ctx, os.OrgID(), targets, start, to) {
+			if b.OrgID == os.OrgID() && targets[b.ServiceID] == b.EnvironmentID {
+				out[b.ServiceID] = out[b.ServiceID].Add(b, from, to, trendFrom)
+			}
+		}
+	}
+	return out, nil
 }

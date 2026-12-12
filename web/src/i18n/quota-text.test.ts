@@ -29,6 +29,8 @@ describe('quotaText', () => {
         expect(quotaText(t, msgs.deployMemory)).toBe(t.quota.errors.deployMemory('queue', 3840, 3686))
         expect(quotaText(t, msgs.deployCpu)).toBe(t.quota.errors.deployCpu('queue', 4000, 3600))
       }
+      expect(quotaText(t, 'the org has reached its limit of 100 static sites (it has 99; this would add 2)')).toBe(t.quota.errors.staticSites(100, 99, 2))
+      expect(quotaText(t, 'cannot deploy notes: the org has 101 static sites; the limit is 100')).toBe(t.quota.errors.deployStaticSites('notes', 101, 100))
       expect(quotaText(t, current.noCapacity)).toBe(t.quota.errors.noCapacity)
     })
     it(`${name}: configured limits are not called memory in use`, () => {

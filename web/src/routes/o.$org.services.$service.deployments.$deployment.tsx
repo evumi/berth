@@ -1,3 +1,5 @@
+import { CompareVersions } from '@/components/static-site/compare'
+import { StaticFilesCard } from '@/components/static-site/workbench'
 import { RemoteBuildInfo } from '@/components/remote-build'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -5,7 +7,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, ArrowUpRight, Ban, FileQuestion, GitBranch, GitCommitHorizontal, Package, Radio, RotateCw, Undo2 } from 'lucide-react'
 import { ApiError } from '@/lib/api'
 import { q, serviceStatusFor } from '@/lib/queries'
-import { isTerminal } from '@/lib/types'
+import { isDirectStatic, isTerminal } from '@/lib/types'
 import { registryPullFailure } from '@/lib/registry-check'
 import { isScale, statusKey } from '@/lib/release'
 import { useReleaseText } from '@/i18n/release'
@@ -132,7 +134,7 @@ function Detail({ back }: { back: React.ReactNode }) {
   const domains = useQuery({ ...q.domains(org, svc.id, dep.environment_id), enabled: isLive && !db })
   const hosts = (domains.data?.items ?? []).map((d) => d.hostname)
   const { log, conn, active } = useDeploymentStream(org, dep)
-  const skipBuild = svc.source.type !== 'git' || dep.trigger === 'static_upload' || dep.trigger === 'rollback'
+  const skipBuild = svc.source.type !== 'git' || dep.trigger === 'rollback' || (svc.kind === 'static' && isDirectStatic(dep))
   // Every deployment has a log (build output for git, then pull, start-up output and the route
   // switch for every source), and for a failure it holds the crash output, so it is the default.
   const [view, setView] = React.useState<'log' | 'events'>('log')
@@ -143,10 +145,10 @@ function Detail({ back }: { back: React.ReactNode }) {
   const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
   const canCancel = canCancelDeploy && cancellable(dep.status)
   const canRollback = canDeploy && deployable && !isLive && rollbackable(dep)
-  const canRedeploy = canDeploy && deployable && isTerminal(dep.status) && !isScale(dep)
+  const canRedeploy = (svc.kind !== 'static' || !!(svc.source.repo_url && dep.commit_sha)) && canDeploy && deployable && isTerminal(dep.status) && !isScale(dep)
   const rt = useReleaseText().dep
   const duration = deployDuration(t, dep)
-  const branch = branchFor(svc, env)
+  const branch = branchFor(svc, env, dep)
   const who = dep.created_by ? userName(dep.created_by) : ''
   const finished = dep.finished_at && Date.parse(dep.finished_at) > 0 ? dep.finished_at : undefined
   const from = Route.useSearch()
@@ -186,6 +188,7 @@ function Detail({ back }: { back: React.ReactNode }) {
               </h2>
             </div>
             <div className="flex shrink-0 flex-wrap gap-2 max-sm:[&>*]:flex-1">
+              {dep.static_bundle_id && <CompareVersions deployment={dep} />}
               {isLive && st?.url && (
                 <Button asChild variant="outline" className="bg-surface">
                   <a href={st.url} target="_blank" rel="noreferrer">
@@ -349,11 +352,11 @@ function Detail({ back }: { back: React.ReactNode }) {
           <PrunedNotice />
         ) : (
           <>
-            <div className="py-1"><DeployProgress deployment={dep} events={events} skipBuild={skipBuild} /></div>
+            <div className="py-1"><DeployProgress staticSite={svc.kind === 'static'} deployment={dep} events={events} skipBuild={skipBuild} /></div>
             <div className="flex flex-col gap-3">
               <Segmented size="sm" value={view} onChange={setView} options={viewOptions} className="self-start" />
               {view === 'log' ? (
-                !active && stored.isPending ? (
+                !active && stored.error ? <ErrorState error={stored.error} onRetry={() => void stored.refetch()} /> : !active && stored.isPending ? (
                   <Skeleton className="h-64 w-full rounded-md" />
                 ) : logText ? (
                   <BuildLogViewer depId={dep.id} text={logText} className="max-h-[60vh] min-h-40" />
@@ -370,6 +373,7 @@ function Detail({ back }: { back: React.ReactNode }) {
         )}
       </Card>
 
+      {dep.static_bundle_id && <StaticFilesCard snapshot key={dep.id} org={org} deployment={dep.id} />}
       {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} env={env} onDone={() => setDialog(null)} />}
       {dialog === 'redeploy' && (
         <RedeployConfirm

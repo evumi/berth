@@ -114,7 +114,7 @@ func TestMCPEndToEnd(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	slices.Sort(names)
-	if strings.Join(names, ",") != "berth_context,berth_deploy,berth_logs,berth_read,berth_search,berth_write" {
+	if strings.Join(names, ",") != "berth_context,berth_deploy,berth_logs,berth_publish_static,berth_read,berth_search,berth_write" {
 		t.Fatalf("tools %v", names)
 	}
 

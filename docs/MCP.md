@@ -113,7 +113,7 @@ What a caller may do is always *their role ∩ the grant's scopes ∩ the grant'
 
 ## Tools
 
-Instead of one tool per route (several hundred), the server offers six tools over the CLI's
+Instead of one tool per route (several hundred), the server offers seven tools over the CLI's
 command table, so new API features reach MCP as soon as they get a CLI command and the tool
 list stays small:
 
@@ -125,6 +125,7 @@ list stays small:
 | `berth_logs` | yes | no | yes | Recent runtime logs (`tail` ≤ 2000) or a deployment's build log; never follows |
 | `berth_write` | no | **yes** | no | Runs one changing command; clients should confirm each call |
 | `berth_deploy` | no | **yes** | no | Deploys (or rolls back with `rollback_of`) and follows to the end; destructive because a rollback replaces what is live |
+| `berth_publish_static` | no | **yes** | no | Creates, replaces or patches a static site and follows its deployment |
 
 `openWorldHint` is `false` everywhere: the tools only touch the Berth panel. The command table
 covers, among others:
@@ -135,6 +136,7 @@ covers, among others:
 | Projects | `project list/get/create/update/delete` |
 | Services | `service list/get/create/update/scale/delete/check/instances/metrics/http-metrics` |
 | Deployments | `deployment create` (`mode: redeploy` reuses the image), `list`, `get`, `rollback`, `cancel`, `log` |
+| Static sites | `static list`, `static stats`, `static publish-files`, `static patch`, `static diff`, `static fork`, `static files`, `static file-read`, `service create/update` with static options |
 | Logs | `berth_logs`; `service log-search` (`source runtime\|build`, `query`, `regex`, `stream`, `instance`, `node`, `from`, `to`, `limit`, `cursor`), `service log-context`, `service log-retention` |
 | Variables | `variable list` (metadata and `last4` only), `set`, `delete`, `copy`, `inherited`; `org-variable list/set/update/delete` |
 | Databases | `database catalog` (engines and versions), `service create` with `database-kind`, `service list`, `database shared`, `database connection` (connection metadata; never credentials), backups |
@@ -146,6 +148,75 @@ covers, among others:
 | Nodes (platform admin, local `berth mcp --enable-high-risk` only) | `node list`, `node resources`, `node metrics` |
 
 Find the rest with `berth_search` (empty query lists the groups).
+
+### Publishing a static site
+
+`berth_publish_static` supports `mode: "replace"` (default) and `mode: "patch"`. Use `org` and `service` for an existing
+site, or `org`, `project` and `name` to create one. Publishing requires `deploy`. Creating a
+site or specifying any site-wide setting also requires `services:write`, including when
+clearing a TTL or switching a setting off. Following progress requires `logs:read`. The tool and
+its prompt are hidden in read-only mode.
+
+An example of tool arguments for a hosted client is
+
+```json
+{
+  "org": "org_example",
+  "project": "prj_example",
+  "name": "daily-report",
+  "files": [{"path": "index.html", "content": "<h1>Daily report</h1>"}],
+  "ttl_seconds": 86400
+}
+```
+
+For an incremental update, inspect the live snapshot with `static files` and
+`static file-read`, then send only the changed paths. Keep the reviewed deployment ID.
+Without it the server pins the live version when handling the patch. A conflict can be
+reviewed with `static diff` and the `from` and `to` deployment IDs. Use `static fork`
+through `berth_write` to work on a separate copy.
+
+```json
+{
+  "mode": "patch",
+  "org": "org_example",
+  "service": "svc_example",
+  "base_deployment_id": "dep_reviewed",
+  "upsert": [{"path": "report.md", "content": "# Weekly totals"}],
+  "delete": ["draft.md"]
+}
+```
+
+- Both transports accept inline `files` in replace mode and `upsert` / `delete` in patch mode. Use `encoding: "base64"` for binary content.
+  Remote HTTP limits the entire request to 1 MiB and rejects local paths.
+- Local stdio also accepts `dir` in place of `files`, for example
+  `{"org":"org_example","service":"svc_example","dir":"./dist"}`. Only pass a directory
+  of public assets, an archive or a file intended for publication. Directory packing
+  respects `.berthignore`. The bundle limit is 256 MiB.
+- Optional arguments include `env`, `message`, `spa_fallback`, `clean_urls`, `auto_viewer`,
+  `directory_listing`, `ttl_seconds`, `auto_evumi`, `artifact_kind`, `title`, `description`, `tags` and
+  `base_deployment_id`. Settings apply to the
+  entire service. See [static API](API.md#zero-container-edge-static-sites) for limits.
+- With `auto_evumi` omitted, public sites with more than 24 hours remaining or
+  no expiry join tracking if a provider is active. Use `true` for a short-lived
+  site or `false` to opt out. Changing this setting requires `services:write`.
+  Enabling a missing project analytics capability also needs `capabilities:write`.
+  Each site needs its own Evumi authorization for deep analytics. A missing
+  grant does not block publishing or Edge reports.
+- After publishing, pass the returned `service_id` as `service` to `berth_read`,
+  e.g. `{"command":"static stats","args":{"org":"org_example","service":"svc_example","range":"7d"}}`.
+  This returns only the Edge summary. `static list` accepts `project` and `range`
+  (`24h`, `7d` or `30d`) and includes a seven-day sparkline for each visible site.
+  Both commands require `services:read` and default to seven days.
+- Before updating, use `berth_read` with `deployment list`, `static files` and optionally
+  `static file-read` (`services:read` for snapshot reads). Send the live ID as
+  `base_deployment_id`. On `version_conflict`, reconcile the current snapshot before
+  retrying. Use `force: true` only for an intentional overwrite. Binary file reads are
+  base64-encoded and subject to the result limit.
+- By default the tool follows SSE. Use `wait: false` for acceptance only, or set
+  `timeout_seconds` (up to 600 remotely, 1800 locally). Results include `url`,
+  `service_id`, `deployment_id`, `status`, `file_count`, `size_bytes`, `unchanged`,
+  `log_tail` and an optional `note`. Confirm `status: "live"` before announcing success.
+  Use `berth_logs` or `service log-search` with `source: "build"` to investigate failures.
 
 ### Secrets
 
@@ -190,6 +261,8 @@ A resource read is the matching command through the same checks as `berth_read`.
 |---|---|---|
 | `deploy-service` | `org`, `service`, `env?` | deploy and follow, explain a failure |
 | `deploy-repo` | `org`, `project`, `repo_url`, `branch?`, `name?` | create a service from Git (and a database if needed), set variables, deploy |
+| `remix-artifact` | `org`, `service`, `project?`, `deployment?`, `name?` | fork or inspect an artifact, patch the reviewed version and confirm the live URL |
+| `publish-static-site` | `org`, `project?`, `service?`, `name?` | inspect the current snapshot, publish, follow logs and report the live URL |
 | `diagnose-deployment` | `org`, `deployment` | read the deployment, its logs and the service's stored logs; explain the cause, change nothing |
 
 `--read-only` offers only `diagnose-deployment`.
@@ -214,8 +287,8 @@ with arguments, bodies or values:
 | `--mcp-rate-limit` | 120 | tool calls and resource reads per user per minute |
 | `--mcp-max-result-bytes` | 24 KiB | result truncation (≤ 1 MiB with `truncate:false`) |
 
-`/mcp` is stateless Streamable HTTP; request bodies are capped at 1 MiB and `berth_deploy`
-follows for at most 10 minutes there.
+`/mcp` is stateless Streamable HTTP; request bodies are capped at 1 MiB. Both `berth_deploy`
+and `berth_publish_static` follow for at most 10 minutes there.
 
 ## Keeping MCP in sync with the API
 

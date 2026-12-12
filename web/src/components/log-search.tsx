@@ -77,12 +77,13 @@ function clean<T extends Record<string, unknown>>(o: T): T {
   return out
 }
 
-export function LogSearch() {
+export function LogSearch({ buildOnly = false }: { buildOnly?: boolean }) {
   const t = useT()
   const s = t.logSearch
   const fmt = useTimeFormat()
   const { org, svc, env, envs } = useServiceEnv()
-  const search = logsRoute.useSearch() as LogsSearch
+  const params = logsRoute.useSearch() as LogsSearch
+  const search: LogsSearch = buildOnly ? { ...params, source: 'build', instance: undefined, node: undefined, stream: undefined } : params
   const navigate = useNavigate({ from: '/o/$org/services/$service/logs' })
   const update = React.useCallback(
     (patch: Partial<LogsSearch> & { env?: string }) =>
@@ -90,12 +91,12 @@ export function LogSearch() {
     [navigate],
   )
 
-  const retention = useQuery({ queryKey: qk.logRetention(org, svc.id, env.id), queryFn: () => api.logRetention(org, svc.id, env.id), staleTime: 5 * 60_000 })
+  const retention = useQuery({ enabled: !buildOnly, queryKey: qk.logRetention(org, svc.id, env.id), queryFn: () => api.logRetention(org, svc.id, env.id), staleTime: 5 * 60_000 })
 
   // Live instances feed the filters; ids already seen in results are added below.
-  const deps = useQuery(q.deployments(org, svc.id, env.id))
+  const deps = useQuery({ ...q.deployments(org, svc.id, env.id), enabled: !buildOnly })
   const live = deps.data?.items.find((d) => d.status === 'live')
-  const detail = useQuery({ ...q.deployment(org, live?.id ?? ''), enabled: !!live })
+  const detail = useQuery({ ...q.deployment(org, live?.id ?? ''), enabled: !buildOnly && !!live })
 
   // A preset is resolved to absolute times once per search (and on Refresh), so "Load older"
   // pages through the same window instead of a window that moves with the clock.
@@ -103,7 +104,7 @@ export function LogSearch() {
   const baseKey = JSON.stringify([search, env.id])
   const resolved = React.useMemo(() => resolveRange(search, Date.now()), [baseKey, nonce])
   const key = searchKey(search, resolved, env.id)
-  const historyOff = retention.data?.enabled === false
+  const historyOff = search.source !== 'build' && retention.data?.enabled === false
   const results = useInfiniteQuery({
     queryKey: qk.logSearch(org, svc.id, `${key}#${nonce}`),
     queryFn: ({ pageParam, signal }) => api.searchLogs<Hit>(org, svc.id, searchQuery(search, resolved, env.id, PAGE, pageParam), signal),
@@ -149,7 +150,7 @@ export function LogSearch() {
   const build = search.source === 'build'
   const filtered = !!(search.q || search.stream || search.instance || search.node)
 
-  if (historyOff || (err?.code === 'unavailable' && !rows.length)) {
+  if (historyOff || (!build && err?.code === 'unavailable' && !rows.length)) {
     return (
       <Card>
         <EmptyState
@@ -179,7 +180,7 @@ export function LogSearch() {
 
       <div className="grid min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
         <RangePicker search={search} retentionDays={days} error={rangeError} onChange={update} />
-        <NativeSelect
+        {!buildOnly && <NativeSelect
           inputSize="md"
           aria-label={s.source}
           className="sm:w-40"
@@ -188,7 +189,7 @@ export function LogSearch() {
         >
           <option value="runtime">{s.runtime}</option>
           <option value="build">{s.build}</option>
-        </NativeSelect>
+        </NativeSelect>}
         {envs.length > 1 && (
           <NativeSelect
             inputSize="md"
@@ -259,7 +260,7 @@ export function LogSearch() {
         )}
       </div>
 
-      {retention.data && retention.data.enabled && (
+      {!build && retention.data && retention.data.enabled && (
         <Callout>
           {s.retention(retention.data.days, fmtBytes(retention.data.service_max_bytes))}
         </Callout>
@@ -403,7 +404,8 @@ function QueryForm({ initial, regex: initialRegex, error, busy, onSubmit }: { in
           <Checkbox checked={regex} onChange={(e) => setRegex(e.target.checked)} />
           {s.regex}
         </label>
-        <Button type="submit" variant="primary" loading={busy}>
+        {/* Keep Enter available while an earlier query is loading. */}
+        <Button type="submit" variant="primary" loading={busy && value.trim() === initial && regex === initialRegex}>
           {s.run}
         </Button>
       </div>

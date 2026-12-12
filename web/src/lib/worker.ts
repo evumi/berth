@@ -79,9 +79,10 @@ export function appEntryFile(files: WorkerFile[]): string {
   return files[0]?.path ?? ''
 }
 export function fileLanguage(path: string): EngineLang | 'text' {
+  path = path.toLowerCase()
   if (/\.(ts|tsx|mts|cts)$/.test(path)) return 'typescript'
   if (/\.(js|jsx|mjs|cjs)$/.test(path)) return 'javascript'
-  const other: Record<string, EngineLang> = { json: 'json', css: 'css', sql: 'sql', html: 'html', yaml: 'yaml', yml: 'yaml', toml: 'toml', sh: 'bash' }
+  const other: Record<string, EngineLang> = { json: 'json', jsonc: 'json', css: 'css', sql: 'sql', html: 'html', htm: 'html', svg: 'xml', xml: 'xml', md: 'markdown', markdown: 'markdown', yaml: 'yaml', yml: 'yaml', toml: 'toml', sh: 'bash' }
   return other[path.match(/\.([a-z]+)$/)?.[1] ?? ''] ?? 'text'
 }
 export function validDependency(name: string, version: string): boolean {

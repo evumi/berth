@@ -110,6 +110,7 @@ type Server struct {
 	staticUploads        map[string]*staticUploadOffer
 	staticFetches        map[string]*staticFetchOffer
 	staticBundleResolver StaticBundleResolver
+	artifactKV           ArtifactKV
 	onNodeEnrolled       func(ctx context.Context, machineID, nodeID string)
 }
 
@@ -526,7 +527,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		isolation:             hello.GetIsolation(),
 		isolationErr:          hello.GetIsolationError(),
-		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), StaticEdge: hello.GetStaticEdge(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), StaticEdge: hello.GetStaticEdge(), StaticWaiting: hello.GetStaticWaiting(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			ContainerHealthcheck:  hello.GetContainerHealthcheck(),
 			ServiceConfig:         hello.GetServiceConfig(),

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -36,14 +37,20 @@ import (
 	"github.com/evumi/berth/internal/panel/uptime"
 )
 
-// Error is an API error with a message that is safe to show. Handlers return it for
-// validation and state errors; anything else is mapped from the core sentinels with a generic
-// message so internal error text (and anything it might contain) never reaches the client.
+type staticConflict struct {
+	LiveID      string    `json:"live_deployment_id"`
+	LiveTrigger string    `json:"live_trigger"`
+	LiveAt      time.Time `json:"live_at,omitzero"`
+}
+
+// Error carries a client-safe validation or state error. Internal errors
+// are mapped to generic messages so their details never reach the client.
 type Error struct {
-	Status  int
-	Code    string
-	Message string
-	Field   string
+	StaticConflict *staticConflict
+	Status         int
+	Code           string
+	Message        string
+	Field          string
 	// RequiredScope is the OAuth scope a bearer token lacked (403 only).
 	RequiredScope string
 	// Candidates lists the ambiguous DNS provider ids for codeAmbiguousProvider, so the client
@@ -306,6 +313,7 @@ func mapError(err error) *Error {
 }
 
 type errorBody struct {
+	*staticConflict
 	Error struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -364,6 +372,7 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 	}
 	var b errorBody
+	b.staticConflict = e.StaticConflict
 	b.Error.Code, b.Error.Message, b.Error.Field, b.Error.RequiredScope = e.Code, e.Message, e.Field, e.RequiredScope
 	b.Error.Candidates = e.Candidates
 	b.Error.Conflicts = e.Conflicts

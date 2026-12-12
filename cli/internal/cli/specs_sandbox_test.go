@@ -1,6 +1,12 @@
 package cli
 
 var sandboxCases = []specCase{
+	{spec: "sandbox publish-static", args: []string{"sandbox", "publish", "--org", "org_1", "--sandbox", "sbx_1", "--path", "index.html", "--service", "svc_1", "--auto-evumi=false"}, method: "POST", uri: org + "/sandboxes/sbx_1/publish-static", body: `{"path":"index.html","service_id":"svc_1","auto_evumi":false}`},
+	{spec: "sandbox publish-static", args: []string{"sandbox", "publish", "--org", "org_1", "--sandbox-project", "prj_1", "--sandbox", "sbx_1", "--path", "dist", "--service", "svc_1"}, method: "POST", uri: org + "/projects/prj_1/sandboxes/sbx_1/publish-static", body: `{"path":"dist","service_id":"svc_1"}`},
+	{args: []string{"sandbox", "publish", "--org", "org_1", "--sandbox-project", "../prj_1", "--sandbox", "sbx_1", "--path", "dist"}, errContains: "invalid --sandbox-project"},
+	{spec: "sandbox publish-static", args: []string{"sandbox", "publish", "--org", "org_1", "--sandbox", "sbx_1", "--path", "/home/user/report.md", "--project", "prj_1", "--name", "Reports", "--env", "env_1", "--auto-viewer", "--directory-listing=false", "--ttl-seconds", "86400"}, method: "POST", uri: org + "/sandboxes/sbx_1/publish-static", body: `{"path":"/home/user/report.md","project_id":"prj_1","name":"Reports","env":"env_1","auto_viewer":true,"directory_listing":false,"ttl_seconds":86400}`},
+	{spec: "sandbox publish-static", args: []string{"sandbox", "publish-static", "--org", "org_1", "--sandbox", "sbx_1", "--path", "dist", "--service-id", "svc_1"}, method: "POST", uri: org + "/sandboxes/sbx_1/publish-static", body: `{"path":"dist","service_id":"svc_1"}`},
+
 	{spec: "sandbox templates", args: []string{"sandbox", "templates", "--org", "org_1"}, method: "GET", uri: org + "/sandboxes/templates"},
 	{spec: "sandbox template-create", args: []string{"sandbox", "template-create", "--org", "org_1", "--name", "arch-tools", "--description", "Minimal Arch", "--image", "archlinux:base", "--cpu-milli", "1500", "--memory-mb", "768", "--network-mode", "allowlist", "--egress-allowlist", "archlinux.org", "--env", `{"TOK":"val"}`},
 		method: "POST", uri: org + "/sandboxes/templates",

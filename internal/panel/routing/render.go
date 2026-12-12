@@ -93,6 +93,8 @@ type Options struct {
 	// NoStaticEdge: the agent does not serve EdgeHost.static (Hello.static_edge), so static site
 	// domains fail closed with 503 EdgeUnavailable on this node.
 	NoStaticEdge bool
+	// Legacy agents skip a host altogether if the bundle ID is empty.
+	NoStaticWaiting bool
 	// NodeTag is the ingress node's errorpage.NodeTag, sent in X-Berth-Id. Empty: no X-Berth-Id.
 	NodeTag string
 	// NodeID is the ingress node this document is for. An instance published on a loopback
@@ -723,7 +725,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			continue
 		}
 		if sv := in.Services[dm.ServiceID]; sv.Kind == core.ServiceKindStatic {
-			if !sv.Public {
+			if !sv.Public || sv.Deleting {
 				continue
 			}
 			if sv.Paused {
@@ -731,7 +733,8 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				continue
 			}
 			sd, hasStatic := in.StaticDeployments[[2]string{dm.ServiceID, dm.EnvironmentID}]
-			if !hasStatic || sd.BundleID == "" {
+			waiting := !hasStatic || sd.BundleID == ""
+			if waiting && opt.NoStaticWaiting {
 				d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
 				continue
 			}
@@ -778,13 +781,25 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser,
 				CacheOff: eh.CacheOff, Deployment: dep,
 				Static: &agentpb.EdgeStatic{
-					BundleId:     sd.BundleID,
-					Sha256:       sd.SHA256,
-					SpaFallback:  sc.SPAFallback,
-					CleanUrls:    sc.CleanURLs,
-					NotFoundPage: sc.NotFoundPage,
-					RulesJson:    []byte(sd.RulesJSON),
+					Waiting:          waiting,
+					ArtifactKind:     sc.ArtifactKind,
+					Title:            sc.Title,
+					Description:      sc.Description,
+					StateEnabled:     sc.StateEnabled && !waiting,
+					StatePublicWrite: sc.StateEnabled && sc.StatePublicWrite && !waiting,
+					DirectoryListing: sc.DirectoryListing,
+					AutoViewer:       sc.AutoViewer,
+					ServiceName:      sv.Name,
+					BundleId:         sd.BundleID,
+					Sha256:           sd.SHA256,
+					SpaFallback:      sc.SPAFallback,
+					CleanUrls:        sc.CleanURLs,
+					NotFoundPage:     sc.NotFoundPage,
+					RulesJson:        []byte(sd.RulesJSON),
 				},
+			}
+			if !waiting {
+				h.Static.ProxyRoutes = artifactProxies(in, opt, sv, dm.EnvironmentID, sc.ProxyRoutes)
 			}
 			if onEdge {
 				if eh.Geo != nil {

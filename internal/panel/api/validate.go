@@ -164,6 +164,14 @@ func (s *server) normalize(svc *core.Service) error {
 	if err := normalizeService(svc); err != nil {
 		return err
 	}
+	if svc.Kind == core.ServiceKindStatic && svc.Static != nil && svc.Static.ExpiresAt != nil {
+		now := s.now()
+		if svc.StaticExpired(now) || svc.Static.ExpiresAt.After(now.Add(core.MaxStaticTTL)) {
+			return invalid("static.expires_at", "expiry must be in the future and within 365 days")
+		}
+		utc := svc.Static.ExpiresAt.UTC()
+		svc.Static.ExpiresAt = &utc
+	}
 	if svc.Source.Type == core.SourceImage || svc.Source.Type == core.SourceDatabase && svc.Source.DatabaseCustomImage {
 		addr := ""
 		if s.d.RegistryAddr != nil {
@@ -194,13 +202,16 @@ func normalizeService(s *core.Service) error {
 		src.Type = core.SourceGit
 		s.Source.Type = core.SourceGit
 	}
+	if s.IsUploadStatic() {
+		src.Type = core.SourceStatic
+	}
 	switch src.Type {
-	case core.SourceGit:
-		// Static sites may omit repo_url when deploying purely via CLI `berth deploy --dir`.
-		if s.Kind == core.ServiceKindStatic && src.RepoURL == "" {
-			s.Source = core.Source{Type: core.SourceGit}
-			break
+	case core.SourceStatic:
+		if s.Kind != core.ServiceKindStatic || src.RepoURL != "" || src.Image != "" {
+			return invalid("source.type", "a direct upload requires a static site without a repository or image")
 		}
+		s.Source = core.Source{Type: core.SourceStatic}
+	case core.SourceGit:
 		if !validRepoURL(src.RepoURL) {
 			return invalid("source.repo_url", "repo_url must be an https URL without credentials")
 		}

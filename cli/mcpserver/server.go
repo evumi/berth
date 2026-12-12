@@ -61,7 +61,11 @@ type Options struct {
 	Version string
 	// Panel is the panel origin, for the identity and hints.
 	Panel string
-	// ReadOnly leaves out berth_write and berth_deploy; HighRisk shows high-risk commands.
+	// The remote dispatcher can check the grant before an auto-create makes changes.
+	// Each API call still enforces scope and project membership independently.
+	GrantedScopes []string
+	MissingScope  func(string)
+	// ReadOnly leaves out changing tools. HighRisk shows high-risk commands.
 	ReadOnly, HighRisk bool
 	// Defaults are org/project/service/env values a call may leave out (local: BERTH_*).
 	Defaults func(ctx context.Context) map[string]string
@@ -116,7 +120,7 @@ func (s *server) instructions() string {
 	text := "Berth is a self-hosted PaaS. Call berth_context first for your organizations and defaults, then " +
 		"berth_search to find a command and its parameters. IDs are explicit (org_, prj_, env_, svc_, dep_ ...), never names. " +
 		"Parameters are the CLI's flag names. berth_read runs GET commands, berth_write changes things, berth_deploy deploys " +
-		"and follows, berth_logs reads bounded logs."
+		"and follows, berth_publish_static publishes static files, berth_logs reads bounded logs."
 	if s.opts.Surface == SurfaceLocal {
 		text += " For large output, files, uploads and interactive sessions use the berth CLI in a shell; each result's cli field is the equivalent command."
 	}

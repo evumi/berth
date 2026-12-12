@@ -22,6 +22,7 @@ type quotaLimits struct {
 	MaxMemoryMB         int `json:"max_memory_mb"`
 	MaxCPUMilli         int `json:"max_cpu_milli"`
 	MaxPreviews         int `json:"max_previews"`
+	MaxStaticSites      int `json:"max_static_sites"`
 	MaxStaticMB         int `json:"max_static_mb"`
 	MaxPublicPorts      int `json:"max_public_ports"`
 	MaxSandboxes        int `json:"max_sandboxes"`
@@ -37,6 +38,7 @@ func limitsView(o core.Org) quotaLimits {
 		MaxMemoryMB:         o.MaxMemoryMB,
 		MaxCPUMilli:         o.MaxCPUMilli,
 		MaxPreviews:         o.MaxPreviews,
+		MaxStaticSites:      o.MaxStaticSites,
 		MaxStaticMB:         o.MaxStaticMB,
 		MaxPublicPorts:      o.MaxPublicPorts,
 		MaxSandboxes:        o.MaxSandboxes,

@@ -1,7 +1,9 @@
+import { NewStaticSiteDialog } from '@/components/static-site/new-static-dialog'
+import { StaticSummary } from '@/components/static-site/workbench'
 import * as React from 'react'
 import { Link, createFileRoute, redirect, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, Clock, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutGrid, LayoutTemplate, Link2, Network, Plus, Settings2, ShieldCheck } from 'lucide-react'
+import { Globe, ChevronDown, Clock, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutGrid, LayoutTemplate, Link2, Network, Plus, Settings2, ShieldCheck } from 'lucide-react'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Environment, ServiceWithStatus } from '@/lib/types'
 import { envStatusKey } from '@/lib/release'
@@ -51,6 +53,7 @@ function ProjectPage() {
   const t = useT()
   const lang = useLang()
   const d = useDemoText()
+  const [staticOpen, setStaticOpen] = React.useState(false)
   const ct = useProjectCanvasText()
   const { org, project: projectId } = Route.useParams()
   const search = Route.useSearch()
@@ -152,6 +155,7 @@ function ProjectPage() {
                       {t.project.newService}
                     </Link>
                   </MenuItem>
+                  <MenuItem onSelect={() => setStaticOpen(true)}><Globe />{t.staticSite.wizardCardTitle}</MenuItem>
                   <MenuItem asChild>
                     <Link to="/o/$org/projects/$project/database" params={{ org, project: projectId }}>
                       <Database />
@@ -178,6 +182,7 @@ function ProjectPage() {
         }
       />
 
+      <NewStaticSiteDialog org={org} project={projectId} open={staticOpen} onOpenChange={setStaticOpen} />
       <EnvTabs envs={shown} current={env?.id} onSelect={select} />
 
       {env && env.kind === 'preview' && (
@@ -316,7 +321,8 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
   const lang = useLang()
   const st = env ? serviceStatusFor(service, env.id) : undefined
   const status = envStatusKey(st)
-  const internal = !service.public || !service.port
+  const isStatic = service.kind === 'static'
+  const internal = !isStatic && (!service.public || !service.port)
   return (
     <article className="resource-card" data-testid="service-card">
       <div className="flex items-start gap-3 px-4 pt-4">
@@ -334,11 +340,11 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
             </Link>
             <DeployStatusBadge paused={service.paused} runtimeStatus={st?.runtime_status} status={status} className="relative z-10 -mt-0.5" />
           </div>
-          <SourceLine source={service.source} className="mt-0.5 flex" />
+          <SourceLine kind={service.kind} source={service.source} className="mt-0.5 flex" />
         </div>
       </div>
       <div className="flex min-h-12 min-w-0 items-center px-4 py-3">
-        {st?.live_deployment_id && st.url ? (
+        {(isStatic || st?.live_deployment_id) && st?.url ? (
           <a
             href={st.url}
             target="_blank"
@@ -353,7 +359,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
         ) : null}
       </div>
       <div className="mt-auto flex items-center gap-3 border-t border-border-light px-4 py-2.5 font-desc text-sm text-description">
-        <span>{t.project.replicas(service.replicas)}</span>
+        {isStatic ? <StaticSummary status={st} /> : <span>{t.project.replicas(service.replicas)}</span>}
         {st?.url && internal && <Badge tone="outline">{t.project.internal}</Badge>}
         {st?.updated_at && <span className="ml-auto tabular-nums" title={st.updated_at}>{relTime(lang, st.updated_at)}</span>}
       </div>

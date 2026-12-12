@@ -1,5 +1,6 @@
-import { Box, Braces, Database, GitBranch } from 'lucide-react'
-import type { Service, Source } from '@/lib/types'
+import { useT } from '@/i18n'
+import { Box, Braces, Database, GitBranch, Globe } from 'lucide-react'
+import type { Service, Source, ServiceKind } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export function GitHubMark({ className }: { className?: string }) {
@@ -10,7 +11,8 @@ export function GitHubMark({ className }: { className?: string }) {
   )
 }
 
-export function sourceLabel(s: Source): string {
+export function sourceLabel(s: Source, kind?: ServiceKind, direct = 'Static'): string {
+  if (s.type === 'static' || (kind === 'static' && !s.repo_url)) return direct
   if (s.type === 'git') return (s.repo_url ?? '').replace(/^https:\/\/(www\.)?(github\.com\/)?/, '').replace(/\.git$/, '')
   if (s.type === 'worker') return 'Worker'
   if (s.type === 'image') return s.image ?? ''
@@ -18,8 +20,8 @@ export function sourceLabel(s: Source): string {
   return s.compose_service ?? 'compose'
 }
 
-export function SourceIcon({ service, className }: { service: Pick<Service, 'source' | 'stateful'>; className?: string }) {
-  const Icon =
+export function SourceIcon({ service, className }: { service: Pick<Service, 'source' | 'stateful' | 'kind'>; className?: string }) {
+  const Icon = service.kind === 'static' || service.source.type === 'static' ? Globe :
     service.source.type === 'worker' ? Braces : service.source.type === 'database' || service.stateful ? Database : service.source.type === 'git' ? (service.source.git_connection_id ? GitBranch : GitHubMark) : Box
   return (
     <span className={cn('grid size-9 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface shadow-xs', className)}>
@@ -28,11 +30,12 @@ export function SourceIcon({ service, className }: { service: Pick<Service, 'sou
   )
 }
 
-export function SourceLine({ source, className }: { source: Source; className?: string }) {
+export function SourceLine({ source, kind, className }: { source: Source; kind?: ServiceKind; className?: string }) {
+  const t = useT()
   return (
     <span className={cn('inline-flex min-w-0 items-center gap-2 text-xs text-description', className)}>
-      <span className="truncate font-mono">{sourceLabel(source)}</span>
-      {source.type === 'git' && source.branch && (
+      <span className="truncate font-mono">{sourceLabel(source, kind, t.staticSite.workbench.direct)}</span>
+      {source.type === 'git' && source.repo_url && source.branch && (
         <span className="inline-flex min-w-0 max-w-[50%] items-center gap-1 text-description" title={source.branch}>
           <GitBranch aria-hidden className="size-3 shrink-0" />
           <span className="truncate font-mono">{source.branch}</span>

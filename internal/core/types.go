@@ -40,12 +40,13 @@ type Org struct {
 	Slug      string    `json:"slug"`
 	Name      string    `json:"name"`
 	// Quotas; zero means the platform default.
-	MaxServices        int `json:"max_services"`
-	MaxMemoryMB        int `json:"max_memory_mb"`
-	MaxCPUMilli        int `json:"max_cpu_milli"`
-	MaxPreviews        int `json:"max_previews"`
-	MaxStaticMB        int `json:"max_static_mb"`
-	MaxPublicPorts     int `json:"max_public_ports"`
+	MaxServices         int `json:"max_services"`
+	MaxMemoryMB         int `json:"max_memory_mb"`
+	MaxCPUMilli         int `json:"max_cpu_milli"`
+	MaxPreviews         int `json:"max_previews"`
+	MaxStaticSites      int `json:"max_static_sites"`
+	MaxStaticMB         int `json:"max_static_mb"`
+	MaxPublicPorts      int `json:"max_public_ports"`
 	MaxSandboxes        int `json:"max_sandboxes"`
 	MaxSandboxCPUMilli  int `json:"max_sandbox_cpu_milli"`
 	MaxSandboxMemoryMB  int `json:"max_sandbox_memory_mb"`
@@ -185,6 +186,7 @@ type Environment struct {
 type SourceType string
 
 const (
+	SourceStatic   SourceType = "static"
 	SourceGit      SourceType = "git"
 	SourceImage    SourceType = "image"
 	SourceCompose  SourceType = "compose"  // P2: one service of a compose file
@@ -337,40 +339,40 @@ type Service struct {
 	// DNSLabel is allocated by the store and never changes with display names or slugs.
 	DNSLabel string `json:"-"`
 	// OwnerServiceID is set at creation for resources deleted with their owning service.
-	OwnerServiceID string      `json:"owner_service_id,omitempty"`
-	ID             string      `json:"id"`
-	OrgID          string      `json:"org_id"`
-	ProjectID      string      `json:"project_id"`
-	Slug           string      `json:"slug"`
-	Name           string      `json:"name"`
-	Source         Source      `json:"source"`
+	OwnerServiceID string        `json:"owner_service_id,omitempty"`
+	ID             string        `json:"id"`
+	OrgID          string        `json:"org_id"`
+	ProjectID      string        `json:"project_id"`
+	Slug           string        `json:"slug"`
+	Name           string        `json:"name"`
+	Source         Source        `json:"source"`
 	Kind           ServiceKind   `json:"kind"` // http (default) | grpc | background | static
 	Static         *StaticConfig `json:"static,omitempty"`
 	Port           int           `json:"port"` // container port; 0 = not exposed (worker / internal / static)
 	// ExtraPorts lists up to 4 additional internal container ports published on the backend
 	// address (e.g. OTLP 4317/4318 on a Grafana LGTM/Jaeger/VictoriaTraces service).
-	ExtraPorts     []int         `json:"extra_ports,omitempty"`
-	Public         bool        `json:"public"`
-	Replicas       int         `json:"replicas"`
+	ExtraPorts []int `json:"extra_ports,omitempty"`
+	Public     bool  `json:"public"`
+	Replicas   int   `json:"replicas"`
 	// Autoscale, when set, moves Replicas between its bounds in production (autoscale.go).
 	Autoscale *Autoscale `json:"autoscale,omitempty"`
 	// OTel configures OpenTelemetry ingestion and env injection (docs/proposals/service-otel.md).
-	OTel     *ServiceOTel `json:"otel,omitempty"`
-	Strategy Strategy     `json:"strategy"`
-	Canary    int         `json:"canary_percent,omitempty"`
-	Health    HealthCheck `json:"health"`
-	Resources Resources   `json:"resources"`
-	DrainSecs int         `json:"drain_seconds"`
-	StopGrace int         `json:"stop_grace_seconds"`
-	Command   []string    `json:"command,omitempty"`
+	OTel      *ServiceOTel `json:"otel,omitempty"`
+	Strategy  Strategy     `json:"strategy"`
+	Canary    int          `json:"canary_percent,omitempty"`
+	Health    HealthCheck  `json:"health"`
+	Resources Resources    `json:"resources"`
+	DrainSecs int          `json:"drain_seconds"`
+	StopGrace int          `json:"stop_grace_seconds"`
+	Command   []string     `json:"command,omitempty"`
 	// User is the container's run-as user: uid[:gid] or names the image defines (core.ValidRunUser).
 	// Empty runs the image's USER.
-	User      string      `json:"user,omitempty"`
+	User string `json:"user,omitempty"`
 	// Entrypoint is the container's entrypoint as an argv (never a shell string); Command is its
 	// arguments. Empty: the image's entrypoint and, without a Command, its default command.
 	Entrypoint []string `json:"entrypoint,omitempty"`
-	Stateful  bool        `json:"stateful"` // forces recreate, never two copies
-	Volumes   []Volume    `json:"volumes,omitempty"`
+	Stateful   bool     `json:"stateful"` // forces recreate, never two copies
+	Volumes    []Volume `json:"volumes,omitempty"`
 	// VolumeOverlap: the app tolerates two copies mounting its volumes at the same time (uploads,
 	// caches), so it deploys without downtime instead of as a stateful recreate. Every copy still
 	// runs on the node that holds the volumes. Never allowed for database services.
@@ -616,7 +618,8 @@ type Deployment struct {
 	EnvironmentID string       `json:"environment_id"`
 	Status        DeployStatus `json:"status"`
 	// Trigger: manual | push | pr | rollback | promote | webhook | config | wake | migrate |
-	// scale. IsRelease (release.go) says which of them release policies apply to.
+	// scale | resume | restart-retry | upload | cli | mcp | fork | sandbox.
+	// See IsRelease for policy checks.
 	Trigger       string `json:"trigger"`
 	CommitSHA     string `json:"commit_sha,omitempty"`
 	CommitMessage string `json:"commit_message,omitempty"`

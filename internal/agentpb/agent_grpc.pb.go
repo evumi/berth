@@ -134,6 +134,7 @@ const (
 	AgentService_FetchImport_FullMethodName        = "/berth.agent.v1.AgentService/FetchImport"
 	AgentService_UploadStaticBundle_FullMethodName = "/berth.agent.v1.AgentService/UploadStaticBundle"
 	AgentService_FetchStaticBundle_FullMethodName  = "/berth.agent.v1.AgentService/FetchStaticBundle"
+	AgentService_ArtifactState_FullMethodName      = "/berth.agent.v1.AgentService/ArtifactState"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -161,6 +162,8 @@ type AgentServiceClient interface {
 	// Separate HTTP/2 streams so bulk bytes never block the Connect control stream.
 	UploadStaticBundle(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[StaticBundleChunk, StaticBundleAck], error)
 	FetchStaticBundle(ctx context.Context, in *FetchStaticBundleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StaticBundleChunk], error)
+	// Ingress-only access to a live artifact's project KV. No KV credentials leave the panel.
+	ArtifactState(ctx context.Context, in *ArtifactStateRequest, opts ...grpc.CallOption) (*ArtifactStateResponse, error)
 }
 
 type agentServiceClient struct {
@@ -277,6 +280,16 @@ func (c *agentServiceClient) FetchStaticBundle(ctx context.Context, in *FetchSta
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_FetchStaticBundleClient = grpc.ServerStreamingClient[StaticBundleChunk]
 
+func (c *agentServiceClient) ArtifactState(ctx context.Context, in *ArtifactStateRequest, opts ...grpc.CallOption) (*ArtifactStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ArtifactStateResponse)
+	err := c.cc.Invoke(ctx, AgentService_ArtifactState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -302,6 +315,8 @@ type AgentServiceServer interface {
 	// Separate HTTP/2 streams so bulk bytes never block the Connect control stream.
 	UploadStaticBundle(grpc.ClientStreamingServer[StaticBundleChunk, StaticBundleAck]) error
 	FetchStaticBundle(*FetchStaticBundleRequest, grpc.ServerStreamingServer[StaticBundleChunk]) error
+	// Ingress-only access to a live artifact's project KV. No KV credentials leave the panel.
+	ArtifactState(context.Context, *ArtifactStateRequest) (*ArtifactStateResponse, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -332,6 +347,9 @@ func (UnimplementedAgentServiceServer) UploadStaticBundle(grpc.ClientStreamingSe
 }
 func (UnimplementedAgentServiceServer) FetchStaticBundle(*FetchStaticBundleRequest, grpc.ServerStreamingServer[StaticBundleChunk]) error {
 	return status.Errorf(codes.Unimplemented, "method FetchStaticBundle not implemented")
+}
+func (UnimplementedAgentServiceServer) ArtifactState(context.Context, *ArtifactStateRequest) (*ArtifactStateResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ArtifactState not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -426,6 +444,24 @@ func _AgentService_FetchStaticBundle_Handler(srv interface{}, stream grpc.Server
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_FetchStaticBundleServer = grpc.ServerStreamingServer[StaticBundleChunk]
 
+func _AgentService_ArtifactState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ArtifactStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).ArtifactState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_ArtifactState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).ArtifactState(ctx, req.(*ArtifactStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -436,6 +472,10 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Renew",
 			Handler:    _AgentService_Renew_Handler,
+		},
+		{
+			MethodName: "ArtifactState",
+			Handler:    _AgentService_ArtifactState_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

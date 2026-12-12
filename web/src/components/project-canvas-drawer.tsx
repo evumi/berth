@@ -37,7 +37,9 @@ import {
 } from '@/lib/project-topology'
 import type { AddServiceDependencyInput, Environment, LogLine, ServiceWithStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { localeFor, useLang } from '@/i18n'
+import { SourceLine } from './source'
+import { StaticSummary } from './static-site/workbench'
+import { localeFor, useLang, useT } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { CopyButton, Dot } from './common'
 import { Button } from './ui/button'
@@ -103,7 +105,9 @@ export function ProjectCanvasDrawer({
   const svc = node.service
   const svcId = svc?.id
   const envId = env?.id
-  const isServiceNode = !!svc
+  const t = useT()
+  const isStatic = svc?.kind === 'static'
+  const isServiceNode = !!svc && !isStatic
   const isDbService = svc?.source.type === 'database'
   const isD2 = node.kind === 'd2'
   const isPlainDb = node.kind === 'database'
@@ -438,6 +442,7 @@ export function ProjectCanvasDrawer({
               <Dot tone={statusTone} />
               {statusText}
             </span>
+            {isStatic && <StaticSummary status={node.envStatus} />}
             {isServiceNode && (
               <span className="font-mono text-description">{ct.status.replicas(node.replicas)}</span>
             )}
@@ -456,7 +461,7 @@ export function ProjectCanvasDrawer({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-description">
-            <span>{node.subtitle}</span>
+            {isStatic ? <SourceLine source={svc.source} kind={svc.kind} /> : <span>{node.subtitle}</span>}
             {tab === 'logs' && firstTs && <span>{ct.drawer.since(firstTs)}</span>}
             {tab === 'logs' && hasLiveDeployment && <span className="tabular-nums">{ct.drawer.lines(visibleLines.length)}</span>}
           </div>
@@ -628,7 +633,7 @@ export function ProjectCanvasDrawer({
           {/* Core Details */}
           <section className="space-y-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-description">
-              {isServiceNode ? ct.drawer.overview.details : ct.drawer.overview.capabilityStatus}
+              {svc ? ct.drawer.overview.details : ct.drawer.overview.capabilityStatus}
             </h3>
             <dl className="divide-y divide-border-light rounded-lg border border-border-light bg-bg/50 text-xs">
               {node.internalHost && (
@@ -873,13 +878,13 @@ export function ProjectCanvasDrawer({
                   icon={Rocket}
                   label={ct.drawer.overview.deployments}
                 />
-                <QuickNavLink
+                {(!isStatic || svc.source.repo_url) && <QuickNavLink
                   to="/o/$org/services/$service/variables"
                   params={{ org, service: svc.id }}
                   search={envSearch}
                   icon={SlidersHorizontal}
                   label={ct.drawer.overview.variables}
-                />
+                />}
                 {isDbService ? (
                   <>
                     {canDataBrowser && (
@@ -920,11 +925,11 @@ export function ProjectCanvasDrawer({
                   </>
                 )}
                 <QuickNavLink
-                  to="/o/$org/services/$service/metrics"
+                  to={isStatic ? "/o/$org/services/$service/logs" : "/o/$org/services/$service/metrics"}
                   params={{ org, service: svc.id }}
                   search={envSearch}
                   icon={ChartNoAxesCombined}
-                  label={ct.drawer.overview.metrics}
+                  label={isStatic ? t.staticSite.workbench.logs : ct.drawer.overview.metrics}
                 />
                 <QuickNavLink
                   to="/o/$org/services/$service/settings"

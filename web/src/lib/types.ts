@@ -30,6 +30,7 @@ export interface Org {
   name: string
   created_at: string
   max_services: number
+  max_static_sites?: number
   max_memory_mb: number
   max_cpu_milli: number
   max_previews: number
@@ -46,6 +47,7 @@ export interface Org {
 export type QuotaLimits = Pick<
   Org,
   | 'max_services'
+  | 'max_static_sites'
   | 'max_memory_mb'
   | 'max_cpu_milli'
   | 'max_previews'
@@ -84,6 +86,7 @@ export interface OrgQuota {
   defaults: QuotaLimits
   usage: ResourceAmounts & {
     services: number
+    static_sites?: number
     previews: number
     cpu_request_milli: number
     static_bytes?: number
@@ -244,7 +247,7 @@ export interface Environment {
   url?: string
 }
 
-export type SourceType = 'git' | 'image' | 'compose' | 'database' | 'worker'
+export type SourceType = 'static' | 'git' | 'image' | 'compose' | 'database' | 'worker'
 export type Strategy = 'bluegreen' | 'rolling' | 'canary' | 'recreate'
 
 export interface Source {
@@ -285,13 +288,64 @@ export interface StaticHeader {
   headers: Record<string, string>
 }
 
+export type ArtifactKind = 'site' | 'doc' | 'slides' | 'data' | 'diagram' | 'gallery'
+
+export interface StaticProxyRoute {
+  prefix: string
+  service_id: string
+  strip_prefix?: boolean
+}
+
+export interface ArtifactDiffFile {
+  path: string
+  before_size?: number
+  after_size?: number
+  before_sha256?: string
+  after_sha256?: string
+  text: boolean
+}
+
+export type ArtifactDiff = Record<'added' | 'removed' | 'modified' | 'unchanged', ArtifactDiffFile[]>
+export type ArtifactPublish = Deployment & { deployment_id: string; url?: string; unchanged?: boolean }
+
+export interface ArtifactTraffic {
+  requests: number
+  visitors: number
+  bytes: number
+  status_2xx: number
+  status_4xx: number
+  status_5xx: number
+  sparkline: number[]
+}
+
+export interface ArtifactItem extends ServiceWithStatus {
+  traffic: ArtifactTraffic
+  evumi: { tracked: boolean; bound: boolean; collecting: boolean }
+}
+
+export interface ArtifactList {
+  items: ArtifactItem[]
+  evumi_available: boolean
+}
+
 export interface StaticConfig {
+  auto_evumi?: boolean | null
+  artifact_kind?: ArtifactKind | ''
+  title?: string
+  description?: string
+  tags?: string[]
+  proxy_routes?: StaticProxyRoute[]
+  state_enabled?: boolean
+  state_public_write?: boolean
   /** Relative publish dir; empty string or omitted defers to berth.json or defaults to 'dist'. */
   output_dir?: string
   build_command?: string[]
   spa_fallback: boolean
   clean_urls: boolean
   not_found_page: string
+  directory_listing?: boolean
+  auto_viewer?: boolean
+  expires_at?: string | null
   redirects?: StaticRedirect[]
   headers?: StaticHeader[]
   /** Optional per-service override: '' inherits org/platform default. */
@@ -300,6 +354,27 @@ export interface StaticConfig {
   storage_bucket?: string
   /** Request-only flag: auto-enable project VaultS3 & create/bind bucket on save. */
   auto_enable_storage?: boolean
+}
+
+export interface StaticManifest {
+  deployment_id: string
+  sha256: string
+  size_bytes: number
+  file_count: number
+  raw_bytes: number
+  backend: StaticStorageBackend
+  files: {
+    path: string
+    content_type: string
+    size: number
+    br_size?: number
+    gz_size?: number
+    sha256: string
+    etag: string
+    immutable?: boolean
+  }[]
+  redirects?: StaticRedirect[]
+  headers?: StaticHeader[]
 }
 
 export interface StaticStoragePrepareResult {
@@ -780,6 +855,8 @@ export interface ServiceEnvStatus {
   awaiting_approval?: boolean
   deployment_id?: string
   live_deployment_id?: string
+  static_file_count?: number
+  static_bundle_size?: number
   /** Current availability, independent of the last deployment outcome. */
   runtime_status?: 'unhealthy' | 'degraded'
   /** When the latest deployment finished (or was created, while it runs). */
@@ -897,6 +974,11 @@ export interface Deployment {
   static_bundle_size?: number
   static_file_count?: number
   static_storage_backend?: StaticStorageBackend
+}
+
+// A snapshot can be published directly even when the service also has a Git source.
+export function isDirectStatic(dep: Pick<Deployment, 'trigger' | 'rollback_of'>): boolean {
+  return !!dep.rollback_of || ['static_upload', 'upload', 'mcp', 'cli', 'fork', 'sandbox', 'rollback'].includes(dep.trigger)
 }
 
 export interface DeployEvent {

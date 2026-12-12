@@ -20,6 +20,9 @@ import (
 const (
 	analyticsScriptPath = "/_berth/a/script.js"
 	analyticsEventPath  = "/_berth/a/event"
+	// Generated pages share the first-party proxy with ordinary HTML.
+	artifactAnalyticsScriptPath = "/_berth/a.js"
+	artifactAnalyticsEventPath  = "/_berth/a/e"
 
 	analyticsScriptTTL  = time.Hour
 	analyticsRetryAfter = time.Minute // after a failed script fetch
@@ -211,7 +214,7 @@ func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostE
 		return
 	}
 	switch r.URL.Path {
-	case analyticsScriptPath:
+	case analyticsScriptPath, artifactAnalyticsScriptPath:
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -226,7 +229,7 @@ func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostE
 		w.Header().Set("Content-Type", ctype)
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
-	case analyticsEventPath:
+	case analyticsEventPath, artifactAnalyticsEventPath:
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", "POST")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

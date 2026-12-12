@@ -289,14 +289,28 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if ident.Ingress {
 		cfg.EdgeLogs = edgelog.New()
 	}
-	var fetchStatic atomic.Pointer[func(ctx context.Context, bundleID, expectedSHA256, destPath string) error]
+	// Edge can adopt a listener before the authenticated panel client exists.
+	var staticDispatcher atomic.Pointer[dispatcher]
 	if cfg.FetchStatic == nil {
 		cfg.FetchStatic = func(ctx context.Context, bundleID, expectedSHA256, destPath string) error {
-			fn := fetchStatic.Load()
-			if fn == nil || *fn == nil {
+			d := staticDispatcher.Load()
+			if d == nil {
 				return errors.New("panel connection unavailable")
 			}
-			return (*fn)(ctx, bundleID, expectedSHA256, destPath)
+			return d.fetchStaticBundleByID(ctx, bundleID, expectedSHA256, destPath)
+		}
+	}
+	if cfg.ArtifactState == nil {
+		cfg.ArtifactState = func(ctx context.Context, req *agentpb.ArtifactStateRequest) (*agentpb.ArtifactStateResponse, error) {
+			d := staticDispatcher.Load()
+			if d == nil {
+				return nil, errors.New("panel connection unavailable")
+			}
+			client, err := d.staticClient()
+			if err != nil {
+				return nil, err
+			}
+			return client.ArtifactState(ctx, req)
 		}
 	}
 	edgeRun := startEdgeWith(ctx, cfg, ident.NodeID, ident.Ingress, routes, deps.EdgeListen, deps.EdgeListenRetry)
@@ -543,10 +557,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}
 		return agentpb.NewAgentServiceClient(cc), nil
 	}
-	recoveryFn := func(rctx context.Context, bundleID, expectedSHA256, destPath string) error {
-		return a.disp.fetchStaticBundleByID(rctx, bundleID, expectedSHA256, destPath)
-	}
-	fetchStatic.Store(&recoveryFn)
+	staticDispatcher.Store(a.disp)
 	if sb, ok := a.disp.builder.(interface {
 		SetStaticUploader(func(ctx context.Context, target *agentpb.StaticBundleTarget, bundlePath, sha256 string) error)
 	}); ok {
@@ -1026,6 +1037,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		WafRateLimit:            true,
 		EdgeStorage:             true,
 		StaticEdge:              true,
+		StaticWaiting:           true,
 		StaticBuild:             a.disp.builder != nil,
 		Moe:                     true,
 		Otel:                    true,

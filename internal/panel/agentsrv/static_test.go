@@ -76,13 +76,13 @@ func TestStaticCapabilitiesAndSendGuards(t *testing.T) {
 	waitFor(t, "disconnected", func() bool { return !h.srv.Registry().Connected(e.id) })
 
 	// Reconnect WITH StaticEdge and StaticBuild.
-	a2, err := h.connect(e, &agentpb.Hello{StaticEdge: true, StaticBuild: true})
+	a2, err := h.connect(e, &agentpb.Hello{StaticEdge: true, StaticBuild: true, StaticWaiting: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a2.cancel()
 	waitFor(t, "static caps", func() bool {
-		return h.srv.Registry().SupportsStaticEdge(e.id) && h.srv.Registry().SupportsStaticBuild(e.id)
+		return h.srv.Registry().Capabilities(e.id).StaticWaiting && h.srv.Registry().SupportsStaticEdge(e.id) && h.srv.Registry().SupportsStaticBuild(e.id)
 	})
 }
 

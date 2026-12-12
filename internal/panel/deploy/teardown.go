@@ -207,6 +207,11 @@ func (o *Orchestrator) DeleteProject(ctx context.Context, orgID, projectID strin
 // returned instances (stopTornDown). It returns the nodes that ran something of it; volNodes
 // collects every node a volume removal was queued on (finishTeardown flushes them all).
 func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, svc *core.Service, envs []core.Environment, rep *core.TeardownReport, volNodes map[string]bool) (map[string]bool, []core.Instance, error) {
+	if svc.Kind == core.ServiceKindStatic {
+		if err := detachStaticAnalytics(ctx, os, svc.ID, envs); err != nil {
+			return nil, nil, err
+		}
+	}
 	if a, err := os.ExternalAccess(ctx, svc.ID); err == nil && a.Enabled && a.Port > 0 {
 		rep.ExternalPorts = append(rep.ExternalPorts, a.Port)
 	}

@@ -77,6 +77,7 @@ func run() error {
 	publicIP := flag.String("public-ip", "127.0.0.1", "public IP for sslip.io names")
 	var seed seeds
 	flag.Var(&seed, "seed-user", "email:password of an extra user, created right after /setup succeeds (repeatable)")
+	staticFixtures := flag.Bool("static-fixtures", false, "run the deployment orchestrator with a simulated static ingress for browser tests")
 	devFixtures := flag.Bool("dev-fixtures", false, "serve POST /__dev/fixtures, which seeds nodes, previews and a live deployment for UI tests")
 	fakeGitHub := flag.Bool("fake-github", false, "serve a fake GitHub under /__github and use it for the GitHub App (create, install, authorize)")
 	githubURL := flag.String("github-url", "", "GitHub API and web URL to use instead (e.g. a local emulator); empty without --fake-github: no GitHub")
@@ -160,6 +161,13 @@ func run() error {
 	}
 	if ghDeps != nil {
 		ghDeps(&deps)
+	}
+	if *staticFixtures {
+		stop, err := startStaticFixtures(&deps, dir, box)
+		if err != nil {
+			return err
+		}
+		defer stop()
 	}
 	apiH := api.New(deps)
 	var ui http.Handler = webui.Handler()

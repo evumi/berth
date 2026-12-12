@@ -34,8 +34,8 @@ func (s *orgStore) Get(ctx context.Context) (*core.Org, error) {
 }
 
 func (s *orgStore) UpdateQuotas(ctx context.Context, o *core.Org) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, max_static_mb = ?, max_public_ports = ?, max_sandboxes = ?, max_sandbox_cpu_milli = ?, max_sandbox_memory_mb = ?, max_paused_sandboxes = ?, max_sandbox_storage_gb = ?, terminal_for_members = ? WHERE id = ?`,
-		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB, o.MaxPublicPorts, o.MaxSandboxes, o.MaxSandboxCPUMilli, o.MaxSandboxMemoryMB, o.MaxPausedSandboxes, o.MaxSandboxStorageGB, o.TerminalForMembers, s.org)
+	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, max_static_sites = ?, max_static_mb = ?, max_public_ports = ?, max_sandboxes = ?, max_sandbox_cpu_milli = ?, max_sandbox_memory_mb = ?, max_paused_sandboxes = ?, max_sandbox_storage_gb = ?, terminal_for_members = ? WHERE id = ?`,
+		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticSites, o.MaxStaticMB, o.MaxPublicPorts, o.MaxSandboxes, o.MaxSandboxCPUMilli, o.MaxSandboxMemoryMB, o.MaxPausedSandboxes, o.MaxSandboxStorageGB, o.TerminalForMembers, s.org)
 	return affected(res, err, "org")
 }
 
@@ -61,6 +61,9 @@ func (s *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	}
 	if u.MaxPreviews != nil {
 		add("max_previews", *u.MaxPreviews)
+	}
+	if u.MaxStaticSites != nil {
+		add("max_static_sites", *u.MaxStaticSites)
 	}
 	if u.MaxStaticMB != nil {
 		add("max_static_mb", *u.MaxStaticMB)
@@ -695,10 +698,11 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, git_connection_id = ?, git_repo_id = ?, port = ?, extra_ports = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, otel = ?, static_config = ?, run_user = ?, entrypoint = ? WHERE org_id = ? AND id = ?`,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, otel = ?, static_config = ?,
+		static_expired_at = CASE WHEN static_expired_at = ? THEN static_expired_at END, run_user = ?, entrypoint = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID, v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), staticConfigCol(v.Static), v.User, jsonCol(v.Entrypoint), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), staticConfigCol(v.Static), staticDeadline(v), v.User, jsonCol(v.Entrypoint), s.org, v.ID)
 	return affected(res, err, "service")
 }
 
@@ -735,7 +739,11 @@ func (s *orgStore) MarkServiceDeleting(ctx context.Context, id string) error {
 }
 
 func (s *orgStore) SetServicePaused(ctx context.Context, id string, at time.Time) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET paused_at = ? WHERE org_id = ? AND id = ?`, ts(at), s.org, id)
+	q := `UPDATE services SET paused_at = ?`
+	if at.IsZero() {
+		q += `, static_expired_at = NULL`
+	}
+	res, err := s.d.q.ExecContext(ctx, q+` WHERE org_id = ? AND id = ?`, ts(at), s.org, id)
 	return affected(res, err, "service")
 }
 
@@ -1239,24 +1247,24 @@ func (s *orgStore) LiveDeployment(ctx context.Context, serviceID, environmentID 
 const projectServices = `service_id IN (SELECT id FROM services WHERE org_id = ? AND project_id = ?)`
 
 func (s *orgStore) ProjectLatestDeployments(ctx context.Context, projectID string) ([]core.Deployment, error) {
-	return s.newestDeployments(ctx, projectID, "")
+	return s.newestDeployments(ctx, "s.project_id = ?", "", s.org, projectID)
 }
 
 func (s *orgStore) ProjectLiveDeployments(ctx context.Context, projectID string) ([]core.Deployment, error) {
-	return s.newestDeployments(ctx, projectID, ` AND d.status = 'live'`)
+	return s.newestDeployments(ctx, "s.project_id = ?", ` AND d.status = 'live'`, s.org, projectID)
 }
 
 // newestDeployments picks the newest deployment per (service, environment) in the order of
 // Deployments and LiveDeployment (created_at, then insertion). Deployments are never pruned,
 // so each pair is one seek on deployments_org rather than a ranking of the whole history.
-func (s *orgStore) newestDeployments(ctx context.Context, projectID, filter string) ([]core.Deployment, error) {
+func (s *orgStore) newestDeployments(ctx context.Context, scope, filter string, args ...any) ([]core.Deployment, error) {
 	rows, err := s.d.q.QueryContext(ctx, `SELECT `+deploymentCols+` FROM deployments WHERE rowid IN (
 		SELECT (SELECT d.rowid FROM deployments d
 			WHERE d.org_id = s.org_id AND d.service_id = s.id AND d.environment_id = e.id`+filter+`
 			ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1)
 		FROM services s JOIN environments e ON e.org_id = s.org_id AND e.project_id = s.project_id
-		WHERE s.org_id = ? AND s.project_id = ?
-	) ORDER BY service_id, environment_id`, s.org, projectID)
+		WHERE s.org_id = ? AND `+scope+`
+	) ORDER BY service_id, environment_id`, args...)
 	if err != nil {
 		return nil, err
 	}

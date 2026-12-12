@@ -7,6 +7,8 @@ var coreCases = []specCase{
 
 	{spec: "org get", args: []string{"org", "get", "--org", "org_1"}, method: "GET", uri: org + "/"},
 	{spec: "org quota", args: []string{"org", "quota", "--org", "org_1"}, method: "GET", uri: org + "/quota"},
+	{spec: "org update", args: []string{"org", "update", "--org", "org_1", "--max-services", "0", "--max-static-sites", "42", "--max-static-mb", "512"}, method: "PATCH", uri: org + "/", body: `{"max_services":0,"max_static_sites":42,"max_static_mb":512}`},
+	{spec: "org update", args: []string{"org", "update", "--org", "org_1", "--max-static-sites", "0", "--max-static-mb", "0"}, method: "PATCH", uri: org + "/", body: `{"max_static_sites":0,"max_static_mb":0}`},
 	{spec: "org update", args: []string{"org", "update", "--org", "org_1", "--name", "Acme", "--max-memory-mb", "8192", "--terminal-for-members=false"}, method: "PATCH", uri: org + "/", body: `{"name":"Acme","max_memory_mb":8192,"terminal_for_members":false}`},
 	{spec: "org update", args: []string{"org", "update", "--org", "org_1", "--max-sandboxes", "20", "--max-sandbox-cpu-milli", "16000", "--max-sandbox-memory-mb", "16384"}, method: "PATCH", uri: org + "/", body: `{"max_sandboxes":20,"max_sandbox_cpu_milli":16000,"max_sandbox_memory_mb":16384}`},
 	{spec: "org members", args: []string{"org", "members", "--org", "org_1"}, method: "GET", uri: org + "/members"},

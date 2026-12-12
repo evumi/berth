@@ -63,6 +63,12 @@ func (s *server) releaseGuard(r *http.Request, os store.OrgStore, d *core.Deploy
 	if err != nil {
 		return err
 	}
+	return s.guardReleaseTarget(r, os, d, svc, env)
+}
+
+// A fork or a sandbox publish may create its service atomically with the first deployment.
+func (s *server) guardReleaseTarget(r *http.Request, os store.OrgStore, d *core.Deployment, svc *core.Service, env *core.Environment) error {
+	ctx := r.Context()
 	// An inbound script webhook has no member behind it; like a push, it is automation the
 	// owners set up, and the freeze and the approvals still apply to it.
 	m := membership(r)

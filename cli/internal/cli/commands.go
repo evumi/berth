@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -73,8 +74,10 @@ type invocation struct {
 	table                     bool
 	wait                      bool
 	// static site direct upload flags (`berth deploy --dir`)
-	staticDir     string
-	staticMessage string
+	staticDir                string
+	staticMessage            string
+	patchFiles, patchDeletes []string
+	noWait, asJSON           bool
 }
 
 // bind declares the spec's flags on fs and returns the invocation that reads them.
@@ -101,6 +104,13 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 				declare(p.Name, p.Usage, p.EnvDefault)
 			}
 		case catalog.InBody:
+			if s.name == "static patch" && p.Name == "delete" {
+				fs.Func("delete", "Path to remove (repeatable)", func(path string) error {
+					in.patchDeletes = append(in.patchDeletes, path)
+					return nil
+				})
+				continue
+			}
 			if declared[p.Name] {
 				panic("duplicate flag " + p.Name + " in " + s.name)
 			}
@@ -147,10 +157,23 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 		}
 	}
 	if s.wait {
-		fs.BoolVar(&in.wait, "wait", false, "Follow the build log on stderr and exit non-zero unless the deployment goes live")
+		fs.BoolVar(&in.wait, "wait", s.name == "static patch", "Follow the build log on stderr and exit non-zero unless the deployment goes live")
+	}
+	if s.name == "static patch" {
+		fs.Func("file", "Add or replace path=localfile (repeatable)", func(value string) error {
+			in.patchFiles = append(in.patchFiles, value)
+			return nil
+		})
+		fs.StringVar(in.strs["message"], "m", "", "Deployment note")
+		fs.BoolVar(&in.noWait, "no-wait", false, "Return the accepted deployment immediately")
+		fs.BoolVar(&in.asJSON, "json", false, "Print deployment JSON instead of the live URL")
+	}
+	if s.name == "sandbox publish-static" {
+		fs.StringVar(in.strs["project-id"], "project", "", "Destination project ID")
+		fs.StringVar(in.strs["service-id"], "service", "", "Existing static service ID")
 	}
 	if s.name == "deployment create" {
-		fs.StringVar(&in.staticDir, "dir", "", "Local directory to package and upload directly to a static site (respects .berthignore)")
+		fs.StringVar(&in.staticDir, "dir", "", "Static site directory (respects .berthignore), archive or single file")
 		fs.StringVar(&in.staticMessage, "message", "", "Optional message for a --dir static upload deployment")
 	}
 	return in
@@ -180,6 +203,12 @@ func (in *invocation) args() catalog.Args {
 	args := catalog.Args{}
 	for _, p := range in.spec.cmd.Params {
 		if _, done := args[p.Name]; done {
+			continue
+		}
+		if in.spec.name == "static patch" && p.Name == "delete" {
+			if in.patchDeletes != nil {
+				args[p.Name] = in.patchDeletes
+			}
 			continue
 		}
 		if p.File {
@@ -213,6 +242,9 @@ func (in *invocation) args() catalog.Args {
 func (in *invocation) loader(flag, path string) catalog.Loader {
 	switch flag {
 	case catalog.DataFileFlag:
+		if in.spec.name == "static publish-files" || in.spec.name == "static patch" {
+			return func() (any, error) { return readJSONFileLimit(path, 16) }
+		}
 		return func() (any, error) { return readJSONFile(path) }
 	case "file":
 		if in.spec.name == "org import" {
@@ -246,6 +278,12 @@ func (in *invocation) loader(flag, path string) catalog.Loader {
 
 // given reports whether a flag was typed, or filled from its BERTH_* environment default.
 func (in *invocation) given(flag string) bool {
+	if in.spec.name == "sandbox publish-static" && (flag == "project-id" || flag == "service-id") && in.set[strings.TrimSuffix(flag, "-id")] {
+		return true
+	}
+	if in.spec.name == "static patch" && flag == "message" && in.set["m"] {
+		return true
+	}
 	if in.set[flag] {
 		return true
 	}
@@ -268,7 +306,8 @@ func (in *invocation) url() string {
 	return in.path + "?" + in.query.Encode()
 }
 
-func readJSONFile(p string) ([]byte, error) {
+func readJSONFile(p string) ([]byte, error) { return readJSONFileLimit(p, 12) }
+func readJSONFileLimit(p string, mb int) ([]byte, error) {
 	var r io.Reader
 	if p == "-" {
 		r = os.Stdin
@@ -280,12 +319,12 @@ func readJSONFile(p string) ([]byte, error) {
 		defer f.Close()
 		r = f
 	}
-	b, err := io.ReadAll(io.LimitReader(r, (12<<20)+1))
+	b, err := io.ReadAll(io.LimitReader(r, (int64(mb)<<20)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(b) > 12<<20 || !json.Valid(b) {
-		return nil, errors.New("request body must be valid JSON up to 12 MiB")
+	if len(b) > mb<<20 || !json.Valid(b) {
+		return nil, fmt.Errorf("request body must be valid JSON up to %d MiB", mb)
 	}
 	return b, nil
 }
@@ -368,6 +407,9 @@ func (r *registry) nouns() []string {
 
 // help lists every command of a noun, or the nouns when noun is "".
 func (r *registry) help(w io.Writer, noun string) error {
+	if noun == "publish" {
+		return publishCommand(context.Background(), []string{"--help"}, w, w)
+	}
 	if noun == "panel" {
 		fmt.Fprint(w, panelHelp)
 		return nil
@@ -386,6 +428,9 @@ func (r *registry) help(w io.Writer, noun string) error {
 		return fmt.Errorf("unknown command group %q; run berth help", noun)
 	}
 	fmt.Fprintf(w, "berth %s: %s\n\n", noun, nounUse[noun])
+	if noun == "static" {
+		fmt.Fprintln(w, "  static publish <file-or-dir>       Alias of berth publish (see berth help publish)")
+	}
 	for _, s := range specs {
 		fmt.Fprintf(w, "  %-34s %s\n", s.name, s.cmd.Use)
 		fmt.Fprintln(w, helpLines(s))
@@ -421,6 +466,9 @@ func helpLines(s *spec) string {
 		if strings.Contains(s.cmd.Path, "{instance}") {
 			flags = append(flags, "[--service]", "[--env]")
 		}
+	}
+	if s.name == "static patch" {
+		flags = append(flags, "[--file path=localfile ...]", "[--no-wait]", "[--json]")
 	}
 	if s.wait {
 		flags = append(flags, "[--wait]")

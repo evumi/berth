@@ -189,6 +189,9 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 	if svc.Deleting {
 		return nil, nil, fmt.Errorf("service %s is being deleted: %w", svc.ID, core.ErrNotFound)
 	}
+	if svc.StaticExpired(o.cfg.Now()) {
+		return nil, nil, fmt.Errorf("extend or clear the static site expiry before resuming: %w", core.ErrConflict)
+	}
 	if !svc.Paused {
 		return nil, nil, fmt.Errorf("the service is not paused: %w", core.ErrConflict)
 	}
@@ -207,7 +210,7 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 			continue // a sleeping or closed preview starts its services itself when it wakes
 		}
 		live, err := os.LiveDeployment(ctx, svc.ID, e.ID)
-		if errors.Is(err, core.ErrNotFound) || err == nil && live.Image == "" {
+		if errors.Is(err, core.ErrNotFound) || err == nil && live.Image == "" && live.StaticBundleID == "" {
 			continue
 		}
 		if err == nil {
@@ -217,7 +220,7 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 				RollbackOf: live.ID, CommitSHA: live.CommitSHA, CommitMessage: live.CommitMessage,
 			}
 			if err = os.CreateDeployment(ctx, d); err == nil {
-				o.event(ctx, os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to resume the service from the image of deployment %s.", live.ID))
+				o.event(ctx, os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to resume the service from deployment %s.", live.ID))
 				queued = append(queued, *d)
 				continue
 			}

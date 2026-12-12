@@ -84,7 +84,10 @@ test('dragging a public service card moves its domain pill by the same delta and
   await expect(webCard).toBeVisible()
   await expect(domainPill).toBeVisible()
 
-  // Wait for auto-fit layout to settle before recording initial boxes.
+  // The mock update banner shifts the canvas, and asynchronously discovered
+  // resource nodes trigger auto-fit. Wait for both before measuring the drag.
+  await expect(page.getByTestId('update-banner')).toBeVisible()
+  await expect(canvas.getByTestId('canvas-node-valkey')).toBeVisible()
   await expect.poll(async () => (await webCard.boundingBox())?.width ?? 0).toBeGreaterThan(100)
   const webBefore = (await webCard.boundingBox())!
   const domBefore = (await domainPill.boundingBox())!

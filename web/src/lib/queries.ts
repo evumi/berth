@@ -44,6 +44,7 @@ export const qk = {
   projectMembers: (org: string, p: string) => ['org', org, 'project', p, 'members'] as const,
   chatIdentities: ['account', 'chat-identities'] as const,
   audit: (org: string) => ['org', org, 'audit'] as const,
+  artifacts: (org: string, project?: string) => ['org', org, 'artifacts', ...(project ? [project] : [])] as const,
   projects: (org: string) => ['org', org, 'projects'] as const,
   project: (org: string, p: string) => ['org', org, 'project', p] as const,
   environments: (org: string, p: string) => ['org', org, 'project', p, 'environments'] as const,
@@ -197,6 +198,13 @@ export const q = {
   org: (org: string) => queryOptions({ queryKey: qk.org(org), queryFn: () => api.org(org) }),
   quota: (org: string) => queryOptions({ queryKey: qk.quota(org), queryFn: () => api.quota(org), refetchInterval: 15_000 }),
   members: (org: string) => queryOptions({ queryKey: qk.members(org), queryFn: () => api.members(org) }),
+  artifacts: (org: string, project?: string) =>
+    queryOptions({
+      queryKey: qk.artifacts(org, project),
+      queryFn: ({ signal }) => api.artifacts(org, project, signal),
+      // An upload may finish while the gallery is open, without a deployment stream.
+      refetchInterval: (query) => (servicesBusy(query.state.data?.items) ? 10_000 : 60_000),
+    }),
   projects: (org: string) => queryOptions({ queryKey: qk.projects(org), queryFn: () => api.projects(org), staleTime: 60_000 }),
   project: (org: string, p: string) =>
     queryOptions({ queryKey: qk.project(org, p), queryFn: () => api.project(org, p), staleTime: 60_000 }),

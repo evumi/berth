@@ -35,6 +35,7 @@ import (
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/capacity"
 	"github.com/evumi/berth/internal/panel/certs"
+	"github.com/evumi/berth/internal/panel/coldarchive"
 	projconfig "github.com/evumi/berth/internal/panel/config"
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/d2"
@@ -42,7 +43,6 @@ import (
 	"github.com/evumi/berth/internal/panel/dbingress"
 	"github.com/evumi/berth/internal/panel/demo"
 	"github.com/evumi/berth/internal/panel/deploy"
-	"github.com/evumi/berth/internal/panel/coldarchive"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/eastwest"
@@ -879,6 +879,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Log:     log.With("component", "staticstore"),
 	}, db, box, storageMgr)
 	defer staticMgr.Close()
+	srv.SetArtifactKV(capMgr)
 	srv.SetStaticBundleResolver(func(ctx context.Context, bundleID string) (io.ReadCloser, error) {
 		b, err := db.System().StaticBundleByID(ctx, bundleID)
 		if err != nil {
@@ -1428,6 +1429,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Telemetry:             telMgr,
 		ColdArchive:           coldMgr,
 		StaticStore:           staticMgr,
+		ExportArtifact:        srv.ExportSandboxArtifact,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
 		NodeS3Gateway:         reg,

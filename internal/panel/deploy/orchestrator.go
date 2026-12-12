@@ -433,7 +433,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(8)
+	rec.Add(9)
+	go func() { defer rec.Done(); o.staticExpiryLoop(ctx) }()
 	go func() { defer rec.Done(); o.migrationLoop(ctx) }()
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
 	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()

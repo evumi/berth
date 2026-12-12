@@ -297,30 +297,52 @@ func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 // PendingEdgeTraffic returns a merged copy of any unflushed hourly traffic buckets from
 // verified ingress nodes for a service in [from, to) so live API queries reflect the latest heartbeat.
 func (r *Registry) PendingEdgeTraffic(orgID, serviceID, environmentID string, from, to time.Time) []core.EdgeTrafficBucket {
-	if r == nil || r.metrics == nil {
+	return r.pendingEdgeTraffic(context.Background(), orgID, map[string]string{serviceID: environmentID}, from, to, true)
+}
+
+// PendingEdgeTrafficBatch checks ingress roles once, then snapshots all
+// requested service/environment pairs in a single pass over the accumulator.
+func (r *Registry) PendingEdgeTrafficBatch(ctx context.Context, orgID string, targets map[string]string, from, to time.Time) []core.EdgeTrafficBucket {
+	return r.pendingEdgeTraffic(ctx, orgID, targets, from, to, false)
+}
+
+func (r *Registry) pendingEdgeTraffic(ctx context.Context, orgID string, targets map[string]string, from, to time.Time, details bool) []core.EdgeTrafficBucket {
+	if r == nil || r.metrics == nil || orgID == "" || len(targets) == 0 || !from.Before(to) {
 		return nil
 	}
 	var ingress map[string]bool
 	if r.metrics.st != nil {
-		if nodes, err := r.metrics.st.System().ListNodes(context.Background()); err == nil {
-			ingress = make(map[string]bool, len(nodes))
-			for _, n := range nodes {
-				ingress[n.ID] = n.Ingress
-			}
+		nodes, err := r.metrics.st.System().ListNodes(ctx)
+		if err != nil {
+			return nil
+		}
+		ingress = make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			ingress[n.ID] = n.Ingress
 		}
 	}
 	fromU := from.UTC().Unix()
 	toU := to.UTC().Unix()
 	m := r.metrics
+	type serviceHour struct {
+		service string
+		hour    int64
+	}
+	byHour := map[serviceHour]core.EdgeTrafficBucket{}
 	m.mu.Lock()
-	byHour := map[int64]core.EdgeTrafficBucket{}
 	for k, b := range m.edgeTraffic {
 		if ingress != nil && !ingress[k.nodeID] {
 			continue
 		}
-		if k.orgID == orgID && k.svcID == serviceID && k.envID == environmentID && k.hourUnix >= fromU && k.hourUnix < toU {
-			if cur, ok := byHour[k.hourUnix]; ok {
-				byHour[k.hourUnix] = core.MergeEdgeTrafficBucket(cur, b)
+		if k.orgID == orgID && k.envID != "" && targets[k.svcID] == k.envID && k.hourUnix >= fromU && k.hourUnix < toU {
+			key := serviceHour{k.svcID, k.hourUnix}
+			if !details {
+				// Gallery reads never need paths, hosts or ingress node lists.
+				b.TopPages, b.BrokenLinks, b.TopReferrers = nil, nil, nil
+				b.StatusCodes, b.TopProbes, b.TopAssets, b.IngressNodes = nil, nil, nil, nil
+			}
+			if cur, ok := byHour[key]; ok {
+				byHour[key] = core.MergeEdgeTrafficBucket(cur, b)
 			} else {
 				cp := b
 				cp.VisitorHLL = append([]byte(nil), b.VisitorHLL...)
@@ -331,7 +353,7 @@ func (r *Registry) PendingEdgeTraffic(orgID, serviceID, environmentID string, fr
 				cp.TopProbes = append([]core.EdgeTrafficCount(nil), b.TopProbes...)
 				cp.TopAssets = append([]core.EdgeTrafficAsset(nil), b.TopAssets...)
 				cp.IngressNodes = append([]string(nil), b.IngressNodes...)
-				byHour[k.hourUnix] = cp
+				byHour[key] = cp
 			}
 		}
 	}
@@ -343,6 +365,11 @@ func (r *Registry) PendingEdgeTraffic(orgID, serviceID, environmentID string, fr
 	for _, b := range byHour {
 		out = append(out, b)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Hour.Before(out[j].Hour) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ServiceID != out[j].ServiceID {
+			return out[i].ServiceID < out[j].ServiceID
+		}
+		return out[i].Hour.Before(out[j].Hour)
+	})
 	return out
 }

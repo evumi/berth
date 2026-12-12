@@ -67,6 +67,7 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
   const { allocated: _allocated, available: _available, cpu_limit_milli: _limits, ...capacity } = snapshot.summary
   const defaults = {
     max_services: 50,
+    max_static_sites: 100,
     max_previews: 10,
     max_public_ports: 5,
     max_sandboxes: 10,
@@ -78,7 +79,7 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
   if (scenario === 'custom') { defaults.max_memory_mb = 6144; defaults.max_cpu_milli = 2750 }
   const services = F.services.filter((s) => s.org_id === org.id)
   const usage = services.reduce(
-    (u, s) => ({
+    (u, s) => s.kind === 'static' ? { ...u, static_sites: u.static_sites + 1 } : ({
       ...u,
       services: u.services + 1,
       cpu_request_milli: u.cpu_request_milli + Math.max(1, s.replicas) * cpuRequest(s.resources),
@@ -87,6 +88,7 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
     }),
     {
       services: 0,
+      static_sites: 0,
       cpu_request_milli: 0,
       cpu_milli: 0,
       memory_mb: 0,
@@ -104,6 +106,7 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
     capacity: { ...capacity, at: snapshot.at },
     limits: {
       max_services: org.max_services || defaults.max_services,
+      max_static_sites: org.max_static_sites || defaults.max_static_sites,
       max_previews: org.max_previews || defaults.max_previews,
       max_public_ports: org.max_public_ports || defaults.max_public_ports,
       max_sandboxes: org.max_sandboxes || defaults.max_sandboxes,

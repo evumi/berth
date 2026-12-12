@@ -855,6 +855,15 @@ func TestMainFeaturesRBACAndProjectIsolation(t *testing.T) {
 	scoped.must(404, "POST", o+"/services/"+staticB.ID+"/static-upload", nil, nil)
 	viewer.must(403, "POST", o+"/services/"+staticA.ID+"/static-upload", nil, nil)
 	projViewer.must(403, "POST", o+"/services/"+staticA.ID+"/static-upload", nil, nil)
+	scoped.must(404, "POST", o+"/services/"+staticB.ID+"/static-files", nil, nil)
+	scoped.must(404, "PATCH", o+"/services/"+staticB.ID+"/static-files", nil, nil)
+	scoped.must(404, "GET", o+"/services/"+staticB.ID+"/static-diff?from=a&to=b", nil, nil)
+	scoped.must(404, "POST", o+"/services/"+staticB.ID+"/static-fork", map[string]string{"name": "hidden"}, nil)
+	w.owner.must(404, "PATCH", o+"/services/"+staticA.ID, map[string]any{"static": map[string]any{
+		"proxy_routes": []core.StaticProxyRoute{{Prefix: "/api/", ServiceID: svcB.ID}},
+	}}, nil)
+	viewer.must(403, "POST", o+"/services/"+staticA.ID+"/static-files", nil, nil)
+	projViewer.must(403, "POST", o+"/services/"+staticA.ID+"/static-files", nil, nil)
 
 	// 3. Deploy hooks: selected_projects gets 404 on Project B; QA and viewers get 403 on write; scoped eng on Project A succeeds.
 	scoped.must(404, "GET", o+"/services/"+svcB.ID+"/deploy-hooks", nil, nil)

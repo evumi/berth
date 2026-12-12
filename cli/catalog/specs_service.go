@@ -86,7 +86,7 @@ var serviceSpecs = []*spec{
 		body: []field{str("prefix", "prefix", "Absolute path prefix (default the whole host)")}},
 	{name: "service public-ports", use: "Public TCP/UDP port exposure configuration and status for a service", method: "GET", path: svcP + "/public-ports", scope: "services:read"},
 	{name: "service public-ports-set", use: "Replace a service's public TCP/UDP ports (JSON list via --ports or --data-file; [] clears)", method: "PUT", path: svcP + "/public-ports", scope: "services:write", dataFile: true,
-		body: []field{{flag: "ports", key: "ports", usage: "JSON list [{container_port, protocol, host_port, mode, allow_cidrs, proxy_protocol, listener_node_id, rate_limit_pps}] ([] clears)", kind: KindJSON}},
+		body:   []field{{flag: "ports", key: "ports", usage: "JSON list [{container_port, protocol, host_port, mode, allow_cidrs, proxy_protocol, listener_node_id, rate_limit_pps}] ([] clears)", kind: KindJSON}},
 		before: needsBody("--ports or --data-file is required")},
 	{name: "service geo", use: "Geographic routing of a service", method: "GET", path: svcP + "/geo", scope: "services:read"},
 	{name: "service geo-set", use: "Route a public stateless HTTP service by country (an omitted environment is turned off)", method: "PUT", path: svcP + "/geo", scope: "services:write",
@@ -238,7 +238,28 @@ var serviceFields = []field{
 	list("regions", "deployment_regions", "Node regions it may run in, in order, comma-separated (\"\" = automatic)"),
 	str("production-deploy", "production_deploy", "auto or manual: push-driven production deploys (owner)"),
 	boolean("instance-addressing", "instance_addressing", "Give every instance its own address (BERTH_INSTANCE_HOST)"),
-	str("kind", "kind", "http (default), grpc or background (no port, domains or HTTP checks)"),
+	str("kind", "kind", "http (default), grpc, background or static (zero-container edge site)"),
+	str("static-artifact-kind", "static.artifact_kind", "site, doc, slides, data, diagram, gallery or empty for automatic"),
+	str("static-title", "static.title", "Artifact title (up to 120 characters)"),
+	str("static-description", "static.description", "Artifact description (up to 500 characters)"),
+	list("static-tags", "static.tags", "Up to ten comma-separated artifact tags"),
+	boolean("static-state-enabled", "static.state_enabled", "Enable artifact state in project KV"),
+	boolean("static-state-public-write", "static.state_public_write", "Allow public updates to artifact state"),
+	raw("static-proxy-routes", "static.proxy_routes", "JSON array of same-project service proxies"),
+	str("static-output-dir", "static.output_dir", "Build output directory"),
+	raw("static-build-command", "static.build_command", "Build command as a JSON array of arguments"),
+	boolean("static-spa", "static.spa_fallback", "Serve the root index page for unmatched routes"),
+	boolean("static-clean-urls", "static.clean_urls", "Serve HTML pages at extensionless URLs"),
+	str("static-not-found", "static.not_found_page", "Not-found page"),
+	boolean("static-directory-listing", "static.directory_listing", "List files in directories without an index page"),
+	boolean("static-auto-viewer", "static.auto_viewer", "Preview a single asset when there is no index page"),
+	boolean("auto-evumi", "static.auto_evumi", "Enable automatic Evumi analytics for this static site (use =false to disable)"),
+	str("static-storage-backend", "static.storage_backend", "local, internal_s3, external_s3 or empty to inherit"),
+	str("static-storage-bucket", "static.storage_bucket", "Berth storage bucket"),
+	boolean("static-auto-enable-storage", "static.auto_enable_storage", "Provision Berth storage if needed"),
+	raw("static-redirects", "static.redirects", "Redirect rules as a JSON array"),
+	raw("static-headers", "static.headers", "Header rules as a JSON array"),
+	str("static-ttl", "_.static-ttl", "Site lifetime, e.g. 24h or 7d (0 clears it)"),
 	num("port", "port", "Container port (0 = not exposed)"),
 	boolean("public", "public", "Route a domain to it"),
 	num("replicas", "replicas", "Replicas (autoscaling owns it while --autoscale is set)"),
@@ -293,6 +314,9 @@ func serviceBody(in *invocation) error {
 		return err
 	}
 	if err := inferSourceType(in); err != nil {
+		return err
+	}
+	if err := staticServiceBody(in, scratch); err != nil {
 		return err
 	}
 	if v, ok := scratch["volume"].(string); ok {
