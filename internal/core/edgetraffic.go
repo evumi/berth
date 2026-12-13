@@ -22,6 +22,14 @@ const (
 	EdgeTrafficHLLPrecision = 10
 	EdgeTrafficHLLRegisters = 1 << EdgeTrafficHLLPrecision
 
+	// Higher HyperLogLog precision tiers for high-traffic sites (millions of daily visitors):
+	// p=12 -> 4096 registers (4 KiB, ~1.63% standard error)
+	// p=14 -> 16384 registers (16 KiB, ~0.81% standard error)
+	EdgeTrafficHLLPrecision12 = 12
+	EdgeTrafficHLLRegisters12 = 1 << EdgeTrafficHLLPrecision12
+	EdgeTrafficHLLPrecision14 = 14
+	EdgeTrafficHLLRegisters14 = 1 << EdgeTrafficHLLPrecision14
+
 	// Bounded per-bucket cardinalities to prevent high-cardinality URL scans from
 	// exhausting memory or database storage on agents or the panel.
 	EdgeTrafficMaxPages     = 50
@@ -40,6 +48,60 @@ const (
 	// EdgeRedirectMaxHops caps multi-hop redirect chains on a service.
 	EdgeRedirectMaxHops = 10
 )
+
+// ValidEdgeHLLPrecision reports whether p is a supported HyperLogLog precision (10, 12, or 14).
+func ValidEdgeHLLPrecision(p int) bool {
+	return p == EdgeTrafficHLLPrecision || p == EdgeTrafficHLLPrecision12 || p == EdgeTrafficHLLPrecision14
+}
+
+// EdgeHLLRegisters returns the register byte count (2^p) for a supported precision,
+// defaulting to EdgeTrafficHLLRegisters (1024) for invalid values.
+func EdgeHLLRegisters(p int) int {
+	switch p {
+	case EdgeTrafficHLLPrecision14:
+		return EdgeTrafficHLLRegisters14
+	case EdgeTrafficHLLPrecision12:
+		return EdgeTrafficHLLRegisters12
+	default:
+		return EdgeTrafficHLLRegisters
+	}
+}
+
+// PrecisionFromHLLLen returns the HLL precision matching register byte length n.
+func PrecisionFromHLLLen(n int) (int, bool) {
+	switch n {
+	case EdgeTrafficHLLRegisters:
+		return EdgeTrafficHLLPrecision, true
+	case EdgeTrafficHLLRegisters12:
+		return EdgeTrafficHLLPrecision12, true
+	case EdgeTrafficHLLRegisters14:
+		return EdgeTrafficHLLPrecision14, true
+	default:
+		return 0, false
+	}
+}
+
+// EdgeTrafficEvent is one 100% full-fidelity, privacy-preserving raw edge HTTP event
+// captured by ingress nodes for lock-free micro-batch Zstd Parquet ingest and DuckDB OLAP queries.
+// Raw client IPs, cookies, and query strings are never stored.
+type EdgeTrafficEvent struct {
+	OrgID         string `parquet:"org_id" json:"-"`
+	ServiceID     string `parquet:"service_id" json:"service_id"`
+	EnvironmentID string `parquet:"environment_id" json:"environment_id"`
+	AtNS          int64  `parquet:"at_ns" json:"at_ns"`
+	NodeID        string `parquet:"node_id" json:"node_id,omitempty"`
+	RequestID     string `parquet:"request_id" json:"request_id,omitempty"`
+	Host          string `parquet:"host" json:"host,omitempty"`
+	Method        string `parquet:"method" json:"method,omitempty"`
+	Path          string `parquet:"path" json:"path,omitempty"`
+	RouteKey      string `parquet:"route_key" json:"route_key,omitempty"`
+	Status        int32  `parquet:"status" json:"status"`
+	Bytes         int64  `parquet:"bytes" json:"bytes"`
+	DurationUS    int64  `parquet:"duration_us" json:"duration_us"`
+	TrafficClass  string `parquet:"traffic_class" json:"traffic_class"`
+	ReferrerHost  string `parquet:"referrer_host" json:"referrer_host,omitempty"`
+	VisitorHash   string `parquet:"visitor_hash" json:"visitor_hash,omitempty"`
+}
 
 // EdgeRedirect is a service-level HTTP redirect evaluated at the edge proxy before proxying
 // or serving static files.
@@ -405,15 +467,38 @@ type EdgeTrafficReport struct {
 	Redirects              []EdgeRedirect          `json:"redirects"`
 }
 
-// AddHLL folds a uniformly distributed 64-bit hash into a 1024-register HyperLogLog slice.
+// AddHLL folds a uniformly distributed 64-bit hash into a HyperLogLog slice, preserving
+// its existing precision (p=10/12/14) or initializing a default p=10 (1024-register) sketch.
 func AddHLL(regs []byte, hash uint64) []byte {
-	if len(regs) != EdgeTrafficHLLRegisters {
-		next := make([]byte, EdgeTrafficHLLRegisters)
-		copy(next, regs)
-		regs = next
+	if p, ok := PrecisionFromHLLLen(len(regs)); ok {
+		return AddHLLWithPrecision(regs, hash, p)
 	}
-	idx := hash >> (64 - EdgeTrafficHLLPrecision)
-	w := (hash << EdgeTrafficHLLPrecision) | (1 << (EdgeTrafficHLLPrecision - 1))
+	return AddHLLWithPrecision(regs, hash, EdgeTrafficHLLPrecision)
+}
+
+// AddHLLWithPrecision folds a uniformly distributed 64-bit hash into a HyperLogLog sketch
+// with precision p (10, 12, or 14; defaults to 10 for unsupported values).
+// Existing lower-precision sketches keep their native precision (HLL registers cannot be
+// upsampled in place without corrupting estimates); higher-precision sketches downfold cleanly.
+func AddHLLWithPrecision(regs []byte, hash uint64, precision int) []byte {
+	if !ValidEdgeHLLPrecision(precision) {
+		precision = EdgeTrafficHLLPrecision
+	}
+	size := 1 << precision
+	if len(regs) != size {
+		if curP, ok := PrecisionFromHLLLen(len(regs)); ok {
+			if curP > precision {
+				regs = DownfoldHLL(regs, precision)
+			} else {
+				// Preserve native precision of an in-progress lower-precision bucket.
+				precision = curP
+			}
+		} else {
+			regs = make([]byte, size)
+		}
+	}
+	idx := hash >> (64 - precision)
+	w := (hash << precision) | (1 << (precision - 1))
 	rho := uint8(bits.LeadingZeros64(w) + 1)
 	if rho > regs[idx] {
 		regs[idx] = rho
@@ -421,18 +506,91 @@ func AddHLL(regs []byte, hash uint64) []byte {
 	return regs
 }
 
+// DownfoldHLL losslessly reduces a higher-precision HyperLogLog sketch (e.g. p=14) down to
+// targetPrecision (e.g. p=10) so sketches of mixed precision can be merged accurately across
+// rolling upgrades or historical boundaries.
+func DownfoldHLL(src []byte, targetPrecision int) []byte {
+	if !ValidEdgeHLLPrecision(targetPrecision) {
+		targetPrecision = EdgeTrafficHLLPrecision
+	}
+	targetLen := 1 << targetPrecision
+	srcP, ok := PrecisionFromHLLLen(len(src))
+	if !ok {
+		out := make([]byte, targetLen)
+		copy(out, src)
+		return out
+	}
+	if srcP == targetPrecision {
+		out := make([]byte, targetLen)
+		copy(out, src)
+		return out
+	}
+	if srcP < targetPrecision {
+		// Cannot upsample a lower-precision sketch; return a copy at its native precision.
+		out := make([]byte, len(src))
+		copy(out, src)
+		return out
+	}
+	diff := srcP - targetPrecision
+	mask := (1 << diff) - 1
+	out := make([]byte, targetLen)
+	for i, v := range src {
+		if v == 0 {
+			continue
+		}
+		loIdx := i >> diff
+		extra := i & mask
+		var rho uint8
+		if extra != 0 {
+			rho = uint8(bits.LeadingZeros64(uint64(extra)<<(64-diff)) + 1)
+		} else {
+			sum := int(v) + diff
+			if sum > 255 {
+				sum = 255
+			}
+			rho = uint8(sum)
+		}
+		if rho > out[loIdx] {
+			out[loIdx] = rho
+		}
+	}
+	return out
+}
+
 // MergeHLL returns the element-wise maximum of two HyperLogLog register slices.
+// Matching precisions (p=10/12/14) merge at full precision; mixed precisions downfold
+// the higher-precision sketch cleanly to the lower precision.
 func MergeHLL(dst, src []byte) []byte {
 	if len(src) == 0 {
 		return dst
 	}
-	if len(dst) != EdgeTrafficHLLRegisters {
-		next := make([]byte, EdgeTrafficHLLRegisters)
-		copy(next, dst)
-		dst = next
+	srcP, srcOK := PrecisionFromHLLLen(len(src))
+	if !srcOK {
+		// Normalize legacy/truncated sketches to p=10.
+		tmp := make([]byte, EdgeTrafficHLLRegisters)
+		copy(tmp, src)
+		src = tmp
+		srcP = EdgeTrafficHLLPrecision
 	}
-	n := min(len(src), EdgeTrafficHLLRegisters)
-	for i := 0; i < n; i++ {
+	if len(dst) == 0 {
+		out := make([]byte, len(src))
+		copy(out, src)
+		return out
+	}
+	dstP, dstOK := PrecisionFromHLLLen(len(dst))
+	if !dstOK {
+		tmp := make([]byte, EdgeTrafficHLLRegisters)
+		copy(tmp, dst)
+		dst = tmp
+		dstP = EdgeTrafficHLLPrecision
+	}
+	if dstP > srcP {
+		dst = DownfoldHLL(dst, srcP)
+		dstP = srcP
+	} else if srcP > dstP {
+		src = DownfoldHLL(src, dstP)
+	}
+	for i := 0; i < len(dst); i++ {
 		if src[i] > dst[i] {
 			dst[i] = src[i]
 		}
@@ -440,17 +598,21 @@ func MergeHLL(dst, src []byte) []byte {
 	return dst
 }
 
-// EstimateHLL returns the approximate distinct count represented by a 1024-register HLL sketch.
+// EstimateHLL returns the approximate distinct count represented by a p=10/12/14 HLL sketch.
 func EstimateHLL(regs []byte) int64 {
 	if len(regs) == 0 {
 		return 0
 	}
-	const m = float64(EdgeTrafficHLLRegisters)
-	const alphaM = 0.7213 / (1.0 + 1.079/m)
+	regCount := EdgeTrafficHLLRegisters
+	if p, ok := PrecisionFromHLLLen(len(regs)); ok {
+		regCount = 1 << p
+	}
+	m := float64(regCount)
+	alphaM := 0.7213 / (1.0 + 1.079/m)
 
 	var sum float64
 	zeros := 0
-	n := min(len(regs), EdgeTrafficHLLRegisters)
+	n := min(len(regs), regCount)
 	for i := 0; i < n; i++ {
 		v := regs[i]
 		if v == 0 {
@@ -460,9 +622,9 @@ func EstimateHLL(regs []byte) int64 {
 			sum += math.Ldexp(1.0, -int(v))
 		}
 	}
-	zeros += EdgeTrafficHLLRegisters - n
-	sum += float64(EdgeTrafficHLLRegisters - n)
-	if zeros == EdgeTrafficHLLRegisters {
+	zeros += regCount - n
+	sum += float64(regCount - n)
+	if zeros == regCount {
 		return 0
 	}
 	est := alphaM * m * m / sum

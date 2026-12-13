@@ -4558,15 +4558,49 @@ export interface TelemetryColdArchiveConfig {
   s3: TelemetryColdS3Config
 }
 
+export type ColdArchiveDataset = 'otel-traces' | 'waf-events' | 'edge-events'
+
+export interface TelemetryRawIngestConfig {
+  enabled: boolean
+  flush_interval_seconds: number
+  flush_max_rows: number
+  max_buffer_mb_per_node: number
+  compaction_enabled: boolean
+  compaction_min_parts: number
+  compaction_target_mb: number
+}
+
+export interface TelemetryDuckDBConfig {
+  enabled: boolean
+  memory_limit_mb: number
+  threads: number
+  timeout_seconds: number
+  max_scan_mb: number
+}
+
+export interface DuckDBBinaryStatus {
+  installed: boolean
+  version: string
+  source?: 'override' | 'managed' | 'system' | string
+  path?: string
+  platform: string
+  supported_platform: boolean
+  expected_sha256?: string
+  download_url?: string
+}
+
 export interface TelemetryPlatformSettings {
   edge_hot_days: number
   edge_warm_days: number
+  edge_hll_precision?: 10 | 12 | 14 | number
   metrics_1h_days: number
   metrics_warm_days: number
   otel_warm_days: number
   waf_warm_days: number
   warm_max_mb_per_org: number
   cold_archive: TelemetryColdArchiveConfig
+  raw_ingest?: TelemetryRawIngestConfig
+  duckdb_query?: TelemetryDuckDBConfig
 }
 
 export interface TelemetryPlatformPutInput extends TelemetryPlatformSettings {
@@ -4596,6 +4630,7 @@ export interface TelemetryPlatformView {
   system_warm_years?: number[]
   migrated_from_db: boolean
   org_storage: TelemetryOrgUsage[]
+  duckdb?: DuckDBBinaryStatus
 }
 
 export interface ColdArchivePartition {
@@ -4605,6 +4640,7 @@ export interface ColdArchivePartition {
   day_utc: string
   part: string
   encrypted: boolean
+  compacted?: boolean
   row_count: number
   size_bytes: number
   sha256: string
@@ -4614,6 +4650,63 @@ export interface ColdArchivePartition {
   remote_key?: string
   remote_synced: boolean
   created_at: string
+}
+
+export interface ColdArchiveCompactionReport {
+  org_slug?: string
+  groups_compacted: number
+  source_parts_merged: number
+  compacted_parts_written: number
+  rows_compacted: number
+  bytes_before: number
+  bytes_after: number
+}
+
+export type DuckQueryMode = 'summary' | 'timeseries' | 'breakdown' | 'rows'
+
+export interface DuckQueryFilters {
+  host?: string
+  method?: string
+  path_prefix?: string
+  route_key?: string
+  traffic_class?: string
+  action?: string
+  status_class?: '' | '2xx' | '3xx' | '4xx' | '5xx'
+  status_code?: number
+  min_duration_ms?: number
+  request_id?: string
+  trace_id?: string
+  only_errors?: boolean
+}
+
+export interface DuckQueryRequest {
+  dataset: ColdArchiveDataset
+  from?: string
+  to?: string
+  mode?: DuckQueryMode
+  service_id?: string
+  environment_id?: string
+  project_id?: string
+  group_by?: string
+  bucket?: 'auto' | '1m' | '5m' | '1h' | '1d'
+  filters?: DuckQueryFilters
+  limit?: number
+  offset?: number
+}
+
+export interface DuckQueryResult {
+  dataset: ColdArchiveDataset
+  mode: DuckQueryMode
+  from: string
+  to: string
+  bucket_seconds?: number
+  group_by?: string
+  partitions_scanned: number
+  bytes_scanned: number
+  rows_scanned: number
+  execution_ms: number
+  rows: Record<string, unknown>[]
+  truncated?: boolean
 }
 
 export interface WAFDailyStat {

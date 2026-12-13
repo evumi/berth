@@ -24,6 +24,8 @@ const (
 	DatasetOTelTraces = core.ColdDatasetOTelTraces
 	// DatasetWAFEvents archives full WAF inspection events.
 	DatasetWAFEvents = core.ColdDatasetWAFEvents
+	// DatasetEdgeEvents archives 100% full-fidelity privacy-preserving Edge HTTP events.
+	DatasetEdgeEvents = core.ColdDatasetEdgeEvents
 
 	manifestVersion = 1
 	maxRowsPerGroup = 4096
@@ -41,6 +43,9 @@ var (
 
 // OTelTraceRow is the Parquet schema for archived OTel traces.
 type OTelTraceRow = otelstore.ArchivedTraceRow
+
+// EdgeEventRow is the Parquet schema for 100% full-fidelity Edge HTTP events.
+type EdgeEventRow = core.EdgeTrafficEvent
 
 // WAFEventRow is the Parquet schema for archived WAF inspection events.
 type WAFEventRow struct {
@@ -95,7 +100,7 @@ type OrgManifest struct {
 // ValidateDataset verifies that dataset is one of the supported cold archive datasets.
 func ValidateDataset(dataset string) error {
 	switch dataset {
-	case DatasetOTelTraces, DatasetWAFEvents:
+	case DatasetOTelTraces, DatasetWAFEvents, DatasetEdgeEvents:
 		return nil
 	default:
 		return fmt.Errorf("unsupported cold archive dataset %q: %w", dataset, core.ErrInvalid)

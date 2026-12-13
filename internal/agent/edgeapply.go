@@ -153,6 +153,7 @@ func startEdgeWith(ctx context.Context, cfg Config, nodeID string, ingress bool,
 	}
 	e := edge.New(edge.Config{Geo: cfg.Geo, WAF: cfg.WAF, Moe: cfg.Moe, OTel: cfg.OTel, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"),
 		CacheDir: filepath.Join(cfg.DataDir, "edge-cache"), SitesDir: filepath.Join(cfg.DataDir, "edge", "sites"),
+		RawSpoolDir: filepath.Join(cfg.DataDir, "edge", "raw-spool"), RawBatchSink: cfg.RawParquetSink,
 		FetchStatic: cfg.FetchStatic, ArtifactState: cfg.ArtifactState, Log: logger, NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.

@@ -61,6 +61,9 @@ type Manager struct {
 	mu       sync.Mutex
 	orgLocks map[string]*orgLockEntry
 
+	grantsMu sync.Mutex
+	grants   map[string]*pendingUploadGrant
+
 	keyMu   sync.Mutex
 	dataKey []byte
 }
@@ -81,6 +84,7 @@ func New(cfg Config) *Manager {
 	return &Manager{
 		cfg:      cfg,
 		orgLocks: map[string]*orgLockEntry{},
+		grants:   map[string]*pendingUploadGrant{},
 	}
 }
 
@@ -707,6 +711,11 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 			}
 		}
 	}
+	if cfg.RawIngest.CompactionEnabled {
+		if _, cerr := m.compactOrgLocked(ctx, orgID, orgSlug, mf, cfg, false); cerr != nil && remoteErr == nil {
+			remoteErr = cerr
+		}
+	}
 	return remoteErr
 }
 
@@ -995,22 +1004,21 @@ func (m *Manager) ensureTmpDir() (string, error) {
 }
 
 func (m *Manager) cleanupStaleTmp(now time.Time) {
-	tmpDir := filepath.Join(m.cfg.DataDir, "archive", ".tmp")
-	entries, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return
-	}
 	cutoff := now.Add(-time.Hour)
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		info, err := e.Info()
+	for _, sub := range []string{".tmp", ".ducktmp"} {
+		dir := filepath.Join(m.cfg.DataDir, "archive", sub)
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Before(cutoff) {
+				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
 }

@@ -130,6 +130,9 @@ func (s *server) blockDemoAccount(next http.Handler) http.Handler {
 		case strings.Contains(cleanPath, "/runner-jobs"):
 			s.writeError(w, r, forbidden("runner jobs cannot be modified on the shared demo account"))
 			return
+		case strings.Contains(cleanPath, "/telemetry/"):
+			s.writeError(w, r, forbidden("telemetry archive export, compaction, and DuckDB queries are disabled on the shared demo account"))
+			return
 		case strings.HasSuffix(cleanPath, "/github/connect"):
 			s.writeError(w, r, forbidden("GitHub App connections are disabled on the shared demo account"))
 			return

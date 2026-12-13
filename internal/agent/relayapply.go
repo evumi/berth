@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/panelrelay"
@@ -37,10 +38,23 @@ func (r *relayRunner) close() {
 	}
 }
 
+func (r *edgeRunner) flushAndStopRawIngest() {
+	if r == nil {
+		return
+	}
+	if srv := r.server(); srv != nil {
+		fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = srv.FlushRawEvents(fctx)
+		cancel()
+		srv.StopRawIngest()
+	}
+}
+
 func (r *edgeRunner) close() {
 	if r != nil && r.stop != nil {
 		r.stop()
 		<-r.done
+		r.flushAndStopRawIngest()
 	}
 }
 

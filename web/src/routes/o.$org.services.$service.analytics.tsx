@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { analyticsStateKey } from '@/components/analytics-collection'
 import { useServiceEnv } from '@/components/service-ctx'
+import { ColdArchivePanel } from '@/components/cold-archive-panel'
 import { ErrorState, Segmented } from '@/components/common'
 import { AnalyticsSkeleton } from '@/components/loading-skeleton'
 import { canEditArchitecture, toastError, useEffectiveProjectRole } from '@/components/shell'
@@ -221,16 +222,19 @@ function AnalyticsTab() {
         aria-labelledby={`analytics-tab-${activeTab}`}
       >
         {activeTab === 'edge' ? (
-          <React.Suspense fallback={<AnalyticsSkeleton />}>
-            <EdgeTrafficPanel
-              key={`${org}:${svc.id}:${env.id}`}
-              org={org}
-              service={svc.id}
-              envId={env.id}
-              range={range}
-              canEdit={canEdit}
-            />
-          </React.Suspense>
+          <div className="flex flex-col gap-5">
+            <React.Suspense fallback={<AnalyticsSkeleton />}>
+              <EdgeTrafficPanel
+                key={`${org}:${svc.id}:${env.id}`}
+                org={org}
+                service={svc.id}
+                envId={env.id}
+                range={range}
+                canEdit={canEdit}
+              />
+            </React.Suspense>
+            <ColdArchivePanel org={org} dataset="edge-events" serviceId={svc.id} />
+          </div>
         ) : !isStatic && tracked.isPending ? (
           <AnalyticsSkeleton />
         ) : !isStatic && tracked.isError ? (

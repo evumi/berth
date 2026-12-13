@@ -32,7 +32,9 @@ const (
 	// maxHotStaticFileBytes caps individual files eligible for the in-memory hot tier.
 	maxHotStaticFileBytes = 512 << 10 // 512 KiB
 	// maxHotStaticCacheBytes caps total in-memory hot static file bytes across all sites.
-	maxHotStaticCacheBytes = 64 << 20 // 64 MiB
+	maxHotStaticCacheBytes = 128 << 20 // 128 MiB across hot shards
+	// hotStaticShards splits hot static file cache locks to eliminate cross-core contention.
+	hotStaticShards = 16
 	// staticRecoveryCooldown prevents hot loops of background fetches when recovery fails.
 	staticRecoveryCooldown = 10 * time.Second
 )
@@ -159,6 +161,19 @@ type hotFileEntry struct {
 	elem *list.Element
 }
 
+type hotStaticShard struct {
+	mu    sync.RWMutex
+	lru   *list.List
+	items map[string]*hotFileEntry
+	bytes int64
+	limit int64
+}
+
+type staticOpenFlight struct {
+	done chan struct{}
+	err  error
+}
+
 type staticBundlePool struct {
 	sitesDir string
 	fetchFn  func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
@@ -166,14 +181,14 @@ type staticBundlePool struct {
 	now      func() time.Time
 	cooldown time.Duration
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	lru     *list.List // front = most recently used; values are *poolEntry
 	entries map[string]*poolEntry
 
-	hotMu    sync.Mutex
-	hotLRU   *list.List
-	hotMap   map[string]*hotFileEntry
-	hotBytes int64
+	openMu   sync.Mutex
+	openWait map[string]*staticOpenFlight
+
+	hotShards [hotStaticShards]hotStaticShard
 
 	recoverMu       sync.Mutex
 	recovering      map[string]bool
@@ -187,7 +202,7 @@ type poolEntry struct {
 }
 
 func newStaticBundlePool(sitesDir string, fetchFn func(ctx context.Context, bundleID, expectedSHA256, destPath string) error, log *slog.Logger) *staticBundlePool {
-	return &staticBundlePool{
+	p := &staticBundlePool{
 		sitesDir:        sitesDir,
 		fetchFn:         fetchFn,
 		log:             log,
@@ -195,11 +210,28 @@ func newStaticBundlePool(sitesDir string, fetchFn func(ctx context.Context, bund
 		cooldown:        staticRecoveryCooldown,
 		lru:             list.New(),
 		entries:         map[string]*poolEntry{},
-		hotLRU:          list.New(),
-		hotMap:          map[string]*hotFileEntry{},
+		openWait:        map[string]*staticOpenFlight{},
 		recovering:      map[string]bool{},
 		recoverCooldown: map[string]time.Time{},
 	}
+	perShard := int64(maxHotStaticCacheBytes) / hotStaticShards
+	for i := range p.hotShards {
+		p.hotShards[i] = hotStaticShard{
+			lru:   list.New(),
+			items: map[string]*hotFileEntry{},
+			limit: perShard,
+		}
+	}
+	return p
+}
+
+func hotShardIndex(key string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int(h & (hotStaticShards - 1))
 }
 
 func (p *staticBundlePool) bundlePath(bundleID string) string {
@@ -224,11 +256,74 @@ func verifyLocalFileSHA256(path, expected string) error {
 }
 
 // acquire returns an open handle for bundleID (lazy open on demand), verifying the on-disk file's
-// SHA-256 on initial open. On miss or integrity failure, triggers a rate-limited background recovery.
+// SHA-256 on initial open. Uses an RLock fast path for hot hits and per-bundle singleflight
+// coalescing on cold opens so concurrent traffic never thundering-herds SHA-256 disk reads.
 func (p *staticBundlePool) acquire(bundleID, expectedSHA256 string) (*staticHandle, error) {
 	if p == nil || p.sitesDir == "" {
 		return nil, os.ErrNotExist
 	}
+	if h := p.tryAcquireFast(bundleID, expectedSHA256); h != nil {
+		return h, nil
+	}
+
+	// Coalesce concurrent cold opens of the same (bundleID, sha256) so only one goroutine
+	// hashes and opens the .site packfile while peers wait and reuse the pooled handle.
+	flightKey := bundleID + "|" + expectedSHA256
+	for {
+		p.openMu.Lock()
+		if h := p.tryAcquireFast(bundleID, expectedSHA256); h != nil {
+			p.openMu.Unlock()
+			return h, nil
+		}
+		if fl, ok := p.openWait[flightKey]; ok {
+			p.openMu.Unlock()
+			<-fl.done
+			if fl.err != nil {
+				return nil, fl.err
+			}
+			if h := p.tryAcquireFast(bundleID, expectedSHA256); h != nil {
+				return h, nil
+			}
+			continue
+		}
+		fl := &staticOpenFlight{done: make(chan struct{})}
+		p.openWait[flightKey] = fl
+		p.openMu.Unlock()
+
+		h, err := p.openAndPool(bundleID, expectedSHA256)
+		fl.err = err
+		p.openMu.Lock()
+		delete(p.openWait, flightKey)
+		close(fl.done)
+		p.openMu.Unlock()
+		return h, err
+	}
+}
+
+func (p *staticBundlePool) tryAcquireFast(bundleID, expectedSHA256 string) *staticHandle {
+	p.mu.RLock()
+	pe, ok := p.entries[bundleID]
+	var h *staticHandle
+	if ok && pe.handle.sha256 == expectedSHA256 && pe.handle.acquire() {
+		h = pe.handle
+	}
+	p.mu.RUnlock()
+	if h != nil {
+		// Non-blocking LRU touch keeps eviction accurate under normal load without serializing
+		// concurrent readers under 10k+ QPS spikes.
+		if p.mu.TryLock() {
+			if cur, exists := p.entries[bundleID]; exists && cur.handle == h {
+				p.lru.MoveToFront(cur.elem)
+			}
+			p.mu.Unlock()
+		}
+		return h
+	}
+	return nil
+}
+
+func (p *staticBundlePool) openAndPool(bundleID, expectedSHA256 string) (*staticHandle, error) {
+	// Detach stale digest / evicted entry if present.
 	p.mu.Lock()
 	if pe, ok := p.entries[bundleID]; ok {
 		if pe.handle.sha256 == expectedSHA256 && pe.handle.acquire() {
@@ -236,7 +331,6 @@ func (p *staticBundlePool) acquire(bundleID, expectedSHA256 string) (*staticHand
 			p.mu.Unlock()
 			return pe.handle, nil
 		}
-		// Handle was evicted or digest changed; detach and reopen.
 		p.lru.Remove(pe.elem)
 		delete(p.entries, bundleID)
 		pe.handle.markEvicted()
@@ -262,7 +356,6 @@ func (p *staticBundlePool) acquire(bundleID, expectedSHA256 string) (*staticHand
 	h.refs.Store(1) // caller's ref
 
 	p.mu.Lock()
-	// Check if another goroutine opened it concurrently.
 	if existing, ok := p.entries[bundleID]; ok {
 		if existing.handle.sha256 == expectedSHA256 && existing.handle.acquire() {
 			p.lru.MoveToFront(existing.elem)
@@ -340,11 +433,14 @@ func (p *staticBundlePool) close() {
 	}
 	p.mu.Unlock()
 
-	p.hotMu.Lock()
-	p.hotLRU.Init()
-	clear(p.hotMap)
-	p.hotBytes = 0
-	p.hotMu.Unlock()
+	for i := range p.hotShards {
+		sh := &p.hotShards[i]
+		sh.mu.Lock()
+		sh.lru.Init()
+		clear(sh.items)
+		sh.bytes = 0
+		sh.mu.Unlock()
+	}
 }
 
 // evict removes bundleID from both the open handle pool and the hot memory cache.
@@ -361,50 +457,65 @@ func (p *staticBundlePool) evict(bundleID string) {
 	p.mu.Unlock()
 
 	prefix := bundleID + "|"
-	p.hotMu.Lock()
-	for k, e := range p.hotMap {
-		if strings.HasPrefix(k, prefix) {
-			p.hotLRU.Remove(e.elem)
-			delete(p.hotMap, k)
-			p.hotBytes -= int64(len(e.data))
+	for i := range p.hotShards {
+		sh := &p.hotShards[i]
+		sh.mu.Lock()
+		for k, e := range sh.items {
+			if strings.HasPrefix(k, prefix) {
+				sh.lru.Remove(e.elem)
+				delete(sh.items, k)
+				sh.bytes -= int64(len(e.data))
+			}
 		}
+		sh.mu.Unlock()
 	}
-	p.hotMu.Unlock()
 }
 
 func (p *staticBundlePool) getHot(key string) ([]byte, bool) {
-	p.hotMu.Lock()
-	defer p.hotMu.Unlock()
-	if e, ok := p.hotMap[key]; ok {
-		p.hotLRU.MoveToFront(e.elem)
-		return e.data, true
+	sh := &p.hotShards[hotShardIndex(key)]
+	sh.mu.RLock()
+	e, ok := sh.items[key]
+	var data []byte
+	if ok {
+		data = e.data
 	}
-	return nil, false
+	sh.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if sh.mu.TryLock() {
+		if cur, exists := sh.items[key]; exists {
+			sh.lru.MoveToFront(cur.elem)
+		}
+		sh.mu.Unlock()
+	}
+	return data, true
 }
 
 func (p *staticBundlePool) putHot(key string, data []byte) {
 	if len(data) == 0 || len(data) > maxHotStaticFileBytes {
 		return
 	}
-	p.hotMu.Lock()
-	defer p.hotMu.Unlock()
-	if existing, ok := p.hotMap[key]; ok {
-		p.hotLRU.MoveToFront(existing.elem)
+	sh := &p.hotShards[hotShardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if existing, ok := sh.items[key]; ok {
+		sh.lru.MoveToFront(existing.elem)
 		return
 	}
 	e := &hotFileEntry{key: key, data: data}
-	e.elem = p.hotLRU.PushFront(e)
-	p.hotMap[key] = e
-	p.hotBytes += int64(len(data))
-	for p.hotBytes > maxHotStaticCacheBytes {
-		back := p.hotLRU.Back()
+	e.elem = sh.lru.PushFront(e)
+	sh.items[key] = e
+	sh.bytes += int64(len(data))
+	for sh.bytes > sh.limit {
+		back := sh.lru.Back()
 		if back == nil {
 			break
 		}
 		old := back.Value.(*hotFileEntry)
-		p.hotLRU.Remove(back)
-		delete(p.hotMap, old.key)
-		p.hotBytes -= int64(len(old.data))
+		sh.lru.Remove(back)
+		delete(sh.items, old.key)
+		sh.bytes -= int64(len(old.data))
 	}
 }
 

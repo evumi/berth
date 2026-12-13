@@ -79,8 +79,10 @@ func (m *metricsAgg) addEdgeTraffic(nodeID string, received time.Time, es *agent
 
 func protoTrafficToCore(nodeID string, d *agentpb.EdgeTrafficDelta) core.EdgeTrafficBucket {
 	var hll []byte
-	if raw := d.GetVisitorHll(); len(raw) == core.EdgeTrafficHLLRegisters {
-		hll = append([]byte(nil), raw...)
+	if raw := d.GetVisitorHll(); len(raw) > 0 {
+		if _, ok := core.PrecisionFromHLLLen(len(raw)); ok {
+			hll = append([]byte(nil), raw...)
+		}
 	}
 	var nodes []string
 	if nodeID != "" {

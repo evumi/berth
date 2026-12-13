@@ -72,7 +72,7 @@ func (e *cacheEntry) age(now time.Time) time.Duration {
 // cacheStore holds entries in a memory LRU and a disk LRU. An entry is in exactly one tier.
 // Every method is safe for concurrent use.
 type cacheStore struct {
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	entries   map[string]*cacheEntry   // by key
 	primary   map[string][]*cacheEntry // variants by primary key
 	memLRU    *list.List               // front = most recently used
@@ -107,8 +107,8 @@ func (s *cacheStore) configure(memLimit, diskLimit, maxObject int64) {
 }
 
 func (s *cacheStore) limits() (memLimit, diskLimit, maxObject int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.memLimit, s.diskLimit, s.maxObject
 }
 
@@ -154,16 +154,25 @@ func varyKey(primary string, names, vals []string) string {
 }
 
 // lookup returns the variant of primary whose Vary values match the request, marking it used.
+// Runs under RLock so concurrent cache hits scale linearly across CPU cores, promoting LRU
+// order with a non-blocking TryLock.
 func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	var found *cacheEntry
 	for _, e := range s.primary[primary] {
 		if slicesEqual(varyValues(req, e.vary), e.varyVals) {
-			s.touch(e)
-			return e
+			found = e
+			break
 		}
 	}
-	return nil
+	s.mu.RUnlock()
+	if found != nil && s.mu.TryLock() {
+		if s.entries[found.key] == found {
+			s.touch(found)
+		}
+		s.mu.Unlock()
+	}
+	return found
 }
 
 func slicesEqual(a, b []string) bool {

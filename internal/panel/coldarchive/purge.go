@@ -120,6 +120,10 @@ func (pm purgeMatcher) matchWAF(r WAFEventRow) bool {
 	return (r.ServiceID != "" && pm.services[r.ServiceID]) || (r.ProjectID != "" && pm.projects[r.ProjectID])
 }
 
+func (pm purgeMatcher) matchEdge(r EdgeEventRow) bool {
+	return r.ServiceID != "" && pm.services[r.ServiceID]
+}
+
 func mergePendingPurges(dst *[]PendingPurge, src []PendingPurge) bool {
 	if len(src) == 0 {
 		return false
@@ -866,6 +870,14 @@ func (m *Manager) processPendingPurgesLocked(
 				}
 				return nil
 			})
+		case DatasetEdgeEvents:
+			scanErr = readParquetRows[EdgeEventRow](plainPath, func(r EdgeEventRow) error {
+				totalRows++
+				if matcher.matchEdge(r) {
+					droppedRows++
+				}
+				return nil
+			})
 		default:
 			scanErr = fmt.Errorf("unsupported cold archive dataset %q", p.Dataset)
 		}
@@ -939,7 +951,7 @@ func (m *Manager) processPendingPurgesLocked(
 				continue
 			}
 		}
-		newPart, err := nextRewrittenPartName(parts, mf.PendingDeletes, p.Dataset, p.DayUTC, p.Part)
+		newPart, err := m.nextAvailablePartNameLocked(&OrgManifest{Partitions: parts, PendingDeletes: mf.PendingDeletes}, orgSlug, p.Dataset, p.DayUTC, p.Encrypted)
 		if err != nil {
 			_ = os.Remove(plainPath)
 			incomplete = true
@@ -992,6 +1004,22 @@ func (m *Manager) processPendingPurgesLocked(
 			newRows, newSize, newSHA, writeErr = writeParquetFile[WAFEventRow](outTmp, newPartKey, func(yield func(WAFEventRow) error) error {
 				return readParquetRows[WAFEventRow](plainPath, func(r WAFEventRow) error {
 					if matcher.matchWAF(r) {
+						return nil
+					}
+					ts := time.Unix(0, r.AtNS).UTC()
+					if minT.IsZero() || ts.Before(minT) {
+						minT = ts
+					}
+					if maxT.IsZero() || ts.After(maxT) {
+						maxT = ts
+					}
+					return yield(r)
+				})
+			})
+		case DatasetEdgeEvents:
+			newRows, newSize, newSHA, writeErr = writeParquetFile[EdgeEventRow](outTmp, newPartKey, func(yield func(EdgeEventRow) error) error {
+				return readParquetRows[EdgeEventRow](plainPath, func(r EdgeEventRow) error {
+					if matcher.matchEdge(r) {
 						return nil
 					}
 					ts := time.Unix(0, r.AtNS).UTC()
@@ -1185,6 +1213,16 @@ func filterPlainParquetFile(dataset, srcPath, dstPath string, pm purgeMatcher) (
 		n, _, _, err := writeParquetFile[WAFEventRow](dstPath, nil, func(yield func(WAFEventRow) error) error {
 			return readParquetRows[WAFEventRow](srcPath, func(r WAFEventRow) error {
 				if pm.matchWAF(r) {
+					return nil
+				}
+				return yield(r)
+			})
+		})
+		return n, err
+	case DatasetEdgeEvents:
+		n, _, _, err := writeParquetFile[EdgeEventRow](dstPath, nil, func(yield func(EdgeEventRow) error) error {
+			return readParquetRows[EdgeEventRow](srcPath, func(r EdgeEventRow) error {
+				if pm.matchEdge(r) {
 					return nil
 				}
 				return yield(r)

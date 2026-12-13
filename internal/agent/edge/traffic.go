@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -22,7 +24,9 @@ import (
 )
 
 const (
+	trafficShardCount         = 32
 	maxTrafficBuckets         = 2048
+	maxTrafficBucketsPerShard = maxTrafficBuckets / trafficShardCount
 	maxDrainTrafficBuckets    = 256
 	maxTrackedPagesPerWin     = core.EdgeTrafficMaxPages * 4
 	maxTrackedBrokenPerWin    = core.EdgeTrafficMaxBroken * 4
@@ -80,29 +84,85 @@ type trafficBucket struct {
 	assetsOtherBytes uint64
 }
 
+type trafficShard struct {
+	mu      sync.Mutex
+	buckets map[trafficKey]*trafficBucket
+}
+
 // edgeTrafficCollector aggregates privacy-preserving per-hour HTTP traffic deltas in memory
-// until drained on the agent heartbeat. No IP addresses, cookies, or query strings are stored.
+// across 32 independent shards until drained on the agent heartbeat. No IP addresses, cookies,
+// or query strings are stored.
 type edgeTrafficCollector struct {
 	now func() time.Time
+
+	hllPrecision atomic.Int32
+	rawSink      atomic.Pointer[func(core.EdgeTrafficEvent)]
 
 	saltMu     sync.RWMutex
 	panelSalts map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
 	localDay   string
 	localSalt  []byte
 
-	mu      sync.Mutex
-	buckets map[trafficKey]*trafficBucket
+	shards [trafficShardCount]trafficShard
 }
 
 func newEdgeTrafficCollector(now func() time.Time) *edgeTrafficCollector {
 	if now == nil {
 		now = time.Now
 	}
-	return &edgeTrafficCollector{
+	c := &edgeTrafficCollector{
 		now:        now,
 		panelSalts: map[string][]byte{},
-		buckets:    map[trafficKey]*trafficBucket{},
 	}
+	c.hllPrecision.Store(core.EdgeTrafficHLLPrecision)
+	for i := range c.shards {
+		c.shards[i].buckets = map[trafficKey]*trafficBucket{}
+	}
+	return c
+}
+
+func (c *edgeTrafficCollector) setHLLPrecision(p int) {
+	if !core.ValidEdgeHLLPrecision(p) {
+		p = core.EdgeTrafficHLLPrecision
+	}
+	c.hllPrecision.Store(int32(p))
+}
+
+func (c *edgeTrafficCollector) precision() int {
+	p := int(c.hllPrecision.Load())
+	if !core.ValidEdgeHLLPrecision(p) {
+		return core.EdgeTrafficHLLPrecision
+	}
+	return p
+}
+
+func (c *edgeTrafficCollector) setRawSink(fn func(core.EdgeTrafficEvent)) {
+	if fn == nil {
+		c.rawSink.Store(nil)
+		return
+	}
+	c.rawSink.Store(&fn)
+}
+
+func trafficShardIndex(orgID, svcID, envID string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(orgID); i++ {
+		h ^= uint32(orgID[i])
+		h *= 16777619
+	}
+	h ^= 0
+	h *= 16777619
+	for i := 0; i < len(svcID); i++ {
+		h ^= uint32(svcID[i])
+		h *= 16777619
+	}
+	h ^= 0
+	h *= 16777619
+	for i := 0; i < len(envID); i++ {
+		h ^= uint32(envID[i])
+		h *= 16777619
+	}
+	return int(h & (trafficShardCount - 1))
 }
 
 func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay string, nextSalt []byte) {
@@ -160,11 +220,48 @@ func (c *edgeTrafficCollector) record(
 	respBytes int64,
 	selfHosts ...map[string]struct{},
 ) {
+	c.recordWithMeta(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, contentType, hdrs, status, respBytes, "", 0, selfHosts...)
+}
+
+func trafficClassString(cls trafficClass, isProbe bool) string {
+	if isProbe {
+		return "probe"
+	}
+	switch cls {
+	case classPage:
+		return "page"
+	case classAPI:
+		return "api"
+	case classBot:
+		return "bot"
+	case classMonitor:
+		return "monitor"
+	case classPrefetch:
+		return "prefetch"
+	case classAsset:
+		return "asset"
+	default:
+		return "other"
+	}
+}
+
+func (c *edgeTrafficCollector) recordWithMeta(
+	orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, contentType string,
+	hdrs trafficRequestHeaders,
+	status int,
+	respBytes int64,
+	requestID string,
+	durationUS int64,
+	selfHosts ...map[string]struct{},
+) {
 	if orgID == "" || svcID == "" || envID == "" {
 		return
 	}
 	if respBytes < 0 {
 		respBytes = 0
+	}
+	if durationUS < 0 {
+		durationUS = 0
 	}
 	if cleanPath == "" {
 		cleanPath = sanitizeTrafficPath(rawPath)
@@ -180,7 +277,7 @@ func (c *edgeTrafficCollector) record(
 	key := trafficKey{orgID: orgID, svcID: svcID, envID: envID, hourUnix: hourUnix}
 
 	// Run all pure request classification, referrer parsing, route normalization, and visitor
-	// hashing outside c.mu so concurrent requests do not contend on the global bucket mutex.
+	// hashing outside the shard lock so concurrent requests never contend on pure CPU work.
 	var (
 		cls            trafficClass
 		statusKey      string
@@ -231,16 +328,53 @@ func (c *edgeTrafficCollector) record(
 		}
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Emit 100% full-fidelity raw event to lock-free micro-batch Parquet ingestor when enabled.
+	if sinkPtr := c.rawSink.Load(); sinkPtr != nil {
+		evRoute := routeKey
+		if evRoute == "" {
+			evRoute = core.NormalizeTrafficRoute(cleanPath)
+		}
+		var vhHex string
+		if hasVisitorHash {
+			var vhBuf [8]byte
+			binary.BigEndian.PutUint64(vhBuf[:], visitorHash)
+			vhHex = hex.EncodeToString(vhBuf[:])
+		} else if clientIP != "" || hdrs.userAgent != "" {
+			var vhBuf [8]byte
+			binary.BigEndian.PutUint64(vhBuf[:], hashVisitor(c.salt(now), clientIP, hdrs.userAgent))
+			vhHex = hex.EncodeToString(vhBuf[:])
+		}
+		(*sinkPtr)(core.EdgeTrafficEvent{
+			OrgID:         orgID,
+			ServiceID:     svcID,
+			EnvironmentID: envID,
+			AtNS:          now.UnixNano(),
+			RequestID:     requestID,
+			Host:          truncateString(host, maxTrafficHostLen),
+			Method:        truncateString(method, 16),
+			Path:          truncateString(cleanPath, maxTrafficPathLen),
+			RouteKey:      truncateString(evRoute, maxTrafficPathLen),
+			Status:        int32(status),
+			Bytes:         respBytes,
+			DurationUS:    durationUS,
+			TrafficClass:  trafficClassString(cls, isProbe),
+			ReferrerHost:  truncateString(ref, maxTrafficHostLen),
+			VisitorHash:   vhHex,
+		})
+	}
 
-	b := c.buckets[key]
+	prec := c.precision()
+	sh := &c.shards[trafficShardIndex(orgID, svcID, envID)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	b := sh.buckets[key]
 	if b == nil {
-		if len(c.buckets) >= maxTrafficBuckets {
+		if len(sh.buckets) >= maxTrafficBucketsPerShard {
 			return
 		}
 		b = &trafficBucket{}
-		c.buckets[key] = b
+		sh.buckets[key] = b
 	}
 
 	if isProbe {
@@ -298,7 +432,7 @@ func (c *edgeTrafficCollector) record(
 		incBoundedMap(&b.pagesMap, &b.pagesOther, routeKey, 1, maxTrackedPagesPerWin)
 		incBoundedMap(&b.referrersMap, &b.referrersOther, ref, 1, maxTrackedReferrersPerWin)
 		if hasVisitorHash {
-			b.hll = core.AddHLL(b.hll, visitorHash)
+			b.hll = core.AddHLLWithPrecision(b.hll, visitorHash, prec)
 		}
 	}
 }
@@ -306,18 +440,40 @@ func (c *edgeTrafficCollector) record(
 // drain extracts up to maxDrainTrafficBuckets oldest traffic deltas per tick so a single
 // Heartbeat cannot exceed the panel's gRPC MaxRecvMsgSize after prolonged panel outages.
 func (c *edgeTrafficCollector) drain() []*agentpb.EdgeTrafficDelta {
-	c.mu.Lock()
-	if len(c.buckets) == 0 {
-		c.mu.Unlock()
+	type shardSnap struct {
+		idx     int
+		buckets map[trafficKey]*trafficBucket
+	}
+	var total int
+	snaps := make([]shardSnap, 0, trafficShardCount)
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		n := len(sh.buckets)
+		if n > 0 {
+			snaps = append(snaps, shardSnap{idx: i, buckets: sh.buckets})
+			sh.buckets = map[trafficKey]*trafficBucket{}
+			total += n
+		}
+		sh.mu.Unlock()
+	}
+	if total == 0 {
 		return nil
 	}
+
+	all := make(map[trafficKey]*trafficBucket, total)
+	for _, sn := range snaps {
+		for k, b := range sn.buckets {
+			all[k] = b
+		}
+	}
+
 	var snap map[trafficKey]*trafficBucket
-	if len(c.buckets) <= maxDrainTrafficBuckets {
-		snap = c.buckets
-		c.buckets = map[trafficKey]*trafficBucket{}
+	if len(all) <= maxDrainTrafficBuckets {
+		snap = all
 	} else {
-		keys := make([]trafficKey, 0, len(c.buckets))
-		for k := range c.buckets {
+		keys := make([]trafficKey, 0, len(all))
+		for k := range all {
 			keys = append(keys, k)
 		}
 		sort.Slice(keys, func(i, j int) bool {
@@ -334,11 +490,21 @@ func (c *edgeTrafficCollector) drain() []*agentpb.EdgeTrafficDelta {
 		})
 		snap = make(map[trafficKey]*trafficBucket, maxDrainTrafficBuckets)
 		for _, k := range keys[:maxDrainTrafficBuckets] {
-			snap[k] = c.buckets[k]
-			delete(c.buckets, k)
+			snap[k] = all[k]
+			delete(all, k)
+		}
+		// Put undrained buckets back into their owning shards cleanly.
+		for k, b := range all {
+			sh := &c.shards[trafficShardIndex(k.orgID, k.svcID, k.envID)]
+			sh.mu.Lock()
+			if cur, exists := sh.buckets[k]; exists {
+				mergeLocalBucket(cur, b)
+			} else if len(sh.buckets) < maxTrafficBucketsPerShard {
+				sh.buckets[k] = b
+			}
+			sh.mu.Unlock()
 		}
 	}
-	c.mu.Unlock()
 
 	out := make([]*agentpb.EdgeTrafficDelta, 0, len(snap))
 	for k, b := range snap {
@@ -400,25 +566,70 @@ func (c *edgeTrafficCollector) drain() []*agentpb.EdgeTrafficDelta {
 	return out
 }
 
+func mergeLocalBucket(dst, src *trafficBucket) {
+	dst.requests += src.requests
+	dst.pages += src.pages
+	dst.errors += src.errors
+	dst.bytes += src.bytes
+	dst.status2xx += src.status2xx
+	dst.status3xx += src.status3xx
+	dst.status4xx += src.status4xx
+	dst.status5xx += src.status5xx
+	dst.apiRequests += src.apiRequests
+	dst.botRequests += src.botRequests
+	dst.monitorRequests += src.monitorRequests
+	dst.prefetchRequests += src.prefetchRequests
+	dst.assetRequests += src.assetRequests
+	dst.assetBytes += src.assetBytes
+	dst.probeRequests += src.probeRequests
+	dst.hll = core.MergeHLL(dst.hll, src.hll)
+	dst.pagesOther += src.pagesOther
+	dst.brokenOther += src.brokenOther
+	dst.referrersOther += src.referrersOther
+	dst.codesOther += src.codesOther
+	dst.probesOther += src.probesOther
+	dst.assetsOtherReqs += src.assetsOtherReqs
+	dst.assetsOtherBytes += src.assetsOtherBytes
+	for k, v := range src.pagesMap {
+		incBoundedMap(&dst.pagesMap, &dst.pagesOther, k, v, maxTrackedPagesPerWin)
+	}
+	for k, v := range src.brokenMap {
+		incBoundedMap(&dst.brokenMap, &dst.brokenOther, k, v, maxTrackedBrokenPerWin)
+	}
+	for k, v := range src.referrersMap {
+		incBoundedMap(&dst.referrersMap, &dst.referrersOther, k, v, maxTrackedReferrersPerWin)
+	}
+	for k, v := range src.codesMap {
+		incBoundedMap(&dst.codesMap, &dst.codesOther, k, v, maxTrackedCodesPerWin)
+	}
+	for k, v := range src.probesMap {
+		incBoundedMap(&dst.probesMap, &dst.probesOther, k, v, maxTrackedProbesPerWin)
+	}
+	for k, v := range src.assetsMap {
+		incBoundedAsset(&dst.assetsMap, &dst.assetsOtherReqs, &dst.assetsOtherBytes, k, v.requests, v.bytes, maxTrackedAssetsPerWin)
+	}
+}
+
 // requeue folds unsent deltas back into the collector if a heartbeat send is cancelled.
 func (c *edgeTrafficCollector) requeue(deltas []*agentpb.EdgeTrafficDelta) {
 	if len(deltas) == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	for _, d := range deltas {
 		if d == nil || d.GetOrgId() == "" || d.GetServiceId() == "" || d.GetEnvironmentId() == "" {
 			continue
 		}
 		k := trafficKey{orgID: d.GetOrgId(), svcID: d.GetServiceId(), envID: d.GetEnvironmentId(), hourUnix: d.GetHourUnix()}
-		b := c.buckets[k]
+		sh := &c.shards[trafficShardIndex(k.orgID, k.svcID, k.envID)]
+		sh.mu.Lock()
+		b := sh.buckets[k]
 		if b == nil {
-			if len(c.buckets) >= maxTrafficBuckets {
+			if len(sh.buckets) >= maxTrafficBucketsPerShard {
+				sh.mu.Unlock()
 				continue
 			}
 			b = &trafficBucket{}
-			c.buckets[k] = b
+			sh.buckets[k] = b
 		}
 		b.requests += d.GetRequests()
 		b.pages += d.GetPages()
@@ -461,6 +672,7 @@ func (c *edgeTrafficCollector) requeue(deltas []*agentpb.EdgeTrafficDelta) {
 		for _, it := range d.GetTopAssets() {
 			incBoundedAsset(&b.assetsMap, &b.assetsOtherReqs, &b.assetsOtherBytes, it.GetPath(), it.GetRequests(), it.GetBytes(), maxTrackedAssetsPerWin)
 		}
+		sh.mu.Unlock()
 	}
 }
 
@@ -703,7 +915,7 @@ func (w *trafficResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string) (http.ResponseWriter, func()) {
+func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host, rid string) (http.ResponseWriter, func()) {
 	if s.traffic == nil || e == nil || e.storage != nil || e.cfg.GetWake() {
 		return w, func() {}
 	}
@@ -713,6 +925,7 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *tab
 	if orgID == "" || svcID == "" || envID == "" {
 		return w, func() {}
 	}
+	started := time.Now()
 	var selfHosts map[string]struct{}
 	if t != nil {
 		selfHosts = t.serviceHosts[serviceHostKey{orgID: orgID, serviceID: svcID}]
@@ -763,7 +976,8 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *tab
 		if ct == "" {
 			ct = tw.Header().Get("Content-Type")
 		}
-		s.traffic.record(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes, selfHosts)
+		durUS := time.Since(started).Microseconds()
+		s.traffic.recordWithMeta(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes, rid, durUS, selfHosts)
 	}
 }
 

@@ -159,7 +159,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host)
+	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host, rid)
 	defer finishTraffic()
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
@@ -669,6 +669,7 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 	protected := e.cfg.GetProtected()
 	rp := &httputil.ReverseProxy{
 		Transport:     &poolTransport{base: s.tr, now: s.cfg.Now},
+		BufferPool:    s.proxyPool,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			out := pr.Out

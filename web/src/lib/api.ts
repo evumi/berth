@@ -42,7 +42,12 @@ import type {
   CloudKillSwitch,
   RunnerProfile,
   RunnerProfileInput,
+  ColdArchiveCompactionReport,
+  ColdArchiveDataset,
   ColdArchivePartition,
+  DuckDBBinaryStatus,
+  DuckQueryRequest,
+  DuckQueryResult,
   RunnerJob,
   RunnerJobStatus,
   TelemetryPlatformPutInput,
@@ -1156,16 +1161,22 @@ export const api = {
   platformTelemetry: () => request<TelemetryPlatformView>('/platform/telemetry'),
   putPlatformTelemetry: (body: TelemetryPlatformPutInput) =>
     request<TelemetryPlatformView>('/platform/telemetry', { method: 'PUT', body }),
-  orgTelemetryArchives: (org: string, dataset?: 'otel-traces' | 'waf-events') =>
+  installPlatformDuckDB: () =>
+    request<DuckDBBinaryStatus>('/platform/telemetry/duckdb/install', { method: 'POST' }),
+  orgTelemetryArchives: (org: string, dataset?: ColdArchiveDataset) =>
     request<{ items: ColdArchivePartition[] }>(`${o(org)}/telemetry/archives`, { query: dataset ? { dataset } : undefined }),
   lookupOrgTelemetryArchive: (
     org: string,
-    body: { dataset: 'otel-traces' | 'waf-events'; day_utc: string; trace_id?: string; request_id?: string },
+    body: { dataset: ColdArchiveDataset; day_utc: string; trace_id?: string; request_id?: string },
   ) => request<{ dataset: string; day_utc: string; items: Record<string, unknown>[] }>(`${o(org)}/telemetry/archives/export`, { method: 'POST', body }),
   downloadOrgTelemetryArchive: (
     org: string,
-    body: { dataset: 'otel-traces' | 'waf-events'; day_utc: string; part?: string },
+    body: { dataset: ColdArchiveDataset; day_utc: string; part?: string },
   ) => request<Blob>(`${o(org)}/telemetry/archives/export`, { method: 'POST', body, blob: true }),
+  queryOrgTelemetry: (org: string, body: DuckQueryRequest) =>
+    request<DuckQueryResult>(`${o(org)}/telemetry/query`, { method: 'POST', body }),
+  compactOrgTelemetry: (org: string) =>
+    request<ColdArchiveCompactionReport>(`${o(org)}/telemetry/compact`, { method: 'POST' }),
 
   // Platform Cloud Compute (providers, pools, elastic machines, kill switch)
   cloudProviders: async (): Promise<CloudProvider[]> => {

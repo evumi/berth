@@ -313,6 +313,25 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			return client.ArtifactState(ctx, req)
 		}
 	}
+	if cfg.RawParquetSink == nil {
+		cfg.RawParquetSink = newPanelRawParquetSink(
+			func() (agentpb.AgentServiceClient, error) {
+				d := staticDispatcher.Load()
+				if d == nil {
+					return nil, errors.New("panel connection unavailable")
+				}
+				return d.staticClient()
+			},
+			func() netguard.Policy {
+				d := staticDispatcher.Load()
+				if d == nil {
+					return netguard.Policy{AllowPrivate: cfg.AllowPrivateDials}
+				}
+				return d.staticDial
+			},
+			nil,
+		)
+	}
 	edgeRun := startEdgeWith(ctx, cfg, ident.NodeID, ident.Ingress, routes, deps.EdgeListen, deps.EdgeListenRetry)
 	defer edgeRun.close()
 	relayRun := startRelay(ctx, cfg, ident.Ingress, routes)
@@ -548,6 +567,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}, deps.DialOptions...)
 	}}
 	defer conns.closeAll()
+	// Flush buffered raw Parquet micro-batches BEFORE conns.closeAll() tears down panel gRPC.
+	defer edgeRun.flushAndStopRawIngest()
 	a.conns = conns
 	a.disp.staticDial = bkDial
 	a.disp.staticClient = func() (agentpb.AgentServiceClient, error) {

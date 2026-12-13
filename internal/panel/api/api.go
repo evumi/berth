@@ -210,6 +210,7 @@ type Deps struct {
 	// Telemetry manages the physically isolated 3-year hot/warm/cold telemetry store.
 	Telemetry   TelemetryManager
 	ColdArchive ColdArchiveManager
+	DuckQuery   DuckDBQuerier
 	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
@@ -307,6 +308,8 @@ type server struct {
 	backupDownloads revealLimiter
 	// archiveExports throttles cold Parquet archive exports/lookups per user (telemetry.go).
 	archiveExports revealLimiter
+	// duckQueries throttles on-demand isolated DuckDB OLAP queries per user (telemetry.go).
+	duckQueries revealLimiter
 	// archiveSem bounds concurrent cold Parquet decrypt/export/lookup operations panel-wide.
 	archiveSem chan struct{}
 	// backupKeyRotations throttles Argon2id backup passphrase rotations per user and org (backup_ext.go, p2.go).
@@ -425,6 +428,7 @@ func newServer(d Deps) *server {
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
 	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
+	s.duckQueries = revealLimiter{limit: 20, window: time.Minute}
 	s.archiveSem = make(chan struct{}, 4)
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
 	s.staticReads = revealLimiter{limit: 60, window: time.Minute}
@@ -630,6 +634,7 @@ func (s *server) routes() http.Handler {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getPlatformTelemetry)
 				r.Put("/", s.putPlatformTelemetry)
+				r.Post("/duckdb/install", s.installPlatformDuckDB)
 			})
 			r.Route("/platform/https", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -875,6 +880,8 @@ func (s *server) routes() http.Handler {
 				r.Get("/traces/{trace}", s.getOrgOTelTrace)
 				r.With(orgWide).Get("/telemetry/archives", s.listOrgTelemetryArchives)
 				r.With(orgEng).Post("/telemetry/archives/export", s.exportOrgTelemetryArchive)
+				r.With(orgWide).Post("/telemetry/query", s.queryOrgTelemetry)
+				r.With(orgEng).Post("/telemetry/compact", s.compactOrgTelemetry)
 				r.Get("/projects/{project}/errors", s.getProjectErrors)
 				r.Get("/services/{service}/errors", s.getServiceErrors)
 				r.Get("/errors/{issue}", s.getOrgError)

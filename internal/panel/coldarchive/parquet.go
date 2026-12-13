@@ -20,6 +20,13 @@ import (
 // wrapped in Berth's XChaCha20-Poly1305 chunked stream format (.parquet.berth).
 // Returns (rowCount, onDiskBytes, sha256Hex, err). If 0 rows are yielded, no file is created.
 func writeParquetFile[T any](dstPath string, encryptKey []byte, produce func(yield func(T) error) error) (int64, int64, string, error) {
+	return writeParquetFileWithRowGroup[T](dstPath, encryptKey, maxRowsPerGroup, produce)
+}
+
+func writeParquetFileWithRowGroup[T any](dstPath string, encryptKey []byte, rowsPerGroup int, produce func(yield func(T) error) error) (int64, int64, string, error) {
+	if rowsPerGroup <= 0 {
+		rowsPerGroup = maxRowsPerGroup
+	}
 	dir := filepath.Dir(dstPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, 0, "", err
@@ -53,7 +60,7 @@ func writeParquetFile[T any](dstPath string, encryptKey []byte, produce func(yie
 	pw := parquet.NewGenericWriter[T](
 		pqOut,
 		parquet.Compression(&zstd.Codec{Level: zstd.DefaultLevel}),
-		parquet.MaxRowsPerRowGroup(maxRowsPerGroup),
+		parquet.MaxRowsPerRowGroup(int64(rowsPerGroup)),
 	)
 
 	var count int64
@@ -173,6 +180,10 @@ func estimatedRowBytes(v any) int64 {
 		return int64(192 + len(r.OrgID) + len(r.EventID) + len(r.ProjectID) + len(r.ServiceID) +
 			len(r.EnvironmentID) + len(r.RequestID) + len(r.Host) + len(r.Method) +
 			len(r.ClientIP) + len(r.Action) + len(r.MatchesJSON))
+	case EdgeEventRow:
+		return int64(192 + len(r.OrgID) + len(r.ServiceID) + len(r.EnvironmentID) + len(r.NodeID) +
+			len(r.RequestID) + len(r.Host) + len(r.Method) + len(r.Path) + len(r.RouteKey) +
+			len(r.TrafficClass) + len(r.ReferrerHost) + len(r.VisitorHash))
 	default:
 		return 256
 	}

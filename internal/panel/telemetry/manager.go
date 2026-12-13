@@ -117,8 +117,9 @@ type Manager struct {
 	cfg      ManagerConfig
 	migrated atomic.Bool
 
-	mu   sync.RWMutex
-	cold ColdArchiveHook
+	mu                sync.RWMutex
+	cold              ColdArchiveHook
+	onSettingsChanged func(context.Context, core.TelemetryPlatform)
 }
 
 // NewManager constructs a telemetry Manager.
@@ -139,6 +140,13 @@ func NewManager(cfg ManagerConfig) *Manager {
 func (m *Manager) SetColdArchive(h ColdArchiveHook) {
 	m.mu.Lock()
 	m.cold = h
+	m.mu.Unlock()
+}
+
+// SetOnSettingsChanged installs a callback invoked after platform telemetry settings update.
+func (m *Manager) SetOnSettingsChanged(fn func(context.Context, core.TelemetryPlatform)) {
+	m.mu.Lock()
+	m.onSettingsChanged = fn
 	m.mu.Unlock()
 }
 
@@ -306,7 +314,17 @@ func (m *Manager) PutSettings(ctx context.Context, in PlatformSettingsInput) (co
 			}
 		}
 	}
-	return m.Settings(ctx)
+	updated, err := m.Settings(ctx)
+	if err != nil {
+		return updated, err
+	}
+	m.mu.RLock()
+	cb := m.onSettingsChanged
+	m.mu.RUnlock()
+	if cb != nil {
+		cb(ctx, updated)
+	}
+	return updated, nil
 }
 
 // ColdS3Credentials decrypts the sealed S3/R2 cold archive credentials for internal uploader use only.
