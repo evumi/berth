@@ -94,6 +94,7 @@ export const en: Messages = {
     yes: 'Yes',
     no: 'No',
     learnMore: 'Learn more',
+    more: 'More',
     justNow: 'just now',
     ago: (s: string) => `${s} ago`,
     minutes: (n: number) => `${n} min`,

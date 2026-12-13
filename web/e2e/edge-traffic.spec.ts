@@ -122,3 +122,57 @@ test('edge traffic fits dark theme and 390px mobile without horizontal overflow'
     await page.screenshot({ path: path.join(shotDir, 'edge-traffic-live-mobile-dark.png'), fullPage: true })
   }
 })
+
+test('edge traffic collapses ranges beyond 90d into the More dropdown and replaces its label on selection', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => {
+    localStorage.setItem('berth_lang', 'zh')
+    localStorage.setItem('berth_theme', 'light')
+  })
+  await page.goto(url)
+
+  await expect(page.getByRole('radio', { name: '今天', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await expect(page.getByRole('radio', { name: '90 天', exact: true })).toBeVisible()
+  await expect(page.getByRole('radio', { name: '180 天', exact: true })).toHaveCount(0)
+
+  const moreTrigger = page.locator('[data-segmented-overflow]')
+  await expect(moreTrigger).toHaveText('更多')
+  await expect(moreTrigger).toHaveAttribute('data-active', 'false')
+
+  // Open More dropdown: shows 180 天, 1 年, 3 年
+  await moreTrigger.click()
+  const menu180 = page.getByRole('menuitemradio', { name: '180 天', exact: true })
+  const menu1y = page.getByRole('menuitemradio', { name: '1 年', exact: true })
+  const menu3y = page.getByRole('menuitemradio', { name: '3 年', exact: true })
+  await expect(menu180).toBeVisible()
+  await expect(menu1y).toBeVisible()
+  await expect(menu3y).toBeVisible()
+  if (shotDir) {
+    await page.screenshot({ path: path.join(shotDir, 'edge-traffic-more-open.png'), animations: 'disabled' })
+  }
+
+  // Selecting an item replaces "更多" with the selected range and activates the trigger
+  await menu1y.click()
+  await expect(moreTrigger).toHaveText('1 年')
+  await expect(moreTrigger).toHaveAttribute('data-active', 'true')
+  await expect(page.getByRole('radio', { name: '今天', exact: true })).toHaveAttribute('aria-checked', 'false')
+  if (shotDir) {
+    await page.screenshot({ path: path.join(shotDir, 'edge-traffic-more-selected.png'), animations: 'disabled' })
+  }
+
+  // Re-opening shows the active item checked and allows switching to 3 年
+  await moreTrigger.click()
+  await expect(page.getByRole('menuitemradio', { name: '1 年', exact: true })).toHaveAttribute('aria-checked', 'true')
+  if (shotDir) {
+    await page.screenshot({ path: path.join(shotDir, 'edge-traffic-more-reopen.png'), animations: 'disabled' })
+  }
+  await page.getByRole('menuitemradio', { name: '3 年', exact: true }).click()
+  await expect(moreTrigger).toHaveText('3 年')
+  await expect(moreTrigger).toHaveAttribute('data-active', 'true')
+
+  // Selecting an inline option restores the trigger label back to "更多"
+  await page.getByRole('radio', { name: '30 天', exact: true }).click()
+  await expect(page.getByRole('radio', { name: '30 天', exact: true })).toHaveAttribute('aria-checked', 'true')
+  await expect(moreTrigger).toHaveText('更多')
+  await expect(moreTrigger).toHaveAttribute('data-active', 'false')
+})

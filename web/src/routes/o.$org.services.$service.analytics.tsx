@@ -198,6 +198,7 @@ function AnalyticsTab() {
                 size="sm"
                 value={range}
                 onChange={setRange}
+                overflowAfter="90d"
                 aria-label={et.rangeLabel}
                 options={EDGE_TRAFFIC_RANGES.map((rng) => ({ value: rng, label: et.ranges[rng] }))}
               />
