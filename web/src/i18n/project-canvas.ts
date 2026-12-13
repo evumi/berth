@@ -7,8 +7,6 @@ const en = {
     grid: 'Grid',
   },
   toolbar: {
-    artifacts: (count: number) => `Standalone sites (${count})`,
-    browse: (count: number) => `Browse hidden sites (${count})`,
     create: 'Create',
     zoomIn: 'Zoom in',
     zoomOut: 'Zoom out',
@@ -158,8 +156,6 @@ const zh: ProjectCanvasMessages = {
     grid: '卡片',
   },
   toolbar: {
-    artifacts: (count: number) => `独立静态站点（${count}）`,
-    browse: (count: number) => `查看已折叠的 ${count} 个静态站点`,
     create: '新建',
     zoomIn: '放大',
     zoomOut: '缩小',
@@ -298,8 +294,6 @@ const ja: ProjectCanvasMessages = {
     grid: 'グリッド',
   },
   toolbar: {
-    artifacts: (count: number) => `単独の静的サイト（${count}）`,
-    browse: (count: number) => `非表示のサイトを表示（${count}）`,
     create: '新規作成',
     zoomIn: '拡大',
     zoomOut: '縮小',
@@ -438,8 +432,6 @@ const es: ProjectCanvasMessages = {
     grid: 'Cuadrícula',
   },
   toolbar: {
-    artifacts: (count: number) => `Sitios independientes (${count})`,
-    browse: (count: number) => `Ver sitios ocultos (${count})`,
     create: 'Crear',
     zoomIn: 'Acercar',
     zoomOut: 'Alejar',

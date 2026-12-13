@@ -27,7 +27,6 @@ import { Route as StatusSlugRouteImport } from './routes/status.$slug'
 import { Route as OOrgIndexRouteImport } from './routes/o.$org.index'
 import { Route as OOrgAccountRouteImport } from './routes/o.$org.account'
 import { Route as OOrgAlertsRouteImport } from './routes/o.$org.alerts'
-import { Route as OOrgArtifactsRouteImport } from './routes/o.$org.artifacts'
 import { Route as OOrgAuditRouteImport } from './routes/o.$org.audit'
 import { Route as OOrgEdgeRouteImport } from './routes/o.$org.edge'
 import { Route as OOrgImportRouteImport } from './routes/o.$org.import'
@@ -57,7 +56,6 @@ import { Route as OOrgSettingsSystemRouteImport } from './routes/o.$org.settings
 import { Route as OOrgSettingsVariablesRouteImport } from './routes/o.$org.settings.variables'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
 import { Route as OOrgProjectsProjectAnalyticsRouteImport } from './routes/o.$org.projects.$project.analytics'
-import { Route as OOrgProjectsProjectArtifactsRouteImport } from './routes/o.$org.projects.$project.artifacts'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
 import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.projects.$project.config'
 import { Route as OOrgProjectsProjectCronRouteImport } from './routes/o.$org.projects.$project.cron'
@@ -185,11 +183,6 @@ const OOrgAccountRoute = OOrgAccountRouteImport.update({
 const OOrgAlertsRoute = OOrgAlertsRouteImport.update({
   id: '/alerts',
   path: '/alerts',
-  getParentRoute: () => OOrgRoute,
-} as any)
-const OOrgArtifactsRoute = OOrgArtifactsRouteImport.update({
-  id: '/artifacts',
-  path: '/artifacts',
   getParentRoute: () => OOrgRoute,
 } as any)
 const OOrgAuditRoute = OOrgAuditRouteImport.update({
@@ -340,12 +333,6 @@ const OOrgProjectsProjectAnalyticsRoute =
   OOrgProjectsProjectAnalyticsRouteImport.update({
     id: '/projects/$project/analytics',
     path: '/projects/$project/analytics',
-    getParentRoute: () => OOrgRoute,
-  } as any)
-const OOrgProjectsProjectArtifactsRoute =
-  OOrgProjectsProjectArtifactsRouteImport.update({
-    id: '/projects/$project/artifacts',
-    path: '/projects/$project/artifacts',
     getParentRoute: () => OOrgRoute,
   } as any)
 const OOrgProjectsProjectComposeRoute =
@@ -587,7 +574,6 @@ export interface FileRoutesByFullPath {
   '/docs/': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
-  '/o/$org/artifacts': typeof OOrgArtifactsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/edge': typeof OOrgEdgeRoute
   '/o/$org/import': typeof OOrgImportRoute
@@ -617,7 +603,6 @@ export interface FileRoutesByFullPath {
   '/o/$org/sandboxes/': typeof OOrgSandboxesIndexRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
-  '/o/$org/projects/$project/artifacts': typeof OOrgProjectsProjectArtifactsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
@@ -674,7 +659,6 @@ export interface FileRoutesByTo {
   '/docs': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
-  '/o/$org/artifacts': typeof OOrgArtifactsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/edge': typeof OOrgEdgeRoute
   '/o/$org/import': typeof OOrgImportRoute
@@ -702,7 +686,6 @@ export interface FileRoutesByTo {
   '/o/$org/sandboxes': typeof OOrgSandboxesIndexRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
-  '/o/$org/projects/$project/artifacts': typeof OOrgProjectsProjectArtifactsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
@@ -761,7 +744,6 @@ export interface FileRoutesById {
   '/docs/': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
-  '/o/$org/artifacts': typeof OOrgArtifactsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/edge': typeof OOrgEdgeRoute
   '/o/$org/import': typeof OOrgImportRoute
@@ -791,7 +773,6 @@ export interface FileRoutesById {
   '/o/$org/sandboxes/': typeof OOrgSandboxesIndexRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
-  '/o/$org/projects/$project/artifacts': typeof OOrgProjectsProjectArtifactsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
@@ -852,7 +833,6 @@ export interface FileRouteTypes {
     | '/docs/'
     | '/o/$org/account'
     | '/o/$org/alerts'
-    | '/o/$org/artifacts'
     | '/o/$org/audit'
     | '/o/$org/edge'
     | '/o/$org/import'
@@ -882,7 +862,6 @@ export interface FileRouteTypes {
     | '/o/$org/sandboxes/'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/analytics'
-    | '/o/$org/projects/$project/artifacts'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
     | '/o/$org/projects/$project/cron'
@@ -939,7 +918,6 @@ export interface FileRouteTypes {
     | '/docs'
     | '/o/$org/account'
     | '/o/$org/alerts'
-    | '/o/$org/artifacts'
     | '/o/$org/audit'
     | '/o/$org/edge'
     | '/o/$org/import'
@@ -967,7 +945,6 @@ export interface FileRouteTypes {
     | '/o/$org/sandboxes'
     | '/o/$org/settings'
     | '/o/$org/projects/$project/analytics'
-    | '/o/$org/projects/$project/artifacts'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
     | '/o/$org/projects/$project/cron'
@@ -1025,7 +1002,6 @@ export interface FileRouteTypes {
     | '/docs/'
     | '/o/$org/account'
     | '/o/$org/alerts'
-    | '/o/$org/artifacts'
     | '/o/$org/audit'
     | '/o/$org/edge'
     | '/o/$org/import'
@@ -1055,7 +1031,6 @@ export interface FileRouteTypes {
     | '/o/$org/sandboxes/'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/analytics'
-    | '/o/$org/projects/$project/artifacts'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
     | '/o/$org/projects/$project/cron'
@@ -1239,13 +1214,6 @@ declare module '@tanstack/react-router' {
       path: '/alerts'
       fullPath: '/o/$org/alerts'
       preLoaderRoute: typeof OOrgAlertsRouteImport
-      parentRoute: typeof OOrgRoute
-    }
-    '/o/$org/artifacts': {
-      id: '/o/$org/artifacts'
-      path: '/artifacts'
-      fullPath: '/o/$org/artifacts'
-      preLoaderRoute: typeof OOrgArtifactsRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/audit': {
@@ -1449,13 +1417,6 @@ declare module '@tanstack/react-router' {
       path: '/projects/$project/analytics'
       fullPath: '/o/$org/projects/$project/analytics'
       preLoaderRoute: typeof OOrgProjectsProjectAnalyticsRouteImport
-      parentRoute: typeof OOrgRoute
-    }
-    '/o/$org/projects/$project/artifacts': {
-      id: '/o/$org/projects/$project/artifacts'
-      path: '/projects/$project/artifacts'
-      fullPath: '/o/$org/projects/$project/artifacts'
-      preLoaderRoute: typeof OOrgProjectsProjectArtifactsRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/projects/$project/compose': {
@@ -1863,7 +1824,6 @@ const OOrgProjectsProjectSettingsRouteWithChildren =
 interface OOrgRouteChildren {
   OOrgAccountRoute: typeof OOrgAccountRoute
   OOrgAlertsRoute: typeof OOrgAlertsRoute
-  OOrgArtifactsRoute: typeof OOrgArtifactsRoute
   OOrgAuditRoute: typeof OOrgAuditRoute
   OOrgEdgeRoute: typeof OOrgEdgeRoute
   OOrgImportRoute: typeof OOrgImportRoute
@@ -1879,7 +1839,6 @@ interface OOrgRouteChildren {
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
   OOrgSandboxesIndexRoute: typeof OOrgSandboxesIndexRoute
   OOrgProjectsProjectAnalyticsRoute: typeof OOrgProjectsProjectAnalyticsRoute
-  OOrgProjectsProjectArtifactsRoute: typeof OOrgProjectsProjectArtifactsRoute
   OOrgProjectsProjectComposeRoute: typeof OOrgProjectsProjectComposeRoute
   OOrgProjectsProjectConfigRoute: typeof OOrgProjectsProjectConfigRoute
   OOrgProjectsProjectCronRoute: typeof OOrgProjectsProjectCronRoute
@@ -1899,7 +1858,6 @@ interface OOrgRouteChildren {
 const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgAccountRoute: OOrgAccountRoute,
   OOrgAlertsRoute: OOrgAlertsRoute,
-  OOrgArtifactsRoute: OOrgArtifactsRoute,
   OOrgAuditRoute: OOrgAuditRoute,
   OOrgEdgeRoute: OOrgEdgeRoute,
   OOrgImportRoute: OOrgImportRoute,
@@ -1915,7 +1873,6 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
   OOrgSandboxesIndexRoute: OOrgSandboxesIndexRoute,
   OOrgProjectsProjectAnalyticsRoute: OOrgProjectsProjectAnalyticsRoute,
-  OOrgProjectsProjectArtifactsRoute: OOrgProjectsProjectArtifactsRoute,
   OOrgProjectsProjectComposeRoute: OOrgProjectsProjectComposeRoute,
   OOrgProjectsProjectConfigRoute: OOrgProjectsProjectConfigRoute,
   OOrgProjectsProjectCronRoute: OOrgProjectsProjectCronRoute,

@@ -7477,8 +7477,8 @@ deployment history. The quota checker charges static sites to `max_static_sites`
 remain independent. Direct uploads and Git builds share the organization lock and
 recheck storage against the final object before committing its metadata.
 
-Explore lists the caller's authorized projects in one organization-wide view. The
-canvas can hide standalone sites while preserving their dependency edges. The panel
+Static sites live directly under their project's services view and remain visible on the
+project canvas alongside other services and dependency edges. `GET /orgs/{org}/artifacts`
 computes production targets from scoped projects, batches service status and groups
 Edge totals by service and day once per telemetry shard. A warm day replaces pruned
 hours. Coverage masks exclude duplicate legacy rows during backfill. The registry

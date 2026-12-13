@@ -10,8 +10,6 @@ import {
   Copy,
   Database,
   ExternalLink,
-  Eye,
-  EyeOff,
   FileCode2,
   Globe,
   HardDrive,
@@ -39,7 +37,6 @@ import {
   SERVICE_CARD_H,
   SERVICE_CARD_W,
   buildProjectTopology,
-  canvasArtifacts,
   canvasStorageKey,
   computeCanvasLayout,
   computeEdgeGeometry,
@@ -306,8 +303,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     staleTime: 60_000,
   })
 
-  const [showArtifacts, setShowArtifacts] = React.useState(false)
-  const discovered = React.useMemo(
+  const topology = React.useMemo(
     () =>
       buildProjectTopology({
         services,
@@ -342,10 +338,6 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       otelMapQ.data,
       otelOverviewQ.data,
     ],
-  )
-
-  const { topology, count: isolated } = React.useMemo(
-    () => canvasArtifacts(discovered, showArtifacts), [discovered, showArtifacts],
   )
   const layout = React.useMemo(() => computeCanvasLayout(topology), [topology])
 
@@ -411,7 +403,6 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
   // Reload saved offsets when switching project or environment kind.
   React.useEffect(() => {
     setOffsets(loadCanvasOffsets(storageKeyName))
-    setShowArtifacts(false)
     setSelectedNodeId(null)
     setCtxMenu(null)
     userNavigatedRef.current = false
@@ -1511,48 +1502,13 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
         )}
       </div>
 
-      {isolated > 0 && (
-        <div data-canvas-ui className="absolute bottom-3.5 right-3.5 z-10 cursor-default">
-          <Button
-            type="button"
-            data-testid="canvas-artifacts"
-            className="h-10 rounded-md bg-surface px-2 text-sm tabular-nums shadow-xs"
-            variant="outline"
-            aria-pressed={showArtifacts}
-            aria-label={ct.toolbar.artifacts(isolated)}
-            title={ct.toolbar.artifacts(isolated)}
-            onClick={() => {
-              userNavigatedRef.current = false
-              autoFittedKeyRef.current = ''
-              setSelectedNodeId(null)
-              setCtxMenu(null)
-              setShowArtifacts((current) => !current)
-            }}
-          >
-            {showArtifacts ? <Eye /> : <EyeOff />}
-            <span className="hidden sm:inline">{ct.toolbar.artifacts(isolated)}</span>
-            <span className="sm:hidden">{isolated}</span>
-          </Button>
-        </div>
-      )}
-      {topology.nodes.length === 0 && isolated > 0 && (
-        <div data-canvas-ui className="absolute inset-x-4 top-1/2 flex -translate-y-1/2 justify-center">
-          <Link
-            className="flex min-h-10 items-center text-sm text-subtitle underline underline-offset-4 hover:text-title"
-            to="/o/$org/projects/$project/artifacts" params={{ org, project }}
-          >
-            {ct.toolbar.browse(isolated)}
-          </Link>
-        </div>
-      )}
-
       {/* Bottom-Center Subtle Interaction Hint Bar (Screenshot 1) */}
-      {!isolated && <div
+      <div
         data-canvas-ui
         className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 cursor-default whitespace-nowrap rounded-md border border-border-light bg-surface/90 px-3 py-1.5 font-mono text-[10.5px] tracking-wide text-description backdrop-blur-xs lg:block"
       >
         {ct.toolbar.hint}
-      </div>}
+      </div>
 
       {/* Right-Click Context Menu */}
       {ctxMenu && ctxNode && (

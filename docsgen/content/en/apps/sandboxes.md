@@ -178,7 +178,7 @@ berth platform sandbox-settings-set \
 
 ## MCP workflow {#mcp}
 
-Berth exposes sandbox commands through the same six MCP tools (`berth_search`, `berth_read`, `berth_write`) without adding tool bloat. See [Connect MCP](/docs/mcp/connect) for client setup.
+Berth exposes sandbox commands through its existing MCP tools (`berth_search`, `berth_read`, `berth_write`) without adding tool bloat. See [Connect MCP](/docs/mcp/connect) for client setup.
 
 ### 1. Enable high-risk tools and grant sandbox scopes
 
@@ -333,6 +333,7 @@ res, err := client.Sandboxes.Exec(ctx, orgID, sbx.ID, berth.SandboxExecRequest{
 ## Related pages {#related}
 
 - [Sandbox CLI command reference](/docs/commands) (search `sandbox`)
+- [Publish directly from a sandbox to a static site](/docs/apps/static-sites#sandbox)
 - [Connect MCP](/docs/mcp/connect)
 - [Authorization and scopes](/docs/mcp/authorization)
 - [Secrets and read-only mode](/docs/mcp/secrets)

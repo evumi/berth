@@ -1,10 +1,7 @@
 import { fileLanguage } from './worker'
 import { describe, expect, it } from 'vitest'
-import type { ServiceWithStatus } from './types'
 import { artifactTags, defaultStaticForm, toStaticConfigInput } from '@/components/static-site-fields'
 import {
-  artifactMatches,
-  production,
   sparklinePath,
   changeFile,
   decodeStaticText,
@@ -117,13 +114,6 @@ describe('artifact settings and discovery', () => {
     expect(sparklinePath([0, 1, NaN, 0, 0, 0, 0])).toBeUndefined()
   })
 
-  it('uses only the production entry for artifact links', () => {
-    const prod = { kind: 'production', url: 'https://public.example' }
-    const preview = { kind: 'preview', url: 'https://preview.example' }
-    expect(production({ environments: [preview, prod] } as ServiceWithStatus)).toBe(prod)
-    expect(production({ environments: [preview] } as ServiceWithStatus)).toBeUndefined()
-  })
-
   it('preserves proxy flags and explicitly clears state, tags and proxies', () => {
     expect(artifactTags(' Team,TEAM， user    research , ')).toEqual(['team', 'user research'])
     const cfg = {
@@ -146,18 +136,5 @@ describe('artifact settings and discovery', () => {
       tags: [],
       proxy_routes: [],
     })
-  })
-  it('filters by type, tag, keyword and expiry together', () => {
-    const service = {
-      name: 'example',
-      kind: 'static',
-      static: { artifact_kind: 'doc', title: 'Brief', tags: ['qa'], expires_at: '2026-06-01T00:00:00Z' },
-    } as ServiceWithStatus
-    const filters = { kind: 'doc', tag: 'qa', query: ' BRIEF ', expiry: 'active' }
-    expect(artifactMatches(service, filters, 0)).toBe(true)
-    expect(artifactMatches(service, filters, Date.parse('2026-06-01T00:00:00Z'))).toBe(false)
-    for (const change of [{ kind: 'site' }, { tag: 'eng' }, { query: 'budget' }, { expiry: 'permanent' }])
-      expect(artifactMatches(service, { ...filters, ...change }, 0)).toBe(false)
-    expect(artifactMatches({ ...service, kind: 'http' }, filters, 0)).toBe(false)
   })
 })

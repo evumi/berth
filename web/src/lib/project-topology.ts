@@ -991,23 +991,6 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
   }
 }
 
-// Generated ingress pills belong to the site. All other edges count in both
-// directions, including inferred links discovered after the first render.
-export function canvasArtifacts(full: ProjectTopology, show: boolean) {
-  const isolated = new Set(full.nodes.filter((n) => n.kind === 'static').map((n) => n.id))
-  for (const edge of full.edges) {
-    if (edge.kind === 'domain') continue
-    isolated.delete(edge.source)
-    isolated.delete(edge.target)
-  }
-  const count = isolated.size
-  if (show || !count) return { topology: full, count }
-  const nodes = full.nodes.filter((n) => !isolated.has(n.targetServiceId ?? n.id))
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]))
-  const edges = full.edges.filter((e) => nodeMap.has(e.source) && nodeMap.has(e.target))
-  return { count, topology: { ...full, nodes, nodeMap, edges, serviceCount: full.serviceCount - count } }
-}
-
 function cardHeightFor(n: ProjectCanvasNode): number {
   if (n.kind === 'domain') return DOMAIN_CARD_H
   if (n.volumeLabel || n.publicUrl || n.backupSummary) return SERVICE_CARD_TALL_H

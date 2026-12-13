@@ -1,5 +1,5 @@
 import { validStaticPath } from './static-pack'
-import type { ArtifactKind, StaticManifest, ServiceWithStatus } from './types'
+import type { ArtifactKind, StaticManifest } from './types'
 import { safeHttpUrl } from './utils'
 
 export const kinds: ArtifactKind[] = ['site', 'doc', 'slides', 'data', 'diagram', 'gallery']
@@ -85,34 +85,6 @@ export function initialFile(files: StaticManifest['files']) {
   return (
     (files.find((f) => f.path === 'index.html') ?? files.find((f) => editableFile(f.path, f.size)) ?? files[0])
       ?.path ?? ''
-  )
-}
-
-export function production(s: ServiceWithStatus) {
-  return s.environments?.find((env) => env.kind === 'production')
-}
-export function artifactMatches(
-  s: ServiceWithStatus,
-  filters: { kind: string; tag: string; query: string; expiry: string },
-  now: number,
-) {
-  const cfg = s.static
-  const deadline = cfg?.expires_at ? Date.parse(cfg.expires_at) : Infinity
-  const terms = [s.name, cfg?.title, cfg?.description, ...(cfg?.tags ?? [])].join(' ').toLowerCase()
-  return (
-    s.kind === 'static' &&
-    (!filters.kind || (cfg?.artifact_kind || 'site') === filters.kind) &&
-    (!filters.tag || cfg?.tags?.includes(filters.tag)) &&
-    terms.includes(filters.query.toLowerCase().trim()) &&
-    (!filters.expiry ||
-      (
-        {
-          expired: deadline <= now,
-          active: deadline > now,
-          scheduled: deadline !== Infinity,
-          permanent: deadline === Infinity,
-        } as Record<string, boolean>
-      )[filters.expiry])
   )
 }
 

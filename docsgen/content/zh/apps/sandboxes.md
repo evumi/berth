@@ -178,7 +178,7 @@ berth platform sandbox-settings-set \
 
 ## MCP 接入指南 {#mcp}
 
-沙箱命令直接复用 Berth 的六个 MCP 工具（`berth_search`、`berth_read`、`berth_write`），无需膨胀工具列表。客户端基础配置请先参考[连接 MCP](/docs/mcp/connect)。
+沙箱命令直接复用 Berth 现有的 MCP 工具（`berth_search`、`berth_read`、`berth_write`），无需膨胀工具列表。客户端基础配置请先参考[连接 MCP](/docs/mcp/connect)。
 
 ### 1. 开启高风险命令并授予沙箱权限范围
 
@@ -333,6 +333,7 @@ res, err := client.Sandboxes.Exec(ctx, orgID, sbx.ID, berth.SandboxExecRequest{
 ## 相关文档 {#related}
 
 - [沙箱 CLI 命令参考](/docs/commands)（搜索 `sandbox`）
+- [从隔离沙箱直接发布静态站点](/docs/apps/static-sites#sandbox)
 - [连接 MCP](/docs/mcp/connect)
 - [授权与权限范围](/docs/mcp/authorization)
 - [密钥与只读模式](/docs/mcp/secrets)

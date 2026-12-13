@@ -1,4 +1,3 @@
-import { useArtifacts } from '@/i18n/artifacts'
 import * as React from 'react'
 import { useGeoText } from '@/i18n/geo'
 import { serviceOtelActive } from '@/lib/otel'
@@ -20,7 +19,6 @@ import {
   Globe,
   House,
   LayoutDashboard,
-  LayoutGrid,
   Rocket,
   Terminal,
   UserRound,
@@ -688,7 +686,6 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const artifacts = useArtifacts()
   const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText(), cloud = useCloudComputeText()
   const me = useMe()
   const membership = useOrgMembership(org)
@@ -698,7 +695,6 @@ function useOrgTabs(org: string): TabItem[] {
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
   const nodeWarn = (nodes.data?.items ?? []).filter((n) => n.status !== 'online' || (n.warnings?.length ?? 0) > 0).length
   const items: TabItem[] = [{ to: '/o/$org', label: t.nav.projects, icon: FolderKanban, exact: true }]
-  items.push({ to: '/o/$org/artifacts', label: artifacts.explore, icon: LayoutGrid })
   if (canAccessSandboxes(membership)) items.push({ to: '/o/$org/sandboxes', label: t.nav.sandboxes, icon: Box })
   const updates = useQuery({ ...q.updates(), enabled: me.platform_admin })
   // Firing alerts get the same orange count as nodes that need a look.
@@ -826,7 +822,7 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/advanced', key: 'advanced', icon: Settings },
 ] as const
 
-export type ProjectTab = 'services' | 'artifacts' | 'previews' | 'config' | CapabilityTab | 'settings'
+export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
 
 /**
  * Which project tab the URL shows: a sub-path (`/config`, `/cron`, `/kv`, `/queues`, `/settings/...`),
@@ -835,14 +831,13 @@ export type ProjectTab = 'services' | 'artifacts' | 'previews' | 'config' | Capa
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['artifacts', 'config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
 }
 
 const PROJECT_TAB_PATHS = {
-  artifacts: '/o/$org/projects/$project/artifacts',
   config: '/o/$org/projects/$project/config',
   cron: '/o/$org/projects/$project/cron',
   kv: '/o/$org/projects/$project/kv',
@@ -857,7 +852,6 @@ const PROJECT_TAB_PATHS = {
 function ProjectTabs({ org, project }: { org: string; project: string }) {
   const t = useT()
   const loc = useRouterState({ select: (s) => ({ pathname: s.location.pathname, hash: s.location.hash }) })
-  const artifacts = useArtifacts()
   const tab = projectTabFor(loc, `/o/${org}/projects/${project}`)
   const router = useRouter()
   const navigate = useNavigate()
@@ -865,7 +859,6 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
   const caps = useQuery(q.capabilities(org, project))
   const items: { key: ProjectTab; label: string; hash?: string }[] = [
     { key: 'services', label: t.nav.services },
-    { key: 'artifacts', label: artifacts.explore },
     { key: 'previews', label: t.nav.previews, hash: 'previews' },
     { key: 'config', label: t.nav.config },
     ...capabilityTabs(caps.data).map((k) => ({ key: k, label: t.nav[k] })),
@@ -884,7 +877,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             </Link>
           })}
         </SettingsNavGroup>
-        const Icon = { services: Boxes, artifacts: LayoutGrid, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
+        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)

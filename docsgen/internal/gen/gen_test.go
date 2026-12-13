@@ -216,13 +216,17 @@ func TestTwinLinksResolve(t *testing.T) {
 
 func TestBannedPhrasesAbsent(t *testing.T) {
 	out := built(t)
-	banned := []string{"for ai", "ai-friendly", "ai friendly", "ai-ready", "ai-powered", "给 ai", "给ai", "ai 友好", "ai友好", "面向 ai", ".html"}
+	banned := []string{"for ai", "ai-friendly", "ai friendly", "ai-ready", "ai-powered", "给 ai", "给ai", "ai 友好", "ai友好", "面向 ai"}
+	htmlLink := regexp.MustCompile(`(?i)(?:\]\(|href=["']|src=["'])[^)\s"']*\.html\b`)
 	walk(t, out, func(rel string, data []byte) {
 		low := strings.ToLower(string(data))
 		for _, b := range banned {
 			if strings.Contains(low, b) {
 				t.Errorf("%s contains %q", rel, b)
 			}
+		}
+		if m := htmlLink.FindString(string(data)); m != "" {
+			t.Errorf("%s contains an HTML link %q", rel, m)
 		}
 	})
 }

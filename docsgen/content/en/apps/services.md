@@ -17,7 +17,7 @@ Every non-database, non-Worker service has a `kind` (default `http`). Changing `
 | `background` | Private worker/consumer; `port` must be `0`, `public` false, no domains | Optional exec-form `health.command` (`["CMD", ...]`, never via shell) | Image-baked `HEALTHCHECK` is ignored; restarts on failure |
 | `static` | Zero-container edge hosting (`instances: 0`, `port: 0`) served directly from immutable `.site` bundles on every ingress node | None (instant activation) | Supports `_redirects`, `_headers` (service header overrides apply after repo `_headers`), `clean_urls`, `spa_fallback`, pre-compressed Brotli/gzip, WAF response-header inspection, direct archive upload, and instant rollback |
 
-Configure with [berth service create](/docs/commands/service-create) or [berth service update](/docs/commands/service-update). Static bundle storage defaults to platform settings (`panel_local`, S3, or Berth Object Storage) and can be overridden per organization.
+Configure with [berth service create](/docs/commands/service-create) or [berth service update](/docs/commands/service-update). Static bundle storage defaults to platform settings (`panel_local`, S3, or Berth Object Storage) and can be overridden per organization. For MCP publishing, Studio editing, same-origin proxies, and `/_berth/state`, see [Static sites & artifacts](/docs/apps/static-sites).
 
 ## Public TCP/UDP port exposure {#public-ports}
 

@@ -96,9 +96,9 @@ url = "https://berth.example.com/mcp"
 
 能做的事 = 你的角色 ∩ 授权的权限范围 ∩ 授权的组织。详见[授权与权限范围](/docs/mcp/authorization)。
 
-## 六个工具 {#tools}
+## 七个工具 {#tools}
 
-服务器不是每条路由一个工具，而是在 CLI 的命令表之上提供六个工具。新的 CLI 命令不需要新工具就能用于 MCP，工具列表也保持很短。
+服务器不是每条路由一个工具，而是在 CLI 的命令表之上提供七个工具。新的 CLI 命令不需要新工具就能用于 MCP，工具列表也保持很短。
 
 | 工具 | 类型 | 说明 |
 |---|---|---|
@@ -108,6 +108,7 @@ url = "https://berth.example.com/mcp"
 | `berth_logs` | 只读 | 最近的运行日志（`tail` 最多 2000）或一次部署的构建日志，不持续跟随 |
 | `berth_write` | 会改动 | 执行一条有改动的命令，客户端应逐次确认 |
 | `berth_deploy` | 会改动 | 部署，或用 `rollback_of` 回滚，并跟到结束 |
+| `berth_publish_static` | 会改动 | 创建、整包替换或增量修补静态站点并跟到上线（详见[静态站点与 Artifact 发布](/docs/apps/static-sites#ai-publish)） |
 
 所有工具的 `openWorldHint` 都是 `false`：它们只访问 Berth 面板。每个[命令页](/docs/commands)都说明由哪个工具执行。
 
@@ -124,7 +125,7 @@ url = "https://berth.example.com/mcp"
 
 | 选项 | 效果 |
 |---|---|
-| `berth mcp --read-only` | 不提供 `berth_write` 和 `berth_deploy`，提示只剩 `diagnose-deployment`。 |
+| `berth mcp --read-only` | 不提供 `berth_write`、`berth_deploy` 和 `berth_publish_static`，提示只剩 `diagnose-deployment`。 |
 | `berth mcp --enable-high-risk` | 显示高风险命令：`database query`、`database browse`、`kv`、队列消息、存储对象，以及隔离沙箱写入与执行命令（`sandbox create`、`sandbox exec`、`sandbox file-*`、`sandbox port-*`、`sandbox kill`）。授权里仍需包含对应的权限范围（如 `sandboxes:write`）。详见[隔离沙箱 MCP 指南](/docs/apps/sandboxes#mcp)。 |
 | `/mcp?high_risk=1` | 远程方式下的同一个开关。 |
 
@@ -134,6 +135,8 @@ url = "https://berth.example.com/mcp"
 |---|---|---|
 | `deploy-service` | `org`, `service`, `env?` | 部署并跟随，失败时解释原因 |
 | `deploy-repo` | `org`, `project`, `repo_url`, `branch?`, `name?` | 从 Git 创建服务（需要时创建数据库），设置变量并部署 |
+| `publish-static-site` | `org`, `project?`, `service?`, `name?` | 检查线上快照、发布静态站点或 Artifact、跟随日志并返回上线 URL |
+| `remix-artifact` | `org`, `service`, `project?`, `deployment?`, `name?` | 基于已有静态站点创建副本或增量修补并确认上线 URL |
 | `diagnose-deployment` | `org`, `deployment` | 读取部署、日志和服务保存的日志，解释原因，不做改动 |
 
 ## 资源 {#resources}

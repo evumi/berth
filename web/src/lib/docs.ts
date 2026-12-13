@@ -129,7 +129,7 @@ export type DocsTarget =
 const GUIDE_PATHS = new Set([
   'cli/install', 'cli/login', 'cli/first-deploy',
   'mcp/connect', 'mcp/authorization', 'mcp/secrets',
-  'apps/headers', 'apps/services', 'apps/sandboxes',
+  'apps/headers', 'apps/services', 'apps/static-sites', 'apps/sandboxes',
   'platform/architecture', 'platform/plugins', 'platform/otel', 'platform/notifications', 'platform/podman', 'platform/cloud-compute', 'platform/github-runners', 'platform/benchmark',
 ])
 

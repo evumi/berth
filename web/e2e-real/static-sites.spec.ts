@@ -231,8 +231,6 @@ for (const theme of ['light', 'dark'])
     await expect(page.getByLabel(words.quota)).toBeVisible()
     await shot('hosting', true)
     await page.goto(projectPath)
-    await expect(page.getByTestId('canvas-artifacts')).toHaveAttribute('aria-pressed', 'false')
-    await page.getByTestId('canvas-artifacts').click()
     await expect(page.getByText('marketing-docs', { exact: true }).first()).toBeVisible()
     await shot('project', true)
     await button(zh.nav.addNew).click()
@@ -268,7 +266,7 @@ for (const theme of ['light', 'dark'])
     expect(errors).toEqual([])
   })
 
-async function checkTouchTargets(page: Page, area: 'artifact-card' | 'artifact-workbench') {
+async function checkTouchTargets(page: Page, area: 'artifact-workbench') {
   const misses = () =>
     page
       .getByTestId(area)
@@ -366,8 +364,6 @@ async function fixture(page: Page, theme: string, projectName: string) {
           })
           .toBeLessThan(40)
       }
-      if ((name === 'explore' || name === 'org-explore') && width < 640)
-        await checkTouchTargets(page, 'artifact-card')
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth), {
           message: name + ' at ' + width,
@@ -390,7 +386,7 @@ async function fixture(page: Page, theme: string, projectName: string) {
 
 for (const theme of ['light', 'dark'])
   test(`Artifact Studio, compare and remix in ${theme}`, async ({ page }) => {
-    const { errors, org, headers, projectId, projectPath, shot, dialog, button } = await fixture(
+    const { errors, org, headers, projectId, shot, dialog, button } = await fixture(
       page,
       theme,
       'Studio',
@@ -549,18 +545,6 @@ for (const theme of ['light', 'dark'])
     await page.keyboard.press('Escape')
     await page.goto(url + '/deployments')
     await expect(button('对比版本')).toBeVisible()
-    await page.goto(projectPath)
-    await page.getByRole('link', { name: '静态产物' }).click()
-    await expect(page.getByTestId('artifact-card')).toContainText('Project brief')
-    await shot('explore', true)
-    await page.getByRole('searchbox').fill('nothing here')
-    await expect(page.getByTestId('artifact-card')).toHaveCount(0)
-    await page.getByRole('searchbox').fill('release')
-    await button('创建副本').click()
-    await page.locator('#fork-name').fill('brief-remix')
-    await dialog.getByRole('button', { name: '创建副本' }).click()
-    await expect(page.getByText('==> Live', { exact: false }).first()).toBeVisible({ timeout: 12000 })
-    await expect(page.getByText(zh.trigger.fork!, { exact: true }).first()).toBeVisible()
     const sibling = await page.request.post(api + '/projects/' + projectId + '/services', {
       headers,
       data: {
@@ -728,58 +712,25 @@ for (const theme of ['light', 'dark'])
     expect(row.environments.some((e: { kind: string }) => e.kind === 'production')).toBe(true)
 
     await page.goto(projectPath)
-    const toggle = page.getByTestId('canvas-artifacts')
     const node = (id: string) => page.locator(`[data-canvas-node="${id}"]`)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
-    await expect(node(standalone)).toHaveCount(0)
-    await expect(node('domain:' + standalone)).toHaveCount(0)
+    await expect(page.getByTestId('canvas-artifacts')).toHaveCount(0)
+    await expect(node(standalone)).toBeVisible()
+    await expect(node('domain:' + standalone)).toBeVisible()
     await expect(node(linked)).toBeVisible()
     await expect(node(http)).toBeVisible()
-    await shot('canvas-folded', true)
-    await toggle.focus()
-    await page.keyboard.press('Enter')
-    await expect(node(standalone)).toBeVisible()
-    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
-    await shot('canvas-expanded', true)
-    await toggle.click()
-    await expect(node(standalone)).toHaveCount(0)
-    await expect(node(linked)).toBeVisible()
+    await shot('canvas-static', true)
 
-    await page.goto(prefix)
-    await page.getByRole('link', { name: '静态产物', exact: true }).click()
-    await expect(page).toHaveURL(prefix + '/artifacts')
-    const project = page.getByRole('combobox', { name: '项目', exact: true })
-    await project.click()
-    await page.getByRole('option', { name: 'Insights ' + theme, exact: true }).click()
-    const cards = page.getByTestId('artifact-card')
-    await expect(cards).toHaveCount(2)
-    const card = cards.filter({ hasText: 'Northwind guide' }).filter({ hasText: 'Insights ' + theme })
-    const trend = card.getByRole('img', { name: /每日请求数/ })
+    const url = prefix + '/services/' + standalone
+    await page.goto(url)
+    const traffic = page.getByTestId('artifact-traffic')
+    const trend = traffic.getByRole('img', { name: /每日请求数/ })
     await expect(trend).toBeVisible()
     await expect(trend).toHaveAttribute(
       'aria-label',
       new RegExp(row.traffic.sparkline.map((n: number) => n.toLocaleString('zh-CN')).join(' · ')),
     )
-    await expect(card).toContainText('访客人次')
-    await expect(card.getByRole('link', { name: '工作台' })).toHaveAttribute(
-      'href',
-      prefix + '/services/' + standalone + '/files',
-    )
-    if (!report.evumi_available) await expect(card).not.toContainText('Evumi')
-    await shot('org-explore', true)
-    await page.getByRole('searchbox').fill('team')
-    await expect(cards).toHaveCount(1)
-    await page.getByRole('searchbox').fill('absent')
-    await expect(cards).toHaveCount(0)
-    await shot('org-explore-empty')
-    await button('清除筛选').click()
-    await expect(card).toBeVisible()
-    await card.getByRole('link', { name: 'Northwind guide', exact: true }).click()
-    const url = prefix + '/services/' + standalone
-    await expect(page).toHaveURL(url)
-    await expect(cards).toHaveCount(0)
-    const traffic = page.getByTestId('artifact-traffic')
-    await expect(traffic.getByRole('img')).toBeVisible()
+    await expect(traffic).toContainText('访客人次')
+    if (!report.evumi_available) await expect(traffic).not.toContainText('Evumi')
     await shot('traffic-overview', true)
     const edge = page.waitForResponse(
       (r) => r.url().includes('/' + standalone + '/edge-traffic?') && r.url().includes('range=7d'),
@@ -887,9 +838,8 @@ for (const theme of ['light', 'dark'])
         await expect
           .poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth))
           .toBe(0)
-        await page.goto(prefix + '/artifacts')
-        await expect(card.getByRole('link', { name: label, exact: true })).toBeVisible()
-        await checkTouchTargets(page, 'artifact-card')
+        await page.goto(url)
+        await expect(page.getByTestId('artifact-traffic').getByRole('link', { name: label, exact: true })).toBeVisible()
         await expect
           .poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth))
           .toBe(0)

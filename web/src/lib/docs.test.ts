@@ -28,6 +28,8 @@ describe('docsTarget', () => {
     expect(docsTarget('mcp/secrets/')).toEqual({ kind: 'guide', path: 'mcp/secrets' })
     expect(docsTarget('apps/headers')).toEqual({ kind: 'guide', path: 'apps/headers' })
     expect(docsTarget('apps/services')).toEqual({ kind: 'guide', path: 'apps/services' })
+    expect(docsTarget('apps/static-sites')).toEqual({ kind: 'guide', path: 'apps/static-sites' })
+    expect(docsTarget('apps/sandboxes')).toEqual({ kind: 'guide', path: 'apps/sandboxes' })
     expect(docsTarget('platform/architecture')).toEqual({ kind: 'guide', path: 'platform/architecture' })
     expect(docsTarget('platform/plugins')).toEqual({ kind: 'guide', path: 'platform/plugins' })
     expect(docsTarget('platform/otel')).toEqual({ kind: 'guide', path: 'platform/otel' })

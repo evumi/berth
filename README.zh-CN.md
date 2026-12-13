@@ -145,7 +145,7 @@ pnpm e2e:real
 | [PROJECT-HTTPS](docs/PROJECT-HTTPS.md) | 平台 / 组织 DNS Provider、共享、通配符与自动续期 |
 | [DNS-PROVIDERS-AND-DB-TLS](docs/DNS-PROVIDERS-AND-DB-TLS.md) | 数据库外部访问的平台证书与 DNS |
 | [ARCHITECTURE](docs/ARCHITECTURE.md)、[API](docs/API.md) | 当前架构与接口契约 |
-| [WORKERS](docs/WORKERS.md)、[PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Worker 与项目平台能力 |
+| [WORKERS](docs/WORKERS.md)、[静态站点与 Artifact](docs/STATIC-SITES.zh-CN.md)、[PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Worker、零容器静态站点与 AI 一键发布 Artifact、项目平台能力 |
 | [WAF](docs/WAF.md)、[OTEL](docs/OTEL.md)、[ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | 可选 WAF、服务 OpenTelemetry（`berth-otel`）、GitHub Actions 构建 |
 | [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复、数据库节点丢失和控制面迁移 |
 | [UNINSTALL](docs/UNINSTALL.zh-CN.md) | 移除节点与控制节点、保留数据与完全清除、残留检查 |

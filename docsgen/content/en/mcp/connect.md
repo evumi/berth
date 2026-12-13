@@ -96,9 +96,9 @@ Any client that speaks Streamable HTTP and the MCP authorization spec works the 
 
 What a caller may do is their role ∩ the grant's scopes ∩ the grant's organizations. The details are in [Authorization and scopes](/docs/mcp/authorization).
 
-## Six tools {#tools}
+## Seven tools {#tools}
 
-Instead of one tool per route, the server offers six tools over the CLI's command table. A new CLI command reaches MCP without a new tool, and the tool list stays small.
+Instead of one tool per route, the server offers seven tools over the CLI's command table. A new CLI command reaches MCP without a new tool, and the tool list stays small.
 
 | Tool | Kind | What it does |
 |---|---|---|
@@ -108,6 +108,7 @@ Instead of one tool per route, the server offers six tools over the CLI's comman
 | `berth_logs` | Read only | Recent runtime logs (`tail` up to 2000) or a deployment's build log; never follows |
 | `berth_write` | Changes state | Runs one changing command; clients should confirm each call |
 | `berth_deploy` | Changes state | Deploys, or rolls back with `rollback_of`, and follows to the end |
+| `berth_publish_static` | Changes state | Creates, replaces, or patches a static site and follows to live (see [Static sites & artifacts](/docs/apps/static-sites#ai-publish)) |
 
 `openWorldHint` is `false` on every tool: they only touch the Berth panel. Each [command page](/docs/commands) says which tool runs it.
 
@@ -124,7 +125,7 @@ See [Secrets, read-only and high risk](/docs/mcp/secrets).
 
 | Option | Effect |
 |---|---|
-| `berth mcp --read-only` | Leaves out `berth_write` and `berth_deploy`; only the `diagnose-deployment` prompt remains. |
+| `berth mcp --read-only` | Leaves out `berth_write`, `berth_deploy`, and `berth_publish_static`; only the `diagnose-deployment` prompt remains. |
 | `berth mcp --enable-high-risk` | Shows high-risk commands: `database query`, `database browse`, `kv`, queue messages, storage objects, and isolated sandbox writes (`sandbox create`, `sandbox exec`, `sandbox file-*`, `sandbox port-*`, `sandbox kill`). The grant needs the matching scope too (e.g. `sandboxes:write`). See [Isolated sandboxes](/docs/apps/sandboxes#mcp). |
 | `/mcp?high_risk=1` | The same switch for the remote endpoint. |
 
@@ -134,6 +135,8 @@ See [Secrets, read-only and high risk](/docs/mcp/secrets).
 |---|---|---|
 | `deploy-service` | `org`, `service`, `env?` | Deploys and follows, and explains a failure |
 | `deploy-repo` | `org`, `project`, `repo_url`, `branch?`, `name?` | Creates a service from Git (and a database if needed), sets variables, deploys |
+| `publish-static-site` | `org`, `project?`, `service?`, `name?` | Inspects the live snapshot, publishes a static site or artifact, follows logs, and reports the live URL |
+| `remix-artifact` | `org`, `service`, `project?`, `deployment?`, `name?` | Forks or inspects an existing static site, patches the reviewed version, and confirms the live URL |
 | `diagnose-deployment` | `org`, `deployment` | Reads the deployment, its logs and the service's stored logs; explains the cause and changes nothing |
 
 ## Resources {#resources}

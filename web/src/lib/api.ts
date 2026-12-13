@@ -1003,8 +1003,6 @@ export const api = {
   }) => request<ArtifactPublish>(`${o(org)}/services/${id(service)}/static-files`, { method: 'PATCH', body: { ...body, source: 'web' } }),
   staticDiff: (org: string, service: string, from: string, to: string) =>
     request<ArtifactDiff>(`${o(org)}/services/${id(service)}/static-diff`, { query: { from, to } }),
-  forkStatic: (org: string, service: string, body: { project_id: string; name: string; deployment_id: string }) =>
-    request<ArtifactPublish>(`${o(org)}/services/${id(service)}/static-fork`, { method: 'POST', body }),
   publishSandbox: (org: string, project: string | undefined, sandbox: string, body: {
     path: string; project_id: string; service_id?: string; name?: string; message?: string; auto_viewer?: boolean; directory_listing?: boolean
   }) => request<ArtifactPublish>(`${o(org)}${project ? `/projects/${id(project)}` : ''}/sandboxes/${id(sandbox)}/publish-static`, { method: 'POST', body }),

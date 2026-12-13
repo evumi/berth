@@ -17,7 +17,7 @@ summary: 服务类型（http、grpc、background、static）、公网 TCP/UDP �
 | `background` | 私有消费者/后台任务；`port` 必须为 `0`、`public` 为 false、无域名 | 可选 exec 形式 `health.command`（`["CMD", ...]`，不经 shell） | 忽略镜像自带 `HEALTHCHECK`；异常退出按重启策略拉起 |
 | `static` | 零容器边缘托管（`instances: 0`、`port: 0`），各入口节点直接从不可变 `.site` 包提供静态资源 | 无需探测（即时生效） | 支持 `_redirects`、`_headers`（服务 Header 覆写优先级高于仓库 `_headers`）、`clean_urls`、`spa_fallback`、预压缩 Brotli/gzip、WAF 响应头检测、归档直传与秒级回滚 |
 
-可通过 [berth service create](/docs/commands/service-create) 或 [berth service update](/docs/commands/service-update) 配置。静态站点存储默认沿用平台配置（`panel_local`、S3 或 Berth 对象存储），亦可在组织级覆盖。
+可通过 [berth service create](/docs/commands/service-create) 或 [berth service update](/docs/commands/service-update) 配置。静态站点存储默认沿用平台配置（`panel_local`、S3 或 Berth 对象存储），亦可在组织级覆盖；完整发布方式、MCP 一键发布、同源代理与 `/_berth/state` 轻量状态见[静态站点与 Artifact 发布](/docs/apps/static-sites)。
 
 ## 公网 TCP/UDP 端口暴露 {#public-ports}
 

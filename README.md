@@ -145,7 +145,7 @@ pnpm e2e:real
 | [PROJECT-HTTPS](docs/PROJECT-HTTPS.md) | Platform / organization DNS providers, sharing, wildcards, and automatic renewal |
 | [DNS-PROVIDERS-AND-DB-TLS](docs/DNS-PROVIDERS-AND-DB-TLS.md) | Platform certificates and DNS for external database access |
 | [ARCHITECTURE](docs/ARCHITECTURE.md), [API](docs/API.md) | Current architecture and API contracts |
-| [WORKERS](docs/WORKERS.md), [PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Workers and project platform capabilities |
+| [WORKERS](docs/WORKERS.md), [STATIC-SITES](docs/STATIC-SITES.md), [PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Workers, zero-container static sites & MCP artifact publishing, and project platform capabilities |
 | [WAF](docs/WAF.md), [OTEL](docs/OTEL.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF, Service OpenTelemetry (`berth-otel`), and GitHub Actions builds |
 | [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, lost database nodes, and control-plane migration |
 | [UNINSTALL](docs/UNINSTALL.md) / [中文](docs/UNINSTALL.zh-CN.md) | Removing nodes and the control node, keep-data vs purge, verification |
