@@ -158,8 +158,10 @@ function NodeMemoryView({ node }: { node: BerthNode }) {
         <div className="-mx-1 max-w-full overflow-x-auto px-1 scrollbar-none">
           <Segmented
             size="sm"
+            aria-label={t.metrics.rangeLabel}
             value={range}
             onChange={setRange}
+            overflowAfter="90d"
             options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
           />
         </div>

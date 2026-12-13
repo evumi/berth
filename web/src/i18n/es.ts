@@ -94,6 +94,7 @@ export const es: Messages = {
     yes: 'Sí',
     no: 'No',
     learnMore: 'Más información',
+    more: 'Más',
     justNow: 'ahora mismo',
     ago: (s: string) => `hace ${s}`,
     minutes: (n: number) => `${n} min`,
