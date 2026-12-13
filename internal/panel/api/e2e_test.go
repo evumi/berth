@@ -871,8 +871,8 @@ func TestViewerCannotWrite(t *testing.T) {
 		if method == "GET" && !ownerOnlyReads[route] {
 			continue
 		}
-		// Viewers run analytics reports by design.
-		if strings.HasSuffix(route, "/analytics/reports") || strings.HasSuffix(route, "/analytics/reports/*") {
+		// Viewers run read-only analytics reports and DuckDB telemetry queries by design.
+		if strings.HasSuffix(route, "/analytics/reports") || strings.HasSuffix(route, "/analytics/reports/*") || strings.HasSuffix(route, "/telemetry/query") {
 			continue
 		}
 		n++

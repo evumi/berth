@@ -116,3 +116,27 @@ func TestPanelRawParquetSinkPresignedAndInlinePaths(t *testing.T) {
 		t.Fatalf("unexpected inline commit: %+v", fc2.lastCommit)
 	}
 }
+
+func TestDispatcherReplaysEdgeIngestConfigOnLateEdgeStart(t *testing.T) {
+	d := &dispatcher{}
+	res := d.run(context.Background(), "req_cfg", &agentpb.PanelMessage{
+		Cmd: &agentpb.PanelMessage_EdgeIngestConfig{
+			EdgeIngestConfig: &agentpb.SetEdgeIngestConfig{
+				RawIngestEnabled:     true,
+				HllPrecision:         14,
+				FlushIntervalSeconds: 15,
+				FlushMaxRows:         8000,
+				MaxBufferMb:          128,
+			},
+		},
+	})
+	if !res.GetOk() {
+		t.Fatalf("SetEdgeIngestConfig before edge start failed: %+v", res)
+	}
+	srv := edge.New(edge.Config{Addr: "127.0.0.1:0", NodeID: "node_late"})
+	defer srv.StopRawIngest()
+	d.edgeStarted(srv)
+	if !srv.RawIngestEnabled() {
+		t.Fatal("expected late-bound edge server to receive cached SetEdgeIngestConfig")
+	}
+}

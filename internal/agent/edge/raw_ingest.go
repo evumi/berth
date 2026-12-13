@@ -602,3 +602,8 @@ func (s *Server) StopRawIngest() {
 		s.rawIngest.Stop()
 	}
 }
+
+// RawIngestEnabled reports whether 100% raw Edge Parquet ingest is currently enabled.
+func (s *Server) RawIngestEnabled() bool {
+	return s.rawIngest != nil && s.rawIngest.enabled.Load()
+}

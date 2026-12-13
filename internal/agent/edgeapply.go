@@ -240,6 +240,9 @@ func (d *dispatcher) edgeStarted(s *edge.Server) {
 	if d.routes != nil {
 		d.routes.EdgeURL = s.URL()
 	}
+	if d.edgeIngestCfg != nil && s != nil {
+		s.ConfigureEdgeIngest(*d.edgeIngestCfg)
+	}
 }
 
 // applyEdge installs the edge table that travels with a route document before the document is

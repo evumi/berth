@@ -187,7 +187,20 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
       cold_archive: { ...cur.cold_archive, s3: { ...cur.cold_archive.s3, ...p } },
     }))
   const patchRaw = (p: Partial<TelemetryRawIngestConfig>) =>
-    setDraft((cur) => ({ ...cur, raw_ingest: { ...cur.raw_ingest, ...p } }))
+    setDraft((cur) => {
+      const nextRaw = { ...cur.raw_ingest, ...p }
+      if (p.enabled && !cur.cold_archive.datasets.includes('edge-events')) {
+        return {
+          ...cur,
+          raw_ingest: nextRaw,
+          cold_archive: {
+            ...cur.cold_archive,
+            datasets: [...cur.cold_archive.datasets, 'edge-events'],
+          },
+        }
+      }
+      return { ...cur, raw_ingest: nextRaw }
+    })
   const patchDuck = (p: Partial<TelemetryDuckDBConfig>) =>
     setDraft((cur) => ({ ...cur, duckdb_query: { ...cur.duckdb_query, ...p } }))
 
