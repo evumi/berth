@@ -1,5 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
+import type { QueryClient } from '@tanstack/react-query'
 import { zh } from '../src/i18n/zh'
+import type { Me } from '../src/lib/types'
 import { expectSelectValue, selectOption } from './select'
 
 const PROJECT = '/o/org_harbor/projects/prj_shop'
@@ -14,6 +16,177 @@ async function createRequests(page: Page) {
   return page.evaluate(() => (window as any).__berthMock.requests
     .filter((r: any) => r.method === 'POST' && /\/projects\/[^/]+\/services$/.test(r.path)).map((r: any) => r.body))
 }
+
+async function removeBackupStorage(page: Page) {
+  await page.evaluate(async () => {
+    const fixtures = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
+    fixtures.setBackupTarget(null)
+    // The user changed storage in another tab. Refetch through the browser focus listener.
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))
+  })
+}
+
+async function scheduleWrites(page: Page) {
+  return page.evaluate(() => {
+    const mock = (window as unknown as { __berthMock: typeof import('../src/mock/server').counters }).__berthMock
+    return mock.requests.filter((r) => r.method === 'PUT' && r.path.endsWith('/backup-schedule')).map((r) => r.body)
+  })
+}
+
+async function openCreatedSchedule(page: Page) {
+  const service = page.url().match(/services\/([^/]+)\//)![1]
+  await page.locator(`a[href="/o/org_harbor/services/${service}/backups"]`).first().click()
+  await page.getByRole('tab', { name: zh.backups.tabs.schedule }).click()
+  return service
+}
+
+test('a new database starts with backups off even with storage and can opt in on the service page', async ({ page }) => {
+  await open(page)
+  const toggle = page.getByLabel(zh.backups.sched.enabled)
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).not.toBeChecked()
+  await page.getByRole('button', { name: zh.db.create }).click()
+  await expect(page).toHaveURL(/\/services\/svc_[^/]+\/connection/)
+  const [body] = await createRequests(page)
+  expect(body.backup_schedule).toMatchObject({ enabled: false, frequency: 'daily', hour: 3, minute: 0 })
+
+  await openCreatedSchedule(page)
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).not.toBeChecked()
+  expect(await scheduleWrites(page)).toEqual([])
+  await toggle.check()
+  const save = page.getByRole('button', { name: zh.backups.sched.save })
+  await save.click()
+  await expect(save).toBeHidden()
+  await expect(toggle).toBeChecked()
+  expect(await scheduleWrites(page)).toEqual([{ enabled: true, frequency: 'daily', hour: 3, minute: 0, timezone: 'UTC', retention: {} }])
+})
+
+test('a new database can opt in to automatic backups when storage is configured', async ({ page }) => {
+  await open(page)
+  await page.getByLabel(zh.backups.sched.enabled).check()
+  await page.getByRole('button', { name: zh.db.create }).click()
+  await expect(page).toHaveURL(/\/connection/)
+  const [body] = await createRequests(page)
+  expect(body.backup_schedule).toMatchObject({ enabled: true, frequency: 'daily', hour: 3, minute: 0 })
+})
+
+test('a project-scoped engineer can enable backups without reading organization storage or previewing schedules', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'zh'))
+  await page.goto(`${PROJECT}?view=grid&role=viewer&admin=0`)
+  await expect(page.getByTestId('service-card').first()).toBeVisible()
+  const add = page.getByRole('button', { name: zh.nav.addNew, exact: true })
+  await expect(add).toBeHidden()
+  await page.evaluate(() => {
+    const qc = (window as unknown as { __berthQueryClient: QueryClient }).__berthQueryClient
+    qc.setQueryData<Me>(['me'], (me) => me && ({
+      ...me,
+      orgs: me.orgs.map((m) => m.org.id === 'org_harbor'
+        ? { ...m, role: 'viewer', access_scope: 'selected_projects', project_roles: { prj_shop: 'eng' } }
+        : m),
+    }))
+  })
+  await add.click()
+  await page.getByRole('menuitem', { name: zh.project.addDatabase }).click()
+  const toggle = page.getByLabel(zh.backups.sched.enabled)
+  await expect(toggle).not.toBeChecked()
+  await toggle.check()
+  await page.getByRole('button', { name: zh.db.create }).click()
+  await expect(page).toHaveURL(/\/services\/svc_[^/]+\/connection/)
+  const [body] = await createRequests(page)
+  expect(body.backup_schedule.enabled).toBe(true)
+
+  const service = await openCreatedSchedule(page)
+  const save = page.getByRole('button', { name: zh.backups.sched.save })
+  await expect(toggle).toBeChecked()
+  await toggle.uncheck()
+  await save.click()
+  await expect(save).toBeHidden()
+  await toggle.check()
+  await save.click()
+  await expect(save).toBeHidden()
+  await expect(toggle).toBeChecked()
+  expect(await scheduleWrites(page)).toMatchObject([{ enabled: false }, { enabled: true }])
+  const paths = await page.evaluate(() => {
+    const mock = (window as unknown as { __berthMock: typeof import('../src/mock/server').counters }).__berthMock
+    return [...mock.gets, ...mock.requests.map((r) => r.path)].map((p) => p.split('?')[0])
+  })
+  expect(paths).toContain('/orgs/org_harbor/projects/prj_shop/backup-settings')
+  expect(paths).toContain(`/orgs/org_harbor/services/${service}/backup-settings`)
+  expect(paths).not.toContain('/orgs/org_harbor/backup-target')
+  expect(paths).not.toContain('/orgs/org_harbor/backup-schedule/preview')
+})
+
+test('removing backup storage clears a pending opt-in without blocking database creation', async ({ page }) => {
+  await open(page)
+  const toggle = page.getByLabel(zh.backups.sched.enabled)
+  await toggle.check()
+  await page.getByRole('radio', { name: zh.backups.sched.freq.cron }).click()
+  const cron = page.getByLabel(zh.backups.sched.cron)
+  await cron.fill('invalid')
+  await expect(cron).toHaveAttribute('aria-invalid', 'true')
+  await removeBackupStorage(page)
+  await expect(page.getByText(zh.backups.backupStorage.missing, { exact: true })).toBeVisible()
+  await expect(toggle).toBeDisabled()
+  await expect(toggle).not.toBeChecked()
+  await page.getByRole('button', { name: zh.db.create }).click()
+  await expect(page).toHaveURL(/\/connection/)
+  const [body] = await createRequests(page)
+  expect(body.backup_schedule).toEqual({ enabled: false, frequency: 'daily', hour: 3, minute: 0, timezone: '', retention: {} })
+})
+
+async function openServiceSchedule(page: Page, enabled: boolean) {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'zh'))
+  await page.goto('/o/org_harbor/services/svc_pg/backups')
+  await expect(page.getByRole('button', { name: zh.backups.runNow })).toBeEnabled()
+  if (!enabled) {
+    await page.evaluate(async () => {
+      const fixtures = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
+      fixtures.backupHours.svc_pg = -1
+    })
+  }
+  await page.getByRole('tab', { name: zh.backups.tabs.schedule }).click()
+  const toggle = page.getByLabel(zh.backups.sched.enabled)
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).toBeChecked({ checked: enabled })
+  return toggle
+}
+
+test('removing storage cancels an unsaved opt-in on the service page', async ({ page }) => {
+  const toggle = await openServiceSchedule(page, false)
+  await toggle.check()
+  const save = page.getByRole('button', { name: zh.backups.sched.save })
+  await expect(save).toBeVisible()
+  await removeBackupStorage(page)
+  await expect(page.getByText(zh.backups.noTargetTitle)).toBeVisible()
+  await expect(toggle).not.toBeChecked()
+  await expect(toggle).toBeDisabled()
+  await expect(save).toBeHidden()
+  expect(await scheduleWrites(page)).toEqual([])
+})
+
+test('an existing plan without storage can be switched off but cannot be re-enabled', async ({ page }) => {
+  const toggle = await openServiceSchedule(page, true)
+  const time = page.getByLabel(zh.backups.sched.time, { exact: true })
+  await selectOption(time, '05:00')
+  await expectSelectValue(time, '05:00')
+  await removeBackupStorage(page)
+  await expect(page.getByText(zh.backups.noTargetTitle)).toBeVisible()
+  await expect(toggle).toBeChecked()
+  const summary = zh.backups.sched.summary
+  await expect(page.getByText(summary.withTz(summary.daily('03:00'), 'UTC'), { exact: true })).toBeVisible()
+  await expect(time).toBeHidden()
+  await expect(page.getByRole('button', { name: zh.backups.sched.save })).toBeHidden()
+  expect(await scheduleWrites(page)).toEqual([])
+  await toggle.uncheck()
+  await page.getByRole('button', { name: zh.backups.sched.save }).click()
+  await expect(page.getByText(zh.backups.scheduleOff)).toBeVisible()
+  await expect(toggle).not.toBeChecked()
+  await expect(toggle).toBeDisabled()
+  expect(await scheduleWrites(page)).toEqual([{ enabled: false, frequency: 'daily', hour: 3, minute: 0, timezone: 'UTC', retention: {} }])
+  await page.getByTestId('backup-tab-backups').click()
+  await expect(page.getByRole('button', { name: zh.backups.runNow })).toBeDisabled()
+})
 
 test('picks a PostgreSQL major and a size threshold, and shows the persistence facts', async ({ page }) => {
   await open(page)

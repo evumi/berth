@@ -57,7 +57,7 @@ func TestDatabaseService(t *testing.T) {
 	c.must(201, "POST", base, map[string]any{"name": "main-db", "public": true, "port": 80, "replicas": 3,
 		"source": map[string]any{"type": "database", "database_kind": "postgres", "image": "evil/image:1"}, "link_to": []string{w.svc}}, &db)
 	if db.Public || db.Port != 5432 || !db.Stateful || db.Replicas != 3 || db.Strategy != core.StrategyRolling || db.Source.Image != "postgres:17.11-alpine" ||
-		db.URLKey != "POSTGRES_URL" || len(db.LinkTo) != 1 || db.LinkTo[0] != w.svc || db.BackupHour != 3 || db.Resources.MemoryMB != 512 {
+		db.URLKey != "POSTGRES_URL" || len(db.LinkTo) != 1 || db.LinkTo[0] != w.svc || db.BackupHour != -1 || db.BackupSchedule.Enabled || db.Resources.MemoryMB != 512 {
 		t.Fatalf("database %+v", db)
 	}
 	// Credentials and the URL are variables: listed with last4, never with values.
@@ -331,6 +331,9 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 	}
 	var v databaseView
 	c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+res.Database.ID+"/links", nil, &v)
+	if v.BackupHour != -1 || v.BackupSchedule.Enabled || len(v.BackupSchedule.NextRuns) != 0 {
+		t.Fatalf("template enabled backups: %+v", v.BackupSchedule)
+	}
 	if len(v.LinkTo) != 2 {
 		t.Fatalf("links %+v", v)
 	}

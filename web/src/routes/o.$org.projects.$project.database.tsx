@@ -12,6 +12,7 @@ import { errorText, useT } from '@/i18n'
 import { pageDefaults } from '@/components/route-defaults'
 import { DB_KINDS } from '@/components/backups'
 import { BackupSchedulePicker } from '@/components/backup-schedule'
+import { useBackupStorage } from '@/components/backup-storage'
 import { clean, defaultSchedule } from '@/lib/backup-schedule'
 import { Mono, PageHeader } from '@/components/common'
 import { SourceIcon } from '@/components/source'
@@ -62,7 +63,11 @@ function NewDatabase() {
   const [touched, setTouched] = React.useState(false)
   const [links, setLinks] = React.useState<string[]>([])
   const [schedule, setSchedule] = React.useState<BackupSchedule>(() => defaultSchedule())
-  const target = useQuery(q.backupTarget(org))
+  const { state: storageState, canPreview, retentionDays, refresh } = useBackupStorage(org, project)
+  const canEnable = storageState === 'configured'
+  React.useEffect(() => {
+    if (!canEnable) setSchedule(defaultSchedule())
+  }, [canEnable])
   const [redisHA, setRedisHA] = React.useState(true)
   const [picked, setPicked] = React.useState<Partial<Record<DatabaseKind, string>>>({})
   const [customOn, setCustomOn] = React.useState(false)
@@ -89,9 +94,13 @@ function NewDatabase() {
 
   const create = useMutation({
     mutationFn: () => api.createDatabase(org, project, {
-      name, kind, version: version.id, link_to: links, backup_schedule: clean(schedule), replicas: kind === 'redis' ? (ha ? 3 : 1) : undefined,
+      name, kind, version: version.id, link_to: links, backup_schedule: clean(canEnable && schedule.enabled ? schedule : defaultSchedule()),
+      replicas: kind === 'redis' ? (ha ? 3 : 1) : undefined,
       image: custom ? image.trim() : undefined, registry_credential_id: custom && owner ? pickedCredential || undefined : undefined, volume_size_gb: sizeGB ?? undefined,
     }),
+    onError: (e) => {
+      if (schedule.enabled && e instanceof ApiError && e.status === 422) void refresh()
+    },
     onSuccess: (db) => {
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       toast(t.db.created(db.name))
@@ -288,7 +297,8 @@ function NewDatabase() {
             <fieldset className="flex min-w-0 flex-col gap-3 border-t border-border-light pt-5">
               <legend className="text-base font-medium text-title">{t.backups.sched.title}</legend>
               <p className="-mt-1 font-desc text-xs text-description">{t.db.backupHint}</p>
-              <BackupSchedulePicker org={org} value={schedule} onChange={setSchedule} targetRetentionDays={target.data?.retention_days} idPrefix="db-backup" />
+              <BackupSchedulePicker org={org} value={schedule} onChange={setSchedule} disabled={!canEnable} canEnable={canEnable} canPreview={canPreview} targetRetentionDays={retentionDays} idPrefix="db-backup" />
+              {!canEnable && <p className="font-desc text-sm text-description">{t.backups.backupStorage[storageState]}</p>}
             </fieldset>
 
             <div className="flex flex-col gap-2 rounded-lg bg-fill-weak px-3.5 py-3">

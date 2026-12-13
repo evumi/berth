@@ -3803,11 +3803,18 @@ Persistence: every member's data directory is a named local volume
 recreate and the cluster's rolling replacement reuse the volume), agent and panel upgrades keep it.
 Volumes are node-local (§3): the service stays pinned to the volume's node, drains leave it, and
 only an admin node migration or the node-offline flow copies it to another node; a lost node loses
-its volumes, so durability beyond one node comes from replicas on other nodes and the daily
+its volumes, so durability beyond one node comes from replicas on other nodes and explicitly scheduled
 logical backups to the org's backup target. Panel disaster-recovery archives exclude service
 volumes (§8). `Volume.size_gb` is a threshold compared with Docker's measured usage
 (`VolumeUsage`, answered from a one-minute cache); it is never enforced. Volume snapshots and
 alert notifications on the threshold are not implemented.
+
+Automatic backups default to off for new databases, including template databases. The optional
+panel flag `--backup-hour` supplies a daily default only when the organization has backup storage.
+An explicit create request takes precedence. The API checks for storage in the same transaction
+as enabling a schedule. A missing target never blocks disabling a schedule. The canvas shows
+database health separately from the saved plan and storage availability. Existing schedules are
+preserved across upgrades and target removal. Without a target, a saved plan cannot run.
 
 ## 16. libSQL databases
 
@@ -4798,7 +4805,7 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
   database: stateful single replica, recreate, one volume `data` pinned to its node, the Redis
   readiness probe (AUTH + PING with `REDIS_PASSWORD`, which the database credentials hook
   generates on the first deploy), the Redis backup path (`redis-cli --rdb`; the image has the
-  symlink) on the org's daily schedule when a backup target is configured, teardown. It is
+  symlink) when scheduled with a configured backup target, teardown. It is
   deployed in production only (previews skip platform services) and never appears in the
   service API: the API reads the store through a view (`api/platform.go`) in which platform
   services, their deployments, instances and variables do not exist (404, not listed, not
@@ -4859,7 +4866,7 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
   `PUT .../capabilities/valkey/mode` (`Manager.SetMode`, asynchronous, one project lock):
   `single → regional` needs the home cell `ready` and its node's region label inside the list
   (data does not move), checks each new region has an online worker, then creates each new cell
-  (service, row, daily backup schedule, queued production deployment) in one transaction; the
+  (service, row, disabled backup schedule, queued production deployment) in one transaction; the
   same call again retries failed cells, a longer list adds cells, a shorter one marks the dropped
   cells `deleting` (project-name confirmation: their data is deleted). `regional → single` flips
   the mode first and pushes the project to the agents (so they use the home backend), then tears

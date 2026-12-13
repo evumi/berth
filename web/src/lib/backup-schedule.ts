@@ -1,3 +1,4 @@
+import { ApiError } from './api'
 import type { BackupFrequency, BackupSchedule } from './types'
 import { localeFor, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
@@ -8,8 +9,24 @@ export const HOUR_STEPS = [1, 2, 3, 4, 6, 8, 12]
 export const WEEK = [1, 2, 3, 4, 5, 6, 0]
 export const LAST_DAY = -1
 
-/** A new schedule: daily at 03:00 in the panel's default zone, the storage's retention. */
-export function defaultSchedule(enabled = true): BackupSchedule {
+export type BackupStorageState = 'configured' | 'missing' | 'checking' | 'denied' | 'error'
+
+export function backupStorageState(
+  canRead: boolean,
+  query: { status: 'pending' | 'success' | 'error'; data: unknown; error: unknown },
+): BackupStorageState {
+  // A failed refetch may still carry a previously configured (or missing) target.
+  if (!canRead) return 'denied'
+  if (query.status === 'pending') return 'checking'
+  if (query.status === 'error') {
+    return query.error instanceof ApiError && [401, 403].includes(query.error.status) ? 'denied' : 'error'
+  }
+  if (query.data === null) return 'missing'
+  return query.data ? 'configured' : 'error'
+}
+
+/** Keep 03:00 as the suggested time only after an explicit opt-in. */
+export function defaultSchedule(enabled = false): BackupSchedule {
   return { enabled, frequency: 'daily', hour: 3, minute: 0, timezone: '', retention: {} }
 }
 
@@ -106,6 +123,11 @@ export function weekdayName(lang: Lang, d: number, style: 'long' | 'short' = 'lo
 
 /** "Every Monday at 03:00 (UTC+8)". tz is the zone the schedule runs in (resolved, not ""). */
 export function describeSchedule(t: Messages, lang: Lang, s: BackupSchedule, tz: string, at?: Date): string {
+  return describeScheduleWithZone(t, lang, s, tzOffsetLabel(tz, at))
+}
+
+/** Recurring plans can show their IANA zone instead of an offset that changes with DST. */
+export function describeScheduleWithZone(t: Messages, lang: Lang, s: BackupSchedule, zoneLabel: string): string {
   const S = t.backups.sched.summary
   const time = hhmm(s.hour, s.minute)
   let text: string
@@ -128,7 +150,7 @@ export function describeSchedule(t: Messages, lang: Lang, s: BackupSchedule, tz:
       text = S.cron((s.cron ?? '').trim())
       break
   }
-  return S.withTz(text, tzOffsetLabel(tz, at))
+  return S.withTz(text, zoneLabel)
 }
 
 /** "03:00 Mon 16 Nov" in the schedule's zone, for the next-runs list. */

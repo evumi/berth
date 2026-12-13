@@ -35,13 +35,12 @@ type p2Flags struct {
 	pitrMaxWindowDays     int
 }
 
-// hourFlag is a UTC hour 0-23; out-of-range values fail flag parsing. Unset means
-// databases.BuiltinBackupHour, and 0 is midnight.
+// hourFlag distinguishes an unset default from midnight.
 type hourFlag struct{ h *int }
 
 func (f *hourFlag) String() string {
 	if f == nil || f.h == nil {
-		return strconv.Itoa(databases.BuiltinBackupHour)
+		return "off"
 	}
 	return strconv.Itoa(*f.h)
 }
@@ -67,7 +66,7 @@ func (f *p2Flags) register() {
 	flag.BoolVar(&f.backupAllowPrivate, "backup-allow-private", false,
 		"let backup S3 endpoints resolve to loopback/private/mesh/panel-host addresses (development, e.g. a local MinIO)")
 	flag.IntVar(&f.pitrMaxWindowDays, "pitr-max-window-days", backups.PitrDefaultMaxWindowDays, "longest recoverable window a database may ask for with point-in-time recovery, in days")
-	flag.Var(&f.backupHour, "backup-hour", "default UTC hour 0-23 of the daily backup of new databases (0 = midnight)")
+	flag.Var(&f.backupHour, "backup-hour", "opt new databases into daily backups when storage is configured (UTC hour 0-23, 0 = midnight, unset = off)")
 }
 
 type p2 struct {

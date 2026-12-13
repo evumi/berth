@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { placementConflicts, request } from './api'
+import { api, placementConflicts, request } from './api'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -41,4 +41,17 @@ it('keeps the conflicts of a 409 data_migration_required', async () => {
   expect(placementConflicts(e)).toEqual(conflicts)
   vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { code: 'conflict', message: 'busy' } }), { status: 409 }))
   expect(placementConflicts(await request('/x').catch((x) => x))).toBeUndefined()
+})
+
+it('distinguishes a missing backup target from a proxy 404 or denied request', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: { code: 'not_found', message: 'backup target not found' } }, { status: 404 }))
+    .mockResolvedValueOnce(new Response('Not found', { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: 'not_found', message: 'organization not found' } }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: 'forbidden' } }, { status: 403 }))
+  vi.stubGlobal('fetch', fetch)
+  await expect(api.backupTarget('org_test')).resolves.toBeNull()
+  await expect(api.backupTarget('org_test')).rejects.toMatchObject({ status: 404, envelope: false })
+  await expect(api.backupTarget('org_test')).rejects.toMatchObject({ status: 404, envelope: true })
+  await expect(api.backupTarget('org_test')).rejects.toMatchObject({ status: 403 })
 })

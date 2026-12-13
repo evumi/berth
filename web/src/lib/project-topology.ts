@@ -1,4 +1,5 @@
-import { pickLang, type Lang } from '@/i18n'
+import { getT, pickLang, type Lang } from '@/i18n'
+import { defaultSchedule, describeScheduleWithZone, type BackupStorageState } from './backup-schedule'
 import type { OTelOverviewItem, OTelServiceMapEdge } from './otel'
 import type { StorageView } from './storage'
 import {
@@ -81,8 +82,8 @@ export interface ProjectCanvasNode {
   updatedAt?: string
   /** Primary volume summary pill (e.g. "pg-data · 18 GB"). */
   volumeLabel?: string
-  /** Scheduled backup summary (e.g. "backup daily 02:00"). */
-  backupSummary?: string
+  /** A production plan says nothing about the success of any backup. */
+  backup?: { schedule: string; storage: BackupStorageState }
   /** Capability route slug for platform capability nodes. */
   capRoute?: 'storage' | 'kv' | 'queues' | 'cron' | 'd2'
   /** Optional extra metadata shown inside capability drawers. */
@@ -139,6 +140,7 @@ export interface ProjectTopologyInput {
   environmentId?: string
   locale?: Lang
   dbLinks?: Record<string, DatabaseView | undefined>
+  backupStorage?: BackupStorageState
   sharedDatabases?: SharedDatabase[]
   declaredDependencies?: ServiceDependency[]
   inferredReferences?: InferredServiceReference[]
@@ -249,10 +251,6 @@ const topologyCopy = {
     workerBgPrefix: '后台任务',
     app: '应用',
     sharedWith: (owner: string) => `与 ${owner} 共享`,
-    backupHourly: '每小时备份',
-    backupWeekly: (hh: string, mm: string) => `每周 ${hh}:${mm} 备份`,
-    backupDaily: (hh: string, mm: string) => `每日 ${hh}:${mm} 备份`,
-    backupScheduled: '定时备份',
     httpsIngress: 'HTTPS 入口',
     sharedSub: (kind: string, project: string) => `共享 ${kind} · ${project}`,
     sharedEdge: (kind: string) => `共享 · ${kind}`,
@@ -274,10 +272,6 @@ const topologyCopy = {
     workerBgPrefix: 'Worker',
     app: 'Application',
     sharedWith: (owner: string) => `shared with ${owner}`,
-    backupHourly: 'backup hourly',
-    backupWeekly: (hh: string, mm: string) => `backup weekly ${hh}:${mm}`,
-    backupDaily: (hh: string, mm: string) => `backup daily ${hh}:${mm}`,
-    backupScheduled: 'backup scheduled',
     httpsIngress: 'HTTPS Ingress',
     sharedSub: (kind: string, project: string) => `Shared ${kind} · ${project}`,
     sharedEdge: (kind: string) => `Shared · ${kind}`,
@@ -299,10 +293,6 @@ const topologyCopy = {
     workerBgPrefix: 'Worker',
     app: 'アプリ',
     sharedWith: (owner: string) => `${owner} と共有`,
-    backupHourly: '毎時バックアップ',
-    backupWeekly: (hh: string, mm: string) => `毎週 ${hh}:${mm} バックアップ`,
-    backupDaily: (hh: string, mm: string) => `毎日 ${hh}:${mm} バックアップ`,
-    backupScheduled: '定期バックアップ',
     httpsIngress: 'HTTPS Ingress',
     sharedSub: (kind: string, project: string) => `共有 ${kind} · ${project}`,
     sharedEdge: (kind: string) => `共有 · ${kind}`,
@@ -324,10 +314,6 @@ const topologyCopy = {
     workerBgPrefix: 'Worker',
     app: 'Aplicación',
     sharedWith: (owner: string) => `compartido con ${owner}`,
-    backupHourly: 'respaldo cada hora',
-    backupWeekly: (hh: string, mm: string) => `respaldo semanal ${hh}:${mm}`,
-    backupDaily: (hh: string, mm: string) => `respaldo diario ${hh}:${mm}`,
-    backupScheduled: 'respaldo programado',
     httpsIngress: 'Ingress HTTPS',
     sharedSub: (kind: string, project: string) => `Compartida ${kind} · ${project}`,
     sharedEdge: (kind: string) => `Compartida · ${kind}`,
@@ -396,25 +382,17 @@ export function formatVolumeSummary(
   return `${name}${size}${extra}`
 }
 
+export function hasBackupPlan(db?: DatabaseView): boolean {
+  if (!db) return false
+  if (db.backup_schedule) return db.backup_schedule.enabled
+  return Number.isInteger(db.backup_hour) && db.backup_hour >= 0 && db.backup_hour <= 23
+}
+
 export function formatBackupSummary(db?: DatabaseView, locale: Lang = 'en'): string | undefined {
-  if (!db) return undefined
-  const c = pickLang(locale, topologyCopy)
-  const sched = db.backup_schedule
-  if (sched?.enabled) {
-    if (sched.hour !== undefined && sched.hour >= 0) {
-      const hh = String(sched.hour).padStart(2, '0')
-      const mm = String(sched.minute ?? 0).padStart(2, '0')
-      if (sched.frequency === 'hourly') return c.backupHourly
-      if (sched.frequency === 'weekly') return c.backupWeekly(hh, mm)
-      return c.backupDaily(hh, mm)
-    }
-    return c.backupScheduled
-  }
-  if (typeof db.backup_hour === 'number' && db.backup_hour >= 0 && db.backup_hour <= 23) {
-    const hh = String(db.backup_hour).padStart(2, '0')
-    return c.backupDaily(hh, '00')
-  }
-  return undefined
+  if (!db || !hasBackupPlan(db)) return undefined
+  const schedule = db.backup_schedule ?? { ...defaultSchedule(true), hour: db.backup_hour }
+  const zone = schedule.timezone || db.backup_schedule?.default_timezone || 'UTC'
+  return describeScheduleWithZone(getT(locale), locale, schedule, zone)
 }
 
 export function formatElapsedSince(iso?: string, nowMs = Date.now()): string | undefined {
@@ -491,6 +469,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     const kind = classifyServiceNodeKind(svc)
     const tier: 1 | 2 = kind === 'database' || kind === 'd2' ? 2 : 1
     const dbView = kind === 'database' ? dbLinks[svc.id] : undefined
+    // Scheduled database backups run against production only.
+    const schedule = env?.kind === 'production' ? formatBackupSummary(dbView, locale) : undefined
     const safeUrl = safeHttpUrl(env?.url) ?? undefined
     const host = bareHost(safeUrl)
     const runtimeState = classifyRuntimeState(svc, env)
@@ -514,7 +494,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       readyInstances,
       updatedAt: env?.updated_at,
       volumeLabel: formatVolumeSummary(svc, locale, services),
-      backupSummary: formatBackupSummary(dbView, locale),
+      backup: schedule ? { schedule, storage: input.backupStorage ?? 'checking' } : undefined,
       tier,
       otel: ov
         ? {
@@ -993,7 +973,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
 
 function cardHeightFor(n: ProjectCanvasNode): number {
   if (n.kind === 'domain') return DOMAIN_CARD_H
-  if (n.volumeLabel || n.publicUrl || n.backupSummary) return SERVICE_CARD_TALL_H
+  if (n.volumeLabel || n.publicUrl) return SERVICE_CARD_TALL_H + (n.backup ? 22 : 0)
+  if (n.backup) return SERVICE_CARD_TALL_H
   return SERVICE_CARD_H
 }
 

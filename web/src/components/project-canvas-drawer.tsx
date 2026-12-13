@@ -682,10 +682,17 @@ export function ProjectCanvasDrawer({
                   </dd>
                 </div>
               )}
-              {node.backupSummary && (
-                <div className="flex items-center justify-between gap-2 px-3 py-2">
-                  <dt className="text-description">{ct.drawer.overview.backup}</dt>
-                  <dd className="font-mono text-title">{node.backupSummary}</dd>
+              {node.backup && (
+                <div className="flex items-start justify-between gap-2 px-3 py-2">
+                  <dt className="shrink-0 text-description">{ct.drawer.overview.backup}</dt>
+                  <dd className="min-w-0 text-right text-title [overflow-wrap:anywhere]">
+                    <div>{node.backup.schedule}</div>
+                    {node.backup.storage !== 'configured' && (
+                      <div className={node.backup.storage === 'missing' ? 'text-warning-fg' : 'text-description'}>
+                        {t.backups.backupStorage[node.backup.storage]}
+                      </div>
+                    )}
+                  </dd>
                 </div>
               )}
               {node.sharedDb && (

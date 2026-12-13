@@ -5,6 +5,7 @@ import { Link } from '@tanstack/react-router'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  AlertTriangle,
   Clock,
   Code2,
   Copy,
@@ -37,6 +38,7 @@ import {
   SERVICE_CARD_H,
   SERVICE_CARD_W,
   buildProjectTopology,
+  hasBackupPlan,
   canvasStorageKey,
   computeCanvasLayout,
   computeEdgeGeometry,
@@ -58,6 +60,7 @@ import {
   type ServiceWithStatus,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { useBackupStorage } from './backup-storage'
 import { useLang, useT } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { useReleaseText } from '@/i18n/release'
@@ -195,6 +198,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       ...q.links(org, db.id),
       retry: false,
       staleTime: 15_000,
+      refetchOnWindowFocus: 'always' as const,
     })),
   })
 
@@ -206,7 +210,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     let same = Object.keys(prev).length === dbServices.length
     for (let i = 0; i < dbServices.length; i++) {
       const id = dbServices[i]!.id
-      const data = dbLinkQueries[i]?.data
+      const query = dbLinkQueries[i]
+      const data = query?.isError ? undefined : query?.data
       next[id] = data
       if (same && (!Object.prototype.hasOwnProperty.call(prev, id) || prev[id] !== data)) {
         same = false
@@ -222,6 +227,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
 
   const canQueryOrgWide =
     normalizeRole(membership?.role) === 'owner' || membership?.access_scope !== 'selected_projects'
+  const { state: backupStorage } = useBackupStorage(org, project, envKind === 'production' && Object.values(dbLinks).some(hasBackupPlan))
   const sharedDbQ = useQuery({
     ...q.sharedDatabases(org, project),
     enabled: canQueryOrgWide,
@@ -310,6 +316,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
         environmentId: envId,
         locale: lang,
         dbLinks,
+        backupStorage,
         sharedDatabases: sharedDbQ.data,
         declaredDependencies: depsQ.data?.declared,
         inferredReferences: depsQ.data?.inferred,
@@ -327,6 +334,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       envId,
       lang,
       dbLinks,
+      backupStorage,
       sharedDbQ.data,
       depsQ.data,
       caps,
@@ -1213,6 +1221,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
           }
 
           const svc = node.service
+          const backupPlan = node.backup && `${ct.drawer.overview.backup} · ${node.backup.schedule}`
+          const storageNotice = node.backup && node.backup.storage !== 'configured' ? t.backups.backupStorage[node.backup.storage] : undefined
           const status = envStatusKey(node.envStatus)
           const buildingElapsed =
             node.runtimeState === 'building' ? formatElapsedSince(node.updatedAt, nowMs) : undefined
@@ -1371,7 +1381,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                 </div>
               </div>
 
-              {/* Runtime Status Line (Screenshot 1: ● Running · 2 replicas / ● Building · 1m 12s / ● Running · backup daily 02:00) */}
+              {/* Runtime health is independent of the production backup plan. */}
               <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
                 {svc?.paused ? (
                   <DeployStatusBadge paused runtimeStatus={node.envStatus?.runtime_status} status={status} />
@@ -1392,11 +1402,9 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                     />
                     <span className="truncate">
                       {node.runtimeState === 'running'
-                        ? node.backupSummary
-                          ? `${ct.status.running} · ${node.backupSummary}`
-                          : node.kind !== 'static' && (node.kind === 'compose' || node.replicas > 1)
-                            ? `${ct.status.running} · ${ct.status.replicas(node.replicas)}`
-                            : ct.status.running
+                        ? node.kind !== 'static' && (node.kind === 'compose' || node.replicas > 1)
+                          ? `${ct.status.running} · ${ct.status.replicas(node.replicas)}`
+                          : ct.status.running
                         : node.runtimeState === 'building'
                           ? buildingElapsed
                             ? `${ct.status.building} · ${buildingElapsed}`
@@ -1417,6 +1425,21 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                   </span>
                 )}
               </div>
+
+              {node.backup && (
+                <div
+                  className={cn(
+                    'mt-1.5 flex items-center gap-1.5 text-[11px] leading-4 text-description',
+                    node.backup.storage === 'missing' && 'text-warning-fg',
+                  )}
+                  title={storageNotice ? `${storageNotice} · ${backupPlan}` : backupPlan}
+                >
+                  {node.backup.storage === 'missing'
+                    ? <AlertTriangle className="size-3 shrink-0" aria-hidden />
+                    : <Clock className="size-3 shrink-0" aria-hidden />}
+                  <span className="truncate">{storageNotice ?? backupPlan}</span>
+                </div>
+              )}
 
               {/* Footer Metadata: Volume (pg-data · 18 GB) and/or Public Domain External Link */}
               {(node.volumeLabel || (node.publicUrl && node.domainHost)) && (

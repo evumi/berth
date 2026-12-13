@@ -116,6 +116,8 @@ var withoutCommand = map[string]bool{
 	"PATCH /orgs/{org}/status-pages/{page}/incidents/{incident}":        true,
 	"DELETE /orgs/{org}/status-pages/{page}/incidents/{incident}":       true,
 	"POST /orgs/{org}/status-pages/{page}/incidents/{incident}/updates": true,
+	// The database creation form checks storage before a service exists; also available through `berth api`.
+	"GET /orgs/{org}/projects/{project}/backup-settings": true,
 	// One-time decrypted backup download stream; CLI prepares downloads via `service backup-download`.
 	"GET /orgs/{org}/services/{service}/backups/{backup}/download/{token}": true,
 	// WebSocket streaming sandbox exec console (CLI/MCP uses synchronous POST .../exec).

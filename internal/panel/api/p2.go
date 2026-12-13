@@ -604,11 +604,18 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		s.writeError(w, r, invalid("backup_hour", "backup_hour is the UTC hour 0-23, or -1 to disable daily backups"))
 		return
 	}
+	var enableField string
 	if req.BackupSchedule != nil {
-		if _, err := backups.Normalize(req.BackupSchedule.schedule()); err != nil {
+		schedule, err := backups.Normalize(req.BackupSchedule.schedule())
+		if err != nil {
 			s.writeError(w, r, prefixField(p2Error(err), "backup_"))
 			return
 		}
+		if schedule.Enabled {
+			enableField = "backup_schedule.enabled"
+		}
+	} else if req.BackupHour != nil && *req.BackupHour >= 0 {
+		enableField = "backup_hour"
 	}
 	if len(req.LinkTo) > 50 {
 		s.writeError(w, r, invalid("link_to", "at most 50 linked services"))
@@ -621,16 +628,22 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 	err = s.d.Store.Tx(ctx, func(tx store.Store) error {
+		org := tx.Org(os.OrgID())
+		if enableField != "" {
+			if err := requireScheduleTarget(ctx, org, enableField); err != nil {
+				return err
+			}
+		}
 		if err := s.d.P2.Databases.Create(ctx, tx, os.OrgID(), &svc, databases.CreateOptions{LinkTo: req.LinkTo, UpdatedBy: s.user(r).ID,
 			PerEnvironmentPreviews: req.PerEnvironmentPreviews}); err != nil {
 			return err
 		}
 		if req.BackupSchedule != nil {
-			_, err := backups.SaveSchedule(ctx, tx.Org(os.OrgID()), svc.ID, req.BackupSchedule.schedule())
+			_, err := backups.SaveSchedule(ctx, org, svc.ID, req.BackupSchedule.schedule())
 			return err
 		}
 		if req.BackupHour != nil {
-			return tx.Org(os.OrgID()).SetBackupSchedule(ctx, svc.ID, *req.BackupHour)
+			return org.SetBackupSchedule(ctx, svc.ID, *req.BackupHour)
 		}
 		return nil
 	})
@@ -1022,14 +1035,23 @@ func (s *server) listBackups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items(list))
 }
 
+// Check inside the schedule write transaction. Project-scoped callers may
+// schedule backups without being allowed to read the target's credentials.
+func requireScheduleTarget(ctx context.Context, org store.OrgStore, field string) error {
+	_, err := org.BackupTarget(ctx)
+	if errors.Is(err, core.ErrNotFound) {
+		return invalid(field, backups.ErrNoTarget.Msg)
+	}
+	return err
+}
+
 func (s *server) putBackupSchedule(w http.ResponseWriter, r *http.Request) {
 	svc, err := s.backupableService(r)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	// Without frequency the body is the legacy {hour}: daily at that UTC hour, -1 off. The
-	// outer hour shadows the schedule's, so it is copied in for the new form.
+	// The legacy {hour} field shadows the schedule's hour in the full form.
 	var req struct {
 		Hour *int `json:"hour"`
 		scheduleBody
@@ -1038,34 +1060,40 @@ func (s *server) putBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if req.Frequency == "" && (req.Hour == nil || *req.Hour < -1 || *req.Hour > 23) {
+		s.writeError(w, r, invalid("hour", "hour is 0-23 (the backup hour in the schedule's timezone), or -1 to pause the schedule (or send a schedule with frequency)"))
+		return
+	}
 	ctx := r.Context()
 	os := s.org(r)
 	var sched backups.Schedule
-	if req.Frequency == "" {
-		if req.Hour == nil || *req.Hour < -1 || *req.Hour > 23 {
-			s.writeError(w, r, invalid("hour", "hour is 0-23 (the backup hour in the schedule's timezone), or -1 to pause the schedule (or send a schedule with frequency)"))
-			return
-		}
-		// The CLI's --hour must not wipe a schedule set in the UI: keep its zone, frequency
-		// and retention and change only the hour or pause it.
-		cur, err := backups.LoadSchedule(ctx, os, svc.ID)
-		if err != nil {
-			s.writeError(w, r, err)
-			return
-		}
-		if sched, err = backups.SaveSchedule(ctx, os, svc.ID, backups.WithLegacyHour(cur, *req.Hour)); err != nil {
-			s.writeError(w, r, p2Error(err))
-			return
-		}
-	} else {
+	err = s.d.Store.Tx(ctx, func(tx store.Store) error {
+		org := tx.Org(os.OrgID())
 		in := req.schedule()
-		if req.Hour != nil {
+		field := "schedule.enabled"
+		if req.Frequency == "" {
+			// Preserve the current timezone and retention even across concurrent edits.
+			cur, err := backups.LoadSchedule(ctx, org, svc.ID)
+			if err != nil {
+				return err
+			}
+			in = backups.WithLegacyHour(cur, *req.Hour)
+			field = "hour"
+		} else if req.Hour != nil {
 			in.Hour = *req.Hour
 		}
-		if sched, err = backups.SaveSchedule(ctx, os, svc.ID, in); err != nil {
-			s.writeError(w, r, p2Error(err))
-			return
+		if in.Enabled {
+			if err := requireScheduleTarget(ctx, org, field); err != nil {
+				return err
+			}
 		}
+		var err error
+		sched, err = backups.SaveSchedule(ctx, org, svc.ID, in)
+		return err
+	})
+	if err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
 	}
 	hour, _ := backups.Encode(sched)
 	s.audit(r, os, "backup.schedule", "service:"+svc.ID, map[string]any{"hour": hour, "enabled": sched.Enabled, "frequency": sched.Frequency,
@@ -1169,7 +1197,12 @@ func (s *server) getBackupTarget(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) deleteBackupTarget(w http.ResponseWriter, r *http.Request) {
 	os := s.org(r)
-	if err := os.DeleteBackupTarget(r.Context()); err != nil {
+	// Serialize removal with schedule writes on both SQLite and PostgreSQL.
+	ctx := r.Context()
+	err := s.d.Store.Tx(ctx, func(tx store.Store) error {
+		return tx.Org(os.OrgID()).DeleteBackupTarget(ctx)
+	})
+	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			err = notFound("backup target")
 		}

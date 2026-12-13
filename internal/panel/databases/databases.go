@@ -569,8 +569,8 @@ type Manager struct {
 	Store   store.Store
 	Secrets Secrets
 	Now     func() time.Time
-	// DefaultBackupHour is the UTC hour 0-23 of the daily backup for new databases; nil means 3.
-	// A pointer, so that 0 (midnight) is a real choice.
+	// DefaultBackupHour opts new databases into daily backups at a UTC hour (0-23)
+	// when the org has backup storage. Nil keeps them off.
 	DefaultBackupHour *int
 	// Push re-pushes environment config when shared preview database gateways change; nil: the
 	// periodic resync picks changes up.
@@ -590,8 +590,8 @@ type Manager struct {
 // ErrUnavailable means the panel cannot do something a bound database needs (no Isolator).
 var ErrUnavailable = errors.New("unavailable")
 
-// BuiltinBackupHour is the default when Manager.DefaultBackupHour is nil.
-const BuiltinBackupHour = 3
+// BuiltinBackupHour keeps new databases unscheduled until explicitly enabled.
+const BuiltinBackupHour = -1
 
 func (m *Manager) log() *slog.Logger {
 	if m.Log != nil {
@@ -731,7 +731,11 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 		}
 		hour := BuiltinBackupHour
 		if m.DefaultBackupHour != nil {
-			hour = *m.DefaultBackupHour
+			if _, err := os.BackupTarget(ctx); err == nil {
+				hour = *m.DefaultBackupHour
+			} else if !errors.Is(err, core.ErrNotFound) {
+				return err
+			}
 		}
 		if err := os.SetBackupSchedule(ctx, svc.ID, hour); err != nil {
 			return err

@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { ApiError } from './api'
+import { backupStorageState, defaultSchedule } from './backup-schedule'
 import {
   buildProjectTopology,
   classifyLogLevel,
@@ -247,7 +249,7 @@ describe('buildProjectTopology', () => {
     expect(topo.nodeMap.get('svc_api')?.subtitle).toBe('Application · Dockerfile')
     expect(topo.nodeMap.get('svc_api')?.runtimeState).toBe('building')
     expect(topo.nodeMap.get('svc_pg')?.subtitle).toBe('Database · PostgreSQL 16')
-    expect(topo.nodeMap.get('svc_pg')?.backupSummary).toBe('backup daily 02:00')
+    expect(topo.nodeMap.get('svc_pg')?.backup).toEqual({ schedule: 'Every day at 02:00 (UTC)', storage: 'checking' })
     expect(topo.nodeMap.get('svc_pg')?.volumeLabel).toBe('pg-data · 18 GB')
 
     // Discovered edges
@@ -291,8 +293,7 @@ describe('buildProjectTopology', () => {
     expect(formatVolumeSummary(follower, 'en', [{ id: 'svc_web', name: 'web' }])).toBe('system · shared with web')
     expect(formatVolumeSummary(follower, 'zh', [{ id: 'svc_web', name: 'web' }])).toBe('system · 与 web 共享')
     expect(formatVolumeSummary(follower)).toBe('system · shared with svc_web')
-    expect(formatBackupSummary({ backup_hour: 4 } as DatabaseView)).toBe('backup daily 04:00')
-    expect(formatBackupSummary({ backup_hour: -1, backup_schedule: { enabled: true, frequency: 'weekly', hour: 3, minute: 30 } } as unknown as DatabaseView)).toBe('backup weekly 03:30')
+    expect(formatBackupSummary({ backup_hour: 4 } as DatabaseView)).toBe('Every day at 04:00 (UTC)')
     expect(formatElapsedSince('2026-12-04T00:00:00Z', Date.parse('2026-12-04T00:01:12Z'))).toBe('1m 12s')
     expect(classifyLogLevel('2026-12-04 WARN duration: 412 ms statement: SELECT *')).toBe('warn')
     expect(classifyLogLevel('ERROR connection refused to postgres')).toBe('error')
@@ -509,7 +510,7 @@ describe('buildProjectTopology', () => {
     expect(topoZh.nodeMap.get('svc_web')?.subtitle).toBe('应用 · Railpack')
     expect(topoZh.nodeMap.get('__cap:storage')?.name).toBe('对象存储')
     expect(topoZh.nodeMap.get('__cap:cron')?.name).toBe('定时任务')
-    expect(formatBackupSummary({ backup_hour: 2 } as DatabaseView, 'zh')).toBe('每日 02:00 备份')
+    expect(formatBackupSummary({ backup_hour: 2 } as DatabaseView, 'zh')).toBe('每天 02:00（UTC）')
 
     const misaligned = computeEdgeGeometry(
       { x: 52, y: 66, w: 168, h: 42 },
@@ -670,5 +671,65 @@ describe('buildProjectTopology', () => {
     const cross = computeEdgeGeometry(a, { x: 720, y: 48, w: 264, h: 140 }, 'db_link', 500)
     expect(cross.y1).toBeLessThanOrEqual(a.y + a.h - 14)
     expect(cross.y1).toBeGreaterThanOrEqual(a.y + 14)
+  })
+})
+
+describe('production database backup plans', () => {
+  const db = makeService({
+    id: 'db', name: 'db', public: false, source: { type: 'database', database_kind: 'postgres' },
+  })
+  const plan = { ...defaultSchedule(true), timezone: 'UTC', default_timezone: 'Asia/Shanghai', next_runs: [] }
+  const links: DatabaseView = {
+    ...db, link_to: [], url_variable: 'DATABASE_URL', backup_hour: 3, backup_schedule: plan,
+  }
+
+  it('does not infer storage, eligibility or backup success from a running database', () => {
+    for (const storage of ['checking', 'missing', 'denied', 'error', 'configured'] as const) {
+      const topology = buildProjectTopology({
+        services: [db], dbLinks: { db: links }, locale: 'zh', backupStorage: storage,
+      })
+      expect(topology.nodeMap.get(db.id)).toMatchObject({
+        runtimeState: 'running', backup: { storage, schedule: '每天 03:00（UTC）' },
+      })
+    }
+    const preview = { ...db, environments: [{ ...db.environments[0]!, kind: 'preview' as const }] }
+    expect(buildProjectTopology({ services: [preview], dbLinks: { db: links } }).nodeMap.get(db.id)?.backup).toBeUndefined()
+  })
+
+  it('honors an explicitly disabled schedule and uses UTC for valid legacy hours only', () => {
+    expect(formatBackupSummary({ ...links, backup_schedule: { ...plan, enabled: false } })).toBeUndefined()
+    expect(formatBackupSummary({ ...links, backup_schedule: undefined, backup_hour: 0 })).toBe('Every day at 00:00 (UTC)')
+    for (const hour of [-1, 24, 1.5]) {
+      expect(formatBackupSummary({ ...links, backup_schedule: undefined, backup_hour: hour })).toBeUndefined()
+    }
+  })
+
+  it('preserves the schedule zone and frequency, including when the legacy hour is zero', () => {
+    const summary = (changes: Partial<typeof plan>) => formatBackupSummary({
+      ...links, backup_hour: 0, backup_schedule: { ...plan, ...changes },
+    })
+    expect(summary({ timezone: '' })).toBe('Every day at 03:00 (Asia/Shanghai)')
+    expect(summary({ frequency: 'hourly', every_hours: 6, minute: 5 })).toBe('Every 6 hours at :05 (UTC)')
+    expect(summary({ frequency: 'weekly', weekdays: [1], minute: 30, timezone: 'Europe/Paris' }))
+      .toBe('Every Monday at 03:30 (Europe/Paris)')
+    expect(summary({ frequency: 'monthly', month_day: -1 })).toBe('Monthly on the last day at 03:00 (UTC)')
+    expect(summary({ frequency: 'cron', cron: '0 3 * * 1-5' })).toBe('On cron "0 3 * * 1-5" (UTC)')
+    for (const lang of ['zh', 'en', 'ja', 'es'] as const) {
+      expect(formatBackupSummary(links, lang)).toMatch(/03:00.*UTC/)
+    }
+  })
+
+  it('only treats a successful null as missing and ignores stale data after errors or permission loss', () => {
+    const ok = { status: 'success' as const, data: {}, error: null }
+    expect(backupStorageState(true, ok)).toBe('configured')
+    expect(backupStorageState(false, ok)).toBe('denied')
+    expect(backupStorageState(true, { ...ok, data: null })).toBe('missing')
+    expect(backupStorageState(true, { ...ok, status: 'pending', data: undefined })).toBe('checking')
+    for (const data of [null, {}, undefined]) {
+      const failed = { status: 'error' as const, data }
+      expect(backupStorageState(true, { ...failed, error: new ApiError(403, 'forbidden', '') })).toBe('denied')
+      expect(backupStorageState(true, { ...failed, error: new ApiError(503, 'unavailable', '') })).toBe('error')
+      expect(backupStorageState(true, { ...failed, error: new Error('offline') })).toBe('error')
+    }
   })
 })

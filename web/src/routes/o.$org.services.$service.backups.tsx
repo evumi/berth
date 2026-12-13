@@ -16,13 +16,14 @@ import {
   isServiceBackupTab,
   type ServiceBackupTab,
 } from '@/components/service-backup-tabs'
+import { useBackupStorage } from '@/components/backup-storage'
 import { clean, defaultSchedule, describeSchedule, sameSchedule } from '@/lib/backup-schedule'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { ownVolumes, type Backup, type BackupRestore, type BackupSchedule, type BackupScheduleView, type BackupStatus, type DatabaseKind, type DatabaseView, type PitrRestore, type ServiceBackupSettings } from '@/lib/types'
+import { ownVolumes, type Backup, type BackupRestore, type BackupSchedule, type BackupScheduleView, type BackupStatus, type DatabaseKind, type PitrRestore } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { can, canEditArchitecture, toastError, useEffectiveProjectRole, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono } from '@/components/common'
 import { RestoreSteps } from '@/components/backups'
@@ -65,12 +66,6 @@ function toSchedule(v: BackupScheduleView | undefined, legacyHour: number | unde
   }
   const h = legacyHour ?? -1
   return { ...defaultSchedule(h >= 0), hour: h >= 0 ? h : 3, timezone: 'UTC' }
-}
-
-/** The stored schedule from either backup-settings (works for both DB and volume services) or legacy database links. */
-function storedSchedule(settings: ServiceBackupSettings | undefined, dbView: DatabaseView | undefined): BackupSchedule {
-  if (settings?.schedule) return toSchedule(settings.schedule, settings.schedule_hour)
-  return toSchedule(dbView?.backup_schedule, dbView?.backup_hour)
 }
 
 function BackupFile({ backup }: { backup: Backup }) {
@@ -116,7 +111,7 @@ function BackupsTab() {
   const search = Route.useSearch()
   const qc = useQueryClient()
   const role = useOrgRole(org)
-  const canWrite = can(role, 'member')
+  const canWrite = canEditArchitecture(useEffectiveProjectRole(org, svc.project_id))
   const isOwner = can(role, 'owner')
   const isDb = svc.source.type === 'database'
   const isPostgres = isDb && svc.source.database_kind === 'postgres'
@@ -134,13 +129,16 @@ function BackupsTab() {
   )
   const tab: ServiceBackupTab = search.tab && tabs.includes(search.tab) ? search.tab : 'backups'
 
-  const target = useQuery(q.backupTarget(org))
+  const { state: storage, canPreview, retentionDays, refresh } = useBackupStorage(org, svc.project_id, isBackupable)
   const backups = useQuery({ ...q.backups(org, svc.id), enabled: isBackupable })
   const settings = useQuery({
     ...q.backupSettings(org, svc.id, env.id),
     enabled: isBackupable && (tab === 'schedule' || tab === 'volume' || !isDb),
+    refetchOnWindowFocus: 'always',
   })
-  const links = useQuery({ ...q.links(org, svc.id), enabled: isDb && tab === 'schedule' })
+  const canEnable = storage === 'configured'
+  const legacy = isDb && tab === 'schedule' && settings.isSuccess && !settings.data.schedule
+  const links = useQuery({ ...q.links(org, svc.id), enabled: legacy })
   const pitr = useQuery({ ...q.pitr(org, svc.id, env.id), enabled: isPostgres && (tab === 'pitr' || tab === 'restores') })
 
   const [restoreOpen, setRestoreOpen] = React.useState(false)
@@ -228,6 +226,10 @@ function BackupsTab() {
 
   const restoresLoading = backups.isPending || (queriedBackupIds.length > 0 && restoreQueries.every((rq) => rq.isPending))
 
+  const onBackupError = (e: unknown) => {
+    if (e instanceof ApiError && e.status === 422) void refresh()
+    toastError(t, e)
+  }
   const run = useMutation({
     mutationFn: () => api.runBackup(org, svc.id, env.id),
     onSuccess: (b) => {
@@ -237,21 +239,31 @@ function BackupsTab() {
       void qc.invalidateQueries({ queryKey: qk.backups(org, svc.id) })
       toast(t.backups.started)
     },
-    onError: (e) => toastError(t, e),
+    onError: onBackupError,
   })
 
-  const stored = React.useMemo(() => storedSchedule(settings.data, links.data), [settings.data, links.data])
-  const [draft, setDraft] = React.useState<BackupSchedule>(stored)
-  React.useEffect(() => setDraft(stored), [stored])
+  // Only fall back to links on older panels. A late links response must not overwrite an edit.
+  const savedSched = settings.data?.schedule ?? (legacy ? links.data?.backup_schedule : undefined)
+  const legacyHour = settings.data?.schedule_hour ?? (legacy ? links.data?.backup_hour : undefined)
+  const stored = React.useMemo(() => toSchedule(savedSched, legacyHour), [savedSched, legacyHour])
+  const [edit, setEdit] = React.useState<BackupSchedule>()
+  const draft = edit ?? stored
+  React.useEffect(() => {
+    setEdit(undefined)
+  }, [org, svc.id])
+  React.useEffect(() => {
+    if (!canEnable && edit?.enabled) setEdit(undefined)
+  }, [canEnable, edit])
 
   const schedule = useMutation({
     mutationFn: (s: BackupSchedule) => api.putBackupSchedule(org, svc.id, clean(s)),
     onSuccess: (r) => {
+      setEdit(undefined)
       qc.setQueryData(qk.links(org, svc.id), (old: typeof links.data) => (old ? { ...old, backup_hour: r.hour, backup_schedule: r.schedule } : old))
       qc.setQueryData(qk.backupSettings(org, svc.id, env.id), (old: typeof settings.data) => (old ? { ...old, schedule_hour: r.hour, schedule: r.schedule } : old))
       toast(r.schedule.enabled ? t.backups.sched.saved(describeSchedule(t, lang, r.schedule, r.schedule.timezone)) : t.backups.scheduleOff)
     },
-    onError: (e) => toastError(t, e),
+    onError: onBackupError,
   })
 
   const columns = React.useMemo(
@@ -329,15 +341,13 @@ function BackupsTab() {
   if (backups.isError) return <ErrorState error={backups.error} onRetry={() => backups.refetch()} />
   if (settings.isError) return <ErrorState error={settings.error} onRetry={() => settings.refetch()} />
 
-  const noTarget = target.isSuccess && !target.data
   const running = backups.data?.items.some((b) => b.status === 'running')
-  const savedSched = settings.data?.schedule ?? links.data?.backup_schedule
   const availableNodes = settings.data?.available_nodes ?? []
   const backupItems = backups.data?.items ?? []
   const scheduleDirty = canWrite && !sameSchedule(draft, stored)
 
   const runNowButton = canWrite && (
-    <Button variant="primary" loading={run.isPending} disabled={noTarget || running} onClick={() => run.mutate()}>
+    <Button variant="primary" loading={run.isPending} disabled={!canEnable || running} onClick={() => run.mutate()}>
       {!run.isPending && <HardDriveUpload />}
       {t.backups.runNow}
     </Button>
@@ -345,17 +355,18 @@ function BackupsTab() {
 
   return (
     <div className="flex flex-col gap-6">
-      {noTarget && (
+      {storage !== 'configured' && storage !== 'missing' && <Callout>{t.backups.backupStorage[storage]}</Callout>}
+      {storage === 'missing' && (
         <Callout
           tone="warn"
           title={t.backups.noTargetTitle}
-          action={
+          action={isOwner && (
             <Button size="sm" asChild>
               <Link to="/o/$org/settings/backups" params={{ org }}>
                 {t.backups.setTarget}
               </Link>
             </Button>
-          }
+          )}
         >
           {t.backups.noTargetBody}
         </Callout>
@@ -434,15 +445,17 @@ function BackupsTab() {
               <BackupSchedulePicker
                 org={org}
                 value={draft}
-                onChange={setDraft}
-                disabled={!canWrite || settings.isPending || schedule.isPending}
+                onChange={(value) => setEdit(value.enabled ? value : { ...stored, enabled: false })}
+                canEnable={canEnable}
+                canPreview={canPreview}
+                disabled={!canWrite || settings.isPending || (legacy && links.isPending) || schedule.isPending}
                 saved={savedSched}
-                targetRetentionDays={target.data?.retention_days}
+                targetRetentionDays={retentionDays}
               />
             </CardBody>
-            {scheduleDirty && (
+            {scheduleDirty && (canEnable || !draft.enabled) && (
               <CardFooter className={cn(SEC_FOOT, 'justify-end')}>
-                <ScheduleActions dirty saving={schedule.isPending} onSave={() => schedule.mutate(draft)} onReset={() => setDraft(stored)} />
+                <ScheduleActions dirty saving={schedule.isPending} onSave={() => schedule.mutate(draft)} onReset={() => setEdit(undefined)} />
               </CardFooter>
             )}
           </Card>

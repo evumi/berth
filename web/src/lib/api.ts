@@ -1484,11 +1484,14 @@ export const api = {
   previewBackupSchedule: (org: string, schedule: BackupSchedule) =>
     request<BackupScheduleView>(`${o(org)}/backup-schedule/preview`, { method: 'POST', body: schedule }),
   /** null when the org has none (404). */
+  projectBackupSettings: (org: string, project: string) =>
+    request<{ target_configured: boolean }>(`${o(org)}/projects/${id(project)}/backup-settings`),
   backupTarget: async (org: string): Promise<BackupTarget | null> => {
     try {
       return await request<BackupTarget>(`${o(org)}/backup-target`)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) return null
+      // The same route can also return 404 for a missing or inaccessible organization.
+      if (e instanceof ApiError && e.status === 404 && e.envelope && e.code === 'not_found' && e.message === 'backup target not found') return null
       throw e
     }
   },

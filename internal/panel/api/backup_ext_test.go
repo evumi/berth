@@ -19,8 +19,57 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+func TestProjectBackupSettings(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	ctx := t.Context()
+	os := h.db.Org(w.orgA)
+	project := &core.Project{Slug: "fresh", Name: "Fresh"}
+	_, err := os.CreateProject(ctx, project)
+	must(t, err)
+	must(t, os.UpdateMember(ctx, w.member, core.RoleEng, core.ScopeSelectedProjects))
+	must(t, os.PutProjectMembership(ctx, &core.ProjectMembership{ProjectID: project.ID, UserID: w.member, Role: core.RoleEng}))
+	eng := h.login("member@example.com", "member password")
+	path := func(org, id string) string { return "/orgs/" + org + "/projects/" + id + "/backup-settings" }
+	check := func(c *client, want bool) {
+		t.Helper()
+		var result map[string]any
+		r := c.must(200, "GET", path(w.orgA, project.ID), nil, &result)
+		if len(result) != 1 || result["target_configured"] != want || r.header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected only target_configured=%t and no-store", want)
+		}
+	}
+	check(eng, false)
+	var other core.Org
+	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Other"}, &other)
+	configureScheduleTarget(w.owner, other.ID)
+	check(eng, false)
+	w.owner.must(404, "GET", path(other.ID, project.ID), nil, nil)
+	configureScheduleTarget(w.owner, w.orgA)
+	check(eng, true)
+	check(w.owner, true)
+	eng.must(403, "GET", "/orgs/"+w.orgA+"/backup-target", nil, nil)
+	eng.must(404, "GET", path(w.orgA, w.project), nil, nil)
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/backup-target", nil, nil)
+	check(eng, false)
+}
+
+func TestProjectBackupSettingsBearerScope(t *testing.T) {
+	h, op := oauthHarness(t)
+	w := setupWorld(t, h)
+	path := "/orgs/" + w.orgA + "/projects/" + w.project + "/backup-settings"
+	reader := cliLogin(t, h, op, w.owner, []string{w.orgA}, oauth.ScopeServicesRead)
+	reader.must(200, "GET", path, nil, nil)
+	deployer := cliLogin(t, h, op, w.owner, []string{w.orgA}, oauth.ScopeDeploy)
+	var e errorBody
+	deployer.must(403, "GET", path, nil, &e)
+	if e.Error.RequiredScope != oauth.ScopeServicesRead {
+		t.Fatalf("required scope %q", e.Error.RequiredScope)
+	}
+}
 
 type backupExtAgent struct {
 	mu   sync.Mutex
@@ -316,7 +365,6 @@ func TestBackupEncryptionRestoreDownloadAndVolumesAPI(t *testing.T) {
 		}
 	}
 }
-
 
 func TestBackupDecryptedDownloadTamperAbortsStream(t *testing.T) {
 	ctx := context.Background()

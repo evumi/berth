@@ -154,7 +154,7 @@ func TestDatabaseStorageAPI(t *testing.T) {
 	path := "/orgs/" + w.orgA + "/services/" + db.ID + "/storage"
 	var v storageView
 	w.owner.must(200, "GET", path, nil, &v)
-	if !v.Persistent || v.Enforced || v.SizeGB != 2 || v.MountPath != "/data" || len(v.Volumes) != 0 || v.Backups.ScheduleHour != 3 || v.EnvironmentID != w.prod {
+	if !v.Persistent || v.Enforced || v.SizeGB != 2 || v.MountPath != "/data" || len(v.Volumes) != 0 || v.Backups.ScheduleHour != -1 || v.Backups.TargetConfigured || v.EnvironmentID != w.prod {
 		t.Fatalf("before the first deploy: %+v", v)
 	}
 	// Once the volume has a node, its usage is measured there.

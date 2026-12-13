@@ -658,6 +658,8 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
       if (!cred) return err(404, 'not_found', 'registry credential not found')
       if (b.source.image.split('/')[0].toLowerCase() !== cred.server.toLowerCase()) return err(422, 'invalid', 'the image registry does not match the pull credential', 'source.registry_credential_id')
     }
+    const backupHour = b.backup_schedule ? (b.backup_schedule.enabled === false ? -1 : b.backup_schedule.hour ?? 0) : b.backup_hour ?? -1
+    if (backupHour >= 0 && !F.backupTarget) return err(422, 'invalid', 'configure a backup target first', b.backup_schedule ? 'backup_schedule.enabled' : 'backup_hour')
     const db = dbService(m[1]!, m[2]!, name, kind)
     db.source = { ...db.source, database_version: ver.id, image: custom ? b.source.image : ver.image,
       ...(custom ? { database_custom_image: true, registry_credential_id: b.source.registry_credential_id || undefined } : {}) }
@@ -665,7 +667,7 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
     F.services.push(db)
     for (const k of DB[kind].creds) addVar(prodOf(db.project_id).id, k, db.id)
     for (const t of b.link_to ?? []) linkDb(db, t)
-    F.backupHours[db.id] = b.backup_schedule ? (b.backup_schedule.enabled === false ? -1 : b.backup_schedule.hour ?? 0) : b.backup_hour ?? 3
+    F.backupHours[db.id] = backupHour
     if (b.backup_schedule) F.backupSchedules[db.id] = { ...b.backup_schedule, timezone: b.backup_schedule.timezone || 'UTC' }
     return json(201, dbView(db))
   }
@@ -3477,7 +3479,7 @@ on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
     F.services.push(db)
     for (const k of DB[db.source.database_kind as DbKind].creds) addVar(prodOf(db.project_id).id, k, db.id)
     for (const a of apps) linkDb(db, a.id)
-    F.backupHours[db.id] = 3
+    F.backupHours[db.id] = -1
   }
   return json(201, { services: apps, database: db, warnings })
 })
@@ -3961,7 +3963,25 @@ function mockScheduleView(s: BackupSchedule) {
   }
   return { ...s, timezone: s.timezone || 'UTC', next_runs: runs, default_timezone: 'UTC' }
 }
+on('GET', '/orgs/:org/projects/:project/backup-settings', (m) => {
+  if (!F.projects.some((p) => p.id === m[2] && p.org_id === m[1])) return err(404, 'not_found', 'project not found')
+  return json(200, { target_configured: !!F.backupTarget })
+})
+on('GET', '/orgs/:org/services/:s/backup-settings', (m, _b, url) => {
+  const svc = F.services.find((s) => s.id === m[2] && s.org_id === m[1])
+  if (!svc) return err(404, 'not_found', 'service not found')
+  return json(200, {
+    service_id: svc.id, environment_id: url.searchParams.get('environment') || prodOf(svc.project_id).id,
+    backup_type: svc.source.type === 'database' ? 'logical' : 'volume', consistency_mode: 'online',
+    exclude_globs: [], volume_generation: 0, volumes: svc.volumes ?? [], available_nodes: [],
+    schedule_hour: F.backupHours[svc.id] ?? -1, schedule: mockScheduleView(scheduleOf(svc.id)),
+    target_configured: !!F.backupTarget, encryption_enabled: !!F.backupTarget?.encryption_enabled,
+  })
+})
 on('PUT', '/orgs/:org/services/:s/backup-schedule', (m, b) => {
+  if (!F.backupTarget && (b?.frequency ? b.enabled !== false : b?.hour >= 0)) {
+    return err(422, 'invalid', 'configure a backup target first', b?.frequency ? 'schedule.enabled' : 'hour')
+  }
   if (!b?.frequency) {
     if (typeof b?.hour !== 'number' || b.hour < -1 || b.hour > 23) return err(422, 'invalid', 'hour is the UTC hour 0-23, or -1', 'hour')
     // As the panel: the legacy hour edits the stored schedule (pause, or move its hour).

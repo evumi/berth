@@ -201,7 +201,7 @@ func TestCreateLinksAndPerEnvCredentials(t *testing.T) {
 			t.Fatalf("env-wide variable %s", v.Key)
 		}
 	}
-	if sc, err := f.os.BackupScheduleOf(ctx, db.ID); err != nil || sc.Hour != 3 {
+	if sc, err := f.os.BackupScheduleOf(ctx, db.ID); err != nil || sc.Hour != -1 {
 		t.Fatalf("schedule %+v %v", sc, err)
 	}
 	// Linking a database to a database, or across projects, is refused.
@@ -270,18 +270,23 @@ func TestCrossOrgLinkIsNotFound(t *testing.T) {
 	}
 }
 
-// TestDefaultBackupHourMidnight: a configured default of 0 is midnight, not "unset".
-func TestDefaultBackupHourMidnight(t *testing.T) {
+func TestDefaultBackupHourRequiresOptInAndStorage(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		def  *int
-		want int
-	}{{nil, 3}, {new(0), 0}, {new(23), 23}} {
+		def    *int
+		target bool
+		want   int
+	}{{nil, false, -1}, {nil, true, -1}, {new(3), false, -1}, {new(0), true, 0}, {new(23), true, 23}} {
 		f := setup(t)
 		f.m.DefaultBackupHour = tc.def
+		if tc.target {
+			if err := f.os.PutBackupTarget(ctx, &store.BackupTarget{Endpoint: "https://storage.example", Bucket: "test", SecretCipher: []byte("test")}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		db := f.newDB(t, "postgres")
 		if sc, err := f.os.BackupScheduleOf(ctx, db.ID); err != nil || sc.Hour != tc.want {
-			t.Fatalf("default %v: schedule %+v %v", tc.def, sc, err)
+			t.Fatalf("target=%t: want hour %d, got schedule %+v %v", tc.target, tc.want, sc, err)
 		}
 	}
 }

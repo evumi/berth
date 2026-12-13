@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { CalendarClock, Globe } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import {
-  FREQUENCIES, HOUR_STEPS, LAST_DAY, WEEK, clean, describeSchedule, fmtRun, hhmm, pad2, parseTime, timezoneList, tzWithOffset, weekdayName, withFrequency,
+  FREQUENCIES, HOUR_STEPS, LAST_DAY, WEEK, clean, describeSchedule, fmtRun, hhmm, pad2, parseTime, sameSchedule, timezoneList, tzWithOffset, weekdayName, withFrequency,
 } from '@/lib/backup-schedule'
 import { browserTimezone } from '@/lib/analytics'
 import type { BackupRetentionUnit, BackupSchedule, BackupScheduleView } from '@/lib/types'
@@ -40,6 +40,10 @@ type Props = {
   value: BackupSchedule
   onChange: (s: BackupSchedule) => void
   disabled?: boolean
+  /** Allow a saved schedule to be turned off even if its storage is gone. */
+  canEnable?: boolean
+  /** The preview endpoint requires org-wide write access. */
+  canPreview?: boolean
   /** The saved schedule's view: its next runs are shown while the picker is disabled (viewers
    * cannot call the preview endpoint, which needs services:write). */
   saved?: BackupScheduleView
@@ -54,19 +58,20 @@ type Props = {
  * Frequency first, then only the fields that frequency uses, then timezone and retention,
  * with a live preview (summary + next runs) the server computes.
  */
-export function BackupSchedulePicker({ org, value, onChange, disabled, saved, targetRetentionDays, toggle = true, idPrefix = 'bs' }: Props) {
+export function BackupSchedulePicker({ org, value, onChange, disabled, canEnable = true, canPreview = true, saved, targetRetentionDays, toggle = true, idPrefix = 'bs' }: Props) {
   const t = useT()
   const lang = useLang()
   const T = t.backups.sched
-  const preview = useSchedulePreview(org, value, !disabled && value.enabled)
-  const data = preview.data ?? saved
+  const livePreview = !disabled && canEnable && canPreview && value.enabled
+  const preview = useSchedulePreview(org, value, livePreview)
+  const data = livePreview ? preview.data ?? saved : saved
   const defaultTz = data?.default_timezone ?? 'UTC'
   const tz = value.timezone || defaultTz
   const mine = browserTimezone()
   const zones = React.useMemo(() => timezoneList(value.timezone, mine), [value.timezone, mine])
   const zoneOptions = React.useMemo(() => zones.map((z) => ({ value: z, label: tzWithOffset(z) })), [zones])
   const set = (patch: Partial<BackupSchedule>) => onChange({ ...value, ...patch })
-  const err = preview.error instanceof ApiError ? preview.error : null
+  const err = livePreview && preview.error instanceof ApiError ? preview.error : null
   const errField = err?.field?.replace(/^schedule\./, '') ?? ''
   const fieldErr = (f: string) => (errField === f ? err?.message : undefined)
   const id = (s: string) => `${idPrefix}-${s}`
@@ -92,11 +97,13 @@ export function BackupSchedulePicker({ org, value, onChange, disabled, saved, ta
     <div className="flex flex-col gap-4">
       {toggle && (
         <label className="flex items-center gap-2.5 text-base font-medium text-title">
-          <Checkbox checked={value.enabled} disabled={disabled} onChange={(e) => set({ enabled: e.target.checked })} />
+          <Checkbox checked={value.enabled} disabled={disabled || (!canEnable && !value.enabled)} onChange={(e) => set({ enabled: e.target.checked })} />
           {T.enabled}
         </label>
       )}
-      {!value.enabled ? (
+      {!canEnable ? (
+        value.enabled && <p className="font-desc text-sm text-description">{describeSchedule(t, lang, value, tz)}</p>
+      ) : !value.enabled ? (
         <p className="font-desc text-sm text-description">{T.off}</p>
       ) : (
         <>
@@ -275,7 +282,7 @@ export function BackupSchedulePicker({ org, value, onChange, disabled, saved, ta
 
           <SchedulePreview
             summary={describeSchedule(t, lang, value, tz)}
-            runs={err ? [] : (data?.next_runs ?? [])}
+            runs={err || (!livePreview && saved && !sameSchedule(value, saved)) ? [] : (data?.next_runs ?? [])}
             tz={tz}
             pending={preview.isFetching && !data}
             error={err && (errField === '' || errField === 'frequency') ? err.message : undefined}

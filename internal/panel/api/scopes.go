@@ -172,6 +172,7 @@ var bearerScopes = map[string]string{
 	"GET /orgs/{org}/projects/{project}/api-tokens":                                     oauth.ScopeProjectsRead,
 	"POST /orgs/{org}/projects/{project}/api-tokens":                                    oauth.ScopeAPITokensWrite,
 	"DELETE /orgs/{org}/projects/{project}/api-tokens/{token}":                          oauth.ScopeAPITokensWrite,
+	"GET /orgs/{org}/projects/{project}/backup-settings":                                oauth.ScopeServicesRead,
 	"GET /orgs/{org}/projects/{project}/capabilities":                                   oauth.ScopeCapabilitiesRead,
 	"PUT /orgs/{org}/projects/{project}/capabilities/{name}":                            oauth.ScopeCapabilitiesWrite,
 	"PUT /orgs/{org}/projects/{project}/capabilities/valkey/members":                    oauth.ScopeCapabilitiesWrite,

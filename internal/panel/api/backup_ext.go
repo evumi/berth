@@ -26,6 +26,7 @@ func (s *server) backupExtRoutes(r chi.Router) {
 
 	r.With(owner).Post("/backup-target/encryption", s.setBackupEncryption)
 
+	r.Get("/projects/{project}/backup-settings", s.getProjectBackupSettings)
 	r.Get("/services/{service}/backup-settings", s.getServiceBackupSettings)
 	r.With(s.requireArch).Put("/services/{service}/backup-settings", s.putServiceBackupSettings)
 
@@ -35,6 +36,24 @@ func (s *server) backupExtRoutes(r chi.Router) {
 
 	r.With(owner).Post("/services/{service}/backups/{backup}/download", s.prepareBackupDownload)
 	r.With(owner).Get("/services/{service}/backups/{backup}/download/{token}", s.streamBackupDownload)
+}
+
+// The first database has no service settings yet. Project members only need
+// to know whether a target exists, even when they cannot read the target.
+func (s *server) getProjectBackupSettings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	org := s.org(r)
+	if _, err := org.Project(ctx, chi.URLParam(r, "project")); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	_, err := org.BackupTarget(ctx)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]bool{"target_configured": err == nil})
 }
 
 // backupableService loads svc through the org-scoped store first (hard rule 2) and verifies

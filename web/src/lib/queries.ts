@@ -156,6 +156,7 @@ export const qk = {
   backupRestores: (org: string, s: string, bak: string) => ['org', org, 'service', s, 'backups', bak, 'restores'] as const,
   backupRestore: (org: string, s: string, bak: string, rst: string) => ['org', org, 'service', s, 'backups', bak, 'restores', rst] as const,
   backupTarget: (org: string) => ['org', org, 'backup-target'] as const,
+  projectBackupSettings: (org: string, project: string) => ['org', org, 'project', project, 'backup-settings'] as const,
   pitr: (org: string, s: string, env?: string) => ['org', org, 'service', s, 'pitr', env ?? ''] as const,
   pitrRestore: (org: string, s: string, restore: string) => ['org', org, 'service', s, 'pitr-restore', restore] as const,
   notifications: (org: string) => ['org', org, 'notifications'] as const,
@@ -528,6 +529,8 @@ export const q = {
       refetchInterval: (query) => (query.state.data && ['succeeded', 'failed'].includes(query.state.data.status) ? false : 3_000),
     }),
   backupTarget: (org: string) => queryOptions({ queryKey: qk.backupTarget(org), queryFn: () => api.backupTarget(org) }),
+  projectBackupSettings: (org: string, project: string) =>
+    queryOptions({ queryKey: qk.projectBackupSettings(org, project), queryFn: () => api.projectBackupSettings(org, project) }),
   notifications: (org: string) =>
     queryOptions({ queryKey: qk.notifications(org), queryFn: () => api.notifications(org), retry: false }),
   alertKinds: (org: string) =>

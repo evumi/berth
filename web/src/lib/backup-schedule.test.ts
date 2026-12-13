@@ -4,9 +4,14 @@ import { zh } from '@/i18n/zh'
 import { clean, defaultSchedule, describeSchedule, parseTime, sameSchedule, tzOffsetLabel, tzWithOffset, withFrequency } from './backup-schedule'
 import type { BackupSchedule } from './types'
 
-const base: BackupSchedule = { ...defaultSchedule(), timezone: 'UTC' }
+const base: BackupSchedule = { ...defaultSchedule(true), timezone: 'UTC' }
 const jan = new Date('2026-01-15T12:00:00Z')
 const jul = new Date('2026-07-15T12:00:00Z')
+
+it('keeps new schedules disabled unless explicitly enabled', () => {
+  expect(clean(defaultSchedule()).enabled).toBe(false)
+  expect(clean(defaultSchedule(true)).enabled).toBe(true)
+})
 
 describe('describeSchedule', () => {
   const cases: [string, BackupSchedule, string, string][] = [

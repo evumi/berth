@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import type { QueryClient } from '@tanstack/react-query'
 
 const PROJECT = '/o/org_harbor/projects/prj_shop'
 
@@ -66,6 +67,56 @@ test('project canvas auto-discovers topology, opens live logs drawer, links/unli
   await page.getByRole('radio', { name: 'Canvas' }).click()
   await expect(page).toHaveURL(/projects\/prj_shop$/)
   await expect(canvas).toBeVisible()
+})
+
+test('database card and open drawer follow backup storage changes without editing the plan', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  await page.goto(PROJECT)
+  const card = page.locator('[data-canvas-node="svc_pg"]')
+  const drawer = page.getByTestId('canvas-inspector-drawer')
+  const schedule = 'Every day at 03:00 (UTC)'
+  const missing = 'Backup storage not configured'
+  await expect(card).toContainText(schedule)
+  await card.click()
+  await drawer.getByRole('button', { name: 'Overview & Links', exact: true }).click()
+
+  // Mirror the cache updates made by the organization settings page without leaving the canvas.
+  const setStorage = (configured: boolean) => page.evaluate(async (configured) => {
+    const fixtures = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
+    const qc = (window as unknown as { __berthQueryClient: QueryClient }).__berthQueryClient
+    qc.setQueryData(['org', 'org_harbor', 'backup-target'], configured ? fixtures.backupTarget : null)
+  }, configured)
+  const checkPlan = async (configured: boolean) => {
+    const label = card.getByText(configured ? schedule : missing)
+    await expect(label).toBeVisible()
+    expect(await label.evaluate(async (el) => {
+      await document.fonts.ready
+      return el.scrollWidth - el.clientWidth
+    }), 'Backup label should fit the card').toBe(0)
+    await expect(card.getByText('Running', { exact: true })).toBeVisible()
+    await expect(drawer.getByText('Backup plan', { exact: true })).toBeVisible()
+    await expect(drawer.getByText(schedule, { exact: true })).toBeVisible()
+    if (configured) {
+      await expect(card).toContainText('Backup plan')
+      await expect(card).not.toContainText(missing)
+      await expect(drawer).not.toContainText(missing)
+    } else {
+      await expect(card).not.toContainText('Backup plan')
+      await expect(card).not.toContainText(schedule)
+      await expect(drawer.getByText(missing, { exact: true })).toBeVisible()
+    }
+  }
+  await checkPlan(true)
+  await setStorage(false)
+  await checkPlan(false)
+  await setStorage(true)
+  await checkPlan(true)
+  const writes = await page.evaluate(() => {
+    const mock = (window as unknown as { __berthMock: typeof import('../src/mock/server').counters }).__berthMock
+    return mock.requests.filter((r) => r.path.endsWith('/backup-schedule')).map((r) => r.method)
+  })
+  expect(writes).toEqual([])
 })
 
 test('dragging a public service card moves its domain pill by the same delta and preserves drawer/click/Escape semantics', async ({ page }) => {

@@ -156,9 +156,92 @@ func TestBackupTargetInternalEndpointRefused(t *testing.T) {
 	}
 }
 
+func configureScheduleTarget(c *client, orgID string) {
+	c.must(200, "PUT", "/orgs/"+orgID+"/backup-target", map[string]any{
+		"endpoint": "https://s3.example.com", "bucket": "acme-backups", "access_key": "AKIA", "secret_key": "fake-backup-key",
+	}, nil)
+}
+
+func TestBackupScheduleRequiresTarget(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	c := w.owner
+	org := "/orgs/" + w.orgA
+	base := org + "/projects/" + w.project + "/services"
+	source := map[string]any{"type": "database", "database_kind": "redis"}
+	var other core.Org
+	c.must(201, "POST", "/orgs", map[string]any{"name": "Other"}, &other)
+	configureScheduleTarget(c, other.ID)
+	reject := func(method, path string, body map[string]any, field string) {
+		t.Helper()
+		r := c.must(422, method, path, body, nil)
+		if r.errCode() != "invalid" || r.errField() != field || !strings.Contains(string(r.body), "configure a backup target") {
+			t.Fatalf("missing target for %s: %s", field, r.body)
+		}
+	}
+	before := countServices(t, h, w.orgA)
+	reject("POST", base, map[string]any{"name": "db", "source": source, "backup_hour": 0}, "backup_hour")
+	reject("POST", base, map[string]any{"name": "db", "source": source, "backup_hour": -1,
+		"backup_schedule": map[string]any{"frequency": "daily", "hour": 4}}, "backup_schedule.enabled")
+	if countServices(t, h, w.orgA) != before {
+		t.Fatal("rejected schedule left a database behind")
+	}
+	c.must(201, "POST", base, map[string]any{"name": "paused", "source": source, "backup_hour": -1}, nil)
+
+	// The full form wins over the legacy hour. A disabled schedule can be saved
+	// and previewed without storage, retaining the intended time and timezone.
+	var db databaseView
+	c.must(201, "POST", base, map[string]any{"name": "db", "source": source, "backup_hour": 6,
+		"backup_schedule": map[string]any{"enabled": false, "frequency": "daily", "hour": 8, "timezone": "Asia/Shanghai"}}, &db)
+	if db.BackupHour != -1 || db.BackupSchedule.Enabled || db.BackupSchedule.Hour != 8 || len(db.BackupSchedule.NextRuns) != 0 {
+		t.Fatalf("disabled schedule: %+v", db.BackupSchedule)
+	}
+	c.must(200, "POST", org+"/backup-schedule/preview", map[string]any{"frequency": "daily", "hour": 8}, nil)
+	svc := org + "/services/" + db.ID
+	put := svc + "/backup-schedule"
+	reject("PUT", put, map[string]any{"hour": 0}, "hour")
+	reject("PUT", put, map[string]any{"frequency": "daily", "enabled": true}, "schedule.enabled")
+	reject("PUT", put, map[string]any{"frequency": "hourly", "every_hours": 6}, "schedule.enabled")
+	c.must(200, "PUT", put, map[string]any{"enabled": false, "frequency": "weekly", "weekdays": []int{1}, "hour": 7, "timezone": "Asia/Shanghai"}, nil)
+
+	configureScheduleTarget(c, w.orgA)
+	// A project engineer may schedule a backup without reading org credentials.
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
+	must(t, os.UpdateMember(ctx, w.member, core.RoleEng, core.ScopeSelectedProjects))
+	must(t, os.PutProjectMembership(ctx, &core.ProjectMembership{ProjectID: w.project, UserID: w.member, Role: core.RoleEng}))
+	eng := h.login("member@example.com", "member password")
+	eng.must(403, "GET", org+"/backup-target", nil, nil)
+	checkTarget := func(want bool) {
+		t.Helper()
+		var settings struct {
+			Configured *bool `json:"target_configured"`
+		}
+		r := eng.must(200, "GET", svc+"/backup-settings", nil, &settings)
+		if settings.Configured == nil || *settings.Configured != want || strings.Contains(string(r.body), "acme-backups") {
+			t.Fatalf("project backup settings should expose only target availability (%t)", want)
+		}
+	}
+	checkTarget(true)
+	eng.must(200, "PUT", put, map[string]any{"hour": 9}, nil)
+	c.must(204, "DELETE", org+"/backup-target", nil, nil)
+	checkTarget(false)
+	reject("PUT", put, map[string]any{"hour": 10}, "hour")
+	var links databaseView
+	c.must(200, "GET", svc+"/links", nil, &links)
+	if !links.BackupSchedule.Enabled || links.BackupHour != 9 || links.BackupSchedule.Frequency != "weekly" || links.BackupSchedule.Timezone != "Asia/Shanghai" {
+		t.Fatalf("existing schedule changed after target removal: %+v", links.BackupSchedule)
+	}
+	var paused backupScheduleResponse
+	eng.must(200, "PUT", put, map[string]any{"hour": -1}, &paused)
+	if paused.Hour != -1 || paused.Schedule.Enabled || paused.Schedule.Hour != 9 || paused.Schedule.Frequency != "weekly" {
+		t.Fatalf("pause without target: %+v", paused)
+	}
+}
+
 // TestDatabaseBackupHourMidnight: backup_hour 0 is midnight, out-of-range hours are refused.
 func TestDatabaseBackupHourMidnight(t *testing.T) {
 	_, w, _ := p2Harness(t)
+	configureScheduleTarget(w.owner, w.orgA)
 	c := w.owner
 	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/services"
 	var v databaseView
@@ -185,6 +268,7 @@ func TestDatabaseBackupHourMidnight(t *testing.T) {
 // names, the preview, and the views that show the schedule.
 func TestBackupScheduleAPI(t *testing.T) {
 	_, w, _ := p2Harness(t)
+	configureScheduleTarget(w.owner, w.orgA)
 	c := w.owner
 	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/services"
 	var v databaseView
@@ -266,6 +350,9 @@ func TestBackupScheduleAPI(t *testing.T) {
 	// A service without a schedule row: daily at that UTC hour, as before.
 	var plain databaseView
 	c.must(201, "POST", base, map[string]any{"name": "plain", "source": map[string]any{"type": "database", "database_kind": "redis"}}, &plain)
+	if plain.BackupHour != -1 || plain.BackupSchedule.Enabled || len(plain.BackupSchedule.NextRuns) != 0 {
+		t.Fatalf("configured storage enabled backups by default: %+v", plain.BackupSchedule)
+	}
 	c.must(200, "PUT", "/orgs/"+w.orgA+"/services/"+plain.ID+"/backup-schedule", map[string]any{"hour": 4}, &got)
 	if got.Hour != 4 || got.Schedule.Frequency != "daily" || got.Schedule.Timezone != "UTC" || got.Schedule.Hour != 4 || !got.Schedule.Enabled {
 		t.Fatalf("legacy on a new row %+v", got)

@@ -79,8 +79,8 @@ export function useT(): Messages {
   return dicts[useLang()]
 }
 
-export function getT(): Messages {
-  return dicts[lang]
+export function getT(locale: Lang = lang): Messages {
+  return dicts[locale]
 }
 
 /** Turns any thrown value into a sentence that says what to do next. */

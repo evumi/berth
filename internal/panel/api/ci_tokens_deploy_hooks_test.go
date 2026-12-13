@@ -643,6 +643,7 @@ func TestProjectScopedMachineTokenBlocksCrossProjectLinksAndOrgReads(t *testing.
 
 	// P1-13: Org-wide metadata reads are blocked (403) for project-scoped tokens.
 	for _, path := range []string{
+		"/orgs/" + w.orgA + "/backup-target",
 		"/orgs/" + w.orgA + "/org-variables",
 		"/orgs/" + w.orgA + "/shared-databases",
 		"/orgs/" + w.orgA + "/uptime/monitors",
@@ -655,9 +656,13 @@ func TestProjectScopedMachineTokenBlocksCrossProjectLinksAndOrgReads(t *testing.
 			t.Fatalf("project-scoped GET %s: got %d want 403 (%s)", path, r.Code, r.Body.String())
 		}
 	}
+	for projectID, want := range map[string]int{p1.Project.ID: 200, p2.Project.ID: 404} {
+		if r := call("GET", "/orgs/"+w.orgA+"/projects/"+projectID+"/backup-settings", ""); r.Code != want {
+			t.Fatalf("backup settings for project %s: got %d, want %d", projectID, r.Code, want)
+		}
+	}
 	// Still allowed to read its own project list (filtered to p1 only).
 	if r := call("GET", "/orgs/"+w.orgA+"/projects", ""); r.Code != 200 || strings.Contains(r.Body.String(), p2.Project.ID) {
 		t.Fatalf("project-scoped GET /projects: got %d (%s)", r.Code, r.Body.String())
 	}
 }
-
