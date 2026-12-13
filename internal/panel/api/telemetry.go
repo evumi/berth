@@ -12,6 +12,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/coldarchive"
+	"github.com/evumi/berth/internal/panel/duckquery"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
@@ -28,13 +29,28 @@ type TelemetryManager interface {
 	PurgeProject(ctx context.Context, orgID, projectID string, serviceIDs []string) error
 }
 
-// ColdArchiveManager serves org-scoped cold Parquet partition listing, decrypted export, and
-// single-day trace/request lookup (*coldarchive.Manager). Nil: 503.
+// ColdArchiveManager serves org-scoped cold Parquet partition listing, decrypted export,
+// single-day trace/request lookup, and compaction (*coldarchive.Manager). Nil: 503.
 type ColdArchiveManager interface {
 	ListOrgPartitions(ctx context.Context, orgID, orgSlug, dataset string) ([]core.ColdArchivePartition, error)
 	ExportPartitionToFile(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string, decrypt bool) (filename, tmpPath string, size int64, cleanup func(), err error)
 	LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, traceID, requestID string) ([]coldarchive.OTelTraceRow, error)
 	LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, requestID string) ([]coldarchive.WAFEventRow, error)
+	LookupEdgeRequest(ctx context.Context, orgID, orgSlug, dayUTC, requestID string) ([]coldarchive.EdgeEventRow, error)
+	CompactOrg(ctx context.Context, orgID, orgSlug string, force bool) (coldarchive.CompactionReport, error)
+}
+
+// DuckDBQuerier runs optional isolated read-only DuckDB analytical queries over an org's cold
+// Parquet archive partitions (*duckquery.Manager). Nil: 503.
+type DuckDBQuerier interface {
+	Status() duckquery.BinaryStatus
+	Install(ctx context.Context) (duckquery.BinaryStatus, error)
+	Query(ctx context.Context, orgID, orgSlug string, req duckquery.QueryRequest) (*duckquery.QueryResult, error)
+}
+
+type platformTelemetryResponse struct {
+	*telemetry.PlatformView
+	DuckDB *duckquery.BinaryStatus `json:"duckdb,omitempty"`
 }
 
 func (s *server) telemetryAvailable(w http.ResponseWriter, r *http.Request) bool {
@@ -55,7 +71,12 @@ func (s *server) getPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, v)
+	resp := platformTelemetryResponse{PlatformView: v}
+	if s.d.DuckQuery != nil {
+		st := s.d.DuckQuery.Status()
+		resp.DuckDB = &st
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *server) putPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +102,7 @@ func (s *server) putPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
 	s.auditPlatform(r, "platform.telemetry.update", map[string]any{
 		"edge_hot_days":        updated.EdgeHotDays,
 		"edge_warm_days":       updated.EdgeWarmDays,
+		"edge_hll_precision":   updated.EdgeHLLPrecision,
 		"metrics_1h_days":      updated.Metrics1hDays,
 		"metrics_warm_days":    updated.MetricsWarmDays,
 		"otel_warm_days":       updated.OTelWarmDays,
@@ -90,8 +112,35 @@ func (s *server) putPlatformTelemetry(w http.ResponseWriter, r *http.Request) {
 		"cold_retention_days":  updated.ColdArchive.RetentionDays,
 		"cold_encryption":      updated.ColdArchive.Encryption,
 		"cold_overflow_policy": updated.ColdArchive.OverflowPolicy,
+		"raw_ingest_enabled":   updated.RawIngest.Enabled,
+		"compaction_enabled":   updated.RawIngest.CompactionEnabled,
+		"duckdb_enabled":       updated.DuckDBQuery.Enabled,
 	})
 	s.getPlatformTelemetry(w, r)
+}
+
+func (s *server) installPlatformDuckDB(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.DuckQuery == nil {
+		s.writeError(w, r, unavailable("DuckDB query plugin"))
+		return
+	}
+	st, err := s.d.DuckQuery.Install(r.Context())
+	if err != nil {
+		if errors.Is(err, core.ErrInvalid) {
+			msg := strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())
+			s.writeError(w, r, invalid("", msg))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	s.auditPlatform(r, "platform.telemetry.duckdb_install", map[string]any{
+		"version":  st.Version,
+		"source":   st.Source,
+		"platform": st.Platform,
+	})
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *server) listOrgTelemetryArchives(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +162,7 @@ func (s *server) listOrgTelemetryArchives(w http.ResponseWriter, r *http.Request
 	dataset := strings.TrimSpace(r.URL.Query().Get("dataset"))
 	if dataset != "" {
 		if err := coldarchive.ValidateDataset(dataset); err != nil {
-			s.writeError(w, r, invalid("dataset", "dataset must be otel-traces or waf-events"))
+			s.writeError(w, r, invalid("dataset", "dataset must be otel-traces, waf-events, or edge-events"))
 			return
 		}
 	}
@@ -166,7 +215,7 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := coldarchive.ValidateDataset(req.Dataset); err != nil {
-		s.writeError(w, r, invalid("dataset", "dataset must be otel-traces or waf-events"))
+		s.writeError(w, r, invalid("dataset", "dataset must be otel-traces, waf-events, or edge-events"))
 		return
 	}
 	if _, err := coldarchive.ValidateDayUTC(req.DayUTC); err != nil {
@@ -182,15 +231,16 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 
 	// Single-day lookup mode when trace_id or request_id is supplied.
 	if strings.TrimSpace(req.TraceID) != "" || strings.TrimSpace(req.RequestID) != "" {
-		if req.Dataset == core.ColdDatasetWAFEvents && strings.TrimSpace(req.RequestID) == "" {
-			s.writeError(w, r, invalid("request_id", "request_id is required for waf-events lookup"))
+		if (req.Dataset == core.ColdDatasetWAFEvents || req.Dataset == core.ColdDatasetEdgeEvents) && strings.TrimSpace(req.RequestID) == "" {
+			s.writeError(w, r, invalid("request_id", "request_id is required for "+req.Dataset+" lookup"))
 			return
 		}
 		s.audit(r, orgStore, "org.telemetry.archive_lookup", "org:"+orgStore.OrgID(), map[string]any{
 			"dataset": req.Dataset,
 			"day_utc": req.DayUTC,
 		})
-		if req.Dataset == core.ColdDatasetOTelTraces {
+		switch req.Dataset {
+		case core.ColdDatasetOTelTraces:
 			rows, err := s.d.ColdArchive.LookupTrace(r.Context(), orgStore.OrgID(), org.Slug, req.DayUTC, req.TraceID, req.RequestID)
 			if err != nil {
 				s.writeError(w, r, err)
@@ -198,14 +248,23 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
 			return
-		}
-		rows, err := s.d.ColdArchive.LookupWAFRequest(r.Context(), orgStore.OrgID(), org.Slug, req.DayUTC, req.RequestID)
-		if err != nil {
-			s.writeError(w, r, err)
+		case core.ColdDatasetEdgeEvents:
+			rows, err := s.d.ColdArchive.LookupEdgeRequest(r.Context(), orgStore.OrgID(), org.Slug, req.DayUTC, req.RequestID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
+			return
+		default:
+			rows, err := s.d.ColdArchive.LookupWAFRequest(r.Context(), orgStore.OrgID(), org.Slug, req.DayUTC, req.RequestID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"dataset": req.Dataset, "day_utc": req.DayUTC, "items": rows})
-		return
 	}
 
 	// Full partition download mode: verify/decrypt into private temp file before committing
@@ -235,4 +294,98 @@ func (s *server) exportOrgTelemetryArchive(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, f)
+}
+
+func (s *server) queryOrgTelemetry(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.isProjectScoped(r) {
+		s.writeError(w, r, forbidden("project-scoped tokens cannot query org-wide telemetry archives"))
+		return
+	}
+	if s.d.DuckQuery == nil {
+		s.writeError(w, r, unavailable("DuckDB query plugin"))
+		return
+	}
+	if ok, wait := s.duckQueries.allow("user:"+s.user(r).ID, s.now()); !ok {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", max(1, int(wait.Seconds()))))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many DuckDB analytical queries"})
+		return
+	}
+	orgStore := s.org(r)
+	org, err := orgStore.Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req duckquery.QueryRequest
+	if err := decode(w, r, &req, 8192); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	res, err := s.d.DuckQuery.Query(r.Context(), orgStore.OrgID(), org.Slug, req)
+	if err != nil {
+		if errors.Is(err, core.ErrInvalid) {
+			msg := strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())
+			s.writeError(w, r, invalid("", msg))
+			return
+		}
+		if errors.Is(err, core.ErrConflict) {
+			msg := strings.TrimSuffix(err.Error(), ": "+core.ErrConflict.Error())
+			s.writeError(w, r, conflict(msg))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, orgStore, "org.telemetry.duckdb_query", "org:"+orgStore.OrgID(), map[string]any{
+		"dataset":            res.Dataset,
+		"mode":               res.Mode,
+		"partitions_scanned": res.Partitions,
+		"bytes_scanned":      res.BytesScanned,
+		"execution_ms":       res.ExecutionMS,
+	})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *server) compactOrgTelemetry(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.isProjectScoped(r) {
+		s.writeError(w, r, forbidden("project-scoped tokens cannot compact org-wide telemetry archives"))
+		return
+	}
+	if s.d.ColdArchive == nil {
+		s.writeError(w, r, unavailable("cold telemetry archive"))
+		return
+	}
+	if ok, wait := s.archiveExports.allow("user:"+s.user(r).ID, s.now()); !ok {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", max(1, int(wait.Seconds()))))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many archive compaction requests"})
+		return
+	}
+	select {
+	case s.archiveSem <- struct{}{}:
+		defer func() { <-s.archiveSem }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "archive compaction concurrency limit reached; try again shortly"})
+		return
+	}
+	orgStore := s.org(r)
+	org, err := orgStore.Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	rep, err := s.d.ColdArchive.CompactOrg(r.Context(), orgStore.OrgID(), org.Slug, true)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, orgStore, "org.telemetry.archive_compact", "org:"+orgStore.OrgID(), map[string]any{
+		"groups_compacted":        rep.GroupsCompacted,
+		"source_parts_merged":     rep.SourcePartsMerged,
+		"compacted_parts_written": rep.CompactedPartsWritten,
+		"rows_compacted":          rep.RowsCompacted,
+	})
+	writeJSON(w, http.StatusOK, rep)
 }

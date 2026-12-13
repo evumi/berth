@@ -34,6 +34,10 @@ service AgentService {
   rpc FetchStaticBundle(FetchStaticBundleRequest) returns (stream StaticBundleChunk);
   // Ingress-only access to a live artifact's project KV. No KV credentials leave the panel.
   rpc ArtifactState(ArtifactStateRequest) returns (ArtifactStateResponse);
+  // 100% full-fidelity raw edge Parquet micro-batch uplink (presigned S3/R2 or mTLS relay).
+  // Separate HTTP/2 unary RPCs so bulk Parquet uploads never head-of-line block Connect.
+  rpc RequestRawParquetUpload(RawParquetUploadRequest) returns (RawParquetUploadGrant);
+  rpc CommitRawParquetUpload(RawParquetBatch) returns (RawParquetBatchAck);
 }
 
 message ArtifactStateRequest {
@@ -1064,6 +1068,8 @@ message PanelMessage {
     // Ephemeral GitHub Actions runner execution (docs/proposals/cloud-compute-and-gh-runners.md).
     RunEphemeralRunner run_ephemeral_runner = 100;
     StopEphemeralRunner stop_ephemeral_runner = 101;
+    // High-scale edge HLL precision and 100% raw Parquet micro-batch ingest config.
+    SetEdgeIngestConfig edge_ingest_config = 102;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -3190,4 +3196,41 @@ message StopEphemeralRunner {
 message EphemeralRunnerResult {
   string container_id = 1;
   int32 exit_code = 2;
+}
+
+// High-scale edge traffic HLL precision (10/12/14) and 100% full-fidelity micro-batch Parquet ingest.
+message SetEdgeIngestConfig {
+  int32 hll_precision = 1;          // 10 | 12 | 14
+  bool raw_ingest_enabled = 2;
+  int32 flush_interval_seconds = 3;
+  int32 flush_max_rows = 4;
+  int32 max_buffer_mb = 5;
+}
+
+message RawParquetUploadRequest {
+  string org_id = 1;
+  string dataset = 2;    // "edge-events"
+  string day_utc = 3;    // YYYY-MM-DD
+  int64 size_bytes = 4;
+  string sha256 = 5;     // lowercase hex SHA-256 of Zstd Parquet bytes
+}
+
+message RawParquetUploadGrant {
+  string grant_id = 1;
+  string upload_url = 2; // short-lived presigned PUT URL (empty when use_panel_upload=true)
+  bool use_panel_upload = 3;
+  int64 expires_unix = 4;
+}
+
+message RawParquetBatch {
+  string org_id = 1;
+  string dataset = 2;      // "edge-events"
+  string day_utc = 3;      // YYYY-MM-DD
+  string grant_id = 4;     // set after direct presigned S3/R2 PUT
+  bytes parquet_zstd = 5;  // set when use_panel_upload=true (local or encrypted mode)
+}
+
+message RawParquetBatchAck {
+  string part = 1;
+  int64 row_count = 2;
 }

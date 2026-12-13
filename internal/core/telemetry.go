@@ -45,10 +45,62 @@ const (
 
 	ColdDatasetOTelTraces = "otel-traces"
 	ColdDatasetWAFEvents  = "waf-events"
+	ColdDatasetEdgeEvents = "edge-events"
+
+	RawIngestMinFlushSeconds     = 5
+	RawIngestDefaultFlushSeconds = 20
+	RawIngestMaxFlushSeconds     = 300
+	RawIngestMinFlushRows        = 1000
+	RawIngestDefaultFlushRows    = 32768
+	RawIngestMaxFlushRows        = 250000
+	RawIngestMinBufferMB         = 16
+	RawIngestDefaultBufferMB     = 64
+	RawIngestMaxBufferMB         = 1024
+	CompactionMinPartsLower      = 2
+	CompactionDefaultMinParts    = 8
+	CompactionMinPartsUpper      = 200
+	CompactionMinTargetMB        = 16
+	CompactionDefaultTargetMB    = 128
+	CompactionMaxTargetMB        = 512
+
+	DuckDBMinMemoryMB        = 128
+	DuckDBDefaultMemoryMB    = 1024
+	DuckDBMaxMemoryMB        = 16384
+	DuckDBMinThreads         = 1
+	DuckDBDefaultThreads     = 2
+	DuckDBMaxThreads         = 32
+	DuckDBMinTimeoutSeconds  = 5
+	DuckDBDefaultTimeoutSec  = 30
+	DuckDBMaxTimeoutSeconds  = 300
+	DuckDBMinMaxScanMB       = 64
+	DuckDBDefaultMaxScanMB   = 4096
+	DuckDBMaxMaxScanMB       = 65536
 )
 
-// ColdArchiveDatasets lists all supported raw cold-archive dataset keys in canonical order.
-var ColdArchiveDatasets = []string{ColdDatasetOTelTraces, ColdDatasetWAFEvents}
+// ColdArchiveDatasets lists all supported raw Parquet archive dataset keys in canonical order.
+var ColdArchiveDatasets = []string{ColdDatasetOTelTraces, ColdDatasetWAFEvents, ColdDatasetEdgeEvents}
+
+// TelemetryRawIngestConfig controls 100% full-fidelity micro-batch Parquet ingest and
+// background compaction for high-traffic workloads (millions of daily visitors).
+type TelemetryRawIngestConfig struct {
+	Enabled              bool `json:"enabled"`
+	FlushIntervalSeconds int  `json:"flush_interval_seconds"`
+	FlushMaxRows         int  `json:"flush_max_rows"`
+	MaxBufferMBPerNode   int  `json:"max_buffer_mb_per_node"`
+	CompactionEnabled    bool `json:"compaction_enabled"`
+	CompactionMinParts   int  `json:"compaction_min_parts"`
+	CompactionTargetMB   int  `json:"compaction_target_mb"`
+}
+
+// TelemetryDuckDBConfig controls the optional on-demand isolated read-only DuckDB query plugin.
+// When disabled or idle, zero DuckDB processes or RAM are resident.
+type TelemetryDuckDBConfig struct {
+	Enabled        bool `json:"enabled"`
+	MemoryLimitMB  int  `json:"memory_limit_mb"`
+	Threads        int  `json:"threads"`
+	TimeoutSeconds int  `json:"timeout_seconds"`
+	MaxScanMB      int  `json:"max_scan_mb"`
+}
 
 // TelemetryColdS3Config stores non-secret S3/R2 target settings for cold raw archival.
 // Access keys are sealed separately via secrets.Box.SealSystemSecret; API responses expose
@@ -78,26 +130,30 @@ type TelemetryColdArchiveConfig struct {
 // TelemetryPlatform is the platform-wide configuration for tiered hot/warm/cold telemetry
 // stored under <DataDir>/telemetry, <DataDir>/otel, and <DataDir>/archive.
 type TelemetryPlatform struct {
-	EdgeHotDays     int                        `json:"edge_hot_days"`
-	EdgeWarmDays    int                        `json:"edge_warm_days"`
-	Metrics1hDays   int                        `json:"metrics_1h_days"`
-	MetricsWarmDays int                        `json:"metrics_warm_days"`
-	OTelWarmDays    int                        `json:"otel_warm_days"`
-	WAFWarmDays     int                        `json:"waf_warm_days"`
-	WarmMaxMBPerOrg int                        `json:"warm_max_mb_per_org"`
-	ColdArchive     TelemetryColdArchiveConfig `json:"cold_archive"`
+	EdgeHotDays      int                        `json:"edge_hot_days"`
+	EdgeWarmDays     int                        `json:"edge_warm_days"`
+	EdgeHLLPrecision int                        `json:"edge_hll_precision"`
+	Metrics1hDays    int                        `json:"metrics_1h_days"`
+	MetricsWarmDays  int                        `json:"metrics_warm_days"`
+	OTelWarmDays     int                        `json:"otel_warm_days"`
+	WAFWarmDays      int                        `json:"waf_warm_days"`
+	WarmMaxMBPerOrg  int                        `json:"warm_max_mb_per_org"`
+	ColdArchive      TelemetryColdArchiveConfig `json:"cold_archive"`
+	RawIngest        TelemetryRawIngestConfig   `json:"raw_ingest"`
+	DuckDBQuery      TelemetryDuckDBConfig      `json:"duckdb_query"`
 }
 
 // DefaultTelemetryPlatform returns safe default settings (1-year warm rollups, cold archive off).
 func DefaultTelemetryPlatform() TelemetryPlatform {
 	return TelemetryPlatform{
-		EdgeHotDays:     TelemetryDefaultEdgeHotDays,
-		EdgeWarmDays:    TelemetryDefaultWarmDays,
-		Metrics1hDays:   TelemetryDefaultMetrics1hDays,
-		MetricsWarmDays: TelemetryDefaultWarmDays,
-		OTelWarmDays:    TelemetryDefaultWarmDays,
-		WAFWarmDays:     TelemetryDefaultWarmDays,
-		WarmMaxMBPerOrg: TelemetryDefaultWarmMaxMB,
+		EdgeHotDays:      TelemetryDefaultEdgeHotDays,
+		EdgeWarmDays:     TelemetryDefaultWarmDays,
+		EdgeHLLPrecision: EdgeTrafficHLLPrecision,
+		Metrics1hDays:    TelemetryDefaultMetrics1hDays,
+		MetricsWarmDays:  TelemetryDefaultWarmDays,
+		OTelWarmDays:     TelemetryDefaultWarmDays,
+		WAFWarmDays:      TelemetryDefaultWarmDays,
+		WarmMaxMBPerOrg:  TelemetryDefaultWarmMaxMB,
 		ColdArchive: TelemetryColdArchiveConfig{
 			Mode:           ColdArchiveModeOff,
 			Datasets:       []string{ColdDatasetOTelTraces, ColdDatasetWAFEvents},
@@ -108,6 +164,22 @@ func DefaultTelemetryPlatform() TelemetryPlatform {
 			S3: TelemetryColdS3Config{
 				Prefix: "berth-cold-archive",
 			},
+		},
+		RawIngest: TelemetryRawIngestConfig{
+			Enabled:              false,
+			FlushIntervalSeconds: RawIngestDefaultFlushSeconds,
+			FlushMaxRows:         RawIngestDefaultFlushRows,
+			MaxBufferMBPerNode:   RawIngestDefaultBufferMB,
+			CompactionEnabled:    true,
+			CompactionMinParts:   CompactionDefaultMinParts,
+			CompactionTargetMB:   CompactionDefaultTargetMB,
+		},
+		DuckDBQuery: TelemetryDuckDBConfig{
+			Enabled:        false,
+			MemoryLimitMB:  DuckDBDefaultMemoryMB,
+			Threads:        DuckDBDefaultThreads,
+			TimeoutSeconds: DuckDBDefaultTimeoutSec,
+			MaxScanMB:      DuckDBDefaultMaxScanMB,
 		},
 	}
 }
@@ -120,6 +192,9 @@ func NormalizeTelemetryPlatform(p TelemetryPlatform) (TelemetryPlatform, error) 
 	}
 	if p.EdgeWarmDays == 0 {
 		p.EdgeWarmDays = def.EdgeWarmDays
+	}
+	if p.EdgeHLLPrecision == 0 {
+		p.EdgeHLLPrecision = def.EdgeHLLPrecision
 	}
 	if p.Metrics1hDays == 0 {
 		p.Metrics1hDays = def.Metrics1hDays
@@ -135,6 +210,10 @@ func NormalizeTelemetryPlatform(p TelemetryPlatform) (TelemetryPlatform, error) 
 	}
 	if p.WarmMaxMBPerOrg == 0 {
 		p.WarmMaxMBPerOrg = def.WarmMaxMBPerOrg
+	}
+
+	if !ValidEdgeHLLPrecision(p.EdgeHLLPrecision) {
+		return p, fmt.Errorf("edge_hll_precision must be 10, 12, or 14: %w", ErrInvalid)
 	}
 
 	if p.EdgeHotDays < TelemetryMinEdgeHotDays || p.EdgeHotDays > TelemetryMaxEdgeHotDays {
@@ -203,7 +282,7 @@ func NormalizeTelemetryPlatform(p TelemetryPlatform) (TelemetryPlatform, error) 
 	}
 
 	if len(ca.Datasets) == 0 {
-		ca.Datasets = slices.Clone(ColdArchiveDatasets)
+		ca.Datasets = slices.Clone(def.ColdArchive.Datasets)
 	} else {
 		seen := make(map[string]bool, len(ca.Datasets))
 		normDS := make([]string, 0, len(ca.Datasets))
@@ -250,6 +329,70 @@ func NormalizeTelemetryPlatform(p TelemetryPlatform) (TelemetryPlatform, error) 
 		}
 	}
 	p.ColdArchive = ca
+
+	ri := p.RawIngest
+	if ri.FlushIntervalSeconds == 0 {
+		ri.FlushIntervalSeconds = def.RawIngest.FlushIntervalSeconds
+	}
+	if ri.FlushMaxRows == 0 {
+		ri.FlushMaxRows = def.RawIngest.FlushMaxRows
+	}
+	if ri.MaxBufferMBPerNode == 0 {
+		ri.MaxBufferMBPerNode = def.RawIngest.MaxBufferMBPerNode
+	}
+	if ri.CompactionMinParts == 0 {
+		ri.CompactionMinParts = def.RawIngest.CompactionMinParts
+	}
+	if ri.CompactionTargetMB == 0 {
+		ri.CompactionTargetMB = def.RawIngest.CompactionTargetMB
+	}
+	if ri.FlushIntervalSeconds < RawIngestMinFlushSeconds || ri.FlushIntervalSeconds > RawIngestMaxFlushSeconds {
+		return p, fmt.Errorf("raw_ingest.flush_interval_seconds must be %d to %d: %w", RawIngestMinFlushSeconds, RawIngestMaxFlushSeconds, ErrInvalid)
+	}
+	if ri.FlushMaxRows < RawIngestMinFlushRows || ri.FlushMaxRows > RawIngestMaxFlushRows {
+		return p, fmt.Errorf("raw_ingest.flush_max_rows must be %d to %d: %w", RawIngestMinFlushRows, RawIngestMaxFlushRows, ErrInvalid)
+	}
+	if ri.MaxBufferMBPerNode < RawIngestMinBufferMB || ri.MaxBufferMBPerNode > RawIngestMaxBufferMB {
+		return p, fmt.Errorf("raw_ingest.max_buffer_mb_per_node must be %d to %d: %w", RawIngestMinBufferMB, RawIngestMaxBufferMB, ErrInvalid)
+	}
+	if ri.CompactionMinParts < CompactionMinPartsLower || ri.CompactionMinParts > CompactionMinPartsUpper {
+		return p, fmt.Errorf("raw_ingest.compaction_min_parts must be %d to %d: %w", CompactionMinPartsLower, CompactionMinPartsUpper, ErrInvalid)
+	}
+	if ri.CompactionTargetMB < CompactionMinTargetMB || ri.CompactionTargetMB > CompactionMaxTargetMB {
+		return p, fmt.Errorf("raw_ingest.compaction_target_mb must be %d to %d: %w", CompactionMinTargetMB, CompactionMaxTargetMB, ErrInvalid)
+	}
+	if ri.Enabled && ca.Mode == ColdArchiveModeOff {
+		return p, fmt.Errorf("raw_ingest requires cold_archive.mode to be local, s3, or s3_only: %w", ErrInvalid)
+	}
+	p.RawIngest = ri
+
+	dq := p.DuckDBQuery
+	if dq.MemoryLimitMB == 0 {
+		dq.MemoryLimitMB = def.DuckDBQuery.MemoryLimitMB
+	}
+	if dq.Threads == 0 {
+		dq.Threads = def.DuckDBQuery.Threads
+	}
+	if dq.TimeoutSeconds == 0 {
+		dq.TimeoutSeconds = def.DuckDBQuery.TimeoutSeconds
+	}
+	if dq.MaxScanMB == 0 {
+		dq.MaxScanMB = def.DuckDBQuery.MaxScanMB
+	}
+	if dq.MemoryLimitMB < DuckDBMinMemoryMB || dq.MemoryLimitMB > DuckDBMaxMemoryMB {
+		return p, fmt.Errorf("duckdb_query.memory_limit_mb must be %d to %d: %w", DuckDBMinMemoryMB, DuckDBMaxMemoryMB, ErrInvalid)
+	}
+	if dq.Threads < DuckDBMinThreads || dq.Threads > DuckDBMaxThreads {
+		return p, fmt.Errorf("duckdb_query.threads must be %d to %d: %w", DuckDBMinThreads, DuckDBMaxThreads, ErrInvalid)
+	}
+	if dq.TimeoutSeconds < DuckDBMinTimeoutSeconds || dq.TimeoutSeconds > DuckDBMaxTimeoutSeconds {
+		return p, fmt.Errorf("duckdb_query.timeout_seconds must be %d to %d: %w", DuckDBMinTimeoutSeconds, DuckDBMaxTimeoutSeconds, ErrInvalid)
+	}
+	if dq.MaxScanMB < DuckDBMinMaxScanMB || dq.MaxScanMB > DuckDBMaxMaxScanMB {
+		return p, fmt.Errorf("duckdb_query.max_scan_mb must be %d to %d: %w", DuckDBMinMaxScanMB, DuckDBMaxMaxScanMB, ErrInvalid)
+	}
+	p.DuckDBQuery = dq
+
 	return p, nil
 }
 
@@ -329,10 +472,11 @@ type TelemetryOrgUsage struct {
 type ColdArchivePartition struct {
 	OrgID         string    `json:"org_id"`
 	OrgSlug       string    `json:"org_slug"`
-	Dataset       string    `json:"dataset"`    // otel-traces | waf-events
+	Dataset       string    `json:"dataset"`    // otel-traces | waf-events | edge-events
 	DayUTC        string    `json:"day_utc"`    // YYYY-MM-DD
 	Part          string    `json:"part"`       // part-0001.parquet.berth | part-0001.parquet
 	Encrypted     bool      `json:"encrypted"`
+	Compacted     bool      `json:"compacted,omitempty"`
 	RowCount      int64     `json:"row_count"`
 	SizeBytes     int64     `json:"size_bytes"`
 	SHA256        string    `json:"sha256"`

@@ -1,14 +1,16 @@
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, Database, HardDrive } from 'lucide-react'
+import { Archive, Cpu, Database, Download, HardDrive, Layers } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import type {
   ColdArchiveEncryption,
   ColdArchiveMode,
   ColdArchiveOverflowPolicy,
+  TelemetryDuckDBConfig,
   TelemetryPlatformSettings,
   TelemetryPlatformView,
+  TelemetryRawIngestConfig,
 } from '@/lib/types'
 import { fmtBytes } from '@/lib/utils'
 import { useT } from '@/i18n'
@@ -34,9 +36,36 @@ const LIMITS = {
   warm_max_mb_per_org: [64, 102400],
   cold_retention_days: [90, 1095],
   cold_max_local_mb: [64, 102400],
+  raw_flush_interval: [5, 300],
+  raw_flush_max_rows: [1000, 250000],
+  raw_max_buffer_mb: [16, 1024],
+  compaction_min_parts: [2, 200],
+  compaction_target_mb: [16, 512],
+  duck_memory_mb: [128, 16384],
+  duck_threads: [1, 32],
+  duck_timeout_sec: [5, 300],
+  duck_max_scan_mb: [64, 65536],
 } as const
 
 type LimitKey = keyof typeof LIMITS
+
+const DEFAULT_RAW_INGEST: TelemetryRawIngestConfig = {
+  enabled: false,
+  flush_interval_seconds: 20,
+  flush_max_rows: 32768,
+  max_buffer_mb_per_node: 64,
+  compaction_enabled: true,
+  compaction_min_parts: 8,
+  compaction_target_mb: 128,
+}
+
+const DEFAULT_DUCKDB: TelemetryDuckDBConfig = {
+  enabled: false,
+  memory_limit_mb: 1024,
+  threads: 2,
+  timeout_seconds: 30,
+  max_scan_mb: 4096,
+}
 
 const S3_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
 const BAD_REGION_RE = /[/\\\r\n\0?#\s'"]/
@@ -73,9 +102,16 @@ function validHttpsOrigin(raw: string): boolean {
   }
 }
 
-function normalizeSettings(s: TelemetryPlatformSettings): TelemetryPlatformSettings {
+type NormalizedSettings = TelemetryPlatformSettings & {
+  edge_hll_precision: number
+  raw_ingest: TelemetryRawIngestConfig
+  duckdb_query: TelemetryDuckDBConfig
+}
+
+function normalizeSettings(s: TelemetryPlatformSettings): NormalizedSettings {
   return {
     ...s,
+    edge_hll_precision: s.edge_hll_precision === 12 || s.edge_hll_precision === 14 ? s.edge_hll_precision : 10,
     cold_archive: {
       ...s.cold_archive,
       datasets: s.cold_archive.datasets ?? [],
@@ -88,6 +124,14 @@ function normalizeSettings(s: TelemetryPlatformSettings): TelemetryPlatformSetti
         credentials_configured: s.cold_archive.s3?.credentials_configured,
         access_key_last4: s.cold_archive.s3?.access_key_last4,
       },
+    },
+    raw_ingest: {
+      ...DEFAULT_RAW_INGEST,
+      ...(s.raw_ingest ?? {}),
+    },
+    duckdb_query: {
+      ...DEFAULT_DUCKDB,
+      ...(s.duckdb_query ?? {}),
     },
   }
 }
@@ -109,7 +153,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   const qc = useQueryClient()
 
   const normalizedView = React.useMemo(() => normalizeSettings(view.settings), [view.settings])
-  const [draft, setDraft] = React.useState<TelemetryPlatformSettings>(normalizedView)
+  const [draft, setDraft] = React.useState<NormalizedSettings>(normalizedView)
   const [raw, setRaw] = React.useState<Partial<Record<LimitKey, string>>>({})
   const [accessKey, setAccessKey] = React.useState('')
   const [secretKey, setSecretKey] = React.useState('')
@@ -134,24 +178,98 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     savedRef.current = nextSnap
   }, [normalizedView, isDirty])
 
-  const patch = (p: Partial<TelemetryPlatformSettings>) => setDraft((cur) => ({ ...cur, ...p }))
-  const patchCold = (p: Partial<TelemetryPlatformSettings['cold_archive']>) =>
+  const patch = (p: Partial<NormalizedSettings>) => setDraft((cur) => ({ ...cur, ...p }))
+  const patchCold = (p: Partial<NormalizedSettings['cold_archive']>) =>
     setDraft((cur) => ({ ...cur, cold_archive: { ...cur.cold_archive, ...p } }))
-  const patchS3 = (p: Partial<TelemetryPlatformSettings['cold_archive']['s3']>) =>
+  const patchS3 = (p: Partial<NormalizedSettings['cold_archive']['s3']>) =>
     setDraft((cur) => ({
       ...cur,
       cold_archive: { ...cur.cold_archive, s3: { ...cur.cold_archive.s3, ...p } },
     }))
+  const patchRaw = (p: Partial<TelemetryRawIngestConfig>) =>
+    setDraft((cur) => {
+      const nextRaw = { ...cur.raw_ingest, ...p }
+      if (p.enabled && !cur.cold_archive.datasets.includes('edge-events')) {
+        return {
+          ...cur,
+          raw_ingest: nextRaw,
+          cold_archive: {
+            ...cur.cold_archive,
+            datasets: [...cur.cold_archive.datasets, 'edge-events'],
+          },
+        }
+      }
+      return { ...cur, raw_ingest: nextRaw }
+    })
+  const patchDuck = (p: Partial<TelemetryDuckDBConfig>) =>
+    setDraft((cur) => ({ ...cur, duckdb_query: { ...cur.duckdb_query, ...p } }))
 
   const valueOf = (key: LimitKey): number => {
-    if (key === 'cold_retention_days') return draft.cold_archive.retention_days
-    if (key === 'cold_max_local_mb') return draft.cold_archive.max_local_mb_per_org
-    return draft[key]
+    switch (key) {
+      case 'cold_retention_days':
+        return draft.cold_archive.retention_days
+      case 'cold_max_local_mb':
+        return draft.cold_archive.max_local_mb_per_org
+      case 'raw_flush_interval':
+        return draft.raw_ingest.flush_interval_seconds
+      case 'raw_flush_max_rows':
+        return draft.raw_ingest.flush_max_rows
+      case 'raw_max_buffer_mb':
+        return draft.raw_ingest.max_buffer_mb_per_node
+      case 'compaction_min_parts':
+        return draft.raw_ingest.compaction_min_parts
+      case 'compaction_target_mb':
+        return draft.raw_ingest.compaction_target_mb
+      case 'duck_memory_mb':
+        return draft.duckdb_query.memory_limit_mb
+      case 'duck_threads':
+        return draft.duckdb_query.threads
+      case 'duck_timeout_sec':
+        return draft.duckdb_query.timeout_seconds
+      case 'duck_max_scan_mb':
+        return draft.duckdb_query.max_scan_mb
+      default:
+        return draft[key]
+    }
   }
   const setValueOf = (key: LimitKey, n: number) => {
-    if (key === 'cold_retention_days') patchCold({ retention_days: n })
-    else if (key === 'cold_max_local_mb') patchCold({ max_local_mb_per_org: n })
-    else patch({ [key]: n })
+    switch (key) {
+      case 'cold_retention_days':
+        patchCold({ retention_days: n })
+        return
+      case 'cold_max_local_mb':
+        patchCold({ max_local_mb_per_org: n })
+        return
+      case 'raw_flush_interval':
+        patchRaw({ flush_interval_seconds: n })
+        return
+      case 'raw_flush_max_rows':
+        patchRaw({ flush_max_rows: n })
+        return
+      case 'raw_max_buffer_mb':
+        patchRaw({ max_buffer_mb_per_node: n })
+        return
+      case 'compaction_min_parts':
+        patchRaw({ compaction_min_parts: n })
+        return
+      case 'compaction_target_mb':
+        patchRaw({ compaction_target_mb: n })
+        return
+      case 'duck_memory_mb':
+        patchDuck({ memory_limit_mb: n })
+        return
+      case 'duck_threads':
+        patchDuck({ threads: n })
+        return
+      case 'duck_timeout_sec':
+        patchDuck({ timeout_seconds: n })
+        return
+      case 'duck_max_scan_mb':
+        patchDuck({ max_scan_mb: n })
+        return
+      default:
+        patch({ [key]: n })
+    }
   }
 
   const datasets = draft.cold_archive.datasets ?? []
@@ -225,6 +343,17 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
     onError: (e) => toastError(T, e),
   })
 
+  const installDuck = useMutation({
+    mutationFn: () => api.installPlatformDuckDB(),
+    onSuccess: (st) => {
+      qc.setQueryData<TelemetryPlatformView | undefined>(qk.platformTelemetry, (cur) =>
+        cur ? { ...cur, duckdb: st } : cur,
+      )
+      toast(t.duckInstallSuccess(st.version))
+    },
+    onError: (e) => toastError(T, e),
+  })
+
   const numberField = (key: LimitKey, label: string, hint: string, extraError?: string) => {
     const [min, max] = LIMITS[key]
     const rangeBad = invalid.includes(key)
@@ -257,6 +386,7 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
   }
 
   const orgUsage = view.org_storage ?? []
+  const duckBin = view.duckdb
   const showCredsError = Boolean(credsError) && (submitted || credsHalfEntered)
   const showEndpointError = endpointBad && (submitted || trimmedEndpoint !== '')
   const showBucketError = bucketBad && (submitted || trimmedBucket !== '')
@@ -350,6 +480,20 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
               t.edgeWarmHint,
               edgeWarmTooShort ? t.edgeWarmLessThanHot : undefined,
             )}
+            <Field label={t.edgeHllPrecision} hint={t.edgeHllHint} htmlFor="telemetry-edge-hll">
+              <NativeSelect
+                id="telemetry-edge-hll"
+                disabled={save.isPending}
+                value={String(draft.edge_hll_precision)}
+                onChange={(e) => patch({ edge_hll_precision: Number(e.target.value) })}
+              >
+                {(['10', '12', '14'] as const).map((p) => (
+                  <option key={p} value={p}>
+                    {t.edgeHllOptions[p]}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
             {numberField('metrics_1h_days', t.metrics1hDays, t.metrics1hHint)}
             {numberField('metrics_warm_days', t.metricsWarmDays, t.metricsWarmHint)}
             {numberField('otel_warm_days', t.otelWarmDays, t.otelWarmHint)}
@@ -441,6 +585,13 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                   disabled={save.isPending}
                   checked={datasets.includes('waf-events')}
                   onChange={(on) => toggleDataset('waf-events', on)}
+                />
+                <SwitchRow
+                  id="telemetry-ds-edge"
+                  label={t.datasetEdgeEvents}
+                  disabled={save.isPending}
+                  checked={datasets.includes('edge-events')}
+                  onChange={(on) => toggleDataset('edge-events', on)}
                 />
                 {datasetsMissing && (
                   <p role="alert" className="font-desc text-xs text-danger-fg">
@@ -588,6 +739,95 @@ function TelemetrySettingsForm({ view }: { view: TelemetryPlatformView }) {
                 />
               </div>
             )}
+          </CardBody>
+        </Card>
+
+        <Card data-testid="platform-telemetry-raw-ingest">
+          <CardHeader className={SEC_HEAD} icon={<Layers />} title={t.rawIngestTitle} description={t.rawIngestDesc} />
+          <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
+            <SwitchRow
+              id="telemetry-raw-enabled"
+              label={t.rawIngestEnabled}
+              hint={t.rawIngestEnabledHint}
+              disabled={save.isPending}
+              checked={draft.raw_ingest.enabled}
+              onChange={(enabled) => patchRaw({ enabled })}
+            />
+            <div className="grid gap-4 sm:grid-cols-3">
+              {numberField('raw_flush_interval', t.rawFlushInterval, t.rawFlushIntervalHint)}
+              {numberField('raw_flush_max_rows', t.rawFlushMaxRows, t.rawFlushMaxRowsHint)}
+              {numberField('raw_max_buffer_mb', t.rawBufferMB, t.rawBufferMBHint)}
+            </div>
+            <div className="border-t border-border-light pt-4">
+              <SwitchRow
+                id="telemetry-compact-enabled"
+                label={t.compactionEnabled}
+                hint={t.compactionEnabledHint}
+                disabled={save.isPending}
+                checked={draft.raw_ingest.compaction_enabled}
+                onChange={(compaction_enabled) => patchRaw({ compaction_enabled })}
+              />
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              {numberField('compaction_min_parts', t.compactionMinParts, t.compactionMinPartsHint)}
+              {numberField('compaction_target_mb', t.compactionTargetMB, t.compactionTargetMBHint)}
+            </div>
+          </CardBody>
+        </Card>
+
+        <Card data-testid="platform-telemetry-duckdb">
+          <CardHeader className={SEC_HEAD} icon={<Cpu />} title={t.duckTitle} description={t.duckDesc} />
+          <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
+            <SwitchRow
+              id="telemetry-duck-enabled"
+              label={t.duckEnabled}
+              hint={t.duckEnabledHint}
+              disabled={save.isPending}
+              checked={draft.duckdb_query.enabled}
+              onChange={(enabled) => patchDuck({ enabled })}
+            />
+
+            {duckBin && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border-light bg-fill-weak/60 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-medium text-subtitle">{t.duckBinaryLabel}</span>
+                  {duckBin.installed ? (
+                    <Badge tone="ok">{t.duckInstalled(duckBin.version, duckBin.source || 'managed')}</Badge>
+                  ) : duckBin.supported_platform ? (
+                    <Badge tone="neutral">{t.duckNotInstalled(duckBin.version)}</Badge>
+                  ) : (
+                    <Badge tone="warn">{t.duckUnsupported(duckBin.platform)}</Badge>
+                  )}
+                  <Chip className="font-mono">{duckBin.platform}</Chip>
+                  {duckBin.expected_sha256 && (
+                    <Chip className="font-mono">sha256:{duckBin.expected_sha256.slice(0, 12)}…</Chip>
+                  )}
+                </div>
+                {!duckBin.installed && duckBin.supported_platform && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    loading={installDuck.isPending}
+                    onClick={() => installDuck.mutate()}
+                  >
+                    <Download className="size-3.5" />
+                    {t.duckInstallBtn(duckBin.version)}
+                  </Button>
+                )}
+              </div>
+            )}
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              {numberField('duck_memory_mb', t.duckMemMB, t.duckMemMBHint)}
+              {numberField('duck_threads', t.duckThreads, t.duckThreadsHint)}
+              {numberField('duck_timeout_sec', t.duckTimeoutSec, t.duckTimeoutSecHint)}
+              {numberField('duck_max_scan_mb', t.duckMaxScanMB, t.duckMaxScanMBHint)}
+            </div>
+
+            <Callout tone="info" title={t.duckIdleCalloutTitle}>
+              {t.duckIdleCalloutBody}
+            </Callout>
           </CardBody>
           <CardFooter className={SEC_FOOT}>
             <span />

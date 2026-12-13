@@ -81,6 +81,39 @@ type Config struct {
 	FetchStatic func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
 	// ArtifactState hands an authenticated host binding to the panel over mTLS.
 	ArtifactState func(context.Context, *agentpb.ArtifactStateRequest) (*agentpb.ArtifactStateResponse, error)
+	// RawSpoolDir holds crash-safe micro-batch Parquet spools for 100% full-fidelity raw edge
+	// event ingest (<agent-data>/edge/raw-spool). Empty: in-memory batching only.
+	RawSpoolDir string
+	// RawBatchSink uploads encoded Zstd Parquet micro-batches to S3 (via presigned PUT) or panel.
+	RawBatchSink RawParquetSink
+}
+
+// proxyBufferPool reuses 32 KiB copy buffers across httputil.ReverseProxy requests to eliminate
+// per-request heap churn under high QPS.
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+func newProxyBufferPool() *proxyBufferPool {
+	return &proxyBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 32<<10)
+				return &b
+			},
+		},
+	}
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *proxyBufferPool) Put(b []byte) {
+	if cap(b) >= 32<<10 {
+		b = b[:32<<10]
+		p.pool.Put(&b)
+	}
 }
 
 // Server is the edge proxy. Create it with New; it is safe for concurrent use.
@@ -136,6 +169,8 @@ type Server struct {
 	staticPool *staticBundlePool
 	latency    *edgeLatencyTracker
 	traffic    *edgeTrafficCollector
+	rawIngest  *edgeRawIngestor
+	proxyPool  *proxyBufferPool
 }
 
 type serviceHostKey struct {
@@ -220,17 +255,26 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
 		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now),
-		latency: newEdgeLatencyTracker(cfg.Now), traffic: newEdgeTrafficCollector(cfg.Now)}
+		latency: newEdgeLatencyTracker(cfg.Now), traffic: newEdgeTrafficCollector(cfg.Now), proxyPool: newProxyBufferPool()}
+	s.rawIngest = newEdgeRawIngestor(edgeRawIngestConfig{
+		NodeID:   cfg.NodeID,
+		SpoolDir: cfg.RawSpoolDir,
+		Sink:     cfg.RawBatchSink,
+		Now:      cfg.Now,
+		Log:      cfg.Log,
+	})
 	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
 		s.tr = &http.Transport{
 			Proxy:                 nil,
 			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			MaxIdleConns:          1024,
-			MaxIdleConnsPerHost:   256,
+			MaxIdleConns:          4096,
+			MaxIdleConnsPerHost:   1024,
 			IdleConnTimeout:       90 * time.Second,
 			ExpectContinueTimeout: time.Second,
+			ReadBufferSize:        32 << 10,
+			WriteBufferSize:       32 << 10,
 		}
 	}
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, serviceHosts: map[serviceHostKey]map[string]struct{}{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})

@@ -45,6 +45,7 @@ import (
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/diskguard"
+	"github.com/evumi/berth/internal/panel/duckquery"
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/edgecache"
 	"github.com/evumi/berth/internal/panel/edgelogs"
@@ -135,6 +136,8 @@ type config struct {
 	mcp               mcpFlags      // remote MCP endpoint (mcp.go)
 	demoMode          bool          // --demo-mode / BERTH_DEMO_MODE
 	demoTTL           time.Duration // --demo-ttl / BERTH_DEMO_TTL
+	duckdbBin         string        // --duckdb-bin / BERTH_DUCKDB_BIN
+	duckdbMirror      string        // --duckdb-mirror / BERTH_DUCKDB_MIRROR
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -331,6 +334,8 @@ func main() {
 	}
 	flag.BoolVar(&c.demoMode, "demo-mode", demoDefaultOn, "enable public demo mode with a shared demo account and automatic TTL cleanup of non-protected projects/services (env BERTH_DEMO_MODE=true)")
 	flag.DurationVar(&c.demoTTL, "demo-ttl", demoDefaultTTL, "lifetime of non-protected demo projects and services before automatic cleanup, e.g. 4h (1h to 24h; env BERTH_DEMO_TTL)")
+	flag.StringVar(&c.duckdbBin, "duckdb-bin", os.Getenv("BERTH_DUCKDB_BIN"), "optional path to standalone duckdb CLI binary for isolated cold Parquet OLAP queries (env BERTH_DUCKDB_BIN)")
+	flag.StringVar(&c.duckdbMirror, "duckdb-mirror", os.Getenv("BERTH_DUCKDB_MIRROR"), "optional HTTPS mirror base URL for pinned DuckDB CLI release tarballs (env BERTH_DUCKDB_MIRROR)")
 	// ---- end single-VM demo mode ----
 	c.gh.register()
 	c.p2.register()
@@ -827,6 +832,25 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	})
 	telMgr.SetColdArchive(coldMgr)
 	otelStore.SetColdArchiveGuard(coldMgr.TracePruneGuard())
+	duckMgr := duckquery.New(duckquery.Config{
+		DataDir:       c.dataDir,
+		BinaryPath:    c.duckdbBin,
+		MirrorBaseURL: c.duckdbMirror,
+		Telemetry:     telMgr,
+		Stager:        coldMgr,
+		Log:           log.With("component", "duckquery"),
+	})
+	srv.SetRawParquetIngester(coldArchiveIngestAdapter{m: coldMgr})
+	srv.SetEdgeIngestConfigProvider(func(pctx context.Context) *agentpb.SetEdgeIngestConfig {
+		cfg, serr := telMgr.Settings(pctx)
+		if serr != nil {
+			return nil
+		}
+		return agentsrv.EdgeIngestProtoFromTelemetry(cfg)
+	})
+	telMgr.SetOnSettingsChanged(func(pctx context.Context, cfg core.TelemetryPlatform) {
+		srv.PushEdgeIngestConfigToAll(pctx, agentsrv.EdgeIngestProtoFromTelemetry(cfg))
+	})
 	geoMgr := georouting.New(georouting.Config{Store: db, Agents: reg, Routes: router, Edge: moeMgr, IPs: wafMgr, IsControl: isControlNode})
 	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
 	otelMgr := otel.New(otel.Config{
@@ -1428,6 +1452,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		OTel:                  otelMgr,
 		Telemetry:             telMgr,
 		ColdArchive:           coldMgr,
+		DuckQuery:             duckMgr,
 		StaticStore:           staticMgr,
 		ExportArtifact:        srv.ExportSandboxArtifact,
 		EdgeCache:             cacheMgr,
@@ -1893,4 +1918,29 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+type coldArchiveIngestAdapter struct {
+	m *coldarchive.Manager
+}
+
+func (a coldArchiveIngestAdapter) PresignMicroBatch(ctx context.Context, orgID, orgSlug, dataset, dayUTC string, sizeBytes int64, sha256Hex string) (agentsrv.RawParquetGrant, error) {
+	g, err := a.m.PresignMicroBatch(ctx, orgID, orgSlug, dataset, dayUTC, sizeBytes, sha256Hex)
+	if err != nil {
+		return agentsrv.RawParquetGrant{}, err
+	}
+	return agentsrv.RawParquetGrant{
+		GrantID:        g.GrantID,
+		URL:            g.URL,
+		ExpiresAt:      g.ExpiresAt,
+		UsePanelUpload: g.UsePanelUpload,
+	}, nil
+}
+
+func (a coldArchiveIngestAdapter) CommitPresignedBatch(ctx context.Context, orgID, orgSlug, grantID string) (*core.ColdArchivePartition, error) {
+	return a.m.CommitPresignedBatch(ctx, orgID, orgSlug, grantID)
+}
+
+func (a coldArchiveIngestAdapter) IngestInlineBatch(ctx context.Context, orgID, orgSlug, dataset, dayUTC string, parquetRaw []byte) (*core.ColdArchivePartition, error) {
+	return a.m.IngestInlineBatch(ctx, orgID, orgSlug, dataset, dayUTC, parquetRaw)
 }

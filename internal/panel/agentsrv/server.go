@@ -111,6 +111,9 @@ type Server struct {
 	staticFetches        map[string]*staticFetchOffer
 	staticBundleResolver StaticBundleResolver
 	artifactKV           ArtifactKV
+	rawIngestMu          sync.Mutex
+	rawIngester          RawParquetIngester
+	edgeIngestCfgFn      func(context.Context) *agentpb.SetEdgeIngestConfig
 	onNodeEnrolled       func(ctx context.Context, machineID, nodeID string)
 }
 
@@ -554,6 +557,9 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			RemoteAddr: c.remoteAddr, Path: ControlPathOf(c.remoteAddr), PanelEpoch: s.epoch}}})
 	}()
 	go s.pushEndpoints(c)
+	if n.Ingress {
+		go s.pushEdgeIngestConfig(c)
+	}
 	connAttrs := []any{"node", n.ID, "version", n.Version, "ingress", n.Ingress,
 		"remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr}
 	if g, ok := s.takeGone(n.ID); ok {

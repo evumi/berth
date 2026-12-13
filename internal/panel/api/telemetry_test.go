@@ -5,12 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/compress/zstd"
+
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/coldarchive"
+	"github.com/evumi/berth/internal/panel/duckquery"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
@@ -627,5 +633,212 @@ func TestDeleteServicePurgesHotWarmAndColdTelemetry(t *testing.T) {
 	}
 	if parts, err := coldMgr.ListOrgPartitions(ctx, w.orgA, orgA.Slug, coldarchive.DatasetWAFEvents); err != nil || len(parts) != 0 {
 		t.Fatalf("cold archive partitions remained after DELETE service: %d err=%v", len(parts), err)
+	}
+}
+
+type fakeDuckQuerier struct {
+	st          duckquery.BinaryStatus
+	installHits int
+	inner       *duckquery.Manager
+}
+
+func (f *fakeDuckQuerier) Status() duckquery.BinaryStatus { return f.st }
+func (f *fakeDuckQuerier) Install(_ context.Context) (duckquery.BinaryStatus, error) {
+	f.installHits++
+	f.st.Installed = true
+	f.st.Source = "managed"
+	return f.st, nil
+}
+func (f *fakeDuckQuerier) Query(ctx context.Context, orgID, orgSlug string, req duckquery.QueryRequest) (*duckquery.QueryResult, error) {
+	return f.inner.Query(ctx, orgID, orgSlug, req)
+}
+
+func TestDuckDBQueryAndCompactionAPIs(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	w := setupWorld(t, h)
+
+	telDir := t.TempDir()
+	now := h.s.now().UTC()
+	telStore, err := telemetry.Open(telDir, telemetry.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = telStore.Close() })
+	telMgr := telemetry.NewManager(telemetry.ManagerConfig{
+		MainStore: h.db, Store: telStore, Box: h.box, Now: func() time.Time { return now },
+	})
+	coldMgr := coldarchive.New(coldarchive.Config{
+		DataDir: telDir, MainStore: h.db, Telemetry: telMgr, Box: h.box, Now: func() time.Time { return now },
+	})
+	telMgr.SetColdArchive(coldMgr)
+
+	fakeBin := filepath.Join(telDir, "fake-duckdb")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	duckInner := duckquery.New(duckquery.Config{
+		DataDir:             telDir,
+		BinaryPath:          fakeBin,
+		DisableSystemLookup: true,
+		Telemetry:           telMgr,
+		Stager:              coldMgr,
+		Now:                 func() time.Time { return now },
+		Exec: func(_ context.Context, _, _, _, _ string) ([]byte, []byte, error) {
+			return []byte(`[{"total_requests":2,"unique_visitors":1}]`), nil, nil
+		},
+	})
+	duckFake := &fakeDuckQuerier{st: duckInner.Status(), inner: duckInner}
+	h.s.d.Telemetry = telMgr
+	h.s.d.ColdArchive = coldMgr
+	h.s.d.DuckQuery = duckFake
+
+	// Configure local cold archive + raw ingest + HLL p=14 + DuckDB enabled via PUT /platform/telemetry.
+	rPut := w.owner.do(http.MethodPut, "/platform/telemetry", map[string]any{
+		"edge_hot_days":      30,
+		"edge_warm_days":     1095,
+		"edge_hll_precision": 14,
+		"cold_archive": map[string]any{
+			"mode":           "local",
+			"datasets":       []string{"otel-traces", "waf-events", "edge-events"},
+			"retention_days": 365,
+			"encryption":     "encrypted",
+		},
+		"raw_ingest": map[string]any{
+			"enabled":                true,
+			"flush_interval_seconds": 15,
+			"flush_max_rows":         16384,
+			"max_buffer_mb_per_node": 128,
+			"compaction_enabled":     true,
+			"compaction_min_parts":   8,
+			"compaction_target_mb":   128,
+		},
+		"duckdb_query": map[string]any{
+			"enabled":         true,
+			"memory_limit_mb": 1024,
+			"threads":         2,
+			"timeout_seconds": 30,
+			"max_scan_mb":     2048,
+		},
+	})
+	if rPut.status != http.StatusOK {
+		t.Fatalf("PUT /platform/telemetry = %d: %s", rPut.status, rPut.body)
+	}
+	var pv struct {
+		Settings core.TelemetryPlatform  `json:"settings"`
+		DuckDB   *duckquery.BinaryStatus `json:"duckdb"`
+	}
+	rPut.json(t, &pv)
+	if pv.Settings.EdgeHLLPrecision != 14 || !pv.Settings.RawIngest.Enabled || !pv.Settings.DuckDBQuery.Enabled || pv.DuckDB == nil || !pv.DuckDB.Installed {
+		t.Fatalf("unexpected platform telemetry response: %+v", pv)
+	}
+
+	// Platform DuckDB install endpoint: non-admin rejected, admin succeeds.
+	h.createUser("nonadmin2@example.com", "correct-horse-battery-staple")
+	nonAdmin := h.login("nonadmin2@example.com", "correct-horse-battery-staple")
+	viewerUser := h.createUser("viewer2@example.com", "correct-horse-battery-staple")
+	if err := h.db.Org(w.orgA).AddMember(ctx, viewerUser.ID, core.RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	viewer := h.login("viewer2@example.com", "correct-horse-battery-staple")
+	if r := nonAdmin.do(http.MethodPost, "/platform/telemetry/duckdb/install", nil); r.status != http.StatusForbidden {
+		t.Fatalf("non-admin duckdb install = %d, want 403", r.status)
+	}
+	rInst := w.owner.do(http.MethodPost, "/platform/telemetry/duckdb/install", nil)
+	if rInst.status != http.StatusOK || rInst.header.Get("Cache-Control") != "no-store" || duckFake.installHits != 1 {
+		t.Fatalf("admin duckdb install = %d cc=%q hits=%d", rInst.status, rInst.header.Get("Cache-Control"), duckFake.installHits)
+	}
+
+	// Ingest 2 edge-events micro-batches for orgA, verify lookup, compaction, and DuckDB query.
+	orgA, err := h.db.Org(w.orgA).Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dayUTC := now.Format("2006-01-02")
+	encodeBatch := func(reqID string) []byte {
+		var buf bytes.Buffer
+		pw := parquet.NewGenericWriter[coldarchive.EdgeEventRow](&buf, parquet.Compression(&zstd.Codec{}))
+		if _, err := pw.Write([]coldarchive.EdgeEventRow{{
+			OrgID: w.orgA, ServiceID: w.svc, EnvironmentID: w.prod, AtNS: now.UnixNano(),
+			RequestID: reqID, Host: "app.example.com", Method: "GET", Path: "/hello", RouteKey: "/hello",
+			Status: 200, TrafficClass: "page",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	if _, err := coldMgr.IngestInlineBatch(ctx, w.orgA, orgA.Slug, core.ColdDatasetEdgeEvents, dayUTC, encodeBatch("req_edge_1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coldMgr.IngestInlineBatch(ctx, w.orgA, orgA.Slug, core.ColdDatasetEdgeEvents, dayUTC, encodeBatch("req_edge_2")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compact micro-batches via HTTP API (viewer denied, owner succeeds).
+	rViewerCompact := viewer.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/compact", nil)
+	if rViewerCompact.status != http.StatusForbidden {
+		t.Fatalf("viewer POST /telemetry/compact = %d, want 403", rViewerCompact.status)
+	}
+	rCompact := w.owner.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/compact", nil)
+	if rCompact.status != http.StatusOK || rCompact.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("owner POST /telemetry/compact = %d: %s", rCompact.status, rCompact.body)
+	}
+	var crep coldarchive.CompactionReport
+	rCompact.json(t, &crep)
+	if crep.GroupsCompacted != 1 || crep.SourcePartsMerged != 2 || crep.RowsCompacted != 2 {
+		t.Fatalf("unexpected compaction report: %+v", crep)
+	}
+
+	// Single-day edge-events lookup via export endpoint.
+	rLookup := w.owner.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/archives/export", map[string]any{
+		"dataset":    "edge-events",
+		"day_utc":    dayUTC,
+		"request_id": "req_edge_2",
+	})
+	if rLookup.status != http.StatusOK {
+		t.Fatalf("edge-events lookup = %d: %s", rLookup.status, rLookup.body)
+	}
+	var lookupResp struct {
+		Items []coldarchive.EdgeEventRow `json:"items"`
+	}
+	rLookup.json(t, &lookupResp)
+	if len(lookupResp.Items) != 1 || lookupResp.Items[0].RequestID != "req_edge_2" {
+		t.Fatalf("unexpected edge-events lookup items: %+v", lookupResp.Items)
+	}
+
+	// DuckDB query endpoint: invalid group_by rejected (422), valid query succeeds (200) with Cache-Control: no-store.
+	rBadQ := w.owner.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/query", map[string]any{
+		"dataset":  "edge-events",
+		"mode":     "breakdown",
+		"group_by": "host; DROP TABLE x",
+	})
+	if rBadQ.status != http.StatusUnprocessableEntity {
+		t.Fatalf("bad group_by query = %d, want 422: %s", rBadQ.status, rBadQ.body)
+	}
+	rQ := viewer.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/query", map[string]any{
+		"dataset": "edge-events",
+		"from":    dayUTC,
+		"to":      dayUTC,
+		"mode":    "summary",
+	})
+	if rQ.status != http.StatusOK || rQ.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("viewer POST /telemetry/query = %d cc=%q body=%s", rQ.status, rQ.header.Get("Cache-Control"), rQ.body)
+	}
+	var qres duckquery.QueryResult
+	rQ.json(t, &qres)
+	if qres.Partitions != 1 || len(qres.Rows) != 1 {
+		t.Fatalf("unexpected query result: %+v", qres)
+	}
+
+	// Cross-tenant isolation: non-member cannot query orgA!
+	rCross := nonAdmin.do(http.MethodPost, "/orgs/"+w.orgA+"/telemetry/query", map[string]any{
+		"dataset": "edge-events",
+		"mode":    "summary",
+	})
+	if rCross.status != http.StatusNotFound && rCross.status != http.StatusForbidden {
+		t.Fatalf("cross-tenant query = %d, want 404/403", rCross.status)
 	}
 }

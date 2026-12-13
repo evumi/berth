@@ -32,6 +32,14 @@ type Remote interface {
 	Remove(ctx context.Context, key string) error
 }
 
+// PresignRemote is optionally implemented by S3/R2 Remotes that support short-lived presigned
+// PUT URLs so ingress nodes can stream Zstd Parquet micro-batches directly to object storage
+// without ever receiving S3 credentials (Hard Rule 3).
+type PresignRemote interface {
+	PresignPut(ctx context.Context, key string, expiry time.Duration) (string, error)
+	StatObject(ctx context.Context, key string) (size int64, err error)
+}
+
 type s3Remote struct {
 	client *minio.Client
 	bucket string
@@ -164,4 +172,27 @@ func (s *s3Remote) Remove(ctx context.Context, key string) error {
 		return fmt.Errorf("cold archive delete failed for %s: %w", key, err)
 	}
 	return nil
+}
+
+func (s *s3Remote) PresignPut(ctx context.Context, key string, expiry time.Duration) (string, error) {
+	if expiry <= 0 || expiry > 15*time.Minute {
+		expiry = 5 * time.Minute
+	}
+	u, err := s.client.PresignedPutObject(ctx, s.bucket, key, expiry)
+	if err != nil {
+		return "", fmt.Errorf("cold archive presign put failed for %s: %w", key, err)
+	}
+	return u.String(), nil
+}
+
+func (s *s3Remote) StatObject(ctx context.Context, key string) (int64, error) {
+	info, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		resp := minio.ToErrorResponse(err)
+		if resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound {
+			return 0, fmt.Errorf("cold archive object %s not found: %w", key, core.ErrNotFound)
+		}
+		return 0, fmt.Errorf("cold archive stat failed for %s: %w", key, err)
+	}
+	return info.Size, nil
 }

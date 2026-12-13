@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { telemetryText } from '@/i18n/telemetry'
 import { installTelemetryMock } from './telemetry'
 
 function setup(opts: { admin?: boolean; role?: string } = {}) {
@@ -189,5 +190,52 @@ describe('telemetry mock contract', () => {
 
     const bad = await call('GET', '/orgs/org_harbor/projects/prj_shop/waf/trend?range=5y')
     expect(bad.status).toBe(422)
+  })
+
+  it('keeps identical translation keys across all 4 languages', () => {
+    const baseKeys = Object.keys(telemetryText.en).sort()
+    for (const lang of ['zh', 'ja', 'es'] as const) {
+      expect(Object.keys(telemetryText[lang]).sort()).toEqual(baseKeys)
+    }
+  })
+
+  it('round-trips HLL precision, raw_ingest, duckdb_query, install, compact, and DuckDB queries', async () => {
+    const { call } = setup({ admin: true, role: 'owner' })
+
+    const initial = await call('GET', '/platform/telemetry')
+    expect(initial.status).toBe(200)
+    expect(initial.body.settings.edge_hll_precision).toBe(14)
+    expect(initial.body.settings.raw_ingest.enabled).toBe(true)
+    expect(initial.body.settings.duckdb_query.enabled).toBe(true)
+    expect(initial.body.duckdb.version).toBe('v2.0.1')
+
+    const inst = await call('POST', '/platform/telemetry/duckdb/install')
+    expect(inst.status).toBe(200)
+    expect(inst.body.installed).toBe(true)
+
+    const archives = await call('GET', '/orgs/org_harbor/telemetry/archives?dataset=edge-events')
+    expect(archives.status).toBe(200)
+    expect(archives.body.items.length).toBeGreaterThanOrEqual(3)
+
+    const compact = await call('POST', '/orgs/org_harbor/telemetry/compact')
+    expect(compact.status).toBe(200)
+    expect(compact.body.groups_compacted).toBe(1)
+    expect(compact.body.source_parts_merged).toBe(2)
+
+    const qSummary = await call('POST', '/orgs/org_harbor/telemetry/query', {
+      dataset: 'edge-events',
+      mode: 'summary',
+    })
+    expect(qSummary.status).toBe(200)
+    expect(qSummary.body.rows[0].unique_visitors).toBeGreaterThan(1_000_000)
+
+    const qBreak = await call('POST', '/orgs/org_harbor/telemetry/query', {
+      dataset: 'edge-events',
+      mode: 'breakdown',
+      group_by: 'route_key',
+    })
+    expect(qBreak.status).toBe(200)
+    expect(qBreak.body.rows.length).toBeGreaterThan(0)
+    expect(qBreak.body.rows[0].group_key).toBe('/')
   })
 })

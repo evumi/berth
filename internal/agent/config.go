@@ -116,6 +116,9 @@ type Config struct {
 	FetchStatic func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
 	// ArtifactState sends a scoped request to the panel over the node's mTLS connection.
 	ArtifactState func(context.Context, *agentpb.ArtifactStateRequest) (*agentpb.ArtifactStateResponse, error)
+	// RawParquetSink uploads 100% full-fidelity edge Parquet micro-batches via presigned S3/R2
+	// PUT (or mTLS panel relay in local/encrypted mode); wired automatically by Run.
+	RawParquetSink edge.RawParquetSink
 
 	// AllowDedicatedCIRunner opts a dedicated CI-only static host (worker=false, ingress=false)
 	// into running non-gVisor ephemeral GitHub Actions runner containers (e.g. via sysbox-runc).

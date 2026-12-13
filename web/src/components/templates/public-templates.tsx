@@ -20,6 +20,7 @@ import { useReducedMotion } from '@/components/landing/hooks'
 import { linkCls } from '@/components/landing/parts'
 import { buttonVariants } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/feedback'
+import { NativeSelect } from '@/components/ui/select'
 import { LANG_META, SUPPORTED_LANGS, pickLangWithFallback, setLang, useLang } from '@/i18n'
 import { usePublicTemplatesText } from '@/i18n/public-templates'
 import { q } from '@/lib/queries'
@@ -387,16 +388,17 @@ export default function PublicTemplatesPage({
               />
 
               {/* Sort selector */}
-              <select
+              <NativeSelect
+                inputSize="sm"
                 aria-label={t.sortAria}
                 value={sort}
                 onChange={(e) => setSort(e.target.value as TemplateSort)}
-                className="h-8 rounded-sm border border-border-light bg-surface px-2.5 pr-7 text-sm text-subtitle transition-colors hover:border-border focus:outline-none"
+                className="w-auto min-w-[7.5rem]"
               >
                 <option value="featured">{t.sortFeatured}</option>
                 <option value="az">{t.sortAz}</option>
                 <option value="services">{t.sortServices}</option>
-              </select>
+              </NativeSelect>
 
               {/* Grid vs Index Ledger switcher (roving tabIndex + arrow keys) */}
               <Segmented<LayoutMode>

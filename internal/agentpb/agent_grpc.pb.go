@@ -127,14 +127,16 @@ var EnrollService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	AgentService_Connect_FullMethodName            = "/berth.agent.v1.AgentService/Connect"
-	AgentService_Renew_FullMethodName              = "/berth.agent.v1.AgentService/Renew"
-	AgentService_SendVolume_FullMethodName         = "/berth.agent.v1.AgentService/SendVolume"
-	AgentService_ReceiveVolume_FullMethodName      = "/berth.agent.v1.AgentService/ReceiveVolume"
-	AgentService_FetchImport_FullMethodName        = "/berth.agent.v1.AgentService/FetchImport"
-	AgentService_UploadStaticBundle_FullMethodName = "/berth.agent.v1.AgentService/UploadStaticBundle"
-	AgentService_FetchStaticBundle_FullMethodName  = "/berth.agent.v1.AgentService/FetchStaticBundle"
-	AgentService_ArtifactState_FullMethodName      = "/berth.agent.v1.AgentService/ArtifactState"
+	AgentService_Connect_FullMethodName                 = "/berth.agent.v1.AgentService/Connect"
+	AgentService_Renew_FullMethodName                   = "/berth.agent.v1.AgentService/Renew"
+	AgentService_SendVolume_FullMethodName              = "/berth.agent.v1.AgentService/SendVolume"
+	AgentService_ReceiveVolume_FullMethodName           = "/berth.agent.v1.AgentService/ReceiveVolume"
+	AgentService_FetchImport_FullMethodName             = "/berth.agent.v1.AgentService/FetchImport"
+	AgentService_UploadStaticBundle_FullMethodName      = "/berth.agent.v1.AgentService/UploadStaticBundle"
+	AgentService_FetchStaticBundle_FullMethodName       = "/berth.agent.v1.AgentService/FetchStaticBundle"
+	AgentService_ArtifactState_FullMethodName           = "/berth.agent.v1.AgentService/ArtifactState"
+	AgentService_RequestRawParquetUpload_FullMethodName = "/berth.agent.v1.AgentService/RequestRawParquetUpload"
+	AgentService_CommitRawParquetUpload_FullMethodName  = "/berth.agent.v1.AgentService/CommitRawParquetUpload"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -164,6 +166,10 @@ type AgentServiceClient interface {
 	FetchStaticBundle(ctx context.Context, in *FetchStaticBundleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StaticBundleChunk], error)
 	// Ingress-only access to a live artifact's project KV. No KV credentials leave the panel.
 	ArtifactState(ctx context.Context, in *ArtifactStateRequest, opts ...grpc.CallOption) (*ArtifactStateResponse, error)
+	// 100% full-fidelity raw edge Parquet micro-batch uplink (presigned S3/R2 or mTLS relay).
+	// Separate HTTP/2 unary RPCs so bulk Parquet uploads never head-of-line block Connect.
+	RequestRawParquetUpload(ctx context.Context, in *RawParquetUploadRequest, opts ...grpc.CallOption) (*RawParquetUploadGrant, error)
+	CommitRawParquetUpload(ctx context.Context, in *RawParquetBatch, opts ...grpc.CallOption) (*RawParquetBatchAck, error)
 }
 
 type agentServiceClient struct {
@@ -290,6 +296,26 @@ func (c *agentServiceClient) ArtifactState(ctx context.Context, in *ArtifactStat
 	return out, nil
 }
 
+func (c *agentServiceClient) RequestRawParquetUpload(ctx context.Context, in *RawParquetUploadRequest, opts ...grpc.CallOption) (*RawParquetUploadGrant, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RawParquetUploadGrant)
+	err := c.cc.Invoke(ctx, AgentService_RequestRawParquetUpload_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentServiceClient) CommitRawParquetUpload(ctx context.Context, in *RawParquetBatch, opts ...grpc.CallOption) (*RawParquetBatchAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RawParquetBatchAck)
+	err := c.cc.Invoke(ctx, AgentService_CommitRawParquetUpload_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -317,6 +343,10 @@ type AgentServiceServer interface {
 	FetchStaticBundle(*FetchStaticBundleRequest, grpc.ServerStreamingServer[StaticBundleChunk]) error
 	// Ingress-only access to a live artifact's project KV. No KV credentials leave the panel.
 	ArtifactState(context.Context, *ArtifactStateRequest) (*ArtifactStateResponse, error)
+	// 100% full-fidelity raw edge Parquet micro-batch uplink (presigned S3/R2 or mTLS relay).
+	// Separate HTTP/2 unary RPCs so bulk Parquet uploads never head-of-line block Connect.
+	RequestRawParquetUpload(context.Context, *RawParquetUploadRequest) (*RawParquetUploadGrant, error)
+	CommitRawParquetUpload(context.Context, *RawParquetBatch) (*RawParquetBatchAck, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -350,6 +380,12 @@ func (UnimplementedAgentServiceServer) FetchStaticBundle(*FetchStaticBundleReque
 }
 func (UnimplementedAgentServiceServer) ArtifactState(context.Context, *ArtifactStateRequest) (*ArtifactStateResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ArtifactState not implemented")
+}
+func (UnimplementedAgentServiceServer) RequestRawParquetUpload(context.Context, *RawParquetUploadRequest) (*RawParquetUploadGrant, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RequestRawParquetUpload not implemented")
+}
+func (UnimplementedAgentServiceServer) CommitRawParquetUpload(context.Context, *RawParquetBatch) (*RawParquetBatchAck, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CommitRawParquetUpload not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -462,6 +498,42 @@ func _AgentService_ArtifactState_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_RequestRawParquetUpload_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RawParquetUploadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).RequestRawParquetUpload(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_RequestRawParquetUpload_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).RequestRawParquetUpload(ctx, req.(*RawParquetUploadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AgentService_CommitRawParquetUpload_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RawParquetBatch)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).CommitRawParquetUpload(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_CommitRawParquetUpload_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).CommitRawParquetUpload(ctx, req.(*RawParquetBatch))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -476,6 +548,14 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ArtifactState",
 			Handler:    _AgentService_ArtifactState_Handler,
+		},
+		{
+			MethodName: "RequestRawParquetUpload",
+			Handler:    _AgentService_RequestRawParquetUpload_Handler,
+		},
+		{
+			MethodName: "CommitRawParquetUpload",
+			Handler:    _AgentService_CommitRawParquetUpload_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

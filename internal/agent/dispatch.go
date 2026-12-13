@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agent/dbimport"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
+	"github.com/evumi/berth/internal/agent/edge"
 	"github.com/evumi/berth/internal/agent/edgelog"
 	"github.com/evumi/berth/internal/agent/geoplugin"
 	"github.com/evumi/berth/internal/agent/health"
@@ -70,9 +71,10 @@ type dispatcher struct {
 	runnerRt  EphemeralRunnerRuntime
 	runnerOpt func() docker.RunnerRuntimeOpts
 
-	edge    EdgeApplier       // ingress edge proxy; nil: no edge on this node
-	relay   PanelRelayApplier // ingress panel relay; nil: unavailable
-	routeMu sync.Mutex        // orders edge, relay and Traefik together
+	edge          EdgeApplier                 // ingress edge proxy; nil: no edge on this node
+	edgeIngestCfg *edge.RawIngestRuntimeConfig // cached SetEdgeIngestConfig for late-bound edge listeners
+	relay         PanelRelayApplier           // ingress panel relay; nil: unavailable
+	routeMu       sync.Mutex                  // orders edge, relay and Traefik together
 
 	extPorts *externalPortGuard // refuses external ports the node uses; nil: not checked
 
@@ -1360,6 +1362,29 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		if err := d.runnerRt.StopEphemeralRunner(ctx, c.StopEphemeralRunner.GetJobId(), c.StopEphemeralRunner.GetOrgId()); err != nil {
 			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_EdgeIngestConfig:
+		ec := c.EdgeIngestConfig
+		if ec == nil {
+			return ok()
+		}
+		cfg := edge.RawIngestRuntimeConfig{
+			Enabled:              ec.GetRawIngestEnabled(),
+			EdgeHLLPrecision:     int(ec.GetHllPrecision()),
+			FlushIntervalSeconds: int(ec.GetFlushIntervalSeconds()),
+			FlushMaxRows:         int(ec.GetFlushMaxRows()),
+			MaxBufferMB:          int(ec.GetMaxBufferMb()),
+		}
+		d.routeMu.Lock()
+		d.edgeIngestCfg = &cfg
+		ed := d.edge
+		d.routeMu.Unlock()
+		if cfgEdge, okCfg := ed.(interface {
+			ConfigureEdgeIngest(edge.RawIngestRuntimeConfig)
+		}); okCfg {
+			cfgEdge.ConfigureEdgeIngest(cfg)
 		}
 		return ok()
 

@@ -7626,13 +7626,37 @@ bounded panel memory:
   `telemetry-restore` commands for PostgreSQL panels.
 - **Optional Cold Parquet archives (`internal/panel/coldarchive`)**: when enabled under Platform
   Settings → Telemetry storage (`mode`: `local`, `s3`, or `s3_only`), completed UTC days of raw
-  `otel-traces` and `waf-events` stream via pure-Go `parquet-go` (Zstd, 4,096 rows/RowGroup)
-  into `<DataDir>/archive/orgs/<org-slug>/<dataset>/dt=YYYY-MM-DD/part-NNNN.parquet[.berth]`
+  `otel-traces` and `waf-events` — plus 100% full-fidelity raw `edge-events` micro-batches when
+  `raw_ingest.enabled` is turned on — stream via pure-Go `parquet-go` (Zstd) into
+  `<DataDir>/archive/orgs/<org-slug>/<dataset>/dt=YYYY-MM-DD/part-NNNN.parquet[.berth]`
   with optional XChaCha20-Poly1305 encryption (`disaster.NewEncryptedWriter`, data key sealed
   under `secrets.Box` in `system_settings`), atomic per-org `manifest.json`, Archive-Before-Prune
   watermarks (`pause_prune` compliance mode), incremental S3/R2 sync, `panelmove` pre-copy
   (`/api/v1/panel-move/archive/`), `berth-panel archive status|export|sync-down`, and org-scoped
   Parquet download + single-day `trace_id`/`request_id` lookup APIs.
+- **High-scale Edge hosting, 100% raw micro-batch ingest & Compaction (`internal/agent/edge`,
+  `internal/panel/coldarchive/ingest.go`, `compact.go`)**: ingress nodes use a 32-shard traffic
+  collector with configurable HyperLogLog precision (`p=10/12/14`, exact downfolding merge),
+  `RWMutex` + singleflight static bundle pool with a 16-shard 128 MiB hot file cache, pooled
+  32 KiB reverse-proxy copy buffers, and a 16-shard lock-minimal ring buffer + crash-safe local
+  disk spool (`<DataDir>/edge/raw-spool/`) that encodes 100% of raw Edge HTTP events (zero
+  sampling) into Zstd Parquet micro-batches. In plaintext S3/R2 modes, `berth-panel` issues
+  single-use 5-minute presigned PUT URLs over unary mTLS gRPC (`RequestRawParquetUpload` /
+  `CommitRawParquetUpload`) so S3 credentials never leave the panel while bulk uploads bypass
+  panel bandwidth; in `local`/`encrypted` modes batches relay over mTLS. Every committed batch
+  is verified for exact size, SHA-256, Parquet validity, and per-row `org_id` isolation. Background
+  and on-demand compaction (`CompactOrg`) merges micro-parts into sorted, 65,536-row-group Parquet
+  files (`compacted: true`) while scrubbing `pending_purges` and draining `pending_deletes`.
+- **Optional isolated DuckDB read-only query plugin (`internal/panel/duckquery`)**: keeps
+  `berth-panel` pure Go (`CGO_ENABLED=0`) and 0 B RAM when idle. Manages a pinned official
+  `duckdb` CLI release (`v2.0.1`, SHA-256 verified, pure-Go tar/gzip extract, overridable via
+  `--duckdb-bin` / `BERTH_DUCKDB_BIN` and `BERTH_DUCKDB_MIRROR`). `POST /orgs/{org}/telemetry/query`
+  accepts only strictly typed structured queries (no raw user SQL), stages that org's verified,
+  decrypted, purge-scrubbed partitions into a private `0700` directory (capped by `max_scan_mb`),
+  and runs an argv-only transient DuckDB subprocess locked down with `allowed_directories`,
+  `enable_external_access = false`, `autoinstall/autoload_known_extensions = false`, `memory_limit`,
+  `threads`, `lock_configuration = true`, mandatory `org_id` predicate, and process-group kill on
+  timeout. See [proposals/high-scale-parquet-duckdb.md](proposals/high-scale-parquet-duckdb.md).
 - **Deletion purge & backup consistency**: deleting a service or project (`deploy.Hooks.ServicesDeleted`)
   synchronously purges all matching rows across hot SQLite (`hot.db`, `otel/{traces,metrics}.db`),
   active and sealed (`0400`) warm yearly shards (`PurgeSealedShard` checks existence read-only
