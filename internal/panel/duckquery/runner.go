@@ -47,6 +47,7 @@ type Config struct {
 	DisableSystemLookup bool   // test-only override to ignore system PATH
 	GOOS                string
 	GOARCH              string
+	LinuxMusl           *bool // optional override for Linux libc detection in tests
 	AssetsOverride      map[string]releaseAsset
 	MaxConcurrent       int
 	HTTPClient          *http.Client

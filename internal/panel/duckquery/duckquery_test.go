@@ -244,12 +244,24 @@ func TestInstallBinarySHA256VerificationAndExtraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Install failed: %v", err)
 	}
-	if !st.Installed || st.Source != "managed" || !strings.HasSuffix(st.Path, "/plugins/duckdb/"+DuckDBVersion+"/duckdb") {
+	if !st.Installed || st.Source != "managed" || !strings.HasSuffix(st.Path, "/plugins/duckdb/"+DuckDBVersion+"/linux-amd64/duckdb") {
 		t.Fatalf("unexpected BinaryStatus after install: %+v", st)
 	}
 	gotBytes, err := os.ReadFile(st.Path)
 	if err != nil || !bytes.Equal(gotBytes, binContent) {
 		t.Fatalf("extracted binary mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// 4) Linux libc selection: glibc defaults to linux/amd64; musl selects linux/amd64-musl.
+	muslFalse := false
+	muslTrue := true
+	stGlibc := New(Config{DataDir: dataDir, GOOS: "linux", GOARCH: "amd64", LinuxMusl: &muslFalse, DisableSystemLookup: true}).Status()
+	stMusl := New(Config{DataDir: dataDir, GOOS: "linux", GOARCH: "amd64", LinuxMusl: &muslTrue, DisableSystemLookup: true}).Status()
+	if !strings.HasSuffix(stGlibc.DownloadURL, "/duckdb-cli-linux-amd64.tar.gz") {
+		t.Fatalf("expected glibc tarball for linux/amd64, got %s", stGlibc.DownloadURL)
+	}
+	if !strings.HasSuffix(stMusl.DownloadURL, "/duckdb-cli-linux-amd64-musl.tar.gz") {
+		t.Fatalf("expected musl tarball for linux/amd64-musl, got %s", stMusl.DownloadURL)
 	}
 }
 

@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	compactedRowGroupRows   = 65536
-	maxCompactedPartBytes   = 256 << 20 // stay comfortably under maxExportPartitionBytes (512 MiB)
-	maxCompactionBatchRows  = 500_000   // bound peak heap slice during sort under GOMEMLIMIT
+	compactedRowGroupRows  = 65536
+	maxCompactedPartBytes  = 256 << 20 // stay comfortably under maxExportPartitionBytes (512 MiB)
+	maxCompactionBatchRows = 131_072   // 2 full RowGroups; keeps peak sort heap well within GOMEMLIMIT=128MiB
 )
 
 // CompactionReport summarizes the result of a Parquet compaction pass.
@@ -506,6 +506,9 @@ func writeCompactedDataset(dataset, expectedOrgID string, plainPaths []string, p
 			if all[i].ServiceID != all[j].ServiceID {
 				return all[i].ServiceID < all[j].ServiceID
 			}
+			if all[i].Host != all[j].Host {
+				return all[i].Host < all[j].Host
+			}
 			return all[i].AtNS < all[j].AtNS
 		})
 		rows, size, sum, err := writeParquetFileWithRowGroup[EdgeEventRow](dstPath, encryptKey, compactedRowGroupRows, func(yield func(EdgeEventRow) error) error {
@@ -544,6 +547,9 @@ func writeCompactedDataset(dataset, expectedOrgID string, plainPaths []string, p
 		sort.Slice(all, func(i, j int) bool {
 			if all[i].ServiceID != all[j].ServiceID {
 				return all[i].ServiceID < all[j].ServiceID
+			}
+			if all[i].Host != all[j].Host {
+				return all[i].Host < all[j].Host
 			}
 			return all[i].AtNS < all[j].AtNS
 		})

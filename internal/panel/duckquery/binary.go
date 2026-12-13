@@ -51,14 +51,23 @@ type releaseAsset struct {
 	SHA256   string
 }
 
-// pinnedAssets maps GOOS/GOARCH to verified official DuckDB v2.0.1 CLI release tarballs.
-// Linux targets use musl static binaries so they run identically on Alpine, Debian, and scratch images.
+// pinnedAssets maps platform keys to verified official DuckDB v2.0.1 CLI release tarballs.
+// Linux hosts default to glibc (Debian/Ubuntu/RHEL/Fedora); Alpine/musl hosts automatically
+// select the -musl variant based on dynamic linker detection.
 var pinnedAssets = map[string]releaseAsset{
 	"linux/amd64": {
+		Filename: "duckdb-cli-linux-amd64.tar.gz",
+		SHA256:   "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
+	},
+	"linux/arm64": {
+		Filename: "duckdb-cli-linux-arm64.tar.gz",
+		SHA256:   "84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7",
+	},
+	"linux/amd64-musl": {
 		Filename: "duckdb-cli-linux-amd64-musl.tar.gz",
 		SHA256:   "a4b71ca703c143b1ee198a1d2d4c49778fc6660157098782acb94973a3ebcea1",
 	},
-	"linux/arm64": {
+	"linux/arm64-musl": {
 		Filename: "duckdb-cli-linux-arm64-musl.tar.gz",
 		SHA256:   "70b9c629688ba8a76e15021b4b9e2ee5687e048d835d2d2f14367ea698bcca913",
 	},
@@ -84,12 +93,37 @@ type BinaryStatus struct {
 	DownloadURL       string `json:"download_url,omitempty"`
 }
 
-func platformKey(goos, goarch string) string {
+func platformKey(goos, goarch string, musl bool) string {
+	if goos == "linux" && musl {
+		return goos + "/" + goarch + "-musl"
+	}
 	return goos + "/" + goarch
 }
 
-func (m *Manager) managedBinaryPath() string {
-	return filepath.Join(m.cfg.DataDir, "plugins", "duckdb", DuckDBVersion, "duckdb")
+func detectLinuxMusl(goarch string) bool {
+	var glibcLoader, muslLoader string
+	switch goarch {
+	case "amd64":
+		glibcLoader = "/lib64/ld-linux-x86-64.so.2"
+		muslLoader = "/lib/ld-musl-x86_64.so.1"
+	case "arm64":
+		glibcLoader = "/lib/ld-linux-aarch64.so.1"
+		muslLoader = "/lib/ld-musl-aarch64.so.1"
+	default:
+		return false
+	}
+	if _, err := os.Stat(glibcLoader); err == nil {
+		return false
+	}
+	if _, err := os.Stat(muslLoader); err == nil {
+		return true
+	}
+	return false
+}
+
+func (m *Manager) managedBinaryPath(plat string) string {
+	slug := strings.ReplaceAll(plat, "/", "-")
+	return filepath.Join(m.cfg.DataDir, "plugins", "duckdb", DuckDBVersion, slug, "duckdb")
 }
 
 func (m *Manager) resolveAsset() (releaseAsset, string, bool) {
@@ -101,7 +135,15 @@ func (m *Manager) resolveAsset() (releaseAsset, string, bool) {
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
-	key := platformKey(goos, goarch)
+	musl := false
+	if goos == "linux" {
+		if m.cfg.LinuxMusl != nil {
+			musl = *m.cfg.LinuxMusl
+		} else if m.cfg.GOOS == "" {
+			musl = detectLinuxMusl(goarch)
+		}
+	}
+	key := platformKey(goos, goarch, musl)
 	if len(m.cfg.AssetsOverride) > 0 {
 		a, ok := m.cfg.AssetsOverride[key]
 		return a, key, ok
@@ -151,7 +193,7 @@ func (m *Manager) Status() BinaryStatus {
 		}
 	}
 
-	managed := m.managedBinaryPath()
+	managed := m.managedBinaryPath(plat)
 	if isExecutableRegularFile(managed) {
 		st.Installed = true
 		st.Source = "managed"
@@ -209,7 +251,7 @@ func (m *Manager) Install(ctx context.Context) (BinaryStatus, error) {
 		return st, fmt.Errorf("download duckdb release: unexpected HTTP %d", resp.StatusCode)
 	}
 
-	dstPath := m.managedBinaryPath()
+	dstPath := m.managedBinaryPath(plat)
 	dstDir := filepath.Dir(dstPath)
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return st, err
@@ -241,13 +283,13 @@ func (m *Manager) Install(ctx context.Context) (BinaryStatus, error) {
 		return st, fmt.Errorf("duckdb archive SHA-256 mismatch: got %s, expected %s", gotHex, asset.SHA256)
 	}
 
-	if err := extractDuckDBBinary(archiveTmpPath, dstPath); err != nil {
+	if err := extractDuckDBBinary(ctx, archiveTmpPath, dstPath); err != nil {
 		return st, err
 	}
 	return m.Status(), nil
 }
 
-func extractDuckDBBinary(archivePath, dstPath string) error {
+func extractDuckDBBinary(ctx context.Context, archivePath, dstPath string) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -308,6 +350,19 @@ func extractDuckDBBinary(archivePath, dstPath string) error {
 		}
 		if err := tmpBin.Close(); err != nil {
 			return err
+		}
+		// Self-verify the extracted executable runs on this host's ABI/libc before committing it.
+		vctx, vcancel := context.WithTimeout(ctx, 10*time.Second)
+		vcmd := exec.CommandContext(vctx, tmpBinPath, "--version")
+		vcmd.Env = []string{"LC_ALL=C", "LANG=C", "PATH=/usr/bin:/bin"}
+		out, verr := vcmd.CombinedOutput()
+		vcancel()
+		if verr != nil {
+			msg := strings.TrimSpace(string(out))
+			if len(msg) > 200 {
+				msg = msg[:200]
+			}
+			return fmt.Errorf("duckdb binary self-check failed (%v: %s)", verr, msg)
 		}
 		if err := os.Rename(tmpBinPath, dstPath); err != nil {
 			return err
