@@ -887,6 +887,7 @@ function AnalyticsReport({
               size="sm"
               value={preset}
               onChange={setPreset}
+              overflowAfter="90d"
               aria-label={r.rangeLabel}
               options={RANGE_PRESETS.map((p) => ({ value: p, label: r.ranges[p] }))}
             />

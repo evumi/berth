@@ -94,6 +94,7 @@ export const ja: Messages = {
     yes: 'はい',
     no: 'いいえ',
     learnMore: '詳しく見る',
+    more: 'その他',
     justNow: 'たった今',
     ago: (s: string) => `${s}前`,
     minutes: (n: number) => `${n} 分`,

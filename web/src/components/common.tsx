@@ -1,9 +1,9 @@
 import * as React from 'react'
 import { createPortal } from 'react-dom'
-import { Check, Copy, RefreshCw, TriangleAlert } from 'lucide-react'
+import { Check, ChevronDown, Copy, RefreshCw, TriangleAlert } from 'lucide-react'
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
-import { Tooltip } from '@/components/ui/menu'
+import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger, Tooltip } from '@/components/ui/menu'
 import { toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
 import { useT, errorText } from '@/i18n'
@@ -344,58 +344,233 @@ export function Meta({ label, children }: { label: React.ReactNode; children: Re
   )
 }
 
+export interface SegmentedOption<V extends string> {
+  value: V
+  label: React.ReactNode
+}
+
+/**
+ * Splits options after `pivot` (inclusive): items up to and including `pivot` remain inline, and
+ * trailing items move into the overflow dropdown. Returns all items inline if `pivot` is absent
+ * or already last.
+ */
+export function splitSegmentedAfter<V extends string>(
+  options: readonly SegmentedOption<V>[],
+  pivot: V,
+): { inline: SegmentedOption<V>[]; overflow: SegmentedOption<V>[] } {
+  const idx = options.findIndex((o) => o.value === pivot)
+  if (idx < 0 || idx === options.length - 1) {
+    return { inline: [...options], overflow: [] }
+  }
+  return {
+    inline: options.slice(0, idx + 1),
+    overflow: options.slice(idx + 1),
+  }
+}
+
 /** Segmented control: a tinted pill track, the current option raised. */
 export function Segmented<V extends string>({
   value,
   onChange,
   options,
+  overflowOptions,
+  overflowAfter,
+  overflowLabel,
   className,
   size = 'md',
   'aria-label': ariaLabel,
 }: {
   value: V
   onChange: (v: V) => void
-  options: { value: V; label: React.ReactNode }[]
+  options: SegmentedOption<V>[]
+  /** Explicit extra options collapsed into a trailing dropdown pill. */
+  overflowOptions?: SegmentedOption<V>[]
+  /** Collapse options appearing after this value (inclusive) into a trailing dropdown pill. */
+  overflowAfter?: V
+  /** Label for the dropdown trigger when no overflow option is selected; defaults to t.common.more. */
+  overflowLabel?: React.ReactNode
   className?: string
   size?: 'sm' | 'md'
   'aria-label'?: string
 }) {
+  const t = useT()
   const refs = React.useRef<(HTMLButtonElement | null)[]>([])
-  return (
-    <div
-      role="radiogroup"
-      aria-label={ariaLabel}
-      className={cn(
-        'inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border-light bg-fill-weak',
-        size === 'sm' ? 'h-8 p-0.5' : 'h-10 p-[3px]',
-        className,
-      )}
-    >
-      {options.map((o, index) => (
-        <button
-          key={o.value}
-          ref={element => { refs.current[index] = element }}
-          type="button"
-          role="radio"
-          tabIndex={value === o.value ? 0 : -1}
-          onKeyDown={event => {
-            const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : event.key === 'ArrowRight' ? (index + 1) % options.length : event.key === 'ArrowLeft' ? (index + options.length - 1) % options.length : -1
-            if (next < 0) return
+  const overflowTriggerRef = React.useRef<HTMLButtonElement | null>(null)
+
+  const split = overflowAfter !== undefined ? splitSegmentedAfter(options, overflowAfter) : null
+  const inline = split ? split.inline : options
+  const overflow = overflowOptions && overflowOptions.length > 0 ? overflowOptions : (split?.overflow ?? [])
+  const hasOverflow = overflow.length > 0
+  const selectedOverflow = hasOverflow ? overflow.find((o) => o.value === value) : undefined
+  const activeInlineIndex = inline.findIndex((o) => o.value === value)
+
+  const trackCls = cn(
+    'inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border-light bg-fill-weak',
+    size === 'sm' ? 'h-8 p-0.5' : 'h-10 p-[3px]',
+    className,
+  )
+  const activePillCls = 'bg-surface-strong text-title shadow-[var(--shadow-default),0_0_0_1px_var(--border-light)]'
+
+  const radios = inline.map((o, index) => {
+    const selected = value === o.value
+    const tabbable = selected || (!selectedOverflow && activeInlineIndex < 0 && index === 0)
+    return (
+      <button
+        key={o.value}
+        ref={(element) => { refs.current[index] = element }}
+        type="button"
+        role="radio"
+        tabIndex={tabbable ? 0 : -1}
+        onKeyDown={(event) => {
+          if (event.key === 'Home') {
+            if (inline.length === 0) return
             event.preventDefault()
-            onChange(options[next]!.value)
-            refs.current[next]?.focus()
-          }}
-          aria-checked={value === o.value}
-          onClick={() => onChange(o.value)}
-          className={cn(
-            'inline-flex h-full items-center gap-1.5 whitespace-nowrap rounded-full font-medium text-description transition-[background-color,color] duration-100 hover:text-title [&_svg]:size-3.5',
-            size === 'sm' ? 'px-2.5 text-sm' : 'px-3 text-base',
-            value === o.value && 'bg-surface-strong text-title shadow-[var(--shadow-default),0_0_0_1px_var(--border-light)]',
-          )}
+            onChange(inline[0]!.value)
+            refs.current[0]?.focus()
+            return
+          }
+          if (event.key === 'End') {
+            event.preventDefault()
+            if (hasOverflow) {
+              overflowTriggerRef.current?.focus()
+            } else if (inline.length > 0) {
+              const last = inline.length - 1
+              onChange(inline[last]!.value)
+              refs.current[last]?.focus()
+            }
+            return
+          }
+          if (event.key === 'ArrowRight') {
+            event.preventDefault()
+            if (index + 1 < inline.length) {
+              onChange(inline[index + 1]!.value)
+              refs.current[index + 1]?.focus()
+            } else if (hasOverflow) {
+              overflowTriggerRef.current?.focus()
+            } else if (inline.length > 0) {
+              onChange(inline[0]!.value)
+              refs.current[0]?.focus()
+            }
+            return
+          }
+          if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            if (index > 0) {
+              onChange(inline[index - 1]!.value)
+              refs.current[index - 1]?.focus()
+            } else if (hasOverflow) {
+              overflowTriggerRef.current?.focus()
+            } else if (inline.length > 0) {
+              const last = inline.length - 1
+              onChange(inline[last]!.value)
+              refs.current[last]?.focus()
+            }
+          }
+        }}
+        aria-checked={selected}
+        onClick={() => onChange(o.value)}
+        className={cn(
+          'inline-flex h-full cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full font-medium text-description transition-[background-color,color] duration-100 hover:text-title [&_svg]:size-3.5',
+          size === 'sm' ? 'px-2.5 text-sm' : 'px-3 text-base',
+          selected && activePillCls,
+        )}
+      >
+        {o.label}
+      </button>
+    )
+  })
+
+  if (!hasOverflow) {
+    return (
+      <div role="radiogroup" aria-label={ariaLabel} className={trackCls}>
+        {radios}
+      </div>
+    )
+  }
+
+  const resolvedOverflowLabel = overflowLabel ?? t.common.more
+
+  return (
+    <div role="group" aria-label={ariaLabel} className={trackCls}>
+      <div role="radiogroup" aria-label={ariaLabel} className="inline-flex h-full items-center gap-0.5">
+        {radios}
+      </div>
+      <Menu>
+        <MenuTrigger asChild>
+          <button
+            ref={overflowTriggerRef}
+            type="button"
+            data-segmented-overflow=""
+            data-active={selectedOverflow ? 'true' : 'false'}
+            aria-label={
+              selectedOverflow && typeof resolvedOverflowLabel === 'string' && typeof selectedOverflow.label === 'string'
+                ? `${resolvedOverflowLabel}: ${selectedOverflow.label}`
+                : undefined
+            }
+            onKeyDown={(event) => {
+              if (inline.length === 0) return
+              if (event.key === 'ArrowLeft') {
+                event.preventDefault()
+                const last = inline.length - 1
+                onChange(inline[last]!.value)
+                refs.current[last]?.focus()
+              } else if (event.key === 'ArrowRight' || event.key === 'Home') {
+                event.preventDefault()
+                onChange(inline[0]!.value)
+                refs.current[0]?.focus()
+              }
+            }}
+            className={cn(
+              'group inline-flex h-full cursor-pointer items-center gap-1 whitespace-nowrap rounded-full font-medium transition-[background-color,color,box-shadow] duration-150 outline-none',
+              size === 'sm' ? 'pl-2.5 pr-2 text-sm' : 'pl-3 pr-2.5 text-base',
+              selectedOverflow
+                ? cn(
+                    activePillCls,
+                    'data-[state=open]:shadow-[var(--shadow-default),0_0_0_1px_var(--border)]',
+                  )
+                : 'text-description hover:text-title data-[state=open]:bg-fill data-[state=open]:text-title',
+            )}
+          >
+            <span>{selectedOverflow ? selectedOverflow.label : resolvedOverflowLabel}</span>
+            <ChevronDown
+              aria-hidden
+              strokeWidth={1.8}
+              className={cn(
+                'size-3.5 shrink-0 transition-transform duration-150 ease-out group-data-[state=open]:rotate-180 motion-reduce:transition-none',
+                selectedOverflow
+                  ? 'text-subtitle group-data-[state=open]:text-title'
+                  : 'text-helper group-hover:text-subtitle group-data-[state=open]:text-title',
+              )}
+            />
+          </button>
+        </MenuTrigger>
+        <MenuContent
+          align="end"
+          sideOffset={8}
+          className="z-[60] w-auto min-w-[8.25rem] rounded-lg border border-border-light bg-surface-strong p-1.5 shadow-popover ring-0"
         >
-          {o.label}
-        </button>
-      ))}
+          <MenuRadioGroup
+            className="flex flex-col gap-0.5"
+            value={selectedOverflow ? value : ''}
+            onValueChange={(next) => onChange(next as V)}
+          >
+            {overflow.map((o) => (
+              <MenuRadioItem
+                key={o.value}
+                value={o.value}
+                className={cn(
+                  'min-h-8 cursor-pointer rounded-sm py-1.5 pl-2.5 pr-8 font-medium tabular-nums text-subtitle transition-[background-color,color] duration-100',
+                  size === 'sm' ? 'text-sm' : 'text-base',
+                  'data-[highlighted]:bg-fill data-[highlighted]:text-title',
+                  'data-[state=checked]:bg-fill data-[state=checked]:text-title data-[state=checked]:data-[highlighted]:bg-fill-medium',
+                )}
+              >
+                {o.label}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </MenuContent>
+      </Menu>
     </div>
   )
 }

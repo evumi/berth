@@ -63,6 +63,7 @@ function MetricsTab() {
         aria-label={t.metrics.rangeLabel}
         value={range}
         onChange={setRange}
+        overflowAfter="90d"
         options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
       />
     </div>
