@@ -368,6 +368,18 @@ export function splitSegmentedAfter<V extends string>(
   }
 }
 
+type SegmentedOverflowProps<V extends string> =
+  | {
+      /** Explicit extra options collapsed into a trailing dropdown pill. */
+      overflowOptions?: SegmentedOption<V>[]
+      overflowAfter?: never
+    }
+  | {
+      /** Collapse options appearing after this value (inclusive) into a trailing dropdown pill. */
+      overflowAfter?: V
+      overflowOptions?: never
+    }
+
 /** Segmented control: a tinted pill track, the current option raised. */
 export function Segmented<V extends string>({
   value,
@@ -383,23 +395,22 @@ export function Segmented<V extends string>({
   value: V
   onChange: (v: V) => void
   options: SegmentedOption<V>[]
-  /** Explicit extra options collapsed into a trailing dropdown pill. */
-  overflowOptions?: SegmentedOption<V>[]
-  /** Collapse options appearing after this value (inclusive) into a trailing dropdown pill. */
-  overflowAfter?: V
   /** Label for the dropdown trigger when no overflow option is selected; defaults to t.common.more. */
   overflowLabel?: React.ReactNode
   className?: string
   size?: 'sm' | 'md'
   'aria-label'?: string
-}) {
+} & SegmentedOverflowProps<V>) {
   const t = useT()
   const refs = React.useRef<(HTMLButtonElement | null)[]>([])
   const overflowTriggerRef = React.useRef<HTMLButtonElement | null>(null)
 
-  const split = overflowAfter !== undefined ? splitSegmentedAfter(options, overflowAfter) : null
+  const split =
+    overflowOptions === undefined && overflowAfter !== undefined
+      ? splitSegmentedAfter(options, overflowAfter)
+      : null
   const inline = split ? split.inline : options
-  const overflow = overflowOptions && overflowOptions.length > 0 ? overflowOptions : (split?.overflow ?? [])
+  const overflow = overflowOptions !== undefined ? overflowOptions : (split?.overflow ?? [])
   const hasOverflow = overflow.length > 0
   const selectedOverflow = hasOverflow ? overflow.find((o) => o.value === value) : undefined
   const activeInlineIndex = inline.findIndex((o) => o.value === value)
@@ -410,10 +421,13 @@ export function Segmented<V extends string>({
     className,
   )
   const activePillCls = 'bg-surface-strong text-title shadow-[var(--shadow-default),0_0_0_1px_var(--border-light)]'
+  // Use an inset utility-layer outline so keyboard focus stays visible above box-shadow pills
+  // and is never clipped vertically by scroll wrappers (`overflow-x-auto`).
+  const focusRingCls = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus focus-visible:shadow-none'
 
   const radios = inline.map((o, index) => {
     const selected = value === o.value
-    const tabbable = selected || (!selectedOverflow && activeInlineIndex < 0 && index === 0)
+    const tabbable = selected || (activeInlineIndex < 0 && index === 0)
     return (
       <button
         key={o.value}
@@ -473,6 +487,7 @@ export function Segmented<V extends string>({
           'inline-flex h-full cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full font-medium text-description transition-[background-color,color] duration-100 hover:text-title [&_svg]:size-3.5',
           size === 'sm' ? 'px-2.5 text-sm' : 'px-3 text-base',
           selected && activePillCls,
+          focusRingCls,
         )}
       >
         {o.label}
@@ -491,7 +506,7 @@ export function Segmented<V extends string>({
   const resolvedOverflowLabel = overflowLabel ?? t.common.more
 
   return (
-    <div role="group" aria-label={ariaLabel} className={trackCls}>
+    <div role="group" className={trackCls}>
       <div role="radiogroup" aria-label={ariaLabel} className="inline-flex h-full items-center gap-0.5">
         {radios}
       </div>
@@ -529,6 +544,7 @@ export function Segmented<V extends string>({
                     'data-[state=open]:shadow-[var(--shadow-default),0_0_0_1px_var(--border)]',
                   )
                 : 'text-description hover:text-title data-[state=open]:bg-fill data-[state=open]:text-title',
+              focusRingCls,
             )}
           >
             <span>{selectedOverflow ? selectedOverflow.label : resolvedOverflowLabel}</span>
@@ -551,7 +567,7 @@ export function Segmented<V extends string>({
         >
           <MenuRadioGroup
             className="flex flex-col gap-0.5"
-            value={selectedOverflow ? value : ''}
+            value={selectedOverflow ? value : undefined}
             onValueChange={(next) => onChange(next as V)}
           >
             {overflow.map((o) => (
