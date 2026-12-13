@@ -38,6 +38,7 @@ test('edge analytics renders cold Parquet archives, DuckDB deep explorer, and co
   await expect(coldCard).toBeVisible()
   const explorer = page.getByTestId('duck-query-edge-events')
   await expect(explorer).toBeVisible()
+  await expect(explorer.locator('input[type="date"]')).toHaveCount(0)
 
   // Execute Summary KPI query via DuckDB Explorer
   await explorer.getByRole('button', { name: '执行 DuckDB 查询' }).click()

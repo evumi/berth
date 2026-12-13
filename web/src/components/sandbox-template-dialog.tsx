@@ -20,7 +20,7 @@ import { Chip } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Callout, toast } from '@/components/ui/feedback'
-import { Field, Input, NativeSelect, Textarea } from '@/components/ui/input'
+import { Checkbox, Field, Input, NativeSelect, Textarea } from '@/components/ui/input'
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const TIMEOUT_PRESETS = [300, 900, 1800, 3600] as const
@@ -460,12 +460,10 @@ export function SandboxTemplateDialog({
                     ))}
                   </div>
                 )}
-                <label className="inline-flex items-center gap-2 text-xs text-subtitle">
-                  <input
-                    type="checkbox"
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-subtitle">
+                  <Checkbox
                     checked={replaceEnv}
                     onChange={(e) => setReplaceEnv(e.target.checked)}
-                    className="size-3.5 rounded border-border accent-primary"
                   />
                   <span>{st.customTemplates.envReplaceToggle}</span>
                 </label>

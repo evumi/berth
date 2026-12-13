@@ -847,6 +847,13 @@ func (m *Manager) processPendingPurgesLocked(
 			continue
 		}
 
+		// Fast path: prune untouched partitions via Parquet ColumnIndex/Statistics min/max bounds
+		// before decompressing and decoding millions of rows.
+		if !parquetMayContainPurge(plainPath, p.Dataset, matcher) {
+			_ = os.Remove(plainPath)
+			continue
+		}
+
 		// 2. Scan rows to count dropped rows and modified traces (scrubbed child spans).
 		var totalRows, droppedRows, scrubbedRows int64
 		var scanErr error

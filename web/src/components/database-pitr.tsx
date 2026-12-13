@@ -17,6 +17,7 @@ import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { DatePicker } from '@/components/ui/date-picker'
+import { TimeSelect } from '@/components/ui/time-select'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Tooltip } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
@@ -243,7 +244,7 @@ function RestoreForm({ org, service, serviceName, environment, v, onStarted }: {
             <DatePicker id="pitr-date" lang={lang} labels={t.common.datePicker} value={date} min={days.min} max={days.max} onChange={setDate} aria-invalid={bad} />
           </Field>
           <Field label={p.time} htmlFor="pitr-time">
-            <Input id="pitr-time" type="time" step={60} value={time} min={bounds?.min} max={bounds?.max} onChange={(e) => setTime(e.target.value)} aria-invalid={bad} className="tabular-nums" />
+            <TimeSelect id="pitr-time" step={5} value={time} min={bounds?.min} max={bounds?.max} onChange={setTime} aria-invalid={bad || undefined} className="tabular-nums" />
           </Field>
           <Field label={p.name} htmlFor="pitr-name">
             <Input id="pitr-name" value={name} maxLength={63} placeholder={p.namePlaceholder(serviceName)} onChange={(e) => setName(e.target.value)} />

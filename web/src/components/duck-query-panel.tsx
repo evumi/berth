@@ -8,13 +8,14 @@ import type {
   DuckQueryResult,
 } from '@/lib/types'
 import { fmtBytes } from '@/lib/utils'
-import { useT } from '@/i18n'
+import { useLang, useT } from '@/i18n'
 import { useTelemetryText } from '@/i18n/telemetry'
 import { toastError } from './shell'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
+import { DatePicker } from './ui/date-picker'
 import { Callout } from './ui/feedback'
-import { Input, NativeSelect } from './ui/input'
+import { Checkbox, Input, NativeSelect } from './ui/input'
 
 const GROUP_BY_OPTIONS: Record<ColdArchiveDataset, readonly string[]> = {
   'edge-events': ['route_key', 'path', 'host', 'status', 'method', 'traffic_class', 'referrer_host', 'node_id', 'service_id'],
@@ -293,7 +294,9 @@ export function DuckQueryPanel({
   defaultTo?: string
 }) {
   const T = useT()
+  const lang = useLang()
   const t = useTelemetryText()
+  const idPrefix = React.useId()
   const groupOpts = GROUP_BY_OPTIONS[dataset]
 
   const [mode, setMode] = React.useState<DuckQueryMode>('summary')
@@ -398,27 +401,31 @@ export function DuckQueryPanel({
           </NativeSelect>
         </label>
 
-        <label className="flex flex-col gap-1 text-xs text-description">
-          <span>{t.explorerFrom}</span>
-          <Input
-            type="date"
+        <div className="flex flex-col gap-1 text-xs text-description">
+          <label htmlFor={`${idPrefix}-from`}>{t.explorerFrom}</label>
+          <DatePicker
+            id={`${idPrefix}-from`}
+            lang={lang}
+            labels={T.common.datePicker}
             aria-label={t.explorerFrom}
-            className="font-mono"
             value={fromDay}
-            onChange={(e) => setFromDay(e.target.value)}
+            max={toDay || undefined}
+            onChange={setFromDay}
           />
-        </label>
+        </div>
 
-        <label className="flex flex-col gap-1 text-xs text-description">
-          <span>{t.explorerTo}</span>
-          <Input
-            type="date"
+        <div className="flex flex-col gap-1 text-xs text-description">
+          <label htmlFor={`${idPrefix}-to`}>{t.explorerTo}</label>
+          <DatePicker
+            id={`${idPrefix}-to`}
+            lang={lang}
+            labels={T.common.datePicker}
             aria-label={t.explorerTo}
-            className="font-mono"
             value={toDay}
-            onChange={(e) => setToDay(e.target.value)}
+            min={fromDay || undefined}
+            onChange={setToDay}
           />
-        </label>
+        </div>
 
         {mode === 'breakdown' ? (
           <label className="flex flex-col gap-1 text-xs text-description">
@@ -488,12 +495,10 @@ export function DuckQueryPanel({
             onChange={(e) => setPathPrefix(e.target.value)}
           />
         )}
-        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border-light bg-surface px-2.5 py-1.5 text-xs text-subtitle">
-          <input
-            type="checkbox"
+        <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-border-light bg-surface px-2.5 py-1.5 text-xs text-subtitle">
+          <Checkbox
             checked={onlyErrors}
             onChange={(e) => setOnlyErrors(e.target.checked)}
-            className="accent-primary"
           />
           {t.explorerOnlyErrors}
         </label>

@@ -232,3 +232,125 @@ func readParquetRows[T any](parquetPath string, match func(T) error) error {
 		}
 	}
 }
+
+// parquetMayContainPurge checks Parquet page-level ColumnIndex (falling back to RowGroup
+// Statistics) min/max bounds to prove whether a plaintext partition can possibly contain rows
+// matching pm. Always fails closed (returns true) for OTel traces (whose nested spans_json may
+// reference deleted services), corrupt files, missing column indexes/bounds, or unknown datasets.
+func parquetMayContainPurge(parquetPath, dataset string, pm purgeMatcher) bool {
+	if pm.empty() {
+		return false
+	}
+	switch dataset {
+	case DatasetEdgeEvents:
+		if len(pm.services) == 0 {
+			return false
+		}
+	case DatasetWAFEvents:
+		if len(pm.services) == 0 && len(pm.projects) == 0 {
+			return false
+		}
+	default:
+		// OTel traces can carry deleted service IDs inside spans_json even when root service_id differs.
+		return true
+	}
+
+	f, err := os.Open(parquetPath)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	pf, err := parquet.OpenFile(f, st.Size())
+	if err != nil {
+		return true
+	}
+
+	switch dataset {
+	case DatasetEdgeEvents:
+		return parquetColumnMayContainAny(pf, "service_id", pm.services)
+	case DatasetWAFEvents:
+		if len(pm.services) > 0 && parquetColumnMayContainAny(pf, "service_id", pm.services) {
+			return true
+		}
+		if len(pm.projects) > 0 && parquetColumnMayContainAny(pf, "project_id", pm.projects) {
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func parquetColumnMayContainAny(pf *parquet.File, colName string, targets map[string]bool) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	lc, ok := pf.Schema().Lookup(colName)
+	if !ok {
+		return true
+	}
+	colIdx := lc.ColumnIndex
+	rgs := pf.RowGroups()
+	meta := pf.Metadata()
+
+	for rgIdx, rg := range rgs {
+		if rg.NumRows() == 0 {
+			continue
+		}
+		chunks := rg.ColumnChunks()
+		if colIdx < 0 || colIdx >= len(chunks) {
+			return true
+		}
+		chunk := chunks[colIdx]
+		if ci, err := chunk.ColumnIndex(); err == nil && ci != nil && ci.NumPages() > 0 {
+			for p := 0; p < ci.NumPages(); p++ {
+				if ci.NullPage(p) {
+					continue
+				}
+				minV := ci.MinValue(p)
+				maxV := ci.MaxValue(p)
+				if minV.IsNull() || maxV.IsNull() {
+					return true
+				}
+				if minV.Kind() != parquet.ByteArray || maxV.Kind() != parquet.ByteArray {
+					return true
+				}
+				minS := string(minV.ByteArray())
+				maxS := string(maxV.ByteArray())
+				if minS > maxS {
+					return true
+				}
+				for id := range targets {
+					if id >= minS && id <= maxS {
+						return true
+					}
+				}
+			}
+			continue
+		}
+
+		// Fallback to RowGroup column chunk statistics if page-level ColumnIndex is absent.
+		if meta == nil || rgIdx >= len(meta.RowGroups) || colIdx >= len(meta.RowGroups[rgIdx].Columns) {
+			return true
+		}
+		stats := meta.RowGroups[rgIdx].Columns[colIdx].MetaData.Statistics
+		if len(stats.MinValue) == 0 || len(stats.MaxValue) == 0 {
+			return true
+		}
+		minS := string(stats.MinValue)
+		maxS := string(stats.MaxValue)
+		if minS > maxS {
+			return true
+		}
+		for id := range targets {
+			if id >= minS && id <= maxS {
+				return true
+			}
+		}
+	}
+	return false
+}

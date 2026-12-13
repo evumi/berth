@@ -6,7 +6,7 @@ The most common question before self-hosting a PaaS is simple: **how many QPS ca
 
 To answer with real numbers instead of guesses, we ran **167 benchmark runs (1,692,629 measured requests)** on a real 5-node cluster (Vultr Tokyo, five `2 vCPU / 4 GB` VMs mixing Docker and Podman + gVisor) covering raw HTTP, managed PostgreSQL 17, managed Redis 7, built-in Project KV, Edge HTTP Cache, Coraza WAF, OpenTelemetry (`berth-otel`), and the full stack combined.
 
-> These measurements were captured on **`v0.3.1`** (2026-12-03). Four bottlenecks surfaced directly by this benchmark — Edge/Traefik `32`-connection idle pool caps, instant-reject WAF slots, tight 3.6 KiB JSON body timeout budgets, 100% default production OTel sampling, and Podman lazy-bridge first-container KV endpoints — were fixed in **[`v0.3.2`](https://github.com/evumi/berth/releases/tag/v0.3.2)**. Each section notes both the measured baseline and what `v0.3.2` improves.
+> The core full-stack baseline (Sections 1–5) was captured on **`v0.3.1`** (2026-12-03), with four surfaced bottlenecks fixed in **[`v0.3.2`](https://github.com/evumi/berth/releases/tag/v0.3.2)**. Section 6 adds the **`v0.5.8`** high-scale benchmark (2026-12-13, **7,042,727 live public HTTPS requests** on the same 5-node Vultr Tokyo cluster) covering zero-container static site hosting, high-concurrency scaling up to `c=1024`, HLL `p=14` accuracy, 100% full-fidelity encrypted Parquet ingest, compaction, and isolated `berth-duckdb v2.0.1` analytics.
 
 ---
 
@@ -16,8 +16,11 @@ Every public number below goes end-to-end through **HTTPS TLS 1.3 + Traefik v3 +
 
 | Workload | Peak QPS | Typical Latency (P50) | Max Tested Concurrency | Unexpected Errors | Plain-English Takeaway |
 |---|---:|---:|---:|---:|---|
+| **Static Site Hosting (3× ingress, 6 vCPU, `v0.5.8`)** | **7,216 QPS** | ~39 ms (c=384) | c=768 (dual client) | 0.00% | Zero-container hot-sharded static hosting with **100% Raw Parquet + HLL `p=14` ON** (~623M/day ceiling, 200M+/day steady) |
 | **Edge HTTP Cache HIT (2 ingress nodes)** | **6,484 QPS** | 8.53 ms | c=256 | 0.00% | Two tiny 2 vCPU nodes push ~6.5k HTTPS QPS; 256 concurrent misses collapse to 1 origin hit |
-| **Edge HTTP Cache HIT (1 ingress node)** | **4,467 QPS** | 6.08 ms | c=256 | 0.00% | **2.1×–2.4× faster** than uncached origin with half the latency |
+| **Static Site Hosting (2× ingress, 4 vCPU, `v0.5.8`)** | **6,319 QPS** | ~30 ms (c=256) | c=1024 | 0.00% | Scales cleanly across ingress nodes with **0.00% errors** up to 1,024 concurrent connections |
+| **Edge HTTP Cache HIT (1 ingress node)** | **4,467 QPS** | 6.08 ms | c=256 (c=1024 on `v0.5.8`) | 0.00% | **2.1×–2.4× faster** than uncached origin with half the latency (`4,013 QPS` on `v0.5.8` with 100% Raw Parquet ON) |
+| **Static Site Hosting (1× ingress, 2 vCPU, `v0.5.8`)** | **4,168 QPS** | 7.45 ms (c=32) / 27.5 ms (c=128) | c=1024 | 0.00% | Single $0.027/h node; Edge internal P50 **0.03 ms**, **0.00% errors** even at `c=1024` |
 | **Direct Internal East-West `/ping` (no Edge)** | **4,013 QPS** | 28.9 ms (c=128) | c=256 | 0.00% | Raw single-replica Bun (1.5 vCPU + gVisor) ceiling inside the cluster |
 | **Public HTTPS `/ping` (1 ingress node)** | **2,862 QPS** | 2.08 ms (c=1) / 10.0 ms (c=32) | c=512 | 0.00% | Only **+1.28 ms** overhead over direct LAN; `v0.3.2` raises idle pool from 32 → 256 |
 | **WAF Custom Go Rule Block (`/wp-admin`)** | **2,334 QPS** | ~1.46 ms (c=1) | c=64 | 0.00% | Blocks scanners natively in Go without touching Coraza; 34k blocks merge into 3 events |
@@ -148,3 +151,62 @@ With **Edge Cache + WAF P1 + OTel 10% + Edge Tracing** all enabled together:
 1. **Separate ingress from busy apps on small VMs**: colocating TLS + Edge + WAF with a busy app on the same 2 vCPU box cut `/mix` throughput by **33%** (560 → 375 QPS). Dedicating one cheap 2 vCPU box to ingress immediately pays for itself.
 2. **Cache everything cacheable**: one 2 vCPU ingress serves **4,467 QPS** cached (and **3,358 QPS** even with WAF + OTel enabled).
 3. **Scale the real bottleneck**: a 1 vCPU managed Postgres peaks at **~800–920 QPS**; add CPU or a read replica (`POSTGRES_READ_URL`) before adding more app replicas.
+
+---
+
+## 6. High-Scale Static Hosting, 100% Raw Parquet Ingest & Isolated DuckDB (`v0.5.8`)
+
+`v0.5.8` hardened Berth for **5M–10M+ daily request** workloads without dropping traffic via sampling or keeping heavy analytics engines resident in RAM:
+
+- **Edge Static & Proxy Hardening**: 16-shard lock-free-read hot asset cache for zero-container static sites, `RWMutex` fast-path Edge HTTP Cache, `sync.Pool` 32 KiB reverse-proxy copy buffers, and 32-shard Edge traffic collector with configurable HyperLogLog precision (`p=10 / 12 / 14`).
+- **100% Full-Fidelity Raw Parquet Ingest**: Agents buffer and Zstd-compress 100% of privacy-preserving Edge HTTP events into micro-batch Parquet files, uploaded encrypted (`XChaCha20-Poly1305`) to local cold archive or directly to S3/R2, then compacted and sorted by `(service_id, host, at_ns)`.
+- **On-Demand Isolated `berth-duckdb v2.0.1` Plugin**: Runs ad-hoc multi-dimensional analytics over millions of encrypted cold Parquet rows in a short-lived, memory/CPU/time-bounded child process (`0 B` idle panel RAM, `CGO_ENABLED=0` panel binary).
+
+### 6.1 Real 5-Node Public HTTPS Ceiling & 7.04M-Request Endurance
+
+Measured on the same 5-node Vultr Tokyo cluster (`five 2 vCPU / 4 GB` VMs, **TLS 1.3 + Traefik v3 + Berth Edge + HLL `p=14` + 100% Encrypted Raw Parquet Ingest ON**):
+
+| Workload | Concurrency | Peak / Sustained QPS | Latency (P50 / P95) | Unexpected Errors | Notes |
+|---|---:|---:|---:|---:|---|
+| **Static Site (3× ingress: `ctl+dock+pod`, 6 vCPU)** | c=384 (dual client) | **7,216.0 QPS** | ~39 ms / ~84 ms | **0.00%** | Dual load generators (`dock2+pod2`); theoretical ceiling **623M req/day** (~200M+/day at 3× peak-to-avg) |
+| **Static Site (2× ingress: `dock+pod`, 4 vCPU)** | c=256 (dual / single) | **6,319.1 QPS** | ~30 ms / ~70 ms | **0.00%** | Single client stayed **0.00% errors** at `c=512` (5,385 QPS) and `c=1024` (4,425 QPS) |
+| **Static Site (1× ingress: `pod`, 2 vCPU)** | c=128 | **4,168.1 QPS** | 27.5 ms / 58.0 ms | **0.00%** | `c=32`: 3,685 QPS (7.45 ms); `c=1024`: 3,062 QPS (**0.00% errors**); Edge internal P50 **0.03 ms** |
+| **Edge HTTP Cache HIT (3× ingress)** | c=256 | **5,853.7 QPS** | 40.8 ms / 73.8 ms | **0.00%** | 100% HIT (`c=512`: 5,625 QPS, **0.00% errors**) |
+| **Edge HTTP Cache HIT (1× ingress)** | c=128 | **4,013.3 QPS** | 28.7 ms / 60.6 ms | **0.00%** | `c=1024`: 3,086 QPS (**0.00% errors**), 100% HIT |
+| **Dynamic Reverse Proxy `/ping` (1× ingress, uncached)** | c=128 | **2,521.6 QPS** | 46.8 ms / 88.9 ms | **0.00%** | 2-replica Bun upstream (`c=512`: 1,916 QPS, **0.00% errors**) |
+| **4.5M Continuous Static Endurance (`bench-static`)** | c=256 | **4,356.3 QPS** (avg) | 64.3 ms / 131 ms | **0.00%** | **4,500,000 / 4,500,000** `200 OK`, 1,416.2 MiB served continuously (~17 min) |
+| **1.0M Mixed API Wave (`bench-api`)** | c=192 | **3,025.9 QPS** (avg) | 46.3 ms / 86.9 ms | **0.00%** | 950,001 `200 OK` (800,010 Cache HITs) + 49,999 intentional 5% `/err502` test probes |
+
+> **Total live cold Parquet archive retained after the cluster run**: **7,042,727 requests** across **26 compacted partitions** (`5,321,986` static + `1,720,741` API) in just **136.1 MiB** encrypted on disk (**20.4 B/row**).
+
+### 6.2 Real 2 vCPU Control Plane (`ctl`) Compaction & Isolated DuckDB Queries
+
+Measured live on `ctl` (`2 vCPU / 4 GB`, `berth-duckdb v2.0.1`, `1024 MB` limit, `2 threads`) scanning **6,712,529 live XChaCha20-Poly1305 encrypted Parquet rows** (~130 MiB on disk):
+
+| Operation | Rows Scanned | Wall Time | `berth-panel` RAM |
+|---|---:|---:|---:|
+| **`CompactOrg`** (54 micro-parts → 8 sorted compacted parts) | 1,027,941 | **14.8 s** | **120 MiB** |
+| **DuckDB `summary`** (org-wide, exact `COUNT(DISTINCT visitor_hash)` + P50/P95/P99) | 6,712,529 | **2,734 ms** | **120 MiB** (`0 B` idle DuckDB) |
+| **DuckDB `summary`** (`bench-static` service) | 5,082,000+ | **2,295 ms** | **120 MiB** |
+| **DuckDB `summary`** (`bench-api` service) | 1,630,000+ | **1,416 ms** | **120 MiB** |
+| **DuckDB `breakdown` (`GROUP BY route_key`)** | 5.08M / 1.63M | **1,947 ms / 1,477 ms** | **120 MiB** |
+| **DuckDB `timeseries` (5m buckets)** | 6,712,529 | **2,094 ms** | **120 MiB** |
+| **DuckDB `rows` (5xx filter, `LIMIT 5`)** | 6,712,529 | **1,060 ms** | **120 MiB** |
+
+### 6.3 Engine Kernel Limits & 5M-Row Ingest Microbenchmark (16-Core Local)
+
+To isolate Go engine and Parquet/DuckDB throughput from 2 vCPU VPS TLS saturation (16 logical cores, `darwin/arm64`, Go `1.27.4`, `duckdb v2.0.1`):
+
+| Component | Measured Result | Key Takeaway |
+|---|---|---|
+| **HLL Precision @ 5,000,000 UVs** | `p=10` (1 KiB): 3.49% err · `p=12` (4 KiB): 1.64% err · **`p=14` (16 KiB): 0.39% err** | `181.76M ops/s` (28 ms for 5M updates) |
+| **Edge Static Hot Cache** | Raw OFF: **103,331 QPS** · **HLL `p=14` + 100% Raw Parquet ON**: **104,109 QPS** (100,485 QPS @ `c=128`, 0 errs) | **~0% throughput penalty**; verified **100.00% capture** (`1,171,202` sent → `1,171,249` flushed rows, 15.9 B/row) |
+| **Edge Cache HIT / Dynamic Proxy (+ 100% Raw ON)** | Cache HIT: **102,491 QPS** · Reverse Proxy: **47,010 QPS** (`c=128`, 0 errs) | Lock contention eliminated on high-core hosts |
+| **5,000,000-Row Zstd Parquet Encode** | **2.072 s (`2.41M rows/s`)**, **23.99 MiB** (**5.0 B/row**) | **67.8× smaller than JSON**; DuckDB queries over 5M rows: `summary` **240 ms**, `breakdown` **223 ms**, `timeseries` **180 ms**, `rows (5xx)` **124 ms** |
+| **Encrypted `CompactOrg` (`GOMEMLIMIT=128MiB`, 1M rows)** | `708k rows/s` ingest · `611k rows/s` compact · **75.8 MiB peak Go heap** | Sorting by `(service_id, host, at_ns)` cut encrypted DuckDB `summary` **2.34×** (`204 ms → 87 ms`) |
+
+### 6.4 Real-Host Bugs Caught & Fixed During `v0.5.8` Load Testing
+
+1. **Linux glibc vs musl DuckDB CLI binary**: Official `duckdb-cli-linux-amd64-musl.tar.gz` dynamically links `/lib/ld-musl-x86_64.so.1` and failed with `ENOENT` on Debian/Ubuntu glibc hosts. Fixed by auto-detecting the host ELF dynamic linker, pinning verified SHA-256 digests for all 6 glibc/musl/macOS targets, scoping install directories by ABI, and running `--version` self-checks before atomic activation.
+2. **Compaction heap spikes under `GOMEMLIMIT=128MiB`**: Batching `500,000` rows per sort group spiked panel RAM to `443.5 MiB` locally (`344 MiB` on `ctl`). Lowering `maxCompactionBatchRows` to `131,072` (2 full 65,536-row RowGroups) cut peak compaction heap by **83%** (`75.8 MiB` local / `120 MiB` live on `ctl`).
+3. **7M-row service-delete purge stall**: Deleting an ephemeral service with 7.04M existing cold rows timed out the 15 s inline purge scan, leaving a `PendingPurge` entry that forced `StagePartitionsForQuery` to rewrite every partition in Go (~40 s per query). Fixed with fail-closed Parquet RowGroup `ColumnIndex`/`Statistics` min/max pruning (skipping untouched partitions in `< 1 ms`) plus a deduplicated async background flush retry.

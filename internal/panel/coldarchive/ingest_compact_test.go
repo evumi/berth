@@ -368,3 +368,112 @@ func TestCompactOrgAndStagePartitionsForQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestParquetMayContainPurgePruningAndFailClosed(t *testing.T) {
+	dir := t.TempDir()
+
+	// Multi-row-group sorted edge events: RG0 has svc_alpha, RG1 has svc_zeta.
+	edgePath := filepath.Join(dir, "edge.parquet")
+	if _, _, _, err := writeParquetFileWithRowGroup[EdgeEventRow](edgePath, nil, 2, func(yield func(EdgeEventRow) error) error {
+		rows := []EdgeEventRow{
+			{OrgID: "org_a", ServiceID: "svc_alpha", AtNS: 1, RequestID: "r1", Status: 200},
+			{OrgID: "org_a", ServiceID: "svc_alpha", AtNS: 2, RequestID: "r2", Status: 200},
+			{OrgID: "org_a", ServiceID: "svc_zeta", AtNS: 3, RequestID: "r3", Status: 200},
+			{OrgID: "org_a", ServiceID: "svc_zeta", AtNS: 4, RequestID: "r4", Status: 200},
+		}
+		for _, r := range rows {
+			if err := yield(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if parquetMayContainPurge(edgePath, DatasetEdgeEvents, newPurgeMatcher(nil)) {
+		t.Fatal("empty matcher must return false")
+	}
+	if parquetMayContainPurge(edgePath, DatasetEdgeEvents, newPurgeMatcher([]PendingPurge{{ProjectID: "prj_a"}})) {
+		t.Fatal("project-only purge must return false for edge-events")
+	}
+	for _, miss := range []string{"svc_000", "svc_mid", "svc_zzz"} {
+		if parquetMayContainPurge(edgePath, DatasetEdgeEvents, newPurgeMatcher([]PendingPurge{{ServiceID: miss}})) {
+			t.Fatalf("expected disjoint edge service %q to be pruned via RowGroup metadata", miss)
+		}
+	}
+	for _, hit := range []string{"svc_alpha", "svc_zeta"} {
+		if !parquetMayContainPurge(edgePath, DatasetEdgeEvents, newPurgeMatcher([]PendingPurge{{ServiceID: hit}})) {
+			t.Fatalf("expected present edge service %q NOT to be pruned", hit)
+		}
+	}
+
+	// WAF events check both service_id and project_id.
+	wafPath := filepath.Join(dir, "waf.parquet")
+	if _, _, _, err := writeParquetFile[WAFEventRow](wafPath, nil, func(yield func(WAFEventRow) error) error {
+		return yield(WAFEventRow{
+			OrgID:     "org_a",
+			ProjectID: "prj_keep",
+			ServiceID: "svc_keep",
+			EventID:   "evt_1",
+			AtNS:      1,
+			Action:    "block",
+			Count:     1,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if parquetMayContainPurge(wafPath, DatasetWAFEvents, newPurgeMatcher([]PendingPurge{{ServiceID: "svc_other", ProjectID: "prj_other"}})) {
+		t.Fatal("expected disjoint WAF service+project to be pruned")
+	}
+	if !parquetMayContainPurge(wafPath, DatasetWAFEvents, newPurgeMatcher([]PendingPurge{{ProjectID: "prj_keep"}})) {
+		t.Fatal("expected matching WAF project_id NOT to be pruned")
+	}
+	if !parquetMayContainPurge(wafPath, DatasetWAFEvents, newPurgeMatcher([]PendingPurge{{ServiceID: "svc_keep"}})) {
+		t.Fatal("expected matching WAF service_id NOT to be pruned")
+	}
+
+	// Fail-closed guarantees: OTel traces (nested spans_json) and unreadable/corrupt paths.
+	if !parquetMayContainPurge(edgePath, DatasetOTelTraces, newPurgeMatcher([]PendingPurge{{ServiceID: "svc_zzz"}})) {
+		t.Fatal("OTel traces must fail closed")
+	}
+	if !parquetMayContainPurge(filepath.Join(dir, "missing.parquet"), DatasetEdgeEvents, newPurgeMatcher([]PendingPurge{{ServiceID: "svc_zzz"}})) {
+		t.Fatal("missing parquet path must fail closed")
+	}
+
+	// End-to-end PurgeServiceCold + StagePartitionsForQuery preserves untouched partition and removes target.
+	ctx := context.Background()
+	now := time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)
+	_, telMgr, _, coldMgr, _ := setupColdEnv(t, now)
+	enableEdgeRawIngest(t, ctx, telMgr)
+
+	pKeep, err := coldMgr.IngestInlineBatch(ctx, "org_a", "acme", DatasetEdgeEvents, "2026-06-10", encodeEdgeRows(t, []EdgeEventRow{
+		{OrgID: "org_a", ServiceID: "svc_keep", AtNS: now.UnixNano(), RequestID: "r_keep", Status: 200},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coldMgr.IngestInlineBatch(ctx, "org_a", "acme", DatasetEdgeEvents, "2026-06-10", encodeEdgeRows(t, []EdgeEventRow{
+		{OrgID: "org_a", ServiceID: "svc_drop", AtNS: now.UnixNano(), RequestID: "r_drop", Status: 200},
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	// Purging a service not present in either partition keeps both intact and clears PendingPurges.
+	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_never_seen"); err != nil {
+		t.Fatalf("PurgeServiceCold(absent): %v", err)
+	}
+	parts, err := coldMgr.ListOrgPartitions(ctx, "org_a", "acme", DatasetEdgeEvents)
+	if err != nil || len(parts) != 2 {
+		t.Fatalf("expected 2 partitions after absent purge, got %d err=%v", len(parts), err)
+	}
+
+	// Purging svc_drop deletes only svc_drop's partition and leaves pKeep untouched (same Part & SHA256).
+	if err := coldMgr.PurgeServiceCold(ctx, "org_a", "acme", "svc_drop"); err != nil {
+		t.Fatalf("PurgeServiceCold(svc_drop): %v", err)
+	}
+	parts, err = coldMgr.ListOrgPartitions(ctx, "org_a", "acme", DatasetEdgeEvents)
+	if err != nil || len(parts) != 1 || parts[0].Part != pKeep.Part || parts[0].SHA256 != pKeep.SHA256 {
+		t.Fatalf("expected untouched pKeep after svc_drop purge, got %+v err=%v", parts, err)
+	}
+}

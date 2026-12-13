@@ -720,7 +720,7 @@ func (m *Manager) StagePartitionsForQuery(ctx context.Context, orgID, orgSlug, d
 			}
 			finalPath := filepath.Join(dstDir, fmt.Sprintf("p-%05d.parquet", i))
 			keptRows := p.RowCount
-			if !pm.empty() {
+			if !pm.empty() && parquetMayContainPurge(rawPath, dataset, pm) {
 				n, ferr := filterPlainParquetFile(dataset, rawPath, finalPath, pm)
 				_ = os.Remove(rawPath)
 				if ferr != nil {

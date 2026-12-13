@@ -913,19 +913,23 @@ func (m *Manager) ExportPartition(ctx context.Context, orgID, orgSlug, dataset, 
 		if copyErr != nil {
 			return "", copyErr
 		}
-		filteredPath, err := allocatePrivateTempPath(tmpDir, "export-filt-*.parquet")
-		if err != nil {
-			return "", err
+		srcOutPath := rawPath
+		if parquetMayContainPurge(rawPath, dataset, pm) {
+			filteredPath, err := allocatePrivateTempPath(tmpDir, "export-filt-*.parquet")
+			if err != nil {
+				return "", err
+			}
+			defer os.Remove(filteredPath)
+			n, err := filterPlainParquetFile(dataset, rawPath, filteredPath, pm)
+			if err != nil {
+				return "", err
+			}
+			if n == 0 {
+				return "", ErrPartitionFilteredEmpty
+			}
+			srcOutPath = filteredPath
 		}
-		defer os.Remove(filteredPath)
-		n, err := filterPlainParquetFile(dataset, rawPath, filteredPath, pm)
-		if err != nil {
-			return "", err
-		}
-		if n == 0 {
-			return "", ErrPartitionFilteredEmpty
-		}
-		f, err := os.Open(filteredPath)
+		f, err := os.Open(srcOutPath)
 		if err != nil {
 			return "", err
 		}

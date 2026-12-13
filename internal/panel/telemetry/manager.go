@@ -120,6 +120,8 @@ type Manager struct {
 	mu                sync.RWMutex
 	cold              ColdArchiveHook
 	onSettingsChanged func(context.Context, core.TelemetryPlatform)
+	runCtx            context.Context
+	purgeFlushing     map[string]bool
 }
 
 // NewManager constructs a telemetry Manager.
@@ -485,6 +487,7 @@ func (m *Manager) PurgeService(ctx context.Context, orgID, serviceID string) err
 		defer cancel()
 		if err := cold.PurgeServiceCold(coldCtx, orgID, slug, serviceID); err != nil {
 			m.cfg.Log.Warn("purge cold archive service data (durable retry queued)", "org", slug, "service", serviceID, "err", err)
+			m.scheduleColdPurgeFlush(orgID, slug)
 			errs = append(errs, err)
 		}
 	}
@@ -521,6 +524,7 @@ func (m *Manager) PurgeProject(ctx context.Context, orgID, projectID string, ser
 		defer cancel()
 		if err := cold.PurgeProjectCold(coldCtx, orgID, slug, projectID, svcs); err != nil {
 			m.cfg.Log.Warn("purge cold archive project data (durable retry queued)", "org", slug, "project", projectID, "err", err)
+			m.scheduleColdPurgeFlush(orgID, slug)
 			errs = append(errs, err)
 		}
 	}
@@ -581,12 +585,23 @@ func (m *Manager) PrepareBackup(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// Run performs startup backfill from legacy main-store tables, then runs periodic
-// rollup / seal / prune / cold-archive sweeps until ctx is cancelled.
+// Run performs startup backfill from legacy main-store tables, drains any persisted cold
+// archive pending purges, then runs periodic rollup / seal / prune / cold-archive sweeps
+// until ctx is cancelled.
 func (m *Manager) Run(ctx context.Context) {
+	m.mu.Lock()
+	m.runCtx = ctx
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.runCtx = nil
+		m.mu.Unlock()
+	}()
+
 	if err := m.BackfillFromMainStore(ctx); err != nil {
 		m.cfg.Log.Warn("telemetry startup backfill failed; dual-read stays active", "err", err)
 	}
+	m.flushPendingColdPurgesAll(ctx)
 	tick := time.NewTicker(m.cfg.SweepInterval)
 	defer tick.Stop()
 	for {
@@ -597,6 +612,60 @@ func (m *Manager) Run(ctx context.Context) {
 			m.SweepAll(ctx)
 		}
 	}
+}
+
+func (m *Manager) flushPendingColdPurgesAll(ctx context.Context) {
+	cold := m.coldHook()
+	if cold == nil || m.cfg.MainStore == nil {
+		return
+	}
+	orgs, err := m.cfg.MainStore.System().ListOrgs(ctx)
+	if err != nil {
+		return
+	}
+	for _, o := range orgs {
+		if ctx.Err() != nil {
+			return
+		}
+		if ValidateOrgSlug(o.Slug) != nil {
+			continue
+		}
+		if err := cold.FlushOrgPendingPurges(ctx, o.ID, o.Slug); err != nil {
+			m.cfg.Log.Warn("telemetry startup flush pending cold purges failed", "org", o.Slug, "err", err)
+		}
+	}
+}
+
+func (m *Manager) scheduleColdPurgeFlush(orgID, slug string) {
+	m.mu.Lock()
+	cold := m.cold
+	runCtx := m.runCtx
+	if cold == nil || runCtx == nil || runCtx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	if m.purgeFlushing == nil {
+		m.purgeFlushing = make(map[string]bool)
+	}
+	if m.purgeFlushing[orgID] {
+		m.mu.Unlock()
+		return
+	}
+	m.purgeFlushing[orgID] = true
+	m.mu.Unlock()
+
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.purgeFlushing, orgID)
+			m.mu.Unlock()
+		}()
+		flushCtx, cancel := context.WithTimeout(runCtx, 5*time.Minute)
+		defer cancel()
+		if err := cold.FlushOrgPendingPurges(flushCtx, orgID, slug); err != nil {
+			m.cfg.Log.Warn("async cold archive pending purge flush failed", "org", slug, "err", err)
+		}
+	}()
 }
 
 // SweepAll runs rollup, cold archive, sealing, hot prune, and 3-year warm expiry across
