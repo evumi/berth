@@ -363,6 +363,7 @@ export function OTelRedDashboard({
                 aria-label={t.rangeLabel}
                 value={range}
                 onChange={onRangeChange}
+                overflowAfter="90d"
                 options={OTEL_RANGES.map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
               />
             </div>

@@ -94,6 +94,7 @@ export const zh = {
     yes: '是',
     no: '否',
     learnMore: '了解更多',
+    more: '更多',
     justNow: '刚刚',
     ago: (s: string) => `${s}前`,
     minutes: (n: number) => `${n} 分钟`,
