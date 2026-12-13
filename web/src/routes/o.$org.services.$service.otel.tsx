@@ -116,6 +116,7 @@ function ServiceOTelPage() {
               aria-label={ot.explorer.rangeLabel}
               value={range}
               onChange={setRange}
+              overflowAfter="90d"
               options={OTEL_RANGES.map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
             />
           </div>

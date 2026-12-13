@@ -219,6 +219,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
                   aria-label={telT.wafTrendTitle}
                   value={trendRange}
                   onChange={setTrendRange}
+                  overflowAfter="90d"
                   options={(['7d', '30d', '90d', '180d', '1y', '3y'] as const).map((r) => ({
                     value: r,
                     label: T.edgeTraffic.ranges[r] ?? T.metrics.range[r as keyof typeof T.metrics.range] ?? r,
