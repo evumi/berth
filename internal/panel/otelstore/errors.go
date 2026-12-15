@@ -19,7 +19,8 @@ import (
 const (
 	maxSampleMessageBytes    = 2 << 10  // 2 KiB
 	maxSampleStacktraceBytes = 16 << 10 // 16 KiB
-	maxSampleAttrsBytes      = 2 << 10  // 2 KiB
+	maxSampleAttrsBytes      = 6 << 10  // 6 KiB (accommodates sanitized breadcrumbs JSON)
+	maxBreadcrumbsAttrBytes  = 3 << 10  // 3 KiB
 	maxSampleRouteBytes      = 256
 	hourMS                   = int64(3_600_000)
 	minuteMS                 = int64(60_000)
@@ -137,6 +138,14 @@ func bundlesHaveErrorCandidates(bundles []otelwire.TraceBundle) bool {
 func upsertErrorEventsForTrace(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, insertedSpans []otelwire.SpanWire, summaryInserted bool, now time.Time) error {
 	events := extractErrorEvents(orgID, tb, insertedSpans, summaryInserted, now)
 	for _, ev := range events {
+		if ev.stacktrace != "" && (ev.commitSHA != "" || ev.deploymentID != "") {
+			rels := []string{ev.commitSHA, ev.deploymentID}
+			if sym, n := SymbolicateStacktrace(ev.stacktrace, func(fp string) *SourceMap {
+				return lookupSourceMapInTx(ctx, tx, ev.orgID, ev.serviceID, rels, fp)
+			}); n > 0 {
+				ev.stacktrace = truncateUTF8(sym, maxSampleStacktraceBytes)
+			}
+		}
 		if err := upsertExtractedError(ctx, tx, ev, now); err != nil {
 			return err
 		}
@@ -408,7 +417,11 @@ func buildSampleAttrsJSON(spanAttrs, eventAttrs map[string]string) string {
 		if k == "" || v == "" {
 			continue
 		}
-		merged[k] = truncateUTF8(v, 256)
+		lim := 256
+		if k == "berth.breadcrumbs" {
+			lim = maxBreadcrumbsAttrBytes
+		}
+		merged[k] = truncateUTF8(v, lim)
 	}
 	for k, v := range eventAttrs {
 		if k == "" || v == "" || k == "exception.stacktrace" || k == "exception.message" || k == "exception.type" {

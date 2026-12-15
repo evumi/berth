@@ -15,6 +15,8 @@ import { geoText } from './geo'
 import { ingressText } from './ingress'
 import { nodeChartText } from './node-charts-text'
 import { orgVariablesEn, orgVariablesEs, orgVariablesJa, orgVariablesZh } from './org-variables-text'
+import { otelSentryText } from './otel-sentry'
+import { scaleToZeroText } from './scale-to-zero'
 import { statusPageText } from './status-pages'
 import { telemetryText } from './telemetry'
 import { transferText } from './transfer'
@@ -48,6 +50,8 @@ const DOMAIN_MODULES: readonly { name: string; map: Record<Lang, unknown>; allow
   { name: 'ingress', map: ingressText },
   { name: 'node-charts-text', map: { zh: nodeChartText('zh'), en: nodeChartText('en'), ja: nodeChartText('ja'), es: nodeChartText('es') } },
   { name: 'org-variables-text', map: { zh: orgVariablesZh, en: orgVariablesEn, ja: orgVariablesJa, es: orgVariablesEs } },
+  { name: 'otel-sentry', map: otelSentryText },
+  { name: 'scale-to-zero', map: scaleToZeroText },
   { name: 'status-pages', map: statusPageText },
   { name: 'telemetry', map: telemetryText },
   { name: 'transfer', map: transferText },

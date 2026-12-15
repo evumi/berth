@@ -615,3 +615,40 @@ type OTelErrorIssueList struct {
 	Counts OTelErrorCounts  `json:"counts"`
 	Next   string           `json:"next"`
 }
+
+// OTelSentryKey holds the Sentry-compatible ingestion credentials for one (service, environment).
+// Official Sentry SDKs require a numeric project_id at the tail of the DSN path.
+type OTelSentryKey struct {
+	ProjectNum    int64     `json:"project_num"`
+	OrgID         string    `json:"org_id"`
+	ProjectID     string    `json:"project_id"`
+	ServiceID     string    `json:"service_id"`
+	EnvironmentID string    `json:"environment_id"`
+	PublicKey     string    `json:"-"` // never serialized by default; exposed only in OTelSentryDSNView
+	CreatedBy     string    `json:"created_by,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// OTelSentryDSNView is returned by the Sentry DSN management endpoints.
+type OTelSentryDSNView struct {
+	Enabled       bool       `json:"enabled"`
+	ProjectNum    int64      `json:"project_num,omitempty"`
+	DSN           string     `json:"dsn,omitempty"`
+	DSNMasked     string     `json:"dsn_masked,omitempty"`
+	KeyLast4      string     `json:"key_last4,omitempty"`
+	IngestURL     string     `json:"ingest_url,omitempty"`
+	EnvironmentID string     `json:"environment_id,omitempty"`
+	CreatedAt     *time.Time `json:"created_at,omitempty"`
+}
+
+// OTelSourceMapMeta describes one uploaded Source Map v3 artifact stored in per-org otelstore.
+type OTelSourceMapMeta struct {
+	ID           string    `json:"id"`
+	ServiceID    string    `json:"service_id"`
+	Release      string    `json:"release"`
+	DeploymentID string    `json:"deployment_id,omitempty"`
+	FilePath     string    `json:"file_path"`
+	SizeBytes    int64     `json:"size_bytes"`
+	UploadedBy   string    `json:"uploaded_by,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}

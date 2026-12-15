@@ -172,6 +172,10 @@ type Input struct {
 	// hostnames with no routed instance go to the panel, which shows a wake page (and wakes
 	// the environment when it is asleep).
 	Sleeping map[string]bool
+	// SleepingServices are ids of Scale-to-Zero services whose production containers are
+	// sleeping or waking: their production hostnames with no routed instance go to the panel's
+	// auto-wake handler (EdgeHost.AutoWake = true) instead of the not-ready page.
+	SleepingServices map[string]bool
 	// Edge lists the domains that go through the ingress nodes' edge proxy (preview protection
 	// and toolbar); nil: none.
 	Edge *EdgeInput
@@ -988,6 +992,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 					}
 					h.WafProfileJson, _ = json.Marshal(prof)
 				}
+				if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
+					h.AttackModeJson, _ = json.Marshal(eh.AttackMode)
+				}
 				if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
 				}
@@ -1077,6 +1084,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				}
 				h.WafProfileJson, _ = json.Marshal(prof)
 			}
+			if eh.AttackMode != nil && (eh.AttackMode.Enabled || eh.AttackMode.AutoTriggerRPS > 0) {
+				h.AttackModeJson, _ = json.Marshal(eh.AttackMode)
+			}
 			if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 				h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
 			}
@@ -1084,11 +1094,12 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				h.OtelRumJson, _ = json.Marshal(eh.OTelRUM)
 			}
 			h.Redirects = edgeRedirectsPB(eh.Redirects)
+			svcAutoWake := !in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID]
 			switch {
-			case !live && in.Sleeping[dm.EnvironmentID]:
+			case !live && (in.Sleeping[dm.EnvironmentID] || svcAutoWake):
 				// The wake page is the panel's; the gate still applies.
 				name = WakeRouterPrefix + safe(dm.ID)
-				h.Wake, h.Toolbar, h.Analytics, h.OtelRumJson, h.Redirects = true, false, nil, nil, nil
+				h.Wake, h.AutoWake, h.Toolbar, h.Analytics, h.OtelRumJson, h.Redirects = true, svcAutoWake, false, nil, nil, nil
 				wake := opt.PanelBackend
 				if opt.PanelRelay {
 					wake = PanelRelayURLToken
@@ -1128,7 +1139,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			d.HTTP.Routers[name] = r
 			continue
 		}
-		if !live && in.Sleeping[dm.EnvironmentID] {
+		if !live && (in.Sleeping[dm.EnvironmentID] || (!in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID])) {
 			d.HTTP.Routers[WakeRouterPrefix+safe(dm.ID)] = router{
 				EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{},
 				Middlewares: []string{compressMiddleware},

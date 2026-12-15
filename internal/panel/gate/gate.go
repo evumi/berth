@@ -59,9 +59,10 @@ type Config struct {
 
 // Gate implements the authorize endpoint, share link signing and routing's EdgeSource.
 type Gate struct {
-	c      Config
-	saltMu sync.Mutex
-	salts  map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
+	c       Config
+	saltMu  sync.Mutex
+	salts   map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
+	powKeys map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + yesterday, memory only)
 }
 
 // visitorSalts returns the current and next UTC days' random 32-byte keys, kept strictly in
@@ -92,6 +93,35 @@ func (g *Gate) visitorSalts() (day string, salt []byte, nextDay string, nextSalt
 		return append([]byte(nil), buf...)
 	}
 	return day, ensure(day), nextDay, ensure(nextDay)
+}
+
+// attackModeKeys returns today's and yesterday's in-memory 32-byte HMAC keys shared across
+// ingress nodes so Attack Mode PoW clearance cookies verify seamlessly across nodes and UTC midnight.
+func (g *Gate) attackModeKeys() (cur, prev []byte) {
+	now := g.c.Now().UTC()
+	today := now.Format("2006-01-02")
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+
+	g.saltMu.Lock()
+	defer g.saltMu.Unlock()
+	if g.powKeys == nil {
+		g.powKeys = map[string][]byte{}
+	}
+	for k := range g.powKeys {
+		if k < yesterday {
+			delete(g.powKeys, k)
+		}
+	}
+	ensure := func(k string) []byte {
+		if b := g.powKeys[k]; len(b) == 32 {
+			return append([]byte(nil), b...)
+		}
+		buf := make([]byte, 32)
+		_, _ = rand.Read(buf)
+		g.powKeys[k] = buf
+		return append([]byte(nil), buf...)
+	}
+	return ensure(today), ensure(yesterday)
 }
 
 // New returns a Gate.

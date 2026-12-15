@@ -44,6 +44,10 @@ type EdgeInput struct {
 	VisitorSaltDay     string
 	NextVisitorSalt    []byte
 	NextVisitorSaltDay string
+	// PowKey and PrevPowKey are daily-rotated 32-byte HMAC keys shared across ingress nodes
+	// for Edge Proof-of-Work Attack Mode clearance cookies and challenges.
+	PowKey     []byte
+	PrevPowKey []byte
 }
 
 // EdgePurge is one manual cache purge: a host and an optional path prefix.
@@ -53,9 +57,10 @@ type EdgePurge struct {
 
 // EdgeHost is one domain's edge settings.
 type EdgeHost struct {
-	Geo    *core.GeoProfile
-	Script *core.ScriptProfile
-	WAF    *core.WAFProfile
+	Geo        *core.GeoProfile
+	Script     *core.ScriptProfile
+	WAF        *core.WAFProfile
+	AttackMode *core.AttackModeProfile
 	// Analytics is set for production domains of services bound to Evumi in host mode. It is
 	// not fail-closed: a host without an edge still serves its app, just without the script.
 	Analytics *core.AnalyticsProfile
@@ -194,6 +199,12 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 	if len(in.NextVisitorSalt) > 0 && in.NextVisitorSaltDay != "" {
 		ae.NextVisitorSalt = append([]byte(nil), in.NextVisitorSalt...)
 		ae.NextVisitorSaltDay = in.NextVisitorSaltDay
+	}
+	if len(in.PowKey) > 0 {
+		ae.PowKey = append([]byte(nil), in.PowKey...)
+	}
+	if len(in.PrevPowKey) > 0 {
+		ae.PrevPowKey = append([]byte(nil), in.PrevPowKey...)
 	}
 	return ae
 }

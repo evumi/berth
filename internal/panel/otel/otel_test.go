@@ -179,6 +179,26 @@ func (f *fakeTelemetry) QueryErrorSpike(_ context.Context, _, _, _, _ string, _,
 	return otelstore.ErrorSpikeSummary{}, nil
 }
 
+func (f *fakeTelemetry) IngestExternalErrors(_ context.Context, _, _ string, events []otelstore.ExternalErrorInput, _ time.Time) (int, error) {
+	return len(events), nil
+}
+
+func (f *fakeTelemetry) PutSourceMap(_ context.Context, _, _, serviceID, release, deploymentID, filePath, uploadedBy string, rawMap []byte, now time.Time) (*core.OTelSourceMapMeta, error) {
+	return &core.OTelSourceMapMeta{ID: "smap_fake", ServiceID: serviceID, Release: release, DeploymentID: deploymentID, FilePath: filePath, SizeBytes: int64(len(rawMap)), UploadedBy: uploadedBy, CreatedAt: now}, nil
+}
+
+func (f *fakeTelemetry) ListSourceMaps(_ context.Context, _, _, _, _ string) ([]core.OTelSourceMapMeta, error) {
+	return []core.OTelSourceMapMeta{}, nil
+}
+
+func (f *fakeTelemetry) DeleteSourceMap(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
+
+func (f *fakeTelemetry) LookupSourceMap(_ context.Context, _, _, _ string, _ []string, _ string) (*otelstore.SourceMap, error) {
+	return nil, nil
+}
+
 func (f *fakeTelemetry) OrgUsage(_ context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (core.OTelOrgStorageUsage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

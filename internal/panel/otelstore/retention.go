@@ -225,6 +225,7 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			}
 		}
 		_, _ = tdb.ExecContext(ctx, `DELETE FROM acked_batches WHERE acked_at < ?`, now.Add(-ackRetention).Unix())
+		pruneExpiredSourceMaps(ctx, tdb, errorCutoffMS)
 	}
 
 	var deletedMetrics int64

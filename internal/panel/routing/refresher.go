@@ -315,6 +315,29 @@ func (r *Refresher) inputWithNodes(ctx context.Context) (Input, []core.Node, err
 	if err != nil {
 		return Input{}, nil, err
 	}
+	sleepingServices := map[string]bool{}
+	for _, sv := range services {
+		if sv.Deleting || sv.Paused {
+			continue
+		}
+		if sv.Sleeping {
+			sleepingServices[sv.ID] = true
+			continue
+		}
+		if sv.ScaleToZeroActive() {
+			// Also route waking Scale-to-Zero services (already deployed once, 0 healthy instances)
+			// to the auto-wake page instead of flashing a 503 DeploymentNotReady page.
+			for _, dm := range domains {
+				if dm.ServiceID != sv.ID || previews[dm.EnvironmentID] {
+					continue
+				}
+				if live, lerr := r.store.Org(sv.OrgID).LiveDeployment(ctx, sv.ID, dm.EnvironmentID); lerr == nil && live != nil && live.Image != "" {
+					sleepingServices[sv.ID] = true
+				}
+				break
+			}
+		}
+	}
 	statusHosts, err := sys.StatusPageCustomDomains(ctx)
 	if err != nil {
 		return Input{}, nil, fmt.Errorf("load status page domains: %w", err)
@@ -326,7 +349,7 @@ func (r *Refresher) inputWithNodes(ctx context.Context) (Input, []core.Node, err
 	sandboxRoutes = slices.DeleteFunc(sandboxRoutes, func(sr core.SandboxPreviewRoute) bool {
 		return sr.NodeID != "" && outOfService[sr.NodeID]
 	})
-	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews, StatusPageHosts: statusHosts, SandboxPreviewRoutes: sandboxRoutes}
+	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, SleepingServices: sleepingServices, Previews: previews, StatusPageHosts: statusHosts, SandboxPreviewRoutes: sandboxRoutes}
 	r.sandboxDataMu.RLock()
 	sbxDomain := r.sandboxDataDomain
 	sbxPorts := r.sandboxDataPorts

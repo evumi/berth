@@ -10,6 +10,7 @@ import { ColdArchivePanel } from '@/components/cold-archive-panel'
 import { Segmented } from '@/components/common'
 import { OTelErrorTrackingView } from '@/components/otel-errors'
 import { OTelRedDashboard, OTelTraceExplorer } from '@/components/otel-explorer'
+import { ServiceSentrySourceMapsPanel } from '@/components/otel-sentry'
 import { useServiceEnv } from '@/components/service-ctx'
 import { useMe } from '@/components/shell'
 import { Button } from '@/components/ui/button'
@@ -124,15 +125,23 @@ function ServiceOTelPage() {
       </div>
 
       {tab === 'errors' ? (
-        <OTelErrorTrackingView
-          org={org}
-          scope="service"
-          projectId={svc.project_id}
-          serviceId={svc.id}
-          environmentId={env.id}
-          initialIssueId={search.issue}
-          onIssueSelect={handleIssueSelect}
-        />
+        <>
+          <OTelErrorTrackingView
+            org={org}
+            scope="service"
+            projectId={svc.project_id}
+            serviceId={svc.id}
+            environmentId={env.id}
+            initialIssueId={search.issue}
+            onIssueSelect={handleIssueSelect}
+          />
+          <ServiceSentrySourceMapsPanel
+            org={org}
+            projectId={svc.project_id}
+            serviceId={svc.id}
+            environmentId={env.id}
+          />
+        </>
       ) : (
         <>
           <OTelRedDashboard

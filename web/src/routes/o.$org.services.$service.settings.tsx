@@ -1,4 +1,5 @@
 import { ServiceReplicas } from '@/components/autoscale'
+import { ScaleToZeroCard } from '@/components/scale-to-zero'
 import { ServiceGeoSettings } from '@/components/geo-settings'
 import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
@@ -641,6 +642,7 @@ function SettingsTab() {
                 </div>
               </SettingsCard>
             ))}
+            {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <ScaleToZeroCard org={org} svc={svc} canWrite={canWrite} />}
             {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
             {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
             {tabMounted('resources') && me.platform_admin && ownVolumes(svc).length > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}

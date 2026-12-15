@@ -148,6 +148,10 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
 
   const envRow = (key: 'production' | 'previews') => {
     const env = draft[key], update = (p: Partial<WAFEnvironment>) => setDraft(s => ({ ...s, [key]: { ...s[key], ...p } }))
+    const am = env.attack_mode ?? { enabled: false, difficulty: 18, ttl_minutes: 30, auto_trigger_rps: 0, bypass_paths: [] }
+    const updateAM = (p: Partial<NonNullable<WAFEnvironment['attack_mode']>>) =>
+      update({ attack_mode: { enabled: am.enabled, difficulty: am.difficulty ?? 18, ttl_minutes: am.ttl_minutes ?? 30, auto_trigger_rps: am.auto_trigger_rps ?? 0, bypass_paths: am.bypass_paths ?? [], ...p } })
+    const showAMConfig = !!am.enabled || (am.auto_trigger_rps ?? 0) > 0
     return <div key={key} className="flex flex-col gap-4 py-4 first:pt-0">
       <SwitchRow id={`waf-${key}`} label={key === 'production' ? t.production : t.previews} checked={env.enabled} disabled={!writable || !view.platform_enabled} onChange={enabled => update({ enabled })} />
       <div className="grid gap-3 sm:grid-cols-3">
@@ -156,6 +160,55 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
         <Choice label={t.failMode} value={env.fail_mode} disabled={!writable} onChange={v => update({ fail_mode: v as WAFEnvironment['fail_mode'] })}><option value="inherit">{t.inherit}</option><option value="open">{t.allow}</option><option value="closed">{t.reject}</option></Choice>
       </div>
       <SwitchRow id={`waf-${key}-response`} label={t.responseHeaders} hint={t.responseHeadersHint} checked={env.response_headers} disabled={!writable} onChange={response_headers => update({ response_headers })} />
+      <SwitchRow id={`waf-${key}-attack`} label={t.attackMode} hint={t.attackModeHint} checked={!!am.enabled} disabled={!writable} onChange={enabled => updateAM({ enabled })} />
+      <div className="grid gap-3 rounded-lg border border-border-light bg-fill-weak p-3.5 sm:grid-cols-2">
+        <Field label={t.attackAutoRps} htmlFor={`waf-${key}-attack-rps`} hint={t.attackAutoRpsHint}>
+          <Input
+            id={`waf-${key}-attack-rps`}
+            type="number"
+            min={0}
+            max={100000}
+            disabled={!writable}
+            className="font-mono"
+            value={String(am.auto_trigger_rps ?? 0)}
+            onChange={e => {
+              const raw = Math.trunc(Number(e.target.value) || 0)
+              updateAM({ auto_trigger_rps: raw <= 0 ? 0 : Math.max(10, Math.min(100000, raw)) })
+            }}
+          />
+        </Field>
+        {showAMConfig && (
+          <Choice label={t.attackDifficulty} value={String(am.difficulty ?? 18)} disabled={!writable} onChange={v => updateAM({ difficulty: Number(v) })}>
+            {[14, 16, 18, 20, 22].map(bits => <option key={bits} value={bits}>{bits} bits</option>)}
+          </Choice>
+        )}
+        {showAMConfig && (
+          <Field label={t.attackTtl} htmlFor={`waf-${key}-attack-ttl`}>
+            <Input
+              id={`waf-${key}-attack-ttl`}
+              type="number"
+              min={5}
+              max={1440}
+              disabled={!writable}
+              className="font-mono"
+              value={String(am.ttl_minutes ?? 30)}
+              onChange={e => updateAM({ ttl_minutes: Math.max(5, Math.min(1440, Number(e.target.value) || 30)) })}
+            />
+          </Field>
+        )}
+        {showAMConfig && (
+          <Field label={t.attackBypass} htmlFor={`waf-${key}-attack-bypass`} hint={t.attackBypassHint}>
+            <Input
+              id={`waf-${key}-attack-bypass`}
+              disabled={!writable}
+              className="font-mono"
+              placeholder="/healthz, /api/webhooks/"
+              value={(am.bypass_paths ?? []).join(', ')}
+              onChange={e => updateAM({ bypass_paths: e.target.value.split(',').map(s => s.trim()).filter(Boolean) })}
+            />
+          </Field>
+        )}
+      </div>
       {env.fail_mode === 'closed' && <Callout tone="warn">{t.failClosedWarn}</Callout>}
     </div>
   }
@@ -166,7 +219,13 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
       <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
         {!view.platform_enabled && <Callout>{t.platformOff}</Callout>}
         {view.rules_warning && <Callout tone="warn">{view.rules_warning}</Callout>}
+        {view.pow_warning && <Callout tone="warn">{view.pow_warning}</Callout>}
         {view.routes_warning && <Callout tone="warn">{view.routes_warning}</Callout>}
+        {view.pow_stats && (view.pow_stats.issued > 0 || view.pow_stats.blocked_non_browser > 0 || view.pow_stats.auto_triggered > 0 || view.effective_attack_mode?.production || view.effective_attack_mode?.previews) && (
+          <p className="font-desc text-xs tabular-nums text-description" data-testid="waf-pow-stats">
+            {t.attackStats(view.pow_stats)}
+          </p>
+        )}
         <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
           <Segmented aria-label={t.views.label} value={tab} onChange={setTab} options={[
             { value: 'protection', label: t.views.protection },

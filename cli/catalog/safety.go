@@ -57,6 +57,8 @@ var destructivePosts = map[string]bool{
 	"deployment reject":            true, // cancels the held release
 	"service scale-now":            true, // a lower count stops instances
 	"service pause":                true, // takes the service offline
+	"service sleep":                true, // scales production containers down to zero until next request
+	"otel sentry-dsn-create":       true, // rotates any existing Sentry public key
 	"domain dns-auto":              true, // writes or deletes records in the organization's DNS zone
 	"cron run-cancel":              true,
 	"queue dlq-purge":              true,

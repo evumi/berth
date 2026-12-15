@@ -46,6 +46,25 @@ const zh = {
   renamedTo: (s: string) => `新名称 ${s}`,
   changes: (s: string) => `差异：${s}`,
   warnings: '导入提示',
+  sourceFormat: '来源格式',
+  sourceFormatHint: '支持直接导入 Berth 导出文件，或从其他平台配置自动转换为可移植格式。',
+  formats: {
+    berth: 'Berth 导出（默认）',
+    auto: '自动识别格式',
+    coolify: 'Coolify',
+    dokploy: 'Dokploy',
+    caprover: 'CapRover',
+    vercel: 'Vercel (vercel.json)',
+    railway: 'Railway (railway.json / .toml)',
+    render: 'Render (render.yaml)',
+    fly: 'Fly.io (fly.toml)',
+    heroku: 'Heroku (app.json / Procfile)',
+    compose: 'Docker Compose',
+  },
+  projectName: '目标项目名称（可选）',
+  projectNamePlaceholder: '留空则按配置文件名称生成',
+  projectNameHint: '仅在导入外部平台格式时使用。明文环境变量值会被安全剔除，请在导入后单独填写。',
+  detectedFormat: (fmt: string) => `识别来源格式：${fmt}`,
 }
 
 const en: typeof zh = {
@@ -93,6 +112,25 @@ const en: typeof zh = {
   renamedTo: (s) => `as ${s}`,
   changes: (s) => `Differs in: ${s}`,
   warnings: 'Import notes',
+  sourceFormat: 'Source format',
+  sourceFormatHint: 'Import a native Berth export, or convert configs from Coolify, Dokploy, CapRover, Vercel, or Docker Compose.',
+  formats: {
+    berth: 'Berth export (default)',
+    auto: 'Auto-detect format',
+    coolify: 'Coolify',
+    dokploy: 'Dokploy',
+    caprover: 'CapRover',
+    vercel: 'Vercel (vercel.json)',
+    railway: 'Railway (railway.json / .toml)',
+    render: 'Render (render.yaml)',
+    fly: 'Fly.io (fly.toml)',
+    heroku: 'Heroku (app.json / Procfile)',
+    compose: 'Docker Compose',
+  },
+  projectName: 'Target project name (optional)',
+  projectNamePlaceholder: 'Derived from the source config if empty',
+  projectNameHint: 'Used for external formats. Plaintext env values are stripped for safety; set them after importing.',
+  detectedFormat: (fmt) => `Detected format: ${fmt}`,
 }
 
 const ja: typeof zh = {
@@ -140,6 +178,25 @@ const ja: typeof zh = {
   renamedTo: (s) => `新しい名前: ${s}`,
   changes: (s) => `差分: ${s}`,
   warnings: 'インポート時の注意',
+  sourceFormat: 'インポート元形式',
+  sourceFormatHint: 'Berth エクスポートのほか、Coolify・Dokploy・CapRover・Vercel・Docker Compose の設定を変換してインポートできます。',
+  formats: {
+    berth: 'Berth エクスポート（デフォルト）',
+    auto: '形式を自動検出',
+    coolify: 'Coolify',
+    dokploy: 'Dokploy',
+    caprover: 'CapRover',
+    vercel: 'Vercel (vercel.json)',
+    railway: 'Railway (railway.json / .toml)',
+    render: 'Render (render.yaml)',
+    fly: 'Fly.io (fly.toml)',
+    heroku: 'Heroku (app.json / Procfile)',
+    compose: 'Docker Compose',
+  },
+  projectName: '作成先プロジェクト名（任意）',
+  projectNamePlaceholder: '空の場合は設定ファイル名から生成',
+  projectNameHint: '外部形式のインポート時に使用します。平文の環境変数値は安全のため除外されるため、インポート後に設定してください。',
+  detectedFormat: (fmt) => `検出された形式: ${fmt}`,
 }
 
 const es: typeof zh = {
@@ -188,6 +245,25 @@ const es: typeof zh = {
   renamedTo: (s) => `como ${s}`,
   changes: (s) => `Difiere en: ${s}`,
   warnings: 'Notas de importación',
+  sourceFormat: 'Formato de origen',
+  sourceFormatHint: 'Importa una exportación de Berth o convierte configuraciones de Coolify, Dokploy, CapRover, Vercel o Docker Compose.',
+  formats: {
+    berth: 'Exportación de Berth (predeterminado)',
+    auto: 'Detectar formato automáticamente',
+    coolify: 'Coolify',
+    dokploy: 'Dokploy',
+    caprover: 'CapRover',
+    vercel: 'Vercel (vercel.json)',
+    railway: 'Railway (railway.json / .toml)',
+    render: 'Render (render.yaml)',
+    fly: 'Fly.io (fly.toml)',
+    heroku: 'Heroku (app.json / Procfile)',
+    compose: 'Docker Compose',
+  },
+  projectName: 'Nombre del proyecto destino (opcional)',
+  projectNamePlaceholder: 'Se deriva de la configuración si está vacío',
+  projectNameHint: 'Se usa para formatos externos. Los valores en texto plano se omiten por seguridad; configúralos tras importar.',
+  detectedFormat: (fmt) => `Formato detectado: ${fmt}`,
 }
 
 export const transferText = { zh, en, ja, es }

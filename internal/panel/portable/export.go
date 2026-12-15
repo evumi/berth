@@ -271,7 +271,7 @@ func FromService(svc *core.Service) (Service, []string) {
 		DrainSeconds: svc.DrainSecs, StopGraceSeconds: svc.StopGrace,
 		Command: slices.Clone(svc.Command), Entrypoint: slices.Clone(svc.Entrypoint), User: svc.User, Volumes: slices.Clone(svc.Volumes), VolumeOverlap: svc.VolumeOverlap, DuckDB: duck,
 		InstanceAddressing: svc.InstanceAddressing, DeploymentRegions: slices.Clone(svc.DeploymentRegions),
-		Build: b, ProductionDeploy: svc.ProductionDeploy, OTel: cloneServiceOTel(svc.OTel),
+		Build: b, ProductionDeploy: svc.ProductionDeploy, OTel: cloneServiceOTel(svc.OTel), ScaleToZero: cloneScaleToZero(svc.ScaleToZero),
 	}, warns
 }
 
@@ -301,8 +301,16 @@ func (s *Service) ToCore() core.Service {
 		Resources: core.Resources{CPUMilli: s.Resources.CPUMilli, CPURequestMilli: s.Resources.CPURequestMilli, MemoryMB: s.Resources.MemoryMB},
 		DrainSecs: s.DrainSeconds, StopGrace: s.StopGraceSeconds, Command: slices.Clone(s.Command), Entrypoint: slices.Clone(s.Entrypoint), User: s.User, Volumes: slices.Clone(s.Volumes),
 		VolumeOverlap: s.VolumeOverlap, DuckDB: duck, InstanceAddressing: s.InstanceAddressing,
-		DeploymentRegions: slices.Clone(s.DeploymentRegions), Build: b, ProductionDeploy: s.ProductionDeploy, OTel: cloneServiceOTel(s.OTel),
+		DeploymentRegions: slices.Clone(s.DeploymentRegions), Build: b, ProductionDeploy: s.ProductionDeploy, OTel: cloneServiceOTel(s.OTel), ScaleToZero: cloneScaleToZero(s.ScaleToZero),
 	}
+}
+
+func cloneScaleToZero(in *core.ScaleToZero) *core.ScaleToZero {
+	if in == nil {
+		return nil
+	}
+	c := *in
+	return &c
 }
 
 func cloneServiceOTel(in *core.ServiceOTel) *core.ServiceOTel {

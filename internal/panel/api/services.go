@@ -217,8 +217,8 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 				st.Instances++
 			}
 		}
-		// A paused service runs nothing on purpose: that is not a degraded runtime.
-		if (svc.Port > 0 || failing) && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
+		// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
+		if (svc.Port > 0 || failing) && !svc.Paused && !(svc.Sleeping && e.Kind == core.EnvProduction) && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -298,8 +298,8 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 				st.Instances++
 			}
 		}
-		// A paused service runs nothing on purpose: that is not a degraded runtime.
-		if (svc.Port > 0 || failing) && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
+		// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
+		if (svc.Port > 0 || failing) && !svc.Paused && !(svc.Sleeping && e.Kind == core.EnvProduction) && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -351,6 +351,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
 	svc.Integration = "" // set by templates or an owner, never by this request
 	svc.Paused, svc.PausedAt = false, time.Time{}
+	svc.Sleeping, svc.SleepingAt, svc.LastActiveAt = false, time.Time{}, time.Time{}
 	if svc.Source.Type == core.SourceWorker {
 		s.writeError(w, r, invalid("source.type", "create a Worker through the project's worker endpoint"))
 		return
@@ -504,6 +505,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		a := *cur.Autoscale
 		next.Autoscale = &a
 	}
+	if cur.ScaleToZero != nil {
+		z := *cur.ScaleToZero
+		next.ScaleToZero = &z
+	}
 	next.OTel = cloneServiceOTel(cur.OTel)
 	if cur.Build.Actions != nil { // decoded into: never share cur's
 		a := *cur.Build.Actions
@@ -533,7 +538,8 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	// autoscale is replaced as a whole (null turns it off), never merged field by field: a
 	// target left out of the body is a target removed.
 	var scaleProbe struct {
-		Autoscale json.RawMessage `json:"autoscale"`
+		Autoscale   json.RawMessage `json:"autoscale"`
+		ScaleToZero json.RawMessage `json:"scale_to_zero"`
 	}
 	if json.Unmarshal(body, &scaleProbe) == nil && scaleProbe.Autoscale != nil {
 		next.Autoscale = nil
@@ -544,6 +550,17 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			next.Autoscale = &a
+		}
+	}
+	if json.Unmarshal(body, &scaleProbe) == nil && scaleProbe.ScaleToZero != nil {
+		next.ScaleToZero = nil
+		if string(bytes.TrimSpace(scaleProbe.ScaleToZero)) != "null" {
+			var z core.ScaleToZero
+			if err := json.Unmarshal(scaleProbe.ScaleToZero, &z); err != nil {
+				s.writeError(w, r, invalid("scale_to_zero", "malformed scale_to_zero setting"))
+				return
+			}
+			next.ScaleToZero = &z
 		}
 	}
 	// While autoscaling is on the replica count is the autoscaler's: a settings form that
@@ -599,6 +616,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	// The pause is set by its own endpoints only (pause.go); the store ignores it here, so the
 	// response must not echo one from the body either.
 	next.Paused, next.PausedAt = cur.Paused, cur.PausedAt
+	next.Sleeping, next.SleepingAt, next.LastActiveAt = cur.Sleeping, cur.SleepingAt, cur.LastActiveAt
 	if (cur.Source.Type == core.SourceWorker) != (next.Source.Type == core.SourceWorker) {
 		s.writeError(w, r, invalid("source.type", "Worker service type cannot be changed"))
 		return

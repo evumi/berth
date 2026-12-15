@@ -766,8 +766,8 @@ func (o *Orchestrator) queueMoves(ctx context.Context, live []core.Instance, nod
 		if err != nil || svc.Deleting || svc.Paused {
 			continue
 		}
-		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {
-			continue // a closed or sleeping preview has nothing to move
+		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping || (svc.Sleeping && env.Kind == core.EnvProduction) {
+			continue // a closed/sleeping preview or sleeping Scale-to-Zero service has nothing to move
 		}
 		d := &core.Deployment{
 			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,

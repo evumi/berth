@@ -234,6 +234,15 @@ func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error 
 		r.progress(next)
 	}
 	if next == core.DeployLive {
+		if r.svc != nil && (r.env == nil || r.env.Kind == core.EnvProduction) {
+			if r.svc.Sleeping {
+				_ = r.os.SetServiceSleeping(ctx, r.svc.ID, time.Time{})
+				r.svc.Sleeping = false
+			}
+			if r.svc.ScaleToZeroActive() {
+				_ = r.os.UpdateServiceLastActive(ctx, r.svc.ID, r.now())
+			}
+		}
 		r.finished(next, msg)
 		r.cancelHeldOlder(ctx)
 	}
@@ -535,8 +544,11 @@ func (r *run) resolveImage(ctx context.Context) error {
 			}
 		}
 		verb := "Rolling back to"
-		if d.Trigger == core.TriggerResume {
+		switch d.Trigger {
+		case core.TriggerResume:
 			verb = "Starting again from"
+		case core.TriggerWake:
+			verb = "Waking from"
 		}
 		r.event(ctx, "", fmt.Sprintf("%s the image of deployment %s%s.", verb, src.ID, commitSuffix(src.CommitSHA)))
 		return r.inheritJobConfig(ctx, src.ID)

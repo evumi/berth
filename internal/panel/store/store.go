@@ -489,6 +489,12 @@ type OrgStore interface {
 	// time resumes it. While it is set CreateDeployment refuses the service
 	// (core.ErrServicePaused). Idempotent.
 	SetServicePaused(ctx context.Context, id string, at time.Time) error
+	// SetServiceSleeping writes only the Scale-to-Zero sleep mark: non-zero puts the service
+	// to sleep, zero wakes it. UpdateService never writes sleeping_at.
+	SetServiceSleeping(ctx context.Context, id string, at time.Time) error
+	// UpdateServiceLastActive moves services.last_active_at forward to at (never back) and
+	// writes nothing else, so traffic accounting never undoes a concurrent config or sleep change.
+	UpdateServiceLastActive(ctx context.Context, id string, at time.Time) error
 	CountServices(ctx context.Context) (int, error)
 
 	// SetVariable inserts or replaces by (environment, service, key).

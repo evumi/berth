@@ -120,6 +120,7 @@ type Store struct {
 	regCreds           map[string]*regCred          // registry credentials
 	rl                 *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
 	otelDests          map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
+	otelSentryKeys     map[int64]*core.OTelSentryKey // Sentry DSN keys by project_num (otel.go)
 	staticBundles      map[string]*core.StaticBundle
 	staticExpiredAt    map[string]time.Time
 	staticStorage      map[string]*core.StaticStorageConfig
@@ -173,6 +174,9 @@ func cpService(sv *core.Service) *core.Service {
 	c.DeploymentRegions = append([]string{}, sv.DeploymentRegions...)
 	if sv.Autoscale != nil {
 		c.Autoscale = cp(sv.Autoscale)
+	}
+	if sv.ScaleToZero != nil {
+		c.ScaleToZero = cp(sv.ScaleToZero)
 	}
 	if sv.Static != nil {
 		sc := *sv.Static
@@ -1181,6 +1185,8 @@ func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
 	s2.Platform = x.Platform
 	s2.OwnerServiceID = x.OwnerServiceID
 	s2.Paused, s2.PausedAt = x.Paused, x.PausedAt // written by SetServicePaused only
+	s2.Sleeping, s2.SleepingAt = x.Sleeping, x.SleepingAt
+	s2.LastActiveAt = x.LastActiveAt
 	if sv.Kind != core.ServiceKindStatic || sv.Static == nil || sv.Static.ExpiresAt == nil || !sv.Static.ExpiresAt.Equal(o.s.staticExpiredAt[sv.ID]) {
 		delete(o.s.staticExpiredAt, sv.ID)
 	}

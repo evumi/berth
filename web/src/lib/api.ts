@@ -132,6 +132,7 @@ import type {
   ScaleEvent,
   ServicePauseResult,
   ServiceResumeResult,
+  ServiceWakeResult,
   Deployment,
   DeploymentDetail,
   DeployEvent,
@@ -909,6 +910,12 @@ export const api = {
   /** Starts a paused service again from the image of its last live deployment. */
   resumeService: (org: string, service: string) =>
     request<ServiceResumeResult>(`${o(org)}/services/${id(service)}/resume`, { method: 'POST' }),
+  /** Scales an eligible Scale-to-Zero service down to zero production containers now. */
+  sleepService: (org: string, service: string) =>
+    request<ServicePauseResult>(`${o(org)}/services/${id(service)}/sleep`, { method: 'POST' }),
+  /** Wakes a sleeping Scale-to-Zero service from its last live production image. */
+  wakeService: (org: string, service: string) =>
+    request<ServiceWakeResult>(`${o(org)}/services/${id(service)}/wake`, { method: 'POST' }),
   /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
   instances: (org: string, service: string, environment?: string) =>
     list<ServiceInstance>(`${o(org)}/services/${id(service)}/instances`, { environment }),

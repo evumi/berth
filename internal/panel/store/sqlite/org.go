@@ -486,18 +486,18 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, extra_ports, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale, otel, static_config, run_user, entrypoint`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale, scale_to_zero, otel, static_config, run_user, entrypoint`
 
-// serviceSelect adds the tombstone and the pause mark, which INSERT and UPDATE never write.
-const serviceSelect = serviceCols + `, deleting_at, paused_at`
+// serviceSelect adds the tombstone, pause, sleep, and activity timestamps, which INSERT and UPDATE never write.
+const serviceSelect = serviceCols + `, deleting_at, paused_at, sleeping_at, last_active_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
-	var src, extraPorts, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale, otel, staticCfg, entrypoint string
+	var src, extraPorts, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale, scaleToZero, otel, staticCfg, entrypoint string
 	var public, stateful, overlap, addressing int
-	var created, deleting, paused int64
+	var created, deleting, paused, sleeping, lastActive int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &extraPorts, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &otel, &staticCfg, &v.User, &entrypoint, &deleting, &paused); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &scaleToZero, &otel, &staticCfg, &v.User, &entrypoint, &deleting, &paused, &sleeping, &lastActive); err != nil {
 		return nil, err
 	}
 	if extraPorts != "" {
@@ -507,6 +507,8 @@ func scanService(s scanner) (*core.Service, error) {
 	}
 	v.Deleting = deleting != 0
 	v.Paused, v.PausedAt = paused != 0, fromTS(paused)
+	v.Sleeping, v.SleepingAt = sleeping != 0, fromTS(sleeping)
+	v.LastActiveAt = fromTS(lastActive)
 	v.Kind = core.ServiceKind(kind)
 	v.Public, v.Stateful, v.Strategy, v.CreatedAt = public == 1, stateful == 1, core.Strategy(strategy), fromTS(created)
 	v.VolumeOverlap, v.InstanceAddressing = overlap == 1, addressing == 1
@@ -526,6 +528,11 @@ func scanService(s scanner) (*core.Service, error) {
 	if autoscale != "" {
 		if err := json.Unmarshal([]byte(autoscale), &v.Autoscale); err != nil {
 			return nil, fmt.Errorf("service %s: decode autoscale: %w", v.ID, err)
+		}
+	}
+	if scaleToZero != "" {
+		if err := json.Unmarshal([]byte(scaleToZero), &v.ScaleToZero); err != nil {
+			return nil, fmt.Errorf("service %s: decode scale_to_zero: %w", v.ID, err)
 		}
 	}
 	if otel != "" {
@@ -565,6 +572,13 @@ func autoscaleCol(a *core.Autoscale) string {
 		return ""
 	}
 	return jsonCol(a)
+}
+
+func scaleToZeroCol(s *core.ScaleToZero) string {
+	if s == nil {
+		return ""
+	}
+	return jsonCol(s)
 }
 
 func staticConfigCol(c *core.StaticConfig) string {
@@ -647,10 +661,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 			var res sql.Result
 			// A unique violation (slug) is handled below; the savepoint keeps PostgreSQL's transaction usable.
 			err := t.d.savepoint(ctx, func() (e error) {
-				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
 					v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 					jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), staticConfigCol(v.Static), v.User, jsonCol(v.Entrypoint), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
+					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), scaleToZeroCol(v.ScaleToZero), otelCol(v.OTel), staticConfigCol(v.Static), v.User, jsonCol(v.Entrypoint), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
 				return e
 			})
 			if err == nil {
@@ -704,11 +718,11 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, git_connection_id = ?, git_repo_id = ?, port = ?, extra_ports = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, otel = ?, static_config = ?,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, scale_to_zero = ?, otel = ?, static_config = ?,
 		static_expired_at = CASE WHEN static_expired_at = ? THEN static_expired_at END, run_user = ?, entrypoint = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID, v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), staticConfigCol(v.Static), staticDeadline(v), v.User, jsonCol(v.Entrypoint), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), scaleToZeroCol(v.ScaleToZero), otelCol(v.OTel), staticConfigCol(v.Static), staticDeadline(v), v.User, jsonCol(v.Entrypoint), s.org, v.ID)
 	return affected(res, err, "service")
 }
 
@@ -748,8 +762,21 @@ func (s *orgStore) SetServicePaused(ctx context.Context, id string, at time.Time
 	q := `UPDATE services SET paused_at = ?`
 	if at.IsZero() {
 		q += `, static_expired_at = NULL`
+	} else {
+		q += `, sleeping_at = 0`
 	}
 	res, err := s.d.q.ExecContext(ctx, q+` WHERE org_id = ? AND id = ?`, ts(at), s.org, id)
+	return affected(res, err, "service")
+}
+
+func (s *orgStore) SetServiceSleeping(ctx context.Context, id string, at time.Time) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET sleeping_at = ? WHERE org_id = ? AND id = ?`, ts(at), s.org, id)
+	return affected(res, err, "service")
+}
+
+func (s *orgStore) UpdateServiceLastActive(ctx context.Context, id string, at time.Time) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET last_active_at = CASE WHEN last_active_at < ? THEN ? ELSE last_active_at END WHERE org_id = ? AND id = ?`,
+		ts(at), ts(at), s.org, id)
 	return affected(res, err, "service")
 }
 

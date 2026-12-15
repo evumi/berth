@@ -355,3 +355,49 @@ func TestIngestKeepsThePlausibleEventTime(t *testing.T) {
 		}
 	}
 }
+
+func TestEdgeInputEmitsAttackModeWhenPlatformWAFDisabled(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(db.System().CreateOrg(ctx, &core.Org{ID: "org"}, "user", nil))
+	os := db.Org("org")
+	project := &core.Project{ID: "proj", Slug: "app"}
+	env, e := os.CreateProject(ctx, project)
+	check(e)
+	svc := &core.Service{ID: "svc", ProjectID: project.ID, Slug: "web"}
+	check(os.CreateService(ctx, svc))
+	dom := core.Domain{ID: "dom", OrgID: "org", ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: "app.example.com"}
+	check(os.CreateDomain(ctx, &dom))
+
+	_, err := os.UpdateWAFSettings(ctx, project.ID, func(s *core.WAFSettings) error {
+		s.Production.AttackMode = &core.WAFAttackMode{
+			Enabled:     true,
+			Difficulty:  19,
+			TTLMinutes:  45,
+			BypassPaths: []string{"/healthz"},
+		}
+		return nil
+	})
+	check(err)
+
+	// Platform Coraza WAF stays disabled; Attack Mode must still reach EdgeInput.
+	m := New(Config{Store: db, Edge: emptyEdge{}})
+	in, err := m.EdgeInput(ctx, []core.Domain{dom})
+	check(err)
+	h, ok := in.Hosts[dom.ID]
+	if !ok || h.AttackMode == nil {
+		t.Fatalf("expected AttackMode on EdgeHost even with platform WAF disabled, got %+v", h)
+	}
+	if h.WAF != nil {
+		t.Fatalf("expected nil Coraza WAF profile when platform WAF disabled, got %+v", h.WAF)
+	}
+	if !h.AttackMode.Enabled || h.AttackMode.Difficulty != 19 || h.AttackMode.TTLSeconds != 45*60 || len(h.AttackMode.BypassPaths) != 1 || h.AttackMode.BypassPaths[0] != "/healthz" {
+		t.Fatalf("unexpected AttackMode profile: %+v", h.AttackMode)
+	}
+}

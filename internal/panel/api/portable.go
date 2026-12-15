@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/portable"
+	"github.com/evumi/berth/internal/panel/portable/migrate"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -276,6 +277,12 @@ type importReq struct {
 	Passphrase   string          `json:"passphrase"`
 	Conflict     string          `json:"conflict"`
 	ProjectID    string          `json:"project_id"`
+	// SourceFormat optionally converts external platform exports (auto, coolify, dokploy,
+	// caprover, vercel, compose) into a Berth portable document before planning/applying.
+	// Empty or "berth" preserves strict Berth portable parsing.
+	SourceFormat string `json:"source_format"`
+	// ProjectName overrides the fallback project name when converting an external export.
+	ProjectName string `json:"project_name"`
 }
 
 type planItem struct {
@@ -304,13 +311,14 @@ type importSummary struct {
 }
 
 type importResultView struct {
-	DryRun   bool          `json:"dry_run"`
-	Conflict string        `json:"conflict"`
-	Values   string        `json:"values"` // none | excluded | encrypted | imported
-	Items    []planItem    `json:"items"`
-	Summary  importSummary `json:"summary"`
-	// Warnings are the server's own findings (dropped regions); the file's metadata is never
-	// echoed as if the server had said it.
+	DryRun       bool          `json:"dry_run"`
+	SourceFormat string        `json:"source_format,omitempty"`
+	Conflict     string        `json:"conflict"`
+	Values       string        `json:"values"` // none | excluded | encrypted | imported
+	Items        []planItem    `json:"items"`
+	Summary      importSummary `json:"summary"`
+	// Warnings are the server's own findings (dropped regions, conversion notes); raw file metadata
+	// from berth exports is never echoed verbatim.
 	Warnings []portable.Warning `json:"warnings"`
 }
 
@@ -356,10 +364,34 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("document", "document or document_text is required"))
 		return
 	}
-	doc, err := portable.Parse(raw)
-	if err != nil {
-		s.writeError(w, r, portableError(err))
+	if !migrate.ValidFormat(req.SourceFormat) {
+		s.writeError(w, r, invalid("source_format", "source_format must be berth, auto, coolify, dokploy, caprover, vercel, or compose"))
 		return
+	}
+	var doc *portable.Document
+	var convertWarnings []portable.Warning
+	detectedFormat := strings.ToLower(strings.TrimSpace(req.SourceFormat))
+	if detectedFormat == "" || detectedFormat == migrate.FormatBerth {
+		detectedFormat = migrate.FormatBerth
+		var perr error
+		doc, perr = portable.Parse(raw)
+		if perr != nil {
+			s.writeError(w, r, portableError(perr))
+			return
+		}
+	} else {
+		conv, cerr := migrate.Convert(raw, migrate.Options{
+			Format:      detectedFormat,
+			ProjectName: strings.TrimSpace(req.ProjectName),
+			Now:         s.now(),
+		})
+		if cerr != nil {
+			s.writeError(w, r, portableError(cerr))
+			return
+		}
+		detectedFormat = conv.Format
+		doc = conv.Document
+		convertWarnings = conv.Warnings
 	}
 	// A plan compares sealed values with stored ones, so whoever supplies an envelope or a
 	// passphrase could test guesses: that is a reveal.
@@ -427,7 +459,7 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		im.dns = s.lookupDomainDNS(ctx, doc)
 	}
 	unlock := lockQuota(os.OrgID())
-	err = s.d.Store.Tx(ctx, func(tx store.Store) error {
+	err := s.d.Store.Tx(ctx, func(tx store.Store) error {
 		s.importTx.Add(1)
 		defer s.importTx.Add(-1)
 		im.reset(tx)
@@ -444,7 +476,10 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	view := importResultView{DryRun: dry, Conflict: req.Conflict, Values: values, Items: make([]planItem, 0, len(im.items)), Warnings: im.warnings}
+	allWarnings := make([]portable.Warning, 0, len(convertWarnings)+len(im.warnings))
+	allWarnings = append(allWarnings, convertWarnings...)
+	allWarnings = append(allWarnings, im.warnings...)
+	view := importResultView{DryRun: dry, SourceFormat: detectedFormat, Conflict: req.Conflict, Values: values, Items: make([]planItem, 0, len(im.items)), Warnings: allWarnings}
 	if view.Warnings == nil {
 		view.Warnings = []portable.Warning{}
 	}
@@ -1066,6 +1101,10 @@ func serviceDetails(s *core.Service) map[string]any {
 	if s.OTel != nil {
 		d["otel"] = cloneServiceOTel(s.OTel)
 	}
+	if s.ScaleToZero != nil {
+		c := *s.ScaleToZero
+		d["scale_to_zero"] = &c
+	}
 	return d
 }
 
@@ -1151,6 +1190,12 @@ func applySafe(cur *core.Service, want *core.Service) core.Service {
 	next.Resources.CPUMilli, next.Resources.CPURequestMilli, next.Resources.MemoryMB = want.Resources.CPUMilli, want.Resources.CPURequestMilli, want.Resources.MemoryMB
 	next.ExtraPorts = slices.Clone(want.ExtraPorts)
 	next.OTel = cloneServiceOTel(want.OTel)
+	if want.ScaleToZero != nil {
+		c := *want.ScaleToZero
+		next.ScaleToZero = &c
+	} else {
+		next.ScaleToZero = nil
+	}
 	if want.Source.Type == cur.Source.Type {
 		src := want.Source
 		src.GitHubRepoID, src.RegistryCredentialID = cur.Source.GitHubRepoID, cur.Source.RegistryCredentialID

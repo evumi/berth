@@ -118,6 +118,7 @@ type Service struct {
 	Build              core.Build        `json:"build"`
 	ProductionDeploy   string            `json:"production_deploy"`
 	OTel               *core.ServiceOTel `json:"otel,omitempty"`
+	ScaleToZero        *core.ScaleToZero `json:"scale_to_zero,omitempty"`
 }
 
 // Source is where the service comes from. IDs (GitHub repository, registry credential) are
@@ -343,6 +344,11 @@ func (d *Document) Validate() error {
 			if s.OTel != nil {
 				if _, err := core.NormalizeServiceOTel(s.OTel); err != nil {
 					add("%s.otel: %s", sf, err.Error())
+				}
+			}
+			if s.ScaleToZero != nil {
+				if _, err := core.NormalizeScaleToZero(s.ScaleToZero); err != nil {
+					add("%s.scale_to_zero: %s", sf, err.Error())
 				}
 			}
 		}

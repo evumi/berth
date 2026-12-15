@@ -9,6 +9,7 @@ package edge
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -162,6 +163,15 @@ type Server struct {
 	// State uses a separate, fail-closed budget across all site aliases.
 	stateRate *wafRateLimiter
 
+	// Attack Mode Proof-of-Work fallback key (used only before panel pushes PowKey), auto-trigger state, and counters.
+	localPowKey          []byte
+	powAuto              *powAutoTracker
+	powIssued            atomic.Uint64
+	powPassed            atomic.Uint64
+	powFailed            atomic.Uint64
+	powBlockedNonBrowser atomic.Uint64
+	powAutoTriggered     atomic.Uint64
+
 	running atomic.Bool
 	stopErr atomic.Pointer[string]
 
@@ -186,6 +196,7 @@ type table struct {
 	revoked      map[string]bool
 	panelURL     string
 	purged       map[string]bool // cache purge ids this table carried (executed once)
+	powKeys      [][]byte        // current and previous HMAC keys for Attack Mode PoW
 }
 
 type hostEntry struct {
@@ -193,6 +204,7 @@ type hostEntry struct {
 	wafIP         clientPolicy  // waf.ClientIP, parsed once at decode
 	geo           *geoPolicy
 	waf           *core.WAFProfile
+	attackMode    *core.AttackModeProfile
 	rules         *wafRuleSet    // custom WAF rules of waf, compiled; nil: none
 	wafBroken     bool           // the host's WAF profile was rejected and asked for fail_closed: refuse requests
 	script        *scriptProfile // nil: no request script
@@ -282,6 +294,9 @@ func New(cfg Config) *Server {
 	s.staticPool = newStaticBundlePool(cfg.SitesDir, cfg.FetchStatic, s.log)
 	s.stateRate = newWAFRateLimiter(cfg.Now)
 	s.stateRate.denyOverflow = true
+	s.localPowKey = make([]byte, 32)
+	_, _ = rand.Read(s.localPowKey)
+	s.powAuto = newPoWAutoTracker()
 	s.loadState()
 	s.loadAnalytics()
 	return s
@@ -366,6 +381,15 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	for _, p := range ae.GetPurge() {
 		t.purged[p.GetId()] = true
 	}
+	if k := ae.GetPowKey(); len(k) >= 16 {
+		t.powKeys = append(t.powKeys, append([]byte(nil), k...))
+	}
+	if k := ae.GetPrevPowKey(); len(k) >= 16 {
+		t.powKeys = append(t.powKeys, append([]byte(nil), k...))
+	}
+	if len(t.powKeys) == 0 && len(s.localPowKey) > 0 {
+		t.powKeys = [][]byte{s.localPowKey}
+	}
 	var platformIP *clientPolicy
 	if policy != nil {
 		v := newClientPolicy(*policy)
@@ -421,7 +445,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			c := proto.Clone(h).(*agentpb.EdgeHost)
 			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
 			c.SandboxTokenHash = ""
-			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson = nil, nil, nil, nil, nil
+			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson = nil, nil, nil, nil, nil, nil
 			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
 			continue
 		}
@@ -450,7 +474,12 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
 			gp = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
+		am, err := decodeAttackMode(h.GetAttackModeJson())
+		if err != nil {
+			s.log.Warn("edge: attack mode profile rejected; host served without PoW gate", "host", host, "err", err)
+			am = nil
+		}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, attackMode: am, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
 		if wp != nil {
 			e.wafIP = newClientPolicy(wp.ClientIP)
 		}

@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 504 {
-		t.Fatalf("%d commands, want 504", n)
+	if n := len(All()); n != 512 {
+		t.Fatalf("%d commands, want 512", n)
 	}
 }
 
@@ -570,5 +570,93 @@ func TestArtifactCommands(t *testing.T) {
 				t.Errorf("unmatched %s %s", cmd.Method, cmd.Path)
 			}
 		})
+	}
+}
+
+func TestNewMigrationSentryScaleToZeroAndAttackModeCommands(t *testing.T) {
+	// org import --from coolify --project-name demo
+	imp, ok := Lookup("org import")
+	if !ok {
+		t.Fatal("missing org import")
+	}
+	req, err := imp.Build(Args{
+		"org":          "org_1",
+		"from":         "coolify",
+		"project-name": "migrated",
+		"dry-run":      true,
+		"file":         Loader(func() (any, error) { return `{"name":"web"}`, nil }),
+	})
+	if err != nil {
+		t.Fatalf("org import build: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["source_format"] != "coolify" || body["project_name"] != "migrated" {
+		t.Fatalf("unexpected import body: %s", req.Body)
+	}
+	for _, fmtName := range []string{"railway", "render", "fly", "heroku"} {
+		if _, err := imp.Build(Args{
+			"org":  "org_1",
+			"from": fmtName,
+			"file": Loader(func() (any, error) { return `app = "demo"`, nil }),
+		}); err != nil {
+			t.Fatalf("org import --from %s: %v", fmtName, err)
+		}
+	}
+	if _, err := imp.Build(Args{
+		"org":  "org_1",
+		"from": "invalid_tool",
+		"file": Loader(func() (any, error) { return `{}`, nil }),
+	}); err == nil {
+		t.Fatal("expected error for invalid --from")
+	}
+
+	// otel sourcemap-upload --file-path + --map-file
+	sm, ok := Lookup("otel sourcemap-upload")
+	if !ok {
+		t.Fatal("missing otel sourcemap-upload")
+	}
+	req, err = sm.Build(Args{
+		"org":       "org_1",
+		"service":   "svc_1",
+		"release":   "v1.0.0",
+		"file-path": "/assets/app.js",
+		"map-file":  Loader(func() (any, error) { return `{"version":3,"sources":["a.ts"],"mappings":"AAAA"}`, nil }),
+	})
+	if err != nil {
+		t.Fatalf("sourcemap-upload build: %v", err)
+	}
+	body = nil
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := body["files"].([]any)
+	if body["release"] != "v1.0.0" || len(files) != 1 {
+		t.Fatalf("unexpected sourcemap-upload body: %s", req.Body)
+	}
+
+	// service sleep / wake & scale-to-zero flags
+	for _, name := range []string{"service sleep", "service wake", "otel sentry-dsn", "otel sentry-dsn-create", "otel sentry-dsn-delete", "otel sourcemaps", "otel sourcemap-delete"} {
+		if _, ok := Lookup(name); !ok {
+			t.Fatalf("missing command %q", name)
+		}
+	}
+	su, _ := Lookup("service update")
+	if req, err = su.Build(Args{"org": "org_1", "service": "svc_1", "scale-to-zero-enabled": true, "scale-to-zero-idle-minutes": 10}); err != nil {
+		t.Fatalf("service update scale-to-zero: %v", err)
+	}
+	if !strings.Contains(string(req.Body), `"scale_to_zero"`) {
+		t.Fatalf("expected scale_to_zero in body: %s", req.Body)
+	}
+
+	// waf set --production-attack-mode & --production-attack-auto-rps
+	ws, _ := Lookup("waf set")
+	if req, err = ws.Build(Args{"org": "org_1", "project": "prj_1", "production-attack-mode": true, "production-attack-difficulty": 19, "production-attack-auto-rps": 200, "production-attack-bypass": "/healthz,/api/hook"}); err != nil {
+		t.Fatalf("waf set attack mode: %v", err)
+	}
+	if !strings.Contains(string(req.Body), `"attack_mode"`) || !strings.Contains(string(req.Body), `"auto_trigger_rps":200`) {
+		t.Fatalf("expected attack_mode with auto_trigger_rps in body: %s", req.Body)
 	}
 }

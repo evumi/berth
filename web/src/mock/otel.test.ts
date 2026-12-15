@@ -520,4 +520,39 @@ describe('OTel mock API contract', () => {
     const gone = await call('GET', `/orgs/org_harbor/errors/${issueId}`)
     expect(gone.status).toBe(404)
   })
+
+  it('supports Sentry DSN lifecycle and Source Map CRUD mock endpoints', async () => {
+    const { call } = createHarness()
+
+    const initial = await call('GET', '/orgs/org_harbor/services/svc_web/otel/sentry-dsn')
+    expect(initial.status).toBe(200)
+    expect(initial.body.enabled).toBe(true)
+    expect(initial.body.dsn).toContain('/api/v1/sentry/')
+
+    const rotated = await call('POST', '/orgs/org_harbor/services/svc_web/otel/sentry-dsn', {})
+    expect(rotated.status).toBe(200)
+    expect(rotated.body.enabled).toBe(true)
+    expect(rotated.body.project_num).toBe(initial.body.project_num)
+
+    const maps = await call('GET', '/orgs/org_harbor/services/svc_web/otel/sourcemaps')
+    expect(maps.status).toBe(200)
+    expect(maps.body.items.length).toBeGreaterThanOrEqual(2)
+
+    const uploaded = await call('POST', '/orgs/org_harbor/services/svc_web/otel/sourcemaps', {
+      release: 'v2.0.0',
+      files: [{ path: 'assets/app.js', map: JSON.stringify({ version: 3, sources: ['src/app.ts'], names: [], mappings: 'AAAA' }) }],
+    })
+    expect(uploaded.status).toBe(201)
+    expect(uploaded.body.items).toHaveLength(1)
+    const smId = uploaded.body.items[0].id as string
+
+    const delMap = await call('DELETE', `/orgs/org_harbor/services/svc_web/otel/sourcemaps/${smId}`)
+    expect(delMap.status).toBe(204)
+
+    const delDsn = await call('DELETE', '/orgs/org_harbor/services/svc_web/otel/sentry-dsn')
+    expect(delDsn.status).toBe(204)
+    const disabled = await call('GET', '/orgs/org_harbor/services/svc_web/otel/sentry-dsn')
+    expect(disabled.status).toBe(200)
+    expect(disabled.body.enabled).toBe(false)
+  })
 })

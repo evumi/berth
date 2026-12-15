@@ -579,12 +579,30 @@ export interface Service {
   deployment_regions: string[]
   /** Absent: a fixed replica count. Set: `replicas` is the count the autoscaler chose. */
   autoscale?: Autoscale | null
+  /** Stateless public HTTP idle scale-to-zero configuration. */
+  scale_to_zero?: ScaleToZero | null
+  /** True while production containers are scaled to zero by Scale-to-Zero. */
+  sleeping?: boolean
+  sleeping_at?: string
+  last_active_at?: string
   /** A member stopped the service everywhere; nothing deploys or starts it until it is resumed. */
   paused?: boolean
   paused_at?: string
   /** Service-level OpenTelemetry configuration; null resets to default auto mode. */
   otel?: ServiceOTel | null
   created_at: string
+}
+
+export interface ScaleToZero {
+  enabled: boolean
+  idle_minutes?: number
+  wake_timeout_seconds?: number
+}
+
+/** Result of waking a sleeping Scale-to-Zero service (POST /services/{service}/wake). */
+export interface ServiceWakeResult {
+  service: Service
+  deployment?: Deployment
 }
 
 /** What a pause stopped (POST /services/{service}/pause). */
@@ -900,6 +918,8 @@ export type CreateServiceInput = Partial<
 > & {
   /** An object replaces the setting; null turns automatic scaling off. */
   autoscale?: Autoscale | null
+  /** Stateless public HTTP idle scale-to-zero policy; null clears it. */
+  scale_to_zero?: ScaleToZero | null
   name: string
   source: Source
   health?: Partial<HealthCheck>

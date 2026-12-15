@@ -341,6 +341,16 @@ func normalizeService(s *core.Service) error {
 	if err := validateAutoscale(s); err != nil {
 		return err
 	}
+	if s.ScaleToZero != nil {
+		norm, err := core.NormalizeScaleToZero(s.ScaleToZero)
+		if err != nil {
+			return invalid("scale_to_zero", strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error()))
+		}
+		s.ScaleToZero = norm
+		if err := core.ValidateServiceScaleToZero(s); err != nil {
+			return invalid("scale_to_zero", strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error()))
+		}
+	}
 	switch s.Strategy {
 	case core.StrategyBlueGreen, core.StrategyRecreate, core.StrategyRolling:
 		s.Canary = 0

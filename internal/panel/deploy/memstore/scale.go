@@ -127,6 +127,25 @@ func (y *system) AutoscaledServices(ctx context.Context) ([]core.Service, error)
 	return out, nil
 }
 
+func (y *system) ScaleToZeroServices(ctx context.Context) ([]core.Service, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Service
+	for _, sv := range s.services {
+		if sv.ScaleToZero != nil && !sv.Deleting && !sv.Paused {
+			out = append(out, *cpService(sv))
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].OrgID != out[b].OrgID {
+			return out[a].OrgID < out[b].OrgID
+		}
+		return out[a].ID < out[b].ID
+	})
+	return out, nil
+}
+
 func (y *system) PruneScaleEvents(ctx context.Context, before time.Time) error {
 	s := y.st()
 	s.mu.Lock()

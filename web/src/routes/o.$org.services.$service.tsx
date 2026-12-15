@@ -18,6 +18,7 @@ import { useServiceEnv } from '@/components/service-ctx'
 import { PreviewBanner, envLabel, pullRequestUrl } from '@/components/preview'
 import { DeployStatusBadge } from '@/components/common'
 import { ResumeServiceButton } from '@/components/service-pause'
+import { WakeServiceButton } from '@/components/scale-to-zero'
 import { SourceIcon, SourceLine } from '@/components/source'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
@@ -152,7 +153,7 @@ function ServiceLayout() {
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
               <h1 className="min-w-0 truncate text-3xl font-medium tracking-[-0.02em] text-title max-sm:text-2xl">{svc.name}</h1>
-              <DeployStatusBadge paused={svc.paused} runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
+              <DeployStatusBadge paused={svc.paused} sleeping={env.kind === 'production' && !!svc.sleeping} runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               <SourceLine kind={svc.kind} source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
@@ -218,11 +219,18 @@ function ServiceLayout() {
               </Button>
             ) : canArch && svc.paused ? (
               <ResumeServiceButton org={org} svc={svc} />
-            ) : canDeploy && !svc.paused && (!isStatic || staticGit) && (
-              <Button variant="primary" loading={deploy.isPending && !overrideOpen} onClick={() => (gate.owner && gate.frozen ? setOverrideOpen(true) : deploy.mutate(undefined))} disabled={env.status === 'pending_approval'}>
-                {!deploy.isPending && <Rocket />}
-                {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : staticGit || (svc.source.type === 'git' && st?.status) ? t.remoteBuild.rebuild : t.service.deploy}
-              </Button>
+            ) : (
+              <>
+                {canArch && !svc.paused && env.kind === 'production' && svc.sleeping && (
+                  <WakeServiceButton org={org} svc={svc} />
+                )}
+                {canDeploy && !svc.paused && (!isStatic || staticGit) && (
+                  <Button variant="primary" loading={deploy.isPending && !overrideOpen} onClick={() => (gate.owner && gate.frozen ? setOverrideOpen(true) : deploy.mutate(undefined))} disabled={env.status === 'pending_approval'}>
+                    {!deploy.isPending && <Rocket />}
+                    {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : staticGit || (svc.source.type === 'git' && st?.status) ? t.remoteBuild.rebuild : t.service.deploy}
+                  </Button>
+                )}
+              </>
             )}
           </div>
         )}

@@ -37,10 +37,99 @@ export function installTransferMock(on: (method: string, path: string, h: Handle
   })
 
   on('POST', '/orgs/:org/import', (_m, body, url) => {
-    let doc: any
-    try {
-      doc = body?.document ?? JSON.parse(String(body?.document_text ?? ''))
-    } catch {
+    const rawText = String(body?.document_text ?? '').trim()
+    const requestedFormat = String(body?.source_format ?? 'berth').trim().toLowerCase() || 'berth'
+    const policy = body?.conflict ?? 'skip'
+    const dry = url.searchParams.get('dry_run') === '1'
+
+    const tryParseJSON = (): any | null => {
+      if (body?.document) return body.document
+      try {
+        return JSON.parse(rawText)
+      } catch {
+        return null
+      }
+    }
+
+    const parsedJSON = tryParseJSON()
+    const isBerthDoc = parsedJSON?.apiVersion === 'berth.dev/v1' && parsedJSON?.kind === 'BerthExport' && Array.isArray(parsedJSON?.projects)
+
+    // External platform importer mock: supports auto, coolify, dokploy, caprover, vercel, railway, render, fly, heroku, compose.
+    if (requestedFormat !== 'berth' && (!isBerthDoc || requestedFormat !== 'auto')) {
+      if (!rawText && !parsedJSON) return invalid('the document is empty')
+      let detected = requestedFormat
+      if (detected === 'auto') {
+        if (parsedJSON?.schemaVersion !== undefined || parsedJSON?.captainVersion !== undefined) detected = 'caprover'
+        else if (parsedJSON?.rewrites || parsedJSON?.builds || parsedJSON?.framework) detected = 'vercel'
+        else if (parsedJSON?.deploy?.sleepApplication !== undefined || parsedJSON?.build?.builder) detected = 'railway'
+        else if (parsedJSON?.addons || parsedJSON?.formation) detected = 'heroku'
+        else if (/^\s*app\s*=\s*["']/m.test(rawText) || /\[http_service\]/m.test(rawText)) detected = 'fly'
+        else if (/^\s*services:/m.test(rawText) && /^\s*-\s*type:/m.test(rawText)) detected = 'render'
+        else if (/^\s*web\s*:/m.test(rawText) && !rawText.includes('services:')) detected = 'heroku'
+        else if (/^\s*services:/m.test(rawText)) detected = 'compose'
+        else detected = 'coolify'
+      }
+      const slug =
+        String(body?.project_name || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-|-$/g, '') || `${detected}-app`
+      const items: PlanItem[] = [
+        { kind: 'project', project: slug, name: slug, status: 'create', action: 'create' },
+        {
+          kind: 'service',
+          project: slug,
+          name: 'web',
+          status: 'create',
+          action: 'create',
+          details: { source: { type: 'git', branch: 'main' }, port: 3000, replicas: 1 },
+        },
+        {
+          kind: 'variable',
+          project: slug,
+          environment: 'production',
+          service: 'web',
+          name: 'DATABASE_URL',
+          status: 'create',
+          action: 'skip',
+          reason: 'secret value was stripped during migration; set it in Berth after import',
+        },
+      ]
+      const warnings: { project?: string; service?: string; message: string }[] = [
+        {
+          project: slug,
+          message: `Converted ${detected} configuration to Berth portable format; plaintext secret values were stripped.`,
+        },
+      ]
+      if (/postgres|mysql|redis|mongo|mariadb|databases:/i.test(rawText)) {
+        warnings.push({
+          project: slug,
+          service: 'db',
+          message: 'Detected database service; consider provisioning a Berth Managed Database instead of an unmanaged container.',
+        })
+      }
+      const count = (f: (i: PlanItem) => boolean) => items.filter(f).length
+      const plan: ImportPlan = {
+        dry_run: dry,
+        source_format: detected,
+        conflict: policy,
+        values: 'excluded',
+        items,
+        summary: {
+          create: count((i) => i.status === 'create'),
+          update: count((i) => i.status === 'update'),
+          unchanged: count((i) => i.status === 'unchanged'),
+          conflict: count((i) => i.status === 'conflict'),
+          skipped: count((i) => i.action === 'skip'),
+        },
+        warnings,
+      }
+      return json(200, plan)
+    }
+
+    const doc = parsedJSON
+    if (!doc) {
       return invalid('the document is neither JSON nor YAML')
     }
     if (doc?.apiVersion !== 'berth.dev/v1' || doc?.kind !== 'BerthExport' || !Array.isArray(doc?.projects)) {
@@ -49,7 +138,6 @@ export function installTransferMock(on: (method: string, path: string, h: Handle
     if (doc.secrets && body?.passphrase && body.passphrase !== 'correct horse battery staple') {
       return invalid('the passphrase is wrong or the file was changed', 'passphrase')
     }
-    const policy = body?.conflict ?? 'skip'
     const opened = !!(doc.secrets && body?.passphrase)
     const items: PlanItem[] = []
     for (const p of doc.projects) {
@@ -75,10 +163,10 @@ export function installTransferMock(on: (method: string, path: string, h: Handle
         }
       }
     }
-    const dry = url.searchParams.get('dry_run') === '1'
     const count = (f: (i: PlanItem) => boolean) => items.filter(f).length
     const plan: ImportPlan = {
       dry_run: dry,
+      source_format: 'berth',
       conflict: policy,
       values: doc.secrets ? (opened ? 'imported' : 'encrypted') : items.some((i) => i.kind === 'variable') ? 'excluded' : 'none',
       items: dry ? items.map((i) => (i.action === 'create' || i.action === 'rename' ? { ...i, id: undefined } : i)) : items,
