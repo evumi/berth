@@ -77,6 +77,7 @@ type otelRUMState struct {
 	hostLimit               map[string]*rumBucket
 	ipByHost                map[string]map[string]*rumBucket // host -> clientIP -> bucket
 	totalIPCount            int
+	lastSweep               time.Time
 	edgeInFlight            int
 	edgeHostFlight          map[string]int
 	edgeHostLimit           map[string]*rumBucket
@@ -226,8 +227,9 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 		return nil, false
 	}
 
-	if st.totalIPCount > maxRUMIPBucketsTotal/2 {
+	if st.totalIPCount > maxRUMIPBucketsTotal/2 && (st.lastSweep.IsZero() || now.Sub(st.lastSweep) >= time.Second) {
 		st.sweepIdleLocked(now, host)
+		st.lastSweep = now
 	}
 	hostMap := st.ipByHost[host]
 	if hostMap == nil {
@@ -249,6 +251,7 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 		}
 		if st.totalIPCount >= maxRUMIPBucketsTotal {
 			st.sweepIdleLocked(now, host)
+			st.lastSweep = now
 		}
 		if st.totalIPCount >= maxRUMIPBucketsTotal {
 			// Evict oldest IP from the heaviest host map so one tenant's IP spray

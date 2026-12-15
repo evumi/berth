@@ -47,7 +47,7 @@ type Manager struct {
 	cmd                                                       *exec.Cmd
 	wait                                                      chan error
 	listener                                                  net.Listener
-	client                                                    *moewire.Client
+	client                                                    atomic.Pointer[moewire.Client]
 	status                                                    core.WAFPluginStatus
 	wake                                                      chan struct{}
 	done                                                      chan struct{}
@@ -130,9 +130,7 @@ func (m *Manager) Set(ctx context.Context, d *agentpb.SetMoePlugin) error {
 
 func (m *Manager) Execute(ctx context.Context, r moewire.Request) (json.RawMessage, error) {
 	m.inspections.Add(1)
-	m.mu.Lock()
-	c := m.client
-	m.mu.Unlock()
+	c := m.client.Load()
 	if c == nil {
 		m.failures.Add(1)
 		return nil, &moewire.Error{Code: "unavailable"}
@@ -311,10 +309,7 @@ func (m *Manager) start(d *agentpb.SetMoePlugin) error {
 	go func() { wait <- cmd.Wait(); close(wait) }()
 	c := moewire.NewClient(socket)
 	defer func() {
-		m.mu.Lock()
-		active := m.client == c
-		m.mu.Unlock()
-		if !active {
+		if m.client.Load() != c {
 			c.Close()
 		}
 	}()
@@ -342,16 +337,15 @@ func (m *Manager) start(d *agentpb.SetMoePlugin) error {
 		return errors.New("Moe version or protocol mismatch")
 	}
 	m.mu.Lock()
-	m.client = c
+	m.client.Store(c)
 	m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true}
 	m.mu.Unlock()
 	return nil
 }
 func (m *Manager) stop() {
 	m.mu.Lock()
-	cmd, c, ln, wait := m.cmd, m.client, m.listener, m.wait
+	cmd, c, ln, wait := m.cmd, m.client.Swap(nil), m.listener, m.wait
 	m.cmd = nil
-	m.client = nil
 	m.listener = nil
 	m.wait = nil
 	m.mu.Unlock()

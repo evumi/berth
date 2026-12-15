@@ -46,7 +46,26 @@ const cacheRevalidateTimeout = 30 * time.Second
 // next request for the key tries again.
 const cacheRevalidateMax = 32
 
-// edgeCache is the response cache of one edge: the store, singleflight, counters.
+// Hit-for-Pass bounds: negative cache for uncacheable dynamic GET responses so concurrent
+// requests bypass singleflight instead of head-of-line blocking on <-f.decided.
+const (
+	hfpTTL          = 30 * time.Second
+	hfpShards       = 16
+	hfpMaxPerShard  = 256
+)
+
+type hfpEntry struct {
+	host    string
+	path    string
+	expires int64 // unix nanos
+}
+
+type hfpShard struct {
+	mu      sync.RWMutex
+	entries map[string]hfpEntry
+}
+
+// edgeCache is the response cache of one edge: the store, singleflight, Hit-for-Pass, counters.
 type edgeCache struct {
 	dir     string // the cache directory ("": nothing is kept across restarts)
 	st      *cacheStore
@@ -59,10 +78,13 @@ type edgeCache struct {
 	// revalidating holds one token per background revalidation in flight.
 	revalidating chan struct{}
 
+	hfp [hfpShards]hfpShard
+
 	hits, misses, stale, revalidated, bypass atomic.Int64
 
-	hmu   sync.Mutex
-	hosts map[string]*hostCounters
+	hmu       sync.Mutex
+	hosts     map[string]*hostCounters
+	hostsSnap atomic.Pointer[map[string]*hostCounters]
 }
 
 type hostCounters struct{ hits, misses atomic.Int64 }
@@ -89,11 +111,100 @@ func (f *cacheFlight) decide(store bool) {
 func newEdgeCache(dir string, log *slog.Logger, now func() time.Time) *edgeCache {
 	c := &edgeCache{st: newCacheStore(dir, log), now: now, log: log, flights: map[string]*cacheFlight{}, hosts: map[string]*hostCounters{},
 		revalidating: make(chan struct{}, cacheRevalidateMax)}
+	for i := range c.hfp {
+		c.hfp[i].entries = map[string]hfpEntry{}
+	}
+	empty := map[string]*hostCounters{}
+	c.hostsSnap.Store(&empty)
 	c.enabled.Store(true)
 	c.st.load()
 	c.dir = dir
 	c.loadCounters()
 	return c
+}
+
+func hfpShardIdx(key string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int(h & (hfpShards - 1))
+}
+
+func (c *edgeCache) isHitForPass(key string, now time.Time) bool {
+	sh := &c.hfp[hfpShardIdx(key)]
+	sh.mu.RLock()
+	e, ok := sh.entries[key]
+	sh.mu.RUnlock()
+	return ok && now.UnixNano() < e.expires
+}
+
+func (c *edgeCache) markHitForPass(key, host, path string, now time.Time) {
+	sh := &c.hfp[hfpShardIdx(key)]
+	nowNS := now.UnixNano()
+	sh.mu.RLock()
+	if e, exists := sh.entries[key]; exists && e.expires-nowNS > int64(hfpTTL/2) {
+		sh.mu.RUnlock()
+		return
+	}
+	sh.mu.RUnlock()
+	exp := now.Add(hfpTTL).UnixNano()
+	sh.mu.Lock()
+	if _, exists := sh.entries[key]; !exists && len(sh.entries) >= hfpMaxPerShard {
+		for k, v := range sh.entries {
+			if nowNS >= v.expires {
+				delete(sh.entries, k)
+			}
+		}
+		if len(sh.entries) >= hfpMaxPerShard {
+			var oldestKey string
+			var oldestExp int64
+			first := true
+			for k, v := range sh.entries {
+				if first || v.expires < oldestExp {
+					oldestKey, oldestExp, first = k, v.expires, false
+				}
+			}
+			if !first {
+				delete(sh.entries, oldestKey)
+			}
+		}
+	}
+	sh.entries[key] = hfpEntry{host: host, path: path, expires: exp}
+	sh.mu.Unlock()
+}
+
+func (c *edgeCache) clearHitForPass(key string) {
+	sh := &c.hfp[hfpShardIdx(key)]
+	sh.mu.RLock()
+	_, ok := sh.entries[key]
+	sh.mu.RUnlock()
+	if !ok {
+		return
+	}
+	sh.mu.Lock()
+	delete(sh.entries, key)
+	sh.mu.Unlock()
+}
+
+func (c *edgeCache) purgeHitForPass(keep func(hfpEntry) bool) {
+	for i := range c.hfp {
+		sh := &c.hfp[i]
+		sh.mu.Lock()
+		for k, v := range sh.entries {
+			if !keep(v) {
+				delete(sh.entries, k)
+			}
+		}
+		sh.mu.Unlock()
+	}
+}
+
+func (c *edgeCache) publishHostsLocked() {
+	snap := make(map[string]*hostCounters, len(c.hosts))
+	maps.Copy(snap, c.hosts)
+	c.hostsSnap.Store(&snap)
 }
 
 // cacheCountersFile holds the request counters across agent restarts, in the cache directory.
@@ -130,6 +241,7 @@ func (c *edgeCache) loadCounters() {
 		hc.misses.Store(v[1])
 		c.hosts[h] = hc
 	}
+	c.publishHostsLocked()
 	c.hmu.Unlock()
 }
 
@@ -202,6 +314,7 @@ func (c *edgeCache) configure(cfg *agentpb.EdgeCacheConfig) {
 	c.enabled.Store(enabled)
 	if !enabled {
 		c.st.purgeAll()
+		c.purgeHitForPass(func(hfpEntry) bool { return false })
 	}
 	c.st.configure(mem, disk, obj)
 }
@@ -214,6 +327,10 @@ func (c *edgeCache) sync(t *table, prevPurged map[string]bool, purges []*agentpb
 		h := t.hosts[e.host]
 		return h != nil && h.cache && e.deploy == deploymentOf(h)
 	})
+	c.purgeHitForPass(func(e hfpEntry) bool {
+		h := t.hosts[e.host]
+		return h != nil && h.cache
+	})
 	for _, p := range purges {
 		if prevPurged[p.GetId()] {
 			continue
@@ -221,30 +338,44 @@ func (c *edgeCache) sync(t *table, prevPurged map[string]bool, purges []*agentpb
 		host := hostOnly(p.GetHost())
 		if p.GetPrefix() == "" {
 			n += c.st.purgeHost(host)
+			c.purgeHitForPass(func(e hfpEntry) bool { return e.host != host })
 		} else {
-			n += c.st.purgePrefix(host, p.GetPrefix())
+			prefix := p.GetPrefix()
+			n += c.st.purgePrefix(host, prefix)
+			c.purgeHitForPass(func(e hfpEntry) bool { return e.host != host || !strings.HasPrefix(e.path, prefix) })
 		}
 	}
 	if n > 0 {
 		c.log.Info("edge cache: entries purged", "count", n)
 	}
 	c.hmu.Lock()
+	changed := false
 	for h := range c.hosts {
 		if t.hosts[h] == nil {
 			delete(c.hosts, h)
+			changed = true
 		}
+	}
+	if changed {
+		c.publishHostsLocked()
 	}
 	c.hmu.Unlock()
 }
 
 func (c *edgeCache) host(host string) *hostCounters {
+	if snap := c.hostsSnap.Load(); snap != nil {
+		if h := (*snap)[host]; h != nil {
+			return h
+		}
+	}
 	c.hmu.Lock()
-	defer c.hmu.Unlock()
 	h := c.hosts[host]
 	if h == nil {
 		h = &hostCounters{}
 		c.hosts[host] = h
+		c.publishHostsLocked()
 	}
+	c.hmu.Unlock()
 	return h
 }
 
@@ -386,6 +517,12 @@ func (cw *cacheWriter) WriteHeader(code int) {
 	}
 	cw.wrote, cw.status = true, code
 	cw.act = cw.decide(code, cw.hdr)
+	if cw.act == actTee {
+		if cl, err := strconv.ParseInt(cw.hdr.Get("Content-Length"), 10, 64); err == nil && cl > 0 {
+			capSize := min(cl, cw.limit, 8<<20)
+			cw.buf = make([]byte, 0, capSize)
+		}
+	}
 	if cw.flight != nil && cw.act != actTee {
 		cw.flight.decide(false)
 	}
@@ -503,6 +640,10 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 			}
 		}
 	}
+	if ent == nil && (acceptsEventStream(r) || c.isHitForPass(key, now)) {
+		s.fetch(w, r, e, v, rid, key, nil, nil)
+		return
+	}
 	f, lead := c.join(key)
 	if !lead {
 		select {
@@ -590,6 +731,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		}
 		if r.Method != http.MethodGet || verdict == cacheBypass {
 			h.Set(CacheHeader, verdict)
+			if r.Method == http.MethodGet && status < 500 && status != http.StatusNotModified {
+				c.markHitForPass(key, host, r.URL.EscapedPath(), now)
+			}
 			return actPass
 		}
 		p, ok := responsePolicy(status, h, start, now)
@@ -607,6 +751,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		}
 		h.Set(CacheHeader, verdict)
 		if !ok {
+			if status < 500 && status != http.StatusNotModified {
+				c.markHitForPass(key, host, r.URL.EscapedPath(), now)
+			}
 			return actPass
 		}
 		params = p
@@ -623,13 +770,14 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if !ok {
 			// The 304's headers make the entry unstorable (private, no-store, a Set-Cookie):
 			// it goes, and the client gets the origin's own answer.
-			c.st.purge(func(x *cacheEntry) bool { return x.key != ent.key })
+			c.st.removeKey(ent.key)
 			if w != nil {
 				s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
 			}
 			return nil
 		}
 		ent = c.st.refresh(ent, h, respTime, p)
+		c.clearHitForPass(key)
 		if s.serveEntry(w, r, ent, cacheRevalidated, rid) {
 			return ent
 		}
@@ -659,6 +807,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			c.count(host, verdict)
 		}
 		if c.st.put(ne) {
+			c.clearHitForPass(key)
 			return ne
 		}
 		return nil
@@ -667,6 +816,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			// The body outgrew the object limit (or carried trailers) after MISS was sent: it
 			// was never storable, so it counts as a bypass like a declared oversize body.
 			verdict = cacheBypass
+			if r.Method == http.MethodGet {
+				c.markHitForPass(key, host, r.URL.EscapedPath(), respTime)
+			}
 		}
 		if w != nil {
 			c.count(host, verdict)
@@ -674,7 +826,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if ent != nil && r.Method == http.MethodGet && cw.status != http.StatusNotModified && cw.status < 500 {
 			// A full response that was not stored supersedes the entry (RFC 9111 §4.3.3): it
 			// is not served stale any more.
-			c.st.purge(func(x *cacheEntry) bool { return x.key != ent.key })
+			c.st.removeKey(ent.key)
 		}
 		return nil
 	}
@@ -721,7 +873,7 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	if r.Method == http.MethodGet && !notModified(r, ent) {
 		var err error
 		if body, err = s.cache.st.open(ent); err != nil {
-			s.cache.st.purge(func(x *cacheEntry) bool { return x.key != ent.key })
+			s.cache.st.removeEntry(ent)
 			return false
 		}
 		defer body.Close()
@@ -741,7 +893,9 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 		w.WriteHeader(http.StatusNotModified)
 		return true
 	}
-	maps.Copy(h, ent.header.Clone())
+	for k, vals := range ent.header {
+		h[k] = append([]string(nil), vals...)
+	}
 	// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
 	stripBerthTiming(h)
 	h.Add("Server-Timing", ingressTiming(s.tag))

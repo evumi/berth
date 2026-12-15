@@ -251,16 +251,23 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 	timing, _ := req.Context().Value(upstreamTimingKey{}).(*upstreamTiming)
+	geo, _ := req.Context().Value(geoChoiceKey{}).(*geoChoice)
 	start := t.now()
-	tried := map[*backend]bool{}
+	var tried map[*backend]bool
 	var lastErr error
-	for attempt := range 3 {
-		geo, _ := req.Context().Value(geoChoiceKey{}).(*geoChoice)
-		b := p.pickGeo(t.now(), tried, geo)
+	maxAttempts := 3
+	if len(p.backends) == 1 {
+		maxAttempts = 1
+	}
+	for attempt := range maxAttempts {
+		now := start
+		if attempt > 0 {
+			now = t.now()
+		}
+		b := p.pickGeo(now, tried, geo)
 		if b == nil {
 			break
 		}
-		tried[b] = true
 		out := req
 		if attempt > 0 {
 			out = req.Clone(req.Context())
@@ -284,9 +291,13 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		p.markDown(b, t.now().Add(passiveDown))
-		if !replayable {
+		if !replayable || attempt+1 >= maxAttempts {
 			break
 		}
+		if tried == nil {
+			tried = make(map[*backend]bool, maxAttempts)
+		}
+		tried[b] = true
 	}
 	if lastErr == nil {
 		lastErr = errNoBackend

@@ -169,33 +169,80 @@ func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cachePa
 // acceptsEncoding: the request can take a body in the entry's Content-Encoding (RFC 9110
 // §12.5.3): the coding is listed, or "*" is, with a weight other than 0.
 func acceptsEncoding(r *http.Request, enc string) bool {
+	_, _, ok := encodingWeightHeader(r.Header, enc)
+	return ok
+}
+
+// encodingWeightHeader returns the client's preference weight for enc, whether enc was
+// explicitly named (vs matched by wildcard or implicit identity), and whether it is acceptable.
+func encodingWeightHeader(h http.Header, enc string) (q float64, explicit bool, ok bool) {
 	if enc == "" {
-		return true
+		return 1.0, false, true
 	}
-	wildcard := false
-	for _, line := range r.Header.Values("Accept-Encoding") {
+	if h == nil {
+		return 0, false, false
+	}
+	wildcardOK := false
+	wildcardQ := 0.0
+	for _, line := range h["Accept-Encoding"] {
 		for v := range strings.SplitSeq(line, ",") {
 			name, params, _ := strings.Cut(strings.TrimSpace(v), ";")
 			name = strings.TrimSpace(name)
 			if !strings.EqualFold(name, enc) && name != "*" {
 				continue
 			}
-			accepted := true
+			w := 1.0
 			for p := range strings.SplitSeq(params, ";") {
-				if k, q, ok := strings.Cut(strings.TrimSpace(p), "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
-					if w, err := strconv.ParseFloat(strings.TrimSpace(q), 64); err == nil && w <= 0 {
-						accepted = false
+				if k, qv, has := strings.Cut(strings.TrimSpace(p), "="); has && strings.EqualFold(strings.TrimSpace(k), "q") {
+					if parsed, err := strconv.ParseFloat(strings.TrimSpace(qv), 64); err == nil {
+						w = parsed
 					}
 				}
 			}
 			if name == "*" {
-				wildcard = wildcard || accepted
+				if w > 0 {
+					wildcardOK = true
+					if w > wildcardQ {
+						wildcardQ = w
+					}
+				}
 				continue
 			}
-			return accepted
+			if w <= 0 {
+				return 0, true, false
+			}
+			return w, true, true
 		}
 	}
-	return wildcard
+	if wildcardOK {
+		return wildcardQ, false, true
+	}
+	return 0, false, false
+}
+
+func encodingRank(enc string) int {
+	switch enc {
+	case "br":
+		return 3
+	case "zstd":
+		return 2
+	case "gzip":
+		return 1
+	case "":
+		return 0
+	default:
+		return 1
+	}
+}
+
+// acceptsEventStream reports whether the client explicitly requested an SSE stream.
+func acceptsEventStream(r *http.Request) bool {
+	for _, v := range r.Header["Accept"] {
+		if containsFoldASCII(v, "text/event-stream") {
+			return true
+		}
+	}
+	return false
 }
 
 // notModified: the request's conditions match the stored entry (RFC 9110 §13.1), so a 304

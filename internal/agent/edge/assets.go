@@ -23,6 +23,30 @@ var assetTypes = map[string]string{
 	"toolbar.css": "text/css; charset=utf-8",
 }
 
+type embeddedAsset struct {
+	contentType string
+	data        []byte
+	etag        string
+}
+
+var embeddedAssets map[string]embeddedAsset
+
+func init() {
+	embeddedAssets = make(map[string]embeddedAsset, len(assetTypes))
+	for name, ct := range assetTypes {
+		b, err := assets.ReadFile("assets/" + name)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(b)
+		embeddedAssets[name] = embeddedAsset{
+			contentType: ct,
+			data:        b,
+			etag:        `"` + hex.EncodeToString(sum[:8]) + `"`,
+		}
+	}
+}
+
 var assetStart = time.Now()
 
 func (s *Server) asset(w http.ResponseWriter, r *http.Request, name string) {
@@ -32,20 +56,27 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	var b []byte
-	var err error
+	var etag string
 	if s.cfg.AssetsDir != "" {
+		var err error
 		b, err = os.ReadFile(filepath.Join(s.cfg.AssetsDir, name))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		sum := sha256.Sum256(b)
+		etag = `"` + hex.EncodeToString(sum[:8]) + `"`
 	} else {
-		b, err = assets.ReadFile("assets/" + name)
+		ea, exists := embeddedAssets[name]
+		if !exists {
+			http.NotFound(w, r)
+			return
+		}
+		b, etag = ea.data, ea.etag
 	}
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	sum := sha256.Sum256(b)
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:8])+`"`)
+	w.Header().Set("ETag", etag)
 	// Same-origin only: the toolbar never needs to load cross-origin.
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	http.ServeContent(w, r, name, assetStart, bytes.NewReader(b))

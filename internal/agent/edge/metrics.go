@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -19,11 +20,13 @@ var LatencyBucketBoundsMS = [24]int32{
 }
 
 const (
-	latencyWindowSeconds = 30
-	latencySlotSeconds   = 5
-	latencySlotCount     = latencyWindowSeconds / latencySlotSeconds // 6 × 5s = 30s
-	maxTrackedServices   = 2048
-	serviceIdleTTL       = 2 * time.Minute
+	latencyWindowSeconds       = 30
+	latencySlotSeconds         = 5
+	latencySlotCount           = latencyWindowSeconds / latencySlotSeconds // 6 × 5s = 30s
+	maxTrackedServices         = 2048
+	latencyShardCount          = 32
+	maxTrackedServicesPerShard = maxTrackedServices / latencyShardCount
+	serviceIdleTTL             = 2 * time.Minute
 )
 
 type latencyKey struct {
@@ -39,32 +42,58 @@ type latencySlot struct {
 }
 
 type serviceLatency struct {
+	mu         sync.Mutex
 	slots      [latencySlotCount]latencySlot
 	inFlight   int64
 	lastUpdate time.Time
 	lastActive time.Time
+	_          [64]byte // pad to avoid false sharing between adjacent services on 128B cache lines
+}
+
+type latencyShard struct {
+	mu   sync.RWMutex
+	svcs map[latencyKey]*serviceLatency
+	_    [96]byte // 128B cache-line padding to prevent false sharing across cores (Apple Silicon / ARM64)
 }
 
 // edgeLatencyTracker keeps a lightweight 30-second sliding window of latency histograms and
-// time-weighted average in-flight request counts per (service, environment), with zero extra
-// goroutines and bounded cardinality.
+// time-weighted average in-flight request counts per (service, environment), sharded across
+// 32 independent locks for multi-core scalability with zero extra goroutines.
 type edgeLatencyTracker struct {
 	now func() time.Time
 
-	mu     sync.Mutex
-	svcs   map[latencyKey]*serviceLatency
-	routed map[latencyKey]struct{}
+	routed atomic.Pointer[map[latencyKey]struct{}]
+	shards [latencyShardCount]latencyShard
 }
 
 func newEdgeLatencyTracker(now func() time.Time) *edgeLatencyTracker {
 	if now == nil {
 		now = time.Now
 	}
-	return &edgeLatencyTracker{
-		now:    now,
-		svcs:   map[latencyKey]*serviceLatency{},
-		routed: map[latencyKey]struct{}{},
+	tr := &edgeLatencyTracker{now: now}
+	empty := map[latencyKey]struct{}{}
+	tr.routed.Store(&empty)
+	for i := range tr.shards {
+		tr.shards[i].svcs = map[latencyKey]*serviceLatency{}
 	}
+	return tr
+}
+
+func latencyShardIndex(serviceID, envID string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(serviceID); i++ {
+		h ^= uint32(serviceID[i])
+		h *= 16777619
+	}
+	h ^= 0
+	h *= 16777619
+	for i := 0; i < len(envID); i++ {
+		h ^= uint32(envID[i])
+		h *= 16777619
+	}
+	// Mix high bits down so sequential suffixes like svc_0..svc_7 spread across distinct shards.
+	h ^= h >> 16
+	return int(h & (latencyShardCount - 1))
 }
 
 // setRouted replaces the set of currently routed (service, environment) pairs so snapshot
@@ -83,19 +112,27 @@ func (t *edgeLatencyTracker) setRouted(keys []latencyKey) {
 		}
 		next[k] = struct{}{}
 	}
-	t.mu.Lock()
-	t.routed = next
-	t.mu.Unlock()
+	t.routed.Store(&next)
+}
+
+var latencyBucketBoundsNS = [24]int64{
+	1e6, 2e6, 5e6, 10e6, 15e6, 25e6, 40e6, 60e6,
+	80e6, 100e6, 150e6, 200e6, 300e6, 400e6, 500e6, 750e6,
+	1000e6, 1500e6, 2000e6, 3000e6, 5000e6, 10000e6, 20000e6, 60000e6,
 }
 
 func latencyBucketIndex(d time.Duration) int {
-	ms := float64(d) / float64(time.Millisecond)
-	for i, bound := range LatencyBucketBoundsMS {
-		if ms <= float64(bound) {
-			return i
+	ns := int64(d)
+	lo, hi := 0, len(latencyBucketBoundsNS)-1
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if ns <= latencyBucketBoundsNS[mid] {
+			hi = mid
+		} else {
+			lo = mid + 1
 		}
 	}
-	return len(LatencyBucketBoundsMS) - 1
+	return lo
 }
 
 // integrate adds current inFlight * elapsed into the appropriate 5-second slot(s). Caller holds mu.
@@ -148,24 +185,35 @@ func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
 	}
 	start := t.now()
 	key := latencyKey{serviceID: serviceID, envID: envID}
+	sh := &t.shards[latencyShardIndex(serviceID, envID)]
 
-	t.mu.Lock()
-	sl := t.svcs[key]
+	// Lock-free-for-readers lookup of the per-service tracker; only take the shard write lock
+	// the first time a (serviceID, envID) is seen. Lock ordering is always sh.mu -> sl.mu.
+	sh.mu.RLock()
+	sl := sh.svcs[key]
+	sh.mu.RUnlock()
 	if sl == nil {
-		if len(t.svcs) >= maxTrackedServices {
-			t.pruneLocked(start)
+		sh.mu.Lock()
+		sl = sh.svcs[key]
+		if sl == nil {
+			if len(sh.svcs) >= maxTrackedServicesPerShard {
+				sh.pruneLocked(start)
+			}
+			if len(sh.svcs) >= maxTrackedServicesPerShard {
+				sh.mu.Unlock()
+				return func() {}
+			}
+			sl = &serviceLatency{lastUpdate: start, lastActive: start}
+			sh.svcs[key] = sl
 		}
-		if len(t.svcs) >= maxTrackedServices {
-			t.mu.Unlock()
-			return func() {}
-		}
-		sl = &serviceLatency{lastUpdate: start, lastActive: start}
-		t.svcs[key] = sl
+		sh.mu.Unlock()
 	}
+
+	sl.mu.Lock()
 	sl.integrate(start)
 	sl.inFlight++
 	sl.lastActive = start
-	t.mu.Unlock()
+	sl.mu.Unlock()
 
 	return func() {
 		end := t.now()
@@ -174,25 +222,26 @@ func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
 			dur = 0
 		}
 		bidx := latencyBucketIndex(dur)
-		t.mu.Lock()
-		if cur := t.svcs[key]; cur == sl {
-			sl.integrate(end)
-			if sl.inFlight > 0 {
-				sl.inFlight--
-			}
-			slot := sl.slotFor(end.Unix() / latencySlotSeconds)
-			slot.buckets[bidx]++
-			slot.count++
-			sl.lastActive = end
+		sl.mu.Lock()
+		sl.integrate(end)
+		if sl.inFlight > 0 {
+			sl.inFlight--
 		}
-		t.mu.Unlock()
+		slot := sl.slotFor(end.Unix() / latencySlotSeconds)
+		slot.buckets[bidx]++
+		slot.count++
+		sl.lastActive = end
+		sl.mu.Unlock()
 	}
 }
 
-func (t *edgeLatencyTracker) pruneLocked(now time.Time) {
-	for k, sl := range t.svcs {
-		if sl.inFlight == 0 && now.Sub(sl.lastActive) > serviceIdleTTL {
-			delete(t.svcs, k)
+func (sh *latencyShard) pruneLocked(now time.Time) {
+	for k, sl := range sh.svcs {
+		sl.mu.Lock()
+		idle := sl.inFlight == 0 && now.Sub(sl.lastActive) > serviceIdleTTL
+		sl.mu.Unlock()
+		if idle {
+			delete(sh.svcs, k)
 		}
 	}
 }
@@ -213,54 +262,64 @@ func (t *edgeLatencyTracker) snapshot() (metrics []*agentpb.EdgeServiceLatency, 
 		elapsed = 1
 	}
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	var routed map[latencyKey]struct{}
+	if rp := t.routed.Load(); rp != nil {
+		routed = *rp
+	}
+	out := make([]*agentpb.EdgeServiceLatency, 0, len(routed)+16)
+	emitted := make(map[latencyKey]struct{}, len(routed)+16)
 
-	t.pruneLocked(now)
-	out := make([]*agentpb.EdgeServiceLatency, 0, len(t.svcs)+len(t.routed))
-	emitted := make(map[latencyKey]struct{}, len(t.svcs))
-	for k, sl := range t.svcs {
-		sl.integrate(now)
-		var sum [24]uint64
-		var count uint64
-		var area float64
-		for i := range sl.slots {
-			slot := &sl.slots[i]
-			if slot.epoch < minEpoch || slot.epoch > nowEpoch {
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.Lock()
+		sh.pruneLocked(now)
+		for k, sl := range sh.svcs {
+			sl.mu.Lock()
+			sl.integrate(now)
+			var sum [24]uint64
+			var count uint64
+			var area float64
+			for si := range sl.slots {
+				slot := &sl.slots[si]
+				if slot.epoch < minEpoch || slot.epoch > nowEpoch {
+					continue
+				}
+				for b := range sum {
+					sum[b] += slot.buckets[b]
+				}
+				count += slot.count
+				area += slot.inFlightArea
+			}
+			curInFlight := sl.inFlight
+			sl.mu.Unlock()
+			_, isRouted := routed[k]
+			if count == 0 && area == 0 && curInFlight == 0 && !isRouted {
 				continue
 			}
-			for b := range sum {
-				sum[b] += slot.buckets[b]
+			avgInFlight := area / elapsed
+			if curInFlight > 0 && avgInFlight == 0 {
+				avgInFlight = float64(curInFlight) / elapsed
 			}
-			count += slot.count
-			area += slot.inFlightArea
+			var buckets []uint64
+			if count > 0 {
+				buckets = make([]uint64, len(sum))
+				copy(buckets, sum[:])
+			}
+			emitted[k] = struct{}{}
+			out = append(out, &agentpb.EdgeServiceLatency{
+				ServiceId:       k.serviceID,
+				EnvironmentId:   k.envID,
+				LatencyBuckets:  buckets,
+				SampleCount:     count,
+				AvgInFlight:     avgInFlight,
+				CurrentInFlight: curInFlight,
+			})
 		}
-		_, isRouted := t.routed[k]
-		if count == 0 && area == 0 && sl.inFlight == 0 && !isRouted {
-			continue
-		}
-		avgInFlight := area / elapsed
-		if sl.inFlight > 0 && avgInFlight == 0 {
-			avgInFlight = float64(sl.inFlight) / elapsed
-		}
-		var buckets []uint64
-		if count > 0 {
-			buckets = make([]uint64, len(sum))
-			copy(buckets, sum[:])
-		}
-		emitted[k] = struct{}{}
-		out = append(out, &agentpb.EdgeServiceLatency{
-			ServiceId:       k.serviceID,
-			EnvironmentId:   k.envID,
-			LatencyBuckets:  buckets,
-			SampleCount:     count,
-			AvgInFlight:     avgInFlight,
-			CurrentInFlight: sl.inFlight,
-		})
+		sh.mu.Unlock()
 	}
 	// Retain an explicit zero in-flight observation for routed idle services so autoscalers
 	// distinguish idle routed services from services without edge metrics and can scale down.
-	for k := range t.routed {
+	for k := range routed {
 		if _, ok := emitted[k]; ok {
 			continue
 		}

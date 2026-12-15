@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +90,11 @@ type trafficShard struct {
 	buckets map[trafficKey]*trafficBucket
 }
 
+type cachedDailySalt struct {
+	dayNum int64
+	salt   []byte
+}
+
 // edgeTrafficCollector aggregates privacy-preserving per-hour HTTP traffic deltas in memory
 // across 32 independent shards until drained on the agent heartbeat. No IP addresses, cookies,
 // or query strings are stored.
@@ -97,6 +103,7 @@ type edgeTrafficCollector struct {
 
 	hllPrecision atomic.Int32
 	rawSink      atomic.Pointer[func(core.EdgeTrafficEvent)]
+	saltCache    atomic.Pointer[cachedDailySalt]
 
 	saltMu     sync.RWMutex
 	panelSalts map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
@@ -165,6 +172,14 @@ func trafficShardIndex(orgID, svcID, envID string) int {
 	return int(h & (trafficShardCount - 1))
 }
 
+func utcDayNumber(t time.Time) int64 {
+	u := t.Unix()
+	if u >= 0 {
+		return u / 86400
+	}
+	return (u - 86399) / 86400
+}
+
 func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay string, nextSalt []byte) {
 	c.saltMu.Lock()
 	defer c.saltMu.Unlock()
@@ -183,18 +198,25 @@ func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay 
 			delete(c.panelSalts, d)
 		}
 	}
+	c.saltCache.Store(nil)
 }
 
 func (c *edgeTrafficCollector) salt(now time.Time) []byte {
+	dayNum := utcDayNumber(now)
+	if cs := c.saltCache.Load(); cs != nil && cs.dayNum == dayNum {
+		return cs.salt
+	}
 	day := now.UTC().Format("2006-01-02")
 	c.saltMu.RLock()
 	if salt := c.panelSalts[day]; len(salt) >= 16 {
 		c.saltMu.RUnlock()
+		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
 		return salt
 	}
 	if c.localDay == day && len(c.localSalt) >= 16 {
 		salt := c.localSalt
 		c.saltMu.RUnlock()
+		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
 		return salt
 	}
 	c.saltMu.RUnlock()
@@ -202,6 +224,7 @@ func (c *edgeTrafficCollector) salt(now time.Time) []byte {
 	c.saltMu.Lock()
 	defer c.saltMu.Unlock()
 	if salt := c.panelSalts[day]; len(salt) >= 16 {
+		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
 		return salt
 	}
 	if c.localDay != day || len(c.localSalt) < 16 {
@@ -210,6 +233,7 @@ func (c *edgeTrafficCollector) salt(now time.Time) []byte {
 		c.localDay = day
 		c.localSalt = buf
 	}
+	c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: c.localSalt})
 	return c.localSalt
 }
 
@@ -254,6 +278,27 @@ func (c *edgeTrafficCollector) recordWithMeta(
 	durationUS int64,
 	selfHosts ...map[string]struct{},
 ) {
+	var addr netip.Addr
+	if clientIP != "" {
+		if a, err := netip.ParseAddr(strings.TrimSpace(clientIP)); err == nil {
+			addr = a
+			clientIP = ""
+		}
+	}
+	c.recordWithAddr(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, addr, clientIP, contentType, hdrs, status, respBytes, requestID, durationUS, selfHosts...)
+}
+
+func (c *edgeTrafficCollector) recordWithAddr(
+	orgID, svcID, envID, host, method, rawPath, cleanPath, referer string,
+	clientAddr netip.Addr,
+	fallbackIP, contentType string,
+	hdrs trafficRequestHeaders,
+	status int,
+	respBytes int64,
+	requestID string,
+	durationUS int64,
+	selfHosts ...map[string]struct{},
+) {
 	if orgID == "" || svcID == "" || envID == "" {
 		return
 	}
@@ -275,6 +320,7 @@ func (c *edgeTrafficCollector) recordWithMeta(
 	now := c.now().UTC()
 	hourUnix := now.Truncate(time.Hour).Unix()
 	key := trafficKey{orgID: orgID, svcID: svcID, envID: envID, hourUnix: hourUnix}
+	hasVisitorIdentity := clientAddr.IsValid() || fallbackIP != "" || hdrs.userAgent != ""
 
 	// Run all pure request classification, referrer parsing, route normalization, and visitor
 	// hashing outside the shard lock so concurrent requests never contend on pure CPU work.
@@ -320,8 +366,8 @@ func (c *edgeTrafficCollector) recordWithMeta(
 				isPageView = true
 				routeKey = core.NormalizeTrafficRoute(cleanPath)
 				ref = getRef()
-				if clientIP != "" || hdrs.userAgent != "" {
-					visitorHash = hashVisitor(c.salt(now), clientIP, hdrs.userAgent)
+				if hasVisitorIdentity {
+					visitorHash = hashVisitorAddr(c.salt(now), clientAddr, fallbackIP, hdrs.userAgent)
 					hasVisitorHash = true
 				}
 			}
@@ -339,9 +385,9 @@ func (c *edgeTrafficCollector) recordWithMeta(
 			var vhBuf [8]byte
 			binary.BigEndian.PutUint64(vhBuf[:], visitorHash)
 			vhHex = hex.EncodeToString(vhBuf[:])
-		} else if clientIP != "" || hdrs.userAgent != "" {
+		} else if hasVisitorIdentity {
 			var vhBuf [8]byte
-			binary.BigEndian.PutUint64(vhBuf[:], hashVisitor(c.salt(now), clientIP, hdrs.userAgent))
+			binary.BigEndian.PutUint64(vhBuf[:], hashVisitorAddr(c.salt(now), clientAddr, fallbackIP, hdrs.userAgent))
 			vhHex = hex.EncodeToString(vhBuf[:])
 		}
 		(*sinkPtr)(core.EdgeTrafficEvent{
@@ -677,14 +723,38 @@ func (c *edgeTrafficCollector) requeue(deltas []*agentpb.EdgeTrafficDelta) {
 }
 
 func hashVisitor(salt []byte, clientIP, userAgent string) uint64 {
+	var addr netip.Addr
+	if clientIP != "" {
+		if a, err := netip.ParseAddr(strings.TrimSpace(clientIP)); err == nil {
+			addr = a
+			clientIP = ""
+		}
+	}
+	return hashVisitorAddr(salt, addr, clientIP, userAgent)
+}
+
+// hashVisitorAddr hashes the normalized visitor IP directly from netip.Addr (avoiding the
+// Addr -> string -> ParseAddr round-trip while producing bit-identical output to
+// core.NormalizeVisitorIP).
+func hashVisitorAddr(salt []byte, addr netip.Addr, fallbackIP, userAgent string) uint64 {
 	mac := hmac.New(sha256.New, salt)
-	_, _ = mac.Write([]byte(core.NormalizeVisitorIP(clientIP)))
+	if addr.IsValid() {
+		addr = addr.Unmap()
+		if addr.Is6() {
+			addr = netip.PrefixFrom(addr, 64).Masked().Addr()
+		}
+		var ipBuf [64]byte
+		_, _ = mac.Write(addr.AppendTo(ipBuf[:0]))
+	} else if fallbackIP != "" {
+		_, _ = mac.Write([]byte(core.NormalizeVisitorIP(fallbackIP)))
+	}
 	_, _ = mac.Write([]byte{0})
 	if len(userAgent) > 256 {
 		userAgent = userAgent[:256]
 	}
 	_, _ = mac.Write([]byte(userAgent))
-	sum := mac.Sum(nil)
+	var sumBuf [sha256.Size]byte
+	sum := mac.Sum(sumBuf[:0])
 	return binary.BigEndian.Uint64(sum[:8])
 }
 
@@ -937,10 +1007,10 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *tab
 		rawPath = r.URL.Path
 	}
 	cleanPath := sanitizeTrafficPath(r.URL.Path)
-	var clientIP string
+	var clientAddr netip.Addr
 	var cloudflare bool
 	if addr, cf, ok := s.clientIP(r, e); ok {
-		clientIP = addr.String()
+		clientAddr = addr
 		cloudflare = cf
 	}
 	referer := headerFirst(r.Header, "Referer")
@@ -977,7 +1047,7 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, t *tab
 			ct = tw.Header().Get("Content-Type")
 		}
 		durUS := time.Since(started).Microseconds()
-		s.traffic.recordWithMeta(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes, rid, durUS, selfHosts)
+		s.traffic.recordWithAddr(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientAddr, "", ct, hdrs, status, tw.bytes, rid, durUS, selfHosts)
 	}
 }
 
@@ -1014,10 +1084,17 @@ func headerFirst(h http.Header, canonicalKey string) string {
 func trafficClientHTTPS(r *http.Request, cloudflare bool) bool {
 	if cloudflare {
 		if v := r.Header["Cf-Visitor"]; len(v) == 1 && len(v[0]) > 0 && len(v[0]) <= 128 {
+			raw := v[0]
+			switch raw {
+			case `{"scheme":"https"}`:
+				return true
+			case `{"scheme":"http"}`:
+				return false
+			}
 			var cfv struct {
 				Scheme string `json:"scheme"`
 			}
-			if json.Unmarshal([]byte(v[0]), &cfv) == nil && cfv.Scheme != "" {
+			if json.Unmarshal([]byte(raw), &cfv) == nil && cfv.Scheme != "" {
 				return strings.EqualFold(cfv.Scheme, "https")
 			}
 		}

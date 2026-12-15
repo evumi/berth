@@ -133,10 +133,10 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 			return nil, "", fmt.Errorf("certificate %q: empty cert or key", c.GetName())
 		}
 		crt, key := c.GetName()+".crt", c.GetName()+".key"
-		if err := atomicfile.Write(filepath.Join(certDir, crt), c.GetCertPem(), 0o600); err != nil {
+		if err := writeFileIfChanged(filepath.Join(certDir, crt), c.GetCertPem(), 0o600); err != nil {
 			return nil, "", err
 		}
-		if err := atomicfile.Write(filepath.Join(certDir, key), c.GetKeyPem(), 0o600); err != nil {
+		if err := writeFileIfChanged(filepath.Join(certDir, key), c.GetKeyPem(), 0o600); err != nil {
 			return nil, "", err
 		}
 		keep[crt], keep[key] = true, true
@@ -191,6 +191,17 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 	}
 	res.Confirmed = true
 	return res, relayWarn, nil
+}
+
+// writeFileIfChanged skips rewriting a cert or key whose bytes and permissions already match,
+// avoiding unnecessary fsyncs and Traefik TLS reloads when routes change without rotating certs.
+func writeFileIfChanged(path string, content []byte, mode os.FileMode) error {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, content) {
+		if info, serr := os.Stat(path); serr == nil && info.Mode().Perm() == mode {
+			return nil
+		}
+	}
+	return atomicfile.Write(path, content, mode)
 }
 
 func joinWarnings(ws ...string) string {

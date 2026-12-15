@@ -330,32 +330,49 @@ func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 		if len(r.Transaction) != 64 {
 			return wafwire.Verdict{}, errors.New("invalid transaction")
 		}
+		now := time.Now()
+		var expired []types.Transaction
 		e.pendingMu.Lock()
-		e.pruneLocked(time.Now())
+		if len(e.pending) >= e.maxPending {
+			expired = e.pruneLocked(now)
+		}
 		if _, exists := e.pending[r.Transaction]; exists || len(e.pending) >= e.maxPending {
 			e.pendingMu.Unlock()
+			closeTransactions(expired)
 			return wafwire.Verdict{}, errors.New("WAF response capacity exhausted")
 		}
-		e.pending[r.Transaction] = pending{tx: tx, profile: v.profile, expires: time.Now().Add(10 * time.Minute)}
+		e.pending[r.Transaction] = pending{tx: tx, profile: v.profile, expires: now.Add(10 * time.Minute)}
 		retained = true
 		e.pendingMu.Unlock()
+		closeTransactions(expired)
 	}
 
 	return out, nil
 }
+
+var emptyWAFMatches = []core.WAFMatch{}
+
 func verdict(tx types.Transaction, p core.WAFProfile, interruption *types.Interruption) wafwire.Verdict {
-	out := wafwire.Verdict{Action: "allow", Matches: []core.WAFMatch{}}
-	seen := map[int]bool{}
+	out := wafwire.Verdict{Action: "allow", Matches: emptyWAFMatches}
+	var seen map[int]bool
 	for _, m := range tx.MatchedRules() {
 		id := m.Rule().ID()
+		if id < 900000 || seen[id] {
+			continue
+		}
 		security := false
 		for _, tag := range m.Rule().Tags() {
 			if strings.HasPrefix(tag, "attack-") {
 				security = true
+				break
 			}
 		}
-		if id < 900000 || seen[id] || !security {
+		if !security {
 			continue
+		}
+		if seen == nil {
+			seen = make(map[int]bool, 4)
+			out.Matches = make([]core.WAFMatch, 0, 4)
 		}
 		seen[id] = true
 		out.Matches = append(out.Matches, core.WAFMatch{RuleID: id})
@@ -371,23 +388,34 @@ func verdict(tx types.Transaction, p core.WAFProfile, interruption *types.Interr
 	}
 	return out
 }
-func (e *Engine) pruneLocked(now time.Time) {
+func closeTransactions(txs []types.Transaction) {
+	for _, tx := range txs {
+		_ = tx.Close()
+	}
+}
+func (e *Engine) pruneLocked(now time.Time) []types.Transaction {
+	var expired []types.Transaction
 	for key, v := range e.pending {
 		if !now.Before(v.expires) {
 			delete(e.pending, key)
-			_ = v.tx.Close()
+			expired = append(expired, v.tx)
 		}
 	}
+	return expired
 }
 func (e *Engine) take(token, profile string) (pending, bool) {
 	e.pendingMu.Lock()
-	defer e.pendingMu.Unlock()
-	e.pruneLocked(time.Now())
 	v, ok := e.pending[token]
 	if !ok || v.profile.ID != profile {
+		e.pendingMu.Unlock()
 		return pending{}, false
 	}
 	delete(e.pending, token)
+	e.pendingMu.Unlock()
+	if !time.Now().Before(v.expires) {
+		_ = v.tx.Close()
+		return pending{}, false
+	}
 	return v, true
 }
 func (e *Engine) Release(r wafwire.Release) {
@@ -395,7 +423,12 @@ func (e *Engine) Release(r wafwire.Release) {
 		_ = v.tx.Close()
 	}
 }
-func (e *Engine) Reap() { e.pendingMu.Lock(); defer e.pendingMu.Unlock(); e.pruneLocked(time.Now()) }
+func (e *Engine) Reap() {
+	e.pendingMu.Lock()
+	expired := e.pruneLocked(time.Now())
+	e.pendingMu.Unlock()
+	closeTransactions(expired)
+}
 func (e *Engine) Close() {
 	e.pendingMu.Lock()
 	defer e.pendingMu.Unlock()

@@ -48,7 +48,7 @@ type Manager struct {
 	cmd                                                       *exec.Cmd
 	wait                                                      chan error
 	listener                                                  net.Listener
-	client                                                    *wafwire.Client
+	client                                                    atomic.Pointer[wafwire.Client]
 	status                                                    core.WAFPluginStatus
 	events                                                    []core.WAFEvent
 	eventBase                                                 int64              // sequence number of events[0]; see eventKey
@@ -63,11 +63,26 @@ type Manager struct {
 	active                                                    *agentpb.SetWAFPlugin // command the currently running process was started with, nil when not running
 	// saved is the stateMark of the last saved state (run loop only); drained counts the events
 	// handed to the panel, so a save follows an emptied queue too.
-	saved        uint64
-	saveMu       sync.Mutex
-	drained      atomic.Uint64
-	forceRestart bool // set by a caller (e.g. a rejected /configure) that wants a restart regardless of whether desired changed
+	saved         uint64
+	saveMu        sync.Mutex
+	drained       atomic.Uint64
+	forceRestart  bool // set by a caller (e.g. a rejected /configure) that wants a restart regardless of whether desired changed
+	releaseMu     sync.RWMutex
+	releaseClosed bool
+	releaseCh     chan wafReleaseJob
+	releaseWG     sync.WaitGroup
 }
+
+type wafReleaseJob struct {
+	rel     wafwire.Release
+	timeout time.Duration
+	onDone  func()
+}
+
+const (
+	wafReleaseQueueSize = 256
+	wafReleaseWorkers   = 4
+)
 
 // wafPluginMaterialEqual reports whether two commands would start the identical plugin process:
 // same enablement, binary version/checksum and resource limits. Incidental fields (currently
@@ -110,7 +125,7 @@ func New(ctx context.Context, c Config) *Manager {
 		c.HTTP = &http.Client{Timeout: 10 * time.Minute}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	m := &Manager{cfg: c, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}), status: core.WAFPluginStatus{State: "disabled"}}
+	m := &Manager{cfg: c, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}), status: core.WAFPluginStatus{State: "disabled"}, releaseCh: make(chan wafReleaseJob, wafReleaseQueueSize)}
 	if b, err := os.ReadFile(filepath.Join(c.DataDir, "waf-plugin.json")); err == nil {
 		var d agentpb.SetWAFPlugin
 		if protojson.Unmarshal(b, &d) == nil && d.Enabled && d.Version == c.Version {
@@ -118,11 +133,42 @@ func New(ctx context.Context, c Config) *Manager {
 		}
 	}
 	m.loadState()
+	for range wafReleaseWorkers {
+		m.releaseWG.Add(1)
+		go m.releaseWorker()
+	}
 	go m.run()
 	m.kick()
 	return m
 }
-func (m *Manager) Close() { m.cancel(); <-m.done }
+func (m *Manager) releaseWorker() {
+	defer m.releaseWG.Done()
+	for job := range m.releaseCh {
+		if c := m.client.Load(); c != nil {
+			timeout := job.timeout
+			if timeout <= 0 {
+				timeout = 500 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			_ = c.Call(ctx, "/release", job.rel, &struct{}{})
+			cancel()
+		}
+		if job.onDone != nil {
+			job.onDone()
+		}
+	}
+}
+func (m *Manager) Close() {
+	m.cancel()
+	<-m.done
+	m.releaseMu.Lock()
+	if !m.releaseClosed && m.releaseCh != nil {
+		m.releaseClosed = true
+		close(m.releaseCh)
+	}
+	m.releaseMu.Unlock()
+	m.releaseWG.Wait()
+}
 
 // stateFile keeps, across agent restarts, what only this process knew: the events the panel
 // has not collected yet and the counters behind the Edge overview (blocks in the last 24
@@ -273,7 +319,7 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	}
 	m.mu.Lock()
 	m.profiles = append([]core.WAFProfile(nil), ps...)
-	c := m.client
+	c := m.client.Load()
 	m.mu.Unlock()
 	if c == nil {
 		return nil
@@ -312,21 +358,25 @@ var errRulesOnly = errors.New("WAF engine not installed (custom rules only)")
 func (m *Manager) rulesOnly() bool { return m.desired == nil || !m.desired.Enabled }
 
 func (m *Manager) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
-	m.mu.Lock()
-	c := m.client
-	rulesOnly := c == nil && m.rulesOnly()
-	m.mu.Unlock()
+	c := m.client.Load()
 	var v wafwire.Verdict
-	if rulesOnly {
-		// Neither an inspection nor a failure: counting every request here made a healthy
-		// rules-only node look as if its engine failed all of them.
-		return v, errRulesOnly
+	if c == nil {
+		m.mu.Lock()
+		c = m.client.Load()
+		rulesOnly := c == nil && m.rulesOnly()
+		m.mu.Unlock()
+		if rulesOnly {
+			// Neither an inspection nor a failure: counting every request here made a healthy
+			// rules-only node look as if its engine failed all of them.
+			return v, errRulesOnly
+		}
+		if c == nil {
+			m.inspections.Add(1)
+			m.failures.Add(1)
+			return v, errors.New("WAF plugin unavailable")
+		}
 	}
 	m.inspections.Add(1)
-	if c == nil {
-		m.failures.Add(1)
-		return v, errors.New("WAF plugin unavailable")
-	}
 	err := c.Call(ctx, "/inspect", r, &v)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -687,10 +737,7 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 	go func() { wait <- cmd.Wait(); close(wait) }()
 	c := wafwire.NewClient(socket)
 	defer func() {
-		m.mu.Lock()
-		active := m.client == c
-		m.mu.Unlock()
-		if !active {
+		if m.client.Load() != c {
 			c.Close()
 		}
 	}()
@@ -728,7 +775,7 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 		return errors.New("WAF configuration failed")
 	}
 	m.mu.Lock()
-	m.client = c
+	m.client.Store(c)
 	m.active = d
 	m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true, RejectedProfiles: configured.Failed}
 	m.mu.Unlock()
@@ -763,9 +810,8 @@ func (m *Manager) ResponseCapacity() int {
 }
 func (m *Manager) stop() {
 	m.mu.Lock()
-	cmd, c, ln, wait := m.cmd, m.client, m.listener, m.wait
+	cmd, c, ln, wait := m.cmd, m.client.Swap(nil), m.listener, m.wait
 	m.cmd = nil
-	m.client = nil
 	m.listener = nil
 	m.wait = nil
 	m.active = nil
@@ -799,19 +845,20 @@ func processRSS(pid int) uint64 {
 }
 
 func (m *Manager) InspectResponse(ctx context.Context, r wafwire.Response) (wafwire.Verdict, error) {
-	m.mu.Lock()
-	c := m.client
-	m.mu.Unlock()
+	c := m.client.Load()
 	var v wafwire.Verdict
 	if c == nil {
 		m.mu.Lock()
-		rulesOnly := m.rulesOnly()
+		c = m.client.Load()
+		rulesOnly := c == nil && m.rulesOnly()
 		m.mu.Unlock()
 		if rulesOnly {
 			return v, errRulesOnly
 		}
-		m.failures.Add(1)
-		return v, errors.New("WAF unavailable")
+		if c == nil {
+			m.failures.Add(1)
+			return v, errors.New("WAF unavailable")
+		}
 	}
 	if err := c.Call(ctx, "/response", r, &v); err != nil {
 		if ctx.Err() != nil {
@@ -834,10 +881,29 @@ func (m *Manager) InspectResponse(ctx context.Context, r wafwire.Response) (wafw
 	return v, nil
 }
 func (m *Manager) Release(ctx context.Context, r wafwire.Release) {
-	m.mu.Lock()
-	c := m.client
-	m.mu.Unlock()
-	if c != nil {
+	if c := m.client.Load(); c != nil {
 		_ = c.Call(ctx, "/release", r, &struct{}{})
+	}
+}
+
+// ReleaseAsync enqueues a pending transaction release onto the manager's bounded background
+// worker pool so cache hits and redirects do not block on a Unix-socket /release round-trip.
+// onDone runs after the engine confirms the release so edge's held counter stays synchronized.
+func (m *Manager) ReleaseAsync(r wafwire.Release, timeout time.Duration, onDone func()) bool {
+	if m.releaseCh == nil {
+		return false
+	}
+	m.releaseMu.RLock()
+	if m.releaseClosed {
+		m.releaseMu.RUnlock()
+		return false
+	}
+	select {
+	case m.releaseCh <- wafReleaseJob{rel: r, timeout: timeout, onDone: onDone}:
+		m.releaseMu.RUnlock()
+		return true
+	default:
+		m.releaseMu.RUnlock()
+		return false
 	}
 }

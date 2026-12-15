@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/netip"
@@ -9,6 +10,57 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 )
+
+type reqClientIPKey struct{}
+
+// reqClientIPCache memoizes parsed peer/forwarded vantage and policy lookups for the lifetime
+// of one HTTP request so traffic, attack mode, WAF, MoE, geo, and proxy headers do not re-parse
+// RemoteAddr, X-Forwarded-For, and CIDR tables repeatedly.
+type reqClientIPCache struct {
+	vantageDone bool
+	rawValid    bool
+	raw         netip.Addr
+	peer        netip.Addr
+	chain       string
+	final       bool
+
+	edgeDone   bool
+	edgePolicy *clientPolicy
+	edgeAddr   netip.Addr
+	edgeCF     bool
+	edgeOK     bool
+
+	lastPolicy *clientPolicy
+	lastAddr   netip.Addr
+	lastCF     bool
+	lastStr    string
+}
+
+func withClientIPCache(r *http.Request) *http.Request {
+	if _, ok := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); ok {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), reqClientIPKey{}, &reqClientIPCache{}))
+}
+
+func cachedVantage(r *http.Request, cache *reqClientIPCache) (raw, peer netip.Addr, chain string, final, ok bool) {
+	if cache != nil && cache.vantageDone {
+		return cache.raw, cache.peer, cache.chain, cache.final, cache.rawValid
+	}
+	raw, ok = remoteAddr(r)
+	if ok {
+		peer, chain, final = vantage(r, raw)
+	}
+	if cache != nil {
+		cache.vantageDone = true
+		cache.rawValid = ok
+		cache.raw = raw
+		cache.peer = peer
+		cache.chain = chain
+		cache.final = final
+	}
+	return raw, peer, chain, final, ok
+}
 
 // These are Cloudflare's published IPv4 and IPv6 proxy ranges; keep in sync with
 // the panel's built-in ranges when Cloudflare publishes changes.
@@ -150,22 +202,49 @@ func pick(r *http.Request, peer netip.Addr, chain string, p *clientPolicy) (clie
 // resolveAddr is the client address under p and whether it came from a verified Cloudflare
 // peer. The address is invalid when the request's peer address does not parse.
 func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
-	raw, ok := remoteAddr(r)
+	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	if cache != nil && cache.lastPolicy == p {
+		return cache.lastAddr, cache.lastCF
+	}
+	_, peer, chain, final, ok := cachedVantage(r, cache)
 	if !ok {
+		if cache != nil {
+			cache.lastPolicy, cache.lastAddr, cache.lastCF, cache.lastStr = p, netip.Addr{}, false, ""
+		}
 		return netip.Addr{}, false
 	}
-	peer, chain, final := vantage(r, raw)
+	var addr netip.Addr
+	var cf bool
 	if final {
-		return peer, false
+		addr, cf = peer, false
+	} else {
+		addr, cf = pick(r, peer, chain, p)
 	}
-	return pick(r, peer, chain, p)
+	if cache != nil {
+		cache.lastPolicy, cache.lastAddr, cache.lastCF, cache.lastStr = p, addr, cf, ""
+	}
+	return addr, cf
 }
 
 // resolveClientIP is resolveAddr as text; "" when the peer address is unusable.
 func resolveClientIP(r *http.Request, p *clientPolicy) (string, bool) {
+	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	if cache != nil && cache.lastPolicy == p {
+		if !cache.lastAddr.IsValid() {
+			return "", false
+		}
+		if cache.lastStr == "" {
+			cache.lastStr = cache.lastAddr.String()
+		}
+		return cache.lastStr, cache.lastCF
+	}
 	a, cf := resolveAddr(r, p)
 	if !a.IsValid() {
 		return "", false
 	}
-	return a.String(), cf
+	s := a.String()
+	if cache != nil && cache.lastPolicy == p {
+		cache.lastStr = s
+	}
+	return s, cf
 }

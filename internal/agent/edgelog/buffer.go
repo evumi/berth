@@ -30,16 +30,25 @@ func (b *Buffer) Snapshot() core.EdgeLogSnapshot {
 	return out
 }
 
-func (b *Buffer) Handler(parent slog.Handler) slog.Handler { return &handler{b, parent} }
+func (b *Buffer) Handler(parent slog.Handler) slog.Handler {
+	return b.HandlerWithLevel(parent, slog.LevelDebug)
+}
+
+func (b *Buffer) HandlerWithLevel(parent slog.Handler, level slog.Level) slog.Handler {
+	return &handler{buffer: b, parent: parent, level: level}
+}
 
 type handler struct {
 	buffer *Buffer
 	parent slog.Handler
+	level  slog.Level
 }
 
-func (h *handler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *handler) Enabled(ctx context.Context, l slog.Level) bool {
+	return l >= h.level || h.parent.Enabled(ctx, l)
+}
 func (h *handler) Handle(ctx context.Context, r slog.Record) error {
-	if core.ValidEdgeLogMessage(r.Message) {
+	if r.Level >= h.level && core.ValidEdgeLogMessage(r.Message) {
 		b := h.buffer
 		b.mu.Lock()
 		b.sequence++
@@ -56,8 +65,8 @@ func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 	return nil
 }
 func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &handler{h.buffer, h.parent.WithAttrs(attrs)}
+	return &handler{buffer: h.buffer, parent: h.parent.WithAttrs(attrs), level: h.level}
 }
 func (h *handler) WithGroup(name string) slog.Handler {
-	return &handler{h.buffer, h.parent.WithGroup(name)}
+	return &handler{buffer: h.buffer, parent: h.parent.WithGroup(name), level: h.level}
 }
