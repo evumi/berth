@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -55,12 +56,30 @@ func (h *orgHandle) loadWarmState() otelWarmState {
 	return st
 }
 
+func normalizeDirtyDays(days []int64, prunedBefore int64) []int64 {
+	if len(days) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(days))
+	for _, d := range days {
+		if d >= prunedBefore {
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	out = slices.Compact(out)
+	return out
+}
+
 func (h *orgHandle) saveWarmState(st otelWarmState) error {
 	if err := os.MkdirAll(h.dir, 0o700); err != nil {
 		return err
 	}
-	sort.Slice(st.REDDirtyDays, func(i, j int) bool { return st.REDDirtyDays[i] < st.REDDirtyDays[j] })
-	sort.Slice(st.ErrorDirtyDays, func(i, j int) bool { return st.ErrorDirtyDays[i] < st.ErrorDirtyDays[j] })
+	st.REDDirtyDays = normalizeDirtyDays(st.REDDirtyDays, st.REDHotPrunedBefore)
+	st.ErrorDirtyDays = normalizeDirtyDays(st.ErrorDirtyDays, st.ErrorHotPrunedBefore)
 	b, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -178,6 +197,9 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			return ys.db, nil
 		}
 	}
+	if writable && h.sealedYears[year] {
+		return nil, telemetry.ErrShardSealed
+	}
 	path := filepath.Join(h.dir, telemetry.YearFileName(year))
 	expected := telemetry.ShardMeta{
 		Scope:     telemetry.ScopeOrg,
@@ -200,10 +222,22 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			return nil, err
 		}
 		h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		if meta.Sealed {
+			if h.sealedYears == nil {
+				h.sealedYears = map[int]bool{}
+			}
+			h.sealedYears[year] = true
+		}
 		return db, nil
 	}
 	db, err := telemetry.OpenWritableShard(ctx, path, expected, true, initOTelYearSchema, now)
 	if err != nil {
+		if errors.Is(err, telemetry.ErrShardSealed) {
+			if h.sealedYears == nil {
+				h.sealedYears = map[int]bool{}
+			}
+			h.sealedYears[year] = true
+		}
 		if errors.Is(err, telemetry.ErrOrgMismatch) {
 			return nil, ErrOrgMismatch
 		}
@@ -214,6 +248,7 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 }
 
 func (h *orgHandle) closeYearLocked(year int) error {
+	delete(h.sealedYears, year)
 	if h.yearDBs == nil {
 		return nil
 	}
@@ -389,6 +424,9 @@ func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otel
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, telemetry.ErrShardSealed) {
+			// Preserve the dirty marker while day remains inside hot retention so QueryRED 1d
+			// folds late-arriving sealed-year hours from service_red_1h until hot pruning passes day.
+			remainingDirty = append(remainingDirty, day)
 			continue
 		}
 		if err != nil {
@@ -502,8 +540,12 @@ func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otel
 		}
 	}
 
+	nextDirty := normalizeDirtyDays(remainingDirty, st.REDHotPrunedBefore)
+	if st.REDWatermark == todaySec && slices.Equal(st.REDDirtyDays, nextDirty) {
+		return false, nil
+	}
 	st.REDWatermark = todaySec
-	st.REDDirtyDays = remainingDirty
+	st.REDDirtyDays = nextDirty
 	return true, nil
 }
 
@@ -568,6 +610,9 @@ func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *ot
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, telemetry.ErrShardSealed) {
+			// Preserve the dirty marker while day remains inside hot retention so queryIssueBuckets1d
+			// folds late-arriving sealed-year hours from error_buckets_1h until hot pruning passes day.
+			remainingDirty = append(remainingDirty, day)
 			continue
 		}
 		if err != nil {
@@ -624,8 +669,12 @@ func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *ot
 		}
 	}
 
+	nextDirty := normalizeDirtyDays(remainingDirty, st.ErrorHotPrunedBefore)
+	if st.ErrorWatermark == todaySec && slices.Equal(st.ErrorDirtyDays, nextDirty) {
+		return false, nil
+	}
 	st.ErrorWatermark = todaySec
-	st.ErrorDirtyDays = remainingDirty
+	st.ErrorDirtyDays = nextDirty
 	return true, nil
 }
 

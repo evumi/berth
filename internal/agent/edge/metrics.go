@@ -47,6 +47,7 @@ type serviceLatency struct {
 	inFlight   int64
 	lastUpdate time.Time
 	lastActive time.Time
+	pruned     bool
 	_          [64]byte // pad to avoid false sharing between adjacent services on 128B cache lines
 }
 
@@ -189,31 +190,41 @@ func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
 
 	// Lock-free-for-readers lookup of the per-service tracker; only take the shard write lock
 	// the first time a (serviceID, envID) is seen. Lock ordering is always sh.mu -> sl.mu.
-	sh.mu.RLock()
-	sl := sh.svcs[key]
-	sh.mu.RUnlock()
-	if sl == nil {
-		sh.mu.Lock()
+	var sl *serviceLatency
+	for {
+		sh.mu.RLock()
 		sl = sh.svcs[key]
+		sh.mu.RUnlock()
 		if sl == nil {
-			if len(sh.svcs) >= maxTrackedServicesPerShard {
-				sh.pruneLocked(start)
-			}
-			if len(sh.svcs) >= maxTrackedServicesPerShard {
+			sh.mu.Lock()
+			sl = sh.svcs[key]
+			if sl == nil {
+				if len(sh.svcs) >= maxTrackedServicesPerShard {
+					sh.pruneLocked(start)
+				}
+				if len(sh.svcs) >= maxTrackedServicesPerShard {
+					sh.mu.Unlock()
+					return func() {}
+				}
+				sl = &serviceLatency{lastUpdate: start, lastActive: start, inFlight: 1}
+				sh.svcs[key] = sl
 				sh.mu.Unlock()
-				return func() {}
+				break
 			}
-			sl = &serviceLatency{lastUpdate: start, lastActive: start}
-			sh.svcs[key] = sl
+			sh.mu.Unlock()
 		}
-		sh.mu.Unlock()
-	}
 
-	sl.mu.Lock()
-	sl.integrate(start)
-	sl.inFlight++
-	sl.lastActive = start
-	sl.mu.Unlock()
+		sl.mu.Lock()
+		if sl.pruned {
+			sl.mu.Unlock()
+			continue
+		}
+		sl.integrate(start)
+		sl.inFlight++
+		sl.lastActive = start
+		sl.mu.Unlock()
+		break
+	}
 
 	return func() {
 		end := t.now()
@@ -239,6 +250,9 @@ func (sh *latencyShard) pruneLocked(now time.Time) {
 	for k, sl := range sh.svcs {
 		sl.mu.Lock()
 		idle := sl.inFlight == 0 && now.Sub(sl.lastActive) > serviceIdleTTL
+		if idle {
+			sl.pruned = true
+		}
 		sl.mu.Unlock()
 		if idle {
 			delete(sh.svcs, k)

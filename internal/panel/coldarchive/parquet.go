@@ -197,6 +197,12 @@ func readParquetRows[T any](parquetPath string, match func(T) error) error {
 		return err
 	}
 	defer f.Close()
+	return readParquetRowsFromFile[T](f, match)
+}
+
+// readParquetRowsFromFile scans an already-opened plaintext Parquet file descriptor so callers
+// holding a pinned cache file descriptor remain immune to concurrent cache eviction.
+func readParquetRowsFromFile[T any](f *os.File, match func(T) error) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err

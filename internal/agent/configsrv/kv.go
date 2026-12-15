@@ -401,14 +401,14 @@ func (s *Server) kvDo(ctx context.Context, kv *kvEntry, mt *masterTracker, cmd [
 		backend = a.String()
 	}
 	p := &s.vpool
-	c, reused, err := p.get(ctx, backend, kv.user, kv.password)
+	c, reused, gen, err := p.get(ctx, backend, kv.user, kv.password)
 	if err != nil {
 		return nil, err
 	}
 	rep, err := c.Do(cmd...)
 	if err != nil && reused && errors.Is(err, valkey.ErrNotSent) {
 		_ = c.Close()
-		if c, err = p.fresh(ctx, backend, kv.user, kv.password); err != nil {
+		if c, gen, err = p.fresh(ctx, backend, kv.user, kv.password); err != nil {
 			return nil, err
 		}
 		rep, err = c.Do(cmd...)
@@ -423,6 +423,6 @@ func (s *Server) kvDo(ctx context.Context, kv *kvEntry, mt *masterTracker, cmd [
 			return rep, nil
 		}
 	}
-	p.put(backend, kv.user, c)
+	p.put(backend, kv.user, kv.password, gen, c)
 	return rep, nil
 }

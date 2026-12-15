@@ -85,7 +85,7 @@ func (s *orgStore) SetServicePublicPorts(ctx context.Context, serviceID string, 
 			p.AllowCIDRs = []string{}
 		}
 	}
-	return s.tx(ctx, func(x *orgStore) error {
+	return s.globalTx(ctx, func(x *orgStore) error {
 		if _, err := x.Service(ctx, serviceID); err != nil {
 			return err
 		}
@@ -128,7 +128,7 @@ func (s *orgStore) HoldPublicPort(ctx context.Context, h *core.PublicPortHold) e
 	if h.CreatedAt.IsZero() {
 		h.CreatedAt = now()
 	}
-	return s.tx(ctx, func(x *orgStore) error {
+	return s.globalTx(ctx, func(x *orgStore) error {
 		inst, err := x.Instance(ctx, h.InstanceID)
 		if err != nil {
 			return err

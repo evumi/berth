@@ -209,14 +209,14 @@ func (c *edgeTrafficCollector) salt(now time.Time) []byte {
 	day := now.UTC().Format("2006-01-02")
 	c.saltMu.RLock()
 	if salt := c.panelSalts[day]; len(salt) >= 16 {
-		c.saltMu.RUnlock()
 		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
+		c.saltMu.RUnlock()
 		return salt
 	}
 	if c.localDay == day && len(c.localSalt) >= 16 {
 		salt := c.localSalt
-		c.saltMu.RUnlock()
 		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
+		c.saltMu.RUnlock()
 		return salt
 	}
 	c.saltMu.RUnlock()

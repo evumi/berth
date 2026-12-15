@@ -77,8 +77,34 @@ func (w *yamlWriter) writeIndent(n int) {
 
 func (w *yamlWriter) writeMapKey(indent int, k string) {
 	w.writeIndent(indent)
-	w.writeScalar(indent, k)
+	w.writeKeyScalar(indent, k)
 	w.writeString(":\n")
+}
+
+func (w *yamlWriter) writeKeyScalar(indent int, k string) {
+	if strings.ContainsAny(k, "\n\r") {
+		// YAML map keys must never be emitted as block literals (|-): encode inline double-quoted.
+		w.writeDoubleQuotedYAML(k)
+		return
+	}
+	w.writeScalar(indent, k)
+}
+
+func (w *yamlWriter) writeDoubleQuotedYAML(s string) {
+	var sb bytes.Buffer
+	enc := yaml.NewEncoder(&sb)
+	enc.SetIndent(2)
+	err := enc.Encode(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: s})
+	if cerr := enc.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		if w.err == nil {
+			w.err = err
+		}
+		return
+	}
+	w.buf = append(w.buf, bytes.TrimSuffix(sb.Bytes(), []byte{'\n'})...)
 }
 
 func (w *yamlWriter) writeScalarField(indent int, key, val string) {
@@ -133,7 +159,7 @@ func (w *yamlWriter) writeStringMap(indent int, key string, m map[string]string)
 	w.writeString(":\n")
 	for _, k := range sortedKeys(m) {
 		w.writeIndent(indent + 2)
-		w.writeScalar(indent+2, k)
+		w.writeKeyScalar(indent+2, k)
 		w.writeString(": ")
 		w.writeScalar(indent+2, m[k])
 		w.writeByte('\n')
@@ -149,7 +175,7 @@ func (w *yamlWriter) writeScalar(indent int, s string) {
 		w.writeString(s)
 		return
 	}
-	if isAllASCIIDigits(s) {
+	if isAllASCIIDigits(s) || s == "<<" {
 		w.writeByte('"')
 		w.writeString(s)
 		w.writeByte('"')
@@ -231,10 +257,10 @@ func isSafePlainYAML(s string) bool {
 			return false
 		}
 	}
-	// YAML 1.1/1.2 boolean and null literals.
+	// YAML 1.1/1.2 boolean, null, and merge-key literals.
 	if n <= 5 {
 		switch strings.ToLower(s) {
-		case "y", "n", "yes", "no", "on", "off", "true", "false", "null", "~":
+		case "y", "n", "yes", "no", "on", "off", "true", "false", "null", "~", "<<":
 			return false
 		}
 	}
@@ -299,7 +325,7 @@ func (w *yamlWriter) writeMiddlewares(m map[string]middleware) {
 		mw := m[k]
 		if mw.RedirectScheme == nil && mw.Headers == nil && mw.ReplacePath == nil && mw.Errors == nil && mw.Retry == nil && mw.Compress == nil {
 			w.writeIndent(4)
-			w.writeScalar(4, k)
+			w.writeKeyScalar(4, k)
 			w.writeString(": {}\n")
 			continue
 		}
@@ -349,7 +375,7 @@ func (w *yamlWriter) writeServices(m map[string]service) {
 		svc := m[k]
 		if svc.LoadBalancer == nil && svc.Weighted == nil && svc.Failover == nil {
 			w.writeIndent(4)
-			w.writeScalar(4, k)
+			w.writeKeyScalar(4, k)
 			w.writeString(": {}\n")
 			continue
 		}

@@ -14,9 +14,10 @@ import (
 // Bundle is an open, read-only store-mode .site archive with O(1) entry lookup.
 // It is safe for concurrent read access until Close is called.
 type Bundle struct {
-	file     *os.File
-	manifest Manifest
-	entries  map[string]*entryOffsets
+	file      *os.File
+	closeFile bool
+	manifest  Manifest
+	entries   map[string]*entryOffsets
 }
 
 type entryOffsets struct {
@@ -48,6 +49,17 @@ func ReadManifest(bundlePath string) (*Manifest, error) {
 	return &m, nil
 }
 
+// ReadManifestFile reads and validates the manifest and ZIP headers directly from an
+// already-opened *os.File via ReaderAt without re-opening by path or closing f.
+func ReadManifestFile(f *os.File) (*Manifest, error) {
+	b, err := OpenFile(f)
+	if err != nil {
+		return nil, err
+	}
+	m := b.Manifest()
+	return &m, nil
+}
+
 // Open opens a .site bundle on disk, validates its manifest and store-mode ZIP layout,
 // and builds an O(1) in-memory offset index.
 func Open(bundlePath string) (*Bundle, error) {
@@ -55,71 +67,80 @@ func Open(bundlePath string) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := f.Stat()
+	b, err := openFile(f, true)
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
+	return b, nil
+}
+
+// OpenFile validates a .site bundle from an already-opened *os.File (reading via ReaderAt)
+// and builds an O(1) in-memory offset index without re-opening by path. The caller retains
+// ownership of f: Bundle.Close does not close f, and f must remain open while Bundle or any
+// Entry reader returned by Lookup is in use.
+func OpenFile(f *os.File) (*Bundle, error) {
+	if f == nil {
+		return nil, errors.New("staticbundle: nil file")
+	}
+	return openFile(f, false)
+}
+
+func openFile(f *os.File, closeFile bool) (*Bundle, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("staticbundle: bundle is not a regular file")
+	}
 	if fi.Size() > MaxBundleBytes {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: file exceeds maximum bundle size (%d bytes)", fi.Size())
 	}
 	zr, err := zip.NewReader(f, fi.Size())
 	if err != nil {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: invalid zip: %w", err)
 	}
 	zipFiles := make(map[string]*zip.File, len(zr.File))
 	for _, zf := range zr.File {
 		if zf.Method != zip.Store {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: entry %q is not store-mode", zf.Name)
 		}
 		if _, duplicate := zipFiles[zf.Name]; duplicate || !zf.Mode().IsRegular() || zf.CompressedSize64 != zf.UncompressedSize64 {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: invalid store entry %q", zf.Name)
 		}
 		zipFiles[zf.Name] = zf
 	}
 	mf, ok := zipFiles[ManifestName]
 	if !ok {
-		f.Close()
 		return nil, errors.New("staticbundle: missing manifest")
 	}
 	if mf.UncompressedSize64 > 32<<20 {
-		f.Close()
 		return nil, errors.New("staticbundle: manifest too large")
 	}
 	rc, err := mf.Open()
 	if err != nil {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: open manifest: %w", err)
 	}
 	mbytes, err := io.ReadAll(io.LimitReader(rc, (32<<20)+1))
 	rc.Close()
 	if err != nil {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: read manifest: %w", err)
 	}
 	var manifest Manifest
 	if err := json.Unmarshal(mbytes, &manifest); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: decode manifest: %w", err)
 	}
 	if manifest.Version != ManifestVersion {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: unsupported manifest version %d", manifest.Version)
 	}
 	if len(manifest.Files) > MaxFiles {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: manifest file count exceeds limit")
 	}
 	if len(manifest.Redirects) > MaxRedirects {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: manifest redirect count exceeds limit")
 	}
 	if len(manifest.Headers) > MaxHeaderGroups {
-		f.Close()
 		return nil, fmt.Errorf("staticbundle: manifest header group count exceeds limit")
 	}
 
@@ -128,62 +149,50 @@ func Open(bundlePath string) (*Bundle, error) {
 	for name, meta := range manifest.Files {
 		clean, err := CleanPath(name)
 		if err != nil || clean != name {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: invalid manifest path %q", name)
 		}
 		if meta.Size < 0 || meta.Size > MaxFileBytes {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: invalid size %d for %q", meta.Size, name)
 		}
 		zf, ok := zipFiles[name]
 		if !ok {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: manifest references missing entry %q", name)
 		}
 		off, err := zf.DataOffset()
 		if err != nil {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: data offset %q: %w", name, err)
 		}
 		if int64(zf.UncompressedSize64) != meta.Size {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: size mismatch for %q", name)
 		}
 		if off < 0 || off > fileSize || meta.Size > fileSize-off {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: entry %q bounds exceed bundle size", name)
 		}
 		eo := &entryOffsets{meta: meta, rawOffset: off, brOffset: -1, gzOffset: -1}
 		if meta.BrotliSize < 0 || meta.BrotliSize > MaxFileBytes {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: invalid brotli size %d for %q", meta.BrotliSize, name)
 		}
 		if meta.BrotliSize > 0 {
 			bf, ok := zipFiles[BrotliPrefix+name]
 			if !ok || int64(bf.UncompressedSize64) != meta.BrotliSize {
-				f.Close()
 				return nil, fmt.Errorf("staticbundle: brotli entry mismatch for %q", name)
 			}
 			boff, err := bf.DataOffset()
 			if err != nil || boff < 0 || boff > fileSize || meta.BrotliSize > fileSize-boff {
-				f.Close()
 				return nil, fmt.Errorf("staticbundle: brotli entry %q bounds exceed bundle size", name)
 			}
 			eo.brOffset = boff
 		}
 		if meta.GzipSize < 0 || meta.GzipSize > MaxFileBytes {
-			f.Close()
 			return nil, fmt.Errorf("staticbundle: invalid gzip size %d for %q", meta.GzipSize, name)
 		}
 		if meta.GzipSize > 0 {
 			gf, ok := zipFiles[GzipPrefix+name]
 			if !ok || int64(gf.UncompressedSize64) != meta.GzipSize {
-				f.Close()
 				return nil, fmt.Errorf("staticbundle: gzip entry mismatch for %q", name)
 			}
 			goff, err := gf.DataOffset()
 			if err != nil || goff < 0 || goff > fileSize || meta.GzipSize > fileSize-goff {
-				f.Close()
 				return nil, fmt.Errorf("staticbundle: gzip entry %q bounds exceed bundle size", name)
 			}
 			eo.gzOffset = goff
@@ -192,15 +201,16 @@ func Open(bundlePath string) (*Bundle, error) {
 	}
 
 	return &Bundle{
-		file:     f,
-		manifest: manifest,
-		entries:  entries,
+		file:      f,
+		closeFile: closeFile,
+		manifest:  manifest,
+		entries:   entries,
 	}, nil
 }
 
-// Close closes the underlying file handle.
+// Close closes the underlying file handle when owned by Bundle (opened via Open).
 func (b *Bundle) Close() error {
-	if b == nil || b.file == nil {
+	if b == nil || b.file == nil || !b.closeFile {
 		return nil
 	}
 	return b.file.Close()

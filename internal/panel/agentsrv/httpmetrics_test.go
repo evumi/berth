@@ -416,3 +416,93 @@ func BenchmarkFlushHTTPMetricsBatch(b *testing.B) {
 		}
 	}
 }
+
+func TestHTTPMetricsClampSecondsAndIsolateInvalidTarget(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	if err := st.System().CreateOrg(ctx, &core.Org{ID: "org_a", Slug: "acme", Name: "Acme"}, "usr_1", nil); err != nil {
+		t.Fatal(err)
+	}
+	os := st.Org("org_a")
+	env, err := os.CreateProject(ctx, &core.Project{ID: "prj_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"svc_ok", "svc_bad", "svc_fast"} {
+		if err := os.CreateService(ctx, &core.Service{ID: id, ProjectID: "prj_1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.CreateDomain(ctx, &core.Domain{ID: "dom_" + id, ServiceID: id, EnvironmentID: env.ID, Hostname: id + ".test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Ingress: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC)
+	telStore, err := telemetry.Open(t.TempDir(), telemetry.Options{Now: func() time.Time { return base }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer telStore.Close()
+
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.telemetry = telStore
+
+	// 1. Accumulating >120s of source clock intervals in one panel minute (while each scrape
+	// stays within the +/-60s clock-skew gate) clamps Seconds to 120 in addHTTP and persists
+	// cleanly without PutHTTPMetrics returning core.ErrInvalid.
+	for i := 0; i <= 5; i++ {
+		received := base.Add(time.Duration(i*5) * time.Second)
+		srcAt := base.Add(-55*time.Second + time.Duration(i*25)*time.Second) // 5 * 25s = 125s > 120s
+		m.addHTTP("nod_1", received, &agentpb.Heartbeat{
+			RouterHttpAtUnixNano: srcAt.UnixNano(),
+			TraefikStartedAt:     1,
+			RouterHttp: []*agentpb.RouterHTTPMetric{{
+				Router:       "dom-dom_svc_fast@file",
+				StatusCounts: map[int32]int64{200: int64(i * 10)},
+			}},
+		})
+	}
+	// 2. Inject a healthy sibling target and an invalid sibling target (bad status code + NaN seconds)
+	// directly into the same flush minute: healthy sibling must persist without being retried for 5m.
+	minKey := base.Unix() / 60
+	m.mu.Lock()
+	m.httpBuckets[httpKey{node: "nod_1", router: "dom-dom_svc_ok@file", minute: minKey}] = &store.HTTPMetric{
+		NodeID:     "nod_1",
+		Router:     "dom-dom_svc_ok@file",
+		At:         base,
+		LastSample: base.Add(10 * time.Second),
+		Seconds:    0.25, // clamped to 1
+		Statuses:   map[int]int64{200: 42},
+	}
+	m.httpBuckets[httpKey{node: "nod_1", router: "dom-dom_svc_bad@file", minute: minKey}] = &store.HTTPMetric{
+		NodeID:     "nod_1",
+		Router:     "dom-dom_svc_bad@file",
+		At:         base,
+		LastSample: base.Add(10 * time.Second),
+		Seconds:    math.NaN(),
+		Statuses:   map[int]int64{99: -5},
+	}
+	m.mu.Unlock()
+
+	if err := m.flushHTTP(ctx, base.Add(90*time.Second), false); err != nil {
+		t.Fatalf("flushHTTP returned unexpected error: %v", err)
+	}
+	m.mu.Lock()
+	leftover := len(m.httpBuckets)
+	m.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("expected 0 retried buckets after flush, got %d", leftover)
+	}
+
+	okPts, err := telStore.HTTPMetrics1m(ctx, "org_a", "acme", "svc_ok", env.ID, base.Add(-time.Minute), time.Minute)
+	if err != nil || len(okPts) != 1 || okPts[0].Statuses[200] != 42 {
+		t.Fatalf("healthy sibling svc_ok = %+v err=%v, want 42", okPts, err)
+	}
+	fastPts, err := telStore.HTTPMetrics1m(ctx, "org_a", "acme", "svc_fast", env.ID, base.Add(-time.Minute), time.Minute)
+	if err != nil || len(fastPts) != 1 || fastPts[0].Statuses[200] != 50 {
+		t.Fatalf("clamped >120s svc_fast = %+v err=%v, want 50", fastPts, err)
+	}
+}

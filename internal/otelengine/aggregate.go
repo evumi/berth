@@ -2,6 +2,7 @@ package otelengine
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -1103,6 +1104,16 @@ func isPriorityAttr(k string) bool {
 	return false
 }
 
+// jsonInvalidUTF8Bytes is the exact byte length encoding/json emits for each invalid UTF-8
+// byte in the active Go toolchain/GOEXPERIMENT configuration (3 bytes for literal UTF-8 U+FFFD
+// under Go 1.27's jsonv2 engine, or 6 bytes for \ufffd under the v1 encoder).
+var jsonInvalidUTF8Bytes = func() int {
+	if b, err := json.Marshal(string([]byte{0xff})); err == nil && len(b) > 2 {
+		return len(b) - 2
+	}
+	return 6
+}()
+
 // jsonStringBytes returns the exact byte length of json.Marshal(s) (with HTML escaping enabled),
 // avoiding repeated json.Marshal allocations during attribute and event budget trimming.
 func jsonStringBytes(s string) int {
@@ -1127,7 +1138,7 @@ func jsonStringBytes(s string) int {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
-			n += 3 // U+FFFD replacement bytes
+			n += jsonInvalidUTF8Bytes
 		} else if r == '\u2028' || r == '\u2029' {
 			n += 6 // \u2028, \u2029
 		} else {

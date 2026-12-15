@@ -2,7 +2,6 @@ package coldarchive
 
 import (
 	"context"
-	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -219,14 +218,12 @@ func (s *s3Remote) UploadFile(ctx context.Context, key, localPath, expectedSHA25
 		return err
 	}
 
-	var localMD5Hex string
 	var localSHA256B64 string
 	if expectedSHA256 != "" {
 		// Hash locally once before upload so we fail fast on local corruption and verify
-		// S3's response ETag/SHA-256 checksum without downloading the uploaded object back.
+		// S3's single-part SHA-256 checksum header when returned without re-downloading.
 		h256 := sha256.New()
-		hmd5 := md5.New()
-		n, herr := io.Copy(io.MultiWriter(h256, hmd5), f)
+		n, herr := io.Copy(h256, f)
 		if herr != nil {
 			return fmt.Errorf("cold archive local hash failed for %s: %w", key, herr)
 		}
@@ -238,7 +235,6 @@ func (s *s3Remote) UploadFile(ctx context.Context, key, localPath, expectedSHA25
 			return fmt.Errorf("cold archive local checksum mismatch before upload for %s", key)
 		}
 		localSHA256B64 = base64.StdEncoding.EncodeToString(sum256)
-		localMD5Hex = hex.EncodeToString(hmd5.Sum(nil))
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
@@ -255,26 +251,27 @@ func (s *s3Remote) UploadFile(ctx context.Context, key, localPath, expectedSHA25
 		return fmt.Errorf("cold archive uploaded object size mismatch for %s: got %d want %d", key, info.Size, st.Size())
 	}
 	if expectedSHA256 != "" {
-		if info.ChecksumSHA256 != "" && info.ChecksumSHA256 != localSHA256B64 {
-			return fmt.Errorf("cold archive uploaded object checksum mismatch for %s", key)
-		}
-		// Single-part S3/R2 ETags are the hex MD5 of the uploaded payload; multipart ETags contain '-'.
-		etag := strings.Trim(strings.TrimSpace(info.ETag), "\"")
-		if len(etag) == 32 && isHexString(etag) && !strings.EqualFold(etag, localMD5Hex) {
-			return fmt.Errorf("cold archive uploaded object ETag mismatch for %s", key)
+		// Rely on SendContentMd5 for server-side transfer verification (works under AWS SSE-KMS
+		// where ETags are opaque non-MD5 hex strings) and additionally check non-composite
+		// single-part SHA-256 checksum headers when returned.
+		if err := verifyUploadedChecksumSHA256(key, info.ChecksumSHA256, localSHA256B64); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func isHexString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
+func verifyUploadedChecksumSHA256(key, gotChecksum, wantSHA256B64 string) error {
+	got := strings.TrimSpace(gotChecksum)
+	if got == "" || strings.Contains(got, "-") {
+		// Composite multipart SHA-256 checksums have the form "<base64>-<parts>" and cannot
+		// be compared directly to the full-object SHA-256 digest.
+		return nil
 	}
-	return len(s) > 0
+	if got != wantSHA256B64 {
+		return fmt.Errorf("cold archive uploaded object checksum mismatch for %s", key)
+	}
+	return nil
 }
 
 type prefetchedReadCloser struct {

@@ -83,11 +83,21 @@ func New(cfg Config) *Manager {
 			return NewS3Remote(s3cfg, creds, s3cfg.AllowHTTP)
 		}
 	}
+	var cacheDir string
+	if cfg.DataDir != "" {
+		archiveRoot := filepath.Join(cfg.DataDir, "archive")
+		cacheDir = filepath.Join(archiveRoot, ".cache")
+		// Wipe any leftover decrypted plaintext cache from a prior process lifetime on startup
+		// so deleted-org or purged-service plaintext can never survive restarts.
+		if rejectSymlinkComponents(archiveRoot, cacheDir) == nil {
+			_ = os.RemoveAll(cacheDir)
+		}
+	}
 	return &Manager{
 		cfg:        cfg,
 		orgLocks:   map[string]*orgLockEntry{},
 		grants:     map[string]*pendingUploadGrant{},
-		plainCache: newPlainParquetCache(defaultPlainCacheMaxBytes, defaultPlainCacheMaxEntries),
+		plainCache: newPlainParquetCache(cacheDir, defaultPlainCacheMaxBytes, defaultPlainCacheMaxEntries),
 	}
 }
 
@@ -482,6 +492,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 							minUnarchivedDay[p.Dataset] = dt.Unix()
 						}
 					}
+					m.plainCache.evictPart(orgSlug, p.Dataset, p.DayUTC, p.Part)
 					lostIdx[i] = true
 					remoteDirty = true
 					dirty = true
@@ -495,6 +506,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 								minUnarchivedDay[p.Dataset] = dt.Unix()
 							}
 						}
+						m.plainCache.evictPart(orgSlug, p.Dataset, p.DayUTC, p.Part)
 						lostIdx[i] = true
 						remoteDirty = true
 						dirty = true
@@ -682,6 +694,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 						lp := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
 						if rejectSymlinkComponents(archiveRoot, lp) == nil {
 							if err := os.Remove(lp); err == nil || errors.Is(err, os.ErrNotExist) {
+								m.plainCache.evictPart(orgSlug, p.Dataset, p.DayUTC, p.Part)
 								localTotal -= p.SizeBytes
 								drop[i] = true
 								dirty = true
@@ -1033,6 +1046,28 @@ func (m *Manager) cleanupStaleTmp(now time.Time) {
 	cacheDir := filepath.Join(m.cfg.DataDir, "archive", ".cache")
 	if entries, err := os.ReadDir(cacheDir); err == nil {
 		for _, e := range entries {
+			full := filepath.Join(cacheDir, e.Name())
+			if e.IsDir() {
+				orgSlug := e.Name()
+				if subEntries, serr := os.ReadDir(full); serr == nil {
+					for _, fe := range subEntries {
+						if m.plainCache.isTracked(orgSlug + "/" + fe.Name()) {
+							continue
+						}
+						info, ierr := fe.Info()
+						if ierr != nil {
+							continue
+						}
+						if info.ModTime().Before(cutoff) {
+							_ = os.RemoveAll(filepath.Join(full, fe.Name()))
+						}
+					}
+				}
+				if !m.plainCache.hasOrgActivity(orgSlug) {
+					_ = os.Remove(full)
+				}
+				continue
+			}
 			if m.plainCache.isTracked(e.Name()) {
 				continue
 			}
@@ -1041,7 +1076,7 @@ func (m *Manager) cleanupStaleTmp(now time.Time) {
 				continue
 			}
 			if info.ModTime().Before(cutoff) {
-				_ = os.RemoveAll(filepath.Join(cacheDir, e.Name()))
+				_ = os.RemoveAll(full)
 			}
 		}
 	}
@@ -1175,25 +1210,28 @@ func (s *lookupSession) ensureRootKey(ctx context.Context) ([]byte, error) {
 	return s.rootKey, nil
 }
 
-// materializePartPlain returns a readable plaintext Parquet path for a single manifest entry,
-// using the bounded decrypted partition cache when possible and reusing s's settings, key, and
-// remote handle across parts.
-func (s *lookupSession) materializePartPlain(ctx context.Context, target core.ColdArchivePartition) (string, func(), error) {
+// openPartPlain opens a readable plaintext Parquet file descriptor for a single manifest entry,
+// using the bounded decrypted partition cache when possible (opening the fd while the cache entry
+// is pinned so concurrent eviction cannot invalidate it) and reusing s's settings, key, and remote
+// handle across parts.
+func (s *lookupSession) openPartPlain(ctx context.Context, target core.ColdArchivePartition) (*os.File, func(), error) {
 	if err := validatePartitionMeta(target, s.orgID, s.orgSlug); err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	if target.SizeBytes > maxExportPartitionBytes {
-		return "", nil, fmt.Errorf("cold archive partition exceeds %d byte limit: %w", maxExportPartitionBytes, core.ErrInvalid)
+		return nil, nil, fmt.Errorf("cold archive partition exceeds %d byte limit: %w", maxExportPartitionBytes, core.ErrInvalid)
 	}
 	archiveRoot := filepath.Join(s.m.cfg.DataDir, "archive")
 	// Fast path: local plaintext partition already on disk can be read directly.
 	if !target.Encrypted && target.LocalPresent {
 		lp := partitionLocalPath(s.m.cfg.DataDir, s.orgSlug, target.Dataset, target.DayUTC, target.Part)
 		if err := rejectSymlinkComponents(archiveRoot, lp); err != nil {
-			return "", nil, err
+			return nil, nil, err
 		}
 		if st, err := os.Lstat(lp); err == nil && st.Mode().IsRegular() && st.Size() <= maxExportPartitionBytes && (target.SizeBytes <= 0 || st.Size() == target.SizeBytes) {
-			return lp, func() {}, nil
+			if f, oerr := os.Open(lp); oerr == nil {
+				return f, func() { _ = f.Close() }, nil
+			}
 		}
 	}
 
@@ -1247,6 +1285,8 @@ func (s *lookupSession) materializePartPlain(ctx context.Context, target core.Co
 	}
 
 	// Reuse bounded decrypted partition cache so repeated lookups/queries skip re-decrypt & S3 GET.
+	// Open the file descriptor while the cache entry is pinned; once opened, POSIX keeps the fd
+	// readable even if a concurrent eviction unlinks the cached path.
 	if target.SHA256 != "" && target.SizeBytes <= s.m.plainCache.maxBytes {
 		if cacheDir, err := s.m.ensureCacheDir(); err == nil && cacheDir != "" {
 			key := plainCacheKey{
@@ -1257,28 +1297,49 @@ func (s *lookupSession) materializePartPlain(ctx context.Context, target core.Co
 				part:    target.Part,
 				sha256:  target.SHA256,
 			}
-			if cachedPath, ok, err := s.m.plainCache.getOrFill(ctx, cacheDir, key, fillPlain); err != nil {
-				return "", nil, err
-			} else if ok {
-				return cachedPath, func() {}, nil
+			var opened *os.File
+			used, err := s.m.plainCache.useOrFill(ctx, cacheDir, key, fillPlain, func(cachedPath string) error {
+				f, oerr := os.Open(cachedPath)
+				if oerr != nil {
+					return oerr
+				}
+				opened = f
+				return nil
+			})
+			if err != nil {
+				if opened != nil {
+					_ = opened.Close()
+				}
+				return nil, nil, err
+			}
+			if used && opened != nil {
+				return opened, func() { _ = opened.Close() }, nil
 			}
 		}
 	}
 
 	dir, err := s.m.ensureTmpDir()
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	tmpPath, err := allocatePrivateTempPath(dir, "lookup-*.parquet")
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
-	cleanup := func() { _ = os.Remove(tmpPath) }
 	if err := fillPlain(tmpPath); err != nil {
-		cleanup()
-		return "", nil, err
+		_ = os.Remove(tmpPath)
+		return nil, nil, err
 	}
-	return tmpPath, cleanup, nil
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, nil, err
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}
+	return f, cleanup, nil
 }
 
 func (m *Manager) dayPartEntries(orgID, orgSlug, dataset, dayUTC string) ([]core.ColdArchivePartition, purgeMatcher, error) {
@@ -1328,14 +1389,14 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
-		p, cleanup, err := sess.materializePartPlain(ctx, part)
+		f, cleanup, err := sess.openPartPlain(ctx, part)
 		if err != nil {
-			if errors.Is(err, core.ErrNotFound) {
+			if errors.Is(err, core.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return nil, err
 		}
-		scanErr := readParquetRows[OTelTraceRow](p, func(row OTelTraceRow) error {
+		scanErr := readParquetRowsFromFile[OTelTraceRow](f, func(row OTelTraceRow) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1387,14 +1448,14 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
-		p, cleanup, err := sess.materializePartPlain(ctx, part)
+		f, cleanup, err := sess.openPartPlain(ctx, part)
 		if err != nil {
-			if errors.Is(err, core.ErrNotFound) {
+			if errors.Is(err, core.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return nil, err
 		}
-		scanErr := readParquetRows[WAFEventRow](p, func(row WAFEventRow) error {
+		scanErr := readParquetRowsFromFile[WAFEventRow](f, func(row WAFEventRow) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1500,6 +1561,7 @@ func (m *Manager) SyncDownOrg(ctx context.Context, orgID, orgSlug string, cfg co
 			dk := lp.Dataset + "|" + lp.DayUTC
 			if _, onRemote := remoteByKey[k]; !onRemote && remoteMaxSeq[dk] > 0 && localMaxSeq[dk] < remoteMaxSeq[dk] && parsePartSeq(lp.Part) < remoteMaxSeq[dk] {
 				// Remote has a strictly newer rewritten part for this day; retire stale local part.
+				m.plainCache.evictPart(orgSlug, lp.Dataset, lp.DayUTC, lp.Part)
 				if lp.LocalPresent {
 					mergePendingDeletes(&mf.PendingDeletes, []PendingDelete{{
 						Dataset:      lp.Dataset,

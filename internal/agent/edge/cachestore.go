@@ -424,12 +424,12 @@ func (s *cacheStore) makeRoomStorage(e *cacheEntry, toRemove *[]string) bool {
 // without the lock. The copy keeps e's body or file and its place in the LRU. When e is no
 // longer in the store (evicted or replaced meanwhile) the copy is returned but not stored.
 func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Time, p cacheParams) *cacheEntry {
+	s.mu.Lock()
 	ne := *e
 	ne.header, ne.storedAt, ne.initAge, ne.ttl, ne.swr, ne.sie, ne.etag, ne.lastMod = header, storedAt, p.initAge, p.ttl, p.swr, p.sie, p.etag, p.lastMod
-	s.mu.Lock()
 	if s.entries[e.key] != e {
-		s.mu.Unlock()
 		ne.elem = nil
+		s.mu.Unlock()
 		return &ne
 	}
 	s.entries[e.key] = &ne
@@ -439,8 +439,8 @@ func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Ti
 			vs[i] = &ne
 		}
 	}
-	if e.elem != nil {
-		e.elem.Value = &ne
+	if ne.elem != nil {
+		ne.elem.Value = &ne
 	}
 	s.mu.Unlock()
 	if ne.disk {
@@ -742,6 +742,10 @@ func (s *cacheStore) load() {
 	var es []*cacheEntry
 	bodies := map[string]bool{}
 	for _, n := range names {
+		if !n.IsDir() && strings.HasPrefix(n.Name(), ".tmp-meta-") {
+			_ = os.Remove(filepath.Join(s.dir, n.Name()))
+			continue
+		}
 		if strings.HasSuffix(n.Name(), ".body") {
 			bodies[n.Name()] = true
 		}

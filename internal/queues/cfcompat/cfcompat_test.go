@@ -221,6 +221,58 @@ func TestPullBody(t *testing.T) {
 	}
 }
 
+type fakeBacklogExec struct {
+	ready    int64
+	inflight int64
+	delayed  int64
+}
+
+func (f fakeBacklogExec) Exec(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+	out := make([]*agentpb.ValkeyReply, len(cmds))
+	for i, cmd := range cmds {
+		op := strings.ToUpper(string(cmd[0]))
+		key := ""
+		if len(cmd) > 1 {
+			key = string(cmd[1])
+		}
+		switch op {
+		case "XLEN":
+			out[i] = &agentpb.ValkeyReply{IsInt: true, Int: f.ready}
+		case "ZRANGEBYSCORE":
+			// No due delayed or expired inflight messages -> Claim returns 0 messages.
+			out[i] = &agentpb.ValkeyReply{IsArray: true}
+		case "ZCARD":
+			switch {
+			case strings.HasSuffix(key, ":inflight"):
+				out[i] = &agentpb.ValkeyReply{IsInt: true, Int: f.inflight}
+			case strings.HasSuffix(key, ":delayed"):
+				out[i] = &agentpb.ValkeyReply{IsInt: true, Int: f.delayed}
+			default:
+				out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 0}
+			}
+		default:
+			return nil, errors.New("unexpected command: " + op)
+		}
+	}
+	return out, nil
+}
+
+func TestPullEmptyClaimReportsDelayedAndInflightBacklog(t *testing.T) {
+	q := &Queue{
+		Def:  queues.Def{Env: "e1", Name: "jobs", Mode: queues.ModePull},
+		Exec: fakeBacklogExec{ready: 0, inflight: 2, delayed: 3},
+	}
+	h := &Handler{Resolver: &fakeResolver{q: q, perms: []Perm{PermSend, PermConsume}}}
+	status, a, _ := call(t, h, "POST", base+"/pull", "Bearer good", `{}`)
+	p := okResult[pullResult](t, status, a)
+	if len(p.Messages) != 0 {
+		t.Fatalf("messages = %d, want 0", len(p.Messages))
+	}
+	if p.Backlog == nil || *p.Backlog != 5 {
+		t.Fatalf("message_backlog_count = %v, want 5 (2 inflight + 3 delayed)", p.Backlog)
+	}
+}
+
 // ---- against a real Valkey ----
 
 type conn struct{ addr, user, pw string }

@@ -841,11 +841,18 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 
 		// Phase 1: resolve already-local plaintext partitions and warm LRU cache hits sequentially
 		// (avoiding kernel directory-inode lock contention from concurrent os.Link calls into dstDir).
+		// Bypass plainCache completely when the query scan exceeds cache capacity so large scans
+		// never thrash .cache.
+		allowCacheForQuery := plannedBytes <= m.plainCache.maxBytes
 		type slowPart struct {
 			idx           int
 			p             core.ColdArchivePartition
 			plainPath     string
 			removeOnDone  bool
+			finalPath     string
+			finalized     bool
+			keptRows      int64
+			included      bool
 			usePlainCache bool
 			cacheKey      plainCacheKey
 			err           error
@@ -872,9 +879,10 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 				}
 			}
 
-			// Fast path 2: check bounded decrypted-partition LRU cache hit without spawning workers.
+			// Fast path 2: check bounded decrypted-partition LRU cache hit while pinning the entry
+			// so concurrent LRU or explicit eviction cannot unlink it before hardlink/filter finishes.
 			cacheDir := getCacheDir()
-			useCache := cacheDir != "" && p.SHA256 != "" && p.SizeBytes <= m.plainCache.maxBytes
+			useCache := allowCacheForQuery && cacheDir != "" && p.SHA256 != "" && p.SizeBytes <= m.plainCache.maxBytes
 			var ck plainCacheKey
 			if useCache {
 				ck = plainCacheKey{
@@ -885,8 +893,12 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 					part:    p.Part,
 					sha256:  p.SHA256,
 				}
-				if cachedPath, ok := m.plainCache.peek(ck); ok {
-					results[i] = finalizePlain(i, p, cachedPath, false)
+				var stagedRes stagedPartResult
+				if hit, _ := m.plainCache.usePeek(ck, func(cachedPath string) error {
+					stagedRes = finalizePlain(i, p, cachedPath, false)
+					return nil
+				}); hit {
+					results[i] = stagedRes
 					continue
 				}
 			}
@@ -900,8 +912,11 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 		}
 
 		// Phase 2: download/decrypt cache misses in parallel (up to stageMaxConcurrency workers),
-		// then link/finalize sequentially into dstDir.
+		// hardlinking cached entries into dstDir while pinned so POSIX keeps their inodes alive
+		// even if .cache later evicts them.
+		var workerErr error
 		if len(slow) > 0 {
+			bypassCache := !allowCacheForQuery || len(slow) > m.plainCache.maxEntries
 			var rootKey []byte
 			for j := range slow {
 				if slow[j].p.Encrypted {
@@ -917,22 +932,53 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 				defer clear(rootKey)
 			}
 
+			var workerErrMu sync.Mutex
+			recordWorkerErr := func(err error) {
+				if err == nil {
+					return
+				}
+				workerErrMu.Lock()
+				if workerErr == nil {
+					workerErr = err
+				} else if errors.Is(workerErr, context.Canceled) && !errors.Is(err, context.Canceled) {
+					workerErr = err
+				}
+				workerErrMu.Unlock()
+			}
+
 			fetchOne := func(wctx context.Context, sp *slowPart) {
 				if wctx.Err() != nil {
 					sp.err = wctx.Err()
 					return
 				}
-				if sp.usePlainCache {
-					cachedPath, ok, cerr := m.plainCache.getOrFill(wctx, getCacheDir(), sp.cacheKey, func(tmpPath string) error {
+				if !bypassCache && sp.usePlainCache {
+					used, cerr := m.plainCache.useOrFill(wctx, getCacheDir(), sp.cacheKey, func(tmpPath string) error {
 						return m.copyPartitionPlainLocked(wctx, orgID, orgSlug, sp.p, cfg, getRemote(), rootKey, tmpPath)
+					}, func(cachedPath string) error {
+						if pm.empty() {
+							finalPath := filepath.Join(dstDir, fmt.Sprintf("p-%05d.parquet", sp.idx))
+							if err := linkOrCopyFile(cachedPath, finalPath); err != nil {
+								return err
+							}
+							sp.finalPath = finalPath
+							sp.finalized = true
+							sp.keptRows = sp.p.RowCount
+							sp.included = true
+							return nil
+						}
+						rawPath := filepath.Join(dstDir, fmt.Sprintf("raw-%05d.parquet", sp.idx))
+						if err := linkOrCopyFile(cachedPath, rawPath); err != nil {
+							return err
+						}
+						sp.plainPath = rawPath
+						sp.removeOnDone = true
+						return nil
 					})
 					if cerr != nil {
 						sp.err = cerr
 						return
 					}
-					if ok {
-						sp.plainPath = cachedPath
-						sp.removeOnDone = false
+					if used {
 						return
 					}
 				}
@@ -947,6 +993,9 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 
 			if len(slow) == 1 {
 				fetchOne(ctx, &slow[0])
+				if slow[0].err != nil {
+					recordWorkerErr(slow[0].err)
+				}
 			} else {
 				wctx, wcancel := context.WithCancel(ctx)
 				workers := min(len(slow), stageMaxConcurrency)
@@ -963,6 +1012,9 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 						for j := range jobs {
 							fetchOne(wctx, &slow[j])
 							if slow[j].err != nil {
+								// Record the real error BEFORE cancelling sibling workers so a
+								// secondary context.Canceled can never mask the root cause.
+								recordWorkerErr(slow[j].err)
 								wcancel()
 								return
 							}
@@ -973,34 +1025,68 @@ func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, 
 				wcancel()
 			}
 
-			for j := range slow {
-				sp := &slow[j]
-				if sp.err != nil {
-					results[sp.idx] = stagedPartResult{err: sp.err}
-					continue
+			if workerErr != nil {
+				for j := range slow {
+					sp := &slow[j]
+					if sp.removeOnDone && sp.plainPath != "" {
+						_ = os.Remove(sp.plainPath)
+					}
+					if sp.finalized && sp.finalPath != "" {
+						_ = os.Remove(sp.finalPath)
+					}
 				}
-				results[sp.idx] = finalizePlain(sp.idx, sp.p, sp.plainPath, sp.removeOnDone)
+			} else {
+				for j := range slow {
+					sp := &slow[j]
+					if sp.err != nil {
+						results[sp.idx] = stagedPartResult{err: sp.err}
+						continue
+					}
+					if sp.finalized {
+						results[sp.idx] = stagedPartResult{
+							file:     sp.finalPath,
+							bytes:    sp.p.SizeBytes,
+							rows:     sp.keptRows,
+							included: sp.included,
+						}
+						continue
+					}
+					if sp.plainPath == "" {
+						results[sp.idx] = stagedPartResult{err: errors.New("cold archive partition staging produced empty path")}
+						continue
+					}
+					results[sp.idx] = finalizePlain(sp.idx, sp.p, sp.plainPath, sp.removeOnDone)
+				}
 			}
 		}
 
 		retryNeeded := false
 		var firstErr error
-		for _, r := range results {
-			if r.err != nil {
-				if errors.Is(r.err, core.ErrNotFound) && attempt == 0 {
-					retryNeeded = true
-					break
-				}
-				if firstErr == nil {
-					firstErr = r.err
-				}
-				continue
+		if workerErr != nil {
+			if (errors.Is(workerErr, core.ErrNotFound) || errors.Is(workerErr, os.ErrNotExist)) && attempt == 0 {
+				retryNeeded = true
+			} else {
+				firstErr = workerErr
 			}
-			if r.included {
-				res.Files = append(res.Files, r.file)
-				res.PartitionCount++
-				res.TotalBytes += r.bytes
-				res.TotalRows += r.rows
+		}
+		if !retryNeeded {
+			for _, r := range results {
+				if r.err != nil {
+					if (errors.Is(r.err, core.ErrNotFound) || errors.Is(r.err, os.ErrNotExist)) && attempt == 0 {
+						retryNeeded = true
+						break
+					}
+					if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(r.err, context.Canceled)) {
+						firstErr = r.err
+					}
+					continue
+				}
+				if r.included {
+					res.Files = append(res.Files, r.file)
+					res.PartitionCount++
+					res.TotalBytes += r.bytes
+					res.TotalRows += r.rows
+				}
 			}
 		}
 		if retryNeeded {

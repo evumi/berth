@@ -971,8 +971,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	ghTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	// Services connected through a GitLab or Gitea connection clone through it; others as before.
 	gitTokens := gitconn.Clones{M: gitConns, Next: ghTokens}
+	var storageProxy atomic.Pointer[storageproxy.Handler]
+	spRouter := storageProxyRouter{inner: router, proxy: &storageProxy}
 	deps := deploy.Deps{
-		Store: db, Agents: agentchain.Deploy(reg, agentchain.Managers{EastWest: ew, ObjectStorage: storageMgr, Cron: cronMgr, Capabilities: capMgr}, projconfig.Agents{Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}), Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: objectstorage.RuntimeSecrets{Box: box, Storage: storageMgr}, Hooks: hooks,
+		Store: db, Agents: agentchain.Deploy(reg, agentchain.Managers{EastWest: ew, ObjectStorage: storageMgr, Cron: cronMgr, Capabilities: capMgr}, projconfig.Agents{Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}), Placer: sched, Router: eastwest.Router{Inner: spRouter, EW: ew}, Secrets: objectstorage.RuntimeSecrets{Box: box, Storage: storageMgr}, Hooks: hooks,
 		GitTokens:      gitTokens,
 		LogLimit:       func(ctx context.Context) int64 { return nodecleanup.LogMaxBytes(ctx, db.System()) },
 		StaticStore:    staticMgr,
@@ -1059,7 +1061,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end runtime log history and log drains ----
 	capMgr.Teardown, capMgr.Deploys = orch, orch
 	storageMgr.Teardown, storageMgr.Deploys = orch, orch
-	storageMgr.Routes = router    // object storage standbys: a failover moves the storage hostnames
+	storageMgr.Routes = spRouter  // object storage standbys: a failover moves the storage hostnames
 	router.SetStorage(storageMgr) // public bucket domains become edge storage hosts on agents that can
 	// ---- object storage clusters (objectstorage owner) ----
 	router.SetStorageMembers(storageMgr)                                                    // every joined member is pooled behind the storage domains
@@ -1516,12 +1518,14 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// The internal origin exempts only authenticated machine API paths from public redirects.
 	health := &healthz{move: panelmove.Handler(c.dataDir, moveRuntime)}
 	hs := &http.Server{Handler: health, ReadHeaderTimeout: 10 * time.Second}
-	health.next = storageproxy.New(storageproxy.Config{
+	sp := storageproxy.New(storageproxy.Config{
 		Store:        db,
 		Next:         statusPageMgr.HostHandler(internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), apiHandler, webUI),
 		PanelHosts:   pu.Hosts,
 		BucketPublic: storageMgr.PublicBucket,
 	})
+	storageProxy.Store(sp)
+	health.next = sp
 
 	errc := make(chan error, 8)
 	// P1 loops return nil when their feature is off; only real failures stop the panel.
@@ -1944,4 +1948,31 @@ func (a coldArchiveIngestAdapter) CommitPresignedBatch(ctx context.Context, orgI
 
 func (a coldArchiveIngestAdapter) IngestInlineBatch(ctx context.Context, orgID, orgSlug, dataset, dayUTC string, parquetRaw []byte) (*core.ColdArchivePartition, error) {
 	return a.m.IngestInlineBatch(ctx, orgID, orgSlug, dataset, dayUTC, parquetRaw)
+}
+
+// storageProxyRouter invalidates the storage proxy's bucket-domain cache whenever routes are
+// refreshed (domain create/delete, bucket visibility change, storage failover, or teardown).
+type storageProxyRouter struct {
+	inner eastwest.RouterInner
+	proxy *atomic.Pointer[storageproxy.Handler]
+}
+
+func (r storageProxyRouter) invalidate() {
+	if sp := r.proxy.Load(); sp != nil {
+		sp.Invalidate()
+	}
+}
+
+func (r storageProxyRouter) RefreshRoutes(ctx context.Context) error {
+	r.invalidate()
+	return r.inner.RefreshRoutes(ctx)
+}
+
+func (r storageProxyRouter) RefreshNode(ctx context.Context, nodeID string) error {
+	r.invalidate()
+	return r.inner.RefreshNode(ctx, nodeID)
+}
+
+func (r storageProxyRouter) Converge(ctx context.Context) error {
+	return r.inner.Converge(ctx)
 }

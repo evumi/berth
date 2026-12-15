@@ -557,3 +557,67 @@ func TestProbeIngressRunsConcurrentlyBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerRunInvalidatesIsolatorHashOnPeriodicTick(t *testing.T) {
+	ctx := context.Background()
+	fd := newFakeDocker("berth-env_a")
+	fe := &fakeExec{}
+	iso := &Isolator{Exec: fe}
+	m := New(Config{
+		Docker:    fd,
+		Isolator:  iso,
+		Log:       quiet(),
+		HostAddrs: hosts,
+	})
+	m.Init(ctx)
+
+	// Event-driven Refresh with unchanged state still skips iptables subprocesses via cached hash.
+	fe.mu.Lock()
+	fe.calls = nil
+	fe.mu.Unlock()
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	fe.mu.Lock()
+	refreshCalls := len(fe.calls)
+	fe.mu.Unlock()
+	if refreshCalls != 0 {
+		t.Fatalf("Refresh with unchanged rules spawned %d iptables calls, want 0", refreshCalls)
+	}
+
+	// Periodic Manager.Run tick must invalidate the isolator hash and re-apply iptables rules
+	// so external firewall flushes / Docker restarts always self-heal.
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(runCtx, 5*time.Millisecond)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var gotV4, gotV6 bool
+	for time.Now().Before(deadline) {
+		fe.mu.Lock()
+		for _, c := range fe.calls {
+			if strings.HasPrefix(c, "iptables-restore") {
+				gotV4 = true
+			}
+			if strings.HasPrefix(c, "ip6tables-restore") {
+				gotV6 = true
+			}
+		}
+		fe.mu.Unlock()
+		if gotV4 && gotV6 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !gotV4 || !gotV6 {
+		fe.mu.Lock()
+		calls := append([]string(nil), fe.calls...)
+		fe.mu.Unlock()
+		t.Fatalf("periodic Run tick did not re-apply iptables (v4=%t v6=%t): calls=%v", gotV4, gotV6, calls)
+	}
+}

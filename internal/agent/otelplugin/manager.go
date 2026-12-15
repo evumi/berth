@@ -451,7 +451,7 @@ func (m *Manager) pushConfigWithClientLocked(ctx context.Context, cli *http.Clie
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("otel /config returned HTTP %d", resp.StatusCode)
 	}
@@ -626,7 +626,7 @@ func (m *Manager) serveEdgeLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256<<10))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 }
 
 // ---------- Bridge OTLP/HTTP & OTLP/gRPC handlers (called by configsrv) ----------
@@ -689,7 +689,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request, network stri
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256<<10))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 }
 
 // IngestRUM forwards a browser-originated OTLP/HTTP trace payload verified by berth-edge
@@ -733,7 +733,7 @@ func (m *Manager) IngestRUM(ctx context.Context, p *core.OTelRUMProfile, content
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return resp.StatusCode, resp.Header.Get("Content-Type"), out, nil
 }
 
@@ -778,7 +778,7 @@ func (m *Manager) IngestEdgeSpan(ctx context.Context, p *core.OTelRUMProfile, ri
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return nil
 }
 
@@ -843,7 +843,7 @@ func (m *Manager) ServeGRPC(w http.ResponseWriter, r *http.Request, network stri
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
 		writeGRPCError(w, 14, "otel plugin read error")
 		return
@@ -1109,7 +1109,7 @@ func (m *Manager) pollEngineAndUplink() {
 				m.engineStats = st
 				m.mu.Unlock()
 			}
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 		}
 	}
@@ -1123,7 +1123,7 @@ func (m *Manager) pollEngineAndUplink() {
 			if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&batch) == nil {
 				m.uplink.EnqueueBatch(batch)
 			}
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 		}
 	}
@@ -1248,7 +1248,7 @@ func (m *Manager) start(d *agentpb.SetOtelPlugin) error {
 		req, _ := http.NewRequestWithContext(hctx, http.MethodGet, "http://otel/health", nil)
 		if resp, err := cli.Do(req); err == nil {
 			decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&healthResp)
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK && decErr == nil {
 				break

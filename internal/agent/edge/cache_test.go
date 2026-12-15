@@ -370,10 +370,13 @@ func TestCacheEncodedBody(t *testing.T) {
 	if r.Header.Get(CacheHeader) != cacheMiss || app.count.Load() != 2 {
 		t.Fatal("a gzip entry must not be served to a client without gzip")
 	}
-	// (The edge's transport asked for gzip itself on that fetch and decoded it, so the entry
-	// is now the identity body: any client can take it.)
-	if r, body := f.get("/g", map[string]string{"Accept-Encoding": "deflate, gzip;q=0.5"}); r.Header.Get(CacheHeader) != cacheHit || body != "hello" {
-		t.Fatalf("hit after the identity fetch: %s %q", r.Header.Get(CacheHeader), body)
+	// Both encodings now coexist in the cache: a client that does not accept gzip hits the
+	// stored identity variant, while a client accepting gzip (even at q=0.5) hits the gzip variant.
+	if r, body := f.get("/g", map[string]string{"Accept-Encoding": "deflate"}); r.Header.Get(CacheHeader) != cacheHit || r.Header.Get("Content-Encoding") != "" || body != "hello" {
+		t.Fatalf("identity hit after the identity fetch: %s enc=%q %q", r.Header.Get(CacheHeader), r.Header.Get("Content-Encoding"), body)
+	}
+	if r, body := f.get("/g", map[string]string{"Accept-Encoding": "deflate, gzip;q=0.5"}); r.Header.Get(CacheHeader) != cacheHit || r.Header.Get("Content-Encoding") != "gzip" || body != gz.String() {
+		t.Fatalf("gzip hit with coexisting variants: %s enc=%q %q", r.Header.Get(CacheHeader), r.Header.Get("Content-Encoding"), body)
 	}
 	// Stored as gzip again, a gzip client gets it as gzip.
 	f.reapply(nil, func(ae *agentpb.ApplyEdge) { ae.Purge = []*agentpb.EdgePurge{{Id: "g", Host: host}} })

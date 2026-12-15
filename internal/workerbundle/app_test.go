@@ -71,6 +71,13 @@ func TestWriteApp(t *testing.T) {
 			t.Errorf("Dockerfile must never expose secret keys as ARG (got %q):\n%s", line, df)
 		}
 	}
+	copyManifestIdx := strings.Index(df, "COPY --chown=bun:bun package.json bun.lock ./\n")
+	argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+	installIdx := strings.Index(df, `["bun", "install", "--frozen-lockfile"]`)
+	copyAllIdx := strings.Index(df, "COPY --chown=bun:bun . .\n")
+	if copyManifestIdx < 0 || argIdx < copyManifestIdx || installIdx < argIdx || copyAllIdx < installIdx {
+		t.Errorf("expected COPY manifests -> ARG BERTH_SECRETS_HASH -> RUN install -> COPY . .:\n%s", df)
+	}
 	if strings.Contains(df, "BERTH_SQLITE_PATH") {
 		t.Errorf("Dockerfile:\n%s", df)
 	}
@@ -186,5 +193,45 @@ func TestAppIgnorePatterns(t *testing.T) {
 		if err != nil || got != excluded {
 			t.Errorf("%s excluded=%v want=%v err=%v", p, got, excluded, err)
 		}
+	}
+}
+
+func TestWriteAppFallsBackToCopyAllForRepoConfigAndPatches(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(dir string)
+	}{
+		{name: ".npmrc", setup: func(dir string) { _ = os.WriteFile(filepath.Join(dir, ".npmrc"), []byte("registry=https://npm.example.com\n"), 0o600) }},
+		{name: "bunfig.toml", setup: func(dir string) { _ = os.WriteFile(filepath.Join(dir, "bunfig.toml"), []byte("[install]\n"), 0o600) }},
+		{name: "pnpm-workspace.yaml", setup: func(dir string) {
+			_ = os.WriteFile(filepath.Join(dir, "pnpm-workspace.yaml"), []byte("packages:\n  - packages/*\n"), 0o600)
+		}},
+		{name: "patches dir", setup: func(dir string) { _ = os.Mkdir(filepath.Join(dir, "patches"), 0o700) }},
+		{name: "pnpm.patchedDependencies", setup: func(dir string) {
+			_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"blog","pnpm":{"patchedDependencies":{"a@1.0.0":"patches/a.patch"}}}`), 0o600)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := appRepo(t)
+			tc.setup(dir)
+			if _, err := WriteApp(dir, App{Config: tanstack(), Database: "libsql", SecretKeys: []string{"NPM_TOKEN"}}); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(filepath.Join(dir, AppDir, "Dockerfile"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			df := string(b)
+			if strings.Contains(df, "COPY --chown=bun:bun package.json") {
+				t.Fatalf("expected fallback to COPY --chown=bun:bun . .:\n%s", df)
+			}
+			copyAllIdx := strings.Index(df, "COPY --chown=bun:bun . .\n")
+			argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+			installIdx := strings.Index(df, `["bun", "install", "--frozen-lockfile"]`)
+			if copyAllIdx < 0 || argIdx < copyAllIdx || installIdx < argIdx {
+				t.Fatalf("expected COPY . . -> ARG BERTH_SECRETS_HASH -> RUN install:\n%s", df)
+			}
+		})
 	}
 }

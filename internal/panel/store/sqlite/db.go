@@ -126,11 +126,26 @@ func (d *DB) atomicKey(ctx context.Context, lockKey int64, fn func(*DB) error) e
 	t := &DB{db: d.db, q: tx, inTx: true, pg: d.pg}
 	if d.pg {
 		// SQLite's IMMEDIATE transactions run one writer at a time, and the store's
-		// read-then-write sequences rely on it. Take the same exclusion scoped to lockKey
-		// (per-org for OrgStore transactions, pgTxLockKey for system/cross-org ones).
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, lockKey); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("lock: %w", err)
+		// read-then-write sequences rely on it. Mirror that on PostgreSQL with a two-level
+		// advisory lock hierarchy:
+		//   - global/system/cross-org transactions take EXCLUSIVE(pgTxLockKey)
+		//   - org-scoped transactions take SHARED(pgTxLockKey), then EXCLUSIVE(orgKey)
+		// Disjoint orgs run concurrently, same-org writes serialize, and global writes
+		// strictly exclude all org-scoped writes with no lock-order inversion.
+		if lockKey == pgTxLockKey {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, pgTxLockKey); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("lock: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(?)`, pgTxLockKey); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("lock: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, lockKey); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("lock: %w", err)
+			}
 		}
 	}
 	if err := fn(t); err != nil {

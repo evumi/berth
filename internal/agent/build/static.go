@@ -402,8 +402,8 @@ func (b *Builder) buildStaticWithBuildKit(
 		solve.FrontendAttrs["filename"] = "Dockerfile"
 		if len(secrets) > 0 {
 			// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
-			// HMAC digest (never raw values) so dependency layers stay cached across code edits
-			// while the build step invalidates whenever any secret changes.
+			// HMAC digest (never raw values) so install layers stay cached across code-only
+			// edits while install and build steps invalidate whenever any secret changes.
 			env := make(map[string]string, len(secrets))
 			for k, v := range secrets {
 				env[k] = string(v)
@@ -626,12 +626,12 @@ func generateStaticCommandDockerfile(dir string, buildCmd []string, secretKeys [
 		if fileExists("requirements.txt") {
 			install = []string{"pip", "install", "-r", "requirements.txt"}
 			cacheMount = " --mount=type=cache,target=/root/.cache/pip"
-			if !fileExists("pyproject.toml") {
+			if !fileExists("pyproject.toml") && isSimpleRequirementsTxt(filepath.Join(dir, "requirements.txt")) {
 				manifests = []string{"requirements.txt"}
 			}
 		}
 	}
-	if checkSimplePkgJSON && !isSimplePackageJSON(filepath.Join(dir, "package.json")) {
+	if checkSimplePkgJSON && (hasRepoInstallFiles(dir) || !isSimplePackageJSON(filepath.Join(dir, "package.json"))) {
 		manifests = nil
 	}
 
@@ -648,11 +648,11 @@ func generateStaticCommandDockerfile(dir string, buildCmd []string, secretKeys [
 	}
 	if len(manifests) > 0 && len(install) > 0 {
 		df.WriteString("COPY " + strings.Join(manifests, " ") + " ./\n")
-		df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
-		df.WriteString("COPY . .\n")
 		if len(secretKeys) > 0 {
 			df.WriteString("ARG BERTH_SECRETS_HASH\n")
 		}
+		df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
+		df.WriteString("COPY . .\n")
 	} else {
 		df.WriteString("COPY . .\n")
 		if len(secretKeys) > 0 {
@@ -664,6 +664,73 @@ func generateStaticCommandDockerfile(dir string, buildCmd []string, secretKeys [
 	}
 	df.WriteString("RUN" + mounts.String() + " " + jsonArgv(buildCmd) + "\n")
 	return df.String(), nil
+}
+
+// hasRepoInstallFiles reports whether dir contains package-manager config, workspace, or patch
+// files that must be present before running dependency install.
+func hasRepoInstallFiles(dir string) bool {
+	for _, name := range []string{
+		".npmrc",
+		"bunfig.toml",
+		".yarnrc",
+		".yarnrc.yml",
+		".yarn",
+		"pnpm-workspace.yaml",
+		".pnpmfile.cjs",
+		"patches",
+	} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSimpleRequirementsTxt reports whether requirements.txt can safely run pip install before
+// COPY . . (no -r/--requirement, -c/--constraint, -e/--editable, file:, or local relative paths).
+func isSimpleRequirementsTxt(p string) bool {
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+		return false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	for _, raw := range strings.Split(string(b), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Strip inline comments (pip treats whitespace + # as a comment).
+		if idx := strings.Index(line, " #"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if idx := strings.Index(line, "\t#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(line), "file:") {
+			return false
+		}
+		for _, tok := range strings.Fields(line) {
+			switch {
+			case tok == "-r", strings.HasPrefix(tok, "-r"),
+				tok == "--requirement", strings.HasPrefix(tok, "--requirement="),
+				tok == "-c", strings.HasPrefix(tok, "-c"),
+				tok == "--constraint", strings.HasPrefix(tok, "--constraint="),
+				tok == "-e", strings.HasPrefix(tok, "-e"),
+				tok == "--editable", strings.HasPrefix(tok, "--editable="),
+				tok == ".", tok == "..",
+				strings.HasPrefix(tok, "./"), strings.HasPrefix(tok, "../"),
+				strings.Contains(tok, "=./"), strings.Contains(tok, "=../"):
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // isSimplePackageJSON reports whether package.json can safely install before copying the
@@ -678,8 +745,11 @@ func isSimplePackageJSON(p string) bool {
 		return false
 	}
 	var pkg struct {
-		Workspaces           any               `json:"workspaces"`
-		PatchedDependencies  map[string]any    `json:"patchedDependencies"`
+		Workspaces          any            `json:"workspaces"`
+		PatchedDependencies map[string]any `json:"patchedDependencies"`
+		Pnpm                struct {
+			PatchedDependencies map[string]any `json:"patchedDependencies"`
+		} `json:"pnpm"`
 		Scripts              map[string]string `json:"scripts"`
 		Dependencies         map[string]string `json:"dependencies"`
 		DevDependencies      map[string]string `json:"devDependencies"`
@@ -689,7 +759,7 @@ func isSimplePackageJSON(p string) bool {
 	if err := json.Unmarshal(b, &pkg); err != nil {
 		return false
 	}
-	if pkg.Workspaces != nil || len(pkg.PatchedDependencies) > 0 {
+	if pkg.Workspaces != nil || len(pkg.PatchedDependencies) > 0 || len(pkg.Pnpm.PatchedDependencies) > 0 {
 		return false
 	}
 	for _, hook := range []string{"preinstall", "install", "postinstall", "prepare"} {

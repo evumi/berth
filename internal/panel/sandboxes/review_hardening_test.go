@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1173,5 +1174,240 @@ func TestReconcileHelloDefersPendingTransitionRollback(t *testing.T) {
 	doneResume := f.st.sandboxes[sbx.ID]
 	if doneResume.Status != core.SandboxRunning || doneResume.CheckpointState != core.SandboxCheckpointNone {
 		t.Fatalf("after pending resume recovery: status=%s ckptState=%s", doneResume.Status, doneResume.CheckpointState)
+	}
+}
+
+type meteringGateStore struct {
+	store.Store
+	afterList func()
+}
+
+func (g *meteringGateStore) System() store.SystemStore {
+	return &meteringGateSys{SystemStore: g.Store.System(), afterList: g.afterList}
+}
+
+type meteringGateSys struct {
+	store.SystemStore
+	afterList func()
+}
+
+func (g *meteringGateSys) MeterableSandboxes(ctx context.Context) ([]core.Sandbox, error) {
+	list, err := g.SystemStore.MeterableSandboxes(ctx)
+	if err == nil && g.afterList != nil {
+		g.afterList()
+	}
+	return list, err
+}
+
+func TestMeteringConcurrentSettleOnceWithStopAndDelete(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	sbxVol, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{
+		Template:    "alpine",
+		StorageMode: core.SandboxStorageVolume,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbxDel, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{
+		Template: "alpine",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.agents.usage = map[string]core.SandboxLiveUsage{
+		"node_1:" + sbxVol.ID: {CPUMilli: 500, MemoryMB: 128, NetRxBytes: 1000, NetTxBytes: 2000},
+		"node_1:" + sbxDel.ID: {CPUMilli: 500, MemoryMB: 128, NetRxBytes: 3000, NetTxBytes: 4000},
+	}
+	for range 4 {
+		f.mgr.RecordPanelExecDelta(sbxVol.ID)
+	}
+	for range 7 {
+		f.mgr.RecordPanelExecDelta(sbxDel.ID)
+	}
+
+	// Advance clock before concurrent operations so all goroutines see a fixed timestamp.
+	f.now = f.now.Add(60 * time.Second)
+
+	listed := make(chan struct{})
+	proceed := make(chan struct{})
+	f.mgr.store = &meteringGateStore{
+		Store: f.st,
+		afterList: func() {
+			close(listed)
+			<-proceed
+		},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		f.mgr.SettleOnce(ctx)
+	}()
+
+	// Wait until SettleOnce has fetched the stale MeterableSandboxes snapshot.
+	<-listed
+
+	// Concurrently Stop sbxVol and Delete sbxDel while SettleOnce is poised to settle them.
+	if _, err := f.mgr.Stop(ctx, "org_a", "usr_1", sbxVol.ID); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := f.mgr.Delete(ctx, "org_a", sbxDel.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	close(proceed)
+	wg.Wait()
+
+	// Verify exact slice totals: no double-billing, no lost deltas.
+	var volSlices, delSlices []*core.SandboxUsageSlice
+	f.st.mu.Lock()
+	for _, sl := range f.st.usageSlices {
+		switch sl.SandboxID {
+		case sbxVol.ID:
+			volSlices = append(volSlices, sl)
+		case sbxDel.ID:
+			delSlices = append(delSlices, sl)
+		}
+	}
+	f.st.mu.Unlock()
+
+	if len(volSlices) != 1 || volSlices[0].ExecCount != 4 || volSlices[0].NetRxBytes != 1000 {
+		t.Fatalf("volSlices = %+v, want 1 slice with exec=4 rx=1000", volSlices)
+	}
+	if len(delSlices) != 1 || delSlices[0].ExecCount != 7 || delSlices[0].NetRxBytes != 3000 {
+		t.Fatalf("delSlices = %+v, want 1 slice with exec=7 rx=3000", delSlices)
+	}
+
+	// SettleOnce must never resurrect prevNetRx/prevNetTx for the deleted sandbox.
+	f.mgr.meter.mu.Lock()
+	defer f.mgr.meter.mu.Unlock()
+	for k := range f.mgr.meter.prevNetRx {
+		if strings.HasPrefix(k, sbxDel.ID) {
+			t.Fatalf("SettleOnce resurrected prevNetRx baseline for deleted sandbox: %q", k)
+		}
+	}
+	for k := range f.mgr.meter.prevNetTx {
+		if strings.HasPrefix(k, sbxDel.ID) {
+			t.Fatalf("SettleOnce resurrected prevNetTx baseline for deleted sandbox: %q", k)
+		}
+	}
+}
+
+type rollbackUsageStore struct {
+	*memStore
+	failMeteredAtID string
+}
+
+func (s *rollbackUsageStore) Org(orgID string) store.OrgStore {
+	return &rollbackUsageOrg{OrgStore: s.memStore.Org(orgID), failMeteredAtID: s.failMeteredAtID}
+}
+
+func (s *rollbackUsageStore) Tx(_ context.Context, fn func(store.Store) error) error {
+	s.mu.Lock()
+	savedSlices := make(map[string]*core.SandboxUsageSlice, len(s.usageSlices))
+	for k, v := range s.usageSlices {
+		cp := *v
+		savedSlices[k] = &cp
+	}
+	savedMetered := make(map[string]time.Time, len(s.sandboxes))
+	for id, sb := range s.sandboxes {
+		savedMetered[id] = sb.LastMeteredAt
+	}
+	s.mu.Unlock()
+
+	err := fn(s)
+	if err != nil {
+		s.mu.Lock()
+		s.usageSlices = savedSlices
+		for id, at := range savedMetered {
+			if sb, ok := s.sandboxes[id]; ok {
+				sb.LastMeteredAt = at
+			}
+		}
+		s.mu.Unlock()
+	}
+	return err
+}
+
+type rollbackUsageOrg struct {
+	store.OrgStore
+	failMeteredAtID string
+}
+
+func (o *rollbackUsageOrg) UpdateSandboxMeteredAt(ctx context.Context, id string, at time.Time) error {
+	if id == o.failMeteredAtID {
+		return errors.New("simulated update_metered_at failure")
+	}
+	return o.OrgStore.UpdateSandboxMeteredAt(ctx, id, at)
+}
+
+func TestMeteringIsolatesErrorsAcrossOrgsAndSandboxes(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	sbxA1, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{Template: "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbxA2, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{Template: "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbxB1, err := f.mgr.Create(ctx, "org_b", "usr_2", CreateInput{Template: "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.mgr.RecordPanelExecDelta(sbxA1.ID)
+	f.mgr.RecordPanelExecDelta(sbxA2.ID)
+	f.mgr.RecordPanelExecDelta(sbxA2.ID)
+	f.mgr.RecordPanelExecDelta(sbxB1.ID)
+
+	// Fail UpdateSandboxMeteredAt ONLY on sbxA1 to verify:
+	// 1) UpdateSandboxMeteredAt errors are never ignored (sbxA1 rolls back & requeues delta)
+	// 2) org_b settles in its own isolated tx (sbxB1 succeeds)
+	// 3) org_a falls back per-sandbox so sibling sbxA2 still succeeds!
+	wrapped := &rollbackUsageStore{memStore: f.st, failMeteredAtID: sbxA1.ID}
+	f.mgr.store = wrapped
+
+	f.now = f.now.Add(60 * time.Second)
+	f.mgr.SettleOnce(ctx)
+
+	bySbx := map[string]*core.SandboxUsageSlice{}
+	f.st.mu.Lock()
+	for _, sl := range f.st.usageSlices {
+		bySbx[sl.SandboxID] = sl
+	}
+	f.st.mu.Unlock()
+
+	if _, ok := bySbx[sbxA1.ID]; ok {
+		t.Fatalf("sbxA1 should have rolled back when UpdateSandboxMeteredAt failed, got slice %+v", bySbx[sbxA1.ID])
+	}
+	if sl := bySbx[sbxA2.ID]; sl == nil || sl.ExecCount != 2 {
+		t.Fatalf("sibling sbxA2 slice = %+v, want exec=2 via per-sandbox fallback", sl)
+	}
+	if sl := bySbx[sbxB1.ID]; sl == nil || sl.ExecCount != 1 {
+		t.Fatalf("other-org sbxB1 slice = %+v, want exec=1", sl)
+	}
+
+	// sbxA1's delta must have been requeued and settles cleanly once the error clears.
+	wrapped.failMeteredAtID = ""
+	f.now = f.now.Add(60 * time.Second)
+	f.mgr.SettleOnce(ctx)
+
+	var a1Count int64
+	f.st.mu.Lock()
+	for _, sl := range f.st.usageSlices {
+		if sl.SandboxID == sbxA1.ID {
+			a1Count += sl.ExecCount
+		}
+	}
+	f.st.mu.Unlock()
+	if a1Count != 1 {
+		t.Fatalf("sbxA1 exec count after recovery = %d, want 1", a1Count)
 	}
 }

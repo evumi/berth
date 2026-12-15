@@ -176,7 +176,7 @@ func WriteApp(dir string, a App) (string, error) {
 	if frozen {
 		install = append(install, "--frozen-lockfile")
 	}
-	if simpleAppPackageJSON(filepath.Join(dir, "package.json")) {
+	if !hasRepoInstallFiles(dir) && simpleAppPackageJSON(filepath.Join(dir, "package.json")) {
 		manifests := []string{"package.json"}
 		if regularFile(filepath.Join(dir, "bun.lock")) {
 			manifests = append(manifests, "bun.lock")
@@ -186,12 +186,12 @@ func WriteApp(dir string, a App) (string, error) {
 		}
 		df.WriteString("USER bun\n")
 		df.WriteString("COPY --chown=bun:bun " + strings.Join(manifests, " ") + " ./\n")
-		df.WriteString("RUN" + bunCacheMount + mounts.String() + " " + argv(install) + "\n")
-		df.WriteString("COPY --chown=bun:bun . .\n")
 		if len(keys) > 0 {
-			// HMAC digest passed via build-arg (never raw secrets) busts only the build step when secrets change.
+			// HMAC digest passed via build-arg (never raw secrets) busts install and build steps when secrets change.
 			df.WriteString("ARG BERTH_SECRETS_HASH\n")
 		}
+		df.WriteString("RUN" + bunCacheMount + mounts.String() + " " + argv(install) + "\n")
+		df.WriteString("COPY --chown=bun:bun . .\n")
 	} else {
 		df.WriteString("COPY --chown=bun:bun . .\nUSER bun\n")
 		if len(keys) > 0 {
@@ -235,6 +235,26 @@ func regularFile(p string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
+// hasRepoInstallFiles reports whether dir contains package-manager config, workspace, or patch
+// files that must be present before running dependency install.
+func hasRepoInstallFiles(dir string) bool {
+	for _, name := range []string{
+		".npmrc",
+		"bunfig.toml",
+		".yarnrc",
+		".yarnrc.yml",
+		".yarn",
+		"pnpm-workspace.yaml",
+		".pnpmfile.cjs",
+		"patches",
+	} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
 // simpleAppPackageJSON reports whether package.json can safely run bun install from manifests
 // alone before COPY . . (no workspaces, patches, lifecycle scripts, or local path dependencies).
 func simpleAppPackageJSON(p string) bool {
@@ -247,8 +267,11 @@ func simpleAppPackageJSON(p string) bool {
 		return false
 	}
 	var pkg struct {
-		Workspaces           any               `json:"workspaces"`
-		PatchedDependencies  map[string]any    `json:"patchedDependencies"`
+		Workspaces          any            `json:"workspaces"`
+		PatchedDependencies map[string]any `json:"patchedDependencies"`
+		Pnpm                struct {
+			PatchedDependencies map[string]any `json:"patchedDependencies"`
+		} `json:"pnpm"`
 		Scripts              map[string]string `json:"scripts"`
 		Dependencies         map[string]string `json:"dependencies"`
 		DevDependencies      map[string]string `json:"devDependencies"`
@@ -258,7 +281,7 @@ func simpleAppPackageJSON(p string) bool {
 	if err := json.Unmarshal(b, &pkg); err != nil {
 		return false
 	}
-	if pkg.Workspaces != nil || len(pkg.PatchedDependencies) > 0 {
+	if pkg.Workspaces != nil || len(pkg.PatchedDependencies) > 0 || len(pkg.Pnpm.PatchedDependencies) > 0 {
 		return false
 	}
 	for _, hook := range []string{"preinstall", "install", "postinstall", "prepare"} {

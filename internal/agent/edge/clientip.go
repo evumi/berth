@@ -30,10 +30,21 @@ type reqClientIPCache struct {
 	edgeCF     bool
 	edgeOK     bool
 
+	lastDone   bool
 	lastPolicy *clientPolicy
 	lastAddr   netip.Addr
 	lastCF     bool
 	lastStr    string
+}
+
+func invalidateClientIPCache(r *http.Request) {
+	if cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); cache != nil {
+		cache.edgeDone = false
+		cache.edgePolicy = nil
+		cache.lastDone = false
+		cache.lastPolicy = nil
+		cache.lastStr = ""
+	}
 }
 
 func withClientIPCache(r *http.Request) *http.Request {
@@ -203,13 +214,13 @@ func pick(r *http.Request, peer netip.Addr, chain string, p *clientPolicy) (clie
 // peer. The address is invalid when the request's peer address does not parse.
 func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
 	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
-	if cache != nil && cache.lastPolicy == p {
+	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		return cache.lastAddr, cache.lastCF
 	}
 	_, peer, chain, final, ok := cachedVantage(r, cache)
 	if !ok {
 		if cache != nil {
-			cache.lastPolicy, cache.lastAddr, cache.lastCF, cache.lastStr = p, netip.Addr{}, false, ""
+			cache.lastDone, cache.lastPolicy, cache.lastAddr, cache.lastCF, cache.lastStr = true, p, netip.Addr{}, false, ""
 		}
 		return netip.Addr{}, false
 	}
@@ -221,7 +232,7 @@ func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
 		addr, cf = pick(r, peer, chain, p)
 	}
 	if cache != nil {
-		cache.lastPolicy, cache.lastAddr, cache.lastCF, cache.lastStr = p, addr, cf, ""
+		cache.lastDone, cache.lastPolicy, cache.lastAddr, cache.lastCF, cache.lastStr = true, p, addr, cf, ""
 	}
 	return addr, cf
 }
@@ -229,7 +240,7 @@ func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
 // resolveClientIP is resolveAddr as text; "" when the peer address is unusable.
 func resolveClientIP(r *http.Request, p *clientPolicy) (string, bool) {
 	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
-	if cache != nil && cache.lastPolicy == p {
+	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		if !cache.lastAddr.IsValid() {
 			return "", false
 		}
@@ -243,7 +254,7 @@ func resolveClientIP(r *http.Request, p *clientPolicy) (string, bool) {
 		return "", false
 	}
 	s := a.String()
-	if cache != nil && cache.lastPolicy == p {
+	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		cache.lastStr = s
 	}
 	return s, cf

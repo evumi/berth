@@ -457,7 +457,7 @@ func (p *staticBundlePool) evict(bundleID string) {
 	}
 	p.mu.Unlock()
 
-	prefix := bundleID + "|"
+	prefix := bundleID + "\x00"
 	for i := range p.hotShards {
 		sh := &p.hotShards[i]
 		sh.mu.Lock()
@@ -764,7 +764,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 			if e.toolbar != nil {
 				tbFlag = "1"
 			}
-			cacheKey := sh.bundleID + "|inj|" + entry.Path + "|" + tbFlag + "|" + analyticsHTML
+			cacheKey := sh.bundleID + "\x00inj\x00" + entry.Path + "\x00" + tbFlag + "\x00" + analyticsHTML
 			data, outcome, hit := s.staticPool.getHotEntry(cacheKey)
 			if !hit {
 				raw := make([]byte, entry.Meta.Size)
@@ -884,7 +884,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 
 	// Hot memory tier for small cacheable static files (<= 512 KiB).
 	if e.cache && repSize > 0 && repSize <= maxHotStaticFileBytes {
-		cacheKey := sh.bundleID + "|" + entry.Path + "|" + enc
+		cacheKey := sh.bundleID + "\x00raw\x00" + entry.Path + "\x00" + enc
 		if data, ok := s.staticPool.getHot(cacheKey); ok {
 			_, _ = w.Write(data)
 			return

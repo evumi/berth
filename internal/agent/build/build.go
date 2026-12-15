@@ -414,19 +414,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		solve.LocalMounts["dockerfile"] = dfFS
 		solve.Frontend = "dockerfile.v0"
 		solve.FrontendAttrs["filename"] = sel.DockerfileName
-		if req.GetWorkerApp() && len(secrets) > 0 {
-			// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
-			// HMAC digest (never raw values) as BERTH_SECRETS_HASH so dependency install layers
-			// stay cached across edits while build steps invalidate whenever any secret changes.
-			env := make(map[string]string, len(secrets))
-			for k, v := range secrets {
-				env[k] = string(v)
-			}
-			solve.FrontendAttrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
-		}
-		for k, v := range req.GetBuildEnv() {
-			solve.FrontendAttrs["build-arg:"+k] = v
-		}
+		applyDockerfileBuildArgs(solve.FrontendAttrs, req, secrets, b.orgHashKey(req.GetOrgId()))
 	case KindRailpack:
 		planDir, err := os.MkdirTemp(b.cfg.TempDir, "berth-plan-")
 		if err != nil {
@@ -762,4 +750,22 @@ func resolvedBuildEnv(req *agentpb.Build, sha string) map[string]string {
 		}
 	}
 	return env
+}
+
+// applyDockerfileBuildArgs populates BuildKit dockerfile.v0 build-args from BuildEnv and then
+// computes BERTH_SECRETS_HASH last so a user BuildEnv key of the same name can never spoof it.
+func applyDockerfileBuildArgs(attrs map[string]string, req *agentpb.Build, secrets map[string][]byte, orgKey []byte) {
+	for k, v := range req.GetBuildEnv() {
+		attrs["build-arg:"+k] = v
+	}
+	if req.GetWorkerApp() && len(secrets) > 0 {
+		// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
+		// HMAC digest (never raw values) as BERTH_SECRETS_HASH so install and build steps
+		// invalidate whenever any secret changes while staying cached across code-only edits.
+		env := make(map[string]string, len(secrets))
+		for k, v := range secrets {
+			env[k] = string(v)
+		}
+		attrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(orgKey, env)
+	}
 }

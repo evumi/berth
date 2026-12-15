@@ -1308,15 +1308,30 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 	}, nil
 }
 
-var httpServicesHeader = []byte("\n  services:\n")
+var (
+	httpServicesHeader = []byte("\n  services:\n")
+	tcpSectionHeader   = []byte("\ntcp:\n")
+	tlsSectionHeader   = []byte("\ntls:\n")
+)
 
 func spliceMarkerService(document []byte, services map[string]service, marker string) ([]byte, bool) {
+	if len(services) == 0 {
+		return nil, false
+	}
 	for k := range services {
 		if k <= marker {
 			return nil, false
 		}
 	}
-	idx := bytes.Index(document, httpServicesHeader)
+	// Restrict the search strictly to the top-level http: block so we never splice into tcp.services.
+	httpBlock := document
+	if end := bytes.Index(httpBlock, tcpSectionHeader); end >= 0 {
+		httpBlock = httpBlock[:end]
+	}
+	if end := bytes.Index(httpBlock, tlsSectionHeader); end >= 0 {
+		httpBlock = httpBlock[:end]
+	}
+	idx := bytes.Index(httpBlock, httpServicesHeader)
 	if idx < 0 {
 		return nil, false
 	}

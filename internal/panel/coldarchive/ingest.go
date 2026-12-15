@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/disaster"
@@ -589,60 +591,111 @@ func verifyParquetPayload(dataset, expectedOrgID, expectedDayUTC string, raw []b
 	return verifyParquetReaderAt(dataset, expectedOrgID, expectedDayUTC, bytes.NewReader(raw), int64(len(raw)))
 }
 
+var (
+	edgeEventsSchema = parquet.SchemaOf(EdgeEventRow{})
+	wafEventsSchema  = parquet.SchemaOf(WAFEventRow{})
+	otelTracesSchema = parquet.SchemaOf(OTelTraceRow{})
+)
+
+func expectedDatasetSchema(dataset string) (*parquet.Schema, string, int64, error) {
+	switch dataset {
+	case DatasetEdgeEvents:
+		return edgeEventsSchema, "at_ns", 192, nil
+	case DatasetWAFEvents:
+		return wafEventsSchema, "at_ns", 192, nil
+	case DatasetOTelTraces:
+		return otelTracesSchema, "started_at_ns", 256, nil
+	default:
+		return nil, "", 0, ValidateDataset(dataset)
+	}
+}
+
+func validateParquetFooterDecompressedSize(meta *format.FileMetaData) error {
+	if meta == nil {
+		return nil
+	}
+	var metaUncompressed int64
+	for _, rgMeta := range meta.RowGroups {
+		if rgMeta.TotalByteSize < 0 || rgMeta.TotalByteSize > maxDecompressedPartitionBytes {
+			return fmt.Errorf("invalid parquet row group byte size: %w", core.ErrInvalid)
+		}
+		var rgColSum int64
+		for _, col := range rgMeta.Columns {
+			sz := col.MetaData.TotalUncompressedSize
+			if sz < 0 {
+				return fmt.Errorf("invalid parquet column byte size: %w", core.ErrInvalid)
+			}
+			if sz > maxDecompressedPartitionBytes-rgColSum {
+				return fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
+			}
+			rgColSum += sz
+		}
+		rgBytes := max(rgMeta.TotalByteSize, rgColSum)
+		if rgBytes > maxDecompressedPartitionBytes-metaUncompressed {
+			return fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
+		}
+		metaUncompressed += rgBytes
+	}
+	return nil
+}
+
+func validateParquetSchema(got, want *parquet.Schema) error {
+	if got == nil || want == nil {
+		return fmt.Errorf("missing parquet schema: %w", core.ErrInvalid)
+	}
+	for _, colPath := range want.Columns() {
+		wantCol, ok := want.Lookup(colPath...)
+		if !ok || wantCol.Node == nil {
+			continue
+		}
+		gotCol, ok := got.Lookup(colPath...)
+		if !ok || gotCol.Node == nil || !gotCol.Node.Leaf() {
+			return fmt.Errorf("parquet payload missing column %q: %w", strings.Join(colPath, "."), core.ErrInvalid)
+		}
+		if gotCol.Node.Type().Kind() != wantCol.Node.Type().Kind() {
+			return fmt.Errorf("parquet column %q has physical type %s, want %s: %w",
+				strings.Join(colPath, "."), gotCol.Node.Type().Kind(), wantCol.Node.Type().Kind(), core.ErrInvalid)
+		}
+		if gotCol.MaxRepetitionLevel != wantCol.MaxRepetitionLevel ||
+			gotCol.MaxDefinitionLevel != wantCol.MaxDefinitionLevel ||
+			gotCol.Node.Repeated() != wantCol.Node.Repeated() ||
+			gotCol.Node.Optional() != wantCol.Node.Optional() ||
+			gotCol.Node.Required() != wantCol.Node.Required() {
+			return fmt.Errorf("parquet column %q repetition/optionality mismatch: %w", strings.Join(colPath, "."), core.ErrInvalid)
+		}
+	}
+	return nil
+}
+
 func verifyParquetReaderAt(dataset, expectedOrgID, expectedDayUTC string, ra io.ReaderAt, size int64) (rowCount int64, minT, maxT time.Time, err error) {
 	dayStart, derr := ValidateDayUTC(expectedDayUTC)
 	if derr != nil {
 		return 0, time.Time{}, time.Time{}, derr
 	}
-	var tsColName string
-	var minRowEstimate int64
-	switch dataset {
-	case DatasetEdgeEvents, DatasetWAFEvents:
-		tsColName = "at_ns"
-		minRowEstimate = 192
-	case DatasetOTelTraces:
-		tsColName = "started_at_ns"
-		minRowEstimate = 256
-	default:
-		return 0, time.Time{}, time.Time{}, ValidateDataset(dataset)
+	wantSchema, tsColName, minRowEstimate, serr := expectedDatasetSchema(dataset)
+	if serr != nil {
+		return 0, time.Time{}, time.Time{}, serr
 	}
 
 	dayStartNS := dayStart.UnixNano()
 	dayEndNS := dayStart.Add(24 * time.Hour).UnixNano()
 
-	// Skip PageIndex/ColumnIndex parsing during ingest verification; we scan only org_id + timestamp columns.
+	// Skip PageIndex/ColumnIndex parsing during ingest verification; we validate the full schema
+	// upfront and scan org_id + timestamp columns.
 	pf, err := parquet.OpenFile(ra, size, parquet.SkipPageIndex(true))
 	if err != nil {
 		return 0, time.Time{}, time.Time{}, fmt.Errorf("invalid parquet payload: %w", core.ErrInvalid)
 	}
 
 	// Enforce decompressed safety cap upfront from footer metadata before reading any pages.
-	if meta := pf.Metadata(); meta != nil {
-		var metaUncompressed int64
-		for _, rgMeta := range meta.RowGroups {
-			if rgMeta.TotalByteSize < 0 {
-				return 0, time.Time{}, time.Time{}, fmt.Errorf("invalid parquet row group byte size: %w", core.ErrInvalid)
-			}
-			var rgColSum int64
-			for _, col := range rgMeta.Columns {
-				sz := col.MetaData.TotalUncompressedSize
-				if sz < 0 {
-					return 0, time.Time{}, time.Time{}, fmt.Errorf("invalid parquet column byte size: %w", core.ErrInvalid)
-				}
-				rgColSum += sz
-				if rgColSum > maxDecompressedPartitionBytes {
-					return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
-				}
-			}
-			rgBytes := max(rgMeta.TotalByteSize, rgColSum)
-			metaUncompressed += rgBytes
-			if metaUncompressed > maxDecompressedPartitionBytes {
-				return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
-			}
-		}
+	if err := validateParquetFooterDecompressedSize(pf.Metadata()); err != nil {
+		return 0, time.Time{}, time.Time{}, err
 	}
 
 	schema := pf.Schema()
+	if err := validateParquetSchema(schema, wantSchema); err != nil {
+		return 0, time.Time{}, time.Time{}, err
+	}
 	orgCol, ok := schema.Lookup("org_id")
 	if !ok || orgCol.MaxRepetitionLevel != 0 {
 		return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload missing org_id column: %w", core.ErrInvalid)
@@ -688,11 +741,12 @@ func verifyParquetReaderAt(dataset, expectedOrgID, expectedDayUTC string, ra io.
 				_ = orgPages.Close()
 				return 0, time.Time{}, time.Time{}, fmt.Errorf("read %s parquet org_id page: %w", dataset, core.ErrInvalid)
 			}
-			scannedRawSize += pg.Size()
-			if scannedRawSize > maxDecompressedPartitionBytes {
+			pgSize := pg.Size()
+			if pgSize < 0 || pgSize > maxDecompressedPartitionBytes-scannedRawSize {
 				_ = orgPages.Close()
 				return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
 			}
+			scannedRawSize += pgSize
 			if pg.NumNulls() > 0 {
 				_ = orgPages.Close()
 				return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload contains foreign org_id: %w", core.ErrInvalid)
@@ -712,11 +766,12 @@ func verifyParquetReaderAt(dataset, expectedOrgID, expectedDayUTC string, ra io.
 						return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload contains foreign org_id: %w", core.ErrInvalid)
 					}
 					orgSeen++
-					scannedEst += minRowEstimate + int64(len(expectedOrgBytes))
-					if scannedEst > maxDecompressedPartitionBytes {
+					estDelta := minRowEstimate + int64(len(expectedOrgBytes))
+					if estDelta > maxDecompressedPartitionBytes-scannedEst {
 						_ = orgPages.Close()
 						return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
 					}
+					scannedEst += estDelta
 				}
 				if verr == io.EOF {
 					break
@@ -744,11 +799,12 @@ func verifyParquetReaderAt(dataset, expectedOrgID, expectedDayUTC string, ra io.
 				_ = tsPages.Close()
 				return 0, time.Time{}, time.Time{}, fmt.Errorf("read %s parquet timestamp page: %w", dataset, core.ErrInvalid)
 			}
-			scannedRawSize += pg.Size()
-			if scannedRawSize > maxDecompressedPartitionBytes {
+			pgSize := pg.Size()
+			if pgSize < 0 || pgSize > maxDecompressedPartitionBytes-scannedRawSize {
 				_ = tsPages.Close()
 				return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet payload exceeds decompressed safety cap: %w", core.ErrInvalid)
 			}
+			scannedRawSize += pgSize
 			if pg.NumNulls() > 0 {
 				_ = tsPages.Close()
 				return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet row contains null timestamp: %w", core.ErrInvalid)
@@ -827,6 +883,9 @@ func verifyParquetReaderAt(dataset, expectedOrgID, expectedDayUTC string, ra io.
 		if tsSeen != rgRows {
 			return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet timestamp row count mismatch: %w", core.ErrInvalid)
 		}
+		if rgRows > math.MaxInt64-rowCount {
+			return 0, time.Time{}, time.Time{}, fmt.Errorf("parquet row count overflow: %w", core.ErrInvalid)
+		}
 		rowCount += rgRows
 	}
 
@@ -857,14 +916,14 @@ func (m *Manager) LookupEdgeRequest(ctx context.Context, orgID, orgSlug, dayUTC,
 		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
-		p, cleanup, err := sess.materializePartPlain(ctx, part)
+		f, cleanup, err := sess.openPartPlain(ctx, part)
 		if err != nil {
-			if errors.Is(err, core.ErrNotFound) {
+			if errors.Is(err, core.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return nil, err
 		}
-		scanErr := readParquetRows[EdgeEventRow](p, func(row EdgeEventRow) error {
+		scanErr := readParquetRowsFromFile[EdgeEventRow](f, func(row EdgeEventRow) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -42,7 +42,17 @@ func (c *hostCache) invalidate() {
 	c.version.Add(1)
 }
 
-const hostCacheTTL = 5 * time.Second
+const (
+	hostCacheTTL      = 5 * time.Second
+	hostCacheMaxStale = 10 * time.Second
+)
+
+func (m *Manager) hostNow() time.Time {
+	if m.cfg.Now != nil {
+		return m.cfg.Now()
+	}
+	return time.Now()
+}
 
 func (m *Manager) loadHostSnapshot(ctx context.Context, ver uint64) (*hostSnapshot, error) {
 	envs, err := m.d.Store.System().PreviewEnvironments(ctx)
@@ -50,7 +60,7 @@ func (m *Manager) loadHostSnapshot(ctx context.Context, ver uint64) (*hostSnapsh
 		return nil, err
 	}
 	if len(envs) == 0 {
-		return &hostSnapshot{at: time.Now(), ver: ver}, nil
+		return &hostSnapshot{at: m.hostNow(), ver: ver}, nil
 	}
 	byEnv := make(map[string]core.Environment, len(envs))
 	for _, e := range envs {
@@ -59,7 +69,7 @@ func (m *Manager) loadHostSnapshot(ctx context.Context, ver uint64) (*hostSnapsh
 		}
 	}
 	if len(byEnv) == 0 {
-		return &hostSnapshot{at: time.Now(), ver: ver}, nil
+		return &hostSnapshot{at: m.hostNow(), ver: ver}, nil
 	}
 	all, err := m.d.Store.System().AllDomains(ctx)
 	if err != nil {
@@ -73,37 +83,45 @@ func (m *Manager) loadHostSnapshot(ctx context.Context, ver uint64) (*hostSnapsh
 		}
 		hosts[strings.ToLower(d.Hostname)] = hostEntry{org: d.OrgID, env: e.ID, project: e.ProjectID, status: e.Status}
 	}
-	return &hostSnapshot{hosts: hosts, at: time.Now(), ver: ver}, nil
+	return &hostSnapshot{hosts: hosts, at: m.hostNow(), ver: ver}, nil
 }
 
 // previewHost returns the preview environment a hostname belongs to.
 func (m *Manager) previewHost(ctx context.Context, host string) (hostEntry, bool) {
 	c := &m.hosts
+	ver := c.version.Load()
+	now := m.hostNow()
 	snap := c.snap.Load()
-	if snap == nil {
+	if snap == nil || snap.ver != ver || now.Sub(snap.at) > hostCacheMaxStale {
+		// Synchronous serialized reload on cold start, explicit invalidation, or past hard max-stale.
 		c.coldMu.Lock()
+		ver = c.version.Load()
+		now = m.hostNow()
 		snap = c.snap.Load()
-		if snap == nil {
-			ver := c.version.Load()
-			var err error
-			snap, err = m.loadHostSnapshot(ctx, ver)
-			c.coldMu.Unlock()
+		if snap == nil || snap.ver != ver || now.Sub(snap.at) > hostCacheMaxStale {
+			next, err := m.loadHostSnapshot(ctx, ver)
 			if err != nil {
+				c.coldMu.Unlock()
 				m.log.Warn("wake page: load domains", "err", err)
 				return hostEntry{}, false
 			}
-			c.snap.Store(snap)
-		} else {
-			c.coldMu.Unlock()
+			c.snap.Store(next)
+			snap = next
 		}
-	} else if snap.ver != c.version.Load() || time.Since(snap.at) > hostCacheTTL {
-		// Stale-while-revalidate: keep readers lock-free while one goroutine refreshes.
+		c.coldMu.Unlock()
+	} else if now.Sub(snap.at) > hostCacheTTL {
+		// Stale-while-revalidate inside (TTL, MaxStale]: keep readers lock-free while one goroutine refreshes.
 		if c.refreshing.CompareAndSwap(false, true) {
 			go func() {
 				defer c.refreshing.Store(false)
 				rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
+				c.coldMu.Lock()
+				defer c.coldMu.Unlock()
 				ver := c.version.Load()
+				if cur := c.snap.Load(); cur != nil && cur.ver == ver && m.hostNow().Sub(cur.at) <= hostCacheTTL {
+					return
+				}
 				next, err := m.loadHostSnapshot(rctx, ver)
 				if err != nil {
 					return

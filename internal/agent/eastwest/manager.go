@@ -509,6 +509,9 @@ func (m *Manager) Run(ctx context.Context, every time.Duration) {
 		case <-t.C:
 		}
 		m.mu.Lock()
+		if m.cfg.Isolator != nil {
+			m.cfg.Isolator.Invalidate()
+		}
 		err := m.reconcileLocked(ctx)
 		m.mu.Unlock()
 		if err != nil && ctx.Err() == nil {

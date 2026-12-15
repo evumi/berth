@@ -196,8 +196,8 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 // writeFileIfChanged skips rewriting a cert or key whose bytes and permissions already match,
 // avoiding unnecessary fsyncs and Traefik TLS reloads when routes change without rotating certs.
 func writeFileIfChanged(path string, content []byte, mode os.FileMode) error {
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, content) {
-		if info, serr := os.Stat(path); serr == nil && info.Mode().Perm() == mode {
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == mode && info.Size() == int64(len(content)) {
+		if existing, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(existing, content) {
 			return nil
 		}
 	}

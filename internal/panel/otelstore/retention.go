@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -19,7 +20,13 @@ const (
 
 // DiskUsageBytes returns the hot on-disk footprint (traces.db + metrics.db + WAL files)
 // for one organization using only os.Stat (zero SQL queries, zero directory/handle creation).
+//
+// Callers MUST pass canonical store-resolved (orgID, orgSlug) pairs; empty orgID is rejected
+// with core.ErrInvalid and pooled handles cross-check orgID ownership.
 func (s *Store) DiskUsageBytes(orgID, orgSlug string) (int64, error) {
+	if strings.TrimSpace(orgID) == "" {
+		return 0, core.ErrInvalid
+	}
 	if err := ValidateOrgSlug(orgSlug); err != nil {
 		return 0, err
 	}

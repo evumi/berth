@@ -214,6 +214,10 @@ func (r *run) event(ctx context.Context, st core.DeployStatus, msg string) {
 
 // to moves the deployment to next with a CAS from the status this run last set.
 func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error {
+	if next.Terminal() {
+		// Flush buffered logs before recording a terminal status so status pollers never read truncated logs.
+		r.flushLog(ctx)
+	}
 	if err := r.os.UpdateDeploymentStatus(ctx, r.dep.ID, r.status, next, "", r.now()); err != nil {
 		if d, gerr := r.os.Deployment(context.WithoutCancel(ctx), r.dep.ID); gerr == nil && d.Status == core.DeployCancelled {
 			r.userCancelled.Store(true)
@@ -2647,6 +2651,8 @@ func (r *run) failShutdown(wctx context.Context) bool {
 		}
 	}
 	baseMsg := r.red.String(humanize(errors.New("the panel shut down while this deployment was in progress"))) + r.failureNote()
+	// Flush buffered logs before recording terminal DeployFailed so pollers never read truncated logs.
+	r.flushLog(sctx)
 	var msg string
 	var retried bool
 	err := r.o.store.Tx(sctx, func(tx store.Store) error {
@@ -2705,6 +2711,8 @@ func (r *run) fail(cause error) {
 	if r.status.Terminal() {
 		return
 	}
+	// Flush buffered logs before recording terminal DeployFailed so pollers never read truncated logs.
+	r.flushLog(ctx)
 	if err := r.os.UpdateDeploymentStatus(ctx, r.dep.ID, r.status, core.DeployFailed, msg, r.now()); err != nil {
 		d, gerr := r.os.Deployment(ctx, r.dep.ID)
 		if gerr == nil && d.Status == core.DeployCancelled {

@@ -18,7 +18,10 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-const bucketCacheTTL = 5 * time.Second
+const (
+	bucketCacheTTL      = 5 * time.Second
+	bucketCacheMaxStale = 10 * time.Second
+)
 
 type Config struct {
 	Store store.Store
@@ -41,6 +44,7 @@ type bucketSnapshot struct {
 type Handler struct {
 	cfg       Config
 	transport *http.Transport
+	now       func() time.Time
 
 	cache      atomic.Pointer[bucketSnapshot]
 	version    atomic.Uint64
@@ -93,6 +97,13 @@ func (h *Handler) isPanelHost(host string) bool {
 	return false
 }
 
+func (h *Handler) currentTime() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
 func (h *Handler) loadSnapshot(ctx context.Context, ver uint64) (*bucketSnapshot, error) {
 	domains, err := h.cfg.Store.System().AllDomains(ctx)
 	if err != nil {
@@ -121,37 +132,46 @@ func (h *Handler) loadSnapshot(ctx context.Context, ver uint64) (*bucketSnapshot
 		}
 		hosts[hn] = *d
 	}
-	return &bucketSnapshot{hosts: hosts, duplicates: duplicates, at: time.Now(), ver: ver}, nil
+	return &bucketSnapshot{hosts: hosts, duplicates: duplicates, at: h.currentTime(), ver: ver}, nil
 }
 
 func (h *Handler) lookupBucket(ctx context.Context, host string) (*core.Domain, bool, error) {
 	if host == "" {
 		return nil, false, nil
 	}
+	ver := h.version.Load()
+	now := h.currentTime()
 	snap := h.cache.Load()
-	if snap == nil {
+	if snap == nil || snap.ver != ver || now.Sub(snap.at) > bucketCacheMaxStale {
+		// Synchronous serialized reload on cold start, explicit invalidation, or past hard max-stale.
+		// Fail closed on DB error rather than serving an invalidated or arbitrarily stale snapshot.
 		h.coldMu.Lock()
+		ver = h.version.Load()
+		now = h.currentTime()
 		snap = h.cache.Load()
-		if snap == nil {
-			ver := h.version.Load()
-			var err error
-			snap, err = h.loadSnapshot(ctx, ver)
-			h.coldMu.Unlock()
+		if snap == nil || snap.ver != ver || now.Sub(snap.at) > bucketCacheMaxStale {
+			next, err := h.loadSnapshot(ctx, ver)
 			if err != nil {
+				h.coldMu.Unlock()
 				return nil, false, err
 			}
-			h.cache.Store(snap)
-		} else {
-			h.coldMu.Unlock()
+			h.cache.Store(next)
+			snap = next
 		}
-	} else if snap.ver != h.version.Load() || time.Since(snap.at) > bucketCacheTTL {
-		// Stale-while-revalidate: serve readers lock-free while one goroutine refreshes.
+		h.coldMu.Unlock()
+	} else if now.Sub(snap.at) > bucketCacheTTL {
+		// Stale-while-revalidate inside (TTL, MaxStale]: serve readers lock-free while one goroutine refreshes.
 		if h.refreshing.CompareAndSwap(false, true) {
 			go func() {
 				defer h.refreshing.Store(false)
 				rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
+				h.coldMu.Lock()
+				defer h.coldMu.Unlock()
 				ver := h.version.Load()
+				if cur := h.cache.Load(); cur != nil && cur.ver == ver && h.currentTime().Sub(cur.at) <= bucketCacheTTL {
+					return
+				}
 				if next, err := h.loadSnapshot(rctx, ver); err == nil {
 					h.cache.Store(next)
 				}

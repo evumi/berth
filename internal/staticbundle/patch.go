@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"reflect"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -27,16 +27,24 @@ func (m Manifest) inheritedRules(opts *PackOptions) error {
 	} else {
 		// Older bundles have only merged rules. Don't duplicate an unchanged
 		// service prefix/suffix when migrating one of them.
-		if decl, err := CompileRedirects(opts.Redirects); err == nil && len(decl) <= len(r) && slices.Equal(r[:len(decl)], decl) {
+		if decl, err := CompileRedirects(opts.Redirects); err == nil && len(decl) <= len(r) && slices.EqualFunc(r[:len(decl)], decl, redirectRuleEqual) {
 			r = r[len(decl):]
 		}
-		if decl, err := CompileHeaders(opts.Headers); err == nil && len(decl) <= len(h) && reflect.DeepEqual(h[len(h)-len(decl):], decl) {
+		if decl, err := CompileHeaders(opts.Headers); err == nil && len(decl) <= len(h) && slices.EqualFunc(h[len(h)-len(decl):], decl, headerRuleEqual) {
 			h = h[:len(h)-len(decl)]
 		}
 	}
 	opts.fileRedirects = r
 	opts.fileHeaders = h
 	return nil
+}
+
+func redirectRuleEqual(a, b RedirectRule) bool {
+	return a.From == b.From && a.To == b.To && a.Status == b.Status && a.Force == b.Force
+}
+
+func headerRuleEqual(a, b HeaderRule) bool {
+	return a.Path == b.Path && maps.Equal(a.Headers, b.Headers)
 }
 
 // Patch reads unchanged entries directly from the verified source, one at a

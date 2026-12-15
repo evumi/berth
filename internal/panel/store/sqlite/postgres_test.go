@@ -2,10 +2,14 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -265,5 +269,185 @@ func TestCopyToPostgres(t *testing.T) {
 	must(t, pg2.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n))
 	if n != 0 {
 		t.Fatalf("users after refused copy = %d", n)
+	}
+}
+
+type recordedExec struct {
+	query string
+	args  []any
+}
+
+type pgRecordDriver struct {
+	mu          sync.Mutex
+	execs       []recordedExec
+	queryFail   error
+	rowsAffect  int64
+}
+
+func (r *pgRecordDriver) Connect(context.Context) (driver.Conn, error) { return &pgRecordConn{r: r}, nil }
+func (r *pgRecordDriver) Driver() driver.Driver                        { return nil }
+
+func (r *pgRecordDriver) reset() {
+	r.mu.Lock()
+	r.execs = nil
+	r.mu.Unlock()
+}
+
+func (r *pgRecordDriver) snapshot() []recordedExec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]recordedExec, len(r.execs))
+	copy(out, r.execs)
+	return out
+}
+
+type pgRecordConn struct{ r *pgRecordDriver }
+
+func (c *pgRecordConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
+func (c *pgRecordConn) Close() error                        { return nil }
+func (c *pgRecordConn) Begin() (driver.Tx, error)           { return &pgRecordTx{}, nil }
+func (c *pgRecordConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &pgRecordTx{}, nil
+}
+func (c *pgRecordConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	vals := make([]any, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+	c.r.mu.Lock()
+	c.r.execs = append(c.r.execs, recordedExec{query: query, args: vals})
+	aff := c.r.rowsAffect
+	c.r.mu.Unlock()
+	return driver.RowsAffected(aff), nil
+}
+func (c *pgRecordConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	if c.r.queryFail != nil {
+		return nil, c.r.queryFail
+	}
+	return &pgEmptyRows{}, nil
+}
+
+type pgRecordTx struct{}
+
+func (*pgRecordTx) Commit() error   { return nil }
+func (*pgRecordTx) Rollback() error { return nil }
+
+type pgEmptyRows struct{}
+
+func (*pgEmptyRows) Columns() []string              { return []string{"v"} }
+func (*pgEmptyRows) Close() error                   { return nil }
+func (*pgEmptyRows) Next([]driver.Value) error      { return io.EOF }
+
+func newRecordedPGDB(t *testing.T, queryFail error, rowsAffect int64) (*DB, *pgRecordDriver) {
+	t.Helper()
+	rec := &pgRecordDriver{queryFail: queryFail, rowsAffect: rowsAffect}
+	raw := sql.OpenDB(rec)
+	t.Cleanup(func() { _ = raw.Close() })
+	conn := &sqlConn{DB: raw, pg: true}
+	return &DB{db: conn, q: conn, pg: true}, rec
+}
+
+func TestPGAdvisoryLockHierarchyAndGlobalPortLocks(t *testing.T) {
+	ctx := context.Background()
+	db, rec := newRecordedPGDB(t, sql.ErrNoRows, 1)
+
+	// 1. Global DB.Tx takes EXCLUSIVE(pgTxLockKey) only.
+	must(t, db.Tx(ctx, func(store.Store) error { return nil }))
+	got := rec.snapshot()
+	if len(got) != 1 || got[0].query != "SELECT pg_advisory_xact_lock($1)" || got[0].args[0] != pgTxLockKey {
+		t.Fatalf("DB.Tx locks = %+v, want exclusive pgTxLockKey", got)
+	}
+
+	// 2. Org-scoped tx takes SHARED(pgTxLockKey) FIRST, then EXCLUSIVE(pgOrgTxLockKey(org)).
+	rec.reset()
+	orgID := "org_alpha"
+	os := db.Org(orgID).(*orgStore)
+	must(t, os.tx(ctx, func(*orgStore) error { return nil }))
+	got = rec.snapshot()
+	if len(got) != 2 ||
+		got[0].query != "SELECT pg_advisory_xact_lock_shared($1)" || got[0].args[0] != pgTxLockKey ||
+		got[1].query != "SELECT pg_advisory_xact_lock($1)" || got[1].args[0] != pgOrgTxLockKey(orgID) {
+		t.Fatalf("orgStore.tx locks = %+v, want shared(global) then exclusive(org)", got)
+	}
+
+	// 3. Cross-org port operations serialize under EXCLUSIVE(pgTxLockKey), never per-org shared lock.
+	portCases := []struct {
+		name string
+		call func() error
+	}{
+		{"SetServicePublicPorts", func() error {
+			return db.Org(orgID).SetServicePublicPorts(ctx, "svc_1", nil)
+		}},
+		{"HoldPublicPort", func() error {
+			return db.Org(orgID).HoldPublicPort(ctx, &core.PublicPortHold{
+				InstanceID: "ins_1", NodeID: "nod_1", Protocol: core.PublicPortTCP, HostPort: 9000, ContainerPort: 8080,
+			})
+		}},
+		{"SetExternalAccess", func() error {
+			return db.Org(orgID).SetExternalAccess(ctx, &store.ExternalAccess{
+				ServiceID: "svc_1", Enabled: true, Port: 15432, NodeID: "nod_1",
+			})
+		}},
+		{"SetExternalIngressNodes", func() error {
+			return db.Org(orgID).SetExternalIngressNodes(ctx, "svc_1", []string{"nod_1"})
+		}},
+		{"HoldExternalPort", func() error {
+			return db.Org(orgID).HoldExternalPort(ctx, &store.ExternalHold{
+				InstanceID: "ins_1", NodeID: "nod_1", Port: 15432, ContainerPort: 5432,
+			})
+		}},
+	}
+	for _, tc := range portCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec.reset()
+			_ = tc.call() // fails after lock on stubbed lookup; we assert the lock acquired first
+			got := rec.snapshot()
+			if len(got) == 0 || got[0].query != "SELECT pg_advisory_xact_lock($1)" || got[0].args[0] != pgTxLockKey {
+				t.Fatalf("%s first lock = %+v, want exclusive pgTxLockKey", tc.name, got)
+			}
+			for _, ex := range got {
+				if strings.Contains(ex.query, "pg_advisory_xact_lock_shared") {
+					t.Fatalf("%s unexpectedly used shared lock: %+v", tc.name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestPGAppendBuildLogUsesTxCastAndOrgWhere(t *testing.T) {
+	ctx := context.Background()
+	db, rec := newRecordedPGDB(t, nil, 1)
+	orgID := "org_logs"
+
+	// Normal chunk (< BuildLogCap)
+	must(t, db.Org(orgID).AppendBuildLog(ctx, "dep_1", []byte("hello\n")))
+	got := rec.snapshot()
+	if len(got) != 3 {
+		t.Fatalf("expected 2 lock queries + 1 upsert, got %d: %+v", len(got), got)
+	}
+	if got[0].query != "SELECT pg_advisory_xact_lock_shared($1)" || got[0].args[0] != pgTxLockKey {
+		t.Fatalf("first lock = %+v", got[0])
+	}
+	if got[1].query != "SELECT pg_advisory_xact_lock($1)" || got[1].args[0] != pgOrgTxLockKey(orgID) {
+		t.Fatalf("second lock = %+v", got[1])
+	}
+	q := got[2].query
+	if !strings.Contains(q, "FROM CAST(octet_length(build_logs.log) + octet_length(excluded.log) - $5 + 1 AS integer)") {
+		t.Fatalf("missing explicit integer CAST in PG substring: %s", q)
+	}
+	if !strings.Contains(q, "WHERE build_logs.org_id = excluded.org_id") {
+		t.Fatalf("missing org_id conflict guard in PG AppendBuildLog: %s", q)
+	}
+
+	// Oversized chunk (>= BuildLogCap) also runs inside s.tx with org_id guard.
+	rec.reset()
+	big := make([]byte, BuildLogCap+16)
+	must(t, db.Org(orgID).AppendBuildLog(ctx, "dep_1", big))
+	got = rec.snapshot()
+	if len(got) != 3 || got[0].query != "SELECT pg_advisory_xact_lock_shared($1)" || got[1].query != "SELECT pg_advisory_xact_lock($1)" {
+		t.Fatalf("big chunk locks = %+v", got)
+	}
+	if !strings.Contains(got[2].query, "WHERE build_logs.org_id = excluded.org_id") {
+		t.Fatalf("missing org_id conflict guard for big chunk: %s", got[2].query)
 	}
 }

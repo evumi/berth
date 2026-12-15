@@ -57,7 +57,7 @@ func injectHTMLBytes(raw []byte, hold int, toolbar bool, analytics string) ([]by
 		cand = from + i
 		from = cand + len(closeBody)
 	}
-	if cand >= 0 && len(raw) > 32<<10 && len(raw)-cand > hold {
+	if cand >= 0 && len(raw)-cand > hold {
 		cand = -1
 	}
 	if cand < 0 {

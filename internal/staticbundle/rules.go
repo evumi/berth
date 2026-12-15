@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -135,6 +136,12 @@ func (r *HeaderRule) compile() {
 		}
 		kvs = append(kvs, headerKV{k: http.CanonicalHeaderKey(k), v: v})
 	}
+	slices.SortFunc(kvs, func(a, b headerKV) int {
+		if c := strings.Compare(a.k, b.k); c != 0 {
+			return c
+		}
+		return strings.Compare(a.v, b.v)
+	})
 	r.compiled = &compiledHeaderRule{
 		pat:     compilePattern(r.Path, true),
 		headers: kvs,
@@ -152,7 +159,7 @@ func compilePattern(pattern string, allowSuffixWildcard bool) compiledPattern {
 	rawSegs := strings.Split(pat, "/")
 	segs := make([]compiledSeg, len(rawSegs))
 	hasParam := false
-	hasSplat := false
+	splatCount := 0
 	hasSuffixWild := false
 	paramCount := 0
 	for i, ps := range rawSegs {
@@ -160,7 +167,7 @@ func compilePattern(pattern string, allowSuffixWildcard bool) compiledPattern {
 		switch {
 		case ps == "*":
 			cs.isSplat = true
-			hasSplat = true
+			splatCount++
 		case allowSuffixWildcard && i == len(rawSegs)-1 && strings.ContainsRune(ps, '*'):
 			pre, suf, _ := strings.Cut(ps, "*")
 			cs.isWildcard = true
@@ -175,17 +182,17 @@ func compilePattern(pattern string, allowSuffixWildcard bool) compiledPattern {
 		}
 		segs[i] = cs
 	}
-	if !hasParam && !hasSplat && !hasSuffixWild {
+	if !hasParam && splatCount == 0 && !hasSuffixWild {
 		return compiledPattern{kind: patKindExact, exact: pat}
 	}
-	if !hasParam && hasSplat && !hasSuffixWild && len(rawSegs) >= 2 && segs[len(segs)-1].isSplat {
+	if !hasParam && splatCount == 1 && !hasSuffixWild && len(rawSegs) >= 2 && segs[len(segs)-1].isSplat {
 		// Prefix ends with "/*": matches "/prefix", "/prefix/", and "/prefix/..."
 		return compiledPattern{
 			kind:   patKindPrefixSplat,
 			prefix: strings.TrimSuffix(pat, "/*"),
 		}
 	}
-	if !hasParam && !hasSplat && hasSuffixWild {
+	if !hasParam && splatCount == 0 && hasSuffixWild {
 		last := segs[len(segs)-1]
 		var dirPrefix string
 		if len(rawSegs) > 1 {
@@ -326,9 +333,9 @@ func expandTargetKVs(target string, params []paramKV, splat string) string {
 				continue
 			}
 			matched := false
-			for _, kv := range params {
-				if kv.k == name {
-					b.WriteString(kv.v)
+			for k := len(params) - 1; k >= 0; k-- {
+				if params[k].k == name {
+					b.WriteString(params[k].v)
 					i = j
 					matched = true
 					break

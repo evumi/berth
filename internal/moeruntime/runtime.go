@@ -16,11 +16,15 @@ import (
 	"github.com/MoeForge/moejs"
 )
 
-const compiledModCacheMax = 256
+const (
+	compiledModCacheMax      = 256
+	compiledModCacheMaxBytes = 8 << 20
+)
 
 type compiledModEntry struct {
 	key    [32]byte
 	source string
+	bytes  int
 	mod    *moejs.Module
 	hook   moejs.Hook
 	elem   *list.Element
@@ -30,11 +34,24 @@ type compiledModCache struct {
 	mu      sync.RWMutex
 	lru     *list.List
 	entries map[[32]byte]*compiledModEntry
+	bytes   int
+	maxEnts int
+	maxByte int
 }
 
-var modCache = &compiledModCache{
-	lru:     list.New(),
-	entries: make(map[[32]byte]*compiledModEntry, 64),
+func newCompiledModCache(maxEntries, maxBytes int) *compiledModCache {
+	return &compiledModCache{
+		lru:     list.New(),
+		entries: make(map[[32]byte]*compiledModEntry, 64),
+		maxEnts: maxEntries,
+		maxByte: maxBytes,
+	}
+}
+
+var modCache = newCompiledModCache(compiledModCacheMax, compiledModCacheMaxBytes)
+
+func estimatedModBytes(source string) int {
+	return len(source)*4 + 4096
 }
 
 func (c *compiledModCache) get(key [32]byte, source string) (*moejs.Module, moejs.Hook, bool) {
@@ -61,6 +78,7 @@ func (c *compiledModCache) get(key [32]byte, source string) (*moejs.Module, moej
 }
 
 func (c *compiledModCache) put(key [32]byte, source string, mod *moejs.Module, hook moejs.Hook) {
+	est := estimatedModBytes(source)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur, ok := c.entries[key]; ok {
@@ -69,18 +87,24 @@ func (c *compiledModCache) put(key [32]byte, source string, mod *moejs.Module, h
 			return
 		}
 		c.lru.Remove(cur.elem)
+		c.bytes -= cur.bytes
 		delete(c.entries, key)
 	}
-	e := &compiledModEntry{key: key, source: source, mod: mod, hook: hook}
+	if c.maxByte > 0 && est > c.maxByte {
+		return
+	}
+	e := &compiledModEntry{key: key, source: source, bytes: est, mod: mod, hook: hook}
 	e.elem = c.lru.PushFront(e)
 	c.entries[key] = e
-	for c.lru.Len() > compiledModCacheMax {
+	c.bytes += est
+	for (c.maxEnts > 0 && c.lru.Len() > c.maxEnts) || (c.maxByte > 0 && c.bytes > c.maxByte) {
 		back := c.lru.Back()
 		if back == nil {
 			break
 		}
 		old := back.Value.(*compiledModEntry)
 		c.lru.Remove(back)
+		c.bytes -= old.bytes
 		delete(c.entries, old.key)
 	}
 }

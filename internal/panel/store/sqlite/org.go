@@ -28,6 +28,12 @@ func (s *orgStore) tx(ctx context.Context, fn func(t *orgStore) error) error {
 	return s.d.atomicKey(ctx, pgOrgTxLockKey(s.org), func(d *DB) error { return fn(&orgStore{d: d, org: s.org}) })
 }
 
+// globalTx runs fn atomically under the global exclusive advisory lock on PostgreSQL.
+// Use it for org-scoped writes that check or mutate cross-org shared state (such as host ports).
+func (s *orgStore) globalTx(ctx context.Context, fn func(t *orgStore) error) error {
+	return s.d.atomic(ctx, func(d *DB) error { return fn(&orgStore{d: d, org: s.org}) })
+}
+
 func (s *orgStore) Get(ctx context.Context) (*core.Org, error) {
 	o, err := scanOrg(s.d.q.QueryRowContext(ctx, `SELECT `+orgCols+` FROM orgs o WHERE o.id = ?`, s.org))
 	return o, mapErr(err, "org")
@@ -1320,44 +1326,54 @@ func (s *orgStore) AppendBuildLog(ctx context.Context, deploymentID string, chun
 	if len(chunk) == 0 {
 		return nil
 	}
-	var res sql.Result
-	var err error
-	if len(chunk) >= BuildLogCap {
-		buf := chunk[len(chunk)-BuildLogCap:]
-		res, err = s.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
-			SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
-			ON CONFLICT(deployment_id) DO UPDATE SET log = excluded.log`, buf, s.org, deploymentID)
-	} else if s.d.pg {
-		res, err = s.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
-			SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
-			ON CONFLICT(deployment_id) DO UPDATE SET log = CASE
-				WHEN octet_length(build_logs.log) + octet_length(excluded.log) > ?
-				THEN substring(build_logs.log || excluded.log FROM octet_length(build_logs.log) + octet_length(excluded.log) - ? + 1)
-				ELSE build_logs.log || excluded.log
-			END`, chunk, s.org, deploymentID, BuildLogCap, BuildLogCap)
-	} else {
-		// SQLite concatenates BLOBs byte-for-byte with || under UTF-8 DB encoding; CAST back
-		// to BLOB before length/substr so byte lengths and arbitrary bytes (incl. NUL) stay exact.
-		res, err = s.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
-			SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
-			ON CONFLICT(deployment_id) DO UPDATE SET log = CASE
-				WHEN length(CAST(build_logs.log AS BLOB)) + length(CAST(excluded.log AS BLOB)) > ?
-				THEN substr(CAST(build_logs.log || excluded.log AS BLOB), length(CAST(build_logs.log AS BLOB)) + length(CAST(excluded.log AS BLOB)) - ? + 1)
-				ELSE CAST(build_logs.log || excluded.log AS BLOB)
-			END`, chunk, s.org, deploymentID, BuildLogCap, BuildLogCap)
-	}
-	if err != nil {
-		return mapErr(err, "build log")
-	}
-	if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+	write := func(t *orgStore) error {
+		var res sql.Result
+		var err error
+		if len(chunk) >= BuildLogCap {
+			buf := chunk[len(chunk)-BuildLogCap:]
+			res, err = t.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
+				SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
+				ON CONFLICT(deployment_id) DO UPDATE SET log = excluded.log
+				WHERE build_logs.org_id = excluded.org_id`, buf, t.org, deploymentID)
+		} else if t.d.pg {
+			res, err = t.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
+				SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
+				ON CONFLICT(deployment_id) DO UPDATE SET log = CASE
+					WHEN octet_length(build_logs.log) + octet_length(excluded.log) > ?
+					THEN substring(build_logs.log || excluded.log FROM CAST(octet_length(build_logs.log) + octet_length(excluded.log) - ? + 1 AS integer))
+					ELSE build_logs.log || excluded.log
+				END
+				WHERE build_logs.org_id = excluded.org_id`, chunk, t.org, deploymentID, BuildLogCap, BuildLogCap)
+		} else {
+			// SQLite concatenates BLOBs byte-for-byte with || under UTF-8 DB encoding; CAST back
+			// to BLOB before length/substr so byte lengths and arbitrary bytes (incl. NUL) stay exact.
+			res, err = t.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
+				SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
+				ON CONFLICT(deployment_id) DO UPDATE SET log = CASE
+					WHEN length(CAST(build_logs.log AS BLOB)) + length(CAST(excluded.log AS BLOB)) > ?
+					THEN substr(CAST(build_logs.log || excluded.log AS BLOB), length(CAST(build_logs.log AS BLOB)) + length(CAST(excluded.log AS BLOB)) - ? + 1)
+					ELSE CAST(build_logs.log || excluded.log AS BLOB)
+				END
+				WHERE build_logs.org_id = excluded.org_id`, chunk, t.org, deploymentID, BuildLogCap, BuildLogCap)
+		}
+		if err != nil {
+			return mapErr(err, "build log")
+		}
+		if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+			return nil
+		}
+		// Either the deployment does not belong to this org (ErrNotFound) or its logs were already pruned (no-op).
+		var pruned int
+		if err := t.d.q.QueryRowContext(ctx, `SELECT logs_pruned FROM deployments WHERE org_id = ? AND id = ?`, t.org, deploymentID).Scan(&pruned); err != nil {
+			return mapErr(err, "deployment")
+		}
 		return nil
 	}
-	// Either the deployment does not belong to this org (ErrNotFound) or its logs were already pruned (no-op).
-	var pruned int
-	if err := s.d.q.QueryRowContext(ctx, `SELECT logs_pruned FROM deployments WHERE org_id = ? AND id = ?`, s.org, deploymentID).Scan(&pruned); err != nil {
-		return mapErr(err, "deployment")
+	if s.d.pg {
+		// Serialize with PruneDeploymentLogs under PostgreSQL READ COMMITTED.
+		return s.tx(ctx, write)
 	}
-	return nil
+	return write(s)
 }
 
 // BuildLog returns ErrNotFound for unknown deployments and an empty log if none was written.

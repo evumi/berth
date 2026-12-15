@@ -213,14 +213,14 @@ func compilePatterns(seen map[string]bool) *Redactor {
 		}
 		r.stride = 256
 	} else {
-		cls := uint8(1)
+		cls := uint32(1)
 		for i := range 256 {
 			if used[i] {
-				r.alpha[i] = cls
+				r.alpha[i] = uint8(cls)
 				cls++
 			}
 		}
-		r.stride = uint32(cls)
+		r.stride = cls
 	}
 
 	stride := int(r.stride)

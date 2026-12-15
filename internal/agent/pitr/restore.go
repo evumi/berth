@@ -315,12 +315,12 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 			for _, name := range order {
 				ch := make(chan walResult, 1)
 				select {
-				case ready <- ch:
+				case jobs <- walJob{name: name, ch: ch}:
 				case <-pctx.Done():
 					return
 				}
 				select {
-				case jobs <- walJob{name: name, ch: ch}:
+				case ready <- ch:
 				case <-pctx.Done():
 					return
 				}
@@ -332,12 +332,28 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 				walErr = ctx.Err()
 				break
 			}
-			ch, ok := <-ready
-			if !ok {
-				walErr = pctx.Err()
+			var ch chan walResult
+			var ok bool
+			select {
+			case ch, ok = <-ready:
+				if !ok {
+					walErr = pctx.Err()
+				}
+			case <-ctx.Done():
+				walErr = ctx.Err()
+			}
+			if walErr != nil {
 				break
 			}
-			res := <-ch
+			var res walResult
+			select {
+			case res = <-ch:
+			case <-ctx.Done():
+				walErr = ctx.Err()
+			}
+			if walErr != nil {
+				break
+			}
 			if res.err != nil {
 				walErr = res.err
 				break

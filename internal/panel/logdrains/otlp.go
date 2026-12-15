@@ -338,7 +338,8 @@ func scanJSONValue(s string, start int) (end int, valType int, hasEsc bool, ok b
 		}
 		return e + 1, jsonValString, esc, true
 	case '{', '[':
-		depth := 0
+		var stackBuf [64]byte
+		stack := stackBuf[:0]
 		for i := start; i < n; {
 			switch s[i] {
 			case '"':
@@ -347,13 +348,25 @@ func scanJSONValue(s string, start int) (end int, valType int, hasEsc bool, ok b
 					return 0, 0, false, false
 				}
 				i = e + 1
-			case '{', '[':
-				depth++
+			case '{':
+				if len(stack) >= 10000 {
+					return 0, 0, false, false
+				}
+				stack = append(stack, '}')
+				i++
+			case '[':
+				if len(stack) >= 10000 {
+					return 0, 0, false, false
+				}
+				stack = append(stack, ']')
 				i++
 			case '}', ']':
-				depth--
+				if len(stack) == 0 || stack[len(stack)-1] != s[i] {
+					return 0, 0, false, false
+				}
+				stack = stack[:len(stack)-1]
 				i++
-				if depth == 0 {
+				if len(stack) == 0 {
 					return i, jsonValOther, false, true
 				}
 			default:

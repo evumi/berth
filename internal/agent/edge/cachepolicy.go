@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -175,47 +176,86 @@ func acceptsEncoding(r *http.Request, enc string) bool {
 
 // encodingWeightHeader returns the client's preference weight for enc, whether enc was
 // explicitly named (vs matched by wildcard or implicit identity), and whether it is acceptable.
+// Per RFC 9110 §12.5.3, identity (enc == "") is acceptable unless excluded by identity;q=0 or
+// *;q=0 without a more specific identity entry, and implicit identity ranks below any explicitly
+// acceptable coding (q == 0, ok == true).
 func encodingWeightHeader(h http.Header, enc string) (q float64, explicit bool, ok bool) {
-	if enc == "" {
-		return 1.0, false, true
+	target := enc
+	if target == "" {
+		target = "identity"
 	}
 	if h == nil {
-		return 0, false, false
+		return 0, false, enc == ""
 	}
-	wildcardOK := false
+	lines := h["Accept-Encoding"]
+	if len(lines) == 0 {
+		return 0, false, enc == ""
+	}
+	hasExplicit := false
+	explicitQ := 0.0
+	hasWildcard := false
 	wildcardQ := 0.0
-	for _, line := range h["Accept-Encoding"] {
+	for _, line := range lines {
 		for v := range strings.SplitSeq(line, ",") {
-			name, params, _ := strings.Cut(strings.TrimSpace(v), ";")
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			name, params, hasParams := strings.Cut(v, ";")
 			name = strings.TrimSpace(name)
-			if !strings.EqualFold(name, enc) && name != "*" {
+			isTarget := strings.EqualFold(name, target)
+			isWild := name == "*"
+			if !isTarget && !isWild {
 				continue
 			}
 			w := 1.0
-			for p := range strings.SplitSeq(params, ";") {
-				if k, qv, has := strings.Cut(strings.TrimSpace(p), "="); has && strings.EqualFold(strings.TrimSpace(k), "q") {
-					if parsed, err := strconv.ParseFloat(strings.TrimSpace(qv), 64); err == nil {
+			valid := true
+			if hasParams {
+				for p := range strings.SplitSeq(params, ";") {
+					if k, qv, has := strings.Cut(strings.TrimSpace(p), "="); has && strings.EqualFold(strings.TrimSpace(k), "q") {
+						parsed, err := strconv.ParseFloat(strings.TrimSpace(qv), 64)
+						if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+							valid = false
+							break
+						}
 						w = parsed
 					}
 				}
 			}
-			if name == "*" {
-				if w > 0 {
-					wildcardOK = true
-					if w > wildcardQ {
-						wildcardQ = w
-					}
+			if !valid {
+				continue
+			}
+			if isWild {
+				if !hasWildcard {
+					hasWildcard = true
+					wildcardQ = w
+				} else if w == 0 || (wildcardQ > 0 && w > wildcardQ) {
+					wildcardQ = w
 				}
 				continue
 			}
-			if w <= 0 {
-				return 0, true, false
+			if !hasExplicit {
+				hasExplicit = true
+				explicitQ = w
+			} else if w == 0 || (explicitQ > 0 && w > explicitQ) {
+				explicitQ = w
 			}
-			return w, true, true
 		}
 	}
-	if wildcardOK {
+	if hasExplicit {
+		if explicitQ <= 0 {
+			return 0, true, false
+		}
+		return explicitQ, true, true
+	}
+	if hasWildcard {
+		if wildcardQ <= 0 {
+			return 0, false, false
+		}
 		return wildcardQ, false, true
+	}
+	if enc == "" {
+		return 0, false, true
 	}
 	return 0, false, false
 }

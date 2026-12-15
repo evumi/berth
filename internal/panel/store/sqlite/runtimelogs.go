@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,7 +85,18 @@ func (s *orgStore) appendRuntimeLogs(ctx context.Context, lines []core.RuntimeLo
 		}
 		usage[key] += size
 	}
-	for key, n := range usage {
+	usageKeys := make([][2]string, 0, len(usage))
+	for key := range usage {
+		usageKeys = append(usageKeys, key)
+	}
+	slices.SortFunc(usageKeys, func(a, b [2]string) int {
+		if c := strings.Compare(a[0], b[0]); c != 0 {
+			return c
+		}
+		return strings.Compare(a[1], b[1])
+	})
+	for _, key := range usageKeys {
+		n := usage[key]
 		if _, err := s.d.q.ExecContext(ctx, `INSERT INTO runtime_log_usage(org_id, service_id, environment_id, bytes) VALUES (?,?,?,?)
 			ON CONFLICT(org_id, service_id, environment_id) DO UPDATE SET bytes = runtime_log_usage.bytes + excluded.bytes`, s.org, key[0], key[1], n); err != nil {
 			return mapErr(err, "runtime log usage")
@@ -96,7 +108,13 @@ func (s *orgStore) appendRuntimeLogs(ctx context.Context, lines []core.RuntimeLo
 // putRuntimeLogCursors moves this org's collection checkpoints forward; an instance id that
 // already has another org's checkpoint is left alone.
 func (s *orgStore) putRuntimeLogCursors(ctx context.Context, cursors map[string]time.Time, received time.Time) error {
-	for id, at := range cursors {
+	ids := make([]string, 0, len(cursors))
+	for id := range cursors {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		at := cursors[id]
 		if id == "" || at.IsZero() {
 			continue
 		}
@@ -247,7 +265,21 @@ func (s *systemStore) deleteRuntimeLogs(ctx context.Context, where string, args 
 		if err := rows.Err(); err != nil {
 			return mapErr(err, "prune runtime logs")
 		}
-		for k, b := range freed {
+		freedKeys := make([]usageKey, 0, len(freed))
+		for k := range freed {
+			freedKeys = append(freedKeys, k)
+		}
+		slices.SortFunc(freedKeys, func(a, b usageKey) int {
+			if c := strings.Compare(a.org, b.org); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.service, b.service); c != 0 {
+				return c
+			}
+			return strings.Compare(a.env, b.env)
+		})
+		for _, k := range freedKeys {
+			b := freed[k]
 			if _, err := t.q.ExecContext(ctx, `UPDATE runtime_log_usage SET bytes = MAX(0, bytes - ?)
 				WHERE org_id = ? AND service_id = ? AND environment_id = ?`, b, k.org, k.service, k.env); err != nil {
 				return mapErr(err, "runtime log usage")

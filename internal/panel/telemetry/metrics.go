@@ -512,9 +512,11 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		return err
 	}
 	_ = dRows.Close()
-	for d := range loadDirtyDays(ctx, hdb, "svc_metrics_1d") {
+	existingDirty := loadDirtyDays(ctx, hdb, "svc_metrics_1d")
+	for d := range existingDirty {
 		if d < pruned1h {
 			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'svc_metrics_1d' AND day_utc = ?`, d)
+			delete(existingDirty, d)
 			continue
 		}
 		if d < todaySec {
@@ -532,7 +534,11 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, ErrShardSealed) {
-			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'svc_metrics_1d' AND day_utc = ?`, day)
+			// Keep day marked dirty while inside hot 1h retention so ServiceMetrics1d folds
+			// late-arriving sealed-year rows from service_metrics_1h until hot pruning passes day.
+			if !existingDirty[day] {
+				_, _ = hdb.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('svc_metrics_1d', ?)`, day)
+			}
 			continue
 		}
 		if err != nil {
@@ -650,6 +656,7 @@ func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 		if prev := loadWatermark(ctx, hdb, "svc_metrics_1m_pruned_before"); cut1m > prev {
 			_ = saveWatermark(ctx, hdb, "svc_metrics_1m_pruned_before", cut1m, now)
 		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'svc_metrics_1h' AND hour_utc < ?`, cut1m)
 	}
 	if wm1d := loadWatermark(ctx, hdb, "svc_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
@@ -659,6 +666,7 @@ func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 		if prev := loadWatermark(ctx, hdb, "svc_metrics_1h_pruned_before"); cut1h > prev {
 			_ = saveWatermark(ctx, hdb, "svc_metrics_1h_pruned_before", cut1h, now)
 		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'svc_metrics_1d' AND day_utc < ?`, cut1h)
 	}
 	ReclaimDB(ctx, hdb)
 	return nil
@@ -1060,9 +1068,11 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 		return err
 	}
 	_ = rows.Close()
-	for d := range loadDirtyDays(ctx, hdb, "node_metrics_1d") {
+	existingDirty := loadDirtyDays(ctx, hdb, "node_metrics_1d")
+	for d := range existingDirty {
 		if d < pruned1h {
 			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'node_metrics_1d' AND day_utc = ?`, d)
+			delete(existingDirty, d)
 			continue
 		}
 		if d < todaySec {
@@ -1080,7 +1090,11 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := s.sys.getYearDB(ctx, year, true, now)
 		if errors.Is(err, ErrShardSealed) {
-			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'node_metrics_1d' AND day_utc = ?`, day)
+			// Keep day marked dirty while inside hot 1h retention so NodeMetrics1d folds
+			// late-arriving sealed-year rows from node_metrics_1h until hot pruning passes day.
+			if !existingDirty[day] {
+				_, _ = hdb.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('node_metrics_1d', ?)`, day)
+			}
 			continue
 		}
 		if err != nil {
@@ -1191,6 +1205,7 @@ func (s *Store) PruneNodeMetrics(ctx context.Context, hot1mDays, hot1hDays int, 
 		if prev := loadWatermark(ctx, hdb, "node_metrics_1m_pruned_before"); cut1m > prev {
 			_ = saveWatermark(ctx, hdb, "node_metrics_1m_pruned_before", cut1m, now)
 		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'node_metrics_1h' AND hour_utc < ?`, cut1m)
 	}
 	if wm1d := loadWatermark(ctx, hdb, "node_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
@@ -1200,6 +1215,7 @@ func (s *Store) PruneNodeMetrics(ctx context.Context, hot1mDays, hot1hDays int, 
 		if prev := loadWatermark(ctx, hdb, "node_metrics_1h_pruned_before"); cut1h > prev {
 			_ = saveWatermark(ctx, hdb, "node_metrics_1h_pruned_before", cut1h, now)
 		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'node_metrics_1d' AND day_utc < ?`, cut1h)
 	}
 	ReclaimDB(ctx, hdb)
 	return nil
@@ -1677,9 +1693,11 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 		return err
 	}
 	_ = dr.Close()
-	for d := range loadDirtyDays(ctx, hdb, "http_metrics_1d") {
+	existingDirty := loadDirtyDays(ctx, hdb, "http_metrics_1d")
+	for d := range existingDirty {
 		if d < pruned1h {
 			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'http_metrics_1d' AND day_utc = ?`, d)
+			delete(existingDirty, d)
 			continue
 		}
 		if d < todaySec {
@@ -1703,7 +1721,11 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, ErrShardSealed) {
-			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'http_metrics_1d' AND day_utc = ?`, day)
+			// Keep day marked dirty while inside hot 1h retention so HTTPMetrics1d folds
+			// late-arriving sealed-year rows from http_metrics_1h until hot pruning passes day.
+			if !existingDirty[day] {
+				_, _ = hdb.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('http_metrics_1d', ?)`, day)
+			}
 			continue
 		}
 		if err != nil {
@@ -1825,6 +1847,7 @@ func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 		if prev := loadWatermark(ctx, hdb, "http_metrics_1m_pruned_before"); cut1m > prev {
 			_ = saveWatermark(ctx, hdb, "http_metrics_1m_pruned_before", cut1m, now)
 		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'http_metrics_1h' AND hour_utc < ?`, cut1m)
 	}
 	if wm1d := loadWatermark(ctx, hdb, "http_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
@@ -1834,6 +1857,7 @@ func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 		if prev := loadWatermark(ctx, hdb, "http_metrics_1h_pruned_before"); cut1h > prev {
 			_ = saveWatermark(ctx, hdb, "http_metrics_1h_pruned_before", cut1h, now)
 		}
+		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'http_metrics_1d' AND day_utc < ?`, cut1h)
 	}
 	ReclaimDB(ctx, hdb)
 	return nil

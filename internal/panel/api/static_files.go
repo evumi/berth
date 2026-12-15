@@ -44,6 +44,16 @@ type verifiedLocalBundle struct {
 	sha256  string
 	size    int64
 	modNano int64
+	info    os.FileInfo
+}
+
+func (v verifiedLocalBundle) same(other verifiedLocalBundle) bool {
+	return v.path == other.path &&
+		v.sha256 == other.sha256 &&
+		v.size == other.size &&
+		v.modNano == other.modNano &&
+		v.info != nil && other.info != nil &&
+		os.SameFile(v.info, other.info)
 }
 
 // Keep immutable metadata only, with most recently used entries at the end.
@@ -58,7 +68,7 @@ func (c *staticManifestCache) isVerifiedLocal(v verifiedLocalBundle) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, e := range c.verified {
-		if e == v {
+		if e.same(v) {
 			copy(c.verified[i:], c.verified[i+1:])
 			c.verified[len(c.verified)-1] = e
 			return true
@@ -71,7 +81,7 @@ func (c *staticManifestCache) markVerifiedLocal(v verifiedLocalBundle) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, e := range c.verified {
-		if e == v {
+		if e.same(v) {
 			copy(c.verified[i:], c.verified[i+1:])
 			c.verified[len(c.verified)-1] = e
 			return
@@ -121,8 +131,85 @@ func (s *server) retainedStatic(w http.ResponseWriter, r *http.Request) (*core.S
 	return b, nil
 }
 
-// Remote stores yield a stream. Verify the immutable object before interpreting
-// any offsets or serving bytes, and never use a requested path on the filesystem.
+// copyVerifiedStaticTemp copies src into a private temporary file and checks its size and SHA-256.
+func copyVerifiedStaticTemp(src io.Reader, b *core.StaticBundle) (*os.File, error) {
+	f, err := os.CreateTemp("", "berth-read-*.site")
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(src, staticbundle.MaxBundleBytes+1))
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, err
+	}
+	if n > staticbundle.MaxBundleBytes || n != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, unavailable("verified static bundle")
+	}
+	return f, nil
+}
+
+// inspectStaticFile verifies the immutable bundle and passes the already-opened *os.File
+// directly to inspect (avoiding path re-open TOCTOU and avoiding temp copies for local bundles).
+func (s *server) inspectStaticFile(ctx context.Context, w http.ResponseWriter, b *core.StaticBundle, inspect func(*os.File) error) error {
+	select {
+	case s.staticReadSlots <- struct{}{}:
+		defer func() { <-s.staticReadSlots }()
+	default:
+		return rateLimited(w, time.Second, "too many concurrent static bundle reads")
+	}
+	src, err := s.d.StaticStore.Open(ctx, b)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	// Local bundles live as immutable packfiles on disk: inspect directly via ReaderAt on the
+	// already-opened fd without re-opening by path, and cache the verified digest keyed by
+	// path, sha256, size, mtime, and file identity (dev+ino via os.SameFile).
+	if lf, ok := src.(*os.File); ok && (b.Backend == core.StaticStorageLocal || b.Backend == "") {
+		st, err := lf.Stat()
+		if err != nil || !st.Mode().IsRegular() || st.Size() > staticbundle.MaxBundleBytes || st.Size() != b.SizeBytes {
+			return unavailable("verified static bundle")
+		}
+		vk := verifiedLocalBundle{
+			path:    lf.Name(),
+			sha256:  b.SHA256,
+			size:    st.Size(),
+			modNano: st.ModTime().UnixNano(),
+			info:    st,
+		}
+		if !s.staticManifests.isVerifiedLocal(vk) {
+			h := sha256.New()
+			n, err := io.Copy(h, io.LimitReader(lf, staticbundle.MaxBundleBytes+1))
+			if err != nil {
+				return err
+			}
+			if n > staticbundle.MaxBundleBytes || n != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+				return unavailable("verified static bundle")
+			}
+			st2, err := lf.Stat()
+			if err != nil || !st2.Mode().IsRegular() || st2.Size() != b.SizeBytes || !os.SameFile(st, st2) || st2.ModTime().UnixNano() != vk.modNano {
+				return unavailable("verified static bundle")
+			}
+			vk.info = st2
+			s.staticManifests.markVerifiedLocal(vk)
+		}
+		return inspect(lf)
+	}
+	f, err := copyVerifiedStaticTemp(src, b)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	return inspect(f)
+}
+
+// Remote stores yield a stream. Verify the immutable object into a private temp file before
+// passing its path to callers that require a filesystem path.
 func (s *server) inspectStatic(ctx context.Context, w http.ResponseWriter, b *core.StaticBundle, inspect func(string) error) error {
 	select {
 	case s.staticReadSlots <- struct{}{}:
@@ -135,46 +222,12 @@ func (s *server) inspectStatic(ctx context.Context, w http.ResponseWriter, b *co
 		return err
 	}
 	defer src.Close()
-	// Local bundles live as immutable packfiles on disk: inspect directly via ReaderAt without
-	// copying hundreds of MiB to a temp file, and cache the verified digest keyed by file identity.
-	if lf, ok := src.(*os.File); ok && (b.Backend == core.StaticStorageLocal || b.Backend == "") {
-		st, err := lf.Stat()
-		if err != nil || !st.Mode().IsRegular() || st.Size() > staticbundle.MaxBundleBytes || st.Size() != b.SizeBytes {
-			return unavailable("verified static bundle")
-		}
-		vk := verifiedLocalBundle{
-			path:    lf.Name(),
-			sha256:  b.SHA256,
-			size:    st.Size(),
-			modNano: st.ModTime().UnixNano(),
-		}
-		if !s.staticManifests.isVerifiedLocal(vk) {
-			h := sha256.New()
-			n, err := io.Copy(h, io.LimitReader(lf, staticbundle.MaxBundleBytes+1))
-			if err != nil {
-				return err
-			}
-			if n > staticbundle.MaxBundleBytes || n != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
-				return unavailable("verified static bundle")
-			}
-			s.staticManifests.markVerifiedLocal(vk)
-		}
-		return inspect(lf.Name())
-	}
-	f, err := os.CreateTemp("", "berth-read-*.site")
+	f, err := copyVerifiedStaticTemp(src, b)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(src, staticbundle.MaxBundleBytes+1))
-	if err != nil {
-		return err
-	}
-	if n > staticbundle.MaxBundleBytes || n != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
-		return unavailable("verified static bundle")
-	}
 	return inspect(f.Name())
 }
 
@@ -212,8 +265,8 @@ func (s *server) staticFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, core.ErrNotFound)
 		return
 	}
-	err = s.inspectStatic(r.Context(), w, b, func(name string) error {
-		pack, err := staticbundle.Open(name)
+	err = s.inspectStaticFile(r.Context(), w, b, func(f *os.File) error {
+		pack, err := staticbundle.OpenFile(f)
 		if err != nil {
 			return err
 		}
@@ -242,8 +295,8 @@ func (s *server) staticFile(w http.ResponseWriter, r *http.Request) {
 func (s *server) manifestFor(w http.ResponseWriter, r *http.Request, b *core.StaticBundle, id string) (*staticSnapshot, error) {
 	snap := s.staticManifests.get(id, b.SHA256)
 	if snap == nil {
-		err := s.inspectStatic(r.Context(), w, b, func(name string) error {
-			m, err := staticbundle.ReadManifest(name)
+		err := s.inspectStaticFile(r.Context(), w, b, func(f *os.File) error {
+			m, err := staticbundle.ReadManifestFile(f)
 			if err != nil {
 				return err
 			}

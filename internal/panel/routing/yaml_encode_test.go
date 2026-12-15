@@ -2,6 +2,8 @@ package routing
 
 import (
 	"bytes"
+	"reflect"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -168,5 +170,151 @@ func TestEncodeDocumentFastMatchesYAMLv3(t *testing.T) {
 				t.Fatalf("mismatch against yaml.v3:\n--- fast ---\n%s\n--- yaml.v3 ---\n%s", fast, refBuf.Bytes())
 			}
 		})
+	}
+}
+
+func TestEncodeDocumentFastMergeKeyAndMultilineMapKeys(t *testing.T) {
+	if isSafePlainYAML("<<") {
+		t.Fatal(`isSafePlainYAML("<<") = true, want false`)
+	}
+	d := doc{
+		HTTP: httpConf{
+			Routers: map[string]router{
+				"router\nkey": {
+					EntryPoints: []string{"web"},
+					Rule:        "Host(`example.com`)",
+					Service:     "svc\nmultiline",
+				},
+			},
+			Middlewares: map[string]middleware{
+				"mw\nempty": {},
+				"mw-edge": {
+					Headers: &headersMW{
+						CustomResponseHeaders: map[string]string{
+							"<<":           "<<",
+							"MergeVal":     "<<",
+							"line1\nline2": "val-nl",
+							"cr\rkey":      "val-cr",
+							"crlf\r\nkey":  "val-crlf",
+							"quote\"\nkey": "val-quote-nl",
+						},
+					},
+				},
+			},
+			Services: map[string]service{
+				"svc\nempty": {},
+				"svc\nmultiline": {
+					LoadBalancer: &loadBalancer{
+						Servers: []server{{URL: "http://10.0.0.2:8080"}},
+					},
+				},
+			},
+		},
+	}
+
+	fast, err := encodeDocumentFast(d)
+	if err != nil {
+		t.Fatalf("encodeDocumentFast: %v", err)
+	}
+	s := string(fast)
+	// Every multiline map key must be emitted inline double-quoted (never as a `|-` block literal key).
+	for _, want := range []string{
+		`"router\nkey":`,
+		`"mw\nempty": {}`,
+		`"svc\nempty": {}`,
+		`"svc\nmultiline":`,
+		`"line1\nline2": val-nl`,
+		`"cr\rkey": val-cr`,
+		`"crlf\r\nkey": val-crlf`,
+		`"quote\"\nkey": val-quote-nl`,
+		`"<<": "<<"`,
+		`MergeVal: "<<"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing expected encoded entry %q in:\n%s", want, s)
+		}
+	}
+
+	// Must parse cleanly via yaml.v3 into the exact same doc struct as original and as yaml.v3's own output.
+	var gotDoc doc
+	if err := yaml.Unmarshal(fast, &gotDoc); err != nil {
+		t.Fatalf("yaml.Unmarshal(fast) failed: %v\n%s", err, s)
+	}
+	if !reflect.DeepEqual(gotDoc, d) {
+		t.Fatalf("decoded fast doc mismatch:\n got: %#v\nwant: %#v", gotDoc, d)
+	}
+
+	// Also confirm yaml.v3 decoding into generic map[string]any preserves literal "<<" key (not YAML merge).
+	var generic map[string]any
+	if err := yaml.Unmarshal(fast, &generic); err != nil {
+		t.Fatalf("yaml.Unmarshal(fast) into generic map failed: %v\n%s", err, s)
+	}
+	hdrs := generic["http"].(map[string]any)["middlewares"].(map[string]any)["mw-edge"].(map[string]any)["headers"].(map[string]any)["customResponseHeaders"].(map[string]any)
+	if hdrs["<<"] != "<<" {
+		t.Fatalf("generic map lost literal << key: %#v", hdrs)
+	}
+	if hdrs["line1\nline2"] != "val-nl" || hdrs["cr\rkey"] != "val-cr" {
+		t.Fatalf("generic map decoded multiline keys wrong: %#v", hdrs)
+	}
+}
+
+func TestSpliceMarkerServiceEmptyHTTPWithTCPServices(t *testing.T) {
+	d := doc{
+		HTTP: httpConf{
+			Routers:     map[string]router{},
+			Middlewares: map[string]middleware{},
+			Services:    map[string]service{},
+		},
+		TCP: &tcpConf{
+			Routers: map[string]tcpRouter{
+				"berth-derp": {
+					EntryPoints: []string{"websecure"},
+					Rule:        "HostSNI(`derp.example.com`)",
+					Service:     "berth-derp",
+					TLS:         tcpTLS{Passthrough: true},
+				},
+			},
+			Services: map[string]tcpService{
+				"berth-derp": {
+					LoadBalancer: tcpLB{Servers: []tcpServer{{Address: "127.0.0.1:3478"}}},
+				},
+			},
+		},
+	}
+	encoded, err := encodeDocument(d)
+	if err != nil {
+		t.Fatalf("encodeDocument: %v", err)
+	}
+	marker := configMarkerPrefix + "0123456789abcdef"
+	if spliced, ok := spliceMarkerService(encoded, d.HTTP.Services, marker); ok {
+		t.Fatalf("spliceMarkerService must not splice when http.services is empty (would hit tcp.services):\n%s", spliced)
+	}
+
+	// Even if a caller passed a non-empty services map against a doc whose only `\n  services:\n`
+	// is inside tcp:, restricting to the http: block still rejects the splice.
+	if spliced, ok := spliceMarkerService(encoded, map[string]service{"z-svc": {}}, marker); ok {
+		t.Fatalf("spliceMarkerService matched tcp.services instead of http.services:\n%s", spliced)
+	}
+
+	// Verify Render with TCP passthrough and no HTTP services places the marker in http.services only.
+	rendered, err := Render(Input{}, Options{
+		Passthrough: []Passthrough{{Name: "derp", Host: "derp.example.com", Backend: "127.0.0.1:3478"}},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var parsed doc
+	if err := yaml.Unmarshal(rendered.YAML, &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal rendered doc: %v\n%s", err, rendered.YAML)
+	}
+	wantMarker := configMarkerPrefix + rendered.Hash
+	if _, ok := parsed.HTTP.Services[wantMarker]; !ok {
+		t.Fatalf("marker %q missing from http.services:\n%s", wantMarker, rendered.YAML)
+	}
+	if parsed.TCP == nil {
+		t.Fatalf("expected tcp section in rendered doc:\n%s", rendered.YAML)
+	}
+	if _, leaked := parsed.TCP.Services[wantMarker]; leaked {
+		t.Fatalf("marker %q leaked into tcp.services:\n%s", wantMarker, rendered.YAML)
 	}
 }

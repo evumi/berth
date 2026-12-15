@@ -45,7 +45,9 @@ tar -x -f - -C "$stage"
 # Pass 1: verify no pre-existing symlink exists along any destination component in $base.
 (cd "$stage" && find . -mindepth 1) | while IFS= read -r rel; do
   rel="${rel#./}"
-  [ -z "$rel" ] && continue
+  if [ -z "$rel" ]; then
+    continue
+  fi
   cur="$base"
   rem="$rel"
   while [ -n "$rem" ]; do
@@ -65,20 +67,26 @@ done
   set --
   while IFS= read -r rel; do
     rel="${rel#./}"
-    [ -z "$rel" ] && continue
+    if [ -z "$rel" ]; then
+      continue
+    fi
     set -- "$@" "$base/$rel"
     if [ "$#" -ge 200 ]; then
       mkdir -p -- "$@"
       set --
     fi
   done
-  [ "$#" -gt 0 ] && mkdir -p -- "$@"
+  if [ "$#" -gt 0 ]; then
+    mkdir -p -- "$@"
+  fi
 }
 (cd "$stage" && find . -mindepth 1 -type f) | {
   curdir=""
   set --
   flush_mv() {
-    [ "$#" -eq 0 ] && return 0
+    if [ "$#" -eq 0 ]; then
+      return 0
+    fi
     if [ -n "$curdir" ]; then
       mv -f -- "$@" "$base/$curdir/"
     else
@@ -87,7 +95,9 @@ done
   }
   while IFS= read -r rel; do
     rel="${rel#./}"
-    [ -z "$rel" ] && continue
+    if [ -z "$rel" ]; then
+      continue
+    fi
     if [ -L "$base/$rel" ] || [ -d "$base/$rel" ]; then
       exit 42
     fi

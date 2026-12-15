@@ -13,7 +13,7 @@ import (
 
 const (
 	buildLogFlushBytes    = 32 << 10
-	buildLogFlushInterval = 200 * time.Millisecond
+	buildLogFlushInterval = 100 * time.Millisecond
 )
 
 // The deployment log is the build_logs row of a deployment: for git sources the build output,
@@ -33,14 +33,14 @@ func (r *run) logf(ctx context.Context, format string, args ...any) {
 	r.appendLog(ctx, []byte(fmt.Sprintf(format, args...)+"\n"))
 }
 
-// appendLog redacts data, publishes it to live streams immediately, and coalesces rapid small
-// chunks before persisting to build_logs to avoid per-chunk write transactions.
+// appendLog redacts data and coalesces rapid small chunks before persisting to build_logs
+// and publishing to live streams, avoiding per-chunk write transactions while preserving
+// the persisted-before-published SSE replay invariant.
 func (r *run) appendLog(ctx context.Context, data []byte) {
 	if len(data) == 0 {
 		return
 	}
 	data = r.red.Bytes(data)
-	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{BuildLog: data})
 
 	r.logMu.Lock()
 	r.logBuf = append(r.logBuf, data...)
@@ -62,7 +62,8 @@ func (r *run) appendLog(ctx context.Context, data []byte) {
 	}
 }
 
-// flushLog persists any buffered deployment log bytes in arrival order.
+// flushLog persists any buffered deployment log bytes in arrival order, then publishes them
+// to live streams so subscribers never observe chunks before they are durable in build_logs.
 func (r *run) flushLog(ctx context.Context) {
 	r.logFlushMu.Lock()
 	defer r.logFlushMu.Unlock()
@@ -85,6 +86,7 @@ func (r *run) flushLog(ctx context.Context) {
 	if err := r.os.AppendBuildLog(sctx, r.dep.ID, batch); err != nil {
 		r.o.log.Warn("append deployment log", "deployment", r.dep.ID, "err", err)
 	}
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{BuildLog: batch})
 }
 
 // logStatus writes the deployment log line for a status change, before the status is published
@@ -114,16 +116,16 @@ func (r *run) logStatus(ctx context.Context, next core.DeployStatus, msg string)
 	case core.DeployLive:
 		r.logSection(ctx, "Live")
 		r.logf(ctx, "%s", msg)
-		r.flushLog(ctx)
 	case core.DeployFailed:
 		r.logSection(ctx, "Failed")
 		r.logf(ctx, "%s", msg)
-		r.flushLog(ctx)
 	case core.DeployCancelled:
 		r.logSection(ctx, "Cancelled")
 		r.logf(ctx, "%s", msg)
-		r.flushLog(ctx)
+	default:
+		return
 	}
+	r.flushLog(ctx)
 }
 
 // callLogged sends cmd like o.call and copies the DEPLOY log chunks of its request id into the

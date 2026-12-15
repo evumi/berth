@@ -307,6 +307,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	}
 	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
 		r.Header.Del("CF-Connecting-IP")
+		invalidateClientIPCache(r)
 	}
 	hdrs := r.Header.Clone()
 	// The WAF has no reason to see gate credentials, share tokens, or sandbox preview tokens.

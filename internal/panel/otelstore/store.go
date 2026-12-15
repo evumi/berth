@@ -115,6 +115,7 @@ type orgHandle struct {
 	tracesDB         *sql.DB
 	metricsDB        *sql.DB
 	yearDBs          map[int]*otelYearShard
+	sealedYears      map[int]bool
 	errorSchemaReady bool
 
 	// writeMu serializes writes, rollups, and prunes for this org while permitting

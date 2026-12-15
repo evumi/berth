@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -127,4 +130,118 @@ func TestSandboxRedactorCache(t *testing.T) {
 	if r4 != r3 {
 		t.Fatal("expected cache hit when extraEnv secrets are a subset of base secrets")
 	}
+}
+
+func TestSandboxStreamSafeTarExtractScript(t *testing.T) {
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		t.Skip("/bin/sh unavailable")
+	}
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("tar unavailable")
+	}
+
+	buildTar := func(t *testing.T, specs []tarSpec) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, s := range specs {
+			h := s.hdr
+			if h.Typeflag == 0 || h.Typeflag == tar.TypeReg {
+				h.Typeflag = tar.TypeReg
+				h.Size = int64(len(s.body))
+				if h.Mode == 0 {
+					h.Mode = 0o644
+				}
+			}
+			if err := tw.WriteHeader(&h); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.body) > 0 {
+				if _, err := tw.Write(s.body); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	runExtract := func(t *testing.T, base string, tarData []byte) error {
+		t.Helper()
+		stage := filepath.Join(base, ".berth-stage-test")
+		cmd := exec.Command("/bin/sh", "-c", sandboxStreamSafeTarExtractScript, "--", base, stage)
+		cmd.Stdin = bytes.NewReader(tarData)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, string(out))
+		}
+		if _, statErr := os.Lstat(stage); !os.IsNotExist(statErr) {
+			t.Fatalf("staging dir %s not cleaned up", stage)
+		}
+		return nil
+	}
+
+	t.Run("zero subdirectories (top-level files only)", func(t *testing.T) {
+		base := t.TempDir()
+		tarData := buildTar(t, []tarSpec{
+			{hdr: tar.Header{Name: "README.md"}, body: []byte("hello world\n")},
+			{hdr: tar.Header{Name: "index.ts"}, body: []byte("export const x = 1;\n")},
+		})
+		if err := runExtract(t, base, tarData); err != nil {
+			t.Fatalf("extract top-level files failed: %v", err)
+		}
+		for name, want := range map[string]string{
+			"README.md": "hello world\n",
+			"index.ts":  "export const x = 1;\n",
+		} {
+			got, err := os.ReadFile(filepath.Join(base, name))
+			if err != nil || string(got) != want {
+				t.Fatalf("%s = %q (%v), want %q", name, got, err, want)
+			}
+		}
+	})
+
+	t.Run("subdirectories and nested files", func(t *testing.T) {
+		base := t.TempDir()
+		tarData := buildTar(t, []tarSpec{
+			{hdr: tar.Header{Name: "top.txt"}, body: []byte("top")},
+			{hdr: tar.Header{Name: "a/b/c.txt"}, body: []byte("nested")},
+			{hdr: tar.Header{Name: "empty-dir", Typeflag: tar.TypeDir, Mode: 0o755}},
+		})
+		if err := runExtract(t, base, tarData); err != nil {
+			t.Fatalf("extract with subdirectories failed: %v", err)
+		}
+		for name, want := range map[string]string{
+			"top.txt":   "top",
+			"a/b/c.txt": "nested",
+		} {
+			got, err := os.ReadFile(filepath.Join(base, name))
+			if err != nil || string(got) != want {
+				t.Fatalf("%s = %q (%v), want %q", name, got, err, want)
+			}
+		}
+		if st, err := os.Stat(filepath.Join(base, "empty-dir")); err != nil || !st.IsDir() {
+			t.Fatalf("empty-dir missing or not dir: %v", err)
+		}
+	})
+
+	t.Run("exact multiple of 200 subdirectories", func(t *testing.T) {
+		base := t.TempDir()
+		specs := make([]tarSpec, 0, 201)
+		for i := range 200 {
+			specs = append(specs, tarSpec{
+				hdr: tar.Header{Name: fmt.Sprintf("d%03d", i), Typeflag: tar.TypeDir, Mode: 0o755},
+			})
+		}
+		specs = append(specs, tarSpec{hdr: tar.Header{Name: "d199/ok.txt"}, body: []byte("200")})
+		if err := runExtract(t, base, buildTar(t, specs)); err != nil {
+			t.Fatalf("extract 200 subdirs failed: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(base, "d199", "ok.txt"))
+		if err != nil || string(got) != "200" {
+			t.Fatalf("d199/ok.txt = %q (%v), want 200", got, err)
+		}
+	})
 }

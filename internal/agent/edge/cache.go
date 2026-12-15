@@ -519,8 +519,9 @@ func (cw *cacheWriter) WriteHeader(code int) {
 	cw.act = cw.decide(code, cw.hdr)
 	if cw.act == actTee {
 		if cl, err := strconv.ParseInt(cw.hdr.Get("Content-Length"), 10, 64); err == nil && cl > 0 {
-			capSize := min(cl, cw.limit, 8<<20)
-			cw.buf = make([]byte, 0, capSize)
+			if capSize := min(cl, cw.limit, 64<<10); capSize > 0 {
+				cw.buf = make([]byte, 0, capSize)
+			}
 		}
 	}
 	if cw.flight != nil && cw.act != actTee {
@@ -703,6 +704,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	var params cacheParams
 	var respTime time.Time // when the origin's headers arrived (RFC 9111 response_time)
 	verdict := cacheMiss
+	hasCookie := hasRequestCookie(r)
 	_, _, maxObject := c.st.limits()
 	if e.storage != nil {
 		maxObject = e.storage.maxObject
@@ -731,9 +733,6 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		}
 		if r.Method != http.MethodGet || verdict == cacheBypass {
 			h.Set(CacheHeader, verdict)
-			if r.Method == http.MethodGet && status < 500 && status != http.StatusNotModified {
-				c.markHitForPass(key, host, r.URL.EscapedPath(), now)
-			}
 			return actPass
 		}
 		p, ok := responsePolicy(status, h, start, now)
@@ -751,7 +750,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		}
 		h.Set(CacheHeader, verdict)
 		if !ok {
-			if status < 500 && status != http.StatusNotModified {
+			if !hasCookie && status < 500 && status != http.StatusNotModified {
 				c.markHitForPass(key, host, r.URL.EscapedPath(), now)
 			}
 			return actPass
@@ -816,7 +815,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			// The body outgrew the object limit (or carried trailers) after MISS was sent: it
 			// was never storable, so it counts as a bypass like a declared oversize body.
 			verdict = cacheBypass
-			if r.Method == http.MethodGet {
+			if r.Method == http.MethodGet && !hasCookie {
 				c.markHitForPass(key, host, r.URL.EscapedPath(), respTime)
 			}
 		}
@@ -859,6 +858,15 @@ func (s *Server) revalidateAsync(r *http.Request, e *hostEntry, key string, ent 
 // cacheRevalidateKey marks a background revalidation: no client, so the WAF response phase
 // (which needs the request's inspection state) is skipped for it.
 type cacheRevalidateKey struct{}
+
+func hasRequestCookie(r *http.Request) bool {
+	for _, v := range r.Header["Cookie"] {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // serveEntry writes ent to the client: its stored headers (Date included), Age for now, a
 // fresh X-Berth-Id for this request (the entry's deployment is the host's current one by

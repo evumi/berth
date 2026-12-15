@@ -115,6 +115,7 @@ func New(cfg Config) *Relay {
 		cfg.ProbeTimeout = 2 * time.Second
 	}
 	pt := newTransport()
+	nka := newNoKeepAliveTransport()
 	r := &Relay{
 		cfg:            cfg,
 		log:            cfg.Log,
@@ -124,7 +125,7 @@ func New(cfg Config) *Relay {
 	}
 	r.proxy = &httputil.ReverseProxy{
 		Rewrite:       rewrite,
-		Transport:     &relayTransport{r: r, base: pt},
+		Transport:     &relayTransport{r: r, base: pt, noKeepAlive: nka},
 		FlushInterval: -1,
 		ErrorHandler:  r.handleError,
 		ErrorLog:      slog.NewLogLogger(cfg.Log.Handler(), slog.LevelWarn),
@@ -143,6 +144,18 @@ func newTransport() *http.Transport {
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       30 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// newNoKeepAliveTransport dials fresh per request for non-idempotent or body-bearing requests
+// so a newly-dead primary fails at dial time (allowing clean failover) instead of hitting EOF/reset
+// on a stale pooled socket and returning 502.
+func newNoKeepAliveTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		DisableKeepAlives:     true,
 		ExpectContinueTimeout: time.Second,
 	}
 }

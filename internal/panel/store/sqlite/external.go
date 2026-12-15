@@ -59,7 +59,7 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 	if a.UpdatedAt.IsZero() {
 		a.UpdatedAt = now()
 	}
-	return s.tx(ctx, func(x *orgStore) error {
+	return s.globalTx(ctx, func(x *orgStore) error {
 		if _, err := x.Service(ctx, a.ServiceID); err != nil {
 			return err
 		}
@@ -162,7 +162,7 @@ func (s *orgStore) SetExternalIngressNodes(ctx context.Context, serviceID string
 		}
 		seen[n] = true
 	}
-	return s.tx(ctx, func(x *orgStore) error {
+	return s.globalTx(ctx, func(x *orgStore) error {
 		a, err := x.ExternalAccess(ctx, serviceID)
 		if err != nil {
 			return err
@@ -203,7 +203,7 @@ func (s *orgStore) HoldExternalPort(ctx context.Context, h *store.ExternalHold) 
 	if h.CreatedAt.IsZero() {
 		h.CreatedAt = now()
 	}
-	return s.tx(ctx, func(x *orgStore) error {
+	return s.globalTx(ctx, func(x *orgStore) error {
 		inst, err := x.Instance(ctx, h.InstanceID)
 		if err != nil {
 			return err

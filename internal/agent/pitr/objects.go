@@ -269,7 +269,7 @@ func getGzipDec(ctx context.Context, o Objects, key string, max int64, orgID, se
 	if pooled := gzipReaderPool.Get(); pooled != nil {
 		zr = pooled.(*gzip.Reader)
 		if err := zr.Reset(r); err != nil {
-			gzipReaderPool.Put(zr)
+			// Discard on Reset error so zr is never pooled holding a reference to r.
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 	} else {

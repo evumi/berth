@@ -211,6 +211,179 @@ func TestGenerateStaticCommandDockerfileExecFormAndSecretMounts(t *testing.T) {
 	}
 }
 
+func TestGenerateStaticCommandDockerfileManifestCopySafetyAndSecretsOrder(t *testing.T) {
+	t.Run("ARG BERTH_SECRETS_HASH precedes RUN install", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"site"}`), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n"), 0o644)
+		df, err := generateStaticCommandDockerfile(dir, []string{"pnpm", "run", "build"}, []string{"NPM_TOKEN"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		copyManifestIdx := strings.Index(df, "COPY package.json pnpm-lock.yaml ./\n")
+		argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+		installIdx := strings.Index(df, `["pnpm","install","--frozen-lockfile"]`)
+		copyAllIdx := strings.Index(df, "COPY . .\n")
+		if copyManifestIdx < 0 || argIdx < copyManifestIdx || installIdx < argIdx || copyAllIdx < installIdx {
+			t.Fatalf("expected COPY manifests -> ARG BERTH_SECRETS_HASH -> RUN install -> COPY . .:\n%s", df)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		files     map[string]string
+		mkdirs    []string
+		buildCmd  []string
+		wantFirst string // COPY . . must come before install
+	}{
+		{
+			name: "pnpm-workspace.yaml falls back to COPY . .",
+			files: map[string]string{
+				"package.json":        `{"name":"mono"}`,
+				"pnpm-lock.yaml":      "lockfileVersion: '9.0'\n",
+				"pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
+			},
+			buildCmd:  []string{"pnpm", "run", "build"},
+			wantFirst: `["pnpm","install","--frozen-lockfile"]`,
+		},
+		{
+			name: ".npmrc falls back to COPY . .",
+			files: map[string]string{
+				"package.json":      `{"name":"site"}`,
+				"package-lock.json": `{}`,
+				".npmrc":            "@myorg:registry=https://npm.example.com/\n",
+			},
+			buildCmd:  []string{"npm", "run", "build"},
+			wantFirst: `["npm","ci"]`,
+		},
+		{
+			name: "bunfig.toml falls back to COPY . .",
+			files: map[string]string{
+				"package.json": `{"name":"site"}`,
+				"bun.lock":     `{}`,
+				"bunfig.toml":  "[install]\nregistry = \"https://npm.example.com\"\n",
+			},
+			buildCmd:  []string{"bun", "run", "build"},
+			wantFirst: `["bun","install","--frozen-lockfile"]`,
+		},
+		{
+			name: ".yarnrc.yml falls back to COPY . .",
+			files: map[string]string{
+				"package.json": `{"name":"site"}`,
+				"yarn.lock":    "",
+				".yarnrc.yml":  "nodeLinker: node-modules\n",
+			},
+			buildCmd:  []string{"yarn", "build"},
+			wantFirst: `["yarn","install","--frozen-lockfile"]`,
+		},
+		{
+			name: "patches dir falls back to COPY . .",
+			files: map[string]string{
+				"package.json":   `{"name":"site"}`,
+				"pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+			},
+			mkdirs:    []string{"patches"},
+			buildCmd:  []string{"pnpm", "run", "build"},
+			wantFirst: `["pnpm","install","--frozen-lockfile"]`,
+		},
+		{
+			name: "pnpm.patchedDependencies in package.json falls back to COPY . .",
+			files: map[string]string{
+				"package.json":   `{"name":"site","pnpm":{"patchedDependencies":{"foo@1.0.0":"patches/foo@1.0.0.patch"}}}`,
+				"pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+			},
+			buildCmd:  []string{"pnpm", "run", "build"},
+			wantFirst: `["pnpm","install","--frozen-lockfile"]`,
+		},
+		{
+			name: "requirements.txt with -r falls back to COPY . .",
+			files: map[string]string{
+				"requirements.txt": "# base deps\n-r requirements-base.txt\nmkdocs==1.6.0\n",
+			},
+			buildCmd:  []string{"mkdocs", "build"},
+			wantFirst: `["pip","install","-r","requirements.txt"]`,
+		},
+		{
+			name: "requirements.txt with --constraint falls back to COPY . .",
+			files: map[string]string{
+				"requirements.txt": "--constraint=constraints.txt\nmkdocs==1.6.0\n",
+			},
+			buildCmd:  []string{"mkdocs", "build"},
+			wantFirst: `["pip","install","-r","requirements.txt"]`,
+		},
+		{
+			name: "requirements.txt with -e local path falls back to COPY . .",
+			files: map[string]string{
+				"requirements.txt": "-e ./localpkg\n",
+			},
+			buildCmd:  []string{"mkdocs", "build"},
+			wantFirst: `["pip","install","-r","requirements.txt"]`,
+		},
+		{
+			name: "requirements.txt with file: URI falls back to COPY . .",
+			files: map[string]string{
+				"requirements.txt": "mypkg @ file:///app/pkg\n",
+			},
+			buildCmd:  []string{"mkdocs", "build"},
+			wantFirst: `["pip","install","-r","requirements.txt"]`,
+		},
+		{
+			name: "requirements.txt with relative path falls back to COPY . .",
+			files: map[string]string{
+				"requirements.txt": "./wheels/pkg-1.0-py3-none-any.whl\n",
+			},
+			buildCmd:  []string{"mkdocs", "build"},
+			wantFirst: `["pip","install","-r","requirements.txt"]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, d := range tc.mkdirs {
+				if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, body := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			df, err := generateStaticCommandDockerfile(dir, tc.buildCmd, []string{"TOKEN"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			copyAllIdx := strings.Index(df, "COPY . .\n")
+			argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+			installIdx := strings.Index(df, tc.wantFirst)
+			if copyAllIdx < 0 || argIdx < copyAllIdx || installIdx < argIdx {
+				t.Fatalf("expected COPY . . -> ARG BERTH_SECRETS_HASH -> RUN install:\n%s", df)
+			}
+			if strings.Contains(df, "COPY package.json") || strings.Contains(df, "COPY requirements.txt") {
+				t.Fatalf("must not use manifest-only COPY:\n%s", df)
+			}
+		})
+	}
+
+	t.Run("simple requirements.txt keeps manifest-first COPY with ARG before install", func(t *testing.T) {
+		dir := t.TempDir()
+		req := "# comments with -r and ./foo are ignored\nmkdocs==1.6.0 # inline ./ignored\nrequests>=2.31\n"
+		if err := os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte(req), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		df, err := generateStaticCommandDockerfile(dir, []string{"mkdocs", "build"}, []string{"PIP_INDEX_URL"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		copyReqIdx := strings.Index(df, "COPY requirements.txt ./\n")
+		argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+		installIdx := strings.Index(df, `["pip","install","-r","requirements.txt"]`)
+		copyAllIdx := strings.Index(df, "COPY . .\n")
+		if copyReqIdx < 0 || argIdx < copyReqIdx || installIdx < argIdx || copyAllIdx < installIdx {
+			t.Fatalf("expected manifest COPY -> ARG BERTH_SECRETS_HASH -> pip install -> COPY . .:\n%s", df)
+		}
+	})
+}
+
 func TestPickPureStaticDirRejectsSymlinkAndReservedOutputDir(t *testing.T) {
 	for _, bad := range []string{".git", ".git/objects", "_berth", "foo/_berth", ".__berth_br", ".__berth_gz"} {
 		if _, err := cleanStaticOutputDir(bad); err == nil {

@@ -310,3 +310,151 @@ func TestLateEventsPrunedBeforeDirtyHoursAndConcurrentReads(t *testing.T) {
 		t.Fatalf("expected current year 2026 preserved, got %+v err=%v", u5, err)
 	}
 }
+
+func TestSealedYearLateArrivalsPreservedAcrossRollupAndPrunedOnExpiry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{
+		SealGrace: 24 * time.Hour,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dec31H10 := time.Date(2025, 12, 31, 10, 0, 0, 0, time.UTC)
+	dec31H22 := time.Date(2025, 12, 31, 22, 0, 0, 0, time.UTC)
+
+	// 1. Seed initial 2025-12-31 rows across all 4 telemetry datasets, roll up, and seal 2025.
+	if err := st.MergeEdgeTraffic(ctx, "org_s", "sealedorg", []core.EdgeTrafficBucket{
+		{ServiceID: "svc_1", EnvironmentID: "env_1", Hour: dec31H10, Requests: 100, Pages: 60},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutServiceMetrics(ctx, "org_s", "sealedorg", []ServiceMetricSample{
+		{InstanceID: "ins_1", ServiceID: "svc_1", EnvironmentID: "env_1", NodeID: "nod_1", At: dec31H10, CPUMilli: 150, MemoryMB: 128},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutNodeMetrics(ctx, []store.NodeMetricPoint{
+		{NodeID: "nod_1", At: dec31H10, Detailed: true, TotalMB: 4096, UsedMB: 1000, WorkloadsMB: 400},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutHTTPMetrics(ctx, "org_s", "sealedorg", []store.HTTPMetric{
+		{ServiceID: "svc_1", EnvironmentID: "env_1", NodeID: "nod_1", Router: "r1", At: dec31H10, LastSample: dec31H10, Seconds: 60, Statuses: map[int]int64{200: 100}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.RollupEdgeTrafficDaily(ctx, "org_s", "sealedorg", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupServiceMetrics(ctx, "org_s", "sealedorg", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupNodeMetrics(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupHTTPMetrics(ctx, "org_s", "sealedorg", now); err != nil {
+		t.Fatal(err)
+	}
+	if sealed, err := st.SealPastYears(ctx, "org_s", "sealedorg", now); err != nil || len(sealed) != 1 || sealed[0] != 2025 {
+		t.Fatalf("SealPastYears = %v, %v", sealed, err)
+	}
+	if sealed, err := st.SealSystemPastYears(ctx, now); err != nil || len(sealed) != 1 || sealed[0] != 2025 {
+		t.Fatalf("SealSystemPastYears = %v, %v", sealed, err)
+	}
+
+	// 2. Late-arriving 2025-12-31 rows arrive AFTER stats-2025.db is sealed, while still inside hot retention.
+	if err := st.MergeEdgeTraffic(ctx, "org_s", "sealedorg", []core.EdgeTrafficBucket{
+		{ServiceID: "svc_1", EnvironmentID: "env_1", Hour: dec31H22, Requests: 55, Pages: 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutServiceMetrics(ctx, "org_s", "sealedorg", []ServiceMetricSample{
+		{InstanceID: "ins_1", ServiceID: "svc_1", EnvironmentID: "env_1", NodeID: "nod_1", At: dec31H22, CPUMilli: 750, MemoryMB: 512},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutNodeMetrics(ctx, []store.NodeMetricPoint{
+		{NodeID: "nod_1", At: dec31H22, Detailed: true, TotalMB: 4096, UsedMB: 2800, WorkloadsMB: 1600},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutHTTPMetrics(ctx, "org_s", "sealedorg", []store.HTTPMetric{
+		{ServiceID: "svc_1", EnvironmentID: "env_1", NodeID: "nod_1", Router: "r1", At: dec31H22, LastSample: dec31H22, Seconds: 60, Statuses: map[int]int64{200: 45, 500: 5}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run rollups twice after late arrivals: dirty markers for sealed 2025-12-31 MUST NOT be deleted!
+	for range 2 {
+		if err := st.RollupEdgeTrafficDaily(ctx, "org_s", "sealedorg", now); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RollupServiceMetrics(ctx, "org_s", "sealedorg", now); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RollupNodeMetrics(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RollupHTTPMetrics(ctx, "org_s", "sealedorg", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	from := time.Date(2025, 12, 30, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)
+
+	edgeDaily, err := st.EdgeTrafficDaily(ctx, "org_s", "sealedorg", "svc_1", "env_1", from, to)
+	if err != nil || len(edgeDaily) != 1 || edgeDaily[0].Requests != 155 {
+		t.Fatalf("EdgeTrafficDaily lost sealed-year late arrival: %+v err=%v (want Requests=155)", edgeDaily, err)
+	}
+	svcDaily, err := st.ServiceMetrics1d(ctx, "org_s", "sealedorg", "svc_1", "env_1", from, to)
+	if err != nil || len(svcDaily) != 1 || svcDaily[0].CPUMilliMax != 750 {
+		t.Fatalf("ServiceMetrics1d lost sealed-year late arrival: %+v err=%v (want CPUMilliMax=750)", svcDaily, err)
+	}
+	nodeDaily, err := st.NodeMetrics1d(ctx, "nod_1", from, to)
+	if err != nil || len(nodeDaily) != 1 || nodeDaily[0].UsedMBMax != 2800 {
+		t.Fatalf("NodeMetrics1d lost sealed-year late arrival: %+v err=%v (want UsedMBMax=2800)", nodeDaily, err)
+	}
+	httpDaily, err := st.HTTPMetrics1d(ctx, "org_s", "sealedorg", "svc_1", "env_1", from, to)
+	if err != nil || len(httpDaily) != 1 || httpDaily[0].Requests != 150 || httpDaily[0].Status5xx != 5 {
+		t.Fatalf("HTTPMetrics1d lost sealed-year late arrival: %+v err=%v (want Requests=150 Status5xx=5)", httpDaily, err)
+	}
+
+	// 3. Once hot retention prunes past 2025-12-31, dirty_days is cleaned up and queries fall back
+	// cleanly to the sealed 2025 warm shard.
+	now = time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	if err := st.PruneEdgeTraffic(ctx, "org_s", "sealedorg", 30, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PruneServiceMetrics(ctx, "org_s", "sealedorg", 7, 90, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PruneNodeMetrics(ctx, 7, 90, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PruneHTTPMetrics(ctx, "org_s", "sealedorg", 7, 90, now); err != nil {
+		t.Fatal(err)
+	}
+
+	edgeAfter, err := st.EdgeTrafficDaily(ctx, "org_s", "sealedorg", "svc_1", "env_1", from, to)
+	if err != nil || len(edgeAfter) != 1 || edgeAfter[0].Requests != 100 {
+		t.Fatalf("EdgeTrafficDaily after hot expiry = %+v err=%v (want warm fallback 100)", edgeAfter, err)
+	}
+	svcAfter, err := st.ServiceMetrics1d(ctx, "org_s", "sealedorg", "svc_1", "env_1", from, to)
+	if err != nil || len(svcAfter) != 1 || svcAfter[0].CPUMilliMax != 150 {
+		t.Fatalf("ServiceMetrics1d after hot expiry = %+v err=%v (want warm fallback 150)", svcAfter, err)
+	}
+	nodeAfter, err := st.NodeMetrics1d(ctx, "nod_1", from, to)
+	if err != nil || len(nodeAfter) != 1 || nodeAfter[0].UsedMBMax != 1000 {
+		t.Fatalf("NodeMetrics1d after hot expiry = %+v err=%v (want warm fallback 1000)", nodeAfter, err)
+	}
+	httpAfter, err := st.HTTPMetrics1d(ctx, "org_s", "sealedorg", "svc_1", "env_1", from, to)
+	if err != nil || len(httpAfter) != 1 || httpAfter[0].Requests != 100 {
+		t.Fatalf("HTTPMetrics1d after hot expiry = %+v err=%v (want warm fallback 100)", httpAfter, err)
+	}
+}

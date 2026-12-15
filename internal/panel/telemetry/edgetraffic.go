@@ -544,9 +544,11 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 	}
 	_ = rows.Close()
 
-	for d := range loadDirtyDays(ctx, hdb, "edge_daily") {
+	existingDirty := loadDirtyDays(ctx, hdb, "edge_daily")
+	for d := range existingDirty {
 		if d < prunedBefore {
 			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc = ?`, d)
+			delete(existingDirty, d)
 			continue
 		}
 		if d < todaySec {
@@ -572,7 +574,11 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, ErrShardSealed) {
-			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc = ?`, day)
+			// Preserve the dirty marker while day remains inside hot retention so EdgeTrafficDaily
+			// folds late-arriving sealed-year hours from hot.db until hot pruning passes day.
+			if !existingDirty[day] {
+				_, _ = hdb.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('edge_daily', ?)`, day)
+			}
 			continue
 		}
 		if err != nil {
@@ -699,6 +705,7 @@ func (s *Store) PruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hot
 	if prev := loadWatermark(ctx, hdb, "edge_daily_pruned_before"); cutoff > prev {
 		_ = saveWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now)
 	}
+	_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc < ?`, cutoff)
 	ReclaimDB(ctx, hdb)
 	return nil
 }
