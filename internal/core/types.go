@@ -356,6 +356,8 @@ type Service struct {
 	Replicas   int   `json:"replicas"`
 	// Autoscale, when set, moves Replicas between its bounds in production (autoscale.go).
 	Autoscale *Autoscale `json:"autoscale,omitempty"`
+	// ScaleToZero configures automatic idle sleep and on-demand HTTP wake for stateless HTTP services.
+	ScaleToZero *ScaleToZero `json:"scale_to_zero,omitempty"`
 	// OTel configures OpenTelemetry ingestion and env injection (docs/proposals/service-otel.md).
 	OTel      *ServiceOTel `json:"otel,omitempty"`
 	Strategy  Strategy     `json:"strategy"`
@@ -412,6 +414,12 @@ type Service struct {
 	// writes them.
 	Paused   bool      `json:"paused"`
 	PausedAt time.Time `json:"paused_at,omitzero"`
+	// Sleeping: an idle Scale-to-Zero service whose production containers are stopped and
+	// whose public hostnames route to the panel's auto-wake handler. The store sets SleepingAt
+	// via SetServiceSleeping and LastActiveAt via UpdateServiceLastActive; UpdateService never writes them.
+	Sleeping     bool      `json:"sleeping,omitempty"`
+	SleepingAt   time.Time `json:"sleeping_at,omitzero"`
+	LastActiveAt time.Time `json:"last_active_at,omitzero"`
 	// Platform marks a service the platform runs for the project (PlatformValkey: the Valkey
 	// behind the kv, queues and alarms capabilities). It is set on insert and never changed.
 	// Other than D2, these services are hidden from service CRUD. D2 is visible and runs

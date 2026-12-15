@@ -43,6 +43,13 @@ type OTelManager interface {
 	ProjectServiceMap(ctx context.Context, orgID, projectID, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error)
 	OrgStorageUsage(ctx context.Context, orgID string) (core.OTelOrgStorageUsage, error)
 	EffectiveEnvPreview(ctx context.Context, orgID string, svc *core.Service, env *core.Environment) (*otel.EnvPreview, error)
+	GetSentryDSN(ctx context.Context, orgID, serviceID, envID string, includeSecret bool) (*core.OTelSentryDSNView, error)
+	CreateOrRotateSentryDSN(ctx context.Context, orgID, serviceID, envID, userID string) (*core.OTelSentryDSNView, error)
+	DeleteSentryDSN(ctx context.Context, orgID, serviceID, envID string) error
+	UploadSourceMaps(ctx context.Context, orgID, serviceID, release, deploymentID, userID string, files []otel.SourceMapUploadFile) ([]core.OTelSourceMapMeta, error)
+	ListSourceMaps(ctx context.Context, orgID, serviceID, release string) ([]core.OTelSourceMapMeta, error)
+	DeleteSourceMap(ctx context.Context, orgID, serviceID, id string) error
+	IngestSentryPayload(ctx context.Context, projectNum int64, authKey string, body []byte, contentEncoding string, envelope bool) (string, error)
 }
 
 func (s *server) otelAvailable(w http.ResponseWriter, r *http.Request) bool {

@@ -363,6 +363,33 @@ export interface OTelErrorUpdateInput {
   assigned_to?: string
 }
 
+export interface OTelSentryDSNView {
+  enabled: boolean
+  project_num?: number
+  dsn?: string
+  dsn_masked?: string
+  key_last4?: string
+  ingest_url?: string
+  environment_id?: string
+  created_at?: string
+}
+
+export interface OTelSourceMapMeta {
+  id: string
+  service_id: string
+  release: string
+  deployment_id?: string
+  file_path: string
+  size_bytes: number
+  uploaded_by?: string
+  created_at: string
+}
+
+export interface OTelSourceMapUploadFile {
+  path: string
+  map: string
+}
+
 const enc = (s: string) => encodeURIComponent(s)
 const orgRoot = (org: string) => `/orgs/${enc(org)}`
 
@@ -413,6 +440,38 @@ export const otelAPI = {
     request<OTelErrorIssueDetail>(`${orgRoot(org)}/errors/${enc(issueId)}`, { method: 'PATCH', body }),
   deleteError: (org: string, issueId: string) =>
     request<void>(`${orgRoot(org)}/errors/${enc(issueId)}`, { method: 'DELETE' }),
+
+  serviceSentryDSN: (org: string, service: string, environment_id?: string) =>
+    request<OTelSentryDSNView>(`${orgRoot(org)}/services/${enc(service)}/otel/sentry-dsn`, {
+      query: { environment_id },
+    }),
+  createServiceSentryDSN: (org: string, service: string, environment_id?: string) =>
+    request<OTelSentryDSNView>(`${orgRoot(org)}/services/${enc(service)}/otel/sentry-dsn`, {
+      method: 'POST',
+      body: environment_id ? { environment_id } : {},
+    }),
+  deleteServiceSentryDSN: (org: string, service: string, environment_id?: string) =>
+    request<void>(`${orgRoot(org)}/services/${enc(service)}/otel/sentry-dsn`, {
+      method: 'DELETE',
+      query: { environment_id },
+    }),
+  serviceSourceMaps: (org: string, service: string, release?: string) =>
+    request<{ items: OTelSourceMapMeta[] }>(`${orgRoot(org)}/services/${enc(service)}/otel/sourcemaps`, {
+      query: { release: release || undefined },
+    }),
+  uploadServiceSourceMaps: (
+    org: string,
+    service: string,
+    body: { release: string; deployment_id?: string; files: OTelSourceMapUploadFile[] },
+  ) =>
+    request<{ items: OTelSourceMapMeta[] }>(`${orgRoot(org)}/services/${enc(service)}/otel/sourcemaps`, {
+      method: 'POST',
+      body,
+    }),
+  deleteServiceSourceMap: (org: string, service: string, sourcemapId: string) =>
+    request<void>(`${orgRoot(org)}/services/${enc(service)}/otel/sourcemaps/${enc(sourcemapId)}`, {
+      method: 'DELETE',
+    }),
 
   destinations: (org: string) =>
     request<OTelDestinationsView>(`${orgRoot(org)}/otel-destinations`),

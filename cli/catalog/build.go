@@ -109,7 +109,7 @@ var flagUsage = map[string]string{
 	"queue": "Queue name", "key": "Key (percent-encoded on the wire)", "capability": "Capability name (cron, kv, queues, alarms, storage, d2, analytics, otel)",
 	"instance": "Instance ID", "volume": "Volume name", "exclusion": "WAF exclusion ID", "kind": "Script kind (request, webhook or deploy)",
 	"webhook": "Script webhook ID", "rule": "Alert rule ID", "monitor": "Uptime monitor ID", "drain": "Log drain ID", "import": "Database import ID",
-	"trace": "Trace ID (hex)", "destination": "OTel destination ID", "issue": "Error issue ID",
+	"trace": "Trace ID (hex)", "destination": "OTel destination ID", "issue": "Error issue ID", "sourcemap": "Source map artifact ID",
 	"backup": "Backup ID", "restore": "Restore ID",
 	"sandbox": "Sandbox ID (sbx_...)", "port": "Exposed container port number (e.g. 3000)", "snapshot": "Sandbox snapshot ID",
 }

@@ -347,6 +347,16 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 			}
 		}
 	}
+	if len(serviceIDs) > 0 && hasSourceMapSchema(ctx, tx) {
+		if err := forEachChunk(serviceIDs, func(chunk []string) error {
+			ph := placeholders(len(chunk))
+			args := toAny(chunk)
+			_, err := tx.ExecContext(ctx, `DELETE FROM error_sourcemaps WHERE service_id IN (`+ph+`)`, args...)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

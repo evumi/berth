@@ -4,6 +4,7 @@ import { request } from './api'
 // state for the request; exported documents never contain plaintext values.
 
 export type ConflictPolicy = 'skip' | 'overwrite' | 'rename'
+export type SourceFormat = 'berth' | 'auto' | 'coolify' | 'dokploy' | 'caprover' | 'vercel' | 'railway' | 'render' | 'fly' | 'heroku' | 'compose'
 export type PlanStatus = 'create' | 'update' | 'unchanged' | 'conflict'
 export type PlanAction = 'create' | 'update' | 'rename' | 'skip' | 'none'
 export type PlanKind = 'project' | 'environment' | 'service' | 'variable' | 'config_file' | 'domain'
@@ -26,6 +27,7 @@ export type PlanItem = {
 
 export type ImportPlan = {
   dry_run: boolean
+  source_format?: string
   conflict: ConflictPolicy
   values: 'none' | 'excluded' | 'encrypted' | 'imported'
   items: PlanItem[]
@@ -42,6 +44,8 @@ export type ExportBody = {
 
 export type ImportBody = {
   document_text: string
+  source_format?: SourceFormat
+  project_name?: string
   passphrase?: string
   conflict: ConflictPolicy
 }

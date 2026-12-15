@@ -234,6 +234,15 @@ func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error 
 		r.progress(next)
 	}
 	if next == core.DeployLive {
+		if r.svc != nil && (r.env == nil || r.env.Kind == core.EnvProduction) {
+			// Always clear sleeping_at on production DeployLive (r.svc.Sleeping may be stale if
+			// SleepService ran concurrently before this deploy started).
+			_ = r.os.SetServiceSleeping(ctx, r.svc.ID, time.Time{})
+			r.svc.Sleeping = false
+			if r.svc.ScaleToZeroActive() {
+				_ = r.os.UpdateServiceLastActive(ctx, r.svc.ID, r.now())
+			}
+		}
 		r.finished(next, msg)
 		r.cancelHeldOlder(ctx)
 	}
@@ -283,8 +292,8 @@ func (r *run) execute(ctx context.Context) error {
 		return err
 	}
 	// The release policy first (built in), then the project's deployment policy script. A
-	// scale re-runs the live version and is neither held nor judged.
-	if g := r.o.hooks.Release; g != nil && r.dep.Trigger != core.TriggerScale {
+	// scale or auto-wake re-runs the live version and is neither held nor judged.
+	if g := r.o.hooks.Release; g != nil && r.dep.Trigger != core.TriggerScale && r.dep.Trigger != core.TriggerWake {
 		hold, err := g(ctx, r.os, r.dep, svc, env)
 		if err != nil {
 			return err
@@ -293,7 +302,7 @@ func (r *run) execute(ctx context.Context) error {
 			return r.awaitApproval(ctx, hold)
 		}
 	}
-	if r.o.hooks.Admission != nil && r.dep.Trigger != core.TriggerScale {
+	if r.o.hooks.Admission != nil && r.dep.Trigger != core.TriggerScale && r.dep.Trigger != core.TriggerWake {
 		if err := r.o.hooks.Admission(ctx, r.os, r.dep, svc, env); err != nil {
 			return err
 		}
@@ -535,8 +544,11 @@ func (r *run) resolveImage(ctx context.Context) error {
 			}
 		}
 		verb := "Rolling back to"
-		if d.Trigger == core.TriggerResume {
+		switch d.Trigger {
+		case core.TriggerResume:
 			verb = "Starting again from"
+		case core.TriggerWake:
+			verb = "Waking from"
 		}
 		r.event(ctx, "", fmt.Sprintf("%s the image of deployment %s%s.", verb, src.ID, commitSuffix(src.CommitSHA)))
 		return r.inheritJobConfig(ctx, src.ID)

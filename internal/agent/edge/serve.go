@@ -166,6 +166,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer finishTraffic()
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
+	if !s.checkAttackMode(w, r, t, e, host, secure, rid) {
+		return
+	}
 	var releaseWAF func()
 	r, releaseWAF = s.prepareWAFResponse(r, e)
 	defer releaseWAF()
@@ -468,6 +471,10 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 		s.serveAnalytics(w, r, e)
 	case otelRUMTracesPath:
 		s.serveOTelRUM(w, r, t, e, host, secure, rid)
+	case powWasmPath:
+		s.servePoWWasm(w, r)
+	case powVerifyPath:
+		s.servePoWVerify(w, r, t, e, host, secure)
 	case "/_berth/toolbar.js", "/_berth/toolbar.css":
 		s.asset(w, r, strings.TrimPrefix(r.URL.Path, "/_berth/"))
 	case "/_berth/toolbar.json":
@@ -1027,11 +1034,11 @@ func forwarded(in, out *http.Request) {
 	}
 }
 
-// isBerthCookie: the gate, share, bind, retry and state cookies, plain or __Host-.
+// isBerthCookie: the gate, share, bind, retry, pow and state cookies, plain or __Host-.
 func isBerthCookie(name string) bool {
 	n := strings.TrimPrefix(name, hostPrefix)
 	switch n {
-	case gateBase, shareBase, sandboxBase, bindBase, retryBase, "berth_gate_state":
+	case gateBase, shareBase, sandboxBase, bindBase, retryBase, powBase, "berth_gate_state":
 		return true
 	}
 	return strings.HasPrefix(n, stateBase)

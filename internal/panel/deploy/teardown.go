@@ -673,6 +673,7 @@ func (o *Orchestrator) sweepTornDown(ctx context.Context, nodeID string) {
 	type key struct{ org, env string }
 	seen := map[key]bool{}
 	o.sweepPaused(ctx, live, nodeID)
+	o.sweepSleeping(ctx, live, nodeID)
 	for _, i := range live {
 		k := key{i.OrgID, i.EnvironmentID}
 		if nodeID != "" && i.NodeID != nodeID || seen[k] {

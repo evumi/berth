@@ -217,8 +217,8 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 				st.Instances++
 			}
 		}
-		// A paused service runs nothing on purpose: that is not a degraded runtime.
-		if (svc.Port > 0 || failing) && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
+		// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
+		if (svc.Port > 0 || failing) && !svc.Paused && !(svc.Sleeping && e.Kind == core.EnvProduction) && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -298,8 +298,8 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 				st.Instances++
 			}
 		}
-		// A paused service runs nothing on purpose: that is not a degraded runtime.
-		if (svc.Port > 0 || failing) && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
+		// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
+		if (svc.Port > 0 || failing) && !svc.Paused && !(svc.Sleeping && e.Kind == core.EnvProduction) && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -351,6 +351,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
 	svc.Integration = "" // set by templates or an owner, never by this request
 	svc.Paused, svc.PausedAt = false, time.Time{}
+	svc.Sleeping, svc.SleepingAt, svc.LastActiveAt = false, time.Time{}, time.Time{}
 	if svc.Source.Type == core.SourceWorker {
 		s.writeError(w, r, invalid("source.type", "create a Worker through the project's worker endpoint"))
 		return
@@ -504,6 +505,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		a := *cur.Autoscale
 		next.Autoscale = &a
 	}
+	if cur.ScaleToZero != nil {
+		z := *cur.ScaleToZero
+		next.ScaleToZero = &z
+	}
 	next.OTel = cloneServiceOTel(cur.OTel)
 	if cur.Build.Actions != nil { // decoded into: never share cur's
 		a := *cur.Build.Actions
@@ -533,7 +538,8 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	// autoscale is replaced as a whole (null turns it off), never merged field by field: a
 	// target left out of the body is a target removed.
 	var scaleProbe struct {
-		Autoscale json.RawMessage `json:"autoscale"`
+		Autoscale   json.RawMessage `json:"autoscale"`
+		ScaleToZero json.RawMessage `json:"scale_to_zero"`
 	}
 	if json.Unmarshal(body, &scaleProbe) == nil && scaleProbe.Autoscale != nil {
 		next.Autoscale = nil
@@ -544,6 +550,40 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			next.Autoscale = &a
+		}
+	}
+	if json.Unmarshal(body, &scaleProbe) == nil && scaleProbe.ScaleToZero != nil {
+		raw := bytes.TrimSpace(scaleProbe.ScaleToZero)
+		if string(raw) == "null" {
+			next.ScaleToZero = nil
+		} else {
+			if len(raw) == 0 || raw[0] != '{' {
+				s.writeError(w, r, invalid("scale_to_zero", "scale_to_zero must be a JSON object or null"))
+				return
+			}
+			// Partially merge onto stored scale_to_zero with strict unknown-field checking so
+			// CLI partial flags (e.g. --scale-to-zero-idle-minutes) preserve enabled/timeouts.
+			base := &core.ScaleToZero{}
+			if cur.ScaleToZero != nil {
+				cp := *cur.ScaleToZero
+				base = &cp
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(base); err != nil {
+				if strings.HasPrefix(err.Error(), "json: unknown field ") {
+					s.writeError(w, r, invalid("scale_to_zero", "unknown field "+strings.TrimPrefix(err.Error(), "json: unknown field ")))
+					return
+				}
+				s.writeError(w, r, invalid("scale_to_zero", "malformed scale_to_zero setting"))
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				s.writeError(w, r, invalid("scale_to_zero", "malformed scale_to_zero setting"))
+				return
+			}
+			next.ScaleToZero = base
 		}
 	}
 	// While autoscaling is on the replica count is the autoscaler's: a settings form that
@@ -599,6 +639,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	// The pause is set by its own endpoints only (pause.go); the store ignores it here, so the
 	// response must not echo one from the body either.
 	next.Paused, next.PausedAt = cur.Paused, cur.PausedAt
+	next.Sleeping, next.SleepingAt, next.LastActiveAt = cur.Sleeping, cur.SleepingAt, cur.LastActiveAt
 	if (cur.Source.Type == core.SourceWorker) != (next.Source.Type == core.SourceWorker) {
 		s.writeError(w, r, invalid("source.type", "Worker service type cannot be changed"))
 		return
@@ -828,6 +869,31 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		meta = map[string]any{"changes": changes}
 	}
 	afterGit()
+	// Handle Scale-to-Zero state transitions safely:
+	// - Newly enabled: seed last_active_at so an existing running service gets a full idle window.
+	// - Disabled (or made ineligible) while sleeping: clear sleeping_at, refresh routes, and wake
+	//   if still public and unpaused so the service is never stranded sleeping or routed to panel UI.
+	s2zWasActive := cur.ScaleToZeroActive()
+	s2zNowActive := next.ScaleToZeroActive()
+	if !s2zWasActive && s2zNowActive {
+		now := s.now()
+		_ = os.UpdateServiceLastActive(ctx, next.ID, now)
+		next.LastActiveAt = now
+	}
+	if cur.Sleeping && !s2zNowActive {
+		_ = os.SetServiceSleeping(ctx, next.ID, time.Time{})
+		next.Sleeping, next.SleepingAt = false, time.Time{}
+		s.routesChanged(ctx)
+		if next.Public && !next.Paused {
+			if sleeper, ok := s.d.Pauser.(serviceSleeper); ok && sleeper != nil {
+				if woken, _, werr := sleeper.WakeService(ctx, os.OrgID(), next.ID, s.user(r).ID); werr == nil && woken != nil {
+					next = *woken
+				}
+			}
+		}
+	} else if s2zWasActive != s2zNowActive || next.Public != cur.Public {
+		s.routesChanged(ctx)
+	}
 	if (next.Kind == core.ServiceKindStatic || cur.Kind == core.ServiceKindStatic) &&
 		(next.Public != cur.Public || next.Kind != cur.Kind || !reflect.DeepEqual(next.Static, cur.Static)) {
 		s.routesChanged(ctx)

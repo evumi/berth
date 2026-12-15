@@ -74,6 +74,7 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 	}
 	ok, why := srv.Running()
 	svcMetrics, winSec, atUnix, bounds := srv.LatencySnapshot()
+	ps := srv.PoWMetrics()
 	return &agentpb.EdgeStatus{
 		Running:               ok,
 		Port:                  int32(r.port),
@@ -84,6 +85,13 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 		MetricsWindowSeconds:  winSec,
 		MetricsAtUnix:         atUnix,
 		LatencyBucketBoundsMs: bounds,
+		Pow: &agentpb.EdgePoWStatus{
+			Issued:            ps.Issued,
+			Passed:            ps.Passed,
+			Failed:            ps.Failed,
+			BlockedNonBrowser: ps.BlockedNonBrowser,
+			AutoTriggered:     ps.AutoTriggered,
+		},
 	}
 }
 

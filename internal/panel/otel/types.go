@@ -85,6 +85,11 @@ type TelemetryStore interface {
 	QueryRecentNewErrors(ctx context.Context, orgID, orgSlug, serviceID, envID string, since time.Time) ([]otelstore.RecentErrorIssue, error)
 	QueryErrorIssuesByIDs(ctx context.Context, orgID, orgSlug string, issueIDs []string) (map[string]otelstore.RecentErrorIssue, error)
 	QueryErrorSpike(ctx context.Context, orgID, orgSlug, serviceID, envID string, since, until time.Time) (otelstore.ErrorSpikeSummary, error)
+	IngestExternalErrors(ctx context.Context, orgID, orgSlug string, events []otelstore.ExternalErrorInput, now time.Time) (int, error)
+	PutSourceMap(ctx context.Context, orgID, orgSlug, serviceID, release, deploymentID, filePath, uploadedBy string, rawMap []byte, now time.Time) (*core.OTelSourceMapMeta, error)
+	ListSourceMaps(ctx context.Context, orgID, orgSlug, serviceID, release string) ([]core.OTelSourceMapMeta, error)
+	DeleteSourceMap(ctx context.Context, orgID, orgSlug, serviceID, id string) error
+	LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID string, releases []string, filePath string) (*otelstore.SourceMap, error)
 	OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (core.OTelOrgStorageUsage, error)
 	AllOrgUsage(ctx context.Context, orgs map[string]string, maxBytes int64, retentionDays int) ([]core.OTelOrgStorageUsage, error)
 	PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDays int, maxBytes int64, now time.Time) (int64, error)

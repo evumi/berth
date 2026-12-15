@@ -478,6 +478,8 @@ type Capabilities struct {
 	S3Keys bool
 	// EdgeStorage: serves EdgeHost.storage (public bucket domains as edge storage hosts).
 	EdgeStorage bool
+	// EdgePow: enforces EdgeHost.attack_mode_json (WASM SHA-256 Proof-of-Work Attack Mode).
+	EdgePow bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
 	StaticEdge    bool
 	StaticWaiting bool
@@ -575,6 +577,9 @@ func (r *Registry) SupportsStaticBuild(nodeID string) bool {
 
 // SupportsWAFRules reports whether the node's connected agent evaluates custom WAF rules.
 func (r *Registry) SupportsWAFRules(nodeID string) bool { return r.Capabilities(nodeID).WAFRules }
+
+// SupportsEdgePow reports whether the node's connected agent enforces Edge PoW Attack Mode.
+func (r *Registry) SupportsEdgePow(nodeID string) bool { return r.Capabilities(nodeID).EdgePow }
 
 // SupportsWAFRateLimit reports whether the node's connected agent enforces rate rules.
 func (r *Registry) SupportsWAFRateLimit(nodeID string) bool {

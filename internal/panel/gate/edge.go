@@ -26,6 +26,7 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		return nil, fmt.Errorf("revoked share links: %w", err)
 	}
 	saltDay, salt, nextSaltDay, nextSalt := g.visitorSalts()
+	powKey, prevPowKey, nextPowKey := g.attackModeKeys()
 	out := &routing.EdgeInput{
 		PanelURL:           g.panelURL(),
 		PublicKeys:         g.PublicKeys(),
@@ -34,6 +35,9 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		VisitorSalt:        salt,
 		NextVisitorSaltDay: nextSaltDay,
 		NextVisitorSalt:    nextSalt,
+		PowKey:             powKey,
+		PrevPowKey:         prevPowKey,
+		NextPowKey:         nextPowKey,
 		Hosts:              map[string]routing.EdgeHost{},
 	}
 	type envKey struct{ org, id string }

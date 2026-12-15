@@ -32,6 +32,30 @@ func (o *orgStore) SetServicePaused(ctx context.Context, id string, at time.Time
 	sv.Paused, sv.PausedAt = !at.IsZero(), at
 	if at.IsZero() {
 		delete(o.s.staticExpiredAt, id)
+	} else {
+		sv.Sleeping, sv.SleepingAt = false, time.Time{}
+	}
+	return nil
+}
+
+func (o *orgStore) SetServiceSleeping(ctx context.Context, id string, at time.Time) error {
+	defer o.lock()()
+	sv, ok := o.s.services[id]
+	if !ok || sv.OrgID != o.org {
+		return notFound("service", id)
+	}
+	sv.Sleeping, sv.SleepingAt = !at.IsZero(), at
+	return nil
+}
+
+func (o *orgStore) UpdateServiceLastActive(ctx context.Context, id string, at time.Time) error {
+	defer o.lock()()
+	sv, ok := o.s.services[id]
+	if !ok || sv.OrgID != o.org {
+		return notFound("service", id)
+	}
+	if at.After(sv.LastActiveAt) {
+		sv.LastActiveAt = at
 	}
 	return nil
 }

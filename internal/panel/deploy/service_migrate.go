@@ -538,7 +538,7 @@ func (o *Orchestrator) settleInterrupted(ctx context.Context, m core.ServiceMigr
 			if eerr != nil && !errors.Is(eerr, core.ErrNotFound) {
 				return eerr
 			}
-			if err == nil && eerr == nil && !svc.Deleting && !svc.Paused && env.Status != core.EnvSleeping && !env.Status.RemovesData() {
+			if err == nil && eerr == nil && !svc.Deleting && !svc.Paused && !(svc.Sleeping && env.Kind == core.EnvProduction) && env.Status != core.EnvSleeping && !env.Status.RemovesData() {
 				j := &offlineJob{org: m.OrgID, env: m.EnvironmentID, svc: svc}
 				if _, err := o.queueOfflineStored(ctx, os, j, "to restart the service on its source after an interrupted migration"); err != nil {
 					return err
@@ -572,7 +572,7 @@ func (o *Orchestrator) queueUnlessStarting(ctx context.Context, os store.OrgStor
 	if err != nil {
 		return err
 	}
-	if svc.Deleting || svc.Paused || env.Status == core.EnvSleeping || env.Status.RemovesData() {
+	if svc.Deleting || svc.Paused || (svc.Sleeping && env.Kind == core.EnvProduction) || env.Status == core.EnvSleeping || env.Status.RemovesData() {
 		return nil
 	}
 	ds, err := os.Deployments(ctx, m.ServiceID, m.EnvironmentID, 50)

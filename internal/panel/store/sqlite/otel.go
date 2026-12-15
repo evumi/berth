@@ -2,8 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -252,4 +255,107 @@ func otelCol(o *core.ServiceOTel) string {
 	}
 	b, _ := json.Marshal(o)
 	return string(b)
+}
+
+const sentryKeyCols = `project_num, org_id, project_id, service_id, environment_id, public_key, created_by, created_at`
+
+func scanSentryKey(sc scanner) (*core.OTelSentryKey, error) {
+	var k core.OTelSentryKey
+	var created int64
+	if err := sc.Scan(&k.ProjectNum, &k.OrgID, &k.ProjectID, &k.ServiceID, &k.EnvironmentID, &k.PublicKey, &k.CreatedBy, &created); err != nil {
+		return nil, err
+	}
+	k.CreatedAt = fromTS(created)
+	return &k, nil
+}
+
+func randomSentryProjectNum() int64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	// 100_000 .. 999_999_999: fits comfortably in 32-bit int and JS safe integer.
+	return 100_000 + int64(binary.BigEndian.Uint64(b[:])%999_899_999)
+}
+
+func (s *orgStore) OTelSentryKey(ctx context.Context, serviceID, envID string) (*core.OTelSentryKey, error) {
+	k, err := scanSentryKey(s.d.q.QueryRowContext(ctx,
+		`SELECT `+sentryKeyCols+` FROM otel_sentry_keys WHERE org_id = ? AND service_id = ? AND environment_id = ?`,
+		s.org, serviceID, envID))
+	return k, mapErr(err, "sentry key")
+}
+
+func (s *orgStore) UpsertOTelSentryKey(ctx context.Context, k *core.OTelSentryKey) error {
+	if k == nil || k.ServiceID == "" || k.EnvironmentID == "" || len(k.PublicKey) < 16 {
+		return fmt.Errorf("sentry key: %w", core.ErrInvalid)
+	}
+	if k.CreatedAt.IsZero() {
+		k.CreatedAt = now()
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		svc, err := t.Service(ctx, k.ServiceID)
+		if err != nil {
+			return err
+		}
+		if svc.Deleting {
+			return core.ErrNotFound
+		}
+		env, err := t.Environment(ctx, k.EnvironmentID)
+		if err != nil {
+			return err
+		}
+		if env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
+			return core.ErrNotFound
+		}
+		k.OrgID = s.org
+		k.ProjectID = svc.ProjectID
+
+		existing, err := t.OTelSentryKey(ctx, k.ServiceID, k.EnvironmentID)
+		if err == nil {
+			k.ProjectNum = existing.ProjectNum
+			res, uerr := t.d.q.ExecContext(ctx,
+				`UPDATE otel_sentry_keys SET public_key = ?, created_by = ?, created_at = ? WHERE org_id = ? AND service_id = ? AND environment_id = ?`,
+				k.PublicKey, k.CreatedBy, ts(k.CreatedAt), s.org, k.ServiceID, k.EnvironmentID)
+			return affected(res, uerr, "sentry key")
+		}
+		if !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+
+		for range 8 {
+			if k.ProjectNum <= 0 {
+				k.ProjectNum = randomSentryProjectNum()
+			}
+			var insErr error
+			err := t.d.savepoint(ctx, func() error {
+				_, insErr = t.d.q.ExecContext(ctx,
+					`INSERT INTO otel_sentry_keys(`+sentryKeyCols+`) VALUES (?,?,?,?,?,?,?,?)`,
+					k.ProjectNum, k.OrgID, k.ProjectID, k.ServiceID, k.EnvironmentID, k.PublicKey, k.CreatedBy, ts(k.CreatedAt))
+				return insErr
+			})
+			if err == nil {
+				return nil
+			}
+			mapped := mapErr(err, "sentry key")
+			if !errors.Is(mapped, core.ErrConflict) {
+				return mapped
+			}
+			k.ProjectNum = 0
+		}
+		return core.ErrConflict
+	})
+}
+
+func (s *orgStore) DeleteOTelSentryKey(ctx context.Context, serviceID, envID string) error {
+	res, err := s.d.q.ExecContext(ctx,
+		`DELETE FROM otel_sentry_keys WHERE org_id = ? AND service_id = ? AND environment_id = ?`,
+		s.org, serviceID, envID)
+	return affected(res, err, "sentry key")
+}
+
+func (s *systemStore) OTelSentryKeyByProjectNum(ctx context.Context, projectNum int64) (*core.OTelSentryKey, error) {
+	if projectNum <= 0 {
+		return nil, core.ErrNotFound
+	}
+	k, err := scanSentryKey(s.d.q.QueryRowContext(ctx,
+		`SELECT `+sentryKeyCols+` FROM otel_sentry_keys WHERE project_num = ?`, projectNum))
+	return k, mapErr(err, "sentry key")
 }

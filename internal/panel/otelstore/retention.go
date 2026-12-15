@@ -225,6 +225,7 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			}
 		}
 		_, _ = tdb.ExecContext(ctx, `DELETE FROM acked_batches WHERE acked_at < ?`, now.Add(-ackRetention).Unix())
+		pruneExpiredSourceMaps(ctx, tdb, errorCutoffMS)
 	}
 
 	var deletedMetrics int64
@@ -430,6 +431,33 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 						break
 					}
 				}
+			}
+		}
+
+		// 2d. If traces.db still exceeds the org storage cap, evict oldest uploaded Source Maps
+		// (FIFO) so large source maps can never permanently starve trace/error ingestion.
+		const sourceMapPruneChunkSize = 10
+		if totalBytes > watermark && hasSourceMapSchema(ctx, tdb) {
+			for totalBytes > watermark {
+				n, err := deleteOldestSourceMaps(ctx, tdb, sourceMapPruneChunkSize)
+				if err != nil {
+					return deletedTraces, err
+				}
+				if n == 0 {
+					break
+				}
+				reclaimDB(ctx, tdb)
+				newTracesBytes := dbDiskBytes(h.tracesPath)
+				metricsBytes = dbDiskBytes(h.metricsPath)
+				newTotal := newTracesBytes + metricsBytes
+				if newTotal >= totalBytes {
+					var rem int64
+					if err := tdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM error_sourcemaps`).Scan(&rem); err != nil || rem == 0 {
+						break
+					}
+				}
+				tracesBytes = newTracesBytes
+				totalBytes = newTotal
 			}
 		}
 	}

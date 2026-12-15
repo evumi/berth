@@ -16,6 +16,7 @@ import {
   type ConflictPolicy,
   type ImportPlan,
   type PlanItem,
+  type SourceFormat,
 } from '@/lib/transfer'
 import { can, useOrgRole } from '@/components/shell'
 import { Mono, PageHeader } from '@/components/common'
@@ -24,7 +25,7 @@ import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
-import { Field, Input, Radio } from '@/components/ui/input'
+import { Field, Input, NativeSelect, Radio } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/import')({
@@ -33,6 +34,7 @@ export const Route = createFileRoute('/o/$org/import')({
 
 const tone = { create: 'ok', update: 'warn', unchanged: 'neutral', conflict: 'danger' } as const
 const policies: ConflictPolicy[] = ['skip', 'overwrite', 'rename']
+const sourceFormats: SourceFormat[] = ['berth', 'auto', 'coolify', 'dokploy', 'caprover', 'vercel', 'railway', 'render', 'fly', 'heroku', 'compose']
 
 function ImportPage() {
   const t = useT()
@@ -42,13 +44,21 @@ function ImportPage() {
   const navigate = useNavigate()
   const canWrite = can(useOrgRole(org), 'member')
   const [text, setText] = React.useState('')
+  const [sourceFormat, setSourceFormat] = React.useState<SourceFormat>('berth')
+  const [projectName, setProjectName] = React.useState('')
   const [passphrase, setPassphrase] = React.useState('')
   const [policy, setPolicy] = React.useState<ConflictPolicy>('skip')
   const [plan, setPlan] = React.useState<ImportPlan | null>(null)
   const [fileError, setFileError] = React.useState('')
   const fileRef = React.useRef<HTMLInputElement>(null)
-  const sealed = hasSecrets(text)
-  const body = () => ({ document_text: text, conflict: policy, ...(sealed && passphrase ? { passphrase } : {}) })
+  const sealed = (sourceFormat === 'berth' || sourceFormat === 'auto') && hasSecrets(text)
+  const body = () => ({
+    document_text: text,
+    conflict: policy,
+    ...(sourceFormat !== 'berth' ? { source_format: sourceFormat } : {}),
+    ...(sourceFormat !== 'berth' && projectName.trim() ? { project_name: projectName.trim() } : {}),
+    ...(sealed && passphrase ? { passphrase } : {}),
+  })
 
   const check = useMutation({ mutationFn: () => transferApi.importOrg(org, body(), true), onSuccess: setPlan })
   const apply = useMutation({
@@ -56,10 +66,23 @@ function ImportPage() {
     onSuccess: () => {
       setPassphrase('')
       void qc.invalidateQueries({ queryKey: qk.projects(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
       toast(x.applied)
       navigate({ to: '/o/$org', params: { org } })
     },
   })
+  // Reset import draft and checked plan when switching organizations so a plan from org A can never be applied to org B.
+  React.useEffect(() => {
+    setText('')
+    setPassphrase('')
+    setProjectName('')
+    setFileError('')
+    setPlan(null)
+    check.reset()
+    apply.reset()
+    if (fileRef.current) fileRef.current.value = ''
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [org])
   // Any change invalidates the plan: applying must always match what was checked.
   const reset = () => {
     setPlan(null)
@@ -88,10 +111,14 @@ function ImportPage() {
                 <input
                   ref={fileRef}
                   type="file"
-                  accept=".json,.yml,.yaml,application/json,application/yaml"
+                  accept=".json,.yml,.yaml,.toml,application/json,application/yaml,text/plain"
                   className="hidden"
                   data-testid="import-file"
-                  onChange={(e) => void onFile(e.target.files?.[0])}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    e.target.value = ''
+                    void onFile(f)
+                  }}
                 />
                 <Button size="sm" onClick={() => fileRef.current?.click()}>
                   <FileUp />
@@ -101,6 +128,37 @@ function ImportPage() {
             }
           />
           <CardBody className={`${SEC_BODY} flex flex-1 flex-col gap-4`}>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label={x.sourceFormat} htmlFor="import-source-format" hint={x.sourceFormatHint}>
+                <NativeSelect
+                  id="import-source-format"
+                  value={sourceFormat}
+                  onChange={(e) => {
+                    setSourceFormat(e.target.value as SourceFormat)
+                    reset()
+                  }}
+                >
+                  {sourceFormats.map((fmt) => (
+                    <option key={fmt} value={fmt}>
+                      {x.formats[fmt]}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </Field>
+              {sourceFormat !== 'berth' && (
+                <Field label={x.projectName} htmlFor="import-project-name" hint={x.projectNameHint}>
+                  <Input
+                    id="import-project-name"
+                    value={projectName}
+                    placeholder={x.projectNamePlaceholder}
+                    onChange={(e) => {
+                      setProjectName(e.target.value)
+                      reset()
+                    }}
+                  />
+                </Field>
+              )}
+            </div>
             <div
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -115,7 +173,7 @@ function ImportPage() {
                   setText(v)
                   reset()
                 }}
-                language="json"
+                language={sourceFormat === 'compose' || sourceFormat === 'render' ? 'yaml' : 'json'}
                 placeholder={x.pastePlaceholder}
                 minLines={12}
                 maxLines={24}
@@ -204,6 +262,11 @@ function PlanView({ plan }: { plan: ImportPlan }) {
   const x = useTransferText()
   return (
     <div className="flex flex-col gap-4" data-testid="import-plan">
+      {plan.source_format && plan.source_format !== 'berth' && (
+        <div className="flex items-center gap-2">
+          <Badge tone="neutral">{x.detectedFormat(plan.source_format)}</Badge>
+        </div>
+      )}
       <Callout tone={plan.values === 'imported' || plan.values === 'none' ? 'info' : 'warn'}>{x.values[plan.values]}</Callout>
       {groupPlan(plan.items).map((g) => (
         <ul key={g.project} className="divide-y divide-border-light border-y border-border-light">

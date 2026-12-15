@@ -246,6 +246,15 @@ var sessionOnly = map[string]bool{
 	"GET /internal/runner/cache/*":      true,
 	"POST /internal/runner/cache/*":     true,
 	"PATCH /internal/runner/cache/*":    true,
+	// Public Sentry SDK-compatible ingestion endpoints authenticate with X-Sentry-Auth / sentry_key + project_num.
+	"OPTIONS /sentry/api/{project_num}/envelope":  true,
+	"OPTIONS /sentry/api/{project_num}/envelope/": true,
+	"POST /sentry/api/{project_num}/envelope":     true,
+	"POST /sentry/api/{project_num}/envelope/":    true,
+	"OPTIONS /sentry/api/{project_num}/store":     true,
+	"OPTIONS /sentry/api/{project_num}/store/":    true,
+	"POST /sentry/api/{project_num}/store":        true,
+	"POST /sentry/api/{project_num}/store/":       true,
 }
 
 func TestBearerScopeTable(t *testing.T) {

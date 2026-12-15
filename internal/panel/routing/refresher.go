@@ -315,6 +315,42 @@ func (r *Refresher) inputWithNodes(ctx context.Context) (Input, []core.Node, err
 	if err != nil {
 		return Input{}, nil, err
 	}
+	hasRoutableProd := map[string]bool{}
+	for _, i := range insts {
+		if !previews[i.EnvironmentID] && Routable(i) {
+			hasRoutableProd[i.ServiceID] = true
+		}
+	}
+	sleepingServices := map[string]bool{}
+	for _, sv := range services {
+		if sv.Deleting || sv.Paused || !sv.Public || !sv.ScaleToZeroActive() {
+			continue
+		}
+		if sv.Sleeping {
+			sleepingServices[sv.ID] = true
+			continue
+		}
+		if hasRoutableProd[sv.ID] {
+			continue
+		}
+		// Only route non-sleeping Scale-to-Zero services to the auto-wake page while a
+		// TriggerWake deployment is actually in progress (never turn a crashed awake service
+		// into an infinite wake loop).
+		for _, dm := range domains {
+			if dm.ServiceID != sv.ID || previews[dm.EnvironmentID] {
+				continue
+			}
+			if deps, derr := r.store.Org(sv.OrgID).Deployments(ctx, sv.ID, dm.EnvironmentID, 5); derr == nil {
+				for _, dep := range deps {
+					if dep.Trigger == core.TriggerWake && dep.InProgress() {
+						sleepingServices[sv.ID] = true
+						break
+					}
+				}
+			}
+			break
+		}
+	}
 	statusHosts, err := sys.StatusPageCustomDomains(ctx)
 	if err != nil {
 		return Input{}, nil, fmt.Errorf("load status page domains: %w", err)
@@ -326,7 +362,7 @@ func (r *Refresher) inputWithNodes(ctx context.Context) (Input, []core.Node, err
 	sandboxRoutes = slices.DeleteFunc(sandboxRoutes, func(sr core.SandboxPreviewRoute) bool {
 		return sr.NodeID != "" && outOfService[sr.NodeID]
 	})
-	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews, StatusPageHosts: statusHosts, SandboxPreviewRoutes: sandboxRoutes}
+	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, SleepingServices: sleepingServices, Previews: previews, StatusPageHosts: statusHosts, SandboxPreviewRoutes: sandboxRoutes}
 	r.sandboxDataMu.RLock()
 	sbxDomain := r.sandboxDataDomain
 	sbxPorts := r.sandboxDataPorts

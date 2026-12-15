@@ -127,7 +127,7 @@ const on = (method: string, pattern: string, h: Handler) =>
   routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
 
 installAnalyticsMock({ on, json, err, flag })
-installOTelMock({ on, json, err, flag })
+installOTelMock({ on, json, err, flag, role: () => roleOverride })
 installTelemetryMock({
   on,
   json,
@@ -622,7 +622,7 @@ function summary(s: Service) {
         live_deployment_id: live?.id,
         updated_at: last ? (last.finished_at ?? last.created_at) : undefined,
         url: dom ? `https://${dom.hostname}` : undefined,
-        instances: live && !s.paused ? s.replicas : 0,
+        instances: live && !s.paused && !(s.sleeping && e.kind === 'production') ? s.replicas : 0,
       }
     })
 }
@@ -766,12 +766,49 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     if (a.qps_per_replica && (a.qps_per_replica < 1 || a.qps_per_replica > 100000)) return bad('qps_per_replica must be 1 to 100000', 'autoscale.qps_per_replica')
     if (a.qps_per_replica && !(s.public && F.domains.some((d) => d.service_id === s.id))) return bad('qps_per_replica needs a public HTTP domain', 'autoscale.qps_per_replica')
   }
+  // Like the API: Scale-to-Zero applies only to stateless public HTTP services without volumes.
+  if (b.scale_to_zero) {
+    const z = b.scale_to_zero
+    if (z.enabled) {
+      if (s.source.type === 'database' || s.source.type === 'worker' || s.d2 || (s.kind && s.kind !== 'http')) {
+        return err(422, 'invalid', 'scale-to-zero is only available for stateless HTTP services', 'scale_to_zero')
+      }
+      if (s.stateful || s.volumes?.length) {
+        return err(422, 'invalid', 'scale-to-zero cannot be enabled on stateful services or services with volumes', 'scale_to_zero')
+      }
+      if (!s.public) {
+        return err(422, 'invalid', 'scale-to-zero requires a public HTTP service', 'scale_to_zero')
+      }
+      if (z.idle_minutes !== undefined && (!Number.isInteger(z.idle_minutes) || z.idle_minutes < 1 || z.idle_minutes > 1440)) {
+        return err(422, 'invalid', 'idle_minutes must be 1 to 1440', 'scale_to_zero.idle_minutes')
+      }
+      if (z.wake_timeout_seconds !== undefined && (!Number.isInteger(z.wake_timeout_seconds) || z.wake_timeout_seconds < 5 || z.wake_timeout_seconds > 300)) {
+        return err(422, 'invalid', 'wake_timeout_seconds must be 5 to 300', 'scale_to_zero.wake_timeout_seconds')
+      }
+    }
+  }
   const wasOverlap = !!s.volume_overlap
   if (b.duckdb?.writer === 'lease-v1' && b.duckdb.storage !== 'r2') return err(422, 'invalid', 'lease-v1 keeps DuckDB in object storage', 'duckdb.storage')
   const { confirm_migrated: _, ...patch } = b
   const mergedOtel = b.otel === null ? null : b.otel !== undefined ? { ...(s.otel ?? {}), ...b.otel } : s.otel
+  const prevSleeping = s.sleeping
+  const prevSleepingAt = s.sleeping_at
+  const prevLastActiveAt = s.last_active_at
   Object.assign(s, patch, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources }, ...(mergedOtel !== undefined ? { otel: mergedOtel } : {}) })
+  if (patch.sleeping === undefined) {
+    s.sleeping = prevSleeping
+    s.sleeping_at = prevSleepingAt
+    s.last_active_at = prevLastActiveAt
+  }
   if (s.otel === null) delete s.otel
+  if (s.scale_to_zero === null) delete s.scale_to_zero
+  else if (s.scale_to_zero) {
+    s.scale_to_zero = {
+      enabled: !!s.scale_to_zero.enabled,
+      idle_minutes: s.scale_to_zero.idle_minutes || 15,
+      wake_timeout_seconds: s.scale_to_zero.wake_timeout_seconds || 60,
+    }
+  }
   if (s.autoscale === null) delete s.autoscale
   else if (s.autoscale) s.replicas = Math.min(s.autoscale.max, Math.max(s.autoscale.min, s.replicas))
   if (!s.volumes?.length) s.volume_overlap = false
@@ -846,6 +883,44 @@ on('POST', '/orgs/:org/services/:s/resume', (m) => {
       return live ? [createDeployment(s, e.id, 'resume', live)] : []
     })
   return json(200, { service: s, deployments, not_started: [] })
+})
+on('POST', '/orgs/:org/services/:s/sleep', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const s = F.services.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (!s.scale_to_zero?.enabled) return err(409, 'conflict', 'scale-to-zero is not enabled on this service')
+  if (s.paused) return err(409, 'conflict', 'the service is paused')
+  const prod = F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')
+  let stopped = 0
+  if (prod) {
+    for (const i of F.instances)
+      if (i.service_id === s.id && i.environment_id === prod.id && ['starting', 'healthy', 'draining'].includes(i.state)) {
+        i.state = 'stopped'
+        stopped++
+      }
+  }
+  s.sleeping = true
+  s.sleeping_at = new Date().toISOString()
+  return json(200, { service: s, containers_stopped: stopped, containers_queued: 0, deployments_cancelled: 0 })
+})
+on('POST', '/orgs/:org/services/:s/wake', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const s = F.services.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (!s.sleeping) return err(409, 'conflict', 'the service is not sleeping')
+  s.sleeping = false
+  delete s.sleeping_at
+  s.last_active_at = new Date().toISOString()
+  const prod = F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')
+  const live = prod ? latest(s.id, prod.id).find((d) => d.status === 'live') : undefined
+  const deployment = prod && live ? createDeployment(s, prod.id, 'wake', live) : undefined
+  if (prod) {
+    for (const i of F.instances)
+      if (i.service_id === s.id && i.environment_id === prod.id && i.state === 'stopped') {
+        i.state = 'healthy'
+      }
+  }
+  return json(200, { service: s, ...(deployment ? { deployment } : {}) })
 })
 on('GET', '/orgs/:org/services/:s/check', (m) => {
   const s = F.services.find((x) => x.id === m[2])

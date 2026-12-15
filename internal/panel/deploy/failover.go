@@ -316,6 +316,9 @@ func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []c
 		if env.Status != core.EnvActive && env.Kind == core.EnvPreview {
 			continue // a closed or sleeping preview has nothing to move
 		}
+		if svc.Sleeping && env.Kind == core.EnvProduction {
+			continue // a sleeping Scale-to-Zero service runs no production containers on purpose
+		}
 		moved, waiting, failed, err := movedSince(ctx, os, svc.ID, env.ID, n.ID, svc.ReplicasIn(env.Kind), n.LastSeen)
 		if err != nil {
 			return err

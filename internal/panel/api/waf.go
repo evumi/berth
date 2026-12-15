@@ -82,16 +82,42 @@ func (s *server) reinstallWAF(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]bool{"accepted": true})
 }
 
+type wafPoWReporter interface {
+	PoWUnsupported(context.Context) ([]string, error)
+	PoWStats(context.Context) core.EdgePoWStats
+}
+
+func (s *server) powWarning(ctx context.Context, v core.WAFSettings) string {
+	active := (v.Production.AttackMode != nil && (v.Production.AttackMode.Enabled || v.Production.AttackMode.AutoTriggerRPS > 0)) ||
+		(v.Previews.AttackMode != nil && (v.Previews.AttackMode.Enabled || v.Previews.AttackMode.AutoTriggerRPS > 0))
+	if !active || s.d.WAF == nil {
+		return ""
+	}
+	rep, ok := s.d.WAF.(wafPoWReporter)
+	if !ok {
+		return ""
+	}
+	nodes, err := rep.PoWUnsupported(ctx)
+	if err != nil || len(nodes) == 0 {
+		return ""
+	}
+	return "Attack Mode (Edge PoW) is not supported on " + strconv.Itoa(len(nodes)) + " ingress node(s) running an older agent. Upgrade the agent there."
+}
+
 // projectWAFView is the project's WAF response: settings, the platform's limits, the effective
 // profile per environment kind, and what the rules page needs to explain itself.
 func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.WAFPlatform) map[string]any {
 	out := map[string]any{"settings": v, "platform_enabled": p.Enabled, "max_paranoia": p.MaxParanoia, "allow_block_mode": p.AllowBlockMode,
-		"effective":     map[string]any{"production": core.EffectiveWAF(p, v, core.EnvProduction, nil), "previews": core.EffectiveWAF(p, v, core.EnvPreview, nil)},
-		"geo_available": s.geoAvailable(ctx),
+		"effective":             map[string]any{"production": core.EffectiveWAF(p, v, core.EnvProduction, nil), "previews": core.EffectiveWAF(p, v, core.EnvPreview, nil)},
+		"effective_attack_mode": map[string]any{"production": core.EffectiveAttackMode(v, core.EnvProduction), "previews": core.EffectiveAttackMode(v, core.EnvPreview)},
+		"geo_available":         s.geoAvailable(ctx),
 		// Rule ID -> the catalogue version a preset-made rule could be updated to.
 		"rule_updates": ruleUpdates(v.Rules)}
 	if w := s.rulesWarning(ctx, v.Rules); w != "" {
 		out["rules_warning"] = w
+	}
+	if w := s.powWarning(ctx, v); w != "" {
+		out["pow_warning"] = w
 	}
 	return out
 }
@@ -115,7 +141,12 @@ func (s *server) getProjectWAF(w http.ResponseWriter, r *http.Request) {
 // wafEnvSummary and wafChanged are the audit content of a settings update: what changed and
 // the resulting mode, never rule values.
 func wafEnvSummary(e core.WAFEnvironment) map[string]any {
-	return map[string]any{"enabled": e.Enabled, "mode": e.Mode, "paranoia": e.Paranoia}
+	return map[string]any{
+		"enabled":     e.Enabled,
+		"mode":        e.Mode,
+		"paranoia":    e.Paranoia,
+		"attack_mode": e.AttackMode != nil && e.AttackMode.Enabled,
+	}
 }
 func wafChanged(old, v core.WAFSettings) []string {
 	same := func(a, b any) bool {
@@ -127,7 +158,9 @@ func wafChanged(old, v core.WAFSettings) []string {
 	for _, c := range []struct {
 		name string
 		a, b any
-	}{{"production", old.Production, v.Production}, {"previews", old.Previews, v.Previews}, {"anomaly_threshold", old.AnomalyThreshold, v.AnomalyThreshold},
+	}{{"production", old.Production, v.Production}, {"previews", old.Previews, v.Previews},
+		{"attack_mode", [2]*core.WAFAttackMode{old.Production.AttackMode, old.Previews.AttackMode}, [2]*core.WAFAttackMode{v.Production.AttackMode, v.Previews.AttackMode}},
+		{"anomaly_threshold", old.AnomalyThreshold, v.AnomalyThreshold},
 		{"body_limit_kb", old.BodyLimitKB, v.BodyLimitKB}, {"allow_repo_config", old.AllowRepoConfig, v.AllowRepoConfig},
 		{"exclusions", old.Exclusions, v.Exclusions}, {"rules", old.Rules, v.Rules}, {"api_compat", old.APICompat, v.APICompat}} {
 		if !same(c.a, c.b) {
@@ -203,6 +236,20 @@ func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := next.Validate(); err != nil {
 			return invalid("settings", err.Error())
+		}
+		if next.Production.AttackMode != nil {
+			norm, err := core.NormalizeAttackMode(next.Production.AttackMode)
+			if err != nil {
+				return invalid("settings", err.Error())
+			}
+			next.Production.AttackMode = norm
+		}
+		if next.Previews.AttackMode != nil {
+			norm, err := core.NormalizeAttackMode(next.Previews.AttackMode)
+			if err != nil {
+				return invalid("settings", err.Error())
+			}
+			next.Previews.AttackMode = norm
 		}
 		// The agent drops a profile past its size limit and the host would run unguarded.
 		if err := next.CheckProfileSize(); err != nil {

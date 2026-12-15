@@ -73,6 +73,7 @@ import (
 	"github.com/evumi/berth/internal/panel/remotebuild"
 	declresources "github.com/evumi/berth/internal/panel/resources"
 	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/scaletozero"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/staticstore"
@@ -1042,6 +1043,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	orch.SetVolumeMover(offlineVolumes{server: srv})
 	// ---- autoscaling and release controls (scale.go) ----
 	autoscaler := newAutoscaler(db, reg, orch, log)
+	scaleToZeroMgr := scaletozero.New(scaletozero.Config{Store: db, Heartbeats: reg, Controller: orch, PanelHosts: pu.Hosts, Log: log})
 	approvals := approvalSweeper(db, orch, data.notify, log)
 	// ---- end autoscaling and release controls ----
 	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, c.publicIP, log) // alerts.go
@@ -1520,7 +1522,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	hs := &http.Server{Handler: health, ReadHeaderTimeout: 10 * time.Second}
 	sp := storageproxy.New(storageproxy.Config{
 		Store:        db,
-		Next:         statusPageMgr.HostHandler(internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), apiHandler, webUI),
+		Next:         statusPageMgr.HostHandler(internalURLHandler(c.internalURL, pu, scaleToZeroMgr.WakeHandler(prev.WakeHandler(mux))), apiHandler, webUI),
 		PanelHosts:   pu.Hosts,
 		BucketPublic: storageMgr.PublicBucket,
 	})
@@ -1575,6 +1577,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { _ = cronMgr.Run(ctx) }()
 	go alertMgr.Run(ctx)
 	go autoscaler.Run(ctx)
+	go scaleToZeroMgr.Run(ctx)
 	go approvals.Run(ctx)
 	go uptimeMgr.Run(ctx)
 	if certMgr != nil {

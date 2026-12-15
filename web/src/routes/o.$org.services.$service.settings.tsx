@@ -1,4 +1,5 @@
 import { ServiceReplicas } from '@/components/autoscale'
+import { ScaleToZeroCard } from '@/components/scale-to-zero'
 import { ServiceGeoSettings } from '@/components/geo-settings'
 import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
@@ -21,7 +22,7 @@ import { isOtelConfigurableService } from '@/lib/otel'
 import { commandPatch } from '@/lib/command'
 import { useT } from '@/i18n'
 import { useGitText } from '@/i18n/git'
-import { can, toastError, useMe, useOrgRole } from '@/components/shell'
+import { can, canEditArchitecture, toastError, useEffectiveProjectRole, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceDeleteImpact } from '@/components/delete-impact'
 import { ServicePauseCard } from '@/components/service-pause'
@@ -132,6 +133,7 @@ function SettingsTab() {
   const role = useOrgRole(org)
   const me = useMe()
   const canWrite = can(role, 'member')
+  const canEditArch = canEditArchitecture(useEffectiveProjectRole(org, svc.project_id))
   const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: can(role, 'owner') && svc.source.type === 'image' })
   const g = useGitText()
   // A repository chosen through a GitLab/Gitea connection is managed there.
@@ -641,6 +643,7 @@ function SettingsTab() {
                 </div>
               </SettingsCard>
             ))}
+            {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <ScaleToZeroCard org={org} svc={svc} canWrite={canEditArch} />}
             {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
             {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
             {tabMounted('resources') && me.platform_admin && ownVolumes(svc).length > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}

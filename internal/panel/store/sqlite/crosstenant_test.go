@@ -377,6 +377,22 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("org A's service was paused")
 			}
 		},
+		"SetServiceSleeping": func(t *testing.T) {
+			notFound(t, sb.SetServiceSleeping(ctx, a.service.ID, time.Now()))
+			s, err := db.Org(a.org.ID).Service(ctx, a.service.ID)
+			must(t, err)
+			if s.Sleeping {
+				t.Fatal("org A's service was put to sleep")
+			}
+		},
+		"UpdateServiceLastActive": func(t *testing.T) {
+			notFound(t, sb.UpdateServiceLastActive(ctx, a.service.ID, time.Now()))
+			s, err := db.Org(a.org.ID).Service(ctx, a.service.ID)
+			must(t, err)
+			if !s.LastActiveAt.IsZero() {
+				t.Fatal("org A's service last_active_at changed")
+			}
+		},
 		"MarkServiceDeleting": func(t *testing.T) {
 			notFound(t, sb.MarkServiceDeleting(ctx, a.service.ID))
 			s, err := db.Org(a.org.ID).Service(ctx, a.service.ID)

@@ -302,6 +302,7 @@ type server struct {
 	logLimits logLimits
 	// otelTestLimiter throttles OTel destination test probes (otel.go).
 	otelTestLimiter revealLimiter
+	sentryIngestIPs *auth.Limiter
 	// notifyTests throttles notification test sends (p2.go).
 	notifyTests revealLimiter
 	// backupDownloads throttles backup download requests per user and backup (backup_ext.go).
@@ -426,6 +427,7 @@ func newServer(d Deps) *server {
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
 	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
+	s.sentryIngestIPs = auth.NewLimiter(sentryIPRatePerMin, time.Minute, d.Clock)
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
 	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
 	s.duckQueries = revealLimiter{limit: 20, window: time.Minute}
@@ -515,6 +517,15 @@ func (s *server) routes() http.Handler {
 	r.Patch(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
 	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)                 // public; authenticated by Authorization: Bearer bdh_...
 	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)         // public; authenticated by bdh_... path token
+	// Public Sentry SDK-compatible ingestion endpoints (authenticated by X-Sentry-Auth / sentry_key + project_num).
+	r.Options(apiPrefix+"/sentry/api/{project_num}/envelope", s.optionsSentryIngest)
+	r.Options(apiPrefix+"/sentry/api/{project_num}/envelope/", s.optionsSentryIngest)
+	r.Post(apiPrefix+"/sentry/api/{project_num}/envelope", s.ingestSentryEnvelope)
+	r.Post(apiPrefix+"/sentry/api/{project_num}/envelope/", s.ingestSentryEnvelope)
+	r.Options(apiPrefix+"/sentry/api/{project_num}/store", s.optionsSentryIngest)
+	r.Options(apiPrefix+"/sentry/api/{project_num}/store/", s.optionsSentryIngest)
+	r.Post(apiPrefix+"/sentry/api/{project_num}/store", s.ingestSentryStore)
+	r.Post(apiPrefix+"/sentry/api/{project_num}/store/", s.ingestSentryStore)
 	r.Get(apiPrefix+"/public/status/{slug}", s.publicStatusPage)           // public; cached sanitized status page
 	r.Get(apiPrefix+"/public/status/{slug}/feed.atom", s.publicStatusFeed) // public; Atom 1.0 incident feed
 	r.Get(apiPrefix+"/public/templates", s.publicListTemplates)            // public; cached read-only template catalog
@@ -877,6 +888,14 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/otel/env-preview", s.getServiceOTelEnvPreview)
 				r.Get("/services/{service}/otel/red", s.getServiceOTelRED)
 				r.Get("/services/{service}/otel/traces", s.getServiceOTelTraces)
+				r.Get("/services/{service}/otel/sentry-dsn", s.getServiceSentryDSN)
+				r.With(arch).Post("/services/{service}/otel/sentry-dsn", s.createServiceSentryDSN)
+				r.With(arch).Delete("/services/{service}/otel/sentry-dsn", s.deleteServiceSentryDSN)
+				r.Get("/services/{service}/otel/sourcemaps", s.listServiceSourceMaps)
+				r.With(arch).Post("/services/{service}/otel/sourcemaps", s.uploadServiceSourceMaps)
+				r.With(arch).Delete("/services/{service}/otel/sourcemaps/{sourcemap}", s.deleteServiceSourceMap)
+				r.With(arch).Post("/services/{service}/sentry-compat/releases/{release}/files", s.uploadServiceSentryCompatReleaseFile)
+				r.With(arch).Post("/services/{service}/sentry-compat/releases/{release}/files/", s.uploadServiceSentryCompatReleaseFile)
 				r.Get("/traces/{trace}", s.getOrgOTelTrace)
 				r.With(orgWide).Get("/telemetry/archives", s.listOrgTelemetryArchives)
 				r.With(orgEng).Post("/telemetry/archives/export", s.exportOrgTelemetryArchive)
@@ -981,6 +1000,8 @@ func (s *server) routes() http.Handler {
 				r.With(arch).Post("/services/{service}/scale", s.scaleService)
 				r.With(arch).Post("/services/{service}/pause", s.pauseService)
 				r.With(arch).Post("/services/{service}/resume", s.resumeService)
+				r.With(arch).Post("/services/{service}/sleep", s.sleepService)
+				r.With(arch).Post("/services/{service}/wake", s.wakeService)
 				r.Get("/services/{service}/scale-events", s.listScaleEvents)
 				r.Get("/deployments/{deployment}/build-log", s.buildLog)
 				r.Get("/deployments/{deployment}/stream", s.streamDeployment)

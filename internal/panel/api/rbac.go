@@ -682,6 +682,53 @@ func (o scopedOrg) SetServicePaused(ctx context.Context, serviceID string, at ti
 	return o.OrgStore.SetServicePaused(ctx, serviceID, at)
 }
 
+func (o scopedOrg) SetServiceSleeping(ctx context.Context, serviceID string, at time.Time) error {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return err
+	}
+	return o.OrgStore.SetServiceSleeping(ctx, serviceID, at)
+}
+
+func (o scopedOrg) UpdateServiceLastActive(ctx context.Context, serviceID string, at time.Time) error {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return err
+	}
+	return o.OrgStore.UpdateServiceLastActive(ctx, serviceID, at)
+}
+
+func (o scopedOrg) OTelSentryKey(ctx context.Context, serviceID, envID string) (*core.OTelSentryKey, error) {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	if _, err := o.envProject(ctx, envID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.OTelSentryKey(ctx, serviceID, envID)
+}
+
+func (o scopedOrg) UpsertOTelSentryKey(ctx context.Context, k *core.OTelSentryKey) error {
+	if k == nil {
+		return core.ErrInvalid
+	}
+	if _, err := o.serviceProject(ctx, k.ServiceID); err != nil {
+		return err
+	}
+	if _, err := o.envProject(ctx, k.EnvironmentID); err != nil {
+		return err
+	}
+	return o.OrgStore.UpsertOTelSentryKey(ctx, k)
+}
+
+func (o scopedOrg) DeleteOTelSentryKey(ctx context.Context, serviceID, envID string) error {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return err
+	}
+	if _, err := o.envProject(ctx, envID); err != nil {
+		return err
+	}
+	return o.OrgStore.DeleteOTelSentryKey(ctx, serviceID, envID)
+}
+
 func (o scopedOrg) ServiceGeoRouting(ctx context.Context, serviceID string) (*core.ServiceGeoRouting, error) {
 	if _, err := o.serviceProject(ctx, serviceID); err != nil {
 		return nil, err

@@ -162,5 +162,25 @@ func otelCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testing
 				t.Fatal("cross-tenant PutOTelDestinationDelivery modified org A")
 			}
 		},
+		"OTelSentryKey": func(t *testing.T) {
+			sk := &core.OTelSentryKey{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, PublicKey: "0123456789abcdef0123456789abcdef"}
+			must(t, sa.UpsertOTelSentryKey(ctx, sk))
+			_, err := sb.OTelSentryKey(ctx, a.service.ID, a.prod.ID)
+			notFound(t, err)
+		},
+		"UpsertOTelSentryKey": func(t *testing.T) {
+			notFound(t, sb.UpsertOTelSentryKey(ctx, &core.OTelSentryKey{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, PublicKey: "fedcba9876543210fedcba9876543210"}))
+			notFound(t, sb.UpsertOTelSentryKey(ctx, &core.OTelSentryKey{ServiceID: b.service.ID, EnvironmentID: a.prod.ID, PublicKey: "fedcba9876543210fedcba9876543210"}))
+		},
+		"DeleteOTelSentryKey": func(t *testing.T) {
+			sk := &core.OTelSentryKey{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, PublicKey: "abcdef0123456789abcdef0123456789"}
+			must(t, sa.UpsertOTelSentryKey(ctx, sk))
+			notFound(t, sb.DeleteOTelSentryKey(ctx, a.service.ID, a.prod.ID))
+			got, err := sa.OTelSentryKey(ctx, a.service.ID, a.prod.ID)
+			must(t, err)
+			if got.ProjectNum != sk.ProjectNum {
+				t.Fatalf("org A sentry key altered: %+v", got)
+			}
+		},
 	}
 }

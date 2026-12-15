@@ -31,3 +31,29 @@ func TestVisitorSaltsPreseedTomorrowAcrossMidnight(t *testing.T) {
 		t.Fatal("day+2 next salt must be fresh")
 	}
 }
+
+func TestAttackModeKeysPreseedTomorrowAcrossMidnight(t *testing.T) {
+	now := time.Date(2026, 12, 8, 23, 55, 0, 0, time.UTC)
+	g := New(Config{Now: func() time.Time { return now }})
+
+	cur1, prev1, next1 := g.attackModeKeys()
+	if len(cur1) != 32 || len(prev1) != 32 || len(next1) != 32 {
+		t.Fatalf("unexpected initial pow keys: %d %d %d", len(cur1), len(prev1), len(next1))
+	}
+	if bytes.Equal(cur1, prev1) || bytes.Equal(cur1, next1) || bytes.Equal(prev1, next1) {
+		t.Fatal("today, yesterday, and tomorrow PoW keys must be distinct")
+	}
+
+	// Cross UTC midnight: previous tomorrow key becomes today's key, previous today becomes yesterday's.
+	now = time.Date(2026, 12, 9, 0, 1, 0, 0, time.UTC)
+	cur2, prev2, next2 := g.attackModeKeys()
+	if !bytes.Equal(cur2, next1) {
+		t.Fatal("day+1 current PoW key did not match pre-seeded next PoW key from previous day")
+	}
+	if !bytes.Equal(prev2, cur1) {
+		t.Fatal("day+1 previous PoW key did not match prior day's current PoW key")
+	}
+	if bytes.Equal(next2, cur2) || bytes.Equal(next2, prev2) {
+		t.Fatal("day+2 next PoW key must be fresh")
+	}
+}

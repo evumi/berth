@@ -215,7 +215,7 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 		if err != nil {
 			return nil, nil, fmt.Errorf("load environment %s: %w", i.EnvironmentID, err)
 		}
-		if env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {
+		if env.Status == core.EnvDeleted || env.Status == core.EnvSleeping || (svc.Sleeping && env.Kind == core.EnvProduction) {
 			skip[k] = true
 			continue
 		}
@@ -606,8 +606,8 @@ func (o *Orchestrator) wasStoppedByMove(ctx context.Context, os store.OrgStore, 
 	if env.Status == core.EnvSleeping || env.Status.RemovesData() {
 		return false, nil
 	}
-	if svc, err := os.Service(ctx, serviceID); err == nil && svc.Paused {
-		return false, nil // stopped by its pause, whatever the move did
+	if svc, err := os.Service(ctx, serviceID); err == nil && (svc.Paused || (svc.Sleeping && env.Kind == core.EnvProduction)) {
+		return false, nil // stopped by its pause or Scale-to-Zero sleep, whatever the move did
 	}
 	live, err := os.LiveDeployment(ctx, serviceID, envID)
 	if errors.Is(err, core.ErrNotFound) {

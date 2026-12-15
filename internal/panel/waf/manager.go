@@ -120,11 +120,63 @@ func (m *Manager) RulesUnsupported(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// powCaps reports whether a node's connected agent enforces Edge PoW Attack Mode (Hello.edge_pow).
+type powCaps interface{ SupportsEdgePow(nodeID string) bool }
+
+func (m *Manager) powUnsupported(nodeID string) bool {
+	pc, ok := m.c.Agents.(powCaps)
+	return ok && m.c.Agents.Connected(nodeID) && !pc.SupportsEdgePow(nodeID)
+}
+
+// PoWUnsupported lists the connected ingress nodes whose agent cannot enforce Edge PoW Attack Mode.
+func (m *Manager) PoWUnsupported(ctx context.Context) ([]string, error) {
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range nodes {
+		if n.Ingress && m.c.Agents != nil && m.powUnsupported(n.ID) {
+			out = append(out, n.ID)
+		}
+	}
+	return out, nil
+}
+
+// PoWStats sums cumulative Edge PoW counters reported by connected ingress nodes.
+func (m *Manager) PoWStats(ctx context.Context) core.EdgePoWStats {
+	if m.c.Agents == nil || m.c.Store == nil {
+		return core.EdgePoWStats{}
+	}
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return core.EdgePoWStats{}
+	}
+	var out core.EdgePoWStats
+	for _, n := range nodes {
+		if !n.Ingress || !m.c.Agents.Connected(n.ID) {
+			continue
+		}
+		hb, ok := m.c.Agents.LastHeartbeat(n.ID)
+		if !ok || hb.GetEdge().GetPow() == nil {
+			continue
+		}
+		p := hb.GetEdge().GetPow()
+		out.Issued += p.GetIssued()
+		out.Passed += p.GetPassed()
+		out.Failed += p.GetFailed()
+		out.BlockedNonBrowser += p.GetBlockedNonBrowser()
+		out.AutoTriggered += p.GetAutoTriggered()
+	}
+	return out
+}
+
 type View struct {
-	Settings         core.WAFPlatform `json:"settings"`
-	Nodes            []NodeStatus     `json:"nodes"`
-	Error            string           `json:"error,omitempty"`
-	CloudflareRanges Ranges           `json:"cloudflare_ranges"`
+	Settings         core.WAFPlatform  `json:"settings"`
+	Nodes            []NodeStatus      `json:"nodes"`
+	Error            string            `json:"error,omitempty"`
+	CloudflareRanges Ranges            `json:"cloudflare_ranges"`
+	PowStats         core.EdgePoWStats `json:"pow_stats"`
 }
 type Manager struct {
 	c            Config
@@ -228,7 +280,7 @@ func (m *Manager) View(ctx context.Context) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Settings: p, Nodes: []NodeStatus{}}
+	v := &View{Settings: p, Nodes: []NodeStatus{}, PowStats: m.PoWStats(ctx)}
 	m.mu.Lock()
 	v.Error = m.err
 	v.CloudflareRanges = m.ranges
@@ -572,9 +624,6 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	if clientIP.Validate() == nil {
 		out.ClientIPPolicy = &clientIP
 	}
-	if !p.Enabled {
-		return out, nil
-	}
 	p.ClientIP = clientIP
 	st := routing.CachedStore(ctx, m.c.Store)
 	settings := map[[2]string]*core.WAFSettings{}
@@ -610,29 +659,39 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 			}
 			settings[key] = s
 		}
-		var repo *core.WAFRepo
-		if s.AllowRepoConfig && !env.FromFork {
-			rk := [3]string{d.OrgID, d.ServiceID, env.ID}
-			var seenRepo bool
-			repo, seenRepo = repos[rk]
-			if !seenRepo {
-				if live, e := os.LiveDeployment(ctx, d.ServiceID, env.ID); e == nil {
-					if b, e := os.DeploymentJobConfig(ctx, live.ID); e == nil {
-						var c berthjson.Config
-						if json.Unmarshal(b, &c) == nil {
-							repo = c.WAF
+		var profile *core.WAFProfile
+		if p.Enabled {
+			var repo *core.WAFRepo
+			if s.AllowRepoConfig && !env.FromFork {
+				rk := [3]string{d.OrgID, d.ServiceID, env.ID}
+				var seenRepo bool
+				repo, seenRepo = repos[rk]
+				if !seenRepo {
+					if live, e := os.LiveDeployment(ctx, d.ServiceID, env.ID); e == nil {
+						if b, e := os.DeploymentJobConfig(ctx, live.ID); e == nil {
+							var c berthjson.Config
+							if json.Unmarshal(b, &c) == nil {
+								repo = c.WAF
+							}
 						}
 					}
+					repos[rk] = repo
 				}
-				repos[rk] = repo
 			}
+			profile = core.EffectiveWAF(p, *s, env.Kind, repo)
 		}
-		profile := core.EffectiveWAF(p, *s, env.Kind, repo)
-		if profile == nil {
+		// Edge PoW Attack Mode runs natively inside Berth Edge even when Coraza WAF is off.
+		attackMode := core.EffectiveAttackMode(*s, env.Kind)
+		if profile == nil && attackMode == nil {
 			continue
 		}
 		h := out.Hosts[d.ID]
-		h.WAF = profile
+		if profile != nil {
+			h.WAF = profile
+		}
+		if attackMode != nil {
+			h.AttackMode = attackMode
+		}
 		out.Hosts[d.ID] = h
 	}
 	return out, nil

@@ -117,6 +117,10 @@ func (s *server) scaleService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, errServicePaused)
 		return
 	}
+	if svc.Sleeping {
+		s.writeError(w, r, conflict("service is sleeping; wake it before scaling replicas"))
+		return
+	}
 	if svc.Autoscale != nil {
 		s.writeError(w, r, conflict("autoscaling manages this service's replicas; change its bounds instead"))
 		return

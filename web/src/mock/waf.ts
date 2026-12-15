@@ -34,8 +34,35 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
   c.inspections += 90 + i * 25 + Math.floor(Math.random() * 30); c.blocked += 3 + Math.floor(Math.random() * 3); c.logged += 1
   return {node: n.id, state: 'running', version: n.version, rss_bytes: 96_468_992, ...c, timeouts: 0, failures: 0, dropped: 0, isolated: true}
  })
- const platformView = () => ({settings:platform,nodes:live ? liveNodes() : [],cloudflare_ranges:{source:'builtin',updated_at:'',cidrs:[]}})
- const projectView = (id:string) => ({settings:settings(id),platform_enabled:platform.enabled,max_paranoia:platform.max_paranoia,allow_block_mode:platform.allow_block_mode,effective:{production:null,previews:null},geo_available:geoAvailable(),rule_updates:ruleUpdates(id),...(rulesFlag==='warn'&&rules(id).some(r=>r.enabled)?{rules_warning:'Ingress node edge-fra-1 runs an agent that cannot evaluate custom rules yet; they do not apply there until it is updated.'}:{})})
+ const powStats = () => ({ issued: 142, passed: 128, failed: 6, blocked_non_browser: 384, auto_triggered: 1 })
+ const effectiveAttack = (am?: WAFSettings['production']['attack_mode']) => {
+  if (!am || (!am.enabled && !(am.auto_trigger_rps && am.auto_trigger_rps > 0))) return null
+  return {
+   enabled: !!am.enabled,
+   difficulty: am.difficulty || 18,
+   ttl_seconds: (am.ttl_minutes || 30) * 60,
+   ...(am.auto_trigger_rps ? { auto_trigger_rps: am.auto_trigger_rps } : {}),
+   ...(am.bypass_paths?.length ? { bypass_paths: am.bypass_paths } : {}),
+  }
+ }
+ const platformView = () => ({settings:platform,nodes:live ? liveNodes() : [],cloudflare_ranges:{source:'builtin',updated_at:'',cidrs:[]},pow_stats:powStats()})
+ const projectView = (id:string) => {
+  const s = settings(id)
+  const prodAM = effectiveAttack(s.production.attack_mode)
+  const prevAM = effectiveAttack(s.previews.attack_mode)
+  return {
+   settings: s,
+   platform_enabled: platform.enabled,
+   max_paranoia: platform.max_paranoia,
+   allow_block_mode: platform.allow_block_mode,
+   effective: {production:null,previews:null},
+   effective_attack_mode: {production:prodAM,previews:prevAM},
+   geo_available: geoAvailable(),
+   rule_updates: ruleUpdates(id),
+   ...(rulesFlag==='warn'&&rules(id).some(r=>r.enabled)?{rules_warning:'Ingress node edge-fra-1 runs an agent that cannot evaluate custom rules yet; they do not apply there until it is updated.'}:{}),
+   ...(flag('pow','ok')==='warn'&&(prodAM||prevAM)?{pow_warning:'Ingress node edge-fra-1 runs an older agent that does not support Edge PoW Attack Mode yet.'}:{}),
+  }
+ }
  // Rule id → the catalogue version when it is newer than the one the rule was copied from.
  const ruleUpdates = (id:string) => Object.fromEntries(rules(id).flatMap(r=>{const p=CATALOGUE.find(x=>x.id===r.preset?.id);return p&&r.preset&&p.version>r.preset.version?[[r.id,p.version]]:[]}))
  const invalid = (message:string,field?:string) => fail(422,'invalid_argument',message,field)

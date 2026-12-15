@@ -44,6 +44,11 @@ type EdgeInput struct {
 	VisitorSaltDay     string
 	NextVisitorSalt    []byte
 	NextVisitorSaltDay string
+	// PowKey, PrevPowKey, and NextPowKey are daily-rotated 32-byte HMAC keys shared across
+	// ingress nodes for Edge Proof-of-Work Attack Mode clearance cookies and challenges.
+	PowKey     []byte
+	PrevPowKey []byte
+	NextPowKey []byte
 }
 
 // EdgePurge is one manual cache purge: a host and an optional path prefix.
@@ -53,9 +58,10 @@ type EdgePurge struct {
 
 // EdgeHost is one domain's edge settings.
 type EdgeHost struct {
-	Geo    *core.GeoProfile
-	Script *core.ScriptProfile
-	WAF    *core.WAFProfile
+	Geo        *core.GeoProfile
+	Script     *core.ScriptProfile
+	WAF        *core.WAFProfile
+	AttackMode *core.AttackModeProfile
 	// Analytics is set for production domains of services bound to Evumi in host mode. It is
 	// not fail-closed: a host without an edge still serves its app, just without the script.
 	Analytics *core.AnalyticsProfile
@@ -195,6 +201,15 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 		ae.NextVisitorSalt = append([]byte(nil), in.NextVisitorSalt...)
 		ae.NextVisitorSaltDay = in.NextVisitorSaltDay
 	}
+	if len(in.PowKey) > 0 {
+		ae.PowKey = append([]byte(nil), in.PowKey...)
+	}
+	if len(in.PrevPowKey) > 0 {
+		ae.PrevPowKey = append([]byte(nil), in.PrevPowKey...)
+	}
+	if len(in.NextPowKey) > 0 {
+		ae.NextPowKey = append([]byte(nil), in.NextPowKey...)
+	}
 	return ae
 }
 
@@ -239,7 +254,8 @@ func (h EdgeHost) failClosed() bool {
 // rules alike: a custom block rule only blocks where the profile blocks) or any script,
 // whatever its fail mode.
 func (h EdgeHost) guarded() bool {
-	return h.failClosed() || h.Script != nil || h.WAF != nil && h.WAF.Block
+	return h.failClosed() || h.Script != nil || (h.WAF != nil && h.WAF.Block) ||
+		(h.AttackMode != nil && (h.AttackMode.Enabled || h.AttackMode.AutoTriggerRPS > 0))
 }
 
 func (e *EdgeInput) host(domainID string) (EdgeHost, bool) {

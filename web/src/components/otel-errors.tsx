@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useOTelText } from '@/i18n/otel'
+import { useOTelSentryText } from '@/i18n/otel-sentry'
 import {
   OTEL_ERROR_RANGES,
   OTEL_ERROR_SORTS,
@@ -671,9 +672,25 @@ function OTelErrorDetailDrawer({
     return out
   }, [membersQuery.data?.items, isRestricted, me.user, detail?.assignee])
   const sortedAttrs = React.useMemo(
-    () => Object.entries(detail?.sample_attrs ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    () => Object.entries(detail?.sample_attrs ?? {}).filter(([k]) => k !== 'berth.breadcrumbs').sort(([a], [b]) => a.localeCompare(b)),
     [detail?.sample_attrs],
   )
+  const sentryT = useOTelSentryText()
+  const breadcrumbs = React.useMemo(() => {
+    const raw = detail?.sample_attrs?.['berth.breadcrumbs']
+    if (!raw) return []
+    try {
+      const arr: unknown = JSON.parse(raw)
+      if (!Array.isArray(arr)) return []
+      return arr.filter(
+        (item): item is { ts?: number; type?: string; cat?: string; lvl?: string; msg?: string; data?: Record<string, unknown> } =>
+          !!item && typeof item === 'object' && !Array.isArray(item),
+      )
+    } catch {
+      return []
+    }
+  }, [detail?.sample_attrs])
+  const isSentryIngest = detail?.sample_attrs?.['berth.ingest'] === 'sentry'
 
   return (
     <>
@@ -931,10 +948,57 @@ function OTelErrorDetailDrawer({
                     </div>
                   </section>
 
+                  {/* Section 3b: Sentry Breadcrumbs timeline (when present) */}
+                  {breadcrumbs.length > 0 && (
+                    <section className="border-b border-border-light px-5 py-4" data-testid="otel-error-breadcrumbs">
+                      <div className="mb-2.5 flex items-center justify-between gap-2">
+                        <h3 className="font-desc text-xs font-medium text-description">{sentryT.breadcrumbsTitle}</h3>
+                        <Badge tone="neutral">{sentryT.sourceSentry}</Badge>
+                      </div>
+                      <ol className="divide-y divide-border-light rounded-lg border border-border-light bg-fill-weak">
+                        {breadcrumbs.map((bc, idx) => {
+                          const dataEntries =
+                            bc.data && typeof bc.data === 'object' && !Array.isArray(bc.data)
+                              ? Object.entries(bc.data)
+                              : []
+                          const tsDate = typeof bc.ts === 'number' && Number.isFinite(bc.ts) ? new Date(bc.ts) : null
+                          const tsLabel = tsDate && !Number.isNaN(tsDate.getTime()) ? fmtDateTime(lang, tsDate.toISOString()) : null
+                          return (
+                            <li key={idx} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2 text-xs">
+                              <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-2">
+                                {typeof bc.cat === 'string' && bc.cat && <Chip className="font-mono text-[11px]">{bc.cat}</Chip>}
+                                {typeof bc.msg === 'string' && bc.msg && <span className="break-words text-title">{bc.msg}</span>}
+                                {dataEntries.length > 0 && (
+                                  <Mono className="text-[11px] text-subtitle">
+                                    {dataEntries
+                                      .map(([dk, dv]) => `${dk}=${String(dv ?? '')}`)
+                                      .join(' ')}
+                                  </Mono>
+                                )}
+                              </div>
+                              {tsLabel ? (
+                                <span className="shrink-0 font-mono text-[11px] tabular-nums text-description">
+                                  {tsLabel}
+                                </span>
+                              ) : null}
+                            </li>
+                          )
+                        })}
+                      </ol>
+                    </section>
+                  )}
+
                   {/* Section 4: Sample span attributes */}
                   <section className="px-5 py-4">
                     <div className="flex items-center justify-between gap-2">
-                      <h3 className="font-desc text-xs font-medium text-description">{te.attrsTitle}</h3>
+                      <div className="flex items-center gap-2">
+                        <h3 className="font-desc text-xs font-medium text-description">{te.attrsTitle}</h3>
+                        {detail && (
+                          <Chip className="text-[11px]">
+                            {isSentryIngest ? sentryT.sourceSentry : sentryT.sourceOtel}
+                          </Chip>
+                        )}
+                      </div>
                       {sortedAttrs.length > 0 && (
                         <span className="rounded-full bg-fill px-1.5 py-px font-mono text-[11px] tabular-nums text-description">
                           {sortedAttrs.length}

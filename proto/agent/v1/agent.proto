@@ -348,6 +348,8 @@ message Hello {
   // Ephemeral GitHub Actions runner capabilities (docs/proposals/cloud-compute-and-gh-runners.md).
   bool ephemeral_runner = 470;
   bool dedicated_ci_runner = 471;
+  // Enforces EdgeHost.attack_mode_json (zero-dependency WASM SHA-256 Proof-of-Work challenge gate).
+  bool edge_pow = 472;
 }
 
 message RunningJob {
@@ -399,6 +401,16 @@ message EdgeStatus {
   repeated int32 latency_bucket_bounds_ms = 28;
   // Privacy-preserving per-hour edge traffic deltas drained on heartbeat.
   repeated EdgeTrafficDelta traffic_deltas = 29;
+  // Attack Mode PoW cumulative counters on this ingress node (Hello.edge_pow).
+  EdgePoWStatus pow = 30;
+}
+
+message EdgePoWStatus {
+  uint64 issued = 1;
+  uint64 passed = 2;
+  uint64 failed = 3;
+  uint64 blocked_non_browser = 4;
+  uint64 auto_triggered = 5;
 }
 
 // EdgeTrafficDelta carries incremental per-hour HTTP traffic counters and a mergeable
@@ -1816,6 +1828,11 @@ message ApplyEdge {
   string visitor_salt_day = 9; // current UTC YYYY-MM-DD
   bytes next_visitor_salt = 10;
   string next_visitor_salt_day = 11; // next UTC YYYY-MM-DD
+  // Shared daily-rotated 32-byte HMAC keys (in-memory only) for Edge Proof-of-Work Attack Mode
+  // clearance cookies so clearances validate across multi-ingress nodes and UTC midnight rollover.
+  bytes pow_key = 12;
+  bytes prev_pow_key = 13;
+  bytes next_pow_key = 14;
 }
 
 message EdgeCacheConfig {
@@ -1857,6 +1874,11 @@ message EdgeHost {
   // Host the active check sends (the service's public hostname, as the agent's own probe does).
   // Empty: the backend address. An older agent ignores the field.
   string health_host = 20;
+  // Optional Edge Proof-of-Work Attack Mode profile (core.AttackModeProfile JSON). Evaluated in
+  // Go before WAF inspection; works even when the Coraza berth-waf plugin is disabled.
+  bytes attack_mode_json = 21;
+  // True when wake routes belong to a Scale-to-Zero service that wakes automatically on HTTP traffic.
+  bool auto_wake = 22;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
   // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.

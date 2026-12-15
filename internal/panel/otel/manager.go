@@ -76,6 +76,9 @@ type Manager struct {
 	errGroupCache map[string]errorGroupEntry
 	errGroupRate  map[string]svcRateWindow
 
+	sentryRateMu   sync.Mutex
+	sentryProjRate map[int64]svcRateWindow
+
 	wake    chan struct{}
 	pruneCh chan *orgPruneReq
 }

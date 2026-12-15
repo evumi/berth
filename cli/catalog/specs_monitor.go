@@ -125,6 +125,24 @@ var monitorSpecs = []*spec{
 			str("assigned-to", "assigned_to", "Org member user ID (or empty string to unassign)"),
 		}, before: needsBody("one of --status or --assigned-to is required")},
 	{name: "otel error-delete", use: "Delete an error issue and its buckets", method: "DELETE", path: orgP + "/errors/{issue}", scope: "services:write"},
+	{name: "otel sentry-dsn", use: "Show Sentry SDK-compatible DSN settings for a service environment", method: "GET", path: svcP + "/otel/sentry-dsn", scope: "services:read",
+		query: []qparam{otelEnvQuery}},
+	{name: "otel sentry-dsn-create", use: "Create or rotate the Sentry SDK-compatible DSN for a service environment", method: "POST", path: svcP + "/otel/sentry-dsn", scope: "services:write", emptyObject: true,
+		body: []field{str("env", "environment_id", "Environment ID (default production)")}},
+	{name: "otel sentry-dsn-delete", use: "Revoke the Sentry SDK-compatible DSN for a service environment", method: "DELETE", path: svcP + "/otel/sentry-dsn", scope: "services:write",
+		query: []qparam{otelEnvQuery}},
+	{name: "otel sourcemaps", use: "List uploaded Source Map v3 artifacts for a service", method: "GET", path: svcP + "/otel/sourcemaps", scope: "services:read",
+		query: []qparam{q("release", "release", "Filter by release tag")}},
+	{name: "otel sourcemap-upload", use: "Upload Source Map v3 (.map) file(s) for stacktrace symbolication", method: "POST", path: svcP + "/otel/sourcemaps", scope: "services:write", dataFile: true,
+		body: []field{
+			req("release", "release", "Release identifier (e.g. git SHA or version)"),
+			str("deployment", "deployment_id", "Optional deployment ID"),
+			str("file-path", "_.file-path", "Normalized asset URL/path (e.g. /assets/main.js)"),
+			file("map-file", "_.map-file", "Source Map v3 JSON file (- for stdin)"),
+			raw("files", "files", "Batch JSON list [{path, map}] (alternative to --file-path + --map-file)"),
+		},
+		before: sourceMapUploadBody},
+	{name: "otel sourcemap-delete", use: "Delete an uploaded Source Map artifact", method: "DELETE", path: svcP + "/otel/sourcemaps/{sourcemap}", scope: "services:write"},
 
 	// ---- OpenTelemetry export destinations ----
 	{name: "otel-destinations list", use: "OpenTelemetry export destinations and org telemetry storage usage", method: "GET", path: orgP + "/otel-destinations", scope: "org:admin"},
@@ -222,4 +240,32 @@ func parseOtelRange(raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("--range %q must be between 1m and 90d (e.g. 15m, 1h, 6h, 24h, 7d, 30d, 90d)", raw)
 	}
 	return dur, nil
+}
+
+func sourceMapUploadBody(in *invocation) error {
+	scratch, _ := in.body["_"].(map[string]any)
+	delete(in.body, "_")
+	fp, hasFP := scratch["file-path"].(string)
+	mf, hasMF := scratch["map-file"]
+	if hasFP != hasMF {
+		return errors.New("--file-path and --map-file must be provided together")
+	}
+	if hasMF {
+		if in.body["files"] != nil {
+			return errors.New("--files cannot be combined with --file-path / --map-file")
+		}
+		raw, err := load(mf, "map-file")
+		if err != nil {
+			return err
+		}
+		s, ok := raw.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return errors.New("--map-file is empty")
+		}
+		in.body["files"] = []any{map[string]any{"path": fp, "map": s}}
+	}
+	if in.body["files"] == nil {
+		return errors.New("provide --file-path + --map-file, or --files / --data-file")
+	}
+	return nil
 }

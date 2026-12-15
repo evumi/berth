@@ -118,6 +118,7 @@ type Service struct {
 	Build              core.Build        `json:"build"`
 	ProductionDeploy   string            `json:"production_deploy"`
 	OTel               *core.ServiceOTel `json:"otel,omitempty"`
+	ScaleToZero        *core.ScaleToZero `json:"scale_to_zero,omitempty"`
 }
 
 // Source is where the service comes from. IDs (GitHub repository, registry credential) are
@@ -216,11 +217,23 @@ func Parse(raw []byte) (*Document, error) {
 		return nil, &Error{[]string{"the document is empty"}}
 	}
 	if raw[0] != '{' {
-		var v any
-		if err := yaml.Unmarshal(raw, &v); err != nil {
+		var node yaml.Node
+		if err := yaml.Unmarshal(raw, &node); err != nil {
 			return nil, &Error{[]string{"the document is neither JSON nor YAML"}}
 		}
-		j, err := json.Marshal(normalizeYAML(v))
+		nodes := 0
+		if err := CheckYAMLNode(&node, 0, &nodes); err != nil {
+			return nil, &Error{[]string{err.Error()}}
+		}
+		var v any
+		if err := node.Decode(&v); err != nil {
+			return nil, &Error{[]string{"the document is neither JSON nor YAML"}}
+		}
+		norm, err := normalizeYAML(v, 0)
+		if err != nil {
+			return nil, &Error{[]string{err.Error()}}
+		}
+		j, err := json.Marshal(norm)
 		if err != nil {
 			return nil, &Error{[]string{"the YAML document cannot be represented as JSON"}}
 		}
@@ -256,26 +269,69 @@ func jsonMessage(err error) string {
 	return "invalid structure"
 }
 
+const (
+	maxYAMLDepth = 64
+	maxYAMLNodes = 50000
+)
+
+// CheckYAMLNode rejects deeply nested YAML, excessive node counts, and alias bombs before decoding.
+func CheckYAMLNode(n *yaml.Node, depth int, count *int) error {
+	if n == nil {
+		return nil
+	}
+	if depth > maxYAMLDepth {
+		return fmt.Errorf("YAML document exceeds maximum nesting depth (%d)", maxYAMLDepth)
+	}
+	*count++
+	if *count > maxYAMLNodes {
+		return fmt.Errorf("YAML document exceeds maximum node count (%d)", maxYAMLNodes)
+	}
+	if n.Kind == yaml.AliasNode {
+		return fmt.Errorf("YAML aliases are not allowed in import documents")
+	}
+	for _, c := range n.Content {
+		if err := CheckYAMLNode(c, depth+1, count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // normalizeYAML turns yaml.v3's map[string]any trees into JSON-encodable values.
-func normalizeYAML(v any) any {
+func normalizeYAML(v any, depth int) (any, error) {
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("YAML document exceeds maximum nesting depth (%d)", maxYAMLDepth)
+	}
 	switch t := v.(type) {
 	case map[string]any:
 		for k, x := range t {
-			t[k] = normalizeYAML(x)
+			nx, err := normalizeYAML(x, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			t[k] = nx
 		}
-		return t
+		return t, nil
 	case map[any]any:
 		m := make(map[string]any, len(t))
 		for k, x := range t {
-			m[fmt.Sprint(k)] = normalizeYAML(x)
+			nx, err := normalizeYAML(x, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			m[fmt.Sprint(k)] = nx
 		}
-		return m
+		return m, nil
 	case []any:
 		for i := range t {
-			t[i] = normalizeYAML(t[i])
+			nx, err := normalizeYAML(t[i], depth+1)
+			if err != nil {
+				return nil, err
+			}
+			t[i] = nx
 		}
 	}
-	return v
+	return v, nil
 }
 
 // Validate checks the header, references between sections and limits. Settings of each
@@ -343,6 +399,11 @@ func (d *Document) Validate() error {
 			if s.OTel != nil {
 				if _, err := core.NormalizeServiceOTel(s.OTel); err != nil {
 					add("%s.otel: %s", sf, err.Error())
+				}
+			}
+			if s.ScaleToZero != nil {
+				if _, err := core.NormalizeScaleToZero(s.ScaleToZero); err != nil {
+					add("%s.scale_to_zero: %s", sf, err.Error())
 				}
 			}
 		}

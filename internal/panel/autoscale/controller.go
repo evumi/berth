@@ -150,7 +150,7 @@ func (c *Controller) Tick(ctx context.Context) {
 	seen := map[string]bool{}
 	for i := range svcs {
 		svc := &svcs[i]
-		if svc.Autoscale == nil {
+		if svc.Autoscale == nil || svc.Sleeping {
 			continue
 		}
 		seen[svc.ID] = true

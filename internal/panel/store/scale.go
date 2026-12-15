@@ -28,6 +28,9 @@ type ScaleSystemStore interface {
 	// AutoscaledServices lists every service with autoscale set that is neither being deleted
 	// nor paused.
 	AutoscaledServices(ctx context.Context) ([]core.Service, error)
+	// ScaleToZeroServices lists every service with scale_to_zero configured that is neither
+	// being deleted nor paused.
+	ScaleToZeroServices(ctx context.Context) ([]core.Service, error)
 	PruneScaleEvents(ctx context.Context, before time.Time) error
 }
 

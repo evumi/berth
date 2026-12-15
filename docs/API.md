@@ -777,6 +777,36 @@ the caller's `deploy` scope (`service pause` is marked destructive). The applica
 (Config, Queues and Alarms) carry no management calls and have none for this either: their
 token is an environment's runtime credential, which must not be able to stop a service.
 
+### Scale-to-Zero (idle sleep and auto-wake)
+
+Stateless public `http` services (non-database, non-worker, non-static, non-stateful, no
+volumes, no embedded DuckDB, `port > 0`, `public: true`) may set `scale_to_zero` on create or
+`PATCH /orgs/{org}/services/{service}`:
+`{enabled: true, idle_minutes?: 15 (5..1440), wake_timeout_seconds?: 60 (5..180)}`.
+Service responses include `scale_to_zero`, `sleeping` (bool), `sleeping_at`, and
+`last_active_at`.
+
+When production HTTP traffic is quiet for `idle_minutes`, the panel stops the service's
+production containers and routes its domains to the panel's auto-wake handler
+(`EdgeHost.auto_wake = true`). The next request wakes the service from its last live
+deployment image with no rebuild (`trigger: "wake"`):
+- Browser requests (`Accept: text/html`) receive an auto-refreshing wake page until healthy.
+- Non-browser API/webhook callers hold the connection synchronously up to `wake_timeout_seconds`
+  (bounded to 64 concurrent waiters per service) and transparently reverse-proxy the original
+  request to the newly healthy backend (`X-Berth-Woke: 1`). Pass `X-Berth-No-Wait: 1` to skip
+  synchronous holding; timeouts or waiter saturation fall back to `503 Service Unavailable` with
+  `Retry-After: 2`.
+- Sleeping production services are skipped by autoscaling, failover, offline node moves,
+  startup restarts, and `runtime_status` unhealthy checks; late-arriving containers from
+  reconnecting nodes are swept automatically (`sweepSleeping`). Manual controls:
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/orgs/{org}/services/{service}/sleep` | member (scope `deploy`): immediately scales an eligible active Scale-to-Zero service to zero production containers → 200 `{service, containers_stopped, containers_queued, deployments_cancelled}`. Audited `service.sleep` |
+| POST | `/orgs/{org}/services/{service}/wake` | member (scope `deploy`): wakes a sleeping Scale-to-Zero service from its last live production image (no rebuild; quota-checked like a deployment) → 200 `{service, deployment?}`. Audited `service.wake` |
+
+CLI/MCP: `berth service sleep`, `berth service wake`, and `berth service update --scale-to-zero-enabled --scale-to-zero-idle-minutes --scale-to-zero-wake-timeout`.
+
 ### Deployment regions
 
 `deployment_regions` is an ordered allow-list of node regions (ARCHITECTURE §10 "Deployment
@@ -984,7 +1014,7 @@ Moves projects between organizations or panels as one file (issue #95). The file
 | Method | Path | Body / notes |
 |---|---|---|
 | POST | `/orgs/{org}/export` | member: `{project_ids?: [...], service_ids?: [...], include_values?: false, passphrase?, format?: "json"\|"yaml"}` → 200 the document as `application/json` or `application/yaml`, `Content-Disposition: attachment`, always `Cache-Control: no-store`. No IDs: every project of the org; `project_ids`: those projects; `service_ids`: only those services (with their project). An ID of another org → 404. At most 50 IDs. An export the import would refuse (over 4 MiB, e.g. many large values as base64, or over the counts below) → 422 suggesting a per-project export or one without values. Bearer tokens need `projects:read`, `services:read` and `variables:read` (the document holds service settings and variable metadata). `include_values: true` needs a member or owner (403 for viewers), bearer scope `secrets:reveal` as well, and a `passphrase` of 12–1024 characters (422 otherwise); it counts against the reveal limit (20 requests/5 min/user, shared with variable reveals) → 429 with `Retry-After`. Audited `org.exported` (scope, project ids, counts, `sealed`; never values) |
-| POST | `/orgs/{org}/import?dry_run=1` | member: `{document?: <object>, document_text?: "<JSON or YAML>", passphrase?, conflict?: "skip"\|"overwrite"\|"rename", project_id?}` → 200 plan (below); nothing is written. Bearer tokens need `projects:write`, `services:write` and `variables:write`, and `secrets:reveal` whenever the document has a `secrets` block or a `passphrase` is sent (a plan compares sealed values with stored ones). Opening an envelope counts against the reveal limit; a dry run that opened one is audited `org.import_planned` (counts and `compared_variable_ids`, the ids of the variables whose stored values were compared; never values). A key derivation that does not finish before the request ends (cancelled, or waiting for one of the two KDF slots) → 503 `unavailable`, retryable. Document up to 4 MiB; body up to 12 MiB to allow for escaping in `document_text` |
+| POST | `/orgs/{org}/import?dry_run=1` | member: `{document?: <object>, document_text?: "<JSON, YAML, TOML, or Procfile>", source_format?: "berth"\|"auto"\|"coolify"\|"dokploy"\|"caprover"\|"vercel"\|"railway"\|"render"\|"fly"\|"heroku"\|"compose"\|"docker-compose", project_name?: "<optional target project>", passphrase?, conflict?: "skip"\|"overwrite"\|"rename", project_id?}` → 200 plan (below, including detected `source_format` and conversion `warnings`); nothing is written. External platform formats (`coolify`, `dokploy`, `caprover`, `vercel`, `railway`, `render`, `fly`, `heroku`, `compose` / `docker-compose`, or `auto`) convert into the standard `BerthExport` schema, stripping plaintext env values (emitting non-leaking warnings), mapping sleep/auto-stop hints (`sleepApplication`, `auto_stop_machines`) to `scale_to_zero`, detecting database containers to suggest Berth Managed Databases, and rejecting unsafe host bind mounts, Docker sockets, `privileged`, and `network_mode: host`. Bearer tokens need `projects:write`, `services:write` and `variables:write`, and `secrets:reveal` whenever the document has a `secrets` block or a `passphrase` is sent (a plan compares sealed values with stored ones). Opening an envelope counts against the reveal limit; a dry run that opened one is audited `org.import_planned` (counts and `compared_variable_ids`, the ids of the variables whose stored values were compared; never values). A key derivation that does not finish before the request ends (cancelled, or waiting for one of the two KDF slots) → 503 `unavailable`, retryable. Document up to 4 MiB; body up to 12 MiB to allow for escaping in `document_text` |
 | POST | `/orgs/{org}/import` | same body → 200 the same shape, applied in one transaction. Audited `org.imported` (counts, policy) plus the entries the regular endpoints write, with `from: "import"`: `project.create`, `project.update`, `project.preview_copy_keys`, `project.protection`, `project.previews_closed`, `service.create`, `service.update`, `variable.set` (key, never value) and `domain.create` |
 
 The document (`apiVersion: berth.dev/v1`, `kind: BerthExport`; unknown fields are errors):
@@ -4673,7 +4703,7 @@ Project members read `GET /orgs/{org}/projects/{project}/waf`, `/waf/events`, `/
 member/owner writes use `PUT .../waf`, `POST .../waf/exclusions` and
 `DELETE .../waf/exclusions/{exclusion}`. All paths have the normal `/api/v1` prefix.
 Production/previews independently support `response_headers` (default false), enabled,
-mode, paranoia and fail_mode. The project-wide `api_compat` (default false, also for projects
+mode, paranoia, fail_mode, and `attack_mode` (`{enabled, difficulty? (14..22, default 18), ttl_minutes? (5..1440, default 30), bypass_paths?: ["/prefix"]}`). `GET/PUT .../waf` also returns `effective_attack_mode: {production, previews}`. `attack_mode` runs natively inside Berth Edge even when the platform Coraza WAF is disabled. The project-wide `api_compat` (default false, also for projects
 saved before it existed) widens two CRS allow-lists for REST APIs in block mode: methods gain
 `PUT`, `PATCH` and `DELETE` (CRS rule 911100) and request body types gain
 `application/octet-stream`, `text/plain`, `application/x-ndjson`, `application/vnd.api+json`,
@@ -4710,7 +4740,7 @@ A rule:
 
 | Method | Path | Body → result |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/waf` | `{settings, platform_enabled, max_paranoia, allow_block_mode, effective: {production, previews}, geo_available, rule_updates, rules_warning?, routes_warning?}`. `settings` gains `rules` (list), `next_rule_code` and `api_compat`. `effective.*.rules` are the enabled rules of that environment kind (codes, actions, conditions only). `geo_available`: a ready country database exists, so country rules can match. `rule_updates`: rule id → newer catalogue version of its preset (informational). `rules_warning`: the project has enabled rules and ingress nodes whose agent cannot evaluate them |
+| GET | `/orgs/{org}/projects/{project}/waf` | `{settings, platform_enabled, max_paranoia, allow_block_mode, effective: {production, previews}, effective_attack_mode?: {production, previews}, geo_available, rule_updates, rules_warning?, pow_warning?, routes_warning?}`. `settings` gains `rules` (list), `next_rule_code`, `api_compat`, and per-environment `attack_mode` (`{enabled, difficulty (14..22), ttl_minutes (5..1440), auto_trigger_rps? (0 or 10..100000), bypass_paths?}`). `effective.*.rules` are the enabled rules of that environment kind (codes, actions, conditions only). `geo_available`: a ready country database exists, so country rules can match. `rule_updates`: rule id → newer catalogue version of its preset (informational). `rules_warning` / `pow_warning`: an ingress node runs an older agent that cannot evaluate custom rules or Edge PoW yet. Cluster-wide Edge PoW counters (`pow_stats`) are exposed strictly on platform-admin `GET /platform/waf` |
 | PUT | `/orgs/{org}/projects/{project}/waf` | Merged into the stored settings as before. `rules`, when present, replaces the list: an entry whose `id` is stored keeps its `code` and `preset`; any other entry becomes a new rule with a new id and the next code. `next_rule_code` in the body is ignored. `422` invalid, `501` only for a feature the build lacks (`api_compat: true`, a rate rule). Returns the GET shape |
 | GET | `/orgs/{org}/projects/{project}/waf/presets` | `{items: [preset]}`, preset: `{id, version, category: "compat\|probes\|bots\|rate\|access\|geo", kind: "rules\|setting", action, recommended, risk: "low\|medium\|high", requires: ["rate_limit"\|"geo"\|"api_compat"], params: [{name, kind: "paths\|cidrs\|countries", required, default?}], available, unavailable_reason?, rules: [rule for the default parameters, empty when a required parameter has no default]}`. Static: no tenant data |
 | POST | `/orgs/{org}/projects/{project}/waf/presets/{preset}/apply` | `{params?: {name: [values]}, action?: "log\|block"}` → `201 {rules: [created rules]}`. Copies the preset; the rules are ordinary rules with `preset.{id,version}`. `404` unknown preset, `422` invalid or missing parameters, `409` more than 50 rules or no codes left, `501` the preset needs a feature this build lacks |
@@ -4947,6 +4977,14 @@ the OTel manager is not configured, and scope tenant reads/writes through `store
 | GET | `/orgs/{org}/errors/{issue}` | viewer (`services:read`) | Full error issue detail including culprit, normalized fingerprint, deployment bounds, sample stacktrace/attributes/trace link, 14-day hourly bucket trend, and `buckets_1d` warm daily trend buckets |
 | PATCH | `/orgs/{org}/errors/{issue}` | non-viewer (`services:write`) | `{status?: "open"\|"resolved"\|"ignored", assigned_to?: "<user_id>"\|""}` → updated issue (audited `otel.error.update`) |
 | DELETE | `/orgs/{org}/errors/{issue}` | `owner`/`admin`/`eng` (`services:write`) | `204`; deletes the error issue and its 1m/1h buckets (audited `otel.error.delete`) |
+| GET | `/orgs/{org}/services/{service}/otel/sentry-dsn` | viewer (`services:read`) | Query `environment_id?` → `{enabled, project_num?, dsn?, dsn_masked?, key_last4?, ingest_url?, environment_id?, created_at?}`; viewers and read-only (`services:read`-only) bearer tokens see only `enabled`, `project_num`, `dsn_masked`, and `key_last4`, while members/owners (or bearer tokens with `services:write`) also receive the full `dsn` (`Cache-Control: no-store`) |
+| POST | `/orgs/{org}/services/{service}/otel/sentry-dsn` | member/owner (`services:write`) | `{environment_id?}` → creates or rotates the numeric `project_num` + 32-hex public key and returns the full Sentry-compatible DSN (`Cache-Control: no-store`, audited `otel.sentry_dsn.upsert`) |
+| DELETE | `/orgs/{org}/services/{service}/otel/sentry-dsn` | member/owner (`services:write`) | Query `environment_id?` → `204`; revokes the Sentry DSN for that `(service, environment)` (audited `otel.sentry_dsn.delete`) |
+| GET | `/orgs/{org}/services/{service}/otel/sourcemaps` | viewer (`services:read`) | Query `release?` → `{items: [{id, service_id, release, deployment_id?, file_path, size_bytes, uploaded_by?, created_at}]}` |
+| POST | `/orgs/{org}/services/{service}/otel/sourcemaps` | member/owner (`services:write`) | Accepts either `application/json` `{release, deployment_id?, files: [{path, map}]}` or `multipart/form-data` (`release`, `deployment_id?`, `name?`, `file`/`files` parts, up to 12 MiB, validated Source Map v3 JSON) → `201 {items}` (audited `otel.sourcemaps.upload`) |
+| POST | `/orgs/{org}/services/{service}/sentry-compat/releases/{release}/files{/}` | member/owner (`services:write`) | `sentry-cli` / `@sentry/webpack-plugin` compatible `multipart/form-data` release file upload (`name` + `file`, up to 12 MiB, validated Source Map v3 JSON) → `201 {id, name, sha1, size, dateCreated}` (audited `otel.sourcemaps.upload`) |
+| DELETE | `/orgs/{org}/services/{service}/otel/sourcemaps/{sourcemap}` | member/owner (`services:write`) | `204`; deletes an uploaded Source Map artifact (audited `otel.sourcemaps.delete`) |
+| POST / OPTIONS | `/sentry/api/{project_num}/envelope{/}` & `/store{/}` | public (Sentry key) | Official Sentry SDK ingestion endpoints (`X-Sentry-Auth`, `?sentry_key=`, or envelope `dsn`, gzip/deflate up to `512 KiB`, IP + project rate limits, CORS enabled). Symbolicates JS/TS stacktraces via uploaded Source Maps, stores up to 15 sanitized breadcrumbs (`berth.breadcrumbs`) and browser/OS/runtime/masked-user context (`sentry.*`), and upserts into per-org `errors.db` |
 
 ## Tiered telemetry storage & cold Parquet archives
 

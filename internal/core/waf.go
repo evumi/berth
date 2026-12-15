@@ -31,11 +31,12 @@ type WAFClientIP struct {
 	TrustedCIDRs []string `json:"trusted_cidrs"`
 }
 type WAFEnvironment struct {
-	ResponseHeaders bool   `json:"response_headers"`
-	Enabled         bool   `json:"enabled"`
-	Mode            string `json:"mode"`
-	Paranoia        int    `json:"paranoia"`
-	FailMode        string `json:"fail_mode"`
+	ResponseHeaders bool           `json:"response_headers"`
+	Enabled         bool           `json:"enabled"`
+	Mode            string         `json:"mode"`
+	Paranoia        int            `json:"paranoia"`
+	FailMode        string         `json:"fail_mode"`
+	AttackMode      *WAFAttackMode `json:"attack_mode,omitempty"`
 }
 type WAFSettings struct {
 	Production       WAFEnvironment `json:"production"`
@@ -219,6 +220,11 @@ func (s WAFSettings) Validate() error {
 	for _, e := range []WAFEnvironment{s.Production, s.Previews} {
 		if e.Mode != "log" && e.Mode != "block" || e.Paranoia < 1 || e.Paranoia > 4 || e.FailMode != "inherit" && e.FailMode != "open" && e.FailMode != "closed" {
 			return wafInvalid("environment")
+		}
+		if e.AttackMode != nil {
+			if _, err := NormalizeAttackMode(e.AttackMode); err != nil {
+				return err
+			}
 		}
 	}
 	if s.AnomalyThreshold < 1 || s.AnomalyThreshold > 100 || s.BodyLimitKB < 0 || s.BodyLimitKB > 1024 {

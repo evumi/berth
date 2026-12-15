@@ -18,6 +18,11 @@ type ServicePauser interface {
 	ResumeService(ctx context.Context, orgID, serviceID, by string) (*core.Service, []core.Deployment, error)
 }
 
+type serviceSleeper interface {
+	SleepService(ctx context.Context, orgID, serviceID string) (*core.Service, *deploy.PauseReport, error)
+	WakeService(ctx context.Context, orgID, serviceID, by string) (*core.Service, *core.Deployment, error)
+}
+
 type pauseResp struct {
 	Service serviceOut `json:"service"`
 	*deploy.PauseReport
@@ -130,4 +135,69 @@ func (s *server) resumeService(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, os, "service.resume", "service:"+svc.ID, meta)
 	writeJSON(w, http.StatusOK, resumeResp{Service: outService(svc), Deployments: deps, NotStarted: notStarted})
+}
+
+type wakeServiceResp struct {
+	Service    serviceOut       `json:"service"`
+	Deployment *core.Deployment `json:"deployment,omitempty"`
+}
+
+// sleepService is POST /orgs/{org}/services/{service}/sleep (arch): scales an eligible
+// Scale-to-Zero service down to zero production containers immediately.
+func (s *server) sleepService(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	sleeper, ok := s.d.Pauser.(serviceSleeper)
+	if !ok || sleeper == nil {
+		s.writeError(w, r, unavailable("the deployment orchestrator"))
+		return
+	}
+	svc, rep, err := sleeper.SleepService(ctx, os.OrgID(), svc.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "service.sleep", "service:"+svc.ID, map[string]any{
+		"name":               svc.Name,
+		"containers_stopped": rep.ContainersStopped,
+		"containers_queued":  rep.ContainersQueued,
+	})
+	writeJSON(w, http.StatusOK, pauseResp{Service: outService(svc), PauseReport: rep})
+}
+
+// wakeService is POST /orgs/{org}/services/{service}/wake (arch): wakes a sleeping
+// Scale-to-Zero service using the image of its last live production deployment.
+func (s *server) wakeService(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	sleeper, ok := s.d.Pauser.(serviceSleeper)
+	if !ok || sleeper == nil {
+		s.writeError(w, r, unavailable("the deployment orchestrator"))
+		return
+	}
+	if err := s.checkDeployQuota(ctx, os, svc.ID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	svc, dep, err := sleeper.WakeService(ctx, os.OrgID(), svc.ID, s.user(r).ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	meta := map[string]any{"name": svc.Name}
+	if dep != nil {
+		meta["deployment_id"] = dep.ID
+	}
+	s.audit(r, os, "service.wake", "service:"+svc.ID, meta)
+	writeJSON(w, http.StatusOK, wakeServiceResp{Service: outService(svc), Deployment: dep})
 }

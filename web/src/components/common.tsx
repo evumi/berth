@@ -62,10 +62,13 @@ export function Dot({ tone, pulse, className }: { tone: Tone; pulse?: boolean; c
   )
 }
 
-export function DeployStatusBadge({ status, runtimeStatus, paused, className, size }: { runtimeStatus?: ServiceEnvStatus['runtime_status']; status: StatusKey | 'none'; /** The service is paused: that is its status, whatever its last deployment was. */ paused?: boolean; className?: string; size?: 'md' | 'lg' }) {
+export function DeployStatusBadge({ status, runtimeStatus, paused, sleeping, className, size }: { runtimeStatus?: ServiceEnvStatus['runtime_status']; status: StatusKey | 'none'; /** The service is paused: that is its status, whatever its last deployment was. */ paused?: boolean; /** True while a Scale-to-Zero service has scaled production to zero. */ sleeping?: boolean; className?: string; size?: 'md' | 'lg' }) {
   const t = useT()
   if (paused) {
     return <Tooltip content={t.settings.pausedHelp}><StatusPill tone="sleeping" size={size} className={className} data-testid="service-paused">{t.settings.paused}</StatusPill></Tooltip>
+  }
+  if (sleeping) {
+    return <StatusPill tone="sleeping" size={size} className={className} data-testid="service-sleeping">{t.envStatus.sleeping}</StatusPill>
   }
   if (runtimeStatus) {
     return <Tooltip content={t.runtimeStatusHelp}><StatusPill tone={runtimeStatus === 'unhealthy' ? 'failed' : 'pending'} size={size} className={className}>{t.runtimeStatus[runtimeStatus]}</StatusPill></Tooltip>

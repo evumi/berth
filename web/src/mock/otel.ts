@@ -12,7 +12,9 @@ import {
   type OTelOrgStorage,
   type OTelPlatformSettings,
   type OTelRedResponse,
+  type OTelSentryDSNView,
   type OTelServiceMapEdge,
+  type OTelSourceMapMeta,
   type OTelSpan,
   type OTelTraceDetail,
   type OTelTraceSummary,
@@ -25,6 +27,7 @@ type Hooks = {
   json: (status: number, body: unknown) => Response
   err: (status: number, code: string, message: string, field?: string) => Response
   flag: (name: string, fallback: string) => string
+  role?: () => string
 }
 
 let platformSettings: OTelPlatformSettings = {
@@ -636,7 +639,7 @@ function filterTraces(records: MockTraceRecord[], url: URL, scope: { project?: s
     .map((r) => r.summary)
 }
 
-export function installOTelMock({ on, json, err, flag }: Hooks) {
+export function installOTelMock({ on, json, err, flag, role }: Hooks) {
   if (flag('otel', 'on') === 'off') {
     platformSettings = { ...platformSettings, enabled: false }
   }
@@ -1127,7 +1130,20 @@ export function installOTelMock({ on, json, err, flag }: Hooks) {
           "TypeError: Cannot read properties of undefined (reading 'currency')\n" +
           '    at formatPrice (src/checkout/summary.tsx:27:19)\n' +
           '    at CheckoutPage (src/routes/checkout.tsx:104:12)',
-        sample_attrs: { 'http.request.method': 'POST', 'http.route': '/checkout' },
+        sample_attrs: {
+          'http.request.method': 'POST',
+          'http.route': '/checkout',
+          'berth.ingest': 'sentry',
+          'sentry.browser': 'Chrome 131',
+          'sentry.os': 'macOS 15.1',
+          'sentry.user': 'u***@harbor.example',
+          'berth.breadcrumbs': JSON.stringify([
+            { ts: F.ago(60 * 20 + 2), type: 'navigation', cat: 'navigation', lvl: 'info', msg: '/cart -> /checkout' },
+            { ts: F.ago(60 * 20 + 1), type: 'http', cat: 'fetch', lvl: 'info', data: { method: 'GET', url: 'https://api.harbor.example/v1/cart', status_code: 200 } },
+            { ts: F.ago(60 * 20), type: 'user', cat: 'ui.click', lvl: 'info', msg: 'button#confirm-order[data-testid="checkout-submit"]' },
+            { ts: F.ago(60 * 20), type: 'http', cat: 'fetch', lvl: 'warning', msg: 'POST /checkout returned empty pricing payload', data: { method: 'POST', url: 'https://shop.harbor.example/checkout', status_code: 500 } },
+          ]),
+        },
         buckets: last24(b14Null),
         buckets_1h: b14Null,
       },
@@ -1258,6 +1274,166 @@ export function installOTelMock({ on, json, err, flag }: Hooks) {
     const list = seedIssues(m[1]!)
     const idx = list.findIndex((x) => x.id === m[2])
     if (idx < 0) return err(404, 'not_found', 'error issue not found')
+    list.splice(idx, 1)
+    return new Response(null, { status: 204 })
+  })
+
+  // ---------- Sentry-compatible DSN & Source Map mock ----------
+  const isViewer = () => (role?.() ?? 'owner') === 'viewer'
+  const sentryKeys = new Map<string, OTelSentryDSNView>()
+  let sentryProjectNum = 1042
+  const makeSentryView = (envId: string, pub: string, num: number, createdAt: string): OTelSentryDSNView => {
+    const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://panel.berth.example'
+    const parsed = new URL(origin)
+    const dsn = `${parsed.protocol}//${pub}@${parsed.host}/api/v1/sentry/${num}`
+    const last4 = pub.slice(-4)
+    const dsn_masked = `${parsed.protocol}//****${last4}@${parsed.host}/api/v1/sentry/${num}`
+    return {
+      enabled: true,
+      project_num: num,
+      dsn,
+      dsn_masked,
+      key_last4: last4,
+      ingest_url: `${origin}/api/v1/sentry/${num}/envelope/`,
+      environment_id: envId,
+      created_at: createdAt,
+    }
+  }
+  // Seed one active Sentry DSN on svc_web so the Sentry tab & Source Maps render richly out of the box.
+  sentryKeys.set('org_harbor:svc_web:env_shop_prod', makeSentryView('env_shop_prod', 'b84f19c2e6a140d9a77e31c09d42f8a1', 1001, F.ago(60 * 24 * 3)))
+
+  const sourceMapsByKey = new Map<string, OTelSourceMapMeta[]>()
+  let smSeq = 1
+  const seedSourceMaps = (org: string, serviceId: string): OTelSourceMapMeta[] => {
+    const k = `${org}:${serviceId}`
+    let items = sourceMapsByKey.get(k)
+    if (items) return items
+    items =
+      org === 'org_harbor' && serviceId === 'svc_web'
+        ? [
+            {
+              id: 'sm_mock_web_1',
+              service_id: 'svc_web',
+              release: 'dep_web_21',
+              deployment_id: 'dep_web_21',
+              file_path: 'assets/checkout-C4d81a.js',
+              size_bytes: 148_920,
+              uploaded_by: 'usr_chen',
+              created_at: F.ago(60 * 18),
+            },
+            {
+              id: 'sm_mock_web_2',
+              service_id: 'svc_web',
+              release: 'dep_web_21',
+              deployment_id: 'dep_web_21',
+              file_path: 'assets/main-91b0ef.js',
+              size_bytes: 312_400,
+              uploaded_by: 'usr_chen',
+              created_at: F.ago(60 * 18),
+            },
+          ]
+        : []
+    sourceMapsByKey.set(k, items)
+    return items
+  }
+
+  const findServiceAndEnv = (org: string, serviceId: string, envParam: string) => {
+    const svc = F.services.find((s) => s.id === serviceId && F.projects.some((p) => p.id === s.project_id && p.org_id === org))
+    if (!svc) return null
+    const env = resolveEnv(svc.project_id, envParam)
+    if (!env) return null
+    return { svc, env }
+  }
+
+  on('GET', '/orgs/:org/services/:service/otel/sentry-dsn', (m, _b, url) => {
+    const found = findServiceAndEnv(m[1]!, m[2]!, url.searchParams.get('environment_id') || '')
+    if (!found) return err(404, 'not_found', 'service not found')
+    const key = `${m[1]}:${found.svc.id}:${found.env.id}`
+    const cur = sentryKeys.get(key)
+    if (!cur) return json(200, { enabled: false })
+    if (isViewer()) {
+      const { dsn: _hidden, ...masked } = cur
+      return json(200, masked)
+    }
+    return json(200, cur)
+  })
+
+  on('POST', '/orgs/:org/services/:service/otel/sentry-dsn', (m, body, url) => {
+    if (isViewer()) return err(403, 'forbidden', 'member role required')
+    const found = findServiceAndEnv(m[1]!, m[2]!, String(body?.environment_id || url.searchParams.get('environment_id') || ''))
+    if (!found) return err(404, 'not_found', 'service not found')
+    const key = `${m[1]}:${found.svc.id}:${found.env.id}`
+    const prev = sentryKeys.get(key)
+    const num = prev?.project_num ?? ++sentryProjectNum
+    const pub = Array.from({ length: 32 }, (_, i) => ((Date.now() + i * 7919 + num * 31) % 16).toString(16)).join('')
+    const view = makeSentryView(found.env.id, pub, num, new Date().toISOString())
+    sentryKeys.set(key, view)
+    return json(200, view)
+  })
+
+  on('DELETE', '/orgs/:org/services/:service/otel/sentry-dsn', (m, _b, url) => {
+    if (isViewer()) return err(403, 'forbidden', 'member role required')
+    const found = findServiceAndEnv(m[1]!, m[2]!, url.searchParams.get('environment_id') || '')
+    if (!found) return err(404, 'not_found', 'service not found')
+    sentryKeys.delete(`${m[1]}:${found.svc.id}:${found.env.id}`)
+    return new Response(null, { status: 204 })
+  })
+
+  on('GET', '/orgs/:org/services/:service/otel/sourcemaps', (m, _b, url) => {
+    const svc = F.services.find((s) => s.id === m[2] && F.projects.some((p) => p.id === s.project_id && p.org_id === m[1]))
+    if (!svc) return err(404, 'not_found', 'service not found')
+    const releaseFilter = (url.searchParams.get('release') || '').trim()
+    const items = seedSourceMaps(m[1]!, svc.id).filter((it) => !releaseFilter || it.release === releaseFilter)
+    return json(200, { items })
+  })
+
+  on('POST', '/orgs/:org/services/:service/otel/sourcemaps', (m, body) => {
+    if (isViewer()) return err(403, 'forbidden', 'member role required')
+    const svc = F.services.find((s) => s.id === m[2] && F.projects.some((p) => p.id === s.project_id && p.org_id === m[1]))
+    if (!svc) return err(404, 'not_found', 'service not found')
+    const release = String(body?.release || '').trim()
+    const files: { path?: string; map?: string }[] = Array.isArray(body?.files) ? body.files : []
+    if (!release) return err(422, 'invalid', 'release is required', 'release')
+    if (files.length === 0) return err(422, 'invalid', 'at least one source map file is required', 'files')
+    const list = seedSourceMaps(m[1]!, svc.id)
+    const created: OTelSourceMapMeta[] = []
+    for (const f of files) {
+      const fp = String(f.path || '').trim()
+      const raw = String(f.map || '')
+      if (!fp) return err(422, 'invalid', 'file path is required', 'files')
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed?.version !== 3 || typeof parsed?.mappings !== 'string') {
+          return err(422, 'invalid', `invalid source map v3 JSON for ${fp}`, 'files')
+        }
+      } catch {
+        return err(422, 'invalid', `invalid source map JSON for ${fp}`, 'files')
+      }
+      const existingIdx = list.findIndex((x) => x.release === release && x.file_path === fp)
+      const meta: OTelSourceMapMeta = {
+        id: existingIdx >= 0 ? list[existingIdx]!.id : `sm_mock_${++smSeq}`,
+        service_id: svc.id,
+        release,
+        deployment_id: body?.deployment_id ? String(body.deployment_id) : undefined,
+        file_path: fp,
+        size_bytes: new TextEncoder().encode(raw).length,
+        uploaded_by: 'usr_chen',
+        created_at: new Date().toISOString(),
+      }
+      if (existingIdx >= 0) list[existingIdx] = meta
+      else list.unshift(meta)
+      created.push(meta)
+    }
+    return json(201, { items: created })
+  })
+
+  on('DELETE', '/orgs/:org/services/:service/otel/sourcemaps/:sourcemap', (m) => {
+    if (isViewer()) return err(403, 'forbidden', 'member role required')
+    const svc = F.services.find((s) => s.id === m[2] && F.projects.some((p) => p.id === s.project_id && p.org_id === m[1]))
+    if (!svc) return err(404, 'not_found', 'service not found')
+    const list = seedSourceMaps(m[1]!, svc.id)
+    const idx = list.findIndex((x) => x.id === m[3])
+    if (idx < 0) return err(404, 'not_found', 'source map not found')
     list.splice(idx, 1)
     return new Response(null, { status: 204 })
   })

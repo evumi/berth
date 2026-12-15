@@ -102,6 +102,23 @@ func (s *systemStore) AutoscaledServices(ctx context.Context) ([]core.Service, e
 	return out, rows.Err()
 }
 
+func (s *systemStore) ScaleToZeroServices(ctx context.Context) ([]core.Service, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+serviceSelect+` FROM services WHERE (scale_to_zero <> '' OR sleeping_at <> 0) AND deleting_at = 0 AND paused_at = 0 ORDER BY org_id, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Service
+	for rows.Next() {
+		v, err := scanService(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
 func (s *systemStore) PruneScaleEvents(ctx context.Context, before time.Time) error {
 	_, err := s.d.q.ExecContext(ctx, `DELETE FROM scale_events WHERE at < ?`, ts(before))
 	return err
