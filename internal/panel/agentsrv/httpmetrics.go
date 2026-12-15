@@ -239,32 +239,86 @@ func (m *metricsAgg) flushHTTP(ctx context.Context, now time.Time, all bool) err
 	}
 	var errs []error
 	// A service deleted after the domain snapshot may lose its own samples, never another
-	// service's batch. Each scoped write remains atomic and independently retryable.
+	// service's batch. With telemetryStore enabled, validate each (service, environment) once
+	// with cached lookups and persist all valid metrics for an org in one transaction.
 	ts := m.telemetryStore()
-	for t, ps := range byTarget {
-		var err error
-		if ts != nil {
-			os := m.st.Org(t.org)
-			svc, serr := os.Service(ctx, t.service)
-			env, eerr := os.Environment(ctx, t.environment)
-			switch {
-			case serr != nil:
-				err = serr
-			case eerr != nil:
-				err = eerr
-			case svc.ProjectID != env.ProjectID:
-				err = core.ErrNotFound
-			default:
-				if slug, oerr := m.orgSlug(ctx, t.org); oerr != nil {
-					err = oerr
-				} else {
-					err = ts.PutHTTPMetrics(ctx, t.org, slug, ps)
+	if ts != nil {
+		byOrg := map[string][]target{}
+		for t := range byTarget {
+			byOrg[t.org] = append(byOrg[t.org], t)
+		}
+		type svcLookup struct {
+			svc *core.Service
+			err error
+		}
+		type envLookup struct {
+			env *core.Environment
+			err error
+		}
+		for orgID, targets := range byOrg {
+			slug, oerr := m.orgSlug(ctx, orgID)
+			if oerr != nil {
+				if !errors.Is(oerr, core.ErrNotFound) {
+					errs = append(errs, oerr)
+					for _, t := range targets {
+						m.retryHTTP(keys[t], now)
+					}
+				}
+				continue
+			}
+			os := m.st.Org(orgID)
+			svcCache := make(map[string]svcLookup, len(targets))
+			envCache := make(map[string]envLookup, len(targets))
+			var orgMetrics []store.HTTPMetric
+			orgKeys := map[httpKey]*store.HTTPMetric{}
+
+			for _, t := range targets {
+				sl, ok := svcCache[t.service]
+				if !ok {
+					svc, serr := os.Service(ctx, t.service)
+					sl = svcLookup{svc: svc, err: serr}
+					svcCache[t.service] = sl
+				}
+				el, ok := envCache[t.environment]
+				if !ok {
+					env, eerr := os.Environment(ctx, t.environment)
+					el = envLookup{env: env, err: eerr}
+					envCache[t.environment] = el
+				}
+				var verr error
+				switch {
+				case sl.err != nil:
+					verr = sl.err
+				case el.err != nil:
+					verr = el.err
+				case sl.svc.ProjectID != el.env.ProjectID:
+					verr = core.ErrNotFound
+				}
+				if verr != nil {
+					if !errors.Is(verr, core.ErrNotFound) {
+						m.retryHTTP(keys[t], now)
+						errs = append(errs, verr)
+					}
+					continue
+				}
+				orgMetrics = append(orgMetrics, byTarget[t]...)
+				for k, p := range keys[t] {
+					orgKeys[k] = p
 				}
 			}
-		} else {
-			err = m.st.Org(t.org).PutHTTPMetrics(ctx, ps)
+			if len(orgMetrics) == 0 {
+				continue
+			}
+			if err := ts.PutHTTPMetrics(ctx, orgID, slug, orgMetrics); err != nil && !errors.Is(err, core.ErrNotFound) {
+				m.retryHTTP(orgKeys, now)
+				errs = append(errs, err)
+			}
 		}
-		if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return errors.Join(errs...)
+	}
+
+	for t, ps := range byTarget {
+		if err := m.st.Org(t.org).PutHTTPMetrics(ctx, ps); err != nil && !errors.Is(err, core.ErrNotFound) {
 			m.retryHTTP(keys[t], now)
 			errs = append(errs, err)
 		}

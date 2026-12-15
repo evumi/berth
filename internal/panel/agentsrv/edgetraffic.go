@@ -260,35 +260,110 @@ func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 
 	ts := m.telemetryStore()
 	var errs []error
+	if ts != nil {
+		// Batch all validated (service, environment) targets within the same org into a single
+		// SQLite transaction while caching org/service/env lookups across targets and isolating
+		// deleted services/environments so they never drop healthy siblings.
+		type orgBatch struct {
+			targets []target
+		}
+		byOrg := map[string]*orgBatch{}
+		for t := range byTarget {
+			ob := byOrg[t.org]
+			if ob == nil {
+				ob = &orgBatch{}
+				byOrg[t.org] = ob
+			}
+			ob.targets = append(ob.targets, t)
+		}
+		type svcLookup struct {
+			svc *core.Service
+			err error
+		}
+		type envLookup struct {
+			env *core.Environment
+			err error
+		}
+		for orgID, ob := range byOrg {
+			slug, oerr := m.orgSlug(ctx, orgID)
+			if oerr != nil {
+				if !errors.Is(oerr, core.ErrNotFound) {
+					errs = append(errs, oerr)
+					for _, t := range ob.targets {
+						m.restoreEdgeTraffic(keysByTarget[t])
+					}
+				}
+				continue
+			}
+			os := m.st.Org(orgID)
+			svcCache := make(map[string]svcLookup, len(ob.targets))
+			envCache := make(map[string]envLookup, len(ob.targets))
+			var orgBuckets []core.EdgeTrafficBucket
+			orgKeys := map[edgeTrafficAggKey]core.EdgeTrafficBucket{}
+
+			for _, t := range ob.targets {
+				sl, ok := svcCache[t.svc]
+				if !ok {
+					svc, serr := os.Service(ctx, t.svc)
+					sl = svcLookup{svc: svc, err: serr}
+					svcCache[t.svc] = sl
+				}
+				el, ok := envCache[t.env]
+				if !ok {
+					env, eerr := os.Environment(ctx, t.env)
+					el = envLookup{env: env, err: eerr}
+					envCache[t.env] = el
+				}
+				var verr error
+				switch {
+				case sl.err != nil:
+					verr = sl.err
+				case el.err != nil:
+					verr = el.err
+				case sl.svc.ProjectID != el.env.ProjectID:
+					verr = core.ErrNotFound
+				}
+				if verr != nil {
+					if !errors.Is(verr, core.ErrNotFound) {
+						errs = append(errs, verr)
+						m.restoreEdgeTraffic(keysByTarget[t])
+					}
+					continue
+				}
+				for _, b := range byTarget[t] {
+					orgBuckets = append(orgBuckets, b)
+				}
+				for k, b := range keysByTarget[t] {
+					orgKeys[k] = b
+				}
+			}
+			if len(orgBuckets) == 0 {
+				continue
+			}
+			sort.Slice(orgBuckets, func(i, j int) bool {
+				if orgBuckets[i].ServiceID != orgBuckets[j].ServiceID {
+					return orgBuckets[i].ServiceID < orgBuckets[j].ServiceID
+				}
+				if orgBuckets[i].EnvironmentID != orgBuckets[j].EnvironmentID {
+					return orgBuckets[i].EnvironmentID < orgBuckets[j].EnvironmentID
+				}
+				return orgBuckets[i].Hour.Before(orgBuckets[j].Hour)
+			})
+			if err := ts.MergeEdgeTraffic(ctx, orgID, slug, orgBuckets); err != nil && !errors.Is(err, core.ErrNotFound) {
+				errs = append(errs, err)
+				m.restoreEdgeTraffic(orgKeys)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
 	for t, byHour := range byTarget {
 		buckets := make([]core.EdgeTrafficBucket, 0, len(byHour))
 		for _, b := range byHour {
 			buckets = append(buckets, b)
 		}
 		sort.Slice(buckets, func(i, j int) bool { return buckets[i].Hour.Before(buckets[j].Hour) })
-		var err error
-		if ts != nil {
-			os := m.st.Org(t.org)
-			svc, serr := os.Service(ctx, t.svc)
-			env, eerr := os.Environment(ctx, t.env)
-			switch {
-			case serr != nil:
-				err = serr
-			case eerr != nil:
-				err = eerr
-			case svc.ProjectID != env.ProjectID:
-				err = core.ErrNotFound
-			default:
-				if slug, oerr := m.orgSlug(ctx, t.org); oerr != nil {
-					err = oerr
-				} else {
-					err = ts.MergeEdgeTraffic(ctx, t.org, slug, buckets)
-				}
-			}
-		} else {
-			err = m.st.Org(t.org).MergeEdgeTraffic(ctx, buckets)
-		}
-		if err != nil && !errors.Is(err, core.ErrNotFound) {
+		if err := m.st.Org(t.org).MergeEdgeTraffic(ctx, buckets); err != nil && !errors.Is(err, core.ErrNotFound) {
 			errs = append(errs, err)
 			m.restoreEdgeTraffic(keysByTarget[t])
 		}

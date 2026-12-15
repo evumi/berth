@@ -66,6 +66,8 @@ type Manager struct {
 
 	keyMu   sync.Mutex
 	dataKey []byte
+
+	plainCache *plainParquetCache
 }
 
 // New creates a coldarchive Manager.
@@ -82,9 +84,10 @@ func New(cfg Config) *Manager {
 		}
 	}
 	return &Manager{
-		cfg:      cfg,
-		orgLocks: map[string]*orgLockEntry{},
-		grants:   map[string]*pendingUploadGrant{},
+		cfg:        cfg,
+		orgLocks:   map[string]*orgLockEntry{},
+		grants:     map[string]*pendingUploadGrant{},
+		plainCache: newPlainParquetCache(defaultPlainCacheMaxBytes, defaultPlainCacheMaxEntries),
 	}
 }
 
@@ -302,6 +305,7 @@ func (m *Manager) DeleteOrgCold(ctx context.Context, orgSlug string) error {
 			}
 		}
 	}
+	m.plainCache.evictOrg(orgSlug)
 	return os.RemoveAll(orgDir)
 }
 
@@ -619,6 +623,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 					continue
 				}
 			}
+			m.plainCache.evictPart(orgSlug, p.Dataset, p.DayUTC, p.Part)
 			dirty = true
 			continue
 		}
@@ -1025,9 +1030,34 @@ func (m *Manager) cleanupStaleTmp(now time.Time) {
 			}
 		}
 	}
+	cacheDir := filepath.Join(m.cfg.DataDir, "archive", ".cache")
+	if entries, err := os.ReadDir(cacheDir); err == nil {
+		for _, e := range entries {
+			if m.plainCache.isTracked(e.Name()) {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Before(cutoff) {
+				_ = os.RemoveAll(filepath.Join(cacheDir, e.Name()))
+			}
+		}
+	}
 }
 
 func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string, p core.ColdArchivePartition) (io.ReadCloser, error) {
+	return m.openPartitionReaderWithRemote(ctx, orgID, orgSlug, p, nil, nil)
+}
+
+func (m *Manager) openPartitionReaderWithRemote(
+	ctx context.Context,
+	orgID, orgSlug string,
+	p core.ColdArchivePartition,
+	cfg *core.TelemetryPlatform,
+	getRemote func() (Remote, error),
+) (io.ReadCloser, error) {
 	if err := validatePartitionMeta(p, orgID, orgSlug); err != nil {
 		return nil, err
 	}
@@ -1040,16 +1070,32 @@ func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string
 			return f, nil
 		}
 	}
-	if p.RemoteSynced && p.RemoteKey != "" && m.cfg.Telemetry != nil {
-		cfg, err := m.cfg.Telemetry.Settings(ctx)
-		if err != nil {
-			return nil, err
+	if p.RemoteSynced && p.RemoteKey != "" {
+		var resolvedCfg core.TelemetryPlatform
+		if cfg != nil {
+			resolvedCfg = *cfg
+		} else if m.cfg.Telemetry != nil {
+			c, err := m.cfg.Telemetry.Settings(ctx)
+			if err != nil {
+				return nil, err
+			}
+			resolvedCfg = c
+		} else {
+			return nil, core.ErrNotFound
 		}
-		wantKey := partitionRemoteKey(cfg.ColdArchive.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
+		wantKey := partitionRemoteKey(resolvedCfg.ColdArchive.S3.Prefix, orgSlug, p.Dataset, p.DayUTC, p.Part)
 		if p.RemoteKey != wantKey {
 			return nil, fmt.Errorf("cold archive partition remote_key mismatch: %w", core.ErrConflict)
 		}
-		remote, err := m.openRemote(ctx, cfg)
+		var (
+			remote Remote
+			err    error
+		)
+		if getRemote != nil {
+			remote, err = getRemote()
+		} else {
+			remote, err = m.openRemote(ctx, resolvedCfg)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1061,86 +1107,181 @@ func (m *Manager) openPartitionReader(ctx context.Context, orgID, orgSlug string
 	return nil, core.ErrNotFound
 }
 
-// materializePlainParquet writes a decrypted temporary Parquet file under <DataDir>/archive/.tmp
-// directly (1 temp file, avoiding double rewrite during PendingPurges) for single-day lookups,
-// whose callers already filter rows with pm.
-func (m *Manager) materializePlainParquet(ctx context.Context, orgID, orgSlug, dataset, dayUTC, partName string) (string, func(), error) {
-	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
-		return "", nil, err
+// lookupSession caches settings, root encryption key, and remote S3 handle across all parts
+// scanned during a single-day lookup so multi-part days never reload manifest.json or open a
+// new S3 client on every part.
+type lookupSession struct {
+	m            *Manager
+	orgID        string
+	orgSlug      string
+	cfgLoaded    bool
+	cfg          core.TelemetryPlatform
+	remoteTried  bool
+	remote       Remote
+	remoteErr    error
+	rootKey      []byte
+	rootKeyReady bool
+}
+
+func (m *Manager) newLookupSession(orgID, orgSlug string) *lookupSession {
+	return &lookupSession{m: m, orgID: orgID, orgSlug: orgSlug}
+}
+
+func (s *lookupSession) close() {
+	if len(s.rootKey) > 0 {
+		clear(s.rootKey)
+		s.rootKey = nil
 	}
-	if err := ValidateDataset(dataset); err != nil {
-		return "", nil, err
-	}
-	if _, err := ValidateDayUTC(dayUTC); err != nil {
-		return "", nil, err
-	}
-	if partName != "" {
-		if err := ValidatePartName(partName); err != nil {
-			return "", nil, err
+}
+
+func (s *lookupSession) ensureCfg(ctx context.Context) (*core.TelemetryPlatform, error) {
+	if !s.cfgLoaded {
+		if s.m.cfg.Telemetry != nil {
+			c, err := s.m.cfg.Telemetry.Settings(ctx)
+			if err != nil {
+				return nil, err
+			}
+			s.cfg = c
+		} else {
+			s.cfg = core.DefaultTelemetryPlatform()
 		}
+		s.cfgLoaded = true
 	}
-	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
-	if err != nil {
-		return "", nil, err
-	}
-	var target *core.ColdArchivePartition
-	for i := range mf.Partitions {
-		p := &mf.Partitions[i]
-		if p.Dataset == dataset && p.DayUTC == dayUTC && (partName == "" || p.Part == partName) {
-			target = p
-			break
+	return &s.cfg, nil
+}
+
+func (s *lookupSession) ensureRemote(ctx context.Context) (Remote, error) {
+	if !s.remoteTried {
+		s.remoteTried = true
+		cfg, err := s.ensureCfg(ctx)
+		if err != nil {
+			s.remoteErr = err
+			return nil, err
 		}
+		s.remote, s.remoteErr = s.m.openRemote(ctx, *cfg)
 	}
-	if target == nil {
-		return "", nil, core.ErrNotFound
+	return s.remote, s.remoteErr
+}
+
+func (s *lookupSession) ensureRootKey(ctx context.Context) ([]byte, error) {
+	if !s.rootKeyReady {
+		rk, err := s.m.ensureDataKey(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		s.rootKey = rk
+		s.rootKeyReady = true
+	}
+	return s.rootKey, nil
+}
+
+// materializePartPlain returns a readable plaintext Parquet path for a single manifest entry,
+// using the bounded decrypted partition cache when possible and reusing s's settings, key, and
+// remote handle across parts.
+func (s *lookupSession) materializePartPlain(ctx context.Context, target core.ColdArchivePartition) (string, func(), error) {
+	if err := validatePartitionMeta(target, s.orgID, s.orgSlug); err != nil {
+		return "", nil, err
 	}
 	if target.SizeBytes > maxExportPartitionBytes {
 		return "", nil, fmt.Errorf("cold archive partition exceeds %d byte limit: %w", maxExportPartitionBytes, core.ErrInvalid)
 	}
-	var partKey []byte
-	if target.Encrypted {
-		rootKey, err := m.ensureDataKey(ctx, false)
-		if err != nil {
+	archiveRoot := filepath.Join(s.m.cfg.DataDir, "archive")
+	// Fast path: local plaintext partition already on disk can be read directly.
+	if !target.Encrypted && target.LocalPresent {
+		lp := partitionLocalPath(s.m.cfg.DataDir, s.orgSlug, target.Dataset, target.DayUTC, target.Part)
+		if err := rejectSymlinkComponents(archiveRoot, lp); err != nil {
 			return "", nil, err
 		}
-		partKey = derivePartitionKey(rootKey, target.OrgID, target.Dataset, target.DayUTC, target.Part)
-		clear(rootKey)
-		defer clear(partKey)
-	}
-	src, err := m.openPartitionReader(ctx, orgID, orgSlug, *target)
-	if err != nil {
-		return "", nil, err
-	}
-	defer src.Close()
-
-	dir, err := m.ensureTmpDir()
-	if err != nil {
-		return "", nil, err
-	}
-	tmp, err := os.CreateTemp(dir, "lookup-*.parquet")
-	if err != nil {
-		return "", nil, err
-	}
-	tmpPath := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpPath) }
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", nil, err
-	}
-	copyErr := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, tmp)
-	cerr := tmp.Close()
-	if copyErr != nil || cerr != nil {
-		cleanup()
-		if copyErr != nil {
-			return "", nil, copyErr
+		if st, err := os.Lstat(lp); err == nil && st.Mode().IsRegular() && st.Size() <= maxExportPartitionBytes && (target.SizeBytes <= 0 || st.Size() == target.SizeBytes) {
+			return lp, func() {}, nil
 		}
-		return "", nil, cerr
+	}
+
+	fillPlain := func(dstPath string) error {
+		var partKey []byte
+		if target.Encrypted {
+			rk, err := s.ensureRootKey(ctx)
+			if err != nil {
+				return err
+			}
+			partKey = derivePartitionKey(rk, target.OrgID, target.Dataset, target.DayUTC, target.Part)
+			defer clear(partKey)
+		}
+		var cfgPtr *core.TelemetryPlatform
+		var getRemote func() (Remote, error)
+		if target.RemoteSynced && target.RemoteKey != "" && !target.LocalPresent {
+			var err error
+			cfgPtr, err = s.ensureCfg(ctx)
+			if err != nil {
+				return err
+			}
+			getRemote = func() (Remote, error) { return s.ensureRemote(ctx) }
+		} else if target.RemoteSynced && target.RemoteKey != "" {
+			getRemote = func() (Remote, error) { return s.ensureRemote(ctx) }
+			if s.m.cfg.Telemetry != nil {
+				if c, err := s.ensureCfg(ctx); err == nil {
+					cfgPtr = c
+				}
+			}
+		}
+		src, err := s.m.openPartitionReaderWithRemote(ctx, s.orgID, s.orgSlug, target, cfgPtr, getRemote)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		copyErr := copyAndVerifyStream(src, target.SHA256, target.Encrypted, partKey, out)
+		cerr := out.Close()
+		if copyErr != nil {
+			_ = os.Remove(dstPath)
+			return copyErr
+		}
+		if cerr != nil {
+			_ = os.Remove(dstPath)
+			return cerr
+		}
+		return nil
+	}
+
+	// Reuse bounded decrypted partition cache so repeated lookups/queries skip re-decrypt & S3 GET.
+	if target.SHA256 != "" && target.SizeBytes <= s.m.plainCache.maxBytes {
+		if cacheDir, err := s.m.ensureCacheDir(); err == nil && cacheDir != "" {
+			key := plainCacheKey{
+				orgID:   target.OrgID,
+				orgSlug: s.orgSlug,
+				dataset: target.Dataset,
+				dayUTC:  target.DayUTC,
+				part:    target.Part,
+				sha256:  target.SHA256,
+			}
+			if cachedPath, ok, err := s.m.plainCache.getOrFill(ctx, cacheDir, key, fillPlain); err != nil {
+				return "", nil, err
+			} else if ok {
+				return cachedPath, func() {}, nil
+			}
+		}
+	}
+
+	dir, err := s.m.ensureTmpDir()
+	if err != nil {
+		return "", nil, err
+	}
+	tmpPath, err := allocatePrivateTempPath(dir, "lookup-*.parquet")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := fillPlain(tmpPath); err != nil {
+		cleanup()
+		return "", nil, err
 	}
 	return tmpPath, cleanup, nil
 }
 
-func (m *Manager) dayParts(orgID, orgSlug, dataset, dayUTC string) ([]string, purgeMatcher, error) {
+func (m *Manager) dayPartEntries(orgID, orgSlug, dataset, dayUTC string) ([]core.ColdArchivePartition, purgeMatcher, error) {
 	if err := telemetry.ValidateOrgSlug(orgSlug); err != nil {
 		return nil, purgeMatcher{}, err
 	}
@@ -1154,10 +1295,10 @@ func (m *Manager) dayParts(orgID, orgSlug, dataset, dayUTC string) ([]string, pu
 	if err != nil {
 		return nil, purgeMatcher{}, err
 	}
-	var parts []string
+	var parts []core.ColdArchivePartition
 	for _, p := range mf.Partitions {
 		if p.Dataset == dataset && p.DayUTC == dayUTC {
-			parts = append(parts, p.Part)
+			parts = append(parts, p)
 		}
 	}
 	if len(parts) == 0 {
@@ -1174,18 +1315,20 @@ func (m *Manager) LookupTrace(ctx context.Context, orgID, orgSlug, dayUTC, trace
 	if traceID == "" && requestID == "" {
 		return nil, fmt.Errorf("trace_id or request_id is required: %w", core.ErrInvalid)
 	}
-	parts, pm, err := m.dayParts(orgID, orgSlug, DatasetOTelTraces, dayUTC)
+	parts, pm, err := m.dayPartEntries(orgID, orgSlug, DatasetOTelTraces, dayUTC)
 	if err != nil {
 		return nil, err
 	}
+	sess := m.newLookupSession(orgID, orgSlug)
+	defer sess.close()
 
 	out := []OTelTraceRow{}
 	var respBytes int64
-	for _, partName := range parts {
+	for _, part := range parts {
 		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
-		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetOTelTraces, dayUTC, partName)
+		p, cleanup, err := sess.materializePartPlain(ctx, part)
 		if err != nil {
 			if errors.Is(err, core.ErrNotFound) {
 				continue
@@ -1231,18 +1374,20 @@ func (m *Manager) LookupWAFRequest(ctx context.Context, orgID, orgSlug, dayUTC, 
 	if requestID == "" {
 		return nil, fmt.Errorf("request_id is required: %w", core.ErrInvalid)
 	}
-	parts, pm, err := m.dayParts(orgID, orgSlug, DatasetWAFEvents, dayUTC)
+	parts, pm, err := m.dayPartEntries(orgID, orgSlug, DatasetWAFEvents, dayUTC)
 	if err != nil {
 		return nil, err
 	}
+	sess := m.newLookupSession(orgID, orgSlug)
+	defer sess.close()
 
 	out := []WAFEventRow{}
 	var respBytes int64
-	for _, partName := range parts {
+	for _, part := range parts {
 		if len(out) >= 100 || respBytes >= maxLookupResponseBytes {
 			break
 		}
-		p, cleanup, err := m.materializePlainParquet(ctx, orgID, orgSlug, DatasetWAFEvents, dayUTC, partName)
+		p, cleanup, err := sess.materializePartPlain(ctx, part)
 		if err != nil {
 			if errors.Is(err, core.ErrNotFound) {
 				continue

@@ -12,6 +12,8 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 func TestEdgeTrafficMultiNodeIngestFlushAndPending(t *testing.T) {
@@ -184,5 +186,64 @@ func TestPendingEdgeTrafficBatch(t *testing.T) {
 	clear(batches[2].VisitorHLL)
 	if core.EstimateHLL(read()[2].VisitorHLL) != 1 {
 		t.Fatal("snapshot mutated the accumulator")
+	}
+}
+
+func BenchmarkFlushEdgeTrafficBatch(b *testing.B) {
+	ctx := context.Background()
+	st := memstore.New()
+	if err := st.System().CreateOrg(ctx, &core.Org{ID: "org_a", Slug: "acme", Name: "Acme"}, "usr_1", nil); err != nil {
+		b.Fatal(err)
+	}
+	os := st.Org("org_a")
+	env, err := os.CreateProject(ctx, &core.Project{ID: "prj_1"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const numServices = 25
+	for i := 0; i < numServices; i++ {
+		sid := fmt.Sprintf("svc_%02d", i)
+		if err := os.CreateService(ctx, &core.Service{ID: sid, ProjectID: "prj_1"}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Ingress: true}); err != nil {
+		b.Fatal(err)
+	}
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	hour := now.Truncate(time.Hour)
+	telStore, err := telemetry.Open(b.TempDir(), telemetry.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = telStore.Close() })
+
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.telemetry = telStore
+
+	deltas := make([]*agentpb.EdgeTrafficDelta, numServices)
+	for i := 0; i < numServices; i++ {
+		deltas[i] = &agentpb.EdgeTrafficDelta{
+			OrgId:         "org_a",
+			ServiceId:     fmt.Sprintf("svc_%02d", i),
+			EnvironmentId: env.ID,
+			HourUnix:      hour.Unix(),
+			Requests:      100,
+			Pages:         60,
+			Status_2Xx:    95,
+			Status_4Xx:    4,
+			Status_5Xx:    1,
+			TopPages:      []*agentpb.EdgeTrafficCount{{Key: "/", Count: 60}},
+		}
+	}
+	es := &agentpb.EdgeStatus{TrafficDeltas: deltas}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		m.addEdgeTraffic("nod_1", now, es)
+		if err := m.flushEdgeTraffic(ctx); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

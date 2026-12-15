@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,11 +97,12 @@ type svcKey struct {
 }
 
 type engineState struct {
-	nodeID     string
-	orgSlugs   map[string]string
-	policies   map[svcKey]otelwire.ServicePolicy
-	redactors  map[string]*redact.Redactor // instanceID -> redactor
-	edgeRoutes map[string]otelwire.EdgeRoute
+	nodeID        string
+	orgSlugs      map[string]string
+	policies      map[svcKey]otelwire.ServicePolicy
+	redactors     map[string]*redact.Redactor // instanceID -> redactor
+	redactorsByFP map[[32]byte]*redact.Redactor
+	edgeRoutes    map[string]otelwire.EdgeRoute
 }
 
 // Engine is the isolated OTLP processor served inside berth-otel.
@@ -152,10 +155,11 @@ func New(ctx context.Context, cfg Config) *Engine {
 		cfg: cfg,
 		ctx: ctx,
 		state: engineState{
-			orgSlugs:   map[string]string{},
-			policies:   map[svcKey]otelwire.ServicePolicy{},
-			redactors:  map[string]*redact.Redactor{},
-			edgeRoutes: map[string]otelwire.EdgeRoute{},
+			orgSlugs:      map[string]string{},
+			policies:      map[svcKey]otelwire.ServicePolicy{},
+			redactors:     map[string]*redact.Redactor{},
+			redactorsByFP: map[[32]byte]*redact.Redactor{},
+			edgeRoutes:    map[string]otelwire.EdgeRoute{},
 		},
 		agg: newAggregator(cfg.Now),
 	}
@@ -196,14 +200,55 @@ func (e *Engine) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"version": e.cfg.Version})
 }
 
+func redactFingerprint(vals []string) [32]byte {
+	sorted := vals
+	if len(vals) > 1 {
+		sorted = slices.Clone(vals)
+		slices.Sort(sorted)
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	prev := ""
+	hasPrev := false
+	for _, v := range sorted {
+		if hasPrev && v == prev {
+			continue
+		}
+		prev = v
+		hasPrev = true
+		n := len(v)
+		lenBuf[0] = byte(n >> 56)
+		lenBuf[1] = byte(n >> 48)
+		lenBuf[2] = byte(n >> 40)
+		lenBuf[3] = byte(n >> 32)
+		lenBuf[4] = byte(n >> 24)
+		lenBuf[5] = byte(n >> 16)
+		lenBuf[6] = byte(n >> 8)
+		lenBuf[7] = byte(n)
+		h.Write(lenBuf[:])
+		h.Write([]byte(v))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 // ApplyConfig replaces active destinations, service policies, redactors and edge routes.
 func (e *Engine) ApplyConfig(cfg otelwire.PluginConfig) {
+	// Snapshot previous compiled redactors by secret-set fingerprint so unchanged containers
+	// reuse their immutable Aho-Corasick DFA instead of recompiling on every container churn.
+	e.stateMu.RLock()
+	prevByFP := e.state.redactorsByFP
+	e.stateMu.RUnlock()
+
+	nextByFP := make(map[[32]byte]*redact.Redactor, len(cfg.RedactByInst))
 	st := engineState{
-		nodeID:     cfg.NodeID,
-		orgSlugs:   make(map[string]string, len(cfg.Orgs)),
-		policies:   map[svcKey]otelwire.ServicePolicy{},
-		redactors:  make(map[string]*redact.Redactor, len(cfg.RedactByInst)),
-		edgeRoutes: make(map[string]otelwire.EdgeRoute, len(cfg.EdgeRoutes)),
+		nodeID:        cfg.NodeID,
+		orgSlugs:      make(map[string]string, len(cfg.Orgs)),
+		policies:      map[svcKey]otelwire.ServicePolicy{},
+		redactors:     make(map[string]*redact.Redactor, len(cfg.RedactByInst)),
+		redactorsByFP: nextByFP,
+		edgeRoutes:    make(map[string]otelwire.EdgeRoute, len(cfg.EdgeRoutes)),
 	}
 	for _, org := range cfg.Orgs {
 		if org.OrgID != "" && org.OrgSlug != "" {
@@ -216,7 +261,17 @@ func (e *Engine) ApplyConfig(cfg otelwire.PluginConfig) {
 	for instID, vals := range cfg.RedactByInst {
 		if instID != "" {
 			if len(vals) > 0 {
-				st.redactors[instID] = redact.New(vals)
+				fp := redactFingerprint(vals)
+				red := nextByFP[fp]
+				if red == nil {
+					if cached := prevByFP[fp]; cached != nil {
+						red = cached
+					} else {
+						red = redact.New(vals)
+					}
+					nextByFP[fp] = red
+				}
+				st.redactors[instID] = red
 			} else {
 				// Key presence marks a synced container with 0 private secrets.
 				st.redactors[instID] = nil
@@ -408,66 +463,136 @@ func decodeOTLPMessage(data []byte, isJSON bool, msg proto.Message) error {
 }
 
 // normalizeOTLPJSONHexIDs converts OTLP/JSON hex traceId/spanId/parentSpanId fields into
-// base64 so standard protojson.Unmarshal accepts both OTLP/JSON spec payloads (hex) and
-// protojson.Marshal payloads (base64). Hex lengths (32/16) never collide with base64 (24/12).
+// base64 in a single pass over the raw JSON bytes so standard protojson.Unmarshal accepts
+// both OTLP/JSON spec payloads (hex) and protojson.Marshal payloads (base64) without a full
+// json.Decode + json.Marshal round-trip. Hex lengths (32/16) never collide with base64 (24/12).
 func normalizeOTLPJSONHexIDs(data []byte) []byte {
 	if !bytes.Contains(data, []byte("Id")) && !bytes.Contains(data, []byte("_id")) {
 		return data
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var root any
-	if err := dec.Decode(&root); err != nil {
+
+	var out []byte
+	lastCopied := 0
+	var rawBuf [16]byte
+	var b64Buf [24]byte
+
+	n := len(data)
+	for i := 0; i < n; {
+		if data[i] != '"' {
+			i++
+			continue
+		}
+		// Parse JSON string token data[keyStart:keyEnd].
+		keyStart := i + 1
+		keyEnd, hasEsc, ok := scanJSONStringEnd(data, keyStart)
+		if !ok {
+			return data
+		}
+		i = keyEnd + 1 // past closing '"'
+
+		wantHexLen := 0
+		if !hasEsc {
+			wantHexLen = otlpHexIDFieldLen(data[keyStart:keyEnd])
+		}
+		if wantHexLen == 0 {
+			continue
+		}
+
+		// Only match JSON object property keys (followed by optional whitespace and ':').
+		j := skipJSONWS(data, i)
+		if j >= n || data[j] != ':' {
+			continue
+		}
+		j = skipJSONWS(data, j+1)
+		if j >= n || data[j] != '"' {
+			continue
+		}
+		valStart := j + 1
+		valEnd, valEsc, ok := scanJSONStringEnd(data, valStart)
+		if !ok {
+			return data
+		}
+		i = valEnd + 1 // advance past value string
+		if valEsc || valEnd-valStart != wantHexLen {
+			continue
+		}
+		valBytes := data[valStart:valEnd]
+		decodedLen, err := hex.Decode(rawBuf[:wantHexLen/2], valBytes)
+		if err != nil || decodedLen != wantHexLen/2 {
+			continue
+		}
+		b64Len := base64.StdEncoding.EncodedLen(decodedLen)
+		base64.StdEncoding.Encode(b64Buf[:b64Len], rawBuf[:decodedLen])
+		if out == nil {
+			out = make([]byte, 0, len(data))
+		}
+		out = append(out, data[lastCopied:valStart]...)
+		out = append(out, b64Buf[:b64Len]...)
+		lastCopied = valEnd
+	}
+	if out == nil {
 		return data
 	}
-	changed := convertHexIDs(root, 0)
-	if !changed {
-		return data
-	}
-	out, err := json.Marshal(root)
-	if err != nil {
-		return data
-	}
+	out = append(out, data[lastCopied:]...)
 	return out
 }
 
-func convertHexIDs(v any, depth int) bool {
-	if depth > 32 {
-		return false
-	}
-	changed := false
-	switch x := v.(type) {
-	case map[string]any:
-		for k, val := range x {
-			switch k {
-			case "traceId", "trace_id":
-				if s, ok := val.(string); ok && len(s) == 32 {
-					if raw, err := hex.DecodeString(s); err == nil {
-						x[k] = base64.StdEncoding.EncodeToString(raw)
-						changed = true
-					}
-				}
-			case "spanId", "span_id", "parentSpanId", "parent_span_id":
-				if s, ok := val.(string); ok && len(s) == 16 {
-					if raw, err := hex.DecodeString(s); err == nil {
-						x[k] = base64.StdEncoding.EncodeToString(raw)
-						changed = true
-					}
-				}
-			default:
-				if convertHexIDs(val, depth+1) {
-					changed = true
-				}
-			}
+func scanJSONStringEnd(data []byte, start int) (end int, hasEsc bool, ok bool) {
+	for i := start; i < len(data); i++ {
+		c := data[i]
+		if c == '"' {
+			return i, hasEsc, true
 		}
-	case []any:
-		for _, item := range x {
-			if convertHexIDs(item, depth+1) {
-				changed = true
+		if c == '\\' {
+			hasEsc = true
+			i++ // skip escaped byte
+			if i >= len(data) {
+				return 0, true, false
 			}
 		}
 	}
-	return changed
+	return 0, hasEsc, false
+}
+
+func skipJSONWS(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func otlpHexIDFieldLen(key []byte) int {
+	switch len(key) {
+	case 6:
+		if string(key) == "spanId" {
+			return 16
+		}
+	case 7:
+		switch string(key) {
+		case "traceId":
+			return 32
+		case "span_id":
+			return 16
+		}
+	case 8:
+		if string(key) == "trace_id" {
+			return 32
+		}
+	case 12:
+		if string(key) == "parentSpanId" {
+			return 16
+		}
+	case 14:
+		if string(key) == "parent_span_id" {
+			return 16
+		}
+	}
+	return 0
 }
 
 func writeOTLPResponse(w http.ResponseWriter, isJSON bool, msg proto.Message) {

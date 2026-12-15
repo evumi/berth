@@ -53,15 +53,19 @@ func (e *Engine) handleEdgeTraces(w http.ResponseWriter, r *http.Request) {
 	headerRouter := r.Header.Get(otelwire.HeaderEdgeRouter)
 
 	type routeBucket struct {
-		route otelwire.EdgeRoute
-		rs    []*tracepb.ResourceSpans
-		count int
+		route    otelwire.EdgeRoute
+		rs       []*tracepb.ResourceSpans
+		curRSIdx int
+		curSSIdx int
+		curRS    *tracepb.ResourceSpans
+		curSS    *tracepb.ScopeSpans
+		count    int
 	}
 	grouped := map[string]*routeBucket{}
 
-	for _, rs := range req.GetResourceSpans() {
+	for rsIdx, rs := range req.GetResourceSpans() {
 		resRouter := attrString(rs.GetResource().GetAttributes(), "traefik.router.name")
-		for _, ss := range rs.GetScopeSpans() {
+		for ssIdx, ss := range rs.GetScopeSpans() {
 			for _, sp := range ss.GetSpans() {
 				router := attrString(sp.GetAttributes(), "traefik.router.name")
 				if router == "" {
@@ -80,27 +84,34 @@ func (e *Engine) handleEdgeTraces(w http.ResponseWriter, r *http.Request) {
 
 				b := grouped[er.Router]
 				if b == nil {
-					b = &routeBucket{route: er}
+					b = &routeBucket{route: er, curRSIdx: -1, curSSIdx: -1}
 					grouped[er.Router] = b
 				}
-				// Clone minimal resource/scope wrapper for this tenant so tenants never share slices.
-				var resCopy *resourcepb.Resource
-				if rs.Resource != nil {
-					resCopy = proto.Clone(rs.Resource).(*resourcepb.Resource)
-				} else {
-					resCopy = &resourcepb.Resource{}
+				// Clone Resource/Scope once per (router, ResourceSpans, ScopeSpans) rather than
+				// once per span, preserving strict per-tenant isolation with O(routers) clones.
+				if b.curRSIdx != rsIdx {
+					var resCopy *resourcepb.Resource
+					if rs.Resource != nil {
+						resCopy = proto.Clone(rs.Resource).(*resourcepb.Resource)
+					} else {
+						resCopy = &resourcepb.Resource{}
+					}
+					b.curRS = &tracepb.ResourceSpans{Resource: resCopy}
+					b.rs = append(b.rs, b.curRS)
+					b.curRSIdx = rsIdx
+					b.curSSIdx = -1
+					b.curSS = nil
 				}
-				var scopeCopy *commonpb.InstrumentationScope
-				if ss.Scope != nil {
-					scopeCopy = proto.Clone(ss.Scope).(*commonpb.InstrumentationScope)
+				if b.curSSIdx != ssIdx {
+					var scopeCopy *commonpb.InstrumentationScope
+					if ss.Scope != nil {
+						scopeCopy = proto.Clone(ss.Scope).(*commonpb.InstrumentationScope)
+					}
+					b.curSS = &tracepb.ScopeSpans{Scope: scopeCopy}
+					b.curRS.ScopeSpans = append(b.curRS.ScopeSpans, b.curSS)
+					b.curSSIdx = ssIdx
 				}
-				b.rs = append(b.rs, &tracepb.ResourceSpans{
-					Resource: resCopy,
-					ScopeSpans: []*tracepb.ScopeSpans{{
-						Scope: scopeCopy,
-						Spans: []*tracepb.Span{sp},
-					}},
-				})
+				b.curSS.Spans = append(b.curSS.Spans, sp)
 				b.count++
 			}
 		}
@@ -157,12 +168,21 @@ func stripSensitiveEdgeAttrs(kvs []*commonpb.KeyValue) []*commonpb.KeyValue {
 	if len(kvs) == 0 {
 		return kvs
 	}
-	out := make([]*commonpb.KeyValue, 0, len(kvs))
-	for _, kv := range kvs {
-		if kv == nil {
-			continue
+	// Fast path: avoid allocating a new slice when no attributes are nil or sensitive.
+	dropIdx := -1
+	for i, kv := range kvs {
+		if kv == nil || isSensitiveEdgeAttr(kv.Key) {
+			dropIdx = i
+			break
 		}
-		if isSensitiveEdgeAttr(kv.Key) {
+	}
+	if dropIdx < 0 {
+		return kvs
+	}
+	out := make([]*commonpb.KeyValue, dropIdx, len(kvs)-1)
+	copy(out, kvs[:dropIdx])
+	for _, kv := range kvs[dropIdx+1:] {
+		if kv == nil || isSensitiveEdgeAttr(kv.Key) {
 			continue
 		}
 		out = append(out, kv)
@@ -170,7 +190,26 @@ func stripSensitiveEdgeAttrs(kvs []*commonpb.KeyValue) []*commonpb.KeyValue {
 	return out
 }
 
+func hasPrefixASCIIFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func isSensitiveEdgeAttr(key string) bool {
+	if !hasPrefixASCIIFold(key, "http.request.header.") && !hasPrefixASCIIFold(key, "http.response.header.") {
+		return false
+	}
 	k := strings.ToLower(key)
 	switch k {
 	case "http.request.header.authorization",
@@ -185,10 +224,5 @@ func isSensitiveEdgeAttr(key string) bool {
 		"http.request.header.set_cookie":
 		return true
 	}
-	if strings.HasPrefix(k, "http.request.header.") || strings.HasPrefix(k, "http.response.header.") {
-		if strings.Contains(k, "authorization") || strings.Contains(k, "cookie") {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(k, "authorization") || strings.Contains(k, "cookie")
 }

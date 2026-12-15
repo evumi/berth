@@ -17,6 +17,31 @@ const (
 	red1mRetentionDays = 7
 )
 
+// DiskUsageBytes returns the hot on-disk footprint (traces.db + metrics.db + WAL files)
+// for one organization using only os.Stat (zero SQL queries, zero directory/handle creation).
+func (s *Store) DiskUsageBytes(orgID, orgSlug string) (int64, error) {
+	if err := ValidateOrgSlug(orgSlug); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	h := s.bySlug[orgSlug]
+	var hOrgID, tracesPath, metricsPath string
+	if h != nil {
+		hOrgID = h.orgID
+		tracesPath = h.tracesPath
+		metricsPath = h.metricsPath
+	}
+	s.mu.Unlock()
+	if h != nil {
+		if hOrgID != "" && orgID != "" && hOrgID != orgID {
+			return 0, ErrOrgMismatch
+		}
+		return dbDiskBytes(tracesPath) + dbDiskBytes(metricsPath), nil
+	}
+	dir := s.orgDir(orgSlug)
+	return dbDiskBytes(filepath.Join(dir, "traces.db")) + dbDiskBytes(filepath.Join(dir, "metrics.db")), nil
+}
+
 // OrgUsage reports disk footprint, trace count, and oldest trace timestamp for
 // one organization without creating any directory or database file.
 func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (core.OTelOrgStorageUsage, error) {

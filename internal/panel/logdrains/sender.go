@@ -92,6 +92,12 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
 // httpSender is OTLP/HTTP with binary protobuf, gzip-compressed.
 type httpSender struct {
 	url     string
@@ -106,7 +112,8 @@ func (m *Manager) newHTTPSender(e *endpoint, headers map[string]string) *httpSen
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: m.cfg.RootCAs},
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: m.cfg.Timeout,
-		MaxIdleConns:          2,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
@@ -126,10 +133,14 @@ func (s *httpSender) send(ctx context.Context, req *collogspb.ExportLogsServiceR
 		return 0, &sendError{class: ClassRejected, encode: true, err: err}
 	}
 	var body bytes.Buffer
-	zw := gzip.NewWriter(&body)
+	body.Grow(min(len(raw)/2+64, 64<<10))
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(&body)
 	_, _ = zw.Write(raw)
 	_ = zw.Close()
-	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, &body)
+	zw.Reset(io.Discard)
+	gzipWriterPool.Put(zw)
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(body.Bytes()))
 	if err != nil {
 		return 0, &sendError{class: ClassRejected, err: err}
 	}

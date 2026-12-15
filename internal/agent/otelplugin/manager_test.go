@@ -388,7 +388,7 @@ func TestManagerBridgeHTTPAndGRPCForwarding(t *testing.T) {
 		gotBody  []byte
 	)
 	m.mu.Lock()
-	m.pluginHTTP = &http.Client{
+	m.pluginHTTP.Store(&http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			b, _ := io.ReadAll(r.Body)
 			mu.Lock()
@@ -404,7 +404,7 @@ func TestManagerBridgeHTTPAndGRPCForwarding(t *testing.T) {
 				Body:       io.NopCloser(bytes.NewReader([]byte{0x0a, 0x00})),
 			}, nil
 		}),
-	}
+	})
 	m.mu.Unlock()
 
 	tok := m.RegisterInstance(InstanceIdentity{
@@ -611,7 +611,7 @@ func TestManagerSyncRedactorGRPCPortRUMAndEdgeTracing(t *testing.T) {
 	m.mu.Lock()
 	m.status = core.OTelPluginStatus{State: "running", Version: "v1.0.0"}
 	m.desired = &agentpb.SetOtelPlugin{Enabled: true, GrpcPort: 7302}
-	m.pluginHTTP = &http.Client{
+	m.pluginHTTP.Store(&http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			b, _ := io.ReadAll(r.Body)
 			mu.Lock()
@@ -632,7 +632,7 @@ func TestManagerSyncRedactorGRPCPortRUMAndEdgeTracing(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 			}
 		}),
-	}
+	})
 	m.mu.Unlock()
 
 	// 1. RegisterInstance MUST push /config synchronously before returning!

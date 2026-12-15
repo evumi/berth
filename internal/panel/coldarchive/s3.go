@@ -2,7 +2,9 @@ package coldarchive
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +14,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -58,6 +62,56 @@ func blockedColdS3IP(ip netip.Addr, local []netip.Addr) bool {
 	return false
 }
 
+const s3ClientCacheMax = 16
+
+type cachedS3Client struct {
+	key       [32]byte
+	client    *minio.Client
+	transport *http.Transport
+}
+
+var (
+	s3ClientCacheMu sync.Mutex
+	s3ClientCache   []*cachedS3Client // MRU at tail
+)
+
+func s3ClientCacheKey(host string, secure bool, region string, lookup minio.BucketLookupType, allowHTTP bool, creds telemetry.ColdS3Credentials) [32]byte {
+	h := sha256.New()
+	writePart := func(s string) {
+		var lenBuf [8]byte
+		n := len(s)
+		lenBuf[0] = byte(n >> 56)
+		lenBuf[1] = byte(n >> 48)
+		lenBuf[2] = byte(n >> 40)
+		lenBuf[3] = byte(n >> 32)
+		lenBuf[4] = byte(n >> 24)
+		lenBuf[5] = byte(n >> 16)
+		lenBuf[6] = byte(n >> 8)
+		lenBuf[7] = byte(n)
+		h.Write(lenBuf[:])
+		h.Write([]byte(s))
+	}
+	writePart(host)
+	if secure {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	writePart(region)
+	h.Write([]byte{byte(lookup)})
+	if allowHTTP {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	writePart(creds.AccessKey)
+	writePart(creds.SecretKey)
+	writePart(creds.SessionToken)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 func coldS3Transport(allowPrivate bool) *http.Transport {
 	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	if !allowPrivate {
@@ -75,8 +129,9 @@ func coldS3Transport(allowPrivate bool) *http.Transport {
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 2 * time.Minute,
-		MaxIdleConns:          8,
-		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
 	}
 }
 
@@ -95,15 +150,60 @@ func NewS3Remote(cfg core.TelemetryColdS3Config, creds telemetry.ColdS3Credentia
 	if cfg.ForcePathStyle {
 		lookup = minio.BucketLookupPath
 	}
+	secure := u.Scheme == "https"
+	cacheKey := s3ClientCacheKey(u.Host, secure, cfg.Region, lookup, allowHTTP, creds)
+
+	s3ClientCacheMu.Lock()
+	for i, entry := range s3ClientCache {
+		if entry.key == cacheKey {
+			if i != len(s3ClientCache)-1 {
+				copy(s3ClientCache[i:], s3ClientCache[i+1:])
+				s3ClientCache[len(s3ClientCache)-1] = entry
+			}
+			c := entry.client
+			s3ClientCacheMu.Unlock()
+			return &s3Remote{client: c, bucket: cfg.Bucket}, nil
+		}
+	}
+	s3ClientCacheMu.Unlock()
+
+	tr := coldS3Transport(allowHTTP)
 	c, err := minio.New(u.Host, &minio.Options{
 		Creds:        credentials.NewStaticV4(creds.AccessKey, creds.SecretKey, creds.SessionToken),
-		Secure:       u.Scheme == "https",
+		Secure:       secure,
 		Region:       cfg.Region,
 		BucketLookup: lookup,
-		Transport:    coldS3Transport(allowHTTP),
+		Transport:    tr,
 	})
 	if err != nil {
+		tr.CloseIdleConnections()
 		return nil, errors.New("invalid cold archive S3 client configuration")
+	}
+
+	s3ClientCacheMu.Lock()
+	for i, entry := range s3ClientCache {
+		if entry.key == cacheKey {
+			if i != len(s3ClientCache)-1 {
+				copy(s3ClientCache[i:], s3ClientCache[i+1:])
+				s3ClientCache[len(s3ClientCache)-1] = entry
+			}
+			existing := entry.client
+			s3ClientCacheMu.Unlock()
+			tr.CloseIdleConnections()
+			return &s3Remote{client: existing, bucket: cfg.Bucket}, nil
+		}
+	}
+	var evicted *http.Transport
+	if len(s3ClientCache) >= s3ClientCacheMax {
+		evicted = s3ClientCache[0].transport
+		copy(s3ClientCache, s3ClientCache[1:])
+		s3ClientCache[len(s3ClientCache)-1] = &cachedS3Client{key: cacheKey, client: c, transport: tr}
+	} else {
+		s3ClientCache = append(s3ClientCache, &cachedS3Client{key: cacheKey, client: c, transport: tr})
+	}
+	s3ClientCacheMu.Unlock()
+	if evicted != nil {
+		evicted.CloseIdleConnections()
 	}
 	return &s3Remote{client: c, bucket: cfg.Bucket}, nil
 }
@@ -118,32 +218,95 @@ func (s *s3Remote) UploadFile(ctx context.Context, key, localPath, expectedSHA25
 	if err != nil {
 		return err
 	}
-	if _, err := s.client.PutObject(ctx, s.bucket, key, f, st.Size(), minio.PutObjectOptions{
-		ContentType: "application/octet-stream",
-	}); err != nil {
+
+	var localMD5Hex string
+	var localSHA256B64 string
+	if expectedSHA256 != "" {
+		// Hash locally once before upload so we fail fast on local corruption and verify
+		// S3's response ETag/SHA-256 checksum without downloading the uploaded object back.
+		h256 := sha256.New()
+		hmd5 := md5.New()
+		n, herr := io.Copy(io.MultiWriter(h256, hmd5), f)
+		if herr != nil {
+			return fmt.Errorf("cold archive local hash failed for %s: %w", key, herr)
+		}
+		if n != st.Size() {
+			return fmt.Errorf("cold archive local file size changed during upload for %s: got %d want %d", key, n, st.Size())
+		}
+		sum256 := h256.Sum(nil)
+		if hex.EncodeToString(sum256) != expectedSHA256 {
+			return fmt.Errorf("cold archive local checksum mismatch before upload for %s", key)
+		}
+		localSHA256B64 = base64.StdEncoding.EncodeToString(sum256)
+		localMD5Hex = hex.EncodeToString(hmd5.Sum(nil))
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+
+	info, err := s.client.PutObject(ctx, s.bucket, key, f, st.Size(), minio.PutObjectOptions{
+		ContentType:    "application/octet-stream",
+		SendContentMd5: true,
+	})
+	if err != nil {
 		return fmt.Errorf("cold archive upload failed for %s: %w", key, err)
 	}
-	if expectedSHA256 == "" {
-		return nil
+	if info.Size != st.Size() {
+		return fmt.Errorf("cold archive uploaded object size mismatch for %s: got %d want %d", key, info.Size, st.Size())
 	}
-	// Verify uploaded object integrity by streaming SHA-256 read-back before marking RemoteSynced.
-	obj, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return fmt.Errorf("cold archive upload verify failed for %s: %w", key, err)
-	}
-	defer obj.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(obj, st.Size()+1))
-	if err != nil {
-		return fmt.Errorf("cold archive upload read-back failed for %s: %w", key, err)
-	}
-	if n != st.Size() {
-		return fmt.Errorf("cold archive uploaded object size mismatch for %s: got %d want %d", key, n, st.Size())
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != expectedSHA256 {
-		return fmt.Errorf("cold archive uploaded object checksum mismatch for %s", key)
+	if expectedSHA256 != "" {
+		if info.ChecksumSHA256 != "" && info.ChecksumSHA256 != localSHA256B64 {
+			return fmt.Errorf("cold archive uploaded object checksum mismatch for %s", key)
+		}
+		// Single-part S3/R2 ETags are the hex MD5 of the uploaded payload; multipart ETags contain '-'.
+		etag := strings.Trim(strings.TrimSpace(info.ETag), "\"")
+		if len(etag) == 32 && isHexString(etag) && !strings.EqualFold(etag, localMD5Hex) {
+			return fmt.Errorf("cold archive uploaded object ETag mismatch for %s", key)
+		}
 	}
 	return nil
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+type prefetchedReadCloser struct {
+	rc     io.ReadCloser
+	buf    [64]byte
+	off    int
+	end    int
+	eof    bool
+	closed bool
+}
+
+func (p *prefetchedReadCloser) Read(dst []byte) (int, error) {
+	if p.off < p.end {
+		n := copy(dst, p.buf[p.off:p.end])
+		p.off += n
+		if p.off == p.end && p.eof {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	if p.eof {
+		return 0, io.EOF
+	}
+	return p.rc.Read(dst)
+}
+
+func (p *prefetchedReadCloser) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	return p.rc.Close()
 }
 
 func (s *s3Remote) Download(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -151,16 +314,21 @@ func (s *s3Remote) Download(ctx context.Context, key string) (io.ReadCloser, err
 	if err != nil {
 		return nil, fmt.Errorf("cold archive download failed for %s: %w", key, err)
 	}
-	// Trigger header fetch so missing keys surface immediately.
-	if _, err := obj.Stat(); err != nil {
+	// Issue a single GET via Read instead of an extra HEAD (obj.Stat) round-trip so missing
+	// keys still surface immediately as core.ErrNotFound with half the S3 requests.
+	pr := &prefetchedReadCloser{rc: obj}
+	n, rerr := obj.Read(pr.buf[:])
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
 		_ = obj.Close()
-		resp := minio.ToErrorResponse(err)
+		resp := minio.ToErrorResponse(rerr)
 		if resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound {
 			return nil, fmt.Errorf("cold archive object %s not found: %w", key, core.ErrNotFound)
 		}
-		return nil, fmt.Errorf("cold archive object %s unavailable: %w", key, err)
+		return nil, fmt.Errorf("cold archive object %s unavailable: %w", key, rerr)
 	}
-	return obj, nil
+	pr.end = n
+	pr.eof = errors.Is(rerr, io.EOF)
+	return pr, nil
 }
 
 func (s *s3Remote) Remove(ctx context.Context, key string) error {

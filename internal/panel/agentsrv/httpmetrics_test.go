@@ -2,6 +2,7 @@ package agentsrv
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
 func TestHTTPMetricsDeltaAndGaps(t *testing.T) {
@@ -348,5 +350,69 @@ func TestEdgeLatencyValidationMergeAndEviction(t *testing.T) {
 	}
 	if len(m.edgeLatency) != 0 {
 		t.Fatalf("flushHTTP did not evict stale edgeLatency nodes: %+v", m.edgeLatency)
+	}
+}
+
+func BenchmarkFlushHTTPMetricsBatch(b *testing.B) {
+	ctx := context.Background()
+	st := memstore.New()
+	if err := st.System().CreateOrg(ctx, &core.Org{ID: "org_a", Slug: "acme", Name: "Acme"}, "usr_1", nil); err != nil {
+		b.Fatal(err)
+	}
+	os := st.Org("org_a")
+	env, err := os.CreateProject(ctx, &core.Project{ID: "prj_1"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const numServices = 25
+	routers := make([]*agentpb.RouterHTTPMetric, numServices)
+	for i := 0; i < numServices; i++ {
+		sid := fmt.Sprintf("svc_%02d", i)
+		did := fmt.Sprintf("dom_%02d", i)
+		if err := os.CreateService(ctx, &core.Service{ID: sid, ProjectID: "prj_1"}); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.CreateDomain(ctx, &core.Domain{ID: did, ServiceID: sid, EnvironmentID: env.ID, Hostname: sid + ".test"}); err != nil {
+			b.Fatal(err)
+		}
+		routers[i] = &agentpb.RouterHTTPMetric{
+			Router:       "dom-" + did + "@file",
+			StatusCounts: map[int32]int64{200: 100, 404: 2},
+		}
+	}
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Ingress: true}); err != nil {
+		b.Fatal(err)
+	}
+	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	telStore, err := telemetry.Open(b.TempDir(), telemetry.Options{Now: func() time.Time { return base }})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = telStore.Close() })
+
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.telemetry = telStore
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		t0 := base.Add(time.Duration(i*2) * time.Minute)
+		t1 := t0.Add(10 * time.Second)
+		hb0 := &agentpb.Heartbeat{RouterHttpAtUnixNano: t0.UnixNano(), TraefikStartedAt: 1, RouterHttp: routers}
+		routersNext := make([]*agentpb.RouterHTTPMetric, numServices)
+		for j := 0; j < numServices; j++ {
+			routersNext[j] = &agentpb.RouterHTTPMetric{
+				Router:       routers[j].Router,
+				StatusCounts: map[int32]int64{200: int64(100 + (i+1)*10), 404: 2},
+			}
+		}
+		hb1 := &agentpb.Heartbeat{RouterHttpAtUnixNano: t1.UnixNano(), TraefikStartedAt: 1, RouterHttp: routersNext}
+		b.StopTimer()
+		m.addHTTP("nod_1", t0, hb0)
+		m.addHTTP("nod_1", t1, hb1)
+		b.StartTimer()
+		if err := m.flushHTTP(ctx, t1.Add(90*time.Second), true); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

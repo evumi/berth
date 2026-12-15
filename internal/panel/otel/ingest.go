@@ -31,6 +31,21 @@ type orgPruneReq struct {
 	orgSlug string
 }
 
+type orgDiskUsageStore interface {
+	DiskUsageBytes(orgID, orgSlug string) (int64, error)
+}
+
+func (m *Manager) orgDiskUsageBytes(ctx context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (int64, error) {
+	if du, ok := m.cfg.Telemetry.(orgDiskUsageStore); ok {
+		return du.DiskUsageBytes(orgID, orgSlug)
+	}
+	usage, err := m.cfg.Telemetry.OrgUsage(ctx, orgID, orgSlug, maxBytes, retentionDays)
+	if err != nil {
+		return 0, err
+	}
+	return usage.TotalBytes, nil
+}
+
 // HandleBatch ingests one compressed telemetry batch from a node agent and returns an ack.
 // It enforces a 4 MiB decompressed payload cap, a clock-skew guard (+5m / -retention_days),
 // canonical org-slug resolution from the store (never trusting batch-supplied slugs), and
@@ -139,11 +154,11 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			m.cfg.Log.Warn("otel batch skipped org with unsafe slug", "org", orgID)
 			continue
 		}
-		if usage, uerr := m.cfg.Telemetry.OrgUsage(ctx, orgID, org.Slug, maxBytes, retentionDays); uerr == nil && usage.TotalBytes >= maxBytes {
+		if totalBytes, uerr := m.orgDiskUsageBytes(ctx, orgID, org.Slug, maxBytes, retentionDays); uerr == nil && totalBytes >= maxBytes {
 			// Drop only the over-cap org's records and trigger async FIFO prune so one noisy
 			// org never pauses the shared node uplink for other organizations.
 			m.schedulePrune(orgID, org.Slug)
-			m.cfg.Log.Debug("otel batch dropped org over storage cap", "node", nodeID, "org", orgID, "bytes", usage.TotalBytes, "max_bytes", maxBytes)
+			m.cfg.Log.Debug("otel batch dropped org over storage cap", "node", nodeID, "org", orgID, "bytes", totalBytes, "max_bytes", maxBytes)
 			continue
 		}
 		// Never trust batch-supplied OrgSlug, ProjectID, CommitSHA, or DeploymentCreatedAtNS;
@@ -222,8 +237,8 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			}
 			continue
 		}
-		if usage, uerr := m.cfg.Telemetry.OrgUsage(ctx, orgID, org.Slug, maxBytes, retentionDays); uerr == nil {
-			if usage.TotalBytes >= maxBytes*9/10 {
+		if totalBytes, uerr := m.orgDiskUsageBytes(ctx, orgID, org.Slug, maxBytes, retentionDays); uerr == nil {
+			if totalBytes >= maxBytes*9/10 {
 				m.schedulePrune(orgID, org.Slug)
 			}
 		}

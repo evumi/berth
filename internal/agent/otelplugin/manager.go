@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -83,7 +84,7 @@ type Manager struct {
 	cmd         *exec.Cmd
 	wait        chan error
 	listener    net.Listener
-	pluginHTTP  *http.Client // talks over otel.sock
+	pluginHTTP  atomic.Pointer[http.Client] // talks over otel.sock (lock-free read on OTLP hot path)
 	status      core.OTelPluginStatus
 	engineStats core.OTelPluginStatus
 	configured  bool
@@ -186,14 +187,16 @@ func (m *Manager) markConfigDirty() bool {
 	m.mu.Lock()
 	m.configGen++
 	m.configDirty = true
-	running := m.pluginHTTP != nil
 	m.mu.Unlock()
-	return running
+	return m.pluginHTTP.Load() != nil
 }
 
 func (m *Manager) isConfigDirty() bool {
+	if m.pluginHTTP.Load() == nil {
+		return false
+	}
 	m.mu.Lock()
-	dirty := m.configDirty && m.pluginHTTP != nil
+	dirty := m.configDirty
 	m.mu.Unlock()
 	return dirty
 }
@@ -420,9 +423,7 @@ func (m *Manager) buildPluginConfig() otelwire.PluginConfig {
 func (m *Manager) pushConfig(ctx context.Context) error {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		return nil
 	}
@@ -450,7 +451,7 @@ func (m *Manager) pushConfigWithClientLocked(ctx context.Context, cli *http.Clie
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("otel /config returned HTTP %d", resp.StatusCode)
 	}
@@ -589,9 +590,7 @@ func (m *Manager) stopEdgeListener() {
 }
 
 func (m *Manager) serveEdgeLoopback(w http.ResponseWriter, r *http.Request) {
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		http.Error(w, "otel plugin unavailable", http.StatusServiceUnavailable)
 		return
@@ -627,6 +626,7 @@ func (m *Manager) serveEdgeLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256<<10))
+	_, _ = io.Copy(io.Discard, resp.Body)
 }
 
 // ---------- Bridge OTLP/HTTP & OTLP/gRPC handlers (called by configsrv) ----------
@@ -659,9 +659,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request, network stri
 		http.Error(w, err.Error(), statusCode)
 		return
 	}
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		http.Error(w, "otel plugin unavailable", http.StatusServiceUnavailable)
 		return
@@ -691,6 +689,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request, network stri
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256<<10))
+	_, _ = io.Copy(io.Discard, resp.Body)
 }
 
 // IngestRUM forwards a browser-originated OTLP/HTTP trace payload verified by berth-edge
@@ -699,9 +698,7 @@ func (m *Manager) IngestRUM(ctx context.Context, p *core.OTelRUMProfile, content
 	if p == nil || p.OrgID == "" || p.ServiceID == "" || p.EnvironmentID == "" {
 		return http.StatusNotFound, "text/plain; charset=utf-8", []byte("not configured"), nil
 	}
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		return http.StatusServiceUnavailable, "text/plain; charset=utf-8", []byte("otel plugin unavailable"), nil
 	}
@@ -736,6 +733,7 @@ func (m *Manager) IngestRUM(ctx context.Context, p *core.OTelRUMProfile, content
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, resp.Header.Get("Content-Type"), out, nil
 }
 
@@ -745,9 +743,7 @@ func (m *Manager) IngestEdgeSpan(ctx context.Context, p *core.OTelRUMProfile, ri
 	if p == nil || p.OrgID == "" || p.ServiceID == "" || p.EnvironmentID == "" || len(body) == 0 {
 		return nil
 	}
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		return errors.New("otel plugin unavailable")
 	}
@@ -782,7 +778,7 @@ func (m *Manager) IngestEdgeSpan(ctx context.Context, p *core.OTelRUMProfile, ri
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -826,9 +822,7 @@ func (m *Manager) ServeGRPC(w http.ResponseWriter, r *http.Request, network stri
 		return
 	}
 
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		writeGRPCError(w, 14, "otel plugin unavailable")
 		return
@@ -849,6 +843,7 @@ func (m *Manager) ServeGRPC(w http.ResponseWriter, r *http.Request, network stri
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	_, _ = io.Copy(io.Discard, resp.Body)
 	if err != nil {
 		writeGRPCError(w, 14, "otel plugin read error")
 		return
@@ -1100,9 +1095,7 @@ func (m *Manager) run() {
 }
 
 func (m *Manager) pollEngineAndUplink() {
-	m.mu.Lock()
-	cli := m.pluginHTTP
-	m.mu.Unlock()
+	cli := m.pluginHTTP.Load()
 	if cli == nil {
 		return
 	}
@@ -1116,6 +1109,7 @@ func (m *Manager) pollEngineAndUplink() {
 				m.engineStats = st
 				m.mu.Unlock()
 			}
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
 	}
@@ -1129,6 +1123,7 @@ func (m *Manager) pollEngineAndUplink() {
 			if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&batch) == nil {
 				m.uplink.EnqueueBatch(batch)
 			}
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
 	}
@@ -1253,6 +1248,7 @@ func (m *Manager) start(d *agentpb.SetOtelPlugin) error {
 		req, _ := http.NewRequestWithContext(hctx, http.MethodGet, "http://otel/health", nil)
 		if resp, err := cli.Do(req); err == nil {
 			decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&healthResp)
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK && decErr == nil {
 				break
@@ -1280,7 +1276,7 @@ func (m *Manager) start(d *agentpb.SetOtelPlugin) error {
 	m.mu.Unlock()
 	pushErr := m.pushConfigWithClientLocked(m.ctx, cli)
 	m.mu.Lock()
-	m.pluginHTTP = cli
+	m.pluginHTTP.Store(cli)
 	startedOK = true
 	m.status = core.OTelPluginStatus{State: "running", Version: d.GetVersion(), Isolated: true}
 	hasEdge := m.rawConfig != nil && len(m.rawConfig.GetEdgeRoutes()) > 0
@@ -1297,10 +1293,10 @@ func (m *Manager) start(d *agentpb.SetOtelPlugin) error {
 }
 
 func (m *Manager) stop() {
+	cli := m.pluginHTTP.Swap(nil)
 	m.mu.Lock()
-	cmd, cli, ln, wait := m.cmd, m.pluginHTTP, m.listener, m.wait
+	cmd, ln, wait := m.cmd, m.listener, m.wait
 	m.cmd = nil
-	m.pluginHTTP = nil
 	m.listener = nil
 	m.wait = nil
 	m.active = nil
@@ -1331,8 +1327,9 @@ func newUnixHTTPClient(socket string) *http.Client {
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
 			},
-			MaxIdleConns:    4,
-			IdleConnTimeout: 60 * time.Second,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     60 * time.Second,
 		},
 	}
 }
