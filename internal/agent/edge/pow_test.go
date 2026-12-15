@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -405,5 +406,38 @@ func TestPoWBypassPathHardeningAndAutoRearm(t *testing.T) {
 	}
 	if active, _ := tr.observe("flood.example.com", 10, t0.Add(10*time.Minute+5*time.Second)); !active {
 		t.Fatalf("expected sustained flood to seamlessly re-arm past initial 10m window")
+	}
+
+	// 4. Staggered UTC midnight rollover: lagging node with NextPowKey verifies cookie signed by rotated node.
+	day1 := bytes.Repeat([]byte{0x11}, 32)
+	day2 := bytes.Repeat([]byte{0x22}, 32)
+	now := time.Date(2026, 12, 16, 0, 0, 1, 0, time.UTC)
+	amJSON, _ := json.Marshal(&core.AttackModeProfile{Enabled: true, Difficulty: core.AttackModeMinDifficulty, TTLSeconds: 1800})
+	lagging := New(Config{
+		Now: func() time.Time { return now },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+		}),
+	})
+	if err := lagging.Apply(&agentpb.ApplyEdge{
+		Version:    "1",
+		PowKey:     day1,
+		NextPowKey: day2,
+		Hosts:      []*agentpb.EdgeHost{{Host: "roll.example.com", Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9999", Weight: 1}}, AttackModeJson: amJSON}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Cookie signed by an already-rotated peer using day2 key.
+	bind := powBindingHash("roll.example.com", "203.0.113.5", "Mozilla/5.0")
+	cookieVal := powSign(fmt.Sprintf("c:%d:%d:%s", now.Add(30*time.Minute).Unix(), core.AttackModeMinDifficulty, bind), day2)
+	req := httptest.NewRequest(http.MethodGet, "https://roll.example.com/", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.RemoteAddr = "203.0.113.5:5555"
+	req.AddCookie(&http.Cookie{Name: "__Host-berth_pow", Value: cookieVal})
+	rec := httptest.NewRecorder()
+	lagging.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lagging node with NextPowKey rejected rotated peer cookie: status %d", rec.Code)
 	}
 }

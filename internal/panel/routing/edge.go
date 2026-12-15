@@ -44,10 +44,11 @@ type EdgeInput struct {
 	VisitorSaltDay     string
 	NextVisitorSalt    []byte
 	NextVisitorSaltDay string
-	// PowKey and PrevPowKey are daily-rotated 32-byte HMAC keys shared across ingress nodes
-	// for Edge Proof-of-Work Attack Mode clearance cookies and challenges.
+	// PowKey, PrevPowKey, and NextPowKey are daily-rotated 32-byte HMAC keys shared across
+	// ingress nodes for Edge Proof-of-Work Attack Mode clearance cookies and challenges.
 	PowKey     []byte
 	PrevPowKey []byte
+	NextPowKey []byte
 }
 
 // EdgePurge is one manual cache purge: a host and an optional path prefix.
@@ -205,6 +206,9 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 	}
 	if len(in.PrevPowKey) > 0 {
 		ae.PrevPowKey = append([]byte(nil), in.PrevPowKey...)
+	}
+	if len(in.NextPowKey) > 0 {
+		ae.NextPowKey = append([]byte(nil), in.NextPowKey...)
 	}
 	return ae
 }

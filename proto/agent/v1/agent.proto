@@ -1829,9 +1829,10 @@ message ApplyEdge {
   bytes next_visitor_salt = 10;
   string next_visitor_salt_day = 11; // next UTC YYYY-MM-DD
   // Shared daily-rotated 32-byte HMAC keys (in-memory only) for Edge Proof-of-Work Attack Mode
-  // clearance cookies so clearances validate across multi-ingress nodes.
+  // clearance cookies so clearances validate across multi-ingress nodes and UTC midnight rollover.
   bytes pow_key = 12;
   bytes prev_pow_key = 13;
+  bytes next_pow_key = 14;
 }
 
 message EdgeCacheConfig {

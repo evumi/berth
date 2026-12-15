@@ -387,6 +387,9 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	if k := ae.GetPrevPowKey(); len(k) >= 16 {
 		t.powKeys = append(t.powKeys, append([]byte(nil), k...))
 	}
+	if k := ae.GetNextPowKey(); len(k) >= 16 {
+		t.powKeys = append(t.powKeys, append([]byte(nil), k...))
+	}
 	if len(t.powKeys) == 0 && len(s.localPowKey) > 0 {
 		t.powKeys = [][]byte{s.localPowKey}
 	}

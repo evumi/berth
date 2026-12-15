@@ -13093,9 +13093,10 @@ type ApplyEdge struct {
 	NextVisitorSalt    []byte `protobuf:"bytes,10,opt,name=next_visitor_salt,json=nextVisitorSalt,proto3" json:"next_visitor_salt,omitempty"`
 	NextVisitorSaltDay string `protobuf:"bytes,11,opt,name=next_visitor_salt_day,json=nextVisitorSaltDay,proto3" json:"next_visitor_salt_day,omitempty"` // next UTC YYYY-MM-DD
 	// Shared daily-rotated 32-byte HMAC keys (in-memory only) for Edge Proof-of-Work Attack Mode
-	// clearance cookies so clearances validate across multi-ingress nodes.
+	// clearance cookies so clearances validate across multi-ingress nodes and UTC midnight rollover.
 	PowKey        []byte `protobuf:"bytes,12,opt,name=pow_key,json=powKey,proto3" json:"pow_key,omitempty"`
 	PrevPowKey    []byte `protobuf:"bytes,13,opt,name=prev_pow_key,json=prevPowKey,proto3" json:"prev_pow_key,omitempty"`
+	NextPowKey    []byte `protobuf:"bytes,14,opt,name=next_pow_key,json=nextPowKey,proto3" json:"next_pow_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -13217,6 +13218,13 @@ func (x *ApplyEdge) GetPowKey() []byte {
 func (x *ApplyEdge) GetPrevPowKey() []byte {
 	if x != nil {
 		return x.PrevPowKey
+	}
+	return nil
+}
+
+func (x *ApplyEdge) GetNextPowKey() []byte {
+	if x != nil {
+		return x.NextPowKey
 	}
 	return nil
 }
@@ -25854,7 +25862,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"PanelRelay\x12\x1a\n" +
 	"\bbackends\x18\x01 \x03(\tR\bbackends\x12\x1f\n" +
 	"\vhealth_path\x18\x02 \x01(\tR\n" +
-	"healthPath\"\x97\x04\n" +
+	"healthPath\"\xb9\x04\n" +
 	"\tApplyEdge\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12.\n" +
 	"\x05hosts\x18\x02 \x03(\v2\x18.berth.agent.v1.EdgeHostR\x05hosts\x12(\n" +
@@ -25870,7 +25878,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x15next_visitor_salt_day\x18\v \x01(\tR\x12nextVisitorSaltDay\x12\x17\n" +
 	"\apow_key\x18\f \x01(\fR\x06powKey\x12 \n" +
 	"\fprev_pow_key\x18\r \x01(\fR\n" +
-	"prevPowKey\"\x85\x01\n" +
+	"prevPowKey\x12 \n" +
+	"\fnext_pow_key\x18\x0e \x01(\fR\n" +
+	"nextPowKey\"\x85\x01\n" +
 	"\x0fEdgeCacheConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1b\n" +
 	"\tmemory_mb\x18\x02 \x01(\x05R\bmemoryMb\x12\x17\n" +

@@ -62,7 +62,7 @@ func (s *Server) persist(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error 
 	}
 	if ae == nil {
 		ae = &agentpb.ApplyEdge{}
-	} else if len(ae.GetVisitorSalt()) > 0 || ae.GetVisitorSaltDay() != "" || len(ae.GetNextVisitorSalt()) > 0 || ae.GetNextVisitorSaltDay() != "" || len(ae.GetPowKey()) > 0 || len(ae.GetPrevPowKey()) > 0 {
+	} else if len(ae.GetVisitorSalt()) > 0 || ae.GetVisitorSaltDay() != "" || len(ae.GetNextVisitorSalt()) > 0 || ae.GetNextVisitorSaltDay() != "" || len(ae.GetPowKey()) > 0 || len(ae.GetPrevPowKey()) > 0 || len(ae.GetNextPowKey()) > 0 {
 		// Never persist daily visitor salts or PoW HMAC signing keys to disk; they stay in memory only.
 		cp := proto.Clone(ae).(*agentpb.ApplyEdge)
 		cp.VisitorSalt = nil
@@ -71,6 +71,7 @@ func (s *Server) persist(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error 
 		cp.NextVisitorSaltDay = ""
 		cp.PowKey = nil
 		cp.PrevPowKey = nil
+		cp.NextPowKey = nil
 		ae = cp
 	}
 	b, err := protojson.Marshal(ae)

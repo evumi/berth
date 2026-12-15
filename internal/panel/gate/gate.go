@@ -95,12 +95,14 @@ func (g *Gate) visitorSalts() (day string, salt []byte, nextDay string, nextSalt
 	return day, ensure(day), nextDay, ensure(nextDay)
 }
 
-// attackModeKeys returns today's and yesterday's in-memory 32-byte HMAC keys shared across
-// ingress nodes so Attack Mode PoW clearance cookies verify seamlessly across nodes and UTC midnight.
-func (g *Gate) attackModeKeys() (cur, prev []byte) {
+// attackModeKeys returns today's, yesterday's, and tomorrow's in-memory 32-byte HMAC keys shared
+// across ingress nodes so Attack Mode PoW clearance cookies verify seamlessly across multi-ingress
+// nodes even during staggered UTC midnight key rollover.
+func (g *Gate) attackModeKeys() (cur, prev, next []byte) {
 	now := g.c.Now().UTC()
 	today := now.Format("2006-01-02")
 	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	tomorrow := now.AddDate(0, 0, 1).Format("2006-01-02")
 
 	g.saltMu.Lock()
 	defer g.saltMu.Unlock()
@@ -121,7 +123,7 @@ func (g *Gate) attackModeKeys() (cur, prev []byte) {
 		g.powKeys[k] = buf
 		return append([]byte(nil), buf...)
 	}
-	return ensure(today), ensure(yesterday)
+	return ensure(today), ensure(yesterday), ensure(tomorrow)
 }
 
 // New returns a Gate.
