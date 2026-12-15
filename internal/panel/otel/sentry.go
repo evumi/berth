@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/otelstore"
@@ -28,10 +30,21 @@ const (
 	MaxSentryEventsPerEnvelope = 20
 	// MaxSourceMapUploadFiles bounds one batch upload request.
 	MaxSourceMapUploadFiles = 20
+	// MaxSentryFramesPerEvent bounds stack frames processed per event.
+	MaxSentryFramesPerEvent = 100
+	// MaxSentryTagsPerEvent bounds custom tags copied from one Sentry event.
+	MaxSentryTagsPerEvent = 64
+	// MaxSentryEnvelopeMaps bounds parsed Source Maps cached across one envelope.
+	MaxSentryEnvelopeMaps = 8
+	// SentryProjectRatePerMin limits authenticated ingestion requests per project per minute.
+	SentryProjectRatePerMin = 600
 )
 
 // ErrSentryAuthFailed signals an invalid Sentry public key or unknown numeric project ID.
 var ErrSentryAuthFailed = errors.New("invalid sentry credentials")
+
+// ErrSentryRateLimited signals that an authenticated Sentry project exceeded its ingest rate limit.
+var ErrSentryRateLimited = errors.New("sentry project rate limit exceeded")
 
 // SourceMapUploadFile is one file entry in POST .../otel/sourcemaps.
 type SourceMapUploadFile struct {
@@ -183,15 +196,43 @@ func (m *Manager) UploadSourceMaps(ctx context.Context, orgID, serviceID, releas
 		return nil, core.ErrNotFound
 	}
 
-	out := make([]core.OTelSourceMapMeta, 0, len(files))
-	now := m.now()
+	// Enforce per-org OTel storage ceiling before storing large source map blobs.
+	settings, serr := m.Settings(ctx)
+	if serr != nil {
+		settings = core.DefaultOTelPlatform()
+	}
+	retentionDays := settings.RetentionDays
+	if retentionDays <= 0 {
+		retentionDays = core.OTelDefaultRetainDay
+	}
+	maxBytes := int64(settings.MaxStorageMBPerOrg) << 20
+	if maxBytes <= 0 {
+		maxBytes = int64(core.OTelDefaultMaxMB) << 20
+	}
+	if usage, uerr := m.cfg.Telemetry.OrgUsage(ctx, org.ID, org.Slug, maxBytes, retentionDays); uerr == nil && usage.TotalBytes >= maxBytes {
+		m.schedulePrune(org.ID, org.Slug)
+		return nil, &InputError{Field: "files", Message: "organization OpenTelemetry storage limit reached; delete old source maps or increase storage cap"}
+	}
+
+	// Validate every file before writing any row so partial un-audited writes never occur.
 	for i, f := range files {
 		if strings.TrimSpace(f.Path) == "" {
 			return nil, &InputError{Field: fmt.Sprintf("files[%d].path", i), Message: "file path is required"}
 		}
+		if norm := otelstore.NormalizeSourceMapPath(f.Path); norm == "" || len(norm) > 512 {
+			return nil, &InputError{Field: fmt.Sprintf("files[%d].path", i), Message: "invalid source map file path"}
+		}
 		if len(f.Map) == 0 {
 			return nil, &InputError{Field: fmt.Sprintf("files[%d].map", i), Message: "source map JSON is required"}
 		}
+		if _, perr := otelstore.ParseSourceMap([]byte(f.Map)); perr != nil {
+			return nil, &InputError{Field: fmt.Sprintf("files[%d].map", i), Message: perr.Error()}
+		}
+	}
+
+	out := make([]core.OTelSourceMapMeta, 0, len(files))
+	now := m.now()
+	for i, f := range files {
 		meta, err := m.cfg.Telemetry.PutSourceMap(ctx, orgID, org.Slug, svc.ID, release, deploymentID, f.Path, userID, []byte(f.Map), now)
 		if err != nil {
 			if errors.Is(err, core.ErrInvalid) {
@@ -303,52 +344,113 @@ func decompressSentryBody(body []byte, contentEncoding string) ([]byte, error) {
 	}
 }
 
+func (m *Manager) allowSentryProject(projectNum int64) bool {
+	now := m.now()
+	m.sentryRateMu.Lock()
+	defer m.sentryRateMu.Unlock()
+	if m.sentryProjRate == nil {
+		m.sentryProjRate = map[int64]svcRateWindow{}
+	}
+	if len(m.sentryProjRate) > 4096 {
+		for k, w := range m.sentryProjRate {
+			if now.Sub(w.windowStart) >= time.Minute {
+				delete(m.sentryProjRate, k)
+			}
+		}
+	}
+	w := m.sentryProjRate[projectNum]
+	if w.windowStart.IsZero() || now.Sub(w.windowStart) >= time.Minute {
+		m.sentryProjRate[projectNum] = svcRateWindow{windowStart: now, count: 1}
+		return true
+	}
+	if w.count >= SentryProjectRatePerMin {
+		return false
+	}
+	w.count++
+	m.sentryProjRate[projectNum] = w
+	return true
+}
+
+func (m *Manager) authenticateSentryKey(ctx context.Context, projectNum int64, authKey string) (*core.OTelSentryKey, error) {
+	if authKey == "" {
+		return nil, ErrSentryAuthFailed
+	}
+	key, err := m.cfg.Store.System().OTelSentryKeyByProjectNum(ctx, projectNum)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return nil, ErrSentryAuthFailed
+		}
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare([]byte(authKey), []byte(key.PublicKey)) != 1 {
+		return nil, ErrSentryAuthFailed
+	}
+	return key, nil
+}
+
 // IngestSentryPayload authenticates and ingests either a Sentry Envelope (envelope=true)
 // or a legacy Sentry /store/ JSON event (envelope=false) into the org's isolated otelstore.
 func (m *Manager) IngestSentryPayload(ctx context.Context, projectNum int64, authKey string, body []byte, contentEncoding string, envelope bool) (string, error) {
 	if m.cfg.Store == nil || m.cfg.Telemetry == nil {
 		return "", core.ErrNotFound
 	}
-	raw, err := decompressSentryBody(body, contentEncoding)
-	if err != nil {
-		return "", &InputError{Field: "body", Message: err.Error()}
-	}
 
 	var (
+		key             *core.OTelSentryKey
+		raw             []byte
 		envelopeEventID string
-		dsnKey          string
 		events          []sentryEventPayload
+		err             error
 	)
-	if envelope {
-		envelopeEventID, dsnKey, events, err = parseSentryEnvelope(raw)
+
+	// Authenticate before decompressing/parsing whenever authKey is supplied via header/query
+	// (always required on /store/). For browser sendBeacon envelopes carrying DSN in the first
+	// line only, decompress and inspect only the bounded envelope header line before parsing items.
+	if !envelope || authKey != "" {
+		key, err = m.authenticateSentryKey(ctx, projectNum, authKey)
+		if err != nil {
+			return "", err
+		}
+		if !m.allowSentryProject(projectNum) {
+			return "", ErrSentryRateLimited
+		}
+		raw, err = decompressSentryBody(body, contentEncoding)
 		if err != nil {
 			return "", &InputError{Field: "body", Message: err.Error()}
 		}
+		if envelope {
+			envelopeEventID, _, events, err = parseSentryEnvelope(raw)
+			if err != nil {
+				return "", &InputError{Field: "body", Message: err.Error()}
+			}
+		} else {
+			var ev sentryEventPayload
+			if err := json.Unmarshal(bytes.TrimSpace(raw), &ev); err != nil {
+				return "", &InputError{Field: "body", Message: "invalid Sentry event JSON"}
+			}
+			envelopeEventID = ev.EventID
+			events = []sentryEventPayload{ev}
+		}
 	} else {
-		var ev sentryEventPayload
-		if err := json.Unmarshal(bytes.TrimSpace(raw), &ev); err != nil {
-			return "", &InputError{Field: "body", Message: "invalid Sentry event JSON"}
+		raw, err = decompressSentryBody(body, contentEncoding)
+		if err != nil {
+			return "", &InputError{Field: "body", Message: err.Error()}
 		}
-		envelopeEventID = ev.EventID
-		events = []sentryEventPayload{ev}
-	}
-
-	if authKey == "" && dsnKey != "" {
-		authKey = dsnKey
-	}
-	if authKey == "" {
-		return "", ErrSentryAuthFailed
-	}
-
-	key, err := m.cfg.Store.System().OTelSentryKeyByProjectNum(ctx, projectNum)
-	if err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			return "", ErrSentryAuthFailed
+		hdrID, dsnKey, nextPos, herr := parseSentryEnvelopeHeader(raw)
+		if herr != nil {
+			return "", &InputError{Field: "body", Message: herr.Error()}
 		}
-		return "", err
-	}
-	if subtle.ConstantTimeCompare([]byte(authKey), []byte(key.PublicKey)) != 1 {
-		return "", ErrSentryAuthFailed
+		key, err = m.authenticateSentryKey(ctx, projectNum, dsnKey)
+		if err != nil {
+			return "", err
+		}
+		if !m.allowSentryProject(projectNum) {
+			return "", ErrSentryRateLimited
+		}
+		envelopeEventID, events, err = parseSentryEnvelopeItems(raw, nextPos, hdrID)
+		if err != nil {
+			return "", &InputError{Field: "body", Message: err.Error()}
+		}
 	}
 
 	// Resolve org, service, and environment authoritatively via org-scoped store.
@@ -405,12 +507,14 @@ func (m *Manager) IngestSentryPayload(ctx context.Context, projectNum int64, aut
 	}
 
 	now := m.now()
+	// Share one bounded Source Map cache across all events in this envelope to cap RAM & CPU.
+	envelopeMaps := map[string]*otelstore.SourceMap{}
 	var converted []otelstore.ExternalErrorInput
 	for _, ev := range events {
 		if len(converted) >= MaxSentryEventsPerEnvelope {
 			break
 		}
-		ext, ok := m.convertSentryEvent(ctx, org.ID, org.Slug, svc, env, liveDepID, liveSHA, liveDepAt, ev, now)
+		ext, ok := m.convertSentryEvent(ctx, org.ID, org.Slug, svc, env, liveDepID, liveSHA, liveDepAt, ev, now, envelopeMaps)
 		if ok {
 			converted = append(converted, ext)
 		}
@@ -455,9 +559,9 @@ type sentryEventPayload struct {
 		Method string `json:"method"`
 	} `json:"request"`
 	User *struct {
-		ID       string `json:"id"`
-		Username string `json:"username"`
-		Email    string `json:"email"`
+		ID       json.RawMessage `json:"id"`
+		Username string          `json:"username"`
+		Email    string          `json:"email"`
 	} `json:"user"`
 	Breadcrumbs json.RawMessage `json:"breadcrumbs"`
 	Tags        map[string]any  `json:"tags"`
@@ -483,16 +587,17 @@ type sentryStackFrame struct {
 	InApp    *bool  `json:"in_app"`
 }
 
-func parseSentryEnvelope(raw []byte) (eventID, dsnKey string, events []sentryEventPayload, err error) {
-	pos := 0
-	n := len(raw)
-	line, next := readEnvelopeLine(raw, pos)
+func parseSentryEnvelopeHeader(raw []byte) (eventID, dsnKey string, nextPos int, err error) {
+	line, next := readEnvelopeLine(raw, 0)
 	if len(line) == 0 {
-		return "", "", nil, errors.New("empty sentry envelope")
+		return "", "", 0, errors.New("empty sentry envelope")
+	}
+	if len(line) > 4096 {
+		return "", "", 0, errors.New("sentry envelope header too large")
 	}
 	var hdr sentryEnvelopeHeader
 	if err := json.Unmarshal(line, &hdr); err != nil {
-		return "", "", nil, errors.New("invalid sentry envelope header")
+		return "", "", 0, errors.New("invalid sentry envelope header")
 	}
 	eventID = strings.TrimSpace(hdr.EventID)
 	if hdr.DSN != "" {
@@ -500,7 +605,21 @@ func parseSentryEnvelope(raw []byte) (eventID, dsnKey string, events []sentryEve
 			dsnKey = u.User.Username()
 		}
 	}
-	pos = next
+	return eventID, dsnKey, next, nil
+}
+
+func parseSentryEnvelope(raw []byte) (eventID, dsnKey string, events []sentryEventPayload, err error) {
+	hdrID, dsnKey, next, err := parseSentryEnvelopeHeader(raw)
+	if err != nil {
+		return "", "", nil, err
+	}
+	eventID, events, err = parseSentryEnvelopeItems(raw, next, hdrID)
+	return eventID, dsnKey, events, err
+}
+
+func parseSentryEnvelopeItems(raw []byte, pos int, eventID string) (string, []sentryEventPayload, error) {
+	n := len(raw)
+	var events []sentryEventPayload
 
 	for pos < n {
 		// Skip blank separator lines between items.
@@ -516,14 +635,15 @@ func parseSentryEnvelope(raw []byte) (eventID, dsnKey string, events []sentryEve
 		}
 		var ih sentryItemHeader
 		if err := json.Unmarshal(itemLine, &ih); err != nil {
-			return "", "", nil, errors.New("invalid sentry envelope item header")
+			return "", nil, errors.New("invalid sentry envelope item header")
 		}
 		pos = afterHdr
 
 		var payload []byte
 		if ih.Length != nil {
-			if *ih.Length < 0 || pos+*ih.Length > n {
-				return "", "", nil, errors.New("sentry envelope item length out of bounds")
+			// Check *ih.Length > n-pos (NOT pos+*ih.Length > n) to prevent signed integer overflow panic.
+			if *ih.Length < 0 || *ih.Length > n-pos {
+				return "", nil, errors.New("sentry envelope item length out of bounds")
 			}
 			payload = raw[pos : pos+*ih.Length]
 			pos += *ih.Length
@@ -545,7 +665,7 @@ func parseSentryEnvelope(raw []byte) (eventID, dsnKey string, events []sentryEve
 			}
 		}
 	}
-	return eventID, dsnKey, events, nil
+	return eventID, events, nil
 }
 
 func readEnvelopeLine(b []byte, start int) ([]byte, int) {
@@ -568,23 +688,31 @@ func (m *Manager) convertSentryEvent(
 	liveDepAt int64,
 	ev sentryEventPayload,
 	now time.Time,
+	smCache map[string]*otelstore.SourceMap,
 ) (otelstore.ExternalErrorInput, bool) {
 	errType := ""
 	message := ""
 	stack := ""
 
-	releases := []string{strings.TrimSpace(ev.Release), liveSHA, liveDepID}
-	smCache := map[string]*otelstore.SourceMap{}
+	relKey := strings.TrimSpace(ev.Release)
+	releases := []string{relKey, liveSHA, liveDepID}
+	if smCache == nil {
+		smCache = map[string]*otelstore.SourceMap{}
+	}
 	lookupMap := func(filePath string) *otelstore.SourceMap {
 		norm := otelstore.NormalizeSourceMapPath(filePath)
 		if norm == "" {
 			return nil
 		}
-		if sm, ok := smCache[norm]; ok {
+		ck := relKey + "\x00" + norm
+		if sm, ok := smCache[ck]; ok {
 			return sm
 		}
+		if len(smCache) >= MaxSentryEnvelopeMaps {
+			return nil
+		}
 		sm, _ := m.cfg.Telemetry.LookupSourceMap(ctx, orgID, orgSlug, svc.ID, releases, norm)
-		smCache[norm] = sm
+		smCache[ck] = sm
 		return sm
 	}
 
@@ -622,7 +750,12 @@ func (m *Manager) convertSentryEvent(
 	}
 	if errType == "" {
 		if lvl := strings.TrimSpace(ev.Level); lvl != "" {
-			errType = strings.ToUpper(lvl[:1]) + strings.ToLower(lvl[1:])
+			r, sz := utf8.DecodeRuneInString(lvl)
+			if r != utf8.RuneError && sz > 0 {
+				errType = string(unicode.ToUpper(r)) + strings.ToLower(lvl[sz:])
+			} else {
+				errType = "Error"
+			}
 		} else {
 			errType = "Error"
 		}
@@ -664,23 +797,32 @@ func (m *Manager) convertSentryEvent(
 		attrs["sentry.runtime"] = ctxVal
 	}
 	if ev.User != nil {
-		if u := strings.TrimSpace(ev.User.ID); u != "" {
-			attrs["sentry.user"] = u
+		if u := parseSentryUserID(ev.User.ID); u != "" {
+			attrs["sentry.user"] = trimMax(u, 64)
 		} else if u := strings.TrimSpace(ev.User.Username); u != "" {
-			attrs["sentry.user"] = u
+			attrs["sentry.user"] = trimMax(u, 64)
 		} else if e := maskSentryEmail(ev.User.Email); e != "" {
-			attrs["sentry.user"] = e
+			attrs["sentry.user"] = trimMax(e, 80)
 		}
 	}
 	if bc := extractSentryBreadcrumbs(ev.Breadcrumbs); bc != "" {
 		attrs["berth.breadcrumbs"] = bc
 	}
+	tagCount := 0
 	for k, v := range ev.Tags {
-		kl := strings.ToLower(strings.TrimSpace(k))
-		if kl == "" || strings.Contains(kl, "secret") || strings.Contains(kl, "token") || strings.Contains(kl, "password") || strings.Contains(kl, "cookie") || strings.Contains(kl, "auth") {
+		if tagCount >= MaxSentryTagsPerEvent {
+			break
+		}
+		kt := strings.TrimSpace(k)
+		if kt == "" || len(kt) > 64 || core.LogSecretName(kt) {
 			continue
 		}
-		attrs["tag."+k] = fmt.Sprint(v)
+		sv := strings.TrimSpace(fmt.Sprint(v))
+		if sv == "" {
+			continue
+		}
+		attrs["tag."+kt] = trimMax(stripURLSecrets(sv), 256)
+		tagCount++
 	}
 
 	tsMs := parseSentryTimestampMS(ev.Timestamp, now)
@@ -724,7 +866,12 @@ func formatSentryStack(errType, errVal string, frames []sentryStackFrame, lookup
 		b.WriteByte('\n')
 	}
 	// Sentry frames are ordered oldest -> newest (innermost culprit last); reverse so top frame is culprit.
-	for i := len(frames) - 1; i >= 0; i-- {
+	startIdx := len(frames) - 1
+	minIdx := 0
+	if len(frames) > MaxSentryFramesPerEvent {
+		minIdx = len(frames) - MaxSentryFramesPerEvent
+	}
+	for i := startIdx; i >= minIdx; i-- {
 		f := frames[i]
 		file := strings.TrimSpace(f.AbsPath)
 		if file == "" {
@@ -750,10 +897,8 @@ func formatSentryStack(errType, errVal string, frames []sentryStackFrame, lookup
 			}
 		}
 
-		// Strip query strings / fragments from frame URLs to avoid leaking tokens.
-		if idx := strings.IndexAny(file, "?#"); idx >= 0 {
-			file = file[:idx]
-		}
+		// Strip userinfo credentials, query strings, and fragments from frame URLs.
+		file = stripURLSecrets(file)
 		b.WriteString("    at ")
 		if fn != "" {
 			b.WriteString(fn)
@@ -784,24 +929,63 @@ func writeFilePos(b *strings.Builder, file string, ln, col int) {
 	}
 }
 
+func stripURLSecrets(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Scheme != "" {
+			u.User = nil
+			u.RawQuery = ""
+			u.Fragment = ""
+			return u.String()
+		}
+	}
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	return s
+}
+
+func parseSentryUserID(raw json.RawMessage) string {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(t, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(t))
+	dec.UseNumber()
+	if dec.Decode(&n) == nil {
+		return strings.TrimSpace(n.String())
+	}
+	return ""
+}
+
 func sanitizeSentryRoute(ev sentryEventPayload) string {
 	if tx := strings.TrimSpace(ev.Transaction); tx != "" {
-		return tx
+		return stripURLSecrets(tx)
 	}
 	if ev.Request != nil && strings.TrimSpace(ev.Request.URL) != "" {
 		rawURL := strings.TrimSpace(ev.Request.URL)
-		pathOnly := rawURL
-		if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
-			pathOnly = u.Path
-		} else if idx := strings.IndexAny(pathOnly, "?#"); idx >= 0 {
-			pathOnly = pathOnly[:idx]
+		pathOnly := stripURLSecrets(rawURL)
+		if u, err := url.Parse(rawURL); err == nil && (u.Path != "" || u.Host != "") {
+			if u.Path != "" {
+				pathOnly = u.Path
+			} else {
+				pathOnly = "/"
+			}
 		}
 		if m := strings.ToUpper(strings.TrimSpace(ev.Request.Method)); m != "" {
 			return m + " " + pathOnly
 		}
 		return pathOnly
 	}
-	return strings.TrimSpace(ev.Culprit)
+	return stripURLSecrets(ev.Culprit)
 }
 
 func extractSentryTrace(contexts map[string]any) (traceID, spanID string) {
@@ -824,21 +1008,42 @@ func extractSentryTrace(contexts map[string]any) (traceID, spanID string) {
 	return traceID, spanID
 }
 
-func parseSentryTimestampMS(raw json.RawMessage, now time.Time) int64 {
+// Valid epoch window for Sentry timestamps: 2000-01-01 .. 2100-01-01 UTC (in ms).
+const (
+	minSentryEpochMS int64 = 946_684_800_000
+	maxSentryEpochMS int64 = 4_102_444_800_000
+)
+
+func parseSentryTimestampMS(raw json.RawMessage, fallback time.Time) int64 {
+	fb := int64(0)
+	if !fallback.IsZero() {
+		fb = fallback.UTC().UnixMilli()
+	}
 	if len(raw) == 0 {
-		return now.UTC().UnixMilli()
+		return fb
 	}
 	var f float64
-	if json.Unmarshal(raw, &f) == nil && f > 1_000_000_000 {
-		return int64(f * 1000)
+	if json.Unmarshal(raw, &f) == nil && f >= 946_684_800 && f <= 4_102_444_800_000 {
+		ms := int64(f * 1000)
+		if f >= 1e11 {
+			// Already milliseconds (some clients/proxies emit ms instead of seconds).
+			ms = int64(f)
+		}
+		if ms >= minSentryEpochMS && ms <= maxSentryEpochMS {
+			return ms
+		}
+		return fb
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
 		if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s)); err == nil {
-			return t.UTC().UnixMilli()
+			ms := t.UTC().UnixMilli()
+			if ms >= minSentryEpochMS && ms <= maxSentryEpochMS {
+				return ms
+			}
 		}
 	}
-	return now.UTC().UnixMilli()
+	return fb
 }
 
 type sentryBreadcrumbIn struct {
@@ -895,7 +1100,7 @@ func extractSentryBreadcrumbs(raw json.RawMessage) string {
 			Type: trimMax(strings.TrimSpace(b.Type), 32),
 			Cat:  trimMax(strings.TrimSpace(b.Category), 48),
 			Lvl:  trimMax(strings.TrimSpace(b.Level), 16),
-			Msg:  trimMax(strings.TrimSpace(b.Message), 200),
+			Msg:  trimMax(stripURLSecrets(b.Message), 200),
 		}
 		if len(b.Timestamp) > 0 {
 			if ts := parseSentryTimestampMS(b.Timestamp, time.Time{}); ts > 0 {
@@ -911,9 +1116,7 @@ func extractSentryBreadcrumbs(raw json.RawMessage) string {
 				}
 				sv := strings.TrimSpace(fmt.Sprint(v))
 				if kl == "url" || kl == "from" || kl == "to" {
-					if idx := strings.IndexAny(sv, "?#"); idx >= 0 {
-						sv = sv[:idx]
-					}
+					sv = stripURLSecrets(sv)
 				}
 				if sv != "" {
 					dm[kl] = trimMax(sv, 128)
@@ -974,9 +1177,16 @@ func maskSentryEmail(raw string) string {
 	return local[:2] + "***@" + dom
 }
 
-func trimMax(s string, max int) string {
-	if len(s) <= max {
+func trimMax(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:max]
+	if maxBytes <= 0 {
+		return ""
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

@@ -1043,7 +1043,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	orch.SetVolumeMover(offlineVolumes{server: srv})
 	// ---- autoscaling and release controls (scale.go) ----
 	autoscaler := newAutoscaler(db, reg, orch, log)
-	scaleToZeroMgr := scaletozero.New(scaletozero.Config{Store: db, Heartbeats: reg, Controller: orch, Log: log})
+	scaleToZeroMgr := scaletozero.New(scaletozero.Config{Store: db, Heartbeats: reg, Controller: orch, PanelHosts: pu.Hosts, Log: log})
 	approvals := approvalSweeper(db, orch, data.notify, log)
 	// ---- end autoscaling and release controls ----
 	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, c.publicIP, log) // alerts.go

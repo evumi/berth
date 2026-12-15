@@ -109,12 +109,12 @@ func TestScaleToZeroSweepAndAutoWake(t *testing.T) {
 		t.Fatal("slept prematurely")
 	}
 
-	// Traffic arrives at +10m -> updates LastActiveAt, resets idle timer.
+	// Traffic arrives at +10m on the GET/HEAD -read router -> updates LastActiveAt, resets idle timer.
 	now = now.Add(10 * time.Minute)
-	hb.reqs[routing.DomainRouterPrefix+dm.ID+"@file"] = 15
+	hb.reqs[routing.DomainRouterPrefix+dm.ID+"-read@file"] = 5
 	mgr.Sweep(ctx)
 	if ctrl.sleeps.Load() != 0 {
-		t.Fatal("slept despite recent traffic")
+		t.Fatal("slept despite recent traffic on -read router")
 	}
 
 	// 16m later with zero traffic -> puts service to sleep!
@@ -205,8 +205,16 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 	if err := st.Org(org.ID).CreateDomain(ctx, dm); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.System().UpsertNode(ctx, &core.Node{
+		ID:        "node_1",
+		Name:      "worker-1",
+		Status:    core.NodeOnline,
+		BackendIP: "10.0.0.2",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	var proxiedHost, proxiedPath, proxiedBody, spoofHeader string
+	var proxiedHost, proxiedPath, proxiedBody, spoofHeader, xfProto, gotCookie string
 	ctrl := &fakeCtrl{st: st, now: func() time.Time { return now }}
 	mgr := New(Config{
 		Store:            st,
@@ -218,19 +226,33 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 			proxiedHost = r.Host
 			proxiedPath = r.URL.Path
 			spoofHeader = r.Header.Get("X-Berth-User")
+			xfProto = r.Header.Get("X-Forwarded-Proto")
+			gotCookie = r.Header.Get("Cookie")
 			b, _ := io.ReadAll(r.Body)
 			proxiedBody = string(b)
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-Berth-Fake": {"bad"}},
 				Body:       io.NopCloser(strings.NewReader(`{"received":true}`)),
 			}, nil
 		}),
 	})
 
-	// Simulate the woken container becoming healthy 40ms after the request arrives.
+	// Simulate an untrusted loopback/mismatched backend first (must be rejected), then a valid node_1 backend.
 	go func() {
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
+		_ = st.Org(org.ID).CreateInstance(ctx, &core.Instance{
+			ID:            "ins_ssrf",
+			OrgID:         org.ID,
+			ServiceID:     svc.ID,
+			EnvironmentID: prod.ID,
+			DeploymentID:  "dep_wake",
+			NodeID:        "node_1",
+			State:         core.InstanceHealthy,
+			Weight:        100,
+			BackendAddr:   "[::ffff:169.254.169.254]:80",
+		})
+		time.Sleep(25 * time.Millisecond)
 		_ = st.Org(org.ID).CreateInstance(ctx, &core.Instance{
 			ID:            "ins_woken",
 			OrgID:         org.ID,
@@ -240,7 +262,7 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 			NodeID:        "node_1",
 			State:         core.InstanceHealthy,
 			Weight:        100,
-			BackendAddr:   "127.0.0.1:18080",
+			BackendAddr:   "10.0.0.2:18080",
 		})
 	}()
 
@@ -248,6 +270,8 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://hook.example.com/webhooks/stripe", strings.NewReader(`{"evt":"paid"}`))
 	req.Host = "hook.example.com"
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Cookie", "__Host-berth_pow=secret; session=abc")
 	req.Header.Set("X-Berth-User", "spoofed@evil.com")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -261,6 +285,31 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 	if spoofHeader != "" {
 		t.Fatalf("expected X-Berth-* stripped before proxy, got %q", spoofHeader)
 	}
+	if xfProto != "https" {
+		t.Fatalf("expected X-Forwarded-Proto=https preserved, got %q", xfProto)
+	}
+	if gotCookie != "session=abc" {
+		t.Fatalf("expected Berth cookies stripped before proxy, got %q", gotCookie)
+	}
+	if rec.Header().Get("X-Berth-Fake") != "" {
+		t.Fatalf("expected backend X-Berth-* response header stripped, got %q", rec.Header().Get("X-Berth-Fake"))
+	}
+
+	// Error-page subrequests (/_berth/error/...) must pass straight through to next even on a sleeping host.
+	_ = st.Org(org.ID).SetServiceSleeping(ctx, svc.ID, now)
+	mgr.InvalidateHosts()
+	errCalled := false
+	errH := mgr.WakeHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		errCalled = true
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	errReq := httptest.NewRequest(http.MethodGet, "https://hook.example.com/_berth/error/waf-unavailable", nil)
+	errReq.Host = "hook.example.com"
+	errRec := httptest.NewRecorder()
+	errH.ServeHTTP(errRec, errReq)
+	if !errCalled || errRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected /_berth/error/ passthrough, got called=%v code=%d", errCalled, errRec.Code)
+	}
 
 	// Timeout fallback returns 503 Retry-After: 2 cleanly when no instance comes up.
 	mgrTimeout := New(Config{
@@ -271,11 +320,28 @@ func TestWakeHandlerSyncHoldAndProxy(t *testing.T) {
 		Now:              func() time.Time { return now },
 	})
 	_ = st.Org(org.ID).UpdateInstanceRouting(ctx, "ins_woken", "", core.InstanceStopped, 0)
+	_ = st.Org(org.ID).SetServiceSleeping(ctx, svc.ID, now)
 	tReq := httptest.NewRequest(http.MethodPost, "https://hook.example.com/webhooks/timeout", nil)
 	tReq.Host = "hook.example.com"
 	tRec := httptest.NewRecorder()
 	mgrTimeout.WakeHandler(http.NotFoundHandler()).ServeHTTP(tRec, tReq)
 	if tRec.Code != http.StatusServiceUnavailable || tRec.Header().Get("Retry-After") != "2" {
 		t.Fatalf("expected 503 timeout fallback, got %d hdr=%v", tRec.Code, tRec.Header())
+	}
+
+	// Live awake service must NOT be intercepted by WakeHandler (falls through to next).
+	_ = st.Org(org.ID).SetServiceSleeping(ctx, svc.ID, time.Time{})
+	mgr.InvalidateHosts()
+	livePass := false
+	liveH := mgr.WakeHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		livePass = true
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	liveReq := httptest.NewRequest(http.MethodPost, "https://hook.example.com/live", nil)
+	liveReq.Host = "hook.example.com"
+	liveRec := httptest.NewRecorder()
+	liveH.ServeHTTP(liveRec, liveReq)
+	if !livePass || liveRec.Code != http.StatusTeapot {
+		t.Fatalf("awake service should not be intercepted: livePass=%v code=%d", livePass, liveRec.Code)
 	}
 }

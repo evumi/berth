@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -137,11 +138,27 @@ func bundlesHaveErrorCandidates(bundles []otelwire.TraceBundle) bool {
 
 func upsertErrorEventsForTrace(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, insertedSpans []otelwire.SpanWire, summaryInserted bool, now time.Time) error {
 	events := extractErrorEvents(orgID, tb, insertedSpans, summaryInserted, now)
+	if len(events) == 0 {
+		return nil
+	}
+	// Bounded per-batch source map cache avoids repeated gunzip+VLQ decoding inside the write tx.
+	type smKey struct{ svc, sha, dep, fp string }
+	smCache := map[smKey]*SourceMap{}
+	const maxBatchSourceMaps = 8
 	for _, ev := range events {
 		if ev.stacktrace != "" && (ev.commitSHA != "" || ev.deploymentID != "") {
 			rels := []string{ev.commitSHA, ev.deploymentID}
 			if sym, n := SymbolicateStacktrace(ev.stacktrace, func(fp string) *SourceMap {
-				return lookupSourceMapInTx(ctx, tx, ev.orgID, ev.serviceID, rels, fp)
+				k := smKey{ev.serviceID, ev.commitSHA, ev.deploymentID, fp}
+				if sm, ok := smCache[k]; ok {
+					return sm
+				}
+				if len(smCache) >= maxBatchSourceMaps {
+					return nil
+				}
+				sm := lookupSourceMapInTx(ctx, tx, ev.orgID, ev.serviceID, rels, fp)
+				smCache[k] = sm
+				return sm
 			}); n > 0 {
 				ev.stacktrace = truncateUTF8(sym, maxSampleStacktraceBytes)
 			}
@@ -412,50 +429,72 @@ func buildSampleAttrsJSON(spanAttrs, eventAttrs map[string]string) string {
 	if len(spanAttrs) == 0 && len(eventAttrs) == 0 {
 		return "{}"
 	}
-	merged := make(map[string]string, len(spanAttrs)+len(eventAttrs))
-	for k, v := range spanAttrs {
+	merged := make(map[string]string, min(len(spanAttrs)+len(eventAttrs), 128))
+	putAttr := func(k, v string) {
 		if k == "" || v == "" {
-			continue
+			return
 		}
-		lim := 256
 		if k == "berth.breadcrumbs" {
-			lim = maxBreadcrumbsAttrBytes
-		}
-		merged[k] = truncateUTF8(v, lim)
-	}
-	for k, v := range eventAttrs {
-		if k == "" || v == "" || k == "exception.stacktrace" || k == "exception.message" || k == "exception.type" {
-			continue
+			// Keep breadcrumbs only when valid JSON within budget; never slice mid-JSON.
+			if len(v) <= maxBreadcrumbsAttrBytes && json.Valid([]byte(v)) {
+				merged[k] = v
+			}
+			return
 		}
 		merged[k] = truncateUTF8(v, 256)
+	}
+	for k, v := range spanAttrs {
+		putAttr(k, v)
+	}
+	for k, v := range eventAttrs {
+		if k == "exception.stacktrace" || k == "exception.message" || k == "exception.type" {
+			continue
+		}
+		putAttr(k, v)
 	}
 	if len(merged) == 0 {
 		return "{}"
 	}
-	b, err := json.Marshal(merged)
-	if err != nil {
-		return "{}"
-	}
-	if len(b) <= maxSampleAttrsBytes {
-		return string(b)
-	}
-	// Trim non-priority keys until within 2 KiB cap.
+	// Select entries within maxSampleAttrsBytes in O(N log N) with a single final json.Marshal:
+	// priority keys (http./db./rpc./berth./service.) are retained ahead of arbitrary tags.
+	var priority, other []string
 	for k := range merged {
 		if strings.HasPrefix(k, "http.") || strings.HasPrefix(k, "db.") || strings.HasPrefix(k, "rpc.") || strings.HasPrefix(k, "berth.") || strings.HasPrefix(k, "service.") {
+			priority = append(priority, k)
+		} else {
+			other = append(other, k)
+		}
+	}
+	sort.Strings(priority)
+	sort.Strings(other)
+	ordered := append(priority, other...)
+
+	selected := make(map[string]string, min(len(ordered), 64))
+	usedBytes := 2 // "{}"
+	for _, k := range ordered {
+		kb, err1 := json.Marshal(k)
+		vb, err2 := json.Marshal(merged[k])
+		if err1 != nil || err2 != nil {
 			continue
 		}
-		delete(merged, k)
-		if b2, err2 := json.Marshal(merged); err2 == nil && len(b2) <= maxSampleAttrsBytes {
-			return string(b2)
+		entrySize := len(kb) + 1 + len(vb) // "k":"v"
+		if len(selected) > 0 {
+			entrySize++ // leading comma
 		}
-	}
-	for k := range merged {
-		delete(merged, k)
-		if b2, err2 := json.Marshal(merged); err2 == nil && len(b2) <= maxSampleAttrsBytes {
-			return string(b2)
+		if usedBytes+entrySize > maxSampleAttrsBytes {
+			continue
 		}
+		selected[k] = merged[k]
+		usedBytes += entrySize
 	}
-	return "{}"
+	if len(selected) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(selected)
+	if err != nil || len(b) > maxSampleAttrsBytes {
+		return "{}"
+	}
+	return string(b)
 }
 
 func upsertExtractedError(ctx context.Context, tx *sql.Tx, ev extractedErrorEvent, now time.Time) error {

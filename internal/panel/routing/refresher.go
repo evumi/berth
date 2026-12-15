@@ -315,27 +315,40 @@ func (r *Refresher) inputWithNodes(ctx context.Context) (Input, []core.Node, err
 	if err != nil {
 		return Input{}, nil, err
 	}
+	hasRoutableProd := map[string]bool{}
+	for _, i := range insts {
+		if !previews[i.EnvironmentID] && Routable(i) {
+			hasRoutableProd[i.ServiceID] = true
+		}
+	}
 	sleepingServices := map[string]bool{}
 	for _, sv := range services {
-		if sv.Deleting || sv.Paused {
+		if sv.Deleting || sv.Paused || !sv.Public || !sv.ScaleToZeroActive() {
 			continue
 		}
 		if sv.Sleeping {
 			sleepingServices[sv.ID] = true
 			continue
 		}
-		if sv.ScaleToZeroActive() {
-			// Also route waking Scale-to-Zero services (already deployed once, 0 healthy instances)
-			// to the auto-wake page instead of flashing a 503 DeploymentNotReady page.
-			for _, dm := range domains {
-				if dm.ServiceID != sv.ID || previews[dm.EnvironmentID] {
-					continue
-				}
-				if live, lerr := r.store.Org(sv.OrgID).LiveDeployment(ctx, sv.ID, dm.EnvironmentID); lerr == nil && live != nil && live.Image != "" {
-					sleepingServices[sv.ID] = true
-				}
-				break
+		if hasRoutableProd[sv.ID] {
+			continue
+		}
+		// Only route non-sleeping Scale-to-Zero services to the auto-wake page while a
+		// TriggerWake deployment is actually in progress (never turn a crashed awake service
+		// into an infinite wake loop).
+		for _, dm := range domains {
+			if dm.ServiceID != sv.ID || previews[dm.EnvironmentID] {
+				continue
 			}
+			if deps, derr := r.store.Org(sv.OrgID).Deployments(ctx, sv.ID, dm.EnvironmentID, 5); derr == nil {
+				for _, dep := range deps {
+					if dep.Trigger == core.TriggerWake && dep.InProgress() {
+						sleepingServices[sv.ID] = true
+						break
+					}
+				}
+			}
+			break
 		}
 	}
 	statusHosts, err := sys.StatusPageCustomDomains(ctx)

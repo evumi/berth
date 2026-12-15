@@ -1,22 +1,27 @@
 package api
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/otel"
+	"github.com/evumi/berth/internal/panel/otelstore"
 )
 
 const (
 	// Max JSON upload request size for batch Source Map uploads (12 MiB).
 	sourceMapUploadBodyLimit = 12 << 20
-	sentryProjectRatePerMin  = 600
 	sentryIPRatePerMin       = 300
 )
 
@@ -39,6 +44,10 @@ func (s *server) getServiceSentryDSN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeSecret := core.CanEditArchitecture(s.effectiveRole(r, svc.ProjectID))
+	// Read-only bearer tokens (services:read without services:write) receive only the masked DSN.
+	if b := auth.BearerFrom(r.Context()); b != nil && !b.HasScope(oauth.ScopeServicesWrite) {
+		includeSecret = false
+	}
 	view, err := s.d.OTel.GetSentryDSN(ctx, os.OrgID(), svc.ID, env.ID, includeSecret)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -62,11 +71,9 @@ func (s *server) createServiceSentryDSN(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		EnvironmentID string `json:"environment_id"`
 	}
-	if r.Body != nil && r.ContentLength != 0 {
-		if err := decode(w, r, &req, 4096); err != nil {
-			s.writeError(w, r, err)
-			return
-		}
+	if err := decodeOptional(w, r, &req, 4096); err != nil {
+		s.writeError(w, r, err)
+		return
 	}
 	envParam := strings.TrimSpace(req.EnvironmentID)
 	if envParam == "" {
@@ -179,8 +186,12 @@ func (s *server) uploadServiceSourceMaps(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, r, err)
 		return
 	}
+	auditRelease := release
+	if auditRelease == "" && len(items) > 0 {
+		auditRelease = items[0].Release
+	}
 	s.audit(r, os, "otel.sourcemaps.upload", "service:"+svc.ID, map[string]any{
-		"release":       release,
+		"release":       auditRelease,
 		"deployment_id": deploymentID,
 		"count":         len(items),
 	})
@@ -189,7 +200,7 @@ func (s *server) uploadServiceSourceMaps(w http.ResponseWriter, r *http.Request)
 
 // uploadServiceSentryCompatReleaseFile implements a sentry-cli / @sentry/webpack-plugin
 // compatible multipart release artifact upload at
-// POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files.
+// POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files{/}.
 func (s *server) uploadServiceSentryCompatReleaseFile(w http.ResponseWriter, r *http.Request) {
 	if !s.otelAvailable(w, r) {
 		return
@@ -216,16 +227,22 @@ func (s *server) uploadServiceSentryCompatReleaseFile(w http.ResponseWriter, r *
 		s.writeError(w, r, err)
 		return
 	}
+	auditRelease := release
+	if auditRelease == "" && len(items) > 0 {
+		auditRelease = items[0].Release
+	}
 	s.audit(r, os, "otel.sourcemaps.upload", "service:"+svc.ID, map[string]any{
-		"release":       release,
+		"release":       auditRelease,
 		"deployment_id": deploymentID,
 		"count":         len(items),
 		"compat":        "sentry-cli",
 	})
-	if len(items) == 1 {
+	if len(items) == 1 && len(files) == 1 {
+		sum := sha1.Sum([]byte(files[0].Map))
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"id":          items[0].ID,
 			"name":        items[0].FilePath,
+			"sha1":        hex.EncodeToString(sum[:]),
 			"size":        items[0].SizeBytes,
 			"dateCreated": items[0].CreatedAt,
 		})
@@ -237,6 +254,9 @@ func (s *server) uploadServiceSentryCompatReleaseFile(w http.ResponseWriter, r *
 func parseMultipartSourceMaps(w http.ResponseWriter, r *http.Request, defaultRelease string) (release, deploymentID string, files []otel.SourceMapUploadFile, err error) {
 	r.Body = http.MaxBytesReader(w, r.Body, sourceMapUploadBodyLimit)
 	if err := r.ParseMultipartForm(sourceMapUploadBodyLimit); err != nil {
+		if _, tooBig := errors.AsType[*http.MaxBytesError](err); tooBig {
+			return "", "", nil, err
+		}
 		return "", "", nil, invalid("body", "invalid multipart form data")
 	}
 	defer func() {
@@ -256,16 +276,35 @@ func parseMultipartSourceMaps(w http.ResponseWriter, r *http.Request, defaultRel
 	if r.MultipartForm == nil || len(r.MultipartForm.File) == 0 {
 		return "", "", nil, invalid("file", "multipart upload must include a file field")
 	}
-	for _, fhs := range r.MultipartForm.File {
-		for _, fh := range fhs {
+	keys := make([]string, 0, len(r.MultipartForm.File))
+	totalParts := 0
+	for k, fhs := range r.MultipartForm.File {
+		keys = append(keys, k)
+		totalParts += len(fhs)
+	}
+	if totalParts == 0 {
+		return "", "", nil, invalid("file", "multipart upload must include a file field")
+	}
+	if totalParts > otel.MaxSourceMapUploadFiles {
+		return "", "", nil, invalid("files", "at most "+strconv.Itoa(otel.MaxSourceMapUploadFiles)+" source map files may be uploaded per request")
+	}
+	if nameOverride != "" && totalParts > 1 {
+		return "", "", nil, invalid("name", "name/file_path override cannot be used when uploading multiple files")
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, fh := range r.MultipartForm.File[k] {
 			f, err := fh.Open()
 			if err != nil {
 				return "", "", nil, invalid("file", "failed to open uploaded file")
 			}
-			raw, readErr := io.ReadAll(io.LimitReader(f, sourceMapUploadBodyLimit+1))
+			raw, readErr := io.ReadAll(io.LimitReader(f, otelstore.MaxSourceMapRawBytes+1))
 			_ = f.Close()
 			if readErr != nil {
 				return "", "", nil, invalid("file", "failed to read uploaded file")
+			}
+			if len(raw) > otelstore.MaxSourceMapRawBytes {
+				return "", "", nil, &http.MaxBytesError{Limit: otelstore.MaxSourceMapRawBytes}
 			}
 			fp := nameOverride
 			if fp == "" {
@@ -343,18 +382,14 @@ func (s *server) handleSentryIngest(w http.ResponseWriter, r *http.Request, enve
 		return
 	}
 
-	// Rate limit per client IP and per numeric project ID before reading large bodies.
+	// Rate limit per client IP pre-auth; per-project rate limiting runs AFTER authentication
+	// inside IngestSentryPayload so unauthenticated callers cannot exhaust a project's budget.
 	if s.sentryIngestIPs != nil {
 		if !s.sentryIngestIPs.Allow("ip:" + s.limiter.Client(r)) {
 			w.Header().Set("Retry-After", "60")
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"detail": "rate limit exceeded"})
 			return
 		}
-	}
-	if ok, wait := s.sentryIngestProjects.allow("sentry:"+strconv.FormatInt(projectNum, 10), s.now()); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(wait.Seconds()), 1)))
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"detail": "project rate limit exceeded"})
-		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, otel.MaxSentryBodyBytes+1024)
@@ -368,6 +403,11 @@ func (s *server) handleSentryIngest(w http.ResponseWriter, r *http.Request, enve
 	if err != nil {
 		if errors.Is(err, otel.ErrSentryAuthFailed) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"detail": "invalid sentry credentials"})
+			return
+		}
+		if errors.Is(err, otel.ErrSentryRateLimited) {
+			w.Header().Set("Retry-After", "60")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"detail": "project rate limit exceeded"})
 			return
 		}
 		if _, ok := errors.AsType[*otel.InputError](err); ok {

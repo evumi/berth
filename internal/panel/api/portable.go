@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
@@ -365,7 +366,7 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !migrate.ValidFormat(req.SourceFormat) {
-		s.writeError(w, r, invalid("source_format", "source_format must be berth, auto, coolify, dokploy, caprover, vercel, or compose"))
+		s.writeError(w, r, invalid("source_format", "source_format must be berth, auto, coolify, dokploy, caprover, vercel, railway, render, fly, heroku, or compose"))
 		return
 	}
 	var doc *portable.Document
@@ -1375,6 +1376,12 @@ func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.P
 		}
 		if err := im.os.UpdateService(ctx, sp.next); err != nil {
 			return fail(err)
+		}
+		if sp.cur.Sleeping && !sp.next.ScaleToZeroActive() {
+			_ = im.os.SetServiceSleeping(ctx, sp.next.ID, time.Time{})
+		}
+		if !sp.cur.ScaleToZeroActive() && sp.next.ScaleToZeroActive() {
+			_ = im.os.UpdateServiceLastActive(ctx, sp.next.ID, im.s.now())
 		}
 		if !reflect.DeepEqual(sp.cur.OTel, sp.next.OTel) {
 			im.otelChanged = true

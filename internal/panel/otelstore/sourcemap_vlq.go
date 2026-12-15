@@ -55,7 +55,7 @@ type rawSourceMapV3 struct {
 	SourceRoot     string   `json:"sourceRoot"`
 	Sources        []string `json:"sources"`
 	Names          []string `json:"names"`
-	Mappings       string   `json:"mappings"`
+	Mappings       *string  `json:"mappings"`
 	SourcesContent []string `json:"sourcesContent"`
 }
 
@@ -86,10 +86,10 @@ func ParseSourceMap(raw []byte) (*SourceMap, error) {
 	if r.Version != 3 {
 		return nil, fmt.Errorf("unsupported source map version %d (only v3 is supported)", r.Version)
 	}
-	if r.Mappings == "" {
+	if r.Mappings == nil {
 		return nil, errors.New("source map mappings field is required")
 	}
-	lines, err := decodeMappings(r.Mappings, len(r.Sources), len(r.Names))
+	lines, err := decodeMappings(*r.Mappings, len(r.Sources), len(r.Names))
 	if err != nil {
 		return nil, err
 	}
@@ -116,12 +116,22 @@ func decodeMappings(mappings string, numSources, numNames int) ([][]vlqSegment, 
 		totalSegs int
 	)
 
+	finishLine := func(segs []vlqSegment) []vlqSegment {
+		for k := 1; k < len(segs); k++ {
+			if segs[k].genCol < segs[k-1].genCol {
+				sort.SliceStable(segs, func(a, b int) bool { return segs[a].genCol < segs[b].genCol })
+				break
+			}
+		}
+		return segs
+	}
+
 	i := 0
 	n := len(mappings)
 	for i < n {
 		c := mappings[i]
 		if c == ';' {
-			lines = append(lines, curLine)
+			lines = append(lines, finishLine(curLine))
 			if len(lines) > maxSourceMapLines {
 				return nil, errors.New("source map exceeds maximum line count")
 			}
@@ -139,7 +149,7 @@ func decodeMappings(mappings string, numSources, numNames int) ([][]vlqSegment, 
 			return nil, errors.New("source map exceeds maximum mapping segment count")
 		}
 
-		// Decode 1, 4, or 5 VLQ integers for this segment.
+		// Decode 1, 4, or 5 VLQ integers for this segment per ECMA-426.
 		var fields [5]int32
 		fc := 0
 		for i < n && mappings[i] != ',' && mappings[i] != ';' {
@@ -157,7 +167,13 @@ func decodeMappings(mappings string, numSources, numNames int) ([][]vlqSegment, 
 		if fc == 0 {
 			continue
 		}
+		if fc != 1 && fc != 4 && fc != 5 {
+			return nil, fmt.Errorf("invalid VLQ segment: expected 1, 4, or 5 fields, got %d", fc)
+		}
 		genCol += fields[0]
+		if genCol < 0 {
+			return nil, errors.New("invalid VLQ segment: negative generated column")
+		}
 		seg := vlqSegment{
 			genCol:    genCol,
 			sourceIdx: -1,
@@ -167,7 +183,7 @@ func decodeMappings(mappings string, numSources, numNames int) ([][]vlqSegment, 
 			sourceIdx += fields[1]
 			origLine += fields[2]
 			origCol += fields[3]
-			if int(sourceIdx) >= 0 && int(sourceIdx) < numSources {
+			if int(sourceIdx) >= 0 && int(sourceIdx) < numSources && origLine >= 0 && origCol >= 0 {
 				seg.sourceIdx = sourceIdx
 				seg.origLine = origLine
 				seg.origCol = origCol
@@ -181,7 +197,7 @@ func decodeMappings(mappings string, numSources, numNames int) ([][]vlqSegment, 
 		}
 		curLine = append(curLine, seg)
 	}
-	lines = append(lines, curLine)
+	lines = append(lines, finishLine(curLine))
 	return lines, nil
 }
 
@@ -202,10 +218,11 @@ func decodeVLQInt(s string, pos int) (int32, int, error) {
 			return 0, pos, errors.New("invalid base64 VLQ character")
 		}
 		continuation := (digit & 32) != 0
-		if shift >= 30 {
+		val := uint32(digit & 31)
+		if shift > 30 || (shift == 30 && (continuation || val > 3)) {
 			return 0, pos, errors.New("VLQ integer overflow")
 		}
-		result |= uint32(digit&31) << shift
+		result |= val << shift
 		shift += 5
 		if !continuation {
 			break
@@ -233,7 +250,7 @@ func (m *SourceMap) Lookup(genLine1Based, genCol1Based int) (SourceLocation, boo
 		return segs[i].genCol > wantCol
 	}) - 1
 	if idx < 0 {
-		idx = 0
+		return SourceLocation{}, false
 	}
 	seg := segs[idx]
 	if seg.sourceIdx < 0 || int(seg.sourceIdx) >= len(m.Sources) {
@@ -307,8 +324,8 @@ func NormalizeSourceMapPath(raw string) string {
 }
 
 var (
-	// Matches JS/Node frames: "at fn (file:line:col)" or "at file:line:col"
-	reJSAtWithFn = regexp.MustCompile(`^(\s*at\s+)([^\s(]+)\s+\((.+):(\d+):(\d+)\)\s*$`)
+	// Matches JS/Node frames: "at [async] fn [as alias] (file:line:col)" or "at file:line:col"
+	reJSAtWithFn = regexp.MustCompile(`^(\s*at\s+)([^()]+?)\s+\((.+):(\d+):(\d+)\)\s*$`)
 	reJSAtBare   = regexp.MustCompile(`^(\s*at\s+)(.+):(\d+):(\d+)\s*$`)
 	// Matches Firefox/Safari frames: "fn@file:line:col"
 	reJSAtSign = regexp.MustCompile(`^(\s*)([^@\s]*)@(.+):(\d+):(\d+)\s*$`)

@@ -75,7 +75,8 @@ func convertRailway(m map[string]any, opts Options) (*portable.Document, []porta
 
 	if envMap, ok := m["variables"].(map[string]any); ok {
 		var entries []envEntry
-		for k, v := range envMap {
+		for _, k := range sortedKeys(envMap) {
+			v := envMap[k]
 			entries = append(entries, envEntry{key: k, hadValue: v != nil && fmt.Sprint(v) != ""})
 		}
 		addEnvKeys(&prodEnv, svcSlug, entries, projSlug, &warnings)
@@ -344,7 +345,8 @@ func convertFly(m map[string]any, opts Options) (*portable.Document, []portable.
 	// Environment variables (keys only; values stripped).
 	if envMap, ok := m["env"].(map[string]any); ok {
 		var entries []envEntry
-		for k, v := range envMap {
+		for _, k := range sortedKeys(envMap) {
+			v := envMap[k]
 			entries = append(entries, envEntry{key: k, hadValue: v != nil && fmt.Sprint(v) != ""})
 		}
 		addEnvKeys(&prodEnv, svcSlug, entries, projSlug, &warnings)
@@ -372,7 +374,8 @@ func convertHeroku(m map[string]any, opts Options) (*portable.Document, []portab
 
 	// Check Procfile map injected by decodeTree when raw Procfile lines were parsed.
 	if procfile, ok := m["_procfile"].(map[string]any); ok && len(procfile) > 0 {
-		for procName, rawCmd := range procfile {
+		for _, procName := range sortedKeys(procfile) {
+			rawCmd := procfile[procName]
 			slug := uniqueSlug(procName, usedSlugs)
 			svc := defaultService(procName, slug)
 			svc.Source = portable.Source{Type: core.SourceGit, RepoURL: "https://github.com/org/repo", Branch: "main"}
@@ -412,7 +415,8 @@ func convertHeroku(m map[string]any, opts Options) (*portable.Document, []portab
 		}
 		if envMap, ok := m["env"].(map[string]any); ok {
 			var entries []envEntry
-			for k, raw := range envMap {
+			for _, k := range sortedKeys(envMap) {
+				raw := envMap[k]
 				hadVal := false
 				if em, ok := raw.(map[string]any); ok {
 					hadVal = strField(em, "value") != ""

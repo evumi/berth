@@ -1094,7 +1094,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				h.OtelRumJson, _ = json.Marshal(eh.OTelRUM)
 			}
 			h.Redirects = edgeRedirectsPB(eh.Redirects)
-			svcAutoWake := !in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID]
+			svcAutoWake := !in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID] && in.Services[dm.ServiceID].Public
 			switch {
 			case !live && (in.Sleeping[dm.EnvironmentID] || svcAutoWake):
 				// The wake page is the panel's; the gate still applies.
@@ -1139,7 +1139,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			d.HTTP.Routers[name] = r
 			continue
 		}
-		if !live && (in.Sleeping[dm.EnvironmentID] || (!in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID])) {
+		if !live && (in.Sleeping[dm.EnvironmentID] || (!in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID] && in.Services[dm.ServiceID].Public)) {
 			d.HTTP.Routers[WakeRouterPrefix+safe(dm.ID)] = router{
 				EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{},
 				Middlewares: []string{compressMiddleware},

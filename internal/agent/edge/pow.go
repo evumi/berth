@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"html"
 	"math/bits"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,41 +63,62 @@ type powAutoHost struct {
 	lastSeen     time.Time
 }
 
-type powAutoTracker struct {
+const (
+	powAutoShards      = 32
+	powAutoMaxPerShard = powAutoMaxHosts / powAutoShards
+)
+
+type powAutoShard struct {
 	mu    sync.Mutex
 	hosts map[string]*powAutoHost
 }
 
+type powAutoTracker struct {
+	shards [powAutoShards]powAutoShard
+}
+
 func newPoWAutoTracker() *powAutoTracker {
-	return &powAutoTracker{hosts: map[string]*powAutoHost{}}
+	tr := &powAutoTracker{}
+	for i := range tr.shards {
+		tr.shards[i].hosts = map[string]*powAutoHost{}
+	}
+	return tr
+}
+
+func (tr *powAutoTracker) shardFor(host string) *powAutoShard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(host))
+	return &tr.shards[h.Sum32()%powAutoShards]
 }
 
 // observe records one incoming request for host against thresholdRPS and returns (active, newlyTriggered).
+// Traffic continues to be tallied while engaged so sustained floods seamlessly re-arm engagedUntil
+// without dropping protection at the 10-minute boundary.
 func (tr *powAutoTracker) observe(host string, thresholdRPS int, now time.Time) (active bool, newlyTriggered bool) {
 	if tr == nil || thresholdRPS <= 0 {
 		return false, false
 	}
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	st := tr.hosts[host]
+	sh := tr.shardFor(host)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	st := sh.hosts[host]
 	if st == nil {
-		if len(tr.hosts) >= powAutoMaxHosts {
-			for k, v := range tr.hosts {
+		if len(sh.hosts) >= powAutoMaxPerShard {
+			for k, v := range sh.hosts {
 				if now.After(v.engagedUntil) && now.Sub(v.lastSeen) > 2*time.Minute {
-					delete(tr.hosts, k)
+					delete(sh.hosts, k)
 				}
 			}
 		}
-		if len(tr.hosts) >= powAutoMaxHosts {
+		if len(sh.hosts) >= powAutoMaxPerShard {
 			return false, false
 		}
 		st = &powAutoHost{}
-		tr.hosts[host] = st
+		sh.hosts[host] = st
 	}
 	st.lastSeen = now
-	if now.Before(st.engagedUntil) {
-		return true, false
-	}
+	wasEngaged := now.Before(st.engagedUntil)
+
 	sec := now.Unix()
 	idx := int(((sec % powAutoWindowSecs) + powAutoWindowSecs) % powAutoWindowSecs)
 	if st.slots[idx].sec != sec {
@@ -111,21 +134,31 @@ func (tr *powAutoTracker) observe(host string, thresholdRPS int, now time.Time) 
 			total += st.slots[i].count
 		}
 	}
-	if curSec >= thresholdRPS || total >= thresholdRPS*powAutoWindowSecs {
-		st.engagedUntil = now.Add(powAutoEngageTTL)
-		return true, true
+	above := curSec >= thresholdRPS || total >= thresholdRPS*powAutoWindowSecs
+	if above {
+		if !wasEngaged {
+			st.engagedUntil = now.Add(powAutoEngageTTL)
+			return true, true
+		}
+		// Seamlessly re-arm while still under sustained flood without double-counting triggers.
+		if st.engagedUntil.Sub(now) < powAutoEngageTTL/2 {
+			st.engagedUntil = now.Add(powAutoEngageTTL)
+		}
+		return true, false
 	}
-	return false, false
+	return wasEngaged, false
 }
 
 func (tr *powAutoTracker) isEngaged(host string, now time.Time) bool {
 	if tr == nil {
 		return false
 	}
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	st := tr.hosts[host]
-	return st != nil && now.Before(st.engagedUntil)
+	sh := tr.shardFor(host)
+	sh.mu.Lock()
+	st := sh.hosts[host]
+	engaged := st != nil && now.Before(st.engagedUntil)
+	sh.mu.Unlock()
+	return engaged
 }
 
 func decodeAttackMode(raw []byte) (*core.AttackModeProfile, error) {
@@ -163,7 +196,7 @@ func decodeAttackMode(raw []byte) (*core.AttackModeProfile, error) {
 		return nil, fmt.Errorf("attack mode bypass_paths exceeds %d", core.AttackModeMaxBypassPaths)
 	}
 	for _, bp := range p.BypassPaths {
-		if !strings.HasPrefix(bp, "/") || len(bp) > core.AttackModeMaxPathLen ||
+		if !strings.HasPrefix(bp, "/") || bp == "/" || len(bp) > core.AttackModeMaxPathLen ||
 			strings.ContainsAny(bp, "\r\n\x00\\*?") || strings.Contains(bp, "..") {
 			return nil, fmt.Errorf("invalid attack mode bypass path %q", bp)
 		}
@@ -236,12 +269,35 @@ func leadingZeroBits(sum [sha256.Size]byte) int {
 	return n
 }
 
-func powPathExempt(path string, bypass []string) bool {
-	if strings.HasPrefix(path, "/.well-known/acme-challenge/") {
+func powPathExempt(r *http.Request, bypass []string) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	rawPath := r.URL.Path
+	escPath := strings.ToLower(r.URL.EscapedPath())
+	// Refuse exemption on any path carrying traversal, backslashes, path parameters, NUL, or
+	// percent-encoded dot/slash/backslash sequences so /healthz/%2e%2e/admin never bypasses PoW.
+	if strings.Contains(rawPath, "..") || strings.ContainsAny(rawPath, "\\;\x00") ||
+		strings.Contains(escPath, "..") || strings.ContainsAny(escPath, "\\;\x00") ||
+		strings.Contains(escPath, "%2e") || strings.Contains(escPath, "%2f") || strings.Contains(escPath, "%5c") {
+		return false
+	}
+	clean := path.Clean(rawPath)
+	if !strings.HasPrefix(clean, "/") {
+		return false
+	}
+	if strings.HasPrefix(clean, "/.well-known/acme-challenge/") {
 		return true
 	}
 	for _, p := range bypass {
-		if path == p || strings.HasPrefix(path, p) {
+		if p == "" || p == "/" {
+			continue
+		}
+		if strings.HasSuffix(p, "/") {
+			if strings.HasPrefix(clean, p) || clean+"/" == p {
+				return true
+			}
+		} else if clean == p || strings.HasPrefix(clean, p+"/") {
 			return true
 		}
 	}
@@ -343,7 +399,7 @@ func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *tabl
 	if !enforced {
 		return true
 	}
-	if powPathExempt(r.URL.Path, e.attackMode.BypassPaths) {
+	if powPathExempt(r, e.attackMode.BypassPaths) {
 		return true
 	}
 	keys := s.powKeysOf(t)
@@ -358,6 +414,7 @@ func (s *Server) checkAttackMode(w http.ResponseWriter, r *http.Request, t *tabl
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Berth-Challenge", "pow")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	if !wantsHTML(r) {
@@ -553,6 +610,28 @@ noscript{display:block;margin-top:12px;color:#dc2626;font-size:12px}
       }
     }
   }
+  function fallbackSolve(wasmBytes){
+    return solveWasmMain(wasmBytes).catch(function(){
+      if(window.crypto&&crypto.subtle){return solveJS();}
+      throw new Error("Browser WebAssembly/WebCrypto unavailable.");
+    });
+  }
+  async function solveWasmMain(wasmBytes){
+    var inst=(await WebAssembly.instantiate(wasmBytes)).instance;
+    var mem=new Uint8Array(inst.exports.memory.buffer);
+    var enc=new TextEncoder().encode(CHALLENGE+":");
+    mem.set(enc,0x400);
+    var start=0;
+    while(start<0x7fffffff){
+      var batch=Math.min(50000,0x7fffffff-start);
+      var found=inst.exports.solve(enc.length,DIFF,start,batch);
+      if(found>=0){submitNonce(found);return;}
+      start+=batch;
+      bar.style.width=Math.min(85,22+Math.floor(start/40000))+"%%";
+      await new Promise(function(res){setTimeout(res,0);});
+    }
+    throw new Error("challenge exhausted");
+  }
   async function solveWasm(){
     var resp=await fetch("/_berth/pow.wasm",{credentials:"same-origin"});
     if(!resp.ok) throw new Error("wasm fetch "+resp.status);
@@ -565,8 +644,9 @@ noscript{display:block;margin-top:12px;color:#dc2626;font-size:12px}
           "var mem=new Uint8Array(inst.exports.memory.buffer);"+
           "var enc=new TextEncoder().encode(d.challenge+':');"+
           "mem.set(enc,0x400);"+
-          "var start=0,batch=50000;"+
+          "var start=0;"+
           "while(start<0x7fffffff){"+
+            "var batch=Math.min(50000,0x7fffffff-start);"+
             "var found=inst.exports.solve(enc.length,d.diff,start,batch);"+
             "if(found>=0){self.postMessage({done:true,nonce:found});return;}"+
             "start+=batch;"+
@@ -577,29 +657,18 @@ noscript{display:block;margin-top:12px;color:#dc2626;font-size:12px}
       "};";
       var url=URL.createObjectURL(new Blob([workerSrc],{type:"application/javascript"}));
       var worker=new Worker(url);
+      var workerCopy=wasmBytes.slice(0);
       worker.onmessage=function(ev){
         var m=ev.data;
         if(m.done){URL.revokeObjectURL(url);worker.terminate();submitNonce(m.nonce);}
-        else if(m.error){URL.revokeObjectURL(url);worker.terminate();solveJS().catch(function(e){fail(String(e));});}
+        else if(m.error){URL.revokeObjectURL(url);worker.terminate();fallbackSolve(wasmBytes).catch(function(e){fail(String(e));});}
         else{bar.style.width=Math.min(85,22+Math.floor(m.tried/40000))+"%%";}
       };
-      worker.onerror=function(){URL.revokeObjectURL(url);worker.terminate();solveJS().catch(function(e){fail(String(e));});};
-      worker.postMessage({wasmBytes:wasmBytes,challenge:CHALLENGE,diff:DIFF},[wasmBytes]);
+      worker.onerror=function(){URL.revokeObjectURL(url);worker.terminate();fallbackSolve(wasmBytes).catch(function(e){fail(String(e));});};
+      worker.postMessage({wasmBytes:workerCopy,challenge:CHALLENGE,diff:DIFF},[workerCopy]);
       return;
     }
-    var inst=(await WebAssembly.instantiate(wasmBytes)).instance;
-    var mem=new Uint8Array(inst.exports.memory.buffer);
-    var enc=new TextEncoder().encode(CHALLENGE+":");
-    mem.set(enc,0x400);
-    var start=0,batch=50000;
-    while(start<0x7fffffff){
-      var found=inst.exports.solve(enc.length,DIFF,start,batch);
-      if(found>=0){submitNonce(found);return;}
-      start+=batch;
-      bar.style.width=Math.min(85,22+Math.floor(start/40000))+"%%";
-      await new Promise(function(res){setTimeout(res,0);});
-    }
-    throw new Error("challenge exhausted");
+    await solveWasmMain(wasmBytes);
   }
   solveWasm().catch(function(){
     if(window.crypto&&crypto.subtle){solveJS().catch(function(e){fail(String(e));});}

@@ -354,3 +354,56 @@ func TestAttackModeAutoTriggerRPS(t *testing.T) {
 		t.Fatalf("after cooldown got %d, want 200", coolRec.Code)
 	}
 }
+
+func TestPoWBypassPathHardeningAndAutoRearm(t *testing.T) {
+	// 1. "/" bypass_path is rejected by validator and rejected at decode time.
+	bad := &core.WAFAttackMode{Enabled: true, BypassPaths: []string{"/"}}
+	if _, err := core.NormalizeAttackMode(bad); err == nil {
+		t.Fatalf("expected bypass_paths=[\"/\"] to fail validation")
+	}
+	rawBad, _ := json.Marshal(&core.AttackModeProfile{
+		Enabled:     true,
+		Difficulty:  core.AttackModeMinDifficulty,
+		TTLSeconds:  1800,
+		BypassPaths: []string{"/", "/healthz"},
+	})
+	if dec, err := decodeAttackMode(rawBad); err == nil {
+		t.Fatalf("decodeAttackMode must reject \"/\", got %+v", dec)
+	}
+
+	// 2. Path traversal, encoded dots/slashes, and prefix boundary mismatches MUST NOT bypass PoW.
+	for _, tc := range []struct {
+		rawURL string
+		exempt bool
+	}{
+		{"https://app.example.com/healthz", true},
+		{"https://app.example.com/healthz/live", true},
+		{"https://app.example.com/healthz-admin", false},
+		{"https://app.example.com/healthz/%2e%2e/admin", false},
+		{"https://app.example.com/healthz/../admin", false},
+		{"https://app.example.com/healthz;bypass/admin", false},
+		{"https://app.example.com/healthz%5c../admin", false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.rawURL, nil)
+		if got := powPathExempt(req, []string{"/healthz"}); got != tc.exempt {
+			t.Fatalf("powPathExempt(%q) = %v, want %v", tc.rawURL, got, tc.exempt)
+		}
+	}
+
+	// 3. Sustained flood re-arms auto-trigger seamlessly before the 10m window expires.
+	tr := newPoWAutoTracker()
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 10; i++ {
+		tr.observe("flood.example.com", 10, t0)
+	}
+	if active, _ := tr.observe("flood.example.com", 10, t0.Add(9*time.Minute+55*time.Second)); !active {
+		t.Fatalf("expected active at t+9m55s")
+	}
+	// Burst again at t+9m58s -> should extend engagedUntil past t+10m05s!
+	for i := 0; i < 10; i++ {
+		tr.observe("flood.example.com", 10, t0.Add(9*time.Minute+58*time.Second))
+	}
+	if active, _ := tr.observe("flood.example.com", 10, t0.Add(10*time.Minute+5*time.Second)); !active {
+		t.Fatalf("expected sustained flood to seamlessly re-arm past initial 10m window")
+	}
+}

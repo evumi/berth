@@ -47,13 +47,32 @@ func (o *Orchestrator) SleepService(ctx context.Context, orgID, serviceID string
 	if err != nil {
 		return nil, nil, err
 	}
-	// Never put a service to sleep while a production deployment is queued or in progress.
-	deps, err := os.Deployments(ctx, svc.ID, prodEnv.ID, 1)
+	// Hold the production deploy slot so no deployment can dispatch concurrently with sleep.
+	hold := svc.ID + "|" + prodEnv.ID
+	o.mu.Lock()
+	if o.active[hold] != nil || o.heldLocked(svc.ID, prodEnv.ID) {
+		o.mu.Unlock()
+		return nil, nil, fmt.Errorf("a deployment is currently in progress: %w", core.ErrConflict)
+	}
+	o.held[hold]++
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		if o.held[hold]--; o.held[hold] <= 0 {
+			delete(o.held, hold)
+		}
+		o.mu.Unlock()
+		o.Kick()
+	}()
+	// Never put a service to sleep while any production deployment is queued or in progress.
+	deps, err := os.Deployments(ctx, svc.ID, prodEnv.ID, 20)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(deps) > 0 && !deps[0].Status.Terminal() {
-		return nil, nil, fmt.Errorf("a deployment is currently in progress: %w", core.ErrConflict)
+	for i := range deps {
+		if deps[i].InProgress() {
+			return nil, nil, fmt.Errorf("a deployment is currently in progress: %w", core.ErrConflict)
+		}
 	}
 	// Require a live deployment so waking has an image to start from.
 	live, err := os.LiveDeployment(ctx, svc.ID, prodEnv.ID)
@@ -125,26 +144,38 @@ func (o *Orchestrator) WakeService(ctx context.Context, orgID, serviceID, by str
 	}
 
 	now := o.cfg.Now()
+	prevSleepingAt := svc.SleepingAt
+	clearedSleep := false
+	restoreSleep := func() {
+		if clearedSleep && !prevSleepingAt.IsZero() {
+			_ = os.SetServiceSleeping(ctx, svc.ID, prevSleepingAt)
+		}
+	}
 	if svc.Sleeping {
 		if err := os.SetServiceSleeping(ctx, svc.ID, time.Time{}); err != nil {
 			return nil, nil, fmt.Errorf("clear service sleep: %w", err)
 		}
+		clearedSleep = true
 	}
 	_ = os.UpdateServiceLastActive(ctx, svc.ID, now)
 
-	// Coalesce if a deployment is already queued or in flight.
-	deps, err := os.Deployments(ctx, svc.ID, prodEnv.ID, 1)
+	// Coalesce if a deployment is already queued or in flight (ignoring approval-held releases).
+	deps, err := os.Deployments(ctx, svc.ID, prodEnv.ID, 20)
 	if err != nil {
+		restoreSleep()
 		return nil, nil, err
 	}
-	if len(deps) > 0 && !deps[0].Status.Terminal() {
-		svc, err = os.Service(ctx, svc.ID)
-		return svc, &deps[0], err
+	for i := range deps {
+		if deps[i].InProgress() {
+			svc, err = os.Service(ctx, svc.ID)
+			return svc, &deps[i], err
+		}
 	}
 
 	// If healthy production instances are already running, nothing to queue.
 	insts, err := os.ServiceInstances(ctx, svc.ID, prodEnv.ID)
 	if err != nil {
+		restoreSleep()
 		return nil, nil, err
 	}
 	for _, i := range insts {
@@ -160,6 +191,7 @@ func (o *Orchestrator) WakeService(ctx context.Context, orgID, serviceID, by str
 		return svc, nil, err
 	}
 	if err != nil {
+		restoreSleep()
 		return nil, nil, err
 	}
 
@@ -178,6 +210,7 @@ func (o *Orchestrator) WakeService(ctx context.Context, orgID, serviceID, by str
 		CommitMessage: live.CommitMessage,
 	}
 	if err := os.CreateDeployment(ctx, d); err != nil {
+		restoreSleep()
 		return nil, nil, err
 	}
 	o.event(ctx, os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to wake sleeping service from deployment %s.", live.ID))

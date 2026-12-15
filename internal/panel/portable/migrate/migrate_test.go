@@ -100,8 +100,8 @@ func TestConvertDokploy(t *testing.T) {
 		t.Fatalf("format = %q, want dokploy", res.Format)
 	}
 	s := res.Document.Projects[0].Services[0]
-	if s.Source.Type != core.SourceImage || s.Source.Image != "ghcr.io/acme/billing:v2" || s.Replicas != 2 || s.Port != 8080 {
-		t.Fatalf("unexpected service: %+v", s)
+	if s.Source.Type != core.SourceImage || s.Source.Image != "ghcr.io/acme/billing:v2" || s.Replicas != 1 || s.Port != 8080 {
+		t.Fatalf("unexpected service (replicas must clamp to 1 when volumes are present): %+v", s)
 	}
 	if len(s.Volumes) != 1 || s.Volumes[0].Name != "cache" {
 		t.Fatalf("bind mount must be dropped: %+v", s.Volumes)
@@ -207,8 +207,8 @@ services:
 	}
 	p := res.Document.Projects[0]
 	s := p.Services[0]
-	if s.Port != 3000 || s.Replicas != 2 || len(s.Command) != 4 || len(s.Volumes) != 1 || s.Volumes[0].Name != "webdata" {
-		t.Fatalf("unexpected compose service: %+v", s)
+	if s.Port != 3000 || s.Replicas != 1 || len(s.Command) != 4 || len(s.Volumes) != 1 || s.Volumes[0].Name != "webdata" {
+		t.Fatalf("unexpected compose service (replicas must clamp to 1 when volumes are present): %+v", s)
 	}
 	if len(p.Environments[0].Domains) != 1 || p.Environments[0].Domains[0].Hostname != "analytics.example.com" {
 		t.Fatalf("expected extracted traefik domain, got %+v", p.Environments[0].Domains)
@@ -341,5 +341,90 @@ services:
 	}
 	if !foundPG || !foundRedis {
 		t.Fatalf("expected smart DB warnings for postgres + valkey, got %+v", resDB.Warnings)
+	}
+}
+
+func TestConvertSecurityAndNormalizationRegressions(t *testing.T) {
+	// 1. Fly.toml array-of-tables ([[mounts]], [[services]]) + int64 normalization.
+	fly := []byte(`
+app = "fly-mounts"
+[build]
+  image = "ghcr.io/acme/app:v1"
+[[services]]
+  internal_port = 3000
+  min_machines_running = 2
+[[mounts]]
+  source = "appdata"
+  destination = "/var/lib/app"
+`)
+	res, err := Convert(fly, Options{Format: FormatAuto})
+	if err != nil || res.Format != FormatFly {
+		t.Fatalf("fly [[services]]/[[mounts]] convert: %+v err=%v", res, err)
+	}
+	fs := res.Document.Projects[0].Services[0]
+	if fs.Port != 3000 || len(fs.Volumes) != 1 || fs.Volumes[0].Name != "appdata" || fs.Replicas != 1 || fs.ScaleToZero != nil {
+		t.Fatalf("unexpected fly mount service: %+v", fs)
+	}
+
+	// 2. Multiline .env PEM secret must NOT leak into skipped-key warnings.
+	dokployPEM := []byte(`{
+		"name": "Cert App",
+		"applications": [{
+			"name": "cert-svc",
+			"appName": "cert-svc",
+			"sourceType": "docker",
+			"dockerImage": "nginx:alpine",
+			"env": "PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\"\nINVALID KEY WITH SECRET_VALUE_12345=1\n"
+		}]
+	}`)
+	resPEM, err := Convert(dokployPEM, Options{Format: FormatDokploy})
+	if err != nil {
+		t.Fatalf("dokploy multiline env: %v", err)
+	}
+	for _, w := range resPEM.Warnings {
+		if strings.Contains(w.Message, "MIIEvQIBADAN") || strings.Contains(w.Message, "SECRET_VALUE_12345") {
+			t.Fatalf("warning leaked sensitive env content: %s", w.Message)
+		}
+	}
+
+	// 3. Coolify host_path must be checked before name; Compose long-syntax type: bind dropped.
+	coolifyHost := []byte(`{
+		"name": "HostBind",
+		"build_pack": "dockerimage",
+		"image": "nginx:alpine",
+		"persistent_storages": [
+			{"name": "innocent-name", "host_path": "/etc", "mount_path": "/mnt/etc"}
+		]
+	}`)
+	resCH, err := Convert(coolifyHost, Options{Format: FormatCoolify})
+	if err != nil {
+		t.Fatalf("coolify host_path: %v", err)
+	}
+	if len(resCH.Document.Projects[0].Services[0].Volumes) != 0 {
+		t.Fatalf("coolify host_path bind mount must be dropped, got %+v", resCH.Document.Projects[0].Services[0].Volumes)
+	}
+
+	composeBind := []byte(`
+services:
+  app:
+    image: nginx:alpine
+    ports: ["80:80"]
+    volumes:
+      - type: bind
+        source: named-looking-bind
+        target: /data
+`)
+	resCB, err := Convert(composeBind, Options{Format: "docker-compose"})
+	if err != nil || resCB.Format != FormatCompose {
+		t.Fatalf("docker-compose alias failed: %+v err=%v", resCB, err)
+	}
+	if len(resCB.Document.Projects[0].Services[0].Volumes) != 0 {
+		t.Fatalf("compose type:bind must be dropped, got %+v", resCB.Document.Projects[0].Services[0].Volumes)
+	}
+
+	// 4. YAML alias bomb rejected.
+	yamlBomb := []byte("a: &a [1, 2]\nb: *a\nservices:\n  web:\n    image: nginx\n")
+	if _, err := Convert(yamlBomb, Options{Format: FormatCompose}); err == nil {
+		t.Fatalf("expected YAML alias bomb to be rejected")
 	}
 }

@@ -680,8 +680,12 @@ function OTelErrorDetailDrawer({
     const raw = detail?.sample_attrs?.['berth.breadcrumbs']
     if (!raw) return []
     try {
-      const arr = JSON.parse(raw) as Array<{ ts?: number; type?: string; cat?: string; lvl?: string; msg?: string; data?: Record<string, string> }>
-      return Array.isArray(arr) ? arr : []
+      const arr: unknown = JSON.parse(raw)
+      if (!Array.isArray(arr)) return []
+      return arr.filter(
+        (item): item is { ts?: number; type?: string; cat?: string; lvl?: string; msg?: string; data?: Record<string, unknown> } =>
+          !!item && typeof item === 'object' && !Array.isArray(item),
+      )
     } catch {
       return []
     }
@@ -952,26 +956,34 @@ function OTelErrorDetailDrawer({
                         <Badge tone="neutral">{sentryT.sourceSentry}</Badge>
                       </div>
                       <ol className="divide-y divide-border-light rounded-lg border border-border-light bg-fill-weak">
-                        {breadcrumbs.map((bc, idx) => (
-                          <li key={idx} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2 text-xs">
-                            <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-2">
-                              {bc.cat && <Chip className="font-mono text-[11px]">{bc.cat}</Chip>}
-                              {bc.msg && <span className="break-words text-title">{bc.msg}</span>}
-                              {bc.data && Object.keys(bc.data).length > 0 && (
-                                <Mono className="text-[11px] text-subtitle">
-                                  {Object.entries(bc.data)
-                                    .map(([dk, dv]) => `${dk}=${dv}`)
-                                    .join(' ')}
-                                </Mono>
-                              )}
-                            </div>
-                            {bc.ts ? (
-                              <span className="shrink-0 font-mono text-[11px] tabular-nums text-description">
-                                {fmtDateTime(lang, new Date(bc.ts).toISOString())}
-                              </span>
-                            ) : null}
-                          </li>
-                        ))}
+                        {breadcrumbs.map((bc, idx) => {
+                          const dataEntries =
+                            bc.data && typeof bc.data === 'object' && !Array.isArray(bc.data)
+                              ? Object.entries(bc.data)
+                              : []
+                          const tsDate = typeof bc.ts === 'number' && Number.isFinite(bc.ts) ? new Date(bc.ts) : null
+                          const tsLabel = tsDate && !Number.isNaN(tsDate.getTime()) ? fmtDateTime(lang, tsDate.toISOString()) : null
+                          return (
+                            <li key={idx} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-3 py-2 text-xs">
+                              <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-2">
+                                {typeof bc.cat === 'string' && bc.cat && <Chip className="font-mono text-[11px]">{bc.cat}</Chip>}
+                                {typeof bc.msg === 'string' && bc.msg && <span className="break-words text-title">{bc.msg}</span>}
+                                {dataEntries.length > 0 && (
+                                  <Mono className="text-[11px] text-subtitle">
+                                    {dataEntries
+                                      .map(([dk, dv]) => `${dk}=${String(dv ?? '')}`)
+                                      .join(' ')}
+                                  </Mono>
+                                )}
+                              </div>
+                              {tsLabel ? (
+                                <span className="shrink-0 font-mono text-[11px] tabular-nums text-description">
+                                  {tsLabel}
+                                </span>
+                              ) : null}
+                            </li>
+                          )
+                        })}
                       </ol>
                     </section>
                   )}

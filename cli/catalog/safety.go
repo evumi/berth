@@ -39,6 +39,8 @@ var oneTimeCredentials = map[string][]string{
 	"platform reset-password":    {"url"},
 	"sandbox port-expose":        {"access_token"},
 	"sandbox token-create":       {"token"},
+	"otel sentry-dsn":            {"dsn"},
+	"otel sentry-dsn-create":     {"dsn"},
 }
 
 // destructivePosts are POST commands that remove, overwrite or invalidate state; every other

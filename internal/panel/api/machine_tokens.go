@@ -734,3 +734,36 @@ func (o projectOrg) DeleteEdgeRedirect(ctx context.Context, serviceID, id string
 	}
 	return o.OrgStore.DeleteEdgeRedirect(ctx, serviceID, id)
 }
+
+func (o projectOrg) OTelSentryKey(ctx context.Context, serviceID, envID string) (*core.OTelSentryKey, error) {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	if _, err := o.Environment(ctx, envID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.OTelSentryKey(ctx, serviceID, envID)
+}
+
+func (o projectOrg) UpsertOTelSentryKey(ctx context.Context, k *core.OTelSentryKey) error {
+	if k == nil {
+		return core.ErrInvalid
+	}
+	if _, err := o.Service(ctx, k.ServiceID); err != nil {
+		return err
+	}
+	if _, err := o.Environment(ctx, k.EnvironmentID); err != nil {
+		return err
+	}
+	return o.OrgStore.UpsertOTelSentryKey(ctx, k)
+}
+
+func (o projectOrg) DeleteOTelSentryKey(ctx context.Context, serviceID, envID string) error {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return err
+	}
+	if _, err := o.Environment(ctx, envID); err != nil {
+		return err
+	}
+	return o.OrgStore.DeleteOTelSentryKey(ctx, serviceID, envID)
+}

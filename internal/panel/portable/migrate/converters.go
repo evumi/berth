@@ -43,19 +43,12 @@ func convertCoolify(m map[string]any, opts Options) (*portable.Document, []porta
 	for _, app := range apps {
 		// If the Coolify resource embeds raw docker-compose YAML, delegate to Compose converter!
 		if rawCompose := strField(app, "docker_compose_raw"); rawCompose != "" {
-			subTree, err := decodeTree([]byte(rawCompose))
+			subTree, err := decodeTree([]byte(rawCompose), FormatCompose)
 			if err == nil {
 				subDoc, subWarn, err := convertCompose(subTree, Options{ProjectName: projName, Now: opts.Now})
 				if err == nil && len(subDoc.Projects) == 1 {
 					warnings = append(warnings, subWarn...)
-					for _, sv := range subDoc.Projects[0].Services {
-						sv.Slug = uniqueSlug(sv.Slug, usedSlugs)
-						services = append(services, sv)
-					}
-					for _, e := range subDoc.Projects[0].Environments {
-						prodEnv.Variables = append(prodEnv.Variables, e.Variables...)
-						prodEnv.Domains = append(prodEnv.Domains, e.Domains...)
-					}
+					mergeEmbeddedCompose(&services, &prodEnv, subDoc.Projects[0], usedSlugs, seenHosts)
 					continue
 				}
 			}
@@ -116,14 +109,14 @@ func convertCoolify(m map[string]any, opts Options) (*portable.Document, []porta
 			}
 		}
 
-		// Volumes / persistent storages.
+		// Volumes / persistent storages: check host_path FIRST so bind mounts never hide behind name.
 		if storages, ok := app["persistent_storages"].([]any); ok {
 			for _, st := range storages {
 				if sm, ok := st.(map[string]any); ok {
-					src := firstNonEmpty(strField(sm, "name"), strField(sm, "host_path"))
+					src := firstNonEmpty(strField(sm, "host_path"), strField(sm, "name"))
 					dst := strField(sm, "mount_path")
 					if vol, ok := sanitizeNamedVolume(src, dst, projSlug, svcSlug, &warnings); ok {
-						svc.Volumes = append(svc.Volumes, vol)
+						appendServiceVolume(&svc, vol)
 					}
 				}
 			}
@@ -308,7 +301,7 @@ func convertDokploy(m map[string]any, opts Options) (*portable.Document, []porta
 					}
 					volName := firstNonEmpty(strField(mm, "volumeName"), "data")
 					if vol, ok := sanitizeNamedVolume(volName, mountPath, projSlug, svcSlug, &warnings); ok {
-						svc.Volumes = append(svc.Volumes, vol)
+						appendServiceVolume(&svc, vol)
 					}
 				}
 			}
@@ -344,17 +337,10 @@ func convertDokploy(m map[string]any, opts Options) (*portable.Document, []porta
 		for _, c := range comps {
 			if cm, ok := c.(map[string]any); ok {
 				if cf := strField(cm, "composeFile"); cf != "" {
-					if subTree, err := decodeTree([]byte(cf)); err == nil {
+					if subTree, err := decodeTree([]byte(cf), FormatCompose); err == nil {
 						if subDoc, subWarn, err := convertCompose(subTree, Options{ProjectName: projName, Now: opts.Now}); err == nil && len(subDoc.Projects) == 1 {
 							warnings = append(warnings, subWarn...)
-							for _, sv := range subDoc.Projects[0].Services {
-								sv.Slug = uniqueSlug(sv.Slug, usedSlugs)
-								services = append(services, sv)
-							}
-							for _, e := range subDoc.Projects[0].Environments {
-								prodEnv.Variables = append(prodEnv.Variables, e.Variables...)
-								prodEnv.Domains = append(prodEnv.Domains, e.Domains...)
-							}
+							mergeEmbeddedCompose(&services, &prodEnv, subDoc.Projects[0], usedSlugs, seenHosts)
 						}
 					}
 				}
@@ -488,10 +474,11 @@ func convertCapRover(m map[string]any, opts Options) (*portable.Document, []port
 	if vols, ok := m["volumes"].([]any); ok {
 		for _, v := range vols {
 			if vm, ok := v.(map[string]any); ok {
-				src := firstNonEmpty(strField(vm, "volumeName"), strField(vm, "hostPath"))
+				// Check hostPath FIRST so host bind mounts never hide behind volumeName.
+				src := firstNonEmpty(strField(vm, "hostPath"), strField(vm, "volumeName"))
 				dst := strField(vm, "containerPath")
 				if vol, ok := sanitizeNamedVolume(src, dst, projSlug, svcSlug, &warnings); ok {
-					svc.Volumes = append(svc.Volumes, vol)
+					appendServiceVolume(&svc, vol)
 				}
 			}
 		}
@@ -643,6 +630,24 @@ func convertCompose(m map[string]any, opts Options) (*portable.Document, []porta
 				Message: "dropped network_mode: host (user containers run on isolated environment bridge networks in Berth)",
 			})
 		}
+		for _, flag := range []string{"cap_add", "devices", "security_opt"} {
+			if raw, ok := rawSvc[flag]; ok && raw != nil {
+				warnings = append(warnings, portable.Warning{
+					Project: projSlug,
+					Service: svcSlug,
+					Message: fmt.Sprintf("dropped %s (forbidden by Berth container isolation rules)", flag),
+				})
+			}
+		}
+		for _, ns := range []string{"pid", "ipc", "uts", "userns_mode"} {
+			if strings.EqualFold(strField(rawSvc, ns), "host") {
+				warnings = append(warnings, portable.Warning{
+					Project: projSlug,
+					Service: svcSlug,
+					Message: fmt.Sprintf("dropped %s: host (forbidden by Berth container isolation rules)", ns),
+				})
+			}
+		}
 
 		// Source: image or build.
 		img := strField(rawSvc, "image")
@@ -678,6 +683,7 @@ func convertCompose(m map[string]any, opts Options) (*portable.Document, []porta
 		// Ports / expose.
 		portFound := 0
 		var extraPorts []int
+		seenExtra := map[int]bool{}
 		if ports, ok := rawSvc["ports"].([]any); ok {
 			for _, p := range ports {
 				var pn int
@@ -690,7 +696,8 @@ func convertCompose(m map[string]any, opts Options) (*portable.Document, []porta
 				if pn > 0 {
 					if portFound == 0 {
 						portFound = pn
-					} else if pn != portFound && len(extraPorts) < 4 {
+					} else if pn != portFound && !seenExtra[pn] && len(extraPorts) < 4 {
+						seenExtra[pn] = true
 						extraPorts = append(extraPorts, pn)
 					}
 				}
@@ -755,12 +762,21 @@ func convertCompose(m map[string]any, opts Options) (*portable.Document, []porta
 					parts := strings.Split(vt, ":")
 					if len(parts) >= 2 {
 						if vol, ok := sanitizeNamedVolume(parts[0], parts[1], projSlug, svcSlug, &warnings); ok {
-							svc.Volumes = append(svc.Volumes, vol)
+							appendServiceVolume(&svc, vol)
 						}
 					}
 				case map[string]any:
+					mType := strings.ToLower(strField(vt, "type"))
+					if mType != "" && mType != "volume" {
+						warnings = append(warnings, portable.Warning{
+							Project: projSlug,
+							Service: svcSlug,
+							Message: fmt.Sprintf("dropped Compose %s mount for %q (only named volumes are allowed in Berth)", mType, strField(vt, "target")),
+						})
+						continue
+					}
 					if vol, ok := sanitizeNamedVolume(strField(vt, "source"), strField(vt, "target"), projSlug, svcSlug, &warnings); ok {
-						svc.Volumes = append(svc.Volumes, vol)
+						appendServiceVolume(&svc, vol)
 					}
 				}
 			}
@@ -770,7 +786,11 @@ func convertCompose(m map[string]any, opts Options) (*portable.Document, []porta
 		}
 
 		// Extract Traefik Host(`...`) labels into custom domains.
+		beforeDom := len(prodEnv.Domains)
 		extractTraefikDomains(rawSvc["labels"], &prodEnv, svcSlug, seenHosts)
+		if len(prodEnv.Domains) > beforeDom && svc.Port > 0 {
+			svc.Public = true
+		}
 
 		// Environment variables.
 		var entries []envEntry
@@ -839,6 +859,46 @@ func extractTraefikDomains(labels any, env *portable.Environment, svcSlug string
 				checkVal(s)
 			}
 		}
+	}
+}
+
+func mergeEmbeddedCompose(services *[]portable.Service, prodEnv *portable.Environment, sub portable.Project, usedSlugs, seenHosts map[string]bool) {
+	slugMap := make(map[string]string, len(sub.Services))
+	for _, sv := range sub.Services {
+		oldSlug := sv.Slug
+		newSlug := uniqueSlug(oldSlug, usedSlugs)
+		sv.Slug = newSlug
+		slugMap[oldSlug] = newSlug
+		*services = append(*services, sv)
+	}
+	if len(sub.Environments) == 0 {
+		return
+	}
+	seenVars := make(map[string]bool, len(prodEnv.Variables))
+	for _, v := range prodEnv.Variables {
+		seenVars[v.Service+"\x00"+v.Key] = true
+	}
+	for _, v := range sub.Environments[0].Variables {
+		if mapped, ok := slugMap[v.Service]; ok {
+			v.Service = mapped
+		}
+		k := v.Service + "\x00" + v.Key
+		if seenVars[k] {
+			continue
+		}
+		seenVars[k] = true
+		prodEnv.Variables = append(prodEnv.Variables, v)
+	}
+	for _, d := range sub.Environments[0].Domains {
+		if mapped, ok := slugMap[d.Service]; ok {
+			d.Service = mapped
+		}
+		host := strings.ToLower(strings.TrimSpace(d.Hostname))
+		if host == "" || seenHosts[host] {
+			continue
+		}
+		seenHosts[host] = true
+		prodEnv.Domains = append(prodEnv.Domains, d)
 	}
 }
 

@@ -216,7 +216,7 @@ func (o *Orchestrator) planRetryWith(ctx context.Context, os store.OrgStore, d *
 		return nil // a local image lives on a node the retry could not find
 	}
 	env, err := os.Environment(ctx, d.EnvironmentID)
-	if err != nil || env.Status != core.EnvActive {
+	if err != nil || env.Status != core.EnvActive || (svc.Sleeping && env.Kind == core.EnvProduction) {
 		return nil
 	}
 	if dsErr != nil {

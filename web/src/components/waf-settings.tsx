@@ -10,7 +10,7 @@ import { ErrorState, Segmented } from './common'
 import { WAFOverview } from './waf-overview'
 import { PlatformWAFLogs } from './waf-logs'
 import { SettingsSkeleton } from './settings-skeleton'
-import { can, useOrgRole, toastError } from './shell'
+import { canEditArchitecture, toastError, useEffectiveProjectRole } from './shell'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from './project-settings'
 import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
 import { TabCount } from './ui/tabs'
@@ -68,6 +68,11 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
     <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'logs', label: t.views.logs }, { value: 'settings', label: t.views.settings }]} />
     {tab === 'overview' && <>
     <WAFOverview view={view} updatedAt={updatedAt} />
+    {view.pow_stats && (view.pow_stats.issued > 0 || view.pow_stats.blocked_non_browser > 0 || view.pow_stats.auto_triggered > 0) && (
+      <p className="font-desc text-xs tabular-nums text-description" data-testid="waf-pow-stats">
+        {T.extensions.waf.project.attackStats(view.pow_stats)}
+      </p>
+    )}
     <Card>
       <CardHeader className={SEC_HEAD} title={t.nodesTitle} actions={<Button type="button" size="sm" onClick={() => reinstall.mutate()} loading={reinstall.isPending}>{t.reinstall}</Button>} />
       <CardBody className={SEC_BODY}>
@@ -119,12 +124,24 @@ export function ProjectWAFSettings({ org, project }: { org: string; project: str
   const q = useQuery({ queryKey: ['project-waf', org, project], queryFn: () => wafAPI.project(org, project) })
   if (q.isPending) return <SettingsSkeleton />
   if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />
-  return <ProjectForm org={org} project={project} view={q.data} />
+  return <ProjectForm key={`${org}:${project}`} org={org} project={project} view={q.data} />
 }
 
+type AttackEnvRaw = { rps?: string; ttl?: string; bypass?: string }
+
 function ProjectForm({ org, project, view }: { org: string; project: string; view: WAFProjectView }) {
-  const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), qc = useQueryClient(), writable = can(useOrgRole(org), 'member')
+  const T = useT(), t = T.extensions.waf.project, telT = useTelemetryText(), qc = useQueryClient()
+  const writable = canEditArchitecture(useEffectiveProjectRole(org, project))
   const [draft, setDraft] = React.useState(view.settings)
+  const [attackRaw, setAttackRaw] = React.useState<Record<'production' | 'previews', AttackEnvRaw>>({ production: {}, previews: {} })
+  const previous = React.useRef(view.settings)
+  React.useEffect(() => {
+    if (JSON.stringify(draft) === JSON.stringify(previous.current)) {
+      setDraft(view.settings)
+      setAttackRaw({ production: {}, previews: {} })
+    }
+    previous.current = view.settings
+  }, [view.settings, draft])
   const [rule, setRule] = React.useState(''), [path, setPath] = React.useState(''), [target, setTarget] = React.useState('')
   const [requestID, setRequestID] = React.useState(''), [before, setBefore] = React.useState('')
   const [trendRange, setTrendRange] = React.useState<'7d' | '30d' | '90d' | '180d' | '1y' | '3y'>('30d')
@@ -136,7 +153,33 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const envs = useQuery(queries.environments(org, project))
   const serviceName = (id: string) => services.data?.items.find(s => s.id === id)?.name ?? (services.data ? t.unknown : id)
   const envName = (id: string) => envs.data?.items.find(e => e.id === id)?.name ?? (envs.data ? t.unknown : id)
-  const save = useMutation({ mutationFn: () => { const { rules: _rules, next_rule_code: _next, ...rest } = draft; return wafAPI.putProject(org, project, rest) }, onSuccess: v => { qc.setQueryData(['project-waf', org, project], v); setDraft(v.settings); toast(v.routes_warning || t.saved) }, onError: e => toastError(T, e) })
+  const save = useMutation({
+    mutationFn: () => {
+      const { rules: _rules, next_rule_code: _next, ...rest } = draft
+      const normEnv = (env: WAFEnvironment): WAFEnvironment => {
+        if (!env.attack_mode) return env
+        const rps = env.attack_mode.auto_trigger_rps ?? 0
+        const ttl = env.attack_mode.ttl_minutes ?? 30
+        return {
+          ...env,
+          attack_mode: {
+            ...env.attack_mode,
+            auto_trigger_rps: rps <= 0 ? 0 : Math.max(10, Math.min(100000, Math.trunc(rps))),
+            ttl_minutes: Math.max(5, Math.min(1440, Math.trunc(ttl) || 30)),
+          },
+        }
+      }
+      return wafAPI.putProject(org, project, { ...rest, production: normEnv(rest.production), previews: normEnv(rest.previews) })
+    },
+    onSuccess: v => {
+      qc.setQueryData(['project-waf', org, project], v)
+      setDraft(v.settings)
+      setAttackRaw({ production: {}, previews: {} })
+      previous.current = v.settings
+      toast(v.routes_warning || t.saved)
+    },
+    onError: e => toastError(T, e),
+  })
   const ruleBad = rule !== '' && !/^9\d{5}$/.test(rule)
   const full = draft.exclusions.length >= 200
   const [focusCode, setFocusCode] = React.useState<number>()
@@ -151,6 +194,9 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
     const am = env.attack_mode ?? { enabled: false, difficulty: 18, ttl_minutes: 30, auto_trigger_rps: 0, bypass_paths: [] }
     const updateAM = (p: Partial<NonNullable<WAFEnvironment['attack_mode']>>) =>
       update({ attack_mode: { enabled: am.enabled, difficulty: am.difficulty ?? 18, ttl_minutes: am.ttl_minutes ?? 30, auto_trigger_rps: am.auto_trigger_rps ?? 0, bypass_paths: am.bypass_paths ?? [], ...p } })
+    const rawEnv = attackRaw[key]
+    const setRawField = (patch: Partial<AttackEnvRaw>) =>
+      setAttackRaw(r => ({ ...r, [key]: { ...r[key], ...patch } }))
     const showAMConfig = !!am.enabled || (am.auto_trigger_rps ?? 0) > 0
     return <div key={key} className="flex flex-col gap-4 py-4 first:pt-0">
       <SwitchRow id={`waf-${key}`} label={key === 'production' ? t.production : t.previews} checked={env.enabled} disabled={!writable || !view.platform_enabled} onChange={enabled => update({ enabled })} />
@@ -170,10 +216,22 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
             max={100000}
             disabled={!writable}
             className="font-mono"
-            value={String(am.auto_trigger_rps ?? 0)}
+            value={rawEnv.rps ?? String(am.auto_trigger_rps ?? 0)}
             onChange={e => {
-              const raw = Math.trunc(Number(e.target.value) || 0)
-              updateAM({ auto_trigger_rps: raw <= 0 ? 0 : Math.max(10, Math.min(100000, raw)) })
+              const s = e.target.value
+              setRawField({ rps: s })
+              const n = Math.trunc(Number(s))
+              if (s.trim() === '' || Number.isNaN(n) || n <= 0) {
+                updateAM({ auto_trigger_rps: 0 })
+              } else {
+                updateAM({ auto_trigger_rps: Math.min(100000, n) })
+              }
+            }}
+            onBlur={() => {
+              const cur = am.auto_trigger_rps ?? 0
+              const norm = cur <= 0 ? 0 : Math.max(10, Math.min(100000, cur))
+              updateAM({ auto_trigger_rps: norm })
+              setRawField({ rps: undefined })
             }}
           />
         </Field>
@@ -191,8 +249,20 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
               max={1440}
               disabled={!writable}
               className="font-mono"
-              value={String(am.ttl_minutes ?? 30)}
-              onChange={e => updateAM({ ttl_minutes: Math.max(5, Math.min(1440, Number(e.target.value) || 30)) })}
+              value={rawEnv.ttl ?? String(am.ttl_minutes ?? 30)}
+              onChange={e => {
+                const s = e.target.value
+                setRawField({ ttl: s })
+                const n = Math.trunc(Number(s))
+                if (s.trim() !== '' && !Number.isNaN(n)) {
+                  updateAM({ ttl_minutes: n })
+                }
+              }}
+              onBlur={() => {
+                const norm = Math.max(5, Math.min(1440, am.ttl_minutes || 30))
+                updateAM({ ttl_minutes: norm })
+                setRawField({ ttl: undefined })
+              }}
             />
           </Field>
         )}
@@ -203,8 +273,13 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
               disabled={!writable}
               className="font-mono"
               placeholder="/healthz, /api/webhooks/"
-              value={(am.bypass_paths ?? []).join(', ')}
-              onChange={e => updateAM({ bypass_paths: e.target.value.split(',').map(s => s.trim()).filter(Boolean) })}
+              value={rawEnv.bypass ?? (am.bypass_paths ?? []).join(', ')}
+              onChange={e => {
+                const s = e.target.value
+                setRawField({ bypass: s })
+                updateAM({ bypass_paths: s.split(',').map(p => p.trim()).filter(Boolean) })
+              }}
+              onBlur={() => setRawField({ bypass: undefined })}
             />
           </Field>
         )}
@@ -221,11 +296,6 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
         {view.rules_warning && <Callout tone="warn">{view.rules_warning}</Callout>}
         {view.pow_warning && <Callout tone="warn">{view.pow_warning}</Callout>}
         {view.routes_warning && <Callout tone="warn">{view.routes_warning}</Callout>}
-        {view.pow_stats && (view.pow_stats.issued > 0 || view.pow_stats.blocked_non_browser > 0 || view.pow_stats.auto_triggered > 0 || view.effective_attack_mode?.production || view.effective_attack_mode?.previews) && (
-          <p className="font-desc text-xs tabular-nums text-description" data-testid="waf-pow-stats">
-            {t.attackStats(view.pow_stats)}
-          </p>
-        )}
         <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
           <Segmented aria-label={t.views.label} value={tab} onChange={setTab} options={[
             { value: 'protection', label: t.views.protection },

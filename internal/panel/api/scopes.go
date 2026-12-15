@@ -300,6 +300,7 @@ var bearerScopes = map[string]string{
 	"POST /orgs/{org}/services/{service}/otel/sourcemaps":                               oauth.ScopeServicesWrite,
 	"DELETE /orgs/{org}/services/{service}/otel/sourcemaps/{sourcemap}":                 oauth.ScopeServicesWrite,
 	"POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files":        oauth.ScopeServicesWrite,
+	"POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files/":       oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/traces/{trace}":                                                    oauth.ScopeServicesRead,
 	"GET /orgs/{org}/projects/{project}/errors":                                         oauth.ScopeProjectsRead,
 	"GET /orgs/{org}/services/{service}/errors":                                         oauth.ScopeServicesRead,

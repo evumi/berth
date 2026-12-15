@@ -84,9 +84,9 @@ func NormalizeAttackMode(a *WAFAttackMode) (*WAFAttackMode, error) {
 			if p == "" {
 				continue
 			}
-			if !strings.HasPrefix(p, "/") || len(p) > AttackModeMaxPathLen ||
+			if !strings.HasPrefix(p, "/") || p == "/" || len(p) > AttackModeMaxPathLen ||
 				strings.ContainsAny(p, "\r\n\x00\\*?") || strings.Contains(p, "..") {
-				return nil, fmt.Errorf("attack_mode.bypass_paths entry %q must be a literal path prefix starting with '/': %w", p, ErrInvalid)
+				return nil, fmt.Errorf("attack_mode.bypass_paths entry %q must be a non-root literal path prefix starting with '/': %w", p, ErrInvalid)
 			}
 			if !seen[p] {
 				seen[p] = true

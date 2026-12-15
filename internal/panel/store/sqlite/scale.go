@@ -103,7 +103,7 @@ func (s *systemStore) AutoscaledServices(ctx context.Context) ([]core.Service, e
 }
 
 func (s *systemStore) ScaleToZeroServices(ctx context.Context) ([]core.Service, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT `+serviceSelect+` FROM services WHERE scale_to_zero <> '' AND deleting_at = 0 AND paused_at = 0 ORDER BY org_id, id`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+serviceSelect+` FROM services WHERE (scale_to_zero <> '' OR sleeping_at <> 0) AND deleting_at = 0 AND paused_at = 0 ORDER BY org_id, id`)
 	if err != nil {
 		return nil, err
 	}

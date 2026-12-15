@@ -59,7 +59,6 @@ export function installWAFMock(on: (method: string, path: string, h: Handler) =>
    effective_attack_mode: {production:prodAM,previews:prevAM},
    geo_available: geoAvailable(),
    rule_updates: ruleUpdates(id),
-   pow_stats: powStats(),
    ...(rulesFlag==='warn'&&rules(id).some(r=>r.enabled)?{rules_warning:'Ingress node edge-fra-1 runs an agent that cannot evaluate custom rules yet; they do not apply there until it is updated.'}:{}),
    ...(flag('pow','ok')==='warn'&&(prodAM||prevAM)?{pow_warning:'Ingress node edge-fra-1 runs an older agent that does not support Edge PoW Attack Mode yet.'}:{}),
   }

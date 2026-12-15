@@ -34,12 +34,19 @@ type Config struct {
 	Store            store.Store
 	Heartbeats       Heartbeats
 	Controller       Controller
+	PanelHosts       func() []string // optional panel/reserved hostnames excluded from WakeHandler
 	SweepInterval    time.Duration
 	WakePollInterval time.Duration
 	WakeHoldTimeout  time.Duration // optional upper bound for synchronous API wake hold (0 = service wake_timeout_seconds)
 	ProxyTransport   http.RoundTripper
 	Now              func() time.Time
 	Log              *slog.Logger
+}
+
+type wakeState struct {
+	lastAt   time.Time
+	failures int
+	backoff  time.Duration
 }
 
 // Manager tracks production traffic for Scale-to-Zero services, puts idle services to sleep,
@@ -49,11 +56,14 @@ type Manager struct {
 	log *slog.Logger
 	now func() time.Time
 
-	mu       sync.Mutex
-	counters map[string]int64     // node|router -> cumulative request count
-	lastWake map[string]time.Time // serviceID -> last auto-wake trigger time
-	waiters  map[string]int       // serviceID -> active synchronous wake waiters
-	hosts    hostCache
+	mu            sync.Mutex
+	seeded        bool
+	counters      map[string]int64      // node|router -> cumulative request count
+	wakeStates    map[string]*wakeState // serviceID -> auto-wake trigger backoff state
+	waiters       map[string]int        // serviceID -> active synchronous wake waiters
+	globalWaiters int
+	watchers      map[string]*wakeWatcher // serviceID -> single shared readiness poller
+	hosts         hostCache
 }
 
 // New constructs a Scale-to-Zero Manager.
@@ -71,13 +81,19 @@ func New(cfg Config) *Manager {
 		cfg.Log = slog.Default()
 	}
 	return &Manager{
-		cfg:      cfg,
-		log:      cfg.Log,
-		now:      cfg.Now,
-		counters: map[string]int64{},
-		lastWake: map[string]time.Time{},
-		waiters:  map[string]int{},
+		cfg:        cfg,
+		log:        cfg.Log,
+		now:        cfg.Now,
+		counters:   map[string]int64{},
+		wakeStates: map[string]*wakeState{},
+		waiters:    map[string]int{},
+		watchers:   map[string]*wakeWatcher{},
 	}
+}
+
+// InvalidateHosts clears the cached wake hostname table (call after service scale_to_zero edits).
+func (m *Manager) InvalidateHosts() {
+	m.hosts.invalidate()
 }
 
 // Run sweeps periodically until ctx ends.
@@ -98,6 +114,18 @@ func (m *Manager) Run(ctx context.Context) {
 func (m *Manager) Sweep(ctx context.Context) {
 	m.recordTraffic(ctx)
 	m.sleepIdle(ctx)
+	m.pruneWakeStates()
+}
+
+func (m *Manager) pruneWakeStates() {
+	cutoff := m.now().Add(-15 * time.Minute)
+	m.mu.Lock()
+	for id, st := range m.wakeStates {
+		if st.lastAt.Before(cutoff) {
+			delete(m.wakeStates, id)
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) recordTraffic(ctx context.Context) {
@@ -111,6 +139,7 @@ func (m *Manager) recordTraffic(ctx context.Context) {
 
 	m.mu.Lock()
 	prev := m.counters
+	seeded := m.seeded
 	m.mu.Unlock()
 
 	for _, node := range m.cfg.Heartbeats.ConnectedNodes() {
@@ -122,7 +151,16 @@ func (m *Manager) recordTraffic(ctx context.Context) {
 			k := node + "|" + router
 			seen[k] = count
 			last, had := prev[k]
-			if !had || count == last || (count < last && count == 0) {
+			// On the very first sweep after panel startup, treat existing counters as baseline.
+			// After baseline, a newly appearing router with count > 0 represents real traffic
+			// (e.g. first request hitting dom-<id>@file right after wake).
+			if !seeded {
+				continue
+			}
+			if had && (count == last || (count < last && count == 0)) {
+				continue
+			}
+			if !had && count <= 0 {
 				continue
 			}
 			id := domainOfRouter(router)
@@ -148,6 +186,7 @@ func (m *Manager) recordTraffic(ctx context.Context) {
 
 	m.mu.Lock()
 	m.counters = seen
+	m.seeded = true
 	m.mu.Unlock()
 
 	now := m.now()
@@ -196,15 +235,29 @@ func (m *Manager) sleepIdle(ctx context.Context) {
 		if prodEnv == nil {
 			continue
 		}
-		// Never sleep while a deployment is queued/running or freshly deployed within idle window.
-		deps, err := os.Deployments(ctx, svc.ID, prodEnv.ID, 1)
+		// Never sleep while any production deployment is queued/running (ignoring approval-held releases).
+		deps, err := os.Deployments(ctx, svc.ID, prodEnv.ID, 20)
 		if err != nil || len(deps) == 0 {
 			continue
 		}
-		if !deps[0].Status.Terminal() {
+		inProgress := false
+		for j := range deps {
+			if deps[j].InProgress() {
+				inProgress = true
+				break
+			}
+		}
+		if inProgress {
 			continue
 		}
 		idleLimit := time.Duration(svc.ScaleToZero.IdleMinutes) * time.Minute
+		// If scale_to_zero was enabled on an already-running service whose LastActiveAt was
+		// never recorded and whose last deploy predates idleLimit, seed LastActiveAt = now so
+		// it gets a full idle window before its first sleep instead of sleeping immediately.
+		if svc.LastActiveAt.IsZero() && now.Sub(deps[0].CreatedAt) >= idleLimit && now.Sub(svc.CreatedAt) >= idleLimit {
+			_ = os.UpdateServiceLastActive(ctx, svc.ID, now)
+			continue
+		}
 		last := svc.LastActiveAt
 		if deps[0].CreatedAt.After(last) {
 			last = deps[0].CreatedAt
@@ -215,7 +268,7 @@ func (m *Manager) sleepIdle(ctx context.Context) {
 		if now.Sub(last) < idleLimit {
 			continue
 		}
-		// Ensure it actually has a live deployment and running instances before sleeping.
+		// Ensure it actually has a live deployment before sleeping.
 		live, err := os.LiveDeployment(ctx, svc.ID, prodEnv.ID)
 		if err != nil || live == nil || live.Image == "" {
 			continue
@@ -229,9 +282,12 @@ func (m *Manager) sleepIdle(ctx context.Context) {
 }
 
 func domainOfRouter(router string) string {
-	name, _, _ := strings.Cut(router, "@")
+	name, provider, ok := strings.Cut(router, "@")
+	if ok && provider != "file" {
+		return ""
+	}
 	if id, ok := strings.CutPrefix(name, routing.DomainRouterPrefix); ok {
-		return id
+		return strings.TrimSuffix(id, "-read")
 	}
 	return ""
 }

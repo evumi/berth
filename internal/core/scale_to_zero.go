@@ -9,22 +9,22 @@ const TriggerWake = "wake"
 // Scale-to-Zero validation bounds and defaults.
 const (
 	ScaleToZeroMinIdleMinutes     = 5
-	ScaleToZeroMaxIdleMinutes     = 10080 // 7 days
-	ScaleToZeroDefaultIdleMinutes = 30
+	ScaleToZeroMaxIdleMinutes     = 1440 // 24 hours
+	ScaleToZeroDefaultIdleMinutes = 15
 	ScaleToZeroMinWakeTimeout     = 5
-	ScaleToZeroMaxWakeTimeout     = 120
-	ScaleToZeroDefaultWakeTimeout = 30
+	ScaleToZeroMaxWakeTimeout     = 180
+	ScaleToZeroDefaultWakeTimeout = 60
 )
 
 // ScaleToZero configures automatic idle sleep and on-demand HTTP wake for a stateless HTTP service.
 type ScaleToZero struct {
 	Enabled         bool `json:"enabled"`
 	IdleMinutes     int  `json:"idle_minutes,omitempty"`
-	WakeTimeoutSecs int  `json:"wake_timeout_secs,omitempty"`
+	WakeTimeoutSecs int  `json:"wake_timeout_seconds,omitempty"`
 }
 
-// NormalizeScaleToZero validates and fills defaults on s. Nil or disabled returns nil when
-// unset; disabled configurations are preserved with normalized defaults so UI toggles keep values.
+// NormalizeScaleToZero validates and fills defaults on s. Nil returns nil; disabled configurations
+// are preserved with normalized defaults so UI toggles retain user values.
 func NormalizeScaleToZero(s *ScaleToZero) (*ScaleToZero, error) {
 	if s == nil {
 		return nil, nil
@@ -41,7 +41,7 @@ func NormalizeScaleToZero(s *ScaleToZero) (*ScaleToZero, error) {
 			ScaleToZeroMinIdleMinutes, ScaleToZeroMaxIdleMinutes, ErrInvalid)
 	}
 	if out.WakeTimeoutSecs < ScaleToZeroMinWakeTimeout || out.WakeTimeoutSecs > ScaleToZeroMaxWakeTimeout {
-		return nil, fmt.Errorf("scale_to_zero.wake_timeout_secs must be between %d and %d: %w",
+		return nil, fmt.Errorf("scale_to_zero.wake_timeout_seconds must be between %d and %d: %w",
 			ScaleToZeroMinWakeTimeout, ScaleToZeroMaxWakeTimeout, ErrInvalid)
 	}
 	return &out, nil

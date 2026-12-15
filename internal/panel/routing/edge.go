@@ -250,7 +250,8 @@ func (h EdgeHost) failClosed() bool {
 // rules alike: a custom block rule only blocks where the profile blocks) or any script,
 // whatever its fail mode.
 func (h EdgeHost) guarded() bool {
-	return h.failClosed() || h.Script != nil || h.WAF != nil && h.WAF.Block
+	return h.failClosed() || h.Script != nil || (h.WAF != nil && h.WAF.Block) ||
+		(h.AttackMode != nil && (h.AttackMode.Enabled || h.AttackMode.AutoTriggerRPS > 0))
 }
 
 func (e *EdgeInput) host(domainID string) (EdgeHost, bool) {

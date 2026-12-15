@@ -31,6 +31,7 @@ export function WakeServiceButton({ org, svc }: { org: string; svc: Service }) {
     onSuccess: (res) => {
       qc.setQueryData(qk.service(org, svc.id), res.service)
       void qc.invalidateQueries({ queryKey: ['org', org, 'service', svc.id] })
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
       toast(t.woke)
     },
     onError: (e) => toastError(T, e),
@@ -60,7 +61,7 @@ export function ScaleToZeroCard({ org, svc, canWrite }: { org: string; svc: Serv
   }, [svc.id, svc.scale_to_zero])
 
   const parsedIdle = Math.max(5, Math.min(1440, Math.trunc(Number(idleMinutes) || 15)))
-  const parsedWake = Math.max(15, Math.min(180, Math.trunc(Number(wakeTimeout) || 60)))
+  const parsedWake = Math.max(5, Math.min(180, Math.trunc(Number(wakeTimeout) || 60)))
   const dirty =
     enabled !== !!svc.scale_to_zero?.enabled ||
     (enabled &&
@@ -76,6 +77,7 @@ export function ScaleToZeroCard({ org, svc, canWrite }: { org: string; svc: Serv
       }),
     onSuccess: (s) => {
       qc.setQueryData(qk.service(org, svc.id), s)
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
       toast(t.saved)
     },
     onError: (e) => toastError(T, e),
@@ -86,6 +88,7 @@ export function ScaleToZeroCard({ org, svc, canWrite }: { org: string; svc: Serv
     onSuccess: (res) => {
       qc.setQueryData(qk.service(org, svc.id), res.service)
       void qc.invalidateQueries({ queryKey: ['org', org, 'service', svc.id] })
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
       toast(t.slept)
     },
     onError: (e) => toastError(T, e),
@@ -96,6 +99,7 @@ export function ScaleToZeroCard({ org, svc, canWrite }: { org: string; svc: Serv
     onSuccess: (res) => {
       qc.setQueryData(qk.service(org, svc.id), res.service)
       void qc.invalidateQueries({ queryKey: ['org', org, 'service', svc.id] })
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
       toast(t.woke)
     },
     onError: (e) => toastError(T, e),
@@ -142,7 +146,7 @@ export function ScaleToZeroCard({ org, svc, canWrite }: { org: string; svc: Serv
               <Input
                 id="s2z-wake"
                 type="number"
-                min={15}
+                min={5}
                 max={180}
                 className="font-mono"
                 disabled={!canWrite}

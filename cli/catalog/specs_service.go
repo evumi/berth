@@ -268,7 +268,7 @@ var serviceFields = []field{
 	raw("autoscale", "autoscale", "JSON {min, max, cpu_percent, memory_percent, qps_per_replica, p95_latency_ms, in_flight_per_replica}, replaced as a whole; null turns autoscaling off"),
 	boolean("scale-to-zero-enabled", "scale_to_zero.enabled", "Enable idle Scale-to-Zero for a stateless public HTTP service"),
 	num("scale-to-zero-idle-minutes", "scale_to_zero.idle_minutes", "Idle minutes before Scale-to-Zero sleeps (5-1440, default 15)"),
-	num("scale-to-zero-wake-timeout", "scale_to_zero.wake_timeout_seconds", "Wake page wait timeout in seconds (15-180, default 60)"),
+	num("scale-to-zero-wake-timeout", "scale_to_zero.wake_timeout_seconds", "Wake wait timeout in seconds (5-180, default 60)"),
 	str("strategy", "strategy", "bluegreen, recreate or canary"),
 	num("canary-percent", "canary_percent", "1-99, with strategy canary"),
 	num("cpu", "resources.cpu_milli", "CPU limit (milli)"),

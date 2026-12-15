@@ -119,9 +119,6 @@ func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.
 	if w := s.powWarning(ctx, v); w != "" {
 		out["pow_warning"] = w
 	}
-	if rep, ok := s.d.WAF.(wafPoWReporter); ok {
-		out["pow_stats"] = rep.PoWStats(ctx)
-	}
 	return out
 }
 func (s *server) getProjectWAF(w http.ResponseWriter, r *http.Request) {

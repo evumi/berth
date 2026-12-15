@@ -77,6 +77,35 @@ func (s *Store) IngestExternalErrors(ctx context.Context, orgID, orgSlug string,
 	}
 	defer release()
 
+	// Prepare normalized events and attrsJSON outside the write lock.
+	prepared := make([]extractedErrorEvent, 0, len(events))
+	for _, in := range events {
+		if in.ServiceID == "" {
+			continue
+		}
+		prepared = append(prepared, extractedErrorEvent{
+			orgID:               orgID,
+			projectID:           in.ProjectID,
+			serviceID:           in.ServiceID,
+			environmentID:       in.EnvironmentID,
+			deploymentID:        in.DeploymentID,
+			deploymentCreatedAt: in.DeploymentCreatedAt,
+			commitSHA:           in.CommitSHA,
+			traceID:             strings.ToLower(strings.TrimSpace(in.TraceID)),
+			spanID:              strings.ToLower(strings.TrimSpace(in.SpanID)),
+			eventTsMs:           in.TimestampMS,
+			errorType:           in.ErrorType,
+			message:             truncateUTF8(in.Message, maxSampleMessageBytes),
+			stacktrace:          truncateUTF8(in.Stacktrace, maxSampleStacktraceBytes),
+			route:               truncateUTF8(in.Route, maxSampleRouteBytes),
+			spanName:            in.SpanName,
+			attrsJSON:           buildSampleAttrsJSON(in.Attributes, nil),
+		})
+	}
+	if len(prepared) == 0 {
+		return 0, nil
+	}
+
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 
@@ -95,28 +124,7 @@ func (s *Store) IngestExternalErrors(ctx context.Context, orgID, orgSlug string,
 	defer func() { _ = tx.Rollback() }()
 
 	written := 0
-	for _, in := range events {
-		if in.ServiceID == "" {
-			continue
-		}
-		ev := extractedErrorEvent{
-			orgID:               orgID,
-			projectID:           in.ProjectID,
-			serviceID:           in.ServiceID,
-			environmentID:       in.EnvironmentID,
-			deploymentID:        in.DeploymentID,
-			deploymentCreatedAt: in.DeploymentCreatedAt,
-			commitSHA:           in.CommitSHA,
-			traceID:             strings.ToLower(strings.TrimSpace(in.TraceID)),
-			spanID:              strings.ToLower(strings.TrimSpace(in.SpanID)),
-			eventTsMs:           in.TimestampMS,
-			errorType:           in.ErrorType,
-			message:             truncateUTF8(in.Message, maxSampleMessageBytes),
-			stacktrace:          truncateUTF8(in.Stacktrace, maxSampleStacktraceBytes),
-			route:               truncateUTF8(in.Route, maxSampleRouteBytes),
-			spanName:            in.SpanName,
-			attrsJSON:           buildSampleAttrsJSON(in.Attributes, nil),
-		}
+	for _, ev := range prepared {
 		if err := upsertExtractedError(ctx, tx, ev, now); err != nil {
 			return 0, err
 		}
@@ -239,8 +247,8 @@ func (s *Store) ListSourceMaps(ctx context.Context, orgID, orgSlug, serviceID, r
 	if err != nil || db == nil {
 		return []core.OTelSourceMapMeta{}, err
 	}
-	if err := ensureSourceMapSchema(ctx, db); err != nil {
-		return nil, err
+	if !hasSourceMapSchema(ctx, db) {
+		return []core.OTelSourceMapMeta{}, nil
 	}
 
 	query := `SELECT id, service_id, release, deployment_id, file_path, size_bytes, uploaded_by, created_at_ms
@@ -289,8 +297,8 @@ func (s *Store) DeleteSourceMap(ctx context.Context, orgID, orgSlug, serviceID, 
 	if err != nil || db == nil {
 		return core.ErrNotFound
 	}
-	if err := ensureSourceMapSchema(ctx, db); err != nil {
-		return err
+	if !hasSourceMapSchema(ctx, db) {
+		return core.ErrNotFound
 	}
 	res, err := db.ExecContext(ctx,
 		`DELETE FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND id = ?`,
@@ -318,17 +326,6 @@ func (s *Store) LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID s
 	}
 	defer releaseHandle()
 
-	h.writeMu.RLock()
-	defer h.writeMu.RUnlock()
-
-	db, err := h.getTracesDB(ctx, false, s.now())
-	if err != nil || db == nil {
-		return nil, err
-	}
-	if err := ensureSourceMapSchema(ctx, db); err != nil {
-		return nil, err
-	}
-
 	cleanReleases := make([]string, 0, len(releases))
 	seen := map[string]bool{}
 	for _, r := range releases {
@@ -338,31 +335,49 @@ func (s *Store) LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID s
 			cleanReleases = append(cleanReleases, r)
 		}
 	}
-
-	var gzBytes []byte
-	for _, rel := range cleanReleases {
-		err := db.QueryRowContext(ctx,
-			`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND file_path = ? ORDER BY created_at_ms DESC LIMIT 1`,
-			orgID, serviceID, rel, rel, normPath).Scan(&gzBytes)
-		if err == nil && len(gzBytes) > 0 {
-			return gunzipAndParseSourceMap(gzBytes)
-		}
+	if len(cleanReleases) == 0 {
+		return nil, nil
 	}
 
-	// Basename fallback within matching releases (handles CDN/subpath prefixes like /_next/static/chunks/app.js).
-	base := path.Base(normPath)
-	if base != "" && base != "." && base != "/" {
-		suffix := "%/" + base
+	// Read map_gzip under RLock, then release the lock BEFORE gunzip + VLQ decoding.
+	var gzBytes []byte
+	func() {
+		h.writeMu.RLock()
+		defer h.writeMu.RUnlock()
+
+		db, derr := h.getTracesDB(ctx, false, s.now())
+		if derr != nil || db == nil || !hasSourceMapSchema(ctx, db) {
+			return
+		}
 		for _, rel := range cleanReleases {
-			err := db.QueryRowContext(ctx,
-				`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ?) ORDER BY created_at_ms DESC LIMIT 1`,
-				orgID, serviceID, rel, rel, "/"+base, suffix).Scan(&gzBytes)
-			if err == nil && len(gzBytes) > 0 {
-				return gunzipAndParseSourceMap(gzBytes)
+			if qerr := db.QueryRowContext(ctx,
+				`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND file_path = ? ORDER BY created_at_ms DESC LIMIT 1`,
+				orgID, serviceID, rel, rel, normPath).Scan(&gzBytes); qerr == nil && len(gzBytes) > 0 {
+				return
 			}
 		}
+		// Basename fallback within matching releases (handles CDN/subpath prefixes like /_next/static/chunks/app.js).
+		base := path.Base(normPath)
+		if base != "" && base != "." && base != "/" {
+			suffix := "%/" + escapeLike(base)
+			for _, rel := range cleanReleases {
+				if qerr := db.QueryRowContext(ctx,
+					`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ? ESCAPE '\') ORDER BY created_at_ms DESC LIMIT 1`,
+					orgID, serviceID, rel, rel, "/"+base, suffix).Scan(&gzBytes); qerr == nil && len(gzBytes) > 0 {
+					return
+				}
+			}
+		}
+	}()
+	if len(gzBytes) == 0 {
+		return nil, nil
 	}
-	return nil, nil
+	sm, perr := gunzipAndParseSourceMap(gzBytes)
+	if perr != nil {
+		return nil, perr
+	}
+	sm.SourcesContent = nil
+	return sm, nil
 }
 
 // lookupSourceMapInTx resolves a SourceMap inside an active traces.db transaction (used by OTLP
@@ -383,22 +398,28 @@ func lookupSourceMapInTx(ctx context.Context, tx *sql.Tx, orgID, serviceID strin
 			orgID, serviceID, rel, rel, normPath).Scan(&gzBytes)
 		if err == nil && len(gzBytes) > 0 {
 			sm, _ := gunzipAndParseSourceMap(gzBytes)
+			if sm != nil {
+				sm.SourcesContent = nil
+			}
 			return sm
 		}
 	}
 	base := path.Base(normPath)
 	if base != "" && base != "." && base != "/" {
-		suffix := "%/" + base
+		suffix := "%/" + escapeLike(base)
 		for _, rel := range releases {
 			rel = strings.TrimSpace(rel)
 			if rel == "" {
 				continue
 			}
 			err := tx.QueryRowContext(ctx,
-				`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ?) ORDER BY created_at_ms DESC LIMIT 1`,
+				`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ? ESCAPE '\') ORDER BY created_at_ms DESC LIMIT 1`,
 				orgID, serviceID, rel, rel, "/"+base, suffix).Scan(&gzBytes)
 			if err == nil && len(gzBytes) > 0 {
 				sm, _ := gunzipAndParseSourceMap(gzBytes)
+				if sm != nil {
+					sm.SourcesContent = nil
+				}
 				return sm
 			}
 		}
@@ -406,11 +427,38 @@ func lookupSourceMapInTx(ctx context.Context, tx *sql.Tx, orgID, serviceID strin
 	return nil
 }
 
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func hasSourceMapSchema(ctx context.Context, q rowQuerier) bool {
+	if q == nil {
+		return false
+	}
+	var name string
+	err := q.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'error_sourcemaps'`).Scan(&name)
+	return err == nil && name == "error_sourcemaps"
+}
+
 func pruneExpiredSourceMaps(ctx context.Context, db *sql.DB, cutoffMS int64) {
-	if db == nil || cutoffMS <= 0 {
+	if db == nil || cutoffMS <= 0 || !hasSourceMapSchema(ctx, db) {
 		return
 	}
 	_, _ = db.ExecContext(ctx, `DELETE FROM error_sourcemaps WHERE created_at_ms < ?`, cutoffMS)
+}
+
+func deleteOldestSourceMaps(ctx context.Context, db *sql.DB, limit int) (int64, error) {
+	if db == nil || limit <= 0 || !hasSourceMapSchema(ctx, db) {
+		return 0, nil
+	}
+	res, err := db.ExecContext(ctx, `
+		DELETE FROM error_sourcemaps
+		WHERE id IN (SELECT id FROM error_sourcemaps ORDER BY created_at_ms ASC LIMIT ?)`, limit)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 func gunzipAndParseSourceMap(gzBytes []byte) (*SourceMap, error) {

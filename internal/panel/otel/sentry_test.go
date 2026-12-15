@@ -246,4 +246,50 @@ func TestSentryEnvelopeAndSourceMapEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(bcJSON), &parsed); err != nil || len(parsed) != 2 {
 		t.Fatalf("breadcrumbs JSON invalid: err=%v json=%s", err, bcJSON)
 	}
+
+	// 9. Signed int overflow item length in envelope must reject cleanly without panic.
+	overflowEnv := []byte("{\"event_id\":\"33333333333333333333333333333333\"}\n{\"type\":\"event\",\"length\":9223372036854775807}\n{}")
+	if _, err := mgr.IngestSentryPayload(ctx, rot.ProjectNum, rotKey, overflowEnv, "", true); err == nil {
+		t.Fatalf("expected overflow envelope length to fail cleanly")
+	}
+
+	// 10. Numeric user.id and async V8 frame symbolication work cleanly.
+	numEv := map[string]any{
+		"event_id": "44444444444444444444444444444444",
+		"platform": "javascript",
+		"release":  "v1.0.0",
+		"user":     map[string]any{"id": 42},
+		"exception": map[string]any{
+			"values": []map[string]any{{
+				"type":  "TypeError",
+				"value": "async checkout fail",
+				"stacktrace": map[string]any{
+					"frames": []map[string]any{
+						{"filename": "https://shop.example.com/assets/app.js", "function": "async t", "lineno": 1, "colno": 12},
+					},
+				},
+			}},
+		},
+	}
+	numBytes, _ := json.Marshal(numEv)
+	if _, err := mgr.IngestSentryPayload(ctx, rot.ProjectNum, rotKey, numBytes, "", false); err != nil {
+		t.Fatalf("numeric user.id ingest failed: %v", err)
+	}
+	issues4, _ := mgr.ServiceErrors(ctx, org.ID, svc.ID, env.ID, ErrorFilter{})
+	foundNumUser := false
+	for _, it := range issues4.Items {
+		if strings.Contains(it.Title, "async checkout fail") {
+			det4, err := mgr.ErrorDetail(ctx, org.ID, it.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if det4.SampleAttrs["sentry.user"] != "42" {
+				t.Fatalf("expected sentry.user=42, got %q", det4.SampleAttrs["sentry.user"])
+			}
+			foundNumUser = true
+		}
+	}
+	if !foundNumUser {
+		t.Fatalf("numeric user.id issue not found")
+	}
 }

@@ -58,7 +58,7 @@ func (o *Orchestrator) DrainNode(ctx context.Context, nodeID string) (DrainRepor
 			continue
 		}
 		env, err := os.Environment(ctx, i.EnvironmentID)
-		if err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {
+		if err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping || (svc.Sleeping && env.Kind == core.EnvProduction) {
 			continue // nothing runs to move (queueMoves skips it too)
 		}
 		item := DrainItem{OrgID: i.OrgID, ServiceID: svc.ID, ServiceName: svc.Name, EnvironmentID: i.EnvironmentID}

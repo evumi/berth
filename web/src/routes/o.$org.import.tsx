@@ -51,7 +51,7 @@ function ImportPage() {
   const [plan, setPlan] = React.useState<ImportPlan | null>(null)
   const [fileError, setFileError] = React.useState('')
   const fileRef = React.useRef<HTMLInputElement>(null)
-  const sealed = sourceFormat === 'berth' && hasSecrets(text)
+  const sealed = (sourceFormat === 'berth' || sourceFormat === 'auto') && hasSecrets(text)
   const body = () => ({
     document_text: text,
     conflict: policy,
@@ -66,10 +66,23 @@ function ImportPage() {
     onSuccess: () => {
       setPassphrase('')
       void qc.invalidateQueries({ queryKey: qk.projects(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
       toast(x.applied)
       navigate({ to: '/o/$org', params: { org } })
     },
   })
+  // Reset import draft and checked plan when switching organizations so a plan from org A can never be applied to org B.
+  React.useEffect(() => {
+    setText('')
+    setPassphrase('')
+    setProjectName('')
+    setFileError('')
+    setPlan(null)
+    check.reset()
+    apply.reset()
+    if (fileRef.current) fileRef.current.value = ''
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [org])
   // Any change invalidates the plan: applying must always match what was checked.
   const reset = () => {
     setPlan(null)
@@ -101,7 +114,11 @@ function ImportPage() {
                   accept=".json,.yml,.yaml,.toml,application/json,application/yaml,text/plain"
                   className="hidden"
                   data-testid="import-file"
-                  onChange={(e) => void onFile(e.target.files?.[0])}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    e.target.value = ''
+                    void onFile(f)
+                  }}
                 />
                 <Button size="sm" onClick={() => fileRef.current?.click()}>
                   <FileUp />

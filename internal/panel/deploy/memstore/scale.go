@@ -133,7 +133,7 @@ func (y *system) ScaleToZeroServices(ctx context.Context) ([]core.Service, error
 	defer s.mu.Unlock()
 	var out []core.Service
 	for _, sv := range s.services {
-		if sv.ScaleToZero != nil && !sv.Deleting && !sv.Paused {
+		if (sv.ScaleToZero != nil || sv.Sleeping) && !sv.Deleting && !sv.Paused {
 			out = append(out, *cpService(sv))
 		}
 	}

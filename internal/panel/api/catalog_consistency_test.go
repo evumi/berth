@@ -81,7 +81,8 @@ var withoutCommand = map[string]bool{
 	// Raw chunked upload of a dump; terminals stage imports from a URL (database import-url).
 	"PUT /orgs/{org}/services/{service}/imports/{import}/content": true,
 	// Multipart release artifact upload compatible with sentry-cli / webpack plugins (CLI uses `otel sourcemap-upload`).
-	"POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files": true,
+	"POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files":  true,
+	"POST /orgs/{org}/services/{service}/sentry-compat/releases/{release}/files/": true,
 	// Path redirect rules (managed via web UI or `berth api`).
 	"GET /orgs/{org}/services/{service}/redirects":               true,
 	"POST /orgs/{org}/services/{service}/redirects":              true,

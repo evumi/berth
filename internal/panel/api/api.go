@@ -301,9 +301,8 @@ type server struct {
 	// logLimits throttles log search/context and drain tests (logsearch.go).
 	logLimits logLimits
 	// otelTestLimiter throttles OTel destination test probes (otel.go).
-	otelTestLimiter      revealLimiter
-	sentryIngestProjects revealLimiter
-	sentryIngestIPs      *auth.Limiter
+	otelTestLimiter revealLimiter
+	sentryIngestIPs *auth.Limiter
 	// notifyTests throttles notification test sends (p2.go).
 	notifyTests revealLimiter
 	// backupDownloads throttles backup download requests per user and backup (backup_ext.go).
@@ -428,7 +427,6 @@ func newServer(d Deps) *server {
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
 	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
-	s.sentryIngestProjects = revealLimiter{limit: sentryProjectRatePerMin, window: time.Minute}
 	s.sentryIngestIPs = auth.NewLimiter(sentryIPRatePerMin, time.Minute, d.Clock)
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
 	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
@@ -897,6 +895,7 @@ func (s *server) routes() http.Handler {
 				r.With(arch).Post("/services/{service}/otel/sourcemaps", s.uploadServiceSourceMaps)
 				r.With(arch).Delete("/services/{service}/otel/sourcemaps/{sourcemap}", s.deleteServiceSourceMap)
 				r.With(arch).Post("/services/{service}/sentry-compat/releases/{release}/files", s.uploadServiceSentryCompatReleaseFile)
+				r.With(arch).Post("/services/{service}/sentry-compat/releases/{release}/files/", s.uploadServiceSentryCompatReleaseFile)
 				r.Get("/traces/{trace}", s.getOrgOTelTrace)
 				r.With(orgWide).Get("/telemetry/archives", s.listOrgTelemetryArchives)
 				r.With(orgEng).Post("/telemetry/archives/export", s.exportOrgTelemetryArchive)

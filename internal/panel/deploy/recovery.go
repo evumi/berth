@@ -296,7 +296,7 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 		return nil, "database cluster members have their own recovery"
 	}
 	env, err := os.Environment(ctx, inst.EnvironmentID)
-	if err != nil || env.Status != core.EnvActive {
+	if err != nil || env.Status != core.EnvActive || (svc.Sleeping && env.Kind == core.EnvProduction) {
 		return nil, "environment is not active"
 	}
 	if len(svc.Volumes) > 0 && !proxy {
