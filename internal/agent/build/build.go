@@ -414,10 +414,15 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		solve.LocalMounts["dockerfile"] = dfFS
 		solve.Frontend = "dockerfile.v0"
 		solve.FrontendAttrs["filename"] = sel.DockerfileName
-		if req.GetWorkerApp() && (len(req.GetBuildSecrets()) > 0 || len(buildEnv) > 0) {
-			// Secret mount contents are absent from BuildKit cache keys. Rebuild instead
-			// of retaining stale compiled configuration; never persist secret hashes.
-			solve.FrontendAttrs["no-cache"] = ""
+		if req.GetWorkerApp() && len(secrets) > 0 {
+			// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
+			// HMAC digest (never raw values) as BERTH_SECRETS_HASH so dependency install layers
+			// stay cached across edits while build steps invalidate whenever any secret changes.
+			env := make(map[string]string, len(secrets))
+			for k, v := range secrets {
+				env[k] = string(v)
+			}
+			solve.FrontendAttrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
 		}
 		for k, v := range req.GetBuildEnv() {
 			solve.FrontendAttrs["build-arg:"+k] = v

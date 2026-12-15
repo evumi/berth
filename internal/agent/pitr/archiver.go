@@ -796,6 +796,12 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 		lastStatus = a.cfg.Now()
 		lastPart   = a.cfg.Now()
 		lastBeat   time.Time
+		// Track whether a .partial.gz was actually uploaded for the current segment so
+		// complete() skips blocking S3 DELETE calls when none was written. Always check
+		// the very first segment of a leg in case a prior run crashed after uploading a partial.
+		firstSeg   = true
+		hasPartial bool
+		partialSeg uint64
 	)
 	complete := func(segno uint64, data []byte) error {
 		uctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -804,12 +810,21 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 		if err != nil {
 			return fmt.Errorf("upload WAL segment: %w", err)
 		}
-		// The unfinished copy is superseded; a failed delete only leaves a small object.
-		// If encryption was enabled mid-segment, also clear the unencrypted partial copy.
-		partialKey := a.segKey(tli, segno, true)
-		_ = a.cfg.Objects.Remove(uctx, partialKey)
-		if plainPartial, hadEnc := strings.CutSuffix(partialKey, ".enc"); hadEnc {
-			_ = a.cfg.Objects.Remove(uctx, plainPartial)
+		if firstSeg || (hasPartial && partialSeg == segno) {
+			// The unfinished copy is superseded; a failed delete only leaves a small object.
+			// If encryption was enabled mid-segment (across archiver restart), also clear any
+			// unencrypted partial copy on the first segment.
+			partialKey := a.segKey(tli, segno, true)
+			_ = a.cfg.Objects.Remove(uctx, partialKey)
+			if firstSeg {
+				if plainPartial, hadEnc := strings.CutSuffix(partialKey, ".enc"); hadEnc {
+					_ = a.cfg.Objects.Remove(uctx, plainPartial)
+				}
+			}
+		}
+		firstSeg = false
+		if hasPartial && partialSeg == segno {
+			hasPartial = false
 		}
 		a.archived(tli, SegLSN(segno+1, a.segSize), n)
 		return nil
@@ -844,6 +859,8 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 				if err != nil {
 					return fmt.Errorf("upload partial WAL segment: %w", err)
 				}
+				hasPartial = true
+				partialSeg = segno
 				seg.markClean()
 				a.archived(tli, seg.Pos(), n)
 			}

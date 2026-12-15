@@ -9,15 +9,7 @@ import (
 // rawRedactor builds a Redactor for exactly these patterns (no encoded variants), so tests can
 // use tiny alphabets where overlaps are common.
 func rawRedactor(pats []string) *Redactor {
-	r := &Redactor{next: []map[byte]int32{{}}, fail: []int32{0}, outLen: []int32{0}}
-	for _, p := range pats {
-		r.insert(p)
-	}
-	r.build()
-	for c := range r.root {
-		r.root[c] = r.next[0][byte(c)]
-	}
-	return r
+	return newRawRedactor(pats)
 }
 
 func writeChunks(r *Redactor, in []byte, chunk func() int) []byte {

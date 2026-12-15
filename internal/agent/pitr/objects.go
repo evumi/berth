@@ -2,14 +2,15 @@ package pitr
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
 
 	"github.com/evumi/berth/internal/agent/backup"
@@ -115,16 +116,9 @@ func (o s3Objects) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if err := backup.ValidateKey(key); err != nil {
 		return nil, err
 	}
-	obj, err := o.c.GetObject(ctx, o.bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return nil, err
-	}
-	// GetObject is lazy; surface a missing key now.
-	if _, err := obj.Stat(); err != nil {
-		_ = obj.Close()
-		return nil, err
-	}
-	return obj, nil
+	// GetObject issues the HTTP GET on the first Read (openObject immediately peeks the header),
+	// avoiding an extra S3 HEAD round-trip per object.
+	return o.c.GetObject(ctx, o.bucket, key, minio.GetObjectOptions{})
 }
 
 func (o s3Objects) Remove(ctx context.Context, key string) error {
@@ -134,6 +128,21 @@ func (o s3Objects) Remove(ctx context.Context, key string) error {
 	return o.c.RemoveObject(ctx, o.bucket, key, minio.RemoveObjectOptions{})
 }
 
+var (
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return zw
+		},
+	}
+	gzipBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	gzipReaderPool sync.Pool
+)
+
 // putGzip compresses data and stores it at key.
 func putGzip(ctx context.Context, o Objects, key string, data []byte) (int64, error) {
 	return putGzipEnc(ctx, o, key, nil, data)
@@ -141,12 +150,20 @@ func putGzip(ctx context.Context, o Objects, key string, data []byte) (int64, er
 
 // putGzipEnc compresses data, optionally encrypts with BERTHBK1, and stores it at key.
 func putGzipEnc(ctx context.Context, o Objects, key string, enc *EncConfig, data []byte) (int64, error) {
-	var buf bytes.Buffer
-	var dst io.Writer = &buf
+	buf := gzipBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		// Drop oversized buffers so spikes do not pin memory in the pool.
+		if buf.Cap() <= 32<<20 {
+			buf.Reset()
+			gzipBufPool.Put(buf)
+		}
+	}()
+	var dst io.Writer = buf
 	var ew *backupcrypto.EncryptWriter
 	if enc != nil {
 		var err error
-		ew, err = backupcrypto.NewEncryptWriter(&buf, enc.Key, enc.Meta, backupcrypto.Scope{
+		ew, err = backupcrypto.NewEncryptWriter(buf, enc.Key, enc.Meta, backupcrypto.Scope{
 			OrgID: enc.OrgID, ServiceID: enc.ServiceID, ObjectKey: key,
 		})
 		if err != nil {
@@ -154,7 +171,12 @@ func putGzipEnc(ctx context.Context, o Objects, key string, enc *EncConfig, data
 		}
 		dst = ew
 	}
-	zw := gzip.NewWriter(dst)
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(dst)
+	defer func() {
+		zw.Reset(io.Discard)
+		gzipWriterPool.Put(zw)
+	}()
 	if _, err := zw.Write(data); err != nil {
 		return 0, err
 	}
@@ -167,7 +189,7 @@ func putGzipEnc(ctx context.Context, o Objects, key string, enc *EncConfig, data
 		}
 	}
 	n := int64(buf.Len())
-	if err := o.Put(ctx, key, &buf, n); err != nil {
+	if err := o.Put(ctx, key, bytes.NewReader(buf.Bytes()), n); err != nil {
 		return 0, err
 	}
 	return n, nil
@@ -243,11 +265,25 @@ func getGzipDec(ctx context.Context, o Objects, key string, max int64, orgID, se
 		return nil, err
 	}
 	defer r.Close()
-	zr, err := gzip.NewReader(r)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", key, err)
+	var zr *gzip.Reader
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		zr = pooled.(*gzip.Reader)
+		if err := zr.Reset(r); err != nil {
+			gzipReaderPool.Put(zr)
+			return nil, fmt.Errorf("%s: %w", key, err)
+		}
+	} else {
+		zr, err = gzip.NewReader(r)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
+		}
 	}
-	defer zr.Close()
+	defer func() {
+		_ = zr.Close()
+		// Release reference to the underlying S3 response reader before pooling.
+		_ = zr.Reset(bytes.NewReader(nil))
+		gzipReaderPool.Put(zr)
+	}()
 	b, err := io.ReadAll(io.LimitReader(zr, max+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", key, err)

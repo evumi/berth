@@ -159,6 +159,8 @@ func TestDatabaseGatewayMongoPrimaryOnly(t *testing.T) {
 	a := newFakeMongoMember(t, "a", true)
 	b := newFakeMongoMember(t, "b", false)
 	s, _ := newDBServer(t, nil)
+	now := time.Now()
+	s.cfg.Now = func() time.Time { return now }
 	port := freePort(t)
 	route := dbRouteTo(port, "env_resources_prj", a.addr(), b.addr())
 	route.WritablePrimaryOnly = true
@@ -169,11 +171,13 @@ func TestDatabaseGatewayMongoPrimaryOnly(t *testing.T) {
 	// Election: a steps down, b takes over; the panel's config is unchanged.
 	a.primary.Store(false)
 	b.primary.Store(true)
+	now = now.Add(mongoPrimaryTTL + time.Millisecond)
 	if got := helloThrough(t, port); got != "b" {
 		t.Fatalf("forwarded to %q after the election, want b", got)
 	}
 	// No primary (an election under way): nothing is forwarded.
 	b.primary.Store(false)
+	now = now.Add(mongoPrimaryTTL + time.Millisecond)
 	if got := helloThrough(t, port); got != "" {
 		t.Fatalf("forwarded to secondary %q", got)
 	}

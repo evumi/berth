@@ -27,7 +27,13 @@ const (
 	maxDBConnsPerEnv = 256
 	maxDBEntries     = 64
 	maxDBBackends    = 16
+	mongoPrimaryTTL  = 2 * time.Second
 )
+
+type mongoPrimaryCache struct {
+	primary bool
+	until   time.Time
+}
 
 type dbBackend struct {
 	addr netip.AddrPort
@@ -329,15 +335,19 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 		if be.addr.Addr().IsLoopback() && be.node != s.cfg.NodeID {
 			continue
 		}
-		if primaryOnly && !s.writablePrimary(be.addr.String()) {
+		addr := be.addr.String()
+		if primaryOnly && !s.writablePrimary(addr) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, err := s.dialDB(ctx, be.addr.String())
+		conn, err := s.dialDB(ctx, addr)
 		cancel()
 		if err == nil {
 			b = conn
 			break
+		}
+		if primaryOnly {
+			s.invalidateMongoPrimary(addr)
 		}
 		s.cfg.Log.Debug("database gateway dial", "environment", id, "service", r.service, "err", err)
 	}
@@ -356,18 +366,51 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	pipe(c, b)
 }
 
-// writablePrimary probes addr on a connection of its own: a secondary or an unreachable member
-// is skipped, so a preview never writes to (or reads stale data from) a former primary.
+// writablePrimary probes addr on a connection of its own, caching positive results briefly
+// (2 s, invalidated on dial failure or route change) so MongoDB clients do not double-dial on
+// every connection burst.
 func (s *Server) writablePrimary(addr string) bool {
+	now := s.cfg.Now()
+	s.mongoPrimaryMu.Lock()
+	if c, ok := s.mongoPrimary[addr]; ok && c.primary && now.Before(c.until) {
+		s.mongoPrimaryMu.Unlock()
+		return true
+	}
+	s.mongoPrimaryMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), mongoProbeWait)
 	defer cancel()
 	c, err := s.dialDB(ctx, addr)
 	if err != nil {
+		s.invalidateMongoPrimary(addr)
 		return false
 	}
 	defer c.Close()
 	ok, err := mongoWritablePrimary(c)
-	return err == nil && ok
+	isPrimary := err == nil && ok
+	s.mongoPrimaryMu.Lock()
+	if isPrimary {
+		if s.mongoPrimary == nil {
+			s.mongoPrimary = map[string]mongoPrimaryCache{}
+		}
+		s.mongoPrimary[addr] = mongoPrimaryCache{primary: true, until: s.cfg.Now().Add(mongoPrimaryTTL)}
+	} else {
+		delete(s.mongoPrimary, addr)
+	}
+	s.mongoPrimaryMu.Unlock()
+	return isPrimary
+}
+
+func (s *Server) invalidateMongoPrimary(addr string) {
+	s.mongoPrimaryMu.Lock()
+	delete(s.mongoPrimary, addr)
+	s.mongoPrimaryMu.Unlock()
+}
+
+func (s *Server) clearMongoPrimaryCache() {
+	s.mongoPrimaryMu.Lock()
+	clear(s.mongoPrimary)
+	s.mongoPrimaryMu.Unlock()
 }
 
 // DatabasePorts lists the database gateway ports listened on per network (the isolation rules

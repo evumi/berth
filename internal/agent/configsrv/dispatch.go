@@ -24,13 +24,14 @@ import (
 // nodes. Nothing here depends on the panel, so deliveries continue while it is down.
 
 const (
-	pollMin       = 200 * time.Millisecond
-	pollMax       = time.Second
-	tickEvery     = 5 * time.Second
-	backendsTTL   = 3 * time.Second
-	releaseDelay  = 5 * time.Second
-	leaseGrace    = 30 * time.Second
-	dispatchEvery = 100 * time.Millisecond
+	pollMin         = 200 * time.Millisecond
+	pollMax         = time.Second
+	tickEvery       = 5 * time.Second
+	backendsTTL     = 3 * time.Second
+	releaseDelay    = 5 * time.Second
+	leaseGrace      = 30 * time.Second
+	dispatchEvery   = 100 * time.Millisecond
+	dispatchWorkers = 8
 )
 
 type qstate struct {
@@ -50,11 +51,33 @@ type dispatcher struct {
 	mu       sync.Mutex
 	state    map[string]*qstate // env|queue
 	backends map[string]backendsCache
+	wakeAll  bool
+	wakeKeys map[string]struct{} // specific env|queue keys to poll immediately
 	wg       sync.WaitGroup
 }
 
-// wake makes the dispatcher poll every queue now (a message was sent on this node).
+// wake makes the dispatcher poll every queue now (config/queue definitions changed).
 func (s *Server) wake() {
+	s.disp.mu.Lock()
+	s.disp.wakeAll = true
+	s.disp.wakeKeys = nil
+	s.disp.mu.Unlock()
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// wakeQueue makes the dispatcher poll only the target queue now (a message or alarm was sent).
+func (s *Server) wakeQueue(envID, queueName string) {
+	s.disp.mu.Lock()
+	if !s.disp.wakeAll {
+		if s.disp.wakeKeys == nil {
+			s.disp.wakeKeys = map[string]struct{}{}
+		}
+		s.disp.wakeKeys[envID+"|"+queueName] = struct{}{}
+	}
+	s.disp.mu.Unlock()
 	select {
 	case s.wakeCh <- struct{}{}:
 	default:
@@ -76,8 +99,19 @@ func (s *Server) RunQueues(ctx context.Context) {
 		case <-t.C:
 		case <-s.wakeCh:
 			s.disp.mu.Lock()
-			for _, st := range s.disp.state {
-				st.nextPoll, st.interval = time.Time{}, 0
+			if s.disp.wakeAll {
+				s.disp.wakeAll = false
+				s.disp.wakeKeys = nil
+				for _, st := range s.disp.state {
+					st.nextPoll, st.interval = time.Time{}, 0
+				}
+			} else {
+				for k := range s.disp.wakeKeys {
+					if st := s.disp.state[k]; st != nil {
+						st.nextPoll, st.interval = time.Time{}, 0
+					}
+					delete(s.disp.wakeKeys, k)
+				}
 			}
 			s.disp.mu.Unlock()
 		}
@@ -124,40 +158,80 @@ func (s *Server) qstate(key string) *qstate {
 	return st
 }
 
-// dispatchOnce polls the queues that are due.
+// dispatchOnce polls the queues that are due, fanning out across environments with bounded
+// concurrency so one slow Valkey does not stall other tenants.
 func (s *Server) dispatchOnce(ctx context.Context) {
 	now := time.Now()
-	live := map[string]bool{}
-	for _, j := range s.jobs() {
+	jobs := s.jobs()
+	live := make(map[string]bool, len(jobs))
+	type dueJob struct {
+		j  job
+		st *qstate
+	}
+	var due []dueJob
+	for _, j := range jobs {
 		key := j.q.env + "|" + j.def.Name
 		live[key] = true
 		st := s.qstate(key)
-		if now.Before(st.nextPoll) {
+		s.disp.mu.Lock()
+		skip := now.Before(st.nextPoll)
+		s.disp.mu.Unlock()
+		if skip {
 			continue
 		}
+		due = append(due, dueJob{j: j, st: st})
+	}
+	runOne := func(dj dueJob) {
+		j, st := dj.j, dj.st
 		var addrs []string
 		if j.def.Mode == queues.ModePush {
 			addrs = s.localBackends(ctx, j.q.env, j.def.consumer)
 		}
 		if len(addrs) == 0 {
 			// Nothing to deliver to here: keep delays and expiries moving.
-			if now.Sub(st.lastTick) >= tickEvery {
+			s.disp.mu.Lock()
+			doTick := now.Sub(st.lastTick) >= tickEvery
+			if doTick {
 				st.lastTick = now
+			}
+			s.disp.mu.Unlock()
+			if doTick {
 				tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				if err := queues.Tick(tctx, s.execFor(j.q, j.def.IsAlarms()), j.def.Def, s.cfg.Now(), s.cfg.NodeID); err != nil {
 					s.cfg.Log.Debug("queue tick", "environment", j.q.env, "queue", j.def.Name, "err", err)
 				}
 				cancel()
 			}
+			s.disp.mu.Lock()
 			st.nextPoll = now.Add(pollMax)
-			continue
+			s.disp.mu.Unlock()
+			return
 		}
-		if s.pump(ctx, j, st, addrs) {
+		found := s.pump(ctx, j, st, addrs)
+		s.disp.mu.Lock()
+		if found {
 			st.interval = 0
 		} else {
 			st.interval = min(max(st.interval*2, pollMin), pollMax)
 		}
 		st.nextPoll = now.Add(st.interval)
+		s.disp.mu.Unlock()
+	}
+	if len(due) == 1 {
+		runOne(due[0])
+	} else if len(due) > 1 {
+		sem := make(chan struct{}, min(dispatchWorkers, len(due)))
+		var wg sync.WaitGroup
+		for _, dj := range due {
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(dj dueJob) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				runOne(dj)
+			}(dj)
+		}
+		wg.Wait()
 	}
 	s.disp.mu.Lock()
 	for k := range s.disp.state {

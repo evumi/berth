@@ -3,7 +3,6 @@ package pitr
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,7 +15,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/volcopy"
@@ -205,56 +207,150 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 			chosen[name] = walChoice{key: key, base: base, name: name, priority: prio}
 		}
 	}
-	for _, name := range order {
-		if ctx.Err() != nil {
-			return st, ctx.Err()
-		}
+	fetchWAL := func(fctx context.Context, name string) ([]byte, error) {
 		ch := chosen[name]
 		key, base := ch.key, ch.base
-		var data []byte
 		switch {
 		case strings.HasSuffix(base, ".partial.gz"):
 			if segBytes == 0 {
-				return st, errors.New("the base backup does not say how large a WAL segment is")
+				return nil, errors.New("the base backup does not say how large a WAL segment is")
 			}
-			b, err := getGzipDec(ctx, objs, key, segBytes, spec.OrgID, spec.ServiceID, spec.Keys)
+			b, err := getGzipDec(fctx, objs, key, segBytes, spec.OrgID, spec.ServiceID, spec.Keys)
 			if err != nil {
-				return st, fmt.Errorf("read WAL %s: %w", name, err)
+				return nil, fmt.Errorf("read WAL %s: %w", name, err)
 			}
-			data = append(b, make([]byte, int(segBytes)-len(b))...)
+			return append(b, make([]byte, int(segBytes)-len(b))...), nil
 		case strings.HasSuffix(base, ".gz"):
 			limit := segBytes
 			if limit == 0 {
 				limit = 1 << 30
 			}
-			b, err := getGzipDec(ctx, objs, key, limit, spec.OrgID, spec.ServiceID, spec.Keys)
+			b, err := getGzipDec(fctx, objs, key, limit, spec.OrgID, spec.ServiceID, spec.Keys)
 			if err != nil {
-				return st, fmt.Errorf("read WAL %s: %w", name, err)
+				return nil, fmt.Errorf("read WAL %s: %w", name, err)
 			}
 			if segBytes != 0 && int64(len(b)) != segBytes {
-				return st, fmt.Errorf("WAL segment %s is %d bytes, expected %d: the archive is damaged", name, len(b), segBytes)
+				return nil, fmt.Errorf("WAL segment %s is %d bytes, expected %d: the archive is damaged", name, len(b), segBytes)
 			}
-			data = b
+			return b, nil
 		case histRe.MatchString(base):
-			rc, err := openObject(ctx, objs, key, spec.OrgID, spec.ServiceID, spec.Keys)
+			rc, err := openObject(fctx, objs, key, spec.OrgID, spec.ServiceID, spec.Keys)
 			if err != nil {
-				return st, fmt.Errorf("read %s: %w", base, err)
+				return nil, fmt.Errorf("read %s: %w", base, err)
 			}
 			b, err := io.ReadAll(io.LimitReader(rc, 1<<20))
 			_ = rc.Close()
 			if err != nil {
-				return st, err
+				return nil, err
 			}
-			data = b
+			return b, nil
+		default:
+			return nil, fmt.Errorf("unexpected object %s", base)
 		}
+	}
+	writeWAL := func(name string, data []byte) error {
 		if err := tw.WriteHeader(&tar.Header{Name: in(RestoreDir + "/wal/" + name), Mode: 0o600, Size: int64(len(data)), ModTime: now}); err != nil {
-			return st, err
+			return err
 		}
 		if _, err := tw.Write(data); err != nil {
-			return st, err
+			return err
 		}
 		if !histRe.MatchString(name) {
 			st.Segments++
+		}
+		return nil
+	}
+	if len(order) <= 1 {
+		for _, name := range order {
+			if ctx.Err() != nil {
+				return st, ctx.Err()
+			}
+			data, err := fetchWAL(ctx, name)
+			if err != nil {
+				return st, err
+			}
+			if err := writeWAL(name, data); err != nil {
+				return st, err
+			}
+		}
+	} else {
+		// Bounded prefetch pool: overlaps S3 downloads, decryption, and gunzip across WAL segments
+		// while bounding peak in-flight memory and writing tar entries in exact order.
+		const (
+			walPrefetchWorkers = 4
+			walPrefetchWindow  = 6
+		)
+		type walResult struct {
+			data []byte
+			err  error
+		}
+		type walJob struct {
+			name string
+			ch   chan walResult
+		}
+		pctx, pcancel := context.WithCancel(ctx)
+		ready := make(chan chan walResult, walPrefetchWindow)
+		jobs := make(chan walJob, walPrefetchWindow)
+		var wg sync.WaitGroup
+		workers := min(walPrefetchWorkers, len(order))
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobs {
+					if pctx.Err() != nil {
+						j.ch <- walResult{err: pctx.Err()}
+						continue
+					}
+					data, err := fetchWAL(pctx, j.name)
+					j.ch <- walResult{data: data, err: err}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(jobs)
+			defer close(ready)
+			for _, name := range order {
+				ch := make(chan walResult, 1)
+				select {
+				case ready <- ch:
+				case <-pctx.Done():
+					return
+				}
+				select {
+				case jobs <- walJob{name: name, ch: ch}:
+				case <-pctx.Done():
+					return
+				}
+			}
+		}()
+		var walErr error
+		for _, name := range order {
+			if ctx.Err() != nil {
+				walErr = ctx.Err()
+				break
+			}
+			ch, ok := <-ready
+			if !ok {
+				walErr = pctx.Err()
+				break
+			}
+			res := <-ch
+			if res.err != nil {
+				walErr = res.err
+				break
+			}
+			if err := writeWAL(name, res.data); err != nil {
+				walErr = err
+				break
+			}
+		}
+		pcancel()
+		wg.Wait()
+		if walErr != nil {
+			return st, walErr
 		}
 	}
 	target := []byte(spec.Target + "\n")

@@ -3,7 +3,6 @@ package docker
 import (
 	"archive/tar"
 	"bufio"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +24,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
 	"github.com/moby/moby/client"
 	"google.golang.org/protobuf/proto"
@@ -860,6 +860,7 @@ func (r *Runtime) rememberSandboxSecrets(sandboxID string, extra []string) error
 		r.redact = map[string][]string{}
 	}
 	r.redact[key] = dedupeStrings(append(append([]string(nil), r.redact[key]...), clean...))
+	delete(r.sbxRedactorCache, key)
 	return nil
 }
 
@@ -885,6 +886,7 @@ func (r *Runtime) clearPersistedSandboxSecrets(sandboxID string) {
 	r.redactMu.Lock()
 	delete(r.redact, "sbx:"+sandboxID)
 	delete(r.redactHydrated, "sbx:"+sandboxID)
+	delete(r.sbxRedactorCache, "sbx:"+sandboxID)
 	r.redactMu.Unlock()
 	_ = os.Remove(filepath.Join(r.checkpointBaseDir(), sandboxID, sandboxRedactSecretsFile))
 }
@@ -893,6 +895,9 @@ func (r *Runtime) markSandboxPaused(sandboxID, checkpointID string) error {
 	if !sandboxIDRE.MatchString(sandboxID) {
 		return nil
 	}
+	r.sbxCodeMu.Lock()
+	delete(r.sbxKernelReady, sandboxID)
+	r.sbxCodeMu.Unlock()
 	dir := filepath.Join(r.checkpointBaseDir(), sandboxID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -1062,7 +1067,7 @@ func (r *Runtime) uploadCheckpointArchive(ctx context.Context, ckptDir string, t
 			}
 			dst = ew
 		}
-		gz := gzip.NewWriter(dst)
+		gz, _ := gzip.NewWriterLevel(dst, gzip.BestSpeed)
 		tw := tar.NewWriter(gz)
 		walkErr := filepath.WalkDir(ckptDir, func(p string, d os.DirEntry, werr error) error {
 			if werr != nil || p == ckptDir {

@@ -1,6 +1,37 @@
 package queues
 
-import "encoding/base32"
+import (
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/hex"
+)
+
+type luaScript struct {
+	src []byte
+	sha []byte
+}
+
+func newScript(src string) luaScript {
+	sum := sha1.Sum([]byte(src))
+	sha := make([]byte, hex.EncodedLen(len(sum)))
+	hex.Encode(sha, sum[:])
+	return luaScript{src: []byte(src), sha: sha}
+}
+
+var (
+	scPublish     = newScript(scriptPublish)
+	scClaim       = newScript(scriptClaim)
+	scTick        = newScript(scriptTick)
+	scAck         = newScript(scriptAck)
+	scFail        = newScript(scriptFail)
+	scRelease     = newScript(scriptRelease)
+	scAlarmSet    = newScript(scriptAlarmSet)
+	scAlarmGet    = newScript(scriptAlarmGet)
+	scAlarmCancel = newScript(scriptAlarmCancel)
+	scReplay      = newScript(scriptReplay)
+	scPurge       = newScript(scriptPurge)
+	scDeleteQueue = newScript(scriptDeleteQueue)
+)
 
 func base32Lower() *base32.Encoding {
 	return base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

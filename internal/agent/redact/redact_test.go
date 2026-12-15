@@ -164,14 +164,7 @@ func TestRandomAgainstNaive(t *testing.T) {
 			pats = append(pats, gen(4+rng.IntN(4)))
 		}
 		// bypass New so the test controls the exact pattern set (no encoded variants)
-		r := &Redactor{next: []map[byte]int32{{}}, fail: []int32{0}, outLen: []int32{0}}
-		for _, p := range pats {
-			r.insert(p)
-		}
-		r.build()
-		for c := range r.root {
-			r.root[c] = r.next[0][byte(c)]
-		}
+		r := newRawRedactor(pats)
 		in := gen(rng.IntN(60))
 		if got, want := r.String(in), naive(pats, in); got != want {
 			t.Fatalf("pats %q in %q: got %q want %q", pats, in, got, want)
@@ -280,5 +273,42 @@ func TestStrictWinsOverTokenOnly(t *testing.T) {
 	r := NewSplit([]string{"admin"}, []string{"admin"})
 	if got := r.String("administrator"); got != "***istrator" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRedactorFallbackMatchesDFA(t *testing.T) {
+	strict := []string{"secret-alpha-1234", "token/with+chars=", "multi\nline-secret-value\nend"}
+	tok := []string{"admin", "root9"}
+	in := "user=admin administrator root9 root99 token/with+chars= line-secret-value ok"
+
+	rDFA := NewSplit(strict, tok)
+	if rDFA.dfa16 == nil && rDFA.dfa32 == nil {
+		t.Fatal("expected flat DFA for small secret set")
+	}
+	want := rDFA.String(in)
+	wantBytes := string(rDFA.Redact([]byte(in)))
+	if want != wantBytes {
+		t.Fatalf("String %q != Redact %q", want, wantBytes)
+	}
+
+	orig := maxDFACells
+	maxDFACells = 1 // force fallback failure-link automaton
+	defer func() { maxDFACells = orig }()
+
+	rFallback := NewSplit(strict, tok)
+	if rFallback.dfa16 != nil || rFallback.dfa32 != nil {
+		t.Fatal("expected fallback automaton when maxDFACells=1")
+	}
+	if got := rFallback.String(in); got != want {
+		t.Fatalf("fallback String %q != DFA %q", got, want)
+	}
+	if got := string(rFallback.Redact([]byte(in))); got != want {
+		t.Fatalf("fallback Redact %q != DFA %q", got, want)
+	}
+	for k := 0; k <= len(in); k++ {
+		_, got := feed(NewStream(rFallback), in[:k], in[k:])
+		if got != want {
+			t.Fatalf("fallback Stream split %d: %q != %q", k, got, want)
+		}
 	}
 }

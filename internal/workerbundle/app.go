@@ -1,6 +1,7 @@
 package workerbundle
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -165,17 +166,39 @@ func WriteApp(dir string, a App) (string, error) {
 	var df strings.Builder
 	df.WriteString("FROM " + BunImage + "\nWORKDIR /app\n")
 	df.WriteString("RUN [\"chown\", \"bun:bun\", \"/app\"]\n")
-	df.WriteString("COPY --chown=bun:bun . .\nUSER bun\n")
 	// Install scripts and private registries need the same build secrets as the build step.
 	var mounts strings.Builder
 	for _, k := range keys {
 		fmt.Fprintf(&mounts, " --mount=type=secret,id=%s,env=%s", k, k)
 	}
+	const bunCacheMount = " --mount=type=cache,target=/home/bun/.bun/install/cache,uid=1000,gid=1000"
 	install := []string{"bun", "install"}
 	if frozen {
 		install = append(install, "--frozen-lockfile")
 	}
-	df.WriteString("RUN" + mounts.String() + " " + argv(install) + "\n")
+	if simpleAppPackageJSON(filepath.Join(dir, "package.json")) {
+		manifests := []string{"package.json"}
+		if regularFile(filepath.Join(dir, "bun.lock")) {
+			manifests = append(manifests, "bun.lock")
+		}
+		if regularFile(filepath.Join(dir, "bun.lockb")) {
+			manifests = append(manifests, "bun.lockb")
+		}
+		df.WriteString("USER bun\n")
+		df.WriteString("COPY --chown=bun:bun " + strings.Join(manifests, " ") + " ./\n")
+		df.WriteString("RUN" + bunCacheMount + mounts.String() + " " + argv(install) + "\n")
+		df.WriteString("COPY --chown=bun:bun . .\n")
+		if len(keys) > 0 {
+			// HMAC digest passed via build-arg (never raw secrets) busts only the build step when secrets change.
+			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+		}
+	} else {
+		df.WriteString("COPY --chown=bun:bun . .\nUSER bun\n")
+		if len(keys) > 0 {
+			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+		}
+		df.WriteString("RUN" + bunCacheMount + mounts.String() + " " + argv(install) + "\n")
+	}
 	df.WriteString("RUN" + mounts.String() + " " + argv(c.Build) + "\n")
 	// Fail the build, not the first start, when the build did not produce the entry module.
 	df.WriteString("RUN " + argv([]string{"test", "-f", c.Entry}) + "\n")
@@ -210,4 +233,47 @@ func argv(a []string) string {
 func regularFile(p string) bool {
 	st, err := os.Lstat(p)
 	return err == nil && st.Mode().IsRegular()
+}
+
+// simpleAppPackageJSON reports whether package.json can safely run bun install from manifests
+// alone before COPY . . (no workspaces, patches, lifecycle scripts, or local path dependencies).
+func simpleAppPackageJSON(p string) bool {
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+		return false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	var pkg struct {
+		Workspaces           any               `json:"workspaces"`
+		PatchedDependencies  map[string]any    `json:"patchedDependencies"`
+		Scripts              map[string]string `json:"scripts"`
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+		PeerDependencies     map[string]string `json:"peerDependencies"`
+	}
+	if err := json.Unmarshal(b, &pkg); err != nil {
+		return false
+	}
+	if pkg.Workspaces != nil || len(pkg.PatchedDependencies) > 0 {
+		return false
+	}
+	for _, hook := range []string{"preinstall", "install", "postinstall", "prepare"} {
+		if pkg.Scripts[hook] != "" {
+			return false
+		}
+	}
+	for _, deps := range []map[string]string{pkg.Dependencies, pkg.DevDependencies, pkg.OptionalDependencies, pkg.PeerDependencies} {
+		for _, spec := range deps {
+			for _, prefix := range []string{"file:", "link:", "workspace:", "portal:", "./", "../"} {
+				if strings.HasPrefix(spec, prefix) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

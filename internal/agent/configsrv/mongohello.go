@@ -19,9 +19,34 @@ const (
 	mongoProbeWait = 2 * time.Second
 )
 
-var errBSON = errors.New("mongodb hello: malformed reply")
+var (
+	errBSON        = errors.New("mongodb hello: malformed reply")
+	helloReqBytes  = buildHelloRequest()
+	bsonFixedSizes = initBSONFixedSizes()
+)
 
-func helloRequest() []byte {
+func initBSONFixedSizes() [256]int8 {
+	var t [256]int8
+	for i := range t {
+		t[i] = -1
+	}
+	t[0x01] = 8
+	t[0x07] = 12
+	t[0x08] = 1
+	t[0x09] = 8
+	t[0x0A] = 0
+	t[0x10] = 4
+	t[0x11] = 8
+	t[0x12] = 8
+	t[0x13] = 16
+	t[0x7F] = 0
+	t[0xFF] = 0
+	return t
+}
+
+func helloRequest() []byte { return helloReqBytes }
+
+func buildHelloRequest() []byte {
 	var doc bytes.Buffer
 	doc.Write([]byte{0, 0, 0, 0})
 	doc.WriteByte(0x10) // int32
@@ -101,37 +126,39 @@ func bsonTrue(d []byte, key string) (bool, error) {
 }
 
 func bsonValueSize(t byte, v []byte) (int, error) {
-	fixed := map[byte]int{0x01: 8, 0x07: 12, 0x08: 1, 0x09: 8, 0x0A: 0, 0x10: 4, 0x11: 8, 0x12: 8, 0x13: 16, 0x7F: 0, 0xFF: 0}
-	n, ok := fixed[t]
-	switch {
-	case ok:
-	case t == 0x02 || t == 0x0D || t == 0x0E: // string, JavaScript, symbol
-		if len(v) < 4 {
+	var n int
+	if fixed := bsonFixedSizes[t]; fixed >= 0 {
+		n = int(fixed)
+	} else {
+		switch {
+		case t == 0x02 || t == 0x0D || t == 0x0E: // string, JavaScript, symbol
+			if len(v) < 4 {
+				return 0, errBSON
+			}
+			n = 4 + int(binary.LittleEndian.Uint32(v))
+		case t == 0x03 || t == 0x04 || t == 0x0F: // document, array, code with scope
+			if len(v) < 4 {
+				return 0, errBSON
+			}
+			n = int(binary.LittleEndian.Uint32(v))
+		case t == 0x05: // binary
+			if len(v) < 4 {
+				return 0, errBSON
+			}
+			n = 5 + int(binary.LittleEndian.Uint32(v))
+		case t == 0x0B: // regex: two cstrings
+			a := bytes.IndexByte(v, 0)
+			if a < 0 {
+				return 0, errBSON
+			}
+			b := bytes.IndexByte(v[a+1:], 0)
+			if b < 0 {
+				return 0, errBSON
+			}
+			n = a + b + 2
+		default:
 			return 0, errBSON
 		}
-		n = 4 + int(binary.LittleEndian.Uint32(v))
-	case t == 0x03 || t == 0x04 || t == 0x0F: // document, array, code with scope
-		if len(v) < 4 {
-			return 0, errBSON
-		}
-		n = int(binary.LittleEndian.Uint32(v))
-	case t == 0x05: // binary
-		if len(v) < 4 {
-			return 0, errBSON
-		}
-		n = 5 + int(binary.LittleEndian.Uint32(v))
-	case t == 0x0B: // regex: two cstrings
-		a := bytes.IndexByte(v, 0)
-		if a < 0 {
-			return 0, errBSON
-		}
-		b := bytes.IndexByte(v[a+1:], 0)
-		if b < 0 {
-			return 0, errBSON
-		}
-		n = a + b + 2
-	default:
-		return 0, errBSON
 	}
 	if n < 0 || n > len(v) {
 		return 0, errBSON

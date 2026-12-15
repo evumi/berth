@@ -31,9 +31,24 @@ func ms(t time.Time) string { return strconv.FormatInt(t.UnixMilli(), 10) }
 
 func dms(d time.Duration) string { return strconv.FormatInt(d.Milliseconds(), 10) }
 
+var (
+	cmdEVAL           = []byte("EVAL")
+	cmdEVALSHA        = []byte("EVALSHA")
+	cmdWAITAOF        = []byte("WAITAOF")
+	argZero           = []byte("0")
+	argOne            = []byte("1")
+	argTwo            = []byte("2")
+	argWaitAOFTimeout = []byte("5000")
+)
+
+type scriptCall struct {
+	script luaScript
+	cmd    [][]byte
+}
+
 func eval(script string, keys []string, args ...string) [][]byte {
 	out := make([][]byte, 0, 3+len(keys)+len(args))
-	out = append(out, []byte("EVAL"), []byte(script), []byte(strconv.Itoa(len(keys))))
+	out = append(out, cmdEVAL, []byte(script), []byte(strconv.Itoa(len(keys))))
 	for _, k := range keys {
 		out = append(out, []byte(k))
 	}
@@ -41,6 +56,51 @@ func eval(script string, keys []string, args ...string) [][]byte {
 		out = append(out, []byte(a))
 	}
 	return out
+}
+
+func callScript(sc luaScript, keys []string, args ...string) scriptCall {
+	out := make([][]byte, 0, 3+len(keys)+len(args))
+	var nk []byte
+	switch len(keys) {
+	case 0:
+		nk = argZero
+	case 1:
+		nk = argOne
+	case 2:
+		nk = argTwo
+	default:
+		nk = []byte(strconv.Itoa(len(keys)))
+	}
+	out = append(out, cmdEVALSHA, sc.sha, nk)
+	for _, k := range keys {
+		out = append(out, []byte(k))
+	}
+	for _, a := range args {
+		out = append(out, []byte(a))
+	}
+	return scriptCall{script: sc, cmd: out}
+}
+
+func oneScript(ctx context.Context, ex Execer, call scriptCall) (*agentpb.ValkeyReply, error) {
+	r, err := ex.Exec(ctx, call.cmd)
+	if err != nil {
+		return nil, err
+	}
+	if len(r) != 1 {
+		return nil, errors.New("queues: unexpected number of replies")
+	}
+	if isNoScript(r[0]) {
+		call.cmd[0] = cmdEVAL
+		call.cmd[1] = call.script.src
+		r, err = ex.Exec(ctx, call.cmd)
+		if err != nil {
+			return nil, err
+		}
+		if len(r) != 1 {
+			return nil, errors.New("queues: unexpected number of replies")
+		}
+	}
+	return r[0], replyErr(r[0])
 }
 
 func one(ctx context.Context, ex Execer, cmd [][]byte) (*agentpb.ValkeyReply, error) {
@@ -116,13 +176,32 @@ func PublishBatch(ctx context.Context, ex Execer, d Def, messages []New, now tim
 	if len(messages) == 0 || len(messages) > MaxBatch {
 		return nil, errors.New("queues: 1 to 100 messages")
 	}
-	cmds := make([][][]byte, 0, len(messages))
-	for _, m := range messages {
-		cmds = append(cmds, eval(scriptPublish, []string{d.Base(), d.DayKey(now)},
-			m.ID, ms(now), ms(now.Add(m.Delay)), string(m.Sealed), m.DedupID, dms(hashTTL(d.retention(), m.Delay)),
-			dms(d.retention()), strconv.Itoa(dailyLimit), strconv.Itoa(m.Size), dms(DedupWindow)))
+	calls := make([]scriptCall, len(messages))
+	baseBytes := []byte(d.Base())
+	dayBytes := []byte(d.DayKey(now))
+	nowBytes := []byte(ms(now))
+	ret := d.retention()
+	retBytes := []byte(dms(ret))
+	limBytes := []byte(strconv.Itoa(dailyLimit))
+	dedupWinBytes := []byte(dms(DedupWindow))
+	for i, m := range messages {
+		var dueBytes, ttlBytes []byte
+		if m.Delay <= 0 {
+			dueBytes = nowBytes
+			ttlBytes = retBytes
+		} else {
+			dueBytes = []byte(ms(now.Add(m.Delay)))
+			ttlBytes = []byte(dms(hashTTL(ret, m.Delay)))
+		}
+		cmd := [][]byte{
+			cmdEVALSHA, scPublish.sha, argTwo,
+			baseBytes, dayBytes,
+			[]byte(m.ID), nowBytes, dueBytes, m.Sealed, []byte(m.DedupID),
+			ttlBytes, retBytes, limBytes, []byte(strconv.Itoa(m.Size)), dedupWinBytes,
+		}
+		calls[i] = scriptCall{script: scPublish, cmd: cmd}
 	}
-	replies, err := durableExec(ctx, ex, cmds...)
+	replies, err := durableScripts(ctx, ex, calls...)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +234,22 @@ func (c Claimed) Lease() string { return Lease(c.ID, c.Attempt) }
 // in flight times the batch size); wait > 0 holds back a partial batch whose oldest message
 // is younger than wait.
 func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibility time.Duration, limit int, wait time.Duration, node string) ([]Claimed, error) {
-	r, err := durableOne(ctx, ex, eval(scriptClaim, []string{d.Base()}, ms(now), strconv.Itoa(max), dms(visibility),
+	b := d.Base()
+	nowMS := []byte(ms(now))
+	// Fast read-only check: skip scriptClaim + WAITAOF fsync barrier on idle queues with
+	// nothing ready, due, or expired.
+	check, err := each(ctx, ex, [][][]byte{
+		{[]byte("XLEN"), []byte(b + "ready")},
+		{[]byte("ZRANGEBYSCORE"), []byte(b + "delayed"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
+		{[]byte("ZRANGEBYSCORE"), []byte(b + "inflight"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if check[0].GetInt() == 0 && len(check[1].GetArray()) == 0 && len(check[2].GetArray()) == 0 {
+		return nil, nil
+	}
+	r, err := durableOneScript(ctx, ex, callScript(scClaim, []string{b}, ms(now), strconv.Itoa(max), dms(visibility),
 		strconv.Itoa(limit), strconv.Itoa(ClaimBudget), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node, dms(wait)))
 	if err != nil {
 		return nil, err
@@ -180,7 +274,20 @@ func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibi
 
 // Tick moves due delayed messages to ready and expired in-flight ones back (or to the DLQ).
 func Tick(ctx context.Context, ex Execer, d Def, now time.Time, node string) error {
-	_, err := durableOne(ctx, ex, eval(scriptTick, []string{d.Base()}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
+	b := d.Base()
+	nowMS := []byte(ms(now))
+	// Fast read-only check: skip scriptTick + WAITAOF fsync barrier when 0 messages would move.
+	check, err := each(ctx, ex, [][][]byte{
+		{[]byte("ZRANGEBYSCORE"), []byte(b + "delayed"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
+		{[]byte("ZRANGEBYSCORE"), []byte(b + "inflight"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
+	})
+	if err != nil {
+		return err
+	}
+	if len(check[0].GetArray()) == 0 && len(check[1].GetArray()) == 0 {
+		return nil
+	}
+	_, err = durableOneScript(ctx, ex, callScript(scTick, []string{b}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
 	return err
 }
 
@@ -200,7 +307,7 @@ func Ack(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, ids ..
 		return 0, nil
 	}
 	args := []string{ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node}
-	r, err := durableOne(ctx, ex, eval(scriptAck, []string{d.Base()}, append(args, ids...)...))
+	r, err := durableOneScript(ctx, ex, callScript(scAck, []string{d.Base()}, append(args, ids...)...))
 	if err != nil {
 		return 0, err
 	}
@@ -219,7 +326,7 @@ func Fail(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, delay
 	}
 	args := []string{ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, o.Error,
 		strconv.Itoa(d.maxAttempts()), dms(d.retention()), dl, dms(d.backoffBase())}
-	r, err := durableOne(ctx, ex, eval(scriptFail, []string{d.Base()}, append(args, ids...)...))
+	r, err := durableOneScript(ctx, ex, callScript(scFail, []string{d.Base()}, append(args, ids...)...))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -236,13 +343,13 @@ func Release(ctx context.Context, ex Execer, d Def, now time.Time, delay time.Du
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err := durableOne(ctx, ex, eval(scriptRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, ids...)...))
+	_, err := durableOneScript(ctx, ex, callScript(scRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, ids...)...))
 	return err
 }
 
 // SetAlarm replaces the key's pending alarm (d is the environment's alarm queue).
 func SetAlarm(ctx context.Context, ex Execer, d Def, key string, m New, due, now time.Time, dailyLimit int) (bool, error) {
-	r, err := durableOne(ctx, ex, eval(scriptAlarmSet, []string{d.Base(), d.DayKey(now)},
+	r, err := durableOneScript(ctx, ex, callScript(scAlarmSet, []string{d.Base(), d.DayKey(now)},
 		key, m.ID, ms(now), ms(due), string(m.Sealed), dms(hashTTL(d.retention(), due.Sub(now))), strconv.Itoa(m.Size), strconv.Itoa(dailyLimit)))
 	if err != nil {
 		return false, err
@@ -264,7 +371,7 @@ type Alarm struct {
 
 // GetAlarm returns the key's pending alarm (ErrNotFound when none).
 func GetAlarm(ctx context.Context, ex Execer, d Def, key string) (*Alarm, error) {
-	r, err := one(ctx, ex, eval(scriptAlarmGet, []string{d.Base()}, key))
+	r, err := oneScript(ctx, ex, callScript(scAlarmGet, []string{d.Base()}, key))
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +385,7 @@ func GetAlarm(ctx context.Context, ex Execer, d Def, key string) (*Alarm, error)
 
 // CancelAlarm removes the key's pending alarm (ErrNotFound when none).
 func CancelAlarm(ctx context.Context, ex Execer, d Def, key string) error {
-	r, err := durableOne(ctx, ex, eval(scriptAlarmCancel, []string{d.Base()}, key))
+	r, err := durableOneScript(ctx, ex, callScript(scAlarmCancel, []string{d.Base()}, key))
 	if err != nil {
 		return err
 	}
@@ -496,7 +603,7 @@ func DeadLetters(ctx context.Context, ex Execer, d Def, offset, limit int) ([]In
 
 // Replay puts dead-lettered messages back (all: up to 1000 per call).
 func Replay(ctx context.Context, ex Execer, d Def, now time.Time, all bool, ids ...string) (int, error) {
-	r, err := durableOne(ctx, ex, eval(scriptReplay, []string{d.Base()}, append([]string{ms(now), dms(d.retention()), flag(all)}, ids...)...))
+	r, err := durableOneScript(ctx, ex, callScript(scReplay, []string{d.Base()}, append([]string{ms(now), dms(d.retention()), flag(all)}, ids...)...))
 	if err != nil {
 		return 0, err
 	}
@@ -505,7 +612,7 @@ func Replay(ctx context.Context, ex Execer, d Def, now time.Time, all bool, ids 
 
 // Purge deletes dead-lettered messages (all: up to 1000 per call).
 func Purge(ctx context.Context, ex Execer, d Def, all bool, ids ...string) (int, error) {
-	r, err := durableOne(ctx, ex, eval(scriptPurge, []string{d.Base()}, append([]string{flag(all)}, ids...)...))
+	r, err := durableOneScript(ctx, ex, callScript(scPurge, []string{d.Base()}, append([]string{flag(all)}, ids...)...))
 	if err != nil {
 		return 0, err
 	}
@@ -557,7 +664,7 @@ func Alarms(ctx context.Context, ex Execer, d Def, offset, limit int) ([]Alarm, 
 
 // DeleteData removes every key of the queue (admin only: it scans).
 func DeleteData(ctx context.Context, ex Execer, d Def) error {
-	_, err := durableOne(ctx, ex, eval(scriptDeleteQueue, nil, globEscape(d.Base())))
+	_, err := durableOneScript(ctx, ex, callScript(scDeleteQueue, nil, globEscape(d.Base())))
 	return err
 }
 
@@ -568,7 +675,7 @@ func DeleteEnvData(ctx context.Context, ex Execer, envID string) error {
 
 // DeleteNamespaceData removes only the named environment generation's queues and alarms.
 func DeleteNamespaceData(ctx context.Context, ex Execer, prefix string) error {
-	_, err := durableOne(ctx, ex, eval(scriptDeleteQueue, nil, globEscape(prefix+"q:")))
+	_, err := durableOneScript(ctx, ex, callScript(scDeleteQueue, nil, globEscape(prefix+"q:")))
 	return err
 }
 
@@ -590,11 +697,20 @@ func AckEach(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, le
 	if len(leases) == 0 {
 		return nil, nil
 	}
-	cmds := make([][][]byte, 0, len(leases))
-	for _, l := range leases {
-		cmds = append(cmds, eval(scriptAck, []string{d.Base()}, ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, l))
+	calls := make([]scriptCall, len(leases))
+	baseBytes := []byte(d.Base())
+	nowBytes := []byte(ms(now))
+	resBytes := []byte(o.Result)
+	statusBytes := []byte(strconv.Itoa(o.Status))
+	durBytes := []byte(dms(o.Duration))
+	nodeBytes := []byte(o.Node)
+	for i, l := range leases {
+		calls[i] = scriptCall{
+			script: scAck,
+			cmd:    [][]byte{cmdEVALSHA, scAck.sha, argOne, baseBytes, nowBytes, resBytes, statusBytes, durBytes, nodeBytes, []byte(l)},
+		}
 	}
-	rs, err := durableExec(ctx, ex, cmds...)
+	rs, err := durableScripts(ctx, ex, calls...)
 	if err != nil {
 		return nil, err
 	}
@@ -614,16 +730,29 @@ func FailEach(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, d
 	if len(delays) != len(leases) {
 		return nil, 0, errors.New("queues: one delay per lease")
 	}
-	cmds := make([][][]byte, 0, len(leases))
+	calls := make([]scriptCall, len(leases))
+	baseBytes := []byte(d.Base())
+	nowBytes := []byte(ms(now))
+	resBytes := []byte(o.Result)
+	statusBytes := []byte(strconv.Itoa(o.Status))
+	durBytes := []byte(dms(o.Duration))
+	nodeBytes := []byte(o.Node)
+	errBytes := []byte(o.Error)
+	maxAttBytes := []byte(strconv.Itoa(d.maxAttempts()))
+	retBytes := []byte(dms(d.retention()))
+	backoffBytes := []byte(dms(d.backoffBase()))
+	negOne := []byte("-1")
 	for i, l := range leases {
-		dl := "-1"
+		dl := negOne
 		if delays[i] >= 0 {
-			dl = dms(delays[i])
+			dl = []byte(dms(delays[i]))
 		}
-		cmds = append(cmds, eval(scriptFail, []string{d.Base()}, ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, o.Error,
-			strconv.Itoa(d.maxAttempts()), dms(d.retention()), dl, dms(d.backoffBase()), l))
+		calls[i] = scriptCall{
+			script: scFail,
+			cmd:    [][]byte{cmdEVALSHA, scFail.sha, argOne, baseBytes, nowBytes, resBytes, statusBytes, durBytes, nodeBytes, errBytes, maxAttBytes, retBytes, dl, backoffBytes, []byte(l)},
+		}
 	}
-	rs, err := durableExec(ctx, ex, cmds...)
+	rs, err := durableScripts(ctx, ex, calls...)
 	if err != nil {
 		return nil, 0, err
 	}

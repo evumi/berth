@@ -20,27 +20,62 @@ type ReplicaAcker interface {
 	ReplicaAcks() int
 }
 
-// durableExec keeps the writes and WAITAOF in the same connection (Execer's
-// contract). WAITAOF must be outside Lua/MULTI and its acknowledgement count must
-// be checked: a timeout is a normal RESP reply with an insufficient count.
-// This confirms the local disk and, with ReplicaAcker, that many replicas' disks; it does
-// not confirm survival of more lost nodes or volumes than that.
-func durableExec(ctx context.Context, ex Execer, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+func isNoScript(r *agentpb.ValkeyReply) bool {
+	return strings.HasPrefix(r.GetError(), "NOSCRIPT")
+}
+
+// durableScripts pipelines EVALSHA calls with a single WAITAOF barrier. If Valkey has not
+// yet cached the script(s), every script command returns NOSCRIPT before making any write,
+// so falling back to EVAL (only on the first command per unique script, keeping EVALSHA for
+// the rest of the batch) is strictly safe and never replays an applied mutation.
+func durableScripts(ctx context.Context, ex Execer, calls ...scriptCall) ([]*agentpb.ValkeyReply, error) {
 	replicas := 0
 	if r, ok := ex.(ReplicaAcker); ok {
 		replicas = max(r.ReplicaAcks(), 0)
 	}
-	pipeline := make([][][]byte, 0, len(cmds)+1)
-	pipeline = append(pipeline, cmds...)
-	pipeline = append(pipeline, [][]byte{[]byte("WAITAOF"), []byte("1"), []byte(strconv.Itoa(replicas)), []byte("5000")})
+	waitCmd := [][]byte{cmdWAITAOF, argOne, []byte(strconv.Itoa(replicas)), argWaitAOFTimeout}
+	pipeline := make([][][]byte, len(calls)+1)
+	for i := range calls {
+		pipeline[i] = calls[i].cmd
+	}
+	pipeline[len(calls)] = waitCmd
 	replies, err := ex.Exec(ctx, pipeline...)
 	if err != nil || len(replies) != len(pipeline) {
 		return nil, ErrDurabilityUnknown
 	}
+	// Check whether EVERY script failed with NOSCRIPT (meaning zero mutations occurred).
+	allNoScript := len(calls) > 0
+	for i := range calls {
+		if !isNoScript(replies[i]) {
+			allNoScript = false
+			break
+		}
+	}
+	if allNoScript {
+		// Upgrade only the first occurrence of each script to EVAL so Valkey caches it
+		// before executing the remaining EVALSHA commands in the same pipeline.
+		loaded := make(map[string]bool, 1)
+		for i := range calls {
+			sha := string(calls[i].script.sha)
+			if !loaded[sha] {
+				loaded[sha] = true
+				calls[i].cmd[0] = cmdEVAL
+				calls[i].cmd[1] = calls[i].script.src
+			}
+		}
+		replies, err = ex.Exec(ctx, pipeline...)
+		if err != nil || len(replies) != len(pipeline) {
+			return nil, ErrDurabilityUnknown
+		}
+	}
+	return checkDurableReplies(replies, len(calls), replicas)
+}
+
+func checkDurableReplies(replies []*agentpb.ValkeyReply, nCmds, replicas int) ([]*agentpb.ValkeyReply, error) {
 	// Preserve a single rejected operation's useful error (quota/OOM/permissions).
 	// Lua can fail after earlier writes, so a mixed pipeline cannot report a
 	// simple rejection: some of its operations may already have been applied.
-	if len(cmds) == 1 && replies[0].GetError() != "" {
+	if nCmds == 1 && replies[0].GetError() != "" {
 		err := replyErr(replies[0])
 		if errors.Is(err, ErrFull) || errors.Is(err, ErrQuota) {
 			return nil, err
@@ -50,22 +85,22 @@ func durableExec(ctx context.Context, ex Execer, cmds ...[][]byte) ([]*agentpb.V
 		}
 		return nil, ErrDurabilityUnknown
 	}
-	ack := replies[len(cmds)]
+	ack := replies[nCmds]
 	a := ack.GetArray()
 	if ack.GetError() != "" || !ack.GetIsArray() || len(a) != 2 ||
 		!a[0].GetIsInt() || a[0].GetInt() != 1 || !a[1].GetIsInt() || a[1].GetInt() < int64(replicas) {
 		return nil, ErrDurabilityUnknown
 	}
-	for _, r := range replies[:len(cmds)] {
+	for _, r := range replies[:nCmds] {
 		if r.GetError() != "" {
 			return nil, ErrDurabilityUnknown
 		}
 	}
-	return replies[:len(cmds)], nil
+	return replies[:nCmds], nil
 }
 
-func durableOne(ctx context.Context, ex Execer, cmd [][]byte) (*agentpb.ValkeyReply, error) {
-	r, err := durableExec(ctx, ex, cmd)
+func durableOneScript(ctx context.Context, ex Execer, call scriptCall) (*agentpb.ValkeyReply, error) {
+	r, err := durableScripts(ctx, ex, call)
 	if err != nil {
 		return nil, err
 	}

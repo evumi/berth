@@ -49,13 +49,16 @@ func TestWriteApp(t *testing.T) {
 	df := read("Dockerfile")
 	for _, want := range []string{
 		"FROM " + BunImage + "\n",
-		`RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "install", "--frozen-lockfile"]`,
-		// sorted, as secret mounts, never build args
+		"COPY --chown=bun:bun package.json bun.lock ./\n",
+		`RUN --mount=type=cache,target=/home/bun/.bun/install/cache,uid=1000,gid=1000 --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "install", "--frozen-lockfile"]`,
+		// sorted, as secret mounts, never build args; HMAC cache-busting ARG only
+		"ARG BERTH_SECRETS_HASH\n",
 		`RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "run", "build"]`,
 		`RUN ["test", "-f", "dist/server/server.js"]`,
 		`RUN ["test", "-f", "src/berth/events.ts"]`,
 		`RUN ["test", "-d", "dist/client"]`,
-		"COPY --chown=bun:bun . .\nUSER bun\n",
+		"USER bun\n",
+		"COPY --chown=bun:bun . .\n",
 		"ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=libsql\n",
 		`CMD ["bun", "run", "--no-install", ".berth/runner.ts"]`,
 	} {
@@ -63,7 +66,12 @@ func TestWriteApp(t *testing.T) {
 			t.Errorf("Dockerfile lacks %q:\n%s", want, df)
 		}
 	}
-	if strings.Contains(df, "ARG") || strings.Contains(df, "BERTH_SQLITE_PATH") {
+	for _, line := range strings.Split(df, "\n") {
+		if strings.HasPrefix(line, "ARG ") && line != "ARG BERTH_SECRETS_HASH" {
+			t.Errorf("Dockerfile must never expose secret keys as ARG (got %q):\n%s", line, df)
+		}
+	}
+	if strings.Contains(df, "BERTH_SQLITE_PATH") {
 		t.Errorf("Dockerfile:\n%s", df)
 	}
 	m := read("manifest.ts")

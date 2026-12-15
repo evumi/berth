@@ -63,20 +63,23 @@ type Config struct {
 
 // Relay is the panel relay. Create it with New; it is safe for concurrent use.
 type Relay struct {
-	cfg         Config
-	log         *slog.Logger
-	proxy       *httputil.ReverseProxy
-	probeClient *http.Client
+	cfg            Config
+	log            *slog.Logger
+	proxy          *httputil.ReverseProxy
+	proxyTransport *http.Transport
+	probeClient    *http.Client
 
 	applyMu sync.Mutex // serializes Apply, persistence included
 
-	mu         sync.Mutex
-	backends   []*backend
-	healthPath string
-	changed    chan struct{} // closed and replaced when the health or the list changes
-	runCtx     context.Context
-	stopProbes context.CancelFunc
-	waiting    atomic.Int64
+	mu              sync.Mutex
+	backends        []*backend
+	healthPath      string
+	changed         chan struct{} // closed and replaced when the health or the list changes
+	runCtx          context.Context
+	stopProbes      context.CancelFunc
+	waiting         atomic.Int64
+	activeOrigin    atomic.Pointer[string] // first healthy backend origin; nil when none healthy
+	hasDialFailures atomic.Bool            // true when any backend has dialFailures > 0
 }
 
 type backend struct {
@@ -111,15 +114,17 @@ func New(cfg Config) *Relay {
 	if cfg.ProbeTimeout <= 0 {
 		cfg.ProbeTimeout = 2 * time.Second
 	}
+	pt := newTransport()
 	r := &Relay{
-		cfg:         cfg,
-		log:         cfg.Log,
-		changed:     make(chan struct{}),
-		probeClient: &http.Client{Timeout: cfg.ProbeTimeout, Transport: newTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		cfg:            cfg,
+		log:            cfg.Log,
+		changed:        make(chan struct{}),
+		proxyTransport: pt,
+		probeClient:    &http.Client{Timeout: cfg.ProbeTimeout, Transport: newProbeTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	r.proxy = &httputil.ReverseProxy{
 		Rewrite:       rewrite,
-		Transport:     &relayTransport{r: r, base: newTransport()},
+		Transport:     &relayTransport{r: r, base: pt},
 		FlushInterval: -1,
 		ErrorHandler:  r.handleError,
 		ErrorLog:      slog.NewLogLogger(cfg.Log.Handler(), slog.LevelWarn),
@@ -128,9 +133,22 @@ func New(cfg Config) *Relay {
 	return r
 }
 
-// newTransport dials every request fresh: a connection kept alive to a panel that just went away
-// would only fail on its next request.
+// newTransport keeps a bounded idle pool for proxied requests; idle connections are flushed
+// whenever the active origin switches or a transport error occurs.
 func newTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		DisableKeepAlives:     false,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       30 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// newProbeTransport dials each readiness probe fresh so health checks never reuse a stale socket.
+func newProbeTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
@@ -194,8 +212,11 @@ func (r *Relay) Apply(pr *agentpb.PanelRelay) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 	r.mu.Lock()
-	r.setBackendsLocked(origins, healthPath)
+	originChanged := r.setBackendsLocked(origins, healthPath)
 	r.mu.Unlock()
+	if originChanged {
+		r.closeIdle()
+	}
 	// The list serves from memory; a state file that cannot be written only costs the next
 	// restart its head start. The Routes command this belongs to must not fail on it.
 	if err := r.save(origins, healthPath); err != nil {
@@ -261,7 +282,7 @@ func parseHealthPath(p string) (string, error) {
 
 // setBackendsLocked keeps the health of backends that stay in the list, so a re-push does not
 // send requests to a draining panel while the probes catch up.
-func (r *Relay) setBackendsLocked(origins []string, healthPath string) {
+func (r *Relay) setBackendsLocked(origins []string, healthPath string) bool {
 	known := map[string]bool{}
 	if healthPath == r.healthPath {
 		for _, b := range r.backends {
@@ -274,8 +295,39 @@ func (r *Relay) setBackendsLocked(origins []string, healthPath string) {
 	}
 	r.backends = list
 	r.healthPath = healthPath
+	originChanged := r.syncActiveLocked()
 	r.restartProbesLocked()
 	r.notifyLocked()
+	return originChanged
+}
+
+func (r *Relay) syncActiveLocked() bool {
+	var next *string
+	anyFail := false
+	for _, b := range r.backends {
+		if b.healthy && next == nil {
+			o := b.origin
+			next = &o
+		}
+		if b.dialFailures > 0 {
+			anyFail = true
+		}
+	}
+	r.hasDialFailures.Store(anyFail)
+	prev := r.activeOrigin.Swap(next)
+	if prev == nil && next == nil {
+		return false
+	}
+	if prev != nil && next != nil && *prev == *next {
+		return false
+	}
+	return true
+}
+
+func (r *Relay) closeIdle() {
+	if r.proxyTransport != nil {
+		r.proxyTransport.CloseIdleConnections()
+	}
 }
 
 // restartProbesLocked stops the probes of the previous list and starts one per backend.
@@ -339,47 +391,67 @@ func (r *Relay) checkHealth(ctx context.Context, target string) (ok, answered bo
 // dial failures.
 func (r *Relay) setHealth(ctx context.Context, b *backend, ok bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	// A probe from a list that was replaced must not change the new list's backends.
 	if ctx.Err() != nil {
+		r.mu.Unlock()
 		return
 	}
 	if ok {
 		b.dialFailures = 0
 	}
 	if b.healthy == ok {
+		r.syncActiveLocked()
+		r.mu.Unlock()
 		return
 	}
 	b.healthy = ok
+	originChanged := r.syncActiveLocked()
 	r.log.Info("panel relay: backend health changed", "backend", b.origin, "healthy", ok)
 	if ok {
 		r.notifyLocked()
+	}
+	r.mu.Unlock()
+	if originChanged {
+		r.closeIdle()
 	}
 }
 
 // noteUnreachable counts a probe that got no answer; see unreachableLocked.
 func (r *Relay) noteUnreachable(ctx context.Context, b *backend) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if ctx.Err() != nil {
+		r.mu.Unlock()
 		return
 	}
-	r.unreachableLocked(b)
+	originChanged := r.unreachableLocked(b)
+	r.mu.Unlock()
+	if originChanged {
+		r.closeIdle()
+	}
 }
 
 // noteDialFailure counts a request whose dial to origin failed; see unreachableLocked.
 func (r *Relay) noteDialFailure(origin string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	originChanged := false
 	for _, b := range r.backends {
 		if b.origin == origin {
-			r.unreachableLocked(b)
+			if r.unreachableLocked(b) {
+				originChanged = true
+			}
 		}
+	}
+	r.mu.Unlock()
+	if originChanged {
+		r.closeIdle()
 	}
 }
 
 // noteDialSuccess forgets origin's dial failures: it answered.
 func (r *Relay) noteDialSuccess(origin string) {
+	if !r.hasDialFailures.Load() {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, b := range r.backends {
@@ -387,23 +459,27 @@ func (r *Relay) noteDialSuccess(origin string) {
 			b.dialFailures = 0
 		}
 	}
+	r.syncActiveLocked()
 }
 
 // unreachableLocked takes a healthy backend out of rotation once dialFailureThreshold
 // consecutive attempts failed to reach it; the probes bring it back.
-func (r *Relay) unreachableLocked(b *backend) {
+func (r *Relay) unreachableLocked(b *backend) bool {
 	if !b.healthy {
 		b.dialFailures = 0
-		return
+		return r.syncActiveLocked()
 	}
 	b.dialFailures++
 	if b.dialFailures < dialFailureThreshold {
+		r.syncActiveLocked()
 		r.log.Info("panel relay: backend did not answer", "backend", b.origin, "failures", b.dialFailures)
-		return
+		return false
 	}
 	b.healthy = false
 	b.dialFailures = 0
+	originChanged := r.syncActiveLocked()
 	r.log.Warn("panel relay: backend unreachable", "backend", b.origin)
+	return originChanged
 }
 
 // pick returns the first healthy backend in list order (the running panel, then the standbys),
@@ -411,6 +487,12 @@ func (r *Relay) unreachableLocked(b *backend) {
 // ctx. Never spread: two healthy panels are two SQLite writers, so a standby only takes
 // requests while every origin before it is down. Without wait it fails at once instead.
 func (r *Relay) pick(ctx context.Context, wait bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if orig := r.activeOrigin.Load(); orig != nil {
+		return *orig, nil
+	}
 	waiting := false
 	var timer *time.Timer
 	defer func() {

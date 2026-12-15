@@ -64,9 +64,11 @@ type Config struct {
 
 // Server serves the VIP names of every applied network on its gateways.
 type Server struct {
-	cfg      Config
-	log      *slog.Logger
-	inflight chan struct{}
+	cfg       Config
+	log       *slog.Logger
+	inflight  chan struct{}
+	udpClient *dns.Client
+	tcpClient *dns.Client
 
 	ctx    context.Context // cancelled by Close so pending forwards stop
 	cancel context.CancelFunc
@@ -76,6 +78,8 @@ type Server struct {
 	listeners map[netip.AddrPort]*listener
 	// netInflight: per-network forward slots (MaxInflightPerNetwork), by network name.
 	netInflight map[string]chan struct{}
+	// netSlotsSnap is an immutable read-mostly snapshot of netInflight for lock-free lookups.
+	netSlotsSnap atomic.Pointer[map[string]chan struct{}]
 }
 
 // listener is one gateway:port with its UDP and TCP servers.
@@ -116,6 +120,8 @@ func New(cfg Config) *Server {
 		cfg:       cfg,
 		log:       log.With("component", "vipdns"),
 		inflight:  make(chan struct{}, cfg.MaxInflight),
+		udpClient: &dns.Client{Net: "udp", Timeout: cfg.ForwardTimeout, UDPSize: udpBufSize},
+		tcpClient: &dns.Client{Net: "tcp", Timeout: cfg.ForwardTimeout},
 		ctx:       ctx,
 		cancel:    cancel,
 		listeners: map[netip.AddrPort]*listener{},
@@ -191,10 +197,24 @@ func (s *Server) Apply(nets map[string]Network) error {
 	}
 	// Slots of networks that are gone (preview environments come and go); a forward still
 	// running releases into the dropped channel.
+	if s.netInflight == nil && len(nets) > 0 {
+		s.netInflight = map[string]chan struct{}{}
+	}
+	slotsChanged := false
+	for name := range nets {
+		if _, ok := s.netInflight[name]; !ok {
+			s.netInflight[name] = make(chan struct{}, s.cfg.MaxInflightPerNetwork)
+			slotsChanged = true
+		}
+	}
 	for name := range s.netInflight {
 		if _, ok := nets[name]; !ok {
 			delete(s.netInflight, name)
+			slotsChanged = true
 		}
+	}
+	if slotsChanged {
+		s.publishNetSlotsLocked()
 	}
 	s.mu.Unlock()
 
@@ -399,8 +419,21 @@ func refuse(req *dns.Msg, rcode int) *dns.Msg {
 	return m
 }
 
+func (s *Server) publishNetSlotsLocked() {
+	snap := make(map[string]chan struct{}, len(s.netInflight))
+	for k, v := range s.netInflight {
+		snap[k] = v
+	}
+	s.netSlotsSnap.Store(&snap)
+}
+
 // netSlots is network's forward semaphore.
 func (s *Server) netSlots(network string) chan struct{} {
+	if snap := s.netSlotsSnap.Load(); snap != nil {
+		if ch := (*snap)[network]; ch != nil {
+			return ch
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.netInflight == nil {
@@ -410,6 +443,7 @@ func (s *Server) netSlots(network string) chan struct{} {
 	if ch == nil {
 		ch = make(chan struct{}, s.cfg.MaxInflightPerNetwork)
 		s.netInflight[network] = ch
+		s.publishNetSlotsLocked()
 	}
 	return ch
 }
@@ -491,19 +525,16 @@ func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
 // exchange asks one upstream: UDP first, TCP for TCP clients and truncated UDP replies.
 func (s *Server) exchange(req *dns.Msg, upstream string, tcp bool) (*dns.Msg, error) {
 	if !tcp {
-		c := &dns.Client{Net: "udp", Timeout: s.cfg.ForwardTimeout, UDPSize: udpBufSize}
-		resp, err := s.exchangeOnce(c, req, upstream)
+		resp, err := s.exchangeOnce(s.udpClient, req, upstream)
 		if err != nil || !resp.Truncated {
 			return resp, err
 		}
-		c = &dns.Client{Net: "tcp", Timeout: s.cfg.ForwardTimeout}
-		if full, err := s.exchangeOnce(c, req, upstream); err == nil {
+		if full, err := s.exchangeOnce(s.tcpClient, req, upstream); err == nil {
 			return full, nil
 		}
 		return resp, nil
 	}
-	c := &dns.Client{Net: "tcp", Timeout: s.cfg.ForwardTimeout}
-	return s.exchangeOnce(c, req, upstream)
+	return s.exchangeOnce(s.tcpClient, req, upstream)
 }
 
 func (s *Server) exchangeOnce(c *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, error) {

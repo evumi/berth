@@ -284,15 +284,20 @@ func Write(parent string, s Source) (string, error) {
 	if err := write(".berth/manifest.ts", manifest.String()); err != nil {
 		return "", err
 	}
-	install := `RUN ["bun", "install", "--ignore-scripts"]`
+	const bunCacheMount = "--mount=type=cache,target=/home/bun/.bun/install/cache,uid=1000,gid=1000"
+	install := `RUN ` + bunCacheMount + ` ["bun", "install", "--ignore-scripts"]`
+	copyManifests := "COPY --chown=bun:bun package.json ./\n"
 	if s.Lockfile != "" {
-		install = `RUN ["bun", "install", "--ignore-scripts", "--frozen-lockfile"]`
+		install = `RUN ` + bunCacheMount + ` ["bun", "install", "--ignore-scripts", "--frozen-lockfile"]`
+		copyManifests = "COPY --chown=bun:bun package.json bun.lock ./\n"
 	}
+	copyManifests += "COPY --chown=bun:bun vendor/berth-sdk ./vendor/berth-sdk\n"
 	database := s.Database
 	if database == "" {
 		database = "none"
 	}
-	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nCOPY --chown=bun:bun . .\nRUN [\"chown\", \"bun:bun\", \"/app\"]\nUSER bun\n" + install + "\nENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
+	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nRUN [\"chown\", \"bun:bun\", \"/app\"]\nUSER bun\n" +
+		copyManifests + install + "\nCOPY --chown=bun:bun . .\nENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
 	if err := write("Dockerfile", dockerfile); err != nil {
 		return "", err
 	}

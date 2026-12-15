@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/moby/moby/client"
 )
@@ -50,79 +52,96 @@ func ValidateExcludeGlobs(globs []string) error {
 	return nil
 }
 
-// MatchExclude reports whether a canonical relative archive path (such as "cache/a.bin" or
-// "tmp/foo.tmp") matches any glob in globs. Supports '*', '?' and '**' directory wildcards
-// in pure Go without invoking a shell.
-func MatchExclude(entryPath string, globs []string) bool {
-	if len(globs) == 0 {
-		return false
-	}
-	entry := strings.TrimPrefix(path.Clean(entryPath), "./")
-	if entry == "" || entry == "." {
-		return false
-	}
-	base := path.Base(entry)
-	parts := strings.Split(entry, "/")
-	for _, raw := range globs {
-		g := strings.TrimSuffix(strings.TrimPrefix(raw, "./"), "/")
-		if g == "" {
-			continue
-		}
-		if !strings.Contains(g, "/") {
-			// Pattern without '/': match basename, full path, or any parent directory component
-			// (e.g. "*.tmp" matches "a/b/foo.tmp"; "cache" excludes "cache" and "cache/x").
-			if matchSegment(g, base) || matchPath(g, entry) {
-				return true
-			}
-			for _, seg := range parts {
-				if matchSegment(g, seg) {
-					return true
-				}
-			}
-			continue
-		}
-		if matchPath(g, entry) {
-			return true
-		}
-		// If a pattern matches a parent directory (e.g. "cache/**" or "a/b" for "a/b/c"), exclude descendants.
-		for i := 1; i < len(parts); i++ {
-			prefix := strings.Join(parts[:i], "/")
-			if matchPath(g, prefix) {
-				return true
-			}
-		}
-	}
-	return false
+type compiledSeg struct {
+	pat        string
+	literal    bool
+	matchAll   bool
+	globstar   bool
+	starSuffix string // non-empty when pat is "*" + literal suffix
+	starPrefix string // non-empty when pat is literal prefix + "*"
 }
 
-// matchPath matches a '/'-separated path against a glob supporting '**' across segments.
-func matchPath(pattern, name string) bool {
-	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"))
+func compileSeg(pat string) compiledSeg {
+	if pat == "**" {
+		return compiledSeg{pat: pat, matchAll: true, globstar: true}
+	}
+	if !strings.ContainsAny(pat, "*?") {
+		return compiledSeg{pat: pat, literal: true}
+	}
+	allStars := true
+	for i := 0; i < len(pat); i++ {
+		if pat[i] != '*' {
+			allStars = false
+			break
+		}
+	}
+	if allStars {
+		return compiledSeg{pat: pat, matchAll: true}
+	}
+	if len(pat) > 1 && pat[0] == '*' && !strings.ContainsAny(pat[1:], "*?") {
+		return compiledSeg{pat: pat, starSuffix: pat[1:]}
+	}
+	if len(pat) > 1 && pat[len(pat)-1] == '*' && !strings.ContainsAny(pat[:len(pat)-1], "*?") {
+		return compiledSeg{pat: pat, starPrefix: pat[:len(pat)-1]}
+	}
+	return compiledSeg{pat: pat}
 }
 
-// matchSegments matches path segments against a glob pattern in O(|pat| * |segs|) time
-// using iterative dynamic programming (immune to exponential backtracking on nested '**').
-func matchSegments(pat, segs []string) bool {
-	// Collapse consecutive "**" segments.
-	c := make([]string, 0, len(pat))
-	for _, p := range pat {
-		if p == "**" && len(c) > 0 && c[len(c)-1] == "**" {
-			continue
-		}
-		c = append(c, p)
+func (c compiledSeg) match(s string) bool {
+	if c.literal {
+		return s == c.pat
 	}
-	trailingGlobstar := len(c) > 0 && c[len(c)-1] == "**"
-	if trailingGlobstar {
-		c = c[:len(c)-1]
+	if c.matchAll {
+		return true
 	}
+	if c.starSuffix != "" {
+		return strings.HasSuffix(s, c.starSuffix)
+	}
+	if c.starPrefix != "" {
+		return strings.HasPrefix(s, c.starPrefix)
+	}
+	return matchSegment(c.pat, s)
+}
+
+type compiledPathGlob struct {
+	segs             []compiledSeg
+	trailingGlobstar bool
+	hasMidGlobstar   bool
+}
+
+func (g *compiledPathGlob) matchPrefixOrExact(segs []string) bool {
 	n := len(segs)
-	prev := make([]bool, n+1)
-	curr := make([]bool, n+1)
+	if !g.hasMidGlobstar {
+		k := len(g.segs)
+		if g.trailingGlobstar {
+			if n <= k {
+				return false
+			}
+		} else if n < k {
+			return false
+		}
+		for i := 0; i < k; i++ {
+			if !g.segs[i].match(segs[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	// Iterative DP over segs[0..n]: because transitions only read left-to-right, prev[m] after
+	// scanning segs[0..n] equals the DP result for every prefix segs[:m] (1 <= m <= n).
+	var prevBuf, currBuf [32]bool
+	var prev, curr []bool
+	if n < len(prevBuf) {
+		prev = prevBuf[:n+1]
+		curr = currBuf[:n+1]
+	} else {
+		prev = make([]bool, n+1)
+		curr = make([]bool, n+1)
+	}
 	prev[0] = true
-	for _, p := range c {
+	for _, p := range g.segs {
 		clear(curr)
-		if p == "**" {
-			// Matches zero or more segments: curr[j] = prev[j] || curr[j-1].
+		if p.globstar {
 			matched := false
 			for j := 0; j <= n; j++ {
 				if prev[j] {
@@ -132,16 +151,15 @@ func matchSegments(pat, segs []string) bool {
 			}
 		} else {
 			for j := 0; j < n; j++ {
-				if prev[j] && matchSegment(p, segs[j]) {
+				if prev[j] && p.match(segs[j]) {
 					curr[j+1] = true
 				}
 			}
 		}
 		prev, curr = curr, prev
 	}
-	if trailingGlobstar {
-		// Trailing "**" (e.g. "cache/**") matches one or more child segments so the
-		// parent directory itself ("cache") stays present as an empty dir on restore.
+	if g.trailingGlobstar {
+		// Trailing "**" matches one or more child segments so the parent dir stays present.
 		for j := 0; j < n; j++ {
 			if prev[j] {
 				return true
@@ -149,7 +167,139 @@ func matchSegments(pat, segs []string) bool {
 		}
 		return false
 	}
-	return prev[n]
+	for j := 1; j <= n; j++ {
+		if prev[j] {
+			return true
+		}
+	}
+	return false
+}
+
+// excludeMatcher pre-splits and compiles exclude globs once for fast per-entry matching.
+type excludeMatcher struct {
+	simple []compiledSeg
+	paths  []compiledPathGlob
+}
+
+func compileExcludeGlobs(globs []string) *excludeMatcher {
+	m := &excludeMatcher{}
+	for _, raw := range globs {
+		g := strings.TrimSuffix(strings.TrimPrefix(raw, "./"), "/")
+		if g == "" {
+			continue
+		}
+		if !strings.Contains(g, "/") {
+			m.simple = append(m.simple, compileSeg(g))
+			continue
+		}
+		rawParts := strings.Split(g, "/")
+		collapsed := make([]compiledSeg, 0, len(rawParts))
+		for _, p := range rawParts {
+			if p == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1].globstar {
+				continue
+			}
+			collapsed = append(collapsed, compileSeg(p))
+		}
+		trailing := len(collapsed) > 0 && collapsed[len(collapsed)-1].globstar
+		if trailing {
+			collapsed = collapsed[:len(collapsed)-1]
+		}
+		hasMid := false
+		for _, cs := range collapsed {
+			if cs.globstar {
+				hasMid = true
+				break
+			}
+		}
+		m.paths = append(m.paths, compiledPathGlob{
+			segs:             collapsed,
+			trailingGlobstar: trailing,
+			hasMidGlobstar:   hasMid,
+		})
+	}
+	return m
+}
+
+func (m *excludeMatcher) empty() bool {
+	return m == nil || (len(m.simple) == 0 && len(m.paths) == 0)
+}
+
+func (m *excludeMatcher) match(entryPath string) bool {
+	if m.empty() {
+		return false
+	}
+	var segBuf [32]string
+	segs := segBuf[:0]
+	clean := len(entryPath) > 0 && entryPath[len(entryPath)-1] != '/'
+	if clean {
+		start := 0
+		for i := 0; i <= len(entryPath); i++ {
+			if i == len(entryPath) || entryPath[i] == '/' {
+				seg := entryPath[start:i]
+				if len(seg) == 0 || seg == "." || seg == ".." {
+					clean = false
+					break
+				}
+				segs = append(segs, seg)
+				start = i + 1
+			}
+		}
+	}
+	if !clean {
+		entry := strings.TrimPrefix(path.Clean(entryPath), "./")
+		if entry == "" || entry == "." {
+			return false
+		}
+		segs = segBuf[:0]
+		start := 0
+		for i := 0; i <= len(entry); i++ {
+			if i == len(entry) || entry[i] == '/' {
+				segs = append(segs, entry[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	for _, sg := range m.simple {
+		for _, seg := range segs {
+			if sg.match(seg) {
+				return true
+			}
+		}
+	}
+	for i := range m.paths {
+		if m.paths[i].matchPrefixOrExact(segs) {
+			return true
+		}
+	}
+	return false
+}
+
+type cachedExcludeMatcher struct {
+	raw     []string
+	matcher *excludeMatcher
+}
+
+var lastExcludeMatcher atomic.Pointer[cachedExcludeMatcher]
+
+// MatchExclude reports whether a canonical relative archive path (such as "cache/a.bin" or
+// "tmp/foo.tmp") matches any glob in globs. Supports '*', '?' and '**' directory wildcards
+// in pure Go without invoking a shell.
+func MatchExclude(entryPath string, globs []string) bool {
+	if len(globs) == 0 {
+		return false
+	}
+	if cached := lastExcludeMatcher.Load(); cached != nil && slices.Equal(cached.raw, globs) {
+		return cached.matcher.match(entryPath)
+	}
+	m := compileExcludeGlobs(globs)
+	lastExcludeMatcher.Store(&cachedExcludeMatcher{
+		raw:     slices.Clone(globs),
+		matcher: m,
+	})
+	return m.match(entryPath)
 }
 
 // matchSegment matches a single path segment against '*' and '?' wildcards.
@@ -356,7 +506,14 @@ func copyArchiveFiltered(dst io.Writer, src io.Reader, dockerRoot bool, excludeG
 	tr, tw := tar.NewReader(src), tar.NewWriter(dst)
 	prefix := ""
 	first := true
-	excluded := map[string]bool{}
+	var matcher *excludeMatcher
+	var excluded map[string]bool
+	if len(excludeGlobs) > 0 {
+		matcher = compileExcludeGlobs(excludeGlobs)
+		if !matcher.empty() {
+			excluded = map[string]bool{}
+		}
+	}
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -398,8 +555,8 @@ func copyArchiveFiltered(dst io.Writer, src io.Reader, dockerRoot bool, excludeG
 		default:
 			return errors.New("unsupported volume archive entry")
 		}
-		if len(excludeGlobs) > 0 && name != "." {
-			if MatchExclude(name, excludeGlobs) || (h.Typeflag == tar.TypeLink && excluded[h.Linkname]) {
+		if excluded != nil && name != "." {
+			if matcher.match(name) || (h.Typeflag == tar.TypeLink && excluded[h.Linkname]) {
 				excluded[name] = true
 				if _, err := io.Copy(io.Discard, tr); err != nil {
 					return err

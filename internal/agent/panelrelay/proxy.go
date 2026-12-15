@@ -76,6 +76,9 @@ func (t *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			t.r.noteDialSuccess(origin)
 			return resp, nil
 		}
+		if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
 		if req.Context().Err() != nil || !isDialError(err) || (guard != nil && guard.read.Load()) {
 			return nil, err
 		}

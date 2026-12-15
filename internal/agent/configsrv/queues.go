@@ -650,7 +650,7 @@ func (s *Server) publish(ctx context.Context, ex queues.Execer, q *qEntry, d qde
 	for _, p := range published {
 		out = append(out, sent{ID: p.ID, Deduplicated: p.Deduplicated})
 	}
-	s.wake()
+	s.wakeQueue(q.env, d.Name)
 	return out, nil
 }
 
@@ -868,7 +868,7 @@ func (s *Server) serveAlarms(w http.ResponseWriter, r *http.Request) {
 			engineErr(w, err)
 			return
 		}
-		s.wake()
+		s.wakeQueue(q.env, queues.AlarmQueue)
 		writeQJSON(w, http.StatusOK, map[string]any{"key": key, "scheduled_time": at.UnixMilli(), "replaced": replaced})
 	case http.MethodGet:
 		a, err := queues.GetAlarm(ctx, ex, d, key)

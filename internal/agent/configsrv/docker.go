@@ -50,6 +50,16 @@ func (d DockerAPI) EnvNetworks(ctx context.Context) ([]Net, error) {
 		if !strings.HasPrefix(s.Name, "berth-") {
 			continue
 		}
+		// Reuse IPAM.Config & labels already returned by NetworkList to avoid N NetworkInspect RPCs.
+		if n, ok := envNet(s.Network); ok {
+			out = append(out, n)
+			continue
+		}
+		if s.Name == "berth-sandbox" || s.Driver != "bridge" ||
+			s.Labels[labelBuildkit] != "" || s.Labels[labelSandbox] != "" ||
+			(len(s.Labels) > 0 && s.Labels[labelManaged] != "1") {
+			continue
+		}
 		// The list omits IPAM details on some engines; inspect to be sure.
 		n, ok, err := d.EnvNetwork(ctx, s.Name)
 		if err != nil {

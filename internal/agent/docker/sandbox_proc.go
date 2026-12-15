@@ -74,7 +74,9 @@ var ErrSandboxProcessNotFound = errors.New("sandbox background process not found
 type procRingBuffer struct {
 	mu   sync.Mutex
 	max  int
-	data []byte
+	buf  []byte
+	head int // index of oldest valid byte
+	size int // count of valid bytes in buf (<= len(buf) <= max)
 }
 
 func newProcRingBuffer(maxBytes int) *procRingBuffer {
@@ -91,27 +93,93 @@ func (b *procRingBuffer) Append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(p) >= b.max {
-		b.data = append(b.data[:0], p[len(p)-b.max:]...)
+		if len(b.buf) != b.max {
+			b.buf = make([]byte, b.max)
+		}
+		copy(b.buf, p[len(p)-b.max:])
+		b.head = 0
+		b.size = b.max
 		return
 	}
-	if len(b.data)+len(p) > b.max {
-		drop := len(b.data) + len(p) - b.max
-		copy(b.data, b.data[drop:])
-		b.data = b.data[:len(b.data)-drop]
+	need := b.size + len(p)
+	if len(b.buf) < b.max {
+		if need <= len(b.buf) && b.head == 0 {
+			copy(b.buf[b.size:], p)
+			b.size = need
+			return
+		}
+		if need <= b.max && b.head == 0 {
+			// Grow lazily up to b.max so quiet processes do not allocate 1 MiB.
+			newCap := len(b.buf) * 2
+			if newCap < 4096 {
+				newCap = 4096
+			}
+			if newCap < need {
+				newCap = need
+			}
+			if newCap > b.max {
+				newCap = b.max
+			}
+			nb := make([]byte, newCap)
+			copy(nb, b.buf[:b.size])
+			copy(nb[b.size:], p)
+			b.buf = nb
+			b.size = need
+			return
+		}
+		// Transition to full fixed-size circular buffer.
+		nb := make([]byte, b.max)
+		if b.size > 0 {
+			first := min(b.size, len(b.buf)-b.head)
+			copy(nb, b.buf[b.head:b.head+first])
+			if first < b.size {
+				copy(nb[first:], b.buf[:b.size-first])
+			}
+		}
+		b.buf = nb
+		b.head = 0
 	}
-	b.data = append(b.data, p...)
+	writePos := b.head + b.size
+	if writePos >= b.max {
+		writePos -= b.max
+	}
+	first := min(len(p), b.max-writePos)
+	copy(b.buf[writePos:], p[:first])
+	if first < len(p) {
+		copy(b.buf, p[first:])
+	}
+	if need > b.max {
+		overflow := need - b.max
+		b.head += overflow
+		if b.head >= b.max {
+			b.head -= b.max
+		}
+		b.size = b.max
+	} else {
+		b.size = need
+	}
 }
 
 func (b *procRingBuffer) Tail(n int) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
+	if b.size == 0 {
 		return nil
 	}
-	if n <= 0 || n >= len(b.data) {
-		return append([]byte(nil), b.data...)
+	if n <= 0 || n > b.size {
+		n = b.size
 	}
-	return append([]byte(nil), b.data[len(b.data)-n:]...)
+	start := b.head + (b.size - n)
+	if start >= len(b.buf) {
+		start -= len(b.buf)
+	}
+	out := make([]byte, n)
+	first := min(n, len(b.buf)-start)
+	copy(out, b.buf[start:start+first])
+	if first < n {
+		copy(out[first:], b.buf[:n-first])
+	}
+	return out
 }
 
 type procRedactedWriter struct {

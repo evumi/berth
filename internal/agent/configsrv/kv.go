@@ -353,13 +353,7 @@ func (s *Server) serveKV(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	conn, err := s.kvConn(ctx, kv, mt)
-	if err != nil {
-		kvErr(w, http.StatusBadGateway, "unavailable", "the project's Valkey did not answer")
-		return
-	}
-	defer conn.Close()
-	rep, err := conn.Do(cmd...)
+	rep, err := s.kvDo(ctx, kv, mt, cmd)
 	if err != nil {
 		kvErr(w, http.StatusBadGateway, "unavailable", "the project's Valkey did not answer")
 		return
@@ -392,14 +386,9 @@ func (s *Server) serveKV(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type kvClient interface {
-	Do(args ...[]byte) (*agentpb.ValkeyReply, error)
-	Close() error
-}
-
-// kvConn connects /v1/kv to the environment's Valkey: its backend, or with members the master
-// the tracker caches (waiting up to the hold for one).
-func (s *Server) kvConn(ctx context.Context, kv *kvEntry, mt *masterTracker) (kvClient, error) {
+// kvDo runs one /v1/kv command on a pooled Valkey connection from s.vpool (reusing
+// authenticated TCP connections across HTTP requests instead of dialing+AUTHing per call).
+func (s *Server) kvDo(ctx context.Context, kv *kvEntry, mt *masterTracker, cmd [][]byte) (*agentpb.ValkeyReply, error) {
 	backend := kv.backend
 	if kv.redis != nil {
 		if mt == nil {
@@ -411,20 +400,29 @@ func (s *Server) kvConn(ctx context.Context, kv *kvEntry, mt *masterTracker) (kv
 		}
 		backend = a.String()
 	}
-	var c *valkey.Conn
-	var err error
-	if s.cfg.KVDial != nil {
-		nc, derr := s.cfg.KVDial(ctx, backend)
-		if derr != nil {
-			return nil, derr
-		}
-		c = valkey.NewConn(ctx, nc)
-	} else if c, err = valkey.Dial(ctx, backend); err != nil {
+	p := &s.vpool
+	c, reused, err := p.get(ctx, backend, kv.user, kv.password)
+	if err != nil {
 		return nil, err
 	}
-	if err := c.Auth(kv.user, kv.password); err != nil {
+	rep, err := c.Do(cmd...)
+	if err != nil && reused && errors.Is(err, valkey.ErrNotSent) {
+		_ = c.Close()
+		if c, err = p.fresh(ctx, backend, kv.user, kv.password); err != nil {
+			return nil, err
+		}
+		rep, err = c.Do(cmd...)
+	}
+	if err != nil {
 		_ = c.Close()
 		return nil, err
 	}
-	return c, nil
+	if mt != nil {
+		if a, ok := mt.rt.Master(); !ok || a.String() != backend {
+			_ = c.Close()
+			return rep, nil
+		}
+	}
+	p.put(backend, kv.user, c)
+	return rep, nil
 }

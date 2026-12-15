@@ -448,6 +448,19 @@ func checkTree(ctx context.Context, repo *git.Repository, commit *object.Commit,
 		case filemode.Dir, filemode.Submodule:
 			continue
 		}
+		if entry.Mode != filemode.Symlink {
+			// Read only the object header size; avoids zlib-inflating every blob twice during checkout.
+			size, err := repo.Storer.EncodedObjectSize(entry.Hash)
+			if err != nil {
+				return fmt.Errorf("gitsrc: blob %s: %w", name, err)
+			}
+			total += size
+			files++
+			if total > maxBytes {
+				return fmt.Errorf("%w: checkout is larger than %d bytes", ErrTooLarge, maxBytes)
+			}
+			continue
+		}
 		blob, err := repo.BlobObject(entry.Hash)
 		if err != nil {
 			return fmt.Errorf("gitsrc: blob %s: %w", name, err)
@@ -457,21 +470,19 @@ func checkTree(ctx context.Context, repo *git.Repository, commit *object.Commit,
 		if total > maxBytes {
 			return fmt.Errorf("%w: checkout is larger than %d bytes", ErrTooLarge, maxBytes)
 		}
-		if entry.Mode == filemode.Symlink {
-			if blob.Size > maxSymlinkTarget || len(links) >= maxSymlinks {
-				return fmt.Errorf("%w: symlink %q", ErrPathEscape, name)
-			}
-			r, err := blob.Reader()
-			if err != nil {
-				return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
-			}
-			target, err := io.ReadAll(r)
-			_ = r.Close()
-			if err != nil {
-				return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
-			}
-			links[name] = string(target)
+		if blob.Size > maxSymlinkTarget || len(links) >= maxSymlinks {
+			return fmt.Errorf("%w: symlink %q", ErrPathEscape, name)
 		}
+		r, err := blob.Reader()
+		if err != nil {
+			return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
+		}
+		target, err := io.ReadAll(r)
+		_ = r.Close()
+		if err != nil {
+			return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
+		}
+		links[name] = string(target)
 	}
 	// Resolve every link against the whole tree: a target that is textually inside the repo
 	// can still escape through another link (`l -> .`, `x -> l/l/../../..`).

@@ -169,14 +169,40 @@ func TestGenerateStaticCommandDockerfileExecFormAndSecretMounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(df, "sh -c") || strings.Contains(df, "ARG ") {
-		t.Fatalf("Dockerfile must never use sh -c or ARG for secrets:\n%s", df)
+	if strings.Contains(df, "sh -c") {
+		t.Fatalf("Dockerfile must never use sh -c:\n%s", df)
+	}
+	for _, line := range strings.Split(df, "\n") {
+		if strings.HasPrefix(line, "ARG ") && line != "ARG BERTH_SECRETS_HASH" {
+			t.Fatalf("Dockerfile must never use ARG for secrets (got %q):\n%s", line, df)
+		}
+	}
+	if !strings.Contains(df, "ARG BERTH_SECRETS_HASH\n") {
+		t.Fatalf("missing BERTH_SECRETS_HASH cache invalidation ARG:\n%s", df)
 	}
 	if !strings.Contains(df, `--mount=type=secret,id=API_TOKEN,env=API_TOKEN`) {
 		t.Fatalf("missing BuildKit secret mount:\n%s", df)
 	}
 	if !strings.Contains(df, `["pnpm","run","build"]`) {
 		t.Fatalf("missing exec-form build command:\n%s", df)
+	}
+
+	// Without secrets, no BERTH_SECRETS_HASH ARG is needed; manifest-first COPY caches installs.
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"site"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dfNoSec, err := generateStaticCommandDockerfile(dir, []string{"pnpm", "run", "build"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(dfNoSec, "ARG ") {
+		t.Fatalf("unexpected ARG without secrets:\n%s", dfNoSec)
+	}
+	copyManifestIdx := strings.Index(dfNoSec, "COPY package.json pnpm-lock.yaml ./\n")
+	installIdx := strings.Index(dfNoSec, `["pnpm","install","--frozen-lockfile"]`)
+	copyAllIdx := strings.Index(dfNoSec, "COPY . .\n")
+	if copyManifestIdx < 0 || installIdx < copyManifestIdx || copyAllIdx < installIdx {
+		t.Fatalf("expected manifest COPY before install and COPY . . after:\n%s", dfNoSec)
 	}
 
 	// Invalid secret env key rejected (P2-24).
