@@ -25,8 +25,68 @@ func pageScheme(out *http.Request) string {
 }
 
 func isHTML(h http.Header) bool {
-	mt, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	if ct == "text/html" || strings.HasPrefix(ct, "text/html;") {
+		return true
+	}
+	mt, _, _ := mime.ParseMediaType(ct)
 	return mt == "text/html"
+}
+
+func isAttachmentDisposition(h http.Header) bool {
+	cd := h.Get("Content-Disposition")
+	if cd == "" {
+		return false
+	}
+	d, _, _ := mime.ParseMediaType(cd)
+	return d == "attachment"
+}
+
+// injectHTMLBytes performs the same injection as injector.fill on an in-memory HTML document
+// so small static site pages can be injected once and cached in the hot memory tier.
+func injectHTMLBytes(raw []byte, hold int, toolbar bool, analytics string) ([]byte, string) {
+	cand := -1
+	for from := 0; ; {
+		i := indexFold(raw[from:], closeBody)
+		if i < 0 {
+			break
+		}
+		cand = from + i
+		from = cand + len(closeBody)
+	}
+	if cand >= 0 && len(raw)-cand > hold {
+		cand = -1
+	}
+	if cand < 0 {
+		return raw, ""
+	}
+	var outcome string
+	var ins strings.Builder
+	if toolbar {
+		ins.WriteString(Snippet)
+	}
+	if analytics != "" {
+		sniff := newTrackerSniff()
+		sniff.write(raw)
+		if sniff.before(int64(cand)) {
+			outcome = SkipExistingTracker
+		} else {
+			ins.WriteString(analytics)
+			outcome = OutcomeInjected
+		}
+	}
+	if ins.Len() == 0 {
+		return raw, outcome
+	}
+	s := ins.String()
+	out := make([]byte, len(raw)+len(s))
+	n := copy(out, raw[:cand])
+	n += copy(out[n:], s)
+	copy(out[n:], raw[cand:])
+	return out, outcome
 }
 
 // injectPage makes a 200 text/html response load the toolbar and, when pg has an analytics

@@ -1007,3 +1007,26 @@ func TestBuildRequestExtractsTraceAndSpanIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestParseJSONLogMetaRejectsMismatchedBrackets(t *testing.T) {
+	badCases := []string{
+		`{"nested":{],"level":"error"}`,
+		`{"nested":[},"level":"error"}`,
+		`{"nested":[{"a":1}],"level":"warn","bad":{[}]}`,
+	}
+	for _, line := range badCases {
+		if m := parseJSONLogMeta(line); m.valid {
+			t.Fatalf("parseJSONLogMeta(%q) = valid, want invalid on mismatched brackets", line)
+		}
+	}
+	// Mismatched JSON falls back to logfmt/word level detection instead of trusting corrupted JSON.
+	if _, got := severity(`{"nested":{],"level":"debug"} level=error`, false); got != "ERROR" {
+		t.Fatalf("mismatched JSON fallback severity = %q, want ERROR via logfmt", got)
+	}
+	// Valid nested objects/arrays including brackets inside strings still parse cleanly.
+	good := `{"nested":{"arr":[1,{"s":"{][}"}]},"level":"warn"}`
+	m := parseJSONLogMeta(good)
+	if !m.valid || m.level != "warn" {
+		t.Fatalf("parseJSONLogMeta(valid nested) = %+v, want valid level=warn", m)
+	}
+}

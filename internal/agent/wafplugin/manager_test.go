@@ -145,7 +145,8 @@ func TestConfigureRejectionNeverForcesRestart(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	m := &Manager{client: fakeClient(ts.Listener.Addr().String())}
+	m := &Manager{}
+	m.client.Store(fakeClient(ts.Listener.Addr().String()))
 	err := m.Configure(context.Background(), []core.WAFProfile{testManagerProfile()})
 	if err == nil {
 		t.Fatal("a rejected configure must surface as an error")
@@ -170,7 +171,8 @@ func TestConfigureTransportFailureForcesRestart(t *testing.T) {
 	addr := ts.Listener.Addr().String()
 	ts.Close() // nothing listens at addr any more
 
-	m := &Manager{client: fakeClient(addr)}
+	m := &Manager{}
+	m.client.Store(fakeClient(addr))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := m.Configure(ctx, []core.WAFProfile{testManagerProfile()}); err == nil {
@@ -239,7 +241,8 @@ func TestConfigureStripsCustomRules(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(wafwire.ConfigureResult{})
 	}))
 	defer ts.Close()
-	m := &Manager{client: fakeClient(ts.Listener.Addr().String())}
+	m := &Manager{}
+	m.client.Store(fakeClient(ts.Listener.Addr().String()))
 	p := testManagerProfile()
 	p.Rules = []core.WAFRule{{Code: 970000, Enabled: true, Action: "block", Scope: "all",
 		Conditions: []core.WAFCondition{{Field: "path", Op: "under", Values: []string{"/wp-admin"}}}}}

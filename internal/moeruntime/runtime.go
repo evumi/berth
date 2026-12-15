@@ -5,15 +5,109 @@
 package moeruntime
 
 import (
-	"bytes"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"io"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moejs"
 )
+
+const (
+	compiledModCacheMax      = 256
+	compiledModCacheMaxBytes = 8 << 20
+)
+
+type compiledModEntry struct {
+	key    [32]byte
+	source string
+	bytes  int
+	mod    *moejs.Module
+	hook   moejs.Hook
+	elem   *list.Element
+}
+
+type compiledModCache struct {
+	mu      sync.RWMutex
+	lru     *list.List
+	entries map[[32]byte]*compiledModEntry
+	bytes   int
+	maxEnts int
+	maxByte int
+}
+
+func newCompiledModCache(maxEntries, maxBytes int) *compiledModCache {
+	return &compiledModCache{
+		lru:     list.New(),
+		entries: make(map[[32]byte]*compiledModEntry, 64),
+		maxEnts: maxEntries,
+		maxByte: maxBytes,
+	}
+}
+
+var modCache = newCompiledModCache(compiledModCacheMax, compiledModCacheMaxBytes)
+
+func estimatedModBytes(source string) int {
+	return len(source)*4 + 4096
+}
+
+func (c *compiledModCache) get(key [32]byte, source string) (*moejs.Module, moejs.Hook, bool) {
+	c.mu.RLock()
+	e, ok := c.entries[key]
+	var mod *moejs.Module
+	var hook moejs.Hook
+	if ok && e.source == source {
+		mod, hook = e.mod, e.hook
+	} else {
+		ok = false
+	}
+	c.mu.RUnlock()
+	if !ok {
+		return nil, moejs.Hook{}, false
+	}
+	if c.mu.TryLock() {
+		if cur, exists := c.entries[key]; exists && cur.mod == mod {
+			c.lru.MoveToFront(cur.elem)
+		}
+		c.mu.Unlock()
+	}
+	return mod, hook, true
+}
+
+func (c *compiledModCache) put(key [32]byte, source string, mod *moejs.Module, hook moejs.Hook) {
+	est := estimatedModBytes(source)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.entries[key]; ok {
+		if cur.source == source {
+			c.lru.MoveToFront(cur.elem)
+			return
+		}
+		c.lru.Remove(cur.elem)
+		c.bytes -= cur.bytes
+		delete(c.entries, key)
+	}
+	if c.maxByte > 0 && est > c.maxByte {
+		return
+	}
+	e := &compiledModEntry{key: key, source: source, bytes: est, mod: mod, hook: hook}
+	e.elem = c.lru.PushFront(e)
+	c.entries[key] = e
+	c.bytes += est
+	for (c.maxEnts > 0 && c.lru.Len() > c.maxEnts) || (c.maxByte > 0 && c.bytes > c.maxByte) {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*compiledModEntry)
+		c.lru.Remove(back)
+		c.bytes -= old.bytes
+		delete(c.entries, old.key)
+	}
+}
 
 const (
 	Request        = "request"
@@ -95,23 +189,33 @@ func Execute(ctx context.Context, kind, source string, input json.RawMessage, li
 	}
 	ctx, cancel := context.WithTimeout(ctx, l.Timeout)
 	defer cancel()
-	compileCtx, stopCompile := context.WithTimeout(ctx, l.CompileTimeout)
-	mod, err := moejs.CompileWith("hook.js", source, moejs.CompileOptions{Context: compileCtx})
-	compileErr := compileCtx.Err()
-	stopCompile()
-	if compileErr != nil {
+	if ctx.Err() != nil {
 		return nil, failure("timeout")
 	}
-	if err != nil {
-		return nil, failure("syntax")
-	}
-	mod, err = moejs.Link(mod, nil)
-	if err != nil {
-		return nil, failure("imports_disabled")
-	}
-	hook, err := mod.Hook("default")
-	if err != nil {
-		return nil, failure("invalid_export")
+	// Compiled, linked moejs.Module and moejs.Hook values are immutable and safe to
+	// reuse across fresh per-execution moejs.Runtime instances.
+	srcKey := sha256.Sum256([]byte(source))
+	mod, hook, cached := modCache.get(srcKey, source)
+	if !cached {
+		compileCtx, stopCompile := context.WithTimeout(ctx, l.CompileTimeout)
+		mod, err = moejs.CompileWith("hook.js", source, moejs.CompileOptions{Context: compileCtx})
+		compileErr := compileCtx.Err()
+		stopCompile()
+		if compileErr != nil {
+			return nil, failure("timeout")
+		}
+		if err != nil {
+			return nil, failure("syntax")
+		}
+		mod, err = moejs.Link(mod, nil)
+		if err != nil {
+			return nil, failure("imports_disabled")
+		}
+		hook, err = mod.Hook("default")
+		if err != nil {
+			return nil, failure("invalid_export")
+		}
+		modCache.put(srcKey, source, mod, hook)
 	}
 	rt := moejs.NewRuntime(moejs.Options{MemoryLimit: l.MemoryBytes, DisableDynamicCode: true, TimeZone: time.UTC})
 	stop := context.AfterFunc(ctx, func() { rt.Interrupt(context.DeadlineExceeded) })
@@ -161,42 +265,102 @@ func Execute(ctx context.Context, kind, source string, input json.RawMessage, li
 }
 
 // Counting serialized tokens avoids executing user getters a second time.
+// Uses a zero-allocation byte scanner over strict JSON emitted by moejs.
 func countNodes(ctx context.Context, data []byte, limit int) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
+	if ctx.Err() != nil {
+		return failure("timeout")
+	}
+	// Stack frames: 'K' = object expecting key, 'V' = object expecting value, '[' = array.
+	var stackBuf [64]byte
+	stack := stackBuf[:0]
 	nodes := 0
-	// Stack tracks whether an object's next string token is a key.
-	type frame struct{ object, key bool }
-	var stack []frame
-	for {
-		if ctx.Err() != nil {
-			return failure("timeout")
-		}
-		token, err := dec.Token()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return failure("invalid_result")
-		}
-		if d, ok := token.(json.Delim); ok && (d == '}' || d == ']') {
-			stack = stack[:len(stack)-1]
+	n := len(data)
+	for i := 0; i < n; {
+		c := data[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ':' {
+			i++
 			continue
 		}
-		if len(stack) > 0 && stack[len(stack)-1].object {
-			f := &stack[len(stack)-1]
-			if f.key {
-				f.key = false
-				continue
+		if c == '}' {
+			if len(stack) == 0 || (stack[len(stack)-1] != 'K' && stack[len(stack)-1] != 'V') {
+				return failure("invalid_result")
 			}
-			f.key = true
+			stack = stack[:len(stack)-1]
+			i++
+			continue
+		}
+		if c == ']' {
+			if len(stack) == 0 || stack[len(stack)-1] != '[' {
+				return failure("invalid_result")
+			}
+			stack = stack[:len(stack)-1]
+			i++
+			continue
+		}
+		if len(stack) > 0 && stack[len(stack)-1] == 'K' {
+			if c != '"' {
+				return failure("invalid_result")
+			}
+			i++
+			for i < n && data[i] != '"' {
+				if data[i] == '\\' {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if i >= n {
+				return failure("invalid_result")
+			}
+			i++ // closing quote
+			stack[len(stack)-1] = 'V'
+			continue
+		}
+		if len(stack) > 0 && stack[len(stack)-1] == 'V' {
+			stack[len(stack)-1] = 'K'
 		}
 		nodes++
 		if nodes > limit {
 			return failure("output_limit")
 		}
-		if d, ok := token.(json.Delim); ok {
-			stack = append(stack, frame{object: d == '{', key: d == '{'})
+		if nodes&255 == 0 && ctx.Err() != nil {
+			return failure("timeout")
+		}
+		switch c {
+		case '{':
+			stack = append(stack, 'K')
+			i++
+		case '[':
+			stack = append(stack, '[')
+			i++
+		case '"':
+			i++
+			for i < n && data[i] != '"' {
+				if data[i] == '\\' {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if i >= n {
+				return failure("invalid_result")
+			}
+			i++
+		case 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			i++
+			for i < n {
+				ch := data[i]
+				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',' || ch == '}' || ch == ']' {
+					break
+				}
+				i++
+			}
+		default:
+			return failure("invalid_result")
 		}
 	}
+	if len(stack) != 0 {
+		return failure("invalid_result")
+	}
+	return nil
 }

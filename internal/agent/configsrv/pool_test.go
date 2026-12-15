@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agent/valkey"
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/configdoc"
 )
 
 // poolValkey answers AUTH, PING and SET with +OK/+PONG over either loopback TCP (a closed
@@ -238,18 +240,22 @@ func TestPoolIdleCapAndDrop(t *testing.T) {
 	p := &pool{dial: f.dial, now: clk.now}
 	ctx := context.Background()
 	var conns []*valkey.Conn
+	var gens []uint64
 	for range poolIdle + 2 {
-		c, reused, err := p.get(ctx, "b", "u", "p")
+		c, reused, gen, err := p.get(ctx, "b", "u", "p")
 		if err != nil || reused {
 			t.Fatalf("get: %v reused=%t", err, reused)
 		}
 		conns = append(conns, c)
+		gens = append(gens, gen)
 	}
-	for _, c := range conns {
-		p.put("b", "u", c)
+	for i, c := range conns {
+		p.put("b", "u", "p", gens[i], c)
 	}
-	p.put("b", "other", conns[0]) // another user is pooled separately
-	if n := len(p.idle["b|u"]); n != poolIdle {
+	p.put("b", "other", "p", gens[0], conns[0]) // another user is pooled separately
+	kU := poolKey{backend: "b", user: "u", password: "p"}
+	kOther := poolKey{backend: "b", user: "other", password: "p"}
+	if n := len(p.idle[kU]); n != poolIdle {
 		t.Fatalf("idle %d, want %d", n, poolIdle)
 	}
 	// The connections over the cap were closed.
@@ -259,11 +265,11 @@ func TestPoolIdleCapAndDrop(t *testing.T) {
 		}
 	}
 
-	p.drop(func(k string) bool { return k == "b|other" })
-	if _, ok := p.idle["b|u"]; ok {
+	p.drop(func(k poolKey) bool { return k == kOther })
+	if _, ok := p.idle[kU]; ok {
 		t.Fatal("dropped key still pooled")
 	}
-	if len(p.idle["b|other"]) != 1 {
+	if len(p.idle[kOther]) != 1 {
 		t.Fatal("kept key lost its connection")
 	}
 	for _, c := range conns[1:poolIdle] {
@@ -271,7 +277,194 @@ func TestPoolIdleCapAndDrop(t *testing.T) {
 			t.Fatal("a dropped connection is still open")
 		}
 	}
-	if _, reused, err := p.get(ctx, "b", "u", "p"); err != nil || reused {
+	if _, reused, _, err := p.get(ctx, "b", "u", "p"); err != nil || reused {
 		t.Fatalf("get after drop: %v reused=%t", err, reused)
 	}
+}
+
+func TestPoolPasswordRotationClosesInFlightConnection(t *testing.T) {
+	t.Run("pool keys by password and drops pre-rotation in-flight connections on put", func(t *testing.T) {
+		f := newPoolValkey(t, true)
+		clk := &fakeClock{t: time.Unix(1e9, 0)}
+		p := &pool{dial: f.dial, now: clk.now}
+		ctx := context.Background()
+
+		// Idle connection under pw1 is never handed to pw2.
+		cIdle, reused, gen0, err := p.get(ctx, "10.0.0.1:6379", "u", "pw1")
+		if err != nil || reused {
+			t.Fatalf("get pw1: %v reused=%t", err, reused)
+		}
+		p.put("10.0.0.1:6379", "u", "pw1", gen0, cIdle)
+
+		cNew, reused, genNew, err := p.get(ctx, "10.0.0.1:6379", "u", "pw2")
+		if err != nil || reused {
+			t.Fatalf("get pw2 reused pw1 conn: err=%v reused=%t", err, reused)
+		}
+		p.put("10.0.0.1:6379", "u", "pw2", genNew, cNew)
+
+		// Checkout an in-flight connection before drop; returning it after drop must close it.
+		cInFlight, reused, genBefore, err := p.get(ctx, "10.0.0.1:6379", "u", "pw1")
+		if err != nil || !reused {
+			t.Fatalf("re-checkout pw1: %v reused=%t", err, reused)
+		}
+		p.drop(func(k poolKey) bool { return k.password == "pw2" })
+		p.put("10.0.0.1:6379", "u", "pw1", genBefore, cInFlight)
+
+		if len(p.idle[poolKey{backend: "10.0.0.1:6379", user: "u", password: "pw1"}]) != 0 {
+			t.Fatal("in-flight pre-rotation connection was re-pooled after drop")
+		}
+		if _, err := cInFlight.Do([]byte("PING")); err == nil {
+			t.Fatal("in-flight pre-rotation connection was not closed on put")
+		}
+	})
+
+	t.Run("Server.Apply KV and queue-only password rotation never reuses in-flight connection", func(t *testing.T) {
+		for _, mode := range []string{"kv", "queue-only"} {
+			t.Run(mode, func(t *testing.T) {
+				var (
+					mu      sync.Mutex
+					authPWs []string
+					pauseCh chan struct{}
+					inCmdCh = make(chan struct{}, 1)
+				)
+				servePipe := func(srv net.Conn) {
+					defer srv.Close()
+					r := bufio.NewReader(srv)
+					for {
+						line, err := r.ReadString('\n')
+						if err != nil || !strings.HasPrefix(line, "*") {
+							return
+						}
+						n, _ := strconv.Atoi(strings.TrimSpace(line[1:]))
+						var args []string
+						for range n {
+							l, err := r.ReadString('\n')
+							if err != nil {
+								return
+							}
+							size, _ := strconv.Atoi(strings.TrimSpace(l[1:]))
+							buf := make([]byte, size+2)
+							if _, err := io.ReadFull(r, buf); err != nil {
+								return
+							}
+							args = append(args, string(buf[:size]))
+						}
+						switch strings.ToUpper(args[0]) {
+						case "AUTH":
+							mu.Lock()
+							if len(args) >= 3 {
+								authPWs = append(authPWs, args[2])
+							}
+							mu.Unlock()
+							if _, err := io.WriteString(srv, "+OK\r\n"); err != nil {
+								return
+							}
+						case "SET", "GET":
+							mu.Lock()
+							ch := pauseCh
+							pauseCh = nil
+							mu.Unlock()
+							if ch != nil {
+								inCmdCh <- struct{}{}
+								<-ch
+							}
+							if _, err := io.WriteString(srv, "+OK\r\n"); err != nil {
+								return
+							}
+						default:
+							if _, err := io.WriteString(srv, "+PONG\r\n"); err != nil {
+								return
+							}
+						}
+					}
+				}
+
+				s := New(Config{
+					Docker: &fakeDocker{},
+					KVDial: func(_ context.Context, _ string) (net.Conn, error) {
+						cli, srv := net.Pipe()
+						t.Cleanup(func() { _ = cli.Close(); _ = srv.Close() })
+						go servePipe(srv)
+						return cli, nil
+					},
+				})
+				t.Cleanup(s.Close)
+
+				ctx := context.Background()
+				tok, _ := configdoc.NewToken()
+				makeCfg := func(pw string) *agentpb.EnvConfig {
+					e := envCfg("envrot", `{}`, 1, th(tok, time.Time{}))
+					if mode == "kv" {
+						e.Kv = &agentpb.EnvKV{Backend: "10.0.0.1:6379", User: "env-envrot", Password: pw, Prefix: "e:envrot:"}
+					} else {
+						e.Queues = &agentpb.EnvQueues{
+							Backend: "10.0.0.1:6379", User: "env-envrot", Password: pw, Prefix: "e:envrot:",
+							MessageKey: testKey, SigningSecret: "bsk_secret-envrot", QueuesEnabled: true, MessagesPerDay: 1000,
+						}
+					}
+					return e
+				}
+
+				must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{makeCfg("pw1")}}))
+
+				// Pause the first command mid-flight while authenticated with pw1.
+				release := make(chan struct{})
+				mu.Lock()
+				pauseCh = release
+				mu.Unlock()
+
+				s.mu.RLock()
+				entry1 := s.envs["envrot"]
+				s.mu.RUnlock()
+
+				done1 := make(chan error, 1)
+				go func() {
+					if mode == "kv" {
+						_, err := s.kvDo(ctx, entry1.kv, nil, valkey.Args("GET", "e:envrot:k"))
+						done1 <- err
+					} else {
+						_, err := envExec{s, entry1.q}.Exec(ctx, valkey.Args("SET", "e:envrot:k", "v"))
+						done1 <- err
+					}
+				}()
+
+				<-inCmdCh
+				// Rotate password to pw2 while the pw1 connection is still checked out in flight.
+				must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{makeCfg("pw2")}}))
+				close(release)
+				if err := <-done1; err != nil {
+					t.Fatalf("in-flight command failed: %v", err)
+				}
+
+				// The pre-rotation connection must have been closed on put, never re-pooled.
+				s.vpool.mu.Lock()
+				idleCount := len(s.vpool.idle)
+				s.vpool.mu.Unlock()
+				if idleCount != 0 {
+					t.Fatalf("expected 0 idle connections after pre-rotation put, got %d", idleCount)
+				}
+
+				// Post-rotation command must dial fresh and authenticate with pw2.
+				s.mu.RLock()
+				entry2 := s.envs["envrot"]
+				s.mu.RUnlock()
+				if mode == "kv" {
+					if _, err := s.kvDo(ctx, entry2.kv, nil, valkey.Args("GET", "e:envrot:k")); err != nil {
+						t.Fatalf("post-rotation kvDo: %v", err)
+					}
+				} else {
+					if _, err := (envExec{s, entry2.q}).Exec(ctx, valkey.Args("SET", "e:envrot:k", "v")); err != nil {
+						t.Fatalf("post-rotation queue Exec: %v", err)
+					}
+				}
+
+				mu.Lock()
+				gotPWs := append([]string(nil), authPWs...)
+				mu.Unlock()
+				if len(gotPWs) != 2 || gotPWs[0] != "pw1" || gotPWs[1] != "pw2" {
+					t.Fatalf("AUTH passwords = %v, want [pw1 pw2]", gotPWs)
+				}
+			})
+		}
+	})
 }

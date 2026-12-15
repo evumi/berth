@@ -81,9 +81,10 @@ type Runtime struct {
 	sandbox *client.Client
 	libpod  *engine.Libpod
 
-	redactMu       sync.Mutex
-	redact         map[string][]string // instance id -> RunContainer.redact (memory only)
-	redactHydrated map[string]bool     // sbx:<id> hydrated from container env + persisted .redact
+	redactMu         sync.Mutex
+	redact           map[string][]string              // instance id -> RunContainer.redact (memory only)
+	redactHydrated   map[string]bool                  // sbx:<id> hydrated from container env + persisted .redact
+	sbxRedactorCache map[string]cachedSandboxRedactor // sbx:<id> -> compiled base redactor
 
 	statsMu sync.Mutex
 	prev    map[string]cpuSample
@@ -112,7 +113,8 @@ type Runtime struct {
 	sbxWatchMu      sync.Mutex
 	sbxWatchers     map[string]int // sandbox_id -> active watcher count
 	sbxCodeMu       sync.Mutex
-	sbxCodeInflight map[string]int // sandbox_id -> concurrent code ops
+	sbxCodeInflight map[string]int    // sandbox_id -> concurrent code ops
+	sbxKernelReady  map[string]string // sandbox_id -> container_id whose kernel daemon is ready
 }
 
 // containerDNS asks Options.Resolver for a container's resolver on network.

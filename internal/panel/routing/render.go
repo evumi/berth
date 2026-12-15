@@ -22,7 +22,6 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"google.golang.org/protobuf/proto"
-	"gopkg.in/yaml.v3"
 )
 
 // Options configures rendering. Zero values get the defaults below.
@@ -130,7 +129,7 @@ func panelHosts(opt Options) []string {
 	var out []string
 	for _, h := range all {
 		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
-		if h == "" || seen[h] || !validHost.MatchString(h) {
+		if h == "" || seen[h] || !isValidHost(h) {
 			continue
 		}
 		seen[h] = true
@@ -251,7 +250,40 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
 var validHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 
-func safe(s string) string { return unsafeName.ReplaceAllString(s, "_") }
+func safe(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return unsafeName.ReplaceAllString(s, "_")
+		}
+	}
+	return s
+}
+
+func isValidHost(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	labelStart := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if i == labelStart || s[i-1] == '-' {
+				return false
+			}
+			labelStart = i + 1
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		if c == '-' && i > labelStart {
+			continue
+		}
+		return false
+	}
+	return labelStart < len(s) && s[len(s)-1] != '-'
+}
 
 // Router name prefixes. Traefik reports per-router request counts under these names (plus
 // "@file"), which the preview sweeper maps back to domains.
@@ -455,12 +487,154 @@ type certRef struct {
 	KeyFile  string `yaml:"keyFile"`
 }
 
-// Render builds the document. Output is deterministic for the same input.
-func Render(in Input, opt Options) (*Rendered, error) {
-	opt = opt.withDefaults()
+type svcEnvKey struct{ svc, env string }
+
+type certEntry struct {
+	cert    *core.Certificate
+	rawName string
+}
+
+// certIndex indexes non-expired HTTP certificates by exact hostname and single-label wildcard
+// suffix so host certificate selection runs in O(1) per host instead of O(H*C).
+type certIndex struct {
+	exact map[string][]certEntry
+	wild  map[string][]certEntry
+}
+
+func newCertIndex(certs []core.Certificate, now time.Time) certIndex {
+	idx := certIndex{}
+	for i := range certs {
+		c := &certs[i]
+		if len(c.CertPEM) == 0 || !c.NotAfter.After(now) || c.Purpose != "" {
+			continue
+		}
+		for _, name := range c.Domains {
+			lower := strings.ToLower(name)
+			if strings.HasPrefix(lower, "*.") {
+				if idx.wild == nil {
+					idx.wild = make(map[string][]certEntry, len(certs))
+				}
+				suffix := lower[1:]
+				idx.wild[suffix] = append(idx.wild[suffix], certEntry{cert: c, rawName: name})
+			} else {
+				if idx.exact == nil {
+					idx.exact = make(map[string][]certEntry, len(certs))
+				}
+				idx.exact[lower] = append(idx.exact[lower], certEntry{cert: c, rawName: name})
+			}
+		}
+	}
+	return idx
+}
+
+func (idx certIndex) selectCert(org, project, host string) *core.Certificate {
+	var best *core.Certificate
+	score := -1
+	consider := func(entries []certEntry) {
+		for _, e := range entries {
+			c := e.cert
+			if c.ProjectID != "" {
+				if c.OrgID != org || c.ProjectID != project {
+					continue
+				}
+			} else if c.OrgID != "" {
+				if c.OrgID != org {
+					continue
+				}
+			}
+			v := 0
+			if e.rawName == host {
+				v++
+			}
+			if c.DNSManaged {
+				v += 2
+			}
+			if c.ProjectID != "" {
+				v += 4
+			}
+			if v > score || (v == score && (best == nil || c.NotAfter.After(best.NotAfter))) {
+				best = c
+				score = v
+			}
+		}
+	}
+	if len(idx.exact) > 0 {
+		consider(idx.exact[host])
+	}
+	if len(idx.wild) > 0 {
+		if dot := strings.IndexByte(host, '.'); dot > 0 {
+			consider(idx.wild[host[dot:]])
+		}
+	}
+	return best
+}
+
+// preparedRender holds input-derived indexes shared across every ingress node variant rendered
+// in a single Refresher snapshot.
+type preparedRender struct {
+	in               Input
+	domainsBySvcEnv  map[svcEnvKey][]core.Domain
+	domainByHost     map[string]core.Domain
+	storageEndpoints map[svcEnvKey]bool
+	heads            map[string]string
+	clusterHeads     map[string]bool
+	certs            certIndex
+	instsBySvcEnv    map[svcEnvKey][]core.Instance
+}
+
+func prepareRender(in Input) *preparedRender {
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
+	p := &preparedRender{
+		in:               in,
+		domainsBySvcEnv:  make(map[svcEnvKey][]core.Domain, len(in.Services)),
+		domainByHost:     make(map[string]core.Domain, len(in.Domains)),
+		storageEndpoints: map[svcEnvKey]bool{},
+		heads:            memberHeads(in),
+		clusterHeads:     map[string]bool{},
+		certs:            newCertIndex(in.Certs, in.Now),
+	}
+	for _, domain := range in.Domains {
+		k := svcEnvKey{domain.ServiceID, domain.EnvironmentID}
+		p.domainsBySvcEnv[k] = append(p.domainsBySvcEnv[k], domain)
+		if domain.StorageEndpoint || domain.StorageBucket != "" {
+			p.storageEndpoints[k] = true
+		}
+		if domain.Hostname != "" {
+			lh := strings.ToLower(domain.Hostname)
+			if _, exists := p.domainByHost[lh]; !exists {
+				p.domainByHost[lh] = domain
+			}
+		}
+	}
+	for head, members := range in.StorageMembers {
+		if len(members) > 0 {
+			p.clusterHeads[head] = true
+		}
+	}
+	return p
+}
+
+func (p *preparedRender) instancesFor(svcID, envID string) []core.Instance {
+	if p.instsBySvcEnv == nil {
+		p.instsBySvcEnv = make(map[svcEnvKey][]core.Instance, len(p.in.Services))
+		for _, i := range p.in.Instances {
+			k := svcEnvKey{i.ServiceID, i.EnvironmentID}
+			p.instsBySvcEnv[k] = append(p.instsBySvcEnv[k], i)
+		}
+	}
+	return p.instsBySvcEnv[svcEnvKey{svcID, envID}]
+}
+
+// Render builds the document. Output is deterministic for the same input.
+func Render(in Input, opt Options) (*Rendered, error) {
+	return prepareRender(in).render(opt)
+}
+
+func (pr *preparedRender) render(opt Options) (*Rendered, error) {
+	opt = opt.withDefaults()
+	in := pr.in
 	// guards is the unfiltered edge table: whether a gRPC host must fail closed does not depend
 	// on whether this node runs an edge.
 	guards := in.Edge
@@ -468,9 +642,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		in.Edge = in.Edge.protectedOnly()
 	}
 	d := doc{HTTP: httpConf{
-		Routers:     map[string]router{},
-		Middlewares: map[string]middleware{},
-		Services:    map[string]service{},
+		Routers:     make(map[string]router, len(in.Domains)*2+8),
+		Middlewares: make(map[string]middleware, len(in.Services)+8),
+		Services:    make(map[string]service, len(in.Services)+4),
 	}}
 
 	backends := panelBackends(opt)
@@ -544,38 +718,25 @@ func Render(in Input, opt Options) (*Rendered, error) {
 
 	// Group routed instances per (service, env), then per weight and the kind each instance was
 	// created as: the running containers decide the protocol, not a later edit of the service.
-	type key struct{ svc, env string }
-	groups := map[key]map[pool][]string{}
+	groups := map[svcEnvKey]map[pool][]string{}
 	// grpc: the group serves gRPC (some routed instance was created as a grpc service). Its
 	// routers are gRPC-safe, which an HTTP instance in the same group survives as well.
-	grpc := map[key]bool{}
-	backendNodes := map[key]map[string]string{}
+	grpc := map[svcEnvKey]bool{}
+	backendNodes := map[svcEnvKey]map[string]string{}
 	// A canary group has one X-Berth-Id: the deployment of its highest-weight instance.
-	deployOf := map[key]string{}
-	topWeight := map[key]int{}
+	deployOf := map[svcEnvKey]string{}
+	topWeight := map[svcEnvKey]int{}
 	// earliestInst tracks the oldest serving instance per group so Traefik health checks do not
 	// switch Host to a brand-new custom domain added after the live instances started (before a
 	// redeploy) when an older concrete domain exists.
-	earliestInst := map[key]time.Time{}
-	storageEndpoints := map[key]bool{}
-	for _, domain := range in.Domains {
-		// A bucket domain's edge host needs the storage service's backends as much as an
-		// endpoint does, even in a project that has no endpoint domain of its own.
-		if domain.StorageEndpoint || domain.StorageBucket != "" {
-			storageEndpoints[key{domain.ServiceID, domain.EnvironmentID}] = true
-		}
-	}
+	earliestInst := map[svcEnvKey]time.Time{}
+	storageEndpoints := pr.storageEndpoints
 	// elsewhere: (service, env) pairs with routed instances this node cannot dial (loopback on
 	// another node). One it can dial as well keeps its routers; none at all means no router.
-	elsewhere := map[key]bool{}
-	heads := memberHeads(in)
+	elsewhere := map[svcEnvKey]bool{}
+	heads := pr.heads
 	// cluster: groups that pool a storage cluster's members behind the head's domains.
-	cluster := map[key]bool{}
-	for head, members := range in.StorageMembers {
-		if len(members) > 0 {
-			cluster[key{head, ""}] = true
-		}
-	}
+	cluster := map[svcEnvKey]bool{}
 	for _, i := range in.Instances {
 		if !Routable(i) {
 			continue
@@ -586,14 +747,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			svcID = head
 		}
 		sv, ok := in.Services[svcID]
-		if !ok || sv.Port == 0 || (!sv.Public && !storageEndpoints[key{svcID, i.EnvironmentID}]) {
+		if !ok || sv.Port == 0 || (!sv.Public && !storageEndpoints[svcEnvKey{svcID, i.EnvironmentID}]) {
 			continue
 		}
 		if svcID != i.ServiceID && sv.OrgID != i.OrgID {
 			continue
 		}
-		k := key{svcID, i.EnvironmentID}
-		if cluster[key{svcID, ""}] {
+		k := svcEnvKey{svcID, i.EnvironmentID}
+		if pr.clusterHeads[svcID] {
 			cluster[k] = true
 		}
 		if !ReachableFrom(i, opt.NodeID) {
@@ -617,26 +778,27 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		}
 	}
 	var expect []string
-	viaEdge := edgeOnly(in, func(svc, env string) bool { return grpc[key{svc, env}] })
+	viaEdge := edgeOnly(in, func(svc, env string) bool { return grpc[svcEnvKey{svc, env}] })
 	for k, pools := range groups {
 		if viaEdge[[2]string{k.svc, k.env}] {
 			continue // the edge proxy holds these backends
 		}
 		sv := in.Services[k.svc]
 		name := ServiceName(k.svc, k.env)
+		svcDomains := pr.domainsBySvcEnv[k]
 		if len(pools) == 1 {
 			for p, urls := range pools {
 				if near, far := nearFar(in, in.NodeRegions[opt.NodeID], urls, backendNodes[k]); cluster[k] && len(near) > 0 && len(far) > 0 {
 					// A storage cluster pool with members in the ingress node's region and elsewhere:
 					// prefer the region, and cross it only for the share a weight leaves or when it is down.
-					hc := healthFor(sv, p.kind, opt, probeHost(in, sv, k.env, earliestInst[k]))
+					hc := healthFor(sv, p.kind, opt, probeHost(svcDomains, sv, k.env, earliestInst[k]))
 					d.HTTP.Services[name+"-near"] = service{LoadBalancer: lb(near, hc)}
 					d.HTTP.Services[name+"-far"] = service{LoadBalancer: lb(far, hc)}
 					d.HTTP.Services[name] = service{Weighted: &weighted{HealthCheck: &struct{}{}, Services: []weightedRef{
 						{Name: name + "-near", Weight: storageNearWeight}, {Name: name + "-far", Weight: storageFarWeight}}}}
 					expect = append(expect, name+"-far", name+"-near")
 				} else {
-					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(in, sv, k.env, earliestInst[k])))}
+					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(svcDomains, sv, k.env, earliestInst[k])))}
 				}
 			}
 			expect = append(expect, name)
@@ -659,6 +821,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			}
 			m = lcm(m, count[wt])
 		}
+		ph := probeHost(svcDomains, sv, k.env, earliestInst[k])
 		w := &weighted{}
 		for p, urls := range pools {
 			child := fmt.Sprintf("%s-w%d", name, p.weight)
@@ -669,7 +832,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			if split {
 				weight = p.weight * len(urls) * (m / count[p.weight])
 			}
-			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(in, sv, k.env, earliestInst[k])))}
+			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, ph))}
 			w.Services = append(w.Services, weightedRef{Name: child, Weight: weight})
 			expect = append(expect, child)
 		}
@@ -687,7 +850,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	var ae *agentpb.ApplyEdge
 	for _, dm := range in.Domains {
 		host := strings.ToLower(dm.Hostname)
-		if !validHost.MatchString(host) {
+		if !isValidHost(host) {
 			continue // the API validates hostnames; never let one break the rule syntax
 		}
 		if reserved[host] {
@@ -697,7 +860,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		// certificate while its service has no healthy backend (e.g. a first build failed), so
 		// its router answers with the panel's not-ready page rather than Traefik's default one.
 		hosts[host] = true
-		k := key{dm.ServiceID, dm.EnvironmentID}
+		k := svcEnvKey{dm.ServiceID, dm.EnvironmentID}
 		pools, live := groups[k]
 		if !live && elsewhere[k] && dm.StorageBucket == "" {
 			// Every backend runs on another node and is published on loopback there: this node
@@ -798,8 +961,8 @@ func Render(in Input, opt Options) (*Rendered, error) {
 					RulesJson:        []byte(sd.RulesJSON),
 				},
 			}
-			if !waiting {
-				h.Static.ProxyRoutes = artifactProxies(in, opt, sv, dm.EnvironmentID, sc.ProxyRoutes)
+			if !waiting && len(sc.ProxyRoutes) > 0 {
+				h.Static.ProxyRoutes = artifactProxiesPrepared(pr, in, opt, sv, dm.EnvironmentID, sc.ProxyRoutes)
 			}
 			if onEdge {
 				if eh.Geo != nil {
@@ -948,7 +1111,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				}
 				h.HealthPath = sv.Health.Path
 				if sv.Health.Path != "" {
-					h.HealthHost = probeHost(in, sv, dm.EnvironmentID, earliestInst[k])
+					h.HealthHost = probeHost(pr.domainsBySvcEnv[k], sv, dm.EnvironmentID, earliestInst[k])
 				}
 				// The same timeout Traefik's check gets (healthFor); the agent defaults 0 to 2 s.
 				if sv.Health.Path != "" {
@@ -1006,7 +1169,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	// strictly to the bound page) and receive platform TLS certificates.
 	for _, raw := range in.StatusPageHosts {
 		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
-		if !validHost.MatchString(host) || reserved[host] || hosts[host] {
+		if !isValidHost(host) || reserved[host] || hosts[host] {
 			continue
 		}
 		hosts[host] = true
@@ -1033,7 +1196,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 
 	for _, p := range opt.Passthrough {
 		host := strings.ToLower(p.Host)
-		if !validHost.MatchString(host) || !validBackend(p.Backend) || p.Name == "" {
+		if !isValidHost(host) || !validBackend(p.Backend) || p.Name == "" {
 			continue // flags are validated at startup; never let one break the document
 		}
 		if d.TCP == nil {
@@ -1052,23 +1215,17 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	for host := range hosts {
 		org, project := "", ""
 		if !reserved[host] {
-			for _, domain := range in.Domains {
-				if strings.EqualFold(domain.Hostname, host) {
-					org = domain.OrgID
-					for _, svc := range in.Services {
-						if svc.ID == domain.ServiceID && svc.OrgID == org {
-							project = svc.ProjectID
-							break
-						}
-					}
-					if domain.UsesPlatformCertificate() {
-						org, project = "", ""
-					}
-					break
+			if domain, ok := pr.domainByHost[host]; ok {
+				org = domain.OrgID
+				if svc, ok := in.Services[domain.ServiceID]; ok && svc.OrgID == org {
+					project = svc.ProjectID
+				}
+				if domain.UsesPlatformCertificate() {
+					org, project = "", ""
 				}
 			}
 		}
-		if c := core.SelectCertificate(in.Certs, org, project, host, in.Now); c != nil && !selected[c.ID] {
+		if c := pr.certs.selectCert(org, project, host); c != nil && !selected[c.ID] {
 			certs = append(certs, *c)
 			selected[c.ID] = true
 		}
@@ -1125,14 +1282,20 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	}
 	hash := hex.EncodeToString(h.Sum(nil))
 	marker := configMarkerPrefix + hash
-	// No router references this service, so it cannot expose an endpoint. The name changes
-	// with the complete desired state and prevents the previous document from confirming it.
-	d.HTTP.Services[marker] = service{LoadBalancer: &loadBalancer{Servers: []server{{URL: "http://127.0.0.1:1"}}}}
 	expect = append(expect, marker)
 	sort.Strings(expect)
-	document, err = encodeDocument(d)
-	if err != nil {
-		return nil, err
+	// No router references this service, so it cannot expose an endpoint. The name changes
+	// with the complete desired state and prevents the previous document from confirming it.
+	// Splice the marker directly into http.services when it sorts first (always true for
+	// berth-edge, berth-panel, berth-sbx-*, svc-*) to avoid a second full yaml.v3 encode.
+	if spliced, ok := spliceMarkerService(document, d.HTTP.Services, marker); ok {
+		document = spliced
+	} else {
+		d.HTTP.Services[marker] = service{LoadBalancer: &loadBalancer{Servers: []server{{URL: "http://127.0.0.1:1"}}}}
+		document, err = encodeDocument(d)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &Rendered{
 		YAML:           document,
@@ -1145,17 +1308,53 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	}, nil
 }
 
+var (
+	httpServicesHeader = []byte("\n  services:\n")
+	tcpSectionHeader   = []byte("\ntcp:\n")
+	tlsSectionHeader   = []byte("\ntls:\n")
+)
+
+func spliceMarkerService(document []byte, services map[string]service, marker string) ([]byte, bool) {
+	if len(services) == 0 {
+		return nil, false
+	}
+	for k := range services {
+		if k <= marker {
+			return nil, false
+		}
+	}
+	// Restrict the search strictly to the top-level http: block so we never splice into tcp.services.
+	httpBlock := document
+	if end := bytes.Index(httpBlock, tcpSectionHeader); end >= 0 {
+		httpBlock = httpBlock[:end]
+	}
+	if end := bytes.Index(httpBlock, tlsSectionHeader); end >= 0 {
+		httpBlock = httpBlock[:end]
+	}
+	idx := bytes.Index(httpBlock, httpServicesHeader)
+	if idx < 0 {
+		return nil, false
+	}
+	pos := idx + len(httpServicesHeader)
+	const (
+		prefix = "    "
+		suffix = ":\n      loadBalancer:\n        servers:\n          - url: http://127.0.0.1:1\n        passHostHeader: false\n"
+	)
+	out := make([]byte, 0, len(document)+len(prefix)+len(marker)+len(suffix))
+	out = append(out, document[:pos]...)
+	out = append(out, prefix...)
+	out = append(out, marker...)
+	out = append(out, suffix...)
+	out = append(out, document[pos:]...)
+	return out, true
+}
+
 func encodeDocument(d doc) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(d); err != nil {
+	b, err := encodeDocumentFast(d)
+	if err != nil {
 		return nil, fmt.Errorf("encode traefik config: %w", err)
 	}
-	if err := enc.Close(); err != nil {
-		return nil, fmt.Errorf("encode traefik config: %w", err)
-	}
-	return buf.Bytes(), nil
+	return b, nil
 }
 
 // Storage cluster pools: a request goes to a member in the ingress node's region about
@@ -1330,20 +1529,32 @@ func healthFor(sv core.Service, kind core.ServiceKind, opt Options, host string)
 // an older concrete domain exists, so adding a new custom domain before redeploying never
 // breaks Traefik's health checks on already-running containers. Empty without a domain there,
 // so such a check keeps the backend address.
-func probeHost(in Input, sv core.Service, envID string, instCreated time.Time) string {
+func probeHost(domains []core.Domain, sv core.Service, envID string, instCreated time.Time) string {
+	if len(domains) == 0 {
+		return ""
+	}
 	if !instCreated.IsZero() {
-		var older []core.Domain
-		for _, d := range in.Domains {
-			if d.CreatedAt.IsZero() || !d.CreatedAt.After(instCreated) {
-				older = append(older, d)
+		allOlder := true
+		for _, d := range domains {
+			if !d.CreatedAt.IsZero() && d.CreatedAt.After(instCreated) {
+				allOlder = false
+				break
 			}
 		}
-		if h := strings.ToLower(core.PublicHostname(&sv, envID, older)); validHost.MatchString(h) {
-			return h
+		if !allOlder {
+			older := make([]core.Domain, 0, len(domains))
+			for _, d := range domains {
+				if d.CreatedAt.IsZero() || !d.CreatedAt.After(instCreated) {
+					older = append(older, d)
+				}
+			}
+			if h := strings.ToLower(core.PublicHostname(&sv, envID, older)); isValidHost(h) {
+				return h
+			}
 		}
 	}
-	h := strings.ToLower(core.PublicHostname(&sv, envID, in.Domains))
-	if !validHost.MatchString(h) {
+	h := strings.ToLower(core.PublicHostname(&sv, envID, domains))
+	if !isValidHost(h) {
 		return "" // routers skip such a host too; never put it in the document
 	}
 	return h

@@ -711,21 +711,46 @@ func (o *Orchestrator) syncStaticBundlesToNode(nodeID string) {
 	}
 	seen := map[string]bool{}
 	keepIDs := make([]string, 0, len(live))
+	toStage := make([]core.LiveStaticDeployment, 0, len(live))
 	for _, sd := range live {
 		if sd.BundleID == "" || seen[sd.BundleID] {
 			continue
 		}
 		seen[sd.BundleID] = true
 		keepIDs = append(keepIDs, sd.BundleID)
-		bundle, err := o.store.Org(sd.OrgID).StaticBundle(ctx, sd.BundleID)
-		if err != nil {
-			continue
-		}
-		s3t, s3k, _, _ := o.staticStore.DirectFetchTarget(ctx, bundle)
-		if err := o.stageStaticBundleOnNode(ctx, nodeID, bundle, s3t, s3k); err != nil {
-			o.log.Warn("sync static bundle on ingress reconnect", "node", nodeID, "bundle", bundle.DeploymentID, "err", err)
-		}
+		toStage = append(toStage, sd)
 	}
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, sd := range toStage {
+		acquired := false
+		select {
+		case <-ctx.Done():
+		case sem <- struct{}{}:
+			acquired = true
+		}
+		if !acquired {
+			break
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Add(1)
+		go func(sd core.LiveStaticDeployment) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			bundle, err := o.store.Org(sd.OrgID).StaticBundle(ctx, sd.BundleID)
+			if err != nil {
+				return
+			}
+			s3t, s3k, _, _ := o.staticStore.DirectFetchTarget(ctx, bundle)
+			if err := o.stageStaticBundleOnNode(ctx, nodeID, bundle, s3t, s3k); err != nil {
+				o.log.Warn("sync static bundle on ingress reconnect", "node", nodeID, "bundle", bundle.DeploymentID, "err", err)
+			}
+		}(sd)
+	}
+	wg.Wait()
 	pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
 	defer pcancel()
 	if _, err := o.call(pctx, nodeID, &agentpb.PanelMessage{

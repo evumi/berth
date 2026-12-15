@@ -133,10 +133,11 @@ type Server struct {
 	otelGRPCListeners map[string]*listener // gateway address -> OTLP/gRPC listener
 	otelGRPCServer    *http.Server
 
-	dbListeners map[string]*dbListener              // gateway:port -> database gateway listener
-	dbConns     map[dbConnKey]map[net.Conn]struct{} // open proxied database connections
-
-	trackers map[string]*masterTracker // replicated Redis master trackers by consumer (masters.go)
+	dbListeners    map[string]*dbListener              // gateway:port -> database gateway listener
+	dbConns        map[dbConnKey]map[net.Conn]struct{} // open proxied database connections
+	mongoPrimaryMu sync.Mutex
+	mongoPrimary   map[string]mongoPrimaryCache // addr -> cached writable primary result (dbgateway.go)
+	trackers       map[string]*masterTracker    // replicated Redis master trackers by consumer (masters.go)
 
 	s3Listeners map[string]*s3Listener             // gateway:port -> S3 gateway listener (s3gateway.go)
 	s3Conns     map[string]map[*s3Session]struct{} // env id -> open proxied client connections
@@ -314,6 +315,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		drop(id)
 	}
 	var nets []string
+	dropPooled := map[poolKey]bool{}
 	for _, u := range req.GetUpsert() {
 		ne := &entry{network: u.GetNetwork(), snap: configdoc.Snapshot{Version: u.GetVersion(), Digest: u.GetDigest(),
 			Doc: append([]byte(nil), u.GetDocument()...)}}
@@ -334,6 +336,30 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		old := s.envs[u.GetEnvId()]
 		if old != nil && !old.kv.same(ne.kv) {
 			s.closeKVConnsLocked(u.GetEnvId()) // a new backend or user, or kv turned off
+			if old.kv != nil {
+				if old.kv.backend != "" {
+					dropPooled[poolKey{backend: old.kv.backend, user: old.kv.user, password: old.kv.password}] = true
+				}
+				if old.kv.redis != nil {
+					for _, m := range old.kv.redis.members {
+						dropPooled[poolKey{backend: m.addr.String(), user: old.kv.user, password: old.kv.password}] = true
+					}
+				}
+			}
+		}
+		if old != nil && !old.q.same(ne.q) {
+			if old.q != nil {
+				for _, c := range old.q.allCells() {
+					if c.backend != "" {
+						dropPooled[poolKey{backend: c.backend, user: old.q.user, password: old.q.password}] = true
+					}
+					if c.redis != nil {
+						for _, m := range c.redis.members {
+							dropPooled[poolKey{backend: m.addr.String(), user: old.q.user, password: old.q.password}] = true
+						}
+					}
+				}
+			}
 		}
 		if old != nil {
 			s.closeS3ConnsLocked(u.GetEnvId(), old.s3, ne.s3) // a member left, the gateway moved or was turned off
@@ -342,6 +368,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			// A new primary or proxy set, or a database switched back to per-environment mode.
 			if ports := changedDBPorts(old.dbs, ne.dbs); len(ports) > 0 {
 				s.closeDBConnsLocked(u.GetEnvId(), ports...)
+				s.clearMongoPrimaryCache()
 			}
 		}
 		switch {
@@ -360,14 +387,26 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			nets = append(nets, ne.network)
 		}
 	}
-	pooled := map[string]bool{}
+	pooled := map[poolKey]bool{}
 	for _, e := range s.envs {
+		if e.kv != nil {
+			if e.kv.backend != "" {
+				pooled[poolKey{backend: e.kv.backend, user: e.kv.user, password: e.kv.password}] = true
+			}
+			if e.kv.redis != nil {
+				for _, m := range e.kv.redis.members {
+					pooled[poolKey{backend: m.addr.String(), user: e.kv.user, password: e.kv.password}] = true
+				}
+			}
+		}
 		if e.q != nil {
 			for _, c := range e.q.allCells() {
-				pooled[c.backend+"|"+e.q.user] = true
+				if c.backend != "" {
+					pooled[poolKey{backend: c.backend, user: e.q.user, password: e.q.password}] = true
+				}
 				if c.redis != nil {
 					for _, m := range c.redis.members {
-						pooled[m.addr.String()+"|"+e.q.user] = true
+						pooled[poolKey{backend: m.addr.String(), user: e.q.user, password: e.q.password}] = true
 					}
 				}
 			}
@@ -378,7 +417,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	dbChanged = s.syncS3ListenersLocked() || dbChanged
 	s.startS3ProberLocked()
 	s.mu.Unlock()
-	s.vpool.drop(func(k string) bool { return pooled[k] })
+	s.vpool.drop(func(k poolKey) bool { return pooled[k] && !dropPooled[k] })
 	s.wake() // new or changed queues are polled at once
 	// Environments whose network exists here but has no listener yet (an agent restart before
 	// the reconcile) get one now.

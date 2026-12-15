@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 )
+
+var rawZstdCodec = &zstd.Codec{Level: zstd.DefaultLevel}
 
 // ErrPermanentRawBatch marks a raw Parquet micro-batch rejection that will never succeed on retry
 // (e.g. deleted org, invalid dataset/payload, or permission denied) so spool replay discards it
@@ -110,9 +113,11 @@ type edgeRawIngestor struct {
 	flushedParts atomic.Uint64
 	spoolSeq     atomic.Uint64
 
-	shards  [rawIngestShards]rawEventShard
-	flushCh chan struct{}
-	flushMu sync.Mutex
+	shards     [rawIngestShards]rawEventShard
+	flushCh    chan struct{}
+	flushMu    sync.Mutex
+	spoolMu    sync.Mutex
+	dayStrings map[int64]string
 
 	loopMu     sync.Mutex
 	loopCancel context.CancelFunc
@@ -276,66 +281,137 @@ func (in *edgeRawIngestor) FlushNow(ctx context.Context) error {
 		firstErr = err
 	}
 
-	events := in.drainShards()
-	if len(events) == 0 {
+	taken, total := in.drainShards()
+	if total == 0 {
 		return firstErr
 	}
 
 	type groupKey struct {
 		orgID  string
-		dayUTC string
+		dayNum int64
 	}
-	groups := make(map[groupKey][]core.EdgeTrafficEvent)
-	for _, ev := range events {
-		day := time.Unix(0, ev.AtNS).UTC().Format("2006-01-02")
-		gk := groupKey{orgID: ev.OrgID, dayUTC: day}
-		groups[gk] = append(groups[gk], ev)
+	groups := make(map[groupKey][]core.EdgeTrafficEvent, 8)
+	for i := range taken {
+		evs := taken[i]
+		for j := range evs {
+			ev := &evs[j]
+			gk := groupKey{orgID: ev.OrgID, dayNum: utcDayFromNS(ev.AtNS)}
+			groups[gk] = append(groups[gk], *ev)
+		}
 	}
 
-	keys := make([]groupKey, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
+	type flushJob struct {
+		orgID  string
+		dayUTC string
+		rows   []core.EdgeTrafficEvent
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].orgID != keys[j].orgID {
-			return keys[i].orgID < keys[j].orgID
+	jobs := make([]flushJob, 0, len(groups))
+	for gk, rows := range groups {
+		jobs = append(jobs, flushJob{
+			orgID:  gk.orgID,
+			dayUTC: in.formatUTCDayLocked(gk.dayNum),
+			rows:   rows,
+		})
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].orgID != jobs[j].orgID {
+			return jobs[i].orgID < jobs[j].orgID
 		}
-		return keys[i].dayUTC < keys[j].dayUTC
+		return jobs[i].dayUTC < jobs[j].dayUTC
 	})
 
-	for _, gk := range keys {
-		batches, err := encodeBoundedEdgeBatches(gk.orgID, gk.dayUTC, groups[gk], maxSafeInlineBatchBytes)
+	runJob := func(job flushJob) error {
+		batches, err := encodeBoundedEdgeBatches(job.orgID, job.dayUTC, job.rows, maxSafeInlineBatchBytes)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+			return err
 		}
+		var jobErr error
 		for _, batch := range batches {
 			if sink == nil {
-				if err := in.writeSpoolLocked(batch); err != nil && firstErr == nil {
-					firstErr = err
+				in.spoolMu.Lock()
+				err := in.writeSpoolLocked(batch)
+				in.spoolMu.Unlock()
+				if err != nil && jobErr == nil {
+					jobErr = err
 				}
 				continue
 			}
 			if err := sink.DeliverRawParquetBatch(ctx, batch); err != nil {
-				if firstErr == nil {
-					firstErr = err
+				if jobErr == nil {
+					jobErr = err
 				}
 				if errors.Is(err, ErrPermanentRawBatch) {
-					in.log.Warn("edge: dropping permanently rejected raw parquet batch", "org", gk.orgID, "day", gk.dayUTC, "err", err)
+					in.log.Warn("edge: dropping permanently rejected raw parquet batch", "org", job.orgID, "day", job.dayUTC, "err", err)
 					continue
 				}
-				if spErr := in.writeSpoolLocked(batch); spErr != nil {
-					in.log.Warn("edge: failed to spool undelivered raw parquet batch", "org", gk.orgID, "err", spErr)
+				in.spoolMu.Lock()
+				spErr := in.writeSpoolLocked(batch)
+				in.spoolMu.Unlock()
+				if spErr != nil {
+					in.log.Warn("edge: failed to spool undelivered raw parquet batch", "org", job.orgID, "err", spErr)
 				}
 				continue
 			}
 			in.flushedRows.Add(uint64(batch.RowCount))
 			in.flushedParts.Add(1)
 		}
+		return jobErr
 	}
+
+	if len(jobs) == 1 {
+		if err := runJob(jobs[0]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
+	}
+
+	const maxFlushWorkers = 4
+	workers := min(len(jobs), maxFlushWorkers)
+	jobCh := make(chan flushJob, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var errMu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				if err := runJob(job); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	return firstErr
+}
+
+func utcDayFromNS(ns int64) int64 {
+	const dayNS = int64(24 * time.Hour)
+	if ns >= 0 {
+		return ns / dayNS
+	}
+	return (ns - dayNS + 1) / dayNS
+}
+
+func (in *edgeRawIngestor) formatUTCDayLocked(dayNum int64) string {
+	if s, ok := in.dayStrings[dayNum]; ok {
+		return s
+	}
+	if in.dayStrings == nil || len(in.dayStrings) >= 32 {
+		in.dayStrings = make(map[int64]string, 8)
+	}
+	s := time.Unix(dayNum*86400, 0).UTC().Format("2006-01-02")
+	in.dayStrings[dayNum] = s
+	return s
 }
 
 func encodeBoundedEdgeBatches(orgID, dayUTC string, rows []core.EdgeTrafficEvent, maxBytes int64) ([]RawParquetBatch, error) {
@@ -358,25 +434,23 @@ func encodeBoundedEdgeBatches(orgID, dayUTC string, rows []core.EdgeTrafficEvent
 	return append(left, right...), nil
 }
 
-func (in *edgeRawIngestor) drainShards() []core.EdgeTrafficEvent {
-	var all []core.EdgeTrafficEvent
+func (in *edgeRawIngestor) drainShards() ([rawIngestShards][]core.EdgeTrafficEvent, int) {
+	var taken [rawIngestShards][]core.EdgeTrafficEvent
+	total := 0
 	for i := range in.shards {
 		sh := &in.shards[i]
 		sh.mu.Lock()
 		if n := len(sh.events); n > 0 {
-			if all == nil {
-				all = sh.events
-			} else {
-				all = append(all, sh.events...)
-			}
+			taken[i] = sh.events
 			sh.events = nil
 			// Decrement under sh.mu so increments and decrements stay strictly balanced.
 			in.pendingRows.Add(-int64(n))
 			in.pendingBytes.Add(-int64(n) * estimatedEventBytes)
+			total += n
 		}
 		sh.mu.Unlock()
 	}
-	return all
+	return taken, total
 }
 
 // encodeEdgeEventsParquet sorts events by (service_id, at_ns) for optimal Parquet RowGroup
@@ -385,27 +459,36 @@ func encodeEdgeEventsParquet(orgID, dayUTC string, rows []core.EdgeTrafficEvent)
 	if len(rows) == 0 {
 		return RawParquetBatch{}, errors.New("empty edge event batch")
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].ServiceID != rows[j].ServiceID {
-			return rows[i].ServiceID < rows[j].ServiceID
+	slices.SortFunc(rows, func(a, b core.EdgeTrafficEvent) int {
+		if a.ServiceID != b.ServiceID {
+			if a.ServiceID < b.ServiceID {
+				return -1
+			}
+			return 1
 		}
-		return rows[i].AtNS < rows[j].AtNS
+		if a.AtNS < b.AtNS {
+			return -1
+		}
+		if a.AtNS > b.AtNS {
+			return 1
+		}
+		return 0
 	})
 	minAt := rows[0].AtNS
 	maxAt := rows[0].AtNS
-	for _, r := range rows[1:] {
-		if r.AtNS < minAt {
-			minAt = r.AtNS
+	for i := 1; i < len(rows); i++ {
+		if rows[i].AtNS < minAt {
+			minAt = rows[i].AtNS
 		}
-		if r.AtNS > maxAt {
-			maxAt = r.AtNS
+		if rows[i].AtNS > maxAt {
+			maxAt = rows[i].AtNS
 		}
 	}
 
 	var buf bytes.Buffer
 	pw := parquet.NewGenericWriter[core.EdgeTrafficEvent](
 		&buf,
-		parquet.Compression(&zstd.Codec{Level: zstd.DefaultLevel}),
+		parquet.Compression(rawZstdCodec),
 		parquet.MaxRowsPerRowGroup(rawParquetRowGroup),
 	)
 	if _, err := pw.Write(rows); err != nil {

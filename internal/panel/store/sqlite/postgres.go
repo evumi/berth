@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"strings"
 	"time"
@@ -18,6 +19,19 @@ const (
 	pgMigrateLockKey int64 = 0x6265727468_02
 	pgWriterLockKey  int64 = 0x6265727468_03
 )
+
+// pgOrgTxLockKey derives a per-org advisory lock key disjoint from the fixed system keys above
+// (bit 62 is set here and clear on all fixed keys), so concurrent org transactions do not block
+// each other on PostgreSQL.
+func pgOrgTxLockKey(orgID string) int64 {
+	if orgID == "" {
+		return pgTxLockKey
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("berth-org-tx:"))
+	_, _ = h.Write([]byte(orgID))
+	return int64((h.Sum64() &^ (uint64(1) << 63)) | (uint64(1) << 62))
+}
 
 // pgMaxConns bounds the pool. PostgreSQL's default max_connections is 100; one panel stays well
 // below it and leaves room for other panels and tools.

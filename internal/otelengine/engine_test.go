@@ -2095,3 +2095,37 @@ func TestOversizedPythonTracebackPreservesTailThroughEngineIngest(t *testing.T) 
 		t.Fatalf("stacktrace exceeded maxAttrBytes: len=%d", len(gotStack))
 	}
 }
+
+func TestJSONStringBytesMatchesEncodingJSON(t *testing.T) {
+	// Check every single byte 0x00..0xFF (controls including \b/\f, HTML escapes, and invalid UTF-8 bytes).
+	for b := 0; b < 256; b++ {
+		s := string([]byte{byte(b)})
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("json.Marshal(0x%02x): %v", b, err)
+		}
+		if got := jsonStringBytes(s); got != len(raw) {
+			t.Fatalf("byte 0x%02x: jsonStringBytes=%d, len(json.Marshal)=%d (%s)", b, got, len(raw), string(raw))
+		}
+	}
+	// Check mixed valid/invalid UTF-8, truncated multibyte sequences, line/paragraph separators, and valid U+FFFD.
+	samples := []string{
+		"",
+		"plain ascii 123",
+		`"quotes" \backslash\ <script>&</script>`,
+		"\x00\x01\b\f\t\n\r\x1f",
+		"valid\ufffdreplacement",
+		"invalid\xff\xfe\x80bytes",
+		"truncated\xc3\xe2\x80\xf0\x9f\x98",
+		"sep\u2028and\u2029emoji🎉中",
+	}
+	for _, s := range samples {
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("json.Marshal(%q): %v", s, err)
+		}
+		if got := jsonStringBytes(s); got != len(raw) {
+			t.Fatalf("sample %q: jsonStringBytes=%d, len(json.Marshal)=%d (%s)", s, got, len(raw), string(raw))
+		}
+	}
+}

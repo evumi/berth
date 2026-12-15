@@ -46,7 +46,8 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	handler := moewire.NewHandler(version, runtime.GOMAXPROCS(0)*2, func(ctx context.Context, r moewire.Request) (json.RawMessage, string) {
+	slots := min(max(runtime.GOMAXPROCS(0)*8, 16), 64)
+	handler := moewire.NewHandler(version, slots, func(ctx context.Context, r moewire.Request) (json.RawMessage, string) {
 		// A broken compiler or VM must not keep a tenant execution slot forever.
 		// Kill only this isolated worker; the supervisor applies restart backoff.
 		watchdog := time.AfterFunc(2*time.Second, func() { os.Exit(1) })

@@ -11,23 +11,31 @@ import (
 )
 
 func (s *orgStore) httpMetricScope(ctx context.Context, serviceID, envID string) error {
-	svc, err := s.Service(ctx, serviceID)
-	if err != nil {
-		return err
+	var svcProj, envProj string
+	if err := s.d.q.QueryRowContext(ctx, `SELECT project_id FROM services WHERE org_id = ? AND id = ?`, s.org, serviceID).Scan(&svcProj); err != nil {
+		return mapErr(err, "service")
 	}
-	env, err := s.Environment(ctx, envID)
-	if err != nil {
-		return err
+	if err := s.d.q.QueryRowContext(ctx, `SELECT project_id FROM environments WHERE org_id = ? AND id = ?`, s.org, envID).Scan(&envProj); err != nil {
+		return mapErr(err, "environment")
 	}
-	if svc.ProjectID != env.ProjectID {
+	if svcProj != envProj {
 		return core.ErrNotFound
 	}
 	return nil
 }
 
 func (s *orgStore) PutHTTPMetrics(ctx context.Context, points []store.HTTPMetric) error {
-	return s.d.atomic(ctx, func(t *DB) error {
-		os := &orgStore{d: t, org: s.org}
+	if len(points) == 0 {
+		return nil
+	}
+	return s.tx(ctx, func(os *orgStore) error {
+		stmt, err := os.d.q.PrepareContext(ctx, `INSERT INTO http_metrics(org_id,service_id,environment_id,node_id,router,at,last_sample,seconds,statuses)
+			VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(org_id,service_id,environment_id,at,node_id,router)
+			DO UPDATE SET last_sample=excluded.last_sample,seconds=excluded.seconds,statuses=excluded.statuses`)
+		if err != nil {
+			return mapErr(err, "HTTP metrics")
+		}
+		defer stmt.Close()
 		checked := map[[2]string]bool{}
 		for _, p := range points {
 			key := [2]string{p.ServiceID, p.EnvironmentID}
@@ -49,10 +57,7 @@ func (s *orgStore) PutHTTPMetrics(ctx context.Context, points []store.HTTPMetric
 			if err != nil {
 				return err
 			}
-			_, err = t.q.ExecContext(ctx, `INSERT INTO http_metrics(org_id,service_id,environment_id,node_id,router,at,last_sample,seconds,statuses)
-			VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(org_id,service_id,environment_id,at,node_id,router)
-			DO UPDATE SET last_sample=excluded.last_sample,seconds=excluded.seconds,statuses=excluded.statuses`,
-				s.org, p.ServiceID, p.EnvironmentID, p.NodeID, p.Router, ts(p.At), ts(p.LastSample), p.Seconds, string(b))
+			_, err = stmt.ExecContext(ctx, os.org, p.ServiceID, p.EnvironmentID, p.NodeID, p.Router, ts(p.At), ts(p.LastSample), p.Seconds, string(b))
 			if err != nil {
 				return mapErr(err, "HTTP metrics")
 			}

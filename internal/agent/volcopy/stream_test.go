@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -199,5 +200,137 @@ func TestMatchExcludePolynomialWorstCase(t *testing.T) {
 	}
 	if !MatchExclude("cache/sub/file.bin", []string{"cache/**"}) {
 		t.Fatal("cache/** must match descendants")
+	}
+}
+
+func naiveMatchExclude(entryPath string, globs []string) bool {
+	if len(globs) == 0 {
+		return false
+	}
+	entry := strings.TrimPrefix(path.Clean(entryPath), "./")
+	if entry == "" || entry == "." {
+		return false
+	}
+	base := path.Base(entry)
+	parts := strings.Split(entry, "/")
+	naiveMatchSegments := func(pat, segs []string) bool {
+		c := make([]string, 0, len(pat))
+		for _, p := range pat {
+			if p == "**" && len(c) > 0 && c[len(c)-1] == "**" {
+				continue
+			}
+			c = append(c, p)
+		}
+		trailing := len(c) > 0 && c[len(c)-1] == "**"
+		if trailing {
+			c = c[:len(c)-1]
+		}
+		n := len(segs)
+		prev := make([]bool, n+1)
+		curr := make([]bool, n+1)
+		prev[0] = true
+		for _, p := range c {
+			clear(curr)
+			if p == "**" {
+				matched := false
+				for j := 0; j <= n; j++ {
+					if prev[j] {
+						matched = true
+					}
+					curr[j] = matched
+				}
+			} else {
+				for j := 0; j < n; j++ {
+					if prev[j] && matchSegment(p, segs[j]) {
+						curr[j+1] = true
+					}
+				}
+			}
+			prev, curr = curr, prev
+		}
+		if trailing {
+			for j := 0; j < n; j++ {
+				if prev[j] {
+					return true
+				}
+			}
+			return false
+		}
+		return prev[n]
+	}
+	naiveMatchPath := func(pattern, name string) bool {
+		return naiveMatchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"))
+	}
+	for _, raw := range globs {
+		g := strings.TrimSuffix(strings.TrimPrefix(raw, "./"), "/")
+		if g == "" {
+			continue
+		}
+		if !strings.Contains(g, "/") {
+			if matchSegment(g, base) || naiveMatchPath(g, entry) {
+				return true
+			}
+			for _, seg := range parts {
+				if matchSegment(g, seg) {
+					return true
+				}
+			}
+			continue
+		}
+		if naiveMatchPath(g, entry) {
+			return true
+		}
+		for i := 1; i < len(parts); i++ {
+			prefix := strings.Join(parts[:i], "/")
+			if naiveMatchPath(g, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestMatchExcludeMatchesNaiveExhaustive(t *testing.T) {
+	globsList := [][]string{
+		{"*.tmp", "cache/**", "a/b", "logs/**/*.log", "**/node_modules/**", "thumbs/?/img_*.webp", "foo*", "**", "**/**"},
+		{"./cache/", "./a/b/", "x/**/y/**", "a/b/c", "*/bar", "a/*/c", "a/**/**/b"},
+		{"", "/", "./", "*", "a?c"},
+	}
+	paths := []string{
+		"", ".", "./", "./cache", "cache", "cache/", "cache/a", "cache/a/b",
+		"a", "a/b", "a/b/c", "a/b/c/d", "x/a/b", "x/y", "x/y/z", "x/m/n/y/z", "x/m/n/y",
+		"logs/a.log", "logs/2026/a.log", "logs/2026/a.log/sub",
+		"node_modules", "node_modules/a", "p/node_modules", "p/node_modules/a/b",
+		"thumbs/1/img_01.webp", "thumbs/12/img_01.webp", "thumbs/1/img_01.webp/x",
+		"foobar", "dir/foobar/x", "dir/a.tmp", "dir/a.tmp/sub",
+		"a//b", "./a/./b/c", "a/b/..", "a/x/c", "a/x/y/c", "abc", "ac", "z/bar/q",
+	}
+	for _, globs := range globsList {
+		for _, g := range globs {
+			single := []string{g}
+			for _, p := range paths {
+				got := MatchExclude(p, single)
+				want := naiveMatchExclude(p, single)
+				if got != want {
+					t.Errorf("MatchExclude(%q, %q) = %v, want %v", p, g, got, want)
+				}
+			}
+		}
+		for _, p := range paths {
+			got := MatchExclude(p, globs)
+			want := naiveMatchExclude(p, globs)
+			if got != want {
+				t.Errorf("MatchExclude(%q, %v) = %v, want %v", p, globs, got, want)
+			}
+		}
+	}
+	// Mutating caller's slice in place must never return stale cached results.
+	mut := []string{"*.tmp"}
+	if !MatchExclude("a.tmp", mut) || MatchExclude("a.log", mut) {
+		t.Fatal("initial match failed")
+	}
+	mut[0] = "*.log"
+	if MatchExclude("a.tmp", mut) || !MatchExclude("a.log", mut) {
+		t.Fatal("mutated glob slice used stale cache")
 	}
 }

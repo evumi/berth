@@ -2,11 +2,15 @@ package moeruntime
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moejs"
 )
 
 func TestExecute(t *testing.T) {
@@ -114,5 +118,40 @@ func TestNodeCount(t *testing.T) {
 		if err := countNodes(context.Background(), []byte(data), 5); err == nil {
 			t.Fatal("missing node limit")
 		}
+	}
+}
+
+func TestCompiledModCacheByteCap(t *testing.T) {
+	const capBytes = 100 << 10
+	c := newCompiledModCache(compiledModCacheMax, capBytes)
+	pad := strings.Repeat("a", 8<<10) // ~36 KiB estimated per entry
+	var keys [][32]byte
+	var sources []string
+	for i := range 10 {
+		src := fmt.Sprintf("export default function(){ return '%s-%d'; }", pad, i)
+		key := sha256.Sum256([]byte(src))
+		keys = append(keys, key)
+		sources = append(sources, src)
+		c.put(key, src, nil, moejs.Hook{})
+		if c.bytes > capBytes {
+			t.Fatalf("after put %d: cache bytes %d exceeded cap %d", i, c.bytes, capBytes)
+		}
+	}
+	if len(c.entries) >= 10 || len(c.entries) == 0 {
+		t.Fatalf("expected byte-cap eviction before 256 entries, got len=%d bytes=%d", len(c.entries), c.bytes)
+	}
+	if _, _, ok := c.get(keys[0], sources[0]); ok {
+		t.Fatal("oldest entry should have been evicted by byte cap")
+	}
+	if _, _, ok := c.get(keys[len(keys)-1], sources[len(sources)-1]); !ok {
+		t.Fatal("newest entry should remain cached")
+	}
+	// Oversized entry exceeding maxByte must not evict existing entries.
+	prevLen := len(c.entries)
+	huge := strings.Repeat("x", capBytes)
+	hugeKey := sha256.Sum256([]byte(huge))
+	c.put(hugeKey, huge, nil, moejs.Hook{})
+	if len(c.entries) != prevLen {
+		t.Fatalf("oversized entry should not evict existing entries: got %d, want %d", len(c.entries), prevLen)
 	}
 }

@@ -3,7 +3,6 @@ package docker
 import (
 	"archive/tar"
 	"bufio"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -660,7 +660,7 @@ func sanitizeTarStream(r io.Reader, w io.Writer, maxUncomp int64, entriesDone, b
 	tr := tar.NewReader(r)
 	tw := tar.NewWriter(w)
 	symlinks := map[string]bool{}
-	seenPaths := map[string]bool{}
+	seenDirs := map[string]bool{}
 	var totalBytes int64
 	entries := 0
 
@@ -680,12 +680,14 @@ func sanitizeTarStream(r io.Reader, w io.Writer, maxUncomp int64, entriesDone, b
 		if err != nil {
 			return err
 		}
-		// Reject any entry whose parent directory traverses a previously seen symlink.
+		// Reject any entry whose parent directory traverses a previously seen symlink,
+		// and record ancestor directories so symlink subtree conflicts are checked in O(1).
 		if clean != "." {
 			for anc := path.Dir(clean); anc != "." && anc != "/"; anc = path.Dir(anc) {
 				if symlinks[anc] {
 					return fmt.Errorf("snapshot tar entry %q traverses symlink directory %q", h.Name, anc)
 				}
+				seenDirs[anc] = true
 			}
 		}
 
@@ -711,7 +713,6 @@ func sanitizeTarStream(r io.Reader, w io.Writer, maxUncomp int64, entriesDone, b
 			}
 			outHdr.Typeflag = tar.TypeReg
 			outHdr.Size = h.Size
-			seenPaths[clean] = true
 			if err := tw.WriteHeader(outHdr); err != nil {
 				return fmt.Errorf("write snapshot tar header: %w", err)
 			}
@@ -726,7 +727,7 @@ func sanitizeTarStream(r io.Reader, w io.Writer, maxUncomp int64, entriesDone, b
 				}
 			}
 		case tar.TypeDir:
-			seenPaths[clean] = true
+			seenDirs[clean] = true
 			if err := tw.WriteHeader(outHdr); err != nil {
 				return fmt.Errorf("write snapshot tar header: %w", err)
 			}
@@ -734,15 +735,11 @@ func sanitizeTarStream(r io.Reader, w io.Writer, maxUncomp int64, entriesDone, b
 			if err := validateTarSymlinkTarget(clean, h.Linkname); err != nil {
 				return err
 			}
-			// Reject replacing an existing directory subtree with a symlink.
-			prefix := clean + "/"
-			for p := range seenPaths {
-				if strings.HasPrefix(p, prefix) {
-					return fmt.Errorf("snapshot tar symlink %q conflicts with existing path %q", clean, p)
-				}
+			// Reject replacing an existing directory subtree with a symlink in O(1).
+			if seenDirs[clean] {
+				return fmt.Errorf("snapshot tar symlink %q conflicts with existing directory subtree", clean)
 			}
 			symlinks[clean] = true
-			seenPaths[clean] = true
 			outHdr.Linkname = h.Linkname
 			if err := tw.WriteHeader(outHdr); err != nil {
 				return fmt.Errorf("write snapshot tar header: %w", err)
@@ -780,7 +777,7 @@ func sanitizeTarPath(name string, typeflag byte) (string, error) {
 	if strings.HasPrefix(name, "/") || path.IsAbs(name) {
 		return "", fmt.Errorf("snapshot tar absolute path %q is not allowed", name)
 	}
-	for _, seg := range strings.Split(name, "/") {
+	for seg := range strings.SplitSeq(name, "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("snapshot tar path traversal %q is not allowed", name)
 		}

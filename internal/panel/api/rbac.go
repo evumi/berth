@@ -74,17 +74,23 @@ func (s *server) loadOrgAccess(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		pms, err := s.d.Store.Org(m.OrgID).UserProjectMemberships(r.Context(), m.UserID)
-		if err != nil {
-			s.writeError(w, r, err)
-			return
-		}
-		proj := make(map[string]core.Role, len(pms))
-		for _, pm := range pms {
-			proj[pm.ProjectID] = core.NormalizeRole(pm.Role)
+		// Owners always hold RoleOwner across every project (core.EffectiveProjectRole), so
+		// per-project membership rows cannot change their access; skip the DB query.
+		isOwner := core.NormalizeRole(m.Role) == core.RoleOwner
+		var proj map[string]core.Role
+		if !isOwner {
+			pms, err := s.d.Store.Org(m.OrgID).UserProjectMemberships(r.Context(), m.UserID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			proj = make(map[string]core.Role, len(pms))
+			for _, pm := range pms {
+				proj[pm.ProjectID] = core.NormalizeRole(pm.Role)
+			}
 		}
 		if s.demoEnabled() && !s.isPlatformAdmin(r.Context(), m.UserID) {
-			restricted := core.NormalizeRole(m.Role) != core.RoleOwner &&
+			restricted := !isOwner &&
 				core.NormalizeAccessScope(m.AccessScope) == core.ScopeSelectedProjects
 			if ps, err := s.d.Store.Org(m.OrgID).Projects(r.Context()); err == nil {
 				for _, p := range ps {
@@ -92,6 +98,9 @@ func (s *server) loadOrgAccess(next http.Handler) http.Handler {
 						continue
 					}
 					if !restricted {
+						if proj == nil {
+							proj = map[string]core.Role{}
+						}
 						proj[p.ID] = core.RoleViewer
 					} else if _, ok := proj[p.ID]; ok {
 						proj[p.ID] = core.RoleViewer
@@ -142,7 +151,7 @@ func (s *server) effectiveProjectRoleForUser(ctx context.Context, orgID, project
 	}
 	var projRole core.Role
 	var hasGrant bool
-	if projectID != "" {
+	if projectID != "" && core.NormalizeRole(m.Role) != core.RoleOwner {
 		pm, err := s.d.Store.Org(orgID).ProjectMembership(ctx, projectID, userID)
 		if err == nil {
 			projRole, hasGrant = pm.Role, true

@@ -5,6 +5,10 @@ import "bytes"
 // DefaultMaxLine bounds how much a LineWriter buffers while waiting for a newline.
 const DefaultMaxLine = 64 << 10
 
+// lineWriterSlabSize batches immutable unredacted lines into a single backing slice so
+// callers that retain emitted slices (e.g. async gRPC send queues) never race with reuse.
+const lineWriterSlabSize = 16 << 10
+
 // LineWriter buffers written bytes into lines so that a secret split across two Write calls is
 // still redacted, and calls Emit with each redacted line (including its trailing '\n'). A line
 // longer than MaxLine is emitted in pieces; the cut never falls inside a match and enough bytes
@@ -26,16 +30,30 @@ func NewLineWriter(r *Redactor, emit func(line []byte)) *LineWriter {
 	return &LineWriter{R: r, Emit: emit, MaxLine: DefaultMaxLine}
 }
 
+func (w *LineWriter) appendBytes(p []byte) {
+	if len(w.buf)+len(p) > cap(w.buf) {
+		need := len(w.buf) + len(p)
+		alloc := need
+		if alloc < lineWriterSlabSize {
+			alloc = lineWriterSlabSize
+		}
+		nb := make([]byte, len(w.buf), alloc)
+		copy(nb, w.buf)
+		w.buf = nb
+	}
+	w.buf = append(w.buf, p...)
+}
+
 func (w *LineWriter) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
-			w.buf = append(w.buf, p...)
+			w.appendBytes(p)
 			w.spill()
 			break
 		}
-		w.buf = append(w.buf, p[:i+1]...)
+		w.appendBytes(p[:i+1])
 		p = p[i+1:]
 		w.emitAll()
 	}
@@ -79,7 +97,8 @@ func (w *LineWriter) spill() {
 				head = append(head, s)
 			}
 			w.Emit(apply(w.buf[:cut], head))
-			w.buf = append([]byte(nil), w.buf[cut:]...)
+			rem := copy(w.buf, w.buf[cut:])
+			w.buf = w.buf[:rem]
 			w.forced = forced
 			continue
 		}
@@ -90,7 +109,8 @@ func (w *LineWriter) spill() {
 			}
 		}
 		w.Emit(apply(w.buf[:cut], head))
-		w.buf = append([]byte(nil), w.buf[cut:]...)
+		rem := copy(w.buf, w.buf[cut:])
+		w.buf = w.buf[:rem]
 		w.forced = max(0, w.forced-cut)
 	}
 }
@@ -111,14 +131,28 @@ func (w *LineWriter) spans() []span {
 
 // emitAll emits the whole buffer redacted and empties it.
 func (w *LineWriter) emitAll() {
+	n := len(w.buf)
 	sp := w.spans()
+	w.forced = max(0, w.forced-n)
 	if len(sp) == 0 {
-		w.Emit(w.buf)
-	} else {
-		w.Emit(apply(w.buf, sp))
+		// Hand out an exclusive sub-slice and advance past it so retained slices stay immutable
+		// while the remaining slab capacity serves subsequent lines without per-line allocations.
+		line := w.buf[:n:n]
+		if cap(w.buf)-n > 0 && cap(w.buf) <= DefaultMaxLine {
+			w.buf = w.buf[n:n]
+		} else {
+			w.buf = nil
+		}
+		w.Emit(line)
+		return
 	}
-	w.forced = max(0, w.forced-len(w.buf))
-	w.buf = w.buf[:0:0]
+	out := apply(w.buf, sp)
+	if cap(w.buf) <= DefaultMaxLine {
+		w.buf = w.buf[:0]
+	} else {
+		w.buf = nil
+	}
+	w.Emit(out)
 }
 
 // Flush emits any buffered partial line.

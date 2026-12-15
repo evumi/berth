@@ -3,13 +3,16 @@ package deploy
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func deployChunk(s string) *agentpb.LogChunk {
@@ -198,5 +201,130 @@ func TestLinePrefixer(t *testing.T) {
 	}
 	if out.String() != "[a] one\n[a] two\n[a] three\n[a] four\n" {
 		t.Fatalf("%q", out.String())
+	}
+}
+
+type assertPersistedHook struct {
+	st     store.Store
+	mu     sync.Mutex
+	seen   strings.Builder
+	failed string
+}
+
+func (h *assertPersistedHook) PublishBuild(orgID, deploymentID string, chunk []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seen.Write(chunk)
+	stored, err := h.st.Org(orgID).BuildLog(context.Background(), deploymentID)
+	if err != nil {
+		if h.failed == "" {
+			h.failed = "BuildLog read error: " + err.Error()
+		}
+		return
+	}
+	wantPrefix := h.seen.String()
+	if !strings.HasPrefix(string(stored), wantPrefix) {
+		if h.failed == "" {
+			h.failed = "published bytes not yet persisted: stored=" + string(stored) + " wantPrefix=" + wantPrefix
+		}
+	}
+}
+
+func TestBuildLogPersistedBeforeHubPublish(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.service("svc_app", func(s *core.Service) {
+		s.Health.Path = "/healthz"
+	})
+	hook := &assertPersistedHook{st: e.st}
+	e.o.SetBuildLogHook(hook)
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetPull() != nil {
+			e.agents.emit(m.RequestId, deployChunk("layer 1\n"))
+			e.agents.emit(m.RequestId, deployChunk("layer 2\n"))
+			e.agents.emit(m.RequestId, eofChunk())
+		}
+		return nil, nil, false
+	})
+	d := e.queue("svc_app", nil)
+	e.wait(d.ID, core.DeployLive)
+
+	hook.mu.Lock()
+	failed := hook.failed
+	seen := hook.seen.String()
+	hook.mu.Unlock()
+	if failed != "" {
+		t.Fatal(failed)
+	}
+	if stored := storedLog(t, e, d.ID); stored != seen {
+		t.Fatalf("stored != published:\n--- stored ---\n%s\n--- published ---\n%s", stored, seen)
+	}
+}
+
+type statusCheckOrgStore struct {
+	store.OrgStore
+	onStatus func(next core.DeployStatus, logBefore string)
+}
+
+func (s *statusCheckOrgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, to core.DeployStatus, errMsg string, at time.Time) error {
+	if s.onStatus != nil {
+		b, _ := s.OrgStore.BuildLog(ctx, id)
+		s.onStatus(to, string(b))
+	}
+	return s.OrgStore.UpdateDeploymentStatus(ctx, id, from, to, errMsg, at)
+}
+
+func TestTerminalStatusFlushesLogsBeforeStatusUpdate(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t, 1)
+	e.service("svc_app", nil)
+
+	// 1. Live transition via r.to flushes buffered logs BEFORE UpdateDeploymentStatus(..., DeployLive).
+	dLive := &core.Deployment{ServiceID: "svc_app", EnvironmentID: e.env, Status: core.DeploySwitching}
+	if err := e.st.Org(e.org).CreateDeployment(ctx, dLive); err != nil {
+		t.Fatal(err)
+	}
+	var seenBeforeLive string
+	osLive := &statusCheckOrgStore{
+		OrgStore: e.st.Org(e.org),
+		onStatus: func(next core.DeployStatus, logBefore string) {
+			if next == core.DeployLive {
+				seenBeforeLive = logBefore
+			}
+		},
+	}
+	rLive := &run{o: e.o, os: osLive, dep: dLive, status: core.DeploySwitching, red: NewRedactor()}
+	rLive.appendLog(ctx, []byte("pre-live buffered line\n"))
+	if err := rLive.to(ctx, core.DeployLive, "Deployment is live."); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seenBeforeLive, "pre-live buffered line\n") {
+		t.Fatalf("logs were truncated when DeployLive was recorded: got %q", seenBeforeLive)
+	}
+	if after := storedLog(t, e, dLive.ID); !strings.Contains(after, "==> Live\nDeployment is live.\n") {
+		t.Fatalf("final live log missing Live banner: %q", after)
+	}
+
+	// 2. Failure transition via r.fail flushes buffered logs BEFORE UpdateDeploymentStatus(..., DeployFailed).
+	dFail := &core.Deployment{ServiceID: "svc_app", EnvironmentID: e.env, Status: core.DeployStarting}
+	if err := e.st.Org(e.org).CreateDeployment(ctx, dFail); err != nil {
+		t.Fatal(err)
+	}
+	var seenBeforeFail string
+	osFail := &statusCheckOrgStore{
+		OrgStore: e.st.Org(e.org),
+		onStatus: func(next core.DeployStatus, logBefore string) {
+			if next == core.DeployFailed {
+				seenBeforeFail = logBefore
+			}
+		},
+	}
+	rFail := &run{o: e.o, os: osFail, dep: dFail, status: core.DeployStarting, red: NewRedactor()}
+	rFail.appendLog(ctx, []byte("pre-fail buffered line\n"))
+	rFail.fail(errors.New("boom"))
+	if !strings.Contains(seenBeforeFail, "pre-fail buffered line\n") {
+		t.Fatalf("logs were truncated when DeployFailed was recorded: got %q", seenBeforeFail)
+	}
+	if after := storedLog(t, e, dFail.ID); !strings.Contains(after, "==> Failed\nBoom.\n") {
+		t.Fatalf("final failed log missing Failed banner: %q", after)
 	}
 }

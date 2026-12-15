@@ -361,3 +361,95 @@ func TestOnlyUnknownHostsAndACMEReachNext(t *testing.T) {
 		t.Fatalf("non-challenge path must not reach panel: %d", w.Code)
 	}
 }
+
+func TestBucketCacheInvalidateMaxStaleAndFailClosed(t *testing.T) {
+	h, st := fixture(t, "127.0.0.1:9000")
+	// Serve upstream responses in-memory via net.Pipe so the test needs no loopback sockets.
+	h.transport.DialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			buf := make([]byte, 4096)
+			_, _ = server.Read(buf)
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+		}()
+		return client, nil
+	}
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	h.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	// 1. Prime cache: bucket domain is served from upstream.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("primed status = %d, want 200", w.Code)
+	}
+
+	// 2. Delete domain and call Invalidate(): the VERY NEXT request must observe removal synchronously.
+	st.sys.domains = nil
+	h.Invalidate()
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != 299 {
+		t.Fatalf("after Invalidate() deleted domain still routed: status = %d, want 299 (Next)", w.Code)
+	}
+
+	// 3. Re-add domain, prime cache, then advance past hard max-stale (>10s) with domain deleted again:
+	// must reload synchronously without relying on Invalidate().
+	st.sys.domains = []core.Domain{{ID: "domain", OrgID: "org", ServiceID: "service", EnvironmentID: "env", Hostname: "files.example.com", StorageBucket: "public-bucket"}}
+	h.Invalidate()
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("re-added status = %d, want 200", w.Code)
+	}
+	st.sys.domains = nil
+	advance(bucketCacheMaxStale + time.Second)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != 299 {
+		t.Fatalf("after max-stale elapsed status = %d, want 299 (Next)", w.Code)
+	}
+
+	// 4. DB outage on synchronous reload (after max-stale or after Invalidate) must fail closed with 500.
+	st.sys.domains = []core.Domain{{ID: "domain", OrgID: "org", ServiceID: "service", EnvironmentID: "env", Hostname: "files.example.com", StorageBucket: "public-bucket"}}
+	h.Invalidate()
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("before outage status = %d, want 200", w.Code)
+	}
+
+	st.sys.err = errors.New("db offline")
+	// 4a. After explicit Invalidate()
+	h.Invalidate()
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("outage after Invalidate() status = %d, want 500", w.Code)
+	}
+	// 4b. After hard max-stale bound
+	st.sys.err = nil
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("recovered status = %d, want 200", w.Code)
+	}
+	st.sys.err = errors.New("db offline again")
+	advance(bucketCacheMaxStale + time.Second)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("outage after max-stale status = %d, want 500", w.Code)
+	}
+}

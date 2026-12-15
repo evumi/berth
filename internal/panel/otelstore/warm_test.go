@@ -198,3 +198,95 @@ func TestPausePruneProtectsTracesOnSizeCapAndQueryREDWithRetention(t *testing.T)
 		t.Fatalf("QueryREDWithRetention(14d) = res:%d req:%d, want res:86400 req:42", red.ResolutionSeconds, red.TotalRequests)
 	}
 }
+
+func TestSealedYearLateArrivalsPreservedInQueryRED1dAndErrors(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{
+		SealGrace: 24 * time.Hour,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dec31H10 := time.Date(2025, 12, 31, 10, 0, 0, 0, time.UTC)
+	dec31H22 := time.Date(2025, 12, 31, 22, 0, 0, 0, time.UTC)
+
+	// 1. Seed initial 2025-12-31 RED & error trace, then roll up + seal 2025.
+	if _, err := st.IngestBatch(ctx, "org_s", "sealedotel", "b1", []otelwire.REDBucket{{
+		OrgID: "org_s", ServiceID: "svc_api", EnvironmentID: "env_prod",
+		BucketUnix: dec31H10.Unix(), Operation: "GET /items",
+		Requests: 100, Errors: 2, DurationSumUS: 500_000, DurationMaxUS: 10_000, Hist: histFromUS(5000),
+	}}, []otelwire.TraceBundle{{
+		OrgID: "org_s", OrgSlug: "sealedotel", TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ServiceID: "svc_api", EnvironmentID: "env_prod", RootSpanName: "GET /items", Status: "error",
+		ErrorType: "TimeoutError", ErrorMessage: "db timeout",
+		StartedAtNS: dec31H10.UnixNano(), DurationUS: 5000, SpanCount: 1, ErrorSpanCount: 1,
+		Spans: []otelwire.SpanWire{{
+			SpanID: "1111111111111111", ServiceID: "svc_api", EnvironmentID: "env_prod",
+			Name: "GET /items", Kind: "server", StartUnixNS: dec31H10.UnixNano(), DurationUS: 5000, Status: "error",
+			StatusMessage: "db timeout",
+		}},
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RollupWarm(ctx, "org_s", "sealedotel", now); err != nil {
+		t.Fatal(err)
+	}
+	p2025 := filepath.Join(st.orgDir("sealedotel"), "stats-2025.db")
+	meta2025, err := telemetry.ReadShardMeta(ctx, p2025)
+	if err != nil || !meta2025.Sealed {
+		t.Fatalf("expected stats-2025.db sealed, meta=%+v err=%v", meta2025, err)
+	}
+
+	// 2. Late-arriving 2025-12-31 RED & error trace arrive while still inside hot retention.
+	if _, err := st.IngestBatch(ctx, "org_s", "sealedotel", "b2", []otelwire.REDBucket{{
+		OrgID: "org_s", ServiceID: "svc_api", EnvironmentID: "env_prod",
+		BucketUnix: dec31H22.Unix(), Operation: "GET /items",
+		Requests: 60, Errors: 3, DurationSumUS: 300_000, DurationMaxUS: 12_000, Hist: histFromUS(5000),
+	}}, []otelwire.TraceBundle{{
+		OrgID: "org_s", OrgSlug: "sealedotel", TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		ServiceID: "svc_api", EnvironmentID: "env_prod", RootSpanName: "GET /items", Status: "error",
+		ErrorType: "TimeoutError", ErrorMessage: "db timeout",
+		StartedAtNS: dec31H22.UnixNano(), DurationUS: 6000, SpanCount: 1, ErrorSpanCount: 1,
+		Spans: []otelwire.SpanWire{{
+			SpanID: "2222222222222222", ServiceID: "svc_api", EnvironmentID: "env_prod",
+			Name: "GET /items", Kind: "server", StartUnixNS: dec31H22.UnixNano(), DurationUS: 6000, Status: "error",
+			StatusMessage: "db timeout",
+		}},
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run RollupWarm twice: dirty markers for sealed 2025-12-31 must remain intact while in hot retention.
+	for range 2 {
+		if err := st.RollupWarm(ctx, "org_s", "sealedotel", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1d QueryRED (>30d window) MUST include late-arriving sealed-year RED counts (100 + 60 = 160).
+	sum, err := st.QueryRED(ctx, "org_s", "sealedotel", "svc_api", "env_prod", now.Add(-45*24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.ResolutionSeconds != 86400 || sum.TotalRequests != 160 || sum.TotalErrors != 5 {
+		t.Fatalf("QueryRED 1d lost sealed-year late arrival: res=%d req=%d err=%d (want 86400/160/5)",
+			sum.ResolutionSeconds, sum.TotalRequests, sum.TotalErrors)
+	}
+
+	// 3. Advance past hot retention (90d) and prune: dirty markers clear and QueryRED falls back to sealed warm 100.
+	now = time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := st.PruneOrgWithWarm(ctx, "org_s", "sealedotel", 90, 1095, 100<<20, now); err != nil {
+		t.Fatal(err)
+	}
+	sumAfter, err := st.QueryRED(ctx, "org_s", "sealedotel", "svc_api", "env_prod", now.Add(-180*24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumAfter.TotalRequests != 100 || sumAfter.TotalErrors != 2 {
+		t.Fatalf("QueryRED after hot expiry = req:%d err:%d (want warm fallback 100/2)", sumAfter.TotalRequests, sumAfter.TotalErrors)
+	}
+}

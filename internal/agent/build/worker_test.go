@@ -166,3 +166,44 @@ func TestEditableAppPreparationAndSelection(t *testing.T) {
 		t.Fatalf("app source retained: %v", err)
 	}
 }
+
+func TestWorkerBuildEnvCannotOverwriteBerthSecretsHash(t *testing.T) {
+	req := gitWorkerRequest()
+	req.BuildEnv = map[string]string{
+		"BERTH_SECRETS_HASH": "attacker-spoofed-value",
+		"NODE_ENV":           "production",
+	}
+	secrets := map[string][]byte{
+		"API_KEY":            []byte("secret-value-1"),
+		"BERTH_SECRETS_HASH": []byte("attacker-spoofed-value"),
+		"NODE_ENV":           []byte("production"),
+	}
+	orgKey := []byte("0123456789abcdef0123456789abcdef")
+
+	attrs := map[string]string{}
+	applyDockerfileBuildArgs(attrs, req, secrets, orgKey)
+
+	if attrs["build-arg:NODE_ENV"] != "production" {
+		t.Fatalf("missing build-arg:NODE_ENV: %+v", attrs)
+	}
+	gotHash := attrs["build-arg:BERTH_SECRETS_HASH"]
+	if gotHash == "" || gotHash == "attacker-spoofed-value" {
+		t.Fatalf("user BuildEnv overwrote BERTH_SECRETS_HASH: got %q", gotHash)
+	}
+	wantHash := secretsHash(orgKey, map[string]string{
+		"API_KEY":            "secret-value-1",
+		"BERTH_SECRETS_HASH": "attacker-spoofed-value",
+		"NODE_ENV":           "production",
+	})
+	if gotHash != wantHash {
+		t.Fatalf("BERTH_SECRETS_HASH = %q, want %q", gotHash, wantHash)
+	}
+
+	// Changing a secret must produce a different hash even when BuildEnv pins BERTH_SECRETS_HASH.
+	secrets["API_KEY"] = []byte("secret-value-2")
+	attrs2 := map[string]string{}
+	applyDockerfileBuildArgs(attrs2, req, secrets, orgKey)
+	if attrs2["build-arg:BERTH_SECRETS_HASH"] == gotHash {
+		t.Fatal("BERTH_SECRETS_HASH did not change when a build secret changed")
+	}
+}

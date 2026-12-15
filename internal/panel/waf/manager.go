@@ -576,20 +576,29 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		return out, nil
 	}
 	p.ClientIP = clientIP
+	st := routing.CachedStore(ctx, m.c.Store)
 	settings := map[[2]string]*core.WAFSettings{}
+	envs := map[[2]string]*core.Environment{}
+	repos := map[[3]string]*core.WAFRepo{}
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
 		}
-		os := m.c.Store.Org(d.OrgID)
-		env, err := os.Environment(ctx, d.EnvironmentID)
-		if errors.Is(err, core.ErrNotFound) {
-			continue
+		os := st.Org(d.OrgID)
+		ek := [2]string{d.OrgID, d.EnvironmentID}
+		env, seenEnv := envs[ek]
+		if !seenEnv {
+			env, err = os.Environment(ctx, d.EnvironmentID)
+			if errors.Is(err, core.ErrNotFound) {
+				envs[ek] = nil
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			envs[ek] = env
 		}
-		if err != nil {
-			return nil, err
-		}
-		if env.Status == core.EnvDeleted {
+		if env == nil || env.Status == core.EnvDeleted {
 			continue
 		}
 		key := [2]string{d.OrgID, env.ProjectID}
@@ -603,13 +612,19 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		}
 		var repo *core.WAFRepo
 		if s.AllowRepoConfig && !env.FromFork {
-			if live, e := os.LiveDeployment(ctx, d.ServiceID, env.ID); e == nil {
-				if b, e := os.DeploymentJobConfig(ctx, live.ID); e == nil {
-					var c berthjson.Config
-					if json.Unmarshal(b, &c) == nil {
-						repo = c.WAF
+			rk := [3]string{d.OrgID, d.ServiceID, env.ID}
+			var seenRepo bool
+			repo, seenRepo = repos[rk]
+			if !seenRepo {
+				if live, e := os.LiveDeployment(ctx, d.ServiceID, env.ID); e == nil {
+					if b, e := os.DeploymentJobConfig(ctx, live.ID); e == nil {
+						var c berthjson.Config
+						if json.Unmarshal(b, &c) == nil {
+							repo = c.WAF
+						}
 					}
 				}
+				repos[rk] = repo
 			}
 		}
 		profile := core.EffectiveWAF(p, *s, env.Kind, repo)
@@ -647,26 +662,35 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 	if err != nil || !n.Ingress {
 		return
 	}
+	type scopeKey struct{ org, svc, env string }
+	type scopeInfo struct {
+		projectID string
+		hosts     map[string]bool
+	}
+	scopes := make(map[scopeKey]*scopeInfo)
 	byOrg := map[string][]core.WAFEvent{}
+	now := time.Now().UTC()
 	for _, e := range es {
-		os := m.c.Store.Org(e.OrgID)
-		svc, err := os.Service(ctx, e.ServiceID)
-		if err != nil {
-			continue
+		sk := scopeKey{e.OrgID, e.ServiceID, e.EnvironmentID}
+		si, seen := scopes[sk]
+		if !seen {
+			os := m.c.Store.Org(e.OrgID)
+			svc, err := os.Service(ctx, e.ServiceID)
+			if err == nil {
+				env, err := os.Environment(ctx, e.EnvironmentID)
+				if err == nil && env.ProjectID == svc.ProjectID {
+					if domains, err := os.Domains(ctx, e.ServiceID, e.EnvironmentID); err == nil {
+						hosts := make(map[string]bool, len(domains))
+						for _, d := range domains {
+							hosts[d.Hostname] = true
+						}
+						si = &scopeInfo{projectID: svc.ProjectID, hosts: hosts}
+					}
+				}
+			}
+			scopes[sk] = si
 		}
-		env, err := os.Environment(ctx, e.EnvironmentID)
-		if err != nil || env.ProjectID != svc.ProjectID {
-			continue
-		}
-		domains, err := os.Domains(ctx, e.ServiceID, e.EnvironmentID)
-		if err != nil {
-			continue
-		}
-		owned := false
-		for _, d := range domains {
-			owned = owned || d.Hostname == e.Host
-		}
-		if !owned {
+		if si == nil || !si.hosts[e.Host] {
 			continue
 		}
 		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Host) > 253 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") {
@@ -676,12 +700,11 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 		// trusted: it is shown to users and must not overflow what they add up.
 		e.Count = min(max(e.Count, 0), maxEventCount)
 		e.NodeID = b.node
-		e.ProjectID = svc.ProjectID
+		e.ProjectID = si.projectID
 		// When it happened, as the node saw it, if that is plausible: events wait on the node
 		// while the panel is away (its upgrade, an agent restart), and stamping them on arrival
 		// would move them all to the moment the panel came back. A node clock that is off
 		// falls back to the arrival time.
-		now := time.Now().UTC()
 		if e.At.IsZero() || e.At.After(now.Add(time.Minute)) || e.At.Before(now.Add(-24*time.Hour)) {
 			e.At = now
 		} else {

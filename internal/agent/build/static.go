@@ -401,7 +401,14 @@ func (b *Builder) buildStaticWithBuildKit(
 		solve.Frontend = "dockerfile.v0"
 		solve.FrontendAttrs["filename"] = "Dockerfile"
 		if len(secrets) > 0 {
-			solve.FrontendAttrs["no-cache"] = ""
+			// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
+			// HMAC digest (never raw values) so install layers stay cached across code-only
+			// edits while install and build steps invalidate whenever any secret changes.
+			env := make(map[string]string, len(secrets))
+			for k, v := range secrets {
+				env[k] = string(v)
+			}
+			solve.FrontendAttrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
 		}
 
 	default:
@@ -566,27 +573,66 @@ func generateStaticCommandDockerfile(dir string, buildCmd []string, secretKeys [
 	}
 	baseImage := "node:22-alpine"
 	var install []string
+	var cacheMount string
+	var manifests []string
+	checkSimplePkgJSON := false
 	switch {
 	case fileExists("bun.lock") || fileExists("bun.lockb"):
 		baseImage = "oven/bun:1-alpine"
 		install = []string{"bun", "install", "--frozen-lockfile"}
+		cacheMount = " --mount=type=cache,target=/root/.bun/install/cache"
+		if fileExists("package.json") {
+			manifests = append(manifests, "package.json")
+			if fileExists("bun.lock") {
+				manifests = append(manifests, "bun.lock")
+			}
+			if fileExists("bun.lockb") {
+				manifests = append(manifests, "bun.lockb")
+			}
+			checkSimplePkgJSON = true
+		}
 	case fileExists("pnpm-lock.yaml"):
 		baseImage = "node:22-alpine"
 		install = []string{"pnpm", "install", "--frozen-lockfile"}
+		cacheMount = " --mount=type=cache,target=/root/.local/share/pnpm/store"
+		if fileExists("package.json") {
+			manifests = []string{"package.json", "pnpm-lock.yaml"}
+			checkSimplePkgJSON = true
+		}
 	case fileExists("yarn.lock"):
 		baseImage = "node:22-alpine"
 		install = []string{"yarn", "install", "--frozen-lockfile"}
+		cacheMount = " --mount=type=cache,target=/usr/local/share/.cache/yarn"
+		if fileExists("package.json") {
+			manifests = []string{"package.json", "yarn.lock"}
+			checkSimplePkgJSON = true
+		}
 	case fileExists("package-lock.json"):
 		baseImage = "node:22-alpine"
 		install = []string{"npm", "ci"}
+		cacheMount = " --mount=type=cache,target=/root/.npm"
+		if fileExists("package.json") {
+			manifests = []string{"package.json", "package-lock.json"}
+			checkSimplePkgJSON = true
+		}
 	case fileExists("package.json"):
 		baseImage = "node:22-alpine"
 		install = []string{"npm", "install"}
+		cacheMount = " --mount=type=cache,target=/root/.npm"
+		manifests = []string{"package.json"}
+		checkSimplePkgJSON = true
 	case fileExists("pyproject.toml") || fileExists("requirements.txt"):
 		baseImage = "python:3.12-alpine"
 		if fileExists("requirements.txt") {
-			install = []string{"pip", "install", "--no-cache-dir", "-r", "requirements.txt"}
+			install = []string{"pip", "install", "-r", "requirements.txt"}
+			cacheMount = " --mount=type=cache,target=/root/.cache/pip"
+			if !fileExists("pyproject.toml") && isSimpleRequirementsTxt(filepath.Join(dir, "requirements.txt")) {
+				manifests = []string{"requirements.txt"}
+			}
 		}
+	}
+	if checkSimplePkgJSON && (hasRepoInstallFiles(dir) || !isSimplePackageJSON(filepath.Join(dir, "package.json"))) {
+		manifests = nil
 	}
 
 	df.WriteString("# syntax=docker/dockerfile:1\n")
@@ -595,17 +641,142 @@ func generateStaticCommandDockerfile(dir string, buildCmd []string, secretKeys [
 	if fileExists("pnpm-lock.yaml") {
 		df.WriteString("RUN [\"corepack\", \"enable\"]\n")
 	}
-	df.WriteString("COPY . .\n")
 
 	var mounts strings.Builder
 	for _, k := range secretKeys {
 		fmt.Fprintf(&mounts, " --mount=type=secret,id=%s,env=%s", k, k)
 	}
-	if len(install) > 0 {
-		df.WriteString("RUN" + mounts.String() + " " + jsonArgv(install) + "\n")
+	if len(manifests) > 0 && len(install) > 0 {
+		df.WriteString("COPY " + strings.Join(manifests, " ") + " ./\n")
+		if len(secretKeys) > 0 {
+			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+		}
+		df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
+		df.WriteString("COPY . .\n")
+	} else {
+		df.WriteString("COPY . .\n")
+		if len(secretKeys) > 0 {
+			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+		}
+		if len(install) > 0 {
+			df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
+		}
 	}
 	df.WriteString("RUN" + mounts.String() + " " + jsonArgv(buildCmd) + "\n")
 	return df.String(), nil
+}
+
+// hasRepoInstallFiles reports whether dir contains package-manager config, workspace, or patch
+// files that must be present before running dependency install.
+func hasRepoInstallFiles(dir string) bool {
+	for _, name := range []string{
+		".npmrc",
+		"bunfig.toml",
+		".yarnrc",
+		".yarnrc.yml",
+		".yarn",
+		"pnpm-workspace.yaml",
+		".pnpmfile.cjs",
+		"patches",
+	} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSimpleRequirementsTxt reports whether requirements.txt can safely run pip install before
+// COPY . . (no -r/--requirement, -c/--constraint, -e/--editable, file:, or local relative paths).
+func isSimpleRequirementsTxt(p string) bool {
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+		return false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	for _, raw := range strings.Split(string(b), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Strip inline comments (pip treats whitespace + # as a comment).
+		if idx := strings.Index(line, " #"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if idx := strings.Index(line, "\t#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(line), "file:") {
+			return false
+		}
+		for _, tok := range strings.Fields(line) {
+			switch {
+			case tok == "-r", strings.HasPrefix(tok, "-r"),
+				tok == "--requirement", strings.HasPrefix(tok, "--requirement="),
+				tok == "-c", strings.HasPrefix(tok, "-c"),
+				tok == "--constraint", strings.HasPrefix(tok, "--constraint="),
+				tok == "-e", strings.HasPrefix(tok, "-e"),
+				tok == "--editable", strings.HasPrefix(tok, "--editable="),
+				tok == ".", tok == "..",
+				strings.HasPrefix(tok, "./"), strings.HasPrefix(tok, "../"),
+				strings.Contains(tok, "=./"), strings.Contains(tok, "=../"):
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isSimplePackageJSON reports whether package.json can safely install before copying the
+// rest of the repository (no workspaces, patches, lifecycle scripts, or local path deps).
+func isSimplePackageJSON(p string) bool {
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+		return false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	var pkg struct {
+		Workspaces          any            `json:"workspaces"`
+		PatchedDependencies map[string]any `json:"patchedDependencies"`
+		Pnpm                struct {
+			PatchedDependencies map[string]any `json:"patchedDependencies"`
+		} `json:"pnpm"`
+		Scripts              map[string]string `json:"scripts"`
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+		PeerDependencies     map[string]string `json:"peerDependencies"`
+	}
+	if err := json.Unmarshal(b, &pkg); err != nil {
+		return false
+	}
+	if pkg.Workspaces != nil || len(pkg.PatchedDependencies) > 0 || len(pkg.Pnpm.PatchedDependencies) > 0 {
+		return false
+	}
+	for _, hook := range []string{"preinstall", "install", "postinstall", "prepare"} {
+		if pkg.Scripts[hook] != "" {
+			return false
+		}
+	}
+	for _, deps := range []map[string]string{pkg.Dependencies, pkg.DevDependencies, pkg.OptionalDependencies, pkg.PeerDependencies} {
+		for _, spec := range deps {
+			for _, prefix := range []string{"file:", "link:", "workspace:", "portal:", "./", "../"} {
+				if strings.HasPrefix(spec, prefix) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func jsonArgv(argv []string) string {

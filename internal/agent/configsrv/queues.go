@@ -60,6 +60,33 @@ type qEntry struct {
 // ready reports whether the Valkey can be reached at all (it may not be running yet).
 func (q *qEntry) ready() bool { return q.backend != "" || q.redis != nil }
 
+// same reports whether open pooled Valkey connections for this queue entry may stay.
+func (a *qEntry) same(b *qEntry) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.user != b.user || a.password != b.password || a.namespace != b.namespace || a.cellRegion != b.cellRegion {
+		return false
+	}
+	ac, bc := a.allCells(), b.allCells()
+	if len(ac) != len(bc) {
+		return false
+	}
+	for i := range ac {
+		if ac[i].region != bc[i].region || (ac[i].redis == nil) != (bc[i].redis == nil) {
+			return false
+		}
+		if ac[i].redis != nil {
+			if !ac[i].redis.sameMembers(bc[i].redis) {
+				return false
+			}
+		} else if ac[i].backend != bc[i].backend {
+			return false
+		}
+	}
+	return true
+}
+
 type qdef struct {
 	queues.Def
 	consumer string // push: service id
@@ -163,10 +190,19 @@ func validateQueues(e *agentpb.EnvConfig) error {
 
 // ---- Valkey connections ----
 
-// pool keeps a few authenticated connections per (backend, user).
+// poolKey identifies an authenticated Valkey connection pool bucket. Held in memory only;
+// never logged or formatted into error messages.
+type poolKey struct {
+	backend  string
+	user     string
+	password string
+}
+
+// pool keeps a few authenticated connections per (backend, user, password).
 type pool struct {
 	mu   sync.Mutex
-	idle map[string][]idleConn // oldest first
+	gen  uint64
+	idle map[poolKey][]idleConn // oldest first
 	dial func(ctx context.Context, addr string) (*valkey.Conn, error)
 	now  func() time.Time // nil: time.Now
 }
@@ -193,11 +229,12 @@ func (p *pool) clock() time.Time {
 	return time.Now()
 }
 
-// get returns a connection and whether it came from the pool.
-func (p *pool) get(ctx context.Context, backend, user, password string) (*valkey.Conn, bool, error) {
-	k := backend + "|" + user
+// get returns a connection, whether it came from the pool, and the pool generation at checkout.
+func (p *pool) get(ctx context.Context, backend, user, password string) (*valkey.Conn, bool, uint64, error) {
+	k := poolKey{backend: backend, user: user, password: password}
 	for {
 		p.mu.Lock()
+		gen := p.gen
 		l := p.idle[k]
 		now := p.clock()
 		for len(l) > 0 && now.Sub(l[0].since) > poolMaxIdle {
@@ -217,22 +254,25 @@ func (p *pool) get(ctx context.Context, backend, user, password string) (*valkey
 			continue
 		}
 		ic.c.Reset(ctx)
-		return ic.c, true, nil
+		return ic.c, true, gen, nil
 	}
-	c, err := p.fresh(ctx, backend, user, password)
-	return c, false, err
+	c, gen, err := p.fresh(ctx, backend, user, password)
+	return c, false, gen, err
 }
 
-func (p *pool) fresh(ctx context.Context, backend, user, password string) (*valkey.Conn, error) {
+func (p *pool) fresh(ctx context.Context, backend, user, password string) (*valkey.Conn, uint64, error) {
+	p.mu.Lock()
+	gen := p.gen
+	p.mu.Unlock()
 	c, err := p.dial(ctx, backend)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := c.Auth(user, password); err != nil {
 		_ = c.Close()
-		return nil, err
+		return nil, 0, err
 	}
-	return c, nil
+	return c, gen, nil
 }
 
 // ping checks an idle connection within ctx's deadline, else poolPingLimit.
@@ -247,12 +287,16 @@ func ping(ctx context.Context, c *valkey.Conn) bool {
 	return err == nil && r.GetError() == "" && string(r.GetStr()) == "PONG"
 }
 
-func (p *pool) put(backend, user string, c *valkey.Conn) {
-	k := backend + "|" + user
+func (p *pool) put(backend, user, password string, gen uint64, c *valkey.Conn) {
+	k := poolKey{backend: backend, user: user, password: password}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if gen != p.gen {
+		_ = c.Close()
+		return
+	}
 	if p.idle == nil {
-		p.idle = map[string][]idleConn{}
+		p.idle = map[poolKey][]idleConn{}
 	}
 	if len(p.idle[k]) >= poolIdle {
 		_ = c.Close()
@@ -263,14 +307,16 @@ func (p *pool) put(backend, user string, c *valkey.Conn) {
 
 // dropBackend closes the idle connections to a member that stopped being the master.
 func (p *pool) dropBackend(a netip.AddrPort) {
-	prefix := a.String() + "|"
-	p.drop(func(k string) bool { return !strings.HasPrefix(k, prefix) })
+	addr := a.String()
+	p.drop(func(k poolKey) bool { return k.backend != addr })
 }
 
-// drop closes the idle connections of entries that are gone or changed.
-func (p *pool) drop(keep func(k string) bool) {
+// drop closes the idle connections of entries that are gone or changed and bumps gen so any
+// connection checked out beforehand is closed on put instead of re-pooled.
+func (p *pool) drop(keep func(k poolKey) bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.gen++
 	for k, l := range p.idle {
 		if keep(k) {
 			continue
@@ -321,7 +367,7 @@ func (x cellExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.Valkey
 		}
 		backend = a.String()
 	}
-	c, reused, err := p.get(ctx, backend, x.q.user, x.q.password)
+	c, reused, gen, err := p.get(ctx, backend, x.q.user, x.q.password)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +378,7 @@ func (x cellExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.Valkey
 	// covers the usual stale case.
 	if err != nil && reused && errors.Is(err, valkey.ErrNotSent) {
 		_ = c.Close()
-		if c, err = p.fresh(ctx, backend, x.q.user, x.q.password); err != nil {
+		if c, gen, err = p.fresh(ctx, backend, x.q.user, x.q.password); err != nil {
 			return nil, err
 		}
 		r, err = c.Pipeline(cmds)
@@ -347,7 +393,7 @@ func (x cellExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.Valkey
 			return r, nil
 		}
 	}
-	p.put(backend, x.q.user, c)
+	p.put(backend, x.q.user, x.q.password, gen, c)
 	return r, nil
 }
 
@@ -650,7 +696,7 @@ func (s *Server) publish(ctx context.Context, ex queues.Execer, q *qEntry, d qde
 	for _, p := range published {
 		out = append(out, sent{ID: p.ID, Deduplicated: p.Deduplicated})
 	}
-	s.wake()
+	s.wakeQueue(q.env, d.Name)
 	return out, nil
 }
 
@@ -868,7 +914,7 @@ func (s *Server) serveAlarms(w http.ResponseWriter, r *http.Request) {
 			engineErr(w, err)
 			return
 		}
-		s.wake()
+		s.wakeQueue(q.env, queues.AlarmQueue)
 		writeQJSON(w, http.StatusOK, map[string]any{"key": key, "scheduled_time": at.UnixMilli(), "replaced": replaced})
 	case http.MethodGet:
 		a, err := queues.GetAlarm(ctx, ex, d, key)

@@ -476,24 +476,14 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 	if cutoffSec > wm {
 		cutoffSec = wm
 	}
-	var maxDeletedNS int64
+	var capBoundSec int64
 	if pausePrune {
 		if coldWatermarkSec <= 0 {
 			return nil
 		}
-		capBoundSec := min(wm, coldWatermarkSec)
+		capBoundSec = min(wm, coldWatermarkSec)
 		if cutoffSec > capBoundSec {
 			cutoffSec = capBoundSec
-		}
-		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events
-			WHERE at < ?
-			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
-			cutoffSec*1e9, capBoundSec*1e9).Scan(&maxDeletedNS)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events
-			WHERE at < ?
-			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
-			cutoffSec*1e9, capBoundSec*1e9); err != nil {
-			return err
 		}
 	} else {
 		if coldWatermarkSec > 0 && cutoffSec > coldWatermarkSec {
@@ -501,16 +491,29 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 		}
 		// Bound the 100k row cap to already-rolled days (< wm) so unrolled current-day events
 		// are never dropped before rollupWAFDailyLocked summarizes them.
-		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events
-			WHERE at < ?
-			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
-			cutoffSec*1e9, wm*1e9).Scan(&maxDeletedNS)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events
-			WHERE at < ?
-			   OR (at < ? AND id IN (SELECT id FROM waf_events ORDER BY id DESC LIMIT -1 OFFSET 100000))`,
-			cutoffSec*1e9, wm*1e9); err != nil {
+		capBoundSec = wm
+	}
+
+	var maxDeletedNS int64
+	// 1. Delete age-expired rows using idx_waf_events_at directly.
+	_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE at < ?`, cutoffSec*1e9).Scan(&maxDeletedNS)
+	if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ?`, cutoffSec*1e9); err != nil {
+		return err
+	}
+	// 2. Enforce the 100k row cap with a single LIMIT 1 OFFSET 100000 lookup on the PK index
+	// instead of scanning OFFSET 100000 twice and materializing an IN (...) subquery.
+	var capCutoffID string
+	if err := hdb.QueryRowContext(ctx, `SELECT id FROM waf_events ORDER BY id DESC LIMIT 1 OFFSET 100000`).Scan(&capCutoffID); err == nil {
+		var capMaxNS int64
+		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9).Scan(&capMaxNS)
+		if capMaxNS > maxDeletedNS {
+			maxDeletedNS = capMaxNS
+		}
+		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9); err != nil {
 			return err
 		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	prunedSec := cutoffSec
 	if maxDeletedNS > 0 && maxDeletedNS/1e9+1 > prunedSec {

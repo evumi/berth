@@ -24,6 +24,12 @@ type responseWAF interface {
 	Release(context.Context, wafwire.Release)
 }
 
+// asyncWAFReleaser is an optional capability implemented by *wafplugin.Manager so releasing a
+// kept response transaction on cache hits or early redirects does not block the client response.
+type asyncWAFReleaser interface {
+	ReleaseAsync(wafwire.Release, time.Duration, func()) bool
+}
+
 // wafCapacityReporter is an optional capability: how many concurrent inspections the running
 // plugin can accept. Implemented by *wafplugin.Manager; edge falls back to its own default
 // (wafCapacity) when the configured WAF does not report one (tests, other implementations).
@@ -273,13 +279,17 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFUnavailable, RequestID: rid})
 		return false
 	}
-	clientIP, trustedCF := resolveClientIP(r, &e.wafIP)
+	clientAddr, trustedCF := resolveAddr(r, &e.wafIP)
+	clientIP := ""
+	if clientAddr.IsValid() {
+		clientIP = clientAddr.String()
+	}
 	// Custom rules come first: before the body is buffered, before an inspection slot is taken,
 	// and before the plugin is even asked, so they hold when it is down (fail-open) and a
 	// blocked request costs the engine nothing.
 	var ruleCodes []int
 	if e.rules != nil {
-		res := s.evalWAFRules(r, e, clientIP)
+		res := s.evalWAFRules(r, e, clientAddr)
 		ruleCodes = res.codes
 		if res.blocked {
 			s.wafRuleEvent(r, e, rid, clientIP, "block", ruleCodes, nil)
@@ -295,48 +305,43 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if s.cfg.WAF == nil {
 		return unavailable()
 	}
-	// Two bounds. Buffering body prefixes is bounded by memory, with room for slow uploads: a
-	// client that trickles its body holds a buffer, never an inspection slot. Inspection is
-	// bounded by the engine's slots and admitted only once the body is here (below), so two
-	// slow uploads cannot leave every other request of the node uninspected.
-	if s.wafBuffering.Add(1) > wafBufferingMax {
-		s.wafBuffering.Add(-1)
-		return unavailable()
-	}
-	buffering := true
-	doneBuffering := func() {
-		if buffering {
-			buffering = false
-			s.wafBuffering.Add(-1)
-		}
-	}
-	defer doneBuffering()
 	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
 		r.Header.Del("CF-Connecting-IP")
+		invalidateClientIPCache(r)
 	}
-	req := wafwire.Request{ProfileID: p.ID, RequestID: rid, Method: r.Method, URI: r.URL.RequestURI(), Protocol: r.Proto, Host: r.Host, ClientIP: clientIP, Headers: r.Header.Clone()}
+	hdrs := r.Header.Clone()
 	// The WAF has no reason to see gate credentials, share tokens, or sandbox preview tokens.
-	clean := r.Clone(r.Context())
-	clean.Header = req.Headers
-	stripGateCookies(clean)
-	stripSandboxTokenHeader(req.Headers)
-	stripSandboxAuthHeader(req.Headers, e)
-	req.URI = r.URL.EscapedPath()
+	stripGateCookiesHeader(hdrs)
+	stripSandboxTokenHeader(hdrs)
+	stripSandboxAuthHeader(hdrs, e)
+	uri := r.URL.EscapedPath()
 	if query := cutTokenParams(r.URL.RawQuery); query != "" {
-		req.URI += "?" + query
+		uri += "?" + query
 	}
-	var saved []byte
-	if r.Body != nil && p.BodyLimitKB > 0 {
+	req := wafwire.Request{ProfileID: p.ID, RequestID: rid, Method: r.Method, URI: uri, Protocol: r.Proto, Host: r.Host, ClientIP: clientIP, Headers: hdrs}
+	// Only acquire a body-buffering slot and touch read deadlines when the request actually
+	// carries a body: GET/HEAD/empty requests use http.NoBody, and leaving r.Body untouched
+	// preserves pool.go's failover retry eligibility while avoiding two deadline syscalls.
+	if r.Body != nil && r.Body != http.NoBody && p.BodyLimitKB > 0 {
+		// Two bounds. Buffering body prefixes is bounded by memory, with room for slow uploads: a
+		// client that trickles its body holds a buffer, never an inspection slot. Inspection is
+		// bounded by the engine's slots and admitted only once the body is here (below), so two
+		// slow uploads cannot leave every other request of the node uninspected.
+		if s.wafBuffering.Add(1) > wafBufferingMax {
+			s.wafBuffering.Add(-1)
+			return unavailable()
+		}
 		// Buffering the body prefix gets its own generous, bounded deadline so a slow upload
 		// cannot hold the buffer forever, but also cannot eat into the inspection timeout below:
 		// the two are unrelated budgets. A failed deadline setup is handled safely.
 		controller := http.NewResponseController(w)
 		if err := controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			s.wafBuffering.Add(-1)
 			return unavailable()
 		}
-		var err error
-		saved, err = io.ReadAll(io.LimitReader(r.Body, int64(p.BodyLimitKB*1024)+1))
+		saved, err := io.ReadAll(io.LimitReader(r.Body, int64(p.BodyLimitKB*1024)+1))
 		_ = controller.SetReadDeadline(time.Time{})
+		s.wafBuffering.Add(-1)
 		original := r.Body
 		r.Body = &replayedBody{Reader: io.MultiReader(bytes.NewReader(saved), original), Closer: original}
 		if err != nil {
@@ -346,7 +351,6 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		req.Truncated = len(saved) > p.BodyLimitKB*1024
 		req.Body = saved[:min(len(saved), p.BodyLimitKB*1024)]
 	}
-	doneBuffering()
 	// The inspection timeout starts only now, so it budgets the slot wait + engine call alone
 	// rather than however long the client took to upload the body prefix above. Inspecting a
 	// body takes time in proportion to its size, so the configured timeout is the budget of a
@@ -423,10 +427,10 @@ func (s *Server) countWAFRuleHit(action string) {
 }
 
 // evalWAFRules runs the host's custom rules against the request.
-func (s *Server) evalWAFRules(r *http.Request, e *hostEntry, clientIP string) wafRuleResult {
+func (s *Server) evalWAFRules(r *http.Request, e *hostEntry, clientAddr netip.Addr) wafRuleResult {
 	q := wafRuleRequest{method: r.Method, userAgent: r.UserAgent(), rawPath: r.URL.EscapedPath()}
-	if a, err := netip.ParseAddr(clientIP); err == nil {
-		q.ip = a.Unmap()
+	if clientAddr.IsValid() {
+		q.ip = clientAddr.Unmap()
 	}
 	if e.rules.needsCountry && q.ip.IsValid() && s.cfg.Geo != nil {
 		q.country = s.cfg.Geo.Country(q.ip)
@@ -504,12 +508,21 @@ func (s *Server) prepareWAFResponse(r *http.Request, e *hostEntry) (*http.Reques
 		// phase was at capacity, or the request inspection did not get that far) and one the
 		// engine ended with its response inspection need no call. This runs before the
 		// response headers go out, so a call that is not needed is one the client waits for.
-		if inspector, ok := s.cfg.WAF.(responseWAF); ok && state.held && !state.taken {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.TimeoutMS)*time.Millisecond)
-			defer cancel()
-			inspector.Release(ctx, wafwire.Release{Transaction: state.token, ProfileID: p.ID})
-		}
 		if state.held {
+			if !state.taken {
+				rel := wafwire.Release{Transaction: state.token, ProfileID: p.ID}
+				timeout := time.Duration(p.TimeoutMS) * time.Millisecond
+				if ar, ok := s.cfg.WAF.(asyncWAFReleaser); ok {
+					if ar.ReleaseAsync(rel, timeout, func() { s.wafResponseHeld.Add(-1) }) {
+						return
+					}
+				}
+				if inspector, ok := s.cfg.WAF.(responseWAF); ok {
+					ctx, cancel := context.WithTimeout(context.Background(), timeout)
+					defer cancel()
+					inspector.Release(ctx, rel)
+				}
+			}
 			s.wafResponseHeld.Add(-1)
 		}
 	}

@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
 
@@ -408,5 +411,213 @@ func TestManagerSandboxIPv6BridgeFailureDisablesSandboxIsolation(t *testing.T) {
 	// Tenant isolation (IPv4-only berth-env_a) still stayed separate, and bsx-egress never entered BERTH-ISO-*.
 	if strings.Contains(string(fe6Fail.stdin["iptables-restore"]), "-i bsx-egress -j BERTH-ISO-") {
 		t.Fatalf("sandbox bridge entered tenant BERTH-ISO-*:\n%s", fe6Fail.stdin["iptables-restore"])
+	}
+}
+
+func TestIsolatorSkipsUnchangedRulesAndInvalidatesOnError(t *testing.T) {
+	ctx := context.Background()
+	fe := &fakeExec{}
+	iso := &Isolator{Exec: fe}
+	in := ruleInput()
+
+	if v6err, err := iso.Apply(ctx, in); err != nil || v6err != nil {
+		t.Fatalf("first Apply: err=%v v6err=%v", err, v6err)
+	}
+	firstCalls := len(fe.calls)
+	if firstCalls == 0 {
+		t.Fatal("expected iptables calls on first Apply")
+	}
+
+	// Second Apply with identical input must spawn zero subprocesses.
+	fe.calls = nil
+	if v6err, err := iso.Apply(ctx, in); err != nil || v6err != nil {
+		t.Fatalf("second Apply: err=%v v6err=%v", err, v6err)
+	}
+	if len(fe.calls) != 0 {
+		t.Fatalf("expected 0 subprocesses on unchanged Apply, got %d: %v", len(fe.calls), fe.calls)
+	}
+
+	// IPv4-only change must apply IPv4 and skip IPv6.
+	in.SandboxBlockedFwdIPs = []netip.Addr{netip.MustParseAddr("172.30.0.10")}
+	fe.calls = nil
+	if v6err, err := iso.Apply(ctx, in); err != nil || v6err != nil {
+		t.Fatalf("v4-only Apply: err=%v v6err=%v", err, v6err)
+	}
+	for _, c := range fe.calls {
+		if strings.HasPrefix(c, "ip6tables") {
+			t.Fatalf("unexpected ip6tables call on IPv4-only change: %s", c)
+		}
+	}
+	if len(fe.calls) == 0 {
+		t.Fatal("expected iptables calls on IPv4 change")
+	}
+
+	// Failure invalidates cache so retrying the same changed ruleset runs again.
+	in.SandboxBlockedFwdIPs = append(in.SandboxBlockedFwdIPs, netip.MustParseAddr("172.30.0.11"))
+	fe.fail = func(c string) bool { return strings.HasPrefix(c, "iptables-restore") }
+	fe.calls = nil
+	if _, err := iso.Apply(ctx, in); err == nil {
+		t.Fatal("expected failure when iptables-restore fails")
+	}
+	fe.fail = nil
+	fe.calls = nil
+	if v6err, err := iso.Apply(ctx, in); err != nil || v6err != nil {
+		t.Fatalf("retry Apply: err=%v v6err=%v", err, v6err)
+	}
+	if len(fe.calls) == 0 {
+		t.Fatal("expected iptables calls on retry after failure")
+	}
+
+	// Invalidate forces re-apply even when rules are unchanged.
+	iso.Invalidate()
+	fe.calls = nil
+	if v6err, err := iso.Apply(ctx, in); err != nil || v6err != nil {
+		t.Fatalf("post-Invalidate Apply: err=%v v6err=%v", err, v6err)
+	}
+	if len(fe.calls) != firstCalls {
+		t.Fatalf("post-Invalidate calls = %d, want %d", len(fe.calls), firstCalls)
+	}
+}
+
+func TestSandboxFirewallUpdateUsesRulesOnlyNotFullReconcile(t *testing.T) {
+	ctx := context.Background()
+	fd := newFakeDocker("berth-env_a")
+	fe := &fakeExec{}
+	m := New(Config{
+		Docker:    fd,
+		Isolator:  &Isolator{Exec: fe},
+		Log:       quiet(),
+		HostAddrs: hosts,
+	})
+	m.Init(ctx)
+	fd.takeOps()
+	fd.mu.Lock()
+	fd.listN = 0
+	fd.listHook = func(call int) error { return nil }
+	fd.mu.Unlock()
+
+	if err := m.SetSandboxBlockedFwdIPs(ctx, "sbx_fast", []netip.Addr{netip.MustParseAddr("172.30.0.42")}); err != nil {
+		t.Fatal(err)
+	}
+	// rulesLocked calls ListProxies once (inside isolateLocked), unlike reconcileLocked (twice).
+	fd.mu.Lock()
+	calls := fd.listN
+	fd.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("ListProxies calls = %d, want 1 (rules-only path)", calls)
+	}
+	if ops := fd.takeOps(); ops != "" {
+		t.Fatalf("unexpected container ops on sandbox IP update: %s", ops)
+	}
+	if !strings.Contains(string(fe.stdin["iptables-restore"]), "-A BERTH-SBX-FWD -i bsx-+ -s 172.30.0.42/32 -j DROP") {
+		t.Fatalf("sandbox IP rule not written:\n%s", fe.stdin["iptables-restore"])
+	}
+}
+
+func TestProbeIngressRunsConcurrentlyBounded(t *testing.T) {
+	ctx := context.Background()
+	h, _ := ingressHarness(t)
+	cert, key := ingressCert(t, "acme.db.example.com", time.Now().Add(time.Hour))
+
+	var listeners []*agentpb.DBIngressListener
+	for i := range 12 {
+		listeners = append(listeners, pgListener(fmt.Sprintf("svc_%02d", i), int32(25500+i), cert, key))
+	}
+	var cur, peak atomic.Int32
+	h.m.mu.Lock()
+	h.m.ingress.probeFn = func(ctx context.Context, _ string, _ *agentpb.DBIngressListener) error {
+		n := cur.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		cur.Add(-1)
+		return nil
+	}
+	h.m.mu.Unlock()
+
+	if _, err := h.m.ApplyDBIngress(ctx, &agentpb.ApplyDBIngress{Version: "1", Listeners: listeners}); err != nil {
+		t.Fatal(err)
+	}
+	h.m.ProbeIngress(ctx)
+
+	if p := peak.Load(); p < 2 || p > maxIngressProbeConcurrency {
+		t.Fatalf("peak concurrency = %d, want in [2, %d]", p, maxIngressProbeConcurrency)
+	}
+	st := h.m.DBIngressStatus()
+	if len(st.GetListeners()) != 12 {
+		t.Fatalf("status listeners = %d, want 12", len(st.GetListeners()))
+	}
+	for _, l := range st.GetListeners() {
+		if l.GetState() != IngressServing {
+			t.Fatalf("listener %s state = %s, want %s", l.GetId(), l.GetState(), IngressServing)
+		}
+	}
+}
+
+func TestManagerRunInvalidatesIsolatorHashOnPeriodicTick(t *testing.T) {
+	ctx := context.Background()
+	fd := newFakeDocker("berth-env_a")
+	fe := &fakeExec{}
+	iso := &Isolator{Exec: fe}
+	m := New(Config{
+		Docker:    fd,
+		Isolator:  iso,
+		Log:       quiet(),
+		HostAddrs: hosts,
+	})
+	m.Init(ctx)
+
+	// Event-driven Refresh with unchanged state still skips iptables subprocesses via cached hash.
+	fe.mu.Lock()
+	fe.calls = nil
+	fe.mu.Unlock()
+	if err := m.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	fe.mu.Lock()
+	refreshCalls := len(fe.calls)
+	fe.mu.Unlock()
+	if refreshCalls != 0 {
+		t.Fatalf("Refresh with unchanged rules spawned %d iptables calls, want 0", refreshCalls)
+	}
+
+	// Periodic Manager.Run tick must invalidate the isolator hash and re-apply iptables rules
+	// so external firewall flushes / Docker restarts always self-heal.
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(runCtx, 5*time.Millisecond)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var gotV4, gotV6 bool
+	for time.Now().Before(deadline) {
+		fe.mu.Lock()
+		for _, c := range fe.calls {
+			if strings.HasPrefix(c, "iptables-restore") {
+				gotV4 = true
+			}
+			if strings.HasPrefix(c, "ip6tables-restore") {
+				gotV6 = true
+			}
+		}
+		fe.mu.Unlock()
+		if gotV4 && gotV6 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !gotV4 || !gotV6 {
+		fe.mu.Lock()
+		calls := append([]string(nil), fe.calls...)
+		fe.mu.Unlock()
+		t.Fatalf("periodic Run tick did not re-apply iptables (v4=%t v6=%t): calls=%v", gotV4, gotV6, calls)
 	}
 }

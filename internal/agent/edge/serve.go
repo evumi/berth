@@ -159,6 +159,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if e.static == nil || e.waf != nil || e.script != nil || e.geo != nil {
+		r = withClientIPCache(r)
+	}
 	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host, rid)
 	defer finishTraffic()
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
@@ -668,9 +671,8 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 	inject := (e.toolbar != nil || e.analytics != nil) && wantsHTML(r) && (r.Method == http.MethodGet)
 	protected := e.cfg.GetProtected()
 	rp := &httputil.ReverseProxy{
-		Transport:     &poolTransport{base: s.tr, now: s.cfg.Now},
-		BufferPool:    s.proxyPool,
-		FlushInterval: -1,
+		Transport:  &poolTransport{base: s.tr, now: s.cfg.Now},
+		BufferPool: s.proxyPool,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			out := pr.Out
 			if e.storage != nil {
@@ -723,9 +725,11 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 				e.storage.shapeResponse(resp)
 			}
 			stripBerthTiming(resp.Header)
-			if t, _ := resp.Request.Context().Value(upstreamTimingKey{}).(*upstreamTiming); t != nil {
-				if v := t.entry(); v != "" {
-					resp.Header.Add("Server-Timing", v)
+			if resp.Request != nil {
+				if t, _ := resp.Request.Context().Value(upstreamTimingKey{}).(*upstreamTiming); t != nil {
+					if v := t.entry(); v != "" {
+						resp.Header.Add("Server-Timing", v)
+					}
 				}
 			}
 			if protected {
@@ -797,32 +801,41 @@ func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) 
 // clientIP resolves the visitor's address (see setClientHeaders); cloudflare reports that it
 // came from a verified Cloudflare peer. ok is false when there is none to report.
 func (s *Server) clientIP(r *http.Request, e *hostEntry) (client netip.Addr, cloudflare, ok bool) {
-	addr, parsed := remoteAddr(r)
-	chain := ""
-	if parsed {
-		chain = xForwardedFor(r.Header)
+	policy := e.clientPolicy()
+	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	if cache != nil && cache.edgeDone && cache.edgePolicy == policy {
+		return cache.edgeAddr, cache.edgeCF, cache.edgeOK
 	}
+	addr, peer, chain, final, parsed := cachedVantage(r, cache)
 	if !parsed || (addr.IsLoopback() && chain == "") {
+		if cache != nil {
+			cache.edgeDone, cache.edgePolicy, cache.edgeAddr, cache.edgeCF, cache.edgeOK = true, policy, netip.Addr{}, false, false
+		}
 		return netip.Addr{}, false, false
 	}
-	policy := e.clientPolicy()
 	// The panel ships Cloudflare's refreshed ranges; the built-in list is for old panels.
 	ranges := &cloudflarePolicy
 	if policy.mode == "cloudflare" && policy.cidrs > 0 {
 		ranges = policy
 	}
 	// Both lookups start from the same peer and chain hop: work that out once.
-	peer, chain, final := vantage(r, addr)
 	if final {
 		client = peer
 	} else if client, cloudflare = pick(r, peer, chain, ranges); !cloudflare {
-		if policy.mode == "cloudflare" {
-			policy = &directPolicy
+		eff := policy
+		if eff.mode == "cloudflare" {
+			eff = &directPolicy
 		}
-		client, _ = pick(r, peer, chain, policy)
+		client, _ = pick(r, peer, chain, eff)
 	}
 	if addr.IsLoopback() && client.IsLoopback() {
+		if cache != nil {
+			cache.edgeDone, cache.edgePolicy, cache.edgeAddr, cache.edgeCF, cache.edgeOK = true, policy, netip.Addr{}, false, false
+		}
 		return netip.Addr{}, false, false
+	}
+	if cache != nil {
+		cache.edgeDone, cache.edgePolicy, cache.edgeAddr, cache.edgeCF, cache.edgeOK = true, policy, client, cloudflare, true
 	}
 	return client, cloudflare, true
 }
@@ -1027,7 +1040,11 @@ func isBerthCookie(name string) bool {
 // stripGateCookies removes Berth's cookies from the Cookie header: the app never sees the
 // visitor's token.
 func stripGateCookies(r *http.Request) {
-	vals := r.Header.Values("Cookie")
+	stripGateCookiesHeader(r.Header)
+}
+
+func stripGateCookiesHeader(h http.Header) {
+	vals := h.Values("Cookie")
 	if len(vals) == 0 {
 		return
 	}
@@ -1045,9 +1062,9 @@ func stripGateCookies(r *http.Request) {
 			keep = append(keep, p)
 		}
 	}
-	r.Header.Del("Cookie")
+	h.Del("Cookie")
 	if len(keep) > 0 {
-		r.Header.Set("Cookie", strings.Join(keep, "; "))
+		h.Set("Cookie", strings.Join(keep, "; "))
 	}
 }
 

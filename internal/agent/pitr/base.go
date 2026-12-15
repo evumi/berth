@@ -3,7 +3,6 @@ package pitr
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
 
@@ -200,7 +200,15 @@ func BaseBackupEncrypted(ctx context.Context, cli Exec, containerID string, env 
 		}
 		payloadDst = ew
 	}
-	gz := gzip.NewWriter(payloadDst)
+	gz, err := gzip.NewWriterLevel(payloadDst, gzip.BestSpeed)
+	if err != nil {
+		_ = scanW.Close()
+		<-scanned
+		<-scanErr
+		_ = upW.CloseWithError(err)
+		<-upload
+		return nil, err
+	}
 	out := io.MultiWriter(gz, scanW)
 	stderr := &tailBuf{max: 64 << 10}
 	_, copyErr := stdcopy.StdCopy(out, stderr, att.Reader)

@@ -73,7 +73,7 @@ func New(c Config) *Manager {
 }
 func (m *Manager) Settings(ctx context.Context) (Settings, error) {
 	v := Settings{CPU: 1, MemoryMB: 128}
-	b, err := m.c.Store.System().SystemSetting(ctx, "moe")
+	b, err := routing.CachedStore(ctx, m.c.Store).System().SystemSetting(ctx, "moe")
 	if errors.Is(err, core.ErrNotFound) {
 		return v, nil
 	}
@@ -335,24 +335,42 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	if !p.Enabled {
 		return out, nil
 	}
+	st := routing.CachedStore(ctx, m.c.Store)
+	type scriptPair struct {
+		v *core.ScriptVersion
+		b *core.ScriptBinding
+	}
+	envs := map[[2]string]*core.Environment{}
+	bindings := map[[2]string]scriptPair{}
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
 		}
-		os := m.c.Store.Org(d.OrgID)
-		env, err := os.Environment(ctx, d.EnvironmentID)
-		if err != nil {
-			return nil, err
+		os := st.Org(d.OrgID)
+		ek := [2]string{d.OrgID, d.EnvironmentID}
+		env, seenEnv := envs[ek]
+		if !seenEnv {
+			env, err = os.Environment(ctx, d.EnvironmentID)
+			if err != nil {
+				return nil, err
+			}
+			envs[ek] = env
 		}
-		v, b, err := m.Binding(ctx, os, env.ProjectID, "request")
-		if err != nil {
-			return nil, err
+		pk := [2]string{d.OrgID, env.ProjectID}
+		sp, seenBind := bindings[pk]
+		if !seenBind {
+			v, b, err := m.Binding(ctx, os, env.ProjectID, "request")
+			if err != nil {
+				return nil, err
+			}
+			sp = scriptPair{v: v, b: b}
+			bindings[pk] = sp
 		}
-		if v == nil {
+		if sp.v == nil {
 			continue
 		}
 		h := out.Hosts[d.ID]
-		h.Script = &core.ScriptProfile{VersionID: v.ID, Source: v.Source, SHA256: v.SHA256, FailClosed: b.FailClosed}
+		h.Script = &core.ScriptProfile{VersionID: sp.v.ID, Source: sp.v.Source, SHA256: sp.v.SHA256, FailClosed: sp.b.FailClosed}
 		out.Hosts[d.ID] = h
 	}
 	return out, nil

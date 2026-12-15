@@ -5,9 +5,11 @@
 // ignored: short values ("1", "true", "dev") occur everywhere in normal output and redacting them
 // would make logs unreadable without protecting anything meaningful.
 //
-// Matching uses an Aho–Corasick automaton, so the cost per byte does not grow with the number of
-// secrets. Every byte covered by any match is replaced, overlapping matches are merged, and each
-// merged run becomes a single "***".
+// Matching uses an Aho–Corasick automaton compiled into a flat alphabet-compressed DFA with
+// pre-multiplied row offsets and an inline output bit, so every non-matching input byte is a
+// single array load and a sign-bit test with zero multiplies, failure loops, or map probes.
+// Every byte covered by any match is replaced, overlapping matches are merged, and each merged
+// run becomes a single "***".
 //
 // Output is matched within a line (callers buffer whole lines), so a value that spans lines (a
 // PEM key, a JSON service account) would never match whole. Each line of such a value of at
@@ -41,18 +43,40 @@ const MinLen = 4
 // otherwise blank common output, while key material lines (64 base64 bytes in PEM) are long.
 const MinLineLen = 8
 
+// tokFlag is set in outLen[s] when state s has whole-token-only matches in tok[s].
+const tokFlag = int32(1 << 30)
+
+// Inline output bits stored in pre-multiplied DFA entries so non-matching bytes never load outLen.
+const (
+	dfa16OutBit = uint16(1 << 15)
+	dfa32OutBit = uint32(1 << 31)
+)
+
+// maxDFACells caps the flat DFA table (2M cells = 8 MiB for uint32).
+// Pathologically huge secret sets fall back to failure-link transitions without OOMing.
+var maxDFACells int64 = 2 << 20
+
 // Mask replaces every redacted run.
 var Mask = []byte("***")
 
+const maskStr = "***"
+
 // Redactor is immutable after New and safe for concurrent use. A nil *Redactor redacts nothing.
 type Redactor struct {
-	// trie states; state 0 is the root
-	next   []map[byte]int32
-	fail   []int32
-	outLen []int32           // longest substring pattern ending at this state (including via fail links)
-	tok    map[int32][]int32 // state -> lengths of whole-token-only patterns ending at this state (including via fail links)
-	depth  []int32           // length of the prefix this state stands for
-	root   [256]int32        // dense root transitions; most bytes of normal output stop here
+	// Alphabet-compressed flat DFA: entries hold (nextState * stride) | outBit.
+	alpha  [256]uint8
+	stride uint32
+	dfa16  []uint16 // used when numStates*stride <= 32767
+	dfa32  []uint32 // used when numStates*stride <= maxDFACells
+
+	// Fallback failure-link automaton (populated only when flat DFA would exceed maxDFACells).
+	next []map[byte]int32
+	fail []int32
+	root [256]int32
+
+	outLen []int32   // longest substring match length ending at state (with tokFlag if tok[s] != nil)
+	tok    [][]int32 // dense slice indexed by state; nil when no token-only patterns exist
+	depth  []int32   // length of the prefix this state stands for
 	maxLen int
 }
 
@@ -102,18 +126,207 @@ func NewSplitMinLen(values, tokenOnly []string, minLen int) *Redactor {
 			}
 		}
 	}
+	return compilePatterns(seen)
+}
+
+// newRawRedactor builds a Redactor for the exact given patterns without encoded variants (tests).
+func newRawRedactor(patterns []string) *Redactor {
+	seen := make(map[string]bool, len(patterns))
+	for _, p := range patterns {
+		if len(p) > 0 {
+			seen[p] = false
+		}
+	}
+	return compilePatterns(seen)
+}
+
+func compilePatterns(seen map[string]bool) *Redactor {
+	if len(seen) == 0 {
+		return &Redactor{outLen: []int32{0}, depth: []int32{0}}
+	}
 	patterns := make([]string, 0, len(seen))
 	for p := range seen {
-		patterns = append(patterns, p)
+		if len(p) > 0 {
+			patterns = append(patterns, p)
+		}
+	}
+	if len(patterns) == 0 {
+		return &Redactor{outLen: []int32{0}, depth: []int32{0}}
 	}
 	sort.Strings(patterns) // deterministic automaton
-	r := &Redactor{next: []map[byte]int32{{}}, fail: []int32{0}, outLen: []int32{0}, depth: []int32{0}}
+
+	// Build temporary trie.
+	next := []map[byte]int32{{}}
+	outLen := []int32{0}
+	depth := []int32{0}
+	var tokMap map[int32][]int32
+	var used [256]bool
+	maxLen := 0
+
 	for _, p := range patterns {
-		r.insertPattern(p, seen[p])
+		token := seen[p]
+		s := int32(0)
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			used[c] = true
+			n, ok := next[s][c]
+			if !ok {
+				n = int32(len(next))
+				next = append(next, map[byte]int32{})
+				outLen = append(outLen, 0)
+				depth = append(depth, depth[s]+1)
+				next[s][c] = n
+			}
+			s = n
+		}
+		if token {
+			if tokMap == nil {
+				tokMap = map[int32][]int32{}
+			}
+			tokMap[s] = append(tokMap[s], int32(len(p)))
+		} else if int32(len(p)) > outLen[s] {
+			outLen[s] = int32(len(p))
+		}
+		if len(p) > maxLen {
+			maxLen = len(p)
+		}
 	}
-	r.build()
+
+	numStates := len(next)
+	fail := make([]int32, numStates)
+	r := &Redactor{
+		outLen: outLen,
+		depth:  depth,
+		maxLen: maxLen,
+	}
+
+	// Build byte -> equivalence class map. All bytes absent from every pattern share class 0.
+	usedCount := 0
+	for _, u := range used {
+		if u {
+			usedCount++
+		}
+	}
+	if usedCount == 256 {
+		for i := range 256 {
+			r.alpha[i] = uint8(i)
+		}
+		r.stride = 256
+	} else {
+		cls := uint32(1)
+		for i := range 256 {
+			if used[i] {
+				r.alpha[i] = uint8(cls)
+				cls++
+			}
+		}
+		r.stride = cls
+	}
+
+	stride := int(r.stride)
+	cells := int64(numStates) * int64(stride)
+	queue := make([]int32, 0, numStates)
+
+	if cells <= maxDFACells {
+		// Build flat state-ID DFA first, propagating fail links and outputs in BFS order.
+		raw := make([]int32, numStates*stride)
+		for c, n := range next[0] {
+			raw[int(r.alpha[c])] = n
+			fail[n] = 0
+			queue = append(queue, n)
+		}
+		for head := 0; head < len(queue); head++ {
+			s := queue[head]
+			f := fail[s]
+			sOff := int(s) * stride
+			fOff := int(f) * stride
+			copy(raw[sOff:sOff+stride], raw[fOff:fOff+stride])
+			for c, n := range next[s] {
+				cls := int(r.alpha[c])
+				fn := raw[fOff+cls]
+				fail[n] = fn
+				raw[sOff+cls] = n
+				if outLen[fn] > outLen[n] {
+					outLen[n] = outLen[fn]
+				}
+				if t := tokMap[fn]; len(t) > 0 {
+					tokMap[n] = append(tokMap[n], t...)
+				}
+				queue = append(queue, n)
+			}
+		}
+		if len(tokMap) > 0 {
+			r.tok = make([][]int32, numStates)
+			for st, lens := range tokMap {
+				r.tok[st] = lens
+				outLen[st] |= tokFlag
+			}
+		}
+		// Pre-multiply state IDs by stride and fold the output presence flag into the sign bit.
+		if cells <= 0x7fff {
+			dfa16 := make([]uint16, len(raw))
+			for i, st := range raw {
+				v := uint16(int(st) * stride)
+				if outLen[st] != 0 {
+					v |= dfa16OutBit
+				}
+				dfa16[i] = v
+			}
+			r.dfa16 = dfa16
+		} else {
+			dfa32 := make([]uint32, len(raw))
+			for i, st := range raw {
+				v := uint32(int(st) * stride)
+				if outLen[st] != 0 {
+					v |= dfa32OutBit
+				}
+				dfa32[i] = v
+			}
+			r.dfa32 = dfa32
+		}
+		return r
+	}
+
+	// Fallback failure-link automaton for huge secret counts exceeding maxDFACells.
+	for _, n := range next[0] {
+		fail[n] = 0
+		queue = append(queue, n)
+	}
+	for head := 0; head < len(queue); head++ {
+		s := queue[head]
+		for c, n := range next[s] {
+			f := fail[s]
+			for {
+				if t, ok := next[f][c]; ok && t != n {
+					fail[n] = t
+					break
+				}
+				if f == 0 {
+					fail[n] = 0
+					break
+				}
+				f = fail[f]
+			}
+			if outLen[fail[n]] > outLen[n] {
+				outLen[n] = outLen[fail[n]]
+			}
+			if t := tokMap[fail[n]]; len(t) > 0 {
+				tokMap[n] = append(tokMap[n], t...)
+			}
+			queue = append(queue, n)
+		}
+	}
+	r.next = next
+	r.fail = fail
 	for c := range r.root {
-		r.root[c] = r.next[0][byte(c)] // 0 when absent: stay at root
+		r.root[c] = next[0][byte(c)]
+	}
+	if len(tokMap) > 0 {
+		r.tok = make([][]int32, numStates)
+		for st, lens := range tokMap {
+			r.tok[st] = lens
+			outLen[st] |= tokFlag
+		}
 	}
 	return r
 }
@@ -146,72 +359,6 @@ func variants(v string) []string {
 	}
 }
 
-func (r *Redactor) insert(p string) { r.insertPattern(p, false) }
-
-func (r *Redactor) insertPattern(p string, token bool) {
-	if len(r.depth) == 0 {
-		r.depth = []int32{0}
-	}
-	s := int32(0)
-	for i := 0; i < len(p); i++ {
-		c := p[i]
-		n, ok := r.next[s][c]
-		if !ok {
-			n = int32(len(r.next))
-			r.next = append(r.next, map[byte]int32{})
-			r.fail = append(r.fail, 0)
-			r.outLen = append(r.outLen, 0)
-			r.depth = append(r.depth, r.depth[s]+1)
-			r.next[s][c] = n
-		}
-		s = n
-	}
-	if token {
-		if r.tok == nil {
-			r.tok = map[int32][]int32{}
-		}
-		r.tok[s] = append(r.tok[s], int32(len(p)))
-	} else if int32(len(p)) > r.outLen[s] {
-		r.outLen[s] = int32(len(p))
-	}
-	if len(p) > r.maxLen {
-		r.maxLen = len(p)
-	}
-}
-
-func (r *Redactor) build() {
-	queue := make([]int32, 0, len(r.next))
-	for _, n := range r.next[0] {
-		r.fail[n] = 0
-		queue = append(queue, n)
-	}
-	for len(queue) > 0 {
-		s := queue[0]
-		queue = queue[1:]
-		for c, n := range r.next[s] {
-			f := r.fail[s]
-			for {
-				if t, ok := r.next[f][c]; ok && t != n {
-					r.fail[n] = t
-					break
-				}
-				if f == 0 {
-					r.fail[n] = 0
-					break
-				}
-				f = r.fail[f]
-			}
-			if r.outLen[r.fail[n]] > r.outLen[n] {
-				r.outLen[n] = r.outLen[r.fail[n]]
-			}
-			if t := r.tok[r.fail[n]]; len(t) > 0 {
-				r.tok[n] = append(r.tok[n], t...)
-			}
-			queue = append(queue, n)
-		}
-	}
-}
-
 // Empty reports whether the Redactor has no patterns.
 func (r *Redactor) Empty() bool { return r == nil || r.maxLen == 0 }
 
@@ -237,12 +384,39 @@ func (r *Redactor) spans(b []byte) []span {
 // prev is the byte that precedes b (already emitted by a Stream), or -1: whole-token matches
 // need it to tell a token from the end of a longer word.
 func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
-	if r.Empty() {
+	if r.Empty() || len(b) == 0 {
 		return nil, 0
 	}
 	var out []span
+	if dfa := r.dfa32; dfa != nil {
+		alpha := &r.alpha
+		var row uint32
+		for i := 0; i < len(b); i++ {
+			row = dfa[row+uint32(alpha[b[i]])]
+			if int32(row) < 0 {
+				row &^= dfa32OutBit
+				st := int32(row / r.stride)
+				out = r.recordMatchBytes(out, b, i, st, r.outLen[st], prev)
+			}
+		}
+		return out, int32(row / r.stride)
+	}
+	if dfa := r.dfa16; dfa != nil {
+		alpha := &r.alpha
+		var row uint16
+		for i := 0; i < len(b); i++ {
+			row = dfa[uint32(row)+uint32(alpha[b[i]])]
+			if int16(row) < 0 {
+				row &^= dfa16OutBit
+				st := int32(uint32(row) / r.stride)
+				out = r.recordMatchBytes(out, b, i, st, r.outLen[st], prev)
+			}
+		}
+		return out, int32(uint32(row) / r.stride)
+	}
+	outLen := r.outLen
 	s := int32(0)
-	for i := range b {
+	for i := 0; i < len(b); i++ {
 		c := b[i]
 		if s == 0 {
 			s = r.root[c]
@@ -252,43 +426,127 @@ func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
 		} else {
 			r.step(&s, c)
 		}
-		l := int(r.outLen[s])
-		var toks []int32
-		if r.tok != nil {
-			toks = r.tok[s]
-		}
-		for _, t := range toks {
-			if int(t) > l && i+1-int(t) >= 0 && r.tokenFits(b, i+1-int(t), i+1, prev) {
-				l = int(t)
-			}
-		}
-		if l > 0 {
-			sp := span{i + 1 - l, i + 1}
-			if k := len(out) - 1; k >= 0 && sp.start <= out[k].end {
-				if sp.start < out[k].start {
-					out[k].start = sp.start
-				}
-				out[k].end = sp.end
-				// a longer match can swallow earlier spans
-				for k > 0 && out[k].start <= out[k-1].end {
-					if out[k-1].start < out[k].start {
-						out[k].start = out[k-1].start
-					}
-					out[k-1] = out[k]
-					out = out[:k]
-					k--
-				}
-			} else {
-				out = append(out, sp)
-			}
+		if o := outLen[s]; o != 0 {
+			out = r.recordMatchBytes(out, b, i, s, o, prev)
 		}
 	}
 	return out, s
 }
 
-// tokenFits reports whether b[start:end] is not embedded in a longer run of word bytes. The
+func (r *Redactor) scanString(b string, prev int) ([]span, int32) {
+	if r.Empty() || len(b) == 0 {
+		return nil, 0
+	}
+	var out []span
+	if dfa := r.dfa32; dfa != nil {
+		alpha := &r.alpha
+		var row uint32
+		for i := 0; i < len(b); i++ {
+			row = dfa[row+uint32(alpha[b[i]])]
+			if int32(row) < 0 {
+				row &^= dfa32OutBit
+				st := int32(row / r.stride)
+				out = r.recordMatchString(out, b, i, st, r.outLen[st], prev)
+			}
+		}
+		return out, int32(row / r.stride)
+	}
+	if dfa := r.dfa16; dfa != nil {
+		alpha := &r.alpha
+		var row uint16
+		for i := 0; i < len(b); i++ {
+			row = dfa[uint32(row)+uint32(alpha[b[i]])]
+			if int16(row) < 0 {
+				row &^= dfa16OutBit
+				st := int32(uint32(row) / r.stride)
+				out = r.recordMatchString(out, b, i, st, r.outLen[st], prev)
+			}
+		}
+		return out, int32(uint32(row) / r.stride)
+	}
+	outLen := r.outLen
+	s := int32(0)
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if s == 0 {
+			s = r.root[c]
+			if s == 0 {
+				continue
+			}
+		} else {
+			r.step(&s, c)
+		}
+		if o := outLen[s]; o != 0 {
+			out = r.recordMatchString(out, b, i, s, o, prev)
+		}
+	}
+	return out, s
+}
+
+func (r *Redactor) recordMatchBytes(out []span, b []byte, i int, s, o int32, prev int) []span {
+	l := int(o &^ tokFlag)
+	if o&tokFlag != 0 {
+		for _, t := range r.tok[s] {
+			if int(t) > l && i+1-int(t) >= 0 && tokenFitsBytes(b, i+1-int(t), i+1, prev) {
+				l = int(t)
+			}
+		}
+	}
+	if l == 0 {
+		return out
+	}
+	return mergeSpan(out, span{i + 1 - l, i + 1})
+}
+
+func (r *Redactor) recordMatchString(out []span, b string, i int, s, o int32, prev int) []span {
+	l := int(o &^ tokFlag)
+	if o&tokFlag != 0 {
+		for _, t := range r.tok[s] {
+			if int(t) > l && i+1-int(t) >= 0 && tokenFitsString(b, i+1-int(t), i+1, prev) {
+				l = int(t)
+			}
+		}
+	}
+	if l == 0 {
+		return out
+	}
+	return mergeSpan(out, span{i + 1 - l, i + 1})
+}
+
+func mergeSpan(out []span, sp span) []span {
+	if k := len(out) - 1; k >= 0 && sp.start <= out[k].end {
+		if sp.start < out[k].start {
+			out[k].start = sp.start
+		}
+		out[k].end = sp.end
+		// a longer match can swallow earlier spans
+		for k > 0 && out[k].start <= out[k-1].end {
+			if out[k-1].start < out[k].start {
+				out[k].start = out[k-1].start
+			}
+			out[k-1] = out[k]
+			out = out[:k]
+			k--
+		}
+		return out
+	}
+	return append(out, sp)
+}
+
+// tokenFitsBytes reports whether b[start:end] is not embedded in a longer run of word bytes. The
 // edge of b counts as a boundary, so a buffer that cuts a run only over-redacts.
-func (r *Redactor) tokenFits(b []byte, start, end, prev int) bool {
+func tokenFitsBytes(b []byte, start, end, prev int) bool {
+	before, after := prev, -1
+	if start > 0 {
+		before = int(b[start-1])
+	}
+	if end < len(b) {
+		after = int(b[end])
+	}
+	return core.LogTokenFits(b[start], b[end-1], before, after)
+}
+
+func tokenFitsString(b string, start, end, prev int) bool {
 	before, after := prev, -1
 	if start > 0 {
 		before = int(b[start-1])
@@ -325,13 +583,24 @@ func (r *Redactor) Redact(b []byte) []byte {
 	return apply(b, sp)
 }
 
-// String is Redact for strings.
+// String is Redact for strings. It returns s directly with zero allocations when nothing matches.
 func (r *Redactor) String(s string) string {
-	return string(r.Redact([]byte(s)))
+	if r.Empty() || len(s) == 0 {
+		return s
+	}
+	sp, _ := r.scanString(s, -1)
+	if len(sp) == 0 {
+		return s
+	}
+	return applyString(s, sp)
 }
 
 func apply(b []byte, sp []span) []byte {
-	out := make([]byte, 0, len(b))
+	finalLen := len(b)
+	for _, s := range sp {
+		finalLen += len(Mask) - (s.end - s.start)
+	}
+	out := make([]byte, 0, finalLen)
 	prev := 0
 	for _, s := range sp {
 		out = append(out, b[prev:s.start]...)
@@ -339,4 +608,21 @@ func apply(b []byte, sp []span) []byte {
 		prev = s.end
 	}
 	return append(out, b[prev:]...)
+}
+
+func applyString(b string, sp []span) string {
+	finalLen := len(b)
+	for _, s := range sp {
+		finalLen += len(maskStr) - (s.end - s.start)
+	}
+	var out strings.Builder
+	out.Grow(finalLen)
+	prev := 0
+	for _, s := range sp {
+		out.WriteString(b[prev:s.start])
+		out.WriteString(maskStr)
+		prev = s.end
+	}
+	out.WriteString(b[prev:])
+	return out.String()
 }

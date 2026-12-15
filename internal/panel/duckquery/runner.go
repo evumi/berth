@@ -30,6 +30,12 @@ type PartitionStager interface {
 	StagePartitionsForQuery(ctx context.Context, orgID, orgSlug, dataset, fromDay, toDay string, maxScanBytes int64, dstDir string) (coldarchive.StagedQueryPartitions, error)
 }
 
+// rangePartitionStager is optionally implemented by PartitionStager implementations that support
+// sub-day MinTime/MaxTime partition pruning in addition to day-level filtering.
+type rangePartitionStager interface {
+	StagePartitionsForRange(ctx context.Context, orgID, orgSlug, dataset string, from, to time.Time, maxScanBytes int64, dstDir string) (coldarchive.StagedQueryPartitions, error)
+}
+
 // SettingsProvider returns the live platform telemetry settings.
 type SettingsProvider interface {
 	Settings(ctx context.Context) (core.TelemetryPlatform, error)
@@ -165,7 +171,12 @@ func (m *Manager) Query(ctx context.Context, orgID, orgSlug string, req QueryReq
 	}
 
 	maxScanBytes := int64(dcfg.MaxScanMB) << 20
-	staged, err := m.cfg.Stager.StagePartitionsForQuery(qctx, orgID, orgSlug, nq.Dataset, nq.FromDay, nq.ToDay, maxScanBytes, dataDir)
+	var staged coldarchive.StagedQueryPartitions
+	if rs, ok := m.cfg.Stager.(rangePartitionStager); ok {
+		staged, err = rs.StagePartitionsForRange(qctx, orgID, orgSlug, nq.Dataset, nq.From, nq.To, maxScanBytes, dataDir)
+	} else {
+		staged, err = m.cfg.Stager.StagePartitionsForQuery(qctx, orgID, orgSlug, nq.Dataset, nq.FromDay, nq.ToDay, maxScanBytes, dataDir)
+	}
 	if err != nil {
 		return nil, err
 	}

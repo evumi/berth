@@ -293,24 +293,89 @@ func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceF
 	var where []string
 	var args []any
 
+	hasFrom := !f.From.IsZero()
+	hasTo := !f.To.IsZero()
+	var fromNS, toNS int64
+	if hasFrom {
+		fromNS = f.From.UTC().UnixNano()
+	}
+	if hasTo {
+		toNS = f.To.UTC().UnixNano()
+	}
+
+	// Rewrite OR EXISTS (...) into an indexed UNION inside ts.id IN (...) so SQLite drives
+	// off idx_trace_summaries_svc_env_start and idx_trace_spans_svc_time instead of scanning
+	// trace_summaries and running a correlated subquery on every row.
 	if len(f.ProjectServiceIDs) > 0 {
 		ph := placeholders(len(f.ProjectServiceIDs))
-		where = append(where, fmt.Sprintf("(ts.service_id IN (%s) OR EXISTS (SELECT 1 FROM trace_spans sp WHERE sp.trace_row_id = ts.id AND sp.service_id IN (%s)))", ph, ph))
+		var sb strings.Builder
+		sb.WriteString("ts.id IN (SELECT id FROM trace_summaries WHERE service_id IN (")
+		sb.WriteString(ph)
+		sb.WriteString(")")
 		for _, id := range f.ProjectServiceIDs {
 			args = append(args, id)
 		}
+		if hasFrom {
+			sb.WriteString(" AND started_at_ns >= ?")
+			args = append(args, fromNS)
+		}
+		if hasTo {
+			sb.WriteString(" AND started_at_ns <= ?")
+			args = append(args, toNS)
+		}
+		sb.WriteString(" UNION SELECT trace_row_id FROM trace_spans WHERE service_id IN (")
+		sb.WriteString(ph)
+		sb.WriteString(")")
 		for _, id := range f.ProjectServiceIDs {
 			args = append(args, id)
 		}
+		if hasFrom {
+			sb.WriteString(" AND start_ns >= ?")
+			args = append(args, fromNS)
+		}
+		sb.WriteString(")")
+		where = append(where, sb.String())
 	}
 	if f.ServiceID != "" {
+		var sb strings.Builder
 		if f.EnvironmentID != "" {
-			where = append(where, "( (ts.service_id = ? AND ts.environment_id = ?) OR EXISTS (SELECT 1 FROM trace_spans sp WHERE sp.trace_row_id = ts.id AND sp.service_id = ? AND sp.environment_id = ?) )")
-			args = append(args, f.ServiceID, f.EnvironmentID, f.ServiceID, f.EnvironmentID)
+			sb.WriteString("ts.id IN (SELECT id FROM trace_summaries WHERE service_id = ? AND environment_id = ?")
+			args = append(args, f.ServiceID, f.EnvironmentID)
+			if hasFrom {
+				sb.WriteString(" AND started_at_ns >= ?")
+				args = append(args, fromNS)
+			}
+			if hasTo {
+				sb.WriteString(" AND started_at_ns <= ?")
+				args = append(args, toNS)
+			}
+			sb.WriteString(" UNION SELECT trace_row_id FROM trace_spans WHERE service_id = ? AND environment_id = ?")
+			args = append(args, f.ServiceID, f.EnvironmentID)
+			if hasFrom {
+				sb.WriteString(" AND start_ns >= ?")
+				args = append(args, fromNS)
+			}
+			sb.WriteString(")")
 		} else {
-			where = append(where, "(ts.service_id = ? OR EXISTS (SELECT 1 FROM trace_spans sp WHERE sp.trace_row_id = ts.id AND sp.service_id = ?))")
-			args = append(args, f.ServiceID, f.ServiceID)
+			sb.WriteString("ts.id IN (SELECT id FROM trace_summaries WHERE service_id = ?")
+			args = append(args, f.ServiceID)
+			if hasFrom {
+				sb.WriteString(" AND started_at_ns >= ?")
+				args = append(args, fromNS)
+			}
+			if hasTo {
+				sb.WriteString(" AND started_at_ns <= ?")
+				args = append(args, toNS)
+			}
+			sb.WriteString(" UNION SELECT trace_row_id FROM trace_spans WHERE service_id = ?")
+			args = append(args, f.ServiceID)
+			if hasFrom {
+				sb.WriteString(" AND start_ns >= ?")
+				args = append(args, fromNS)
+			}
+			sb.WriteString(")")
 		}
+		where = append(where, sb.String())
 	} else if f.EnvironmentID != "" {
 		where = append(where, "ts.environment_id = ?")
 		args = append(args, f.EnvironmentID)

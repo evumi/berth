@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -379,12 +380,7 @@ func buildReplicaSeries(since, now time.Time, current int, envEventsDesc []core.
 	for _, t := range tsSet {
 		times = append(times, t)
 	}
-	// Simple insertion/selection or slices.SortFunc (time ascending).
-	for i := 1; i < len(times); i++ {
-		for j := i; j > 0 && times[j].Before(times[j-1]); j-- {
-			times[j], times[j-1] = times[j-1], times[j]
-		}
-	}
+	slices.SortFunc(times, time.Time.Compare)
 	series := make([]replicaPoint, 0, len(times))
 	cur := countAtSince
 	ci := 0

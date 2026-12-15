@@ -511,8 +511,8 @@ func TestQueuePoolFollowsMaster(t *testing.T) {
 		kept := ""
 		s.vpool.mu.Lock()
 		for k := range s.vpool.idle {
-			if strings.HasPrefix(k, ra.addr()+"|") {
-				kept = k
+			if k.backend == ra.addr() {
+				kept = k.backend + "|" + k.user
 			}
 		}
 		s.vpool.mu.Unlock()

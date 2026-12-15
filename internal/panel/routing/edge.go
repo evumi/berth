@@ -291,6 +291,10 @@ var proxyServiceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 // Resolve from the routed instances, including private HTTP services, without
 // creating a public router for the target. Only same-environment IPs qualify.
 func artifactProxies(in Input, opt Options, site core.Service, env string, routes []core.StaticProxyRoute) []*agentpb.EdgeStaticProxy {
+	return artifactProxiesPrepared(prepareRender(in), in, opt, site, env, routes)
+}
+
+func artifactProxiesPrepared(pr *preparedRender, in Input, opt Options, site core.Service, env string, routes []core.StaticProxyRoute) []*agentpb.EdgeStaticProxy {
 	var out []*agentpb.EdgeStaticProxy
 	for _, route := range routes {
 		if len(out) >= 10 || !core.ValidStaticProxyPrefix(route.Prefix) {
@@ -310,17 +314,15 @@ func artifactProxies(in Input, opt Options, site core.Service, env string, route
 		if !found || !site.StaticProxyTarget(&dst) {
 			continue
 		}
-		for _, d := range in.Domains {
-			if d.ServiceID == dst.ID && d.EnvironmentID == env {
-				guard, _ := in.Edge.host(d.ID)
-				p.Protected = p.Protected || guard.Protected
-			}
+		for _, d := range pr.domainsBySvcEnv[svcEnvKey{dst.ID, env}] {
+			guard, _ := in.Edge.host(d.ID)
+			p.Protected = p.Protected || guard.Protected
 		}
 		if dst.Paused || dst.Port <= 0 {
 			continue
 		}
-		for _, i := range in.Instances {
-			if i.ServiceID != dst.ID || i.OrgID != site.OrgID || i.EnvironmentID != env || i.ServiceKind() != core.ServiceHTTP || !Routable(i) || !ReachableFrom(i, opt.NodeID) {
+		for _, i := range pr.instancesFor(dst.ID, env) {
+			if i.OrgID != site.OrgID || i.ServiceKind() != core.ServiceHTTP || !Routable(i) || !ReachableFrom(i, opt.NodeID) {
 				continue
 			}
 			addr, err := netip.ParseAddrPort(i.BackendAddr)

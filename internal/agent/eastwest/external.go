@@ -553,6 +553,7 @@ func (m *Manager) rulesLocked(ctx context.Context) error {
 	nets, err := m.cfg.Docker.Networks(ctx)
 	if err != nil {
 		m.setIsolation(false, "list networks: "+err.Error())
+		m.setSandboxIsolation(false)
 		m.setExternal(false, "list networks: "+err.Error(), m.extCountLocked())
 		return err
 	}

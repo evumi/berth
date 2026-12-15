@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -882,6 +883,7 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 		r.redact["sbx:"+sandboxID] = deduped
 	}
 	r.redactHydrated["sbx:"+sandboxID] = true
+	delete(r.sbxRedactorCache, "sbx:"+sandboxID)
 	r.redactMu.Unlock()
 
 	// Enforce egress firewall rules BEFORE any snapshot download/extraction runs so snapshot I/O
@@ -1197,7 +1199,11 @@ func (r *Runtime) forgetSandboxState(sandboxID string, containerIDs ...string) {
 	r.redactMu.Lock()
 	delete(r.redact, "sbx:"+sandboxID)
 	delete(r.redactHydrated, "sbx:"+sandboxID)
+	delete(r.sbxRedactorCache, "sbx:"+sandboxID)
 	r.redactMu.Unlock()
+	r.sbxCodeMu.Lock()
+	delete(r.sbxKernelReady, sandboxID)
+	r.sbxCodeMu.Unlock()
 	if len(containerIDs) > 0 {
 		r.statsMu.Lock()
 		for _, cid := range containerIDs {
@@ -1659,6 +1665,7 @@ func (r *Runtime) ensureSandboxRedact(sandboxID string, ins container.InspectRes
 		merged = append([]string(nil), r.redact[key]...)
 	}
 	r.redactHydrated[key] = true
+	delete(r.sbxRedactorCache, key)
 	r.redactMu.Unlock()
 	return merged
 }
@@ -1678,9 +1685,96 @@ func sandboxSecretsFromEnvMap(extraEnv map[string]string) []string {
 	return dedupeStrings(secrets)
 }
 
+type cachedSandboxRedactor struct {
+	containerID string
+	sig         [32]byte
+	red         *redact.Redactor
+}
+
+func secretsSignature(vals []string) [32]byte {
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, v := range vals {
+		n := len(v)
+		lenBuf[0] = byte(n >> 56)
+		lenBuf[1] = byte(n >> 48)
+		lenBuf[2] = byte(n >> 40)
+		lenBuf[3] = byte(n >> 32)
+		lenBuf[4] = byte(n >> 24)
+		lenBuf[5] = byte(n >> 16)
+		lenBuf[6] = byte(n >> 8)
+		lenBuf[7] = byte(n)
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(v))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func secretsSubset(extra, base []string) bool {
+	if len(extra) == 0 {
+		return true
+	}
+	if len(extra) > len(base) {
+		return false
+	}
+	for _, e := range extra {
+		found := false
+		for _, b := range base {
+			if e == b {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Runtime) sandboxRedactor(sandboxID string, ins container.InspectResponse, extraEnv map[string]string) *redact.Redactor {
-	secrets := append([]string(nil), r.ensureSandboxRedact(sandboxID, ins, nil, nil)...)
-	secrets = append(secrets, sandboxSecretsFromEnvMap(extraEnv)...)
+	extra := sandboxSecretsFromEnvMap(extraEnv)
+	key := "sbx:" + sandboxID
+	if len(extra) == 0 {
+		r.redactMu.Lock()
+		if r.redactHydrated[key] {
+			if c, ok := r.sbxRedactorCache[key]; ok && c.containerID == ins.ID {
+				r.redactMu.Unlock()
+				return c.red
+			}
+		}
+		r.redactMu.Unlock()
+	}
+	base := r.ensureSandboxRedact(sandboxID, ins, nil, nil)
+	if len(extra) == 0 || secretsSubset(extra, base) {
+		sig := secretsSignature(base)
+		r.redactMu.Lock()
+		if c, ok := r.sbxRedactorCache[key]; ok && c.containerID == ins.ID && c.sig == sig {
+			r.redactMu.Unlock()
+			return c.red
+		}
+		r.redactMu.Unlock()
+
+		red := redact.New(base)
+		r.redactMu.Lock()
+		if r.redactHydrated[key] && secretsSignature(r.redact[key]) == sig {
+			if r.sbxRedactorCache == nil {
+				r.sbxRedactorCache = map[string]cachedSandboxRedactor{}
+			}
+			r.sbxRedactorCache[key] = cachedSandboxRedactor{
+				containerID: ins.ID,
+				sig:         sig,
+				red:         red,
+			}
+		}
+		r.redactMu.Unlock()
+		return red
+	}
+	secrets := make([]string, 0, len(base)+len(extra))
+	secrets = append(secrets, base...)
+	secrets = append(secrets, extra...)
 	return redact.New(dedupeStrings(secrets))
 }
 

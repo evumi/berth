@@ -231,3 +231,33 @@ func TestAnalyticsCountersSurviveARestart(t *testing.T) {
 	plain.analytics.add("a.example", OutcomeInjected)
 	plain.saveAnalytics()
 }
+
+func TestCacheStoreLoadCleansOrphanTmpMeta(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "edge-cache")
+	s := newCacheStore(dir, quietLog())
+	big := entry("big", "a.example", "dep_1", cacheMemoryThreshold+1)
+	if !s.put(big) {
+		t.Fatal("put disk entry failed")
+	}
+	orphan := filepath.Join(dir, ".tmp-meta-orphan-12345")
+	if err := os.WriteFile(orphan, []byte(`{"partial":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	counters := filepath.Join(dir, cacheCountersFile)
+	if err := os.WriteFile(counters, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	next := newCacheStore(dir, quietLog())
+	next.load()
+
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan .tmp-meta-* file to be deleted on load, stat err=%v", err)
+	}
+	if _, err := os.Stat(counters); err != nil {
+		t.Fatalf("counters.json should not be removed: %v", err)
+	}
+	if st := next.stats(); st.diskEntries != 1 {
+		t.Fatalf("expected valid disk entry preserved, got %+v", st)
+	}
+}

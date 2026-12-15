@@ -30,11 +30,7 @@ if command -v inotifywait >/dev/null 2>&1; then
   exec inotifywait -m -r -q --exclude '(^|/)\.berth-watch-' -e create,modify,delete,moved_to,moved_from --format '%e	%w%f' "$dir"
 fi
 snap() {
-  find "$dir" -maxdepth 4 -mindepth 1 ! -name '.berth-watch-*' 2>/dev/null | while IFS= read -r p; do
-    t="f"; [ -d "$p" ] && t="d"
-    m="$(stat -c '%Y:%s' "$p" 2>/dev/null || echo '0:0')"
-    printf '%s\t%s\t%s\n' "$p" "$t" "$m"
-  done | sort
+  find "$dir" -maxdepth 4 -mindepth 1 ! -name '.berth-watch-*' -exec stat -c '%Y:%s	%F	%n' {} + 2>/dev/null | awk 'BEGIN{FS="\t"}{print $3 "\t" ($2=="directory"?"d":"f") "\t" $1}' | sort
 }
 prev="/tmp/.berth-watch-prev-$$"
 curr="/tmp/.berth-watch-curr-$$"

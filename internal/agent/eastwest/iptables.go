@@ -3,6 +3,7 @@ package eastwest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/evumi/berth/internal/agent/docker"
 )
@@ -541,6 +543,11 @@ func (HostExec) Run(ctx context.Context, stdin []byte, name string, args ...stri
 	return out, nil
 }
 
+type appliedRules struct {
+	valid bool
+	hash  [32]byte
+}
+
 // Isolator programs the chains for both families.
 type Isolator struct {
 	Exec Executor
@@ -550,6 +557,16 @@ type Isolator struct {
 	// accepts in filter FORWARD can never come first. The INPUT chains stay in filter.
 	Table string
 	Hook  string
+
+	mu      sync.Mutex
+	applied [2]appliedRules // 0: IPv4, 1: IPv6
+}
+
+// Invalidate clears the cached ruleset hashes so the next Apply unconditionally rewrites iptables.
+func (i *Isolator) Invalidate() {
+	i.mu.Lock()
+	i.applied = [2]appliedRules{}
+	i.mu.Unlock()
 }
 
 func (i *Isolator) hook() string {
@@ -609,14 +626,43 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 			return err
 		}
 	}
-	if err := i.ipt(ctx, ipt, fwd, "-n", "-L", hook); err != nil {
-		if fam == 4 {
-			return fmt.Errorf("%w: %v", ErrNoDockerUser, err)
-		}
+	h := sha256.New()
+	_, _ = h.Write([]byte(i.Table))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(hook))
+	if nat != nil {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	_, _ = h.Write(doc)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	slot := 0
+	if fam == 6 {
+		slot = 1
+	}
+	i.mu.Lock()
+	if i.applied[slot].valid && i.applied[slot].hash == sum {
+		i.mu.Unlock()
+		return nil
+	}
+	i.mu.Unlock()
+
+	invalidate := func(err error) error {
+		i.mu.Lock()
+		i.applied[slot].valid = false
+		i.mu.Unlock()
 		return err
 	}
+	if err := i.ipt(ctx, ipt, fwd, "-n", "-L", hook); err != nil {
+		if fam == 4 {
+			return invalidate(fmt.Errorf("%w: %v", ErrNoDockerUser, err))
+		}
+		return invalidate(err)
+	}
 	if _, err := i.Exec.Run(ctx, doc, restore, "-w", "5", "--noflush"); err != nil {
-		return err
+		return invalidate(err)
 	}
 	for _, j := range []struct {
 		table       []string
@@ -626,19 +672,21 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 			continue
 		}
 		if err := i.ipt(ctx, ipt, j.table, "-I", j.from, "1", "-j", j.chain); err != nil {
-			return err
+			return invalidate(err)
 		}
 	}
-	if nat == nil {
-		return nil
-	}
-	// First in PREROUTING: ahead of Docker's DOCKER jump (appended), whose DNAT of a port
-	// published on every address would otherwise take a VIP's traffic to that container.
-	if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-t", "nat", "-C", "PREROUTING", "-j", ChainVIPNAT); err != nil {
-		if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-t", "nat", "-I", "PREROUTING", "1", "-j", ChainVIPNAT); err != nil {
-			return fmt.Errorf("nat: %w", err)
+	if nat != nil {
+		// First in PREROUTING: ahead of Docker's DOCKER jump (appended), whose DNAT of a port
+		// published on every address would otherwise take a VIP's traffic to that container.
+		if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-t", "nat", "-C", "PREROUTING", "-j", ChainVIPNAT); err != nil {
+			if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-t", "nat", "-I", "PREROUTING", "1", "-j", ChainVIPNAT); err != nil {
+				return invalidate(fmt.Errorf("nat: %w", err))
+			}
 		}
 	}
+	i.mu.Lock()
+	i.applied[slot] = appliedRules{valid: true, hash: sum}
+	i.mu.Unlock()
 	return nil
 }
 

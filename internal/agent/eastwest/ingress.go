@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -42,8 +43,9 @@ const (
 )
 
 const (
-	maxIngressListeners = 256
-	maxIngressBackends  = 64
+	maxIngressListeners        = 256
+	maxIngressBackends         = 64
+	maxIngressProbeConcurrency = 8
 )
 
 // ingressState is the applied set and the last end-to-end checks. Under Manager.mu.
@@ -51,6 +53,7 @@ type ingressState struct {
 	version   string
 	listeners []*agentpb.DBIngressListener
 	probes    map[string]ingressProbe // listener id -> last check
+	probeFn   func(context.Context, string, *agentpb.DBIngressListener) error
 }
 
 type ingressProbe struct {
@@ -353,24 +356,32 @@ func (m *Manager) ProbeIngress(ctx context.Context) {
 		}
 	}
 	probeAddr := m.cfg.IngressProbeAddr
+	probeFn := m.ingress.probeFn
 	m.mu.Unlock()
-	for _, l := range todo {
+	if len(todo) == 0 {
+		return
+	}
+	if probeFn == nil {
+		probeFn = probeIngress
+	}
+	runOne := func(l *agentpb.DBIngressListener) {
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(l.GetPort())))
 		if probeAddr != nil {
 			addr = probeAddr(l)
 		}
 		cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		err := probeIngress(cctx, addr, l)
+		err := probeFn(cctx, addr, l)
 		cancel()
-		now := m.now()
+		fp := ingressFingerprint(l)
 		m.mu.Lock()
+		now := m.now()
 		cur := slices.IndexFunc(m.ingress.listeners, func(x *agentpb.DBIngressListener) bool { return x.GetId() == l.GetId() })
-		if cur < 0 || ingressFingerprint(m.ingress.listeners[cur]) != ingressFingerprint(l) {
+		if cur < 0 || ingressFingerprint(m.ingress.listeners[cur]) != fp {
 			m.mu.Unlock() // replaced while checking: this result says nothing about the new one
-			continue
+			return
 		}
 		prev := m.ingress.probes[l.GetId()]
-		p := ingressProbe{fp: ingressFingerprint(l), at: now, ok: err == nil}
+		p := ingressProbe{fp: fp, at: now, ok: err == nil}
 		if err == nil {
 			p.since = now
 			if prev.fp == p.fp && prev.ok {
@@ -383,6 +394,30 @@ func (m *Manager) ProbeIngress(ctx context.Context) {
 		m.ingress.probes[l.GetId()] = p
 		m.mu.Unlock()
 	}
+	if len(todo) == 1 {
+		runOne(todo[0])
+		return
+	}
+	workers := min(maxIngressProbeConcurrency, len(todo))
+	jobs := make(chan *agentpb.DBIngressListener, len(todo))
+	for _, l := range todo {
+		jobs <- l
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for l := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				runOne(l)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // errProbe carries the fixed reason code a failed check reports (no values).

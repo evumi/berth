@@ -262,21 +262,22 @@ func TestSlotsWaitText(t *testing.T) {
 // Concurrent OnEvent goroutines can deliver die(137) right before oom for the same kill:
 // decideExit deduplicates in both orders without suppressing a subsequent real kill.
 func TestDecideExitDeduplicatesDie137BeforeOOM(t *testing.T) {
-	now := time.Unix(1000, 0)
-	e := newTestEnv(t, 1, func(c *Config) { c.Now = func() time.Time { return now } })
+	var nowNS atomic.Int64
+	nowNS.Store(time.Unix(1000, 0).UnixNano())
+	e := newTestEnv(t, 1, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, nowNS.Load()) } })
 	if got := e.o.decideExit("ins_1", "die", 137); got != exitRecord {
 		t.Fatalf("first die(137): got=%v, want exitRecord", got)
 	}
-	now = now.Add(time.Second)
+	nowNS.Add(int64(time.Second))
 	if got := e.o.decideExit("ins_1", "oom", 0); got != exitSkip {
 		t.Fatalf("oom right after die(137): got=%v, want exitSkip", got)
 	}
 	// A second kill 1s later is a new kill (the earlier pairing consumed lastDie137).
-	now = now.Add(time.Second)
+	nowNS.Add(int64(time.Second))
 	if got := e.o.decideExit("ins_1", "oom", 0); got != exitRecord {
 		t.Fatalf("second oom kill: got=%v, want exitRecord", got)
 	}
-	now = now.Add(time.Second)
+	nowNS.Add(int64(time.Second))
 	if got := e.o.decideExit("ins_1", "die", 137); got != exitSkip {
 		t.Fatalf("die(137) right after second oom: got=%v, want exitSkip", got)
 	}

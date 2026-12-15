@@ -325,7 +325,8 @@ func (w *chunkWriter) flush() error {
 	}
 	w.hash.Write(w.buf)
 	w.size += int64(len(w.buf))
-	w.buf = nil
+	// Reuse the chunk buffer across sends; Sender.Send marshals synchronously before returning.
+	w.buf = w.buf[:0]
 	return nil
 }
 

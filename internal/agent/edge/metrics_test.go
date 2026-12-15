@@ -211,3 +211,99 @@ func TestServerLatencySnapshotReportsIdleRoutedService(t *testing.T) {
 		t.Fatalf("expected empty snaps after routes cleared, got %+v", snaps)
 	}
 }
+
+func TestEdgeLatencyTrackerConcurrentBeginDoneAndPrune(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	tr := newEdgeLatencyTracker(clock)
+	key := latencyKey{serviceID: "svc_race", envID: "env_prod"}
+	sh := &tr.shards[latencyShardIndex(key.serviceID, key.envID)]
+
+	// Deterministic check: once pruned, a stale entry is marked pruned and removed, and a
+	// fresh begin() recreates a live entry whose in-flight count is visible to snapshot().
+	d0 := tr.begin(key.serviceID, key.envID)
+	d0()
+	sh.mu.RLock()
+	oldSL := sh.svcs[key]
+	sh.mu.RUnlock()
+	advance(serviceIdleTTL + time.Second)
+	sh.mu.Lock()
+	sh.pruneLocked(clock())
+	sh.mu.Unlock()
+	oldSL.mu.Lock()
+	wasPruned := oldSL.pruned
+	oldSL.mu.Unlock()
+	if !wasPruned {
+		t.Fatal("expected idle serviceLatency to be marked pruned")
+	}
+	d1 := tr.begin(key.serviceID, key.envID)
+	snaps, _, _, _ := tr.snapshot()
+	if len(snaps) != 1 || snaps[0].CurrentInFlight != 1 {
+		t.Fatalf("expected recreated live entry with CurrentInFlight=1, got %+v", snaps)
+	}
+	d1()
+
+	// Concurrent stress (-race): hammer begin/done against snapshot() + pruneLocked() while
+	// advancing the clock past serviceIdleTTL so pruning actively races with new requests.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				done := tr.begin(key.serviceID, key.envID)
+				done()
+			}
+		}()
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				advance(serviceIdleTTL + time.Second)
+				_, _, _, _ = tr.snapshot()
+				sh.mu.Lock()
+				sh.pruneLocked(clock())
+				sh.mu.Unlock()
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	// No leaked in-flight count and a fresh request still registers cleanly.
+	d2 := tr.begin(key.serviceID, key.envID)
+	snaps, _, _, _ = tr.snapshot()
+	if len(snaps) != 1 || snaps[0].CurrentInFlight != 1 {
+		t.Fatalf("after concurrent prune race: snaps=%+v, want CurrentInFlight=1", snaps)
+	}
+	d2()
+	snaps, _, _, _ = tr.snapshot()
+	if len(snaps) != 1 || snaps[0].CurrentInFlight != 0 {
+		t.Fatalf("after done: snaps=%+v, want CurrentInFlight=0", snaps)
+	}
+}

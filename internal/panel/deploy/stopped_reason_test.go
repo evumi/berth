@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,9 +53,11 @@ func TestStartEventClearsStoppedOutsideReason(t *testing.T) {
 // Berth's own runtime restart (the engine emits stop, then start) is not an operator's stop:
 // the instance is not marked stopped outside Berth and is still recovered later.
 func TestOwnRestartStopEventIsNotAnOperatorStop(t *testing.T) {
-	e := newTestEnv(t, 1)
-	now := time.Now()
-	e.o.cfg.Now = func() time.Time { return now }
+	var nowNS atomic.Int64
+	nowNS.Store(time.Now().UnixNano())
+	e := newTestEnv(t, 1, func(c *Config) {
+		c.Now = func() time.Time { return time.Unix(0, nowNS.Load()) }
+	})
 	_, d, inst := liveOne(t, e, "svc_ors", func(s *core.Service) { s.Health.StartTimeoutSecs = 1 })
 	stopSeen := false
 	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
@@ -72,7 +75,7 @@ func TestOwnRestartStopEventIsNotAnOperatorStop(t *testing.T) {
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: &agentpb.RecoverContainerResult{Outcome: out}}}, nil, true
 	})
 	e.o.checkRuntimeHealth(context.Background(), inst)
-	now = now.Add(5 * time.Second)
+	nowNS.Add(int64(5 * time.Second))
 	e.o.checkRuntimeHealth(context.Background(), inst)
 	e.o.bg.Wait()
 	if !stopSeen {
@@ -88,7 +91,7 @@ func TestOwnRestartStopEventIsNotAnOperatorStop(t *testing.T) {
 		t.Fatal("recovery was disabled by Berth's own restart")
 	}
 	// Later, an operator's stop still counts.
-	now = now.Add(time.Minute)
+	nowNS.Add(int64(time.Minute))
 	e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "stop"})
 	if r := instanceReason(t, e, d.ID); !strings.Contains(r, "Stopped outside Berth") {
 		t.Fatalf("an operator stop after the restart: %q", r)

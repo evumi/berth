@@ -330,10 +330,14 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwir
 			spanErrCount++
 			status = "error"
 		}
-		if sp.StartUnixNS > 0 && sp.StartUnixNS < incomingStart {
-			incomingStart = sp.StartUnixNS
-		}
-		if spEnd := sp.StartUnixNS + max(sp.DurationUS, 0)*1000; spEnd > incomingEnd {
+		if sp.StartUnixNS > 0 {
+			if sp.StartUnixNS < incomingStart {
+				incomingStart = sp.StartUnixNS
+			}
+			if spEnd := sp.StartUnixNS + max(sp.DurationUS, 0)*1000; spEnd > incomingEnd {
+				incomingEnd = spEnd
+			}
+		} else if spEnd := incomingStart + max(sp.DurationUS, 0)*1000; spEnd > incomingEnd {
 			incomingEnd = spEnd
 		}
 	}
@@ -375,7 +379,7 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwir
 		if err != nil {
 			return err
 		}
-		insertedSpans, _, spansBytes, err := insertSpans(ctx, tx, rowID, tb)
+		insertedSpans, _, spansBytes, err := insertSpans(ctx, tx, rowID, tb, incomingStart)
 		if err != nil {
 			return err
 		}
@@ -396,7 +400,7 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwir
 	ex.hasRoot = hasRootInt != 0
 
 	// Existing trace: cross-node trace stitching.
-	insertedSpanList, insertedErrors, insertedBytes, err := insertSpans(ctx, tx, ex.id, tb)
+	insertedSpanList, insertedErrors, insertedBytes, err := insertSpans(ctx, tx, ex.id, tb, incomingStart)
 	if err != nil {
 		return err
 	}
@@ -513,11 +517,14 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwir
 	return nil
 }
 
-func insertSpans(ctx context.Context, tx *sql.Tx, traceRowID int64, tb otelwire.TraceBundle) (inserted []otelwire.SpanWire, errSpans int, bytesAdded int64, err error) {
+func insertSpans(ctx context.Context, tx *sql.Tx, traceRowID int64, tb otelwire.TraceBundle, fallbackStartNS int64) (inserted []otelwire.SpanWire, errSpans int, bytesAdded int64, err error) {
 	for _, sp := range tb.Spans {
 		spanID := strings.ToLower(strings.TrimSpace(sp.SpanID))
 		if spanID == "" {
 			continue
+		}
+		if sp.StartUnixNS <= 0 {
+			sp.StartUnixNS = fallbackStartNS
 		}
 		parentID := strings.ToLower(strings.TrimSpace(sp.ParentSpanID))
 		svcID := sp.ServiceID

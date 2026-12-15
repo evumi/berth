@@ -1118,3 +1118,85 @@ func TestTraceRequestIDCorrelationAndLegacyUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestNormalizesZeroSpanStartNSAndDiskUsageRejectsEmptyOrgID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Issue 11: DiskUsageBytes rejects empty orgID with core.ErrInvalid.
+	if _, err := st.DiskUsageBytes("", "acme"); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("DiskUsageBytes empty orgID = %v, want core.ErrInvalid", err)
+	}
+	if _, err := st.DiskUsageBytes("   ", "acme"); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("DiskUsageBytes whitespace orgID = %v, want core.ErrInvalid", err)
+	}
+
+	// Issue 10: Child span with StartUnixNS == 0 is normalized to incomingStart on insert so
+	// QueryTraces(ServiceID, From) finds it via the indexed trace_spans range scan.
+	const tid = "abcdef0123456789abcdef0123456789"
+	if _, err := st.IngestBatch(ctx, "org_a", "acme", "b_zero", nil, []otelwire.TraceBundle{{
+		OrgID:         "org_a",
+		OrgSlug:       "acme",
+		TraceID:       tid,
+		ServiceID:     "svc_web",
+		ServiceName:   "web",
+		EnvironmentID: "env_prod",
+		RootSpanName:  "GET /zero",
+		Status:        "ok",
+		StartedAtNS:   now.UnixNano(),
+		DurationUS:    10_000,
+		SpanCount:     2,
+		Spans: []otelwire.SpanWire{
+			{
+				SpanID:        "1111111111111111",
+				ServiceID:     "svc_web",
+				EnvironmentID: "env_prod",
+				Name:          "GET /zero",
+				Kind:          "server",
+				StartUnixNS:   now.UnixNano(),
+				DurationUS:    10_000,
+				Status:        "ok",
+			},
+			{
+				SpanID:        "2222222222222222",
+				ParentSpanID:  "1111111111111111",
+				ServiceID:     "svc_db",
+				EnvironmentID: "env_prod",
+				Name:          "SELECT 1",
+				Kind:          "client",
+				StartUnixNS:   0, // missing span timestamp -> normalized to incomingStart
+				DurationUS:    2_000,
+				Status:        "ok",
+			},
+		},
+	}}, now); err != nil {
+		t.Fatalf("IngestBatch: %v", err)
+	}
+
+	traces, err := st.QueryTraces(ctx, "org_a", "acme", TraceFilter{
+		ServiceID:     "svc_db",
+		EnvironmentID: "env_prod",
+		From:          now.Add(-time.Minute),
+		To:            now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("QueryTraces(svc_db, From): %v", err)
+	}
+	if len(traces) != 1 || traces[0].TraceID != tid {
+		t.Fatalf("QueryTraces missed child span with zero StartUnixNS: %+v", traces)
+	}
+	detail, err := st.GetTrace(ctx, "org_a", "acme", tid)
+	if err != nil || len(detail.Spans) != 2 {
+		t.Fatalf("GetTrace = %+v err=%v", detail, err)
+	}
+	for _, sp := range detail.Spans {
+		if sp.StartUnixNS != now.UnixNano() {
+			t.Fatalf("span %s StartUnixNS = %d, want %d", sp.SpanID, sp.StartUnixNS, now.UnixNano())
+		}
+	}
+}

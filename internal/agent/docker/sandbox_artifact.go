@@ -3,12 +3,13 @@ package docker
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"io"
 	"path"
 	"strings"
+
+	"github.com/klauspost/compress/gzip"
 
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/core"
@@ -112,7 +113,7 @@ func filterArtifactTar(src io.Reader, dst io.Writer, root string, directory bool
 	var gz *gzip.Writer
 	var tw *tar.Writer
 	if directory {
-		gz = gzip.NewWriter(lim)
+		gz, _ = gzip.NewWriterLevel(lim, gzip.BestSpeed)
 		tw = tar.NewWriter(gz)
 	}
 	seen := make(map[string]bool)

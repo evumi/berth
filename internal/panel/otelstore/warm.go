@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -54,12 +56,30 @@ func (h *orgHandle) loadWarmState() otelWarmState {
 	return st
 }
 
+func normalizeDirtyDays(days []int64, prunedBefore int64) []int64 {
+	if len(days) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(days))
+	for _, d := range days {
+		if d >= prunedBefore {
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	out = slices.Compact(out)
+	return out
+}
+
 func (h *orgHandle) saveWarmState(st otelWarmState) error {
 	if err := os.MkdirAll(h.dir, 0o700); err != nil {
 		return err
 	}
-	sort.Slice(st.REDDirtyDays, func(i, j int) bool { return st.REDDirtyDays[i] < st.REDDirtyDays[j] })
-	sort.Slice(st.ErrorDirtyDays, func(i, j int) bool { return st.ErrorDirtyDays[i] < st.ErrorDirtyDays[j] })
+	st.REDDirtyDays = normalizeDirtyDays(st.REDDirtyDays, st.REDHotPrunedBefore)
+	st.ErrorDirtyDays = normalizeDirtyDays(st.ErrorDirtyDays, st.ErrorHotPrunedBefore)
 	b, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -177,6 +197,9 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			return ys.db, nil
 		}
 	}
+	if writable && h.sealedYears[year] {
+		return nil, telemetry.ErrShardSealed
+	}
 	path := filepath.Join(h.dir, telemetry.YearFileName(year))
 	expected := telemetry.ShardMeta{
 		Scope:     telemetry.ScopeOrg,
@@ -199,10 +222,22 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			return nil, err
 		}
 		h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		if meta.Sealed {
+			if h.sealedYears == nil {
+				h.sealedYears = map[int]bool{}
+			}
+			h.sealedYears[year] = true
+		}
 		return db, nil
 	}
 	db, err := telemetry.OpenWritableShard(ctx, path, expected, true, initOTelYearSchema, now)
 	if err != nil {
+		if errors.Is(err, telemetry.ErrShardSealed) {
+			if h.sealedYears == nil {
+				h.sealedYears = map[int]bool{}
+			}
+			h.sealedYears[year] = true
+		}
 		if errors.Is(err, telemetry.ErrOrgMismatch) {
 			return nil, ErrOrgMismatch
 		}
@@ -213,6 +248,7 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 }
 
 func (h *orgHandle) closeYearLocked(year int) error {
+	delete(h.sealedYears, year)
 	if h.yearDBs == nil {
 		return nil
 	}
@@ -388,6 +424,9 @@ func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otel
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, telemetry.ErrShardSealed) {
+			// Preserve the dirty marker while day remains inside hot retention so QueryRED 1d
+			// folds late-arriving sealed-year hours from service_red_1h until hot pruning passes day.
+			remainingDirty = append(remainingDirty, day)
 			continue
 		}
 		if err != nil {
@@ -501,8 +540,12 @@ func (h *orgHandle) rollupRED1dLocked(ctx context.Context, mdb *sql.DB, st *otel
 		}
 	}
 
+	nextDirty := normalizeDirtyDays(remainingDirty, st.REDHotPrunedBefore)
+	if st.REDWatermark == todaySec && slices.Equal(st.REDDirtyDays, nextDirty) {
+		return false, nil
+	}
 	st.REDWatermark = todaySec
-	st.REDDirtyDays = remainingDirty
+	st.REDDirtyDays = nextDirty
 	return true, nil
 }
 
@@ -567,6 +610,9 @@ func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *ot
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, telemetry.ErrShardSealed) {
+			// Preserve the dirty marker while day remains inside hot retention so queryIssueBuckets1d
+			// folds late-arriving sealed-year hours from error_buckets_1h until hot pruning passes day.
+			remainingDirty = append(remainingDirty, day)
 			continue
 		}
 		if err != nil {
@@ -623,8 +669,12 @@ func (h *orgHandle) rollupError1dLocked(ctx context.Context, tdb *sql.DB, st *ot
 		}
 	}
 
+	nextDirty := normalizeDirtyDays(remainingDirty, st.ErrorHotPrunedBefore)
+	if st.ErrorWatermark == todaySec && slices.Equal(st.ErrorDirtyDays, nextDirty) {
+		return false, nil
+	}
 	st.ErrorWatermark = todaySec
-	st.ErrorDirtyDays = remainingDirty
+	st.ErrorDirtyDays = nextDirty
 	return true, nil
 }
 
@@ -662,12 +712,14 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 
 	var out []redRow
 	coveredDays := map[int64]bool{}
+	var missingYears []int
 	for _, y := range years {
 		ydb, err := h.getYearDB(ctx, y, false, now)
 		if err != nil {
 			return nil, err
 		}
 		if ydb == nil {
+			missingYears = append(missingYears, y)
 			continue
 		}
 		var (
@@ -705,7 +757,8 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 		_ = rows.Close()
 	}
 
-	// Merge any live/unrolled days (such as today) from service_red_1h so 3-year queries stay real-time.
+	// Merge any live/unrolled/dirty days from service_red_1h so 3-year queries stay real-time,
+	// pushing watermark + dirty-day + unbacked-year bounds into SQL to avoid scanning rolled-up days.
 	mdb, err := h.getMetricsDB(ctx, false, now)
 	if err != nil {
 		return nil, err
@@ -729,22 +782,106 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 			}
 		}
 
-		// Query full UTC day boundaries so dirty boundary days on mid-day from/to are never truncated.
-		hourlyRows, err := queryREDRows(ctx, mdb, "service_red_1h", 3600, serviceID, envID,
-			time.Unix(fromDay, 0).UTC(), time.Unix(toDay+daySec-1, 0).UTC())
-		if err != nil {
-			return nil, err
-		}
-		for _, hr := range hourlyRows {
-			day := (hr.bucketTS / daySec) * daySec
-			if coveredDays[day] && day < st.REDWatermark && !dirtyDays[day] {
-				continue
+		toEnd := toDay + daySec
+		ranges := hotScanRanges(fromDay, toEnd, st.REDWatermark, dirtyDays, missingYears)
+		if len(ranges) > 0 {
+			var q strings.Builder
+			var args []any
+			if envID != "" {
+				q.WriteString(`SELECT bucket_ts, operation_key, requests, errors, duration_sum_us, hist_blob
+					FROM service_red_1h
+					WHERE service_id = ? AND environment_id = ? AND (`)
+				args = append(args, serviceID, envID)
+			} else {
+				q.WriteString(`SELECT bucket_ts, operation_key, requests, errors, duration_sum_us, hist_blob
+					FROM service_red_1h
+					WHERE service_id = ? AND (`)
+				args = append(args, serviceID)
 			}
-			hr.bucketTS = day
-			out = append(out, hr)
+			for i, rg := range ranges {
+				if i > 0 {
+					q.WriteString(` OR `)
+				}
+				q.WriteString(`(bucket_ts >= ? AND bucket_ts < ?)`)
+				args = append(args, rg.lo, rg.hi)
+			}
+			q.WriteString(`)`)
+			sqlRows, err := mdb.QueryContext(ctx, q.String(), args...)
+			if err != nil {
+				return nil, err
+			}
+			for sqlRows.Next() {
+				var hr redRow
+				if err := sqlRows.Scan(&hr.bucketTS, &hr.operation, &hr.requests, &hr.errors, &hr.durSumUS, &hr.histBlob); err != nil {
+					_ = sqlRows.Close()
+					return nil, err
+				}
+				day := (hr.bucketTS / daySec) * daySec
+				if coveredDays[day] && day < st.REDWatermark && !dirtyDays[day] {
+					continue
+				}
+				hr.bucketTS = day
+				out = append(out, hr)
+			}
+			if err := sqlRows.Err(); err != nil {
+				_ = sqlRows.Close()
+				return nil, err
+			}
+			_ = sqlRows.Close()
 		}
 	}
 	return out, nil
+}
+
+type secRange struct{ lo, hi int64 }
+
+// hotScanRanges computes coalesced [lo, hi) UTC-second intervals in [fromDay, toEnd) that must
+// be read from hot tables: unrolled days >= watermark, dirty days < watermark, and any year
+// missing a warm shard file.
+func hotScanRanges(fromDay, toEnd, watermark int64, dirty map[int64]bool, missingYears []int) []secRange {
+	if fromDay >= toEnd {
+		return nil
+	}
+	var ranges []secRange
+	hotStart := max(fromDay, watermark)
+	if hotStart < toEnd {
+		ranges = append(ranges, secRange{lo: hotStart, hi: toEnd})
+	}
+	for d := range dirty {
+		if d >= fromDay && d < hotStart && d < toEnd {
+			ranges = append(ranges, secRange{lo: d, hi: min(d+daySec, toEnd)})
+		}
+	}
+	for _, y := range missingYears {
+		yStart := time.Date(y, time.January, 1, 0, 0, 0, 0, time.UTC).Unix()
+		yEnd := time.Date(y+1, time.January, 1, 0, 0, 0, 0, time.UTC).Unix()
+		lo := max(fromDay, yStart)
+		hi := min(hotStart, min(toEnd, yEnd))
+		if lo < hi {
+			ranges = append(ranges, secRange{lo: lo, hi: hi})
+		}
+	}
+	if len(ranges) <= 1 {
+		return ranges
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].lo != ranges[j].lo {
+			return ranges[i].lo < ranges[j].lo
+		}
+		return ranges[i].hi < ranges[j].hi
+	})
+	merged := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &merged[len(merged)-1]
+		if r.lo <= last.hi {
+			if r.hi > last.hi {
+				last.hi = r.hi
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
 }
 
 func (h *orgHandle) queryIssueBuckets1d(ctx context.Context, tdb *sql.DB, orgID, issueID string, now time.Time) ([]core.OTelErrorBucket, error) {

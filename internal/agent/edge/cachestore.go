@@ -1,7 +1,9 @@
 package edge
 
 import (
+	"bytes"
 	"container/list"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,7 +34,7 @@ const (
 
 // cacheEntry is one stored response (one variant of a primary key).
 type cacheEntry struct {
-	key     string // primary key + the selected Vary values
+	key     string // primary key + the selected Vary values + Content-Encoding
 	primary string
 	host    string
 	deploy  string
@@ -70,7 +73,7 @@ func (e *cacheEntry) age(now time.Time) time.Duration {
 }
 
 // cacheStore holds entries in a memory LRU and a disk LRU. An entry is in exactly one tier.
-// Every method is safe for concurrent use.
+// Every method is safe for concurrent use. Disk writes and file unlinks execute outside mu.
 type cacheStore struct {
 	mu        sync.RWMutex
 	entries   map[string]*cacheEntry   // by key
@@ -88,22 +91,28 @@ type cacheStore struct {
 	maxObject   int64
 	threshold   int64
 	dir         string // "" : no disk tier
+	runID       string
+	fileSeq     atomic.Uint64
 	evictions   atomic.Int64
 	log         *slog.Logger
 }
 
 func newCacheStore(dir string, log *slog.Logger) *cacheStore {
+	var nonce [4]byte
+	_, _ = rand.Read(nonce[:])
 	return &cacheStore{entries: map[string]*cacheEntry{}, primary: map[string][]*cacheEntry{}, memLRU: list.New(), diskLRU: list.New(), hostDisk: map[string]int64{},
-		memLimit: cacheMemoryDefault, diskLimit: cacheDiskDefault, maxObject: cacheMaxObjectDefault, threshold: cacheMemoryThreshold, dir: dir, log: log}
+		memLimit: cacheMemoryDefault, diskLimit: cacheDiskDefault, maxObject: cacheMaxObjectDefault, threshold: cacheMemoryThreshold, dir: dir, runID: hex.EncodeToString(nonce[:]), log: log}
 }
 
 // configure sets the tier limits (bytes) and evicts down to them. diskLimit 0 turns the disk
 // tier off (its entries go).
 func (s *cacheStore) configure(memLimit, diskLimit, maxObject int64) {
+	var toRemove []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.memLimit, s.diskLimit, s.maxObject = memLimit, diskLimit, maxObject
-	s.evict()
+	s.evict(&toRemove)
+	s.mu.Unlock()
+	removeFiles(toRemove)
 }
 
 func (s *cacheStore) limits() (memLimit, diskLimit, maxObject int64) {
@@ -116,6 +125,7 @@ func (s *cacheStore) limits() (memLimit, diskLimit, maxObject int64) {
 // pairs sorted, so parameter order does not split the cache).
 func cacheKey(host, deploy, method, path, rawQuery string) string {
 	var b strings.Builder
+	b.Grow(len(host) + len(deploy) + len(method) + len(path) + len(rawQuery) + 4)
 	b.WriteString(host)
 	b.WriteByte(0)
 	b.WriteString(deploy)
@@ -134,14 +144,59 @@ func cacheKey(host, deploy, method, path, rawQuery string) string {
 
 // varyValues are the request's values of the Vary names, joined the way a cache compares them.
 func varyValues(h http.Header, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
 	out := make([]string, len(names))
 	for i, n := range names {
-		out[i] = strings.Join(h.Values(n), ", ")
+		vs := h[n]
+		if len(vs) == 1 {
+			out[i] = vs[0]
+		} else if len(vs) > 1 {
+			out[i] = strings.Join(vs, ", ")
+		}
 	}
 	return out
 }
 
+func varyMatches(h http.Header, names, vals []string) bool {
+	if len(names) != len(vals) {
+		return false
+	}
+	if len(names) == 0 {
+		return true
+	}
+	for i, n := range names {
+		var vs []string
+		if h != nil {
+			vs = h[n]
+		}
+		switch len(vs) {
+		case 0:
+			if vals[i] != "" {
+				return false
+			}
+		case 1:
+			if vs[0] != vals[i] {
+				return false
+			}
+		default:
+			if strings.Join(vs, ", ") != vals[i] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func varyKey(primary string, names, vals []string) string {
+	return varyKeyEnc(primary, names, vals, "")
+}
+
+func varyKeyEnc(primary string, names, vals []string, encoding string) string {
+	if len(names) == 0 && encoding == "" {
+		return primary
+	}
 	var b strings.Builder
 	b.WriteString(primary)
 	for i := range names {
@@ -150,19 +205,45 @@ func varyKey(primary string, names, vals []string) string {
 		b.WriteByte('=')
 		b.WriteString(vals[i])
 	}
+	if encoding != "" {
+		b.WriteByte(0)
+		b.WriteString("enc=")
+		b.WriteString(encoding)
+	}
 	return b.String()
 }
 
-// lookup returns the variant of primary whose Vary values match the request, marking it used.
-// Runs under RLock so concurrent cache hits scale linearly across CPU cores, promoting LRU
-// order with a non-blocking TryLock.
+// lookup returns the best variant of primary whose Vary values and Content-Encoding match the
+// request, marking it used. Runs under RLock so concurrent cache hits scale linearly across
+// CPU cores, promoting LRU order with a non-blocking TryLock.
 func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
 	s.mu.RLock()
+	variants := s.primary[primary]
 	var found *cacheEntry
-	for _, e := range s.primary[primary] {
-		if slicesEqual(varyValues(req, e.vary), e.varyVals) {
-			found = e
-			break
+	if len(variants) == 1 {
+		e := variants[0]
+		if varyMatches(req, e.vary, e.varyVals) {
+			if _, _, ok := encodingWeightHeader(req, e.encoding); ok {
+				found = e
+			}
+		}
+	} else if len(variants) > 1 {
+		var bestQ float64
+		var bestExp bool
+		var bestRank int
+		for _, e := range variants {
+			if !varyMatches(req, e.vary, e.varyVals) {
+				continue
+			}
+			q, exp, ok := encodingWeightHeader(req, e.encoding)
+			if !ok {
+				continue
+			}
+			rank := encodingRank(e.encoding)
+			if found == nil || q > bestQ || (q == bestQ && (exp && !bestExp || exp == bestExp && rank > bestRank)) {
+				found = e
+				bestQ, bestExp, bestRank = q, exp, rank
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -200,22 +281,64 @@ func (s *cacheStore) touch(e *cacheEntry) {
 
 // put stores e (replacing the same variant). Bodies above the memory threshold go to disk;
 // without a disk tier they are not stored. e.body must be set; put decides the tier.
+// Disk writes and evicted file unlinks run outside s.mu so readers are never stalled on I/O.
 func (s *cacheStore) put(e *cacheEntry) bool {
-	e.key = varyKey(e.primary, e.vary, e.varyVals)
+	e.key = varyKeyEnc(e.primary, e.vary, e.varyVals, e.encoding)
 	e.size = int64(len(e.body))
-	s.mu.Lock()
-	defer s.mu.Unlock()
+
+	// Fast pre-check under RLock so unstoreable objects never touch disk.
+	s.mu.RLock()
 	limit := s.maxObject
 	if e.objLimit > 0 {
 		limit = e.objLimit
 	}
-	if e.size > limit {
+	needDisk := e.size > s.threshold
+	dir := s.dir
+	diskLimit := s.diskLimit
+	storageShare := s.storageShare()
+	tooManyVariants := false
+	if e.maxVariants > 0 && s.entries[e.key] == nil && len(s.primary[e.primary]) >= e.maxVariants {
+		tooManyVariants = true
+	}
+	s.mu.RUnlock()
+
+	if e.size > limit || tooManyVariants {
 		return false
 	}
-	// The old variant goes first: its files sit at the same hashed path the new body is
-	// written to, and removing it after the write would unlink the new body.
-	if old := s.entries[e.key]; old != nil {
-		s.remove(old)
+	if needDisk {
+		if dir == "" || diskLimit <= 0 || e.size > diskLimit {
+			return false
+		}
+		if e.storage && (e.size > storageShare || (e.hostDiskLimit > 0 && e.size > e.hostDiskLimit)) {
+			return false
+		}
+		// Write body and meta to a unique generation path completely outside s.mu.
+		if !s.writeDiskUnique(e, dir) {
+			return false
+		}
+		e.body = nil
+		e.disk = true
+	}
+
+	var toRemove []string
+	s.mu.Lock()
+	limit = s.maxObject
+	if e.objLimit > 0 {
+		limit = e.objLimit
+	}
+	if e.size > limit {
+		s.mu.Unlock()
+		if e.disk {
+			removeEntryFiles(e.file)
+		}
+		return false
+	}
+	if e.disk {
+		if s.dir == "" || s.diskLimit <= 0 || e.size > s.diskLimit {
+			s.mu.Unlock()
+			removeEntryFiles(e.file)
+			return false
+		}
 	}
 	if e.maxVariants > 0 {
 		n := 0
@@ -225,21 +348,21 @@ func (s *cacheStore) put(e *cacheEntry) bool {
 			}
 		}
 		if n >= e.maxVariants {
+			s.mu.Unlock()
+			if e.disk {
+				removeEntryFiles(e.file)
+			}
 			return false
 		}
 	}
-	if e.size > s.threshold {
-		if s.dir == "" || s.diskLimit <= 0 || e.size > s.diskLimit {
-			return false
-		}
-		if e.storage && !s.makeRoomStorage(e) {
-			return false
-		}
-		if !s.writeDisk(e) {
-			return false
-		}
-		e.body = nil
-		e.disk = true
+	if e.disk && e.storage && !s.makeRoomStorage(e, &toRemove) {
+		s.mu.Unlock()
+		removeEntryFiles(e.file)
+		removeFiles(toRemove)
+		return false
+	}
+	if old := s.entries[e.key]; old != nil {
+		s.remove(old, &toRemove)
 	}
 	s.entries[e.key] = e
 	s.primary[e.primary] = append(s.primary[e.primary], e)
@@ -251,7 +374,10 @@ func (s *cacheStore) put(e *cacheEntry) bool {
 		e.elem = s.memLRU.PushFront(e)
 		s.memBytes += e.size
 	}
-	s.evict()
+	s.evict(&toRemove)
+	s.mu.Unlock()
+
+	removeFiles(toRemove)
 	return true
 }
 
@@ -271,7 +397,7 @@ func (s *cacheStore) countStorageDisk(e *cacheEntry, sign int64) {
 // makeRoomStorage evicts the least recently used storage-host entries (the host's own first)
 // until e fits its host's cap and the node-wide storage share; false when it never could
 // (s.mu held).
-func (s *cacheStore) makeRoomStorage(e *cacheEntry) bool {
+func (s *cacheStore) makeRoomStorage(e *cacheEntry, toRemove *[]string) bool {
 	share, hostCap := s.storageShare(), e.hostDiskLimit
 	if e.size > share || hostCap > 0 && e.size > hostCap {
 		return false
@@ -280,7 +406,7 @@ func (s *cacheStore) makeRoomStorage(e *cacheEntry) bool {
 		for el := s.diskLRU.Back(); el != nil && over(); {
 			prev := el.Prev()
 			if x := el.Value.(*cacheEntry); x.storage && (only == "" || x.host == only) {
-				s.remove(x)
+				s.remove(x, toRemove)
 				s.evictions.Add(1)
 			}
 			el = prev
@@ -298,12 +424,12 @@ func (s *cacheStore) makeRoomStorage(e *cacheEntry) bool {
 // without the lock. The copy keeps e's body or file and its place in the LRU. When e is no
 // longer in the store (evicted or replaced meanwhile) the copy is returned but not stored.
 func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Time, p cacheParams) *cacheEntry {
+	s.mu.Lock()
 	ne := *e
 	ne.header, ne.storedAt, ne.initAge, ne.ttl, ne.swr, ne.sie, ne.etag, ne.lastMod = header, storedAt, p.initAge, p.ttl, p.swr, p.sie, p.etag, p.lastMod
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.entries[e.key] != e {
 		ne.elem = nil
+		s.mu.Unlock()
 		return &ne
 	}
 	s.entries[e.key] = &ne
@@ -313,17 +439,18 @@ func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Ti
 			vs[i] = &ne
 		}
 	}
-	if e.elem != nil {
-		e.elem.Value = &ne
+	if ne.elem != nil {
+		ne.elem.Value = &ne
 	}
+	s.mu.Unlock()
 	if ne.disk {
-		s.writeMeta(&ne)
+		s.writeMetaRefresh(&ne)
 	}
 	return &ne
 }
 
-// remove drops e (s.mu held).
-func (s *cacheStore) remove(e *cacheEntry) {
+// remove drops e from the in-memory index and records its disk file for deferred unlink (s.mu held).
+func (s *cacheStore) remove(e *cacheEntry, toRemove *[]string) {
 	if s.entries[e.key] != e {
 		return
 	}
@@ -344,8 +471,9 @@ func (s *cacheStore) remove(e *cacheEntry) {
 		s.diskLRU.Remove(e.elem)
 		s.diskBytes -= e.size
 		s.countStorageDisk(e, -1)
-		_ = os.Remove(e.file)
-		_ = os.Remove(strings.TrimSuffix(e.file, ".body") + ".meta")
+		if toRemove != nil && e.file != "" {
+			*toRemove = append(*toRemove, e.file)
+		}
 	} else {
 		s.memLRU.Remove(e.elem)
 		s.memBytes -= e.size
@@ -353,22 +481,47 @@ func (s *cacheStore) remove(e *cacheEntry) {
 	e.elem = nil
 }
 
+// removeKey drops a single entry by key in O(1), unlinking disk files outside s.mu.
+func (s *cacheStore) removeKey(key string) {
+	var toRemove []string
+	s.mu.Lock()
+	if e := s.entries[key]; e != nil {
+		s.remove(e, &toRemove)
+	}
+	s.mu.Unlock()
+	removeFiles(toRemove)
+}
+
+// removeEntry drops e if it is still the active entry for e.key in O(1), unlinking outside s.mu.
+func (s *cacheStore) removeEntry(e *cacheEntry) {
+	if e == nil {
+		return
+	}
+	var toRemove []string
+	s.mu.Lock()
+	if s.entries[e.key] == e {
+		s.remove(e, &toRemove)
+	}
+	s.mu.Unlock()
+	removeFiles(toRemove)
+}
+
 // evict trims both tiers to their limits, least recently used first (s.mu held).
-func (s *cacheStore) evict() {
+func (s *cacheStore) evict(toRemove *[]string) {
 	for s.memBytes > s.memLimit && s.memLRU.Len() > 0 {
-		s.remove(s.memLRU.Back().Value.(*cacheEntry))
+		s.remove(s.memLRU.Back().Value.(*cacheEntry), toRemove)
 		s.evictions.Add(1)
 	}
 	for s.diskBytes > s.diskLimit && s.diskLRU.Len() > 0 {
-		s.remove(s.diskLRU.Back().Value.(*cacheEntry))
+		s.remove(s.diskLRU.Back().Value.(*cacheEntry), toRemove)
 		s.evictions.Add(1)
 	}
 }
 
 // purge drops every entry keep returns false for; it returns how many went.
 func (s *cacheStore) purge(keep func(*cacheEntry) bool) int {
+	var toRemove []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var gone []*cacheEntry
 	for _, e := range s.entries {
 		if !keep(e) {
@@ -376,8 +529,10 @@ func (s *cacheStore) purge(keep func(*cacheEntry) bool) int {
 		}
 	}
 	for _, e := range gone {
-		s.remove(e)
+		s.remove(e, &toRemove)
 	}
+	s.mu.Unlock()
+	removeFiles(toRemove)
 	return len(gone)
 }
 
@@ -398,8 +553,8 @@ type cacheStats struct {
 }
 
 func (s *cacheStore) stats() cacheStats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return cacheStats{memBytes: s.memBytes, diskBytes: s.diskBytes, memEntries: s.memLRU.Len(), diskEntries: s.diskLRU.Len(), evictions: s.evictions.Load()}
 }
 
@@ -409,8 +564,8 @@ type storageHostStats struct{ bytes, entries int64 }
 // storageHosts totals the storage-host entries per host. It walks the index, so it is for the
 // heartbeat (every few seconds), not for a request.
 func (s *cacheStore) storageHosts() map[string]storageHostStats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var out map[string]storageHostStats
 	for _, e := range s.entries {
 		if !e.storage {
@@ -430,13 +585,14 @@ func (s *cacheStore) storageHosts() map[string]storageHostStats {
 // open returns the body. A disk body that is gone (evicted meanwhile) is an error.
 func (s *cacheStore) open(e *cacheEntry) (io.ReadCloser, error) {
 	if !e.disk {
-		return io.NopCloser(strings.NewReader(string(e.body))), nil
+		return io.NopCloser(bytes.NewReader(e.body)), nil
 	}
 	return os.Open(e.file)
 }
 
-// Disk tier. <dir>/<hash>.body holds the body, <dir>/<hash>.meta the JSON metadata; the meta
-// is written last, so a meta file means a complete body. Files are 0600 in a 0700 directory.
+// Disk tier. <dir>/<hash>[-<gen>].body holds the body, <dir>/<hash>[-<gen>].meta the JSON
+// metadata; the meta is written last, so a meta file means a complete body. Files are 0600
+// in a 0700 directory.
 
 type cacheMeta struct {
 	Key      string      `json:"key"`
@@ -461,18 +617,41 @@ type cacheMeta struct {
 }
 
 func (s *cacheStore) base(key string) string {
-	h := sha256.Sum256([]byte(key))
-	return filepath.Join(s.dir, hex.EncodeToString(h[:16]))
+	return cacheBase(s.dir, key)
 }
 
-// writeDisk writes body then meta (s.mu held; e.body set).
-func (s *cacheStore) writeDisk(e *cacheEntry) bool {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+func cacheBase(dir, key string) string {
+	h := sha256.Sum256([]byte(key))
+	return filepath.Join(dir, hex.EncodeToString(h[:16]))
+}
+
+func metaPathOf(bodyFile string) string {
+	return strings.TrimSuffix(bodyFile, ".body") + ".meta"
+}
+
+func removeEntryFiles(bodyFile string) {
+	if bodyFile == "" {
+		return
+	}
+	_ = os.Remove(bodyFile)
+	_ = os.Remove(metaPathOf(bodyFile))
+}
+
+func removeFiles(files []string) {
+	for _, f := range files {
+		removeEntryFiles(f)
+	}
+}
+
+// writeDiskUnique writes body then meta to a generation-unique path outside s.mu.
+func (s *cacheStore) writeDiskUnique(e *cacheEntry, dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		s.log.Warn("edge cache: disk tier unavailable", "err", err)
 		return false
 	}
-	base := s.base(e.key)
-	e.file = base + ".body"
+	seq := s.fileSeq.Add(1)
+	stem := cacheBase(dir, e.key) + "-" + s.runID + "-" + strconv.FormatUint(seq, 36)
+	e.file = stem + ".body"
 	if err := atomicfile.Write(e.file, e.body, 0o600); err != nil {
 		s.log.Warn("edge cache: write body", "err", err)
 		return false
@@ -484,19 +663,66 @@ func (s *cacheStore) writeDisk(e *cacheEntry) bool {
 	return true
 }
 
-func (s *cacheStore) writeMeta(e *cacheEntry) bool {
+func marshalMeta(e *cacheEntry) ([]byte, error) {
 	m := cacheMeta{Key: e.key, Primary: e.primary, Host: e.host, Deploy: e.deploy, Path: e.path, Status: e.status, Header: e.header, Size: e.size,
 		StoredAt: e.storedAt, InitAge: int64(e.initAge), TTL: int64(e.ttl), SWR: int64(e.swr), SIE: int64(e.sie), Vary: e.vary, VaryVals: e.varyVals,
 		Encoding: e.encoding, ETag: e.etag, LastMod: e.lastMod, Storage: e.storage}
-	b, err := json.Marshal(m)
+	return json.Marshal(m)
+}
+
+func (s *cacheStore) writeMeta(e *cacheEntry) bool {
+	b, err := marshalMeta(e)
 	if err == nil {
-		err = atomicfile.Write(strings.TrimSuffix(e.file, ".body")+".meta", b, 0o600)
+		err = atomicfile.Write(metaPathOf(e.file), b, 0o600)
 	}
 	if err != nil {
 		s.log.Warn("edge cache: write metadata", "err", err)
 		return false
 	}
 	return true
+}
+
+// writeMetaRefresh stages refreshed metadata outside s.mu, then commits under RLock only if
+// ne is still active so a concurrent eviction/removal cannot be left with an orphan .meta file.
+func (s *cacheStore) writeMetaRefresh(ne *cacheEntry) {
+	b, err := marshalMeta(ne)
+	if err != nil {
+		s.log.Warn("edge cache: write metadata", "err", err)
+		return
+	}
+	metaPath := metaPathOf(ne.file)
+	tmp, err := os.CreateTemp(filepath.Dir(metaPath), ".tmp-meta-*")
+	if err != nil {
+		s.log.Warn("edge cache: write metadata", "err", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err = tmp.Write(b); err == nil {
+		err = tmp.Chmod(0o600)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		s.log.Warn("edge cache: write metadata", "err", err)
+		return
+	}
+	s.mu.RLock()
+	stillActive := s.entries[ne.key] == ne
+	if stillActive {
+		err = os.Rename(tmpPath, metaPath)
+	}
+	s.mu.RUnlock()
+	if !stillActive {
+		_ = os.Remove(tmpPath)
+	} else if err != nil {
+		_ = os.Remove(tmpPath)
+		s.log.Warn("edge cache: write metadata", "err", err)
+	}
 }
 
 // load rebuilds the disk index from the metadata files. Corrupt or truncated entries and
@@ -516,6 +742,10 @@ func (s *cacheStore) load() {
 	var es []*cacheEntry
 	bodies := map[string]bool{}
 	for _, n := range names {
+		if !n.IsDir() && strings.HasPrefix(n.Name(), ".tmp-meta-") {
+			_ = os.Remove(filepath.Join(s.dir, n.Name()))
+			continue
+		}
 		if strings.HasSuffix(n.Name(), ".body") {
 			bodies[n.Name()] = true
 		}
@@ -539,18 +769,18 @@ func (s *cacheStore) load() {
 		_ = os.Remove(filepath.Join(s.dir, b))
 	}
 	sort.Slice(es, func(i, j int) bool { return es[i].storedAt.Before(es[j].storedAt) })
+	var toRemove []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, e := range es {
 		if old := s.entries[e.key]; old != nil {
-			s.remove(old)
+			s.remove(old, &toRemove)
 		}
 		// A body small enough for the memory tier was saved by persistMemory when the last
 		// process stopped: it goes back to memory, and its files go (an entry is in one tier).
 		if e.size <= s.threshold {
 			body, err := os.ReadFile(e.file)
 			_ = os.Remove(e.file)
-			_ = os.Remove(strings.TrimSuffix(e.file, ".body") + ".meta")
+			_ = os.Remove(metaPathOf(e.file))
 			if err != nil || int64(len(body)) != e.size {
 				continue
 			}
@@ -567,7 +797,9 @@ func (s *cacheStore) load() {
 		s.diskBytes += e.size
 		s.countStorageDisk(e, 1)
 	}
-	s.evict()
+	s.evict(&toRemove)
+	s.mu.Unlock()
+	removeFiles(toRemove)
 }
 
 // persistMemory saves the memory tier next to the disk tier when the edge stops, so an agent
@@ -575,17 +807,21 @@ func (s *cacheStore) load() {
 // back. Least recently used first, so the files' order is the LRU order load rebuilds. It
 // returns how many entries were saved; without a cache directory nothing is.
 func (s *cacheStore) persistMemory() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.dir == "" {
+	s.mu.RLock()
+	dir := s.dir
+	if dir == "" {
+		s.mu.RUnlock()
 		return 0
 	}
-	n := 0
+	snap := make([]cacheEntry, 0, s.memLRU.Len())
 	for el := s.memLRU.Back(); el != nil; el = el.Prev() {
-		e := el.Value.(*cacheEntry)
-		// A copy: requests still being answered read e without the lock.
-		saved := *e
-		if s.writeDisk(&saved) {
+		// Copy: requests still being answered read e without the lock.
+		snap = append(snap, *el.Value.(*cacheEntry))
+	}
+	s.mu.RUnlock()
+	n := 0
+	for i := range snap {
+		if s.writeDiskUnique(&snap[i], dir) {
 			n++
 		}
 	}
@@ -605,7 +841,9 @@ func (s *cacheStore) readMeta(metaPath, bodyPath string) (*cacheEntry, bool) {
 	if err != nil || st.Size() != m.Size || m.Size < 0 {
 		return nil, false
 	}
-	if m.Key != varyKey(m.Primary, m.Vary, m.VaryVals) || s.base(m.Key)+".meta" != metaPath {
+	expectedBase := s.base(m.Key)
+	validName := metaPath == expectedBase+".meta" || (strings.HasPrefix(metaPath, expectedBase+"-") && strings.HasSuffix(metaPath, ".meta"))
+	if m.Key != varyKeyEnc(m.Primary, m.Vary, m.VaryVals, m.Encoding) || !validName {
 		return nil, false
 	}
 	return &cacheEntry{key: m.Key, primary: m.Primary, host: m.Host, deploy: m.Deploy, path: m.Path, status: m.Status, header: m.Header, file: bodyPath, size: m.Size,

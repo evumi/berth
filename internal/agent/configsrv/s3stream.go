@@ -26,6 +26,7 @@ type s3Rewriter struct {
 	remain int64
 	after  rwState // the state a counted body ends in
 	line   []byte  // the head or line being collected
+	out    []byte  // reusable output buffer across chunks
 
 	// rewritten counts requests that got another key; refused those the read port turned away.
 	rewritten int
@@ -58,10 +59,30 @@ func newS3Rewriter(route func() *s3Route, m s3Member, readOnly bool) *s3Rewriter
 // true when the request must not reach any member (a write on the read gateway): the caller
 // answers it and ends the connection.
 func (w *s3Rewriter) process(p []byte) (out []byte, refuse bool) {
+	if len(p) == 0 {
+		return nil, false
+	}
+	// Zero-copy fast paths for raw passthrough and full-chunk body forwarding.
+	if w.state == rwRaw {
+		return p, false
+	}
+	if w.state == rwBody && int64(len(p)) <= w.remain {
+		w.remain -= int64(len(p))
+		if w.remain == 0 {
+			w.state = w.after
+		}
+		return p, false
+	}
+	if cap(w.out) > maxS3Head {
+		w.out = nil
+	}
+	out = w.out[:0]
 	for len(p) > 0 {
 		switch w.state {
 		case rwRaw:
-			return append(out, p...), false
+			out = append(out, p...)
+			w.out = out
+			return out, false
 		case rwBody:
 			n := int(min(w.remain, int64(len(p))))
 			out = append(out, p[:n]...)
@@ -78,13 +99,15 @@ func (w *s3Rewriter) process(p []byte) (out []byte, refuse bool) {
 				if len(w.line) > maxS3Head {
 					out, w.line, w.state = append(out, w.line...), nil, rwRaw
 				}
+				w.out = out
 				return out, false
 			}
 			head := w.line[:i+4]
 			rest := bytes.Clone(w.line[i+4:])
-			w.line = nil
+			w.line = w.line[:0]
 			h, refused := w.head(head)
 			if refused {
+				w.out = out
 				return out, true
 			}
 			out = append(out, h...)
@@ -97,12 +120,13 @@ func (w *s3Rewriter) process(p []byte) (out []byte, refuse bool) {
 				if len(w.line) > maxS3ChunkLine {
 					out, w.line, w.state = append(out, w.line...), nil, rwRaw
 				}
+				w.out = out
 				return out, false
 			}
 			line := w.line[:i]
 			rest := bytes.Clone(w.line[i+2:])
 			out = append(out, w.line[:i+2]...)
-			w.line = nil
+			w.line = w.line[:0]
 			p = rest
 			if w.state == rwTrailer {
 				if len(line) == 0 {
@@ -113,6 +137,7 @@ func (w *s3Rewriter) process(p []byte) (out []byte, refuse bool) {
 			size, ok := chunkSize(line)
 			if !ok {
 				out, w.state = append(out, p...), rwRaw
+				w.out = out
 				return out, false
 			}
 			if size == 0 {
@@ -122,6 +147,7 @@ func (w *s3Rewriter) process(p []byte) (out []byte, refuse bool) {
 			w.state, w.after, w.remain = rwBody, rwChunkSize, size+2 // the data and its CRLF
 		}
 	}
+	w.out = out
 	return out, false
 }
 
@@ -229,8 +255,5 @@ func (w *s3Rewriter) resign(sr *sigRequest, authorization string) (string, bool)
 	if to == nil || to.access == in.access {
 		return "", false
 	}
-	if !sigVerify(sr, a, in.secret) {
-		return "", false
-	}
-	return sigAuthorization(sr, a, to.access, to.secret)
+	return sigVerifyAndResign(sr, a, in.secret, to.access, to.secret)
 }

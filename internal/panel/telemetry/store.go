@@ -72,9 +72,10 @@ type orgHandle struct {
 	dir     string
 	hotPath string
 
-	dbMu    sync.Mutex
-	hotDB   *sql.DB
-	yearDBs map[int]*yearShard
+	dbMu        sync.Mutex
+	hotDB       *sql.DB
+	yearDBs     map[int]*yearShard
+	sealedYears map[int]bool
 
 	writeMu sync.RWMutex
 
@@ -90,11 +91,12 @@ type systemHandle struct {
 	dir     string
 	hotPath string
 
-	writeMu  sync.RWMutex
-	dbMu     sync.Mutex
-	hotDB    *sql.DB
-	yearDBs  map[int]*yearShard
-	lastUsed time.Time
+	writeMu     sync.RWMutex
+	dbMu        sync.Mutex
+	hotDB       *sql.DB
+	yearDBs     map[int]*yearShard
+	sealedYears map[int]bool
+	lastUsed    time.Time
 }
 
 // Open initializes a Store rooted at <dataDir>/telemetry without creating files eagerly.
@@ -512,6 +514,9 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			return ys.db, nil
 		}
 	}
+	if writable && h.sealedYears[year] {
+		return nil, ErrShardSealed
+	}
 	path := filepath.Join(h.dir, YearFileName(year))
 	expected := ShardMeta{
 		Scope:     ScopeOrg,
@@ -531,10 +536,22 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			return nil, err
 		}
 		h.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		if meta.Sealed {
+			if h.sealedYears == nil {
+				h.sealedYears = map[int]bool{}
+			}
+			h.sealedYears[year] = true
+		}
 		return db, nil
 	}
 	db, err := OpenWritableShard(ctx, path, expected, true, initOrgYearSchema, now)
 	if err != nil {
+		if errors.Is(err, ErrShardSealed) {
+			if h.sealedYears == nil {
+				h.sealedYears = map[int]bool{}
+			}
+			h.sealedYears[year] = true
+		}
 		return nil, err
 	}
 	h.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: false, sealed: false}
@@ -542,6 +559,7 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 }
 
 func (h *orgHandle) closeYearLocked(year int) error {
+	delete(h.sealedYears, year)
 	ys, ok := h.yearDBs[year]
 	if !ok {
 		return nil
@@ -618,6 +636,9 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 			return ys.db, nil
 		}
 	}
+	if writable && sh.sealedYears[year] {
+		return nil, ErrShardSealed
+	}
 	path := filepath.Join(sh.dir, YearFileName(year))
 	expected := ShardMeta{
 		Scope:     ScopeSystem,
@@ -636,10 +657,22 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 			return nil, err
 		}
 		sh.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		if meta.Sealed {
+			if sh.sealedYears == nil {
+				sh.sealedYears = map[int]bool{}
+			}
+			sh.sealedYears[year] = true
+		}
 		return db, nil
 	}
 	db, err := OpenWritableShard(ctx, path, expected, true, initSystemYearSchema, now)
 	if err != nil {
+		if errors.Is(err, ErrShardSealed) {
+			if sh.sealedYears == nil {
+				sh.sealedYears = map[int]bool{}
+			}
+			sh.sealedYears[year] = true
+		}
 		return nil, err
 	}
 	sh.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: false, sealed: false}
@@ -647,6 +680,7 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 }
 
 func (sh *systemHandle) closeYearLocked(year int) error {
+	delete(sh.sealedYears, year)
 	ys, ok := sh.yearDBs[year]
 	if !ok {
 		return nil

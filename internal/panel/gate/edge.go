@@ -20,7 +20,8 @@ var _ routing.EdgeSource = (*Gate)(nil)
 // are distinguishable from application HTTP error responses. Each domain's environment, project and
 // service are loaded through the domain's own org.
 func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.EdgeInput, error) {
-	revoked, err := g.c.Store.System().RevokedShareLinks(ctx, g.c.Now())
+	st := routing.CachedStore(ctx, g.c.Store)
+	revoked, err := st.System().RevokedShareLinks(ctx, g.c.Now())
 	if err != nil {
 		return nil, fmt.Errorf("revoked share links: %w", err)
 	}
@@ -39,6 +40,7 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 	envs := map[envKey]*core.Environment{}
 	projects := map[envKey]*core.Project{}
 	metas := map[[3]string]*agentpb.EdgeDeployment{}
+	analyticsCache := map[[3]string]*core.AnalyticsProfile{}
 	redirects := map[[2]string][]core.EdgeRedirect{}
 	skip := func(err error) bool { return errors.Is(err, core.ErrNotFound) }
 	for _, d := range domains {
@@ -46,7 +48,7 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
 		}
-		os := g.c.Store.Org(d.OrgID)
+		os := st.Org(d.OrgID)
 		ek := envKey{d.OrgID, d.EnvironmentID}
 		env, ok := envs[ek]
 		if !ok {
@@ -96,9 +98,13 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		if meta == nil {
 			continue
 		}
-		analytics, err := g.analyticsProfile(ctx, d, env)
-		if err != nil {
-			return nil, err
+		analytics, ok := analyticsCache[mk]
+		if !ok {
+			analytics, err = g.analyticsProfile(ctx, d, env)
+			if err != nil {
+				return nil, err
+			}
+			analyticsCache[mk] = analytics
 		}
 		rk := [2]string{d.OrgID, d.ServiceID}
 		reds, ok := redirects[rk]
@@ -122,7 +128,7 @@ func (g *Gate) analyticsProfile(ctx context.Context, d core.Domain, env *core.En
 	if env.Kind != core.EnvProduction {
 		return nil, nil
 	}
-	os := g.c.Store.Org(d.OrgID)
+	os := routing.CachedStore(ctx, g.c.Store).Org(d.OrgID)
 	b, err := os.AnalyticsBinding(ctx, d.ServiceID, env.ID)
 	if errors.Is(err, core.ErrNotFound) {
 		return nil, nil
@@ -165,7 +171,7 @@ func (g *Gate) analyticsProfile(ctx context.Context, d core.Domain, env *core.En
 
 // deployment is the toolbar's metadata for one (service, environment).
 func (g *Gate) deployment(ctx context.Context, d core.Domain, env *core.Environment, p *core.Project, protected bool) (*agentpb.EdgeDeployment, error) {
-	os := g.c.Store.Org(d.OrgID)
+	os := routing.CachedStore(ctx, g.c.Store).Org(d.OrgID)
 	svc, err := os.Service(ctx, d.ServiceID)
 	if err != nil {
 		return nil, err

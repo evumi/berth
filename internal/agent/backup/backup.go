@@ -13,7 +13,6 @@ package backup
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -31,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -347,7 +347,12 @@ func (r *Runner) Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.Back
 		payloadDst = ew
 	}
 	sum := sha256.New()
-	gz := gzip.NewWriter(io.MultiWriter(payloadDst, sum))
+	gz, err := gzip.NewWriterLevel(io.MultiWriter(payloadDst, sum), gzip.BestSpeed)
+	if err != nil {
+		_ = pw.CloseWithError(err)
+		<-upload
+		return nil, err
+	}
 	if p.httpDump {
 		err = fetchDump(ctx, dumpURL, p.token, gz)
 	} else {

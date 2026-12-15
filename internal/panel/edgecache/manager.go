@@ -84,7 +84,7 @@ func New(c Config) *Manager {
 
 func (m *Manager) Settings(ctx context.Context) (core.EdgeCachePlatform, error) {
 	v := core.DefaultEdgeCachePlatform()
-	b, err := m.c.Store.System().SystemSetting(ctx, SettingKey)
+	b, err := routing.CachedStore(ctx, m.c.Store).System().SystemSetting(ctx, SettingKey)
 	if errors.Is(err, core.ErrNotFound) {
 		return v, nil
 	}
@@ -251,6 +251,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		return nil, err
 	}
 	out.Cache = &p
+	st := routing.CachedStore(ctx, m.c.Store)
 	off := map[[2]string]bool{}
 	for _, d := range domains {
 		h, ok := out.Hosts[d.ID]
@@ -260,7 +261,7 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		k := [2]string{d.OrgID, d.ServiceID}
 		v, seen := off[k]
 		if !seen {
-			s, err := m.c.Store.Org(d.OrgID).ServiceEdgeCache(ctx, d.ServiceID)
+			s, err := st.Org(d.OrgID).ServiceEdgeCache(ctx, d.ServiceID)
 			if errors.Is(err, core.ErrNotFound) {
 				continue
 			}

@@ -3,29 +3,352 @@ package staticbundle
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
 )
 
+type patternKind uint8
+
+const (
+	patKindRoot patternKind = iota
+	patKindCatchAll
+	patKindExact
+	patKindPrefixSplat
+	patKindSuffixWildcard
+	patKindSegments
+)
+
+type compiledSeg struct {
+	raw        string
+	isSplat    bool
+	isParam    bool
+	paramName  string
+	isWildcard bool
+	pre        string
+	suf        string
+}
+
+type compiledPattern struct {
+	kind       patternKind
+	exact      string // trimmed of leading '/'
+	prefix     string // patKindPrefixSplat: prefix without trailing "/*"; patKindSuffixWildcard: dir prefix including trailing '/' (or "")
+	wildPre    string // patKindSuffixWildcard: prefix before '*' in final segment
+	wildSuf    string // patKindSuffixWildcard: suffix after '*' in final segment
+	segs       []compiledSeg
+	paramCount int
+}
+
+type paramKV struct {
+	k, v string
+}
+
+type headerKV struct {
+	k, v string
+}
+
+type compiledRedirectRule struct {
+	pat     compiledPattern
+	hasVars bool
+}
+
+type compiledHeaderRule struct {
+	pat     compiledPattern
+	headers []headerKV
+}
+
 // RedirectRule is a compiled, ReDoS-free redirect or same-site static rewrite rule.
 type RedirectRule struct {
-	From   string `json:"from"`
-	To     string `json:"to"`
-	Status int    `json:"status"` // 200, 301, 302, 307, 308, 404
-	Force  bool   `json:"force,omitempty"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Status   int    `json:"status"` // 200, 301, 302, 307, 308, 404
+	Force    bool   `json:"force,omitempty"`
+	compiled *compiledRedirectRule
+}
+
+// UnmarshalJSON decodes a RedirectRule and pre-compiles its matcher.
+func (r *RedirectRule) UnmarshalJSON(data []byte) error {
+	type rawRedirectRule struct {
+		From   string `json:"from"`
+		To     string `json:"to"`
+		Status int    `json:"status"`
+		Force  bool   `json:"force,omitempty"`
+	}
+	var raw rawRedirectRule
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*r = RedirectRule{
+		From:   raw.From,
+		To:     raw.To,
+		Status: raw.Status,
+		Force:  raw.Force,
+	}
+	r.compile()
+	return nil
+}
+
+func (r *RedirectRule) compile() {
+	r.compiled = &compiledRedirectRule{
+		pat:     compilePattern(r.From, false),
+		hasVars: strings.ContainsRune(r.To, ':'),
+	}
 }
 
 // HeaderRule attaches sanitized headers to requests whose path matches Path.
 type HeaderRule struct {
-	Path    string            `json:"path"`
-	Headers map[string]string `json:"headers"`
+	Path     string            `json:"path"`
+	Headers  map[string]string `json:"headers"`
+	compiled *compiledHeaderRule
+}
+
+// UnmarshalJSON decodes a HeaderRule and pre-compiles its matcher and sanitized header slice.
+func (r *HeaderRule) UnmarshalJSON(data []byte) error {
+	type rawHeaderRule struct {
+		Path    string            `json:"path"`
+		Headers map[string]string `json:"headers"`
+	}
+	var raw rawHeaderRule
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*r = HeaderRule{
+		Path:    raw.Path,
+		Headers: raw.Headers,
+	}
+	r.compile()
+	return nil
+}
+
+func (r *HeaderRule) compile() {
+	kvs := make([]headerKV, 0, len(r.Headers))
+	for k, v := range r.Headers {
+		if DeniedHeader(k) || !validHeaderName(k) || !validHeaderValue(v) {
+			continue
+		}
+		kvs = append(kvs, headerKV{k: http.CanonicalHeaderKey(k), v: v})
+	}
+	slices.SortFunc(kvs, func(a, b headerKV) int {
+		if c := strings.Compare(a.k, b.k); c != 0 {
+			return c
+		}
+		return strings.Compare(a.v, b.v)
+	})
+	r.compiled = &compiledHeaderRule{
+		pat:     compilePattern(r.Path, true),
+		headers: kvs,
+	}
+}
+
+func compilePattern(pattern string, allowSuffixWildcard bool) compiledPattern {
+	if pattern == "/" {
+		return compiledPattern{kind: patKindRoot}
+	}
+	pat := strings.TrimPrefix(pattern, "/")
+	if pat == "*" {
+		return compiledPattern{kind: patKindCatchAll}
+	}
+	rawSegs := strings.Split(pat, "/")
+	segs := make([]compiledSeg, len(rawSegs))
+	hasParam := false
+	splatCount := 0
+	hasSuffixWild := false
+	paramCount := 0
+	for i, ps := range rawSegs {
+		cs := compiledSeg{raw: ps}
+		switch {
+		case ps == "*":
+			cs.isSplat = true
+			splatCount++
+		case allowSuffixWildcard && i == len(rawSegs)-1 && strings.ContainsRune(ps, '*'):
+			pre, suf, _ := strings.Cut(ps, "*")
+			cs.isWildcard = true
+			cs.pre = pre
+			cs.suf = suf
+			hasSuffixWild = true
+		case strings.HasPrefix(ps, ":"):
+			cs.isParam = true
+			cs.paramName = ps[1:]
+			hasParam = true
+			paramCount++
+		}
+		segs[i] = cs
+	}
+	if !hasParam && splatCount == 0 && !hasSuffixWild {
+		return compiledPattern{kind: patKindExact, exact: pat}
+	}
+	if !hasParam && splatCount == 1 && !hasSuffixWild && len(rawSegs) >= 2 && segs[len(segs)-1].isSplat {
+		// Prefix ends with "/*": matches "/prefix", "/prefix/", and "/prefix/..."
+		return compiledPattern{
+			kind:   patKindPrefixSplat,
+			prefix: strings.TrimSuffix(pat, "/*"),
+		}
+	}
+	if !hasParam && splatCount == 0 && hasSuffixWild {
+		last := segs[len(segs)-1]
+		var dirPrefix string
+		if len(rawSegs) > 1 {
+			dirPrefix = strings.Join(rawSegs[:len(rawSegs)-1], "/") + "/"
+		}
+		return compiledPattern{
+			kind:    patKindSuffixWildcard,
+			prefix:  dirPrefix,
+			wildPre: last.pre,
+			wildSuf: last.suf,
+		}
+	}
+	return compiledPattern{
+		kind:       patKindSegments,
+		segs:       segs,
+		paramCount: paramCount,
+	}
+}
+
+func splitPathInto(req string, buf []string) []string {
+	if req == "" {
+		buf = append(buf[:0], "")
+		return buf
+	}
+	out := buf[:0]
+	for {
+		i := strings.IndexByte(req, '/')
+		if i < 0 {
+			out = append(out, req)
+			return out
+		}
+		out = append(out, req[:i])
+		req = req[i+1:]
+	}
+}
+
+// matchCompiled evaluates cp against reqPath (with reqTrimmed == strings.TrimPrefix(reqPath, "/")).
+// reqSegs is lazily populated via getSegs only when patKindSegments is encountered.
+func matchCompiled(cp *compiledPattern, reqPath, reqTrimmed string, getSegs func() []string, paramBuf []paramKV) ([]paramKV, string, bool) {
+	switch cp.kind {
+	case patKindRoot:
+		return nil, "", reqPath == "/"
+	case patKindCatchAll:
+		return nil, reqTrimmed, true
+	case patKindExact:
+		return nil, "", reqTrimmed == cp.exact
+	case patKindPrefixSplat:
+		if !strings.HasPrefix(reqTrimmed, cp.prefix) {
+			return nil, "", false
+		}
+		n := len(cp.prefix)
+		if len(reqTrimmed) == n {
+			return nil, "", true
+		}
+		if reqTrimmed[n] == '/' {
+			return nil, reqTrimmed[n+1:], true
+		}
+		return nil, "", false
+	case patKindSuffixWildcard:
+		rest := reqTrimmed
+		if cp.prefix != "" {
+			if !strings.HasPrefix(rest, cp.prefix) {
+				return nil, "", false
+			}
+			rest = rest[len(cp.prefix):]
+		}
+		if len(rest) >= len(cp.wildPre)+len(cp.wildSuf) && strings.HasPrefix(rest, cp.wildPre) && strings.HasSuffix(rest, cp.wildSuf) {
+			return nil, rest[len(cp.wildPre) : len(rest)-len(cp.wildSuf)], true
+		}
+		return nil, "", false
+	default:
+		reqSegs := getSegs()
+		params := paramBuf[:0]
+		for i := range cp.segs {
+			ps := &cp.segs[i]
+			if ps.isSplat {
+				if i > len(reqSegs) {
+					return nil, "", false
+				}
+				return params, joinRemaining(reqSegs[i:]), true
+			}
+			if i >= len(reqSegs) {
+				return nil, "", false
+			}
+			rs := reqSegs[i]
+			if ps.isWildcard {
+				rest := joinRemaining(reqSegs[i:])
+				if len(rest) >= len(ps.pre)+len(ps.suf) && strings.HasPrefix(rest, ps.pre) && strings.HasSuffix(rest, ps.suf) {
+					return params, rest[len(ps.pre) : len(rest)-len(ps.suf)], true
+				}
+				return nil, "", false
+			}
+			if ps.isParam {
+				if rs == "" {
+					return nil, "", false
+				}
+				params = append(params, paramKV{k: ps.paramName, v: rs})
+				continue
+			}
+			if ps.raw != rs {
+				return nil, "", false
+			}
+		}
+		if len(reqSegs) != len(cp.segs) {
+			return nil, "", false
+		}
+		return params, "", true
+	}
+}
+
+func joinRemaining(segs []string) string {
+	switch len(segs) {
+	case 0:
+		return ""
+	case 1:
+		return segs[0]
+	default:
+		return strings.Join(segs, "/")
+	}
+}
+
+func expandTargetKVs(target string, params []paramKV, splat string) string {
+	if !strings.ContainsRune(target, ':') {
+		return target
+	}
+	var b strings.Builder
+	b.Grow(len(target) + len(splat))
+	for i := 0; i < len(target); {
+		if target[i] == ':' {
+			j := i + 1
+			for j < len(target) && isIdentChar(target[j]) {
+				j++
+			}
+			name := target[i+1 : j]
+			if name == "splat" {
+				b.WriteString(splat)
+				i = j
+				continue
+			}
+			matched := false
+			for k := len(params) - 1; k >= 0; k-- {
+				if params[k].k == name {
+					b.WriteString(params[k].v)
+					i = j
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		b.WriteByte(target[i])
+		i++
+	}
+	return b.String()
 }
 
 // ParseRedirects parses Netlify / Cloudflare Pages style _redirects content.
@@ -141,6 +464,7 @@ func validateRedirectRule(r RedirectRule) (RedirectRule, error) {
 			}
 		}
 	}
+	r.compile()
 	return r, nil
 }
 
@@ -303,15 +627,47 @@ func isIdentChar(c byte) bool {
 // EvaluateRedirects finds the first matching rule. fileExists reports whether reqPath maps to an
 // existing static asset (so non-forced rules are skipped when a file exists).
 func EvaluateRedirects(rules []RedirectRule, reqPath string, fileExists bool) (rule RedirectRule, target string, matched bool) {
-	for _, r := range rules {
+	if len(rules) == 0 {
+		return RedirectRule{}, "", false
+	}
+	reqTrimmed := strings.TrimPrefix(reqPath, "/")
+	var segBuf [16]string
+	var reqSegs []string
+	segsReady := false
+	getSegs := func() []string {
+		if !segsReady {
+			reqSegs = splitPathInto(reqTrimmed, segBuf[:0])
+			segsReady = true
+		}
+		return reqSegs
+	}
+	var paramBuf [8]paramKV
+	for i := range rules {
+		r := &rules[i]
 		if fileExists && !r.Force {
 			continue
 		}
-		params, splat, ok := MatchPattern(r.From, reqPath, false)
+		var (
+			params  []paramKV
+			splat   string
+			ok      bool
+			hasVars bool
+		)
+		if r.compiled != nil {
+			params, splat, ok = matchCompiled(&r.compiled.pat, reqPath, reqTrimmed, getSegs, paramBuf[:0])
+			hasVars = r.compiled.hasVars
+		} else {
+			cp := compilePattern(r.From, false)
+			params, splat, ok = matchCompiled(&cp, reqPath, reqTrimmed, getSegs, paramBuf[:0])
+			hasVars = strings.ContainsRune(r.To, ':')
+		}
 		if !ok {
 			continue
 		}
-		expanded := ExpandTarget(r.To, params, splat)
+		expanded := r.To
+		if hasVars {
+			expanded = expandTargetKVs(r.To, params, splat)
+		}
 		if !safeExpandedTarget(r.To, expanded) {
 			continue
 		}
@@ -321,9 +677,9 @@ func EvaluateRedirects(rules []RedirectRule, reqPath string, fileExists bool) (r
 			if !strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "//") {
 				continue
 			}
-			return r, cleaned, true
+			return *r, cleaned, true
 		}
-		return r, expanded, true
+		return *r, expanded, true
 	}
 	return RedirectRule{}, "", false
 }
@@ -508,10 +864,11 @@ func ParseHeaders(data []byte) ([]HeaderRule, error) {
 		return nil, err
 	}
 	// Drop empty groups or reject them? Reject empty groups so typos aren't silently ignored.
-	for i, g := range out {
-		if len(g.Headers) == 0 {
-			return nil, fmt.Errorf("header group %d (%s) has no headers", i+1, g.Path)
+	for i := range out {
+		if len(out[i].Headers) == 0 {
+			return nil, fmt.Errorf("header group %d (%s) has no headers", i+1, out[i].Path)
 		}
+		out[i].compile()
 	}
 	return out, nil
 }
@@ -545,15 +902,43 @@ func CompileHeaders(in []core.StaticHeader) ([]HeaderRule, error) {
 			}
 			hdrs[http.CanonicalHeaderKey(k)] = v
 		}
-		out = append(out, HeaderRule{Path: p, Headers: hdrs})
+		hr := HeaderRule{Path: p, Headers: hdrs}
+		hr.compile()
+		out = append(out, hr)
 	}
 	return out, nil
 }
 
 // ApplyHeaders writes matching compiled header rules onto h, enforcing DeniedHeader defense-in-depth.
 func ApplyHeaders(rules []HeaderRule, reqPath string, h http.Header) {
-	for _, r := range rules {
-		if _, _, ok := MatchPattern(r.Path, reqPath, true); !ok {
+	if len(rules) == 0 {
+		return
+	}
+	reqTrimmed := strings.TrimPrefix(reqPath, "/")
+	var segBuf [16]string
+	var reqSegs []string
+	segsReady := false
+	getSegs := func() []string {
+		if !segsReady {
+			reqSegs = splitPathInto(reqTrimmed, segBuf[:0])
+			segsReady = true
+		}
+		return reqSegs
+	}
+	var paramBuf [8]paramKV
+	for i := range rules {
+		r := &rules[i]
+		if r.compiled != nil {
+			if _, _, ok := matchCompiled(&r.compiled.pat, reqPath, reqTrimmed, getSegs, paramBuf[:0]); !ok {
+				continue
+			}
+			for _, kv := range r.compiled.headers {
+				h[kv.k] = []string{kv.v}
+			}
+			continue
+		}
+		cp := compilePattern(r.Path, true)
+		if _, _, ok := matchCompiled(&cp, reqPath, reqTrimmed, getSegs, paramBuf[:0]); !ok {
 			continue
 		}
 		for k, v := range r.Headers {

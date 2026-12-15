@@ -41,6 +41,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -197,8 +198,18 @@ type AAD struct {
 	Org, Project, Env, Queue, ID string
 }
 
-func (a AAD) bytes() []byte {
-	return []byte("berth-queue/v1\x00" + a.Org + "\x00" + a.Project + "\x00" + a.Env + "\x00" + a.Queue + "\x00" + a.ID)
+func (a AAD) appendBytes(dst []byte) []byte {
+	dst = append(dst, "berth-queue/v1\x00"...)
+	dst = append(dst, a.Org...)
+	dst = append(dst, 0)
+	dst = append(dst, a.Project...)
+	dst = append(dst, 0)
+	dst = append(dst, a.Env...)
+	dst = append(dst, 0)
+	dst = append(dst, a.Queue...)
+	dst = append(dst, 0)
+	dst = append(dst, a.ID...)
+	return dst
 }
 
 // KeySize is the size of an environment's message key (AES-256).
@@ -218,12 +229,19 @@ func Seal(key []byte, aad AAD, p Payload) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, g.NonceSize(), g.NonceSize()+1+len(p.Body)+g.Overhead())
+	ns := g.NonceSize()
+	plainLen := 1 + len(p.Body)
+	out := make([]byte, ns+plainLen, ns+plainLen+g.Overhead())
+	nonce := out[:ns]
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	plain := append([]byte{ctByte(p.ContentType)}, p.Body...)
-	return g.Seal(nonce, nonce, plain, aad.bytes()), nil
+	// Stage plaintext in-place at out[ns:] so g.Seal encrypts with exact overlap and zero extra copy.
+	plain := out[ns:]
+	plain[0] = ctByte(p.ContentType)
+	copy(plain[1:], p.Body)
+	var aadBuf [256]byte
+	return g.Seal(out[:ns], nonce, plain, aad.appendBytes(aadBuf[:0])), nil
 }
 
 func ctByte(ct string) byte {
@@ -245,10 +263,12 @@ func Open(key []byte, aad AAD, sealed []byte) (Payload, error) {
 	if err != nil {
 		return Payload{}, err
 	}
-	if len(sealed) < g.NonceSize() {
+	ns := g.NonceSize()
+	if len(sealed) < ns {
 		return Payload{}, ErrOpen
 	}
-	plain, err := g.Open(nil, sealed[:g.NonceSize()], sealed[g.NonceSize():], aad.bytes())
+	var aadBuf [256]byte
+	plain, err := g.Open(nil, sealed[:ns], sealed[ns:], aad.appendBytes(aadBuf[:0]))
 	if err != nil || len(plain) < 1 {
 		return Payload{}, ErrOpen
 	}
@@ -262,15 +282,41 @@ func Open(key []byte, aad AAD, sealed []byte) (Payload, error) {
 	return p, nil
 }
 
+const maxGCMCache = 512
+
+var (
+	gcmCacheMu sync.RWMutex
+	gcmCache   = map[[KeySize]byte]cipher.AEAD{}
+)
+
 func gcm(key []byte) (cipher.AEAD, error) {
 	if len(key) != KeySize {
 		return nil, errors.New("queues: message key must be 32 bytes")
 	}
+	var k [KeySize]byte
+	copy(k[:], key)
+	gcmCacheMu.RLock()
+	if a, ok := gcmCache[k]; ok {
+		gcmCacheMu.RUnlock()
+		return a, nil
+	}
+	gcmCacheMu.RUnlock()
+
 	b, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	return cipher.NewGCM(b)
+	a, err := cipher.NewGCM(b)
+	if err != nil {
+		return nil, err
+	}
+	gcmCacheMu.Lock()
+	if len(gcmCache) >= maxGCMCache {
+		clear(gcmCache)
+	}
+	gcmCache[k] = a
+	gcmCacheMu.Unlock()
+	return a, nil
 }
 
 // Body is a payload's body as JSON for an API answer or a delivery: the JSON value, the

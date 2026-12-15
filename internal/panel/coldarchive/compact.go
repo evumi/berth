@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -18,6 +19,7 @@ const (
 	compactedRowGroupRows  = 65536
 	maxCompactedPartBytes  = 256 << 20 // stay comfortably under maxExportPartitionBytes (512 MiB)
 	maxCompactionBatchRows = 131_072   // 2 full RowGroups; keeps peak sort heap well within GOMEMLIMIT=128MiB
+	stageMaxConcurrency    = 8         // bounded parallel S3/decrypt staging workers per query
 )
 
 // CompactionReport summarizes the result of a Parquet compaction pass.
@@ -155,9 +157,23 @@ func (m *Manager) compactOrgLocked(ctx context.Context, orgID, orgSlug string, m
 
 	encrypted := ca.Encryption != core.ColdArchiveEncPlaintext
 	var rootKey []byte
-	if encrypted {
+	needDecKey := encrypted
+	if !needDecKey {
+		for _, gk := range keys {
+			for _, idx := range groups[gk] {
+				if mf.Partitions[idx].Encrypted {
+					needDecKey = true
+					break
+				}
+			}
+			if needDecKey {
+				break
+			}
+		}
+	}
+	if needDecKey {
 		var err error
-		rootKey, err = m.ensureDataKey(ctx, true)
+		rootKey, err = m.ensureDataKey(ctx, encrypted)
 		if err != nil {
 			return rep, err
 		}
@@ -238,7 +254,7 @@ func (m *Manager) compactOrgLocked(ctx context.Context, orgID, orgSlug string, m
 			for i, sp := range srcParts {
 				srcBytes += sp.SizeBytes
 				plainPath := filepath.Join(tmpDir, fmt.Sprintf("src-%04d.parquet", i))
-				if err := m.copyPartitionPlainLocked(ctx, orgID, orgSlug, sp, cfg, remote, plainPath); err != nil {
+				if err := m.copyPartitionPlainLocked(ctx, orgID, orgSlug, sp, cfg, remote, rootKey, plainPath); err != nil {
 					if firstErr == nil {
 						firstErr = err
 					}
@@ -407,6 +423,9 @@ func (m *Manager) compactOrgLocked(ctx context.Context, orgID, orgSlug string, m
 				_ = remote.UploadFile(ctx, manifestRemoteKey(ca.S3.Prefix, orgSlug), manifestPath(m.cfg.DataDir, orgSlug), "")
 			}
 			// Immediately drain PendingDeletes (superseded micro-parts).
+			for _, sp := range srcParts {
+				m.plainCache.evictPart(orgSlug, sp.Dataset, sp.DayUTC, sp.Part)
+			}
 			getRemote := func() (Remote, error) { return remote, nil }
 			_, _ = m.drainPendingDeletesLocked(ctx, orgSlug, mf, cfg, getRemote, now)
 
@@ -427,15 +446,19 @@ func (m *Manager) compactOrgLocked(ctx context.Context, orgID, orgSlug string, m
 	return rep, firstErr
 }
 
-func (m *Manager) copyPartitionPlainLocked(ctx context.Context, orgID, orgSlug string, p core.ColdArchivePartition, cfg core.TelemetryPlatform, remote Remote, dstPlainPath string) error {
+func (m *Manager) copyPartitionPlainLocked(ctx context.Context, orgID, orgSlug string, p core.ColdArchivePartition, cfg core.TelemetryPlatform, remote Remote, rootKey []byte, dstPlainPath string) error {
 	var decKey []byte
 	if p.Encrypted {
-		rk, err := m.ensureDataKey(ctx, false)
-		if err != nil {
-			return err
+		rk := rootKey
+		if len(rk) != 32 {
+			loaded, err := m.ensureDataKey(ctx, false)
+			if err != nil {
+				return err
+			}
+			rk = loaded
+			defer clear(loaded)
 		}
 		decKey = derivePartitionKey(rk, orgID, p.Dataset, p.DayUTC, p.Part)
-		clear(rk)
 		defer clear(decKey)
 	}
 
@@ -622,6 +645,25 @@ func writeCompactedDataset(dataset, expectedOrgID string, plainPaths []string, p
 // for (orgID, orgSlug, dataset) in [fromDay, toDay] into dstDir so an isolated read-only DuckDB
 // process can scan them safely without ever accessing S3 credentials, encryption keys, or other orgs.
 func (m *Manager) StagePartitionsForQuery(ctx context.Context, orgID, orgSlug, dataset, fromDay, toDay string, maxScanBytes int64, dstDir string) (StagedQueryPartitions, error) {
+	return m.stagePartitions(ctx, orgID, orgSlug, dataset, fromDay, toDay, time.Time{}, time.Time{}, maxScanBytes, dstDir)
+}
+
+// StagePartitionsForRange materializes verified, decrypted, and purge-scrubbed Parquet partitions
+// overlapping [from, to] (inclusive) into dstDir, pruning partitions whose manifest MinTime/MaxTime
+// fall completely outside the query window before touching disk or S3.
+func (m *Manager) StagePartitionsForRange(ctx context.Context, orgID, orgSlug, dataset string, from, to time.Time, maxScanBytes int64, dstDir string) (StagedQueryPartitions, error) {
+	if from.IsZero() || to.IsZero() {
+		return StagedQueryPartitions{}, fmt.Errorf("from and to timestamps are required: %w", core.ErrInvalid)
+	}
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+	if fromUTC.After(toUTC) {
+		return StagedQueryPartitions{}, fmt.Errorf("from must be <= to: %w", core.ErrInvalid)
+	}
+	return m.stagePartitions(ctx, orgID, orgSlug, dataset, fromUTC.Format("2006-01-02"), toUTC.Format("2006-01-02"), fromUTC, toUTC, maxScanBytes, dstDir)
+}
+
+func (m *Manager) stagePartitions(ctx context.Context, orgID, orgSlug, dataset, fromDay, toDay string, fromTime, toTime time.Time, maxScanBytes int64, dstDir string) (StagedQueryPartitions, error) {
 	var res StagedQueryPartitions
 	if orgID == "" {
 		return res, fmt.Errorf("org_id is required: %w", core.ErrInvalid)
@@ -648,9 +690,31 @@ func (m *Manager) StagePartitionsForQuery(ctx context.Context, orgID, orgSlug, d
 			cfg = c
 		}
 	}
-	var remote Remote
-	if cfg.ColdArchive.Mode == core.ColdArchiveModeS3 || cfg.ColdArchive.Mode == core.ColdArchiveModeS3Only {
-		remote, _ = m.openRemote(ctx, cfg)
+	s3Enabled := cfg.ColdArchive.Mode == core.ColdArchiveModeS3 || cfg.ColdArchive.Mode == core.ColdArchiveModeS3Only
+	var (
+		remoteOnce sync.Once
+		remoteInst Remote
+	)
+	getRemote := func() Remote {
+		if !s3Enabled {
+			return nil
+		}
+		remoteOnce.Do(func() {
+			remoteInst, _ = m.openRemote(ctx, cfg)
+		})
+		return remoteInst
+	}
+
+	archiveRoot := filepath.Join(m.cfg.DataDir, "archive")
+	var (
+		cacheDirOnce sync.Once
+		cacheDirVal  string
+	)
+	getCacheDir := func() string {
+		cacheDirOnce.Do(func() {
+			cacheDirVal, _ = m.ensureCacheDir()
+		})
+		return cacheDirVal
 	}
 
 	// Retry once if a live partition disappeared mid-stage due to concurrent compaction or purge,
@@ -675,6 +739,13 @@ func (m *Manager) StagePartitionsForQuery(ctx context.Context, orgID, orgSlug, d
 		var matching []core.ColdArchivePartition
 		for _, p := range mf.Partitions {
 			if p.Dataset != dataset || p.DayUTC < fromDay || p.DayUTC > toDay {
+				continue
+			}
+			// Prune partitions strictly disjoint from [fromTime, toTime] using manifest bounds.
+			if !fromTime.IsZero() && !p.MaxTime.IsZero() && p.MaxTime.Before(fromTime) {
+				continue
+			}
+			if !toTime.IsZero() && !p.MinTime.IsZero() && p.MinTime.After(toTime) {
 				continue
 			}
 			if err := validatePartitionMeta(p, orgID, orgSlug); err != nil {
@@ -705,46 +776,326 @@ func (m *Manager) StagePartitionsForQuery(ctx context.Context, orgID, orgSlug, d
 			return res, err
 		}
 
-		retryNeeded := false
-		for i, p := range matching {
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			rawPath := filepath.Join(dstDir, fmt.Sprintf("raw-%05d.parquet", i))
-			if err := m.copyPartitionPlainLocked(ctx, orgID, orgSlug, p, cfg, remote, rawPath); err != nil {
-				if errors.Is(err, core.ErrNotFound) && attempt == 0 {
-					retryNeeded = true
-					break
+		type stagedPartResult struct {
+			file     string
+			bytes    int64
+			rows     int64
+			included bool
+			err      error
+		}
+		results := make([]stagedPartResult, len(matching))
+		checkedDirs := make(map[string]bool, 4)
+		checkPathSafe := func(fullPath string) (os.FileInfo, error) {
+			dir := filepath.Dir(fullPath)
+			if !checkedDirs[dir] {
+				if err := rejectSymlinkComponents(archiveRoot, dir); err != nil {
+					return nil, err
 				}
-				return res, err
+				checkedDirs[dir] = true
+			}
+			st, err := os.Lstat(fullPath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing symlink in cold archive path: %w", core.ErrConflict)
+			}
+			return st, nil
+		}
+
+		finalizePlain := func(i int, p core.ColdArchivePartition, srcPlain string, removeSrcOnDone bool) stagedPartResult {
+			if removeSrcOnDone {
+				defer os.Remove(srcPlain)
 			}
 			finalPath := filepath.Join(dstDir, fmt.Sprintf("p-%05d.parquet", i))
 			keptRows := p.RowCount
-			if !pm.empty() && parquetMayContainPurge(rawPath, dataset, pm) {
-				n, ferr := filterPlainParquetFile(dataset, rawPath, finalPath, pm)
-				_ = os.Remove(rawPath)
+			if !pm.empty() && parquetMayContainPurge(srcPlain, dataset, pm) {
+				n, ferr := filterPlainParquetFile(dataset, srcPlain, finalPath, pm)
 				if ferr != nil {
-					return res, ferr
+					return stagedPartResult{err: ferr}
 				}
 				if n == 0 {
 					_ = os.Remove(finalPath)
-					continue
+					return stagedPartResult{}
 				}
 				keptRows = n
+			} else if removeSrcOnDone {
+				if err := os.Rename(srcPlain, finalPath); err != nil {
+					return stagedPartResult{err: err}
+				}
 			} else {
-				if err := os.Rename(rawPath, finalPath); err != nil {
-					_ = os.Remove(rawPath)
-					return res, err
+				if err := linkOrCopyFile(srcPlain, finalPath); err != nil {
+					return stagedPartResult{err: err}
 				}
 			}
-			res.Files = append(res.Files, finalPath)
-			res.PartitionCount++
-			res.TotalBytes += p.SizeBytes
-			res.TotalRows += keptRows
+			return stagedPartResult{
+				file:     finalPath,
+				bytes:    p.SizeBytes,
+				rows:     keptRows,
+				included: true,
+			}
+		}
+
+		// Phase 1: resolve already-local plaintext partitions and warm LRU cache hits sequentially
+		// (avoiding kernel directory-inode lock contention from concurrent os.Link calls into dstDir).
+		// Bypass plainCache completely when the query scan exceeds cache capacity so large scans
+		// never thrash .cache.
+		allowCacheForQuery := plannedBytes <= m.plainCache.maxBytes
+		type slowPart struct {
+			idx           int
+			p             core.ColdArchivePartition
+			plainPath     string
+			removeOnDone  bool
+			finalPath     string
+			finalized     bool
+			keptRows      int64
+			included      bool
+			usePlainCache bool
+			cacheKey      plainCacheKey
+			err           error
+		}
+		var slow []slowPart
+		for i, p := range matching {
+			if ctx.Err() != nil {
+				results[i] = stagedPartResult{err: ctx.Err()}
+				break
+			}
+			// Fast path 1: local plaintext Parquet partition -> hardlink (or direct purge filter)
+			// with zero file copy and zero SHA-256 re-hash.
+			if !p.Encrypted && p.LocalPresent {
+				lp := partitionLocalPath(m.cfg.DataDir, orgSlug, p.Dataset, p.DayUTC, p.Part)
+				st, err := checkPathSafe(lp)
+				if err != nil {
+					results[i] = stagedPartResult{err: err}
+					continue
+				}
+				if st != nil && st.Mode().IsRegular() &&
+					st.Size() <= maxExportPartitionBytes && (p.SizeBytes <= 0 || st.Size() == p.SizeBytes) {
+					results[i] = finalizePlain(i, p, lp, false)
+					continue
+				}
+			}
+
+			// Fast path 2: check bounded decrypted-partition LRU cache hit while pinning the entry
+			// so concurrent LRU or explicit eviction cannot unlink it before hardlink/filter finishes.
+			cacheDir := getCacheDir()
+			useCache := allowCacheForQuery && cacheDir != "" && p.SHA256 != "" && p.SizeBytes <= m.plainCache.maxBytes
+			var ck plainCacheKey
+			if useCache {
+				ck = plainCacheKey{
+					orgID:   p.OrgID,
+					orgSlug: orgSlug,
+					dataset: p.Dataset,
+					dayUTC:  p.DayUTC,
+					part:    p.Part,
+					sha256:  p.SHA256,
+				}
+				var stagedRes stagedPartResult
+				if hit, _ := m.plainCache.usePeek(ck, func(cachedPath string) error {
+					stagedRes = finalizePlain(i, p, cachedPath, false)
+					return nil
+				}); hit {
+					results[i] = stagedRes
+					continue
+				}
+			}
+
+			slow = append(slow, slowPart{
+				idx:           i,
+				p:             p,
+				usePlainCache: useCache,
+				cacheKey:      ck,
+			})
+		}
+
+		// Phase 2: download/decrypt cache misses in parallel (up to stageMaxConcurrency workers),
+		// hardlinking cached entries into dstDir while pinned so POSIX keeps their inodes alive
+		// even if .cache later evicts them.
+		var workerErr error
+		if len(slow) > 0 {
+			bypassCache := !allowCacheForQuery || len(slow) > m.plainCache.maxEntries
+			var rootKey []byte
+			for j := range slow {
+				if slow[j].p.Encrypted {
+					rk, kerr := m.ensureDataKey(ctx, false)
+					if kerr != nil {
+						return res, kerr
+					}
+					rootKey = rk
+					break
+				}
+			}
+			if len(rootKey) > 0 {
+				defer clear(rootKey)
+			}
+
+			var workerErrMu sync.Mutex
+			recordWorkerErr := func(err error) {
+				if err == nil {
+					return
+				}
+				workerErrMu.Lock()
+				if workerErr == nil {
+					workerErr = err
+				} else if errors.Is(workerErr, context.Canceled) && !errors.Is(err, context.Canceled) {
+					workerErr = err
+				}
+				workerErrMu.Unlock()
+			}
+
+			fetchOne := func(wctx context.Context, sp *slowPart) {
+				if wctx.Err() != nil {
+					sp.err = wctx.Err()
+					return
+				}
+				if !bypassCache && sp.usePlainCache {
+					used, cerr := m.plainCache.useOrFill(wctx, getCacheDir(), sp.cacheKey, func(tmpPath string) error {
+						return m.copyPartitionPlainLocked(wctx, orgID, orgSlug, sp.p, cfg, getRemote(), rootKey, tmpPath)
+					}, func(cachedPath string) error {
+						if pm.empty() {
+							finalPath := filepath.Join(dstDir, fmt.Sprintf("p-%05d.parquet", sp.idx))
+							if err := linkOrCopyFile(cachedPath, finalPath); err != nil {
+								return err
+							}
+							sp.finalPath = finalPath
+							sp.finalized = true
+							sp.keptRows = sp.p.RowCount
+							sp.included = true
+							return nil
+						}
+						rawPath := filepath.Join(dstDir, fmt.Sprintf("raw-%05d.parquet", sp.idx))
+						if err := linkOrCopyFile(cachedPath, rawPath); err != nil {
+							return err
+						}
+						sp.plainPath = rawPath
+						sp.removeOnDone = true
+						return nil
+					})
+					if cerr != nil {
+						sp.err = cerr
+						return
+					}
+					if used {
+						return
+					}
+				}
+				rawPath := filepath.Join(dstDir, fmt.Sprintf("raw-%05d.parquet", sp.idx))
+				if err := m.copyPartitionPlainLocked(wctx, orgID, orgSlug, sp.p, cfg, getRemote(), rootKey, rawPath); err != nil {
+					sp.err = err
+					return
+				}
+				sp.plainPath = rawPath
+				sp.removeOnDone = true
+			}
+
+			if len(slow) == 1 {
+				fetchOne(ctx, &slow[0])
+				if slow[0].err != nil {
+					recordWorkerErr(slow[0].err)
+				}
+			} else {
+				wctx, wcancel := context.WithCancel(ctx)
+				workers := min(len(slow), stageMaxConcurrency)
+				jobs := make(chan int, len(slow))
+				for j := range slow {
+					jobs <- j
+				}
+				close(jobs)
+				var wg sync.WaitGroup
+				wg.Add(workers)
+				for w := 0; w < workers; w++ {
+					go func() {
+						defer wg.Done()
+						for j := range jobs {
+							fetchOne(wctx, &slow[j])
+							if slow[j].err != nil {
+								// Record the real error BEFORE cancelling sibling workers so a
+								// secondary context.Canceled can never mask the root cause.
+								recordWorkerErr(slow[j].err)
+								wcancel()
+								return
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				wcancel()
+			}
+
+			if workerErr != nil {
+				for j := range slow {
+					sp := &slow[j]
+					if sp.removeOnDone && sp.plainPath != "" {
+						_ = os.Remove(sp.plainPath)
+					}
+					if sp.finalized && sp.finalPath != "" {
+						_ = os.Remove(sp.finalPath)
+					}
+				}
+			} else {
+				for j := range slow {
+					sp := &slow[j]
+					if sp.err != nil {
+						results[sp.idx] = stagedPartResult{err: sp.err}
+						continue
+					}
+					if sp.finalized {
+						results[sp.idx] = stagedPartResult{
+							file:     sp.finalPath,
+							bytes:    sp.p.SizeBytes,
+							rows:     sp.keptRows,
+							included: sp.included,
+						}
+						continue
+					}
+					if sp.plainPath == "" {
+						results[sp.idx] = stagedPartResult{err: errors.New("cold archive partition staging produced empty path")}
+						continue
+					}
+					results[sp.idx] = finalizePlain(sp.idx, sp.p, sp.plainPath, sp.removeOnDone)
+				}
+			}
+		}
+
+		retryNeeded := false
+		var firstErr error
+		if workerErr != nil {
+			if (errors.Is(workerErr, core.ErrNotFound) || errors.Is(workerErr, os.ErrNotExist)) && attempt == 0 {
+				retryNeeded = true
+			} else {
+				firstErr = workerErr
+			}
 		}
 		if !retryNeeded {
-			return res, nil
+			for _, r := range results {
+				if r.err != nil {
+					if (errors.Is(r.err, core.ErrNotFound) || errors.Is(r.err, os.ErrNotExist)) && attempt == 0 {
+						retryNeeded = true
+						break
+					}
+					if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(r.err, context.Canceled)) {
+						firstErr = r.err
+					}
+					continue
+				}
+				if r.included {
+					res.Files = append(res.Files, r.file)
+					res.PartitionCount++
+					res.TotalBytes += r.bytes
+					res.TotalRows += r.rows
+				}
+			}
 		}
+		if retryNeeded {
+			continue
+		}
+		if firstErr != nil {
+			return res, firstErr
+		}
+		return res, nil
 	}
 	return res, nil
 }

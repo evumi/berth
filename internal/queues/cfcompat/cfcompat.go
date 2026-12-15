@@ -303,10 +303,11 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error 
 	if len(bytes.TrimSpace(b)) == 0 {
 		b = []byte("{}")
 	}
-	if !json.Valid(b) {
-		return Errf(http.StatusBadRequest, CodeBodyMalformed, "Request body is not valid JSON")
-	}
 	if err := json.Unmarshal(b, v); err != nil {
+		var synErr *json.SyntaxError
+		if errors.As(err, &synErr) {
+			return Errf(http.StatusBadRequest, CodeBodyMalformed, "Request body is not valid JSON")
+		}
 		return Errf(http.StatusBadRequest, CodeBodyInvalid, "Request JSON body does not match the expected schema: %s", schemaMsg(err))
 	}
 	return nil

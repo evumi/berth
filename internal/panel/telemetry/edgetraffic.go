@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -39,11 +40,32 @@ func utcHourStart(t time.Time) int64 {
 }
 
 func mustJSONArray(v any) string {
+	switch s := v.(type) {
+	case []core.EdgeTrafficCount:
+		if len(s) == 0 {
+			return "[]"
+		}
+	case []core.EdgeTrafficAsset:
+		if len(s) == 0 {
+			return "[]"
+		}
+	case []string:
+		if len(s) == 0 {
+			return "[]"
+		}
+	}
 	b, err := json.Marshal(v)
 	if err != nil || string(b) == "null" {
 		return "[]"
 	}
 	return string(b)
+}
+
+func unmarshalNonEmptyJSON(raw string, dst any) {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return
+	}
+	_ = json.Unmarshal([]byte(raw), dst)
 }
 
 type rowScanner interface {
@@ -75,26 +97,22 @@ func scanEdgeTrafficRow(sc rowScanner, orgID, serviceID, envID string) (core.Edg
 	b.ServiceID = serviceID
 	b.EnvironmentID = envID
 	b.Hour = time.Unix(tsSec, 0).UTC()
-	_ = json.Unmarshal([]byte(pagesJSON), &b.TopPages)
-	_ = json.Unmarshal([]byte(brokenJSON), &b.BrokenLinks)
-	_ = json.Unmarshal([]byte(refsJSON), &b.TopReferrers)
-	_ = json.Unmarshal([]byte(codesJSON), &b.StatusCodes)
-	_ = json.Unmarshal([]byte(probesJSON), &b.TopProbes)
-	_ = json.Unmarshal([]byte(assetsJSON), &b.TopAssets)
-	_ = json.Unmarshal([]byte(nodesJSON), &b.IngressNodes)
+	unmarshalNonEmptyJSON(pagesJSON, &b.TopPages)
+	unmarshalNonEmptyJSON(brokenJSON, &b.BrokenLinks)
+	unmarshalNonEmptyJSON(refsJSON, &b.TopReferrers)
+	unmarshalNonEmptyJSON(codesJSON, &b.StatusCodes)
+	unmarshalNonEmptyJSON(probesJSON, &b.TopProbes)
+	unmarshalNonEmptyJSON(assetsJSON, &b.TopAssets)
+	unmarshalNonEmptyJSON(nodesJSON, &b.IngressNodes)
 	return b, nil
 }
 
-func execEdgeTrafficUpsert(ctx context.Context, tx *sql.Tx, table, tsCol string, b core.EdgeTrafficBucket, tsSec int64) error {
-	hll := b.VisitorHLL
-	if hll == nil {
-		hll = []byte{}
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO `+table+`(
-		service_id,environment_id,`+tsCol+`,
-		`+edgeTrafficCols+`
+func edgeTrafficUpsertSQL(table, tsCol string) string {
+	return `INSERT INTO ` + table + `(
+		service_id,environment_id,` + tsCol + `,
+		` + edgeTrafficCols + `
 	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-	ON CONFLICT(service_id,environment_id,`+tsCol+`) DO UPDATE SET
+	ON CONFLICT(service_id,environment_id,` + tsCol + `) DO UPDATE SET
 		requests=excluded.requests,
 		pages=excluded.pages,
 		errors=excluded.errors,
@@ -124,7 +142,15 @@ func execEdgeTrafficUpsert(ctx context.Context, tx *sql.Tx, table, tsCol string,
 		top_assets_json=excluded.top_assets_json,
 		top_assets_other_requests=excluded.top_assets_other_requests,
 		top_assets_other_bytes=excluded.top_assets_other_bytes,
-		ingress_nodes_json=excluded.ingress_nodes_json`,
+		ingress_nodes_json=excluded.ingress_nodes_json`
+}
+
+func execEdgeTrafficUpsertStmt(ctx context.Context, exec func(context.Context, ...any) (sql.Result, error), b core.EdgeTrafficBucket, tsSec int64) error {
+	hll := b.VisitorHLL
+	if hll == nil {
+		hll = []byte{}
+	}
+	_, err := exec(ctx,
 		b.ServiceID, b.EnvironmentID, tsSec,
 		b.Requests, b.Pages, b.Errors, b.Bytes,
 		b.Status2xx, b.Status3xx, b.Status4xx, b.Status5xx,
@@ -142,16 +168,34 @@ func execEdgeTrafficUpsert(ctx context.Context, tx *sql.Tx, table, tsCol string,
 	return err
 }
 
+func execEdgeTrafficUpsert(ctx context.Context, tx *sql.Tx, table, tsCol string, b core.EdgeTrafficBucket, tsSec int64) error {
+	q := edgeTrafficUpsertSQL(table, tsCol)
+	return execEdgeTrafficUpsertStmt(ctx, func(ctx context.Context, args ...any) (sql.Result, error) {
+		return tx.ExecContext(ctx, q, args...)
+	}, b, tsSec)
+}
+
 func mergeEdgeTrafficTx(ctx context.Context, tx *sql.Tx, orgID string, buckets []core.EdgeTrafficBucket, todaySec, prunedBefore int64) error {
+	selStmt, err := tx.PrepareContext(ctx, `SELECT hour_unix,`+edgeTrafficCols+`
+		FROM edge_traffic_hourly WHERE service_id = ? AND environment_id = ? AND hour_unix = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = selStmt.Close() }()
+
+	upsertStmt, err := tx.PrepareContext(ctx, edgeTrafficUpsertSQL("edge_traffic_hourly", "hour_unix"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = upsertStmt.Close() }()
+
 	dirtyDays := map[int64]bool{}
 	for _, delta := range buckets {
 		if delta.ServiceID == "" || delta.EnvironmentID == "" || delta.Hour.IsZero() {
 			return core.ErrInvalid
 		}
 		hourUnix := delta.Hour.UTC().Truncate(time.Hour).Unix()
-		row := tx.QueryRowContext(ctx, `SELECT hour_unix,`+edgeTrafficCols+`
-			FROM edge_traffic_hourly WHERE service_id = ? AND environment_id = ? AND hour_unix = ?`,
-			delta.ServiceID, delta.EnvironmentID, hourUnix)
+		row := selStmt.QueryRowContext(ctx, delta.ServiceID, delta.EnvironmentID, hourUnix)
 		existing, err := scanEdgeTrafficRow(row, orgID, delta.ServiceID, delta.EnvironmentID)
 		var merged core.EdgeTrafficBucket
 		switch {
@@ -167,7 +211,7 @@ func mergeEdgeTrafficTx(ctx context.Context, tx *sql.Tx, orgID string, buckets [
 		default:
 			return err
 		}
-		if err := execEdgeTrafficUpsert(ctx, tx, "edge_traffic_hourly", "hour_unix", merged, hourUnix); err != nil {
+		if err := execEdgeTrafficUpsertStmt(ctx, upsertStmt.ExecContext, merged, hourUnix); err != nil {
 			return err
 		}
 		if day := (hourUnix / daySec) * daySec; day < todaySec && day >= prunedBefore {
@@ -284,12 +328,14 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 	}
 
 	byDay := map[int64]core.EdgeTrafficBucket{}
+	var missingYears []int
 	for _, y := range YearRange(from, to) {
 		ydb, err := h.getYearDB(ctx, y, false, now)
 		if err != nil {
 			return nil, err
 		}
 		if ydb == nil {
+			missingYears = append(missingYears, y)
 			continue
 		}
 		rows, err := ydb.QueryContext(ctx, `SELECT day_utc,`+edgeTrafficCols+`
@@ -322,8 +368,8 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 		warmCovered[d] = true
 	}
 
-	// Fold unrolled / dirty / current-day hours from hot.db over full UTC day boundaries so
-	// dirty boundary days are never truncated by mid-day from/to timestamps.
+	// Fold unrolled / dirty / current-day hours from hot.db, pushing watermark + dirty-day
+	// + missing-shard bounds into SQL so multi-month queries skip already-rolled-up hot rows.
 	hdb, err := h.getHotDB(ctx, false, now)
 	if err != nil {
 		return nil, err
@@ -335,35 +381,42 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 			delete(byDay, d)
 			delete(warmCovered, d)
 		}
-		rows, err := hdb.QueryContext(ctx, `SELECT hour_unix,`+edgeTrafficCols+`
-			FROM edge_traffic_hourly
-			WHERE service_id = ? AND environment_id = ? AND hour_unix >= ? AND hour_unix < ?
-			ORDER BY hour_unix ASC`, serviceID, envID, fromDay, toDay)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			hb, err := scanEdgeTrafficRow(rows, orgID, serviceID, envID)
+		ranges := hotScanRanges(fromDay, toDay, watermark, dirty, missingYears)
+		if len(ranges) > 0 {
+			var q strings.Builder
+			q.WriteString(`SELECT hour_unix,` + edgeTrafficCols + `
+				FROM edge_traffic_hourly
+				WHERE service_id = ? AND environment_id = ? AND (`)
+			args := []any{serviceID, envID}
+			args = appendSecRangeClause(&q, "hour_unix", ranges, args)
+			q.WriteString(`) ORDER BY hour_unix ASC`)
+			rows, err := hdb.QueryContext(ctx, q.String(), args...)
 			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				hb, err := scanEdgeTrafficRow(rows, orgID, serviceID, envID)
+				if err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				day := (hb.Hour.UTC().Unix() / daySec) * daySec
+				if warmCovered[day] && day < watermark && !dirty[day] {
+					continue
+				}
+				hb.Hour = time.Unix(day, 0).UTC()
+				if cur, exists := byDay[day]; exists {
+					byDay[day] = core.MergeEdgeTrafficBucket(cur, hb)
+				} else {
+					byDay[day] = hb
+				}
+			}
+			if err := rows.Err(); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
-			day := (hb.Hour.UTC().Unix() / daySec) * daySec
-			if warmCovered[day] && day < watermark && !dirty[day] {
-				continue
-			}
-			hb.Hour = time.Unix(day, 0).UTC()
-			if cur, exists := byDay[day]; exists {
-				byDay[day] = core.MergeEdgeTrafficBucket(cur, hb)
-			} else {
-				byDay[day] = hb
-			}
-		}
-		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			return nil, err
 		}
-		_ = rows.Close()
 	}
 
 	keys := make([]int64, 0, len(byDay))
@@ -376,6 +429,72 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 		out = append(out, byDay[d])
 	}
 	return out, nil
+}
+
+type secRange struct{ lo, hi int64 }
+
+// hotScanRanges computes coalesced [lo, hi) UTC-second intervals within [fromDay, toDay) that
+// must be scanned from hot tables: unrolled days >= watermark, dirty days < watermark, and any
+// queried year missing a warm yearly shard.
+func hotScanRanges(fromDay, toDay, watermark int64, dirty map[int64]bool, missingYears []int) []secRange {
+	if fromDay >= toDay {
+		return nil
+	}
+	var ranges []secRange
+	hotStart := max(fromDay, watermark)
+	if hotStart < toDay {
+		ranges = append(ranges, secRange{lo: hotStart, hi: toDay})
+	}
+	for d := range dirty {
+		if d >= fromDay && d < hotStart && d < toDay {
+			ranges = append(ranges, secRange{lo: d, hi: min(d+daySec, toDay)})
+		}
+	}
+	for _, y := range missingYears {
+		yStart := time.Date(y, time.January, 1, 0, 0, 0, 0, time.UTC).Unix()
+		yEnd := time.Date(y+1, time.January, 1, 0, 0, 0, 0, time.UTC).Unix()
+		lo := max(fromDay, yStart)
+		hi := min(hotStart, min(toDay, yEnd))
+		if lo < hi {
+			ranges = append(ranges, secRange{lo: lo, hi: hi})
+		}
+	}
+	if len(ranges) <= 1 {
+		return ranges
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].lo != ranges[j].lo {
+			return ranges[i].lo < ranges[j].lo
+		}
+		return ranges[i].hi < ranges[j].hi
+	})
+	merged := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &merged[len(merged)-1]
+		if r.lo <= last.hi {
+			if r.hi > last.hi {
+				last.hi = r.hi
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+func appendSecRangeClause(q *strings.Builder, col string, ranges []secRange, args []any) []any {
+	for i, rg := range ranges {
+		if i > 0 {
+			q.WriteString(` OR `)
+		}
+		q.WriteString(`(`)
+		q.WriteString(col)
+		q.WriteString(` >= ? AND `)
+		q.WriteString(col)
+		q.WriteString(` < ?)`)
+		args = append(args, rg.lo, rg.hi)
+	}
+	return args
 }
 
 // RollupEdgeTrafficDaily rolls all completed UTC days from hot.db edge_traffic_hourly into
@@ -425,9 +544,11 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 	}
 	_ = rows.Close()
 
-	for d := range loadDirtyDays(ctx, hdb, "edge_daily") {
+	existingDirty := loadDirtyDays(ctx, hdb, "edge_daily")
+	for d := range existingDirty {
 		if d < prunedBefore {
 			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc = ?`, d)
+			delete(existingDirty, d)
 			continue
 		}
 		if d < todaySec {
@@ -453,7 +574,11 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 		year := time.Unix(day, 0).UTC().Year()
 		ydb, err := h.getYearDB(ctx, year, true, now)
 		if errors.Is(err, ErrShardSealed) {
-			_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc = ?`, day)
+			// Preserve the dirty marker while day remains inside hot retention so EdgeTrafficDaily
+			// folds late-arriving sealed-year hours from hot.db until hot pruning passes day.
+			if !existingDirty[day] {
+				_, _ = hdb.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('edge_daily', ?)`, day)
+			}
 			continue
 		}
 		if err != nil {
@@ -580,6 +705,7 @@ func (s *Store) PruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hot
 	if prev := loadWatermark(ctx, hdb, "edge_daily_pruned_before"); cutoff > prev {
 		_ = saveWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now)
 	}
+	_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc < ?`, cutoff)
 	ReclaimDB(ctx, hdb)
 	return nil
 }

@@ -26,8 +26,14 @@ func (s *systemStore) AppendNodeEdgeLogs(ctx context.Context, node string, v cor
 		if boot != v.BootID {
 			last = 0
 		}
+		stmt, err := t.q.PrepareContext(ctx, `INSERT OR IGNORE INTO node_edge_logs(node_id,boot_id,sequence,at,received_at,level,message,size_bytes) VALUES(?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		nowTS := ts(now)
 		insert := func(e core.EdgeLogEntry) error {
-			_, err := t.q.ExecContext(ctx, `INSERT OR IGNORE INTO node_edge_logs(node_id,boot_id,sequence,at,received_at,level,message,size_bytes) VALUES(?,?,?,?,?,?,?,?)`, node, v.BootID, e.Sequence, ts(e.At), ts(now), e.Level, e.Message, len(e.Message)+128)
+			_, err := stmt.ExecContext(ctx, node, v.BootID, e.Sequence, ts(e.At), nowTS, e.Level, e.Message, len(e.Message)+128)
 			return err
 		}
 		changed := false

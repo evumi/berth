@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -169,33 +170,119 @@ func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cachePa
 // acceptsEncoding: the request can take a body in the entry's Content-Encoding (RFC 9110
 // §12.5.3): the coding is listed, or "*" is, with a weight other than 0.
 func acceptsEncoding(r *http.Request, enc string) bool {
-	if enc == "" {
-		return true
+	_, _, ok := encodingWeightHeader(r.Header, enc)
+	return ok
+}
+
+// encodingWeightHeader returns the client's preference weight for enc, whether enc was
+// explicitly named (vs matched by wildcard or implicit identity), and whether it is acceptable.
+// Per RFC 9110 §12.5.3, identity (enc == "") is acceptable unless excluded by identity;q=0 or
+// *;q=0 without a more specific identity entry, and implicit identity ranks below any explicitly
+// acceptable coding (q == 0, ok == true).
+func encodingWeightHeader(h http.Header, enc string) (q float64, explicit bool, ok bool) {
+	target := enc
+	if target == "" {
+		target = "identity"
 	}
-	wildcard := false
-	for _, line := range r.Header.Values("Accept-Encoding") {
+	if h == nil {
+		return 0, false, enc == ""
+	}
+	lines := h["Accept-Encoding"]
+	if len(lines) == 0 {
+		return 0, false, enc == ""
+	}
+	hasExplicit := false
+	explicitQ := 0.0
+	hasWildcard := false
+	wildcardQ := 0.0
+	for _, line := range lines {
 		for v := range strings.SplitSeq(line, ",") {
-			name, params, _ := strings.Cut(strings.TrimSpace(v), ";")
-			name = strings.TrimSpace(name)
-			if !strings.EqualFold(name, enc) && name != "*" {
+			v = strings.TrimSpace(v)
+			if v == "" {
 				continue
 			}
-			accepted := true
-			for p := range strings.SplitSeq(params, ";") {
-				if k, q, ok := strings.Cut(strings.TrimSpace(p), "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
-					if w, err := strconv.ParseFloat(strings.TrimSpace(q), 64); err == nil && w <= 0 {
-						accepted = false
+			name, params, hasParams := strings.Cut(v, ";")
+			name = strings.TrimSpace(name)
+			isTarget := strings.EqualFold(name, target)
+			isWild := name == "*"
+			if !isTarget && !isWild {
+				continue
+			}
+			w := 1.0
+			valid := true
+			if hasParams {
+				for p := range strings.SplitSeq(params, ";") {
+					if k, qv, has := strings.Cut(strings.TrimSpace(p), "="); has && strings.EqualFold(strings.TrimSpace(k), "q") {
+						parsed, err := strconv.ParseFloat(strings.TrimSpace(qv), 64)
+						if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+							valid = false
+							break
+						}
+						w = parsed
 					}
 				}
 			}
-			if name == "*" {
-				wildcard = wildcard || accepted
+			if !valid {
 				continue
 			}
-			return accepted
+			if isWild {
+				if !hasWildcard {
+					hasWildcard = true
+					wildcardQ = w
+				} else if w == 0 || (wildcardQ > 0 && w > wildcardQ) {
+					wildcardQ = w
+				}
+				continue
+			}
+			if !hasExplicit {
+				hasExplicit = true
+				explicitQ = w
+			} else if w == 0 || (explicitQ > 0 && w > explicitQ) {
+				explicitQ = w
+			}
 		}
 	}
-	return wildcard
+	if hasExplicit {
+		if explicitQ <= 0 {
+			return 0, true, false
+		}
+		return explicitQ, true, true
+	}
+	if hasWildcard {
+		if wildcardQ <= 0 {
+			return 0, false, false
+		}
+		return wildcardQ, false, true
+	}
+	if enc == "" {
+		return 0, false, true
+	}
+	return 0, false, false
+}
+
+func encodingRank(enc string) int {
+	switch enc {
+	case "br":
+		return 3
+	case "zstd":
+		return 2
+	case "gzip":
+		return 1
+	case "":
+		return 0
+	default:
+		return 1
+	}
+}
+
+// acceptsEventStream reports whether the client explicitly requested an SSE stream.
+func acceptsEventStream(r *http.Request) bool {
+	for _, v := range r.Header["Accept"] {
+		if containsFoldASCII(v, "text/event-stream") {
+			return true
+		}
+	}
+	return false
 }
 
 // notModified: the request's conditions match the stored entry (RFC 9110 §13.1), so a 304

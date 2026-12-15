@@ -102,7 +102,7 @@ func New(c Config) *Manager {
 }
 func (m *Manager) Settings(ctx context.Context) (core.GeoPlatform, error) {
 	p := core.GeoPlatform{Rules: []core.GeoRule{}}
-	b, err := m.c.Store.System().SystemSetting(ctx, "geo_routing")
+	b, err := routing.CachedStore(ctx, m.c.Store).System().SystemSetting(ctx, "geo_routing")
 	if errors.Is(err, core.ErrNotFound) {
 		return p, nil
 	}
@@ -193,7 +193,7 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 	if err != nil {
 		return nil, false, "", err
 	}
-	ns, err := m.c.Store.System().ListNodes(ctx)
+	ns, err := routing.CachedStore(ctx, m.c.Store).System().ListNodes(ctx)
 	if err != nil {
 		return nil, false, "", err
 	}
@@ -466,7 +466,8 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 	if err != nil {
 		return nil, err
 	}
-	ns, err := m.c.Store.System().ListNodes(ctx)
+	st := routing.CachedStore(ctx, m.c.Store)
+	ns, err := st.System().ListNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -474,31 +475,49 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 	for _, n := range ns {
 		out.NodeRegions[n.ID] = n.Region
 	}
+	svcs := map[[2]string]*core.Service{}
+	envs := map[[2]string]*core.Environment{}
+	policies := map[[2]string]*core.ServiceGeoRouting{}
 	for _, d := range ds {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
 		}
-		os := m.c.Store.Org(d.OrgID)
-		svc, err := os.Service(ctx, d.ServiceID)
-		if errors.Is(err, core.ErrNotFound) {
+		os := st.Org(d.OrgID)
+		sk := [2]string{d.OrgID, d.ServiceID}
+		svc, seenSvc := svcs[sk]
+		if !seenSvc {
+			svc, err = os.Service(ctx, d.ServiceID)
+			if errors.Is(err, core.ErrNotFound) {
+				svcs[sk] = nil
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			svcs[sk] = svc
+		}
+		if svc == nil || svc.Platform != "" || !svc.Public || svc.Source.Type == core.SourceDatabase || svc.Port == 0 || svc.Stateful || len(svc.Volumes) > 0 {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		if svc.Platform != "" || !svc.Public || svc.Source.Type == core.SourceDatabase || svc.Port == 0 || svc.Stateful || len(svc.Volumes) > 0 {
-			continue
-		}
-		env, err := os.Environment(ctx, d.EnvironmentID)
-		if err != nil {
-			return nil, err
+		ek := [2]string{d.OrgID, d.EnvironmentID}
+		env, seenEnv := envs[ek]
+		if !seenEnv {
+			env, err = os.Environment(ctx, d.EnvironmentID)
+			if err != nil {
+				return nil, err
+			}
+			envs[ek] = env
 		}
 		if env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
 			continue
 		}
-		policy, err := os.ServiceGeoRouting(ctx, svc.ID)
-		if err != nil {
-			return nil, err
+		policy, seenPolicy := policies[sk]
+		if !seenPolicy {
+			policy, err = os.ServiceGeoRouting(ctx, svc.ID)
+			if err != nil {
+				return nil, err
+			}
+			policies[sk] = policy
 		}
 		enabled := policy.Previews
 		if env.Kind == core.EnvProduction {

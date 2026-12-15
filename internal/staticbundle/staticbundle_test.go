@@ -416,3 +416,40 @@ func TestOpenValidatesManifestBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestRulesDuplicateParamLastWinsAndMultiSplatFallback(t *testing.T) {
+	// Duplicate :param name must be last-wins, matching MatchPattern + ExpandTarget.
+	rules, err := CompileRedirects([]core.StaticRedirect{
+		{From: "/a/:id/b/:id", To: "/out/:id", Status: http.StatusFound},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, splat, ok := MatchPattern(rules[0].From, "/a/first/b/second", false)
+	if !ok {
+		t.Fatal("MatchPattern did not match duplicate param pattern")
+	}
+	wantTarget := ExpandTarget(rules[0].To, params, splat)
+	_, gotTarget, matched := EvaluateRedirects(rules, "/a/first/b/second", false)
+	if !matched || gotTarget != wantTarget || gotTarget != "/out/second" {
+		t.Fatalf("EvaluateRedirects duplicate param = (%v, %q), want (true, %q)", matched, gotTarget, wantTarget)
+	}
+
+	// Raw RedirectRule struct literal with multiple '*' segments must not compile to
+	// patKindPrefixSplat; it must fall back to patKindSegments and match MatchPattern.
+	rawMultiSplat := []RedirectRule{
+		{From: "/a/*/b/*", To: "/out/:splat", Status: http.StatusFound},
+	}
+	rawParams, rawSplat, rawOK := MatchPattern(rawMultiSplat[0].From, "/a/x/y", false)
+	if !rawOK || rawSplat != "x/y" {
+		t.Fatalf("MatchPattern multi-splat = (%v, %q, %v)", rawParams, rawSplat, rawOK)
+	}
+	wantMulti := ExpandTarget(rawMultiSplat[0].To, rawParams, rawSplat)
+	_, gotMulti, matchedMulti := EvaluateRedirects(rawMultiSplat, "/a/x/y", false)
+	if !matchedMulti || gotMulti != wantMulti || gotMulti != "/out/x/y" {
+		t.Fatalf("EvaluateRedirects multi-splat = (%v, %q), want (true, %q)", matchedMulti, gotMulti, wantMulti)
+	}
+	if cp := compilePattern("/a/*/b/*", false); cp.kind != patKindSegments {
+		t.Fatalf("compilePattern multi-splat kind = %d, want patKindSegments (%d)", cp.kind, patKindSegments)
+	}
+}

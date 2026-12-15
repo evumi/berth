@@ -60,14 +60,19 @@ except OSError:
 `
 
 // Fixed constant Python Unix-socket client executed inside the container; reads JSON payload on
-// stdin (never argv) and prints JSON response on stdout.
+// stdin (never argv) and prints JSON response on stdout. Exits 75 when the daemon socket is absent
+// or unreachable so the agent can start/restart the daemon lazily without a separate probe exec.
 const sandboxKernelClientPy = `
 import socket, sys
 sock_path = sys.argv[1]
 payload = sys.stdin.buffer.read().strip() + b"\n"
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(float(sys.argv[2]))
-s.connect(sock_path)
+try:
+    s.connect(sock_path)
+except (FileNotFoundError, ConnectionRefusedError):
+    s.close()
+    sys.exit(75)
 s.sendall(payload)
 buf = bytearray()
 while len(buf) < 8 * 1024 * 1024:
@@ -218,8 +223,14 @@ func (r *Runtime) SandboxCodeOp(ctx context.Context, req *agentpb.SandboxCodeOp)
 	// Construct redactor immediately so every error/context/image path obeys Hard Rule 5 (B2).
 	red := r.sandboxRedactor(sbxID, ins, req.GetEnv())
 
-	if err := r.ensureSandboxKernelDaemon(ctx, sbxID, ins.ID); err != nil {
-		return nil, err
+	r.sbxCodeMu.Lock()
+	daemonReady := r.sbxKernelReady[sbxID] == ins.ID
+	r.sbxCodeMu.Unlock()
+
+	if !daemonReady {
+		if err := r.ensureSandboxKernelDaemon(ctx, sbxID, ins.ID); err != nil {
+			return nil, err
+		}
 	}
 
 	payloadObj := map[string]any{
@@ -242,6 +253,20 @@ func (r *Runtime) SandboxCodeOp(ctx context.Context, req *agentpb.SandboxCodeOp)
 	out, code, err := execIO(callCtx, r.cli, ins.ID, SandboxUser,
 		[]string{"python3", "-c", sandboxKernelClientPy, sandboxKernelSocket, sockTimeoutSec},
 		bytes.NewReader(payload), 8<<20)
+	if err == nil && code == 75 && daemonReady {
+		// Daemon exited or socket went stale since our last call: restart once before retrying.
+		r.sbxCodeMu.Lock()
+		if r.sbxKernelReady[sbxID] == ins.ID {
+			delete(r.sbxKernelReady, sbxID)
+		}
+		r.sbxCodeMu.Unlock()
+		if err := r.ensureSandboxKernelDaemon(ctx, sbxID, ins.ID); err != nil {
+			return nil, err
+		}
+		out, code, err = execIO(callCtx, r.cli, ins.ID, SandboxUser,
+			[]string{"python3", "-c", sandboxKernelClientPy, sandboxKernelSocket, sockTimeoutSec},
+			bytes.NewReader(payload), 8<<20)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("code interpreter call: %w", err)
 	}
@@ -249,6 +274,13 @@ func (r *Runtime) SandboxCodeOp(ctx context.Context, req *agentpb.SandboxCodeOp)
 		return nil, ErrSandboxUtilityMissing
 	}
 	if code != 0 {
+		if code == 75 {
+			r.sbxCodeMu.Lock()
+			if r.sbxKernelReady[sbxID] == ins.ID {
+				delete(r.sbxKernelReady, sbxID)
+			}
+			r.sbxCodeMu.Unlock()
+		}
 		return nil, fmt.Errorf("code interpreter client failed (exit %d)", code)
 	}
 
@@ -274,6 +306,12 @@ func (r *Runtime) ensureSandboxKernelDaemon(ctx context.Context, sandboxID, cont
 	_, code, err := execIO(ctx, r.cli, containerID, SandboxUser,
 		[]string{"python3", "-c", sandboxKernelProbePy, sandboxKernelSocket}, nil, 1024)
 	if err == nil && code == 0 {
+		r.sbxCodeMu.Lock()
+		if r.sbxKernelReady == nil {
+			r.sbxKernelReady = map[string]string{}
+		}
+		r.sbxKernelReady[sandboxID] = containerID
+		r.sbxCodeMu.Unlock()
 		return nil
 	}
 	if code == 127 {
@@ -307,6 +345,12 @@ func (r *Runtime) ensureSandboxKernelDaemon(ctx context.Context, sandboxID, cont
 	if lcode != 0 {
 		return fmt.Errorf("sandbox kernel daemon did not start (exit %d)", lcode)
 	}
+	r.sbxCodeMu.Lock()
+	if r.sbxKernelReady == nil {
+		r.sbxKernelReady = map[string]string{}
+	}
+	r.sbxKernelReady[sandboxID] = containerID
+	r.sbxCodeMu.Unlock()
 	return nil
 }
 

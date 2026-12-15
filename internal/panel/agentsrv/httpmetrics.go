@@ -144,7 +144,7 @@ func (m *metricsAgg) addHTTP(node string, received time.Time, hb *agentpb.Heartb
 			p = &store.HTTPMetric{NodeID: node, Router: router, At: time.Unix(k.minute*60, 0).UTC(), Statuses: map[int]int64{}}
 			m.httpBuckets[k] = p
 		}
-		p.Seconds += seconds
+		p.Seconds = min(p.Seconds+seconds, 120)
 		p.LastSample = received.UTC()
 		for code, count := range counts {
 			p.Statuses[int(code)] += count - old[code]
@@ -239,37 +239,147 @@ func (m *metricsAgg) flushHTTP(ctx context.Context, now time.Time, all bool) err
 	}
 	var errs []error
 	// A service deleted after the domain snapshot may lose its own samples, never another
-	// service's batch. Each scoped write remains atomic and independently retryable.
+	// service's batch. With telemetryStore enabled, validate each (service, environment) once
+	// with cached lookups and persist all valid metrics for an org in one transaction.
 	ts := m.telemetryStore()
-	for t, ps := range byTarget {
-		var err error
-		if ts != nil {
-			os := m.st.Org(t.org)
-			svc, serr := os.Service(ctx, t.service)
-			env, eerr := os.Environment(ctx, t.environment)
-			switch {
-			case serr != nil:
-				err = serr
-			case eerr != nil:
-				err = eerr
-			case svc.ProjectID != env.ProjectID:
-				err = core.ErrNotFound
-			default:
-				if slug, oerr := m.orgSlug(ctx, t.org); oerr != nil {
-					err = oerr
-				} else {
-					err = ts.PutHTTPMetrics(ctx, t.org, slug, ps)
+	if ts != nil {
+		byOrg := map[string][]target{}
+		for t := range byTarget {
+			byOrg[t.org] = append(byOrg[t.org], t)
+		}
+		type svcLookup struct {
+			svc *core.Service
+			err error
+		}
+		type envLookup struct {
+			env *core.Environment
+			err error
+		}
+		for orgID, targets := range byOrg {
+			slug, oerr := m.orgSlug(ctx, orgID)
+			if oerr != nil {
+				if !errors.Is(oerr, core.ErrNotFound) {
+					errs = append(errs, oerr)
+					for _, t := range targets {
+						m.retryHTTP(keys[t], now)
+					}
+				}
+				continue
+			}
+			os := m.st.Org(orgID)
+			svcCache := make(map[string]svcLookup, len(targets))
+			envCache := make(map[string]envLookup, len(targets))
+			var orgMetrics []store.HTTPMetric
+			var orgTargets []target
+			targetValid := make(map[target][]store.HTTPMetric, len(targets))
+			targetKeys := make(map[target]map[httpKey]*store.HTTPMetric, len(targets))
+			orgKeys := map[httpKey]*store.HTTPMetric{}
+
+			for _, t := range targets {
+				sl, ok := svcCache[t.service]
+				if !ok {
+					svc, serr := os.Service(ctx, t.service)
+					sl = svcLookup{svc: svc, err: serr}
+					svcCache[t.service] = sl
+				}
+				el, ok := envCache[t.environment]
+				if !ok {
+					env, eerr := os.Environment(ctx, t.environment)
+					el = envLookup{env: env, err: eerr}
+					envCache[t.environment] = el
+				}
+				var verr error
+				switch {
+				case sl.err != nil:
+					verr = sl.err
+				case el.err != nil:
+					verr = el.err
+				case sl.svc.ProjectID != el.env.ProjectID:
+					verr = core.ErrNotFound
+				}
+				if verr != nil {
+					if !errors.Is(verr, core.ErrNotFound) {
+						m.retryHTTP(keys[t], now)
+						errs = append(errs, verr)
+					}
+					continue
+				}
+				validPts, validKeys := filterValidHTTPTarget(keys[t])
+				if len(validPts) == 0 {
+					continue
+				}
+				targetValid[t] = validPts
+				targetKeys[t] = validKeys
+				orgTargets = append(orgTargets, t)
+				orgMetrics = append(orgMetrics, validPts...)
+				for k, p := range validKeys {
+					orgKeys[k] = p
 				}
 			}
-		} else {
-			err = m.st.Org(t.org).PutHTTPMetrics(ctx, ps)
+			if len(orgMetrics) == 0 {
+				continue
+			}
+			if err := ts.PutHTTPMetrics(ctx, orgID, slug, orgMetrics); err != nil && !errors.Is(err, core.ErrNotFound) {
+				if errors.Is(err, core.ErrInvalid) {
+					// Isolate invalid target batches instead of retrying healthy sibling services for 5m.
+					for _, t := range orgTargets {
+						if perr := ts.PutHTTPMetrics(ctx, orgID, slug, targetValid[t]); perr != nil &&
+							!errors.Is(perr, core.ErrNotFound) && !errors.Is(perr, core.ErrInvalid) {
+							m.retryHTTP(targetKeys[t], now)
+							errs = append(errs, perr)
+						}
+					}
+					continue
+				}
+				m.retryHTTP(orgKeys, now)
+				errs = append(errs, err)
+			}
 		}
-		if err != nil && !errors.Is(err, core.ErrNotFound) {
-			m.retryHTTP(keys[t], now)
+		return errors.Join(errs...)
+	}
+
+	for t := range byTarget {
+		validPts, validKeys := filterValidHTTPTarget(keys[t])
+		if len(validPts) == 0 {
+			continue
+		}
+		if err := m.st.Org(t.org).PutHTTPMetrics(ctx, validPts); err != nil &&
+			!errors.Is(err, core.ErrNotFound) && !errors.Is(err, core.ErrInvalid) {
+			m.retryHTTP(validKeys, now)
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func sanitizeHTTPMetric(p store.HTTPMetric) (store.HTTPMetric, bool) {
+	if math.IsNaN(p.Seconds) || math.IsInf(p.Seconds, 0) || p.Seconds <= 0 || len(p.Statuses) > 500 {
+		return store.HTTPMetric{}, false
+	}
+	if p.Seconds < 1 {
+		p.Seconds = 1
+	} else if p.Seconds > 120 {
+		p.Seconds = 120
+	}
+	for code, count := range p.Statuses {
+		if code < 100 || code > 599 || count < 0 {
+			return store.HTTPMetric{}, false
+		}
+	}
+	return p, true
+}
+
+func filterValidHTTPTarget(src map[httpKey]*store.HTTPMetric) ([]store.HTTPMetric, map[httpKey]*store.HTTPMetric) {
+	pts := make([]store.HTTPMetric, 0, len(src))
+	validKeys := make(map[httpKey]*store.HTTPMetric, len(src))
+	for k, p := range src {
+		if clean, ok := sanitizeHTTPMetric(*p); ok {
+			pts = append(pts, clean)
+			cp := clean
+			validKeys[k] = &cp
+		}
+	}
+	return pts, validKeys
 }
 
 func (m *metricsAgg) retryHTTP(ready map[httpKey]*store.HTTPMetric, now time.Time) {

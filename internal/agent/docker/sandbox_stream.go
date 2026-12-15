@@ -3,7 +3,6 @@ package docker
 import (
 	"archive/tar"
 	"bufio"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
 
@@ -45,7 +45,9 @@ tar -x -f - -C "$stage"
 # Pass 1: verify no pre-existing symlink exists along any destination component in $base.
 (cd "$stage" && find . -mindepth 1) | while IFS= read -r rel; do
   rel="${rel#./}"
-  [ -z "$rel" ] && continue
+  if [ -z "$rel" ]; then
+    continue
+  fi
   cur="$base"
   rem="$rel"
   while [ -n "$rem" ]; do
@@ -60,20 +62,62 @@ tar -x -f - -C "$stage"
     rem="${rem#*/}"
   done
 done
-# Pass 2: create directories first, then move regular files into place.
-(cd "$stage" && find . -mindepth 1 -type d) | while IFS= read -r rel; do
-  rel="${rel#./}"
-  [ -z "$rel" ] && continue
-  mkdir -p -- "$base/$rel"
-done
-(cd "$stage" && find . -mindepth 1 -type f) | while IFS= read -r rel; do
-  rel="${rel#./}"
-  [ -z "$rel" ] && continue
-  if [ -L "$base/$rel" ] || [ -d "$base/$rel" ]; then
-    exit 42
+# Pass 2: create directories first in batches, then move regular files into place per directory.
+(cd "$stage" && find . -mindepth 1 -type d) | {
+  set --
+  while IFS= read -r rel; do
+    rel="${rel#./}"
+    if [ -z "$rel" ]; then
+      continue
+    fi
+    set -- "$@" "$base/$rel"
+    if [ "$#" -ge 200 ]; then
+      mkdir -p -- "$@"
+      set --
+    fi
+  done
+  if [ "$#" -gt 0 ]; then
+    mkdir -p -- "$@"
   fi
-  mv -f -- "$stage/$rel" "$base/$rel"
-done`
+}
+(cd "$stage" && find . -mindepth 1 -type f) | {
+  curdir=""
+  set --
+  flush_mv() {
+    if [ "$#" -eq 0 ]; then
+      return 0
+    fi
+    if [ -n "$curdir" ]; then
+      mv -f -- "$@" "$base/$curdir/"
+    else
+      mv -f -- "$@" "$base/"
+    fi
+  }
+  while IFS= read -r rel; do
+    rel="${rel#./}"
+    if [ -z "$rel" ]; then
+      continue
+    fi
+    if [ -L "$base/$rel" ] || [ -d "$base/$rel" ]; then
+      exit 42
+    fi
+    case "$rel" in
+      */*) d="${rel%/*}" ;;
+      *) d="" ;;
+    esac
+    if [ "$#" -gt 0 ] && [ "$d" != "$curdir" ]; then
+      flush_mv "$@"
+      set --
+    fi
+    curdir="$d"
+    set -- "$@" "$stage/$rel"
+    if [ "$#" -ge 200 ]; then
+      flush_mv "$@"
+      set --
+    fi
+  done
+  flush_mv "$@"
+}`
 
 func sandboxPathUnderHome(p string) bool {
 	return p == SandboxHomeDir || strings.HasPrefix(p, SandboxHomeDir+"/")
@@ -458,7 +502,7 @@ func execTarGzStreamOutLimited(ctx context.Context, cli ExecClient, containerID,
 	}()
 
 	lw := &streamLimitWriter{w: dst, max: maxBytes}
-	gz := gzip.NewWriter(lw)
+	gz, _ := gzip.NewWriterLevel(lw, gzip.BestSpeed)
 	tw := tar.NewWriter(gz)
 
 	maxUncomp := min(maxBytes*4, core.MaxSandboxStreamFileBytes*2)

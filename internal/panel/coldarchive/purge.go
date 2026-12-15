@@ -576,6 +576,7 @@ func (m *Manager) drainPendingDeletesLocked(
 				continue
 			}
 			_ = os.Remove(filepath.Dir(lp))
+			m.plainCache.evictPart(orgSlug, pd.Dataset, pd.DayUTC, pd.Part)
 			pd.LocalPresent = false
 			changed = true
 		}
@@ -811,14 +812,15 @@ func (m *Manager) processPendingPurgesLocked(
 			oldPartKey = derivePartitionKey(rk, p.OrgID, p.Dataset, p.DayUTC, p.Part)
 		}
 
-		src, serr := m.openPartitionReader(ctx, orgID, orgSlug, p)
+		src, serr := m.openPartitionReaderWithRemote(ctx, orgID, orgSlug, p, &cfg, getRemote)
 		if serr != nil {
 			clear(oldPartKey)
 			_ = plainTmp.Close()
 			_ = os.Remove(plainPath)
 			if errors.Is(serr, core.ErrNotFound) || errors.Is(serr, os.ErrNotExist) {
 				if _, lerr := os.Stat(oldLocalPath); errors.Is(lerr, os.ErrNotExist) {
-					deleted[i] = true
+					m.plainCache.evictPart(orgSlug, p.Dataset, p.DayUTC, p.Part)
+			deleted[i] = true
 					mf.Partitions = rebuildParts()
 					mf.UpdatedAt = now
 					if saveErr := saveManifest(m.cfg.DataDir, mf); saveErr != nil {
@@ -933,6 +935,7 @@ func (m *Manager) processPendingPurgesLocked(
 				}
 				_ = os.Remove(filepath.Dir(oldLocalPath))
 			}
+			m.plainCache.evictPart(orgSlug, p.Dataset, p.DayUTC, p.Part)
 			deleted[i] = true
 			mf.Partitions = rebuildParts()
 			mf.UpdatedAt = now
@@ -1156,6 +1159,7 @@ func (m *Manager) processPendingPurgesLocked(
 		}
 
 		// Manifest now safely points to newPart and durably tracks oldP in PendingDeletes; drain now.
+		m.plainCache.evictPart(orgSlug, oldP.Dataset, oldP.DayUTC, oldP.Part)
 		drainInc, drainErr := m.drainPendingDeletesLocked(ctx, orgSlug, mf, cfg, getRemote, now)
 		if drainInc {
 			incomplete = true

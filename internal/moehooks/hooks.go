@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"math"
 	"net/url"
 	"regexp"
@@ -116,9 +115,10 @@ func (r Runner) call(ctx context.Context, kind, source string, input any, out an
 	if d.Decode(out) != nil {
 		return invalid()
 	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
-		return invalid()
+	for _, c := range raw[d.InputOffset():] {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			return invalid()
+		}
 	}
 	return nil
 }

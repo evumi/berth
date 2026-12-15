@@ -1,7 +1,6 @@
 package backup
 
 import (
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
 
 	"github.com/evumi/berth/internal/agent/netguard"
@@ -125,7 +125,13 @@ func (r *Runner) RunVolumeBackup(ctx context.Context, req *agentpb.RunVolumeBack
 			payloadDst = ew
 		}
 		sum := sha256.New()
-		gz := gzip.NewWriter(io.MultiWriter(payloadDst, sum))
+		gz, err := gzip.NewWriterLevel(io.MultiWriter(payloadDst, sum), gzip.BestSpeed)
+		if err != nil {
+			_ = pw.CloseWithError(err)
+			<-upload
+			cleanupUploads()
+			return nil, err
+		}
 		_, err = r.Volumes.ExportToWriter(ctx, entry.GetDockerVolume(), exportOpts, gz)
 		if err == nil {
 			err = gz.Close()

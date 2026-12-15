@@ -56,13 +56,16 @@ func fixed(code string) string {
 		return "internal"
 	}
 }
-func valid(r Request) bool {
+func validKindAndSizes(r Request) bool {
 	switch r.Kind {
 	case "request", "webhook", "deploy", "notification", "otel_sampling", "otel_alert", "otel_error_group":
 	default:
 		return false
 	}
-	return len(r.Source) <= 64<<10 && len(r.Input) <= 128<<10 && json.Valid(r.Input)
+	return len(r.Source) <= 64<<10 && len(r.Input) > 0 && len(r.Input) <= 128<<10
+}
+func valid(r Request) bool {
+	return validKindAndSizes(r) && json.Valid(r.Input)
 }
 func decode(body io.Reader, limit int, v any) error {
 	b, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
@@ -74,9 +77,10 @@ func decode(body io.Reader, limit int, v any) error {
 	if err = d.Decode(v); err != nil {
 		return errors.New("invalid message")
 	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
-		return errors.New("invalid message")
+	for _, c := range b[d.InputOffset():] {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			return errors.New("invalid message")
+		}
 	}
 	return nil
 }
@@ -135,7 +139,7 @@ func NewHandler(version string, slots int, executor Executor) http.Handler {
 		// Bound a slow peer as well as the execution callback.
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Second))
 		var in Request
-		if decode(r.Body, MaxRequest, &in) != nil || !valid(in) {
+		if decode(r.Body, MaxRequest, &in) != nil || !validKindAndSizes(in) {
 			reply(w, 400, Response{Error: "invalid_input"})
 			return
 		}
@@ -162,7 +166,25 @@ func NewHandler(version string, slots int, executor Executor) http.Handler {
 			reply(w, 200, Response{Error: "invalid_result"})
 			return
 		}
-		reply(w, 200, Response{Output: out})
+		const prefix = `{"output":`
+		const suffix = "}\n"
+		total := len(prefix) + len(out) + len(suffix)
+		if total > MaxResponse {
+			reply(w, http.StatusInternalServerError, Response{Error: "internal"})
+			return
+		}
+		var stackBuf [512]byte
+		buf := stackBuf[:0]
+		if cap(buf) < total {
+			buf = make([]byte, 0, total)
+		}
+		buf = append(buf, prefix...)
+		buf = append(buf, out...)
+		buf = append(buf, suffix...)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf)
 	})
 }
 func execute(ctx context.Context, f Executor, r Request) (out json.RawMessage, code string) {
@@ -183,7 +205,7 @@ type Client struct {
 func NewClient(socket string) *Client {
 	t := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}, MaxIdleConns: 8, MaxIdleConnsPerHost: 8, MaxConnsPerHost: 64, IdleConnTimeout: time.Minute}
+	}, MaxIdleConns: 64, MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64, IdleConnTimeout: time.Minute}
 	return &Client{http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, transport: t}
 }
 func (c *Client) Close() { c.transport.CloseIdleConnections() }
@@ -215,6 +237,7 @@ func (c *Client) call(ctx context.Context, path string, in, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponse))
 		return &Error{Code: "unavailable"}
 	}
 	if decode(resp.Body, MaxResponse, out) != nil {
@@ -244,7 +267,7 @@ func (c *Client) Execute(ctx context.Context, in Request) (json.RawMessage, erro
 		}
 		return nil, &Error{Code: fixed(out.Error)}
 	}
-	if len(out.Output) > MaxOutput || !json.Valid(out.Output) {
+	if len(out.Output) == 0 || len(out.Output) > MaxOutput {
 		return nil, &Error{Code: "invalid_result"}
 	}
 	return out.Output, nil

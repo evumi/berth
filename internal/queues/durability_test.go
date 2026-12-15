@@ -64,8 +64,8 @@ func TestPublishBatchSharesOnePersistenceBarrier(t *testing.T) {
 		}
 		out := make([]*agentpb.ValkeyReply, 0, 4)
 		for i := range 3 {
-			if string(cmds[i][0]) != "EVAL" {
-				t.Fatal("expected publish scripts")
+			if op := string(cmds[i][0]); op != "EVAL" && op != "EVALSHA" {
+				t.Fatalf("expected publish scripts, got %q", op)
 			}
 			out = append(out, &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte(fmt.Sprint(i))}, {IsInt: true}}})
 		}
@@ -107,7 +107,7 @@ func TestWriteAndWAITAOFUseOneRESPConnection(t *testing.T) {
 			return out, nil
 		}
 		first, err := read()
-		if err == nil && first[0] != "EVAL" {
+		if err == nil && first[0] != "EVAL" && first[0] != "EVALSHA" {
 			err = fmt.Errorf("first command: %v", first)
 		}
 		if err == nil {
@@ -229,5 +229,71 @@ func TestDurableWritesWaitForAReplica(t *testing.T) {
 				t.Fatalf("error=%v", err)
 			}
 		})
+	}
+}
+
+func TestEvalSHANoScriptFallback(t *testing.T) {
+	calls := 0
+	var seenOps [][]string
+	ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+		calls++
+		ops := make([]string, len(cmds))
+		for i, c := range cmds {
+			ops[i] = string(c[0])
+		}
+		seenOps = append(seenOps, ops)
+		if calls == 1 {
+			return []*agentpb.ValkeyReply{
+				{Error: "NOSCRIPT No matching script. Please use EVAL."},
+				{Error: "NOSCRIPT No matching script. Please use EVAL."},
+				fsynced(1),
+			}, nil
+		}
+		return []*agentpb.ValkeyReply{
+			{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte("a")}, {IsInt: true}}},
+			{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte("b")}, {IsInt: true}}},
+			fsynced(1),
+		}, nil
+	})
+	out, err := PublishBatch(context.Background(), ex, Def{Env: "e", Name: "q"}, []New{{ID: "a"}, {ID: "b"}}, time.Now(), 10)
+	if err != nil || len(out) != 2 || calls != 2 {
+		t.Fatalf("out=%v err=%v calls=%d", out, err, calls)
+	}
+	if strings.Join(seenOps[0], ",") != "EVALSHA,EVALSHA,WAITAOF" {
+		t.Fatalf("attempt 1 ops = %v", seenOps[0])
+	}
+	// Fallback upgrades only the first call to EVAL so Valkey caches it for the rest of the batch.
+	if strings.Join(seenOps[1], ",") != "EVAL,EVALSHA,WAITAOF" {
+		t.Fatalf("attempt 2 ops = %v", seenOps[1])
+	}
+}
+
+func TestIdleClaimAndTickSkipWAITAOF(t *testing.T) {
+	sawWAITAOF := false
+	ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+		out := make([]*agentpb.ValkeyReply, len(cmds))
+		for i, c := range cmds {
+			op := string(c[0])
+			if op == "WAITAOF" {
+				sawWAITAOF = true
+			}
+			switch op {
+			case "XLEN":
+				out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 0}
+			case "ZRANGEBYSCORE":
+				out[i] = &agentpb.ValkeyReply{IsArray: true}
+			default:
+				t.Fatalf("unexpected command on idle queue: %q", op)
+			}
+		}
+		return out, nil
+	})
+	d := Def{Env: "e", Name: "idle"}
+	cl, err := Claim(context.Background(), ex, d, time.Now(), 10, time.Minute, 0, 0, "n")
+	if err != nil || len(cl) != 0 || sawWAITAOF {
+		t.Fatalf("idle Claim: cl=%v err=%v sawWAITAOF=%v", cl, err, sawWAITAOF)
+	}
+	if err := Tick(context.Background(), ex, d, time.Now(), "n"); err != nil || sawWAITAOF {
+		t.Fatalf("idle Tick: err=%v sawWAITAOF=%v", err, sawWAITAOF)
 	}
 }

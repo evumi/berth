@@ -164,14 +164,7 @@ func TestRandomAgainstNaive(t *testing.T) {
 			pats = append(pats, gen(4+rng.IntN(4)))
 		}
 		// bypass New so the test controls the exact pattern set (no encoded variants)
-		r := &Redactor{next: []map[byte]int32{{}}, fail: []int32{0}, outLen: []int32{0}}
-		for _, p := range pats {
-			r.insert(p)
-		}
-		r.build()
-		for c := range r.root {
-			r.root[c] = r.next[0][byte(c)]
-		}
+		r := newRawRedactor(pats)
 		in := gen(rng.IntN(60))
 		if got, want := r.String(in), naive(pats, in); got != want {
 			t.Fatalf("pats %q in %q: got %q want %q", pats, in, got, want)
@@ -280,5 +273,90 @@ func TestStrictWinsOverTokenOnly(t *testing.T) {
 	r := NewSplit([]string{"admin"}, []string{"admin"})
 	if got := r.String("administrator"); got != "***istrator" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRedactorFallbackMatchesDFA(t *testing.T) {
+	strict := []string{"secret-alpha-1234", "token/with+chars=", "multi\nline-secret-value\nend"}
+	tok := []string{"admin", "root9"}
+	in := "user=admin administrator root9 root99 token/with+chars= line-secret-value ok"
+
+	rDFA := NewSplit(strict, tok)
+	if rDFA.dfa16 == nil && rDFA.dfa32 == nil {
+		t.Fatal("expected flat DFA for small secret set")
+	}
+	want := rDFA.String(in)
+	wantBytes := string(rDFA.Redact([]byte(in)))
+	if want != wantBytes {
+		t.Fatalf("String %q != Redact %q", want, wantBytes)
+	}
+
+	orig := maxDFACells
+	maxDFACells = 1 // force fallback failure-link automaton
+	defer func() { maxDFACells = orig }()
+
+	rFallback := NewSplit(strict, tok)
+	if rFallback.dfa16 != nil || rFallback.dfa32 != nil {
+		t.Fatal("expected fallback automaton when maxDFACells=1")
+	}
+	if got := rFallback.String(in); got != want {
+		t.Fatalf("fallback String %q != DFA %q", got, want)
+	}
+	if got := string(rFallback.Redact([]byte(in))); got != want {
+		t.Fatalf("fallback Redact %q != DFA %q", got, want)
+	}
+	for k := 0; k <= len(in); k++ {
+		_, got := feed(NewStream(rFallback), in[:k], in[k:])
+		if got != want {
+			t.Fatalf("fallback Stream split %d: %q != %q", k, got, want)
+		}
+	}
+}
+
+func TestRedactorAll255And256BytesNoOverflow(t *testing.T) {
+	// 255 distinct non-NUL bytes (0x01..0xFF): usedCount == 255 must not overflow uint8 stride.
+	nonNul := make([]byte, 255)
+	for i := range nonNul {
+		nonNul[i] = byte(i + 1)
+	}
+	// 256 distinct bytes (0x00..0xFF): usedCount == 256 must map every byte cleanly.
+	all256 := make([]byte, 256)
+	for i := range all256 {
+		all256[i] = byte(i)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		secret string
+	}{
+		{name: "255 non-NUL bytes", secret: string(nonNul)},
+		{name: "all 256 bytes", secret: string(all256)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := New([]string{tc.secret})
+			if r.stride != 256 {
+				t.Fatalf("stride = %d, want 256", r.stride)
+			}
+			in := "prefix-" + tc.secret + "-suffix\x00tail"
+			want := "prefix-***-suffix\x00tail"
+			if got := r.String(in); got != want {
+				t.Fatalf("String mismatch: got len=%d want len=%d", len(got), len(want))
+			}
+			if got := string(r.Redact([]byte(in))); got != want {
+				t.Fatalf("Redact mismatch: got len=%d want len=%d", len(got), len(want))
+			}
+			_, gotStream := feed(NewStream(r), in[:len(in)/2], in[len(in)/2:])
+			if gotStream != want {
+				t.Fatalf("Stream mismatch: got len=%d want len=%d", len(gotStream), len(want))
+			}
+			// Also test raw pattern without encoded variants to isolate exact 255/256 alphabet counts.
+			raw := newRawRedactor([]string{tc.secret})
+			if raw.stride != 256 {
+				t.Fatalf("raw stride = %d, want 256", raw.stride)
+			}
+			if got := raw.String(in); got != want {
+				t.Fatalf("raw String mismatch: got len=%d want len=%d", len(got), len(want))
+			}
+		})
 	}
 }

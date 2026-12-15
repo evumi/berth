@@ -156,9 +156,10 @@ func (h *staticHandle) closeOnce() {
 }
 
 type hotFileEntry struct {
-	key  string
-	data []byte
-	elem *list.Element
+	key     string
+	data    []byte
+	outcome string // optional analytics outcome cached alongside injected HTML
+	elem    *list.Element
 }
 
 type hotStaticShard struct {
@@ -456,7 +457,7 @@ func (p *staticBundlePool) evict(bundleID string) {
 	}
 	p.mu.Unlock()
 
-	prefix := bundleID + "|"
+	prefix := bundleID + "\x00"
 	for i := range p.hotShards {
 		sh := &p.hotShards[i]
 		sh.mu.Lock()
@@ -472,16 +473,23 @@ func (p *staticBundlePool) evict(bundleID string) {
 }
 
 func (p *staticBundlePool) getHot(key string) ([]byte, bool) {
+	data, _, ok := p.getHotEntry(key)
+	return data, ok
+}
+
+func (p *staticBundlePool) getHotEntry(key string) ([]byte, string, bool) {
 	sh := &p.hotShards[hotShardIndex(key)]
 	sh.mu.RLock()
 	e, ok := sh.items[key]
 	var data []byte
+	var outcome string
 	if ok {
 		data = e.data
+		outcome = e.outcome
 	}
 	sh.mu.RUnlock()
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	if sh.mu.TryLock() {
 		if cur, exists := sh.items[key]; exists {
@@ -489,11 +497,15 @@ func (p *staticBundlePool) getHot(key string) ([]byte, bool) {
 		}
 		sh.mu.Unlock()
 	}
-	return data, true
+	return data, outcome, true
 }
 
 func (p *staticBundlePool) putHot(key string, data []byte) {
-	if len(data) == 0 || len(data) > maxHotStaticFileBytes {
+	p.putHotEntry(key, data, "")
+}
+
+func (p *staticBundlePool) putHotEntry(key string, data []byte, outcome string) {
+	if len(data) == 0 || len(data) > maxHotStaticFileBytes+(4<<10) {
 		return
 	}
 	sh := &p.hotShards[hotShardIndex(key)]
@@ -503,7 +515,7 @@ func (p *staticBundlePool) putHot(key string, data []byte) {
 		sh.lru.MoveToFront(existing.elem)
 		return
 	}
-	e := &hotFileEntry{key: key, data: data}
+	e := &hotFileEntry{key: key, data: data, outcome: outcome}
 	e.elem = sh.lru.PushFront(e)
 	sh.items[key] = e
 	sh.bytes += int64(len(data))
@@ -719,6 +731,66 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 		if !s.inspectStaticWAFResponse(w, r, e, rid, http.StatusOK, hdr) {
 			return
 		}
+		// Static HTML injection is deterministic per (bundle, path, toolbar, analytics snippet)
+		// because neither snippet embeds per-request nonces or visitor data. Cache the rendered
+		// bytes in the hot memory tier for files <= maxHotStaticFileBytes so repeat hits avoid
+		// disk reads, request cloning, and streaming HTML rescans.
+		if entry.Meta.Size > 0 && entry.Meta.Size <= maxHotStaticFileBytes && !isAttachmentDisposition(hdr) {
+			host := hostKey(r)
+			var analyticsHTML string
+			if e.analytics != nil {
+				scheme := "http"
+				if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+					if strings.EqualFold(xfp, "https") {
+						scheme = "https"
+					}
+				} else if isHTTPS(r) {
+					scheme = "https"
+				}
+				switch {
+				case analyticsOptedOut(hdr):
+					s.analytics.add(host, SkipOptOut)
+				case noTransform(hdr):
+					s.analytics.add(host, SkipNoTransform)
+				case cspAllowsFirstParty(hdr, scheme, host):
+					analyticsHTML = e.analytics.html()
+				case cspAllowsDirect(hdr, e.analytics, host):
+					analyticsHTML = e.analytics.directHTML()
+				default:
+					s.analytics.add(host, SkipCSP)
+				}
+			}
+			tbFlag := "0"
+			if e.toolbar != nil {
+				tbFlag = "1"
+			}
+			cacheKey := sh.bundleID + "\x00inj\x00" + entry.Path + "\x00" + tbFlag + "\x00" + analyticsHTML
+			data, outcome, hit := s.staticPool.getHotEntry(cacheKey)
+			if !hit {
+				raw := make([]byte, entry.Meta.Size)
+				if _, err := io.ReadFull(entry.RawReader(), raw); err == nil {
+					data, outcome = injectHTMLBytes(raw, s.cfg.InjectHold, e.toolbar != nil, analyticsHTML)
+					s.staticPool.putHotEntry(cacheKey, data, outcome)
+					hit = true
+				}
+			}
+			if hit {
+				if analyticsHTML != "" && outcome != "" {
+					s.analytics.add(host, outcome)
+				}
+				hdr.Del("Content-Encoding")
+				hdr.Del("Content-MD5")
+				hdr.Del("Accept-Ranges")
+				if et := hdr.Get("ETag"); et != "" && !strings.HasPrefix(et, "W/") {
+					hdr.Set("ETag", "W/"+et)
+				}
+				hdr.Set("Content-Length", strconv.Itoa(len(data)))
+				copyHeaders(w.Header(), hdr)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+				return
+			}
+		}
 		reqCopy := r.Clone(r.Context())
 		if reqCopy.Header.Get("X-Forwarded-Proto") == "" && isHTTPS(r) {
 			reqCopy.Header.Set("X-Forwarded-Proto", "https")
@@ -812,7 +884,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 
 	// Hot memory tier for small cacheable static files (<= 512 KiB).
 	if e.cache && repSize > 0 && repSize <= maxHotStaticFileBytes {
-		cacheKey := sh.bundleID + "|" + entry.Path + "|" + enc
+		cacheKey := sh.bundleID + "\x00raw\x00" + entry.Path + "\x00" + enc
 		if data, ok := s.staticPool.getHot(cacheKey); ok {
 			_, _ = w.Write(data)
 			return
@@ -897,7 +969,7 @@ func normalizeRequestPath(raw string) (string, bool) {
 		return "/", true
 	}
 	// Reject raw dot-segment traversal before path.Clean collapses it.
-	for _, seg := range strings.Split(raw, "/") {
+	for seg := range strings.SplitSeq(raw, "/") {
 		if seg == ".." {
 			return "", false
 		}
@@ -948,7 +1020,7 @@ func negotiateEncoding(acceptEncoding string, hasBr, hasGzip bool) string {
 		return ""
 	}
 	var brQ, gzQ float64 = -1, -1
-	for _, part := range strings.Split(acceptEncoding, ",") {
+	for part := range strings.SplitSeq(acceptEncoding, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -957,7 +1029,7 @@ func negotiateEncoding(acceptEncoding string, hasBr, hasGzip bool) string {
 		q := 1.0
 		if semi := strings.IndexByte(part, ';'); semi >= 0 {
 			enc = strings.TrimSpace(part[:semi])
-			for _, param := range strings.Split(part[semi+1:], ";") {
+			for param := range strings.SplitSeq(part[semi+1:], ";") {
 				param = strings.TrimSpace(param)
 				if strings.HasPrefix(param, "q=") {
 					if v, err := strconv.ParseFloat(strings.TrimPrefix(param, "q="), 64); err == nil {
@@ -966,10 +1038,10 @@ func negotiateEncoding(acceptEncoding string, hasBr, hasGzip bool) string {
 				}
 			}
 		}
-		switch strings.ToLower(enc) {
-		case "br":
+		switch {
+		case strings.EqualFold(enc, "br"):
 			brQ = q
-		case "gzip":
+		case strings.EqualFold(enc, "gzip"):
 			gzQ = q
 		}
 	}
@@ -995,7 +1067,7 @@ func etagMatches(ifNoneMatch, current string) bool {
 		return false
 	}
 	cur := strings.TrimPrefix(current, "W/")
-	for _, part := range strings.Split(ifNoneMatch, ",") {
+	for part := range strings.SplitSeq(ifNoneMatch, ",") {
 		cand := strings.TrimSpace(part)
 		if cand == "*" {
 			return true

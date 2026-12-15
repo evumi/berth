@@ -218,3 +218,59 @@ func TestVersionLess(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteFileIfChangedLstatAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "cert.pem")
+	content := []byte("CERT-DATA")
+
+	if err := writeFileIfChanged(p, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(p, past, past); err != nil {
+		t.Fatal(err)
+	}
+	// Identical regular file + matching mode skips rewrite.
+	if err := writeFileIfChanged(p, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(past) {
+		t.Fatalf("unchanged file was rewritten: modtime=%v want=%v", st.ModTime(), past)
+	}
+
+	// Wrong permissions trigger rewrite even with identical content.
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileIfChanged(p, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode(t, p); got != 0o600 {
+		t.Fatalf("mode = %v, want 0600", got)
+	}
+
+	// Symlink with matching target content & mode must NOT be kept as a symlink; it is replaced.
+	target := filepath.Join(dir, "outside.pem")
+	if err := os.WriteFile(target, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pem")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if err := writeFileIfChanged(link, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lst, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lst.Mode().IsRegular() || lst.Mode().Perm() != 0o600 {
+		t.Fatalf("symlink was not replaced with regular 0600 file: mode=%v", lst.Mode())
+	}
+}

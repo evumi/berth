@@ -255,7 +255,7 @@ func (m *Manager) SetSandboxProxy(ctx context.Context, port int, gw netip.Addr) 
 	} else {
 		m.sbxProxies = []BridgePort{{Bridge: SandboxBridgeName, Addr: gw.Unmap(), Port: port}}
 	}
-	return m.reconcileLocked(ctx)
+	return m.rulesLocked(ctx)
 }
 
 // SetSandboxProxies replaces the active set of allowlist proxy listeners across sandbox bridges
@@ -267,7 +267,7 @@ func (m *Manager) SetSandboxProxies(ctx context.Context, proxies []BridgePort) e
 	m.sbxProxyPort = 0
 	m.sbxGateway = netip.Addr{}
 	m.sbxProxies = append([]BridgePort(nil), proxies...)
-	return m.reconcileLocked(ctx)
+	return m.rulesLocked(ctx)
 }
 
 // SeedSandboxBlockedFwdIPs records an allowlist sandbox's container IPs (IPv4 and IPv6) before
@@ -305,7 +305,7 @@ func (m *Manager) SetSandboxBlockedFwdIPs(ctx context.Context, sandboxID string,
 		m.sbxBlockedIPs = map[string][]netip.Addr{}
 	}
 	m.sbxBlockedIPs[sandboxID] = cleaned
-	return m.reconcileLocked(ctx)
+	return m.rulesLocked(ctx)
 }
 
 // ClearSandboxBlockedFwdIP removes a sandbox's direct-forward block after it is destroyed.
@@ -316,7 +316,7 @@ func (m *Manager) ClearSandboxBlockedFwdIP(ctx context.Context, sandboxID string
 		return nil
 	}
 	delete(m.sbxBlockedIPs, sandboxID)
-	return m.reconcileLocked(ctx)
+	return m.rulesLocked(ctx)
 }
 
 // ClearSandboxBlockedIPsByAddr removes any stale blocked-forward entries matching ips (e.g. when
@@ -356,7 +356,7 @@ func (m *Manager) ClearSandboxBlockedIPsByAddr(ctx context.Context, ips []netip.
 	if !changed {
 		return nil
 	}
-	return m.reconcileLocked(ctx)
+	return m.rulesLocked(ctx)
 }
 
 func dedupeValidAddrs(ips []netip.Addr) []netip.Addr {
@@ -509,6 +509,9 @@ func (m *Manager) Run(ctx context.Context, every time.Duration) {
 		case <-t.C:
 		}
 		m.mu.Lock()
+		if m.cfg.Isolator != nil {
+			m.cfg.Isolator.Invalidate()
+		}
 		err := m.reconcileLocked(ctx)
 		m.mu.Unlock()
 		if err != nil && ctx.Err() == nil {

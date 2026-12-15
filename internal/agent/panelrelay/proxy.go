@@ -42,8 +42,20 @@ func (r *Relay) handleError(w http.ResponseWriter, _ *http.Request, err error) {
 // dialFailureThreshold, on the next one after that. Any other error is returned and never
 // retried: the panel may already have received the request.
 type relayTransport struct {
-	r    *Relay
-	base http.RoundTripper
+	r           *Relay
+	base        http.RoundTripper // keep-alive pool for idempotent zero-body requests (GET/HEAD/OPTIONS)
+	noKeepAlive http.RoundTripper // fresh-dial transport for non-idempotent / body-bearing requests
+}
+
+func (t *relayTransport) transportFor(req *http.Request) http.RoundTripper {
+	if (req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodOptions) &&
+		(req.Body == nil || req.Body == http.NoBody) {
+		return t.base
+	}
+	if t.noKeepAlive != nil {
+		return t.noKeepAlive
+	}
+	return t.base
 }
 
 func (t *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,12 +83,18 @@ func (t *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if guard != nil {
 			out.Body = guard
 		}
-		resp, err := t.base.RoundTrip(out)
+		resp, err := t.transportFor(req).RoundTrip(out)
 		if err == nil {
 			t.r.noteDialSuccess(origin)
 			return resp, nil
 		}
-		if req.Context().Err() != nil || !isDialError(err) || (guard != nil && guard.read.Load()) {
+		if req.Context().Err() != nil {
+			return nil, err
+		}
+		if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+		if !isDialError(err) || (guard != nil && guard.read.Load()) {
 			return nil, err
 		}
 		t.r.noteDialFailure(origin)
