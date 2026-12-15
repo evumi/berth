@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/audit"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -98,6 +99,7 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seen := map[[2]string]bool{}
+	checkedServices := map[string]bool{}
 	for i, it := range req.Items {
 		f := "items[" + itoa(i) + "]"
 		switch {
@@ -115,11 +117,12 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seen[[2]string{it.ServiceID, it.Key}] = true
-		if it.ServiceID != "" {
+		if it.ServiceID != "" && !checkedServices[it.ServiceID] {
 			if err := serviceInProject(ctx, os, it.ServiceID, env.ProjectID); err != nil {
 				s.writeError(w, r, err)
 				return
 			}
+			checkedServices[it.ServiceID] = true
 		}
 		if it.Key == databases.EnvPGDATA {
 			if err := checkPGDATAVariable(ctx, os, env.ProjectID, it.ServiceID, *it.Value, f+".value"); err != nil {
@@ -133,28 +136,35 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	user := s.user(r).ID
-	out := make([]variableView, 0, len(req.Items))
+	now := s.now()
+	prepared := make([]*core.Variable, 0, len(req.Items))
+	for _, it := range req.Items {
+		v := &core.Variable{OrgID: os.OrgID(), ProjectID: env.ProjectID, EnvironmentID: env.ID, ServiceID: it.ServiceID,
+			Key: it.Key, BuildTime: it.BuildTime, UpdatedBy: user, UpdatedAt: now}
+		if err := s.d.Secrets.EncryptVariable(ctx, v, []byte(*it.Value)); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		prepared = append(prepared, v)
+	}
+	out := make([]variableView, 0, len(prepared))
 	err = s.d.Store.Tx(ctx, func(st store.Store) error {
 		tos := st.Org(os.OrgID())
-		for _, it := range req.Items {
-			v := &core.Variable{OrgID: os.OrgID(), ProjectID: env.ProjectID, EnvironmentID: env.ID, ServiceID: it.ServiceID,
-				Key: it.Key, BuildTime: it.BuildTime, UpdatedBy: user, UpdatedAt: s.now()}
-			if err := s.d.Secrets.EncryptVariable(ctx, v, []byte(*it.Value)); err != nil {
-				return err
-			}
+		for _, v := range prepared {
 			if err := tos.SetVariable(ctx, v); err != nil {
 				return err
 			}
-			out = append(out, viewVariable(v))
+			view := viewVariable(v)
+			if err := audit.Record(ctx, tos, user, "variable.set", "variable:"+view.ID, map[string]any{"key": view.Key, "environment_id": env.ID, "service_id": view.ServiceID}); err != nil {
+				return err
+			}
+			out = append(out, view)
 		}
 		return nil
 	})
 	if err != nil {
 		s.writeError(w, r, err)
 		return
-	}
-	for _, v := range out {
-		s.audit(r, os, "variable.set", "variable:"+v.ID, map[string]any{"key": v.Key, "environment_id": env.ID, "service_id": v.ServiceID})
 	}
 	writeJSON(w, http.StatusOK, items(out))
 }

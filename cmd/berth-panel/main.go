@@ -1519,6 +1519,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	health.next = storageproxy.New(storageproxy.Config{
 		Store:        db,
 		Next:         statusPageMgr.HostHandler(internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), apiHandler, webUI),
+		PanelHosts:   pu.Hosts,
 		BucketPublic: storageMgr.PublicBucket,
 	})
 

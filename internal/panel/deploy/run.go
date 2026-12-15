@@ -103,6 +103,12 @@ type run struct {
 	placed []string
 	// diskWarned: nodes this run already warned about for a low disk.
 	diskWarned map[string]bool
+
+	// Coalesced build/deploy log persistence (deploylog.go). Lock order: logFlushMu -> logMu.
+	logFlushMu sync.Mutex
+	logMu      sync.Mutex
+	logBuf     []byte
+	logTimer   *time.Timer
 }
 
 func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
@@ -111,6 +117,7 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 		wrote: map[string]core.InstanceState{}, serving: map[string]bool{}}
 	// Deferred first, so it runs last: after the final status and every other write of the run.
 	defer o.settleRoutes()
+	defer r.flushLog(context.Background())
 	defer r.releaseReservations()
 	o.mu.Lock()
 	o.runs[d.ID] = r
@@ -901,6 +908,7 @@ func (r *run) targetPlatform(ctx context.Context, node core.Node) string {
 
 func (r *run) forwardBuildLogs(logs <-chan *agentpb.LogChunk, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
+	defer r.flushLog(context.Background())
 	for {
 		select {
 		case <-stop:
@@ -910,13 +918,7 @@ func (r *run) forwardBuildLogs(logs <-chan *agentpb.LogChunk, stop <-chan struct
 				return
 			}
 			if len(c.GetData()) > 0 {
-				data := r.red.Bytes(c.GetData())
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if err := r.os.AppendBuildLog(ctx, r.dep.ID, data); err != nil {
-					r.o.log.Warn("append build log", "deployment", r.dep.ID, "err", err)
-				}
-				cancel()
-				r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{BuildLog: data})
+				r.appendLog(context.Background(), c.GetData())
 			}
 			if c.GetEof() {
 				return
@@ -1779,15 +1781,43 @@ func (r *run) healthWithin(ctx context.Context, inst *core.Instance, startTimeou
 	return nil
 }
 
+// prepareNodes ensures the environment network and image on each distinct node in parallel.
+func (r *run) prepareNodes(ctx context.Context, nodes []core.Node) error {
+	uniq := make([]core.Node, 0, len(nodes))
+	seen := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if seen[n.ID] {
+			continue
+		}
+		seen[n.ID] = true
+		uniq = append(uniq, n)
+	}
+	if len(uniq) == 0 {
+		return nil
+	}
+	if len(uniq) == 1 {
+		return r.prepare(ctx, uniq[0])
+	}
+	errs := make([]error, len(uniq))
+	var wg sync.WaitGroup
+	for i, n := range uniq {
+		wg.Add(1)
+		go func(i int, n core.Node) {
+			defer wg.Done()
+			errs[i] = r.prepare(ctx, n)
+		}(i, n)
+	}
+	wg.Wait()
+	return firstErr(ctx, errs)
+}
+
 // startBatch starts one instance per node and waits until all are healthy.
 func (r *run) startBatch(ctx context.Context, nodes []core.Node) ([]*core.Instance, error) {
 	if err := r.checkEnv(ctx); err != nil {
 		return nil, err
 	}
-	for _, n := range nodes {
-		if err := r.prepare(ctx, n); err != nil {
-			return nil, err
-		}
+	if err := r.prepareNodes(ctx, nodes); err != nil {
+		return nil, err
 	}
 	if err := r.guardSingleCopy(ctx); err != nil {
 		return nil, err
@@ -2226,10 +2256,8 @@ func (r *run) recreate(ctx context.Context) error {
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
-	for _, n := range nodes {
-		if err := r.prepare(ctx, n); err != nil {
-			return err
-		}
+	if err := r.prepareNodes(ctx, nodes); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err // cancelled during the pull: the old version keeps serving

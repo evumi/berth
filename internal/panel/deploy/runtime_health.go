@@ -70,7 +70,7 @@ func (o *Orchestrator) runtimeHealthLoop(ctx context.Context) {
 		}
 		checked = next
 		var wg sync.WaitGroup
-		slots := make(chan struct{}, 4)
+		slots := make(chan struct{}, 24)
 		for _, instances := range groups {
 			if ctx.Err() != nil {
 				break

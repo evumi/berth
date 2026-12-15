@@ -67,6 +67,9 @@ func newMemStore() *memStore {
 
 func (m *memStore) Org(orgID string) store.OrgStore { return &memOrgStore{m: m, orgID: orgID} }
 func (m *memStore) System() store.SystemStore       { return &memSysStore{m: m} }
+func (m *memStore) Tx(_ context.Context, fn func(store.Store) error) error {
+	return fn(m)
+}
 
 type memSysStore struct {
 	store.SystemStore

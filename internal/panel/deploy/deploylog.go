@@ -11,6 +11,11 @@ import (
 	"github.com/evumi/berth/internal/core"
 )
 
+const (
+	buildLogFlushBytes    = 32 << 10
+	buildLogFlushInterval = 200 * time.Millisecond
+)
+
 // The deployment log is the build_logs row of a deployment: for git sources the build output,
 // then for every source the run phase (image pull, container start, the container's start-up
 // output until its health check, the route switch). Lines the panel writes itself are plain
@@ -28,18 +33,58 @@ func (r *run) logf(ctx context.Context, format string, args ...any) {
 	r.appendLog(ctx, []byte(fmt.Sprintf(format, args...)+"\n"))
 }
 
-// appendLog redacts data, stores it and publishes it to live streams.
+// appendLog redacts data, publishes it to live streams immediately, and coalesces rapid small
+// chunks before persisting to build_logs to avoid per-chunk write transactions.
 func (r *run) appendLog(ctx context.Context, data []byte) {
 	if len(data) == 0 {
 		return
 	}
 	data = r.red.Bytes(data)
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{BuildLog: data})
+
+	r.logMu.Lock()
+	r.logBuf = append(r.logBuf, data...)
+	flushNow := len(r.logBuf) >= buildLogFlushBytes
+	if flushNow {
+		if r.logTimer != nil {
+			r.logTimer.Stop()
+			r.logTimer = nil
+		}
+	} else if r.logTimer == nil {
+		r.logTimer = time.AfterFunc(buildLogFlushInterval, func() {
+			r.flushLog(context.Background())
+		})
+	}
+	r.logMu.Unlock()
+
+	if flushNow {
+		r.flushLog(ctx)
+	}
+}
+
+// flushLog persists any buffered deployment log bytes in arrival order.
+func (r *run) flushLog(ctx context.Context) {
+	r.logFlushMu.Lock()
+	defer r.logFlushMu.Unlock()
+
+	r.logMu.Lock()
+	if r.logTimer != nil {
+		r.logTimer.Stop()
+		r.logTimer = nil
+	}
+	if len(r.logBuf) == 0 {
+		r.logMu.Unlock()
+		return
+	}
+	batch := r.logBuf
+	r.logBuf = nil
+	r.logMu.Unlock()
+
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := r.os.AppendBuildLog(sctx, r.dep.ID, data); err != nil {
+	if err := r.os.AppendBuildLog(sctx, r.dep.ID, batch); err != nil {
 		r.o.log.Warn("append deployment log", "deployment", r.dep.ID, "err", err)
 	}
-	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{BuildLog: data})
 }
 
 // logStatus writes the deployment log line for a status change, before the status is published
@@ -69,12 +114,15 @@ func (r *run) logStatus(ctx context.Context, next core.DeployStatus, msg string)
 	case core.DeployLive:
 		r.logSection(ctx, "Live")
 		r.logf(ctx, "%s", msg)
+		r.flushLog(ctx)
 	case core.DeployFailed:
 		r.logSection(ctx, "Failed")
 		r.logf(ctx, "%s", msg)
+		r.flushLog(ctx)
 	case core.DeployCancelled:
 		r.logSection(ctx, "Cancelled")
 		r.logf(ctx, "%s", msg)
+		r.flushLog(ctx)
 	}
 }
 
@@ -100,6 +148,7 @@ func (r *run) forwardDeployLog(ctx context.Context, logs <-chan *agentpb.LogChun
 		if !lp.atStart { // a cut-off last line still ends the line
 			r.appendLog(ctx, []byte("\n"))
 		}
+		r.flushLog(ctx)
 		close(done)
 	}()
 	write := func(c *agentpb.LogChunk) bool {

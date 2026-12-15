@@ -20,51 +20,16 @@ func (s *orgStore) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTraf
 	if len(buckets) == 0 {
 		return nil
 	}
-	return s.d.atomic(ctx, func(t *DB) error {
-		os := &orgStore{d: t, org: s.org}
-		checked := map[[2]string]bool{}
-		for _, delta := range buckets {
-			if delta.ServiceID == "" || delta.EnvironmentID == "" || delta.Hour.IsZero() {
-				return core.ErrInvalid
-			}
-			key := [2]string{delta.ServiceID, delta.EnvironmentID}
-			if !checked[key] {
-				if err := os.httpMetricScope(ctx, key[0], key[1]); err != nil {
-					return err
-				}
-				checked[key] = true
-			}
-			hourUnix := delta.Hour.UTC().Truncate(time.Hour).Unix()
-			existing, found, err := loadEdgeTrafficRow(ctx, t.q, s.org, delta.ServiceID, delta.EnvironmentID, hourUnix)
-			if err != nil {
-				return err
-			}
-			delta.OrgID = s.org
-			delta.Hour = time.Unix(hourUnix, 0).UTC()
-			var merged core.EdgeTrafficBucket
-			if found {
-				merged = core.MergeEdgeTrafficBucket(existing, delta)
-			} else {
-				merged = core.MergeEdgeTrafficBucket(core.EdgeTrafficBucket{
-					OrgID:         s.org,
-					ServiceID:     delta.ServiceID,
-					EnvironmentID: delta.EnvironmentID,
-					Hour:          delta.Hour,
-				}, delta)
-			}
-			hll := merged.VisitorHLL
-			if hll == nil {
-				hll = []byte{}
-			}
-			pagesJSON := mustJSONArray(merged.TopPages)
-			brokenJSON := mustJSONArray(merged.BrokenLinks)
-			refsJSON := mustJSONArray(merged.TopReferrers)
-			codesJSON := mustJSONArray(merged.StatusCodes)
-			probesJSON := mustJSONArray(merged.TopProbes)
-			assetsJSON := mustJSONArray(merged.TopAssets)
-			nodesJSON := mustJSONArray(merged.IngressNodes)
-
-			_, err = t.q.ExecContext(ctx, `INSERT INTO edge_traffic_hourly(
+	return s.tx(ctx, func(os *orgStore) error {
+		t := os.d
+		selStmt, err := t.q.PrepareContext(ctx, `SELECT `+edgeTrafficSelectCols+`
+	FROM edge_traffic_hourly
+	WHERE org_id=? AND service_id=? AND environment_id=? AND hour_unix=?`)
+		if err != nil {
+			return mapErr(err, "edge traffic")
+		}
+		defer selStmt.Close()
+		upsertStmt, err := t.q.PrepareContext(ctx, `INSERT INTO edge_traffic_hourly(
 				org_id,service_id,environment_id,hour_unix,
 				requests,pages,errors,bytes,
 				status_2xx,status_3xx,status_4xx,status_5xx,
@@ -109,7 +74,54 @@ func (s *orgStore) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTraf
 				top_assets_json=excluded.top_assets_json,
 				top_assets_other_requests=excluded.top_assets_other_requests,
 				top_assets_other_bytes=excluded.top_assets_other_bytes,
-				ingress_nodes_json=excluded.ingress_nodes_json`,
+				ingress_nodes_json=excluded.ingress_nodes_json`)
+		if err != nil {
+			return mapErr(err, "edge traffic")
+		}
+		defer upsertStmt.Close()
+		checked := map[[2]string]bool{}
+		for _, delta := range buckets {
+			if delta.ServiceID == "" || delta.EnvironmentID == "" || delta.Hour.IsZero() {
+				return core.ErrInvalid
+			}
+			key := [2]string{delta.ServiceID, delta.EnvironmentID}
+			if !checked[key] {
+				if err := os.httpMetricScope(ctx, key[0], key[1]); err != nil {
+					return err
+				}
+				checked[key] = true
+			}
+			hourUnix := delta.Hour.UTC().Truncate(time.Hour).Unix()
+			existing, found, err := loadEdgeTrafficRowStmt(ctx, selStmt, s.org, delta.ServiceID, delta.EnvironmentID, hourUnix)
+			if err != nil {
+				return err
+			}
+			delta.OrgID = s.org
+			delta.Hour = time.Unix(hourUnix, 0).UTC()
+			var merged core.EdgeTrafficBucket
+			if found {
+				merged = core.MergeEdgeTrafficBucket(existing, delta)
+			} else {
+				merged = core.MergeEdgeTrafficBucket(core.EdgeTrafficBucket{
+					OrgID:         s.org,
+					ServiceID:     delta.ServiceID,
+					EnvironmentID: delta.EnvironmentID,
+					Hour:          delta.Hour,
+				}, delta)
+			}
+			hll := merged.VisitorHLL
+			if hll == nil {
+				hll = []byte{}
+			}
+			pagesJSON := mustJSONArray(merged.TopPages)
+			brokenJSON := mustJSONArray(merged.BrokenLinks)
+			refsJSON := mustJSONArray(merged.TopReferrers)
+			codesJSON := mustJSONArray(merged.StatusCodes)
+			probesJSON := mustJSONArray(merged.TopProbes)
+			assetsJSON := mustJSONArray(merged.TopAssets)
+			nodesJSON := mustJSONArray(merged.IngressNodes)
+
+			_, err = upsertStmt.ExecContext(ctx,
 				s.org, merged.ServiceID, merged.EnvironmentID, hourUnix,
 				merged.Requests, merged.Pages, merged.Errors, merged.Bytes,
 				merged.Status2xx, merged.Status3xx, merged.Status4xx, merged.Status5xx,
@@ -145,11 +157,8 @@ const edgeTrafficSelectCols = `hour_unix,requests,pages,errors,bytes,
 	top_assets_json,top_assets_other_requests,top_assets_other_bytes,
 	ingress_nodes_json`
 
-func loadEdgeTrafficRow(ctx context.Context, q querier, orgID, serviceID, envID string, hourUnix int64) (core.EdgeTrafficBucket, bool, error) {
-	row := q.QueryRowContext(ctx, `SELECT `+edgeTrafficSelectCols+`
-	FROM edge_traffic_hourly
-	WHERE org_id=? AND service_id=? AND environment_id=? AND hour_unix=?`,
-		orgID, serviceID, envID, hourUnix)
+func loadEdgeTrafficRowStmt(ctx context.Context, stmt *sqlStmt, orgID, serviceID, envID string, hourUnix int64) (core.EdgeTrafficBucket, bool, error) {
+	row := stmt.QueryRowContext(ctx, orgID, serviceID, envID, hourUnix)
 	b, err := scanEdgeTrafficBucket(row, orgID, serviceID, envID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.EdgeTrafficBucket{}, false, nil
@@ -267,8 +276,8 @@ func (s *orgStore) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect)
 	if err != nil {
 		return err
 	}
-	return s.d.atomic(ctx, func(t *DB) error {
-		os := &orgStore{d: t, org: s.org}
+	return s.tx(ctx, func(os *orgStore) error {
+		t := os.d
 		if _, err := os.Service(ctx, r.ServiceID); err != nil {
 			return err
 		}

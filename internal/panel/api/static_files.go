@@ -39,11 +39,48 @@ type staticSnapshot struct {
 	Headers      []staticbundle.HeaderRule   `json:"headers"`
 }
 
+type verifiedLocalBundle struct {
+	path    string
+	sha256  string
+	size    int64
+	modNano int64
+}
+
 // Keep immutable metadata only, with most recently used entries at the end.
 // Always reauthorize against the retained bundle before consulting the cache.
 type staticManifestCache struct {
-	mu      sync.Mutex
-	entries []*staticSnapshot
+	mu       sync.Mutex
+	entries  []*staticSnapshot
+	verified []verifiedLocalBundle
+}
+
+func (c *staticManifestCache) isVerifiedLocal(v verifiedLocalBundle) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, e := range c.verified {
+		if e == v {
+			copy(c.verified[i:], c.verified[i+1:])
+			c.verified[len(c.verified)-1] = e
+			return true
+		}
+	}
+	return false
+}
+
+func (c *staticManifestCache) markVerifiedLocal(v verifiedLocalBundle) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, e := range c.verified {
+		if e == v {
+			copy(c.verified[i:], c.verified[i+1:])
+			c.verified[len(c.verified)-1] = e
+			return
+		}
+	}
+	if len(c.verified) >= 64 {
+		c.verified = slices.Delete(c.verified, 0, 1)
+	}
+	c.verified = append(c.verified, v)
 }
 
 func (c *staticManifestCache) get(id, sha string) *staticSnapshot {
@@ -98,6 +135,32 @@ func (s *server) inspectStatic(ctx context.Context, w http.ResponseWriter, b *co
 		return err
 	}
 	defer src.Close()
+	// Local bundles live as immutable packfiles on disk: inspect directly via ReaderAt without
+	// copying hundreds of MiB to a temp file, and cache the verified digest keyed by file identity.
+	if lf, ok := src.(*os.File); ok && (b.Backend == core.StaticStorageLocal || b.Backend == "") {
+		st, err := lf.Stat()
+		if err != nil || !st.Mode().IsRegular() || st.Size() > staticbundle.MaxBundleBytes || st.Size() != b.SizeBytes {
+			return unavailable("verified static bundle")
+		}
+		vk := verifiedLocalBundle{
+			path:    lf.Name(),
+			sha256:  b.SHA256,
+			size:    st.Size(),
+			modNano: st.ModTime().UnixNano(),
+		}
+		if !s.staticManifests.isVerifiedLocal(vk) {
+			h := sha256.New()
+			n, err := io.Copy(h, io.LimitReader(lf, staticbundle.MaxBundleBytes+1))
+			if err != nil {
+				return err
+			}
+			if n > staticbundle.MaxBundleBytes || n != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+				return unavailable("verified static bundle")
+			}
+			s.staticManifests.markVerifiedLocal(vk)
+		}
+		return inspect(lf.Name())
+	}
 	f, err := os.CreateTemp("", "berth-read-*.site")
 	if err != nil {
 		return err

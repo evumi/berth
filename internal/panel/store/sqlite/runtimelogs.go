@@ -48,8 +48,18 @@ func (s *orgStore) AppendRuntimeLogs(ctx context.Context, lines []core.RuntimeLo
 // running usage totals. Only (service, environment) pairs of this org and the same project
 // are written.
 func (s *orgStore) appendRuntimeLogs(ctx context.Context, lines []core.RuntimeLogLine, received time.Time) error {
+	if len(lines) == 0 {
+		return nil
+	}
 	valid := map[[2]string]bool{}
 	usage := map[[2]string]int64{}
+	stmt, err := s.d.q.PrepareContext(ctx, `INSERT INTO runtime_logs(org_id, service_id, environment_id, deployment_id, instance_id,
+		node_id, at, received_at, stderr, line, size_bytes, system) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return mapErr(err, "runtime logs")
+	}
+	defer stmt.Close()
+	recTS := ts(received)
 	for _, l := range lines {
 		key := [2]string{l.ServiceID, l.EnvironmentID}
 		ok, seen := valid[key]
@@ -67,9 +77,8 @@ func (s *orgStore) appendRuntimeLogs(ctx context.Context, lines []core.RuntimeLo
 		}
 		line := core.CleanRuntimeLogLine(l.Line, 0)
 		size := int64(len(line) + store.RuntimeLogOverhead)
-		if _, err := s.d.q.ExecContext(ctx, `INSERT INTO runtime_logs(org_id, service_id, environment_id, deployment_id, instance_id,
-			node_id, at, received_at, stderr, line, size_bytes, system) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			s.org, l.ServiceID, l.EnvironmentID, l.DeploymentID, l.InstanceID, l.NodeID, ts(l.At), ts(received), b2i(l.Stderr),
+		if _, err := stmt.ExecContext(ctx,
+			s.org, l.ServiceID, l.EnvironmentID, l.DeploymentID, l.InstanceID, l.NodeID, ts(l.At), recTS, b2i(l.Stderr),
 			line, size, b2i(l.System)); err != nil {
 			return mapErr(err, "runtime logs")
 		}

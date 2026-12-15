@@ -620,11 +620,15 @@ func (s *systemStore) PutMetrics(ctx context.Context, points []store.MetricPoint
 		return nil
 	}
 	return s.d.atomic(ctx, func(t *DB) error {
+		stmt, err := t.q.PrepareContext(ctx, `INSERT INTO metrics(org_id, instance_id, node_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes)
+			VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(instance_id, at) DO UPDATE SET cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb,
+			net_rx_bytes=excluded.net_rx_bytes, net_tx_bytes=excluded.net_tx_bytes`)
+		if err != nil {
+			return mapErr(err, "metrics")
+		}
+		defer stmt.Close()
 		for _, p := range points {
-			if _, err := t.q.ExecContext(ctx, `INSERT INTO metrics(org_id, instance_id, node_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes)
-				VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(instance_id, at) DO UPDATE SET cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb,
-				net_rx_bytes=excluded.net_rx_bytes, net_tx_bytes=excluded.net_tx_bytes`,
-				p.OrgID, p.InstanceID, p.NodeID, ts(p.At), p.CPUMilli, p.MemoryMB, p.NetRxBytes, p.NetTxBytes); err != nil {
+			if _, err := stmt.ExecContext(ctx, p.OrgID, p.InstanceID, p.NodeID, ts(p.At), p.CPUMilli, p.MemoryMB, p.NetRxBytes, p.NetTxBytes); err != nil {
 				return mapErr(err, "metrics")
 			}
 		}
@@ -651,16 +655,42 @@ func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMet
 		return nil
 	}
 	return s.d.atomic(ctx, func(t *DB) error {
+		known := make(map[string]bool, len(points))
+		if rows, err := t.q.QueryContext(ctx, `SELECT id FROM nodes`); err != nil {
+			return mapErr(err, "node metrics")
+		} else {
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return mapErr(err, "node metrics")
+				}
+				known[id] = true
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return mapErr(err, "node metrics")
+			}
+			rows.Close()
+		}
+		stmt, err := t.q.PrepareContext(ctx, `INSERT INTO node_metrics(`+nodeMetricCols+`)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(node_id, at) DO UPDATE SET detailed = excluded.detailed, mem_total_mb = excluded.mem_total_mb,
+			mem_used_mb = excluded.mem_used_mb, workloads_mb = excluded.workloads_mb, buildkit_mb = excluded.buildkit_mb,
+			ingress_mb = excluded.ingress_mb, proxies_mb = excluded.proxies_mb, registry_mb = excluded.registry_mb,
+			agent_mb = excluded.agent_mb, panel_mb = excluded.panel_mb, system_other_mb = excluded.system_other_mb`)
+		if err != nil {
+			return mapErr(err, "node metrics")
+		}
+		defer stmt.Close()
 		for _, p := range points {
 			// A point for a node deleted since its heartbeats were summed is dropped.
-			if _, err := t.q.ExecContext(ctx, `INSERT INTO node_metrics(`+nodeMetricCols+`)
-				SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?)
-				ON CONFLICT(node_id, at) DO UPDATE SET detailed = excluded.detailed, mem_total_mb = excluded.mem_total_mb,
-				mem_used_mb = excluded.mem_used_mb, workloads_mb = excluded.workloads_mb, buildkit_mb = excluded.buildkit_mb,
-				ingress_mb = excluded.ingress_mb, proxies_mb = excluded.proxies_mb, registry_mb = excluded.registry_mb,
-				agent_mb = excluded.agent_mb, panel_mb = excluded.panel_mb, system_other_mb = excluded.system_other_mb`,
+			if !known[p.NodeID] {
+				continue
+			}
+			if _, err := stmt.ExecContext(ctx,
 				p.NodeID, ts(p.At), p.Detailed, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB, p.IngressMB,
-				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB, p.NodeID); err != nil {
+				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
 				return mapErr(err, "node metrics")
 			}
 		}
@@ -673,8 +703,11 @@ func (s *systemStore) NodeMetrics(ctx context.Context, nodeID string, since time
 }
 
 func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
-	pts, err := s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics m WHERE at >= ? AND at = (
-		SELECT MAX(at) FROM node_metrics WHERE node_id = m.node_id AND at >= ?)`, ts(since), ts(since))
+	pts, err := s.queryNodeMetrics(ctx, `SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
+		m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb
+		FROM node_metrics m
+		JOIN (SELECT node_id, MAX(at) AS max_at FROM node_metrics WHERE at >= ? GROUP BY node_id) latest
+		ON m.node_id = latest.node_id AND m.at = latest.max_at`, ts(since))
 	if err != nil {
 		return nil, err
 	}

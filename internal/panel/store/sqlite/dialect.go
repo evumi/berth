@@ -38,6 +38,44 @@ type sqlTx struct {
 	pg bool
 }
 
+// sqlStmt is a prepared statement on sqlConn or sqlTx with PostgreSQL argument mapping.
+type sqlStmt struct {
+	*sql.Stmt
+	pg bool
+}
+
+func (s *sqlStmt) ExecContext(ctx context.Context, args ...any) (sql.Result, error) {
+	if s.pg {
+		args = pgArgs(args)
+	}
+	return s.Stmt.ExecContext(ctx, args...)
+}
+
+func (s *sqlStmt) QueryContext(ctx context.Context, args ...any) (*sql.Rows, error) {
+	if s.pg {
+		args = pgArgs(args)
+	}
+	return s.Stmt.QueryContext(ctx, args...)
+}
+
+func (s *sqlStmt) QueryRowContext(ctx context.Context, args ...any) *sql.Row {
+	if s.pg {
+		args = pgArgs(args)
+	}
+	return s.Stmt.QueryRowContext(ctx, args...)
+}
+
+func (c *sqlConn) PrepareContext(ctx context.Context, q string) (*sqlStmt, error) {
+	if c.pg {
+		q = rewritePG(q)
+	}
+	st, err := c.DB.PrepareContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlStmt{Stmt: st, pg: c.pg}, nil
+}
+
 func (c *sqlConn) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
 	q, args = prepare(c.pg, q, args)
 	return c.DB.ExecContext(ctx, q, args...)
@@ -82,6 +120,17 @@ func (t *sqlTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Res
 func (t *sqlTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
 	q, args = prepare(t.pg, q, args)
 	return t.Tx.QueryContext(ctx, q, args...)
+}
+
+func (t *sqlTx) PrepareContext(ctx context.Context, q string) (*sqlStmt, error) {
+	if t.pg {
+		q = rewritePG(q)
+	}
+	st, err := t.Tx.PrepareContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlStmt{Stmt: st, pg: t.pg}, nil
 }
 
 func (t *sqlTx) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {

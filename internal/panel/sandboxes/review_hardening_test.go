@@ -389,6 +389,10 @@ func (w *usageFailStoreWrapper) Org(orgID string) store.OrgStore {
 	return &usageFailOrgWrapper{OrgStore: w.Store.Org(orgID), failOnce: w.failOnce}
 }
 
+func (w *usageFailStoreWrapper) Tx(_ context.Context, fn func(store.Store) error) error {
+	return fn(w)
+}
+
 type usageFailOrgWrapper struct {
 	store.OrgStore
 	failOnce *bool

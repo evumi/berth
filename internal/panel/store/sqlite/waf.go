@@ -75,20 +75,32 @@ func (s *orgStore) AddWAFEvents(ctx context.Context, events []core.WAFEvent) err
 	if len(events) > 700 {
 		return core.ErrInvalid
 	}
+	if len(events) == 0 {
+		return nil
+	}
 	return s.tx(ctx, func(t *orgStore) error {
-		for _, e := range events {
+		svcProj := make(map[string]string, 4)
+		envProj := make(map[string]string, 4)
+		encoded := make([][]byte, len(events))
+		for i, e := range events {
 			if e.OrgID != t.org {
 				return core.ErrNotFound
 			}
-			svc, err := t.Service(ctx, e.ServiceID)
-			if err != nil {
-				return err
+			sp, ok := svcProj[e.ServiceID]
+			if !ok {
+				if err := t.d.q.QueryRowContext(ctx, `SELECT project_id FROM services WHERE org_id = ? AND id = ?`, t.org, e.ServiceID).Scan(&sp); err != nil {
+					return mapErr(err, "service")
+				}
+				svcProj[e.ServiceID] = sp
 			}
-			env, err := t.Environment(ctx, e.EnvironmentID)
-			if err != nil {
-				return err
+			ep, ok := envProj[e.EnvironmentID]
+			if !ok {
+				if err := t.d.q.QueryRowContext(ctx, `SELECT project_id FROM environments WHERE org_id = ? AND id = ?`, t.org, e.EnvironmentID).Scan(&ep); err != nil {
+					return mapErr(err, "environment")
+				}
+				envProj[e.EnvironmentID] = ep
 			}
-			if svc.ProjectID != e.ProjectID || env.ProjectID != e.ProjectID {
+			if sp != e.ProjectID || ep != e.ProjectID {
 				return core.ErrNotFound
 			}
 			b, err := json.Marshal(e)
@@ -98,13 +110,53 @@ func (s *orgStore) AddWAFEvents(ctx context.Context, events []core.WAFEvent) err
 			if len(b) > 8192 {
 				return core.ErrInvalid
 			}
-			_, err = t.d.q.ExecContext(ctx, `INSERT OR IGNORE INTO waf_events(id,org_id,project_id,environment_id,service_id,at,action,request_id,event) VALUES(?,?,?,?,?,?,?,?,?)`, e.ID, t.org, e.ProjectID, e.EnvironmentID, e.ServiceID, ts(e.At), e.Action, e.RequestID, b)
+			encoded[i] = b
+		}
+		const batchSize = 50
+		var fullStmt *sqlStmt
+		if len(events) >= batchSize {
+			var err error
+			fullStmt, err = t.d.q.PrepareContext(ctx, wafInsertQuery(batchSize))
+			if err != nil {
+				return mapErr(err, "WAF event")
+			}
+			defer fullStmt.Close()
+		}
+		args := make([]any, 0, min(len(events), batchSize)*9)
+		for off := 0; off < len(events); off += batchSize {
+			end := min(off+batchSize, len(events))
+			n := end - off
+			args = args[:0]
+			for i := off; i < end; i++ {
+				e := events[i]
+				args = append(args, e.ID, t.org, e.ProjectID, e.EnvironmentID, e.ServiceID, ts(e.At), e.Action, e.RequestID, encoded[i])
+			}
+			var err error
+			if n == batchSize {
+				_, err = fullStmt.ExecContext(ctx, args...)
+			} else {
+				_, err = t.d.q.ExecContext(ctx, wafInsertQuery(n), args...)
+			}
 			if err != nil {
 				return mapErr(err, "WAF event")
 			}
 		}
 		return nil
 	})
+}
+
+func wafInsertQuery(n int) string {
+	const tuple = "(?,?,?,?,?,?,?,?,?)"
+	var b strings.Builder
+	b.Grow(110 + n*(len(tuple)+1))
+	b.WriteString(`INSERT OR IGNORE INTO waf_events(id,org_id,project_id,environment_id,service_id,at,action,request_id,event) VALUES`)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(tuple)
+	}
+	return b.String()
 }
 func (s *orgStore) WAFEvents(ctx context.Context, f core.WAFEventFilter) ([]core.WAFEvent, error) {
 	if _, err := s.Project(ctx, f.ProjectID); err != nil {
@@ -167,8 +219,21 @@ func (s *orgStore) WAFEvents(ctx context.Context, f core.WAFEventFilter) ([]core
 	return out, rows.Err()
 }
 func (s *orgStore) PruneWAFEvents(ctx context.Context, before time.Time) error {
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM waf_events WHERE org_id = ? AND (at < ? OR id IN (SELECT id FROM waf_events WHERE org_id = ? ORDER BY id DESC LIMIT -1 OFFSET 100000))`, s.org, ts(before), s.org)
-	return err
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM waf_events WHERE org_id = ? AND at < ?`, t.org, ts(before)); err != nil {
+			return err
+		}
+		var cutoffID string
+		err := t.d.q.QueryRowContext(ctx, `SELECT id FROM waf_events WHERE org_id = ? ORDER BY id DESC LIMIT 1 OFFSET 99999`, t.org).Scan(&cutoffID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `DELETE FROM waf_events WHERE org_id = ? AND id < ?`, t.org, cutoffID)
+		return err
+	})
 }
 
 func (s *orgStore) WAFStats(ctx context.Context, project string) (core.WAFStats, error) {

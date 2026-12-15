@@ -212,7 +212,7 @@ func (s *server) patchOrgVariable(w http.ResponseWriter, r *http.Request) {
 func (s *server) saveOrgVariable(w http.ResponseWriter, r *http.Request, box orgVariableSecrets, req *orgVariableReq, id string, status int) {
 	ctx, os := r.Context(), s.org(r)
 	var v *core.OrgVariable
-	var before []orgVariableTarget
+	var prev *core.OrgVariable
 	err := s.d.Store.Tx(ctx, func(st store.Store) error {
 		tos := st.Org(os.OrgID())
 		if id != "" {
@@ -241,11 +241,10 @@ func (s *server) saveOrgVariable(w http.ResponseWriter, r *http.Request, box org
 			}
 		}
 		if v.ID != "" {
-			prev := *v
-			var err error
-			if before, err = orgVariableTargets(ctx, tos, &prev); err != nil {
-				return err
-			}
+			cp := *v
+			cp.ProjectIDs = append([]string(nil), v.ProjectIDs...)
+			cp.ServiceIDs = append([]string(nil), v.ServiceIDs...)
+			prev = &cp
 		}
 		if err := req.apply(ctx, tos, v); err != nil {
 			return err
@@ -264,26 +263,12 @@ func (s *server) saveOrgVariable(w http.ResponseWriter, r *http.Request, box org
 	}
 	s.audit(r, os, "org_variable.set", "org_variable:"+v.ID, map[string]any{"key": v.Key, "value_changed": req.Value != nil,
 		"production": v.Production, "previews": v.Previews, "project_ids": v.ProjectIDs, "service_ids": v.ServiceIDs, "build_time": v.BuildTime})
-	after, err := orgVariableTargets(ctx, os, v)
+	affected, err := orgVariableAffectedTargets(ctx, os, prev, v)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, status, map[string]any{"variable": viewOrgVariable(v), "affected": unionTargets(before, after)})
-}
-
-func unionTargets(a, b []orgVariableTarget) []orgVariableTarget {
-	out := append([]orgVariableTarget{}, b...)
-	seen := map[[2]string]bool{}
-	for _, t := range b {
-		seen[[2]string{t.ServiceID, t.EnvironmentID}] = true
-	}
-	for _, t := range a {
-		if !seen[[2]string{t.ServiceID, t.EnvironmentID}] {
-			out = append(out, t)
-		}
-	}
-	return out
+	writeJSON(w, status, map[string]any{"variable": viewOrgVariable(v), "affected": affected})
 }
 
 func (s *server) deleteOrgVariable(w http.ResponseWriter, r *http.Request) {
@@ -424,9 +409,34 @@ func overrides(vars []core.Variable, serviceID string) map[string]string {
 	return out
 }
 
+// overrideForKey reports whether a closer variable overrides key for serviceID without
+// allocating a full overrides map.
+func overrideForKey(vars []core.Variable, serviceID, key string) string {
+	over := ""
+	for i := range vars {
+		v := &vars[i]
+		if v.Key != key {
+			continue
+		}
+		if v.ServiceID == serviceID {
+			return "service"
+		}
+		if v.ServiceID == "" {
+			over = "environment"
+		}
+	}
+	return over
+}
+
 // orgVariableTargets lists every (service, environment) of the org that v reaches, with
 // whether a deployment is live there and whether a closer variable overrides it.
 func orgVariableTargets(ctx context.Context, os store.OrgStore, v *core.OrgVariable) ([]orgVariableTarget, error) {
+	return orgVariableAffectedTargets(ctx, os, nil, v)
+}
+
+// orgVariableAffectedTargets computes the union of targets reached by prev (optional) and cur
+// in a single pass outside any write transaction.
+func orgVariableAffectedTargets(ctx context.Context, os store.OrgStore, prev, cur *core.OrgVariable) ([]orgVariableTarget, error) {
 	uo := userOrg{os}
 	projects, err := os.Projects(ctx)
 	if err != nil {
@@ -451,7 +461,7 @@ func orgVariableTargets(ctx context.Context, os store.OrgStore, v *core.OrgVaria
 			loaded := false
 			for si := range svcs {
 				svc := &svcs[si]
-				if !v.AppliesTo(e, svc) {
+				if !cur.AppliesTo(e, svc) && (prev == nil || !prev.AppliesTo(e, svc)) {
 					continue
 				}
 				if !loaded {
@@ -467,7 +477,7 @@ func orgVariableTargets(ctx context.Context, os store.OrgStore, v *core.OrgVaria
 					return nil, err
 				}
 				out = append(out, orgVariableTarget{ServiceID: svc.ID, ServiceName: svc.Name, ProjectID: p.ID, ProjectName: p.Name,
-					EnvironmentID: e.ID, EnvironmentName: e.Name, EnvironmentKind: e.Kind, Live: live, OverriddenBy: overrides(vars, svc.ID)[v.Key]})
+					EnvironmentID: e.ID, EnvironmentName: e.Name, EnvironmentKind: e.Kind, Live: live, OverriddenBy: overrideForKey(vars, svc.ID, cur.Key)})
 			}
 		}
 	}

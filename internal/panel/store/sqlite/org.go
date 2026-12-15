@@ -25,7 +25,7 @@ func (s *orgStore) OrgID() string { return s.org }
 
 // tx runs fn atomically with an org store bound to the transaction.
 func (s *orgStore) tx(ctx context.Context, fn func(t *orgStore) error) error {
-	return s.d.atomic(ctx, func(d *DB) error { return fn(&orgStore{d: d, org: s.org}) })
+	return s.d.atomicKey(ctx, pgOrgTxLockKey(s.org), func(d *DB) error { return fn(&orgStore{d: d, org: s.org}) })
 }
 
 func (s *orgStore) Get(ctx context.Context) (*core.Org, error) {
@@ -777,29 +777,29 @@ func (s *orgStore) SetVariable(ctx context.Context, v *core.Variable) error {
 		return fmt.Errorf("variable: key and ciphertext required: %w", core.ErrInvalid)
 	}
 	return s.tx(ctx, func(t *orgStore) error {
-		env, err := t.Environment(ctx, v.EnvironmentID)
-		if err != nil {
-			return err
+		var envProjectID string
+		if err := t.d.q.QueryRowContext(ctx, `SELECT project_id FROM environments WHERE org_id = ? AND id = ?`, t.org, v.EnvironmentID).Scan(&envProjectID); err != nil {
+			return mapErr(err, "environment")
 		}
-		if v.ProjectID != "" && v.ProjectID != env.ProjectID {
+		if v.ProjectID != "" && v.ProjectID != envProjectID {
 			return fmt.Errorf("variable: project does not match environment: %w", core.ErrInvalid)
 		}
 		if v.ServiceID != "" {
-			svc, err := t.Service(ctx, v.ServiceID)
-			if err != nil {
-				return err
+			var svcProjectID string
+			if err := t.d.q.QueryRowContext(ctx, `SELECT project_id FROM services WHERE org_id = ? AND id = ?`, t.org, v.ServiceID).Scan(&svcProjectID); err != nil {
+				return mapErr(err, "service")
 			}
-			if svc.ProjectID != env.ProjectID {
+			if svcProjectID != envProjectID {
 				return fmt.Errorf("variable: service %s: %w", v.ServiceID, core.ErrNotFound)
 			}
 		}
-		v.OrgID, v.ProjectID = t.org, env.ProjectID
+		v.OrgID, v.ProjectID = t.org, envProjectID
 		// Identity is (environment, service, key); a caller-supplied id is never trusted.
 		v.ID = ids.New(ids.Variable)
 		if v.UpdatedAt.IsZero() {
 			v.UpdatedAt = now()
 		}
-		err = t.d.q.QueryRowContext(ctx, `INSERT INTO variables(`+variableCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		err := t.d.q.QueryRowContext(ctx, `INSERT INTO variables(`+variableCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(environment_id, service_id, key) DO UPDATE SET ciphertext=excluded.ciphertext, nonce=excluded.nonce,
 			last4=excluded.last4, build_time=excluded.build_time, updated_by=excluded.updated_by, updated_at=excluded.updated_at
 			RETURNING id`,
@@ -1320,24 +1320,44 @@ func (s *orgStore) AppendBuildLog(ctx context.Context, deploymentID string, chun
 	if len(chunk) == 0 {
 		return nil
 	}
-	return s.tx(ctx, func(t *orgStore) error {
-		if d, err := t.Deployment(ctx, deploymentID); err != nil || d.LogsPruned {
-			return err
-		}
-		var cur []byte
-		err := t.d.q.QueryRowContext(ctx, `SELECT log FROM build_logs WHERE org_id = ? AND deployment_id = ?`, t.org, deploymentID).Scan(&cur)
-		if err != nil && err != sql.ErrNoRows {
-			return err
-		}
-		buf := make([]byte, 0, len(cur)+len(chunk))
-		buf = append(append(buf, cur...), chunk...)
-		if len(buf) > BuildLogCap {
-			buf = buf[len(buf)-BuildLogCap:]
-		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log) VALUES (?,?,?)
-			ON CONFLICT(deployment_id) DO UPDATE SET log = excluded.log`, deploymentID, t.org, buf)
+	var res sql.Result
+	var err error
+	if len(chunk) >= BuildLogCap {
+		buf := chunk[len(chunk)-BuildLogCap:]
+		res, err = s.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
+			SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
+			ON CONFLICT(deployment_id) DO UPDATE SET log = excluded.log`, buf, s.org, deploymentID)
+	} else if s.d.pg {
+		res, err = s.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
+			SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
+			ON CONFLICT(deployment_id) DO UPDATE SET log = CASE
+				WHEN octet_length(build_logs.log) + octet_length(excluded.log) > ?
+				THEN substring(build_logs.log || excluded.log FROM octet_length(build_logs.log) + octet_length(excluded.log) - ? + 1)
+				ELSE build_logs.log || excluded.log
+			END`, chunk, s.org, deploymentID, BuildLogCap, BuildLogCap)
+	} else {
+		// SQLite concatenates BLOBs byte-for-byte with || under UTF-8 DB encoding; CAST back
+		// to BLOB before length/substr so byte lengths and arbitrary bytes (incl. NUL) stay exact.
+		res, err = s.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log)
+			SELECT id, org_id, ? FROM deployments WHERE org_id = ? AND id = ? AND logs_pruned = 0
+			ON CONFLICT(deployment_id) DO UPDATE SET log = CASE
+				WHEN length(CAST(build_logs.log AS BLOB)) + length(CAST(excluded.log AS BLOB)) > ?
+				THEN substr(CAST(build_logs.log || excluded.log AS BLOB), length(CAST(build_logs.log AS BLOB)) + length(CAST(excluded.log AS BLOB)) - ? + 1)
+				ELSE CAST(build_logs.log || excluded.log AS BLOB)
+			END`, chunk, s.org, deploymentID, BuildLogCap, BuildLogCap)
+	}
+	if err != nil {
 		return mapErr(err, "build log")
-	})
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+		return nil
+	}
+	// Either the deployment does not belong to this org (ErrNotFound) or its logs were already pruned (no-op).
+	var pruned int
+	if err := s.d.q.QueryRowContext(ctx, `SELECT logs_pruned FROM deployments WHERE org_id = ? AND id = ?`, s.org, deploymentID).Scan(&pruned); err != nil {
+		return mapErr(err, "deployment")
+	}
+	return nil
 }
 
 // BuildLog returns ErrNotFound for unknown deployments and an empty log if none was written.

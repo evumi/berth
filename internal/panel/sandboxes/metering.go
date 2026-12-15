@@ -170,14 +170,48 @@ func (m *Manager) SettleOnce(ctx context.Context) {
 		m.log.Warn("metering: list meterable sandboxes", "err", err)
 		return
 	}
+	// Build all settlement slices from the already-loaded MeterableSandboxes rows (avoiding N
+	// redundant Sandbox queries) and commit all slice inserts + last_metered_at updates in one tx.
+	pending := make([]preparedSettlement, 0, len(list))
 	for i := range list {
-		id, orgID := list[i].ID, list[i].OrgID
-		unlock := m.lockSandbox(id)
-		fresh, err := m.store.Org(orgID).Sandbox(ctx, id)
-		if err == nil {
-			m.settleSandboxNow(ctx, fresh, now)
+		if ps, ok := m.prepareSettlement(&list[i], now); ok {
+			pending = append(pending, ps)
 		}
-		unlock()
+	}
+	if len(pending) > 0 {
+		inserted := make([]bool, len(pending))
+		err := m.store.Tx(ctx, func(tx store.Store) error {
+			for i := range pending {
+				ps := &pending[i]
+				os := tx.Org(ps.orgID)
+				ok, err := os.InsertSandboxUsageSlice(ctx, ps.slice)
+				if err != nil {
+					return err
+				}
+				inserted[i] = ok
+				if ok {
+					_ = os.UpdateSandboxMeteredAt(ctx, ps.sandboxID, now)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			for i := range pending {
+				m.requeuePendingDelta(pending[i].sandboxID, pending[i].delta)
+			}
+			m.log.Warn("metering: batch settle usage slices", "count", len(pending), "err", err)
+		} else {
+			for i := range pending {
+				ps := &pending[i]
+				if !inserted[i] {
+					m.requeuePendingDelta(ps.sandboxID, ps.delta)
+					continue
+				}
+				if ps.commitNet {
+					m.commitNetBaseline(ps.netKey, ps.nextNetRx, ps.nextNetTx)
+				}
+			}
+		}
 	}
 	today := now.Format("2006-01-02")
 	m.meter.mu.Lock()
@@ -194,9 +228,31 @@ func (m *Manager) SettleOnce(ctx context.Context) {
 	}
 }
 
-func (m *Manager) settleSandboxNow(ctx context.Context, sbx *core.Sandbox, now time.Time) {
+type preparedSettlement struct {
+	orgID     string
+	sandboxID string
+	slice     *core.SandboxUsageSlice
+	delta     pendingSandboxDelta
+	commitNet bool
+	netKey    string
+	nextNetRx int64
+	nextNetTx int64
+}
+
+func (m *Manager) commitNetBaseline(netKey string, rx, tx int64) {
+	m.meter.mu.Lock()
+	if m.meter.prevNetRx == nil {
+		m.meter.prevNetRx = map[string]int64{}
+		m.meter.prevNetTx = map[string]int64{}
+	}
+	m.meter.prevNetRx[netKey] = rx
+	m.meter.prevNetTx[netKey] = tx
+	m.meter.mu.Unlock()
+}
+
+func (m *Manager) prepareSettlement(sbx *core.Sandbox, now time.Time) (preparedSettlement, bool) {
 	if m == nil || m.store == nil || sbx == nil || sbx.ID == "" || sbx.OrgID == "" {
-		return
+		return preparedSettlement{}, false
 	}
 	now = now.UTC().Truncate(time.Second)
 	winStart := sbx.LastMeteredAt
@@ -205,11 +261,11 @@ func (m *Manager) settleSandboxNow(ctx context.Context, sbx *core.Sandbox, now t
 	}
 	winStart = winStart.UTC().Truncate(time.Second)
 	if winStart.IsZero() || !now.After(winStart) {
-		return
+		return preparedSettlement{}, false
 	}
 	durSec := int64(now.Sub(winStart).Seconds())
 	if durSec <= 0 {
-		return
+		return preparedSettlement{}, false
 	}
 	if durSec > maxSliceDurationSeconds {
 		durSec = maxSliceDurationSeconds
@@ -273,11 +329,11 @@ func (m *Manager) settleSandboxNow(ctx context.Context, sbx *core.Sandbox, now t
 		storageGiBSec = (storageMB / 1024.0) * float64(durSec)
 	case core.SandboxStopped:
 		if sbx.StorageMode != core.SandboxStorageVolume {
-			return
+			return preparedSettlement{}, false
 		}
 		storageGiBSec = (float64(sbx.DiskMB) / 1024.0) * float64(durSec)
 	default:
-		return
+		return preparedSettlement{}, false
 	}
 
 	delta := m.takePendingDelta(sbx.ID)
@@ -305,29 +361,47 @@ func (m *Manager) settleSandboxNow(ctx context.Context, sbx *core.Sandbox, now t
 		DataTxBytes:       delta.dataTxBytes,
 		ExecCount:         delta.execCount,
 	}
+	return preparedSettlement{
+		orgID:     sbx.OrgID,
+		sandboxID: sbx.ID,
+		slice:     slice,
+		delta:     delta,
+		commitNet: commitNet,
+		netKey:    netKey,
+		nextNetRx: nextNetRx,
+		nextNetTx: nextNetTx,
+	}, true
+}
 
-	os := m.store.Org(sbx.OrgID)
-	inserted, err := os.InsertSandboxUsageSlice(ctx, slice)
+func (m *Manager) settleSandboxNow(ctx context.Context, sbx *core.Sandbox, now time.Time) {
+	now = now.UTC().Truncate(time.Second)
+	ps, ok := m.prepareSettlement(sbx, now)
+	if !ok {
+		return
+	}
+	var inserted bool
+	err := m.store.Tx(ctx, func(tx store.Store) error {
+		os := tx.Org(ps.orgID)
+		var err error
+		inserted, err = os.InsertSandboxUsageSlice(ctx, ps.slice)
+		if err != nil || !inserted {
+			return err
+		}
+		_ = os.UpdateSandboxMeteredAt(ctx, ps.sandboxID, now)
+		return nil
+	})
 	if err != nil {
-		m.requeuePendingDelta(sbx.ID, delta)
-		m.log.Warn("metering: insert sandbox usage slice", "sandbox", sbx.ID, "err", err)
+		m.requeuePendingDelta(ps.sandboxID, ps.delta)
+		m.log.Warn("metering: insert sandbox usage slice", "sandbox", ps.sandboxID, "err", err)
 		return
 	}
 	if !inserted {
-		m.requeuePendingDelta(sbx.ID, delta)
+		m.requeuePendingDelta(ps.sandboxID, ps.delta)
 		return
 	}
-	if commitNet {
-		m.meter.mu.Lock()
-		if m.meter.prevNetRx == nil {
-			m.meter.prevNetRx = map[string]int64{}
-			m.meter.prevNetTx = map[string]int64{}
-		}
-		m.meter.prevNetRx[netKey] = nextNetRx
-		m.meter.prevNetTx[netKey] = nextNetTx
-		m.meter.mu.Unlock()
+	if ps.commitNet {
+		m.commitNetBaseline(ps.netKey, ps.nextNetRx, ps.nextNetTx)
 	}
-	_ = os.UpdateSandboxMeteredAt(ctx, sbx.ID, now)
 }
 
 // initNetBaselineZero initializes the in-memory network counter baseline to zero for a newly

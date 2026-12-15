@@ -10,23 +10,42 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
+const bucketCacheTTL = 5 * time.Second
+
 type Config struct {
 	Store store.Store
 	Next  http.Handler
+	// PanelHosts optionally returns hostnames reserved for the panel itself so panel API/UI
+	// requests skip bucket lookup immediately.
+	PanelHosts func() []string
 	// BucketPublic must check the project's current storage configuration, including
 	// whether storage and the bucket's environment are still enabled.
 	BucketPublic func(context.Context, string, string, string) (bool, error)
 }
 
+type bucketSnapshot struct {
+	hosts      map[string]core.Domain
+	duplicates map[string]bool
+	at         time.Time
+	ver        uint64
+}
+
 type Handler struct {
 	cfg       Config
 	transport *http.Transport
+
+	cache      atomic.Pointer[bucketSnapshot]
+	version    atomic.Uint64
+	refreshing atomic.Bool
+	coldMu     sync.Mutex
 }
 
 func New(cfg Config) *Handler {
@@ -57,6 +76,97 @@ func (h *Handler) next(w http.ResponseWriter, r *http.Request) {
 	h.cfg.Next.ServeHTTP(w, r)
 }
 
+// Invalidate marks the cached bucket-domain table stale so the next lookup refreshes it.
+func (h *Handler) Invalidate() {
+	h.version.Add(1)
+}
+
+func (h *Handler) isPanelHost(host string) bool {
+	if h.cfg.PanelHosts == nil || host == "" {
+		return false
+	}
+	for _, ph := range h.cfg.PanelHosts() {
+		if hostname(ph) == host {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) loadSnapshot(ctx context.Context, ver uint64) (*bucketSnapshot, error) {
+	domains, err := h.cfg.Store.System().AllDomains(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var hosts map[string]core.Domain
+	var duplicates map[string]bool
+	for i := range domains {
+		d := &domains[i]
+		if d.StorageBucket == "" {
+			continue
+		}
+		hn := hostname(d.Hostname)
+		if hn == "" {
+			continue
+		}
+		if hosts == nil {
+			hosts = map[string]core.Domain{}
+		}
+		if _, exists := hosts[hn]; exists {
+			if duplicates == nil {
+				duplicates = map[string]bool{}
+			}
+			duplicates[hn] = true
+			continue
+		}
+		hosts[hn] = *d
+	}
+	return &bucketSnapshot{hosts: hosts, duplicates: duplicates, at: time.Now(), ver: ver}, nil
+}
+
+func (h *Handler) lookupBucket(ctx context.Context, host string) (*core.Domain, bool, error) {
+	if host == "" {
+		return nil, false, nil
+	}
+	snap := h.cache.Load()
+	if snap == nil {
+		h.coldMu.Lock()
+		snap = h.cache.Load()
+		if snap == nil {
+			ver := h.version.Load()
+			var err error
+			snap, err = h.loadSnapshot(ctx, ver)
+			h.coldMu.Unlock()
+			if err != nil {
+				return nil, false, err
+			}
+			h.cache.Store(snap)
+		} else {
+			h.coldMu.Unlock()
+		}
+	} else if snap.ver != h.version.Load() || time.Since(snap.at) > bucketCacheTTL {
+		// Stale-while-revalidate: serve readers lock-free while one goroutine refreshes.
+		if h.refreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer h.refreshing.Store(false)
+				rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				ver := h.version.Load()
+				if next, err := h.loadSnapshot(rctx, ver); err == nil {
+					h.cache.Store(next)
+				}
+			}()
+		}
+	}
+	if snap.duplicates[host] {
+		return nil, true, nil
+	}
+	if d, ok := snap.hosts[host]; ok {
+		return &d, false, nil
+	}
+	return nil, false, nil
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
 		h.next(w, r)
@@ -66,22 +176,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	domains, err := h.cfg.Store.System().AllDomains(r.Context())
-	if err != nil {
-		http.Error(w, "Storage unavailable", http.StatusInternalServerError)
+	reqHost := hostname(r.Host)
+	if h.isPanelHost(reqHost) {
+		h.next(w, r)
 		return
 	}
-	var domain *core.Domain
-	for i := range domains {
-		d := &domains[i]
-		if d.StorageBucket != "" && hostname(d.Hostname) == hostname(r.Host) && hostname(r.Host) != "" {
-			// A duplicate mapping is corrupt configuration, never a reason to pick a tenant.
-			if domain != nil {
-				http.Error(w, "Storage unavailable", http.StatusInternalServerError)
-				return
-			}
-			domain = d
-		}
+	domain, dup, err := h.lookupBucket(r.Context(), reqHost)
+	if err != nil || dup {
+		http.Error(w, "Storage unavailable", http.StatusInternalServerError)
+		return
 	}
 	if domain == nil {
 		h.next(w, r)

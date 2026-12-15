@@ -794,6 +794,7 @@ func (s *server) listEnvironmentsP1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var svcs []core.Service
+	var firstGen map[[2]string]string
 	out := make([]envView, 0, len(envs))
 	for _, e := range envs {
 		v := envView{Environment: e}
@@ -803,20 +804,25 @@ func (s *server) listEnvironmentsP1(w http.ResponseWriter, r *http.Request) {
 					s.writeError(w, r, err)
 					return
 				}
-			}
-			for _, sv := range svcs {
-				ds, err := os.Domains(ctx, sv.ID, e.ID)
+				pds, err := os.ProjectDomains(ctx, p.ID)
 				if err != nil {
 					s.writeError(w, r, err)
 					return
 				}
-				for _, d := range ds {
-					if d.Generated {
-						v.URL = "https://" + d.Hostname
-						break
+				firstGen = make(map[[2]string]string, len(pds))
+				for _, d := range pds {
+					if !d.Generated {
+						continue
+					}
+					k := [2]string{d.ServiceID, d.EnvironmentID}
+					if _, exists := firstGen[k]; !exists {
+						firstGen[k] = d.Hostname
 					}
 				}
-				if v.URL != "" {
+			}
+			for _, sv := range svcs {
+				if host, ok := firstGen[[2]string{sv.ID, e.ID}]; ok {
+					v.URL = "https://" + host
 					break
 				}
 			}

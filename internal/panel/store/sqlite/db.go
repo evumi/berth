@@ -36,11 +36,12 @@ var migrationPGFS embed.FS
 // BuildLogCap is the maximum persisted build log per deployment; older bytes are dropped.
 const BuildLogCap = 1 << 20
 
-// querier is what *sql.DB and *sql.Tx have in common.
+// querier is what *sqlConn and *sqlTx have in common.
 type querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	PrepareContext(ctx context.Context, query string) (*sqlStmt, error)
 }
 
 // DB is the SQLite store. It is safe for concurrent use.
@@ -74,6 +75,9 @@ func Open(path string) (*DB, error) {
 	v.Add("_pragma", "foreign_keys(1)")
 	// A committed task transition must survive an OS crash before we discard agent evidence.
 	v.Add("_pragma", "synchronous(FULL)")
+	// Keep 32 MiB of page cache and in-memory temp tables per connection instead of SQLite's 2 MiB default.
+	v.Add("_pragma", "cache_size(-32000)")
+	v.Add("_pragma", "temp_store(MEMORY)")
 	// IMMEDIATE avoids SQLITE_BUSY on read->write lock upgrades, which busy_timeout cannot fix.
 	v.Add("_txlock", "immediate")
 	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
@@ -108,6 +112,10 @@ func (d *DB) Tx(ctx context.Context, fn func(store.Store) error) error {
 }
 
 func (d *DB) atomic(ctx context.Context, fn func(*DB) error) error {
+	return d.atomicKey(ctx, pgTxLockKey, fn)
+}
+
+func (d *DB) atomicKey(ctx context.Context, lockKey int64, fn func(*DB) error) error {
 	if d.inTx {
 		return fn(d)
 	}
@@ -118,9 +126,9 @@ func (d *DB) atomic(ctx context.Context, fn func(*DB) error) error {
 	t := &DB{db: d.db, q: tx, inTx: true, pg: d.pg}
 	if d.pg {
 		// SQLite's IMMEDIATE transactions run one writer at a time, and the store's
-		// read-then-write sequences rely on it. Take the same exclusion across every panel
-		// connected to this database (released at commit or rollback).
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, pgTxLockKey); err != nil {
+		// read-then-write sequences rely on it. Take the same exclusion scoped to lockKey
+		// (per-org for OrgStore transactions, pgTxLockKey for system/cross-org ones).
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, lockKey); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("lock: %w", err)
 		}

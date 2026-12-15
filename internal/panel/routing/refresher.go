@@ -246,14 +246,21 @@ func (r *Refresher) Build(ctx context.Context) (*Rendered, error) {
 // containers keep running; an agent self-update restart must not empty the routes). Nodes past
 // that window and completed offline nodes cannot serve backends.
 func (r *Refresher) input(ctx context.Context) (Input, error) {
-	sys := r.store.System()
+	in, _, err := r.inputWithNodes(ctx)
+	return in, err
+}
+
+func (r *Refresher) inputWithNodes(ctx context.Context) (Input, []core.Node, error) {
+	rc := newRefreshCache(r.store)
+	ctx = withRefreshCache(ctx, rc)
+	sys := rc.System()
 	insts, err := sys.AllLiveInstances(ctx)
 	if err != nil {
-		return Input{}, fmt.Errorf("load instances: %w", err)
+		return Input{}, nil, fmt.Errorf("load instances: %w", err)
 	}
 	nodes, err := sys.ListNodes(ctx)
 	if err != nil {
-		return Input{}, fmt.Errorf("load nodes: %w", err)
+		return Input{}, nil, fmt.Errorf("load nodes: %w", err)
 	}
 	outOfService := map[string]bool{}
 	for _, n := range nodes {
@@ -268,11 +275,11 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 	insts = slices.DeleteFunc(insts, func(i core.Instance) bool { return outOfService[i.NodeID] })
 	domains, err := sys.AllDomains(ctx)
 	if err != nil {
-		return Input{}, fmt.Errorf("load domains: %w", err)
+		return Input{}, nil, fmt.Errorf("load domains: %w", err)
 	}
 	certs, err := sys.Certificates(ctx)
 	if err != nil {
-		return Input{}, fmt.Errorf("load certificates: %w", err)
+		return Input{}, nil, fmt.Errorf("load certificates: %w", err)
 	}
 	services := map[string]core.Service{}
 	missing := map[string]bool{}
@@ -280,13 +287,13 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 		if _, ok := services[i.ServiceID]; ok || missing[i.ServiceID] {
 			continue
 		}
-		sv, err := r.store.Org(i.OrgID).Service(ctx, i.ServiceID)
+		sv, err := rc.Org(i.OrgID).Service(ctx, i.ServiceID)
 		if errors.Is(err, core.ErrNotFound) {
 			missing[i.ServiceID] = true
 			continue
 		}
 		if err != nil {
-			return Input{}, fmt.Errorf("load service %s: %w", i.ServiceID, err)
+			return Input{}, nil, fmt.Errorf("load service %s: %w", i.ServiceID, err)
 		}
 		services[sv.ID] = *sv
 	}
@@ -295,26 +302,26 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 		if _, ok := services[d.ServiceID]; ok || missing[d.ServiceID] {
 			continue
 		}
-		svc, err := r.store.Org(d.OrgID).Service(ctx, d.ServiceID)
+		svc, err := rc.Org(d.OrgID).Service(ctx, d.ServiceID)
 		if errors.Is(err, core.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return Input{}, err
+			return Input{}, nil, err
 		}
 		services[svc.ID] = *svc
 	}
-	sleeping, previews, err := r.environmentKinds(ctx, domains)
+	sleeping, previews, err := r.environmentKindsWithStore(ctx, rc, domains)
 	if err != nil {
-		return Input{}, err
+		return Input{}, nil, err
 	}
 	statusHosts, err := sys.StatusPageCustomDomains(ctx)
 	if err != nil {
-		return Input{}, fmt.Errorf("load status page domains: %w", err)
+		return Input{}, nil, fmt.Errorf("load status page domains: %w", err)
 	}
 	sandboxRoutes, err := sys.AllActiveSandboxPreviewRoutes(ctx)
 	if err != nil {
-		return Input{}, fmt.Errorf("load sandbox preview routes: %w", err)
+		return Input{}, nil, fmt.Errorf("load sandbox preview routes: %w", err)
 	}
 	sandboxRoutes = slices.DeleteFunc(sandboxRoutes, func(sr core.SandboxPreviewRoute) bool {
 		return sr.NodeID != "" && outOfService[sr.NodeID]
@@ -342,17 +349,17 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 	}
 	if r.edge != nil {
 		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
-			return Input{}, fmt.Errorf("edge table: %w", err)
+			return Input{}, nil, fmt.Errorf("edge table: %w", err)
 		}
 	}
 	if r.storage != nil {
 		if in.Storage, err = r.storage.StorageHosts(ctx, domains); err != nil {
-			return Input{}, fmt.Errorf("storage hosts: %w", err)
+			return Input{}, nil, fmt.Errorf("storage hosts: %w", err)
 		}
 	}
 	if r.members != nil {
 		if in.StorageMembers, err = r.members.StorageMembers(ctx); err != nil {
-			return Input{}, fmt.Errorf("storage members: %w", err)
+			return Input{}, nil, fmt.Errorf("storage members: %w", err)
 		}
 		in.NodeRegions = map[string]string{}
 		for _, n := range nodes {
@@ -361,8 +368,8 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 			}
 		}
 	}
-	if statics, err := r.store.System().AllLiveStaticDeployments(ctx); err != nil {
-		return Input{}, fmt.Errorf("load live static deployments: %w", err)
+	if statics, err := sys.AllLiveStaticDeployments(ctx); err != nil {
+		return Input{}, nil, fmt.Errorf("load live static deployments: %w", err)
 	} else if len(statics) > 0 {
 		in.StaticDeployments = make(map[[2]string]core.LiveStaticDeployment, len(statics))
 		for _, sd := range statics {
@@ -372,7 +379,7 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 			}
 		}
 	}
-	return in, nil
+	return in, nodes, nil
 }
 
 func (r *Refresher) control(n core.Node) bool { return r.isControl == nil || r.isControl(n) }
@@ -393,8 +400,12 @@ func (r *Refresher) CheckIngressBackend(ctx context.Context, n core.Node) error 
 // the mesh, and the mesh's public names passed on to the control node's ingress (Headscale
 // and its STUN port live on the control node).
 func (r *Refresher) remoteOptions(ctx context.Context) Options {
-	o := r.opts
 	nodes, err := r.store.System().ListNodes(ctx)
+	return r.remoteOptionsWithNodes(ctx, nodes, err)
+}
+
+func (r *Refresher) remoteOptionsWithNodes(ctx context.Context, nodes []core.Node, err error) Options {
+	o := r.opts
 	o.Passthrough = r.relayedPassthrough(ctx, nodes)
 	switch {
 	case o.RemotePanelBackend != "":
@@ -418,6 +429,10 @@ func (r *Refresher) remoteOptions(ctx context.Context) Options {
 // hostnames without a routed instance point at the panel's wake page instead of a 404, and every
 // preview environment, whose hostnames are kept out of search engines.
 func (r *Refresher) environmentKinds(ctx context.Context, domains []core.Domain) (asleep, previews map[string]bool, err error) {
+	return r.environmentKindsWithStore(ctx, r.store, domains)
+}
+
+func (r *Refresher) environmentKindsWithStore(ctx context.Context, st store.Store, domains []core.Domain) (asleep, previews map[string]bool, err error) {
 	asleep, previews = map[string]bool{}, map[string]bool{}
 	seen := map[string]bool{}
 	for _, d := range domains {
@@ -425,7 +440,7 @@ func (r *Refresher) environmentKinds(ctx context.Context, domains []core.Domain)
 			continue
 		}
 		seen[d.EnvironmentID] = true
-		e, err := r.store.Org(d.OrgID).Environment(ctx, d.EnvironmentID)
+		e, err := st.Org(d.OrgID).Environment(ctx, d.EnvironmentID)
 		if errors.Is(err, core.ErrNotFound) {
 			continue
 		}
@@ -550,7 +565,7 @@ type snapshot struct {
 func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	in, err := r.input(ctx)
+	in, allNodes, err := r.inputWithNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -560,11 +575,11 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	}
 	base := r.opts
 	base.StandbyPanelBackends = standby
-	rend, err := Render(in, base)
-	if err != nil {
-		return nil, err
-	}
+	prep := prepareRender(in)
 	if len(nodes) == 0 {
+		if _, err := prep.render(base); err != nil {
+			return nil, err
+		}
 		return &snapshot{}, nil // rendered only to report a broken table; no version handed out
 	}
 	// Ingress nodes other than the control node get their own variant (panel over the mesh,
@@ -590,6 +605,8 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	}
 	renders := map[variant]*Rendered{}
 	of := map[string]variant{}
+	var remoteBase Options
+	var remoteReady bool
 	for _, n := range every {
 		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), noWAFRules: !r.wafRules(n.ID), noWAFRate: !r.wafRate(n.ID), noEdgeStorage: !r.edgeStorage(n.ID), noStaticEdge: !r.staticEdge(n.ID), noStaticWaiting: !r.staticWaiting(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
@@ -598,8 +615,12 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		}
 		o := base
 		if v.remote {
-			o = r.remoteOptions(ctx)
-			o.StandbyPanelBackends = standby
+			if !remoteReady {
+				remoteBase = r.remoteOptionsWithNodes(ctx, allNodes, nil)
+				remoteBase.StandbyPanelBackends = standby
+				remoteReady = true
+			}
+			o = remoteBase
 		}
 		o.NoWAF = v.noWAF
 		o.NoWAFRules = v.noWAFRules
@@ -610,7 +631,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		o.NoMoe = v.noMoe
 		o.NoEdge, o.NodeTag, o.PanelRelay = v.noEdge, v.tag, v.relay
 		o.NodeID = n.ID // the tag is per node, so this variant is this node's alone
-		if renders[v], err = Render(in, o); err != nil {
+		if renders[v], err = prep.render(o); err != nil {
 			return nil, err
 		}
 		if v.remote && isLoopbackURL(o.PanelBackend) && !r.warned[n.ID] {
@@ -623,14 +644,15 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	// nodes in ID order to stay deterministic.
 	byID := slices.Clone(every)
 	slices.SortFunc(byID, func(a, b core.Node) int { return strings.Compare(a.ID, b.ID) })
-	hash := rend.Hash
-	for _, n := range byID {
+	hash := renders[of[byID[0].ID]].Hash
+	for _, n := range byID[1:] {
 		hash = combinedHash(hash, renders[of[n.ID]].Hash)
 	}
 	ver := r.version(hash)
+	certCache := make(map[string]*agentpb.CertFile, len(in.Certs))
 	msgs := map[variant]*agentpb.ApplyRoutes{}
 	for v, x := range renders {
-		if msgs[v], err = r.message(x, ver); err != nil {
+		if msgs[v], err = r.messageWithCerts(x, ver, certCache); err != nil {
 			return nil, err
 		}
 	}
@@ -1118,6 +1140,10 @@ func isLoopbackURL(u string) bool {
 
 // message builds ApplyRoutes for one rendered document.
 func (r *Refresher) message(rend *Rendered, ver string) (*agentpb.ApplyRoutes, error) {
+	return r.messageWithCerts(rend, ver, nil)
+}
+
+func (r *Refresher) messageWithCerts(rend *Rendered, ver string, certCache map[string]*agentpb.CertFile) (*agentpb.ApplyRoutes, error) {
 	m := &agentpb.ApplyRoutes{
 		Version:        ver,
 		TraefikYaml:    rend.YAML,
@@ -1130,12 +1156,25 @@ func (r *Refresher) message(rend *Rendered, ver string) (*agentpb.ApplyRoutes, e
 		e.Version = ver
 		m.Edge = e
 	}
+	if len(rend.Certs) > 0 {
+		m.Certs = make([]*agentpb.CertFile, 0, len(rend.Certs))
+	}
 	for _, c := range rend.Certs {
+		if certCache != nil {
+			if cf, ok := certCache[c.ID]; ok {
+				m.Certs = append(m.Certs, cf)
+				continue
+			}
+		}
 		key, err := r.keys.OpenCertKey(c.ID, c.KeyCipher, c.KeyNonce)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt key of certificate %s: %w", c.ID, err)
 		}
-		m.Certs = append(m.Certs, &agentpb.CertFile{Name: safe(c.ID), CertPem: c.CertPEM, KeyPem: key})
+		cf := &agentpb.CertFile{Name: safe(c.ID), CertPem: c.CertPEM, KeyPem: key}
+		if certCache != nil {
+			certCache[c.ID] = cf
+		}
+		m.Certs = append(m.Certs, cf)
 	}
 	return m, nil
 }

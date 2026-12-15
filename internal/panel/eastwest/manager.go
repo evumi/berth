@@ -1,6 +1,7 @@
 package eastwest
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -79,6 +80,12 @@ type DBForwarderSupport interface {
 // probe password; values never reach logs or errors.
 type SecretResolver interface {
 	Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, []string, error)
+}
+
+// variableDecrypter is the optional single-variable decryption path implemented by secrets.Box.
+// Decryption still happens inside internal/panel/secrets, without decrypting unrelated variables.
+type variableDecrypter interface {
+	DecryptVariable(ctx context.Context, v *core.Variable) ([]byte, error)
 }
 
 // Config tunes the Manager. Zero values get the defaults noted.
@@ -328,7 +335,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 		// The pushes run on their own per-node workers: a slow or unreachable node never delays
 		// the next round, or the other nodes' pushes.
-		if err := m.sync(ctx, "", false, round{kind: kind, queued: queued}); err != nil && ctx.Err() == nil {
+		if err := m.sync(ctx, nil, false, round{kind: kind, queued: queued}); err != nil && ctx.Err() == nil {
 			m.cfg.Log.Warn("east-west proxies not applied everywhere", "err", err)
 		}
 	}
@@ -461,13 +468,15 @@ func (m *Manager) redisInfo(ctx context.Context, insts []core.Instance, services
 				info.Primary = mem.Ordinal
 			}
 		}
-		if m.cfg.Secrets != nil && m.passwordDeployed(ctx, os, &sv, i.EnvironmentID, insts) {
-			env, _, err := m.cfg.Secrets.Resolve(ctx, os, i.EnvironmentID, sv.ID)
-			switch {
-			case err != nil:
-				m.cfg.Log.Warn("east-west: could not read the database password for the forwarder probe", "service", sv.ID, "env", i.EnvironmentID)
-			case env[redisPasswordVar] != "":
-				info.ProbePassword = core.RedisProbePassword(env[redisPasswordVar])
+		if m.cfg.Secrets != nil {
+			if vars, ok := m.passwordDeployed(ctx, os, &sv, i.EnvironmentID, insts); ok {
+				pw, err := m.resolveRedisPassword(ctx, os, &sv, i.EnvironmentID, vars)
+				switch {
+				case err != nil:
+					m.cfg.Log.Warn("east-west: could not read the database password for the forwarder probe", "service", sv.ID, "env", i.EnvironmentID)
+				case pw != "":
+					info.ProbePassword = core.RedisProbePassword(pw)
+				}
 			}
 		}
 		if envs[i.EnvironmentID].Kind == core.EnvProduction {
@@ -514,13 +523,13 @@ func (m *Manager) externalInfo(ctx context.Context, os store.OrgStore, sv *core.
 // passwordDeployed: the running members use the current REDIS_PASSWORD (databases.
 // ProbePasswordDeployed). A project Valkey's members follow a changed password live (the
 // capability's reconcile), so it always counts as deployed.
-func (m *Manager) passwordDeployed(ctx context.Context, os store.OrgStore, sv *core.Service, envID string, insts []core.Instance) bool {
+func (m *Manager) passwordDeployed(ctx context.Context, os store.OrgStore, sv *core.Service, envID string, insts []core.Instance) ([]core.Variable, bool) {
 	if sv.Platform == core.PlatformValkey {
-		return true
+		return nil, true
 	}
 	vars, err := os.Variables(ctx, envID)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	// The members of this environment only: another environment's copy of the database (a
 	// preview) has its own password and its own start times.
@@ -532,9 +541,54 @@ func (m *Manager) passwordDeployed(ctx context.Context, os store.OrgStore, sv *c
 	}
 	if !databases.ProbePasswordDeployed(vars, own, sv.ID) {
 		m.cfg.Log.Warn("east-west: the database password changed since its members started; the forwarders keep their probe credentials until it is redeployed", "service", sv.ID, "env", envID)
-		return false
+		return nil, false
 	}
-	return true
+	return vars, true
+}
+
+// resolveRedisPassword decrypts only REDIS_PASSWORD when possible (service > env precedence),
+// falling back to full Resolve when the value references an org variable or is inherited from
+// org scope (or when the Secrets implementation does not expose DecryptVariable).
+func (m *Manager) resolveRedisPassword(ctx context.Context, os store.OrgStore, sv *core.Service, envID string, vars []core.Variable) (string, error) {
+	if dec, ok := m.cfg.Secrets.(variableDecrypter); ok {
+		if vars == nil {
+			var err error
+			if vars, err = os.Variables(ctx, envID); err != nil {
+				return "", err
+			}
+		}
+		var target *core.Variable
+		for i := range vars {
+			v := &vars[i]
+			if v.Key != redisPasswordVar {
+				continue
+			}
+			if v.ServiceID == sv.ID {
+				target = v
+				break
+			}
+			if v.ServiceID == "" && target == nil {
+				target = v
+			}
+		}
+		if target != nil {
+			pt, err := dec.DecryptVariable(ctx, target)
+			if err != nil {
+				return "", err
+			}
+			if !bytes.Contains(pt, []byte("${{")) {
+				pw := string(pt)
+				clear(pt)
+				return pw, nil
+			}
+			clear(pt)
+		}
+	}
+	env, _, err := m.cfg.Secrets.Resolve(ctx, os, envID, sv.ID)
+	if err != nil {
+		return "", err
+	}
+	return env[redisPasswordVar], nil
 }
 
 // redisPasswordVar is the Redis/Valkey password variable of the database service.
@@ -544,12 +598,20 @@ const redisPasswordVar = "REDIS_PASSWORD"
 // It returns an error naming the nodes that did not apply theirs; they are retried at the next
 // sync.
 func (m *Manager) Sync(ctx context.Context) error {
-	return m.sync(ctx, "", true, round{kind: "sync"})
+	return m.sync(ctx, nil, true, round{kind: "sync"})
 }
 
 // SyncNode brings one node up to date (before an instance starts there).
 func (m *Manager) SyncNode(ctx context.Context, nodeID string) error {
-	return m.sync(ctx, nodeID, true, round{kind: "node"})
+	return m.sync(ctx, []string{nodeID}, true, round{kind: "node"})
+}
+
+// SyncNodes brings the listed nodes up to date in one shared plan and parallel push pass.
+func (m *Manager) SyncNodes(ctx context.Context, nodeIDs []string) error {
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	return m.sync(ctx, nodeIDs, true, round{kind: "nodes"})
 }
 
 func lockCtx(ctx context.Context, ch chan struct{}) error {
@@ -636,7 +698,7 @@ func (m *Manager) cachedBuild(ctx context.Context, req int64) (map[string][]*age
 
 // plan loads the table and assigns versions to the sets that must be pushed. It holds planning
 // for that only, so a later snapshot always gets the higher version.
-func (m *Manager) plan(ctx context.Context, only string, req int64) (pushes []push, bs buildStats, wait, compute time.Duration, err error) {
+func (m *Manager) plan(ctx context.Context, only []string, req int64) (pushes []push, bs buildStats, wait, compute time.Duration, err error) {
 	entered := time.Now()
 	if err = lockCtx(ctx, m.planning); err != nil {
 		return
@@ -649,12 +711,14 @@ func (m *Manager) plan(ctx context.Context, only string, req int64) (pushes []pu
 	if err != nil {
 		return
 	}
-	if only != "" {
-		if set, ok := sets[only]; ok {
-			sets = map[string][]*agentpb.EnvProxy{only: set}
-		} else {
-			sets = nil
+	if len(only) > 0 {
+		filtered := make(map[string][]*agentpb.EnvProxy, len(only))
+		for _, id := range only {
+			if set, ok := sets[id]; ok {
+				filtered[id] = set
+			}
 		}
+		sets = filtered
 	}
 	ids := make([]string, 0, len(sets))
 	for id := range sets {
@@ -805,7 +869,7 @@ func (m *Manager) enqueue(ctx context.Context, p push) {
 	}()
 }
 
-func (m *Manager) sync(ctx context.Context, only string, wait bool, r round) error {
+func (m *Manager) sync(ctx context.Context, only []string, wait bool, r round) error {
 	req := m.reqSeq.Add(1)
 	began := time.Now()
 	pushes, bs, planWait, compute, err := m.plan(ctx, only, req)
@@ -1098,11 +1162,5 @@ func (r Router) LegacyResolvers(nodeID string) ([]*agentpb.LegacyResolverEnv, bo
 // SyncEastWest brings the sets of nodes up to date now (each must apply its own), so the
 // orchestrator can rely on the forwarder routes before it retires a database's proxies.
 func (r Router) SyncEastWest(ctx context.Context, nodes []string) error {
-	var errs []error
-	for _, n := range nodes {
-		if err := r.EW.SyncNode(ctx, n); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return r.EW.SyncNodes(ctx, nodes)
 }

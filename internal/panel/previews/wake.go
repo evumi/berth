@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -24,47 +25,94 @@ type hostEntry struct {
 	status            core.EnvStatus
 }
 
-type hostCache struct {
-	mu    sync.Mutex
-	at    time.Time
+type hostSnapshot struct {
 	hosts map[string]hostEntry
+	at    time.Time
+	ver   uint64
+}
+
+type hostCache struct {
+	snap       atomic.Pointer[hostSnapshot]
+	version    atomic.Uint64
+	refreshing atomic.Bool
+	coldMu     sync.Mutex
 }
 
 func (c *hostCache) invalidate() {
-	c.mu.Lock()
-	c.at = time.Time{}
-	c.mu.Unlock()
+	c.version.Add(1)
 }
 
 const hostCacheTTL = 5 * time.Second
 
+func (m *Manager) loadHostSnapshot(ctx context.Context, ver uint64) (*hostSnapshot, error) {
+	envs, err := m.d.Store.System().PreviewEnvironments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(envs) == 0 {
+		return &hostSnapshot{at: time.Now(), ver: ver}, nil
+	}
+	byEnv := make(map[string]core.Environment, len(envs))
+	for _, e := range envs {
+		if e.Kind == core.EnvPreview && e.Status != core.EnvDeleted {
+			byEnv[e.ID] = e
+		}
+	}
+	if len(byEnv) == 0 {
+		return &hostSnapshot{at: time.Now(), ver: ver}, nil
+	}
+	all, err := m.d.Store.System().AllDomains(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hosts := make(map[string]hostEntry, len(byEnv))
+	for _, d := range all {
+		e, ok := byEnv[d.EnvironmentID]
+		if !ok || e.OrgID != d.OrgID {
+			continue
+		}
+		hosts[strings.ToLower(d.Hostname)] = hostEntry{org: d.OrgID, env: e.ID, project: e.ProjectID, status: e.Status}
+	}
+	return &hostSnapshot{hosts: hosts, at: time.Now(), ver: ver}, nil
+}
+
 // previewHost returns the preview environment a hostname belongs to.
 func (m *Manager) previewHost(ctx context.Context, host string) (hostEntry, bool) {
 	c := &m.hosts
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if time.Since(c.at) > hostCacheTTL || c.hosts == nil {
-		all, err := m.d.Store.System().AllDomains(ctx)
-		if err != nil {
-			m.log.Warn("wake page: load domains", "err", err)
-			return hostEntry{}, false
-		}
-		hosts := map[string]hostEntry{}
-		envs := map[string]*core.Environment{}
-		for _, d := range all {
-			e, ok := envs[d.EnvironmentID]
-			if !ok {
-				e, _ = m.d.Store.Org(d.OrgID).Environment(ctx, d.EnvironmentID)
-				envs[d.EnvironmentID] = e
+	snap := c.snap.Load()
+	if snap == nil {
+		c.coldMu.Lock()
+		snap = c.snap.Load()
+		if snap == nil {
+			ver := c.version.Load()
+			var err error
+			snap, err = m.loadHostSnapshot(ctx, ver)
+			c.coldMu.Unlock()
+			if err != nil {
+				m.log.Warn("wake page: load domains", "err", err)
+				return hostEntry{}, false
 			}
-			if e == nil || e.Kind != core.EnvPreview || e.Status == core.EnvDeleted {
-				continue
-			}
-			hosts[strings.ToLower(d.Hostname)] = hostEntry{org: d.OrgID, env: e.ID, project: e.ProjectID, status: e.Status}
+			c.snap.Store(snap)
+		} else {
+			c.coldMu.Unlock()
 		}
-		c.hosts, c.at = hosts, time.Now()
+	} else if snap.ver != c.version.Load() || time.Since(snap.at) > hostCacheTTL {
+		// Stale-while-revalidate: keep readers lock-free while one goroutine refreshes.
+		if c.refreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer c.refreshing.Store(false)
+				rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				ver := c.version.Load()
+				next, err := m.loadHostSnapshot(rctx, ver)
+				if err != nil {
+					return
+				}
+				c.snap.Store(next)
+			}()
+		}
 	}
-	h, ok := c.hosts[host]
+	h, ok := snap.hosts[host]
 	return h, ok
 }
 
