@@ -133,4 +133,13 @@ func TestFlagsEndpointAndLongPoll(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("flags long poll did not wake on push")
 	}
+
+	// Empty FlagsDocument with non-zero FlagsVersion or FlagsDigest is rejected (M7).
+	bad := envCfg("env_a", `{"x":1}`, 1, th(tokA, time.Time{}))
+	bad.FlagsVersion = 3
+	bad.FlagsDigest = ""
+	bad.FlagsDocument = nil
+	if err := s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{bad}}); err == nil {
+		t.Fatal("expected error when FlagsDocument is empty with non-zero FlagsVersion")
+	}
 }

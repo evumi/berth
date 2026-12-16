@@ -99,6 +99,13 @@ func TestProjectFlagsAPI(t *testing.T) {
 	if got.Version != 4 || len(got.Flags) != 0 {
 		t.Fatalf("delete failed: %+v", got)
 	}
+
+	// 10. Evaluate simulator rejects >200 keys with 422 (M1).
+	tooManyKeys := make([]string, ff.MaxFlags+1)
+	for i := range tooManyKeys {
+		tooManyKeys[i] = "k"
+	}
+	c.must(422, "POST", base+"/evaluate", map[string]any{"subject": "u1", "keys": tooManyKeys}, nil)
 }
 
 func TestPlatformFlagsAPI(t *testing.T) {
@@ -148,6 +155,18 @@ func TestPlatformFlagsAPI(t *testing.T) {
 	// Holdout blocks deleting while running.
 	w.owner.must(422, "DELETE", "/platform/feature-flags/rollout-v2", nil, nil)
 
+	// Duplicate custom platform flag key returns 409 with field="key" (M7).
+	var dupErr struct {
+		Error struct {
+			Code  string `json:"code"`
+			Field string `json:"field"`
+		} `json:"error"`
+	}
+	w.owner.must(409, "POST", "/platform/feature-flags", map[string]any{"key": "rollout-v2"}, &dupErr)
+	if dupErr.Error.Field != "key" {
+		t.Fatalf("duplicate platform flag error field = %q, want %q", dupErr.Error.Field, "key")
+	}
+
 	// Grant orgB explicit flags (including a custom backend slug).
 	var orgView panelflags.OrgPlatformFlagsView
 	w.owner.must(200, "PUT", "/platform/orgs/"+orgB+"/feature-flags", map[string]any{
@@ -192,10 +211,25 @@ func TestPlatformFlagsAPI(t *testing.T) {
 	}
 
 	var effOut struct {
-		FeatureFlags []string `json:"feature_flags"`
+		FeatureFlags []string                  `json:"feature_flags"`
+		Flags        map[string]map[string]any `json:"flags"`
 	}
 	other.must(200, "GET", "/orgs/"+orgB+"/feature-flags", nil, &effOut)
 	if !slices.Contains(effOut.FeatureFlags, "zero-retention-logs") {
 		t.Fatalf("GET /orgs/{org}/feature-flags = %+v", effOut)
+	}
+	// Non-admin must NOT see disabled/off/internal-only platform flags or internal reason/rule_id diagnostics (H4).
+	if _, leaked := effOut.Flags["experimental-storage-cluster"]; leaked {
+		t.Fatalf("non-admin GET /orgs/{org}/feature-flags leaked disabled/internal flag: %+v", effOut.Flags)
+	}
+	if zrl, ok := effOut.Flags["zero-retention-logs"]; !ok {
+		t.Fatalf("expected enabled zero-retention-logs in flags map: %+v", effOut.Flags)
+	} else {
+		if _, hasReason := zrl["reason"]; hasReason {
+			t.Fatalf("non-admin flag leaked reason: %+v", zrl)
+		}
+		if _, hasRule := zrl["rule_id"]; hasRule {
+			t.Fatalf("non-admin flag leaked rule_id: %+v", zrl)
+		}
 	}
 }

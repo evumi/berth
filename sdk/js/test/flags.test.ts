@@ -78,5 +78,70 @@ describe('createFlagsClient', () => {
     expect(await remote.digest()).toBe('abc123');
     expect(calls).toBe(1);
     remote.close();
+    await expect(remote.isEnabled('checkout_v2', { subject: 'u_9' })).rejects.toThrow(/closed/i);
+  });
+
+  it('guards NaN and Infinity percentages safely (H8)', () => {
+    const base: Flag = {
+      key: 'nan_flag',
+      status: 'running',
+      percentage: Number.NaN,
+      salt: 'salt_0123456789abcdef',
+    };
+    expect(evaluateFlag(base, { subject: 'u_1' }).enabled).toBe(false);
+    expect(evaluateFlag({ ...base, percentage: Number.POSITIVE_INFINITY }, { subject: 'u_1' }).enabled).toBe(false);
+    const ruleNaN: Flag = {
+      key: 'nan_rule',
+      status: 'running',
+      percentage: 0,
+      salt: 'salt_0123456789abcdef',
+      rules: [
+        {
+          id: 'r1',
+          conditions: [{ attribute: 'plan', op: 'eq', values: ['pro'] }],
+          variant: 'treatment',
+          percentage: Number.NaN,
+        },
+      ],
+    };
+    expect(evaluateFlag(ruleNaN, { subject: 'u_1', attributes: { plan: 'pro' } }).enabled).toBe(false);
+  });
+
+  it('notifies subscribers when response body changes without an ETag (M8)', async () => {
+    let calls = 0;
+    const remote = createFlagsClient({
+      url: 'http://flags.local',
+      token: 'bcfg_test_token_123456789012345678901234567890123',
+      poll: true,
+      retryBaseMs: 10,
+      retryMaxMs: 20,
+      fetch: async () => {
+        calls++;
+        const status = calls === 1 ? 'off' : 'completed';
+        const pct = calls === 1 ? 0 : 100;
+        return new Response(
+          JSON.stringify({
+            flags: [{ key: 'f1', status, percentage: pct, salt: 'salt_0123456789abcdef' }],
+          }),
+          { status: 200, headers: { 'berth-flags-version': String(calls) } },
+        );
+      },
+    });
+    const seen: string[] = [];
+    const done = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; seen=${JSON.stringify(seen)}`)), 2000);
+      remote.subscribe((doc) => {
+        const st = doc.flags[0]?.status;
+        if (st) seen.push(st);
+        if (st === 'completed') {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await done;
+    expect(await remote.isEnabled('f1', { subject: 'u_1' })).toBe(true);
+    expect(seen).toContain('completed');
+    remote.close();
   });
 });

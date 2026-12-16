@@ -24,7 +24,7 @@ const (
 	MaxOrgPlatformFlags = 100
 )
 
-var customPlatformFlagKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,127}$`)
+var customPlatformFlagKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
 // PlatformCatalogEntry defines a built-in Berth platform feature flag.
 // AllowInternal mirrors platform-api's INTERNAL_ACCESS_FLAGS contract: rollout flags may opt
@@ -49,8 +49,8 @@ var PlatformCatalog = []PlatformCatalogEntry{
 	},
 	{
 		Key:                   "edge-flags-beta",
-		Name:                  "Edge browser feature flags",
-		Description:           "Exposes client-marked project feature flags through Berth Edge /_berth/flags.",
+		Name:                  "Edge streaming & geo flag beta",
+		Description:           "Early access to upcoming Berth Edge streaming and geo-aware feature flag capabilities.",
 		AllowInternal:         true,
 		DefaultInternalAccess: true,
 	},
@@ -279,11 +279,19 @@ func (s *PlatformService) Get(ctx context.Context, key string) (*PlatformFlagVie
 	if err != nil {
 		return nil, nil, err
 	}
+	counts, err := s.Store.System().CountOrgFeatureFlags(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	orgCount := counts[key]
+	if orgCount < len(orgs) {
+		orgCount = len(orgs)
+	}
 	pf, err := s.Store.System().PlatformFeatureFlag(ctx, key)
 	if err == nil {
 		f, ai, ia := s.decodeStored(*pf)
 		_, isCat := catalogByKey(key)
-		v := toView(f, ai, ia, isCat, len(orgs))
+		v := toView(f, ai, ia, isCat, orgCount)
 		return &v, orgs, nil
 	}
 	if !errors.Is(err, core.ErrNotFound) {
@@ -291,16 +299,16 @@ func (s *PlatformService) Get(ctx context.Context, key string) (*PlatformFlagVie
 	}
 	if c, ok := catalogByKey(key); ok {
 		f, ai, ia := defaultCatalogFlag(c)
-		v := toView(f, ai, ia, true, len(orgs))
+		v := toView(f, ai, ia, true, orgCount)
 		return &v, orgs, nil
 	}
-	if len(orgs) > 0 {
+	if orgCount > 0 {
 		v := PlatformFlagView{
 			Key:        key,
 			Name:       key,
 			Status:     ff.StatusRunning,
 			Percentage: 0,
-			OrgCount:   len(orgs),
+			OrgCount:   orgCount,
 		}
 		return &v, orgs, nil
 	}
@@ -316,60 +324,77 @@ func (s *PlatformService) Create(ctx context.Context, in PlatformFlagInput, acto
 	if _, isCat := catalogByKey(key); isCat {
 		return nil, fmt.Errorf("platform feature flag %q already exists in catalog: %w", key, core.ErrConflict)
 	}
-	if _, err := s.Store.System().PlatformFeatureFlag(ctx, key); err == nil {
-		return nil, fmt.Errorf("platform feature flag %q already exists: %w", key, core.ErrConflict)
-	} else if !errors.Is(err, core.ErrNotFound) {
-		return nil, err
-	}
-
-	f := ff.Flag{
-		Key:        key,
-		Name:       key,
-		Status:     ff.StatusRunning,
-		Percentage: 0,
-		Salt:       ff.NewSalt(),
-	}
-	allowInternal := false
-	internalAccess := false
-	return s.savePlatformFlag(ctx, nil, f, allowInternal, internalAccess, in, false, actorID)
+	var out *PlatformFlagView
+	err := s.Store.Tx(ctx, func(st store.Store) error {
+		sys := st.System()
+		if _, err := sys.PlatformFeatureFlag(ctx, key); err == nil {
+			return fmt.Errorf("platform feature flag %q already exists: %w", key, core.ErrConflict)
+		} else if !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		f := ff.Flag{
+			Key:        key,
+			Name:       key,
+			Status:     ff.StatusRunning,
+			Percentage: 0,
+			Salt:       ff.NewSalt(),
+		}
+		v, err := s.savePlatformFlagTx(ctx, sys, nil, f, false, false, in, false, actorID)
+		if err != nil {
+			return err
+		}
+		out = v
+		return nil
+	})
+	return out, err
 }
 
 // Update modifies an existing catalog or custom platform feature flag.
 func (s *PlatformService) Update(ctx context.Context, key string, in PlatformFlagInput, actorID string) (*PlatformFlagView, error) {
 	key = strings.TrimSpace(key)
-	var prevFlag *ff.Flag
-	var curFlag ff.Flag
-	var allowInternal, internalAccess bool
-	isCat := false
+	var out *PlatformFlagView
+	err := s.Store.Tx(ctx, func(st store.Store) error {
+		sys := st.System()
+		var prevFlag *ff.Flag
+		var curFlag ff.Flag
+		var allowInternal, internalAccess bool
+		isCat := false
 
-	pf, err := s.Store.System().PlatformFeatureFlag(ctx, key)
-	if err == nil {
-		curFlag, allowInternal, internalAccess = s.decodeStored(*pf)
-		cp := curFlag
-		prevFlag = &cp
-		_, isCat = catalogByKey(key)
-	} else if errors.Is(err, core.ErrNotFound) {
-		if c, ok := catalogByKey(key); ok {
-			curFlag, allowInternal, internalAccess = defaultCatalogFlag(c)
-			isCat = true
+		pf, err := sys.PlatformFeatureFlag(ctx, key)
+		if err == nil {
+			curFlag, allowInternal, internalAccess = s.decodeStored(*pf)
+			cp := curFlag
+			prevFlag = &cp
+			_, isCat = catalogByKey(key)
+		} else if errors.Is(err, core.ErrNotFound) {
+			if c, ok := catalogByKey(key); ok {
+				curFlag, allowInternal, internalAccess = defaultCatalogFlag(c)
+				isCat = true
+			} else {
+				// Promote an org-only custom slug if any org carries it; else 404.
+				orgs, oerr := sys.ListOrgFeatureFlagsByKey(ctx, key, 1, 0)
+				if oerr != nil {
+					return oerr
+				}
+				if len(orgs) == 0 {
+					return core.ErrNotFound
+				}
+				curFlag = ff.Flag{Key: key, Name: key, Status: ff.StatusRunning, Salt: ff.NewSalt()}
+			}
 		} else {
-			// Promote an org-only custom slug if any org carries it; else 404.
-			orgs, oerr := s.Store.System().ListOrgFeatureFlagsByKey(ctx, key, 1, 0)
-			if oerr != nil {
-				return nil, oerr
-			}
-			if len(orgs) == 0 {
-				return nil, core.ErrNotFound
-			}
-			curFlag = ff.Flag{Key: key, Name: key, Status: ff.StatusRunning, Salt: ff.NewSalt()}
+			return err
 		}
-	} else {
-		return nil, err
-	}
-	return s.savePlatformFlag(ctx, prevFlag, curFlag, allowInternal, internalAccess, in, isCat, actorID)
+		v, err := s.savePlatformFlagTx(ctx, sys, prevFlag, curFlag, allowInternal, internalAccess, in, isCat, actorID)
+		if err != nil {
+			return err
+		}
+		out = v
+		return nil
+	})
+	return out, err
 }
 
-func (s *PlatformService) savePlatformFlag(ctx context.Context, prev *ff.Flag, cur ff.Flag, allowInternal, internalAccess bool, in PlatformFlagInput, isCat bool, actorID string) (*PlatformFlagView, error) {
+func (s *PlatformService) savePlatformFlagTx(ctx context.Context, sys store.SystemStore, prev *ff.Flag, cur ff.Flag, allowInternal, internalAccess bool, in PlatformFlagInput, isCat bool, actorID string) (*PlatformFlagView, error) {
 	if in.Name != nil {
 		cur.Name = *in.Name
 	}
@@ -404,6 +429,9 @@ func (s *PlatformService) savePlatformFlag(ctx context.Context, prev *ff.Flag, c
 			allowInternal = *in.AllowInternal
 		}
 	}
+	if in.InternalAccess != nil && !*in.InternalAccess && in.InternalVariant != nil && strings.TrimSpace(*in.InternalVariant) != "" {
+		return nil, &ff.FieldError{Field: "internal_variant", Message: "internal_variant cannot be set when internal_access is false"}
+	}
 	if in.InternalAccess != nil {
 		if !allowInternal && *in.InternalAccess {
 			return nil, &ff.FieldError{Field: "internal_access", Message: cur.Key + " does not take internal access"}
@@ -424,10 +452,11 @@ func (s *PlatformService) savePlatformFlag(ctx context.Context, prev *ff.Flag, c
 	if !allowInternal {
 		internalAccess = false
 		cur.InternalVariant = ""
-	} else if internalAccess && cur.InternalVariant == "" {
-		cur.InternalVariant = ff.WinnerVariant(cur)
 	} else if !internalAccess {
 		cur.InternalVariant = ""
+	} else if cur.InternalVariant == "" || (in.InternalVariant == nil && !ff.AllowedVariants(cur)[cur.InternalVariant]) {
+		// Automatically keep internal_variant valid when switching between binary and multi-arm.
+		cur.InternalVariant = ff.WinnerVariant(cur)
 	}
 	if in.RotateSalt {
 		cur.Salt = ff.NewSalt()
@@ -485,10 +514,42 @@ func (s *PlatformService) savePlatformFlag(ctx context.Context, prev *ff.Flag, c
 		UpdatedAt:       at,
 		UpdatedBy:       actorID,
 	}
-	if err := s.Store.System().PutPlatformFeatureFlag(ctx, row); err != nil {
+	if err := sys.PutPlatformFeatureFlag(ctx, row); err != nil {
 		return nil, err
 	}
-	counts, err := s.Store.System().CountOrgFeatureFlags(ctx)
+	// If variants changed, normalize any existing org overrides whose variant is no longer valid
+	// so subsequent unrelated org flag edits never fail with 422.
+	if in.HasVariants {
+		allowed := ff.AllowedVariants(cur)
+		winner := ff.WinnerVariant(cur)
+		for offset := 0; ; offset += 200 {
+			batch, err := sys.ListOrgFeatureFlagsByKey(ctx, cur.Key, 200, offset)
+			if err != nil {
+				return nil, err
+			}
+			for _, o := range batch {
+				if !allowed[o.Variant] {
+					nextVar := winner
+					if o.Variant == "control" {
+						nextVar = "control"
+					}
+					if err := sys.SetOrgFeatureFlag(ctx, store.OrgFeatureFlag{
+						OrgID:     o.OrgID,
+						Key:       cur.Key,
+						Variant:   nextVar,
+						UpdatedAt: at,
+						UpdatedBy: actorID,
+					}); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if len(batch) < 200 {
+				break
+			}
+		}
+	}
+	counts, err := sys.CountOrgFeatureFlags(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -504,21 +565,24 @@ func (s *PlatformService) SetInternalAccess(ctx context.Context, key string, ena
 	return s.Update(ctx, key, PlatformFlagInput{InternalAccess: &enabled}, actorID)
 }
 
-// Delete removes a custom platform feature flag definition. Catalog flags and running holdout
-// flags cannot be deleted.
+// Delete removes a custom platform feature flag definition and its org assignments atomically.
+// Catalog flags and running holdout flags cannot be deleted.
 func (s *PlatformService) Delete(ctx context.Context, key string) error {
 	key = strings.TrimSpace(key)
 	if _, isCat := catalogByKey(key); isCat {
 		return &ff.FieldError{Field: "key", Message: "built-in catalog flags cannot be deleted; set status to off instead"}
 	}
-	pf, err := s.Store.System().PlatformFeatureFlag(ctx, key)
-	if err != nil {
-		return err
-	}
-	if pf.HoldoutRequired && pf.Status == string(ff.StatusRunning) {
-		return &ff.FieldError{Field: "holdout_required", Message: "a running holdout_required flag cannot be deleted"}
-	}
-	return s.Store.System().DeletePlatformFeatureFlag(ctx, key)
+	return s.Store.Tx(ctx, func(st store.Store) error {
+		sys := st.System()
+		pf, err := sys.PlatformFeatureFlag(ctx, key)
+		if err != nil {
+			return err
+		}
+		if pf.HoldoutRequired && pf.Status == string(ff.StatusRunning) {
+			return &ff.FieldError{Field: "holdout_required", Message: "a running holdout_required flag cannot be deleted"}
+		}
+		return sys.DeletePlatformFeatureFlag(ctx, key)
+	})
 }
 
 // ListFlagOrgs returns paginated org assignments for one platform flag.
@@ -568,52 +632,79 @@ func (s *PlatformService) ReplaceOrgFlags(ctx context.Context, orgID string, ass
 	if len(assignments) > MaxOrgPlatformFlags {
 		return nil, &ff.FieldError{Field: "flags", Message: fmt.Sprintf("at most %d flags are allowed per org", MaxOrgPlatformFlags)}
 	}
-	storedAll, err := s.Store.System().PlatformFeatureFlags(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defined := map[string]ff.Flag{}
-	for _, c := range PlatformCatalog {
-		f, _, _ := defaultCatalogFlag(c)
-		defined[c.Key] = f
-	}
-	for _, pf := range storedAll {
-		f, _, _ := s.decodeStored(pf)
-		defined[pf.Key] = f
-	}
+	err := s.Store.Tx(ctx, func(st store.Store) error {
+		sys := st.System()
+		storedAll, err := sys.PlatformFeatureFlags(ctx)
+		if err != nil {
+			return err
+		}
+		existingOrg, err := sys.OrgFeatureFlagsByOrg(ctx, orgID)
+		if err != nil {
+			return err
+		}
+		prevByKey := make(map[string]string, len(existingOrg))
+		for _, ef := range existingOrg {
+			prevByKey[ef.Key] = ef.Variant
+		}
 
-	at := s.now()
-	seen := map[string]bool{}
-	rows := make([]store.OrgFeatureFlag, 0, len(assignments))
-	for _, a := range assignments {
-		k := strings.TrimSpace(a.Key)
-		if k == "" || seen[k] {
-			continue
+		defined := map[string]ff.Flag{}
+		for _, c := range PlatformCatalog {
+			f, _, _ := defaultCatalogFlag(c)
+			defined[c.Key] = f
 		}
-		if !customPlatformFlagKeyRE.MatchString(k) {
-			return nil, &ff.FieldError{Field: "flags", Message: fmt.Sprintf("invalid flag key %q", k)}
+		for _, pf := range storedAll {
+			f, _, _ := s.decodeStored(pf)
+			defined[pf.Key] = f
 		}
-		v := strings.TrimSpace(a.Variant)
-		if v == "" {
-			v = "treatment"
-		}
-		if def, ok := defined[k]; ok {
-			if !ff.AllowedVariants(def)[v] {
-				return nil, &ff.FieldError{Field: "flags", Message: fmt.Sprintf("invalid variant %q for flag %q", v, k)}
+
+		at := s.now()
+		seen := map[string]bool{}
+		nextByKey := map[string]string{}
+		rows := make([]store.OrgFeatureFlag, 0, len(assignments))
+		for _, a := range assignments {
+			k := strings.TrimSpace(a.Key)
+			if k == "" || seen[k] {
+				continue
 			}
-		} else if len(v) > 50 {
-			return nil, &ff.FieldError{Field: "flags", Message: fmt.Sprintf("variant %q too long", v)}
+			if !customPlatformFlagKeyRE.MatchString(k) || ff.ReservedFlagKey(k) {
+				return &ff.FieldError{Field: "flags", Message: fmt.Sprintf("invalid flag key %q", k)}
+			}
+			v := strings.TrimSpace(a.Variant)
+			if v == "" {
+				v = "treatment"
+			}
+			if def, ok := defined[k]; ok {
+				if !ff.AllowedVariants(def)[v] {
+					return &ff.FieldError{Field: "flags", Message: fmt.Sprintf("invalid variant %q for flag %q", v, k)}
+				}
+			} else if len(v) > 50 {
+				return &ff.FieldError{Field: "flags", Message: fmt.Sprintf("variant %q too long", v)}
+			}
+			seen[k] = true
+			nextByKey[k] = v
+			rows = append(rows, store.OrgFeatureFlag{
+				OrgID:     orgID,
+				Key:       k,
+				Variant:   v,
+				UpdatedAt: at,
+				UpdatedBy: actorID,
+			})
 		}
-		seen[k] = true
-		rows = append(rows, store.OrgFeatureFlag{
-			OrgID:     orgID,
-			Key:       k,
-			Variant:   v,
-			UpdatedAt: at,
-			UpdatedBy: actorID,
-		})
-	}
-	if err := s.Store.System().ReplaceOrgFeatureFlags(ctx, orgID, rows); err != nil {
+
+		// Holdout guardrail: running holdout_required platform flags forbid mutating org overrides.
+		for k, def := range defined {
+			if def.HoldoutRequired && def.Status == ff.StatusRunning {
+				prevV, hadPrev := prevByKey[k]
+				nextV, hasNext := nextByKey[k]
+				if hadPrev != hasNext || prevV != nextV {
+					return &ff.FieldError{Field: "flags", Message: fmt.Sprintf("cannot modify org assignment for running holdout_required flag %q", k)}
+				}
+			}
+		}
+
+		return sys.ReplaceOrgFeatureFlags(ctx, orgID, rows)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return s.GetOrgFlags(ctx, orgID, false)

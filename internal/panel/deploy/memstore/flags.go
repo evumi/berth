@@ -38,8 +38,20 @@ func (o *orgStore) FlagDocument(ctx context.Context, envID string) (*store.FlagD
 	return nil, notFound("flag document", envID)
 }
 
+func cloneFlagDoc(d *store.FlagDocument) *store.FlagDocument {
+	if d == nil {
+		return nil
+	}
+	c := *d
+	c.Document = bytes.Clone(d.Document)
+	return &c
+}
+
 func (o *orgStore) PutFlagDocument(ctx context.Context, envID string, w store.FlagWrite) (*store.FlagDocument, error) {
 	defer o.lock()()
+	if len(w.Document) == 0 || w.Digest == "" {
+		return nil, fmt.Errorf("flags: document and digest are required: %w", core.ErrInvalid)
+	}
 	env, err := o.cfgEnv(envID)
 	if err != nil {
 		return nil, err
@@ -53,12 +65,12 @@ func (o *orgStore) PutFlagDocument(ctx context.Context, envID string, w store.Fl
 	}
 	switch {
 	case w.BaseVersion == -1 && cur != nil:
-		return cp(cur), nil
+		return cloneFlagDoc(cur), nil
 	case w.BaseVersion >= 0 && w.BaseVersion != curV:
 		return nil, fmt.Errorf("flags at version %d: %w", curV, core.ErrConflict)
 	}
 	if cur != nil && cur.Digest == w.Digest && bytes.Equal(cur.Document, w.Document) {
-		return cp(cur), nil
+		return cloneFlagDoc(cur), nil
 	}
 	if w.MaxOrgBytes > 0 {
 		var total int64
@@ -88,7 +100,7 @@ func (o *orgStore) PutFlagDocument(ctx context.Context, envID string, w store.Fl
 		vs = vs[len(vs)-w.Keep:]
 	}
 	t.versions[envID] = vs
-	return cp(d), nil
+	return cloneFlagDoc(d), nil
 }
 
 func (o *orgStore) FlagVersions(ctx context.Context, envID string, before int64, limit int) ([]store.FlagVersion, error) {
@@ -201,6 +213,9 @@ func (y *system) DeletePlatformFeatureFlag(ctx context.Context, key string) erro
 		return notFound("platform feature flag", key)
 	}
 	delete(s.flags.platformFlags, key)
+	for _, m := range s.flags.orgFlags {
+		delete(m, key)
+	}
 	return nil
 }
 
@@ -241,6 +256,9 @@ func (y *system) ListOrgFeatureFlagsByKey(ctx context.Context, key string, limit
 		}
 		return out[i].OrgID < out[j].OrgID
 	})
+	if offset < 0 {
+		offset = 0
+	}
 	if offset >= len(out) {
 		return nil, nil
 	}
@@ -293,20 +311,29 @@ func (y *system) SetOrgFeatureFlag(ctx context.Context, f store.OrgFeatureFlag) 
 	s := y.st()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.orgs[f.OrgID]; !ok {
-		return notFound("org", f.OrgID)
+	orgID := strings.TrimSpace(f.OrgID)
+	key := strings.TrimSpace(f.Key)
+	if orgID == "" || key == "" {
+		return fmt.Errorf("org feature flag: org_id and key required: %w", core.ErrInvalid)
+	}
+	if _, ok := s.orgs[orgID]; !ok {
+		return notFound("org", orgID)
 	}
 	s.flags.init()
-	if s.flags.orgFlags[f.OrgID] == nil {
-		s.flags.orgFlags[f.OrgID] = map[string]store.OrgFeatureFlag{}
+	if s.flags.orgFlags[orgID] == nil {
+		s.flags.orgFlags[orgID] = map[string]store.OrgFeatureFlag{}
 	}
-	if f.Variant == "" {
-		f.Variant = "treatment"
+	v := strings.TrimSpace(f.Variant)
+	if v == "" {
+		v = "treatment"
 	}
+	f.OrgID = orgID
+	f.Key = key
+	f.Variant = v
 	if f.UpdatedAt.IsZero() {
 		f.UpdatedAt = time.Now().UTC()
 	}
-	s.flags.orgFlags[f.OrgID][f.Key] = f
+	s.flags.orgFlags[orgID][key] = f
 	return nil
 }
 

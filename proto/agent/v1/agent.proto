@@ -1835,6 +1835,8 @@ message ApplyEdge {
   bytes pow_key = 12;
   bytes prev_pow_key = 13;
   bytes next_pow_key = 14;
+  // Persistent 32-byte HMAC key shared across ingress nodes to sign /_berth/flags sticky cookies.
+  bytes flags_key = 15;
 }
 
 message EdgeCacheConfig {

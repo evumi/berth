@@ -49,6 +49,8 @@ type EdgeInput struct {
 	PowKey     []byte
 	PrevPowKey []byte
 	NextPowKey []byte
+	// FlagsKey is a persistent 32-byte HMAC key shared across ingress nodes to sign /_berth/flags cookies.
+	FlagsKey []byte
 }
 
 // EdgePurge is one manual cache purge: a host and an optional path prefix.
@@ -210,6 +212,9 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 	}
 	if len(in.NextPowKey) > 0 {
 		ae.NextPowKey = append([]byte(nil), in.NextPowKey...)
+	}
+	if len(in.FlagsKey) > 0 {
+		ae.FlagsKey = append([]byte(nil), in.FlagsKey...)
 	}
 	return ae
 }

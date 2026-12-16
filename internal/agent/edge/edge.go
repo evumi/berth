@@ -176,6 +176,9 @@ type Server struct {
 	wafRate *wafRateLimiter
 	// State uses a separate, fail-closed budget across all site aliases.
 	stateRate *wafRateLimiter
+	// Feature flags (/_berth/flags) use a dedicated fail-closed per-IP/host rate & concurrency cap.
+	flagsRate     *wafRateLimiter
+	flagsInflight chan struct{}
 
 	// Attack Mode Proof-of-Work fallback key (used only before panel pushes PowKey), auto-trigger state, and counters.
 	localPowKey          []byte
@@ -211,6 +214,7 @@ type table struct {
 	panelURL     string
 	purged       map[string]bool // cache purge ids this table carried (executed once)
 	powKeys      [][]byte        // current and previous HMAC keys for Attack Mode PoW
+	flagsKey     []byte          // persistent 32-byte HMAC key for signing /_berth/flags cookies
 }
 
 type hostEntry struct {
@@ -228,7 +232,7 @@ type hostEntry struct {
 	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
 	analytics     *analyticsSnippet
 	otelRUM       *core.OTelRUMProfile
-	cache         bool         // responses may be cached: not protected, not asleep, not cache_off
+	cache         bool                    // responses may be cached: not protected, not asleep, not cache_off
 	storage       *storageHost            // a public bucket's domain: anonymous, read-only (storage.go)
 	static        *staticHost             // a zero-container static site backed by a .site packfile (static.go)
 	redirects     map[string]redirectRule // normalized exact-path redirect rules (redirects.go)
@@ -312,6 +316,9 @@ func New(cfg Config) *Server {
 	s.staticPool = newStaticBundlePool(cfg.SitesDir, cfg.FetchStatic, s.log)
 	s.stateRate = newWAFRateLimiter(cfg.Now)
 	s.stateRate.denyOverflow = true
+	s.flagsRate = newWAFRateLimiter(cfg.Now)
+	s.flagsRate.denyOverflow = true
+	s.flagsInflight = make(chan struct{}, 64)
 	s.localPowKey = make([]byte, 32)
 	_, _ = rand.Read(s.localPowKey)
 	s.powAuto = newPoWAutoTracker()
@@ -410,6 +417,11 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	}
 	if len(t.powKeys) == 0 && len(s.localPowKey) > 0 {
 		t.powKeys = [][]byte{s.localPowKey}
+	}
+	if k := ae.GetFlagsKey(); len(k) >= 16 {
+		t.flagsKey = append([]byte(nil), k...)
+	} else if len(s.localPowKey) > 0 {
+		t.flagsKey = append([]byte(nil), s.localPowKey...)
 	}
 	var platformIP *clientPolicy
 	if policy != nil {

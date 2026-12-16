@@ -302,6 +302,7 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			"GET /orgs/{org}/git/connections",
 			"GET /orgs/{org}/git/connections/{connection}/repos",
 			"GET /orgs/{org}/https/",
+			"GET /orgs/{org}/feature-flags",
 			"GET /orgs/{org}/members",
 			"GET /orgs/{org}/notifications",
 			"GET /orgs/{org}/backup-target",

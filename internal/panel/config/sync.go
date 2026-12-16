@@ -689,13 +689,14 @@ func (s *Syncer) batches(ups []*agentpb.EnvConfig) []*agentpb.SetConfig {
 	size := 0
 	for _, u := range ups {
 		cur := out[len(out)-1]
-		if len(cur.Upsert) > 0 && size+len(u.Document) > limit {
+		entryBytes := len(u.Document) + len(u.FlagsDocument)
+		if len(cur.Upsert) > 0 && size+entryBytes > limit {
 			cur = &agentpb.SetConfig{}
 			out = append(out, cur)
 			size = 0
 		}
 		cur.Upsert = append(cur.Upsert, u)
-		size += len(u.Document)
+		size += entryBytes
 	}
 	return out
 }

@@ -3413,7 +3413,7 @@ Apps use the same `BERTH_CONFIG_URL` and `Authorization: Bearer $BERTH_CONFIG_TO
 | GET | `$BERTH_CONFIG_URL/v1/flags` | Full flag document `{flags: [...]}` with `ETag: "<digest>"`, `Berth-Flags-Version: <n>`, `Cache-Control: no-store`. Supports `If-None-Match` (304) and `?wait=1..60` long polling |
 | GET | `$BERTH_CONFIG_URL/v1/flags/{key}` | Single flag definition (404 when absent) |
 | POST | `$BERTH_CONFIG_URL/v1/flags/evaluate` | Server-side evaluation `{subject, subjects?, internal?, attributes?, keys?}` → `{version, digest, flags}` |
-| GET / POST | `https://<app-host>/_berth/flags` | Served directly by Berth Edge for `client_exposed: true` flags only. Automatically mints a sticky `HttpOnly` anonymous cookie (`__Host-berth_ff_id` / `berth_ff_id`); `POST` requires same-origin and accepts optional `{attributes, keys}`. Never exposes `salt`, `overrides`, `rules`, non-exposed flags, or `internal` elevation |
+| GET / POST | `https://<app-host>/_berth/flags` | Served directly by Berth Edge for `client_exposed: true` flags only (returns `404` when a host has no exposed flags or is waking). Enforces Attack Mode PoW, preview/access gates, per-IP (60/10s) and per-host (600/10s) rate limits, and same-origin checks on `POST`; mints an HMAC-signed host-bound `HttpOnly` anonymous cookie (`__Host-berth_ff_id` / `berth_ff_id`, stripped before upstream); responds with `{digest, flags}` where `digest` covers only exposed flags. Never exposes `salt`, `overrides`, `rules`, non-exposed flags, or `internal` elevation |
 
 ## Project capabilities and KV
 
@@ -5374,7 +5374,7 @@ feature slugs (`internal/panel/flags`, `docs/ARCHITECTURE.md` §18.1).
 
 | Method | Path | Role / Scope | Body / notes |
 |---|---|---|---|
-| GET | `/orgs/{org}/feature-flags` | viewer (`org:read`) | Effective platform flags for `{org}`: `{org_id, feature_flags: string[], flags: Record<key, FlagEvalResult>}` |
+| GET | `/orgs/{org}/feature-flags` | viewer (`org:read`, org-wide only) | Effective platform flags for `{org}`: `{org_id, feature_flags: string[], flags}`. Non-platform-admin callers receive only enabled flags with `{key, enabled, variant, value?}` (`reason` and `rule_id` omitted); platform admins receive full `FlagEvalResult` entries |
 | GET | `/platform/feature-flags` | platform admin (`platform:admin`) | Summary list of built-in catalog and custom platform flags `{items}` (each with `key`, `name`, `description`, `status`, `percentage`, `variants`, `allow_internal`, `internal_access`, `holdout_required`, `is_catalog`, `org_count`) |
 | POST | `/platform/feature-flags` | platform admin (`platform:admin`) | Create a custom platform flag (`{key, name?, description?, status?, percentage?, variants?, payloads?, allow_internal?, internal_access?, holdout_required?, rules?}`). Audited `platform.feature_flag.create` |
 | GET | `/platform/feature-flags/{key}` | platform admin (`platform:admin`) | `{flag, orgs}` including explicitly assigned organizations |

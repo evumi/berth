@@ -36,6 +36,11 @@ const (
 	MaxConditionValues = 100
 	MaxPayloadBytes    = 16 << 10
 	MaxEvalBodyBytes   = 64 << 10
+	MaxEvalSubjects    = 32
+	MaxEvalAttributes  = 64
+	MaxEvalAttrKeyLen  = 64
+	MaxEvalAttrValLen  = 512
+	MaxEvalSubjectLen  = 256
 )
 
 // Empty is the canonical empty flag document.
@@ -279,10 +284,22 @@ func NormalizeFlag(f Flag) Flag {
 	return f
 }
 
+// ReservedFlagKey reports whether key collides with /v1/flags or panel sub-routes.
+func ReservedFlagKey(key string) bool {
+	switch key {
+	case "evaluate", "versions", "rollback":
+		return true
+	}
+	return false
+}
+
 // ValidateFlag checks all static constraints on f (after NormalizeFlag).
 func ValidateFlag(f Flag) error {
 	if !flagKeyRE.MatchString(f.Key) {
 		return &FieldError{Field: "key", Message: "key must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}
+	}
+	if ReservedFlagKey(f.Key) {
+		return &FieldError{Field: "key", Message: fmt.Sprintf("key %q is reserved", f.Key)}
 	}
 	if len(f.Name) > 200 {
 		return &FieldError{Field: "name", Message: "name must be at most 200 characters"}
@@ -408,6 +425,11 @@ func ValidateTransition(prev *Flag, next Flag) error {
 	if next.Percentage >= 100 {
 		return &FieldError{Field: "percentage", Message: "a holdout_required flag must keep percentage below 100"}
 	}
+	for i, r := range next.Rules {
+		if r.Percentage == nil || *r.Percentage >= 100 {
+			return &FieldError{Field: fmt.Sprintf("rules[%d].percentage", i), Message: "a holdout_required flag requires every rule to set percentage below 100"}
+		}
+	}
 	if prev == nil || prev.Status == StatusOff {
 		return nil
 	}
@@ -423,7 +445,52 @@ func ValidateTransition(prev *Flag, next Flag) error {
 	if next.Salt != prev.Salt {
 		return &FieldError{Field: "salt", Message: "a started holdout_required flag cannot rotate salt"}
 	}
+	if !equalOverrides(prev.Overrides, next.Overrides) {
+		return &FieldError{Field: "overrides", Message: "a started holdout_required flag cannot change overrides"}
+	}
+	if !equalRules(prev.Rules, next.Rules) {
+		return &FieldError{Field: "rules", Message: "a started holdout_required flag cannot change rules"}
+	}
 	return nil
+}
+
+func equalOverrides(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func equalRules(a, b []Rule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Description != b[i].Description || a[i].Variant != b[i].Variant {
+			return false
+		}
+		if (a[i].Percentage == nil) != (b[i].Percentage == nil) {
+			return false
+		}
+		if a[i].Percentage != nil && *a[i].Percentage != *b[i].Percentage {
+			return false
+		}
+		if len(a[i].Conditions) != len(b[i].Conditions) {
+			return false
+		}
+		for j := range a[i].Conditions {
+			ca, cb := a[i].Conditions[j], b[i].Conditions[j]
+			if ca.Attribute != cb.Attribute || ca.Op != cb.Op || !slices.Equal(ca.Values, cb.Values) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func equalVariants(a, b map[string]int) bool {
@@ -537,32 +604,49 @@ func Digest(doc []byte) string {
 }
 
 // EdgePayload is the compact JSON payload pushed to Berth Edge (EdgeHost.flags_json).
-// It carries only client_exposed=true flags plus version/digest metadata.
+// It carries only client_exposed=true flags plus a digest computed strictly over those exposed
+// flags so mutations to server-side flags never leak to unauthenticated browser clients.
 type EdgePayload struct {
-	Version int64  `json:"version"`
-	Digest  string `json:"digest"`
-	Flags   []Flag `json:"flags"`
+	Digest string `json:"digest"`
+	Flags  []Flag `json:"flags"`
 }
 
-// MarshalEdgePayload builds the compact JSON payload for EdgeHost.flags_json, returning nil when
-// doc has no client_exposed flags.
-func MarshalEdgePayload(version int64, digest string, doc Document) ([]byte, error) {
+func exposedEdgeFlags(doc Document) []Flag {
 	var exposed []Flag
 	for _, f := range doc.Flags {
 		if f.ClientExposed {
+			// Browsers cannot assert internal=true or server-side subject identities; strip
+			// overrides, internal_variant, and attribution metadata before pushing to Edge.
 			cp := f
+			cp.Overrides = nil
 			cp.InternalVariant = ""
 			cp.UpdatedBy = ""
+			cp.UpdatedAt = time.Time{}
 			exposed = append(exposed, cp)
 		}
 	}
+	return exposed
+}
+
+// MarshalEdgePayload builds the compact JSON payload for EdgeHost.flags_json, returning nil when
+// doc has no client_exposed flags. Its Digest hashes strictly the exposed flags subset.
+func MarshalEdgePayload(doc Document) ([]byte, error) {
+	exposed := exposedEdgeFlags(doc)
 	if len(exposed) == 0 {
 		return nil, nil
 	}
+	var docBuf bytes.Buffer
+	docEnc := json.NewEncoder(&docBuf)
+	docEnc.SetEscapeHTML(false)
+	if err := docEnc.Encode(Document{Flags: exposed}); err != nil {
+		return nil, err
+	}
+	digest := Digest(bytes.TrimSuffix(docBuf.Bytes(), []byte{'\n'}))
+
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(EdgePayload{Version: version, Digest: digest, Flags: exposed}); err != nil {
+	if err := enc.Encode(EdgePayload{Digest: digest, Flags: exposed}); err != nil {
 		return nil, err
 	}
 	raw := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
@@ -588,22 +672,18 @@ func ParseEdgePayload(raw []byte) (*EdgePayload, error) {
 	if p.Flags == nil {
 		p.Flags = []Flag{}
 	}
+	// Defense in depth: strip overrides and internal_variant even if an older panel sent them.
+	for i := range p.Flags {
+		p.Flags[i].Overrides = nil
+		p.Flags[i].InternalVariant = ""
+	}
 	return &p, nil
 }
 
 // ClientExposedDocument extracts ONLY ClientExposed flags for Edge (/_berth/flags) delivery.
 // Returns nil bytes when no flag is client-exposed.
 func ClientExposedDocument(doc Document) ([]byte, error) {
-	var exposed []Flag
-	for _, f := range doc.Flags {
-		if f.ClientExposed {
-			// Edge never receives server-side internal overrides (browsers cannot assert internal=true).
-			cp := f
-			cp.InternalVariant = ""
-			cp.UpdatedBy = ""
-			exposed = append(exposed, cp)
-		}
-	}
+	exposed := exposedEdgeFlags(doc)
 	if len(exposed) == 0 {
 		return nil, nil
 	}

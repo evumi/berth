@@ -94,7 +94,12 @@ func Bucket10000(input string) int {
 	return rem
 }
 
-func roundPct(p float64) float64 { return math.Round(p*100) / 100 }
+func roundPct(p float64) float64 {
+	if math.IsNaN(p) || math.IsInf(p, 0) {
+		return 0
+	}
+	return math.Round(p*100) / 100
+}
 
 func winnerVariant(f Flag) string {
 	if len(f.Variants) == 0 {
@@ -303,6 +308,7 @@ type FlagsClient struct {
 
 	mu       sync.Mutex
 	doc      *FlagsDocument
+	rawBody  []byte
 	etag     string
 	version  int64
 	loading  *attempt
@@ -310,6 +316,55 @@ type FlagsClient struct {
 	closed   bool
 	watchers map[int]func(FlagsDocument)
 	nextID   int
+}
+
+func cloneFlagsDoc(in *FlagsDocument) *FlagsDocument {
+	if in == nil {
+		return nil
+	}
+	out := &FlagsDocument{Flags: make([]Flag, len(in.Flags))}
+	for i, f := range in.Flags {
+		cp := f
+		if len(f.Variants) > 0 {
+			cp.Variants = make(map[string]int, len(f.Variants))
+			for k, v := range f.Variants {
+				cp.Variants[k] = v
+			}
+		}
+		if len(f.Payloads) > 0 {
+			cp.Payloads = make(map[string]json.RawMessage, len(f.Payloads))
+			for k, v := range f.Payloads {
+				cp.Payloads[k] = bytes.Clone(v)
+			}
+		}
+		if len(f.Overrides) > 0 {
+			cp.Overrides = make(map[string]string, len(f.Overrides))
+			for k, v := range f.Overrides {
+				cp.Overrides[k] = v
+			}
+		}
+		if len(f.Rules) > 0 {
+			cp.Rules = make([]FlagRule, len(f.Rules))
+			for j, r := range f.Rules {
+				rc := r
+				if r.Percentage != nil {
+					p := *r.Percentage
+					rc.Percentage = &p
+				}
+				if len(r.Conditions) > 0 {
+					rc.Conditions = make([]FlagCondition, len(r.Conditions))
+					for k, c := range r.Conditions {
+						cc := c
+						cc.Values = slices.Clone(c.Values)
+						rc.Conditions[k] = cc
+					}
+				}
+				cp.Rules[j] = rc
+			}
+		}
+		out.Flags[i] = cp
+	}
+	return out
 }
 
 // NewFlags builds a FlagsClient. The first evaluation fetches /v1/flags and starts background polling.
@@ -332,6 +387,9 @@ func NewFlags(opts FlagsOptions) (*FlagsClient, error) {
 		hc = &http.Client{}
 	}
 	c := &FlagsClient{opts: opts, token: opts.Token, hc: hc, watchers: map[int]func(FlagsDocument){}}
+	if opts.Fallback != nil {
+		c.opts.Fallback = cloneFlagsDoc(opts.Fallback)
+	}
 	if opts.URL != "" && opts.Token != "" {
 		base := strings.TrimSuffix(strings.TrimRight(opts.URL, "/"), "/v1")
 		c.endpoint = base + "/v1/flags"
@@ -342,6 +400,10 @@ func NewFlags(opts FlagsOptions) (*FlagsClient, error) {
 
 func (c *FlagsClient) ensure(ctx context.Context) (*FlagsDocument, error) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
 	if c.doc != nil {
 		d := c.doc
 		c.mu.Unlock()
@@ -350,7 +412,9 @@ func (c *FlagsClient) ensure(ctx context.Context) (*FlagsDocument, error) {
 	if c.loading == nil {
 		a := &attempt{done: make(chan struct{})}
 		c.loading = a
+		c.wg.Add(1)
 		go func() {
+			defer c.wg.Done()
 			a.err = c.load()
 			close(a.done)
 		}()
@@ -363,6 +427,10 @@ func (c *FlagsClient) ensure(ctx context.Context) (*FlagsDocument, error) {
 			return nil, a.err
 		}
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, ErrClosed
+		}
 		d := c.doc
 		c.mu.Unlock()
 		return d, nil
@@ -377,22 +445,35 @@ func (c *FlagsClient) load() error {
 		c.loading = nil
 		c.mu.Unlock()
 	}()
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || c.ctx.Err() != nil {
+		return ErrClosed
+	}
 	if c.endpoint == "" {
 		c.mu.Lock()
-		cp := *c.opts.Fallback
-		c.doc = &cp
+		if c.closed {
+			c.mu.Unlock()
+			return ErrClosed
+		}
+		c.doc = cloneFlagsDoc(c.opts.Fallback)
 		c.mu.Unlock()
 		return nil
 	}
 	if _, err := c.fetchOnce(c.ctx, false); err != nil {
+		if errors.Is(err, ErrClosed) || c.ctx.Err() != nil {
+			return ErrClosed
+		}
 		if c.opts.Fallback != nil && isTransient(err) {
 			c.mu.Lock()
-			cp := *c.opts.Fallback
-			c.doc = &cp
-			c.mu.Unlock()
-			if c.opts.OnError != nil {
-				c.opts.OnError(err)
+			if c.closed {
+				c.mu.Unlock()
+				return ErrClosed
 			}
+			c.doc = cloneFlagsDoc(c.opts.Fallback)
+			c.mu.Unlock()
+			c.report(err)
 		} else {
 			return err
 		}
@@ -442,6 +523,9 @@ func (c *FlagsClient) fetchOnce(parent context.Context, longPoll bool) (bool, er
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
+		if c.ctx.Err() != nil {
+			return false, ErrClosed
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return false, &Error{Code: "timeout", Message: "flags request timed out", Err: err}
 		}
@@ -453,10 +537,13 @@ func (c *FlagsClient) fetchOnce(parent context.Context, longPoll bool) (bool, er
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if c.ctx.Err() != nil {
+			return false, ErrClosed
+		}
 		return false, &Error{Code: "network", Message: err.Error(), Err: err}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return false, &Error{Code: "unavailable", Status: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+		return false, responseError(resp.StatusCode, body, resp.Header)
 	}
 	var doc FlagsDocument
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -465,52 +552,89 @@ func (c *FlagsClient) fetchOnce(parent context.Context, longPoll bool) (bool, er
 	nextEtag := resp.Header.Get("ETag")
 	ver, _ := strconv.ParseInt(resp.Header.Get("Berth-Flags-Version"), 10, 64)
 	c.mu.Lock()
-	changed := c.doc == nil || nextEtag != c.etag
+	if c.closed {
+		c.mu.Unlock()
+		return false, ErrClosed
+	}
+	var changed bool
+	if c.doc == nil {
+		changed = true
+	} else if nextEtag != "" {
+		changed = nextEtag != c.etag
+	} else {
+		changed = !bytes.Equal(body, c.rawBody)
+	}
 	c.doc = &doc
+	c.rawBody = bytes.Clone(body)
 	c.etag = nextEtag
 	c.version = ver
 	c.mu.Unlock()
 	return changed, nil
 }
 
+func (c *FlagsClient) report(err error) {
+	if c.opts.OnError != nil {
+		c.opts.OnError(err)
+	}
+}
+
+func (c *FlagsClient) notify(doc *FlagsDocument) {
+	c.mu.Lock()
+	ws := make([]func(FlagsDocument), 0, len(c.watchers))
+	for _, w := range c.watchers {
+		ws = append(ws, w)
+	}
+	c.mu.Unlock()
+	for _, w := range ws {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					c.report(&Error{Code: "watcher", Message: "Watch callback panicked"})
+				}
+			}()
+			w(*cloneFlagsDoc(doc))
+		}()
+	}
+}
+
 func (c *FlagsClient) pollLoop() {
 	defer c.wg.Done()
 	delay := c.opts.MinBackoff
-	for {
+	for c.ctx.Err() == nil {
+		started := time.Now()
 		changed, err := c.fetchOnce(c.ctx, true)
 		if c.ctx.Err() != nil {
 			return
 		}
+		var wait time.Duration
 		if err != nil {
-			if c.opts.OnError != nil {
-				c.opts.OnError(err)
-			}
-			jitter := time.Duration(float64(delay) * (0.5 + rand.Float64()))
+			c.report(err)
+			wait = time.Duration(float64(delay) * (0.5 + rand.Float64()/2))
 			delay = min(c.opts.MaxBackoff, delay*2)
+			var ce *Error
+			if errors.As(err, &ce) && ce.Code == "rate_limited" && ce.RetryAfter > 0 {
+				wait = min(ce.RetryAfter, 5*time.Minute)
+			}
+		} else {
+			delay = c.opts.MinBackoff
+			if changed {
+				c.mu.Lock()
+				d := c.doc
+				c.mu.Unlock()
+				if d != nil {
+					c.notify(d)
+				}
+			}
+			wait = c.opts.MinBackoff - time.Since(started)
+		}
+		if wait > 0 {
+			t := time.NewTimer(wait)
 			select {
-			case <-time.After(jitter):
+			case <-t.C:
 			case <-c.ctx.Done():
+				t.Stop()
 				return
 			}
-			continue
-		}
-		delay = c.opts.MinBackoff
-		if changed {
-			c.mu.Lock()
-			doc := *c.doc
-			ws := make([]func(FlagsDocument), 0, len(c.watchers))
-			for _, w := range c.watchers {
-				ws = append(ws, w)
-			}
-			c.mu.Unlock()
-			for _, w := range ws {
-				w(doc)
-			}
-		}
-		select {
-		case <-time.After(c.opts.MinBackoff):
-		case <-c.ctx.Done():
-			return
 		}
 	}
 }
@@ -569,12 +693,26 @@ func (c *FlagsClient) EvaluateAll(ctx context.Context, ectx EvalContext, keys ..
 	return out, nil
 }
 
-// Watch registers a callback invoked whenever flags change. Returns an unsubscribe function.
+// Watch registers a callback invoked whenever flags change and ensures background polling
+// starts even if Evaluate has not been called yet. Returns an unsubscribe function.
 func (c *FlagsClient) Watch(fn func(FlagsDocument)) func() {
 	c.mu.Lock()
 	id := c.nextID
 	c.nextID++
 	c.watchers[id] = fn
+	needLoad := !c.closed && c.doc == nil && c.loading == nil
+	if needLoad {
+		a := &attempt{done: make(chan struct{})}
+		c.loading = a
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			if err := c.load(); err != nil && !errors.Is(err, ErrClosed) {
+				c.report(err)
+			}
+			close(a.done)
+		}()
+	}
 	c.mu.Unlock()
 	return func() {
 		c.mu.Lock()

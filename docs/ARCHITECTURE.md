@@ -4645,12 +4645,17 @@ feature flags** (Berth's own org-level progressive rollouts and internal admin p
   the same protocol for fallback/local dev. Previews snapshot production flags on create (or fork
   PR approval) and drop them on close.
 - **Berth Edge (`/_berth/flags`)**: `gate.Edge` projects only `client_exposed: true` flags into
-  `routing.EdgeHost.FlagsJSON` (`agentpb.EdgeHost.flags_json = 23`, 64 KiB cap; omitted on wake and
-  storage hosts). `internal/agent/edge` evaluates `GET`/`POST /_berth/flags` directly at the edge,
-  issuing an `HttpOnly`, `SameSite=Lax` sticky anonymous cookie (`__Host-berth_ff_id` on HTTPS /
-  `berth_ff_id` on HTTP), enforcing same-origin checks on `POST` and existing preview/access gates,
-  and never returning `salt`, `overrides`, `rules`, non-exposed flags, or honoring `internal: true`
-  from browser callers.
+  `routing.EdgeHost.FlagsJSON` (`agentpb.EdgeHost.flags_json = 23`, 64 KiB cap; omitted on wake,
+  waiting static sites, and storage hosts) with `Overrides`, `InternalVariant`, and attribution
+  stripped and `EdgePayload.Digest` computed solely from the exposed subset so server-only flag
+  edits never change the edge digest. Hosts with no exposed flags (or in wake mode) answer `404`
+  without setting a cookie. `internal/agent/edge` evaluates `GET`/`POST /_berth/flags` directly at
+  the edge after Attack Mode PoW and preview/access gate checks, enforces per-IP (60/10s),
+  per-host (600/10s), and 64-concurrency limits, issues an HMAC-SHA256 signed host-bound
+  `HttpOnly`, `SameSite=Lax` anonymous cookie (`__Host-berth_ff_id` on HTTPS / `berth_ff_id` on
+  HTTP, signed with `ApplyEdge.flags_key = 15` derived from the panel `gate.KeyRing` and stripped
+  before proxying upstream), requires same-origin on `POST`, and never returns `salt`, `overrides`,
+  `rules`, non-exposed flags, or honors `internal: true` from browser callers.
 
 ## 19. Self-update
 

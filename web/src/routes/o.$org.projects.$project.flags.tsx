@@ -33,7 +33,7 @@ import type {
 import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useFeatureFlagsText } from '@/i18n/feature-flags'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { canWriteEnv, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { CopyButton, ErrorState, Mono, PageHeader } from '@/components/common'
 import { CodeBlock } from '@/components/code-block'
@@ -87,7 +87,8 @@ function ProjectFlagsPage() {
   const prod = shown.find((e) => e.kind === 'production')
   const env = shown.find((e) => e.id === search.env) ?? prod
   const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
-  const canWrite = can(useOrgRole(org), 'member')
+  const role = useEffectiveProjectRole(org, projectId)
+  const canWrite = env ? canWriteEnv(role, env.kind) : false
 
   return (
     <>
@@ -226,6 +227,25 @@ function ProjectFlagsWorkspace({
         { value: 'docs', label: f.tabDocs },
       ]}
     >
+      {conflict && !editing && (
+        <Callout
+          tone="warn"
+          title={f.conflictTitle}
+          action={
+            <Button size="sm" variant="primary" onClick={() => void reload()}>
+              {f.reload}
+            </Button>
+          }
+        >
+          {f.conflictBody}
+        </Callout>
+      )}
+      {serverError && !editing && (
+        <Callout tone="danger" action={<Button size="xs" variant="ghost" onClick={() => setServerError('')}><X className="size-3.5" /></Button>}>
+          {serverError}
+        </Callout>
+      )}
+
       {view === 'docs' && <FlagsIntegrationDocs />}
 
       {view === 'simulator' && <FlagsSimulator org={org} project={project} env={env} flags={flags} />}
@@ -250,24 +270,6 @@ function ProjectFlagsWorkspace({
           <Callout>{f.notSecrets}</Callout>
           {!canWrite && <Callout>{f.readonly}</Callout>}
           {doc.warnings && doc.warnings.length > 0 && <FlagsWarningBanner warnings={doc.warnings} />}
-          {conflict && (
-            <Callout
-              tone="warn"
-              title={f.conflictTitle}
-              action={
-                <Button size="sm" variant="primary" onClick={() => void reload()}>
-                  {f.reload}
-                </Button>
-              }
-            >
-              {f.conflictBody}
-            </Callout>
-          )}
-          {serverError && (
-            <Callout tone="danger" action={<Button size="xs" variant="ghost" onClick={() => setServerError('')}><X className="size-3.5" /></Button>}>
-              {serverError}
-            </Callout>
-          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -394,13 +396,15 @@ function ProjectFlagsWorkspace({
                           {t.common.edit}
                         </Button>
                         {!(fl.holdout_required && fl.status === 'running') && (
-                          <Button size="xs" variant="ghost" title={f.rotateSalt} onClick={() => setRotating(fl)}>
-                            <RefreshCw />
-                          </Button>
+                          <>
+                            <Button size="xs" variant="ghost" title={f.rotateSalt} onClick={() => setRotating(fl)}>
+                              <RefreshCw />
+                            </Button>
+                            <Button size="xs" variant="danger-ghost" title={f.deleteFlag} onClick={() => setDeleting(fl)}>
+                              <Trash2 />
+                            </Button>
+                          </>
                         )}
-                        <Button size="xs" variant="danger-ghost" title={f.deleteFlag} onClick={() => setDeleting(fl)}>
-                          <Trash2 />
-                        </Button>
                       </div>
                     )}
                   </div>
@@ -414,13 +418,20 @@ function ProjectFlagsWorkspace({
               mode={editing.mode}
               initial={editing.flag}
               saving={upsertMut.isPending}
+              conflict={conflict}
               error={serverError}
+              onReload={() => {
+                setEditing(null)
+                void reload()
+              }}
               onClose={() => {
                 setEditing(null)
                 setServerError('')
+                setConflict(false)
               }}
               onSave={(flag) => {
                 setServerError('')
+                setConflict(false)
                 upsertMut.mutate(flag)
               }}
             />
@@ -490,14 +501,18 @@ function FlagEditorDialog({
   mode,
   initial,
   saving,
+  conflict,
   error,
+  onReload,
   onClose,
   onSave,
 }: {
   mode: 'create' | 'edit'
   initial?: FeatureFlag
   saving: boolean
+  conflict: boolean
   error: string
+  onReload: () => void
   onClose: () => void
   onSave: (flag: FeatureFlag) => void
 }) {
@@ -512,6 +527,7 @@ function FlagEditorDialog({
   const [description, setDescription] = React.useState(initial?.description ?? '')
   const [status, setStatus] = React.useState<FlagStatus>(initial?.status ?? 'off')
   const [percentage, setPercentage] = React.useState<number>(initial?.percentage ?? 0)
+  const [pctText, setPctText] = React.useState<string>(String(initial?.percentage ?? 0))
   const [multiArm, setMultiArm] = React.useState<boolean>(() => !!(initial?.variants && Object.keys(initial.variants).length > 0))
   const [variants, setVariants] = React.useState<VariantRow[]>(() =>
     initial?.variants && Object.keys(initial.variants).length > 0
@@ -557,6 +573,32 @@ function FlagEditorDialog({
     return ['control', ...Array.from(new Set(names))]
   }, [multiArm, variants])
 
+  // Keep variant references in sync whenever the user switches binary <-> multi-arm or edits variant names.
+  React.useEffect(() => {
+    const allowed = new Set(activeVariantNames)
+    const fallbackTreatment = activeVariantNames[1] ?? 'control'
+    setOverrides((prev) =>
+      prev.some((o) => o.variant && !allowed.has(o.variant))
+        ? prev.map((o) => (o.variant && !allowed.has(o.variant) ? { ...o, variant: fallbackTreatment } : o))
+        : prev,
+    )
+    setInternalVariant((prev) => (prev && !allowed.has(prev) ? '' : prev))
+    setRules((prev) =>
+      prev.some((r) => r.variant && !allowed.has(r.variant))
+        ? prev.map((r) => (r.variant && !allowed.has(r.variant) ? { ...r, variant: '' } : r))
+        : prev,
+    )
+  }, [activeVariantNames])
+
+  const minPct = lockedRunningHoldout ? initial?.percentage ?? 0 : 0
+  const maxPct = holdoutRequired ? 99.99 : 100
+
+  const setPctBounded = (n: number) => {
+    const bounded = Math.max(minPct, Math.min(maxPct, clampPct(n)))
+    setPercentage(bounded)
+    setPctText(String(bounded))
+  }
+
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     setLocalError('')
@@ -566,6 +608,13 @@ function FlagEditorDialog({
       setLocalError(`${f.fieldKey} is required`)
       return
     }
+
+    const parsedPct = Number(pctText.trim())
+    if (pctText.trim() === '' || !Number.isFinite(parsedPct) || parsedPct < minPct || parsedPct > maxPct) {
+      setLocalError(`${f.fieldPercentage}: ${minPct}–${maxPct}`)
+      return
+    }
+    const finalPct = clampPct(parsedPct)
 
     let variantsMap: Record<string, number> | undefined
     if (multiArm) {
@@ -597,11 +646,12 @@ function FlagEditorDialog({
       }
     }
 
+    const allowedSet = new Set(activeVariantNames)
     const overridesMap: Record<string, string> = {}
     for (const row of overrides) {
       const s = row.subject.trim()
       const v = row.variant.trim()
-      if (s && v) overridesMap[s] = v
+      if (s && v && allowedSet.has(v)) overridesMap[s] = v
     }
 
     const parsedRules: FlagRule[] = []
@@ -618,14 +668,26 @@ function FlagEditorDialog({
         }))
         .filter((c) => c.attribute && c.values.length > 0)
       if (!rid && conds.length === 0) continue
+      if (conds.length === 0) {
+        setLocalError(`${rid || f.fieldRules}: ${f.addCondition}`)
+        return
+      }
       const rule: FlagRule = {
         id: rid || `rule_${parsedRules.length + 1}`,
         ...(r.description.trim() ? { description: r.description.trim() } : {}),
         conditions: conds,
-        ...(r.variant.trim() ? { variant: r.variant.trim() } : {}),
+        ...(r.variant.trim() && allowedSet.has(r.variant.trim()) ? { variant: r.variant.trim() } : {}),
       }
       if (r.percentage.trim() !== '') {
-        rule.percentage = clampPct(Number(r.percentage))
+        const rp = Number(r.percentage.trim())
+        if (!Number.isFinite(rp) || rp < 0 || rp > maxPct) {
+          setLocalError(`${rule.id}: ${f.rulePercentage} (0–${maxPct})`)
+          return
+        }
+        rule.percentage = clampPct(rp)
+      } else if (holdoutRequired) {
+        setLocalError(`${rule.id}: ${f.rulePercentage} (< 100)`)
+        return
       }
       parsedRules.push(rule)
     }
@@ -635,12 +697,12 @@ function FlagEditorDialog({
       name: name.trim() || undefined,
       description: description.trim() || undefined,
       status,
-      percentage: clampPct(percentage),
+      percentage: finalPct,
       ...(variantsMap ? { variants: variantsMap } : {}),
       ...(Object.keys(payloads).length > 0 ? { payloads } : {}),
       ...(initial?.salt ? { salt: initial.salt } : {}),
       ...(Object.keys(overridesMap).length > 0 ? { overrides: overridesMap } : {}),
-      ...(!holdoutRequired && internalVariant.trim() ? { internal_variant: internalVariant.trim() } : {}),
+      ...(!holdoutRequired && internalVariant.trim() && allowedSet.has(internalVariant.trim()) ? { internal_variant: internalVariant.trim() } : {}),
       ...(parsedRules.length > 0 ? { rules: parsedRules } : {}),
       ...(holdoutRequired ? { holdout_required: true } : {}),
       ...(clientExposed ? { client_exposed: true } : {}),
@@ -664,6 +726,19 @@ function FlagEditorDialog({
         }
       >
         <form id="flag-editor-form" onSubmit={submit} className="space-y-4">
+          {conflict && (
+            <Callout
+              tone="warn"
+              title={f.conflictTitle}
+              action={
+                <Button size="sm" variant="primary" onClick={onReload}>
+                  {f.reload}
+                </Button>
+              }
+            >
+              {f.conflictBody}
+            </Callout>
+          )}
           {(localError || error) && <Callout tone="danger">{localError || error}</Callout>}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -697,7 +772,7 @@ function FlagEditorDialog({
                 onChange={(e) => {
                   const next = e.target.value as FlagStatus
                   setStatus(next)
-                  if (next === 'completed') setPercentage(100)
+                  if (next === 'completed') setPctBounded(100)
                 }}
               >
                 <option value="off" disabled={lockedRunningHoldout}>{f.statusOff}</option>
@@ -710,22 +785,28 @@ function FlagEditorDialog({
               <div className="flex items-center gap-2">
                 <input
                   type="range"
-                  min={lockedRunningHoldout ? initial?.percentage ?? 0 : 0}
-                  max={holdoutRequired ? 99.99 : 100}
+                  min={minPct}
+                  max={maxPct}
                   step={0.01}
                   value={percentage}
-                  onChange={(e) => setPercentage(clampPct(Number(e.target.value)))}
+                  onChange={(e) => setPctBounded(Number(e.target.value))}
                   className="h-2 flex-1 accent-primary"
                 />
                 <Input
                   id="ff-pct"
                   inputSize="md"
                   type="number"
-                  min={lockedRunningHoldout ? initial?.percentage ?? 0 : 0}
-                  max={holdoutRequired ? 99.99 : 100}
+                  min={minPct}
+                  max={maxPct}
                   step="0.01"
-                  value={percentage}
-                  onChange={(e) => setPercentage(clampPct(Number(e.target.value)))}
+                  value={pctText}
+                  onChange={(e) => {
+                    setPctText(e.target.value)
+                    const parsed = Number(e.target.value)
+                    if (e.target.value.trim() !== '' && Number.isFinite(parsed)) {
+                      setPercentage(Math.max(minPct, Math.min(maxPct, clampPct(parsed))))
+                    }
+                  }}
                   className="w-24 font-mono"
                 />
               </div>
@@ -1113,7 +1194,10 @@ function FlagEditorDialog({
                   if (checked) {
                     setInternalVariant('')
                     if (status === 'completed') setStatus('running')
-                    if (percentage >= 100) setPercentage(95)
+                    if (percentage >= 100) {
+                      setPercentage(95)
+                      setPctText('95')
+                    }
                   }
                 }}
               />
@@ -1435,7 +1519,7 @@ function FlagsHistorySection({
 const SNIPPET_JS = `import { flags } from '@evumi/berth-config'
 
 // Local deterministic evaluation (zero per-request network hop)
-const enabled = await flags.enabled('checkout.new_ui', {
+const enabled = await flags.isEnabled('checkout.new_ui', {
   subject: user.id,
   attributes: { plan: org.plan },
 })
@@ -1448,12 +1532,13 @@ const res = await flags.evaluate('pricing.banner', {
 
 const SNIPPET_GO = `import berth "github.com/evumi/berth/sdk/go"
 
-client, err := berth.NewFlags()
+client, err := berth.NewFlags(berth.FlagsOptions{})
 if err != nil {
     return err
 }
+defer client.Close()
 
-enabled, err := client.Enabled(ctx, "checkout.new_ui", berth.EvalContext{
+enabled, err := client.IsEnabled(ctx, "checkout.new_ui", berth.EvalContext{
     Subject:    user.ID,
     Attributes: map[string]string{"plan": org.Plan},
 })`

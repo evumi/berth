@@ -44,6 +44,22 @@ function clampPct(v: number): number {
   return Math.max(0, Math.min(100, Math.round(v * 100) / 100))
 }
 
+function defaultVariantFor(flag?: PlatformFeatureFlag): string {
+  if (flag?.variants) {
+    const names = Object.keys(flag.variants).sort()
+    if (names.length > 0) return names[0]!
+  }
+  return 'treatment'
+}
+
+function variantChoicesFor(flag?: PlatformFeatureFlag): string[] {
+  if (flag?.variants) {
+    const names = Object.keys(flag.variants).sort()
+    if (names.length > 0) return [...names, 'control']
+  }
+  return ['treatment', 'control']
+}
+
 export function PlatformFeatureFlagsSection() {
   const t = useT()
   const f = useFeatureFlagsText()
@@ -59,6 +75,10 @@ export function PlatformFeatureFlagsSection() {
   const refreshAll = (key?: string) => {
     void qc.invalidateQueries({ queryKey: qk.platformFeatureFlags })
     void qc.invalidateQueries({ queryKey: qk.me })
+    void qc.invalidateQueries({ queryKey: ['platform', 'orgs'] })
+    void qc.invalidateQueries({
+      predicate: (query) => Array.isArray(query.queryKey) && query.queryKey[0] === 'org' && query.queryKey[2] === 'feature-flags',
+    })
     if (key) void qc.invalidateQueries({ queryKey: qk.platformFeatureFlag(key) })
   }
 
@@ -209,7 +229,7 @@ export function PlatformFeatureFlagsSection() {
                           <Pencil />
                           {t.common.edit}
                         </Button>
-                        {!fl.is_catalog && (
+                        {!fl.is_catalog && !(fl.holdout_required && fl.status === 'running') && (
                           <Button size="xs" variant="danger-ghost" title={t.common.delete} onClick={() => setDeleting(fl)}>
                             <Trash2 />
                           </Button>
@@ -224,6 +244,7 @@ export function PlatformFeatureFlagsSection() {
 
           {selectedKey && (
             <PlatformFlagDetailPanel
+              key={selectedKey}
               flagKey={selectedKey}
               orgs={orgs}
               onClose={() => setSelectedKey(null)}
@@ -288,16 +309,26 @@ function PlatformFlagDetailPanel({
   const [simInternal, setSimInternal] = React.useState(false)
   const [simResult, setSimResult] = React.useState<FlagEvalResult | null>(null)
 
+  const flagData = detailQuery.data?.flag
+  const variantChoices = React.useMemo(() => variantChoicesFor(flagData), [flagData])
+
+  React.useEffect(() => {
+    if (!flagData) return
+    if (!variantChoices.includes(addVariant)) {
+      setAddVariant(defaultVariantFor(flagData))
+    }
+  }, [flagData, variantChoices, addVariant])
+
   const assignOrgMut = useMutation({
-    mutationFn: async ({ orgId, variant }: { orgId: string; variant: string }) => {
+    mutationFn: async ({ targetKey, orgId, variant }: { targetKey: string; orgId: string; variant: string }) => {
       const current = await api.platformOrgFeatureFlags(orgId)
-      const next: OrgFlagAssignment[] = current.explicit_flags.filter((x) => x.key !== flagKey)
-      next.push({ key: flagKey, variant })
+      const next: OrgFlagAssignment[] = current.explicit_flags.filter((x) => x.key !== targetKey)
+      next.push({ key: targetKey, variant })
       return api.updatePlatformOrgFeatureFlags(orgId, { flags: next })
     },
-    onSuccess: (_, { orgId }) => {
+    onSuccess: (_, { targetKey, orgId }) => {
       setAddOrgId('')
-      void qc.invalidateQueries({ queryKey: qk.platformFeatureFlag(flagKey) })
+      void qc.invalidateQueries({ queryKey: qk.platformFeatureFlag(targetKey) })
       void qc.invalidateQueries({ queryKey: qk.platformOrgFeatureFlags(orgId) })
       onChanged()
       toast(f.platOrgAdded)
@@ -306,13 +337,13 @@ function PlatformFlagDetailPanel({
   })
 
   const removeOrgMut = useMutation({
-    mutationFn: async (orgId: string) => {
+    mutationFn: async ({ targetKey, orgId }: { targetKey: string; orgId: string }) => {
       const current = await api.platformOrgFeatureFlags(orgId)
-      const next = current.explicit_flags.filter((x) => x.key !== flagKey)
+      const next = current.explicit_flags.filter((x) => x.key !== targetKey)
       return api.updatePlatformOrgFeatureFlags(orgId, { flags: next })
     },
-    onSuccess: (_, orgId) => {
-      void qc.invalidateQueries({ queryKey: qk.platformFeatureFlag(flagKey) })
+    onSuccess: (_, { targetKey, orgId }) => {
+      void qc.invalidateQueries({ queryKey: qk.platformFeatureFlag(targetKey) })
       void qc.invalidateQueries({ queryKey: qk.platformOrgFeatureFlags(orgId) })
       onChanged()
       toast(f.platOrgRemoved)
@@ -336,10 +367,7 @@ function PlatformFlagDetailPanel({
   const { flag, orgs: assigned } = detailQuery.data
   const assignedIds = new Set(assigned.map((a) => a.org_id))
   const availableOrgs = orgs.filter((o) => !assignedIds.has(o.id))
-  const variantChoices =
-    flag.variants && Object.keys(flag.variants).length > 0
-      ? ['control', ...Object.keys(flag.variants)]
-      : ['treatment', 'control']
+  const effectiveVariant = variantChoices.includes(addVariant) ? addVariant : defaultVariantFor(flag)
 
   return (
     <Panel className="mt-4 space-y-4">
@@ -376,7 +404,7 @@ function PlatformFlagDetailPanel({
             <NativeSelect
               inputSize="sm"
               className="w-32"
-              value={addVariant}
+              value={effectiveVariant}
               onChange={(e) => setAddVariant(e.target.value)}
             >
               {variantChoices.map((v) => (
@@ -386,9 +414,9 @@ function PlatformFlagDetailPanel({
             <Button
               size="sm"
               variant="primary"
-              disabled={!addOrgId}
+              disabled={!addOrgId || (flag.holdout_required && flag.status === 'running')}
               loading={assignOrgMut.isPending}
-              onClick={() => assignOrgMut.mutate({ orgId: addOrgId, variant: addVariant })}
+              onClick={() => assignOrgMut.mutate({ targetKey: flag.key, orgId: addOrgId, variant: effectiveVariant })}
             >
               <Plus />
               {f.platAddOrg}
@@ -407,14 +435,16 @@ function PlatformFlagDetailPanel({
                   </div>
                   <div className="flex items-center gap-2">
                     <Chip mono>{row.variant}</Chip>
-                    <Button
-                      size="xs"
-                      variant="danger-ghost"
-                      disabled={removeOrgMut.isPending}
-                      onClick={() => removeOrgMut.mutate(row.org_id)}
-                    >
-                      {f.platRemoveOrg}
-                    </Button>
+                    {!(flag.holdout_required && flag.status === 'running') && (
+                      <Button
+                        size="xs"
+                        variant="danger-ghost"
+                        disabled={removeOrgMut.isPending}
+                        onClick={() => removeOrgMut.mutate({ targetKey: flag.key, orgId: row.org_id })}
+                      >
+                        {f.platRemoveOrg}
+                      </Button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -752,12 +782,19 @@ function PlatformOrgFlagsManager({
   const qc = useQueryClient()
 
   const [orgId, setOrgId] = React.useState('')
+  const orgIdRef = React.useRef(orgId)
+  orgIdRef.current = orgId
   const [explicitMap, setExplicitMap] = React.useState<Record<string, string>>({})
-  const [customSlugs, setCustomSlugs] = React.useState<string[]>([])
+  const [customSlugs, setCustomSlugs] = React.useState<Record<string, string>>({})
   const [newSlug, setNewSlug] = React.useState('')
   const [dirty, setDirty] = React.useState(false)
+  const hydratedOrgRef = React.useRef('')
 
-  const definedKeys = React.useMemo(() => new Set(definedFlags.map((fl) => fl.key)), [definedFlags])
+  const definedByKey = React.useMemo(() => {
+    const m = new Map<string, PlatformFeatureFlag>()
+    for (const fl of definedFlags) m.set(fl.key, fl)
+    return m
+  }, [definedFlags])
 
   const orgFlagsQuery = useQuery({
     ...q.platformOrgFeatureFlags(orgId),
@@ -765,32 +802,33 @@ function PlatformOrgFlagsManager({
   })
 
   React.useEffect(() => {
-    if (!orgFlagsQuery.data) return
+    if (!orgFlagsQuery.data || !orgId) return
+    // Do not wipe unsaved user edits during background refetches of the same org.
+    if (dirty && hydratedOrgRef.current === orgId) return
     const nextDefined: Record<string, string> = {}
-    const nextCustom: string[] = []
+    const nextCustom: Record<string, string> = {}
     for (const a of orgFlagsQuery.data.explicit_flags) {
-      if (definedKeys.has(a.key)) {
-        nextDefined[a.key] = a.variant || 'treatment'
+      const def = definedByKey.get(a.key)
+      if (def) {
+        nextDefined[a.key] = a.variant || defaultVariantFor(def)
       } else {
-        nextCustom.push(a.key)
+        nextCustom[a.key] = a.variant || 'treatment'
       }
     }
+    hydratedOrgRef.current = orgId
     setExplicitMap(nextDefined)
     setCustomSlugs(nextCustom)
     setDirty(false)
-  }, [orgFlagsQuery.data, definedKeys])
+  }, [orgFlagsQuery.data, orgId, definedByKey, dirty])
 
   const saveMut = useMutation({
-    mutationFn: () => {
-      const flags: OrgFlagAssignment[] = [
-        ...Object.entries(explicitMap).map(([key, variant]) => ({ key, variant })),
-        ...customSlugs.map((key) => ({ key, variant: 'treatment' })),
-      ]
-      return api.updatePlatformOrgFeatureFlags(orgId, { flags })
-    },
-    onSuccess: (updated) => {
-      qc.setQueryData(qk.platformOrgFeatureFlags(orgId), updated)
-      setDirty(false)
+    mutationFn: ({ targetOrgId, flags }: { targetOrgId: string; flags: OrgFlagAssignment[] }) =>
+      api.updatePlatformOrgFeatureFlags(targetOrgId, { flags }),
+    onSuccess: (updated, { targetOrgId }) => {
+      qc.setQueryData(qk.platformOrgFeatureFlags(targetOrgId), updated)
+      if (orgIdRef.current === targetOrgId) {
+        setDirty(false)
+      }
       onChanged()
       toast(f.platOrgFlagsSaved)
     },
@@ -800,10 +838,11 @@ function PlatformOrgFlagsManager({
   const addCustomSlug = () => {
     const slug = newSlug.trim()
     if (!slug) return
-    if (definedKeys.has(slug)) {
-      setExplicitMap((prev) => ({ ...prev, [slug]: prev[slug] ?? 'treatment' }))
-    } else if (!customSlugs.includes(slug)) {
-      setCustomSlugs((prev) => [...prev, slug])
+    const def = definedByKey.get(slug)
+    if (def) {
+      setExplicitMap((prev) => ({ ...prev, [slug]: prev[slug] ?? defaultVariantFor(def) }))
+    } else if (!(slug in customSlugs)) {
+      setCustomSlugs((prev) => ({ ...prev, [slug]: 'treatment' }))
     }
     setNewSlug('')
     setDirty(true)
@@ -866,20 +905,19 @@ function PlatformOrgFlagsManager({
               <div className="divide-y divide-border-light rounded-lg border border-border-light bg-surface">
                 {definedFlags.map((fl) => {
                   const checked = fl.key in explicitMap
-                  const variantChoices =
-                    fl.variants && Object.keys(fl.variants).length > 0
-                      ? ['control', ...Object.keys(fl.variants)]
-                      : ['treatment', 'control']
+                  const variantChoices = variantChoicesFor(fl)
+                  const lockedHoldout = fl.holdout_required && fl.status === 'running'
                   return (
                     <div key={fl.key} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
                       <label className="flex min-w-0 flex-1 items-center gap-2.5">
                         <Checkbox
                           checked={checked}
+                          disabled={lockedHoldout}
                           onChange={(e) => {
                             const on = e.target.checked
                             setExplicitMap((prev) => {
                               const next = { ...prev }
-                              if (on) next[fl.key] = variantChoices[0] ?? 'treatment'
+                              if (on) next[fl.key] = defaultVariantFor(fl)
                               else delete next[fl.key]
                               return next
                             })
@@ -897,6 +935,7 @@ function PlatformOrgFlagsManager({
                         <NativeSelect
                           inputSize="sm"
                           className="w-36"
+                          disabled={lockedHoldout}
                           value={explicitMap[fl.key]}
                           onChange={(e) => {
                             setExplicitMap((prev) => ({ ...prev, [fl.key]: e.target.value }))
@@ -936,18 +975,22 @@ function PlatformOrgFlagsManager({
                   {f.platAddSlug}
                 </Button>
               </div>
-              {customSlugs.length === 0 ? (
+              {Object.keys(customSlugs).length === 0 ? (
                 <p className="font-desc text-xs text-description">{f.platNoCustomSlugs}</p>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {customSlugs.map((slug) => (
+                  {Object.entries(customSlugs).map(([slug, variant]) => (
                     <Chip key={slug} mono>
-                      {slug}
+                      {variant && variant !== 'treatment' ? `${slug}:${variant}` : slug}
                       <button
                         type="button"
                         className="ml-0.5 text-description hover:text-title"
                         onClick={() => {
-                          setCustomSlugs((prev) => prev.filter((s) => s !== slug))
+                          setCustomSlugs((prev) => {
+                            const next = { ...prev }
+                            delete next[slug]
+                            return next
+                          })
                           setDirty(true)
                         }}
                       >
@@ -968,7 +1011,15 @@ function PlatformOrgFlagsManager({
             size="sm"
             disabled={!dirty}
             loading={saveMut.isPending}
-            onClick={() => saveMut.mutate()}
+            onClick={() =>
+              saveMut.mutate({
+                targetOrgId: orgId,
+                flags: [
+                  ...Object.entries(explicitMap).map(([key, variant]) => ({ key, variant })),
+                  ...Object.entries(customSlugs).map(([key, variant]) => ({ key, variant })),
+                ],
+              })
+            }
           >
             {f.platSaveOrgFlags}
           </Button>

@@ -134,6 +134,58 @@ func TestHoldoutGuardrails(t *testing.T) {
 	if _, _, err := Canonical(Document{}, &Document{Flags: []Flag{started}}); err == nil {
 		t.Fatal("expected error deleting running holdout_required flag")
 	}
+	// Holdout flags forbid 100% or un-sampled rules, and forbid mutating rules/overrides while running.
+	fullRule := started
+	fullRule.Rules = []Rule{{
+		ID:         "all_en",
+		Conditions: []Condition{{Attribute: "locale", Op: OpEq, Values: []string{"en"}}},
+		Variant:    "a",
+	}}
+	if err := ValidateTransition(nil, fullRule); err == nil {
+		t.Fatal("expected error for holdout rule without percentage < 100")
+	}
+	pct100 := 100.0
+	fullRule.Rules[0].Percentage = &pct100
+	if err := ValidateTransition(nil, fullRule); err == nil {
+		t.Fatal("expected error for holdout rule with percentage == 100")
+	}
+	pct50 := 50.0
+	fullRule.Rules[0].Percentage = &pct50
+	if err := ValidateTransition(nil, fullRule); err != nil {
+		t.Fatalf("expected holdout rule with 50%% to be allowed on create: %v", err)
+	}
+	mutOverrides := started
+	mutOverrides.Overrides = map[string]string{"usr_99": "a"}
+	if err := ValidateTransition(&started, mutOverrides); err == nil {
+		t.Fatal("expected error mutating overrides on running holdout flag")
+	}
+	mutRules := started
+	mutRules.Rules = fullRule.Rules
+	if err := ValidateTransition(&started, mutRules); err == nil {
+		t.Fatal("expected error mutating rules on running holdout flag")
+	}
+}
+
+func TestReservedKeysAndEvalBounds(t *testing.T) {
+	for _, key := range []string{"evaluate", "versions", "rollback"} {
+		if err := ValidateFlag(Flag{Key: key, Status: StatusOff, Salt: "salt_12345678"}); err == nil {
+			t.Fatalf("expected reserved flag key %q to be rejected", key)
+		}
+	}
+	tooManySubjects := make([]string, MaxEvalSubjects+1)
+	for i := range tooManySubjects {
+		tooManySubjects[i] = fmt.Sprintf("u_%d", i)
+	}
+	if err := ValidateEvalInput(EvalContext{Subjects: tooManySubjects}, nil); err == nil {
+		t.Fatal("expected ValidateEvalInput to reject >MaxEvalSubjects")
+	}
+	tooManyKeys := make([]string, MaxFlags+1)
+	for i := range tooManyKeys {
+		tooManyKeys[i] = fmt.Sprintf("k_%d", i)
+	}
+	if err := ValidateEvalInput(EvalContext{Subject: "u_1"}, tooManyKeys); err == nil {
+		t.Fatal("expected ValidateEvalInput to reject >MaxFlags keys")
+	}
 }
 
 func TestClientExposedProjection(t *testing.T) {
@@ -240,6 +292,30 @@ func TestHTTPHandler(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("GET single flag: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// GET /v1/flags/nonexistent with matching ETag MUST return 404, not 304.
+	req = httptest.NewRequest("GET", "/v1/flags/nonexistent", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("If-None-Match", etag)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("GET nonexistent flag with matching ETag: got %d, want 404", rec.Code)
+	}
+
+	// POST /v1/flags/evaluate rejects >MaxFlags keys with 400.
+	manyKeys := make([]string, MaxFlags+1)
+	for i := range manyKeys {
+		manyKeys[i] = fmt.Sprintf("k_%d", i)
+	}
+	badEvalBody, _ := json.Marshal(map[string]any{"subject": "u_1", "keys": manyKeys})
+	req = httptest.NewRequest("POST", "/v1/flags/evaluate", bytes.NewReader(badEvalBody))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("POST evaluate with too many keys: got %d, want 400", rec.Code)
 	}
 
 	// POST /v1/flags/evaluate
