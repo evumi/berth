@@ -112,15 +112,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests for this environment")
 		return
 	}
+	// For single-key reads, verify key existence before honoring If-None-Match so a nonexistent
+	// key returns 404 rather than 304 against the document ETag.
+	if sub != "" {
+		found, err := findFlagKey(snap.Doc, sub)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
+			return
+		}
+		if found == nil {
+			writeErr(w, http.StatusNotFound, "not_found", "no such feature flag")
+			return
+		}
+	}
+
 	inm := r.Header.Get("If-None-Match")
-	if inm != "" && etagMatch(inm, snap.Digest) {
+	if inm != "" && etagMatch(inm, snapDigest(snap)) {
 		if wait == 0 {
 			notModified(w, snap)
 			return
 		}
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
-		for etagMatch(inm, snap.Digest) {
+		for etagMatch(inm, snapDigest(snap)) {
 			select {
 			case <-r.Context().Done():
 				return
@@ -141,17 +155,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = Empty
 	}
 	if sub != "" {
-		doc, err := Parse(body)
+		found, err := findFlagKey(body, sub)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
 			return
-		}
-		var found *Flag
-		for i := range doc.Flags {
-			if doc.Flags[i].Key == sub {
-				found = &doc.Flags[i]
-				break
-			}
 		}
 		if found == nil {
 			writeErr(w, http.StatusNotFound, "not_found", "no such feature flag")
@@ -209,6 +216,15 @@ func (h *Handler) serveEvaluate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := ValidateEvalInput(EvalContext{
+		Subject:    req.Subject,
+		Subjects:   req.Subjects,
+		Internal:   req.Internal,
+		Attributes: req.Attributes,
+	}, req.Keys); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 	doc, err := Parse(snap.Doc)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
@@ -225,9 +241,65 @@ func (h *Handler) serveEvaluate(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(evaluateResponse{
 		Version: snap.Version,
-		Digest:  snap.Digest,
+		Digest:  snapDigest(snap),
 		Flags:   res,
 	})
+}
+
+// ValidateEvalInput enforces upper bounds on evaluation inputs to prevent response/CPU amplification.
+func ValidateEvalInput(ctx EvalContext, keys []string) error {
+	if len(ctx.Subject) > MaxEvalSubjectLen {
+		return &FieldError{Field: "subject", Message: "subject exceeds maximum length"}
+	}
+	if len(ctx.Subjects) > MaxEvalSubjects {
+		return &FieldError{Field: "subjects", Message: "too many subjects"}
+	}
+	for _, s := range ctx.Subjects {
+		if len(s) > MaxEvalSubjectLen {
+			return &FieldError{Field: "subjects", Message: "subject entry exceeds maximum length"}
+		}
+	}
+	if len(ctx.Attributes) > MaxEvalAttributes {
+		return &FieldError{Field: "attributes", Message: "too many attributes"}
+	}
+	for k, v := range ctx.Attributes {
+		if len(k) == 0 || len(k) > MaxEvalAttrKeyLen || len(v) > MaxEvalAttrValLen {
+			return &FieldError{Field: "attributes", Message: "attribute key or value exceeds bounds"}
+		}
+	}
+	if len(keys) > MaxFlags {
+		return &FieldError{Field: "keys", Message: "too many keys"}
+	}
+	for _, k := range keys {
+		if len(k) > 128 {
+			return &FieldError{Field: "keys", Message: "key exceeds maximum length"}
+		}
+	}
+	return nil
+}
+
+func findFlagKey(raw []byte, key string) (*Flag, error) {
+	if len(raw) == 0 {
+		raw = Empty
+	}
+	doc, err := Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	for i := range doc.Flags {
+		if doc.Flags[i].Key == key {
+			f := doc.Flags[i]
+			return &f, nil
+		}
+	}
+	return nil, nil
+}
+
+func snapDigest(s Snapshot) string {
+	if s.Digest != "" {
+		return s.Digest
+	}
+	return Digest(Empty)
 }
 
 func lookupErr(w http.ResponseWriter, err error) {
@@ -241,11 +313,7 @@ func lookupErr(w http.ResponseWriter, err error) {
 }
 
 func setHeaders(w http.ResponseWriter, s Snapshot) {
-	d := s.Digest
-	if d == "" {
-		d = Digest(Empty)
-	}
-	w.Header().Set("ETag", `"`+d+`"`)
+	w.Header().Set("ETag", `"`+snapDigest(s)+`"`)
 	w.Header().Set("Berth-Flags-Version", strconv.FormatInt(s.Version, 10))
 }
 

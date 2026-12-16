@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -122,6 +123,73 @@ func TestPlatformServiceRolloutAndInternalIsolation(t *testing.T) {
 	if _, err := svc.Update(ctx, "new-scheduler-v2", PlatformFlagInput{Percentage: &lower}, "usr_admin"); err == nil {
 		t.Fatal("expected error lowering percentage on holdout_required flag")
 	}
+
+	// Running holdout platform flag rejects org override changes via ReplaceOrgFlags (H5).
+	if _, err := svc.ReplaceOrgFlags(ctx, orgA, []OrgFlagAssignment{
+		{Key: "new-scheduler-v2"},
+	}, "usr_admin"); err == nil {
+		t.Fatal("expected error adding org override to running holdout_required platform flag")
+	}
+
+	// Deleting an off custom platform flag purges org_feature_flags so overrides do NOT resurrect as custom slugs (H3).
+	offStatus := ff.StatusOff
+	if _, err := svc.Create(ctx, PlatformFlagInput{
+		Key:    "ephemeral-entitlement",
+		Status: &offStatus,
+	}, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReplaceOrgFlags(ctx, orgB, []OrgFlagAssignment{{Key: "ephemeral-entitlement"}}, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := svc.IsEnabled(ctx, orgB, false, "ephemeral-entitlement"); err != nil || ok {
+		t.Fatalf("off platform flag should be disabled even with org override: ok=%v err=%v", ok, err)
+	}
+	if err := svc.Delete(ctx, "ephemeral-entitlement"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := svc.IsEnabled(ctx, orgB, false, "ephemeral-entitlement"); err != nil || ok {
+		t.Fatalf("deleted off platform flag resurrected as custom org override: ok=%v err=%v", ok, err)
+	}
+
+	// Binary <-> multi-arm switch with internal_access=true auto-remaps internal_variant and migrates org variants (M5).
+	allowInt := true
+	intOn := true
+	if _, err := svc.Create(ctx, PlatformFlagInput{
+		Key:            "layout-exp",
+		Status:         &offStatus,
+		AllowInternal:  &allowInt,
+		InternalAccess: &intOn,
+	}, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReplaceOrgFlags(ctx, orgB, []OrgFlagAssignment{{Key: "layout-exp", Variant: "treatment"}}, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := svc.Update(ctx, "layout-exp", PlatformFlagInput{
+		HasVariants: true,
+		Variants:    map[string]int{"compact": 1, "dense": 1},
+	}, "usr_admin")
+	if err != nil {
+		t.Fatalf("switching binary -> multi-arm with internal_access=true failed: %v", err)
+	}
+	if updated.InternalVariant != "compact" && updated.InternalVariant != "dense" {
+		t.Fatalf("expected valid remapped internal_variant, got %q", updated.InternalVariant)
+	}
+	orgsForExp, err := svc.ListFlagOrgs(ctx, "layout-exp", 50, 0)
+	if err != nil || len(orgsForExp) != 1 || (orgsForExp[0].Variant != "compact" && orgsForExp[0].Variant != "dense") {
+		t.Fatalf("expected org_feature_flags variant migrated to new arm, got %+v err=%v", orgsForExp, err)
+	}
+
+	// Conflicting internal_access=false + non-empty internal_variant is rejected (L2).
+	intOff := false
+	badVar := "compact"
+	if _, err := svc.Update(ctx, "layout-exp", PlatformFlagInput{
+		InternalAccess:  &intOff,
+		InternalVariant: &badVar,
+	}, "usr_admin"); err == nil {
+		t.Fatal("expected error for conflicting internal_access=false with internal_variant")
+	}
 }
 
 type fakePusher struct {
@@ -129,7 +197,7 @@ type fakePusher struct {
 	routes int
 }
 
-func (f *fakePusher) EnvChanged(_, envID string)       { f.envs = append(f.envs, envID) }
+func (f *fakePusher) EnvChanged(_, envID string)          { f.envs = append(f.envs, envID) }
 func (f *fakePusher) RefreshRoutes(context.Context) error { f.routes++; return nil }
 
 func TestProjectServiceLifecycleAndPublicHandler(t *testing.T) {
@@ -172,13 +240,13 @@ func TestProjectServiceLifecycleAndPublicHandler(t *testing.T) {
 		t.Fatalf("expected edge route refresh on client_exposed flag: ver=%d routes=%d", doc.Version, pusher.routes)
 	}
 
-	// Preview snapshot copies production flags independently.
+	// Preview snapshot copies production flags independently and refreshes edge routes when exposed.
 	if err := svc.SnapshotPreview(ctx, orgA, prev); err != nil {
 		t.Fatal(err)
 	}
 	prevDoc, err := svc.Get(ctx, orgA, prev.ID)
-	if err != nil || prevDoc.Version != 1 || len(prevDoc.Flags) != 2 {
-		t.Fatalf("preview snapshot = %+v, %v", prevDoc, err)
+	if err != nil || prevDoc.Version != 1 || len(prevDoc.Flags) != 2 || pusher.routes != 2 {
+		t.Fatalf("preview snapshot = %+v, err=%v routes=%d", prevDoc, err, pusher.routes)
 	}
 
 	// Rollback production to version 1.
@@ -186,7 +254,7 @@ func TestProjectServiceLifecycleAndPublicHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Version != 3 || len(doc.Flags) != 1 || pusher.routes != 2 {
+	if doc.Version != 3 || len(doc.Flags) != 1 || pusher.routes != 3 {
 		t.Fatalf("after rollback: ver=%d flags=%d routes=%d", doc.Version, len(doc.Flags), pusher.routes)
 	}
 
@@ -218,5 +286,27 @@ func TestProjectServiceLifecycleAndPublicHandler(t *testing.T) {
 	}
 	if evalResp.Version != 3 || !evalResp.Flags["new_checkout"].Enabled || evalResp.Flags["new_checkout"].Reason != ff.ReasonOverride {
 		t.Fatalf("unexpected public eval: %+v", evalResp)
+	}
+
+	// Server stamps UpdatedBy/UpdatedAt even when client supplies spoofed values (L1),
+	// and stale baseVersion returns ErrConflict BEFORE transition validation (H5).
+	spoofTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	doc, _, err = svc.PutDocument(ctx, orgA, prod.ID, []ff.Flag{{
+		Key:             "holdout_guard",
+		Status:          ff.StatusRunning,
+		Percentage:      30,
+		HoldoutRequired: true,
+		UpdatedBy:       "usr_spoofed",
+		UpdatedAt:       spoofTime,
+	}}, 3, "usr_admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Flags[0].UpdatedBy != "usr_admin" || !doc.Flags[0].UpdatedAt.After(spoofTime) {
+		t.Fatalf("attribution not server-stamped: %+v", doc.Flags[0])
+	}
+	// Stale baseVersion=3 with a forbidden holdout removal must return ErrConflict (409), not validation error.
+	if _, _, err := svc.PutDocument(ctx, orgA, prod.ID, []ff.Flag{}, 3, "usr_admin"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("stale CAS write got %v, want core.ErrConflict", err)
 	}
 }

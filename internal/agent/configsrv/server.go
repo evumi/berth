@@ -173,7 +173,7 @@ func New(cfg Config) *Server {
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
 		netGWs: map[string][]string{}, failed: map[string]string{}, notReady: map[string]time.Time{}, kvListeners: map[string]net.Listener{}, kvReadListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
 		otelGRPCListeners: map[string]*listener{},
-		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
+		dbListeners:       map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
 		s3Listeners: map[string]*s3Listener{}, s3Conns: map[string]map[*s3Session]struct{}{}, s3h: map[string]*s3Health{}, s3counts: map[string]map[string]*s3Counter{},
 		wakeCh: make(chan struct{}, 1)}
 	if cfg.OtelGRPCPort > 0 {
@@ -264,7 +264,11 @@ func validate(e *agentpb.EnvConfig) error {
 	if configdoc.Digest(e.GetDocument()) != e.GetDigest() {
 		return fmt.Errorf("config: environment %s: digest does not match the document", e.GetEnvId())
 	}
-	if len(e.GetFlagsDocument()) > 0 {
+	if len(e.GetFlagsDocument()) == 0 {
+		if e.GetFlagsVersion() != 0 || e.GetFlagsDigest() != "" {
+			return fmt.Errorf("config: environment %s: flags version/digest set with empty document", e.GetEnvId())
+		}
+	} else {
 		if len(e.GetFlagsDocument()) > flags.MaxDocumentBytes {
 			return fmt.Errorf("config: environment %s: flags document too large", e.GetEnvId())
 		}
@@ -337,14 +341,16 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	for _, u := range req.GetUpsert() {
 		fdoc := u.GetFlagsDocument()
 		fdig := u.GetFlagsDigest()
+		fver := u.GetFlagsVersion()
 		if len(fdoc) == 0 {
 			fdoc = flags.Empty
 			fdig = flags.Digest(flags.Empty)
+			fver = 0
 		}
 		ne := &entry{
 			network:   u.GetNetwork(),
 			snap:      configdoc.Snapshot{Version: u.GetVersion(), Digest: u.GetDigest(), Doc: append([]byte(nil), u.GetDocument()...)},
-			flagsSnap: flags.Snapshot{Version: u.GetFlagsVersion(), Digest: fdig, Doc: append([]byte(nil), fdoc...)},
+			flagsSnap: flags.Snapshot{Version: fver, Digest: fdig, Doc: append([]byte(nil), fdoc...)},
 		}
 		for _, t := range u.GetTokens() {
 			th := tokenHash{sum: append([]byte(nil), t.GetSha256()...)}

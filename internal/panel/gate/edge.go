@@ -39,6 +39,7 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		PowKey:             powKey,
 		PrevPowKey:         prevPowKey,
 		NextPowKey:         nextPowKey,
+		FlagsKey:           g.flagsCookieKey(),
 		Hosts:              map[string]routing.EdgeHost{},
 	}
 	type envKey struct{ org, id string }
@@ -127,7 +128,10 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		if !ok {
 			if fd, ferr := os.FlagDocument(ctx, d.EnvironmentID); ferr == nil {
 				if parsed, perr := flags.Parse(fd.Document); perr == nil {
-					if payload, merr := flags.MarshalEdgePayload(fd.Version, fd.Digest, parsed); merr == nil {
+					payload, merr := flags.MarshalEdgePayload(parsed)
+					if merr != nil {
+						g.c.Log.Warn("edge feature flags payload skipped", "org", d.OrgID, "env", d.EnvironmentID, "err", merr)
+					} else {
 						flagsJSON = payload
 					}
 				}

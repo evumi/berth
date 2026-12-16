@@ -109,7 +109,7 @@ func (s *server) flagEnv(w http.ResponseWriter, r *http.Request) (*core.Environm
 		return nil, false
 	}
 	e, err := os.Environment(r.Context(), chi.URLParam(r, "env"))
-	if err == nil && (e.ProjectID != p.ID || e.Status == core.EnvDeleted) {
+	if err == nil && (e.ProjectID != p.ID || e.Status.RemovesData()) {
 		err = notFound("environment")
 	}
 	if err == nil && s.d.ProjectFlags == nil {
@@ -346,6 +346,11 @@ func (s *server) evaluateProjectFlags(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if ok, wait := s.flagsEvalLimiter.allow("user:"+s.user(r).ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(wait.Seconds()))))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many feature flag evaluations"})
+		return
+	}
 	var req struct {
 		Subject    string            `json:"subject"`
 		Subjects   []string          `json:"subjects"`
@@ -353,18 +358,23 @@ func (s *server) evaluateProjectFlags(w http.ResponseWriter, r *http.Request) {
 		Attributes map[string]string `json:"attributes"`
 		Keys       []string          `json:"keys"`
 	}
-	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+	if err := decode(w, r, &req, ff.MaxEvalBodyBytes); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	ver, dig, res, err := s.d.ProjectFlags.Evaluate(r.Context(), e.OrgID, e.ID, ff.EvalContext{
+	evalCtx := ff.EvalContext{
 		Subject:    req.Subject,
 		Subjects:   req.Subjects,
 		Internal:   req.Internal,
 		Attributes: req.Attributes,
-	}, req.Keys)
+	}
+	if err := ff.ValidateEvalInput(evalCtx, req.Keys); err != nil {
+		s.writeError(w, r, flagWriteError(err))
+		return
+	}
+	ver, dig, res, err := s.d.ProjectFlags.Evaluate(r.Context(), e.OrgID, e.ID, evalCtx, req.Keys)
 	if err != nil {
-		s.writeError(w, r, err)
+		s.writeError(w, r, flagWriteError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": ver, "digest": dig, "flags": res})
@@ -466,6 +476,15 @@ func (s *server) rollbackProjectFlags(w http.ResponseWriter, r *http.Request) {
 
 // ---- Org effective platform flags (for authenticated org members) ----
 
+// orgMemberFlagResult strips internal evaluation diagnostics (reason, rule_id) and disabled
+// flags for non-platform-admin callers so unreleased/off platform flags are never enumerated.
+type orgMemberFlagResult struct {
+	Key     string          `json:"key"`
+	Enabled bool            `json:"enabled"`
+	Variant string          `json:"variant"`
+	Value   json.RawMessage `json:"value,omitempty"`
+}
+
 func (s *server) getOrgEffectiveFeatureFlags(w http.ResponseWriter, r *http.Request) {
 	if s.d.PlatformFlags == nil {
 		s.writeError(w, r, unavailable("platform feature flags"))
@@ -481,10 +500,29 @@ func (s *server) getOrgEffectiveFeatureFlags(w http.ResponseWriter, r *http.Requ
 	if enabled == nil {
 		enabled = []string{}
 	}
+	if isInternal {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"org_id":        orgID,
+			"feature_flags": enabled,
+			"flags":         res,
+		})
+		return
+	}
+	filtered := make(map[string]orgMemberFlagResult, len(enabled))
+	for _, k := range enabled {
+		if r, ok := res[k]; ok && r.Enabled {
+			filtered[k] = orgMemberFlagResult{
+				Key:     r.Key,
+				Enabled: true,
+				Variant: r.Variant,
+				Value:   r.Value,
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"org_id":        orgID,
 		"feature_flags": enabled,
-		"flags":         res,
+		"flags":         filtered,
 	})
 }
 
@@ -531,6 +569,10 @@ func (s *server) createPlatformFeatureFlag(w http.ResponseWriter, r *http.Reques
 	}
 	v, err := s.d.PlatformFlags.Create(r.Context(), in, s.user(r).ID)
 	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeConflict, Field: "key", Message: "a platform feature flag with this key already exists"})
+			return
+		}
 		s.writeError(w, r, flagWriteError(err))
 		return
 	}

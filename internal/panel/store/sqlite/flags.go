@@ -288,15 +288,23 @@ func (s *systemStore) PutPlatformFeatureFlag(ctx context.Context, f *store.Platf
 }
 
 func (s *systemStore) DeletePlatformFeatureFlag(ctx context.Context, key string) error {
-	res, err := s.d.q.ExecContext(ctx, `DELETE FROM platform_feature_flags WHERE flag_key = ?`, key)
-	if err != nil {
-		return mapErr(err, "platform feature flag")
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("platform feature flag: %w", core.ErrNotFound)
-	}
-	return nil
+	return s.d.Tx(ctx, func(st store.Store) error {
+		tx := st.(*DB)
+		res, err := tx.q.ExecContext(ctx, `DELETE FROM platform_feature_flags WHERE flag_key = ?`, key)
+		if err != nil {
+			return mapErr(err, "platform feature flag")
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return fmt.Errorf("platform feature flag: %w", core.ErrNotFound)
+		}
+		// Clean up org assignments atomically so deleting a disabled flag never resurrects it
+		// as an unmanaged custom slug.
+		if _, err := tx.q.ExecContext(ctx, `DELETE FROM org_feature_flags WHERE flag_key = ?`, key); err != nil {
+			return mapErr(err, "org feature flags")
+		}
+		return nil
+	})
 }
 
 func (s *systemStore) CountOrgFeatureFlags(ctx context.Context) (map[string]int, error) {
@@ -390,7 +398,9 @@ func (s *systemStore) ReplaceOrgFeatureFlags(ctx context.Context, orgID string, 
 }
 
 func (s *systemStore) SetOrgFeatureFlag(ctx context.Context, f store.OrgFeatureFlag) error {
-	if strings.TrimSpace(f.OrgID) == "" || strings.TrimSpace(f.Key) == "" {
+	orgID := strings.TrimSpace(f.OrgID)
+	key := strings.TrimSpace(f.Key)
+	if orgID == "" || key == "" {
 		return fmt.Errorf("org feature flag: org_id and key required: %w", core.ErrInvalid)
 	}
 	v := strings.TrimSpace(f.Variant)
@@ -404,7 +414,7 @@ func (s *systemStore) SetOrgFeatureFlag(ctx context.Context, f store.OrgFeatureF
 	_, err := s.d.q.ExecContext(ctx, `INSERT INTO org_feature_flags(org_id, flag_key, variant, updated_at, updated_by)
 		VALUES (?,?,?,?,?)
 		ON CONFLICT(org_id, flag_key) DO UPDATE SET variant = excluded.variant, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
-		f.OrgID, f.Key, v, ts(at), f.UpdatedBy)
+		orgID, key, v, ts(at), f.UpdatedBy)
 	return mapErr(err, "org feature flag")
 }
 

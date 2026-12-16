@@ -59,10 +59,11 @@ type Config struct {
 
 // Gate implements the authorize endpoint, share link signing and routing's EdgeSource.
 type Gate struct {
-	c       Config
-	saltMu  sync.Mutex
-	salts   map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
-	powKeys map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + yesterday, memory only)
+	c         Config
+	saltMu    sync.Mutex
+	salts     map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
+	powKeys   map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + yesterday, memory only)
+	ephemFlag []byte            // fallback HMAC key when Keys is nil (tests)
 }
 
 // visitorSalts returns the current and next UTC days' random 32-byte keys, kept strictly in
@@ -124,6 +125,21 @@ func (g *Gate) attackModeKeys() (cur, prev, next []byte) {
 		return append([]byte(nil), buf...)
 	}
 	return ensure(today), ensure(yesterday), ensure(tomorrow)
+}
+
+// flagsCookieKey returns a persistent 32-byte HMAC key shared across all ingress nodes for
+// signing Berth Edge /_berth/flags sticky visitor cookies.
+func (g *Gate) flagsCookieKey() []byte {
+	if k := g.c.Keys.DeriveHMACKey("berth-edge-flags-cookie-v1"); len(k) == 32 {
+		return k
+	}
+	g.saltMu.Lock()
+	defer g.saltMu.Unlock()
+	if len(g.ephemFlag) != 32 {
+		g.ephemFlag = make([]byte, 32)
+		_, _ = rand.Read(g.ephemFlag)
+	}
+	return append([]byte(nil), g.ephemFlag...)
 }
 
 // New returns a Gate.

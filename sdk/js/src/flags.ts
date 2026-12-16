@@ -269,7 +269,8 @@ export function evaluateFlag<T = unknown>(flag: Flag, ctx: EvalContext = {}): Fl
   for (const r of flag.rules ?? []) {
     if (!matchRule(r, ctx.attributes)) continue;
     if (typeof r.percentage === 'number') {
-      const threshold = Math.round(roundPercentage(r.percentage) * 100);
+      const pct = Number.isFinite(r.percentage) ? r.percentage : 0;
+      const threshold = Math.round(roundPercentage(pct) * 100);
       if (threshold <= 0) return makeResult(flag, 'control', 'rule', r.id) as FlagResult<T>;
       if (threshold < 10000) {
         if (!subject) return makeResult(flag, 'control', 'default', r.id) as FlagResult<T>;
@@ -285,7 +286,9 @@ export function evaluateFlag<T = unknown>(flag: Flag, ctx: EvalContext = {}): Fl
     return makeResult(flag, pickArm(flag.salt, flag.key, subject, flag.variants), 'rule', r.id) as FlagResult<T>;
   }
 
-  const threshold = Math.round(roundPercentage(flag.percentage ?? 0) * 100);
+  const rawPct = flag.percentage ?? 0;
+  const pct = Number.isFinite(rawPct) ? rawPct : 0;
+  const threshold = Math.round(roundPercentage(pct) * 100);
   if (threshold <= 0) return makeResult(flag, 'control', 'rollout') as FlagResult<T>;
   const hasVariants = Boolean(flag.variants && Object.keys(flag.variants).length > 0);
   if (threshold >= 10000 && !hasVariants) return makeResult(flag, 'treatment', 'rollout') as FlagResult<T>;
@@ -337,6 +340,7 @@ class FlagsClientImpl implements FlagsClient {
   private readonly baseMs: number;
   private readonly maxMs: number;
   private doc?: FlagsDocument;
+  private rawBody = '';
   private etag = '';
   private ver = 0;
   private ready?: Promise<void>;
@@ -368,7 +372,9 @@ class FlagsClientImpl implements FlagsClient {
   }
 
   private async req(url: string, headers: Record<string, string>, timeoutMs: number, longPoll: boolean): Promise<HttpResponse> {
-    if (this.opts.fetch || !isNode || !longPoll) return viaFetch(this.opts.fetch ?? fetch, url, headers, timeoutMs, this.abort.signal);
+    if (this.opts.fetch || !isNode || !longPoll) {
+      return viaFetch(this.opts.fetch ?? ((u, i) => fetch(u, i)), url, headers, timeoutMs, this.abort.signal);
+    }
     return viaNodeHttp(url, headers, timeoutMs, this.abort.signal);
   }
 
@@ -390,8 +396,9 @@ class FlagsClientImpl implements FlagsClient {
       throw new BerthConfigError('invalid_response', 'flags response must contain a flags array', { status: 200 });
     }
     const nextEtag = res.header('etag') ?? '';
-    const changed = this.doc === undefined || nextEtag !== this.etag;
+    const changed = this.doc === undefined || (nextEtag !== '' ? nextEtag !== this.etag : res.body !== this.rawBody);
     this.doc = parsed as FlagsDocument;
+    this.rawBody = res.body;
     this.etag = nextEtag;
     const v = Number(res.header('berth-flags-version'));
     this.ver = Number.isFinite(v) ? v : 0;
@@ -399,6 +406,7 @@ class FlagsClientImpl implements FlagsClient {
   }
 
   private async ensure(): Promise<FlagsDocument> {
+    if (this.closed) throw new BerthConfigError('closed', 'berth flags: client is closed');
     if (this.doc !== undefined) return this.doc;
     if (!this.ready) {
       this.ready = this.load().catch((e) => {
@@ -407,6 +415,7 @@ class FlagsClientImpl implements FlagsClient {
       });
     }
     await this.ready;
+    if (this.closed) throw new BerthConfigError('closed', 'berth flags: client is closed');
     return this.doc!;
   }
 
@@ -457,7 +466,7 @@ class FlagsClientImpl implements FlagsClient {
         const changed = await this.fetchOnce(true);
         delay = this.baseMs;
         if (changed && this.doc) {
-          for (const cb of this.subs) {
+          for (const cb of [...this.subs]) {
             try {
               cb(structuredClone(this.doc));
             } catch (e) {
@@ -470,7 +479,8 @@ class FlagsClientImpl implements FlagsClient {
         if (this.closed) return;
         const err = e instanceof BerthConfigError ? e : new BerthConfigError('network', String(e), { cause: e });
         this.report(err);
-        const waitMs = err.retryAfterMs !== undefined ? err.retryAfterMs : Math.round(delay * (0.5 + Math.random()));
+        const waitMs =
+          err.retryAfterMs !== undefined ? Math.min(err.retryAfterMs, 300_000) : Math.round(delay * (0.5 + Math.random()));
         delay = Math.min(this.maxMs, delay * 2);
         await this.sleep(waitMs);
       }

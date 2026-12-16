@@ -1020,7 +1020,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
 				}
 				h.Redirects = edgeRedirectsPB(eh.Redirects)
-				if len(eh.FlagsJSON) > 0 {
+				if !waiting && len(eh.FlagsJSON) > 0 {
 					h.FlagsJson = eh.FlagsJSON
 				}
 			}

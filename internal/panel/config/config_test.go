@@ -385,5 +385,21 @@ func TestOrgQuota(t *testing.T) {
 	}
 }
 
+func TestBatchesIncludeFlagsDocument(t *testing.T) {
+	s := &Syncer{BatchBytes: 1024}
+	ups := []*agentpb.EnvConfig{
+		{EnvId: "env_1", Document: make([]byte, 400), FlagsDocument: make([]byte, 400)},
+		{EnvId: "env_2", Document: make([]byte, 400), FlagsDocument: make([]byte, 400)},
+		{EnvId: "env_3", Document: make([]byte, 100), FlagsDocument: make([]byte, 100)},
+	}
+	got := s.batches(ups)
+	if len(got) != 2 {
+		t.Fatalf("batches count = %d, want 2 (first 800B, second 800B+200B)", len(got))
+	}
+	if len(got[0].Upsert) != 1 || len(got[1].Upsert) != 2 {
+		t.Fatalf("unexpected batch sizes: [%d, %d]", len(got[0].Upsert), len(got[1].Upsert))
+	}
+}
+
 // Connected: every node of this fake is connected (what an Agents without the method meant before).
 func (*fakeSender) Connected(string) bool { return true }

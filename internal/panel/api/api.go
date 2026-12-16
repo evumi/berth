@@ -352,6 +352,8 @@ type server struct {
 	sandboxWSCfg atomic.Pointer[sandboxWSConfig]
 	// demoLoginIPs bounds POST /auth/demo-login per client IP without cross-visitor email lockouts.
 	demoLoginIPs *auth.Limiter
+	// flagsEvalLimiter bounds POST .../flags/evaluate per user (flags.go).
+	flagsEvalLimiter revealLimiter
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -442,6 +444,7 @@ func newServer(d Deps) *server {
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
 	s.archiveExports = revealLimiter{limit: 20, window: time.Minute}
 	s.duckQueries = revealLimiter{limit: 20, window: time.Minute}
+	s.flagsEvalLimiter = revealLimiter{limit: 120, window: time.Minute}
 	s.archiveSem = make(chan struct{}, 4)
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
 	s.staticReads = revealLimiter{limit: 60, window: time.Minute}
@@ -526,8 +529,8 @@ func (s *server) routes() http.Handler {
 	r.Get(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
 	r.Post(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
 	r.Patch(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
-	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)                 // public; authenticated by Authorization: Bearer bdh_...
-	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)         // public; authenticated by bdh_... path token
+	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)         // public; authenticated by Authorization: Bearer bdh_...
+	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook) // public; authenticated by bdh_... path token
 	// Public Sentry SDK-compatible ingestion endpoints (authenticated by X-Sentry-Auth / sentry_key + project_num).
 	r.Options(apiPrefix+"/sentry/api/{project_num}/envelope", s.optionsSentryIngest)
 	r.Options(apiPrefix+"/sentry/api/{project_num}/envelope/", s.optionsSentryIngest)
@@ -789,7 +792,7 @@ func (s *server) routes() http.Handler {
 				projAdmin := s.requireProjectAdmin
 				r.Get("/", s.getOrg)
 				r.Get("/quota", s.orgQuota)
-				r.Get("/feature-flags", s.getOrgEffectiveFeatureFlags)
+				r.With(orgWide).Get("/feature-flags", s.getOrgEffectiveFeatureFlags)
 				r.With(owner).Patch("/", s.patchOrg)
 				r.With(orgWide).Get("/members", s.listMembers)
 				r.With(owner).Get("/invitations", s.listInvitations)

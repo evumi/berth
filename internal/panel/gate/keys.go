@@ -2,7 +2,9 @@ package gate
 
 import (
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -98,6 +100,22 @@ func (k *KeyRing) PublicKeys() [][]byte {
 		out = append(out, append([]byte(nil), k.prev...))
 	}
 	return out
+}
+
+// DeriveHMACKey deterministically derives a 32-byte HMAC key from the current signing key seed
+// scoped to purpose. Returns nil if the key ring has no signing key.
+func (k *KeyRing) DeriveHMACKey(purpose string) []byte {
+	if k == nil {
+		return nil
+	}
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	if len(k.cur) != ed25519.PrivateKeySize {
+		return nil
+	}
+	mac := hmac.New(sha256.New, k.cur.Seed())
+	_, _ = mac.Write([]byte(purpose))
+	return mac.Sum(nil)
 }
 
 func writeFile(dir, name string, b []byte) error {

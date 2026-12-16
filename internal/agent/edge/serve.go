@@ -1083,11 +1083,11 @@ func forwarded(in, out *http.Request) {
 	}
 }
 
-// isBerthCookie: the gate, share, bind, retry, pow and state cookies, plain or __Host-.
+// isBerthCookie: the gate, share, bind, retry, pow, flags and state cookies, plain or __Host-.
 func isBerthCookie(name string) bool {
 	n := strings.TrimPrefix(name, hostPrefix)
 	switch n {
-	case gateBase, shareBase, sandboxBase, bindBase, retryBase, powBase, "berth_gate_state":
+	case gateBase, shareBase, sandboxBase, bindBase, retryBase, powBase, flagsCookieBase, "berth_gate_state":
 		return true
 	}
 	return strings.HasPrefix(n, stateBase)

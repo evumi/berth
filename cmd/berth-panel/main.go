@@ -1494,8 +1494,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
-	mux.Handle("/v1/flags", projFlagsSvc.PublicHandler())
-	mux.Handle("/v1/flags/", projFlagsSvc.PublicHandler())
+	flagsPub := projFlagsSvc.PublicHandler()
+	mux.Handle("/v1/flags", flagsPub)
+	mux.Handle("/v1/flags/", flagsPub)
 	// ---- Cloudflare-compatible queue API (project API tokens; docs/API.md) ----
 	mux.Handle(cfcompat.Prefix+"/", apitokens.Handler(&apitokens.Resolver{Store: db, Queues: capMgr, ClientIP: clientIP, Log: log.With("component", "cfqueues")}))
 	// ---- end Cloudflare-compatible queue API ----
