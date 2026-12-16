@@ -310,6 +310,7 @@ type orgRole struct {
 	Role         core.Role            `json:"role"`
 	AccessScope  core.AccessScope     `json:"access_scope"`
 	ProjectRoles map[string]core.Role `json:"project_roles,omitempty"`
+	FeatureFlags []string             `json:"feature_flags,omitempty"`
 }
 
 func (s *server) me(w http.ResponseWriter, r *http.Request) {
@@ -352,11 +353,18 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		var orgFlags []string
+		if s.d.PlatformFlags != nil {
+			if _, enabled, ferr := s.d.PlatformFlags.Effective(r.Context(), orgs[i].ID, platformAdmin); ferr == nil {
+				orgFlags = enabled
+			}
+		}
 		out = append(out, orgRole{
 			Org:          orgs[i],
 			Role:         ms[i].Role,
 			AccessScope:  core.NormalizeAccessScope(ms[i].AccessScope),
 			ProjectRoles: proles,
+			FeatureFlags: orgFlags,
 		})
 	}
 	// base_domain and public_ip let the UI preview generated hostnames (GeneratedHostname).

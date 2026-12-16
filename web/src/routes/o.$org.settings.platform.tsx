@@ -24,6 +24,7 @@ import { PlatformPublicPortsSection } from '@/components/public-ports'
 import { PlatformSandboxSettingsSection } from '@/components/sandbox-platform-settings'
 import { PlatformTelemetrySettingsSection } from '@/components/platform-telemetry-settings'
 import { PlatformDemoSettingsSection } from '@/components/platform-demo-settings'
+import { PlatformFeatureFlagsSection } from '@/components/platform-feature-flags'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
 interface PlatformSearch {
@@ -101,6 +102,7 @@ function PlatformSections() {
       {section === 'sandboxes' && <PlatformSandboxSettingsSection />}
       {section === 'telemetry' && <PlatformTelemetrySettingsSection />}
       {section === 'demo' && <PlatformDemoSettingsSection />}
+      {section === 'featureFlags' && <PlatformFeatureFlagsSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>
           <HTTPSSettings key={section} scope="platform" org={org} canWrite section={section} />

@@ -350,6 +350,8 @@ message Hello {
   bool dedicated_ci_runner = 471;
   // Enforces EdgeHost.attack_mode_json (zero-dependency WASM SHA-256 Proof-of-Work challenge gate).
   bool edge_pow = 472;
+  // Serves /v1/flags on the environment config listener and /_berth/flags on Berth Edge.
+  bool feature_flags = 473;
 }
 
 message RunningJob {
@@ -1879,6 +1881,9 @@ message EdgeHost {
   bytes attack_mode_json = 21;
   // True when wake routes belong to a Scale-to-Zero service that wakes automatically on HTTP traffic.
   bool auto_wake = 22;
+  // Optional client-exposed feature flag payload JSON (flags.EdgePayload) served via /_berth/flags.
+  // Contains only flags marked client_exposed=true; evaluated in memory at the edge.
+  bytes flags_json = 23;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
   // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -2317,6 +2322,11 @@ message EnvConfig {
   // The project's object storage members for this environment (unset: not enabled, or an agent
   // that did not advertise Hello.s3_gateway). Memory only, like the rest of the cache.
   EnvStorage storage = 220;
+  // The environment's feature-flag ruleset (served at /v1/flags and /v1/flags/evaluate on the
+  // node-local config listener). Empty document means no flags defined yet (or an older panel).
+  int64 flags_version = 230;
+  string flags_digest = 231;
+  bytes flags_document = 232;
 }
 
 // EnvStorage is the backend list of the environment-local S3 gateway. The agent dials only

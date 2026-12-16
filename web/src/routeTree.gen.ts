@@ -61,6 +61,7 @@ import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.p
 import { Route as OOrgProjectsProjectCronRouteImport } from './routes/o.$org.projects.$project.cron'
 import { Route as OOrgProjectsProjectD2RouteImport } from './routes/o.$org.projects.$project.d2'
 import { Route as OOrgProjectsProjectDatabaseRouteImport } from './routes/o.$org.projects.$project.database'
+import { Route as OOrgProjectsProjectFlagsRouteImport } from './routes/o.$org.projects.$project.flags'
 import { Route as OOrgProjectsProjectFunctionsRouteImport } from './routes/o.$org.projects.$project.functions'
 import { Route as OOrgProjectsProjectKvRouteImport } from './routes/o.$org.projects.$project.kv'
 import { Route as OOrgProjectsProjectNewRouteImport } from './routes/o.$org.projects.$project.new'
@@ -363,6 +364,12 @@ const OOrgProjectsProjectDatabaseRoute =
     path: '/projects/$project/database',
     getParentRoute: () => OOrgRoute,
   } as any)
+const OOrgProjectsProjectFlagsRoute =
+  OOrgProjectsProjectFlagsRouteImport.update({
+    id: '/projects/$project/flags',
+    path: '/projects/$project/flags',
+    getParentRoute: () => OOrgRoute,
+  } as any)
 const OOrgProjectsProjectFunctionsRoute =
   OOrgProjectsProjectFunctionsRouteImport.update({
     id: '/projects/$project/functions',
@@ -608,6 +615,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
   '/o/$org/projects/$project/d2': typeof OOrgProjectsProjectD2Route
   '/o/$org/projects/$project/database': typeof OOrgProjectsProjectDatabaseRoute
+  '/o/$org/projects/$project/flags': typeof OOrgProjectsProjectFlagsRoute
   '/o/$org/projects/$project/functions': typeof OOrgProjectsProjectFunctionsRoute
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
@@ -691,6 +699,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
   '/o/$org/projects/$project/d2': typeof OOrgProjectsProjectD2Route
   '/o/$org/projects/$project/database': typeof OOrgProjectsProjectDatabaseRoute
+  '/o/$org/projects/$project/flags': typeof OOrgProjectsProjectFlagsRoute
   '/o/$org/projects/$project/functions': typeof OOrgProjectsProjectFunctionsRoute
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
@@ -778,6 +787,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
   '/o/$org/projects/$project/d2': typeof OOrgProjectsProjectD2Route
   '/o/$org/projects/$project/database': typeof OOrgProjectsProjectDatabaseRoute
+  '/o/$org/projects/$project/flags': typeof OOrgProjectsProjectFlagsRoute
   '/o/$org/projects/$project/functions': typeof OOrgProjectsProjectFunctionsRoute
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
@@ -867,6 +877,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/cron'
     | '/o/$org/projects/$project/d2'
     | '/o/$org/projects/$project/database'
+    | '/o/$org/projects/$project/flags'
     | '/o/$org/projects/$project/functions'
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
@@ -950,6 +961,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/cron'
     | '/o/$org/projects/$project/d2'
     | '/o/$org/projects/$project/database'
+    | '/o/$org/projects/$project/flags'
     | '/o/$org/projects/$project/functions'
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
@@ -1036,6 +1048,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/cron'
     | '/o/$org/projects/$project/d2'
     | '/o/$org/projects/$project/database'
+    | '/o/$org/projects/$project/flags'
     | '/o/$org/projects/$project/functions'
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
@@ -1454,6 +1467,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectDatabaseRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/projects/$project/flags': {
+      id: '/o/$org/projects/$project/flags'
+      path: '/projects/$project/flags'
+      fullPath: '/o/$org/projects/$project/flags'
+      preLoaderRoute: typeof OOrgProjectsProjectFlagsRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/projects/$project/functions': {
       id: '/o/$org/projects/$project/functions'
       path: '/projects/$project/functions'
@@ -1844,6 +1864,7 @@ interface OOrgRouteChildren {
   OOrgProjectsProjectCronRoute: typeof OOrgProjectsProjectCronRoute
   OOrgProjectsProjectD2Route: typeof OOrgProjectsProjectD2Route
   OOrgProjectsProjectDatabaseRoute: typeof OOrgProjectsProjectDatabaseRoute
+  OOrgProjectsProjectFlagsRoute: typeof OOrgProjectsProjectFlagsRoute
   OOrgProjectsProjectFunctionsRoute: typeof OOrgProjectsProjectFunctionsRoute
   OOrgProjectsProjectKvRoute: typeof OOrgProjectsProjectKvRoute
   OOrgProjectsProjectNewRoute: typeof OOrgProjectsProjectNewRoute
@@ -1878,6 +1899,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgProjectsProjectCronRoute: OOrgProjectsProjectCronRoute,
   OOrgProjectsProjectD2Route: OOrgProjectsProjectD2Route,
   OOrgProjectsProjectDatabaseRoute: OOrgProjectsProjectDatabaseRoute,
+  OOrgProjectsProjectFlagsRoute: OOrgProjectsProjectFlagsRoute,
   OOrgProjectsProjectFunctionsRoute: OOrgProjectsProjectFunctionsRoute,
   OOrgProjectsProjectKvRoute: OOrgProjectsProjectKvRoute,
   OOrgProjectsProjectNewRoute: OOrgProjectsProjectNewRoute,

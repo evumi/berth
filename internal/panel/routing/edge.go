@@ -74,6 +74,7 @@ type EdgeHost struct {
 	CacheOff    bool // the service turned the response cache off
 	Deployment  *agentpb.EdgeDeployment
 	Redirects   []core.EdgeRedirect
+	FlagsJSON   []byte // compact client-exposed flags.EdgePayload JSON for /_berth/flags
 }
 
 // StorageSource says which bucket domains are public right now and how their edge storage

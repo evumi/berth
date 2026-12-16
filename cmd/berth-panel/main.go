@@ -49,6 +49,7 @@ import (
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/edgecache"
 	"github.com/evumi/berth/internal/panel/edgelogs"
+	panelflags "github.com/evumi/berth/internal/panel/flags"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/georouting"
 	"github.com/evumi/berth/internal/panel/ghoidc"
@@ -876,6 +877,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- project config (ARCHITECTURE "Config") ----
 	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}
 	cfgSvc := &projconfig.Service{Store: db, Box: box, Pusher: cfgSync, Log: log.With("component", "config")}
+	projFlagsSvc := &panelflags.ProjectService{Store: db, Pusher: cfgSync, Routes: router}
+	platFlagsSvc := &panelflags.PlatformService{Store: db}
+	cfgSync.Flags = projFlagsSvc
 	// ---- end project config ----
 	// ---- project capabilities and Valkey (ARCHITECTURE "Project capabilities and Valkey") ----
 	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, MessagesPerDay: perDay(c.queuePerDay),
@@ -1319,7 +1323,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		DefaultIdleHours: c.gh.previewIdleHours, DefaultMaxPreviews: c.gh.maxPreviews,
 		Log: log.With("component", "previews"),
 	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
-		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, queues: capMgr, storage: storageMgr, cron: cronMgr},
+		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, flags: projFlagsSvc, queues: capMgr, storage: storageMgr, cron: cronMgr},
 		ReleaseFrozen: releaseFrozen(data.notify, log)})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
 	gitHook := &gitconn.Webhook{M: gitConns, Handler: prev}
@@ -1444,6 +1448,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PublicPortCaps:        reg,
 		Credentials:           box,
 		Config:                cfgSvc,
+		ProjectFlags:          projFlagsSvc,
+		PlatformFlags:         platFlagsSvc,
 		Updates:               updMgr,
 		PanelURL:              pu,
 		PanelDomain:           pd,
@@ -1488,6 +1494,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
+	mux.Handle("/v1/flags", projFlagsSvc.PublicHandler())
+	mux.Handle("/v1/flags/", projFlagsSvc.PublicHandler())
 	// ---- Cloudflare-compatible queue API (project API tokens; docs/API.md) ----
 	mux.Handle(cfcompat.Prefix+"/", apitokens.Handler(&apitokens.Resolver{Store: db, Queues: capMgr, ClientIP: clientIP, Log: log.With("component", "cfqueues")}))
 	// ---- end Cloudflare-compatible queue API ----

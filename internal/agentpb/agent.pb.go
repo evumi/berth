@@ -1285,7 +1285,9 @@ type Hello struct {
 	EphemeralRunner   bool `protobuf:"varint,470,opt,name=ephemeral_runner,json=ephemeralRunner,proto3" json:"ephemeral_runner,omitempty"`
 	DedicatedCiRunner bool `protobuf:"varint,471,opt,name=dedicated_ci_runner,json=dedicatedCiRunner,proto3" json:"dedicated_ci_runner,omitempty"`
 	// Enforces EdgeHost.attack_mode_json (zero-dependency WASM SHA-256 Proof-of-Work challenge gate).
-	EdgePow       bool `protobuf:"varint,472,opt,name=edge_pow,json=edgePow,proto3" json:"edge_pow,omitempty"`
+	EdgePow bool `protobuf:"varint,472,opt,name=edge_pow,json=edgePow,proto3" json:"edge_pow,omitempty"`
+	// Serves /v1/flags on the environment config listener and /_berth/flags on Berth Edge.
+	FeatureFlags  bool `protobuf:"varint,473,opt,name=feature_flags,json=featureFlags,proto3" json:"feature_flags,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1960,6 +1962,13 @@ func (x *Hello) GetDedicatedCiRunner() bool {
 func (x *Hello) GetEdgePow() bool {
 	if x != nil {
 		return x.EdgePow
+	}
+	return false
+}
+
+func (x *Hello) GetFeatureFlags() bool {
+	if x != nil {
+		return x.FeatureFlags
 	}
 	return false
 }
@@ -13389,6 +13398,9 @@ type EdgeHost struct {
 	AttackModeJson []byte `protobuf:"bytes,21,opt,name=attack_mode_json,json=attackModeJson,proto3" json:"attack_mode_json,omitempty"`
 	// True when wake routes belong to a Scale-to-Zero service that wakes automatically on HTTP traffic.
 	AutoWake bool `protobuf:"varint,22,opt,name=auto_wake,json=autoWake,proto3" json:"auto_wake,omitempty"`
+	// Optional client-exposed feature flag payload JSON (flags.EdgePayload) served via /_berth/flags.
+	// Contains only flags marked client_exposed=true; evaluated in memory at the edge.
+	FlagsJson []byte `protobuf:"bytes,23,opt,name=flags_json,json=flagsJson,proto3" json:"flags_json,omitempty"`
 	// Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
 	OtelRumJson []byte `protobuf:"bytes,18,opt,name=otel_rum_json,json=otelRumJson,proto3" json:"otel_rum_json,omitempty"`
 	// Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
@@ -13576,6 +13588,13 @@ func (x *EdgeHost) GetAutoWake() bool {
 		return x.AutoWake
 	}
 	return false
+}
+
+func (x *EdgeHost) GetFlagsJson() []byte {
+	if x != nil {
+		return x.FlagsJson
+	}
+	return nil
 }
 
 func (x *EdgeHost) GetOtelRumJson() []byte {
@@ -16697,7 +16716,12 @@ type EnvConfig struct {
 	Databases []*EnvDatabase `protobuf:"bytes,12,rep,name=databases,proto3" json:"databases,omitempty"`
 	// The project's object storage members for this environment (unset: not enabled, or an agent
 	// that did not advertise Hello.s3_gateway). Memory only, like the rest of the cache.
-	Storage       *EnvStorage `protobuf:"bytes,220,opt,name=storage,proto3" json:"storage,omitempty"`
+	Storage *EnvStorage `protobuf:"bytes,220,opt,name=storage,proto3" json:"storage,omitempty"`
+	// The environment's feature-flag ruleset (served at /v1/flags and /v1/flags/evaluate on the
+	// node-local config listener). Empty document means no flags defined yet (or an older panel).
+	FlagsVersion  int64  `protobuf:"varint,230,opt,name=flags_version,json=flagsVersion,proto3" json:"flags_version,omitempty"`
+	FlagsDigest   string `protobuf:"bytes,231,opt,name=flags_digest,json=flagsDigest,proto3" json:"flags_digest,omitempty"`
+	FlagsDocument []byte `protobuf:"bytes,232,opt,name=flags_document,json=flagsDocument,proto3" json:"flags_document,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -16819,6 +16843,27 @@ func (x *EnvConfig) GetDatabases() []*EnvDatabase {
 func (x *EnvConfig) GetStorage() *EnvStorage {
 	if x != nil {
 		return x.Storage
+	}
+	return nil
+}
+
+func (x *EnvConfig) GetFlagsVersion() int64 {
+	if x != nil {
+		return x.FlagsVersion
+	}
+	return 0
+}
+
+func (x *EnvConfig) GetFlagsDigest() string {
+	if x != nil {
+		return x.FlagsDigest
+	}
+	return ""
+}
+
+func (x *EnvConfig) GetFlagsDocument() []byte {
+	if x != nil {
+		return x.FlagsDocument
 	}
 	return nil
 }
@@ -24711,7 +24756,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatch\x12S\n" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutputB\x05\n" +
-	"\x03msg\"\xbf\x1d\n" +
+	"\x03msg\"\xe5\x1d\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -24817,7 +24862,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x14instance_diagnostics\x18\xd5\x03 \x01(\bR\x13instanceDiagnostics\x12*\n" +
 	"\x10ephemeral_runner\x18\xd6\x03 \x01(\bR\x0fephemeralRunner\x12/\n" +
 	"\x13dedicated_ci_runner\x18\xd7\x03 \x01(\bR\x11dedicatedCiRunner\x12\x1a\n" +
-	"\bedge_pow\x18\xd8\x03 \x01(\bR\aedgePow\"s\n" +
+	"\bedge_pow\x18\xd8\x03 \x01(\bR\aedgePow\x12$\n" +
+	"\rfeature_flags\x18\xd9\x03 \x01(\bR\ffeatureFlags\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -25889,7 +25935,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tEdgePurge\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x16\n" +
-	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\xec\a\n" +
+	"\x06prefix\x18\x03 \x01(\tR\x06prefix\"\x8b\b\n" +
 	"\bEdgeHost\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x15\n" +
 	"\x06org_id\x18\x02 \x01(\tR\x05orgId\x12\x15\n" +
@@ -25916,7 +25962,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vhealth_host\x18\x14 \x01(\tR\n" +
 	"healthHost\x12(\n" +
 	"\x10attack_mode_json\x18\x15 \x01(\fR\x0eattackModeJson\x12\x1b\n" +
-	"\tauto_wake\x18\x16 \x01(\bR\bautoWake\x12\"\n" +
+	"\tauto_wake\x18\x16 \x01(\bR\bautoWake\x12\x1d\n" +
+	"\n" +
+	"flags_json\x18\x17 \x01(\fR\tflagsJson\x12\"\n" +
 	"\rotel_rum_json\x18\x12 \x01(\fR\votelRumJson\x12:\n" +
 	"\tredirects\x18\x13 \x03(\v2\x1c.berth.agent.v1.EdgeRedirectR\tredirects\x126\n" +
 	"\astorage\x18\xdc\x01 \x01(\v2\x1b.berth.agent.v1.EdgeStorageR\astorage\x123\n" +
@@ -26232,7 +26280,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05prune\x18\x02 \x01(\bR\x05prune\x12 \n" +
 	"\fkeep_env_ids\x18\x03 \x03(\tR\n" +
 	"keepEnvIds\x12$\n" +
-	"\x0eremove_env_ids\x18\x04 \x03(\tR\fremoveEnvIds\"\xec\x03\n" +
+	"\x0eremove_env_ids\x18\x04 \x03(\tR\fremoveEnvIds\"\xde\x04\n" +
 	"\tEnvConfig\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -26248,7 +26296,10 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	" \x01(\v2\x19.berth.agent.v1.EnvQueuesR\x06queues\x12%\n" +
 	"\x02d2\x18\v \x01(\v2\x15.berth.agent.v1.EnvD2R\x02d2\x129\n" +
 	"\tdatabases\x18\f \x03(\v2\x1b.berth.agent.v1.EnvDatabaseR\tdatabases\x125\n" +
-	"\astorage\x18\xdc\x01 \x01(\v2\x1a.berth.agent.v1.EnvStorageR\astorage\"\xe1\x01\n" +
+	"\astorage\x18\xdc\x01 \x01(\v2\x1a.berth.agent.v1.EnvStorageR\astorage\x12$\n" +
+	"\rflags_version\x18\xe6\x01 \x01(\x03R\fflagsVersion\x12\"\n" +
+	"\fflags_digest\x18\xe7\x01 \x01(\tR\vflagsDigest\x12&\n" +
+	"\x0eflags_document\x18\xe8\x01 \x01(\fR\rflagsDocument\"\xe1\x01\n" +
 	"\n" +
 	"EnvStorage\x12:\n" +
 	"\amembers\x18\x01 \x03(\v2 .berth.agent.v1.EnvStorageMemberR\amembers\x12!\n" +

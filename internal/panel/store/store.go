@@ -246,6 +246,8 @@ type SystemStore interface {
 	// PausedServices are the (org, id) pairs of paused services that are not being deleted;
 	// the orchestrator stops whatever still runs of them (a pause a crash interrupted).
 	PausedServices(ctx context.Context) ([][2]string, error)
+	// Platform-wide feature flags managed by platform admins (flags.go).
+	PlatformFlagStore
 }
 
 // DeploymentCursor is a position in a deployment list: the last deployment of the previous
@@ -661,6 +663,8 @@ type OrgStore interface {
 	PitrStore
 	// Project config documents, versions and tokens (config.go).
 	ConfigStore
+	// Project feature flag documents, versions and org platform flag assignments (flags.go).
+	FlagStore
 	// Project capabilities and the project's Valkey (capabilities.go).
 	CapabilityStore
 	ObjectStorageStore

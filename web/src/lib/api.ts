@@ -52,6 +52,18 @@ import type {
   RunnerJobStatus,
   TelemetryPlatformPutInput,
   TelemetryPlatformView,
+  FeatureFlag,
+  FlagEvalResult,
+  OrgEffectiveFeatureFlags,
+  OrgFeatureFlagWithOrg,
+  OrgFlagAssignment,
+  OrgPlatformFlagsView,
+  PlatformFeatureFlag,
+  PlatformFeatureFlagInput,
+  ProjectFlagsDocument,
+  ProjectFlagsEvalResponse,
+  ProjectFlagVersion,
+  ProjectFlagVersionDetail,
 } from './types'
 import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
@@ -945,6 +957,37 @@ export const api = {
     request<ConfigVersionDetail>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/versions/${version}`),
   rollbackConfig: (org: string, project: string, env: string, body: { version: number; base_version: number }) =>
     request<ConfigDocument>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/rollback`, { method: 'POST', body }),
+
+  // Project Feature Flags (per environment)
+  projectFlags: (org: string, project: string, env: string) =>
+    request<ProjectFlagsDocument>(`${envp(org, project, env)}/flags`),
+  putProjectFlags: (org: string, project: string, env: string, body: { flags: FeatureFlag[]; base_version: number }) =>
+    request<ProjectFlagsDocument>(`${envp(org, project, env)}/flags`, { method: 'PUT', body }),
+  upsertProjectFlag: (org: string, project: string, env: string, key: string, body: { flag: FeatureFlag; base_version?: number }) =>
+    request<ProjectFlagsDocument>(`${envp(org, project, env)}/flags/${id(key)}`, { method: 'PUT', body }),
+  deleteProjectFlag: (org: string, project: string, env: string, key: string, baseVersion?: number) =>
+    request<ProjectFlagsDocument>(`${envp(org, project, env)}/flags/${id(key)}`, {
+      method: 'DELETE',
+      query: baseVersion !== undefined ? { base_version: baseVersion } : undefined,
+    }),
+  rotateProjectFlagSalt: (org: string, project: string, env: string, key: string, baseVersion?: number) =>
+    request<ProjectFlagsDocument>(`${envp(org, project, env)}/flags/${id(key)}/rotate-salt`, {
+      method: 'POST',
+      body: baseVersion !== undefined ? { base_version: baseVersion } : {},
+    }),
+  evaluateProjectFlags: (
+    org: string,
+    project: string,
+    env: string,
+    body: { subject?: string; subjects?: string[]; internal?: boolean; attributes?: Record<string, string>; keys?: string[] },
+  ) => request<ProjectFlagsEvalResponse>(`${envp(org, project, env)}/flags/evaluate`, { method: 'POST', body }),
+  projectFlagVersions: (org: string, project: string, env: string, before?: string, limit = 20) =>
+    list<ProjectFlagVersion>(`${envp(org, project, env)}/flags/versions`, { before, limit }),
+  projectFlagVersion: (org: string, project: string, env: string, version: number) =>
+    request<ProjectFlagVersionDetail>(`${envp(org, project, env)}/flags/versions/${version}`),
+  rollbackProjectFlags: (org: string, project: string, env: string, body: { version: number; base_version: number }) =>
+    request<ProjectFlagsDocument>(`${envp(org, project, env)}/flags/rollback`, { method: 'POST', body }),
+  orgFeatureFlags: (org: string) => request<OrgEffectiveFeatureFlags>(`${o(org)}/feature-flags`),
   apiTokens: (org: string, project: string) => list<ApiToken>(`${o(org)}/projects/${id(project)}/api-tokens`),
   /** The secret is returned only here, never again. */
   createApiToken: (
@@ -1146,6 +1189,25 @@ export const api = {
     request<DemoStatus>('/platform/demo', { method: 'PUT', body: { ttl_seconds } }),
   initPlatformDemo: () => request<DemoStatus>('/platform/demo/init', { method: 'POST', body: {} }),
   cleanupPlatformDemo: () => request<DemoSweepReport>('/platform/demo/cleanup', { method: 'POST', body: {} }),
+  platformFeatureFlags: () => list<PlatformFeatureFlag>('/platform/feature-flags'),
+  createPlatformFeatureFlag: (body: PlatformFeatureFlagInput) =>
+    request<PlatformFeatureFlag>('/platform/feature-flags', { method: 'POST', body }),
+  platformFeatureFlag: (key: string) =>
+    request<{ flag: PlatformFeatureFlag; orgs: OrgFeatureFlagWithOrg[] }>(`/platform/feature-flags/${id(key)}`),
+  updatePlatformFeatureFlag: (key: string, body: PlatformFeatureFlagInput) =>
+    request<PlatformFeatureFlag>(`/platform/feature-flags/${id(key)}`, { method: 'PUT', body }),
+  deletePlatformFeatureFlag: (key: string) =>
+    request<void>(`/platform/feature-flags/${id(key)}`, { method: 'DELETE' }),
+  setPlatformFeatureFlagInternalAccess: (key: string, enabled: boolean) =>
+    request<PlatformFeatureFlag>(`/platform/feature-flags/${id(key)}/internal-access`, { method: 'PUT', body: { enabled } }),
+  platformFeatureFlagOrgs: (key: string, limit = 100, offset = 0) =>
+    list<OrgFeatureFlagWithOrg>(`/platform/feature-flags/${id(key)}/orgs`, { limit, offset }),
+  evaluatePlatformFeatureFlag: (key: string, body: { org_id: string; internal?: boolean; attributes?: Record<string, string> }) =>
+    request<FlagEvalResult>(`/platform/feature-flags/${id(key)}/evaluate`, { method: 'POST', body }),
+  platformOrgFeatureFlags: (org: string) =>
+    request<OrgPlatformFlagsView>(`/platform/orgs/${id(org)}/feature-flags`),
+  updatePlatformOrgFeatureFlags: (org: string, body: { flags?: OrgFlagAssignment[]; feature_flags?: string[] }) =>
+    request<OrgPlatformFlagsView>(`/platform/orgs/${id(org)}/feature-flags`, { method: 'PUT', body }),
   platformStaticStorage: () => request<StaticStorageConfigView>('/platform/static-storage'),
   putPlatformStaticStorage: (body: StaticStorageConfigInput) =>
     request<StaticStorageConfigView>('/platform/static-storage', { method: 'PUT', body }),

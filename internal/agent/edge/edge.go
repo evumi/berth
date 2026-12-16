@@ -30,6 +30,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
+	"github.com/evumi/berth/internal/flags"
 	"github.com/evumi/berth/internal/gatetoken"
 	"google.golang.org/protobuf/proto"
 )
@@ -226,6 +227,7 @@ type hostEntry struct {
 	storage       *storageHost            // a public bucket's domain: anonymous, read-only (storage.go)
 	static        *staticHost             // a zero-container static site backed by a .site packfile (static.go)
 	redirects     map[string]redirectRule // normalized exact-path redirect rules (redirects.go)
+	flags         *flags.EdgePayload      // client-exposed feature flags served at /_berth/flags (flags.go)
 }
 
 // clientPolicy is the policy that decides this host's visitor address for everything but the
@@ -459,7 +461,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			c := proto.Clone(h).(*agentpb.EdgeHost)
 			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
 			c.SandboxTokenHash = ""
-			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson = nil, nil, nil, nil, nil, nil
+			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson, c.AttackModeJson, c.FlagsJson = nil, nil, nil, nil, nil, nil, nil
 			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
 			continue
 		}
@@ -509,6 +511,11 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 				s.log.Warn("edge: otel RUM profile rejected; host served without browser RUM", "host", host)
 			} else {
 				e.otelRUM = rp
+			}
+			if fp, err := decodeEdgeFlags(h.GetFlagsJson()); err != nil {
+				s.log.Warn("edge: feature flags payload rejected; host served without edge flags", "host", host, "err", err)
+			} else {
+				e.flags = fp
 			}
 		}
 		if h.GetStatic() != nil {

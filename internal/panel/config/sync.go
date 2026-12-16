@@ -22,6 +22,11 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
+// FlagsSource supplies an environment's feature-flag ruleset (panel/flags.ProjectService).
+type FlagsSource interface {
+	EnvFlags(ctx context.Context, orgID, projectID, envID string) (version int64, digest string, doc []byte, err error)
+}
+
 // KVSource is the kv part of an environment's entry (capabilities.Manager.EnvKV): nil when kv
 // is off for the project.
 type KVSource interface {
@@ -110,6 +115,8 @@ type Syncer struct {
 	Resync      time.Duration
 	PushTimeout time.Duration
 	BatchBytes  int
+	// Flags adds the environment's feature-flag ruleset (panel/flags.ProjectService); nil: none.
+	Flags FlagsSource
 	// KV adds the project KV entry (capabilities.Manager); nil: none.
 	KV KVSource
 	// Queues adds the queues entry (capabilities.Manager); nil: none.
@@ -378,6 +385,16 @@ func (s *Syncer) entry(ctx context.Context, orgID, envID string, n Node) (*agent
 	ec := &agentpb.EnvConfig{OrgId: orgID, ProjectId: e.ProjectID, EnvId: e.ID, Network: "berth-" + strings.ToLower(e.ID),
 		Version: d.Version, Digest: d.Digest, Document: d.Document}
 	fp := []string{d.Digest, strconv.FormatInt(d.Version, 10)}
+	if s.Flags != nil {
+		fv, fd, fdoc, err := s.Flags.EnvFlags(ctx, orgID, e.ProjectID, e.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		ec.FlagsVersion = fv
+		ec.FlagsDigest = fd
+		ec.FlagsDocument = fdoc
+		fp = append(fp, "flags", fd, strconv.FormatInt(fv, 10))
+	}
 	t, err := os.ConfigToken(ctx, envID)
 	switch {
 	case err == nil:

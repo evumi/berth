@@ -283,6 +283,15 @@ POST <路径>   Berth-Source: queue   Berth-Queue: emails   Berth-Signature: t=.
 - 保存时扫描像密钥的值并警告，不拦截：`sk_live_`、`AKIA…`、`ghp_`、`-----BEGIN`、`xoxb-` 等，以及键名像 `*secret*` / `*token*` / `*password*` / `*key*` 的高熵长字符串。警告只给路径，不给值。
 - 审计 `config.update` / `config.rollback` 只记增删改的顶层键名，不记值。
 
+### 4.5 Feature Flags（特性开关与灰度发布）
+
+已实现，与 Config 共用同一条节点同步链路与本地令牌（`BERTH_CONFIG_URL`、`BERTH_CONFIG_TOKEN`），详见 `docs/ARCHITECTURE.md` §18.1 与 `docs/API.md` "Feature flags (Project)" / "Platform feature flags"：
+
+- **项目级特性开关**：按（项目，环境）存储（单环境上限 256 KB，组织合计 2 MB，保留最近 50 个版本并支持回滚；预览创建/fork PR 批准时复制生产快照），支持 0.01% 精度 SHA-256 10,000 桶稳定分桶、多变体权重分流、JSON 变体载荷、主体白名单覆盖、属性定向规则与不可逆对照组保护（`holdout_required`）。
+  - 服务端可通过本地节点代理 `/v1/flags`、`/v1/flags/{key}`、`/v1/flags/evaluate` 读取，或使用 `@evumi/berth-config`（`flags` 客户端）与 `sdk/go`（`NewFlags`）在进程内零网络开销本地求值（跨语言结果由 `sdk/testdata/flag-vectors.json` 锁定一致）。
+  - 标记为 `client_exposed: true` 的开关由 Berth Edge 在应用同源路径 `/_berth/flags` 直接求值并返回结果，自动签发 `HttpOnly` 粘性匿名 Cookie，绝不向浏览器暴露 `salt`、白名单或定向规则。
+- **平台级特性开关**：平台管理员可在「平台设置 → 灰度开关」管理内置与自定义平台开关、按组织比例灰度、控制平台管理员内部预览（严格区分允许内部预览与仅组织契约绑定的开关）及任意组织自定义 slug；各组织生效开关随 `GET /me` 下发。
+
 ## 5. 能力开关与项目 Valkey
 
 已实现。接口见 `docs/API.md` "Project capabilities and KV"，结构见 `docs/ARCHITECTURE.md` §20。

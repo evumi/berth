@@ -13,25 +13,32 @@ import (
 // previewHooks gives a new preview production's config document and its queue definitions,
 // and drops both when the preview closes.
 type previewHooks struct {
-	config, queues previews.ConfigHooks
-	storage, cron  interface {
+	config, flags, queues previews.ConfigHooks
+	storage, cron         interface {
 		Reclaim(context.Context, string, string) error
 	}
 }
 
 func (h previewHooks) SnapshotPreview(ctx context.Context, orgID string, preview *core.Environment) error {
-	return errors.Join(h.config.SnapshotPreview(ctx, orgID, preview), h.queues.SnapshotPreview(ctx, orgID, preview))
+	var flagsErr error
+	if h.flags != nil {
+		flagsErr = h.flags.SnapshotPreview(ctx, orgID, preview)
+	}
+	return errors.Join(h.config.SnapshotPreview(ctx, orgID, preview), flagsErr, h.queues.SnapshotPreview(ctx, orgID, preview))
 }
 
 func (h previewHooks) Drop(ctx context.Context, orgID, envID string) error {
-	var storageErr, cronErr error
+	var flagsErr, storageErr, cronErr error
+	if h.flags != nil {
+		flagsErr = h.flags.Drop(ctx, orgID, envID)
+	}
 	if h.storage != nil {
 		storageErr = h.storage.Reclaim(ctx, orgID, envID)
 	}
 	if h.cron != nil {
 		cronErr = h.cron.Reclaim(ctx, orgID, envID)
 	}
-	return errors.Join(h.config.Drop(ctx, orgID, envID), h.queues.Drop(ctx, orgID, envID), storageErr, cronErr)
+	return errors.Join(h.config.Drop(ctx, orgID, envID), flagsErr, h.queues.Drop(ctx, orgID, envID), storageErr, cronErr)
 }
 
 func (h previewHooks) Reclaim(ctx context.Context, orgID, envID string) error {

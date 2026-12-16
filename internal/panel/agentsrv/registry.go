@@ -480,6 +480,8 @@ type Capabilities struct {
 	EdgeStorage bool
 	// EdgePow: enforces EdgeHost.attack_mode_json (WASM SHA-256 Proof-of-Work Attack Mode).
 	EdgePow bool
+	// FeatureFlags: serves /v1/flags on the config listener and /_berth/flags on Berth Edge.
+	FeatureFlags bool
 	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
 	StaticEdge    bool
 	StaticWaiting bool
@@ -580,6 +582,11 @@ func (r *Registry) SupportsWAFRules(nodeID string) bool { return r.Capabilities(
 
 // SupportsEdgePow reports whether the node's connected agent enforces Edge PoW Attack Mode.
 func (r *Registry) SupportsEdgePow(nodeID string) bool { return r.Capabilities(nodeID).EdgePow }
+
+// SupportsFeatureFlags reports whether the node's connected agent serves /v1/flags and /_berth/flags.
+func (r *Registry) SupportsFeatureFlags(nodeID string) bool {
+	return r.Capabilities(nodeID).FeatureFlags
+}
 
 // SupportsWAFRateLimit reports whether the node's connected agent enforces rate rules.
 func (r *Registry) SupportsWAFRateLimit(nodeID string) bool {

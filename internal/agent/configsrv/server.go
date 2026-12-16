@@ -27,6 +27,7 @@ import (
 	"github.com/evumi/berth/internal/agent/netfwd"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/configdoc"
+	"github.com/evumi/berth/internal/flags"
 	"github.com/evumi/berth/internal/queues/cfcompat"
 )
 
@@ -93,15 +94,17 @@ type tokenHash struct {
 }
 
 type entry struct {
-	network string
-	snap    configdoc.Snapshot
-	tokens  []tokenHash
-	changed chan struct{}
-	kv      *kvEntry // nil: kv is not enabled for the project
-	q       *qEntry  // nil: neither queues nor alarms is enabled for the project
-	d2      *agentpb.EnvD2
-	dbs     map[int]*dbRoute // shared preview database gateway port -> route (dbgateway.go)
-	s3      *s3Route         // nil: the project has no object storage for this environment (s3gateway.go)
+	network      string
+	snap         configdoc.Snapshot
+	flagsSnap    flags.Snapshot
+	tokens       []tokenHash
+	changed      chan struct{}
+	flagsChanged chan struct{}
+	kv           *kvEntry // nil: kv is not enabled for the project
+	q            *qEntry  // nil: neither queues nor alarms is enabled for the project
+	d2           *agentpb.EnvD2
+	dbs          map[int]*dbRoute // shared preview database gateway port -> route (dbgateway.go)
+	s3           *s3Route         // nil: the project has no object storage for this environment (s3gateway.go)
 }
 
 type listener struct {
@@ -190,9 +193,12 @@ func New(cfg Config) *Server {
 
 func (s *Server) mux() http.Handler {
 	h := &configdoc.Handler{Source: s, Limiter: s.cfg.Limiter}
+	fh := &flags.Handler{Source: s, Limiter: s.cfg.Limiter}
 	m := http.NewServeMux()
 	m.Handle("/v1/config", h)
 	m.Handle("/v1/config/", h)
+	m.Handle("/v1/flags", fh)
+	m.Handle("/v1/flags/", fh)
 	m.Handle("/v1/kv/", http.HandlerFunc(s.serveKV))
 	m.Handle("/v1/queues/", http.HandlerFunc(s.serveQueues))
 	m.Handle("/v1/alarms/", http.HandlerFunc(s.serveAlarms))
@@ -258,6 +264,17 @@ func validate(e *agentpb.EnvConfig) error {
 	if configdoc.Digest(e.GetDocument()) != e.GetDigest() {
 		return fmt.Errorf("config: environment %s: digest does not match the document", e.GetEnvId())
 	}
+	if len(e.GetFlagsDocument()) > 0 {
+		if len(e.GetFlagsDocument()) > flags.MaxDocumentBytes {
+			return fmt.Errorf("config: environment %s: flags document too large", e.GetEnvId())
+		}
+		if _, err := flags.Parse(e.GetFlagsDocument()); err != nil {
+			return fmt.Errorf("config: environment %s: bad flags document: %w", e.GetEnvId(), err)
+		}
+		if flags.Digest(e.GetFlagsDocument()) != e.GetFlagsDigest() {
+			return fmt.Errorf("config: environment %s: flags digest does not match the document", e.GetEnvId())
+		}
+	}
 	for _, t := range e.GetTokens() {
 		if len(t.GetSha256()) != 32 {
 			return fmt.Errorf("config: environment %s: bad token hash", e.GetEnvId())
@@ -300,6 +317,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			s.closeDBConnsLocked(id)
 			s.closeAllS3ConnsLocked(id)
 			close(e.changed) // long polls re-check and find the environment gone
+			close(e.flagsChanged)
 			delete(s.byNet, e.network)
 			delete(s.envs, id)
 		}
@@ -317,8 +335,17 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	var nets []string
 	dropPooled := map[poolKey]bool{}
 	for _, u := range req.GetUpsert() {
-		ne := &entry{network: u.GetNetwork(), snap: configdoc.Snapshot{Version: u.GetVersion(), Digest: u.GetDigest(),
-			Doc: append([]byte(nil), u.GetDocument()...)}}
+		fdoc := u.GetFlagsDocument()
+		fdig := u.GetFlagsDigest()
+		if len(fdoc) == 0 {
+			fdoc = flags.Empty
+			fdig = flags.Digest(flags.Empty)
+		}
+		ne := &entry{
+			network:   u.GetNetwork(),
+			snap:      configdoc.Snapshot{Version: u.GetVersion(), Digest: u.GetDigest(), Doc: append([]byte(nil), u.GetDocument()...)},
+			flagsSnap: flags.Snapshot{Version: u.GetFlagsVersion(), Digest: fdig, Doc: append([]byte(nil), fdoc...)},
+		}
 		for _, t := range u.GetTokens() {
 			th := tokenHash{sum: append([]byte(nil), t.GetSha256()...)}
 			if t.GetExpiresUnix() > 0 {
@@ -374,12 +401,23 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		switch {
 		case old == nil:
 			ne.changed = make(chan struct{})
-		case old.snap.Digest != ne.snap.Digest || old.network != ne.network:
-			close(old.changed)
-			ne.changed = make(chan struct{})
-			delete(s.byNet, old.network)
+			ne.flagsChanged = make(chan struct{})
 		default:
-			ne.changed = old.changed // same document: waiters keep waiting
+			if old.snap.Digest != ne.snap.Digest || old.network != ne.network {
+				close(old.changed)
+				ne.changed = make(chan struct{})
+			} else {
+				ne.changed = old.changed
+			}
+			if old.flagsSnap.Digest != ne.flagsSnap.Digest || old.network != ne.network {
+				close(old.flagsChanged)
+				ne.flagsChanged = make(chan struct{})
+			} else {
+				ne.flagsChanged = old.flagsChanged
+			}
+			if old.network != ne.network {
+				delete(s.byNet, old.network)
+			}
 		}
 		s.envs[u.GetEnvId()] = ne
 		s.byNet[ne.network] = u.GetEnvId()
@@ -440,6 +478,17 @@ func (s *Server) Lookup(r *http.Request, tok string) (string, configdoc.Snapshot
 		return "", configdoc.Snapshot{}, nil, err
 	}
 	return id, e.snap, e.changed, nil
+}
+
+// LookupFlags implements flags.Source on the same per-environment bridge listener and token.
+func (s *Server) LookupFlags(r *http.Request, tok string) (string, flags.Snapshot, <-chan struct{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, e, err := s.authLocked(r, tok)
+	if err != nil {
+		return "", flags.Snapshot{}, nil, err
+	}
+	return id, e.flagsSnap, e.flagsChanged, nil
 }
 
 // authLocked finds the environment of the request's bridge and checks the token against it.

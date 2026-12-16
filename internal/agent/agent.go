@@ -1058,6 +1058,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		WafRateLimit:            true,
 		EdgeStorage:             true,
 		EdgePow:                 true,
+		FeatureFlags:            true,
 		StaticEdge:              true,
 		StaticWaiting:           true,
 		StaticBuild:             a.disp.builder != nil,

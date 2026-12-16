@@ -11,6 +11,7 @@ import { dbImportEn, dbImportEs, dbImportJa, dbImportZh } from './db-import'
 import { edgeCacheText } from './edge-cache'
 import { edgeLogText } from './edge-logs'
 import { edgeOverviewText } from './edge-overview'
+import { featureFlagsText } from './feature-flags'
 import { geoText } from './geo'
 import { ingressText } from './ingress'
 import { nodeChartText } from './node-charts-text'
@@ -46,6 +47,7 @@ const DOMAIN_MODULES: readonly { name: string; map: Record<Lang, unknown>; allow
   { name: 'edge-cache', map: edgeCacheText },
   { name: 'edge-logs', map: edgeLogText },
   { name: 'edge-overview', map: edgeOverviewText },
+  { name: 'feature-flags', map: featureFlagsText },
   { name: 'geo', map: geoText },
   { name: 'ingress', map: ingressText },
   { name: 'node-charts-text', map: { zh: nodeChartText('zh'), en: nodeChartText('en'), ja: nodeChartText('ja'), es: nodeChartText('es') } },

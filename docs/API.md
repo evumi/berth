@@ -3385,6 +3385,36 @@ Every service container gets two platform variables (write-only, never shown by 
   Methods other than GET and HEAD are 405 `bad_request`; a `{key}` is percent-encoded and names
   a top-level key only (a path with more segments is 404).
 
+## Feature flags (Project)
+
+Per-(project, environment) structured feature flags and gradual rollouts built on the same
+distribution channel as Config (`internal/flags`, `docs/ARCHITECTURE.md` §18.1). Like Config,
+feature flags are **not** for secrets.
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/environments/{env}/flags` | viewer (`variables:read`) | `{environment_id, version, digest, flags, size, updated_at, updated_by, updated_by_email, warnings}`; empty env returns `version: 0, flags: []` |
+| PUT | `/orgs/{org}/projects/{project}/environments/{env}/flags` | member (`variables:write`) | `{flags, base_version}` (optimistic CAS; 409 `conflict` on stale `base_version`, 422 `quota_exceeded` beyond 2 MiB org total or 256 KiB env limit). Audited `flags.update` (keys only) |
+| POST / PUT | `/orgs/{org}/projects/{project}/environments/{env}/flags` / `/{key}` | member (`variables:write`) | Upsert one flag (`{flag, base_version?}` or flat flag fields). Validates key, 0.01% percentage (`0–100`), multi-arm `variants`, `payloads`, `overrides`, `rules`, `holdout_required` transition guardrails, and `client_exposed`. Auto-generates `salt` when omitted |
+| DELETE | `/orgs/{org}/projects/{project}/environments/{env}/flags/{key}` | member (`variables:write`) | Optional `?base_version=`. Audited `flags.delete` |
+| POST | `/orgs/{org}/projects/{project}/environments/{env}/flags/{key}/rotate-salt` | member (`variables:write`) | Optional `{base_version}`. Re-randomizes bucketing salt (refused while `holdout_required` flag is `running`). Audited `flags.rotate_salt` |
+| POST | `/orgs/{org}/projects/{project}/environments/{env}/flags/evaluate` | viewer (`variables:read`) | `{subject, subjects?, internal?, attributes?, keys?}` → `{version, digest, flags: Record<key, {key, enabled, variant, value?, reason, rule_id?}>}` |
+| GET | `/orgs/{org}/projects/{project}/environments/{env}/flags/versions` | viewer (`variables:read`) | Paginated (`?before=&limit=`) list of newest 50 versions `{items, next}` |
+| GET | `/orgs/{org}/projects/{project}/environments/{env}/flags/versions/{version}` | viewer (`variables:read`) | Version metadata plus `flags` snapshot |
+| POST | `/orgs/{org}/projects/{project}/environments/{env}/flags/rollback` | member (`variables:write`) | `{version, base_version}` → writes the historical snapshot as a new version. Audited `flags.rollback` |
+
+### Reading & evaluating project flags from apps (`/v1/flags`) and browsers (`/_berth/flags`)
+
+Apps use the same `BERTH_CONFIG_URL` and `Authorization: Bearer $BERTH_CONFIG_TOKEN` as Config
+(served from local agent memory with panel fallback):
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `$BERTH_CONFIG_URL/v1/flags` | Full flag document `{flags: [...]}` with `ETag: "<digest>"`, `Berth-Flags-Version: <n>`, `Cache-Control: no-store`. Supports `If-None-Match` (304) and `?wait=1..60` long polling |
+| GET | `$BERTH_CONFIG_URL/v1/flags/{key}` | Single flag definition (404 when absent) |
+| POST | `$BERTH_CONFIG_URL/v1/flags/evaluate` | Server-side evaluation `{subject, subjects?, internal?, attributes?, keys?}` → `{version, digest, flags}` |
+| GET / POST | `https://<app-host>/_berth/flags` | Served directly by Berth Edge for `client_exposed: true` flags only. Automatically mints a sticky `HttpOnly` anonymous cookie (`__Host-berth_ff_id` / `berth_ff_id`); `POST` requires same-origin and accepts optional `{attributes, keys}`. Never exposes `salt`, `overrides`, `rules`, non-exposed flags, or `internal` elevation |
+
 ## Project capabilities and KV
 
 Opt-in platform capabilities per project (ARCHITECTURE "Project capabilities and Valkey"), all
@@ -5332,3 +5362,26 @@ project isolation and periodic TTL sweep), portable export refuses `include_valu
 creating orgs (`POST /orgs`), or mutating OAuth grants, org-wide variables, status pages, uptime
 monitors, alert silences, runner jobs, GitHub App connections, custom sandbox templates, and sandbox
 snapshots.
+
+## Platform feature flags
+
+Berth's own org-level progressive rollouts, internal platform-admin previews, and per-organization
+feature slugs (`internal/panel/flags`, `docs/ARCHITECTURE.md` §18.1).
+
+- `GET /me` includes `feature_flags: string[]` on each item of `orgs[]` listing the org's currently
+  effective enabled platform flag keys (explicit org overrides + percentage rollout hits + internal
+  admin previews when the signed-in user is a platform admin and the flag sets `allow_internal: true`).
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET | `/orgs/{org}/feature-flags` | viewer (`org:read`) | Effective platform flags for `{org}`: `{org_id, feature_flags: string[], flags: Record<key, FlagEvalResult>}` |
+| GET | `/platform/feature-flags` | platform admin (`platform:admin`) | Summary list of built-in catalog and custom platform flags `{items}` (each with `key`, `name`, `description`, `status`, `percentage`, `variants`, `allow_internal`, `internal_access`, `holdout_required`, `is_catalog`, `org_count`) |
+| POST | `/platform/feature-flags` | platform admin (`platform:admin`) | Create a custom platform flag (`{key, name?, description?, status?, percentage?, variants?, payloads?, allow_internal?, internal_access?, holdout_required?, rules?}`). Audited `platform.feature_flag.create` |
+| GET | `/platform/feature-flags/{key}` | platform admin (`platform:admin`) | `{flag, orgs}` including explicitly assigned organizations |
+| PUT | `/platform/feature-flags/{key}` | platform admin (`platform:admin`) | Update rollout status/percentage/variants/rules/guardrails or `rotate_salt: true`. Audited `platform.feature_flag.update` |
+| DELETE | `/platform/feature-flags/{key}` | platform admin (`platform:admin`) | Delete a custom platform flag and its org assignments (built-in catalog flags return 422). Audited `platform.feature_flag.delete` |
+| PUT | `/platform/feature-flags/{key}/internal-access` | platform admin (`platform:admin`) | `{enabled: bool}` to toggle internal platform-admin preview (422 for `allow_internal: false` org-only flags or `holdout_required` flags). Audited `platform.feature_flag.internal_access` |
+| GET | `/platform/feature-flags/{key}/orgs` | platform admin (`platform:admin`) | Paginated (`?limit=&offset=`) explicitly assigned organizations for `{key}` |
+| POST | `/platform/feature-flags/{key}/evaluate` | platform admin (`platform:admin`) | `{org_id, internal?, attributes?}` → single `FlagEvalResult` preview |
+| GET | `/platform/orgs/{org}/feature-flags` | platform admin (`platform:admin`) | `{org_id, org_slug, org_name, explicit_flags, feature_flags, effective_flags}` |
+| PUT | `/platform/orgs/{org}/feature-flags` | platform admin (`platform:admin`) | `{flags?: [{key, variant?}], feature_flags?: string[]}` replaces explicit assignments for `{org}` (accepts arbitrary custom slugs alongside defined flags; up to 100 per org). Audited `platform.org.feature_flags.update` |
