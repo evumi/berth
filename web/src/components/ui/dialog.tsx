@@ -37,6 +37,8 @@ type DialogContentProps = {
   footer?: React.ReactNode
   className?: string
   dismissible?: boolean
+  /** Adds hairline header/footer dividers and roomier scroll padding for tall form dialogs. */
+  divided?: boolean
   onOpenAutoFocus?: (event: Event) => void
   onCloseAutoFocus?: (event: Event) => void
 }
@@ -56,6 +58,7 @@ function DialogSurface({
   onCloseAutoFocus,
   onOpenAutoFocus,
   dismissible = true,
+  divided = false,
 }: DialogContentProps) {
   const returnFocus = React.useContext(ReturnFocus)
   const [opener] = React.useState(() => returnFocus?.current ?? returnTarget())
@@ -96,7 +99,7 @@ function DialogSurface({
           className,
         )}
       >
-        <div className="flex items-start gap-2 pb-1 pl-5 pr-4 pt-4">
+        <div className={cn('flex items-start gap-2', divided ? 'border-b border-border-light pb-3.5 pl-6 pr-4 pt-4' : 'pb-1 pl-5 pr-4 pt-4')}>
           <div className="min-w-0 flex-1 pt-[3px]">
             <D.Title className="text-xl font-medium text-title [overflow-wrap:anywhere]">{title}</D.Title>
             {description ? (
@@ -111,12 +114,12 @@ function DialogSurface({
           </D.Close>
         </div>
         {children ? (
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-4 pt-2 text-base text-body scrollbar-thin">{children}</div>
+          <div className={cn('min-h-0 flex-1 overflow-y-auto text-base text-body scrollbar-thin', divided ? 'px-6 py-5' : 'px-5 pb-4 pt-2')}>{children}</div>
         ) : (
           <div className="h-3" />
         )}
         {footer && (
-          <div className="flex flex-col-reverse gap-2 px-4 pb-4 pt-1 sm:flex-row sm:justify-end">{footer}</div>
+          <div className={cn('flex flex-col-reverse gap-2 sm:flex-row sm:justify-end', divided ? 'border-t border-border-light px-6 py-3.5' : 'px-4 pb-4 pt-1')}>{footer}</div>
         )}
       </D.Content>
     </>

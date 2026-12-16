@@ -740,10 +740,26 @@ func Diff(before, after Document) Change {
 	return ch
 }
 
+var flagKeyFieldPathRE = regexp.MustCompile(`^flags\[\d+\]\.key$`)
+
 // ScanWarnings runs secret-like value detection over canonical flag bytes (never blocking).
+// The structural flag identifier field `flags[i].key` is excluded from key-name entropy
+// heuristics so ordinary snake_case flag names >=16 chars (e.g. search_ranker_exp) do not
+// trigger false positives, while known secret patterns and payload fields are still checked.
 func ScanWarnings(canon []byte) []configdoc.Warning {
 	if len(canon) == 0 {
 		return nil
 	}
-	return configdoc.Scan(canon)
+	raw := configdoc.Scan(canon)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]configdoc.Warning, 0, len(raw))
+	for _, w := range raw {
+		if w.Code == "secret_key_name" && flagKeyFieldPathRE.MatchString(w.Path) {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
 }
