@@ -476,6 +476,8 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 		s.servePoWWasm(w, r)
 	case powVerifyPath:
 		s.servePoWVerify(w, r, t, e, host, secure)
+	case flagsPath:
+		s.serveFlags(w, r, t, e, host, secure, rid)
 	case "/_berth/toolbar.js", "/_berth/toolbar.css":
 		s.asset(w, r, strings.TrimPrefix(r.URL.Path, "/_berth/"))
 	case "/_berth/toolbar.json":

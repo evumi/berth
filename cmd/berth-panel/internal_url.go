@@ -20,6 +20,7 @@ func internalURLHandler(internal string, public *panelurl.Provider, next http.Ha
 	machine := func(r *http.Request) bool {
 		p := r.URL.Path
 		return p == "/v1/config" || strings.HasPrefix(p, "/v1/config/") ||
+			p == "/v1/flags" || strings.HasPrefix(p, "/v1/flags/") ||
 			p == cfcompat.Prefix || strings.HasPrefix(p, cfcompat.Prefix+"/")
 	}
 	h := public.Middleware(next, func(r *http.Request) bool {

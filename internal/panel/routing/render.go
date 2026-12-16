@@ -1020,6 +1020,9 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
 				}
 				h.Redirects = edgeRedirectsPB(eh.Redirects)
+				if len(eh.FlagsJSON) > 0 {
+					h.FlagsJson = eh.FlagsJSON
+				}
 			}
 			ae.Hosts = append(ae.Hosts, h)
 			r := router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}}
@@ -1115,12 +1118,15 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 				h.OtelRumJson, _ = json.Marshal(eh.OTelRUM)
 			}
 			h.Redirects = edgeRedirectsPB(eh.Redirects)
+			if len(eh.FlagsJSON) > 0 {
+				h.FlagsJson = eh.FlagsJSON
+			}
 			svcAutoWake := !in.Previews[dm.EnvironmentID] && in.SleepingServices[dm.ServiceID] && in.Services[dm.ServiceID].Public
 			switch {
 			case !live && (in.Sleeping[dm.EnvironmentID] || svcAutoWake):
 				// The wake page is the panel's; the gate still applies.
 				name = WakeRouterPrefix + safe(dm.ID)
-				h.Wake, h.AutoWake, h.Toolbar, h.Analytics, h.OtelRumJson, h.Redirects = true, svcAutoWake, false, nil, nil, nil
+				h.Wake, h.AutoWake, h.Toolbar, h.Analytics, h.OtelRumJson, h.Redirects, h.FlagsJson = true, svcAutoWake, false, nil, nil, nil, nil
 				wake := opt.PanelBackend
 				if opt.PanelRelay {
 					wake = PanelRelayURLToken

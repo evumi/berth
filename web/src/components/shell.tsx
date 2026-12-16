@@ -46,6 +46,7 @@ import {
   Command,
   FolderKanban,
   Files,
+  Flag,
   Languages,
   LogOut,
   Menu as MenuIcon,
@@ -128,6 +129,14 @@ export function useMe(): Me {
 export function useOrgMembership(org: string): OrgMembership | undefined {
   const me = useMe()
   return me.orgs.find((m) => m.org.id === org)
+}
+
+export function useOrgFeatureFlags(org: string): readonly string[] {
+  return useOrgMembership(org)?.feature_flags ?? []
+}
+
+export function useHasOrgFeatureFlag(org: string, key: string): boolean {
+  return useOrgFeatureFlags(org).includes(key)
 }
 
 export function useOrgRole(org: string): Role {
@@ -822,16 +831,16 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/advanced', key: 'advanced', icon: Settings },
 ] as const
 
-export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
+export type ProjectTab = 'services' | 'previews' | 'config' | 'flags' | CapabilityTab | 'settings'
 
 /**
- * Which project tab the URL shows: a sub-path (`/config`, `/cron`, `/kv`, `/queues`, `/settings/...`),
+ * Which project tab the URL shows: a sub-path (`/config`, `/flags`, `/cron`, `/kv`, `/queues`, `/settings/...`),
  * Previews (`#previews` on the project page), else Services.
  */
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['config', 'flags', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
@@ -839,6 +848,7 @@ export function projectTabFor(loc: { pathname: string; hash: string }, href: str
 
 const PROJECT_TAB_PATHS = {
   config: '/o/$org/projects/$project/config',
+  flags: '/o/$org/projects/$project/flags',
   cron: '/o/$org/projects/$project/cron',
   kv: '/o/$org/projects/$project/kv',
   queues: '/o/$org/projects/$project/queues',
@@ -861,6 +871,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
     { key: 'services', label: t.nav.services },
     { key: 'previews', label: t.nav.previews, hash: 'previews' },
     { key: 'config', label: t.nav.config },
+    { key: 'flags', label: t.nav.flags },
     ...capabilityTabs(caps.data).map((k) => ({ key: k, label: t.nav[k] })),
     { key: 'settings', label: t.nav.settings },
   ]
@@ -877,7 +888,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             </Link>
           })}
         </SettingsNavGroup>
-        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
+        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, flags: Flag, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)

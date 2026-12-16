@@ -2,6 +2,24 @@ import { BerthConfigError, responseError } from './errors.js';
 import { type FetchLike, type HttpResponse, isNode, unref, viaFetch, viaNodeHttp } from './transport.js';
 
 export { BerthConfigError, type ErrorCode } from './errors.js';
+export {
+  bucket10000,
+  createFlagsClient,
+  evaluateAllFlags,
+  evaluateFlag,
+  flags,
+  type EvalContext,
+  type Flag,
+  type FlagCondition,
+  type FlagReason,
+  type FlagResult,
+  type FlagRule,
+  type FlagsClient,
+  type FlagsClientOptions,
+  type FlagsDocument,
+  type FlagStatus,
+  type RuleOperator,
+} from './flags.js';
 
 export type ConfigDocument = Record<string, unknown>;
 

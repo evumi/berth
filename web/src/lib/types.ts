@@ -131,6 +131,7 @@ export interface OrgMembership {
   role: Role
   access_scope?: AccessScope
   project_roles?: Record<string, ProjectRole>
+  feature_flags?: string[]
 }
 
 export interface Me {
@@ -4744,4 +4745,150 @@ export interface WAFTrendResponse {
   from: string
   to: string
   items: WAFDailyStat[]
+}
+
+// ---- Feature Flags (Project + Platform) ----
+
+export type FlagStatus = 'off' | 'running' | 'completed'
+
+export type FlagReason = 'off' | 'completed' | 'override' | 'internal' | 'rule' | 'rollout' | 'default' | 'not_found'
+
+export type FlagOperator = 'eq' | 'neq' | 'in' | 'not_in' | 'contains' | 'prefix' | 'suffix'
+
+export interface FlagCondition {
+  attribute: string
+  op: FlagOperator
+  values: string[]
+}
+
+export interface FlagRule {
+  id: string
+  description?: string
+  conditions: FlagCondition[]
+  variant?: string
+  percentage?: number | null
+}
+
+export interface FeatureFlag {
+  key: string
+  name?: string
+  description?: string
+  status: FlagStatus
+  percentage: number
+  variants?: Record<string, number>
+  payloads?: Record<string, unknown>
+  salt?: string
+  overrides?: Record<string, string>
+  internal_variant?: string
+  rules?: FlagRule[]
+  holdout_required?: boolean
+  client_exposed?: boolean
+  updated_at?: string
+  updated_by?: string
+}
+
+export interface ProjectFlagsDocument {
+  environment_id: string
+  version: number
+  digest: string
+  flags: FeatureFlag[]
+  size: number
+  updated_at: string
+  updated_by: string
+  updated_by_email: string
+  warnings: ConfigWarning[]
+}
+
+export interface ProjectFlagVersion {
+  version: number
+  digest: string
+  size: number
+  created_at: string
+  created_by: string
+  created_by_email: string
+}
+
+export interface ProjectFlagVersionDetail extends ProjectFlagVersion {
+  flags?: FeatureFlag[]
+}
+
+export interface FlagEvalResult {
+  key: string
+  enabled: boolean
+  variant: string
+  value?: unknown
+  reason: FlagReason
+  rule_id?: string
+}
+
+export interface ProjectFlagsEvalResponse {
+  version: number
+  digest: string
+  flags: Record<string, FlagEvalResult>
+}
+
+export interface OrgEffectiveFeatureFlags {
+  org_id: string
+  feature_flags: string[]
+  flags: Record<string, FlagEvalResult>
+}
+
+export interface PlatformFeatureFlag {
+  key: string
+  name: string
+  description: string
+  status: FlagStatus
+  percentage: number
+  variants?: Record<string, number>
+  payloads?: Record<string, unknown>
+  salt: string
+  allow_internal: boolean
+  internal_access: boolean | null
+  internal_variant?: string
+  holdout_required: boolean
+  rules?: FlagRule[]
+  is_catalog: boolean
+  org_count: number
+  updated_at?: string
+  updated_by?: string
+}
+
+export interface PlatformFeatureFlagInput {
+  key?: string
+  name?: string
+  description?: string
+  status?: FlagStatus
+  percentage?: number
+  variants?: Record<string, number>
+  payloads?: Record<string, unknown>
+  allow_internal?: boolean
+  internal_access?: boolean
+  internal_variant?: string
+  holdout_required?: boolean
+  rules?: FlagRule[]
+  rotate_salt?: boolean
+}
+
+export interface OrgFeatureFlagWithOrg {
+  org_id: string
+  flag_key: string
+  variant: string
+  org_slug: string
+  org_name: string
+  created_at: string
+  created_by?: string
+}
+
+export interface OrgFlagAssignment {
+  key: string
+  variant?: string
+}
+
+export interface OrgPlatformFlagsView {
+  org_id: string
+  org_slug?: string
+  org_name?: string
+  explicit_flags: OrgFlagAssignment[]
+  feature_flags: string[]
+  effective_flags: Record<string, FlagEvalResult>
 }

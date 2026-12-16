@@ -77,7 +77,8 @@ func acmeCACerts(path string) ([]byte, error) {
 func panelRedirectExempt(r *http.Request) bool {
 	p := r.URL.Path
 	return strings.HasPrefix(p, certs.ChallengePath) || p == "/api/v1/github/webhook" ||
-		p == "/v1/config" || strings.HasPrefix(p, "/v1/config/") || p == gate.AuthorizePath
+		p == "/v1/config" || strings.HasPrefix(p, "/v1/config/") ||
+		p == "/v1/flags" || strings.HasPrefix(p, "/v1/flags/") || p == gate.AuthorizePath
 }
 
 // subscribePanelURL re-pushes routes (panel routers, edge table panel_url) and re-plans

@@ -99,6 +99,7 @@ type Store struct {
 	migrations         []core.ServiceMigration             // servicemigrations.go
 	dbMembers          map[string][]core.DBMember          // service|env -> members by ordinal (pins.go)
 	cfg                configTables                        // project config (config.go)
+	flags              flagTables                          // project & platform feature flags (flags.go)
 	removals           map[string]core.Removal             // durable cleanup queue (teardown.go), created on first use
 	caps               capTables                           // project capabilities and Valkey (capabilities.go)
 	qs                 *queueTables                        // queue definitions and environment secrets (queues.go)

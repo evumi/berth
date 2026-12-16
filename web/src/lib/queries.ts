@@ -87,6 +87,9 @@ export const qk = {
   shareLinks: (org: string, env: string) => ['org', org, 'env', env, 'share-links'] as const,
   config: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env] as const,
   configVersions: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env, 'versions'] as const,
+  projectFlags: (org: string, p: string, env: string) => ['org', org, 'project', p, 'flags', env] as const,
+  projectFlagVersions: (org: string, p: string, env: string) => ['org', org, 'project', p, 'flags', env, 'versions'] as const,
+  orgFeatureFlags: (org: string) => ['org', org, 'feature-flags'] as const,
   configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
   apiTokens: (org: string, p: string) => ['org', org, 'project', p, 'api-tokens'] as const,
   capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
@@ -124,6 +127,9 @@ export const qk = {
   orgStaticStorage: (org: string) => ['org', org, 'static-storage'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
   platformDemo: ['platform', 'demo'] as const,
+  platformFeatureFlags: ['platform', 'feature-flags'] as const,
+  platformFeatureFlag: (key: string) => ['platform', 'feature-flags', key] as const,
+  platformOrgFeatureFlags: (org: string) => ['platform', 'orgs', org, 'feature-flags'] as const,
   platformPublicPorts: ['platform', 'public-ports'] as const,
   platformSandboxSettings: ['platform', 'sandbox-settings'] as const,
   platformTelemetry: ['platform', 'telemetry'] as const,
@@ -272,6 +278,10 @@ export const q = {
     queryOptions({ queryKey: qk.shareLinks(org, env), queryFn: () => api.shareLinks(org, env) }),
   config: (org: string, p: string, env: string) =>
     queryOptions({ queryKey: qk.config(org, p, env), queryFn: () => api.config(org, p, env) }),
+  projectFlags: (org: string, p: string, env: string) =>
+    queryOptions({ queryKey: qk.projectFlags(org, p, env), queryFn: () => api.projectFlags(org, p, env) }),
+  orgFeatureFlags: (org: string) =>
+    queryOptions({ queryKey: qk.orgFeatureFlags(org), queryFn: () => api.orgFeatureFlags(org), staleTime: 60_000 }),
   configTokens: (org: string, p: string) =>
     queryOptions({ queryKey: qk.configTokens(org, p), queryFn: () => api.configTokens(org, p) }),
   apiTokens: (org: string, p: string) =>
@@ -408,6 +418,12 @@ export const q = {
     queryOptions({ queryKey: qk.platformSandboxSettings, queryFn: api.platformSandboxSettings, retry: false }),
   platformDemo: () =>
     queryOptions({ queryKey: qk.platformDemo, queryFn: api.platformDemo, retry: false }),
+  platformFeatureFlags: () =>
+    queryOptions({ queryKey: qk.platformFeatureFlags, queryFn: api.platformFeatureFlags, retry: false }),
+  platformFeatureFlag: (key: string) =>
+    queryOptions({ queryKey: qk.platformFeatureFlag(key), queryFn: () => api.platformFeatureFlag(key), retry: false }),
+  platformOrgFeatureFlags: (org: string) =>
+    queryOptions({ queryKey: qk.platformOrgFeatureFlags(org), queryFn: () => api.platformOrgFeatureFlags(org), retry: false }),
   sandboxTemplates: (org: string) =>
     queryOptions({ queryKey: qk.sandboxTemplates(org), queryFn: () => api.sandboxTemplates(org), staleTime: 5 * 60_000 }),
   sandboxes: (org: string, status: SandboxStatus | '' = '') =>

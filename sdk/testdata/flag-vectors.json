@@ -1,0 +1,167 @@
+{
+  "description": "Cross-language feature flag evaluation vectors shared by Go (internal/flags, sdk/go), JS/TS (sdk/js), and Python (sdk/python). Hashing matches SHA-256 big-endian mod 10000.",
+  "buckets": [
+    { "input": "salt_0123456789abcdef:checkout_v2:user_1", "bucket": 1011 },
+    { "input": "salt_0123456789abcdef:checkout_v2:user_2", "bucket": 3944 },
+    { "input": "salt_0123456789abcdef:checkout_v2:user_3", "bucket": 6208 },
+    { "input": "salt_0123456789abcdef:checkout_v2:user_42", "bucket": 5336 },
+    { "input": "salt_0123456789abcdef:pricing_exp:user_1", "bucket": 7856 },
+    { "input": "salt_0123456789abcdef:pricing_exp:user_1:arm", "bucket": 8677 },
+    { "input": "salt_0123456789abcdef:pricing_exp:user_7:arm", "bucket": 255 },
+    { "input": "salt_0123456789abcdef:pricing_exp:user_99:arm", "bucket": 6205 }
+  ],
+  "cases": [
+    {
+      "name": "binary_off",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "off",
+        "percentage": 100,
+        "salt": "salt_0123456789abcdef",
+        "overrides": { "user_1": "treatment" },
+        "internal_variant": "treatment"
+      },
+      "context": { "subject": "user_1", "internal": true },
+      "expect": { "enabled": false, "variant": "control", "value": false, "reason": "off" }
+    },
+    {
+      "name": "binary_completed",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "completed",
+        "percentage": 0,
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_1" },
+      "expect": { "enabled": true, "variant": "treatment", "value": true, "reason": "completed" }
+    },
+    {
+      "name": "binary_boundary_below",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "running",
+        "percentage": 10.11,
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_1" },
+      "expect": { "enabled": false, "variant": "control", "value": false, "reason": "rollout" }
+    },
+    {
+      "name": "binary_boundary_hit",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "running",
+        "percentage": 10.12,
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_1" },
+      "expect": { "enabled": true, "variant": "treatment", "value": true, "reason": "rollout" }
+    },
+    {
+      "name": "override_beats_internal_and_rollout",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "running",
+        "percentage": 100,
+        "salt": "salt_0123456789abcdef",
+        "overrides": { "org_vip": "control" },
+        "internal_variant": "treatment"
+      },
+      "context": { "subject": "user_1", "subjects": ["org_vip"], "internal": true },
+      "expect": { "enabled": false, "variant": "control", "value": false, "reason": "override" }
+    },
+    {
+      "name": "internal_variant_beats_rollout",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "running",
+        "percentage": 0,
+        "salt": "salt_0123456789abcdef",
+        "internal_variant": "treatment"
+      },
+      "context": { "subject": "user_1", "internal": true },
+      "expect": { "enabled": true, "variant": "treatment", "value": true, "reason": "internal" }
+    },
+    {
+      "name": "multi_arm_a",
+      "flag": {
+        "key": "pricing_exp",
+        "status": "running",
+        "percentage": 80,
+        "variants": { "arm_a": 1, "arm_b": 2, "arm_c": 1 },
+        "payloads": { "arm_a": { "tier": "A" } },
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_7" },
+      "expect": { "enabled": true, "variant": "arm_a", "value": { "tier": "A" }, "reason": "rollout" }
+    },
+    {
+      "name": "multi_arm_b",
+      "flag": {
+        "key": "pricing_exp",
+        "status": "running",
+        "percentage": 80,
+        "variants": { "arm_a": 1, "arm_b": 2, "arm_c": 1 },
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_99" },
+      "expect": { "enabled": true, "variant": "arm_b", "value": "arm_b", "reason": "rollout" }
+    },
+    {
+      "name": "multi_arm_c",
+      "flag": {
+        "key": "pricing_exp",
+        "status": "running",
+        "percentage": 80,
+        "variants": { "arm_a": 1, "arm_b": 2, "arm_c": 1 },
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_1" },
+      "expect": { "enabled": true, "variant": "arm_c", "value": "arm_c", "reason": "rollout" }
+    },
+    {
+      "name": "multi_arm_completed_picks_winner",
+      "flag": {
+        "key": "pricing_exp",
+        "status": "completed",
+        "percentage": 10,
+        "variants": { "arm_a": 1, "arm_b": 2, "arm_c": 1 },
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": { "subject": "user_7" },
+      "expect": { "enabled": true, "variant": "arm_b", "value": "arm_b", "reason": "completed" }
+    },
+    {
+      "name": "rule_attribute_match",
+      "flag": {
+        "key": "beta_ui",
+        "status": "running",
+        "percentage": 0,
+        "salt": "salt_0123456789abcdef",
+        "rules": [
+          {
+            "id": "pro-jp",
+            "conditions": [
+              { "attribute": "plan", "op": "eq", "values": ["pro"] },
+              { "attribute": "country", "op": "in", "values": ["JP", "SG"] }
+            ],
+            "variant": "treatment"
+          }
+        ]
+      },
+      "context": { "subject": "user_1", "attributes": { "plan": "pro", "country": "JP" } },
+      "expect": { "enabled": true, "variant": "treatment", "value": true, "reason": "rule", "rule_id": "pro-jp" }
+    },
+    {
+      "name": "missing_subject_defaults_control_for_partial_rollout",
+      "flag": {
+        "key": "checkout_v2",
+        "status": "running",
+        "percentage": 50,
+        "salt": "salt_0123456789abcdef"
+      },
+      "context": {},
+      "expect": { "enabled": false, "variant": "control", "value": false, "reason": "default" }
+    }
+  ]
+}

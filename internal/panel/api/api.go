@@ -25,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capacity"
+	panelflags "github.com/evumi/berth/internal/panel/flags"
 	"github.com/evumi/berth/internal/panel/ghrunner"
 	"github.com/evumi/berth/internal/panel/machines"
 	"github.com/evumi/berth/internal/panel/machinetokens"
@@ -186,6 +187,10 @@ type Deps struct {
 	RegistryChecker RegistryChecker
 	// Config manages project config documents (config.go). Nil: those routes answer 503.
 	Config ConfigService
+	// ProjectFlags manages per-environment project feature flags (flags.go). Nil: auto-wired from Store.
+	ProjectFlags ProjectFlagsService
+	// PlatformFlags manages Berth's own platform feature flags (flags.go). Nil: auto-wired from Store.
+	PlatformFlags PlatformFlagsService
 	// Updates is the self-update manager (updates.go). Nil: those routes answer 503.
 	Updates Updates
 	// PanelURL is the effective panel URL (panelurl.Provider): its hostnames are reserved like
@@ -370,6 +375,12 @@ func newServer(d Deps) *server {
 		box, _ := d.Secrets.(sso.Box)
 		d.SSO = sso.New(d.Store, box)
 		d.SSO.Now = d.Clock
+	}
+	if d.PlatformFlags == nil && d.Store != nil {
+		d.PlatformFlags = &panelflags.PlatformService{Store: d.Store, Now: d.Clock}
+	}
+	if d.ProjectFlags == nil && d.Store != nil {
+		d.ProjectFlags = &panelflags.ProjectService{Store: d.Store, Routes: d.Routes, Now: d.Clock}
 	}
 	rawStore := d.Store
 	if d.Clock == nil {
@@ -664,6 +675,19 @@ func (s *server) routes() http.Handler {
 			r.Route("/platform/orgs", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getPlatformOrgs)
+				r.Get("/{org}/feature-flags", s.getPlatformOrgFeatureFlags)
+				r.Put("/{org}/feature-flags", s.putPlatformOrgFeatureFlags)
+			})
+			r.Route("/platform/feature-flags", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.listPlatformFeatureFlags)
+				r.Post("/", s.createPlatformFeatureFlag)
+				r.Get("/{key}", s.getPlatformFeatureFlag)
+				r.Put("/{key}", s.updatePlatformFeatureFlag)
+				r.Delete("/{key}", s.deletePlatformFeatureFlag)
+				r.Put("/{key}/internal-access", s.setPlatformFeatureFlagInternalAccess)
+				r.Get("/{key}/orgs", s.listPlatformFeatureFlagOrgs)
+				r.Post("/{key}/evaluate", s.evaluatePlatformFeatureFlag)
 			})
 			r.Route("/platform/demo", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -765,6 +789,7 @@ func (s *server) routes() http.Handler {
 				projAdmin := s.requireProjectAdmin
 				r.Get("/", s.getOrg)
 				r.Get("/quota", s.orgQuota)
+				r.Get("/feature-flags", s.getOrgEffectiveFeatureFlags)
 				r.With(owner).Patch("/", s.patchOrg)
 				r.With(orgWide).Get("/members", s.listMembers)
 				r.With(owner).Get("/invitations", s.listInvitations)
@@ -1028,6 +1053,7 @@ func (s *server) routes() http.Handler {
 				s.externalRoutes(r)
 				s.externalIngressRoutes(r)
 				s.configRoutes(r)
+				s.projectFlagRoutes(r)
 				s.capabilityRoutes(r)
 				s.queueRoutes(r)
 				s.storageRoutes(r)

@@ -4615,6 +4615,43 @@ panel's public `/v1/config`, the agent push), `internal/panel/api/config.go`,
   `//go:build docker` `internal/agent/configsrv/config_docker_test.go` (dind: two orgs, two
   projects, production and preview).
 
+### 18.1 Feature flags (Project & Platform)
+
+Berth shares one pure-Go evaluation engine (`internal/flags`) across both **project feature flags**
+(per-environment tenant rollouts synced alongside Project Config and Berth Edge) and **platform
+feature flags** (Berth's own org-level progressive rollouts and internal admin previews).
+
+- **Evaluator (`internal/flags`)**: deterministic SHA-256 10,000-bucket (0.01% precision) rollout
+  (`bucket = int(sha256("salt:key:subject"), 16) % 10000`) with an independent arm hash
+  (`"salt:key:subject:arm"`) for multi-variant weighted experiments, plus ordered AND attribute
+  targeting rules (`eq`, `neq`, `in`, `not_in`, `contains`, `prefix`, `suffix`), subject overrides,
+  optional `internal_variant`, optional per-variant JSON payloads, and irreversible
+  `holdout_required` experiment integrity guardrails. Cross-language determinism with the JS/TS
+  (`sdk/js`) and Go (`sdk/go`) SDKs is locked by `sdk/testdata/flag-vectors.json`.
+- **Store** (migration `0122_feature_flags.sql`, SQLite & PostgreSQL twins):
+  - Org-scoped (`OrgStore`): `flag_documents` (256 KiB per env, 2 MiB per org, optimistic CAS via
+    `base_version`) and `flag_versions` (newest 50 retained, one-click rollback). Every org-scoped
+    method has cross-tenant tests in `internal/panel/store/sqlite/flags_test.go`.
+  - System-scoped (`SystemStore`): `platform_feature_flags` (built-in catalog + custom rollout
+    flags with `allow_internal` separating rollout preview flags from org-only contractual flags,
+    `percentage_bps` integer basis points `0..10000`) and `org_feature_flags` (explicit per-org
+    grants and arbitrary custom slugs).
+- **Sync & Agent delivery**: `EnvConfig` adds additive fields `flags_version = 230`,
+  `flags_digest = 231`, `flags_document = 232` (gated by `Hello.feature_flags = 473`).
+  `config.Syncer` pushes flags on writes, before `RunContainer`, on `Hello`, and on its periodic
+  reconcile. `configsrv` caches the parsed flag document in memory with an independent change
+  notifier and serves `GET /v1/flags`, `GET /v1/flags/{key}`, and `POST /v1/flags/evaluate` on the
+  existing bridge gateway port (`BERTH_CONFIG_URL` / `BERTH_CONFIG_TOKEN`), with the panel serving
+  the same protocol for fallback/local dev. Previews snapshot production flags on create (or fork
+  PR approval) and drop them on close.
+- **Berth Edge (`/_berth/flags`)**: `gate.Edge` projects only `client_exposed: true` flags into
+  `routing.EdgeHost.FlagsJSON` (`agentpb.EdgeHost.flags_json = 23`, 64 KiB cap; omitted on wake and
+  storage hosts). `internal/agent/edge` evaluates `GET`/`POST /_berth/flags` directly at the edge,
+  issuing an `HttpOnly`, `SameSite=Lax` sticky anonymous cookie (`__Host-berth_ff_id` on HTTPS /
+  `berth_ff_id` on HTTP), enforcing same-origin checks on `POST` and existing preview/access gates,
+  and never returning `salt`, `overrides`, `rules`, non-exposed flags, or honoring `internal: true`
+  from browser callers.
+
 ## 19. Self-update
 
 Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/selfupdate`

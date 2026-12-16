@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/flags"
 	"github.com/evumi/berth/internal/panel/routing"
 )
 
@@ -46,6 +47,7 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 	metas := map[[3]string]*agentpb.EdgeDeployment{}
 	analyticsCache := map[[3]string]*core.AnalyticsProfile{}
 	redirects := map[[2]string][]core.EdgeRedirect{}
+	flagsCache := map[envKey][]byte{}
 	skip := func(err error) bool { return errors.Is(err, core.ErrNotFound) }
 	for _, d := range domains {
 		// Storage authenticates with S3 signatures and bucket policies, never preview cookies.
@@ -121,7 +123,20 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 			}
 			redirects[rk] = reds
 		}
-		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta, Analytics: analytics, Redirects: reds}
+		flagsJSON, ok := flagsCache[ek]
+		if !ok {
+			if fd, ferr := os.FlagDocument(ctx, d.EnvironmentID); ferr == nil {
+				if parsed, perr := flags.Parse(fd.Document); perr == nil {
+					if payload, merr := flags.MarshalEdgePayload(fd.Version, fd.Digest, parsed); merr == nil {
+						flagsJSON = payload
+					}
+				}
+			} else if !skip(ferr) {
+				return nil, fmt.Errorf("edge feature flags: %w", ferr)
+			}
+			flagsCache[ek] = flagsJSON
+		}
+		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta, Analytics: analytics, Redirects: reds, FlagsJSON: flagsJSON}
 	}
 	return out, nil
 }
