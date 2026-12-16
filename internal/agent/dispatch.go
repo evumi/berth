@@ -1014,7 +1014,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.edgeLogs == nil {
 			return &agentpb.CommandResult{Error: "Edge logs are unavailable on this node"}
 		}
-		data, err := json.Marshal(d.edgeLogs.Snapshot())
+		data, err := json.Marshal(d.edgeLogs.SnapshotFor(c.EdgeLogs.GetDetailedBackendErrors()))
 		if err != nil {
 			return &agentpb.CommandResult{Error: "cannot read Edge logs"}
 		}

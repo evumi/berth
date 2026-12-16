@@ -42,6 +42,10 @@ const URLToken = "${BERTH_EDGE_URL}"
 // EOF/RST 502s on non-replayable POST requests (especially across cross-region mesh links).
 const defaultUpstreamIdleConnTimeout = 4 * time.Second
 
+// backendErrWarnInterval bounds WARN-level backend error logs to prevent journald log
+// amplification during an upstream outage or 502/503 storm; burst errors fall back to Debug.
+const backendErrWarnInterval = time.Second
+
 // Config configures the edge. Zero values get defaults.
 type Config struct {
 	Geo  GeoLocator
@@ -162,6 +166,7 @@ type Server struct {
 	wafResponseHeld     atomic.Int64
 	wafResponseOverflow atomic.Uint64
 	wafResponseWarned   atomic.Int64 // unix time of the last "at capacity" log line
+	backendErrWarned    atomic.Int64 // unix nanos of the last WARN-level backend error log line
 	// wafDropped lists profile ids beyond the 32-active-profile cap (see apply): their hosts
 	// stay routed under their declared failure policy but are not inspected on this node.
 	wafDropped atomic.Pointer[[]string]

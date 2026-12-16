@@ -19110,9 +19110,13 @@ func (x *SetGeoIP) GetCity() bool {
 
 // Read-only, bounded in-memory snapshot; no journal or container log access.
 type ReadEdgeLogs struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// True when the panel's core.ValidEdgeLogMessage allowlist includes classified
+	// "edge: backend error (...)" messages; older panels leave this false and receive
+	// the legacy "edge: backend error" message so snapshots are never rejected.
+	DetailedBackendErrors bool `protobuf:"varint,1,opt,name=detailed_backend_errors,json=detailedBackendErrors,proto3" json:"detailed_backend_errors,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *ReadEdgeLogs) Reset() {
@@ -19143,6 +19147,13 @@ func (x *ReadEdgeLogs) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ReadEdgeLogs.ProtoReflect.Descriptor instead.
 func (*ReadEdgeLogs) Descriptor() ([]byte, []int) {
 	return file_agent_v1_agent_proto_rawDescGZIP(), []int{188}
+}
+
+func (x *ReadEdgeLogs) GetDetailedBackendErrors() bool {
+	if x != nil {
+		return x.DetailedBackendErrors
+	}
+	return false
 }
 
 type SetOtelPlugin struct {
@@ -26458,8 +26469,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\tR\brevision\x12\x13\n" +
-	"\x04city\x18\xe8\x02 \x01(\bR\x04city\"\x0e\n" +
-	"\fReadEdgeLogs\"\xcf\x01\n" +
+	"\x04city\x18\xe8\x02 \x01(\bR\x04city\"F\n" +
+	"\fReadEdgeLogs\x126\n" +
+	"\x17detailed_backend_errors\x18\x01 \x01(\bR\x15detailedBackendErrors\"\xcf\x01\n" +
 	"\rSetOtelPlugin\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x16\n" +
