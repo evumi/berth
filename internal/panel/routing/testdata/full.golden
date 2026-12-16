@@ -147,7 +147,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-11d0c8de73a98c3780ebf1182c8eb3cfd2436333574001ffec4392ef3bc9707a:
+    berth-config-e49b34ec4a35a4c0ba91740e19b35b2019ec25f6bf663991819e144bc4f8a680:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1
@@ -196,6 +196,7 @@ http:
       maxIdleConnsPerHost: 256
       forwardingTimeouts:
         dialTimeout: 3s
+        idleConnTimeout: 4s
 tls:
   certificates:
     - certFile: ${BERTH_CERT_DIR}/crt_panel.crt
