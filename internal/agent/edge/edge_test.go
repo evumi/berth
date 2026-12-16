@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,10 +18,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/edgelog"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/gatetoken"
 )
 
@@ -763,5 +767,191 @@ func TestApplyValidation(t *testing.T) {
 		if err := New(Config{Addr: a}).ListenAndServe(context.Background()); err == nil || !strings.Contains(err.Error(), "loopback") {
 			t.Fatalf("%s: %v", a, err)
 		}
+	}
+}
+
+type testTimeoutErr struct{}
+
+func (testTimeoutErr) Error() string   { return "i/o timeout" }
+func (testTimeoutErr) Timeout() bool   { return true }
+func (testTimeoutErr) Temporary() bool { return true }
+
+type errRoundTripper struct{ err error }
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
+
+func TestBackendErrorClassificationAndEdgeLogs(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantMsg    string
+	}{
+		{
+			name:       "upstream EOF",
+			err:        io.EOF,
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (upstream closed connection)",
+		},
+		{
+			name:       "upstream unexpected EOF",
+			err:        fmt.Errorf("read: %w", io.ErrUnexpectedEOF),
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (upstream closed connection)",
+		},
+		{
+			name:       "server closed idle connection",
+			err:        errors.New("http: server closed idle connection"),
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (upstream closed connection)",
+		},
+		{
+			name:       "connection reset",
+			err:        &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (connection reset)",
+		},
+		{
+			name:       "broken pipe",
+			err:        &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE},
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (connection reset)",
+		},
+		{
+			name:       "connection refused",
+			err:        &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (connection refused)",
+		},
+		{
+			name:       "dial failed",
+			err:        &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("no route to host")},
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error (dial failed)",
+		},
+		{
+			name:       "context deadline exceeded",
+			err:        context.DeadlineExceeded,
+			wantStatus: http.StatusGatewayTimeout,
+			wantMsg:    "edge: backend error (timeout)",
+		},
+		{
+			name:       "net timeout",
+			err:        &net.OpError{Op: "dial", Net: "tcp", Err: testTimeoutErr{}},
+			wantStatus: http.StatusGatewayTimeout,
+			wantMsg:    "edge: backend error (timeout)",
+		},
+		{
+			name:       "no healthy backend",
+			err:        errNoBackend,
+			wantStatus: http.StatusServiceUnavailable,
+			wantMsg:    "edge: backend error (no healthy backend)",
+		},
+		{
+			name:       "generic error",
+			err:        errors.New("secret-backend-detail"),
+			wantStatus: http.StatusBadGateway,
+			wantMsg:    "edge: backend error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !core.ValidEdgeLogMessage(tc.wantMsg) {
+				t.Fatalf("wantMsg %q is not allowlisted in core.ValidEdgeLogMessage", tc.wantMsg)
+			}
+			buf := edgelog.New()
+			srv := New(Config{
+				Log:       slog.New(buf.Handler(slog.NewTextHandler(io.Discard, nil))),
+				Transport: errRoundTripper{err: tc.err},
+			})
+			if err := srv.Apply(&agentpb.ApplyEdge{
+				Version: "1",
+				Hosts: []*agentpb.EdgeHost{{
+					Host:     "secret-tenant.example.com",
+					Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9999"}},
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "http://secret-tenant.example.com/api/event", strings.NewReader(`{"ok":true}`))
+			req.Host = "secret-tenant.example.com"
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			entries := buf.Snapshot().Entries
+			var found *core.EdgeLogEntry
+			for i := range entries {
+				if entries[i].Message == tc.wantMsg {
+					found = &entries[i]
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("edge logs = %+v, want entry with message %q", entries, tc.wantMsg)
+			}
+			if found.Level != slog.LevelWarn.String() {
+				t.Fatalf("level = %q, want %q", found.Level, slog.LevelWarn.String())
+			}
+			if strings.Contains(found.Message, "secret-tenant") || strings.Contains(found.Message, "secret-backend-detail") {
+				t.Fatalf("edge log message leaked sensitive attribute: %q", found.Message)
+			}
+		})
+	}
+}
+
+func TestBackendErrorWarnRateLimit(t *testing.T) {
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	buf := edgelog.New()
+	srv := New(Config{
+		Log:       slog.New(buf.Handler(slog.NewTextHandler(io.Discard, nil))),
+		Now:       func() time.Time { return now },
+		Transport: errRoundTripper{err: io.EOF},
+	})
+	if err := srv.Apply(&agentpb.ApplyEdge{
+		Version: "1",
+		Hosts: []*agentpb.EdgeHost{{
+			Host:     "burst.example.com",
+			Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9999"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fire := func() {
+		req := httptest.NewRequest(http.MethodPost, "http://burst.example.com/api/event", strings.NewReader(`{}`))
+		req.Host = "burst.example.com"
+		srv.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	// Burst of 5 errors at the same instant: 1 WARN + 4 DEBUG.
+	for range 5 {
+		fire()
+	}
+	// Still within 1 s window: stays DEBUG.
+	now = now.Add(500 * time.Millisecond)
+	fire()
+	// Past 1 s window: emits WARN again.
+	now = now.Add(500 * time.Millisecond)
+	fire()
+
+	var warns, debugs int
+	for _, e := range buf.Snapshot().Entries {
+		if e.Message != "edge: backend error (upstream closed connection)" {
+			continue
+		}
+		switch e.Level {
+		case slog.LevelWarn.String():
+			warns++
+		case slog.LevelDebug.String():
+			debugs++
+		}
+	}
+	if warns != 2 || debugs != 5 {
+		t.Fatalf("warns=%d debugs=%d, want 2 warns and 5 debugs", warns, debugs)
 	}
 }

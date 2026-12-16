@@ -24,7 +24,7 @@ func (r *Registry) NodeEdgeLogs(ctx context.Context, nodeID string) (core.EdgeLo
 		out.State = "unsupported"
 		return out, nil
 	}
-	res, err := r.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_EdgeLogs{EdgeLogs: &agentpb.ReadEdgeLogs{}}})
+	res, err := r.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_EdgeLogs{EdgeLogs: &agentpb.ReadEdgeLogs{DetailedBackendErrors: true}}})
 	if errors.Is(err, ErrEdgeLogsUnsupported) {
 		out.State = "unsupported"
 		return out, nil

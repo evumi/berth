@@ -2611,7 +2611,12 @@ message SetGeoIP {
 }
 
 // Read-only, bounded in-memory snapshot; no journal or container log access.
-message ReadEdgeLogs {}
+message ReadEdgeLogs {
+  // True when the panel's core.ValidEdgeLogMessage allowlist includes classified
+  // "edge: backend error (...)" messages; older panels leave this false and receive
+  // the legacy "edge: backend error" message so snapshots are never rejected.
+  bool detailed_backend_errors = 1;
+}
 
 // ---------- OpenTelemetry plugin & telemetry uplink (docs/proposals/service-otel.md) ----------
 

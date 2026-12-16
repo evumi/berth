@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/evumi/berth/internal/errorpage"
@@ -762,19 +763,65 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			s.log.Debug("edge: backend error", "host", r.Host, "err", err)
+			s.logBackendError(r.Host, err)
 			k := errorpage.UpstreamError
 			if errors.Is(err, errNoBackend) {
 				k = errorpage.DeploymentNotReady
 			}
-			var ne net.Error
-			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+			if isTimeoutError(err) {
 				k = errorpage.UpstreamTimeout
 			}
 			errorpage.Write(w, r, errorpage.Page{Kind: k, RequestID: rid})
 		},
 	}
 	return rp
+}
+
+func isTimeoutError(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+// isServerClosedIdleError matches Go's unexported http.errServerClosedIdle, which
+// http.Transport returns when a reused keep-alive connection was closed by the upstream
+// before a non-replayable request could complete.
+func isServerClosedIdleError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "server closed idle connection")
+}
+
+// logBackendError logs occasional upstream failures at WARN (visible in journald and
+// WARN-filtered node Edge Logs) while throttling bursts to Debug so a broken backend
+// cannot amplify logs on the public hot path.
+func (s *Server) logBackendError(host string, err error) {
+	msg := backendErrorLogMessage(err)
+	now := s.cfg.Now().UnixNano()
+	if last := s.backendErrWarned.Load(); (last == 0 || now < last || now-last >= int64(backendErrWarnInterval)) && s.backendErrWarned.CompareAndSwap(last, now) {
+		s.log.Warn(msg, "host", host, "err", err)
+		return
+	}
+	s.log.Debug(msg, "host", host, "err", err)
+}
+
+// backendErrorLogMessage maps a proxy error to one of core.ValidEdgeLogMessage's fixed
+// diagnostic strings so node edge logs distinguish keep-alive closes, resets, refused dials
+// and timeouts without leaking raw error text or tenant hostnames across the node boundary.
+func backendErrorLogMessage(err error) string {
+	switch {
+	case errors.Is(err, errNoBackend):
+		return "edge: backend error (no healthy backend)"
+	case isTimeoutError(err):
+		return "edge: backend error (timeout)"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), isServerClosedIdleError(err):
+		return "edge: backend error (upstream closed connection)"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return "edge: backend error (connection reset)"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "edge: backend error (connection refused)"
+	case isDialError(err):
+		return "edge: backend error (dial failed)"
+	default:
+		return "edge: backend error"
+	}
 }
 
 // isLoopbackHost: the Host is a loopback IP literal (what a local scraper sends).

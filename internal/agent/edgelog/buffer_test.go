@@ -57,3 +57,39 @@ func TestEdgeLogsConcurrent(t *testing.T) {
 		t.Fatal("unbounded or missing events")
 	}
 }
+
+func TestEdgeLogsSnapshotForCompatibility(t *testing.T) {
+	b := New()
+	l := slog.New(b.Handler(slog.NewTextHandler(io.Discard, nil)))
+	l.Warn("edge: backend error (upstream closed connection)")
+	l.Warn("edge: backend error (connection reset)")
+	l.Info("edge: listener started")
+
+	detailed := b.SnapshotFor(true)
+	if len(detailed.Entries) != 3 {
+		t.Fatalf("got %d entries, want 3", len(detailed.Entries))
+	}
+	if detailed.Entries[0].Message != "edge: backend error (upstream closed connection)" {
+		t.Fatalf("detailed[0] = %q", detailed.Entries[0].Message)
+	}
+	if detailed.Entries[1].Message != "edge: backend error (connection reset)" {
+		t.Fatalf("detailed[1] = %q", detailed.Entries[1].Message)
+	}
+	if detailed.Entries[2].Message != "edge: listener started" {
+		t.Fatalf("detailed[2] = %q", detailed.Entries[2].Message)
+	}
+
+	legacy := b.SnapshotFor(false)
+	if len(legacy.Entries) != 3 {
+		t.Fatalf("got %d legacy entries, want 3", len(legacy.Entries))
+	}
+	if legacy.Entries[0].Message != core.EdgeBackendErrorMessage {
+		t.Fatalf("legacy[0] = %q, want %q", legacy.Entries[0].Message, core.EdgeBackendErrorMessage)
+	}
+	if legacy.Entries[1].Message != core.EdgeBackendErrorMessage {
+		t.Fatalf("legacy[1] = %q, want %q", legacy.Entries[1].Message, core.EdgeBackendErrorMessage)
+	}
+	if legacy.Entries[2].Message != "edge: listener started" {
+		t.Fatalf("legacy[2] = %q, want %q", legacy.Entries[2].Message, "edge: listener started")
+	}
+}

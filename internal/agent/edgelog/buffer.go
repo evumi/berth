@@ -21,11 +21,19 @@ type Buffer struct {
 func New() *Buffer { return &Buffer{bootID: rand.Text()} }
 
 func (b *Buffer) Snapshot() core.EdgeLogSnapshot {
+	return b.SnapshotFor(true)
+}
+
+// SnapshotFor returns the bounded event snapshot; when detailedBackendErrors is false
+// (an older panel), classified backend error messages are normalized to the legacy message.
+func (b *Buffer) SnapshotFor(detailedBackendErrors bool) core.EdgeLogSnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := core.EdgeLogSnapshot{BootID: b.bootID, State: "ready", Entries: make([]core.EdgeLogEntry, 0, b.count)}
 	for i := 0; i < b.count; i++ {
-		out.Entries = append(out.Entries, b.entries[(b.next-b.count+i+core.EdgeLogLimit)%core.EdgeLogLimit])
+		e := b.entries[(b.next-b.count+i+core.EdgeLogLimit)%core.EdgeLogLimit]
+		e.Message = core.NormalizeEdgeLogMessage(e.Message, detailedBackendErrors)
+		out.Entries = append(out.Entries, e)
 	}
 	return out
 }

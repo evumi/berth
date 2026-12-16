@@ -1,8 +1,13 @@
 package core
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const EdgeLogLimit = 200
+
+const EdgeBackendErrorMessage = "edge: backend error"
 
 type EdgeLogEntry struct {
 	Sequence int64     `json:"sequence"`
@@ -33,6 +38,12 @@ var edgeLogMessages = map[string]bool{
 	"edge: saved table not applied":                                   true,
 	"edge: gate callback refused":                                     true,
 	"edge: backend error":                                             true,
+	"edge: backend error (upstream closed connection)":                true,
+	"edge: backend error (connection reset)":                          true,
+	"edge: backend error (connection refused)":                        true,
+	"edge: backend error (dial failed)":                               true,
+	"edge: backend error (timeout)":                                   true,
+	"edge: backend error (no healthy backend)":                        true,
 	"edge: injection budget exhausted; page sent without the toolbar": true,
 	"edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected":               true,
 	"EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the agent restarts with a free --edge address": true,
@@ -40,6 +51,15 @@ var edgeLogMessages = map[string]bool{
 }
 
 func ValidEdgeLogMessage(message string) bool { return edgeLogMessages[message] }
+
+// NormalizeEdgeLogMessage collapses classified backend error messages back to the
+// legacy message for older panels whose allowlist predates them.
+func NormalizeEdgeLogMessage(message string, detailedBackendErrors bool) string {
+	if !detailedBackendErrors && strings.HasPrefix(message, EdgeBackendErrorMessage+" (") {
+		return EdgeBackendErrorMessage
+	}
+	return message
+}
 
 type StoredEdgeLog struct {
 	ID int64 `json:"id"`
