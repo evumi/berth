@@ -241,6 +241,7 @@ const (
 	retryMiddleware    = "berth-retry"
 	compressMiddleware = "berth-compress"
 	tenantTransport    = "berth-backends"
+	grpcTransport      = "berth-backends-grpc"
 	nodeHeadersMW      = "berth-node-hdr"
 	robotsMW           = "berth-robots-nx"
 	notFoundRouter     = "berth-not-found"
@@ -352,7 +353,8 @@ type serversTransport struct {
 }
 
 type forwardingTimeouts struct {
-	DialTimeout string `yaml:"dialTimeout"`
+	DialTimeout     string `yaml:"dialTimeout"`
+	IdleConnTimeout string `yaml:"idleConnTimeout,omitempty"`
 }
 
 type router struct {
@@ -669,8 +671,12 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			Servers: []server{{URL: opt.PanelBackend}}, PassHostHeader: true,
 		}}
 	}
+	// IdleConnTimeout 4s sits below Node.js/uvicorn (5s) and Bun (10s) keep-alive defaults so
+	// Traefik closes idle HTTP/1.1 sockets before upstream containers send TCP FIN, preventing
+	// stale-connection 502s on non-replayable POST requests. gRPC (h2c) services use grpcTransport
+	// without this short idle timeout so long-lived HTTP/2 connections stay warm.
 	d.HTTP.ServersTransports = map[string]serversTransport{
-		tenantTransport: {MaxIdleConnsPerHost: 256, ForwardingTimeouts: forwardingTimeouts{DialTimeout: "3s"}},
+		tenantTransport: {MaxIdleConnsPerHost: 256, ForwardingTimeouts: forwardingTimeouts{DialTimeout: "3s", IdleConnTimeout: "4s"}},
 	}
 	d.HTTP.Middlewares[retryMiddleware] = middleware{Retry: &retryMW{Attempts: 2, InitialInterval: "100ms"}}
 	d.HTTP.Middlewares[redirectMW] = middleware{RedirectScheme: &redirectScheme{Scheme: "https", Permanent: true}}
@@ -782,6 +788,14 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 		}
 	}
 	var expect []string
+	hasGRPCBackend := false
+	transportFor := func(kind core.ServiceKind) string {
+		if kind == core.ServiceGRPC {
+			hasGRPCBackend = true
+			return grpcTransport
+		}
+		return tenantTransport
+	}
 	viaEdge := edgeOnly(in, func(svc, env string) bool { return grpc[svcEnvKey{svc, env}] })
 	for k, pools := range groups {
 		if viaEdge[[2]string{k.svc, k.env}] {
@@ -792,17 +806,18 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 		svcDomains := pr.domainsBySvcEnv[k]
 		if len(pools) == 1 {
 			for p, urls := range pools {
+				tr := transportFor(p.kind)
 				if near, far := nearFar(in, in.NodeRegions[opt.NodeID], urls, backendNodes[k]); cluster[k] && len(near) > 0 && len(far) > 0 {
 					// A storage cluster pool with members in the ingress node's region and elsewhere:
 					// prefer the region, and cross it only for the share a weight leaves or when it is down.
 					hc := healthFor(sv, p.kind, opt, probeHost(svcDomains, sv, k.env, earliestInst[k]))
-					d.HTTP.Services[name+"-near"] = service{LoadBalancer: lb(near, hc)}
-					d.HTTP.Services[name+"-far"] = service{LoadBalancer: lb(far, hc)}
+					d.HTTP.Services[name+"-near"] = service{LoadBalancer: lbWithTransport(near, hc, tr)}
+					d.HTTP.Services[name+"-far"] = service{LoadBalancer: lbWithTransport(far, hc, tr)}
 					d.HTTP.Services[name] = service{Weighted: &weighted{HealthCheck: &struct{}{}, Services: []weightedRef{
 						{Name: name + "-near", Weight: storageNearWeight}, {Name: name + "-far", Weight: storageFarWeight}}}}
 					expect = append(expect, name+"-far", name+"-near")
 				} else {
-					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, probeHost(svcDomains, sv, k.env, earliestInst[k])))}
+					d.HTTP.Services[name] = service{LoadBalancer: lbWithTransport(urls, healthFor(sv, p.kind, opt, probeHost(svcDomains, sv, k.env, earliestInst[k])), tr)}
 				}
 			}
 			expect = append(expect, name)
@@ -836,7 +851,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			if split {
 				weight = p.weight * len(urls) * (m / count[p.weight])
 			}
-			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt, ph))}
+			d.HTTP.Services[child] = service{LoadBalancer: lbWithTransport(urls, healthFor(sv, p.kind, opt, ph), transportFor(p.kind))}
 			w.Services = append(w.Services, weightedRef{Name: child, Weight: weight})
 			expect = append(expect, child)
 		}
@@ -848,6 +863,12 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 		})
 		d.HTTP.Services[name] = service{Weighted: w}
 		expect = append(expect, name)
+	}
+	if hasGRPCBackend {
+		d.HTTP.ServersTransports[grpcTransport] = serversTransport{
+			MaxIdleConnsPerHost: 256,
+			ForwardingTimeouts:  forwardingTimeouts{DialTimeout: "3s"},
+		}
 	}
 	sort.Strings(expect)
 
@@ -1414,9 +1435,13 @@ func nearFar(in Input, region string, urls []string, nodes map[string]string) (n
 }
 
 func lb(urls []string, hc *healthCheck) *loadBalancer {
+	return lbWithTransport(urls, hc, tenantTransport)
+}
+
+func lbWithTransport(urls []string, hc *healthCheck, transport string) *loadBalancer {
 	urls = append([]string(nil), urls...)
 	sort.Strings(urls)
-	l := &loadBalancer{PassHostHeader: true, HealthCheck: hc, ServersTransport: tenantTransport}
+	l := &loadBalancer{PassHostHeader: true, HealthCheck: hc, ServersTransport: transport}
 	for _, u := range urls {
 		l.Servers = append(l.Servers, server{URL: u})
 	}

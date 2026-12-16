@@ -123,6 +123,10 @@ func TestEncodeDocumentFastMatchesYAMLv3(t *testing.T) {
 					ServersTransports: map[string]serversTransport{
 						"berth-backends": {
 							MaxIdleConnsPerHost: 256,
+							ForwardingTimeouts:  forwardingTimeouts{DialTimeout: "3s", IdleConnTimeout: "4s"},
+						},
+						"berth-backends-grpc": {
+							MaxIdleConnsPerHost: 256,
 							ForwardingTimeouts:  forwardingTimeouts{DialTimeout: "3s"},
 						},
 					},

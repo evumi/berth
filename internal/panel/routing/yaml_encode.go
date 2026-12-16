@@ -32,6 +32,9 @@ func encodeDocumentFast(d doc) ([]byte, error) {
 			}
 			w.writeString("      forwardingTimeouts:\n")
 			w.writeScalarField(8, "dialTimeout", t.ForwardingTimeouts.DialTimeout)
+			if t.ForwardingTimeouts.IdleConnTimeout != "" {
+				w.writeScalarField(8, "idleConnTimeout", t.ForwardingTimeouts.IdleConnTimeout)
+			}
 		}
 	}
 	if d.TCP != nil {

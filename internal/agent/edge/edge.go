@@ -37,6 +37,11 @@ import (
 // URLToken is replaced in the Traefik document with the edge's URL (see traefik.Writer).
 const URLToken = "${BERTH_EDGE_URL}"
 
+// defaultUpstreamIdleConnTimeout closes idle backend keep-alive connections before common
+// app servers (Node.js/uvicorn 5 s, Bun 10 s) send TCP FIN, avoiding stale-connection
+// EOF/RST 502s on non-replayable POST requests (especially across cross-region mesh links).
+const defaultUpstreamIdleConnTimeout = 4 * time.Second
+
 // Config configures the edge. Zero values get defaults.
 type Config struct {
 	Geo  GeoLocator
@@ -51,6 +56,9 @@ type Config struct {
 	Now       func() time.Time
 	// Transport reaches the backends (tests). Default: a dedicated http.Transport.
 	Transport http.RoundTripper
+	// IdleConnTimeout bounds how long idle keep-alive connections to backends stay pooled
+	// (default 4 s, below Node.js/uvicorn 5 s and Bun 10 s defaults).
+	IdleConnTimeout time.Duration
 	// HealthInterval is the active health check period for hosts with a health path (10 s).
 	HealthInterval time.Duration
 	// AssetsDir serves toolbar.js/css from disk instead of the embedded copies (development).
@@ -265,6 +273,9 @@ func New(cfg Config) *Server {
 	if cfg.HealthFailures <= 0 {
 		cfg.HealthFailures = 3
 	}
+	if cfg.IdleConnTimeout <= 0 {
+		cfg.IdleConnTimeout = defaultUpstreamIdleConnTimeout
+	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
 		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now),
 		latency: newEdgeLatencyTracker(cfg.Now), traffic: newEdgeTrafficCollector(cfg.Now), proxyPool: newProxyBufferPool()}
@@ -283,7 +294,7 @@ func New(cfg Config) *Server {
 			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConns:          4096,
 			MaxIdleConnsPerHost:   1024,
-			IdleConnTimeout:       90 * time.Second,
+			IdleConnTimeout:       cfg.IdleConnTimeout,
 			ExpectContinueTimeout: time.Second,
 			ReadBufferSize:        32 << 10,
 			WriteBufferSize:       32 << 10,

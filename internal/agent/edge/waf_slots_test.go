@@ -211,6 +211,13 @@ func TestDefaultUpstreamTransportPoolSizing(t *testing.T) {
 	if tr.MaxIdleConns < 1024 || tr.MaxIdleConnsPerHost < 256 {
 		t.Fatalf("MaxIdleConns=%d MaxIdleConnsPerHost=%d, want >= 1024 and >= 256", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
 	}
+	if tr.IdleConnTimeout != defaultUpstreamIdleConnTimeout || tr.IdleConnTimeout >= 5*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want %v (< 5s Node/uvicorn default)", tr.IdleConnTimeout, defaultUpstreamIdleConnTimeout)
+	}
+	custom := New(Config{IdleConnTimeout: 2 * time.Second})
+	if got := custom.tr.(*http.Transport).IdleConnTimeout; got != 2*time.Second {
+		t.Fatalf("custom IdleConnTimeout = %v, want 2s", got)
+	}
 }
 
 func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
