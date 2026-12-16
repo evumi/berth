@@ -188,6 +188,35 @@ func TestReservedKeysAndEvalBounds(t *testing.T) {
 	}
 }
 
+func TestScanWarningsIgnoresFlagKeyFieldButWarnsPayloads(t *testing.T) {
+	_, canon, err := Canonical(Document{Flags: []Flag{{
+		Key:        "search_ranker_exp",
+		Status:     StatusRunning,
+		Percentage: 50,
+		Salt:       "salt_12345678",
+	}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warns := ScanWarnings(canon); len(warns) != 0 {
+		t.Fatalf("unexpected warnings for normal long flag key: %+v", warns)
+	}
+
+	_, canonSecret, err := Canonical(Document{Flags: []Flag{{
+		Key:        "checkout_v2",
+		Status:     StatusRunning,
+		Percentage: 10,
+		Salt:       "salt_12345678",
+		Payloads:   map[string]json.RawMessage{"treatment": json.RawMessage(`{"api_key":"x9K2mP7qR4vW8nZ1bC5dF"}`)},
+	}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warns := ScanWarnings(canonSecret); len(warns) == 0 {
+		t.Fatal("expected secret warning for payload api_key")
+	}
+}
+
 func TestClientExposedProjection(t *testing.T) {
 	doc := Document{
 		Flags: []Flag{

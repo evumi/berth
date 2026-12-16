@@ -2,6 +2,7 @@ import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import {
+  ChevronRight,
   Eye,
   Flag,
   Globe,
@@ -714,7 +715,8 @@ function FlagEditorDialog({
     <Dialog open onOpenChange={(v) => { if (!v && !saving) onClose() }}>
       <DialogContent
         title={mode === 'create' ? f.createFlag : f.editFlag}
-        className="sm:max-w-2xl"
+        divided
+        className="sm:top-[8vh] sm:max-h-[84vh] sm:max-w-2xl"
         dismissible={!saving}
         footer={
           <>
@@ -725,7 +727,7 @@ function FlagEditorDialog({
           </>
         }
       >
-        <form id="flag-editor-form" onSubmit={submit} className="space-y-4">
+        <form id="flag-editor-form" onSubmit={submit} className="space-y-6">
           {conflict && (
             <Callout
               tone="warn"
@@ -741,101 +743,108 @@ function FlagEditorDialog({
           )}
           {(localError || error) && <Callout tone="danger">{localError || error}</Callout>}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label={f.fieldKey} hint={f.fieldKeyHint} htmlFor="ff-key">
-              <Input
-                id="ff-key"
-                inputSize="md"
-                value={key}
-                disabled={mode === 'edit'}
-                placeholder="checkout.new_ui"
-                autoCapitalize="none"
-                spellCheck={false}
-                onChange={(e) => setKey(e.target.value)}
-              />
-            </Field>
-            <Field label={f.fieldName} htmlFor="ff-name">
-              <Input id="ff-name" inputSize="md" value={name} onChange={(e) => setName(e.target.value)} />
-            </Field>
-          </div>
-
-          <Field label={f.fieldDescription} htmlFor="ff-desc">
-            <Input id="ff-desc" inputSize="md" value={description} onChange={(e) => setDescription(e.target.value)} />
-          </Field>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label={f.fieldStatus} htmlFor="ff-status">
-              <NativeSelect
-                id="ff-status"
-                inputSize="md"
-                value={status}
-                onChange={(e) => {
-                  const next = e.target.value as FlagStatus
-                  setStatus(next)
-                  if (next === 'completed') setPctBounded(100)
-                }}
-              >
-                <option value="off" disabled={lockedRunningHoldout}>{f.statusOff}</option>
-                <option value="running">{f.statusRunning}</option>
-                <option value="completed" disabled={holdoutRequired}>{f.statusCompleted}</option>
-              </NativeSelect>
-            </Field>
-
-            <Field label={f.fieldPercentage} hint={f.fieldPercentageHint} htmlFor="ff-pct">
-              <div className="flex items-center gap-2">
-                <input
-                  type="range"
-                  min={minPct}
-                  max={maxPct}
-                  step={0.01}
-                  value={percentage}
-                  onChange={(e) => setPctBounded(Number(e.target.value))}
-                  className="h-2 flex-1 accent-primary"
-                />
+          {/* Core metadata & rollout */}
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field label={f.fieldKey} hint={f.fieldKeyHint} htmlFor="ff-key">
                 <Input
-                  id="ff-pct"
+                  id="ff-key"
                   inputSize="md"
-                  type="number"
-                  min={minPct}
-                  max={maxPct}
-                  step="0.01"
-                  value={pctText}
-                  onChange={(e) => {
-                    setPctText(e.target.value)
-                    const parsed = Number(e.target.value)
-                    if (e.target.value.trim() !== '' && Number.isFinite(parsed)) {
-                      setPercentage(Math.max(minPct, Math.min(maxPct, clampPct(parsed))))
-                    }
-                  }}
-                  className="w-24 font-mono"
+                  value={key}
+                  disabled={mode === 'edit'}
+                  placeholder="checkout.new_ui"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  onChange={(e) => setKey(e.target.value)}
                 />
-              </div>
+              </Field>
+              <Field label={f.fieldName} htmlFor="ff-name">
+                <Input id="ff-name" inputSize="md" value={name} onChange={(e) => setName(e.target.value)} />
+              </Field>
+            </div>
+
+            <Field label={f.fieldDescription} htmlFor="ff-desc">
+              <Input id="ff-desc" inputSize="md" value={description} onChange={(e) => setDescription(e.target.value)} />
             </Field>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field label={f.fieldStatus} htmlFor="ff-status">
+                <NativeSelect
+                  id="ff-status"
+                  inputSize="md"
+                  value={status}
+                  onChange={(e) => {
+                    const next = e.target.value as FlagStatus
+                    setStatus(next)
+                    if (next === 'completed') setPctBounded(100)
+                  }}
+                >
+                  <option value="off" disabled={lockedRunningHoldout}>{f.statusOff}</option>
+                  <option value="running">{f.statusRunning}</option>
+                  <option value="completed" disabled={holdoutRequired}>{f.statusCompleted}</option>
+                </NativeSelect>
+              </Field>
+
+              <Field label={f.fieldPercentage} hint={f.fieldPercentageHint} htmlFor="ff-pct">
+                <div className="flex items-center gap-2.5">
+                  <input
+                    type="range"
+                    min={minPct}
+                    max={maxPct}
+                    step={0.01}
+                    value={percentage}
+                    onChange={(e) => setPctBounded(Number(e.target.value))}
+                    className="h-2 flex-1 accent-primary"
+                  />
+                  <Input
+                    id="ff-pct"
+                    inputSize="md"
+                    type="number"
+                    min={minPct}
+                    max={maxPct}
+                    step="0.01"
+                    value={pctText}
+                    onChange={(e) => {
+                      setPctText(e.target.value)
+                      const parsed = Number(e.target.value)
+                      if (e.target.value.trim() !== '' && Number.isFinite(parsed)) {
+                        setPercentage(Math.max(minPct, Math.min(maxPct, clampPct(parsed))))
+                      }
+                    }}
+                    className="w-24 font-mono"
+                  />
+                </div>
+              </Field>
+            </div>
           </div>
 
           {/* Mode & Variants */}
-          <Panel className="space-y-3">
+          <section className="space-y-3 border-t border-border-light pt-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium text-title">{f.fieldMode}</span>
-              <div className="flex items-center gap-2">
-                <Button
+              <div className="inline-flex rounded-md border border-border-light bg-fill-weak p-0.5">
+                <button
                   type="button"
-                  size="xs"
-                  variant={!multiArm ? 'primary' : 'outline'}
                   disabled={lockedRunningHoldout}
                   onClick={() => setMultiArm(false)}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50',
+                    !multiArm ? 'bg-surface text-title shadow-xs' : 'text-subtitle hover:text-title',
+                  )}
                 >
                   {f.modeBinary}
-                </Button>
-                <Button
+                </button>
+                <button
                   type="button"
-                  size="xs"
-                  variant={multiArm ? 'primary' : 'outline'}
                   disabled={lockedRunningHoldout}
                   onClick={() => setMultiArm(true)}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50',
+                    multiArm ? 'bg-surface text-title shadow-xs' : 'text-subtitle hover:text-title',
+                  )}
                 >
                   {f.modeMultiArm}
-                </Button>
+                </button>
               </div>
             </div>
 
@@ -890,76 +899,86 @@ function FlagEditorDialog({
                 )}
               </div>
             )}
-          </Panel>
+          </section>
 
           {/* Variant JSON Payloads */}
-          <details className="rounded-lg border border-border-light bg-surface-medium px-3 py-2">
-            <summary className="cursor-pointer text-sm font-medium text-title">{f.fieldPayloads}</summary>
-            <p className="mt-1 font-desc text-xs text-description">{f.fieldPayloadsHint}</p>
-            <div className="mt-2.5 space-y-2">
-              {activeVariantNames.map((vn) => (
-                <Field key={vn} label={<Mono className="text-xs">{vn}</Mono>}>
-                  <Textarea
-                    rows={2}
-                    className="min-h-14 font-mono text-xs"
-                    placeholder='{"button_color": "emerald"}'
-                    value={payloadTexts[vn] ?? ''}
-                    onChange={(e) => setPayloadTexts((prev) => ({ ...prev, [vn]: e.target.value }))}
-                  />
-                </Field>
-              ))}
-            </div>
-          </details>
+          <section className="border-t border-border-light pt-5">
+            <details className="group">
+              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-title [&::-webkit-details-marker]:hidden">
+                <ChevronRight className="size-4 text-subtitle transition-transform group-open:rotate-90" />
+                <span>{f.fieldPayloads}</span>
+              </summary>
+              <p className="mt-1 pl-[22px] font-desc text-xs text-description">{f.fieldPayloadsHint}</p>
+              <div className="mt-3 space-y-3 pl-[22px]">
+                {activeVariantNames.map((vn) => (
+                  <Field key={vn} label={<Mono className="text-xs">{vn}</Mono>}>
+                    <Textarea
+                      rows={2}
+                      className="min-h-14 font-mono text-xs"
+                      placeholder='{"button_color": "emerald"}'
+                      value={payloadTexts[vn] ?? ''}
+                      onChange={(e) => setPayloadTexts((prev) => ({ ...prev, [vn]: e.target.value }))}
+                    />
+                  </Field>
+                ))}
+              </div>
+            </details>
+          </section>
 
           {/* Overrides & Internal variant */}
-          <Panel className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
+          <section className="space-y-4 border-t border-border-light pt-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{f.fieldOverrides}</div>
-                <p className="font-desc text-xs text-description">{f.fieldOverridesHint}</p>
+                <p className="mt-0.5 font-desc text-xs text-description">{f.fieldOverridesHint}</p>
               </div>
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
+                className="shrink-0"
                 onClick={() => setOverrides((prev) => [...prev, { subject: '', variant: activeVariantNames[1] ?? 'treatment' }])}
               >
                 <Plus />
                 {f.addOverride}
               </Button>
             </div>
-            {overrides.map((row, idx) => (
-              <div key={idx} className="flex items-center gap-2">
-                <Input
-                  inputSize="sm"
-                  placeholder={f.fieldSubjectId}
-                  value={row.subject}
-                  onChange={(e) =>
-                    setOverrides((prev) => prev.map((it, i) => (i === idx ? { ...it, subject: e.target.value } : it)))
-                  }
-                />
-                <NativeSelect
-                  inputSize="sm"
-                  value={row.variant}
-                  className="w-40"
-                  onChange={(e) =>
-                    setOverrides((prev) => prev.map((it, i) => (i === idx ? { ...it, variant: e.target.value } : it)))
-                  }
-                >
-                  {activeVariantNames.map((vn) => (
-                    <option key={vn} value={vn}>{vn}</option>
-                  ))}
-                </NativeSelect>
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  onClick={() => setOverrides((prev) => prev.filter((_, i) => i !== idx))}
-                >
-                  <X />
-                </Button>
+            {overrides.length > 0 && (
+              <div className="space-y-2">
+                {overrides.map((row, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <Input
+                      inputSize="sm"
+                      placeholder={f.fieldSubjectId}
+                      value={row.subject}
+                      onChange={(e) =>
+                        setOverrides((prev) => prev.map((it, i) => (i === idx ? { ...it, subject: e.target.value } : it)))
+                      }
+                    />
+                    <NativeSelect
+                      inputSize="sm"
+                      value={row.variant}
+                      className="w-40"
+                      onChange={(e) =>
+                        setOverrides((prev) => prev.map((it, i) => (i === idx ? { ...it, variant: e.target.value } : it)))
+                      }
+                    >
+                      {activeVariantNames.map((vn) => (
+                        <option key={vn} value={vn}>{vn}</option>
+                      ))}
+                    </NativeSelect>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      onClick={() => setOverrides((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <X />
+                    </Button>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
 
             <Field label={f.fieldInternalVariant} hint={f.fieldInternalVariantHint} htmlFor="ff-internal-var">
               <NativeSelect
@@ -975,19 +994,20 @@ function FlagEditorDialog({
                 ))}
               </NativeSelect>
             </Field>
-          </Panel>
+          </section>
 
           {/* Targeting rules */}
-          <Panel className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
+          <section className="space-y-3 border-t border-border-light pt-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{f.fieldRules}</div>
-                <p className="font-desc text-xs text-description">{f.fieldRulesHint}</p>
+                <p className="mt-0.5 font-desc text-xs text-description">{f.fieldRulesHint}</p>
               </div>
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
+                className="shrink-0"
                 onClick={() =>
                   setRules((prev) => [
                     ...prev,
@@ -1006,185 +1026,190 @@ function FlagEditorDialog({
               </Button>
             </div>
 
-            {rules.map((rule, rIdx) => (
-              <div key={rIdx} className="space-y-2 rounded-md border border-border-light bg-surface p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Input
-                    inputSize="sm"
-                    placeholder={f.ruleId}
-                    value={rule.id}
-                    className="w-32 font-mono"
-                    onChange={(e) =>
-                      setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, id: e.target.value } : it)))
-                    }
-                  />
-                  <Input
-                    inputSize="sm"
-                    placeholder={f.ruleDesc}
-                    value={rule.description}
-                    className="flex-1"
-                    onChange={(e) =>
-                      setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, description: e.target.value } : it)))
-                    }
-                  />
-                  <Button
-                    type="button"
-                    size="icon-xs"
-                    variant="danger-ghost"
-                    onClick={() => setRules((prev) => prev.filter((_, i) => i !== rIdx))}
-                  >
-                    <Trash2 />
-                  </Button>
-                </div>
-
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <NativeSelect
-                    inputSize="sm"
-                    value={rule.variant}
-                    onChange={(e) =>
-                      setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, variant: e.target.value } : it)))
-                    }
-                  >
-                    <option value="">{f.ruleVariant}</option>
-                    {activeVariantNames.map((vn) => (
-                      <option key={vn} value={vn}>{vn}</option>
-                    ))}
-                  </NativeSelect>
-                  <Input
-                    inputSize="sm"
-                    type="number"
-                    min={0}
-                    max={100}
-                    step="0.01"
-                    placeholder={f.rulePercentage}
-                    value={rule.percentage}
-                    className="font-mono"
-                    onChange={(e) =>
-                      setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, percentage: e.target.value } : it)))
-                    }
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  {rule.conditions.map((cond, cIdx) => (
-                    <div key={cIdx} className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
+            {rules.length > 0 && (
+              <div className="space-y-3">
+                {rules.map((rule, rIdx) => (
+                  <div key={rIdx} className="space-y-2.5 rounded-lg border border-border-light bg-fill-weak p-3.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Input
                         inputSize="sm"
-                        placeholder={f.condAttr}
-                        value={cond.attribute}
-                        className="w-32 font-mono"
+                        placeholder={f.ruleId}
+                        value={rule.id}
+                        className="w-32 bg-surface font-mono"
                         onChange={(e) =>
-                          setRules((prev) =>
-                            prev.map((it, i) =>
-                              i === rIdx
-                                ? {
-                                    ...it,
-                                    conditions: it.conditions.map((c, j) =>
-                                      j === cIdx ? { ...c, attribute: e.target.value } : c,
-                                    ),
-                                  }
-                                : it,
-                            ),
-                          )
+                          setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, id: e.target.value } : it)))
                         }
                       />
+                      <Input
+                        inputSize="sm"
+                        placeholder={f.ruleDesc}
+                        value={rule.description}
+                        className="flex-1 bg-surface"
+                        onChange={(e) =>
+                          setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, description: e.target.value } : it)))
+                        }
+                      />
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="danger-ghost"
+                        onClick={() => setRules((prev) => prev.filter((_, i) => i !== rIdx))}
+                      >
+                        <Trash2 />
+                      </Button>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <NativeSelect
                         inputSize="sm"
-                        value={cond.op}
-                        className="w-28"
+                        value={rule.variant}
+                        className="bg-surface"
                         onChange={(e) =>
+                          setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, variant: e.target.value } : it)))
+                        }
+                      >
+                        <option value="">{f.ruleVariant}</option>
+                        {activeVariantNames.map((vn) => (
+                          <option key={vn} value={vn}>{vn}</option>
+                        ))}
+                      </NativeSelect>
+                      <Input
+                        inputSize="sm"
+                        type="number"
+                        min={0}
+                        max={100}
+                        step="0.01"
+                        placeholder={f.rulePercentage}
+                        value={rule.percentage}
+                        className="bg-surface font-mono"
+                        onChange={(e) =>
+                          setRules((prev) => prev.map((it, i) => (i === rIdx ? { ...it, percentage: e.target.value } : it)))
+                        }
+                      />
+                    </div>
+
+                    <div className="space-y-2 border-t border-border-light pt-2.5">
+                      {rule.conditions.map((cond, cIdx) => (
+                        <div key={cIdx} className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                          <Input
+                            inputSize="sm"
+                            placeholder={f.condAttr}
+                            value={cond.attribute}
+                            className="w-32 bg-surface font-mono"
+                            onChange={(e) =>
+                              setRules((prev) =>
+                                prev.map((it, i) =>
+                                  i === rIdx
+                                    ? {
+                                        ...it,
+                                        conditions: it.conditions.map((c, j) =>
+                                          j === cIdx ? { ...c, attribute: e.target.value } : c,
+                                        ),
+                                      }
+                                    : it,
+                                ),
+                              )
+                            }
+                          />
+                          <NativeSelect
+                            inputSize="sm"
+                            value={cond.op}
+                            className="w-28 bg-surface"
+                            onChange={(e) =>
+                              setRules((prev) =>
+                                prev.map((it, i) =>
+                                  i === rIdx
+                                    ? {
+                                        ...it,
+                                        conditions: it.conditions.map((c, j) =>
+                                          j === cIdx ? { ...c, op: e.target.value as FlagOperator } : c,
+                                        ),
+                                      }
+                                    : it,
+                                ),
+                              )
+                            }
+                          >
+                            {OPERATORS.map((op) => (
+                              <option key={op} value={op}>{op}</option>
+                            ))}
+                          </NativeSelect>
+                          <Input
+                            inputSize="sm"
+                            placeholder={f.condValues}
+                            value={cond.valuesText}
+                            className="flex-1 bg-surface"
+                            onChange={(e) =>
+                              setRules((prev) =>
+                                prev.map((it, i) =>
+                                  i === rIdx
+                                    ? {
+                                        ...it,
+                                        conditions: it.conditions.map((c, j) =>
+                                          j === cIdx ? { ...c, valuesText: e.target.value } : c,
+                                        ),
+                                      }
+                                    : it,
+                                ),
+                              )
+                            }
+                          />
+                          {rule.conditions.length > 1 && (
+                            <Button
+                              type="button"
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={() =>
+                                setRules((prev) =>
+                                  prev.map((it, i) =>
+                                    i === rIdx ? { ...it, conditions: it.conditions.filter((_, j) => j !== cIdx) } : it,
+                                  ),
+                                )
+                              }
+                            >
+                              <X />
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
                           setRules((prev) =>
                             prev.map((it, i) =>
                               i === rIdx
-                                ? {
-                                    ...it,
-                                    conditions: it.conditions.map((c, j) =>
-                                      j === cIdx ? { ...c, op: e.target.value as FlagOperator } : c,
-                                    ),
-                                  }
+                                ? { ...it, conditions: [...it.conditions, { attribute: '', op: 'eq', valuesText: '' }] }
                                 : it,
                             ),
                           )
                         }
                       >
-                        {OPERATORS.map((op) => (
-                          <option key={op} value={op}>{op}</option>
-                        ))}
-                      </NativeSelect>
-                      <Input
-                        inputSize="sm"
-                        placeholder={f.condValues}
-                        value={cond.valuesText}
-                        className="flex-1"
-                        onChange={(e) =>
-                          setRules((prev) =>
-                            prev.map((it, i) =>
-                              i === rIdx
-                                ? {
-                                    ...it,
-                                    conditions: it.conditions.map((c, j) =>
-                                      j === cIdx ? { ...c, valuesText: e.target.value } : c,
-                                    ),
-                                  }
-                                : it,
-                            ),
-                          )
-                        }
-                      />
-                      {rule.conditions.length > 1 && (
-                        <Button
-                          type="button"
-                          size="icon-xs"
-                          variant="ghost"
-                          onClick={() =>
-                            setRules((prev) =>
-                              prev.map((it, i) =>
-                                i === rIdx ? { ...it, conditions: it.conditions.filter((_, j) => j !== cIdx) } : it,
-                              ),
-                            )
-                          }
-                        >
-                          <X />
-                        </Button>
-                      )}
+                        <Plus />
+                        {f.addCondition}
+                      </Button>
                     </div>
-                  ))}
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() =>
-                      setRules((prev) =>
-                        prev.map((it, i) =>
-                          i === rIdx
-                            ? { ...it, conditions: [...it.conditions, { attribute: '', op: 'eq', valuesText: '' }] }
-                            : it,
-                        ),
-                      )
-                    }
-                  >
-                    <Plus />
-                    {f.addCondition}
-                  </Button>
-                </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </Panel>
+            )}
+          </section>
 
           {/* Guardrails & Browser Exposure */}
-          <div className="space-y-3 rounded-lg border border-border-light bg-surface-medium p-3">
-            <div className="flex items-start justify-between gap-3">
+          <section className="divide-y divide-border-light border-t border-border-light pt-1">
+            <div className="flex items-start justify-between gap-4 py-4">
               <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{f.fieldClientExposed}</div>
-                <p className="font-desc text-xs text-description">{f.fieldClientExposedHint}</p>
+                <p className="mt-0.5 font-desc text-xs text-description">{f.fieldClientExposedHint}</p>
               </div>
               <Switch checked={clientExposed} onCheckedChange={setClientExposed} />
             </div>
 
-            <div className="flex items-start justify-between gap-3 border-t border-border-light pt-3">
+            <div className="flex items-start justify-between gap-4 pt-4">
               <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{f.fieldHoldout}</div>
-                <p className="font-desc text-xs text-description">{f.fieldHoldoutHint}</p>
+                <p className="mt-0.5 font-desc text-xs text-description">{f.fieldHoldoutHint}</p>
               </div>
               <Switch
                 checked={holdoutRequired}
@@ -1202,7 +1227,7 @@ function FlagEditorDialog({
                 }}
               />
             </div>
-          </div>
+          </section>
         </form>
       </DialogContent>
     </Dialog>

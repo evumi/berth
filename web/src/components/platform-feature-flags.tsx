@@ -383,14 +383,14 @@ function PlatformFlagDetailPanel({
 
       {!flag.allow_internal && <Callout>{f.platInternalOnlyNote}</Callout>}
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-6 border-t border-border-light pt-4 lg:grid-cols-2 lg:divide-x lg:divide-border-light">
         {/* Explicit Orgs */}
-        <div className="space-y-3 rounded-md border border-border-light bg-surface p-3">
+        <div className="space-y-3">
           <div className="text-sm font-medium text-title">{f.platExplicitOrgs}</div>
           <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               inputSize="sm"
-              className="min-w-0 flex-1"
+              className="min-w-0 flex-1 bg-surface"
               value={addOrgId}
               onChange={(e) => setAddOrgId(e.target.value)}
             >
@@ -403,7 +403,7 @@ function PlatformFlagDetailPanel({
             </NativeSelect>
             <NativeSelect
               inputSize="sm"
-              className="w-32"
+              className="w-32 bg-surface"
               value={effectiveVariant}
               onChange={(e) => setAddVariant(e.target.value)}
             >
@@ -426,7 +426,7 @@ function PlatformFlagDetailPanel({
           {assigned.length === 0 ? (
             <p className="font-desc text-xs text-description">{f.platNoExplicitOrgs}</p>
           ) : (
-            <div className="divide-y divide-border-light rounded border border-border-light">
+            <div className="divide-y divide-border-light rounded-md border border-border-light bg-surface">
               {assigned.map((row) => (
                 <div key={row.org_id} className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
                   <div className="min-w-0">
@@ -453,10 +453,10 @@ function PlatformFlagDetailPanel({
         </div>
 
         {/* Org Simulator */}
-        <div className="space-y-3 rounded-md border border-border-light bg-surface p-3">
+        <div className="space-y-3 lg:pl-6">
           <div className="text-sm font-medium text-title">{f.platSimTitle}</div>
           <Field label={f.platSimOrg}>
-            <NativeSelect inputSize="sm" value={simOrgId} onChange={(e) => setSimOrgId(e.target.value)}>
+            <NativeSelect inputSize="sm" className="bg-surface" value={simOrgId} onChange={(e) => setSimOrgId(e.target.value)}>
               <option value="">{f.platSelectOrg}</option>
               {orgs.map((o) => (
                 <option key={o.id} value={o.id}>
@@ -480,7 +480,7 @@ function PlatformFlagDetailPanel({
             {f.platSimRun}
           </Button>
           {simResult && (
-            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border-light bg-fill-weak px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border-light bg-surface px-3 py-2 text-xs">
               <Badge tone={simResult.enabled ? 'ok' : 'neutral'}>
                 {simResult.enabled ? f.enabledYes : f.enabledNo}
               </Badge>
@@ -574,7 +574,8 @@ function PlatformFlagDialog({
     <Dialog open onOpenChange={(v) => { if (!v && !saving) onClose() }}>
       <DialogContent
         title={mode === 'create' ? f.platCreateFlag : f.platEditFlag}
-        className="sm:max-w-xl"
+        divided
+        className="sm:top-[8vh] sm:max-h-[84vh] sm:max-w-xl"
         dismissible={!saving}
         footer={
           <>
@@ -585,85 +586,103 @@ function PlatformFlagDialog({
           </>
         }
       >
-        <form id="plat-flag-form" onSubmit={submit} className="space-y-4">
+        <form id="plat-flag-form" onSubmit={submit} className="space-y-6">
           {localError && <Callout tone="danger">{localError}</Callout>}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label={f.fieldKey} htmlFor="pf-key">
-              <Input
-                id="pf-key"
-                inputSize="md"
-                value={key}
-                disabled={mode === 'edit'}
-                placeholder="new-scheduler-v2"
-                autoCapitalize="none"
-                spellCheck={false}
-                onChange={(e) => setKey(e.target.value)}
-              />
-            </Field>
-            <Field label={f.fieldName} htmlFor="pf-name">
-              <Input id="pf-name" inputSize="md" value={name} onChange={(e) => setName(e.target.value)} />
-            </Field>
-          </div>
-
-          <Field label={f.fieldDescription} htmlFor="pf-desc">
-            <Input id="pf-desc" inputSize="md" value={description} onChange={(e) => setDescription(e.target.value)} />
-          </Field>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label={f.fieldStatus} htmlFor="pf-status">
-              <NativeSelect
-                id="pf-status"
-                inputSize="md"
-                value={status}
-                onChange={(e) => {
-                  const next = e.target.value as FlagStatus
-                  setStatus(next)
-                  if (next === 'completed') setPercentage(100)
-                }}
-              >
-                <option value="off" disabled={lockedRunningHoldout}>{f.statusOff}</option>
-                <option value="running">{f.statusRunning}</option>
-                <option value="completed" disabled={holdoutRequired}>{f.statusCompleted}</option>
-              </NativeSelect>
-            </Field>
-
-            <Field label={f.fieldPercentage} hint={f.fieldPercentageHint} htmlFor="pf-pct">
-              <div className="flex items-center gap-2">
-                <input
-                  type="range"
-                  min={lockedRunningHoldout ? initial?.percentage ?? 0 : 0}
-                  max={holdoutRequired ? 99.99 : 100}
-                  step={0.01}
-                  value={percentage}
-                  onChange={(e) => setPercentage(clampPct(Number(e.target.value)))}
-                  className="h-2 flex-1 accent-primary"
-                />
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field label={f.fieldKey} htmlFor="pf-key">
                 <Input
-                  id="pf-pct"
+                  id="pf-key"
                   inputSize="md"
-                  type="number"
-                  min={lockedRunningHoldout ? initial?.percentage ?? 0 : 0}
-                  max={holdoutRequired ? 99.99 : 100}
-                  step="0.01"
-                  value={percentage}
-                  onChange={(e) => setPercentage(clampPct(Number(e.target.value)))}
-                  className="w-24 font-mono"
+                  value={key}
+                  disabled={mode === 'edit'}
+                  placeholder="new-scheduler-v2"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  onChange={(e) => setKey(e.target.value)}
                 />
-              </div>
+              </Field>
+              <Field label={f.fieldName} htmlFor="pf-name">
+                <Input id="pf-name" inputSize="md" value={name} onChange={(e) => setName(e.target.value)} />
+              </Field>
+            </div>
+
+            <Field label={f.fieldDescription} htmlFor="pf-desc">
+              <Input id="pf-desc" inputSize="md" value={description} onChange={(e) => setDescription(e.target.value)} />
             </Field>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field label={f.fieldStatus} htmlFor="pf-status">
+                <NativeSelect
+                  id="pf-status"
+                  inputSize="md"
+                  value={status}
+                  onChange={(e) => {
+                    const next = e.target.value as FlagStatus
+                    setStatus(next)
+                    if (next === 'completed') setPercentage(100)
+                  }}
+                >
+                  <option value="off" disabled={lockedRunningHoldout}>{f.statusOff}</option>
+                  <option value="running">{f.statusRunning}</option>
+                  <option value="completed" disabled={holdoutRequired}>{f.statusCompleted}</option>
+                </NativeSelect>
+              </Field>
+
+              <Field label={f.fieldPercentage} hint={f.fieldPercentageHint} htmlFor="pf-pct">
+                <div className="flex items-center gap-2.5">
+                  <input
+                    type="range"
+                    min={lockedRunningHoldout ? initial?.percentage ?? 0 : 0}
+                    max={holdoutRequired ? 99.99 : 100}
+                    step={0.01}
+                    value={percentage}
+                    onChange={(e) => setPercentage(clampPct(Number(e.target.value)))}
+                    className="h-2 flex-1 accent-primary"
+                  />
+                  <Input
+                    id="pf-pct"
+                    inputSize="md"
+                    type="number"
+                    min={lockedRunningHoldout ? initial?.percentage ?? 0 : 0}
+                    max={holdoutRequired ? 99.99 : 100}
+                    step="0.01"
+                    value={percentage}
+                    onChange={(e) => setPercentage(clampPct(Number(e.target.value)))}
+                    className="w-24 font-mono"
+                  />
+                </div>
+              </Field>
+            </div>
           </div>
 
-          <Panel className="space-y-3">
+          <section className="space-y-3 border-t border-border-light pt-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-medium text-title">{f.fieldMode}</span>
-              <div className="flex items-center gap-2">
-                <Button type="button" size="xs" variant={!multiArm ? 'primary' : 'outline'} disabled={lockedRunningHoldout} onClick={() => setMultiArm(false)}>
+              <div className="inline-flex rounded-md border border-border-light bg-fill-weak p-0.5">
+                <button
+                  type="button"
+                  disabled={lockedRunningHoldout}
+                  onClick={() => setMultiArm(false)}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50',
+                    !multiArm ? 'bg-surface text-title shadow-xs' : 'text-subtitle hover:text-title',
+                  )}
+                >
                   {f.modeBinary}
-                </Button>
-                <Button type="button" size="xs" variant={multiArm ? 'primary' : 'outline'} disabled={lockedRunningHoldout} onClick={() => setMultiArm(true)}>
+                </button>
+                <button
+                  type="button"
+                  disabled={lockedRunningHoldout}
+                  onClick={() => setMultiArm(true)}
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50',
+                    multiArm ? 'bg-surface text-title shadow-xs' : 'text-subtitle hover:text-title',
+                  )}
+                >
                   {f.modeMultiArm}
-                </Button>
+                </button>
               </div>
             </div>
             {multiArm && (
@@ -702,13 +721,13 @@ function PlatformFlagDialog({
                 )}
               </div>
             )}
-          </Panel>
+          </section>
 
-          <div className="space-y-3 rounded-lg border border-border-light bg-surface-medium p-3">
-            <div className="flex items-start justify-between gap-3">
+          <section className="divide-y divide-border-light border-t border-border-light pt-1 [&>*:last-child]:pb-0">
+            <div className="flex items-start justify-between gap-4 py-4">
               <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{f.platAllowInternal}</div>
-                <p className="font-desc text-xs text-description">{f.platAllowInternalHint}</p>
+                <p className="mt-0.5 font-desc text-xs text-description">{f.platAllowInternalHint}</p>
               </div>
               <Switch
                 checked={allowInternal}
@@ -721,7 +740,7 @@ function PlatformFlagDialog({
             </div>
 
             {allowInternal && (
-              <div className="flex items-start justify-between gap-3 border-t border-border-light pt-3">
+              <div className="flex items-start justify-between gap-4 py-4">
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-title">{f.platInternalAccess}</div>
                 </div>
@@ -733,10 +752,10 @@ function PlatformFlagDialog({
               </div>
             )}
 
-            <div className="flex items-start justify-between gap-3 border-t border-border-light pt-3">
+            <div className="flex items-start justify-between gap-4 py-4">
               <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{f.fieldHoldout}</div>
-                <p className="font-desc text-xs text-description">{f.fieldHoldoutHint}</p>
+                <p className="mt-0.5 font-desc text-xs text-description">{f.fieldHoldoutHint}</p>
               </div>
               <Switch
                 checked={holdoutRequired}
@@ -753,15 +772,15 @@ function PlatformFlagDialog({
             </div>
 
             {mode === 'edit' && !lockedRunningHoldout && (
-              <div className="flex items-start justify-between gap-3 border-t border-border-light pt-3">
+              <div className="flex items-start justify-between gap-4 pt-4">
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-title">{f.platRotateSalt}</div>
-                  <p className="font-desc text-xs text-description">{f.platRotateSaltHint}</p>
+                  <p className="mt-0.5 font-desc text-xs text-description">{f.platRotateSaltHint}</p>
                 </div>
                 <Switch checked={rotateSalt} onCheckedChange={setRotateSalt} />
               </div>
             )}
-          </div>
+          </section>
         </form>
       </DialogContent>
     </Dialog>
