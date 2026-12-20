@@ -7,14 +7,14 @@ import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, ExternalLink, Globe, HeartPulse, Lock, Plus, ShieldAlert, Trash2, TriangleAlert } from 'lucide-react'
 import { api } from '@/lib/api'
-import { q, qk } from '@/lib/queries'
+import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type { Domain, DomainState } from '@/lib/types'
 import { RE } from '@/lib/form'
 import { monitorsForHost, monitorUrlForHost } from '@/lib/alerts'
 import { fmtDateTime, useLang, useT, errorText } from '@/i18n'
 import { canEditArchitecture, canManageMonitorsOrSilences, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
-import { CopyButton } from '@/components/common'
+import { CopyButton, IngressOutageNotice } from '@/components/common'
 import { MonitorDialog, useServiceMonitors, type MonitorPrefill } from '@/components/uptime'
 import { ConfirmDialog } from '@/components/confirm'
 import { SEC_HEAD } from '@/components/project-settings'
@@ -39,6 +39,9 @@ function DomainsTab() {
   const qc = useQueryClient()
   const key = qk.domains(org, svc.id, env.id)
   const domains = useQuery(q.domains(org, svc.id, env.id))
+  const { data: list } = useQuery(q.services(org, svc.project_id))
+  const summary = list?.items.find((s) => s.id === svc.id)
+  const outages = summary ? serviceStatusFor(summary, env.id)?.ingress_outages : undefined
   const [host, setHost] = React.useState('')
   const [deleting, setDeleting] = React.useState<Domain | null>(null)
   const [monitoring, setMonitoring] = React.useState<MonitorPrefill | null>(null)
@@ -166,10 +169,11 @@ function DomainsTab() {
                         <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
                         <span>
                           {t.domains.routingCrossRegion((d.routing!.remote_ingress ?? []).join(', '))}
-                          {d.routing!.placement_dns && <> {t.domains.routingPending}</>}
+                          {d.routing!.placement_dns ? <> {t.domains.routingPending}</> : <> {t.domains.routingWildcard}</>}
                         </span>
                       </p>
                     )}
+                    {outages?.some((o) => o.host === d.hostname && !o.until) && <IngressOutageNotice outages={outages} host={d.hostname} className="mt-2" />}
                     {d.certificate && <details className="group mt-2 font-desc text-xs text-description">
                       <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-xs text-subtitle hover:text-title [&::-webkit-details-marker]:hidden">
                         <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden />

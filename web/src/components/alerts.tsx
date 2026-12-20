@@ -13,6 +13,7 @@ import {
   ruleScope,
   validateRuleForm,
   windowMinutes,
+  windowScale,
   type AlertIncident,
   type AlertKindInfo,
   type AlertRule,
@@ -53,8 +54,9 @@ import { TimeSelect } from '@/components/ui/time-select'
 
 // ---------- formatting ----------
 
-/** A rule window: whole hours as hours, otherwise minutes. */
+/** A rule window: whole hours as hours, under a minute as seconds, otherwise minutes. */
 export function fmtWindow(t: Messages, seconds: number): string {
+  if (seconds < 60) return t.common.seconds(seconds)
   if (seconds >= 3600 && seconds % 3600 === 0) return t.common.hours(seconds / 3600)
   return t.common.minutes(Math.round(seconds / 60))
 }
@@ -108,6 +110,12 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.error_new(fmtNum(lang, i.value))
     case 'error_spike':
       return v.error_spike(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
+    case 'node_offline':
+      return v.node_offline(fmtSpan(t, i.value * 1000))
+    case 'node_flapping':
+      return v.node_flapping(i.value, i.threshold)
+    case 'edge_no_backend':
+      return v.edge_no_backend(fmtSpan(t, i.value * 1000))
     case 'storage_member_offline':
       return v.storage_member_offline
     case 'storage_no_quorum':
@@ -404,6 +412,7 @@ function RuleDialog({ org, info, rule, catalog, onClose }: { org: string; info: 
     const e = errors[f]
     if (!e || !touched) return undefined
     if (e === 'range' && bounds) return t.alerts.errors.range(bounds.min, bounds.max)
+    if (e === 'step' && f === 'window_seconds') return t.alerts.errors.step(info.window?.step ?? 60)
     return e === 'integer' ? t.alerts.errors.integer : t.alerts.errors.required
   }
   const set = (patch: Partial<RuleForm>) => {
@@ -418,6 +427,7 @@ function RuleDialog({ org, info, rule, catalog, onClose }: { org: string; info: 
         ? t.alerts.dialog.msUnit
         : t.alerts.dialog.countUnit
   const wm = info.window ? windowMinutes(info.window) : null
+  const secondsWindow = !!info.window && windowScale(info.window) === 1
   const repeatChoices: number[] = [...REPEAT_OPTIONS]
   if (!repeatChoices.includes(form.repeat)) repeatChoices.push(form.repeat)
   const isOverride = creating || !rule?.builtin
@@ -572,7 +582,7 @@ function RuleDialog({ org, info, rule, catalog, onClose }: { org: string; info: 
             </Field>
           )}
           {info.window && wm && (
-            <Field label={t.alerts.kinds[info.kind]?.window} htmlFor="rule-window" hint={t.alerts.dialog.windowHint(wm.min, wm.max)} error={msg('window_seconds', wm)}>
+            <Field label={t.alerts.kinds[info.kind]?.window} htmlFor="rule-window" hint={(secondsWindow ? t.alerts.dialog.windowHintSeconds : t.alerts.dialog.windowHint)(wm.min, wm.max)} error={msg('window_seconds', wm)}>
               <div className="flex items-center gap-2">
                 <Input
                   id="rule-window"
@@ -582,7 +592,7 @@ function RuleDialog({ org, info, rule, catalog, onClose }: { org: string; info: 
                   aria-invalid={!!msg('window_seconds', wm)}
                   className="w-32"
                 />
-                <span className="font-desc text-sm text-description">{t.alerts.dialog.windowUnit}</span>
+                <span className="font-desc text-sm text-description">{secondsWindow ? t.alerts.dialog.windowUnitSeconds : t.alerts.dialog.windowUnit}</span>
               </div>
             </Field>
           )}

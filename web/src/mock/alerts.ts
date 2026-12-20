@@ -21,6 +21,7 @@ const KINDS: AlertKindInfo[] = [
   { kind: 'crash_loop', event: 'container.crash_loop', threshold: { min: 1, max: 100, default: 3, integer: true, unit: 'count' }, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: true, scopable: true },
   { kind: 'oom', event: 'container.oom', threshold: null, window: { min: 60, max: 86400, default: 600, integer: true }, min_requests: null, default_enabled: true, scopable: true },
   { kind: 'health_check', event: 'service.health_failing', threshold: null, window: { min: 60, max: 7200, default: 180, integer: true }, min_requests: null, default_enabled: true, scopable: true },
+  { kind: 'edge_no_backend', event: 'service.edge_no_backend', threshold: null, window: { min: 15, max: 3600, default: 30, step: 15, integer: true }, min_requests: null, default_enabled: true, scopable: true },
   { kind: 'uptime', event: 'uptime.down', threshold: null, window: null, min_requests: null, default_enabled: true, scopable: true },
   { kind: 'http_5xx', event: 'service.http_errors', threshold: { min: 0.1, max: 100, default: 5, integer: false, unit: 'percent' }, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: { min: 1, max: 1_000_000, default: 100 }, default_enabled: false, scopable: true },
   { kind: 'cpu', event: 'service.cpu_high', threshold: { min: 1, max: 100, default: 90, integer: false, unit: 'percent' }, window: { min: 120, max: 7200, default: 600, integer: true }, min_requests: null, default_enabled: false, scopable: true },
@@ -31,6 +32,8 @@ const KINDS: AlertKindInfo[] = [
   { kind: 'error_new', event: 'service.error_new', threshold: null, window: { min: 60, max: 86400, default: 300, integer: true }, min_requests: null, default_enabled: false, scopable: true },
   { kind: 'error_spike', event: 'service.error_spike', threshold: { min: 1, max: 1_000_000, default: 50, integer: true, unit: 'count' }, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: false, scopable: true },
   { kind: 'node_disk', event: 'node.disk_high', threshold: { min: 1, max: 99, default: 90, integer: false, unit: 'percent' }, window: null, min_requests: null, default_enabled: false, scopable: false },
+  { kind: 'node_offline', event: 'node.unreachable', threshold: null, window: { min: 15, max: 3600, default: 30, step: 15, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'node_flapping', event: 'node.flapping', threshold: { min: 2, max: 100, default: 3, integer: true, unit: 'count' }, window: { min: 600, max: 604800, default: 86400, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_member_offline', event: 'storage.member_offline', threshold: null, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_no_quorum', event: 'storage.no_quorum', threshold: null, window: { min: 60, max: 3600, default: 60, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_no_leader', event: 'storage.no_leader', threshold: null, window: { min: 60, max: 3600, default: 120, integer: true }, min_requests: null, default_enabled: true, scopable: false },
@@ -38,6 +41,9 @@ const KINDS: AlertKindInfo[] = [
   { kind: 'storage_disk', event: 'storage.disk_low', threshold: { min: 1, max: 50, default: 10, integer: false, unit: 'percent' }, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_amplification', event: 'storage.amplification', threshold: { min: 10, max: 1000, default: 50, integer: false, unit: 'percent' }, window: { min: 300, max: 86400, default: 1800, integer: true }, min_requests: null, default_enabled: false, scopable: false },
 ]
+
+// Node-level rules: only the platform admin team's org has them.
+const PLATFORM_ONLY = new Set(['node_disk', 'node_offline', 'node_flapping'])
 
 // Hosts the mock "resolves" to private addresses, like the panel's outbound guard.
 const PRIVATE_HOST = /^(localhost|.*\.local|.*\.internal|metadata\.google\.internal|10\.\d+\.\d+\.\d+|127\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\[?::1\]?|\[?f[cd][0-9a-f]*:.*)$/i
@@ -51,7 +57,7 @@ export function installAlertsMock({ on, json, err, role, flag, now = Date.now }:
   let seq = 1
   const rid = (p: string) => `${p}_${(seq++).toString(36).padStart(4, '0')}mk`
   const platformOrg = orgs[0]?.id
-  const kindsOf = (org: string) => KINDS.filter((k) => k.kind !== 'node_disk' || org === platformOrg)
+  const kindsOf = (org: string) => KINDS.filter((k) => !PLATFORM_ONLY.has(k.kind) || org === platformOrg)
   const info = (kind: string) => KINDS.find((k) => k.kind === kind)
 
   // ---------- rules ----------
@@ -99,8 +105,8 @@ export function installAlertsMock({ on, json, err, role, flag, now = Date.now }:
     }
     if (b.window_seconds !== undefined) {
       if (!k.window) return err(422, 'invalid', `${kind} has no window`, 'window_seconds')
-      if (!num(b.window_seconds) || b.window_seconds % 60 !== 0 || b.window_seconds < k.window.min || b.window_seconds > k.window.max)
-        return err(422, 'invalid', `window_seconds must be whole minutes within ${k.window.min}–${k.window.max}`, 'window_seconds')
+      if (!num(b.window_seconds) || b.window_seconds % (k.window.step ?? 60) !== 0 || b.window_seconds < k.window.min || b.window_seconds > k.window.max)
+        return err(422, 'invalid', `window_seconds must be a multiple of ${k.window.step ?? 60} within ${k.window.min}–${k.window.max}`, 'window_seconds')
     }
     if (b.min_requests !== undefined) {
       if (!k.min_requests) return err(422, 'invalid', `${kind} has no min_requests`, 'min_requests')

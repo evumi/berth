@@ -24,7 +24,7 @@ import { NodeResourcePanel, resourceCPU, resourceMemory } from '@/components/res
 import { ConfirmDialog } from '@/components/confirm'
 import { NodeMemoryBar, NodeMemoryDialog } from '@/components/node-memory'
 import { NodeOverview, NodeUsageList } from '@/components/node-charts'
-import { OfflineReportDialog, OfflineStatus, PanelBackendsCard, TakeOfflineDialog } from '@/components/node-operations'
+import { NodeConnectivity, OfflineReportDialog, OfflineStatus, PanelBackendsCard, TakeOfflineDialog } from '@/components/node-operations'
 import { canBringOnline, canTakeOffline } from '@/lib/node-ops'
 import { Badge } from '@/components/ui/badge'
 import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
@@ -363,6 +363,7 @@ function NodesPage() {
                     <NodeMemoryBar node={n} onOpen={() => setMemoryOf(n)} />
                   </div>
                   <p className="font-desc text-xs text-description">{n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}</p>
+                  <NodeConnectivity node={n} />
                 </div>
               </div>
             </div>
@@ -379,6 +380,7 @@ function NodesPage() {
               <span className="whitespace-nowrap font-desc text-xs text-description" title={n.last_seen && !n.last_seen.startsWith('0001-') ? fmtDateTime(lang, n.last_seen) : undefined}>
                 {n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}
               </span>
+              <NodeConnectivity node={n} />
             </div>
           )
         },
@@ -675,6 +677,57 @@ function DrainResultDialog({ drained, onClose }: { drained: { node: BerthNode; r
   )
 }
 
+/** An editable list of host:port rows with remove buttons and an add button. */
+function EndpointRows({ rows, label, addLabel, disabled, onChange }: { rows: string[]; label: string; addLabel: string; disabled: boolean; onChange: (rows: string[]) => void }) {
+  const t = useT()
+  return (
+    <>
+      <div className="flex flex-col gap-2">
+        {rows.map((r, i) => {
+          const bad = !!r.trim() && !isValidPanelEndpoint(r.trim())
+          return (
+            <div key={i} className="flex flex-col gap-1">
+              <div className="flex items-center gap-1">
+                <Input
+                  inputSize="sm"
+                  className="font-mono text-sm"
+                  value={r}
+                  placeholder={t.nodes.panel.placeholder}
+                  disabled={disabled}
+                  aria-label={`${label} ${i + 1}`}
+                  aria-invalid={bad || undefined}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(e) => onChange(rows.map((x, j) => (j === i ? e.target.value : x)))}
+                />
+                <Button size="icon-sm" variant="danger-ghost" aria-label={t.nodes.panel.remove} disabled={disabled} onClick={() => onChange(rows.filter((_, j) => j !== i))}>
+                  <X />
+                </Button>
+              </div>
+              {bad && (
+                <p className="font-desc text-xs text-danger-fg" role="alert">
+                  {t.nodes.panel.invalid}
+                </p>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {rows.length < MAX_PANEL_ENDPOINTS ? (
+          <Button size="sm" variant="ghost" className="-ml-2" disabled={disabled} onClick={() => onChange([...rows, ''])}>
+            <Plus />
+            {addLabel}
+          </Button>
+        ) : (
+          <span />
+        )}
+        <span className="font-desc text-xs text-description">{t.nodes.panel.max(MAX_PANEL_ENDPOINTS)}</span>
+      </div>
+    </>
+  )
+}
+
 /** The panel's gRPC addresses: agents try them, in order, before the --panel address they were installed with. */
 function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
   const t = useT()
@@ -682,18 +735,25 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
   const panel = useQuery({ ...q.panelEndpoints(), retry: false })
   // null: the draft is the saved list; set once the admin edits a row.
   const [rows, setRows] = React.useState<string[] | null>(null)
+  const [retiredRows, setRetiredRows] = React.useState<string[] | null>(null)
   const [rejected, setRejected] = React.useState(false)
   const saved = panel.data?.endpoints ?? []
   const draft = rows ?? saved
   const cleaned = draft.map((r) => r.trim()).filter(Boolean)
   const invalid = draft.some((r) => r.trim() && !isValidPanelEndpoint(r.trim()))
   const dirty = !sameEndpoints(cleaned, saved)
+  const savedRetired = panel.data?.retired ?? []
+  const retiredDraft = retiredRows ?? savedRetired
+  const retiredCleaned = retiredDraft.map((r) => r.trim()).filter(Boolean)
+  const retiredInvalid = retiredDraft.some((r) => r.trim() && !isValidPanelEndpoint(r.trim()))
+  const retiredDirty = !sameEndpoints(retiredCleaned, savedRetired)
   const names = new Map(nodes.map((n) => [n.id, n.name]))
   const save = useMutation({
-    mutationFn: () => api.putPanelEndpoints(cleaned),
+    mutationFn: () => api.putPanelEndpoints(cleaned, retiredDirty ? retiredCleaned : undefined),
     onSuccess: (r) => {
       qc.setQueryData(qk.panelEndpoints, r)
       setRows(null)
+      setRetiredRows(null)
       setRejected(false)
       toast(t.nodes.panel.saved)
     },
@@ -702,10 +762,6 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
       else toastError(t, e)
     },
   })
-  const setRow = (i: number, value: string) => {
-    setRows(draft.map((r, j) => (j === i ? value : r)))
-    setRejected(false)
-  }
   return (
     <Card className="min-w-0" data-testid="panel-endpoints">
       <CardHeader className={SEC_HEAD} icon={<Globe />} title={t.nodes.panel.title} description={t.nodes.panel.body} />
@@ -714,53 +770,29 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
         <ErrorState error={panel.error} onRetry={() => panel.refetch()} />
       ) : (
         <>
-          <div className="flex flex-col gap-2">
-            {draft.map((r, i) => {
-              const bad = !!r.trim() && !isValidPanelEndpoint(r.trim())
-              return (
-                <div key={i} className="flex flex-col gap-1">
-                  <div className="flex items-center gap-1">
-                    <Input
-                      inputSize="sm"
-                      className="font-mono text-sm"
-                      value={r}
-                      placeholder={t.nodes.panel.placeholder}
-                      disabled={panel.isPending || save.isPending}
-                      aria-label={`${t.nodes.panel.endpoint} ${i + 1}`}
-                      aria-invalid={bad || undefined}
-                      autoComplete="off"
-                      spellCheck={false}
-                      onChange={(e) => setRow(i, e.target.value)}
-                    />
-                    <Button
-                      size="icon-sm"
-                      variant="danger-ghost"
-                      aria-label={t.nodes.panel.remove}
-                      disabled={save.isPending}
-                      onClick={() => setRows(draft.filter((_, j) => j !== i))}
-                    >
-                      <X />
-                    </Button>
-                  </div>
-                  {bad && (
-                    <p className="font-desc text-xs text-danger-fg" role="alert">
-                      {t.nodes.panel.invalid}
-                    </p>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {draft.length < MAX_PANEL_ENDPOINTS ? (
-              <Button size="sm" variant="ghost" className="-ml-2" disabled={save.isPending} onClick={() => setRows([...draft, ''])}>
-                <Plus />
-                {t.nodes.panel.add}
-              </Button>
-            ) : (
-              <span />
-            )}
-            <span className="font-desc text-xs text-description">{t.nodes.panel.max(MAX_PANEL_ENDPOINTS)}</span>
+          <EndpointRows
+            rows={draft}
+            label={t.nodes.panel.endpoint}
+            addLabel={t.nodes.panel.add}
+            disabled={panel.isPending || save.isPending}
+            onChange={(next) => {
+              setRows(next)
+              setRejected(false)
+            }}
+          />
+          <div className="flex flex-col gap-2 border-t border-border-light pt-4" data-testid="panel-retired">
+            <h3 className="text-sm font-medium text-title">{t.nodes.panel.retiredTitle}</h3>
+            <p className="font-desc text-xs text-description">{t.nodes.panel.retiredBody}</p>
+            <EndpointRows
+              rows={retiredDraft}
+              label={t.nodes.panel.retiredEndpoint}
+              addLabel={t.nodes.panel.retiredAdd}
+              disabled={panel.isPending || save.isPending}
+              onChange={(next) => {
+                setRetiredRows(next)
+                setRejected(false)
+              }}
+            />
           </div>
           {rejected && (
             <Callout tone="danger" title={t.nodes.panel.rejectedTitle}>
@@ -768,7 +800,7 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
             </Callout>
           )}
           <div className="flex justify-end">
-            <Button variant="primary" loading={save.isPending} disabled={invalid || !dirty || panel.isPending} onClick={() => save.mutate()}>
+            <Button variant="primary" loading={save.isPending} disabled={invalid || retiredInvalid || (!dirty && !retiredDirty) || panel.isPending} onClick={() => save.mutate()}>
               {t.common.save}
             </Button>
           </div>

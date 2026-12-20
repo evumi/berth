@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -39,6 +40,13 @@ type pool struct {
 	mu       sync.Mutex
 	timeout  time.Duration // active check timeout (pool.mu)
 	backends []*backend
+
+	lastReason string // reason of the latest failure, active or passive (pool.mu)
+	// out links the pool to the outage tracker (set by Apply; nil in unit tests). outOpen is
+	// true while an outage of the host is open, so the request path only takes the tracker lock
+	// then.
+	out     atomic.Pointer[outageRef]
+	outOpen atomic.Bool
 }
 
 // The service's health timeout bounds one active check. Zero is an older panel.
@@ -136,7 +144,7 @@ func (p *pool) pickPrimaryLocked(choose func(func(*backend) bool) *backend, heal
 
 func (p *pool) markDown(b *backend, until time.Time) {
 	p.mu.Lock()
-	b.downUntil = until
+	b.downUntil, p.lastReason = until, "connect"
 	p.mu.Unlock()
 }
 
@@ -199,6 +207,17 @@ func (p *pool) release(b *backend) {
 // every backend is out the edge still answers 503: an instance that reports not ready may not
 // be allowed to serve (it lost its writer role), so the edge never sends traffic to one anyway.
 func (p *pool) record(b *backend, ok bool, reason string, failures int, now time.Time, interval, retry time.Duration) (was, is bool, fails int) {
+	was, is, fails = p.recordLocked(b, ok, reason, failures, now, interval, retry)
+	// After the pool lock is released: the tracker takes its own lock first, then the pool's.
+	if ok {
+		p.reached(now)
+	} else if !is {
+		p.out.Load().down(p, now, false)
+	}
+	return was, is, fails
+}
+
+func (p *pool) recordLocked(b *backend, ok bool, reason string, failures int, now time.Time, interval, retry time.Duration) (was, is bool, fails int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	was = !b.unhealthy
@@ -206,7 +225,7 @@ func (p *pool) record(b *backend, ok bool, reason string, failures int, now time
 	if ok {
 		b.unhealthy, b.fails, b.streak, b.reason, b.slow, b.nextCheck = false, 0, 0, "", false, now.Add(interval)
 	} else {
-		b.reason = reason
+		b.reason, p.lastReason = reason, reason
 		// Fail open needs the whole streak to be timeouts: one "not ready" answer (or a refused or
 		// unreachable dial) that took the backend out must not be forgotten by a later slow check.
 		if reason != "timeout" {
@@ -284,10 +303,13 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		resp, err := t.base.RoundTrip(out)
 		if err == nil {
 			timing.record(b.node, t.now().Sub(start))
+			p.reached(t.now())
 			return resp, nil
 		}
 		lastErr = err
 		if !isDialError(err) {
+			// Not evidence either way for an outage: on a lossy link a connection is made
+			// now and then and the request still dies on it.
 			return nil, err
 		}
 		p.markDown(b, t.now().Add(passiveDown))
@@ -303,6 +325,13 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		lastErr = errNoBackend
 	}
 	return nil, lastErr
+}
+
+// reached ends an open outage: a backend answered a proxied request.
+func (p *pool) reached(now time.Time) {
+	if p.outOpen.Load() {
+		p.out.Load().up(now)
+	}
 }
 
 var errNoBackend = errors.New("no backend")

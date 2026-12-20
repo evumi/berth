@@ -742,7 +742,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.endpoints == nil {
 			return &agentpb.CommandResult{Error: "panel endpoints are not available on this node"}
 		}
-		if err := d.endpoints.set(c.PanelEndpoints.GetAddrs(), c.PanelEndpoints.GetMeshControlAddr()); err != nil {
+		if err := d.endpoints.apply(c.PanelEndpoints.GetAddrs(), c.PanelEndpoints.GetMeshControlAddr(), c.PanelEndpoints.GetRetired()); err != nil {
 			return fail(err, nil)
 		}
 		return ok()

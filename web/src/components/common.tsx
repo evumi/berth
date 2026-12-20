@@ -4,10 +4,10 @@ import { Check, ChevronDown, Copy, RefreshCw, TriangleAlert } from 'lucide-react
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger, Tooltip } from '@/components/ui/menu'
-import { toast } from '@/components/ui/feedback'
+import { Callout, toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
-import { useT, errorText } from '@/i18n'
-import type { EnvStatus, NodeStatus, ServiceEnvStatus } from '@/lib/types'
+import { fmtDateTime, useLang, useT, errorText } from '@/i18n'
+import type { EnvStatus, IngressOutage, NodeStatus, ServiceEnvStatus } from '@/lib/types'
 import type { StatusKey } from '@/lib/release'
 
 type Tone = 'ok' | 'warn' | 'danger' | 'progress' | 'neutral'
@@ -79,6 +79,32 @@ export function DeployStatusBadge({ status, runtimeStatus, paused, sleeping, cla
         {t.status[status]}
       </StatusPill>
     </Tooltip>
+  )
+}
+
+/**
+ * Ingress nodes that answered 503 for a service whose containers are healthy: the status badge
+ * stays green then, so say it. Danger while one is ongoing, warning once all have ended.
+ * `host` narrows it to one domain.
+ */
+export function IngressOutageNotice({ outages, host, className }: { outages: IngressOutage[] | undefined; host?: string; className?: string }) {
+  const t = useT()
+  const lang = useLang()
+  const list = (outages ?? []).filter((o) => !host || o.host === host)
+  if (list.length === 0) return null
+  const ongoing = list.some((o) => !o.until)
+  return (
+    <Callout tone={ongoing ? 'danger' : 'warn'} className={className}>
+      <div className="flex flex-col gap-1" data-testid="ingress-outages">
+        {list.map((o) => (
+          <p key={`${o.node_id}/${o.host}/${o.since}`}>
+            {o.until ? t.ingressOutage.ended(o.node_name, o.host, fmtDateTime(lang, o.since), fmtDateTime(lang, o.until), o.responses) : t.ingressOutage.ongoing(o.node_name, o.host, fmtDateTime(lang, o.since), o.responses)}
+            {t.ingressOutage.reason[o.reason] && <span className="text-description"> ({t.ingressOutage.reason[o.reason]})</span>}
+          </p>
+        ))}
+        <p className="text-description">{t.ingressOutage.hint}</p>
+      </div>
+    </Callout>
   )
 }
 

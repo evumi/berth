@@ -21,12 +21,17 @@ const (
 	KindAutoscaleBlocked = "autoscale_blocked"
 	KindAutoscaleAtMax   = "autoscale_at_max"
 	KindNodeDisk         = "node_disk"
-	KindUptime           = "uptime"
-	KindOTelErrorRate    = "otel_error_rate"
-	KindOTelP95Latency   = "otel_p95_latency"
-	KindOTelDropped      = "otel_dropped"
-	KindErrorNew         = "error_new"
-	KindErrorSpike       = "error_spike"
+	// Connectivity kinds (connectivity.go). node_offline and node_flapping watch the nodes'
+	// control connections; edge_no_backend watches what the ingress nodes can reach.
+	KindNodeOffline    = "node_offline"
+	KindNodeFlapping   = "node_flapping"
+	KindEdgeNoBackend  = "edge_no_backend"
+	KindUptime         = "uptime"
+	KindOTelErrorRate  = "otel_error_rate"
+	KindOTelP95Latency = "otel_p95_latency"
+	KindOTelDropped    = "otel_dropped"
+	KindErrorNew       = "error_new"
+	KindErrorSpike     = "error_spike"
 	// Object storage cluster kinds (storage.go): org-wide, one target per cluster or member.
 	KindStorageMemberOffline = "storage_member_offline"
 	KindStorageNoQuorum      = "storage_no_quorum"
@@ -45,6 +50,7 @@ type spec struct {
 	integer              bool   // the threshold is a count
 	unit                 string // optional explicit unit ("ms"); empty uses count/percent
 	wMin, wMax, wDefault int    // window in seconds; 0 bounds mean none
+	wStep                int    // the window is a multiple of this many seconds; 0 means 60
 	minRequests          int    // default; 0 means the kind has none
 	enabled              bool   // default
 	platform             bool   // only the platform admins' org has it, org-wide only
@@ -61,12 +67,20 @@ var specs = map[string]spec{
 	KindAutoscaleBlocked: {event: notify.AutoscaleBlocked, wMin: 60, wMax: 3600, wDefault: 300, enabled: true, serviceScoped: true},
 	KindAutoscaleAtMax:   {event: notify.AutoscaleAtMax, wMin: 60, wMax: 7200, wDefault: 900, enabled: true, serviceScoped: true},
 	KindNodeDisk:         {event: notify.NodeDiskHigh, tMin: 1, tMax: 99, tDefault: 90, platform: true},
-	KindUptime:           {event: notify.UptimeDown, enabled: true, serviceScoped: true},
-	KindOTelErrorRate:    {event: notify.OTelErrorRate, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
-	KindOTelP95Latency:   {event: notify.OTelP95Latency, tMin: 50, tMax: 60000, tDefault: 1000, unit: "ms", wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
-	KindOTelDropped:      {event: notify.OTelDropped, tMin: 1, tMax: 1_000_000, tDefault: 10, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
-	KindErrorNew:         {event: notify.ErrorNew, wMin: 60, wMax: 86400, wDefault: 300, serviceScoped: true},
-	KindErrorSpike:       {event: notify.ErrorSpike, tMin: 1, tMax: 1_000_000, tDefault: 50, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
+	// The window is how long the node's control connection must be down. Short on purpose:
+	// the links that hurt drop for under a minute, well inside the two-minute offline grace
+	// after which the existing node.offline notice and the failover start.
+	KindNodeOffline: {event: notify.NodeUnreachable, wMin: 15, wMax: 3600, wDefault: 30, wStep: 15, enabled: true, platform: true},
+	// Threshold: unclean disconnects within the window.
+	KindNodeFlapping: {event: notify.NodeFlapping, tMin: 2, tMax: 100, tDefault: 3, integer: true, wMin: 600, wMax: 7 * 86400, wDefault: 86400, enabled: true, platform: true},
+	// The window is how long an ingress node must have had no usable backend for the service.
+	KindEdgeNoBackend:  {event: notify.EdgeNoBackend, wMin: 15, wMax: 3600, wDefault: 30, wStep: 15, enabled: true, serviceScoped: true},
+	KindUptime:         {event: notify.UptimeDown, enabled: true, serviceScoped: true},
+	KindOTelErrorRate:  {event: notify.OTelErrorRate, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
+	KindOTelP95Latency: {event: notify.OTelP95Latency, tMin: 50, tMax: 60000, tDefault: 1000, unit: "ms", wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
+	KindOTelDropped:    {event: notify.OTelDropped, tMin: 1, tMax: 1_000_000, tDefault: 10, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
+	KindErrorNew:       {event: notify.ErrorNew, wMin: 60, wMax: 86400, wDefault: 300, serviceScoped: true},
+	KindErrorSpike:     {event: notify.ErrorSpike, tMin: 1, tMax: 1_000_000, tDefault: 50, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
 	// The window is the grace period: the condition must hold that long before it fires.
 	KindStorageMemberOffline: {event: notify.StorageMemberOffline, wMin: 60, wMax: 3600, wDefault: 300, enabled: true},
 	KindStorageNoQuorum:      {event: notify.StorageNoQuorum, wMin: 60, wMax: 3600, wDefault: 60, enabled: true},
@@ -79,8 +93,16 @@ var specs = map[string]spec{
 }
 
 // Kinds lists the rule kinds in display order.
-var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike, KindNodeDisk,
+var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindEdgeNoBackend, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike, KindNodeDisk, KindNodeOffline, KindNodeFlapping,
 	KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification}
+
+// windowStep is the granularity of a kind's window in seconds.
+func (s spec) windowStep() int {
+	if s.wStep > 0 {
+		return s.wStep
+	}
+	return 60
+}
 
 // Event is the notification event kind of a rule kind ("" for an unknown kind).
 func Event(kind string) string { return specs[kind].event }
@@ -116,6 +138,8 @@ type Bounds struct {
 	Default float64 `json:"default"`
 	Integer bool    `json:"integer,omitempty"`
 	Unit    string  `json:"unit,omitempty"` // threshold: count | percent
+	// Step: a window is a multiple of this many seconds. Absent: whole minutes.
+	Step int `json:"step,omitempty"`
 }
 
 // KindInfo describes a rule kind for clients (GET .../alerts/kinds).
@@ -149,7 +173,7 @@ func KindInfos(platform bool) []KindInfo {
 			info.Threshold = &Bounds{Min: s.tMin, Max: s.tMax, Default: s.tDefault, Integer: s.integer, Unit: unit}
 		}
 		if s.wMax > 0 {
-			info.Window = &Bounds{Min: float64(s.wMin), Max: float64(s.wMax), Default: float64(s.wDefault), Integer: true}
+			info.Window = &Bounds{Min: float64(s.wMin), Max: float64(s.wMax), Default: float64(s.wDefault), Integer: true, Step: s.wStep}
 		}
 		if s.minRequests > 0 {
 			info.MinRequests = &Bounds{Min: 1, Max: 1_000_000, Default: float64(s.minRequests), Integer: true}

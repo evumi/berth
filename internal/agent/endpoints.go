@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ const panelEndpointsFile = "panel-endpoints.json"
 // maxPanelEndpoints bounds the pushed list: every address is one dial in the rotation.
 const maxPanelEndpoints = 8
 
+// maxRetiredEndpoints bounds the retired list, like the panel's own cap.
+const maxRetiredEndpoints = 16
+
 // panelEndpoints is the dial order: the control plane's mesh address once this node joined
 // the mesh, the pushed addresses, then agent.env's panel address.
 type panelEndpoints struct {
@@ -36,6 +40,14 @@ type panelEndpoints struct {
 	// meshControl is the control plane's own mesh address (host:port) the panel pushed, "" when
 	// there is none (docs/CONTROL-PLANE-OVER-MESH.md).
 	meshControl string
+	// retired are addresses of a control plane that is gone for good. They are never dialed,
+	// not even when they are the --panel flag's address.
+	retired []string
+	// current is the address of the stream in use ("" none); the panel cannot retire it.
+	current string
+	// emptyWarnedVer is the version whose "retiring would leave nothing to dial" warning was logged.
+	emptyWarnedVer uint64
+	log            *slog.Logger // nil: no logging
 	// version changes with every set, so the reconnect loop restarts at the first address.
 	version uint64
 }
@@ -43,6 +55,7 @@ type panelEndpoints struct {
 type panelEndpointsFileData struct {
 	Addrs       []string `json:"addrs"`
 	MeshControl string   `json:"mesh_control,omitempty"`
+	Retired     []string `json:"retired,omitempty"` // absent in files written by older agents
 }
 
 func openPanelEndpoints(dataDir, panelAddr string) (*panelEndpoints, error) {
@@ -67,13 +80,24 @@ func openPanelEndpoints(dataDir, panelAddr string) (*panelEndpoints, error) {
 			return nil, fmt.Errorf("panel endpoints file: mesh control: %w", err)
 		}
 	}
-	p.pushed, p.meshControl = addrs, f.MeshControl
+	retired, err := validRetiredEndpoints(f.Retired)
+	if err != nil {
+		return nil, fmt.Errorf("panel endpoints file: retired: %w", err)
+	}
+	p.pushed, p.meshControl, p.retired = addrs, f.MeshControl, retired
 	return p, nil
 }
 
-// set validates addrs and the mesh control address ("" none), persists them and makes them
-// the next dial order. On error nothing changes.
+// set is apply without retired addresses (they are cleared).
 func (p *panelEndpoints) set(addrs []string, meshControl string) error {
+	return p.apply(addrs, meshControl, nil)
+}
+
+// apply validates addrs, the mesh control address ("" none) and the retired addresses,
+// persists them and makes them the next dial order. On error nothing changes. A retired entry
+// that the same message lists as live, or that this agent's current stream runs on, is
+// ignored: the panel's live list wins and a stream is never cut off by its own panel.
+func (p *panelEndpoints) apply(addrs []string, meshControl string, retired []string) error {
 	valid, err := validPanelEndpoints(addrs)
 	if err != nil {
 		return err
@@ -83,21 +107,94 @@ func (p *panelEndpoints) set(addrs []string, meshControl string) error {
 			return fmt.Errorf("mesh control: %w", err)
 		}
 	}
-	b, err := json.Marshal(panelEndpointsFileData{Addrs: valid, MeshControl: meshControl})
+	ret, err := validRetiredEndpoints(retired)
 	if err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if slices.Equal(p.pushed, valid) && p.meshControl == meshControl {
+	ret = slices.DeleteFunc(ret, func(r string) bool {
+		n := normPanelAddr(r)
+		switch {
+		case meshControl != "" && normPanelAddr(meshControl) == n,
+			slices.ContainsFunc(valid, func(a string) bool { return normPanelAddr(a) == n }):
+			p.logWarn("ignoring retired panel address that the same push lists as live", "addr", r)
+			return true
+		case p.current != "" && normPanelAddr(p.current) == n:
+			p.logWarn("ignoring retired panel address this node is connected on", "addr", r)
+			return true
+		}
+		return false
+	})
+	if slices.Equal(p.pushed, valid) && p.meshControl == meshControl && slices.Equal(p.retired, ret) {
 		return nil // nothing to write; the dial order does not restart either
+	}
+	b, err := json.Marshal(panelEndpointsFileData{Addrs: valid, MeshControl: meshControl, Retired: ret})
+	if err != nil {
+		return err
 	}
 	if err := writePanelEndpoints(p.path, b); err != nil {
 		return err
 	}
-	p.pushed, p.meshControl = valid, meshControl
+	changed := !slices.Equal(p.retired, ret)
+	p.pushed, p.meshControl, p.retired = valid, meshControl, ret
 	p.version++
+	if changed {
+		p.logFlagRetiredLocked()
+	}
 	return nil
+}
+
+// noteDialed records the address the current stream was dialed on.
+func (p *panelEndpoints) noteDialed(addr string) {
+	p.mu.Lock()
+	p.current = addr
+	p.mu.Unlock()
+}
+
+// logFlagRetired says once at startup that the --panel address was retired by the panel.
+func (p *panelEndpoints) logFlagRetired() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.logFlagRetiredLocked()
+}
+
+func (p *panelEndpoints) logFlagRetiredLocked() {
+	if p.isRetired(p.panelAddr) {
+		p.logWarn("the --panel address was retired by the panel and is no longer dialed; update the --panel argument of the agent's unit",
+			"panel_flag", p.panelAddr)
+	}
+}
+
+func (p *panelEndpoints) logWarn(msg string, args ...any) {
+	if p.log != nil {
+		p.log.Warn(msg, args...)
+	}
+}
+
+func (p *panelEndpoints) isRetired(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	n := normPanelAddr(addr)
+	return slices.ContainsFunc(p.retired, func(r string) bool { return normPanelAddr(r) == n })
+}
+
+// withoutRetired drops retired addresses from list. When that would leave nothing it returns
+// list unchanged: an agent with only a retired address still tries it rather than go silent.
+func (p *panelEndpoints) withoutRetired(list []string) []string {
+	if len(p.retired) == 0 {
+		return list
+	}
+	out := slices.DeleteFunc(slices.Clone(list), p.isRetired)
+	if len(out) == 0 {
+		if p.emptyWarnedVer != p.version+1 {
+			p.emptyWarnedVer = p.version + 1
+			p.logWarn("every panel address is retired; keeping them so the node can still reconnect", "panels", list)
+		}
+		return list
+	}
+	return out
 }
 
 // dialList returns the addresses to dial in order, the index to prefer (-1 none) and the
@@ -106,18 +203,37 @@ func (p *panelEndpoints) set(addrs []string, meshControl string) error {
 func (p *panelEndpoints) dialList(withMesh bool) ([]string, int, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	list := panelDialList(p.pushed, p.panelAddr)
-	if withMesh && p.meshControl != "" {
-		return panelDialList(append([]string{p.meshControl}, p.pushed...), p.panelAddr), 0, p.version
+	if withMesh && p.meshControl != "" && !p.isRetired(p.meshControl) {
+		list := p.withoutRetired(panelDialList(append([]string{p.meshControl}, p.pushed...), p.panelAddr))
+		if list[0] == p.meshControl {
+			return list, 0, p.version
+		}
 	}
-	return list, -1, p.version
+	return p.withoutRetired(panelDialList(p.pushed, p.panelAddr)), -1, p.version
 }
 
-// meshAddr is the control plane's mesh address ("" none).
+// meshAddr is the control plane's mesh address ("" none, or retired).
 func (p *panelEndpoints) meshAddr() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.isRetired(p.meshControl) {
+		return ""
+	}
 	return p.meshControl
+}
+
+// retiredList is the retired addresses this node holds.
+func (p *panelEndpoints) retiredList() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.retired)
+}
+
+// probeList is addrs without retired addresses, for the outage diagnostic.
+func (p *panelEndpoints) probeList(addrs []string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.withoutRetired(addrs)
 }
 
 // pushedList is what the panel last pushed (Hello reports it so the panel can tell whether
@@ -128,10 +244,36 @@ func (p *panelEndpoints) pushedList() []string {
 	return slices.Clone(p.pushed)
 }
 
+// normPanelAddr compares addresses case-insensitively on the host.
+func normPanelAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return strings.ToLower(addr)
+	}
+	return net.JoinHostPort(strings.ToLower(host), port)
+}
+
+// validRetiredEndpoints checks every address and drops repeats.
+func validRetiredEndpoints(addrs []string) ([]string, error) {
+	var out []string
+	for _, a := range addrs {
+		if err := checkPanelEndpoint(a); err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(out, func(o string) bool { return normPanelAddr(o) == normPanelAddr(a) }) {
+			out = append(out, a)
+		}
+	}
+	if len(out) > maxRetiredEndpoints {
+		return nil, fmt.Errorf("at most %d retired panel endpoints, got %d", maxRetiredEndpoints, len(out))
+	}
+	return out, nil
+}
+
 func panelDialList(pushed []string, panelAddr string) []string {
 	var out []string
 	for _, a := range append(slices.Clone(pushed), panelAddr) {
-		if !slices.Contains(out, a) {
+		if !slices.ContainsFunc(out, func(o string) bool { return normPanelAddr(o) == normPanelAddr(a) }) {
 			out = append(out, a)
 		}
 	}

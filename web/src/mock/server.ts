@@ -623,6 +623,10 @@ function summary(s: Service) {
         updated_at: last ? (last.finished_at ?? last.created_at) : undefined,
         url: dom ? `https://${dom.hostname}` : undefined,
         instances: live && !s.paused && !(s.sleeping && e.kind === 'production') ? s.replicas : 0,
+        // The ingress cannot reach the containers over the mesh: they look healthy, visitors get 503.
+        ingress_outages: s.id === 'svc_web' && e.id === 'env_shop_prod'
+          ? [{ node_id: 'node_tokyo1', node_name: 'tokyo-1', region: 'hk', host: 'web-production.harbor.berth.example.com', since: new Date(Date.now() - 38 * 60_000).toISOString(), responses: 24, backends: 2, reason: 'timeout' }]
+          : undefined,
       }
     })
 }
@@ -2876,6 +2880,16 @@ on('PUT', '/nodes/panel-backends', (_m, body) => {
   panelBackends = values as string[]
   return json(200, { backends: panelBackends })
 })
+// Control-connection history: tokyo-2 has an unstable link, the rest is quiet.
+function nodeConnectivity(id: string) {
+  const at = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
+  const drop = (leftMin: number, awaySec: number, reason: string, path: 'mesh' | 'public', clean = false) =>
+    ({ left_at: at(leftMin), back_at: at(leftMin - awaySec / 60), away_seconds: awaySec, reason, path, clean })
+  const recent = id === 'node_tokyo2'
+    ? [drop(35, 56, 'DeadlineExceeded: missed heartbeats', 'mesh'), drop(190, 41, 'Unavailable: transport is closing', 'mesh'), drop(600, 12, 'agent restart', 'mesh', true), drop(840, 75, 'DeadlineExceeded: missed heartbeats', 'public')]
+    : []
+  return { window_seconds: 86400, drops: recent.filter((d) => !d.clean).length, recent }
+}
 on('GET', '/nodes', () => {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
   for (const n of F.nodes) {
@@ -2888,7 +2902,7 @@ on('GET', '/nodes', () => {
     }
   }
   const now = Math.floor(Date.now() / 60e3) * 60e3
-  return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)), usage: nodeUsageAt(n, Date.now()) })))
+  return list(F.nodes.map((n) => ({ ...n, connectivity: nodeConnectivity(n.id), memory: nodeMemoryAt(n, now, Math.round(now / 60e3)), usage: nodeUsageAt(n, Date.now()) })))
 })
 const ingressReadyAt = new Map<string, number>()
 // ?ingress=ok (default) finishes normally. 'activating-error' sticks in the activating phase
@@ -3104,9 +3118,11 @@ on('POST', '/nodes/:n/drain', (m) => {
 
 // Each agent's panel endpoint list; an agent too old for the feature never receives one.
 let panelEndpoints: string[] = []
+let panelRetired: string[] = []
 const agentEndpoints: Record<string, string[]> = { node_tokyo2: ['panel-old.harbor.dev:7001'] }
 const panelEndpointsView = () => ({
   endpoints: panelEndpoints,
+  retired: panelRetired,
   nodes: F.nodes
     .filter((n) => n.status === 'online')
     .map((n) => ({ node_id: n.id, supported: n.version >= '0.4.2', endpoints: agentEndpoints[n.id] ?? [],
@@ -3121,6 +3137,11 @@ on('PUT', '/nodes/panel-endpoints', (_m, b) => {
   for (const e of list) {
     const m = typeof e === 'string' && /^(\[[0-9a-fA-F:.]+\]|[^\s:[\]]+):(\d{1,5})$/.exec(e)
     if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535) return err(422, 'invalid', `${e} is not host:port`, 'endpoints')
+  }
+  const retired: unknown = b?.retired
+  if (retired !== undefined) {
+    if (!Array.isArray(retired) || retired.length > 8 || retired.some((e) => typeof e !== 'string' || !/^[^\s:[\]]+:\d{1,5}$/.test(e))) return err(422, 'invalid', 'retired must be a list of at most 8 host:port', 'retired')
+    panelRetired = [...(retired as string[])]
   }
   panelEndpoints = [...(list as string[])]
   for (const n of F.nodes) if (n.status === 'online' && n.version >= '0.4.2') agentEndpoints[n.id] = [...panelEndpoints]

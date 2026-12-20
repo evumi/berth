@@ -50,7 +50,7 @@ const testTimeout = 20 * time.Second
 // alertKind reports whether kind is an alert rule event (it has a firing/resolved state).
 func alertKind(kind string) bool {
 	switch kind {
-	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, UptimeDown,
+	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, UptimeDown,
 		OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
 		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		return true
@@ -142,6 +142,15 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		if resolved {
 			e.Value = 62
 		}
+	case NodeUnreachable:
+		e.Node, e.Value, e.Window = "node-example", 95, 30*time.Second
+	case NodeFlapping:
+		e.Node, e.Count, e.Threshold, e.Window = "node-example", 5, 3, 24*time.Hour
+		if resolved {
+			e.Count = 1
+		}
+	case EdgeNoBackend:
+		e.Node, e.Hostname, e.Value, e.Count, e.Window = "edge-example", "app.example.com", 120, 24, 30*time.Second
 	case UptimeDown:
 		e.Monitor, e.Hostname, e.Value = "Example homepage", "app.example.com", 3
 	case OTelErrorRate:

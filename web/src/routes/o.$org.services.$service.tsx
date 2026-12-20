@@ -16,7 +16,7 @@ import { ConfirmDialog } from '@/components/confirm'
 import { FrozenBanner, ReleaseNotice, releaseToast, useReleaseGate } from '@/components/release'
 import { useServiceEnv } from '@/components/service-ctx'
 import { PreviewBanner, envLabel, pullRequestUrl } from '@/components/preview'
-import { DeployStatusBadge } from '@/components/common'
+import { DeployStatusBadge, IngressOutageNotice } from '@/components/common'
 import { ResumeServiceButton } from '@/components/service-pause'
 import { WakeServiceButton } from '@/components/scale-to-zero'
 import { SourceIcon, SourceLine } from '@/components/source'
@@ -247,6 +247,7 @@ function ServiceLayout() {
         />
       )}
       {gate.frozen && !onDeploymentDetail && <FrozenBanner frozen={gate.frozen} />}
+      {!onDeploymentDetail && <IngressOutageNotice outages={st?.ingress_outages} />}
       <ConfirmDialog
         open={overrideOpen}
         onOpenChange={setOverrideOpen}

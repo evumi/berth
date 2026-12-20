@@ -1,0 +1,266 @@
+package alerts
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+func (w *world) node(n core.Node) {
+	w.t.Helper()
+	must(w.t, w.ms.System().UpsertNode(context.Background(), &n))
+}
+
+func (w *world) drop(node string, ago, lasted time.Duration, clean bool) {
+	w.t.Helper()
+	d := store.NodeDisconnect{NodeID: node, LeftAt: w.clk.since(ago), Reason: "DeadlineExceeded: missed heartbeats", Clean: clean}
+	if lasted > 0 {
+		d.BackAt = d.LeftAt.Add(lasted)
+	}
+	must(w.t, w.ms.System().AddNodeDisconnect(context.Background(), d))
+}
+
+// The Seoul node's drops lasted 52 to 57 s: shorter than the two-minute offline grace, and
+// often over before the next evaluation. Each one opens an incident anyway.
+func TestNodeOfflineCatchesAShortDrop(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOnline, LastSeen: w.clk.Now()})
+	expect(t, w.eval())
+	// It left 57 s ago and has been back for one second: no round saw it away.
+	w.drop("nod_kr", 57*time.Second, 56*time.Second, false)
+	got := w.eval()
+	expect(t, got, "node.unreachable/firing")
+	if got[0].Node != "seoul-1" || got[0].Value != 56 || got[0].Window != 30*time.Second {
+		t.Fatalf("event %+v", got[0])
+	}
+	w.clk.Add(time.Minute)
+	expect(t, w.eval()) // still inside the hold: one notice, not one per round
+	w.clk.Add(90 * time.Second)
+	got = w.eval()
+	expect(t, got, "node.unreachable/resolved")
+	if got[0].Value != 56 { // the resolved notice says how long it was away
+		t.Fatalf("resolved value %v", got[0].Value)
+	}
+}
+
+func TestNodeOfflineWhileAway(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOffline, LastSeen: w.clk.Now()})
+	w.drop("nod_kr", 0, 0, false)
+	w.clk.Add(20 * time.Second)
+	expect(t, w.eval()) // 20 s: under the 30 s window
+	w.clk.Add(20 * time.Second)
+	got := w.eval()
+	expect(t, got, "node.unreachable/firing")
+	if got[0].Value != 40 {
+		t.Fatalf("value %v", got[0].Value)
+	}
+	// Back: the row closes, the incident stays for the hold, then resolves.
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOnline, LastSeen: w.clk.Now()})
+	must(t, w.ms.System().EndNodeDisconnects(context.Background(), "nod_kr", w.clk.Now()))
+	expect(t, w.eval())
+	w.clk.Add(recoveryHold)
+	expect(t, w.eval(), "node.unreachable/resolved")
+}
+
+func TestNodeOfflineSkips(t *testing.T) {
+	now := newClock().Now()
+	tests := []struct {
+		name string
+		node core.Node
+		drop bool
+	}{
+		{"a drop shorter than the window", core.Node{Status: core.NodeOnline, LastSeen: now}, false},
+		{"taken out of service", core.Node{Status: core.NodeOffline, LastSeen: now, OfflineState: core.NodeOfflineDone}, true},
+		{"ephemeral runner", core.Node{Status: core.NodeOffline, LastSeen: now, Ephemeral: true}, true},
+		{"never connected", core.Node{Status: core.NodePending}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.clk.Add(10 * time.Minute)
+			tc.node.ID, tc.node.Name = "nod_x", "x"
+			w.node(tc.node)
+			if tc.drop {
+				w.drop("nod_x", 5*time.Minute, 0, false)
+			} else {
+				w.drop("nod_x", 40*time.Second, 20*time.Second, false)
+			}
+			expect(t, w.eval())
+		})
+	}
+}
+
+// After a panel restart every node is offline until it reconnects, with no stored drop: that
+// is the panel's absence, not the node's.
+func TestNodeOfflineAfterPanelRestart(t *testing.T) {
+	w := newWorld(t)
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOffline, LastSeen: w.clk.since(10 * time.Minute)})
+	w.m = w.manager() // started now
+	w.clk.Add(20 * time.Second)
+	expect(t, w.eval())
+	w.clk.Add(20 * time.Second) // it never came back
+	expect(t, w.eval(), "node.unreachable/firing")
+}
+
+func TestNodeFlapping(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(48 * time.Hour)
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOnline, LastSeen: w.clk.Now()})
+	w.setRule(KindNodeOffline, func(r *store.AlertRule) { r.Enabled = false })
+	w.drop("nod_kr", 30*time.Hour, 55*time.Second, false) // outside the 24 h window
+	w.drop("nod_kr", 20*time.Hour, 52*time.Second, false)
+	w.drop("nod_kr", 9*time.Hour, 57*time.Second, false)
+	w.drop("nod_kr", 3*time.Hour, 5*time.Second, true) // an agent update: not a link drop
+	expect(t, w.eval())
+	w.drop("nod_kr", 10*time.Minute, 54*time.Second, false)
+	got := w.eval()
+	expect(t, got, "node.flapping/firing")
+	if got[0].Node != "seoul-1" || got[0].Count != 3 || got[0].Threshold != 3 || got[0].Window != 24*time.Hour {
+		t.Fatalf("event %+v", got[0])
+	}
+	w.clk.Add(11 * time.Hour) // the oldest counted drop leaves the window
+	expect(t, w.eval(), "node.flapping/resolved")
+}
+
+func TestNodeLinkRulesOnlyForPlatformOrg(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+	w.eval()
+	for _, kind := range []string{KindNodeOffline, KindNodeFlapping} {
+		rules, err := w.m.Rules(ctx, w.other)
+		must(t, err)
+		for _, r := range rules {
+			if r.Kind == kind {
+				t.Fatalf("tenant org has %s", kind)
+			}
+		}
+		if r := w.rule(kind); !r.Enabled || !r.Builtin {
+			t.Fatalf("platform default %+v", r)
+		}
+	}
+}
+
+// The ingress in another region lost the mesh link to the service's node: the container is
+// healthy where it runs, and visitors through that ingress get the 503 page.
+func TestEdgeNoBackend(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	out := func(since, lasted time.Duration, responses int64) EdgeOutage {
+		o := EdgeOutage{NodeID: "nod_us", NodeName: "us-west-1", ServiceID: w.service, EnvironmentID: w.prod,
+			Host: "evumi.example.com", Since: w.clk.since(since), Responses: responses}
+		if lasted > 0 {
+			o.Until = o.Since.Add(lasted)
+		}
+		return o
+	}
+	expect(t, w.eval())
+	w.edge = []EdgeOutage{out(20*time.Second, 0, 3)}
+	expect(t, w.eval()) // 20 s: under the 30 s window
+	w.clk.Add(20 * time.Second)
+	w.edge = []EdgeOutage{out(40*time.Second, 0, 24)}
+	got := w.eval()
+	expect(t, got, "service.edge_no_backend/firing")
+	if e := got[0]; e.Node != "us-west-1" || e.Hostname != "evumi.example.com" || e.Count != 24 || e.Value != 40 || e.Service != "web" {
+		t.Fatalf("event %+v", e)
+	}
+	// Reachable again: held, then resolved.
+	w.clk.Add(30 * time.Second)
+	w.edge = []EdgeOutage{out(70*time.Second, 50*time.Second, 31)}
+	expect(t, w.eval())
+	w.clk.Add(recoveryHold)
+	w.edge = []EdgeOutage{out(70*time.Second+recoveryHold, 50*time.Second, 31)}
+	got = w.eval()
+	expect(t, got, "service.edge_no_backend/resolved")
+	if e := got[0]; e.Node != "us-west-1" || e.Hostname != "evumi.example.com" || e.Value != 50 || e.Count != 31 {
+		t.Fatalf("resolved event %+v", e)
+	}
+	// The agent has forgotten the outage by the time it resolves: the length is kept.
+	w.edge = []EdgeOutage{out(40*time.Second, 0, 1)}
+	expect(t, w.eval(), "service.edge_no_backend/firing")
+	w.edge = nil
+	got = w.eval()
+	expect(t, got, "service.edge_no_backend/resolved")
+	if got[0].Value != 40 {
+		t.Fatalf("resolved value %v", got[0].Value)
+	}
+}
+
+func TestEdgeNoBackendCaughtAfterItEnded(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	since := w.clk.since(55 * time.Second)
+	w.edge = []EdgeOutage{{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: since, Until: since.Add(50 * time.Second), Responses: 24}}
+	got := w.eval()
+	expect(t, got, "service.edge_no_backend/firing")
+	if got[0].Node != "nod_us" || got[0].Value != 50 {
+		t.Fatalf("event %+v", got[0])
+	}
+}
+
+func TestEdgeNoBackendSkips(t *testing.T) {
+	tests := []struct {
+		name string
+		prep func(w *world, o *EdgeOutage)
+	}{
+		{"shorter than the window", func(w *world, o *EdgeOutage) { o.Since = w.clk.since(10 * time.Second) }},
+		{"ended long ago", func(w *world, o *EdgeOutage) {
+			o.Since = w.clk.since(10 * time.Minute)
+			o.Until = o.Since.Add(time.Minute)
+		}},
+		{"another service", func(_ *world, o *EdgeOutage) { o.ServiceID = "svc_other" }},
+		// A restart or a stop-first deploy: the panel knows, and the other rules speak.
+		{"the service is unhealthy itself", func(w *world, _ *EdgeOutage) { w.unhealthy[w.inst.ID] = w.clk.since(time.Minute) }},
+		{"rule off", func(w *world, _ *EdgeOutage) {
+			w.setRule(KindEdgeNoBackend, func(r *store.AlertRule) { r.Enabled = false })
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.clk.Add(10 * time.Minute)
+			o := EdgeOutage{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: w.clk.since(time.Minute)}
+			tc.prep(w, &o)
+			w.edge = []EdgeOutage{o}
+			for _, e := range w.eval() {
+				if e.Kind == Event(KindEdgeNoBackend) {
+					t.Fatalf("fired: %+v", e)
+				}
+			}
+		})
+	}
+}
+
+func TestSubMinuteWindows(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+	tests := []struct {
+		kind   string
+		window int
+		ok     bool
+	}{
+		{KindEdgeNoBackend, 45, true},
+		{KindEdgeNoBackend, 40, false}, // not a multiple of 15
+		{KindEdgeNoBackend, 0, false},
+		{KindHealthCheck, 90, false}, // the other kinds stay whole minutes
+		{KindHealthCheck, 120, true},
+	}
+	for _, tc := range tests {
+		_, err := w.m.UpdateRule(ctx, w.org, w.rule(tc.kind).ID, RuleInput{WindowSeconds: &tc.window})
+		var ie *InputError
+		if tc.ok && err != nil || !tc.ok && (!errors.As(err, &ie) || ie.Field != "window_seconds") {
+			t.Errorf("%s window %d: %v", tc.kind, tc.window, err)
+		}
+	}
+	for _, k := range KindInfos(true) {
+		if (k.Kind == KindNodeOffline || k.Kind == KindEdgeNoBackend) != (k.Window != nil && k.Window.Step == 15) {
+			t.Errorf("%s window bounds %+v", k.Kind, k.Window)
+		}
+	}
+}

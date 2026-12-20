@@ -27,6 +27,7 @@ const http: AlertKindInfo = {
   kind: 'http_5xx', event: 'service.http_errors', threshold: { min: 0.1, max: 100, default: 5, integer: false, unit: 'percent' },
   window: { min: 60, max: 3600, default: 300 }, min_requests: { min: 1, max: 1_000_000, default: 100 }, default_enabled: false, scopable: true,
 }
+const edge: AlertKindInfo = { kind: 'edge_no_backend', event: 'service.edge_no_backend', threshold: null, window: { min: 15, max: 3600, default: 30, step: 15, integer: true }, min_requests: null, default_enabled: true, scopable: true }
 const oom: AlertKindInfo = { kind: 'oom', event: 'container.oom', threshold: null, window: { min: 60, max: 86400, default: 600 }, min_requests: null, default_enabled: true, scopable: true }
 const uptime: AlertKindInfo = { kind: 'uptime', event: 'uptime.down', threshold: null, window: null, min_requests: null, default_enabled: true, scopable: true }
 
@@ -63,6 +64,14 @@ describe('rule scopes and grouping', () => {
 })
 
 describe('rule form', () => {
+  it('edits windows that may be under a minute in seconds', () => {
+    expect(ruleForm(edge)).toMatchObject({ window: '30' })
+    expect(validateRuleForm(edge, { ...ruleForm(edge), window: '14' })).toEqual({ window_seconds: 'range' })
+    expect(validateRuleForm(edge, { ...ruleForm(edge), window: '15' })).toEqual({})
+    expect(validateRuleForm(edge, { ...ruleForm(edge), window: '20' })).toEqual({ window_seconds: 'step' })
+    expect(ruleParams(edge, { ...ruleForm(edge), window: '45' }).window_seconds).toBe(45)
+  })
+
   it('starts from the rule, else the kind defaults, with the window in minutes', () => {
     expect(ruleForm(http)).toEqual({ enabled: true, threshold: '5', window: '5', minRequests: '100', repeat: 0 })
     expect(ruleForm(crash, rule({ threshold: 7, window_seconds: 600, repeat_seconds: 3600, enabled: false }))).toEqual({ enabled: false, threshold: '7', window: '10', minRequests: '', repeat: 3600 })

@@ -7,7 +7,7 @@ import type { BerthNode } from '@/lib/types'
 import { confirmMatches } from '@/lib/node-ops'
 import { formatBytes } from '@/lib/edge-cache'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
-import { useT } from '@/i18n'
+import { fmtDateTime, fmtDuration, relTime, useLang, useT } from '@/i18n'
 import { toastError } from './shell'
 import { ErrorState } from './common'
 import { SEC_BODY, SEC_HEAD } from './project-settings'
@@ -115,4 +115,41 @@ export function PanelBackendsCard() {
     </>}
     </CardBody>
   </Card>
+}
+
+/** The node's control-connection history: a one-line summary that opens the recent drops. Nothing when there is none to report. */
+export function NodeConnectivity({ node }: { node: BerthNode }) {
+  const t = useT()
+  const lang = useLang()
+  const [open, setOpen] = React.useState(false)
+  const c = node.connectivity
+  if (!c || c.recent.length === 0) return null
+  const hours = Math.max(1, Math.round(c.window_seconds / 3600))
+  const last = c.recent[0]!
+  const parts: string[] = []
+  if (c.drops > 0) parts.push(t.nodes.connectivity.drops(c.drops, t.common.hours(hours)))
+  if (c.away_since) parts.push(t.nodes.connectivity.awayNow(relTime(lang, c.away_since)))
+  else if (!last.clean) parts.push(t.nodes.connectivity.lastAway(fmtDuration(t, last.away_seconds * 1000)))
+  const summary = parts.length ? parts.join(' · ') : t.nodes.connectivity.view
+  const warn = c.drops >= 3 || !!c.away_since
+  return <>
+    <button type="button" className={`text-left font-desc text-xs underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 ${warn ? 'text-warning-fg' : 'text-description'}`} onClick={() => setOpen(true)} aria-label={`${t.nodes.connectivity.view}: ${summary}`} data-testid={`node-connectivity-${node.id}`}>{summary}</button>
+    {open && <Dialog open onOpenChange={setOpen}>
+      <DialogContent title={t.nodes.connectivity.title(node.name)} description={t.nodes.connectivity.body} className="sm:max-w-2xl" footer={<Button onClick={() => setOpen(false)}>{t.common.done}</Button>}>
+        <ul className="divide-y divide-border-light rounded-lg bg-fill-weak" data-testid="node-connectivity-list">
+          {c.recent.map((d) => <li key={d.left_at} className="flex flex-col gap-1 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-desc text-sm text-title" title={fmtDateTime(lang, d.left_at)}>{relTime(lang, d.left_at)}</span>
+              <span className="flex items-center gap-1.5">
+                {d.clean && <Badge tone="neutral">{t.nodes.connectivity.restart}</Badge>}
+                {!d.back_at && <Badge tone="warn">{t.nodes.connectivity.stillAway}</Badge>}
+                {d.path && <Badge tone="outline">{t.nodes.control[d.path]}</Badge>}
+              </span>
+            </div>
+            <p className="font-desc text-xs text-description">{t.nodes.connectivity.columns.away}: {fmtDuration(t, d.away_seconds * 1000)}{d.reason && <> · {t.nodes.connectivity.columns.reason}: <span className="break-all font-mono">{d.reason}</span></>}</p>
+          </li>)}
+        </ul>
+      </DialogContent>
+    </Dialog>}
+  </>
 }

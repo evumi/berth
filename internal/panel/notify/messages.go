@@ -40,12 +40,19 @@ const (
 	AutoscaleBlocked  = "service.autoscale_blocked"
 	AutoscaleAtMax    = "service.autoscale_at_max"
 	NodeDiskHigh      = "node.disk_high"
-	UptimeDown        = "uptime.down"
-	OTelErrorRate     = "service.otel_error_rate"
-	OTelP95Latency    = "service.otel_p95_latency"
-	OTelDropped       = "service.otel_dropped"
-	ErrorNew          = "service.error_new"
-	ErrorSpike        = "service.error_spike"
+	// Connectivity alerts. NodeUnreachable is the control connection being down for the rule's
+	// window (node.offline is the later grace-expired event that moves services);
+	// NodeFlapping counts unclean disconnects; EdgeNoBackend is an ingress node answering 503
+	// although the service's containers are healthy (Node lists the ingress nodes).
+	NodeUnreachable = "node.unreachable"
+	NodeFlapping    = "node.flapping"
+	EdgeNoBackend   = "service.edge_no_backend"
+	UptimeDown      = "uptime.down"
+	OTelErrorRate   = "service.otel_error_rate"
+	OTelP95Latency  = "service.otel_p95_latency"
+	OTelDropped     = "service.otel_dropped"
+	ErrorNew        = "service.error_new"
+	ErrorSpike      = "service.error_spike"
 	// Object storage cluster alerts (internal/panel/alerts, docs/proposals/multi-node-object-
 	// storage.md §5). Project names the cluster's project; the member ones also set Node.
 	StorageMemberOffline = "storage.member_offline"
@@ -69,7 +76,7 @@ const (
 // Kinds lists every event kind.
 var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ApprovalRequested, ApprovalApproved, ApprovalRejected,
 	ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
-	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, UptimeDown, PitrLag,
+	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, UptimeDown, PitrLag,
 	OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
 	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification}
 
@@ -422,6 +429,37 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			firing = fmt.Sprintf("The data disk of node %s is %s full (threshold %s). Free space or grow the disk.", e.Node, pct(e.Value), pct(e.Threshold))
 			resolved = fmt.Sprintf("Disk use of node %s is back to %s.", e.Node, pct(e.Value))
 		}
+	case NodeUnreachable:
+		away := span(zh, e.Value)
+		if zh {
+			subject = "节点失联：" + e.Node
+			firing = fmt.Sprintf("节点 %s 与面板的控制连接已中断 %s（规则阈值 %s）。", e.Node, away, span(zh, e.Window.Seconds()))
+			resolved = fmt.Sprintf("节点 %s 已重新连上面板，中断了 %s。", e.Node, away)
+		} else {
+			subject = "Node unreachable: " + e.Node
+			firing = fmt.Sprintf("The control connection of node %s to the panel has been down for %s (rule threshold %s).", e.Node, away, span(zh, e.Window.Seconds()))
+			resolved = fmt.Sprintf("Node %s is connected to the panel again after %s.", e.Node, away)
+		}
+	case NodeFlapping:
+		if zh {
+			subject = "节点连接不稳定：" + e.Node
+			firing = fmt.Sprintf("节点 %s 在最近 %s内与面板的连接异常断开了 %d 次（阈值 %d 次），链路可能不稳定。", e.Node, win, e.Count, int(e.Threshold))
+			resolved = fmt.Sprintf("节点 %s 最近 %s内的异常断开已降到 %d 次，连接趋于稳定。", e.Node, win, e.Count)
+		} else {
+			subject = "Node connection unstable: " + e.Node
+			firing = fmt.Sprintf("Node %s dropped its panel connection %d times in the last %s (threshold %d). The link may be unstable.", e.Node, e.Count, win, int(e.Threshold))
+			resolved = fmt.Sprintf("Node %s is down to %d connection drops in the last %s and has settled.", e.Node, e.Count, win)
+		}
+	case EdgeNoBackend:
+		if zh {
+			subject = fmt.Sprintf("入口节点连不上后端：%s（%s）", where, env)
+			firing = fmt.Sprintf("入口节点 %s 已有 %s 无法连到服务 %s 的任何后端，域名 %s 正在返回 503（已返回 %d 次）。服务的容器在自己的节点上运行正常，通常是两个节点之间的网格链路出了问题。", e.Node, span(zh, e.Value), where, e.Hostname, e.Count)
+			resolved = fmt.Sprintf("入口节点 %s 已能重新连到服务 %s 的后端，域名 %s 恢复访问（中断 %s）。", e.Node, where, e.Hostname, span(zh, e.Value))
+		} else {
+			subject = fmt.Sprintf("Ingress cannot reach backend: %s (%s)", where, env)
+			firing = fmt.Sprintf("Ingress node %s has had no reachable backend for %s for %s and is answering 503 for %s (%d responses so far). The service's containers are healthy on their own node; check the mesh link between the two nodes.", e.Node, where, span(zh, e.Value), e.Hostname, e.Count)
+			resolved = fmt.Sprintf("Ingress node %s reaches a backend of %s again; %s is served normally (down for %s).", e.Node, where, e.Hostname, span(zh, e.Value))
+		}
 	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		subject, firing, resolved = storageAlertText(zh, e, win)
 	case PitrLag:
@@ -570,6 +608,24 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 }
 
 // duration words a window in whole minutes, or hours when it is a whole number of them.
+// span words a length of seconds, in seconds up to 90 and in duration's minutes or hours after.
+func span(zh bool, secs float64) string {
+	s := int(secs + 0.5)
+	if s < 1 {
+		s = 1
+	}
+	if s <= 90 {
+		if zh {
+			return fmt.Sprintf("%d 秒", s)
+		}
+		if s == 1 {
+			return "1 second"
+		}
+		return fmt.Sprintf("%d seconds", s)
+	}
+	return duration(zh, time.Duration(s)*time.Second)
+}
+
 func duration(zh bool, d time.Duration) string {
 	if d <= 0 {
 		d = time.Minute

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -71,6 +72,64 @@ type nodeWithMemory struct {
 	// Null when the node is not connected or the panel has not heard from it for
 	// nodeUsageFresh.
 	Usage *nodeUsage `json:"usage"`
+	// Connectivity is the node's recent control connection history (docs/API.md "Nodes").
+	Connectivity nodeConnectivity `json:"connectivity"`
+}
+
+// nodeConnectivity summarizes how often the node's control connection to the panel dropped.
+// Drops counts the unclean ones in the window (the node_flapping rule counts the same);
+// Recent lists every disconnect of the last week, newest first, orderly closes included.
+type nodeConnectivity struct {
+	WindowSeconds int              `json:"window_seconds"`
+	Drops         int              `json:"drops"`
+	AwaySince     *time.Time       `json:"away_since,omitempty"`
+	Recent        []nodeDisconnect `json:"recent"`
+}
+
+type nodeDisconnect struct {
+	LeftAt      time.Time  `json:"left_at"`
+	BackAt      *time.Time `json:"back_at,omitempty"`
+	AwaySeconds int        `json:"away_seconds"`
+	Reason      string     `json:"reason"`
+	Path        string     `json:"path"`
+	Clean       bool       `json:"clean"`
+}
+
+const (
+	nodeConnectivityWindow = 24 * time.Hour
+	nodeConnectivityRecent = 7 * 24 * time.Hour
+	nodeConnectivityMax    = 20
+)
+
+// nodeConnectivities reads the history once for the whole list. A failed read leaves every
+// node with an empty history rather than failing the page.
+func (s *server) nodeConnectivities(ctx context.Context) map[string]nodeConnectivity {
+	now := s.now()
+	rows, err := s.d.Store.System().NodeDisconnects(ctx, now.Add(-nodeConnectivityRecent))
+	if err != nil {
+		s.log.WarnContext(ctx, "node connectivity history", "err", err)
+		return nil
+	}
+	out := map[string]nodeConnectivity{}
+	for _, d := range slices.Backward(rows) { // newest first
+		c := out[d.NodeID]
+		if !d.Clean && now.Sub(d.LeftAt) <= nodeConnectivityWindow {
+			c.Drops++
+		}
+		if len(c.Recent) < nodeConnectivityMax {
+			v := nodeDisconnect{LeftAt: d.LeftAt, AwaySeconds: int(d.Away(now).Seconds()), Reason: d.Reason, Path: d.Path, Clean: d.Clean}
+			if !d.BackAt.IsZero() {
+				back := d.BackAt
+				v.BackAt = &back
+			} else if c.AwaySince == nil {
+				left := d.LeftAt
+				c.AwaySince = &left
+			}
+			c.Recent = append(c.Recent, v)
+		}
+		out[d.NodeID] = c
+	}
+	return out
 }
 
 // nodeS3Gateway totals one node's S3 gateway: the client connections open now, the environments
@@ -157,12 +216,20 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	conn := s.nodeConnectivities(ctx)
 	out := make([]nodeWithMemory, len(ns))
 	for i, n := range ns {
 		if n.Warnings == nil {
 			n.Warnings = []string{} // documented as always an array
 		}
-		out[i] = nodeWithMemory{Node: n}
+		out[i] = nodeWithMemory{Node: n, Connectivity: conn[n.ID]}
+		out[i].Connectivity.WindowSeconds = int(nodeConnectivityWindow.Seconds())
+		if out[i].Connectivity.Recent == nil {
+			out[i].Connectivity.Recent = []nodeDisconnect{}
+		}
+		if n.Status == core.NodeOnline {
+			out[i].Connectivity.AwaySince = nil // a row left open by a crash: the node is here
+		}
 		s.addOfflineReport(&out[i])
 		if s.d.NodeControl != nil {
 			if c, ok := s.d.NodeControl.ControlStatus(n.ID); ok {
@@ -376,6 +443,14 @@ type panelEndpointsView struct {
 	// (docs/CONTROL-PLANE-OVER-MESH.md). Configured false: no mesh. Configured with an empty
 	// address: the panel host is not a mesh member, so streams stay on the public entrance.
 	MeshControl meshControlView `json:"mesh_control"`
+	// Retired are addresses of a control plane that is gone for good; agents never dial them.
+	Retired []string `json:"retired"`
+}
+
+// retiredEndpoints is optionally implemented by PanelEndpoints (*agentsrv.Server).
+type retiredEndpoints interface {
+	AgentRetiredEndpoints(ctx context.Context) ([]string, error)
+	SetAgentRetiredEndpoints(ctx context.Context, addrs []string) ([]string, error)
 }
 
 type meshControlView struct {
@@ -421,7 +496,25 @@ func (s *server) getPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus(), meshControlOf(s.d.PanelEndpoints)))
+	v := panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus(), meshControlOf(s.d.PanelEndpoints))
+	if v.Retired, err = s.retiredOf(r.Context()); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// retiredOf is the retired list as an array ([] when the panel keeps none).
+func (s *server) retiredOf(ctx context.Context) ([]string, error) {
+	re, ok := s.d.PanelEndpoints.(retiredEndpoints)
+	if !ok {
+		return []string{}, nil
+	}
+	out, err := re.AgentRetiredEndpoints(ctx)
+	if out == nil {
+		out = []string{}
+	}
+	return out, err
 }
 
 func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
@@ -431,20 +524,65 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Endpoints []string `json:"endpoints"`
+		// Retired absent: unchanged. Present without endpoints: only the retired list is set.
+		Retired *[]string `json:"retired"`
 	}
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
+	setLive := req.Endpoints != nil || req.Retired == nil
 	if _, err := agentsrv.ValidPanelEndpoints(req.Endpoints); err != nil {
 		s.writeError(w, r, invalid("endpoints", "each endpoint must be host:port (at most 8)"))
 		return
 	}
-	eps, err := s.d.PanelEndpoints.SetAgentEndpoints(r.Context(), req.Endpoints)
+	var retired []string
+	re, canRetire := s.d.PanelEndpoints.(retiredEndpoints)
+	if req.Retired != nil {
+		if !canRetire {
+			s.writeError(w, r, unavailable("retired panel endpoints"))
+			return
+		}
+		var err error
+		if retired, err = agentsrv.ValidRetiredEndpoints(*req.Retired); err != nil {
+			s.writeError(w, r, invalid("retired", "each endpoint must be host:port (at most 16)"))
+			return
+		}
+		// Refuse before anything is stored: an address cannot be live and retired.
+		if setLive {
+			live, _ := agentsrv.ValidPanelEndpoints(req.Endpoints)
+			for _, a := range retired {
+				if slices.Contains(live, a) {
+					s.writeError(w, r, invalid("retired", a+" is also in endpoints"))
+					return
+				}
+			}
+		}
+	}
+	var eps []string
+	var err error
+	if setLive {
+		eps, err = s.d.PanelEndpoints.SetAgentEndpoints(r.Context(), req.Endpoints)
+	} else {
+		eps, err = s.d.PanelEndpoints.AgentEndpoints(r.Context())
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	s.auditPlatform(r, "node.panel_endpoints", map[string]any{"endpoints": eps})
-	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus(), meshControlOf(s.d.PanelEndpoints)))
+	details := map[string]any{"endpoints": eps}
+	if req.Retired != nil {
+		if retired, err = re.SetAgentRetiredEndpoints(r.Context(), retired); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		details["retired"] = retired
+	}
+	s.auditPlatform(r, "node.panel_endpoints", details)
+	v := panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus(), meshControlOf(s.d.PanelEndpoints))
+	if v.Retired, err = s.retiredOf(r.Context()); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
 }

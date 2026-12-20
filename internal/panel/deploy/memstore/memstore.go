@@ -66,6 +66,7 @@ type Store struct {
 	edgeTraffic        map[edgeTrafficKey]core.EdgeTrafficBucket
 	edgeRedirects      map[string][]core.EdgeRedirect // orgID -> redirects
 	nodeMetrics        []store.NodeMetricPoint
+	nodeDisconnects    []store.NodeDisconnect
 	edgeLogs           map[string][]memoryEdgeLog
 	edgeCursors        map[string]edgeCursor
 	edgeLogSeq         int64
@@ -532,6 +533,7 @@ func (y *system) DeleteNode(ctx context.Context, id string) error {
 	delete(s.edgeLogs, id)
 	delete(s.edgeCursors, id)
 	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(p store.NodeMetricPoint) bool { return p.NodeID == id })
+	s.nodeDisconnects = slices.DeleteFunc(s.nodeDisconnects, func(d store.NodeDisconnect) bool { return d.NodeID == id })
 	for k, r := range s.removals {
 		if r.NodeID == id {
 			delete(s.removals, k)

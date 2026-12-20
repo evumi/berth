@@ -9,6 +9,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // goneRecord is a node's last disconnect (Server.gone).
@@ -33,6 +35,28 @@ func (s *Server) takeGone(nodeID string) (goneRecord, bool) {
 	g, ok := s.gone[nodeID]
 	delete(s.gone, nodeID)
 	return g, ok
+}
+
+// recordDisconnect persists that the node's stream ended, for the node list and the node alert
+// rules: the log line alone is gone with the journal, and the in-memory record with the next
+// connect. clean is an orderly close, which is not a link drop.
+func (s *Server) recordDisconnect(nodeID, reason, path string, clean bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := store.NodeDisconnect{NodeID: nodeID, LeftAt: s.now(), Reason: reason, Path: path, Clean: clean}
+	if err := s.st.System().AddNodeDisconnect(ctx, d); err != nil {
+		s.log.Warn("record node disconnect", "node", nodeID, "err", err)
+	}
+}
+
+// recordReturn closes the node's open disconnect rows. Rows left open by a previous panel
+// process are closed here too: the node was away until now either way.
+func (s *Server) recordReturn(nodeID string, at time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.st.System().EndNodeDisconnects(ctx, nodeID, at); err != nil {
+		s.log.Warn("record node return", "node", nodeID, "err", err)
+	}
 }
 
 // disconnectLevel is Warn for a stream that died (transport error, missed heartbeats) and Info

@@ -53,6 +53,80 @@ type envStatus struct {
 	Instances        int   `json:"instances"`
 	StaticFileCount  int   `json:"static_file_count,omitempty"`
 	StaticBundleSize int64 `json:"static_bundle_size,omitempty"`
+	// IngressOutages: ingress nodes that have, or in the last ten minutes had, no usable
+	// backend for one of the environment's hostnames while it has healthy instances. Visitors
+	// arriving through such a node get the platform 503 page; the instances' own health checks
+	// run on their node and do not see it.
+	IngressOutages []ingressOutage `json:"ingress_outages,omitempty"`
+}
+
+type ingressOutage struct {
+	NodeID    string     `json:"node_id"`
+	NodeName  string     `json:"node_name"`
+	Region    string     `json:"region"`
+	Host      string     `json:"host"`
+	Since     time.Time  `json:"since"`
+	Until     *time.Time `json:"until,omitempty"` // absent: still without a backend
+	Responses int64      `json:"responses"`       // 503 pages answered
+	Backends  int        `json:"backends"`
+	Reason    string     `json:"reason"` // connect | timeout | status
+}
+
+// ingressOutageMin hides the seconds a pool is empty while a deployment swaps containers.
+const ingressOutageMin = 15 * time.Second
+
+// ingressOutages indexes what the ingress nodes report by service and environment.
+func (s *server) ingressOutages(ctx context.Context) map[svcEnv][]ingressOutage {
+	if s.d.IngressOutages == nil {
+		return nil
+	}
+	reported := s.d.IngressOutages()
+	if len(reported) == 0 {
+		return nil
+	}
+	nodes, err := s.d.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil
+	}
+	now := s.now()
+	out := map[svcEnv][]ingressOutage{}
+	for _, o := range reported {
+		end := now
+		if !o.Until.IsZero() {
+			end = o.Until
+		}
+		if end.Sub(o.Since) < ingressOutageMin {
+			continue
+		}
+		v := ingressOutage{NodeID: o.NodeID, NodeName: o.NodeID, Host: o.Host, Since: o.Since, Responses: o.Responses, Backends: o.Backends, Reason: o.Reason}
+		if !o.Until.IsZero() {
+			until := o.Until
+			v.Until = &until
+		}
+		if i := slices.IndexFunc(nodes, func(n core.Node) bool { return n.ID == o.NodeID }); i >= 0 {
+			v.Region = nodes[i].Region
+			if nodes[i].Name != "" {
+				v.NodeName = nodes[i].Name
+			}
+		}
+		k := svcEnv{o.ServiceID, o.EnvironmentID}
+		out[k] = append(out[k], v)
+	}
+	return out
+}
+
+// withIngressOutages adds the outages of the environment's own hostnames. The host comes from
+// a node's report, so it is shown only when it is one of this service's domains. An
+// environment with no healthy instance is left alone: its status says so already.
+func (st *envStatus) withIngressOutages(all []ingressOutage, doms []core.Domain) {
+	if st.Instances == 0 {
+		return
+	}
+	for _, o := range all {
+		if slices.ContainsFunc(doms, func(d core.Domain) bool { return strings.EqualFold(d.Hostname, o.Host) }) {
+			st.IngressOutages = append(st.IngressOutages, o)
+		}
+	}
 }
 
 type serviceView struct {
@@ -101,6 +175,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	ps.outages = s.ingressOutages(ctx)
 	out := make([]serviceView, 0, len(svcs))
 	for _, svc := range svcs {
 		v := serviceView{Service: svc, D2: svc.Platform == core.PlatformD2, Environments: []envStatus{}}
@@ -134,6 +209,7 @@ type projectSummaries struct {
 	domains  map[svcEnv][]core.Domain
 	nodes    []core.Node
 	nodesSet bool
+	outages  map[svcEnv][]ingressOutage // server.ingressOutages; nil: none
 }
 
 func loadProjectSummaries(ctx context.Context, os store.OrgStore, sys store.SystemStore, projectID string) (*projectSummaries, error) {
@@ -234,6 +310,7 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 			st.URL = "https://" + d.Hostname
 		}
 	}
+	st.withIngressOutages(ps.outages[k], ps.domains[k])
 	return st, nil
 }
 
@@ -321,6 +398,7 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 			st.URL = "https://" + d.Hostname
 		}
 	}
+	st.withIngressOutages(s.ingressOutages(ctx)[svcEnv{svc.ID, e.ID}], doms)
 	return st, nil
 }
 

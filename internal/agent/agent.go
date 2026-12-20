@@ -343,6 +343,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if err != nil {
 		return err
 	}
+	endpoints.log = cfg.Logger
+	endpoints.logFlagRetired()
 	epoch, err := openPanelEpoch(cfg.DataDir)
 	if err != nil {
 		return err
@@ -870,6 +872,7 @@ func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient, 
 		return addr, err
 	}
 	a.control.dialed(addr)
+	a.endpoints.noteDialed(addr)
 	cur.adopt.Do(func() {}) // current from the start; a late first message must not reclaim it
 	a.setSess(cur.sess, nil)
 	defer func() { a.setSess(nil, cur.sess) }()

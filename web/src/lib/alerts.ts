@@ -5,6 +5,7 @@ export const ALERT_KINDS = [
   'crash_loop',
   'oom',
   'health_check',
+  'edge_no_backend',
   'uptime',
   'http_5xx',
   'cpu',
@@ -17,6 +18,8 @@ export const ALERT_KINDS = [
   'error_new',
   'error_spike',
   'node_disk',
+  'node_offline',
+  'node_flapping',
   'storage_member_offline',
   'storage_no_quorum',
   'storage_no_leader',
@@ -30,6 +33,8 @@ export interface Bounds {
   min: number
   max: number
   default: number
+  /** Seconds a window must be a multiple of; absent means 60 (whole minutes). */
+  step?: number
 }
 
 export interface AlertKindInfo {
@@ -222,20 +227,20 @@ export function groupRules(kinds: AlertKindInfo[], rules: AlertRule[]): RuleGrou
 export interface RuleForm {
   enabled: boolean
   threshold: string
-  /** Minutes: the API wants whole minutes. */
+  /** In windowScale units: minutes, or seconds for kinds whose bounds start under a minute. */
   window: string
   minRequests: string
   repeat: number
 }
 
-export type RuleFieldError = 'required' | 'range' | 'integer'
+export type RuleFieldError = 'required' | 'range' | 'integer' | 'step'
 export type RuleFormErrors = Partial<Record<'threshold' | 'window_seconds' | 'min_requests', RuleFieldError>>
 
 export function ruleForm(info: AlertKindInfo, rule?: AlertRule): RuleForm {
   return {
     enabled: rule?.enabled ?? true,
     threshold: info.threshold ? String(rule?.threshold || info.threshold.default) : '',
-    window: info.window ? String(Math.round((rule?.window_seconds || info.window.default) / 60)) : '',
+    window: info.window ? String(Math.round((rule?.window_seconds || info.window.default) / windowScale(info.window))) : '',
     minRequests: info.min_requests ? String(rule?.min_requests || info.min_requests.default) : '',
     repeat: rule?.repeat_seconds ?? 0,
   }
@@ -259,7 +264,8 @@ export function validateRuleForm(info: AlertKindInfo, f: RuleForm): RuleFormErro
     const v = num(f.window)
     if (v === null) out.window_seconds = 'required'
     else if (!Number.isInteger(v)) out.window_seconds = 'integer'
-    else if (v * 60 < info.window.min || v * 60 > info.window.max) out.window_seconds = 'range'
+    else if (v * windowScale(info.window) < info.window.min || v * windowScale(info.window) > info.window.max) out.window_seconds = 'range'
+    else if ((v * windowScale(info.window)) % (info.window.step ?? 60) !== 0) out.window_seconds = 'step'
   }
   if (info.min_requests) {
     const v = num(f.minRequests)
@@ -274,14 +280,20 @@ export function validateRuleForm(info: AlertKindInfo, f: RuleForm): RuleFormErro
 export function ruleParams(info: AlertKindInfo, f: RuleForm): AlertRuleParams {
   const p: AlertRuleParams = { enabled: f.enabled, repeat_seconds: f.repeat }
   if (info.threshold) p.threshold = Number(f.threshold)
-  if (info.window) p.window_seconds = Number(f.window) * 60
+  if (info.window) p.window_seconds = Number(f.window) * windowScale(info.window)
   if (info.min_requests) p.min_requests = Number(f.minRequests)
   return p
 }
 
-/** Window bounds in minutes for the form (the API bounds are seconds). */
+/** Seconds per form unit: minutes, except kinds that allow windows under a minute (seconds). */
+export function windowScale(b: Bounds): number {
+  return b.min < 60 || (b.step ?? 60) < 60 ? 1 : 60
+}
+
+/** Window bounds in the form's unit (the API bounds are seconds). */
 export function windowMinutes(b: Bounds): { min: number; max: number } {
-  return { min: Math.ceil(b.min / 60), max: Math.floor(b.max / 60) }
+  const s = windowScale(b)
+  return { min: Math.ceil(b.min / s), max: Math.floor(b.max / s) }
 }
 
 // ---------- incidents ----------

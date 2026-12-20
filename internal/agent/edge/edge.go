@@ -138,6 +138,8 @@ type Server struct {
 	tab   atomic.Pointer[table]
 	mu    sync.Mutex // serializes Apply
 	pools map[string]*pool
+	// outages survives pool rebuilds: it is keyed by host (outage.go).
+	outages *outageTracker
 	// scripts are the decoded request scripts of the applied table, by profile bytes (moe.go).
 	scripts map[string]*scriptProfile
 	tr      http.RoundTripper
@@ -287,7 +289,7 @@ func New(cfg Config) *Server {
 	if cfg.IdleConnTimeout <= 0 {
 		cfg.IdleConnTimeout = defaultUpstreamIdleConnTimeout
 	}
-	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
+	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, outages: newOutageTracker(), injecting: make(chan struct{}, cfg.MaxInjecting),
 		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now),
 		latency: newEdgeLatencyTracker(cfg.Now), traffic: newEdgeTrafficCollector(cfg.Now), proxyPool: newProxyBufferPool()}
 	s.rawIngest = newEdgeRawIngestor(edgeRawIngestConfig{
@@ -592,6 +594,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 	}
 	s.pools = pools
+	s.linkOutages(t, pools)
 	s.scripts = decoded
 	s.tab.Store(t)
 	var routed []latencyKey
@@ -799,4 +802,20 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 	s.setStopped("edge proxy stopped: " + err.Error())
 	return err
+}
+
+// linkOutages points every pool at the outage tracker and ends outages of hosts that left, lost
+// their backends or became wake hosts (their backends are the panel's wake page).
+func (s *Server) linkOutages(t *table, pools map[string]*pool) {
+	wake := map[string]bool{}
+	for host, p := range pools {
+		e := t.hosts[host]
+		if e == nil {
+			continue
+		}
+		w := e.cfg.GetWake()
+		wake[host] = w
+		p.out.Store(&outageRef{tr: s.outages, host: host, service: e.cfg.GetServiceId(), env: e.cfg.GetEnvId(), wake: w})
+	}
+	s.outages.sync(pools, wake, s.cfg.Now())
 }

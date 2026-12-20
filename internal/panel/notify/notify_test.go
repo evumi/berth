@@ -550,7 +550,7 @@ func (s *fakeSMTP) wait(t *testing.T) mailMsg {
 }
 
 func TestRenderAlertStates(t *testing.T) {
-	alertKinds := []string{ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown}
+	alertKinds := []string{ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, UptimeDown}
 	tests := []struct {
 		state, zhPrefix, enPrefix string
 	}{

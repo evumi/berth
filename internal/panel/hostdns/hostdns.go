@@ -62,6 +62,13 @@ type Config struct {
 	// Orgs selects the organizations by slug or id; "*" selects all. Empty: off, and names
 	// published before are removed.
 	Orgs []string
+	// Serving tells whether a node still serves: online, or disconnected from the panel but
+	// inside its reconnect window (presence.Clock.Serving, as the route tables use). A dropped
+	// control stream says nothing about the node's public address, so its records stay until
+	// the window ends; without this a blip on the panel link moves a single-region service's
+	// name back to the wildcard, onto the ingress nodes that reach it across that same link.
+	// Nil: only online nodes serve.
+	Serving func(core.Node) bool
 	// Interval between passes (default 15 s); Kick runs one sooner.
 	Interval time.Duration
 	// Verify: how often owned records are compared with the provider (default 10 min).
@@ -423,7 +430,7 @@ func (p *Publisher) wanted(ctx context.Context) (map[string][]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			maps.Copy(out, Wanted(p.cfg.BaseDomain, domains, instances, nodes))
+			maps.Copy(out, WantedServing(p.cfg.BaseDomain, domains, instances, nodes, p.cfg.Serving))
 		}
 	}
 	return out, nil
@@ -435,10 +442,18 @@ func (p *Publisher) wanted(ctx context.Context) (map[string][]string, error) {
 // leaves the set at the next pass. Names with neither are absent (the wildcard answers).
 // Addresses are sorted public IPv4 addresses.
 func Wanted(base string, domains []core.Domain, instances []core.Instance, nodes []core.Node) map[string][]string {
+	return WantedServing(base, domains, instances, nodes, nil)
+}
+
+// WantedServing is Wanted with the caller's notion of a node that serves (Config.Serving).
+func WantedServing(base string, domains []core.Domain, instances []core.Instance, nodes []core.Node, serving func(core.Node) bool) map[string][]string {
+	if serving == nil {
+		serving = func(n core.Node) bool { return n.Status == core.NodeOnline }
+	}
 	var up []core.Node
 	online := map[string]bool{}
 	for _, n := range nodes {
-		if n.Status == core.NodeOnline && n.OfflineState == core.NodeInService {
+		if serving(n) && n.OfflineState == core.NodeInService {
 			up = append(up, n)
 			online[n.ID] = true
 		}

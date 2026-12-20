@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -111,5 +112,88 @@ func TestAgentEndpointsPush(t *testing.T) {
 	}
 	if !slices.Contains(srv2.cert.Load().Leaf.DNSNames, "new.example.com") {
 		t.Fatalf("SANs after restart %v", srv2.cert.Load().Leaf.DNSNames)
+	}
+}
+
+func TestValidRetiredEndpoints(t *testing.T) {
+	got, err := ValidRetiredEndpoints([]string{" Old.Example.com:7001 ", "old.example.com:7001", "45.1.2.3:7001"})
+	if err != nil || !slices.Equal(got, []string{"old.example.com:7001", "45.1.2.3:7001"}) {
+		t.Fatalf("%v %v", got, err)
+	}
+	var sixteen, seventeen []string
+	for i := range 17 {
+		a := fmt.Sprintf("h%d.example.com:7001", i)
+		seventeen = append(seventeen, a)
+		if i < 16 {
+			sixteen = append(sixteen, a)
+		}
+	}
+	if _, err := ValidRetiredEndpoints(sixteen); err != nil {
+		t.Fatalf("16 rejected: %v", err)
+	}
+	for _, bad := range [][]string{{"no-port"}, {"host:0"}, {"$(x):1"}, seventeen} {
+		if _, err := ValidRetiredEndpoints(bad); !errors.Is(err, core.ErrInvalid) {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+}
+
+func TestAgentRetiredEndpoints(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	token, _, _, err := h.srv.CreateJoinToken(ctx, false, "usr_admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "test", PanelEndpointsSupported: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "connected", func() bool { return h.srv.Registry().Connected(e.id) })
+	ch := pushes(a)
+
+	if got, err := h.srv.AgentRetiredEndpoints(ctx); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("unset: %#v %v", got, err)
+	}
+	if _, err := h.srv.SetAgentEndpoints(ctx, []string{"new.example.com:7443", "old.example.com:7001"}); err != nil {
+		t.Fatal(err)
+	}
+	recvPush(ch, 5*time.Second)
+
+	// A live address cannot be retired.
+	if _, err := h.srv.SetAgentRetiredEndpoints(ctx, []string{"OLD.example.com:7001"}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("live address retired: %v", err)
+	}
+	// Once it leaves the live list it can; the push carries it.
+	if _, err := h.srv.SetAgentEndpoints(ctx, []string{"new.example.com:7443"}); err != nil {
+		t.Fatal(err)
+	}
+	recvPush(ch, 5*time.Second)
+	stored, err := h.srv.SetAgentRetiredEndpoints(ctx, []string{"OLD.example.com:7001"})
+	if err != nil || !slices.Equal(stored, []string{"old.example.com:7001"}) {
+		t.Fatalf("%v %v", stored, err)
+	}
+	p := recvPush(ch, 5*time.Second)
+	if p == nil || !slices.Equal(p.GetRetired(), stored) || !slices.Equal(p.GetAddrs(), []string{"new.example.com:7443"}) {
+		t.Fatalf("push %v", p)
+	}
+	if got, _ := h.srv.AgentRetiredEndpoints(ctx); !slices.Equal(got, stored) {
+		t.Fatalf("stored %v", got)
+	}
+
+	// Setting the live list removes what it names from the retired one.
+	if _, err := h.srv.SetAgentEndpoints(ctx, []string{"new.example.com:7443", "old.example.com:7001"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := h.srv.AgentRetiredEndpoints(ctx); len(got) != 0 {
+		t.Fatalf("retired still %v", got)
+	}
+	p = recvPush(ch, 5*time.Second)
+	if p == nil || len(p.GetRetired()) != 0 || len(p.GetAddrs()) != 2 {
+		t.Fatalf("push %v", p)
 	}
 }
