@@ -142,6 +142,8 @@ type Manager struct {
 	otelDrops map[string]*otelDropTracker // target key -> cumulative drop counter deltas
 
 	since map[string]time.Time // org|kind|target -> when a storage condition was first seen (mu)
+	// edgeSeen is, per service target, when it was last evaluated and last seen down (mu).
+	edgeSeen map[string]edgeTarget
 
 	lastPrune time.Time
 	ensured   sync.Map // org id -> struct{}: defaults inserted by this process
@@ -170,7 +172,7 @@ func New(cfg Config) *Manager {
 	if cfg.Notify == nil {
 		cfg.Notify = func(notify.Event) {}
 	}
-	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, otelDrops: map[string]*otelDropTracker{}, since: map[string]time.Time{}}
+	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, otelDrops: map[string]*otelDropTracker{}, since: map[string]time.Time{}, edgeSeen: map[string]edgeTarget{}}
 }
 
 func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }

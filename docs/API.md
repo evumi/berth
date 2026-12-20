@@ -434,9 +434,10 @@ an application port, `runtime_status` is `unhealthy` when none are available, or
 when fewer than the configured replicas are available. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
 remains the historical latest deployment outcome; it must not be used as current readiness.
 
-`ingress_outages` lists the ingress nodes that have, or in the last ten minutes had, no usable
-backend for one of the environment's hostnames: `[{node_id, node_name, region, host, since,
-until?, responses, backends, reason}]`. `until` is absent while it lasts, `responses` counts
+`ingress_outages` lists the ingress nodes that right now have no usable backend for one of the
+environment's hostnames: `[{node_id, node_name, region, host, since, until?, responses,
+backends, reason}]`. Only ongoing outages are listed, so `until` is absent (an ended one is
+left to the `edge_no_backend` incident), `responses` counts
 the platform 503 pages the node answered meanwhile, `reason` is why its backends are out
 (`connect`, `timeout`, `status`). Instance health is checked on the instance's own node, so an
 environment can be healthy with all replicas counted and still be unreachable through one
@@ -3280,7 +3281,8 @@ update, the panel stopping) do not count, and nodes taken out of service, epheme
 nodes that never connected are not watched. `edge_no_backend` reads what the ingress nodes'
 edge reports (`ingress_outages` on the service's environment status): it is the case the
 `health_check` rule cannot see, because that check runs on the container's own node. A service
-with no healthy instance does not raise it. Incidents of `node_offline` and `edge_no_backend`
+with no healthy instance does not raise it, and neither does an outage during which the panel
+saw the service down as well (a crash and its restart, a deployment swapping containers). Incidents of `node_offline` and `edge_no_backend`
 stay open for two minutes after the condition ended, so a link that comes and goes sends one
 notice pair rather than one per blip, and their resolved notice carries how long it lasted.
 

@@ -58,6 +58,7 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		_, failing := in.unhealthy[i.ID]
 		return i.State == core.InstanceHealthy && i.HealthReason == "" && !failing
 	})
+	downAt := m.edgeHealth(t.key, healthy, in.now)
 	if !healthy {
 		return o
 	}
@@ -70,9 +71,12 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		if d < w {
 			continue
 		}
-		// One that is past the hold no longer fires, and still names the nodes and the host
-		// for the resolved notice.
-		o.firing = o.firing || recent(d, w, out.Until, in.now)
+		// An outage during which the panel saw the service down as well is the service's own
+		// (a crash, a restart, a deployment swapping containers), also once it is healthy
+		// again and the outage, now ended, is still inside the hold. Neither that one nor one
+		// past the hold fires; both still name the nodes and the host for a resolved notice.
+		own := !downAt.Before(out.Since)
+		o.firing = o.firing || (!own && recent(d, w, out.Until, in.now))
 		name := out.NodeName
 		if name == "" {
 			name = out.NodeID
@@ -95,6 +99,34 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	o.t, o.value = &cp, worst.Truncate(time.Second).Seconds()
 	return o
 }
+
+// edgeHealth notes whether the panel sees the target as healthy this round and returns when it
+// last did not. A target that was not evaluated for a while (it had no live instance, so it
+// was no target at all) counts as down until now. Right after a panel start nothing is known:
+// an outage that spans the restart is not explained away.
+func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, seen := m.edgeSeen[key]
+	gap := seen && now.Sub(st.at) > 3*m.cfg.Interval
+	fresh := !seen && now.Sub(m.started.UTC()) > 3*m.cfg.Interval
+	if !healthy || gap || fresh {
+		st.downAt = now
+	}
+	st.at = now
+	m.edgeSeen[key] = st
+	if len(m.edgeSeen) > 4096 { // targets that are gone; the map is rebuilt as they are seen
+		for k, v := range m.edgeSeen {
+			if now.Sub(v.at) > time.Hour {
+				delete(m.edgeSeen, k)
+			}
+		}
+	}
+	return st.downAt
+}
+
+// edgeTarget is when a service target was last evaluated and last seen down (Manager.edgeSeen).
+type edgeTarget struct{ at, downAt time.Time }
 
 // observeNodeLinks evaluates node_offline and node_flapping from the stored disconnect history
 // (agentsrv), so neither a panel restart nor a drop that fell between two rounds is lost.

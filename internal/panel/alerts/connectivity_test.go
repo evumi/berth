@@ -161,6 +161,7 @@ func TestEdgeNoBackend(t *testing.T) {
 		return o
 	}
 	expect(t, w.eval())
+	w.clk.Add(30 * time.Second)
 	w.edge = []EdgeOutage{out(20*time.Second, 0, 3)}
 	expect(t, w.eval()) // 20 s: under the 30 s window
 	w.clk.Add(20 * time.Second)
@@ -174,7 +175,11 @@ func TestEdgeNoBackend(t *testing.T) {
 	w.clk.Add(30 * time.Second)
 	w.edge = []EdgeOutage{out(70*time.Second, 50*time.Second, 31)}
 	expect(t, w.eval())
-	w.clk.Add(recoveryHold)
+	for range 3 { // the evaluator looks every half minute; the hold is two
+		w.clk.Add(30 * time.Second)
+		expect(t, w.eval())
+	}
+	w.clk.Add(30 * time.Second)
 	w.edge = []EdgeOutage{out(70*time.Second+recoveryHold, 50*time.Second, 31)}
 	got = w.eval()
 	expect(t, got, "service.edge_no_backend/resolved")
@@ -182,6 +187,7 @@ func TestEdgeNoBackend(t *testing.T) {
 		t.Fatalf("resolved event %+v", e)
 	}
 	// The agent has forgotten the outage by the time it resolves: the length is kept.
+	w.clk.Add(40 * time.Second)
 	w.edge = []EdgeOutage{out(40*time.Second, 0, 1)}
 	expect(t, w.eval(), "service.edge_no_backend/firing")
 	w.edge = nil
@@ -195,6 +201,8 @@ func TestEdgeNoBackend(t *testing.T) {
 func TestEdgeNoBackendCaughtAfterItEnded(t *testing.T) {
 	w := newWorld(t)
 	w.clk.Add(10 * time.Minute)
+	expect(t, w.eval())
+	w.clk.Add(time.Minute) // the whole outage fell between two rounds
 	since := w.clk.since(55 * time.Second)
 	w.edge = []EdgeOutage{{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: since, Until: since.Add(50 * time.Second), Responses: 24}}
 	got := w.eval()
@@ -202,6 +210,65 @@ func TestEdgeNoBackendCaughtAfterItEnded(t *testing.T) {
 	if got[0].Node != "nod_us" || got[0].Value != 50 {
 		t.Fatalf("event %+v", got[0])
 	}
+}
+
+// The service itself went down and came back (a crash and its restart, a deployment swapping
+// containers): every ingress lost its backends too, and that is not this rule's news. The
+// ended outage is still inside the hold when the service is healthy again.
+func TestEdgeNoBackendIgnoresTheServicesOwnOutage(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	expect(t, w.eval())
+	start := w.clk.Now().Add(5 * time.Second)
+	out := func(until time.Duration) []EdgeOutage {
+		o := EdgeOutage{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: start, Responses: 9}
+		if until > 0 {
+			o.Until = start.Add(until)
+		}
+		return []EdgeOutage{o}
+	}
+	edge := func() []string {
+		var got []string
+		for _, e := range w.eval() {
+			if e.Kind == Event(KindEdgeNoBackend) {
+				got = append(got, e.State)
+			}
+		}
+		return got
+	}
+	w.clk.Add(30 * time.Second) // 25 s in: the panel's own check has caught up
+	w.unhealthy[w.inst.ID] = w.clk.since(10 * time.Second)
+	w.edge = out(0)
+	if got := edge(); len(got) != 0 {
+		t.Fatalf("fired while the service is down itself: %v", got)
+	}
+	for range 4 { // restarted after 135 s; healthy again, the ended outage inside the hold
+		w.clk.Add(30 * time.Second)
+		if w.clk.Now().Sub(start) > 135*time.Second {
+			delete(w.unhealthy, w.inst.ID)
+			w.edge = out(135 * time.Second)
+		}
+		if got := edge(); len(got) != 0 {
+			t.Fatalf("fired for the service's own outage: %v", got)
+		}
+	}
+	// The ingress loses the backend again while the service stays healthy: that one counts.
+	w.clk.Add(30 * time.Second)
+	lost := w.clk.since(40 * time.Second)
+	w.edge = append(out(135*time.Second), EdgeOutage{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: lost})
+	if got := edge(); len(got) != 1 || got[0] != "firing" {
+		t.Fatalf("a later outage with the service healthy: %v", got)
+	}
+}
+
+// An outage that spans a panel restart is not explained away: the new process has seen nothing.
+func TestEdgeNoBackendAcrossPanelRestart(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	w.edge = []EdgeOutage{{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: w.clk.since(5 * time.Minute)}}
+	w.m = w.manager()
+	w.clk.Add(30 * time.Second)
+	expect(t, w.eval(), "service.edge_no_backend/firing")
 }
 
 func TestEdgeNoBackendSkips(t *testing.T) {
@@ -225,6 +292,8 @@ func TestEdgeNoBackendSkips(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld(t)
 			w.clk.Add(10 * time.Minute)
+			w.eval()
+			w.clk.Add(80 * time.Second)
 			o := EdgeOutage{NodeID: "nod_us", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: w.clk.since(time.Minute)}
 			tc.prep(w, &o)
 			w.edge = []EdgeOutage{o}

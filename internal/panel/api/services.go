@@ -53,10 +53,11 @@ type envStatus struct {
 	Instances        int   `json:"instances"`
 	StaticFileCount  int   `json:"static_file_count,omitempty"`
 	StaticBundleSize int64 `json:"static_bundle_size,omitempty"`
-	// IngressOutages: ingress nodes that have, or in the last ten minutes had, no usable
-	// backend for one of the environment's hostnames while it has healthy instances. Visitors
-	// arriving through such a node get the platform 503 page; the instances' own health checks
-	// run on their node and do not see it.
+	// IngressOutages: ingress nodes that right now have no usable backend for one of the
+	// environment's hostnames while it has healthy instances. Visitors arriving through such a
+	// node get the platform 503 page; the instances' own health checks run on their node and
+	// do not see it. Ended outages are left to the edge_no_backend incident: listed here they
+	// would follow every restart of the service itself.
 	IngressOutages []ingressOutage `json:"ingress_outages,omitempty"`
 }
 
@@ -91,18 +92,10 @@ func (s *server) ingressOutages(ctx context.Context) map[svcEnv][]ingressOutage 
 	now := s.now()
 	out := map[svcEnv][]ingressOutage{}
 	for _, o := range reported {
-		end := now
-		if !o.Until.IsZero() {
-			end = o.Until
-		}
-		if end.Sub(o.Since) < ingressOutageMin {
+		if !o.Until.IsZero() || now.Sub(o.Since) < ingressOutageMin {
 			continue
 		}
 		v := ingressOutage{NodeID: o.NodeID, NodeName: o.NodeID, Host: o.Host, Since: o.Since, Responses: o.Responses, Backends: o.Backends, Reason: o.Reason}
-		if !o.Until.IsZero() {
-			until := o.Until
-			v.Until = &until
-		}
 		if i := slices.IndexFunc(nodes, func(n core.Node) bool { return n.ID == o.NodeID }); i >= 0 {
 			v.Region = nodes[i].Region
 			if nodes[i].Name != "" {
