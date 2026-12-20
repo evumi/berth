@@ -56,6 +56,7 @@ type world struct {
 	clusters         map[string][]StorageHealth // by org
 	storageReady     bool
 	edge             []EdgeOutage
+	reporting        map[string]bool // nil: every ingress node reports
 	m                *Manager
 }
 
@@ -93,8 +94,9 @@ func (w *world) manager() *Manager {
 			v, ok := w.disk[id]
 			return v, ok
 		},
-		Storage:     func(_ context.Context, org string) ([]StorageHealth, bool) { return w.clusters[org], w.storageReady },
-		EdgeOutages: func() []EdgeOutage { return w.edge }})
+		Storage:       func(_ context.Context, org string) ([]StorageHealth, bool) { return w.clusters[org], w.storageReady },
+		EdgeOutages:   func() []EdgeOutage { return w.edge },
+		EdgeReporting: func() map[string]bool { return w.reporting }})
 }
 
 func (w *world) addInstance(id, env string) *core.Instance {

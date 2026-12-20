@@ -42,9 +42,13 @@ func recent(d, w time.Duration, until, now time.Time) bool {
 
 // observeEdge fires while an ingress node cannot reach any backend of a service the panel
 // itself sees as healthy. That is the case nothing else catches: health checks run on the
-// container's own node and stay green, and the 5xx rule needs enough requests. A service with
-// no healthy instance is left to the crash, health and deployment signals, so a restart or a
-// stop-first deploy does not raise it.
+// container's own node and stay green, and the 5xx rule needs enough requests.
+//
+// Only the part of an outage during which the panel saw the service healthy counts. The rest is
+// the service's own (a crash and its restart, a deployment swapping containers): every ingress
+// loses its backends then too, and the crash, health and deployment signals speak. While the
+// panel sees the service down, and while an ingress node that reported the open incident is
+// not reporting, nothing is known either way: the incident is neither opened nor resolved.
 func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) observation {
 	o := observation{kind: KindEdgeNoBackend, t: t, rule: r}
 	if r == nil || !r.Enabled {
@@ -58,25 +62,37 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		_, failing := in.unhealthy[i.ID]
 		return i.State == core.InstanceHealthy && i.HealthReason == "" && !failing
 	})
-	downAt := m.edgeHealth(t.key, healthy, in.now)
+	healthySince, fired := m.edgeHealth(t.key, healthy, in.now)
 	if !healthy {
+		o.unknown = true
 		return o
 	}
 	w := window(r)
-	var nodes []string
+	var nodes, ids []string
 	var worst time.Duration
 	host, count := "", int64(0)
+	pending := false
 	for _, out := range in.edge[t.serviceID+"|"+t.envID] {
+		// Counted from when the service was last seen healthy again: an outage that began
+		// before then has to last the window anew, and one that ended with the service's own
+		// recovery never does.
+		from, end := out.Since, in.now
+		if healthySince.After(from) {
+			from = healthySince
+		}
+		if !out.Until.IsZero() {
+			end = out.Until
+		}
+		if end.Sub(from) >= w {
+			o.firing = o.firing || recent(end.Sub(from), w, out.Until, in.now)
+		} else if out.Until.IsZero() {
+			pending = true // still without a backend, not yet for the window
+		}
+		// What the ingress saw, whoever's outage it was: the notices name it.
 		d := out.lasted(in.now)
 		if d < w {
 			continue
 		}
-		// An outage during which the panel saw the service down as well is the service's own
-		// (a crash, a restart, a deployment swapping containers), also once it is healthy
-		// again and the outage, now ended, is still inside the hold. Neither that one nor one
-		// past the hold fires; both still name the nodes and the host for a resolved notice.
-		own := !downAt.Before(out.Since)
-		o.firing = o.firing || (!own && recent(d, w, out.Until, in.now))
 		name := out.NodeName
 		if name == "" {
 			name = out.NodeID
@@ -84,11 +100,32 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		if !slices.Contains(nodes, name) {
 			nodes = append(nodes, name)
 		}
+		if !slices.Contains(ids, out.NodeID) {
+			ids = append(ids, out.NodeID)
+		}
 		if d > worst || host == "" {
 			host = out.Host
 		}
 		worst = max(worst, d)
 		count += out.Responses
+	}
+	switch {
+	case o.firing:
+		m.edgeFired(t.key, ids)
+	case pending:
+		// Neither news nor a recovery: an open incident (the service was restarted while the
+		// ingress still cannot reach it) stays as it is until the window has passed again.
+		o.unknown = true
+		return o
+	case len(fired) > 0:
+		// The nodes that reported the outage say nothing now. A node that left (its own
+		// connection to the panel dropped, often with the same link) has not seen the
+		// service come back.
+		if in.edgeReporting != nil && slices.ContainsFunc(fired, func(id string) bool { return !in.edgeReporting[id] }) {
+			o.unknown = true
+			return o
+		}
+		m.edgeFired(t.key, nil)
 	}
 	if len(nodes) == 0 {
 		return o
@@ -100,18 +137,22 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	return o
 }
 
-// edgeHealth notes whether the panel sees the target as healthy this round and returns when it
-// last did not. A target that was not evaluated for a while (it had no live instance, so it
-// was no target at all) counts as down until now. Right after a panel start nothing is known:
-// an outage that spans the restart is not explained away.
-func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) time.Time {
+// edgeHealth notes whether the panel sees the target as healthy this round. It returns since
+// when it has been (zero: as far back as this process knows) and the ingress nodes whose
+// outages the target's incident was last firing on. A target that was not evaluated for a
+// while (it had no live instance, so it was no target at all) was down until now. Right
+// after a panel start nothing is known: an outage that spans the restart counts in full.
+func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) (healthySince time.Time, fired []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st, seen := m.edgeSeen[key]
 	gap := seen && now.Sub(st.at) > 3*m.cfg.Interval
 	fresh := !seen && now.Sub(m.started.UTC()) > 3*m.cfg.Interval
-	if !healthy || gap || fresh {
-		st.downAt = now
+	switch {
+	case !healthy:
+		st.down = true
+	case st.down || gap || fresh:
+		st.down, st.healthySince = false, now
 	}
 	st.at = now
 	m.edgeSeen[key] = st
@@ -122,11 +163,26 @@ func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) time.Time 
 			}
 		}
 	}
-	return st.downAt
+	return st.healthySince, st.fired
 }
 
-// edgeTarget is when a service target was last evaluated and last seen down (Manager.edgeSeen).
-type edgeTarget struct{ at, downAt time.Time }
+// edgeFired remembers the ingress nodes the target's incident is firing on (nil: none).
+func (m *Manager) edgeFired(key string, ids []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.edgeSeen[key]
+	st.fired = ids
+	m.edgeSeen[key] = st
+}
+
+// edgeTarget is what the evaluator remembers of a service target between rounds
+// (Manager.edgeSeen): when it was last evaluated, whether the panel saw it down then, since
+// when it has been healthy, and the ingress nodes its incident was last firing on.
+type edgeTarget struct {
+	at, healthySince time.Time
+	down             bool
+	fired            []string
+}
 
 // observeNodeLinks evaluates node_offline and node_flapping from the stored disconnect history
 // (agentsrv), so neither a panel restart nor a drop that fell between two rounds is lost.
@@ -207,20 +263,27 @@ func (m *Manager) nodeAway(n core.Node, rows []store.NodeDisconnect, w time.Dura
 		// nothing: count from this process's start, so the nodes that reconnect after a panel
 		// restart are not reported as gone.
 		since := n.LastSeen
-		if since.Before(m.started.UTC()) {
-			since = m.started.UTC()
-		}
 		for _, d := range rows {
 			if d.BackAt.IsZero() {
 				since = d.LeftAt
 			}
+		}
+		// Also with a stored row: a panel that stops cleanly ends every stream first and
+		// records each, and how long it then took to come back is not the nodes' absence.
+		if since.Before(m.started.UTC()) {
+			since = m.started.UTC()
 		}
 		away := now.Sub(since)
 		return away.Truncate(time.Second).Seconds(), away >= w
 	}
 	var longest time.Duration
 	for _, d := range rows {
-		if !d.BackAt.IsZero() && recent(d.Away(now), w, d.BackAt, now) {
+		// A drop that began before this process did spans a panel restart: the node could not
+		// have come back sooner, whatever it was doing.
+		if d.BackAt.IsZero() || d.LeftAt.Before(m.started.UTC()) {
+			continue
+		}
+		if recent(d.Away(now), w, d.BackAt, now) {
 			longest = max(longest, d.Away(now))
 		}
 	}

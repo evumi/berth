@@ -39,3 +39,18 @@ func (r *Registry) EdgeBackendOutages() []EdgeBackendOutage {
 	}
 	return out
 }
+
+// EdgeBackendReporters are the connected nodes whose agent reports backend outages, by id. A
+// node that is missing has said nothing: neither that a host is cut off nor that it is back.
+func (r *Registry) EdgeBackendReporters() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]bool{}
+	for id, c := range r.conns {
+		if c != nil && c.hb != nil && c.hb.GetEdge().GetBackendHealth() {
+			out[id] = true
+		}
+	}
+	return out
+}
+

@@ -3280,9 +3280,11 @@ connectivity history (`GET /nodes`, `connectivity`); orderly closes (an agent re
 update, the panel stopping) do not count, and nodes taken out of service, ephemeral nodes and
 nodes that never connected are not watched. `edge_no_backend` reads what the ingress nodes'
 edge reports (`ingress_outages` on the service's environment status): it is the case the
-`health_check` rule cannot see, because that check runs on the container's own node. A service
-with no healthy instance does not raise it, and neither does an outage during which the panel
-saw the service down as well (a crash and its restart, a deployment swapping containers). Incidents of `node_offline` and `edge_no_backend`
+`health_check` rule cannot see, because that check runs on the container's own node. Only the part
+of an outage during which the panel saw the service healthy counts: the rest is the service's
+own (a crash and its restart, a deployment swapping containers). While the service is down, or
+an ingress node the open incident was firing on is not connected, the incident is neither
+opened nor resolved. Incidents of `node_offline` and `edge_no_backend`
 stay open for two minutes after the condition ended, so a link that comes and goes sends one
 notice pair rather than one per blip, and their resolved notice carries how long it lasted.
 

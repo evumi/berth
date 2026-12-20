@@ -109,6 +109,10 @@ type Config struct {
 	// host, ongoing and recently ended, as the connected ingress nodes last reported them.
 	// Nil: edge_no_backend has no observations.
 	EdgeOutages func() []EdgeOutage
+	// EdgeReporting returns the ingress nodes that report their outages now (connected, with
+	// an agent that does), by id. An open edge_no_backend incident is kept as it is while a
+	// node it was firing on is not among them. Nil: every node is taken to report.
+	EdgeReporting func() map[string]bool
 	// Interval between evaluations (default 30 s).
 	Interval time.Duration
 	Now      func() time.Time
@@ -323,6 +327,9 @@ func (m *Manager) Evaluate(ctx context.Context) error {
 			k := o.ServiceID + "|" + o.EnvironmentID
 			in.edge[k] = append(in.edge[k], o)
 		}
+		if m.cfg.EdgeReporting != nil {
+			in.edgeReporting = m.cfg.EdgeReporting()
+		}
 	}
 	for _, i := range live {
 		in.live[i.OrgID] = append(in.live[i.OrgID], i)
@@ -359,6 +366,8 @@ type roundInput struct {
 	http      map[string]bool            // service|env with an HTTP domain
 	unhealthy map[string]time.Time
 	edge      map[string][]EdgeOutage // service|env -> ingress outages; nil: no source
+	// edgeReporting: ingress nodes reporting outages now; nil: all of them.
+	edgeReporting map[string]bool
 }
 
 func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, in roundInput) error {

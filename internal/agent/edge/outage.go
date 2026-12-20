@@ -10,8 +10,12 @@ const (
 	// outageRetention is how long an ended outage is still reported, so a heartbeat gap or a
 	// panel restart does not lose it.
 	outageRetention = 10 * time.Minute
-	// maxOutageRecords bounds the tracker however many hosts flap.
-	maxOutageRecords = 64
+	// maxEndedOutages bounds the ended outages kept however many hosts flap, and
+	// maxOpenOutages the ongoing ones. An ongoing outage is never dropped to make room: when a
+	// link goes, every host behind it is out at once, and dropping the oldest for the newest
+	// would start each of them over before any had lasted an alert rule's window.
+	maxEndedOutages = 64
+	maxOpenOutages  = 1024
 	// outageRejoin: a host that loses its backends again this soon after getting one back is
 	// still in the same outage. A lossy link lets a check through now and then; reported as
 	// separate short outages, none of them would reach an alert rule's window.
@@ -95,6 +99,8 @@ func (r *outageRef) down(p *pool, now time.Time, answered bool) {
 		t.pruneLocked(now)
 		if o = t.rejoinLocked(r.host, now); o != nil {
 			o.Until, o.pool = time.Time{}, p
+		} else if len(t.open) >= maxOpenOutages {
+			return // more hosts than any ingress serves; the ones recorded keep counting
 		} else {
 			o = &outageRec{BackendOutage: BackendOutage{Host: r.host, Since: now}, pool: p}
 			t.recs = append(t.recs, o)
@@ -154,28 +160,39 @@ func (t *outageTracker) pruneLocked(now time.Time) {
 	t.recs = kept
 }
 
-// capLocked drops the oldest ended records past the bound (ongoing ones only as a last resort).
+// capLocked drops the oldest ended records past the bound. Ongoing ones stay.
 func (t *outageTracker) capLocked() {
-	for len(t.recs) > maxOutageRecords {
-		drop := -1
+	for {
+		ended, drop := 0, -1
 		for i, o := range t.recs {
 			if o.Until.IsZero() {
 				continue
 			}
+			ended++
 			if drop < 0 || o.Until.Before(t.recs[drop].Until) {
 				drop = i
 			}
 		}
-		if drop < 0 {
-			drop = 0
-			for i, o := range t.recs {
-				if o.Since.Before(t.recs[drop].Since) {
-					drop = i
-				}
-			}
-			t.closeLocked(t.recs[drop], t.recs[drop].Host, t.recs[drop].Since)
+		if ended <= maxEndedOutages {
+			return
 		}
 		t.recs = append(t.recs[:drop], t.recs[drop+1:]...)
+	}
+}
+
+// settleLocked ends the open outages of hosts without an active check whose backends can be
+// tried again (the passive hold is over). Nothing probes such a pool: without this an outage
+// opened by one failed request would stay open until the next visitor happened to succeed,
+// long after the backend was back. If it is still unreachable, the next request reopens the
+// same outage (rejoinLocked).
+func (t *outageTracker) settleLocked(now time.Time) {
+	for host, o := range t.open {
+		if o.pool == nil || o.pool.health != "" {
+			continue
+		}
+		if usable, _, _ := o.pool.usable(now); usable {
+			t.closeLocked(o, host, now)
+		}
 	}
 }
 
@@ -205,7 +222,9 @@ func (s *Server) BackendOutages(now time.Time) []BackendOutage {
 	t := s.outages
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.settleLocked(now)
 	t.pruneLocked(now)
+	t.capLocked()
 	out := make([]BackendOutage, 0, len(t.recs))
 	for _, o := range t.recs {
 		out = append(out, o.BackendOutage)

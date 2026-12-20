@@ -526,7 +526,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
-		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
+		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), retired: hello.GetPanelEndpointsRetired(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
 		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
@@ -564,7 +564,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 	connAttrs := []any{"node", n.ID, "version", n.Version, "ingress", n.Ingress,
 		"remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr}
-	s.recordReturn(n.ID, now)
+	s.recordReturn(ctx, n.ID, now)
 	if g, ok := s.takeGone(n.ID); ok {
 		connAttrs = append(connAttrs, "away", now.Sub(g.at).Round(time.Second), "left_because", g.reason, "left_via", g.path)
 		if hello.GetControlSwitchError() != "" {
@@ -646,7 +646,9 @@ loop:
 		lastMu.Unlock()
 		reason := disconnectReason(result)
 		s.putGone(n.ID, goneRecord{at: s.now(), reason: reason, path: ControlPathOf(c.remoteAddr)})
-		s.recordDisconnect(n.ID, reason, ControlPathOf(c.remoteAddr), disconnectLevel(result) == slog.LevelInfo)
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.recordDisconnect(rctx, n.ID, reason, ControlPathOf(c.remoteAddr), disconnectLevel(result) == slog.LevelInfo)
+		rcancel()
 		// The fields say whether the stream died quietly (the network: last message long ago, a
 		// transport error) or was closed (the agent restarting, the panel stopping).
 		s.log.Log(ctx, disconnectLevel(result), "node disconnected", "node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),

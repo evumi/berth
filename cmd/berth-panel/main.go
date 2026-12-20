@@ -1064,7 +1064,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	scaleToZeroMgr := scaletozero.New(scaletozero.Config{Store: db, Heartbeats: reg, Controller: orch, PanelHosts: pu.Hosts, Log: log})
 	approvals := approvalSweeper(db, orch, data.notify, log)
 	// ---- end autoscaling and release controls ----
-	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, newAlertMetrics(db, telStore, telMgr.IsMigrated), edgeOutages(reg, db.System().ListNodes), c.publicIP, log) // alerts.go
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, newAlertMetrics(db, telStore, telMgr.IsMigrated), edgeOutages(reg, db.System().ListNodes), reg.EdgeBackendReporters, c.publicIP, log) // alerts.go
 	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick

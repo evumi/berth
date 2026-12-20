@@ -238,6 +238,8 @@ func (s *Server) pushEndpoints(c *conn) {
 	}
 	mesh := s.MeshControlAddr()
 	c.epMu.Lock()
+	// c.retired is what the agent reported in Hello (or was last pushed): one that was away
+	// when the list was cleared still holds the old addresses and gets the empty list.
 	same := (slices.Equal(c.endpoints, want) || len(c.endpoints) == 0 && len(want) == 0) &&
 		(slices.Equal(c.retired, retired) || len(c.retired) == 0 && len(retired) == 0) &&
 		(!c.meshSupported || c.meshControl == mesh)

@@ -213,8 +213,8 @@ func TestBackendOutageForgottenAfterRetention(t *testing.T) {
 func TestBackendOutageBoundedAndOrdered(t *testing.T) {
 	tr := newOutageTracker()
 	base := time.Unix(1_700_000_000, 0)
-	p := newPool([]*backend{{addr: "a", unhealthy: true}}, "")
-	for i := range 100 {
+	p := newPool([]*backend{{addr: "a", unhealthy: true}}, "/ready")
+	for i := range 300 {
 		host := "h" + string(rune('a'+i%26)) + string(rune('a'+i/26)) + ".example.com"
 		ref := &outageRef{tr: tr, host: host}
 		now := base.Add(time.Duration(i) * time.Second)
@@ -224,17 +224,80 @@ func TestBackendOutageBoundedAndOrdered(t *testing.T) {
 		}
 	}
 	s := &Server{outages: tr}
-	got := s.BackendOutages(base.Add(100 * time.Second))
-	if len(got) != maxOutageRecords {
-		t.Fatalf("%d records, want %d", len(got), maxOutageRecords)
+	got := s.BackendOutages(base.Add(300 * time.Second))
+	// Every ongoing one, and the newest ended ones.
+	if len(got) != 150+maxEndedOutages {
+		t.Fatalf("%d records, want %d", len(got), 150+maxEndedOutages)
 	}
 	seenEnded := false
-	for _, o := range got {
+	for i, o := range got {
 		if !o.Until.IsZero() {
 			seenEnded = true
 		} else if seenEnded {
 			t.Fatal("an ongoing outage after an ended one")
 		}
+		if (i < 150) != o.Until.IsZero() {
+			t.Fatalf("record %d: until %v", i, o.Until)
+		}
+	}
+}
+
+// A link goes and every host behind it is out at once, more of them than ended outages are
+// kept. None is dropped for another: each keeps the moment it began, however often its checks
+// fail again, or none would ever have lasted an alert rule's window.
+func TestBackendOutagesOfManyHostsKeepTheirStart(t *testing.T) {
+	tr := newOutageTracker()
+	base := time.Unix(1_700_000_000, 0)
+	const hosts = 200
+	pools := make([]*pool, hosts)
+	refs := make([]*outageRef, hosts)
+	for i := range hosts {
+		pools[i] = newPool([]*backend{{addr: "a", unhealthy: true}}, "/ready")
+		refs[i] = &outageRef{tr: tr, host: "h" + string(rune('a'+i%26)) + string(rune('a'+i/26)) + ".example.com", service: "svc", env: "env"}
+	}
+	for round := range 6 { // a failed check every ten seconds for a minute
+		now := base.Add(time.Duration(round) * 10 * time.Second)
+		for i := range hosts {
+			refs[i].down(pools[i], now, false)
+		}
+	}
+	got := (&Server{outages: tr}).BackendOutages(base.Add(time.Minute))
+	if len(got) != hosts {
+		t.Fatalf("%d outages, want %d", len(got), hosts)
+	}
+	for _, o := range got {
+		if !o.Since.Equal(base) || !o.Until.IsZero() {
+			t.Fatalf("%s began %v, until %v", o.Host, o.Since.Sub(base), o.Until)
+		}
+	}
+}
+
+// A host without an active check has nothing to say the backend is back. Its outage ends when
+// the backend may be tried again, and is the same outage if that try fails too.
+func TestBackendOutageOfAPassivePoolSettles(t *testing.T) {
+	_, url := newHealthApp(t)
+	passive := outageHost(host, url)
+	passive.HealthPath = ""
+	e, clk := outageEdge(t, passive)
+	p := e.tab.Load().hosts[host].pool
+	opened := clk.now()
+	p.markDown(p.backends[0], clk.now().Add(passiveDown)) // a dial failed
+	serve503(t, e, host)
+	if got := e.BackendOutages(clk.now()); len(got) != 1 || !got[0].Until.IsZero() {
+		t.Fatalf("not open: %+v", got)
+	}
+	// No visitor comes back. Once the hold is over the outage is not ongoing any more.
+	clk.add(passiveDown + time.Second)
+	got := e.BackendOutages(clk.now())
+	if len(got) != 1 || got[0].Until.IsZero() {
+		t.Fatalf("still open with nothing to keep it so: %+v", got)
+	}
+	// The next request fails as well: the same outage, from when it first began.
+	p.markDown(p.backends[0], clk.now().Add(passiveDown))
+	serve503(t, e, host)
+	got = e.BackendOutages(clk.now())
+	if len(got) != 1 || !got[0].Since.Equal(opened) || !got[0].Until.IsZero() || got[0].NoBackendResponses != 2 {
+		t.Fatalf("rejoined outage = %+v", got)
 	}
 }
 

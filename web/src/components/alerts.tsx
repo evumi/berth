@@ -56,9 +56,11 @@ import { TimeSelect } from '@/components/ui/time-select'
 
 /** A rule window: whole hours as hours, under a minute as seconds, otherwise minutes. */
 export function fmtWindow(t: Messages, seconds: number): string {
-  if (seconds < 60) return t.common.seconds(seconds)
+  // A window that is not whole minutes (the kinds with a 15 s step) is said in seconds: 90 s
+  // rounded to "2 minutes" would not be the rule that was saved.
+  if (seconds < 60 || seconds % 60 !== 0) return t.common.seconds(seconds)
   if (seconds >= 3600 && seconds % 3600 === 0) return t.common.hours(seconds / 3600)
-  return t.common.minutes(Math.round(seconds / 60))
+  return t.common.minutes(seconds / 60)
 }
 
 /** A span of time at a readable precision (incident durations). */

@@ -71,3 +71,25 @@ func TestPanelEndpointsRetiredAPI(t *testing.T) {
 	}
 	c.must(503, "PUT", "/nodes/panel-endpoints", map[string]any{"retired": []string{"a.example.com:1"}}, nil)
 }
+
+type meshRetiredEndpoints struct{ fakeRetiredEndpoints }
+
+func (f *meshRetiredEndpoints) MeshControlAddr() string     { return "100.64.0.4:7001" }
+func (f *meshRetiredEndpoints) MeshControlConfigured() bool { return true }
+
+// A request that sets both lists is refused as a whole when its retired list cannot be
+// stored: the endpoints are not saved and pushed first, with a 422 and no audit record after.
+func TestPanelEndpointsRefusesBeforeStoring(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	f := &meshRetiredEndpoints{}
+	f.eps = []string{"old.example.com:7001"}
+	h.s.d.PanelEndpoints = f
+	r := w.owner.do("PUT", "/nodes/panel-endpoints", map[string]any{
+		"endpoints": []string{"new.example.com:7001"}, "retired": []string{"100.64.0.4:7001"}})
+	if r.status != 422 || r.errField() != "retired" {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	if !slices.Equal(f.eps, []string{"old.example.com:7001"}) || len(f.retired) != 0 {
+		t.Fatalf("stored before the refusal: %v %v", f.eps, f.retired)
+	}
+}

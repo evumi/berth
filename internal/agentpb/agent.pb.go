@@ -1114,7 +1114,12 @@ type Hello struct {
 	// the panel sends it none.
 	PanelEndpoints          []string `protobuf:"bytes,23,rep,name=panel_endpoints,json=panelEndpoints,proto3" json:"panel_endpoints,omitempty"`
 	PanelEndpointsSupported bool     `protobuf:"varint,24,opt,name=panel_endpoints_supported,json=panelEndpointsSupported,proto3" json:"panel_endpoints_supported,omitempty"`
-	ShortEnvironmentDns     bool     `protobuf:"varint,25,opt,name=short_environment_dns,json=shortEnvironmentDns,proto3" json:"short_environment_dns,omitempty"` // recognizes EnvProxy DNS namespaces; false on older agents
+	// The retired addresses the agent holds (SetPanelEndpoints.retired), and whether it keeps
+	// any at all. The panel pushes when they differ from its own list, so an agent that was
+	// away when an address was un-retired learns of it. Unset (older agents): they keep none.
+	PanelEndpointsRetired          []string `protobuf:"bytes,474,rep,name=panel_endpoints_retired,json=panelEndpointsRetired,proto3" json:"panel_endpoints_retired,omitempty"`
+	PanelEndpointsRetiredSupported bool     `protobuf:"varint,475,opt,name=panel_endpoints_retired_supported,json=panelEndpointsRetiredSupported,proto3" json:"panel_endpoints_retired_supported,omitempty"`
+	ShortEnvironmentDns            bool     `protobuf:"varint,25,opt,name=short_environment_dns,json=shortEnvironmentDns,proto3" json:"short_environment_dns,omitempty"` // recognizes EnvProxy DNS namespaces; false on older agents
 	// Understands regional Valkey cells (docs/proposals/regional-platform-services.md): the
 	// per-node EnvKV/EnvQueues backends, EnvKV.read_backend and EnvQueues.cells. False (older
 	// agents): the panel keeps sending those agents the home cell's backend only, so they behave
@@ -1486,6 +1491,20 @@ func (x *Hello) GetPanelEndpoints() []string {
 func (x *Hello) GetPanelEndpointsSupported() bool {
 	if x != nil {
 		return x.PanelEndpointsSupported
+	}
+	return false
+}
+
+func (x *Hello) GetPanelEndpointsRetired() []string {
+	if x != nil {
+		return x.PanelEndpointsRetired
+	}
+	return nil
+}
+
+func (x *Hello) GetPanelEndpointsRetiredSupported() bool {
+	if x != nil {
+		return x.PanelEndpointsRetiredSupported
 	}
 	return false
 }
@@ -24911,7 +24930,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatch\x12S\n" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutputB\x05\n" +
-	"\x03msg\"\xe5\x1d\n" +
+	"\x03msg\"\xea\x1e\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -24941,7 +24960,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"selfUpdate\x12.\n" +
 	"\x04jobs\x18\x16 \x03(\v2\x1a.berth.agent.v1.RunningJobR\x04jobs\x12'\n" +
 	"\x0fpanel_endpoints\x18\x17 \x03(\tR\x0epanelEndpoints\x12:\n" +
-	"\x19panel_endpoints_supported\x18\x18 \x01(\bR\x17panelEndpointsSupported\x122\n" +
+	"\x19panel_endpoints_supported\x18\x18 \x01(\bR\x17panelEndpointsSupported\x127\n" +
+	"\x17panel_endpoints_retired\x18\xda\x03 \x03(\tR\x15panelEndpointsRetired\x12J\n" +
+	"!panel_endpoints_retired_supported\x18\xdb\x03 \x01(\bR\x1epanelEndpointsRetiredSupported\x122\n" +
 	"\x15short_environment_dns\x18\x19 \x01(\bR\x13shortEnvironmentDns\x12&\n" +
 	"\x0eregional_cells\x18\xc8\x01 \x01(\bR\rregionalCells\x12*\n" +
 	"\x11short_service_dns\x18\x1a \x01(\bR\x0fshortServiceDns\x126\n" +

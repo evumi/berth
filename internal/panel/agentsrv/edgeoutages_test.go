@@ -34,6 +34,10 @@ func TestEdgeBackendOutages(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("outages %+v", got)
 	}
+	// Who is reporting at all: not the older agent, not the node that left.
+	if rep := r.EdgeBackendReporters(); len(rep) != 2 || !rep["us"] || !rep["sg"] {
+		t.Fatalf("reporters %v", rep)
+	}
 	for _, o := range got {
 		switch o.ServiceID {
 		case "svc_evumi":

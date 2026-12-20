@@ -1074,6 +1074,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		SelfUpdate:              a.disp.updater != nil,
 		PanelEndpoints:          panelAddrs,
 		PanelEndpointsSupported: true,
+		PanelEndpointsRetired:   a.endpoints.retiredList(),
+		PanelEndpointsRetiredSupported: true,
 		PanelEpochSupported:     true,
 		PanelMoveIn:             a.disp.panelMove != nil && a.disp.panelMove.root(),
 		MeshControlSupported:    true,

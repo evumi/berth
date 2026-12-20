@@ -585,9 +585,13 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, invalid("retired", "each endpoint must be host:port (at most 16)"))
 			return
 		}
-		// Refuse before anything is stored: an address cannot be live and retired.
+		// Refuse before anything is stored: an address cannot be live and retired, and a
+		// request must not save its endpoints and then fail on its retired list.
+		if mesh := meshControlOf(s.d.PanelEndpoints).Address; mesh != "" && slices.Contains(retired, strings.ToLower(mesh)) {
+			s.writeError(w, r, invalid("retired", mesh+" is the control plane's mesh address"))
+			return
+		}
 		if setLive {
-			live, _ := agentsrv.ValidPanelEndpoints(req.Endpoints)
 			for _, a := range retired {
 				if slices.Contains(live, a) {
 					s.writeError(w, r, invalid("retired", a+" is also in endpoints"))
@@ -616,6 +620,10 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 	details := map[string]any{"endpoints": eps}
 	if req.Retired != nil {
 		if retired, err = re.SetAgentRetiredEndpoints(r.Context(), retired); err != nil {
+			// The endpoint list above is stored and pushed: that much happened and is recorded.
+			if setLive {
+				s.auditPlatform(r, "node.panel_endpoints", details)
+			}
 			s.writeError(w, r, err)
 			return
 		}

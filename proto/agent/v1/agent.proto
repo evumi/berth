@@ -178,6 +178,11 @@ message Hello {
   // the panel sends it none.
   repeated string panel_endpoints = 23;
   bool panel_endpoints_supported = 24;
+  // The retired addresses the agent holds (SetPanelEndpoints.retired), and whether it keeps
+  // any at all. The panel pushes when they differ from its own list, so an agent that was
+  // away when an address was un-retired learns of it. Unset (older agents): they keep none.
+  repeated string panel_endpoints_retired = 474;
+  bool panel_endpoints_retired_supported = 475;
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
   // Understands regional Valkey cells (docs/proposals/regional-platform-services.md): the
   // per-node EnvKV/EnvQueues backends, EnvKV.read_backend and EnvQueues.cells. False (older

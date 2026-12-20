@@ -109,6 +109,33 @@ func TestNodeOfflineAfterPanelRestart(t *testing.T) {
 	expect(t, w.eval(), "node.unreachable/firing")
 }
 
+// A panel that stops cleanly ends every stream and records it. If it then takes a while to
+// come back, every node has a stored drop longer than the window: the panel's, not theirs.
+func TestNodeOfflineIgnoresDropsAcrossAPanelRestart(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	stopped := w.clk.Now()
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOffline, LastSeen: stopped})
+	must(t, w.ms.System().AddNodeDisconnect(context.Background(), store.NodeDisconnect{NodeID: "nod_kr", LeftAt: stopped, Reason: "Canceled: connection replaced or closed", Clean: true}))
+	w.clk.Add(35 * time.Second)
+	w.m = w.manager() // the panel is back after 35 s
+	w.clk.Add(5 * time.Second)
+	expect(t, w.eval()) // the node has not reconnected yet: 5 s of this process, not 40
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOnline, LastSeen: w.clk.Now()})
+	must(t, w.ms.System().EndNodeDisconnects(context.Background(), "nod_kr", w.clk.Now()))
+	w.clk.Add(30 * time.Second)
+	expect(t, w.eval()) // back after 40 s in all: a drop that began before this process
+	// A node that really stays away after the restart is still reported.
+	w.node(core.Node{ID: "nod_sg", Name: "sg-1", Status: core.NodeOffline, LastSeen: stopped})
+	must(t, w.ms.System().AddNodeDisconnect(context.Background(), store.NodeDisconnect{NodeID: "nod_sg", LeftAt: stopped, Clean: true}))
+	w.clk.Add(30 * time.Second)
+	got := w.eval()
+	expect(t, got, "node.unreachable/firing")
+	if got[0].Node != "sg-1" {
+		t.Fatalf("event %+v", got[0])
+	}
+}
+
 func TestNodeFlapping(t *testing.T) {
 	w := newWorld(t)
 	w.clk.Add(48 * time.Hour)
@@ -259,6 +286,71 @@ func TestEdgeNoBackendIgnoresTheServicesOwnOutage(t *testing.T) {
 	if got := edge(); len(got) != 1 || got[0] != "firing" {
 		t.Fatalf("a later outage with the service healthy: %v", got)
 	}
+}
+
+// The link is down for a long time and the service is restarted in the middle. The incident
+// neither resolves (the ingress still cannot reach it) nor goes quiet for good: the outage
+// counts again once the service has been healthy for the window.
+func TestEdgeNoBackendSurvivesARestartOfTheService(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	expect(t, w.eval())
+	since := w.clk.Now()
+	w.edge = []EdgeOutage{{NodeID: "nod_us", NodeName: "us-west-1", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: since}}
+	w.clk.Add(40 * time.Second)
+	expect(t, w.eval(), "service.edge_no_backend/firing")
+	w.clk.Add(30 * time.Second)
+	w.unhealthy[w.inst.ID] = w.clk.Now() // the operator restarts it
+	expect(t, w.eval())
+	w.clk.Add(30 * time.Second)
+	delete(w.unhealthy, w.inst.ID)
+	expect(t, w.eval()) // healthy again, the ingress still cut off: nothing to say yet
+	w.clk.Add(30 * time.Second)
+	expect(t, w.eval()) // still firing, no second notice
+	open, err := w.ms.Org(w.org).OpenAlertIncidents(context.Background())
+	must(t, err)
+	if len(open) != 1 || open[0].Kind != KindEdgeNoBackend {
+		t.Fatalf("open incidents %+v", open)
+	}
+	// The link comes back: resolved, with the node and the host.
+	w.clk.Add(30 * time.Second)
+	w.edge[0].Until = w.clk.Now()
+	expect(t, w.eval())
+	for range 4 {
+		w.clk.Add(30 * time.Second)
+		if got := w.eval(); len(got) == 1 {
+			if e := got[0]; e.State != "resolved" || e.Node != "us-west-1" || e.Hostname != "h" {
+				t.Fatalf("resolved event %+v", e)
+			}
+			return
+		}
+	}
+	t.Fatal("never resolved")
+}
+
+// The ingress that cannot reach the service loses its own connection to the panel, as it
+// would when the same link carries both. Its silence is not a recovery.
+func TestEdgeNoBackendKeptWhileTheReporterIsAway(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	expect(t, w.eval())
+	out := EdgeOutage{NodeID: "nod_us", NodeName: "us-west-1", ServiceID: w.service, EnvironmentID: w.prod, Host: "h", Since: w.clk.Now()}
+	w.edge, w.reporting = []EdgeOutage{out}, map[string]bool{"nod_us": true, "nod_sg": true}
+	w.clk.Add(40 * time.Second)
+	expect(t, w.eval(), "service.edge_no_backend/firing")
+	w.edge, w.reporting = nil, map[string]bool{"nod_sg": true}
+	for range 3 {
+		w.clk.Add(30 * time.Second)
+		expect(t, w.eval())
+	}
+	// It is back and says the outage goes on: the same incident.
+	w.edge, w.reporting = []EdgeOutage{out}, map[string]bool{"nod_us": true, "nod_sg": true}
+	w.clk.Add(30 * time.Second)
+	expect(t, w.eval())
+	// Back with nothing to report (the agent restarted and the backend is reachable): resolved.
+	w.edge = nil
+	w.clk.Add(30 * time.Second)
+	expect(t, w.eval(), "service.edge_no_backend/resolved")
 }
 
 // An outage that spans a panel restart is not explained away: the new process has seen nothing.

@@ -240,3 +240,52 @@ func TestSetAgentEndpointsTracksIngressHosts(t *testing.T) {
 		t.Fatalf("after removal: %v", got)
 	}
 }
+
+// An agent that was away when an address was un-retired still holds it. Hello says so, and the
+// panel sends the current (empty) list; an agent whose list matches gets nothing.
+func TestReconnectingAgentLearnsTheRetiredListWasCleared(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	token, _, _, err := h.srv.CreateJoinToken(ctx, false, "usr_admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := func(retired ...string) *agentpb.Hello {
+		return &agentpb.Hello{NodeId: e.id, Version: "test", PanelEndpointsSupported: true, PanelEndpointsRetiredSupported: true, PanelEndpointsRetired: retired}
+	}
+	a, err := h.connect(e, hello("old.example.com:7001"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "connected", func() bool { return h.srv.Registry().Connected(e.id) })
+	p := recvPush(pushes(a), 5*time.Second)
+	if p == nil || len(p.GetRetired()) != 0 {
+		t.Fatalf("a stale retired list was not cleared: %v", p)
+	}
+	// Until the panel has the agent's answer the push is in flight, and a command in flight
+	// is sent again on the node's next stream.
+	waitFor(t, "push acknowledged", func() bool {
+		for _, c := range h.srv.reg.endpointConns() {
+			c.epMu.Lock()
+			done := c.retired != nil && len(c.retired) == 0
+			c.epMu.Unlock()
+			if done {
+				return true
+			}
+		}
+		return false
+	})
+	a.cancel()
+	waitFor(t, "offline", func() bool { return !h.srv.Registry().Connected(e.id) })
+	if a, err = h.connect(e, hello()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "connected again", func() bool { return h.srv.Registry().Connected(e.id) })
+	if p := recvPush(pushes(a), 300*time.Millisecond); p != nil {
+		t.Fatalf("pushed to an agent that is up to date: addrs=%q retired=%q mesh=%q", p.GetAddrs(), p.GetRetired(), p.GetMeshControlAddr())
+	}
+}
