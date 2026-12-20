@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -471,11 +472,17 @@ func checkOnce(ctx context.Context, c *http.Client, addr, path, host string) che
 	if host != "" {
 		req.Host = host
 	}
+	// Whether the check ever had a connection. The check's own deadline (the service's health
+	// timeout, 2 s by default) is shorter than the dialer's, so a connect that gets no answer
+	// ends as the context's deadline, not as a dial error, and looked like a slow app.
+	var connected atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}))
 	resp, err := c.Do(req)
 	if err != nil {
 		var ne net.Error
 		// A connect that gets no answer is a node that is down, not a busy app.
-		if isDialError(err) {
+		if isDialError(err) || !connected.Load() {
 			return checkResult{reason: "connect"}
 		}
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {

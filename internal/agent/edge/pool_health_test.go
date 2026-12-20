@@ -540,6 +540,33 @@ func TestCheckDialTimeoutIsConnect(t *testing.T) {
 	}
 }
 
+// The same when the check's own deadline ends the connect, which is what happens on a node:
+// the health timeout (2 s) is shorter than the dialer's (5 s), so the error is the context's and
+// names no dial. Read as "timeout" it made an unreachable backend look like a slow app, and the
+// pool kept sending visitors to it (fail open) while nothing reported the host as cut off.
+func TestCheckDeadlineDuringConnectIsConnect(t *testing.T) {
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, n, a string) (net.Conn, error) {
+		<-ctx.Done() // a SYN nobody answers
+		return nil, ctx.Err()
+	}}}
+	res := check(context.Background(), c, "10.255.255.1:80", "/ready", 50*time.Millisecond)
+	if res.ok || res.reason != "connect" {
+		t.Fatalf("%+v", res)
+	}
+	// The check's deadline while a connected app is still thinking stays "timeout".
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	res = check(context.Background(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "/ready", 50*time.Millisecond)
+	if res.ok || res.reason != "timeout" {
+		t.Fatalf("slow app: %+v", res)
+	}
+}
+
 // The check sends the service's public hostname as Host; an app that answers it with an error
 // is asked again with the backend address, like the agent's probe.
 func TestCheckHostHeader(t *testing.T) {
