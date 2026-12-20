@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -350,6 +351,41 @@ func endpointSANs(addrs []string) []string {
 	return out
 }
 
+// IngressPort is the port of an agent endpoint that is served through the ingress.
+const IngressPort = "443"
+
+// IngressHosts are the hostnames among addrs that agents reach through the ingress: entries
+// with a DNS name and port 443. The ingress nodes pass TLS for such a name through to the
+// panel's gRPC listener (routing.Options.AgentPassthrough), so the control stream has a path
+// that needs neither the mesh nor the gRPC port: on a link that dropped UDP and port 7001 for
+// a minute at a time, an established connection on 443 kept working. An IP on 443 is not one:
+// without a name there is no SNI to route by.
+func IngressHosts(addrs []string) []string {
+	var out []string
+	for _, a := range addrs {
+		host, port, err := net.SplitHostPort(a)
+		if err != nil || port != IngressPort {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		if host = strings.ToLower(strings.TrimSuffix(host, ".")); host != "" && !slices.Contains(out, host) {
+			out = append(out, host)
+		}
+	}
+	return out
+}
+
+// IngressHosts are the ingress hostnames of the stored endpoint list, as of the last time it
+// was set or loaded. It reads no store: the router asks at every render.
+func (s *Server) IngressHosts() []string {
+	if p := s.ingressHosts.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	return nil
+}
+
 // reissueCert covers the configured names, the endpoint hosts and the mesh control host.
 // Callers hold epMu (or are NewServer).
 func (s *Server) reissueCert(addrs []string) error {
@@ -362,6 +398,8 @@ func (s *Server) reissueCert(addrs []string) error {
 		return fmt.Errorf("listener certificate: %w", err)
 	}
 	s.cert.Store(&cert)
+	hosts := IngressHosts(addrs)
+	s.ingressHosts.Store(&hosts)
 	return nil
 }
 

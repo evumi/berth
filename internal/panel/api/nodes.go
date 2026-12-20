@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -517,6 +518,30 @@ func (s *server) retiredOf(ctx context.Context) ([]string, error) {
 	return out, err
 }
 
+// ingressEndpointConflict names the first ingress hostname (name:443) among addrs that the
+// platform or a tenant already serves, and why it cannot be an agent endpoint.
+func (s *server) ingressEndpointConflict(ctx context.Context, addrs []string) (host, why string, err error) {
+	hosts := agentsrv.IngressHosts(addrs)
+	if len(hosts) == 0 {
+		return "", "", nil
+	}
+	for _, h := range hosts {
+		if s.ownHost(h) {
+			return h, "is a hostname of the panel or the mesh", nil
+		}
+	}
+	domains, err := s.d.Store.System().AllDomains(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	for _, d := range domains {
+		if slices.Contains(hosts, strings.ToLower(strings.TrimSuffix(d.Hostname, "."))) {
+			return strings.ToLower(d.Hostname), "is a domain of a service", nil
+		}
+	}
+	return "", "", nil
+}
+
 func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 	if s.d.PanelEndpoints == nil {
 		s.writeError(w, r, unavailable("panel endpoints"))
@@ -532,9 +557,21 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setLive := req.Endpoints != nil || req.Retired == nil
-	if _, err := agentsrv.ValidPanelEndpoints(req.Endpoints); err != nil {
+	live, err := agentsrv.ValidPanelEndpoints(req.Endpoints)
+	if err != nil {
 		s.writeError(w, r, invalid("endpoints", "each endpoint must be host:port (at most 8)"))
 		return
+	}
+	// A name on 443 becomes a TLS passthrough route on every ingress node, ahead of any HTTP
+	// route for that name: it must not be the panel's, the mesh's or a tenant's.
+	if setLive {
+		if host, why, err := s.ingressEndpointConflict(r.Context(), live); err != nil {
+			s.writeError(w, r, err)
+			return
+		} else if host != "" {
+			s.writeError(w, r, invalid("endpoints", host+" on port 443 is served through the ingress and "+why))
+			return
+		}
 	}
 	var retired []string
 	re, canRetire := s.d.PanelEndpoints.(retiredEndpoints)
@@ -560,9 +597,15 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var eps []string
-	var err error
 	if setLive {
 		eps, err = s.d.PanelEndpoints.SetAgentEndpoints(r.Context(), req.Endpoints)
+		// The ingress nodes get or lose the passthrough routes of name:443 entries. The list is
+		// stored either way; a push that did not reach a node follows with the next one.
+		if err == nil && s.d.Routes != nil {
+			if rerr := s.d.Routes.RefreshRoutes(r.Context()); rerr != nil {
+				s.log.WarnContext(r.Context(), "refresh routes after the agent endpoints changed", "err", rerr)
+			}
+		}
 	} else {
 		eps, err = s.d.PanelEndpoints.AgentEndpoints(r.Context())
 	}

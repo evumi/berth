@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -283,6 +284,16 @@ func (s *server) platformHost(host string) bool {
 // reservedHost reports the panel's own hostname and the mesh hostnames (Headscale, DERP): a
 // tenant domain with one of them would take over the panel's or the mesh's traffic.
 func (s *server) reservedHost(host string) bool {
+	// The names agents dial on 443 (agent endpoints, set at runtime) are routed to the panel's
+	// gRPC listener ahead of any HTTP route.
+	if ih, ok := s.d.PanelEndpoints.(interface{ IngressHosts() []string }); ok && slices.Contains(ih.IngressHosts(), host) {
+		return true
+	}
+	return s.ownHost(host)
+}
+
+// ownHost reports the panel's own hostnames and the mesh hostnames.
+func (s *server) ownHost(host string) bool {
 	all := append([]string{s.d.PanelHost}, s.d.ReservedHosts...)
 	if s.d.PanelURL != nil {
 		all = append(all, s.d.PanelURL.Hosts()...) // the panel domain, read now: it changes at runtime

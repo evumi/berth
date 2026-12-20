@@ -1591,6 +1591,7 @@ export const es: Messages = {
       invalid: 'Usa host:puerto, con un puerto del 1 al 65535',
       add: 'Añadir endpoint',
       remove: 'Eliminar endpoint',
+      ingressHint: 'Una dirección con la forma name:443 la atienden los nodos ingress: pasan el TLS de ese nombre al panel sin terminarlo, así los agentes conservan una ruta cuando la malla y el puerto gRPC no responden. Apunta antes el registro DNS de ese nombre a un nodo ingress.',
       retiredTitle: 'Direcciones retiradas',
       retiredBody: 'Direcciones de un plano de control que ya no existe. Los agentes dejan de usarlas, aunque su propia opción --panel las indique.',
       retiredEndpoint: 'Dirección de panel retirada',

@@ -3,6 +3,7 @@ package agentsrv
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"slices"
@@ -195,5 +196,47 @@ func TestAgentRetiredEndpoints(t *testing.T) {
 	p = recvPush(ch, 5*time.Second)
 	if p == nil || len(p.GetRetired()) != 0 || len(p.GetAddrs()) != 2 {
 		t.Fatalf("push %v", p)
+	}
+}
+
+func TestIngressHosts(t *testing.T) {
+	got := IngressHosts([]string{"100.64.0.4:7001", "198.51.100.9:443", "Agents.Example.com:443", "agents.example.com:443",
+		"panel.example.com:7001", "[2001:db8::1]:443", "other.example.com.:443", "bad"})
+	if want := []string{"agents.example.com", "other.example.com"}; !slices.Equal(got, want) {
+		t.Fatalf("IngressHosts = %v, want %v", got, want)
+	}
+}
+
+// A name:443 endpoint is known to the router as soon as it is set, the listener certificate
+// covers it (an agent that checks the name still connects), and taking it off the list takes
+// it away.
+func TestSetAgentEndpointsTracksIngressHosts(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	if got := h.srv.IngressHosts(); len(got) != 0 {
+		t.Fatalf("before: %v", got)
+	}
+	if _, err := h.srv.SetAgentEndpoints(ctx, []string{"100.64.0.4:7001", "agents.example.com:443"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.srv.IngressHosts(); !slices.Equal(got, []string{"agents.example.com"}) {
+		t.Fatalf("ingress hosts %v", got)
+	}
+	cert, err := h.srv.getCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leaf.VerifyHostname("agents.example.com"); err != nil {
+		t.Fatalf("listener certificate: %v", err)
+	}
+	if _, err := h.srv.SetAgentEndpoints(ctx, []string{"100.64.0.4:7001"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.srv.IngressHosts(); len(got) != 0 {
+		t.Fatalf("after removal: %v", got)
 	}
 }

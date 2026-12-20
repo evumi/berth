@@ -75,7 +75,9 @@ type Server struct {
 	log  *slog.Logger
 	cert atomic.Pointer[tls.Certificate] // replaced when the endpoint list adds hosts
 	sans []string                        // from the config; endpoint hosts are added to them
-	now  func() time.Time
+	// ingressHosts are the endpoint hosts served through the ingress (IngressHosts), set with cert.
+	ingressHosts atomic.Pointer[[]string]
+	now          func() time.Time
 
 	epMu sync.Mutex // serializes SetAgentEndpoints and the mesh control refresh
 	// The control plane's own mesh address (docs/CONTROL-PLANE-OVER-MESH.md): meshSrc reads

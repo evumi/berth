@@ -1584,6 +1584,7 @@ export const en: Messages = {
       invalid: 'Use host:port, with a port from 1 to 65535',
       add: 'Add endpoint',
       remove: 'Remove endpoint',
+      ingressHint: 'An address of the form name:443 is served by the ingress nodes: they pass TLS for that name through to the panel, so agents keep a path when the mesh and the gRPC port are unreachable. Point the name\'s DNS record at an ingress node first.',
       retiredTitle: 'Retired addresses',
       retiredBody: 'Addresses of a control plane that is gone for good. Agents stop dialing them, even when their own --panel flag names one.',
       retiredEndpoint: 'Retired panel address',

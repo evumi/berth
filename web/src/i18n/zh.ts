@@ -1567,6 +1567,7 @@ export const zh = {
       invalid: '格式应为 主机:端口，端口范围 1 到 65535',
       add: '添加地址',
       remove: '删除地址',
+      ingressHint: '形如 name:443 的地址由入口节点提供：入口会把该域名的 TLS 连接原样转给面板，这样在 mesh 和 gRPC 端口都不通时，节点仍有一条路可连。请先把该域名的 DNS 记录指向一个入口节点。',
       retiredTitle: '已废弃的地址',
       retiredBody: '这些地址属于已永久下线的控制面。即使节点的 --panel 参数写的是它们，节点也不再连接。',
       retiredEndpoint: '已废弃的面板地址',

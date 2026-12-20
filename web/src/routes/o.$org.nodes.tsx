@@ -780,6 +780,7 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
               setRejected(false)
             }}
           />
+          <p className="font-desc text-xs text-description">{t.nodes.panel.ingressHint}</p>
           <div className="flex flex-col gap-2 border-t border-border-light pt-4" data-testid="panel-retired">
             <h3 className="text-sm font-medium text-title">{t.nodes.panel.retiredTitle}</h3>
             <p className="font-desc text-xs text-description">{t.nodes.panel.retiredBody}</p>

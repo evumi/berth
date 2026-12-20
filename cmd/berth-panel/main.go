@@ -568,6 +568,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("grpc listen: %w", err)
 	}
+	// grpcLocal is the gRPC listener as Traefik on this machine dials it (AgentPassthrough).
+	grpcLocal := grpcLis.Addr().String()
+	if host, port, _ := net.SplitHostPort(grpcLocal); host == "0.0.0.0" || host == "::" {
+		grpcLocal = net.JoinHostPort("127.0.0.1", port)
+	}
 	advertise := c.advertiseGRPC
 	if advertise == "" {
 		advertise = grpcLis.Addr().String()
@@ -713,6 +718,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Passthrough:        passthrough,
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
 		DisconnectGrace:    c.multi.offlineGrace,
+		// Agent endpoints of the form name:443 (the control stream through the ingress,
+		// docs/CONTROL-PLANE-OVER-MESH.md): TLS for those names goes to the gRPC listener.
+		AgentPassthrough: func() []routing.Passthrough {
+			var out []routing.Passthrough
+			for _, h := range srv.IngressHosts() {
+				out = append(out, routing.Passthrough{Name: "agent-" + h, Host: h, Backend: grpcLocal})
+			}
+			return out
+		},
 	}, log.With("component", "routing"))
 	data := newP2(c.p2, db, box, reg, c.publicIP, c.multi.offlineGrace, log)        // P2 data & ecosystem (p2.go)
 	data.imports = newImports(c.imports, c.dataDir, c.publicIP, db, data, srv, log) // database dump imports (dbimport.go)

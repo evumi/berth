@@ -1824,7 +1824,9 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     these names should resolve to the control node). In every other ingress node's variant
     the same names lead to the control node's ingress (`<its public IP>:443`), so a name whose
     record still points at another ingress node (the old panel's machine after a panel move)
-    reaches Headscale too; STUN, being UDP, does not. Without a control node that is an
+    reaches Headscale too; STUN, being UDP, does not. Agent endpoints of the form `name:443`
+    are passed through the same way, to the panel's gRPC listener
+    (docs/CONTROL-PLANE-OVER-MESH.md "A third path"). Without a control node that is an
     ingress node with a known public IP the other nodes get no such router. Traefik checks TCP routers before HTTP routers on the same
     entrypoint, so they share :443 with every HTTP route. Passthrough for the control endpoint
     too, not an HTTP router: Headscale terminates TLS itself on one listener for both the

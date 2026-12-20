@@ -442,7 +442,9 @@ func (r *Refresher) remoteOptions(ctx context.Context) Options {
 
 func (r *Refresher) remoteOptionsWithNodes(ctx context.Context, nodes []core.Node, err error) Options {
 	o := r.opts
-	o.Passthrough = r.relayedPassthrough(ctx, nodes)
+	// Folded into Passthrough with the control node's address: loopback on another node is
+	// not the panel.
+	o.Passthrough, o.AgentPassthrough = r.relayedPassthrough(ctx, nodes), nil
 	switch {
 	case o.RemotePanelBackend != "":
 		o.PanelBackend = o.RemotePanelBackend
@@ -973,7 +975,7 @@ func (r *Refresher) servingControlID(ctx context.Context) string {
 func (r *Refresher) controlConfirmed(ctx context.Context, id string) {
 	r.mu.Lock()
 	isControl := r.isControl
-	skip := len(r.opts.Passthrough) == 0 || isControl == nil || r.servingControlID(ctx) == id
+	skip := len(r.opts.passthrough()) == 0 || isControl == nil || r.servingControlID(ctx) == id
 	r.mu.Unlock()
 	if skip {
 		return
@@ -1235,7 +1237,8 @@ func (r *Refresher) relayedPassthrough(ctx context.Context, nodes []core.Node) [
 	// told first to pass them on to the new one, the two would pass a connection back and
 	// forth without end. That window ends with the new control node's first confirmation;
 	// a restart of the panel on the same machine opens none.
-	if len(r.opts.Passthrough) == 0 {
+	own := r.opts.passthrough()
+	if len(own) == 0 {
 		return nil
 	}
 	serving := r.servingControlID(ctx)
@@ -1248,8 +1251,8 @@ func (r *Refresher) relayedPassthrough(ctx context.Context, nodes []core.Node) [
 			if err != nil || ip.IsLoopback() || ip.IsUnspecified() {
 				continue
 			}
-			out := make([]Passthrough, len(r.opts.Passthrough))
-			for i, p := range r.opts.Passthrough {
+			out := make([]Passthrough, len(own))
+			for i, p := range own {
 				out[i] = Passthrough{Name: p.Name, Host: p.Host, Backend: net.JoinHostPort(ip.Unmap().String(), websecurePort)}
 			}
 			return out

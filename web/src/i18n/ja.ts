@@ -1584,6 +1584,7 @@ export const ja: Messages = {
       invalid: 'ポート番号1〜65535の host:port 形式で入力してください',
       add: 'エンドポイントを追加',
       remove: 'エンドポイントを削除',
+      ingressHint: 'name:443 形式のアドレスは Ingress ノードが受け持ちます。その名前宛ての TLS をそのままパネルへ渡すため、メッシュと gRPC ポートに届かないときもエージェントは接続経路を保てます。先にその名前の DNS レコードを Ingress ノードへ向けてください。',
       retiredTitle: '廃止したアドレス',
       retiredBody: '完全に廃止したコントロールプレーンのアドレスです。エージェントの --panel がこれを指していても、接続を試みなくなります。',
       retiredEndpoint: '廃止したパネルのアドレス',
