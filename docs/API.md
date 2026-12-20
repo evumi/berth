@@ -621,7 +621,10 @@ Service body rules:
   volume a follower mounts, or scales it, is refused naming the follower. Deleting an owner
   while a service still mounts its volume is 409 (`web shares its volumes with worker; delete
   them first, or remove the shared volume from them`); deleting a follower removes only its own
-  volumes. In a preview the pair uses the preview's own volume, never production's.
+  volumes. In a preview the pair uses the preview's own volume, never production's. On a node
+  with gVisor the two services share the files but not file locks (each has its own sandbox), so
+  only one of them may open a SQLite or other embedded database on the volume: hint
+  `shared_volume_locks` on both, and a `Warning:` event in their deployments on such a node.
 - A service with `volumes` is always `stateful` (forced `true`, so `recreate` and `replicas` 1;
   a body with `replicas` above 1 gets 422 `replicas`) unless `volume_overlap` is on: two copies
   never share a volume by accident. (Migration 0015 applied this to existing services: those
@@ -933,6 +936,7 @@ Readiness hint codes (`check`), each with an English `message`:
 | `single_replica` | info | one replica with a port: zero-downtime deploys, but no redundancy |
 | `volumes_not_stateful` | warn | volumes on a non-stateful service without `volume_overlap`; no longer produced for saved services (volumes imply `stateful`), kept for older clients |
 | `volume_overlap` | info | `volume_overlap` is on: copies share the volumes during deploys, all on the volume node |
+| `shared_volume_locks` | warn | the service mounts another service's volume, or another service mounts its volume (`volumes[].from_service`): on gVisor nodes file locks are per service, so one embedded database (SQLite) must not be opened by both |
 | `short_drain` | info | `drain_seconds` < 5 with a port |
 | `short_stop_grace` | info | `stop_grace_seconds` < 2 |
 | `start_timeout_too_short` | warn | `start_timeout_seconds` < `interval_seconds` × `healthy_threshold`, so a deploy fails unless the app is ready almost at once |
@@ -2927,7 +2931,9 @@ process environment (unset variables become empty and are reported).
   mounts every volume the group shares; the others mount the owner's volumes and get the
   `from_service` entries once the owner has an id. A `volumes` warning on the owner says so
   (`volume uploads is shared: web owns it and worker mounts it; they run on web's node, one
-  replica each`). A group in which no service mounts all of its shared volumes is a 422.
+  replica each; on gVisor nodes each service keeps its own file locks, so only one service may
+  open a SQLite or other embedded database on a shared volume`). A group in which no service
+  mounts all of its shared volumes is a 422.
   Anonymous volumes stay per service. Templates get the same through their compose document.
   Services with volumes are stateful (recreate strategy, one replica); turn on `volume_overlap`
   afterwards for zero-downtime deploys when the app tolerates two copies on the same volumes.

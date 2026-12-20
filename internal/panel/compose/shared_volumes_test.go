@@ -48,7 +48,7 @@ volumes:
 		t.Fatalf("sidekiq shares %v, want system from mastodon", sidekiq.sharedFrom)
 	}
 	got := shareNotices(p)
-	if len(got) != 1 || got[0].Service != "mastodon" || got[0].Message != "volume system is shared: mastodon owns it and mastodon-sidekiq mounts it; they run on mastodon's node, one replica each" {
+	if len(got) != 1 || got[0].Service != "mastodon" || got[0].Message != "volume system is shared: mastodon owns it and mastodon-sidekiq mounts it; they run on mastodon's node, one replica each; "+core.SharedVolumeLocks {
 		t.Fatalf("notices = %+v (all: %+v)", got, p.Warnings)
 	}
 	for _, w := range p.Warnings {

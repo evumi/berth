@@ -477,6 +477,8 @@ export const en: Messages = {
       'It has volumes but is not marked stateful, so during a deploy two copies would share the same data. Mark it stateful.',
     volume_overlap:
       'Two copies may mount the volumes at once: deploys have no downtime, and every copy runs on the machine that holds the volumes.',
+    shared_volume_locks:
+      'Shares a volume with another service. On gVisor nodes file locks stay inside each service, so only one of them may open a SQLite or other embedded database on it.',
     short_drain: 'The drain time is under 5 seconds, so requests still running on the old version may be cut off.',
     short_stop_grace: 'The stop grace period is under 2 seconds, so the app may be killed before it shuts down cleanly.',
     start_timeout_too_short:
