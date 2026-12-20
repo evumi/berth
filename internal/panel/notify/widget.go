@@ -135,6 +135,9 @@ var widgetSubjects = map[string][2]string{
 	ServiceCPUHigh:        {"CPU 使用率", "CPU use"},
 	ServiceMemoryHigh:     {"内存使用率", "Memory use"},
 	NodeDiskHigh:          {"磁盘使用率", "Disk use"},
+	NodeUnreachable:       {"节点失联", "Node unreachable"},
+	NodeFlapping:          {"节点连接不稳定", "Node flapping"},
+	EdgeNoBackend:         {"入口无可用后端", "Ingress without backend"},
 	UptimeDown:            {"可用性监控", "Uptime check"},
 	OTelErrorRate:         {"OTel 错误率", "OTel error rate"},
 	OTelP95Latency:        {"OTel P95 延迟", "OTel P95 latency"},
@@ -220,6 +223,29 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		hostOnly(e.Node)
 		meter()
 		window()
+	case NodeUnreachable:
+		hostOnly(e.Node)
+		if counted(e.Value) {
+			row("失联时长", "Away for", span(w.zh, e.Value))
+		}
+		row("规则阈值", "Threshold", span(w.zh, e.Window.Seconds()))
+	case NodeFlapping:
+		hostOnly(e.Node)
+		row("异常断开", "Drops", times(e.Count)+w.pick("（阈值 ", " (threshold ")+times(int(e.Threshold))+w.pick("）", ")"))
+		window()
+	case EdgeNoBackend:
+		if e.Hostname != "" {
+			row("域名", "Host", e.Hostname)
+		}
+		if e.Node != "" {
+			row("入口节点", "Ingress", e.Node)
+		}
+		if counted(e.Value) {
+			row("无后端时长", "No backend for", span(w.zh, e.Value))
+		}
+		if e.Count > 0 {
+			row("503 响应", "503 responses", strconv.Itoa(e.Count))
+		}
 	case ContainerCrashLoop:
 		n := e.Count
 		if n == 0 {

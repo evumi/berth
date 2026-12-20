@@ -108,6 +108,39 @@ needed for first enrollment.
 - Control address change: a new `mesh_control` push replaces the stored one; the current
   stream stays until it ends or the prober verifies the new address and takes over.
 
+## A third path: the ingress on 443
+
+The mesh address and the public gRPC port can fail together. On a link between two regions
+that dropped UDP and new connections to port 7001 for about a minute at a time, an established
+connection on 443 kept working: the control stream lost both of its paths while the one port
+that was open carried none of it.
+
+- An agent endpoint of the form `name:443` (a DNS name, port 443) in the endpoint list
+  (`PUT /nodes/panel-endpoints`, the nodes page) is an **ingress endpoint**. Nothing else is
+  configured: the panel adds a TCP router `HostSNI(name)` with `tls.passthrough` on
+  `websecure` (`routing.Options.AgentPassthrough`, read at every render). On the control node it
+  leads to the panel's gRPC listener on loopback; on every other ingress node it leads to the
+  control node's ingress on its public address, exactly as the mesh's names do
+  (`Refresher.relayedPassthrough`). TLS is not terminated on the way, so it is still mTLS
+  between the agent and the panel, with the agent's client certificate.
+- The listener certificate already covers endpoint hosts, and the agent already sends the
+  host as SNI and checks the chain to the pinned panel CA, so no agent change is needed: any
+  agent that takes an endpoint list can use it.
+- The operator points the name's DNS record at an ingress node, the control node's by
+  preference (one hop less). A name on another ingress node works as long as that node
+  reaches the control node on 443. The control node must be an ingress node with a known
+  public address; otherwise there is nothing to pass the name to and the address just never
+  answers.
+- Refused with 422: a name the panel or the mesh is served on, and a name that is a domain of
+  a service. Once listed, the name is reserved like those: no tenant domain may take it, and
+  the router never routes one that has it. An IP on 443 has no SNI to route by and stays an
+  ordinary endpoint.
+- Dial order is unchanged: the mesh address first, then the list, then `--panel`; all are
+  dialed together and the mesh address keeps its head start. The stream comes back on 443
+  when it is the one that answers, and moves to the mesh address again once the prober
+  verifies it. The panel sees such a stream arrive from its own ingress, so `control.path`
+  says `public` and `remote_addr` is the ingress's address; `dial_addr` names the endpoint.
+
 ## Compatibility
 
 - New proto fields are optional: Hello `mesh_control_supported`, `mesh_control_addr`,

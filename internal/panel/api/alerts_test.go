@@ -19,8 +19,8 @@ func TestAlertRulesAPI(t *testing.T) {
 	o := "/orgs/" + w.orgA
 	var kinds list[alerts.KindInfo]
 	w.owner.must(200, "GET", o+"/alerts/kinds", nil, &kinds)
-	if len(kinds.Items) != 21 || kinds.Items[0].Kind != alerts.KindCrashLoop || kinds.Items[0].Threshold.Unit != "count" {
-		t.Fatalf("kinds %+v", kinds.Items) // the setup org is the platform org: node_disk included
+	if len(kinds.Items) != 24 || kinds.Items[0].Kind != alerts.KindCrashLoop || kinds.Items[0].Threshold.Unit != "count" {
+		t.Fatalf("kinds %+v", kinds.Items) // the setup org is the platform org: the node kinds included
 	}
 	var rules list[alerts.Rule]
 	w.owner.must(200, "GET", o+"/alerts/rules", nil, &rules)
@@ -28,7 +28,7 @@ func TestAlertRulesAPI(t *testing.T) {
 	for _, r := range rules.Items {
 		byKind[r.Kind] = r
 	}
-	if len(rules.Items) != 21 || !byKind["crash_loop"].Enabled || !byKind["uptime"].Enabled || !byKind["autoscale_blocked"].Enabled || !byKind["autoscale_at_max"].Enabled || byKind["cpu"].Enabled || !byKind["cpu"].Builtin || byKind["otel_error_rate"].Enabled || !byKind["otel_error_rate"].Builtin || byKind["error_new"].Enabled || !byKind["error_new"].Builtin || byKind["error_spike"].Enabled || !byKind["error_spike"].Builtin {
+	if len(rules.Items) != 24 || !byKind["node_offline"].Enabled || !byKind["node_flapping"].Enabled || !byKind["edge_no_backend"].Enabled || !byKind["crash_loop"].Enabled || !byKind["uptime"].Enabled || !byKind["autoscale_blocked"].Enabled || !byKind["autoscale_at_max"].Enabled || byKind["cpu"].Enabled || !byKind["cpu"].Builtin || byKind["otel_error_rate"].Enabled || !byKind["otel_error_rate"].Builtin || byKind["error_new"].Enabled || !byKind["error_new"].Builtin || byKind["error_spike"].Enabled || !byKind["error_spike"].Builtin {
 		t.Fatalf("defaults %+v", rules.Items)
 	}
 

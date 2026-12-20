@@ -75,7 +75,9 @@ type Server struct {
 	log  *slog.Logger
 	cert atomic.Pointer[tls.Certificate] // replaced when the endpoint list adds hosts
 	sans []string                        // from the config; endpoint hosts are added to them
-	now  func() time.Time
+	// ingressHosts are the endpoint hosts served through the ingress (IngressHosts), set with cert.
+	ingressHosts atomic.Pointer[[]string]
+	now          func() time.Time
 
 	epMu sync.Mutex // serializes SetAgentEndpoints and the mesh control refresh
 	// The control plane's own mesh address (docs/CONTROL-PLANE-OVER-MESH.md): meshSrc reads
@@ -524,7 +526,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
-		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
+		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), retired: hello.GetPanelEndpointsRetired(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
 		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
@@ -562,6 +564,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 	connAttrs := []any{"node", n.ID, "version", n.Version, "ingress", n.Ingress,
 		"remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr}
+	s.recordReturn(ctx, n.ID, now)
 	if g, ok := s.takeGone(n.ID); ok {
 		connAttrs = append(connAttrs, "away", now.Sub(g.at).Round(time.Second), "left_because", g.reason, "left_via", g.path)
 		if hello.GetControlSwitchError() != "" {
@@ -643,6 +646,9 @@ loop:
 		lastMu.Unlock()
 		reason := disconnectReason(result)
 		s.putGone(n.ID, goneRecord{at: s.now(), reason: reason, path: ControlPathOf(c.remoteAddr)})
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.recordDisconnect(rctx, n.ID, reason, ControlPathOf(c.remoteAddr), disconnectLevel(result) == slog.LevelInfo)
+		rcancel()
 		// The fields say whether the stream died quietly (the network: last message long ago, a
 		// transport error) or was closed (the agent restarting, the panel stopping).
 		s.log.Log(ctx, disconnectLevel(result), "node disconnected", "node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),

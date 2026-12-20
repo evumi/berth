@@ -1151,7 +1151,8 @@ export const api = {
   patchNode: (node: string, body: NodePatch) => request<BerthNode>(`/nodes/${id(node)}`, { method: 'PATCH', body }),
   drainNode: (node: string) => request<DrainResult>(`/nodes/${id(node)}/drain`, { method: 'POST' }),
   panelEndpoints: () => request<PanelEndpoints>('/nodes/panel-endpoints'),
-  putPanelEndpoints: (endpoints: string[]) => request<PanelEndpoints>('/nodes/panel-endpoints', { method: 'PUT', body: { endpoints } }),
+  putPanelEndpoints: (endpoints: string[], retired?: string[]) =>
+    request<PanelEndpoints>('/nodes/panel-endpoints', { method: 'PUT', body: retired === undefined ? { endpoints } : { endpoints, retired } }),
   panelBackends: () => request<PanelBackends>('/nodes/panel-backends'),
   panelMove: () => request<PanelMoveStatus>('/nodes/panel-move'),
   /** Prepares the move; the destination node's agent then sets the node up by itself. */

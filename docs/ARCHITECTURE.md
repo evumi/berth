@@ -1266,8 +1266,12 @@ A service can bring files and its own entrypoint, so apps that are configured on
   crossing regions over the mesh. For the organizations `--placement-dns` selects (slugs or ids,
   `*` for all; empty: off), the panel gives each generated hostname its own A records through
   the platform default DNS provider (`certs.PlatformHostRecords`, TTL 60): the first public IPv4
-  address (`public_address`, then `public_ip`) of the online, in-service ingress nodes that run a healthy, routed instance of the hostname's service in that
-  environment; without one, the ingress nodes in those instances' regions. With neither (no
+  address (`public_address`, then `public_ip`) of the serving, in-service ingress nodes that run a healthy, routed instance of the hostname's service in that
+  environment; without one, the ingress nodes in those instances' regions. A node serves while
+  it is online or inside its reconnect window (`presence.Clock.Serving`, the rule the route
+  tables use): a control stream that drops says nothing about the node's public address, and
+  taking its records away at once would move a single-region service's name to the wildcard,
+  onto the ingress nodes that reach it across the link that just failed. With neither (no
   instance, or every instance far from every ingress) the name has no record of its own and the
   wildcard answers, as before. An exact name always wins over the wildcard, so nothing else
   changes. The set is recomputed every 15 s and 2 s after every route push (a deploy, a scale,
@@ -1820,7 +1824,9 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     these names should resolve to the control node). In every other ingress node's variant
     the same names lead to the control node's ingress (`<its public IP>:443`), so a name whose
     record still points at another ingress node (the old panel's machine after a panel move)
-    reaches Headscale too; STUN, being UDP, does not. Without a control node that is an
+    reaches Headscale too; STUN, being UDP, does not. Agent endpoints of the form `name:443`
+    are passed through the same way, to the panel's gRPC listener
+    (docs/CONTROL-PLANE-OVER-MESH.md "A third path"). Without a control node that is an
     ingress node with a known public IP the other nodes get no such router. Traefik checks TCP routers before HTTP routers on the same
     entrypoint, so they share :443 with every HTTP route. Passthrough for the control endpoint
     too, not an HTTP router: Headscale terminates TLS itself on one listener for both the
@@ -7081,13 +7087,30 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
 - **Evidence.** Crash loops and OOM kills come from agent container events (`die`, `oom`; a
   `stop` within a minute of a `die` takes it back, so Berth's and operators' stops are not
   crashes), kept in memory for at most 24 hours. Health comes from the orchestrator's runtime
-  health state (`Orchestrator.UnhealthyInstances`). 5xx ratios read `OrgStore.HTTPMetrics`
-  (ingress counters, services with an HTTP domain) and need a minimum request count; CPU and
-  memory read minute metrics against each instance's immutable limits and fire only when every
-  point of the window is over the threshold. Node disk usage comes from the last heartbeat
+  health state (`Orchestrator.UnhealthyInstances`). 5xx ratios read the ingress counters of
+  services with an HTTP domain and need a minimum request count; CPU and memory read minute
+  metrics against each instance's immutable limits and fire only when every point of the
+  window is over the threshold. Both read through `alerts.MetricsSource`, which the panel
+  points at the telemetry store (`telemetry/orgs/<slug>/hot.db`): agentsrv writes minute
+  metrics there and nowhere else, so the main store's `http_metrics` and `metrics` tables are
+  empty and an evaluator reading them sees an idle service without any error (v0.5.4 to
+  v0.5.10 did; no 5xx, CPU or memory rule could fire). The 5xx window starts on a minute
+  boundary, so it counts whole buckets. Node disk usage comes from the last heartbeat
   (`Heartbeat.disk_total_mb`, used + available as df counts it; older agents send none and
   are not evaluated) and only the platform admins' org has that rule. Uptime reads the
   monitor's consecutive failures.
+- **Connectivity.** agentsrv stores every end of a node's control stream in
+  `node_disconnects` (migration 0123: when it left, when it came back, why, and whether the
+  close was orderly), because the log line and the in-memory record do not outlive the
+  journal or the next connect. `node_offline` and `node_flapping` (platform admins' org) read
+  that history, so a drop shorter than the evaluation interval, or one that spans a panel
+  restart, still counts. The ingress edge keeps, per host, the periods in which its pool had
+  backends but none it could use and reports them in `Heartbeat.edge.backend_outages`
+  (ongoing ones and those that ended in the last ten minutes; periods less than a minute
+  apart are one outage). `edge_no_backend` fires on them for services the panel sees as
+  healthy: runtime health checks run on the instance's own node and cannot see a mesh link
+  that is down between it and an ingress node. The same reports are on the service's
+  environment status (`ingress_outages`).
 - **State machine.** Per (kind, target) an incident row goes firing → resolved; a partial
   unique index allows one firing incident per target. A firing notice is sent only after the
   row is stored, a resolution notice when the condition clears, and a reminder after

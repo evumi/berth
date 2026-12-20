@@ -107,6 +107,16 @@ type SystemStore interface {
 	// DeleteNode also drops the node's cleanup queue (the node is gone with what it ran).
 	DeleteNode(ctx context.Context, id string) error
 
+	// Node connectivity history (agentsrv writes it; the node list and the node alert rules read
+	// it). AddNodeDisconnect records that a node's control stream ended; EndNodeDisconnects
+	// stamps the time the node connected again on its open rows. NodeDisconnects lists every
+	// node's rows that began at or after since, oldest first. Rows are kept
+	// NodeDisconnectRetention and go with the node (DeleteNode).
+	AddNodeDisconnect(ctx context.Context, d NodeDisconnect) error
+	EndNodeDisconnects(ctx context.Context, nodeID string, backAt time.Time) error
+	NodeDisconnects(ctx context.Context, since time.Time) ([]NodeDisconnect, error)
+	PruneNodeDisconnects(ctx context.Context, before time.Time) error
+
 	// Certificates are platform-owned: one cert can cover hostnames of several orgs only for the
 	// platform base domain; tenant custom domains always get their own cert.
 	UpsertCertificate(ctx context.Context, c *core.Certificate) error
@@ -322,6 +332,29 @@ type NodeScheduling struct {
 	Worker   bool
 	Builder  bool
 	Cordoned bool
+}
+
+// NodeDisconnectRetention is how long node connectivity history is kept.
+const NodeDisconnectRetention = 30 * 24 * time.Hour
+
+// NodeDisconnect is one time a node's control stream to the panel ended. BackAt is zero while
+// the node is still away. Clean marks an orderly close (the agent restarting or updating, the
+// panel stopping): it is not a link drop and does not count as flapping.
+type NodeDisconnect struct {
+	NodeID string
+	LeftAt time.Time
+	BackAt time.Time
+	Reason string // disconnect reason as logged ("DeadlineExceeded: missed heartbeats")
+	Path   string // mesh or public: the path the stream was on
+	Clean  bool
+}
+
+// Away is how long the node was gone; for a row still open, until now.
+func (d NodeDisconnect) Away(now time.Time) time.Duration {
+	if d.BackAt.IsZero() {
+		return now.Sub(d.LeftAt)
+	}
+	return d.BackAt.Sub(d.LeftAt)
 }
 
 // NodeMetricPoint is where a node's memory went during one minute (averages, MB). Detailed is

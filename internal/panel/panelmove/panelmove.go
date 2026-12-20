@@ -64,6 +64,12 @@ type State struct {
 	// HTTPBackend its HTTP origin, added to the ingress relays' backends.
 	GRPCEndpoint string `json:"grpc_endpoint"`
 	HTTPBackend  string `json:"http_backend"`
+	// GRPCPublicEndpoint is the new panel's agent address on its public IP ("" when the target
+	// has none), listed after the mesh one. The control stream runs over the mesh and falls
+	// back to a public address when the mesh path is down; without this the only public
+	// address a node has after a move is the old machine's, so every mesh blip takes the node
+	// offline until the mesh is back.
+	GRPCPublicEndpoint string `json:"grpc_public_endpoint,omitempty"`
 	// AuthHash is the hex SHA-256 of the bearer the target presents for the snapshots.
 	AuthHash  string    `json:"auth_hash"`
 	Phase     string    `json:"phase"`
@@ -76,6 +82,10 @@ type State struct {
 	TargetPublicIP string    `json:"target_public_ip"`
 	SwitchedAt     time.Time `json:"switched_at"`
 	PromotedAt     time.Time `json:"promoted_at"`
+	// SourceHosts are the old machine's own IP addresses (public and mesh) as the old panel
+	// knew them when the move began. Complete retires the agent endpoints on them: nothing
+	// answers there for good, and DNS names are not listed because they follow the panel.
+	SourceHosts []string `json:"source_hosts,omitempty"`
 	// What the lists were before the move, restored when it is cancelled.
 	PreviousEndpoints []string `json:"previous_endpoints"`
 	PreviousBackends  []string `json:"previous_backends"`
@@ -146,6 +156,13 @@ type Endpoints interface {
 	AgentEndpoints(ctx context.Context) ([]string, error)
 	SetAgentEndpoints(ctx context.Context, addrs []string) ([]string, error)
 	AgentEndpointStatus() []agentsrv.EndpointStatus
+}
+
+// RetiredEndpoints is the list of control plane addresses agents must stop dialing
+// (agentsrv.Server). An Endpoints without it leaves the old addresses in place.
+type RetiredEndpoints interface {
+	AgentRetiredEndpoints(ctx context.Context) ([]string, error)
+	SetAgentRetiredEndpoints(ctx context.Context, addrs []string) ([]string, error)
 }
 
 // Backends is the ingress relays' panel origin list (routing.Refresher).
@@ -379,6 +396,10 @@ func (m *Manager) Start(ctx context.Context, nodeID, by string) (*State, string,
 	if s.PreviousEndpoints, err = m.cfg.Endpoints.AgentEndpoints(ctx); err != nil {
 		return nil, "", err
 	}
+	s.SourceHosts = m.sourceHosts(ctx, target)
+	if a, err := netip.ParseAddr(target.PublicIP); err == nil && a.IsGlobalUnicast() && !a.IsPrivate() && a.Unmap().String() != target.BackendIP {
+		s.GRPCPublicEndpoint = net.JoinHostPort(a.Unmap().String(), strconv.Itoa(m.cfg.GRPCPort))
+	}
 	if s.PreviousBackends, err = m.cfg.Backends.PanelBackends(ctx); err != nil {
 		return nil, "", err
 	}
@@ -421,7 +442,7 @@ func (m *Manager) Start(ctx context.Context, nodeID, by string) (*State, string,
 		_ = m.cancel(context.WithoutCancel(ctx))
 		return nil, "", cause
 	}
-	if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, appendNew(s.PreviousEndpoints, s.GRPCEndpoint)); err != nil {
+	if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, s.endpointsWithNewPanel()); err != nil {
 		return undo(fmt.Errorf("tell the nodes the new panel address: %w", err))
 	}
 	if _, err := m.cfg.Backends.SetPanelBackends(ctx, appendNew(s.PreviousBackends, s.HTTPBackend)); err != nil {
@@ -444,6 +465,17 @@ func (m *Manager) Start(ctx context.Context, nodeID, by string) (*State, string,
 		}
 	}
 	return s, token, nil
+}
+
+// endpointsWithNewPanel is the list the nodes get for the move: what they had, the new panel's
+// mesh address, and its public one while the list has room (the mesh address is the one the
+// switch waits for, so it is never the one left out).
+func (s *State) endpointsWithNewPanel() []string {
+	list := appendNew(s.PreviousEndpoints, s.GRPCEndpoint)
+	if s.GRPCPublicEndpoint != "" && len(list) < agentsrv.MaxPanelEndpoints {
+		list = appendNew(list, s.GRPCPublicEndpoint)
+	}
+	return list
 }
 
 func appendNew(list []string, v string) []string {
@@ -681,8 +713,8 @@ func (m *Manager) cancel(ctx context.Context) error {
 		return err
 	}
 	var first error
-	if cur, err := m.cfg.Endpoints.AgentEndpoints(ctx); err == nil && slices.Contains(cur, s.GRPCEndpoint) {
-		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, without(cur, s.GRPCEndpoint, s.PreviousEndpoints)); err != nil {
+	if cur, err := m.cfg.Endpoints.AgentEndpoints(ctx); err == nil && (slices.Contains(cur, s.GRPCEndpoint) || slices.Contains(cur, s.GRPCPublicEndpoint)) {
+		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, without(without(cur, s.GRPCEndpoint, s.PreviousEndpoints), s.GRPCPublicEndpoint, s.PreviousEndpoints)); err != nil {
 			first = err
 		}
 	}
@@ -939,7 +971,87 @@ func (m *Manager) Complete(ctx context.Context) error {
 	if s.Phase != PhasePromoted {
 		return fmt.Errorf("the panel move has not been promoted on this panel: %w", core.ErrConflict)
 	}
+	// Before the state goes: it is the only record of where the old panel was.
+	if err := m.retireSource(ctx, s); err != nil && m.cfg.Log != nil {
+		m.cfg.Log("panel move: retire the old panel's agent addresses", err)
+	}
 	return m.cfg.Settings.DeleteSystemSetting(ctx, SettingKey)
+}
+
+// sourceHosts are the IP addresses of the machine this panel runs on, without the target's.
+func (m *Manager) sourceHosts(ctx context.Context, target *core.Node) []string {
+	if m.cfg.IsControlNode == nil || m.cfg.Nodes == nil {
+		return nil
+	}
+	nodes, err := m.cfg.Nodes(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, n := range nodes {
+		if !m.cfg.IsControlNode(n) {
+			continue
+		}
+		for _, h := range []string{n.PublicIP, n.BackendIP, n.PublicAddress} {
+			a, err := netip.ParseAddr(h)
+			if err != nil || a.IsLoopback() || a.IsUnspecified() {
+				continue // a name follows the panel; loopback is every machine's own
+			}
+			if h := a.Unmap().String(); h != target.PublicIP && h != target.BackendIP && !slices.Contains(out, h) {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
+// retireSource takes the old machine's addresses out of the agents' dial lists once the move
+// is closed: listed endpoints on its IPs leave the live list, and they, with the address a
+// node's own --panel flag most likely still names (the old public IP and this port), go on
+// the retired list. Without this every agent keeps the dead address as a candidate forever
+// (2026-11-26 move: a worker still probed the old panel on each reconnect a month later).
+// The live list is never emptied: with nothing else to dial, it is left as it is.
+func (m *Manager) retireSource(ctx context.Context, s *State) error {
+	ret, ok := m.cfg.Endpoints.(RetiredEndpoints)
+	if !ok || len(s.SourceHosts) == 0 {
+		return nil
+	}
+	newHost, _, _ := net.SplitHostPort(s.GRPCEndpoint)
+	old := func(addr string) bool {
+		h, _, err := net.SplitHostPort(addr)
+		return err == nil && h != newHost && h != s.TargetPublicIP && slices.Contains(s.SourceHosts, h)
+	}
+	live, err := m.cfg.Endpoints.AgentEndpoints(ctx)
+	if err != nil {
+		return err
+	}
+	keep := slices.DeleteFunc(slices.Clone(live), old)
+	if len(keep) == 0 {
+		return nil
+	}
+	retired, err := ret.AgentRetiredEndpoints(ctx)
+	if err != nil {
+		return err
+	}
+	retired = slices.Clone(retired)
+	add := func(addr string) {
+		if old(addr) && !slices.Contains(retired, addr) && !slices.Contains(keep, addr) {
+			retired = append(retired, addr)
+		}
+	}
+	for _, a := range live {
+		add(a)
+	}
+	for _, h := range s.SourceHosts {
+		add(net.JoinHostPort(h, strconv.Itoa(m.cfg.GRPCPort)))
+	}
+	if len(keep) != len(live) {
+		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, keep); err != nil {
+			return err
+		}
+	}
+	_, err = ret.SetAgentRetiredEndpoints(ctx, retired)
+	return err
 }
 
 // ---------- snapshots and the files the retired panel serves from ----------

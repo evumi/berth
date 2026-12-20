@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/presence"
 )
 
 const base = "berth.example.com"
@@ -448,6 +449,46 @@ func TestWantedOfflineRegionalIngress(t *testing.T) {
 	got := Wanted(base, []core.Domain{dom("web-production.acme."+base, "web")}, []core.Instance{inst("i1", "web", "n_usw")}, []core.Node{offUS, sg, seoul, usWork})
 	if len(got) != 0 {
 		t.Fatalf("Wanted = %v, want the wildcard", got)
+	}
+}
+
+// A node whose control stream dropped keeps its records while it is expected back (the
+// 2026-12 Seoul incident: six ~55 s panel-link drops; the node kept serving the whole time, and
+// moving the name to the wildcard would have sent visitors to ingress nodes across that link).
+func TestWantedKeepsReconnectingNode(t *testing.T) {
+	host := "web-production.acme." + base
+	now := time.Date(2026, 12, 20, 3, 25, 0, 0, time.UTC)
+	clock := presence.Clock{Started: now.Add(-time.Hour), Now: func() time.Time { return now }, Grace: 2 * time.Minute}
+	away := func(d time.Duration) core.Node {
+		n := seoul
+		n.Status, n.LastSeen = core.NodeOffline, now.Add(-d)
+		return n
+	}
+	doms := []core.Domain{dom(host, "web")}
+	insts := []core.Instance{inst("i1", "web", seoul.ID)}
+	tests := []struct {
+		name  string
+		seoul core.Node
+		kept  bool
+	}{
+		{"online", seoul, true},
+		{"away 55 s, inside the grace", away(55 * time.Second), true},
+		{"away past the grace", away(3 * time.Minute), false},
+	}
+	for _, tc := range tests {
+		got := WantedServing(base, doms, insts, []core.Node{usWest, sg, tc.seoul}, clock.Serving)
+		if _, ok := got[host]; ok != tc.kept {
+			t.Errorf("%s: records %v, kept = %v", tc.name, got, tc.kept)
+		}
+		if ips := got[host]; tc.kept && (len(ips) != 1 || ips[0] != seoul.PublicIP) {
+			t.Errorf("%s: addresses %v", tc.name, ips)
+		}
+	}
+	// Taken out of service by the operator: gone at once, grace or not.
+	drained := away(10 * time.Second)
+	drained.OfflineState = core.NodeOfflineDone
+	if got := WantedServing(base, doms, insts, []core.Node{usWest, sg, drained}, clock.Serving); len(got) != 0 {
+		t.Errorf("drained node kept its records: %v", got)
 	}
 }
 

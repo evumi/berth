@@ -76,6 +76,8 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 	svcMetrics, winSec, atUnix, bounds := srv.LatencySnapshot()
 	ps := srv.PoWMetrics()
 	return &agentpb.EdgeStatus{
+		BackendHealth:         true,
+		BackendOutages:        backendOutages(srv.BackendOutages(time.Now())),
 		Running:               ok,
 		Port:                  int32(r.port),
 		Error:                 why,
@@ -301,4 +303,24 @@ func (d *dispatcher) applyEdge(req *agentpb.ApplyRoutes) error {
 		return fmt.Errorf("edge: %w", err)
 	}
 	return nil
+}
+
+// backendOutages converts the edge's outages for the heartbeat; until_unix is 0 while ongoing.
+func backendOutages(in []edge.BackendOutage) []*agentpb.EdgeBackendOutage {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]*agentpb.EdgeBackendOutage, 0, len(in))
+	for _, o := range in {
+		m := &agentpb.EdgeBackendOutage{
+			ServiceId: o.ServiceID, EnvironmentId: o.EnvironmentID, Host: o.Host,
+			Backends: int32(o.Backends), SinceUnix: o.Since.Unix(),
+			NoBackendResponses: o.NoBackendResponses, Reason: o.Reason,
+		}
+		if !o.Until.IsZero() {
+			m.UntilUnix = o.Until.Unix()
+		}
+		out = append(out, m)
+	}
+	return out
 }

@@ -153,8 +153,12 @@ func apply(r *store.AlertRule, in RuleInput) error {
 			return &InputError{"window_seconds", "this kind of rule has no window"}
 		}
 		v := *in.WindowSeconds
-		if v < s.wMin || v > s.wMax || v%60 != 0 {
-			return &InputError{"window_seconds", fmt.Sprintf("window_seconds must be whole minutes from %d to %d", s.wMin, s.wMax)}
+		if step := s.windowStep(); v < s.wMin || v > s.wMax || v%step != 0 {
+			unit := "whole minutes"
+			if step != 60 {
+				unit = fmt.Sprintf("a multiple of %d seconds", step)
+			}
+			return &InputError{"window_seconds", fmt.Sprintf("window_seconds must be %s from %d to %d", unit, s.wMin, s.wMax)}
 		}
 		r.WindowSeconds = v
 	}

@@ -157,6 +157,7 @@ type conn struct {
 	// moveIn: the agent can set its node up as the panel's new home (Hello.panel_move_in).
 	moveIn    bool
 	endpoints []string
+	retired   []string // the retired list last pushed to the agent
 	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md): whether the agent takes
 	// a mesh control address and the one it has (epMu); the stream's peer address and what the
 	// agent reports about its dial (Registry.mu, heartbeats update it).

@@ -178,6 +178,11 @@ message Hello {
   // the panel sends it none.
   repeated string panel_endpoints = 23;
   bool panel_endpoints_supported = 24;
+  // The retired addresses the agent holds (SetPanelEndpoints.retired), and whether it keeps
+  // any at all. The panel pushes when they differ from its own list, so an agent that was
+  // away when an address was un-retired learns of it. Unset (older agents): they keep none.
+  repeated string panel_endpoints_retired = 474;
+  bool panel_endpoints_retired_supported = 475;
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
   // Understands regional Valkey cells (docs/proposals/regional-platform-services.md): the
   // per-node EnvKV/EnvQueues backends, EnvKV.read_backend and EnvQueues.cells. False (older
@@ -405,6 +410,26 @@ message EdgeStatus {
   repeated EdgeTrafficDelta traffic_deltas = 29;
   // Attack Mode PoW cumulative counters on this ingress node (Hello.edge_pow).
   EdgePoWStatus pow = 30;
+  // Hosts whose pool has backends but none this edge can use: every one failed its checks or
+  // refused the connection, so visitors get the platform 503 page here while the containers
+  // may be healthy on their own node (the mesh link between this ingress and theirs is down).
+  // Carries the ongoing outages and the ones that ended in the last ten minutes, so a short
+  // one is still reported after it is over.
+  repeated EdgeBackendOutage backend_outages = 31;
+  // True on an agent that fills backend_outages: an empty list then means "none", not "unknown".
+  bool backend_health = 32;
+}
+
+// EdgeBackendOutage is one period during which a host's pool had no usable backend.
+message EdgeBackendOutage {
+  string service_id = 1;
+  string environment_id = 2;
+  string host = 3;
+  int32 backends = 4;              // size of the pool, all of them unusable
+  int64 since_unix = 5;            // when the last usable backend left the pool
+  int64 until_unix = 6;            // when one came back; 0: still none
+  int64 no_backend_responses = 7;  // 503 pages answered for lack of a backend in the period
+  string reason = 8;               // why the backends are out: connect | timeout | status
 }
 
 message EdgePoWStatus {
@@ -1169,6 +1194,11 @@ message SetPanelEndpoints {
   // there is none. An agent that joined the mesh verifies it and moves its stream there
   // (docs/CONTROL-PLANE-OVER-MESH.md); older agents ignore the field.
   string mesh_control_addr = 2;
+  // Addresses of a control plane that is gone for good (the old host after a panel move). The
+  // agent stops dialing them even when its own --panel flag names one, and remembers that
+  // across restarts. An older agent ignores the field and keeps its flag address as a last
+  // candidate.
+  repeated string retired = 3;
 }
 
 // NodeCleanup reclaims disk on the node (the platform's scheduled cleanup). Never removed: an

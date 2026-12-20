@@ -561,6 +561,9 @@ func (s *systemStore) DeleteNode(ctx context.Context, id string) error {
 		if _, err := d.q.ExecContext(ctx, `UPDATE service_public_ports SET listener_node_id = '' WHERE listener_node_id = ?`, id); err != nil {
 			return err
 		}
+		if _, err := d.q.ExecContext(ctx, `DELETE FROM node_disconnects WHERE node_id = ?`, id); err != nil {
+			return err
+		}
 		if _, err := d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE node_id = ?`, id); err != nil {
 			return err
 		}

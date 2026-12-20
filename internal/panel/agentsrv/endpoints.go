@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,11 @@ const (
 	// meshControlKey stores the control plane's mesh address (host:port), so a restarted
 	// panel serves its SAN and pushes it before the first mesh sync.
 	meshControlKey = "agent_mesh_control"
+	// retiredKey stores addresses of a control plane that is gone for good (the old host after
+	// a panel move). Agents stop dialing them, even their own --panel address.
+	retiredKey = "agent_retired_endpoints"
+	// MaxRetiredEndpoints bounds the retired list; it only ever grows by moves and admins.
+	MaxRetiredEndpoints = 16
 	// MaxPanelEndpoints matches the agent's limit: each address is one dial in its rotation.
 	MaxPanelEndpoints = 8
 )
@@ -33,6 +39,15 @@ const (
 // ValidPanelEndpoints normalizes addrs (trimmed, lower-case hosts, repeats dropped) or returns
 // a core.ErrInvalid error.
 func ValidPanelEndpoints(addrs []string) ([]string, error) {
+	return validEndpointList(addrs, MaxPanelEndpoints)
+}
+
+// ValidRetiredEndpoints is ValidPanelEndpoints with the retired list's limit.
+func ValidRetiredEndpoints(addrs []string) ([]string, error) {
+	return validEndpointList(addrs, MaxRetiredEndpoints)
+}
+
+func validEndpointList(addrs []string, limit int) ([]string, error) {
 	out := []string{}
 	for _, a := range addrs {
 		a = strings.TrimSpace(a)
@@ -48,8 +63,8 @@ func ValidPanelEndpoints(addrs []string) ([]string, error) {
 			out = append(out, a)
 		}
 	}
-	if len(out) > MaxPanelEndpoints {
-		return nil, fmt.Errorf("%w: at most %d endpoints", core.ErrInvalid, MaxPanelEndpoints)
+	if len(out) > limit {
+		return nil, fmt.Errorf("%w: at most %d endpoints", core.ErrInvalid, limit)
 	}
 	return out, nil
 }
@@ -84,6 +99,17 @@ func (s *Server) SetAgentEndpoints(ctx context.Context, addrs []string) ([]strin
 	if err := s.reissueCert(addrs); err != nil {
 		return nil, err
 	}
+	// A live address cannot stay retired: the list being set wins.
+	retired, err := s.AgentRetiredEndpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if kept := withoutAddrs(retired, addrs); len(kept) != len(retired) {
+		kb, _ := json.Marshal(kept)
+		if err := s.st.System().PutSystemSetting(ctx, retiredKey, kb); err != nil {
+			return nil, err
+		}
+	}
 	b, _ := json.Marshal(addrs)
 	if err := s.st.System().PutSystemSetting(ctx, endpointsKey, b); err != nil {
 		return nil, err
@@ -92,6 +118,74 @@ func (s *Server) SetAgentEndpoints(ctx context.Context, addrs []string) ([]strin
 		go s.pushEndpoints(c)
 	}
 	return addrs, nil
+}
+
+// AgentRetiredEndpoints is the stored retired list (empty when unset).
+func (s *Server) AgentRetiredEndpoints(ctx context.Context) ([]string, error) {
+	b, err := s.st.System().SystemSetting(ctx, retiredKey)
+	if errors.Is(err, core.ErrNotFound) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("agent retired endpoints setting: %w", err)
+	}
+	return out, nil
+}
+
+// SetAgentRetiredEndpoints stores the retired list and pushes it to every connected agent. An
+// address of the live list (or the mesh control address) cannot be retired: that is a
+// core.ErrInvalid error, never a silent drop. It returns the stored (normalized) list.
+func (s *Server) SetAgentRetiredEndpoints(ctx context.Context, addrs []string) ([]string, error) {
+	addrs, err := ValidRetiredEndpoints(addrs)
+	if err != nil {
+		return nil, err
+	}
+	s.epMu.Lock()
+	defer s.epMu.Unlock()
+	live, err := s.AgentEndpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if s.meshAddr != "" {
+		live = append(live, s.meshAddr)
+	}
+	for _, a := range addrs {
+		if slices.ContainsFunc(live, func(l string) bool { return sameAddr(l, a) }) {
+			return nil, fmt.Errorf("%w: %s is a live panel address and cannot be retired", core.ErrInvalid, a)
+		}
+	}
+	b, _ := json.Marshal(addrs)
+	if err := s.st.System().PutSystemSetting(ctx, retiredKey, b); err != nil {
+		return nil, err
+	}
+	for _, c := range s.reg.endpointConns() {
+		go s.pushEndpoints(c)
+	}
+	return addrs, nil
+}
+
+func sameAddr(a, b string) bool {
+	x, err1 := ValidPanelEndpoints([]string{a})
+	y, err2 := ValidPanelEndpoints([]string{b})
+	if err1 != nil || err2 != nil {
+		return a == b
+	}
+	return x[0] == y[0]
+}
+
+// withoutAddrs is list minus the addresses in drop (compared normalized).
+func withoutAddrs(list, drop []string) []string {
+	out := []string{}
+	for _, a := range list {
+		if !slices.ContainsFunc(drop, func(d string) bool { return sameAddr(a, d) }) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // EndpointStatus is what a connected agent last reported (Supported false: an older agent).
@@ -137,15 +231,23 @@ func (s *Server) pushEndpoints(c *conn) {
 		s.log.Warn("load agent endpoints", "err", err)
 		return
 	}
+	retired, err := s.AgentRetiredEndpoints(ctx)
+	if err != nil {
+		s.log.Warn("load agent retired endpoints", "err", err)
+		return
+	}
 	mesh := s.MeshControlAddr()
 	c.epMu.Lock()
+	// c.retired is what the agent reported in Hello (or was last pushed): one that was away
+	// when the list was cleared still holds the old addresses and gets the empty list.
 	same := (slices.Equal(c.endpoints, want) || len(c.endpoints) == 0 && len(want) == 0) &&
+		(slices.Equal(c.retired, retired) || len(c.retired) == 0 && len(retired) == 0) &&
 		(!c.meshSupported || c.meshControl == mesh)
 	c.epMu.Unlock()
 	if same {
 		return
 	}
-	res, err := s.reg.Send(ctx, c.nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_PanelEndpoints{PanelEndpoints: &agentpb.SetPanelEndpoints{Addrs: want, MeshControlAddr: mesh}}})
+	res, err := s.reg.Send(ctx, c.nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_PanelEndpoints{PanelEndpoints: &agentpb.SetPanelEndpoints{Addrs: want, MeshControlAddr: mesh, Retired: retired}}})
 	if err == nil && res.GetError() != "" {
 		err = errors.New(res.GetError())
 	}
@@ -155,6 +257,7 @@ func (s *Server) pushEndpoints(c *conn) {
 	}
 	c.epMu.Lock()
 	c.endpoints = slices.Clone(want)
+	c.retired = slices.Clone(retired)
 	c.meshControl = mesh
 	c.epMu.Unlock()
 }
@@ -250,6 +353,41 @@ func endpointSANs(addrs []string) []string {
 	return out
 }
 
+// IngressPort is the port of an agent endpoint that is served through the ingress.
+const IngressPort = "443"
+
+// IngressHosts are the hostnames among addrs that agents reach through the ingress: entries
+// with a DNS name and port 443. The ingress nodes pass TLS for such a name through to the
+// panel's gRPC listener (routing.Options.AgentPassthrough), so the control stream has a path
+// that needs neither the mesh nor the gRPC port: on a link that dropped UDP and port 7001 for
+// a minute at a time, an established connection on 443 kept working. An IP on 443 is not one:
+// without a name there is no SNI to route by.
+func IngressHosts(addrs []string) []string {
+	var out []string
+	for _, a := range addrs {
+		host, port, err := net.SplitHostPort(a)
+		if err != nil || port != IngressPort {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		if host = strings.ToLower(strings.TrimSuffix(host, ".")); host != "" && !slices.Contains(out, host) {
+			out = append(out, host)
+		}
+	}
+	return out
+}
+
+// IngressHosts are the ingress hostnames of the stored endpoint list, as of the last time it
+// was set or loaded. It reads no store: the router asks at every render.
+func (s *Server) IngressHosts() []string {
+	if p := s.ingressHosts.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	return nil
+}
+
 // reissueCert covers the configured names, the endpoint hosts and the mesh control host.
 // Callers hold epMu (or are NewServer).
 func (s *Server) reissueCert(addrs []string) error {
@@ -262,6 +400,8 @@ func (s *Server) reissueCert(addrs []string) error {
 		return fmt.Errorf("listener certificate: %w", err)
 	}
 	s.cert.Store(&cert)
+	hosts := IngressHosts(addrs)
+	s.ingressHosts.Store(&hosts)
 	return nil
 }
 

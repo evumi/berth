@@ -57,6 +57,12 @@ type Options struct {
 	// terminate TLS themselves. These are the control node's routes; the other ingress nodes
 	// send the same names to the control node's ingress (Refresher.relayedPassthrough).
 	Passthrough []Passthrough
+	// AgentPassthrough adds passthrough routes read at every render: the names agents dial on
+	// 443 to reach the panel's gRPC listener through the ingress (agent endpoints of the form
+	// name:443, which change at runtime). They are routes like Passthrough in every respect:
+	// reserved, and passed on by the other ingress nodes. A name Passthrough already has is
+	// left to it.
+	AgentPassthrough func() []Passthrough
 	// SeqFile persists the route version sequence (data dir), so versions keep growing across
 	// panel restarts and clock steps. Empty: kept in memory only.
 	SeqFile string
@@ -111,9 +117,24 @@ func ReservedHosts(opt Options) map[string]bool {
 	for _, h := range panelHosts(opt) {
 		out[h] = true
 	}
-	for _, p := range opt.Passthrough {
+	for _, p := range opt.passthrough() {
 		if h := strings.ToLower(strings.TrimSuffix(p.Host, ".")); h != "" {
 			out[h] = true
+		}
+	}
+	return out
+}
+
+// passthrough is Passthrough followed by what AgentPassthrough returns now.
+func (o Options) passthrough() []Passthrough {
+	if o.AgentPassthrough == nil {
+		return o.Passthrough
+	}
+	out := slices.Clone(o.Passthrough)
+	for _, p := range o.AgentPassthrough() {
+		host := strings.ToLower(strings.TrimSuffix(p.Host, "."))
+		if !slices.ContainsFunc(out, func(q Passthrough) bool { return strings.EqualFold(strings.TrimSuffix(q.Host, "."), host) }) {
+			out = append(out, p)
 		}
 	}
 	return out
@@ -1232,7 +1253,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 		sort.Strings(expect)
 	}
 
-	for _, p := range opt.Passthrough {
+	for _, p := range opt.passthrough() {
 		host := strings.ToLower(p.Host)
 		if !isValidHost(host) || !validBackend(p.Backend) || p.Name == "" {
 			continue // flags are validated at startup; never let one break the document

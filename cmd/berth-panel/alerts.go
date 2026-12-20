@@ -11,11 +11,14 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/alerts"
 	"github.com/evumi/berth/internal/panel/autoscale"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/otel"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/telemetry"
 	"github.com/evumi/berth/internal/panel/uptime"
 )
 
@@ -145,12 +148,103 @@ func autoscaleAtMax(c *autoscale.Controller) func() map[string]alerts.AutoscaleA
 	}
 }
 
-func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), atMax func() map[string]alerts.AutoscaleAtMaxState, otelMgr *otel.Manager, moeExec alerts.MoeExecutor, publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
+// alertMetrics reads minute metrics where agentsrv writes them: the telemetry store. The main
+// store's http_metrics and metrics tables stop receiving rows once a telemetry store is set, so
+// rules evaluated against them see an idle service forever. Until the legacy rows are backfilled
+// (IsMigrated), a target the telemetry store has nothing for is read from the main store.
+type alertMetrics struct {
+	main     store.Store
+	tel      *telemetry.Store
+	migrated func() bool
+}
+
+func (a alertMetrics) slug(ctx context.Context, orgID string) (string, bool, error) {
+	org, err := a.main.Org(orgID).Get(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	return org.Slug, telemetry.ValidateOrgSlug(org.Slug) == nil, nil
+}
+
+func (a alertMetrics) HTTPMetrics(ctx context.Context, orgID, serviceID, envID string, since time.Time) ([]store.HTTPMetric, error) {
+	slug, ok, err := a.slug(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	var pts []store.HTTPMetric
+	if ok {
+		if pts, err = a.tel.HTTPMetrics1m(ctx, orgID, slug, serviceID, envID, since, time.Minute); err != nil {
+			return nil, err
+		}
+	}
+	if len(pts) == 0 && !a.migrated() {
+		return a.main.Org(orgID).HTTPMetrics(ctx, serviceID, envID, since, time.Minute)
+	}
+	return pts, nil
+}
+
+func (a alertMetrics) InstanceMetrics(ctx context.Context, orgID string, instanceIDs []string, since time.Time) ([]store.MetricPoint, error) {
+	slug, ok, err := a.slug(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	var pts []store.MetricPoint
+	if ok {
+		if pts, err = a.tel.ServiceMetrics1m(ctx, orgID, slug, instanceIDs, since); err != nil {
+			return nil, err
+		}
+	}
+	if len(pts) == 0 && !a.migrated() {
+		return a.main.Org(orgID).Metrics(ctx, instanceIDs, since)
+	}
+	return pts, nil
+}
+
+// newAlertMetrics is nil without a telemetry store: the evaluator then reads the main store,
+// which is where agentsrv writes in that case.
+func newAlertMetrics(db store.Store, tel *telemetry.Store, migrated func() bool) alerts.MetricsSource {
+	if tel == nil {
+		return nil
+	}
+	if migrated == nil {
+		migrated = func() bool { return true }
+	}
+	return alertMetrics{main: db, tel: tel, migrated: migrated}
+}
+
+// edgeOutages hands the edge_no_backend rule what the connected ingress nodes report, with the
+// nodes' names for the notice.
+func edgeOutages(src interface {
+	EdgeBackendOutages() []agentsrv.EdgeBackendOutage
+}, nodes func(context.Context) ([]core.Node, error)) func() []alerts.EdgeOutage {
+	return func() []alerts.EdgeOutage {
+		reported := src.EdgeBackendOutages()
+		if len(reported) == 0 {
+			return []alerts.EdgeOutage{}
+		}
+		names := map[string]string{}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if ns, err := nodes(ctx); err == nil {
+			for _, n := range ns {
+				names[n.ID] = n.Name
+			}
+		}
+		out := make([]alerts.EdgeOutage, 0, len(reported))
+		for _, o := range reported {
+			out = append(out, alerts.EdgeOutage{NodeID: o.NodeID, NodeName: names[o.NodeID], ServiceID: o.ServiceID,
+				EnvironmentID: o.EnvironmentID, Host: o.Host, Since: o.Since, Until: o.Until, Responses: o.Responses})
+		}
+		return out
+	}
+}
+
+func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), atMax func() map[string]alerts.AutoscaleAtMaxState, otelMgr *otel.Manager, moeExec alerts.MoeExecutor, metrics alerts.MetricsSource, edge func() []alerts.EdgeOutage, edgeReporting func() map[string]bool, publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
 	var otelSrc alerts.OTelSource
 	if otelMgr != nil {
 		otelSrc = otelAlertAdapter{m: otelMgr}
 	}
-	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, AutoscaleAtMax: atMax, OTel: otelSrc, Moe: moeExec, Log: log.With("component", "alerts")})
+	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, AutoscaleAtMax: atMax, OTel: otelSrc, Moe: moeExec, Metrics: metrics, EdgeOutages: edge, EdgeReporting: edgeReporting, Log: log.With("component", "alerts")})
 	u := uptime.New(uptime.Config{Store: db, AllowPrivate: f.uptimeAllowPrivate, Guard: outbound.PublicGuard{LocalAddrs: hostAddrsWith(publicIP)},
 		Log: log.With("component", "uptime")})
 	return a, u

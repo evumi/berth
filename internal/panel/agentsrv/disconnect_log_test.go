@@ -12,6 +12,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 type logSink struct {
@@ -91,5 +93,47 @@ func TestDisconnectReason(t *testing.T) {
 	}
 	if got := disconnectReason(context.Canceled); got != "canceled" {
 		t.Fatal(got)
+	}
+}
+
+// Disconnects are stored, not only logged: the node list and the node alert rules read them
+// after the log is gone. A clean close is marked so; a stream that stops heartbeating is a drop.
+func TestDisconnectsArePersisted(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, Config{HeartbeatTimeout: 300 * time.Millisecond})
+	token, _, _, _ := h.srv.CreateJoinToken(ctx, false, "u")
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := func() []store.NodeDisconnect {
+		l, err := h.st.System().NodeDisconnects(ctx, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	reg := h.srv.Registry()
+
+	// A clean close by the agent.
+	a, err := h.connect(e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "connected", func() bool { return reg.Connected(e.id) })
+	a.cancel()
+	waitFor(t, "clean close stored", func() bool { return len(rows()) == 1 })
+	if d := rows()[0]; d.NodeID != e.id || !d.Clean || !d.BackAt.IsZero() || d.Reason == "" {
+		t.Fatalf("clean close %+v", d)
+	}
+
+	// The node returns and then goes silent: the first row is closed, the second is a drop.
+	if _, err = h.connect(e, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "return stored", func() bool { l := rows(); return len(l) == 1 && !l[0].BackAt.IsZero() })
+	waitFor(t, "missed heartbeats stored", func() bool { return len(rows()) == 2 })
+	if d := rows()[1]; d.Clean || !strings.Contains(d.Reason, "missed heartbeats") || !d.BackAt.IsZero() {
+		t.Fatalf("drop %+v", d)
 	}
 }

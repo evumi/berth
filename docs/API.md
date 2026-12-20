@@ -419,7 +419,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?}]`, one entry per non-deleted environment (see below) |
+| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?, ingress_outages?}]`, one entry per non-deleted environment (see below) |
 | POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, entrypoint, user, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. `entrypoint` is an argv (no shell; at most 64 arguments of 4 KiB, a non-empty program): it replaces the image's entrypoint and `command` becomes its arguments; empty uses the image's. It is passed to the agent as the container's entrypoint, so a node agent that predates it refuses the start ("service config refused"). Predeploy and cron command jobs receive the service's files, entrypoint and user. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available, engines?}], next: ""}` (below); `engines` lists the distinct container engines of the region's nodes (`docker`, `podman`), sorted |
@@ -433,6 +433,18 @@ environments receive a code during migration; API identifiers remain unchanged.
 an application port, `runtime_status` is `unhealthy` when none are available, or `degraded`
 when fewer than the configured replicas are available. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
 remains the historical latest deployment outcome; it must not be used as current readiness.
+
+`ingress_outages` lists the ingress nodes that right now have no usable backend for one of the
+environment's hostnames: `[{node_id, node_name, region, host, since, until?, responses,
+backends, reason}]`. Only ongoing outages are listed, so `until` is absent (an ended one is
+left to the `edge_no_backend` incident), `responses` counts
+the platform 503 pages the node answered meanwhile, `reason` is why its backends are out
+(`connect`, `timeout`, `status`). Instance health is checked on the instance's own node, so an
+environment can be healthy with all replicas counted and still be unreachable through one
+ingress node, typically when the mesh link between the two nodes is down. The field is omitted
+when there is nothing to report, when the environment has no healthy instance (`runtime_status`
+says so already), for outages shorter than 15 seconds, and on ingress nodes whose agent does
+not report them.
 
 **Deleting a service or a project** (ARCHITECTURE §17). In order: the service is marked
 deleting (no deployment is created or started for it any more; a `POST .../deployments` answers
@@ -1853,7 +1865,7 @@ Answer: `{collected_at, state, started_at?, finished_at?, restart_count, exit_co
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/nodes` | admin: list of nodes |
+| GET | `/nodes` | admin: list of nodes. Each carries `connectivity: {window_seconds, drops, away_since?, recent: [{left_at, back_at?, away_seconds, reason, path, clean}]}`: `drops` counts the unclean disconnects of the node's control connection in the last `window_seconds` (86400), `away_since` is set while the node is away, and `recent` lists the disconnects of the last 7 days, newest first, at most 20. `clean` marks an orderly close (the agent restarting or updating, the panel stopping), which is not counted; `path` is `mesh` or `public`. History is kept 30 days |
 | GET | `/nodes/{node}/metrics?since=` | admin: `{points: [node memory], resolution_seconds, tier}` oldest first; `since` (RFC 3339) defaults to 1 h ago and is clamped to `1095` days (3 years) back, auto-routing across `1m` hot, `1h` hot rollup, and `1d` warm yearly shards (`used_mb_max`, `workloads_mb_max` populated on rollup tiers); 422 `field: since` when it does not parse, 404 for an unknown node |
 | GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
@@ -1867,8 +1879,8 @@ Answer: `{collected_at, state, started_at?, finished_at?, restart_count, exit_co
 | POST | `/nodes/{node}/offline` | admin, session/CSRF or platform-admin token: `{confirm: "exact node name"}` → 200 node with optional `offline_report`. Wrong name → 422 `field: confirm`; move already running, no other eligible worker, or last connected in-service ingress → 409. DNS must be moved separately. Cordons and moves workloads in the background, including supported stateful volumes; errors remain visible in node state/report. Audited `node.offline` |
 | POST | `/nodes/{node}/online` | admin: clears offline state and cordon; does not move services back. 409 while a move runs. Audited `node.online` |
 | GET / PUT | `/nodes/panel-backends` | admin: `{backends: ["http://100.64.0.9:7000"]}`. Standby panel HTTP origins, at most eight, normalized and deduplicated; no credentials, path, query or fragment. Plain `http` is accepted only toward a literal loopback, private (RFC 1918, fc00::/7), link-local or tailnet (100.64.0.0/10) address; a hostname or public address must be `https` (422 otherwise). Empty clears. Saved list is pushed to ingress nodes and survives a failed push for the next refresh. Audited `node.panel_backends` |
-| GET | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"], nodes: [{node_id, supported, endpoints, mesh_control_supported, mesh_control}], mesh_control: {configured, address}}`: the addresses agents dial before their `--panel` (in order, `--panel` last), and per connected node the list it has (`supported: false`: an agent too old to take one) and the control plane mesh address it has (`mesh_control_supported: false`: an agent that never takes one). `mesh_control` is the control plane's own mesh address agents move their stream to (docs/CONTROL-PLANE-OVER-MESH.md): `configured: false` without a mesh; `configured: true` with `address: ""` means the panel host is not a mesh member, so streams stay public. 503 without node enrollment |
-| PUT | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"]}` (at most 8, hosts lowercased, repeats dropped; else 422 `field: endpoints`) → same shape as GET. Stored, added to the gRPC listener certificate's SANs and pushed to every connected agent (`SetPanelEndpoints`); agents that connect later get it on Hello. `[]` clears it. Audited as `node.panel_endpoints` |
+| GET | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"], nodes: [{node_id, supported, endpoints, mesh_control_supported, mesh_control}], mesh_control: {configured, address}, retired: ["host:port"]}`: the addresses agents dial before their `--panel` (in order, `--panel` last; agents skip addresses in `retired`, see PUT), and per connected node the list it has (`supported: false`: an agent too old to take one) and the control plane mesh address it has (`mesh_control_supported: false`: an agent that never takes one). `mesh_control` is the control plane's own mesh address agents move their stream to (docs/CONTROL-PLANE-OVER-MESH.md): `configured: false` without a mesh; `configured: true` with `address: ""` means the panel host is not a mesh member, so streams stay public. 503 without node enrollment |
+| PUT | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"], retired?: ["host:port"]}` (`endpoints`: at most 8, hosts lowercased, repeats dropped; else 422 `field: endpoints`) → same shape as GET. `retired` (at most 16, same format; else 422 `field: retired`) lists addresses of a control plane that is gone for good, such as the old host after a panel move: agents stop dialing them, even when their own `--panel` names one, and keep that across restarts. Absent leaves the stored list unchanged, `[]` clears it; an address in both `endpoints` and `retired` is 422 `field: retired`, and setting `endpoints` without `retired` removes the addresses it names from the stored retired list. With `retired` and no `endpoints` only the retired list changes. An agent never retires the address its own stream runs on and never ends up with nothing to dial. Older agents ignore it. An endpoint of the form `name:443` (a DNS name) is served through the ingress: every ingress node passes TLS for that name through to the panel's gRPC listener, so agents have a path that needs neither the mesh nor the gRPC port (docs/CONTROL-PLANE-OVER-MESH.md); the routes are pushed with the change. Such a name may not be one the panel or the mesh is served on, nor a domain of a service (422 `field: endpoints`), and no tenant domain may take it afterwards. Stored, added to the gRPC listener certificate's SANs and pushed to every connected agent (`SetPanelEndpoints`); agents that connect later get it on Hello. `[]` clears it. Audited as `node.panel_endpoints` |
 | DELETE | `/nodes/{node}` | admin: stops the node's containers while it is still connected, marks every instance on it stopped (out of the routes; its external ports and its stateful services' single-copy guard are released), drops its cleanup queue and its external-access pins, revokes its certificate, removes it from Headscale and queues a redeploy of each service that ran there. Data volumes on the machine are left alone; services with volumes start on new, empty ones elsewhere (with a warning) |
 
 Platform admin = owner role in the org created by `/setup`.
@@ -3204,7 +3216,7 @@ connections"), `node.offline` (to the platform admins' org and
 every org with instances on the node), `backup.failed`, `database.pitr_lag`, and the alert rule events below
 (`container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`,
 `service.cpu_high`, `service.memory_high`, `service.autoscale_blocked`, `service.autoscale_at_max`,
-`node.disk_high`, `uptime.down`, `service.otel_error_rate`, `service.otel_p95_latency`,
+`node.disk_high`, `node.unreachable`, `node.flapping`, `service.edge_no_backend`, `uptime.down`, `service.otel_error_rate`, `service.otel_p95_latency`,
 `service.otel_dropped`, `service.error_new`, `service.error_spike`,
 `storage.member_offline`, `storage.no_quorum`, `storage.no_leader`,
 `storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`). An alert event
@@ -3232,6 +3244,7 @@ Viewers read; owners change rules; members and owners manage monitors.
 | `crash_loop` | `container.crash_loop` | exits (not stops) of the service's instances, 1–100 (3) | 60–3600 (300) | on |
 | `oom` | `container.oom` | – (any out-of-memory kill) | 60–86400 (600): quiet time before it resolves | on |
 | `health_check` | `service.health_failing` | – | 60–7200 (180): an instance failing runtime health checks this long | on |
+| `edge_no_backend` | `service.edge_no_backend` | – (an ingress node has no usable backend for the service while the panel sees healthy instances; `value` is the seconds it lasted) | 15–3600 (30), multiples of 15 | on |
 | `uptime` | `uptime.down` | – (the monitor's `failures_before_alert` consecutive failures) | – | on |
 | `http_5xx` | `service.http_errors` | percent of 5xx responses at the ingress, 0.1–100 (5); needs `min_requests` (1–1000000, 100) in the window | 60–3600 (300) | off |
 | `cpu` / `memory` | `service.cpu_high` / `service.memory_high` | percent of the instance's limit, 1–100 (90), every minute of the window | 120–7200 (600) | off |
@@ -3243,6 +3256,8 @@ Viewers read; owners change rules; members and owners manage monitors.
 | `error_new` | `service.error_new` | – (new or regressed OTel error issue observed) | 60–86400 (300) | off |
 | `error_spike` | `service.error_spike` | OTel error events in window, 1–1000000 (50) | 60–3600 (300) | off |
 | `node_disk` | `node.disk_high` | percent of the node's data disk used, 1–99 (90); platform admins' org only, never scoped | – | off |
+| `node_offline` | `node.unreachable` | – (a node's control connection to the panel is down; `value` is the seconds away); platform admins' org only, never scoped | 15–3600 (30), multiples of 15 | on |
+| `node_flapping` | `node.flapping` | unclean disconnects of a node within the window, 2–100 (3); platform admins' org only, never scoped | 600–604800 (86400) | on |
 | `storage_member_offline` | `storage.member_offline` | – (a storage cluster member whose node is offline, or that does not answer or is not a voter) | 60–3600 (300): grace | on |
 | `storage_no_quorum` | `storage.no_quorum` | – (live members fewer than a majority; the incident's `value` is the live count, `threshold` the majority) | 60–3600 (60): grace | on |
 | `storage_no_leader` | `storage.no_leader` | – (a majority is live but no leader; not reported without a majority) | 60–3600 (120): grace | on |
@@ -3256,8 +3271,27 @@ and for members `node_id` are set). The window is a grace period: the condition 
 long before the incident opens; each resolves by itself when the condition clears. They watch the
 org's own storage clusters only (`View.cluster`).
 
-`window_seconds` is whole minutes. `repeat_seconds` is 0 (no reminder, default) or
-300–604800. A parameter a kind does not have is 0 in responses and 422 when sent.
+`node_offline`, `node_flapping` and `edge_no_backend` read connectivity rather than the
+service itself. `node_offline` is the short counterpart of the `node.offline` notification,
+which is sent only when the offline grace (two minutes by default) has passed and the node's
+services are being moved: it opens for a drop of `window_seconds` or more, also one that began
+and ended between two evaluations. `node_flapping` counts the drops stored in the node's
+connectivity history (`GET /nodes`, `connectivity`); orderly closes (an agent restart or
+update, the panel stopping) do not count, and nodes taken out of service, ephemeral nodes and
+nodes that never connected are not watched. `edge_no_backend` reads what the ingress nodes'
+edge reports (`ingress_outages` on the service's environment status): it is the case the
+`health_check` rule cannot see, because that check runs on the container's own node. Only the part
+of an outage during which the panel saw the service healthy counts: the rest is the service's
+own (a crash and its restart, a deployment swapping containers). While the service is down, or
+an ingress node the open incident was firing on is not connected, the incident is neither
+opened nor resolved. Incidents of `node_offline` and `edge_no_backend`
+stay open for two minutes after the condition ended, so a link that comes and goes sends one
+notice pair rather than one per blip, and their resolved notice carries how long it lasted.
+
+`window_seconds` is whole minutes, except for the kinds whose bounds say otherwise:
+`GET .../alerts/kinds` gives `window.step` (seconds) for those, and a value that is not a
+multiple of it is 422. `repeat_seconds` is 0 (no reminder, default) or 300–604800. A parameter
+a kind does not have is 0 in responses and 422 when sent.
 
 | Method | Path | Body / notes |
 |---|---|---|

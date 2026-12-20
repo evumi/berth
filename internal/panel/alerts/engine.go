@@ -67,6 +67,16 @@ type OTelSource interface {
 	QueryErrorSpike(ctx context.Context, orgID, serviceID, envID string, window time.Duration) (OTelErrorSpikeObservation, bool)
 }
 
+// MetricsSource reads the minute metrics the panel records. The panel writes them to the
+// telemetry store, not the main store, so the evaluator must be told where to read: reading the
+// main store's tables there returns no rows and no error, and the rules never fire.
+type MetricsSource interface {
+	// HTTPMetrics returns a service's per-minute status counts at or after since, oldest first.
+	HTTPMetrics(ctx context.Context, orgID, serviceID, envID string, since time.Time) ([]store.HTTPMetric, error)
+	// InstanceMetrics returns the instances' per-minute CPU and memory at or after since.
+	InstanceMetrics(ctx context.Context, orgID string, instanceIDs []string, since time.Time) ([]store.MetricPoint, error)
+}
+
 // MoeExecutor invokes low-frequency moejs hooks (satisfied by (*moe.Manager).Execute).
 type MoeExecutor func(ctx context.Context, kind, source string, input json.RawMessage) (json.RawMessage, error)
 
@@ -81,6 +91,9 @@ type Config struct {
 	// NodeDisk returns the used share (0-100) of a connected node's data disk; ok is false
 	// when it is unknown (an older agent, no heartbeat yet).
 	NodeDisk func(nodeID string) (usedPct float64, ok bool)
+	// Metrics is where minute HTTP and resource metrics are read from. Nil reads the main store,
+	// which is right only for a panel without a telemetry store.
+	Metrics MetricsSource
 	// OTel supplies RED latency/error metrics and drop counts for OTel alert rules (optional).
 	OTel OTelSource
 	// Moe runs optional service-level otel_alert moejs hooks on OTel alert transitions.
@@ -92,6 +105,14 @@ type Config struct {
 	// AutoscaleAtMax returns services currently capped at autoscale.max while demand exceeds max,
 	// keyed by "<service_id>|<env_id>". Nil: falls back to recent at-max scale events.
 	AutoscaleAtMax func() map[string]AutoscaleAtMaxState
+	// EdgeOutages returns the periods during which an ingress node had no usable backend for a
+	// host, ongoing and recently ended, as the connected ingress nodes last reported them.
+	// Nil: edge_no_backend has no observations.
+	EdgeOutages func() []EdgeOutage
+	// EdgeReporting returns the ingress nodes that report their outages now (connected, with
+	// an agent that does), by id. An open edge_no_backend incident is kept as it is while a
+	// node it was firing on is not among them. Nil: every node is taken to report.
+	EdgeReporting func() map[string]bool
 	// Interval between evaluations (default 30 s).
 	Interval time.Duration
 	Now      func() time.Time
@@ -125,6 +146,8 @@ type Manager struct {
 	otelDrops map[string]*otelDropTracker // target key -> cumulative drop counter deltas
 
 	since map[string]time.Time // org|kind|target -> when a storage condition was first seen (mu)
+	// edgeSeen is, per service target, when it was last evaluated and last seen down (mu).
+	edgeSeen map[string]edgeTarget
 
 	lastPrune time.Time
 	ensured   sync.Map // org id -> struct{}: defaults inserted by this process
@@ -153,7 +176,7 @@ func New(cfg Config) *Manager {
 	if cfg.Notify == nil {
 		cfg.Notify = func(notify.Event) {}
 	}
-	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, otelDrops: map[string]*otelDropTracker{}, since: map[string]time.Time{}}
+	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, otelDrops: map[string]*otelDropTracker{}, since: map[string]time.Time{}, edgeSeen: map[string]edgeTarget{}}
 }
 
 func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }
@@ -254,8 +277,9 @@ type target struct {
 	preview                                    bool
 	host, monitor                              string // uptime: URL host and monitor name
 	otelAlertScript                            string // optional service.OTel.AlertScript
-	nodeName                                   string // storage member kinds: the member's node
+	nodeName                                   string // storage member kinds: the member's node; edge_no_backend: the ingress nodes
 	replicas                                   int    // storage amplification: the cluster's copies
+	count                                      int    // edge_no_backend: 503 pages answered
 	instances                                  []core.Instance
 }
 
@@ -297,6 +321,16 @@ func (m *Manager) Evaluate(ctx context.Context) error {
 		unhealthy = m.cfg.Health()
 	}
 	in := roundInput{now: now, live: map[string][]core.Instance{}, http: map[string]bool{}, unhealthy: unhealthy}
+	if m.cfg.EdgeOutages != nil {
+		in.edge = map[string][]EdgeOutage{}
+		for _, o := range m.cfg.EdgeOutages() {
+			k := o.ServiceID + "|" + o.EnvironmentID
+			in.edge[k] = append(in.edge[k], o)
+		}
+		if m.cfg.EdgeReporting != nil {
+			in.edgeReporting = m.cfg.EdgeReporting()
+		}
+	}
 	for _, i := range live {
 		in.live[i.OrgID] = append(in.live[i.OrgID], i)
 	}
@@ -316,7 +350,8 @@ func (m *Manager) Evaluate(ctx context.Context) error {
 	}
 	m.forgetOld(now)
 	if now.Sub(m.lastPrune) >= time.Hour {
-		if err := sys.PruneAlertData(ctx, now.Add(-store.UptimeCheckRetention), now.Add(-store.AlertIncidentRetention)); err != nil {
+		if err := errors.Join(sys.PruneAlertData(ctx, now.Add(-store.UptimeCheckRetention), now.Add(-store.AlertIncidentRetention)),
+			sys.PruneNodeDisconnects(ctx, now.Add(-store.NodeDisconnectRetention))); err != nil {
 			errs = append(errs, err)
 		} else {
 			m.lastPrune = now
@@ -330,6 +365,9 @@ type roundInput struct {
 	live      map[string][]core.Instance // by org
 	http      map[string]bool            // service|env with an HTTP domain
 	unhealthy map[string]time.Time
+	edge      map[string][]EdgeOutage // service|env -> ingress outages; nil: no source
+	// edgeReporting: ingress nodes reporting outages now; nil: all of them.
+	edgeReporting map[string]bool
 }
 
 func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, in roundInput) error {
@@ -358,6 +396,7 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 		for _, kind := range []string{KindCrashLoop, KindOOM, KindHealthCheck} {
 			obs = append(obs, m.observeService(kind, resolve(rules, kind, t), t, in))
 		}
+		obs = append(obs, m.observeEdge(resolve(rules, KindEdgeNoBackend, t), t, in))
 		if in.http[t.serviceID+"|"+t.envID] {
 			obs = append(obs, m.observeHTTP(ctx, os, resolve(rules, KindHTTP5xx, t), t, in.now))
 		}
@@ -375,6 +414,7 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 			return err
 		}
 		obs = append(obs, m.observeNodes(rules, nodes)...)
+		obs = append(obs, m.observeNodeLinks(ctx, rules, nodes, in.now)...)
 	}
 	obs = append(obs, m.observeStorage(ctx, os, orgID, rules, open, in.now)...)
 	monitors, err := os.UptimeMonitors(ctx)
@@ -552,7 +592,16 @@ func (m *Manager) observeHTTP(ctx context.Context, os store.OrgStore, r *store.A
 	if r == nil || !r.Enabled {
 		return o
 	}
-	points, err := os.HTTPMetrics(ctx, t.serviceID, t.envID, now.Add(-window(r)), time.Minute)
+	// Buckets start on the minute: a since in the middle of one would drop that whole minute and
+	// leave a five-minute rule with four minutes of requests to reach min_requests with.
+	since := now.Add(-window(r)).Truncate(time.Minute)
+	var points []store.HTTPMetric
+	var err error
+	if m.cfg.Metrics != nil {
+		points, err = m.cfg.Metrics.HTTPMetrics(ctx, os.OrgID(), t.serviceID, t.envID, since)
+	} else {
+		points, err = os.HTTPMetrics(ctx, t.serviceID, t.envID, since, time.Minute)
+	}
 	if err != nil {
 		m.cfg.Log.Warn("alert http metrics", "org", os.OrgID(), "service", t.serviceID, "err", err)
 		o.unknown = true
@@ -856,7 +905,13 @@ func (m *Manager) observeResources(ctx context.Context, os store.OrgStore, rules
 	byInstance := map[string][]store.MetricPoint{}
 	var loadErr error
 	if len(ids) > 0 {
-		points, err := os.Metrics(ctx, ids, now.Add(-longest))
+		var points []store.MetricPoint
+		var err error
+		if m.cfg.Metrics != nil {
+			points, err = m.cfg.Metrics.InstanceMetrics(ctx, os.OrgID(), ids, now.Add(-longest))
+		} else {
+			points, err = os.Metrics(ctx, ids, now.Add(-longest))
+		}
 		if err != nil {
 			m.cfg.Log.Warn("alert resource metrics", "org", os.OrgID(), "err", err)
 			loadErr = err
@@ -1098,6 +1153,11 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 			// never remain stuck open during a silence), and suppress resolved if firing was never sent.
 			wasNotified := !inc.NotifiedAt.IsZero()
 			inc.Silenced = anySilenceMatches(silences, inc, now)
+			// These measure how long something was gone: once it is back the observation has
+			// no length of its own, and the resolved notice says how long it lasted.
+			if o.value == 0 && (o.kind == KindNodeOffline || o.kind == KindEdgeNoBackend) {
+				o.value = inc.Value
+			}
 			if err := m.close(ctx, os, inc, now, o.value); err != nil {
 				errs = append(errs, err)
 				continue
@@ -1133,8 +1193,12 @@ func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o
 	switch o.kind {
 	case KindCrashLoop:
 		e.Count = int(o.value)
-	case KindNodeDisk:
+	case KindNodeDisk, KindNodeOffline:
 		e.Node = o.t.name
+	case KindNodeFlapping:
+		e.Node, e.Count = o.t.name, int(o.value)
+	case KindEdgeNoBackend:
+		e.Node, e.Hostname, e.Count = o.t.nodeName, o.t.host, o.t.count
 	case KindUptime:
 		e.Monitor, e.Hostname = o.t.monitor, o.t.host
 	case KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike:
@@ -1245,7 +1309,7 @@ func (m *Manager) notifyGone(orgID string, inc *store.AlertIncident) {
 	e := notify.Event{Kind: Event(inc.Kind), OrgID: orgID, ProjectID: inc.ProjectID, ServiceID: inc.ServiceID, State: notify.StateClosed, Value: inc.Value,
 		Threshold: inc.Threshold, IncidentID: inc.ID, RuleID: inc.RuleID}
 	switch inc.Kind {
-	case KindNodeDisk:
+	case KindNodeDisk, KindNodeOffline, KindNodeFlapping:
 		e.Node = inc.TargetName
 	case KindUptime:
 		e.Monitor = inc.TargetName

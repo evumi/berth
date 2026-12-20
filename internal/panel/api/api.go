@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capacity"
 	panelflags "github.com/evumi/berth/internal/panel/flags"
@@ -220,6 +221,9 @@ type Deps struct {
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
 	NodeEdgeCache NodeEdgeCache
+	// IngressOutages lists the periods during which a connected ingress node had no usable
+	// backend for a host (agentsrv.Registry.EdgeBackendOutages). Nil: services carry none.
+	IngressOutages func() []agentsrv.EdgeBackendOutage
 	// NodeS3Gateway gives each node's object storage gateway counters (agentsrv.Registry). Nil:
 	// nodes carry none.
 	NodeS3Gateway NodeS3Gateway

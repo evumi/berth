@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agentpb"
 )
@@ -212,5 +214,17 @@ func TestPanelOutageIsLogged(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("log lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// The diagnostic probes the live list only: a retired address no longer costs its budget.
+func TestLogOutageProbeSkipsRetired(t *testing.T) {
+	logs := &syncBuffer{}
+	ep := &panelEndpoints{retired: []string{"127.0.0.1:1"}}
+	a := &agent{log: slog.New(slog.NewTextHandler(logs, nil)), endpoints: ep, conns: &panelConns{conns: map[string]*grpc.ClientConn{}}}
+	a.logOutageProbe(context.Background(), outage{start: time.Now()}, []string{"127.0.0.1:1", "127.0.0.1:2"})
+	out := logs.String()
+	if strings.Contains(out, "127.0.0.1:1.") || !strings.Contains(out, "127.0.0.1:2.tcp") {
+		t.Fatalf("probe record:\n%s", out)
 	}
 }

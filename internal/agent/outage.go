@@ -226,7 +226,7 @@ func (a *agent) logOutageProbe(ctx context.Context, o outage, addrs []string) {
 		}
 	}
 	var dialer net.Dialer
-	probes := probeAddrs(ctx, dialer.DialContext, addrs, a.conns.grpcState)
+	probes := probeAddrs(ctx, dialer.DialContext, a.endpoints.probeList(addrs), a.conns.grpcState)
 	wg.Wait()
 	attrs := []any{"down", time.Since(o.start).Round(time.Second), "round", o.rounds, "cause", o.cause}
 	for _, p := range probes {

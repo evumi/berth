@@ -861,6 +861,20 @@ export interface DuckDB {
   r2?: DuckDBR2
 }
 
+export interface IngressOutage {
+  node_id: string
+  node_name: string
+  region: string
+  host: string
+  since: string
+  /** Absent: the ingress still has no backend. */
+  until?: string
+  /** 503 pages answered. */
+  responses: number
+  backends: number
+  reason: 'connect' | 'timeout' | 'status' | (string & {})
+}
+
 /** Per-environment summary on GET /projects/{p}/services (`environments[]`). */
 export interface ServiceEnvStatus {
   environment_id: string
@@ -878,6 +892,8 @@ export interface ServiceEnvStatus {
   static_bundle_size?: number
   /** Current availability, independent of the last deployment outcome. */
   runtime_status?: 'unhealthy' | 'degraded'
+  /** Ingress nodes that answered 503 for this environment although its containers are healthy. */
+  ingress_outages?: IngressOutage[]
   /** When the latest deployment finished (or was created, while it runs). */
   updated_at?: string
   /** https URL: first custom domain, else the generated hostname. */
@@ -1399,7 +1415,32 @@ export interface ServiceMetricsResponse {
 
 export type NodeStatus = 'online' | 'offline' | 'pending'
 
+/** One time a node's control connection to the panel ended (GET /nodes `connectivity.recent`). */
+export interface NodeDrop {
+  left_at: string
+  /** Absent while the node is still away. */
+  back_at?: string
+  away_seconds: number
+  /** E.g. "DeadlineExceeded: missed heartbeats". */
+  reason: string
+  path: 'mesh' | 'public' | ''
+  /** An orderly close (agent restart or update), not a link drop. */
+  clean: boolean
+}
+
+export interface NodeConnectivity {
+  window_seconds: number
+  /** Unclean disconnects inside the window. */
+  drops: number
+  /** RFC3339; only while the node is away now. */
+  away_since?: string
+  /** Newest first, at most 20, last 7 days. */
+  recent: NodeDrop[]
+}
+
 export interface BerthNode {
+  /** Control connection history; older panels omit it. */
+  connectivity?: NodeConnectivity
   ingress_phase?: string
   ingress_error?: string
   region?: string
@@ -1569,6 +1610,8 @@ export interface MeshControl {
 /** GET/PUT /nodes/panel-endpoints: the addresses agents try before their original --panel address. */
 export interface PanelEndpoints {
   endpoints: string[]
+  /** Addresses of a control plane that is gone for good: agents stop dialing them even when their --panel flag names one. Older panels omit it. */
+  retired?: string[]
   nodes: PanelEndpointNodeStatus[]
   /** Older panels omit it. */
   mesh_control?: MeshControl
@@ -2195,6 +2238,9 @@ export const NOTIFY_EVENTS = [
   'service.error_spike',
   'uptime.down',
   'node.disk_high',
+  'node.unreachable',
+  'node.flapping',
+  'service.edge_no_backend',
   'certificate.expiring',
   'certificate.failed',
   'node.offline',

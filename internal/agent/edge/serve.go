@@ -769,6 +769,9 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			k := errorpage.UpstreamError
 			if errors.Is(err, errNoBackend) {
 				k = errorpage.DeploymentNotReady
+				if e.pool != nil {
+					e.pool.out.Load().down(e.pool, s.cfg.Now(), true)
+				}
 			}
 			if isTimeoutError(err) {
 				k = errorpage.UpstreamTimeout

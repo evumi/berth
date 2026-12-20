@@ -31,6 +31,9 @@ type fakeCtrl struct {
 	wakes  atomic.Int32
 	st     *memstore.Store
 	now    func() time.Time
+	// gate, when set, holds every wake until it is closed: the service stays asleep for as
+	// long as a test needs it to, as a real start does for seconds.
+	gate chan struct{}
 }
 
 func (f *fakeCtrl) SleepService(ctx context.Context, orgID, serviceID string) (*core.Service, *deploy.PauseReport, error) {
@@ -42,6 +45,9 @@ func (f *fakeCtrl) SleepService(ctx context.Context, orgID, serviceID string) (*
 
 func (f *fakeCtrl) WakeService(ctx context.Context, orgID, serviceID, _ string) (*core.Service, *core.Deployment, error) {
 	f.wakes.Add(1)
+	if f.gate != nil {
+		<-f.gate
+	}
 	_ = f.st.Org(orgID).SetServiceSleeping(ctx, serviceID, time.Time{})
 	svc, err := f.st.Org(orgID).Service(ctx, serviceID)
 	return svc, &core.Deployment{ID: "dep_wake"}, err
@@ -95,7 +101,10 @@ func TestScaleToZeroSweepAndAutoWake(t *testing.T) {
 	}
 
 	hb := &fakeHB{reqs: map[string]int64{routing.DomainRouterPrefix + dm.ID + "@file": 10}}
-	ctrl := &fakeCtrl{st: st, now: func() time.Time { return now }}
+	// The wake the first request starts runs in the background. Finished at once, it could
+	// have the service awake before the second request, which then went to the app (200)
+	// instead of getting the waking answer: about one run in thirteen.
+	ctrl := &fakeCtrl{st: st, now: func() time.Time { return now }, gate: make(chan struct{})}
 	mgr := New(Config{
 		Store:      st,
 		Heartbeats: hb,
@@ -149,7 +158,8 @@ func TestScaleToZeroSweepAndAutoWake(t *testing.T) {
 		t.Fatalf("unexpected API wake response: code=%d body=%s", apiRec.Code, apiRec.Body.String())
 	}
 
-	// Wait briefly for async wake goroutine.
+	// Let the wake finish, and wait briefly for its goroutine.
+	close(ctrl.gate)
 	deadline := time.Now().Add(time.Second)
 	for ctrl.wakes.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)

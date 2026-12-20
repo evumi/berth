@@ -568,6 +568,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("grpc listen: %w", err)
 	}
+	// grpcLocal is the gRPC listener as Traefik on this machine dials it (AgentPassthrough).
+	grpcLocal := grpcLis.Addr().String()
+	if host, port, _ := net.SplitHostPort(grpcLocal); host == "0.0.0.0" || host == "::" {
+		grpcLocal = net.JoinHostPort("127.0.0.1", port)
+	}
 	advertise := c.advertiseGRPC
 	if advertise == "" {
 		advertise = grpcLis.Addr().String()
@@ -713,6 +718,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Passthrough:        passthrough,
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
 		DisconnectGrace:    c.multi.offlineGrace,
+		// Agent endpoints of the form name:443 (the control stream through the ingress,
+		// docs/CONTROL-PLANE-OVER-MESH.md): TLS for those names goes to the gRPC listener.
+		AgentPassthrough: func() []routing.Passthrough {
+			var out []routing.Passthrough
+			for _, h := range srv.IngressHosts() {
+				out = append(out, routing.Passthrough{Name: "agent-" + h, Host: h, Backend: grpcLocal})
+			}
+			return out
+		},
 	}, log.With("component", "routing"))
 	data := newP2(c.p2, db, box, reg, c.publicIP, c.multi.offlineGrace, log)        // P2 data & ecosystem (p2.go)
 	data.imports = newImports(c.imports, c.dataDir, c.publicIP, db, data, srv, log) // database dump imports (dbimport.go)
@@ -1050,7 +1064,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	scaleToZeroMgr := scaletozero.New(scaletozero.Config{Store: db, Heartbeats: reg, Controller: orch, PanelHosts: pu.Hosts, Log: log})
 	approvals := approvalSweeper(db, orch, data.notify, log)
 	// ---- end autoscaling and release controls ----
-	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, c.publicIP, log) // alerts.go
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, newAlertMetrics(db, telStore, telMgr.IsMigrated), edgeOutages(reg, db.System().ListNodes), reg.EdgeBackendReporters, c.publicIP, log) // alerts.go
 	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
@@ -1345,6 +1359,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	hostDNS := hostdns.New(hostdns.Config{
 		System: db.System(), Org: func(id string) hostdns.Tenant { return db.Org(id) },
 		BaseDomain: c.baseDomain, Orgs: splitList(c.placementDNS), Log: log.With("component", "hostdns"),
+		Serving: presence.Clock{Grace: c.multi.offlineGrace}.Serving,
 		Records: func(ctx context.Context) (hostdns.Records, error) {
 			if certMgr == nil {
 				return nil, errors.New("certificates are off (--no-acme): no DNS provider")
@@ -1467,6 +1482,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ExportArtifact:        srv.ExportSandboxArtifact,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
+		IngressOutages:        reg.EdgeBackendOutages,
 		NodeS3Gateway:         reg,
 		EdgeAgents:            reg,
 		Capabilities:          capMgr,

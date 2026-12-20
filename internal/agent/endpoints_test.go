@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -237,4 +239,158 @@ func TestPanelConnsRetain(t *testing.T) {
 	if !slices.Equal(got, []string{"cur:7001", "old:7001"}) {
 		t.Fatalf("conns = %v", got)
 	}
+}
+
+func retiredTestEndpoints(t *testing.T, flag string) (*panelEndpoints, *syncBuffer) {
+	t.Helper()
+	p, err := openPanelEndpoints(t.TempDir(), flag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	p.log = slog.New(slog.NewTextHandler(logs, nil))
+	return p, logs
+}
+
+func TestRetiredFlagAddressLeavesDialAndProbeList(t *testing.T) {
+	const old = "Old.Example:7001"
+	p, logs := retiredTestEndpoints(t, old)
+	if err := p.apply([]string{"new.example:7001"}, "100.64.0.1:7001", []string{"old.example:7001"}); err != nil {
+		t.Fatal(err)
+	}
+	got, prefer, _ := p.dialList(true)
+	if want := []string{"100.64.0.1:7001", "new.example:7001"}; !slices.Equal(got, want) || prefer != 0 {
+		t.Fatalf("dial list %q prefer %d, want %q", got, prefer, want)
+	}
+	if got, _, _ := p.dialList(false); !slices.Equal(got, []string{"new.example:7001"}) {
+		t.Fatalf("dial list without mesh %q", got)
+	}
+	if got := p.probeList([]string{old, "new.example:7001"}); !slices.Equal(got, []string{"new.example:7001"}) {
+		t.Fatalf("probe list %q", got)
+	}
+	if n := strings.Count(logs.String(), "--panel address was retired"); n != 1 {
+		t.Fatalf("flag warning logged %d times:\n%s", n, logs.String())
+	}
+	// The same push again is a no-op and does not log again.
+	if err := p.apply([]string{"new.example:7001"}, "100.64.0.1:7001", []string{"old.example:7001"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logs.String(), "--panel address was retired"); n != 1 {
+		t.Fatalf("repeat push logged again:\n%s", logs.String())
+	}
+	p.logFlagRetired() // startup
+	if n := strings.Count(logs.String(), "--panel address was retired"); n != 2 {
+		t.Fatalf("startup line missing:\n%s", logs.String())
+	}
+}
+
+func TestRetiredMeshControlIsNotDialed(t *testing.T) {
+	p, _ := retiredTestEndpoints(t, "flag.example:7001")
+	if err := p.apply([]string{"a.example:7001"}, "100.64.0.1:7001", []string{"100.64.0.1:7001"}); err != nil {
+		// the same push lists it as the mesh control address, so retirement is ignored
+		t.Fatal(err)
+	}
+	if got := p.retiredList(); len(got) != 0 {
+		t.Fatalf("mesh control retired in the same push: %q", got)
+	}
+}
+
+func TestRetiredPersistence(t *testing.T) {
+	dir := t.TempDir()
+	p, err := openPanelEndpoints(dir, "old.example:7001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.apply([]string{"new.example:7001"}, "", []string{"old.example:7001"}); err != nil {
+		t.Fatal(err)
+	}
+	re, err := openPanelEndpoints(dir, "old.example:7001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := re.retiredList(); !slices.Equal(got, []string{"old.example:7001"}) {
+		t.Fatalf("retired after reopen %q", got)
+	}
+	if got, _, _ := re.dialList(false); !slices.Equal(got, []string{"new.example:7001"}) {
+		t.Fatalf("dial list after reopen %q", got)
+	}
+
+	// A file written before the retired key existed loads with none retired.
+	old := t.TempDir()
+	if err := os.WriteFile(filepath.Join(old, panelEndpointsFile), []byte(`{"addrs":["a.example:1"],"mesh_control":"100.64.0.1:7001"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := openPanelEndpoints(old, "flag.example:7001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := o.retiredList(); len(got) != 0 {
+		t.Fatalf("old file retired %q", got)
+	}
+	if got, _, _ := o.dialList(false); !slices.Equal(got, []string{"a.example:1", "flag.example:7001"}) {
+		t.Fatalf("old file dial list %q", got)
+	}
+
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, panelEndpointsFile), []byte(`{"addrs":[],"retired":["nope"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openPanelEndpoints(bad, "x:1"); err == nil {
+		t.Fatal("invalid retired entry accepted")
+	}
+}
+
+func TestRetiredGuards(t *testing.T) {
+	t.Run("never an empty dial list", func(t *testing.T) {
+		p, logs := retiredTestEndpoints(t, "only.example:7001")
+		if err := p.apply(nil, "", []string{"only.example:7001"}); err != nil {
+			t.Fatal(err)
+		}
+		got, _, _ := p.dialList(false)
+		if !slices.Equal(got, []string{"only.example:7001"}) {
+			t.Fatalf("dial list %q", got)
+		}
+		p.dialList(false)
+		if n := strings.Count(logs.String(), "every panel address is retired"); n != 1 {
+			t.Fatalf("warned %d times:\n%s", n, logs.String())
+		}
+		if got := p.probeList([]string{"only.example:7001"}); len(got) != 1 {
+			t.Fatalf("probe list %q", got)
+		}
+	})
+	t.Run("live list wins over retired", func(t *testing.T) {
+		p, _ := retiredTestEndpoints(t, "flag.example:7001")
+		if err := p.apply([]string{"A.example:7001", "b.example:7001"}, "", []string{"a.example:7001", "c.example:7001"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.retiredList(); !slices.Equal(got, []string{"c.example:7001"}) {
+			t.Fatalf("retired %q", got)
+		}
+		if got, _, _ := p.dialList(false); !slices.Equal(got, []string{"A.example:7001", "b.example:7001", "flag.example:7001"}) {
+			t.Fatalf("dial list %q", got)
+		}
+	})
+	t.Run("current stream address is not retired", func(t *testing.T) {
+		p, logs := retiredTestEndpoints(t, "flag.example:7001")
+		p.noteDialed("Cur.example:7001")
+		if err := p.apply([]string{"a.example:7001"}, "", []string{"cur.example:7001", "gone.example:7001"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.retiredList(); !slices.Equal(got, []string{"gone.example:7001"}) {
+			t.Fatalf("retired %q", got)
+		}
+		if !strings.Contains(logs.String(), "connected on") {
+			t.Fatalf("no warning:\n%s", logs.String())
+		}
+	})
+	t.Run("too many", func(t *testing.T) {
+		p, _ := retiredTestEndpoints(t, "flag.example:7001")
+		many := make([]string, 17)
+		for i := range many {
+			many[i] = fmt.Sprintf("h%d.example:7001", i)
+		}
+		if err := p.apply(nil, "", many); err == nil {
+			t.Fatal("17 retired accepted")
+		}
+	})
 }
