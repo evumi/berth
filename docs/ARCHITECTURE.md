@@ -757,6 +757,17 @@ organization or project is "not a service of this project".
 - *Copies.* Each side keeps the per-service rules (stateful: never two copies of one service on
   its volumes). Owner and followers mount the volume at the same time by design, so the apps
   must tolerate that, as they do under Compose.
+- *File locks.* On a node with gVisor each service is its own sandbox, and gVisor keeps `fcntl`
+  and `flock` locks inside the sandbox's kernel: owner and follower share the files, not the
+  locks (runsc has no flag for it; without gVisor both use the host's locks). An embedded
+  database that two services open is therefore unprotected: SQLite corrupts with two writers,
+  and in WAL mode also when the second service only reads or backs up, since it sees no other
+  connection and resets or removes the WAL (`core.SharedVolumeLocks`). Only one service may open
+  it; another one gets a snapshot that service writes (`VACUUM INTO`, the backup API). The panel
+  cannot see what a volume holds, so it does not refuse the share: both services carry the
+  hint `shared_volume_locks`, a deployment on a gVisor node warns in its events and log naming
+  the services that hold the volume in that environment (`run.noteVolumeLocks`), and the compose
+  import warning says the same.
 - *Deletion.* Deleting an owner while a service mounts its volume is refused (409, API and
   `Orchestrator.DeleteService`): its volumes would be removed under running followers, whose next
   start would then be on an empty volume, and dropping their mounts silently would change other

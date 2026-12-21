@@ -13,6 +13,12 @@ import (
 // star: one owner, any number of followers, each follower sharing the volumes of one owner and
 // owning no volume another service shares. Both sides run one replica, on the owner's node.
 
+// SharedVolumeLocks is what a shared volume does not give on a gVisor node: fcntl and flock locks
+// live in each sandbox's own kernel and never reach the host, so two services see each other's
+// files but not each other's locks. SQLite and other embedded databases rely on those locks and
+// corrupt when two services open one (also when the second only reads a WAL database).
+const SharedVolumeLocks = "on gVisor nodes each service keeps its own file locks, so only one service may open a SQLite or other embedded database on a shared volume"
+
 // VolumeShareError is a refused share. Its message is user-safe (names and ids, no values).
 type VolumeShareError struct{ Msg string }
 

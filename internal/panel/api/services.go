@@ -1321,7 +1321,21 @@ func (s *server) checkService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items(Hints(svc)))
+	hs := Hints(svc)
+	// The owner's side of a share is only visible in the project's other services.
+	shared := svc.SharesVolumes()
+	if !shared && svc.HasOwnVolumes() {
+		all, err := s.org(r).Services(r.Context(), svc.ProjectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		shared = len(core.VolumeFollowers(svc.ID, all)) > 0
+	}
+	if shared {
+		hs = append(hs, Hint{"warn", "shared_volume_locks", "A volume is shared with another service: " + core.SharedVolumeLocks + "."})
+	}
+	writeJSON(w, http.StatusOK, items(hs))
 }
 
 // nonNil makes an Auto list read [] in JSON (audit, responses).

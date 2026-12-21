@@ -1,6 +1,7 @@
 package api
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -33,6 +34,22 @@ func TestSharedVolumeAPI(t *testing.T) {
 	c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+follower.ID, nil, &got)
 	if got.Volumes[0].FromService != owner.ID {
 		t.Fatalf("stored follower %+v", got.Volumes)
+	}
+
+	// Both sides carry the standing hint about file locks; a service outside the share does not.
+	var solo core.Service
+	c.must(201, "POST", base, imageService("solo", []map[string]string{{"name": "cache", "mount_path": "/cache"}}), &solo)
+	for id, want := range map[string]bool{owner.ID: true, follower.ID: true, solo.ID: false} {
+		var hints struct {
+			Items []Hint `json:"items"`
+		}
+		c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+id+"/check", nil, &hints)
+		has := slices.ContainsFunc(hints.Items, func(h Hint) bool {
+			return h.Code == "shared_volume_locks" && h.Level == "warn" && strings.Contains(h.Message, core.SharedVolumeLocks)
+		})
+		if has != want {
+			t.Fatalf("service %s: shared_volume_locks hint = %v, want %v: %+v", id, has, want, hints.Items)
+		}
 	}
 
 	refused := func(name, method, path string, body any, field, msg string) {

@@ -477,6 +477,8 @@ export const es: Messages = {
       'Tiene volúmenes pero no está marcado como servicio con estado, por lo que durante un despliegue dos copias compartirían los mismos datos. Márcalo como servicio con estado.',
     volume_overlap:
       'Dos copias pueden montar los volúmenes al mismo tiempo: los despliegues no tienen tiempo de inactividad y cada copia se ejecuta en la máquina que aloja los volúmenes.',
+    shared_volume_locks:
+      'Comparte un volumen con otro servicio. En los nodos con gVisor los bloqueos de archivo no se comparten entre servicios, así que solo uno de ellos puede abrir una base de datos SQLite u otra integrada en él.',
     short_drain: 'El tiempo de drenaje es menor a 5 segundos, por lo que las solicitudes aún en curso en la versión anterior podrían interrumpirse.',
     short_stop_grace: 'El período de gracia de detención es menor a 2 segundos, por lo que la aplicación podría cerrarse forzosamente antes de apagarse limpiamente.',
     start_timeout_too_short:

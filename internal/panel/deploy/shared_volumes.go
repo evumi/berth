@@ -56,6 +56,74 @@ func firstShared(svc *core.Service) string {
 	return ""
 }
 
+// noteVolumeLocks warns, once per deployment, that the volumes this service shares carry no
+// file locks between the services mounting them on a gVisor node (core.SharedVolumeLocks). Both
+// sides are told, the owner because the data at risk is its own, and only of services that have
+// a container in this environment: the volume of a preview is not shared with production's
+// follower. It only informs, so a failed lookup is logged and the deployment goes on.
+func (r *run) noteVolumeLocks(ctx context.Context, node core.Node) {
+	if !node.Runsc || len(r.svc.Volumes) == 0 {
+		return
+	}
+	r.mu.Lock()
+	owner, done := r.owner, r.lockNoted
+	r.lockNoted = true
+	r.mu.Unlock()
+	if done {
+		return
+	}
+	ownerID := r.svc.ID
+	if owner != nil {
+		ownerID = owner.id
+	}
+	all, err := r.os.Services(ctx, r.svc.ProjectID)
+	if err != nil {
+		r.o.log.Warn("load the services sharing a volume", "service", r.svc.ID, "err", err)
+		return
+	}
+	var vols, with []string
+	shared := func(s *core.Service) {
+		for _, v := range s.Volumes {
+			if v.FromService == ownerID && !slices.Contains(vols, v.Name) {
+				vols = append(vols, v.Name)
+			}
+		}
+	}
+	if owner != nil {
+		with = append(with, owner.name) // waitVolumeOwner found its volumes here
+		shared(r.svc)
+	}
+	for _, f := range core.VolumeFollowers(ownerID, all) {
+		if f.ID == r.svc.ID {
+			continue
+		}
+		insts, err := r.os.ServiceInstances(ctx, f.ID, r.env.ID)
+		if err != nil {
+			r.o.log.Warn("load the instances of a service sharing a volume", "service", f.ID, "err", err)
+			continue
+		}
+		if !slices.ContainsFunc(insts, func(i core.Instance) bool {
+			return i.ContainerID != "" && i.State != core.InstanceStopped && i.State != core.InstanceFailed
+		}) {
+			continue
+		}
+		with = append(with, f.Name)
+		if owner == nil {
+			shared(&f)
+		}
+	}
+	if len(vols) == 0 || len(with) == 0 {
+		return
+	}
+	what := "volume " + vols[0] + " is"
+	if len(vols) > 1 {
+		what = "volumes " + strings.Join(vols, ", ") + " are"
+	}
+	msg := fmt.Sprintf("Warning: %s shared with %s; %s.", what, strings.Join(with, ", "), core.SharedVolumeLocks)
+	r.event(ctx, "", msg)
+	r.logf(ctx, "%s", msg)
+}
+
 // waitVolumeOwner waits, like a linked database, until the owner of the volume this service
 // mounts has created it in this environment (it has a volume node): a queued or running owner
 // deployment is waited for with the worker slot parked; a failed one, or none at all after a
