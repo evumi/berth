@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +37,8 @@ type headscaleMover struct {
 	connected func(nodeID string) bool
 	agents    panelmove.AgentSender
 	sha       func() (string, error)
+	// hostsFile is the hosts file as this panel process sees it ("": /etc/hosts).
+	hostsFile string
 
 	mu      sync.Mutex
 	desc    *panelmove.HeadscaleDescription
@@ -111,11 +115,65 @@ func (h *headscaleMover) Describe(ctx context.Context) (*panelmove.HeadscaleDesc
 	}
 	var d panelmove.HeadscaleDescription
 	err := h.call(ctx, "describe", 20*time.Second, &d)
+	d.LoopbackHosts = withNames(d.LoopbackHosts, h.ownLoopbackHosts())
 	h.desc, h.descErr, h.descAt = &d, err, time.Now()
 	if err != nil {
 		h.desc = nil
 	}
 	return h.desc, h.descErr
+}
+
+// ownLoopbackHosts are the names this panel process resolves to loopback. A service unit can
+// give the panel a hosts file of its own (systemd BindReadOnlyPaths over /etc/hosts); the
+// agent's root helper reads the machine's /etc/hosts and does not see it, and the move would
+// then leave the destination without the name the panel calls Headscale by.
+func (h *headscaleMover) ownLoopbackHosts() []string {
+	f := h.hostsFile
+	if f == "" {
+		f = "/etc/hosts"
+	}
+	return loopbackHosts(f)
+}
+
+// withNames is have plus the names of more it lacks, in order.
+func withNames(have, more []string) []string {
+	for _, n := range more {
+		if !slices.Contains(have, n) {
+			have = append(have, n)
+		}
+	}
+	return have
+}
+
+// addOwnLoopbackHosts records this process's loopback names in the move's Headscale info,
+// which the helper wrote and handed to this panel's user, so the destination maps them too.
+func (h *headscaleMover) addOwnLoopbackHosts(info *panelmove.HeadscaleInfo) error {
+	merged := withNames(slices.Clone(info.LoopbackHosts), h.ownLoopbackHosts())
+	if len(merged) == len(info.LoopbackHosts) {
+		return nil
+	}
+	info.LoopbackHosts = merged
+	b, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	path := panelmove.HeadscaleFile(h.dataDir, "info")
+	f, err := os.CreateTemp(filepath.Dir(path), ".headscale-info-*")
+	if err != nil {
+		return fmt.Errorf("record the panel's hosts entries for the move: %w", err)
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return fmt.Errorf("record the panel's hosts entries for the move: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("record the panel's hosts entries for the move: %w", err)
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return fmt.Errorf("record the panel's hosts entries for the move: %w", err)
+	}
+	return nil
 }
 
 func (h *headscaleMover) forget() {
@@ -161,6 +219,9 @@ func (h *headscaleMover) Image(ctx context.Context, target core.Node) (*panelmov
 	}
 	if info.Container == "" {
 		return nil, errors.New("the agent did not report the saved image")
+	}
+	if err := h.addOwnLoopbackHosts(&info); err != nil {
+		return nil, err
 	}
 	// Where the target's copy would answer from outside, for "retire --undo" on this machine.
 	probe := panelmove.HeadscaleProbe{Names: h.names}
@@ -436,7 +497,11 @@ func (m meshMove) warnings() []string {
 	if len(dirs) > 0 {
 		what += " (" + strings.Join(dirs, ", ") + ")"
 	}
-	out := []string{what + ". The image is loaded on the destination before the switch. At the switch Headscale is stopped here, its data is copied, and it is started on the destination before the new panel; it never runs in both places. Meanwhile, for about a minute, the mesh has no control plane: connections between nodes stay up, node pairs that relay through Headscale's DERP lose each other until it is back. The container and its data stay on this machine, stopped and untouched; \"berth-panel retire --undo\" here starts it again if the move is given up before the new panel took over."}
+	var out []string
+	if note := m.tlsBackendNote(); note != "" {
+		out = append(out, note)
+	}
+	out = append(out, what+". The image is loaded on the destination before the switch. At the switch Headscale is stopped here, its data is copied, and it is started on the destination before the new panel; it never runs in both places. Meanwhile, for about a minute, the mesh has no control plane: connections between nodes stay up, node pairs that relay through Headscale's DERP lose each other until it is back. The container and its data stay on this machine, stopped and untouched; \"berth-panel retire --undo\" here starts it again if the move is given up before the new panel took over.")
 	out = append(out, m.dns(m.target, false)...)
 	not := "Not moved with Headscale: whatever renews the TLS certificate of the mesh's names on this machine (for example certbot and its hook), and the host firewall. Set the renewal up on the destination before the certificate expires"
 	if udp {
@@ -444,6 +509,35 @@ func (m meshMove) warnings() []string {
 	}
 	not += ". If Headscale's configuration names this machine's own addresses (derp.server.ipv4 or ipv6), change them in the copy on the destination after the move"
 	return append(out, not+". When this machine is retired, delete Headscale's directories on it: they hold the mesh's private keys.")
+}
+
+// tlsBackendNote warns when the ingress passes the mesh's names to an address the Headscale
+// container does not publish: something else on this machine forwards it (a systemd socket
+// unit, say), and that does not move with the panel. Without the same forward on the
+// destination the mesh's public names lead nowhere there after the switch.
+func (m meshMove) tlsBackendNote() string {
+	if !m.mc.Passthrough || m.mc.TLSBackend == "" || m.desc == nil || m.desc.Spec == nil {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(m.mc.TLSBackend)
+	if err != nil {
+		return ""
+	}
+	var published []string
+	for _, p := range m.desc.Spec.Ports {
+		if !strings.HasSuffix(p.Container, "/tcp") {
+			continue
+		}
+		if p.HostPort == port && (p.HostIP == "" || p.HostIP == host || p.HostIP == "0.0.0.0" || p.HostIP == "::") {
+			return ""
+		}
+		published = append(published, net.JoinHostPort(p.HostIP, p.HostPort))
+	}
+	what := "publishes no TCP port"
+	if len(published) > 0 {
+		what = "publishes " + strings.Join(published, ", ")
+	}
+	return "The control node's ingress passes the mesh's names to " + m.mc.TLSBackend + " (--headscale-tls-backend), but the Headscale container " + what + ": something else on this machine forwards that address to it, for example a systemd socket unit. That forward does not move with the panel. Set up the same one on the destination before the switch, or the mesh's names lead nowhere there and the nodes lose the control plane and its DERP relay."
 }
 
 // afterMove is the new panel's view: which of the mesh's names still lead through another
