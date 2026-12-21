@@ -67,6 +67,33 @@ var (
 	refused = ProbeResult{Reason: probeUnreachable}
 )
 
+// A node an admin took out of service leaves the targets once its move is done, so automatic
+// DNS takes its address out of the domains; one that only lost its connection, or whose move
+// is still running or failed, stays.
+func TestTargetsLeaveOutAnIngressTakenOutOfService(t *testing.T) {
+	nodes := dnsTestNodes{
+		{Name: "us", Ingress: true, Status: core.NodeOnline, PublicIP: "203.0.113.1"},
+		{Name: "retired", Ingress: true, Status: core.NodeOnline, PublicIP: "203.0.113.9", OfflineState: core.NodeOfflineDone},
+		{Name: "moving", Ingress: true, Status: core.NodeOnline, PublicIP: "203.0.113.10", OfflineState: core.NodeOfflineMoving},
+		{Name: "failed", Ingress: true, Status: core.NodeOnline, PublicIP: "203.0.113.11", OfflineState: core.NodeOfflineFailed},
+		{Name: "away", Ingress: true, Status: core.NodeOffline, PublicIP: "203.0.113.12"},
+	}
+	got, err := (DomainDNSChecker{Nodes: nodes}).Targets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values []string
+	for _, r := range got {
+		values = append(values, r.Node+"="+r.Value)
+	}
+	want := []string{"us=203.0.113.1", "moving=203.0.113.10", "failed=203.0.113.11", "away=203.0.113.12"}
+	slices.Sort(values)
+	slices.Sort(want)
+	if !slices.Equal(values, want) {
+		t.Fatalf("targets %v, want %v", values, want)
+	}
+}
+
 // testIngress is a fleet with every kind of address the checker has to recognize.
 var testIngress = dnsTestNodes{
 	{Name: "us", Ingress: true, Status: core.NodeOnline, PublicIP: "203.0.113.1"},
