@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -147,7 +148,7 @@ func (s *orgStore) EnsureAlertRules(ctx context.Context, rules []store.AlertRule
 // ---------- incidents ----------
 
 const alertIncidentCols = `id, org_id, rule_id, kind, target_key, target_name, project_id, service_id, environment_id, node_id,
-	monitor_id, state, started_at, resolved_at, notified_at, value, threshold, silenced`
+	monitor_id, state, started_at, resolved_at, notified_at, value, threshold, silenced, detail`
 
 func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([]store.AlertIncident, error) {
 	rows, err := s.d.q.QueryContext(ctx, q, args...)
@@ -160,9 +161,15 @@ func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([
 		var i store.AlertIncident
 		var started, resolved, notified int64
 		var silenced int
+		var detail string
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.RuleID, &i.Kind, &i.TargetKey, &i.TargetName, &i.ProjectID, &i.ServiceID,
-			&i.EnvironmentID, &i.NodeID, &i.MonitorID, &i.State, &started, &resolved, &notified, &i.Value, &i.Threshold, &silenced); err != nil {
+			&i.EnvironmentID, &i.NodeID, &i.MonitorID, &i.State, &started, &resolved, &notified, &i.Value, &i.Threshold, &silenced, &detail); err != nil {
 			return nil, err
+		}
+		if detail != "" {
+			if err := json.Unmarshal([]byte(detail), &i.Detail); err != nil {
+				return nil, fmt.Errorf("alert incident %s detail: %w", i.ID, err)
+			}
 		}
 		i.StartedAt, i.ResolvedAt, i.NotifiedAt = fromTS(started), fromTS(resolved), fromTS(notified)
 		i.Silenced = silenced != 0
@@ -208,15 +215,23 @@ func (s *orgStore) PutAlertIncident(ctx context.Context, i *store.AlertIncident)
 		return fmt.Errorf("incident state %q: %w", i.State, core.ErrInvalid)
 	}
 	i.OrgID = s.org
+	detail := ""
+	if !i.Detail.Empty() {
+		b, err := json.Marshal(i.Detail)
+		if err != nil {
+			return fmt.Errorf("alert incident detail: %w", err)
+		}
+		detail = string(b)
+	}
 	// An id that exists in another org matches the key but not the WHERE: nothing is written
 	// and the caller gets core.ErrNotFound.
-	res, err := s.d.q.ExecContext(ctx, `INSERT INTO alert_incidents(`+alertIncidentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	res, err := s.d.q.ExecContext(ctx, `INSERT INTO alert_incidents(`+alertIncidentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET rule_id = excluded.rule_id, target_name = excluded.target_name, state = excluded.state,
 		resolved_at = excluded.resolved_at, notified_at = excluded.notified_at, value = excluded.value, threshold = excluded.threshold,
-		silenced = excluded.silenced
+		silenced = excluded.silenced, detail = excluded.detail
 		WHERE alert_incidents.org_id = excluded.org_id`,
 		i.ID, s.org, i.RuleID, i.Kind, i.TargetKey, i.TargetName, i.ProjectID, i.ServiceID, i.EnvironmentID, i.NodeID, i.MonitorID,
-		i.State, ts(i.StartedAt), ts(i.ResolvedAt), ts(i.NotifiedAt), i.Value, i.Threshold, b2i(i.Silenced))
+		i.State, ts(i.StartedAt), ts(i.ResolvedAt), ts(i.NotifiedAt), i.Value, i.Threshold, b2i(i.Silenced), detail)
 	if err != nil {
 		return mapErr(err, "alert incident")
 	}

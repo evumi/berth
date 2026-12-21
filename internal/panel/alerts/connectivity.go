@@ -25,6 +25,7 @@ type EdgeOutage struct {
 	ServiceID, EnvironmentID, Host string
 	Since, Until                   time.Time
 	Responses                      int64 // 503 pages answered
+	Reason                         string // why the backends were out: connect, timeout, status
 }
 
 func (o EdgeOutage) lasted(now time.Time) time.Duration {
@@ -69,8 +70,9 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	}
 	w := window(r)
 	var nodes, ids []string
+	var seen []store.AlertIncidentNode
 	var worst time.Duration
-	host, count := "", int64(0)
+	host, reason, count := "", "", int64(0)
 	pending := false
 	for _, out := range in.edge[t.serviceID+"|"+t.envID] {
 		// Counted from when the service was last seen healthy again: an outage that began
@@ -102,9 +104,10 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		}
 		if !slices.Contains(ids, out.NodeID) {
 			ids = append(ids, out.NodeID)
+			seen = append(seen, store.AlertIncidentNode{ID: out.NodeID, Name: out.NodeName})
 		}
 		if d > worst || host == "" {
-			host = out.Host
+			host, reason = out.Host, out.Reason
 		}
 		worst = max(worst, d)
 		count += out.Responses
@@ -133,6 +136,9 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	slices.Sort(nodes)
 	cp := *t
 	cp.nodeName, cp.host, cp.count = strings.Join(nodes, ", "), host, int(count)
+	// Kept with the incident: the notice names the ingress nodes, and a notice is not where
+	// someone looks a day later to see which link it was.
+	cp.detail = &store.AlertIncidentDetail{IngressNodes: seen, Host: host, Reason: reason, Responses: count}
 	o.t, o.value = &cp, worst.Truncate(time.Second).Seconds()
 	return o
 }
@@ -256,7 +262,9 @@ func (m *Manager) observeNodeLinks(ctx context.Context, rules []store.AlertRule,
 
 // nodeAway is how long the node has been away, or was the last time, in seconds, and whether
 // that reaches the window: away now for at least w, or back for less than the hold after
-// having been away that long.
+// having been away that long. Clean rows count like the others, unlike for node_flapping: a
+// node that was stopped in order is as absent as one whose link dropped, and this rule is
+// about the absence.
 func (m *Manager) nodeAway(n core.Node, rows []store.NodeDisconnect, w time.Duration, now time.Time) (float64, bool) {
 	if n.Status == core.NodeOffline {
 		// Without a stored row the node went away with a previous panel process, which marked

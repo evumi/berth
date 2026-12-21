@@ -93,7 +93,7 @@ function repeatLabel(t: Messages, seconds: number): string {
   return t.alerts.repeatOptions[seconds] ?? t.alerts.repeat.every(fmtWindow(t, seconds))
 }
 
-export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'kind' | 'value' | 'threshold'>): string {
+export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'kind' | 'value' | 'threshold' | 'detail'>): string {
   const v = t.alerts.incidents.value
   switch (i.kind) {
     case 'crash_loop':
@@ -116,8 +116,11 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.node_offline(fmtSpan(t, i.value * 1000))
     case 'node_flapping':
       return v.node_flapping(i.value, i.threshold)
-    case 'edge_no_backend':
-      return v.edge_no_backend(fmtSpan(t, i.value * 1000))
+    case 'edge_no_backend': {
+      // Which ingress it was is the first thing to know: it names the link.
+      const nodes = (i.detail?.ingress_nodes ?? []).map((n) => n.name || n.id).join(', ')
+      return nodes ? v.edge_no_backend_on(nodes, fmtSpan(t, i.value * 1000)) : v.edge_no_backend(fmtSpan(t, i.value * 1000))
+    }
     case 'storage_member_offline':
       return v.storage_member_offline
     case 'storage_no_quorum':

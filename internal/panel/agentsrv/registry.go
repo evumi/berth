@@ -270,6 +270,8 @@ type Registry struct {
 	connSeq      uint64
 	waiters      map[string][]chan struct{} // node -> closed on (re)connect
 	pending      map[string]chan *agentpb.CommandResult
+	// updateSent: when the latest UpdateAgent command went to a node (restartAsked).
+	updateSent   map[string]time.Time
 	streams      map[string]map[*subscriber]struct{}
 	heartbeat    map[string]*agentpb.Heartbeat
 	hooks        Hooks
@@ -283,7 +285,7 @@ func newRegistry(st store.Store, log *slog.Logger, grace time.Duration) *Registr
 	r := &Registry{
 		st: st, log: log, grace: grace, now: time.Now,
 		conns: map[string]*conn{}, waiters: map[string][]chan struct{}{},
-		pending: map[string]chan *agentpb.CommandResult{}, streams: map[string]map[*subscriber]struct{}{},
+		pending: map[string]chan *agentpb.CommandResult{}, updateSent: map[string]time.Time{}, streams: map[string]map[*subscriber]struct{}{},
 		heartbeat: map[string]*agentpb.Heartbeat{},
 	}
 	r.metrics = newMetricsAgg(st, log)
@@ -944,6 +946,11 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 				return nil, ErrSandboxesUnsupported
 			}
 		}
+		if cmd.GetUpdateAgent() != nil {
+			r.mu.Lock()
+			r.updateSent[nodeID] = time.Now()
+			r.mu.Unlock()
+		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {
 				return nil, errors.New("database query delivery unknown")
@@ -1064,6 +1071,14 @@ func (r *Registry) Disconnect(nodeID string) {
 	if c != nil {
 		c.cancel()
 	}
+}
+
+// restartAsked reports whether an UpdateAgent command went to the node within the last d.
+func (r *Registry) restartAsked(nodeID string, d time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at, ok := r.updateSent[nodeID]
+	return ok && time.Since(at) < d
 }
 
 func (r *Registry) register(c *conn) {

@@ -22,6 +22,9 @@ describe.each([['zh', zh], ['en', en], ['ja', ja], ['es', es]] as const)('%s ale
     expect(incidentValue(t, lang, { kind: 'otel_error_rate', value: 8.5, threshold: 5 })).toContain(`${fmt(8.5)}%`)
     expect(incidentValue(t, lang, { kind: 'error_new', value: 3, threshold: 0 })).toContain('3')
     expect(incidentValue(t, lang, { kind: 'error_spike', value: 120, threshold: 50 })).toContain('120')
+    // An ingress outage names the ingress nodes when the incident kept them.
+    expect(incidentValue(t, lang, { kind: 'edge_no_backend', value: 55, threshold: 0 })).not.toContain('seoul-1')
+    expect(incidentValue(t, lang, { kind: 'edge_no_backend', value: 55, threshold: 0, detail: { ingress_nodes: [{ id: 'node_a', name: 'seoul-1' }, { id: 'node_b' }] } })).toContain('seoul-1, node_b')
   })
   it('labels every notification event, including the alert events', () => {
     for (const e of NOTIFY_EVENTS) expect(t.notify.events[e], e).toBeTruthy()

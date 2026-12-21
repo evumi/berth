@@ -225,6 +225,55 @@ func TestEdgeNoBackend(t *testing.T) {
 	}
 }
 
+// Which ingress nodes it was, the hostname and why are kept with the incident: the notice says
+// so once and is gone, and the question a day later is which link it was. Nodes add up over
+// the incident's life, so one that recovered first is still listed.
+func TestEdgeNoBackendIncidentKeepsTheIngressNodes(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	expect(t, w.eval())
+	w.clk.Add(time.Minute)
+	out := func(node, name, reason string, lasted time.Duration, responses int64) EdgeOutage {
+		o := EdgeOutage{NodeID: node, NodeName: name, ServiceID: w.service, EnvironmentID: w.prod, Host: "evumi.example.com",
+			Since: w.clk.since(40 * time.Second), Responses: responses, Reason: reason}
+		if lasted > 0 {
+			o.Until = o.Since.Add(lasted)
+		}
+		return o
+	}
+	w.edge = []EdgeOutage{out("nod_us", "us-west-1", "connect", 0, 4)}
+	expect(t, w.eval(), "service.edge_no_backend/firing")
+	detail := func() store.AlertIncidentDetail {
+		t.Helper()
+		l, err := w.m.Incidents(context.Background(), w.org, "", 10, time.Time{}, "")
+		must(t, err)
+		if len(l) != 1 || l[0].Kind != KindEdgeNoBackend || l[0].Detail == nil {
+			t.Fatalf("incidents %+v", l)
+		}
+		return *l[0].Detail
+	}
+	if d := detail(); len(d.IngressNodes) != 1 || d.IngressNodes[0] != (store.AlertIncidentNode{ID: "nod_us", Name: "us-west-1"}) ||
+		d.Host != "evumi.example.com" || d.Reason != "connect" || d.Responses != 4 {
+		t.Fatalf("detail %+v", d)
+	}
+	// A second ingress loses the service too, then the first one recovers.
+	w.clk.Add(30 * time.Second)
+	w.edge = []EdgeOutage{
+		{NodeID: "nod_us", NodeName: "us-west-1", ServiceID: w.service, EnvironmentID: w.prod, Host: "evumi.example.com",
+			Since: w.clk.since(70 * time.Second), Until: w.clk.since(10 * time.Second), Responses: 9, Reason: "connect"},
+		{NodeID: "nod_sg", NodeName: "sg-1", ServiceID: w.service, EnvironmentID: w.prod, Host: "evumi.example.com",
+			Since: w.clk.since(35 * time.Second), Responses: 2, Reason: "connect"},
+	}
+	expect(t, w.eval())
+	w.clk.Add(recoveryHold + time.Minute)
+	w.edge = nil
+	expect(t, w.eval(), "service.edge_no_backend/resolved")
+	d := detail()
+	if len(d.IngressNodes) != 2 || d.IngressNodes[0].ID != "nod_sg" || d.IngressNodes[1].ID != "nod_us" || d.Responses != 11 {
+		t.Fatalf("detail after both %+v", d)
+	}
+}
+
 func TestEdgeNoBackendCaughtAfterItEnded(t *testing.T) {
 	w := newWorld(t)
 	w.clk.Add(10 * time.Minute)

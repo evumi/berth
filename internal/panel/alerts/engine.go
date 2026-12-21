@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -280,6 +281,7 @@ type target struct {
 	nodeName                                   string // storage member kinds: the member's node; edge_no_backend: the ingress nodes
 	replicas                                   int    // storage amplification: the cluster's copies
 	count                                      int    // edge_no_backend: 503 pages answered
+	detail                                     *store.AlertIncidentDetail // what the incident keeps of this observation (nil: nothing)
 	instances                                  []core.Instance
 }
 
@@ -1117,6 +1119,7 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 			inc = &store.AlertIncident{RuleID: o.rule.ID, Kind: o.kind, TargetKey: o.t.key, TargetName: o.t.name, ProjectID: o.t.projectID,
 				ServiceID: o.t.serviceID, EnvironmentID: o.t.envID, NodeID: o.t.nodeID, MonitorID: o.t.monID, State: store.IncidentFiring,
 				StartedAt: now, Value: o.value, Threshold: o.rule.Threshold}
+			keepDetail(inc, o.t.detail)
 			inc.Silenced = anySilenceMatches(silences, inc, now)
 			if !inc.Silenced {
 				inc.NotifiedAt = now
@@ -1140,6 +1143,7 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 				}
 			}
 			inc.Value, inc.RuleID, inc.Threshold, inc.TargetName = o.value, o.rule.ID, o.rule.Threshold, o.t.name
+			keepDetail(inc, o.t.detail)
 			inc.Silenced = silenced
 			if err := os.PutAlertIncident(ctx, inc); err != nil {
 				errs = append(errs, err)
@@ -1158,6 +1162,7 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 			if o.value == 0 && (o.kind == KindNodeOffline || o.kind == KindEdgeNoBackend) {
 				o.value = inc.Value
 			}
+			keepDetail(inc, o.t.detail)
 			if err := m.close(ctx, os, inc, now, o.value); err != nil {
 				errs = append(errs, err)
 				continue
@@ -1177,6 +1182,29 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// keepDetail folds what an observation saw into the incident's detail. Ingress nodes add up
+// over the incident's life: one that recovered first is still part of what happened.
+func keepDetail(inc *store.AlertIncident, d *store.AlertIncidentDetail) {
+	if d == nil {
+		return
+	}
+	for _, n := range d.IngressNodes {
+		if !slices.ContainsFunc(inc.Detail.IngressNodes, func(x store.AlertIncidentNode) bool { return x.ID == n.ID }) {
+			inc.Detail.IngressNodes = append(inc.Detail.IngressNodes, n)
+		}
+	}
+	slices.SortFunc(inc.Detail.IngressNodes, func(a, b store.AlertIncidentNode) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	if d.Host != "" {
+		inc.Detail.Host = d.Host
+	}
+	if d.Reason != "" {
+		inc.Detail.Reason = d.Reason
+	}
+	inc.Detail.Responses = max(inc.Detail.Responses, d.Responses)
 }
 
 func (m *Manager) close(ctx context.Context, os store.OrgStore, inc *store.AlertIncident, now time.Time, value float64) error {

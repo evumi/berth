@@ -39,8 +39,8 @@ func (s *Server) takeGone(nodeID string) (goneRecord, bool) {
 
 // recordDisconnect persists that the node's stream ended, for the node list and the node alert
 // rules: the log line alone is gone with the journal, and the in-memory record with the next
-// connect. clean is an orderly close, which is not a link drop. The stream's own context has
-// ended by then: the caller passes one that has not.
+// connect. clean is an orderly close (recvEnd), which is not a link drop. The stream's own
+// context has ended by then: the caller passes one that has not.
 func (s *Server) recordDisconnect(ctx context.Context, nodeID, reason, path string, clean bool) {
 	d := store.NodeDisconnect{NodeID: nodeID, LeftAt: s.now(), Reason: reason, Path: path, Clean: clean}
 	if err := s.st.System().AddNodeDisconnect(ctx, d); err != nil {
@@ -56,22 +56,73 @@ func (s *Server) recordReturn(ctx context.Context, nodeID string, at time.Time) 
 	}
 }
 
-// disconnectLevel is Warn for a stream that died (transport error, missed heartbeats) and Info
-// for a clean close (the agent restarting or updating, the panel stopping), so rolling updates
-// do not bury real drops.
-func disconnectLevel(err error) slog.Level {
-	switch {
-	case err == nil, errors.Is(err, io.EOF), errors.Is(err, context.Canceled):
-		return slog.LevelInfo
+// How a control stream ended. gRPC reports a stream the agent reset, a connection that went
+// away and a context this panel cancelled all as Canceled, and only the last is known to be in
+// order. An agent that stops half-closes its stream first, which arrives as io.EOF; a Canceled
+// that is none of the cases below is therefore a drop, whatever the code suggests.
+var (
+	errReplaced = status.Error(codes.Canceled, "connection replaced or closed")
+	errStopping = status.Error(codes.Canceled, "panel stopping")
+	errUpdating = status.Error(codes.Canceled, "agent restarting for an update")
+	errLost     = status.Error(codes.Unavailable, "connection lost or stream reset by the agent")
+)
+
+const (
+	// restartGrace is how long after an UpdateAgent command a stream that ends without a
+	// half-close is still the restart the command asked for: an agent older than the
+	// half-close resets its stream when it stops.
+	restartGrace = 2 * time.Minute
+	// recvEndWait bounds the wait for Recv after the stream's context ended. It returns at
+	// once unless the handler of the last message is still running.
+	recvEndWait = 2 * time.Second
+)
+
+// streamEnd says why a stream whose handler context ended did, and whether that was in order.
+// The stream's own context still running means this panel cancelled it: a newer stream of the
+// node took over, or the node was disconnected here. Otherwise the stream is over and Recv
+// knows how.
+func (s *Server) streamEnd(nodeID string, stream context.Context, recvErr <-chan error) (error, bool) {
+	if stream.Err() == nil {
+		return errReplaced, true
 	}
-	if st, ok := status.FromError(err); ok && st.Code() == codes.Canceled {
+	t := time.NewTimer(recvEndWait)
+	defer t.Stop()
+	select {
+	case err := <-recvErr:
+		return s.recvEnd(nodeID, err)
+	case <-t.C:
+		return s.recvEnd(nodeID, stream.Err())
+	}
+}
+
+// recvEnd classifies the error that ended Recv: (reason, clean).
+func (s *Server) recvEnd(nodeID string, err error) (error, bool) {
+	switch {
+	case err == nil, errors.Is(err, io.EOF):
+		return io.EOF, true // the agent closed its side: it is stopping
+	case s.stopping.Load():
+		return errStopping, true
+	case status.Code(err) != codes.Canceled && !errors.Is(err, context.Canceled):
+		return err, false // a transport error names itself
+	case s.reg.restartAsked(nodeID, restartGrace):
+		return errUpdating, true
+	}
+	return errLost, false
+}
+
+// disconnectLevel is Warn for a stream that died (transport error, missed heartbeats, a reset)
+// and Info for a clean close (the agent restarting or updating, the panel stopping), so rolling
+// updates do not bury real drops.
+func disconnectLevel(clean bool) slog.Level {
+	if clean {
 		return slog.LevelInfo
 	}
 	return slog.LevelWarn
 }
 
-// disconnectReason names why a stream ended, for logs: the gRPC code and message when there is
-// one (a transport error says "Unavailable"/"Canceled", missed heartbeats "DeadlineExceeded").
+// disconnectReason names why a stream ended, for logs and the stored record: the gRPC code and
+// message when there is one (a transport error says "Unavailable", missed heartbeats
+// "DeadlineExceeded").
 func disconnectReason(err error) string {
 	switch {
 	case err == nil:

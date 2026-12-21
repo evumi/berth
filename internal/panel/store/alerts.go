@@ -62,6 +62,30 @@ type AlertIncident struct {
 	Value         float64
 	Threshold     float64
 	Silenced      bool
+	// Detail is what the incident keeps beyond its target and value (zero for most kinds).
+	Detail AlertIncidentDetail
+}
+
+// AlertIncidentDetail is the part of an incident that only its notice used to carry, kept so it
+// can still be read when the notice is gone. edge_no_backend: the ingress nodes that had no
+// backend (every one seen while the incident was open), the hostname, why their backends were
+// out (connect, timeout, status) and the 503 pages they answered.
+type AlertIncidentDetail struct {
+	IngressNodes []AlertIncidentNode `json:"ingress_nodes,omitempty"`
+	Host         string              `json:"host,omitempty"`
+	Reason       string              `json:"reason,omitempty"`
+	Responses    int64               `json:"responses,omitempty"`
+}
+
+// AlertIncidentNode names a node in an incident's detail. The name is the one it had then.
+type AlertIncidentNode struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// Empty reports whether there is nothing to store.
+func (d AlertIncidentDetail) Empty() bool {
+	return len(d.IngressNodes) == 0 && d.Host == "" && d.Reason == "" && d.Responses == 0
 }
 
 // AlertSilence suppresses outbound notifications for matching alert incidents while rules
