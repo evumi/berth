@@ -45,8 +45,11 @@ type DomainDNSChecker struct {
 }
 
 // Targets lists the A/AAAA values that reach an ingress: every ingress node regardless of its
-// current status (an offline ingress is still in DNS and comes back), all of its addresses,
-// and the extra addresses.
+// connection (an ingress that dropped off is still in DNS and comes back), all of its
+// addresses, and the extra addresses. A node an admin took out of service is not one: once
+// its offline move is done no route uses it, and automatic DNS would otherwise write its
+// address back into every domain until the machine is shut down. Bringing it online makes it
+// a target again.
 func (c DomainDNSChecker) Targets(ctx context.Context) ([]core.DomainDNSRecord, error) {
 	var nodes []core.Node
 	if c.Nodes != nil {
@@ -89,7 +92,7 @@ func (c DomainDNSChecker) Targets(ctx context.Context) ([]core.DomainDNSRecord, 
 		}
 	}
 	for _, n := range nodes {
-		if !n.Ingress {
+		if !n.Ingress || n.OfflineState == core.NodeOfflineDone {
 			continue
 		}
 		for _, h := range dnscheck.NodeHosts(n) {
