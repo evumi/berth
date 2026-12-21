@@ -2886,7 +2886,7 @@ function nodeConnectivity(id: string) {
   const drop = (leftMin: number, awaySec: number, reason: string, path: 'mesh' | 'public', clean = false) =>
     ({ left_at: at(leftMin), back_at: at(leftMin - awaySec / 60), away_seconds: awaySec, reason, path, clean })
   const recent = id === 'node_tokyo2'
-    ? [drop(35, 56, 'DeadlineExceeded: missed heartbeats', 'mesh'), drop(190, 41, 'Unavailable: transport is closing', 'mesh'), drop(600, 12, 'agent restart', 'mesh', true), drop(840, 75, 'DeadlineExceeded: missed heartbeats', 'public')]
+    ? [drop(35, 56, 'DeadlineExceeded: missed heartbeats', 'mesh'), drop(190, 41, 'Unavailable: transport is closing', 'mesh'), drop(600, 12, 'agent closed the stream', 'mesh', true), drop(840, 75, 'DeadlineExceeded: missed heartbeats', 'public')]
     : []
   return { window_seconds: 86400, drops: recent.filter((d) => !d.clean).length, recent }
 }

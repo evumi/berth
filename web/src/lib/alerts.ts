@@ -99,6 +99,17 @@ export interface AlertIncident {
   value: number
   threshold: number
   silenced?: boolean
+  /** edge_no_backend only: the ingress nodes that had no backend, the hostname and why. */
+  detail?: AlertIncidentDetail
+}
+
+export interface AlertIncidentDetail {
+  ingress_nodes?: { id: string; name?: string; responses?: number }[]
+  host?: string
+  /** Why the backends were out: connect, timeout, status. */
+  reason?: string
+  /** 503 pages the ingress nodes answered. */
+  responses?: number
 }
 
 export interface AlertSilence {

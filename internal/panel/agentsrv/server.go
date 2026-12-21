@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/url"
@@ -101,6 +102,8 @@ type Server struct {
 	// proved a newer panel exists: this one adopts no node from then on (epoch.go).
 	epoch      *agentpb.PanelEpoch
 	superseded atomic.Bool
+	// stopping: Serve's context ended; the streams that end after it are closed by this panel.
+	stopping atomic.Bool
 
 	volumeMu             sync.Mutex
 	volumes              map[string]*volumeTransfer
@@ -264,6 +267,7 @@ func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
 	go s.Run(ctx)
 	go func() {
 		<-ctx.Done()
+		s.stopping.Store(true) // the streams that end from here on end because the panel does
 		stopped := make(chan struct{})
 		go func() { g.GracefulStop(); close(stopped) }()
 		select {
@@ -525,7 +529,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		return status.Error(codes.Internal, "could not save node")
 	}
 
-	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
+	c := &conn{nodeID: n.ID, version: hello.GetVersion(), stream: stream, done: make(chan struct{}), cancel: cancel,
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), retired: hello.GetPanelEndpointsRetired(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
 		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
@@ -605,14 +609,15 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	tick := time.NewTicker(min(5*time.Second, s.cfg.HeartbeatTimeout/3))
 	defer tick.Stop()
 	var result error
+	clean := false
 loop:
 	for {
 		select {
 		case <-ctx.Done():
-			result = status.Error(codes.Canceled, "connection replaced or closed")
+			result, clean = s.streamEnd(c, stream.Context(), recvErr)
 			break loop
 		case err := <-recvErr:
-			result = err
+			result, clean = s.recvEnd(n.ID, err)
 			break loop
 		case <-tick.C:
 			lastMu.Lock()
@@ -647,17 +652,18 @@ loop:
 		reason := disconnectReason(result)
 		s.putGone(n.ID, goneRecord{at: s.now(), reason: reason, path: ControlPathOf(c.remoteAddr)})
 		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		s.recordDisconnect(rctx, n.ID, reason, ControlPathOf(c.remoteAddr), disconnectLevel(result) == slog.LevelInfo)
+		s.recordDisconnect(rctx, n.ID, reason, ControlPathOf(c.remoteAddr), clean)
 		rcancel()
 		// The fields say whether the stream died quietly (the network: last message long ago, a
 		// transport error) or was closed (the agent restarting, the panel stopping).
-		s.log.Log(ctx, disconnectLevel(result), "node disconnected", "node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),
+		s.log.Log(ctx, disconnectLevel(clean), "node disconnected", "node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),
 			"last_message", quiet.Round(time.Second), "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr)
 	} else {
 		s.log.Info("node stream replaced", "node", n.ID, "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "reason", disconnectReason(result))
 	}
 	life.Unlock()
-	if errors.Is(result, context.Canceled) {
+	// An agent that closed its side gets an orderly end back: it is waiting for it.
+	if errors.Is(result, io.EOF) || errors.Is(result, context.Canceled) {
 		return nil
 	}
 	return result

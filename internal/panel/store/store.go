@@ -338,8 +338,10 @@ type NodeScheduling struct {
 const NodeDisconnectRetention = 30 * 24 * time.Hour
 
 // NodeDisconnect is one time a node's control stream to the panel ended. BackAt is zero while
-// the node is still away. Clean marks an orderly close (the agent restarting or updating, the
-// panel stopping): it is not a link drop and does not count as flapping.
+// the node is still away. Clean marks an orderly close (the agent closed its side before it
+// stopped, the panel closed the stream or is stopping): it is not a link drop and does not
+// count as flapping. A stream that was reset or whose connection went away is not clean,
+// whatever gRPC code it ended with (agentsrv.recvEnd).
 type NodeDisconnect struct {
 	NodeID string
 	LeftAt time.Time

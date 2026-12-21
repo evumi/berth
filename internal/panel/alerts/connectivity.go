@@ -24,7 +24,8 @@ type EdgeOutage struct {
 	NodeID, NodeName               string
 	ServiceID, EnvironmentID, Host string
 	Since, Until                   time.Time
-	Responses                      int64 // 503 pages answered
+	Responses                      int64  // 503 pages answered
+	Reason                         string // why the backends were out: connect, timeout, status
 }
 
 func (o EdgeOutage) lasted(now time.Time) time.Duration {
@@ -72,6 +73,11 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	var worst time.Duration
 	host, count := "", int64(0)
 	pending := false
+	// What the incident keeps: only the outages it is about. The notice below also names
+	// outages that were the service's own or ended a while ago; kept as the record of which
+	// link it was, those would name ingress nodes that were fine.
+	var det store.AlertIncidentDetail
+	var detWorst time.Duration
 	for _, out := range in.edge[t.serviceID+"|"+t.envID] {
 		// Counted from when the service was last seen healthy again: an outage that began
 		// before then has to last the window anew, and one that ended with the service's own
@@ -83,8 +89,19 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		if !out.Until.IsZero() {
 			end = out.Until
 		}
-		if end.Sub(from) >= w {
-			o.firing = o.firing || recent(end.Sub(from), w, out.Until, in.now)
+		if counted := end.Sub(from); counted >= w {
+			if recent(counted, w, out.Until, in.now) {
+				o.firing = true
+				i := slices.IndexFunc(det.IngressNodes, func(n store.AlertIncidentNode) bool { return n.ID == out.NodeID })
+				if i < 0 {
+					det.IngressNodes = append(det.IngressNodes, store.AlertIncidentNode{ID: out.NodeID, Name: out.NodeName})
+					i = len(det.IngressNodes) - 1
+				}
+				det.IngressNodes[i].Responses += out.Responses // a service with several hostnames
+				if counted > detWorst || det.Host == "" {
+					det.Host, det.Reason, detWorst = out.Host, out.Reason, counted
+				}
+			}
 		} else if out.Until.IsZero() {
 			pending = true // still without a backend, not yet for the window
 		}
@@ -133,6 +150,9 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	slices.Sort(nodes)
 	cp := *t
 	cp.nodeName, cp.host, cp.count = strings.Join(nodes, ", "), host, int(count)
+	if len(det.IngressNodes) > 0 {
+		cp.detail = &det
+	}
 	o.t, o.value = &cp, worst.Truncate(time.Second).Seconds()
 	return o
 }
@@ -256,7 +276,9 @@ func (m *Manager) observeNodeLinks(ctx context.Context, rules []store.AlertRule,
 
 // nodeAway is how long the node has been away, or was the last time, in seconds, and whether
 // that reaches the window: away now for at least w, or back for less than the hold after
-// having been away that long.
+// having been away that long. Clean rows count like the others, unlike for node_flapping: a
+// node that was stopped in order is as absent as one whose link dropped, and this rule is
+// about the absence.
 func (m *Manager) nodeAway(n core.Node, rows []store.NodeDisconnect, w time.Duration, now time.Time) (float64, bool) {
 	if n.Status == core.NodeOffline {
 		// Without a stored row the node went away with a previous panel process, which marked

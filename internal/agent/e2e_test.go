@@ -100,6 +100,7 @@ type panelSession struct {
 	stream  agentpb.AgentService_ConnectServer
 	in      chan *agentpb.AgentMessage
 	closeMe chan struct{}
+	ended   chan error // what Recv returned when the agent's side of the stream ended
 }
 
 func (p *fakePanel) sign(csrDER []byte, nodeID string, nb, na time.Duration) ([]byte, error) {
@@ -168,13 +169,14 @@ func (p *fakePanel) Connect(stream agentpb.AgentService_ConnectServer) error {
 		return status.Error(codes.InvalidArgument, "first message must be Hello for this node")
 	}
 	p.hellos <- h
-	s := &panelSession{stream: stream, in: make(chan *agentpb.AgentMessage, 1000), closeMe: make(chan struct{})}
+	s := &panelSession{stream: stream, in: make(chan *agentpb.AgentMessage, 1000), closeMe: make(chan struct{}), ended: make(chan error, 1)}
 	p.sessions <- s
 	errc := make(chan error, 1)
 	go func() {
 		for {
 			m, err := stream.Recv()
 			if err != nil {
+				s.ended <- err
 				errc <- err
 				return
 			}
@@ -283,6 +285,63 @@ func TestEnrollPinning(t *testing.T) {
 	}
 	if err := Enroll(ctx, addr, "join-123", fp, dir, "h1"); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("re-enroll: %v", err)
+	}
+}
+
+// An agent that stops closes its side of the control stream and waits for the panel to end it.
+// A cancelled stream reaches the panel as a reset, which it cannot tell from a connection that
+// dropped: every restart and update would be recorded as a link drop.
+func TestStoppingAgentClosesItsStream(t *testing.T) {
+	ca := newTestCA(t)
+	p := &fakePanel{
+		t: t, ca: ca, lifetime: [2]time.Duration{-time.Minute, 30 * 24 * time.Hour},
+		hellos: make(chan *agentpb.Hello, 10), sessions: make(chan *panelSession, 10),
+	}
+	addr := startPanel(t, p)
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := Enroll(ctx, addr, "join-123", fingerprint(ca.cert.Raw), dir, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			PanelAddr: addr, DataDir: dir, Version: "test",
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+			HeartbeatInterval: 50 * time.Millisecond,
+			ReconnectMin:      20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond,
+		}, Deps{Runtime: &fakeRuntime{events: make(chan *agentpb.ContainerEvent, 1)}, Builder: fakeBuilder{}})
+	}()
+	var s *panelSession
+	select {
+	case s = <-p.sessions:
+	case err := <-done:
+		t.Fatalf("Run returned: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no session")
+	}
+	stopped := time.Now()
+	cancel()
+	select {
+	case err := <-s.ended:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("the panel saw the stream end with %v, want io.EOF (a half-close)", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stream did not end")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	// The panel answered at once: the agent did not sit out the whole wait.
+	if d := time.Since(stopped); d > goodbyeWait {
+		t.Fatalf("stopping took %s", d)
 	}
 }
 

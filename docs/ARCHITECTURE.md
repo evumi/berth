@@ -7113,15 +7113,25 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
 - **Connectivity.** agentsrv stores every end of a node's control stream in
   `node_disconnects` (migration 0123: when it left, when it came back, why, and whether the
   close was orderly), because the log line and the in-memory record do not outlive the
-  journal or the next connect. `node_offline` and `node_flapping` (platform admins' org) read
+  journal or the next connect. gRPC does not say which it was: a stream the agent reset, a
+  connection that was reset or timed out and a context the panel cancelled all end the
+  handler with `Canceled`. So an agent that stops (shutdown, restart, self-update) half-closes
+  its stream and waits up to two seconds for the panel to end it (`agent.openStream`), and
+  the panel (`agentsrv.recvEnd`) takes as orderly only that half-close, a stream it replaced
+  or closed itself, its own shutdown, and a stream that ends within a minute of the agent
+  answering an `UpdateAgent` command that restarts it (an older agent resets its stream when
+  it restarts; the note is used once and dropped when the node is back). Everything else is
+  a drop, a stream the panel cancelled over a stuck send included. `node_offline` and `node_flapping` (platform admins' org) read
   that history, so a drop shorter than the evaluation interval, or one that spans a panel
-  restart, still counts. The ingress edge keeps, per host, the periods in which its pool had
+  restart, still counts; `node_flapping` counts drops only, `node_offline` every absence. The ingress edge keeps, per host, the periods in which its pool had
   backends but none it could use and reports them in `Heartbeat.edge.backend_outages`
   (ongoing ones and those that ended in the last ten minutes; periods less than a minute
   apart are one outage). `edge_no_backend` fires on them for services the panel sees as
   healthy: runtime health checks run on the instance's own node and cannot see a mesh link
   that is down between it and an ingress node. The same reports are on the service's
-  environment status (`ingress_outages`).
+  environment status (`ingress_outages`). The incident keeps which ingress nodes it was, the
+  hostname and the reason (`alert_incidents.detail`, migration 0124): the status lists only
+  ongoing outages and a notice is read once, and which link it was is the question afterwards.
 - **State machine.** Per (kind, target) an incident row goes firing → resolved; a partial
   unique index allows one firing incident per target. A firing notice is sent only after the
   row is stored, a resolution notice when the condition clears, and a reminder after

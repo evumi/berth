@@ -233,7 +233,7 @@ func edgeOutages(src interface {
 		out := make([]alerts.EdgeOutage, 0, len(reported))
 		for _, o := range reported {
 			out = append(out, alerts.EdgeOutage{NodeID: o.NodeID, NodeName: names[o.NodeID], ServiceID: o.ServiceID,
-				EnvironmentID: o.EnvironmentID, Host: o.Host, Since: o.Since, Until: o.Until, Responses: o.Responses})
+				EnvironmentID: o.EnvironmentID, Host: o.Host, Since: o.Since, Until: o.Until, Responses: o.Responses, Reason: o.Reason})
 		}
 		return out
 	}

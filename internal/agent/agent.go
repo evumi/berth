@@ -59,7 +59,10 @@ func init() { configuredOtelGRPCPort.Store(defaultOtelGRPCPort) }
 func SetOtelGRPCPort(port int) { configuredOtelGRPCPort.Store(int32(port)) }
 
 type agent struct {
-	cfg  Config
+	cfg Config
+	// stop is closed when the agent stops (Run's context); nil in tests that build an agent
+	// by hand, which never stops.
+	stop <-chan struct{}
 	log  *slog.Logger
 	rt   Runtime
 	id   *identityHolder
@@ -354,6 +357,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	go panelMove.resume(context.WithoutCancel(ctx))
 	a := &agent{
 		cfg:       cfg,
+		stop:      ctx.Done(),
 		log:       cfg.Logger.With("node_id", ident.NodeID),
 		rt:        rt,
 		id:        holder,
@@ -758,8 +762,15 @@ type stream struct {
 // Commands it receives are dispatched like on any other stream; their results go to the
 // agent's current session (the panel matches results by request id, not by stream).
 func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClient, addr string) (*stream, error) {
-	sctx, cancel := context.WithCancel(ctx)
-	st, err := client.Connect(sctx)
+	sctx, sdone := context.WithCancel(ctx)
+	// The gRPC stream has a context of its own, ended after sctx (below): an agent that stops
+	// closes its side first, and cancelling the stream would reset it instead.
+	gctx, gcancel := context.WithCancel(context.WithoutCancel(ctx))
+	cancel := func() { sdone(); gcancel() }
+	// Until the goodbye below is in charge the two end together: opening the stream and
+	// sending Hello must stay interruptible.
+	early := context.AfterFunc(sctx, gcancel)
+	st, err := client.Connect(gctx)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("connect: %w", err)
@@ -779,9 +790,37 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 	errc := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(2)
+	sent := make(chan struct{}) // the sender is gone: nothing else writes to the stream
+	// Not stopped in time: sctx ended during setup and the stream is already reset, which the
+	// goroutine below then only repeats.
+	early()
+	go func() {
+		<-sctx.Done()
+		// The agent itself is stopping (a restart, an update, a shutdown): say so. The panel
+		// reads the half-close as an orderly end and ends the stream; a reset looks to it like
+		// a dropped connection. Any other end of sctx (a failed stream, a takeover) has
+		// nothing to announce and resets the stream at once, as a send stuck on a dead
+		// connection needs.
+		if a.stopping() {
+			t := time.NewTimer(goodbyeWait)
+			select {
+			case <-sent: // CloseSend must not run beside Send
+				if st.CloseSend() == nil {
+					select {
+					case <-r.done:
+					case <-t.C:
+					}
+				}
+			case <-t.C:
+			}
+			t.Stop()
+		}
+		gcancel()
+	}()
 	// the only goroutine that calls st.Send after Hello
 	go func() {
 		defer wg.Done()
+		defer close(sent)
 		for {
 			select {
 			case <-sctx.Done():
@@ -838,6 +877,9 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 				a.log.Debug("panel adopted the stream", "panel", addr, "remote", ack.GetRemoteAddr(), "path", ack.GetPath())
 				continue
 			}
+			if sctx.Err() != nil {
+				continue // leaving: nothing new is started; the panel sends it to the next stream
+			}
 			// The registry's resend of a command in flight can beat the HelloAck to this stream;
 			// its result must not go to the old stream the panel already cancelled.
 			r.adopt.Do(func() { a.setSess(s, nil) })
@@ -845,6 +887,21 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 		}
 	}()
 	return r, nil
+}
+
+// goodbyeWait bounds a stopping agent's goodbye: its sender leaving, then the panel ending the
+// stream it half-closed.
+const goodbyeWait = 2 * time.Second
+
+// stopping reports whether the agent as a whole is ending (Run's context), as opposed to one
+// stream or session of it.
+func (a *agent) stopping() bool {
+	select {
+	case <-a.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 // setSess makes s the session results and heartbeats go to; a nil s clears it only when cur

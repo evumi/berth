@@ -79,6 +79,8 @@ type Incident struct {
 	Value         float64    `json:"value"`
 	Threshold     float64    `json:"threshold"`
 	Silenced      bool       `json:"silenced"`
+	// Detail: edge_no_backend only, the ingress nodes, hostname and reason. Absent otherwise.
+	Detail *store.AlertIncidentDetail `json:"detail,omitempty"`
 }
 
 func incidentView(i store.AlertIncident) Incident {
@@ -88,6 +90,10 @@ func incidentView(i store.AlertIncident) Incident {
 	if !i.ResolvedAt.IsZero() {
 		r := i.ResolvedAt
 		v.ResolvedAt = &r
+	}
+	if !i.Detail.Empty() {
+		d := i.Detail
+		v.Detail = &d
 	}
 	return v
 }

@@ -250,6 +250,17 @@ func TestAlertIncidents(t *testing.T) {
 	if len(page) != 1 || page[0].ID != first.ID {
 		t.Fatalf("page %+v", page)
 	}
+	// The detail is stored with the incident and replaced on every write; most kinds have none.
+	if !page[0].Detail.Empty() {
+		t.Fatalf("detail of an incident without one: %+v", page[0].Detail)
+	}
+	dup.Detail = store.AlertIncidentDetail{IngressNodes: []store.AlertIncidentNode{{ID: "nod_1", Name: "us-west-1"}}, Host: "a.example.com", Reason: "connect", Responses: 7}
+	must(t, os.PutAlertIncident(ctx, dup))
+	open, err = os.OpenAlertIncidents(ctx)
+	must(t, err)
+	if d := open[0].Detail; len(d.IngressNodes) != 1 || d.IngressNodes[0] != dup.Detail.IngressNodes[0] || d.Host != "a.example.com" || d.Reason != "connect" || d.Responses != 7 {
+		t.Fatalf("stored detail %+v", d)
+	}
 	// Retention drops resolved incidents only.
 	must(t, db.System().PruneAlertData(ctx, time.Time{}, base.Add(2*time.Hour)))
 	all, err = os.AlertIncidents(ctx, store.AlertIncidentFilter{})
