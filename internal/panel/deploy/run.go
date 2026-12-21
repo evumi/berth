@@ -80,6 +80,7 @@ type run struct {
 	volPin    string          // node recorded as holding the volumes (store.VolumeNode)
 	volGen    int             // active Blue-Green volume generation (store.VolumeGeneration)
 	owner     *volumeOwner    // the service whose volumes this one mounts (shared_volumes.go)
+	lockNoted bool            // noteVolumeLocks ran
 	stopped   map[string]bool // old instance ids already stopped
 	prepared  map[string]bool // nodes with network (and image) ready
 	routed    bool
@@ -1551,6 +1552,7 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 		// appSpec would name a volume of this service instead of the owner's.
 		return nil, errors.New("the owner of the service's shared volume was not resolved; deploy again")
 	}
+	r.noteVolumeLocks(ctx, node)
 	return r.startInstance(ctx, node, env, r.appSpec())
 }
 

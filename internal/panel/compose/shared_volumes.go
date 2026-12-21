@@ -98,8 +98,8 @@ func shareVolumes(order []*Planned, named map[string]map[string]bool) ([]Warning
 		if len(vols) > 1 {
 			what, it = "volumes "+strings.Join(vols, ", ")+" are", "them"
 		}
-		warns = append(warns, Warning{Service: order[owner].ComposeName, Key: "volumes", Message: fmt.Sprintf("%s shared: %s owns %s and %s mount%s %s; they run on %s's node, one replica each",
-			what, order[owner].ComposeName, it, composeNames(order, followers), plural(len(followers)), it, order[owner].ComposeName)})
+		warns = append(warns, Warning{Service: order[owner].ComposeName, Key: "volumes", Message: fmt.Sprintf("%s shared: %s owns %s and %s mount%s %s; they run on %s's node, one replica each; %s",
+			what, order[owner].ComposeName, it, composeNames(order, followers), plural(len(followers)), it, order[owner].ComposeName, core.SharedVolumeLocks)})
 	}
 	return warns, probs
 }

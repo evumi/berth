@@ -389,3 +389,61 @@ func TestSharedVolumeFollowerHandlesRemovedOwnerNode(t *testing.T) {
 		}
 	})
 }
+
+// On a gVisor node file locks stay inside each service's sandbox, so a deployment warns, once,
+// naming the services that hold the volume in this environment: the owner's first deployment
+// has none yet, a follower names the owner and the followers already running. A node without
+// gVisor shares the host's locks and says nothing, and so does a pair that shares no volume.
+func TestSharedVolumeLockNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gv    bool
+		share bool
+	}{
+		{"gVisor node, shared", true, true},
+		{"no gVisor, shared", false, true},
+		{"gVisor node, not shared", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			// node1 has gVisor, node2 does not: leave room on one of them only.
+			full := "node2"
+			if !tc.gv {
+				full = "node1"
+			}
+			shrinkNode(t, e, full, func(n *core.Node) { n.MemoryMB = 100 })
+			follower := func(name string) func(*core.Service) {
+				return func(s *core.Service) {
+					sharingFollower(s)
+					s.Name = name
+					if !tc.share {
+						s.Volumes = nil
+					}
+				}
+			}
+			e.service("svc_web", sharingOwner)
+			e.service("svc_worker", follower("worker"))
+			e.service("svc_cron", follower("cron"))
+			var deps []string
+			for _, svc := range []string{"svc_web", "svc_worker", "svc_cron", "svc_web"} {
+				d := e.queue(svc, nil)
+				e.wait(d.ID, core.DeployLive)
+				deps = append(deps, d.ID)
+			}
+			if got := e.instances(deps[0])[0].NodeID; (got == "node1") != tc.gv {
+				t.Fatalf("owner placed on %s", got)
+			}
+			// Per deployment: the services named, "" for no warning.
+			for i, with := range []string{"", "web", "web, worker", "worker, cron"} {
+				if !tc.gv || !tc.share {
+					with = ""
+				}
+				evs := e.events(deps[i])
+				line := "Warning: volume uploads is shared with " + with + "; " + core.SharedVolumeLocks + "."
+				if n := strings.Count(evs, "file locks"); with == "" && n != 0 || with != "" && (n != 1 || !strings.Contains(evs, line)) {
+					t.Fatalf("deployment %d: want shared with %q, %d lock warnings:\n%s", i, with, n, evs)
+				}
+			}
+		})
+	}
+}
