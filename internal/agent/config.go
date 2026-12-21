@@ -55,6 +55,7 @@ type Config struct {
 	// P1 multi-node.
 	DockerCertsDir    string        // where the panel registry's CA is trusted; default: the engine's certs.d (/etc/docker/certs.d, /etc/containers/certs.d)
 	MeshCheckInterval time.Duration // mesh IP / DERP-only check, default 60s
+	MeshPeerInterval  time.Duration // mesh peer watcher sampling period, default 10s
 	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md). MeshProbeInitial is the
 	// wait before the first switch attempt of a session, MeshProbeMin/Max bound the backoff
 	// between failed attempts, MeshPreferGrace is how long a ready public address waits for the
@@ -198,6 +199,9 @@ func (c *Config) defaults() {
 	}
 	if c.MeshCheckInterval <= 0 {
 		c.MeshCheckInterval = time.Minute
+	}
+	if c.MeshPeerInterval <= 0 {
+		c.MeshPeerInterval = 10 * time.Second
 	}
 	if c.MeshProbeInitial <= 0 {
 		c.MeshProbeInitial = 5 * time.Second

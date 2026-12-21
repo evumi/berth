@@ -225,13 +225,13 @@ func TestUnannouncedStreamEndIsADrop(t *testing.T) {
 		{"connection reset", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			_ = raw.SetLinger(0) // RST: what a middlebox or a TCP user timeout leaves
 			_ = raw.Close()
-		}, false, "Unavailable: connection lost or stream reset by the agent"},
+		}, false, "Unavailable: connection lost or stream reset"},
 		{"connection closed", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			_ = raw.Close()
-		}, false, "Unavailable: connection lost or stream reset by the agent"},
-		{"stream reset by the agent", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
+		}, false, "Unavailable: connection lost or stream reset"},
+		{"stream reset", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			a.cancel()
-		}, false, "Unavailable: connection lost or stream reset by the agent"},
+		}, false, "Unavailable: connection lost or stream reset"},
 		{"stream reset after an update command", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			answerUpdate(t, h, e, a, "v2")
 			a.cancel()
@@ -239,7 +239,7 @@ func TestUnannouncedStreamEndIsADrop(t *testing.T) {
 		{"stream reset after an update to the version it runs", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			answerUpdate(t, h, e, a, "test") // only the builder is replaced: no restart follows
 			a.cancel()
-		}, false, "Unavailable: connection lost or stream reset by the agent"},
+		}, false, "Unavailable: connection lost or stream reset"},
 		{"disconnected by the panel", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			h.srv.Registry().Disconnect(e.id)
 		}, true, "Canceled: connection replaced or closed"},

@@ -233,12 +233,12 @@ func TestProbeNoAnswerNeedsThresholdButNotReadyIsImmediate(t *testing.T) {
 	waitFor(t, "healthy", func() bool { return r.Status()[0].Healthy })
 	b := r.backends[0]
 	for i := 1; i < dialFailureThreshold; i++ {
-		r.noteUnreachable(context.Background(), b)
+		r.noteUnreachable(context.Background(), b, reasonConnect, 0)
 		if !r.Status()[0].Healthy {
 			t.Fatalf("unhealthy after %d unanswered probes", i)
 		}
 	}
-	r.noteUnreachable(context.Background(), b)
+	r.noteUnreachable(context.Background(), b, reasonConnect, 0)
 	if r.Status()[0].Healthy {
 		t.Fatalf("still healthy after %d unanswered probes", dialFailureThreshold)
 	}

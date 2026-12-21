@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -38,6 +39,7 @@ import (
 	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/tcpstat"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"google.golang.org/grpc"
@@ -64,6 +66,8 @@ type agent struct {
 	// by hand, which never stops.
 	stop <-chan struct{}
 	log  *slog.Logger
+	// tcp samples the panel connections' kernel state; nil in tests that build an agent by hand.
+	tcp  *tcpstat.Tracker
 	rt   Runtime
 	id   *identityHolder
 	disp *dispatcher
@@ -71,6 +75,7 @@ type agent struct {
 	// routers scrapes Traefik router request counts on ingress nodes (nil elsewhere).
 	routers *routerMetrics
 	mesh    *meshNode
+	peers   meshPeers // the mesh peers' paths and traffic (meshpeers.go)
 	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
 	envProxies  EnvProxies
 	geo         *geoplugin.Manager
@@ -359,6 +364,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		cfg:       cfg,
 		stop:      ctx.Done(),
 		log:       cfg.Logger.With("node_id", ident.NodeID),
+		tcp:       tcpstat.NewTracker(cfg.Logger.With("node_id", ident.NodeID), tcpstat.Options{}),
 		rt:        rt,
 		id:        holder,
 		node:      &nodeMetrics{procRoot: "/proc", diskPath: cfg.DataDir},
@@ -566,7 +572,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		// The mesh control address is verified strictly: the certificate must cover it.
 		strict := addr == endpoints.meshAddr()
 		return append([]grpc.DialOption{
-			grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(addr), strict))),
+			grpc.WithTransportCredentials(a.tcp.Credentials(credentials.NewTLS(holder.clientTLS(hostOnly(addr), strict)), func(net.Conn) string { return addr })),
 			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 			// An editable app's build request carries its files (up to 8 MiB); gRPC's default is 4 MiB.
 			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16 << 20)),
@@ -604,6 +610,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	go func() { defer wg.Done(); a.eventsLoop(ctx) }()
 	go func() { defer wg.Done(); a.renewLoop(ctx, conns.current) }()
 	go func() { defer wg.Done(); a.sweepLoop(ctx) }()
+	wg.Go(func() { a.tcp.Run(ctx) })
+	wg.Go(func() { a.peers.loop(ctx, a.log, a.cfg.MeshPeerInterval, a.meshPeerStatus) })
 	if proxyLoop != nil {
 		wg.Go(func() { ; proxyLoop.Run(ctx, 30*time.Second) })
 	}
@@ -655,7 +663,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			if probe {
 				// In the background: probing (up to its budget) never delays the next dial.
 				snap := down
-				go a.logOutageProbe(ctx, snap, slices.Clone(addrs))
+				go a.logOutageProbe(ctx, snap, slices.Clone(addrs), a.peers.summary())
 			}
 			if !sleepCtx(ctx, delay) {
 				return nil
@@ -690,8 +698,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			idx = i // the session may have moved to the mesh address
 		}
 		idx = nextPanelAddr(len(addrs), idx, lasted)
-		a.log.Warn("panel stream ended, reconnecting", "panel", addr, "path", a.pathOf(addr), "err", err, "in", delay.Round(time.Millisecond),
-			"lasted", lasted.Round(time.Second), "adopted", adopted.Load())
+		a.log.Warn("panel stream ended, reconnecting", append([]any{"panel", addr, "path", a.pathOf(addr), "err", err, "in", delay.Round(time.Millisecond),
+			"lasted", lasted.Round(time.Second), "adopted", adopted.Load()}, a.tcp.Attrs(addr)...)...)
 		// A stream the panel never adopted does not end the outage: it goes on, with this error.
 		if adopted.Load() || lasted > time.Minute || !down.active() {
 			down.begin(time.Now(), err)

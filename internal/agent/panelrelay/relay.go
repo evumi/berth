@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/atomicfile"
@@ -86,6 +88,12 @@ type backend struct {
 	origin       string // scheme://host:port
 	healthy      bool   // guarded by Relay.mu; only a successful readiness probe sets it true
 	dialFailures int    // consecutive failures to reach it while healthy; guarded by Relay.mu
+
+	// The streak that takes a backend out, for the log: when and why the first failure of
+	// the current streak happened, and (once it is out) when it went down. Guarded by Relay.mu.
+	firstFail   time.Time
+	firstReason string
+	downSince   time.Time
 }
 
 // BackendStatus is one backend and whether requests may go to it now.
@@ -368,13 +376,13 @@ func (r *Relay) probe(ctx context.Context, b *backend, healthPath string) {
 	t := time.NewTicker(r.cfg.ProbeInterval)
 	defer t.Stop()
 	for {
-		switch ok, answered := r.checkHealth(ctx, b.origin+healthPath); {
+		switch ok, answered, reason, took := r.checkHealth(ctx, b.origin+healthPath); {
 		case ok:
 			r.setHealth(ctx, b, true)
 		case answered:
 			r.setHealth(ctx, b, false)
 		default:
-			r.noteUnreachable(ctx, b)
+			r.noteUnreachable(ctx, b, reason, took)
 		}
 		select {
 		case <-ctx.Done():
@@ -384,20 +392,54 @@ func (r *Relay) probe(ctx context.Context, b *backend, healthPath string) {
 	}
 }
 
+// Probe failure reasons, from how far the probe got.
+const (
+	reasonConnect  = "connect"  // no TCP connection: timeout, no route or unreachable
+	reasonRefused  = "refused"  // the host answered the SYN with a reset
+	reasonResponse = "response" // connected, but no answer in time
+	reasonReset    = "reset"    // the connection was reset
+	reasonError    = "error"    // anything else
+	reasonDial     = "dial"     // a proxied request's dial failed (no probe detail)
+)
+
+// classifyProbeError names why a probe got no answer. connected is whether a TCP connection
+// was established before the failure.
+func classifyProbeError(err error, connected bool) string {
+	var ne net.Error
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return reasonRefused
+	case errors.Is(err, syscall.ECONNRESET):
+		return reasonReset
+	case !connected:
+		return reasonConnect
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
+		return reasonResponse
+	default:
+		return reasonError
+	}
+}
+
 // checkHealth reports whether the panel answered 200 (ready) and whether it answered at all:
-// 503 means it is draining or a standby, no answer means it could not be reached.
-func (r *Relay) checkHealth(ctx context.Context, target string) (ok, answered bool) {
+// 503 means it is draining or a standby, no answer means it could not be reached. For no
+// answer, reason says how far the probe got and took how long it ran.
+func (r *Relay) checkHealth(ctx context.Context, target string) (ok, answered bool, reason string, took time.Duration) {
+	start := time.Now()
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return false, false
+		return false, false, reasonError, time.Since(start)
 	}
 	resp, err := r.probeClient.Do(req)
 	if err != nil {
-		return false, false
+		return false, false, classifyProbeError(err, connected.Load()), time.Since(start)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK, true
+	return resp.StatusCode == http.StatusOK, true, "", time.Since(start)
 }
 
 // setHealth applies an explicit readiness answer. A ready answer also forgets the backend's
@@ -419,7 +461,12 @@ func (r *Relay) setHealth(ctx context.Context, b *backend, ok bool) {
 	}
 	b.healthy = ok
 	originChanged := r.syncActiveLocked()
-	r.log.Info("panel relay: backend health changed", "backend", b.origin, "healthy", ok)
+	attrs := []any{"backend", b.origin, "healthy", ok}
+	if ok && !b.downSince.IsZero() {
+		attrs = append(attrs, "down", time.Since(b.downSince).Round(time.Millisecond))
+		b.downSince = time.Time{}
+	}
+	r.log.Info("panel relay: backend health changed", attrs...)
 	if ok {
 		r.notifyLocked()
 	}
@@ -430,13 +477,13 @@ func (r *Relay) setHealth(ctx context.Context, b *backend, ok bool) {
 }
 
 // noteUnreachable counts a probe that got no answer; see unreachableLocked.
-func (r *Relay) noteUnreachable(ctx context.Context, b *backend) {
+func (r *Relay) noteUnreachable(ctx context.Context, b *backend, reason string, took time.Duration) {
 	r.mu.Lock()
 	if ctx.Err() != nil {
 		r.mu.Unlock()
 		return
 	}
-	originChanged := r.unreachableLocked(b)
+	originChanged := r.unreachableLocked(b, reason, took)
 	r.mu.Unlock()
 	if originChanged {
 		r.closeIdle()
@@ -449,7 +496,7 @@ func (r *Relay) noteDialFailure(origin string) {
 	originChanged := false
 	for _, b := range r.backends {
 		if b.origin == origin {
-			if r.unreachableLocked(b) {
+			if r.unreachableLocked(b, reasonDial, 0) {
 				originChanged = true
 			}
 		}
@@ -477,21 +524,31 @@ func (r *Relay) noteDialSuccess(origin string) {
 
 // unreachableLocked takes a healthy backend out of rotation once dialFailureThreshold
 // consecutive attempts failed to reach it; the probes bring it back.
-func (r *Relay) unreachableLocked(b *backend) bool {
+func (r *Relay) unreachableLocked(b *backend, reason string, took time.Duration) bool {
 	if !b.healthy {
 		b.dialFailures = 0
 		return r.syncActiveLocked()
 	}
+	if b.dialFailures == 0 {
+		// When the failed attempt began: the closest this node gets to when the path broke.
+		b.firstFail, b.firstReason = time.Now().Add(-took), reason
+	}
 	b.dialFailures++
 	if b.dialFailures < dialFailureThreshold {
 		r.syncActiveLocked()
-		r.log.Info("panel relay: backend did not answer", "backend", b.origin, "failures", b.dialFailures)
+		attrs := []any{"backend", b.origin, "failures", b.dialFailures, "reason", reason}
+		if took > 0 {
+			attrs = append(attrs, "took", took.Round(time.Millisecond))
+		}
+		r.log.Info("panel relay: backend did not answer", attrs...)
 		return false
 	}
 	b.healthy = false
 	b.dialFailures = 0
+	b.downSince = b.firstFail
 	originChanged := r.syncActiveLocked()
-	r.log.Warn("panel relay: backend unreachable", "backend", b.origin)
+	r.log.Warn("panel relay: backend unreachable", "backend", b.origin, "reason", reason,
+		"first_failure", b.firstFail.UTC().Format(time.RFC3339Nano), "first_reason", b.firstReason)
 	return originChanged
 }
 

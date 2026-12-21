@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -133,6 +134,77 @@ func TestNodeOfflineIgnoresDropsAcrossAPanelRestart(t *testing.T) {
 	expect(t, got, "node.unreachable/firing")
 	if got[0].Node != "sg-1" {
 		t.Fatalf("event %+v", got[0])
+	}
+}
+
+// A link drops; the agent's fallback stream gets through the TLS handshake and the Hello, so
+// the panel counts the node back, and the kernel aborts that stream ten seconds later because
+// nothing reaches the agent. Then the mesh path returns. One 44 s absence, stored as 4 s + 29 s.
+func TestNodeOfflineAcrossABriefReturn(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOnline, LastSeen: w.clk.Now()})
+	expect(t, w.eval())
+	w.drop("nod_kr", 45*time.Second, 4*time.Second, false)
+	w.drop("nod_kr", 30*time.Second, 29*time.Second, false)
+	got := w.eval()
+	expect(t, got, "node.unreachable/firing")
+	if got[0].Value != 44 {
+		t.Fatalf("value %v, want 44", got[0].Value)
+	}
+}
+
+// While the second drop is still on, the absence is counted from the first one.
+func TestNodeOfflineWhileAwayAfterABriefReturn(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	w.node(core.Node{ID: "nod_kr", Name: "seoul-1", Status: core.NodeOffline, LastSeen: w.clk.Now()})
+	w.drop("nod_kr", 35*time.Second, 4*time.Second, false)
+	w.drop("nod_kr", 20*time.Second, 0, false)
+	got := w.eval()
+	expect(t, got, "node.unreachable/firing")
+	if got[0].Value != 35 {
+		t.Fatalf("value %v, want 35", got[0].Value)
+	}
+}
+
+func TestAbsencesJoinOnlyBriefReturnsBeforeADrop(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	row := func(left, back time.Duration, clean bool) store.NodeDisconnect {
+		d := store.NodeDisconnect{NodeID: "n", LeftAt: t0.Add(left), Clean: clean}
+		if back > 0 {
+			d.BackAt = t0.Add(back)
+		}
+		return d
+	}
+	s := time.Second
+	for _, tc := range []struct {
+		name string
+		rows []store.NodeDisconnect
+		want [][2]time.Duration // left, back (0: still away)
+	}{
+		{"brief return, then a drop", []store.NodeDisconnect{row(0, 4*s, false), row(15*s, 44*s, false)}, [][2]time.Duration{{0, 44 * s}}},
+		{"rows out of order", []store.NodeDisconnect{row(15*s, 44*s, false), row(0, 4*s, false)}, [][2]time.Duration{{0, 44 * s}}},
+		{"still away after a brief return", []store.NodeDisconnect{row(0, 4*s, false), row(15*s, 0, false)}, [][2]time.Duration{{0, 0}}},
+		{"back for a minute", []store.NodeDisconnect{row(0, 4*s, false), row(64*s, 90*s, false)}, [][2]time.Duration{{0, 4 * s}, {64 * s, 90 * s}}},
+		{"an orderly restart after a brief return", []store.NodeDisconnect{row(0, 4*s, false), row(15*s, 20*s, true)}, [][2]time.Duration{{0, 4 * s}, {15 * s, 20 * s}}},
+		{"three in a row", []store.NodeDisconnect{row(0, 5*s, false), row(20*s, 30*s, false), row(50*s, 55*s, false)}, [][2]time.Duration{{0, 55 * s}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := absences(tc.rows)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d periods %+v, want %d", len(got), got, len(tc.want))
+			}
+			for i, g := range got {
+				wantBack := time.Time{}
+				if tc.want[i][1] > 0 {
+					wantBack = t0.Add(tc.want[i][1])
+				}
+				if !g.LeftAt.Equal(t0.Add(tc.want[i][0])) || !g.BackAt.Equal(wantBack) {
+					t.Fatalf("period %d %v..%v, want %v..%v", i, g.LeftAt, g.BackAt, t0.Add(tc.want[i][0]), wantBack)
+				}
+			}
+		})
 	}
 }
 
@@ -311,6 +383,65 @@ func TestEdgeNoBackendIncidentLeavesOutOtherOutages(t *testing.T) {
 	if d := *l[0].Detail; len(d.IngressNodes) != 1 || d.IngressNodes[0] != (store.AlertIncidentNode{ID: "nod_sg", Name: "sg-1", Responses: 3}) ||
 		d.Host != "evumi.example.com" || d.Reason != "connect" || d.Responses != 3 {
 		t.Fatalf("detail %+v", d)
+	}
+}
+
+// The link drops twice within ten minutes. The ingress still reports the first outage while
+// the second fires: the second incident must carry its own length, hostname and 503 count,
+// not the first one's.
+func TestEdgeNoBackendLeavesOutAnEarlierIncidentsOutage(t *testing.T) {
+	w := newWorld(t)
+	w.clk.Add(10 * time.Minute)
+	expect(t, w.eval())
+	t0 := w.clk.Now()
+	round := func(edge ...EdgeOutage) []notify.Event { // the evaluator looks every 30 s
+		w.clk.Add(30 * time.Second)
+		w.edge = edge
+		return w.eval()
+	}
+	round()
+	round()
+	first := EdgeOutage{NodeID: "nod_us", NodeName: "us-west-1", ServiceID: w.service, EnvironmentID: w.prod,
+		Host: "old.example.com", Since: t0.Add(30 * time.Second), Until: t0.Add(72 * time.Second), Responses: 7, Reason: "connect"}
+	got := round(first)
+	expect(t, got, "service.edge_no_backend/firing")
+	if got[0].Value != 42 || got[0].Hostname != "old.example.com" || got[0].Count != 7 {
+		t.Fatalf("first incident %+v", got[0])
+	}
+	resolved := false
+	for w.clk.Now().Before(t0.Add(510 * time.Second)) {
+		for _, e := range round(first) {
+			resolved = resolved || e.State == "resolved"
+			if e.State == "resolved" && (e.Value != 42 || e.Hostname != "old.example.com") {
+				t.Fatalf("first incident resolved %+v", e)
+			}
+		}
+	}
+	if !resolved {
+		t.Fatal("the first incident never resolved")
+	}
+	w.clk.Add(30 * time.Second)
+	second := EdgeOutage{NodeID: "nod_us", NodeName: "us-west-1", ServiceID: w.service, EnvironmentID: w.prod,
+		Host: "new.example.com", Since: w.clk.since(35 * time.Second), Reason: "connect"}
+	w.edge = []EdgeOutage{second, first} // the first ended 468 s ago, still reported
+	got = w.eval()
+	expect(t, got, "service.edge_no_backend/firing")
+	if got[0].Value != 35 || got[0].Hostname != "new.example.com" || got[0].Count != 0 {
+		t.Fatalf("second incident %+v", got[0])
+	}
+	l, err := w.m.Incidents(context.Background(), w.org, "firing", 10, time.Time{}, "")
+	must(t, err)
+	if len(l) != 1 || l[0].Value != 35 || l[0].Detail == nil || l[0].Detail.Host != "new.example.com" || l[0].Detail.Responses != 0 {
+		t.Fatalf("incidents %+v", l)
+	}
+	// Back again: the resolved notice still says how long the second one lasted.
+	second.Until = second.Since.Add(50 * time.Second)
+	for w.clk.Now().Before(second.Until.Add(recoveryHold + time.Minute)) {
+		for _, e := range round(second, first) {
+			if e.State == "resolved" && (e.Value != 50 || e.Hostname != "new.example.com") {
+				t.Fatalf("second incident resolved %+v", e)
+			}
+		}
 	}
 }
 

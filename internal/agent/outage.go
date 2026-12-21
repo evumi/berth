@@ -213,8 +213,10 @@ func (a *agent) restoredLogger(ctx context.Context, down outage, addr string, ad
 }
 
 // logOutageProbe writes one diagnostics record for a failed dial round. The TCP probes and
-// tailscaled's status run at the same time, so the record matches its round.
-func (a *agent) logOutageProbe(ctx context.Context, o outage, addrs []string) {
+// tailscaled's status run at the same time, so the record matches its round. peers is the mesh
+// peer watcher's summary line (meshPeers.summary), taken by the caller: it shows whether this
+// node still exchanged traffic with third nodes while the panel was unreachable.
+func (a *agent) logOutageProbe(ctx context.Context, o outage, addrs []string, peers string) {
 	var mp *meshProbe
 	var meshIP string
 	var relayed bool
@@ -241,6 +243,10 @@ func (a *agent) logOutageProbe(ctx context.Context, o outage, addrs []string) {
 		if mp != nil {
 			attrs = append(attrs, "tailscale", mp)
 		}
+		if peers == "" {
+			peers = "none sampled yet"
+		}
+		attrs = append(attrs, "peers", peers)
 	}
 	a.log.Warn("panel unreachable: diagnostics", attrs...)
 }
