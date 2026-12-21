@@ -15,6 +15,7 @@ type fakeInnerDrainer struct {
 	drained    []string
 	offlined   []string
 	onlined    []string
+	migrated   []string // service:toNode
 }
 
 func (f *fakeInnerDrainer) DrainNode(_ context.Context, nodeID string) (deploy.DrainReport, error) {
@@ -37,6 +38,11 @@ func (f *fakeInnerDrainer) BringNodeOnline(_ context.Context, nodeID string) err
 
 func (f *fakeInnerDrainer) NodeOfflineReport(nodeID string) (deploy.OfflineReport, bool) {
 	return deploy.OfflineReport{NodeID: nodeID, State: core.NodeOfflineMoving}, true
+}
+
+func (f *fakeInnerDrainer) MigrateService(_ context.Context, _, serviceID, _, toNode, _ string) (*core.ServiceMigration, error) {
+	f.migrated = append(f.migrated, serviceID+":"+toNode)
+	return &core.ServiceMigration{ID: "smg_1", ServiceID: serviceID, ToNodeID: toNode}, nil
 }
 
 type fakeSandboxDrainer struct {
@@ -80,6 +86,23 @@ func TestSandboxDrainerTakeNodeOfflineAndDrain(t *testing.T) {
 	}
 	if rep, ok := d.NodeOfflineReport("nod_1"); !ok || rep.NodeID != "nod_1" {
 		t.Fatalf("NodeOfflineReport = (%+v, %v)", rep, ok)
+	}
+}
+
+// The API reaches service migration through Deps.NodeOffline, which is this wrapper, by type
+// assertion (internal/panel/api/service_migrations.go). Without the forward it answered 503.
+func TestSandboxDrainerMigratesServices(t *testing.T) {
+	inner := &fakeInnerDrainer{}
+	var nodeOffline any = sandboxDrainer{inner: inner, sandboxes: &fakeSandboxDrainer{}}
+	mig, ok := nodeOffline.(interface {
+		MigrateService(ctx context.Context, orgID, serviceID, envID, toNode, by string) (*core.ServiceMigration, error)
+	})
+	if !ok {
+		t.Fatal("the node-offline dependency cannot migrate services")
+	}
+	m, err := mig.MigrateService(context.Background(), "org_1", "svc_1", "env_1", "nod_2", "usr_1")
+	if err != nil || m.ToNodeID != "nod_2" || len(inner.migrated) != 1 || inner.migrated[0] != "svc_1:nod_2" {
+		t.Fatalf("MigrateService = (%+v, %v), inner %v", m, err, inner.migrated)
 	}
 }
 
