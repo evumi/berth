@@ -7123,7 +7123,8 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   it restarts; the note is used once and dropped when the node is back). Everything else is
   a drop, a stream the panel cancelled over a stuck send included. `node_offline` and `node_flapping` (platform admins' org) read
   that history, so a drop shorter than the evaluation interval, or one that spans a panel
-  restart, still counts; `node_flapping` counts drops only, `node_offline` every absence. The ingress edge keeps, per host, the periods in which its pool had
+  restart, still counts; `node_flapping` counts drops only, `node_offline` every absence, a
+  return of under a minute that ends in another drop included in the absence. The ingress edge keeps, per host, the periods in which its pool had
   backends but none it could use and reports them in `Heartbeat.edge.backend_outages`
   (ongoing ones and those that ended in the last ten minutes; periods less than a minute
   apart are one outage). `edge_no_backend` fires on them for services the panel sees as

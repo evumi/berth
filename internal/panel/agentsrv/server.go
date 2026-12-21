@@ -23,6 +23,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/tcpstat"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -70,6 +71,7 @@ type Server struct {
 	agentpb.UnimplementedAgentServiceServer
 
 	cfg  Config
+	tcp  *tcpstat.Tracker // kernel view of the agents' TCP connections, for drop diagnostics
 	st   store.Store
 	ca   *CA
 	reg  *Registry
@@ -186,7 +188,7 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, sans: sans, now: time.Now, removed: map[string]bool{}, volumeReauth: volumeReauthInterval}
+	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, tcp: tcpstat.NewTracker(cfg.Logger, tcpstat.Options{}), sans: sans, now: time.Now, removed: map[string]bool{}, volumeReauth: volumeReauthInterval}
 	if cfg.Epoch > 0 {
 		if s.epoch, err = ca.SignEpoch(cfg.Epoch); err != nil {
 			return nil, fmt.Errorf("sign the panel epoch: %w", err)
@@ -249,7 +251,8 @@ func (s *Server) TLSConfig() *tls.Config {
 // GRPCServer returns a gRPC server with TLS credentials and both services registered.
 func (s *Server) GRPCServer(opts ...grpc.ServerOption) *grpc.Server {
 	opts = append([]grpc.ServerOption{
-		grpc.Creds(credentials.NewTLS(s.TLSConfig())),
+		// Keyed by the remote address, which is what peerAddr reports for the stream.
+		grpc.Creds(s.tcp.Credentials(credentials.NewTLS(s.TLSConfig()), func(c net.Conn) string { return c.RemoteAddr().String() })),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 		grpc.MaxRecvMsgSize(16 << 20),
@@ -265,6 +268,7 @@ func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
 	s.MarkAllOffline(ctx)
 	g := s.GRPCServer()
 	go s.Run(ctx)
+	go s.tcp.Run(ctx)
 	go func() {
 		<-ctx.Done()
 		s.stopping.Store(true) // the streams that end from here on end because the panel does
@@ -656,8 +660,10 @@ loop:
 		rcancel()
 		// The fields say whether the stream died quietly (the network: last message long ago, a
 		// transport error) or was closed (the agent restarting, the panel stopping).
-		s.log.Log(ctx, disconnectLevel(clean), "node disconnected", "node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),
-			"last_message", quiet.Round(time.Second), "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr)
+		attrs := append([]any{"node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),
+			"last_message", quiet.Round(time.Second), "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr},
+			s.tcp.Attrs(c.remoteAddr)...)
+		s.log.Log(ctx, disconnectLevel(clean), "node disconnected", attrs...)
 	} else {
 		s.log.Info("node stream replaced", "node", n.ID, "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "reason", disconnectReason(result))
 	}

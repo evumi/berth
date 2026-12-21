@@ -222,7 +222,7 @@ func TestLogOutageProbeSkipsRetired(t *testing.T) {
 	logs := &syncBuffer{}
 	ep := &panelEndpoints{retired: []string{"127.0.0.1:1"}}
 	a := &agent{log: slog.New(slog.NewTextHandler(logs, nil)), endpoints: ep, conns: &panelConns{conns: map[string]*grpc.ClientConn{}}}
-	a.logOutageProbe(context.Background(), outage{start: time.Now()}, []string{"127.0.0.1:1", "127.0.0.1:2"})
+	a.logOutageProbe(context.Background(), outage{start: time.Now()}, []string{"127.0.0.1:1", "127.0.0.1:2"}, "")
 	out := logs.String()
 	if strings.Contains(out, "127.0.0.1:1.") || !strings.Contains(out, "127.0.0.1:2.tcp") {
 		t.Fatalf("probe record:\n%s", out)

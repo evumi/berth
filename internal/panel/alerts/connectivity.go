@@ -63,22 +63,21 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		_, failing := in.unhealthy[i.ID]
 		return i.State == core.InstanceHealthy && i.HealthReason == "" && !failing
 	})
-	healthySince, fired := m.edgeHealth(t.key, healthy, in.now)
+	healthySince, fired, episode := m.edgeHealth(t.key, healthy, in.now)
 	if !healthy {
 		o.unknown = true
 		return o
 	}
 	w := window(r)
-	var nodes, ids []string
-	var worst time.Duration
-	host, count := "", int64(0)
+	outages := in.edge[t.serviceID+"|"+t.envID]
 	pending := false
 	// What the incident keeps: only the outages it is about. The notice below also names
-	// outages that were the service's own or ended a while ago; kept as the record of which
-	// link it was, those would name ingress nodes that were fine.
+	// outages that were the service's own; kept as the record of which link it was, those
+	// would name ingress nodes that were fine.
 	var det store.AlertIncidentDetail
 	var detWorst time.Duration
-	for _, out := range in.edge[t.serviceID+"|"+t.envID] {
+	var began time.Time // the earliest start of an outage this round fires on
+	for _, out := range outages {
 		// Counted from when the service was last seen healthy again: an outage that began
 		// before then has to last the window anew, and one that ended with the service's own
 		// recovery never does.
@@ -101,9 +100,27 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 				if counted > detWorst || det.Host == "" {
 					det.Host, det.Reason, detWorst = out.Host, out.Reason, counted
 				}
+				if began.IsZero() || out.Since.Before(began) {
+					began = out.Since
+				}
 			}
 		} else if out.Until.IsZero() {
 			pending = true // still without a backend, not yet for the window
+		}
+	}
+	// The incident is about the outages from its first one on. An ingress reports an ended
+	// outage for ten minutes, so when a link drops twice in that time the first drop is still
+	// listed: it belongs to the previous incident and must not lend this one its length,
+	// hostname, 503 count or ingress nodes.
+	if o.firing && (episode.IsZero() || began.Before(episode)) {
+		episode = began
+	}
+	var nodes, ids []string
+	var worst time.Duration
+	host, count := "", int64(0)
+	for _, out := range outages {
+		if !episode.IsZero() && !out.Until.IsZero() && out.Until.Before(episode) {
+			continue
 		}
 		// What the ingress saw, whoever's outage it was: the notices name it.
 		d := out.lasted(in.now)
@@ -128,7 +145,7 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	}
 	switch {
 	case o.firing:
-		m.edgeFired(t.key, ids)
+		m.edgeFired(t.key, ids, episode)
 	case pending:
 		// Neither news nor a recovery: an open incident (the service was restarted while the
 		// ingress still cannot reach it) stays as it is until the window has passed again.
@@ -142,7 +159,7 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 			o.unknown = true
 			return o
 		}
-		m.edgeFired(t.key, nil)
+		m.edgeFired(t.key, nil, time.Time{})
 	}
 	if len(nodes) == 0 {
 		return o
@@ -158,11 +175,12 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 }
 
 // edgeHealth notes whether the panel sees the target as healthy this round. It returns since
-// when it has been (zero: as far back as this process knows) and the ingress nodes whose
-// outages the target's incident was last firing on. A target that was not evaluated for a
-// while (it had no live instance, so it was no target at all) was down until now. Right
-// after a panel start nothing is known: an outage that spans the restart counts in full.
-func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) (healthySince time.Time, fired []string) {
+// when it has been (zero: as far back as this process knows), the ingress nodes whose
+// outages the target's incident was last firing on and when the first of those outages began.
+// A target that was not evaluated for a while (it had no live instance, so it was no target
+// at all) was down until now. Right after a panel start nothing is known: an outage that spans
+// the restart counts in full.
+func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) (healthySince time.Time, fired []string, episode time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st, seen := m.edgeSeen[key]
@@ -183,25 +201,28 @@ func (m *Manager) edgeHealth(key string, healthy bool, now time.Time) (healthySi
 			}
 		}
 	}
-	return st.healthySince, st.fired
+	return st.healthySince, st.fired, st.episode
 }
 
-// edgeFired remembers the ingress nodes the target's incident is firing on (nil: none).
-func (m *Manager) edgeFired(key string, ids []string) {
+// edgeFired remembers the ingress nodes the target's incident is firing on (nil: none) and
+// when its first outage began (zero: no incident).
+func (m *Manager) edgeFired(key string, ids []string, episode time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.edgeSeen[key]
-	st.fired = ids
+	st.fired, st.episode = ids, episode
 	m.edgeSeen[key] = st
 }
 
 // edgeTarget is what the evaluator remembers of a service target between rounds
 // (Manager.edgeSeen): when it was last evaluated, whether the panel saw it down then, since
-// when it has been healthy, and the ingress nodes its incident was last firing on.
+// when it has been healthy, the ingress nodes its incident was last firing on and when the
+// first outage of that incident began.
 type edgeTarget struct {
 	at, healthySince time.Time
 	down             bool
 	fired            []string
+	episode          time.Time
 }
 
 // observeNodeLinks evaluates node_offline and node_flapping from the stored disconnect history
@@ -224,7 +245,7 @@ func (m *Manager) observeNodeLinks(ctx context.Context, rules []store.AlertRule,
 		t := &target{key: "node:" + n.ID, name: name, nodeID: n.ID}
 		wt := watch{n: n, t: t, offline: resolve(rules, KindNodeOffline, t), flap: resolve(rules, KindNodeFlapping, t)}
 		if wt.offline != nil && wt.offline.Enabled {
-			lookback = max(lookback, window(wt.offline)+recoveryHold)
+			lookback = max(lookback, window(wt.offline)+recoveryHold+briefReturn)
 		}
 		if wt.flap != nil && wt.flap.Enabled {
 			lookback = max(lookback, window(wt.flap))
@@ -274,35 +295,68 @@ func (m *Manager) observeNodeLinks(ctx context.Context, rules []store.AlertRule,
 	return out
 }
 
+// briefReturn: a node that was back for less than this and then dropped again was not back.
+// On a lossy link the TLS handshake and the Hello of a new stream can get through while
+// nothing reaches the agent afterwards: the panel registers the stream, the kernel aborts it
+// about ten seconds later (TCP_USER_TIMEOUT, from the gRPC keepalive timeout), and one
+// absence would otherwise be stored as two short ones, neither reaching the window. The agent
+// ends its own outage the same way: not on a stream the panel never adopted, and not on one
+// shorter than a minute (internal/agent/agent.go).
+const briefReturn = time.Minute
+
+// absences joins a node's disconnect rows (in any order) into periods away: a drop that
+// follows a return shorter than briefReturn extends the previous period. An orderly close
+// (an agent restart) after a short return stays a period of its own.
+func absences(rows []store.NodeDisconnect) []store.NodeDisconnect {
+	rows = slices.Clone(rows)
+	slices.SortFunc(rows, func(a, b store.NodeDisconnect) int { return a.LeftAt.Compare(b.LeftAt) })
+	var out []store.NodeDisconnect
+	for _, d := range rows {
+		if n := len(out); n > 0 {
+			prev := &out[n-1]
+			if !prev.BackAt.IsZero() && !d.Clean && d.LeftAt.Sub(prev.BackAt) < briefReturn {
+				if d.BackAt.IsZero() || d.BackAt.After(prev.BackAt) {
+					prev.BackAt = d.BackAt
+				}
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 // nodeAway is how long the node has been away, or was the last time, in seconds, and whether
 // that reaches the window: away now for at least w, or back for less than the hold after
 // having been away that long. Clean rows count like the others, unlike for node_flapping: a
 // node that was stopped in order is as absent as one whose link dropped, and this rule is
-// about the absence.
+// about the absence. A return shorter than briefReturn does not end an absence (absences).
 func (m *Manager) nodeAway(n core.Node, rows []store.NodeDisconnect, w time.Duration, now time.Time) (float64, bool) {
+	started := m.started.UTC()
 	if n.Status == core.NodeOffline {
 		// Without a stored row the node went away with a previous panel process, which marked
 		// nothing: count from this process's start, so the nodes that reconnect after a panel
 		// restart are not reported as gone.
 		since := n.LastSeen
-		for _, d := range rows {
+		for _, d := range absences(rows) {
 			if d.BackAt.IsZero() {
 				since = d.LeftAt
 			}
 		}
 		// Also with a stored row: a panel that stops cleanly ends every stream first and
 		// records each, and how long it then took to come back is not the nodes' absence.
-		if since.Before(m.started.UTC()) {
-			since = m.started.UTC()
+		if since.Before(started) {
+			since = started
 		}
 		away := now.Sub(since)
 		return away.Truncate(time.Second).Seconds(), away >= w
 	}
+	// A drop that began before this process did spans a panel restart: the node could not
+	// have come back sooner, whatever it was doing.
+	rows = slices.DeleteFunc(slices.Clone(rows), func(d store.NodeDisconnect) bool { return d.LeftAt.Before(started) })
 	var longest time.Duration
-	for _, d := range rows {
-		// A drop that began before this process did spans a panel restart: the node could not
-		// have come back sooner, whatever it was doing.
-		if d.BackAt.IsZero() || d.LeftAt.Before(m.started.UTC()) {
+	for _, d := range absences(rows) {
+		if d.BackAt.IsZero() {
 			continue
 		}
 		if recent(d.Away(now), w, d.BackAt, now) {

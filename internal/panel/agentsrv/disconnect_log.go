@@ -56,7 +56,7 @@ func (s *Server) recordReturn(ctx context.Context, nodeID string, at time.Time) 
 	}
 }
 
-// How a control stream ended. gRPC reports a stream the agent reset, a connection that went
+// How a control stream ended. gRPC reports a stream the peer reset, a connection that went
 // away and a context this panel cancelled all as Canceled, and only the last is known to be in
 // order. An agent that stops half-closes its stream first, which arrives as io.EOF; a Canceled
 // that is none of the cases below is therefore a drop, whatever the code suggests.
@@ -64,7 +64,7 @@ var (
 	errReplaced = status.Error(codes.Canceled, "connection replaced or closed")
 	errStopping = status.Error(codes.Canceled, "panel stopping")
 	errUpdating = status.Error(codes.Canceled, "agent restarting for an update")
-	errLost     = status.Error(codes.Unavailable, "connection lost or stream reset by the agent")
+	errLost     = status.Error(codes.Unavailable, "connection lost or stream reset")
 	errStuck    = status.Error(codes.Unavailable, "a send to the agent timed out")
 )
 

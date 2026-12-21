@@ -80,7 +80,7 @@ func TestHealthRedirectCannotMakeDrainingPanelReady(t *testing.T) {
 	}))
 	defer p.Close()
 	r := New(Config{})
-	if ok, answered := r.checkHealth(context.Background(), p.URL+testHealth); ok || !answered {
+	if ok, answered, _, _ := r.checkHealth(context.Background(), p.URL+testHealth); ok || !answered {
 		t.Fatalf("redirect: ok=%v answered=%v; it is an explicit not-ready answer", ok, answered)
 	}
 }

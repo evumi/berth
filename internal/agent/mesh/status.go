@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Peer is the part of `tailscale status --json` (ipnstate.PeerStatus) the agent reads.
@@ -19,6 +20,13 @@ type Peer struct {
 	CurAddr      string   `json:"CurAddr"` // direct ip:port, empty when relayed or idle
 	Relay        string   `json:"Relay"`   // home DERP region code
 	Online       bool     `json:"Online"`
+
+	// Traffic counters and handshake of the WireGuard peer; they reset when tailscaled
+	// restarts or the peer's key changes.
+	RxBytes       int64     `json:"RxBytes"`
+	TxBytes       int64     `json:"TxBytes"`
+	LastHandshake time.Time `json:"LastHandshake"` // zero ("0001-01-01T00:00:00Z") when none
+	Active        bool      `json:"Active"`
 }
 
 // IPv4 returns the peer's tailnet IPv4.

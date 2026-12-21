@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // scriptExec answers tailscale subcommands from a table.
@@ -91,5 +92,33 @@ func TestJoinHostname(t *testing.T) {
 	}
 	if err := j.Join(context.Background(), &Request{LoginServer: "https://hs", AuthKey: "k", Hostname: "--evil"}); err == nil {
 		t.Fatal("bad hostname accepted")
+	}
+}
+
+func TestStatusDecodesPeerTraffic(t *testing.T) {
+	const js = `{
+  "BackendState": "Running",
+  "Self": {"HostName": "berth-node-a", "TailscaleIPs": ["100.64.0.5"]},
+  "Peer": {
+    "nodekey:aaa": {"HostName": "berth-node-b", "TailscaleIPs": ["100.64.0.1"], "CurAddr": "198.51.100.4:41641",
+      "Online": true, "Active": true, "RxBytes": 123456, "TxBytes": 7890,
+      "LastHandshake": "2026-12-20T10:15:30.123456789Z"},
+    "nodekey:bbb": {"HostName": "berth-node-c", "TailscaleIPs": ["100.64.0.2"], "Relay": "berth",
+      "Online": true, "Active": false, "RxBytes": 0, "TxBytes": 0,
+      "LastHandshake": "0001-01-01T00:00:00Z"}
+  }
+}`
+	j := &Joiner{Exec: &scriptExec{status: js}}
+	st, err := j.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, c := st.Peer["nodekey:aaa"], st.Peer["nodekey:bbb"]
+	if b.RxBytes != 123456 || b.TxBytes != 7890 || !b.Active || b.LastHandshake.IsZero() ||
+		b.LastHandshake.UTC().Format(time.RFC3339) != "2026-12-20T10:15:30Z" {
+		t.Fatalf("peer b: %+v", b)
+	}
+	if c.RxBytes != 0 || c.TxBytes != 0 || c.Active || !c.LastHandshake.IsZero() {
+		t.Fatalf("peer c: %+v", c)
 	}
 }

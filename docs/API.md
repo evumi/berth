@@ -1869,7 +1869,7 @@ Answer: `{collected_at, state, started_at?, finished_at?, restart_count, exit_co
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/nodes` | admin: list of nodes. Each carries `connectivity: {window_seconds, drops, away_since?, recent: [{left_at, back_at?, away_seconds, reason, path, clean}]}`: `drops` counts the unclean disconnects of the node's control connection in the last `window_seconds` (86400), `away_since` is set while the node is away, and `recent` lists the disconnects of the last 7 days, newest first, at most 20. `clean` marks an orderly close, which is not counted: the agent closed its side of the stream before it stopped (`reason: "agent closed the stream"`), the panel closed or replaced the stream, the panel is stopping, or the stream ended within a minute of the agent answering an update command that restarts it (older agents do not close their side). Every other end is a drop, including a connection that was reset or lost without a transport error (`Unavailable: connection lost or stream reset by the agent`), a send to the agent that timed out, and missed heartbeats; `path` is `mesh` or `public`. History is kept 30 days |
+| GET | `/nodes` | admin: list of nodes. Each carries `connectivity: {window_seconds, drops, away_since?, recent: [{left_at, back_at?, away_seconds, reason, path, clean}]}`: `drops` counts the unclean disconnects of the node's control connection in the last `window_seconds` (86400), `away_since` is set while the node is away, and `recent` lists the disconnects of the last 7 days, newest first, at most 20. `clean` marks an orderly close, which is not counted: the agent closed its side of the stream before it stopped (`reason: "agent closed the stream"`), the panel closed or replaced the stream, the panel is stopping, or the stream ended within a minute of the agent answering an update command that restarts it (older agents do not close their side). Every other end is a drop, including a connection that was reset or lost without a transport error (`Unavailable: connection lost or stream reset`), a send to the agent that timed out, and missed heartbeats; `path` is `mesh` or `public`. History is kept 30 days |
 | GET | `/nodes/{node}/metrics?since=` | admin: `{points: [node memory], resolution_seconds, tier}` oldest first; `since` (RFC 3339) defaults to 1 h ago and is clamped to `1095` days (3 years) back, auto-routing across `1m` hot, `1h` hot rollup, and `1d` warm yearly shards (`used_mb_max`, `workloads_mb_max` populated on rollup tiers); 422 `field: since` when it does not parse, 404 for an unknown node |
 | GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
@@ -3285,13 +3285,18 @@ and ended between two evaluations. `node_flapping` counts the drops stored in th
 connectivity history (`GET /nodes`, `connectivity`); orderly closes (an agent restart or
 update, the panel stopping) do not count, and nodes taken out of service, ephemeral nodes and
 nodes that never connected are not watched. `node_offline` counts every absence, an orderly one
-too: a node that is away is away, whatever the reason. `edge_no_backend` reads what the ingress nodes'
+too: a node that is away is away, whatever the reason. A return shorter than a minute that ends in
+another drop does not end the absence: on a lossy link a stream can register and be aborted
+about ten seconds later without ever reaching the agent, and the two drops are one absence
+(`value` spans both). `edge_no_backend` reads what the ingress nodes'
 edge reports (`ingress_outages` on the service's environment status): it is the case the
 `health_check` rule cannot see, because that check runs on the container's own node. Only the part
 of an outage during which the panel saw the service healthy counts: the rest is the service's
 own (a crash and its restart, a deployment swapping containers). While the service is down, or
 an ingress node the open incident was firing on is not connected, the incident is neither
-opened nor resolved. Incidents of `node_offline` and `edge_no_backend`
+opened nor resolved. Its `value`, hostname and 503 count come from the outages since its first
+one: an ingress keeps reporting an ended outage for ten minutes, and an earlier incident's
+outage is not part of this one. Incidents of `node_offline` and `edge_no_backend`
 stay open for two minutes after the condition ended, so a link that comes and goes sends one
 notice pair rather than one per blip, and their resolved notice carries how long it lasted.
 
