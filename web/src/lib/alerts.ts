@@ -104,7 +104,7 @@ export interface AlertIncident {
 }
 
 export interface AlertIncidentDetail {
-  ingress_nodes?: { id: string; name?: string }[]
+  ingress_nodes?: { id: string; name?: string; responses?: number }[]
   host?: string
   /** Why the backends were out: connect, timeout, status. */
   reason?: string

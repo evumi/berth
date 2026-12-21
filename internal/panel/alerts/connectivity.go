@@ -24,7 +24,7 @@ type EdgeOutage struct {
 	NodeID, NodeName               string
 	ServiceID, EnvironmentID, Host string
 	Since, Until                   time.Time
-	Responses                      int64 // 503 pages answered
+	Responses                      int64  // 503 pages answered
 	Reason                         string // why the backends were out: connect, timeout, status
 }
 
@@ -70,10 +70,14 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	}
 	w := window(r)
 	var nodes, ids []string
-	var seen []store.AlertIncidentNode
 	var worst time.Duration
-	host, reason, count := "", "", int64(0)
+	host, count := "", int64(0)
 	pending := false
+	// What the incident keeps: only the outages it is about. The notice below also names
+	// outages that were the service's own or ended a while ago; kept as the record of which
+	// link it was, those would name ingress nodes that were fine.
+	var det store.AlertIncidentDetail
+	var detWorst time.Duration
 	for _, out := range in.edge[t.serviceID+"|"+t.envID] {
 		// Counted from when the service was last seen healthy again: an outage that began
 		// before then has to last the window anew, and one that ended with the service's own
@@ -85,8 +89,19 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		if !out.Until.IsZero() {
 			end = out.Until
 		}
-		if end.Sub(from) >= w {
-			o.firing = o.firing || recent(end.Sub(from), w, out.Until, in.now)
+		if counted := end.Sub(from); counted >= w {
+			if recent(counted, w, out.Until, in.now) {
+				o.firing = true
+				i := slices.IndexFunc(det.IngressNodes, func(n store.AlertIncidentNode) bool { return n.ID == out.NodeID })
+				if i < 0 {
+					det.IngressNodes = append(det.IngressNodes, store.AlertIncidentNode{ID: out.NodeID, Name: out.NodeName})
+					i = len(det.IngressNodes) - 1
+				}
+				det.IngressNodes[i].Responses += out.Responses // a service with several hostnames
+				if counted > detWorst || det.Host == "" {
+					det.Host, det.Reason, detWorst = out.Host, out.Reason, counted
+				}
+			}
 		} else if out.Until.IsZero() {
 			pending = true // still without a backend, not yet for the window
 		}
@@ -104,10 +119,9 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 		}
 		if !slices.Contains(ids, out.NodeID) {
 			ids = append(ids, out.NodeID)
-			seen = append(seen, store.AlertIncidentNode{ID: out.NodeID, Name: out.NodeName})
 		}
 		if d > worst || host == "" {
-			host, reason = out.Host, out.Reason
+			host = out.Host
 		}
 		worst = max(worst, d)
 		count += out.Responses
@@ -136,9 +150,9 @@ func (m *Manager) observeEdge(r *store.AlertRule, t *target, in roundInput) obse
 	slices.Sort(nodes)
 	cp := *t
 	cp.nodeName, cp.host, cp.count = strings.Join(nodes, ", "), host, int(count)
-	// Kept with the incident: the notice names the ingress nodes, and a notice is not where
-	// someone looks a day later to see which link it was.
-	cp.detail = &store.AlertIncidentDetail{IngressNodes: seen, Host: host, Reason: reason, Responses: count}
+	if len(det.IngressNodes) > 0 {
+		cp.detail = &det
+	}
 	o.t, o.value = &cp, worst.Truncate(time.Second).Seconds()
 	return o
 }

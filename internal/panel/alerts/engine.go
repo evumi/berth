@@ -276,11 +276,11 @@ type target struct {
 	projectID, serviceID, envID, nodeID, monID string
 	project, service, env                      string // names for messages
 	preview                                    bool
-	host, monitor                              string // uptime: URL host and monitor name
-	otelAlertScript                            string // optional service.OTel.AlertScript
-	nodeName                                   string // storage member kinds: the member's node; edge_no_backend: the ingress nodes
-	replicas                                   int    // storage amplification: the cluster's copies
-	count                                      int    // edge_no_backend: 503 pages answered
+	host, monitor                              string                     // uptime: URL host and monitor name
+	otelAlertScript                            string                     // optional service.OTel.AlertScript
+	nodeName                                   string                     // storage member kinds: the member's node; edge_no_backend: the ingress nodes
+	replicas                                   int                        // storage amplification: the cluster's copies
+	count                                      int                        // edge_no_backend: 503 pages answered
 	detail                                     *store.AlertIncidentDetail // what the incident keeps of this observation (nil: nothing)
 	instances                                  []core.Instance
 }
@@ -1185,15 +1185,19 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 }
 
 // keepDetail folds what an observation saw into the incident's detail. Ingress nodes add up
-// over the incident's life: one that recovered first is still part of what happened.
+// over the incident's life: one that recovered first is still part of what happened, with the
+// most 503 pages it reported (its count only grows while its outage is reported at all).
 func keepDetail(inc *store.AlertIncident, d *store.AlertIncidentDetail) {
 	if d == nil {
 		return
 	}
 	for _, n := range d.IngressNodes {
-		if !slices.ContainsFunc(inc.Detail.IngressNodes, func(x store.AlertIncidentNode) bool { return x.ID == n.ID }) {
+		i := slices.IndexFunc(inc.Detail.IngressNodes, func(x store.AlertIncidentNode) bool { return x.ID == n.ID })
+		if i < 0 {
 			inc.Detail.IngressNodes = append(inc.Detail.IngressNodes, n)
+			continue
 		}
+		inc.Detail.IngressNodes[i].Responses = max(inc.Detail.IngressNodes[i].Responses, n.Responses)
 	}
 	slices.SortFunc(inc.Detail.IngressNodes, func(a, b store.AlertIncidentNode) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
@@ -1204,7 +1208,10 @@ func keepDetail(inc *store.AlertIncident, d *store.AlertIncidentDetail) {
 	if d.Reason != "" {
 		inc.Detail.Reason = d.Reason
 	}
-	inc.Detail.Responses = max(inc.Detail.Responses, d.Responses)
+	inc.Detail.Responses = 0
+	for _, n := range inc.Detail.IngressNodes {
+		inc.Detail.Responses += n.Responses
+	}
 }
 
 func (m *Manager) close(ctx context.Context, os store.OrgStore, inc *store.AlertIncident, now time.Time, value float64) error {

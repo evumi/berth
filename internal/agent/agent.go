@@ -59,7 +59,7 @@ func init() { configuredOtelGRPCPort.Store(defaultOtelGRPCPort) }
 func SetOtelGRPCPort(port int) { configuredOtelGRPCPort.Store(int32(port)) }
 
 type agent struct {
-	cfg  Config
+	cfg Config
 	// stop is closed when the agent stops (Run's context); nil in tests that build an agent
 	// by hand, which never stops.
 	stop <-chan struct{}
@@ -767,6 +767,9 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 	// closes its side first, and cancelling the stream would reset it instead.
 	gctx, gcancel := context.WithCancel(context.WithoutCancel(ctx))
 	cancel := func() { sdone(); gcancel() }
+	// Until the goodbye below is in charge the two end together: opening the stream and
+	// sending Hello must stay interruptible.
+	early := context.AfterFunc(sctx, gcancel)
 	st, err := client.Connect(gctx)
 	if err != nil {
 		cancel()
@@ -788,6 +791,9 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 	var wg sync.WaitGroup
 	wg.Add(2)
 	sent := make(chan struct{}) // the sender is gone: nothing else writes to the stream
+	// Not stopped in time: sctx ended during setup and the stream is already reset, which the
+	// goroutine below then only repeats.
+	early()
 	go func() {
 		<-sctx.Done()
 		// The agent itself is stopping (a restart, an update, a shutdown): say so. The panel

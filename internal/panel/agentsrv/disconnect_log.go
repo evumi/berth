@@ -65,13 +65,15 @@ var (
 	errStopping = status.Error(codes.Canceled, "panel stopping")
 	errUpdating = status.Error(codes.Canceled, "agent restarting for an update")
 	errLost     = status.Error(codes.Unavailable, "connection lost or stream reset by the agent")
+	errStuck    = status.Error(codes.Unavailable, "a send to the agent timed out")
 )
 
 const (
-	// restartGrace is how long after an UpdateAgent command a stream that ends without a
-	// half-close is still the restart the command asked for: an agent older than the
-	// half-close resets its stream when it stops.
-	restartGrace = 2 * time.Minute
+	// restartGrace is how long after an agent answered an UpdateAgent command a stream that
+	// ends without a half-close is still the restart the command asked for: an agent older
+	// than the half-close resets its stream when it stops. The restart follows the answer by
+	// a second, or by up to half a minute when the agent first hands its dataplane back.
+	restartGrace = time.Minute
 	// recvEndWait bounds the wait for Recv after the stream's context ended. It returns at
 	// once unless the handler of the last message is still running.
 	recvEndWait = 2 * time.Second
@@ -79,9 +81,13 @@ const (
 
 // streamEnd says why a stream whose handler context ended did, and whether that was in order.
 // The stream's own context still running means this panel cancelled it: a newer stream of the
-// node took over, or the node was disconnected here. Otherwise the stream is over and Recv
-// knows how.
-func (s *Server) streamEnd(nodeID string, stream context.Context, recvErr <-chan error) (error, bool) {
+// node took over, the node was disconnected here, or a send to it got stuck (the agent stopped
+// reading, which is a drop). Otherwise the stream is over and Recv knows how.
+func (s *Server) streamEnd(c *conn, stream context.Context, recvErr <-chan error) (error, bool) {
+	nodeID := c.nodeID
+	if c.sendStuck.Load() {
+		return errStuck, false
+	}
 	if stream.Err() == nil {
 		return errReplaced, true
 	}
@@ -104,7 +110,7 @@ func (s *Server) recvEnd(nodeID string, err error) (error, bool) {
 		return errStopping, true
 	case status.Code(err) != codes.Canceled && !errors.Is(err, context.Canceled):
 		return err, false // a transport error names itself
-	case s.reg.restartAsked(nodeID, restartGrace):
+	case s.reg.takeRestart(nodeID):
 		return errUpdating, true
 	}
 	return errLost, false

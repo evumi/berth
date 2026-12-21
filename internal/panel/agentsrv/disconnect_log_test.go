@@ -3,6 +3,7 @@ package agentsrv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -130,6 +131,85 @@ func TestDisconnectsArePersisted(t *testing.T) {
 	}
 }
 
+// answerUpdate sends the node an UpdateAgent command for version and answers it as an agent does.
+func answerUpdate(t *testing.T, h *harness, e *enrolled, a *fakeAgent, version string) {
+	t.Helper()
+	sent := make(chan error, 1)
+	go func() {
+		res, err := h.srv.Registry().Send(context.Background(), e.id, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_UpdateAgent{UpdateAgent: &agentpb.UpdateAgent{Version: version}}})
+		if err == nil && !res.GetOk() {
+			err = errors.New(res.GetError())
+		}
+		sent <- err
+	}()
+	for {
+		m, err := a.stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.GetUpdateAgent() == nil {
+			continue // the HelloAck and the endpoint push come first
+		}
+		if err := a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Result{Result: &agentpb.CommandResult{RequestId: m.GetRequestId(), Ok: true}}}); err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The note that an agent is about to restart is good for one stream end and gone once the node
+// is back: a drop a minute after a quick restart is a drop.
+func TestRestartNoteIsUsedOnce(t *testing.T) {
+	h := newHarness(t, Config{})
+	reg := h.srv.Registry()
+	note := func() {
+		reg.mu.Lock()
+		reg.restarting["n"] = reg.now()
+		reg.mu.Unlock()
+	}
+	note()
+	if !reg.takeRestart("n") || reg.takeRestart("n") {
+		t.Fatal("the note counts once")
+	}
+	note()
+	_, cancel := context.WithCancel(context.Background())
+	reg.register(&conn{nodeID: "n", done: make(chan struct{}), cancel: cancel})
+	if reg.takeRestart("n") {
+		t.Fatal("the node connected again: its next stream end is not that restart")
+	}
+	reg.mu.Lock()
+	reg.restarting["n"] = reg.now().Add(-2 * restartGrace)
+	reg.mu.Unlock()
+	if reg.takeRestart("n") {
+		t.Fatal("a stale note")
+	}
+}
+
+// A stream the panel cancels because a send to the agent got stuck is a drop: the agent stopped
+// reading. The stream's own context is still alive then, like after a replacement.
+func TestStuckSendIsADrop(t *testing.T) {
+	old := sendTimeoutNanos.Swap(int64(20 * time.Millisecond))
+	defer sendTimeoutNanos.Store(old)
+	h := newHarness(t, Config{})
+	live := context.Background()
+	ctx, cancel := context.WithCancel(live)
+	c := &conn{nodeID: "n", stream: blockingStream{ctx: ctx}, done: make(chan struct{}), cancel: cancel}
+	if err := c.send(&agentpb.PanelMessage{RequestId: "r"}); err == nil {
+		t.Fatal("a stuck send reported success")
+	}
+	if err, clean := h.srv.streamEnd(c, live, nil); clean || disconnectReason(err) != "Unavailable: a send to the agent timed out" {
+		t.Fatalf("clean=%v reason=%q", clean, disconnectReason(err))
+	}
+	// A cancel that is not a stuck send is still the panel's own, orderly one.
+	_, cancel2 := context.WithCancel(live)
+	if err, clean := h.srv.streamEnd(&conn{nodeID: "n", cancel: cancel2}, live, nil); !clean || disconnectReason(err) != "Canceled: connection replaced or closed" {
+		t.Fatalf("clean=%v reason=%q", clean, disconnectReason(err))
+	}
+}
+
 // What the panel cannot tell from the gRPC code alone: a stream that was reset and a connection
 // that went away both arrive as Canceled, like a context the panel cancelled itself. Neither was
 // announced, so both are drops; only a half-close, a replacement and the cases the panel knows
@@ -153,10 +233,13 @@ func TestUnannouncedStreamEndIsADrop(t *testing.T) {
 			a.cancel()
 		}, false, "Unavailable: connection lost or stream reset by the agent"},
 		{"stream reset after an update command", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
-			go h.srv.Registry().Send(ctx, e.id, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_UpdateAgent{UpdateAgent: &agentpb.UpdateAgent{}}})
-			waitFor(t, "update command sent", func() bool { return h.srv.Registry().restartAsked(e.id, time.Minute) })
+			answerUpdate(t, h, e, a, "v2")
 			a.cancel()
 		}, true, "Canceled: agent restarting for an update"},
+		{"stream reset after an update to the version it runs", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
+			answerUpdate(t, h, e, a, "test") // only the builder is replaced: no restart follows
+			a.cancel()
+		}, false, "Unavailable: connection lost or stream reset by the agent"},
 		{"disconnected by the panel", func(t *testing.T, h *harness, e *enrolled, a *fakeAgent, raw *net.TCPConn) {
 			h.srv.Registry().Disconnect(e.id)
 		}, true, "Canceled: connection replaced or closed"},

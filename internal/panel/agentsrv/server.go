@@ -529,7 +529,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		return status.Error(codes.Internal, "could not save node")
 	}
 
-	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
+	c := &conn{nodeID: n.ID, version: hello.GetVersion(), stream: stream, done: make(chan struct{}), cancel: cancel,
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), retired: hello.GetPanelEndpointsRetired(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
 		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
@@ -614,7 +614,7 @@ loop:
 	for {
 		select {
 		case <-ctx.Done():
-			result, clean = s.streamEnd(n.ID, stream.Context(), recvErr)
+			result, clean = s.streamEnd(c, stream.Context(), recvErr)
 			break loop
 		case err := <-recvErr:
 			result, clean = s.recvEnd(n.ID, err)

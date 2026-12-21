@@ -143,10 +143,14 @@ type conn struct {
 	sandboxStats map[string]core.SandboxLiveUsage
 	connID       uint64
 	nodeID       string
-	mu           sync.Mutex // grpc streams forbid concurrent Send
-	stream       agentpb.AgentService_ConnectServer
-	done         chan struct{}
-	cancel       context.CancelFunc
+	version      string // the agent's version (Hello)
+	// sendStuck: a send to the agent did not finish in time and the stream was cancelled for
+	// it (send). The agent stopped reading: a drop, though the panel ended the stream.
+	sendStuck atomic.Bool
+	mu        sync.Mutex // grpc streams forbid concurrent Send
+	stream    agentpb.AgentService_ConnectServer
+	done      chan struct{}
+	cancel    context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -246,7 +250,10 @@ func currentSendTimeout() time.Duration {
 func (c *conn) send(m *agentpb.PanelMessage) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := time.AfterFunc(currentSendTimeout(), c.cancel)
+	t := time.AfterFunc(currentSendTimeout(), func() {
+		c.sendStuck.Store(true) // before the cancel: the handler reads it when its context ends
+		c.cancel()
+	})
 	err := c.stream.Send(m)
 	if !t.Stop() && err == nil {
 		err = errors.New("agent stream send timed out")
@@ -265,13 +272,14 @@ type Registry struct {
 	grace time.Duration
 	now   func() time.Time
 
-	mu           sync.Mutex
-	conns        map[string]*conn
-	connSeq      uint64
-	waiters      map[string][]chan struct{} // node -> closed on (re)connect
-	pending      map[string]chan *agentpb.CommandResult
-	// updateSent: when the latest UpdateAgent command went to a node (restartAsked).
-	updateSent   map[string]time.Time
+	mu      sync.Mutex
+	conns   map[string]*conn
+	connSeq uint64
+	waiters map[string][]chan struct{} // node -> closed on (re)connect
+	pending map[string]chan *agentpb.CommandResult
+	// restarting: when a node last answered an UpdateAgent command that makes it restart
+	// (takeRestart); gone once the restart was seen or the node connected again.
+	restarting   map[string]time.Time
 	streams      map[string]map[*subscriber]struct{}
 	heartbeat    map[string]*agentpb.Heartbeat
 	hooks        Hooks
@@ -285,7 +293,7 @@ func newRegistry(st store.Store, log *slog.Logger, grace time.Duration) *Registr
 	r := &Registry{
 		st: st, log: log, grace: grace, now: time.Now,
 		conns: map[string]*conn{}, waiters: map[string][]chan struct{}{},
-		pending: map[string]chan *agentpb.CommandResult{}, updateSent: map[string]time.Time{}, streams: map[string]map[*subscriber]struct{}{},
+		pending: map[string]chan *agentpb.CommandResult{}, restarting: map[string]time.Time{}, streams: map[string]map[*subscriber]struct{}{},
 		heartbeat: map[string]*agentpb.Heartbeat{},
 	}
 	r.metrics = newMetricsAgg(st, log)
@@ -946,11 +954,6 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 				return nil, ErrSandboxesUnsupported
 			}
 		}
-		if cmd.GetUpdateAgent() != nil {
-			r.mu.Lock()
-			r.updateSent[nodeID] = time.Now()
-			r.mu.Unlock()
-		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {
 				return nil, errors.New("database query delivery unknown")
@@ -972,6 +975,14 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		select {
 		case res := <-ch:
+			// The agent restarts a second after this answer, unless it already runs that
+			// version (then only its builder was replaced). One that does not close its stream
+			// first is told from a drop by this note (takeRestart).
+			if u := cmd.GetUpdateAgent(); u != nil && res.GetOk() && u.GetVersion() != c.version {
+				r.mu.Lock()
+				r.restarting[nodeID] = r.now()
+				r.mu.Unlock()
+			}
 			return res, nil
 		case <-ctx.Done():
 			if cmd.GetDatabaseQuery() != nil || cmd.GetRunImport() != nil {
@@ -1073,12 +1084,15 @@ func (r *Registry) Disconnect(nodeID string) {
 	}
 }
 
-// restartAsked reports whether an UpdateAgent command went to the node within the last d.
-func (r *Registry) restartAsked(nodeID string, d time.Duration) bool {
+// takeRestart reports whether the node's stream ending now is the restart an UpdateAgent
+// command asked for: the node answered that command less than restartGrace ago. The note is
+// used up, so a drop after the restart is a drop.
+func (r *Registry) takeRestart(nodeID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	at, ok := r.updateSent[nodeID]
-	return ok && time.Since(at) < d
+	at, ok := r.restarting[nodeID]
+	delete(r.restarting, nodeID)
+	return ok && r.now().Sub(at) < restartGrace
 }
 
 func (r *Registry) register(c *conn) {
@@ -1087,6 +1101,7 @@ func (r *Registry) register(c *conn) {
 	c.connID = r.connSeq
 	old := r.conns[c.nodeID]
 	r.conns[c.nodeID] = c
+	delete(r.restarting, c.nodeID) // it is back: whatever ends this stream is not that restart
 	ws := r.waiters[c.nodeID]
 	delete(r.waiters, c.nodeID)
 	r.mu.Unlock()

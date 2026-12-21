@@ -67,9 +67,10 @@ type AlertIncident struct {
 }
 
 // AlertIncidentDetail is the part of an incident that only its notice used to carry, kept so it
-// can still be read when the notice is gone. edge_no_backend: the ingress nodes that had no
-// backend (every one seen while the incident was open), the hostname, why their backends were
-// out (connect, timeout, status) and the 503 pages they answered.
+// can still be read when the notice is gone. edge_no_backend: the ingress nodes whose outage
+// the incident was open for (not those whose outage was the service's own, or had ended
+// before), the hostname, why their backends were out (connect, timeout, status) and the 503
+// pages they answered, in total and per node.
 type AlertIncidentDetail struct {
 	IngressNodes []AlertIncidentNode `json:"ingress_nodes,omitempty"`
 	Host         string              `json:"host,omitempty"`
@@ -77,10 +78,12 @@ type AlertIncidentDetail struct {
 	Responses    int64               `json:"responses,omitempty"`
 }
 
-// AlertIncidentNode names a node in an incident's detail. The name is the one it had then.
+// AlertIncidentNode names a node in an incident's detail. The name is the one it had then;
+// Responses are the 503 pages it answered (edge_no_backend).
 type AlertIncidentNode struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Responses int64  `json:"responses,omitempty"`
 }
 
 // Empty reports whether there is nothing to store.

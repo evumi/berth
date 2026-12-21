@@ -7107,9 +7107,10 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   handler with `Canceled`. So an agent that stops (shutdown, restart, self-update) half-closes
   its stream and waits up to two seconds for the panel to end it (`agent.openStream`), and
   the panel (`agentsrv.recvEnd`) takes as orderly only that half-close, a stream it replaced
-  or closed itself, its own shutdown, and a stream that ends within two minutes of an
-  `UpdateAgent` command (an older agent resets its stream when it restarts). Everything else
-  is a drop. `node_offline` and `node_flapping` (platform admins' org) read
+  or closed itself, its own shutdown, and a stream that ends within a minute of the agent
+  answering an `UpdateAgent` command that restarts it (an older agent resets its stream when
+  it restarts; the note is used once and dropped when the node is back). Everything else is
+  a drop, a stream the panel cancelled over a stuck send included. `node_offline` and `node_flapping` (platform admins' org) read
   that history, so a drop shorter than the evaluation interval, or one that spans a panel
   restart, still counts; `node_flapping` counts drops only, `node_offline` every absence. The ingress edge keeps, per host, the periods in which its pool had
   backends but none it could use and reports them in `Heartbeat.edge.backend_outages`
