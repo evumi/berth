@@ -261,6 +261,7 @@ type nodeOfflineDrainer interface {
 	TakeNodeOffline(ctx context.Context, nodeID string) error
 	BringNodeOnline(ctx context.Context, nodeID string) error
 	NodeOfflineReport(nodeID string) (deploy.OfflineReport, bool)
+	MigrateService(ctx context.Context, orgID, serviceID, envID, toNode, by string) (*core.ServiceMigration, error)
 }
 
 type sandboxNodeDrainer interface {
@@ -274,9 +275,14 @@ type sandboxDrainer struct {
 	sandboxes sandboxNodeDrainer
 }
 
+// The API finds optional abilities of Deps.NodeOffline by type assertion; a method this
+// wrapper does not forward is a feature that answers 503. Service migration was one.
 var (
 	_ api.NodeDrainer        = sandboxDrainer{}
 	_ api.NodeOfflineManager = sandboxDrainer{}
+	_ interface {
+		MigrateService(ctx context.Context, orgID, serviceID, envID, toNode, by string) (*core.ServiceMigration, error)
+	} = sandboxDrainer{}
 )
 
 func (d sandboxDrainer) DrainNode(ctx context.Context, nodeID string) (deploy.DrainReport, error) {
@@ -302,4 +308,10 @@ func (d sandboxDrainer) BringNodeOnline(ctx context.Context, nodeID string) erro
 
 func (d sandboxDrainer) NodeOfflineReport(nodeID string) (deploy.OfflineReport, bool) {
 	return d.inner.NodeOfflineReport(nodeID)
+}
+
+// MigrateService moves one service with volumes to another node. Sandboxes are untouched: the
+// node stays in service.
+func (d sandboxDrainer) MigrateService(ctx context.Context, orgID, serviceID, envID, toNode, by string) (*core.ServiceMigration, error) {
+	return d.inner.MigrateService(ctx, orgID, serviceID, envID, toNode, by)
 }
