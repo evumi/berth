@@ -26,6 +26,7 @@ const (
 	uncommittedEntryTTL      = 1 * time.Hour
 	defaultCacheSweepEvery   = 15 * time.Minute
 	cacheIndexFilename       = "index.json"
+	maxOpenReservations      = 32 // uncommitted entries per org
 )
 
 type cacheTokenClaims struct {
@@ -46,6 +47,30 @@ type cacheEntry struct {
 	Size           int64     `json:"size"`
 	CreatedAt      time.Time `json:"created_at"`
 	LastAccessedAt time.Time `json:"last_accessed_at,omitempty"`
+
+	declared int64                     // size announced at reserve
+	charge   int64                     // bytes counted against the disk budget
+	uploads  map[*uploadClaim]struct{} // PATCH requests in flight
+}
+
+// uploadClaim is how far into the blob one in-flight upload may write.
+type uploadClaim struct{ end int64 }
+
+// openUsage is what one org holds in uncommitted entries.
+type openUsage struct {
+	bytes   int64
+	entries int
+}
+
+// claimedSize is what an entry counts for: the larger of its declared size and
+// the furthest byte written or about to be written. Overlapping and parallel
+// chunks are therefore counted once.
+func (e *cacheEntry) claimedSize() int64 {
+	n := max(e.declared, e.Size)
+	for u := range e.uploads {
+		n = max(n, u.end)
+	}
+	return n
 }
 
 type cacheIndexFile struct {
@@ -70,6 +95,11 @@ type CacheProxy struct {
 	maxTotalBytes int64
 	seq           atomic.Int64
 	entries       map[int64]*cacheEntry
+
+	// Running account of the entries' charges, guarded by mu. open covers uncommitted ones.
+	used      int64
+	openBytes int64
+	open      map[string]*openUsage
 }
 
 type blobDownloadClaims struct {
@@ -95,6 +125,7 @@ func NewCacheProxy(dir string, signKey []byte, now func() time.Time) (*CacheProx
 		sweepEvery:    defaultCacheSweepEvery,
 		maxTotalBytes: defaultMaxCacheTotalSize,
 		entries:       map[int64]*cacheEntry{},
+		open:          map[string]*openUsage{},
 	}
 	cp.loadIndex()
 	cp.Sweep()
@@ -115,7 +146,7 @@ func (c *CacheProxy) SetMaxTotalBytes(limit int64) {
 	}
 	c.mu.Lock()
 	c.maxTotalBytes = limit
-	evicted := c.evictOverCapLocked()
+	evicted := c.evictLocked(c.maxTotalBytes)
 	c.mu.Unlock()
 	if evicted > 0 {
 		_ = c.saveIndex()
@@ -142,33 +173,30 @@ func (c *CacheProxy) Sweep() (removed int) {
 	now := c.now()
 	c.mu.Lock()
 	dirty := false
-	for id, e := range c.entries {
+	for _, e := range c.entries {
 		if !e.Committed {
 			if now.Sub(e.CreatedAt) >= uncommittedEntryTTL {
-				_ = os.Remove(e.Path)
-				delete(c.entries, id)
+				c.removeLocked(e)
 				removed++
 			}
 			continue
 		}
 		if now.Sub(e.CreatedAt) >= cacheEntryTTL {
-			_ = os.Remove(e.Path)
-			delete(c.entries, id)
+			c.removeLocked(e)
 			removed++
 			dirty = true
 		}
 	}
-	if n := c.evictOverCapLocked(); n > 0 {
+	if n := c.evictLocked(c.maxTotalBytes); n > 0 {
 		removed += n
 		dirty = true
 	}
-	// Clean any orphaned cache-*.bin files not referenced by live entries.
+	// Clean any orphaned cache-*.bin files not referenced by live entries. The
+	// lock stays held so a reservation made meanwhile cannot look orphaned.
 	livePaths := make(map[string]struct{}, len(c.entries))
 	for _, e := range c.entries {
 		livePaths[filepath.Base(e.Path)] = struct{}{}
 	}
-	c.mu.Unlock()
-
 	if dirEntries, err := os.ReadDir(c.dir); err == nil {
 		for _, de := range dirEntries {
 			name := de.Name()
@@ -181,6 +209,8 @@ func (c *CacheProxy) Sweep() (removed int) {
 			}
 		}
 	}
+	c.mu.Unlock()
+
 	if dirty {
 		_ = c.saveIndex()
 	}
@@ -220,6 +250,7 @@ func (c *CacheProxy) loadIndex() {
 			e.LastAccessedAt = e.CreatedAt
 		}
 		c.entries[e.ID] = e
+		c.chargeLocked(e, e.Size) // not shared yet: called only from NewCacheProxy
 	}
 	c.seq.Store(maxID)
 }
@@ -266,20 +297,117 @@ func (c *CacheProxy) saveIndex() error {
 	return os.Rename(tmp, filepath.Join(c.dir, cacheIndexFilename))
 }
 
-func (c *CacheProxy) evictOverCapLocked() int {
-	if c.maxTotalBytes <= 0 {
+// chargeLocked sets what e counts for and keeps the running totals in step.
+func (c *CacheProxy) chargeLocked(e *cacheEntry, n int64) {
+	d := n - e.charge
+	e.charge = n
+	c.used += d
+	if !e.Committed {
+		c.openBytes += d
+		c.openLocked(e.OrgID).bytes += d
+	}
+}
+
+func (c *CacheProxy) openLocked(orgID string) *openUsage {
+	u := c.open[orgID]
+	if u == nil {
+		u = &openUsage{}
+		c.open[orgID] = u
+	}
+	return u
+}
+
+// closeLocked takes e out of the uncommitted totals.
+func (c *CacheProxy) closeLocked(e *cacheEntry) {
+	u := c.openLocked(e.OrgID)
+	c.openBytes -= e.charge
+	u.bytes -= e.charge
+	u.entries--
+	if u.entries <= 0 {
+		delete(c.open, e.OrgID)
+	}
+}
+
+func (c *CacheProxy) removeLocked(e *cacheEntry) {
+	if !e.Committed {
+		c.closeLocked(e)
+	}
+	c.used -= e.charge
+	_ = os.Remove(e.Path)
+	delete(c.entries, e.ID)
+}
+
+// reserveLocked reports whether orgID's uncommitted uploads may grow by n bytes,
+// evicting committed entries to make room. Uncommitted uploads are held to a
+// share of the budget so that they cannot push out everyone else's caches.
+func (c *CacheProxy) reserveLocked(orgID string, n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	// A share never drops below one maximum-size artifact (or the whole budget).
+	floor := min(int64(maxCacheUploadBytes), c.maxTotalBytes)
+	var orgBytes int64
+	if u := c.open[orgID]; u != nil {
+		orgBytes = u.bytes
+	}
+	if c.openBytes+n > max(c.maxTotalBytes/4, floor) || orgBytes+n > max(c.maxTotalBytes/8, floor) {
+		return false
+	}
+	c.evictLocked(c.maxTotalBytes - n)
+	return c.used+n <= c.maxTotalBytes
+}
+
+// claimLocked lets one upload write up to end, charging any growth first.
+func (c *CacheProxy) claimLocked(e *cacheEntry, u *uploadClaim, end int64) bool {
+	if end <= u.end {
+		return true
+	}
+	want := max(e.claimedSize(), end)
+	if !c.reserveLocked(e.OrgID, want-e.charge) {
+		return false
+	}
+	u.end = end
+	if e.uploads == nil {
+		e.uploads = map[*uploadClaim]struct{}{}
+	}
+	e.uploads[u] = struct{}{}
+	c.chargeLocked(e, want)
+	return true
+}
+
+// finishUpload ends one claim. A failed upload's bytes past what others wrote or
+// still claim are cut off the blob and returned to the budget.
+func (c *CacheProxy) finishUpload(e *cacheEntry, u *uploadClaim, f *os.File, end int64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(e.uploads, u)
+	if c.entries[e.ID] != e {
+		return
+	}
+	if ok {
+		e.Size = max(e.Size, end)
+	} else {
+		keep := e.Size
+		for o := range e.uploads {
+			keep = max(keep, o.end)
+		}
+		if st, err := f.Stat(); err == nil && st.Size() > keep {
+			_ = f.Truncate(keep)
+		}
+	}
+	c.chargeLocked(e, e.claimedSize())
+}
+
+// evictLocked drops committed entries until at most target bytes are held.
+func (c *CacheProxy) evictLocked(target int64) int {
+	if c.used <= target {
 		return 0
 	}
-	var total int64
 	committed := make([]*cacheEntry, 0, len(c.entries))
 	for _, e := range c.entries {
 		if e.Committed {
-			total += e.Size
 			committed = append(committed, e)
 		}
-	}
-	if total <= c.maxTotalBytes {
-		return 0
 	}
 	// Evict least-recently-used entries first; tie-break by CreatedAt then ID.
 	sort.Slice(committed, func(i, j int) bool {
@@ -301,12 +429,10 @@ func (c *CacheProxy) evictOverCapLocked() int {
 	})
 	evicted := 0
 	for _, e := range committed {
-		if total <= c.maxTotalBytes {
+		if c.used <= target {
 			break
 		}
-		_ = os.Remove(e.Path)
-		delete(c.entries, e.ID)
-		total -= e.Size
+		c.removeLocked(e)
 		evicted++
 	}
 	return evicted
@@ -526,7 +652,6 @@ func (c *CacheProxy) handleReserve(w http.ResponseWriter, r *http.Request, claim
 	}
 	now := c.now()
 	c.mu.Lock()
-	var uncommittedBytes int64
 	for _, e := range c.entries {
 		if e.OrgID == claims.OrgID && e.RepoID == claims.RepoID && e.Key == req.Key && e.Version == req.Version {
 			if e.Committed && now.Sub(e.CreatedAt) < cacheEntryTTL {
@@ -540,11 +665,13 @@ func (c *CacheProxy) handleReserve(w http.ResponseWriter, r *http.Request, claim
 				return
 			}
 		}
-		if !e.Committed {
-			uncommittedBytes += e.Size
-		}
 	}
-	if c.maxTotalBytes > 0 && uncommittedBytes+req.CacheSize > c.maxTotalBytes {
+	if u := c.open[claims.OrgID]; u != nil && u.entries >= maxOpenReservations {
+		c.mu.Unlock()
+		http.Error(w, "too many open cache reservations", http.StatusTooManyRequests)
+		return
+	}
+	if !c.reserveLocked(claims.OrgID, req.CacheSize) {
 		c.mu.Unlock()
 		http.Error(w, "cache disk budget exceeded by in-flight uploads", http.StatusInsufficientStorage)
 		return
@@ -559,7 +686,7 @@ func (c *CacheProxy) handleReserve(w http.ResponseWriter, r *http.Request, claim
 	}
 	_ = f.Close()
 
-	c.entries[id] = &cacheEntry{
+	e := &cacheEntry{
 		ID:             id,
 		OrgID:          claims.OrgID,
 		RepoID:         claims.RepoID,
@@ -568,7 +695,11 @@ func (c *CacheProxy) handleReserve(w http.ResponseWriter, r *http.Request, claim
 		Path:           blobPath,
 		CreatedAt:      now,
 		LastAccessedAt: now,
+		declared:       req.CacheSize,
 	}
+	c.entries[id] = e
+	c.openLocked(e.OrgID).entries++
+	c.chargeLocked(e, e.declared)
 	c.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -619,7 +750,7 @@ func (c *CacheProxy) handleUpload(w http.ResponseWriter, r *http.Request, claims
 		http.Error(w, rerr.Error(), http.StatusBadRequest)
 		return
 	}
-	if hasRange && end+1 > maxCacheUploadBytes {
+	if hasRange && end >= maxCacheUploadBytes {
 		http.Error(w, "cache artifact exceeds size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -634,7 +765,6 @@ func (c *CacheProxy) handleUpload(w http.ResponseWriter, r *http.Request, claims
 	} else {
 		ok = false
 	}
-	maxTotal := c.maxTotalBytes
 	c.mu.RUnlock()
 	if !ok {
 		http.NotFound(w, r)
@@ -659,15 +789,54 @@ func (c *CacheProxy) handleUpload(w http.ResponseWriter, r *http.Request, claims
 	}
 	defer f.Close()
 
+	// Charge what the request announces up front; a body of unknown length is charged as it arrives.
+	claimEnd := offset
+	if hasRange {
+		claimEnd = end + 1
+	} else if r.ContentLength > 0 {
+		claimEnd = offset + min(r.ContentLength, maxChunk)
+	}
+	up := &uploadClaim{}
+	// claim fails the request when the entry is gone or the budget is full.
+	claim := func(to int64) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.entries[id] != e || e.Committed {
+			http.NotFound(w, r)
+			return false
+		}
+		if !c.claimLocked(e, up, to) {
+			// The client gives up on 507, so free the whole reservation now.
+			c.removeLocked(e)
+			http.Error(w, "cache disk budget exceeded", http.StatusInsufficientStorage)
+			return false
+		}
+		return true
+	}
+	if !claim(claimEnd) {
+		return
+	}
+	var written int64
+	done := false
+	defer func() {
+		to := int64(0)
+		if written > 0 {
+			to = offset + written
+		}
+		c.finishUpload(e, up, f, to, done)
+	}()
+
 	// Stream with WriteAt (+1 probe byte to detect overflow above maxChunk cleanly).
 	buf := make([]byte, 64<<10)
-	var written int64
 	lr := io.LimitReader(r.Body, maxChunk+1)
 	for {
 		n, rErr := lr.Read(buf)
 		if n > 0 {
 			if written+int64(n) > maxChunk {
 				http.Error(w, "cache artifact exceeds size limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if !claim(offset + written + int64(n)) {
 				return
 			}
 			if _, wErr := f.WriteAt(buf[:n], offset+written); wErr != nil {
@@ -684,22 +853,7 @@ func (c *CacheProxy) handleUpload(w http.ResponseWriter, r *http.Request, claims
 			return
 		}
 	}
-
-	endPos := offset + written
-	c.mu.Lock()
-	if cur, exists := c.entries[id]; exists && !cur.Committed {
-		if endPos > cur.Size {
-			cur.Size = endPos
-		}
-		if maxTotal > 0 && cur.Size > maxTotal {
-			_ = os.Remove(cur.Path)
-			delete(c.entries, id)
-			c.mu.Unlock()
-			http.Error(w, "cache disk budget exceeded", http.StatusInsufficientStorage)
-			return
-		}
-	}
-	c.mu.Unlock()
+	done = true
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -717,9 +871,19 @@ func (c *CacheProxy) handleCommit(w http.ResponseWriter, r *http.Request, claims
 	c.mu.Lock()
 	e, ok := c.entries[id]
 	if ok && e.OrgID == claims.OrgID && e.RepoID == claims.RepoID {
-		e.Committed = true
+		if len(e.uploads) > 0 {
+			c.mu.Unlock()
+			http.Error(w, "upload still in progress", http.StatusConflict)
+			return
+		}
+		if !e.Committed {
+			// Only what was written stays charged.
+			c.chargeLocked(e, e.Size)
+			c.closeLocked(e)
+			e.Committed = true
+		}
 		e.LastAccessedAt = now
-		c.evictOverCapLocked()
+		c.evictLocked(c.maxTotalBytes)
 	} else {
 		ok = false
 	}

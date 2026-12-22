@@ -1,0 +1,355 @@
+package ghrunner_test
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/panel/ghrunner"
+)
+
+type budgetEnv struct {
+	t     *testing.T
+	dir   string
+	now   time.Time
+	cache *ghrunner.CacheProxy
+}
+
+func newBudgetEnv(t *testing.T, limit int64) *budgetEnv {
+	t.Helper()
+	e := &budgetEnv{t: t, dir: t.TempDir(), now: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)}
+	e.open()
+	e.cache.SetMaxTotalBytes(limit)
+	return e
+}
+
+func (e *budgetEnv) open() {
+	cp, err := ghrunner.NewCacheProxy(e.dir, []byte("cache-budget-test-key-32-bytes!!"), func() time.Time { return e.now })
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.cache = cp
+}
+
+func (e *budgetEnv) do(org, method, path string, body io.Reader, contentRange string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, body)
+	req.Header.Set("Authorization", "Bearer "+e.cache.MintToken(org, 1, false, e.now.Add(time.Hour)))
+	if contentRange != "" {
+		req.Header.Set("Content-Range", contentRange)
+	}
+	rec := httptest.NewRecorder()
+	e.cache.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *budgetEnv) reserve(org, key string, size int64) (int64, int) {
+	rec := e.do(org, http.MethodPost, "/_apis/artifactcache/caches",
+		strings.NewReader(fmt.Sprintf(`{"key":%q,"version":"v","cacheSize":%d}`, key, size)), "")
+	var out struct {
+		CacheID int64 `json:"cacheId"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return out.CacheID, rec.Code
+}
+
+func (e *budgetEnv) mustReserve(org, key string, size int64) int64 {
+	e.t.Helper()
+	id, code := e.reserve(org, key, size)
+	if code != http.StatusCreated {
+		e.t.Fatalf("reserve %s/%s: %d", org, key, code)
+	}
+	return id
+}
+
+func (e *budgetEnv) patch(org string, id int64, body io.Reader, contentRange string) int {
+	return e.do(org, http.MethodPatch, "/_apis/artifactcache/caches/"+strconv.FormatInt(id, 10), body, contentRange).Code
+}
+
+func (e *budgetEnv) commit(org string, id int64) int {
+	return e.do(org, http.MethodPost, "/_apis/artifactcache/caches/"+strconv.FormatInt(id, 10), strings.NewReader(`{}`), "").Code
+}
+
+func (e *budgetEnv) stored(org string, id int64) bool {
+	return e.do(org, http.MethodGet, "/blobs/"+strconv.FormatInt(id, 10), nil, "").Code == http.StatusOK
+}
+
+func (e *budgetEnv) put(org, key string, size int) int64 {
+	e.t.Helper()
+	id := e.mustReserve(org, key, int64(size))
+	if code := e.patch(org, id, strings.NewReader(strings.Repeat("a", size)), ""); code != http.StatusNoContent {
+		e.t.Fatalf("upload %s: %d", key, code)
+	}
+	if code := e.commit(org, id); code != http.StatusNoContent {
+		e.t.Fatalf("commit %s: %d", key, code)
+	}
+	return id
+}
+
+func (e *budgetEnv) diskBytes() int64 {
+	e.t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.dir, "cache-*.bin"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var n int64
+	for _, f := range files {
+		st, err := os.Stat(f)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		n += st.Size()
+	}
+	return n
+}
+
+// failingBody yields n bytes and then an error, like a dropped connection.
+type failingBody struct{ n int }
+
+func (b *failingBody) Read(p []byte) (int, error) {
+	if b.n == 0 {
+		return 0, errors.New("connection reset")
+	}
+	n := min(b.n, len(p))
+	b.n -= n
+	return n, nil
+}
+
+const kib = 1 << 10
+
+func TestCacheProxyUncommittedUploadsStayWithinBudget(t *testing.T) {
+	cases := []struct {
+		name     string
+		declared int64
+		ranged   bool
+	}{
+		{name: "undeclared appends"},
+		{name: "declared", declared: 200 * kib},
+		{name: "understated size", declared: 1},
+		{name: "ranged", ranged: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBudgetEnv(t, 1024*kib)
+			refused := 0
+			for i := range 20 {
+				org := fmt.Sprintf("org_%d", i%4)
+				id, code := e.reserve(org, fmt.Sprint(i), tc.declared)
+				if code == http.StatusCreated {
+					cr := ""
+					if tc.ranged {
+						cr = fmt.Sprintf("bytes 0-%d/*", 200*kib-1)
+					}
+					code = e.patch(org, id, strings.NewReader(strings.Repeat("a", 200*kib)), cr)
+				}
+				switch code {
+				case http.StatusNoContent:
+				case http.StatusInsufficientStorage:
+					refused++
+				default:
+					t.Fatalf("upload %d: %d", i, code)
+				}
+			}
+			if refused == 0 || e.diskBytes() > 1024*kib {
+				t.Fatalf("refused=%d disk=%d, budget %d", refused, e.diskBytes(), 1024*kib)
+			}
+		})
+	}
+}
+
+// Declared sizes alone exercise the shares, which only matter above 4 GiB.
+func TestCacheProxyUncommittedShares(t *testing.T) {
+	const artifact = 512 << 20
+	e := newBudgetEnv(t, 16<<30) // org share 2 GiB, all uploads 4 GiB
+	kept := e.put("org_other", "kept", 10)
+	for _, org := range []string{"org_a", "org_b"} {
+		for i := range 4 {
+			e.mustReserve(org, fmt.Sprint(i), artifact)
+		}
+		if _, code := e.reserve(org, "over", artifact); code != http.StatusInsufficientStorage {
+			t.Fatalf("%s past its share: %d", org, code)
+		}
+	}
+	if _, code := e.reserve("org_c", "over", artifact); code != http.StatusInsufficientStorage {
+		t.Fatalf("past the share of all uploads: %d", code)
+	}
+	if !e.stored("org_other", kept) {
+		t.Fatal("committed entry lost to reservations")
+	}
+}
+
+func TestCacheProxyOpenReservationLimit(t *testing.T) {
+	e := newBudgetEnv(t, 1024*kib)
+	var first int64
+	for i := range 32 {
+		id := e.mustReserve("org_a", fmt.Sprint(i), 0)
+		if i == 0 {
+			first = id
+		}
+	}
+	if _, code := e.reserve("org_a", "more", 0); code != http.StatusTooManyRequests {
+		t.Fatalf("33rd reservation: %d", code)
+	}
+	e.mustReserve("org_b", "other", 0)
+	if code := e.commit("org_a", first); code != http.StatusNoContent {
+		t.Fatalf("commit: %d", code)
+	}
+	e.mustReserve("org_a", "after-commit", 0)
+	e.now = e.now.Add(2 * time.Hour)
+	e.cache.Sweep()
+	for i := range 32 {
+		e.mustReserve("org_a", "after-sweep-"+fmt.Sprint(i), 0)
+	}
+}
+
+func TestCacheProxyEvictsCommittedToMakeRoom(t *testing.T) {
+	e := newBudgetEnv(t, 100*kib)
+	old := e.put("org_a", "old", 40*kib)
+	e.now = e.now.Add(time.Minute)
+	recent := e.put("org_b", "recent", 40*kib)
+	e.mustReserve("org_c", "new", 50*kib)
+	if e.stored("org_a", old) || !e.stored("org_b", recent) {
+		t.Fatal("want only the least recently used entry evicted")
+	}
+}
+
+func TestCacheProxyFailedUploadsReturnTheirBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		body func() io.Reader
+		rng  string
+		code int
+	}{
+		{"dropped append", func() io.Reader { return &failingBody{n: 80 * kib} }, "", http.StatusBadRequest},
+		{"dropped chunk", func() io.Reader { return &failingBody{n: 80 * kib} }, "bytes 0-92159/*", http.StatusBadRequest},
+		{"body past its range", func() io.Reader { return strings.NewReader(strings.Repeat("a", 90*kib)) }, "bytes 0-81919/*", http.StatusRequestEntityTooLarge},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBudgetEnv(t, 100*kib)
+			id := e.mustReserve("org_a", "k", 0)
+			if code := e.patch("org_a", id, tc.body(), tc.rng); code != tc.code {
+				t.Fatalf("upload: %d, want %d", code, tc.code)
+			}
+			if n := e.diskBytes(); n != 0 {
+				t.Fatalf("%d bytes left on disk", n)
+			}
+			e.put("org_a", "next", 100*kib)
+		})
+	}
+}
+
+// actions/cache sends chunks of one entry in parallel and out of order.
+func TestCacheProxyParallelChunksCountedOnce(t *testing.T) {
+	const chunk, chunks = 100 * kib, 8
+	for _, declared := range []int64{0, chunk * chunks} {
+		t.Run(fmt.Sprint("declared ", declared), func(t *testing.T) {
+			e := newBudgetEnv(t, chunk*chunks) // no room to count anything twice
+			id := e.mustReserve("org_a", "k", declared)
+			var wg sync.WaitGroup
+			for i := chunks - 1; i >= 0; i-- {
+				for range 2 { // a retried chunk overlaps its original
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						rng := fmt.Sprintf("bytes %d-%d/*", i*chunk, (i+1)*chunk-1)
+						body := strings.NewReader(strings.Repeat(string(rune('a'+i)), chunk))
+						if code := e.patch("org_a", id, body, rng); code != http.StatusNoContent {
+							t.Errorf("chunk %d: %d", i, code)
+						}
+					}()
+				}
+			}
+			wg.Wait()
+			if code := e.commit("org_a", id); code != http.StatusNoContent {
+				t.Fatalf("commit: %d", code)
+			}
+			got := e.do("org_a", http.MethodGet, "/blobs/"+strconv.FormatInt(id, 10), nil, "").Body.String()
+			var want strings.Builder
+			for i := range chunks {
+				want.WriteString(strings.Repeat(string(rune('a'+i)), chunk))
+			}
+			if got != want.String() {
+				t.Fatalf("blob corrupted, len %d", len(got))
+			}
+		})
+	}
+}
+
+func TestCacheProxySparseRangeCountsAsClaimed(t *testing.T) {
+	e := newBudgetEnv(t, 100*kib)
+	id := e.mustReserve("org_a", "far", 0)
+	if code := e.patch("org_a", id, strings.NewReader("x"), "bytes 90000-90000/*"); code != http.StatusNoContent {
+		t.Fatalf("sparse chunk: %d", code)
+	}
+	if _, code := e.reserve("org_b", "k", 50*kib); code != http.StatusInsufficientStorage {
+		t.Fatalf("reserve beside a sparse claim: %d", code)
+	}
+	huge := e.mustReserve("org_b", "huge", 0)
+	if code := e.patch("org_b", huge, strings.NewReader("x"), "bytes 9223372036854775807-9223372036854775807/*"); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("overflowing range: %d", code)
+	}
+}
+
+// blockedBody hands over one byte, then waits until released.
+type blockedBody struct {
+	started, release chan struct{}
+	sent             bool
+}
+
+func (b *blockedBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent, p[0] = true, 'a'
+		return 1, nil
+	}
+	close(b.started)
+	<-b.release
+	return 0, io.EOF
+}
+
+func TestCacheProxyCommitWaitsForUploads(t *testing.T) {
+	e := newBudgetEnv(t, 100*kib)
+	id := e.mustReserve("org_a", "k", 0)
+	body := &blockedBody{started: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan int)
+	go func() { done <- e.patch("org_a", id, body, "") }()
+	<-body.started
+	if code := e.commit("org_a", id); code != http.StatusConflict {
+		t.Fatalf("commit during upload: %d", code)
+	}
+	close(body.release)
+	if code := <-done; code != http.StatusNoContent {
+		t.Fatalf("upload: %d", code)
+	}
+	if code := e.commit("org_a", id); code != http.StatusNoContent {
+		t.Fatalf("commit: %d", code)
+	}
+}
+
+func TestCacheProxyRestartDropsUnindexedBlobs(t *testing.T) {
+	e := newBudgetEnv(t, 100*kib)
+	kept := e.put("org_a", "kept", 10)
+	left := e.mustReserve("org_a", "left", 0)
+	if code := e.patch("org_a", left, strings.NewReader("partial"), ""); code != http.StatusNoContent {
+		t.Fatalf("upload: %d", code)
+	}
+	e.open()
+	if n := e.diskBytes(); n != 10 || !e.stored("org_a", kept) {
+		t.Fatalf("disk=%d after restart, want the committed 10", n)
+	}
+	// The restored entry counts against the budget again.
+	e.cache.SetMaxTotalBytes(100 * kib)
+	e.mustReserve("org_a", "full", 100*kib)
+	if e.stored("org_a", kept) {
+		t.Fatal("restored entry was not counted")
+	}
+}
