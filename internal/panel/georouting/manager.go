@@ -519,21 +519,27 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		env, seenEnv := envs[ek]
 		if !seenEnv {
 			env, err = os.Environment(ctx, d.EnvironmentID)
-			if err != nil {
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return nil, err
+			}
+			if err != nil {
+				env = nil // deleted meanwhile: skip the domain, never fail another tenant's render
 			}
 			envs[ek] = env
 		}
-		if env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
+		if env == nil || env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
 			continue
 		}
 		policy, seenPolicy := policies[sk]
 		if !seenPolicy {
 			policy, err = os.ServiceGeoRouting(ctx, svc.ID)
-			if err != nil {
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return nil, err
 			}
-			policies[sk] = policy
+			policies[sk] = policy // nil when the service was deleted meanwhile
+		}
+		if policy == nil {
+			continue
 		}
 		enabled := policy.Previews
 		if env.Kind == core.EnvProduction {
