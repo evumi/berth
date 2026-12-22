@@ -7643,7 +7643,8 @@ platform-allowlisted custom ports):
 - **Phase 2 Forwarded (`mode: "forwarded"`)**: runs an L4 TCP forwarder on a designated ingress
   or listener node's `dataplane`, forwarding over the encrypted node mesh to the worker container
   with optional `PROXY` protocol and CIDR filtering, so services can expose stable public TCP
-  ports without moving containers onto the ingress host.
+  ports without moving containers onto the ingress host. A node whose agent stream dropped keeps its backends for the same reconnect window as in
+  the HTTP routes and the east-west proxies (`presence.Clock`).
 
 ## RBAC, project isolation, backup encryption and ChatOps
 
