@@ -7165,7 +7165,7 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   than the watermark, so the next round reopens. A reopening during a silence shows at once and
   is announced when the silence ends (`notified_at` before `reopened_at`).
 - **Uptime probes** (`internal/panel/uptime`) run from the panel: a 5-second scheduler starts
-  due probes (at most 16 at once, one per monitor). The dialer's `Control` hook is
+  due probes (at most 16 at once, 12 of them one org's, one per monitor). The dialer's `Control` hook is
   `outbound.PublicGuard`, which runs after DNS on every connection, so redirects (at most 5,
   http/https only) and DNS rebinding cannot reach loopback, private, link-local/metadata,
   CGNAT/mesh, ULA, reserved, documentation or IPv6 transition ranges, and the panel host's own
