@@ -37,6 +37,9 @@ type publicTCPState struct {
 	closing   []ExternalRule
 	served    map[string]bool
 	withheld  []string
+	// filtered is, by route key, the allowlist the kernel's rules held when the listener was
+	// last applied with rules in place.
+	filtered map[string]string
 }
 
 // PublicTCPForwarder reports whether this node can serve forwarded L4 TCP public ports
@@ -169,18 +172,28 @@ func (m *Manager) applyPublicTCPLocked() error {
 	var serve []netfwd.RouteSpec
 	var withheld []string
 	served := map[string]bool{}
+	filtered := map[string]string{}
 	for i, sp := range m.pubTCP.routes {
 		r := m.pubTCP.rules[i]
 		if r.Closed || len(sp.Backends) == 0 {
 			continue
 		}
-		if len(r.Allow) > 0 && !enforced {
+		allow := fmt.Sprint(r.Allow)
+		// A failed rewrite changes nothing in the kernel: a listener it already filters by this
+		// same list keeps serving while the rules are retried, as a database's external port
+		// does, instead of closing every session on it.
+		kept := m.pubTCP.served[sp.Key] && m.pubTCP.filtered[sp.Key] == allow
+		if len(r.Allow) > 0 && !enforced && !kept {
 			withheld = append(withheld, strconv.Itoa(int(r.HostPort)))
 			continue
 		}
 		serve = append(serve, sp)
 		served[sp.Key] = true
+		if enforced || kept {
+			filtered[sp.Key] = allow
+		}
 	}
+	m.pubTCP.filtered = filtered
 	m.pubTCP.withheld = withheld
 	var werr error
 	if len(withheld) > 0 {
