@@ -2332,7 +2332,8 @@ ARCHITECTURE "Preview protection and toolbar" has the flow and the trust model.
   everywhere until the next route push. Projects that existed before this feature have previews protected and the toolbar
   on previews.
   - A **protected** environment answers only visitors signed in to Berth as a member (any role)
-    of the org, or holding a share link. Browsers are sent to the panel to sign in; other
+    of the org, or holding a share link. A member with `access_scope: selected_projects` needs a grant
+    on the project. Browsers are sent to the panel to sign in; other
     clients (no `Accept: text/html`, or not `GET`/`HEAD`) get `401` with
     `WWW-Authenticate: Berth realm="preview"`.
   - `forward_user` adds `X-Berth-User: <email>` to requests of signed-in visitors (not share
@@ -2348,7 +2349,8 @@ ARCHITECTURE "Preview protection and toolbar" has the flow and the trust model.
     reach the app.
 - **Gate (panel, not under `/api/v1`).** `GET /gate/authorize?host=<hostname>&rd=<path>&state=<s>`
   is where an edge sends a browser. Without a panel session: `302 /login?next=<this URL>`.
-  Unknown hostname: 404; caller not a member of the hostname's org: 403; environment not
+  Unknown hostname: 404; caller not a member of the hostname's org, or limited to
+  selected projects without this one: 403; environment not
   protected: `302` to the hostname without a token. Otherwise `302
   https://<hostname>/_berth/callback?t=<gate token>&rd=<path>`. `rd` must be a path on the same
   origin (else `/`); `state` is 16 to 64 of `[A-Za-z0-9_-]` (else 400) and becomes the token's

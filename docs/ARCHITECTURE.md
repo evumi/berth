@@ -3611,7 +3611,7 @@ protection and toolbar".
     │        + Set-Cookie __Host-berth_bind=B (30 d, kept if present)   + __Host-berth_gate_state_<id>=S (10 min)
     │ 2. GET <panel>/gate/authorize?…  (panel session; else 302 /login?next=…, back here after login)
     │    panel: host → domain (System().AllDomains) → Org(domain.org): environment, project;
-    │           membership(org, user) any role; environment protected
+    │           membership(org, user) any role (selected_projects: a project grant); environment protected
     │    ◀── 302 https://web-pr-1…/_berth/callback?t=<gate token, nonce N>&rd=/dash
     │ 3. GET /_berth/callback   edge: signature, host, org+env, expiry, state_<id> == S, H(bind) == H(B)
     │    ◀── 302 /dash   + Set-Cookie __Host-berth_gate=<token>; Secure; HttpOnly; SameSite=Lax; Max-Age=<left>
