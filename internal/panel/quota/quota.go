@@ -241,36 +241,26 @@ func (c Checker) cpuUsage(o *core.Org, u Usage) (int, string) {
 // usage sums every service of the org except those whose id is in skip.
 func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage, error) {
 	var u Usage
-	projects, err := os.Projects(ctx)
+	// One read for the whole org: this runs under the org's quota lock on every checked write.
+	svcs, err := os.OrgServices(ctx)
 	if err != nil {
 		return u, err
 	}
-	for _, p := range projects {
-		svcs, err := os.Services(ctx, p.ID)
-		if full, ok := os.(interface {
-			QuotaServices(context.Context, string) ([]core.Service, error)
-		}); ok {
-			svcs, err = full.QuotaServices(ctx, p.ID)
+	for i := range svcs {
+		// Platform services are in this read even through a store that hides them. Shared
+		// Valkey is exempt; dedicated storage counts.
+		if svcs[i].Platform == core.PlatformValkey || skip[svcs[i].ID] {
+			continue
 		}
-		if err != nil {
-			return u, err
+		if svcs[i].Kind == core.ServiceKindStatic {
+			u.StaticSites++
+			continue
 		}
-		for i := range svcs {
-			// Background preview checks use the raw store, whereas API callers use a
-			// filtered store. Shared Valkey is exempt; dedicated storage counts in both.
-			if svcs[i].Platform == core.PlatformValkey || skip[svcs[i].ID] {
-				continue
-			}
-			if svcs[i].Kind == core.ServiceKindStatic {
-				u.StaticSites++
-				continue
-			}
-			m, c, request := footprint(&svcs[i])
-			u.Services++
-			u.MemoryMB += m
-			u.CPUMilli += c
-			u.CPURequestMilli += request
-		}
+		m, c, request := footprint(&svcs[i])
+		u.Services++
+		u.MemoryMB += m
+		u.CPUMilli += c
+		u.CPURequestMilli += request
 	}
 	return u, nil
 }
@@ -613,20 +603,14 @@ func (c Checker) CheckSandboxPause(ctx context.Context, o *core.Org, os store.Or
 }
 
 func previewCount(ctx context.Context, os store.OrgStore) (int, error) {
-	projects, err := os.Projects(ctx)
+	envs, err := os.OrgEnvironments(ctx)
 	if err != nil {
 		return 0, err
 	}
 	n := 0
-	for _, p := range projects {
-		envs, err := os.Environments(ctx, p.ID)
-		if err != nil {
-			return 0, err
-		}
-		for _, e := range envs {
-			if e.Kind == core.EnvPreview && !e.CapabilityScope && !e.Status.RemovesData() {
-				n++
-			}
+	for _, e := range envs {
+		if e.Kind == core.EnvPreview && !e.CapabilityScope && !e.Status.RemovesData() {
+			n++
 		}
 	}
 	return n, nil

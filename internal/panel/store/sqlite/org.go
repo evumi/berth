@@ -415,6 +415,10 @@ func (s *orgStore) Environments(ctx context.Context, projectID string) ([]core.E
 	return s.queryEnvs(ctx, `SELECT `+envCols+` FROM environments WHERE org_id = ? AND project_id = ? ORDER BY kind = 'preview', created_at, id`, s.org, projectID)
 }
 
+func (s *orgStore) OrgEnvironments(ctx context.Context) ([]core.Environment, error) {
+	return s.queryEnvs(ctx, `SELECT `+envCols+` FROM environments WHERE org_id = ? ORDER BY project_id, created_at, id`, s.org)
+}
+
 func (s *orgStore) queryEnvs(ctx context.Context, q string, args ...any) ([]core.Environment, error) {
 	rows, err := s.d.q.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -712,6 +716,10 @@ func (s *orgStore) queryServices(ctx context.Context, q string, args ...any) ([]
 
 func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Service, error) {
 	return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND project_id = ? ORDER BY created_at, id`, s.org, projectID)
+}
+
+func (s *orgStore) OrgServices(ctx context.Context) ([]core.Service, error) {
+	return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? ORDER BY project_id, created_at, id`, s.org)
 }
 
 // UpdateService updates everything except id, org, project and creation time.

@@ -517,6 +517,11 @@ type OrgStore interface {
 	Service(ctx context.Context, id string) (*core.Service, error)
 	StaticSites(ctx context.Context, projectIDs []string) (StaticInventory, error)
 	Services(ctx context.Context, projectID string) ([]core.Service, error)
+	// OrgServices and OrgEnvironments are every service and environment of the org in one read
+	// each, for quota accounting. They include platform services and are not narrowed to a
+	// caller's projects, so never answer a request from them.
+	OrgServices(ctx context.Context) ([]core.Service, error)
+	OrgEnvironments(ctx context.Context) ([]core.Environment, error)
 	UpdateService(ctx context.Context, s *core.Service) error
 	DeleteService(ctx context.Context, id string) error
 	// MarkServiceDeleting tombstones the service (idempotent): CreateDeployment refuses it

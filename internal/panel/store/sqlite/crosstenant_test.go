@@ -331,6 +331,7 @@ func TestCrossTenant(t *testing.T) {
 		},
 		"Environment":  func(t *testing.T) { _, err := sb.Environment(ctx, a.prod.ID); notFound(t, err) },
 		"Environments": func(t *testing.T) { l, err := sb.Environments(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"OrgEnvironments": func(t *testing.T) { l, err := sb.OrgEnvironments(ctx); must(t, err); noA(t, l) },
 		"EnvironmentForPR": func(t *testing.T) {
 			_, err := sb.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: a.repoID}, a.preview.PRNumber)
 			notFound(t, err)
@@ -363,6 +364,7 @@ func TestCrossTenant(t *testing.T) {
 		},
 		"Service":  func(t *testing.T) { _, err := sb.Service(ctx, a.service.ID); notFound(t, err) },
 		"Services": func(t *testing.T) { l, err := sb.Services(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"OrgServices": func(t *testing.T) { l, err := sb.OrgServices(ctx); must(t, err); noA(t, l) },
 		"UpdateService": func(t *testing.T) {
 			s := *a.service
 			s.Name = "hijack"

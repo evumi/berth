@@ -1082,6 +1082,18 @@ func (o *orgStore) Environments(ctx context.Context, projectID string) ([]core.E
 	return out, nil
 }
 
+func (o *orgStore) OrgEnvironments(ctx context.Context) ([]core.Environment, error) {
+	defer o.lock()()
+	var out []core.Environment
+	for _, e := range o.s.envs {
+		if e.OrgID == o.org {
+			out = append(out, *e)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
 func (o *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repo core.RepoRef, pr int) (*core.Environment, error) {
 	defer o.lock()()
 	for _, e := range o.s.envs {
@@ -1170,6 +1182,17 @@ func (o *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 	var out []core.Service
 	for _, sv := range o.s.services {
 		if sv.OrgID == o.org && sv.ProjectID == projectID {
+			out = append(out, *cpService(sv))
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) OrgServices(ctx context.Context) ([]core.Service, error) {
+	defer o.lock()()
+	var out []core.Service
+	for _, sv := range o.s.services {
+		if sv.OrgID == o.org {
 			out = append(out, *cpService(sv))
 		}
 	}
