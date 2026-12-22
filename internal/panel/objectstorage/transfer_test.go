@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 )
@@ -50,4 +53,85 @@ func TestPanelTransfersScopeAndOverwrite(t *testing.T) {
 	if _, body, err = f.m.OpenObject(ctx, "org1", "project", "", b.ID, "empty/"); err == nil || body != nil {
 		t.Fatal("disabled storage read")
 	}
+}
+
+// slowBody is an upload whose client has not sent everything yet.
+type slowBody struct {
+	started, finish chan struct{}
+	once            sync.Once
+}
+
+func newSlowBody() *slowBody {
+	return &slowBody{started: make(chan struct{}), finish: make(chan struct{})}
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.finish
+	return 0, io.EOF
+}
+
+// The project lock is what container starts, failover and the storage pages wait for.
+func TestSlowUploadLeavesTheProjectUsable(t *testing.T) {
+	f := setup(t)
+	f.live(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := f.m.CreateBucket(ctx, "org1", "project", "", BucketInput{Name: "uploads"}, "user")
+	must(t, err)
+	slow, sent := newSlowBody(), make(chan error, 1)
+	go func() {
+		sent <- f.m.Upload(ctx, "org1", "project", "", b.ID, Object{Key: "big"}, slow, false)
+	}()
+	<-slow.started
+
+	listed := make(chan error, 1)
+	go func() {
+		_, err := f.m.ListObjects(ctx, "org1", "project", "", b.ID, "", "", 10)
+		listed <- err
+	}()
+	select {
+	case err := <-listed:
+		must(t, err)
+	case <-time.After(2 * time.Second):
+		t.Error("the project waits for a client's upload")
+	}
+	// The name is taken until the first upload ends, as an existing object would be.
+	other := make(chan error, 1)
+	go func() {
+		other <- f.m.Upload(ctx, "org1", "project", "", b.ID, Object{Key: "big"}, strings.NewReader(""), false)
+	}()
+	var conflict *Error
+	select {
+	case err := <-other:
+		if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict {
+			t.Errorf("second upload of the same name: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the second upload waits for the first")
+	}
+	close(slow.finish)
+	must(t, <-sent)
+	must(t, f.m.Upload(ctx, "org1", "project", "", b.ID, Object{Key: "big"}, strings.NewReader(""), true))
+}
+
+func TestOneOrgLeavesATransferSlot(t *testing.T) {
+	m := &Manager{}
+	ctx := context.Background()
+	for range maxTransfers - 1 {
+		if _, err := m.clientSlot(ctx, "org1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := m.clientSlot(short, "org1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("one organization took every slot: %v", err)
+	}
+	release, err := m.clientSlot(ctx, "org2")
+	must(t, err)
+	release()
+	release, err = m.transferSlot(ctx)
+	must(t, err)
+	release()
 }

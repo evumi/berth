@@ -5581,9 +5581,11 @@ The dashboard transfers object bodies through member-only, same-origin content e
 The panel resolves org/project/environment/bucket scope and streams to the verified internal
 storage client; no browser-supplied upstream URL is accepted. This keeps connect-src and img-src
 restricted to the panel origin without requiring CORS changes for file management. Uploads are
-limited to 256 MiB, ten minutes and the shared three-transfer budget, using bounded SDK buffers.
-The per-project lock covers the duplicate preflight and write; external S3 writers are outside
-that lock. Download readers hold a transfer slot until closed. Only known raster-image MIME types
+limited to 256 MiB, ten minutes and the shared three-transfer budget, using bounded SDK buffers;
+one organization's uploads and downloads take at most two of the three. The project lock is held to
+resolve the bucket, not while the body moves, so an upload never delays the project's deployments.
+A second panel upload of an object that is still being sent answers 409; external S3 writers are
+outside that check. Download readers hold a transfer slot until closed. Only known raster-image MIME types
 can be previewed inline; tenant HTML/SVG and other types are attachments with nosniff, no-store
 and sandbox CSP. CORS and presigned URLs remain available for application direct transfers.
 Folders are trailing-slash zero-byte objects; the browser preserves directory-relative paths

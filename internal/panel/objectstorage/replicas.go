@@ -535,10 +535,14 @@ func (m *Manager) syncReplica(ctx context.Context, org, project string, d *docum
 		return
 	}
 }
+// maxTransfers bounds the object bodies moving through the panel at once: each may hold an SDK
+// part buffer of 16 MiB.
+const maxTransfers = 3
+
 func (m *Manager) transferSlot(ctx context.Context) (func(), error) {
 	m.mu.Lock()
 	if m.transfers == nil {
-		m.transfers = make(chan struct{}, 3)
+		m.transfers = make(chan struct{}, maxTransfers)
 	}
 	sem := m.transfers
 	m.mu.Unlock()
