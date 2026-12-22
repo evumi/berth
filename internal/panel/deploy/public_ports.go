@@ -385,7 +385,7 @@ func (o *Orchestrator) publicPortNodeCanHost(ctx context.Context, n core.Node, s
 	return true, "", nil
 }
 
-// findPublicPortTarget finds an eligible online, uncordoned worker (other than excludeNode)
+// findPublicPortTarget finds an eligible online, uncordoned, permanent worker (other than excludeNode)
 // matching svc's regions, resources, image architecture, and where all direct public ports of
 // svc are free (and allowlist/UDP requirements are met). Returns "" if no eligible node exists.
 func (o *Orchestrator) findPublicPortTarget(ctx context.Context, excludeNode string, svc *core.Service, envID string, ports []core.ServicePublicPort) (string, error) {
@@ -403,7 +403,7 @@ func (o *Orchestrator) findPublicPortTarget(ctx context.Context, excludeNode str
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 	var allowed []string
 	for _, n := range nodes {
-		if n.ID == excludeNode || !n.Worker || n.Status != core.NodeOnline || n.Cordoned || n.OfflineState != core.NodeInService {
+		if n.ID == excludeNode || !n.Worker || n.Status != core.NodeOnline || n.Cordoned || n.Ephemeral || n.OfflineState != core.NodeInService {
 			continue
 		}
 		if core.ArchMismatch(arch, n.Arch) {

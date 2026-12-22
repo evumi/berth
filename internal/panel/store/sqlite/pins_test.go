@@ -140,3 +140,22 @@ func TestDBMembers(t *testing.T) {
 		t.Fatalf("members outlive their service: %+v", ms)
 	}
 }
+
+func TestNodeHoldsVolumes(t *testing.T) {
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 111)
+	ctx, os, sys := context.Background(), db.Org(g.org.ID), db.System()
+	holds := func(node string, want bool) {
+		t.Helper()
+		if got, err := sys.NodeHoldsVolumes(ctx, node); err != nil || got != want {
+			t.Fatalf("%s holds volumes: %v (%v), want %v", node, got, err, want)
+		}
+	}
+	holds("node-a", false)
+	must(t, os.SetVolumeNode(ctx, g.service.ID, g.prod.ID, "node-a"))
+	holds("node-a", true)
+	holds("node-b", false)
+	// A service that is being deleted takes its data with it.
+	must(t, os.MarkServiceDeleting(ctx, g.service.ID))
+	holds("node-a", false)
+}

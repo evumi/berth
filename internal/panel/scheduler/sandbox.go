@@ -36,6 +36,9 @@ type SandboxPlacementRequest struct {
 	MemoryMB               int
 	RequireRunsc           bool
 	RequireEgressIsolation bool
+	// Persistent: the sandbox keeps its files until someone deletes it, so an Ephemeral node,
+	// which goes away with them, is not an option.
+	Persistent bool
 }
 
 // SetSandboxCaps installs the live sandbox capability lookup. Call before scheduling sandboxes.
@@ -85,7 +88,7 @@ func (s *Scheduler) PickSandboxNode(ctx context.Context, req SandboxPlacementReq
 
 	var schedulable []core.Node
 	for _, n := range nodes {
-		if !s.Schedulable(n) || !core.InRegions(n.Region, regions) {
+		if !s.Schedulable(n) || !core.InRegions(n.Region, regions) || req.Persistent && n.Ephemeral {
 			continue
 		}
 		schedulable = append(schedulable, n)
@@ -169,6 +172,9 @@ func (s *Scheduler) pickPinnedSandboxNode(nodes []core.Node, regions []string, r
 			return core.Node{}, err
 		}
 		return core.Node{}, fmt.Errorf("node %s is not schedulable: %w", nodeLabel(n), ErrNoNode)
+	}
+	if req.Persistent && n.Ephemeral {
+		return core.Node{}, fmt.Errorf("node %s is a temporary cloud machine and cannot keep a persistent sandbox: %w", nodeLabel(n), ErrNoNode)
 	}
 	if len(regions) > 0 && !core.InRegions(n.Region, regions) {
 		return core.Node{}, fmt.Errorf("%w: node %s is outside the deployment regions %s: %w", ErrOutsideRegions, describeRegion(n), regionList(regions), ErrNoNode)

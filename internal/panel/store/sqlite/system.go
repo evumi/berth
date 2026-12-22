@@ -603,6 +603,14 @@ func (s *systemStore) AllLiveInstances(ctx context.Context) ([]core.Instance, er
 	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE state IN ('starting','healthy','draining') ORDER BY created_at, id`)
 }
 
+func (s *systemStore) NodeHoldsVolumes(ctx context.Context, nodeID string) (bool, error) {
+	var n int
+	err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM volume_nodes v
+		JOIN services s ON s.id = v.service_id JOIN environments e ON e.id = v.environment_id
+		WHERE v.node_id = ? AND s.deleting_at = 0 AND e.status NOT IN ('deleted','archiving','archived')`, nodeID).Scan(&n)
+	return n > 0, err
+}
+
 func (s *systemStore) LiveInstance(ctx context.Context, id string) (*core.Instance, error) {
 	l, err := queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE id = ? AND state IN ('starting','healthy','draining')`, id)
 	if err != nil {

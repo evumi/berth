@@ -139,6 +139,9 @@ type SystemStore interface {
 	ActiveDeployments(ctx context.Context) ([][2]string, error)
 	// AllLiveInstances backs the route table, which spans orgs by nature (one Traefik).
 	AllLiveInstances(ctx context.Context) ([]core.Instance, error)
+	// NodeHoldsVolumes reports whether an existing service keeps its volumes on the node, running
+	// or not.
+	NodeHoldsVolumes(ctx context.Context, nodeID string) (bool, error)
 	// LiveInstance is one instance of AllLiveInstances by id (core.ErrNotFound when it is not
 	// live): agent container events name the instance, whatever its org.
 	LiveInstance(ctx context.Context, id string) (*core.Instance, error)

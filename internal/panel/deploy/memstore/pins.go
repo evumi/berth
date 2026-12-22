@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -64,6 +65,19 @@ func (o *orgStore) SetVolumeNode(ctx context.Context, serviceID, envID, nodeID s
 	}
 	o.s.volumeNodes[o.org+"|"+serviceID+"|"+envID] = nodeID
 	return nil
+}
+
+func (y *system) NodeHoldsVolumes(ctx context.Context, nodeID string) (bool, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, node := range s.volumeNodes {
+		k := strings.Split(key, "|") // org|service|env
+		if svc, env := s.services[k[1]], s.envs[k[2]]; node == nodeID && svc != nil && !svc.Deleting && env != nil && !env.Status.RemovesData() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (o *orgStore) VolumeGeneration(ctx context.Context, serviceID, envID string) (int, error) {

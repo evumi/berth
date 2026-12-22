@@ -1088,3 +1088,26 @@ func TestRestoreMongoKeepsApplicationDatabaseNaming(t *testing.T) {
 		})
 	}
 }
+
+// Restored data would be deleted with a temporary cloud machine.
+func TestRestoreAvoidsTemporaryNodes(t *testing.T) {
+	e := newExtEnv(t)
+	ctx := context.Background()
+	os := e.ms.Org(e.org)
+	svc := &core.Service{ID: "svc_files", ProjectID: e.project.ID, Slug: "files"}
+	for _, n := range []core.Node{
+		{ID: "node1", Status: core.NodeOnline, Worker: true, Ephemeral: true},
+		{ID: "node2", Status: core.NodeOnline, Worker: true},
+	} {
+		if err := e.ms.System().UpsertNode(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := e.m.pickRestoreNode(ctx, os, svc, e.prod.ID, "", true); err != nil || got != "node2" {
+		t.Errorf("restored on %q (%v), want node2", got, err)
+	}
+	var input *InputError
+	if _, err := e.m.pickRestoreNode(ctx, os, svc, e.prod.ID, "node1", true); !errors.As(err, &input) || input.Field != "target_node_id" {
+		t.Errorf("a temporary machine chosen by hand: %v", err)
+	}
+}

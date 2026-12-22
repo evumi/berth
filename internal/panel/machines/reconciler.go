@@ -2,6 +2,7 @@ package machines
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -34,6 +35,41 @@ func (m *Manager) Start(ctx context.Context) {
 			}
 		}
 	}
+}
+
+const holdsDataNote = "kept: a service stores data on this machine; move or delete the service first"
+
+// holdsData reports whether a service's data would go with the machine. The scheduler places none
+// there, but a machine can have some from before it did so. What cannot be told counts as data.
+func (m *Manager) holdsData(ctx context.Context, inst core.MachineInstance, live []core.Instance) bool {
+	if inst.BootstrapMode != core.BootstrapBerthNode || inst.NodeID == "" {
+		return false
+	}
+	held, err := m.st.System().NodeHoldsVolumes(ctx, inst.NodeID)
+	for _, li := range live { // the members of a database cluster have no recorded node
+		if held || err != nil {
+			break
+		}
+		if li.NodeID != inst.NodeID {
+			continue
+		}
+		var svc *core.Service
+		if svc, err = m.st.Org(li.OrgID).Service(ctx, li.ServiceID); errors.Is(err, core.ErrNotFound) {
+			err = nil
+		} else if err == nil {
+			held = svc.KeepsData()
+		}
+	}
+	if err != nil {
+		m.log.Warn("cannot tell whether an elastic machine holds data; keeping it", "machine", inst.ID, "node", inst.NodeID, "err", err)
+		return true
+	}
+	if held && inst.LastError != holdsDataNote {
+		m.log.Warn("keeping an elastic machine that holds a service's data", "machine", inst.ID, "node", inst.NodeID)
+		note := holdsDataNote
+		_ = m.st.System().TransitionMachineState(ctx, inst.ID, inst.State, inst.State, store.MachineUpdate{LastError: &note})
+	}
+	return held
 }
 
 // ReconcileOnce executes a full sweep: lease expiration, stuck-boot teardown,
@@ -119,6 +155,9 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 					continue
 				}
 			}
+			if m.holdsData(ctx, inst, live) {
+				continue
+			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 				rep.ExpiredLifetime++
 				poolCount[inst.PoolID]--
@@ -136,7 +175,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 
 		// 3. Draining machine with zero leases and zero live instances -> complete teardown.
 		if inst.State == core.MachineDraining {
-			if nodeBusy {
+			if nodeBusy || m.holdsData(ctx, inst, live) {
 				continue
 			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
@@ -155,7 +194,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if poolCount[inst.PoolID] <= pool.MinInstances {
 				continue
 			}
-			if ShouldReclaimIdle(inst, pool, now) {
+			if ShouldReclaimIdle(inst, pool, now) && !m.holdsData(ctx, inst, live) {
 				if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 					rep.ReclaimedIdle++
 					poolCount[inst.PoolID]--

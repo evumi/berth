@@ -7967,7 +7967,10 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     `cost_tier` (default `0` for free/static nodes; elastic pools default to `10`). Agents cannot
     overwrite these columns.
   - Stateful deployments (volumes, databases, DuckDB) pass `scheduler.WithNoEphemeral` so they never
-    land on `ephemeral` cloud nodes.
+    land on `ephemeral` cloud nodes. The scheduler takes a node listed in `only` for one the work is
+    bound to, so whoever passes a choice of nodes (database members, offline moves, restores)
+    leaves cordoned and ephemeral ones out. `machines` never deletes a VM that holds a service's
+    data.
   - `dedicated_ci` requires `worker=false` and `ingress=false` (enforced on `PATCH /nodes/{node}`,
     `Enroll`, and `Scheduler.Schedulable`) so CI workloads with native Docker never share a host
     with production services.

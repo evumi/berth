@@ -36,6 +36,12 @@ var serviceIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,79}$`)
 // ValidVolumeOwnerID reports whether id has the form of a service id (FromService).
 func ValidVolumeOwnerID(id string) bool { return serviceIDRe.MatchString(id) }
 
+// KeepsData reports whether s stores data on the node it runs on: volumes, a database, an
+// embedded DuckDB. It never runs on an Ephemeral node, which goes away with everything on it.
+func (s *Service) KeepsData() bool {
+	return s.Stateful || len(s.Volumes) > 0 || s.Source.Type == SourceDatabase || s.DuckDB != nil
+}
+
 // SharesVolumes reports whether s mounts a volume of another service.
 func (s *Service) SharesVolumes() bool {
 	return slices.ContainsFunc(s.Volumes, func(v Volume) bool { return v.FromService != "" })

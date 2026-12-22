@@ -268,7 +268,7 @@ func (r *run) execute(ctx context.Context) error {
 	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
 	// Stateful services (volumes, databases, embedded DuckDB) must never land on ephemeral
 	// cloud-provisioned nodes whose local storage is destroyed on idle reclamation.
-	if svc.Stateful || len(svc.Volumes) > 0 || svc.Source.Type == core.SourceDatabase || svc.DuckDB != nil {
+	if svc.KeepsData() {
 		ctx = scheduler.WithNoEphemeral(ctx)
 	}
 	env, err := r.os.Environment(ctx, r.dep.EnvironmentID)
@@ -1041,7 +1041,7 @@ func (r *run) warnLowDisk(ctx context.Context, nodes []core.Node) {
 }
 
 func (r *run) canScaleElasticWorker() bool {
-	if r.svc.Stateful || len(r.svc.Volumes) > 0 || r.svc.Source.Type == core.SourceDatabase || r.svc.DuckDB != nil || len(r.pubPorts) > 0 || r.ext != nil {
+	if r.svc.KeepsData() || len(r.pubPorts) > 0 || r.ext != nil {
 		return false
 	}
 	if r.pinnedNode() != "" || len(r.only) > 0 {

@@ -169,6 +169,8 @@ func (o *Orchestrator) migrationTargetReady(ctx context.Context, svc *core.Servi
 		return fmt.Errorf("node %s does not run services (it is not a worker): %w", nodeName(*n), core.ErrConflict)
 	case n.Cordoned:
 		return fmt.Errorf("node %s is cordoned: %w", nodeName(*n), core.ErrConflict)
+	case n.Ephemeral && svc.KeepsData():
+		return fmt.Errorf("node %s is a temporary cloud machine, and the service's data would be deleted with it: %w", nodeName(*n), core.ErrConflict)
 	case n.Status != core.NodeOnline || n.OfflineState != core.NodeInService || !o.connected(n.ID):
 		return fmt.Errorf("node %s is not online and in service: %w", nodeName(*n), core.ErrConflict)
 	case len(svc.DeploymentRegions) > 0 && n.Region == "":
