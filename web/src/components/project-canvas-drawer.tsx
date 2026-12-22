@@ -28,18 +28,18 @@ import {
 } from 'lucide-react'
 import { ApiError, streamLogs } from '@/lib/api'
 import { validVarKey } from '@/lib/form'
-import { SeenLines, capBuffer } from '@/lib/logs'
+import { SeenLines, batched, capBuffer, logTime, numbered, type ShownLine } from '@/lib/logs'
 import {
   classifyLogLevel,
   type ProjectCanvasEdge,
   type ProjectCanvasNode,
   type ProjectTopology,
 } from '@/lib/project-topology'
-import type { AddServiceDependencyInput, Environment, LogLine, ServiceWithStatus } from '@/lib/types'
+import type { AddServiceDependencyInput, Environment, ServiceWithStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { SourceLine } from './source'
 import { StaticSummary } from './static-site/workbench'
-import { localeFor, useLang, useT } from '@/i18n'
+import { useLang, useT, type Lang } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { CopyButton, Dot } from './common'
 import { Button } from './ui/button'
@@ -116,7 +116,7 @@ export function ProjectCanvasDrawer({
   const [tab, setTab] = React.useState<DrawerTab>(isServiceNode ? 'logs' : 'overview')
   const [paused, setPaused] = React.useState(false)
   const [pendingCount, setPendingCount] = React.useState(0)
-  const [lines, setLines] = React.useState<LogLine[]>([])
+  const [lines, setLines] = React.useState<ShownLine[]>([])
   const [levelFilter, setLevelFilter] = React.useState<LogLevelFilter>('all')
   const [stderrOnly, setStderrOnly] = React.useState(false)
   const [search, setSearch] = React.useState('')
@@ -131,7 +131,7 @@ export function ProjectCanvasDrawer({
   pausedRef.current = paused
   const isServiceNodeRef = React.useRef(isServiceNode)
   isServiceNodeRef.current = isServiceNode
-  const bufferRef = React.useRef<LogLine[]>([])
+  const bufferRef = React.useRef<ShownLine[]>([])
   const scrollerRef = React.useRef<HTMLDivElement>(null)
 
   // Reset per-node drawer state ONLY when switching selected node ID (never on 3-15s poll object refreshes).
@@ -183,10 +183,7 @@ export function ProjectCanvasDrawer({
     setConn('connecting')
     setFailure(null)
     const seen = new SeenLines()
-    let raf = 0
-
     const flush = () => {
-      raf = 0
       if (pausedRef.current) {
         capBuffer(bufferRef.current, MAX_DRAWER_LINES)
         setPendingCount(bufferRef.current.length)
@@ -203,6 +200,7 @@ export function ProjectCanvasDrawer({
       }
     }
 
+    const batches = batched(flush)
     const s = streamLogs(
       org,
       svcId,
@@ -213,18 +211,18 @@ export function ProjectCanvasDrawer({
         onFail: (e) => setFailure(e),
         onLine: (line) => {
           if (!seen.add(line)) return
-          bufferRef.current.push(line)
+          bufferRef.current.push(numbered(line))
           if (bufferRef.current.length >= 2 * MAX_DRAWER_LINES) {
             capBuffer(bufferRef.current, MAX_DRAWER_LINES)
           }
-          if (!raf) raf = requestAnimationFrame(flush)
+          batches.schedule()
         },
       },
     )
 
     return () => {
       s.close()
-      if (raf) cancelAnimationFrame(raf)
+      batches.cancel()
     }
   }, [streamActive, org, svcId, envId, attempt])
 
@@ -244,19 +242,7 @@ export function ProjectCanvasDrawer({
     }
   }
 
-  const fmtTime = React.useCallback(
-    (iso: string) => {
-      const ms = Date.parse(iso)
-      if (!Number.isFinite(ms)) return '--:--:--'
-      return new Date(ms).toLocaleTimeString(lang === 'en' ? 'en-GB' : localeFor(lang), {
-        hour12: false,
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      })
-    },
-    [lang],
-  )
+  const fmtTime = (iso: string) => logTime(lang, iso, '--:--:--')
 
   const needle = search.trim().toLowerCase()
   const visibleLines = React.useMemo(() => {
@@ -599,23 +585,9 @@ export function ProjectCanvasDrawer({
                 </div>
               ) : (
                 <div className="space-y-0.5">
-                  {visibleLines.map((l, idx) => {
-                    const lvl = classifyLogLevel(l.line, l.stderr)
-                    const colorCls =
-                      lvl === 'error'
-                        ? 'text-term-err'
-                        : lvl === 'warn'
-                          ? 'text-warning'
-                          : 'text-term-fg'
-                    return (
-                      <div key={`${l.at}-${idx}`} className="flex items-start gap-3 break-all">
-                        <span className="shrink-0 select-none tabular-nums text-term-muted">
-                          {fmtTime(l.at)}
-                        </span>
-                        <span className={cn('min-w-0 flex-1 whitespace-pre-wrap', colorCls)}>{l.line}</span>
-                      </div>
-                    )
-                  })}
+                  {visibleLines.map((l) => (
+                    <DrawerLogRow key={l.id} line={l} lang={lang} />
+                  ))}
                   {conn === 'open' && !paused && (
                     <div className="flex items-center gap-3 pt-0.5 text-term-muted">
                       <span className="tabular-nums">{fmtTime(new Date().toISOString())}</span>
@@ -962,6 +934,18 @@ export function ProjectCanvasDrawer({
     </aside>
   )
 }
+
+// Memoised: a new batch renders its own rows only.
+const DrawerLogRow = React.memo(function DrawerLogRow({ line: l, lang }: { line: ShownLine; lang: Lang }) {
+  const lvl = classifyLogLevel(l.line, l.stderr)
+  const colorCls = lvl === 'error' ? 'text-term-err' : lvl === 'warn' ? 'text-warning' : 'text-term-fg'
+  return (
+    <div className="flex items-start gap-3 break-all">
+      <span className="shrink-0 select-none tabular-nums text-term-muted">{logTime(lang, l.at, '--:--:--')}</span>
+      <span className={cn('min-w-0 flex-1 whitespace-pre-wrap', colorCls)}>{l.line}</span>
+    </div>
+  )
+})
 
 function ConnectionRow({
   edge,
