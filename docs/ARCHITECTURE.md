@@ -8004,10 +8004,11 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
   - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
     (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
     enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,
-    7-day TTL, and 10 GiB LRU disk-cap reclamation. The cap covers committed and uncommitted
+    7-day TTL, and 10 GiB LRU disk-cap reclamation. An org keeps at most 1000 committed entries,
+    dropping its own least recently used. The cap covers committed and uncommitted
     bytes (plus one 64 KiB buffer per active upload): uploads are charged the larger of the
     declared and claimed size before writing, and get it back if they fail. Uncommitted uploads
-    may hold at most a quarter of the cap and one org an eighth (never less than one maximum-size
+    may hold at most half of the cap and one org a quarter (never less than one maximum-size
     artifact or the whole cap), with 507 beyond that and 429 past 32 open reservations per org.
   - **CLI & MCP (`cli/catalog/specs_cloud_compute.go`):** `berth cloud` and `berth runner`
     commands mirror every platform/org route with `bearerScopes` parity (`cloud provider-create`

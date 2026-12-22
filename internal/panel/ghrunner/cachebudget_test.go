@@ -166,13 +166,13 @@ func TestCacheProxyUncommittedUploadsStayWithinBudget(t *testing.T) {
 	}
 }
 
-// Declared sizes alone exercise the shares, which only matter above 4 GiB.
+// Declared sizes alone exercise the shares, which only matter above 2 GiB.
 func TestCacheProxyUncommittedShares(t *testing.T) {
 	const artifact = 512 << 20
-	e := newBudgetEnv(t, 16<<30) // org share 2 GiB, all uploads 4 GiB
+	e := newBudgetEnv(t, 16<<30) // org share 4 GiB, all uploads 8 GiB
 	kept := e.put("org_other", "kept", 10)
 	for _, org := range []string{"org_a", "org_b"} {
-		for i := range 4 {
+		for i := range 8 {
 			e.mustReserve(org, fmt.Sprint(i), artifact)
 		}
 		if _, code := e.reserve(org, "over", artifact); code != http.StatusInsufficientStorage {
@@ -184,6 +184,55 @@ func TestCacheProxyUncommittedShares(t *testing.T) {
 	}
 	if !e.stored("org_other", kept) {
 		t.Fatal("committed entry lost to reservations")
+	}
+}
+
+// seed writes an index of n empty committed entries, IDs from first, older ones first.
+func (e *budgetEnv) seed(first int, n int, org string) []string {
+	e.t.Helper()
+	var entries []string
+	for i := range n {
+		id := first + i
+		at := e.now.Add(time.Duration(i-n) * time.Second).Format(time.RFC3339Nano)
+		if err := os.WriteFile(filepath.Join(e.dir, fmt.Sprintf("cache-%d.bin", id)), nil, 0o600); err != nil {
+			e.t.Fatal(err)
+		}
+		entries = append(entries, fmt.Sprintf(`{"id":%d,"org_id":%q,"repo_id":1,"key":"k%d","version":"v","committed":true,"created_at":%q,"last_accessed_at":%q}`, id, org, id, at, at))
+	}
+	return entries
+}
+
+// Empty entries cost no bytes but every request scans them and every commit writes them.
+func TestCacheProxyEntriesPerOrgAreCapped(t *testing.T) {
+	e := newBudgetEnv(t, 1024*kib)
+	entries := append(e.seed(1, 1002, "org_a"), e.seed(5000, 3, "org_b")...)
+	if err := os.WriteFile(filepath.Join(e.dir, "index.json"), []byte(`{"version":1,"entries":[`+strings.Join(entries, ",")+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.open() // an index from before the cap is trimmed on load
+	count := func() int {
+		files, err := filepath.Glob(filepath.Join(e.dir, "cache-*.bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files)
+	}
+	if n := count(); n != 1003 || e.stored("org_a", 1) || e.stored("org_a", 2) || !e.stored("org_b", 5000) {
+		t.Fatalf("%d entries after load, want the two oldest of org_a dropped", n)
+	}
+	// Entry 3 was just read, so entry 4 is now the least recently used.
+	e.now = e.now.Add(time.Minute)
+	if !e.stored("org_a", 3) {
+		t.Fatal("entry 3 missing")
+	}
+	e.now = e.now.Add(time.Minute)
+	added := e.put("org_a", "new", 0)
+	if n := count(); n != 1003 || e.stored("org_a", 4) || !e.stored("org_a", 3) || !e.stored("org_a", added) || !e.stored("org_b", 5000) {
+		t.Fatalf("%d entries after a commit, want entry 4 dropped", n)
+	}
+	e.open()
+	if n := count(); n != 1003 || !e.stored("org_a", added) {
+		t.Fatalf("%d entries after restart", n)
 	}
 }
 

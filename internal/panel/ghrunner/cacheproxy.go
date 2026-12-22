@@ -26,7 +26,8 @@ const (
 	uncommittedEntryTTL      = 1 * time.Hour
 	defaultCacheSweepEvery   = 15 * time.Minute
 	cacheIndexFilename       = "index.json"
-	maxOpenReservations      = 32 // uncommitted entries per org
+	maxOpenReservations      = 32   // uncommitted entries per org
+	maxEntriesPerOrg         = 1000 // committed; the byte budget does not bound small ones
 )
 
 type cacheTokenClaims struct {
@@ -187,7 +188,7 @@ func (c *CacheProxy) Sweep() (removed int) {
 			dirty = true
 		}
 	}
-	if n := c.evictLocked(c.maxTotalBytes); n > 0 {
+	if n := c.trimLocked("") + c.evictLocked(c.maxTotalBytes); n > 0 {
 		removed += n
 		dirty = true
 	}
@@ -350,7 +351,7 @@ func (c *CacheProxy) reserveLocked(orgID string, n int64) bool {
 	if u := c.open[orgID]; u != nil {
 		orgBytes = u.bytes
 	}
-	if c.openBytes+n > max(c.maxTotalBytes/4, floor) || orgBytes+n > max(c.maxTotalBytes/8, floor) {
+	if c.openBytes+n > max(c.maxTotalBytes/2, floor) || orgBytes+n > max(c.maxTotalBytes/4, floor) {
 		return false
 	}
 	c.evictLocked(c.maxTotalBytes - n)
@@ -409,24 +410,7 @@ func (c *CacheProxy) evictLocked(target int64) int {
 			committed = append(committed, e)
 		}
 	}
-	// Evict least-recently-used entries first; tie-break by CreatedAt then ID.
-	sort.Slice(committed, func(i, j int) bool {
-		ai := committed[i].LastAccessedAt
-		if ai.IsZero() {
-			ai = committed[i].CreatedAt
-		}
-		aj := committed[j].LastAccessedAt
-		if aj.IsZero() {
-			aj = committed[j].CreatedAt
-		}
-		if !ai.Equal(aj) {
-			return ai.Before(aj)
-		}
-		if !committed[i].CreatedAt.Equal(committed[j].CreatedAt) {
-			return committed[i].CreatedAt.Before(committed[j].CreatedAt)
-		}
-		return committed[i].ID < committed[j].ID
-	})
+	sortLeastRecentlyUsed(committed)
 	evicted := 0
 	for _, e := range committed {
 		if c.used <= target {
@@ -436,6 +420,48 @@ func (c *CacheProxy) evictLocked(target int64) int {
 		evicted++
 	}
 	return evicted
+}
+
+func sortLeastRecentlyUsed(entries []*cacheEntry) {
+	used := func(e *cacheEntry) time.Time {
+		if e.LastAccessedAt.IsZero() {
+			return e.CreatedAt
+		}
+		return e.LastAccessedAt
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if ai, bi := used(a), used(b); !ai.Equal(bi) {
+			return ai.Before(bi)
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
+}
+
+// trimLocked drops the least recently used committed entries an org holds beyond
+// maxEntriesPerOrg. An empty orgID trims every org.
+func (c *CacheProxy) trimLocked(orgID string) int {
+	byOrg := map[string][]*cacheEntry{}
+	for _, e := range c.entries {
+		if e.Committed && (orgID == "" || e.OrgID == orgID) {
+			byOrg[e.OrgID] = append(byOrg[e.OrgID], e)
+		}
+	}
+	trimmed := 0
+	for _, list := range byOrg {
+		if len(list) <= maxEntriesPerOrg {
+			continue
+		}
+		sortLeastRecentlyUsed(list)
+		for _, e := range list[:len(list)-maxEntriesPerOrg] {
+			c.removeLocked(e)
+			trimmed++
+		}
+	}
+	return trimmed
 }
 
 // MintToken issues an HMAC-SHA256 bearer token scoped to one (orgID, repoID).
@@ -883,6 +909,7 @@ func (c *CacheProxy) handleCommit(w http.ResponseWriter, r *http.Request, claims
 			e.Committed = true
 		}
 		e.LastAccessedAt = now
+		c.trimLocked(e.OrgID)
 		c.evictLocked(c.maxTotalBytes)
 	} else {
 		ok = false
