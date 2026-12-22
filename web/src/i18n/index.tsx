@@ -1,9 +1,7 @@
 import { useSyncExternalStore } from 'react'
-import { zh, type Messages } from './zh'
-import { en } from './en'
-import { ja } from './ja'
-import { es } from './es'
+import type { Messages } from './zh'
 import { ApiError } from '@/lib/api'
+import { reloadAppOnce } from '@/lib/app-recovery'
 
 export type Lang = 'zh' | 'en' | 'ja' | 'es'
 
@@ -30,7 +28,24 @@ export function pickLangWithFallback<T>(l: Lang, map: { zh: T; en: T; ja?: T; es
 }
 
 const KEY = 'berth_lang'
-const dicts: Record<Lang, Messages> = { zh, en, ja, es }
+/** One chunk per catalog: only the language in use is downloaded. */
+const loaders: Record<Lang, () => Promise<Messages>> = {
+  zh: () => import('./zh').then((m) => m.zh),
+  en: () => import('./en').then((m) => m.en),
+  ja: () => import('./ja').then((m) => m.ja),
+  es: () => import('./es').then((m) => m.es),
+}
+const dicts: Partial<Record<Lang, Messages>> = {}
+
+/**
+ * zh.common.loading, the only translated text in the prerendered shell. Hydration has to
+ * repeat it whatever the language is, without downloading the Chinese catalog.
+ */
+export const SHELL_LOADING = '正在加载…'
+
+export async function loadLang(l: Lang): Promise<Messages> {
+  return (dicts[l] ??= await loaders[l]())
+}
 
 function isLang(v: string | null): v is Lang {
   return v !== null && (SUPPORTED_LANGS as readonly string[]).includes(v)
@@ -54,8 +69,38 @@ function applyHtmlLang() {
 }
 applyHtmlLang()
 
-export function setLang(l: Lang) {
-  if (!isLang(l)) return
+/**
+ * Must finish before the first render or hydration. If the active catalog cannot be fetched,
+ * any other one beats a page that never leaves its skeleton; the stored choice is kept.
+ */
+export async function loadActiveLang(): Promise<void> {
+  let failure: unknown
+  for (const l of [lang, ...SUPPORTED_LANGS]) {
+    try {
+      await loadLang(l)
+      lang = l
+      applyHtmlLang()
+      return
+    } catch (err) {
+      failure = err
+      // A new deployment replaced the chunks: reload once, and do not render meanwhile.
+      if (reloadAppOnce()) return new Promise<void>(() => {})
+    }
+  }
+  throw failure
+}
+
+const failSubs = new Set<() => void>()
+/** Called when a language switch could not download its catalog. */
+export function onLangLoadError(f: () => void) {
+  failSubs.add(f)
+  return () => failSubs.delete(f)
+}
+
+/** The last language asked for: a slow download must not override a later choice. */
+let wanted: Lang = lang
+
+function switchTo(l: Lang) {
   lang = l
   try {
     localStorage.setItem(KEY, l)
@@ -66,21 +111,41 @@ export function setLang(l: Lang) {
   subs.forEach((f) => f())
 }
 
+/** Switches at once if the catalog is here, otherwise when it has arrived. */
+export function setLang(l: Lang) {
+  if (!isLang(l)) return
+  wanted = l
+  if (dicts[l]) return switchTo(l)
+  loadLang(l).then(
+    () => {
+      if (wanted === l) switchTo(l)
+    },
+    () => {
+      if (wanted !== l) return
+      wanted = lang
+      failSubs.forEach((f) => f())
+    },
+  )
+}
+
 function subscribe(f: () => void) {
   subs.add(f)
   return () => subs.delete(f)
 }
 
 export function useLang(): Lang {
-  return useSyncExternalStore(subscribe, () => lang, () => 'zh' as Lang)
+  // Hydration uses the loaded language too: the shell's one translated label is handled where
+  // it is drawn (components/loading.tsx), and the other catalogs are not there to render.
+  return useSyncExternalStore(subscribe, () => lang, () => lang)
 }
 
 export function useT(): Messages {
-  return dicts[useLang()]
+  return dicts[useLang()]!
 }
 
+/** A catalog that has not been loaded reads as the active one. */
 export function getT(locale: Lang = lang): Messages {
-  return dicts[locale]
+  return dicts[locale] ?? dicts[lang]!
 }
 
 /** Turns any thrown value into a sentence that says what to do next. */
