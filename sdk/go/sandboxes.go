@@ -279,7 +279,8 @@ func WithSandboxHTTPClient(hc *http.Client) SandboxClientOption {
 	}
 }
 
-// WithSandboxTimeout sets the default per-request timeout used when ctx has no deadline.
+// WithSandboxTimeout sets the default per-request timeout used when ctx has no deadline. A file
+// transfer may take longer, as long as it keeps moving.
 func WithSandboxTimeout(d time.Duration) SandboxClientOption {
 	return func(c *SandboxClient) {
 		if d > 0 {
