@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"math"
 	"mime"
 	"net/http"
@@ -404,7 +403,7 @@ func (s *Server) serveOTelRUM(w http.ResponseWriter, r *http.Request, t *table, 
 	}
 	defer release()
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRUMBodyBytes+1))
+	body, err := receiveBody(w, r, maxRUMBodyBytes)
 	if err != nil {
 		http.Error(w, "read body failed", http.StatusBadRequest)
 		return

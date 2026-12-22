@@ -442,7 +442,7 @@ func (s *Server) writeMetrics(w io.Writer) {
 	fmt.Fprintf(w, "edge_waf_queued %d\n", wq.Queued)
 	fmt.Fprintln(w, "# HELP edge_waf_queue_rejected_total Requests that could not acquire a WAF inspection slot (followed their failure policy).")
 	fmt.Fprintln(w, "# TYPE edge_waf_queue_rejected_total counter")
-	fmt.Fprintf(w, "edge_waf_queue_rejected_total{reason=\"full\"} %d\nedge_waf_queue_rejected_total{reason=\"timeout\"} %d\n", wq.RejectedFull, wq.RejectedTimeout)
+	fmt.Fprintf(w, "edge_waf_queue_rejected_total{reason=\"full\"} %d\nedge_waf_queue_rejected_total{reason=\"timeout\"} %d\nedge_waf_queue_rejected_total{reason=\"buffering\"} %d\n", wq.RejectedFull, wq.RejectedTimeout, wq.RejectedBuffering)
 	wr := s.WAFResponse()
 	fmt.Fprintln(w, "# HELP edge_waf_response_transactions Requests awaiting WAF response inspection.")
 	fmt.Fprintln(w, "# TYPE edge_waf_response_transactions gauge")

@@ -257,13 +257,13 @@ func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostE
 // upstream call outlives the visitor's connection: beacons are often sent while a page unloads.
 func (s *Server) forwardEvent(w http.ResponseWriter, r *http.Request, e *hostEntry) {
 	w.Header().Set("Cache-Control", "no-store")
-	body, err := outbound.ReadLimited(r.Body, maxAnalyticsEvent)
-	if err == outbound.ErrTooLarge {
-		http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
-		return
-	}
+	body, err := receiveBody(w, r, maxAnalyticsEvent)
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxAnalyticsEvent {
+		http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), analyticsUpstreamTTL)

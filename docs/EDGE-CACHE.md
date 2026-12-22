@@ -136,7 +136,7 @@ own `Server-Timing` values (`berth-*`) are not stored either; a served entry car
   forwarding as many as it may, 16 per hostname (`limit="host"`) and 64 in all (`limit="edge"`).
   A beacon never waits for a slot, and page requests do not use these slots.
   `edge_waf_in_flight`, `edge_waf_capacity`, `edge_waf_queued` and
-  `edge_waf_queue_rejected_total{reason="full|timeout"}` are the WAF request-phase admission
+  `edge_waf_queue_rejected_total{reason="full|timeout|buffering"}` are the WAF request-phase admission
   queue (WAF.md); `edge_waf_response_transactions`, `edge_waf_response_capacity` and
   `edge_waf_response_overflow_total` are the WAF response-inspection admission (WAF.md);
   `edge_waf_rate_keys` and `edge_waf_rate_overflow_total` are the clients the custom-rule rate

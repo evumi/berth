@@ -59,7 +59,8 @@ The inspection timeout is the budget of a request without a body; each KiB of in
 paranoia level 1). With one fixed value a body padded to a few KiB timed out, which fail-open
 passes uninspected and fail-closed refuses. Receiving the body prefix does not hold an inspection
 slot: up to 256 requests may be buffering at once, 192 of them one organization's (past either
-bound the request follows its fail mode), and a slot is taken only once the body is here.
+bound the request follows its fail mode and counts as `reason="buffering"`), and a slot is taken
+only once the body is here.
 
 Events wait on the node, in a queue of at most 1000, until a heartbeat hands them to the panel.
 The queue and the counters (inspections, blocks, the per-hour blocks behind "blocked in the last
@@ -450,7 +451,7 @@ Edge admits as many concurrent inspections as the running plugin's slot count (t
 before any plugin has started. Short bursts above that capacity wait in a bounded FIFO queue
 (at most 256 waiters) sharing the request's inspection timeout budget instead of rejecting
 immediately; a waiter whose budget expires or that arrives when the queue is full follows the
-profile's failure policy and increments `edge_waf_queue_rejected_total{reason="timeout|full"}`
+profile's failure policy and increments `edge_waf_queue_rejected_total{reason="timeout|full|buffering"}`
 (exposed alongside `edge_waf_in_flight`, `edge_waf_capacity`, and `edge_waf_queued` on
 `/_berth/metrics`). Within the engine itself, a request that cannot get a slot waits bounded by
 its context's deadline (a context with no deadline fails immediately). Together these bounds let

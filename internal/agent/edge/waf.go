@@ -105,6 +105,20 @@ var errWAFUnavailable = errors.New("WAF response inspection unavailable")
 // client must still not hold the buffer forever, so this is generous but bounded.
 const bodyReceiveTimeout = 5 * time.Second
 
+// receiveBody reads the body of a request the edge answers itself, within bodyReceiveTimeout: a
+// client that stalls must not keep what the request holds. A longer body comes back with more
+// than limit bytes.
+func receiveBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout)) // not every writer has deadlines
+	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err == nil && int64(len(b)) <= limit {
+		// Otherwise it stays: the server reads the rest of a body before it sends the answer.
+		_ = controller.SetReadDeadline(time.Time{})
+	}
+	return b, err
+}
+
 // WAF is an out-of-process inspector. Edge never imports the engine.
 type WAF interface {
 	Configure(context.Context, []core.WAFProfile) error
@@ -155,6 +169,7 @@ type WAFQueueStats struct {
 	InFlight, Capacity, Queued int64
 	RejectedFull               uint64
 	RejectedTimeout            uint64
+	RejectedBuffering          uint64
 }
 
 // WAFQueue returns the current request-phase WAF admission counters (also on /_berth/metrics).
@@ -165,6 +180,8 @@ func (s *Server) WAFQueue() WAFQueueStats {
 		Queued:          s.wafQueued.Load(),
 		RejectedFull:    s.wafQueueFull.Load(),
 		RejectedTimeout: s.wafQueueTimeout.Load(),
+
+		RejectedBuffering: s.wafBufferingRefused.Load(),
 	}
 }
 

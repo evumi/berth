@@ -7,13 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"hash/fnv"
-	"io"
 	"net/http"
 	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/evumi/berth/internal/flags"
 )
@@ -146,13 +144,8 @@ func (s *Server) serveFlags(w http.ResponseWriter, r *http.Request, t *table, e 
 	// node, and how long a client takes to send must not keep one.
 	var raw []byte
 	if r.Method == http.MethodPost && r.Body != nil {
-		// Best effort: a response writer without deadlines still has the size limit.
-		controller := http.NewResponseController(w)
-		_ = controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout))
 		var err error
-		raw, err = io.ReadAll(io.LimitReader(r.Body, flagsMaxBodyBytes+1))
-		_ = controller.SetReadDeadline(time.Time{})
-		if err != nil {
+		if raw, err = receiveBody(w, r, flagsMaxBodyBytes); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}

@@ -52,7 +52,7 @@ func TestSlowUploadsLeaveBufferingRoomForOtherOrgs(t *testing.T) {
 	// Every upload has either been refused or is waiting for its body.
 	deadline := time.Now().Add(4 * time.Second)
 	for settled := int64(0); settled < 2*wafBufferingMax; {
-		settled = srv.wafBuffering.Load() + srv.wafBufferingRefused.Load()
+		settled = srv.wafBuffering.Load() + int64(srv.WAFQueue().RejectedBuffering)
 		if time.Now().After(deadline) {
 			t.Fatalf("only %d uploads settled", settled)
 		}

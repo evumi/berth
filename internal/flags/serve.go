@@ -42,6 +42,8 @@ type Handler struct {
 	parsed map[string]parsedDoc
 }
 
+const maxParsed = 256
+
 type parsedDoc struct {
 	digest string
 	doc    Document
@@ -61,8 +63,8 @@ func (h *Handler) document(envKey string, snap Snapshot) (Document, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.parsed == nil {
-		h.parsed = map[string]parsedDoc{}
+	if h.parsed == nil || len(h.parsed) >= maxParsed {
+		h.parsed = map[string]parsedDoc{} // preview environments come and go
 	}
 	h.parsed[envKey] = parsedDoc{snap.Digest, doc}
 	return doc, nil
