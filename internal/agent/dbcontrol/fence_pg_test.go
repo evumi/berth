@@ -56,26 +56,31 @@ func TestPostgresFenceAgainstRealServer(t *testing.T) {
 	defer busy.Process.Kill()
 	time.Sleep(time.Second)
 
-	o, err := planPostgres(&agentpb.DatabaseControl{Op: "fence"}, map[string]string{"POSTGRES_USER": "app", "POSTGRES_DB": "postgres"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := o.steps[0]
-	argv := append([]string(nil), s.argv...)
-	for i, a := range argv { // the container's socket and port become this test server's
-		if a == "/var/run/postgresql" {
-			argv[i] = dir
+	// runStep runs one planned step against this test's server and returns its output.
+	runStep := func(op string) ([]byte, error) {
+		t.Helper()
+		o, err := planPostgres(&agentpb.DatabaseControl{Op: op}, map[string]string{"POSTGRES_USER": "app", "POSTGRES_DB": "postgres"})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if a == "5432" {
-			argv[i] = port
+		s := o.steps[0]
+		argv := append([]string(nil), s.argv...)
+		for i, a := range argv { // the container's socket and port become this test server's
+			if a == "/var/run/postgresql" {
+				argv[i] = dir
+			}
+			if a == "5432" {
+				argv[i] = port
+			}
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Env = append(os.Environ(), append(s.env, "PGDATA="+data, "PATH="+gnuSedPath(t))...)
+		cmd.Stdin = strings.NewReader(s.stdin)
+		return cmd.CombinedOutput()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), append(s.env, "PGDATA="+data, "PATH="+gnuSedPath(t))...)
-	cmd.Stdin = strings.NewReader(s.stdin)
-	out, err := cmd.CombinedOutput()
+	out, err := runStep("fence")
 	if err != nil {
 		t.Fatalf("fence failed: %v\n%s", err, out)
 	}
@@ -92,6 +97,16 @@ func TestPostgresFenceAgainstRealServer(t *testing.T) {
 	}
 	if _, err := parsePgStatus([]byte(lastNonEmpty(string(out)))); err != nil {
 		t.Fatalf("status line: %v\n%s", err, out)
+	}
+	// The agent's own socket session stays open to a fenced member: status, the database list and
+	// a second fence (the panel retries one) must still work, or nothing can read or lift it.
+	for _, op := range []string{"status", "databases", "fence"} {
+		if out, err := runStep(op); err != nil {
+			t.Fatalf("%s on a fenced member: %v\n%s", op, err, out)
+		}
+	}
+	if out, err := exec.Command("psql", "-h", "127.0.0.1", "-p", port, "-U", "app", "-d", "postgres", "-Atc", "SELECT 1").CombinedOutput(); err == nil || !strings.Contains(string(out), "rejects connection") {
+		t.Fatalf("a TCP client was let in by the repeated fence: %v %s", err, out)
 	}
 }
 

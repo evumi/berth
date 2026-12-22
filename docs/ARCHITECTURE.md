@@ -4098,7 +4098,8 @@ only a new or changed member count is checked, so an existing two-member cluster
   continues from there; from the switchover on, cancel does not interrupt.
 - **Switchover** per engine:
   - Postgres: PgBouncer pauses on every proxy (running transactions finish, new ones wait), the
-    old primary rejects new TCP and socket clients, terminates existing clients, checkpoints
+    old primary rejects new TCP clients (the local socket stays open for the agent's own
+    execs), terminates existing clients, checkpoints
     and stops cleanly (which ships all its WAL; the fence reloads the configuration in one
     statement and waits for it in the next, because a backend applies a reload only between
     statements, and it terminates the other sessions one by one), the target is promoted

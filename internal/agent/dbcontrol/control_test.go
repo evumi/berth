@@ -153,8 +153,11 @@ func TestPostgresFenceClosesClientPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.steps) != 1 || !strings.Contains(p.steps[0].stdin, "host all all all reject") || !strings.Contains(p.steps[0].stdin, "local all all reject") {
+	if len(p.steps) != 1 || !strings.Contains(p.steps[0].stdin, "host all all all reject") {
 		t.Fatal("TCP clients not blocked")
+	}
+	if strings.Contains(p.steps[0].stdin, "local all") {
+		t.Fatal("the fence rejects the local socket, which is how the agent reads and unfences the member")
 	}
 	s := p.steps[0]
 	if s.argv[3] != "/var/run/postgresql" || !strings.Contains(s.stdin, "pg_terminate_backend(p, 5000)") || strings.Index(s.stdin, "pg_terminate_backend") > strings.Index(s.stdin, "CHECKPOINT") {

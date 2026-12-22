@@ -440,8 +440,11 @@ sleep 1`}, timeout: 5 * time.Second}
 		return &op{steps: []step{clear, signal, reload}}, nil
 	case "fence":
 		// Reject new TCP clients and terminate existing ones before reading the final LSN.
-		// Replication connections remain allowed; the local socket is for this control session.
-		fence := psql(env, `\! sed -i '1i host all all all reject # berth-fence\nlocal all all reject # berth-fence' "$PGDATA/pg_hba.conf"
+		// Replication connections remain allowed. The local socket stays open: it is how this
+		// agent reads the member (status, databases) and lifts the fence, and a "local" reject
+		// locked it out of all three, a repeated fence included. Only agent execs use the
+		// socket; no application reaches it.
+		fence := psql(env, `\! sed -i '1i host all all all reject # berth-fence' "$PGDATA/pg_hba.conf"
 \if :SHELL_ERROR
 SELECT 1/0;
 \endif
