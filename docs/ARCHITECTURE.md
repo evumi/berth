@@ -8009,7 +8009,8 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     included.
   - **One placement per job:** the webhook, the dispatcher and the reconciler make one attempt
     per job at a time, from the job as it is now. A runner made for a job that ended or got one
-    meanwhile is given up, and finished job rows are never updated again.
+    meanwhile is given up, and finished job rows are never updated again. A stop also ends a
+    container runner that still waits for a slot on the node or for its image.
   - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
     (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
     enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,

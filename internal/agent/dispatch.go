@@ -227,9 +227,20 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		importCtx, stop = context.WithCancel(sessCtx)
 		d.addStream(id, stop)
 	}
+	// The same for a CI runner: until its image is there, no container shows that it is coming.
+	runner, runnerCtx := "", agentCtx
+	if r := msg.GetRunEphemeralRunner(); r != nil {
+		var stop context.CancelFunc
+		runnerCtx, stop = context.WithCancel(agentCtx)
+		runner = runnerStream(r.GetOrgId(), r.GetJobId())
+		d.addStream(runner, stop)
+	}
 	go func() {
 		if importCtx != nil {
 			defer d.removeStream(id)
+		}
+		if runner != "" {
+			defer d.removeStream(runner)
 		}
 		sem := d.cmdSem
 		ctx := agentCtx
@@ -259,6 +270,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			}
 		case *agentpb.PanelMessage_RunEphemeralRunner:
 			// Ephemeral CI jobs may run for up to an hour and must not starve deployment cmdSem slots.
+			ctx = runnerCtx
 			if d.runnerSem != nil {
 				sem = d.runnerSem
 			} else {
@@ -305,7 +317,11 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 					res = canceledImport(nil)
 					res.RequestId = id
 				}
-				d.cache.finish(id, entry, res, false)
+				stopped := runner != "" && d.streamStopped(runner)
+				if stopped {
+					res.Error = "the runner was stopped"
+				}
+				d.cache.finish(id, entry, res, stopped)
 				d.result(agentCtx, res)
 				return
 			}
@@ -333,6 +349,9 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		if isLogs {
 			keep = keep || d.streamStopped(id)
 			d.removeStream(id)
+		}
+		if runner != "" {
+			keep = keep || d.streamStopped(runner) // a repeated request must not start it after all
 		}
 		d.cache.finish(id, entry, res, keep)
 		d.result(agentCtx, res)
@@ -435,6 +454,10 @@ func (d *dispatcher) stopStream(id string) {
 		cancel()
 	}
 }
+
+// runnerStream is the stream id under which a CI runner can be stopped. The panel names the
+// runner, not the request that started it.
+func runnerStream(orgID, jobID string) string { return "runner\x00" + orgID + "\x00" + jobID }
 
 func (d *dispatcher) streamStopped(id string) bool {
 	d.streamsMu.Lock()
@@ -1360,6 +1383,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.runnerRt == nil {
 			return &agentpb.CommandResult{Error: "ephemeral runners are not available on this node"}
 		}
+		d.stopStream(runnerStream(c.StopEphemeralRunner.GetOrgId(), c.StopEphemeralRunner.GetJobId()))
 		if err := d.runnerRt.StopEphemeralRunner(ctx, c.StopEphemeralRunner.GetJobId(), c.StopEphemeralRunner.GetOrgId()); err != nil {
 			return fail(err, nil)
 		}

@@ -202,7 +202,11 @@ func (r *Runtime) RunEphemeralRunner(ctx context.Context, req *agentpb.RunEpheme
 		}
 	}
 
-	created, err := r.cli.ContainerCreate(ctx, createOpts)
+	// A stop does not cut this short: the engine could finish creating a container that nobody
+	// removes. With ctx done it is not started.
+	createCtx, cancelCreate := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	created, err := r.cli.ContainerCreate(createCtx, createOpts)
+	cancelCreate()
 	if err != nil {
 		return nil, fmt.Errorf("runner create container: %w", err)
 	}
