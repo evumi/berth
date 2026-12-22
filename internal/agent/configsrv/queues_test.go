@@ -482,10 +482,14 @@ func TestSettle(t *testing.T) {
 		{`not json`, "a,b,c", nil},
 		{`{"retries":[{"id":"b","delaySeconds":` + f(5) + `}]}`, "a,c", map[time.Duration]string{5 * time.Second: "b"}},
 		{`{"acks":["a"],"retryAll":{}}`, "a", map[time.Duration]string{-1: "b,c"}},
+		{`{"acks":["a"],"retryAll":{},"failed":true}`, "a", map[time.Duration]string{-1: "b,c"}},
 		{`{"ackAll":true,"retries":[{"id":"c"}]}`, "a,b", map[time.Duration]string{-1: "c"}},
 		{`{"retries":[{"id":"zzz"}]}`, "a,b,c", nil},
 	} {
-		acks, retries := settle(false, ids, []byte(tc.body))
+		acks, retries, failed := settle(false, ids, []byte(tc.body))
+		if failed != strings.Contains(tc.body, "failed") {
+			t.Errorf("%s: failed %v", tc.body, failed)
+		}
 		if strings.Join(acks, ",") != tc.acks || len(retries) != len(tc.retries) {
 			t.Errorf("%s: acks %v retries %v", tc.body, acks, retries)
 		}
@@ -495,7 +499,7 @@ func TestSettle(t *testing.T) {
 			}
 		}
 	}
-	if acks, _ := settle(true, []string{"a"}, []byte(`{"retryAll":{}}`)); len(acks) != 1 {
+	if acks, _, _ := settle(true, []string{"a"}, []byte(`{"retryAll":{}}`)); len(acks) != 1 {
 		t.Error("an alarm's 2xx is an ack")
 	}
 }

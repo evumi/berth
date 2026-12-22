@@ -5299,7 +5299,7 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   timeout or a reset retries the batch with the backoff (10 s doubling, capped at 1 h, computed
   in Lua and in Go alike); after `max_attempts` the message goes to the DLQ. A 2xx answer may
   carry `{acks, retries, ackAll, retryAll}`: explicit entries first, then `retryAll`, else
-  implicit ack. A connection that cannot be opened (no listener yet, a stopping container) is
+  implicit ack; with `failed` the retried messages count as failures. A connection that cannot be opened (no listener yet, a stopping container) is
   not an attempt: the batch is released and tried again 5 s later. Pull leases are
   `<message id>.<attempt>`, so a late ack after the visibility timeout does nothing.
   `dedup_id` is per queue for 24 h. A retry uses the same id for each logical message, returns

@@ -350,6 +350,8 @@ type settleBody struct {
 	RetryAll *struct {
 		DelaySeconds *float64 `json:"delaySeconds"`
 	} `json:"retryAll"`
+	// Failed: the handler ended with an error after it had acknowledged messages.
+	Failed bool `json:"failed"`
 }
 
 func delayOf(v *float64) time.Duration {
@@ -447,7 +449,7 @@ func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string,
 		}
 		return
 	}
-	acks, retries := settle(d.IsAlarms(), ids, res.Body)
+	acks, retries, failed := settle(d.IsAlarms(), ids, res.Body)
 	out.Result = "ok"
 	ackLeases := make([]string, 0, len(acks))
 	for _, id := range acks {
@@ -457,6 +459,9 @@ func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string,
 		s.cfg.Log.Debug("queue settle", "queue", d.Name, "err", err)
 	}
 	out.Result = "retry"
+	if failed {
+		out.Result, out.Error = "failed", "the handler failed after acknowledging messages"
+	}
 	for delay, rids := range retries {
 		ls := make([]string, 0, len(rids))
 		for _, id := range rids {
@@ -470,11 +475,11 @@ func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string,
 
 // settle splits a batch by the consumer's 2xx answer: explicit acks and retries first, then
 // retryAll for the rest, else everything else is acknowledged (implicit ack).
-func settle(alarm bool, ids []string, body []byte) (acks []string, retries map[time.Duration][]string) {
+func settle(alarm bool, ids []string, body []byte) (acks []string, retries map[time.Duration][]string, failed bool) {
 	retries = map[time.Duration][]string{}
 	var sb settleBody
 	if alarm || len(body) == 0 || json.Unmarshal(body, &sb) != nil {
-		return ids, retries
+		return ids, retries, false
 	}
 	in := map[string]bool{}
 	for _, id := range ids {
@@ -505,7 +510,7 @@ func settle(alarm bool, ids []string, body []byte) (acks []string, retries map[t
 			acks = append(acks, id)
 		}
 	}
-	return acks, retries
+	return acks, retries, sb.Failed
 }
 
 func failure(r invoke.Result) string {

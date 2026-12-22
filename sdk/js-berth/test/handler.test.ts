@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type AlarmInfo, type Handlers, type MessageBatch, type ScheduledController, createHandler, toNodeHandler } from '../src/index.js';
 
 const SECRET = 'bsk_handler_test';
@@ -105,6 +105,7 @@ describe('queue batches', () => {
   });
 
   it('keeps acknowledgements when the handler throws', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
     const fail = (decide: (b: MessageBatch) => void) =>
       run(
         {
@@ -120,10 +121,13 @@ describe('queue batches', () => {
       b.messages[1]!.retry({ delaySeconds: 30 });
     });
     expect(r.status).toBe(200);
-    expect(r.json).toEqual({ acks: ['m1'], retries: [{ id: 'm2', delaySeconds: 30 }], retryAll: {} });
+    expect(r.json).toEqual({ acks: ['m1'], retries: [{ id: 'm2', delaySeconds: 30 }], retryAll: {}, failed: true });
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('queue handler failed'), expect.objectContaining({ message: 'smtp down' }));
     r = await fail((b) => b.ackAll());
-    expect(r.json).toEqual({ acks: [], retries: [], ackAll: true });
+    expect(r.json).toEqual({ acks: [], retries: [], ackAll: true, failed: true });
     expect((await fail((b) => b.messages[0]!.retry())).status).toBe(500);
+    expect(logged).toHaveBeenCalledTimes(2);
+    logged.mockRestore();
   });
 });
 
