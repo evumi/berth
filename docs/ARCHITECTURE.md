@@ -4318,8 +4318,14 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
   member until the first `proxy_read`, then exactly the chosen ones; the writer and reader
   hostgroups 10 and 20 and their `read_only` monitor are unchanged). The user also exists in MySQL
   with `SELECT` on the application's database only (not on `mysql.*`), created once by
-  `proxy_read` through the proxy's writer and replicated to the members, so even a fallback read
-  cannot write. Its password is the application user's at creation; rotating `MYSQL_PASSWORD` is
+  `proxy_read` through the proxy's writer and replicated to the members (it is created again
+  while its `SELECT` grant is missing, not only while the user is), so even a fallback read
+  cannot write. `proxy_read` loads hostgroup 30 only when the runtime's list differs from the
+  chosen one. The monitor puts the writer into hostgroup 10 at runtime only, so every load (here
+  and in `proxy_pause`, `proxy_resume` and `proxy_offline`, `dbcontrol.proxysqlEdit`) carries the
+  runtime's writer rows along and takes them out of the configured table again: a load without
+  them breaks the writer's running transactions, and the monitor puts it back `ONLINE`, a paused
+  one too. The user's password is the application user's at creation; rotating `MYSQL_PASSWORD` is
   not followed (recreate the user, or redeploy after dropping it). The external TLS port (3307)
   has no read entry.
 - **Redis/Valkey**: the same host, port `6381` (`databases.RedisReadPort`). Each node's forwarder

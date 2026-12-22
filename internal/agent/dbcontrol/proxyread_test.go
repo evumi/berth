@@ -3,7 +3,6 @@ package dbcontrol
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -15,11 +14,11 @@ type fakeProxy struct {
 	steps    []step
 	dbs      string // pg_database listing
 	readFile string // current berth-read.ini
-	user     string // MySQL: how many read users exist
-	runtime  string // ProxySQL runtime hostgroup count, "" counts the INSERTs
+	user     string // MySQL: how many SELECT grants the read user has (its user always exists)
+	runtime  string // ProxySQL runtime read hostgroup, one hostname per line; a load replaces it
+	stuck    bool   // a load leaves the runtime as it is
 	shown    string // PgBouncer SHOW DATABASES in CSV, "" echoes the written file
 	written  string
-	inserts  int
 }
 
 func (f *fakeProxy) exec(_ context.Context, s step) ([]byte, error) {
@@ -46,14 +45,22 @@ func (f *fakeProxy) exec(_ context.Context, s step) ([]byte, error) {
 		}
 		return []byte(b.String()), nil
 	case strings.Contains(s.stdin, "FROM mysql.user"):
+		return []byte("1\n"), nil // the client that made the user died before its GRANT
+	case strings.Contains(s.stdin, "FROM information_schema.SCHEMA_PRIVILEGES"):
 		return []byte(f.user + "\n"), nil
-	case strings.Contains(s.stdin, "FROM runtime_mysql_servers"):
-		if f.runtime != "" {
-			return []byte(f.runtime + "\n"), nil
+	case strings.Contains(s.stdin, "INSERT INTO mysql_servers (hostgroup_id"):
+		if !f.stuck {
+			var hosts []string
+			for _, l := range strings.Split(s.stdin, "\n") {
+				if _, rest, ok := strings.Cut(l, "VALUES (30, '"); ok {
+					h, _, _ := strings.Cut(rest, "'")
+					hosts = append(hosts, h)
+				}
+			}
+			f.runtime = strings.Join(hosts, "\n")
 		}
-		return []byte(strconv.Itoa(f.inserts) + "\n"), nil
-	case strings.Contains(s.stdin, "INSERT INTO mysql_servers"):
-		f.inserts = strings.Count(s.stdin, "INSERT INTO mysql_servers")
+	case strings.Contains(s.stdin, "FROM runtime_mysql_servers"):
+		return []byte(f.runtime + "\n"), nil
 	}
 	return nil, nil
 }
@@ -153,7 +160,8 @@ func TestMySQLProxyReadCreatesTheUserAndFillsTheHostgroup(t *testing.T) {
 			t.Fatalf("a password is in argv: %q", s.argv)
 		}
 	}
-	// The user exists already: nothing is created (a statement per call would fill the binlog).
+	// The user exists already and so does its grant: nothing is created (a statement per call
+	// would fill the binlog). A user without its grant gets it: the first run above is that case.
 	f2 := &fakeProxy{user: "1"}
 	if _, err := proxyRead(context.Background(), readQ("mysql", "db--m1"), proxyEnv, f2.exec); err != nil {
 		t.Fatal(err)
@@ -162,7 +170,7 @@ func TestMySQLProxyReadCreatesTheUserAndFillsTheHostgroup(t *testing.T) {
 		t.Fatal("an existing read user was created again")
 	}
 	// The runtime table disagreeing with the list is an error.
-	f3 := &fakeProxy{user: "1", runtime: "5"}
+	f3 := &fakeProxy{user: "1", runtime: "db--m9", stuck: true}
 	if _, err := proxyRead(context.Background(), readQ("mysql", "db--m1"), proxyEnv, f3.exec); err == nil {
 		t.Fatal("a runtime that does not hold the list was reported done")
 	}

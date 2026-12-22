@@ -750,7 +750,7 @@ func TestProxySQLOfflinePlan(t *testing.T) {
 		t.Fatalf("steps = %d, want 1", len(p.steps))
 	}
 	want := "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname='db--m2' AND hostgroup_id=20;\nLOAD MYSQL SERVERS TO RUNTIME;\n"
-	if p.steps[0].stdin != want {
+	if !strings.Contains(p.steps[0].stdin, want) {
 		t.Fatalf("stdin = %q, want %q", p.steps[0].stdin, want)
 	}
 }

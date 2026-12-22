@@ -817,10 +817,24 @@ func parseMySQLStatus(out []byte) (*agentpb.DatabaseControlResult, error) {
 
 // ProxySQL: proxy_pause takes the old primary out of rotation (OFFLINE_SOFT: running
 // transactions finish, nothing new starts on it) and waits until it has no connection in use;
-// with the writer hostgroup then empty, new writes wait in ProxySQL. proxy_resume puts the
+// with no writer online then, new writes wait in ProxySQL. proxy_resume puts the
 // member back online, where the monitor files it under readers or writers by read_only.
 func proxysqlAdmin(env map[string]string, sql string) step {
 	return mysql(env, "6032", "berth", env["MYSQL_ROOT_PASSWORD"], sql, 10*time.Second)
+}
+
+// proxysqlEdit edits the configured servers and loads them. The monitor files the writable member
+// in the writer hostgroup at runtime only, so a plain load removes it there: its transactions
+// break, and the monitor's next pass puts it back online, even when the edit was to pause it. The
+// runtime's writers are therefore loaded with the edit (which applies to them too) and then taken
+// out of the configuration again, where a later load would bring back a former primary. except is
+// a member the monitor is to file anew, by its read_only. SAVE MYSQL SERVERS FROM RUNTIME is no
+// shortcut: it loses the OFFLINE_HARD slots kept for members to come.
+func proxysqlEdit(env map[string]string, except, edit string) step {
+	const drop = "DELETE FROM mysql_servers WHERE hostgroup_id = 10;\n"
+	return proxysqlAdmin(env, drop+
+		"INSERT INTO mysql_servers SELECT * FROM runtime_mysql_servers WHERE hostgroup_id = 10 AND status IN ('ONLINE', 'OFFLINE_SOFT') AND hostname <> "+sqlString(except)+";\n"+
+		edit+"LOAD MYSQL SERVERS TO RUNTIME;\n"+drop)
 }
 
 func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
@@ -837,13 +851,14 @@ func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error
 	host := sqlString(q.GetTarget())
 	switch q.GetOp() {
 	case "proxy_pause":
-		set := proxysqlAdmin(env, "UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostname="+host+";\nLOAD MYSQL SERVERS TO RUNTIME;\n")
+		set := proxysqlEdit(env, "", "UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostname="+host+";\n")
 		used := proxysqlAdmin(env, "SELECT IFNULL(SUM(ConnUsed), 0) FROM stats_mysql_connection_pool WHERE srv_host="+host+";\n")
 		return &op{steps: []step{set, used}, poll: func(out []byte) bool { return strings.TrimSpace(string(out)) == "0" }, pollFor: 30 * time.Second}, nil
 	case "proxy_resume":
-		return &op{steps: []step{proxysqlAdmin(env, "UPDATE mysql_servers SET status='ONLINE' WHERE hostname="+host+";\nLOAD MYSQL SERVERS TO RUNTIME;\n")}}, nil
+		// A former primary may still be filed as a writer: it must not come back online there.
+		return &op{steps: []step{proxysqlEdit(env, q.GetTarget(), "UPDATE mysql_servers SET status='ONLINE' WHERE hostname="+host+";\n")}}, nil
 	case "proxy_offline":
-		return &op{steps: []step{proxysqlAdmin(env, "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname="+host+" AND hostgroup_id=20;\nLOAD MYSQL SERVERS TO RUNTIME;\n")}}, nil
+		return &op{steps: []step{proxysqlEdit(env, q.GetTarget(), "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname="+host+" AND hostgroup_id=20;\n")}}, nil
 	}
 	return nil, unsupported(q)
 }

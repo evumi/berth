@@ -175,7 +175,9 @@ func mysqlProxyRead(ctx context.Context, hosts []string, env map[string]string, 
 	// (replicas are read-only) and reaches the replicas through replication. Through ProxySQL's
 	// own frontend as root, which lands on the writer hostgroup.
 	root := func(sql string) step { return mysqlRoot(env, sql, 30*time.Second) }
-	out, err := exec(ctx, root("SELECT COUNT(*) FROM mysql.user WHERE User = "+sqlString(ro)+" AND Host = '%';\n"))
+	// The grant is checked, not the user: a client that died between CREATE USER and GRANT left
+	// a user that this check took for finished, and it never got its SELECT.
+	out, err := exec(ctx, root("SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = "+sqlString("'"+ro+"'@'%'")+" AND TABLE_SCHEMA = "+sqlString(db)+" AND PRIVILEGE_TYPE = 'SELECT';\n"))
 	if err != nil {
 		return nil, err
 	}
@@ -188,23 +190,53 @@ func mysqlProxyRead(ctx context.Context, hosts []string, env map[string]string, 
 			return nil, err
 		}
 	}
+	// The panel resends the list every few minutes: an unchanged one touches nothing, as the
+	// load would otherwise rebuild the runtime's servers each time.
+	have, err := proxysqlReadHosts(ctx, env, exec)
+	if err != nil {
+		return nil, err
+	}
+	if sameHosts(have, hosts) {
+		return &agentpb.DatabaseControlResult{Ready: true}, nil
+	}
 	var b strings.Builder
 	b.WriteString("BEGIN;\n")
 	fmt.Fprintf(&b, "DELETE FROM mysql_servers WHERE hostgroup_id = %d;\n", proxysqlReadHostgroup)
 	for _, h := range hosts {
 		fmt.Fprintf(&b, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, weight, max_connections) VALUES (%d, %s, 3306, 1000, 1000);\n", proxysqlReadHostgroup, sqlString(h))
 	}
-	b.WriteString("COMMIT;\nLOAD MYSQL SERVERS TO RUNTIME;\n")
-	if _, err := exec(ctx, proxysqlAdmin(env, b.String())); err != nil {
+	b.WriteString("COMMIT;\n")
+	if _, err := exec(ctx, proxysqlEdit(env, "", b.String())); err != nil {
 		return nil, err
 	}
 	// The hostgroup holds exactly the listed members at runtime.
-	got, err := exec(ctx, proxysqlAdmin(env, "SELECT COUNT(*) FROM runtime_mysql_servers WHERE hostgroup_id = "+strconv.Itoa(proxysqlReadHostgroup)+";\n"))
+	got, err := proxysqlReadHosts(ctx, env, exec)
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := strconv.Atoi(strings.TrimSpace(string(got))); n != len(hosts) {
-		return nil, fmt.Errorf("ProxySQL's read hostgroup holds %d servers, want %d", n, len(hosts))
+	if !sameHosts(got, hosts) {
+		return nil, fmt.Errorf("ProxySQL's read hostgroup holds %d servers, want %d", len(normHosts(got)), len(normHosts(hosts)))
 	}
 	return &agentpb.DatabaseControlResult{Ready: true}, nil
 }
+
+// proxysqlReadHosts lists the servers in service in the runtime's read hostgroup. One left paused
+// (OFFLINE_SOFT) does not count, so the list is loaded again and brings it back.
+func proxysqlReadHosts(ctx context.Context, env map[string]string, exec execFn) ([]string, error) {
+	out, err := exec(ctx, proxysqlAdmin(env, "SELECT hostname FROM runtime_mysql_servers WHERE hostgroup_id = "+strconv.Itoa(proxysqlReadHostgroup)+" AND status IN ('ONLINE', 'SHUNNED');\n"))
+	if err != nil {
+		return nil, err
+	}
+	var hosts []string
+	for l := range strings.SplitSeq(string(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			hosts = append(hosts, l)
+		}
+	}
+	return hosts, nil
+}
+
+func normHosts(l []string) []string { return slices.Compact(slices.Sorted(slices.Values(l))) }
+
+// sameHosts reports whether a and b name the same servers, whatever their order.
+func sameHosts(a, b []string) bool { return slices.Equal(normHosts(a), normHosts(b)) }
