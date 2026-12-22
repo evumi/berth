@@ -109,6 +109,15 @@ func addRunnerCrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[stri
 			}
 		}
 	}
+	cases["RunnerJobByLease"] = func(t *testing.T) {
+		lease := "mls_alpha"
+		must(t, sa.UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobRunning, LeaseID: &lease}))
+		if got, err := sa.RunnerJobByLease(ctx, lease); err != nil || got.ID != job.ID {
+			t.Fatalf("owner lookup = %+v, %v", got, err)
+		}
+		_, err := sb.RunnerJobByLease(ctx, lease)
+		notFound(t, err)
+	}
 	cases["UpdateRunnerJobState"] = func(t *testing.T) {
 		notFound(t, sb.UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobCancelled}))
 	}

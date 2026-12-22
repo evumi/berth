@@ -1,0 +1,616 @@
+package ghrunner_test
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/cloudprov/fake"
+	"github.com/evumi/berth/internal/panel/ghrunner"
+	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/machines"
+	"github.com/evumi/berth/internal/panel/scheduler"
+	"github.com/evumi/berth/internal/panel/store/sqlite"
+)
+
+var (
+	forkOrigin = github.WorkflowRunOrigin{Event: "pull_request", IsFork: true, IsPR: true}
+	prOrigin   = github.WorkflowRunOrigin{Event: "pull_request", IsPR: true}
+)
+
+type vmEnv struct {
+	t       *testing.T
+	ctx     context.Context
+	db      *sqlite.DB
+	rm      *ghrunner.Manager
+	mm      *machines.Manager
+	fp      *fake.Provider
+	gh      originGH
+	org     string
+	restart func()
+}
+
+// runnerVM is what a booted VM knows: its own token and the one runner it starts.
+type runnerVM struct {
+	machine, token, runner, jobID, cacheToken string
+}
+
+func newVMEnv(t *testing.T, reuse core.ReusePolicy, allowForks bool) *vmEnv {
+	t.Helper()
+	db, _, mm, fp, fgh, fag, cache, clock, orgID := setupRunnerEnv(t)
+	e := &vmEnv{t: t, ctx: context.Background(), db: db, mm: mm, fp: fp, org: orgID,
+		gh: originGH{fakeGH: fgh, origins: map[int64]github.WorkflowRunOrigin{}}}
+	e.restart = func() {
+		rm, err := ghrunner.New(ghrunner.Config{
+			Store: db, GitHub: e.gh, Agents: fag, Machines: mm, Cache: cache,
+			PanelURL: func() string { return "https://panel.example.com" },
+			Now:      func() time.Time { return *clock.Load() },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm.SetStandaloneBootstrapHook(rm.BootstrapJobForMachine)
+		e.rm = rm
+	}
+	e.restart()
+	prov, err := mm.CreateProvider(e.ctx, machines.CreateProviderInput{
+		Name: "p", Kind: core.CloudProviderFake, Credentials: []byte("key-1234"), Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &core.MachinePool{
+		Name: "pool", ProviderID: prov.ID, BootstrapMode: core.BootstrapStandaloneRunner,
+		InstanceType: "small", BillingUnit: core.BillingHour, ReusePolicy: reuse,
+		MaxInstances: 10, Enabled: true,
+	}
+	if err := mm.CreatePool(e.ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.rm.CreateProfile(e.ctx, orgID, &core.RunnerProfile{
+		Name: "vm", MatchLabels: []string{"berth"}, ExecutionMode: core.RunnerModeVM, TimeoutMinutes: 30,
+		AllowForkPRs: allowForks, CacheEnabled: true, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (e *vmEnv) event(action string, id int64, runner string) {
+	e.t.Helper()
+	ev := github.WorkflowJobEvent{
+		Action: action, InstallationID: 1, RepoID: 10, RepoFullName: "acme/web",
+		IsPrivate: true, RunID: id, JobID: id, Labels: []string{"berth"}, RunnerName: runner,
+	}
+	if action == "completed" {
+		ev.Conclusion = "success"
+	}
+	if err := e.rm.HandleWorkflowJob(e.ctx, e.org, ev); err != nil {
+		e.t.Fatalf("%s %d: %v", action, id, err)
+	}
+}
+
+func (e *vmEnv) job(id int64) core.RunnerJob {
+	e.t.Helper()
+	j, err := e.db.Org(e.org).RunnerJobByGitHubID(e.ctx, id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return *j
+}
+
+func (e *vmEnv) boot(machineID string) runnerVM {
+	e.t.Helper()
+	m, err := e.db.System().Machine(e.ctx, machineID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	_, tok, _ := strings.Cut(e.fp.UserData[m.ProviderInstanceID], "BOOT_TOKEN='")
+	tok, _, _ = strings.Cut(tok, "'")
+	ex, err := e.mm.ExchangeBootstrapToken(e.ctx, tok)
+	if err != nil || ex.InitialJob == nil {
+		e.t.Fatalf("boot: %+v err=%v", ex, err)
+	}
+	return runnerVM{
+		machine: machineID, token: ex.RunnerToken, jobID: ex.InitialJob.JobID, cacheToken: ex.InitialJob.CacheToken,
+		runner: strings.TrimPrefix(ex.InitialJob.EncodedJITConfig, "jit-encoded-"),
+	}
+}
+
+// queueBooted queues a job and boots the VM made for it.
+func (e *vmEnv) queueBooted(id int64) runnerVM {
+	e.t.Helper()
+	e.event("queued", id, "")
+	j := e.job(id)
+	if j.MachineID == "" {
+		e.t.Fatalf("job %d not placed: %+v", id, j)
+	}
+	return e.boot(j.MachineID)
+}
+
+func (e *vmEnv) callback(vm runnerVM) {
+	e.t.Helper()
+	err := e.rm.CompleteJobFromMachine(e.ctx, vm.token, vm.jobID, "completed")
+	// A deleted VM's token is refused, which is fine for a repeated callback.
+	if err != nil && e.alive(vm.machine) {
+		e.t.Fatalf("callback: %v", err)
+	}
+}
+
+func (e *vmEnv) alive(machineID string) bool {
+	e.t.Helper()
+	m, err := e.db.System().Machine(e.ctx, machineID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return m.State != core.MachineDeleted && m.State != core.MachineDeleting
+}
+
+// GitHub gives each of two queued jobs the runner made for the other one. Whatever order the
+// reports arrive in, a VM must outlive the job running on it, and both jobs must finish.
+func TestSwappedRunnersFollowTheJob(t *testing.T) {
+	// inA/doneA are job 1's webhooks, cbA is the callback of the VM job 1 runs on.
+	cases := []struct{ name, steps string }{
+		{"usual order", "inA inB doneA cbA doneB cbB"},
+		{"completed before in_progress", "doneA inA doneB inB"},
+		{"repeated events", "inA inA inB inB doneA doneA inA doneB doneB inB"},
+		{"callbacks after events", "inA inB doneA doneB cbA cbB cbA cbB"},
+		{"callback between events", "inA inB cbA doneA cbB doneB"},
+		{"callbacks before events", "cbA cbB inA inB doneA doneB"},
+		{"one callback before any event", "cbA inA inB doneA cbB doneB"},
+		{"completed only", "doneB doneA"},
+		{"completed before callbacks", "doneA cbA doneB cbB"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newVMEnv(t, core.ReuseEphemeralVM, false)
+			one, two := e.queueBooted(1), e.queueBooted(2)
+			onA, onB := two, one // swapped
+			running := map[string]bool{"A": true, "B": true}
+			for _, step := range strings.Fields(tc.steps) {
+				switch step {
+				case "inA":
+					e.event("in_progress", 1, onA.runner)
+				case "inB":
+					e.event("in_progress", 2, onB.runner)
+				case "doneA":
+					e.event("completed", 1, onA.runner)
+					running["A"] = false
+				case "doneB":
+					e.event("completed", 2, onB.runner)
+					running["B"] = false
+				case "cbA":
+					e.callback(onA)
+					running["A"] = false
+				case "cbB":
+					e.callback(onB)
+					running["B"] = false
+				}
+				if running["A"] && !e.alive(onA.machine) {
+					t.Fatalf("after %s: the VM job 1 is running on was destroyed", step)
+				}
+				if running["B"] && !e.alive(onB.machine) {
+					t.Fatalf("after %s: the VM job 2 is running on was destroyed", step)
+				}
+			}
+			for _, id := range []int64{1, 2} {
+				if j := e.job(id); j.Status != core.RunnerJobCompleted {
+					t.Fatalf("job %d = %s", id, j.Status)
+				}
+			}
+			if e.alive(one.machine) || e.alive(two.machine) {
+				t.Fatalf("VMs left after both jobs ended: %v %v", e.alive(one.machine), e.alive(two.machine))
+			}
+		})
+	}
+}
+
+func TestSwapExchangesPlacements(t *testing.T) {
+	e := newVMEnv(t, core.ReuseEphemeralVM, false)
+	one, two := e.queueBooted(1), e.queueBooted(2)
+	before1, before2 := e.job(1), e.job(2)
+	e.event("in_progress", 1, two.runner)
+	after1, after2 := e.job(1), e.job(2)
+	if after1.MachineID != before2.MachineID || after1.LeaseID != before2.LeaseID ||
+		after2.MachineID != before1.MachineID || after2.LeaseID != before1.LeaseID {
+		t.Fatalf("placements not exchanged: %+v / %+v", after1, after2)
+	}
+	_ = one
+}
+
+// A job that took a runner from a job which had none itself leaves that job to be placed again.
+func TestRunnerTakenByUnplacedJobRequeuesItsOwner(t *testing.T) {
+	e := newVMEnv(t, core.ReuseEphemeralVM, false)
+	one := e.queueBooted(1)
+	ks := func(paused bool) {
+		if _, _, err := e.mm.SetKillSwitch(e.ctx, paused, "test", "usr_1", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ks(true)
+	e.event("queued", 2, "")
+	ks(false)
+	e.event("in_progress", 2, one.runner)
+	owner, taker := e.job(1), e.job(2)
+	if taker.MachineID != one.machine || taker.Status != core.RunnerJobRunning {
+		t.Fatalf("job on the runner = %+v", taker)
+	}
+	if owner.Status != core.RunnerJobQueued || owner.MachineID != "" || owner.LeaseID != "" || owner.Error != "" {
+		t.Fatalf("owner = %+v, want queued and unplaced", owner)
+	}
+	e.rm.ReconcileOnce(e.ctx)
+	if j := e.job(1); j.MachineID == "" || j.MachineID == one.machine {
+		t.Fatalf("owner not placed again: %+v", j)
+	}
+}
+
+func TestForeignRunnerNamesChangeNothing(t *testing.T) {
+	e := newVMEnv(t, core.ReuseEphemeralVM, false)
+	e.queueBooted(1)
+	e.queueBooted(2)
+	before1, before2 := e.job(1), e.job(2)
+	for _, name := range []string{"", "GitHub Actions 2", "berth-", "berth-rjb_old", "berth-mls_unknown"} {
+		e.event("in_progress", 1, name)
+		if a, b := e.job(1), e.job(2); a.LeaseID != before1.LeaseID || b.LeaseID != before2.LeaseID {
+			t.Fatalf("%q moved a placement", name)
+		}
+	}
+}
+
+// Another organization's runner name must not reach into its jobs.
+func TestRunnerOfAnotherOrgChangesNothing(t *testing.T) {
+	e := newVMEnv(t, core.ReuseEphemeralVM, false)
+	one := e.queueBooted(1)
+	before := e.job(1)
+	err := e.rm.HandleWorkflowJob(e.ctx, "org_other", github.WorkflowJobEvent{
+		Action: "completed", JobID: 99, RepoID: 10, IsPrivate: true, RunnerName: one.runner, Conclusion: "success",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := e.job(1); j.Status != before.Status || !e.alive(one.machine) {
+		t.Fatalf("job = %+v alive=%v", j, e.alive(one.machine))
+	}
+}
+
+// A job Berth refused stays queued at GitHub and can land on a later job's runner.
+func TestRejectedJobOnOurRunnerStopsIt(t *testing.T) {
+	cases := []struct {
+		name    string
+		reuse   core.ReusePolicy
+		known   bool // Berth has a (rejected) record of the job
+		actions []string
+	}{
+		{"in_progress", core.ReuseEphemeralVM, true, []string{"in_progress", "completed"}},
+		{"completed only", core.ReuseEphemeralVM, true, []string{"completed"}},
+		{"repeated", core.ReuseSameOrgHourly, true, []string{"in_progress", "in_progress", "completed", "completed"}},
+		{"warm pool", core.ReuseSameOrgHourly, true, []string{"in_progress"}},
+		{"job Berth never saw", core.ReuseSameOrgHourly, false, []string{"in_progress"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newVMEnv(t, tc.reuse, false)
+			e.gh.origins[9] = forkOrigin
+			if tc.known {
+				e.event("queued", 9, "")
+				if j := e.job(9); j.Status != core.RunnerJobRejected {
+					t.Fatalf("fork job = %+v", j)
+				}
+			}
+			vm := e.queueBooted(1)
+			for _, a := range tc.actions {
+				e.event(a, 9, vm.runner)
+				if e.alive(vm.machine) {
+					t.Fatalf("%s: runner of an untrusted job still up", a)
+				}
+			}
+			j := e.job(1)
+			if j.Status.IsTerminal() || j.MachineID == vm.machine || j.MachineID == "" {
+				t.Fatalf("trusted job = %s on %q, want a new runner", j.Status, j.MachineID)
+			}
+			next := e.boot(j.MachineID)
+			e.event("in_progress", 1, next.runner)
+			e.event("completed", 1, next.runner)
+			if j := e.job(1); j.Status != core.RunnerJobCompleted {
+				t.Fatalf("trusted job = %s", j.Status)
+			}
+		})
+	}
+}
+
+// The VM can report before GitHub's webhook does; it still must not serve another job.
+func TestRejectedJobReportedByCallbackFirst(t *testing.T) {
+	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+	e.gh.origins[9] = forkOrigin
+	e.event("queued", 9, "")
+	vm := e.queueBooted(1)
+	e.callback(vm) // the fork job ran; the VM is warm again
+	e.event("in_progress", 9, vm.runner)
+	e.event("queued", 2, "")
+	if j := e.job(2); j.MachineID == vm.machine {
+		t.Fatal("trusted job placed on the VM the fork job ran on")
+	}
+	claim, err := e.rm.ClaimJobForMachine(e.ctx, vm.token)
+	if err == nil && claim.Action != "shutdown" {
+		t.Fatalf("claim = %+v, want shutdown", claim)
+	}
+}
+
+// A job that may run, but is less trusted than the one the VM was made for, spoils the VM.
+func TestLessTrustedJobMakesVMSingleUse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin github.WorkflowRunOrigin
+	}{{"same-repo PR", prOrigin}, {"allowed fork", forkOrigin}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newVMEnv(t, core.ReuseSameOrgHourly, true)
+			e.gh.origins[9] = tc.origin
+			other := e.queueBooted(9)
+			vm := e.queueBooted(1)
+			e.event("in_progress", 9, vm.runner)
+			if !e.alive(vm.machine) {
+				t.Fatal("an allowed job's runner was stopped")
+			}
+			m, err := e.db.System().Machine(e.ctx, vm.machine)
+			if err != nil || m.ReusePolicy != core.ReuseEphemeralVM || m.BoundOrgID != "" {
+				t.Fatalf("VM = %+v err=%v, want single-use", m, err)
+			}
+			e.restart()
+			e.event("completed", 9, vm.runner)
+			e.event("completed", 1, other.runner)
+			if e.alive(vm.machine) {
+				t.Fatal("VM kept after running an untrusted job")
+			}
+		})
+	}
+}
+
+// The callback names the job the VM was given, which may no longer be the one it ran.
+func TestCallbackFinishesTheJobOnTheMachine(t *testing.T) {
+	e := newVMEnv(t, core.ReuseEphemeralVM, false)
+	one, two := e.queueBooted(1), e.queueBooted(2)
+	e.event("in_progress", 1, two.runner)
+	e.event("in_progress", 2, one.runner)
+	e.callback(two) // ran job 1
+	if a, b := e.job(1), e.job(2); a.Status != core.RunnerJobCompleted || b.Status != core.RunnerJobRunning {
+		t.Fatalf("job 1 = %s, job 2 = %s", a.Status, b.Status)
+	}
+	if !e.alive(one.machine) || e.alive(two.machine) {
+		t.Fatalf("wrong VM destroyed: one=%v two=%v", e.alive(one.machine), e.alive(two.machine))
+	}
+}
+
+// A repeated callback from a warm VM must not finish the job assigned to it next.
+func TestRepeatedCallbackSparesTheNextJob(t *testing.T) {
+	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+	vm := e.queueBooted(1)
+	e.callback(vm)
+	e.event("queued", 2, "")
+	if j := e.job(2); j.MachineID != vm.machine {
+		t.Fatalf("job 2 not on the warm VM: %+v", j)
+	}
+	if claim, err := e.rm.ClaimJobForMachine(e.ctx, vm.token); err != nil || claim.Action != "run" {
+		t.Fatalf("claim: %+v %v", claim, err)
+	}
+	e.callback(vm)
+	if j := e.job(2); j.Status != core.RunnerJobRunning {
+		t.Fatalf("job 2 = %s after job 1's callback was repeated", j.Status)
+	}
+}
+
+// ---------- static containers ----------
+
+// heldAgent keeps every container running until the test ends it.
+type heldAgent struct {
+	mu      sync.Mutex
+	runners map[string]chan int32 // by runner name
+	jobIDs  map[string]string     // runner name -> job ID the container is labelled with
+	stopped []string
+	over    chan struct{} // closed when the test is over
+}
+
+func (a *heldAgent) Send(ctx context.Context, _ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if s := msg.GetStopEphemeralRunner(); s != nil {
+		a.mu.Lock()
+		a.stopped = append(a.stopped, s.GetJobId())
+		var done []chan int32
+		for name, id := range a.jobIDs {
+			if id == s.GetJobId() {
+				done = append(done, a.runners[name])
+			}
+		}
+		a.mu.Unlock()
+		for _, c := range done {
+			select {
+			case c <- 137:
+			default:
+			}
+		}
+		return &agentpb.CommandResult{Ok: true}, nil
+	}
+	r := msg.GetRunEphemeralRunner()
+	name := strings.TrimPrefix(r.GetEncodedJitConfig(), "jit-encoded-")
+	end := a.channel(name, r.GetJobId())
+	select {
+	case <-a.over:
+		return &agentpb.CommandResult{Ok: true}, nil
+	case code := <-end:
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_EphemeralRunner{
+			EphemeralRunner: &agentpb.EphemeralRunnerResult{ContainerId: "ctr-" + name, ExitCode: code},
+		}}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (a *heldAgent) channel(name, jobID string) chan int32 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.runners[name] == nil {
+		a.runners[name] = make(chan int32, 1)
+	}
+	if jobID != "" {
+		a.jobIDs[name] = jobID
+	}
+	return a.runners[name]
+}
+
+func (a *heldAgent) SupportsEphemeralRunner(string) bool   { return true }
+func (a *heldAgent) SupportsDedicatedCIRunner(string) bool { return false }
+
+type staticEnv struct {
+	*vmEnv
+	agent *heldAgent
+}
+
+func newStaticEnv(t *testing.T) *staticEnv {
+	t.Helper()
+	db, _, mm, fp, fgh, _, cache, clock, orgID := setupRunnerEnv(t)
+	agent := &heldAgent{runners: map[string]chan int32{}, jobIDs: map[string]string{}, over: make(chan struct{})}
+	gh := originGH{fakeGH: fgh, origins: map[int64]github.WorkflowRunOrigin{}}
+	rm, err := ghrunner.New(ghrunner.Config{
+		Store: db, GitHub: gh, Agents: agent, Machines: mm, Cache: cache, Scheduler: scheduler.New(db.System(), nil),
+		Now: func() time.Time { return *clock.Load() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &staticEnv{agent: agent, vmEnv: &vmEnv{t: t, ctx: context.Background(), db: db, rm: rm, mm: mm, fp: fp, gh: gh, org: orgID}}
+	if err := db.System().UpsertNode(e.ctx, &core.Node{
+		ID: "nod_1", Name: "n1", Status: core.NodeOnline, Worker: true, Runner: true, Runsc: true, MemoryMB: 16384, Arch: "amd64", CertSerial: "s1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.CreateProfile(e.ctx, orgID, &core.RunnerProfile{
+		Name: "sbx", MatchLabels: []string{"berth"}, ExecutionMode: core.RunnerModeSandbox, MemoryMB: 1024, TimeoutMinutes: 30, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Containers still held when the test ends must not block it.
+	t.Cleanup(func() {
+		close(agent.over)
+		e.rm.Wait()
+	})
+	return e
+}
+
+// start queues a job and returns the name of the runner container made for it.
+func (e *staticEnv) start(id int64) string {
+	e.t.Helper()
+	e.event("queued", id, "")
+	j := e.job(id)
+	if j.LeaseID == "" {
+		e.t.Fatalf("job %d not placed: %+v", id, j)
+	}
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	return e.gh.names[len(e.gh.names)-1]
+}
+
+func (e *staticEnv) exit(runner string, code int32) { e.agent.channel(runner, "") <- code }
+
+func (e *staticEnv) waitFor(id int64, want core.RunnerJobStatus) core.RunnerJob {
+	e.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		j := e.job(id)
+		if j.Status == want {
+			return j
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("job %d = %s, want %s", id, j.Status, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestContainerExitFinishesTheJobRunningInIt(t *testing.T) {
+	e := newStaticEnv(t)
+	one, two := e.start(1), e.start(2)
+	e.event("in_progress", 1, two)
+	e.event("in_progress", 2, one)
+	e.exit(two, 1) // job 1's container failed
+	e.waitFor(1, core.RunnerJobFailed)
+	if j := e.job(2); j.Status != core.RunnerJobRunning {
+		t.Fatalf("job 2 = %s", j.Status)
+	}
+	e.exit(one, 0)
+	e.waitFor(2, core.RunnerJobCompleted)
+}
+
+func TestCancelStopsTheContainerTheJobIsIn(t *testing.T) {
+	e := newStaticEnv(t)
+	one, two := e.start(1), e.start(2)
+	e.event("in_progress", 1, two)
+	e.event("in_progress", 2, one)
+	e.agent.mu.Lock()
+	want := e.agent.jobIDs[two]
+	e.agent.mu.Unlock()
+	if err := e.rm.CancelJob(e.ctx, e.org, e.job(1).ID); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.mu.Lock()
+	stopped := append([]string(nil), e.agent.stopped...)
+	e.agent.mu.Unlock()
+	if len(stopped) != 1 || stopped[0] != want {
+		t.Fatalf("stopped %v, want the container job 1 is in (%s)", stopped, want)
+	}
+	if j := e.job(2); j.Status != core.RunnerJobRunning {
+		t.Fatalf("job 2 = %s", j.Status)
+	}
+}
+
+func TestRejectedJobOnOurContainerStopsIt(t *testing.T) {
+	e := newStaticEnv(t)
+	e.gh.origins[9] = forkOrigin
+	e.event("queued", 9, "")
+	one := e.start(1)
+	lease := e.job(1).LeaseID
+	e.event("in_progress", 9, one)
+	e.agent.mu.Lock()
+	stopped := len(e.agent.stopped)
+	e.agent.mu.Unlock()
+	j := e.job(1)
+	if stopped != 1 || j.Status.IsTerminal() || j.LeaseID == lease {
+		t.Fatalf("stopped=%d job=%+v", stopped, j)
+	}
+}
+
+// Events for swapped runners and the reports of their VMs arrive all at once.
+func TestConcurrentReportsOfSwappedRunners(t *testing.T) {
+	for range 3 {
+		e := newVMEnv(t, core.ReuseEphemeralVM, false)
+		one, two, three := e.queueBooted(1), e.queueBooted(2), e.queueBooted(3)
+		var wg sync.WaitGroup
+		run := func(fn func()) {
+			wg.Add(1)
+			go func() { defer wg.Done(); fn() }()
+		}
+		// 1 runs on two's VM, 2 on three's, 3 on one's.
+		for id, vm := range map[int64]runnerVM{1: two, 2: three, 3: one} {
+			for range 2 {
+				run(func() { e.event("in_progress", id, vm.runner) })
+				run(func() { e.event("completed", id, vm.runner) })
+			}
+		}
+		run(func() { e.rm.ReconcileOnce(e.ctx) })
+		wg.Wait()
+		for _, vm := range []runnerVM{one, two, three} {
+			e.callback(vm)
+		}
+		for _, id := range []int64{1, 2, 3} {
+			if j := e.job(id); j.Status != core.RunnerJobCompleted {
+				t.Fatalf("job %d = %s", id, j.Status)
+			}
+		}
+		for _, vm := range []runnerVM{one, two, three} {
+			if e.alive(vm.machine) {
+				t.Fatalf("VM of %s left running", vm.jobID)
+			}
+		}
+	}
+}

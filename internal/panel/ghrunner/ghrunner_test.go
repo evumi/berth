@@ -31,6 +31,7 @@ type fakeGH struct {
 	mu       sync.Mutex
 	isFork   bool
 	jitCalls int
+	names    []string // runner names, in the order GitHub was asked for them
 	statuses map[int64]string
 }
 
@@ -38,6 +39,7 @@ func (f *fakeGH) GenerateRepoJITConfig(_ context.Context, _, _ int64, name strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.jitCalls++
+	f.names = append(f.names, name)
 	out := &github.JITRunnerConfig{EncodedJITConfig: "jit-encoded-" + name}
 	out.Runner.ID = int64(f.jitCalls)
 	out.Runner.Name = name

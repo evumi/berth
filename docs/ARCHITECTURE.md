@@ -7988,6 +7988,15 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     minutes before the next billable hour. A VM provisioned for any other job (fork, PR or public
     repo) is single-use from birth: its instance is `ephemeral_vm` with no bound org, whatever the
     pool says, so it is destroyed rather than offered to a later job however that job ends.
+  - **A runner is its lease, and a job follows it:** GitHub does not give a job the runner made
+    for it, only any online runner of the repository with matching labels. Each runner is named
+    `berth-<lease id>`; when `in_progress` or `completed` names another runner than the job's own,
+    the two jobs exchange placements (node or VM, lease, container), so finishing, cancelling and
+    VM callbacks always act on the machine the job is really on. A rejected or unrecorded job that
+    takes a runner gets it stopped, and the job it was made for is queued again. An allowed
+    untrusted job (fork, PR or public repo) makes the VM it took single-use. A job's cache token
+    belongs to the runner it was made for and does not move. Reconciliation of missed webhooks
+    cannot see which runner GitHub used.
   - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
     (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
     enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,

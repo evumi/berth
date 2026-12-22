@@ -292,6 +292,9 @@ func (s *system) TransitionMachineState(_ context.Context, id string, expected, 
 	if upd.BoundOrgID != nil {
 		m.BoundOrgID = *upd.BoundOrgID
 	}
+	if upd.ReusePolicy != nil {
+		m.ReusePolicy = *upd.ReusePolicy
+	}
 	if upd.RunnerTokenHash != nil {
 		m.RunnerTokenHash = append([]byte(nil), upd.RunnerTokenHash...)
 	}
@@ -374,6 +377,16 @@ func (s *system) CreateMachineLease(_ context.Context, l *core.MachineLease) err
 	}
 	mt.leases[l.ID] = cp(l)
 	return nil
+}
+
+func (s *system) MachineLease(_ context.Context, id string) (*core.MachineLease, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := (*Store)(s).mt().leases[id]
+	if !ok {
+		return nil, notFound("machine lease", id)
+	}
+	return cp(l), nil
 }
 
 func (s *system) ReleaseMachineLease(_ context.Context, id, outcome string, at time.Time) error {
@@ -514,6 +527,16 @@ func (o *orgStore) RunnerJobByGitHubID(_ context.Context, githubJobID int64) (*c
 	defer o.lock()()
 	for _, j := range o.s.mt().jobs {
 		if j.OrgID == o.org && j.GitHubJobID == githubJobID {
+			return cp(j), nil
+		}
+	}
+	return nil, core.ErrNotFound
+}
+
+func (o *orgStore) RunnerJobByLease(_ context.Context, leaseID string) (*core.RunnerJob, error) {
+	defer o.lock()()
+	for _, j := range o.s.mt().jobs {
+		if leaseID != "" && j.OrgID == o.org && j.LeaseID == leaseID && !j.Status.IsTerminal() {
 			return cp(j), nil
 		}
 	}

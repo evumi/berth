@@ -1,0 +1,214 @@
+// GitHub does not tie a job to the runner made for it: it gives a queued job to any online
+// runner of the repository with matching labels. A runner is therefore its lease (it is named
+// after it), and a job's placement follows the runner GitHub reports for it.
+package ghrunner
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+const runnerNamePrefix = "berth-"
+
+func runnerName(leaseID string) string { return runnerNamePrefix + leaseID }
+
+func runnerLease(name string) (string, bool) {
+	id, ok := strings.CutPrefix(name, runnerNamePrefix)
+	return id, ok && strings.HasPrefix(id, ids.MachineLease+"_")
+}
+
+// trustedJob reports whether job may get a writable cache and share a warm VM.
+func trustedJob(job *core.RunnerJob) bool {
+	return job.IsPrivate && !job.IsForkPR && !job.IsPR
+}
+
+// runnerCleanup is what following a runner leaves to do outside schedMu.
+type runnerCleanup struct {
+	stop     *core.MachineLease // runner to stop: a job that may not run took it
+	release  string             // lease of a spent runner that no job holds
+	requeued bool
+}
+
+// followLocked makes the placements agree with the runner an in_progress or completed
+// event names. The caller holds schedMu.
+func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.WorkflowJobEvent) (runnerCleanup, error) {
+	var after runnerCleanup
+	leaseID, ours := runnerLease(ev.RunnerName)
+	if !ours {
+		return after, nil
+	}
+	done := ev.Action == "completed"
+	err := m.st.Tx(ctx, func(tx store.Store) error {
+		after = runnerCleanup{}
+		lease, err := tx.System().MachineLease(ctx, leaseID)
+		if errors.Is(err, core.ErrNotFound) || (err == nil && (lease.OrgID != orgID || lease.Consumer != "github_runner")) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		held := lease.ReleasedAt.IsZero()
+		os := tx.Org(orgID)
+		holder, err := os.RunnerJobByLease(ctx, leaseID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		job, err := os.RunnerJobByGitHubID(ctx, ev.JobID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		if job == nil || !trustedJob(job) {
+			// Even after the lease is gone: a warm VM that ran it must not serve again.
+			if err := singleUse(ctx, tx, lease.MachineID); err != nil {
+				return err
+			}
+		}
+		allowed := job != nil && job.Status != core.RunnerJobRejected
+		switch {
+		case !allowed:
+			if held {
+				after.stop = lease
+			}
+			if holder != nil {
+				after.requeued = true
+				return requeue(ctx, os, holder)
+			}
+		case holder != nil && holder.ID == job.ID:
+		case job.Status.IsTerminal():
+			// Its runner is spent once it completed. Before that, only a cancelled job is
+			// known not to have run elsewhere already, so the holder has lost this runner.
+			if holder != nil && (done || job.Status == core.RunnerJobCancelled) {
+				after.requeued = true
+				if err := requeue(ctx, os, holder); err != nil {
+					return err
+				}
+			}
+			if done && held {
+				after.release = leaseID
+			}
+		case holder != nil:
+			return exchange(ctx, os, job, holder)
+		default:
+			// The runner has no job on record. The job ran on it, so the placement the job
+			// had is someone else's runner now and must not be released with it.
+			if job.LeaseID != "" {
+				if err := os.UpdateRunnerJobState(ctx, job.ID, placementUpdate(job.Status, &core.RunnerJob{
+					ExecutionMode: job.ExecutionMode, StartedAt: job.StartedAt,
+				})); err != nil {
+					return err
+				}
+			}
+			if done && held {
+				after.release = leaseID
+			}
+		}
+		return nil
+	})
+	return after, err
+}
+
+// cleanUp stops and releases what followLocked set aside, and reports whether jobs may
+// be waiting for it.
+func (m *Manager) cleanUp(ctx context.Context, orgID string, after runnerCleanup) bool {
+	if lease := after.stop; lease != nil {
+		m.log.Warn("stopping runner taken by a job that may not use it", "org", orgID, "lease", lease.ID)
+		m.stopContainer(ctx, orgID, lease.NodeID, lease.ID, lease.ConsumerRef)
+		m.release(ctx, lease.ID, lease.MachineID, "untrusted_job", false)
+		if lease.NodeID == "" && lease.MachineID != "" && m.machines != nil {
+			if err := m.machines.DeleteMachine(ctx, lease.MachineID); err != nil {
+				m.log.Warn("delete runner machine failed", "machine", lease.MachineID, "err", err)
+			}
+		}
+	}
+	if after.release != "" {
+		m.releaseIfHeld(ctx, after.release, "completed", true)
+	}
+	return after.stop != nil || after.release != "" || after.requeued
+}
+
+// singleUse makes a standalone runner VM destroy itself after its current runner.
+func singleUse(ctx context.Context, tx store.Store, machineID string) error {
+	if machineID == "" {
+		return nil
+	}
+	inst, err := tx.System().Machine(ctx, machineID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if inst.BootstrapMode != core.BootstrapStandaloneRunner || inst.State.IsTerminal() {
+		return nil
+	}
+	policy, unbound := core.ReuseEphemeralVM, ""
+	return tx.System().TransitionMachineState(ctx, inst.ID, inst.State, inst.State, store.MachineUpdate{ReusePolicy: &policy, BoundOrgID: &unbound})
+}
+
+// placementUpdate moves from's placement, and the start of its run, onto another job.
+func placementUpdate(status core.RunnerJobStatus, from *core.RunnerJob) store.RunnerJobUpdate {
+	mode, tier, node, machine, lease, container, started := from.ExecutionMode, from.TierUsed, from.NodeID, from.MachineID, from.LeaseID, from.ContainerID, from.StartedAt
+	noError := ""
+	return store.RunnerJobUpdate{
+		Status: status, ExecutionMode: &mode, TierUsed: &tier, NodeID: &node, MachineID: &machine,
+		LeaseID: &lease, ContainerID: &container, StartedAt: &started, Error: &noError,
+	}
+}
+
+// exchange gives job the placement of holder, whose runner it is on, and holder what job had.
+func exchange(ctx context.Context, os store.OrgStore, job, holder *core.RunnerJob) error {
+	if job.LeaseID == "" {
+		if err := requeue(ctx, os, holder); err != nil {
+			return err
+		}
+	} else if err := os.UpdateRunnerJobState(ctx, holder.ID, placementUpdate(job.Status, job)); err != nil {
+		return err
+	}
+	return os.UpdateRunnerJobState(ctx, job.ID, placementUpdate(holder.Status, holder))
+}
+
+// requeue puts a job whose runner was taken back in the queue.
+func requeue(ctx context.Context, os store.OrgStore, job *core.RunnerJob) error {
+	return os.UpdateRunnerJobState(ctx, job.ID, placementUpdate(core.RunnerJobQueued, &core.RunnerJob{
+		ExecutionMode: job.ExecutionMode, StartedAt: time.Time{},
+	}))
+}
+
+// keyLock is a mutex per key that forgets keys nobody holds.
+type keyLock struct {
+	mu   sync.Mutex
+	held map[string]chan struct{}
+}
+
+// lock returns the unlock for key; calling it again does nothing.
+func (k *keyLock) lock(key string) func() {
+	for {
+		k.mu.Lock()
+		busy, ok := k.held[key]
+		if !ok {
+			break
+		}
+		k.mu.Unlock()
+		<-busy
+	}
+	if k.held == nil {
+		k.held = map[string]chan struct{}{}
+	}
+	free := make(chan struct{})
+	k.held[key] = free
+	k.mu.Unlock()
+	return sync.OnceFunc(func() {
+		k.mu.Lock()
+		delete(k.held, key)
+		k.mu.Unlock()
+		close(free)
+	})
+}

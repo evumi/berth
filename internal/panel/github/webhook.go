@@ -40,6 +40,8 @@ type WorkflowJobEvent struct {
 	Status         string
 	Conclusion     string
 	Labels         []string
+	// RunnerName is the runner GitHub gave the job; empty until one has it.
+	RunnerName string
 }
 
 // Webhook serves POST /api/v1/github/webhook.
@@ -227,6 +229,7 @@ type payload struct {
 		Status     string   `json:"status"`
 		Conclusion string   `json:"conclusion"`
 		Labels     []string `json:"labels"`
+		RunnerName string   `json:"runner_name"`
 	} `json:"workflow_job"`
 	Action       string `json:"action"`
 	Installation struct {
@@ -311,6 +314,7 @@ func (h *Webhook) Handle(ctx context.Context, event string, body []byte) error {
 			Status:         p.WorkflowJob.Status,
 			Conclusion:     p.WorkflowJob.Conclusion,
 			Labels:         p.WorkflowJob.Labels,
+			RunnerName:     p.WorkflowJob.RunnerName,
 		})
 	case "installation":
 		h.App.Forget(p.Installation.ID)

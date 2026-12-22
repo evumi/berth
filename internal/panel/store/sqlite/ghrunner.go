@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
@@ -201,6 +202,16 @@ func (o *orgStore) RunnerJob(ctx context.Context, id string) (*core.RunnerJob, e
 
 func (o *orgStore) RunnerJobByGitHubID(ctx context.Context, githubJobID int64) (*core.RunnerJob, error) {
 	j, err := scanRunnerJob(o.d.q.QueryRowContext(ctx, `SELECT `+runnerJobCols+` FROM runner_jobs WHERE org_id = ? AND github_job_id = ?`, o.OrgID(), githubJobID))
+	return j, mapErr(err, "runner job")
+}
+
+func (o *orgStore) RunnerJobByLease(ctx context.Context, leaseID string) (*core.RunnerJob, error) {
+	if leaseID == "" {
+		return nil, fmt.Errorf("runner job: %w", core.ErrNotFound)
+	}
+	j, err := scanRunnerJob(o.d.q.QueryRowContext(ctx, `SELECT `+runnerJobCols+` FROM runner_jobs
+		WHERE org_id = ? AND lease_id = ? AND status IN ('queued', 'provisioning', 'running')
+		ORDER BY queued_at ASC LIMIT 1`, o.OrgID(), leaseID))
 	return j, mapErr(err, "runner job")
 }
 

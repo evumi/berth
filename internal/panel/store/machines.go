@@ -59,6 +59,7 @@ type MachineSystemStore interface {
 
 	// Leases.
 	CreateMachineLease(ctx context.Context, l *core.MachineLease) error
+	MachineLease(ctx context.Context, id string) (*core.MachineLease, error)
 	ReleaseMachineLease(ctx context.Context, id, outcome string, at time.Time) error
 	ActiveLeasesByMachine(ctx context.Context, machineID string, now time.Time) ([]core.MachineLease, error)
 	ActiveLeasesByNode(ctx context.Context, nodeID string, now time.Time) ([]core.MachineLease, error)
@@ -72,6 +73,7 @@ type MachineUpdate struct {
 	NodeID             *string
 	PublicIP           *string
 	BoundOrgID         *string
+	ReusePolicy        *core.ReusePolicy
 	RunnerTokenHash    []byte
 	ReadyAt            *time.Time
 	LastActiveAt       *time.Time

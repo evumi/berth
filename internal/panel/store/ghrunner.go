@@ -18,6 +18,8 @@ type RunnerOrgStore interface {
 	CreateRunnerJob(ctx context.Context, j *core.RunnerJob) error
 	RunnerJob(ctx context.Context, id string) (*core.RunnerJob, error)
 	RunnerJobByGitHubID(ctx context.Context, githubJobID int64) (*core.RunnerJob, error)
+	// RunnerJobByLease finds the non-terminal job placed on a runner lease.
+	RunnerJobByLease(ctx context.Context, leaseID string) (*core.RunnerJob, error)
 	ListRunnerJobs(ctx context.Context, status core.RunnerJobStatus, limit int) ([]core.RunnerJob, error)
 	UpdateRunnerJobState(ctx context.Context, id string, upd RunnerJobUpdate) error
 }
