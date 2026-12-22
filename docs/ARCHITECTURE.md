@@ -1564,7 +1564,10 @@ archives.
   with the connection's token; `Build.fetch_ref` names the pull/merge request ref that holds a
   fork's head, and `Build.allow_private_host` the one trusted host the agent may reach on a
   private address. Commit statuses and the preview comment go through the GitHub feedback
-  outbox, which routes connection services to `gitconn.Manager` (`github.Forge`). The panel
+  outbox, which routes connection services to `gitconn.Manager` (`github.Forge`). Up to 8
+  organizations report at once, each its own tasks in order, so an instance that does not answer
+  delays only its organization; a report that keeps failing is dropped after 200 attempts (about
+  two days). The panel
   reaches instances with a guarded client (public addresses only, no redirects); platform
   admins list trusted hosts (`system_settings` `git.trusted_hosts`) that may resolve to private
   addresses. GitLab builds get a read-only project deploy token minted per deployment

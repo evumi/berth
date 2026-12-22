@@ -36,10 +36,18 @@ type Feedback struct {
 	// Timeout bounds one report including retries (default 3 min).
 	Timeout time.Duration
 
-	mu      sync.Mutex
-	running bool
-	wg      sync.WaitGroup
+	mu   sync.Mutex
+	busy map[string]bool // organizations with a worker
+	wg   sync.WaitGroup
 }
+
+const (
+	// feedbackWorkers bounds the organizations reported for at once.
+	feedbackWorkers = 8
+	// maxFeedbackAttempts ends a report that can never succeed (a permission was revoked), about
+	// two days in: such tasks would otherwise pile up and be tried forever.
+	maxFeedbackAttempts = 200
+)
 
 // errNoApp: a GitHub task waits for the GitHub App to be configured again.
 var errNoApp = errors.New("the GitHub App is not configured")
@@ -83,57 +91,86 @@ func (f *Feedback) enqueue(org string, t *store.GitHubTask) {
 	go func() { defer f.wg.Done(); f.drain(context.Background()) }()
 }
 
+// drain starts a worker for every organization with a due task that has none. Organizations do
+// not wait for one another: a Git server that does not answer delays only its own reports.
 func (f *Feedback) drain(ctx context.Context) {
-	f.mu.Lock()
-	if f.running {
-		f.mu.Unlock()
+	if ctx.Err() != nil || !f.app.Configured() && f.Forge == nil {
 		return
 	}
-	f.running = true
-	f.mu.Unlock()
-	defer func() { f.mu.Lock(); f.running = false; f.mu.Unlock() }()
-	if !f.app.Configured() && f.Forge == nil {
+	rows, err := f.store.System().DueGitHubTasks(ctx, time.Now(), 100)
+	if err != nil {
 		return
 	}
-	for ctx.Err() == nil {
-		rows, err := f.store.System().DueGitHubTasks(ctx, time.Now(), 100)
-		if err != nil || len(rows) == 0 {
-			return
+	for _, row := range rows {
+		org, key := row[0], row[1]
+		if !f.begin(org) {
+			continue
 		}
-		for _, row := range rows {
-			timeout := f.Timeout
-			if timeout <= 0 {
-				timeout = 3 * time.Minute
+		go func() {
+			defer f.wg.Done()
+			claimed := f.work(ctx, org, key)
+			f.mu.Lock()
+			delete(f.busy, org)
+			f.mu.Unlock()
+			if claimed {
+				f.drain(ctx) // the organization's next task, or one that found every worker busy
 			}
-			os := f.store.Org(row[0])
-			at := time.Now()
-			task, err := os.ClaimGitHubTask(ctx, row[1], ids.New("ghc"), at, at.Add(timeout+time.Minute))
-			if err != nil {
-				continue
-			}
-			call, cancel := context.WithTimeout(ctx, timeout)
-			err = f.reportTask(call, task)
-			cancel()
-			if errors.Is(err, core.ErrNotFound) {
-				err = nil
-			}
-			retry := time.Time{}
-			if errors.Is(err, errNoApp) {
-				// Kept until the app is configured again, as before GitLab and Gitea feedback
-				// shared this outbox: nothing is acknowledged and lost meanwhile.
-				retry, err = time.Now().Add(time.Minute), nil
-			}
-			if err != nil {
-				delay := time.Second * time.Duration(1<<min(task.Attempts, 10))
-				retry = time.Now().Add(delay)
-				f.log.Warn("github feedback retry", "kind", task.Kind, "err", err)
-			}
-			if err := os.FinishGitHubTask(context.Background(), task.Key, task.Claim, task.Version, retry); err != nil {
-				f.log.Warn("ack github feedback", "err", err)
-			}
-		}
+		}()
 	}
 }
+
+// begin takes a worker for org, one per organization so its reports keep their order.
+func (f *Feedback) begin(org string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.busy[org] || len(f.busy) >= feedbackWorkers {
+		return false
+	}
+	if f.busy == nil {
+		f.busy = map[string]bool{}
+	}
+	f.busy[org] = true
+	f.wg.Add(1)
+	return true
+}
+
+// work sends one report. It returns false when the task could not be claimed.
+func (f *Feedback) work(ctx context.Context, org, key string) bool {
+	timeout := f.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	os := f.store.Org(org)
+	at := time.Now()
+	task, err := os.ClaimGitHubTask(ctx, key, ids.New("ghc"), at, at.Add(timeout+time.Minute))
+	if err != nil {
+		return false
+	}
+	call, cancel := context.WithTimeout(ctx, timeout)
+	err = f.reportTask(call, task)
+	cancel()
+	if errors.Is(err, core.ErrNotFound) {
+		err = nil
+	}
+	retry := time.Time{}
+	if errors.Is(err, errNoApp) {
+		// Kept until the app is configured again, as before GitLab and Gitea feedback
+		// shared this outbox: nothing is acknowledged and lost meanwhile.
+		retry, err = time.Now().Add(time.Minute), nil
+	}
+	if err != nil && task.Attempts >= maxFeedbackAttempts {
+		f.log.Warn("github feedback given up", "kind", task.Kind, "attempts", task.Attempts, "err", err)
+	} else if err != nil {
+		delay := time.Second * time.Duration(1<<min(task.Attempts, 10))
+		retry = time.Now().Add(delay)
+		f.log.Warn("github feedback retry", "kind", task.Kind, "err", err)
+	}
+	if err := os.FinishGitHubTask(context.Background(), task.Key, task.Claim, task.Version, retry); err != nil {
+		f.log.Warn("ack github feedback", "err", err)
+	}
+	return true
+}
+
 func (f *Feedback) reportTask(ctx context.Context, t *store.GitHubTask) error {
 	switch t.Kind {
 	case "deployment":

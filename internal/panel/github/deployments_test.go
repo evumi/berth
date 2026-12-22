@@ -106,7 +106,9 @@ func TestDeploymentFeedbackMappingAndRecovery(t *testing.T) {
 			}
 			// Recovery of an already-persisted notification uses a new Feedback instance.
 			check(os.EnqueueGitHubTask(ctx, &store.GitHubTask{Key: "dep", Kind: "deployment", TargetID: dep.ID}))
-			NewFeedback(app, st, nil).drain(ctx)
+			f = NewFeedback(app, st, nil)
+			f.drain(ctx)
+			f.Wait()
 			rows, err := st.System().DueGitHubTasks(ctx, time.Now(), 100)
 			check(err)
 			if len(rows) != 0 {

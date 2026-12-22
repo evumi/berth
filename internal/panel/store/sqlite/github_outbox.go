@@ -58,7 +58,10 @@ func (s *systemStore) DueGitHubTasks(ctx context.Context, at time.Time, limit in
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id,key FROM github_outbox WHERE lease_until<=? AND next_attempt<=? ORDER BY next_attempt,org_id,key LIMIT ?`, ts(at), ts(at), limit)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id,key FROM (
+		SELECT org_id,key,next_attempt,ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY next_attempt,key) AS n
+		FROM github_outbox WHERE lease_until<=? AND next_attempt<=?) AS due
+		WHERE n=1 ORDER BY next_attempt,org_id LIMIT ?`, ts(at), ts(at), limit)
 	if err != nil {
 		return nil, err
 	}

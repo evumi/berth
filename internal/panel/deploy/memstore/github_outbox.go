@@ -88,18 +88,20 @@ func (s *system) DueGitHubTasks(ctx context.Context, at time.Time, limit int) ([
 	if limit <= 0 {
 		limit = 100
 	}
-	var result [][2]string
+	first := map[string]*store.GitHubTask{}
 	for _, t := range m.githubTasks {
-		if !t.LeaseUntil.After(at) && !t.NextAttempt.After(at) {
-			result = append(result, [2]string{t.OrgID, t.Key})
+		if t.LeaseUntil.After(at) || t.NextAttempt.After(at) {
+			continue
+		}
+		if f := first[t.OrgID]; f == nil || t.NextAttempt.Before(f.NextAttempt) || t.NextAttempt.Equal(f.NextAttempt) && t.Key < f.Key {
+			first[t.OrgID] = t
 		}
 	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i][0] != result[j][0] {
-			return result[i][0] < result[j][0]
-		}
-		return result[i][1] < result[j][1]
-	})
+	var result [][2]string
+	for org, t := range first {
+		result = append(result, [2]string{org, t.Key})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i][0] < result[j][0] })
 	if len(result) > limit {
 		result = result[:limit]
 	}

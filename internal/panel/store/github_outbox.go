@@ -34,6 +34,7 @@ type GitHubOutboxStore interface {
 }
 
 type GitHubOutboxSystemStore interface {
-	// DueGitHubTasks returns org/key pairs only; workers claim through Org(orgID).
+	// DueGitHubTasks returns org/key pairs only, each organization's first due task; workers
+	// claim through Org(orgID).
 	DueGitHubTasks(ctx context.Context, now time.Time, limit int) ([][2]string, error)
 }
