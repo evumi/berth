@@ -356,6 +356,7 @@ func TestDemoModeEndToEndAndGuardrails(t *testing.T) {
 		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/org-variables", map[string]string{"key": "FOO", "value": "bar"}},
 		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/uptime/monitors", map[string]any{"name": "probe", "url": "https://example.com"}},
 		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/alert-silences", map[string]any{"reason": "noise"}},
+		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/alerts/incidents/inc_1/acknowledge", nil},
 		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/github/connect", map[string]any{}},
 		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/runner-jobs/job1/cancel", map[string]any{}},
 		{http.MethodPost, "/orgs/" + loginOut.DemoOrgID + "/sandboxes/sbx_tmp/snapshots", map[string]any{"name": "snap"}},

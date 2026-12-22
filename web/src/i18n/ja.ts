@@ -1707,6 +1707,7 @@ export const ja: Messages = {
       'alerts.rule_create': 'アラートの上書きルールを追加しました',
       'alerts.rule_update': 'アラートルールを変更しました',
       'alerts.rule_delete': 'アラートの上書きルールを削除しました',
+      'alerts.incident_acknowledge': 'アラートを確認しました',
       'error_issue.update': 'エラーイシューを更新しました',
       'error_issue.delete': 'エラーイシューを削除しました',
       'uptime.monitor_create': '死活監視モニターを追加しました',

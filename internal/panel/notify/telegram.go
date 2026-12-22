@@ -102,7 +102,9 @@ func final(e Event) bool {
 }
 
 // attention reports whether an edit for e must also ping the chat.
-func attention(e Event) bool { return e.Kind == DeploymentFailed || e.State == StateReminder }
+func attention(e Event) bool {
+	return e.Kind == DeploymentFailed || e.State == StateReminder || (e.State == StateFiring && e.Reopens > 0)
+}
 
 // refLocks serializes the deliveries of one subject, so a fast deployment's start and finish
 // cannot race for the same card.

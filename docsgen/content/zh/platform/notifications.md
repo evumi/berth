@@ -177,6 +177,7 @@ export function verifyBerthNotification(rawBody, headers, secret) {
 
 ## 告警静默与 ChatOps 交互审批 {#silences-chatops}
 
+- **确认告警**：在 **告警 → 告警记录** 对单条告警点「确认」（或 CLI [alert incident-ack](/docs/commands/alert-incident-ack)），表示已知悉：它移出「告警中」和未处理计数、不再重复提醒，但不算恢复，记录和规则不变，真正恢复时仍会发送恢复通知。节点连接不稳定（`node.flapping`）确认后如又出现新的异常断开且仍达到阈值，会重新告警。
 - **告警静默窗口**：在维护窗口期间按告警类型、项目、服务或环境抑制外发通知，同时继续在面板内保留告警记录（标记为 `silenced: true`）。可在 **告警 → 静默规则** 或通过 CLI（[alert silences](/docs/commands/alert-silences)、[alert silence-create](/docs/commands/alert-silence-create)）配置。
 - **ChatOps 发布审批**：在 **账号 → 聊天身份** 绑定 Telegram、Slack、飞书或 Discord 身份后，符合发布策略的审批人可直接点击通知卡片按钮完成批准或驳回；回调接口严格校验各平台原生签名并按绑定账号的实时项目角色鉴权。
 

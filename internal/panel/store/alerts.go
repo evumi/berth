@@ -14,10 +14,13 @@ const (
 	AlertIncidentRetention = 30 * 24 * time.Hour
 )
 
-// Incident states.
+// Incident states. IncidentAcknowledged is never stored in State: an acknowledged incident is
+// still open (IncidentFiring) and its condition still holds. It is what views and the filter of
+// AlertIncidents call an open incident whose acknowledgement is in effect (Acknowledged).
 const (
-	IncidentFiring   = "firing"
-	IncidentResolved = "resolved"
+	IncidentFiring       = "firing"
+	IncidentAcknowledged = "acknowledged"
+	IncidentResolved     = "resolved"
 )
 
 // AlertRule is one alert rule of an org. A rule with no scope applies to the whole org;
@@ -64,6 +67,59 @@ type AlertIncident struct {
 	Silenced      bool
 	// Detail is what the incident keeps beyond its target and value (zero for most kinds).
 	Detail AlertIncidentDetail
+	// EvidenceAt is the newest thing the open incident was seen firing on, for kinds that count
+	// separate events from a stored history (node_flapping: the newest counted drop). Zero for
+	// the others.
+	EvidenceAt time.Time
+	// Ack is the last acknowledgement. It outlives its effect: a reopened or resolved incident
+	// keeps it. Written by AcknowledgeAlertIncident; PutAlertIncident only sets ReopenedAt and Reopens.
+	Ack AlertAck
+}
+
+// AlertAck is who took note of an incident and up to where. An acknowledged incident sends no
+// reminder and is not counted as firing, but it is still open and resolves like any other.
+type AlertAck struct {
+	At time.Time // zero: never acknowledged
+	By string    // user id, or "token:<id>" of a machine token
+	// Name is By's name (or email) then: members leave and tokens are revoked, the record stays.
+	Name string
+	// EvidenceAt is the EvidenceAt the acknowledgement covers; anything newer reopens the
+	// incident. Zero when the incident had none.
+	EvidenceAt time.Time
+	// ReopenedAt is when newer evidence ended the acknowledgement's effect (zero: it has not).
+	ReopenedAt time.Time
+	// Reopens counts how often that happened over the incident's life. It names the reopening to
+	// paging services, which ignore a repeated notice of an alert someone took there.
+	Reopens int
+}
+
+// Acknowledged reports whether the incident is open and its acknowledgement in effect.
+func (i *AlertIncident) Acknowledged() bool {
+	return i.State == IncidentFiring && i.Ack.InEffect()
+}
+
+// InEffect reports whether there is an acknowledgement that nothing newer has ended.
+func (a AlertAck) InEffect() bool { return !a.At.IsZero() && a.ReopenedAt.IsZero() }
+
+// NextAck is the acknowledgement AcknowledgeAlertIncident stores on i for the requested one.
+func NextAck(i *AlertIncident, ack AlertAck) AlertAck {
+	next := AlertAck{At: ack.At.UTC(), By: ack.By, Name: ack.Name, EvidenceAt: i.EvidenceAt, Reopens: i.Ack.Reopens}
+	if !ack.EvidenceAt.IsZero() && (i.EvidenceAt.IsZero() || ack.EvidenceAt.Before(i.EvidenceAt)) {
+		next.EvidenceAt = ack.EvidenceAt.UTC()
+	}
+	// At tells acknowledgements of one incident apart (PutAlertIncident), whatever the clock does.
+	if !next.At.After(i.Ack.At) {
+		next.At = i.Ack.At.Add(1)
+	}
+	return next
+}
+
+// ViewState is the state people see and AlertIncidentFilter filters on.
+func (i *AlertIncident) ViewState() string {
+	if i.Acknowledged() {
+		return IncidentAcknowledged
+	}
+	return i.State
 }
 
 // AlertIncidentDetail is the part of an incident that only its notice used to carry, kept so it
@@ -107,7 +163,8 @@ type AlertSilence struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// AlertIncidentFilter narrows AlertIncidents. Limit <= 0 means 50; Before and BeforeID
+// AlertIncidentFilter narrows AlertIncidents. State is a view state (AlertIncident.ViewState):
+// IncidentFiring leaves acknowledged incidents out. Limit <= 0 means 50; Before and BeforeID
 // (exclusive, on (StartedAt, ID)) page back: one evaluation round opens many incidents at
 // the same instant, so the time alone would skip some.
 type AlertIncidentFilter struct {
@@ -180,9 +237,19 @@ type AlertStore interface {
 	OpenAlertIncidents(ctx context.Context) ([]AlertIncident, error)
 	// AlertIncidents lists newest first.
 	AlertIncidents(ctx context.Context, f AlertIncidentFilter) ([]AlertIncident, error)
+	AlertIncident(ctx context.Context, id string) (*AlertIncident, error)
 	// PutAlertIncident inserts or replaces by ID. A second firing incident of the same
-	// (kind, target) is core.ErrConflict.
+	// (kind, target) is core.ErrConflict. The evaluator writes incidents it read a moment ago,
+	// so a stored incident's acknowledgement is never overwritten: only Ack.ReopenedAt and
+	// Ack.Reopens are written, and only when i carries the acknowledgement that is stored. i.Ack is set to what
+	// is stored after the write.
 	PutAlertIncident(ctx context.Context, i *AlertIncident) error
+	// AcknowledgeAlertIncident records ack (At, By, Name) on an open incident and returns it.
+	// The acknowledgement covers the evidence stored with the incident, or only up to
+	// ack.EvidenceAt when that is older (what the caller had seen). changed is false when an
+	// acknowledgement is already in effect: the first one stays, also when the incident has ended
+	// since. Any other incident that has ended is core.ErrConflict.
+	AcknowledgeAlertIncident(ctx context.Context, id string, ack AlertAck) (i *AlertIncident, changed bool, err error)
 
 	AlertSilences(ctx context.Context) ([]AlertSilence, error)
 	AlertSilence(ctx context.Context, id string) (*AlertSilence, error)

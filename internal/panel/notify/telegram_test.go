@@ -169,6 +169,17 @@ func TestAlertCardLifecycle(t *testing.T) {
 		t.Fatalf("reminder card %+v", d)
 	}
 
+	// Acknowledged, then worse: the card already said "firing", so the chat is pinged as well.
+	reopened := firing
+	reopened.Value, reopened.Reopens = 15, 1
+	calls, bodies = widgetCalls(c.send(reopened))
+	if strings.Join(calls, ",") != "editMessageWidgetData,editMessageCaption,sendMessage" {
+		t.Fatalf("reopened: %v", calls)
+	}
+	if d := publicData(t, bodies[0]); d.B != "Firing" || d.M == nil || d.M.A != "15.0%" {
+		t.Fatalf("reopened card %+v", d)
+	}
+
 	resolved := inc
 	resolved.State, resolved.Value = StateResolved, 1
 	calls, bodies = widgetCalls(c.send(resolved))

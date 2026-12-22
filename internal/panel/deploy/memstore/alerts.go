@@ -170,7 +170,7 @@ func (o *orgStore) AlertIncidents(ctx context.Context, f store.AlertIncidentFilt
 	out := o.incidents(func(i *store.AlertIncident) bool {
 		older := f.Before.IsZero() || i.StartedAt.Before(f.Before) ||
 			(f.BeforeID != "" && i.StartedAt.Equal(f.Before) && i.ID < f.BeforeID)
-		return (f.State == "" || i.State == f.State) && older
+		return (f.State == "" || i.ViewState() == f.State) && older
 	})
 	sort.Slice(out, func(a, b int) bool {
 		if !out[a].StartedAt.Equal(out[b].StartedAt) {
@@ -208,8 +208,38 @@ func (o *orgStore) PutAlertIncident(ctx context.Context, i *store.AlertIncident)
 		}
 	}
 	i.OrgID = o.org
+	if x, ok := t.incidents[i.ID]; ok {
+		ack := x.Ack
+		if x.Ack.At.Equal(i.Ack.At) {
+			ack.ReopenedAt, ack.Reopens = i.Ack.ReopenedAt, i.Ack.Reopens
+		}
+		i.Ack = ack
+	}
 	t.incidents[i.ID] = cp(i)
 	return nil
+}
+
+func (o *orgStore) AlertIncident(ctx context.Context, id string) (*store.AlertIncident, error) {
+	defer o.lock()()
+	if i, ok := o.alertTables().incidents[id]; ok && i.OrgID == o.org {
+		return cp(i), nil
+	}
+	return nil, notFound("alert incident", id)
+}
+
+func (o *orgStore) AcknowledgeAlertIncident(ctx context.Context, id string, ack store.AlertAck) (*store.AlertIncident, bool, error) {
+	defer o.lock()()
+	i, ok := o.alertTables().incidents[id]
+	switch {
+	case !ok || i.OrgID != o.org:
+		return nil, false, notFound("alert incident", id)
+	case i.Ack.InEffect():
+		return cp(i), false, nil
+	case i.State != store.IncidentFiring:
+		return nil, false, fmt.Errorf("alert incident %s has ended: %w", id, core.ErrConflict)
+	}
+	i.Ack = store.NextAck(i, ack)
+	return cp(i), true, nil
 }
 
 func (o *orgStore) monitor(id string) (*store.UptimeMonitor, error) {

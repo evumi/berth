@@ -3228,7 +3228,10 @@ every org with instances on the node), `backup.failed`, `database.pitr_lag`, and
 `storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`). An alert event
 is sent when its incident starts, when it resolves and, with `repeat_seconds`, as a reminder
 while it keeps firing; webhook bodies then also carry `state` (`firing`, `resolved`,
-`reminder`), `incident_id`, `rule_id`, `value` and `threshold`.
+`reminder`), `incident_id`, `rule_id`, `value` and `threshold`. An acknowledged incident sends no
+reminder; when new events reopen it, `firing` is sent again with the same `incident_id`
+(PagerDuty gets a new alert, `dedup_key` `<incident_id>:<n>`, because it pages nobody for a repeated
+trigger; the recovery resolves all of them).
 Messages are plain sentences in the org's language (`zh` default) built from names and ids; they
 never contain variable values (failure reasons are the already redacted deployment or backup
 errors). Delivery retries 3 times with backoff on network errors, 429 and 5xx; redirects are not
@@ -3312,7 +3315,8 @@ a kind does not have is 0 in responses and 422 when sent.
 | POST | `/orgs/{org}/alerts/rules` | owner: `{kind, project_id?, service_id?, environment_id?, enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}` → 201 rule. An override needs `project_id` or `service_id`; `environment_id` needs `service_id`; unset parameters copy the org rule; the same kind and scope twice is 422 `service_id`. Scope ids of another org are 404 |
 | PATCH | `/orgs/{org}/alerts/rules/{rule}` | owner: `{enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}`; kind and scope never change |
 | DELETE | `/orgs/{org}/alerts/rules/{rule}` | owner; a built-in rule is 409 |
-| GET | `/orgs/{org}/alerts/incidents?state=firing\|resolved&limit=50&before=` | newest first: `{items: [{id, rule_id, kind, event, state, silenced?, target_name, project_id?, service_id?, environment_id?, node_id?, monitor_id?, started_at, resolved_at, value, threshold, detail?}], next}`; `limit` 1–200; `before` is the previous page's `next`. `detail` is present on `edge_no_backend` incidents opened since it was added: `{ingress_nodes: [{id, name, responses}], host, reason, responses}`, the ingress nodes whose outage the incident was open for (every one over its life, by the name it had then; not a node whose outage was the service's own downtime or had ended before), the hostname, why their backends were out (`connect`, `timeout`, `status`) and the 503 pages they answered, per node and in total |
+| GET | `/orgs/{org}/alerts/incidents?state=firing\|acknowledged\|resolved&limit=50&before=` | newest first: `{items: [{id, rule_id, kind, event, state, silenced?, target_name, project_id?, service_id?, environment_id?, node_id?, monitor_id?, started_at, resolved_at, value, threshold, detail?, evidence_at?, acknowledgement?}], next}`; `firing` is open and not acknowledged, `acknowledged` open and acknowledged (see below), no `state` all of them; `acknowledgement` is `{user_id, user_name, at, reopened_at?}`, the last one, also on incidents reopened or resolved since; `evidence_at` (`node_flapping`) is the newest drop the incident counts; `limit` 1–200; `before` is the previous page's `next`. `detail` is present on `edge_no_backend` incidents opened since it was added: `{ingress_nodes: [{id, name, responses}], host, reason, responses}`, the ingress nodes whose outage the incident was open for (every one over its life, by the name it had then; not a node whose outage was the service's own downtime or had ended before), the hostname, why their backends were out (`connect`, `timeout`, `status`) and the 503 pages they answered, per node and in total |
+| POST | `/orgs/{org}/alerts/incidents/{incident}/acknowledge` | non-viewer (whoever may silence the same alert): `{evidence_at?}` (the incident's `evidence_at` the caller was shown; newer events stay unacknowledged) → 200 incident. Already acknowledged: 200, unchanged, also when it has resolved since (`state` says so). Resolved without an acknowledgement: 409. An `evidence_at` that cannot be one is 422. Not visible to the caller or another org's: 404 |
 | GET / POST / PATCH / DELETE | `/orgs/{org}/alert-silences`, `/orgs/{org}/alert-silences/{silence}` | Alert silence windows (`{kind?, project_id?, service_id?, environment_id?, starts_at, ends_at, reason}`); suppresses outbound notifications while continuing to record incidents (`silenced: true`). Read by any member; write by non-viewer (`owner`/`eng`/`qa`) |
 
 Each (kind, target) moves ok → firing (one notice) → resolved (one notice). Incidents are stored,
@@ -3321,6 +3325,17 @@ whole window (exit, OOM and health evidence lives in the panel process). An inci
 was disabled or whose target is gone (service stopped or deleted, monitor disabled) is closed
 without a notice. Resolved incidents are kept 30 days. `value` is the last observation: exits,
 OOM kills, seconds failing, consecutive probe failures or a percentage.
+
+**Acknowledging** says that someone knows about one open incident. It is not a recovery and not a
+silence: the incident stays open and keeps updating `value`, sends no notice about being
+acknowledged and no reminders, and leaves the `firing` list and counts. When its condition clears it resolves
+as usual, with the resolved notice, and keeps `acknowledgement`. The rule, other incidents and
+the next incident of the same target are not affected. For `node_flapping` the acknowledgement
+covers the drops up to `evidence_at`: a later unclean drop, while the count is still at or over the
+threshold, reopens the incident (`state` `firing`, `acknowledgement.reopened_at`) and sends a
+firing notice again (after the silence, if one is active), also when old drops left the window and
+the count did not change. Orderly closes never do. The other kinds have no separate stored
+events: their acknowledgement holds until the incident ends.
 
 ### Uptime monitors
 
@@ -3357,6 +3372,7 @@ connections are never reused and no environment proxy is used. `--uptime-allow-p
 the address rules for development.
 
 Audit actions: `alerts.rule_create`, `alerts.rule_update`, `alerts.rule_delete`,
+`alerts.incident_acknowledge` (once per acknowledgement, not for repeats),
 `uptime.monitor_create`, `uptime.monitor_update`, `uptime.monitor_delete` (monitor entries name
 the URL host only, never its path or query).
 

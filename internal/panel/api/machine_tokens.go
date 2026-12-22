@@ -326,6 +326,7 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			"GET /orgs/{org}/alerts/kinds",
 			"GET /orgs/{org}/alerts/rules",
 			"GET /orgs/{org}/alerts/incidents",
+			"POST /orgs/{org}/alerts/incidents/{incident}/acknowledge",
 			"GET /orgs/{org}/alert-silences",
 			"POST /orgs/{org}/alert-silences",
 			"PATCH /orgs/{org}/alert-silences/{silence}",

@@ -148,7 +148,8 @@ func (s *orgStore) EnsureAlertRules(ctx context.Context, rules []store.AlertRule
 // ---------- incidents ----------
 
 const alertIncidentCols = `id, org_id, rule_id, kind, target_key, target_name, project_id, service_id, environment_id, node_id,
-	monitor_id, state, started_at, resolved_at, notified_at, value, threshold, silenced, detail`
+	monitor_id, state, started_at, resolved_at, notified_at, value, threshold, silenced, detail, evidence_at, acknowledged_at,
+	acknowledged_by, acknowledged_name, ack_evidence_at, reopened_at, reopens`
 
 func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([]store.AlertIncident, error) {
 	rows, err := s.d.q.QueryContext(ctx, q, args...)
@@ -159,11 +160,12 @@ func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([
 	var out []store.AlertIncident
 	for rows.Next() {
 		var i store.AlertIncident
-		var started, resolved, notified int64
+		var started, resolved, notified, evidence, acked, ackEvidence, reopened int64
 		var silenced int
 		var detail string
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.RuleID, &i.Kind, &i.TargetKey, &i.TargetName, &i.ProjectID, &i.ServiceID,
-			&i.EnvironmentID, &i.NodeID, &i.MonitorID, &i.State, &started, &resolved, &notified, &i.Value, &i.Threshold, &silenced, &detail); err != nil {
+			&i.EnvironmentID, &i.NodeID, &i.MonitorID, &i.State, &started, &resolved, &notified, &i.Value, &i.Threshold, &silenced, &detail,
+			&evidence, &acked, &i.Ack.By, &i.Ack.Name, &ackEvidence, &reopened, &i.Ack.Reopens); err != nil {
 			return nil, err
 		}
 		if detail != "" {
@@ -173,6 +175,8 @@ func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([
 		}
 		i.StartedAt, i.ResolvedAt, i.NotifiedAt = fromTS(started), fromTS(resolved), fromTS(notified)
 		i.Silenced = silenced != 0
+		i.EvidenceAt = fromTS(evidence)
+		i.Ack.At, i.Ack.EvidenceAt, i.Ack.ReopenedAt = fromTS(acked), fromTS(ackEvidence), fromTS(reopened)
 		out = append(out, i)
 	}
 	return out, rows.Err()
@@ -190,7 +194,13 @@ func (s *orgStore) AlertIncidents(ctx context.Context, f store.AlertIncidentFilt
 	}
 	q := `SELECT ` + alertIncidentCols + ` FROM alert_incidents WHERE org_id = ?`
 	args := []any{s.org}
-	if f.State != "" {
+	switch f.State {
+	case "":
+	case store.IncidentFiring:
+		q += ` AND state = 'firing' AND (acknowledged_at = 0 OR reopened_at <> 0)`
+	case store.IncidentAcknowledged:
+		q += ` AND state = 'firing' AND acknowledged_at <> 0 AND reopened_at = 0`
+	default:
 		q += ` AND state = ?`
 		args = append(args, f.State)
 	}
@@ -205,6 +215,17 @@ func (s *orgStore) AlertIncidents(ctx context.Context, f store.AlertIncidentFilt
 	}
 	q += ` ORDER BY started_at DESC, id DESC LIMIT ?`
 	return s.queryIncidents(ctx, q, append(args, limit)...)
+}
+
+func (s *orgStore) AlertIncident(ctx context.Context, id string) (*store.AlertIncident, error) {
+	l, err := s.queryIncidents(ctx, `SELECT `+alertIncidentCols+` FROM alert_incidents WHERE org_id = ? AND id = ?`, s.org, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(l) == 0 {
+		return nil, fmt.Errorf("alert incident %s: %w", id, core.ErrNotFound)
+	}
+	return &l[0], nil
 }
 
 func (s *orgStore) PutAlertIncident(ctx context.Context, i *store.AlertIncident) error {
@@ -224,21 +245,65 @@ func (s *orgStore) PutAlertIncident(ctx context.Context, i *store.AlertIncident)
 		detail = string(b)
 	}
 	// An id that exists in another org matches the key but not the WHERE: nothing is written
-	// and the caller gets core.ErrNotFound.
-	res, err := s.d.q.ExecContext(ctx, `INSERT INTO alert_incidents(`+alertIncidentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	// and the caller gets core.ErrNotFound. acknowledged_at names the acknowledgement i was read
+	// with: when another one was stored since, i's reopened_at and reopens are about the previous one.
+	var acked, ackEvidence, reopened int64
+	err := s.d.q.QueryRowContext(ctx, `INSERT INTO alert_incidents(`+alertIncidentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET rule_id = excluded.rule_id, target_name = excluded.target_name, state = excluded.state,
 		resolved_at = excluded.resolved_at, notified_at = excluded.notified_at, value = excluded.value, threshold = excluded.threshold,
-		silenced = excluded.silenced, detail = excluded.detail
-		WHERE alert_incidents.org_id = excluded.org_id`,
+		silenced = excluded.silenced, detail = excluded.detail, evidence_at = excluded.evidence_at,
+		reopened_at = CASE WHEN alert_incidents.acknowledged_at = excluded.acknowledged_at THEN excluded.reopened_at ELSE alert_incidents.reopened_at END,
+		reopens = CASE WHEN alert_incidents.acknowledged_at = excluded.acknowledged_at THEN excluded.reopens ELSE alert_incidents.reopens END
+		WHERE alert_incidents.org_id = excluded.org_id
+		RETURNING acknowledged_at, acknowledged_by, acknowledged_name, ack_evidence_at, reopened_at, reopens`,
 		i.ID, s.org, i.RuleID, i.Kind, i.TargetKey, i.TargetName, i.ProjectID, i.ServiceID, i.EnvironmentID, i.NodeID, i.MonitorID,
-		i.State, ts(i.StartedAt), ts(i.ResolvedAt), ts(i.NotifiedAt), i.Value, i.Threshold, b2i(i.Silenced), detail)
+		i.State, ts(i.StartedAt), ts(i.ResolvedAt), ts(i.NotifiedAt), i.Value, i.Threshold, b2i(i.Silenced), detail,
+		ts(i.EvidenceAt), ts(i.Ack.At), i.Ack.By, i.Ack.Name, ts(i.Ack.EvidenceAt), ts(i.Ack.ReopenedAt), i.Ack.Reopens).
+		Scan(&acked, &i.Ack.By, &i.Ack.Name, &ackEvidence, &reopened, &i.Ack.Reopens)
 	if err != nil {
 		return mapErr(err, "alert incident")
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return fmt.Errorf("alert incident %s: %w", i.ID, core.ErrNotFound)
-	}
+	i.Ack.At, i.Ack.EvidenceAt, i.Ack.ReopenedAt = fromTS(acked), fromTS(ackEvidence), fromTS(reopened)
 	return nil
+}
+
+func (s *orgStore) AcknowledgeAlertIncident(ctx context.Context, id string, ack store.AlertAck) (*store.AlertIncident, bool, error) {
+	var out *store.AlertIncident
+	changed := false
+	err := s.tx(ctx, func(t *orgStore) error {
+		i, err := t.AlertIncident(ctx, id)
+		if err != nil {
+			return err
+		}
+		out = i
+		if i.Ack.InEffect() { // also of an incident that has ended since: a repeated request
+			return nil
+		}
+		if i.State != store.IncidentFiring {
+			return fmt.Errorf("alert incident %s has ended: %w", id, core.ErrConflict)
+		}
+		i.Ack = store.NextAck(i, ack)
+		// The evaluator writes outside this transaction. An incident it closed meanwhile is not
+		// acknowledged; evidence it stored meanwhile is newer than what was read above, so it
+		// reopens the incident in the next round.
+		res, err := t.d.q.ExecContext(ctx, `UPDATE alert_incidents SET acknowledged_at = ?, acknowledged_by = ?, acknowledged_name = ?,
+			ack_evidence_at = ?, reopened_at = 0 WHERE org_id = ? AND id = ? AND state = 'firing'`,
+			ts(i.Ack.At), i.Ack.By, i.Ack.Name, ts(i.Ack.EvidenceAt), t.org, id)
+		if err != nil {
+			return mapErr(err, "alert incident")
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("alert incident %s has ended: %w", id, core.ErrConflict)
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return out, changed, nil
 }
 
 // ---------- silences ----------

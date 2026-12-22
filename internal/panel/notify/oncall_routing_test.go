@@ -67,6 +67,42 @@ func TestPerProjectNotificationRouting(t *testing.T) {
 	}
 }
 
+// PagerDuty pages nobody for a trigger of an alert that is open already, so each reopening of
+// an acknowledged incident is an alert of its own, and the recovery resolves them all.
+func TestPagerDutyReopenedIncident(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct {
+			Action string `json:"event_action"`
+			Key    string `json:"dedup_key"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		mu.Lock()
+		got = append(got, m.Action+" "+m.Key)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	f := setup(t, Config{PagerDutyAPI: srv.URL})
+	rk := "rkey_secret_1234567890abcdef"
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "pagerduty", RoutingKey: &rk}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []Event{{State: StateFiring}, {State: StateFiring, Reopens: 1}, {State: StateReminder, Reopens: 1},
+		{State: StateFiring, Reopens: 2}, {State: StateResolved, Reopens: 2}} {
+		e.Kind, e.OrgID, e.Node, e.IncidentID = NodeFlapping, f.org, "edge-a", "inc_1"
+		f.n.deliver(ctx, e)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := "trigger inc_1,trigger inc_1:1,trigger inc_1:1,trigger inc_1:2,resolve inc_1,resolve inc_1:1,resolve inc_1:2"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("got  %v\nwant %s", got, want)
+	}
+}
+
 func TestPagerDutyNtfyGotifyChannels(t *testing.T) {
 	ctx := context.Background()
 

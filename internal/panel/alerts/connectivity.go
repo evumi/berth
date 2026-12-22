@@ -285,6 +285,9 @@ func (m *Manager) observeNodeLinks(ctx context.Context, rules []store.AlertRule,
 				for _, d := range byNode[wt.n.ID] {
 					if !d.Clean && !d.LeftAt.Before(now.Add(-window(r))) {
 						drops++
+						if d.LeftAt.After(flap.evidence) {
+							flap.evidence = d.LeftAt
+						}
 					}
 				}
 				flap.value, flap.firing = float64(drops), float64(drops) >= r.Threshold

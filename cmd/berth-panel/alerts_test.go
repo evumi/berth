@@ -258,3 +258,81 @@ func TestResourceAlertReadsTelemetryStore(t *testing.T) {
 		t.Fatalf("events %v", got)
 	}
 }
+
+// The incident behind the acknowledge button, on the real store: a node was moved and has been
+// steady since, but 14 old drops keep node_flapping (threshold 3 in 24 h) open. Acknowledged,
+// it stays quiet through later rounds and a restart of the panel (the database is reopened); a
+// new drop brings it back, orderly closes do not.
+func TestAcknowledgedFlappingSurvivesARestart(t *testing.T) {
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := freshTestDB(t, filepath.Join(t.TempDir(), "berth.db"))
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var events []string
+	var db *sqlite.DB
+	var m *alerts.Manager
+	open := func() {
+		var err error
+		db, err = sqlite.Open(path)
+		must(err)
+		m = alerts.New(alerts.Config{Store: db, Now: func() time.Time { return now }, Log: slog.New(slog.DiscardHandler),
+			Notify: func(e notify.Event) { events = append(events, e.Kind+"/"+e.State) }})
+	}
+	open()
+	t.Cleanup(func() { _ = db.Close() })
+	user := &core.User{Email: "owner@example.com", Name: "Owner"}
+	must(db.System().CreateUser(ctx, user))
+	must(db.System().CreateOrg(ctx, &core.Org{ID: "org_a", Slug: "a", Name: "A"}, user.ID, &core.OrgKey{WrappedDEK: []byte("k"), KEKVersion: 1}))
+	must(db.System().UpsertNode(ctx, &core.Node{ID: "node_a", Name: "edge-a", Status: core.NodeOnline, LastSeen: now}))
+	drop := func(at time.Time, clean bool) {
+		must(db.System().AddNodeDisconnect(ctx, store.NodeDisconnect{NodeID: "node_a", LeftAt: at, BackAt: at.Add(5 * time.Second), Clean: clean}))
+	}
+	for i := range 14 {
+		drop(now.Add(-time.Duration(i+5)*time.Hour), false)
+	}
+	round := func(want ...string) {
+		t.Helper()
+		events = nil
+		must(m.Evaluate(ctx))
+		if !slices.Equal(events, want) {
+			t.Fatalf("notices %v, want %v", events, want)
+		}
+		now = now.Add(30 * time.Second)
+	}
+	firing := func() []alerts.Incident {
+		t.Helper()
+		l, err := m.Incidents(ctx, "org_a", store.IncidentFiring, 50, time.Time{}, "")
+		must(err)
+		return l
+	}
+	round("node.flapping/firing")
+	l := firing()
+	if len(l) != 1 || l[0].Value != 14 || l[0].Threshold != 3 {
+		t.Fatalf("firing %+v", l)
+	}
+	_, changed, err := m.AcknowledgeIncident(ctx, "org_a", l[0].ID, user, *l[0].EvidenceAt)
+	must(err)
+	round()
+	if !changed || len(firing()) != 0 {
+		t.Fatalf("still firing after the acknowledgement: %+v", firing())
+	}
+	must(db.Close())
+	open()
+	drop(now.Add(-time.Second), true)
+	round()
+	round()
+	if len(firing()) != 0 {
+		t.Fatalf("the same drops came back after a restart: %+v", firing())
+	}
+	drop(now.Add(-time.Second), false)
+	round("node.flapping/firing")
+	round()
+	if l = firing(); len(l) != 1 || l[0].Value != 15 || l[0].Acknowledgement == nil || l[0].Acknowledgement.UserName != "Owner" || l[0].Acknowledgement.ReopenedAt == nil {
+		t.Fatalf("after a new drop %+v", l)
+	}
+}

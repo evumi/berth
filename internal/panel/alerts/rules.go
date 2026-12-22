@@ -21,6 +21,9 @@ func (e *InputError) Unwrap() error { return core.ErrInvalid }
 // ErrBuiltin: a default rule cannot be deleted (API 409).
 var ErrBuiltin = fmt.Errorf("default rules cannot be deleted; disable them instead: %w", core.ErrConflict)
 
+// ErrIncidentEnded: only an open incident can be acknowledged (API 409).
+var ErrIncidentEnded = fmt.Errorf("the incident has already ended: %w", core.ErrConflict)
+
 // maxRules bounds an org's rules (defaults plus overrides).
 const maxRules = 200
 
@@ -67,7 +70,7 @@ type Incident struct {
 	RuleID        string     `json:"rule_id"`
 	Kind          string     `json:"kind"`
 	Event         string     `json:"event"`
-	State         string     `json:"state"`
+	State         string     `json:"state"` // firing, acknowledged (open, see Ack) or resolved
 	TargetName    string     `json:"target_name"`
 	ProjectID     string     `json:"project_id,omitempty"`
 	ServiceID     string     `json:"service_id,omitempty"`
@@ -81,10 +84,22 @@ type Incident struct {
 	Silenced      bool       `json:"silenced"`
 	// Detail: edge_no_backend only, the ingress nodes, hostname and reason. Absent otherwise.
 	Detail *store.AlertIncidentDetail `json:"detail,omitempty"`
+	// EvidenceAt: node_flapping only, the newest drop the incident counts.
+	EvidenceAt *time.Time `json:"evidence_at,omitempty"`
+	// Acknowledgement is the last one, kept when the incident was reopened or resolved since.
+	Acknowledgement *Acknowledgement `json:"acknowledgement,omitempty"`
+}
+
+// Acknowledgement is who took note of an incident, and when newer events ended that.
+type Acknowledgement struct {
+	UserID     string     `json:"user_id"`
+	UserName   string     `json:"user_name"`
+	At         time.Time  `json:"at"`
+	ReopenedAt *time.Time `json:"reopened_at,omitempty"`
 }
 
 func incidentView(i store.AlertIncident) Incident {
-	v := Incident{ID: i.ID, RuleID: i.RuleID, Kind: i.Kind, Event: Event(i.Kind), State: i.State, TargetName: i.TargetName,
+	v := Incident{ID: i.ID, RuleID: i.RuleID, Kind: i.Kind, Event: Event(i.Kind), State: i.ViewState(), TargetName: i.TargetName,
 		ProjectID: i.ProjectID, ServiceID: i.ServiceID, EnvironmentID: i.EnvironmentID, NodeID: i.NodeID, MonitorID: i.MonitorID,
 		StartedAt: i.StartedAt, Value: i.Value, Threshold: i.Threshold, Silenced: i.Silenced}
 	if !i.ResolvedAt.IsZero() {
@@ -94,6 +109,17 @@ func incidentView(i store.AlertIncident) Incident {
 	if !i.Detail.Empty() {
 		d := i.Detail
 		v.Detail = &d
+	}
+	if !i.EvidenceAt.IsZero() {
+		e := i.EvidenceAt
+		v.EvidenceAt = &e
+	}
+	if !i.Ack.At.IsZero() {
+		v.Acknowledgement = &Acknowledgement{UserID: i.Ack.By, UserName: i.Ack.Name, At: i.Ack.At}
+		if !i.Ack.ReopenedAt.IsZero() {
+			r := i.Ack.ReopenedAt
+			v.Acknowledgement.ReopenedAt = &r
+		}
 	}
 	return v
 }
@@ -273,10 +299,11 @@ func (m *Manager) DeleteRule(ctx context.Context, orgID, id string) (*Rule, erro
 	return &v, nil
 }
 
-// Incidents lists the org's incidents, newest first. state is "", "firing" or "resolved".
+// Incidents lists the org's incidents, newest first. state is "" (all), "firing" (open and not
+// acknowledged), "acknowledged" or "resolved".
 func (m *Manager) Incidents(ctx context.Context, orgID, state string, limit int, before time.Time, beforeID string) ([]Incident, error) {
-	if state != "" && state != store.IncidentFiring && state != store.IncidentResolved {
-		return nil, &InputError{"state", "state must be firing or resolved"}
+	if state != "" && state != store.IncidentFiring && state != store.IncidentAcknowledged && state != store.IncidentResolved {
+		return nil, &InputError{"state", "state must be firing, acknowledged or resolved"}
 	}
 	os := m.cfg.Store.Org(orgID)
 	list, err := os.AlertIncidents(ctx, store.AlertIncidentFilter{State: state, Limit: limit, Before: before, BeforeID: beforeID})
@@ -284,16 +311,65 @@ func (m *Manager) Incidents(ctx context.Context, orgID, state string, limit int,
 		return nil, err
 	}
 	silences, _ := os.AlertSilences(ctx)
-	now := m.now()
 	out := make([]Incident, 0, len(list))
 	for i := range list {
-		v := incidentView(list[i])
-		if list[i].State == store.IncidentFiring && anySilenceMatches(silences, &list[i], now) {
-			v.Silenced = true
-		}
-		out = append(out, v)
+		out = append(out, m.incidentNow(&list[i], silences))
 	}
 	return out, nil
+}
+
+// Incident returns one incident of the org.
+func (m *Manager) Incident(ctx context.Context, orgID, id string) (*Incident, error) {
+	os := m.cfg.Store.Org(orgID)
+	i, err := os.AlertIncident(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	silences, _ := os.AlertSilences(ctx)
+	v := m.incidentNow(i, silences)
+	return &v, nil
+}
+
+// incidentNow is the view of an incident with the silences in force now, not at the last round.
+func (m *Manager) incidentNow(i *store.AlertIncident, silences []store.AlertSilence) Incident {
+	v := incidentView(*i)
+	if i.State == store.IncidentFiring && anySilenceMatches(silences, i, m.now()) {
+		v.Silenced = true
+	}
+	return v
+}
+
+// AcknowledgeIncident records that by took note of an open incident; changed is false when it
+// was acknowledged already. seen is the evidence_at the caller was shown (zero: whatever is
+// stored): events the evaluator added since stay unacknowledged. It sends nothing: the
+// condition still holds.
+func (m *Manager) AcknowledgeIncident(ctx context.Context, orgID, id string, by *core.User, seen time.Time) (*Incident, bool, error) {
+	name := by.Name
+	if name == "" {
+		name = by.Email
+	}
+	os := m.cfg.Store.Org(orgID)
+	if seen.IsZero() {
+		cur, err := os.AlertIncident(ctx, id)
+		if err != nil {
+			return nil, false, err
+		}
+		// Opened by a panel that did not store the evidence, and no round of this one has run
+		// yet: what came since this process started has not been counted, so nobody has seen it.
+		if cur.Kind == KindNodeFlapping && cur.EvidenceAt.IsZero() {
+			seen = m.started.UTC()
+		}
+	}
+	i, changed, err := os.AcknowledgeAlertIncident(ctx, id, store.AlertAck{At: m.now(), By: by.ID, Name: name, EvidenceAt: seen})
+	if errors.Is(err, core.ErrConflict) {
+		return nil, false, ErrIncidentEnded
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	silences, _ := os.AlertSilences(ctx)
+	v := m.incidentNow(i, silences)
+	return &v, changed, nil
 }
 
 // Kinds lists the rule kinds of the org with their parameter bounds.

@@ -1620,6 +1620,9 @@ export const api = {
   deleteAlertRule: (org: string, rule: string) => request<void>(`${o(org)}/alerts/rules/${id(rule)}`, { method: 'DELETE' }),
   alertIncidents: (org: string, opts: { state?: IncidentState; before?: string; limit?: number } = {}) =>
     list<AlertIncident>(`${o(org)}/alerts/incidents`, { state: opts.state, before: opts.before, limit: opts.limit }),
+  // evidence_at is what the list showed: events counted since then stay unacknowledged.
+  acknowledgeAlertIncident: (org: string, incident: string, body: { evidence_at?: string }) =>
+    request<AlertIncident>(`${o(org)}/alerts/incidents/${id(incident)}/acknowledge`, { method: 'POST', body }),
   alertSilences: (org: string) => list<AlertSilence>(`${o(org)}/alert-silences`),
   createAlertSilence: (org: string, body: AlertSilenceInput) => request<AlertSilence>(`${o(org)}/alert-silences`, { method: 'POST', body }),
   updateAlertSilence: (org: string, silence: string, body: AlertSilenceInput) =>
