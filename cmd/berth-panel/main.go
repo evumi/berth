@@ -1135,7 +1135,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	router.SetPushed(ingressMgr.RoutesPushed)
 	// ---- end node cleanup ----
 	// ---- public TCP/UDP ports forwarder (owner: orchestrator) ----
-	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{Log: log.With("component", "publictcp")})
+	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{DisconnectGrace: c.multi.offlineGrace, Log: log.With("component", "publictcp")})
 	// ---- end public TCP/UDP ports forwarder ----
 	// ---- isolated sandboxes (docs/proposals/sandboxes.md) ----
 	sandboxMgr := newSandboxManager(db, box, reg, sched, router, c.dataDir, c.baseDomain, c.publicIP, mn.registry.Addr, c.p2.backupAllowPrivate, log.With("component", "sandboxes"))
