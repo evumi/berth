@@ -639,15 +639,48 @@ func (s *systemStore) PutMetrics(ctx context.Context, points []store.MetricPoint
 	})
 }
 
+// A backlog deleted in one statement holds SQLite's only writer for over a second, so the
+// prune commits every pruneChunk rows and pauses to let waiting writers in.
+const (
+	pruneChunk = 2000
+	prunePause = 25 * time.Millisecond
+)
+
+// pruneQueries pick their rows by primary key: these tables have no rowid to share between
+// SQLite and PostgreSQL.
+var pruneQueries = []string{
+	`DELETE FROM metrics WHERE (instance_id, at) IN (SELECT instance_id, at FROM metrics WHERE at < ? LIMIT ?)`,
+	`DELETE FROM node_metrics WHERE (node_id, at) IN (SELECT node_id, at FROM node_metrics WHERE at < ? LIMIT ?)`,
+	`DELETE FROM http_metrics WHERE (org_id, service_id, environment_id, at, node_id, router) IN
+		(SELECT org_id, service_id, environment_id, at, node_id, router FROM http_metrics WHERE at < ? LIMIT ?)`,
+}
+
 func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error {
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE at < ?`, ts(before)); err != nil {
-		return err
+	for _, q := range pruneQueries {
+		if err := s.pruneInChunks(ctx, q, ts(before)); err != nil {
+			return err
+		}
 	}
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE at < ?`, ts(before)); err != nil {
-		return err
+	return nil
+}
+
+// pruneInChunks runs a delete whose last parameter is its row limit until a short chunk.
+func (s *systemStore) pruneInChunks(ctx context.Context, query string, before int64) error {
+	for {
+		res, err := s.d.q.ExecContext(ctx, query, before, pruneChunk)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n < pruneChunk {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(prunePause):
+		}
 	}
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM http_metrics WHERE at < ?`, ts(before))
-	return err
 }
 
 const nodeMetricCols = `node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb, ingress_mb,
