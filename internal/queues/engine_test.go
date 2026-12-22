@@ -424,3 +424,28 @@ func TestQuotaAndFull(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A batch the quota rejects whole stored nothing and says so; one it cuts short is uncertain
+// but still a quota answer, so a spilling send does not take it to another cell.
+func TestBatchOverQuota(t *testing.T) {
+	admin := testValkey(t)
+	c, env := envUser(t, admin)
+	d := Def{Env: env, Name: "q"}
+	now := time.Now()
+	ctx := context.Background()
+	batch := func() []New {
+		return []New{{ID: NewID(), Sealed: []byte("x")}, {ID: NewID(), Sealed: []byte("x")}}
+	}
+	_, err := PublishBatch(ctx, c, d, batch(), now, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = PublishBatch(ctx, c, d, batch(), now, 3)
+	if !errors.Is(err, ErrQuota) || !errors.Is(err, ErrDurabilityUnknown) {
+		t.Fatalf("partly over the limit: %v", err)
+	}
+	_, err = PublishBatch(ctx, c, d, batch(), now, 3)
+	if !errors.Is(err, ErrQuota) || errors.Is(err, ErrDurabilityUnknown) {
+		t.Fatalf("wholly over the limit: %v", err)
+	}
+}
