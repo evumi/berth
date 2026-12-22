@@ -638,8 +638,6 @@ func (in *edgeRawIngestor) drainSpoolLocked(ctx context.Context, sink RawParquet
 	return firstErr
 }
 
-// truncateString caps s to at most maxLen bytes without splitting multi-byte UTF-8 runes.
-
 // ConfigureEdgeIngest applies live HLL precision and 100% raw Parquet ingest settings pushed by berth-panel.
 func (s *Server) ConfigureEdgeIngest(cfg RawIngestRuntimeConfig) {
 	if s.traffic != nil && cfg.EdgeHLLPrecision > 0 {
