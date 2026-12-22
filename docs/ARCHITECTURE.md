@@ -6771,9 +6771,17 @@ Provisioning is the agent's fixed, argv-only `DatabaseControl` operations `provi
 member exactly like every other member control command (`api.databaseMembers`'s "status"):
 `CREATE ROLE`, `ALTER ROLE ... PASSWORD` (the new password travels through the exec's
 environment via psql's `\getenv`, never argv or a shell), `CREATE DATABASE ... OWNER`, `REVOKE
-ALL ... FROM PUBLIC`, each its own exec so an idempotent retry (`CREATE ROLE/DATABASE` have no
-`IF NOT EXISTS`) can tolerate "already exists" on one statement without skipping the next.
-Deprovisioning terminates the role's own backends, then `DROP DATABASE/ROLE IF EXISTS`. No SQL
+ALL ... FROM PUBLIC` on the new database, and `REVOKE CONNECT ... FROM PUBLIC` on the instance's
+main database (`POSTGRES_DB`; otherwise the role could connect there and list its tables). The
+administrator, PgBouncer, replication and the backups connect as the `POSTGRES_USER` superuser,
+and the login roles that exist by then get `CONNECT` by name first; a role someone creates later
+needs its own `GRANT CONNECT`. Each is its own exec so an idempotent retry (`CREATE
+ROLE/DATABASE` have no `IF NOT EXISTS`) can tolerate "already exists" on one statement without
+skipping the next.
+Deprovisioning runs `DROP OWNED BY` in the main database, `postgres` and `template1` (the role
+can create objects, large objects included, in any of them, and `DROP ROLE` fails while it owns
+one, which left its login alive), terminates the role's own backends, then `DROP DATABASE/ROLE IF
+EXISTS`. No SQL
 or shell string is built from a caller-supplied value anywhere in this path: `Target` is
 re-validated against the pattern above (`appDBName`), independently, by the agent itself.
 Binding an existing redis database instead allocates a logical database index (1-15; 0 stays

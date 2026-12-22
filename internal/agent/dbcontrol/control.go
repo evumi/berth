@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"path"
 	"regexp"
@@ -557,17 +558,51 @@ CHECKPOINT;
 		alterRole.env = append(alterRole.env, "APPDB_PASSWORD="+q.GetPosition())
 		createDB := psql(env, `CREATE DATABASE :"name" OWNER :"name";`, 15*time.Second, "name="+name)
 		createDB.tolerate = contains("already exists")
-		revoke := psql(env, `REVOKE ALL ON DATABASE :"name" FROM PUBLIC;`, 10*time.Second, "name="+name)
+		// Every database grants CONNECT to PUBLIC, so the role could also enter the instance's
+		// main database (the session's own: POSTGRES_DB) and list its tables there. Berth itself
+		// connects as POSTGRES_USER, a superuser; login roles someone made by hand had their
+		// access through PUBLIC too and get it by name first.
+		revoke := psql(env, `REVOKE ALL ON DATABASE :"name" FROM PUBLIC;
+SELECT current_database() AS berth_main \gset
+SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), rolname) FROM pg_roles
+ WHERE rolcanlogin AND NOT rolsuper AND rolname !~ :'apps' AND has_database_privilege('public', current_database(), 'CONNECT') \gexec
+REVOKE CONNECT ON DATABASE :"berth_main" FROM PUBLIC;
+`, 10*time.Second, "name="+name, "apps="+appDBName.String())
 		return &op{steps: []step{createRole, alterRole, createDB, revoke}}, nil
 	case "deprovision_app_db":
-		// DROP DATABASE/ROLE IF EXISTS are themselves idempotent, so (unlike provisioning) this
-		// is one script. Terminating the role's own backends first lets the drop proceed even
-		// while the application still holds a connection open.
+		// DROP DATABASE/ROLE IF EXISTS are themselves idempotent, so (unlike provisioning) the
+		// last script is one. Terminating the role's own backends first lets the drop proceed even
+		// while the application still holds a connection open. DROP ROLE also fails for as long as
+		// the role owns anything in another database (a large object it created in the main
+		// database or in postgres, where CONNECT is open to everyone), and then its login
+		// survives the removal: DROP OWNED runs in each database the role could enter first.
+		name := q.GetTarget()
+		mainDB := env["POSTGRES_DB"]
+		if mainDB == "" {
+			mainDB = env["POSTGRES_USER"] // the image's default
+		}
+		var steps []step
+		seen := map[string]bool{}
+		for _, db := range []string{mainDB, "postgres", "template1"} {
+			if seen[db] {
+				continue
+			}
+			seen[db] = true
+			e := maps.Clone(env)
+			e["POSTGRES_DB"] = db
+			owned := psql(e, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'name') AS berth_role \gset
+\if :berth_role
+DROP OWNED BY :"name";
+\endif
+`, 20*time.Second, "name="+name)
+			owned.tolerate = contains(`database "` + db + `" does not exist`)
+			steps = append(steps, owned)
+		}
 		sql := `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :'name' AND pid <> pg_backend_pid();
 DROP DATABASE IF EXISTS :"name";
 DROP ROLE IF EXISTS :"name";
 `
-		return &op{steps: []step{psql(env, sql, 20*time.Second, "name="+q.GetTarget())}}, nil
+		return &op{steps: append(steps, psql(env, sql, 20*time.Second, "name="+name))}, nil
 	}
 	return nil, unsupported(q)
 }

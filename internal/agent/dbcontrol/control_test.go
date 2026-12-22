@@ -347,6 +347,9 @@ func TestProvisionAppDB(t *testing.T) {
 	if p.steps[3].tolerate != nil {
 		t.Fatal("revoke must not tolerate failures")
 	}
+	if !strings.Contains(p.steps[3].stdin, "REVOKE CONNECT ON DATABASE :\"berth_main\" FROM PUBLIC") {
+		t.Fatalf("the main database still accepts the application's role: %q", p.steps[3].stdin)
+	}
 }
 
 func TestDeprovisionAppDB(t *testing.T) {
@@ -358,16 +361,34 @@ func TestDeprovisionAppDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.steps) != 1 {
-		t.Fatalf("steps = %d, want 1", len(p.steps))
+	// DROP OWNED in each database the role could enter (the main one, postgres, template1), then
+	// the drop itself.
+	if len(p.steps) != 4 {
+		t.Fatalf("steps = %d, want 4", len(p.steps))
 	}
-	s := p.steps[0]
+	var dbs []string
+	for _, o := range p.steps[:3] {
+		if !strings.Contains(o.stdin, `DROP OWNED BY :"name"`) {
+			t.Fatalf("stdin = %q", o.stdin)
+		}
+		for _, e := range o.env {
+			if db, ok := strings.CutPrefix(e, "PGDATABASE="); ok {
+				dbs = append(dbs, db)
+			}
+		}
+	}
+	if !slices.Equal(dbs, []string{"app", "postgres", "template1"}) {
+		t.Fatalf("DROP OWNED runs in %v", dbs)
+	}
+	s := p.steps[3]
 	if !strings.Contains(s.stdin, "DROP DATABASE IF EXISTS") || !strings.Contains(s.stdin, "DROP ROLE IF EXISTS") ||
 		!strings.Contains(s.stdin, "pg_terminate_backend") {
 		t.Fatalf("stdin = %q", s.stdin)
 	}
-	if strings.Contains(strings.Join(s.argv, " "), secret) {
-		t.Errorf("admin password in argv %q", s.argv)
+	for _, st := range p.steps {
+		if strings.Contains(strings.Join(st.argv, " "), secret) {
+			t.Errorf("admin password in argv %q", st.argv)
+		}
 	}
 }
 
