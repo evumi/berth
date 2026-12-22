@@ -88,8 +88,8 @@ type Runner struct {
 	// see docker.Runtime.AddRedact's doc comment.
 	Redact Redactor
 	// api replaces Docker for command execution in tests.
-	api    docker.ExecClient
-	active sync.Map // container id → an operation is running
+	api  docker.ExecClient
+	lock opLock
 }
 
 func (r *Runner) execAPI() docker.ExecClient {
@@ -152,11 +152,16 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 	if err := validate(q); err != nil {
 		return nil, err
 	}
-	// One operation per container: two switchovers must not interleave their steps.
-	if _, busy := r.active.LoadOrStore(q.GetContainerId(), true); busy {
-		return nil, errors.New("another database operation is running in this container")
+	// One changing operation per container: two switchovers must not interleave their steps. A
+	// read takes no part: the database page polls status every 15 s, and a poll that met a
+	// running promote used to be refused, or it refused the promote's next step.
+	if !readOnlyOp(q.GetOp()) {
+		release, err := r.lock.acquire(ctx, q.GetContainerId(), opLockWait)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	defer r.active.Delete(q.GetContainerId())
 	ins, env, err := dbbrowse.Scoped(ctx, r.Docker, q.GetContainerId(), dbbrowse.Scope{Instance: q.GetInstanceId(), Org: q.GetOrgId(), Service: q.GetServiceId(), Env: q.GetEnvironmentId()})
 	if err != nil {
 		return nil, err
@@ -234,6 +239,60 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 	}
 	return res, nil
 }
+
+// opLockWait bounds how long an operation waits for the one running in its container. The
+// panel's own step timeouts are longer, so a refusal after it names the running operation.
+const opLockWait = 30 * time.Second
+
+// readOnlyOp lists the operations that only read: they change nothing a switchover depends on.
+func readOnlyOp(op string) bool {
+	switch op {
+	case "status", "databases", "proxy_config", "proxy_runtime", "external_tls_config", "probe":
+		return true
+	}
+	return false
+}
+
+// opLock serializes the changing operations of one container. The zero value is ready.
+type opLock struct {
+	mu   sync.Mutex
+	busy map[string]chan struct{}
+}
+
+// acquire waits up to max (and for ctx) for the container's running operation, then holds the
+// lock until release.
+func (l *opLock) acquire(ctx context.Context, id string, max time.Duration) (release func(), err error) {
+	timer := time.NewTimer(max)
+	defer timer.Stop()
+	for {
+		l.mu.Lock()
+		running, busy := l.busy[id]
+		if !busy {
+			if l.busy == nil {
+				l.busy = map[string]chan struct{}{}
+			}
+			done := make(chan struct{})
+			l.busy[id] = done
+			l.mu.Unlock()
+			return func() {
+				l.mu.Lock()
+				delete(l.busy, id)
+				l.mu.Unlock()
+				close(done)
+			}, nil
+		}
+		l.mu.Unlock()
+		select {
+		case <-running:
+		case <-ctx.Done():
+			return nil, errBusy
+		case <-timer.C:
+			return nil, errBusy
+		}
+	}
+}
+
+var errBusy = errors.New("another database operation is running in this container")
 
 func validate(q *agentpb.DatabaseControl) error {
 	if op := q.GetOp(); op == "provision_app_db" || op == "deprovision_app_db" {
