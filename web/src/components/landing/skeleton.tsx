@@ -1,4 +1,4 @@
-import { FullPageSkeleton } from '@/components/shell'
+import { FullPageSkeleton } from '@/components/page-skeleton'
 
 /**
  * `pnpm build` prerenders "/" into the shell every route serves on a hard load, so that shell

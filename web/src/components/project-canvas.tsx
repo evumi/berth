@@ -64,11 +64,11 @@ import { useBackupStorage } from './backup-storage'
 import { useLang, useT } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { useReleaseText } from '@/i18n/release'
+import { toastError } from './toast-error'
 import {
   canDeployEnv,
   canQueryDatabase,
   shouldQueryReleasePolicy,
-  toastError,
   useEffectiveProjectRole,
   useMe,
   useOrgMembership,

@@ -5,6 +5,11 @@ import { AnalyticsSkeleton, ConfigEditorSkeleton, EditorSkeleton, ResourceGridSk
 import { SettingsSkeleton } from './settings-skeleton'
 import { TableSkeleton } from './ui/data-table'
 import { Skeleton } from './ui/feedback'
+import { Logo } from './common'
+import { cn } from '@/lib/utils'
+
+/** Pages use the available width up to 1600 px; reading sections may constrain further. */
+export const containerCls = 'mx-auto w-full max-w-[1600px] min-w-0 px-4 sm:px-6'
 
 /**
  * Pending content follows the destination; the surrounding shell stays mounted.
@@ -78,4 +83,26 @@ function RouteSkeletonContent({ path }: { path: string }) {
         <TableSkeleton rows={5} />
       </>}
   </div>
+}
+
+export function FullPageSkeleton() {
+  // The prerendered skeleton follows the persisted rail through sidebarBootScript's root attribute.
+  return <div className="app-shell shell-skeleton" aria-busy="true">
+    <aside className="app-sidebar" aria-hidden>
+      <div className="sidebar-brand"><Logo className="size-7 opacity-40" /><Skeleton className="scope-label h-4 w-20" /></div>
+      {/* Same boxes as the real switcher (48px, mb-4) and nav rows (40px, 4px apart). */}
+      <div className="sidebar-context mb-4"><Skeleton className="h-12 w-full rounded-xl" /></div>
+      <div className="sidebar-navigation flex flex-col gap-1">{[0, 1, 2, 3, 4].map((i) => (
+        <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded" /><Skeleton className="scope-label h-3.5 w-24" /></div>
+      ))}</div>
+    </aside>
+    <div className="app-sheet">
+      <div className="app-header flex h-16 items-center justify-between gap-3 px-5"><Skeleton className="h-4 w-32" /><Skeleton className="size-8 rounded-full" /></div>
+      <div className={cn(containerCls, 'app-content pt-8')}><PageSkeleton immediate /></div>
+    </div>
+  </div>
+}
+
+export function PageSkeleton({ immediate }: { immediate?: boolean } = {}) {
+  return <RouteSkeleton immediate={immediate} />
 }

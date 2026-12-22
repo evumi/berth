@@ -10,7 +10,7 @@ import type { Environment, PlacementConflict, PlacementPlan, PlacementWarning, P
 import { enginesLabel, engineName } from '@/lib/node-engine'
 import { distribution, initRegions, isAuto, isDirty, needsDeploy, regionChoices, regionsReducer, runsOutside, type RegionsAction, type RegionsState } from '@/lib/regions'
 import { cn } from '@/lib/utils'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { SettingsCard } from './settings-card'
 import { Button } from './ui/button'
 import { Badge, Chip } from './ui/badge'

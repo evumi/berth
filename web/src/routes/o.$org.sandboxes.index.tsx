@@ -22,10 +22,10 @@ import type { CustomSandboxTemplate, Sandbox, SandboxSnapshot, SandboxStatus } f
 import { cn, fmtBytes, shortId } from '@/lib/utils'
 import { relTime, useLang, useT } from '@/i18n'
 import { useSandboxText } from '@/i18n/sandboxes'
+import { toastError } from '@/components/toast-error'
 import {
   canAccessSandboxes,
   canOperateSandboxes,
-  toastError,
   useOrgMembership,
 } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'

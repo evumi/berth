@@ -42,7 +42,7 @@ import type {
 } from '@/lib/types'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useCloudComputeText } from '@/i18n/cloud-compute'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { ErrorState, Mono } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge, StatusPill } from '@/components/ui/badge'

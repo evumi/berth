@@ -6,7 +6,7 @@ import { cleanCode, cleanRecoveryCode, formatRecoveryCode, isCode, isRecoveryCod
 import { errorText, useT } from '@/i18n'
 import { useSecurityText } from '@/i18n/security'
 import { cn } from '@/lib/utils'
-import { AuthLayout } from './shell'
+import { AuthLayout } from './auth-layout'
 import { Button } from './ui/button'
 import { Input, Label } from './ui/input'
 

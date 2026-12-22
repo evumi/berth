@@ -27,10 +27,10 @@ import type { Sandbox, SandboxMountUsage, SandboxTokenIssueResponse } from '@/li
 import { cn, fmtBytes, fmtCpu, fmtMem, safeHttpUrl, shortId } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useSandboxText } from '@/i18n/sandboxes'
+import { toastError } from '@/components/toast-error'
 import {
   canAccessSandboxes,
   canOperateSandboxes,
-  toastError,
   useOrgMembership,
 } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'

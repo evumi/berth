@@ -1,4 +1,5 @@
 import { CompareVersions } from '@/components/static-site/compare'
+import { parseDetailSearch } from '@/lib/deployment-search'
 import { StaticFilesCard } from '@/components/static-site/workbench'
 import { RemoteBuildInfo } from '@/components/remote-build'
 import * as React from 'react'
@@ -29,7 +30,6 @@ import {
   branchFor,
   cancellable,
   envSearch,
-  parseDetailSearch,
   rollbackable,
   useCancelDeployment,
   useUserName,

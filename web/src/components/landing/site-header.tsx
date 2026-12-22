@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import { Lockup } from '@/components/common'
-import { LangToggle, ThemeToggle } from '@/components/shell'
+import { LangToggle, ThemeToggle } from '@/components/prefs-toggles'
 import { buttonVariants } from '@/components/ui/button'
 import { useLandingText } from '@/i18n/landing'
 import { q } from '@/lib/queries'

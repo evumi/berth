@@ -4,7 +4,7 @@ import { routeTree } from './routeTree.gen'
 import { ApiError } from './lib/api'
 import { applyCspNonce } from './lib/csp'
 import { installAssetRecovery } from './lib/app-recovery'
-import { PageSkeleton } from './components/shell'
+import { PageSkeleton } from './components/page-skeleton'
 import { toast } from './components/ui/feedback'
 import { getT, loadActiveLang, onLangLoadError } from './i18n'
 

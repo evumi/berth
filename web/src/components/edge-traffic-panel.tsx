@@ -8,7 +8,7 @@ import type { EdgeRedirect, EdgeTrafficPoint, EdgeTrafficRange, EdgeTrafficRepor
 import { cn } from '@/lib/utils'
 import { localeFor, useLang, useT, type Lang } from '@/i18n'
 import { ErrorState } from '@/components/common'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { EmptyState, Skeleton, toast } from '@/components/ui/feedback'

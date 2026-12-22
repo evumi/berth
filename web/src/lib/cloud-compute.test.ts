@@ -12,7 +12,7 @@ import {
   runnerWorkflowSnippet,
 } from './cloud-compute'
 import { isPlatformSection, PLATFORM_SECTIONS } from '@/components/platform-settings-nav'
-import { CLOUD_SECTIONS, currentCloudSection, isCloudSection } from '@/components/cloud-settings-nav'
+import { CLOUD_SECTIONS, currentCloudSection, isCloudSection } from './cloud-sections'
 import { currentGitSection, GIT_SECTIONS, isGitSection } from '@/components/git-settings-nav'
 
 describe('cloud compute helpers', () => {

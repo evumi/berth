@@ -1,7 +1,7 @@
 import { createFileRoute, redirect } from '@tanstack/react-router'
 import { q } from '@/lib/queries'
 import { cliAuthorizeSearch } from '@/lib/cli-auth'
-import { AuthSkeleton } from '@/components/shell'
+import { AuthSkeleton } from '@/components/auth-layout'
 import { CliAuthorizePage } from '@/components/cli-authorize'
 
 // The Berth CLI's sign-in page: device codes (`berth auth login` prints this URL) and browser

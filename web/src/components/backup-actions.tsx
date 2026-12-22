@@ -17,7 +17,7 @@ import type {
 } from '@/lib/types'
 import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { CopyButton, Mono } from '@/components/common'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Badge, StatusPill } from '@/components/ui/badge'

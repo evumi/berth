@@ -8,7 +8,7 @@ import { RESTORE_STEPS, PITR_WINDOWS, inRanges, latestTarget, localMs, parseRang
 import type { PitrBaseStatus, PitrRestore, PitrStatus, PitrView } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { fmtDateTime, useLang, useT } from '@/i18n'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { ErrorState } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'

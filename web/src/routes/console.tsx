@@ -1,5 +1,6 @@
 import { createFileRoute, redirect } from '@tanstack/react-router'
-import { FullPageSkeleton, NoOrgScreen } from '@/components/shell'
+import { FullPageSkeleton } from '@/components/page-skeleton'
+import { NoOrgScreen } from '@/components/shell'
 import { q } from '@/lib/queries'
 
 export const Route = createFileRoute('/console')({

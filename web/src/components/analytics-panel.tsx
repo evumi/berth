@@ -40,7 +40,7 @@ import {
   useUnbindAnalytics,
 } from '@/components/analytics-collection'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'

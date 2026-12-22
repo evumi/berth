@@ -1,5 +1,6 @@
 import { deploymentRequest } from '@/lib/builds'
 // Pieces shared by the service overview, the deployment list and the deployment detail page.
+import { type DeploymentDetailSearch } from '@/lib/deployment-search'
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -28,7 +29,7 @@ import { q, qk } from '@/lib/queries'
 import { isDirectStatic, type Deployment, type DeployEvent, type DeployStatus, type Environment, type List, type Service } from '@/lib/types'
 import { cn, fmtBytes, shortId, shortSha } from '@/lib/utils'
 import { localeFor, useLang, useT, fmtDateTime, relTime } from '@/i18n'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { isFrozenError, isScale, statusKey } from '@/lib/release'
 import { useReleaseText } from '@/i18n/release'
 import { ReleaseNotice, releaseToast, useReleaseGate } from '@/components/release'
@@ -59,39 +60,6 @@ export function branchFor(svc: Service, env?: Environment, dep?: Deployment): st
   if (svc.source.type !== 'git') return undefined
   if (svc.kind === 'static' && (!svc.source.repo_url || (dep && isDirectStatic(dep)))) return undefined
   return env?.kind === 'preview' ? env.branch || undefined : svc.source.branch || undefined
-}
-
-/** Status filter groups of the deployments list and the API statuses each one asks for. */
-export const STATUS_GROUPS = {
-  all: [],
-  active: ['queued', 'dispatching', 'waiting_runner', 'artifact_ready', 'building', 'staging', 'starting', 'healthy', 'switching'],
-  live: ['live'],
-  failed: ['failed'],
-  superseded: ['superseded', 'rolled_back'],
-  cancelled: ['cancelled'],
-} as const satisfies Record<string, readonly DeployStatus[]>
-export type StatusGroup = keyof typeof STATUS_GROUPS
-
-export function parseStatusGroup(v: unknown): Exclude<StatusGroup, 'all'> | undefined {
-  return typeof v === 'string' && v !== 'all' && Object.hasOwn(STATUS_GROUPS, v) ? (v as Exclude<StatusGroup, 'all'>) : undefined
-}
-
-/** The deployments list's own search params (?env comes from the service layout). */
-export interface DeploymentsSearch {
-  status?: Exclude<StatusGroup, 'all'>
-}
-
-/**
- * The detail page's: what its back link restores. `all` = the list showed every environment
- * (else it showed the deployment's), `status` = its status filter.
- */
-export interface DeploymentDetailSearch extends DeploymentsSearch {
-  all?: true
-}
-
-export function parseDetailSearch(s: Record<string, unknown>): DeploymentDetailSearch {
-  const status = parseStatusGroup(s.status)
-  return { ...(s.all === true || s.all === 'true' || s.all === '1' ? { all: true as const } : {}), ...(status ? { status } : {}) }
 }
 
 /** Search params that open a deployment's environment in the service pages (production = none). */

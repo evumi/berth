@@ -8,7 +8,7 @@ import { API_TOKEN_EXPIRY, API_TOKEN_NAME_MAX, API_TOKEN_PERMISSIONS, apiTokenSt
 import type { ApiToken, ApiTokenPermission } from '@/lib/types'
 import { errorText, fmtDate, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { envLabel, visibleEnvs } from './preview'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { CopyButton, Dot, PageActions } from './common'
 import { ConfirmDialog } from './confirm'
 import { Badge } from './ui/badge'

@@ -229,3 +229,7 @@ export function freezeSummary(w: FreezeWindow, lang: Lang): string {
 export function scaleActor(actor: string, names: (id: string) => string): { auto: boolean; name: string } {
   return actor === 'autoscale' ? { auto: true, name: '' } : { auto: false, name: names(actor) || actor }
 }
+
+/** The tabs of the release controls, read by the route's search validation too. */
+export const RELEASE_SECTIONS = ['rules', 'freezes', 'pending'] as const
+export type ReleaseSection = (typeof RELEASE_SECTIONS)[number]

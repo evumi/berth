@@ -14,7 +14,7 @@ import type {
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { useFeatureFlagsText } from '@/i18n/feature-flags'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { ErrorState, Mono } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { SettingsSkeleton } from '@/components/settings-skeleton'

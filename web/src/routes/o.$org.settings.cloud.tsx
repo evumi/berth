@@ -7,7 +7,8 @@ import {
   ElasticMachinesCard,
   MachinePoolsCard,
 } from '@/components/cloud-compute-settings'
-import { CloudSectionNav, currentCloudSection, isCloudSection, type CloudSection } from '@/components/cloud-settings-nav'
+import { CloudSectionNav } from '@/components/cloud-settings-nav'
+import { currentCloudSection, isCloudSection, type CloudSection } from '@/lib/cloud-sections'
 import { useMe } from '@/components/shell'
 import { Card } from '@/components/ui/card'
 import { EmptyState } from '@/components/ui/feedback'

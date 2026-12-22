@@ -10,7 +10,7 @@ import type {
 import { fmtBytes } from '@/lib/utils'
 import { useLang, useT } from '@/i18n'
 import { useTelemetryText } from '@/i18n/telemetry'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
 import { DatePicker } from './ui/date-picker'

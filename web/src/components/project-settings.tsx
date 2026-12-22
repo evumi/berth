@@ -8,7 +8,7 @@ import type { Environment, Project, ProjectProtection, ProjectToolbar } from '@/
 import { envProtected, protectionOf, toolbarOf } from '@/lib/protection'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { Dot } from './common'
 import { envLabel } from './preview'
 import { ShareLinksDialog } from './share-links'

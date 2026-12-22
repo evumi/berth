@@ -6,7 +6,7 @@ import { httpUrl, parseCors, storageApi, storageKey, type StoragePermission, typ
 import { STORAGE_SNIPPETS, type StorageSnippet } from '@/lib/storage-snippets'
 import { fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { CopyButton, ErrorState, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
 import { CodeBlock } from './code-block'

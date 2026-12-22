@@ -6,7 +6,7 @@ import { canPreviewObject, parentPrefix, prefixBreadcrumbs, storageApi, storageK
 import { storagePollMs } from '@/lib/storage-cluster'
 import { fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { CopyButton, Dot, ErrorState } from './common'
 import { CapabilityViews } from './capability-views'
 import { ConfirmDialog } from './confirm'

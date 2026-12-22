@@ -7,7 +7,7 @@ import type { DeployStatus, Environment, List, Service, ServiceEnvStatus, Servic
 import { cn, shortSha } from '@/lib/utils'
 import { relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { EnvStatusBadge } from './common'
 import { ConfirmDialog } from './confirm'
 import { Badge, StatusPill, type StatusTone } from './ui/badge'
