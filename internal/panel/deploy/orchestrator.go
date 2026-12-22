@@ -323,8 +323,8 @@ type Orchestrator struct {
 	// settle: a route sync after finished runs is in flight (settleRoutes); settleAgain: one
 	// more finished while it was.
 	settling, settleAgain bool
-	// predeployed is the last predeployRun of each {service, environment}. In memory only: what
-	// a restart forgot runs once more.
+	// predeployed is the last predeploy fingerprint of each {service, environment}. In memory
+	// only: what a restart forgot runs once more.
 	predeployed sync.Map
 	helloAt     map[string]time.Time // node id -> its last Hello (await_nodes.go)
 

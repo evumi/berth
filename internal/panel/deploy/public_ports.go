@@ -358,6 +358,9 @@ func publicPortNodeIP(node *core.Node) string {
 // publicPortNodeCanHost reports whether node n can host all direct public ports of svcID
 // (allowlist capability, UDP capability, and every direct host port free on n).
 func (o *Orchestrator) publicPortNodeCanHost(ctx context.Context, n core.Node, svcID string, ports []core.ServicePublicPort) (bool, string, error) {
+	if n.Ephemeral && dbexternal.HasDirectPorts(ports) {
+		return false, "destination node is a temporary cloud machine", nil
+	}
 	for _, p := range ports {
 		if p.Mode != core.PublicPortDirect {
 			continue

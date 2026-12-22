@@ -25,6 +25,10 @@ func (r *run) awaitNodes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return r.awaitNodeList(ctx, bound)
+}
+
+func (r *run) awaitNodeList(ctx context.Context, bound [][]string) error {
 	var unpark func(context.Context) error
 	for _, nodes := range bound {
 		for {

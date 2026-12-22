@@ -108,6 +108,7 @@ type Pull struct {
 	HeadRepoID int64 // 0: deleted head repository
 	State      string
 	Merged     bool
+	UpdatedAt  string
 }
 
 // SetPull adds or replaces a pull request of a repository (by full name).
@@ -312,9 +313,13 @@ func (s *Server) repoRoutes(w http.ResponseWriter, r *http.Request, repo *Repo, 
 		if pr.HeadRepoID != 0 {
 			head = map[string]any{"id": pr.HeadRepoID}
 		}
-		reply(w, 200, map[string]any{"number": n, "state": pr.State, "merged": pr.Merged,
+		out := map[string]any{"number": n, "state": pr.State, "merged": pr.Merged,
 			"head": map[string]any{"sha": pr.HeadSHA, "ref": pr.HeadRef, "repo": head},
-			"base": map[string]any{"repo": map[string]any{"id": repo.ID}}})
+			"base": map[string]any{"repo": map[string]any{"id": repo.ID}}}
+		if pr.UpdatedAt != "" {
+			out["updated_at"] = pr.UpdatedAt
+		}
+		reply(w, 200, out)
 	case m == "POST" && len(rest) == 3 && rest[0] == "issues" && rest[2] == "comments":
 		n, _ := strconv.Atoi(rest[1])
 		s.nextID++

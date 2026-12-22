@@ -674,3 +674,147 @@ func TestClusterPostgresResumesProxiesAfterInterruptedSwitchover(t *testing.T) {
 		t.Fatalf("proxy controls before the first pause %v, want %v; all controls %v", before, want, e.controls())
 	}
 }
+
+// A never-promoted Postgres recovery must resume the paused proxies AND keep PromotionPending
+// persisted if proxy release fails so the next deployment retries cleanup cleanly.
+func TestClusterRecoveryNeverPromotedResumesProxiesAndRetriesOnFailure(t *testing.T) {
+	e := newTestEnv(t, 2)
+	pgCluster(e, "svc_pg", 2)
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	var m1 core.DBMember
+	for _, m := range e.members("svc_pg") {
+		if m.Ordinal == 1 {
+			m1 = m
+		}
+	}
+	m1.PromotionPending = true
+	if err := e.st.Org(e.org).PutDBMember(context.Background(), &m1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail proxy_resume on the first recovery attempt: deploy must fail and keep PromotionPending.
+	e.agents.reset()
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_resume" {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Error: "proxy unreachable"}, nil, true
+		}
+		return nil, nil, false
+	})
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployFailed)
+	var stillPending bool
+	for _, m := range e.members("svc_pg") {
+		if m.Ordinal == 1 {
+			stillPending = m.PromotionPending
+		}
+	}
+	if !stillPending {
+		t.Fatal("PromotionPending was cleared despite proxy release failing")
+	}
+
+	// Next deploy succeeds: unfences primary 0, repoints and resumes both proxies, clears pending.
+	e.agents.setHook(nil)
+	e.agents.reset()
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	var before []string
+	for _, c := range e.controls() {
+		if strings.HasPrefix(c, "proxy_pause") {
+			break
+		}
+		before = append(before, c)
+	}
+	want := []string{"unfence", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume"}
+	if !slices.Equal(before, want) {
+		t.Fatalf("recovery controls before first pause = %v, want %v (all %v)", before, want, e.controls())
+	}
+	for _, m := range e.members("svc_pg") {
+		if m.PromotionPending {
+			t.Fatalf("member %d still pending after recovery", m.Ordinal)
+		}
+	}
+}
+
+// A promoted recovery must invoke proxy release BEFORE SetDBPrimary clears PromotionPending:
+// if release fails mid-recovery, PromotionPending stays set in the store so the next deploy
+// retries proxy resumption instead of leaving proxies paused or OFFLINE_SOFT.
+func TestClusterRecoveryPromotedKeepsPendingUntilReleaseSucceeds(t *testing.T) {
+	for _, kind := range []string{"postgres", "mysql"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			if kind == "postgres" {
+				pgCluster(e, "svc_db", 2)
+			} else {
+				mysqlCluster(e, "svc_db", 2)
+			}
+			e.wait(e.queue("svc_db", nil).ID, core.DeployLive)
+			var m1 core.DBMember
+			for _, m := range e.members("svc_db") {
+				if m.Ordinal == 1 {
+					m1 = m
+				}
+			}
+			m1.PromotionPending = true
+			if err := e.st.Org(e.org).PutDBMember(context.Background(), &m1); err != nil {
+				t.Fatal(err)
+			}
+			e.agents.mu.Lock()
+			for o, is := range e.live("svc_db") {
+				for _, i := range is {
+					e.agents.primaries[i.ContainerID] = o == 1
+				}
+			}
+			e.agents.mu.Unlock()
+
+			// Fail proxy_resume on first attempt: PromotionPending must remain set in store.
+			e.agents.reset()
+			e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+				if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_resume" {
+					return &agentpb.CommandResult{RequestId: m.RequestId, Error: "proxy unreachable"}, nil, true
+				}
+				return nil, nil, false
+			})
+			e.wait(e.queue("svc_db", nil).ID, core.DeployFailed)
+			if p := e.primaryOf("svc_db"); p != 0 {
+				t.Fatalf("primary switched to %d before proxy release succeeded", p)
+			}
+			var stillPending bool
+			for _, m := range e.members("svc_db") {
+				if m.Ordinal == 1 {
+					stillPending = m.PromotionPending
+				}
+			}
+			if !stillPending {
+				t.Fatal("PromotionPending was cleared before proxy release succeeded")
+			}
+
+			// Retry succeeds: resumes proxies, switches recorded primary to 1, clears pending.
+			e.agents.setHook(nil)
+			e.agents.reset()
+			e.wait(e.queue("svc_db", nil).ID, core.DeployLive)
+			if p := e.primaryOf("svc_db"); p != 1 {
+				t.Fatalf("primary %d after retry, want 1", p)
+			}
+			for _, m := range e.members("svc_db") {
+				if m.PromotionPending {
+					t.Fatalf("member %d still pending after retry", m.Ordinal)
+				}
+			}
+			var before []string
+			for _, c := range e.controls() {
+				if strings.HasPrefix(c, "proxy_pause") {
+					break
+				}
+				if strings.HasPrefix(c, "proxy_primary") || strings.HasPrefix(c, "proxy_resume") {
+					before = append(before, c)
+				}
+			}
+			if kind == "postgres" {
+				want := []string{"proxy_primary>db--m1", "proxy_resume", "proxy_primary>db--m1", "proxy_resume"}
+				if !slices.Equal(before, want) {
+					t.Fatalf("postgres retry proxy controls = %v, want %v", before, want)
+				}
+			} else if len(before) != 4 {
+				t.Fatalf("mysql retry proxy resumes = %v, want 4", before)
+			}
+		})
+	}
+}

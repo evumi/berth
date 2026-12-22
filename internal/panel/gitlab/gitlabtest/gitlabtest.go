@@ -105,6 +105,7 @@ type MergeRequest struct {
 	SourceBranch  string
 	SourceProject int64
 	State         string // opened | closed | merged
+	UpdatedAt     string
 }
 
 // SetMergeRequest adds or replaces a merge request.
@@ -408,8 +409,12 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request, p Project, rest
 			msg(w, 404, "404 Not found")
 			return
 		}
-		write(w, 200, map[string]any{"iid": mr.IID, "sha": mr.SHA, "source_branch": mr.SourceBranch,
-			"source_project_id": mr.SourceProject, "target_project_id": mr.Project, "state": mr.State})
+		out := map[string]any{"iid": mr.IID, "sha": mr.SHA, "source_branch": mr.SourceBranch,
+			"source_project_id": mr.SourceProject, "target_project_id": mr.Project, "state": mr.State}
+		if mr.UpdatedAt != "" {
+			out["updated_at"] = mr.UpdatedAt
+		}
+		write(w, 200, out)
 	case len(rest) >= 3 && rest[0] == "merge_requests" && rest[2] == "notes":
 		iid, _ := strconv.Atoi(rest[1])
 		switch {

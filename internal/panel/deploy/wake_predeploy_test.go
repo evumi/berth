@@ -7,6 +7,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/secrets"
 )
 
 // A wake from scale to zero used to run the predeploy command (migrations) before the visitor
@@ -14,33 +15,88 @@ import (
 func TestWakeRunsPredeployOnlyWhenSettingsChanged(t *testing.T) {
 	type step func(*testing.T, *tenv)
 	at := time.Minute
-	set := func(by, service string) step {
+	setKey := func(by, service, key, val string) step {
 		return func(t *testing.T, e *tenv) {
 			at += time.Minute
-			v := &core.Variable{ID: "var_" + service, ProjectID: e.proj, EnvironmentID: e.env, ServiceID: service, Key: "DATABASE_URL", Ciphertext: []byte("x"), Nonce: []byte("n"),
-				UpdatedBy: by, UpdatedAt: e.o.cfg.Now().Add(at)}
+			v := &core.Variable{
+				ID: "var_" + service + "_" + key, OrgID: e.org, ProjectID: e.proj,
+				EnvironmentID: e.env, ServiceID: service, Key: key,
+				UpdatedBy: by, UpdatedAt: e.o.cfg.Now().Add(at),
+			}
+			if err := e.secrets.(*secrets.Box).EncryptVariable(context.Background(), v, []byte(val)); err != nil {
+				t.Fatal(err)
+			}
 			if err := e.st.Org(e.org).SetVariable(context.Background(), v); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	remove := func(t *testing.T, e *tenv) {
-		os := e.st.Org(e.org)
-		vars, err := os.Variables(context.Background(), e.env)
-		if err != nil || len(vars) != 1 {
-			t.Fatalf("variables %+v, %v", vars, err)
-		}
-		if err := os.DeleteVariable(context.Background(), vars[0].ID); err != nil {
-			t.Fatal(err)
+	set := func(by, service, val string) step {
+		return setKey(by, service, "DATABASE_URL", val)
+	}
+	removeKey := func(key string) step {
+		return func(t *testing.T, e *tenv) {
+			os := e.st.Org(e.org)
+			vars, err := os.Variables(context.Background(), e.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range vars {
+				if v.Key == key {
+					if err := os.DeleteVariable(context.Background(), v.ID); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+			}
+			t.Fatalf("variable %s not found in %+v", key, vars)
 		}
 	}
-	setOrg := func(previews bool) step {
+	setOrg := func(previews bool, val string) step {
 		return func(t *testing.T, e *tenv) {
 			at += time.Minute
-			v := &core.OrgVariable{Key: "DATABASE_URL", Ciphertext: []byte("x"), Nonce: []byte("n"), Production: !previews, Previews: previews, UpdatedBy: "usr_1", UpdatedAt: e.o.cfg.Now().Add(at)}
+			v := &core.OrgVariable{
+				OrgID: e.org, Key: "DATABASE_URL", Production: !previews, Previews: previews,
+				UpdatedBy: "usr_1", UpdatedAt: e.o.cfg.Now().Add(at),
+			}
+			if err := e.secrets.(*secrets.Box).EncryptOrgVariable(context.Background(), v, []byte(val)); err != nil {
+				t.Fatal(err)
+			}
 			if err := e.st.Org(e.org).SetOrgVariable(context.Background(), v); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	setFile := func(path, content string) step {
+		return func(t *testing.T, e *tenv) {
+			f := &core.ServiceFile{
+				OrgID: e.org, ProjectID: e.proj, EnvironmentID: e.env, ServiceID: "svc_app",
+				Path: path, Mode: 0o444, UID: 65534,
+			}
+			if err := e.secrets.(*secrets.Box).EncryptServiceFile(context.Background(), f, []byte(content)); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.st.Org(e.org).SetServiceFile(context.Background(), f); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	deleteFile := func(path string) step {
+		return func(t *testing.T, e *tenv) {
+			os := e.st.Org(e.org)
+			files, err := os.ServiceFiles(context.Background(), e.env, "svc_app")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range files {
+				if f.Path == path {
+					if err := os.DeleteServiceFile(context.Background(), f.ID); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+			}
+			t.Fatalf("service file %s not found", path)
 		}
 	}
 	for _, tt := range []struct {
@@ -48,21 +104,27 @@ func TestWakeRunsPredeployOnlyWhenSettingsChanged(t *testing.T) {
 		before, change step // the first deployment, and the first wake
 		want           int  // predeploy runs after the first deployment's
 	}{
-		{name: "nothing changed", before: set("usr_1", "svc_app"), want: 0},
-		{name: "someone set the service's variable", change: set("usr_1", "svc_app"), want: 1},
-		{name: "someone changed the service's variable", before: set("usr_1", "svc_app"), change: set("usr_1", "svc_app"), want: 1},
-		{name: "someone changed an environment variable", change: set("usr_1", ""), want: 1},
-		{name: "someone deleted the service's variable", before: set("usr_1", "svc_app"), change: remove, want: 1},
-		{name: "another service's variable", change: set("usr_1", "svc_other"), want: 0},
-		{name: "another service's variable is gone", before: set("usr_1", "svc_other"), change: remove, want: 0},
-		{name: "the platform rewrote a link variable", before: set("", "svc_app"), change: set("", "svc_app"), want: 0},
-		{name: "an organization variable", change: setOrg(false), want: 1},
-		{name: "an organization variable for previews", change: setOrg(true), want: 0},
+		{name: "nothing changed", before: set("usr_1", "svc_app", "postgres://a"), want: 0},
+		{name: "someone set the service's variable", change: set("usr_1", "svc_app", "postgres://a"), want: 1},
+		{name: "someone changed the service's variable", before: set("usr_1", "svc_app", "postgres://a"), change: set("usr_1", "svc_app", "postgres://b"), want: 1},
+		{name: "someone changed an environment variable", change: set("usr_1", "", "postgres://env"), want: 1},
+		{name: "someone deleted the service's variable", before: set("usr_1", "svc_app", "postgres://a"), change: removeKey("DATABASE_URL"), want: 1},
+		{name: "another service's variable", change: set("usr_1", "svc_other", "postgres://other"), want: 0},
+		{name: "another service's variable is gone", before: set("usr_1", "svc_other", "postgres://other"), change: removeKey("DATABASE_URL"), want: 0},
+		{name: "the platform rewrote a link variable with the same value", before: set("", "svc_app", "postgres://a"), change: set("", "svc_app", "postgres://a"), want: 0},
+		{name: "the platform rewrote a link variable with a new value", before: set("", "svc_app", "postgres://a"), change: set("", "svc_app", "postgres://b"), want: 1},
+		{name: "an object storage binding variable changed", before: setKey("", "svc_app", "S3_BUCKET", "bucket-a"), change: setKey("", "svc_app", "S3_BUCKET", "bucket-b"), want: 1},
+		{name: "an organization variable", change: setOrg(false, "postgres://org"), want: 1},
+		{name: "an organization variable for previews", change: setOrg(true, "postgres://org-preview"), want: 0},
+		{name: "a config file unchanged", before: setFile("/app/config.yml", "a: 1\n"), want: 0},
+		{name: "a config file added", change: setFile("/app/config.yml", "a: 1\n"), want: 1},
+		{name: "a config file edited", before: setFile("/app/config.yml", "a: 1\n"), change: setFile("/app/config.yml", "a: 2\n"), want: 1},
+		{name: "a config file deleted", before: setFile("/app/config.yml", "a: 1\n"), change: deleteFile("/app/config.yml"), want: 1},
 		{name: "the panel restarted", change: func(_ *testing.T, e *tenv) { e.o.predeployed.Clear() }, want: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			e := newTestEnv(t, 1)
+			e := newSQLiteEnv(t)
 			e.service("svc_other", nil)
 			jobGitService(e, func(s *core.Service) {
 				s.Kind, s.Port = core.ServiceHTTP, 8080

@@ -114,7 +114,8 @@ func TestCursorAheadOfTheClock(t *testing.T) {
 
 type failingLive struct {
 	store.Store
-	err error
+	err    error
+	failOn func(svcID, envID string) bool
 }
 
 func (f *failingLive) Org(id string) store.OrgStore { return &failingLiveOrg{f.Store.Org(id), f} }
@@ -125,7 +126,7 @@ type failingLiveOrg struct {
 }
 
 func (o *failingLiveOrg) LiveDeployment(ctx context.Context, svcID, envID string) (*core.Deployment, error) {
-	if o.f.err != nil {
+	if o.f.err != nil && (o.f.failOn == nil || o.f.failOn(svcID, envID)) {
 		return nil, o.f.err
 	}
 	return o.OrgStore.LiveDeployment(ctx, svcID, envID)
@@ -150,5 +151,76 @@ func TestSlotSurvivesAFailedRead(t *testing.T) {
 	rs := w.runs(t, j.ID)
 	if len(rs) != 1 || !rs[0].ScheduledAt.Equal(time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)) {
 		t.Fatalf("the 11:00 slot was lost: %+v", rs)
+	}
+}
+
+// A transient LiveDeployment error on one job/service must not block unrelated jobs in the same
+// project from firing in the same tick, nor block disabled jobs from advancing their cursors.
+func TestFailedLiveReadDoesNotPoisonOtherJobsInProject(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+
+	svc2 := &core.Service{ID: "svc_two", ProjectID: w.project, Slug: "worker", Name: "worker", Port: 8080,
+		Source: core.Source{Type: core.SourceImage, Image: "worker:1"}}
+	svc2.Defaults()
+	must(t, w.os.CreateService(ctx, svc2))
+	must(t, w.os.CreateDeployment(ctx, &core.Deployment{
+		ID: "dep_two", ServiceID: svc2.ID, EnvironmentID: w.prod, Status: core.DeployLive, Image: "worker:1", CreatedAt: w.clock,
+	}))
+
+	j1 := w.job(t, "job-a-failing", "0 * * * *", cmdTarget)
+	j2, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{
+		ServiceID: svc2.ID, Name: new("job-b-healthy"), Schedule: new("0 * * * *"), Target: &cmdTarget,
+	}, "usr_a")
+	must(t, err)
+	j3, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{
+		ServiceID: w.svc.ID, Name: new("job-c-disabled"), Schedule: new("0 * * * *"), Target: &cmdTarget, Enabled: new(false),
+	}, "usr_a")
+	must(t, err)
+
+	prev := time.Date(2026, 10, 26, 10, 0, 0, 0, time.UTC)
+	slot := time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)
+	for _, id := range []string{j1.ID, j2.ID, j3.ID} {
+		must(t, w.os.SetCronCursor(ctx, id, w.prod, prev))
+	}
+
+	f := &failingLive{
+		Store: w.st,
+		err:   errors.New("database is locked"),
+		failOn: func(svcID, envID string) bool {
+			return svcID == w.svc.ID && envID == w.prod
+		},
+	}
+	w.m.Store = f
+	w.clock = slot.Add(5 * time.Second)
+	w.m.Evaluate(ctx, w.clock)
+
+	// Job 1 hit the DB error: did not fire and kept its cursor at 10:00 so it will catch up.
+	if rs := w.runs(t, j1.ID); len(rs) != 0 {
+		t.Fatalf("failing job 1 ran: %+v", rs)
+	}
+	if cur, err := w.os.CronCursor(ctx, j1.ID, w.prod); err != nil || !cur.Equal(prev) {
+		t.Fatalf("failing job 1 cursor = %v (%v), want %v", cur, err, prev)
+	}
+
+	// Job 2 is on another service in the same project: fired normally in the same tick!
+	if rs := w.runs(t, j2.ID); len(rs) != 1 || !rs[0].ScheduledAt.Equal(slot) {
+		t.Fatalf("unrelated job 2 did not fire: %+v", rs)
+	}
+
+	// Job 3 is disabled (even on the same service as job 1): did not run and advanced its cursor.
+	if rs := w.runs(t, j3.ID); len(rs) != 0 {
+		t.Fatalf("disabled job 3 ran: %+v", rs)
+	}
+	if cur, err := w.os.CronCursor(ctx, j3.ID, w.prod); err != nil || !cur.Equal(slot) {
+		t.Fatalf("disabled job 3 cursor = %v (%v), want %v", cur, err, slot)
+	}
+
+	// Once the transient DB error clears, Job 1 catches up on the next tick.
+	f.err = nil
+	w.clock = w.clock.Add(time.Minute)
+	w.m.Evaluate(ctx, w.clock)
+	if rs := w.runs(t, j1.ID); len(rs) != 1 || !rs[0].ScheduledAt.Equal(slot) {
+		t.Fatalf("job 1 did not catch up after error cleared: %+v", rs)
 	}
 }

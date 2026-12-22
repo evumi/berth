@@ -258,8 +258,10 @@ func (m *Manager) verifyPull(ctx context.Context, conn *core.GitConnection, ev *
 	if err != nil {
 		// Closing only ever removes a preview: when the instance cannot be asked (expired token,
 		// outage), a close still tears it down rather than leave the branch's code running.
-		// Nothing is ever deployed on an unverified event.
+		// Nothing is ever deployed on an unverified event, and its unverified timestamp must
+		// never be recorded in git_push_heads.
 		if ev.Action == gitprovider.ActionClosed {
+			ev.UpdatedAt = time.Time{}
 			m.log.Warn("closing a preview on an unverified close event: the instance could not be asked", "connection", conn.ID, "repo", ev.RepoID, "number", ev.Number, "err", err)
 			return true, nil
 		}
@@ -273,6 +275,7 @@ func (m *Manager) verifyPull(ctx context.Context, conn *core.GitConnection, ev *
 	}
 	ev.HeadSHA, ev.HeadRef, ev.HeadRepoID, ev.Merged = strings.ToLower(info.HeadSHA), info.HeadRef, info.HeadRepoID, info.Merged
 	ev.RepoFullName = repo.FullName
+	ev.UpdatedAt = info.UpdatedAt
 	return true, nil
 }
 

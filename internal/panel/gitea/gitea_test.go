@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/gitea"
@@ -220,13 +221,14 @@ func TestOtherStatusErrorIsBoundedAndTokenFree(t *testing.T) {
 func TestPullRequest(t *testing.T) {
 	srv, c, repo := setup(t)
 	ctx := context.Background()
+	t1 := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
 		pr   giteatest.Pull
 		want gitprovider.PullRequestInfo
 	}{
-		{"open from a fork", giteatest.Pull{Number: 1, HeadSHA: sha, HeadRef: "topic", HeadRepoID: 8},
-			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "topic", HeadRepoID: 8, BaseRepoID: 7, Open: true}},
+		{"open from a fork", giteatest.Pull{Number: 1, HeadSHA: sha, HeadRef: "topic", HeadRepoID: 8, UpdatedAt: "2026-05-10T14:30:00Z"},
+			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "topic", HeadRepoID: 8, BaseRepoID: 7, Open: true, UpdatedAt: t1}},
 		{"deleted head repository", giteatest.Pull{Number: 2, HeadSHA: sha, HeadRef: "topic"},
 			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "topic", BaseRepoID: 7, Open: true}},
 		{"merged", giteatest.Pull{Number: 3, HeadSHA: sha, HeadRef: "t", HeadRepoID: 7, State: "closed", Merged: true},

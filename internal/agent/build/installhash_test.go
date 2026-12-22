@@ -1,10 +1,16 @@
 package build
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	specs "github.com/opencontainers/image-spec/specs-go/v1"
+	railpackbk "github.com/railwayapp/railpack/buildkit"
 	"github.com/railwayapp/railpack/core/plan"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -53,24 +59,79 @@ func TestInstallHashIsStableAcrossDeployments(t *testing.T) {
 	}
 }
 
-func TestReuseInstallSteps(t *testing.T) {
+// Railpack v0.43.0 turns any step with a non-wildcard Secrets list into an unpinned
+// alpine:latest step that runs unkeyed sha256sum into /used-secrets-hash. writeRailpackPlan must
+// preserve "*" on install steps so the build only uses Berth's per-org HMAC /secrets-hash.
+func TestRailpackPlanPreservesWildcardSecretsNoUnkeyedHash(t *testing.T) {
 	all := []string{"BERTH", "BERTH_DEPLOYMENT_ID", "BERTH_GIT_COMMIT_SHA", "GOPRIVATE_TOKEN"}
-	p := &plan.BuildPlan{Secrets: slices.Clone(all), Steps: []plan.Step{
-		{Name: "packages:mise", Secrets: []string{}},
-		{Name: "install", Secrets: []string{"*"}},
-		{Name: "install:node", Secrets: []string{"NODE_ENV", "*"}},
-		{Name: "install:composer", Secrets: []string{"COMPOSER_AUTH"}},
-		{Name: "installer", Secrets: []string{"*"}},
-		{Name: "build", Secrets: []string{"*"}},
-	}}
-	reuseInstallSteps(p)
-	stable := []string{"BERTH", "GOPRIVATE_TOKEN"}
-	for i, want := range [][]string{{}, stable, stable, {"COMPOSER_AUTH"}, {"*"}, {"*"}} {
-		if !slices.Equal(p.Steps[i].Secrets, want) {
-			t.Errorf("step %s: secrets %v, want %v", p.Steps[i].Name, p.Steps[i].Secrets, want)
+	in := &plan.BuildPlan{
+		Secrets: slices.Clone(all),
+		Steps: []plan.Step{
+			{Name: "packages:mise", Inputs: []plan.Layer{{Image: "ghcr.io/railwayapp/railpack-builder:latest"}}},
+			{Name: "install", Inputs: []plan.Layer{{Step: "packages:mise"}}, Commands: []plan.Command{plan.NewExecCommand("go mod download")}, Secrets: []string{"*"}},
+			{Name: "build", Inputs: []plan.Layer{{Step: "install"}}, Commands: []plan.Command{plan.NewExecCommand("go build .")}, Secrets: []string{"*"}},
+		},
+		Deploy: plan.Deploy{Base: plan.Layer{Step: "build"}, StartCmd: "./app"},
+	}
+
+	dir := t.TempDir()
+	if err := writeRailpackPlan(dir, in); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, railpackPlanFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got plan.BuildPlan
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Steps[1].Secrets, []string{"*"}) {
+		t.Fatalf("install step secrets = %v, want [*]", got.Steps[1].Secrets)
+	}
+
+	marshalLLB := func(p *plan.BuildPlan) string {
+		t.Helper()
+		st, _, err := railpackbk.ConvertPlanToLLB(p, railpackbk.ConvertPlanOptions{
+			BuildPlatform: specs.Platform{OS: "linux", Architecture: "amd64"},
+			SecretsHash:   secretsHash([]byte("0123456789abcdef0123456789abcdef"), map[string]string{"GOPRIVATE_TOKEN": "tok"}),
+			CacheKey:      "org-proj",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		def, err := st.Marshal(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for _, dt := range def.Def {
+			b.Write(dt)
+		}
+		for _, meta := range def.Metadata {
+			for k, v := range meta.Description {
+				b.WriteString(k + "=" + v + "\n")
+			}
+		}
+		return b.String()
+	}
+
+	llbOut := marshalLLB(&got)
+	for _, forbidden := range []string{"alpine:latest", "sha256sum", "/used-secrets-hash", "hash used secrets"} {
+		if strings.Contains(llbOut, forbidden) {
+			t.Fatalf("railpack LLB unexpectedly contains %q", forbidden)
 		}
 	}
-	if !slices.Equal(p.Secrets, all) {
-		t.Fatalf("commands must still receive every variable: %v", p.Secrets)
+	if !strings.Contains(llbOut, "/secrets-hash") {
+		t.Fatal("railpack LLB missing keyed /secrets-hash mount")
+	}
+
+	// Sanity check: narrowing install.Secrets triggers the exact Railpack bug we guard against.
+	narrowed := got
+	narrowed.Steps = slices.Clone(got.Steps)
+	narrowed.Steps[1].Secrets = []string{"BERTH", "GOPRIVATE_TOKEN"}
+	badOut := marshalLLB(&narrowed)
+	if !strings.Contains(badOut, "alpine:latest") || !strings.Contains(badOut, "sha256sum") {
+		t.Fatal("expected narrowed secrets to trigger Railpack's alpine:latest / sha256sum path")
 	}
 }

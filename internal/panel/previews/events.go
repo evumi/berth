@@ -192,19 +192,46 @@ func (m *Manager) PullRequest(ctx context.Context, orgID string, ev gitprovider.
 
 // outdated records the event as processed and reports whether a newer one of the pull request was
 // before it. Providers neither deliver in order nor only once: a late "synchronize" would bring
-// an older commit back, or the preview of a pull request that was closed since. The caller holds
-// the project's lifecycle lock.
+// an older commit back, or the preview of a pull request that was closed since. When a close and
+// an earlier opened/synchronize share the same timestamp (1 s webhook resolution), the close wins.
+// The caller holds the project's lifecycle lock.
 func (m *Manager) outdated(ctx context.Context, os store.OrgStore, ev gitprovider.PullRequestEvent) (bool, error) {
 	if ev.UpdatedAt.IsZero() {
 		return false, nil
 	}
 	// Kept next to the pushes of the repository's branches. No branch has a space in its name.
-	head := &store.PushHead{ConnectionID: ev.ConnectionID, RepoID: ev.RepoID, Branch: "pull request " + strconv.Itoa(ev.Number), SHA: ev.HeadSHA, PushedAt: ev.UpdatedAt}
-	if err := os.SetPushHead(ctx, head); err != nil { // never moves back
-		return false, err
+	branch := "pull request " + strconv.Itoa(ev.Number)
+	isStale := func(latest *store.PushHead) bool {
+		if latest.PushedAt.After(ev.UpdatedAt) {
+			return true
+		}
+		return latest.PushedAt.Equal(ev.UpdatedAt) &&
+			(ev.Action == gitprovider.ActionOpened || ev.Action == gitprovider.ActionSynchronize) &&
+			strings.HasPrefix(latest.SHA, gitprovider.ActionClosed+":")
 	}
-	latest, err := os.PushHead(ctx, ev.Repo(), head.Branch)
-	if err != nil || !latest.PushedAt.After(ev.UpdatedAt) {
+	stale := false
+	err := m.d.Store.Tx(ctx, func(st store.Store) error {
+		tos := st.Org(os.OrgID())
+		if cur, err := tos.PushHead(ctx, ev.Repo(), branch); err == nil {
+			if isStale(cur) {
+				stale = true
+				return nil
+			}
+		} else if !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		head := &store.PushHead{ConnectionID: ev.ConnectionID, RepoID: ev.RepoID, Branch: branch, SHA: ev.Action + ":" + ev.HeadSHA, PushedAt: ev.UpdatedAt}
+		if err := tos.SetPushHead(ctx, head); err != nil { // never moves back
+			return err
+		}
+		latest, err := tos.PushHead(ctx, ev.Repo(), branch)
+		if err != nil {
+			return err
+		}
+		stale = isStale(latest)
+		return nil
+	})
+	if err != nil || !stale {
 		return false, err
 	}
 	m.log.Info("ignoring a pull request event older than the latest processed one", "org", os.OrgID(), "repo", ev.RepoID, "pr", ev.Number, "action", ev.Action, "sha", ev.HeadSHA)

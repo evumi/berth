@@ -186,3 +186,49 @@ func TestDeploymentWaitsForAJustConnectedNode(t *testing.T) {
 		t.Fatalf("waiting although another node will do: %q %v", got, err)
 	}
 }
+
+// A local-image Git service with volumes must build on its volume node; after a panel restart
+// when another node reconnects first, the build must wait for the volume node to reconnect
+// instead of failing immediately.
+func TestLocalVolumePinnedGitBuildWaitsForReconnectingNode(t *testing.T) {
+	e := newTestEnv(t, 2, func(c *Config) { c.Concurrency = 1 })
+	s := e.service("svc_gitvol", func(s *core.Service) {
+		statefulVol(s)
+		s.Source = core.Source{Type: core.SourceGit, RepoURL: "https://example.org/app.git", Branch: "main"}
+	})
+	d1 := e.queue(s.ID, nil)
+	e.wait(d1.ID, core.DeployLive)
+	e.settle()
+	home := e.instances(d1.ID)[0].NodeID
+
+	// Disconnect home within offline grace: the next Git build waits for it without holding a slot.
+	e.disconnect(home, e.o.cfg.Now())
+	e.agents.reset()
+	d2 := e.queue(s.ID, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(e.events(d2.ID), "Waiting for node "+home) {
+		if st := e.dep(d2.ID); st.Status.Terminal() || time.Now().After(deadline) {
+			t.Fatalf("local volume-pinned Git build did not wait for %s: status=%s err=%s\n%s", home, st.Status, st.Error, e.events(d2.ID))
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	// Another service can still deploy while the volume-pinned build is parked.
+	e.service("svc_web", nil)
+	e.wait(e.queue("svc_web", nil).ID, core.DeployLive)
+
+	e.reconnect(home)
+	e.wait(d2.ID, core.DeployLive)
+	builds := e.agents.cmds("build")
+	if len(builds) != 1 || builds[0].node != home {
+		t.Fatalf("expected 1 build on %s, got %+v", home, builds)
+	}
+
+	// Past offline grace: fails immediately without waiting.
+	e.settle()
+	e.disconnect(home, e.o.cfg.Now().Add(-time.Hour))
+	d3 := e.queue(s.ID, nil)
+	e.wait(d3.ID, core.DeployFailed)
+	if ev := e.events(d3.ID); strings.Contains(ev, "Waiting for node "+home) {
+		t.Fatalf("waited for a node past offline grace:\n%s", ev)
+	}
+}

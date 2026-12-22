@@ -147,7 +147,8 @@ jobs:
                           step['secrets'] = sorted(set(doc.get('secrets') or []) - {'BERTH_DEPLOYMENT_ID', 'BERTH_GIT_COMMIT_SHA'})
                   plan.unlink()  # written by the planner container's root
                   plan.write_text(json.dumps(doc))
-                  args += ['--build-arg', 'secrets-hash=' + hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()]
+                  secrets_for_hash = dict(metadata, NPM_TOKEN=token) if token and not c['preview'] else metadata
+                  args += ['--build-arg', 'secrets-hash=' + hashlib.sha256(json.dumps(secrets_for_hash, sort_keys=True).encode()).hexdigest()]
                   args += ['--build-arg','BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc','-f',str(plan)]
               else:
                   assert dockerfile.is_file(), 'Dockerfile missing'

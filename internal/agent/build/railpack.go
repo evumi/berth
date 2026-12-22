@@ -91,20 +91,19 @@ func setSecretHashes(attrs map[string]string, orgKey []byte, secrets map[string]
 	attrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(orgKey, env)
 }
 
-// reuseInstallSteps narrows what invalidates the install steps of a plan. Railpack gives every
-// command all variables either way; a step's Secrets only decide whose change runs it again.
-// "*", the default of the providers that do not narrow it themselves (Go, Rust, .NET, a Node
-// app with install scripts under CI), includes the per-deployment metadata, so dependencies were
-// installed again in every deployment. Build steps keep "*": a deployment always builds.
-func reuseInstallSteps(p *plan.BuildPlan) {
-	stable := slices.DeleteFunc(slices.Clone(p.Secrets), berthcore.PerDeployVariable)
-	slices.Sort(stable)
-	for i := range p.Steps {
-		s := &p.Steps[i]
-		if (s.Name == "install" || strings.HasPrefix(s.Name, "install:")) && slices.Contains(s.Secrets, "*") {
-			s.Secrets = stable
-		}
+// writeRailpackPlan writes the unmodified Railpack plan to planDir. Install steps must keep
+// "*" when Railpack emits it: narrowing step.Secrets in railpack@v0.43.0 activates an unpinned
+// alpine:latest helper image and an unkeyed sha256sum /used-secrets-hash step, violating the
+// per-org HMAC secretsHash invariant above.
+func writeRailpackPlan(planDir string, p *plan.BuildPlan) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("railpack: marshal plan: %w", err)
 	}
+	if err := os.WriteFile(filepath.Join(planDir, railpackPlanFile), b, 0o600); err != nil {
+		return fmt.Errorf("railpack: write plan: %w", err)
+	}
+	return nil
 }
 
 // railpackCacheKey prefixes every mount cache id so caches never cross projects (and, with
@@ -171,15 +170,7 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 		if r.res == nil || !r.res.Success || r.res.Plan == nil {
 			return errors.New("railpack: could not plan the app (see build log)")
 		}
-		reuseInstallSteps(r.res.Plan)
-		b, err := json.Marshal(r.res.Plan)
-		if err != nil {
-			return fmt.Errorf("railpack: marshal plan: %w", err)
-		}
-		if err := os.WriteFile(filepath.Join(planDir, railpackPlanFile), b, 0o600); err != nil {
-			return fmt.Errorf("railpack: write plan: %w", err)
-		}
-		return nil
+		return writeRailpackPlan(planDir, r.res.Plan)
 	})
 }
 

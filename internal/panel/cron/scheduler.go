@@ -109,8 +109,9 @@ type projectState struct {
 	// live caches LiveDeployment per service|env for this evaluation; nil when there is none
 	// (or it failed), so each pair is read at most once per tick.
 	live map[string]*core.Deployment
-	// liveErr is a failed read behind a nil in live: the pair is unknown, not paused.
-	liveErr error
+	// liveErr records a failed read per service|env: only the pair(s) that depend on it are
+	// unknown, never unrelated jobs or statically paused jobs in the same project.
+	liveErr map[string]error
 }
 
 func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*projectState, []store.CronJob, error) {
@@ -132,7 +133,7 @@ func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*pr
 		return nil, nil, err
 	}
 	st := &projectState{os: os, enabled: slices.Contains(caps, core.CapabilityCron), envs: envs,
-		services: map[string]*core.Service{}, live: map[string]*core.Deployment{}}
+		services: map[string]*core.Service{}, live: map[string]*core.Deployment{}, liveErr: map[string]error{}}
 	for i := range svcs {
 		s := svcs[i]
 		s.Defaults()
@@ -142,39 +143,44 @@ func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*pr
 }
 
 // liveDeployment is the pair's live deployment with an image, nil without one.
-func (st *projectState) liveDeployment(ctx context.Context, svcID, envID string) *core.Deployment {
+func (st *projectState) liveDeployment(ctx context.Context, svcID, envID string) (*core.Deployment, error) {
 	k := svcID + "|" + envID
 	if d, ok := st.live[k]; ok {
-		return d
+		return d, st.liveErr[k]
 	}
 	d, err := st.os.LiveDeployment(ctx, svcID, envID)
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
-		st.liveErr = err
+		st.live[k] = nil
+		st.liveErr[k] = err
+		return nil, err
 	}
 	if err != nil || d.Image == "" {
 		d = nil
 	}
 	st.live[k] = d
-	return d
-}
-
-func (st *projectState) hasLive(ctx context.Context, svcID, envID string) bool {
-	return st.liveDeployment(ctx, svcID, envID) != nil
+	return d, nil
 }
 
 // The resource scope owns the cursor; execution uses the newest live preview deployment.
-func (st *projectState) targetForScope(ctx context.Context, j *store.CronJob, scope *core.Environment) *core.Environment {
+func (st *projectState) targetForScope(ctx context.Context, j *store.CronJob, scope *core.Environment) (*core.Environment, error) {
 	if scope.Kind == core.EnvProduction {
-		return scope
+		return scope, nil
 	}
 	var target *core.Environment
 	var newest time.Time
+	var liveErr error
 	for i := range st.envs {
 		e := &st.envs[i]
 		if e.Kind != core.EnvPreview || e.CapabilityScope || e.Status != core.EnvActive {
 			continue
 		}
-		d := st.liveDeployment(ctx, j.ServiceID, e.ID)
+		d, err := st.liveDeployment(ctx, j.ServiceID, e.ID)
+		if err != nil {
+			if liveErr == nil {
+				liveErr = err
+			}
+			continue
+		}
 		if d == nil {
 			continue
 		}
@@ -186,10 +192,16 @@ func (st *projectState) targetForScope(ctx context.Context, j *store.CronJob, sc
 			target, newest = e, at
 		}
 	}
-	return target
+	return target, liveErr
 }
-func (st *projectState) envsOf(ctx context.Context, j *store.CronJob) []core.Environment {
-	var out []core.Environment
+
+type evalTarget struct {
+	env     core.Environment
+	liveErr error
+}
+
+func (st *projectState) envsOf(ctx context.Context, j *store.CronJob) []evalTarget {
+	var out []evalTarget
 	for i := range st.envs {
 		scope := &st.envs[i]
 		if scope.Kind == core.EnvPreview && !scope.CapabilityScope {
@@ -201,17 +213,18 @@ func (st *projectState) envsOf(ctx context.Context, j *store.CronJob) []core.Env
 		if scope.Kind == core.EnvPreview && !j.Previews {
 			continue
 		}
-		if target := st.targetForScope(ctx, j, scope); target != nil {
-			out = append(out, *target)
+		target, err := st.targetForScope(ctx, j, scope)
+		if target != nil {
+			out = append(out, evalTarget{env: *target, liveErr: err})
 		} else {
-			out = append(out, *scope)
+			out = append(out, evalTarget{env: *scope, liveErr: err})
 		}
 	}
 	return out
 }
 
-// paused is why the job does not run in env now ("" when it does).
-func (st *projectState) paused(ctx context.Context, j *store.CronJob, env *core.Environment) string {
+// pausedStatic is why the job does not run in env regardless of live deployments.
+func (st *projectState) pausedStatic(j *store.CronJob, env *core.Environment) string {
 	svc := st.services[j.ServiceID]
 	switch {
 	case !st.enabled:
@@ -228,10 +241,23 @@ func (st *projectState) paused(ctx context.Context, j *store.CronJob, env *core.
 		return PausedNoPort
 	case env.Status != core.EnvActive:
 		return PausedNoDeploy
-	case !st.hasLive(ctx, j.ServiceID, env.ID):
-		return PausedNoDeploy
 	}
 	return ""
+}
+
+// paused is why the job does not run in env now ("" when it does).
+func (st *projectState) paused(ctx context.Context, j *store.CronJob, env *core.Environment) (string, error) {
+	if why := st.pausedStatic(j, env); why != "" {
+		return why, nil
+	}
+	d, err := st.liveDeployment(ctx, j.ServiceID, env.ID)
+	if err != nil {
+		return "", err
+	}
+	if d == nil {
+		return PausedNoDeploy, nil
+	}
+	return "", nil
 }
 
 // Evaluate fires every job slot due at now (the minute it is in), once.
@@ -262,10 +288,10 @@ func (m *Manager) evaluateProject(ctx context.Context, orgID, projectID string, 
 		if err != nil {
 			continue // stored definitions are validated; nothing to run
 		}
-		for _, env := range st.envsOf(ctx, j) {
-			ok, err := m.evaluatePair(ctx, st, j, &env, sched, slot)
+		for _, target := range st.envsOf(ctx, j) {
+			ok, err := m.evaluatePair(ctx, st, j, target, sched, slot)
 			if err != nil {
-				m.log().Warn("cron schedule", "job", j.ID, "environment", env.ID, "err", err)
+				m.log().Warn("cron schedule", "job", j.ID, "environment", target.env.ID, "err", err)
 			}
 			fired = fired || ok
 		}
@@ -285,7 +311,8 @@ const maxCursorLead = time.Hour
 // without one starts from its last change (at most the previous minute), so a new job's first
 // slot is not missed and nothing old is caught up. Paused pairs move their cursor at each due
 // slot without running, so only panel downtime leads to a catch-up.
-func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.CronJob, env *core.Environment, sched cronexpr.Schedule, slot time.Time) (bool, error) {
+func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.CronJob, target evalTarget, sched cronexpr.Schedule, slot time.Time) (bool, error) {
+	env := &target.env
 	scopeID := j.EnvironmentID
 	if scopeID == "" {
 		scopeID = env.ID
@@ -315,9 +342,15 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 	if !latest.Equal(slot) {
 		trigger = store.TriggerCatchup
 	}
-	paused := st.paused(ctx, j, env)
-	if st.liveErr != nil {
-		return false, st.liveErr // the cursor stays, so the slot is caught up
+	if paused := st.pausedStatic(j, env); paused != "" {
+		return false, st.os.SetCronCursor(ctx, j.ID, scopeID, slot)
+	}
+	if target.liveErr != nil {
+		return false, target.liveErr // the cursor stays, so the slot is caught up
+	}
+	paused, err := st.paused(ctx, j, env)
+	if err != nil {
+		return false, err // the cursor stays, so the slot is caught up
 	}
 	if paused != "" {
 		return false, st.os.SetCronCursor(ctx, j.ID, scopeID, slot)

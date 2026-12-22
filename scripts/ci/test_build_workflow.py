@@ -103,7 +103,8 @@ class BuildWorkflowTests(unittest.TestCase):
                             self.assertIn(key + "=" + value, planner)
                             self.assertEqual(mounted[key], value)
                         self.assertEqual(any(a.startswith("NPM_TOKEN=") for a in planner), not preview)
-                        cache_hash = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+                        hash_inputs = dict(expected, NPM_TOKEN="test-private-npm-token") if not preview else expected
+                        cache_hash = hashlib.sha256(json.dumps(hash_inputs, sort_keys=True).encode()).hexdigest()
                         self.assertIn("secrets-hash=" + cache_hash, build)
                     self.assertEqual(mounted.get("NPM_TOKEN"), None if preview else "test-private-npm-token")
                     self.assertFalse(any(a.startswith("NPM_TOKEN=") for a in build))

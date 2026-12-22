@@ -77,11 +77,33 @@ func TestNewDataAvoidsTemporaryAndCordonedNodes(t *testing.T) {
 		e := newTestEnv(t, 2)
 		e.editNode("node2", temporary)
 		data, plain := e.service("svc_data", statefulVol), e.service("svc_web", nil)
+		e.service("svc_port", nil)
+		directPort, err := e.st.Org(e.org).Service(context.Background(), "svc_port")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ports := []core.ServicePublicPort{{
+			ID: "pp_tcp", ServiceID: directPort.ID, Protocol: core.PublicPortTCP,
+			Mode: core.PublicPortDirect, ContainerPort: 25565, RequestedPort: 25565, HostPort: 25565,
+		}}
+		if err := e.st.Org(e.org).SetServicePublicPorts(context.Background(), directPort.ID, ports); err != nil {
+			t.Fatal(err)
+		}
 		if err := e.o.migrationTargetReady(context.Background(), data, e.env, "node2"); !errors.Is(err, core.ErrConflict) {
 			t.Errorf("data to a temporary machine: %v", err)
 		}
+		if err := e.o.migrationTargetReady(context.Background(), directPort, e.env, "node2"); !errors.Is(err, core.ErrConflict) {
+			t.Errorf("direct public ports to a temporary machine: %v", err)
+		}
+		n2, err := e.st.System().Node(context.Background(), "node2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, _, err := e.o.publicPortNodeCanHost(context.Background(), *n2, directPort.ID, ports); err != nil || ok {
+			t.Errorf("publicPortNodeCanHost allowed ephemeral node: ok=%v err=%v", ok, err)
+		}
 		if err := e.o.migrationTargetReady(context.Background(), plain, e.env, "node2"); err != nil {
-			t.Errorf("a service without data: %v", err)
+			t.Errorf("a service without data or direct public ports: %v", err)
 		}
 	})
 }

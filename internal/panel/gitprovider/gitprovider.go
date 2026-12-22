@@ -181,4 +181,5 @@ type PullRequestInfo struct {
 	BaseRepoID int64
 	Open       bool
 	Merged     bool
+	UpdatedAt  time.Time
 }
