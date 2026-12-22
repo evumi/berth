@@ -190,9 +190,33 @@ func (m *Manager) PullRequest(ctx context.Context, orgID string, ev gitprovider.
 	return errors.Join(errs...)
 }
 
+// outdated records the event as processed and reports whether a newer one of the pull request was
+// before it. Providers neither deliver in order nor only once: a late "synchronize" would bring
+// an older commit back, or the preview of a pull request that was closed since. The caller holds
+// the project's lifecycle lock.
+func (m *Manager) outdated(ctx context.Context, os store.OrgStore, ev gitprovider.PullRequestEvent) (bool, error) {
+	if ev.UpdatedAt.IsZero() {
+		return false, nil
+	}
+	// Kept next to the pushes of the repository's branches. No branch has a space in its name.
+	head := &store.PushHead{ConnectionID: ev.ConnectionID, RepoID: ev.RepoID, Branch: "pull request " + strconv.Itoa(ev.Number), SHA: ev.HeadSHA, PushedAt: ev.UpdatedAt}
+	if err := os.SetPushHead(ctx, head); err != nil { // never moves back
+		return false, err
+	}
+	latest, err := os.PushHead(ctx, ev.Repo(), head.Branch)
+	if err != nil || !latest.PushedAt.After(ev.UpdatedAt) {
+		return false, err
+	}
+	m.log.Info("ignoring a pull request event older than the latest processed one", "org", os.OrgID(), "repo", ev.RepoID, "pr", ev.Number, "action", ev.Action, "sha", ev.HeadSHA)
+	return true, nil
+}
+
 func (m *Manager) upsertPreview(ctx context.Context, os store.OrgStore, p *core.Project, ev gitprovider.PullRequestEvent) error {
 	unlock := m.lockLifecycle(p.ID)
 	defer unlock()
+	if old, err := m.outdated(ctx, os, ev); err != nil || old {
+		return err
+	}
 	fork := ev.FromFork()
 	status := core.EnvActive
 	if fork {
@@ -459,17 +483,24 @@ func (m *Manager) setLink(ctx context.Context, os store.OrgStore, envID string, 
 }
 
 func (m *Manager) closePreview(ctx context.Context, os store.OrgStore, p *core.Project, ev gitprovider.PullRequestEvent) error {
+	unlock := m.lockLifecycle(p.ID)
+	defer unlock()
 	env, err := os.EnvironmentForPR(ctx, p.ID, ev.Repo(), ev.Number)
-	if errors.Is(err, core.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	none := errors.Is(err, core.ErrNotFound)
+	if err != nil && !none {
 		return err
 	}
-	if env.Status == core.EnvDeleted {
+	if none && !p.PreviewsEnabled {
 		return nil
 	}
-	return m.teardown(ctx, os, env)
+	// Recorded without a preview as well: an "opened" that comes later must not create one.
+	if old, err := m.outdated(ctx, os, ev); err != nil || old {
+		return err
+	}
+	if none || env.Status == core.EnvDeleted {
+		return nil
+	}
+	return m.teardownLocked(ctx, os, env)
 }
 
 // teardown marks the environment deleted, stops its containers, removes its volumes and network
@@ -479,6 +510,10 @@ func (m *Manager) closePreview(ctx context.Context, os store.OrgStore, p *core.P
 func (m *Manager) teardown(ctx context.Context, os store.OrgStore, env *core.Environment) error {
 	unlock := m.lockLifecycle(env.ProjectID)
 	defer unlock()
+	return m.teardownLocked(ctx, os, env)
+}
+
+func (m *Manager) teardownLocked(ctx context.Context, os store.OrgStore, env *core.Environment) error {
 	setDeleted := func(ctx context.Context) error {
 		return m.setStatus(ctx, os, env, core.EnvDeleted, func(core.EnvStatus) bool { return true })
 	}

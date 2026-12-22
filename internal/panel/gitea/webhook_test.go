@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/panel/gitea"
 	"github.com/evumi/berth/internal/panel/gitea/giteatest"
@@ -28,7 +29,7 @@ func pushBody(ref, after, msg string) string {
 }
 
 func prBody(action, headSHA, headRepo string) string {
-	return fmt.Sprintf(`{"action":%q,"number":9,"pull_request":{"number":9,"title":"Fix it","merged":true,
+	return fmt.Sprintf(`{"action":%q,"number":9,"pull_request":{"number":9,"title":"Fix it","merged":true,"updated_at":"2026-01-15T13:00:05+01:00",
 	"head":{"ref":"fix","sha":%q,"repo":%s},"base":{"ref":"main","repo":{"id":7,"full_name":"acme/web"}}}}`,
 		action, headSHA, headRepo)
 }
@@ -168,7 +169,8 @@ func TestParsePullRequest(t *testing.T) {
 			pr := d.PullRequest
 			if pr == nil || pr.Action != tc.want || pr.ConnectionID != "c1" || pr.RepoID != 7 ||
 				pr.RepoFullName != "acme/web" || pr.Number != 9 || pr.Title != "Fix it" ||
-				pr.HeadSHA != sha || pr.HeadRef != "fix" || !pr.Merged || pr.FromFork() != tc.fork {
+				pr.HeadSHA != sha || pr.HeadRef != "fix" || !pr.Merged || pr.FromFork() != tc.fork ||
+				!pr.UpdatedAt.Equal(time.Date(2026, 1, 15, 12, 0, 5, 0, time.UTC)) {
 				t.Fatalf("pr = %+v", pr)
 			}
 		})

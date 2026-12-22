@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/panel/gitprovider"
 )
@@ -64,11 +65,12 @@ type prPayload struct {
 	Action      string `json:"action"`
 	Number      int    `json:"number"`
 	PullRequest struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Merged bool   `json:"merged"`
-		Head   prSide `json:"head"`
-		Base   prSide `json:"base"`
+		Number    int    `json:"number"`
+		Title     string `json:"title"`
+		Merged    bool   `json:"merged"`
+		UpdatedAt string `json:"updated_at"`
+		Head      prSide `json:"head"`
+		Base      prSide `json:"base"`
 	} `json:"pull_request"`
 }
 
@@ -180,6 +182,9 @@ func parsePullRequest(d *gitprovider.Delivery, eventType string, body []byte, co
 	}
 	if pr.Head.Repo != nil {
 		ev.HeadRepoID = pr.Head.Repo.ID
+	}
+	if t, err := time.Parse(time.RFC3339, pr.UpdatedAt); err == nil {
+		ev.UpdatedAt = t.UTC()
 	}
 	d.PullRequest = ev
 	return d, nil

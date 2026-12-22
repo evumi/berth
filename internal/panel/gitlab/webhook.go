@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/panel/gitprovider"
@@ -46,6 +47,7 @@ type mrPayload struct {
 		SourceBranch    string `json:"source_branch"`
 		SourceProjectID int64  `json:"source_project_id"`
 		TargetProjectID int64  `json:"target_project_id"`
+		UpdatedAt       string `json:"updated_at"`
 		LastCommit      struct {
 			ID string `json:"id"`
 		} `json:"last_commit"`
@@ -150,7 +152,19 @@ func parseMergeRequest(body []byte, connectionID string) (*gitprovider.PullReque
 		Action: action, ConnectionID: connectionID, RepoID: oa.TargetProjectID,
 		RepoFullName: p.Project.PathWithNamespace, Number: oa.IID, Title: oa.Title,
 		HeadSHA: oa.LastCommit.ID, HeadRef: oa.SourceBranch, HeadRepoID: oa.SourceProjectID, Merged: merged,
+		UpdatedAt: parseTime(oa.UpdatedAt),
 	}, nil
+}
+
+// parseTime reads the time formats of GitLab's webhooks: "2026-01-15 12:00:00 UTC" and, in newer
+// versions, RFC 3339. Zero for anything else.
+func parseTime(s string) time.Time {
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05 MST", "2006-01-02 15:04:05 -0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
 }
 
 // firstLine is the commit subject, capped at maxMessage bytes on a rune boundary.

@@ -1584,7 +1584,10 @@ archives.
   after the processing timeout + 1 min). Pushes older than the latest processed push of the
   branch (`repository.pushed_at`, `github_push_heads`) and pushes of the commit a service already
   runs or is deploying are ignored; one repository's pushes are processed one at a time, so two
-  delivered together cannot queue the older commit last. A delivery that arrives while the same delivery (id or body)
+  delivered together cannot queue the older commit last. Events of a pull request older than the
+  latest processed one (by its `updated_at`, kept in the same table) are ignored too, so a late
+  `synchronize` brings back neither an older commit nor the preview of a pull request that was
+  closed since. A delivery that arrives while the same delivery (id or body)
   is still processing gets 503 with `Retry-After`, so GitHub retries it instead of dropping it
   if the first copy fails. A pull request `synchronize` whose head is already stored is a
   duplicate only when every service of the pull request's repository has a deployment of that

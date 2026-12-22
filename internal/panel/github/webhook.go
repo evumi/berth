@@ -253,9 +253,10 @@ type payload struct {
 	// pull_request
 	Number      int `json:"number"`
 	PullRequest struct {
-		Title  string `json:"title"`
-		Merged bool   `json:"merged"`
-		Head   struct {
+		Title     string          `json:"title"`
+		Merged    bool            `json:"merged"`
+		UpdatedAt json.RawMessage `json:"updated_at"`
+		Head      struct {
 			SHA  string `json:"sha"`
 			Ref  string `json:"ref"`
 			Repo *struct {
@@ -365,7 +366,7 @@ func (h *Webhook) Handle(ctx context.Context, event string, body []byte) error {
 		}
 		ev := PullRequestEvent{Action: p.Action, InstallationID: p.Installation.ID, RepoID: pr.Base.Repo.ID,
 			RepoFullName: pr.Base.Repo.FullName, Number: p.Number, Title: pr.Title, HeadSHA: pr.Head.SHA,
-			HeadRef: pr.Head.Ref, Merged: pr.Merged}
+			HeadRef: pr.Head.Ref, Merged: pr.Merged, UpdatedAt: parseTime(pr.UpdatedAt)}
 		if pr.Head.Repo != nil {
 			ev.HeadRepoID = pr.Head.Repo.ID
 		}
