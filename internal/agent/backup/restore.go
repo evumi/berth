@@ -2,7 +2,6 @@ package backup
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/minio/minio-go/v7"
@@ -519,22 +519,58 @@ func writeRedisRestoreTar(w io.Writer, rdb io.Reader, size int64) error {
 	return tw.Close()
 }
 
-// maxLibSQLRestoreBytes bounds in-memory SQL dump buffering for Hrana /v2/pipeline replay.
+// maxLibSQLRestoreBytes bounds the dump replayed in one /v2/pipeline request.
 const maxLibSQLRestoreBytes = 512 << 20 // 512 MiB
 
-// restoreLibSQL replays a decompressed & verified SQL dump into sqld's /v2/pipeline endpoint.
-func restoreLibSQL(ctx context.Context, endpoint, token string, payload *s3PayloadReader) (int64, error) {
+// writeLibSQLPipeline writes the pipeline request for the dump in payload to w and returns the
+// SQL's size. The request is closed only after the dump decompressed and verified: sqld cannot
+// parse an unfinished one, so nothing of a damaged dump runs, and the dump is never in memory.
+func writeLibSQLPipeline(w io.Writer, payload *s3PayloadReader) (int64, error) {
 	gz, err := gzip.NewReader(payload)
 	if err != nil {
 		return 0, fmt.Errorf("decompress libsql backup: %w", err)
 	}
 	defer gz.Close()
-	sqlBytes, err := io.ReadAll(io.LimitReader(gz, maxLibSQLRestoreBytes+1))
-	if err != nil {
-		return 0, fmt.Errorf("decompress libsql backup: %w", err)
+	if _, err := io.WriteString(w, `{"requests":[{"type":"sequence","sql":"`); err != nil {
+		return 0, err
 	}
-	if int64(len(sqlBytes)) > maxLibSQLRestoreBytes {
-		return 0, errors.New("libsql backup exceeds 512 MiB replay limit")
+	var size int64
+	buf := make([]byte, 64<<10)
+	held := 0 // the start of a character that the last read cut
+	for {
+		n, rerr := gz.Read(buf[held:])
+		size += int64(n)
+		if size > maxLibSQLRestoreBytes {
+			return 0, errors.New("libsql backup exceeds 512 MiB replay limit")
+		}
+		end := held + n
+		cut := end
+		if rerr == nil {
+			for i := end - 1; i >= 0 && i >= end-utf8.UTFMax; i-- {
+				if utf8.RuneStart(buf[i]) {
+					if !utf8.FullRune(buf[i:end]) {
+						cut = i
+					}
+					break
+				}
+			}
+		}
+		if cut > 0 {
+			quoted, err := json.Marshal(string(buf[:cut]))
+			if err != nil {
+				return 0, err
+			}
+			if _, err := w.Write(quoted[1 : len(quoted)-1]); err != nil {
+				return 0, err
+			}
+		}
+		held = copy(buf, buf[cut:end])
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return 0, fmt.Errorf("decompress libsql backup: %w", rerr)
+		}
 	}
 	if err := gz.Close(); err != nil {
 		return 0, fmt.Errorf("verify libsql gzip: %w", err)
@@ -542,16 +578,30 @@ func restoreLibSQL(ctx context.Context, endpoint, token string, payload *s3Paylo
 	if err := payload.drainAndVerify(); err != nil {
 		return 0, err
 	}
-	body, err := json.Marshal(map[string]any{
-		"requests": []map[string]any{
-			{"type": "sequence", "sql": string(sqlBytes)},
-			{"type": "close"},
-		},
-	})
-	if err != nil {
-		return 0, err
+	_, err = io.WriteString(w, `"},{"type":"close"}]}`)
+	return size, err
+}
+
+// restoreLibSQL replays a decompressed & verified SQL dump into sqld's /v2/pipeline endpoint.
+func restoreLibSQL(ctx context.Context, endpoint, token string, payload *s3PayloadReader) (int64, error) {
+	body, pw := io.Pipe()
+	var (
+		size int64
+		werr error
+		done = make(chan struct{})
+	)
+	go func() {
+		defer close(done)
+		size, werr = writeLibSQLPipeline(pw, payload)
+		_ = pw.CloseWithError(werr)
+	}()
+	// Before returning: the writer reads payload, which the caller closes.
+	stop := func() {
+		_ = body.Close()
+		<-done
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return 0, err
 	}
@@ -563,10 +613,19 @@ func restoreLibSQL(ctx context.Context, endpoint, token string, payload *s3Paylo
 	}
 	res, err := cl.Do(req)
 	if err != nil {
+		stop()
+		// A damaged dump ends the request; report it rather than the broken connection.
+		if werr != nil && !errors.Is(werr, io.ErrClosedPipe) {
+			return 0, werr
+		}
 		return 0, fmt.Errorf("libsql restore request: %w", stripURL(err))
 	}
 	defer res.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+	stop()
+	if werr != nil && !errors.Is(werr, io.ErrClosedPipe) {
+		return 0, werr
+	}
 	if res.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("libsql restore: HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(respBody)))
 	}
@@ -597,5 +656,5 @@ func restoreLibSQL(ctx context.Context, endpoint, token string, payload *s3Paylo
 	if okCount == 0 {
 		return 0, errors.New("libsql restore: pipeline returned no ok results")
 	}
-	return int64(len(sqlBytes)), nil
+	return size, nil
 }
