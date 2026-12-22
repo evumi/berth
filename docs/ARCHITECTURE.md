@@ -7958,7 +7958,9 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     `standalone_runner` cloud VMs with full native Docker/Compose/Testcontainers. Pools on hourly
     clouds (Vultr, Hetzner) may enable `reuse_policy: "same_org_hourly"` to wipe `_work`/containers/volumes
     and reuse a warm VM strictly for the **same organization's private non-fork repos** until 5
-    minutes before the next billable hour.
+    minutes before the next billable hour. A VM provisioned for any other job (fork, PR or public
+    repo) is single-use from birth: its instance is `ephemeral_vm` with no bound org, whatever the
+    pool says, so it is destroyed rather than offered to a later job however that job ends.
   - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
     (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
     enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,

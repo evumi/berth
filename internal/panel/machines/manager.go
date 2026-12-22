@@ -654,6 +654,8 @@ func (m *Manager) Acquire(ctx context.Context, req AcquireRequest) (*AcquireResu
 		inst, err := m.ProvisionMachine(ctx, ProvisionRequest{
 			PoolID:     pool.ID,
 			BoundOrgID: req.OrgID,
+			// A VM built for work that may not take a warm one must not become one.
+			SingleUse: pool.BootstrapMode == core.BootstrapStandaloneRunner && !req.AllowReuseHourly,
 		})
 		if err != nil {
 			if errors.Is(err, ErrKillSwitchActive) {
@@ -775,6 +777,9 @@ func poolHasRole(r core.MachinePoolRoles, role string) bool {
 type ProvisionRequest struct {
 	PoolID     string
 	BoundOrgID string
+	// SingleUse makes the instance ephemeral and unbound whatever the pool's reuse_policy says.
+	// Everything after creation reads the instance's policy, never the pool's.
+	SingleUse bool
 }
 
 // ProvisionMachine enforces Kill Switch + pool/provider quotas, persists Intent before calling
@@ -819,8 +824,12 @@ func (m *Manager) ProvisionMachine(ctx context.Context, req ProvisionRequest) (*
 	}
 	name := "berth-" + strings.ReplaceAll(machineID, "_", "-")
 
+	reuse := pool.ReusePolicy
+	if req.SingleUse {
+		reuse = core.ReuseEphemeralVM
+	}
 	boundOrg := ""
-	if pool.BootstrapMode == core.BootstrapStandaloneRunner && pool.ReusePolicy == core.ReuseSameOrgHourly {
+	if pool.BootstrapMode == core.BootstrapStandaloneRunner && reuse == core.ReuseSameOrgHourly {
 		boundOrg = req.BoundOrgID
 	}
 
@@ -833,7 +842,7 @@ func (m *Manager) ProvisionMachine(ctx context.Context, req ProvisionRequest) (*
 		Arch:               pool.Arch,
 		State:              core.MachineIntent,
 		BootstrapMode:      pool.BootstrapMode,
-		ReusePolicy:        pool.ReusePolicy,
+		ReusePolicy:        reuse,
 		BoundOrgID:         boundOrg,
 		BootstrapTokenHash: bootHash,
 		BootstrapExpiresAt: now.Add(defaultBootstrapTTL),
