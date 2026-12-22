@@ -274,7 +274,7 @@ export interface WebSocketLike {
 export type WebSocketFactory = (url: string, init: { headers: Record<string, string> }) => WebSocketLike;
 
 export interface SandboxRequestOptions {
-  /** Per-request timeout override in milliseconds. */
+  /** Per-request timeout override in milliseconds, for the whole request including its body. */
   timeoutMs?: number;
   /** Optional caller AbortSignal to cancel the request. */
   signal?: AbortSignal;
@@ -443,7 +443,7 @@ export interface SandboxClientOptions {
   projectId?: string;
   /** Bearer access token with sandboxes:read / sandboxes:write. Default: BERTH_TOKEN. */
   token?: string;
-  /** Default request timeout in ms (default 90000). */
+  /** Default request timeout in ms (default 90000). A download only has to keep moving. */
   timeoutMs?: number;
   /** Custom fetch implementation. Default: globalThis.fetch. */
   fetch?: FetchLike;
@@ -1261,22 +1261,48 @@ export class SandboxClient {
     if (query.external_user_id) params.set('external_user_id', query.external_user_id);
     if (query.template) params.set('template', query.template);
     const url = `${this.sandboxBaseUrl(base, orgId, projectId)}/usage/export?${params.toString()}`;
-    return fetchWithTimeout(f, url, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, this.timeoutMs, reqOpts, async (res) => {
-      const text = await res.text();
+    return fetchWithTimeout(f, url, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, this.timeoutMs, reqOpts, async (res, progress) => {
+      const text = new TextDecoder().decode(await readBody(res, progress));
       if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
       return text;
     });
   }
 }
 
-/** read consumes the response: the timeout and the signal cover the body as well as the headers. */
+/** The whole body; calls progress for every chunk of it. */
+async function readBody(res: Response, progress: () => void): Promise<Uint8Array> {
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+    progress();
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * read consumes the response, so the signal and a timeout given with the request cover the body as
+ * well as the headers. The default timeout knows nothing about the size of the body: it only ends a
+ * transfer that stalls, and starts again whenever read calls progress.
+ */
 async function fetchWithTimeout<T>(
   f: FetchLike,
   url: string,
   init: { method: string; headers: Record<string, string>; body?: string | Uint8Array },
   defaultTimeoutMs: number | undefined,
   reqOpts: SandboxRequestOptions | undefined,
-  read: (res: Response) => Promise<T>,
+  read: (res: Response, progress: () => void) => Promise<T>,
 ): Promise<T> {
   const effectiveTimeoutMs =
     reqOpts?.timeoutMs !== undefined ? reqOpts.timeoutMs : reqOpts?.signal ? undefined : defaultTimeoutMs;
@@ -1293,15 +1319,19 @@ async function fetchWithTimeout<T>(
   }
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  if (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) {
+  const startTimer = () => {
+    if (effectiveTimeoutMs === undefined || effectiveTimeoutMs <= 0) return;
+    clearTimeout(timer);
     timer = setTimeout(() => {
       timedOut = true;
       ctrl.abort();
     }, effectiveTimeoutMs);
     (timer as unknown as { unref?: () => void }).unref?.();
-  }
+  };
+  const progress = reqOpts?.timeoutMs === undefined ? startTimer : () => {};
+  startTimer();
   try {
-    return await read(await f(url, { ...init, signal: ctrl.signal }));
+    return await read(await f(url, { ...init, signal: ctrl.signal }), progress);
   } catch (e) {
     if (e instanceof BerthError) throw e;
     if (timedOut) throw new BerthError('timeout', `request timed out after ${effectiveTimeoutMs} ms`);
@@ -1581,12 +1611,12 @@ export class SandboxDataClient {
       },
       this.timeoutMs,
       opts,
-      async (res) => {
+      async (res, progress) => {
         if (res.status < 200 || res.status > 299) {
           const text = await res.text();
           throw responseError(res.status, text, res.headers.get('retry-after'));
         }
-        return new Uint8Array(await res.arrayBuffer());
+        return readBody(res, progress);
       },
     );
   }

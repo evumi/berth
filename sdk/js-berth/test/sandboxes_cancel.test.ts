@@ -14,6 +14,21 @@ const stalling =
       }),
     );
 
+/** Answers a body of n one-byte chunks, one every ms milliseconds. */
+const slow =
+  (n: number, ms: number): FetchLike =>
+  async (_url, init) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        async pull(c) {
+          await new Promise((r) => setTimeout(r, ms));
+          if (init.signal.aborted) return c.error(new DOMException('aborted', 'AbortError'));
+          if (n-- > 0) c.enqueue(new Uint8Array([65]));
+          else c.close();
+        },
+      }),
+    );
+
 const soon = <T>(p: Promise<T>) =>
   Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('still waiting')), 1000))]);
 
@@ -43,5 +58,14 @@ describe('sandbox data client cancellation', () => {
     const dl = dc.downloadFileStream('/home/user/big', { signal: ac.signal });
     setTimeout(() => ac.abort(), 10);
     await expect(soon(dl)).rejects.toMatchObject({ code: 'network' });
+  });
+
+  it('lets a download take longer than the default timeout while data flows', async () => {
+    const dc = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: slow(12, 20), timeoutMs: 100 });
+    expect(await soon(dc.downloadFileStream('/home/user/big'))).toEqual(new Uint8Array(12).fill(65));
+
+    // A timeout given with the request is for all of it.
+    const strict = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: slow(12, 20) });
+    await expect(soon(strict.downloadFileStream('/home/user/big', { timeoutMs: 100 }))).rejects.toMatchObject({ code: 'timeout' });
   });
 });
