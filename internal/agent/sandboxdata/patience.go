@@ -1,8 +1,11 @@
 package sandboxdata
 
 import (
+	"errors"
 	"io"
 	"net/http"
+	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +38,8 @@ type patientReader struct {
 	r  io.Reader
 	rc *http.ResponseController
 	p  patience
+	// gaveUp: the client took too long. Kept here because an unpacker reports it as a bad archive.
+	gaveUp atomic.Bool
 }
 
 func newPatientReader(w http.ResponseWriter, body io.Reader) *patientReader {
@@ -46,6 +51,9 @@ func (r *patientReader) Read(b []byte) (int, error) {
 	start := time.Now()
 	n, err := r.r.Read(b)
 	r.p.add(start, n)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		r.gaveUp.Store(true)
+	}
 	if err == io.EOF {
 		// The server watches the connection from here on to notice that the client left. A deadline
 		// left behind would look like that while the sandbox still finishes the write. After any

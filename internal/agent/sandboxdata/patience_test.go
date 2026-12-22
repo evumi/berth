@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,9 @@ type streamBackend struct {
 
 func (b *streamBackend) StreamWriteFile(ctx context.Context, _, _, _ string, _ int, _ bool, _ int64, src io.Reader) (int64, error) {
 	n, err := io.Copy(io.Discard, src)
+	if err != nil {
+		err = fmt.Errorf("invalid gzip stream: %v", err) // the cause is lost, as in the archive path
+	}
 	if err == nil && b.finish > 0 {
 		select {
 		case <-time.After(b.finish):
@@ -128,4 +132,85 @@ func TestTransfersDoNotWaitForeverForTheirClient(t *testing.T) {
 			t.Fatal("256 MiB went to a client that reads nothing")
 		}
 	})
+}
+
+// queueBackend holds every upload until open is closed, as when all transfer slots are taken.
+type queueBackend struct {
+	*fakeBackend
+	waiting chan struct{}
+	open    chan struct{}
+}
+
+func (b *queueBackend) StreamWriteFile(context.Context, string, string, string, int, bool, int64, io.Reader) (int64, error) {
+	b.waiting <- struct{}{}
+	<-b.open
+	return 0, nil
+}
+
+func TestWaitingTransfersLeaveRoomForOthers(t *testing.T) {
+	kr, err := sandboxtoken.NewEphemeralKeyRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &queueBackend{fakeBackend: &fakeBackend{files: map[string][]byte{}}, waiting: make(chan struct{}, 2*maxTransfers), open: make(chan struct{})}
+	srv := New("nod_1", b, nil)
+	srv.SyncAuth(kr.PublicKeys(), nil, nil)
+	h := srv.Handler()
+	call := func(org, method, path string) *httptest.ResponseRecorder {
+		now := time.Now()
+		tok, err := sandboxtoken.Sign(kr.Signer(), sandboxtoken.Claims{Org: org, Sandbox: "sbx_" + org, Node: "nod_1", Epoch: 1, JTI: "bst_" + org,
+			Capabilities: []string{sandboxtoken.CapFilesWrite, sandboxtoken.CapExec}, IAT: now.Unix(), Exp: now.Add(time.Hour).Unix()})
+		if err != nil {
+			t.Error(err)
+		}
+		req := httptest.NewRequest(method, "/v1/n/nod_1/sandboxes/sbx_"+org+path, strings.NewReader(`{"cmd":"true"}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	var uploads sync.WaitGroup
+	upload := func(org string) {
+		uploads.Go(func() {
+			if rec := call(org, "PUT", "/files/stream?path=/home/user/x"); rec.Code != http.StatusOK {
+				t.Errorf("upload of %s: %d %s", org, rec.Code, rec.Body)
+			}
+		})
+		select {
+		case <-b.waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("an upload of %s was turned away", org)
+		}
+	}
+	refused := func(org string) {
+		t.Helper()
+		code := make(chan int, 1)
+		go func() { code <- call(org, "PUT", "/files/stream?path=/home/user/x").Code }()
+		select {
+		case c := <-code:
+			if c != http.StatusTooManyRequests {
+				t.Errorf("one more upload of %s: %d", org, c)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("one more upload of %s was let in", org)
+		}
+	}
+	for range maxOrgTransfers {
+		upload("a")
+	}
+	refused("a")
+	for range maxTransfers - maxOrgTransfers {
+		upload("b")
+	}
+	refused("c")
+	for _, org := range []string{"a", "c"} {
+		if rec := call(org, "POST", "/exec"); rec.Code != http.StatusOK {
+			t.Fatalf("exec of %s behind waiting uploads: %d %s", org, rec.Code, rec.Body)
+		}
+	}
+	close(b.open)
+	uploads.Wait()
+	if srv.transfers != 0 || len(srv.orgTransfers) != 0 {
+		t.Fatalf("still counted: %d, %v", srv.transfers, srv.orgTransfers)
+	}
 }
