@@ -519,8 +519,10 @@ func writeRedisRestoreTar(w io.Writer, rdb io.Reader, size int64) error {
 	return tw.Close()
 }
 
-// maxLibSQLRestoreBytes bounds the dump replayed in one /v2/pipeline request.
-const maxLibSQLRestoreBytes = 512 << 20 // 512 MiB
+// maxLibSQLRestoreBytes bounds the dump replayed in one /v2/pipeline request. A backup has no
+// such limit, so this is only a guard: whether a large dump fits is up to the memory of the
+// database's container, which parses it.
+const maxLibSQLRestoreBytes = 8 << 30
 
 // writeLibSQLPipeline writes the pipeline request for the dump in payload to w and returns the
 // SQL's size. The request is closed only after the dump decompressed and verified: sqld cannot
@@ -541,7 +543,7 @@ func writeLibSQLPipeline(w io.Writer, payload *s3PayloadReader) (int64, error) {
 		n, rerr := gz.Read(buf[held:])
 		size += int64(n)
 		if size > maxLibSQLRestoreBytes {
-			return 0, errors.New("libsql backup exceeds 512 MiB replay limit")
+			return 0, errors.New("the libsql backup is larger than the 8 GiB a restore replays")
 		}
 		end := held + n
 		cut := end
