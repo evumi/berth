@@ -3029,7 +3029,7 @@ missing from the panel's tzdata) falls back the same way and logs a warning. `ho
 legacy view: -1 when disabled, else the schedule's hour.
 
 `retention` replaces the target's `retention_days` for that database: `keep_last` 1-1000 (the
-newest N backups of each environment), or `keep_for` with `unit` `days` (1-3650), `weeks`
+newest N backups of each environment; failed and running ones do not count), or `keep_for` with `unit` `days` (1-3650), `weeks`
 (1-520) or `months` (1-120; a month before March 31 is February 28). Neither: `retention_days`.
 
 After each successful backup, objects of that service and environment beyond the retention

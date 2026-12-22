@@ -617,12 +617,31 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 		}
 	}
 
+	// A record that did not succeed cannot be restored, even when its object is complete (the
+	// panel restarted, or lost the agent's answer), so it takes none of the keep_last places.
+	unusable := map[string]bool{}
+	if keep.KeepLast > 0 {
+		list, err := m.store.Org(orgID).Backups(ctx, serviceID, 1000)
+		if err != nil {
+			return err
+		}
+		for _, b := range list {
+			if b.Status == store.BackupFailed || b.Status == store.BackupRunning {
+				unusable[b.ObjectKey], unusable[b.ID] = true, true
+			}
+		}
+	}
+
 	slices.SortFunc(logical, func(a, b Object) int { return b.LastModified.Compare(a.LastModified) })
 	expired := map[string]bool{}
 	expiredIDs := map[string]bool{}
 	var errs []error
-	for i, o := range logical {
-		if keep.KeepLast > 0 && i < keep.KeepLast || keep.KeepLast == 0 && !o.LastModified.Before(cutoff) {
+	kept := 0
+	for _, o := range logical {
+		if keep.KeepLast > 0 && kept < keep.KeepLast || keep.KeepLast == 0 && !o.LastModified.Before(cutoff) {
+			if !unusable[o.Key] {
+				kept++
+			}
 			continue
 		}
 		if err := s3.Remove(ctx, t.Bucket, o.Key); err != nil {
@@ -637,8 +656,12 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 		groups = append(groups, g)
 	}
 	slices.SortFunc(groups, func(a, b *volGroup) int { return b.newest.Compare(a.newest) })
-	for i, g := range groups {
-		if keep.KeepLast > 0 && i < keep.KeepLast || keep.KeepLast == 0 && !g.newest.Before(cutoff) {
+	kept = 0
+	for _, g := range groups {
+		if keep.KeepLast > 0 && kept < keep.KeepLast || keep.KeepLast == 0 && !g.newest.Before(cutoff) {
+			if !unusable[g.backup] {
+				kept++
+			}
 			continue
 		}
 		failed := false
