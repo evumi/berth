@@ -1262,16 +1262,19 @@ export class SandboxClient {
     if (query.template) params.set('template', query.template);
     const url = `${this.sandboxBaseUrl(base, orgId, projectId)}/usage/export?${params.toString()}`;
     return fetchWithTimeout(f, url, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, this.timeoutMs, reqOpts, async (res, progress) => {
-      const text = new TextDecoder().decode(await readBody(res, progress));
+      const text = isStreamed(res) ? new TextDecoder().decode(await readBody(res, progress)) : await res.text();
       if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
       return text;
     });
   }
 }
 
+/** Not every fetch that can be passed in has a web stream as its body. */
+const isStreamed = (res: Response) => typeof res.body?.getReader === 'function';
+
 /** The whole body; calls progress for every chunk of it. */
 async function readBody(res: Response, progress: () => void): Promise<Uint8Array> {
-  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  if (!res.body || !isStreamed(res)) return new Uint8Array(await res.arrayBuffer());
   const chunks: Uint8Array[] = [];
   let size = 0;
   const reader = res.body.getReader();

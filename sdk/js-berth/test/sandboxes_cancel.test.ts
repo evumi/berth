@@ -60,6 +60,13 @@ describe('sandbox data client cancellation', () => {
     await expect(soon(dl)).rejects.toMatchObject({ code: 'network' });
   });
 
+  it('works with a fetch whose body is not a web stream', async () => {
+    const data = new Uint8Array([1, 2, 3]);
+    const legacy = (async () => ({ status: 200, headers: new Headers(), body: { pipe() {} }, arrayBuffer: async () => data.buffer })) as unknown as FetchLike;
+    const dc = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: legacy });
+    expect(await dc.downloadFileStream('/home/user/x')).toEqual(data);
+  });
+
   it('lets a download take longer than the default timeout while data flows', async () => {
     const dc = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: slow(12, 20), timeoutMs: 100 });
     expect(await soon(dc.downloadFileStream('/home/user/big'))).toEqual(new Uint8Array(12).fill(65));

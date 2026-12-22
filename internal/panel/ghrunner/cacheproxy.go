@@ -506,7 +506,7 @@ func (c *CacheProxy) MintRunnerToken(orgID string, repoID int64, leaseID string,
 }
 
 // Demote makes the tokens of a runner read-only: GitHub gave the runner to a job that may not
-// write to the cache. Kept in memory for as long as a runner's token can live.
+// write to the cache. Kept for as long as a runner's token can live.
 func (c *CacheProxy) Demote(leaseID string) {
 	c.mu.Lock()
 	_, known := c.demoted[leaseID]
@@ -515,7 +515,7 @@ func (c *CacheProxy) Demote(leaseID string) {
 	}
 	c.mu.Unlock()
 	if !known {
-		_ = c.saveIndex() // the runner outlives a restart of the panel
+		_ = c.saveIndex() // the runner can outlive this process
 	}
 }
 
