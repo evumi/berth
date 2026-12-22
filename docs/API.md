@@ -722,7 +722,8 @@ the most copies go first, newest first, after draining.
   so `resources.cpu_milli` / `resources.memory_mb` must be set (422 `autoscale.cpu_percent` /
   `autoscale.memory_percent`). `qps_per_replica` (1–100000), `p95_latency_ms` (50–60000), and
   `in_flight_per_replica` (1–10000) scale on HTTP ingress metrics, so the service must be HTTP
-  with a port. When autoscaling is blocked by quotas/capacity or pinned at `max`, the
+  with a port. `p95_latency_ms` adds replicas only when the ingress saw at least 20 requests in
+  30 seconds: among fewer, one slow request is the P95. When autoscaling is blocked by quotas/capacity or pinned at `max`, the
   `autoscale_blocked` and `autoscale_at_max` alert rules fire.
 - 422 `autoscale` for a Worker and for a service that cannot be scaled in place (see above).
 - Setting it clamps the saved `replicas` into `min`–`max`. While it is set, `replicas` is the

@@ -26,6 +26,9 @@ const (
 	// MinCoverage is the share of serving instances that must have reported for CPU and
 	// memory to count at all.
 	MinCoverage = 0.6
+	// MinP95Requests is how many requests the ingress must have seen (in its 30 s window) for
+	// their P95 to add replicas. Among fewer, one slow request is the P95.
+	MinP95Requests = 20
 )
 
 // Load is what was measured for one service in one environment.

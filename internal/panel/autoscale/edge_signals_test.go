@@ -176,3 +176,43 @@ func (f *fixture) finishScale(n int) {
 		})
 	}
 }
+
+// On a quiet service one slow request, a cold cache say, is the P95.
+func TestFewSlowRequestsAddNoReplicas(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		load     EdgeLoad
+		later    time.Duration
+		replicas int // 0: nothing changes
+	}{
+		{name: "one slow request", load: EdgeLoad{P95LatencyMS: 5000, HaveP95: true, Requests: 1, HaveInFlight: true}},
+		{name: "enough slow requests", load: EdgeLoad{P95LatencyMS: 5000, HaveP95: true, Requests: MinP95Requests, HaveInFlight: true}, replicas: 4},
+		{name: "a few slow requests keep the replicas", load: EdgeLoad{P95LatencyMS: 5000, HaveP95: true, Requests: 3, HaveInFlight: true}, later: 2 * DownWindow},
+		{name: "a few fast requests let them go", load: EdgeLoad{P95LatencyMS: 20, HaveP95: true, Requests: 3, HaveInFlight: true}, later: 2 * DownWindow, replicas: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, 2, core.Autoscale{Min: 1, Max: 8, P95LatencyMS: 200})
+			ctx := context.Background()
+			if err := f.os.CreateDomain(ctx, &core.Domain{ID: "dom_1", ServiceID: f.svcID, EnvironmentID: f.env, Hostname: "quiet.example.com"}); err != nil {
+				t.Fatal(err)
+			}
+			f.c = New(Config{
+				Store: f.st, Scaler: f.scaler, Now: func() time.Time { return f.now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Signals: &fakeEdgeSignals{fakeSignals: fakeSignals{usage: map[string]Usage{}}, haveEdge: true,
+					edge: map[[2]string]EdgeLoad{{f.svcID, f.env}: tt.load}},
+			})
+			f.c.Tick(ctx)
+			if tt.later > 0 {
+				f.now = f.now.Add(tt.later)
+				f.c.Tick(ctx)
+			}
+			got := 0
+			if n := len(f.scaler.calls); n > 0 {
+				got = f.scaler.calls[n-1].replicas
+			}
+			if got != tt.replicas {
+				t.Fatalf("scaled to %d, want %d (0: not at all)", got, tt.replicas)
+			}
+		})
+	}
+}
