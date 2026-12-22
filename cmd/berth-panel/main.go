@@ -702,7 +702,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	analyticsSvc := analytics.New(analyticsCfg)
 	// ---- end service analytics ----
-	resources := &capacity.Service{Store: db, Scheduler: sched}
+	resources := &capacity.Service{Store: db, Scheduler: sched, Removing: srv.Excluded}
 	// ---- east-west + multi-ingress routing (owner: orchestrator; eastwest.go) ----
 	passthrough, err := c.edge.passthrough(c.multi.headscaleURL)
 	if err != nil {

@@ -117,10 +117,6 @@ func (s *Scheduler) noNode(nodes []core.Node, would func(core.Node) bool) error 
 	return fmt.Errorf("%w (%s): %w", ErrNotIsolated, strings.Join(why, "; "), ErrNoNode)
 }
 
-// Excluded reports whether a node is filtered out by SetExclude (e.g. being removed); its
-// capacity is leaving, so capacity planning drops it too.
-func (s *Scheduler) Excluded(nodeID string) bool { return s.exclude != nil && s.exclude(nodeID) }
-
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
 // observations do not affect eligibility: a newly connected worker can report them later.
 // DedicatedCI nodes never accept production workloads.

@@ -83,7 +83,11 @@ type Eligibility interface {
 type Service struct {
 	Store     store.Store
 	Scheduler Eligibility
-	Clock     func() time.Time
+	// Removing reports a node that is being removed: its capacity leaves the planning budget. The
+	// scheduler's own filter does not decide this, because it also leaves out a node that has not
+	// joined the mesh: right after a panel start that is every node, and the budget would be 0.
+	Removing func(nodeID string) bool
+	Clock    func() time.Time
 }
 
 // Defaults is the inherited team budget: the planning capacity of in-service workers (see
@@ -117,7 +121,7 @@ func (s Service) MemoryFree(ctx context.Context) (int, bool) {
 	}
 	free, n := 0, 0
 	for _, node := range nodes {
-		if !planned(node, KnownResources{positive(node.CPUMilli), positive(node.MemoryMB)}) || s.excluded(node.ID) {
+		if !planned(node, KnownResources{positive(node.CPUMilli), positive(node.MemoryMB)}) || s.removing(node.ID) {
 			continue
 		}
 		p, ok := latest[node.ID]
@@ -134,11 +138,7 @@ func (s Service) MemoryFree(ctx context.Context) (int, bool) {
 	return free, n > 0
 }
 
-// excluded reports a node the scheduler drops for good (being removed), when it says so.
-func (s Service) excluded(id string) bool {
-	x, ok := s.Scheduler.(interface{ Excluded(string) bool })
-	return ok && x.Excluded(id)
-}
+func (s Service) removing(id string) bool { return s.Removing != nil && s.Removing(id) }
 
 // planned reports whether a node's capacity belongs to the planning budget. Connection state
 // and cordon are transient and do not remove it; a pending node, a non-worker, unknown
@@ -285,7 +285,7 @@ func (s Service) inventory(ctx context.Context) (Snapshot, error) {
 			add(&out.Summary.Reserved, Resources{*r.Reserved.CPUMilli, *r.Reserved.MemoryMB})
 			add(&out.Summary.Allocatable, Resources{*r.Allocatable.CPUMilli, *r.Allocatable.MemoryMB})
 		}
-		if planned(n, r.Hardware) && !s.excluded(n.ID) {
+		if planned(n, r.Hardware) && !s.removing(n.ID) {
 			out.Summary.PlanningNodes++
 			add(&out.Summary.Planning, Resources{*r.Allocatable.CPUMilli, *r.Allocatable.MemoryMB})
 		}

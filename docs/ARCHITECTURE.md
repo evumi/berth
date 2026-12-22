@@ -1638,6 +1638,9 @@ eligible worker capacity minus a per-node 10% planning reserve, rounded up; expl
 and org limits take precedence and are never rewritten by node changes. CPU requests enforce this reserve during placement; memory remains a planning budget. No eligible known capacity means zero inherited resource quota.
 The API returns the resolved limits and the org's configured footprint, so the web client
 does not duplicate quota defaults. Service/preview count defaults remain policy limits.
+The inherited budget follows `summary.planning`: in-service workers whatever their connection
+state, minus nodes being removed only. Mesh readiness holds back placement, not the budget
+(`capacity.Service.Removing`), so a panel start does not momentarily make it zero.
 
 Node resource details are platform-admin-only; org members see aggregate hardware and the
 planning budget without other tenants' allocations. Admin allocations sum CPU reservations

@@ -27,8 +27,9 @@ func TestCapacityFollowsEligibleWorkers(t *testing.T) {
 	st := memstore.New()
 	at := time.Date(2026, 10, 26, 8, 0, 0, 0, time.UTC)
 	sched := scheduler.New(st.System(), nil)
-	sched.SetExclude(func(id string) bool { return id == "excluded" })
-	svc := Service{Store: st, Scheduler: sched, Clock: func() time.Time { return at }}
+	removing := func(id string) bool { return id == "excluded" }
+	sched.SetExclude(removing)
+	svc := Service{Store: st, Scheduler: sched, Removing: removing, Clock: func() time.Time { return at }}
 	first := core.Node{ID: "a", Name: "first", Status: core.NodeOnline, Worker: true, MemoryMB: 3481, CPUMilli: 2000, LastSeen: at, CapacityReportedAt: at}
 	putNode(t, st, first)
 	q, err := svc.Defaults(ctx)
