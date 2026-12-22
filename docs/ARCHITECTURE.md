@@ -709,7 +709,11 @@ several copies puts them all on one node. CPU placement checks reservations on t
 it will stop, while overlapping strategies need additional CPU headroom. Memory placement
 keeps the existing heartbeat estimate and least-loaded fallback. When that
 node cannot run the service (offline, excluded) the deployment fails instead of starting on
-empty volumes elsewhere, so failover does not move services with volumes. A node that was
+empty volumes elsewhere, so failover does not move services with volumes. A node that is on its
+way back is waited for first, without holding a deployment slot (`run.awaitNodes`): one offline
+for less than the disconnect grace, or connected for less than 30 s and not in the mesh yet.
+After a panel restart the agents reconnect one by one and the first of them starts the queue. A
+node that was
 removed releases the pin (the stored row is cleared), with a warning event (the service starts
 on new, empty volumes).
 

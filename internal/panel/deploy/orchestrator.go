@@ -326,6 +326,7 @@ type Orchestrator struct {
 	// predeployed is the last predeployRun of each {service, environment}. In memory only: what
 	// a restart forgot runs once more.
 	predeployed sync.Map
+	helloAt     map[string]time.Time // node id -> its last Hello (await_nodes.go)
 
 	dbCertMu      sync.Mutex
 	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)
@@ -370,7 +371,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{}, queuedWhy: map[string]string{},
-		kept: map[string]keptInst{}, runs: map[string]*run{},
+		kept: map[string]keptInst{}, runs: map[string]*run{}, helloAt: map[string]time.Time{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
 		recoveries:    map[string]*recovery{},
 	}, nil

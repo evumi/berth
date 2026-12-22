@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -140,8 +141,8 @@ func TestExternalPinsTheNode(t *testing.T) {
 			t.Fatalf("placed on %s", n)
 		}
 	}
-	// The node is gone: the deployment fails and says why, instead of moving the database.
-	if err := e.st.System().SetNodeStatus(context.Background(), "node3", core.NodeOffline, e.o.cfg.Now()); err != nil {
+	// The node is gone for good: the deployment fails and says why, instead of moving the database.
+	if err := e.st.System().SetNodeStatus(context.Background(), "node3", core.NodeOffline, e.o.cfg.Now().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	d := e.queue("svc_pg", nil)

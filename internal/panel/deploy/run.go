@@ -461,6 +461,9 @@ func (r *run) execute(ctx context.Context) error {
 	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
 		return err
 	}
+	if err := r.awaitNodes(ctx); err != nil {
+		return err
+	}
 	if err := r.predeploy(ctx); err != nil {
 		return err
 	}

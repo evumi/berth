@@ -383,6 +383,9 @@ func (o *Orchestrator) stopInstance(ctx context.Context, os store.OrgStore, i co
 // agentsrv.Hooks.OnHello.
 func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agentpb.Hello) {
 	defer o.Kick() // deployments may be waiting for a node
+	o.mu.Lock()
+	o.helloAt[node.ID] = o.cfg.Now()
+	o.mu.Unlock()
 	o.cancelFailover(node.ID)
 	// First, and apart from the hello: a Redis primary promoted away from while the node was
 	// offline must stop answering as a primary before anything else reaches it.
