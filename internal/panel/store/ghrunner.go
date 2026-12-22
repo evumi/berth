@@ -33,6 +33,8 @@ type RunnerJobUpdate struct {
 	MachineID       *string
 	LeaseID         *string
 	ContainerID     *string
+	IsForkPR        *bool
+	IsPR            *bool
 	Error           *string
 	StartedAt       *time.Time
 	FinishedAt      *time.Time

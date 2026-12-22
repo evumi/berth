@@ -586,6 +586,12 @@ func (o *orgStore) UpdateRunnerJobState(_ context.Context, id string, upd store.
 	if upd.ContainerID != nil {
 		j.ContainerID = *upd.ContainerID
 	}
+	if upd.IsForkPR != nil {
+		j.IsForkPR = *upd.IsForkPR
+	}
+	if upd.IsPR != nil {
+		j.IsPR = *upd.IsPR
+	}
 	if upd.Error != nil {
 		j.Error = *upd.Error
 	}

@@ -272,6 +272,14 @@ func (o *orgStore) UpdateRunnerJobState(ctx context.Context, id string, upd stor
 		sets = append(sets, "container_id = ?")
 		args = append(args, *upd.ContainerID)
 	}
+	if upd.IsForkPR != nil {
+		sets = append(sets, "is_fork_pr = ?")
+		args = append(args, b2i(*upd.IsForkPR))
+	}
+	if upd.IsPR != nil {
+		sets = append(sets, "is_pr = ?")
+		args = append(args, b2i(*upd.IsPR))
+	}
 	if upd.Error != nil {
 		sets = append(sets, "error = ?")
 		args = append(args, *upd.Error)

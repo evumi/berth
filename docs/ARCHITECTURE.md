@@ -7971,9 +7971,10 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`).
 - **Cost-first GitHub Actions runners (`internal/panel/ghrunner`):**
   - `internal/panel/github/webhook.go` dispatches `workflow_job` events to `ghrunner.Manager`.
-    Public repositories and fork pull requests are rejected by default (Hard Rule 7; public repos
-    with `allow_public_repos=true` still fail-closed verify `IsWorkflowRunFromFork` unless
-    `allow_fork_prs=true`).
+    Public repositories and fork pull requests are rejected by default (Hard Rule 7). If GitHub
+    cannot say whether a run comes from a fork, the job stays queued and unplaced, saying so, and
+    the reconciler and dispatcher ask again (at most once per job per reconcile pass) before
+    placing or rejecting it; meanwhile it counts as untrusted.
   - **Tier 1a (`static_free`, `sandbox`):** standard jobs run on free static `runner` nodes via
     `RunEphemeralRunner(mode="sandbox")`, strictly requiring gVisor (`runsc`) + `BERTH-SBX-FWD/IN`
     isolation, UID `1000:1000`, `CapDrop: ALL`, `Privileged: false`, no `docker.sock`, no host binds

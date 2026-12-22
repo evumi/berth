@@ -8,7 +8,6 @@ import (
 	"errors"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/github"
@@ -27,7 +26,7 @@ func runnerLease(name string) (string, bool) {
 
 // trustedJob reports whether job may get a writable cache and share a warm VM.
 func trustedJob(job *core.RunnerJob) bool {
-	return job.IsPrivate && !job.IsForkPR && !job.IsPR
+	return job.IsPrivate && !job.IsForkPR && !job.IsPR && job.Error != originUnverified
 }
 
 // runnerCleanup is what following a runner leaves to do outside schedMu.
@@ -71,7 +70,12 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 				return err
 			}
 		}
-		allowed := job != nil && job.Status != core.RunnerJobRejected
+		allowed := false
+		if job != nil {
+			if allowed, err = mayRun(ctx, os, job); err != nil {
+				return err
+			}
+		}
 		switch {
 		case !allowed:
 			if held {
@@ -100,9 +104,9 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 			// The runner has no job on record. The job ran on it, so the placement the job
 			// had is someone else's runner now and must not be released with it.
 			if job.LeaseID != "" {
-				if err := os.UpdateRunnerJobState(ctx, job.ID, placementUpdate(job.Status, &core.RunnerJob{
+				if err := move(ctx, os, job, job.Status, &core.RunnerJob{
 					ExecutionMode: job.ExecutionMode, StartedAt: job.StartedAt,
-				})); err != nil {
+				}); err != nil {
 					return err
 				}
 			}
@@ -153,14 +157,17 @@ func singleUse(ctx context.Context, tx store.Store, machineID string) error {
 	return tx.System().TransitionMachineState(ctx, inst.ID, inst.State, inst.State, store.MachineUpdate{ReusePolicy: &policy, BoundOrgID: &unbound})
 }
 
-// placementUpdate moves from's placement, and the start of its run, onto another job.
-func placementUpdate(status core.RunnerJobStatus, from *core.RunnerJob) store.RunnerJobUpdate {
+// move gives job the status, placement and start of the run that from has.
+func move(ctx context.Context, os store.OrgStore, job *core.RunnerJob, status core.RunnerJobStatus, from *core.RunnerJob) error {
 	mode, tier, node, machine, lease, container, started := from.ExecutionMode, from.TierUsed, from.NodeID, from.MachineID, from.LeaseID, from.ContainerID, from.StartedAt
-	noError := ""
-	return store.RunnerJobUpdate{
+	upd := store.RunnerJobUpdate{
 		Status: status, ExecutionMode: &mode, TierUsed: &tier, NodeID: &node, MachineID: &machine,
-		LeaseID: &lease, ContainerID: &container, StartedAt: &started, Error: &noError,
+		LeaseID: &lease, ContainerID: &container, StartedAt: &started,
 	}
+	if job.Error != originUnverified {
+		upd.Error = new(string)
+	}
+	return os.UpdateRunnerJobState(ctx, job.ID, upd)
 }
 
 // exchange gives job the placement of holder, whose runner it is on, and holder what job had.
@@ -169,17 +176,15 @@ func exchange(ctx context.Context, os store.OrgStore, job, holder *core.RunnerJo
 		if err := requeue(ctx, os, holder); err != nil {
 			return err
 		}
-	} else if err := os.UpdateRunnerJobState(ctx, holder.ID, placementUpdate(job.Status, job)); err != nil {
+	} else if err := move(ctx, os, holder, job.Status, job); err != nil {
 		return err
 	}
-	return os.UpdateRunnerJobState(ctx, job.ID, placementUpdate(holder.Status, holder))
+	return move(ctx, os, job, holder.Status, holder)
 }
 
 // requeue puts a job whose runner was taken back in the queue.
 func requeue(ctx context.Context, os store.OrgStore, job *core.RunnerJob) error {
-	return os.UpdateRunnerJobState(ctx, job.ID, placementUpdate(core.RunnerJobQueued, &core.RunnerJob{
-		ExecutionMode: job.ExecutionMode, StartedAt: time.Time{},
-	}))
+	return move(ctx, os, job, core.RunnerJobQueued, &core.RunnerJob{ExecutionMode: job.ExecutionMode})
 }
 
 // keyLock is a mutex per key that forgets keys nobody holds.

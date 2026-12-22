@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -92,6 +93,8 @@ type Manager struct {
 	// recording keeps a job's other webhooks behind the one still creating its record.
 	recording keyLock
 	placing   sync.Map // job IDs with a placement attempt under way
+	pass      atomic.Uint64
+	asked     sync.Map // job ID -> reconcile pass of its last origin lookup
 	wg        sync.WaitGroup
 }
 
@@ -242,33 +245,22 @@ func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.Workf
 	// Hard Rule 7 security gate: block public repos and fork PRs unless explicitly allowed,
 	// and always classify fork/PR origin so PR runs get read-only cache tokens and never reuse
 	// warm same_org_hourly VMs.
-	isFork, isPR := false, false
+	var origin github.WorkflowRunOrigin
 	var originErr error
 	if m.gh != nil {
-		if origClient, ok := m.gh.(interface {
-			WorkflowRunOrigin(ctx context.Context, installationID, repoID, runID int64) (github.WorkflowRunOrigin, error)
-		}); ok {
-			origin, err := origClient.WorkflowRunOrigin(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
-			originErr = err
-			isFork = origin.IsFork
-			isPR = origin.IsPR
-		} else {
-			forked, err := m.gh.IsWorkflowRunFromFork(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
-			originErr = err
-			isFork = forked
-		}
+		origin, originErr = m.runOrigin(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
 	}
-	if !ev.IsPrivate {
-		if !profile.AllowPublicRepos {
-			return m.recordRejected(ctx, os, profile, ev, isFork, "public repositories are disabled on this runner profile")
-		}
-		if !profile.AllowForkPRs {
-			if m.gh == nil || originErr != nil || isFork {
-				return m.recordRejected(ctx, os, profile, ev, true, "fork pull requests are disabled on this runner profile")
-			}
-		}
-	} else if !profile.AllowForkPRs && m.gh != nil && originErr == nil && isFork {
-		return m.recordRejected(ctx, os, profile, ev, true, "fork pull requests are disabled on this runner profile")
+	// With no GitHub client an origin can never be verified, so a public repository is
+	// only served if its forks are too.
+	fork := origin.IsFork && originErr == nil || m.gh == nil && !ev.IsPrivate
+	if reason := rejection(profile, ev.IsPrivate, fork); reason != "" {
+		return m.recordRejected(ctx, os, profile, ev, fork, reason)
+	}
+	isFork, isPR := origin.IsFork, origin.IsPR
+	held := ""
+	if originErr != nil {
+		isFork, isPR, held = false, false, originUnverified
+		m.log.Warn("cannot verify the origin of a runner job", "org", orgID, "gh_job", ev.JobID, "err", originErr)
 	}
 
 	job := &core.RunnerJob{
@@ -287,7 +279,11 @@ func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.Workf
 		Labels:               ev.Labels,
 		Status:               core.RunnerJobQueued,
 		ExecutionMode:        profile.ExecutionMode,
+		Error:                held,
 		QueuedAt:             m.now(),
+	}
+	if held != "" {
+		m.asked.Store(job.ID, m.pass.Load())
 	}
 	if err := os.CreateRunnerJob(ctx, job); err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -340,6 +336,9 @@ func (m *Manager) place(ctx context.Context, orgID, jobID string) error {
 	profile, err := m.st.Org(orgID).RunnerProfile(ctx, job.ProfileID)
 	if err != nil || !profile.Enabled {
 		return err
+	}
+	if job.Error == originUnverified && (m.gh == nil || !m.verifyOrigin(ctx, profile, job, false)) {
+		return nil
 	}
 	return m.scheduleJob(ctx, orgID, profile, job)
 }
@@ -641,6 +640,7 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 }
 
 func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
+	m.verifyBeforeFollow(ctx, orgID, ev)
 	m.schedMu.Lock()
 	after, err := m.followLocked(ctx, orgID, ev)
 	if err == nil {
@@ -665,6 +665,7 @@ func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.W
 }
 
 func (m *Manager) onJobCompleted(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
+	m.verifyBeforeFollow(ctx, orgID, ev)
 	var after runnerCleanup
 	err := m.finishJob(ctx, orgID, ev.Conclusion, func() (*core.RunnerJob, error) {
 		var err error
@@ -701,6 +702,7 @@ func (m *Manager) finish(ctx context.Context, orgID string, upd store.RunnerJobU
 	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, cur.ID, upd); err != nil {
 		return nil, err
 	}
+	m.asked.Delete(cur.ID)
 	return cur, nil
 }
 
@@ -970,6 +972,7 @@ func (m *Manager) dispatchQueuedJobs(ctx context.Context) {
 // ReconcileOnce checks active non-terminal jobs against GitHub to recover from missed webhooks
 // and re-dispatches queued jobs as capacity becomes available.
 func (m *Manager) ReconcileOnce(ctx context.Context) {
+	m.pass.Add(1)
 	active, err := m.st.System().ActiveRunnerJobs(ctx, 200)
 	if err != nil {
 		return
