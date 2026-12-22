@@ -73,6 +73,12 @@ var base64VLQTable = func() [128]int8 {
 
 // ParseSourceMap validates and decodes a Source Map v3 JSON payload.
 func ParseSourceMap(raw []byte) (*SourceMap, error) {
+	sourceMapDecodeSlots <- struct{}{}
+	defer func() { <-sourceMapDecodeSlots }()
+	return parseSourceMap(raw)
+}
+
+func parseSourceMap(raw []byte) (*SourceMap, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("source map is empty")
 	}

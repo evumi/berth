@@ -145,6 +145,7 @@ func upsertErrorEventsForTrace(ctx context.Context, tx *sql.Tx, orgID string, tb
 	type smKey struct{ svc, sha, dep, fp string }
 	smCache := map[smKey]*SourceMap{}
 	const maxBatchSourceMaps = 8
+	memo := SourceMapMemo{}
 	for _, ev := range events {
 		if ev.stacktrace != "" && (ev.commitSHA != "" || ev.deploymentID != "") {
 			rels := []string{ev.commitSHA, ev.deploymentID}
@@ -156,7 +157,7 @@ func upsertErrorEventsForTrace(ctx context.Context, tx *sql.Tx, orgID string, tb
 				if len(smCache) >= maxBatchSourceMaps {
 					return nil
 				}
-				sm := lookupSourceMapInTx(ctx, tx, ev.orgID, ev.serviceID, rels, fp)
+				sm := lookupSourceMapInTx(ctx, tx, ev.orgID, ev.serviceID, rels, fp, memo)
 				smCache[k] = sm
 				return sm
 			}); n > 0 {

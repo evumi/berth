@@ -509,12 +509,14 @@ func (m *Manager) IngestSentryPayload(ctx context.Context, projectNum int64, aut
 	now := m.now()
 	// Share one bounded Source Map cache across all events in this envelope to cap RAM & CPU.
 	envelopeMaps := map[string]*otelstore.SourceMap{}
+	// Different frame paths can name one stored map; the memo makes that one decode.
+	mapCtx := otelstore.WithSourceMapMemo(ctx)
 	var converted []otelstore.ExternalErrorInput
 	for _, ev := range events {
 		if len(converted) >= MaxSentryEventsPerEnvelope {
 			break
 		}
-		ext, ok := m.convertSentryEvent(ctx, org.ID, org.Slug, svc, env, liveDepID, liveSHA, liveDepAt, ev, now, envelopeMaps)
+		ext, ok := m.convertSentryEvent(mapCtx, org.ID, org.Slug, svc, env, liveDepID, liveSHA, liveDepAt, ev, now, envelopeMaps)
 		if ok {
 			converted = append(converted, ext)
 		}

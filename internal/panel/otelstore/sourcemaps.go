@@ -181,9 +181,10 @@ func (s *Store) PutSourceMap(ctx context.Context, orgID, orgSlug, serviceID, rel
 	}
 
 	var existingID string
+	var existingMS int64
 	err = db.QueryRowContext(ctx,
-		`SELECT id FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND release = ? AND file_path = ?`,
-		orgID, serviceID, release, normPath).Scan(&existingID)
+		`SELECT id, created_at_ms FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND release = ? AND file_path = ?`,
+		orgID, serviceID, release, normPath).Scan(&existingID, &existingMS)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -203,7 +204,8 @@ func (s *Store) PutSourceMap(ctx context.Context, orgID, orgSlug, serviceID, rel
 	if id == "" {
 		id = ids.New("smap_")
 	}
-	tsMs := now.UTC().UnixMilli()
+	// created_at_ms is part of the parsed-map cache key.
+	tsMs := max(now.UTC().UnixMilli(), existingMS+1)
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO error_sourcemaps (id, org_id, service_id, release, deployment_id, file_path, size_bytes, map_gzip, uploaded_by, created_at_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -217,6 +219,7 @@ func (s *Store) PutSourceMap(ctx context.Context, orgID, orgSlug, serviceID, rel
 	); err != nil {
 		return nil, err
 	}
+	sourceMaps.drop(orgID, id)
 	return &core.OTelSourceMapMeta{
 		ID:           id,
 		ServiceID:    serviceID,
@@ -310,11 +313,13 @@ func (s *Store) DeleteSourceMap(ctx context.Context, orgID, orgSlug, serviceID, 
 	if n == 0 {
 		return core.ErrNotFound
 	}
+	sourceMaps.drop(orgID, id)
 	return nil
 }
 
 // LookupSourceMap loads and parses the best matching SourceMap for serviceID across candidate
 // releases (in priority order). Matches exact normalized file_path first, then basename fallback.
+// The returned map is shared: callers must not modify it.
 func (s *Store) LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID string, releases []string, filePath string) (*SourceMap, error) {
 	normPath := NormalizeSourceMapPath(filePath)
 	if normPath == "" || serviceID == "" {
@@ -339,92 +344,91 @@ func (s *Store) LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID s
 		return nil, nil
 	}
 
-	// Read map_gzip under RLock, then release the lock BEFORE gunzip + VLQ decoding.
-	var gzBytes []byte
+	// Resolve under RLock and release it BEFORE gunzip + VLQ decoding.
+	var (
+		db  *sql.DB
+		key sourceMapKey
+		ok  bool
+	)
 	func() {
 		h.writeMu.RLock()
 		defer h.writeMu.RUnlock()
 
-		db, derr := h.getTracesDB(ctx, false, s.now())
+		var derr error
+		db, derr = h.getTracesDB(ctx, false, s.now())
 		if derr != nil || db == nil || !hasSourceMapSchema(ctx, db) {
 			return
 		}
-		for _, rel := range cleanReleases {
-			if qerr := db.QueryRowContext(ctx,
-				`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND file_path = ? ORDER BY created_at_ms DESC LIMIT 1`,
-				orgID, serviceID, rel, rel, normPath).Scan(&gzBytes); qerr == nil && len(gzBytes) > 0 {
-				return
-			}
-		}
-		// Basename fallback within matching releases (handles CDN/subpath prefixes like /_next/static/chunks/app.js).
-		base := path.Base(normPath)
-		if base != "" && base != "." && base != "/" {
-			suffix := "%/" + escapeLike(base)
-			for _, rel := range cleanReleases {
-				if qerr := db.QueryRowContext(ctx,
-					`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ? ESCAPE '\') ORDER BY created_at_ms DESC LIMIT 1`,
-					orgID, serviceID, rel, rel, "/"+base, suffix).Scan(&gzBytes); qerr == nil && len(gzBytes) > 0 {
-					return
-				}
-			}
-		}
+		key, ok = resolveSourceMap(ctx, db, orgID, serviceID, cleanReleases, normPath)
 	}()
-	if len(gzBytes) == 0 {
+	if !ok {
 		return nil, nil
 	}
-	sm, perr := gunzipAndParseSourceMap(gzBytes)
-	if perr != nil {
-		return nil, perr
-	}
-	sm.SourcesContent = nil
-	return sm, nil
+	memo, _ := ctx.Value(sourceMapMemoContextKey{}).(SourceMapMemo)
+	return loadSourceMap(ctx, readLocked{h: h, db: db}, key, memo)
 }
 
-// lookupSourceMapInTx resolves a SourceMap inside an active traces.db transaction (used by OTLP
-// trace error extraction). Returns nil when error_sourcemaps does not exist or has no match.
-func lookupSourceMapInTx(ctx context.Context, tx *sql.Tx, orgID, serviceID string, releases []string, filePath string) *SourceMap {
-	normPath := NormalizeSourceMapPath(filePath)
-	if normPath == "" || serviceID == "" {
-		return nil
-	}
-	var gzBytes []byte
+// readLocked runs one row query under the org's read lock.
+type readLocked struct {
+	h  *orgHandle
+	db *sql.DB
+}
+
+func (r readLocked) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	r.h.writeMu.RLock()
+	defer r.h.writeMu.RUnlock()
+	return r.db.QueryRowContext(ctx, query, args...)
+}
+
+// resolveSourceMap picks the stored row for normPath without reading its blob.
+func resolveSourceMap(ctx context.Context, q rowQuerier, orgID, serviceID string, releases []string, normPath string) (sourceMapKey, bool) {
+	key := sourceMapKey{orgID: orgID}
 	for _, rel := range releases {
 		rel = strings.TrimSpace(rel)
 		if rel == "" {
 			continue
 		}
-		err := tx.QueryRowContext(ctx,
-			`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND file_path = ? ORDER BY created_at_ms DESC LIMIT 1`,
-			orgID, serviceID, rel, rel, normPath).Scan(&gzBytes)
-		if err == nil && len(gzBytes) > 0 {
-			sm, _ := gunzipAndParseSourceMap(gzBytes)
-			if sm != nil {
-				sm.SourcesContent = nil
-			}
-			return sm
+		err := q.QueryRowContext(ctx,
+			`SELECT id, created_at_ms FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND file_path = ? ORDER BY created_at_ms DESC LIMIT 1`,
+			orgID, serviceID, rel, rel, normPath).Scan(&key.rowID, &key.createdMS)
+		if err == nil {
+			return key, true
 		}
 	}
+	// Basename fallback within matching releases (handles CDN/subpath prefixes like /_next/static/chunks/app.js).
 	base := path.Base(normPath)
-	if base != "" && base != "." && base != "/" {
-		suffix := "%/" + escapeLike(base)
-		for _, rel := range releases {
-			rel = strings.TrimSpace(rel)
-			if rel == "" {
-				continue
-			}
-			err := tx.QueryRowContext(ctx,
-				`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ? ESCAPE '\') ORDER BY created_at_ms DESC LIMIT 1`,
-				orgID, serviceID, rel, rel, "/"+base, suffix).Scan(&gzBytes)
-			if err == nil && len(gzBytes) > 0 {
-				sm, _ := gunzipAndParseSourceMap(gzBytes)
-				if sm != nil {
-					sm.SourcesContent = nil
-				}
-				return sm
-			}
+	if base == "" || base == "." || base == "/" {
+		return key, false
+	}
+	suffix := "%/" + escapeLike(base)
+	for _, rel := range releases {
+		rel = strings.TrimSpace(rel)
+		if rel == "" {
+			continue
+		}
+		err := q.QueryRowContext(ctx,
+			`SELECT id, created_at_ms FROM error_sourcemaps WHERE org_id = ? AND service_id = ? AND (release = ? OR deployment_id = ?) AND (file_path = ? OR file_path LIKE ? ESCAPE '\') ORDER BY created_at_ms DESC LIMIT 1`,
+			orgID, serviceID, rel, rel, "/"+base, suffix).Scan(&key.rowID, &key.createdMS)
+		if err == nil {
+			return key, true
 		}
 	}
-	return nil
+	return key, false
+}
+
+// lookupSourceMapInTx resolves a SourceMap inside an active traces.db transaction (used by OTLP
+// trace error extraction). Returns nil when error_sourcemaps does not exist or has no match.
+func lookupSourceMapInTx(ctx context.Context, tx *sql.Tx, orgID, serviceID string, releases []string, filePath string, memo SourceMapMemo) *SourceMap {
+	normPath := NormalizeSourceMapPath(filePath)
+	if normPath == "" || serviceID == "" {
+		return nil
+	}
+	key, ok := resolveSourceMap(ctx, tx, orgID, serviceID, releases, normPath)
+	if !ok {
+		return nil
+	}
+	sm, _ := loadSourceMap(ctx, tx, key, memo)
+	return sm
 }
 
 type rowQuerier interface {
@@ -462,6 +466,8 @@ func deleteOldestSourceMaps(ctx context.Context, db *sql.DB, limit int) (int64, 
 }
 
 func gunzipAndParseSourceMap(gzBytes []byte) (*SourceMap, error) {
+	sourceMapDecodeSlots <- struct{}{}
+	defer func() { <-sourceMapDecodeSlots }()
 	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
 	if err != nil {
 		return nil, err
@@ -474,5 +480,9 @@ func gunzipAndParseSourceMap(gzBytes []byte) (*SourceMap, error) {
 	if len(raw) > MaxSourceMapRawBytes {
 		return nil, errors.New("decompressed source map exceeds limit")
 	}
-	return ParseSourceMap(raw)
+	sm, err := parseSourceMap(raw)
+	if sm != nil {
+		sm.SourcesContent = nil // never symbolicated from, and too large to keep
+	}
+	return sm, err
 }
