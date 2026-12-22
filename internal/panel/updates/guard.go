@@ -139,7 +139,19 @@ func StartGuard(dataDir, version string, log *slog.Logger) (*Guard, error) {
 		// The old binary runs although the swap was prepared: the swap never happened (a crash
 		// or restart in between) or someone put a binary back by hand.
 		restoreAgents(&p, log)
-		g.finish(Result{From: p.From, To: p.To, RolledBack: true, Error: "the update was interrupted before the new version started"})
+		msg := "the update was interrupted before the new version started"
+		// The new version did start: this is a rollback that was stopped after the binary, so the
+		// database may still hold its migrations. Not after a trial that ended healthy, whose
+		// database has newer data than the backup.
+		if r := LastResult(dataDir); p.Attempts > 0 && version == p.From && p.DBBackup != "" && p.DBPath != "" &&
+			(r == nil || !r.OK || r.To != p.To || r.At.Before(p.StartedAt)) {
+			msg = "the new version failed and its rollback was interrupted; the previous version and database were restored"
+			if err := restoreDB(p.DBBackup, p.DBPath); err != nil {
+				msg = "the rollback was interrupted and restoring the database from " + p.DBBackup + " failed: " + err.Error()
+				log.Error("update: restore database", "err", err)
+			}
+		}
+		g.finish(Result{From: p.From, To: p.To, RolledBack: true, Error: msg})
 		log.Warn("update: interrupted update discarded", "from", p.From, "to", p.To, "running", version)
 		return g, nil
 	}

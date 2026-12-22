@@ -162,6 +162,42 @@ func TestGuardInterruptedSwap(t *testing.T) {
 	}
 }
 
+// A rollback killed after it put the old binary back, before or during the database restore:
+// the old binary must not run on what the new version migrated.
+func TestGuardInterruptedRollback(t *testing.T) {
+	f := newGuardFixture(t)
+	if g, err := StartGuard(f.data, "v0.0.2", quiet); err != nil || !g.Trial() {
+		t.Fatalf("trial: %v", err)
+	}
+	os.WriteFile(f.exe, []byte("panel v0.0.1"), 0o755)
+	g, err := StartGuard(f.data, "v0.0.1", quiet)
+	if err != nil || g.Trial() {
+		t.Fatalf("%v %v", g.Trial(), err)
+	}
+	f.assertRolledBack(t)
+	if r := LastResult(f.data); r == nil || r.OK || !r.RolledBack {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// pending.json that outlived a successful trial is no reason to go back to the old data.
+func TestGuardKeepsDatabaseAfterHealthyUpdate(t *testing.T) {
+	f := newGuardFixture(t)
+	g, err := StartGuard(f.data, "v0.0.2", quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := read(t, pendingPath(f.data))
+	g.Healthy()
+	os.WriteFile(pendingPath(f.data), []byte(left), 0o600)
+	if _, err := StartGuard(f.data, "v0.0.1", quiet); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, f.db); got != "db after v0.0.2 migrations" {
+		t.Errorf("db = %q", got)
+	}
+}
+
 func TestGuardNothingPending(t *testing.T) {
 	g, err := StartGuard(t.TempDir(), "v0.0.1", quiet)
 	if err != nil || g.Trial() || g.Healthy() || g.WaitHealthy(context.Background()) {

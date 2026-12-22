@@ -4784,7 +4784,9 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   agent binaries, marks `pending.json` `rolled_back` and exits, so the supervisor starts the old
   panel, which records the failed result (shown in the UI; that version is not retried
   automatically). An old binary that starts with a `pending.json` for another version (the swap
-  never happened) discards it and restores the agents.
+  never happened) discards it and restores the agents. When that `pending.json` shows the new
+  version had started and never became healthy (a rollback killed after the binary went back),
+  the old panel also restores the database backup.
 - **Agent rollout**: after a healthy panel upgrade (and on `POST /updates/agents`), the panel
   sends `UpdateAgent{version, sha256, url, builder_sha256, builder_url}` to connected agents whose
   Hello says `self_update` (field 21; `arch` field 20; `builder_version` field 450). The URLs are
