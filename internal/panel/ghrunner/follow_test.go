@@ -473,7 +473,7 @@ func newStaticEnv(t *testing.T) *staticEnv {
 	agent := &heldAgent{runners: map[string]chan int32{}, jobIDs: map[string]string{}, over: make(chan struct{})}
 	gh := originGH{fakeGH: fgh, origins: map[int64]github.WorkflowRunOrigin{}}
 	rm, err := ghrunner.New(ghrunner.Config{
-		Store: db, GitHub: gh, Agents: agent, Machines: mm, Cache: cache, Scheduler: scheduler.New(db.System(), nil),
+		Store: db, GitHub: gh, Agents: agent, Machines: mm, Cache: cache, Scheduler: schedulerFor(db),
 		Now: func() time.Time { return *clock.Load() },
 	})
 	if err != nil {
@@ -507,8 +507,20 @@ func (e *staticEnv) start(id int64) string {
 		e.t.Fatalf("job %d not placed: %+v", id, j)
 	}
 	e.gh.mu.Lock()
-	defer e.gh.mu.Unlock()
-	return e.gh.names[len(e.gh.names)-1]
+	name := e.gh.names[len(e.gh.names)-1]
+	e.gh.mu.Unlock()
+	// The container starts in the background.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		e.agent.mu.Lock()
+		running := e.agent.jobIDs[name] != ""
+		e.agent.mu.Unlock()
+		if running {
+			return name
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("no container for job %d", id)
+		}
+	}
 }
 
 func (e *staticEnv) exit(runner string, code int32) { e.agent.channel(runner, "") <- code }
@@ -614,3 +626,5 @@ func TestConcurrentReportsOfSwappedRunners(t *testing.T) {
 		}
 	}
 }
+
+func schedulerFor(db *sqlite.DB) *scheduler.Scheduler { return scheduler.New(db.System(), nil) }

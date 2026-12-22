@@ -292,3 +292,25 @@ func TestNodeAndJoinTokenComputeExtensions(t *testing.T) {
 		t.Fatalf("SetNodeCompute did not persist: %+v", got)
 	}
 }
+
+// A finished job is history: nothing that was still working on it may change it.
+func TestFinishedRunnerJobNeverChanges(t *testing.T) {
+	db := openTest(t)
+	ctx := context.Background()
+	must(t, db.System().CreateUser(ctx, &core.User{ID: "usr_1", Email: "a@example.com", PasswordHash: "x"}))
+	must(t, db.System().CreateOrg(ctx, &core.Org{ID: "org_a", Name: "A", Slug: "orga01"}, "usr_1", &core.OrgKey{OrgID: "org_a", KEKVersion: 1, WrappedDEK: []byte("k")}))
+	os := db.Org("org_a")
+	job := &core.RunnerJob{ProfileID: "p", GitHubInstallationID: 1, GitHubRepoID: 2, GitHubRepoFullName: "acme/app",
+		GitHubRunID: 3, GitHubJobID: 4, Status: core.RunnerJobQueued, ExecutionMode: core.RunnerModeAuto}
+	must(t, os.CreateRunnerJob(ctx, job))
+	for _, final := range []core.RunnerJobStatus{core.RunnerJobCompleted, core.RunnerJobFailed, core.RunnerJobCancelled, core.RunnerJobRejected} {
+		job.ID, job.GitHubJobID, job.Status = "rjb_"+string(final), job.GitHubJobID+1, final
+		must(t, os.CreateRunnerJob(ctx, job))
+		lease := "mls_late"
+		err := os.UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, LeaseID: &lease})
+		got, gerr := os.RunnerJob(ctx, job.ID)
+		if !errors.Is(err, core.ErrConflict) || gerr != nil || got.Status != final || got.LeaseID != "" {
+			t.Fatalf("%s: err = %v, job = %+v", final, err, got)
+		}
+	}
+}

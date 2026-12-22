@@ -3,6 +3,7 @@ package memstore
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -562,6 +563,9 @@ func (o *orgStore) UpdateRunnerJobState(_ context.Context, id string, upd store.
 	j, ok := o.s.mt().jobs[id]
 	if !ok || j.OrgID != o.org {
 		return notFound("runner job", id)
+	}
+	if j.Status.IsTerminal() {
+		return fmt.Errorf("runner job %s is finished: %w", id, core.ErrConflict)
 	}
 	j.Status = upd.Status
 	if upd.ExecutionMode != nil {

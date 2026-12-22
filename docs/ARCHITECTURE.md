@@ -7997,6 +7997,9 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     untrusted job (fork, PR or public repo) makes the VM it took single-use. A job's cache token
     belongs to the runner it was made for and does not move. Reconciliation of missed webhooks
     cannot see which runner GitHub used.
+  - **One placement per job:** the webhook, the dispatcher and the reconciler make one attempt
+    per job at a time, from the job as it is now. A runner made for a job that ended or got one
+    meanwhile is given up, and finished job rows are never updated again.
   - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
     (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
     enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,

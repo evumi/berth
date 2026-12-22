@@ -289,8 +289,19 @@ func (o *orgStore) UpdateRunnerJobState(ctx context.Context, id string, upd stor
 		args = append(args, *upd.BillableSeconds)
 	}
 	args = append(args, o.OrgID(), id)
-	res, err := o.d.q.ExecContext(ctx, `UPDATE runner_jobs SET `+strings.Join(sets, ", ")+` WHERE org_id = ? AND id = ?`, args...)
-	return affected(res, err, "runner job")
+	// A finished job is history: only active rows change.
+	res, err := o.d.q.ExecContext(ctx, `UPDATE runner_jobs SET `+strings.Join(sets, ", ")+
+		` WHERE org_id = ? AND id = ? AND status IN ('queued', 'provisioning', 'running')`, args...)
+	if err != nil {
+		return mapErr(err, "runner job")
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	if _, err := o.RunnerJob(ctx, id); err != nil {
+		return err
+	}
+	return fmt.Errorf("runner job %s is finished: %w", id, core.ErrConflict)
 }
 
 // ---------- Cross-org system lookups for webhooks, callbacks & reconciler ----------

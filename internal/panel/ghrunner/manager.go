@@ -91,6 +91,7 @@ type Manager struct {
 	schedMu sync.Mutex
 	// recording keeps a job's other webhooks behind the one still creating its record.
 	recording keyLock
+	placing   sync.Map // job IDs with a placement attempt under way
 	wg        sync.WaitGroup
 }
 
@@ -295,7 +296,7 @@ func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.Workf
 		return err
 	}
 	recorded()
-	return m.scheduleJob(ctx, orgID, profile, job)
+	return m.place(ctx, orgID, job.ID)
 }
 
 func (m *Manager) recordRejected(ctx context.Context, os store.OrgStore, profile *core.RunnerProfile, ev github.WorkflowJobEvent, isFork bool, reason string) error {
@@ -324,6 +325,49 @@ func (m *Manager) recordRejected(ctx context.Context, os store.OrgStore, profile
 	return nil
 }
 
+// place makes one attempt to give a queued job a runner. The webhook, the dispatcher and
+// the reconciler all get here, so only one attempt per job runs at a time and it starts
+// from the job as it is now.
+func (m *Manager) place(ctx context.Context, orgID, jobID string) error {
+	if _, busy := m.placing.LoadOrStore(jobID, true); busy {
+		return nil
+	}
+	defer m.placing.Delete(jobID)
+	job, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
+	if err != nil || !unplaced(job) {
+		return err
+	}
+	profile, err := m.st.Org(orgID).RunnerProfile(ctx, job.ProfileID)
+	if err != nil || !profile.Enabled {
+		return err
+	}
+	return m.scheduleJob(ctx, orgID, profile, job)
+}
+
+func unplaced(job *core.RunnerJob) bool {
+	return job.Status == core.RunnerJobQueued && job.NodeID == "" && job.MachineID == "" && job.LeaseID == ""
+}
+
+// assign writes upd to a job that is still queued and unplaced. Otherwise the job ended or
+// got a runner meanwhile, and the caller gives up what it made for it.
+func (m *Manager) assign(ctx context.Context, orgID, jobID string, upd store.RunnerJobUpdate) (bool, error) {
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+	job, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
+	if err != nil || !unplaced(job) {
+		return false, err
+	}
+	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, jobID, upd); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// wait records why a queued job has no runner yet.
+func (m *Manager) wait(ctx context.Context, orgID, jobID, why string) {
+	_, _ = m.assign(ctx, orgID, jobID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &why})
+}
+
 // scheduleJob executes Berth's cost-first 3-tier placement ladder:
 //  1. Tier 1a: free static/cluster node with gVisor sandbox (non-Docker jobs, 1-3s startup, $0)
 //  2. Tier 1b: free dedicated CI-only static host (full Docker/Compose jobs, $0)
@@ -345,7 +389,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 			if err != nil {
 				msg = "static sandbox runner dispatch failed: " + err.Error()
 			}
-			_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
+			m.wait(ctx, orgID, job.ID, msg)
 			return nil
 		}
 	}
@@ -363,7 +407,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 			if err != nil {
 				msg = "dedicated CI runner dispatch failed: " + err.Error()
 			}
-			_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
+			m.wait(ctx, orgID, job.ID, msg)
 			return nil
 		}
 	}
@@ -371,7 +415,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 	// Tier 2: elastic cloud VM via unified machines.Manager (tries warm same_org_hourly VM first!).
 	if m.machines == nil {
 		msg := "no static runner capacity and elastic cloud pools are not configured"
-		_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg})
+		_, _ = m.assign(ctx, orgID, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg})
 		return nil
 	}
 
@@ -391,7 +435,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 	if err != nil {
 		// Tier 3: respect Kill Switch / budget / capacity caps without crashing webhook processing.
 		msg := "waiting for runner capacity: " + err.Error()
-		_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
+		m.wait(ctx, orgID, job.ID, msg)
 		return nil
 	}
 
@@ -401,24 +445,24 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 		tier = "hourly_reuse"
 	}
 	emptyErr := ""
-	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
+	ok, err := m.assign(ctx, orgID, job.ID, store.RunnerJobUpdate{
 		Status:        core.RunnerJobProvisioning,
 		ExecutionMode: &mode,
 		TierUsed:      &tier,
 		MachineID:     &acq.Machine.ID,
 		LeaseID:       &acq.Lease.ID,
 		Error:         &emptyErr,
-	}); err != nil {
-		// Clean up the acquired VM/lease if persisting the job assignment failed.
+	})
+	if !ok {
+		// The job ended or got a runner while the VM was being made.
 		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		_ = m.machines.Release(relCtx, acq.Lease.ID, acq.Machine.ID, "assign_failed", false)
 		if !acq.Reused {
 			_ = m.machines.DeleteMachine(relCtx, acq.Machine.ID)
 		}
-		return err
 	}
-	return nil
+	return err
 }
 
 func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profile *core.RunnerProfile, job *core.RunnerJob, arch string, dedicatedCI bool) (bool, error) {
@@ -502,7 +546,7 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 	}
 	started := m.now()
 	emptyErr := ""
-	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
+	ok, err := m.assign(ctx, orgID, job.ID, store.RunnerJobUpdate{
 		Status:        core.RunnerJobRunning,
 		ExecutionMode: &execMode,
 		TierUsed:      &tier,
@@ -510,9 +554,11 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 		LeaseID:       &lease.ID,
 		StartedAt:     &started,
 		Error:         &emptyErr,
-	}); err != nil {
+	})
+	if !ok {
 		_ = m.st.System().ReleaseMachineLease(ctx, lease.ID, "dispatch_failed", m.now())
-		return false, err
+		// A job that ended needs no other tier either.
+		return err == nil, err
 	}
 
 	cacheURL, cacheTok := m.mintCacheCredentials(profile, job)
@@ -540,6 +586,12 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 		defer m.wg.Done()
 		runCtx, cancel := context.WithTimeout(context.Background(), ttl)
 		defer cancel()
+		// Cancelled between recording the placement and here: a stop command would have
+		// found no container yet.
+		if _, err := m.st.Org(orgID).RunnerJobByLease(runCtx, leaseID); errors.Is(err, core.ErrNotFound) {
+			m.releaseIfHeld(runCtx, leaseID, "cancelled", false)
+			return
+		}
 		res, sendErr := m.agents.Send(runCtx, nodeID, cmd)
 		upd := store.RunnerJobUpdate{Status: core.RunnerJobCompleted}
 		outcome := "completed"
@@ -908,16 +960,10 @@ func (m *Manager) dispatchQueuedJobs(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	for i := range active {
-		j := active[i]
-		if j.Status != core.RunnerJobQueued || j.MachineID != "" || j.NodeID != "" {
-			continue
+	for _, j := range active {
+		if unplaced(&j) {
+			_ = m.place(ctx, j.OrgID, j.ID)
 		}
-		prof, err := m.st.Org(j.OrgID).RunnerProfile(ctx, j.ProfileID)
-		if err != nil || !prof.Enabled {
-			continue
-		}
-		_ = m.scheduleJob(ctx, j.OrgID, prof, &j)
 	}
 }
 
@@ -939,10 +985,8 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 				continue
 			}
 		}
-		if j.Status == core.RunnerJobQueued && j.MachineID == "" && j.NodeID == "" {
-			if prof, err := m.st.Org(j.OrgID).RunnerProfile(ctx, j.ProfileID); err == nil && prof.Enabled {
-				_ = m.scheduleJob(ctx, j.OrgID, prof, &j)
-			}
+		if unplaced(&j) {
+			_ = m.place(ctx, j.OrgID, j.ID)
 		}
 	}
 }
