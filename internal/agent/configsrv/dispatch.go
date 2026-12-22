@@ -433,7 +433,7 @@ func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string,
 	defer cancel()
 	if res.Unreachable {
 		// No instance took the connection (starting, stopping): not an attempt.
-		if err := queues.Release(settleCtx, ex, d.Def, now, releaseDelay, "no instance accepted the connection", ids...); err != nil {
+		if err := queues.Release(settleCtx, ex, d.Def, now, releaseDelay, "no instance accepted the connection", leases...); err != nil {
 			s.cfg.Log.Debug("queue release", "queue", d.Name, "err", err)
 		}
 		s.invalidateBackends(q.env, d.consumer)

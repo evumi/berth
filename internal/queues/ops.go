@@ -338,12 +338,12 @@ func Fail(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, delay
 }
 
 // Release gives back in-flight messages that never reached a consumer; the attempt does not
-// count.
-func Release(ctx context.Context, ex Execer, d Def, now time.Time, delay time.Duration, reason string, ids ...string) error {
-	if len(ids) == 0 {
+// count. A lease that ran out and was claimed again is left to its new holder.
+func Release(ctx context.Context, ex Execer, d Def, now time.Time, delay time.Duration, reason string, leases ...string) error {
+	if len(leases) == 0 {
 		return nil
 	}
-	_, err := durableOneScript(ctx, ex, callScript(scRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, ids...)...))
+	_, err := durableOneScript(ctx, ex, callScript(scRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, leases...)...))
 	return err
 }
 

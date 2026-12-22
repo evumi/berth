@@ -334,6 +334,25 @@ func TestVisibilityTimeoutAndRestart(t *testing.T) {
 	if len(cl) != 1 || cl[0].Attempt != 1 {
 		t.Fatalf("release counted as an attempt: %+v", cl)
 	}
+	if _, err := Ack(ctx, c, d, now.Add(45*time.Second), Outcome{Result: "ok"}, cl[0].Lease()); err != nil {
+		t.Fatal(err)
+	}
+	// A late release leaves the message to whoever claimed it since.
+	publish(t, c, d, now, `3`, 0, "")
+	first := claim(t, c, d, now.Add(50*time.Second), 1, 10*time.Second, 0)
+	second := claim(t, c, d, now.Add(60*time.Second), 1, 10*time.Second, 0)
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("claims: %+v %+v", first, second)
+	}
+	if err := Release(ctx, c, d, now.Add(61*time.Second), 0, "no instance answered", first[0].Lease()); err != nil {
+		t.Fatal(err)
+	}
+	if cl := claim(t, c, d, now.Add(62*time.Second), 1, 10*time.Second, 0); len(cl) != 0 {
+		t.Fatalf("a late release gave away a held message: %+v", cl)
+	}
+	if n, err := Ack(ctx, c, d, now.Add(63*time.Second), Outcome{Result: "ok"}, second[0].Lease()); err != nil || n != 1 {
+		t.Fatalf("the holder could not settle: %d %v", n, err)
+	}
 }
 
 func TestConcurrencyAndBudget(t *testing.T) {

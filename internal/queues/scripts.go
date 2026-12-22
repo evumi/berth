@@ -297,14 +297,16 @@ return {retried, deadn}
 `
 
 // scriptRelease gives back in-flight messages that never reached a consumer (no instance
-// answered the connection): the attempt does not count. ARGV: now, delay, error, then ids.
+// answered the connection): the attempt does not count. ARGV: now, delay, error, then leases.
 const scriptRelease = `#!lua flags=allow-oom
+` + luaLib + `
 local b = KEYS[1]
 local now = tonumber(ARGV[1])
 local n = 0
 for i = 4, #ARGV do
-  local id = ARGV[i]
-  if redis.call("ZREM", b .. "inflight", id) == 1 then
+  local id = inflight(b, ARGV[i])
+  if id then
+    redis.call("ZREM", b .. "inflight", id)
     local m = b .. "m:" .. id
     if redis.call("EXISTS", m) == 1 then
       redis.call("HINCRBY", m, "a", -1)
