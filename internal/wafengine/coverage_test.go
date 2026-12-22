@@ -91,6 +91,18 @@ func TestCRSBlocksClassicProbes(t *testing.T) {
 	})
 }
 
+// Coraza's SecRxPreFilter (3.8.1) lets these through: for a pattern like s(?:\d+elect|leep) it
+// looks for "select" or "sleep" first and skips s1elect. An engine option that is meant to save
+// work only has to keep this table blocked.
+func TestCRSBlocksWhatALiteralFilterWouldSkip(t *testing.T) {
+	e, p := coverageEngine(t, false)
+	runProbes(t, e, p, []probe{
+		{name: "PHP setting (933120)", uri: "/?v=" + url.QueryEscape("yac.enable=1"), want: "block"},
+		{name: "PHP number overflow (942220)", uri: "/?v=2.2250738585072011e-308", want: "block"},
+		{name: "session fixation (943120)", uri: "/?cfsid=123", want: "block"},
+	})
+}
+
 // Legitimate traffic that must keep passing, with api_compat off as well as on.
 func TestCRSAllowsOrdinaryTraffic(t *testing.T) {
 	for _, compat := range []bool{false, true} {
