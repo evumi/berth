@@ -208,6 +208,9 @@ func (r *Runner) exec(ctx context.Context, id string, argv, env []string) ([]byt
 	return out.Bytes(), nil
 }
 func csvResult(raw []byte, delimiter rune) (*Result, error) {
+	if first, err := csv.NewReader(bytes.NewReader(raw)).Read(); err == nil && len(first) == 1 {
+		raw = quoteBlankLines(raw)
+	}
 	r := csv.NewReader(bytes.NewReader(raw))
 	r.Comma = delimiter
 	rows, err := r.ReadAll()
@@ -220,6 +223,26 @@ func csvResult(raw []byte, delimiter rune) (*Result, error) {
 		out.Rows = rows[1:]
 	}
 	return out, nil
+}
+
+// quoteBlankLines turns each empty record of a one-column CSV into "". The reader skips
+// blank lines, which would drop every NULL and empty value; with several columns an
+// empty record cannot occur, so only this case needs it.
+func quoteBlankLines(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inQuote, lineStart := false, true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inQuote && lineStart && (c == '\n' || (c == '\r' && i+1 < len(raw) && raw[i+1] == '\n')) {
+			out = append(out, '"', '"')
+		}
+		if c == '"' {
+			inQuote = !inQuote
+		}
+		lineStart = !inQuote && c == '\n'
+		out = append(out, c)
+	}
+	return out
 }
 func tsvResult(raw []byte) (*Result, error) {
 	out := &Result{Columns: []string{}, Rows: [][]string{}}
