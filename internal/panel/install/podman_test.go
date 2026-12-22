@@ -407,3 +407,25 @@ func TestGVisorPodman(t *testing.T) {
 		})
 	}
 }
+
+// Running the installer again on an ingress node (a repair, an upgrade) replaces Traefik only once
+// the new image is here: a registry that does not answer must not take the node's sites down.
+func TestFailedTraefikPullKeepsTheRunningOne(t *testing.T) {
+	h := newPodmanHost(t)
+	h.stub("docker", `echo "docker $*" >>"$CALLS"; case "$1 $2" in "image inspect") exit 1;; pull*) exit 1;; esac; exit 0`)
+	join := []string{"--panel", goodPanel, "--token", goodToken, "--ca-sha256", goodFP, "--ingress"}
+	out, c, err := h.run(nil, join...)
+	if err == nil || !strings.Contains(out, "could not pull") {
+		t.Fatalf("a failed pull was not reported: %v\n%s", err, out)
+	}
+	if !strings.Contains(c, "docker pull "+DefaultTraefikImage) || strings.Contains(c, "rm -f berth-traefik") {
+		t.Fatalf("calls:\n%s", c)
+	}
+	h.stub("docker", `echo "docker $*" >>"$CALLS"; case "$1 $2" in "image inspect") exit 1;; esac; exit 0`)
+	if out, c, err = h.run(nil, join...); err != nil {
+		t.Fatalf("install: %v\n%s", err, out)
+	}
+	if pull, rm := strings.Index(c, "docker pull "), strings.Index(c, "docker rm -f berth-traefik"); pull < 0 || rm < pull {
+		t.Fatalf("calls:\n%s", c)
+	}
+}
