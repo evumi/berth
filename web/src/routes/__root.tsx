@@ -14,7 +14,7 @@ import { Toaster } from '@/components/ui/feedback'
 import { ServerWarnings } from '@/components/server-warnings'
 import { Button } from '@/components/ui/button'
 import { HeroLayout } from '@/components/hero-layout'
-import { useT, errorText } from '@/i18n'
+import { useT, errorText, loadActiveLang, useLangBootError } from '@/i18n'
 import { CircleAlert, Link2Off, RotateCw } from 'lucide-react'
 import { useAssetRecovery } from '@/components/app-recovery'
 
@@ -90,9 +90,16 @@ function RootComponent() {
   // Every hard load hydrates the one shell prerendered for "/". Whatever page the address names,
   // the first render has to repeat that shell, or React drops it and starts over.
   const hydrated = useHydrated()
+  const langBootError = useLangBootError()
   return (
     <QueryClientProvider client={queryClient}>
-      {hydrated ? <Outlet /> : <RoutePending />}
+      {!hydrated ? (
+        <RoutePending />
+      ) : langBootError ? (
+        <RootError error={langBootError} reset={() => void loadActiveLang()} />
+      ) : (
+        <Outlet />
+      )}
       <Toaster />
       <ServerWarnings />
     </QueryClientProvider>

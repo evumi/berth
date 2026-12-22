@@ -37,6 +37,56 @@ const loaders: Record<Lang, () => Promise<Messages>> = {
 }
 const dicts: Partial<Record<Lang, Messages>> = {}
 
+// Minimal built-in English copy for the root shell and error recovery when every catalog chunk
+// fails to download. Keeps the app out of a white screen without statically bundling en.ts.
+const FALLBACK_EN = {
+  common: {
+    loading: 'Loading…',
+    retry: 'Try again',
+    assetLoadFailed: 'Page resources could not be loaded. Reload the page to try again.',
+    languageLabel: 'Switch language',
+    theme: 'Theme',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    themeSystem: 'System',
+    seconds: (n: number) => `${n} s`,
+    minutes: (n: number) => `${n} min`,
+  },
+  errors: {
+    generic: 'Something went wrong',
+    detail: (msg: string) => `Details: ${msg}`,
+  },
+  quota: {
+    errors: {
+      services: (limit: number, has: number, add: number) => `Over quota: ${has}/${limit} (+${add}).`,
+      memory: (use: number, limit: number) => `Over quota: ${use} MB / ${limit} MB.`,
+      cpu: (use: number, limit: number) => `Over quota: ${use} / ${limit} millicores.`,
+      deployMemory: (svc: string, use: number, limit: number) => `Cannot deploy ${svc}: ${use} MB / ${limit} MB.`,
+      noCapacity: 'No worker with a known capacity is registered.',
+      deployCpu: (svc: string, use: number, limit: number) => `Cannot deploy ${svc}: ${use} / ${limit} millicores.`,
+      staticSites: (limit: number, has: number, add: number) => `Static sites: ${has}/${limit} (+${add}).`,
+      deployStaticSites: (svc: string, has: number, limit: number) => `Cannot deploy ${svc}: ${has}/${limit} static sites.`,
+      deployServices: (svc: string, has: number, limit: number) => `Cannot deploy ${svc}: ${has}/${limit} services.`,
+      previews: (limit: number) => `Preview environment limit (${limit}) reached.`,
+      fix: 'Lower resource limits or raise the quota in Settings.',
+    },
+    warnings: {
+      memory: (use: number, limit: number) => `Memory limits total ${use} MB (budget ${limit} MB).`,
+      deployMemory: (svc: string, use: number, limit: number) => `Deploying ${svc}: memory limits total ${use} MB (budget ${limit} MB).`,
+      free: (free: number) => `${free} MB free.`,
+      short: (adds: number) => `Needs ${adds} MB.`,
+    },
+  },
+  notFound: {
+    title: 'Page not found',
+    body: 'The link may be wrong, or the item was deleted.',
+    home: 'Go home',
+    errorTitle: 'Something went wrong',
+    errorBody: 'This page failed to load. Try reloading; if it keeps happening, check the panel logs.',
+    reload: 'Reload',
+  },
+} as unknown as Messages
+
 /**
  * zh.common.loading, the only translated text in the prerendered shell. Hydration has to
  * repeat it whatever the language is, without downloading the Chinese catalog.
@@ -62,32 +112,54 @@ function initial(): Lang {
 }
 
 let lang: Lang = typeof window === 'undefined' ? 'zh' : initial()
+let langBootError: unknown = null
 const subs = new Set<() => void>()
 
 function applyHtmlLang() {
-  if (typeof document !== 'undefined') document.documentElement.lang = localeFor(lang)
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = localeFor(lang)
+  }
 }
 applyHtmlLang()
 
+export function getLangBootError(): unknown {
+  return langBootError
+}
+
+export function useLangBootError(): unknown {
+  return useSyncExternalStore(subscribe, () => langBootError, () => langBootError)
+}
+
 /**
  * Must finish before the first render or hydration. If the active catalog cannot be fetched,
- * any other one beats a page that never leaves its skeleton; the stored choice is kept.
+ * fall back to English (or another available catalog) and finally to minimal built-in English
+ * copy so root hydration never rejects into a blank screen; the stored choice is kept.
  */
 export async function loadActiveLang(): Promise<void> {
   let failure: unknown
-  for (const l of [lang, ...SUPPORTED_LANGS]) {
+  const candidates = [...new Set<Lang>([lang, 'en', ...SUPPORTED_LANGS])]
+  for (const l of candidates) {
     try {
       await loadLang(l)
       lang = l
+      wanted = l
+      langBootError = null
       applyHtmlLang()
+      subs.forEach((f) => f())
       return
     } catch (err) {
       failure = err
+      console.warn(`[i18n] Failed to load "${l}" language catalog`, err)
       // A new deployment replaced the chunks: reload once, and do not render meanwhile.
       if (reloadAppOnce()) return new Promise<void>(() => {})
     }
   }
-  throw failure
+  console.warn('[i18n] All language catalogs failed to load; using built-in English fallback', failure)
+  lang = 'en'
+  wanted = 'en'
+  langBootError = failure
+  applyHtmlLang()
+  subs.forEach((f) => f())
 }
 
 const failSubs = new Set<() => void>()
@@ -102,6 +174,7 @@ let wanted: Lang = lang
 
 function switchTo(l: Lang) {
   lang = l
+  langBootError = null
   try {
     localStorage.setItem(KEY, l)
   } catch {
@@ -140,12 +213,12 @@ export function useLang(): Lang {
 }
 
 export function useT(): Messages {
-  return dicts[useLang()]!
+  return dicts[useLang()] ?? dicts.en ?? FALLBACK_EN
 }
 
-/** A catalog that has not been loaded reads as the active one. */
+/** A catalog that has not been loaded reads as the active one, or built-in English fallback. */
 export function getT(locale: Lang = lang): Messages {
-  return dicts[locale] ?? dicts[lang]!
+  return dicts[locale] ?? dicts[lang] ?? dicts.en ?? FALLBACK_EN
 }
 
 /** Turns any thrown value into a sentence that says what to do next. */

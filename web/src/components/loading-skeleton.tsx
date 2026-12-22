@@ -1,3 +1,4 @@
+import { cn } from '@/lib/utils'
 import { LoadingSkeleton } from './loading'
 import { Skeleton } from './ui/feedback'
 
@@ -89,4 +90,21 @@ export function ListSkeleton({ rows = 4 }: { rows?: number }) {
       <Skeleton className="h-8 w-20 shrink-0 rounded-md" />
     </div>)}
   </div></LoadingSkeleton>
+}
+
+export function TableSkeleton({ rows = 4, cols = 4 }: { rows?: number; cols?: number }) {
+  return (
+    <LoadingSkeleton className="py-1">
+      <div className="flex h-9 items-center gap-4 rounded-full bg-bg px-3 sm:px-4">
+        {Array.from({ length: cols }, (_, j) => <Skeleton key={j} className={cn('h-3 min-w-0 flex-1', j > 1 && 'hidden sm:block')} />)}
+      </div>
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="flex h-[52px] items-center gap-4 border-b border-border-light px-3 last:border-0 sm:px-4">
+          {Array.from({ length: cols }, (_, j) => (
+            <div key={j} className={cn('min-w-0 flex-1', j > 1 && 'hidden sm:block')}><Skeleton className={j === 0 ? 'h-3 w-4/5' : 'h-3 w-3/5'} /></div>
+          ))}
+        </div>
+      ))}
+    </LoadingSkeleton>
+  )
 }

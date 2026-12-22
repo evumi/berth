@@ -145,18 +145,31 @@ function diffsWithoutShiki(): Plugin {
 
 // A feature's texts keep their four languages side by side in one file, and each catalog
 // (src/i18n/zh.ts, ...) takes its own from it. As one module that file would sit in a chunk every
-// catalog loads, all four languages of it; a copy per catalog is tree-shaken to what it uses.
-function textsPerCatalog(): Plugin {
-  const catalog = /\/src\/i18n\/(zh|en|ja|es)\.ts$/
+// catalog loads, all four languages of it; a copy per catalog (including transitive imports
+// within src/i18n/) is tree-shaken to what that catalog uses.
+export function textsPerCatalog(): Plugin {
+  const catalogEntry = /\/src\/i18n\/(zh|en|ja|es)\.ts$/
+  const catalogModule = /\/src\/i18n\/.+\?catalog=(zh|en|ja|es)$/
+  const sharedI18n = /\/src\/i18n\/(?:index\.tsx?|(?:zh|en|ja|es)\.ts)$/
   return {
     name: 'berth:texts-per-catalog',
     apply: 'build',
     enforce: 'pre',
     async resolveId(source, importer, options) {
-      const lang = importer && catalog.exec(importer.replace(/\\/g, '/'))?.[1]
-      if (!lang || !source.startsWith('./')) return null
-      const module = await this.resolve(source, importer, { ...options, skipSelf: true })
-      return module && !module.external ? `${module.id}?catalog=${lang}` : null
+      if (!importer) return null
+      const normalizedImporter = importer.replace(/\\/g, '/')
+      const lang =
+        catalogEntry.exec(normalizedImporter)?.[1] ??
+        catalogModule.exec(normalizedImporter)?.[1]
+      if (!lang || (!source.startsWith('./') && !source.startsWith('../') && !source.startsWith('@/i18n/'))) return null
+      const cleanImporter = importer.replace(/\?.*$/, '')
+      const module = await this.resolve(source, cleanImporter, { ...options, skipSelf: true })
+      if (!module || module.external) return null
+      const normalizedTarget = module.id.replace(/\\/g, '/')
+      if (!normalizedTarget.includes('/src/i18n/') || normalizedTarget.includes('?') || sharedI18n.test(normalizedTarget)) {
+        return null
+      }
+      return `${module.id}?catalog=${lang}`
     },
   }
 }

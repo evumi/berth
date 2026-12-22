@@ -17,7 +17,7 @@ export async function writeLangChunks(root) {
     if (found.length !== 1) throw new Error(`Expected one ${lang} catalog chunk, found ${found.length}`)
     chunks[lang] = `/assets/${found[0]}`
   }
-  await writeFile(shellPath, shell.replace(marker, JSON.stringify(chunks)))
+  await writeFile(shellPath, shell.replace(marker, () => JSON.stringify(chunks)))
 }
 
 // Keep Vite's normal output for preview. Existing make/release copies also carry this smaller
