@@ -25,7 +25,19 @@ import (
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/testutil/dbtemplate"
 )
+
+// Migrations are slow under -race, so every test clones one migrated file.
+var testDB dbtemplate.Template
+
+func migratedDB(path string) error {
+	db, err := sqlite.Open(path)
+	if err != nil {
+		return err
+	}
+	return db.Close()
+}
 
 type fakeGH struct {
 	mu       sync.Mutex
@@ -93,7 +105,7 @@ func (testPanelEndpoints) CAFingerprint() string { return "abcd1234" }
 func setupRunnerEnv(t *testing.T) (*sqlite.DB, *ghrunner.Manager, *machines.Manager, *fake.Provider, *fakeGH, *fakeAgentDisp, *ghrunner.CacheProxy, *atomic.Pointer[time.Time], string) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := sqlite.Open(filepath.Join(dir, "test.db"))
+	db, err := sqlite.Open(testDB.CloneTo(t, filepath.Join(dir, "test.db"), migratedDB))
 	if err != nil {
 		t.Fatal(err)
 	}

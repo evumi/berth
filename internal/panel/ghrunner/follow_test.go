@@ -213,13 +213,15 @@ func TestSwapExchangesPlacements(t *testing.T) {
 	e := newVMEnv(t, core.ReuseEphemeralVM, false)
 	one, two := e.queueBooted(1), e.queueBooted(2)
 	before1, before2 := e.job(1), e.job(2)
+	if one.runner != "berth-"+before1.LeaseID {
+		t.Fatalf("runner %q is not named after lease %s", one.runner, before1.LeaseID)
+	}
 	e.event("in_progress", 1, two.runner)
 	after1, after2 := e.job(1), e.job(2)
 	if after1.MachineID != before2.MachineID || after1.LeaseID != before2.LeaseID ||
 		after2.MachineID != before1.MachineID || after2.LeaseID != before1.LeaseID {
 		t.Fatalf("placements not exchanged: %+v / %+v", after1, after2)
 	}
-	_ = one
 }
 
 // A job that took a runner from a job which had none itself leaves that job to be placed again.
