@@ -556,32 +556,37 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 	if n.Template != nil && !cardOnly(e) {
 		title, text = n.Template(ctx, e, lang, title, text)
 	}
-	var errs []error
-	for _, c := range chans {
-		if !wants(c, e) {
-			continue
-		}
-		var sec channelSecret
-		if len(c.SecretCipher) > 0 {
-			pt, err := Open(ctx, n.box, e.OrgID, "notify", c.ID, c.SecretCipher, c.SecretNonce)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			err = json.Unmarshal(pt, &sec)
-			clear(pt)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		}
-		err := n.retry(ctx, func() error { return n.send(ctx, c, sec, lang, e, title, text) })
-		if err != nil {
-			// The error names the channel, never its URL or token.
-			errs = append(errs, fmt.Errorf("channel %s (%s): %w", c.ID, c.Kind, err))
+	// The channels are served side by side: an endpoint that does not answer, retries included,
+	// must not hold back an alert to the others.
+	errs := make([]error, len(chans))
+	var wg sync.WaitGroup
+	for i, c := range chans {
+		if wants(c, e) {
+			wg.Go(func() { errs[i] = n.deliverTo(ctx, c, lang, e, title, text) })
 		}
 	}
+	wg.Wait()
 	return errors.Join(errs...)
+}
+
+func (n *Notifier) deliverTo(ctx context.Context, c store.NotificationChannel, lang string, e Event, title, text string) error {
+	var sec channelSecret
+	if len(c.SecretCipher) > 0 {
+		pt, err := Open(ctx, n.box, e.OrgID, "notify", c.ID, c.SecretCipher, c.SecretNonce)
+		if err != nil {
+			return err
+		}
+		err = json.Unmarshal(pt, &sec)
+		clear(pt)
+		if err != nil {
+			return err
+		}
+	}
+	if err := n.retry(ctx, func() error { return n.send(ctx, c, sec, lang, e, title, text) }); err != nil {
+		// The error names the channel, never its URL or token.
+		return fmt.Errorf("channel %s (%s): %w", c.ID, c.Kind, err)
+	}
+	return nil
 }
 
 // permanent marks an error that retrying cannot fix.

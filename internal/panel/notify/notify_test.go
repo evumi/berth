@@ -703,3 +703,29 @@ func TestEmailChannelUsesMailerServiceWithSMTPAndLegacyFallback(t *testing.T) {
 		t.Fatalf("expected legacy SMTP fallback, got %+v", fallbackMsg)
 	}
 }
+
+// A webhook that never answers must not hold back the channel someone is on call for.
+func TestDeadChannelDoesNotDelayTheOthers(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t, Config{Retries: 1})
+	release := make(chan struct{})
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer dead.Close()
+	good := newHook(t)
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{Kind: "slack", URL: new(dead.URL + "/services/dead")},
+		{Kind: "slack", URL: new(good.srv.URL + "/services/good")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.n.Notify(Event{Kind: NodeOffline, OrgID: f.org, Node: "edge-1"})
+	deadline := time.Now().Add(3 * time.Second)
+	for good.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if good.count() != 1 {
+		t.Error("the second channel waits for the first")
+	}
+	close(release)
+	f.n.Wait()
+}
