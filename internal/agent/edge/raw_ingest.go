@@ -17,7 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/compress/zstd"
@@ -36,7 +35,7 @@ const (
 	rawIngestShards         = 16
 	rawParquetRowGroup      = 65536
 	maxSpoolFilesOnDisk     = 256
-	estimatedEventBytes     = 256
+	estimatedEventBytes     = 256      // the struct; its strings are added (eventBytes)
 	maxSafeInlineBatchBytes = 12 << 20 // stay comfortably under gRPC 16 MiB MaxRecvMsgSize
 )
 
@@ -87,6 +86,12 @@ type edgeRawIngestConfig struct {
 type rawEventShard struct {
 	mu     sync.Mutex
 	events []core.EdgeTrafficEvent
+	bytes  int64 // eventBytes of events
+}
+
+// eventBytes is about what a buffered event holds in memory.
+func eventBytes(ev *core.EdgeTrafficEvent) int64 {
+	return estimatedEventBytes + int64(len(ev.Path)+len(ev.RouteKey)+len(ev.Host)+len(ev.Method)+len(ev.ReferrerHost)+len(ev.RequestID)+len(ev.VisitorHash))
 }
 
 // edgeRawIngestor buffers 100% of raw Edge HTTP events across 16 low-contention shards,
@@ -251,8 +256,9 @@ func (in *edgeRawIngestor) Enqueue(ev core.EdgeTrafficEvent) {
 	sh := &in.shards[idx]
 	sh.mu.Lock()
 	sh.events = append(sh.events, ev)
-	rows := in.pendingRows.Add(1)
-	in.pendingBytes.Add(estimatedEventBytes)
+	rows, size := in.pendingRows.Add(1), eventBytes(&ev)
+	sh.bytes += size
+	in.pendingBytes.Add(size)
 	sh.mu.Unlock()
 
 	if rows >= in.flushMaxRows.Load() {
@@ -445,7 +451,8 @@ func (in *edgeRawIngestor) drainShards() ([rawIngestShards][]core.EdgeTrafficEve
 			sh.events = nil
 			// Decrement under sh.mu so increments and decrements stay strictly balanced.
 			in.pendingRows.Add(-int64(n))
-			in.pendingBytes.Add(-int64(n) * estimatedEventBytes)
+			in.pendingBytes.Add(-sh.bytes)
+			sh.bytes = 0
 			total += n
 		}
 		sh.mu.Unlock()
@@ -632,19 +639,6 @@ func (in *edgeRawIngestor) drainSpoolLocked(ctx context.Context, sink RawParquet
 }
 
 // truncateString caps s to at most maxLen bytes without splitting multi-byte UTF-8 runes.
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	if maxLen <= 0 {
-		return ""
-	}
-	n := maxLen
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
 
 // ConfigureEdgeIngest applies live HLL precision and 100% raw Parquet ingest settings pushed by berth-panel.
 func (s *Server) ConfigureEdgeIngest(cfg RawIngestRuntimeConfig) {

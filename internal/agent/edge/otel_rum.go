@@ -493,6 +493,8 @@ func traceIDSampled(traceID string, ratio *float64) bool {
 	return float64(v)/float64(math.MaxUint64) < *ratio
 }
 
+// truncateUTF8 cuts s to at most maxBytes. The result is a copy: a slice of a request's URL or
+// header keeps the whole of it, up to a megabyte, for as long as the slice is kept.
 func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
@@ -501,7 +503,7 @@ func truncateUTF8(s string, maxBytes int) string {
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	return s[:n]
+	return strings.Clone(s[:n])
 }
 
 func randHex(nBytes int) string {

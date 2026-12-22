@@ -55,6 +55,7 @@ const (
 	hfpTTL          = 30 * time.Second
 	hfpShards       = 16
 	hfpMaxPerShard  = 256
+	hfpMaxKey       = 4 << 10 // a URL can be a megabyte long, and marks stay until replaced
 )
 
 type hfpEntry struct {
@@ -146,6 +147,9 @@ func (c *edgeCache) isHitForPass(key string, now time.Time) bool {
 }
 
 func (c *edgeCache) markHitForPass(key, host, path string, now time.Time) {
+	if len(key) > hfpMaxKey {
+		return // still correct without the mark: such requests wait for one another
+	}
 	sh := &c.hfp[hfpShardIdx(key)]
 	nowNS := now.UnixNano()
 	sh.mu.RLock()
@@ -176,7 +180,7 @@ func (c *edgeCache) markHitForPass(key, host, path string, now time.Time) {
 			}
 		}
 	}
-	sh.entries[key] = hfpEntry{host: host, path: path, expires: exp}
+	sh.entries[key] = hfpEntry{host: host, path: strings.Clone(path), expires: exp}
 	sh.mu.Unlock()
 }
 
@@ -819,7 +823,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
 		return nil
 	case cw.stored():
-		ne := &cacheEntry{primary: key, host: host, deploy: deploymentOf(e), path: r.URL.EscapedPath(), status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
+		ne := &cacheEntry{primary: key, host: host, deploy: deploymentOf(e), path: strings.Clone(r.URL.EscapedPath()), status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
 			storedAt: respTime, initAge: params.initAge, ttl: params.ttl, swr: params.swr, sie: params.sie, vary: params.vary, varyVals: varyValues(r.Header, params.vary),
 			encoding: params.encoding, etag: params.etag, lastMod: params.lastMod}
 		ne.header.Set("Content-Length", strconv.Itoa(len(ne.body)))

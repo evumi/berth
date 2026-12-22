@@ -501,7 +501,7 @@ func (s *Server) wafRuleEvent(r *http.Request, e *hostEntry, rid, clientIP, acti
 	if len(matches) > 32 {
 		matches = matches[:32]
 	}
-	s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: clientIP, Action: action, Matches: matches})
+	s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: methodName(r.Method), ClientIP: clientIP, Action: action, Matches: matches})
 }
 
 type replayedBody struct {
@@ -607,7 +607,7 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 	state.taken = true
 	if v.Action == "log" || v.Action == "block" {
 		ip, _ := resolveClientIP(r, &e.wafIP)
-		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: ip, Action: v.Action, Matches: v.Matches})
+		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: methodName(r.Method), ClientIP: ip, Action: v.Action, Matches: v.Matches})
 	}
 	if v.Action == "block" && p.Block {
 		return errWAFBlocked
