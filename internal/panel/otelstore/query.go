@@ -84,30 +84,43 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 	//   - 1h (3600s): windows <= 30d inside the configured hot 1h retention window
 	//   - 1d (86400s): windows > 30d or starting before hotRetentionDays (up to 3 years), reading
 	//     yearly warm stats-<YYYY>.db shards and folding live/unrolled hours from service_red_1h.
+	// The window and the retention alone pick the tier: an idle window is empty, not an
+	// invitation to report whatever the surrounding coarse bucket holds.
 	var rows []redRow
 	resSec := 3600
 	useDaily := to.Sub(from) > 30*24*time.Hour || from.Before(now.Add(-time.Duration(hotRetentionDays)*24*time.Hour))
 	useHourly := !useDaily && (to.Sub(from) > 48*time.Hour || from.Before(now.Add(-red1mRetentionDays*24*time.Hour)))
 
-	if !useDaily && !useHourly && db != nil {
-		resSec = 60
-		rows, err = queryREDRows(ctx, db, "service_red_1m", 60, serviceID, envID, from, to)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !useDaily && (useHourly || len(rows) == 0) && db != nil {
-		resSec = 3600
-		rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, from, to)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if useDaily || len(rows) == 0 {
+	switch {
+	case useDaily:
 		resSec = 86400
 		rows, err = h.queryRED1dRows(ctx, serviceID, envID, from, to, now)
-		if err != nil {
-			return nil, err
+	case db == nil:
+	case useHourly:
+		rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, from, to)
+	default:
+		resSec = 60
+		rows, err = queryREDRows(ctx, db, "service_red_1m", 60, serviceID, envID, from, to)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The disk cap evicts fine buckets before coarse ones. Coarser buckets may then stand
+	// in, but only those lying wholly inside the window.
+	if len(rows) == 0 && !useDaily && !useHourly && db != nil {
+		if lo, hi, ok := wholeBuckets(from, to, 3600); ok {
+			resSec = 3600
+			if rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, lo, hi); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(rows) == 0 && !useDaily {
+		if lo, hi, ok := wholeBuckets(from, to, daySec); ok {
+			resSec = 86400
+			if rows, err = h.queryRED1dRows(ctx, serviceID, envID, lo, hi, now); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(rows) == 0 {
@@ -216,6 +229,14 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 		Series:            series,
 		Operations:        ops,
 	}, nil
+}
+
+// wholeBuckets returns the first and last start of the step-sized buckets contained in
+// [from, to].
+func wholeBuckets(from, to time.Time, step int64) (time.Time, time.Time, bool) {
+	lo := (from.Unix() + step - 1) / step * step
+	hi := to.Unix()/step*step - step
+	return time.Unix(lo, 0).UTC(), time.Unix(hi, 0).UTC(), lo <= hi
 }
 
 type redRow struct {
