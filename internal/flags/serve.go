@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/configdoc"
@@ -34,6 +35,37 @@ type Handler struct {
 	Source  Source
 	Limiter *configdoc.Limiter // nil: no limit
 	MaxWait time.Duration      // default 60s
+
+	// parsed keeps each environment's last parsed document: parsing one near the size limit
+	// per evaluation costs more than the evaluation. Evaluators only read it.
+	mu     sync.Mutex
+	parsed map[string]parsedDoc
+}
+
+type parsedDoc struct {
+	digest string
+	doc    Document
+}
+
+// document is snap's parsed document. A new digest replaces the cached one.
+func (h *Handler) document(envKey string, snap Snapshot) (Document, error) {
+	h.mu.Lock()
+	c, ok := h.parsed[envKey]
+	h.mu.Unlock()
+	if ok && c.digest == snap.Digest {
+		return c.doc, nil
+	}
+	doc, err := Parse(snap.Doc)
+	if err != nil || snap.Digest == "" {
+		return doc, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.parsed == nil {
+		h.parsed = map[string]parsedDoc{}
+	}
+	h.parsed[envKey] = parsedDoc{snap.Digest, doc}
+	return doc, nil
 }
 
 const pathPrefix = "/v1/flags"
@@ -225,7 +257,7 @@ func (h *Handler) serveEvaluate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	doc, err := Parse(snap.Doc)
+	doc, err := h.document(envKey, snap)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
 		return
