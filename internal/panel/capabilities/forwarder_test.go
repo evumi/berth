@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/testutil"
 )
 
 // resolverBox is fakeBox that also resolves the Valkey's variables, as secrets.Box does.
@@ -119,6 +120,21 @@ func TestValkeyForwarderEntries(t *testing.T) {
 	}
 }
 
+func renderValkeyConfig(t *testing.T, dir string, env ...string) {
+	t.Helper()
+	script, _, ok := strings.Cut(startScript, "exec docker-entrypoint.sh")
+	if !ok {
+		t.Fatal("missing end of Valkey configuration")
+	}
+	cmd := exec.CommandContext(t.Context(), "sh")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(strings.ReplaceAll(script, "/data/", "./"))
+	cmd.Env = append([]string{"PATH=" + testutil.SHA256Path(t)}, env...)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The start script writes the probe user after the default user and replaces an older one.
 func TestValkeyStartScriptProbeUser(t *testing.T) {
 	dir := t.TempDir()
@@ -126,11 +142,8 @@ func TestValkeyStartScriptProbeUser(t *testing.T) {
 	if err := os.WriteFile(acl, []byte("user default on #old ~* &* +@all\nuser berth-probe on #old -@all +role +ping\nuser env-x on #abc ~e:x:* +@all\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := strings.ReplaceAll(startScript, "/data/users.acl", acl)
-	script = script[:strings.Index(script, "set -- ")] + `cat "$f"`
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "REDIS_PASSWORD=adminpw"}
-	out, err := cmd.Output()
+	renderValkeyConfig(t, dir, "REDIS_PASSWORD=adminpw")
+	out, err := os.ReadFile(acl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,14 +189,6 @@ func TestValkeyBackendsChangedPushes(t *testing.T) {
 // before the next deployment does not make it follow the old primary, which is its replica now.
 // A new container drops a stale file and follows its primary.
 func TestValkeyMemberStartsPromotedInPlace(t *testing.T) {
-	bin := t.TempDir()
-	_, e1 := os.Stat("/usr/bin/sha256sum")
-	_, e2 := os.Stat("/bin/sha256sum")
-	if e1 != nil && e2 != nil { // macOS has shasum only
-		if err := os.WriteFile(filepath.Join(bin, "sha256sum"), []byte("#!/bin/sh\nexec shasum -a 256\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
 	render := func(file, token string) (string, bool) {
 		dir := t.TempDir()
 		promoted := filepath.Join(dir, "berth-promoted")
@@ -192,14 +197,11 @@ func TestValkeyMemberStartsPromotedInPlace(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		script := strings.ReplaceAll(startScript, "/data/", dir+"/")
-		script = script[:strings.Index(script, "exec docker-entrypoint.sh")] + `cat "$cfg"`
-		cmd := exec.Command("sh", "-c", script)
-		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "REDIS_PASSWORD=pw", "BERTH_ROLE=replica", "BERTH_PRIMARY_HOST=x--m0",
-			"BERTH_MEMBER_HOST=x--m1", core.DBStartTokenEnv + "=" + token}
-		out, err := cmd.CombinedOutput()
+		renderValkeyConfig(t, dir, "REDIS_PASSWORD=pw", "BERTH_ROLE=replica", "BERTH_PRIMARY_HOST=x--m0",
+			"BERTH_MEMBER_HOST=x--m1", core.DBStartTokenEnv+"="+token)
+		out, err := os.ReadFile(filepath.Join(dir, "berth-valkey.conf"))
 		if err != nil {
-			t.Fatalf("%v:\n%s", err, out)
+			t.Fatal(err)
 		}
 		_, serr := os.Stat(promoted)
 		return string(out), serr == nil
