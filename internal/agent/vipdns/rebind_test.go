@@ -1,6 +1,7 @@
 package vipdns
 
 import (
+	"fmt"
 	"net/netip"
 	"sync"
 	"syscall"
@@ -13,11 +14,12 @@ import (
 // fakeKernel stands in for SO_BINDTODEVICE: interface indexes by name, and the index each
 // socket was bound to, so that a bridge recreated under its name can be simulated anywhere.
 type fakeKernel struct {
-	mu     sync.Mutex
-	index  map[string]int
-	bound  map[uintptr]int
-	binds  int
-	failed bool
+	mu      sync.Mutex
+	index   map[string]int
+	bound   map[uintptr]int
+	binds   int
+	lookups int
+	failed  bool
 }
 
 func fdOf(t *testing.T, c syscall.RawConn) uintptr {
@@ -32,8 +34,8 @@ func fdOf(t *testing.T, c syscall.RawConn) uintptr {
 func installFakeKernel(t *testing.T, index map[string]int) *fakeKernel {
 	t.Helper()
 	k := &fakeKernel{index: index, bound: map[uintptr]int{}}
-	oldBind, oldBound, oldIndex := bindDevice, socketIfIndex, deviceIndex
-	t.Cleanup(func() { bindDevice, socketIfIndex, deviceIndex = oldBind, oldBound, oldIndex })
+	oldBind, oldBound, oldIndices := bindDevice, socketIfIndex, deviceIndices
+	t.Cleanup(func() { bindDevice, socketIfIndex, deviceIndices = oldBind, oldBound, oldIndices })
 	bindDevice = func(c syscall.RawConn, dev string) error {
 		k.mu.Lock()
 		defer k.mu.Unlock()
@@ -50,13 +52,15 @@ func installFakeKernel(t *testing.T, index map[string]int) *fakeKernel {
 		defer k.mu.Unlock()
 		return k.bound[fdOf(t, c)], nil
 	}
-	deviceIndex = func(name string) (int, error) {
+	deviceIndices = func() (map[string]int, error) {
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		if idx, ok := k.index[name]; ok {
-			return idx, nil
+		k.lookups++
+		out := make(map[string]int, len(k.index))
+		for name, idx := range k.index {
+			out[name] = idx
 		}
-		return 0, syscall.ENODEV
+		return out, nil
 	}
 	return k
 }
@@ -164,5 +168,82 @@ func TestApplyRebindsWhenTheBindingCannotBeRead(t *testing.T) {
 	}
 	if u, tc := k.boundTo(t, s, ap); u != 9 || tc != 9 {
 		t.Fatalf("bound to %d/%d, want 9", u, tc)
+	}
+}
+
+// Apply must snapshot interface indices at most once per call regardless of how many distinct
+// bridges exist (avoiding O(N^2) Linux netlink RTM_GETLINK dumps), while still detecting and
+// rebinding recreated bridges in place.
+func TestApplySnapshotsInterfacesOnceForManyBridges(t *testing.T) {
+	const numBridges = 40
+	index := make(map[string]int, numBridges)
+	for i := range numBridges {
+		index[fmt.Sprintf("br-env-%02d", i)] = 100 + i
+	}
+	k := installFakeKernel(t, index)
+
+	s := New(Config{Port: 5353, Log: quietLog()})
+	defer s.Close()
+
+	nets := make(map[string]Network, numBridges)
+	for i := range numBridges {
+		dev := fmt.Sprintf("br-env-%02d", i)
+		netName := fmt.Sprintf("env-%02d", i)
+		gw := netip.AddrFrom4([4]byte{10, 9, byte(i), 1})
+		ap := netip.AddrPortFrom(gw, 5353)
+		// Open real loopback sockets on an ephemeral port and register them under the synthetic
+		// gateway key so Apply exercises the existing-listener movedTo path without dialing.
+		local := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(freePort(t)))
+		l, err := s.open(local, dev, netName, map[string]netip.Addr{"svc": netip.AddrFrom4([4]byte{10, 200, 0, byte(i + 1)})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		s.listeners[ap] = l
+		s.mu.Unlock()
+		nets[netName] = Network{
+			Gateways: []netip.Addr{gw},
+			Device:   dev,
+			Names:    map[string]netip.Addr{"svc": netip.AddrFrom4([4]byte{10, 200, 0, byte(i + 1)})},
+		}
+	}
+
+	// Pass 1: all 40 distinct bridges unchanged -> exactly 1 interface snapshot, 0 rebinds.
+	bindsBefore := k.binds
+	if err := s.Apply(nets); err != nil {
+		t.Fatal(err)
+	}
+	if k.lookups != 1 {
+		t.Fatalf("lookups after first Apply over %d bridges = %d, want 1", numBridges, k.lookups)
+	}
+	if k.binds != bindsBefore {
+		t.Fatalf("unexpected rebinds on unchanged bridges: %d -> %d", bindsBefore, k.binds)
+	}
+
+	// Pass 2: recreate 5 bridges and remove 3 bridges -> still only 1 additional snapshot, and
+	// only the 5 recreated bridges are rebound (UDP + TCP = 10 bind calls).
+	k.mu.Lock()
+	for i := range 5 {
+		k.index[fmt.Sprintf("br-env-%02d", i)] = 500 + i
+	}
+	for i := 5; i < 8; i++ {
+		delete(k.index, fmt.Sprintf("br-env-%02d", i))
+	}
+	k.mu.Unlock()
+
+	if err := s.Apply(nets); err != nil {
+		t.Fatal(err)
+	}
+	if k.lookups != 2 {
+		t.Fatalf("lookups after second Apply = %d, want 2 (1 per Apply)", k.lookups)
+	}
+	if gotBinds := k.binds - bindsBefore; gotBinds != 10 {
+		t.Fatalf("rebind count = %d, want 10 (5 recreated bridges x 2 sockets)", gotBinds)
+	}
+	for i := range 5 {
+		ap := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 9, byte(i), 1}), 5353)
+		if u, tc := k.boundTo(t, s, ap); u != 500+i || tc != 500+i {
+			t.Fatalf("bridge %d bound to %d/%d, want %d", i, u, tc, 500+i)
+		}
 	}
 }

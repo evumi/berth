@@ -618,6 +618,21 @@ func (m *Manager) natReadyLocked() bool {
 	return m.fwd.nat
 }
 
+// canonicalAllowKey returns an order- and duplicate-independent key for a
+// port's allowlist, using canonical masked CIDR strings.
+func canonicalAllowKey(allow []netip.Prefix) string {
+	if len(allow) == 0 {
+		return ""
+	}
+	ss := make([]string, len(allow))
+	for i, p := range allow {
+		ss[i] = p.Masked().String()
+	}
+	sort.Strings(ss)
+	ss = slices.Compact(ss)
+	return strings.Join(ss, ",")
+}
+
 // applyExternalLocked serves the external TLS listeners, after isolateLocked wrote their
 // allowlists. A listener whose allowlist restricts its sources is not served while the rules are
 // not enforced (ARCHITECTURE §14 "Enforcement failure"), except one the kernel already filters by
@@ -627,6 +642,7 @@ func (m *Manager) applyExternalLocked() error {
 	if ext == nil {
 		return nil
 	}
+	defer m.publishIngressStatusLocked()
 	enforced, why, _ := m.ExternalAllowlist()
 	var serve []netfwd.RouteSpec
 	var withheld []string
@@ -636,7 +652,7 @@ func (m *Manager) applyExternalLocked() error {
 		if r.Closed {
 			continue
 		}
-		allow := fmt.Sprint(r.Allow)
+		allow := canonicalAllowKey(r.Allow)
 		kept := m.fwd.extServed[sp.Key] && m.fwd.extFiltered[sp.Key] == allow
 		if len(r.Allow) > 0 && !enforced && !kept {
 			withheld = append(withheld, strconv.Itoa(int(r.HostPort)))
@@ -647,6 +663,12 @@ func (m *Manager) applyExternalLocked() error {
 		if enforced || kept {
 			filtered[sp.Key] = allow
 		}
+	}
+	// isolateLocked already rewrote BERTH-EXTERNAL-INPUT when enforced is true: record what the
+	// kernel actually filters now so a partial ext.Apply failure cannot leave a stale allowlist
+	// cached and fail open if a subsequent rule rewrite fails.
+	if enforced {
+		m.fwd.extFiltered = filtered
 	}
 	m.fwd.extWithheld = withheld
 	var werr error

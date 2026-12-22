@@ -466,6 +466,7 @@ func (m *Manager) Init(ctx context.Context) {
 	if err := m.reconcileLocked(ctx); err != nil {
 		m.cfg.Log.Warn("env proxies at start", "err", err)
 	}
+	m.publishIngressStatusLocked()
 }
 
 // Apply replaces the proxy set. A stale version returns the applied version and a warning.

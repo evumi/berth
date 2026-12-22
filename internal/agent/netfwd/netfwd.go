@@ -100,6 +100,10 @@ type Config struct {
 	// at once across every TLS route (default 64): a flood of handshakes costs a bounded amount
 	// of CPU; the others wait for a slot within their handshake timeout.
 	MaxHandshakes int
+	// MaxPendingHandshakes bounds total concurrent TLS handshakes in flight across every TLS
+	// route (default 512, or MaxHandshakes if larger): excess sockets are rejected immediately
+	// instead of piling up in pre-ClientHello state up to MaxConns.
+	MaxPendingHandshakes int
 }
 
 // RouteSpec is one listener and where it forwards.
@@ -205,7 +209,8 @@ type Forwarder struct {
 	routes map[string]*route // key
 	closed bool
 
-	handshakes chan struct{} // TLS handshake slots
+	handshakes        chan struct{} // TLS crypto-flight concurrency slots (MaxHandshakes)
+	pendingHandshakes chan struct{} // total concurrent TLS handshakes in flight (MaxPendingHandshakes)
 }
 
 // New builds a Forwarder; Apply starts serving.
@@ -220,7 +225,16 @@ func New(cfg Config) *Forwarder {
 	if cfg.MaxHandshakes <= 0 {
 		cfg.MaxHandshakes = 64
 	}
-	return &Forwarder{cfg: cfg, t: cfg.Timing, routes: map[string]*route{}, handshakes: make(chan struct{}, cfg.MaxHandshakes)}
+	if cfg.MaxPendingHandshakes <= 0 {
+		cfg.MaxPendingHandshakes = max(512, cfg.MaxHandshakes)
+	}
+	return &Forwarder{
+		cfg:               cfg,
+		t:                 cfg.Timing,
+		routes:            map[string]*route{},
+		handshakes:        make(chan struct{}, cfg.MaxHandshakes),
+		pendingHandshakes: make(chan struct{}, cfg.MaxPendingHandshakes),
+	}
 }
 
 // Apply replaces the route set. Listeners of unchanged routes stay open; a route whose backends

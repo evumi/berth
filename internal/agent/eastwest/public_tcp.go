@@ -178,7 +178,7 @@ func (m *Manager) applyPublicTCPLocked() error {
 		if r.Closed || len(sp.Backends) == 0 {
 			continue
 		}
-		allow := fmt.Sprint(r.Allow)
+		allow := canonicalAllowKey(r.Allow)
 		// A failed rewrite changes nothing in the kernel: a listener it already filters by this
 		// same list keeps serving while the rules are retried, as a database's external port
 		// does, instead of closing every session on it.

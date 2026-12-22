@@ -39,12 +39,22 @@ const (
 var (
 	bindDevice    = bindToDevice
 	socketIfIndex = boundIfIndex
-	deviceIndex   = func(name string) (int, error) {
-		i, err := net.InterfaceByName(name)
+	// deviceIndices snapshots every interface name -> ifindex in a single net.Interfaces call
+	// (one Linux RTM_GETLINK dump) so Apply checks N bridges in O(N) instead of O(N^2).
+	deviceIndices = func() (map[string]int, error) {
+		ifs, err := net.Interfaces()
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		return i.Index, nil
+		out := make(map[string]int, len(ifs))
+		for _, ifi := range ifs {
+			if ifi.Name != "" {
+				if _, exists := out[ifi.Name]; !exists {
+					out[ifi.Name] = ifi.Index
+				}
+			}
+		}
+		return out, nil
 	}
 )
 
@@ -216,10 +226,10 @@ func (s *Server) Apply(nets map[string]Network) error {
 			delete(s.listeners, ap)
 		}
 	}
-	index := map[string]int{} // device -> index, looked up once per pass
+	var ifaces ifIndexSnapshot // lazy single net.Interfaces snapshot per Apply pass
 	for ap, w := range wanted {
 		if l, ok := s.listeners[ap]; ok {
-			if l.device != w.device || l.movedTo(w.device, index) {
+			if l.device != w.device || l.movedTo(w.device, &ifaces) {
 				// Restored from a process that did not bind, the bridge name changed, or the
 				// bridge was recreated: rebinding in place keeps the sockets and their queued
 				// queries.
@@ -330,21 +340,34 @@ func (s *Server) open(ap netip.AddrPort, device, network string, names map[strin
 	return l, nil
 }
 
+// ifIndexSnapshot loads the host's interface table at most once per Apply pass.
+type ifIndexSnapshot struct {
+	loaded bool
+	byName map[string]int
+}
+
+func (snap *ifIndexSnapshot) lookup(device string) (int, bool) {
+	if !snap.loaded {
+		snap.loaded = true
+		if byName, err := deviceIndices(); err == nil {
+			snap.byName = byName
+		}
+	}
+	idx, ok := snap.byName[device]
+	return idx, ok
+}
+
 // movedTo reports whether l's sockets are bound to something other than the interface device
 // has now. A bridge removed and recreated under the same name (the engine names it after the
 // network) gets a new index, and a socket still bound to the old one never sees a packet again.
 // A socket whose binding cannot be read counts as moved: binding again is harmless.
-func (l *listener) movedTo(device string, index map[string]int) bool {
+func (l *listener) movedTo(device string, snap *ifIndexSnapshot) bool {
 	if device == "" {
 		return false
 	}
-	want, ok := index[device]
+	want, ok := snap.lookup(device)
 	if !ok {
-		var err error
-		if want, err = deviceIndex(device); err != nil {
-			return false // no such bridge now; the reconcile that sees it come back binds
-		}
-		index[device] = want
+		return false // no such bridge now; the reconcile that sees it come back binds
 	}
 	for _, c := range []any{l.pc, l.tl} {
 		sc, ok := c.(syscall.Conn)

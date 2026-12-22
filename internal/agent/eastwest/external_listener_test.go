@@ -2,6 +2,7 @@ package eastwest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -166,5 +167,104 @@ func TestExternalListenerClosesBeforeItsRuleGoes(t *testing.T) {
 	}
 	if v4 := restored(h.fe, "iptables-restore"); strings.Contains(v4, "26380") {
 		t.Fatalf("rule left after the listener closed:\n%s", v4)
+	}
+}
+
+// Reproduces the 2-step fail-open bug: if tenant 1 opens port A while tenant 2's port B fails in
+// ext.Apply (after isolateLocked already wrote wide-open ACCEPT to the kernel), extFiltered[A]
+// must already reflect the open kernel state; when tenant 1 later restricts port A back while
+// iptables fails, port A must be withheld with ErrAllowlistNotEnforced rather than failing open.
+func TestExternalAllowlistCacheUpdatesBeforeDataplaneApply(t *testing.T) {
+	ctx := context.Background()
+	h := newFwdHarness(t, DefaultReplaceGrace, "berth-env_a")
+	ext := &fakeRoutes{}
+	h.m.cfg.Forward.External = ext
+	h.m.Init(ctx)
+
+	failRules := func(fail func(string) bool) {
+		h.fe.mu.Lock()
+		h.fe.fail = fail
+		h.fe.mu.Unlock()
+	}
+	restoreFails := func(cmd string) bool { return strings.HasPrefix(cmd, "iptables-restore") }
+
+	// Step 1: port A is restricted and enforced.
+	rA := redisSvc("cache", 6379, "100.64.0.3:32010", "100.64.0.3:32010")
+	rA.Redis.External = &agentpb.ExternalTLSListener{
+		Port: 26380, AllowCidrs: []string{"203.0.113.0/24"}, CertPem: []byte("C"), KeyPem: []byte("K"),
+	}
+	h.apply(t, "1", env("env_a", rA))
+	if _, ok := ext.byKey()["ext|env_a|cache|26380"]; !ok {
+		t.Fatalf("port A not served after step 1: %v", ext.byKey())
+	}
+
+	// Step 2: tenant 1 opens port A while tenant 2's port B causes ext.Apply to return an error.
+	// isolateLocked succeeds first, so BERTH-EXTERNAL-INPUT is now wide open (ACCEPT) for port A.
+	rA.Redis.External.AllowCidrs = nil
+	rB := redisSvc("queue", 6379, "100.64.0.4:32020", "100.64.0.4:32020")
+	rB.Redis.External = &agentpb.ExternalTLSListener{Port: 26381, CertPem: []byte("C"), KeyPem: []byte("K")}
+	ext.mu.Lock()
+	ext.err = errors.New("netfwd: route ext|env_a|queue|26381: address already in use")
+	ext.mu.Unlock()
+	if _, _, err := h.m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "2", Envs: []*agentpb.EnvProxy{env("env_a", rA, rB)}}); err == nil {
+		t.Fatal("expected ext.Apply error on step 2")
+	}
+	if v4 := restored(h.fe, "iptables-restore"); !strings.Contains(v4, "-A BERTH-EXTERNAL-INPUT ! -i lo -p tcp --dport 26380 -j ACCEPT") ||
+		strings.Contains(v4, "--dport 26380 -j DROP") {
+		t.Fatalf("expected wide-open kernel rule for port A in step 2:\n%s", v4)
+	}
+	ext.mu.Lock()
+	ext.err = nil
+	ext.mu.Unlock()
+
+	// Step 3: tenant 1 restricts port A back while iptables fails (kernel is still wide open).
+	// Must fail closed: return ErrAllowlistNotEnforced and stop serving port A.
+	rA.Redis.External.AllowCidrs = []string{"203.0.113.0/24"}
+	failRules(restoreFails)
+	_, _, err := h.m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "3", Envs: []*agentpb.EnvProxy{env("env_a", rA)}})
+	if !errors.Is(err, ErrAllowlistNotEnforced) {
+		t.Fatalf("step 3 err = %v, want ErrAllowlistNotEnforced", err)
+	}
+	if _, served := ext.byKey()["ext|env_a|cache|26380"]; served {
+		t.Fatalf("port A failed OPEN while kernel rule was wide open: %v", ext.byKey())
+	}
+}
+
+// Reordered or duplicated CIDRs in AllowCidrs represent the same kernel allowlist and must not
+// falsely close an already-filtered listener when a periodic iptables rewrite fails.
+func TestExternalAllowlistCacheOrderAndDuplicateInvariance(t *testing.T) {
+	ctx := context.Background()
+	h := newFwdHarness(t, DefaultReplaceGrace, "berth-env_a")
+	ext := &fakeRoutes{}
+	h.m.cfg.Forward.External = ext
+	h.m.Init(ctx)
+
+	r := redisSvc("cache", 6379, "100.64.0.3:32010", "100.64.0.3:32010")
+	r.Redis.External = &agentpb.ExternalTLSListener{
+		Port:       26380,
+		AllowCidrs: []string{"203.0.113.0/24", "198.51.100.0/24"},
+		CertPem:    []byte("C"),
+		KeyPem:     []byte("K"),
+	}
+	h.apply(t, "1", env("env_a", r))
+	if len(ext.byKey()) != 1 {
+		t.Fatalf("initial serve failed: %v", ext.byKey())
+	}
+
+	h.fe.mu.Lock()
+	h.fe.fail = func(cmd string) bool { return strings.HasPrefix(cmd, "iptables-restore") }
+	h.fe.mu.Unlock()
+
+	// Same allowlist set in different order with a duplicate entry.
+	r.Redis.External.AllowCidrs = []string{"198.51.100.0/24", "203.0.113.0/24", "198.51.100.0/24"}
+	_, _, err := h.m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "2", Envs: []*agentpb.EnvProxy{env("env_a", r)}})
+	if err == nil {
+		t.Fatal("expected iptables error")
+	}
+	if errors.Is(err, ErrAllowlistNotEnforced) {
+		t.Fatalf("reordered/duplicated allowlist was treated as changed: %v", err)
+	}
+	if _, served := ext.byKey()["ext|env_a|cache|26380"]; !served {
+		t.Fatalf("filtered port closed on reordered allowlist: %v", ext.byKey())
 	}
 }
