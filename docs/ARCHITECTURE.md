@@ -1578,7 +1578,8 @@ archives.
   fails (GitHub's redelivery then runs it again; a claim left `processing` by a restart expires
   after the processing timeout + 1 min). Pushes older than the latest processed push of the
   branch (`repository.pushed_at`, `github_push_heads`) and pushes of the commit a service already
-  runs or is deploying are ignored. A delivery that arrives while the same delivery (id or body)
+  runs or is deploying are ignored; one repository's pushes are processed one at a time, so two
+  delivered together cannot queue the older commit last. A delivery that arrives while the same delivery (id or body)
   is still processing gets 503 with `Retry-After`, so GitHub retries it instead of dropping it
   if the first copy fails. A pull request `synchronize` whose head is already stored is a
   duplicate only when every service of the pull request's repository has a deployment of that

@@ -26,6 +26,10 @@ var ErrState = errors.New("the environment is not in a state that allows this")
 // branch, and, per service, a commit that is already what the service runs or is deploying.
 func (m *Manager) Push(ctx context.Context, orgID string, ev gitprovider.PushEvent) error {
 	os := m.d.Store.Org(orgID)
+	// Deliveries are processed concurrently: without this an older push that passed the check
+	// below could queue its commit after a newer one, and replace it.
+	unlock := m.lockPush(orgID, ev.Repo())
+	defer unlock()
 	if !ev.PushedAt.IsZero() {
 		h, err := os.PushHead(ctx, ev.Repo(), ev.Branch)
 		switch {
@@ -92,16 +96,18 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev gitprovider.PushEve
 		}
 		queued = true
 	}
+	if !ev.PushedAt.IsZero() {
+		err = os.SetPushHead(ctx, &store.PushHead{ConnectionID: ev.ConnectionID, RepoID: ev.RepoID, Branch: ev.Branch, SHA: ev.SHA, PushedAt: ev.PushedAt})
+	}
+	// A slow ingress node must not hold up the next push.
+	unlock()
 	if routes {
 		m.routesChanged(ctx)
 	}
 	if queued {
 		m.kick()
 	}
-	if !ev.PushedAt.IsZero() {
-		return os.SetPushHead(ctx, &store.PushHead{ConnectionID: ev.ConnectionID, RepoID: ev.RepoID, Branch: ev.Branch, SHA: ev.SHA, PushedAt: ev.PushedAt})
-	}
-	return nil
+	return err
 }
 
 // alreadyDeployed reports whether the newest deployment of the service in env that did not

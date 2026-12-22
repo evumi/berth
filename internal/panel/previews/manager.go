@@ -163,6 +163,7 @@ type Manager struct {
 	// previewLocks: org id -> lock held from the preview limit check to the creation it allows
 	previewLocks   map[string]*sync.Mutex
 	lifecycleLocks map[string]*sync.Mutex
+	pushLocks      map[string]*sync.Mutex // org and repository
 }
 
 // New returns a Manager.
@@ -539,6 +540,25 @@ func (m *Manager) lockLifecycle(project string) func() {
 	if l == nil {
 		l = &sync.Mutex{}
 		m.lifecycleLocks[project] = l
+	}
+	m.mu.Unlock()
+	l.Lock()
+	var once sync.Once
+	return func() { once.Do(l.Unlock) }
+}
+
+// lockPush serializes the pushes of one repository. Release may be called early, then again
+// by defer.
+func (m *Manager) lockPush(orgID string, repo core.RepoRef) func() {
+	key := orgID + "|" + repo.Connection + "|" + strconv.FormatInt(repo.ID, 10)
+	m.mu.Lock()
+	if m.pushLocks == nil {
+		m.pushLocks = map[string]*sync.Mutex{}
+	}
+	l := m.pushLocks[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.pushLocks[key] = l
 	}
 	m.mu.Unlock()
 	l.Lock()
