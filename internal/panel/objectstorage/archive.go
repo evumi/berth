@@ -21,7 +21,7 @@ import (
 // it, reconcile deletes it.
 
 // Catch-up states: after the switch, the objects the old storage accepted between the final diff
-// and the revocation of its keys are copied to the new one.
+// and the revocation of its keys, or the end of the panel's own uploads, are copied to the new one.
 const (
 	catchUpPending = "pending"
 	catchUpDone    = "done"
@@ -237,7 +237,7 @@ func (m *Manager) reconcileArchive(ctx context.Context, org, project string, os 
 		if rb := a.Rollback; !rb.Failed {
 			job = m.transferJob(ctx, org, project, kindRollback, rb.ID, rb.Pass, rb.Step)
 		}
-	case a.CatchUp == catchUpPending && len(a.Revoke) == 0:
+	case a.CatchUp == catchUpPending && len(a.Revoke) == 0 && !m.uploading(org, project, a.Since):
 		job = m.transferJob(ctx, org, project, kindCatchUp, catchUpID(a), 1, "catchup")
 	}
 	if job == nil {

@@ -5828,7 +5828,9 @@ member) and the running bound applications to restart. `drainArchive` then revok
 and queues `queueRestart` redeploys (`config` trigger, keeping the live image) and retries
 whatever could not be done until it has. The archive's catch-up job copies, from the old storage,
 what it accepted after the final pass (`mirrorStale`: objects the cluster lacks and copies of
-older versions, never an object the cluster wrote itself). The archive is kept 7 days (`archiveTTL`):
+older versions, never an object the cluster wrote itself). It waits for uploads through the panel
+that began before the switch: they use the administrator's key, which stays valid. The archive is
+kept 7 days (`archiveTTL`):
 `RollbackArchive` runs the same transfer in reverse (`kindRollback`: cluster to archive, diff
 passes, final pass) and `switchStorage` again, after which the cluster is the archive;
 `DeleteArchive` (confirmed with the project name) and the expiry delete every service of the

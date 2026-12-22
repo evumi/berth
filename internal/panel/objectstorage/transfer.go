@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/minio/minio-go/v7"
@@ -32,13 +33,9 @@ func (m *Manager) Upload(ctx context.Context, org, project, env, id string, obje
 		return err
 	}
 	defer release()
-	c, b, err := m.uploadTarget(ctx, org, project, env, id)
+	c, b, done, err := m.uploadTarget(ctx, org, project, env, id, object.Key)
 	if err != nil {
 		return err
-	}
-	done, ok := m.startUpload(org, project, b.Name, object.Key)
-	if !ok {
-		return &Error{http.StatusConflict, "conflict", "An object with this name is being uploaded.", "key"}
 	}
 	defer done()
 	// Independent S3 clients still control their own concurrent writes; a preflight check is not a
@@ -55,29 +52,35 @@ func (m *Manager) Upload(ctx context.Context, org, project, env, id string, obje
 	return upstreamError(c.Write(ctx, b.Name, object, body))
 }
 
-// uploadTarget resolves the bucket and its storage under the project lock. The lock is not kept
-// for the body: container starts, failover and every storage page of the project wait for it. A
-// switch of the storage during an upload is handled like one during an application's own write.
-func (m *Manager) uploadTarget(ctx context.Context, org, project, env, id string) (Client, *Bucket, error) {
+// uploadTarget resolves the bucket and its storage under the project lock and claims the object's
+// name until done is called. The lock is not kept for the body: container starts, failover and
+// every storage page of the project wait for it. If the storage is switched meanwhile, the copy of
+// what the old one accepted last waits for the upload (uploading).
+func (m *Manager) uploadTarget(ctx context.Context, org, project, env, id, key string) (c Client, b *Bucket, done func(), err error) {
 	unlock := m.lock(org, project)
 	defer unlock()
 	os, p, e, err := m.scope(ctx, org, project, env)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err = enabled(d); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	b, err := bucket(d, e.ID, id)
-	if err != nil {
-		return nil, nil, err
+	if b, err = bucket(d, e.ID, id); err != nil {
+		return nil, nil, nil, err
 	}
-	c, err := m.primary(ctx, os, d)
-	return c, b, err
+	if c, err = m.primary(ctx, os, d); err != nil {
+		return nil, nil, nil, err
+	}
+	done, ok := m.startUpload(org, project, b.Name, key)
+	if !ok {
+		return nil, nil, nil, &Error{http.StatusConflict, "conflict", "An object with this name is being uploaded.", "key"}
+	}
+	return c, b, done, nil
 }
 
 // startUpload claims an object name until done is called: of two panel uploads of one name, the
@@ -86,18 +89,31 @@ func (m *Manager) startUpload(org, project, bucketName, key string) (done func()
 	name := strings.Join([]string{org, project, bucketName, key}, "\x00")
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.uploads[name] {
+	if _, taken := m.uploads[name]; taken {
 		return nil, false
 	}
 	if m.uploads == nil {
-		m.uploads = map[string]bool{}
+		m.uploads = map[string]time.Time{}
 	}
-	m.uploads[name] = true
+	m.uploads[name] = m.now()
 	return func() {
 		m.mu.Lock()
 		delete(m.uploads, name)
 		m.mu.Unlock()
 	}, true
+}
+
+// uploading reports whether an upload that began before the storage was switched at that time is
+// still being sent to the old one.
+func (m *Manager) uploading(org, project string, switched time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name, began := range m.uploads {
+		if strings.HasPrefix(name, org+"\x00"+project+"\x00") && !began.After(switched) {
+			return true
+		}
+	}
+	return false
 }
 
 // clientSlot is transferSlot for a body that moves at a browser's pace: one organization's slow
