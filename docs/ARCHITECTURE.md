@@ -338,6 +338,9 @@ previous live deployment once the new one is live.
    pushes it to the panel registry (P1). Image tag: `berth/<serviceid>:<deploymentid>` locally,
    `<registry host:port>/<orgid>/<serviceid>:<deploymentid>` with the registry (instances of a
    pushed image may run on any worker; local images stay on the build node).
+   The registry address is the control node's mesh IP; until the first mesh sync (Headscale
+   down at panel start) it is the panel host's own tailnet address. While there is still no
+   address the build is local and only a worker may build it.
    Redeploying a live local image and rolling back both restrict placement to the source
    deployment's recorded nodes. A missing node record requires a rebuild from source.
    Clone/fetch sideband progress is streamed through the secret redactor, with carriage-return

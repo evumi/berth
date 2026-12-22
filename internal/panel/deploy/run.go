@@ -645,17 +645,20 @@ func commitSuffix(sha string) string {
 }
 
 func (r *run) build(ctx context.Context) (retErr error) {
-	opts := scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview}
+	// Without a registry address (none configured, or the control node's mesh IP not known yet)
+	// the image stays on the build node, which must then be able to run it.
+	local := r.o.reg == nil || r.o.reg.ImageRef(r.dep.OrgID, r.svc.ID, r.dep.ID) == ""
+	opts := scheduler.BuildOpts{NeedWorker: local, Preview: r.env.Kind == core.EnvPreview}
 	node, done, err := r.o.builds.pick(ctx, r.o.placer, opts)
 	defer func() { done() }()
 	var releaseBuilder func(string)
-	if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && !(len(r.svc.Volumes) > 0 && r.o.reg == nil) {
+	if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && !(len(r.svc.Volumes) > 0 && local) {
 		builderRegion := ""
-		if r.o.reg == nil && len(r.svc.DeploymentRegions) > 0 {
+		if local && len(r.svc.DeploymentRegions) > 0 {
 			builderRegion = r.svc.DeploymentRegions[0]
 		}
 		r.event(ctx, core.DeployQueued, "No online build node available; provisioning an elastic cloud builder.")
-		rel, scaleErr := r.o.machineScaler.EnsureBuilder(ctx, r.dep.OrgID, r.dep.ID, r.o.reg == nil, builderRegion)
+		rel, scaleErr := r.o.machineScaler.EnsureBuilder(ctx, r.dep.OrgID, r.dep.ID, local, builderRegion)
 		if scaleErr == nil {
 			releaseBuilder = rel
 			node, done, err = r.o.builds.pick(ctx, r.o.placer, opts)
@@ -674,7 +677,7 @@ func (r *run) build(ctx context.Context) (retErr error) {
 	}
 	// Without a registry the image stays on the build node, so a service with volumes must be
 	// built on the node holding them (even when cordoned): placement is pinned there.
-	if len(r.svc.Volumes) > 0 && r.o.reg == nil {
+	if len(r.svc.Volumes) > 0 && local {
 		pin, pinErr := r.volumeNode(ctx)
 		if pinErr != nil {
 			return pinErr
