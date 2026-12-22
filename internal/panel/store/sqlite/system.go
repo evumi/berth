@@ -655,6 +655,9 @@ var pruneQueries = []string{
 		(SELECT org_id, service_id, environment_id, at, node_id, router FROM http_metrics WHERE at < ? LIMIT ?)`,
 }
 
+const pruneEdgeTraffic = `DELETE FROM edge_traffic_hourly WHERE (org_id, service_id, environment_id, hour_unix) IN
+	(SELECT org_id, service_id, environment_id, hour_unix FROM edge_traffic_hourly WHERE hour_unix < ? LIMIT ?)`
+
 func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error {
 	for _, q := range pruneQueries {
 		if err := s.pruneInChunks(ctx, q, ts(before)); err != nil {

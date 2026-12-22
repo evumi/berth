@@ -139,7 +139,7 @@ func TestPruneMetricsStopsWithContext(t *testing.T) {
 func TestPruneQueriesUseIndexes(t *testing.T) {
 	skipPG(t)
 	db := openTest(t)
-	for _, q := range pruneQueries {
+	for _, q := range append(slices.Clone(pruneQueries), pruneEdgeTraffic) {
 		for _, step := range explain(t, db, q, 0, pruneChunk) {
 			if strings.HasPrefix(step, "SCAN ") && !strings.Contains(step, "INDEX") {
 				t.Fatalf("%s: %s", q, step)
