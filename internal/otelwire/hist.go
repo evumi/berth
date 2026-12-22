@@ -51,9 +51,10 @@ func MergeHist(dst, src []uint32) []uint32 {
 	return dst
 }
 
-// EncodeHist packs non-zero buckets compactly as (index byte, uvarint count) pairs.
+// EncodeHist packs non-zero buckets compactly as (index byte, uvarint count) pairs. The result is
+// never nil: it is stored in a NOT NULL column, where nil would fail the whole batch.
 func EncodeHist(counts []uint32) []byte {
-	var out []byte
+	out := []byte{}
 	var buf [binary.MaxVarintLen32]byte
 	for i := 0; i < len(counts) && i < NumHistBuckets; i++ {
 		if counts[i] == 0 {

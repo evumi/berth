@@ -98,3 +98,23 @@ func TestQueryREDCoarseResolutions(t *testing.T) {
 	// The 09:00 bucket holds the burst but starts before this window.
 	check("evicted 1m, window starting mid-hour", now.Add(-3*time.Hour), now, 0, 0)
 }
+
+// A bucket without latencies must not fail the batch it came in: the node would send it forever.
+func TestIngestREDWithoutHistogram(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 47, 0, 0, time.UTC)
+	st, err := Open(t.TempDir(), Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b := otelwire.REDBucket{OrgID: "org_r", ServiceID: "svc_1", EnvironmentID: "env_1", BucketUnix: now.Add(-time.Minute).Unix(), Operation: "GET /x", Requests: 3}
+	for _, batch := range []string{"b1", "b2"} {
+		if _, err := st.IngestBatch(context.Background(), "org_r", "red-res", batch, []otelwire.REDBucket{b}, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	red, err := st.QueryRED(context.Background(), "org_r", "red-res", "svc_1", "env_1", now.Add(-10*time.Minute), now)
+	if err != nil || red.TotalRequests != 6 {
+		t.Fatalf("requests = %d, err = %v; want 6", red.TotalRequests, err)
+	}
+}
