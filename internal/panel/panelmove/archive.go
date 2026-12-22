@@ -148,6 +148,8 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 					return r.Context().Err()
 				}
 				if walkErr != nil {
+					// What cannot be read still exists: the target must not take it for deleted.
+					truncated = truncated || !errors.Is(walkErr, fs.ErrNotExist)
 					return nil
 				}
 				if e.Type()&os.ModeSymlink != 0 {
@@ -196,12 +198,17 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 				}
 				f, err := os.Open(p)
 				if err != nil {
+					truncated = truncated || !errors.Is(err, fs.ErrNotExist)
 					return nil
 				}
 				h := sha256.New()
 				sz, err := io.Copy(h, io.LimitReader(f, maxArchiveFileBytes+1))
 				_ = f.Close()
-				if err != nil || sz > maxArchiveFileBytes {
+				if err != nil {
+					truncated = true
+					return nil
+				}
+				if sz > maxArchiveFileBytes {
 					return nil
 				}
 				entries = append(entries, ArchiveFileEntry{
@@ -392,7 +399,7 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 
 	if idx.Truncated {
 		// The list is partial: what it omits still exists on the source.
-		return copied, fmt.Errorf("the source lists only its first %d cold archive files; copy <data-dir>/archive from the old panel", len(idx.Files))
+		return copied, fmt.Errorf("the source could list only %d of its cold archive files; copy <data-dir>/archive from the old panel", len(idx.Files))
 	}
 
 	// Reconcile destination archive tree against source /index: remove stale/purged/rewritten

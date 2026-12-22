@@ -184,3 +184,42 @@ func TestColdArchiveMoveReportsTruncatedIndex(t *testing.T) {
 		t.Fatalf("a file the source still has was pruned: %v", err)
 	}
 }
+
+// A folder the source cannot read still exists there: the target must not delete its copy.
+func TestColdArchiveUnreadableFolderIsNotPruned(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	srcDir, dstDir, bearer := t.TempDir(), t.TempDir(), "test-move-bearer-secret"
+	sum := sha256.Sum256([]byte(bearer))
+	if err := writeSidecar(srcDir, sidecar{ID: "pm_test", Phase: PhasePrepared, AuthHash: hex.EncodeToString(sum[:])}); err != nil {
+		t.Fatal(err)
+	}
+	empty := sha256.Sum256(nil)
+	rel := filepath.Join("archive", "orgs", "acme", "waf-events", "dt=2025-11-01", "part-0001.parquet")
+	for _, dir := range []string{srcDir, dstDir} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, rel), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := fmt.Sprintf(`{"partitions":[{"dataset":"waf-events","day_utc":"2025-11-01","part":"part-0001.parquet","size_bytes":0,"sha256":%q}]}`, hex.EncodeToString(empty[:]))
+	if err := os.WriteFile(filepath.Join(srcDir, "archive", "orgs", "acme", "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	day := filepath.Dir(filepath.Join(srcDir, rel))
+	if err := os.Chmod(day, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(day, 0o700) })
+	srv := httptest.NewServer(Handler(srcDir, nil))
+	defer srv.Close()
+	if _, err := SyncArchivesFromSource(context.Background(), srv.Client(), srv.URL, bearer, dstDir); err == nil {
+		t.Error("a list with an unreadable folder was reported as a complete copy")
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, rel)); err != nil {
+		t.Errorf("a file the source still has was pruned: %v", err)
+	}
+}
