@@ -39,6 +39,7 @@ type qstate struct {
 	nextPoll time.Time
 	interval time.Duration
 	lastTick time.Time
+	woken    bool // a send arrived since the running poll began
 	rr       atomic.Uint32
 }
 
@@ -53,6 +54,7 @@ type dispatcher struct {
 	backends map[string]backendsCache
 	wakeAll  bool
 	wakeKeys map[string]struct{} // specific env|queue keys to poll immediately
+	polling  map[string]bool     // environments with a poll under way
 	wg       sync.WaitGroup
 }
 
@@ -103,12 +105,12 @@ func (s *Server) RunQueues(ctx context.Context) {
 				s.disp.wakeAll = false
 				s.disp.wakeKeys = nil
 				for _, st := range s.disp.state {
-					st.nextPoll, st.interval = time.Time{}, 0
+					st.nextPoll, st.interval, st.woken = time.Time{}, 0, true
 				}
 			} else {
 				for k := range s.disp.wakeKeys {
 					if st := s.disp.state[k]; st != nil {
-						st.nextPoll, st.interval = time.Time{}, 0
+						st.nextPoll, st.interval, st.woken = time.Time{}, 0, true
 					}
 					delete(s.disp.wakeKeys, k)
 				}
@@ -158,8 +160,8 @@ func (s *Server) qstate(key string) *qstate {
 	return st
 }
 
-// dispatchOnce polls the queues that are due, fanning out across environments with bounded
-// concurrency so one slow Valkey does not stall other tenants.
+// dispatchOnce starts polls of the queues that are due. It does not wait for them: each
+// environment has at most one round under way, so a slow Valkey delays only its own queues.
 func (s *Server) dispatchOnce(ctx context.Context) {
 	now := time.Now()
 	jobs := s.jobs()
@@ -168,21 +170,24 @@ func (s *Server) dispatchOnce(ctx context.Context) {
 		j  job
 		st *qstate
 	}
-	var due []dueJob
+	due := map[string][]dueJob{}
 	for _, j := range jobs {
 		key := j.q.env + "|" + j.def.Name
 		live[key] = true
 		st := s.qstate(key)
 		s.disp.mu.Lock()
-		skip := now.Before(st.nextPoll)
+		skip := now.Before(st.nextPoll) || s.disp.polling[j.q.env]
 		s.disp.mu.Unlock()
 		if skip {
 			continue
 		}
-		due = append(due, dueJob{j: j, st: st})
+		due[j.q.env] = append(due[j.q.env], dueJob{j: j, st: st})
 	}
 	runOne := func(dj dueJob) {
 		j, st := dj.j, dj.st
+		s.disp.mu.Lock()
+		st.woken = false
+		s.disp.mu.Unlock()
 		var addrs []string
 		if j.def.Mode == queues.ModePush {
 			addrs = s.localBackends(ctx, j.q.env, j.def.consumer)
@@ -203,7 +208,9 @@ func (s *Server) dispatchOnce(ctx context.Context) {
 				cancel()
 			}
 			s.disp.mu.Lock()
-			st.nextPoll = now.Add(pollMax)
+			if !st.woken {
+				st.nextPoll = now.Add(pollMax)
+			}
 			s.disp.mu.Unlock()
 			return
 		}
@@ -214,24 +221,35 @@ func (s *Server) dispatchOnce(ctx context.Context) {
 		} else {
 			st.interval = min(max(st.interval*2, pollMin), pollMax)
 		}
-		st.nextPoll = now.Add(st.interval)
+		if !st.woken {
+			st.nextPoll = now.Add(st.interval)
+		}
 		s.disp.mu.Unlock()
 	}
-	if len(due) == 1 {
-		runOne(due[0])
-	} else if len(due) > 1 {
-		sem := make(chan struct{}, min(dispatchWorkers, len(due)))
-		var wg sync.WaitGroup
-		for _, dj := range due {
-			sem <- struct{}{}
-			wg.Add(1)
-			go func(dj dueJob) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				runOne(dj)
-			}(dj)
+	for env, jobs := range due {
+		s.disp.mu.Lock()
+		if s.disp.polling == nil {
+			s.disp.polling = map[string]bool{}
 		}
-		wg.Wait()
+		s.disp.polling[env] = true
+		s.disp.mu.Unlock()
+		s.disp.wg.Go(func() {
+			defer func() {
+				s.disp.mu.Lock()
+				delete(s.disp.polling, env)
+				s.disp.mu.Unlock()
+			}()
+			sem := make(chan struct{}, dispatchWorkers)
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			for _, dj := range jobs {
+				sem <- struct{}{}
+				wg.Go(func() {
+					defer func() { <-sem }()
+					runOne(dj)
+				})
+			}
+		})
 	}
 	s.disp.mu.Lock()
 	for k := range s.disp.state {

@@ -5250,7 +5250,8 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   through the panel or the mesh, and it keeps going while the panel is down (the cache is in
   memory; an agent restarted while the panel is down waits for the full sync, like config).
   Several nodes running the same consumer share the queue through atomic claims; the queue's
-  `concurrency` (batches in flight) is a limit on its in-flight set, across nodes. A sleeping
+  `concurrency` (batches in flight) is a limit on its in-flight set, across nodes. Each environment's queues are
+  polled apart from the others', so a Valkey that answers slowly delays only its own deliveries. A sleeping
   preview has no running containers, so nothing is claimed and messages wait (it is not woken).
   Every agent also ticks the queues it caches every 5 s, so delays, alarms and expired leases
   move on wherever nothing consumes. The panel does no delivery and holds no loop for queues.
