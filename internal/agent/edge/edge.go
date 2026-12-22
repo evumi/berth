@@ -132,10 +132,11 @@ func (p *proxyBufferPool) Put(b []byte) {
 
 // Server is the edge proxy. Create it with New; it is safe for concurrent use.
 type Server struct {
-	cfg   Config
-	log   *slog.Logger
-	tag   string
-	tab   atomic.Pointer[table]
+	cfg           Config
+	log           *slog.Logger
+	tag           string
+	ingressTiming string
+	tab           atomic.Pointer[table]
 	mu    sync.Mutex // serializes Apply
 	pools map[string]*pool
 	// outages survives pool rebuilds: it is keyed by host (outage.go).
@@ -291,7 +292,8 @@ func New(cfg Config) *Server {
 	if cfg.IdleConnTimeout <= 0 {
 		cfg.IdleConnTimeout = defaultUpstreamIdleConnTimeout
 	}
-	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, outages: newOutageTracker(), injecting: make(chan struct{}, cfg.MaxInjecting),
+	tag := errorpage.NodeTag(cfg.NodeID)
+	s := &Server{cfg: cfg, log: cfg.Log, tag: tag, ingressTiming: ingressTiming(tag), pools: map[string]*pool{}, outages: newOutageTracker(), injecting: make(chan struct{}, cfg.MaxInjecting),
 		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now),
 		latency: newEdgeLatencyTracker(cfg.Now), traffic: newEdgeTrafficCollector(cfg.Now), proxyPool: newProxyBufferPool()}
 	s.rawIngest = newEdgeRawIngestor(edgeRawIngestConfig{
@@ -435,6 +437,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	pools := map[string]*pool{}
 	profiles := map[string]core.WAFProfile{}
 	decoded := map[string]*scriptProfile{}
+	geoDecoded := map[string]*geoPolicy{}
 	for _, h := range ae.GetHosts() {
 		host := strings.ToLower(strings.TrimSuffix(h.GetHost(), "."))
 		if !validHost.MatchString(host) {
@@ -506,10 +509,16 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			ep.Rules = nil
 			profiles[wp.ID] = ep
 		}
-		gp, err := decodeGeo(h.GetGeoProfileJson())
-		if err != nil {
-			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
-			gp = nil
+		var gp *geoPolicy
+		if rawGeo := h.GetGeoProfileJson(); len(rawGeo) > 0 {
+			if cached, ok := geoDecoded[string(rawGeo)]; ok {
+				gp = cached
+			} else if gp, err = decodeGeo(rawGeo); err != nil {
+				s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
+				gp = nil
+			} else {
+				geoDecoded[string(rawGeo)] = gp
+			}
 		}
 		am, err := decodeAttackMode(h.GetAttackModeJson())
 		if err != nil {

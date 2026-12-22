@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -15,13 +16,22 @@ import (
 // ingress. The list changes while the panel runs, so it is read at each render.
 func TestAgentPassthroughOnEveryIngressNode(t *testing.T) {
 	ctx := context.Background()
+	var hostsMu sync.Mutex
 	hosts := []string{"agents.example.com"}
+	setHosts := func(next []string) {
+		hostsMu.Lock()
+		hosts = next
+		hostsMu.Unlock()
+	}
 	opts := Options{
 		PanelBackend: "http://127.0.0.1:7000", RemotePanelPort: 7000,
 		Passthrough: []Passthrough{{Name: "headscale", Host: "mesh.example.com", Backend: "127.0.0.1:8085"}},
 		AgentPassthrough: func() []Passthrough {
+			hostsMu.Lock()
+			snap := append([]string(nil), hosts...)
+			hostsMu.Unlock()
 			var out []Passthrough
-			for _, h := range hosts {
+			for _, h := range snap {
 				out = append(out, Passthrough{Name: "agent-" + h, Host: h, Backend: "127.0.0.1:7001"})
 			}
 			return out
@@ -61,12 +71,12 @@ func TestAgentPassthroughOnEveryIngressNode(t *testing.T) {
 	}
 
 	// The endpoint is taken off the list: the next push has no route for it.
-	hosts = nil
+	setHosts(nil)
 	if c, f = push(); strings.Contains(c, rule) || strings.Contains(f, rule) {
 		t.Fatalf("a removed name is still routed:\n%s\n%s", c, f)
 	}
 	// One added again without any flag-configured passthrough is enough to be passed on.
-	hosts = []string{"agents.example.com", "MESH.example.com"} // the mesh's own name stays the mesh's
+	setHosts([]string{"agents.example.com", "MESH.example.com"}) // the mesh's own name stays the mesh's
 	c, f = push()
 	if !strings.Contains(c, rule) || !strings.Contains(f, rule) || strings.Count(c, "HostSNI(`mesh.example.com`)") != 1 || !strings.Contains(c, "address: 127.0.0.1:8085") {
 		t.Fatalf("after adding it back:\n%s\n%s", c, f)

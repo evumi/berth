@@ -265,3 +265,44 @@ func TestPurgeListLimits(t *testing.T) {
 		t.Fatalf("%d hosts on the list, want %d", len(got), maxPurges)
 	}
 }
+
+// A backward wall-clock jump (NTP step) or same-timestamp bursts must never disable maxPurges.
+func TestPurgeLimitSurvivesBackwardClockStepAndSameTimestamp(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	m := New(Config{Store: memstore.New(), Routes: &fakeRoutes{}, Edge: fakeEdge{}, Now: func() time.Time { return now }})
+
+	initial := make([]string, maxPurges)
+	for i := range initial {
+		initial[i] = fmt.Sprintf("init-%04d.example.com", i)
+	}
+	if _, err := m.PurgeHosts(ctx, initial, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an NTP backward clock jump of 5 minutes.
+	now = now.Add(-5 * time.Minute)
+	if _, err := m.PurgeHosts(ctx, []string{"after-ntp-1.example.com", "after-ntp-2.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	in, err := m.EdgeInput(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Purges) != maxPurges {
+		t.Fatalf("after backward clock step: %d purges, want %d", len(in.Purges), maxPurges)
+	}
+	// Same-timestamp burst must still enforce maxPurges while preserving the newest batch.
+	if _, err := m.PurgeHosts(ctx, []string{"same-ts.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	in, err = m.EdgeInput(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Purges) != maxPurges {
+		t.Fatalf("after same-timestamp purge: %d purges, want %d", len(in.Purges), maxPurges)
+	}
+	if in.Purges[len(in.Purges)-1].Host != "same-ts.example.com" {
+		t.Fatalf("newest purge lost: last=%+v", in.Purges[len(in.Purges)-1])
+	}
+}

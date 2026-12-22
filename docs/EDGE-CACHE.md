@@ -71,17 +71,20 @@ hit starts background compression. Only one compression runs at a time per node.
 can try again on a later hit. The edge keeps the copy if it saves at least 10% and fits within
 512 KiB. Later hits can use it directly, so Traefik avoids compressing the same bytes on every
 request. Other clients get the stored representation from the edge. Traefik can still apply
-its own `zstd` or `gzip` compression.
+its own `zstd`, `br` or `gzip` compression.
 
-The client must explicitly accept `br` without preferring `identity`. The edge skips this
+The client must explicitly accept `br` without preferring `identity` or another coding (such as
+`zstd` or `gzip`) via RFC 9110 q-values. The edge skips this
 transformation if the request or response says `Cache-Control: no-transform` or if the
 response carries a digest. It sends a weak ETag for the compressed copy and includes
-`Vary: Accept-Encoding` on hits that can vary by coding, including conditional 304 responses.
+`Vary: Accept-Encoding` on cacheable compressible responses, including misses and conditional
+304 responses.
 If the origin changes these restrictions during revalidation, the edge checks the new
 headers before reusing a copy.
 
-Compressed copies count toward `memory_mb`. Copies of disk entries can use up to a quarter
-of that budget. Reducing the budget drops the least recently used copies as needed while
+Compressed copies count toward `memory_mb` (and are reported in `edge_cache_bytes{tier="memory"}`).
+Copies of disk entries can use up to a quarter of that budget. Exceeding or reducing the budget
+drops the least recently used copies as needed while
 keeping the original bodies on disk. A restart discards the compressed copies.
 
 ### Measuring compression cost

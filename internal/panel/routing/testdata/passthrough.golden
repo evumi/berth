@@ -45,6 +45,7 @@ http:
       compress:
         encodings:
           - zstd
+          - br
           - gzip
         minResponseBodyBytes: 1024
         excludedContentTypes:
@@ -103,7 +104,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-807ef08c83c32713327b6a1807802e7bdcb52b65b521dd72dd40ee06151560a2:
+    berth-config-fc3cea4c7451641e6e3531e5fe54766a1938326bc1e957656cfecdcb0b98af02:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

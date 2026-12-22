@@ -56,9 +56,10 @@ type cacheEntry struct {
 	etag     string
 	lastMod  string
 
-	elem *list.Element // in its tier's LRU
-	disk bool
-	br   *brBody // compressed representation (cachebr.go); nil: not eligible
+	elem     *list.Element // in its tier's LRU
+	disk     bool
+	br       *brBody // compressed representation (cachebr.go); nil: not eligible
+	touchGen int64   // cacheStore.lruGen when last placed/promoted (guarded by cacheStore.mu)
 	// fixedCost caches cost() for this version of the headers.
 	fixedCost int64
 
@@ -105,11 +106,15 @@ type cacheStore struct {
 	diskLRU   *list.List
 	memBytes  int64
 	diskBytes int64
+	// brBytes is the total bytes of live br copies held in RAM (both memory-tier and disk-tier).
+	brBytes int64
 	// memCost is what the memory tier really holds: bodies, br copies, and each entry's headers,
 	// keys and bookkeeping. Eviction goes by it: a redirect or 404 without a body costs over a
 	// kilobyte, and counting bodies alone let such entries pile up without any limit.
-	memCost    int64
-	diskBrCost int64 // the part of memCost that is br copies of disk-tier entries
+	memCost        int64
+	diskBrCost     int64 // the part of memCost that is br copies of disk-tier entries
+	lruGen         int64 // monotonic counter for sampled LRU promotion under s.mu
+	memLimitAtomic atomic.Int64
 	// storageDisk are the disk-tier bytes of storage-host entries, in all and per host: they
 	// share half of the disk tier, so a busy bucket cannot push the applications' pages out.
 	storageDisk int64
@@ -128,8 +133,10 @@ type cacheStore struct {
 func newCacheStore(dir string, log *slog.Logger) *cacheStore {
 	var nonce [4]byte
 	_, _ = rand.Read(nonce[:])
-	return &cacheStore{entries: map[string]*cacheEntry{}, primary: map[string][]*cacheEntry{}, memLRU: list.New(), diskLRU: list.New(), hostDisk: map[string]int64{},
+	s := &cacheStore{entries: map[string]*cacheEntry{}, primary: map[string][]*cacheEntry{}, memLRU: list.New(), diskLRU: list.New(), hostDisk: map[string]int64{},
 		memLimit: cacheMemoryDefault, diskLimit: cacheDiskDefault, maxObject: cacheMaxObjectDefault, threshold: cacheMemoryThreshold, dir: dir, runID: hex.EncodeToString(nonce[:]), log: log}
+	s.memLimitAtomic.Store(cacheMemoryDefault)
+	return s
 }
 
 // configure sets the tier limits (bytes) and evicts down to them. diskLimit 0 turns the disk
@@ -138,6 +145,7 @@ func (s *cacheStore) configure(memLimit, diskLimit, maxObject int64) {
 	var toRemove []string
 	s.mu.Lock()
 	s.memLimit, s.diskLimit, s.maxObject = memLimit, diskLimit, maxObject
+	s.memLimitAtomic.Store(memLimit)
 	s.trimDiskBr()
 	s.evict(&toRemove)
 	s.mu.Unlock()
@@ -242,9 +250,27 @@ func varyKeyEnc(primary string, names, vals []string, encoding string) string {
 	return b.String()
 }
 
+// entryEncodingWeight returns the best acceptable (q, explicit, rank) that e can serve to req,
+// considering both its stored encoding and any ready synthesized br copy.
+func entryEncodingWeight(req http.Header, e *cacheEntry) (q float64, exp bool, rank int, ok bool) {
+	q, exp, ok = encodingWeightHeader(req, e.encoding)
+	if ok {
+		rank = encodingRank(e.encoding)
+	}
+	if e.br != nil && e.br.body.Load() != nil {
+		if bq, bok := brPreferredWeight(req); bok {
+			brRank := encodingRank("br")
+			if !ok || bq > q || (bq == q && (!exp || brRank > rank)) {
+				return bq, true, brRank, true
+			}
+		}
+	}
+	return q, exp, rank, ok
+}
+
 // lookup returns the best variant of primary whose Vary values and Content-Encoding match the
 // request, marking it used. Runs under RLock so concurrent cache hits scale linearly across
-// CPU cores, promoting LRU order with a non-blocking TryLock.
+// CPU cores, skipping LRU promotion for hot front/recent entries to avoid TryLock contention.
 func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
 	s.mu.RLock()
 	variants := s.primary[primary]
@@ -252,7 +278,7 @@ func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
 	if len(variants) == 1 {
 		e := variants[0]
 		if varyMatches(req, e.vary, e.varyVals) {
-			if _, _, ok := encodingWeightHeader(req, e.encoding); ok {
+			if _, _, _, ok := entryEncodingWeight(req, e); ok {
 				found = e
 			}
 		}
@@ -264,19 +290,32 @@ func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
 			if !varyMatches(req, e.vary, e.varyVals) {
 				continue
 			}
-			q, exp, ok := encodingWeightHeader(req, e.encoding)
+			q, exp, rank, ok := entryEncodingWeight(req, e)
 			if !ok {
 				continue
 			}
-			rank := encodingRank(e.encoding)
 			if found == nil || q > bestQ || (q == bestQ && (exp && !bestExp || exp == bestExp && rank > bestRank)) {
 				found = e
 				bestQ, bestExp, bestRank = q, exp, rank
 			}
 		}
 	}
+	needPromote := false
+	if found != nil && found.elem != nil {
+		var front *list.Element
+		var lruLen int
+		if found.disk {
+			front, lruLen = s.diskLRU.Front(), s.diskLRU.Len()
+		} else {
+			front, lruLen = s.memLRU.Front(), s.memLRU.Len()
+		}
+		if front != found.elem {
+			threshold := int64(min(16, max(1, lruLen/2)))
+			needPromote = s.lruGen-found.touchGen >= threshold
+		}
+	}
 	s.mu.RUnlock()
-	if found != nil && s.mu.TryLock() {
+	if needPromote && s.mu.TryLock() {
 		if s.entries[found.key] == found {
 			s.touch(found)
 		}
@@ -301,6 +340,8 @@ func (s *cacheStore) touch(e *cacheEntry) {
 	if e.elem == nil {
 		return
 	}
+	s.lruGen++
+	e.touchGen = s.lruGen
 	if e.disk {
 		s.diskLRU.MoveToFront(e.elem)
 	} else {
@@ -396,6 +437,8 @@ func (s *cacheStore) put(e *cacheEntry) bool {
 	}
 	s.entries[e.key] = e
 	s.primary[e.primary] = append(s.primary[e.primary], e)
+	s.lruGen++
+	e.touchGen = s.lruGen
 	if e.disk {
 		e.elem = s.diskLRU.PushFront(e)
 		s.diskBytes += e.size
@@ -594,6 +637,8 @@ func (s *cacheStore) purgePrefix(host, prefix string) int {
 
 type cacheStats struct {
 	memBytes, diskBytes     int64
+	memCost, brBytes        int64
+	diskBrBytes             int64
 	memEntries, diskEntries int
 	evictions               int64
 }
@@ -601,7 +646,16 @@ type cacheStats struct {
 func (s *cacheStore) stats() cacheStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return cacheStats{memBytes: s.memBytes, diskBytes: s.diskBytes, memEntries: s.memLRU.Len(), diskEntries: s.diskLRU.Len(), evictions: s.evictions.Load()}
+	return cacheStats{
+		memBytes:    s.memBytes + s.brBytes,
+		diskBytes:   s.diskBytes,
+		memCost:     s.memCost,
+		brBytes:     s.brBytes,
+		diskBrBytes: s.diskBrCost,
+		memEntries:  s.memLRU.Len(),
+		diskEntries: s.diskLRU.Len(),
+		evictions:   s.evictions.Load(),
+	}
 }
 
 // storageHostStats is what one storage host's entries hold now, both tiers.
@@ -833,6 +887,8 @@ func (s *cacheStore) load() {
 			e.body, e.file, e.disk = body, "", false
 			s.entries[e.key] = e
 			s.primary[e.primary] = append(s.primary[e.primary], e)
+			s.lruGen++
+			e.touchGen = s.lruGen
 			e.elem = s.memLRU.PushFront(e)
 			s.memBytes += e.size
 			s.memCost += e.cost()
@@ -840,6 +896,8 @@ func (s *cacheStore) load() {
 		}
 		s.entries[e.key] = e
 		s.primary[e.primary] = append(s.primary[e.primary], e)
+		s.lruGen++
+		e.touchGen = s.lruGen
 		e.elem = s.diskLRU.PushFront(e)
 		s.diskBytes += e.size
 		s.countStorageDisk(e, 1)

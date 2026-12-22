@@ -104,3 +104,53 @@ func TestIssuedCertificatesDoNotWaitForASlowOrder(t *testing.T) {
 		}
 	})
 }
+
+// Repeated route-push failures (across early publish + final publish or across consecutive syncs)
+// must keep CertError populated instead of erasing it via stale value-copy comparisons in setStatus.
+func TestRepeatedPublishFailurePreservesCertError(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	clk := &clock{t: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)}
+	for org, host := range map[string]string{"org_a": "one.example.com", "org_b": "two.example.net"} {
+		if err := st.Org(org).CreateDomain(ctx, &core.Domain{
+			ID: "dom_" + org, OrgID: org, ServiceID: "s_" + org, EnvironmentID: "e_" + org, Hostname: host, CertStatus: "pending",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pushes atomic.Int32
+	iss := &orderHook{
+		fakeIssuer: &fakeIssuer{fail: map[string]error{}, validity: 90 * 24 * time.Hour, now: clk.now},
+		during: func(name string) {
+			if name == "two.example.net" {
+				for deadline := time.Now().Add(5 * time.Second); pushes.Load() == 0 && time.Now().Before(deadline); {
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+		},
+	}
+	m := NewWithIssuer(Config{
+		MaxOrdersPerHour: 10, MaxOrdersPerOrgPerHour: 10, SlowOrder: time.Millisecond, Now: clk.now,
+	}, st, fakeKeys{}, routeFunc(func() error {
+		pushes.Add(1)
+		return errors.New("no ingress confirmed")
+	}), iss)
+
+	// First Sync: early publish fails, then final publish fails too.
+	if err := m.Sync(ctx); err == nil {
+		t.Fatal("expected first Sync to fail RefreshRoutes")
+	}
+	// Second Sync: domains load from store as deploying+CertError and RefreshRoutes fails again.
+	if err := m.Sync(ctx); err == nil {
+		t.Fatal("expected second Sync to fail RefreshRoutes")
+	}
+	for _, org := range []string{"org_a", "org_b"} {
+		ds, err := st.Org(org).Domains(ctx, "", "")
+		if err != nil || len(ds) != 1 {
+			t.Fatalf("%s domains: %v %v", org, ds, err)
+		}
+		if ds[0].CertStatus != "deploying" || ds[0].CertError == "" {
+			t.Fatalf("%s lost CertError after repeated publish failure: status=%q err=%q", org, ds[0].CertStatus, ds[0].CertError)
+		}
+	}
+}

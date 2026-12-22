@@ -126,7 +126,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Server", errorpage.ServerName)
 	berthID := errorpage.ID(s.tag, deploymentOf(e), rid)
 	h.Set("X-Berth-Id", berthID)
-	h.Set("Server-Timing", ingressTiming(s.tag))
+	h.Set("Server-Timing", s.ingressTiming)
 	if e == nil {
 		// The cache's Prometheus text, for a scraper on this node: the listener is loopback
 		// only and Traefik routes by tenant hostname, so a loopback Host never comes from a
@@ -189,9 +189,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
 		lr := s.latency.track(e.cfg.GetServiceId(), e.cfg.GetEnvId())
 		defer lr.finish()
-		r = withClientIPCache(r)
-		if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
-			c.latency = lr
+		if e.static == nil || len(e.static.proxies) > 0 {
+			r = withClientIPCache(r)
+			if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
+				c.latency = lr
+			}
 		}
 	}
 	if e.static != nil {
@@ -1072,7 +1074,10 @@ func privatize(h http.Header) {
 }
 
 func addVary(h http.Header, field string) {
-	for _, line := range h.Values("Vary") {
+	for _, line := range h["Vary"] {
+		if line == field {
+			return
+		}
 		for v := range strings.SplitSeq(line, ",") {
 			v = strings.TrimSpace(v)
 			if v == "*" || strings.EqualFold(v, field) {
@@ -1080,7 +1085,7 @@ func addVary(h http.Header, field string) {
 			}
 		}
 	}
-	h.Add("Vary", field)
+	h["Vary"] = append(h["Vary"], field)
 }
 
 // forwarded restores the X-Forwarded-* headers Traefik set (ReverseProxy.Rewrite removes them

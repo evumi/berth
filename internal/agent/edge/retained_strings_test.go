@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/evumi/berth/internal/core"
 )
@@ -98,4 +99,27 @@ func TestRawEventsCountWhatTheyHold(t *testing.T) {
 	if _, n := in.drainShards(); n != 2 || in.pendingBytes.Load() != 0 || in.pendingRows.Load() != 0 {
 		t.Fatalf("after draining %d events: %d bytes, %d rows pending", n, in.pendingBytes.Load(), in.pendingRows.Load())
 	}
+}
+
+// truncateUTF8 must detach even short substrings from large backing request buffers.
+func TestTruncateUTF8ClonesShortSubstrings(t *testing.T) {
+	backing := "/short" + strings.Repeat("x", 256<<10)
+	sub := backing[:6]
+	got := truncateUTF8(sub, 256)
+	if got != "/short" {
+		t.Fatalf("got %q, want /short", got)
+	}
+	if unsafe.StringData(got) == unsafe.StringData(sub) {
+		t.Fatal("truncateUTF8 returned an alias into the backing buffer when len(s) <= maxBytes")
+	}
+	before := liveHeap()
+	kept := make([]string, 0, 100)
+	for i := range 100 {
+		huge := fmt.Sprintf("/p%02d", i) + strings.Repeat("z", 256<<10)
+		kept = append(kept, truncateUTF8(huge[:4], 256))
+	}
+	if grown := liveHeap() - before; grown > 4<<20 {
+		t.Fatalf("short truncateUTF8 results retained %d KiB", grown>>10)
+	}
+	runtime.KeepAlive(kept)
 }

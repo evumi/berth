@@ -207,15 +207,7 @@ func evictOldestIP(m map[string]*rumBucket) bool {
 	return true
 }
 
-func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok bool) {
-	now := st.now()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	if st.inFlight >= maxRUMInFlight || st.hostFlight[host] >= maxRUMInFlightPerHost {
-		return nil, false
-	}
-
+func (st *otelRUMState) allowRateLocked(now time.Time, host, ip string) bool {
 	if st.totalIPCount > maxRUMIPBucketsTotal/2 && (st.lastSweep.IsZero() || now.Sub(st.lastSweep) >= time.Second) {
 		st.sweepIdleLocked(now, host)
 		st.lastSweep = now
@@ -266,7 +258,7 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 	}
 	ib.lastSeen = now
 	if !ib.lim.AllowN(now, 1) {
-		return nil, false
+		return false
 	}
 
 	// The host budget is charged only for what the client itself may still send.
@@ -276,10 +268,20 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 		st.hostLimit[host] = hb
 	}
 	hb.lastSeen = now
-	if !hb.lim.AllowN(now, 1) {
+	return hb.lim.AllowN(now, 1)
+}
+
+func (st *otelRUMState) allowRate(host, ip string) bool {
+	now := st.now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.allowRateLocked(now, host, ip)
+}
+
+func (st *otelRUMState) acquireSlotLocked(host string) (release func(), ok bool) {
+	if st.inFlight >= maxRUMInFlight || st.hostFlight[host] >= maxRUMInFlightPerHost {
 		return nil, false
 	}
-
 	st.inFlight++
 	st.hostFlight[host]++
 	return func() {
@@ -292,6 +294,25 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 		}
 		st.mu.Unlock()
 	}, true
+}
+
+func (st *otelRUMState) acquireSlot(host string) (release func(), ok bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.acquireSlotLocked(host)
+}
+
+func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok bool) {
+	now := st.now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.inFlight >= maxRUMInFlight || st.hostFlight[host] >= maxRUMInFlightPerHost {
+		return nil, false
+	}
+	if !st.allowRateLocked(now, host, ip) {
+		return nil, false
+	}
+	return st.acquireSlotLocked(host)
 }
 
 func decodeOTelRUM(raw []byte) (*core.OTelRUMProfile, error) {
@@ -395,13 +416,13 @@ func (s *Server) serveOTelRUM(w http.ResponseWriter, r *http.Request, t *table, 
 	if clientIP == "" {
 		clientIP = "unknown"
 	}
-	release, allowed := s.rum.allowAndAcquire(host, clientIP)
-	if !allowed {
+	// Rate-limit before buffering the body, then receive the bounded body before acquiring
+	// a shared forwarding slot so slow uploads cannot exhaust slots for other tenants.
+	if !s.rum.allowRate(host, clientIP) {
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
-	defer release()
 
 	body, err := receiveBody(w, r, maxRUMBodyBytes)
 	if err != nil {
@@ -416,6 +437,14 @@ func (s *Server) serveOTelRUM(w http.ResponseWriter, r *http.Request, t *table, 
 		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+
+	release, allowed := s.rum.acquireSlot(host)
+	if !allowed {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	defer release()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -493,11 +522,14 @@ func traceIDSampled(traceID string, ratio *float64) bool {
 	return float64(v)/float64(math.MaxUint64) < *ratio
 }
 
-// truncateUTF8 cuts s to at most maxBytes. The result is a copy: a slice of a request's URL or
-// header keeps the whole of it, up to a megabyte, for as long as the slice is kept.
+// truncateUTF8 cuts s to at most maxBytes. The result is always a fresh copy: a short slice of
+// a request's URL or header otherwise pins the whole underlying buffer for as long as kept.
 func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
-		return s
+		return strings.Clone(s)
 	}
 	n := maxBytes
 	for n > 0 && !utf8.RuneStart(s[n]) {

@@ -52,15 +52,28 @@ type Config struct {
 }
 
 type Manager struct {
-	c      Config
-	mu     sync.Mutex
-	purges []purge
-	seq    int64
+	c       Config
+	mu      sync.Mutex
+	purges  []purge
+	seq     int64
+	lastNow time.Time
 }
 
 type purge struct {
 	id, host, prefix string
+	seq              int64
 	at               time.Time
+}
+
+// nowLocked returns a non-decreasing timestamp under m.mu so concurrent calls and backward
+// wall-clock steps (NTP) cannot invert purge order or disable list bounds.
+func (m *Manager) nowLocked() time.Time {
+	now := m.c.Now()
+	if !m.lastNow.IsZero() && now.Before(m.lastNow) {
+		return m.lastNow
+	}
+	m.lastNow = now
+	return now
 }
 
 // NodeStatus is one ingress node's cache as of its last heartbeat.
@@ -204,12 +217,13 @@ func (m *Manager) PurgeHosts(ctx context.Context, hosts []string, prefix string)
 }
 
 func (m *Manager) purgeHosts(ctx context.Context, hosts []string, prefix string) (int, error) {
-	now := m.c.Now()
 	m.mu.Lock()
+	now := m.nowLocked()
+	batchSeq := m.seq
 	n := 0
 	for _, h := range hosts {
 		m.seq++
-		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(h), prefix: prefix, at: now}
+		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(h), prefix: prefix, seq: m.seq, at: now}
 		own := 0
 		kept := slices.DeleteFunc(m.purges, func(q purge) bool {
 			if now.Sub(q.at) > purgeWindow || q.host == p.host && strings.HasPrefix(q.prefix, p.prefix) {
@@ -227,7 +241,10 @@ func (m *Manager) purgeHosts(ctx context.Context, hosts []string, prefix string)
 		m.purges = append(kept, p)
 		n++
 	}
-	older := slices.IndexFunc(m.purges, func(q purge) bool { return !q.at.Before(now) })
+	older := slices.IndexFunc(m.purges, func(q purge) bool { return q.seq > batchSeq })
+	if older < 0 {
+		older = len(m.purges)
+	}
 	if drop := min(len(m.purges)-maxPurges, older); drop > 0 {
 		m.purges = slices.Delete(m.purges, 0, drop)
 	}
@@ -289,8 +306,8 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		h.CacheOff = v
 		out.Hosts[d.ID] = h
 	}
-	now := m.c.Now()
 	m.mu.Lock()
+	now := m.nowLocked()
 	kept := m.purges[:0]
 	for _, p := range m.purges {
 		if now.Sub(p.at) <= purgeWindow {

@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +73,7 @@ type View struct {
 	Nodes           []NodeStatus     `json:"nodes"`
 	DatabaseVersion string           `json:"database_version"`
 	Error           string           `json:"error,omitempty"`
+	DroppedHosts    int              `json:"dropped_hosts,omitempty"`
 }
 type Manager struct {
 	c Config
@@ -200,6 +203,10 @@ func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
 func (m *Manager) Kick() {
 	m.mu.Lock()
 	m.applied = ""
+	// A new service toggle or setting change keeps the same snapshot key when GeoPlatform and
+	// node readiness did not change; clear route failure backoff so it pushes right away.
+	m.routeFailedKey = ""
+	m.routeFailedAt = time.Time{}
 	m.generation++
 	m.mu.Unlock()
 	select {
@@ -271,7 +278,7 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 	hash := sha256.Sum256(b)
 	key := hex.EncodeToString(hash[:])
 	m.mu.Lock()
-	applied, why := m.applied, m.routeError
+	applied, why, dropped := m.applied, m.routeError, m.geoDropped
 	m.mu.Unlock()
 	if p.Enabled {
 		v.State = "preparing"
@@ -284,6 +291,12 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 		for _, n := range v.Nodes {
 			if n.State == "failed" || n.State == "agent_too_old" {
 				v.State = "failed"
+			}
+		}
+		if dropped > 0 {
+			v.DroppedHosts = dropped
+			if v.State == "active" {
+				v.State = "degraded"
 			}
 		}
 	} else if !wantsDatabase(p) {
@@ -299,6 +312,9 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 	// that no longer exists. Surface it instead of silently selecting nothing (G7).
 	if v.Error == "" && !defaultNodeExists {
 		v.Error = "The saved default fallback node no longer exists; choose another node and save"
+	}
+	if v.Error == "" && p.Enabled && dropped > 0 {
+		v.Error = fmt.Sprintf("%d opted-in domain(s) exceeded the route push geo profile budget and are served without geographic routing", dropped)
 	}
 	return v, ready, key, nil
 }
@@ -485,6 +501,7 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		return nil, err
 	}
 	if !ready {
+		m.warnGeoDropped(0, 0, 0)
 		return out, nil
 	}
 	ip, err := m.c.IPs.ClientIP(ctx)
@@ -503,7 +520,11 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 	svcs := map[[2]string]*core.Service{}
 	envs := map[[2]string]*core.Environment{}
 	policies := map[[2]string]*core.ServiceGeoRouting{}
-	var geoHosts []string
+	type geoHostRef struct {
+		id        string
+		createdAt time.Time
+	}
+	var geoHosts []geoHostRef
 	for _, d := range ds {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
@@ -558,23 +579,32 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		if !enabled {
 			continue
 		}
-		geoHosts = append(geoHosts, d.ID)
+		geoHosts = append(geoHosts, geoHostRef{id: d.ID, createdAt: d.CreatedAt})
 	}
 	profile := &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, DefaultNodeAuto: v.Settings.DefaultNodeAuto, Rules: v.Settings.Rules, ClientIP: ip}
 	b, _ := json.Marshal(profile)
-	// Hosts beyond the budget are served without geo routing; the same ones every time (by id),
-	// so a push does not move geo routing from one tenant's domain to another's.
+	// Hosts beyond the budget are served without geo routing. Order oldest domains first
+	// (CreatedAt ascending, ID as tie-breaker) so adding a new domain with a random dom_ ID
+	// never evicts an existing domain from geo routing.
 	if limit := maxGeoBytes / max(len(b), 1); len(geoHosts) > limit {
-		slices.Sort(geoHosts)
+		slices.SortFunc(geoHosts, func(a, b geoHostRef) int {
+			if !a.createdAt.Equal(b.createdAt) {
+				if a.createdAt.Before(b.createdAt) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.id, b.id)
+		})
 		m.warnGeoDropped(len(geoHosts)-limit, limit, len(b))
 		geoHosts = geoHosts[:limit]
 	} else {
 		m.warnGeoDropped(0, limit, len(b))
 	}
-	for _, id := range geoHosts {
-		h := out.Hosts[id]
+	for _, ref := range geoHosts {
+		h := out.Hosts[ref.id]
 		h.Geo = profile
-		out.Hosts[id] = h
+		out.Hosts[ref.id] = h
 	}
 	return out, nil
 }

@@ -181,7 +181,7 @@ func TestCompressAttachedToTenantEdgeAndPanelNotACME(t *testing.T) {
 		t.Fatal("berth-compress middleware definition missing")
 	}
 	if mw.Compress.MinResponseBodyBytes != 1024 ||
-		!slices.Equal(mw.Compress.Encodings, []string{"zstd", "gzip"}) {
+		!slices.Equal(mw.Compress.Encodings, []string{"zstd", "br", "gzip"}) {
 		t.Fatalf("compress settings: %+v", mw.Compress)
 	}
 	// Traefik excludes nothing but application/grpc by itself: streams must stay unbuffered, and

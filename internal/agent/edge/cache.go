@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -83,6 +82,9 @@ type edgeCache struct {
 	revalidating chan struct{}
 	// compressing holds the token of the one background compression in flight (cachebr.go).
 	compressing chan struct{}
+	compressMu  sync.Mutex
+	closed      bool
+	compressWG  sync.WaitGroup
 
 	hfp [hfpShards]hfpShard
 
@@ -281,8 +283,13 @@ func (c *edgeCache) saveCounters() {
 	}
 }
 
-// close keeps what a restart would lose: the memory tier's entries and the counters.
+// close waits for any in-flight background compression and keeps what a restart would lose:
+// the memory tier's entries and the counters.
 func (c *edgeCache) close() {
+	c.compressMu.Lock()
+	c.closed = true
+	c.compressMu.Unlock()
+	c.compressWG.Wait()
 	c.saveCounters()
 	if !c.enabled.Load() {
 		return
@@ -332,13 +339,20 @@ func (c *edgeCache) configure(cfg *agentpb.EdgeCacheConfig) {
 	raiseMemoryLimit(mem + maxHotStaticCacheBytes)
 }
 
-// raiseMemoryLimit makes room for the edge's caches in the process's soft memory limit. The
-// agent sets 128 MiB for itself (cmd/berth-agent); the caches live in the same heap and may
-// hold 384 MiB, and once the live heap is over the limit the GC runs back to back and takes up
-// to half of the CPU from every request on the node. An operator's GOMEMLIMIT stays as set.
+// systemMemoryBytes detects total available host/cgroup memory (0 when unknown); overridable in tests.
+var systemMemoryBytes = detectSystemMemory
+
+// raiseMemoryLimit makes room for the edge's caches in the process's soft memory limit, bounded
+// against available system/cgroup memory so an oversized cache setting never disables Go's soft
+// limit. An operator's GOMEMLIMIT stays as set.
 var raiseMemoryLimit = func(caches int64) {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
 	if base := agentMemoryBase(); base > 0 {
-		debug.SetMemoryLimit(base + caches)
+		if limit := computeMemoryLimit(base, caches, systemMemoryBytes()); limit > 0 {
+			debug.SetMemoryLimit(limit)
+		}
 	}
 }
 
@@ -473,6 +487,12 @@ func (c *edgeCache) writeMetrics(w http.ResponseWriter) {
 	fmt.Fprintln(w, "# HELP edge_cache_bytes Bytes held per tier.")
 	fmt.Fprintln(w, "# TYPE edge_cache_bytes gauge")
 	fmt.Fprintf(w, "edge_cache_bytes{tier=\"memory\"} %d\nedge_cache_bytes{tier=\"disk\"} %d\n", st.memBytes, st.diskBytes)
+	fmt.Fprintln(w, "# HELP edge_cache_memory_cost_bytes Total memory budget charged (bodies, compressed copies, headers and bookkeeping).")
+	fmt.Fprintln(w, "# TYPE edge_cache_memory_cost_bytes gauge")
+	fmt.Fprintf(w, "edge_cache_memory_cost_bytes %d\n", st.memCost)
+	fmt.Fprintln(w, "# HELP edge_cache_br_bytes Compressed Brotli copies held in memory by entry tier.")
+	fmt.Fprintln(w, "# TYPE edge_cache_br_bytes gauge")
+	fmt.Fprintf(w, "edge_cache_br_bytes{tier=\"memory\"} %d\nedge_cache_br_bytes{tier=\"disk\"} %d\n", st.brBytes-st.diskBrBytes, st.diskBrBytes)
 	fmt.Fprintln(w, "# HELP edge_cache_entries Entries held per tier.")
 	fmt.Fprintln(w, "# TYPE edge_cache_entries gauge")
 	fmt.Fprintf(w, "edge_cache_entries{tier=\"memory\"} %d\nedge_cache_entries{tier=\"disk\"} %d\n", st.memEntries, st.diskEntries)
@@ -655,9 +675,6 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 			ent = nil // old entries used untrusted inbound headers as Vary values
 		}
 	}
-	if ent != nil && !acceptsEncoding(r, ent.encoding) {
-		ent = nil
-	}
 	if ent != nil && e.analytics != nil && isHTML(ent.header) {
 		ent = nil // stored before analytics was on: a hit would skip the snippet
 	}
@@ -692,7 +709,7 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 			case <-r.Context().Done():
 				return
 			}
-			if fe := f.entry; fe != nil && slicesEqual(varyValues(r.Header, fe.vary), fe.varyVals) && acceptsEncoding(r, fe.encoding) {
+			if fe := f.entry; fe != nil && slicesEqual(varyValues(r.Header, fe.vary), fe.varyVals) && entryAcceptsEncoding(r, fe) {
 				if s.serveEntry(w, r, fe, cacheHit, rid) {
 					return
 				}
@@ -789,6 +806,11 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			}
 			return actPass
 		}
+		if brEligibleHeaders(status, h, p.encoding) {
+			if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err != nil || (cl >= cacheBrMin && cl <= cacheBrMax) {
+				addVary(h, "Accept-Encoding")
+			}
+		}
 		params = p
 		return actTee
 	})
@@ -800,7 +822,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	case cw.act == actDiscard && verdict == cacheRevalidated:
 		h := refreshedHeader(ent.header, storedHeader(cw.hdr))
 		p, ok := responsePolicy(ent.status, h, start, respTime)
-		if !ok || !slices.Equal(p.vary, ent.vary) {
+		if !ok || !sameVarySet(p.vary, ent.vary) {
 			// A 304 can forbid storage or change the fields in the variant key.
 			// Only a foreground request still needs an answer from the origin.
 			c.st.removeKey(ent.key)
@@ -910,23 +932,29 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	if w == nil {
 		return true
 	}
-	host := hostOnly(r.Host)
-	var body io.ReadCloser
 	br := s.cache.brFor(r, ent)
+	if br == nil && !acceptsEncoding(r, ent.encoding) {
+		// Concurrent disk-br eviction removed the only representation this client accepts.
+		return false
+	}
 	unchanged := notModified(r, ent)
+	var memBody []byte
+	var diskBody io.ReadCloser
 	if r.Method == http.MethodGet && !unchanged {
 		if br != nil {
-			body = io.NopCloser(bytes.NewReader(br))
+			memBody = br
+		} else if !ent.disk {
+			memBody = ent.body
 		} else {
 			var err error
-			if body, err = s.cache.st.open(ent); err != nil {
+			if diskBody, err = s.cache.st.open(ent); err != nil {
 				s.cache.st.removeEntry(ent)
 				return false
 			}
+			defer diskBody.Close()
 		}
-		defer body.Close()
 	}
-	s.cache.count(host, result)
+	s.cache.count(ent.host, result)
 	h := w.Header()
 	status := ent.status
 	if unchanged {
@@ -947,8 +975,10 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 			brHeader(h, len(br))
 		}
 		// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
-		stripBerthTiming(h)
-		h.Add("Server-Timing", ingressTiming(s.tag))
+		if len(h["Server-Timing"]) > 0 {
+			stripBerthTiming(h)
+		}
+		h["Server-Timing"] = append(h["Server-Timing"], s.ingressTiming)
 	}
 	if ent.br != nil {
 		addVary(h, "Accept-Encoding")
@@ -957,14 +987,18 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
 	h.Set(CacheHeader, result)
 	w.WriteHeader(status)
-	if body != nil {
+	if memBody != nil || diskBody != nil {
 		// A hit does not pass the response inspection, which is where a request gives back its
 		// WAF response transaction. Give it back before the body: a slow reader of a large
 		// cached object otherwise keeps one for as long as it reads.
 		if state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState); state != nil {
 			state.finish()
 		}
-		_, _ = io.Copy(w, body)
+		if memBody != nil {
+			_, _ = w.Write(memBody)
+		} else {
+			_, _ = io.Copy(w, diskBody)
+		}
 	}
 	return true
 }

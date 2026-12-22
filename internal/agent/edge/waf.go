@@ -109,6 +109,9 @@ const bodyReceiveTimeout = 5 * time.Second
 // client that stalls must not keep what the request holds. A longer body comes back with more
 // than limit bytes.
 func receiveBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout)) // not every writer has deadlines
 	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))

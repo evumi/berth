@@ -78,3 +78,31 @@ func TestDatabaseStaysLoadedWhileRoutesUnconfirmed(t *testing.T) {
 		t.Fatal("databases stayed loaded after the routes were confirmed")
 	}
 }
+
+// Kick() (e.g. a service toggling geo routing on/off while platform settings stay unchanged)
+// must clear routeFailedKey so the push runs immediately instead of stalling for routeRetryEvery.
+func TestKickClearsFailedRouteBackoff(t *testing.T) {
+	ctx := context.Background()
+	m, _ := cityManager(t)
+	calls := 0
+	fail := true
+	m.c.Routes = routesFunc(func(context.Context) error {
+		calls++
+		if fail {
+			return errors.New("node b did not confirm")
+		}
+		return nil
+	})
+	for range 4 {
+		m.sync(ctx)
+	}
+	if calls != 1 {
+		t.Fatalf("periodic ticks pushed %d times, want 1", calls)
+	}
+	fail = false
+	m.Kick()
+	m.sync(ctx)
+	if calls != 2 {
+		t.Fatalf("Kick did not bypass route failure backoff: %d calls, want 2", calls)
+	}
+}

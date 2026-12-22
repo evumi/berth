@@ -590,9 +590,6 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		// The signed certificate is now included in an acknowledged route refresh.
 		// Existing nodes marked degraded/offline still recover through normal node reconciliation.
-		for i := range activate {
-			activate[i].CertStatus = "deploying"
-		}
 		m.setStatus(ctx, activate, "issued", "")
 		if err := m.activateProjectCertificates(ctx); err != nil {
 			return err
@@ -853,12 +850,15 @@ func leafOf(certPEM []byte) (*x509.Certificate, error) {
 }
 
 func (m *Manager) setStatus(ctx context.Context, ds []core.Domain, status, msg string) {
-	for _, d := range ds {
+	for i := range ds {
+		d := &ds[i]
 		if d.CertStatus == status && d.CertError == msg {
 			continue
 		}
+		prevStatus, prevErr := d.CertStatus, d.CertError
 		d.CertStatus, d.CertError = status, msg
-		if err := m.st.Org(d.OrgID).UpdateDomain(ctx, &d); err != nil && !errors.Is(err, core.ErrNotFound) {
+		if err := m.st.Org(d.OrgID).UpdateDomain(ctx, d); err != nil && !errors.Is(err, core.ErrNotFound) {
+			d.CertStatus, d.CertError = prevStatus, prevErr
 			m.log.Warn("update domain cert status", "domain", d.ID, "err", err)
 		}
 	}

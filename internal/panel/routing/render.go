@@ -417,10 +417,11 @@ type compressMW struct {
 const CompressionEnabled = true
 
 var compressSettings = middleware{Compress: &compressMW{
-	// No br here: Traefik compresses on every request, and its br (level 6, not configurable)
-	// costs four to six times gzip's CPU for about a tenth fewer bytes. The edge serves br
-	// itself where it can compress once: static bundles and its response cache.
-	Encodings:            []string{"zstd", "gzip"},
+	// Keep br alongside zstd and gzip: when the edge already returns Content-Encoding: br
+	// (static bundles and warmed cache hits), Traefik passes it through without re-compressing,
+	// while cache misses, dynamic/SSR/injected responses, br-only clients, and older agents
+	// during rolling upgrades still get Brotli.
+	Encodings:            []string{"zstd", "br", "gzip"},
 	MinResponseBodyBytes: 1024,
 	// Traefik has no default exclusions but application/grpc: without this list every image,
 	// font, video and archive is compressed again on every request and comes out no smaller.
@@ -904,6 +905,18 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 	sort.Strings(expect)
 
 	var ae *agentpb.ApplyEdge
+	var geoJSON map[*core.GeoProfile][]byte
+	marshalGeo := func(p *core.GeoProfile) []byte {
+		if b, ok := geoJSON[p]; ok {
+			return b
+		}
+		b, _ := json.Marshal(p)
+		if geoJSON == nil {
+			geoJSON = map[*core.GeoProfile][]byte{}
+		}
+		geoJSON[p] = b
+		return b
+	}
 	for _, dm := range in.Domains {
 		host := strings.ToLower(dm.Hostname)
 		if !isValidHost(host) {
@@ -1022,7 +1035,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			}
 			if onEdge {
 				if eh.Geo != nil {
-					h.GeoProfileJson, _ = json.Marshal(eh.Geo)
+					h.GeoProfileJson = marshalGeo(eh.Geo)
 				}
 				if eh.Script != nil && !opt.NoMoe {
 					h.ScriptProfileJson, _ = json.Marshal(eh.Script)
@@ -1111,7 +1124,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			h := &agentpb.EdgeHost{Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
 				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, CacheOff: eh.CacheOff, Deployment: eh.Deployment}
 			if eh.Geo != nil {
-				h.GeoProfileJson, _ = json.Marshal(eh.Geo)
+				h.GeoProfileJson = marshalGeo(eh.Geo)
 			}
 			if eh.Script != nil && !opt.NoMoe {
 				h.ScriptProfileJson, _ = json.Marshal(eh.Script)
