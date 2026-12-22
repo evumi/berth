@@ -60,6 +60,7 @@ type run struct {
 	only                []string // nodes the image exists on (locally built images)
 	imageArch           string   // architecture the image was built for ("" when unknown)
 	vars                map[string]string
+	varState            string                   // which variables vars came from (variableState)
 	configFiles         []*agentpb.ContainerFile // the service's own files in this environment
 	duckEnv             map[string]string        // platform DuckDB variables, over vars
 	ext                 *store.ExternalAccess    // enabled database external access (external.go)
@@ -360,6 +361,12 @@ func (r *run) execute(ctx context.Context) error {
 			return fmt.Errorf("could not prepare the service's variables: %w", err)
 		}
 	}
+	// Before the values: a change in between then only makes a later wake run predeploy again.
+	varState, err := r.variableState(ctx)
+	if err != nil {
+		return fmt.Errorf("could not load the service's variables: %w", err)
+	}
+	r.varState = varState
 	vars, red, err := r.o.secrets.Resolve(ctx, r.os, env.ID, svc.ID)
 	if err != nil {
 		return fmt.Errorf("could not load the service's variables: %w", err)

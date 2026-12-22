@@ -12,25 +12,53 @@ import (
 // A wake from scale to zero used to run the predeploy command (migrations) before the visitor
 // got an answer, every time.
 func TestWakeRunsPredeployOnlyWhenSettingsChanged(t *testing.T) {
-	later := func(by, service string) func(*testing.T, *tenv) {
+	type step func(*testing.T, *tenv)
+	at := time.Minute
+	set := func(by, service string) step {
 		return func(t *testing.T, e *tenv) {
-			v := &core.Variable{ProjectID: e.proj, EnvironmentID: e.env, ServiceID: service, Key: "DATABASE_URL", Ciphertext: []byte("x"), Nonce: []byte("n"),
-				UpdatedBy: by, UpdatedAt: e.o.cfg.Now().Add(time.Minute)}
+			at += time.Minute
+			v := &core.Variable{ID: "var_" + service, ProjectID: e.proj, EnvironmentID: e.env, ServiceID: service, Key: "DATABASE_URL", Ciphertext: []byte("x"), Nonce: []byte("n"),
+				UpdatedBy: by, UpdatedAt: e.o.cfg.Now().Add(at)}
 			if err := e.st.Org(e.org).SetVariable(context.Background(), v); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
+	remove := func(t *testing.T, e *tenv) {
+		os := e.st.Org(e.org)
+		vars, err := os.Variables(context.Background(), e.env)
+		if err != nil || len(vars) != 1 {
+			t.Fatalf("variables %+v, %v", vars, err)
+		}
+		if err := os.DeleteVariable(context.Background(), vars[0].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setOrg := func(previews bool) step {
+		return func(t *testing.T, e *tenv) {
+			at += time.Minute
+			v := &core.OrgVariable{Key: "DATABASE_URL", Ciphertext: []byte("x"), Nonce: []byte("n"), Production: !previews, Previews: previews, UpdatedBy: "usr_1", UpdatedAt: e.o.cfg.Now().Add(at)}
+			if err := e.st.Org(e.org).SetOrgVariable(context.Background(), v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	for _, tt := range []struct {
-		name   string
-		change func(*testing.T, *tenv)
-		want   int // predeploy runs after the first deployment's
+		name           string
+		before, change step // the first deployment, and the first wake
+		want           int  // predeploy runs after the first deployment's
 	}{
-		{name: "nothing changed", want: 0},
-		{name: "someone changed the service's variable", change: later("usr_1", "svc_app"), want: 1},
-		{name: "someone changed an environment variable", change: later("usr_1", ""), want: 1},
-		{name: "another service's variable", change: later("usr_1", "svc_other"), want: 0},
-		{name: "the platform rewrote a link variable", change: later("", "svc_app"), want: 0},
+		{name: "nothing changed", before: set("usr_1", "svc_app"), want: 0},
+		{name: "someone set the service's variable", change: set("usr_1", "svc_app"), want: 1},
+		{name: "someone changed the service's variable", before: set("usr_1", "svc_app"), change: set("usr_1", "svc_app"), want: 1},
+		{name: "someone changed an environment variable", change: set("usr_1", ""), want: 1},
+		{name: "someone deleted the service's variable", before: set("usr_1", "svc_app"), change: remove, want: 1},
+		{name: "another service's variable", change: set("usr_1", "svc_other"), want: 0},
+		{name: "another service's variable is gone", before: set("usr_1", "svc_other"), change: remove, want: 0},
+		{name: "the platform rewrote a link variable", before: set("", "svc_app"), change: set("", "svc_app"), want: 0},
+		{name: "an organization variable", change: setOrg(false), want: 1},
+		{name: "an organization variable for previews", change: setOrg(true), want: 0},
+		{name: "the panel restarted", change: func(_ *testing.T, e *tenv) { e.o.predeployed.Clear() }, want: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -46,6 +74,9 @@ func TestWakeRunsPredeployOnlyWhenSettingsChanged(t *testing.T) {
 				e.agents.emit(req, &agentpb.LogChunk{Kind: agentpb.LogKind_LOG_KIND_JOB, Eof: true})
 				return &agentpb.CommandResult{RequestId: req, Ok: true, Result: &agentpb.CommandResult_RunJob{RunJob: &agentpb.RunJobResult{}}}
 			})
+			if tt.before != nil {
+				tt.before(t, e)
+			}
 			e.wait(e.queue("svc_app", nil).ID, core.DeployLive)
 			e.settle()
 			if runs != 1 {
@@ -64,8 +95,8 @@ func TestWakeRunsPredeployOnlyWhenSettingsChanged(t *testing.T) {
 				}
 				e.wait(d.ID, core.DeployLive)
 				e.settle()
-				if wake == 1 && runs != 1+tt.want {
-					t.Fatalf("after the first wake predeploy ran %d times, want %d", runs, 1+tt.want)
+				if runs != 1+tt.want {
+					t.Fatalf("after wake %d predeploy ran %d times, want %d", wake, runs, 1+tt.want)
 				}
 			}
 			// The jobs stay with the version: the next release runs the command again.

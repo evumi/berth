@@ -319,6 +319,9 @@ type Orchestrator struct {
 	// settle: a route sync after finished runs is in flight (settleRoutes); settleAgain: one
 	// more finished while it was.
 	settling, settleAgain bool
+	// predeployed is the last predeployRun of each {service, environment}. In memory only: what
+	// a restart forgot runs once more.
+	predeployed sync.Map
 
 	dbCertMu      sync.Mutex
 	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)

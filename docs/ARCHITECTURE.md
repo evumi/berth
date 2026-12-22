@@ -5200,9 +5200,9 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   image (run id `pre_...`, timeout 30 min); its output goes into the deployment log prefixed
   `[predeploy] `. A non-zero exit, a timeout or a refused job fails the deployment and the old
   version keeps serving untouched. Stateful services with volumes cannot have one. A wake from
-  scale to zero starts what already went live, so it runs the command again only when someone
-  changed a variable of the service or an organization variable that applies to it since;
-  resuming a paused service runs it.
+  scale to zero starts what already went live, so it runs the command again only when someone set
+  or deleted a variable that reaches the service since, or when the panel restarted in between
+  (what the command last ran with is kept in memory); resuming a paused service runs it.
 - **Teardown and leftovers**: a cancel (API, a deleted service via `Hooks.ServiceDeleting`, a
   closed or sleeping preview noticed by the run's 15 s watch) persists `cancel_requested` and
   sends `CancelJob{run_id, org_id}` to the original node. Recovery repeats a pending cancel;

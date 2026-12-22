@@ -2,9 +2,12 @@ package deploy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,7 +103,7 @@ func (r *run) predeploy(ctx context.Context) error {
 	if r.jobCfg == nil || len(r.jobCfg.Predeploy) == 0 {
 		return nil
 	}
-	if r.predeployDone(ctx) {
+	if r.predeployDone() {
 		r.event(ctx, "", "The predeploy command already ran for this version; waking without it.")
 		return nil
 	}
@@ -154,48 +157,62 @@ func (r *run) predeploy(ctx context.Context) error {
 		r.logf(ctx, "The predeploy command failed after %s (exit code %d).", since(start), jr.GetExitCode())
 		return errors.New(why)
 	}
+	r.o.predeployed.Store(r.predeployKey(), predeployRun{r.image, r.varState})
 	r.logf(ctx, "The predeploy command finished in %s.", since(start))
 	r.event(ctx, "", "The predeploy command succeeded.")
 	return nil
 }
 
+// predeployRun is what a predeploy command ran with.
+type predeployRun struct{ image, variables string }
+
+func (r *run) predeployKey() [2]string { return [2]string{r.svc.ID, r.env.ID} }
+
 // predeployDone reports whether this run only starts again what already went live with its
 // predeploy command: a wake from scale to zero runs the live deployment's image while a visitor
-// waits for the answer. The command runs after all when someone changed a variable of the service
-// since (it may name a database this version never prepared), and when that cannot be told; the
-// platform rewriting its own link variables (no UpdatedBy) points at the same database. Resuming
-// a paused service is not included: someone chose to start it, possibly with new settings.
-func (r *run) predeployDone(ctx context.Context) bool {
+// waits for the answer. The command runs after all when someone set or deleted a variable that
+// reaches the service since (the database it names now may be one this version never prepared),
+// and when that is not known. Resuming a paused service is not included: someone chose to start
+// it, possibly with new settings.
+func (r *run) predeployDone() bool {
 	if r.dep.Trigger != core.TriggerWake || r.dep.RollbackOf == "" {
 		return false
 	}
-	live, err := r.os.Deployment(ctx, r.dep.RollbackOf)
-	if err != nil {
-		return false
-	}
-	since := live.StartedAt
-	if since.IsZero() {
-		since = live.CreatedAt
-	}
+	last, ok := r.o.predeployed.Load(r.predeployKey())
+	return ok && last == predeployRun{r.image, r.varState}
+}
+
+// variableState names the variables that reach the service, with the time someone last set each.
+// The platform writes its own link variables again now and then (no UpdatedBy), for the same
+// database: of those only which there are counts.
+func (r *run) variableState(ctx context.Context) (string, error) {
 	vars, err := r.os.Variables(ctx, r.env.ID)
 	if err != nil {
-		return false
-	}
-	for _, v := range vars {
-		if (v.ServiceID == "" || v.ServiceID == r.svc.ID) && v.UpdatedBy != "" && v.UpdatedAt.After(since) {
-			return false
-		}
+		return "", err
 	}
 	org, err := r.os.OrgVariables(ctx)
 	if err != nil {
-		return false
+		return "", err
+	}
+	var all []string
+	for _, v := range vars {
+		if v.ServiceID != "" && v.ServiceID != r.svc.ID {
+			continue
+		}
+		set := ""
+		if v.UpdatedBy != "" {
+			set = v.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
+		all = append(all, v.ID+" "+set)
 	}
 	for i := range org {
-		if org[i].UpdatedAt.After(since) && org[i].AppliesTo(r.env, r.svc) {
-			return false
+		if org[i].AppliesTo(r.env, r.svc) {
+			all = append(all, org[i].ID+" "+org[i].UpdatedAt.UTC().Format(time.RFC3339Nano))
 		}
 	}
-	return true
+	slices.Sort(all)
+	sum := sha256.Sum256([]byte(strings.Join(all, "\n")))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func quoteArgv(argv []string) string {
