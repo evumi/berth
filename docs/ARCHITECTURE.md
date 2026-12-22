@@ -7769,7 +7769,8 @@ bounded panel memory:
   with optional XChaCha20-Poly1305 encryption (`disaster.NewEncryptedWriter`, data key sealed
   under `secrets.Box` in `system_settings`), atomic per-org `manifest.json`, Archive-Before-Prune
   watermarks (`pause_prune` compliance mode), incremental S3/R2 sync (a panel without its local
-  index, as after a restore, reads the bucket's before it archives or ingests), `panelmove` pre-copy
+  index, or with the one of a backup, merges the bucket's into it before it archives or ingests;
+  a restore marks the index for that), `panelmove` pre-copy
   (`/api/v1/panel-move/archive/`), `berth-panel archive status|export|sync-down`, and org-scoped
   Parquet download + single-day `trace_id`/`request_id` lookup APIs.
 - **High-scale Edge hosting, 100% raw micro-batch ingest & Compaction (`internal/agent/edge`,

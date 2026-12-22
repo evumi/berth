@@ -400,6 +400,9 @@ func Restore(ctx context.Context, archive, dest string, key []byte) (Manifest, e
 	if err = sealRestoredShards(ctx, stage); err != nil {
 		return m, err
 	}
+	if err = markColdIndexes(stage); err != nil {
+		return m, err
+	}
 	// After the checks of what the archive carried: the restored data is a new panel epoch.
 	if m.Epoch, err = startRestoredEpoch(ctx, stage); err != nil {
 		return m, err

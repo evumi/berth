@@ -654,30 +654,7 @@ func (m *Manager) processPendingPurgesLocked(
 				return derr
 			}
 			if remoteMF != nil {
-				mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
-				mergePendingDeletes(&mf.PendingDeletes, remoteMF.PendingDeletes)
-				byKey := make(map[string]core.ColdArchivePartition, len(mf.Partitions)+len(remoteMF.Partitions))
-				for _, p := range mf.Partitions {
-					byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
-				}
-				for _, rp := range remoteMF.Partitions {
-					k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
-					if _, ok := byKey[k]; !ok {
-						byKey[k] = rp
-					}
-				}
-				mf.Partitions = mf.Partitions[:0]
-				for _, p := range byKey {
-					mf.Partitions = append(mf.Partitions, p)
-				}
-				if mf.Watermarks == nil {
-					mf.Watermarks = map[string]int64{}
-				}
-				for ds, wm := range remoteMF.Watermarks {
-					if ValidateDataset(ds) == nil && wm > mf.Watermarks[ds] {
-						mf.Watermarks[ds] = wm
-					}
-				}
+				m.mergeRemoteManifest(orgSlug, mf, remoteMF)
 				matcher = newPurgeMatcher(mf.PendingPurges)
 			}
 			mf.RemoteManifestPending = false

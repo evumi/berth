@@ -15,9 +15,16 @@ import (
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
-// A restored panel starts without local cold manifests. Nothing it writes may replace the
-// bucket's index with one that forgets the partitions archived before the restore.
+// A restored panel starts without local cold manifests, or with those of an older backup. Nothing
+// it writes may replace the bucket's index with one that forgets the partitions archived before
+// the restore.
 func TestRestoredPanelKeepsRemoteManifest(t *testing.T) {
+	for _, older := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no local index", true: "an older one"}[older], func(t *testing.T) { testRestoredPanel(t, older) })
+	}
+}
+
+func testRestoredPanel(t *testing.T, older bool) {
 	now := time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)
 	day := time.Date(2026, time.January, 15, 9, 30, 0, 0, time.UTC)
 
@@ -61,14 +68,32 @@ func TestRestoredPanelKeepsRemoteManifest(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := telMgr.TelemetryStore().AddWAFEvents(ctx, "org_a", "acme", []core.WAFEvent{{
-				ID: "e1", OrgID: "org_a", ServiceID: "svc_a", At: day, Action: "block", Count: 1,
-			}}); err != nil {
-				t.Fatal(err)
+			archive := func(at time.Time) {
+				t.Helper()
+				if err := telMgr.TelemetryStore().AddWAFEvents(ctx, "org_a", "acme", []core.WAFEvent{{
+					ID: "e" + at.Format("0102"), OrgID: "org_a", ServiceID: "svc_a", At: at, Action: "block", Count: 1,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := old.RunOrgArchive(ctx, "org_a", "acme", cfg, at.Add(24*time.Hour)); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := old.RunOrgArchive(ctx, "org_a", "acme", cfg, now); err != nil {
-				t.Fatal(err)
+			days := 1
+			if older {
+				// The backup was made the day before the last partition.
+				days = 2
+				archive(day.AddDate(0, 0, -1))
+				backup, err := loadManifest(old.cfg.DataDir, "org_a", "acme")
+				if err != nil {
+					t.Fatal(err)
+				}
+				backup.RemoteManifestPending = true // disaster.Restore
+				if err := saveManifest(m.cfg.DataDir, backup); err != nil {
+					t.Fatal(err)
+				}
 			}
+			archive(day)
 			key := manifestRemoteKey(cfg.ColdArchive.S3.Prefix, "acme")
 			remoteParts := func() map[string]bool {
 				var mf OrgManifest
@@ -82,7 +107,7 @@ func TestRestoredPanelKeepsRemoteManifest(t *testing.T) {
 				return out
 			}
 			before := remoteParts()
-			if len(before) != 1 {
+			if len(before) != days {
 				t.Fatalf("setup: remote manifest lists %v", before)
 			}
 
@@ -108,6 +133,9 @@ func TestRestoredPanelKeepsRemoteManifest(t *testing.T) {
 			}
 			if string(remote.objects[partKey]) != object {
 				t.Fatal("the archived object was overwritten")
+			}
+			if mf, err := loadManifest(m.cfg.DataDir, "org_a", "acme"); err != nil || mf.RemoteManifestPending || len(mf.Partitions) < days {
+				t.Fatalf("the panel's own index afterwards: %+v, %v", mf, err)
 			}
 		})
 	}

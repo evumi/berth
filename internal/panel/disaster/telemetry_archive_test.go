@@ -211,6 +211,10 @@ func TestBDRv2WarmHotColdAndSealedRestore(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(destHot, "archive", "orgs", "recovery", "waf-events", "dt=2025-05-01", "part-0001.parquet.berth")); err != nil || string(b) != "encrypted-cold-payload" {
 		t.Fatalf("restored cold archive mismatch: err=%v data=%q", err, string(b))
 	}
+	// The bucket may list partitions archived after this backup: the panel has to look first.
+	if b, err := os.ReadFile(filepath.Join(destHot, "archive", "orgs", "recovery", "manifest.json")); err != nil || !strings.Contains(string(b), `"remote_manifest_pending":true`) {
+		t.Fatalf("restored cold archive index is not marked: err=%v data=%q", err, string(b))
+	}
 	// Verify restored traces.db preserves error tracking issues & trace detail.
 	restoredOTel, err := otelstore.Open(destHot)
 	must(t, err)

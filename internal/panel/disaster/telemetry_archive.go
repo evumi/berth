@@ -867,6 +867,42 @@ func sealRestoredShards(ctx context.Context, dir string) error {
 	return nil
 }
 
+// markColdIndexes makes the panel merge a restored cold archive index with the one in the bucket
+// before it writes there (coldarchive.OrgManifest.RemoteManifestPending). The bucket's can list
+// days that were archived after the backup was made.
+func markColdIndexes(dir string) error {
+	orgs := filepath.Join(dir, "archive", "orgs")
+	entries, err := os.ReadDir(orgs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		path := filepath.Join(orgs, e.Name(), "manifest.json")
+		raw, err := readBoundedFile(path, maxColdManifestBytes)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read restored cold archive manifest %s: %w", e.Name(), err)
+		}
+		var mf map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &mf); err != nil {
+			return fmt.Errorf("parse restored cold archive manifest %s: %w", e.Name(), err)
+		}
+		mf["remote_manifest_pending"] = json.RawMessage("true")
+		if raw, err = json.Marshal(mf); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CreateTelemetryArchive creates an encrypted standalone archive containing only telemetry/,
 // otel/ warm shards, and optional hot/cold files. It does not require berth.db and works
 // identically on PostgreSQL and SQLite panel deployments.
@@ -1009,6 +1045,9 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 		return m, err
 	}
 	if err := sealRestoredShards(ctx, stage); err != nil {
+		return m, err
+	}
+	if err := markColdIndexes(stage); err != nil {
 		return m, err
 	}
 	if err := syncTree(stage); err != nil {
