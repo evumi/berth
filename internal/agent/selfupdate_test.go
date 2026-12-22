@@ -231,6 +231,14 @@ func TestUpdateAgentWithBuilderAndCrossGenSync(t *testing.T) {
 	if builderStopped != 2 {
 		t.Fatalf("onBuilderUpdated calls = %d, want 2", builderStopped)
 	}
+
+	// 4. A repeated command before the restart keeps the binary that is known to run.
+	if restart, err := u.apply(ctx, &agentpb.UpdateAgent{Version: "v0.0.2", Url: srv.URL + "/downloads/berth-agent-v2", Sha256: hexSum(v2Agent)}); err == nil || restart {
+		t.Fatalf("second update before the restart: restart=%v err=%v", restart, err)
+	}
+	if b, _ := os.ReadFile(exe + selfupdate.PrevSuffix); string(b) != "old agent" {
+		t.Fatalf("agent.prev = %q", b)
+	}
 }
 
 func TestUpdateAgentRollsBackBuilderOnAgentSwapFailure(t *testing.T) {
