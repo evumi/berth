@@ -609,6 +609,16 @@ func TestCrossTenant(t *testing.T) {
 			must(t, err)
 			noA(t, l)
 		},
+		"DataNodeIDs": func(t *testing.T) {
+			sa := db.Org(a.org.ID)
+			must(t, sa.SetVolumeNode(ctx, a.service.ID, a.prod.ID, "node-a"))
+			must(t, sa.PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, NodeID: "member-a", Role: core.DBPrimary}))
+			nodes, err := sb.DataNodeIDs(ctx)
+			must(t, err)
+			if len(nodes) != 0 {
+				t.Fatalf("B reads A's data nodes: %v", nodes)
+			}
+		},
 		"VolumeNode": func(t *testing.T) {
 			must(t, db.Org(a.org.ID).SetVolumeNode(ctx, a.service.ID, a.prod.ID, "node-a"))
 			n, err := sb.VolumeNode(ctx, a.service.ID, a.prod.ID)

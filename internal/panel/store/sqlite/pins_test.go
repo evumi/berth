@@ -141,21 +141,40 @@ func TestDBMembers(t *testing.T) {
 	}
 }
 
-func TestNodeHoldsVolumes(t *testing.T) {
+func TestDataNodeIDs(t *testing.T) {
 	db := openTest(t)
 	g := buildGraph(t, db, "alpha", 111)
-	ctx, os, sys := context.Background(), db.Org(g.org.ID), db.System()
-	holds := func(node string, want bool) {
+	ctx, os := context.Background(), db.Org(g.org.ID)
+	check := func(want ...string) {
 		t.Helper()
-		if got, err := sys.NodeHoldsVolumes(ctx, node); err != nil || got != want {
-			t.Fatalf("%s holds volumes: %v (%v), want %v", node, got, err, want)
+		got, err := os.DataNodeIDs(ctx)
+		must(t, err)
+		if !slices.Equal(got, want) {
+			t.Fatalf("data nodes %v, want %v", got, want)
 		}
 	}
-	holds("node-a", false)
-	must(t, os.SetVolumeNode(ctx, g.service.ID, g.prod.ID, "node-a"))
-	holds("node-a", true)
-	holds("node-b", false)
-	// A service that is being deleted takes its data with it.
+	check()
+	g.instance.State = core.InstanceStopped
+	must(t, os.UpdateInstance(ctx, g.instance))
+	must(t, os.PutDBMember(ctx, &core.DBMember{ServiceID: g.service.ID, EnvironmentID: g.prod.ID, NodeID: g.instance.NodeID, Role: core.DBPrimary}))
+	must(t, os.PutDBMember(ctx, &core.DBMember{ServiceID: g.service.ID, EnvironmentID: g.prod.ID, Ordinal: 1, Role: core.DBSyncing}))
+	check(g.instance.NodeID)
+	must(t, os.SetVolumeNode(ctx, g.service.ID, g.prod.ID, g.instance.NodeID))
+	check(g.instance.NodeID)
+	must(t, os.DeleteDBMember(ctx, g.service.ID, g.prod.ID, 0))
+	check(g.instance.NodeID)
+
+	must(t, os.SetVolumeNode(ctx, g.service.ID, g.preview.ID, "preview"))
+	must(t, os.PutDBMember(ctx, &core.DBMember{ServiceID: g.service.ID, EnvironmentID: g.preview.ID, NodeID: "replica", Role: core.DBReplica}))
+	for _, status := range []core.EnvStatus{core.EnvSleeping, core.EnvArchiving, core.EnvArchived, core.EnvDeleted} {
+		g.preview.Status = status
+		must(t, os.UpdateEnvironment(ctx, g.preview))
+		if status.RemovesData() {
+			check(g.instance.NodeID)
+		} else {
+			check(g.instance.NodeID, "preview", "replica")
+		}
+	}
 	must(t, os.MarkServiceDeleting(ctx, g.service.ID))
-	holds("node-a", false)
+	check()
 }

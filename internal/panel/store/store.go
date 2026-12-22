@@ -139,9 +139,6 @@ type SystemStore interface {
 	ActiveDeployments(ctx context.Context) ([][2]string, error)
 	// AllLiveInstances backs the route table, which spans orgs by nature (one Traefik).
 	AllLiveInstances(ctx context.Context) ([]core.Instance, error)
-	// NodeHoldsVolumes reports whether an existing service keeps its volumes on the node, running
-	// or not.
-	NodeHoldsVolumes(ctx context.Context, nodeID string) (bool, error)
 	// LiveInstance is one instance of AllLiveInstances by id (core.ErrNotFound when it is not
 	// live): agent container events name the instance, whatever its org.
 	LiveInstance(ctx context.Context, id string) (*core.Instance, error)
@@ -642,6 +639,9 @@ type OrgStore interface {
 	ServiceInstances(ctx context.Context, serviceID, environmentID string) ([]core.Instance, error)
 	// ProjectServiceInstances is ServiceInstances of every service of the project, all environments.
 	ProjectServiceInstances(ctx context.Context, projectID string) ([]core.Instance, error)
+	// DataNodeIDs includes volume pins and database members, even when their containers
+	// are stopped. The machine reconciler must preserve every node that still holds data.
+	DataNodeIDs(ctx context.Context) ([]string, error)
 	// VolumeNode is the node recorded as holding the service's volumes in the environment
 	// ("" when none is recorded). Volumes are node-local, so it pins every later copy.
 	VolumeNode(ctx context.Context, serviceID, environmentID string) (string, error)

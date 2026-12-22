@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -39,19 +40,35 @@ func (m *Manager) Start(ctx context.Context) {
 
 const holdsDataNote = "kept: a service stores data on this machine; move or delete the service first"
 
+func (m *Manager) dataNodes(ctx context.Context) (map[string]bool, error) {
+	orgs, err := m.st.System().ListOrgs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	nodes := make(map[string]bool)
+	for _, org := range orgs {
+		ids, err := m.st.Org(org.ID).DataNodeIDs(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list data nodes for org %s: %w", org.ID, err)
+		}
+		for _, id := range ids {
+			nodes[id] = true
+		}
+	}
+	return nodes, nil
+}
+
 // holdsData reports whether a service's data would go with the machine. The scheduler places none
 // there, but a machine can have some from before it did so. What cannot be told counts as data.
-func (m *Manager) holdsData(ctx context.Context, inst core.MachineInstance, live []core.Instance) bool {
+func (m *Manager) holdsData(ctx context.Context, inst core.MachineInstance, live []*core.Instance, pins func() (map[string]bool, error)) bool {
 	if inst.BootstrapMode != core.BootstrapBerthNode || inst.NodeID == "" {
 		return false
 	}
-	held, err := m.st.System().NodeHoldsVolumes(ctx, inst.NodeID)
-	for _, li := range live { // the members of a database cluster have no recorded node
+	nodes, err := pins()
+	held := nodes[inst.NodeID]
+	for _, li := range live { // A running container can predate its durable placement record.
 		if held || err != nil {
 			break
-		}
-		if li.NodeID != inst.NodeID {
-			continue
 		}
 		var svc *core.Service
 		if svc, err = m.st.Org(li.OrgID).Service(ctx, li.ServiceID); errors.Is(err, core.ErrNotFound) {
@@ -104,15 +121,21 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 
 	// Track nodes running live Berth application instances so elastic worker VMs are never
 	// treated as idle while serving containers. Fail closed if we cannot read live instances.
-	busyNodes := map[string]bool{}
+	liveByNode := make(map[string][]*core.Instance)
 	live, lerr := m.st.System().AllLiveInstances(ctx)
 	if lerr != nil {
 		return rep, fmt.Errorf("reconcile: list live instances: %w", lerr)
 	}
-	for _, li := range live {
+	for i := range live {
+		li := &live[i]
 		if li.NodeID != "" {
-			busyNodes[li.NodeID] = true
+			liveByNode[li.NodeID] = append(liveByNode[li.NodeID], li)
 		}
+	}
+	// Read the org-scoped placements at most once per sweep, only if a node faces deletion.
+	pins := sync.OnceValues(func() (map[string]bool, error) { return m.dataNodes(ctx) })
+	holdsData := func(inst core.MachineInstance) bool {
+		return m.holdsData(ctx, inst, liveByNode[inst.NodeID], pins)
 	}
 
 	for _, inst := range active {
@@ -120,6 +143,9 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 
 		// 0. Retry any machine left in deleting state from a previous transient cloud API failure.
 		if inst.State == core.MachineDeleting {
+			if holdsData(inst) {
+				continue
+			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 				rep.ReclaimedIdle++
 				poolCount[inst.PoolID]--
@@ -133,7 +159,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if hasPool && pool.BootTimeoutSeconds > 0 {
 				timeout = time.Duration(pool.BootTimeoutSeconds) * time.Second
 			}
-			if now.Sub(inst.CreatedAt) >= timeout {
+			if now.Sub(inst.CreatedAt) >= timeout && !holdsData(inst) {
 				if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 					rep.TimedOutBoots++
 					poolCount[inst.PoolID]--
@@ -142,7 +168,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			continue
 		}
 
-		nodeBusy := inst.BootstrapMode == core.BootstrapBerthNode && inst.NodeID != "" && busyNodes[inst.NodeID]
+		nodeBusy := inst.BootstrapMode == core.BootstrapBerthNode && len(liveByNode[inst.NodeID]) > 0
 
 		// 2. Hard max_lifetime exceeded -> drain busy Berth nodes with a 5-minute grace window before force delete.
 		if !inst.ExpiresAt.IsZero() && !now.Before(inst.ExpiresAt) {
@@ -155,7 +181,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 					continue
 				}
 			}
-			if m.holdsData(ctx, inst, live) {
+			if holdsData(inst) {
 				continue
 			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
@@ -175,7 +201,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 
 		// 3. Draining machine with zero leases and zero live instances -> complete teardown.
 		if inst.State == core.MachineDraining {
-			if nodeBusy || m.holdsData(ctx, inst, live) {
+			if nodeBusy || holdsData(inst) {
 				continue
 			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
@@ -194,7 +220,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if poolCount[inst.PoolID] <= pool.MinInstances {
 				continue
 			}
-			if ShouldReclaimIdle(inst, pool, now) && !m.holdsData(ctx, inst, live) {
+			if ShouldReclaimIdle(inst, pool, now) && !holdsData(inst) {
 				if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 					rep.ReclaimedIdle++
 					poolCount[inst.PoolID]--
@@ -266,6 +292,10 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 				continue
 			}
 			rec, err := m.st.System().MachineByProviderID(ctx, prov.ID, ci.ID)
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				m.log.Warn("cannot verify orphaned cloud VM; keeping it", "provider", prov.ID, "cloud_instance", ci.ID, "err", err)
+				continue
+			}
 			if err == nil && !rec.State.IsTerminal() {
 				// Clouds like Vultr assign main_ip asynchronously after CreateInstance returns 0.0.0.0.
 				if rec.PublicIP == "" && ci.PublicIP != "" && ci.PublicIP != "0.0.0.0" {
@@ -278,7 +308,10 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if !ci.CreatedAt.IsZero() && now.Sub(ci.CreatedAt) < orphanCreationGrace {
 				continue
 			}
-			// Untracked in DB or DB says deleted/failed -> destroy orphan to stop billing!
+			if err == nil && holdsData(*rec) {
+				continue
+			}
+			// Only a confirmed missing or terminal record is eligible for orphan cleanup.
 			m.log.Warn("deleting orphaned cloud VM", "provider", prov.ID, "cloud_instance", ci.ID, "name", ci.Name)
 			if err := drv.DeleteInstance(ctx, ci.ID); err == nil {
 				rep.OrphansDeleted++

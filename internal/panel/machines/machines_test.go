@@ -48,11 +48,11 @@ func (f fakePanelInfo) AgentEndpoints(context.Context) ([]string, error) {
 
 func setupTestManager(t *testing.T, caps cloudprov.Capabilities) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time]) {
 	t.Helper()
-	mgr, fp, nc, clock, _ := setupTestManagerDB(t, caps)
+	mgr, fp, nc, clock, _ := setupTestManagerDB(t, caps, nil)
 	return mgr, fp, nc, clock
 }
 
-func setupTestManagerDB(t *testing.T, caps cloudprov.Capabilities) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time], *sqlite.DB) {
+func setupTestManagerDB(t *testing.T, caps cloudprov.Capabilities, wrap func(store.Store) store.Store) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time], *sqlite.DB) {
 	t.Helper()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -77,8 +77,12 @@ func setupTestManagerDB(t *testing.T, caps cloudprov.Capabilities) (*machines.Ma
 	clock := &atomic.Pointer[time.Time]{}
 	clock.Store(&nowVal)
 
+	var st store.Store = db
+	if wrap != nil {
+		st = wrap(st)
+	}
 	mgr, err := machines.New(machines.Config{
-		Store:    db,
+		Store:    st,
 		Secrets:  box,
 		Registry: reg,
 		Nodes:    nc,
@@ -313,16 +317,43 @@ func TestVultrHourlySameOrgReuseAndBoundaryReclaim(t *testing.T) {
 	}
 }
 
+type failedMachineLookup struct{ store.Store }
+type failedMachineSystem struct{ store.SystemStore }
+
+func (s failedMachineLookup) System() store.SystemStore {
+	return failedMachineSystem{s.Store.System()}
+}
+
+func (failedMachineSystem) MachineByProviderID(context.Context, string, string) (*core.MachineInstance, error) {
+	return nil, errors.New("store unavailable")
+}
+
+func TestOrphanSweepKeepsMachineWhenLookupFails(t *testing.T) {
+	mgr, fp, _, clock, _ := setupTestManagerDB(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond},
+		func(st store.Store) store.Store { return failedMachineLookup{st} })
+	if _, err := mgr.CreateProvider(t.Context(), machines.CreateProviderInput{
+		Name: "guard", Kind: core.CloudProviderFake, Credentials: []byte("test-key"), Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fp.PlantOrphan(cloudprov.Instance{ID: "maybe-owned", State: "running",
+		Labels: map[string]string{"berth-panel": "pnl-test01"}, CreatedAt: clock.Load().Add(-time.Hour)})
+	rep, err := mgr.ReconcileOnce(t.Context())
+	if err != nil || rep.OrphansDeleted != 0 || fp.Deletes.Load() != 0 {
+		t.Fatalf("sweep after lookup failure: %+v err=%v deletes=%d", rep, err, fp.Deletes.Load())
+	}
+}
+
 func TestOrphanSweepAndKillSwitch(t *testing.T) {
 	mgr, fp, _, clock := setupTestManager(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond})
 	ctx := context.Background()
 
 	prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{
-		Name:        "gcp-guard",
-		Kind:        core.CloudProviderFake,
-		Credentials: []byte("key-abcd"),
+		Name:         "gcp-guard",
+		Kind:         core.CloudProviderFake,
+		Credentials:  []byte("key-abcd"),
 		MaxInstances: 5,
-		Enabled:     true,
+		Enabled:      true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -730,6 +761,25 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	}
 }
 
+type placementStore struct {
+	store.Store
+	unavailable bool
+}
+
+type unavailablePlacements struct{ store.OrgStore }
+
+func (s *placementStore) Org(id string) store.OrgStore {
+	org := s.Store.Org(id)
+	if s.unavailable {
+		return unavailablePlacements{org}
+	}
+	return org
+}
+
+func (unavailablePlacements) DataNodeIDs(context.Context) ([]string, error) {
+	return nil, errors.New("placement read failed")
+}
+
 // A service's data can be on an elastic machine from before the scheduler kept it away. Neither
 // the end of the machine's lifetime nor idleness may delete it.
 func TestMachineWithDataIsNeverReclaimed(t *testing.T) {
@@ -748,6 +798,19 @@ func TestMachineWithDataIsNeverReclaimed(t *testing.T) {
 			}
 			return func() { _ = os.SetVolumeNode(ctx, "svc_1", env, "nod_2") }
 		}},
+		{"a stopped database member", func(t *testing.T, os store.OrgStore, env string) func() {
+			if err := os.CreateService(ctx, &core.Service{ID: "svc_1", ProjectID: "prj_1", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "x"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.PutDBMember(ctx, &core.DBMember{ServiceID: "svc_1", EnvironmentID: env, NodeID: "nod_1", Role: core.DBPrimary}); err != nil {
+				t.Fatal(err)
+			}
+			return func() {
+				if err := os.DeleteDBMember(ctx, "svc_1", env, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
 		{"a member of a database cluster", func(t *testing.T, os store.OrgStore, env string) func() {
 			if err := os.CreateService(ctx, &core.Service{ID: "svc_1", ProjectID: "prj_1", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "x"}}); err != nil {
 				t.Fatal(err)
@@ -763,7 +826,11 @@ func TestMachineWithDataIsNeverReclaimed(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			mgr, fp, _, clock, db := setupTestManagerDB(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond})
+			placements := new(placementStore)
+			mgr, fp, _, clock, db := setupTestManagerDB(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond}, func(st store.Store) store.Store {
+				placements.Store = st
+				return placements
+			})
 			if err := db.System().CreateUser(ctx, &core.User{ID: "usr_1", Email: "a@example.com", PasswordHash: "x"}); err != nil {
 				t.Fatal(err)
 			}
@@ -819,6 +886,11 @@ func TestMachineWithDataIsNeverReclaimed(t *testing.T) {
 				t.Fatalf("nothing says why it is kept: %+v %v", m, err)
 			}
 			remove()
+			placements.unavailable = true
+			if _, err := mgr.ReconcileOnce(ctx); err != nil || fp.Deletes.Load() != 0 {
+				t.Fatalf("unsafe cleanup on a failed placement read: deletes=%d err=%v", fp.Deletes.Load(), err)
+			}
+			placements.unavailable = false
 			if _, err := mgr.ReconcileOnce(ctx); err != nil || fp.Deletes.Load() != 1 {
 				t.Fatalf("still there without the data: %v", err)
 			}

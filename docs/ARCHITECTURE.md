@@ -8012,8 +8012,10 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
   - Stateful deployments (volumes, databases, DuckDB) pass `scheduler.WithNoEphemeral` so they never
     land on `ephemeral` cloud nodes. The scheduler takes a node listed in `only` for one the work is
     bound to, so whoever passes a choice of nodes (database members, offline moves, restores)
-    leaves cordoned and ephemeral ones out. `machines` never deletes a VM that holds a service's
-    data.
+    leaves cordoned and ephemeral ones out. Before automatic reclamation, `machines` checks live
+    services and calls `OrgStore.DataNodeIDs` for each organization once per sweep. Volume pins
+    and database member records protect even stopped services. If the check fails, the VM stays.
+    A failed lookup of a provider instance also defers orphan cleanup until the next sweep.
   - `dedicated_ci` requires `worker=false` and `ingress=false` (enforced on `PATCH /nodes/{node}`,
     `Enroll`, and `Scheduler.Schedulable`) so CI workloads with native Docker never share a host
     with production services.
