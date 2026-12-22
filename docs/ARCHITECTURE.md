@@ -5691,7 +5691,7 @@ proxy's (§20): a TCP listener on every environment bridge's gateway, forwarding
   ones by tier and latency; then the down members as a last resort (a stale verdict must not make
   a recovered member unreachable). A member that is down is skipped, not failed.
 - **Failover without a client error.** Until the first byte of a response, the client's bytes
-  (up to 1 MiB) are kept. If the member fails before answering (refused after accept, reset,
+  (up to 1 MiB, and 8 MiB across an environment's connections) are kept. If the member fails before answering (refused after accept, reset,
   closed, or taken down by the probes) the connection moves to the next member and the bytes are
   replayed, so a write whose member dies in flight still succeeds (S3 requests are idempotent).
   A member that goes down also loses its connections: the ones that have not answered yet (they
