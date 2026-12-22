@@ -3327,7 +3327,9 @@ connection and external access".
   or the IPv6 document fails on a host with a global IPv6 address, since Docker also binds
   `::`) a nonempty allowlist prevents publication. An explicit live allowlist update failure
   disables restart and stops the affected external container where supported; panel fallback
-  requests a stop on older agents. If the node is unreachable or Docker cannot stop it, closure
+  requests a stop on older agents. A listener the dataplane serves closes in the same case: it
+  stays only while the kernel's rules hold exactly its allowlist, so a failed periodic rewrite
+  does not close it. If the node is unreachable or Docker cannot stop it, closure
   remains unconfirmed. Later firewall loss during periodic reconciliation reports failure and
   retries rules, but does not automatically stop existing containers. The agent reports
   `external_allowlist=false` with the reason, and

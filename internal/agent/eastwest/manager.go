@@ -869,6 +869,8 @@ func (m *Manager) reconcileLater() {
 	}
 }
 
+const pullTimeout = 10 * time.Minute
+
 func (m *Manager) ensureImage(ctx context.Context) error {
 	ok, err := m.cfg.Docker.ImagePresent(ctx, m.cfg.Image)
 	if err != nil {
@@ -877,6 +879,9 @@ func (m *Manager) ensureImage(ctx context.Context) error {
 	if ok {
 		return nil
 	}
+	// The manager lock is held: a registry that stops answering must not stop rule rewrites.
+	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
+	defer cancel()
 	if err := m.cfg.Docker.PullImage(ctx, m.cfg.Image); err != nil {
 		return fmt.Errorf("pull env proxy image: %w", err)
 	}

@@ -61,6 +61,23 @@ func TestExternalListener(t *testing.T) {
 		t.Fatal("secrets in the state file")
 	}
 
+	// A periodic rewrite that fails leaves the rules the kernel has: the port keeps serving.
+	failRules := func(fail func(string) bool) {
+		h.fe.mu.Lock()
+		h.fe.fail = fail
+		h.fe.mu.Unlock()
+	}
+	restoreFails := func(cmd string) bool { return strings.HasPrefix(cmd, "iptables-restore") }
+	failRules(restoreFails)
+	h.m.cfg.Isolator.Invalidate()
+	if err := h.m.Refresh(ctx); err == nil {
+		t.Fatal("the failed rewrite was not reported")
+	}
+	if len(ext.byKey()) != 1 {
+		t.Fatalf("a filtered port closed on a failed rewrite: %v", ext.byKey())
+	}
+	failRules(nil)
+
 	// An open port (empty allowlist) is accepted from every address but Berth's bridges.
 	r.Redis.External.AllowCidrs = nil
 	h.apply(t, "2", env("env_a", r))
@@ -69,17 +86,15 @@ func TestExternalListener(t *testing.T) {
 		t.Fatalf("open port rules:\n%s", v4)
 	}
 
-	// The rules cannot be written: a port already served keeps serving (as a container keeps
-	// publishing while the rules are retried); a new restricted one is not opened.
+	// The rules cannot be written: an open port that was just restricted closes instead of
+	// staying open to everyone, and a new restricted one is not opened.
 	r.Redis.External.AllowCidrs = []string{"203.0.113.0/24"}
-	h.fe.mu.Lock()
-	h.fe.fail = func(cmd string) bool { return strings.HasPrefix(cmd, "iptables-restore") }
-	h.fe.mu.Unlock()
+	failRules(restoreFails)
 	if _, _, err := h.m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "3", Envs: []*agentpb.EnvProxy{env("env_a", r)}}); err == nil {
 		t.Fatal("apply with unenforced rules reported success")
 	}
-	if _, ok := ext.byKey()["ext|env_a|cache|26380"]; !ok || len(ext.byKey()) != 1 {
-		t.Fatalf("a served port closed on a rule failure: %v", ext.byKey())
+	if len(ext.byKey()) != 0 {
+		t.Fatalf("a restricted port still serves without its allowlist: %v", ext.byKey())
 	}
 	r2 := redisSvc("queue", 6379, "100.64.0.4:32020", "100.64.0.4:32020")
 	r2.Redis.External = &agentpb.ExternalTLSListener{Port: 26381, AllowCidrs: []string{"203.0.113.0/24"}, CertPem: []byte("C"), KeyPem: []byte("K")}
@@ -99,9 +114,12 @@ func TestExternalListener(t *testing.T) {
 	if len(ext2.byKey()) != 1 {
 		t.Fatalf("a restarted agent emptied the external routes: %v", ext2.byKey())
 	}
-	h.fe.mu.Lock()
-	h.fe.fail = nil
-	h.fe.mu.Unlock()
+	// Once the rules are in place it serves again.
+	failRules(nil)
+	h.apply(t, "3b", env("env_a", r))
+	if _, ok := ext.byKey()["ext|env_a|cache|26380"]; !ok {
+		t.Fatalf("not served after the rules were written: %v", ext.byKey())
+	}
 
 	// A closed port is never served; removing the listing removes the route and its rules.
 	r.Redis.External.Closed = true
