@@ -496,6 +496,9 @@ func (m *Manager) Disable(ctx context.Context, org, project, env string) (*View,
 	if d.Migration != nil {
 		return nil, conflict("A migration of this storage is running. Cancel it before disabling storage.")
 	}
+	if m.hasProjectUpload(org, project) {
+		return nil, conflict("An object upload is in progress. Wait for it to finish before disabling storage.")
+	}
 	if err := m.checkStaticNotBound(ctx, os, org, project); err != nil {
 		return nil, err
 	}

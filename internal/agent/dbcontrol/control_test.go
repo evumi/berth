@@ -730,7 +730,7 @@ func TestFileReadsRunWithoutTheTimeoutWrapper(t *testing.T) {
 	for _, s := range f.steps {
 		argv := execArgv(s)
 		switch s.argv[0] {
-		case "cat", "dd":
+		case "cat", "dd", "rm":
 			if argv[0] != s.argv[0] {
 				t.Errorf("the read file is handled through %q", argv)
 			}

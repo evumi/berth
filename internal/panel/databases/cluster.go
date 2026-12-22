@@ -284,6 +284,7 @@ func ServiceProxyConfigVersion(svc *core.Service) string {
 // current script.
 var compatiblePgBouncerConfigs = []string{
 	"# berth-postgres-proxy 3a68738aa46c",
+	"# berth-postgres-proxy 99d59b6539f1",
 }
 
 // readRoutePgBouncerConfigs are earlier PgBouncer script versions that serve read entries
@@ -722,7 +723,8 @@ printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /
 [ -f ` + PgBouncerPrimaryFile + ` ] || printf '* = host=%s port=5432\n' "$BERTH_PRIMARY_HOST" > ` + PgBouncerPrimaryFile + `
 # Until the agent's first proxy_read the read entry of the application database is the primary.
 rodb=${POSTGRES_DB:-app}
-case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
+case "$rodb" in ''|*[!A-Za-z0-9_.-]*|postgres|pgbouncer|template*) rodb=app ;; esac
+if [ "${#rodb}" -gt 60 ]; then rodb=app; fi
 [ -f ` + PgBouncerReadFile + ` ] || printf '%s_ro = host=%s port=5432 dbname=%s\n' "$rodb" "$BERTH_PRIMARY_HOST" "$rodb" > ` + PgBouncerReadFile + `
 # statement_timeout, idle_in_transaction_session_timeout and lock_timeout are ignored so clients
 # that send them as startup parameters (slonik, some JDBC setups) can connect; the pooler does

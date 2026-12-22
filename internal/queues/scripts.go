@@ -118,7 +118,8 @@ local function tick(b, now, maxa, ret, node)
     end
   end
   if #exp > 0 then redis.call("LTRIM", b .. "log", 0, 199) end
-  return #due + #exp
+  local trimmed = redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)
+  return #due + #exp + trimmed
 end
 `
 

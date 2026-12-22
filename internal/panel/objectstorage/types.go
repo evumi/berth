@@ -87,10 +87,13 @@ type Manager struct {
 	locks     map[string]*sync.Mutex
 	syncing   map[string]bool
 	transfers chan struct{}
-	// orgTransfers holds each organization's share of transfers, uploads the names being sent and
-	// since when.
+	// orgTransfers holds each organization's share of transfers, uploads tracks in-flight panel
+	// uploads by unique token (with target service ID and switch generation), and switchGen is a
+	// monotonic per-project counter incremented on every storage switch.
 	orgTransfers map[string]chan struct{}
-	uploads      map[string]time.Time
+	uploadSeq    uint64
+	uploads      map[uint64]activeUpload
+	switchGen    map[string]uint64
 	cancels      map[string]context.CancelFunc
 	// What the last passes learned about each cluster, in memory only (cluster_health.go).
 	hmu     sync.Mutex

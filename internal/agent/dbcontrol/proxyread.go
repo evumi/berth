@@ -120,6 +120,11 @@ func pgProxyRead(ctx context.Context, hosts, dbs []string, env map[string]string
 	if strings.TrimSpace(string(cur)) == sum {
 		return &agentpb.DatabaseControlResult{Ready: true}, nil
 	}
+	// Clear the applied marker before writing berth-read.ini so a failed reload cannot leave
+	// stale .ini contents paired with a prior .applied hash when the host set oscillates back.
+	if _, err := exec(ctx, step{argv: []string{"rm", "-f", pgbouncerReadAppliedFile}, timeout: 5 * time.Second, fileOp: true}); err != nil {
+		return nil, err
+	}
 	if _, err := exec(ctx, step{argv: []string{"dd", "of=" + pgbouncerReadFile, "status=none"}, stdin: want, timeout: 5 * time.Second, fileOp: true}); err != nil {
 		return nil, err
 	}

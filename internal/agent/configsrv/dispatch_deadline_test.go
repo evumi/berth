@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/configdoc"
 	"github.com/evumi/berth/internal/queues"
 )
 
@@ -104,4 +108,169 @@ func TestQueueBackendsFailClosedWhenDockerCannotVerifyOwnership(t *testing.T) {
 	if got := s.localBackends(ctx, "env", "service"); len(got) != 1 || got[0] != backend {
 		t.Fatal("backend discovery did not recover after Docker became available")
 	}
+}
+
+func TestDispatcherGlobalWorkerPoolBoundsConcurrency(t *testing.T) {
+	var (
+		active     atomic.Int32
+		peak       atomic.Int32
+		totalCalls atomic.Int32
+		mu         sync.Mutex
+		perEnv     = map[string]int{}
+		perEnvPeak = map[string]int{}
+	)
+	s := New(Config{
+		NodeID: "nod_test",
+		KVDial: func(ctx context.Context, addr string) (net.Conn, error) {
+			totalCalls.Add(1)
+			cur := active.Add(1)
+			for {
+				p := peak.Load()
+				if cur <= p || peak.CompareAndSwap(p, cur) {
+					break
+				}
+			}
+			mu.Lock()
+			perEnv[addr]++
+			if perEnv[addr] > perEnvPeak[addr] {
+				perEnvPeak[addr] = perEnv[addr]
+			}
+			mu.Unlock()
+
+			time.Sleep(20 * time.Millisecond)
+
+			mu.Lock()
+			perEnv[addr]--
+			mu.Unlock()
+			active.Add(-1)
+			return nil, errors.New("dial refused")
+		},
+		Backends: func(context.Context, string, string) ([]string, error) {
+			return []string{"127.0.0.1:8080"}, nil
+		},
+	})
+	defer s.Close()
+
+	const numEnvs = 20
+	const queuesPerEnv = 4
+	envs := make([]*agentpb.EnvConfig, 0, numEnvs)
+	for i := range numEnvs {
+		tok, _ := configdoc.NewToken()
+		defs := make([]*agentpb.QueueDef, 0, queuesPerEnv)
+		for q := range queuesPerEnv {
+			defs = append(defs, &agentpb.QueueDef{
+				Name: fmt.Sprintf("q%d", q), Mode: "push", ConsumerServiceId: "svc_x", Path: "/jobs",
+				MaxBatchSize: 10, Concurrency: 1, MaxAttempts: 3, TimeoutSeconds: 5,
+			})
+		}
+		envs = append(envs, qEnv(fmt.Sprintf("env%02d", i), tok, fmt.Sprintf("192.0.2.%d:6379", i+1), true, false, defs...))
+	}
+	if err := s.Apply(context.Background(), &agentpb.SetConfig{Prune: true, Upsert: envs}); err != nil {
+		t.Fatal(err)
+	}
+
+	s.dispatchOnce(context.Background())
+	s.disp.wg.Wait()
+
+	if got, want := int(totalCalls.Load()), numEnvs*queuesPerEnv; got != want {
+		t.Fatalf("total polls = %d, want %d", got, want)
+	}
+	if got := int(peak.Load()); got > dispatchWorkers {
+		t.Fatalf("global concurrent workers = %d, exceeds dispatchWorkers (%d)", got, dispatchWorkers)
+	}
+	if got := int(peak.Load()); got < 2 {
+		t.Fatalf("expected concurrent worker execution, peak = %d", got)
+	}
+	for addr, p := range perEnvPeak {
+		if p > maxEnvPollWorkers {
+			t.Fatalf("env %s peak concurrency = %d, exceeds maxEnvPollWorkers (%d)", addr, p, maxEnvPollWorkers)
+		}
+	}
+}
+
+func TestDispatcherBackoffUsesPostCallNow(t *testing.T) {
+	t.Run("push queue with slow failing Valkey gets positive backoff", func(t *testing.T) {
+		var calls atomic.Int32
+		s := New(Config{
+			NodeID: "nod_test",
+			KVDial: func(ctx context.Context, _ string) (net.Conn, error) {
+				calls.Add(1)
+				// Exceed pollMin (200ms) so a stale pre-call timestamp would already be in the past.
+				time.Sleep(250 * time.Millisecond)
+				return nil, errors.New("valkey timeout")
+			},
+			Backends: func(context.Context, string, string) ([]string, error) {
+				return []string{"127.0.0.1:8080"}, nil
+			},
+		})
+		defer s.Close()
+		tok, _ := configdoc.NewToken()
+		def := &agentpb.QueueDef{Name: "jobs", Mode: "push", ConsumerServiceId: "svc_x", Path: "/jobs", MaxBatchSize: 10, Concurrency: 1, MaxAttempts: 3, TimeoutSeconds: 5}
+		if err := s.Apply(context.Background(), &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{qEnv("env1", tok, "192.0.2.10:6379", true, false, def)}}); err != nil {
+			t.Fatal(err)
+		}
+
+		s.dispatchOnce(context.Background())
+		s.disp.wg.Wait()
+		after := time.Now()
+
+		st := s.qstate("env1|jobs")
+		s.disp.mu.Lock()
+		nextPoll := st.nextPoll
+		s.disp.mu.Unlock()
+		if rem := nextPoll.Sub(after); rem < 100*time.Millisecond {
+			t.Fatalf("nextPoll has no positive backoff after slow call: remaining %v", rem)
+		}
+
+		// Dispatching immediately after the slow failure must NOT poll again yet.
+		s.dispatchOnce(context.Background())
+		s.disp.wg.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("polls = %d, want 1 (backoff was ignored)", got)
+		}
+	})
+
+	t.Run("no-backend tick uses post-call timestamp for nextPoll and lastTick", func(t *testing.T) {
+		var calls atomic.Int32
+		var finishAt atomic.Int64
+		s := New(Config{
+			NodeID: "nod_test",
+			KVDial: func(ctx context.Context, _ string) (net.Conn, error) {
+				calls.Add(1)
+				time.Sleep(250 * time.Millisecond)
+				finishAt.Store(time.Now().UnixNano())
+				return nil, errors.New("valkey timeout")
+			},
+			Backends: func(context.Context, string, string) ([]string, error) {
+				return nil, nil
+			},
+		})
+		defer s.Close()
+		tok, _ := configdoc.NewToken()
+		def := &agentpb.QueueDef{Name: "jobs", Mode: "push", ConsumerServiceId: "svc_x", Path: "/jobs", MaxBatchSize: 10, Concurrency: 1, MaxAttempts: 3, TimeoutSeconds: 5}
+		if err := s.Apply(context.Background(), &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{qEnv("env2", tok, "192.0.2.11:6379", true, false, def)}}); err != nil {
+			t.Fatal(err)
+		}
+
+		s.dispatchOnce(context.Background())
+		s.disp.wg.Wait()
+		after := time.Now()
+
+		st := s.qstate("env2|jobs")
+		s.disp.mu.Lock()
+		nextPoll, lastTick := st.nextPoll, st.lastTick
+		s.disp.mu.Unlock()
+		if rem := nextPoll.Sub(after); rem < 700*time.Millisecond {
+			t.Fatalf("no-backend nextPoll remaining = %v, want near pollMax (%v)", rem, pollMax)
+		}
+		if lastTick.UnixNano() < finishAt.Load() {
+			t.Fatalf("lastTick (%v) recorded before slow Tick finished (%v)", lastTick, time.Unix(0, finishAt.Load()))
+		}
+
+		s.dispatchOnce(context.Background())
+		s.disp.wg.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("polls = %d, want 1", got)
+		}
+	})
 }

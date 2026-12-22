@@ -1111,3 +1111,46 @@ func TestRestoreAvoidsTemporaryNodes(t *testing.T) {
 		t.Errorf("a temporary machine chosen by hand: %v", err)
 	}
 }
+
+func TestGetServiceBackupSettingsFiltersEphemeralNodes(t *testing.T) {
+	e := newExtEnv(t)
+	ctx := context.Background()
+	os := e.ms.Org(e.org)
+	svc := &core.Service{
+		ID:        "svc_vol_settings",
+		ProjectID: e.project.ID,
+		Name:      "files",
+		Slug:      "files",
+		Volumes:   []core.Volume{{Name: "data", MountPath: "/data"}},
+	}
+	if err := os.CreateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []core.Node{
+		{ID: "node_ephem", Name: "ephemeral-vm", Status: core.NodeOnline, Worker: true, Ephemeral: true, OfflineState: core.NodeInService},
+		{ID: "node_perm", Name: "persistent-worker", Status: core.NodeOnline, Worker: true, Ephemeral: false, OfflineState: core.NodeInService},
+		{ID: "node_cordoned", Name: "cordoned-worker", Status: core.NodeOnline, Worker: true, Cordoned: true, OfflineState: core.NodeInService},
+	} {
+		if err := e.ms.System().UpsertNode(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := e.m.GetServiceBackupSettings(ctx, e.org, svc.ID, e.prod.ID)
+	if err != nil {
+		t.Fatalf("GetServiceBackupSettings: %v", err)
+	}
+	for _, n := range view.AvailableNodes {
+		if n.ID == "node_ephem" || n.ID == "node_cordoned" {
+			t.Fatalf("ineligible node %q included in AvailableNodes: %+v", n.ID, view.AvailableNodes)
+		}
+	}
+	foundPerm := false
+	for _, n := range view.AvailableNodes {
+		if n.ID == "node_perm" {
+			foundPerm = true
+		}
+	}
+	if !foundPerm {
+		t.Fatalf("persistent worker missing from AvailableNodes: %+v", view.AvailableNodes)
+	}
+}

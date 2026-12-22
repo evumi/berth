@@ -217,7 +217,9 @@ func (r *Runner) exec(ctx context.Context, id string, argv, env []string) ([]byt
 	return out.Bytes(), nil
 }
 func csvResult(raw []byte, delimiter rune) (*Result, error) {
-	if first, err := csv.NewReader(bytes.NewReader(raw)).Read(); err == nil && len(first) == 1 {
+	probe := csv.NewReader(bytes.NewReader(raw))
+	probe.Comma = delimiter
+	if first, err := probe.Read(); err == nil && len(first) == 1 {
 		raw = quoteBlankLines(raw)
 	}
 	r := csv.NewReader(bytes.NewReader(raw))

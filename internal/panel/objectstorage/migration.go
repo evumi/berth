@@ -843,6 +843,12 @@ func (m *Manager) switchStorage(ctx context.Context, org, project string, os sto
 		return err
 	}
 	*d = *n
+	m.mu.Lock()
+	if m.switchGen == nil {
+		m.switchGen = map[string]uint64{}
+	}
+	m.switchGen[org+"/"+project]++
+	m.mu.Unlock()
 	if m.Routes != nil {
 		_ = m.Routes.RefreshRoutes(ctx)
 	}

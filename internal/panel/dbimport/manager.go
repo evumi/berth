@@ -1259,37 +1259,96 @@ func (m *Manager) sweep(ctx context.Context, startup bool) {
 				m.removeStage(o.Name(), id)
 			case startup && (im.Status == store.ImportDownloading || im.Status == store.ImportRunning):
 				m.finish(ctx, ostore, im, store.ImportFailed, "interrupted: the panel restarted during the import")
-			case startup && im.Status == store.ImportUploading && m.uploaded(o.Name(), im):
+			case startup && im.Status == store.ImportUploading:
 				// The panel stopped before it recorded the last byte; no client will send it again.
-				if svc, err := ostore.Service(ctx, im.ServiceID); err == nil {
-					m.staged(ctx, ostore, svc, im)
-				}
-			case (im.Status == store.ImportUploading || im.Status == store.ImportReady) && now.Sub(im.CreatedAt) > m.cfg.StaleAfter && m.liveIdle(id):
-				m.finish(ctx, ostore, im, store.ImportCanceled, "")
+				m.sweepUploaded(ctx, ostore, o.Name(), im)
+			case (im.Status == store.ImportUploading || im.Status == store.ImportReady) && now.Sub(im.CreatedAt) > m.cfg.StaleAfter:
+				m.sweepStale(ctx, ostore, o.Name(), im, now)
 			}
 		}
 	}
 }
 
-// uploaded reports whether every byte of an upload is staged and no request is writing it.
-func (m *Manager) uploaded(orgID string, im *store.DatabaseImport) bool {
-	p, err := m.stagePath(orgID, im.ID)
-	if err != nil {
-		return false
+// tryLockLive acquires and holds l.mu without blocking if another request owns it. When no live
+// entry exists yet (e.g. after a restart), it creates and locks one before publishing it in
+// m.live so Append, Start or Cancel cannot race the caller.
+func (m *Manager) tryLockLive(orgID string, im *store.DatabaseImport) (*live, bool) {
+	m.mu.Lock()
+	l := m.live[im.ID]
+	if l == nil {
+		l = &live{}
+		l.total.Store(im.SizeBytes)
+		if im.Status == store.ImportUploading {
+			l.phase.Store("upload")
+			if p, err := m.stagePath(orgID, im.ID); err == nil {
+				if sz, err := fileSize(p); err == nil {
+					l.received.Store(sz)
+				}
+			}
+			m.claims[im.ID] = im.SizeBytes
+		}
+		l.mu.Lock()
+		m.live[im.ID] = l
+		m.mu.Unlock()
+		return l, true
 	}
-	n, err := fileSize(p)
-	return err == nil && n == im.SizeBytes && m.liveIdle(im.ID)
+	ok := l.mu.TryLock()
+	m.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	return l, true
 }
 
-// liveIdle reports whether no request is writing the import right now.
-func (m *Manager) liveIdle(id string) bool {
-	l := m.liveOf(id)
-	if l == nil {
-		return true
+// sweepUploaded inspects a fully staged upload at start-up while holding l.mu so concurrent
+// Append or Cancel calls cannot race the transition.
+func (m *Manager) sweepUploaded(ctx context.Context, ostore store.OrgStore, orgID string, im *store.DatabaseImport) {
+	p, err := m.stagePath(orgID, im.ID)
+	if err != nil {
+		return
 	}
-	if !l.mu.TryLock() {
-		return false
+	n, err := fileSize(p)
+	if err != nil || n != im.SizeBytes {
+		return
 	}
-	l.mu.Unlock()
-	return true
+	l, ok := m.tryLockLive(orgID, im)
+	if !ok {
+		return
+	}
+	defer l.mu.Unlock()
+	if l.canceled || l.runs() {
+		return
+	}
+	cur, err := ostore.DatabaseImport(ctx, im.ID)
+	if err != nil || cur.Status != store.ImportUploading {
+		return
+	}
+	if n, err = fileSize(p); err != nil || n != cur.SizeBytes {
+		return
+	}
+	if svc, err := ostore.Service(ctx, cur.ServiceID); err == nil {
+		m.staged(ctx, ostore, svc, cur)
+	}
+}
+
+// sweepStale cancels a stale unstarted import while holding l.mu across the re-read, cancel
+// mark and stage removal, preventing TOCTOU races with Append, Start or Cancel.
+func (m *Manager) sweepStale(ctx context.Context, ostore store.OrgStore, orgID string, im *store.DatabaseImport, now time.Time) {
+	l, ok := m.tryLockLive(orgID, im)
+	if !ok {
+		return
+	}
+	defer l.mu.Unlock()
+	if l.canceled || l.runs() {
+		return
+	}
+	cur, err := ostore.DatabaseImport(ctx, im.ID)
+	if err != nil {
+		return
+	}
+	if (cur.Status != store.ImportUploading && cur.Status != store.ImportReady) || now.Sub(cur.CreatedAt) <= m.cfg.StaleAfter {
+		return
+	}
+	l.canceled = true
+	m.finish(ctx, ostore, cur, store.ImportCanceled, "")
 }

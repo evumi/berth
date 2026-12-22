@@ -33,6 +33,9 @@ func (f *fakeProxy) exec(_ context.Context, s step) ([]byte, error) {
 		return []byte(f.applied), nil
 	case strings.HasPrefix(a, "cat "):
 		return []byte(f.readFile), nil
+	case strings.HasPrefix(a, "rm -f "+pgbouncerReadAppliedFile):
+		f.applied = ""
+		return nil, nil
 	case strings.HasPrefix(a, "dd of="+pgbouncerReadAppliedFile):
 		f.applied = s.stdin
 		return nil, nil
@@ -146,6 +149,69 @@ func TestPostgresProxyReadWritesTheReadFileAndReloads(t *testing.T) {
 	f3 := &fakeProxy{dbs: "app\n", shown: "name,host,port,database\napp,h,5432,app\n"}
 	if _, err := proxyRead(context.Background(), readQ("postgres", "db--m1"), proxyEnv, f3.exec); err == nil || !strings.Contains(err.Error(), "app_ro") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Sequence A -> B (reload fails) -> A must not skip rewriting berth-read.ini and reloading when
+// returning to A: the failed B attempt overwrote berth-read.ini, so .applied must be cleared
+// before writing .ini.
+func TestPostgresProxyReadOscillationAfterFailedReload(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeProxy{dbs: "app\n"}
+	wantA := "app_ro = host=db--m1 port=5432 dbname=app\n"
+	wantB := "app_ro = host=db--m2 port=5432 dbname=app\n"
+
+	// 1. Apply host set A.
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatalf("apply A: %v", err)
+	}
+	if f.readFile != wantA || strings.TrimSpace(f.applied) != sha256Hex([]byte(wantA)) {
+		t.Fatalf("after A: readFile=%q applied=%q", f.readFile, f.applied)
+	}
+
+	// 2. Attempt host set B, where RELOAD fails after writing berth-read.ini.
+	f.failReload = 1
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m2"), proxyEnv, f.exec); err == nil {
+		t.Fatal("B reload failure returned nil")
+	}
+	if f.readFile != wantB {
+		t.Fatalf("expected failed B attempt to have written B to ini, got %q", f.readFile)
+	}
+	if strings.TrimSpace(f.applied) != "" {
+		t.Fatalf("stale .applied hash survived overwrite on failed reload: %q", f.applied)
+	}
+
+	// 3. Oscillate back to A: must rewrite berth-read.ini back to A and RELOAD.
+	beforeWrites := f.ran("dd of=" + pgbouncerReadFile)
+	beforeReloads := f.ran("RELOAD")
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatalf("re-apply A after failed B: %v", err)
+	}
+	if f.readFile != wantA {
+		t.Fatalf("berth-read.ini stayed stale after returning to A: %q", f.readFile)
+	}
+	if f.ran("dd of="+pgbouncerReadFile) != beforeWrites+1 || f.ran("RELOAD") != beforeReloads+1 {
+		t.Fatalf("returning to A skipped rewrite/reload: writes %d->%d reloads %d->%d",
+			beforeWrites, f.ran("dd of="+pgbouncerReadFile), beforeReloads, f.ran("RELOAD"))
+	}
+	if strings.TrimSpace(f.applied) != sha256Hex([]byte(wantA)) {
+		t.Fatalf("after re-apply A: applied=%q", f.applied)
+	}
+
+	// 4. Same sequence when PgBouncer refuses the reload (SHOW DATABASES misses the entry).
+	f.shown = "name,host,port,database\napp,h,5432,app\n"
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m2"), proxyEnv, f.exec); err == nil {
+		t.Fatal("refused B reload returned nil")
+	}
+	if strings.TrimSpace(f.applied) != "" {
+		t.Fatalf("stale .applied hash survived refused reload: %q", f.applied)
+	}
+	f.shown = ""
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatalf("re-apply A after refused B: %v", err)
+	}
+	if f.readFile != wantA || strings.TrimSpace(f.applied) != sha256Hex([]byte(wantA)) {
+		t.Fatalf("after recovery to A: readFile=%q applied=%q", f.readFile, f.applied)
 	}
 }
 

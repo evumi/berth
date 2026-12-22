@@ -150,7 +150,7 @@ func (m *Manager) GetServiceBackupSettings(ctx context.Context, orgID, serviceID
 	}
 	if nodes, err := m.store.System().ListNodes(ctx); err == nil {
 		for _, n := range nodes {
-			if n.Worker && !n.Cordoned && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService {
+			if n.Worker && !n.Cordoned && !n.Ephemeral && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService {
 				name := n.Name
 				if name == "" {
 					name = n.ID

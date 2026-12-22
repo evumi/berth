@@ -507,4 +507,12 @@ func TestExpiredDeadLetters(t *testing.T) {
 	if err != nil || r.GetInt() != 1 || dead(now) != 1 {
 		t.Fatalf("dead letter set holds %d entries: %v", r.GetInt(), err)
 	}
+	// Tick alone trims expired DLQ entries without requiring another failure.
+	if err := Tick(ctx, c, d, now.Add(d.Retention+time.Second), "n"); err != nil {
+		t.Fatal(err)
+	}
+	r, err = one(ctx, c, [][]byte{[]byte("ZCARD"), []byte(d.Base() + "dlq")})
+	if err != nil || r.GetInt() != 0 {
+		t.Fatalf("tick left %d expired entries in dlq: %v", r.GetInt(), err)
+	}
 }

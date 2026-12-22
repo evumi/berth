@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -96,4 +100,115 @@ func TestStartupInspectsFullyUploadedImport(t *testing.T) {
 	if im, err = os.DatabaseImport(ctx, v.ID); err != nil || im.Status != store.ImportReady {
 		t.Fatalf("status %v (%v), want ready", im.Status, err)
 	}
+}
+
+type blockingReader struct {
+	data    []byte
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// sweep must hold l.mu across the re-read and cancel/stage transition rather than releasing
+// TryLock early; active Append and concurrent Start calls must never have their staged file
+// deleted or status overwritten underneath them.
+func TestSweepDoesNotRaceActiveAppendOrStart(t *testing.T) {
+	t.Run("active Append blocks stale sweep", func(t *testing.T) {
+		ctx := context.Background()
+		e := setup(t, "postgres", "17")
+		v, err := e.m.Create(ctx, e.org, e.db.ID, "usr_owner", CreateInput{Source: "upload", Filename: "app.sql", SizeBytes: int64(len(pgDump))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Advance clock past StaleAfter so sweep would cancel the import if it were idle.
+		future := time.Now().Add(DefaultStaleAfter + time.Hour)
+		e.m.cfg.Now = func() time.Time { return future }
+
+		br := &blockingReader{data: pgDump, started: make(chan struct{}), release: make(chan struct{})}
+		appendErr := make(chan error, 1)
+		go func() {
+			_, err := e.m.Append(ctx, e.org, e.db.ID, v.ID, 0, br)
+			appendErr <- err
+		}()
+		<-br.started
+
+		// Sweep while Append holds l.mu must not cancel or delete the staged file.
+		e.m.sweep(ctx, false)
+		e.m.sweep(ctx, true)
+
+		close(br.release)
+		if err := <-appendErr; err != nil {
+			t.Fatalf("Append failed after concurrent sweep: %v", err)
+		}
+		got, err := e.m.Get(ctx, e.org, e.db.ID, v.ID)
+		if err != nil || got.Status != store.ImportReady {
+			t.Fatalf("status = %v (err %v), want ready", got.Status, err)
+		}
+	})
+
+	t.Run("concurrent sweep and Start after restart serialize cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		for range 12 {
+			e := setup(t, "postgres", "17")
+			v := e.upload(t, "app.sql", pgDump, len(pgDump))
+			// Simulate a restart (empty m.live) after StaleAfter has elapsed.
+			cfg := e.m.cfg
+			future := time.Now().Add(DefaultStaleAfter + time.Hour)
+			cfg.Now = func() time.Time { return future }
+			restarted := New(cfg, e.ms, fakeCreds{}, e.bk, e.node, e.node)
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			var startErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				restarted.sweep(ctx, false)
+			}()
+			go func() {
+				defer wg.Done()
+				<-startCh
+				_, startErr = restarted.Start(ctx, e.org, e.db.ID, v.ID, "usr_owner", StartInput{})
+			}()
+			close(startCh)
+			wg.Wait()
+			restarted.Wait()
+
+			im, err := e.ms.Org(e.org).DatabaseImport(ctx, v.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if startErr == nil {
+				if im.Status != store.ImportSucceeded {
+					t.Fatalf("Start won but import ended in %s (%q), want succeeded", im.Status, im.Error)
+				}
+			} else {
+				if !errors.Is(startErr, core.ErrConflict) {
+					t.Fatalf("Start error = %v, want ErrConflict when sweep won", startErr)
+				}
+				if im.Status != store.ImportCanceled {
+					t.Fatalf("sweep won but status = %s, want canceled", im.Status)
+				}
+				p, err := restarted.stagePath(e.org, v.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("staged file still exists after cancel: %v", err)
+				}
+			}
+		}
+	})
 }

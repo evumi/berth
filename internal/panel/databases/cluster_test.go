@@ -810,6 +810,7 @@ func TestProxyReadRouteCompatibleAndCurrent(t *testing.T) {
 		current bool
 	}{
 		{"3a68738aa46c", true},  // v0.2.1 kept across redeploy
+		{"99d59b6539f1", true},  // prior script kept across redeploy (only initial rodb seed changed)
 		{"f810632fbc7a", false}, // pre PG 15-17 search_path fix: read-route ok, redeploy upgrades
 	} {
 		line := "# berth-postgres-proxy " + tc.hash

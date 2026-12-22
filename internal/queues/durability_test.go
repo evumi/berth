@@ -297,3 +297,76 @@ func TestIdleClaimAndTickSkipWAITAOF(t *testing.T) {
 		t.Fatalf("idle Tick: err=%v sawWAITAOF=%v", err, sawWAITAOF)
 	}
 }
+
+func TestTickAndClaimTrimExpiredDLQ(t *testing.T) {
+	// tick() must trim expired DLQ entries itself (not only dead()), so scriptTick and
+	// scriptClaim clean up expired DLQ entries even when no new message dies.
+	_, tickBody, ok := strings.Cut(luaLib, "local function tick(")
+	if !ok {
+		t.Fatal("luaLib missing tick function")
+	}
+	if !strings.Contains(tickBody, `redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)`) {
+		t.Fatalf("tick() does not trim expired DLQ entries:\n%s", tickBody)
+	}
+	for name, src := range map[string]string{"scriptTick": scriptTick, "scriptClaim": scriptClaim} {
+		if !strings.Contains(src, `redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)`) {
+			t.Fatalf("%s missing DLQ trim", name)
+		}
+	}
+
+	// Verify Tick() and Claim() both probe b+"dlq" in their fast check and run their Lua
+	// script when an expired DLQ entry exists even if ready/delayed/inflight are empty.
+	d := Def{Env: "e", Name: "q", Retention: time.Hour}
+	now := time.UnixMilli(1761470000000)
+	wantCutoff := ms(now.Add(-d.retention()))
+
+	for _, mode := range []string{"tick", "claim"} {
+		t.Run(mode, func(t *testing.T) {
+			sawDLQCheck := false
+			sawScript := false
+			ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+				out := make([]*agentpb.ValkeyReply, len(cmds))
+				for i, c := range cmds {
+					switch string(c[0]) {
+					case "XLEN":
+						out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 0}
+					case "ZRANGEBYSCORE":
+						if string(c[1]) == d.Base()+"dlq" {
+							sawDLQCheck = true
+							if string(c[3]) != wantCutoff {
+								t.Fatalf("dlq cutoff = %s, want %s", string(c[3]), wantCutoff)
+							}
+							out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte("msg_old")}}}
+						} else {
+							out[i] = &agentpb.ValkeyReply{IsArray: true}
+						}
+					case "EVALSHA", "EVAL":
+						sawScript = true
+						if mode == "tick" {
+							out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 1}
+						} else {
+							out[i] = &agentpb.ValkeyReply{IsArray: true}
+						}
+					case "WAITAOF":
+						out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{IsInt: true, Int: 1}, {IsInt: true, Int: 0}}}
+					default:
+						t.Fatalf("unexpected command %q", string(c[0]))
+					}
+				}
+				return out, nil
+			})
+			if mode == "tick" {
+				if err := Tick(context.Background(), ex, d, now, "n"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := Claim(context.Background(), ex, d, now, 10, time.Minute, 0, 0, "n"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !sawDLQCheck || !sawScript {
+				t.Fatalf("mode %s: sawDLQCheck=%v sawScript=%v, want both true", mode, sawDLQCheck, sawScript)
+			}
+		})
+	}
+}

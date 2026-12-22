@@ -5,13 +5,23 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/minio/minio-go/v7"
 )
+
+type activeUpload struct {
+	org       string
+	project   string
+	envID     string
+	bucket    string
+	key       string
+	serviceID string
+	gen       uint64
+}
 
 // Browser transfers share the replica transfer budget and use bounded SDK buffers.
 const MaxUploadSize int64 = 256 << 20
@@ -33,7 +43,7 @@ func (m *Manager) Upload(ctx context.Context, org, project, env, id string, obje
 		return err
 	}
 	defer release()
-	c, b, done, err := m.uploadTarget(ctx, org, project, env, id, object.Key)
+	c, b, done, err := m.uploadTarget(ctx, org, project, env, id, object.Key, overwrite)
 	if err != nil {
 		return err
 	}
@@ -56,7 +66,7 @@ func (m *Manager) Upload(ctx context.Context, org, project, env, id string, obje
 // name until done is called. The lock is not kept for the body: container starts, failover and
 // every storage page of the project wait for it. If the storage is switched meanwhile, the copy of
 // what the old one accepted last waits for the upload (uploading).
-func (m *Manager) uploadTarget(ctx context.Context, org, project, env, id, key string) (c Client, b *Bucket, done func(), err error) {
+func (m *Manager) uploadTarget(ctx context.Context, org, project, env, id, key string, overwrite bool) (c Client, b *Bucket, done func(), err error) {
 	unlock := m.lock(org, project)
 	defer unlock()
 	os, p, e, err := m.scope(ctx, org, project, env)
@@ -76,40 +86,79 @@ func (m *Manager) uploadTarget(ctx context.Context, org, project, env, id, key s
 	if c, err = m.primary(ctx, os, d); err != nil {
 		return nil, nil, nil, err
 	}
-	done, ok := m.startUpload(org, project, b.Name, key)
+	done, ok := m.startUpload(org, project, e.ID, b.Name, key, d.ServiceID, overwrite)
 	if !ok {
 		return nil, nil, nil, &Error{http.StatusConflict, "conflict", "An object with this name is being uploaded.", "key"}
 	}
 	return c, b, done, nil
 }
 
-// startUpload claims an object name until done is called: of two panel uploads of one name, the
-// second must not find it free while the first is still being sent.
-func (m *Manager) startUpload(org, project, bucketName, key string) (done func(), ok bool) {
-	name := strings.Join([]string{org, project, bucketName, key}, "\x00")
+// startUpload records an in-flight panel upload until done is called. When overwrite is false, a
+// second upload of the same object name is rejected while the first is still being sent; when
+// overwrite is true, concurrent uploads are allowed and tracked independently by unique ID so
+// completing one never drops another's tracking entry.
+func (m *Manager) startUpload(org, project, envID, bucketName, key, serviceID string, overwrite bool) (done func(), ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, taken := m.uploads[name]; taken {
-		return nil, false
+	if !overwrite {
+		for _, u := range m.uploads {
+			if u.org == org && u.project == project && u.bucket == bucketName && u.key == key {
+				return nil, false
+			}
+		}
 	}
 	if m.uploads == nil {
-		m.uploads = map[string]time.Time{}
+		m.uploads = map[uint64]activeUpload{}
 	}
-	m.uploads[name] = m.now()
+	m.uploadSeq++
+	id := m.uploadSeq
+	gen := m.switchGen[org+"/"+project]
+	m.uploads[id] = activeUpload{
+		org:       org,
+		project:   project,
+		envID:     envID,
+		bucket:    bucketName,
+		key:       key,
+		serviceID: serviceID,
+		gen:       gen,
+	}
+	var once sync.Once
 	return func() {
-		m.mu.Lock()
-		delete(m.uploads, name)
-		m.mu.Unlock()
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.uploads, id)
+			m.mu.Unlock()
+		})
 	}, true
 }
 
-// uploading reports whether an upload that began before the storage was switched at that time is
-// still being sent to the old one.
-func (m *Manager) uploading(org, project string, switched time.Time) bool {
+// uploading reports whether an upload targeting the archived storage (or started before the latest
+// switch) is still in flight. Matching by target service ID and monotonic switch generation makes
+// archive catch-up and expiry immune to NTP clock steps.
+func (m *Manager) uploading(org, project string, a *archiveRecord) bool {
+	if a == nil {
+		return false
+	}
+	svcs := a.Setup.services()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for name, began := range m.uploads {
-		if strings.HasPrefix(name, org+"\x00"+project+"\x00") && !began.After(switched) {
+	curGen := m.switchGen[org+"/"+project]
+	for _, u := range m.uploads {
+		if u.org != org || u.project != project {
+			continue
+		}
+		if (u.serviceID != "" && slices.Contains(svcs, u.serviceID)) || u.gen < curGen {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) hasProjectUpload(org, project string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, u := range m.uploads {
+		if u.org == org && u.project == project {
 			return true
 		}
 	}

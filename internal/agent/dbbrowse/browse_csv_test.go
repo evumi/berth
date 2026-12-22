@@ -37,3 +37,33 @@ func TestCSVResultKeepsBlankRowsOfOneColumn(t *testing.T) {
 		t.Fatalf("rows = %d, %v", len(got.Rows), err)
 	}
 }
+
+func TestCSVResultRespectsConfiguredDelimiter(t *testing.T) {
+	// One-column header containing a comma with a non-comma delimiter must still quote blank rows.
+	got, err := csvResult([]byte("a,b\n1\n\n2\n"), ';')
+	if err != nil {
+		t.Fatalf("semicolon one-column: %v", err)
+	}
+	if !reflect.DeepEqual(got.Columns, []string{"a,b"}) || !reflect.DeepEqual(got.Rows, [][]string{{"1"}, {""}, {"2"}}) {
+		t.Fatalf("semicolon one-column: cols=%q rows=%q", got.Columns, got.Rows)
+	}
+
+	// Multi-column header with non-comma delimiter must NOT be mistaken for a one-column table
+	// (which would turn blank lines into single-field "" records and fail with ErrFieldCount).
+	got, err = csvResult([]byte("a;b\n1;2\n\n3;4\n"), ';')
+	if err != nil {
+		t.Fatalf("semicolon multi-column: %v", err)
+	}
+	if !reflect.DeepEqual(got.Columns, []string{"a", "b"}) || !reflect.DeepEqual(got.Rows, [][]string{{"1", "2"}, {"3", "4"}}) {
+		t.Fatalf("semicolon multi-column: cols=%q rows=%q", got.Columns, got.Rows)
+	}
+
+	// Tab-delimited single column whose header contains a comma keeps blank rows.
+	got, err = csvResult([]byte("col,1\nx\n\ny\n"), '\t')
+	if err != nil {
+		t.Fatalf("tab one-column: %v", err)
+	}
+	if !reflect.DeepEqual(got.Columns, []string{"col,1"}) || !reflect.DeepEqual(got.Rows, [][]string{{"x"}, {""}, {"y"}}) {
+		t.Fatalf("tab one-column: cols=%q rows=%q", got.Columns, got.Rows)
+	}
+}

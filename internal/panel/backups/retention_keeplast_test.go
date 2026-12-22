@@ -10,7 +10,9 @@ import (
 )
 
 // An object can be complete while its record says failed (the panel restarted, or lost the
-// agent's answer). It cannot be restored, so it must not take one of the keep_last places.
+// agent's answer). It cannot be restored, so it must not take one of the keep_last places, and
+// failed artifacts must be removed even inside the keep_last window rather than leaking in S3.
+// Running backups are neither removed nor counted against keep_last.
 func TestKeepLastCountsOnlyRestorableBackups(t *testing.T) {
 	ctx := context.Background()
 	e := setup(t)
@@ -36,8 +38,9 @@ func TestKeepLastCountsOnlyRestorableBackups(t *testing.T) {
 	var removed []string
 	for i, typ := range []string{store.BackupTypeLogical, store.BackupTypeVolume} {
 		p := []string{"bak_l", "bak_v"}[i]
+		add(p+"0", typ, store.BackupRunning, 0)
 		add(p+"1", typ, store.BackupSucceeded, 1)
-		add(p+"2", typ, store.BackupFailed, 2)
+		removed = append(removed, add(p+"2", typ, store.BackupFailed, 2))
 		add(p+"3", typ, store.BackupSucceeded, 3)
 		removed = append(removed, add(p+"4", typ, store.BackupSucceeded, 4), add(p+"5", typ, store.BackupFailed, 5))
 	}

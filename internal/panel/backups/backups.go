@@ -619,15 +619,29 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 
 	// A record that did not succeed cannot be restored, even when its object is complete (the
 	// panel restarted, or lost the agent's answer), so it takes none of the keep_last places.
-	unusable := map[string]bool{}
-	if keep.KeepLast > 0 {
-		list, err := m.store.Org(orgID).Backups(ctx, serviceID, 1000)
-		if err != nil {
-			return err
-		}
-		for _, b := range list {
-			if b.Status == store.BackupFailed || b.Status == store.BackupRunning {
-				unusable[b.ObjectKey], unusable[b.ID] = true, true
+	// Failed backup artifacts are always cleaned up rather than leaking inside the keep_last
+	// window; running backups are left alone until they finish.
+	failedObjs := map[string]bool{}
+	runningObjs := map[string]bool{}
+	list, err := m.store.Org(orgID).Backups(ctx, serviceID, 1000)
+	if err != nil {
+		return err
+	}
+	for _, b := range list {
+		switch b.Status {
+		case store.BackupFailed:
+			if b.ObjectKey != "" {
+				failedObjs[b.ObjectKey] = true
+			}
+			if b.ID != "" {
+				failedObjs[b.ID] = true
+			}
+		case store.BackupRunning:
+			if b.ObjectKey != "" {
+				runningObjs[b.ObjectKey] = true
+			}
+			if b.ID != "" {
+				runningObjs[b.ID] = true
 			}
 		}
 	}
@@ -638,8 +652,8 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 	var errs []error
 	kept := 0
 	for _, o := range logical {
-		if keep.KeepLast > 0 && kept < keep.KeepLast || keep.KeepLast == 0 && !o.LastModified.Before(cutoff) {
-			if !unusable[o.Key] {
+		if !failedObjs[o.Key] && (runningObjs[o.Key] || keep.KeepLast > 0 && kept < keep.KeepLast || keep.KeepLast == 0 && !o.LastModified.Before(cutoff)) {
+			if !runningObjs[o.Key] {
 				kept++
 			}
 			continue
@@ -658,8 +672,8 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 	slices.SortFunc(groups, func(a, b *volGroup) int { return b.newest.Compare(a.newest) })
 	kept = 0
 	for _, g := range groups {
-		if keep.KeepLast > 0 && kept < keep.KeepLast || keep.KeepLast == 0 && !g.newest.Before(cutoff) {
-			if !unusable[g.backup] {
+		if !failedObjs[g.backup] && (runningObjs[g.backup] || keep.KeepLast > 0 && kept < keep.KeepLast || keep.KeepLast == 0 && !g.newest.Before(cutoff)) {
+			if !runningObjs[g.backup] {
 				kept++
 			}
 			continue

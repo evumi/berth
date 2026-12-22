@@ -29,6 +29,10 @@ const (
 // maxExecCommands is what the agent accepts in one ValkeyExec (valkey.MaxCommands).
 const maxExecCommands = 1024
 
+// maxKVScanCount caps one SCAN COUNT so even max-sized keys stay well below the agent's
+// RESP reply limit (valkey.MaxTotal) and small pages do not over-fetch.
+const maxKVScanCount = 500
+
 var (
 	errKeyNotFound = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such key"}
 	errKVFull      = &Error{Status: http.StatusInsufficientStorage, Code: "kv_full", Message: "the project's KV memory limit is reached"}
@@ -154,9 +158,11 @@ func (m *Manager) KVList(ctx context.Context, orgID, projectID, envID, region, p
 	}
 	match := globEscape(envPrefix+prefix) + "*"
 	var keys [][]byte
-	// SCAN may return few keys per call (or none) on a sparse match; keep going for a while.
+	// SCAN may return few keys per call (or none) on a sparse match; keep going for a while
+	// without over-fetching on small limits or overflowing the RESP reply budget.
+	count := min(limit, maxKVScanCount)
 	for i := 0; i < 10 && len(keys) < limit; i++ {
-		r, err := m.exec(ctx, t, []string{"SCAN", cursor, "MATCH", match, "COUNT", strconv.Itoa(max(limit, 100) * 4)})
+		r, err := m.exec(ctx, t, []string{"SCAN", cursor, "MATCH", match, "COUNT", strconv.Itoa(count)})
 		if err != nil {
 			return nil, err
 		}
@@ -164,11 +170,21 @@ func (m *Manager) KVList(ctx context.Context, orgID, projectID, envID, region, p
 			return nil, errors.New("valkey: unexpected SCAN reply")
 		}
 		cursor = string(r[0].GetArray()[0].GetStr())
-		for _, k := range r[0].GetArray()[1].GetArray() {
+		batch := r[0].GetArray()[1].GetArray()
+		for _, k := range batch {
 			keys = append(keys, k.GetStr())
 		}
 		if cursor == "0" {
 			break
+		}
+		remaining := limit - len(keys)
+		if remaining <= 0 {
+			break
+		}
+		if len(batch) == 0 {
+			count = min(max(count*2, remaining), maxKVScanCount)
+		} else {
+			count = min(remaining, maxKVScanCount)
 		}
 	}
 	page := &KVPage{Items: []KVItem{}}

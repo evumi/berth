@@ -760,14 +760,16 @@ func mysqlRoot(env map[string]string, sql string, timeout time.Duration) step {
 
 // mysqlStatusSQL's fourth column is the lag in seconds: 0 once the replica executed everything it
 // received, as the Postgres query reports 0 when replay reached the received LSN, else the age of
-// the transaction it applied last. That age alone read as lag on an idle primary: 30 s without a
-// write and every replica lagged. The received set and not LAST_QUEUED_TRANSACTION, which is
-// empty after a restart although the relay log may still hold a backlog.
+// the transaction it applied last, or -1 when GTID_SUBSET = 0 (confirmed behind) and no applied
+// transaction timestamp is available yet (fresh restart or first large transaction). That age
+// alone read as lag on an idle primary: 30 s without a write and every replica lagged. The
+// received set and not LAST_QUEUED_TRANSACTION, which is empty after a restart although the relay
+// log may still hold a backlog.
 const mysqlStatusSQL = `SELECT @@global.read_only,
 	IFNULL((SELECT SERVICE_STATE FROM performance_schema.replication_connection_status LIMIT 1), ''),
 	IFNULL((SELECT SERVICE_STATE FROM performance_schema.replication_applier_status LIMIT 1), ''),
 	IF(GTID_SUBSET(IFNULL((SELECT RECEIVED_TRANSACTION_SET FROM performance_schema.replication_connection_status LIMIT 1), ''), @@global.gtid_executed), 0,
-		IFNULL((SELECT TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), 0)),
+		IFNULL((SELECT GREATEST(TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()), 0) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), -1)),
 	REPLACE(@@global.gtid_executed, '\n', '');
 `
 
@@ -879,8 +881,15 @@ func parseMySQLStatus(out []byte) (*agentpb.DatabaseControlResult, error) {
 	if f[0] == "0" {
 		return &agentpb.DatabaseControlResult{Role: "primary", Ready: true, Position: f[4]}, nil
 	}
-	lag, _ := strconv.ParseInt(f[3], 10, 64)
-	return &agentpb.DatabaseControlResult{Role: "replica", Ready: f[1] == "ON" && f[2] == "ON", Lag: lag, Position: f[4]}, nil
+	lag, err := strconv.ParseInt(f[3], 10, 64)
+	ready := f[1] == "ON" && f[2] == "ON"
+	if err != nil || lag < 0 {
+		// Replica has unapplied received transactions (GTID_SUBSET = 0) with no applied
+		// transaction timestamp yet: never report lag=0 or Ready=true.
+		ready = false
+		lag = -1
+	}
+	return &agentpb.DatabaseControlResult{Role: "replica", Ready: ready, Lag: lag, Position: f[4]}, nil
 }
 
 // ProxySQL: proxy_pause takes the old primary out of rotation (OFFLINE_SOFT: running

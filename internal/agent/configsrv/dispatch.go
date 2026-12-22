@@ -30,8 +30,9 @@ const (
 	backendsTTL     = 3 * time.Second
 	releaseDelay    = 5 * time.Second
 	leaseGrace      = 30 * time.Second
-	dispatchEvery   = 100 * time.Millisecond
-	dispatchWorkers = 8
+	dispatchEvery     = 100 * time.Millisecond
+	dispatchWorkers   = 8
+	maxEnvPollWorkers = 2
 )
 
 type qstate struct {
@@ -48,14 +49,22 @@ type backendsCache struct {
 	at    time.Time
 }
 
+type dueJob struct {
+	j  job
+	st *qstate
+}
+
 type dispatcher struct {
-	mu       sync.Mutex
-	state    map[string]*qstate // env|queue
-	backends map[string]backendsCache
-	wakeAll  bool
-	wakeKeys map[string]struct{} // specific env|queue keys to poll immediately
-	polling  map[string]bool     // environments with a poll under way
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	state     map[string]*qstate // env|queue
+	backends  map[string]backendsCache
+	wakeAll   bool
+	wakeKeys  map[string]struct{} // specific env|queue keys to poll immediately
+	polling   map[string]int      // env -> remaining queued/active polls in current round
+	envActive map[string]int      // env -> polls currently executing in workers
+	queue     []dueJob            // dispatcher-wide pending poll queue
+	workers   int                 // live poll worker goroutines (<= dispatchWorkers)
+	wg        sync.WaitGroup
 }
 
 // wake makes the dispatcher poll every queue now (config/queue definitions changed).
@@ -161,101 +170,202 @@ func (s *Server) qstate(key string) *qstate {
 }
 
 // dispatchOnce starts polls of the queues that are due. It does not wait for them: each
-// environment has at most one round under way, so a slow Valkey delays only its own queues.
+// environment has at most one round under way, and all environments share one bounded worker
+// pool so many environments cannot spawn unbounded goroutines or sockets.
 func (s *Server) dispatchOnce(ctx context.Context) {
 	now := time.Now()
 	jobs := s.jobs()
 	live := make(map[string]bool, len(jobs))
-	type dueJob struct {
-		j  job
-		st *qstate
-	}
 	due := map[string][]dueJob{}
+	var envs []string
 	for _, j := range jobs {
 		key := j.q.env + "|" + j.def.Name
 		live[key] = true
 		st := s.qstate(key)
 		s.disp.mu.Lock()
-		skip := now.Before(st.nextPoll) || s.disp.polling[j.q.env]
+		skip := now.Before(st.nextPoll) || s.disp.polling[j.q.env] > 0
 		s.disp.mu.Unlock()
 		if skip {
 			continue
 		}
+		if len(due[j.q.env]) == 0 {
+			envs = append(envs, j.q.env)
+		}
 		due[j.q.env] = append(due[j.q.env], dueJob{j: j, st: st})
 	}
-	runOne := func(dj dueJob) {
-		j, st := dj.j, dj.st
-		s.disp.mu.Lock()
-		st.woken = false
-		s.disp.mu.Unlock()
-		var addrs []string
-		if j.def.Mode == queues.ModePush {
-			addrs = s.localBackends(ctx, j.q.env, j.def.consumer)
-		}
-		if len(addrs) == 0 {
-			// Nothing to deliver to here: keep delays and expiries moving.
-			s.disp.mu.Lock()
-			doTick := now.Sub(st.lastTick) >= tickEvery
-			if doTick {
-				st.lastTick = now
+	sort.Strings(envs)
+	var batch []dueJob
+	for idx := 0; ; idx++ {
+		added := false
+		for _, env := range envs {
+			if idx < len(due[env]) {
+				batch = append(batch, due[env][idx])
+				added = true
 			}
-			s.disp.mu.Unlock()
-			if doTick {
-				tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				if err := queues.Tick(tctx, s.execFor(j.q, j.def.IsAlarms()), j.def.Def, s.cfg.Now(), s.cfg.NodeID); err != nil {
-					s.cfg.Log.Debug("queue tick", "environment", j.q.env, "queue", j.def.Name, "err", err)
-				}
-				cancel()
-			}
-			s.disp.mu.Lock()
-			if !st.woken {
-				st.nextPoll = now.Add(pollMax)
-			}
-			s.disp.mu.Unlock()
-			return
 		}
-		found := s.pump(ctx, j, st, addrs)
-		s.disp.mu.Lock()
-		if found {
-			st.interval = 0
-		} else {
-			st.interval = min(max(st.interval*2, pollMin), pollMax)
+		if !added {
+			break
 		}
-		if !st.woken {
-			st.nextPoll = now.Add(st.interval)
-		}
-		s.disp.mu.Unlock()
-	}
-	for env, jobs := range due {
-		s.disp.mu.Lock()
-		if s.disp.polling == nil {
-			s.disp.polling = map[string]bool{}
-		}
-		s.disp.polling[env] = true
-		s.disp.mu.Unlock()
-		s.disp.wg.Go(func() {
-			defer func() {
-				s.disp.mu.Lock()
-				delete(s.disp.polling, env)
-				s.disp.mu.Unlock()
-			}()
-			sem := make(chan struct{}, dispatchWorkers)
-			var wg sync.WaitGroup
-			defer wg.Wait()
-			for _, dj := range jobs {
-				sem <- struct{}{}
-				wg.Go(func() {
-					defer func() { <-sem }()
-					runOne(dj)
-				})
-			}
-		})
 	}
 	s.disp.mu.Lock()
+	if len(batch) > 0 && ctx.Err() == nil {
+		if s.disp.polling == nil {
+			s.disp.polling = map[string]int{}
+		}
+		if s.disp.envActive == nil {
+			s.disp.envActive = map[string]int{}
+		}
+		for env, ej := range due {
+			s.disp.polling[env] += len(ej)
+		}
+		s.disp.queue = append(s.disp.queue, batch...)
+		need := min(s.runnableSlotsLocked(), dispatchWorkers-s.disp.workers)
+		for range need {
+			s.disp.workers++
+			s.disp.wg.Go(func() { s.pollWorker(ctx) })
+		}
+	}
 	for k := range s.disp.state {
 		if !live[k] {
 			delete(s.disp.state, k)
 		}
+	}
+	s.disp.mu.Unlock()
+}
+
+// runnableSlotsLocked reports how many queued jobs can start right now without exceeding
+// maxEnvPollWorkers for any environment. Caller holds s.disp.mu.
+func (s *Server) runnableSlotsLocked() int {
+	perEnv := map[string]int{}
+	for _, dj := range s.disp.queue {
+		perEnv[dj.j.q.env]++
+	}
+	total := 0
+	for env, qn := range perEnv {
+		avail := maxEnvPollWorkers - s.disp.envActive[env]
+		if avail > 0 {
+			total += min(qn, avail)
+		}
+	}
+	return total
+}
+
+// pickJobLocked pops the next queued job whose environment is below maxEnvPollWorkers,
+// preferring environments with fewer active polls. Caller holds s.disp.mu.
+func (s *Server) pickJobLocked() (dueJob, bool) {
+	bestIdx := -1
+	bestActive := maxEnvPollWorkers
+	for i, dj := range s.disp.queue {
+		a := s.disp.envActive[dj.j.q.env]
+		if a < bestActive {
+			bestActive = a
+			bestIdx = i
+			if a == 0 {
+				break
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return dueJob{}, false
+	}
+	dj := s.disp.queue[bestIdx]
+	copy(s.disp.queue[bestIdx:], s.disp.queue[bestIdx+1:])
+	s.disp.queue[len(s.disp.queue)-1] = dueJob{}
+	s.disp.queue = s.disp.queue[:len(s.disp.queue)-1]
+	if len(s.disp.queue) == 0 {
+		s.disp.queue = nil
+	}
+	s.disp.envActive[dj.j.q.env]++
+	return dj, true
+}
+
+func (s *Server) finishEnvJobLocked(env string) {
+	if n := s.disp.polling[env]; n <= 1 {
+		delete(s.disp.polling, env)
+	} else {
+		s.disp.polling[env] = n - 1
+	}
+}
+
+func (s *Server) pollWorker(ctx context.Context) {
+	for {
+		s.disp.mu.Lock()
+		if ctx.Err() != nil {
+			for _, dj := range s.disp.queue {
+				s.finishEnvJobLocked(dj.j.q.env)
+			}
+			s.disp.queue = nil
+			s.disp.workers--
+			s.disp.mu.Unlock()
+			return
+		}
+		dj, ok := s.pickJobLocked()
+		if !ok {
+			s.disp.workers--
+			s.disp.mu.Unlock()
+			return
+		}
+		s.disp.mu.Unlock()
+
+		s.runOne(ctx, dj)
+
+		s.disp.mu.Lock()
+		if n := s.disp.envActive[dj.j.q.env]; n <= 1 {
+			delete(s.disp.envActive, dj.j.q.env)
+		} else {
+			s.disp.envActive[dj.j.q.env] = n - 1
+		}
+		s.finishEnvJobLocked(dj.j.q.env)
+		s.disp.mu.Unlock()
+	}
+}
+
+func (s *Server) runOne(ctx context.Context, dj dueJob) {
+	j, st := dj.j, dj.st
+	s.disp.mu.Lock()
+	st.woken = false
+	s.disp.mu.Unlock()
+	var addrs []string
+	if j.def.Mode == queues.ModePush {
+		addrs = s.localBackends(ctx, j.q.env, j.def.consumer)
+	}
+	if len(addrs) == 0 {
+		// Nothing to deliver to here: keep delays and expiries moving.
+		tickNow := time.Now()
+		s.disp.mu.Lock()
+		doTick := tickNow.Sub(st.lastTick) >= tickEvery
+		if doTick {
+			st.lastTick = tickNow
+		}
+		s.disp.mu.Unlock()
+		if doTick {
+			tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := queues.Tick(tctx, s.execFor(j.q, j.def.IsAlarms()), j.def.Def, s.cfg.Now(), s.cfg.NodeID); err != nil {
+				s.cfg.Log.Debug("queue tick", "environment", j.q.env, "queue", j.def.Name, "err", err)
+			}
+			cancel()
+		}
+		doneAt := time.Now()
+		s.disp.mu.Lock()
+		if doTick {
+			st.lastTick = doneAt
+		}
+		if !st.woken {
+			st.nextPoll = doneAt.Add(pollMax)
+		}
+		s.disp.mu.Unlock()
+		return
+	}
+	found := s.pump(ctx, j, st, addrs)
+	doneAt := time.Now()
+	s.disp.mu.Lock()
+	if found {
+		st.interval = 0
+	} else {
+		st.interval = min(max(st.interval*2, pollMin), pollMax)
+	}
+	if !st.woken {
+		st.nextPoll = doneAt.Add(st.interval)
 	}
 	s.disp.mu.Unlock()
 }
