@@ -249,7 +249,12 @@ type Manager struct {
 	kick            chan struct{}
 	ctx             context.Context
 	settingsVersion uint64
+	failedTarget    string // the last upgrade that failed before the swap, and when
+	failedAt        time.Time
 }
+
+// autoRetryAfter is how long automatic upgrades leave a version alone after it failed.
+const autoRetryAfter = time.Hour
 
 // New builds a Manager.
 func New(cfg Config, d Deps) *Manager {
@@ -722,6 +727,14 @@ func (m *Manager) maybeAuto(ctx context.Context) {
 	if r := LastResult(m.cfg.DataDir); r != nil && r.To == c.latest && !r.OK {
 		return
 	}
+	// A failure before the swap leaves no result; without a pause every pass would download the
+	// release again.
+	m.mu.Lock()
+	failedLately := m.failedTarget == c.latest && m.now().Sub(m.failedAt) < autoRetryAfter
+	m.mu.Unlock()
+	if failedLately {
+		return
+	}
 	if err := m.StartUpgrade(ctx, c.latest, false, ""); err != nil {
 		m.cfg.Log.Warn("update: automatic upgrade", "version", c.latest, "err", err)
 	}
@@ -780,6 +793,7 @@ func (m *Manager) step(s string) {
 func (m *Manager) fail(err error) {
 	m.mu.Lock()
 	m.up.State, m.up.Error, m.up.FinishedAt = StepFailed, err.Error(), m.now()
+	m.failedTarget, m.failedAt = m.up.Target, m.up.FinishedAt
 	m.busy = false
 	m.mu.Unlock()
 	m.cfg.Log.Error("update failed", "err", err)
@@ -798,6 +812,7 @@ func (m *Manager) runUpgrade(ctx context.Context, rel *Release, exe string, allo
 		AllowUnsigned: allowUnsigned, Step: m.step, Progress: m.downloadProgress, Version: m.cfg.BinaryVersion,
 	})
 	if err != nil {
+		_ = os.RemoveAll(filepath.Join(updatesDir(m.cfg.DataDir), rel.Tag)) // a partial archive
 		m.fail(err)
 		return
 	}
@@ -866,6 +881,7 @@ func (m *Manager) backupDB(ctx context.Context, tag string) (string, error) {
 	}
 	path := filepath.Join(dir, "pre-"+tag+"-"+m.now().Format("20060102T150405Z")+".db")
 	if err := m.d.DB.VacuumInto(ctx, path); err != nil {
+		_ = os.Remove(path) // partial, and it would count among the three kept
 		return "", err
 	}
 	if err := os.Chmod(path, 0o600); err != nil {

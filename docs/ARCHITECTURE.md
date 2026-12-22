@@ -4815,7 +4815,8 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   serves.
 - **Automatic upgrades** (off by default): only signed releases, only inside the window
   (`HH:MM`–`HH:MM` UTC, default 03:00–05:00, may wrap midnight), never a version that already
-  rolled back; audited with an empty actor.
+  rolled back, and after a failure before the swap (download, backup, install) the same version
+  is tried again no sooner than an hour later; audited with an empty actor.
 - **Browser recovery**: the update page reloads its document when polling observes a changed
   running panel version, preserving the route, query and fragment. Missing lazy JS/CSS assets
   during navigation also trigger one reload per entry bundle per tab; a persistent failure
