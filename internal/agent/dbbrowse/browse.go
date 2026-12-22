@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -35,7 +36,16 @@ type Result struct {
 }
 type Runner struct {
 	Docker *client.Client
+	// api replaces Docker for command execution in tests.
+	api    docker.ExecClient
 	active sync.Map
+}
+
+func (r *Runner) execAPI() docker.ExecClient {
+	if r.api != nil {
+		return r.api
+	}
+	return r.Docker
 }
 
 func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentpb.DatabaseBrowseResult, error) {
@@ -176,11 +186,11 @@ func (r *Runner) exec(ctx context.Context, id string, argv, env []string) ([]byt
 	// Docker disconnect does not terminate exec processes. The in-container watchdog
 	// bounds the client even if the agent disconnects; missing timeout fails closed.
 	argv = append([]string{"timeout", "-s", "KILL", "8"}, argv...)
-	ex, err := r.Docker.ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: env, AttachStdout: true, AttachStderr: true})
+	ex, err := r.execAPI().ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: env, AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
-	att, err := r.Docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	att, err := r.execAPI().ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
@@ -191,8 +201,8 @@ func (r *Runner) exec(ctx context.Context, id string, argv, env []string) ([]byt
 	if _, err = stdcopy.StdCopy(&out, &stderr, att.Reader); err != nil {
 		return nil, errors.New("database output interrupted or too large")
 	}
-	state, err := r.Docker.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
-	if err != nil || state.ExitCode != 0 {
+	// The engine records the exit code a moment after it closes the output.
+	if code, err := docker.ExecExit(ctx, r.execAPI(), ex.ID); err != nil || code != 0 {
 		return nil, errors.New("database query failed")
 	}
 	return out.Bytes(), nil

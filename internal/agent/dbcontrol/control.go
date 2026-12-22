@@ -87,7 +87,16 @@ type Runner struct {
 	// writes a new private key into it (*docker.Runtime implements it). Optional: nil is safe,
 	// see docker.Runtime.AddRedact's doc comment.
 	Redact Redactor
+	// api replaces Docker for command execution in tests.
+	api    docker.ExecClient
 	active sync.Map // container id → an operation is running
+}
+
+func (r *Runner) execAPI() docker.ExecClient {
+	if r.api != nil {
+		return r.api
+	}
+	return r.Docker
 }
 
 // Redactor is the agent runtime capability external_tls_rotate needs (*docker.Runtime).
@@ -1353,11 +1362,11 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout+5*time.Second)
 	defer cancel()
 	argv := execArgv(s)
-	ex, err := r.Docker.ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: s.env, AttachStdin: s.stdin != "", AttachStdout: true, AttachStderr: true})
+	ex, err := r.execAPI().ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: s.env, AttachStdin: s.stdin != "", AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
-	att, err := r.Docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	att, err := r.execAPI().ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
@@ -1378,19 +1387,20 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 		}
 		return nil, errors.New("output interrupted or too large")
 	}
-	state, err := r.Docker.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	// The engine records the exit code a moment after it closes the output.
+	code, err := docker.ExecExit(ctx, r.execAPI(), ex.ID)
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
-	if state.ExitCode != 0 {
+	if code != 0 {
 		if s.tolerate != nil && s.tolerate(stderr.String()) {
 			return out.Bytes(), nil
 		}
 		// stderr stays here: client errors can quote the statement, and some carry a password.
-		if state.ExitCode == 137 {
+		if code == 137 {
 			return nil, errors.New("timed out")
 		}
-		return nil, fmt.Errorf("client exited with status %d", state.ExitCode)
+		return nil, fmt.Errorf("client exited with status %d", code)
 	}
 	return out.Bytes(), nil
 }

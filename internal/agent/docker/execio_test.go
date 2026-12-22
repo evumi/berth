@@ -224,13 +224,13 @@ func (l *lateExit) ExecInspect(context.Context, string, client.ExecInspectOption
 // The engine can report a command as running for a moment after its output ended.
 func TestExecExitWaitsForTheCode(t *testing.T) {
 	for _, code := range []int{0, 1} {
-		if got, err := execExit(context.Background(), &lateExit{running: 3, code: code}, "x"); err != nil || got != code {
+		if got, err := ExecExit(context.Background(), &lateExit{running: 3, code: code}, "x"); err != nil || got != code {
 			t.Errorf("exit code %d, %v; want %d", got, err, code)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := execExit(ctx, &lateExit{running: 1 << 30}, "x"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := ExecExit(ctx, &lateExit{running: 1 << 30}, "x"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a command that never ends: %v", err)
 	}
 }

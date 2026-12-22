@@ -598,7 +598,7 @@ func execTarGzStreamOutLimited(ctx context.Context, cli ExecClient, containerID,
 	if copyErr != nil {
 		return lw.n, fmt.Errorf("stream archive read: %w", copyErr)
 	}
-	code, err := execExit(ctx, cli, cr.ID)
+	code, err := ExecExit(ctx, cli, cr.ID)
 	if err != nil {
 		return lw.n, err
 	}
@@ -678,7 +678,7 @@ func execSafeTarExtract(ctx context.Context, cli ExecClient, containerID, user, 
 	inErr := <-inErrCh
 	close(done)
 
-	code, err := execExit(ctx, cli, ex.ID)
+	code, err := ExecExit(ctx, cli, ex.ID)
 	if err != nil {
 		return -1, err
 	}
@@ -739,7 +739,7 @@ func execStreamOutLimited(ctx context.Context, cli ExecClient, containerID, user
 	if copyErr != nil {
 		return lw.n, fmt.Errorf("stream file read: %w", copyErr)
 	}
-	code, err := execExit(ctx, cli, cr.ID)
+	code, err := ExecExit(ctx, cli, cr.ID)
 	if err != nil {
 		return lw.n, err
 	}
@@ -800,7 +800,7 @@ func execStreamInLimited(ctx context.Context, cli ExecClient, containerID, user 
 	if inErr != nil {
 		return written, fmt.Errorf("stream file write: %w", inErr)
 	}
-	code, err := execExit(ctx, cli, cr.ID)
+	code, err := ExecExit(ctx, cli, cr.ID)
 	if err != nil {
 		return written, err
 	}

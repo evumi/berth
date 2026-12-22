@@ -559,23 +559,27 @@ func (m *daemons) removeContainer(ctx context.Context, name string) error {
 
 // execSimple runs argv in the container and fails on a non-zero exit.
 func (m *daemons) execSimple(ctx context.Context, name string, argv []string) error {
-	ex, err := m.docker.ExecCreate(ctx, name, client.ExecCreateOptions{Cmd: argv, AttachStdout: true, AttachStderr: true})
+	return execSimple(ctx, m.docker, name, argv)
+}
+
+func execSimple(ctx context.Context, cli docker.ExecClient, name string, argv []string) error {
+	ex, err := cli.ExecCreate(ctx, name, client.ExecCreateOptions{Cmd: argv, AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return err
 	}
-	att, err := m.docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	att, err := cli.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return err
 	}
 	var stderr bytes.Buffer
 	_, _ = stdcopy.StdCopy(io.Discard, &limitedBuffer{b: &stderr, n: 4096}, att.Reader)
 	att.Close()
-	res, err := m.docker.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	code, err := docker.ExecExit(ctx, cli, ex.ID)
 	if err != nil {
 		return err
 	}
-	if res.ExitCode != 0 {
-		return fmt.Errorf("%s: exit %d: %s", argv[0], res.ExitCode, strings.TrimSpace(stderr.String()))
+	if code != 0 {
+		return fmt.Errorf("%s: exit %d: %s", argv[0], code, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }

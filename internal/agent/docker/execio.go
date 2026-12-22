@@ -113,7 +113,7 @@ func execIOWithEnv(ctx context.Context, c ExecClient, id, user string, env, argv
 		}
 		return nil, -1, fmt.Errorf("exec input: %w", err)
 	}
-	code, err := execExit(ctx, c, ex.ID)
+	code, err := ExecExit(ctx, c, ex.ID)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -123,11 +123,11 @@ func execIOWithEnv(ctx context.Context, c ExecClient, id, user string, env, argv
 // execExitWait bounds the wait for the exit code of a command whose output has ended.
 const execExitWait = 3 * time.Second
 
-// execExit is the exit code of an exec whose output has ended. The engine closes the streams
+// ExecExit is the exit code of an exec whose output has ended. The engine closes the streams
 // when the process exits and records the code a moment later: until then it reports the exec as
 // running with code 0, which reads like success (a failed write reported as done, a missing file
-// as an existing one).
-func execExit(ctx context.Context, c ExecClient, id string) (int, error) {
+// as an existing one). Every caller that inspects after the output ended needs this wait.
+func ExecExit(ctx context.Context, c ExecClient, id string) (int, error) {
 	deadline := time.Now().Add(execExitWait)
 	for wait := 5 * time.Millisecond; ; wait = min(2*wait, 100*time.Millisecond) {
 		in, err := c.ExecInspect(ctx, id, client.ExecInspectOptions{})
