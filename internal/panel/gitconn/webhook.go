@@ -218,7 +218,7 @@ func ConnectionFromPath(p string) string {
 // pushIsHead checks a push against the branch's current head on the instance. Neither GitLab
 // nor Gitea says when a push happened, so a delivery retried after a newer push (or a replayed
 // body) would otherwise roll production back: only the commit the branch points at now is
-// deployed. A push that is the head is stamped now, which records the push head (resume of a
+// deployed. A push that is the head is stamped with the time it was checked, which records the push head (resume of a
 // paused service, production status) and orders it after every earlier one.
 func (m *Manager) pushIsHead(ctx context.Context, conn *core.GitConnection, ev *gitprovider.PushEvent) (bool, error) {
 	cl, err := m.Client(ctx, conn)
@@ -232,6 +232,8 @@ func (m *Manager) pushIsHead(ctx context.Context, conn *core.GitConnection, ev *
 	if err != nil {
 		return false, err
 	}
+	// The head is known to be current as of now, not of when a slow answer arrives.
+	asked := time.Now().UTC()
 	head, err := cl.BranchHead(ctx, repo, ev.Branch)
 	if errors.Is(err, core.ErrNotFound) {
 		return false, nil // the branch was deleted since
@@ -242,7 +244,7 @@ func (m *Manager) pushIsHead(ctx context.Context, conn *core.GitConnection, ev *
 	if !strings.EqualFold(head, ev.SHA) {
 		return false, nil
 	}
-	ev.PushedAt = time.Now().UTC()
+	ev.PushedAt = asked
 	return true, nil
 }
 

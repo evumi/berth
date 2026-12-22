@@ -90,7 +90,7 @@ type Manager struct {
 	// orgTransfers holds each organization's share of transfers, uploads the names being sent.
 	orgTransfers map[string]chan struct{}
 	uploads      map[string]bool
-	cancels   map[string]context.CancelFunc
+	cancels      map[string]context.CancelFunc
 	// What the last passes learned about each cluster, in memory only (cluster_health.go).
 	hmu     sync.Mutex
 	samples map[string]map[string]*clusterSample // org -> project
