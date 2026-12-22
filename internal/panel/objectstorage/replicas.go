@@ -535,6 +535,7 @@ func (m *Manager) syncReplica(ctx context.Context, org, project string, d *docum
 		return
 	}
 }
+
 // maxTransfers bounds the object bodies moving through the panel at once: each may hold an SDK
 // part buffer of 16 MiB.
 const maxTransfers = 3
