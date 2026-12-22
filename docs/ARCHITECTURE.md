@@ -2622,7 +2622,10 @@ that is taken is not rechecked.
   ones included: the dataplane runs in the host namespace). Only a `QUERY` with exactly one
   question is answered or relayed (another opcode: `NOTIMP`, another count: `FORMERR`, neither
   reaches the host's resolvers), and relayed queries are bounded per environment (64 at a time)
-  inside the node's pool (512), so one tenant flooding its gateway cannot starve the others.
+  inside the node's pool (512, or 64 per applied environment if that is more, up to 2048), so
+  one tenant flooding its gateway cannot starve the others. The listener knows its network,
+  not the organization that owns it, so the pool grows with the number of networks rather than
+  being shared out per organization.
   Host resolver options retain their non-`ndots` values, then use `ndots:15` so both short and
   dotted service names search the agent first. Resolver-relative diagnostics use `nslookup db`.
   An explicit absolute DNS query such as `db.` bypasses search and can be sent directly to the

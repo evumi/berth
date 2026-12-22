@@ -304,7 +304,7 @@ func TestForwardLimit(t *testing.T) {
 	}()
 	// Wait until the first forward holds the only slot.
 	deadline := time.Now().Add(2 * time.Second)
-	for len(s.inflight) == 0 && time.Now().Before(deadline) {
+	for s.active.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	q := new(dns.Msg)

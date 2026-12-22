@@ -48,6 +48,10 @@ var (
 	}
 )
 
+// maxPooledInflight bounds the forward pool that grows with the number of networks: each
+// forward holds a socket and a goroutine, and the host resolvers see them all.
+const maxPooledInflight = 2048
+
 // SearchDomain sends libc/c-ares lookups to the agent before Docker can answer
 // a retired proxy's network alias with its 600-second TTL.
 const SearchDomain = "agent.berth.internal"
@@ -68,7 +72,12 @@ type Config struct {
 	Port           int             // default 53
 	Upstreams      func() []string // host:port resolvers for other names; nil/empty: SERVFAIL
 	ForwardTimeout time.Duration   // per upstream attempt, default 2s
-	MaxInflight    int             // concurrent forwards, default 512; beyond: SERVFAIL at once
+	// MaxInflight is the concurrent forwards, beyond which a query gets SERVFAIL at once. Unset
+	// (the default), the limit is 512 or MaxInflightPerNetwork per applied network if that is
+	// more, up to 2048: a listener knows its network, not the organization that owns it, so a
+	// share per organization is not possible and every network instead keeps its own slots
+	// whatever the others do. Set, it is a fixed limit.
+	MaxInflight int
 	// MaxInflightPerNetwork bounds one environment's concurrent forwards (default 64), so one
 	// tenant flooding its gateway cannot use up the shared pool.
 	MaxInflightPerNetwork int
@@ -78,9 +87,13 @@ type Config struct {
 
 // Server serves the VIP names of every applied network on its gateways.
 type Server struct {
-	cfg       Config
-	log       *slog.Logger
-	inflight  chan struct{}
+	cfg Config
+	log *slog.Logger
+	// active forwards and their limit (see Config.MaxInflight); poolGrows: the limit follows the
+	// number of networks.
+	active    atomic.Int64
+	limit     atomic.Int64
+	poolGrows bool
 	udpClient *dns.Client
 	tcpClient *dns.Client
 
@@ -116,7 +129,8 @@ func New(cfg Config) *Server {
 	if cfg.ForwardTimeout <= 0 {
 		cfg.ForwardTimeout = defaultTimeout
 	}
-	if cfg.MaxInflight <= 0 {
+	poolGrows := cfg.MaxInflight <= 0
+	if poolGrows {
 		cfg.MaxInflight = defaultInflight
 	}
 	if cfg.MaxInflightPerNetwork <= 0 {
@@ -130,15 +144,25 @@ func New(cfg Config) *Server {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{
+	s := &Server{
 		cfg:       cfg,
 		log:       log.With("component", "vipdns"),
-		inflight:  make(chan struct{}, cfg.MaxInflight),
+		poolGrows: poolGrows,
 		udpClient: &dns.Client{Net: "udp", Timeout: cfg.ForwardTimeout, UDPSize: udpBufSize},
 		tcpClient: &dns.Client{Net: "tcp", Timeout: cfg.ForwardTimeout},
 		ctx:       ctx,
 		cancel:    cancel,
 		listeners: map[netip.AddrPort]*listener{},
+	}
+	s.limit.Store(int64(cfg.MaxInflight))
+	return s
+}
+
+// sizePoolLocked sets the forward limit for the applied networks, so that one network using
+// all of its own slots never leaves another without any.
+func (s *Server) sizePoolLocked(networks int) {
+	if s.poolGrows {
+		s.limit.Store(int64(min(maxPooledInflight, max(s.cfg.MaxInflight, networks*s.cfg.MaxInflightPerNetwork))))
 	}
 }
 
@@ -232,6 +256,7 @@ func (s *Server) Apply(nets map[string]Network) error {
 	if slotsChanged {
 		s.publishNetSlotsLocked()
 	}
+	s.sizePoolLocked(len(nets))
 	s.mu.Unlock()
 
 	for _, l := range stale {
@@ -529,13 +554,12 @@ func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
 		s.log.Debug("dns forward limit of the network reached", "network", network)
 		return servfail(req)
 	}
-	select {
-	case s.inflight <- struct{}{}:
-		defer func() { <-s.inflight }()
-	default:
+	if s.active.Add(1) > s.limit.Load() {
+		s.active.Add(-1)
 		s.log.Debug("dns forward limit reached")
 		return servfail(req)
 	}
+	defer s.active.Add(-1)
 	var upstreams []string
 	if s.cfg.Upstreams != nil {
 		upstreams = s.cfg.Upstreams()
