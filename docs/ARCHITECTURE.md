@@ -4677,7 +4677,8 @@ feature flags** (Berth's own org-level progressive rollouts and internal admin p
   edits never change the edge digest. Hosts with no exposed flags (or in wake mode) answer `404`
   without setting a cookie. `internal/agent/edge` evaluates `GET`/`POST /_berth/flags` directly at
   the edge after Attack Mode PoW and preview/access gate checks, enforces per-IP (60/10s),
-  per-host (600/10s), and 64-concurrency limits, issues an HMAC-SHA256 signed host-bound
+  per-host (600/10s), and 64-concurrency limits (a POST body is received, within 5 s, before a
+  concurrency slot is taken), issues an HMAC-SHA256 signed host-bound
   `HttpOnly`, `SameSite=Lax` anonymous cookie (`__Host-berth_ff_id` on HTTPS / `berth_ff_id` on
   HTTP, signed with `ApplyEdge.flags_key = 15` derived from the panel `gate.KeyRing` and stripped
   before proxying upstream), requires same-origin on `POST`, and never returns `salt`, `overrides`,

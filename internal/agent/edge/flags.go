@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/flags"
 )
@@ -141,6 +142,26 @@ func (s *Server) serveFlags(w http.ResponseWriter, r *http.Request, t *table, e 
 			return
 		}
 	}
+	// The body is received before a slot is taken: the slots are shared by every site on the
+	// node, and how long a client takes to send must not keep one.
+	var raw []byte
+	if r.Method == http.MethodPost && r.Body != nil {
+		// Best effort: a response writer without deadlines still has the size limit.
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout))
+		var err error
+		raw, err = io.ReadAll(io.LimitReader(r.Body, flagsMaxBodyBytes+1))
+		_ = controller.SetReadDeadline(time.Time{})
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if len(raw) > flagsMaxBodyBytes {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+	}
+
 	if s.flagsInflight != nil {
 		select {
 		case s.flagsInflight <- struct{}{}:
@@ -156,43 +177,32 @@ func (s *Server) serveFlags(w http.ResponseWriter, r *http.Request, t *table, e 
 	var attrs map[string]string
 
 	if r.Method == http.MethodPost {
-		if r.Body != nil {
-			raw, err := io.ReadAll(io.LimitReader(r.Body, flagsMaxBodyBytes+1))
-			if err != nil {
-				http.Error(w, "bad request", http.StatusBadRequest)
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			var req edgeFlagsPost
+			if err := json.Unmarshal(raw, &req); err != nil {
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
 				return
 			}
-			if len(raw) > flagsMaxBodyBytes {
-				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			if len(req.Attributes) > flagsMaxAttrs {
+				http.Error(w, "too many attributes", http.StatusBadRequest)
 				return
 			}
-			if len(strings.TrimSpace(string(raw))) > 0 {
-				var req edgeFlagsPost
-				if err := json.Unmarshal(raw, &req); err != nil {
-					http.Error(w, "invalid JSON", http.StatusBadRequest)
-					return
-				}
-				if len(req.Attributes) > flagsMaxAttrs {
-					http.Error(w, "too many attributes", http.StatusBadRequest)
-					return
-				}
-				if len(req.Keys) > flagsMaxKeys {
-					http.Error(w, "too many keys", http.StatusBadRequest)
-					return
-				}
-				if len(req.Attributes) > 0 {
-					attrs = make(map[string]string, len(req.Attributes)+1)
-					for k, v := range req.Attributes {
-						k = strings.TrimSpace(k)
-						if len(k) == 0 || len(k) > flagsMaxAttrKey || len(v) > flagsMaxAttrVal {
-							http.Error(w, "invalid attribute", http.StatusBadRequest)
-							return
-						}
-						attrs[k] = v
+			if len(req.Keys) > flagsMaxKeys {
+				http.Error(w, "too many keys", http.StatusBadRequest)
+				return
+			}
+			if len(req.Attributes) > 0 {
+				attrs = make(map[string]string, len(req.Attributes)+1)
+				for k, v := range req.Attributes {
+					k = strings.TrimSpace(k)
+					if len(k) == 0 || len(k) > flagsMaxAttrKey || len(v) > flagsMaxAttrVal {
+						http.Error(w, "invalid attribute", http.StatusBadRequest)
+						return
 					}
+					attrs[k] = v
 				}
-				keys = req.Keys
 			}
+			keys = req.Keys
 		}
 	} else if rawKeys := strings.TrimSpace(r.URL.Query().Get("keys")); rawKeys != "" {
 		parts := strings.Split(rawKeys, ",")
