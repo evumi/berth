@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,10 +93,10 @@ func pgReadEntries(dbs, hosts []string) string {
 	slices.Sort(names)
 	var b strings.Builder
 	for _, d := range slices.Compact(names) {
-		if len(d) > 60 || !identRe.MatchString(d) || d == "postgres" || d == "pgbouncer" || strings.HasPrefix(d, "template") || have[d+"_ro"] {
+		if len(d) > 60 || !pgNameRe.MatchString(d) || d == "postgres" || d == "pgbouncer" || strings.HasPrefix(d, "template") || have[d+"_ro"] {
 			continue
 		}
-		fmt.Fprintf(&b, "%s_ro = host=%s port=5432 dbname=%s\n", d, strings.Join(hosts, ","), d)
+		fmt.Fprintf(&b, "%s_ro = host=%s port=5432 dbname=%s\n", d, strings.Join(hosts, ","), connValue(d))
 	}
 	return b.String()
 }
@@ -161,7 +162,9 @@ func pgbouncerDatabaseNames(out []byte) ([]string, error) {
 	return names, nil
 }
 
-var mysqlReadIdent = identRe
+// mysqlReadIdent is a MySQL user or database name proxy_read may use: what the panel's own
+// credentials hold ("-", "."), written below as a string literal or a backtick identifier.
+var mysqlReadIdent = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
 // mysqlReadUser is the read-only user of a database whose application user is user.
 func mysqlReadUser(user string) string { return user + "_ro" }
@@ -189,7 +192,7 @@ func mysqlProxyRead(ctx context.Context, hosts []string, env map[string]string, 
 		// SELECT on the application's database only: not mysql.*, whose tables hold the password
 		// hashes, and no write on the primary a fallback read may reach.
 		sql := "CREATE USER IF NOT EXISTS " + sqlString(ro) + "@'%' IDENTIFIED BY " + sqlString(env["MYSQL_PASSWORD"]) + ";\n" +
-			"GRANT SELECT ON `" + db + "`.* TO " + sqlString(ro) + "@'%';\n"
+			"GRANT SELECT ON " + sqlIdent(db) + ".* TO " + sqlString(ro) + "@'%';\n"
 		if _, err := exec(ctx, root(sql)); err != nil {
 			return nil, err
 		}

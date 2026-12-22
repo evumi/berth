@@ -49,8 +49,31 @@ var jwtRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$
 // its length.
 var gtidRe = regexp.MustCompile(`^[0-9a-fA-F:,\- \n]*$`)
 
-// identRe bounds the user names written into a Postgres conninfo.
+// identRe bounds the member ordinal written into a Postgres conninfo and the database names of
+// the application databases this agent creates (appDBName is stricter still).
 var identRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,63}$`)
+
+// pgNameRe is a Postgres database name the proxy read entries (proxy_read) are made for: what a
+// user creates by hand may hold "-" and ".", like POSTGRES_DB, which the panel does not restrict.
+// Space, quotes, "=", ";", "#", "," and backslash stay out: they end a name or a value in
+// PgBouncer's ini or in a connection string.
+var pgNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,63}$`)
+
+// pgUserRe is a POSTGRES_USER as the panel accepts it (databases.ValidateCredentialVariable:
+// letters, digits, "_", "." and "-", no length limit, which this bounds).
+var pgUserRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,255}$`)
+
+// connValue writes v as a connection-string value: a plain word as it is, anything else in single
+// quotes with libpq's backslash escapes. pgNameRe and pgUserRe only let plain words through; this
+// keeps a later widening of them from writing an unquoted value into a connection string.
+func connValue(v string) string {
+	if plainRe.MatchString(v) {
+		return v
+	}
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
+}
+
+var plainRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // appDBName matches exactly what the panel's identifierFor (internal/panel/databases) ever
 // generates for provision_app_db/deprovision_app_db's Target: the only name this agent ever
@@ -345,7 +368,7 @@ func validate(q *agentpb.DatabaseControl) error {
 			return errors.New("invalid database list")
 		}
 		for name := range strings.SplitSeq(q.GetPosition(), "\n") {
-			if !identRe.MatchString(name) {
+			if !pgNameRe.MatchString(name) {
 				return errors.New("invalid database list")
 			}
 		}
@@ -509,10 +532,10 @@ CHECKPOINT;
 		}
 		user := env["POSTGRES_USER"]
 		member := env["BERTH_MEMBER"]
-		if !identRe.MatchString(user) || !identRe.MatchString(member) {
+		if !pgUserRe.MatchString(user) || !identRe.MatchString(member) {
 			return nil, errors.New("database user cannot be used for replication")
 		}
-		conninfo := "conninfo=host=" + q.GetTarget() + " port=5432 user=" + user + " application_name=m" + member
+		conninfo := "conninfo=host=" + q.GetTarget() + " port=5432 user=" + connValue(user) + " application_name=m" + member
 		sql := "ALTER SYSTEM SET primary_conninfo = :'conninfo';\nSELECT pg_reload_conf();\n"
 		return &op{steps: []step{psql(env, sql, 15*time.Second, conninfo)}}, nil
 	case "provision_app_db":
@@ -553,7 +576,7 @@ DROP ROLE IF EXISTS :"name";
 func parsePgDatabases(out []byte) (*agentpb.DatabaseControlResult, error) {
 	var names []string
 	for l := range strings.SplitSeq(string(out), "\n") {
-		if l = strings.TrimSpace(l); identRe.MatchString(l) {
+		if l = strings.TrimSpace(l); pgNameRe.MatchString(l) {
 			names = append(names, l)
 		}
 	}
@@ -712,6 +735,9 @@ const mysqlStatusSQL = `SELECT @@global.read_only,
 		IFNULL((SELECT TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), 0)),
 	REPLACE(@@global.gtid_executed, '\n', '');
 `
+
+// sqlIdent quotes s as a MySQL identifier.
+func sqlIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
 // sqlString quotes s as a MySQL string literal.
 func sqlString(s string) string {
