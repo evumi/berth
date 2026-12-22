@@ -360,6 +360,17 @@ func TestPostgresPoolModes(t *testing.T) {
 	}
 }
 
+// The root passwords Berth generates must fit the limit it enforces on the ones users set.
+func TestGeneratedMySQLRootPasswordFitsReplication(t *testing.T) {
+	c := Generate("mysql")
+	if c.RootPassword == "" {
+		t.Fatal("no root password generated")
+	}
+	if err := ValidateCredentialVariable("mysql", "MYSQL_ROOT_PASSWORD", c.RootPassword); err != nil {
+		t.Fatalf("the generated root password is refused: %v", err)
+	}
+}
+
 func TestValidateCredentialVariableAndProxySecretEnv(t *testing.T) {
 	for _, tc := range []struct {
 		kind, key, val string
@@ -374,6 +385,11 @@ func TestValidateCredentialVariableAndProxySecretEnv(t *testing.T) {
 		{"redis", "REDIS_PASSWORD", "line1\nrequirepass hacked", true},
 		{"mysql", "MYSQL_PASSWORD", "ok'pass", false},
 		{"mysql", "MYSQL_PASSWORD", "bad\rpass", true},
+		{"mysql", "MYSQL_PASSWORD", strings.Repeat("p", 64), false},
+		{"mysql", "MYSQL_ROOT_PASSWORD", strings.Repeat("r", 32), false},
+		{"mysql", "MYSQL_ROOT_PASSWORD", strings.Repeat("r", 33), true},
+		{"mysql", "MYSQL_ROOT_PASSWORD", "bad\nroot", true},
+		{"postgres", "MYSQL_ROOT_PASSWORD", strings.Repeat("r", 33), false},
 		{"postgres", "UNRELATED_VAR", "has\nnewline", false},
 	} {
 		err := ValidateCredentialVariable(tc.kind, tc.key, tc.val)

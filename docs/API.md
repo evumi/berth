@@ -2962,6 +2962,9 @@ per environment (previews get their own the first time they deploy the database)
 variables of the database service (`POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD`,
 `MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`, plus `MONGO_INITDB_DATABASE` on a MongoDB created
 with an application database).
+A `MYSQL_ROOT_PASSWORD` you write yourself may have at most 32 characters (a replica logs in to its
+primary with it, and MySQL refuses a longer replication password); a longer one is a 422 with a
+field error on `value`.
 Linked services get `POSTGRES_URL` / `MYSQL_URL` / `REDIS_URL` / `MONGODB_URL` with the database's
 stable service/environment hostname as host (e.g. `postgres://app:…@svc-<id>.env-<id>.berth.internal:5432/app?sslmode=disable`).
 A MongoDB created with an application database has `MONGODB_URL`

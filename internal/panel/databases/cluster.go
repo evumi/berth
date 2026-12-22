@@ -1130,6 +1130,10 @@ func ProxySecretEnv(kind string, env map[string]string) map[string]string {
 	return out
 }
 
+// MySQLRootPasswordMax is the longest root password MySQL accepts as a replication source
+// password (CHANGE REPLICATION SOURCE TO ... SOURCE_PASSWORD).
+const MySQLRootPasswordMax = 32
+
 // ValidateCredentialVariable checks whether value is safe for database credential key on a
 // database service of kind (preventing config-file / newline injection in member and proxy
 // startup scripts). Empty kind checks all known credential keys.
@@ -1157,7 +1161,17 @@ func ValidateCredentialVariable(kind, key, value string) error {
 		if kind == "" || kind == "postgres" {
 			return checkNoCtl()
 		}
-	case "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD":
+	case "MYSQL_ROOT_PASSWORD":
+		if kind == "" || kind == "mysql" {
+			// A replica logs in to its primary as root with this password, and MySQL limits
+			// the password of a replication source to 32 characters: a longer one made
+			// "follow" fail on every member. Berth's own passwords have exactly 32.
+			if len(value) > MySQLRootPasswordMax {
+				return fmt.Errorf("%s may be at most %d characters: MySQL replication, which database members use to follow their primary, rejects a longer password", key, MySQLRootPasswordMax)
+			}
+			return checkNoCtl()
+		}
+	case "MYSQL_USER", "MYSQL_PASSWORD":
 		if kind == "" || kind == "mysql" {
 			return checkNoCtl()
 		}
