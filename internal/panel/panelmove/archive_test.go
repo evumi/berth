@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -137,5 +138,49 @@ func TestColdArchiveMoveCopiesEdgeEvents(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dstDir, rel))
 	if err != nil || string(got) != string(payload) {
 		t.Fatalf("edge-events partition not copied: %q, %v", got, err)
+	}
+}
+
+// The source lists a bounded number of files. A move that could not list them all must say so
+// instead of reporting a complete copy and pruning the target to the partial list.
+func TestColdArchiveMoveReportsTruncatedIndex(t *testing.T) {
+	srcDir, dstDir, bearer := t.TempDir(), t.TempDir(), "test-move-bearer-secret"
+	sum := sha256.Sum256([]byte(bearer))
+	if err := writeSidecar(srcDir, sidecar{ID: "pm_test", Phase: PhasePrepared, AuthHash: hex.EncodeToString(sum[:])}); err != nil {
+		t.Fatal(err)
+	}
+	day := filepath.Join(srcDir, "archive", "orgs", "acme", "waf-events", "dt=2025-11-01")
+	if err := os.MkdirAll(day, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The target already holds every file, as after an earlier pass, so nothing is transferred.
+	dstDay := filepath.Join(dstDir, "archive", "orgs", "acme", "waf-events", "dt=2025-11-01")
+	if err := os.MkdirAll(dstDay, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	empty := sha256.Sum256(nil)
+	var parts []string
+	for i := range maxArchiveIndexFiles + 1 {
+		name := fmt.Sprintf("part-%06d.parquet", i)
+		for _, dir := range []string{day, dstDay} {
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		parts = append(parts, fmt.Sprintf(`{"dataset":"waf-events","day_utc":"2025-11-01","part":%q,"size_bytes":0,"sha256":%q}`, name, hex.EncodeToString(empty[:])))
+	}
+	manifest := `{"partitions":[` + strings.Join(parts, ",") + `]}`
+	if err := os.WriteFile(filepath.Join(srcDir, "archive", "orgs", "acme", "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Past the end of the truncated list.
+	beyond := filepath.Join(dstDay, fmt.Sprintf("part-%06d.parquet", maxArchiveIndexFiles))
+	srv := httptest.NewServer(Handler(srcDir, nil))
+	defer srv.Close()
+	if _, err := SyncArchivesFromSource(context.Background(), srv.Client(), srv.URL, bearer, dstDir); err == nil {
+		t.Fatal("a truncated index was reported as a complete copy")
+	}
+	if _, err := os.Stat(beyond); err != nil {
+		t.Fatalf("a file the source still has was pruned: %v", err)
 	}
 }

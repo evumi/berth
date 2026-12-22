@@ -139,6 +139,7 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 	archRoot := filepath.Join(dataDir, "archive")
 	if rest == "/index" {
 		entries := []ArchiveFileEntry{}
+		truncated := false
 		if st, err := os.Lstat(archRoot); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
 			manifestCache := map[string]map[string]ArchiveFileEntry{}
 			errStop := errors.New("limit reached")
@@ -159,6 +160,7 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 					return nil
 				}
 				if len(entries) >= maxArchiveIndexFiles {
+					truncated = true
 					return errStop
 				}
 				rel, err := filepath.Rel(archRoot, p)
@@ -215,7 +217,7 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"files": entries})
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": entries, "truncated": truncated})
 		return
 	}
 	rel, ok := strings.CutPrefix(rest, "/file/")
@@ -277,7 +279,8 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 		return 0, errors.New("cold archive index exceeds maximum size")
 	}
 	var idx struct {
-		Files []ArchiveFileEntry `json:"files"`
+		Files     []ArchiveFileEntry `json:"files"`
+		Truncated bool               `json:"truncated"`
 	}
 	if err := json.Unmarshal(rawIdx, &idx); err != nil {
 		return 0, err
@@ -385,6 +388,11 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 			_ = df.Close()
 		}
 		copied++
+	}
+
+	if idx.Truncated {
+		// The list is partial: what it omits still exists on the source.
+		return copied, fmt.Errorf("the source lists only its first %d cold archive files; copy <data-dir>/archive from the old panel", len(idx.Files))
 	}
 
 	// Reconcile destination archive tree against source /index: remove stale/purged/rewritten
