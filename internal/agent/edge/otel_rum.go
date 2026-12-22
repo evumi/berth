@@ -217,16 +217,6 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 		return nil, false
 	}
 
-	hb := st.hostLimit[host]
-	if hb == nil {
-		hb = &rumBucket{lim: rate.NewLimiter(rate.Limit(rumHostReqPerSec), rumHostBurst)}
-		st.hostLimit[host] = hb
-	}
-	hb.lastSeen = now
-	if !hb.lim.AllowN(now, 1) {
-		return nil, false
-	}
-
 	if st.totalIPCount > maxRUMIPBucketsTotal/2 && (st.lastSweep.IsZero() || now.Sub(st.lastSweep) >= time.Second) {
 		st.sweepIdleLocked(now, host)
 		st.lastSweep = now
@@ -277,6 +267,17 @@ func (st *otelRUMState) allowAndAcquire(host, ip string) (release func(), ok boo
 	}
 	ib.lastSeen = now
 	if !ib.lim.AllowN(now, 1) {
+		return nil, false
+	}
+
+	// The host budget is charged only for what the client itself may still send.
+	hb := st.hostLimit[host]
+	if hb == nil {
+		hb = &rumBucket{lim: rate.NewLimiter(rate.Limit(rumHostReqPerSec), rumHostBurst)}
+		st.hostLimit[host] = hb
+	}
+	hb.lastSeen = now
+	if !hb.lim.AllowN(now, 1) {
 		return nil, false
 	}
 
