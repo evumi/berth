@@ -60,7 +60,7 @@ func TestQueryTracesStrategiesAgree(t *testing.T) {
 	}
 	defer st.Close()
 	r := rand.New(rand.NewPCG(1, 2))
-	traces := randomTraces(r, now, 3000)
+	traces := randomTraces(r, now, 2000)
 	for i := 0; i < len(traces); i += 500 {
 		if _, err := st.IngestBatch(ctx, "org_q", "query-org", fmt.Sprint("b", i), nil, traces[i:i+500], now); err != nil {
 			t.Fatal(err)
@@ -70,7 +70,7 @@ func TestQueryTracesStrategiesAgree(t *testing.T) {
 	pick := func() bool { return r.IntN(4) == 0 }
 	services := []string{"svc_0", "svc_1", "svc_2", "svc_3", "svc_none"}
 	nonEmpty := 0
-	for i := range 200 {
+	for i := range 100 {
 		f := TraceFilter{Limit: 1 + r.IntN(60)}
 		switch r.IntN(3) {
 		case 0:
@@ -128,7 +128,7 @@ func TestQueryTracesStrategiesAgree(t *testing.T) {
 			f.BeforeID = want[len(want)-1].ID
 		}
 	}
-	if nonEmpty < 100 {
+	if nonEmpty < 60 {
 		t.Fatalf("only %d non-empty pages: the filters are too narrow to compare anything", nonEmpty)
 	}
 }

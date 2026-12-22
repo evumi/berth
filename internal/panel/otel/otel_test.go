@@ -668,7 +668,7 @@ func TestHandleBatchClockSkewCanonicalSlugAndCap(t *testing.T) {
 		t.Fatal("expected async prune scheduled at 95 MB")
 	}
 
-	// Per-org storage cap: orgA over 100 MB cap drops ONLY orgA's records & schedules prune,
+	// Per-org storage cap: orgA over 100 MB cap drops ONLY orgA's traces & schedules prune,
 	// while orgB in the same batch is ingested normally with Accepted=true and ThrottleMs=0!
 	fx.tel.totalBytesByOrg[fx.orgA] = 105 << 20
 	fx.tel.totalBytesByOrg[fx.orgB] = 10 << 20
@@ -693,8 +693,12 @@ func TestHandleBatchClockSkewCanonicalSlugAndCap(t *testing.T) {
 	if !ackMulti.GetAccepted() || ackMulti.GetThrottleMs() != 0 {
 		t.Fatalf("over-cap multi-org ack = %+v, want Accepted=true ThrottleMs=0", ackMulti)
 	}
-	if len(fx.tel.buckets) != 2 || fx.tel.buckets[1].Operation != "KEPT_B" || fx.tel.buckets[1].OrgSlug != "betaorg" {
-		t.Fatalf("expected only orgB ingested: buckets = %+v", fx.tel.buckets)
+	ops := map[string]string{}
+	for _, b := range fx.tel.buckets[1:] {
+		ops[b.Operation] = b.OrgSlug
+	}
+	if len(ops) != 2 || ops["KEPT_B"] != "betaorg" || ops["DROPPED_A"] != "acmeinc" {
+		t.Fatalf("expected RED of both orgs: buckets = %+v", fx.tel.buckets)
 	}
 	if len(fx.tel.traces) != 2 || fx.tel.traces[1].RootSpanName != "KEPT_B" {
 		t.Fatalf("expected only orgB trace ingested: traces = %+v", fx.tel.traces)
@@ -714,7 +718,7 @@ func TestHandleBatchClockSkewCanonicalSlugAndCap(t *testing.T) {
 	_, _ = zw.Write(bytes.Repeat([]byte("A"), maxDecompressedBatchBytes+1024))
 	_ = zw.Close()
 	ackBomb := m.HandleBatch(ctx, "nod_1", &agentpb.OtelTelemetryBatch{BatchId: "nod_1:bomb", GzipPayload: bomb.Bytes()})
-	if !ackBomb.GetAccepted() || len(fx.tel.buckets) != 2 {
+	if !ackBomb.GetAccepted() || len(fx.tel.buckets) != 3 {
 		t.Fatalf("bomb handling: ack=%+v buckets=%d", ackBomb, len(fx.tel.buckets))
 	}
 }
