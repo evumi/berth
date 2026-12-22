@@ -509,7 +509,8 @@ func (m *Manager) Append(ctx context.Context, orgID, serviceID, id string, offse
 	l.received.Store(offset + n)
 	if offset+n == im.SizeBytes {
 		_ = f.Close()
-		m.staged(ctx, os, svc, im)
+		// The client sends nothing more once every byte is here, even if it left just now.
+		m.staged(context.WithoutCancel(ctx), os, svc, im)
 	}
 	v := m.view(im, svc.Source.DatabaseKind)
 	return &v, nil
@@ -1101,6 +1102,9 @@ func (m *Manager) Cancel(ctx context.Context, orgID, serviceID, id string) (*Vie
 	}
 	l := m.liveOf(id)
 	if im.Status == store.ImportRunning {
+		if !l.runs() {
+			return m.discardLost(ctx, os, svc, id)
+		}
 		if err := m.stopRun(ctx, l); err != nil {
 			return nil, err
 		}
@@ -1132,6 +1136,33 @@ func (m *Manager) Cancel(ctx context.Context, orgID, serviceID, id string) (*Vie
 		l.canceled = true
 	}
 	m.finish(ctx, os, im, store.ImportCanceled, "")
+	v := m.view(im, svc.Source.DatabaseKind)
+	return &v, nil
+}
+
+// runs reports whether this process has a run for the import.
+func (l *live) runs() bool {
+	if l == nil {
+		return false
+	}
+	l.ctl.mu.Lock()
+	defer l.ctl.mu.Unlock()
+	return l.ctl.stop != nil
+}
+
+// discardLost closes a row that says running although no run of this process exists: the panel
+// was restored or moved without the staged file, or recording the end failed. Nothing else
+// would end it, and it would refuse every later import of the database.
+func (m *Manager) discardLost(ctx context.Context, os store.OrgStore, svc *core.Service, id string) (*View, error) {
+	// Read again: a run records its end before it drops its live state.
+	im, err := os.DatabaseImport(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if im.Status != store.ImportRunning {
+		return nil, fmt.Errorf("the import already ended: %w", core.ErrConflict)
+	}
+	m.finish(ctx, os, im, store.ImportFailed, "the outcome of the import is unknown: the panel no longer tracks it; check the database before importing again")
 	v := m.view(im, svc.Source.DatabaseKind)
 	return &v, nil
 }
@@ -1228,11 +1259,26 @@ func (m *Manager) sweep(ctx context.Context, startup bool) {
 				m.removeStage(o.Name(), id)
 			case startup && (im.Status == store.ImportDownloading || im.Status == store.ImportRunning):
 				m.finish(ctx, ostore, im, store.ImportFailed, "interrupted: the panel restarted during the import")
+			case startup && im.Status == store.ImportUploading && m.uploaded(o.Name(), im):
+				// The panel stopped before it recorded the last byte; no client will send it again.
+				if svc, err := ostore.Service(ctx, im.ServiceID); err == nil {
+					m.staged(ctx, ostore, svc, im)
+				}
 			case (im.Status == store.ImportUploading || im.Status == store.ImportReady) && now.Sub(im.CreatedAt) > m.cfg.StaleAfter && m.liveIdle(id):
 				m.finish(ctx, ostore, im, store.ImportCanceled, "")
 			}
 		}
 	}
+}
+
+// uploaded reports whether every byte of an upload is staged and no request is writing it.
+func (m *Manager) uploaded(orgID string, im *store.DatabaseImport) bool {
+	p, err := m.stagePath(orgID, im.ID)
+	if err != nil {
+		return false
+	}
+	n, err := fileSize(p)
+	return err == nil && n == im.SizeBytes && m.liveIdle(im.ID)
 }
 
 // liveIdle reports whether no request is writing the import right now.

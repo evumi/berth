@@ -6213,8 +6213,10 @@ agent ──LogChunk{IMPORT} (redacted, capped)──▶ panel log tail ─▶ G
   optional auth header held in memory for that download only (dropped on a cross-host redirect,
   never stored, logged or audited). The history keeps the URL without query or user info. Files
   sit under the data directory but outside the recovery archive's allowlist; the janitor removes
-  orphans, fails imports a restart interrupted (downloads, runs; uploads resume) and discards
-  unstarted ones after 24 h. One unfinished import per database (a partial unique index, and a
+  orphans, fails imports a restart interrupted (downloads, runs; uploads resume, and a fully
+  uploaded file is inspected) and discards
+  unstarted ones after 24 h. A `running` row without a staged file (a restore or panel move does
+  not carry it) is closed as "outcome unknown" when the user cancels it. One unfinished import per database (a partial unique index, and a
   manager lock around the check) plus three limits bound the disk, since staging shares it with
   the panel's database: a per-org quota, a panel-wide cap, and a free-space floor
   (`--import-org-max-bytes`, `--import-total-max-bytes`, `--import-min-free-bytes`). Usage is the
