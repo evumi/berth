@@ -92,6 +92,25 @@ describe('alerts mock contract', () => {
     expect(firing.every((i) => i.state === 'firing' && !i.resolved_at)).toBe(true)
   })
 
+  it('acknowledges one firing incident and keeps it on record', async () => {
+    const { call } = setup()
+    const list = async (state = '') => (await call('GET', `${ORG}/alerts/incidents?limit=200&state=${state}`)).body.items as AlertIncident[]
+    const [all, firing] = [await list(), await list('firing')]
+    const flapping = firing.find((i) => i.kind === 'node_flapping')!
+    expect(flapping).toMatchObject({ value: 14, threshold: 3 })
+    const path = `${ORG}/alerts/incidents/${flapping.id}/acknowledge`
+    const done = await call('POST', path, { evidence_at: flapping.evidence_at })
+    expect(done.body).toMatchObject({ id: flapping.id, state: 'acknowledged', resolved_at: null, value: 14, acknowledgement: { user_id: 'usr_lin' } })
+    expect((await call('POST', path, {})).body.acknowledgement).toEqual(done.body.acknowledgement)
+    expect((await list('firing')).map((i) => i.id)).toEqual(firing.filter((i) => i.id !== flapping.id).map((i) => i.id))
+    expect((await list('acknowledged')).map((i) => i.id)).toEqual([flapping.id])
+    expect((await list()).map((i) => i.id)).toEqual(all.map((i) => i.id))
+    const ended = all.find((i) => i.state === 'resolved')!
+    expect((await call('POST', `${ORG}/alerts/incidents/${ended.id}/acknowledge`, {})).status).toBe(409)
+    expect((await call('POST', `${ORG}/alerts/incidents/nope/acknowledge`, {})).status).toBe(404)
+    expect((await setup({ role: 'viewer' }).call('POST', path, {})).status).toBe(403)
+  })
+
   it('has empty and error switches', async () => {
     expect((await setup({ flags: { alerts: 'empty' } }).call('GET', `${ORG}/alerts/incidents`)).body.items).toEqual([])
     expect((await setup({ flags: { alerts: 'error' } }).call('GET', `${ORG}/alerts/rules`)).status).toBe(500)

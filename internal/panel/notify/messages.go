@@ -111,6 +111,10 @@ type Event struct {
 	Monitor    string
 	IncidentID string
 	RuleID     string
+	// Reopens is how often the incident got worse after it was acknowledged. A firing notice
+	// with it is about an alert the channel already shows as firing: Telegram pings besides
+	// editing the card, PagerDuty gets an alert of its own (oncall.go).
+	Reopens int
 	// Phase of a ReleaseControl event: awaiting (held for approval), approved, rejected,
 	// expired (nobody decided in time), override (an owner released past the policy; Detail
 	// is their reason) or frozen (a push was not deployed because of a freeze).

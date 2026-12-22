@@ -7,6 +7,8 @@ var monitorCases = []specCase{
 	{spec: "alert rule-update", args: []string{"alert", "rule-update", "--org", "org_1", "--rule", "alr_1", "--enabled=false"}, method: "PATCH", uri: org + "/alerts/rules/alr_1", body: `{"enabled":false}`},
 	{spec: "alert rule-delete", args: []string{"alert", "rule-delete", "--org", "org_1", "--rule", "alr_1"}, method: "DELETE", uri: org + "/alerts/rules/alr_1"},
 	{spec: "alert incidents", args: []string{"alert", "incidents", "--org", "org_1", "--state", "firing", "--limit", "10"}, method: "GET", uri: org + "/alerts/incidents?limit=10&state=firing"},
+	{spec: "alert incident-ack", args: []string{"alert", "incident-ack", "--org", "org_1", "--incident", "inc_1"}, method: "POST", uri: org + "/alerts/incidents/inc_1/acknowledge"},
+	{spec: "alert incident-ack", args: []string{"alert", "incident-ack", "--org", "org_1", "--incident", "inc_1", "--evidence-at", "2026-12-01T12:00:00Z"}, method: "POST", uri: org + "/alerts/incidents/inc_1/acknowledge", body: `{"evidence_at":"2026-12-01T12:00:00Z"}`},
 	{spec: "alert silences", args: []string{"alert", "silences", "--org", "org_1"}, method: "GET", uri: org + "/alert-silences"},
 	{spec: "alert silence-create", args: []string{"alert", "silence-create", "--org", "org_1", "--scope-project", "prj_1", "--reason", "maintenance", "--ends-at", "2026-12-01T12:00:00Z"}, method: "POST", uri: org + "/alert-silences", body: `{"project_id":"prj_1","reason":"maintenance","ends_at":"2026-12-01T12:00:00Z"}`},
 	{spec: "alert silence-update", args: []string{"alert", "silence-update", "--org", "org_1", "--silence", "sil_1", "--reason", "extended"}, method: "PATCH", uri: org + "/alert-silences/sil_1", body: `{"reason":"extended"}`},

@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BellOff, BellRing, CircleCheck, Pencil, Plus, Siren, Trash2 } from 'lucide-react'
+import { BellOff, BellRing, Check, CircleCheck, Pencil, Plus, Siren, Trash2 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import {
@@ -649,6 +649,21 @@ export function AlertIncidentsPanel({ org }: { org: string }) {
   const [state, setState] = React.useState<StateFilter>('all')
   const [kind, setKind] = React.useState('')
   const [search, setSearch] = React.useState('')
+  const qc = useQueryClient()
+  const canManage = useCanManageAlerts(org)
+  const [acking, setAcking] = React.useState<AlertIncident | null>(null)
+  const ack = useMutation({
+    mutationFn: (i: AlertIncident) => api.acknowledgeAlertIncident(org, i.id, { evidence_at: i.evidence_at }),
+    // Acknowledged by someone else and over since the list was loaded: 200, but nothing to do.
+    onSuccess: (i) => toast(i.state === 'resolved' ? t.alerts.incidents.ack.ended : t.alerts.incidents.ack.done),
+    onError: (e) => (e instanceof ApiError && e.code === 'conflict' ? toast(t.alerts.incidents.ack.ended) : toastError(t, e)),
+    // The lists and the counts in the tab and the sidebar, before the dialog closes. After an
+    // error too: the incident ended or someone else handled it.
+    onSettled: async () => {
+      await qc.invalidateQueries({ queryKey: qk.alertIncidentLists(org) })
+      setAcking(null)
+    },
+  })
   const kinds = useQuery(q.alertKinds(org))
   const log = useInfiniteQuery({
     queryKey: qk.alertIncidents(org, state),
@@ -673,7 +688,7 @@ export function AlertIncidentsPanel({ org }: { org: string }) {
           size="sm"
           value={state}
           onChange={setState}
-          options={(['all', 'firing', 'resolved'] as const).map((s) => ({ value: s, label: t.alerts.incidents.state[s] }))}
+          options={(['all', 'firing', 'acknowledged', 'resolved'] as const).map((s) => ({ value: s, label: t.alerts.incidents.state[s] }))}
           className="self-start"
         />
         <NativeSelect
@@ -716,7 +731,15 @@ export function AlertIncidentsPanel({ org }: { org: string }) {
         ) : (
           <ul className="flex flex-col divide-y divide-border-light" aria-label={t.alerts.incidents.title}>
             {items.map((i) => (
-              <IncidentRow key={i.id} org={org} incident={i} t={t} lang={lang} now={now} />
+              <IncidentRow
+                key={i.id}
+                org={org}
+                incident={i}
+                t={t}
+                lang={lang}
+                now={now}
+                onAck={i.state === 'firing' && canManage(i.project_id) ? () => setAcking(i) : undefined}
+              />
             ))}
           </ul>
         )}
@@ -724,12 +747,39 @@ export function AlertIncidentsPanel({ org }: { org: string }) {
           <Pagination {...pagination} loading={log.isFetching} onPrevious={pagination.previous} onNext={pagination.next} />
         )}
       </Card>
+      <ConfirmDialog
+        open={!!acking}
+        onOpenChange={(o) => !o && setAcking(null)}
+        title={t.alerts.incidents.ack.title}
+        body={`${t.alerts.incidents.ack.body}${lang === 'zh' || lang === 'ja' ? '' : ' '}${acking?.kind === 'node_flapping' ? t.alerts.incidents.ack.reopens : t.alerts.incidents.ack.holds}`}
+        confirmLabel={t.alerts.incidents.ack.action}
+        loading={ack.isPending}
+        onConfirm={() => acking && ack.mutate(acking)}
+      >
+        {acking && (
+          <p className="text-base text-title [overflow-wrap:anywhere]">
+            {kindName(t, acking.kind)} · {acking.target_name}
+          </p>
+        )}
+      </ConfirmDialog>
     </div>
   )
 }
 
-function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident: AlertIncident; t: Messages; lang: Lang; now: number }) {
+/** Whether the caller may silence or acknowledge alerts of a project (none: org-wide ones). */
+function useCanManageAlerts(org: string): (projectId?: string) => boolean {
+  const membership = useOrgMembership(org)
+  return (projectId) => {
+    if (!membership) return false
+    if (projectId) return canManageMonitorsOrSilences(effectiveProjectRoleFor(membership, projectId))
+    return membership.access_scope !== 'selected_projects' && canManageMonitorsOrSilences(normalizeRole(membership.role))
+  }
+}
+
+function IncidentRow({ org, incident: i, t, lang, now, onAck }: { org: string; incident: AlertIncident; t: Messages; lang: Lang; now: number; onAck?: () => void }) {
   const firing = i.state === 'firing'
+  const ended = i.state === 'resolved'
+  const ack = i.acknowledgement
   const dur = fmtSpan(t, incidentDurationMs(i, now))
   const target = (i.kind === 'error_new' || i.kind === 'error_spike') && i.service_id ? (
     <Link
@@ -770,8 +820,8 @@ function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident
   return (
     <li className="flex flex-col gap-1.5 py-3.5 first:pt-1 last:pb-0 sm:flex-row sm:items-start sm:gap-4" data-testid="incident-row" data-state={i.state}>
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:w-28">
-        <Badge tone={firing ? 'danger' : 'ok'}>
-          {firing ? <Siren /> : <CircleCheck />}
+        <Badge tone={firing ? 'danger' : ended ? 'ok' : 'neutral'}>
+          {firing ? <Siren /> : ended ? <CircleCheck /> : <Check />}
           {t.alerts.incidents.state[i.state]}
         </Badge>
         {i.silenced && (
@@ -790,8 +840,15 @@ function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident
           {target}
         </div>
         <p className="mt-0.5 font-desc text-sm text-description">{incidentValue(t, lang, i)}</p>
+        {ack && (
+          <p className="mt-0.5 font-desc text-sm text-description [overflow-wrap:anywhere]" data-testid="incident-ack">
+            {ack.reopened_at
+              ? t.alerts.incidents.ack.reopened(ack.user_name || ack.user_id, fmtDateTime(lang, ack.at), fmtDateTime(lang, ack.reopened_at))
+              : t.alerts.incidents.ack.by(ack.user_name || ack.user_id, fmtDateTime(lang, ack.at))}
+          </p>
+        )}
       </div>
-      <div className={cn('shrink-0 font-desc text-sm tabular-nums text-description sm:text-right')}>
+      <div className="shrink-0 font-desc text-sm tabular-nums text-description sm:order-last sm:text-right">
         <div title={fmtDateTime(lang, i.started_at)}>
           <span className="sr-only">{t.alerts.incidents.columns.started}: </span>
           {fmtDateTime(lang, i.started_at)}
@@ -803,13 +860,18 @@ function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident
             </>
           )}
         </div>
-        <div className={cn(firing && 'text-danger-fg')}>{firing ? t.alerts.incidents.ongoing(dur) : t.alerts.incidents.lasted(dur)}</div>
+        <div className={cn(firing && 'text-danger-fg')}>{ended ? t.alerts.incidents.lasted(dur) : t.alerts.incidents.ongoing(dur)}</div>
       </div>
+      {onAck && (
+        <Button size="sm" className="self-start max-sm:min-h-10" aria-label={t.alerts.incidents.ack.actionFor(i.target_name)} onClick={onAck}>
+          {t.alerts.incidents.ack.action}
+        </Button>
+      )}
     </li>
   )
 }
 
-/** The number of firing incidents (first page), for a nav dot. */
+/** The number of firing, not acknowledged incidents (first page), for a nav dot. */
 export function useFiringCount(org: string, enabled = true): number {
   const firing = useQuery({
     queryKey: [...qk.alertIncidents(org, 'firing'), 'count'],
@@ -829,13 +891,7 @@ export function AlertSilencesPanel({ org }: { org: string }) {
   const qc = useQueryClient()
   const membership = useOrgMembership(org)
   const canWrite = canManageAnyMonitorsOrSilences(membership)
-  const canManageSilence = (s: AlertSilence) => {
-    if (!membership) return false
-    if (s.project_id) {
-      return canManageMonitorsOrSilences(effectiveProjectRoleFor(membership, s.project_id))
-    }
-    return membership.access_scope !== 'selected_projects' && canManageMonitorsOrSilences(normalizeRole(membership.role))
-  }
+  const canManage = useCanManageAlerts(org)
   const silencesQ = useQuery(q.alertSilences(org))
   const kindsQ = useQuery(q.alertKinds(org))
   const cat = useOrgCatalog(org)
@@ -920,7 +976,7 @@ export function AlertSilencesPanel({ org }: { org: string }) {
                       {fmtDateTime(lang, s.starts_at)} – {fmtDateTime(lang, s.ends_at)}
                     </p>
                   </div>
-                  {canManageSilence(s) && (
+                  {canManage(s.project_id) && (
                     <Button size="icon-sm" variant="danger-ghost" aria-label={t.common.delete} onClick={() => setRemoving(s)}>
                       <Trash2 />
                     </Button>

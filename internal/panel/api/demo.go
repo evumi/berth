@@ -124,6 +124,9 @@ func (s *server) blockDemoAccount(next http.Handler) http.Handler {
 		case strings.Contains(cleanPath, "/uptime"):
 			s.writeError(w, r, forbidden("uptime monitors are disabled on the shared demo account"))
 			return
+		case strings.Contains(cleanPath, "/alerts/incidents/"):
+			s.writeError(w, r, forbidden("alerts cannot be acknowledged on the shared demo account"))
+			return
 		case strings.Contains(cleanPath, "/alert-silences"):
 			s.writeError(w, r, forbidden("alert silences cannot be modified on the shared demo account"))
 			return

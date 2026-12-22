@@ -1707,6 +1707,7 @@ export const en: Messages = {
       'alerts.rule_create': 'Added an alert override',
       'alerts.rule_update': 'Changed an alert rule',
       'alerts.rule_delete': 'Deleted an alert override',
+      'alerts.incident_acknowledge': 'Acknowledged an alert',
       'error_issue.update': 'Updated an error issue',
       'error_issue.delete': 'Deleted an error issue',
       'uptime.monitor_create': 'Added an uptime monitor',

@@ -41,6 +41,7 @@ var bearerScopes = map[string]string{
 	"PATCH /orgs/{org}/alerts/rules/{rule}":                                             oauth.ScopeOrgAdmin,
 	"DELETE /orgs/{org}/alerts/rules/{rule}":                                            oauth.ScopeOrgAdmin,
 	"GET /orgs/{org}/alerts/incidents":                                                  oauth.ScopeOrgRead,
+	"POST /orgs/{org}/alerts/incidents/{incident}/acknowledge":                          oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/alert-silences":                                                    oauth.ScopeOrgRead,
 	"POST /orgs/{org}/alert-silences":                                                   oauth.ScopeServicesWrite,
 	"PATCH /orgs/{org}/alert-silences/{silence}":                                        oauth.ScopeServicesWrite,

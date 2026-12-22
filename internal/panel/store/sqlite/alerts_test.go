@@ -3,6 +3,9 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,6 +109,16 @@ func alertCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testin
 			must(t, err)
 			if len(open) != 1 || open[0].ID != inc.ID {
 				t.Fatalf("A's incidents changed: %+v", open)
+			}
+		},
+		"AlertIncident": func(t *testing.T) { _, err := sb.AlertIncident(ctx, inc.ID); notFound(t, err) },
+		"AcknowledgeAlertIncident": func(t *testing.T) {
+			_, changed, err := sb.AcknowledgeAlertIncident(ctx, inc.ID, store.AlertAck{At: time.Now(), By: b.user.ID, Name: "B"})
+			notFound(t, err)
+			i, err := sa.AlertIncident(ctx, inc.ID)
+			must(t, err)
+			if changed || i.Acknowledged() || i.Ack.By != "" {
+				t.Fatalf("B acknowledged A's incident: %+v", i)
 			}
 		},
 		"UptimeMonitors": func(t *testing.T) {
@@ -293,6 +306,134 @@ func TestAlertIncidents(t *testing.T) {
 		}
 		t.Fatalf("incident %s missing from pages", key)
 	found:
+	}
+}
+
+func TestAcknowledgeAlertIncident(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	os := db.Org(g.org.ID)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	inc := &store.AlertIncident{RuleID: "alr_1", Kind: "node_flapping", TargetKey: "node:a", TargetName: "a", State: store.IncidentFiring,
+		StartedAt: base, NotifiedAt: base, Value: 14, Threshold: 3, EvidenceAt: base.Add(-time.Hour)}
+	must(t, os.PutAlertIncident(ctx, inc))
+	stale := *inc // what a round that is under way has read
+	count := func(state string) int {
+		t.Helper()
+		l, err := os.AlertIncidents(ctx, store.AlertIncidentFilter{State: state})
+		must(t, err)
+		for _, i := range l {
+			if i.ViewState() != state && state != "" {
+				t.Fatalf("filter %q returned %q", state, i.ViewState())
+			}
+		}
+		return len(l)
+	}
+	states := func(firing, acked, resolved int) {
+		t.Helper()
+		if f, a, r := count("firing"), count("acknowledged"), count("resolved"); f != firing || a != acked || r != resolved || count("") != f+a+r {
+			t.Fatalf("firing %d acknowledged %d resolved %d", f, a, r)
+		}
+	}
+	states(1, 0, 0)
+
+	at := base.Add(time.Minute)
+	i, changed, err := os.AcknowledgeAlertIncident(ctx, inc.ID, store.AlertAck{At: at, By: "usr_1", Name: "Ann"})
+	must(t, err)
+	want := store.AlertAck{At: at, By: "usr_1", Name: "Ann", EvidenceAt: inc.EvidenceAt}
+	if !changed || i.Ack != want {
+		t.Fatalf("acknowledged %+v (changed %v)", i.Ack, changed)
+	}
+	if i, changed, err = os.AcknowledgeAlertIncident(ctx, inc.ID, store.AlertAck{At: at.Add(time.Hour), By: "usr_2"}); err != nil || changed || i.Ack != want {
+		t.Fatalf("repeat %+v changed %v: %v", i, changed, err)
+	}
+	states(0, 1, 0)
+	if open, err := os.OpenAlertIncidents(ctx); err != nil || len(open) != 1 || open[0].Ack != want {
+		t.Fatalf("open %+v: %v", open, err) // still open for the evaluator
+	}
+
+	// The round that read it before writes it now: value and evidence change, the
+	// acknowledgement stays, and the caller learns of it.
+	stale.Value, stale.EvidenceAt = 15, base.Add(time.Second)
+	must(t, os.PutAlertIncident(ctx, &stale))
+	if got, err := os.AlertIncident(ctx, inc.ID); err != nil || got.Ack != want || got.Value != 15 || !got.EvidenceAt.Equal(stale.EvidenceAt) || stale.Ack != want {
+		t.Fatalf("after a stale write %+v / %+v: %v", got, stale.Ack, err)
+	}
+	states(0, 1, 0)
+
+	// The evaluator reopens the acknowledgement it read.
+	stale.Ack.ReopenedAt, stale.Ack.Reopens = at.Add(time.Minute), 1
+	must(t, os.PutAlertIncident(ctx, &stale))
+	states(1, 0, 0)
+	reopened := stale
+	// Acknowledged again, only up to what the caller had seen. A write that still carries the
+	// first acknowledgement does not reopen the second.
+	i, changed, err = os.AcknowledgeAlertIncident(ctx, inc.ID, store.AlertAck{At: at, By: "usr_2", Name: "Bob", EvidenceAt: base})
+	must(t, err)
+	if !changed || i.Ack.By != "usr_2" || !i.Ack.At.After(at) || !i.Ack.EvidenceAt.Equal(base) || !i.Ack.ReopenedAt.IsZero() {
+		t.Fatalf("second acknowledgement %+v", i.Ack)
+	}
+	reopened.Ack.Reopens = 7
+	must(t, os.PutAlertIncident(ctx, &reopened))
+	states(0, 1, 0)
+	if reopened.Ack.Reopens != 1 || !reopened.Ack.ReopenedAt.IsZero() {
+		t.Fatalf("a stale write counted a reopening: %+v", reopened.Ack)
+	}
+
+	// It ends like any other and keeps who acknowledged it; only then is it too late.
+	got, err := os.AlertIncident(ctx, inc.ID)
+	must(t, err)
+	got.State, got.ResolvedAt = store.IncidentResolved, base.Add(time.Hour)
+	must(t, os.PutAlertIncident(ctx, got))
+	states(0, 0, 1)
+	if got, err = os.AlertIncident(ctx, inc.ID); err != nil || got.Ack.Name != "Bob" || got.Acknowledged() {
+		t.Fatalf("resolved %+v: %v", got, err)
+	}
+	ended := &store.AlertIncident{Kind: "oom", TargetKey: "svc:x", State: store.IncidentResolved, StartedAt: base, ResolvedAt: base}
+	must(t, os.PutAlertIncident(ctx, ended))
+	if _, _, err := os.AcknowledgeAlertIncident(ctx, ended.ID, store.AlertAck{At: at, By: "usr_1"}); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("ended incident: %v", err)
+	}
+	if _, _, err := os.AcknowledgeAlertIncident(ctx, "inc_missing", store.AlertAck{At: at, By: "usr_1"}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("missing incident: %v", err)
+	}
+}
+
+// Requests race each other and the evaluator's writes: one acknowledgement is recorded and
+// none of the writes loses it.
+func TestAcknowledgeAlertIncidentConcurrently(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	os := db.Org(g.org.ID)
+	inc := &store.AlertIncident{Kind: "node_flapping", TargetKey: "node:a", State: store.IncidentFiring, StartedAt: now(), EvidenceAt: now()}
+	must(t, os.PutAlertIncident(ctx, inc))
+	var wg sync.WaitGroup
+	var won atomic.Int32
+	for n := range 8 {
+		wg.Go(func() {
+			_, changed, err := os.AcknowledgeAlertIncident(ctx, inc.ID, store.AlertAck{At: now(), By: fmt.Sprintf("usr_%d", n)})
+			if err != nil {
+				t.Error(err)
+			}
+			if changed {
+				won.Add(1)
+			}
+		})
+		wg.Go(func() {
+			round := *inc // read before any acknowledgement
+			round.Value = float64(n)
+			if err := os.PutAlertIncident(ctx, &round); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	got, err := os.AlertIncident(ctx, inc.ID)
+	must(t, err)
+	if won.Load() != 1 || !got.Acknowledged() {
+		t.Fatalf("%d acknowledgements recorded, stored %+v", won.Load(), got)
 	}
 }
 

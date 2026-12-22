@@ -24,6 +24,8 @@ type Alerts interface {
 	UpdateRule(ctx context.Context, orgID, id string, in alerts.RuleInput) (*alerts.Rule, error)
 	DeleteRule(ctx context.Context, orgID, id string) (*alerts.Rule, error)
 	Incidents(ctx context.Context, orgID, state string, limit int, before time.Time, beforeID string) ([]alerts.Incident, error)
+	Incident(ctx context.Context, orgID, id string) (*alerts.Incident, error)
+	AcknowledgeIncident(ctx context.Context, orgID, id string, by *core.User, seen time.Time) (*alerts.Incident, bool, error)
 	Silences(ctx context.Context, orgID string) ([]alerts.SilenceView, error)
 	Silence(ctx context.Context, orgID, id string) (*alerts.SilenceView, error)
 	CreateSilence(ctx context.Context, orgID string, in alerts.SilenceInput, by string) (*alerts.SilenceView, error)
@@ -50,6 +52,7 @@ func (s *server) alertRoutes(r chi.Router) {
 	r.With(owner).Patch("/alerts/rules/{rule}", s.updateAlertRule)
 	r.With(owner).Delete("/alerts/rules/{rule}", s.deleteAlertRule)
 	r.Get("/alerts/incidents", s.listAlertIncidents)
+	r.With(s.requireNonViewer).Post("/alerts/incidents/{incident}/acknowledge", s.acknowledgeAlertIncident)
 	r.Get("/alert-silences", s.listAlertSilences)
 	r.With(s.requireNonViewer).Post("/alert-silences", s.createAlertSilence)
 	r.With(s.requireNonViewer).Patch("/alert-silences/{silence}", s.updateAlertSilence)
@@ -255,6 +258,57 @@ func (s *server) listAlertIncidents(w http.ResponseWriter, r *http.Request) {
 		out.Next = lastRaw.StartedAt.UTC().Format(time.RFC3339Nano) + "~" + lastRaw.ID
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// acknowledgeAlertIncident is for whoever may silence the same alert: it quiets one incident.
+func (s *server) acknowledgeAlertIncident(w http.ResponseWriter, r *http.Request) {
+	if !s.alertsReady(w, r) {
+		return
+	}
+	os := s.org(r)
+	id := chi.URLParam(r, "incident")
+	cur, err := s.d.Alerts.Incident(r.Context(), os.OrgID(), id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// The list hides these from the caller, so they do not exist here either.
+	if s.isRestricted(r) && (cur.ProjectID == "" || !s.canSeeProject(r, cur.ProjectID)) {
+		s.writeError(w, r, notFound("alert incident"))
+		return
+	}
+	if err := s.checkMonitorsOrSilences(r, cur.ProjectID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var in struct {
+		EvidenceAt *time.Time `json:"evidence_at"`
+	}
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var seen time.Time
+	if in.EvidenceAt != nil {
+		// The store keeps nanoseconds since 1970: 0 would mean "none", and dates far off wrap.
+		if y := in.EvidenceAt.UTC().Year(); y < 2000 || y > 2200 {
+			s.writeError(w, r, invalid("evidence_at", "evidence_at must be the evidence_at of the incident"))
+			return
+		}
+		seen = *in.EvidenceAt
+	}
+	inc, changed, err := s.d.Alerts.AcknowledgeIncident(r.Context(), os.OrgID(), id, s.user(r), seen)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if changed {
+		s.audit(r, os, "alerts.incident_acknowledge", "alert_incident:"+inc.ID, map[string]any{
+			"kind": inc.Kind, "target": inc.TargetName, "project": inc.ProjectID, "service": inc.ServiceID, "node": inc.NodeID,
+			"observed": inc.Value, "threshold": inc.Threshold, // audit drops a "value" key
+		})
+	}
+	writeJSON(w, http.StatusOK, inc)
 }
 
 // monitorAuditMeta names the monitor's host only: a URL's path or query may carry a token.

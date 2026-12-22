@@ -220,12 +220,32 @@ func validateOnCall(f, kind string, sec *channelSecret, target *string, allowPri
 	return "", &InputError{f + ".kind", "unknown channel kind"}
 }
 
+// sendPagerDuty triggers or resolves e's alert. PagerDuty only logs a trigger for an alert that
+// is already open, so an incident reopened after its acknowledgement triggers one of its own;
+// the recovery resolves every one of them (resolving an unknown or closed one does nothing).
 func (n *Notifier) sendPagerDuty(ctx context.Context, sec channelSecret, e Event, title, text string) error {
+	if e.State == StateResolved && e.IncidentID != "" {
+		for i := range e.Reopens {
+			if err := n.pagerDutyEvent(ctx, sec, e, pagerDutyKey(e.IncidentID, i), title, text); err != nil {
+				return err
+			}
+		}
+	}
+	return n.pagerDutyEvent(ctx, sec, e, pagerDutyKey(e.IncidentID, e.Reopens), title, text)
+}
+
+func pagerDutyKey(incidentID string, reopens int) string {
+	if incidentID == "" || reopens == 0 {
+		return incidentID
+	}
+	return fmt.Sprintf("%s:%d", incidentID, reopens)
+}
+
+func (n *Notifier) pagerDutyEvent(ctx context.Context, sec channelSecret, e Event, dedup, title, text string) error {
 	action := "trigger"
 	if e.State == StateResolved {
 		action = "resolve"
 	}
-	dedup := e.IncidentID
 	if dedup == "" {
 		dedup = fmt.Sprintf("berth:%s:%s:%s:%s", e.OrgID, e.Kind, e.ServiceID, e.DeploymentID)
 	}

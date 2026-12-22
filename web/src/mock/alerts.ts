@@ -199,6 +199,7 @@ export function installAlertsMock({ on, json, err, role, flag, now = Date.now }:
     inc('node_disk', 60 * 50, 180, 93.1, 90, { target_name: nodes.find((n) => n.id === 'node_tokyo2')?.name ?? 'tokyo-2', node_id: 'node_tokyo2' }),
     inc('memory', 60 * 70, 45, 95.8, 90, svcTarget('svc_blog', 'env_blog_prod')),
     inc('storage_member_offline', 25, null, 0, 0, { target_name: 'Internal tools / hk-2', project_id: 'prj_internal', node_id: 'node_cl_hk2' }),
+    inc('node_flapping', 60 * 9, null, 14, 3, { target_name: nodes.find((n) => n.id === 'node_tokyo2')?.name ?? 'tokyo-2', node_id: 'node_tokyo2', evidence_at: iso(5 * HOUR) }),
     inc('storage_disk', 60 * 3, 40, 6.2, 10, { target_name: 'Internal tools / hk-3', project_id: 'prj_internal', node_id: 'node_cl_hk3' }),
     // Older history, enough for a second page.
     ...Array.from({ length: 52 }, (_, i) =>
@@ -211,7 +212,7 @@ export function installAlertsMock({ on, json, err, role, flag, now = Date.now }:
     if (guard) return guard
     if (m[1] !== 'org_harbor') return json(200, { items: [], next: '' })
     const state = url.searchParams.get('state') ?? ''
-    if (state && state !== 'firing' && state !== 'resolved') return err(422, 'invalid', 'state must be firing or resolved', 'state')
+    if (state && !['firing', 'acknowledged', 'resolved'].includes(state)) return err(422, 'invalid', 'state must be firing, acknowledged or resolved', 'state')
     const limit = Number(url.searchParams.get('limit') ?? 50)
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) return err(422, 'invalid', 'limit must be 1–200', 'limit')
     const before = url.searchParams.get('before')
@@ -221,6 +222,18 @@ export function installAlertsMock({ on, json, err, role, flag, now = Date.now }:
       .sort((a, b) => b.started_at.localeCompare(a.started_at))
     const page = sorted.slice(0, limit)
     return json(200, { items: page, next: sorted.length > limit ? page[page.length - 1]!.started_at : '' })
+  })
+  on('POST', '/orgs/:org/alerts/incidents/:incident/acknowledge', (m) => {
+    const guard = alertsGuard()
+    if (guard) return guard
+    if (role() !== 'owner' && role() !== 'member') return err(403, 'forbidden', 'viewers cannot manage monitors or alert silences')
+    const i = m[1] === 'org_harbor' ? incidents.find((x) => x.id === m[2]) : undefined
+    if (!i) return err(404, 'not_found', 'alert incident not found')
+    if (i.acknowledgement && !i.acknowledgement.reopened_at) return json(200, i)
+    if (i.state === 'resolved') return err(409, 'conflict', 'the incident has already ended')
+    i.state = 'acknowledged'
+    i.acknowledgement = { user_id: 'usr_lin', user_name: '林小舟', at: iso(0) }
+    return json(200, i)
   })
 
   // ---------- monitors ----------

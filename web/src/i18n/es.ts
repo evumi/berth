@@ -1714,6 +1714,7 @@ export const es: Messages = {
       'alerts.rule_create': 'Añadió una sobrescritura de alerta',
       'alerts.rule_update': 'Modificó una regla de alerta',
       'alerts.rule_delete': 'Eliminó una sobrescritura de alerta',
+      'alerts.incident_acknowledge': 'Confirmó una alerta',
       'error_issue.update': 'Actualizó una incidencia de error',
       'error_issue.delete': 'Eliminó una incidencia de error',
       'uptime.monitor_create': 'Añadió un monitor de disponibilidad',

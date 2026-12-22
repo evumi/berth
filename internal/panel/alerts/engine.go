@@ -287,12 +287,16 @@ type target struct {
 
 // observation is what one evaluation saw for a (kind, target).
 type observation struct {
-	kind     string
-	t        *target
-	rule     *store.AlertRule // nil: no rule applies
-	firing   bool
-	unknown  bool // keep the incident as it is: no data, or not enough history to resolve
-	value    float64
+	kind    string
+	t       *target
+	rule    *store.AlertRule // nil: no rule applies
+	firing  bool
+	unknown bool // keep the incident as it is: no data, or not enough history to resolve
+	value   float64
+	// evidence is the newest event value counts, for kinds that count stored events: anything
+	// newer than what an acknowledgement covers reopens the incident. Zero: the kind has none,
+	// and an acknowledgement holds until the incident ends.
+	evidence time.Time
 	otel     *OTelREDObservation
 	errIssue *OTelErrorIssueObservation
 	errSpike *OTelErrorSpikeObservation
@@ -1090,6 +1094,10 @@ func (m *Manager) observeNodes(rules []store.AlertRule, nodes []core.Node) []obs
 // with an optional reminder while it keeps firing. Incidents whose rule was disabled or whose
 // target is gone are closed with a "closed" notice that only settles Telegram widget cards
 // (notify.StateClosed is card-only): no text channel, webhook or template sees it.
+//
+// An acknowledged incident stays open and keeps its value up to date, but sends no firing notice
+// or reminder. It ends like any other, with its resolved notice. Evidence newer than what was
+// acknowledged reopens it: it counts as firing again and a new firing notice goes out.
 func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string, obs []observation, open []store.AlertIncident, now time.Time) error {
 	silences, err := os.AlertSilences(ctx)
 	if err != nil {
@@ -1118,7 +1126,7 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 		case o.firing && inc == nil:
 			inc = &store.AlertIncident{RuleID: o.rule.ID, Kind: o.kind, TargetKey: o.t.key, TargetName: o.t.name, ProjectID: o.t.projectID,
 				ServiceID: o.t.serviceID, EnvironmentID: o.t.envID, NodeID: o.t.nodeID, MonitorID: o.t.monID, State: store.IncidentFiring,
-				StartedAt: now, Value: o.value, Threshold: o.rule.Threshold}
+				StartedAt: now, Value: o.value, Threshold: o.rule.Threshold, EvidenceAt: o.evidence}
 			keepDetail(inc, o.t.detail)
 			inc.Silenced = anySilenceMatches(silences, inc, now)
 			if !inc.Silenced {
@@ -1133,21 +1141,39 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 			}
 		case o.firing:
 			silenced := anySilenceMatches(silences, inc, now)
-			state := ""
-			if !silenced {
-				if inc.NotifiedAt.IsZero() {
-					// Silence ended while the incident is still firing: send initial firing notice now.
+			if inc.Acknowledged() && newEvidence(inc, o) {
+				inc.Ack.ReopenedAt = now
+				inc.Ack.Reopens++
+				m.cfg.Log.Info("alert reopened after its acknowledgement", "org", orgID, "kind", o.kind, "target", o.t.key, "incident", inc.ID)
+			}
+			state, notified := "", inc.NotifiedAt
+			if !silenced && !inc.Acknowledged() {
+				if inc.NotifiedAt.IsZero() || inc.NotifiedAt.Before(inc.Ack.ReopenedAt) {
+					// Silence ended while the incident is still firing, or the incident was
+					// reopened (possibly during a silence) and nobody was told: send a firing notice now.
 					state, inc.NotifiedAt = notify.StateFiring, now
 				} else if o.rule.RepeatSeconds > 0 && now.Sub(inc.NotifiedAt) >= time.Duration(o.rule.RepeatSeconds)*time.Second {
 					state, inc.NotifiedAt = notify.StateReminder, now
 				}
 			}
 			inc.Value, inc.RuleID, inc.Threshold, inc.TargetName = o.value, o.rule.ID, o.rule.Threshold, o.t.name
+			if !o.evidence.IsZero() {
+				inc.EvidenceAt = o.evidence
+			}
 			keepDetail(inc, o.t.detail)
 			inc.Silenced = silenced
 			if err := os.PutAlertIncident(ctx, inc); err != nil {
 				errs = append(errs, err)
 				continue
+			}
+			// The write returned the stored acknowledgement: one given since this round read the
+			// incident still stops the notice, and nobody was notified after all.
+			if state != "" && inc.Acknowledged() {
+				state, inc.NotifiedAt = "", notified
+				if err := os.PutAlertIncident(ctx, inc); err != nil {
+					errs = append(errs, err)
+					continue
+				}
 			}
 			if state != "" {
 				m.notify(ctx, os, orgID, o, inc, state)
@@ -1182,6 +1208,13 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// newEvidence reports whether o rests on something the incident's acknowledgement does not
+// cover. It compares times, not counts: while old events leave the window a new one can leave
+// the count as it was.
+func newEvidence(inc *store.AlertIncident, o observation) bool {
+	return o.evidence.After(inc.Ack.EvidenceAt)
 }
 
 // keepDetail folds what an observation saw into the incident's detail. Ingress nodes add up
@@ -1225,6 +1258,7 @@ func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o
 	if o.rule != nil { // a closed notice may come after the rule went away
 		e.Threshold, e.Window, e.RuleID = o.rule.Threshold, window(o.rule), o.rule.ID
 	}
+	e.Reopens = inc.Ack.Reopens
 	switch o.kind {
 	case KindCrashLoop:
 		e.Count = int(o.value)

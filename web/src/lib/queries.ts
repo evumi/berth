@@ -171,6 +171,8 @@ export const qk = {
   alertKinds: (org: string) => ['org', org, 'alerts', 'kinds'] as const,
   alertRules: (org: string) => ['org', org, 'alerts', 'rules'] as const,
   alertIncidents: (org: string, state: string) => ['org', org, 'alerts', 'incidents', state] as const,
+  /** Every list and count of incidents, whatever the state. */
+  alertIncidentLists: (org: string) => ['org', org, 'alerts', 'incidents'] as const,
   alertSilences: (org: string) => ['org', org, 'alerts', 'silences'] as const,
   monitors: (org: string) => ['org', org, 'uptime'] as const,
   monitor: (org: string, m: string) => ['org', org, 'uptime', 'monitor', m] as const,

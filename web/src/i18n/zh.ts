@@ -1690,6 +1690,7 @@ export const zh = {
       'alerts.rule_create': '添加告警覆盖规则',
       'alerts.rule_update': '修改告警规则',
       'alerts.rule_delete': '删除告警覆盖规则',
+      'alerts.incident_acknowledge': '确认告警',
       'error_issue.update': '更新异常状态或负责人',
       'error_issue.delete': '删除异常记录',
       'uptime.monitor_create': '添加拨测监控',

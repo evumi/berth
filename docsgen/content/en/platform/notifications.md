@@ -177,6 +177,7 @@ An empty `events` array subscribes to **all 33 events**; otherwise select any su
 
 ## Alert silences & ChatOps approvals {#silences-chatops}
 
+- **Acknowledge an alert**: under **Alerts → Incidents**, acknowledge a single firing alert (or CLI [alert incident-ack](/docs/commands/alert-incident-ack)) to say you know about it. It leaves the firing list and counts and sends no more reminders, but it is not resolved: the record and the rule stay, and the resolved notice is still sent when it really recovers. An acknowledged unstable node connection (`node.flapping`) alerts again when a new unclean drop arrives and the count is still at the threshold.
 - **Alert silences**: suppress outbound alert notifications during maintenance windows (scoped optionally by alert kind, project, service, or environment) while continuing to record incidents (`silenced: true`). Manage via **Alerts → Silences** or CLI ([alert silences](/docs/commands/alert-silences), [alert silence-create](/docs/commands/alert-silence-create)).
 - **ChatOps release approvals**: pair your chat account under **Account → Chat identities** (Telegram, Slack, Feishu, Discord) so policy-authorized approvers can approve or reject held production releases directly from interactive notification cards; callbacks verify native provider signatures and enforce the paired Berth user's live project role and release policy.
 

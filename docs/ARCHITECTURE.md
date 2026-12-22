@@ -7140,6 +7140,17 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   has watched a whole window, so restarts neither repeat nor falsely clear notices. Disabled
   rules and vanished targets close incidents silently. The legacy in-memory crash-loop notice
   of `notify` is replaced by the `crash_loop` rule (same event kind).
+- **Acknowledgement.** Stored on the incident (migration 0125), which stays `firing` in the
+  table: the evaluator and the unique index still treat it as open, and only views and filters
+  call it `acknowledged` (`AlertIncident.ViewState`). It keeps a watermark, not a count:
+  `evidence_at` is the newest drop the evaluator counted, the acknowledgement copies it (or the
+  older one the caller had on screen) to `ack_evidence_at`, and a round that is firing on newer
+  evidence sets `reopened_at` and sends a firing notice. Counts would miss a new drop that
+  enters the window as an old one leaves it. Rounds and requests do not lock each other:
+  `PutAlertIncident` never writes an acknowledgement, only `reopened_at` and `reopens`, and only while the
+  stored acknowledgement is the one the round read; a drop a round stored in between is newer
+  than the watermark, so the next round reopens. A reopening during a silence shows at once and
+  is announced when the silence ends (`notified_at` before `reopened_at`).
 - **Uptime probes** (`internal/panel/uptime`) run from the panel: a 5-second scheduler starts
   due probes (at most 16 at once, one per monitor). The dialer's `Control` hook is
   `outbound.PublicGuard`, which runs after DNS on every connection, so redirects (at most 5,

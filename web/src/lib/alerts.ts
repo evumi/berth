@@ -80,7 +80,8 @@ export interface AlertRuleInput extends AlertRuleParams {
   environment_id?: string
 }
 
-export type IncidentState = 'firing' | 'resolved'
+/** acknowledged: still open, but someone took note of it; only `firing` counts as unhandled. */
+export type IncidentState = 'firing' | 'acknowledged' | 'resolved'
 
 export interface AlertIncident {
   id: string
@@ -101,6 +102,18 @@ export interface AlertIncident {
   silenced?: boolean
   /** edge_no_backend only: the ingress nodes that had no backend, the hostname and why. */
   detail?: AlertIncidentDetail
+  /** The newest event the incident counts, for kinds that count separate events (node_flapping). */
+  evidence_at?: string
+  /** The last acknowledgement; kept after new events reopened the incident and after it resolved. */
+  acknowledgement?: IncidentAcknowledgement
+}
+
+export interface IncidentAcknowledgement {
+  user_id: string
+  user_name: string
+  at: string
+  /** When newer events ended it: the incident is firing again. */
+  reopened_at?: string
 }
 
 export interface AlertIncidentDetail {

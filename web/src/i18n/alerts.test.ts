@@ -39,7 +39,7 @@ describe.each([['zh', zh], ['en', en], ['ja', ja], ['es', es]] as const)('%s ale
     expect(v.storage_amplification('5.8')).toContain('5.8')
   })
   it('labels the alert and monitor audit actions', () => {
-    for (const a of ['alerts.rule_create', 'alerts.rule_update', 'alerts.rule_delete', 'uptime.monitor_create', 'uptime.monitor_update', 'uptime.monitor_delete'])
+    for (const a of ['alerts.rule_create', 'alerts.rule_update', 'alerts.rule_delete', 'alerts.incident_acknowledge', 'uptime.monitor_create', 'uptime.monitor_update', 'uptime.monitor_delete'])
       expect((t.audit.actions as Record<string, string>)[a], a).toBeTruthy()
   })
   it('names every monitor status, check error and offered interval', () => {
