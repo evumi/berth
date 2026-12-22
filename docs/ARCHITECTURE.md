@@ -1334,12 +1334,16 @@ Every response the ingress answers, or forwards from an app, carries:
 
 Every one of those routers (tenant hosts, their `-read` GET/HEAD variant, edge-fronted hosts,
 platform pages and the panel itself) also carries `berth-compress` (Traefik's `compress`
-middleware: `zstd`/`br`/`gzip`, 1 KiB minimum response size, Traefik's own default exclusions
-plus `text/event-stream` and `application/grpc`). It is ordered after the headers middleware and
+middleware: `zstd`/`gzip`, 1 KiB minimum response size). Traefik excludes only `application/grpc`
+by itself, so the list names `text/event-stream` and every already compressed media type (images,
+fonts, video, audio, archives, PDF). It compresses on every request, which is most of what a
+response costs, so the edge compresses once wherever it can (static bundles, and `br` copies in
+its response cache, EDGE-CACHE.md) and Traefik passes those through; `br` is left out of
+Traefik's list because its level is not configurable and costs several times gzip's CPU. It is
+ordered after the headers middleware and
 before `retry`, so it compresses the one response retry settles on rather than running again per
-retried attempt, and still runs on a substituted platform error page. It is unconditionally on:
-unlike WAF/Moe, response compression carries no resource or security trade-off that needs admin
-control, so there is no platform setting for it. It is never attached to the ACME challenge
+retried attempt, and still runs on a substituted platform error page. It is unconditionally on;
+there is no platform setting for it. It is never attached to the ACME challenge
 router or the bare HTTP→HTTPS redirect (neither has a body), and it never reaches past Traefik:
 it rewrites only the Traefik→client leg, so the agent's loopback hop to the edge proxy or the
 application, where WAF inspects the plain body, is unaffected.

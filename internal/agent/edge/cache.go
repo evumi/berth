@@ -1,16 +1,19 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -77,6 +80,8 @@ type edgeCache struct {
 	flights map[string]*cacheFlight
 	// revalidating holds one token per background revalidation in flight.
 	revalidating chan struct{}
+	// compressing holds the token of the one background compression in flight (cachebr.go).
+	compressing chan struct{}
 
 	hfp [hfpShards]hfpShard
 
@@ -110,7 +115,7 @@ func (f *cacheFlight) decide(store bool) {
 
 func newEdgeCache(dir string, log *slog.Logger, now func() time.Time) *edgeCache {
 	c := &edgeCache{st: newCacheStore(dir, log), now: now, log: log, flights: map[string]*cacheFlight{}, hosts: map[string]*hostCounters{},
-		revalidating: make(chan struct{}, cacheRevalidateMax)}
+		revalidating: make(chan struct{}, cacheRevalidateMax), compressing: make(chan struct{}, 1)}
 	for i := range c.hfp {
 		c.hfp[i].entries = map[string]hfpEntry{}
 	}
@@ -317,7 +322,32 @@ func (c *edgeCache) configure(cfg *agentpb.EdgeCacheConfig) {
 		c.purgeHitForPass(func(hfpEntry) bool { return false })
 	}
 	c.st.configure(mem, disk, obj)
+	if !enabled {
+		mem = 0
+	}
+	raiseMemoryLimit(mem + maxHotStaticCacheBytes)
 }
+
+// raiseMemoryLimit makes room for the edge's caches in the process's soft memory limit. The
+// agent sets 128 MiB for itself (cmd/berth-agent); the caches live in the same heap and may
+// hold 384 MiB, and once the live heap is over the limit the GC runs back to back and takes up
+// to half of the CPU from every request on the node. An operator's GOMEMLIMIT stays as set.
+var raiseMemoryLimit = func(caches int64) {
+	if base := agentMemoryBase(); base > 0 {
+		debug.SetMemoryLimit(base + caches)
+	}
+}
+
+// agentMemoryBase is the limit the process started with; 0: leave the limit alone.
+var agentMemoryBase = sync.OnceValue(func() int64 {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return 0
+	}
+	if l := debug.SetMemoryLimit(-1); l < math.MaxInt64 {
+		return l
+	}
+	return 0
+})
 
 // sync follows a table change: hosts that left, changed deployment, went to sleep or turned
 // the cache off lose their entries; purges not run before are executed; host counters follow
@@ -878,11 +908,16 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	}
 	host := hostOnly(r.Host)
 	var body io.ReadCloser
+	br := s.cache.brFor(r, ent)
 	if r.Method == http.MethodGet && !notModified(r, ent) {
-		var err error
-		if body, err = s.cache.st.open(ent); err != nil {
-			s.cache.st.removeEntry(ent)
-			return false
+		if br != nil {
+			body = io.NopCloser(bytes.NewReader(br))
+		} else {
+			var err error
+			if body, err = s.cache.st.open(ent); err != nil {
+				s.cache.st.removeEntry(ent)
+				return false
+			}
 		}
 		defer body.Close()
 	}
@@ -892,8 +927,11 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	if notModified(r, ent) {
 		for _, k := range notModifiedHeaders {
 			if v := ent.header.Values(k); len(v) > 0 {
-				h[k] = append([]string(nil), v...)
+				h[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
 			}
+		}
+		if br != nil {
+			weakenETag(h)
 		}
 		h.Set("Age", age)
 		h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
@@ -903,6 +941,12 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	}
 	for k, vals := range ent.header {
 		h[k] = append([]string(nil), vals...)
+	}
+	if ent.br != nil {
+		addVary(h, "Accept-Encoding")
+	}
+	if br != nil {
+		brHeader(h, len(br))
 	}
 	// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
 	stripBerthTiming(h)

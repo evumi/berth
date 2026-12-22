@@ -45,12 +45,41 @@ http:
       compress:
         encodings:
           - zstd
-          - br
           - gzip
         minResponseBodyBytes: 1024
         excludedContentTypes:
           - text/event-stream
           - application/grpc
+          - image/jpeg
+          - image/png
+          - image/gif
+          - image/webp
+          - image/avif
+          - image/heic
+          - image/jxl
+          - font/woff
+          - font/woff2
+          - application/font-woff
+          - application/font-woff2
+          - video/mp4
+          - video/webm
+          - video/quicktime
+          - video/ogg
+          - audio/mpeg
+          - audio/mp4
+          - audio/aac
+          - audio/ogg
+          - audio/webm
+          - audio/flac
+          - application/zip
+          - application/gzip
+          - application/x-gzip
+          - application/zstd
+          - application/x-7z-compressed
+          - application/x-rar-compressed
+          - application/x-bzip2
+          - application/x-xz
+          - application/pdf
     berth-errors:
       errors:
         status:
@@ -74,7 +103,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-154f44d19bf859a2851c6ae4987528cb582b21c1196b6425f1a1d3f9baafb4d0:
+    berth-config-807ef08c83c32713327b6a1807802e7bdcb52b65b521dd72dd40ee06151560a2:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

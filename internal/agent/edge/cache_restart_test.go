@@ -71,7 +71,7 @@ func TestMemoryTierSurvivesARestart(t *testing.T) {
 		t.Fatal(n)
 	}
 	tight := newCacheStore(dir, quietLog())
-	tight.memLimit = 2000
+	tight.memLimit = small.cost() // room for one of the two
 	tight.load()
 	if st := tight.stats(); st.memBytes > 2000 || st.memEntries != 1 {
 		t.Fatalf("over the memory limit after a restart: %+v", st)

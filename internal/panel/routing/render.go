@@ -417,9 +417,19 @@ type compressMW struct {
 const CompressionEnabled = true
 
 var compressSettings = middleware{Compress: &compressMW{
-	Encodings:            []string{"zstd", "br", "gzip"},
+	// No br here: Traefik compresses on every request, and its br (level 6, not configurable)
+	// costs four to six times gzip's CPU for about a tenth fewer bytes. The edge serves br
+	// itself where it can compress once: static bundles and its response cache.
+	Encodings:            []string{"zstd", "gzip"},
 	MinResponseBodyBytes: 1024,
-	ExcludedContentTypes: []string{"text/event-stream", "application/grpc"},
+	// Traefik has no default exclusions but application/grpc: without this list every image,
+	// font, video and archive is compressed again on every request and comes out no smaller.
+	ExcludedContentTypes: []string{"text/event-stream", "application/grpc",
+		"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/heic", "image/jxl",
+		"font/woff", "font/woff2", "application/font-woff", "application/font-woff2",
+		"video/mp4", "video/webm", "video/quicktime", "video/ogg", "audio/mpeg", "audio/mp4", "audio/aac", "audio/ogg", "audio/webm", "audio/flac",
+		"application/zip", "application/gzip", "application/x-gzip", "application/zstd", "application/x-7z-compressed", "application/x-rar-compressed",
+		"application/x-bzip2", "application/x-xz", "application/pdf"},
 }}
 
 // retryMW is attached only to GET/HEAD routes: no response does not prove that a write

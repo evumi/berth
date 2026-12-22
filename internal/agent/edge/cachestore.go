@@ -58,6 +58,9 @@ type cacheEntry struct {
 
 	elem *list.Element // in its tier's LRU
 	disk bool
+	br   *brBody // compressed representation (cachebr.go); nil: not eligible
+	// fixedCost caches cost(): add and remove must use the same number, so refresh keeps it.
+	fixedCost int64
 
 	// A storage host's entry (storage.go). storage is persisted; the limits below are the
 	// host's at the time the entry is stored and only matter to put.
@@ -65,6 +68,26 @@ type cacheEntry struct {
 	objLimit      int64 // largest body (bytes); 0: the platform's
 	maxVariants   int   // most variants of the primary key; 0: unbounded
 	hostDiskLimit int64 // most disk-tier bytes of the host; 0: only the node-wide storage share
+}
+
+// entryOverhead is an entry's fixed bookkeeping: the struct, its map and list slots, header
+// slices. Measured at about 1.3 KiB for a redirect with three headers, keys included.
+const entryOverhead = 768
+
+// cost is what a memory-tier entry holds in RAM, its br copy excluded. The fields it reads
+// never change once the entry is stored, except the headers a 304 refreshes (see refresh).
+func (e *cacheEntry) cost() int64 {
+	if e.fixedCost == 0 {
+		n := e.size + entryOverhead + int64(len(e.key)+len(e.primary)+len(e.path)+len(e.host))
+		for k, vs := range e.header {
+			n += int64(len(k))
+			for _, v := range vs {
+				n += int64(len(v)) + 16
+			}
+		}
+		e.fixedCost = n
+	}
+	return e.fixedCost
 }
 
 // age is the entry's current age (RFC 9111 §4.2.3).
@@ -82,6 +105,11 @@ type cacheStore struct {
 	diskLRU   *list.List
 	memBytes  int64
 	diskBytes int64
+	// memCost is what the memory tier really holds: bodies, br copies, and each entry's headers,
+	// keys and bookkeeping. Eviction goes by it: a redirect or 404 without a body costs over a
+	// kilobyte, and counting bodies alone let such entries pile up without any limit.
+	memCost    int64
+	diskBrCost int64 // the part of memCost that is br copies of disk-tier entries
 	// storageDisk are the disk-tier bytes of storage-host entries, in all and per host: they
 	// share half of the disk tier, so a busy bucket cannot push the applications' pages out.
 	storageDisk int64
@@ -285,6 +313,9 @@ func (s *cacheStore) touch(e *cacheEntry) {
 func (s *cacheStore) put(e *cacheEntry) bool {
 	e.key = varyKeyEnc(e.primary, e.vary, e.varyVals, e.encoding)
 	e.size = int64(len(e.body))
+	if brEligible(e.status, e.header, e.size, e.encoding) {
+		e.br = &brBody{}
+	}
 
 	// Fast pre-check under RLock so unstoreable objects never touch disk.
 	s.mu.RLock()
@@ -373,6 +404,7 @@ func (s *cacheStore) put(e *cacheEntry) bool {
 	} else {
 		e.elem = s.memLRU.PushFront(e)
 		s.memBytes += e.size
+		s.memCost += e.cost()
 	}
 	s.evict(&toRemove)
 	s.mu.Unlock()
@@ -467,6 +499,12 @@ func (s *cacheStore) remove(e *cacheEntry, toRemove *[]string) {
 	} else {
 		s.primary[e.primary] = vs
 	}
+	if n := e.brBytes(); n > 0 {
+		s.memCost -= n
+		if e.disk {
+			s.diskBrCost -= n
+		}
+	}
 	if e.disk {
 		s.diskLRU.Remove(e.elem)
 		s.diskBytes -= e.size
@@ -477,6 +515,7 @@ func (s *cacheStore) remove(e *cacheEntry, toRemove *[]string) {
 	} else {
 		s.memLRU.Remove(e.elem)
 		s.memBytes -= e.size
+		s.memCost -= e.cost()
 	}
 	e.elem = nil
 }
@@ -508,7 +547,7 @@ func (s *cacheStore) removeEntry(e *cacheEntry) {
 
 // evict trims both tiers to their limits, least recently used first (s.mu held).
 func (s *cacheStore) evict(toRemove *[]string) {
-	for s.memBytes > s.memLimit && s.memLRU.Len() > 0 {
+	for s.memCost > s.memLimit && s.memLRU.Len() > 0 {
 		s.remove(s.memLRU.Back().Value.(*cacheEntry), toRemove)
 		s.evictions.Add(1)
 	}
@@ -789,6 +828,7 @@ func (s *cacheStore) load() {
 			s.primary[e.primary] = append(s.primary[e.primary], e)
 			e.elem = s.memLRU.PushFront(e)
 			s.memBytes += e.size
+			s.memCost += e.cost()
 			continue
 		}
 		s.entries[e.key] = e
@@ -846,7 +886,11 @@ func (s *cacheStore) readMeta(metaPath, bodyPath string) (*cacheEntry, bool) {
 	if m.Key != varyKeyEnc(m.Primary, m.Vary, m.VaryVals, m.Encoding) || !validName {
 		return nil, false
 	}
-	return &cacheEntry{key: m.Key, primary: m.Primary, host: m.Host, deploy: m.Deploy, path: m.Path, status: m.Status, header: m.Header, file: bodyPath, size: m.Size,
+	e := &cacheEntry{key: m.Key, primary: m.Primary, host: m.Host, deploy: m.Deploy, path: m.Path, status: m.Status, header: m.Header, file: bodyPath, size: m.Size,
 		storedAt: m.StoredAt, initAge: time.Duration(m.InitAge), ttl: time.Duration(m.TTL), swr: time.Duration(m.SWR), sie: time.Duration(m.SIE),
-		vary: m.Vary, varyVals: m.VaryVals, encoding: m.Encoding, etag: m.ETag, lastMod: m.LastMod, disk: true, storage: m.Storage}, true
+		vary: m.Vary, varyVals: m.VaryVals, encoding: m.Encoding, etag: m.ETag, lastMod: m.LastMod, disk: true, storage: m.Storage}
+	if brEligible(e.status, e.header, e.size, e.encoding) {
+		e.br = &brBody{}
+	}
+	return e, true
 }

@@ -643,18 +643,21 @@ func TestCacheStoreTiersAndRecovery(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "edge-cache")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st := newCacheStore(dir, log)
-	st.configure(100, 1<<20, 1<<20)
-	st.threshold = 50
 	now := time.Unix(1_800_000_000, 0)
 	mk := func(key string, size int) *cacheEntry {
 		return &cacheEntry{primary: key, host: "h", deploy: "d", path: "/" + key, status: 200, header: http.Header{"Content-Type": {"text/plain"}}, body: []byte(strings.Repeat("x", size)), storedAt: now, ttl: time.Minute}
 	}
+	probe := mk("a", 40)
+	probe.key, probe.size = "a", 40
+	mem := 2*probe.cost() + 20 // the memory tier holds two 40-byte entries, not three
+	st.configure(mem, 1<<20, 1<<20)
+	st.threshold = 50
 	for _, k := range []string{"a", "b", "c"} {
 		if !st.put(mk(k, 40)) {
 			t.Fatal(k)
 		}
 	}
-	// a, b, c of 40 bytes in a 100-byte memory tier: a was evicted.
+	// a, b, c in a memory tier with room for two: a was evicted.
 	if st.lookup("a", nil) != nil || st.lookup("b", nil) == nil || st.lookup("c", nil) == nil || st.evictions.Load() != 1 {
 		t.Fatalf("LRU eviction: stats=%+v", st.stats())
 	}
@@ -685,7 +688,7 @@ func TestCacheStoreTiersAndRecovery(t *testing.T) {
 		t.Fatal("over max object")
 	}
 	// Disk limit of 1 KiB: a third 500-byte entry evicts the least recently used disk entry.
-	st.configure(100, 1000, 1<<20)
+	st.configure(mem, 1000, 1<<20)
 	if st.lookup("big", nil) != nil || st.lookup("big2", nil) == nil {
 		t.Fatal("disk LRU")
 	}

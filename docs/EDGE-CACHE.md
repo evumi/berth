@@ -32,8 +32,8 @@ declaration a shared response may be served to other visitors.
 ## Key
 
 `host + deployment_id + GET + canonical path?query` (query pairs sorted) is the primary key.
-The response's `Vary` names (minus `Accept-Encoding`: Traefik compresses on the client leg, the
-edge sees plain bodies) select the stored variant by the request's header values. An entry
+The response's `Vary` names (minus `Accept-Encoding`: most applications answer with plain
+bodies, see "Compressed copies") select the stored variant by the request's header values. An entry
 whose body carries a `Content-Encoding` is served only to requests whose `Accept-Encoding`
 lists it. `deployment_id` in the key makes a new deployment an automatic invalidation; old
 entries age out by LRU.
@@ -55,6 +55,22 @@ table is loaded at start: a purge runs once, when the panel first sends it. The 
 injection counters (pages that got the snippet, pages left without it by reason, per host)
 are kept the same way in `edge-analytics.json` next to the saved edge table; a host that left
 the table is dropped from it.
+
+The memory limit counts what an entry really holds: body, headers, keys and bookkeeping (a
+redirect without a body is over a kilobyte), so many small responses cannot outgrow it. The
+agent raises its own soft memory limit (128 MiB) by the cache's `memory_mb` and the static hot
+cache's 128 MiB when it applies the table, unless the operator set `GOMEMLIMIT`: a live heap over
+the limit keeps the garbage collector running and slows every request on the node.
+
+### Compressed copies
+
+An uncompressed 200 response of a compressible type (text, JSON, JavaScript, XML, SVG, WASM and
+the like, 1 KiB to 8 MiB, no `no-transform`, no digest header) gets one `br` copy, made in the
+background after its first hit from a client that accepts `br`, one at a time per node. Later hits
+from such clients are answered with it (`Content-Encoding: br`, the ETag made weak), and Traefik
+passes it through instead of compressing the body again on every hit. Copies live in memory and
+count toward `memory_mb` (those of disk-tier entries up to a quarter of it); they are not saved
+across restarts. Other clients get the stored body, which Traefik compresses as before.
 
 ## Freshness
 
