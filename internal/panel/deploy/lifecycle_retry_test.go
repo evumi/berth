@@ -228,11 +228,8 @@ func TestGracefulShutdownQueuesRestartRetry(t *testing.T) {
 		if m.GetHealth() != nil && !once {
 			once = true
 			close(inHealth)
-			e.o.mu.Lock()
-			rctx := e.o.runCtx
-			e.o.mu.Unlock()
-			<-rctx.Done()
-			return nil, rctx.Err(), true
+			<-e.o.runCtx.Done()
+			return nil, e.o.runCtx.Err(), true
 		}
 		return nil, nil, false
 	})

@@ -107,12 +107,9 @@ func (o *Orchestrator) MigrateService(ctx context.Context, orgID, serviceID, env
 		}
 		return nil, err
 	}
-	o.mu.Lock()
-	base := o.runCtx
-	o.mu.Unlock()
 	out := *m
 	o.bg.Add(1)
-	go o.runMigration(base, m)
+	go o.runMigration(o.runCtx, m)
 	return &out, nil
 }
 

@@ -77,13 +77,10 @@ func (o *Orchestrator) scheduleRecoveryOf(inst core.Instance, nodeID, containerI
 	if r.cancel != nil || r.stopped || r.exhausted {
 		return
 	}
-	o.mu.Lock()
-	parent := o.runCtx
-	o.mu.Unlock()
-	if parent.Err() != nil {
+	if o.runCtx.Err() != nil {
 		return // shutting down; the next Hello reports the container again
 	}
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(o.runCtx)
 	r.gen++
 	r.cancel = cancel
 	gen := r.gen

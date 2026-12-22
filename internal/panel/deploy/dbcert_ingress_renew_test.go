@@ -21,7 +21,7 @@ func (r *trigReadiness) Trigger() { r.n++ }
 // ingress manager is asked to push the new one.
 func TestOnDBCertificateTriggersIngress(t *testing.T) {
 	e := newTestEnv(t, 2)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	box, err := secrets.New(make([]byte, 32), nil)
 	if err != nil {

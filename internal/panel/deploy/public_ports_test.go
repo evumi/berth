@@ -52,9 +52,9 @@ func TestDeployDirectTCPAndUDPBackgroundService(t *testing.T) {
 	}
 
 	var dnsCount atomic.Int32
-	e.o.SetExternalTLSDependencies(nil, nil, "apps.example.com", nil)
-	e.o.SetPublicPortHooks(PublicPortHooks{
-		DNSChanged: func() { dnsCount.Add(1) },
+	e.configure(func(o *Orchestrator) {
+		o.SetExternalTLSDependencies(nil, nil, "apps.example.com", nil)
+		o.SetPublicPortHooks(PublicPortHooks{DNSChanged: func() { dnsCount.Add(1) }})
 	})
 
 	d := e.queue("svc_mc", nil)
@@ -137,12 +137,10 @@ func TestDeployForwardedMultiReplicaExtraPortsAndSync(t *testing.T) {
 	}
 
 	var syncs atomic.Int32
-	e.o.SetPublicPortHooks(PublicPortHooks{
-		SyncPublicTCP: func(context.Context) error {
-			syncs.Add(1)
-			return nil
-		},
+	e.configure(func(o *Orchestrator) {
+		o.SetPublicPortHooks(PublicPortHooks{SyncPublicTCP: func(context.Context) error { syncs.Add(1); return nil }})
 	})
+	syncs.Store(0) // the start synced too
 
 	d := e.queue("svc_mqtt", nil)
 	e.wait(d.ID, core.DeployLive)
@@ -279,10 +277,12 @@ func TestPublicPortsReviewRegressions(t *testing.T) {
 	os := e.st.Org(e.org)
 
 	var syncs, dnsCalls atomic.Int32
-	e.o.SetExternalTLSDependencies(nil, nil, "apps.example.com", nil)
-	e.o.SetPublicPortHooks(PublicPortHooks{
-		SyncPublicTCP: func(context.Context) error { syncs.Add(1); return nil },
-		DNSChanged:    func() { dnsCalls.Add(1) },
+	e.configure(func(o *Orchestrator) {
+		o.SetExternalTLSDependencies(nil, nil, "apps.example.com", nil)
+		o.SetPublicPortHooks(PublicPortHooks{
+			SyncPublicTCP: func(context.Context) error { syncs.Add(1); return nil },
+			DNSChanged:    func() { dnsCalls.Add(1) },
+		})
 	})
 
 	// 1. P1-4: settleRoutes() and OnEvent("start" with moved addr) both call SyncPublicTCP.

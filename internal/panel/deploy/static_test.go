@@ -464,7 +464,6 @@ func TestStaticSiteDeploysOnIngressOnlyClusterAndSyncPrunesUnlisted(t *testing.T
 	if bytes.Contains(log, []byte("==> Build")) {
 		t.Fatalf("unexpected build: %s", log)
 	}
-	orch.runCtx = ctx
 	agents.onPrune = func(p *agentpb.PruneStaticBundles) {
 		if p.GetPruneUnlisted() {
 			pruneUnlistedSeen = true

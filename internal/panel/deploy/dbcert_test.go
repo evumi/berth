@@ -223,7 +223,7 @@ func platformProxySetup(t *testing.T, e *tenv, orgID, slug, svcID, dnsLabel, kin
 
 func TestOnDBCertificateRotatesAndPersists(t *testing.T) {
 	e := newTestEnv(t, 1)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	box, err := secrets.New(make([]byte, 32), nil)
 	if err != nil {
@@ -276,7 +276,7 @@ func TestOnDBCertificateRotatesAndPersists(t *testing.T) {
 // key of every platform-issuer proxy once a minute forever.
 func TestRetryDBCertBackoffSkipsAlreadyCurrentCertificate(t *testing.T) {
 	e := newTestEnv(t, 1)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	box, err := secrets.New(make([]byte, 32), nil)
 	if err != nil {
@@ -342,7 +342,7 @@ func TestRetryDBCertBackoffSkipsAlreadyCurrentCertificate(t *testing.T) {
 
 func TestOnDBCertificateBackoffOnFailure(t *testing.T) {
 	e := newTestEnv(t, 1)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	box, err := secrets.New(make([]byte, 32), nil)
 	if err != nil {
@@ -411,7 +411,7 @@ func TestOnDBCertificateBackoffOnFailure(t *testing.T) {
 
 func TestDBRecordsWanted(t *testing.T) {
 	e := newTestEnv(t, 1)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	if got, err := e.o.DBRecordsWanted(ctx); err != nil || len(got) != 0 {
 		t.Fatalf("nothing configured: got %v, err %v", got, err)
@@ -461,7 +461,7 @@ func TestDBRecordsWanted(t *testing.T) {
 // (AllLiveInstances orders by instance ID, which has nothing to do with which node is pinned).
 func TestDBRecordsWantedUsesPinnedNode(t *testing.T) {
 	e := newTestEnv(t, 3)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 
 	svc := newPlatformOrg(t, e, "org7", "zeta", "svc_pg7", "mydb7", "postgres")

@@ -2460,9 +2460,7 @@ func (r *run) drainAsync(insts []*core.Instance) {
 	r.mu.Lock()
 	r.draining = true // the journal entry stays until the drain is done (crash recovery)
 	r.mu.Unlock()
-	o.mu.Lock()
 	base := o.runCtx
-	o.mu.Unlock()
 	o.bg.Go(func() {
 		ctx := context.WithoutCancel(base)
 		r.event(ctx, "", fmt.Sprintf("Draining %d previous instance(s) for %ds.", len(insts), r.svc.DrainSecs))

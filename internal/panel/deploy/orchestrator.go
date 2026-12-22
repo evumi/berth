@@ -289,8 +289,12 @@ type Orchestrator struct {
 
 	kick chan struct{}
 
+	// runCtx ends with Run. Agents say hello before and while Run starts, so it exists from New on
+	// and is never replaced: what a hello starts then stops with the panel too.
+	runCtx  context.Context
+	stopRun context.CancelFunc
+
 	mu         sync.Mutex
-	runCtx     context.Context
 	active     map[string]*activeRun    // service|env -> the running deployment
 	held       map[string]int           // "svc|env", "svc|" or "|env": a stop is in progress, no run starts
 	pausing    map[string]bool          // service ids with a pause, a resume or a paused sweep in progress
@@ -356,7 +360,9 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("deploy journal: %w", err)
 	}
+	runCtx, stopRun := context.WithCancel(context.Background())
 	return &Orchestrator{
+		runCtx: runCtx, stopRun: stopRun,
 		cfg: cfg, store: d.Store, agents: d.Agents, placer: d.Placer, router: d.Router,
 		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, logCap: d.LogLimit,
 		staticStore: d.StaticStore, staticTransfer: d.StaticTransfer, staticIngress: d.StaticIngress, staticQuota: d.StaticQuota, staticCaps: d.StaticCaps,
@@ -367,7 +373,6 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		kept: map[string]keptInst{}, runs: map[string]*run{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
 		recoveries:    map[string]*recovery{},
-		runCtx:        context.Background(),
 	}, nil
 }
 
@@ -403,9 +408,8 @@ func (o *Orchestrator) RefreshRoutes(ctx context.Context) error {
 func (o *Orchestrator) Loaded() <-chan struct{} { return o.loaded }
 
 func (o *Orchestrator) Run(ctx context.Context) error {
-	o.mu.Lock()
-	o.runCtx = ctx
-	o.mu.Unlock()
+	defer context.AfterFunc(ctx, o.stopRun)()
+	ctx = o.runCtx // not the caller's: a run that sees its context end must see shuttingDown too
 	defer o.stopFailovers()
 	for ctx.Err() == nil {
 		if err := o.RecoverNodeOffline(ctx); err != nil {
@@ -817,10 +821,7 @@ func (o *Orchestrator) stopRunsN(ctx context.Context, hold string, cause error) 
 }
 
 func (o *Orchestrator) shuttingDown() bool {
-	o.mu.Lock()
-	c := o.runCtx
-	o.mu.Unlock()
-	return c != nil && c.Err() != nil
+	return o.runCtx != nil && o.runCtx.Err() != nil
 }
 
 // ---------- waiting for route confirmations ----------

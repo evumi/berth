@@ -139,6 +139,7 @@ func TestTLSProxyFiles(t *testing.T) {
 
 func TestExternalTLSCapabilityAndMaterial(t *testing.T) {
 	e := newTestEnv(t, 1)
+	e.stop()
 	svc := dbService(e, "svc_pg")
 	box, err := secrets.New(make([]byte, 32), nil)
 	if err != nil {
