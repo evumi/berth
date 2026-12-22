@@ -705,12 +705,22 @@ func (s *systemStore) NodeMetrics(ctx context.Context, nodeID string, since time
 	return s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics WHERE node_id = ? AND at >= ? ORDER BY at`, nodeID, ts(since))
 }
 
-func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
-	pts, err := s.queryNodeMetrics(ctx, `SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
+// latestNodeMetricsQuery seeks the primary key (node_id, at) once per node instead of grouping
+// every retained minute. The telemetry store reads its own table the same way.
+const latestNodeMetricsQuery = `WITH RECURSIVE seen(nid) AS (
+		SELECT MIN(node_id) FROM node_metrics
+		UNION ALL
+		SELECT (SELECT MIN(node_id) FROM node_metrics WHERE node_id > nid) FROM seen WHERE nid IS NOT NULL
+	)
+	SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
 		m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb
-		FROM node_metrics m
-		JOIN (SELECT node_id, MAX(at) AS max_at FROM node_metrics WHERE at >= ? GROUP BY node_id) latest
-		ON m.node_id = latest.node_id AND m.at = latest.max_at`, ts(since))
+	FROM seen
+	JOIN node_metrics m ON m.node_id = seen.nid
+		AND m.at = (SELECT MAX(at) FROM node_metrics WHERE node_id = seen.nid AND at >= ?)
+	WHERE seen.nid IS NOT NULL`
+
+func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
+	pts, err := s.queryNodeMetrics(ctx, latestNodeMetricsQuery, ts(since))
 	if err != nil {
 		return nil, err
 	}
