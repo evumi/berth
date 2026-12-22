@@ -287,6 +287,8 @@ type BuildOpts struct {
 	AllowCordoned bool
 	// Preview requires an explicit capability from the live agent connection.
 	Preview bool
+	// InFlight is how many builds the caller already has under way on each node.
+	InFlight map[string]int
 }
 
 // PreviewBuildIsolation fails closed when the connection provider lacks the capability.
@@ -295,8 +297,8 @@ func (s *Scheduler) PreviewBuildIsolation(nodeID string) bool {
 	return ok && u.PreviewBuildIsolation(nodeID)
 }
 
-// BuildNode picks a builder first, then avoids low-disk nodes, then picks the online node with
-// the most free memory.
+// BuildNode picks a builder first, then avoids low-disk nodes, then prefers a cheaper node, then
+// one with fewer builds under way, then the one with the most free memory.
 func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, error) {
 	nodes, err := s.nodes.ListNodes(ctx)
 	if err != nil {
@@ -346,6 +348,9 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		}
 		if a.Node.CostTier != b.Node.CostTier {
 			return a.Node.CostTier < b.Node.CostTier
+		}
+		if x, y := opts.InFlight[a.Node.ID], opts.InFlight[b.Node.ID]; x != y {
+			return x < y
 		}
 		if a.FreeMB != b.FreeMB {
 			return a.FreeMB > b.FreeMB

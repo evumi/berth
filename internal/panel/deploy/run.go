@@ -635,7 +635,9 @@ func commitSuffix(sha string) string {
 }
 
 func (r *run) build(ctx context.Context) (retErr error) {
-	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
+	opts := scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview}
+	node, done, err := r.o.builds.pick(ctx, r.o.placer, opts)
+	defer func() { done() }()
 	var releaseBuilder func(string)
 	if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && !(len(r.svc.Volumes) > 0 && r.o.reg == nil) {
 		builderRegion := ""
@@ -646,7 +648,7 @@ func (r *run) build(ctx context.Context) (retErr error) {
 		rel, scaleErr := r.o.machineScaler.EnsureBuilder(ctx, r.dep.OrgID, r.dep.ID, r.o.reg == nil, builderRegion)
 		if scaleErr == nil {
 			releaseBuilder = rel
-			node, err = r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
+			node, done, err = r.o.builds.pick(ctx, r.o.placer, opts)
 		} else {
 			r.o.log.Warn("elastic builder scale-up failed", "deployment", r.dep.ID, "err", scaleErr)
 		}
@@ -678,7 +680,8 @@ func (r *run) build(ctx context.Context) (retErr error) {
 			if n.Status != core.NodeOnline || !n.Worker {
 				return fmt.Errorf("the service's volumes are on node %s, which is offline or not a worker; restore it before deploying", nodeName(*n))
 			}
-			node, err = *n, nil
+			done()
+			node, done, err = *n, r.o.builds.add(n.ID), nil
 		}
 	}
 	if err != nil {

@@ -254,10 +254,11 @@ func (r *run) buildStatic(ctx context.Context) (*core.StaticBundle, string, erro
 			return nil, "", err
 		}
 	}
-	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: false, Preview: r.env.Kind == core.EnvPreview})
+	node, done, err := r.o.builds.pick(ctx, r.o.placer, scheduler.BuildOpts{NeedWorker: false, Preview: r.env.Kind == core.EnvPreview})
 	if err != nil {
 		return nil, "", fmt.Errorf("no node is available to build on: %w", err)
 	}
+	defer done()
 	if !r.o.supportsStaticBuild(node.ID) {
 		return nil, "", fmt.Errorf("static site build refused on node %s: upgrade its agent to support static builds", nodeName(node))
 	}

@@ -313,6 +313,7 @@ type Orchestrator struct {
 	kept       map[string]keptInst // old instance id -> kept running until routes are confirmed
 	runs       map[string]*run     // deployment id -> run in progress (address updates)
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
+	builds     builds              // builds under way per node (builders.go)
 	wg         sync.WaitGroup      // deployment workers
 	bg         bgGroup             // drains, route syncs
 	// settle: a route sync after finished runs is in flight (settleRoutes); settleAgain: one
