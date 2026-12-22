@@ -123,8 +123,6 @@ import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 // Re-exported for the console's pages, which import them together with the role checks.
 export { useEffectiveProjectRole, useHasOrgFeatureFlag, useMe, useOrgFeatureFlags, useOrgMembership, useOrgRole } from './session'
-// alerts.tsx still takes it from here.
-export { toastError } from './toast-error'
 export {
   can,
   canAccessSandboxes,

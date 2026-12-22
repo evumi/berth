@@ -34,10 +34,10 @@ import {
   canManageAnyMonitorsOrSilences,
   canManageMonitorsOrSilences,
   effectiveProjectRoleFor,
-  toastError,
   useOrgMembership,
   useOrgRole,
 } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { ErrorState, Segmented } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { ListSkeleton } from '@/components/loading-skeleton'
