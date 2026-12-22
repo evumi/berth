@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -24,6 +25,9 @@ const (
 	MaxKeyBytes   = 512
 	MaxValueBytes = 1 << 20
 )
+
+// maxExecCommands is what the agent accepts in one ValkeyExec (valkey.MaxCommands).
+const maxExecCommands = 1024
 
 var (
 	errKeyNotFound = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such key"}
@@ -181,9 +185,14 @@ func (m *Manager) KVList(ctx context.Context, orgID, projectID, envID, region, p
 			&agentpb.ValkeyCommand{Args: [][]byte{[]byte("MEMORY"), []byte("USAGE"), k, []byte("SAMPLES"), []byte("0")}},
 			&agentpb.ValkeyCommand{Args: [][]byte{[]byte("PTTL"), k}})
 	}
-	rs, err := m.execRaw(ctx, t, req)
-	if err != nil {
-		return nil, err
+	// SCAN's COUNT is a hint: one page can hold more keys than one ValkeyExec may describe.
+	var rs []*agentpb.ValkeyReply
+	for cmds := range slices.Chunk(req.Commands, maxExecCommands/3*3) {
+		part, err := m.execRaw(ctx, t, &agentpb.ValkeyExec{ContainerId: t.containerID, Commands: cmds})
+		if err != nil {
+			return nil, err
+		}
+		rs = append(rs, part...)
 	}
 	for i, k := range keys {
 		typ := string(rs[3*i].GetStr())
