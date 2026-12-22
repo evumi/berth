@@ -58,6 +58,8 @@ local function ready(b, id, now, ret)
 end
 local function dead(b, id, now, reason, ret)
   local m = b .. "m:" .. id
+  -- the messages of older entries have expired
+  redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)
   redis.call("ZADD", b .. "dlq", now, id)
   redis.call("HSET", m, "r", reason, "x", now)
   redis.call("PEXPIRE", m, ret)

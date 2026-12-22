@@ -422,7 +422,8 @@ func ReadStats(ctx context.Context, ex Execer, d Def, now time.Time) (*Stats, []
 		{[]byte("XLEN"), []byte(b + "ready")},
 		{[]byte("ZCARD"), []byte(b + "inflight")},
 		{[]byte("ZCARD"), []byte(b + "delayed")},
-		{[]byte("ZCARD"), []byte(b + "dlq")},
+		// Entries older than the retention have no message left.
+		{[]byte("ZCOUNT"), []byte(b + "dlq"), []byte("(" + ms(now.Add(-d.retention()))), []byte("+inf")},
 	}
 	cur := now.UnixMilli() / 60000
 	for i := int64(59); i >= 0; i-- {

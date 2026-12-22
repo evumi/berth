@@ -449,3 +449,43 @@ func TestBatchOverQuota(t *testing.T) {
 		t.Fatalf("wholly over the limit: %v", err)
 	}
 }
+
+// A dead letter whose message expired with the retention is neither counted nor kept.
+func TestExpiredDeadLetters(t *testing.T) {
+	admin := testValkey(t)
+	c, env := envUser(t, admin)
+	d := Def{Env: env, Name: "q", MaxAttempts: 1, Retention: time.Hour}
+	ctx := context.Background()
+	now := time.Now()
+	die := func(at time.Time) {
+		t.Helper()
+		if _, _, err := Publish(ctx, c, d, New{ID: NewID(), Sealed: []byte("x")}, at, 0); err != nil {
+			t.Fatal(err)
+		}
+		cl, err := Claim(ctx, c, d, at, 1, time.Minute, 0, 0, "n")
+		if err != nil || len(cl) != 1 {
+			t.Fatalf("claim: %v %v", cl, err)
+		}
+		if _, dead, err := Fail(ctx, c, d, at, Outcome{Result: "failed"}, -1, cl[0].Lease()); err != nil || dead != 1 {
+			t.Fatalf("fail: %d %v", dead, err)
+		}
+	}
+	dead := func(at time.Time) int64 {
+		t.Helper()
+		st, _, err := ReadStats(ctx, c, d, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Dead
+	}
+	// The stream is trimmed against the server's clock, so the older death is in the past.
+	die(now.Add(-d.Retention - time.Second))
+	if n := dead(now); n != 0 {
+		t.Fatalf("%d dead letters counted after they expired", n)
+	}
+	die(now)
+	r, err := one(ctx, c, [][]byte{[]byte("ZCARD"), []byte(d.Base() + "dlq")})
+	if err != nil || r.GetInt() != 1 || dead(now) != 1 {
+		t.Fatalf("dead letter set holds %d entries: %v", r.GetInt(), err)
+	}
+}
