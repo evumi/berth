@@ -52,6 +52,9 @@ var (
 // forward holds a socket and a goroutine, and the host resolvers see them all.
 const maxPooledInflight = 2048
 
+// tcpWriteTimeout bounds one answer written to a TCP client; a variable only for tests.
+var tcpWriteTimeout = 2 * time.Second
+
 // SearchDomain sends libc/c-ares lookups to the agent before Docker can answer
 // a retired proxy's network alias with its 600-second TTL.
 const SearchDomain = "agent.berth.internal"
@@ -658,8 +661,10 @@ func (l *limitListener) Accept() (net.Conn, error) {
 	}
 }
 
-// limitConn releases its slot on Close and never lets a read deadline extend past
-// the per-connection limit, which the dns server would otherwise renew per query.
+// limitConn releases its slot on Close and never lets a read or write deadline extend past
+// the per-connection limit, which the dns server would otherwise renew per query. The server
+// sets no write deadline of its own, so a client that sends queries and never reads the
+// answers would block the handler in Write, out of reach of the read deadline, and keep the slot.
 type limitConn struct {
 	net.Conn
 	once     sync.Once
@@ -682,11 +687,27 @@ func (c *limitConn) clamp(t time.Time) time.Time {
 
 func (c *limitConn) SetReadDeadline(t time.Time) error { return c.Conn.SetReadDeadline(c.clamp(t)) }
 
+func (c *limitConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(c.clamp(t)) }
+
 func (c *limitConn) SetDeadline(t time.Time) error {
-	if err := c.Conn.SetWriteDeadline(t); err != nil {
+	if err := c.SetWriteDeadline(t); err != nil {
 		return err
 	}
 	return c.SetReadDeadline(t)
+}
+
+// Write gives one answer tcpWriteTimeout to leave. A failed write may have left half a message
+// on the stream and the server would only try the next query, so the connection ends there.
+func (c *limitConn) Write(p []byte) (int, error) {
+	err := c.SetWriteDeadline(time.Now().Add(tcpWriteTimeout))
+	n := 0
+	if err == nil {
+		n, err = c.Conn.Write(p)
+	}
+	if err != nil {
+		_ = c.Close()
+	}
+	return n, err
 }
 
 // hostPort53 formats a resolver address for forwarding.

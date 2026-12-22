@@ -2625,7 +2625,9 @@ that is taken is not rechecked.
   inside the node's pool (512, or 64 per applied environment if that is more, up to 2048), so
   one tenant flooding its gateway cannot starve the others. The listener knows its network,
   not the organization that owns it, so the pool grows with the number of networks rather than
-  being shared out per organization.
+  being shared out per organization. A TCP query connection lives at most 10 s and each
+  answer has 2 s to leave, so a client that sends queries and never reads cannot hold one of
+  the 64 connection slots; a failed write ends the connection.
   Host resolver options retain their non-`ndots` values, then use `ndots:15` so both short and
   dotted service names search the agent first. Resolver-relative diagnostics use `nslookup db`.
   An explicit absolute DNS query such as `db.` bypasses search and can be sent directly to the
