@@ -7686,7 +7686,8 @@ protobuf imports:
      allowlist checks and per-IP/per-host rate limiting (`internal/agent/edge/otel_rum.go`).
   2. `berth-otel` aggregates 1-minute RED buckets (40-bucket log latency histogram, 200 ops/min
      cap overflowing to `__other__`) and smart-retains traces (100% errors & slow ≥
-     `slow_threshold_ms`, default `10%` fast normal, max 64 spans/trace), drained every 5 s via
+     `slow_threshold_ms`, default `10%` fast normal, max 64 spans/trace; at most 2048 traces and, in memory, a quarter of the process memory limit —
+     32 MiB without one — evicting normal, then slow, then error traces), drained every 5 s via
      compressed `AgentMessage.otel_batch` (`OtelTelemetryBatch`, ≤ 512 KiB compressed) with
      `OtelBatchAck` (`throttle_ms` backpressure, 8 MiB RAM queue, 4 MiB `otel-state.json` spool,
      `+5m` / `-retention_days` clock-skew guard, cross-node W3C `trace_id` stitching).

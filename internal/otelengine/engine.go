@@ -964,7 +964,8 @@ func truncateUTF8(s string, maxBytes int) string {
 	for i > 0 && !utf8.RuneStart(s[i]) {
 		i--
 	}
-	return s[:i]
+	// A slice would keep the whole original alive for as long as the span is retained.
+	return strings.Clone(s[:i])
 }
 
 func isPythonTraceback(s string) bool {
@@ -983,7 +984,7 @@ func truncateTailUTF8(s string, maxBytes int) string {
 	for i < len(s) && !utf8.RuneStart(s[i]) {
 		i++
 	}
-	return s[i:]
+	return strings.Clone(s[i:])
 }
 
 // truncateStacktraceUTF8 preserves the tail for Python tracebacks (where innermost raising frames

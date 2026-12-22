@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,8 @@ const (
 	defaultNormalRatio          = 0.1
 	maxEventClockFuture         = 5 * time.Minute
 	maxEventClockPast           = 90 * 24 * time.Hour
+	// Without a memory limit to take a share of.
+	defaultRetainedTraceBytes = 32 << 20
 )
 
 type redKey struct {
@@ -65,7 +68,8 @@ type retainedTrace struct {
 	isError   bool
 	isSlow    bool
 	prio      int // 0=normal, 1=slow, 2=error
-	approxSz  int
+	approxSz  int // size on the uplink, for Drain
+	heapSz    int // size in memory, for the retention budget
 	updatedAt int64
 	prev      *retainedTrace // toward head (newer)
 	next      *retainedTrace // toward tail (older)
@@ -90,6 +94,9 @@ type aggregator struct {
 	traceHead [3]*retainedTrace
 	traceTail [3]*retainedTrace
 	svcLive   map[string]*svcLiveness
+	// retainedBytes is the heap held by linked traces; maxRetainedBytes bounds it.
+	retainedBytes    int
+	maxRetainedBytes int
 
 	dropped atomic.Uint64
 }
@@ -102,7 +109,17 @@ func newAggregator(now func() time.Time) *aggregator {
 		redSvcCount: map[redSvcBucket]int{},
 		traces:      map[traceKey]*retainedTrace{},
 		svcLive:     map[string]*svcLiveness{},
+
+		maxRetainedBytes: retainedTraceBudget(debug.SetMemoryLimit(-1)),
 	}
+}
+
+// retainedTraceBudget leaves most of the process's memory to ingest and egress.
+func retainedTraceBudget(memoryLimit int64) int {
+	if memoryLimit <= 0 || memoryLimit == math.MaxInt64 {
+		return defaultRetainedTraceBytes
+	}
+	return int(memoryLimit / 4)
 }
 
 func (a *aggregator) Dropped() uint64 {
@@ -343,6 +360,7 @@ func (a *aggregator) linkTraceFrontLocked(rt *retainedTrace, prio int) {
 		a.traceTail[prio] = rt
 	}
 	a.traceHead[prio] = rt
+	a.retainedBytes += rt.heapSz
 }
 
 func (a *aggregator) unlinkTraceLocked(rt *retainedTrace) {
@@ -359,6 +377,7 @@ func (a *aggregator) unlinkTraceLocked(rt *retainedTrace) {
 	}
 	rt.prev = nil
 	rt.next = nil
+	a.retainedBytes -= rt.heapSz
 }
 
 func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []parsedSpan, slowThresholdUS int64, normalRatio float64) {
@@ -509,11 +528,16 @@ func (a *aggregator) retainTraceAt(id verifiedIdentity, traceID string, spans []
 				existing.bundle.HTTPStatus = root.httpStatus
 			}
 		}
+		a.unlinkTraceLocked(existing) // before its size changes
 		existing.bundle.Spans = trimSpans(merged, maxSpansPerTrace)
 		existing.approxSz = estimateTraceBytes(&existing.bundle)
+		existing.heapSz = retainedTraceBytes(&existing.bundle)
 		existing.updatedAt = nowNS
-		a.unlinkTraceLocked(existing)
-		a.linkTraceFrontLocked(existing, tracePriority(existing.isError, existing.isSlow))
+		prio := tracePriority(existing.isError, existing.isSlow)
+		a.linkTraceFrontLocked(existing, prio)
+		// The grown trace is the newest of its priority, so it is the last to go.
+		for a.retainedBytes > a.maxRetainedBytes && a.evictOneTraceLocked(existing.isError, existing.isSlow) {
+		}
 		return
 	}
 
@@ -562,7 +586,14 @@ func (a *aggregator) retainTraceAt(id verifiedIdentity, traceID string, spans []
 		isError:   anyError || anyException,
 		isSlow:    isSlow,
 		approxSz:  estimateTraceBytes(&bundle),
+		heapSz:    retainedTraceBytes(&bundle),
 		updatedAt: nowNS,
+	}
+	for a.retainedBytes+rt.heapSz > a.maxRetainedBytes {
+		if !a.evictOneTraceLocked(rt.isError, rt.isSlow) {
+			a.dropped.Add(1)
+			return
+		}
 	}
 	a.traces[tk] = rt
 	a.linkTraceFrontLocked(rt, tracePriority(rt.isError, rt.isSlow))
@@ -1460,6 +1491,36 @@ func estimateTraceBytes(tb *otelwire.TraceBundle) int {
 			for k, v := range ev.Attributes {
 				sz += len(k) + len(v) + 6
 			}
+		}
+	}
+	return sz
+}
+
+// retainedTraceBytes estimates the heap behind a retained trace. Unlike the uplink size it
+// counts struct, slice and map overhead, which dominates spans with many short attributes.
+func retainedTraceBytes(tb *otelwire.TraceBundle) int {
+	const (
+		traceOverhead = 1024
+		spanOverhead  = 448
+		eventOverhead = 96
+		mapOverhead   = 64
+		entryOverhead = 80
+	)
+	attrs := func(m map[string]string) int {
+		if m == nil {
+			return 0
+		}
+		n := mapOverhead
+		for k, v := range m {
+			n += entryOverhead + len(k) + len(v)
+		}
+		return n
+	}
+	sz := traceOverhead + len(tb.RootSpanName) + len(tb.HTTPRoute) + len(tb.ErrorMessage)
+	for _, s := range tb.Spans {
+		sz += spanOverhead + len(s.Name) + len(s.StatusMessage) + attrs(s.Attributes)
+		for _, ev := range s.Events {
+			sz += eventOverhead + len(ev.Name) + attrs(ev.Attributes)
 		}
 	}
 	return sz
