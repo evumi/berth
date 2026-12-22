@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { HeadContent, Link, Outlet, Scripts, createRootRouteWithContext } from '@tanstack/react-router'
+import { HeadContent, Link, Outlet, Scripts, createRootRouteWithContext, useHydrated } from '@tanstack/react-router'
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
 import appCss from '@/styles.css?url'
 import 'skullet/styles.css'
@@ -7,7 +7,7 @@ import { LoadingProvider } from '@/components/loading'
 import { themeBootScript } from '@/lib/theme'
 import { useInputModality } from '@/lib/input-modality'
 import { sidebarBootScript } from '@/lib/sidebar'
-import { homeBootScript } from '@/components/landing/skeleton'
+import { RoutePending, homeBootScript } from '@/components/landing/skeleton'
 import { langBootScript } from '@/lib/lang-boot'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
@@ -87,9 +87,12 @@ function RootDocument({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext()
+  // Every hard load hydrates the one shell prerendered for "/". Whatever page the address names,
+  // the first render has to repeat that shell, or React drops it and starts over.
+  const hydrated = useHydrated()
   return (
     <QueryClientProvider client={queryClient}>
-      <Outlet />
+      {hydrated ? <Outlet /> : <RoutePending />}
       <Toaster />
       <ServerWarnings />
     </QueryClientProvider>
