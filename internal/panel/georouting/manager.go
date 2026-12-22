@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +28,12 @@ const sendConcurrency = 8
 // routeRetryEvery is the earliest the manager asks again for a route push that failed for the
 // same desired state: the refresher already retries with its own backoff in between.
 const routeRetryEvery = time.Minute
+
+// maxGeoBytes bounds the geo profiles one route push carries. Every host repeats the full
+// rule list (up to 48 KiB), so enough opted-in domains would push a message past the 16 MiB
+// limit of the control stream, which ends it for every ingress node. A quarter of the limit
+// leaves the rest of the push its room.
+const maxGeoBytes = 4 << 20
 
 type Agents interface {
 	Connected(string) bool
@@ -94,6 +102,7 @@ type Manager struct {
 	// state sooner would push every route to every healthy node again.
 	routeFailedKey string
 	routeFailedAt  time.Time
+	geoDropped     int // hosts left without geo routing by the size budget, for the log
 }
 type desiredSig struct {
 	enabled  bool
@@ -494,6 +503,7 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 	svcs := map[[2]string]*core.Service{}
 	envs := map[[2]string]*core.Environment{}
 	policies := map[[2]string]*core.ServiceGeoRouting{}
+	var geoHosts []string
 	for _, d := range ds {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
@@ -548,9 +558,35 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		if !enabled {
 			continue
 		}
-		h := out.Hosts[d.ID]
-		h.Geo = &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, DefaultNodeAuto: v.Settings.DefaultNodeAuto, Rules: v.Settings.Rules, ClientIP: ip}
-		out.Hosts[d.ID] = h
+		geoHosts = append(geoHosts, d.ID)
+	}
+	profile := &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, DefaultNodeAuto: v.Settings.DefaultNodeAuto, Rules: v.Settings.Rules, ClientIP: ip}
+	b, _ := json.Marshal(profile)
+	// Hosts beyond the budget are served without geo routing; the same ones every time (by id),
+	// so a push does not move geo routing from one tenant's domain to another's.
+	if limit := maxGeoBytes / max(len(b), 1); len(geoHosts) > limit {
+		slices.Sort(geoHosts)
+		m.warnGeoDropped(len(geoHosts)-limit, limit, len(b))
+		geoHosts = geoHosts[:limit]
+	} else {
+		m.warnGeoDropped(0, limit, len(b))
+	}
+	for _, id := range geoHosts {
+		h := out.Hosts[id]
+		h.Geo = profile
+		out.Hosts[id] = h
 	}
 	return out, nil
+}
+
+// warnGeoDropped logs when the number of hosts left without geo routing changes.
+func (m *Manager) warnGeoDropped(dropped, limit, profileBytes int) {
+	m.mu.Lock()
+	changed := m.geoDropped != dropped
+	m.geoDropped = dropped
+	m.mu.Unlock()
+	if changed && dropped > 0 {
+		slog.Warn("geo routing: too many domains opted in for one route push; the rest are served without it",
+			"served", limit, "without", dropped, "profile_bytes", profileBytes, "budget_bytes", maxGeoBytes)
+	}
 }
