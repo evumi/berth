@@ -27,6 +27,12 @@ import (
 const maxOutput = 512 << 10
 const limit = 50
 
+// redisElementCost is charged per reply element: a stream of one-character fields costs about
+// 200 bytes per field once decoded and re-encoded, far more than its payload.
+const redisElementCost = 128
+
+const browseTooLargeMsg = "result exceeds 512 KiB; select a smaller table or key"
+
 type Result struct {
 	Columns []string   `json:"columns"`
 	Rows    [][]string `json:"rows"`
@@ -90,6 +96,9 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	if ctx.Err() != nil {
 		return nil, errors.New("database browsing timed out after 10 seconds")
 	}
+	if errors.Is(err, valkey.ErrTooLarge) {
+		return nil, errors.New(browseTooLargeMsg)
+	}
 	if err != nil {
 		return nil, errors.New("database browsing failed; check engine availability and permissions")
 	}
@@ -103,7 +112,7 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	}
 	raw, err := json.Marshal(out)
 	if err != nil || len(raw) > maxOutput {
-		return nil, errors.New("result exceeds 512 KiB; select a smaller table or key")
+		return nil, errors.New(browseTooLargeMsg)
 	}
 	return &agentpb.DatabaseBrowseResult{Json: raw}, nil
 }
@@ -315,7 +324,7 @@ func (r *Runner) redis(ctx context.Context, q *agentpb.DatabaseBrowse, c contain
 		for _, s := range args {
 			c.Args = append(c.Args, []byte(s))
 		}
-		res, e := valkey.Run(ctx, addr, "", env["REDIS_PASSWORD"], []*agentpb.ValkeyCommand{c})
+		res, e := valkey.RunCounted(ctx, addr, "", env["REDIS_PASSWORD"], []*agentpb.ValkeyCommand{c}, redisElementCost)
 		if e != nil {
 			return nil, e
 		}
