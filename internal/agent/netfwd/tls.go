@@ -94,11 +94,15 @@ func (t *tlsState) set(s RouteSpec) error {
 		t.config = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			NextProtos: pgALPN(t.postgres),
+			// The first step after a complete ClientHello: before the key exchange, and the only
+			// one that a resumed session goes through as well.
+			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+				return nil, takeSlot(h)
+			},
 			GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				if s, ok := h.Conn.(*slotConn); ok {
-					if err := s.acquire(h.Context()); err != nil {
-						return nil, err
-					}
+				// Asking the client for another key share gave the slot back.
+				if err := takeSlot(h); err != nil {
+					return nil, err
 				}
 				if c := t.cert.Load(); c != nil {
 					return c, nil
@@ -135,10 +139,20 @@ type slotConn struct {
 	held  atomic.Bool
 }
 
-// acquire is the tls.Config.GetCertificate step: the ClientHello is complete and the key
-// exchange and signature come next. A slot taken any earlier would be held for as long as a
-// client cared to stay silent, and a few of them would shut out every TLS port of the node.
+func takeSlot(h *tls.ClientHelloInfo) error {
+	if s, ok := h.Conn.(*slotConn); ok {
+		return s.acquire(h.Context())
+	}
+	return nil
+}
+
+// acquire is called once the ClientHello is complete. A slot taken any earlier would be held for
+// as long as a client cared to stay silent, and a few of them would shut out every TLS port of
+// the node.
 func (c *slotConn) acquire(ctx context.Context) error {
+	if c.held.Load() {
+		return nil
+	}
 	select {
 	case c.slots <- struct{}{}:
 		c.held.Store(true)

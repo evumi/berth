@@ -1,6 +1,7 @@
 package netfwd
 
 import (
+	"crypto/tls"
 	"net"
 	"net/netip"
 	"testing"
@@ -51,4 +52,42 @@ func TestTLSSilentClientsDoNotHoldHandshakeSlots(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the handshake waited behind clients that never sent theirs")
 	}
+}
+
+// A resumed session skips the certificate but not the key exchange.
+func TestTLSResumedHandshakeTakesASlot(t *testing.T) {
+	m0 := newFakeRedis(t, "master", "")
+	f := New(Config{Timing: fast, MaxHandshakes: 1})
+	defer f.Close()
+	l := freeAddr(t)
+	c, k, pool := testCert(t, "one")
+	if err := f.Apply([]RouteSpec{{Key: "k", Listen: l, Backends: []netip.AddrPort{m0.addr()}, TLS: &TLSSpec{CertPEM: c, KeyPEM: k}}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", ClientSessionCache: tls.NewLRUClientSessionCache(1)}
+	dial := func() *tls.Conn {
+		t.Helper()
+		tc, err := tls.Dial("tcp", l.String(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { tc.Close() })
+		if err := echo(t, tc, "in"); err != nil { // reads the session ticket along the way
+			t.Fatal(err)
+		}
+		return tc
+	}
+	dial()
+	f.handshakes <- struct{}{}
+	free := time.AfterFunc(150*time.Millisecond, func() { <-f.handshakes })
+	defer free.Stop()
+	start := time.Now()
+	resumed := dial()
+	if !resumed.ConnectionState().DidResume {
+		t.Fatal("the second session was not resumed")
+	}
+	if waited := time.Since(start); waited < 150*time.Millisecond {
+		t.Fatalf("the resumed handshake did not wait for a slot (%v)", waited)
+	}
+	waitFor(t, "the slots to come back", time.Second, func() bool { return len(f.handshakes) == 0 })
 }
