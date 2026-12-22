@@ -1120,7 +1120,9 @@ A service can bring files and its own entrypoint, so apps that are configured on
   Orders per sync: the panel's own names first, then renewals (soonest expiry first), then
   first issuances one org at a time (round robin). Caps: 20 orders per hour overall, and at most
   half of that per org for first issuances (renewals are exempt), so one org adding many
-  domains cannot starve the others.
+  domains cannot starve the others. The certificates of a sync go to the nodes in one push after
+  its orders; when an order runs longer than 5 s (`certs.Config.SlowOrder`), those obtained so
+  far are pushed without waiting for it.
 - **Custom domain DNS** (`internal/panel/certs`: `domain_dns.go` checker, `dns_resolver.go`,
   `domain_proxy.go` prober, `domain_verify.go` verifier). Custom hostnames (every domain that
   does not use a platform certificate) follow a Vercel-style flow: the UI lists the records to
@@ -1870,7 +1872,8 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
 - **Schedulable** = worker, not cordoned, online. A cordoned node is still a placement candidate
   when listed in `only` (volume pin, external-access pin, an image that exists only there), so
   stateful services keep running on it until their data moves.
-- **Build node**: online, not cordoned, worker or builder; builders first, then most free memory.
+- **Build node**: online, not cordoned, worker or builder; builders first, then the node with
+  fewer builds of this panel under way (`BuildOpts.InFlight`), then most free memory.
   Without a registry the image stays on the build node, so only workers qualify
   (`BuildOpts.NeedWorker`). The queue's "no worker" check and offline failover also need a worker.
 - **Architecture**: Hello reports `GOARCH`. With a registry and one worker architecture that
@@ -5193,7 +5196,10 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   (like an instance), prepares it (network, pull) and runs the command as a RunJob of the new
   image (run id `pre_...`, timeout 30 min); its output goes into the deployment log prefixed
   `[predeploy] `. A non-zero exit, a timeout or a refused job fails the deployment and the old
-  version keeps serving untouched. Stateful services with volumes cannot have one.
+  version keeps serving untouched. Stateful services with volumes cannot have one. A wake from
+  scale to zero starts what already went live, so it runs the command again only when someone
+  changed a variable of the service or an organization variable that applies to it since;
+  resuming a paused service runs it.
 - **Teardown and leftovers**: a cancel (API, a deleted service via `Hooks.ServiceDeleting`, a
   closed or sleeping preview noticed by the run's 15 s watch) persists `cancel_requested` and
   sends `CancelJob{run_id, org_id}` to the original node. Recovery repeats a pending cancel;
@@ -7954,7 +7960,7 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
   - `dedicated_ci` requires `worker=false` and `ingress=false` (enforced on `PATCH /nodes/{node}`,
     `Enroll`, and `Scheduler.Schedulable`) so CI workloads with native Docker never share a host
     with production services.
-  - `BuildNode` sorts `CostTier` ascending before free memory, and `deploy.Orchestrator` hooks
+  - `BuildNode` sorts `CostTier` ascending before builds under way and free memory, and `deploy.Orchestrator` hooks
     `machines.BuilderScaler` to auto-provision an elastic builder or stateless worker when no
     online node exists. Builds on `ephemeral` nodes with a Panel Registry automatically attach
     org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`).
