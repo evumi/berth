@@ -59,7 +59,14 @@ func TestVMForUntrustedJobIsSingleUse(t *testing.T) {
 		end     func(*testing.T, env)
 		reusing bool
 	}{
-		{name: "trusted push still reuses", end: callback("completed"), reusing: true},
+		{name: "trusted push still reuses", end: func(t *testing.T, e env) {
+			ev := e.ev
+			ev.Action, ev.RunnerName = "in_progress", "berth-"+e.job.LeaseID
+			if err := e.rm.HandleWorkflowJob(e.ctx, e.org, ev); err != nil {
+				t.Fatal(err)
+			}
+			callback("completed")(t, e)
+		}, reusing: true},
 		{name: "fork success", origin: fork, end: completed("success")},
 		{name: "fork failure", origin: fork, end: completed("failure")},
 		{name: "fork cancelled on GitHub", origin: fork, end: completed("cancelled")},

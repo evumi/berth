@@ -551,6 +551,9 @@ func newSandboxTestEnv(t *testing.T, withManager bool) *sandboxTestEnv {
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	agent := newFakeSandboxAgent()
 	picker := &fakeSandboxPicker{node: core.Node{ID: "nod_sbx1", Name: "sbx-worker-1", Status: core.NodeOnline, Worker: true}}
+	if err := db.System().UpsertNode(context.Background(), &picker.node); err != nil {
+		t.Fatal(err)
+	}
 	routes := &fakeRoutes{}
 	rec := &recorder{}
 	oauthSvc, err := oauth.New(oauth.Config{

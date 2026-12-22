@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -520,11 +521,29 @@ func (c *SandboxClient) transferContext(ctx context.Context) (_ context.Context,
 		return ctx, nil, func() {}
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	timer := time.AfterFunc(c.timeout, func() { cancel(context.DeadlineExceeded) })
-	return ctx, func() { timer.Reset(c.timeout) }, func() {
+	var mu sync.Mutex
+	stopped := false
+	timer := time.AfterFunc(c.timeout, func() {
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
+		cancel(context.DeadlineExceeded)
+	})
+	moved = func() {
+		mu.Lock()
+		if !stopped {
+			timer.Reset(c.timeout)
+		}
+		mu.Unlock()
+	}
+	done = func() {
+		mu.Lock()
+		stopped = true
 		timer.Stop()
+		mu.Unlock()
 		cancel(nil)
 	}
+	return ctx, moved, done
 }
 
 // movingBody calls moved for every read that returns something.
@@ -774,15 +793,28 @@ func uploadStreamTo(ctx context.Context, hc *http.Client, baseURL, token, filePa
 	}
 	if moved != nil && req.Body != nil && req.Body != http.NoBody {
 		req.Body = movingBody{req.Body, moved} // after NewRequest, which reads the length off src
+		if origGetBody := req.GetBody; origGetBody != nil {
+			req.GetBody = func() (io.ReadCloser, error) {
+				b, gerr := origGetBody()
+				if gerr != nil || b == nil || b == http.NoBody {
+					return b, gerr
+				}
+				return movingBody{b, moved}, nil
+			}
+		}
 	}
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, transferError(ctx, err)
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	respBody := res.Body
+	if moved != nil {
+		respBody = movingBody{respBody, moved}
+	}
+	data, err := io.ReadAll(io.LimitReader(respBody, 1<<20))
 	if err != nil {
-		return nil, &Error{Code: "network", Message: err.Error(), Err: err}
+		return nil, transferError(ctx, err)
 	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return nil, responseError(res.StatusCode, data, res.Header)

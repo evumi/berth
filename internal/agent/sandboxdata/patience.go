@@ -11,26 +11,40 @@ import (
 
 // A streamed transfer holds one of the node's slots for as long as its client takes, and the
 // token that authorizes it can be valid for hours. The time spent waiting for the client is
-// therefore limited: a minute, and more for every byte that did move, at a rate any usable link
-// reaches. The sandbox's own work (unpacking, redacting) does not count.
+// therefore limited by a token bucket of size transferPatience, refilled for every byte that
+// moved at transferMinRate. Because credit is capped at transferPatience, a fast burst can never
+// buy hours of stall tolerance, while any steady link at or above transferMinRate can stream
+// indefinitely. The sandbox's own work (unpacking, redacting) does not count.
 var (
 	transferPatience = time.Minute
 	transferMinRate  = float64(8 << 10) // bytes per second
 )
 
 type patience struct {
-	waited time.Duration
-	moved  int64
+	// used is how much of transferPatience has been spent waiting without matching throughput.
+	// Always >= 0, so deadline() is never more than transferPatience in the future.
+	used time.Duration
 }
 
 func (p *patience) deadline() time.Time {
-	earned := time.Duration(float64(p.moved) / transferMinRate * float64(time.Second))
-	return time.Now().Add(transferPatience + earned - p.waited)
+	return time.Now().Add(transferPatience - p.used)
 }
 
 func (p *patience) add(since time.Time, n int) {
-	p.waited += time.Since(since)
-	p.moved += int64(n)
+	dt := time.Since(since)
+	if dt < 0 {
+		dt = 0
+	}
+	p.used += dt
+	if n <= 0 || transferMinRate <= 0 {
+		return
+	}
+	earnedSec := float64(n) / transferMinRate
+	if earnedSec >= p.used.Seconds() {
+		p.used = 0
+		return
+	}
+	p.used -= time.Duration(earnedSec * float64(time.Second))
 }
 
 // patientReader reads an upload's body.

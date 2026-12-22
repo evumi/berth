@@ -214,3 +214,78 @@ func TestWaitingTransfersLeaveRoomForOthers(t *testing.T) {
 		t.Fatalf("still counted: %d, %v", srv.transfers, srv.orgTransfers)
 	}
 }
+
+// Regression test: a fast multi-hundred-MiB burst must never grant hours of stall tolerance.
+func TestFastBurstDoesNotGrantHoursOfStallTolerance(t *testing.T) {
+	t.Run("unit bucket caps deadline at transferPatience after 512MiB and 1GiB bursts", func(t *testing.T) {
+		var p patience
+		for _, burst := range []int{512 << 20, 1 << 30} {
+			p.add(time.Now(), burst)
+			rem := time.Until(p.deadline())
+			if rem > transferPatience {
+				t.Fatalf("after %d byte burst: remaining patience = %s, want <= %s", burst, rem, transferPatience)
+			}
+			if p.used != 0 {
+				t.Fatalf("after %d byte burst: used = %s, want 0", burst, p.used)
+			}
+		}
+		// Partial stall consumes bucket; another burst refills to 0 (not negative).
+		p.add(time.Now().Add(-20*time.Second), 0)
+		if p.used < 19*time.Second {
+			t.Fatalf("expected ~20s used after stall, got %s", p.used)
+		}
+		p.add(time.Now(), 512<<20)
+		if p.used != 0 || time.Until(p.deadline()) > transferPatience {
+			t.Fatalf("refill exceeded cap: used=%s rem=%s", p.used, time.Until(p.deadline()))
+		}
+	})
+
+	t.Run("upload stalling after fast burst times out within transferPatience", func(t *testing.T) {
+		oldPatience, oldRate := transferPatience, transferMinRate
+		transferPatience, transferMinRate = 150*time.Millisecond, 64<<10 // 4 MiB burst would earn 64s if uncapped
+		t.Cleanup(func() { transferPatience, transferMinRate = oldPatience, oldRate })
+
+		kr, err := sandboxtoken.NewEphemeralKeyRing()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &streamBackend{fakeBackend: &fakeBackend{files: map[string][]byte{}}, ended: make(chan error, 1)}
+		srv := New("nod_1", b, nil)
+		srv.SyncAuth(kr.PublicKeys(), nil, nil)
+		hs := httptest.NewServer(srv.Handler())
+		defer hs.Close()
+
+		now := time.Now()
+		tok, err := sandboxtoken.Sign(kr.Signer(), sandboxtoken.Claims{
+			Org: "org_a", Sandbox: "sbx_1", Node: "nod_1", Epoch: 1, JTI: "bst_burst",
+			Capabilities: []string{sandboxtoken.CapFilesWrite}, IAT: now.Unix(), Exp: now.Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const burstSize = 4 << 20
+		c, err := net.Dial("tcp", hs.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		fmt.Fprintf(c, "PUT /v1/n/nod_1/sandboxes/sbx_1/files/stream?path=/home/user/x HTTP/1.1\r\nHost: n\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", tok, burstSize+1000)
+		if _, err := c.Write(make([]byte, burstSize)); err != nil {
+			t.Fatal(err)
+		}
+		// Now stall before sending the final 1000 bytes: must abort promptly (~150ms), NOT 64s.
+		stallStart := time.Now()
+		select {
+		case err := <-b.ended:
+			if err == nil {
+				t.Fatal("stalled upload after burst must fail")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("upload stalled %s after burst without timing out (patience cap broken)", time.Since(stallStart))
+		}
+		res, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil || res.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("answer = (%v, %v), want 408 Request Timeout", res, err)
+		}
+	})
+}

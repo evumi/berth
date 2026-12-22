@@ -99,3 +99,92 @@ func TestSandboxUploadKeepsItsLength(t *testing.T) {
 		t.Fatalf("length %d, %v", length, err)
 	}
 }
+
+func TestSandboxUploadGetBodyWrapped(t *testing.T) {
+	const timeout = 60 * time.Millisecond
+	var replaySize int64
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.GetBody == nil {
+			t.Error("expected req.GetBody to be set for bytes.Reader")
+			return jsonResp(500, map[string]any{"error": "missing GetBody"}), nil
+		}
+		// Simulate an HTTP retry/redirect invoking GetBody and reading slowly (longer than timeout overall).
+		b, err := r.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		defer b.Close()
+		buf := make([]byte, 1)
+		for {
+			time.Sleep(timeout / 3)
+			n, rerr := b.Read(buf)
+			replaySize += int64(n)
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				return nil, rerr
+			}
+			if r.Context().Err() != nil {
+				return nil, r.Context().Err()
+			}
+		}
+		return jsonResp(200, map[string]any{"size": replaySize}), nil
+	})}
+	c := NewSandboxClient("https://panel.example.com", "org_1", "tok", WithSandboxHTTPClient(hc), WithSandboxTimeout(timeout))
+	res, err := c.UploadFileStream(context.Background(), "sbx_1", "/file", bytes.NewReader([]byte("abcdef")), "")
+	if err != nil || res.Size != 6 || replaySize != 6 {
+		t.Fatalf("UploadFileStream via wrapped GetBody = (%+v, %v) replaySize=%d", res, err, replaySize)
+	}
+}
+
+type blockingBody struct {
+	ctx context.Context
+}
+
+func (b *blockingBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingBody) Close() error { return nil }
+
+func TestSandboxUploadResponseStallReturnsTimeout(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       &blockingBody{ctx: r.Context()},
+		}, nil
+	})}
+	c := NewSandboxClient("https://panel.example.com", "org_1", "tok", WithSandboxHTTPClient(hc), WithSandboxTimeout(timeout))
+	_, err := c.UploadFileStream(context.Background(), "sbx_1", "/file", bytes.NewReader([]byte("hello")), "")
+	var e *Error
+	if !errors.As(err, &e) || e.Code != "timeout" {
+		t.Fatalf("upload response stall err = %v, want *Error{Code: \"timeout\"}", err)
+	}
+}
+
+func TestSandboxTransferTimerNotRearmedAfterDone(t *testing.T) {
+	c := NewSandboxClient("https://panel.example.com", "org_1", "tok", WithSandboxTimeout(25*time.Millisecond))
+	ctx, moved, done := c.transferContext(context.Background())
+	done()
+	// Late moved() calls after done() must not re-arm the stopped timer or race.
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		for range 20 {
+			moved()
+		}
+	}()
+	for range 20 {
+		moved()
+	}
+	<-doneCh
+	time.Sleep(60 * time.Millisecond)
+	if !errors.Is(context.Cause(ctx), context.Canceled) {
+		t.Fatalf("cause = %v, want context.Canceled (timer must stay stopped)", context.Cause(ctx))
+	}
+}

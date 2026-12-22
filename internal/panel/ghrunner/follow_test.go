@@ -414,6 +414,7 @@ func TestCallbackFinishesTheJobOnTheMachine(t *testing.T) {
 func TestRepeatedCallbackSparesTheNextJob(t *testing.T) {
 	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
 	vm := e.queueBooted(1)
+	e.event("in_progress", 1, vm.runner)
 	e.callback(vm)
 	e.event("queued", 2, "")
 	if j := e.job(2); j.MachineID != vm.machine {
@@ -739,8 +740,8 @@ func TestCallbackForAJobThatNeverRan(t *testing.T) {
 	}
 }
 
-// The token a runner was started with is not taken back, but it stops writing once GitHub
-// gives the runner to a job that may only read the cache.
+// Cache tokens start read-only (fail-closed) until GitHub confirms a trusted job is running
+// on the runner; an untrusted job taking the runner keeps writes forbidden and demotes it.
 func TestCacheTokenOfATakenRunnerOnlyReads(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -754,8 +755,9 @@ func TestCacheTokenOfATakenRunnerOnlyReads(t *testing.T) {
 				e.queueBooted(9)
 			}
 			vm := e.queueBooted(1)
-			if code := reserveCache(e.cache, vm.cacheToken, "before"); code != http.StatusCreated {
-				t.Fatalf("a trusted job's token: %d", code)
+			// Fail-closed before GitHub confirms which job picked up this runner.
+			if code := reserveCache(e.cache, vm.cacheToken, "before"); code != http.StatusForbidden {
+				t.Fatalf("unverified runner token must be read-only (403), got %d", code)
 			}
 			e.event("in_progress", 9, vm.runner)
 			if !e.alive(vm.machine) {
@@ -764,8 +766,274 @@ func TestCacheTokenOfATakenRunnerOnlyReads(t *testing.T) {
 			if code := reserveCache(e.cache, vm.cacheToken, "after"); code != http.StatusForbidden {
 				t.Fatalf("the same token in other hands: %d", code)
 			}
+			// Once demoted, a later Promote cannot re-enable writes.
+			e.cache.Promote(vm.jobID)
+			if code := reserveCache(e.cache, vm.cacheToken, "after-promote"); code != http.StatusForbidden {
+				t.Fatalf("demoted runner token promoted unexpectedly: %d", code)
+			}
 		})
 	}
+}
+
+// Fail-closed cache promotion: a runner token starts read-only, allows cache reads before
+// confirmation, becomes writable only after webhook or reconciler confirms a trusted job, and
+// stays writable across panel restarts.
+func TestCacheTokenFailClosedUntilPromoted(t *testing.T) {
+	t.Run("webhook promotion and restart", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, true)
+		// Seed a committed cache entry so we can verify reads work even while unpromoted.
+		seedTok := e.cache.MintToken(e.org, 10, false, e.clock.Load().Add(time.Hour))
+		if code := reserveCache(e.cache, seedTok, "seeded"); code != http.StatusCreated {
+			t.Fatalf("seed reserve: %d", code)
+		}
+
+		vm := e.queueBooted(1)
+		// Before confirmation: writes are rejected (403), lookups are allowed (204).
+		if code := reserveCache(e.cache, vm.cacheToken, "pre-confirm"); code != http.StatusForbidden {
+			t.Fatalf("unconfirmed runner write = %d, want 403", code)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/_apis/artifactcache/cache?keys=seeded&version=v", nil)
+		req.Header.Set("Authorization", "Bearer "+vm.cacheToken)
+		e.cache.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("unconfirmed runner lookup = %d, want 204", rec.Code)
+		}
+
+		// After webhook confirms trusted job 1 on vm.runner: writes succeed (201).
+		e.event("in_progress", 1, vm.runner)
+		if code := reserveCache(e.cache, vm.cacheToken, "post-confirm"); code != http.StatusCreated {
+			t.Fatalf("confirmed trusted runner write = %d, want 201", code)
+		}
+
+		// Demote revokes writes again immediately.
+		e.cache.Demote(vm.jobID)
+		if code := reserveCache(e.cache, vm.cacheToken, "post-demote"); code != http.StatusForbidden {
+			t.Fatalf("demoted runner write = %d, want 403", code)
+		}
+	})
+
+	t.Run("reconciler promotion on missed in_progress webhook", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm := e.queueBooted(1)
+		if code := reserveCache(e.cache, vm.cacheToken, "before-reconcile"); code != http.StatusForbidden {
+			t.Fatalf("before reconcile write = %d, want 403", code)
+		}
+		e.github(1, "in_progress", vm.runner)
+		e.rm.ReconcileOnce(e.ctx)
+		if code := reserveCache(e.cache, vm.cacheToken, "after-reconcile"); code != http.StatusCreated {
+			t.Fatalf("after reconcile write = %d, want 201", code)
+		}
+	})
+}
+
+// Path A regression: when exchange(job, holder) moves an untrusted holder onto job's
+// same_org_hourly VM (because job's in_progress webhook on holder's VM arrived first),
+// job's original VM must immediately become single-use and its cache token must be demoted.
+func TestExchangeWithUntrustedHolderMakesOldVMSingleUseAndDemotesCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin github.WorkflowRunOrigin
+	}{{"same-repo PR", prOrigin}, {"allowed fork", forkOrigin}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newVMEnv(t, core.ReuseSameOrgHourly, true)
+			e.gh.origins[9] = tc.origin
+			trustedVM := e.queueBooted(1)  // same_org_hourly VM 1 (L1, M1)
+			untrustedVM := e.queueBooted(9) // ephemeral_vm VM 2 (L2, M2)
+
+			// GitHub swaps them: trusted job 1 runs on untrustedVM (L2), untrusted job 9 runs on trustedVM (L1).
+			// Only job 1's in_progress webhook arrives (on L2), triggering exchange(job1, job9).
+			e.event("in_progress", 1, untrustedVM.runner)
+
+			// VM 1 (trustedVM) must immediately be forced single-use and unbound in DB!
+			m1, err := e.db.System().Machine(e.ctx, trustedVM.machine)
+			if err != nil || m1.ReusePolicy != core.ReuseEphemeralVM || m1.BoundOrgID != "" {
+				t.Fatalf("VM 1 after untrusted holder moved onto it = %+v err=%v, want single-use", m1, err)
+			}
+			// L1's cache token must be demoted (cannot write even if Promote is called).
+			e.cache.Promote(trustedVM.jobID)
+			if code := reserveCache(e.cache, trustedVM.cacheToken, "poison-l1"); code != http.StatusForbidden {
+				t.Fatalf("L1 cache write after untrusted holder exchange = %d, want 403", code)
+			}
+			// L2's cache token was promoted for trusted job 1!
+			if code := reserveCache(e.cache, untrustedVM.cacheToken, "trusted-l2"); code != http.StatusCreated {
+				t.Fatalf("L2 cache write for confirmed trusted job = %d, want 201", code)
+			}
+
+			// Even across a restart and without job 9's webhook ever arriving, VM 1 is destroyed
+			// on completion and never reused by a later trusted job.
+			e.restart()
+			e.callback(trustedVM)
+			if e.alive(trustedVM.machine) {
+				t.Fatal("VM 1 kept alive after untrusted holder ran on it")
+			}
+			e.event("queued", 2, "")
+			if j2 := e.job(2); j2.MachineID == trustedVM.machine {
+				t.Fatal("trusted job 2 reused VM 1 after untrusted exchange")
+			}
+		})
+	}
+}
+
+// Path B regression: when VM 1 finishes and calls CompleteJobFromMachine, if GitHub reports
+// job 1 is running or completed on a DIFFERENT runner (e.g. VM 2), giveBack must NOT mark
+// job 1 completed from VM 1's report and must destroy VM 1 (never keeping it warm for reuse).
+func TestGiveBackWhenRunnerNameDiffersPreservesJobAndDestroysStolenVM(t *testing.T) {
+	t.Run("job 1 still in_progress on VM 2 while thief finished on VM 1", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm1 := e.queueBooted(1) // same_org_hourly VM 1 (made for job 1)
+		vm2 := e.queueBooted(2) // same_org_hourly VM 2 (made for job 2)
+
+		// GitHub actually gave job 1 to vm2, while an unknown/untrusted job stole vm1.
+		e.github(1, "in_progress", vm2.runner)
+
+		// vm1 finishes the thief job and reports "completed" before webhooks arrive.
+		e.callback(vm1)
+
+		// vm1 must be destroyed (never left warm for reuse after unknown thief!).
+		if e.alive(vm1.machine) {
+			t.Fatal("stolen same_org_hourly VM 1 was kept warm for reuse")
+		}
+		// Job 1 must NOT be marked completed; it must now track vm2 and stay running!
+		j1 := e.job(1)
+		if j1.Status != core.RunnerJobRunning || j1.MachineID != vm2.machine || j1.LeaseID != vm2.jobID {
+			t.Fatalf("job 1 = %+v, want running on vm2 (%s / %s)", j1, vm2.machine, vm2.jobID)
+		}
+		// Job 2 (which held vm2) was requeued and got a fresh VM (not vm1 and not vm2).
+		j2 := e.job(2)
+		if j2.Status.IsTerminal() || j2.MachineID == "" || j2.MachineID == vm1.machine || j2.MachineID == vm2.machine {
+			t.Fatalf("job 2 = %+v, want placed on a fresh VM", j2)
+		}
+	})
+
+	t.Run("job 1 failed on VM 2 while thief succeeded on VM 1", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm1 := e.queueBooted(1)
+		vm2 := e.queueBooted(2)
+
+		e.gh.mu.Lock()
+		if e.gh.runners == nil {
+			e.gh.runners = map[int64]string{}
+		}
+		e.gh.statuses[1] = "completed"
+		e.gh.runners[1] = vm2.runner
+		e.gh.conclusions = map[int64]string{1: "failure"}
+		e.gh.mu.Unlock()
+
+		// vm1 reports "completed" (thief succeeded) — must NOT corrupt job 1's status to completed!
+		e.callback(vm1)
+
+		if e.alive(vm1.machine) {
+			t.Fatal("stolen VM 1 was kept alive")
+		}
+		if j1 := e.job(1); j1.Status != core.RunnerJobFailed {
+			t.Fatalf("job 1 status = %s, want failed (not corrupted by VM 1 callback)", j1.Status)
+		}
+	})
+}
+
+// Fail-closed standalone VM reuse: a same_org_hourly VM whose lease was never positively
+// confirmed to have run a trusted job (via webhook or GetWorkflowJob with matching RunnerName)
+// must be destroyed on release rather than returned to the warm pool.
+func TestStandaloneVMReuseFailsClosedWithoutConfirmation(t *testing.T) {
+	t.Run("callback without webhook or runner_name confirmation destroys VM", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm := e.queueBooted(1)
+		// fakeGH returns Status="in_progress", RunnerName="" (unverified).
+		e.callback(vm)
+		if e.alive(vm.machine) {
+			t.Fatal("unverified same_org_hourly VM was kept warm for reuse")
+		}
+		e.event("queued", 2, "")
+		if j2 := e.job(2); j2.MachineID == vm.machine {
+			t.Fatal("job 2 reused an unverified VM")
+		}
+	})
+
+	t.Run("completed webhook without runner_name destroys VM", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm := e.queueBooted(1)
+		e.event("completed", 1, "")
+		if e.alive(vm.machine) {
+			t.Fatal("unverified same_org_hourly VM was kept warm after runnerless completed webhook")
+		}
+	})
+
+	t.Run("GetWorkflowJob matching RunnerName confirms trusted job for reuse", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm := e.queueBooted(1)
+		e.github(1, "completed", vm.runner)
+		e.callback(vm)
+		if !e.alive(vm.machine) {
+			t.Fatal("confirmed trusted same_org_hourly VM was destroyed")
+		}
+		e.event("queued", 2, "")
+		if j2 := e.job(2); j2.MachineID != vm.machine || j2.TierUsed != "hourly_reuse" {
+			t.Fatalf("expected job 2 to reuse confirmed warm VM, got %+v", j2)
+		}
+	})
+
+	t.Run("unheld untrusted webhook destroys warm VM", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		e.gh.origins[9] = forkOrigin
+		e.event("queued", 9, "")
+		vm := e.queueBooted(1)
+		// Suppose lease was already released somehow before the untrusted webhook arrived.
+		if err := e.mm.Release(e.ctx, vm.jobID, vm.machine, "completed", true); err != nil {
+			t.Fatal(err)
+		}
+		if !e.alive(vm.machine) {
+			t.Fatal("expected VM alive before untrusted webhook")
+		}
+		e.event("in_progress", 9, vm.runner)
+		if e.alive(vm.machine) {
+			t.Fatal("unheld warm VM was not destroyed after untrusted webhook")
+		}
+	})
+}
+
+// follow.go default: branch regression: when an active job arrives on a live runner whose
+// previous holder was already cleared (holder == nil, held == true), the job must be attached
+// to that live runner lease rather than detached, preserving CancelJob and VM callbacks.
+func TestFollowDefaultRetainsActiveJobOnLiveRunner(t *testing.T) {
+	t.Run("CancelJob reaches live runner after default branch attachment", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm1 := e.queueBooted(1)
+		// Job 5 starts on vm1 before its queued webhook arrives -> holder (job 1) is requeued,
+		// leaving vm1 live (held == true) with holder == nil.
+		e.event("in_progress", 5, vm1.runner)
+		e.pauseVMs(true)
+		e.event("queued", 5, "")
+		e.pauseVMs(false)
+		// Now followLocked runs for active job 5 on live vm1 (holder == nil -> default: branch).
+		e.event("in_progress", 5, vm1.runner)
+
+		j5 := e.job(5)
+		if j5.Status != core.RunnerJobRunning || j5.MachineID != vm1.machine || j5.LeaseID != vm1.jobID {
+			t.Fatalf("job 5 not attached to live runner: %+v, want %s/%s", j5, vm1.machine, vm1.jobID)
+		}
+		if err := e.rm.CancelJob(e.ctx, e.org, j5.ID); err != nil {
+			t.Fatalf("CancelJob: %v", err)
+		}
+		if e.alive(vm1.machine) {
+			t.Fatal("CancelJob did not destroy the live VM attached in default branch")
+		}
+	})
+
+	t.Run("VM callback finishes active job attached in default branch", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		vm1 := e.queueBooted(1)
+		e.event("in_progress", 5, vm1.runner)
+		e.pauseVMs(true)
+		e.event("queued", 5, "")
+		e.pauseVMs(false)
+		e.event("in_progress", 5, vm1.runner)
+
+		e.callback(vm1)
+		if j5 := e.job(5); j5.Status != core.RunnerJobCompleted {
+			t.Fatalf("job 5 status = %s after VM callback, want completed", j5.Status)
+		}
+	})
 }
 
 func reserveCache(c *ghrunner.CacheProxy, token, key string) int {

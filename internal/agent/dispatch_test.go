@@ -445,3 +445,135 @@ func TestRunRequiredWriter(t *testing.T) {
 		})
 	}
 }
+
+type captureRunner struct {
+	mu       sync.Mutex
+	ctxs     []context.Context
+	started  int
+	delay    time.Duration
+}
+
+func (r *captureRunner) RunEphemeralRunner(ctx context.Context, _ *agentpb.RunEphemeralRunner, _ docker.RunnerRuntimeOpts) (*agentpb.EphemeralRunnerResult, error) {
+	r.mu.Lock()
+	r.started++
+	r.ctxs = append(r.ctxs, ctx)
+	r.mu.Unlock()
+	if r.delay > 0 {
+		select {
+		case <-time.After(r.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return &agentpb.EphemeralRunnerResult{ExitCode: 0}, nil
+}
+
+func (r *captureRunner) StopEphemeralRunner(context.Context, string, string) error { return nil }
+
+func TestRunnerCancelCtxCleanedUpOnNormalExit(t *testing.T) {
+	s := newSink()
+	d := newTestDispatcher(t, &fakeRuntime{}, s)
+	rt := &captureRunner{}
+	d.runnerRt = rt
+	d.runnerSem = make(chan struct{}, 1)
+
+	agentCtx, cancelAgent := context.WithCancel(context.Background())
+	defer cancelAgent()
+	d.handle(agentCtx, agentCtx, &agentpb.PanelMessage{
+		RequestId: "run_clean",
+		Cmd: &agentpb.PanelMessage_RunEphemeralRunner{
+			RunEphemeralRunner: &agentpb.RunEphemeralRunner{OrgId: "org_a", JobId: "mls_clean"},
+		},
+	})
+	res := s.nextResult(t, "run_clean")
+	if !res.GetOk() {
+		t.Fatalf("unexpected runner failure: %+v", res)
+	}
+
+	// Wait for deferred cleanup (runnerCancel + removeStream) after sending result.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rt.mu.Lock()
+		var captured context.Context
+		if len(rt.ctxs) == 1 {
+			captured = rt.ctxs[0]
+		}
+		rt.mu.Unlock()
+		d.streamsMu.Lock()
+		streamCount := len(d.streams)
+		d.streamsMu.Unlock()
+		if captured != nil && captured.Err() != nil && streamCount == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("runner cancelCtx leaked or stream remained registered: ctxErr=%v streams=%d", captured.Err(), streamCount)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if agentCtx.Err() != nil {
+		t.Fatalf("agentCtx must stay alive, got %v", agentCtx.Err())
+	}
+}
+
+func TestRunnerStopSelectRaceNeverDropsResultOrClearsKeep(t *testing.T) {
+	s := newSink()
+	d := newTestDispatcher(t, &fakeRuntime{}, s)
+	rt := &captureRunner{delay: 5 * time.Millisecond}
+	d.runnerRt = rt
+	d.runnerSem = make(chan struct{}, 1)
+	ctx := t.Context()
+
+	for i := range 50 {
+		reqID := "race_" + string(rune('a'+i%26)) + "_" + time.Duration(i).String()
+		jobID := "mls_" + reqID
+		// Hold the sole runner slot so RunEphemeralRunner enters the semaphore select.
+		d.runnerSem <- struct{}{}
+		d.handle(ctx, ctx, &agentpb.PanelMessage{
+			RequestId: reqID,
+			Cmd: &agentpb.PanelMessage_RunEphemeralRunner{
+				RunEphemeralRunner: &agentpb.RunEphemeralRunner{OrgId: "org_a", JobId: jobID},
+			},
+		})
+		// Simultaneously stop the runner and free the semaphore so both select cases are ready.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			d.stopStream(runnerStream("org_a", jobID))
+		}()
+		go func() {
+			defer wg.Done()
+			<-d.runnerSem
+		}()
+		wg.Wait()
+
+		res := s.nextResult(t, reqID)
+		if res.GetOk() {
+			t.Fatalf("iter %d: stopped runner unexpectedly succeeded: %+v", i, res)
+		}
+
+		// Retrying the exact same request_id must hit the result cache (keep=true) and never start the runner again.
+		rt.mu.Lock()
+		beforeRetry := rt.started
+		rt.mu.Unlock()
+		d.handle(ctx, ctx, &agentpb.PanelMessage{
+			RequestId: reqID,
+			Cmd: &agentpb.PanelMessage_RunEphemeralRunner{
+				RunEphemeralRunner: &agentpb.RunEphemeralRunner{OrgId: "org_a", JobId: jobID},
+			},
+		})
+		retryRes := s.nextResult(t, reqID)
+		if retryRes.GetOk() {
+			t.Fatalf("iter %d: retried stopped runner unexpectedly succeeded: %+v", i, retryRes)
+		}
+		rt.mu.Lock()
+		afterRetry := rt.started
+		rt.mu.Unlock()
+		if afterRetry != beforeRetry {
+			t.Fatalf("iter %d: retried stopped runner was not cached (keep=false): started %d -> %d", i, beforeRetry, afterRetry)
+		}
+	}
+}

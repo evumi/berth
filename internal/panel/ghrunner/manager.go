@@ -93,6 +93,10 @@ type Manager struct {
 	// schedMu serializes everything that reads a job's placement and writes it back.
 	schedMu sync.Mutex
 	notRun  map[string]int // job ID -> runners that ended without running it; under schedMu
+	// verifyMu guards verifiedLeases (leaseID -> true iff GitHub positively confirmed a trusted job).
+	// A false entry is sticky so a lease touched by an untrusted/unknown job can never become trusted.
+	verifyMu       sync.Mutex
+	verifiedLeases map[string]bool
 	// recording keeps a job's other webhooks behind the one still creating its record.
 	recording keyLock
 	placing   sync.Map // job IDs with a placement attempt under way
@@ -134,9 +138,62 @@ func New(cfg Config) (*Manager, error) {
 		nowFn:       nowFn,
 		maxPerNode:  maxPer,
 		reconcileIn: recIn,
-		started:     nowFn().UTC(),
-		notRun:      map[string]int{},
+		started:        nowFn().UTC(),
+		notRun:         map[string]int{},
+		verifiedLeases: map[string]bool{},
 	}, nil
+}
+
+func (m *Manager) markLeaseVerified(leaseID string, trusted bool) {
+	if leaseID == "" {
+		return
+	}
+	m.verifyMu.Lock()
+	if cur, ok := m.verifiedLeases[leaseID]; !ok || cur {
+		m.verifiedLeases[leaseID] = trusted
+	}
+	m.verifyMu.Unlock()
+}
+
+func (m *Manager) clearLeaseVerified(leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	m.verifyMu.Lock()
+	if cur, ok := m.verifiedLeases[leaseID]; ok && cur {
+		delete(m.verifiedLeases, leaseID)
+	}
+	m.verifyMu.Unlock()
+}
+
+func (m *Manager) isLeaseConfirmed(leaseID string) bool {
+	if leaseID == "" {
+		return false
+	}
+	m.verifyMu.Lock()
+	_, ok := m.verifiedLeases[leaseID]
+	m.verifyMu.Unlock()
+	return ok
+}
+
+func (m *Manager) consumeVerifiedTrusted(leaseID string) bool {
+	if leaseID == "" {
+		return false
+	}
+	m.verifyMu.Lock()
+	v := m.verifiedLeases[leaseID]
+	delete(m.verifiedLeases, leaseID)
+	m.verifyMu.Unlock()
+	return v
+}
+
+func (m *Manager) forgetVerified(leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	m.verifyMu.Lock()
+	delete(m.verifiedLeases, leaseID)
+	m.verifyMu.Unlock()
 }
 
 func (m *Manager) now() time.Time { return m.nowFn().UTC() }
@@ -626,7 +683,7 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 				outcome = "failed"
 			}
 		}
-		if outcome == "completed" && m.giveBack(runCtx, orgID, leaseID) {
+		if m.giveBack(runCtx, orgID, leaseID, outcome == "completed") {
 			return
 		}
 		// GitHub may have given this container to another job meanwhile: finish whichever
@@ -661,9 +718,8 @@ func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.W
 			err = nil
 		case err == nil && !job.Status.IsTerminal():
 			upd := store.RunnerJobUpdate{Status: core.RunnerJobRunning}
-			// The reconciler repeats this for a job that is on no runner of ours on record. That
-			// must not move its start.
-			if job.LeaseID != "" || job.StartedAt.IsZero() {
+			// Preserve the first start timestamp across repeated in_progress deliveries/reconciles.
+			if job.StartedAt.IsZero() {
 				now := m.now()
 				upd.StartedAt = &now
 			}
@@ -745,11 +801,28 @@ func (m *Manager) releaseFinished(ctx context.Context, cur *core.RunnerJob, outc
 	if cur.LeaseID == "" && cur.MachineID == "" {
 		return
 	}
+	// Fail-closed standalone runner VM reuse: keep a same_org_hourly VM warm ONLY when GitHub
+	// positively confirmed (webhook or GetWorkflowJob with matching RunnerName) that a trusted job
+	// ran on this lease and was not cancelled.
+	destroyStandalone := outcome == "cancelled"
+	if cur.MachineID != "" && cur.NodeID == "" {
+		if !m.consumeVerifiedTrusted(cur.LeaseID) || !trustedJob(cur) {
+			destroyStandalone = true
+		}
+	} else {
+		m.forgetVerified(cur.LeaseID)
+	}
+	if destroyStandalone && cur.LeaseID != "" && m.cache != nil {
+		m.cache.Demote(cur.LeaseID)
+	}
+	if destroyStandalone && cur.MachineID != "" {
+		_ = m.st.Tx(ctx, func(tx store.Store) error {
+			return singleUse(ctx, tx, cur.MachineID)
+		})
+	}
 	m.release(ctx, cur.LeaseID, cur.MachineID, outcome, outcome != "cancelled")
-	// If a standalone VM job was cancelled while still running inside the VM, never return
-	// that potentially dirty/busy VM to the same_org_hourly warm pool: destroy it.
-	if outcome == "cancelled" && cur.MachineID != "" && m.machines != nil {
-		if inst, err := m.st.System().Machine(ctx, cur.MachineID); err == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner {
+	if destroyStandalone && cur.MachineID != "" && m.machines != nil {
+		if inst, err := m.st.System().Machine(ctx, cur.MachineID); err == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner && !inst.State.IsTerminal() {
 			_ = m.machines.DeleteMachine(ctx, cur.MachineID)
 		}
 	}
@@ -768,9 +841,31 @@ func (m *Manager) release(ctx context.Context, leaseID, machineID, outcome strin
 func (m *Manager) releaseIfHeld(ctx context.Context, leaseID, outcome string, completed bool) bool {
 	lease, err := m.st.System().MachineLease(ctx, leaseID)
 	if err != nil || !lease.ReleasedAt.IsZero() {
+		m.forgetVerified(leaseID)
 		return false
 	}
+	destroyStandalone := false
+	if lease.NodeID == "" && lease.MachineID != "" {
+		if !completed || outcome == "cancelled" || !m.consumeVerifiedTrusted(leaseID) {
+			destroyStandalone = true
+		}
+	} else {
+		m.forgetVerified(leaseID)
+	}
+	if destroyStandalone && lease.MachineID != "" {
+		if m.cache != nil {
+			m.cache.Demote(lease.ID)
+		}
+		_ = m.st.Tx(ctx, func(tx store.Store) error {
+			return singleUse(ctx, tx, lease.MachineID)
+		})
+	}
 	m.release(ctx, lease.ID, lease.MachineID, outcome, completed)
+	if destroyStandalone && lease.MachineID != "" && m.machines != nil {
+		if inst, err := m.st.System().Machine(ctx, lease.MachineID); err == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner && !inst.State.IsTerminal() {
+			_ = m.machines.DeleteMachine(ctx, lease.MachineID)
+		}
+	}
 	return true
 }
 
@@ -895,10 +990,8 @@ func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, runne
 	} else if strings.EqualFold(status, "cancelled") {
 		conclusion = "cancelled"
 	}
-	if conclusion == "success" {
-		if lease, err := m.st.System().MachineLease(ctx, on.LeaseID); err == nil && isRunner(runner, lease) && m.giveBack(ctx, orgID, lease.ID) {
-			return nil
-		}
+	if lease, err := m.st.System().MachineLease(ctx, on.LeaseID); err == nil && isRunner(runner, lease) && m.giveBack(ctx, orgID, lease.ID, conclusion == "success") {
+		return nil
 	}
 	return m.finishJob(ctx, orgID, conclusion, func() (*core.RunnerJob, error) {
 		job, err := m.st.Org(orgID).RunnerJob(ctx, on.ID)
@@ -983,9 +1076,10 @@ func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.Ru
 	if base == "" {
 		return "", ""
 	}
-	readOnly := !trustedJob(job)
+	// Fail-closed: runner cache tokens start read-only until GitHub positively confirms
+	// via webhook or reconciler that a trusted job is running on leaseID (Promote).
 	ttl := time.Duration(max(profile.TimeoutMinutes, defaultJobTimeoutMinutes))*time.Minute + runnerTokenSlack
-	tok := m.cache.MintRunnerToken(job.OrgID, job.GitHubRepoID, leaseID, readOnly, m.now().Add(ttl))
+	tok := m.cache.MintRunnerToken(job.OrgID, job.GitHubRepoID, leaseID, true, m.now().Add(ttl))
 	return base + "/api/v1/internal/runner/cache/", tok
 }
 
@@ -1024,7 +1118,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 					_ = m.onJobCompleted(ctx, j.OrgID, ev)
 					continue
 				}
-				if lease, ours := runnerLease(det.RunnerName); ours && lease != j.LeaseID {
+				if lease, ours := runnerLease(det.RunnerName); ours && (lease != j.LeaseID || !m.isLeaseConfirmed(lease)) {
 					ev.Action = "in_progress"
 					_ = m.onJobInProgress(ctx, j.OrgID, ev)
 					continue

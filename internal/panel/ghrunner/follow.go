@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -32,10 +33,19 @@ func trustedJob(job *core.RunnerJob) bool {
 
 // runnerCleanup is what following a runner leaves to do outside schedMu.
 type runnerCleanup struct {
-	demote   string             // lease of a runner whose cache token may no longer write
-	stop     *core.MachineLease // runner to stop: a job that may not run took it
-	release  string             // lease of a spent runner that no job holds
-	requeued bool
+	promote        string             // lease positively verified to run a trusted job
+	demote         []string           // leases of runners whose cache tokens may no longer write
+	stop           *core.MachineLease // runner to stop: a job that may not run took it
+	release        string             // lease of a spent runner that no job holds
+	destroyMachine string             // standalone VM to destroy if already unheld after untrusted job
+	requeued       bool
+}
+
+func (c *runnerCleanup) addDemote(leaseID string) {
+	if leaseID == "" || slices.Contains(c.demote, leaseID) {
+		return
+	}
+	c.demote = append(c.demote, leaseID)
 }
 
 // followLocked makes the placements agree with the runner an in_progress or completed
@@ -48,8 +58,16 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 		return after, nil
 	}
 	done := ev.Action == "completed"
+	var verifyLease string
+	var verifyTrusted bool
+	var poisonLeases []string
+	var clearLeases []string
+
 	err := m.st.Tx(ctx, func(tx store.Store) error {
 		after = runnerCleanup{}
+		verifyLease, verifyTrusted = "", false
+		poisonLeases, clearLeases = nil, nil
+
 		lease, err := tx.System().MachineLease(ctx, leaseID)
 		if errors.Is(err, core.ErrNotFound) || (err == nil && (lease.OrgID != orgID || lease.Consumer != "github_runner")) {
 			return nil
@@ -67,8 +85,11 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 		if err != nil && !errors.Is(err, core.ErrNotFound) {
 			return err
 		}
-		if job == nil || !trustedJob(job) {
-			// Even after the lease is gone: a warm VM that ran it must not serve again.
+		cancelled := (done && strings.EqualFold(ev.Conclusion, "cancelled")) || (job != nil && job.Status == core.RunnerJobCancelled)
+		untrusted := job == nil || !trustedJob(job)
+		if untrusted || cancelled {
+			// Even after the lease is gone: a warm VM that ran an untrusted, unrecorded,
+			// or cancelled job must not serve again.
 			if err := singleUse(ctx, tx, lease.MachineID); err != nil {
 				return err
 			}
@@ -79,9 +100,19 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 				return err
 			}
 		}
-		if !allowed || job == nil || !trustedJob(job) {
-			// The cache token stays with the runner. It may have been made for a job that writes.
-			after.demote = leaseID
+		if !allowed || untrusted || cancelled {
+			// The cache token stays with the runner. Ensure it cannot write.
+			after.addDemote(leaseID)
+			verifyLease, verifyTrusted = leaseID, false
+			if !held && lease.NodeID == "" && lease.MachineID != "" {
+				after.destroyMachine = lease.MachineID
+			}
+		} else {
+			// Positively verified via GitHub RunnerName that a trusted, allowed job ran on leaseID.
+			verifyLease, verifyTrusted = leaseID, true
+			if !done && held && !job.Status.IsTerminal() {
+				after.promote = leaseID
+			}
 		}
 		switch {
 		case !allowed:
@@ -117,10 +148,49 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 				after.release = leaseID
 			}
 		case holder != nil:
+			// Path A: holder is about to be moved onto job's old VM/lease. If holder is not
+			// trusted, force job's VM single-use and demote its cache token immediately.
+			if job.LeaseID != "" || job.MachineID != "" {
+				if !trustedJob(holder) {
+					if err := singleUse(ctx, tx, job.MachineID); err != nil {
+						return err
+					}
+					after.addDemote(job.LeaseID)
+					if job.LeaseID != "" {
+						poisonLeases = append(poisonLeases, job.LeaseID)
+					}
+				} else if job.LeaseID != "" {
+					// job did not run on job.LeaseID, and holder is not yet confirmed on it.
+					clearLeases = append(clearLeases, job.LeaseID)
+				}
+			}
 			return exchange(ctx, os, job, holder)
 		default:
-			// The runner has no job on record. The job ran on it, so the placement the job
-			// had is someone else's runner now and must not be released with it.
+			// The runner has no non-terminal job on record, while job is still active.
+			if job.LeaseID != "" && job.LeaseID != leaseID {
+				clearLeases = append(clearLeases, job.LeaseID)
+			}
+			if held {
+				// Attach active job to the live runner lease so CancelJob, VM callbacks,
+				// container exit handlers, and the reconciler keep tracking it.
+				mode := job.ExecutionMode
+				tier := job.TierUsed
+				if lease.NodeID == "" && lease.MachineID != "" {
+					mode = core.RunnerModeVM
+					if tier == "" {
+						tier = "elastic_vm"
+					}
+				}
+				return move(ctx, os, job, job.Status, &core.RunnerJob{
+					ExecutionMode: mode,
+					TierUsed:      tier,
+					NodeID:        lease.NodeID,
+					MachineID:     lease.MachineID,
+					LeaseID:       lease.ID,
+					StartedAt:     job.StartedAt,
+				})
+			}
+			// The lease is already released; detach job from any other runner it never used.
 			if job.LeaseID != "" {
 				if err := move(ctx, os, job, job.Status, &core.RunnerJob{
 					ExecutionMode: job.ExecutionMode, StartedAt: job.StartedAt,
@@ -128,12 +198,20 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 					return err
 				}
 			}
-			if done && held {
-				after.release = leaseID
-			}
 		}
 		return nil
 	})
+	if err == nil {
+		if verifyLease != "" {
+			m.markLeaseVerified(verifyLease, verifyTrusted)
+		}
+		for _, id := range poisonLeases {
+			m.markLeaseVerified(id, false)
+		}
+		for _, id := range clearLeases {
+			m.clearLeaseVerified(id)
+		}
+	}
 	return after, err
 }
 
@@ -141,61 +219,142 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 // costs a container or a VM, and with a runner image that exits at once it would never stop.
 const maxNotRun = 3
 
-// giveBack handles a runner that ended well while GitHub still has the job it was made for
-// waiting. Usually another job had it, and that job's webhook is yet to come: the job is queued
-// again, and a VM is not used again after a job nobody knows. It returns false in any other case.
-func (m *Manager) giveBack(ctx context.Context, orgID, leaseID string) bool {
+// giveBack verifies with GitHub whether the job holding leaseID actually ran on runnerName(leaseID).
+//   - If GitHub still has the job queued (and completedOK), requeues it (up to maxNotRun),
+//     destroys any standalone VM, and returns true.
+//   - Path B: if GitHub reports the job on a different runner (det.RunnerName != runnerName(leaseID)),
+//     detaches the job without corrupting its status, destroys any standalone VM (since an unknown
+//     or untrusted job ran on leaseID), replays GitHub's state for the job, and returns true.
+//   - If GitHub positively confirms det.RunnerName == runnerName(leaseID), records lease verification
+//     for fail-closed VM reuse and returns false so the caller finishes the job normally.
+func (m *Manager) giveBack(ctx context.Context, orgID, leaseID string, completedOK bool) bool {
 	job, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
 	if err != nil || m.gh == nil {
 		return false
 	}
 	det, err := m.gh.GetWorkflowJob(ctx, job.GitHubInstallationID, job.GitHubRepoID, job.GitHubJobID)
-	if err != nil || !strings.EqualFold(det.Status, "queued") {
+	if err != nil {
 		return false
 	}
-	m.schedMu.Lock()
-	cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
-	moved := err != nil || cur.ID != job.ID
-	times := m.notRun[job.ID] + 1
-	if !moved && times < maxNotRun {
-		if err = requeue(ctx, m.st.Org(orgID), cur); err == nil {
-			m.notRun[job.ID] = times
-		}
-	}
-	m.schedMu.Unlock()
-	if moved || err != nil {
-		return false
-	}
-	if times >= maxNotRun {
-		msg := fmt.Sprintf("%d runners ended without running this job, which GitHub still has queued", times)
-		cur, err := m.finish(ctx, orgID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg}, func() (*core.RunnerJob, error) {
-			cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
-			if err == nil && cur.ID != job.ID {
-				return nil, nil
-			}
-			return cur, err
-		})
-		if err != nil || cur == nil {
+	wantRunner := runnerName(leaseID)
+	if strings.EqualFold(det.Status, "queued") {
+		if !completedOK {
 			return false
 		}
+		m.schedMu.Lock()
+		cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
+		moved := err != nil || cur.ID != job.ID
+		times := m.notRun[job.ID] + 1
+		if !moved && times < maxNotRun {
+			if err = requeue(ctx, m.st.Org(orgID), cur); err == nil {
+				m.notRun[job.ID] = times
+			}
+		}
+		m.schedMu.Unlock()
+		if moved || err != nil {
+			return false
+		}
+		m.markLeaseVerified(leaseID, false)
+		if m.cache != nil {
+			m.cache.Demote(leaseID)
+		}
+		if times >= maxNotRun {
+			msg := fmt.Sprintf("%d runners ended without running this job, which GitHub still has queued", times)
+			cur, err := m.finish(ctx, orgID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg}, func() (*core.RunnerJob, error) {
+				cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
+				if err == nil && cur.ID != job.ID {
+					return nil, nil
+				}
+				return cur, err
+			})
+			if err != nil || cur == nil {
+				return false
+			}
+		}
+		if job.NodeID == "" && job.MachineID != "" {
+			_ = m.st.Tx(ctx, func(tx store.Store) error { return singleUse(ctx, tx, job.MachineID) })
+		}
+		m.release(ctx, leaseID, job.MachineID, "not_run", false)
+		if job.NodeID == "" && job.MachineID != "" && m.machines != nil {
+			_ = m.machines.DeleteMachine(ctx, job.MachineID)
+		}
+		// A second runner that did not run it either is no coincidence: the next one is left to the
+		// reconciler.
+		if times != 2 {
+			m.dispatchQueuedJobs(ctx)
+		}
+		return true
 	}
-	m.release(ctx, leaseID, job.MachineID, "not_run", false)
-	if job.NodeID == "" && job.MachineID != "" && m.machines != nil {
-		_ = m.machines.DeleteMachine(ctx, job.MachineID)
-	}
-	// A second runner that did not run it either is no coincidence: the next one is left to the
-	// reconciler.
-	if times != 2 {
+
+	// Path B: job ran (or is running) on a DIFFERENT runner than leaseID!
+	// Never finish job from this runner's report, and never keep this VM warm for reuse.
+	if det.RunnerName != "" && det.RunnerName != wantRunner {
+		m.schedMu.Lock()
+		cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
+		moved := err != nil || cur.ID != job.ID
+		if !moved {
+			err = move(ctx, m.st.Org(orgID), cur, cur.Status, &core.RunnerJob{
+				ExecutionMode: cur.ExecutionMode,
+				StartedAt:     cur.StartedAt,
+			})
+		}
+		m.schedMu.Unlock()
+		if moved || err != nil {
+			return false
+		}
+		m.markLeaseVerified(leaseID, false)
+		if m.cache != nil {
+			m.cache.Demote(leaseID)
+		}
+		if job.NodeID == "" && job.MachineID != "" {
+			_ = m.st.Tx(ctx, func(tx store.Store) error { return singleUse(ctx, tx, job.MachineID) })
+		}
+		m.release(ctx, leaseID, job.MachineID, "not_run", false)
+		if job.NodeID == "" && job.MachineID != "" && m.machines != nil {
+			_ = m.machines.DeleteMachine(ctx, job.MachineID)
+		}
+		ev := github.WorkflowJobEvent{
+			InstallationID: job.GitHubInstallationID,
+			RepoID:         job.GitHubRepoID,
+			RepoFullName:   job.GitHubRepoFullName,
+			IsPrivate:      job.IsPrivate,
+			RunID:          job.GitHubRunID,
+			JobID:          job.GitHubJobID,
+			HeadSHA:        job.HeadSHA,
+			Labels:         job.Labels,
+			Conclusion:     det.Conclusion,
+			RunnerName:     det.RunnerName,
+		}
+		switch {
+		case strings.EqualFold(det.Status, "completed"):
+			ev.Action = "completed"
+			_ = m.onJobCompleted(ctx, orgID, ev)
+		case strings.EqualFold(det.Status, "in_progress"):
+			ev.Action = "in_progress"
+			_ = m.onJobInProgress(ctx, orgID, ev)
+		}
 		m.dispatchQueuedJobs(ctx)
+		return true
 	}
-	return true
+
+	// Positive confirmation: GitHub says this exact job ran on this exact runner lease.
+	if det.RunnerName == wantRunner {
+		allowed, merr := mayRun(ctx, m.st.Org(orgID), job)
+		m.markLeaseVerified(leaseID, merr == nil && allowed && trustedJob(job))
+	}
+	return false
 }
 
 // cleanUp stops and releases what followLocked set aside, and reports whether jobs may
 // be waiting for it.
 func (m *Manager) cleanUp(ctx context.Context, orgID string, after runnerCleanup) bool {
-	if after.demote != "" && m.cache != nil {
-		m.cache.Demote(after.demote)
+	if m.cache != nil {
+		for _, leaseID := range after.demote {
+			m.cache.Demote(leaseID)
+		}
+		if after.promote != "" && !slices.Contains(after.demote, after.promote) {
+			m.cache.Promote(after.promote)
+		}
 	}
 	if lease := after.stop; lease != nil {
 		m.log.Warn("stopping runner taken by a job that may not use it", "org", orgID, "lease", lease.ID)
@@ -209,6 +368,15 @@ func (m *Manager) cleanUp(ctx context.Context, orgID string, after runnerCleanup
 	}
 	if after.release != "" {
 		m.releaseIfHeld(ctx, after.release, "completed", true)
+	}
+	if after.destroyMachine != "" && m.machines != nil {
+		if leases, err := m.st.System().ActiveLeasesByMachine(ctx, after.destroyMachine, m.now()); err == nil && len(leases) == 0 {
+			if inst, err := m.st.System().Machine(ctx, after.destroyMachine); err == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner && !inst.State.IsTerminal() {
+				if err := m.machines.DeleteMachine(ctx, after.destroyMachine); err != nil {
+					m.log.Warn("delete unheld untrusted runner machine failed", "machine", after.destroyMachine, "err", err)
+				}
+			}
+		}
 	}
 	return after.stop != nil || after.release != "" || after.requeued
 }

@@ -96,17 +96,25 @@ func (s *orgStore) SetVolumeNode(ctx context.Context, serviceID, environmentID, 
 	return nil
 }
 
-// Stopped services and database members keep their volumes even without a live instance.
+// Stopped services, database members, and persistent or volume-backed sandboxes keep their data
+// even without a live container.
 func (s *orgStore) DataNodeIDs(ctx context.Context) ([]string, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT DISTINCT p.node_id FROM (
-		SELECT org_id, service_id, environment_id, node_id FROM volume_nodes WHERE org_id = ?
-		UNION ALL
-		SELECT org_id, service_id, environment_id, node_id FROM db_members WHERE org_id = ?
-	) p
-	JOIN services s ON s.org_id = p.org_id AND s.id = p.service_id
-	JOIN environments e ON e.org_id = p.org_id AND e.id = p.environment_id
-	WHERE p.node_id <> '' AND s.deleting_at = 0 AND e.status NOT IN ('deleted','archiving','archived')
-	ORDER BY p.node_id`, s.org, s.org)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT DISTINCT node_id FROM (
+		SELECT p.node_id AS node_id FROM (
+			SELECT org_id, service_id, environment_id, node_id FROM volume_nodes WHERE org_id = ?
+			UNION ALL
+			SELECT org_id, service_id, environment_id, node_id FROM db_members WHERE org_id = ?
+		) p
+		JOIN services s ON s.org_id = p.org_id AND s.id = p.service_id
+		JOIN environments e ON e.org_id = p.org_id AND e.id = p.environment_id
+		WHERE p.node_id <> '' AND s.deleting_at = 0 AND e.status NOT IN ('deleted','archiving','archived')
+		UNION
+		SELECT node_id FROM sandboxes
+		WHERE org_id = ? AND node_id <> ''
+		  AND (storage_mode = 'volume' OR lifecycle_mode = 'persistent')
+		  AND status NOT IN ('deleted','expired','failed')
+	) d
+	ORDER BY node_id`, s.org, s.org, s.org)
 	if err != nil {
 		return nil, err
 	}

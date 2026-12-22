@@ -1278,12 +1278,23 @@ async function readBody(res: Response, progress: () => void): Promise<Uint8Array
   const chunks: Uint8Array[] = [];
   let size = 0;
   const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    size += value.byteLength;
-    progress();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+      progress();
+    }
+  } catch (e) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel failures on an already-errored stream
+    }
+    throw e;
+  } finally {
+    reader.releaseLock();
   }
   const out = new Uint8Array(size);
   let at = 0;
@@ -1630,6 +1641,7 @@ export class SandboxDataClient {
     const p = path.trim() || '/home/user';
     const params = new URLSearchParams({ path: p });
     if (opts.debounceMs) params.set('debounce_ms', String(opts.debounceMs));
+    if (opts.signal?.aborted) return;
     let res: Response;
     try {
       // No timeout: SSE watch streams are long-lived. The signal goes to fetch itself so it
@@ -1640,6 +1652,7 @@ export class SandboxDataClient {
         signal: opts.signal ?? new AbortController().signal,
       });
     } catch (e) {
+      if (opts.signal?.aborted) return;
       throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
     }
     if (res.status < 200 || res.status > 299) {
@@ -1719,7 +1732,13 @@ export class SandboxDataClient {
       return;
     }
 
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      if (opts.signal?.aborted) return;
+      throw new BerthError('network', `watch stream failed: ${(e as Error)?.message ?? e}`, { cause: e });
+    }
     for (const rawLine of text.split(/\r?\n/)) {
       const ev = processLine(rawLine);
       if (ev) yield ev;

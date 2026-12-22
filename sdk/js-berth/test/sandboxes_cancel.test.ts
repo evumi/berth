@@ -75,4 +75,71 @@ describe('sandbox data client cancellation', () => {
     const strict = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: slow(12, 20) });
     await expect(soon(strict.downloadFileStream('/home/user/big', { timeoutMs: 100 }))).rejects.toMatchObject({ code: 'timeout' });
   });
+
+  it('releases the response ReadableStream reader lock on completion, timeout, and abort', async () => {
+    const streams: ReadableStream<Uint8Array>[] = [];
+    const makeFetch = (mode: 'ok' | 'stall'): FetchLike => async (_url, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array([1, 2, 3]));
+          if (mode === 'ok') {
+            c.close();
+          } else {
+            init.signal.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')), { once: true });
+          }
+        },
+      });
+      streams.push(stream);
+      return new Response(stream);
+    };
+
+    const okClient = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: makeFetch('ok') });
+    expect(await okClient.downloadFileStream('/home/user/a')).toEqual(new Uint8Array([1, 2, 3]));
+    expect(streams[0].locked).toBe(false);
+
+    const stallClient = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: makeFetch('stall'), timeoutMs: 30 });
+    await expect(soon(stallClient.downloadFileStream('/home/user/b'))).rejects.toMatchObject({ code: 'timeout' });
+    expect(streams[1].locked).toBe(false);
+
+    const ac = new AbortController();
+    const dl = stallClient.downloadFileStream('/home/user/c', { signal: ac.signal });
+    setTimeout(() => ac.abort(), 10);
+    await expect(soon(dl)).rejects.toMatchObject({ code: 'network' });
+    expect(streams[2].locked).toBe(false);
+  });
+
+  it('ends watchFiles cleanly when aborted before response headers arrive', async () => {
+    let called = 0;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const dcPre = new SandboxDataClient('https://node.example.com', 'bst_v1.x', {
+      fetch: async () => {
+        called++;
+        return new Response('');
+      },
+    });
+    const preEvents: string[] = [];
+    for await (const ev of dcPre.watchFiles('/home/user', { signal: preAborted.signal })) {
+      preEvents.push(ev.path);
+    }
+    expect(preEvents).toEqual([]);
+    expect(called).toBe(0);
+
+    const hangingFetch: FetchLike = (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    const dcHang = new SandboxDataClient('https://node.example.com', 'bst_v1.x', { fetch: hangingFetch });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 10);
+    const seen: string[] = [];
+    await soon(
+      (async () => {
+        for await (const ev of dcHang.watchFiles('/home/user', { signal: ac.signal })) {
+          seen.push(ev.path);
+        }
+      })(),
+    );
+    expect(seen).toEqual([]);
+  });
 });

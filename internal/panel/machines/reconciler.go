@@ -58,14 +58,28 @@ func (m *Manager) dataNodes(ctx context.Context) (map[string]bool, error) {
 	return nodes, nil
 }
 
-// holdsData reports whether a service's data would go with the machine. The scheduler places none
-// there, but a machine can have some from before it did so. What cannot be told counts as data.
-func (m *Manager) holdsData(ctx context.Context, inst core.MachineInstance, live []*core.Instance, pins func() (map[string]bool, error)) bool {
+// holdsData reports whether a service's or sandbox's data would go with the machine. The scheduler
+// places none there, but a machine can have some from before it did so. What cannot be told counts as data.
+func (m *Manager) holdsData(
+	ctx context.Context,
+	inst core.MachineInstance,
+	live []*core.Instance,
+	dataSandboxNodes map[string]bool,
+	dataErr error,
+	pins func() (map[string]bool, error),
+) bool {
 	if inst.BootstrapMode != core.BootstrapBerthNode || inst.NodeID == "" {
 		return false
 	}
-	nodes, err := pins()
-	held := nodes[inst.NodeID]
+	held := dataSandboxNodes[inst.NodeID]
+	err := dataErr
+	if !held && err == nil {
+		var nodes map[string]bool
+		nodes, err = pins()
+		if err == nil {
+			held = nodes[inst.NodeID]
+		}
+	}
 	for _, li := range live { // A running container can predate its durable placement record.
 		if held || err != nil {
 			break
@@ -89,15 +103,65 @@ func (m *Manager) holdsData(ctx context.Context, inst core.MachineInstance, live
 	return held
 }
 
+// sandboxNodeState loads active/paused and persistent/volume sandbox occupancy across all nodes.
+func (m *Manager) sandboxNodeState(ctx context.Context) (busyNodes, dataNodes map[string]bool, err error) {
+	sandboxes, err := m.st.System().MeterableSandboxes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	busyNodes = make(map[string]bool)
+	dataNodes = make(map[string]bool)
+	for i := range sandboxes {
+		sb := &sandboxes[i]
+		if sb.NodeID == "" {
+			continue
+		}
+		switch sb.Status {
+		case core.SandboxCreating, core.SandboxRunning, core.SandboxStarting, core.SandboxResuming,
+			core.SandboxPausing, core.SandboxPaused:
+			busyNodes[sb.NodeID] = true
+		}
+		if sb.StorageMode == core.SandboxStorageVolume || sb.LifecycleMode == core.SandboxLifecyclePersistent {
+			dataNodes[sb.NodeID] = true
+		}
+	}
+	return busyNodes, dataNodes, nil
+}
+
+// checkNodeSandboxes inspects per-node active and paused sandboxes (catching creating/starting/resuming
+// states omitted from MeterableSandboxes). Errors fail closed (busy=true, err!=nil).
+func (m *Manager) checkNodeSandboxes(ctx context.Context, nodeID string) (busy, hasVolume bool, err error) {
+	if nodeID == "" {
+		return false, false, nil
+	}
+	activeRefs, err := m.st.System().ActiveSandboxesByNode(ctx, nodeID)
+	if err != nil {
+		return true, false, fmt.Errorf("list active sandboxes on node %s: %w", nodeID, err)
+	}
+	for _, r := range activeRefs {
+		busy = true
+		if r.StorageMode == core.SandboxStorageVolume {
+			hasVolume = true
+		}
+	}
+	pausedRefs, err := m.st.System().PausedSandboxesByNode(ctx, nodeID)
+	if err != nil {
+		return true, hasVolume, fmt.Errorf("list paused sandboxes on node %s: %w", nodeID, err)
+	}
+	for _, r := range pausedRefs {
+		busy = true
+		if r.StorageMode == core.SandboxStorageVolume {
+			hasVolume = true
+		}
+	}
+	return busy, hasVolume, nil
+}
+
 // ReconcileOnce executes a full sweep: lease expiration, stuck-boot teardown,
 // billing-aware idle reclamation, max-lifetime enforcement, and cloud orphan cleanup.
 func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 	var rep ReconcileReport
 	now := m.now()
-
-	if n, err := m.st.System().ExpireStaleLeases(ctx, now); err == nil {
-		rep.ExpiredLeases = n
-	}
 
 	poolsSlice, err := m.st.System().ListMachinePools(ctx)
 	if err != nil {
@@ -113,14 +177,49 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 		return rep, err
 	}
 
+	// Fail-closed standalone runner VM reuse: if any standalone runner VM has a lease expiring
+	// without clean completion, force it single-use before releasing stale leases so it can
+	// never re-enter the same_org_hourly warm pool after an unverified/timed-out job.
+	expiredStandalone := map[string]bool{}
+	for i := range active {
+		inst := &active[i]
+		if inst.BootstrapMode != core.BootstrapStandaloneRunner || inst.State.IsTerminal() {
+			continue
+		}
+		unreleased, lerr := m.st.System().ActiveLeasesByMachine(ctx, inst.ID, time.Time{})
+		if lerr != nil {
+			continue
+		}
+		for _, l := range unreleased {
+			if !l.ExpiresAt.After(now) {
+				expiredStandalone[inst.ID] = true
+				if inst.ReusePolicy != core.ReuseEphemeralVM || inst.BoundOrgID != "" {
+					policy, unbound := core.ReuseEphemeralVM, ""
+					if err := m.st.System().TransitionMachineState(ctx, inst.ID, inst.State, inst.State, store.MachineUpdate{
+						ReusePolicy: &policy,
+						BoundOrgID:  &unbound,
+					}); err == nil {
+						inst.ReusePolicy = policy
+						inst.BoundOrgID = unbound
+					}
+				}
+				break
+			}
+		}
+	}
+
+	if n, err := m.st.System().ExpireStaleLeases(ctx, now); err == nil {
+		rep.ExpiredLeases = n
+	}
+
 	// Count active machines per pool so idle reclamation respects pool.MinInstances.
 	poolCount := map[string]int{}
 	for _, inst := range active {
 		poolCount[inst.PoolID]++
 	}
 
-	// Track nodes running live Berth application instances so elastic worker VMs are never
-	// treated as idle while serving containers. Fail closed if we cannot read live instances.
+	// Track nodes running live Berth application instances and sandboxes so elastic worker VMs are
+	// never treated as idle while serving containers or sandboxes. Fail closed on store errors.
 	liveByNode := make(map[string][]*core.Instance)
 	live, lerr := m.st.System().AllLiveInstances(ctx)
 	if lerr != nil {
@@ -132,10 +231,14 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			liveByNode[li.NodeID] = append(liveByNode[li.NodeID], li)
 		}
 	}
+	sandboxBusyByNode, dataSandboxByNode, serr := m.sandboxNodeState(ctx)
+	if serr != nil {
+		return rep, fmt.Errorf("reconcile: list sandboxes: %w", serr)
+	}
 	// Read the org-scoped placements at most once per sweep, only if a node faces deletion.
 	pins := sync.OnceValues(func() (map[string]bool, error) { return m.dataNodes(ctx) })
-	holdsData := func(inst core.MachineInstance) bool {
-		return m.holdsData(ctx, inst, liveByNode[inst.NodeID], pins)
+	holdsData := func(inst core.MachineInstance, extraErr error) bool {
+		return m.holdsData(ctx, inst, liveByNode[inst.NodeID], dataSandboxByNode, extraErr, pins)
 	}
 
 	for _, inst := range active {
@@ -143,7 +246,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 
 		// 0. Retry any machine left in deleting state from a previous transient cloud API failure.
 		if inst.State == core.MachineDeleting {
-			if holdsData(inst) {
+			if holdsData(inst, nil) {
 				continue
 			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
@@ -159,7 +262,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if hasPool && pool.BootTimeoutSeconds > 0 {
 				timeout = time.Duration(pool.BootTimeoutSeconds) * time.Second
 			}
-			if now.Sub(inst.CreatedAt) >= timeout && !holdsData(inst) {
+			if now.Sub(inst.CreatedAt) >= timeout && !holdsData(inst, nil) {
 				if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 					rep.TimedOutBoots++
 					poolCount[inst.PoolID]--
@@ -168,10 +271,29 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			continue
 		}
 
-		nodeBusy := inst.BootstrapMode == core.BootstrapBerthNode && len(liveByNode[inst.NodeID]) > 0
+		nodeBusy := inst.BootstrapMode == core.BootstrapBerthNode && (len(liveByNode[inst.NodeID]) > 0 || sandboxBusyByNode[inst.NodeID])
+		var nodeSbxErr error
+		if inst.BootstrapMode == core.BootstrapBerthNode && inst.NodeID != "" {
+			sbxBusy, sbxVol, err := m.checkNodeSandboxes(ctx, inst.NodeID)
+			if err != nil {
+				nodeSbxErr = err
+				nodeBusy = true
+			} else {
+				if sbxBusy {
+					nodeBusy = true
+				}
+				if sbxVol {
+					dataSandboxByNode[inst.NodeID] = true
+				}
+			}
+		}
 
-		// 2. Hard max_lifetime exceeded -> drain busy Berth nodes with a 5-minute grace window before force delete.
+		// 2. Hard max_lifetime exceeded -> preserve data-holding nodes (without draining them);
+		// otherwise drain busy stateless Berth nodes with a 5-minute grace window before force delete.
 		if !inst.ExpiresAt.IsZero() && !now.Before(inst.ExpiresAt) {
+			if holdsData(inst, nodeSbxErr) {
+				continue
+			}
 			if nodeBusy {
 				if inst.State == core.MachineReady {
 					_ = m.DrainMachine(ctx, inst.ID)
@@ -180,9 +302,6 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 				if inst.State == core.MachineDraining && now.Sub(inst.ExpiresAt) < 5*time.Minute {
 					continue
 				}
-			}
-			if holdsData(inst) {
-				continue
 			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 				rep.ExpiredLifetime++
@@ -199,9 +318,18 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			continue
 		}
 
+		// A standalone runner VM whose lease expired without clean verification is destroyed immediately.
+		if expiredStandalone[inst.ID] {
+			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
+				rep.ReclaimedIdle++
+				poolCount[inst.PoolID]--
+			}
+			continue
+		}
+
 		// 3. Draining machine with zero leases and zero live instances -> complete teardown.
 		if inst.State == core.MachineDraining {
-			if nodeBusy || holdsData(inst) {
+			if nodeBusy || holdsData(inst, nodeSbxErr) {
 				continue
 			}
 			if err := m.DeleteMachine(ctx, inst.ID); err == nil {
@@ -211,7 +339,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			continue
 		}
 
-		// 4. Ready machine with zero leases -> skip if serving live containers, else apply billing-aware idle policy.
+		// 4. Ready machine with zero leases -> skip if serving live containers/sandboxes, else apply billing-aware idle policy.
 		if inst.State == core.MachineReady && hasPool {
 			if nodeBusy {
 				_ = m.st.System().TransitionMachineState(ctx, inst.ID, core.MachineReady, core.MachineReady, store.MachineUpdate{LastActiveAt: &now})
@@ -220,7 +348,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if poolCount[inst.PoolID] <= pool.MinInstances {
 				continue
 			}
-			if ShouldReclaimIdle(inst, pool, now) && !holdsData(inst) {
+			if ShouldReclaimIdle(inst, pool, now) && !holdsData(inst, nodeSbxErr) {
 				if err := m.DeleteMachine(ctx, inst.ID); err == nil {
 					rep.ReclaimedIdle++
 					poolCount[inst.PoolID]--
@@ -308,7 +436,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if !ci.CreatedAt.IsZero() && now.Sub(ci.CreatedAt) < orphanCreationGrace {
 				continue
 			}
-			if err == nil && holdsData(*rec) {
+			if err == nil && holdsData(*rec, nil) {
 				continue
 			}
 			// Only a confirmed missing or terminal record is eligible for orphan cleanup.

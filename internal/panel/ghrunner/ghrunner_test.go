@@ -40,12 +40,13 @@ func migratedDB(path string) error {
 }
 
 type fakeGH struct {
-	mu       sync.Mutex
-	isFork   bool
-	jitCalls int
-	names    []string // runner names, in the order GitHub was asked for them
-	statuses map[int64]string
-	runners  map[int64]string // the runner GitHub says a job is on
+	mu          sync.Mutex
+	isFork      bool
+	jitCalls    int
+	names       []string // runner names, in the order GitHub was asked for them
+	statuses    map[int64]string
+	conclusions map[int64]string
+	runners     map[int64]string // the runner GitHub says a job is on
 }
 
 func (f *fakeGH) GenerateRepoJITConfig(_ context.Context, _, _ int64, name string, _ []string) (*github.JITRunnerConfig, error) {
@@ -66,7 +67,11 @@ func (f *fakeGH) GetWorkflowJob(_ context.Context, _, _, jobID int64) (*github.W
 	if st == "" {
 		st = "in_progress"
 	}
-	return &github.WorkflowJobDetails{ID: jobID, Status: st, Conclusion: "success", RunnerName: f.runners[jobID]}, nil
+	conc := f.conclusions[jobID]
+	if conc == "" {
+		conc = "success"
+	}
+	return &github.WorkflowJobDetails{ID: jobID, Status: st, Conclusion: conc, RunnerName: f.runners[jobID]}, nil
 }
 
 func (f *fakeGH) IsWorkflowRunFromFork(_ context.Context, _, _, _ int64) (bool, error) {
@@ -285,7 +290,13 @@ func TestCostFirstThreeTierSchedulingAndHourlyReuse(t *testing.T) {
 	if err != nil || ex.InitialJob == nil || ex.InitialJob.JobID != j3.LeaseID || ex.InitialJob.CacheToken == "" {
 		t.Fatalf("VM bootstrap exchange unexpected: %+v err=%v", ex, err)
 	}
-	// VM completes j3 after 4 minutes.
+	// VM completes j3 after 4 minutes (GitHub confirms j3 ran on this lease).
+	if err := rm.HandleWorkflowJob(ctx, orgID, github.WorkflowJobEvent{
+		Action: "in_progress", InstallationID: 1, RepoID: 10, RepoFullName: "acme/web", IsPrivate: true,
+		RunID: 102, JobID: 1003, Labels: []string{"self-hosted", "berth", "vm"}, RunnerName: "berth-" + j3.LeaseID,
+	}); err != nil {
+		t.Fatalf("job 1003 in_progress: %v", err)
+	}
 	t4 := clock.Load().Add(4 * time.Minute)
 	clock.Store(&t4)
 	if err := rm.CompleteJobFromMachine(ctx, ex.RunnerToken, ex.InitialJob.JobID, "completed"); err != nil {
@@ -307,6 +318,12 @@ func TestCostFirstThreeTierSchedulingAndHourlyReuse(t *testing.T) {
 	claim, err := rm.ClaimJobForMachine(ctx, ex.RunnerToken)
 	if err != nil || claim.Action != "run" || claim.Job == nil || claim.Job.JobID != j4.LeaseID {
 		t.Fatalf("expected VM to claim j4: %+v err=%v", claim, err)
+	}
+	if err := rm.HandleWorkflowJob(ctx, orgID, github.WorkflowJobEvent{
+		Action: "in_progress", InstallationID: 1, RepoID: 11, RepoFullName: "acme/api", IsPrivate: true,
+		RunID: 103, JobID: 1004, Labels: []string{"self-hosted", "berth", "vm"}, RunnerName: "berth-" + j4.LeaseID,
+	}); err != nil {
+		t.Fatalf("job 1004 in_progress: %v", err)
 	}
 	if err := rm.CompleteJobFromMachine(ctx, ex.RunnerToken, claim.Job.JobID, "completed"); err != nil {
 		t.Fatal(err)

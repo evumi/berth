@@ -222,24 +222,26 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	// StopStream with the request id stops an import (registered before it waits for a slot,
 	// so a stop that arrives early is not lost). The session's end stops it too.
 	var importCtx context.Context
+	var importCancel context.CancelFunc
 	if msg.GetRunImport() != nil {
-		var stop context.CancelFunc
-		importCtx, stop = context.WithCancel(sessCtx)
-		d.addStream(id, stop)
+		importCtx, importCancel = context.WithCancel(sessCtx)
+		d.addStream(id, importCancel)
 	}
 	// The same for a CI runner: until its image is there, no container shows that it is coming.
 	runner, runnerCtx := "", agentCtx
+	var runnerCancel context.CancelFunc
 	if r := msg.GetRunEphemeralRunner(); r != nil {
-		var stop context.CancelFunc
-		runnerCtx, stop = context.WithCancel(agentCtx)
+		runnerCtx, runnerCancel = context.WithCancel(agentCtx)
 		runner = runnerStream(r.GetOrgId(), r.GetJobId())
-		d.addStream(runner, stop)
+		d.addStream(runner, runnerCancel)
 	}
 	go func() {
-		if importCtx != nil {
+		if importCancel != nil {
+			defer importCancel()
 			defer d.removeStream(id)
 		}
-		if runner != "" {
+		if runnerCancel != nil {
+			defer runnerCancel()
 			defer d.removeStream(runner)
 		}
 		sem := d.cmdSem
@@ -308,27 +310,37 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// and must not hold deploy command slots.
 			sem = nil
 		}
+		abortCanceled := func() {
+			res := &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}
+			if browseCancel != nil && ctx.Err() != nil {
+				res.Error = "command expired"
+			}
+			if importCtx != nil {
+				res = canceledImport(nil)
+				res.RequestId = id
+			}
+			stopped := runner != "" && d.streamStopped(runner)
+			if stopped {
+				res.Error = "the runner was stopped"
+			}
+			d.cache.finish(id, entry, res, stopped)
+			d.result(agentCtx, res)
+		}
+		if ctx.Err() != nil {
+			abortCanceled()
+			return
+		}
 		if sem != nil {
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
-				res := &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}
-				if importCtx != nil {
-					res = canceledImport(nil)
-					res.RequestId = id
-				}
-				stopped := runner != "" && d.streamStopped(runner)
-				if stopped {
-					res.Error = "the runner was stopped"
-				}
-				d.cache.finish(id, entry, res, stopped)
-				d.result(agentCtx, res)
+				abortCanceled()
 				return
 			}
 			defer func() { <-sem }()
 		}
 		if ctx.Err() != nil {
-			d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "command expired"}, false)
+			abortCanceled()
 			return
 		}
 

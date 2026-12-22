@@ -178,3 +178,74 @@ func TestDataNodeIDs(t *testing.T) {
 	must(t, os.MarkServiceDeleting(ctx, g.service.ID))
 	check()
 }
+
+func TestDataNodeIDsIncludesSandboxesAndCrossTenantIsolation(t *testing.T) {
+	db := openTest(t)
+	gA := buildGraph(t, db, "alpha", 201)
+	gB := buildGraph(t, db, "beta", 202)
+	ctx := context.Background()
+	orgA := db.Org(gA.org.ID)
+	orgB := db.Org(gB.org.ID)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	mkSandbox := func(os interface {
+		CreateSandbox(context.Context, *core.Sandbox) error
+	}, id, nodeID string, storage core.SandboxStorageMode, lifecycle core.SandboxLifecycleMode, status core.SandboxStatus) {
+		t.Helper()
+		must(t, os.CreateSandbox(ctx, &core.Sandbox{
+			ID:                 id,
+			Name:               id,
+			Template:           "alpine",
+			Image:              "alpine:3.21",
+			NodeID:             nodeID,
+			Status:             status,
+			CPUMilli:           500,
+			MemoryMB:           256,
+			DiskMB:             512,
+			NetworkMode:        core.SandboxNetworkIsolated,
+			RuntimeMode:        core.SandboxRuntimeRunsc,
+			RootfsMode:         core.SandboxRootfsReadonly,
+			StorageMode:        storage,
+			WorkspaceMode:      core.SandboxWorkspaceWrite,
+			LifecycleMode:      lifecycle,
+			IdleAction:         core.SandboxIdleKill,
+			IdleTimeoutSeconds: 300,
+			TokenEpoch:         1,
+			CreatedAt:          now,
+		}))
+	}
+
+	// Running volume sandbox, stopped volume sandbox, and paused persistent tmpfs sandbox all protect their node.
+	mkSandbox(orgA, "sbx_vol_run", "n_vol_run", core.SandboxStorageVolume, core.SandboxLifecycleEphemeral, core.SandboxRunning)
+	mkSandbox(orgA, "sbx_vol_stop", "n_vol_stop", core.SandboxStorageVolume, core.SandboxLifecycleEphemeral, core.SandboxStopped)
+	mkSandbox(orgA, "sbx_persist", "n_persist", core.SandboxStorageTmpfs, core.SandboxLifecyclePersistent, core.SandboxPaused)
+	// Ephemeral tmpfs and terminal failed/expired sandboxes must NOT pin nodes.
+	mkSandbox(orgA, "sbx_ephem", "n_ephem", core.SandboxStorageTmpfs, core.SandboxLifecycleEphemeral, core.SandboxRunning)
+	mkSandbox(orgA, "sbx_failed", "n_failed", core.SandboxStorageVolume, core.SandboxLifecyclePersistent, core.SandboxFailed)
+	mkSandbox(orgA, "sbx_expired", "n_expired", core.SandboxStorageVolume, core.SandboxLifecyclePersistent, core.SandboxExpired)
+	// Another org's volume sandbox must stay strictly isolated to orgB.
+	mkSandbox(orgB, "sbx_beta_vol", "n_beta_vol", core.SandboxStorageVolume, core.SandboxLifecyclePersistent, core.SandboxStopped)
+
+	gotA, err := orgA.DataNodeIDs(ctx)
+	must(t, err)
+	wantA := []string{"n_persist", "n_vol_run", "n_vol_stop"}
+	if !slices.Equal(gotA, wantA) {
+		t.Fatalf("orgA DataNodeIDs = %v, want %v", gotA, wantA)
+	}
+
+	gotB, err := orgB.DataNodeIDs(ctx)
+	must(t, err)
+	wantB := []string{"n_beta_vol"}
+	if !slices.Equal(gotB, wantB) {
+		t.Fatalf("orgB DataNodeIDs = %v, want %v", gotB, wantB)
+	}
+
+	// Deleting a volume sandbox removes its node from DataNodeIDs.
+	must(t, orgA.DeleteSandbox(ctx, "sbx_vol_stop"))
+	gotA, err = orgA.DataNodeIDs(ctx)
+	must(t, err)
+	wantA = []string{"n_persist", "n_vol_run"}
+	if !slices.Equal(gotA, wantA) {
+		t.Fatalf("orgA DataNodeIDs after delete = %v, want %v", gotA, wantA)
+	}
+}

@@ -418,6 +418,12 @@ func TestCacheProxyRemembersDemotedRunners(t *testing.T) {
 	token := func(lease string) string { return c.MintRunnerToken("org_a", 1, lease, false, now.Add(5*time.Hour)) }
 	taken, other := token("mls_taken"), token("mls_other")
 	c.Demote("mls_taken")
+	// Fail-closed promoted runner token also survives a panel restart.
+	roTok := c.MintRunnerToken("org_a", 1, "mls_promoted", true, now.Add(5*time.Hour))
+	if code := reserveCache(c, roTok, "before-promote"); code != http.StatusForbidden {
+		t.Fatalf("unpromoted runner token: %d, want 403", code)
+	}
+	c.Promote("mls_promoted")
 	c = open()
 	if code := reserveCache(c, taken, "a"); code != http.StatusForbidden {
 		t.Errorf("the demoted runner after a restart: %d", code)
@@ -425,11 +431,128 @@ func TestCacheProxyRemembersDemotedRunners(t *testing.T) {
 	if code := reserveCache(c, other, "b"); code != http.StatusCreated {
 		t.Errorf("another runner: %d", code)
 	}
+	if code := reserveCache(c, roTok, "after-restart"); code != http.StatusCreated {
+		t.Errorf("the promoted runner after a restart: %d, want 201", code)
+	}
 	now = now.Add(8 * time.Hour) // every token made before the demotion has expired
 	c = open()
 	c.Demote("mls_next")
 	raw, err := os.ReadFile(filepath.Join(dir, "index.json"))
-	if err != nil || !strings.Contains(string(raw), "mls_next") || strings.Contains(string(raw), "mls_taken") {
+	if err != nil || !strings.Contains(string(raw), "mls_next") || strings.Contains(string(raw), "mls_taken") || strings.Contains(string(raw), "mls_promoted") {
 		t.Errorf("index %s, %v", raw, err)
+	}
+}
+
+// blockingResponseWriter stalls after the first Write until release is closed.
+type blockingResponseWriter struct {
+	hdr     http.Header
+	code    int
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	n       int
+}
+
+func (w *blockingResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = http.Header{}
+	}
+	return w.hdr
+}
+
+func (w *blockingResponseWriter) WriteHeader(code int) { w.code = code }
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	w.once.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	w.n += len(p)
+	return len(p), nil
+}
+
+// Streaming downloads and slow HTTP error writes during upload must never hold c.mu.Lock()
+// or block concurrent cache operations (lookup, reserve, upload, download).
+func TestCacheProxyConcurrentStreamingDoesNotBlockOtherOps(t *testing.T) {
+	e := newBudgetEnv(t, 4*1024*kib)
+	// Put a 256 KiB blob (4x 64 KiB read chunks).
+	id := e.put("org_a", "big", 256*kib)
+
+	// 1. Start a streaming download whose client stalls on Write.
+	dlWriter := &blockingResponseWriter{started: make(chan struct{}), release: make(chan struct{})}
+	dlDone := make(chan struct{})
+	go func() {
+		defer close(dlDone)
+		req := httptest.NewRequest(http.MethodGet, "/blobs/"+strconv.FormatInt(id, 10), nil)
+		req.Header.Set("Authorization", "Bearer "+e.cache.MintToken("org_a", 1, true, e.now.Add(time.Hour)))
+		e.cache.ServeHTTP(dlWriter, req)
+	}()
+	<-dlWriter.started
+
+	// While the streaming download is stalled, other cache ops must finish immediately without blocking!
+	opsDone := make(chan struct{})
+	go func() {
+		defer close(opsDone)
+		rec := e.do("org_a", http.MethodGet, "/_apis/artifactcache/cache?keys=big&version=v", nil, "")
+		if rec.Code != http.StatusOK {
+			t.Errorf("concurrent lookup during streaming download = %d", rec.Code)
+		}
+		// Upload a multi-chunk ranged blob (256 KiB) concurrently.
+		id2 := e.mustReserve("org_b", "other", 256*kib)
+		if code := e.patch("org_b", id2, strings.NewReader(strings.Repeat("b", 256*kib)), fmt.Sprintf("bytes 0-%d/*", 256*kib-1)); code != http.StatusNoContent {
+			t.Errorf("concurrent upload during streaming download = %d", code)
+		}
+		if code := e.commit("org_b", id2); code != http.StatusNoContent {
+			t.Errorf("concurrent commit during streaming download = %d", code)
+		}
+	}()
+	select {
+	case <-opsDone:
+	case <-time.After(3 * time.Second):
+		close(dlWriter.release)
+		t.Fatal("concurrent cache ops blocked behind streaming download")
+	}
+	close(dlWriter.release)
+	<-dlDone
+	if dlWriter.n != 256*kib {
+		t.Fatalf("download wrote %d bytes, want %d", dlWriter.n, 256*kib)
+	}
+
+	// 2. A stalled HTTP 507 error response during upload must NOT hold c.mu.Lock() either.
+	e2 := newBudgetEnv(t, 128*kib)
+	e2.put("org_a", "fill", 100*kib)
+	overID := e2.mustReserve("org_b", "over", 0)
+	errWriter := &blockingResponseWriter{started: make(chan struct{}), release: make(chan struct{})}
+	errDone := make(chan struct{})
+	go func() {
+		defer close(errDone)
+		// Body > 128 KiB total budget triggers 507 inside handleUpload; Write blocks until released.
+		req := httptest.NewRequest(http.MethodPatch, "/_apis/artifactcache/caches/"+strconv.FormatInt(overID, 10),
+			strings.NewReader(strings.Repeat("x", 200*kib)))
+		req.Header.Set("Authorization", "Bearer "+e2.cache.MintToken("org_b", 1, false, e2.now.Add(time.Hour)))
+		e2.cache.ServeHTTP(errWriter, req)
+	}()
+	<-errWriter.started
+
+	lookupDone := make(chan int, 1)
+	go func() {
+		lookupDone <- e2.do("org_a", http.MethodGet, "/_apis/artifactcache/cache?keys=fill&version=v", nil, "").Code
+	}()
+	select {
+	case code := <-lookupDone:
+		if code != http.StatusOK && code != http.StatusNoContent {
+			t.Fatalf("concurrent lookup during stalled 507 write = %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		close(errWriter.release)
+		t.Fatal("c.mu was held while writing 507 HTTP error response")
+	}
+	close(errWriter.release)
+	<-errDone
+	if errWriter.code != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 on budget overflow, got %d", errWriter.code)
 	}
 }

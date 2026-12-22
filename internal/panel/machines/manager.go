@@ -549,7 +549,41 @@ func (m *Manager) SetKillSwitch(ctx context.Context, paused bool, reason, actorI
 		if err != nil {
 			return ks, 0, err
 		}
+		// Protect enrolled berth_node machines that hold durable tenant data (volumes,
+		// database members, live stateful instances, or persistent/volume sandboxes), fail-closed.
+		liveByNode := make(map[string][]*core.Instance)
+		live, liveErr := m.st.System().AllLiveInstances(ctx)
+		if liveErr == nil {
+			for i := range live {
+				li := &live[i]
+				if li.NodeID != "" {
+					liveByNode[li.NodeID] = append(liveByNode[li.NodeID], li)
+				}
+			}
+		}
+		_, dataSandboxByNode, sbxErr := m.sandboxNodeState(ctx)
+		if dataSandboxByNode == nil {
+			dataSandboxByNode = map[string]bool{}
+		}
+		pins := sync.OnceValues(func() (map[string]bool, error) { return m.dataNodes(ctx) })
 		for _, inst := range list {
+			if inst.BootstrapMode == core.BootstrapBerthNode && inst.NodeID != "" {
+				dataErr := liveErr
+				if dataErr == nil {
+					dataErr = sbxErr
+				}
+				if dataErr == nil {
+					if _, sbxVol, nerr := m.checkNodeSandboxes(ctx, inst.NodeID); nerr != nil {
+						dataErr = nerr
+					} else if sbxVol {
+						dataSandboxByNode[inst.NodeID] = true
+					}
+				}
+				if m.holdsData(ctx, inst, liveByNode[inst.NodeID], dataSandboxByNode, dataErr, pins) {
+					m.log.Warn("kill-switch skipping elastic machine holding tenant data", "machine", inst.ID, "node", inst.NodeID)
+					continue
+				}
+			}
 			if err := m.DeleteMachine(ctx, inst.ID); err != nil {
 				m.log.Warn("kill-switch delete machine failed", "machine", inst.ID, "err", err)
 				continue
