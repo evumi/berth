@@ -101,9 +101,10 @@ A conditional request (`If-None-Match` / `If-Modified-Since`) matching a fresh e
   purge per hostname of the service and refreshes routes. Purges travel in
   `ApplyRoutes.edge.purge` (`{id, host, prefix}`) for ten minutes; every ingress node executes
   each id once (the ids it ran are kept with the table). A newer purge of a host drops the
-  older ones it covers (same prefix, a longer one, or all of them when it has no prefix), and
-  the list is capped at 256 entries, oldest first. A `PURGE` method from backends is out of
-  scope.
+  older ones it covers (same prefix, a longer one, or all of them when it has no prefix). A host
+  has at most 64 prefixes in the list; the next one becomes a purge of the whole host. Beyond
+  2048 entries in all the oldest go first, never those of the request itself. A `PURGE` method
+  from backends is out of scope.
 
 ## Pipeline
 

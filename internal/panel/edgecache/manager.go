@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,10 +29,15 @@ const purgeWindow = 10 * time.Minute
 // maxPrefix bounds a purge prefix.
 const maxPrefix = 512
 
-// maxPurges bounds the list the edge table carries: a purge of a host supersedes the older
-// purges of that host it covers (same prefix, a longer one, or any when it has none), and
-// beyond this many distinct purges inside purgeWindow the oldest go first.
-const maxPurges = 256
+// The list the edge table carries is bounded twice. A purge of a host supersedes the older purges
+// of that host it covers (same prefix, a longer one, or any when it has none), and in place of
+// more than maxHostPurges a host gets one purge of everything: a site that purges page by page
+// cannot push the purges of others off the list. Beyond maxPurges the oldest go first, but never
+// those of the request at hand, which no node has seen yet.
+const (
+	maxHostPurges = 64
+	maxPurges     = 2048
+)
 
 type Agents interface {
 	EdgeCacheStatus(nodeID string) (agentsrv.EdgeCacheStatus, bool)
@@ -204,17 +210,26 @@ func (m *Manager) purgeHosts(ctx context.Context, hosts []string, prefix string)
 	for _, h := range hosts {
 		m.seq++
 		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(h), prefix: prefix, at: now}
-		kept := m.purges[:0]
-		for _, q := range m.purges {
-			if q.host != p.host || !strings.HasPrefix(q.prefix, p.prefix) {
-				kept = append(kept, q)
+		own := 0
+		kept := slices.DeleteFunc(m.purges, func(q purge) bool {
+			if now.Sub(q.at) > purgeWindow || q.host == p.host && strings.HasPrefix(q.prefix, p.prefix) {
+				return true
 			}
+			if q.host == p.host {
+				own++
+			}
+			return false
+		})
+		if own >= maxHostPurges {
+			p.prefix = ""
+			kept = slices.DeleteFunc(kept, func(q purge) bool { return q.host == p.host })
 		}
 		m.purges = append(kept, p)
-		if len(m.purges) > maxPurges {
-			m.purges = append(m.purges[:0], m.purges[len(m.purges)-maxPurges:]...)
-		}
 		n++
+	}
+	older := slices.IndexFunc(m.purges, func(q purge) bool { return !q.at.Before(now) })
+	if drop := min(len(m.purges)-maxPurges, older); drop > 0 {
+		m.purges = slices.Delete(m.purges, 0, drop)
 	}
 	m.mu.Unlock()
 	if n == 0 {
