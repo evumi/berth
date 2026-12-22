@@ -402,3 +402,34 @@ func TestCacheProxyRestartDropsUnindexedBlobs(t *testing.T) {
 		t.Fatal("restored entry was not counted")
 	}
 }
+
+// A runner outlives a restart of the panel, and so does what its cache token may do.
+func TestCacheProxyRemembersDemotedRunners(t *testing.T) {
+	dir, now := t.TempDir(), time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	open := func() *ghrunner.CacheProxy {
+		t.Helper()
+		c, err := ghrunner.NewCacheProxy(dir, []byte("key"), func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := open()
+	token := func(lease string) string { return c.MintRunnerToken("org_a", 1, lease, false, now.Add(5*time.Hour)) }
+	taken, other := token("mls_taken"), token("mls_other")
+	c.Demote("mls_taken")
+	c = open()
+	if code := reserveCache(c, taken, "a"); code != http.StatusForbidden {
+		t.Errorf("the demoted runner after a restart: %d", code)
+	}
+	if code := reserveCache(c, other, "b"); code != http.StatusCreated {
+		t.Errorf("another runner: %d", code)
+	}
+	now = now.Add(8 * time.Hour) // every token made before the demotion has expired
+	c = open()
+	c.Demote("mls_next")
+	raw, err := os.ReadFile(filepath.Join(dir, "index.json"))
+	if err != nil || !strings.Contains(string(raw), "mls_next") || strings.Contains(string(raw), "mls_taken") {
+		t.Errorf("index %s, %v", raw, err)
+	}
+}

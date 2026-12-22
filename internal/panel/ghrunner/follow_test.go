@@ -4,9 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ type vmEnv struct {
 	fp      *fake.Provider
 	gh      originGH
 	cache   *ghrunner.CacheProxy
+	clock   *atomic.Pointer[time.Time]
 	org     string
 	restart func()
 }
@@ -46,7 +48,7 @@ type runnerVM struct {
 func newVMEnv(t *testing.T, reuse core.ReusePolicy, allowForks bool) *vmEnv {
 	t.Helper()
 	db, _, mm, fp, fgh, fag, cache, clock, orgID := setupRunnerEnv(t)
-	e := &vmEnv{t: t, ctx: context.Background(), db: db, mm: mm, fp: fp, org: orgID, cache: cache,
+	e := &vmEnv{t: t, ctx: context.Background(), db: db, mm: mm, fp: fp, org: orgID, cache: cache, clock: clock,
 		gh: originGH{fakeGH: fgh, origins: map[int64]github.WorkflowRunOrigin{}}}
 	e.restart = func() {
 		rm, err := ghrunner.New(ghrunner.Config{
@@ -145,6 +147,29 @@ func (e *vmEnv) callback(vm runnerVM) {
 	}
 }
 
+func (e *vmEnv) advance(d time.Duration) {
+	now := e.clock.Load().Add(d)
+	e.clock.Store(&now)
+}
+
+// github sets what GitHub's API says about a job.
+func (e *vmEnv) github(id int64, status, runner string) {
+	e.gh.mu.Lock()
+	defer e.gh.mu.Unlock()
+	if e.gh.runners == nil {
+		e.gh.runners = map[int64]string{}
+	}
+	e.gh.statuses[id], e.gh.runners[id] = status, runner
+}
+
+// pauseVMs keeps jobs from getting a VM while it is on.
+func (e *vmEnv) pauseVMs(on bool) {
+	e.t.Helper()
+	if _, _, err := e.mm.SetKillSwitch(e.ctx, on, "test", "usr_1", false); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 func (e *vmEnv) alive(machineID string) bool {
 	e.t.Helper()
 	m, err := e.db.System().Machine(e.ctx, machineID)
@@ -232,14 +257,9 @@ func TestSwapExchangesPlacements(t *testing.T) {
 func TestRunnerTakenByUnplacedJobRequeuesItsOwner(t *testing.T) {
 	e := newVMEnv(t, core.ReuseEphemeralVM, false)
 	one := e.queueBooted(1)
-	ks := func(paused bool) {
-		if _, _, err := e.mm.SetKillSwitch(e.ctx, paused, "test", "usr_1", false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ks(true)
+	e.pauseVMs(true)
 	e.event("queued", 2, "")
-	ks(false)
+	e.pauseVMs(false)
 	e.event("in_progress", 2, one.runner)
 	owner, taker := e.job(1), e.job(2)
 	if taker.MachineID != one.machine || taker.Status != core.RunnerJobRunning {
@@ -410,11 +430,14 @@ func TestRepeatedCallbackSparesTheNextJob(t *testing.T) {
 
 // ---------- static containers ----------
 
-// heldAgent keeps every container running until the test ends it.
+// heldAgent keeps every container running until the test ends it. Like the engine it refuses a
+// second container of the same name.
 type heldAgent struct {
 	mu      sync.Mutex
 	runners map[string]chan int32 // by runner name
-	jobIDs  map[string]string     // runner name -> job ID the container is labelled with
+	jobIDs  map[string]string     // runner name -> job_id the container is named after
+	running map[string]bool       // by job_id
+	quit    bool                  // containers end at once, without having run a job
 	stopped []string
 	over    chan struct{} // closed when the test is over
 }
@@ -439,8 +462,23 @@ func (a *heldAgent) Send(ctx context.Context, _ string, msg *agentpb.PanelMessag
 		return &agentpb.CommandResult{Ok: true}, nil
 	}
 	r := msg.GetRunEphemeralRunner()
+	a.mu.Lock()
+	quit, taken := a.quit, a.running[r.GetJobId()]
+	a.running[r.GetJobId()] = true
+	a.mu.Unlock()
+	if taken {
+		return &agentpb.CommandResult{Error: "runner create container: name in use"}, nil
+	}
+	defer func() {
+		a.mu.Lock()
+		delete(a.running, r.GetJobId())
+		a.mu.Unlock()
+	}()
 	name := strings.TrimPrefix(r.GetEncodedJitConfig(), "jit-encoded-")
 	end := a.channel(name, r.GetJobId())
+	if quit {
+		return &agentpb.CommandResult{Ok: true}, nil
+	}
 	select {
 	case <-a.over:
 		return &agentpb.CommandResult{Ok: true}, nil
@@ -476,7 +514,7 @@ type staticEnv struct {
 func newStaticEnv(t *testing.T) *staticEnv {
 	t.Helper()
 	db, _, mm, fp, fgh, _, cache, clock, orgID := setupRunnerEnv(t)
-	agent := &heldAgent{runners: map[string]chan int32{}, jobIDs: map[string]string{}, over: make(chan struct{})}
+	agent := &heldAgent{runners: map[string]chan int32{}, jobIDs: map[string]string{}, running: map[string]bool{}, over: make(chan struct{})}
 	gh := originGH{fakeGH: fgh, origins: map[int64]github.WorkflowRunOrigin{}}
 	rm, err := ghrunner.New(ghrunner.Config{
 		Store: db, GitHub: gh, Agents: agent, Machines: mm, Cache: cache, Scheduler: schedulerFor(db),
@@ -485,7 +523,7 @@ func newStaticEnv(t *testing.T) *staticEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &staticEnv{agent: agent, vmEnv: &vmEnv{t: t, ctx: context.Background(), db: db, rm: rm, mm: mm, fp: fp, gh: gh, org: orgID}}
+	e := &staticEnv{agent: agent, vmEnv: &vmEnv{t: t, ctx: context.Background(), db: db, rm: rm, mm: mm, fp: fp, gh: gh, clock: clock, org: orgID}}
 	if err := db.System().UpsertNode(e.ctx, &core.Node{
 		ID: "nod_1", Name: "n1", Status: core.NodeOnline, Worker: true, Runner: true, Runsc: true, MemoryMB: 16384, Arch: "amd64", CertSerial: "s1",
 	}); err != nil {
@@ -515,16 +553,22 @@ func (e *staticEnv) start(id int64) string {
 	e.gh.mu.Lock()
 	name := e.gh.names[len(e.gh.names)-1]
 	e.gh.mu.Unlock()
-	// The container starts in the background.
+	e.runs(name)
+	return name
+}
+
+// runs waits for a runner's container, which starts in the background.
+func (e *staticEnv) runs(runner string) {
+	e.t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		e.agent.mu.Lock()
-		running := e.agent.jobIDs[name] != ""
+		running := e.agent.jobIDs[runner] != ""
 		e.agent.mu.Unlock()
 		if running {
-			return name
+			return
 		}
 		if time.Now().After(deadline) {
-			e.t.Fatalf("no container for job %d", id)
+			e.t.Fatalf("no container for %s", runner)
 		}
 	}
 }
@@ -663,19 +707,8 @@ func TestMissedJobOfTheRepositoryKeepsItsRunner(t *testing.T) {
 func TestReconcileFollowsTheRunner(t *testing.T) {
 	e := newVMEnv(t, core.ReuseEphemeralVM, false)
 	one, two := e.queueBooted(1), e.queueBooted(2)
-	set := func(id int64, status, runner string) {
-		e.gh.mu.Lock()
-		defer e.gh.mu.Unlock()
-		if e.gh.statuses == nil {
-			e.gh.statuses = map[int64]string{}
-		}
-		if e.gh.runners == nil {
-			e.gh.runners = map[int64]string{}
-		}
-		e.gh.statuses[id], e.gh.runners[id] = status, runner
-	}
-	set(1, "completed", two.runner)
-	set(2, "in_progress", one.runner)
+	e.github(1, "completed", two.runner)
+	e.github(2, "in_progress", one.runner)
 	e.rm.ReconcileOnce(e.ctx)
 	if e.alive(two.machine) || !e.alive(one.machine) {
 		t.Fatalf("VM of the finished job alive=%v, VM of the running one alive=%v", e.alive(two.machine), e.alive(one.machine))
@@ -683,7 +716,7 @@ func TestReconcileFollowsTheRunner(t *testing.T) {
 	if j := e.job(2); j.Status != core.RunnerJobRunning || j.MachineID != one.machine {
 		t.Fatalf("job 2 = %s on %q", j.Status, j.MachineID)
 	}
-	set(2, "completed", one.runner)
+	e.github(2, "completed", one.runner)
 	e.rm.ReconcileOnce(e.ctx)
 	if j := e.job(2); j.Status != core.RunnerJobCompleted || e.alive(one.machine) {
 		t.Fatalf("job 2 = %s, its VM alive=%v", j.Status, e.alive(one.machine))
@@ -695,9 +728,7 @@ func TestReconcileFollowsTheRunner(t *testing.T) {
 func TestCallbackForAJobThatNeverRan(t *testing.T) {
 	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
 	vm := e.queueBooted(1)
-	e.gh.mu.Lock()
-	e.gh.statuses = map[int64]string{1: "queued"}
-	e.gh.mu.Unlock()
+	e.github(1, "queued", "")
 	e.callback(vm)
 	j := e.job(1)
 	if j.Status.IsTerminal() || j.MachineID == "" || j.MachineID == vm.machine {
@@ -711,22 +742,177 @@ func TestCallbackForAJobThatNeverRan(t *testing.T) {
 // The token a runner was started with is not taken back, but it stops writing once GitHub
 // gives the runner to a job that may only read the cache.
 func TestCacheTokenOfATakenRunnerOnlyReads(t *testing.T) {
-	e := newVMEnv(t, core.ReuseSameOrgHourly, true)
-	e.gh.origins[9] = forkOrigin
-	e.queueBooted(9)
+	for _, tc := range []struct {
+		name   string
+		origin github.WorkflowRunOrigin
+		known  bool // Berth has a record of the job
+	}{{"fork", forkOrigin, true}, {"PR without a record", prOrigin, false}, {"fork without a record", forkOrigin, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newVMEnv(t, core.ReuseSameOrgHourly, true)
+			e.gh.origins[9] = tc.origin
+			if tc.known {
+				e.queueBooted(9)
+			}
+			vm := e.queueBooted(1)
+			if code := reserveCache(e.cache, vm.cacheToken, "before"); code != http.StatusCreated {
+				t.Fatalf("a trusted job's token: %d", code)
+			}
+			e.event("in_progress", 9, vm.runner)
+			if !e.alive(vm.machine) {
+				t.Fatal("an allowed job's runner was stopped")
+			}
+			if code := reserveCache(e.cache, vm.cacheToken, "after"); code != http.StatusForbidden {
+				t.Fatalf("the same token in other hands: %d", code)
+			}
+		})
+	}
+}
+
+func reserveCache(c *ghrunner.CacheProxy, token, key string) int {
+	req := httptest.NewRequest(http.MethodPost, "/_apis/artifactcache/caches", strings.NewReader(`{"key":"`+key+`","version":"v","cacheSize":1}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	c.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// A job can be placed on the same VM twice, once before another job took its runner and once
+// after that one ended. The report of the first runner is not about the second.
+func TestLateReportSparesTheSameJobsNextRunner(t *testing.T) {
+	for _, status := range []string{"completed", "failed", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+			vm := e.queueBooted(1)
+			e.pauseVMs(true)
+			e.event("queued", 2, "")
+			e.event("in_progress", 2, vm.runner)
+			e.pauseVMs(false)
+			e.event("completed", 2, vm.runner)
+			before := e.job(1)
+			if before.MachineID != vm.machine || before.LeaseID == "" {
+				t.Fatalf("job 1 is not on the warm VM: %+v", before)
+			}
+			e.github(1, "queued", "")
+			if err := e.rm.CompleteJobFromMachine(e.ctx, vm.token, vm.jobID, status); err != nil {
+				t.Fatal(err)
+			}
+			if j := e.job(1); j.Status != before.Status || j.LeaseID != before.LeaseID || !e.alive(vm.machine) {
+				t.Fatalf("job 1 = %+v, its VM alive=%v", j, e.alive(vm.machine))
+			}
+			if claim, err := e.rm.ClaimJobForMachine(e.ctx, vm.token); err != nil || claim.Action != "run" || claim.Job.JobID == vm.jobID {
+				t.Fatalf("claim: %+v %v", claim, err)
+			}
+		})
+	}
+}
+
+// The runner a job was made for can still be busy with another job on the node the job is
+// placed on again.
+func TestJobReturnsToTheNodeOfItsTakenRunner(t *testing.T) {
+	e := newStaticEnv(t)
+	one := e.start(1)
+	e.event("in_progress", 5, one) // the webhook that announced job 5 was missed
+	second := e.job(1).LeaseID
+	if second == "" || "berth-"+second == one {
+		t.Fatalf("job 1 has no runner of its own again: %+v", e.job(1))
+	}
+	e.runs("berth-" + second)
+	if j := e.job(1); j.Status != core.RunnerJobRunning {
+		t.Fatalf("job 1 = %s: %s", j.Status, j.Error)
+	}
+	e.exit("berth-"+second, 0)
+	e.waitFor(1, core.RunnerJobCompleted)
+}
+
+// A runner image that exits at once must not be started for ever.
+func TestRunnersThatDoNotRunTheirJobAreGivenUp(t *testing.T) {
+	const most = 3
+	check := func(t *testing.T, e *vmEnv, started func() int) {
+		t.Helper()
+		if n := started(); n != 2 {
+			t.Fatalf("%d runners before the first reconcile pass, want one more than the first", n)
+		}
+		for range 3 {
+			e.rm.ReconcileOnce(e.ctx)
+			started()
+		}
+		if n := started(); n != most {
+			t.Fatalf("%d runners for a job none of them ran", n)
+		}
+		if j := e.job(1); j.Status != core.RunnerJobFailed || !strings.Contains(j.Error, "without running") {
+			t.Fatalf("job 1 = %s: %q", j.Status, j.Error)
+		}
+	}
+	t.Run("containers", func(t *testing.T) {
+		e := newStaticEnv(t)
+		e.agent.quit = true
+		e.github(1, "queued", "")
+		e.event("queued", 1, "")
+		check(t, e.vmEnv, func() int {
+			e.rm.Wait()
+			e.agent.mu.Lock()
+			defer e.agent.mu.Unlock()
+			return len(e.agent.jobIDs)
+		})
+	})
+	t.Run("VMs", func(t *testing.T) {
+		e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+		e.github(1, "queued", "")
+		vms := map[string]bool{}
+		e.event("queued", 1, "")
+		check(t, e, func() int {
+			for {
+				id := e.job(1).MachineID
+				if id == "" || vms[id] {
+					break
+				}
+				vms[id] = true
+				e.callback(e.boot(id))
+			}
+			return len(vms)
+		})
+		for id := range vms {
+			if e.alive(id) {
+				t.Error("a VM is left")
+			}
+		}
+	})
+}
+
+// A job can be on a runner no record holds: its record came after GitHub had started it. The
+// reconciler finds it on every pass, and its time counts from the first.
+func TestReconcileKeepsTheStartOfAJob(t *testing.T) {
+	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
 	vm := e.queueBooted(1)
-	reserve := func() int {
-		req := httptest.NewRequest(http.MethodPost, "/_apis/artifactcache/caches", strings.NewReader(`{"key":"k`+strconv.Itoa(len(e.gh.names))+`","version":"v","cacheSize":1}`))
-		req.Header.Set("Authorization", "Bearer "+vm.cacheToken)
-		rec := httptest.NewRecorder()
-		e.cache.ServeHTTP(rec, req)
-		return rec.Code
+	e.event("in_progress", 5, vm.runner)
+	e.event("queued", 5, "")
+	e.github(5, "in_progress", vm.runner)
+	for range 4 {
+		e.rm.ReconcileOnce(e.ctx)
+		e.advance(5 * time.Minute)
 	}
-	if code := reserve(); code != http.StatusCreated {
-		t.Fatalf("a trusted job's token: %d", code)
+	e.event("completed", 5, vm.runner)
+	if j := e.job(5); j.Status != core.RunnerJobCompleted || j.BillableSeconds != 20*60 {
+		t.Fatalf("job 5 = %s after %d s, want 20 minutes", j.Status, j.BillableSeconds)
 	}
-	e.event("in_progress", 9, vm.runner)
-	if code := reserve(); code != http.StatusForbidden {
-		t.Fatalf("the same token in a fork's hands: %d", code)
+}
+
+// Containers started before an upgrade are named after their job.
+func TestCancelReachesAContainerOfAnEarlierRelease(t *testing.T) {
+	e := newStaticEnv(t)
+	e.start(1)
+	e.advance(time.Minute)
+	upgraded, err := ghrunner.New(ghrunner.Config{Store: e.db, GitHub: e.gh, Agents: e.agent, Machines: e.mm, Now: func() time.Time { return *e.clock.Load() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := e.job(1)
+	if err := upgraded.CancelJob(e.ctx, e.org, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.mu.Lock()
+	defer e.agent.mu.Unlock()
+	if !slices.Equal(e.agent.stopped, []string{j.LeaseID, j.ID}) {
+		t.Fatalf("stopped %v, want %s and %s", e.agent.stopped, j.LeaseID, j.ID)
 	}
 }

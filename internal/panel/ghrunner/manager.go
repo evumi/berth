@@ -88,9 +88,11 @@ type Manager struct {
 	nowFn       func() time.Time
 	maxPerNode  int
 	reconcileIn time.Duration
+	started     time.Time
 
 	// schedMu serializes everything that reads a job's placement and writes it back.
 	schedMu sync.Mutex
+	notRun  map[string]int // job ID -> runners that ended without running it; under schedMu
 	// recording keeps a job's other webhooks behind the one still creating its record.
 	recording keyLock
 	placing   sync.Map // job IDs with a placement attempt under way
@@ -132,6 +134,8 @@ func New(cfg Config) (*Manager, error) {
 		nowFn:       nowFn,
 		maxPerNode:  maxPer,
 		reconcileIn: recIn,
+		started:     nowFn().UTC(),
+		notRun:      map[string]int{},
 	}, nil
 }
 
@@ -566,7 +570,9 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 		RequestId: ids.New("cmd"),
 		Cmd: &agentpb.PanelMessage_RunEphemeralRunner{
 			RunEphemeralRunner: &agentpb.RunEphemeralRunner{
-				JobId:            job.ID,
+				// The agent names the container after this. The job may be placed on the same node
+				// again while another one still runs in this container.
+				JobId:            lease.ID,
 				OrgId:            orgID,
 				Image:            profile.Image,
 				EncodedJitConfig: jit.EncodedJITConfig,
@@ -654,11 +660,14 @@ func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.W
 		case errors.Is(err, core.ErrNotFound):
 			err = nil
 		case err == nil && !job.Status.IsTerminal():
-			now := m.now()
-			err = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
-				Status:    core.RunnerJobRunning,
-				StartedAt: &now,
-			})
+			upd := store.RunnerJobUpdate{Status: core.RunnerJobRunning}
+			// The reconciler repeats this for a job that is on no runner of ours on record. That
+			// must not move its start.
+			if job.LeaseID != "" || job.StartedAt.IsZero() {
+				now := m.now()
+				upd.StartedAt = &now
+			}
+			err = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, upd)
 		}
 	}
 	m.schedMu.Unlock()
@@ -707,6 +716,7 @@ func (m *Manager) finish(ctx context.Context, orgID string, upd store.RunnerJobU
 		return nil, err
 	}
 	m.asked.Delete(cur.ID)
+	delete(m.notRun, cur.ID)
 	return cur, nil
 }
 
@@ -776,27 +786,31 @@ func (m *Manager) CancelJob(ctx context.Context, orgID, jobID string) error {
 		_, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
 		return err
 	}
-	m.stopContainer(ctx, orgID, cur.NodeID, cur.LeaseID, cur.ID)
+	m.stopContainer(ctx, orgID, cur.NodeID, cur.LeaseID)
 	m.releaseFinished(ctx, cur, "cancelled")
 	m.dispatchQueuedJobs(ctx)
 	return nil
 }
 
-// stopContainer stops the runner container of a lease. The container is labelled with the
-// job it was started for (the lease's consumer_ref), not necessarily the job in it now.
-func (m *Manager) stopContainer(ctx context.Context, orgID, nodeID, leaseID, jobID string) {
+// stopContainer stops the runner container of a lease.
+func (m *Manager) stopContainer(ctx context.Context, orgID, nodeID, leaseID string) {
 	if nodeID == "" || m.agents == nil {
 		return
 	}
-	if lease, err := m.st.System().MachineLease(ctx, leaseID); err == nil && lease.OrgID == orgID {
-		jobID = lease.ConsumerRef
+	names := []string{leaseID}
+	// Earlier releases named the container after the job its runner was made for. One that runs
+	// since before this panel started may be such a container.
+	if lease, err := m.st.System().MachineLease(ctx, leaseID); err == nil && lease.OrgID == orgID && lease.AcquiredAt.Before(m.started) {
+		names = append(names, lease.ConsumerRef)
 	}
-	_, _ = m.agents.Send(ctx, nodeID, &agentpb.PanelMessage{
-		RequestId: ids.New("cmd"),
-		Cmd: &agentpb.PanelMessage_StopEphemeralRunner{
-			StopEphemeralRunner: &agentpb.StopEphemeralRunner{JobId: jobID, OrgId: orgID},
-		},
-	})
+	for _, name := range names {
+		_, _ = m.agents.Send(ctx, nodeID, &agentpb.PanelMessage{
+			RequestId: ids.New("cmd"),
+			Cmd: &agentpb.PanelMessage_StopEphemeralRunner{
+				StopEphemeralRunner: &agentpb.StopEphemeralRunner{JobId: name, OrgId: orgID},
+			},
+		})
+	}
 }
 
 // ---------- Standalone VM Callbacks (Bootstrap / Claim / Complete) ----------
@@ -855,8 +869,8 @@ func (m *Manager) ClaimJobForMachine(ctx context.Context, runnerToken string) (*
 
 // CompleteJobFromMachine handles POST /api/v1/internal/runner/complete from a standalone VM.
 // The job is the one now placed on the VM: GitHub may have given its runner to another job
-// than the one the VM was told about.
-func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID, status string) error {
+// than the one it was made for. runner is what the VM was given with it (prepareStandalonePayload).
+func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, runner, status string) error {
 	if m.machines == nil {
 		return errors.New("ghrunner: machines manager not configured")
 	}
@@ -882,7 +896,7 @@ func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID
 		conclusion = "cancelled"
 	}
 	if conclusion == "success" {
-		if lease, err := m.st.System().MachineLease(ctx, on.LeaseID); err == nil && lease.ConsumerRef == jobID && m.giveBack(ctx, orgID, lease.ID) {
+		if lease, err := m.st.System().MachineLease(ctx, on.LeaseID); err == nil && isRunner(runner, lease) && m.giveBack(ctx, orgID, lease.ID) {
 			return nil
 		}
 	}
@@ -891,14 +905,23 @@ func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID
 		if err != nil || job.MachineID != inst.ID {
 			return nil, err
 		}
-		// jobID names the runner the VM was started with. A repeated report of an earlier
-		// runner must not finish what a warm VM was given next.
+		// A late or repeated report of an earlier runner must not finish what a warm VM was
+		// given next.
 		lease, err := m.st.System().MachineLease(ctx, job.LeaseID)
-		if err != nil || lease.ConsumerRef != jobID {
+		if err != nil || !isRunner(runner, lease) {
 			return nil, err
 		}
 		return job, nil
 	})
+}
+
+// isRunner reports whether a VM means the runner of lease by name. A VM that got its runner from
+// an earlier release names the job it was made for.
+func isRunner(name string, lease *core.MachineLease) bool {
+	if strings.HasPrefix(name, ids.MachineLease+"_") {
+		return name == lease.ID
+	}
+	return name == lease.ConsumerRef
 }
 
 func (m *Manager) prepareStandalonePayload(ctx context.Context, job *core.RunnerJob) (*machines.StandaloneJobPayload, error) {
@@ -923,8 +946,9 @@ func (m *Manager) prepareStandalonePayload(ctx context.Context, job *core.Runner
 	}
 	cacheURL, cacheTok := m.mintCacheCredentials(prof, job, lease.ID)
 	return &machines.StandaloneJobPayload{
-		// The VM sends this back with its report; it stands for the runner it was given.
-		JobID:            lease.ConsumerRef,
+		// The VM sends this back with its report. It has to name the runner: the same job can be
+		// placed on this VM twice.
+		JobID:            lease.ID,
 		EncodedJITConfig: jit.EncodedJITConfig,
 		CacheURL:         cacheURL,
 		CacheToken:       cacheTok,

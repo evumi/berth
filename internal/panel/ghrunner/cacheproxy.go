@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -78,8 +79,9 @@ func (e *cacheEntry) claimedSize() int64 {
 }
 
 type cacheIndexFile struct {
-	Version int           `json:"version"`
-	Entries []*cacheEntry `json:"entries"`
+	Version int                  `json:"version"`
+	Entries []*cacheEntry        `json:"entries"`
+	Demoted map[string]time.Time `json:"demoted,omitempty"`
 }
 
 // CacheProxy serves a lightweight GitHub Actions Cache API compatible endpoint
@@ -240,6 +242,11 @@ func (c *CacheProxy) loadIndex() {
 		return
 	}
 	now := c.now()
+	for lease, until := range idx.Demoted {
+		if now.Before(until) {
+			c.demoted[lease] = until
+		}
+	}
 	var maxID int64
 	for _, e := range idx.Entries {
 		if e == nil || !e.Committed || e.ID <= 0 || e.OrgID == "" || e.RepoID <= 0 {
@@ -281,10 +288,11 @@ func (c *CacheProxy) saveIndex() error {
 			committed = append(committed, &cp)
 		}
 	}
+	demoted := maps.Clone(c.demoted)
 	c.mu.RUnlock()
 
 	sort.Slice(committed, func(i, j int) bool { return committed[i].ID < committed[j].ID })
-	raw, err := json.Marshal(cacheIndexFile{Version: 1, Entries: committed})
+	raw, err := json.Marshal(cacheIndexFile{Version: 1, Entries: committed, Demoted: demoted})
 	if err != nil {
 		return err
 	}
@@ -501,8 +509,14 @@ func (c *CacheProxy) MintRunnerToken(orgID string, repoID int64, leaseID string,
 // write to the cache. Kept in memory for as long as a runner's token can live.
 func (c *CacheProxy) Demote(leaseID string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.demoted[leaseID] = c.now().Add(maxRunnerTokenTTL)
+	_, known := c.demoted[leaseID]
+	if !known {
+		c.demoted[leaseID] = c.now().Add(maxRunnerTokenTTL)
+	}
+	c.mu.Unlock()
+	if !known {
+		_ = c.saveIndex() // the runner outlives a restart of the panel
+	}
 }
 
 func (c *CacheProxy) verifyToken(authHeader string) (*cacheTokenClaims, bool) {

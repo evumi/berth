@@ -282,13 +282,13 @@ func TestCostFirstThreeTierSchedulingAndHourlyReuse(t *testing.T) {
 		}
 	}
 	ex, err := mm.ExchangeBootstrapToken(ctx, bootTok)
-	if err != nil || ex.InitialJob == nil || ex.InitialJob.JobID != j3.ID || ex.InitialJob.CacheToken == "" {
+	if err != nil || ex.InitialJob == nil || ex.InitialJob.JobID != j3.LeaseID || ex.InitialJob.CacheToken == "" {
 		t.Fatalf("VM bootstrap exchange unexpected: %+v err=%v", ex, err)
 	}
 	// VM completes j3 after 4 minutes.
 	t4 := clock.Load().Add(4 * time.Minute)
 	clock.Store(&t4)
-	if err := rm.CompleteJobFromMachine(ctx, ex.RunnerToken, j3.ID, "completed"); err != nil {
+	if err := rm.CompleteJobFromMachine(ctx, ex.RunnerToken, ex.InitialJob.JobID, "completed"); err != nil {
 		t.Fatalf("CompleteJobFromMachine: %v", err)
 	}
 
@@ -305,10 +305,10 @@ func TestCostFirstThreeTierSchedulingAndHourlyReuse(t *testing.T) {
 		t.Fatalf("expected hourly_reuse on %s, got %+v", j3.MachineID, j4)
 	}
 	claim, err := rm.ClaimJobForMachine(ctx, ex.RunnerToken)
-	if err != nil || claim.Action != "run" || claim.Job == nil || claim.Job.JobID != j4.ID {
+	if err != nil || claim.Action != "run" || claim.Job == nil || claim.Job.JobID != j4.LeaseID {
 		t.Fatalf("expected VM to claim j4: %+v err=%v", claim, err)
 	}
-	if err := rm.CompleteJobFromMachine(ctx, ex.RunnerToken, j4.ID, "completed"); err != nil {
+	if err := rm.CompleteJobFromMachine(ctx, ex.RunnerToken, claim.Job.JobID, "completed"); err != nil {
 		t.Fatal(err)
 	}
 	// Idle at minute 15 -> VM waits for more jobs inside paid hour.

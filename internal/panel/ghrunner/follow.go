@@ -6,6 +6,7 @@ package ghrunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -31,6 +32,7 @@ func trustedJob(job *core.RunnerJob) bool {
 
 // runnerCleanup is what following a runner leaves to do outside schedMu.
 type runnerCleanup struct {
+	demote   string             // lease of a runner whose cache token may no longer write
 	stop     *core.MachineLease // runner to stop: a job that may not run took it
 	release  string             // lease of a spent runner that no job holds
 	requeued bool
@@ -45,7 +47,7 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 	if !ours {
 		return after, nil
 	}
-	done, demote := ev.Action == "completed", false
+	done := ev.Action == "completed"
 	err := m.st.Tx(ctx, func(tx store.Store) error {
 		after = runnerCleanup{}
 		lease, err := tx.System().MachineLease(ctx, leaseID)
@@ -77,8 +79,10 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 				return err
 			}
 		}
-		// The cache token stays with the runner. It may have been made for a job that writes.
-		demote = !allowed || job != nil && !trustedJob(job)
+		if !allowed || job == nil || !trustedJob(job) {
+			// The cache token stays with the runner. It may have been made for a job that writes.
+			after.demote = leaseID
+		}
 		switch {
 		case !allowed:
 			if held {
@@ -130,15 +134,16 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 		}
 		return nil
 	})
-	if err == nil && demote && m.cache != nil {
-		m.cache.Demote(leaseID)
-	}
 	return after, err
 }
 
+// maxNotRun is how many runners may end without running the job they were made for. Every one
+// costs a container or a VM, and with a runner image that exits at once it would never stop.
+const maxNotRun = 3
+
 // giveBack handles a runner that ended well while GitHub still has the job it was made for
-// waiting: another job had it, and that job's webhook is yet to come. The job is queued again,
-// and a VM is not used again after a job nobody knows. It returns false in any other case.
+// waiting. Usually another job had it, and that job's webhook is yet to come: the job is queued
+// again, and a VM is not used again after a job nobody knows. It returns false in any other case.
 func (m *Manager) giveBack(ctx context.Context, orgID, leaseID string) bool {
 	job, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
 	if err != nil || m.gh == nil {
@@ -151,27 +156,50 @@ func (m *Manager) giveBack(ctx context.Context, orgID, leaseID string) bool {
 	m.schedMu.Lock()
 	cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
 	moved := err != nil || cur.ID != job.ID
-	if !moved {
-		err = requeue(ctx, m.st.Org(orgID), cur)
+	times := m.notRun[job.ID] + 1
+	if !moved && times < maxNotRun {
+		if err = requeue(ctx, m.st.Org(orgID), cur); err == nil {
+			m.notRun[job.ID] = times
+		}
 	}
 	m.schedMu.Unlock()
 	if moved || err != nil {
 		return false
 	}
+	if times >= maxNotRun {
+		msg := fmt.Sprintf("%d runners ended without running this job, which GitHub still has queued", times)
+		cur, err := m.finish(ctx, orgID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg}, func() (*core.RunnerJob, error) {
+			cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
+			if err == nil && cur.ID != job.ID {
+				return nil, nil
+			}
+			return cur, err
+		})
+		if err != nil || cur == nil {
+			return false
+		}
+	}
 	m.release(ctx, leaseID, job.MachineID, "not_run", false)
 	if job.NodeID == "" && job.MachineID != "" && m.machines != nil {
 		_ = m.machines.DeleteMachine(ctx, job.MachineID)
 	}
-	m.dispatchQueuedJobs(ctx)
+	// A second runner that did not run it either is no coincidence: the next one is left to the
+	// reconciler.
+	if times != 2 {
+		m.dispatchQueuedJobs(ctx)
+	}
 	return true
 }
 
 // cleanUp stops and releases what followLocked set aside, and reports whether jobs may
 // be waiting for it.
 func (m *Manager) cleanUp(ctx context.Context, orgID string, after runnerCleanup) bool {
+	if after.demote != "" && m.cache != nil {
+		m.cache.Demote(after.demote)
+	}
 	if lease := after.stop; lease != nil {
 		m.log.Warn("stopping runner taken by a job that may not use it", "org", orgID, "lease", lease.ID)
-		m.stopContainer(ctx, orgID, lease.NodeID, lease.ID, lease.ConsumerRef)
+		m.stopContainer(ctx, orgID, lease.NodeID, lease.ID)
 		m.release(ctx, lease.ID, lease.MachineID, "untrusted_job", false)
 		if lease.NodeID == "" && lease.MachineID != "" && m.machines != nil {
 			if err := m.machines.DeleteMachine(ctx, lease.MachineID); err != nil {
