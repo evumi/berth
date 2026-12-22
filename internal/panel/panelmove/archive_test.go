@@ -107,3 +107,35 @@ func TestColdArchiveIncrementalMoveCopy(t *testing.T) {
 		t.Fatal("expected SyncArchivesFromSource to reject symlink in destination archive tree")
 	}
 }
+
+// A move retires the old machine, so every dataset's partitions have to be copied.
+func TestColdArchiveMoveCopiesEdgeEvents(t *testing.T) {
+	srcDir, dstDir, bearer := t.TempDir(), t.TempDir(), "test-move-bearer-secret"
+	sum := sha256.Sum256([]byte(bearer))
+	if err := writeSidecar(srcDir, sidecar{ID: "pm_test", Phase: PhasePrepared, AuthHash: hex.EncodeToString(sum[:])}); err != nil {
+		t.Fatal(err)
+	}
+	rel := filepath.Join("archive", "orgs", "acme", "edge-events", "dt=2025-11-01", "part-0001.parquet")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(srcDir, rel)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("edge-payload")
+	pSum := sha256.Sum256(payload)
+	if err := os.WriteFile(filepath.Join(srcDir, rel), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"partitions":[{"dataset":"edge-events","day_utc":"2025-11-01","part":"part-0001.parquet","size_bytes":%d,"sha256":%q}]}`,
+		len(payload), hex.EncodeToString(pSum[:]))
+	if err := os.WriteFile(filepath.Join(srcDir, "archive", "orgs", "acme", "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(Handler(srcDir, nil))
+	defer srv.Close()
+	if _, err := SyncArchivesFromSource(context.Background(), srv.Client(), srv.URL, bearer, dstDir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dstDir, rel))
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("edge-events partition not copied: %q, %v", got, err)
+	}
+}

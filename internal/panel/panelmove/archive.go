@@ -14,10 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
@@ -58,7 +60,7 @@ func validColdRelPath(rel string) bool {
 	if len(parts) == 3 && parts[2] == "manifest.json" {
 		return true
 	}
-	if len(parts) == 5 && (parts[2] == "otel-traces" || parts[2] == "waf-events") {
+	if len(parts) == 5 && slices.Contains(core.ColdArchiveDatasets, parts[2]) {
 		return archiveDayDirRe.MatchString(parts[3]) && archivePartFileRe.MatchString(parts[4])
 	}
 	return false

@@ -15,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
@@ -103,7 +105,7 @@ func isColdArchivePath(parts []string) bool {
 	if len(parts) == 4 && parts[3] == "manifest.json" {
 		return true
 	}
-	if len(parts) == 6 && (parts[3] == "otel-traces" || parts[3] == "waf-events") {
+	if len(parts) == 6 && slices.Contains(core.ColdArchiveDatasets, parts[3]) {
 		return coldDayDirRegex.MatchString(parts[4]) && coldPartFileRegex.MatchString(parts[5])
 	}
 	return false
@@ -737,7 +739,7 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 		}
 	}
 	for _, pd := range mf.PendingDeletes {
-		if pd.Dataset != "otel-traces" && pd.Dataset != "waf-events" {
+		if !slices.Contains(core.ColdArchiveDatasets, pd.Dataset) {
 			return errors.New("invalid pending_deletes dataset")
 		}
 		if !coldDayUTCRegex.MatchString(pd.DayUTC) {
@@ -772,7 +774,7 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 		if p.OrgSlug != "" && p.OrgSlug != slug {
 			return errors.New("partition org_slug mismatch")
 		}
-		if p.Dataset != "otel-traces" && p.Dataset != "waf-events" {
+		if !slices.Contains(core.ColdArchiveDatasets, p.Dataset) {
 			return errors.New("invalid partition dataset")
 		}
 		if !coldDayUTCRegex.MatchString(p.DayUTC) {
