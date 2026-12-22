@@ -100,6 +100,10 @@ func (r *run) predeploy(ctx context.Context) error {
 	if r.jobCfg == nil || len(r.jobCfg.Predeploy) == 0 {
 		return nil
 	}
+	if r.predeployDone(ctx) {
+		r.event(ctx, "", "The predeploy command already ran for this version; waking without it.")
+		return nil
+	}
 	if r.svc.Stateful && len(r.svc.Volumes) > 0 {
 		return errors.New("predeploy commands are not supported for stateful services with volumes (they would run next to the copy that owns the volumes)")
 	}
@@ -153,6 +157,45 @@ func (r *run) predeploy(ctx context.Context) error {
 	r.logf(ctx, "The predeploy command finished in %s.", since(start))
 	r.event(ctx, "", "The predeploy command succeeded.")
 	return nil
+}
+
+// predeployDone reports whether this run only starts again what already went live with its
+// predeploy command: a wake from scale to zero runs the live deployment's image while a visitor
+// waits for the answer. The command runs after all when someone changed a variable of the service
+// since (it may name a database this version never prepared), and when that cannot be told; the
+// platform rewriting its own link variables (no UpdatedBy) points at the same database. Resuming
+// a paused service is not included: someone chose to start it, possibly with new settings.
+func (r *run) predeployDone(ctx context.Context) bool {
+	if r.dep.Trigger != core.TriggerWake || r.dep.RollbackOf == "" {
+		return false
+	}
+	live, err := r.os.Deployment(ctx, r.dep.RollbackOf)
+	if err != nil {
+		return false
+	}
+	since := live.StartedAt
+	if since.IsZero() {
+		since = live.CreatedAt
+	}
+	vars, err := r.os.Variables(ctx, r.env.ID)
+	if err != nil {
+		return false
+	}
+	for _, v := range vars {
+		if (v.ServiceID == "" || v.ServiceID == r.svc.ID) && v.UpdatedBy != "" && v.UpdatedAt.After(since) {
+			return false
+		}
+	}
+	org, err := r.os.OrgVariables(ctx)
+	if err != nil {
+		return false
+	}
+	for i := range org {
+		if org[i].UpdatedAt.After(since) && org[i].AppliesTo(r.env, r.svc) {
+			return false
+		}
+	}
+	return true
 }
 
 func quoteArgv(argv []string) string {
