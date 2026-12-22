@@ -283,9 +283,29 @@ func queryREDRows(ctx context.Context, db *sql.DB, table string, stepSec int64, 
 	return out, sqlRows.Err()
 }
 
+// traceStrategy is how a service or project filter finds its traces. Both select the same rows.
+type traceStrategy int
+
+const (
+	traceStrategyAuto traceStrategy = iota
+	// traceByMembership collects every trace the services appear in, then sorts. Its cost
+	// follows the number of their spans, so it suits quiet services.
+	traceByMembership
+	// traceByRecency walks traces newest first and tests each for membership, stopping at the
+	// limit. Its cost follows the limit when the services appear in many traces.
+	traceByRecency
+)
+
+// traceRecencyMinSpans is the span count at which walking by recency beats collecting.
+const traceRecencyMinSpans = 20_000
+
 // QueryTraces lists matching traces for one organization ordered newest-first.
 // Reads on an org with no stored telemetry return an empty slice without creating files.
 func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceFilter) ([]core.OTelTraceSummary, error) {
+	return s.queryTraces(ctx, orgID, orgSlug, f, traceStrategyAuto)
+}
+
+func (s *Store) queryTraces(ctx context.Context, orgID, orgSlug string, f TraceFilter, strategy traceStrategy) ([]core.OTelTraceSummary, error) {
 	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
 	if err != nil {
 		return nil, err
@@ -311,6 +331,23 @@ func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceF
 		limit = 500
 	}
 
+	// An ID search reads a handful of rows through its own index, whatever the services.
+	byID := strings.TrimSpace(f.TraceID) != "" || strings.TrimSpace(f.RequestID) != ""
+	if strategy == traceStrategyAuto {
+		strategy = traceByMembership
+		if byID {
+			strategy = traceByRecency
+		} else if f.ServiceID != "" || len(f.ProjectServiceIDs) > 0 {
+			busy, err := tracesAreBusy(ctx, db, f)
+			if err != nil {
+				return nil, err
+			}
+			if busy {
+				strategy = traceByRecency
+			}
+		}
+	}
+
 	var where []string
 	var args []any
 
@@ -324,79 +361,15 @@ func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceF
 		toNS = f.To.UTC().UnixNano()
 	}
 
-	// Rewrite OR EXISTS (...) into an indexed UNION inside ts.id IN (...) so SQLite drives
-	// off idx_trace_summaries_svc_env_start and idx_trace_spans_svc_time instead of scanning
-	// trace_summaries and running a correlated subquery on every row.
 	if len(f.ProjectServiceIDs) > 0 {
-		ph := placeholders(len(f.ProjectServiceIDs))
-		var sb strings.Builder
-		sb.WriteString("ts.id IN (SELECT id FROM trace_summaries WHERE service_id IN (")
-		sb.WriteString(ph)
-		sb.WriteString(")")
-		for _, id := range f.ProjectServiceIDs {
-			args = append(args, id)
-		}
-		if hasFrom {
-			sb.WriteString(" AND started_at_ns >= ?")
-			args = append(args, fromNS)
-		}
-		if hasTo {
-			sb.WriteString(" AND started_at_ns <= ?")
-			args = append(args, toNS)
-		}
-		sb.WriteString(" UNION SELECT trace_row_id FROM trace_spans WHERE service_id IN (")
-		sb.WriteString(ph)
-		sb.WriteString(")")
-		for _, id := range f.ProjectServiceIDs {
-			args = append(args, id)
-		}
-		if hasFrom {
-			sb.WriteString(" AND start_ns >= ?")
-			args = append(args, fromNS)
-		}
-		sb.WriteString(")")
-		where = append(where, sb.String())
+		clause, a := traceMembership(strategy, f.ProjectServiceIDs, "", fromNS, toNS, hasFrom, hasTo)
+		where = append(where, clause)
+		args = append(args, a...)
 	}
 	if f.ServiceID != "" {
-		var sb strings.Builder
-		if f.EnvironmentID != "" {
-			sb.WriteString("ts.id IN (SELECT id FROM trace_summaries WHERE service_id = ? AND environment_id = ?")
-			args = append(args, f.ServiceID, f.EnvironmentID)
-			if hasFrom {
-				sb.WriteString(" AND started_at_ns >= ?")
-				args = append(args, fromNS)
-			}
-			if hasTo {
-				sb.WriteString(" AND started_at_ns <= ?")
-				args = append(args, toNS)
-			}
-			sb.WriteString(" UNION SELECT trace_row_id FROM trace_spans WHERE service_id = ? AND environment_id = ?")
-			args = append(args, f.ServiceID, f.EnvironmentID)
-			if hasFrom {
-				sb.WriteString(" AND start_ns >= ?")
-				args = append(args, fromNS)
-			}
-			sb.WriteString(")")
-		} else {
-			sb.WriteString("ts.id IN (SELECT id FROM trace_summaries WHERE service_id = ?")
-			args = append(args, f.ServiceID)
-			if hasFrom {
-				sb.WriteString(" AND started_at_ns >= ?")
-				args = append(args, fromNS)
-			}
-			if hasTo {
-				sb.WriteString(" AND started_at_ns <= ?")
-				args = append(args, toNS)
-			}
-			sb.WriteString(" UNION SELECT trace_row_id FROM trace_spans WHERE service_id = ?")
-			args = append(args, f.ServiceID)
-			if hasFrom {
-				sb.WriteString(" AND start_ns >= ?")
-				args = append(args, fromNS)
-			}
-			sb.WriteString(")")
-		}
-		where = append(where, sb.String())
+		clause, a := traceMembership(strategy, []string{f.ServiceID}, f.EnvironmentID, fromNS, toNS, hasFrom, hasTo)
+		where = append(where, clause)
+		args = append(args, a...)
 	} else if f.EnvironmentID != "" {
 		where = append(where, "ts.environment_id = ?")
 		args = append(args, f.EnvironmentID)
@@ -454,8 +427,9 @@ func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceF
 		var cursorStartNS int64
 		err := db.QueryRowContext(ctx, `SELECT started_at_ns FROM trace_summaries WHERE id = ?`, f.BeforeID).Scan(&cursorStartNS)
 		if err == nil {
-			where = append(where, "(ts.started_at_ns < ? OR (ts.started_at_ns = ? AND ts.id < ?))")
-			args = append(args, cursorStartNS, cursorStartNS, f.BeforeID)
+			// The first term is implied by the second; it lets the time index seek to the cursor.
+			where = append(where, "ts.started_at_ns <= ? AND (ts.started_at_ns < ? OR (ts.started_at_ns = ? AND ts.id < ?))")
+			args = append(args, cursorStartNS, cursorStartNS, cursorStartNS, f.BeforeID)
 		} else {
 			where = append(where, "ts.id < ?")
 			args = append(args, f.BeforeID)
@@ -468,6 +442,10 @@ func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceF
 		ts.started_at_ns, ts.duration_us, ts.span_count, ts.error_span_count,
 		ts.error_type, ts.error_message, ts.error_group
 		FROM trace_summaries ts`
+	// Without ANALYZE the planner would sort a service index's rows instead of stopping early.
+	if strategy == traceByRecency && !byID && (f.ServiceID != "" || len(f.ProjectServiceIDs) > 0) {
+		q += " INDEXED BY idx_trace_summaries_fifo"
+	}
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -501,6 +479,60 @@ func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceF
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// traceMembership matches traces that the services root or have a span in, at or after from.
+func traceMembership(strategy traceStrategy, serviceIDs []string, envID string, fromNS, toNS int64, hasFrom, hasTo bool) (string, []any) {
+	ph := placeholders(len(serviceIDs))
+	var args []any
+	match := func(prefix, timeColumn string, upTo bool) string {
+		c := prefix + "service_id IN (" + ph + ")"
+		for _, id := range serviceIDs {
+			args = append(args, id)
+		}
+		if envID != "" {
+			c += " AND " + prefix + "environment_id = ?"
+			args = append(args, envID)
+		}
+		if hasFrom {
+			c += " AND " + prefix + timeColumn + " >= ?"
+			args = append(args, fromNS)
+		}
+		if upTo && hasTo {
+			c += " AND " + prefix + timeColumn + " <= ?"
+			args = append(args, toNS)
+		}
+		return c
+	}
+	if strategy == traceByRecency {
+		root := match("ts.", "started_at_ns", true)
+		span := match("sp.", "start_ns", false)
+		return "((" + root + ") OR EXISTS (SELECT 1 FROM trace_spans sp INDEXED BY idx_trace_spans_row_id WHERE sp.trace_row_id = ts.id AND " + span + "))", args
+	}
+	// A UNION inside IN (...) drives off idx_trace_summaries_svc_env_start and
+	// idx_trace_spans_svc_time instead of running a subquery on every summary.
+	root := match("", "started_at_ns", true)
+	span := match("", "start_ns", false)
+	return "ts.id IN (SELECT id FROM trace_summaries WHERE " + root + " UNION SELECT trace_row_id FROM trace_spans WHERE " + span + ")", args
+}
+
+// tracesAreBusy counts the filtered services' spans, stopping at the threshold.
+func tracesAreBusy(ctx context.Context, db *sql.DB, f TraceFilter) (bool, error) {
+	ids := f.ProjectServiceIDs
+	if f.ServiceID != "" {
+		ids = []string{f.ServiceID}
+	}
+	q := "SELECT COUNT(*) FROM (SELECT 1 FROM trace_spans WHERE service_id IN (" + placeholders(len(ids)) + ")"
+	args := toAny(ids)
+	if f.EnvironmentID != "" {
+		q += " AND environment_id = ?"
+		args = append(args, f.EnvironmentID)
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, q+" LIMIT ?)", append(args, traceRecencyMinSpans)...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n >= traceRecencyMinSpans, nil
 }
 
 // GetTrace returns the full cross-service span waterfall for traceID sorted by start_unix_ns.
