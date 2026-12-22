@@ -4169,7 +4169,9 @@ only a new or changed member count is checked, so an existing two-member cluster
   A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready
   and primary, the deployment fails with the old primary fenced and proxies paused. The marker
   survives panel restarts; subsequent deployments refuse to restart the old primary until the
-  target is confirmed. An unresolved marker can require operator recovery. Postgres keeps its
+  target is confirmed; once it is, that deployment points every proxy at the new primary and
+  resumes it (ProxySQL's members, PgBouncer's primary file and pause) before it goes on.
+  An unresolved marker can require operator recovery. Postgres keeps its
   fence across container restarts; only an explicit control operation removes it. When the
   fence itself fails, nothing was promoted: the pending promotion is withdrawn, the old primary
   is unfenced and the proxies resume on it (Postgres, MySQL). A Postgres marker left by an

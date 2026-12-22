@@ -626,3 +626,51 @@ func TestClusterMySQLSlotLifecycle(t *testing.T) {
 		}
 	}
 }
+
+// A switchover that stopped after promoting the target but before it repointed and resumed the
+// proxies leaves PgBouncer paused on the old primary. The next deployment finishes the promotion
+// and then repoints and resumes every proxy (it used to do that for MySQL only, and reported
+// live with the proxies still paused).
+func TestClusterPostgresResumesProxiesAfterInterruptedSwitchover(t *testing.T) {
+	e := newTestEnv(t, 2)
+	pgCluster(e, "svc_pg", 2)
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	var m1 core.DBMember
+	for _, m := range e.members("svc_pg") {
+		if m.Ordinal == 1 {
+			m1 = m
+		}
+	}
+	m1.PromotionPending = true
+	if err := e.st.Org(e.org).PutDBMember(context.Background(), &m1); err != nil {
+		t.Fatal(err)
+	}
+	// The target was promoted before the panel stopped.
+	e.agents.mu.Lock()
+	for o, is := range e.live("svc_pg") {
+		for _, i := range is {
+			e.agents.primaries[i.ContainerID] = o == 1
+		}
+	}
+	e.agents.mu.Unlock()
+	e.agents.reset()
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	if p := e.primaryOf("svc_pg"); p != 1 {
+		t.Fatalf("primary %d, want the promoted member 1", p)
+	}
+	// Before the deployment's own switchover pauses anything again: each of the 2 proxies is
+	// pointed at the promoted member, then resumed.
+	var before []string
+	for _, c := range e.controls() {
+		if strings.HasPrefix(c, "proxy_pause") {
+			break
+		}
+		if strings.HasPrefix(c, "proxy_primary") || strings.HasPrefix(c, "proxy_resume") {
+			before = append(before, c)
+		}
+	}
+	want := []string{"proxy_primary>pg--m1", "proxy_resume", "proxy_primary>pg--m1", "proxy_resume"}
+	if !slices.Equal(before, want) {
+		t.Fatalf("proxy controls before the first pause %v, want %v; all controls %v", before, want, e.controls())
+	}
+}

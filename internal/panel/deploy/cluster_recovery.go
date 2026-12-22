@@ -64,9 +64,10 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 					return err
 				}
 			}
-			// The switchover paused the target on the proxies (ProxySQL) and may have stopped
-			// before it resumed them: without this the member stays OFFLINE_SOFT.
-			if c.kind == "mysql" {
+			// The switchover paused the proxies and may have stopped before it repointed and
+			// resumed them: without this ProxySQL keeps the target OFFLINE_SOFT, and PgBouncer
+			// stays paused (or points at the old primary) while the deployment reports live.
+			if c.kind == "mysql" || c.kind == "postgres" {
 				if err := c.eng.release(ctx, c); err != nil {
 					return fmt.Errorf("resume the database proxies after the interrupted switchover: %w", err)
 				}
