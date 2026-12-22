@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +135,36 @@ func TestInterruptedRecreateWaitsForItsNodeAfterRestart(t *testing.T) {
 	}
 	e.reconnect(home)
 	e.wait(rs[0].ID, core.DeployLive)
+}
+
+// A deployment of a replicated database goes on without a member that is away. The retry of an
+// interrupted one needs every member and proxy: the switchover may have stopped half way.
+func TestRestartRetryNeedsEveryMemberAndProxy(t *testing.T) {
+	e := newTestEnv(t, 3)
+	ctx := context.Background()
+	s := pgCluster(e, "svc_pg", 2)
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	want := map[string]bool{"node3": true}
+	for _, m := range e.members("svc_pg") {
+		want[m.NodeID] = true
+	}
+	if err := e.st.Org(e.org).CreateInstance(ctx, &core.Instance{ID: "ins_px3", ServiceID: s.ID, EnvironmentID: e.env, NodeID: "node3", ContainerID: "c", State: core.InstanceHealthy, Member: databases.ProxyMember}); err != nil {
+		t.Fatal(err)
+	}
+	for trigger, nodes := range map[string]map[string]bool{core.TriggerRestartRetry: want, "manual": {}} {
+		r := &run{o: e.o, os: e.st.Org(e.org), svc: s, env: &core.Environment{ID: e.env, Kind: core.EnvProduction}, dep: &core.Deployment{Trigger: trigger}}
+		bound, err := r.boundNodes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, b := range bound {
+			got[b[0]] = true
+		}
+		if !maps.Equal(got, nodes) {
+			t.Errorf("%s waits for %v, want %v", trigger, got, nodes)
+		}
+	}
 }
 
 // Right after its Hello a node is connected, but not in the mesh yet.

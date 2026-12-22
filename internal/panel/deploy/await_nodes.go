@@ -66,11 +66,24 @@ func (r *run) boundNodes(ctx context.Context) ([][]string, error) {
 			return nil, fmt.Errorf("load the database's members: %w", err)
 		}
 		// With more members a deployment goes on without one that is away: that is how a failover
-		// restores the database. Only the retry of an interrupted deployment needs them all.
-		if len(members) == 1 || r.dep.Trigger == core.TriggerRestartRetry {
+		// restores the database. Only the retry of an interrupted deployment needs them all, and
+		// the proxies too: a switchover that was cut short left them holding queries.
+		retry := r.dep.Trigger == core.TriggerRestartRetry
+		if len(members) == 1 || retry {
 			for _, m := range members {
 				if m.NodeID != "" {
 					out = append(out, []string{m.NodeID})
+				}
+			}
+		}
+		if retry {
+			insts, err := r.os.ServiceInstances(ctx, r.svc.ID, r.env.ID)
+			if err != nil {
+				return nil, fmt.Errorf("load the database's proxies: %w", err)
+			}
+			for _, i := range insts {
+				if i.Member == databases.ProxyMember && i.State == core.InstanceHealthy {
+					out = append(out, []string{i.NodeID})
 				}
 			}
 		}
