@@ -91,6 +91,18 @@ func materialTar(m *material) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// copyMaterial puts the auth and TLS files into a created container.
+func copyMaterial(ctx context.Context, cli *client.Client, id string, m *material) error {
+	archive, err := materialTar(m)
+	if err != nil {
+		return err
+	}
+	if _, err := cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{DestinationPath: "/", Content: bytes.NewReader(archive)}); err != nil {
+		return fmt.Errorf("registry: copy material: %w", err)
+	}
+	return nil
+}
+
 // Ensure makes the registry container match the current address and material: it creates it
 // on first use, recreates it when the address, image or material changed (the storage volume
 // is kept), and starts it when stopped. It returns ErrNotReady while the address is unknown.
@@ -114,6 +126,11 @@ func (r *Registry) Ensure(ctx context.Context, cli *client.Client) (changed bool
 		if c.Config != nil && c.Config.Labels[labelSpec] == m.spec {
 			if c.State != nil && c.State.Running {
 				return false, nil
+			}
+			// A panel that died right after creating it never copied the files in; the copy
+			// is idempotent, so it runs before every start.
+			if err := copyMaterial(ctx, cli, c.ID, m); err != nil {
+				return false, err
 			}
 			if _, err := cli.ContainerStart(ctx, c.ID, client.ContainerStartOptions{}); err != nil {
 				return false, fmt.Errorf("registry: start: %w", err)
@@ -151,13 +168,9 @@ func (r *Registry) Ensure(ctx context.Context, cli *client.Client) (changed bool
 	if err != nil {
 		return false, fmt.Errorf("registry: create: %w", err)
 	}
-	archive, err := materialTar(m)
-	if err != nil {
-		return false, err
-	}
-	if _, err := cli.CopyToContainer(ctx, res.ID, client.CopyToContainerOptions{DestinationPath: "/", Content: bytes.NewReader(archive)}); err != nil {
+	if err := copyMaterial(ctx, cli, res.ID, m); err != nil {
 		_, _ = cli.ContainerRemove(context.WithoutCancel(ctx), res.ID, client.ContainerRemoveOptions{Force: true})
-		return false, fmt.Errorf("registry: copy material: %w", err)
+		return false, err
 	}
 	if _, err := cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
 		return false, fmt.Errorf("registry: start: %w", err)
