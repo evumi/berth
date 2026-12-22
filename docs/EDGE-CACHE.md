@@ -84,6 +84,22 @@ Compressed copies count toward `memory_mb`. Copies of disk entries can use up to
 of that budget. Reducing the budget drops the least recently used copies as needed while
 keeping the original bodies on disk. A restart discards the compressed copies.
 
+### Measuring compression cost
+
+Run this benchmark from the repository root to compare compressing every memory hit with
+serving a warmed Brotli copy of the same 256 KiB JavaScript payload.
+
+```sh
+GOTOOLCHAIN=auto go test ./internal/agent/edge -run '^$' -bench '^BenchmarkEdgeCacheBrotliHit$' -benchmem -count=3
+```
+
+Both cases use the same Brotli level and verify the decoded body before timing. The benchmark
+excludes the initial compression of the cached copy, Traefik, TLS and network I/O. To measure
+the effect on a running ingress, warm the URL with a client that accepts Brotli, then check
+for `X-Berth-Cache: HIT` and `Content-Encoding: br`. Compare the combined CPU time of Traefik
+and the agent per completed request at the same concurrency. Measure a `no-store` response
+separately as a control.
+
 ## Freshness
 
 Age is RFC 9111 §4.2.3: `max(now − Date, Age) + resident time`, sent as `Age` on every served

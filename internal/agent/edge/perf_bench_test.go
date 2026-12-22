@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"golang.org/x/time/rate"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -91,7 +92,8 @@ func buildBenchBundle(b *testing.B, sitesDir, bundleID string, files map[string]
 	return res
 }
 
-func BenchmarkEdgeCacheMemHit(b *testing.B) {
+func benchCachedBundle(b *testing.B, body []byte) (*Server, *hostEntry, *cacheEntry) {
+	b.Helper()
 	now := time.Unix(1_800_000_000, 0)
 	s := New(Config{Log: quietLog(), Now: func() time.Time { return now }})
 	if err := s.Apply(&agentpb.ApplyEdge{
@@ -105,7 +107,6 @@ func BenchmarkEdgeCacheMemHit(b *testing.B) {
 		b.Fatal(err)
 	}
 	e := s.tab.Load().hosts["bench.example.com"]
-	body := bytes.Repeat([]byte("a"), 256<<10)
 	key := cacheKey("bench.example.com", "dep_1", http.MethodGet, "/bundle.js", "")
 	ent := &cacheEntry{
 		primary:  key,
@@ -122,6 +123,11 @@ func BenchmarkEdgeCacheMemHit(b *testing.B) {
 	if !s.cache.st.put(ent) {
 		b.Fatal("put failed")
 	}
+	return s, e, ent
+}
+
+func BenchmarkEdgeCacheMemHit(b *testing.B) {
+	s, e, _ := benchCachedBundle(b, bytes.Repeat([]byte("a"), 256<<10))
 
 	// Warmup verify
 	rw := newBenchDiscardRW()
@@ -144,6 +150,67 @@ func BenchmarkEdgeCacheMemHit(b *testing.B) {
 			s.serveCached(rw, req, e, nil, "req123")
 		}
 	})
+}
+
+type benchBundleRW struct {
+	*benchDiscardRW
+	dst io.Writer
+}
+
+func (w *benchBundleRW) Write(p []byte) (int, error) { return w.dst.Write(p) }
+
+// Compare the same memory hit and the same Brotli level. A single reusable
+// writer models a warm compressor pool without including network or TLS costs.
+func BenchmarkEdgeCacheBrotliHit(b *testing.B) {
+	var js bytes.Buffer
+	for i := 0; js.Len() < 256<<10; i++ {
+		fmt.Fprintf(&js, "export const f%d = x => x * %d + %d;\n", i, i+1, i*17)
+	}
+	for _, tc := range []struct{ name, edgeEncoding string }{
+		{"CompressEachHit", ""},
+		{"CachedCopy", "br"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s, host, ent := benchCachedBundle(b, js.Bytes())
+			req := httptest.NewRequest(http.MethodGet, "https://bench.example.com/bundle.js", nil)
+			req.Header.Set("Accept-Encoding", "br")
+			var wire bytes.Buffer
+			rw := &benchBundleRW{newBenchDiscardRW(), &wire}
+			ent.br.claimed.Store(true) // keep asynchronous compression out of both runs
+			var writer *brotli.Writer
+			if tc.edgeEncoding == "br" {
+				s.cache.compress(ent)
+			} else {
+				writer = brotli.NewWriterLevel(&wire, cacheBrLevel)
+				rw.dst = writer
+			}
+			hit := func() {
+				clear(rw.hdr)
+				wire.Reset()
+				if writer != nil {
+					writer.Reset(&wire)
+				}
+				s.serveCached(rw, req, host, nil, "req1")
+				if writer != nil {
+					if err := writer.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			hit()
+			if rw.code != http.StatusOK || rw.hdr.Get(CacheHeader) != cacheHit || rw.hdr.Get("Content-Encoding") != tc.edgeEncoding {
+				b.Fatalf("warmup: %d %v", rw.code, rw.hdr)
+			}
+			decoded, err := io.ReadAll(brotli.NewReader(&wire))
+			if err != nil || !bytes.Equal(decoded, js.Bytes()) {
+				b.Fatalf("invalid Brotli response: length=%d err=%v", len(decoded), err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				hit()
+			}
+		})
+	}
 }
 
 func BenchmarkEdgeCacheConcurrentReadDuringDiskWrite(b *testing.B) {
