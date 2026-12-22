@@ -1,10 +1,13 @@
 package coldarchive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,6 +110,32 @@ func TestRestoredPanelKeepsRemoteManifest(t *testing.T) {
 				t.Fatal("the archived object was overwritten")
 			}
 		})
+	}
+}
+
+// A new installation can be given the bucket of an old one. It must not write over the old
+// archives, and has to say why it archives nothing.
+func TestArchiveOfAnotherInstallationIsLeftAlone(t *testing.T) {
+	ctx, now := context.Background(), time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)
+	_, tel, _, m, remote := setupColdEnv(t, now)
+	cfg, err := tel.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ColdArchive.Mode = core.ColdArchiveModeS3Only
+	cfg.ColdArchive.Encryption = core.ColdArchiveEncPlaintext
+	if _, err := tel.PutSettings(ctx, settingsInput(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	key := manifestRemoteKey(cfg.ColdArchive.S3.Prefix, "acme")
+	old := []byte(`{"org_id":"org_old","org_slug":"acme","partitions":[]}`)
+	remote.objects[key] = old
+	err = m.RunOrgArchive(ctx, "org_a", "acme", cfg, now)
+	if !errors.Is(err, core.ErrConflict) || !strings.Contains(err.Error(), key) {
+		t.Fatalf("error %v, want a conflict that names %s", err, key)
+	}
+	if !bytes.Equal(remote.objects[key], old) {
+		t.Fatalf("the old index was replaced by %s", remote.objects[key])
 	}
 }
 

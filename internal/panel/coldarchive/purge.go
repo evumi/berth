@@ -356,7 +356,10 @@ func (m *Manager) fetchRemoteManifest(ctx context.Context, rem Remote, prefix, o
 		return nil, fmt.Errorf("parse remote cold archive manifest: %w", err)
 	}
 	if parsed.OrgID != orgID || (parsed.OrgSlug != "" && parsed.OrgSlug != orgSlug) {
-		return nil, fmt.Errorf("remote cold archive manifest org mismatch: %w", core.ErrConflict)
+		// As after a new installation that was given the old one's bucket. Writing here would
+		// replace archives that installation's backup can still read.
+		return nil, fmt.Errorf("the bucket holds the archive of another organization with this name (%s): move it away or set another prefix: %w",
+			manifestRemoteKey(prefix, orgSlug), core.ErrConflict)
 	}
 	parsed.OrgSlug = orgSlug
 	if parsed.Watermarks == nil {
