@@ -6392,7 +6392,7 @@ ordinary deployment command slot. Each node has a ten-minute command timeout. Th
 is persisted separately under `node_cleanup.last.<node ID>`, including warnings and orphan
 volume candidates. Disconnected nodes and agents without the new command are reported explicitly.
 
-Before dispatch, the panel computes the image keep list and valid service/environment volume
+Before dispatching to each node, the panel computes the image keep list and valid service/environment volume
 prefixes through `SystemStore.RetainedImages` and `VolumeScopes`. If either lookup fails, it
 must not dispatch a cleanup with incomplete protection data. Images of nonterminal and live
 deployments, any deployment with a starting/healthy/draining instance, and the newest N
