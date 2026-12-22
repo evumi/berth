@@ -35,6 +35,10 @@ type reqClientIPCache struct {
 	lastAddr   netip.Addr
 	lastCF     bool
 	lastStr    string
+
+	// latency is the request's latency record (edgeLatencyTracker.track). It rides on this
+	// struct so that tracking costs a proxied request no context value of its own.
+	latency *latencyRequest
 }
 
 func invalidateClientIPCache(r *http.Request) {

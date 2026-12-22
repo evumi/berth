@@ -187,8 +187,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
-		done := s.latency.begin(e.cfg.GetServiceId(), e.cfg.GetEnvId())
-		defer done()
+		lr := s.latency.track(e.cfg.GetServiceId(), e.cfg.GetEnvId())
+		defer lr.finish()
+		r = withClientIPCache(r)
+		if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
+			c.latency = lr
+		}
 	}
 	if e.static != nil {
 		if s.proxyArtifact(w, r, t, e, v, rid) {
@@ -716,6 +720,11 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			if err := s.inspectWAFResponse(r, resp, e, rid); err != nil {
 				return err
 			}
+			if isStream(resp) {
+				if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
+					c.latency.responded()
+				}
+			}
 			optedOut := analyticsOptedOut(resp.Header)
 			if variesClientIdentity(resp.Header) {
 				privatize(resp.Header)
@@ -780,6 +789,15 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 		},
 	}
 	return rp
+}
+
+// isStream: the response lasts as long as the connection does.
+func isStream(resp *http.Response) bool {
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return true
+	}
+	mt, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
 }
 
 func isTimeoutError(err error) bool {

@@ -181,8 +181,25 @@ func (sl *serviceLatency) slotFor(epoch int64) *latencySlot {
 // begin marks a proxied request starting for (serviceID, envID) and returns a finish callback
 // that records its latency and decrements in-flight concurrency.
 func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
+	return t.track(serviceID, envID).finish
+}
+
+// latencyRequest is one tracked request. Its methods run on the request's goroutine; a nil
+// one (not tracked) does nothing.
+type latencyRequest struct {
+	t       *edgeLatencyTracker
+	sl      *serviceLatency
+	start   time.Time
+	sampled bool
+}
+
+// track is begin for a request that may turn out to be a stream (WebSocket, event stream):
+// responded, called when the response headers arrive, records the latency then, so finish only
+// ends the in-flight count. A stream lives as long as the visitor stays, and its lifetime as a
+// latency sample would scale the service up on P95.
+func (t *edgeLatencyTracker) track(serviceID, envID string) *latencyRequest {
 	if t == nil || serviceID == "" || envID == "" {
-		return func() {}
+		return nil
 	}
 	start := t.now()
 	key := latencyKey{serviceID: serviceID, envID: envID}
@@ -204,7 +221,7 @@ func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
 				}
 				if len(sh.svcs) >= maxTrackedServicesPerShard {
 					sh.mu.Unlock()
-					return func() {}
+					return nil
 				}
 				sl = &serviceLatency{lastUpdate: start, lastActive: start, inFlight: 1}
 				sh.svcs[key] = sl
@@ -226,24 +243,38 @@ func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
 		break
 	}
 
-	return func() {
-		end := t.now()
-		dur := end.Sub(start)
-		if dur < 0 {
-			dur = 0
-		}
-		bidx := latencyBucketIndex(dur)
-		sl.mu.Lock()
-		sl.integrate(end)
-		if sl.inFlight > 0 {
-			sl.inFlight--
-		}
+	return &latencyRequest{t: t, sl: sl, start: start}
+}
+
+func (lr *latencyRequest) responded() {
+	if lr != nil && !lr.sampled {
+		lr.record(false)
+	}
+}
+
+func (lr *latencyRequest) finish() {
+	if lr != nil {
+		lr.record(true)
+	}
+}
+
+func (lr *latencyRequest) record(done bool) {
+	end := lr.t.now()
+	bidx := latencyBucketIndex(max(end.Sub(lr.start), 0))
+	sl := lr.sl
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	sl.integrate(end)
+	if done && sl.inFlight > 0 {
+		sl.inFlight--
+	}
+	if !lr.sampled {
+		lr.sampled = true
 		slot := sl.slotFor(end.Unix() / latencySlotSeconds)
 		slot.buckets[bidx]++
 		slot.count++
-		sl.lastActive = end
-		sl.mu.Unlock()
 	}
+	sl.lastActive = end
 }
 
 func (sh *latencyShard) pruneLocked(now time.Time) {

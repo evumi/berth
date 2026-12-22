@@ -7216,6 +7216,8 @@ Migration 0089 adds `services.autoscale` (JSON) and `scale_events`. API contract
   scrape interval (at most 30 s long and not older than 30 s); no fresh interval is "unknown", never
   zero. Samples and intervals are stamped with the panel's receive time, not the agent's clock.
   Placeholder routers (wake, not ready) do not count as traffic.
+  The edge's latency sample of a WebSocket (101) or an event stream is the time to its response
+  headers, not the connection's lifetime; the connection still counts as in flight.
 - **Decisions** (`autoscale.Decide`, pure and table-tested): for each target, wanted =
   ceil(current x measured / target); within 10 % of the target nothing changes; the largest
   wanted count wins. The controller looks every 10 s (the heartbeat period). A scale-up waits 30 s
