@@ -612,9 +612,13 @@ func TestMySQLTruncatedDrainError(t *testing.T) {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("write=%v/fail=%v", write, fail), func(t *testing.T) {
 				addr, done := mysqlQueryPeer(t, []mysqlTestColumn{{name: "v", kind: 253, charset: 45, value: []byte("ok")}}, QueryMaxRows+2, fail)
-				out := &QueryResult{}
+				out := &QueryResult{DatabaseQueryResult: core.DatabaseQueryResult{Mode: "read"}}
+				if write {
+					out.Mode = "write"
+				}
 				err := queryMySQL(context.Background(), addr, nil, &agentpb.DatabaseQuery{Sql: "SELECT v", Write: write}, out)
-				if (err != nil) != fail {
+				// A read never drains the rows past the limit, so an error there is not seen.
+				if (err != nil) != (fail && write) {
 					t.Fatalf("err=%v fail=%v", err, fail)
 				}
 				commands := <-done

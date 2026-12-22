@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/moby/moby/client"
 )
 
@@ -36,6 +38,21 @@ type QueryResult struct {
 // read-only transactions independently enforce statement isolation.
 func ValidateQuery(text string, write bool) error {
 	return core.ValidateDatabaseQuery(text, write)
+}
+
+var (
+	errResultTooLarge = errors.New("result too large")
+	errWireTooLarge   = errors.New("database wire result too large")
+)
+
+// resultTooLarge reports a result or a single value that exceeds the byte budgets, as
+// opposed to a failure of the query itself.
+func resultTooLarge(err error) bool {
+	if errors.Is(err, errResultTooLarge) || errors.Is(err, errWireTooLarge) {
+		return true
+	}
+	_, ok := errors.AsType[*pgproto3.ExceededMaxBodyLenErr](err)
+	return ok
 }
 
 // queryErrorCode classifies engine rejections that cannot have committed a
@@ -146,6 +163,11 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 		if code := queryErrorCode(err); code != "" {
 			return fail(code)
 		}
+		// A write that fails this way did not commit, but the panel treats every failed
+		// write as unconfirmed, so only reads get the specific code.
+		if !q.GetWrite() && resultTooLarge(err) {
+			return fail("result_too_large")
+		}
 		if q.GetWrite() {
 			return fail("write_failed")
 		}
@@ -172,13 +194,26 @@ func initQueryBudget(out *QueryResult) error {
 	envelope.Truncated = false
 	raw, err := json.Marshal(envelope)
 	if err != nil || len(raw) > maxOutput {
-		return errors.New("result too large")
+		return errResultTooLarge
 	}
 	out.jsonBytes = len(raw)
 	return nil
 }
 
+// appendQueryRow adds one row. In read mode, a row that does not fit once earlier rows
+// are in hand ends the result as truncated instead of failing it: the user keeps the rows
+// that fit, as with the row limit. A write never does this; it must fail rather than
+// report success for a result it cannot return in full.
 func appendQueryRow(out *QueryResult, values []any) error {
+	err := addQueryRow(out, values)
+	if errors.Is(err, errResultTooLarge) && out.Mode == "read" && len(out.Rows) > 0 {
+		out.Truncated = true
+		return nil
+	}
+	return err
+}
+
+func addQueryRow(out *QueryResult, values []any) error {
 	if err := initQueryBudget(out); err != nil {
 		return err
 	}
@@ -201,7 +236,7 @@ func appendQueryRow(out *QueryResult, values []any) error {
 			s = fmt.Sprint(v)
 		}
 		if len(s) > maxOutput {
-			return errors.New("result too large")
+			return errResultTooLarge
 		}
 		row[i] = &s
 	}
@@ -211,7 +246,7 @@ func appendQueryRow(out *QueryResult, values []any) error {
 		added++ // Comma between rows; the envelope already includes [].
 	}
 	if err != nil || added > maxOutput-out.jsonBytes {
-		return errors.New("result too large")
+		return errResultTooLarge
 	}
 	out.jsonBytes += added
 	out.Rows = append(out.Rows, row)
@@ -250,6 +285,10 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	cfg.SSLNegotiation = ""
 	cfg.ConnectTimeout = 3 * time.Second
 	cfg.DialFunc = queryDial
+	// The driver allocates a whole message before the wire budget sees a byte of it, so a
+	// single 1 GB value would take 1 GB of the shared agent. No row over the output
+	// budget can be returned anyway.
+	cfg.MaxProtocolMessageBodyLen = maxOutput
 	cfg.RuntimeParams = map[string]string{"search_path": "pg_catalog,public", "statement_timeout": "8000", "lock_timeout": "1000", "default_transaction_read_only": "on"}
 	if q.GetWrite() {
 		cfg.RuntimeParams["default_transaction_read_only"] = "off"
@@ -296,10 +335,19 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 			break
 		}
 	}
+	if out.Truncated && out.Mode == "read" {
+		// Rows past the limit are not wanted and draining them would fail a result that is
+		// already in hand. The deferred close ends the read-only transaction.
+		return nil
+	}
 	// Close drains through ReadyForQuery, including deferred errors. Its reads
 	// remain bounded by the query context, socket deadline and wire budget.
 	tag, err := rows.Close()
 	if err != nil {
+		if resultTooLarge(err) && out.Mode == "read" && len(out.Rows) > 0 {
+			out.Truncated = true
+			return nil
+		}
 		return err
 	}
 	if tag.Insert() || tag.Update() || tag.Delete() {
@@ -315,7 +363,15 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	}
 	return err
 }
-func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agentpb.DatabaseQuery, out *QueryResult) error {
+func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agentpb.DatabaseQuery, out *QueryResult) (err error) {
+	var wire *queryConn
+	// database/sql returns the driver's "invalid connection" when the wire budget cuts a
+	// read; put the cause back so the caller can tell a too-large result from a failure.
+	defer func() {
+		if err != nil && wire != nil && wire.exhausted.Load() && !errors.Is(err, errWireTooLarge) {
+			err = fmt.Errorf("%w: %w", errWireTooLarge, err)
+		}
+	}()
 	cfg := mysql.NewConfig()
 	cfg.Net = "tcp"
 	cfg.Addr = addr
@@ -326,9 +382,21 @@ func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agen
 	cfg.ReadTimeout = 8 * time.Second
 	cfg.WriteTimeout = 8 * time.Second
 	cfg.MultiStatements = false
+	// Only limits packets the client sends; the driver has no limit for packets it reads,
+	// so a single read costs at most one packet (16 MiB) before the wire budget cuts it.
 	cfg.MaxAllowedPacket = maxOutput
-	cfg.DialFunc = queryDial
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialQueryConn(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		wire = c // One connection: SetMaxOpenConns(1) below.
+		return c, nil
+	}
 	cfg.AllowAllFiles = false
+	// Its lines go to stderr past the agent's log: a cut-off read makes it report the closed
+	// connection, and every error is returned to the caller anyway.
+	cfg.Logger = quietLogger{}
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return err
@@ -399,11 +467,22 @@ func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agen
 			break
 		}
 	}
-	// Close drains rows omitted by truncation; errors can arrive only then.
-	if err = rows.Close(); err != nil {
-		return err
+	if out.Truncated && out.Mode == "read" {
+		// Do not drain the omitted rows: that would fail a result already in hand once
+		// they exceed the wire budget. Closing the socket makes Close return at once.
+		_ = wire.Close()
+		_ = rows.Close()
+		return nil
 	}
-	if err = rows.Err(); err != nil {
+	// Close drains rows omitted by truncation; errors can arrive only then.
+	if err = rows.Close(); err == nil {
+		err = rows.Err()
+	}
+	if err != nil {
+		if out.Mode == "read" && len(out.Rows) > 0 && wire.exhausted.Load() {
+			out.Truncated = true
+			return nil
+		}
 		return err
 	}
 	if q.GetWrite() {
@@ -411,6 +490,10 @@ func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agen
 	}
 	return nil
 }
+
+type quietLogger struct{}
+
+func (quietLogger) Print(...any) {}
 
 // The driver uses charset 63 (binary), not merely BINARY_FLAG, to distinguish
 // BLOB/TEXT and BINARY/CHAR. Binary collations on text still produce text names.
@@ -440,7 +523,7 @@ func queryLibSQL(ctx context.Context, addr string, q *agentpb.DatabaseQuery, out
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxOutput+1))
 	if err != nil || len(raw) > maxOutput {
-		return errors.New("result too large")
+		return errResultTooLarge
 	}
 	var data struct {
 		Results []struct {
@@ -499,11 +582,15 @@ func queryLibSQL(ctx context.Context, addr string, q *agentpb.DatabaseQuery, out
 type queryConn struct {
 	net.Conn
 	remaining int64
+	// exhausted records that the budget ended a read, for drivers that report only
+	// "invalid connection" and lose the cause.
+	exhausted atomic.Bool
 }
 
 func (c *queryConn) Read(p []byte) (int, error) {
 	if c.remaining <= 0 {
-		return 0, errors.New("database wire result too large")
+		c.exhausted.Store(true)
+		return 0, errWireTooLarge
 	}
 	if int64(len(p)) > c.remaining {
 		p = p[:c.remaining]
@@ -513,6 +600,9 @@ func (c *queryConn) Read(p []byte) (int, error) {
 	return n, err
 }
 func queryDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialQueryConn(ctx, network, addr)
+}
+func dialQueryConn(ctx context.Context, network, addr string) (*queryConn, error) {
 	c, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err

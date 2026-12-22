@@ -4175,7 +4175,8 @@ truncated: boolean, duration_ms: number, mode: "read" | "write"}`. SQL NULL is J
 non-null values are display strings (PostgreSQL uses its native text representation, including
 arrays and bytea; MySQL binary columns use `0x`-prefixed hex while text columns remain text;
 libSQL blobs are base64). The top-level columns and rows arrays are never null.
-At most 200 rows and 512 KiB JSON; `truncated` indicates omitted rows, not a rollback.
+At most 200 rows and 512 KiB JSON; `truncated` indicates omitted rows (past the row limit or the
+byte budget), not a rollback.
 `affected_rows` is the number of changed rows; reads report zero.
 SQL is at most 32 KiB. Workbench limits are independent of secret reveals: 60 SQL
 requests and 120 browsing requests per user per minute, across organizations and services.
@@ -4200,7 +4201,8 @@ additional restriction, not the read-only enforcement. Existing database views, 
 triggers and extensions remain trusted database code; this is not a sandbox for malicious
 database administrators or externally side-effecting installed functions.
 
-Read SQL failures are sanitized 422; a read result over 200 rows/512 KiB is 422 and a
+Read SQL failures are sanitized 422; a read whose first row alone exceeds 512 KiB is 422 (a read
+that exceeds 200 rows/512 KiB after that returns the rows that fit with `truncated: true`) and a
 read timeout is 504 `query_timeout`. Unavailable/old agents are 503. Engine rejections that
 cannot have committed a single statement (syntax error, missing table/column/function,
 insufficient database privilege) return 422 `invalid` or 403 `database_permission`. Agent

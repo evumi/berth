@@ -6386,9 +6386,15 @@ sandbox for hostile database administrators or their functions/operators/views.
 Query queue time consumes a 10-second session-bound budget. StopStream cancels queries even
 while queued; HTTP cancellation sends it, and disconnect cancels the agent session. Native
 connections have an 8-second deadline and 1 MiB inbound transfer budget; final responses cap
-at 512 KiB/200 rows. libSQL response reads cap at 512 KiB. Drivers can still allocate one
-protocol packet before rejecting it; these are managed database servers, not arbitrary
-untrusted network endpoints. PostgreSQL additionally enforces server statement/lock timeouts.
+at 512 KiB/200 rows. libSQL response reads cap at 512 KiB. The PostgreSQL driver refuses any
+protocol message over 512 KiB before allocating it; the MySQL driver has no read limit, so a
+read can still allocate one packet (up to 16 MiB) before the inbound budget cuts it. These are
+managed database servers, not arbitrary untrusted network endpoints. A read that runs past
+the byte budget or the inbound budget after some rows are in hand returns those rows with
+`truncated: true` and abandons the rest of the result (the connection is closed, which ends
+the read-only transaction) instead of failing; a first row or value over the budget is
+`result_too_large`. Writes never take this path: they fail without committing.
+PostgreSQL additionally enforces server statement/lock timeouts.
 MySQL/libSQL client disconnect cannot guarantee immediate server-side interruption of all
 operations; no execution success or rollback is inferred from cancellation.
 
