@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -81,5 +82,73 @@ func TestEvaluateReadsEachLivePairOncePerTick(t *testing.T) {
 	}
 	if runs, _ := w.os.CronRuns(ctx, jobs[2], "", 10); len(runs) != 0 {
 		t.Fatalf("job not due ran: %+v", runs)
+	}
+}
+
+// A cursor written while the machine's clock was ahead must not stop the job until that time.
+func TestCursorAheadOfTheClock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lead time.Duration
+		runs int
+	}{
+		{"a small step back does not repeat the slot", 5 * time.Minute, 0},
+		{"a wrong clock does not stop the job", 30 * 24 * time.Hour, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			ctx := context.Background()
+			j := w.job(t, "every-minute", "* * * * *", cmdTarget)
+			must(t, w.os.SetCronCursor(ctx, j.ID, w.prod, w.clock.Truncate(time.Minute).Add(tc.lead)))
+			w.m.Evaluate(ctx, w.clock)
+			if rs := w.runs(t, j.ID); len(rs) != tc.runs {
+				t.Fatalf("%d runs, want %d", len(rs), tc.runs)
+			}
+			w.m.Evaluate(ctx, w.clock.Add(time.Second))
+			if rs := w.runs(t, j.ID); len(rs) != tc.runs {
+				t.Fatalf("%d runs after a second look, want %d", len(rs), tc.runs)
+			}
+		})
+	}
+}
+
+type failingLive struct {
+	store.Store
+	err error
+}
+
+func (f *failingLive) Org(id string) store.OrgStore { return &failingLiveOrg{f.Store.Org(id), f} }
+
+type failingLiveOrg struct {
+	store.OrgStore
+	f *failingLive
+}
+
+func (o *failingLiveOrg) LiveDeployment(ctx context.Context, svcID, envID string) (*core.Deployment, error) {
+	if o.f.err != nil {
+		return nil, o.f.err
+	}
+	return o.OrgStore.LiveDeployment(ctx, svcID, envID)
+}
+
+// A slot whose evaluation could not read the store runs once the store answers.
+func TestSlotSurvivesAFailedRead(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	j := w.job(t, "hourly", "0 * * * *", cmdTarget)
+	must(t, w.os.SetCronCursor(ctx, j.ID, w.prod, time.Date(2026, 10, 26, 10, 0, 0, 0, time.UTC)))
+	f := &failingLive{Store: w.st, err: errors.New("database is locked")}
+	w.m.Store = f
+	w.clock = time.Date(2026, 10, 26, 11, 0, 5, 0, time.UTC)
+	w.m.Evaluate(ctx, w.clock)
+	if rs := w.runs(t, j.ID); len(rs) != 0 {
+		t.Fatalf("ran without knowing the deployment: %+v", rs)
+	}
+	f.err = nil
+	w.clock = w.clock.Add(time.Minute)
+	w.m.Evaluate(ctx, w.clock)
+	rs := w.runs(t, j.ID)
+	if len(rs) != 1 || !rs[0].ScheduledAt.Equal(time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)) {
+		t.Fatalf("the 11:00 slot was lost: %+v", rs)
 	}
 }

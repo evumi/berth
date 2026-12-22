@@ -34,7 +34,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			m.Dispatch(ctx)
 		case <-tick.C:
 			now := m.now()
-			if min := now.Truncate(time.Minute); min.After(lastMinute) {
+			if min := now.Truncate(time.Minute); !min.Equal(lastMinute) { // the clock may step back
 				lastMinute = min
 				m.Evaluate(ctx, now)
 				m.Dispatch(ctx)
@@ -109,6 +109,8 @@ type projectState struct {
 	// live caches LiveDeployment per service|env for this evaluation; nil when there is none
 	// (or it failed), so each pair is read at most once per tick.
 	live map[string]*core.Deployment
+	// liveErr is a failed read behind a nil in live: the pair is unknown, not paused.
+	liveErr error
 }
 
 func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*projectState, []store.CronJob, error) {
@@ -146,6 +148,9 @@ func (st *projectState) liveDeployment(ctx context.Context, svcID, envID string)
 		return d
 	}
 	d, err := st.os.LiveDeployment(ctx, svcID, envID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		st.liveErr = err
+	}
 	if err != nil || d.Image == "" {
 		d = nil
 	}
@@ -271,6 +276,11 @@ func (m *Manager) evaluateProject(ctx context.Context, orgID, projectID string, 
 	return nil
 }
 
+// maxCursorLead is how far a cursor may be ahead of the clock. A small step back must not run a
+// slot twice; a cursor further ahead was written by a wrong clock and would stop the job until
+// then.
+const maxCursorLead = time.Hour
+
 // evaluatePair handles one job in one environment. The cursor is the last slot handled; a job
 // without one starts from its last change (at most the previous minute), so a new job's first
 // slot is not missed and nothing old is caught up. Paused pairs move their cursor at each due
@@ -290,6 +300,9 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 			cur = prev
 		}
 	}
+	if cur.After(slot.Add(maxCursorLead)) {
+		cur = slot.Add(-time.Minute)
+	}
 	next := sched.Next(cur)
 	if next.IsZero() || next.After(slot) {
 		return false, nil
@@ -302,7 +315,11 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 	if !latest.Equal(slot) {
 		trigger = store.TriggerCatchup
 	}
-	if st.paused(ctx, j, env) != "" {
+	paused := st.paused(ctx, j, env)
+	if st.liveErr != nil {
+		return false, st.liveErr // the cursor stays, so the slot is caught up
+	}
+	if paused != "" {
 		return false, st.os.SetCronCursor(ctx, j.ID, scopeID, slot)
 	}
 	run := &store.CronRun{JobID: j.ID, EnvironmentID: env.ID, Trigger: trigger, Status: store.RunQueued, ScheduledAt: latest, CreatedAt: m.now()}
