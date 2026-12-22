@@ -7983,7 +7983,9 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     with production services.
   - `BuildNode` sorts `CostTier` ascending before builds under way and free memory, and `deploy.Orchestrator` hooks
     `machines.BuilderScaler` to auto-provision an elastic builder or stateless worker when no
-    online node exists. For builds on `ephemeral` nodes with a Panel Registry the panel names an
+    online node exists. A deployment waiting for a new elastic worker gives up its concurrency
+    slot (`parkSlot`) and retries placement until the scheduler accepts the node (the agent connects
+    before the node has joined the mesh), for at most three minutes. For builds on `ephemeral` nodes with a Panel Registry the panel names an
     org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`). It has no
     effect yet: the agent takes `Build.push` out of the request and pushes through dockerd, which
     trusts the registry's CA, and without a push target BuildKit does not use the cache.

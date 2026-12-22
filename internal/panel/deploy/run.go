@@ -969,6 +969,10 @@ func nodeName(n core.Node) string {
 
 // ---------- instances ----------
 
+// elasticWorkerReadyWait bounds how long a deployment waits for the scheduler to accept the
+// elastic worker it asked for: the agent connects before the node has joined the mesh.
+var elasticWorkerReadyWait = 3 * time.Minute
+
 func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 	pctx := scheduler.WithPrefer(r.withPlaced(ctx), r.imageNodes())
 	nodes, err := r.placeWithReplacement(pctx, n, r.svc.Strategy == core.StrategyRecreate)
@@ -978,8 +982,15 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 			region = r.svc.DeploymentRegions[0]
 		}
 		r.event(ctx, core.DeployStarting, "No worker node available; provisioning an elastic cloud worker...")
-		if release, serr := r.o.machineScaler.EnsureWorker(ctx, r.dep.OrgID, r.dep.ID, region, r.imageArch); serr == nil {
-			nodes, err = r.placeWithReplacement(pctx, n, r.svc.Strategy == core.StrategyRecreate)
+		// Booting a machine takes minutes: another deployment may use the slot meanwhile.
+		unpark, parked := r.o.parkSlot()
+		defer parked()
+		release, serr := r.o.machineScaler.EnsureWorker(ctx, r.dep.OrgID, r.dep.ID, region, r.imageArch)
+		if serr == nil {
+			nodes, err = r.placeOnNewWorker(pctx, n)
+			if uerr := unpark(ctx); uerr != nil {
+				nodes, err = nil, uerr
+			}
 			if err == nil {
 				// Keep the startup lease alive until this deployment finishes and records live
 				// instances (released in releaseReservations), so ReconcileOnce sees the live
@@ -992,6 +1003,9 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 			}
 		} else {
 			r.o.log.Warn("elastic worker scale-up failed", "deployment", r.dep.ID, "err", serr)
+			if uerr := unpark(ctx); uerr != nil {
+				return nil, uerr
+			}
 		}
 	}
 	for _, node := range nodes {
@@ -999,6 +1013,23 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 	}
 	r.warnLowDisk(ctx, nodes)
 	return nodes, err
+}
+
+// placeOnNewWorker places on a worker that just connected. The scheduler skips it until it
+// has joined the mesh, so a first "no node" only means "not yet": retry until it accepts.
+func (r *run) placeOnNewWorker(ctx context.Context, n int) ([]core.Node, error) {
+	deadline := time.Now().Add(elasticWorkerReadyWait)
+	for {
+		nodes, err := r.placeWithReplacement(ctx, n, r.svc.Strategy == core.StrategyRecreate)
+		if !errors.Is(err, scheduler.ErrNoNode) || !time.Now().Before(deadline) {
+			return nodes, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(r.o.cfg.CancelPoll):
+		}
+	}
 }
 
 // imageNodes are the nodes that run (or, draining or left behind, last ran) the service's
