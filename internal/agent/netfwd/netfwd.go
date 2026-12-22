@@ -96,9 +96,9 @@ type Config struct {
 	Listen func(spec RouteSpec) (net.Listener, error)
 	// MaxConns bounds one route's open client connections (default 20000, HAProxy's maxconn).
 	MaxConns int
-	// MaxHandshakes bounds the TLS handshakes in progress across every TLS route (default 64):
-	// a flood of handshakes costs a bounded amount of CPU; the others wait for a slot within
-	// their handshake timeout.
+	// MaxHandshakes bounds the TLS server flights (key exchange and signature) being computed
+	// at once across every TLS route (default 64): a flood of handshakes costs a bounded amount
+	// of CPU; the others wait for a slot within their handshake timeout.
 	MaxHandshakes int
 }
 

@@ -12,7 +12,6 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
-	"sync"
 	"testing"
 	"time"
 )
@@ -160,7 +159,7 @@ func TestTLSHandshakeTimeoutAndLimit(t *testing.T) {
 		TLS: &TLSSpec{CertPEM: c, KeyPEM: k, HandshakeTimeout: 300 * time.Millisecond}}}); err != nil {
 		t.Fatal(err)
 	}
-	// Two silent clients take both slots; a third client waits and gets in once they time out.
+	// Two silent clients time out; with both slots taken, a third client waits for one.
 	var silent []net.Conn
 	for range 2 {
 		s, err := net.Dial("tcp", l.String())
@@ -169,25 +168,22 @@ func TestTLSHandshakeTimeoutAndLimit(t *testing.T) {
 		}
 		silent = append(silent, s)
 	}
-	time.Sleep(50 * time.Millisecond)
+	f.handshakes <- struct{}{}
+	f.handshakes <- struct{}{}
+	free := time.AfterFunc(150*time.Millisecond, func() { <-f.handshakes; <-f.handshakes })
+	defer free.Stop()
 	start := time.Now()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	var herr error
-	go func() {
-		defer wg.Done()
-		tc, err := dialTLS(l, pool, 0)
-		if err == nil {
-			herr = echo(t, tc, "late")
-			tc.Close()
-		} else {
-			herr = err
-		}
-	}()
-	wg.Wait()
-	if herr == nil && time.Since(start) < 150*time.Millisecond {
-		t.Fatalf("the third handshake did not wait for a slot (%v)", time.Since(start))
+	late, err := dialTLS(l, pool, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if waited := time.Since(start); waited < 150*time.Millisecond {
+		t.Fatalf("the handshake did not wait for a slot (%v)", waited)
+	}
+	if err := echo(t, late, "late"); err != nil {
+		t.Fatal(err)
+	}
+	late.Close()
 	for _, s := range silent {
 		_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
 		b := make([]byte, 1)

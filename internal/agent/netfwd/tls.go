@@ -94,7 +94,12 @@ func (t *tlsState) set(s RouteSpec) error {
 		t.config = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			NextProtos: pgALPN(t.postgres),
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if s, ok := h.Conn.(*slotConn); ok {
+					if err := s.acquire(h.Context()); err != nil {
+						return nil, err
+					}
+				}
 				if c := t.cert.Load(); c != nil {
 					return c, nil
 				}
@@ -122,18 +127,45 @@ func (t *tlsState) wait(closed <-chan struct{}) bool {
 	}
 }
 
-// handshake runs the server side of the TLS handshake on c within the handshake timeout, at
-// most MaxHandshakes at a time across the forwarder.
+// slotConn holds one of the forwarder's handshake slots from the moment the server starts its
+// own flight until that flight goes out (or the handshake ends).
+type slotConn struct {
+	net.Conn
+	slots chan struct{}
+	held  atomic.Bool
+}
+
+// acquire is the tls.Config.GetCertificate step: the ClientHello is complete and the key
+// exchange and signature come next. A slot taken any earlier would be held for as long as a
+// client cared to stay silent, and a few of them would shut out every TLS port of the node.
+func (c *slotConn) acquire(ctx context.Context) error {
+	select {
+	case c.slots <- struct{}{}:
+		c.held.Store(true)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *slotConn) release() {
+	if c.held.CompareAndSwap(true, false) {
+		<-c.slots
+	}
+}
+
+// Write releases the slot first: the flight is computed, and waiting for the client is free.
+func (c *slotConn) Write(p []byte) (int, error) {
+	c.release()
+	return c.Conn.Write(p)
+}
+
+// handshake runs the server side of the TLS handshake on c within the handshake timeout, with
+// at most MaxHandshakes server flights being computed at a time across the forwarder.
 func (r *route) handshake(c *net.TCPConn) (*tls.Conn, bool) {
 	t := r.tls
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(t.timeout.Load()))
 	defer cancel()
-	select {
-	case r.f.handshakes <- struct{}{}:
-	case <-ctx.Done():
-		return nil, false
-	}
-	defer func() { <-r.f.handshakes }()
 	var nc net.Conn = c
 	if t.postgres {
 		_ = c.SetDeadline(time.Now().Add(time.Duration(t.timeout.Load())))
@@ -145,7 +177,9 @@ func (r *route) handshake(c *net.TCPConn) (*tls.Conn, bool) {
 		}
 		nc = pc
 	}
-	tc := tls.Server(nc, t.config)
+	slot := &slotConn{Conn: nc, slots: r.f.handshakes}
+	defer slot.release()
+	tc := tls.Server(slot, t.config)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		r.f.cfg.Log.Debug("forwarder TLS handshake", "route", r.key, "err", err)
 		return nil, false

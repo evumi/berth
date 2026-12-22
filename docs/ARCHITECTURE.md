@@ -3432,8 +3432,9 @@ connection and external access".
     1.3 with AES-GCM or ChaCha20, X25519MLKEM768 negotiated in practice; the certificate chain
     as stored, leaf first) and forwards to the member answering `ROLE master` with the same
     tracker as the internal route (its own probes). A handshake must finish within 10 s
-    (waiting for a slot included), at most 64 handshakes run at once per dataplane (the rest
-    wait within their 10 s), and at most 20 000 connections per port; once established there is
+    (waiting for a slot included), at most 64 server flights (key exchange and signature) are
+    computed at once per dataplane (the rest wait within their 10 s; a client that has not sent
+    its ClientHello holds no slot), and at most 20 000 connections per port; once established there is
     no idle deadline, both legs get keepalive (30 s/10 s/3) and `TCP_USER_TIMEOUT` 60 s like
     internal connections, and the backend leg is plaintext on the node (to a local member's
     container address, or a member's mesh address). A failover closes the old master's TLS
