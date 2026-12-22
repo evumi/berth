@@ -729,6 +729,13 @@ func planMySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		// read-only (the panel reopens it) instead of writable beside the new primary.
 		sql := "SET PERSIST super_read_only = ON;\nSET PERSIST read_only = ON;\n" + mysqlStatusSQL
 		return &op{steps: []step{mysqlClearPromoted(), mysqlRoot(env, sql, 30*time.Second)}, parse: parseMySQLStatus}, nil
+	case "unfence":
+		// Undoes the SQL half of fence, in promote's order (read_only OFF alone leaves
+		// super_read_only on). The panel sends it when a fence failed, before the proxies
+		// resume on this member: without it they resumed on a primary that refuses writes.
+		// The in-place mark fence removed stays removed: a restart then comes up read-only,
+		// as every primary does until the panel makes it writable (member script).
+		return &op{steps: []step{mysqlRoot(env, "SET PERSIST super_read_only = OFF;\nSET PERSIST read_only = OFF;\n", 30*time.Second)}}, nil
 	case "mark_promoted":
 		// The member was promoted in place: a restart of this container starts it writable
 		// (the panel's MySQL member script), without recreating it.
