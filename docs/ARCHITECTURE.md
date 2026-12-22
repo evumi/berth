@@ -7969,8 +7969,10 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     with production services.
   - `BuildNode` sorts `CostTier` ascending before builds under way and free memory, and `deploy.Orchestrator` hooks
     `machines.BuilderScaler` to auto-provision an elastic builder or stateless worker when no
-    online node exists. Builds on `ephemeral` nodes with a Panel Registry automatically attach
-    org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`).
+    online node exists. For builds on `ephemeral` nodes with a Panel Registry the panel names an
+    org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`). It has no
+    effect yet: the agent takes `Build.push` out of the request and pushes through dockerd, which
+    trusts the registry's CA, and without a push target BuildKit does not use the cache.
 - **Cost-first GitHub Actions runners (`internal/panel/ghrunner`):**
   - `internal/panel/github/webhook.go` dispatches `workflow_job` events to `ghrunner.Manager`.
     Public repositories and fork pull requests are rejected by default (Hard Rule 7). If GitHub
