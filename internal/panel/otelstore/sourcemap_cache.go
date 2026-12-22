@@ -37,26 +37,74 @@ type sourceMapEntry struct {
 }
 
 type sourceMapFlight struct {
-	done chan struct{}
-	sm   *SourceMap
-	err  error
+	done     chan struct{}
+	sm       *SourceMap
+	err      error
+	canceled bool
+}
+
+type orgDecodeGate struct {
+	ch   chan struct{}
+	refs int
 }
 
 type sourceMapCache struct {
-	mu      sync.Mutex
-	max     int64
-	used    int64
-	lru     *list.List // front = most recently used
-	entries map[sourceMapKey]*list.Element
-	flights map[sourceMapKey]*sourceMapFlight
+	mu       sync.Mutex
+	max      int64
+	used     int64
+	lru      *list.List // front = most recently used
+	entries  map[sourceMapKey]*list.Element
+	flights  map[sourceMapKey]*sourceMapFlight
+	orgGates map[string]*orgDecodeGate
+	decodeFn func(context.Context, []byte) (*SourceMap, error)
 }
 
 func newSourceMapCache(maxBytes int64) *sourceMapCache {
 	return &sourceMapCache{
-		max:     maxBytes,
-		lru:     list.New(),
-		entries: map[sourceMapKey]*list.Element{},
-		flights: map[sourceMapKey]*sourceMapFlight{},
+		max:      maxBytes,
+		lru:      list.New(),
+		entries:  map[sourceMapKey]*list.Element{},
+		flights:  map[sourceMapKey]*sourceMapFlight{},
+		orgGates: map[string]*orgDecodeGate{},
+	}
+}
+
+// acquireOrgSlot caps each org to one concurrent decode so one org's slow source maps
+// cannot monopolize all global sourceMapDecodeSlots and starve other orgs.
+func (c *sourceMapCache) acquireOrgSlot(ctx context.Context, orgID string) (func(), error) {
+	if orgID == "" {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	g := c.orgGates[orgID]
+	if g == nil {
+		g = &orgDecodeGate{ch: make(chan struct{}, 1)}
+		c.orgGates[orgID] = g
+	}
+	g.refs++
+	c.mu.Unlock()
+
+	releaseRef := func() {
+		c.mu.Lock()
+		g.refs--
+		if g.refs == 0 && c.orgGates[orgID] == g {
+			delete(c.orgGates, orgID)
+		}
+		c.mu.Unlock()
+	}
+
+	select {
+	case g.ch <- struct{}{}:
+		return func() {
+			<-g.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
 	}
 }
 
@@ -68,38 +116,56 @@ func (c *sourceMapCache) lookupLocked(k sourceMapKey) (*SourceMap, *sourceMapFli
 	return nil, c.flights[k]
 }
 
-// load returns the parsed map for k, decoding it at most once across concurrent callers.
-// fetch reads the gzip blob and runs before the flight is registered: a flight must never
-// wait on a database lock, because an OTLP ingest waits on flights while holding one.
-func (c *sourceMapCache) load(k sourceMapKey, fetch func() ([]byte, error)) (*SourceMap, error) {
-	c.mu.Lock()
-	sm, fl := c.lookupLocked(k)
-	c.mu.Unlock()
-	var blob []byte
-	if sm == nil && fl == nil {
-		var err error
-		if blob, err = fetch(); err != nil {
+// load returns the parsed map for k, decoding it at most once across concurrent callers
+// while respecting ctx cancellation for both decode-slot waits and singleflight waits.
+// fetch reads the gzip blob and runs before the flight is registered so no caller holds
+// a database lock while waiting on another caller's decode.
+func (c *sourceMapCache) load(ctx context.Context, k sourceMapKey, fetch func() ([]byte, error)) (*SourceMap, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
-		if sm, fl = c.lookupLocked(k); sm == nil && fl == nil {
-			own := &sourceMapFlight{done: make(chan struct{})}
-			c.flights[k] = own
-			c.mu.Unlock()
-			c.decode(k, own, blob)
-			return own.sm, own.err
-		}
+		sm, fl := c.lookupLocked(k)
 		c.mu.Unlock()
+		var blob []byte
+		if sm == nil && fl == nil {
+			var err error
+			if blob, err = fetch(); err != nil {
+				return nil, err
+			}
+			c.mu.Lock()
+			if sm, fl = c.lookupLocked(k); sm == nil && fl == nil {
+				own := &sourceMapFlight{done: make(chan struct{})}
+				c.flights[k] = own
+				c.mu.Unlock()
+				c.decode(ctx, k, own, blob)
+				return own.sm, own.err
+			}
+			c.mu.Unlock()
+		}
+		if sm != nil {
+			return sm, nil
+		}
+		blob = nil
+		select {
+		case <-fl.done:
+			// If the flight leader gave up because its own ctx was cancelled, retry so a
+			// still-live waiter can decode the map instead of inheriting the leader's cancel.
+			if fl.canceled && ctx.Err() == nil {
+				continue
+			}
+			return fl.sm, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	if sm != nil {
-		return sm, nil
-	}
-	blob = nil
-	<-fl.done
-	return fl.sm, fl.err
 }
 
-func (c *sourceMapCache) decode(k sourceMapKey, fl *sourceMapFlight, blob []byte) {
+func (c *sourceMapCache) decode(ctx context.Context, k sourceMapKey, fl *sourceMapFlight, blob []byte) {
 	fl.err = errors.New("source map decode did not finish")
 	defer func() {
 		c.mu.Lock()
@@ -110,7 +176,26 @@ func (c *sourceMapCache) decode(k sourceMapKey, fl *sourceMapFlight, blob []byte
 		c.mu.Unlock()
 		close(fl.done)
 	}()
-	fl.sm, fl.err = gunzipAndParseSourceMap(blob)
+	releaseOrg, err := c.acquireOrgSlot(ctx, k.orgID)
+	if err != nil {
+		fl.err = err
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			fl.canceled = true
+		}
+		return
+	}
+	defer releaseOrg()
+
+	c.mu.Lock()
+	decodeFn := c.decodeFn
+	c.mu.Unlock()
+	if decodeFn == nil {
+		decodeFn = gunzipAndParseSourceMap
+	}
+	fl.sm, fl.err = decodeFn(ctx, blob)
+	if fl.err != nil && ctx.Err() != nil && errors.Is(fl.err, ctx.Err()) {
+		fl.canceled = true
+	}
 }
 
 func (c *sourceMapCache) addLocked(k sourceMapKey, sm *SourceMap) {
@@ -170,18 +255,14 @@ func WithSourceMapMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sourceMapMemoContextKey{}, SourceMapMemo{})
 }
 
-// loadSourceMap returns the map stored in the resolved row. q reads the blob only when
-// neither the memo nor the process cache has it.
-func loadSourceMap(ctx context.Context, q rowQuerier, k sourceMapKey, memo SourceMapMemo) (*SourceMap, error) {
+// loadSourceMap returns the map stored in the resolved row. fetchBlob reads the gzip blob
+// under the org's read lock only when neither the memo nor the process cache has it.
+func loadSourceMap(ctx context.Context, fetchBlob func(context.Context, sourceMapKey) ([]byte, error), k sourceMapKey, memo SourceMapMemo) (*SourceMap, error) {
 	if sm, ok := memo[k]; ok {
 		return sm, nil
 	}
-	sm, err := sourceMaps.load(k, func() ([]byte, error) {
-		var blob []byte
-		err := q.QueryRowContext(ctx,
-			`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND id = ? AND created_at_ms = ?`,
-			k.orgID, k.rowID, k.createdMS).Scan(&blob)
-		return blob, err
+	sm, err := sourceMaps.load(ctx, k, func() ([]byte, error) {
+		return fetchBlob(ctx, k)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // replaced or deleted since it was resolved

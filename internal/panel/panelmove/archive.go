@@ -37,6 +37,7 @@ var (
 	archiveDayDirRe   = regexp.MustCompile(`^dt=[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
 	archivePartFileRe = regexp.MustCompile(`^part-[0-9]{4,8}\.parquet(\.berth)?$`)
 	archiveSHA256Re   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	errArchiveSymlink = errors.New("symlinks are not allowed in cold archive path")
 )
 
 // ArchiveFileEntry describes one canonical local cold archive file available for pre-copy.
@@ -69,7 +70,9 @@ func validColdRelPath(rel string) bool {
 func rejectArchiveSymlinks(root, rel string) error {
 	cleanRoot := filepath.Clean(root)
 	if st, err := os.Lstat(cleanRoot); err == nil && st.Mode()&os.ModeSymlink != 0 {
-		return errors.New("symlinks are not allowed in cold archive path")
+		return errArchiveSymlink
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	cur := cleanRoot
 	for part := range strings.SplitSeq(rel, "/") {
@@ -85,28 +88,32 @@ func rejectArchiveSymlinks(root, rel string) error {
 			return err
 		}
 		if st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("symlinks are not allowed in cold archive path")
+			return errArchiveSymlink
 		}
 	}
 	return nil
 }
 
 // loadOrgManifestIndex reads an org's manifest.json to avoid re-hashing gigabytes of sealed
-// Parquet partitions on every /index request. Returns map[relPath]ArchiveFileEntry.
-func loadOrgManifestIndex(archRoot, slug string) map[string]ArchiveFileEntry {
+// Parquet partitions on every /index request. Returns (map[relPath]ArchiveFileEntry, ok), where
+// ok is false if an existing manifest could not be safely read or parsed.
+func loadOrgManifestIndex(archRoot, slug string) (map[string]ArchiveFileEntry, bool) {
 	out := map[string]ArchiveFileEntry{}
 	rel := fmt.Sprintf("orgs/%s/manifest.json", slug)
-	if rejectArchiveSymlinks(archRoot, rel) != nil {
-		return out
+	if err := rejectArchiveSymlinks(archRoot, rel); err != nil {
+		return out, false
 	}
 	f, err := os.Open(filepath.Join(archRoot, filepath.FromSlash(rel)))
 	if err != nil {
-		return out
+		if errors.Is(err, fs.ErrNotExist) {
+			return out, true
+		}
+		return out, false
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxArchiveIndexBytes+1))
 	if err != nil || int64(len(raw)) > maxArchiveIndexBytes {
-		return out
+		return out, false
 	}
 	var mf struct {
 		Partitions []struct {
@@ -118,7 +125,7 @@ func loadOrgManifestIndex(archRoot, slug string) map[string]ArchiveFileEntry {
 		} `json:"partitions"`
 	}
 	if json.Unmarshal(raw, &mf) != nil {
-		return out
+		return out, false
 	}
 	for _, p := range mf.Partitions {
 		pRel := fmt.Sprintf("orgs/%s/%s/dt=%s/%s", slug, p.Dataset, p.DayUTC, p.Part)
@@ -126,7 +133,7 @@ func loadOrgManifestIndex(archRoot, slug string) map[string]ArchiveFileEntry {
 			out[pRel] = ArchiveFileEntry{Path: pRel, Size: p.SizeBytes, SHA256: p.SHA256}
 		}
 	}
-	return out
+	return out, true
 }
 
 // serveArchive answers read-only cold archive listing/streaming requests for the move target.
@@ -140,16 +147,29 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 	if rest == "/index" {
 		entries := []ArchiveFileEntry{}
 		truncated := false
-		if st, err := os.Lstat(archRoot); err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+		st, err := os.Lstat(archRoot)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				http.Error(w, "cold archive unavailable", http.StatusInternalServerError)
+				return
+			}
+		} else if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			http.Error(w, "cold archive root invalid", http.StatusInternalServerError)
+			return
+		} else {
 			manifestCache := map[string]map[string]ArchiveFileEntry{}
 			errStop := errors.New("limit reached")
-			_ = filepath.WalkDir(archRoot, func(p string, e fs.DirEntry, walkErr error) error {
+			errRootRead := errors.New("archive root unreadable")
+			walkErr := filepath.WalkDir(archRoot, func(p string, e fs.DirEntry, werr error) error {
 				if r.Context().Err() != nil {
 					return r.Context().Err()
 				}
-				if walkErr != nil {
+				if werr != nil {
+					if p == archRoot && !errors.Is(werr, fs.ErrNotExist) {
+						return errRootRead
+					}
 					// What cannot be read still exists: the target must not take it for deleted.
-					truncated = truncated || !errors.Is(walkErr, fs.ErrNotExist)
+					truncated = truncated || !errors.Is(werr, fs.ErrNotExist)
 					return nil
 				}
 				if e.Type()&os.ModeSymlink != 0 {
@@ -161,20 +181,31 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 				if e.IsDir() {
 					return nil
 				}
-				if len(entries) >= maxArchiveIndexFiles {
-					truncated = true
-					return errStop
-				}
 				rel, err := filepath.Rel(archRoot, p)
 				if err != nil {
+					truncated = true
 					return nil
 				}
 				slash := filepath.ToSlash(rel)
-				if !validColdRelPath(slash) || rejectArchiveSymlinks(archRoot, slash) != nil {
+				if !validColdRelPath(slash) {
+					return nil
+				}
+				if err := rejectArchiveSymlinks(archRoot, slash); err != nil {
+					if !errors.Is(err, errArchiveSymlink) {
+						truncated = true
+					}
 					return nil
 				}
 				info, err := os.Lstat(p)
-				if err != nil || !info.Mode().IsRegular() || info.Size() > maxArchiveFileBytes {
+				if err != nil {
+					truncated = truncated || !errors.Is(err, fs.ErrNotExist)
+					return nil
+				}
+				if !info.Mode().IsRegular() {
+					return nil
+				}
+				if info.Size() > maxArchiveFileBytes {
+					truncated = true
 					return nil
 				}
 				parts := strings.Split(slash, "/")
@@ -182,7 +213,11 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 				if len(parts) == 5 {
 					idx, ok := manifestCache[slug]
 					if !ok {
-						idx = loadOrgManifestIndex(archRoot, slug)
+						var loadedOK bool
+						idx, loadedOK = loadOrgManifestIndex(archRoot, slug)
+						if !loadedOK {
+							truncated = true
+						}
 						manifestCache[slug] = idx
 					}
 					// Only serve partitions referenced by manifest.json so superseded or orphaned
@@ -191,10 +226,17 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 					if !listed {
 						return nil
 					}
+					if len(entries) >= maxArchiveIndexFiles {
+						truncated = true
+						return errStop
+					}
 					if known.Size == info.Size() {
 						entries = append(entries, known)
 						return nil
 					}
+				} else if len(entries) >= maxArchiveIndexFiles {
+					truncated = true
+					return errStop
 				}
 				f, err := os.Open(p)
 				if err != nil {
@@ -209,6 +251,7 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 					return nil
 				}
 				if sz > maxArchiveFileBytes {
+					truncated = true
 					return nil
 				}
 				entries = append(entries, ArchiveFileEntry{
@@ -218,6 +261,13 @@ func serveArchive(w http.ResponseWriter, r *http.Request, dataDir, rest string) 
 				})
 				return nil
 			})
+			if errors.Is(walkErr, errRootRead) {
+				http.Error(w, "cold archive root unreadable", http.StatusInternalServerError)
+				return
+			}
+			if walkErr != nil && !errors.Is(walkErr, errStop) && r.Context().Err() == nil {
+				truncated = true
+			}
 		}
 		if r.Context().Err() != nil {
 			return
@@ -313,6 +363,8 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 
 	// Transfer partition data files before manifest.json files so an interrupted pre-copy
 	// never leaves a manifest claiming LocalPresent for partitions not yet copied.
+	// When idx.Truncated is true, never copy/install any manifest.json and fail before
+	// target deletion reconciliation so a partial index can never overwrite a valid manifest.
 	ordered := make([]ArchiveFileEntry, 0, len(idx.Files))
 	var manifests []ArchiveFileEntry
 	for _, entry := range idx.Files {
@@ -322,7 +374,9 @@ func SyncArchivesFromSource(ctx context.Context, client *http.Client, sourceBase
 			ordered = append(ordered, entry)
 		}
 	}
-	ordered = append(ordered, manifests...)
+	if !idx.Truncated {
+		ordered = append(ordered, manifests...)
+	}
 
 	copied := 0
 	for _, entry := range ordered {

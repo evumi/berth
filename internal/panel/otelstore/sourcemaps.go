@@ -145,7 +145,10 @@ func (s *Store) PutSourceMap(ctx context.Context, orgID, orgSlug, serviceID, rel
 	if normPath == "" || len(normPath) > 512 {
 		return nil, fmt.Errorf("invalid source map file_path: %w", core.ErrInvalid)
 	}
-	if _, err := ParseSourceMap(rawMap); err != nil {
+	if _, err := ParseSourceMapContext(ctx, rawMap); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%s: %w", err.Error(), core.ErrInvalid)
 	}
 	var gzBuf bytes.Buffer
@@ -344,40 +347,60 @@ func (s *Store) LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID s
 		return nil, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Resolve under RLock and release it BEFORE gunzip + VLQ decoding.
 	var (
-		db  *sql.DB
-		key sourceMapKey
-		ok  bool
+		key     sourceMapKey
+		ok      bool
+		openErr error
 	)
 	func() {
 		h.writeMu.RLock()
 		defer h.writeMu.RUnlock()
 
-		var derr error
-		db, derr = h.getTracesDB(ctx, false, s.now())
-		if derr != nil || db == nil || !hasSourceMapSchema(ctx, db) {
+		db, derr := h.getTracesDB(ctx, false, s.now())
+		if derr != nil {
+			openErr = derr
+			return
+		}
+		if db == nil || !hasSourceMapSchema(ctx, db) {
 			return
 		}
 		key, ok = resolveSourceMap(ctx, db, orgID, serviceID, cleanReleases, normPath)
 	}()
+	if openErr != nil {
+		return nil, openErr
+	}
 	if !ok {
 		return nil, nil
 	}
 	memo, _ := ctx.Value(sourceMapMemoContextKey{}).(SourceMapMemo)
-	return loadSourceMap(ctx, readLocked{h: h, db: db}, key, memo)
+	return loadSourceMap(ctx, func(fctx context.Context, k sourceMapKey) ([]byte, error) {
+		return h.fetchSourceMapBlob(fctx, k, s.now())
+	}, key, memo)
 }
 
-// readLocked runs one row query under the org's read lock.
-type readLocked struct {
-	h  *orgHandle
-	db *sql.DB
-}
+// fetchSourceMapBlob reads and scans the stored gzip blob while holding the org's read lock
+// through Scan so the SQLite connection is released before writeMu.RUnlock.
+func (h *orgHandle) fetchSourceMapBlob(ctx context.Context, k sourceMapKey, now time.Time) ([]byte, error) {
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
 
-func (r readLocked) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	r.h.writeMu.RLock()
-	defer r.h.writeMu.RUnlock()
-	return r.db.QueryRowContext(ctx, query, args...)
+	db, err := h.getTracesDB(ctx, false, now)
+	if err != nil {
+		return nil, err
+	}
+	if db == nil {
+		return nil, sql.ErrNoRows
+	}
+	var blob []byte
+	err = db.QueryRowContext(ctx,
+		`SELECT map_gzip FROM error_sourcemaps WHERE org_id = ? AND id = ? AND created_at_ms = ?`,
+		k.orgID, k.rowID, k.createdMS).Scan(&blob)
+	return blob, err
 }
 
 // resolveSourceMap picks the stored row for normPath without reading its blob.
@@ -416,21 +439,6 @@ func resolveSourceMap(ctx context.Context, q rowQuerier, orgID, serviceID string
 	return key, false
 }
 
-// lookupSourceMapInTx resolves a SourceMap inside an active traces.db transaction (used by OTLP
-// trace error extraction). Returns nil when error_sourcemaps does not exist or has no match.
-func lookupSourceMapInTx(ctx context.Context, tx *sql.Tx, orgID, serviceID string, releases []string, filePath string, memo SourceMapMemo) *SourceMap {
-	normPath := NormalizeSourceMapPath(filePath)
-	if normPath == "" || serviceID == "" {
-		return nil
-	}
-	key, ok := resolveSourceMap(ctx, tx, orgID, serviceID, releases, normPath)
-	if !ok {
-		return nil
-	}
-	sm, _ := loadSourceMap(ctx, tx, key, memo)
-	return sm
-}
-
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
@@ -465,8 +473,10 @@ func deleteOldestSourceMaps(ctx context.Context, db *sql.DB, limit int) (int64, 
 	return n, nil
 }
 
-func gunzipAndParseSourceMap(gzBytes []byte) (*SourceMap, error) {
-	sourceMapDecodeSlots <- struct{}{}
+func gunzipAndParseSourceMap(ctx context.Context, gzBytes []byte) (*SourceMap, error) {
+	if err := acquireSourceMapDecodeSlot(ctx); err != nil {
+		return nil, err
+	}
 	defer func() { <-sourceMapDecodeSlots }()
 	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
 	if err != nil {

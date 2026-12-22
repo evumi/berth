@@ -170,3 +170,81 @@ func TestArchiveOfAnotherInstallationIsLeftAlone(t *testing.T) {
 func settingsInput(cfg core.TelemetryPlatform) telemetry.PlatformSettingsInput {
 	return telemetry.PlatformSettingsInput{TelemetryPlatform: cfg, S3AccessKey: "AKIA1234567890", S3SecretKey: "secret-cold-key"}
 }
+
+// Regression test: after a DR restore sets remote_manifest_pending=true on local manifests,
+// CompactOrg in local-only mode must clear the flag and compact normally instead of silently
+// returning a no-op forever. In S3 mode, CompactOrg must continue to defer until hydration.
+func TestLocalModeCompactAfterDRRestoreClearsRemoteManifestPending(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)
+	_, telMgr, _, coldMgr, _ := setupColdEnv(t, now)
+	enableEdgeRawIngest(t, ctx, telMgr)
+
+	// Ensure local-only cold archive mode (no remote S3 configured).
+	cfg, err := telMgr.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ColdArchive.Mode = core.ColdArchiveModeLocal
+	if _, err := telMgr.PutSettings(ctx, telemetry.PlatformSettingsInput{TelemetryPlatform: cfg}); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Date(2026, time.June, 10, 8, 0, 0, 0, time.UTC)
+	for i := range 3 {
+		raw := encodeEdgeRows(t, []EdgeEventRow{{
+			OrgID: "org_a", ServiceID: "svc_web",
+			AtNS: base.Add(time.Duration(i) * time.Second).UnixNano(),
+			RequestID: "req_" + string(rune('a'+i)), Status: 200,
+		}})
+		if _, err := coldMgr.IngestInlineBatch(ctx, "org_a", "acme", DatasetEdgeEvents, "2026-06-10", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate disaster.Restore marking remote_manifest_pending=true in manifest.json.
+	mf, err := loadManifest(coldMgr.cfg.DataDir, "org_a", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf.RemoteManifestPending = true
+	if err := saveManifest(coldMgr.cfg.DataDir, mf); err != nil {
+		t.Fatal(err)
+	}
+
+	// In S3 mode, CompactOrg must still defer while remote manifest hydration is pending.
+	cfgS3 := cfg
+	cfgS3.ColdArchive.Mode = core.ColdArchiveModeS3Only
+	if _, err := telMgr.PutSettings(ctx, settingsInput(cfgS3)); err != nil {
+		t.Fatal(err)
+	}
+	repDeferred, err := coldMgr.CompactOrg(ctx, "org_a", "acme", true)
+	if err != nil {
+		t.Fatalf("CompactOrg (s3 pending) err = %v", err)
+	}
+	if repDeferred.GroupsCompacted != 0 {
+		t.Fatalf("expected S3 mode with RemoteManifestPending=true to defer compaction, got %+v", repDeferred)
+	}
+
+	// Switch back to local-only mode: CompactOrg must clear remote_manifest_pending and compact all 3 parts.
+	if _, err := telMgr.PutSettings(ctx, telemetry.PlatformSettingsInput{TelemetryPlatform: cfg}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := coldMgr.CompactOrg(ctx, "org_a", "acme", true)
+	if err != nil {
+		t.Fatalf("CompactOrg (local after DR) err = %v", err)
+	}
+	if rep.GroupsCompacted != 1 || rep.SourcePartsMerged != 3 || rep.CompactedPartsWritten != 1 || rep.RowsCompacted != 3 {
+		t.Fatalf("unexpected local compaction report after DR restore: %+v", rep)
+	}
+	afterMF, err := loadManifest(coldMgr.cfg.DataDir, "org_a", "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterMF.RemoteManifestPending {
+		t.Fatal("expected RemoteManifestPending to be cleared in local mode")
+	}
+	if len(afterMF.Partitions) != 1 || !afterMF.Partitions[0].Compacted {
+		t.Fatalf("expected 1 compacted partition, got %+v", afterMF.Partitions)
+	}
+}

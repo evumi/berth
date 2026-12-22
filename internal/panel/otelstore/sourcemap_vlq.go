@@ -1,6 +1,7 @@
 package otelstore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,9 +72,33 @@ var base64VLQTable = func() [128]int8 {
 	return t
 }()
 
+func acquireSourceMapDecodeSlot(ctx context.Context) error {
+	if ctx == nil {
+		sourceMapDecodeSlots <- struct{}{}
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case sourceMapDecodeSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // ParseSourceMap validates and decodes a Source Map v3 JSON payload.
 func ParseSourceMap(raw []byte) (*SourceMap, error) {
-	sourceMapDecodeSlots <- struct{}{}
+	return ParseSourceMapContext(context.Background(), raw)
+}
+
+// ParseSourceMapContext validates and decodes a Source Map v3 JSON payload, respecting ctx
+// while waiting for a process-wide decode slot.
+func ParseSourceMapContext(ctx context.Context, raw []byte) (*SourceMap, error) {
+	if err := acquireSourceMapDecodeSlot(ctx); err != nil {
+		return nil, err
+	}
 	defer func() { <-sourceMapDecodeSlots }()
 	return parseSourceMap(raw)
 }
@@ -404,6 +429,41 @@ func SymbolicateStacktrace(stack string, lookup func(filePath string) *SourceMap
 		return stack, 0
 	}
 	return strings.Join(lines, "\n"), resolved
+}
+
+// extractStacktraceFilePaths returns the unique normalized JS/TS asset paths referenced
+// by stacktrace frames in encounter order, matching the frames SymbolicateStacktrace resolves.
+func extractStacktraceFilePaths(stack string) []string {
+	if strings.TrimSpace(stack) == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	add := func(rawFile string) {
+		norm := NormalizeSourceMapPath(rawFile)
+		if norm == "" {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	for _, line := range strings.Split(stack, "\n") {
+		if m := reJSAtWithFn.FindStringSubmatch(line); m != nil {
+			add(m[3])
+			continue
+		}
+		if m := reJSAtBare.FindStringSubmatch(line); m != nil {
+			add(m[2])
+			continue
+		}
+		if m := reJSAtSign.FindStringSubmatch(line); m != nil {
+			add(m[3])
+		}
+	}
+	return out
 }
 
 func resolveFrame(sm *SourceMap, lineStr, colStr string) (SourceLocation, bool) {

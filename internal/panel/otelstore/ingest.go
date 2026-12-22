@@ -88,6 +88,16 @@ func (s *Store) IngestBatch(ctx context.Context, orgID, orgSlug, batchID string,
 	}
 	defer release()
 
+	// Pre-resolve and decode any SourceMaps needed for error stacktraces BEFORE acquiring
+	// h.writeMu.Lock() or opening the traces.db write transaction.
+	var preloadedMaps map[ingestSourceMapKey]*SourceMap
+	if len(validTraces) > 0 && bundlesHaveErrorCandidates(validTraces) {
+		preloadedMaps, err = h.preloadTraceSourceMaps(ctx, validTraces, now)
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 
@@ -100,7 +110,7 @@ func (s *Store) IngestBatch(ctx context.Context, orgID, orgSlug, batchID string,
 		accepted += n
 	}
 	if len(validTraces) > 0 {
-		n, err := h.ingestTraces(ctx, batchID, validTraces, now)
+		n, err := h.ingestTraces(ctx, batchID, validTraces, preloadedMaps, now)
 		if err != nil {
 			return accepted, err
 		}
@@ -230,7 +240,7 @@ func upsertRED(ctx context.Context, tx *sql.Tx, table, serviceID, envID string, 
 	return int64(redRowOverhead + len(op) + len(histBlob)), nil
 }
 
-func (h *orgHandle) ingestTraces(ctx context.Context, batchID string, bundles []otelwire.TraceBundle, now time.Time) (int, error) {
+func (h *orgHandle) ingestTraces(ctx context.Context, batchID string, bundles []otelwire.TraceBundle, preloadedMaps map[ingestSourceMapKey]*SourceMap, now time.Time) (int, error) {
 	db, err := h.getTracesDB(ctx, true, now)
 	if err != nil {
 		return 0, err
@@ -258,7 +268,7 @@ func (h *orgHandle) ingestTraces(ctx context.Context, batchID string, bundles []
 	}
 
 	for _, tb := range bundles {
-		if err := upsertTraceBundle(ctx, tx, h.orgID, tb, now); err != nil {
+		if err := upsertTraceBundle(ctx, tx, h.orgID, tb, preloadedMaps, now); err != nil {
 			return 0, err
 		}
 	}
@@ -313,7 +323,7 @@ type existingSummary struct {
 	sizeBytes      int64
 }
 
-func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, now time.Time) error {
+func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, preloadedMaps map[ingestSourceMapKey]*SourceMap, now time.Time) error {
 	status := normalizeStatus(tb.Status)
 	errMsg := truncateString(tb.ErrorMessage, maxMessageBytes)
 	errType := truncateString(tb.ErrorType, maxMessageBytes)
@@ -383,7 +393,7 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwir
 		if err != nil {
 			return err
 		}
-		if err := upsertErrorEventsForTrace(ctx, tx, orgID, tb, insertedSpans, true, now); err != nil {
+		if err := upsertErrorEventsForTrace(ctx, tx, orgID, tb, insertedSpans, true, preloadedMaps, now); err != nil {
 			return err
 		}
 		totalBytes := baseSize + spansBytes
@@ -405,7 +415,7 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwir
 		return err
 	}
 	if len(insertedSpanList) > 0 {
-		if err := upsertErrorEventsForTrace(ctx, tx, orgID, tb, insertedSpanList, false, now); err != nil {
+		if err := upsertErrorEventsForTrace(ctx, tx, orgID, tb, insertedSpanList, false, preloadedMaps, now); err != nil {
 			return err
 		}
 	}

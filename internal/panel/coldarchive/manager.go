@@ -344,7 +344,17 @@ func (m *Manager) loadManifestForWriteLocked(ctx context.Context, orgID, orgSlug
 	if err != nil {
 		return nil, err
 	}
-	if mode != core.ColdArchiveModeS3 && mode != core.ColdArchiveModeS3Only || !errors.Is(statErr, os.ErrNotExist) && !mf.RemoteManifestPending {
+	if mode != core.ColdArchiveModeS3 && mode != core.ColdArchiveModeS3Only {
+		if mf.RemoteManifestPending {
+			mf.RemoteManifestPending = false
+			mf.UpdatedAt = m.cfg.Now().UTC()
+			if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+				return nil, err
+			}
+		}
+		return mf, nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) && !mf.RemoteManifestPending {
 		return mf, nil
 	}
 	remote, err := m.openRemote(ctx, cfg)

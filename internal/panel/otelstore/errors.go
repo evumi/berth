@@ -136,30 +136,179 @@ func bundlesHaveErrorCandidates(bundles []otelwire.TraceBundle) bool {
 	return false
 }
 
-func upsertErrorEventsForTrace(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, insertedSpans []otelwire.SpanWire, summaryInserted bool, now time.Time) error {
+const (
+	maxBatchSourceMaps      = 8
+	maxBatchSourceMapsTotal = 32
+)
+
+var ingestSourceMapDecodeTimeout = 250 * time.Millisecond
+
+type ingestSourceMapKey struct {
+	serviceID    string
+	commitSHA    string
+	deploymentID string
+	filePath     string
+}
+
+func resolveSpanMeta(tb otelwire.TraceBundle, sp otelwire.SpanWire) (projectID, svcID, envID, depID string, depCreatedAt int64, sha string) {
+	svcID = sp.ServiceID
+	if svcID == "" {
+		svcID = tb.ServiceID
+	}
+	envID = sp.EnvironmentID
+	if envID == "" {
+		envID = tb.EnvironmentID
+	}
+	projectID = sp.ProjectID
+	if projectID == "" && svcID == tb.ServiceID {
+		projectID = tb.ProjectID
+	}
+	depID = sp.DeploymentID
+	if depID == "" && svcID == tb.ServiceID {
+		depID = tb.DeploymentID
+	}
+	depCreatedAt = sp.DeploymentCreatedAtNS
+	if depCreatedAt == 0 && depID != "" && depID == tb.DeploymentID {
+		depCreatedAt = tb.DeploymentCreatedAtNS
+	}
+	sha = sp.CommitSHA
+	if sha == "" && depID != "" && depID == tb.DeploymentID {
+		sha = tb.CommitSHA
+	}
+	return projectID, svcID, envID, depID, depCreatedAt, sha
+}
+
+func truncateExceptionStacktrace(rawStack string) string {
+	if len(rawStack) > maxSampleStacktraceBytes && isPythonTraceback(rawStack) {
+		// Preserve innermost raising frames at the tail of deep Python tracebacks.
+		return truncateTailUTF8(rawStack, maxSampleStacktraceBytes)
+	}
+	return truncateUTF8(rawStack, maxSampleStacktraceBytes)
+}
+
+// preloadTraceSourceMaps resolves and decodes any SourceMaps needed for error stacktraces in
+// traces BEFORE acquiring h.writeMu.Lock() or starting the traces.db SQLite write transaction.
+func (h *orgHandle) preloadTraceSourceMaps(ctx context.Context, traces []otelwire.TraceBundle, now time.Time) (map[ingestSourceMapKey]*SourceMap, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var candidates []ingestSourceMapKey
+	seen := map[ingestSourceMapKey]struct{}{}
+	for _, tb := range traces {
+		traceSeen := 0
+		for _, sp := range tb.Spans {
+			_, svcID, _, depID, _, sha := resolveSpanMeta(tb, sp)
+			if svcID == "" || (sha == "" && depID == "") {
+				continue
+			}
+			for _, ev := range sp.Events {
+				if !isWireExceptionEvent(ev) {
+					continue
+				}
+				rawStack := ev.Attributes["exception.stacktrace"]
+				if strings.TrimSpace(rawStack) == "" {
+					continue
+				}
+				stack := truncateExceptionStacktrace(rawStack)
+				for _, fp := range extractStacktraceFilePaths(stack) {
+					k := ingestSourceMapKey{
+						serviceID:    svcID,
+						commitSHA:    sha,
+						deploymentID: depID,
+						filePath:     fp,
+					}
+					if _, dup := seen[k]; dup {
+						continue
+					}
+					if traceSeen >= maxBatchSourceMaps || len(candidates) >= maxBatchSourceMapsTotal {
+						break
+					}
+					seen[k] = struct{}{}
+					candidates = append(candidates, k)
+					traceSeen++
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	type resolvedCandidate struct {
+		key   ingestSourceMapKey
+		smKey sourceMapKey
+	}
+	var (
+		resolved []resolvedCandidate
+		openErr  error
+	)
+	func() {
+		h.writeMu.RLock()
+		defer h.writeMu.RUnlock()
+
+		db, derr := h.getTracesDB(ctx, false, now)
+		if derr != nil {
+			openErr = derr
+			return
+		}
+		if db == nil || !hasSourceMapSchema(ctx, db) {
+			return
+		}
+		for _, cand := range candidates {
+			rels := []string{cand.commitSHA, cand.deploymentID}
+			if smKey, ok := resolveSourceMap(ctx, db, h.orgID, cand.serviceID, rels, cand.filePath); ok {
+				resolved = append(resolved, resolvedCandidate{key: cand, smKey: smKey})
+			}
+		}
+	}()
+	if openErr != nil {
+		return nil, openErr
+	}
+	if len(resolved) == 0 {
+		return nil, nil
+	}
+
+	// Best-effort bounded decode outside any lock/transaction so a saturated decode slot pool
+	// never stalls OTLP trace ingestion.
+	symCtx, cancel := context.WithTimeout(ctx, ingestSourceMapDecodeTimeout)
+	defer cancel()
+
+	memo := SourceMapMemo{}
+	out := make(map[ingestSourceMapKey]*SourceMap, len(resolved))
+	for _, rc := range resolved {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if symCtx.Err() != nil {
+			break
+		}
+		sm, err := loadSourceMap(symCtx, func(fctx context.Context, k sourceMapKey) ([]byte, error) {
+			return h.fetchSourceMapBlob(fctx, k, now)
+		}, rc.smKey, memo)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err == nil && sm != nil {
+			out[rc.key] = sm
+		}
+	}
+	return out, nil
+}
+
+func upsertErrorEventsForTrace(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, insertedSpans []otelwire.SpanWire, summaryInserted bool, preloadedMaps map[ingestSourceMapKey]*SourceMap, now time.Time) error {
 	events := extractErrorEvents(orgID, tb, insertedSpans, summaryInserted, now)
 	if len(events) == 0 {
 		return nil
 	}
-	// Bounded per-batch source map cache avoids repeated gunzip+VLQ decoding inside the write tx.
-	type smKey struct{ svc, sha, dep, fp string }
-	smCache := map[smKey]*SourceMap{}
-	const maxBatchSourceMaps = 8
-	memo := SourceMapMemo{}
 	for _, ev := range events {
-		if ev.stacktrace != "" && (ev.commitSHA != "" || ev.deploymentID != "") {
-			rels := []string{ev.commitSHA, ev.deploymentID}
+		if len(preloadedMaps) > 0 && ev.stacktrace != "" && (ev.commitSHA != "" || ev.deploymentID != "") {
 			if sym, n := SymbolicateStacktrace(ev.stacktrace, func(fp string) *SourceMap {
-				k := smKey{ev.serviceID, ev.commitSHA, ev.deploymentID, fp}
-				if sm, ok := smCache[k]; ok {
-					return sm
-				}
-				if len(smCache) >= maxBatchSourceMaps {
-					return nil
-				}
-				sm := lookupSourceMapInTx(ctx, tx, ev.orgID, ev.serviceID, rels, fp, memo)
-				smCache[k] = sm
-				return sm
+				return preloadedMaps[ingestSourceMapKey{
+					serviceID:    ev.serviceID,
+					commitSHA:    ev.commitSHA,
+					deploymentID: ev.deploymentID,
+					filePath:     fp,
+				}]
 			}); n > 0 {
 				ev.stacktrace = truncateUTF8(sym, maxSampleStacktraceBytes)
 			}
@@ -177,37 +326,9 @@ func extractErrorEvents(orgID string, tb otelwire.TraceBundle, insertedSpans []o
 	fallbackBySvc := map[string]otelwire.SpanWire{}
 	fallbackScore := map[string]int{}
 
-	resolveSpanMeta := func(sp otelwire.SpanWire) (projectID, svcID, envID, depID string, depCreatedAt int64, sha string) {
-		svcID = sp.ServiceID
-		if svcID == "" {
-			svcID = tb.ServiceID
-		}
-		envID = sp.EnvironmentID
-		if envID == "" {
-			envID = tb.EnvironmentID
-		}
-		projectID = sp.ProjectID
-		if projectID == "" && svcID == tb.ServiceID {
-			projectID = tb.ProjectID
-		}
-		depID = sp.DeploymentID
-		if depID == "" && svcID == tb.ServiceID {
-			depID = tb.DeploymentID
-		}
-		depCreatedAt = sp.DeploymentCreatedAtNS
-		if depCreatedAt == 0 && depID != "" && depID == tb.DeploymentID {
-			depCreatedAt = tb.DeploymentCreatedAtNS
-		}
-		sha = sp.CommitSHA
-		if sha == "" && depID != "" && depID == tb.DeploymentID {
-			sha = tb.CommitSHA
-		}
-		return projectID, svcID, envID, depID, depCreatedAt, sha
-	}
-
 	// Pass 1: extract every explicit OTel exception event on newly inserted spans.
 	for _, sp := range insertedSpans {
-		projID, svcID, envID, depID, depCreatedAt, sha := resolveSpanMeta(sp)
+		projID, svcID, envID, depID, depCreatedAt, sha := resolveSpanMeta(tb, sp)
 		if svcID == "" {
 			continue
 		}
@@ -237,12 +358,7 @@ func extractErrorEvents(orgID string, tb otelwire.TraceBundle, insertedSpans []o
 			if msg == "" {
 				msg = strings.TrimSpace(sp.Name)
 			}
-			rawStack := ev.Attributes["exception.stacktrace"]
-			stack := truncateUTF8(rawStack, maxSampleStacktraceBytes)
-			if len(rawStack) > maxSampleStacktraceBytes && isPythonTraceback(rawStack) {
-				// Preserve innermost raising frames at the tail of deep Python tracebacks.
-				stack = truncateTailUTF8(rawStack, maxSampleStacktraceBytes)
-			}
+			stack := truncateExceptionStacktrace(ev.Attributes["exception.stacktrace"])
 			out = append(out, extractedErrorEvent{
 				orgID:               orgID,
 				projectID:           projID,
@@ -290,7 +406,7 @@ func extractErrorEvents(orgID string, tb otelwire.TraceBundle, insertedSpans []o
 		if svcHasExplicit[svcKey] {
 			continue
 		}
-		projID, svcID, envID, depID, depCreatedAt, sha := resolveSpanMeta(sp)
+		projID, svcID, envID, depID, depCreatedAt, sha := resolveSpanMeta(tb, sp)
 		if svcID == "" {
 			continue
 		}

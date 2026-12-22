@@ -133,3 +133,145 @@ func TestRetainedTraceBudget(t *testing.T) {
 		}
 	}
 }
+
+// Regression test: an incoming trace that cannot fit in the byte budget even after evicting
+// all lower-or-equal priority traces must be dropped WITHOUT wiping out existing traces.
+func TestOversizedIncomingTraceDoesNotEvictExistingTraces(t *testing.T) {
+	t.Run("exceeds_entire_budget", func(t *testing.T) {
+		agg := newAggregator(func() time.Time { return memoryTestNow })
+		agg.maxRetainedBytes = 12 << 10
+		for trace := range 5 {
+			ingestMemorySpan(t, agg, trace, 0, false, "/ok", "")
+		}
+		wantCount := len(agg.traces)
+		wantBytes := agg.retainedBytes
+		if wantCount != 5 {
+			t.Fatalf("setup retained %d traces, want 5", wantCount)
+		}
+
+		// Oversized error trace (> 12 KiB budget) must not wipe out the 5 normal traces.
+		ingestMemorySpan(t, agg, 99, 0, true, "/err", strings.Repeat("s", maxExceptionStacktraceBytes))
+		if len(agg.traces) != wantCount || agg.retainedBytes != wantBytes {
+			t.Fatalf("oversized error trace evicted existing traces: count=%d (want %d), bytes=%d (want %d)",
+				len(agg.traces), wantCount, agg.retainedBytes, wantBytes)
+		}
+		if agg.Dropped() != 1 {
+			t.Fatalf("dropped = %d, want 1", agg.Dropped())
+		}
+	})
+
+	t.Run("cannot_fit_with_protected_higher_priority_traces", func(t *testing.T) {
+		agg := newAggregator(func() time.Time { return memoryTestNow })
+		agg.maxRetainedBytes = 32 << 10
+		// Seed ~20 KiB of protected error traces and 3 small normal traces.
+		for trace := range 2 {
+			ingestMemorySpan(t, agg, trace, 0, true, "/err", strings.Repeat("e", 8<<10))
+		}
+		for trace := 10; trace < 13; trace++ {
+			ingestMemorySpan(t, agg, trace, 0, false, "/ok", "")
+		}
+		wantCount := len(agg.traces)
+		wantBytes := agg.retainedBytes
+		if wantCount != 5 {
+			t.Fatalf("setup retained %d traces, want 5 (bytes=%d budget=%d)", wantCount, wantBytes, agg.maxRetainedBytes)
+		}
+
+		// Build a normal (non-error, non-exception) multi-span trace (~16 KiB) that cannot fit
+		// alongside the ~20 KiB of protected error traces in a 32 KiB budget even if all 3
+		// existing normal traces were evicted. Those 3 normal traces must stay intact.
+		id := verifiedIdentity{OrgID: "org_1", OrgSlug: "acme", ServiceID: "svc_1", EnvID: "env_1"}
+		var bigNormal []parsedSpan
+		for j := range 16 {
+			sid := string([]byte{'0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', byte('a' + j)})
+			bigNormal = append(bigNormal, parsedSpan{
+				traceID: "00000000000000000000000000000099",
+				spanID:  sid,
+				name:    "GET /big",
+				startNS: memoryTestNow.UnixNano(),
+				endNS:   memoryTestNow.UnixNano() + 1000,
+				status:  "ok",
+				wire: otelwire.SpanWire{
+					SpanID:     sid,
+					Name:       "GET /big",
+					Status:     "ok",
+					Attributes: map[string]string{"payload": strings.Repeat("p", 1024)},
+				},
+			})
+		}
+		agg.retainTraceAt(id, "00000000000000000000000000000099", bigNormal, 500_000, 1.0, memoryTestNow.UnixNano())
+		if len(agg.traces) != wantCount || agg.retainedBytes != wantBytes {
+			t.Fatalf("oversized normal trace wiped out existing normal traces: count=%d (want %d), bytes=%d (want %d)",
+				len(agg.traces), wantCount, agg.retainedBytes, wantBytes)
+		}
+		if agg.Dropped() != 1 {
+			t.Fatalf("dropped = %d, want 1", agg.Dropped())
+		}
+
+		// Oversized growth of an already-retained normal trace also must not wipe out peers.
+		existingTID := "0000000000000000000000000000000b" // trace 10 -> uint32(11)
+		if _, ok := agg.traces[traceKey{orgID: "org_1", traceID: existingTID}]; !ok {
+			t.Fatalf("expected trace %s to be retained", existingTID)
+		}
+		for i := range bigNormal {
+			bigNormal[i].traceID = existingTID
+			bigNormal[i].spanID = string([]byte{'0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', 'b', byte('a' + i)})
+			bigNormal[i].wire.SpanID = bigNormal[i].spanID
+		}
+		agg.retainTraceAt(id, existingTID, bigNormal, 500_000, 1.0, memoryTestNow.UnixNano())
+		if len(agg.traces) != wantCount || agg.retainedBytes != wantBytes {
+			t.Fatalf("oversized existing-trace growth evicted peer traces: count=%d (want %d), bytes=%d (want %d)",
+				len(agg.traces), wantCount, agg.retainedBytes, wantBytes)
+		}
+		if agg.Dropped() != 2 {
+			t.Fatalf("dropped = %d, want 2", agg.Dropped())
+		}
+	})
+
+	t.Run("at_count_cap_oversized_trace_does_not_evict", func(t *testing.T) {
+		agg := newAggregator(func() time.Time { return memoryTestNow })
+		agg.maxRetainedBytes = 64 << 20
+		id := verifiedIdentity{OrgID: "org_1", OrgSlug: "acme", ServiceID: "svc_1", EnvID: "env_1"}
+		for i := range maxRetainedTraces {
+			tid := strings.Repeat("0", 24) + string([]byte{
+				'0' + byte((i/1000)%10), '0' + byte((i/100)%10), '0' + byte((i/10)%10), '0' + byte(i%10),
+				'0', '0', '0', '1',
+			})
+			agg.retainTraceAt(id, tid, []parsedSpan{{
+				traceID: tid, spanID: "0000000000000001", name: "ok", status: "ok",
+				startNS: memoryTestNow.UnixNano(), endNS: memoryTestNow.UnixNano() + 1000,
+				wire: otelwire.SpanWire{SpanID: "0000000000000001", Name: "ok", Status: "ok"},
+			}}, 500_000, 1.0, memoryTestNow.UnixNano())
+		}
+		if len(agg.traces) != maxRetainedTraces {
+			t.Fatalf("setup count = %d, want %d", len(agg.traces), maxRetainedTraces)
+		}
+		// Now clamp budget below the incoming oversized trace's size (> maxRetainedBytes).
+		agg.maxRetainedBytes = agg.retainedBytes + 1024
+		wantBytes := agg.retainedBytes
+		perSpanPayload := strings.Repeat("z", agg.maxRetainedBytes/10+1024)
+		var hugeSpans []parsedSpan
+		for j := range 12 {
+			sid := string([]byte{'0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', 'a', byte('a' + j)})
+			hugeSpans = append(hugeSpans, parsedSpan{
+				traceID: "ffffffffffffffffffffffffffffffff",
+				spanID:  sid,
+				name:    "err", status: "error", isError: true,
+				startNS: memoryTestNow.UnixNano(), endNS: memoryTestNow.UnixNano() + 1000,
+				wire: otelwire.SpanWire{
+					SpanID:     sid,
+					Name:       "err",
+					Status:     "error",
+					Attributes: map[string]string{"k": perSpanPayload},
+				},
+			})
+		}
+		agg.retainTraceAt(id, "ffffffffffffffffffffffffffffffff", hugeSpans, 500_000, 1.0, memoryTestNow.UnixNano())
+		if len(agg.traces) != maxRetainedTraces || agg.retainedBytes != wantBytes {
+			t.Fatalf("at count cap, oversized trace evicted existing traces: count=%d (want %d), bytes=%d (want %d)",
+				len(agg.traces), maxRetainedTraces, agg.retainedBytes, wantBytes)
+		}
+		if agg.Dropped() != 1 {
+			t.Fatalf("dropped = %d, want 1", agg.Dropped())
+		}
+	})
+}

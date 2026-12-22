@@ -104,11 +104,27 @@ func (m *Manager) CompactAll(ctx context.Context) (CompactionReport, error) {
 
 func (m *Manager) compactOrgLocked(ctx context.Context, orgID, orgSlug string, mf *OrgManifest, cfg core.TelemetryPlatform, force bool) (CompactionReport, error) {
 	rep := CompactionReport{OrgSlug: orgSlug}
-	if mf == nil || len(mf.Partitions) < 2 || mf.RemoteManifestPending {
-		return rep, nil
-	}
 	ca := cfg.ColdArchive
 	if ca.Mode == core.ColdArchiveModeOff {
+		return rep, nil
+	}
+	s3Mode := ca.Mode == core.ColdArchiveModeS3 || ca.Mode == core.ColdArchiveModeS3Only
+	if mf == nil {
+		return rep, nil
+	}
+	if mf.RemoteManifestPending {
+		if s3Mode {
+			return rep, nil
+		}
+		// Local-only mode has no remote bucket manifest to hydrate from; clear the
+		// post-DR marker so compaction is never silently disabled after restore.
+		mf.RemoteManifestPending = false
+		mf.UpdatedAt = m.cfg.Now().UTC()
+		if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+			return rep, err
+		}
+	}
+	if len(mf.Partitions) < 2 {
 		return rep, nil
 	}
 	minParts := cfg.RawIngest.CompactionMinParts
@@ -179,7 +195,6 @@ func (m *Manager) compactOrgLocked(ctx context.Context, orgID, orgSlug string, m
 		}
 		defer clear(rootKey)
 	}
-	s3Mode := ca.Mode == core.ColdArchiveModeS3 || ca.Mode == core.ColdArchiveModeS3Only
 	var remote Remote
 	if s3Mode {
 		var rerr error
