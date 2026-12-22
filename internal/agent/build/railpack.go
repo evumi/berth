@@ -26,7 +26,9 @@ import (
 	"github.com/railwayapp/railpack/core"
 	"github.com/railwayapp/railpack/core/logger"
 	"github.com/railwayapp/railpack/core/mise"
+	"github.com/railwayapp/railpack/core/plan"
 
+	berthcore "github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/gitsrc"
 )
 
@@ -60,6 +62,49 @@ func secretsHash(orgKey []byte, secrets map[string]string) string {
 		h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// installSecretsHash is secretsHash for the layers that install dependencies: without the
+// metadata every deployment changes, so that they are reused until a value they may use changes.
+func installSecretsHash(orgKey []byte, secrets map[string]string) string {
+	stable := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		if !berthcore.PerDeployVariable(k) {
+			stable[k] = v
+		}
+	}
+	return secretsHash(orgKey, stable)
+}
+
+// setSecretHashes passes both hashes to a Dockerfile Berth generated. Secret mount contents are
+// absent from BuildKit's cache keys; these digests (never the values) stand in for them:
+// BERTH_INSTALL_HASH before the install step, BERTH_SECRETS_HASH before the build step.
+func setSecretHashes(attrs map[string]string, orgKey []byte, secrets map[string][]byte) {
+	if len(secrets) == 0 {
+		return
+	}
+	env := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		env[k] = string(v)
+	}
+	attrs["build-arg:BERTH_INSTALL_HASH"] = installSecretsHash(orgKey, env)
+	attrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(orgKey, env)
+}
+
+// reuseInstallSteps narrows what invalidates the install steps of a plan. Railpack gives every
+// command all variables either way; a step's Secrets only decide whose change runs it again.
+// "*", the default of the providers that do not narrow it themselves (Go, Rust, .NET, a Node
+// app with install scripts under CI), includes the per-deployment metadata, so dependencies were
+// installed again in every deployment. Build steps keep "*": a deployment always builds.
+func reuseInstallSteps(p *plan.BuildPlan) {
+	stable := slices.DeleteFunc(slices.Clone(p.Secrets), berthcore.PerDeployVariable)
+	slices.Sort(stable)
+	for i := range p.Steps {
+		s := &p.Steps[i]
+		if (s.Name == "install" || strings.HasPrefix(s.Name, "install:")) && slices.Contains(s.Secrets, "*") {
+			s.Secrets = stable
+		}
+	}
 }
 
 // railpackCacheKey prefixes every mount cache id so caches never cross projects (and, with
@@ -126,6 +171,7 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 		if r.res == nil || !r.res.Success || r.res.Plan == nil {
 			return errors.New("railpack: could not plan the app (see build log)")
 		}
+		reuseInstallSteps(r.res.Plan)
 		b, err := json.Marshal(r.res.Plan)
 		if err != nil {
 			return fmt.Errorf("railpack: marshal plan: %w", err)

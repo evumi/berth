@@ -138,6 +138,15 @@ jobs:
                       secret_args += ['--secret', 'id=' + k + ',src=' + str(path)]
                   run(['docker','run','--rm','--network','bridge','--cap-drop','ALL','--security-opt','no-new-privileges','--mount','type=bind,src='+str(root)+',dst=/source,readonly','--mount','type=bind,src='+str(tmp)+',dst=/plan','--workdir','/source/'+str(context.relative_to(root)), 'alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f','/plan/railpack','prepare','--plan-out','/plan/railpack-plan.json'] + (['--env','NPM_TOKEN=berth-secret-mount'] if token and not c['preview'] else []) + planner_env + ['.'])
                   assert plan.is_file() and not plan.is_symlink() and plan.stat().st_size <= 10*1024*1024, 'Railpack did not produce a bounded regular plan'
+                  # Dependencies do not depend on what differs in every deployment: such a value
+                  # must not run the install steps again. Build steps still run every time.
+                  doc = json.loads(plan.read_text())
+                  for step in doc.get('steps') or []:
+                      name = step.get('name', '')
+                      if (name == 'install' or name.startswith('install:')) and '*' in (step.get('secrets') or []):
+                          step['secrets'] = sorted(set(doc.get('secrets') or []) - {'BERTH_DEPLOYMENT_ID', 'BERTH_GIT_COMMIT_SHA'})
+                  plan.unlink()  # written by the planner container's root
+                  plan.write_text(json.dumps(doc))
                   args += ['--build-arg', 'secrets-hash=' + hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()]
                   args += ['--build-arg','BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc','-f',str(plan)]
               else:

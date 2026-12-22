@@ -99,6 +99,10 @@ the same change.
   builds use. Railpack cache ids are `<org>-<project>` in production and
   `<org>-<project>-<env>` in a preview. Railpack's secrets hash (readable by build steps) is
   HMAC-SHA256 under a per-org key derived from the node's random `<data dir>/build-hash.key`.
+  It runs the build step again in every deployment, because it covers `BERTH_DEPLOYMENT_ID` and
+  the commit SHA; what invalidates an install step leaves those two out (`reuseInstallSteps`, and
+  `BERTH_INSTALL_HASH` next to `BERTH_SECRETS_HASH` in the Dockerfiles Berth generates), so
+  dependencies are installed again only when a manifest or a build variable changes.
   Agents explicitly advertise `Hello.preview_build_isolation`; preview scheduling requires it
   on the current connection (including volume-pinned builds), and command dispatch rechecks
   it on every retry. Older agents still build production; previews require upgrading an

@@ -19,7 +19,7 @@ SCRIPT = textwrap.dedent(STEP.split("python3 -I - <<'PY'\n", 1)[1].split("      
 
 
 class BuildWorkflowTests(unittest.TestCase):
-    def execute_build(self, builder, preview, metadata):
+    def execute_build(self, builder, preview, metadata, plan=None):
         sha = "a" * 40
         token = "test-private-npm-token"
         archive = io.BytesIO()
@@ -40,6 +40,7 @@ class BuildWorkflowTests(unittest.TestCase):
 
         calls = []
         mounted = {}
+        self.used_plan = None
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source"
@@ -60,8 +61,10 @@ class BuildWorkflowTests(unittest.TestCase):
                 if args[:2] == ["docker", "run"]:
                     mount = next(a for a in args if a.startswith("type=bind,src=") and a.endswith(",dst=/plan"))
                     plan_dir = Path(mount.removeprefix("type=bind,src=").removesuffix(",dst=/plan"))
-                    (plan_dir / "railpack-plan.json").write_text("{}")
+                    (plan_dir / "railpack-plan.json").write_text(json.dumps(plan or {}))
                 elif args[:3] == ["docker", "buildx", "build"]:
+                    if builder == "railpack":
+                        self.used_plan = json.loads(Path(args[args.index("-f") + 1]).read_text())
                     for i, arg in enumerate(args):
                         if arg == "--secret":
                             secret_id, path = args[i + 1].split(",src=", 1)
@@ -104,6 +107,19 @@ class BuildWorkflowTests(unittest.TestCase):
                         self.assertIn("secrets-hash=" + cache_hash, build)
                     self.assertEqual(mounted.get("NPM_TOKEN"), None if preview else "test-private-npm-token")
                     self.assertFalse(any(a.startswith("NPM_TOKEN=") for a in build))
+
+    def test_install_steps_do_not_depend_on_the_deployment(self):
+        metadata = {"BERTH": "1", "BERTH_DEPLOYMENT_ID": "dep_one", "BERTH_ENV": "production"}
+        names = ["BERTH", "BERTH_DEPLOYMENT_ID", "BERTH_ENV", "BERTH_GIT_COMMIT_SHA", "NPM_TOKEN"]
+        plan = {"secrets": names, "steps": [
+            {"name": "packages:mise"}, {"name": "install", "secrets": ["*"]}, {"name": "install:node", "secrets": ["*"]},
+            {"name": "install:composer", "secrets": ["COMPOSER_AUTH"]}, {"name": "build", "secrets": ["*"]}]}
+        self.execute_build("railpack", False, metadata, plan)
+        got = {step["name"]: step.get("secrets") for step in self.used_plan["steps"]}
+        stable = ["BERTH", "BERTH_ENV", "NPM_TOKEN"]
+        self.assertEqual(got, {"packages:mise": None, "install": stable, "install:node": stable,
+                               "install:composer": ["COMPOSER_AUTH"], "build": ["*"]})
+        self.assertEqual(self.used_plan["secrets"], names, "every command still receives every variable")
 
     def test_old_panels_without_metadata(self):
         for builder in ("dockerfile", "railpack"):

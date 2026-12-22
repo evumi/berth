@@ -29,6 +29,13 @@ func DeploymentVariable(key string) bool {
 	return false
 }
 
+// PerDeployVariable reports the metadata that differs in every deployment of the same service
+// and environment. Installing dependencies does not depend on it, so it must not decide whether
+// the install layer of a build is reused; the build step itself still runs in every deployment.
+func PerDeployVariable(key string) bool {
+	return key == "BERTH_DEPLOYMENT_ID" || key == "BERTH_GIT_COMMIT_SHA"
+}
+
 // DeploymentVariables contains only non-secret metadata safe to expose to builds.
 // The caller supplies domains loaded through the deployment's organization scope.
 func DeploymentVariables(d *Deployment, s *Service, e *Environment, domains []Domain) map[string]string {
