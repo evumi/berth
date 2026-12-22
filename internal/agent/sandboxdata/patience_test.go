@@ -1,0 +1,131 @@
+package sandboxdata
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/sandboxtoken"
+)
+
+// streamBackend reports how each transfer ended.
+type streamBackend struct {
+	*fakeBackend
+	finish time.Duration // work left in the sandbox after the last byte of an upload
+	ended  chan error
+}
+
+func (b *streamBackend) StreamWriteFile(ctx context.Context, _, _, _ string, _ int, _ bool, _ int64, src io.Reader) (int64, error) {
+	n, err := io.Copy(io.Discard, src)
+	if err == nil && b.finish > 0 {
+		select {
+		case <-time.After(b.finish):
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	b.ended <- err
+	return n, err
+}
+
+func (b *streamBackend) StreamReadFile(_ context.Context, _, _, _ string, _ bool, _ int64, dst io.Writer) (int64, error) {
+	var n int64
+	chunk := make([]byte, 1<<20)
+	for range 256 {
+		w, err := dst.Write(chunk)
+		if n += int64(w); err != nil {
+			b.ended <- err
+			return n, err
+		}
+	}
+	b.ended <- nil
+	return n, nil
+}
+
+// A stalled client used to hold a transfer slot of the node until its token expired.
+func TestTransfersDoNotWaitForeverForTheirClient(t *testing.T) {
+	oldPatience, oldRate := transferPatience, transferMinRate
+	transferPatience, transferMinRate = 150*time.Millisecond, 1<<20
+	t.Cleanup(func() { transferPatience, transferMinRate = oldPatience, oldRate })
+
+	kr, err := sandboxtoken.NewEphemeralKeyRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &streamBackend{fakeBackend: &fakeBackend{files: map[string][]byte{}}, ended: make(chan error, 1)}
+	srv := New("nod_1", b, nil)
+	srv.SyncAuth(kr.PublicKeys(), nil, nil)
+	hs := httptest.NewServer(srv.Handler())
+	defer hs.Close()
+	now := time.Now()
+	tok, err := sandboxtoken.Sign(kr.Signer(), sandboxtoken.Claims{Org: "org_a", Sandbox: "sbx_1", Node: "nod_1", Epoch: 1, JTI: "bst_1",
+		Capabilities: []string{sandboxtoken.CapFilesRead, sandboxtoken.CapFilesWrite}, IAT: now.Unix(), Exp: now.Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(t *testing.T, method string, length int) net.Conn {
+		c, err := net.Dial("tcp", hs.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		fmt.Fprintf(c, "%s /v1/n/nod_1/sandboxes/sbx_1/files/stream?path=/home/user/x HTTP/1.1\r\nHost: n\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", method, tok, length)
+		return c
+	}
+	ended := func(t *testing.T) error {
+		select {
+		case err := <-b.ended:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("the transfer still holds its slot")
+			return nil
+		}
+	}
+
+	t.Run("an upload that stops", func(t *testing.T) {
+		c := open(t, "PUT", 1000)
+		fmt.Fprint(c, "only the start")
+		if err := ended(t); err == nil {
+			t.Fatal("a cut upload must not look complete")
+		}
+		res, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil || res.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("answer %v, %v", res, err)
+		}
+	})
+	t.Run("a slow upload that keeps its pace", func(t *testing.T) {
+		c := open(t, "PUT", 8*256<<10)
+		for range 8 { // 400 ms in all: longer than the patience for an idle client
+			time.Sleep(50 * time.Millisecond)
+			fmt.Fprint(c, strings.Repeat("x", 256<<10))
+		}
+		if err := ended(t); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("the sandbox may take longer than the client", func(t *testing.T) {
+		b.finish = 3 * transferPatience
+		defer func() { b.finish = 0 }()
+		c := open(t, "PUT", 4)
+		fmt.Fprint(c, "done")
+		if err := ended(t); err != nil {
+			t.Fatalf("cut while the sandbox finished the write: %v", err)
+		}
+		if res, err := http.ReadResponse(bufio.NewReader(c), nil); err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("answer %v, %v", res, err)
+		}
+	})
+	t.Run("a download nobody reads", func(t *testing.T) {
+		open(t, "GET", 0)
+		if err := ended(t); err == nil {
+			t.Fatal("256 MiB went to a client that reads nothing")
+		}
+	})
+}

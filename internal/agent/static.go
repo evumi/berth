@@ -117,7 +117,7 @@ func (d *dispatcher) publishSandboxStatic(ctx context.Context, req *agentpb.Sand
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	release, err := d.sandboxes.acquireSandboxOp(ctx, req.GetSandboxId())
+	release, err := d.sandboxes.transfers.acquire(ctx, req.GetOrgId(), req.GetSandboxId())
 	if err != nil {
 		return &agentpb.CommandResult{Error: "sandbox export busy"}
 	}

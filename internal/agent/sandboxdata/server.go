@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -1135,7 +1136,7 @@ func (s *Server) handleFilesStreamGet(w http.ResponseWriter, r *http.Request, cl
 	}
 	streamCtx, releaseStream := s.registerStream(r.Context(), claims)
 	defer releaseStream()
-	n, err := s.backend.StreamReadFile(streamCtx, claims.Sandbox, claims.Org, p, archive, maxStreamBytes, w)
+	n, err := s.backend.StreamReadFile(streamCtx, claims.Sandbox, claims.Org, p, archive, maxStreamBytes, newPatientWriter(w))
 	if err != nil {
 		if n == 0 {
 			writeErrJSON(w, http.StatusBadRequest, "invalid", safeBackendError(err))
@@ -1167,7 +1168,11 @@ func (s *Server) handleFilesStreamPut(w http.ResponseWriter, r *http.Request, cl
 	}
 	streamCtx, releaseStream := s.registerStream(r.Context(), claims)
 	defer releaseStream()
-	n, err := s.backend.StreamWriteFile(streamCtx, claims.Sandbox, claims.Org, p, mode, archive, maxStreamBytes, r.Body)
+	n, err := s.backend.StreamWriteFile(streamCtx, claims.Sandbox, claims.Org, p, mode, archive, maxStreamBytes, newPatientReader(w, r.Body))
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		writeErrJSON(w, http.StatusRequestTimeout, "timeout", "the upload stopped or was too slow")
+		return
+	}
 	if err != nil {
 		writeErrJSON(w, http.StatusBadRequest, "invalid", safeBackendError(err))
 		return

@@ -61,7 +61,7 @@ func (b *sandboxDataBackend) StreamReadFile(ctx context.Context, sandboxID, orgI
 	if !ok {
 		return 0, sandboxdata.ErrUnsupported
 	}
-	release, err := b.mgr.acquireSandboxOp(ctx, sandboxID)
+	release, err := b.mgr.transfers.acquire(ctx, orgID, sandboxID)
 	if err != nil {
 		return 0, err
 	}
@@ -77,7 +77,7 @@ func (b *sandboxDataBackend) StreamWriteFile(ctx context.Context, sandboxID, org
 	if !ok {
 		return 0, sandboxdata.ErrUnsupported
 	}
-	release, err := b.mgr.acquireSandboxOp(ctx, sandboxID)
+	release, err := b.mgr.transfers.acquire(ctx, orgID, sandboxID)
 	if err != nil {
 		return 0, err
 	}
