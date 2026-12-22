@@ -706,10 +706,16 @@ func mysqlRoot(env map[string]string, sql string, timeout time.Duration) step {
 	return mysql(env, "3306", "root", env["MYSQL_ROOT_PASSWORD"], sql, timeout)
 }
 
+// mysqlStatusSQL's fourth column is the lag in seconds: 0 once the replica executed everything it
+// received, as the Postgres query reports 0 when replay reached the received LSN, else the age of
+// the transaction it applied last. That age alone read as lag on an idle primary: 30 s without a
+// write and every replica lagged. The received set and not LAST_QUEUED_TRANSACTION, which is
+// empty after a restart although the relay log may still hold a backlog.
 const mysqlStatusSQL = `SELECT @@global.read_only,
 	IFNULL((SELECT SERVICE_STATE FROM performance_schema.replication_connection_status LIMIT 1), ''),
 	IFNULL((SELECT SERVICE_STATE FROM performance_schema.replication_applier_status LIMIT 1), ''),
-	IFNULL((SELECT TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), 0),
+	IF(GTID_SUBSET(IFNULL((SELECT RECEIVED_TRANSACTION_SET FROM performance_schema.replication_connection_status LIMIT 1), ''), @@global.gtid_executed), 0,
+		IFNULL((SELECT TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), 0)),
 	REPLACE(@@global.gtid_executed, '\n', '');
 `
 
