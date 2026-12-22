@@ -162,8 +162,10 @@ type Server struct {
 	wafQueueFull    atomic.Uint64
 	wafQueueTimeout atomic.Uint64
 	// wafBuffering counts requests receiving their body prefix for inspection (waf.go).
-	wafBuffering atomic.Int64
-	wafCapacity  atomic.Int64
+	wafBuffering        atomic.Int64
+	wafBufferingOrgs    map[string]int // guarded by wafSlotMu
+	wafBufferingRefused atomic.Int64
+	wafCapacity         atomic.Int64
 	// wafResponseHeld counts requests holding a transaction the engine keeps for response
 	// inspection (waf.go wafResponseLimit); wafResponseOverflow those that found no room.
 	wafResponseHeld     atomic.Int64

@@ -116,6 +116,9 @@ const (
 	// wafBufferingMax bounds the requests whose body prefix is being received for inspection
 	// (at the largest body limit, 1 MiB each).
 	wafBufferingMax = 256
+	// wafBufferingOrgMax is one organization's share of them: its slow uploads leave a quarter
+	// to the other organizations on the node.
+	wafBufferingOrgMax = wafBufferingMax * 3 / 4
 	// wafQueueMax bounds requests waiting for an inspection slot when all engine slots are
 	// busy. Waiters share the inspection timeout budget so short bursts queue briefly and get
 	// inspected instead of immediately failing closed (503) or silently bypassing (fail-open).
@@ -327,8 +330,8 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		// client that trickles its body holds a buffer, never an inspection slot. Inspection is
 		// bounded by the engine's slots and admitted only once the body is here (below), so two
 		// slow uploads cannot leave every other request of the node uninspected.
-		if s.wafBuffering.Add(1) > wafBufferingMax {
-			s.wafBuffering.Add(-1)
+		org := e.cfg.GetOrgId()
+		if !s.beginWAFBuffering(org) {
 			return unavailable()
 		}
 		// Buffering the body prefix gets its own generous, bounded deadline so a slow upload
@@ -336,12 +339,12 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		// the two are unrelated budgets. A failed deadline setup is handled safely.
 		controller := http.NewResponseController(w)
 		if err := controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			s.wafBuffering.Add(-1)
+			s.endWAFBuffering(org)
 			return unavailable()
 		}
 		saved, err := io.ReadAll(io.LimitReader(r.Body, int64(p.BodyLimitKB*1024)+1))
 		_ = controller.SetReadDeadline(time.Time{})
-		s.wafBuffering.Add(-1)
+		s.endWAFBuffering(org)
 		original := r.Body
 		r.Body = &replayedBody{Reader: io.MultiReader(bytes.NewReader(saved), original), Closer: original}
 		if err != nil {
@@ -413,6 +416,31 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		return false
 	}
 	return true
+}
+
+// beginWAFBuffering admits one more request of org to receive its body prefix.
+func (s *Server) beginWAFBuffering(org string) bool {
+	s.wafSlotMu.Lock()
+	defer s.wafSlotMu.Unlock()
+	if s.wafBuffering.Load() >= wafBufferingMax || s.wafBufferingOrgs[org] >= wafBufferingOrgMax {
+		s.wafBufferingRefused.Add(1)
+		return false
+	}
+	if s.wafBufferingOrgs == nil {
+		s.wafBufferingOrgs = map[string]int{}
+	}
+	s.wafBufferingOrgs[org]++
+	s.wafBuffering.Add(1)
+	return true
+}
+
+func (s *Server) endWAFBuffering(org string) {
+	s.wafSlotMu.Lock()
+	defer s.wafSlotMu.Unlock()
+	if s.wafBufferingOrgs[org]--; s.wafBufferingOrgs[org] <= 0 {
+		delete(s.wafBufferingOrgs, org)
+	}
+	s.wafBuffering.Add(-1)
 }
 
 // wafRuleCounter is an optional capability of the WAF: counting a hit the edge itself judged
