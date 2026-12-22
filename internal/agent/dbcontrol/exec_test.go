@@ -16,11 +16,12 @@ import (
 // fakeEngine answers every exec like the container engine does: the output stream first, then
 // the exit code, which it reports as "running, code 0" for the first lateFor inspections.
 type fakeEngine struct {
-	mu      sync.Mutex
-	out     string
-	code    int
-	lateFor int
-	created []client.ExecCreateOptions
+	mu        sync.Mutex
+	out       string
+	firstOnly bool // only the first command prints out
+	code      int
+	lateFor   int
+	created   []client.ExecCreateOptions
 }
 
 func (f *fakeEngine) ExecCreate(_ context.Context, _ string, o client.ExecCreateOptions) (client.ExecCreateResult, error) {
@@ -31,13 +32,19 @@ func (f *fakeEngine) ExecCreate(_ context.Context, _ string, o client.ExecCreate
 }
 
 func (f *fakeEngine) ExecAttach(context.Context, string, client.ExecAttachOptions) (client.ExecAttachResult, error) {
+	f.mu.Lock()
+	out := f.out
+	if f.firstOnly {
+		f.out = ""
+	}
+	f.mu.Unlock()
 	mine, theirs := net.Pipe()
 	go func() {
 		defer theirs.Close()
-		if f.out != "" {
+		if out != "" {
 			h := []byte{1, 0, 0, 0, 0, 0, 0, 0}
-			binary.BigEndian.PutUint32(h[4:], uint32(len(f.out)))
-			_, _ = theirs.Write(append(h, f.out...))
+			binary.BigEndian.PutUint32(h[4:], uint32(len(out)))
+			_, _ = theirs.Write(append(h, out...))
 		}
 	}()
 	var res client.ExecAttachResult

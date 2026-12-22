@@ -626,13 +626,7 @@ func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, erro
 // Older agents used KILL, which leaves per-database holds even in transaction
 // containers. Clear those before the global hold, regardless of the current mode.
 func (r *Runner) resumePostgresSessions(ctx context.Context, containerID string, env map[string]string) (*agentpb.DatabaseControlResult, error) {
-	show := pgbouncerAdmin(env, "SHOW DATABASES", 10*time.Second, nil)
-	for i, arg := range show.argv {
-		if arg == "-tA" {
-			show.argv[i] = "--csv"
-		}
-	}
-	out, err := r.exec(ctx, containerID, show)
+	out, err := r.exec(ctx, containerID, pgbouncerCSV(env, "SHOW DATABASES"))
 	if err != nil {
 		return nil, err
 	}

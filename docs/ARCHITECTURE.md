@@ -4308,7 +4308,9 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
   the primary member, `DatabaseControl databases`, and passed in `proxy_read`'s `position`, so
   the proxy runs no client; an agent without the op lists them through the proxy. A database
   created later gets its entry within `databases.ReadRefresh`, 5 minutes) and reloads (`DatabaseControl proxy_read`; it checks with
-  `SHOW DATABASES` that the entries loaded, and reloads nothing when the file is unchanged). The
+  `SHOW DATABASES` that the entries loaded, then records the file's SHA-256 in
+  `berth-read.applied`; it reloads nothing while that record matches, so a reload that failed is
+  retried rather than remembered as done). The
   proxy script seeds `<POSTGRES_DB>_ro` on the primary so reads work before the first
   `proxy_read`. A replica rejects writes, so a write on the read URL fails; **while the entry falls
   back to the primary it does not**: the read entry is a routing choice, not a role, so use a

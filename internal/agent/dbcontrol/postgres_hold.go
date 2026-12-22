@@ -106,8 +106,9 @@ func pgbouncerDisconnectClients(env map[string]string, ids []string) step {
 
 func pgbouncerCSV(env map[string]string, command string) step {
 	s := pgbouncerAdmin(env, command, 10*time.Second, nil)
-	if command == "SHOW CLIENTS" || command == "SHOW SERVERS" {
-		// The configured 4000-client limit produces well over 64 KiB of CSV.
+	if command == "SHOW CLIENTS" || command == "SHOW SERVERS" || command == "SHOW DATABASES" {
+		// The configured 4000-client limit produces well over 64 KiB of CSV, and so do about
+		// 680 databases (a row each, plus one per read entry).
 		s.stdoutLimit = 8 << 20
 	}
 	for i, arg := range s.argv {

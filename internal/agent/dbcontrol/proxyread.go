@@ -31,6 +31,12 @@ import (
 // pgbouncerReadFile must match databases.PgBouncerReadFile (the proxy script includes it).
 const pgbouncerReadFile = "/etc/pgbouncer/berth-read.ini"
 
+// pgbouncerReadAppliedFile holds the SHA-256 of the berth-read.ini PgBouncer was last verified to
+// have loaded. The ini is written before the reload, so comparing against the ini itself read a
+// failed reload as done on the next call; this marker is written only after SHOW DATABASES lists
+// every entry. PgBouncer does not include it.
+const pgbouncerReadAppliedFile = "/etc/pgbouncer/berth-read.applied"
+
 // proxysqlReadHostgroup must match databases.ProxySQLReadHostgroup.
 const proxysqlReadHostgroup = 30
 
@@ -105,11 +111,12 @@ func pgProxyRead(ctx context.Context, hosts, dbs []string, env map[string]string
 		}
 	}
 	want := pgReadEntries(dbs, hosts)
-	cur, err := exec(ctx, step{argv: []string{"cat", pgbouncerReadFile}, timeout: 5 * time.Second, tolerate: contains("No such file"), fileOp: true})
+	sum := sha256Hex([]byte(want))
+	cur, err := exec(ctx, step{argv: []string{"cat", pgbouncerReadAppliedFile}, timeout: 5 * time.Second, tolerate: contains("No such file"), fileOp: true})
 	if err != nil {
 		return nil, err
 	}
-	if string(cur) == want {
+	if strings.TrimSpace(string(cur)) == sum {
 		return &agentpb.DatabaseControlResult{Ready: true}, nil
 	}
 	if _, err := exec(ctx, step{argv: []string{"dd", "of=" + pgbouncerReadFile, "status=none"}, stdin: want, timeout: 5 * time.Second, fileOp: true}); err != nil {
@@ -119,13 +126,7 @@ func pgProxyRead(ctx context.Context, hosts, dbs []string, env map[string]string
 		return nil, err
 	}
 	// A reload that PgBouncer refuses (it keeps the old configuration) must not read as done.
-	show := pgbouncerAdmin(env, "SHOW DATABASES", 10*time.Second, nil)
-	for i, a := range show.argv {
-		if a == "-tA" {
-			show.argv[i] = "--csv"
-		}
-	}
-	shown, err := exec(ctx, show)
+	shown, err := exec(ctx, pgbouncerCSV(env, "SHOW DATABASES"))
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +138,9 @@ func pgProxyRead(ctx context.Context, hosts, dbs []string, env map[string]string
 		if name, _, ok := strings.Cut(l, " = "); ok && !slices.Contains(loaded, name) {
 			return nil, fmt.Errorf("PgBouncer did not load %s after the reload", name)
 		}
+	}
+	if _, err := exec(ctx, step{argv: []string{"dd", "of=" + pgbouncerReadAppliedFile, "status=none"}, stdin: sum + "\n", timeout: 5 * time.Second, fileOp: true}); err != nil {
+		return nil, err
 	}
 	return &agentpb.DatabaseControlResult{Ready: true}, nil
 }
