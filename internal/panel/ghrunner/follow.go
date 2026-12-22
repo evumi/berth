@@ -37,14 +37,15 @@ type runnerCleanup struct {
 }
 
 // followLocked makes the placements agree with the runner an in_progress or completed
-// event names. The caller holds schedMu.
-func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.WorkflowJobEvent) (runnerCleanup, error) {
+// event names. unrecorded says whether a job without a record may run (verifyBeforeFollow).
+// The caller holds schedMu.
+func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.WorkflowJobEvent, unrecorded bool) (runnerCleanup, error) {
 	var after runnerCleanup
 	leaseID, ours := runnerLease(ev.RunnerName)
 	if !ours {
 		return after, nil
 	}
-	done := ev.Action == "completed"
+	done, demote := ev.Action == "completed", false
 	err := m.st.Tx(ctx, func(tx store.Store) error {
 		after = runnerCleanup{}
 		lease, err := tx.System().MachineLease(ctx, leaseID)
@@ -70,12 +71,14 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 				return err
 			}
 		}
-		allowed := false
+		allowed := unrecorded
 		if job != nil {
 			if allowed, err = mayRun(ctx, os, job); err != nil {
 				return err
 			}
 		}
+		// The cache token stays with the runner. It may have been made for a job that writes.
+		demote = !allowed || job != nil && !trustedJob(job)
 		switch {
 		case !allowed:
 			if held {
@@ -84,6 +87,17 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 			if holder != nil {
 				after.requeued = true
 				return requeue(ctx, os, holder)
+			}
+		case job == nil:
+			// Only its own webhook was missed. The job the runner was made for needs another.
+			if holder != nil {
+				after.requeued = true
+				if err := requeue(ctx, os, holder); err != nil {
+					return err
+				}
+			}
+			if done && held {
+				after.release = leaseID
 			}
 		case holder != nil && holder.ID == job.ID:
 		case job.Status.IsTerminal():
@@ -116,7 +130,40 @@ func (m *Manager) followLocked(ctx context.Context, orgID string, ev github.Work
 		}
 		return nil
 	})
+	if err == nil && demote && m.cache != nil {
+		m.cache.Demote(leaseID)
+	}
 	return after, err
+}
+
+// giveBack handles a runner that ended well while GitHub still has the job it was made for
+// waiting: another job had it, and that job's webhook is yet to come. The job is queued again,
+// and a VM is not used again after a job nobody knows. It returns false in any other case.
+func (m *Manager) giveBack(ctx context.Context, orgID, leaseID string) bool {
+	job, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
+	if err != nil || m.gh == nil {
+		return false
+	}
+	det, err := m.gh.GetWorkflowJob(ctx, job.GitHubInstallationID, job.GitHubRepoID, job.GitHubJobID)
+	if err != nil || !strings.EqualFold(det.Status, "queued") {
+		return false
+	}
+	m.schedMu.Lock()
+	cur, err := m.st.Org(orgID).RunnerJobByLease(ctx, leaseID)
+	moved := err != nil || cur.ID != job.ID
+	if !moved {
+		err = requeue(ctx, m.st.Org(orgID), cur)
+	}
+	m.schedMu.Unlock()
+	if moved || err != nil {
+		return false
+	}
+	m.release(ctx, leaseID, job.MachineID, "not_run", false)
+	if job.NodeID == "" && job.MachineID != "" && m.machines != nil {
+		_ = m.machines.DeleteMachine(ctx, job.MachineID)
+	}
+	m.dispatchQueuedJobs(ctx)
+	return true
 }
 
 // cleanUp stops and releases what followLocked set aside, and reports whether jobs may

@@ -28,6 +28,8 @@ const (
 	cacheIndexFilename       = "index.json"
 	maxOpenReservations      = 32   // uncommitted entries per org
 	maxEntriesPerOrg         = 1000 // committed; the byte budget does not bound small ones
+	runnerTokenSlack         = 15 * time.Minute
+	maxRunnerTokenTTL        = maxJobTimeoutMinutes*time.Minute + runnerTokenSlack
 )
 
 type cacheTokenClaims struct {
@@ -35,6 +37,7 @@ type cacheTokenClaims struct {
 	RepoID   int64  `json:"r"`
 	ReadOnly bool   `json:"ro"`
 	Exp      int64  `json:"e"`
+	Lease    string `json:"l,omitempty"` // the runner it was made for (MintRunnerToken)
 }
 
 type cacheEntry struct {
@@ -101,6 +104,9 @@ type CacheProxy struct {
 	used      int64
 	openBytes int64
 	open      map[string]*openUsage
+
+	// demoted are the runners whose tokens may no longer write, until those tokens expired.
+	demoted map[string]time.Time
 }
 
 type blobDownloadClaims struct {
@@ -127,6 +133,7 @@ func NewCacheProxy(dir string, signKey []byte, now func() time.Time) (*CacheProx
 		maxTotalBytes: defaultMaxCacheTotalSize,
 		entries:       map[int64]*cacheEntry{},
 		open:          map[string]*openUsage{},
+		demoted:       map[string]time.Time{},
 	}
 	cp.loadIndex()
 	cp.Sweep()
@@ -173,6 +180,11 @@ func (c *CacheProxy) Start(ctx context.Context) {
 func (c *CacheProxy) Sweep() (removed int) {
 	now := c.now()
 	c.mu.Lock()
+	for lease, until := range c.demoted {
+		if now.After(until) {
+			delete(c.demoted, lease)
+		}
+	}
 	dirty := false
 	for _, e := range c.entries {
 		if !e.Committed {
@@ -466,17 +478,31 @@ func (c *CacheProxy) trimLocked(orgID string) int {
 
 // MintToken issues an HMAC-SHA256 bearer token scoped to one (orgID, repoID).
 func (c *CacheProxy) MintToken(orgID string, repoID int64, readOnly bool, expiresAt time.Time) string {
+	return c.MintRunnerToken(orgID, repoID, "", readOnly, expiresAt)
+}
+
+// MintRunnerToken is MintToken for one runner, named by its lease, so that Demote reaches it.
+func (c *CacheProxy) MintRunnerToken(orgID string, repoID int64, leaseID string, readOnly bool, expiresAt time.Time) string {
 	raw, _ := json.Marshal(cacheTokenClaims{
 		OrgID:    orgID,
 		RepoID:   repoID,
 		ReadOnly: readOnly,
 		Exp:      expiresAt.UTC().Unix(),
+		Lease:    leaseID,
 	})
 	payload := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, c.signKey)
 	mac.Write([]byte(payload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return payload + "." + sig
+}
+
+// Demote makes the tokens of a runner read-only: GitHub gave the runner to a job that may not
+// write to the cache. Kept in memory for as long as a runner's token can live.
+func (c *CacheProxy) Demote(leaseID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.demoted[leaseID] = c.now().Add(maxRunnerTokenTTL)
 }
 
 func (c *CacheProxy) verifyToken(authHeader string) (*cacheTokenClaims, bool) {
@@ -504,6 +530,11 @@ func (c *CacheProxy) verifyToken(authHeader string) (*cacheTokenClaims, bool) {
 	}
 	if claims.OrgID == "" || claims.RepoID <= 0 || c.now().Unix() > claims.Exp {
 		return nil, false
+	}
+	if claims.Lease != "" && !claims.ReadOnly {
+		c.mu.RLock()
+		_, claims.ReadOnly = c.demoted[claims.Lease]
+		c.mu.RUnlock()
 	}
 	return &claims, true
 }

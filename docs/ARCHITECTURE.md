@@ -7993,11 +7993,14 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     for it, only any online runner of the repository with matching labels. Each runner is named
     `berth-<lease id>`; when `in_progress` or `completed` names another runner than the job's own,
     the two jobs exchange placements (node or VM, lease, container), so finishing, cancelling and
-    VM callbacks always act on the machine the job is really on. A rejected or unrecorded job that
-    takes a runner gets it stopped, and the job it was made for is queued again. An allowed
-    untrusted job (fork, PR or public repo) makes the VM it took single-use. A job's cache token
-    belongs to the runner it was made for and does not move. Reconciliation of missed webhooks
-    cannot see which runner GitHub used.
+    VM callbacks always act on the machine the job is really on. A rejected job that takes a
+    runner gets it stopped, and the job it was made for is queued again. A job without a record
+    (its `queued` webhook was missed) is judged by the same rules when it starts: it is stopped,
+    or it keeps the runner and the other job gets a new one. An allowed untrusted job (fork, PR or
+    public repo) makes the VM it took single-use and the runner's cache token read-only (tokens
+    carry the lease; the proxy remembers demoted leases in memory). A runner that ended well while
+    GitHub still has its job waiting ran another job: its own goes back to the queue. The
+    reconciler replays missed webhooks from the job's state at GitHub, `runner_name` included.
   - **One placement per job:** the webhook, the dispatcher and the reconciler make one attempt
     per job at a time, from the job as it is now. A runner made for a job that ended or got one
     meanwhile is given up, and finished job rows are never updated again.

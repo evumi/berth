@@ -45,6 +45,7 @@ type fakeGH struct {
 	jitCalls int
 	names    []string // runner names, in the order GitHub was asked for them
 	statuses map[int64]string
+	runners  map[int64]string // the runner GitHub says a job is on
 }
 
 func (f *fakeGH) GenerateRepoJITConfig(_ context.Context, _, _ int64, name string, _ []string) (*github.JITRunnerConfig, error) {
@@ -65,7 +66,7 @@ func (f *fakeGH) GetWorkflowJob(_ context.Context, _, _, jobID int64) (*github.W
 	if st == "" {
 		st = "in_progress"
 	}
-	return &github.WorkflowJobDetails{ID: jobID, Status: st, Conclusion: "success"}, nil
+	return &github.WorkflowJobDetails{ID: jobID, Status: st, Conclusion: "success", RunnerName: f.runners[jobID]}, nil
 }
 
 func (f *fakeGH) IsWorkflowRunFromFork(_ context.Context, _, _, _ int64) (bool, error) {

@@ -2,6 +2,9 @@ package ghrunner_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +33,7 @@ type vmEnv struct {
 	mm      *machines.Manager
 	fp      *fake.Provider
 	gh      originGH
+	cache   *ghrunner.CacheProxy
 	org     string
 	restart func()
 }
@@ -42,7 +46,7 @@ type runnerVM struct {
 func newVMEnv(t *testing.T, reuse core.ReusePolicy, allowForks bool) *vmEnv {
 	t.Helper()
 	db, _, mm, fp, fgh, fag, cache, clock, orgID := setupRunnerEnv(t)
-	e := &vmEnv{t: t, ctx: context.Background(), db: db, mm: mm, fp: fp, org: orgID,
+	e := &vmEnv{t: t, ctx: context.Background(), db: db, mm: mm, fp: fp, org: orgID, cache: cache,
 		gh: originGH{fakeGH: fgh, origins: map[int64]github.WorkflowRunOrigin{}}}
 	e.restart = func() {
 		rm, err := ghrunner.New(ghrunner.Config{
@@ -291,7 +295,7 @@ func TestRejectedJobOnOurRunnerStopsIt(t *testing.T) {
 		{"completed only", core.ReuseEphemeralVM, true, []string{"completed"}},
 		{"repeated", core.ReuseSameOrgHourly, true, []string{"in_progress", "in_progress", "completed", "completed"}},
 		{"warm pool", core.ReuseSameOrgHourly, true, []string{"in_progress"}},
-		{"job Berth never saw", core.ReuseSameOrgHourly, false, []string{"in_progress"}},
+		{"fork job Berth never saw", core.ReuseSameOrgHourly, false, []string{"in_progress"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -630,3 +634,99 @@ func TestConcurrentReportsOfSwappedRunners(t *testing.T) {
 }
 
 func schedulerFor(db *sqlite.DB) *scheduler.Scheduler { return scheduler.New(db.System(), nil) }
+
+// The webhook that announced a job can be missed, as while the panel restarts. A job of the
+// repository itself keeps the runner it got; the job that runner was made for gets another.
+func TestMissedJobOfTheRepositoryKeepsItsRunner(t *testing.T) {
+	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+	vm := e.queueBooted(1)
+	e.event("in_progress", 5, vm.runner)
+	if !e.alive(vm.machine) {
+		t.Fatal("the runner of a legitimate job was stopped")
+	}
+	j := e.job(1)
+	if j.Status.IsTerminal() || j.MachineID == vm.machine || j.MachineID == "" {
+		t.Fatalf("job 1 = %s on %q, want a new runner", j.Status, j.MachineID)
+	}
+	e.event("completed", 5, vm.runner)
+	if e.alive(vm.machine) {
+		t.Fatal("VM kept after a job without a record")
+	}
+	next := e.boot(j.MachineID)
+	e.event("completed", 1, next.runner)
+	if j := e.job(1); j.Status != core.RunnerJobCompleted {
+		t.Fatalf("job 1 = %s", j.Status)
+	}
+}
+
+// Without webhooks the reconciler learns from GitHub which runner a job is on.
+func TestReconcileFollowsTheRunner(t *testing.T) {
+	e := newVMEnv(t, core.ReuseEphemeralVM, false)
+	one, two := e.queueBooted(1), e.queueBooted(2)
+	set := func(id int64, status, runner string) {
+		e.gh.mu.Lock()
+		defer e.gh.mu.Unlock()
+		if e.gh.statuses == nil {
+			e.gh.statuses = map[int64]string{}
+		}
+		if e.gh.runners == nil {
+			e.gh.runners = map[int64]string{}
+		}
+		e.gh.statuses[id], e.gh.runners[id] = status, runner
+	}
+	set(1, "completed", two.runner)
+	set(2, "in_progress", one.runner)
+	e.rm.ReconcileOnce(e.ctx)
+	if e.alive(two.machine) || !e.alive(one.machine) {
+		t.Fatalf("VM of the finished job alive=%v, VM of the running one alive=%v", e.alive(two.machine), e.alive(one.machine))
+	}
+	if j := e.job(2); j.Status != core.RunnerJobRunning || j.MachineID != one.machine {
+		t.Fatalf("job 2 = %s on %q", j.Status, j.MachineID)
+	}
+	set(2, "completed", one.runner)
+	e.rm.ReconcileOnce(e.ctx)
+	if j := e.job(2); j.Status != core.RunnerJobCompleted || e.alive(one.machine) {
+		t.Fatalf("job 2 = %s, its VM alive=%v", j.Status, e.alive(one.machine))
+	}
+}
+
+// The VM reports that its runner ended, but GitHub has not started the job it was made for:
+// another job had it, and its webhook is late or lost.
+func TestCallbackForAJobThatNeverRan(t *testing.T) {
+	e := newVMEnv(t, core.ReuseSameOrgHourly, false)
+	vm := e.queueBooted(1)
+	e.gh.mu.Lock()
+	e.gh.statuses = map[int64]string{1: "queued"}
+	e.gh.mu.Unlock()
+	e.callback(vm)
+	j := e.job(1)
+	if j.Status.IsTerminal() || j.MachineID == "" || j.MachineID == vm.machine {
+		t.Fatalf("job 1 = %s on %q, want a new runner", j.Status, j.MachineID)
+	}
+	if e.alive(vm.machine) {
+		t.Fatal("VM kept after a job nobody knows")
+	}
+}
+
+// The token a runner was started with is not taken back, but it stops writing once GitHub
+// gives the runner to a job that may only read the cache.
+func TestCacheTokenOfATakenRunnerOnlyReads(t *testing.T) {
+	e := newVMEnv(t, core.ReuseSameOrgHourly, true)
+	e.gh.origins[9] = forkOrigin
+	e.queueBooted(9)
+	vm := e.queueBooted(1)
+	reserve := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/_apis/artifactcache/caches", strings.NewReader(`{"key":"k`+strconv.Itoa(len(e.gh.names))+`","version":"v","cacheSize":1}`))
+		req.Header.Set("Authorization", "Bearer "+vm.cacheToken)
+		rec := httptest.NewRecorder()
+		e.cache.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := reserve(); code != http.StatusCreated {
+		t.Fatalf("a trusted job's token: %d", code)
+	}
+	e.event("in_progress", 9, vm.runner)
+	if code := reserve(); code != http.StatusForbidden {
+		t.Fatalf("the same token in a fork's hands: %d", code)
+	}
+}

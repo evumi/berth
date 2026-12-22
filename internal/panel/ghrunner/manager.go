@@ -29,6 +29,7 @@ import (
 const (
 	defaultMaxConcurrentPerStaticNode = 4
 	defaultJobTimeoutMinutes          = 60
+	maxJobTimeoutMinutes              = 360
 )
 
 // GitHubClient is the subset of *github.App used to mint ephemeral JIT configs and reconcile jobs.
@@ -196,8 +197,8 @@ func validateProfile(p *core.RunnerProfile) error {
 	if p.TimeoutMinutes <= 0 {
 		p.TimeoutMinutes = defaultJobTimeoutMinutes
 	}
-	if p.TimeoutMinutes > 360 {
-		p.TimeoutMinutes = 360
+	if p.TimeoutMinutes > maxJobTimeoutMinutes {
+		p.TimeoutMinutes = maxJobTimeoutMinutes
 	}
 	return nil
 }
@@ -560,7 +561,7 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 		return err == nil, err
 	}
 
-	cacheURL, cacheTok := m.mintCacheCredentials(profile, job)
+	cacheURL, cacheTok := m.mintCacheCredentials(profile, job, lease.ID)
 	cmd := &agentpb.PanelMessage{
 		RequestId: ids.New("cmd"),
 		Cmd: &agentpb.PanelMessage_RunEphemeralRunner{
@@ -619,6 +620,9 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 				outcome = "failed"
 			}
 		}
+		if outcome == "completed" && m.giveBack(runCtx, orgID, leaseID) {
+			return
+		}
 		// GitHub may have given this container to another job meanwhile: finish whichever
 		// job holds the lease now.
 		cur, err := m.finish(runCtx, orgID, upd, func() (*core.RunnerJob, error) {
@@ -640,9 +644,9 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 }
 
 func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
-	m.verifyBeforeFollow(ctx, orgID, ev)
+	unrecorded := m.verifyBeforeFollow(ctx, orgID, ev)
 	m.schedMu.Lock()
-	after, err := m.followLocked(ctx, orgID, ev)
+	after, err := m.followLocked(ctx, orgID, ev, unrecorded)
 	if err == nil {
 		var job *core.RunnerJob
 		job, err = m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
@@ -665,11 +669,11 @@ func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.W
 }
 
 func (m *Manager) onJobCompleted(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
-	m.verifyBeforeFollow(ctx, orgID, ev)
+	unrecorded := m.verifyBeforeFollow(ctx, orgID, ev)
 	var after runnerCleanup
 	err := m.finishJob(ctx, orgID, ev.Conclusion, func() (*core.RunnerJob, error) {
 		var err error
-		if after, err = m.followLocked(ctx, orgID, ev); err != nil {
+		if after, err = m.followLocked(ctx, orgID, ev, unrecorded); err != nil {
 			return nil, err
 		}
 		return m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
@@ -877,6 +881,11 @@ func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID
 	} else if strings.EqualFold(status, "cancelled") {
 		conclusion = "cancelled"
 	}
+	if conclusion == "success" {
+		if lease, err := m.st.System().MachineLease(ctx, on.LeaseID); err == nil && lease.ConsumerRef == jobID && m.giveBack(ctx, orgID, lease.ID) {
+			return nil
+		}
+	}
 	return m.finishJob(ctx, orgID, conclusion, func() (*core.RunnerJob, error) {
 		job, err := m.st.Org(orgID).RunnerJob(ctx, on.ID)
 		if err != nil || job.MachineID != inst.ID {
@@ -912,7 +921,7 @@ func (m *Manager) prepareStandalonePayload(ctx context.Context, job *core.Runner
 	if prof != nil && prof.TimeoutMinutes > 0 {
 		timeoutSec = prof.TimeoutMinutes * 60
 	}
-	cacheURL, cacheTok := m.mintCacheCredentials(prof, job)
+	cacheURL, cacheTok := m.mintCacheCredentials(prof, job, lease.ID)
 	return &machines.StandaloneJobPayload{
 		// The VM sends this back with its report; it stands for the runner it was given.
 		JobID:            lease.ConsumerRef,
@@ -942,7 +951,7 @@ func (m *Manager) startOnVM(ctx context.Context, job *core.RunnerJob) error {
 	})
 }
 
-func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.RunnerJob) (string, string) {
+func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.RunnerJob, leaseID string) (string, string) {
 	if m.cache == nil || profile == nil || !profile.CacheEnabled || m.panelURL == nil {
 		return "", ""
 	}
@@ -951,8 +960,8 @@ func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.Ru
 		return "", ""
 	}
 	readOnly := !trustedJob(job)
-	ttl := time.Duration(max(profile.TimeoutMinutes, defaultJobTimeoutMinutes)+15) * time.Minute
-	tok := m.cache.MintToken(job.OrgID, job.GitHubRepoID, readOnly, m.now().Add(ttl))
+	ttl := time.Duration(max(profile.TimeoutMinutes, defaultJobTimeoutMinutes))*time.Minute + runnerTokenSlack
+	tok := m.cache.MintRunnerToken(job.OrgID, job.GitHubRepoID, leaseID, readOnly, m.now().Add(ttl))
 	return base + "/api/v1/internal/runner/cache/", tok
 }
 
@@ -980,12 +989,22 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 	for i := range active {
 		j := active[i]
 		if m.gh != nil {
-			det, err := m.gh.GetWorkflowJob(ctx, j.GitHubInstallationID, j.GitHubRepoID, j.GitHubJobID)
-			if err == nil && strings.EqualFold(det.Status, "completed") {
-				_ = m.finishJob(ctx, j.OrgID, det.Conclusion, func() (*core.RunnerJob, error) {
-					return m.st.Org(j.OrgID).RunnerJob(ctx, j.ID)
-				})
-				continue
+			// A missed webhook is replayed from what GitHub says now, the runner it used included.
+			if det, err := m.gh.GetWorkflowJob(ctx, j.GitHubInstallationID, j.GitHubRepoID, j.GitHubJobID); err == nil {
+				ev := github.WorkflowJobEvent{
+					InstallationID: j.GitHubInstallationID, RepoID: j.GitHubRepoID, RepoFullName: j.GitHubRepoFullName, IsPrivate: j.IsPrivate,
+					RunID: j.GitHubRunID, JobID: j.GitHubJobID, HeadSHA: j.HeadSHA, Labels: j.Labels, Conclusion: det.Conclusion, RunnerName: det.RunnerName,
+				}
+				if strings.EqualFold(det.Status, "completed") {
+					ev.Action = "completed"
+					_ = m.onJobCompleted(ctx, j.OrgID, ev)
+					continue
+				}
+				if lease, ours := runnerLease(det.RunnerName); ours && lease != j.LeaseID {
+					ev.Action = "in_progress"
+					_ = m.onJobInProgress(ctx, j.OrgID, ev)
+					continue
+				}
 			}
 		}
 		if unplaced(&j) {

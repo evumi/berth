@@ -2,6 +2,7 @@ package ghrunner
 
 import (
 	"context"
+	"errors"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/github"
@@ -67,18 +68,42 @@ func (m *Manager) verifyOrigin(ctx context.Context, profile *core.RunnerProfile,
 }
 
 // verifyBeforeFollow settles the origin of a held job that GitHub has started on one of
-// our runners, so that it is not stopped for a lookup that failed earlier.
-func (m *Manager) verifyBeforeFollow(ctx context.Context, orgID string, ev github.WorkflowJobEvent) {
+// our runners, so that it is not stopped for a lookup that failed earlier. For a job without a
+// record, whose "queued" webhook was missed, it reports whether that webhook would have let it
+// run.
+func (m *Manager) verifyBeforeFollow(ctx context.Context, orgID string, ev github.WorkflowJobEvent) (unrecorded bool) {
 	if _, ours := runnerLease(ev.RunnerName); !ours || m.gh == nil {
-		return
+		return false
 	}
 	job, err := m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
+	if errors.Is(err, core.ErrNotFound) {
+		return m.wouldRun(ctx, orgID, ev)
+	}
 	if err != nil || job.Error != originUnverified {
-		return
+		return false
 	}
 	if profile, err := m.st.Org(orgID).RunnerProfile(ctx, job.ProfileID); err == nil {
 		m.verifyOrigin(ctx, profile, job, true)
 	}
+	return false
+}
+
+// wouldRun applies the rules for a new job. One no profile asks for (GitHub only needs the
+// runner to have the job's labels) must come from the repository itself.
+func (m *Manager) wouldRun(ctx context.Context, orgID string, ev github.WorkflowJobEvent) bool {
+	origin, err := m.runOrigin(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
+	if err != nil {
+		return false
+	}
+	profiles, err := m.st.Org(orgID).ListRunnerProfiles(ctx)
+	if err != nil {
+		return false
+	}
+	profile := matchBestProfile(profiles, ev.Labels)
+	if profile == nil {
+		return ev.IsPrivate && !origin.IsFork && !origin.IsPR
+	}
+	return rejection(profile, ev.IsPrivate, origin.IsFork) == ""
 }
 
 // mayRun reports whether job is allowed on a runner. A job of unknown origin is allowed
