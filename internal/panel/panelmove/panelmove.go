@@ -712,16 +712,17 @@ func (m *Manager) cancel(ctx context.Context) error {
 	if err := m.restoreHeadscale(ctx, s, removed); err != nil {
 		return err
 	}
-	var first error
-	if cur, err := m.cfg.Endpoints.AgentEndpoints(ctx); err == nil && (slices.Contains(cur, s.GRPCEndpoint) || slices.Contains(cur, s.GRPCPublicEndpoint)) {
-		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, without(without(cur, s.GRPCEndpoint, s.PreviousEndpoints), s.GRPCPublicEndpoint, s.PreviousEndpoints)); err != nil {
-			first = err
-		}
+	// A list that cannot be read is a failure too: the move is the only record of what to undo.
+	cur, first := m.cfg.Endpoints.AgentEndpoints(ctx)
+	if first == nil && (slices.Contains(cur, s.GRPCEndpoint) || slices.Contains(cur, s.GRPCPublicEndpoint)) {
+		_, first = m.cfg.Endpoints.SetAgentEndpoints(ctx, without(without(cur, s.GRPCEndpoint, s.PreviousEndpoints), s.GRPCPublicEndpoint, s.PreviousEndpoints))
 	}
-	if cur, err := m.cfg.Backends.PanelBackends(ctx); err == nil && slices.Contains(cur, s.HTTPBackend) {
-		if _, err := m.cfg.Backends.SetPanelBackends(ctx, without(cur, s.HTTPBackend, s.PreviousBackends)); err != nil && first == nil {
-			first = err
-		}
+	cur, err = m.cfg.Backends.PanelBackends(ctx)
+	if err == nil && slices.Contains(cur, s.HTTPBackend) {
+		_, err = m.cfg.Backends.SetPanelBackends(ctx, without(cur, s.HTTPBackend, s.PreviousBackends))
+	}
+	if first == nil {
+		first = err
 	}
 	if first != nil {
 		return fmt.Errorf("restore the address lists: %w", first)
@@ -972,8 +973,8 @@ func (m *Manager) Complete(ctx context.Context) error {
 		return fmt.Errorf("the panel move has not been promoted on this panel: %w", core.ErrConflict)
 	}
 	// Before the state goes: it is the only record of where the old panel was.
-	if err := m.retireSource(ctx, s); err != nil && m.cfg.Log != nil {
-		m.cfg.Log("panel move: retire the old panel's agent addresses", err)
+	if err := m.retireSource(ctx, s); err != nil {
+		return fmt.Errorf("retire the old panel's agent addresses: %w", err)
 	}
 	return m.cfg.Settings.DeleteSystemSetting(ctx, SettingKey)
 }
