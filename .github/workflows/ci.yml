@@ -155,7 +155,8 @@ jobs:
           node --test scripts/pack-assets.test.mjs
       - name: Build production web bundle
         working-directory: web
-        run: pnpm build
+        # The first-load budget is measured on the build, so it cannot run with the unit tests.
+        run: pnpm build && node --test scripts/first-load.test.mjs
 
   cli:
     name: CLI (race, vet, build)

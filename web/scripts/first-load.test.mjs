@@ -12,8 +12,8 @@ const shellPath = join(root, '_shell.html')
 const skip = existsSync(shellPath) ? false : 'no build in web/dist/client: run `pnpm build` to check the first load'
 
 // Gzip bytes of the static graph plus the largest catalog, about 15% over what it was when the
-// budget was last set (522 KB). Raise it only for something the first page really needs.
-const BUDGET_KB = 600
+// budget was last set (433 KB). Raise it only for something the first page really needs.
+const BUDGET_KB = 500
 
 const read = (file) => readFileSync(join(root, file))
 const gzipKB = (file) => gzipSync(read(file), { level: 9 }).length / 1024

@@ -143,6 +143,24 @@ function diffsWithoutShiki(): Plugin {
   }
 }
 
+// A feature's texts keep their four languages side by side in one file, and each catalog
+// (src/i18n/zh.ts, ...) takes its own from it. As one module that file would sit in a chunk every
+// catalog loads, all four languages of it; a copy per catalog is tree-shaken to what it uses.
+function textsPerCatalog(): Plugin {
+  const catalog = /\/src\/i18n\/(zh|en|ja|es)\.ts$/
+  return {
+    name: 'berth:texts-per-catalog',
+    apply: 'build',
+    enforce: 'pre',
+    async resolveId(source, importer, options) {
+      const lang = importer && catalog.exec(importer.replace(/\\/g, '/'))?.[1]
+      if (!lang || !source.startsWith('./')) return null
+      const module = await this.resolve(source, importer, { ...options, skipSelf: true })
+      return module && !module.external ? `${module.id}?catalog=${lang}` : null
+    },
+  }
+}
+
 // The panel serves the built SPA itself, so the build only needs the static shell + assets
 // (dist/client). Nothing from dist/server is used at runtime.
 export default defineConfig({
@@ -203,6 +221,7 @@ export default defineConfig({
     formatterAssetsPlugin(),
     diffsStyleNonce(),
     diffsWithoutShiki(),
+    textsPerCatalog(),
     tanstackStart({
       spa: { enabled: true },
     }),

@@ -168,7 +168,7 @@ jobs:
         make docs-data
     - name: Install, check, test and build the web UI
       working-directory: web
-      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build
+      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build && node --test scripts/first-load.test.mjs
     - name: Embed the validated web UI
       run: |
         mkdir -p internal/panel/webui/dist
@@ -290,7 +290,7 @@ jobs:
       working-directory: web
       env:
         BERTH_RELEASE_VERSION: "${{ env.RELEASE_TAG }}"
-      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build
+      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build && node --test scripts/first-load.test.mjs
     - name: Embed the validated web UI
       run: |-
         mkdir -p internal/panel/webui/dist
