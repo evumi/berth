@@ -42,7 +42,7 @@ func TestTCPClientThatNeverReadsReleasesItsSlot(t *testing.T) {
 	tcpWriteTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { tcpWriteTimeout = old })
 	up := bigTCPUpstream(t)
-	port := loopbackPort(t)
+	port := freePort(t)
 	gw := netip.MustParseAddr("127.0.0.1")
 	s := New(Config{Port: port, Log: quietLog(), ForwardTimeout: 2 * time.Second, Upstreams: func() []string { return []string{up} }})
 	defer s.Close()

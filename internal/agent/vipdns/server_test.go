@@ -1,19 +1,21 @@
 package vipdns
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 )
 
-// freePort finds a port that is free for UDP and TCP on both 127.0.0.1 and 127.0.0.2.
+// freePort is a port free for UDP and TCP on 127.0.0.1.
 func freePort(t *testing.T) int {
 	t.Helper()
 	for range 50 {
@@ -23,28 +25,40 @@ func freePort(t *testing.T) int {
 		}
 		port := pc.LocalAddr().(*net.UDPAddr).Port
 		pc.Close()
-		ok := true
-		for _, h := range []string{"127.0.0.1", "127.0.0.2"} {
-			addr := net.JoinHostPort(h, strconv.Itoa(port))
-			p, err := net.ListenPacket("udp4", addr)
-			if err != nil {
-				ok = false
-				break
-			}
-			p.Close()
-			l, err := net.Listen("tcp4", addr)
-			if err != nil {
-				ok = false
-				break
-			}
+		l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err == nil {
 			l.Close()
-		}
-		if ok {
 			return port
 		}
 	}
 	t.Fatal("no free port")
 	return 0
+}
+
+// A second bridge needs another IPv4 socket pair. Where 127.0.0.2 is not
+// configured, give Apply an existing listener on a second port of 127.0.0.1.
+func secondGateway(t *testing.T, s *Server) string {
+	t.Helper()
+	ap := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), uint16(s.cfg.Port))
+	probe, err := net.ListenPacket("udp4", "127.0.0.2:0")
+	if err == nil {
+		probe.Close()
+		return ap.String()
+	}
+	if !errors.Is(err, syscall.EADDRNOTAVAIL) {
+		t.Fatal(err)
+	}
+	port := freePort(t)
+	for port == s.cfg.Port {
+		port = freePort(t)
+	}
+	local := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
+	l, err := s.open(local, "", "pending", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.listeners[ap] = l
+	return local.String()
 }
 
 // fakeUpstream runs a miekg/dns server on UDP and TCP at the same loopback port.
@@ -119,6 +133,7 @@ func TestServer(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = s.Close() })
 
+	srvB := secondGateway(t, s)
 	vip1 := netip.MustParseAddr("10.200.0.1")
 	vip2 := netip.MustParseAddr("10.200.0.2")
 	err := s.Apply(map[string]Network{
@@ -132,7 +147,6 @@ func TestServer(t *testing.T) {
 	}
 
 	srvA := "127.0.0.1:" + strconv.Itoa(port)
-	srvB := "127.0.0.2:" + strconv.Itoa(port)
 
 	tests := []struct {
 		name      string
@@ -259,23 +273,24 @@ func TestServer(t *testing.T) {
 
 func TestApplyReportsFailedListener(t *testing.T) {
 	port := freePort(t)
-	busy, err := net.ListenPacket("udp4", "127.0.0.2:"+strconv.Itoa(port))
+	busy, err := net.ListenPacket("udp4", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer busy.Close()
 	s := New(Config{Port: port, Log: quietLog()})
 	defer s.Close()
+	healthy := secondGateway(t, s)
 	err = s.Apply(map[string]Network{
-		"ok":   {Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, Names: map[string]netip.Addr{"x": netip.MustParseAddr("10.0.0.1")}},
-		"busy": {Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
+		"ok":   {Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}, Names: map[string]netip.Addr{"x": netip.MustParseAddr("10.0.0.1")}},
+		"busy": {Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
 	})
-	if err == nil {
-		t.Fatal("want error for busy listener")
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("want error for busy listener, got %v", err)
 	}
 	q := new(dns.Msg)
 	q.SetQuestion("x.", dns.TypeA)
-	r, _, err := (&dns.Client{Timeout: 2 * time.Second}).Exchange(q, "127.0.0.1:"+strconv.Itoa(port))
+	r, _, err := (&dns.Client{Timeout: 2 * time.Second}).Exchange(q, healthy)
 	if err != nil || len(r.Answer) != 1 {
 		t.Fatalf("healthy listener not serving: %v %v", r, err)
 	}
@@ -374,10 +389,11 @@ func TestOnlyPlainQueriesRelayed(t *testing.T) {
 // One environment flooding its gateway uses its own forward slots, not the shared pool: another
 // environment's queries are still relayed.
 func TestForwardSlotsPerNetwork(t *testing.T) {
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
-	defer close(release)
 	up := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		if r.Question[0].Name == "slow." {
+			started <- struct{}{}
 			<-release
 		}
 		m := new(dns.Msg)
@@ -388,6 +404,9 @@ func TestForwardSlotsPerNetwork(t *testing.T) {
 	s := New(Config{Port: port, Upstreams: func() []string { return []string{up} }, Log: quietLog(), ForwardTimeout: 5 * time.Second,
 		MaxInflight: 8, MaxInflightPerNetwork: 2})
 	defer s.Close()
+	defer close(release)
+	srvA := "127.0.0.1:" + strconv.Itoa(port)
+	srvB := secondGateway(t, s)
 	if err := s.Apply(map[string]Network{
 		"a": {Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
 		"b": {Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
@@ -397,20 +416,26 @@ func TestForwardSlotsPerNetwork(t *testing.T) {
 	ask := func(gw, name string) *dns.Msg {
 		q := new(dns.Msg)
 		q.SetQuestion(name, dns.TypeA)
-		r, _, err := (&dns.Client{Timeout: 3 * time.Second}).Exchange(q, gw+":"+strconv.Itoa(port))
+		r, _, err := (&dns.Client{Timeout: 3 * time.Second}).Exchange(q, gw)
 		if err != nil {
 			return nil
 		}
 		return r
 	}
 	for range 2 {
-		go ask("127.0.0.1", "slow.")
+		go ask(srvA, "slow.")
 	}
-	time.Sleep(200 * time.Millisecond)
-	if r := ask("127.0.0.1", "fast."); r == nil || r.Rcode != dns.RcodeServerFailure {
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("upstream did not receive both queries")
+		}
+	}
+	if r := ask(srvA, "fast."); r == nil || r.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("network a over its limit: %v", r)
 	}
-	if r := ask("127.0.0.2", "fast."); r == nil || r.Rcode != dns.RcodeSuccess {
+	if r := ask(srvB, "fast."); r == nil || r.Rcode != dns.RcodeSuccess {
 		t.Fatalf("network b starved by network a: %v", r)
 	}
 }

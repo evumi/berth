@@ -398,7 +398,7 @@ func newMembersKVServer(t *testing.T) (*Server, int, int) {
 	t.Helper()
 	port, kvPort := freePort(t), freePort(t)
 	d := &fakeDocker{nets: map[string]Net{
-		"berth-enva": {Name: "berth-enva", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
+		"berth-enva": {Name: "berth-enva", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
 	}}
 	s := New(Config{Port: port, KVPort: kvPort, Docker: d, NodeID: "node1", RedisTiming: fastProbes})
 	t.Cleanup(s.Close)
@@ -419,7 +419,7 @@ func TestKVMembersFollowMaster(t *testing.T) {
 	waitMaster(t, s, kvTrackerKey("enva"), ra.addr())
 	httpGet := func() string {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodGet, "http://"+net.JoinHostPort("127.0.0.2", strconv.Itoa(port))+"/v1/kv/k", nil)
+		req, _ := http.NewRequest(http.MethodGet, "http://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(port))+"/v1/kv/k", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		res, err := http.DefaultClient.Do(req)
 		must(t, err)
@@ -430,7 +430,7 @@ func TestKVMembersFollowMaster(t *testing.T) {
 		}
 		return string(b)
 	}
-	c, r, err := redisDial(t, "127.0.0.2", kvPort)
+	c, r, err := redisDial(t, "127.0.0.1", kvPort)
 	must(t, err)
 	if l, _ := redisCmd(c, r, "AUTH env-enva pa"); l != "+OK" {
 		t.Fatalf("auth %q", l)
@@ -446,7 +446,7 @@ func TestKVMembersFollowMaster(t *testing.T) {
 	rb.role.Store("master")
 	waitClosed(t, c, r, "the demoted master's KV session")
 	waitMaster(t, s, kvTrackerKey("enva"), rb.addr())
-	c2, r2, err := redisDial(t, "127.0.0.2", kvPort)
+	c2, r2, err := redisDial(t, "127.0.0.1", kvPort)
 	must(t, err)
 	if l, _ := redisCmd(c2, r2, "AUTH env-enva pa"); l != "+OK" {
 		t.Fatalf("auth %q", l)

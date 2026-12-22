@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,6 +37,9 @@ func TestExternalPortGuardOwnPorts(t *testing.T) {
 // A port a host process listens on (any address, here loopback) is refused: Docker's wildcard
 // bind would take it over.
 func TestExternalPortGuardHostListener(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the live socket table is read from Linux /proc/net/tcp")
+	}
 	var l net.Listener
 	var err error
 	for p := 26100; p < 26200 && l == nil; p++ { // outside the ephemeral range, as external ports are

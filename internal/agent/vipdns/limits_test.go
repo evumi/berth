@@ -40,7 +40,7 @@ func blockingUpstream(t *testing.T, release <-chan struct{}) string {
 func TestForwardPoolGrowsWithTheNetworks(t *testing.T) {
 	release := make(chan struct{})
 	up := blockingUpstream(t, release)
-	s := New(Config{Port: loopbackPort(t), Log: quietLog(), ForwardTimeout: 10 * time.Second, Upstreams: func() []string { return []string{up} }})
+	s := New(Config{Port: freePort(t), Log: quietLog(), ForwardTimeout: 10 * time.Second, Upstreams: func() []string { return []string{up} }})
 	defer s.Close()
 	nets := map[string]Network{}
 	for i := range 9 {
@@ -83,7 +83,7 @@ func TestForwardPoolGrowsWithTheNetworks(t *testing.T) {
 	if got := s.limit.Load(); got != defaultInflight {
 		t.Fatalf("limit after the networks went = %d, want %d", got, defaultInflight)
 	}
-	fixed := New(Config{Port: loopbackPort(t), Log: quietLog(), MaxInflight: 3})
+	fixed := New(Config{Port: freePort(t), Log: quietLog(), MaxInflight: 3})
 	defer fixed.Close()
 	if err := fixed.Apply(nets); err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestForwardPoolGrowsWithTheNetworks(t *testing.T) {
 }
 
 func TestForwardPoolIsBounded(t *testing.T) {
-	s := New(Config{Port: loopbackPort(t), Log: quietLog()})
+	s := New(Config{Port: freePort(t), Log: quietLog()})
 	defer s.Close()
 	nets := map[string]Network{}
 	for i := range 500 {

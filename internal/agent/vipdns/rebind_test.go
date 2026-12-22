@@ -1,9 +1,7 @@
 package vipdns
 
 import (
-	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -11,26 +9,6 @@ import (
 
 	"github.com/miekg/dns"
 )
-
-// loopbackPort is a port free for UDP and TCP on 127.0.0.1.
-func loopbackPort(t *testing.T) int {
-	t.Helper()
-	for range 50 {
-		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := pc.LocalAddr().(*net.UDPAddr).Port
-		pc.Close()
-		l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-		if err == nil {
-			l.Close()
-			return port
-		}
-	}
-	t.Fatal("no free port")
-	return 0
-}
 
 // fakeKernel stands in for SO_BINDTODEVICE: interface indexes by name, and the index each
 // socket was bound to, so that a bridge recreated under its name can be simulated anywhere.
@@ -111,7 +89,7 @@ func (k *fakeKernel) boundTo(t *testing.T, s *Server, ap netip.AddrPort) (udp, t
 // to the new one, in place.
 func TestApplyRebindsListenerToARecreatedBridge(t *testing.T) {
 	k := installFakeKernel(t, map[string]int{"br-env": 5})
-	port := loopbackPort(t)
+	port := freePort(t)
 	gw := netip.MustParseAddr("127.0.0.1")
 	ap := netip.AddrPortFrom(gw, uint16(port))
 	s := New(Config{Port: port, Log: quietLog()})
@@ -169,7 +147,7 @@ func TestApplyRebindsListenerToARecreatedBridge(t *testing.T) {
 func TestApplyRebindsWhenTheBindingCannotBeRead(t *testing.T) {
 	k := installFakeKernel(t, map[string]int{"br-env": 5})
 	socketIfIndex = func(syscall.RawConn) (int, error) { return 0, syscall.ENOPROTOOPT }
-	port := loopbackPort(t)
+	port := freePort(t)
 	gw := netip.MustParseAddr("127.0.0.1")
 	ap := netip.AddrPortFrom(gw, uint16(port))
 	s := New(Config{Port: port, Log: quietLog()})

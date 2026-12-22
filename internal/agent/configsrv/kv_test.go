@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,35 +145,31 @@ func kvEnv(env, tok string, kv *agentpb.EnvKV) *agentpb.EnvConfig {
 	return e
 }
 
-func newKVServer(t *testing.T) (*Server, int, int) {
+func newKVServer(t *testing.T) (*Server, string, string) {
 	t.Helper()
 	port, kvPort := freePort(t), freePort(t)
-	d := &fakeDocker{nets: map[string]Net{
-		"berth-enva": {Name: "berth-enva", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
-		"berth-envb": {Name: "berth-envb", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.3")}},
-		"berth-envc": {Name: "berth-envc", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.4")}},
-	}}
+	d, gwA, gwB := twoBridges(t, "enva", "envb")
 	s := New(Config{Port: port, KVPort: kvPort, Docker: d})
 	t.Cleanup(s.Close)
 	must(t, s.Reconcile(context.Background()))
-	return s, port, kvPort
+	return s, gwA, gwB
 }
 
 func TestKVProxy(t *testing.T) {
 	ctx := context.Background()
 	vk := newFakeValkey(t, map[string][2]string{"env-enva": {"pa", "e:enva:"}, "env-envb": {"pb", "e:envb:"}})
-	s, _, kvPort := newKVServer(t)
-	if got := s.KVURL("berth-enva"); got != "127.0.0.2:"+strconv.Itoa(kvPort) {
+	s, gwA, gwB := newKVServer(t)
+	kvPort := s.cfg.KVPort
+	if got := s.KVURL("berth-enva"); got != net.JoinHostPort(gwA, strconv.Itoa(kvPort)) {
 		t.Fatalf("KVURL %q", got)
 	}
 	if s.Status().GetKvPort() != int32(kvPort) {
 		t.Fatal("Hello does not report the KV port")
 	}
 	ta, _ := configdoc.NewToken()
-	tc, _ := configdoc.NewToken()
+	tb, _ := configdoc.NewToken()
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{
 		kvEnv("enva", ta, &agentpb.EnvKV{Backend: vk.addr(), User: "env-enva", Password: "pa", Prefix: "e:enva:"}),
-		kvEnv("envc", tc, nil), // kv off for its project
 	}}))
 	dial := func(gw string) net.Conn {
 		t.Helper()
@@ -191,22 +186,24 @@ func TestKVProxy(t *testing.T) {
 		}
 		return bufio.NewReader(c).ReadString('\n')
 	}
-	c := dial("127.0.0.2")
+	c := dial(gwA)
 	if l, err := roundTrip(c, "PING"); err != nil || l != "+PONG\r\n" {
 		t.Fatalf("through the proxy: %q %v", l, err)
 	}
 	// Environments without kv (or not cached at all) get their connection closed.
-	for _, gw := range []string{"127.0.0.4", "127.0.0.3"} {
-		if l, err := roundTrip(dial(gw), "PING"); err == nil {
-			t.Fatalf("%s: proxied without kv: %q", gw, l)
-		}
+	if l, err := roundTrip(dial(gwB), "PING"); err == nil {
+		t.Fatalf("proxied without cached config: %q", l)
+	}
+	must(t, s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{kvEnv("envb", tb, nil)}}))
+	if l, err := roundTrip(dial(gwB), "PING"); err == nil {
+		t.Fatalf("proxied without kv: %q", l)
 	}
 	// Turning kv off (or a new backend) closes the proxied connections of the environment.
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{kvEnv("enva", ta, nil)}}))
 	if l, err := roundTrip(c, "PING"); err == nil {
 		t.Fatalf("connection survived kv off: %q", l)
 	}
-	if l, err := roundTrip(dial("127.0.0.2"), "PING"); err == nil {
+	if l, err := roundTrip(dial(gwA), "PING"); err == nil {
 		t.Fatalf("new connection after kv off: %q", l)
 	}
 }
@@ -235,14 +232,13 @@ func TestKVEntryValidation(t *testing.T) {
 func TestKVHTTP(t *testing.T) {
 	ctx := context.Background()
 	vk := newFakeValkey(t, map[string][2]string{"env-enva": {"pa", "e:enva:"}, "env-envb": {"pb", "e:envb:"}})
-	s, port, _ := newKVServer(t)
+	s, gwA, gwB := newKVServer(t)
+	port := s.cfg.Port
 	ta, _ := configdoc.NewToken()
 	tb, _ := configdoc.NewToken()
-	tc, _ := configdoc.NewToken()
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{
 		kvEnv("enva", ta, &agentpb.EnvKV{Backend: vk.addr(), User: "env-enva", Password: "pa", Prefix: "e:enva:"}),
 		kvEnv("envb", tb, &agentpb.EnvKV{User: "env-envb", Password: "pb", Prefix: "e:envb:"}), // Valkey not running yet
-		kvEnv("envc", tc, nil),
 	}}))
 	do := func(method, gw, tok, path, body string) (int, string) {
 		t.Helper()
@@ -256,41 +252,42 @@ func TestKVHTTP(t *testing.T) {
 		b, _ := io.ReadAll(res.Body)
 		return res.StatusCode, string(b)
 	}
-	if c, b := do("PUT", "127.0.0.2", ta, "/v1/kv/user/1?ttl=60", "hello"); c != 204 {
+	if c, b := do("PUT", gwA, ta, "/v1/kv/user/1?ttl=60", "hello"); c != 204 {
 		t.Fatalf("put: %d %s", c, b)
 	}
-	if c, b := do("GET", "127.0.0.2", ta, "/v1/kv/user/1", ""); c != 200 || b != "hello" {
+	if c, b := do("GET", gwA, ta, "/v1/kv/user/1", ""); c != 200 || b != "hello" {
 		t.Fatalf("get: %d %s", c, b)
 	}
-	if c, _ := do("GET", "127.0.0.2", ta, "/v1/kv/nope", ""); c != 404 {
+	if c, _ := do("GET", gwA, ta, "/v1/kv/nope", ""); c != 404 {
 		t.Fatalf("missing key: %d", c)
 	}
-	if c, b := do("PUT", "127.0.0.2", ta, "/v1/kv/k", "full"); c != 507 || !strings.Contains(b, "kv_full") {
+	if c, b := do("PUT", gwA, ta, "/v1/kv/k", "full"); c != 507 || !strings.Contains(b, "kv_full") {
 		t.Fatalf("OOM: %d %s", c, b)
 	}
-	if c, _ := do("PUT", "127.0.0.2", ta, "/v1/kv/k?ttl=0", "x"); c != 400 {
+	if c, _ := do("PUT", gwA, ta, "/v1/kv/k?ttl=0", "x"); c != 400 {
 		t.Fatalf("bad ttl: %d", c)
 	}
 	// Another environment's token on A's bridge, and A's token on B's: refused.
-	if c, _ := do("GET", "127.0.0.2", tb, "/v1/kv/user/1", ""); c != 401 {
+	if c, _ := do("GET", gwA, tb, "/v1/kv/user/1", ""); c != 401 {
 		t.Fatalf("B's token on A: %d", c)
 	}
-	if c, _ := do("GET", "127.0.0.3", ta, "/v1/kv/user/1", ""); c != 401 {
+	if c, _ := do("GET", gwB, ta, "/v1/kv/user/1", ""); c != 401 {
 		t.Fatalf("A's token on B: %d", c)
 	}
-	if c, _ := do("GET", "127.0.0.3", tb, "/v1/kv/user/1", ""); c != 503 {
+	if c, _ := do("GET", gwB, tb, "/v1/kv/user/1", ""); c != 503 {
 		t.Fatalf("B before its Valkey runs: %d", c)
 	}
-	if c, b := do("GET", "127.0.0.4", tc, "/v1/kv/user/1", ""); c != 404 || !strings.Contains(b, "capability_disabled") {
+	must(t, s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{kvEnv("envb", tb, nil)}}))
+	if c, b := do("GET", gwB, tb, "/v1/kv/user/1", ""); c != 404 || !strings.Contains(b, "capability_disabled") {
 		t.Fatalf("kv off: %d %s", c, b)
 	}
-	if c, _ := do("DELETE", "127.0.0.2", ta, "/v1/kv/user/1", ""); c != 204 {
+	if c, _ := do("DELETE", gwA, ta, "/v1/kv/user/1", ""); c != 204 {
 		t.Fatalf("delete: %d", c)
 	}
-	if c, _ := do("POST", "127.0.0.2", ta, "/v1/kv/user/1", ""); c != 405 {
+	if c, _ := do("POST", gwA, ta, "/v1/kv/user/1", ""); c != 405 {
 		t.Fatalf("post: %d", c)
 	}
-	if c, _ := do("GET", "127.0.0.2", "", "/v1/kv/x", ""); c != 401 {
+	if c, _ := do("GET", gwA, "", "/v1/kv/x", ""); c != 401 {
 		t.Fatalf("no token: %d", c)
 	}
 	var sawSetEX bool

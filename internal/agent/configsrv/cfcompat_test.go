@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"net/netip"
 	"strings"
 	"testing"
 
@@ -17,29 +16,23 @@ import (
 func TestCloudflareCompatOnTheNode(t *testing.T) {
 	addr := testValkey(t)
 	ctx := context.Background()
-	enva, envb, envc := uniq("cfa"), uniq("cfb"), uniq("cfc")
+	enva, envb := uniq("cfa"), uniq("cfb")
 	port := freePort(t)
-	s := New(Config{Port: port, NodeID: "nod_test", Docker: &fakeDocker{nets: map[string]Net{
-		"berth-" + enva: {Name: "berth-" + enva, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
-		"berth-" + envb: {Name: "berth-" + envb, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.3")}},
-		"berth-" + envc: {Name: "berth-" + envc, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.4")}},
-	}}})
+	d, A, B := twoBridges(t, enva, envb)
+	s := New(Config{Port: port, NodeID: "nod_test", Docker: d})
 	t.Cleanup(s.Close)
 	must(t, s.Reconcile(ctx))
 	envUserFor(t, addr, enva)
 	envUserFor(t, addr, envb)
 	ta, _ := configdoc.NewToken()
 	tb, _ := configdoc.NewToken()
-	tc, _ := configdoc.NewToken()
 	jobs := &agentpb.QueueDef{Name: "jobs", Mode: "pull", MaxAttempts: 3, TimeoutSeconds: 30}
 	emails := &agentpb.QueueDef{Name: "emails", Mode: "push", ConsumerServiceId: "svc_x", Path: "/q", MaxBatchSize: 10, Concurrency: 2, MaxAttempts: 3, TimeoutSeconds: 5}
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{
 		qEnv(enva, ta, addr, true, false, jobs, emails),
 		qEnv(envb, tb, addr, true, false, jobs), // a preview: the same queue name, its own data
-		qEnv(envc, tc, addr, false, true),       // alarms only
 	}}))
 	c := qclient{t, port}
-	A, B, C := "127.0.0.2", "127.0.0.3", "127.0.0.4"
 	const p = "/client/v4/accounts/my-account/queues/"
 	type env struct {
 		Success bool `json:"success"`
@@ -110,6 +103,8 @@ func TestCloudflareCompatOnTheNode(t *testing.T) {
 		t.Fatalf("app API after ack: %d %s", code, body)
 	}
 
+	// Leave only alarms enabled on the preview.
+	must(t, s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{qEnv(envb, tb, addr, false, true)}}))
 	for _, tc := range []struct {
 		name, gw, tok, path string
 		status, code        int
@@ -120,7 +115,7 @@ func TestCloudflareCompatOnTheNode(t *testing.T) {
 		{"another project's id", A, ta, "/client/v4/accounts/prj_bbbbbbbbbbbbbbbbbbbb/queues/jobs/messages", 404, 7003},
 		{"unknown queue", A, ta, p + "nope/messages", 404, 10104},
 		{"the alarm queue", A, ta, p + "_alarms/messages", 404, 10104},
-		{"queues off", C, tc, p + "jobs/messages", 404, 10104},
+		{"queues off", B, tb, p + "jobs/messages", 404, 10104},
 	} {
 		code, e := do(tc.gw, tc.tok, tc.path, `{"body":1}`)
 		if code != tc.status || e.Success || len(e.Errors) != 1 || e.Errors[0].Code != tc.code {

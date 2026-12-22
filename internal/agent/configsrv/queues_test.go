@@ -101,29 +101,23 @@ func uniq(s string) string {
 func TestQueuesAppAPI(t *testing.T) {
 	addr := testValkey(t)
 	ctx := context.Background()
-	enva, envb, envc := uniq("qa"), uniq("qb"), uniq("qc")
+	enva, envb := uniq("qa"), uniq("qb")
 	port := freePort(t)
-	s := New(Config{Port: port, Docker: &fakeDocker{nets: map[string]Net{
-		"berth-" + enva: {Name: "berth-" + enva, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
-		"berth-" + envb: {Name: "berth-" + envb, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.3")}},
-		"berth-" + envc: {Name: "berth-" + envc, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.4")}},
-	}}})
+	d, A, B := twoBridges(t, enva, envb)
+	s := New(Config{Port: port, Docker: d})
 	t.Cleanup(s.Close)
 	must(t, s.Reconcile(ctx))
 	envUserFor(t, addr, enva)
 	envUserFor(t, addr, envb)
 	ta, _ := configdoc.NewToken()
 	tb, _ := configdoc.NewToken()
-	tc, _ := configdoc.NewToken()
 	jobs := &agentpb.QueueDef{Name: "jobs", Mode: "pull", MaxAttempts: 3, TimeoutSeconds: 30}
 	emails := &agentpb.QueueDef{Name: "emails", Mode: "push", ConsumerServiceId: "svc_x", Path: "/q", MaxBatchSize: 10, Concurrency: 2, MaxAttempts: 3, TimeoutSeconds: 5}
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{
 		qEnv(enva, ta, addr, true, true, jobs, emails),
 		qEnv(envb, tb, addr, true, false, jobs), // a preview: the same queue name, its own data
-		qEnv(envc, tc, "", false, false),
 	}}))
 	c := qclient{t, port}
-	A, B, C := "127.0.0.2", "127.0.0.3", "127.0.0.4"
 
 	code, body := c.do("POST", A, ta, "/v1/queues/jobs/messages", `{"body":{"n":1},"dedup_id":"one"}`)
 	if code != 201 || !strings.Contains(body, `"deduplicated":false`) {
@@ -190,11 +184,12 @@ func TestQueuesAppAPI(t *testing.T) {
 			t.Errorf("%s %s: %d %s", tc.method, tc.path, code, body)
 		}
 	}
-	if code, body = c.do("POST", C, tc, "/v1/queues/jobs/messages", `{"body":1}`); code != 404 || !strings.Contains(body, "capability_disabled") {
-		t.Fatalf("queues off: %d %s", code, body)
-	}
 	if code, body = c.do("PUT", B, tb, "/v1/alarms/x", `{"scheduled_time":1}`); code != 404 || !strings.Contains(body, "capability_disabled") {
 		t.Fatalf("alarms off: %d %s", code, body)
+	}
+	must(t, s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{qEnv(envb, tb, "", false, false)}}))
+	if code, body = c.do("POST", B, tb, "/v1/queues/jobs/messages", `{"body":1}`); code != 404 || !strings.Contains(body, "capability_disabled") {
+		t.Fatalf("queues off: %d %s", code, body)
 	}
 
 	// Alarms: set, move (replace), read, delete.
@@ -287,7 +282,7 @@ func TestDispatcher(t *testing.T) {
 	ctx := t.Context()
 	env := uniq("qd")
 	port := freePort(t)
-	d := &fakeDocker{nets: map[string]Net{"berth-" + env: {Name: "berth-" + env, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}}}}
+	d := &fakeDocker{nets: map[string]Net{"berth-" + env: {Name: "berth-" + env, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}}
 	envUserFor(t, addr, env)
 	cons := newConsumer(t, "bsk_secret-"+env)
 	var clock atomic.Int64
@@ -320,7 +315,7 @@ func TestDispatcher(t *testing.T) {
 	ex := envExec{s, s.envs[env].q}
 
 	// Delivered as a batch with a valid signature; a 2xx with no body acknowledges it.
-	if code, body := c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":{"to":"a@b"}}`); code != 201 {
+	if code, body := c.do("POST", "127.0.0.1", tok, "/v1/queues/emails/messages", `{"body":{"to":"a@b"}}`); code != 201 {
 		t.Fatalf("send: %d %s", code, body)
 	}
 	waitFor(t, "the first delivery", func() bool { return cons.count() == 1 })
@@ -347,7 +342,7 @@ func TestDispatcher(t *testing.T) {
 
 	// Any non-2xx (here a 404) is retried with the backoff; after max_attempts: the DLQ.
 	cons.status.Store(404)
-	c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":"x","content_type":"text"}`)
+	c.do("POST", "127.0.0.1", tok, "/v1/queues/emails/messages", `{"body":"x","content_type":"text"}`)
 	for attempt := 1; attempt <= 3; attempt++ {
 		waitFor(t, "attempt "+strconv.Itoa(attempt), func() bool { return cons.count() == 1+attempt })
 		waitFor(t, "the failure settled", func() bool {
@@ -387,7 +382,7 @@ func TestDispatcher(t *testing.T) {
 	})
 	before := cons.count()
 	for i := range 2 {
-		if code, body := c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":`+strconv.Itoa(i)+`}`); code != 201 && code != 200 {
+		if code, body := c.do("POST", "127.0.0.1", tok, "/v1/queues/emails/messages", `{"body":`+strconv.Itoa(i)+`}`); code != 201 && code != 200 {
 			t.Fatalf("send %d: %d %s", i, code, body)
 		}
 	}
@@ -409,7 +404,7 @@ func TestDispatcher(t *testing.T) {
 	// An unreachable consumer (nothing listening) uses up no attempt: the message waits.
 	reachable.Store(false)
 	s.invalidateBackends(env, "svc_x")
-	_, body := c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":"wait"}`)
+	_, body := c.do("POST", "127.0.0.1", tok, "/v1/queues/emails/messages", `{"body":"wait"}`)
 	var r struct{ ID string }
 	_ = json.Unmarshal([]byte(body), &r)
 	waitFor(t, "the release", func() bool {
@@ -426,7 +421,7 @@ func TestDispatcher(t *testing.T) {
 
 	// Alarms: due ones are POSTed to the alarm target with their key and data.
 	due := now().Add(time.Second).UnixMilli()
-	if code, body := c.do("PUT", "127.0.0.2", tok, "/v1/alarms/user-7", `{"scheduled_time":`+strconv.FormatInt(due, 10)+`,"data":{"n":7}}`); code != 200 {
+	if code, body := c.do("PUT", "127.0.0.1", tok, "/v1/alarms/user-7", `{"scheduled_time":`+strconv.FormatInt(due, 10)+`,"data":{"n":7}}`); code != 200 {
 		t.Fatalf("alarm: %d %s", code, body)
 	}
 	before = cons.count()
