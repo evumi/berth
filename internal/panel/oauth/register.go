@@ -12,6 +12,7 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -187,6 +188,7 @@ func newWindowLimiter(n int, d time.Duration, now func() time.Time) *windowLimit
 }
 
 func (l *windowLimiter) allow(key string) (bool, time.Duration) {
+	key = auth.ClientBlock(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	t := l.now()

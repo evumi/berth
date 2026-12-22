@@ -227,6 +227,13 @@ func clientKeys(ip string) (client, subnet string) {
 	return netip.PrefixFrom(a, 64).Masked().String(), netip.PrefixFrom(a, 48).Masked().String()
 }
 
+// ClientBlock is the block an address is limited as (IPv4 /32, IPv6 /64), for limits kept
+// outside this package.
+func ClientBlock(ip string) string {
+	client, _ := clientKeys(ip)
+	return client
+}
+
 // AllowLogin records a login attempt for (client, email) and reports whether it may go ahead,
 // and if not, how long to wait. knownDevice is true when the request carries a valid
 // known-device cookie for this email (VerifyDeviceToken). The caller refuses emails longer

@@ -14,6 +14,7 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
 )
 
 // Pending sign-ins live in memory: they are short-lived, a panel restart only makes the CLI
@@ -89,6 +90,7 @@ func (a *authRequest) Done() bool                            { return a.done }
 type entry struct {
 	Pending
 	auth       *authRequest // browser flow
+	block      string       // what Origin.IP is limited as
 	code       string       // browser flow, once the callback issued it
 	deviceCode string       // device flow
 	device     op.DeviceAuthorizationState
@@ -227,8 +229,9 @@ func (p *pendingStore) addLocked(e *entry) error {
 	}
 	if e.Origin.IP != "" {
 		n := 0
+		e.block = auth.ClientBlock(e.Origin.IP)
 		for _, o := range p.byID {
-			if o.Origin.IP == e.Origin.IP && t.Before(o.ExpiresAt) {
+			if o.block == e.block && t.Before(o.ExpiresAt) {
 				n++
 			}
 		}
