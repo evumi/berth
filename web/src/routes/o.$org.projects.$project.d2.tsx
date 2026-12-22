@@ -13,7 +13,8 @@ import { CapabilityViews } from '@/components/capability-views'
 import { CapabilityEnvTabs as EnvTabs, capabilityEnvironments } from '@/components/capability-env-tabs'
 import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
 import { ConfirmDialog } from '@/components/confirm'
-import { D2Actions, D2Console, d2Key, type D2Tab } from '@/components/d2'
+import { D2Actions, D2Console, type D2Tab } from '@/components/d2'
+import { d2Key } from '@/lib/d2-key'
 
 type Search = { env?: string; view?: D2Tab }
 
