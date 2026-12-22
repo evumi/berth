@@ -1,9 +1,13 @@
 package dbexternal
 
 import (
+	"errors"
 	"net"
+	"runtime"
 	"strconv"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // The agent's edge proxy listens on 127.0.0.1:18090 (agent default) or
@@ -19,19 +23,41 @@ func TestPlatformLoopbackPortsReserved(t *testing.T) {
 	}
 }
 
-// Proves the conflict: a wildcard bind of the port (what Docker's userland proxy does for an
-// external port) makes the edge's later loopback listen fail, and vice versa.
+// A wildcard bind (Docker's userland proxy) takes traffic aimed at the edge even while
+// the edge is restarting. On Linux it also prevents the edge from coming back up.
 func TestWildcardBindBlocksLoopbackListen(t *testing.T) {
-	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero})
 	if err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	defer l.Close()
 	port := l.Addr().(*net.TCPAddr).Port
-	l2, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	client, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := l.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if conn.RemoteAddr().String() != client.LocalAddr().String() {
+		t.Fatalf("wildcard accepted %v, want %v", conn.RemoteAddr(), client.LocalAddr())
+	}
+
+	// BSD sockets can allow a more specific bind with SO_REUSEADDR, which Go sets.
+	l2, err := net.Listen("tcp4", addr)
 	if err == nil {
 		l2.Close()
-		t.Fatal("loopback listen succeeded next to a wildcard bind")
+		if runtime.GOOS == "linux" {
+			t.Fatal("loopback listen succeeded next to a wildcard bind")
+		}
+	} else if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("unexpected loopback listen error: %v", err)
 	}
-	t.Logf("edge listen after a wildcard bind of %d: %v", port, err)
 }
