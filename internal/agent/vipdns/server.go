@@ -34,6 +34,20 @@ const (
 	shutdownDeadline = 5 * time.Second
 )
 
+// The socket side of a bridge binding, as variables so that a test can stand in for the
+// kernel where there is no SO_BINDTODEVICE.
+var (
+	bindDevice    = bindToDevice
+	socketIfIndex = boundIfIndex
+	deviceIndex   = func(name string) (int, error) {
+		i, err := net.InterfaceByName(name)
+		if err != nil {
+			return 0, err
+		}
+		return i.Index, nil
+	}
+)
+
 // SearchDomain sends libc/c-ares lookups to the agent before Docker can answer
 // a retired proxy's network alias with its 600-second TTL.
 const SearchDomain = "agent.berth.internal"
@@ -175,11 +189,13 @@ func (s *Server) Apply(nets map[string]Network) error {
 			delete(s.listeners, ap)
 		}
 	}
+	index := map[string]int{} // device -> index, looked up once per pass
 	for ap, w := range wanted {
 		if l, ok := s.listeners[ap]; ok {
-			if l.device != w.device {
-				// Restored from a process that did not bind (or the bridge name changed):
-				// rebinding in place keeps the sockets and their queued queries.
+			if l.device != w.device || l.movedTo(w.device, index) {
+				// Restored from a process that did not bind, the bridge name changed, or the
+				// bridge was recreated: rebinding in place keeps the sockets and their queued
+				// queries.
 				if err := l.bind(w.device); err != nil {
 					errs = append(errs, fmt.Errorf("vipdns: bind %s to %q (network %q): %w", ap, w.device, w.network, err))
 				}
@@ -270,7 +286,7 @@ func (s *Server) open(ap netip.AddrPort, device, network string, names map[strin
 		if device == "" {
 			return nil
 		}
-		return bindToDevice(c, device)
+		return bindDevice(c, device)
 	}}
 	pc, err := lc.ListenPacket(context.Background(), "udp4", addr)
 	if err != nil {
@@ -286,6 +302,38 @@ func (s *Server) open(ap netip.AddrPort, device, network string, names map[strin
 	return l, nil
 }
 
+// movedTo reports whether l's sockets are bound to something other than the interface device
+// has now. A bridge removed and recreated under the same name (the engine names it after the
+// network) gets a new index, and a socket still bound to the old one never sees a packet again.
+// A socket whose binding cannot be read counts as moved: binding again is harmless.
+func (l *listener) movedTo(device string, index map[string]int) bool {
+	if device == "" {
+		return false
+	}
+	want, ok := index[device]
+	if !ok {
+		var err error
+		if want, err = deviceIndex(device); err != nil {
+			return false // no such bridge now; the reconcile that sees it come back binds
+		}
+		index[device] = want
+	}
+	for _, c := range []any{l.pc, l.tl} {
+		sc, ok := c.(syscall.Conn)
+		if !ok {
+			return false
+		}
+		raw, err := sc.SyscallConn()
+		if err != nil {
+			return false
+		}
+		if got, err := socketIfIndex(raw); err != nil || got != want {
+			return true
+		}
+	}
+	return false
+}
+
 // bind sets SO_BINDTODEVICE on both sockets of l.
 func (l *listener) bind(device string) error {
 	for _, c := range []any{l.pc, l.tl} {
@@ -297,7 +345,7 @@ func (l *listener) bind(device string) error {
 		if err != nil {
 			return err
 		}
-		if err := bindToDevice(raw, device); err != nil {
+		if err := bindDevice(raw, device); err != nil {
 			return err
 		}
 	}

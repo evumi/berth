@@ -2612,7 +2612,10 @@ that is taken is not rechecked.
   consulted for the full name first, so that form is answered with the route's virtual IP and
   the bare name still falls through to the engine.
   The agent's DNS listens on the gateway (its UDP and TCP sockets bound to the bridge,
-  `SO_BINDTODEVICE`, so it does not depend on the isolation rules), which answers the names the
+  `SO_BINDTODEVICE`, so it does not depend on the isolation rules; a bridge removed and
+  created again under the same name gets a new interface index, which each apply notices by
+  reading the sockets' binding back and binds them to again, in place, with no field on the
+  wire), which answers the names the
   panel listed for *that bridge's* environment in `ApplyEnvProxies` (slug, stable `<svc>.<env>.berth.internal`
   and short names, member and instance aliases) with the route's virtual IP (TTL 5 s; AAAA and
   other types: an empty answer) and forwards everything else to the host's resolvers (loopback

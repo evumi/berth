@@ -34,3 +34,16 @@ func boundDevice(c syscall.RawConn) (string, error) {
 	}
 	return dev, serr
 }
+
+// boundIfIndex is the interface index the socket is bound to (SO_BINDTOIFINDEX), 0 if none.
+func boundIfIndex(c syscall.RawConn) (int, error) {
+	var v int
+	var serr error
+	err := c.Control(func(fd uintptr) {
+		v, serr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BINDTOIFINDEX)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return v, serr
+}
