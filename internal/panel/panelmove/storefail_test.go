@@ -61,29 +61,33 @@ func TestCancelKeepsTheMoveWhenAListCannotBeRead(t *testing.T) {
 // Completing is the only chance to retire the old panel's addresses, so a failure keeps the record.
 func TestCompleteCanBeRetried(t *testing.T) {
 	ctx := context.Background()
-	eps := &flakyList{memList: memList{list: []string{"192.0.2.1:7001", "192.0.2.9:7001"}}, failRead: true}
-	l := &flakyRetiring{flakyList: eps}
+	eps := &flakyList{memList: memList{list: []string{"192.0.2.1:7443", "192.0.2.9:7001"}}, failRead: true}
+	l := &flakyRetiring{flakyList: eps, failRetire: true}
 	settings := memSettings{}
 	m := New(Config{DataDir: t.TempDir(), Epoch: 2, GRPCPort: 7001, Settings: settings, Endpoints: l, Backends: eps})
 	s := &State{ID: "pmv_1", GRPCEndpoint: "192.0.2.9:7001", Phase: PhasePromoted, SourceEpoch: 1, SourceHosts: []string{"192.0.2.1"}}
 	if err := m.save(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Complete(ctx); !errors.Is(err, errStore) {
-		t.Fatalf("complete = %v, want the store error", err)
+	for _, fixed := range []*bool{&eps.failRead, &l.failRetire} {
+		if err := m.Complete(ctx); !errors.Is(err, errStore) {
+			t.Fatalf("complete = %v, want the store error", err)
+		}
+		*fixed = false
 	}
-	eps.failRead = false
 	if err := m.Complete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(eps.list, []string{"192.0.2.9:7001"}) || !slices.Equal(l.retired, []string{"192.0.2.1:7001"}) || len(settings) != 0 {
+	// Both the listed address and the one of the usual port, wherever it stopped before.
+	if !slices.Equal(eps.list, []string{"192.0.2.9:7001"}) || !slices.Equal(l.retired, []string{"192.0.2.1:7443", "192.0.2.1:7001"}) || len(settings) != 0 {
 		t.Fatalf("endpoints %v, retired %v, settings %v", eps.list, l.retired, settings)
 	}
 }
 
 type flakyRetiring struct {
 	*flakyList
-	retired []string
+	retired    []string
+	failRetire bool
 }
 
 func (l *flakyRetiring) AgentRetiredEndpoints(context.Context) ([]string, error) {
@@ -91,6 +95,9 @@ func (l *flakyRetiring) AgentRetiredEndpoints(context.Context) ([]string, error)
 }
 
 func (l *flakyRetiring) SetAgentRetiredEndpoints(_ context.Context, a []string) ([]string, error) {
+	if l.failRetire {
+		return nil, errStore
+	}
 	l.retired = slices.Clone(a)
 	return a, nil
 }

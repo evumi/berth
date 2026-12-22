@@ -86,6 +86,9 @@ type State struct {
 	// knew them when the move began. Complete retires the agent endpoints on them: nothing
 	// answers there for good, and DNS names are not listed because they follow the panel.
 	SourceHosts []string `json:"source_hosts,omitempty"`
+	// Retiring are the old machine's listed addresses while Complete takes them off the live list
+	// and puts them on the retired one: in between only this knows them.
+	Retiring []string `json:"retiring,omitempty"`
 	// What the lists were before the move, restored when it is cancelled.
 	PreviousEndpoints []string `json:"previous_endpoints"`
 	PreviousBackends  []string `json:"previous_backends"`
@@ -1040,13 +1043,17 @@ func (m *Manager) retireSource(ctx context.Context, s *State) error {
 			retired = append(retired, addr)
 		}
 	}
-	for _, a := range live {
+	for _, a := range slices.Concat(live, s.Retiring) {
 		add(a)
 	}
 	for _, h := range s.SourceHosts {
 		add(net.JoinHostPort(h, strconv.Itoa(m.cfg.GRPCPort)))
 	}
 	if len(keep) != len(live) {
+		s.Retiring = slices.DeleteFunc(slices.Clone(live), func(a string) bool { return !old(a) })
+		if err := m.save(ctx, s); err != nil {
+			return err
+		}
 		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, keep); err != nil {
 			return err
 		}
