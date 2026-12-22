@@ -3941,7 +3941,9 @@ send time in Unix milliseconds; `attempts` starts at 1. The answer settles the b
 - 2xx with `{"acks": [id], "retries": [{"id", "delaySeconds"?}], "ackAll": true, "retryAll":
   {"delaySeconds"?}}` (all optional): `retryAll` retries every message not in `acks`; otherwise
   the `retries` are retried and every other message is acknowledged (implicit ack).
-- Anything else (non-2xx, a timeout, a reset): every message is retried with the backoff.
+- Anything else (non-2xx, a timeout, a reset): every message is retried with the backoff. The SDK
+  handlers answer 500 when the queue handler fails, unless it acknowledged messages before: then
+  they answer 200 with those `acks` and `retryAll`, so only the others come back.
 
 An alarm (`Berth-Source: alarm`, `Berth-Alarm-Key: <key>`): `{"key", "scheduledTime" (Unix ms),
 "data", "retryCount", "isRetry"}`; 2xx acknowledges it.

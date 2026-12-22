@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -146,7 +147,7 @@ class SandboxClient:
             if isinstance(e.reason, (socket.timeout, TimeoutError)):
                 raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
             raise BerthSandboxError("network", f"request failed: {e.reason}") from e
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
             raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
 
         if status == 204 or not raw.strip():
@@ -878,7 +879,7 @@ class SandboxDataClient:
             if isinstance(e.reason, (socket.timeout, TimeoutError)):
                 raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
             raise BerthSandboxError("network", f"request failed: {e.reason}") from e
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
             raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
 
     def download_file_stream(
@@ -915,7 +916,7 @@ class SandboxDataClient:
             if isinstance(e.reason, (socket.timeout, TimeoutError)):
                 raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
             raise BerthSandboxError("network", f"request failed: {e.reason}") from e
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
             raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
 
     def watch_files(self, path: str = "/home/user", *, debounce_ms: int = 100, timeout: Optional[float] = None):
@@ -972,5 +973,5 @@ class SandboxDataClient:
             if isinstance(e.reason, (socket.timeout, TimeoutError)):
                 raise BerthSandboxError("timeout", "watch stream timed out") from e
             raise BerthSandboxError("network", f"watch stream failed: {e.reason}") from e
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
             raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e

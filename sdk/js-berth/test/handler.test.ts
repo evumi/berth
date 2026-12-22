@@ -103,6 +103,28 @@ describe('queue batches', () => {
     expect(r.status).toBe(500);
     expect(r.text).toContain('smtp down');
   });
+
+  it('keeps acknowledgements when the handler throws', async () => {
+    const fail = (decide: (b: MessageBatch) => void) =>
+      run(
+        {
+          queue(b) {
+            decide(b);
+            throw new Error('smtp down');
+          },
+        },
+        signed('queue', batch),
+      );
+    let r = await fail((b) => {
+      b.messages[0]!.ack();
+      b.messages[1]!.retry({ delaySeconds: 30 });
+    });
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ acks: ['m1'], retries: [{ id: 'm2', delaySeconds: 30 }], retryAll: {} });
+    r = await fail((b) => b.ackAll());
+    expect(r.json).toEqual({ acks: [], retries: [], ackAll: true });
+    expect((await fail((b) => b.messages[0]!.retry())).status).toBe(500);
+  });
 });
 
 describe('alarms and cron', () => {

@@ -103,6 +103,23 @@ func (b *MessageBatch) RetryAll(opts RetryOptions) {
 	b.ackAll, b.retryAll = false, &retryAllEntry{DelaySeconds: max(0, opts.DelaySeconds)}
 }
 
+// keepAcks settles a batch whose handler failed: what was acknowledged stays so, as in Workers,
+// and the rest is retried. It returns false when nothing was; the batch then fails as a whole.
+func (b *MessageBatch) keepAcks() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ackAll {
+		return true
+	}
+	if len(b.acks) == 0 {
+		return false
+	}
+	if b.retryAll == nil {
+		b.retryAll = &retryAllEntry{}
+	}
+	return true
+}
+
 func (b *MessageBatch) settlement() any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -183,7 +200,7 @@ func Handler(h Handlers) http.Handler {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if err := call(func() error { return h.Queue(ctx, batch) }); err != nil {
+			if err := call(func() error { return h.Queue(ctx, batch) }); err != nil && !batch.keepAcks() {
 				http.Error(w, "handler failed: "+err.Error(), http.StatusInternalServerError)
 				return
 			}

@@ -91,6 +91,32 @@ func TestHandlerQueue(t *testing.T) {
 	}
 }
 
+func TestFailedBatchKeepsAcks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		do   func(b *MessageBatch)
+		code int
+		body string
+	}{
+		{"acknowledged messages", func(b *MessageBatch) {
+			b.Messages[0].Ack()
+			b.Messages[1].Retry(RetryOptions{DelaySeconds: 30})
+		}, 200, `{"acks":["m1"],"retries":[{"id":"m2","delaySeconds":30}],"retryAll":{}}`},
+		{"the whole batch", func(b *MessageBatch) { b.AckAll() }, 200, `{"acks":[],"retries":[],"ackAll":true}`},
+		{"nothing acknowledged", func(b *MessageBatch) { b.Messages[0].Retry(RetryOptions{}) }, 500, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := serve(Handlers{Queue: func(_ context.Context, b *MessageBatch) error {
+				tc.do(b)
+				return errors.New("smtp down")
+			}}, signedRequest("queue", testBatch, handlerSecret, time.Now()))
+			if code != tc.code || tc.body != "" && strings.TrimSpace(body) != tc.body {
+				t.Fatalf("%d %s, want %d %s", code, body, tc.code, tc.body)
+			}
+		})
+	}
+}
+
 func TestHandlerFailures(t *testing.T) {
 	fail := Handlers{
 		Queue:     func(context.Context, *MessageBatch) error { return errors.New("smtp down") },
