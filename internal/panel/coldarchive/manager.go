@@ -333,6 +333,36 @@ func (m *Manager) openRemote(ctx context.Context, cfg core.TelemetryPlatform) (R
 	return m.cfg.RemoteClient(cfg.ColdArchive.S3, creds)
 }
 
+// loadManifestForWriteLocked is loadManifest for callers that add partitions. A panel restored
+// without its local index must start from the bucket's: writing a fresh one there would forget
+// every older partition and reuse their names. Callers hold lockOrg(orgSlug).
+func (m *Manager) loadManifestForWriteLocked(ctx context.Context, orgID, orgSlug string, cfg core.TelemetryPlatform) (*OrgManifest, error) {
+	mode := cfg.ColdArchive.Mode
+	_, statErr := os.Stat(manifestPath(m.cfg.DataDir, orgSlug))
+	if mode != core.ColdArchiveModeS3 && mode != core.ColdArchiveModeS3Only || !errors.Is(statErr, os.ErrNotExist) {
+		return loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	}
+	remote, err := m.openRemote(ctx, cfg)
+	if err == nil && remote == nil {
+		err = errors.New("cold archive remote S3 unavailable")
+	}
+	if err != nil {
+		return nil, err
+	}
+	mf, err := m.fetchRemoteManifest(ctx, remote, cfg.ColdArchive.S3.Prefix, orgID, orgSlug)
+	if errors.Is(err, core.ErrNotFound) {
+		mf, err = loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read remote cold archive index: %w", err)
+	}
+	// Saved so the bucket is asked once per organization.
+	if err := saveManifest(m.cfg.DataDir, mf); err != nil {
+		return nil, err
+	}
+	return mf, nil
+}
+
 // RunOrgArchive implements telemetry.ColdArchiveHook: archives completed UTC days from hot
 // traces.db and waf_events into daily Parquet files, syncs incrementally to S3/R2 when enabled,
 // enforces 3-year retention expiry, and caps local cache size per org.
@@ -355,7 +385,7 @@ func (m *Manager) RunOrgArchive(ctx context.Context, orgID, orgSlug string, cfg 
 	unlock := m.lockOrg(orgSlug)
 	defer unlock()
 
-	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	mf, err := m.loadManifestForWriteLocked(ctx, orgID, orgSlug, cfg)
 	if err != nil {
 		return err
 	}
