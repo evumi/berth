@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -176,6 +177,8 @@ type Manager struct {
 	fwd forwardState
 	// ingress: database external ingress listeners (ingress.go). Under mu.
 	ingress ingressState
+	// ingressSeen is the last status built, for a reader that must not wait for mu.
+	ingressSeen atomic.Pointer[agentpb.DBIngressStatus]
 	// pubTCP: Phase 2 forwarded L4 TCP public port listeners (public_tcp.go). Under mu.
 	pubTCP publicTCPState
 }

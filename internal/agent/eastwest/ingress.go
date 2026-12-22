@@ -225,6 +225,7 @@ func (m *Manager) ApplyDBIngress(ctx context.Context, req *agentpb.ApplyDBIngres
 	saveErr := m.saveIngressLocked()
 	err := m.reconcileLocked(ctx)
 	st := m.ingressStatusLocked()
+	m.ingressSeen.Store(st)
 	m.mu.Unlock()
 	if saveErr != nil {
 		m.cfg.Log.Warn("ingress state file", "err", saveErr)
@@ -266,14 +267,20 @@ func (m *Manager) ingressStatusLocked() *agentpb.DBIngressStatus {
 	return out
 }
 
-// DBIngressStatus is what Heartbeat.db_ingress carries; nil without any listener.
+// DBIngressStatus is what Heartbeat.db_ingress carries; nil without any listener. It never
+// waits for a reconcile (an image pull can hold the lock for minutes, and a heartbeat that late
+// marks the node offline): while one runs, it is the status read last.
 func (m *Manager) DBIngressStatus() *agentpb.DBIngressStatus {
-	m.mu.Lock()
+	if !m.mu.TryLock() {
+		return m.ingressSeen.Load()
+	}
 	defer m.mu.Unlock()
 	if m.ingress.version == "" {
 		return nil
 	}
-	return m.ingressStatusLocked()
+	st := m.ingressStatusLocked()
+	m.ingressSeen.Store(st)
+	return st
 }
 
 // persistableIngress is the set without keys and probe passwords, which never reach the disk.
