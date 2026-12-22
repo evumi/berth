@@ -23,6 +23,10 @@ import (
 // behind a sync() that is serially waiting out 5-second Send timeouts one node at a time.
 const sendConcurrency = 8
 
+// routeRetryEvery is the earliest the manager asks again for a route push that failed for the
+// same desired state: the refresher already retries with its own backoff in between.
+const routeRetryEvery = time.Minute
+
 type Agents interface {
 	Connected(string) bool
 	Capabilities(string) agentsrv.Capabilities
@@ -84,6 +88,12 @@ type Manager struct {
 	// revision; see Put) and is sent right away, bypassing backoff for the old desired state.
 	lastSig map[string]desiredSig
 	wake    chan struct{}
+
+	// routeFailedKey/At: the last desired state whose route push failed, and when. The
+	// refresher retries failed nodes itself with its own backoff; asking again for the same
+	// state sooner would push every route to every healthy node again.
+	routeFailedKey string
+	routeFailedAt  time.Time
 }
 type desiredSig struct {
 	enabled  bool
@@ -331,10 +341,12 @@ func (m *Manager) sync(ctx context.Context) {
 	// Remove geographic routes before unloading readers. Edge still has safe fallback
 	// when a node restarts or becomes unavailable between heartbeat and route delivery.
 	m.mu.Lock()
-	needs := m.applied != key
+	unconfirmed := m.applied != key && m.c.Routes != nil
+	due := unconfirmed && !(m.routeFailedKey == key && time.Since(m.routeFailedAt) < routeRetryEvery)
 	m.mu.Unlock()
-	if needs && m.c.Routes != nil {
+	if due {
 		err = m.c.Routes.RefreshRoutes(ctx)
+		unconfirmed = err != nil
 		m.mu.Lock()
 		if err == nil {
 			// Service policies are read during rendering, outside the snapshot hash.
@@ -343,13 +355,17 @@ func (m *Manager) sync(ctx context.Context) {
 				m.applied = key
 			}
 			m.routeError = ""
+			m.routeFailedKey = ""
 		} else {
 			m.routeError = "Some ingress nodes have not confirmed the routing configuration"
+			m.routeFailedKey, m.routeFailedAt = key, time.Now()
 		}
 		m.mu.Unlock()
-		if err != nil && !v.Settings.Enabled {
-			return
-		}
+	}
+	// With no database wanted all that is left is unloading them, which waits for the routes: some
+	// node may still hold geographic ones.
+	if unconfirmed && !wantsDatabase(v.Settings) {
+		return
 	}
 	if m.c.Agents == nil {
 		return

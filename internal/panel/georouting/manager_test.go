@@ -186,6 +186,7 @@ func TestPrepareActivateAndOfflineFallback(t *testing.T) {
 		t.Fatal("claimed active before route acknowledgement")
 	}
 	failRoutes = false
+	m.routeFailedAt = time.Now().Add(-routeRetryEvery) // the retry waits out its interval
 	m.sync(ctx)
 	v, err = m.View(ctx)
 	check(err)

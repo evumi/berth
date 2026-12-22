@@ -355,6 +355,10 @@ GOTOOLCHAIN=auto go test ./internal/agent/edge -run TestGeo -bench BenchmarkGeoP
 - Older ingress agents cannot pass the explicit `Hello.geo_routing` capability gate. A previous
   connection's ready report cannot activate a reconnected node. Route application is confirmed
   per ingress, not a claim of a simultaneous atomic switch across all machines.
+- When one ingress does not confirm a route push, the route refresher retries it with its own
+  backoff; the manager asks for another full push of the same state no sooner than a minute
+  later (a changed setting goes out at once). Databases are unloaded only after the routes that
+  used them were confirmed; loading them never waits for that, city headers included.
 
 ## View Edge runtime logs in the panel
 
