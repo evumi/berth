@@ -17,7 +17,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 )
 
-func brTestServer(t *testing.T, memoryMB int32, app http.HandlerFunc) func(path string, hdr map[string]string) *http.Response {
+func brTestServer(t *testing.T, memoryMB int32, app http.HandlerFunc) (*cacheStore, func(path string, hdr map[string]string) *http.Response) {
 	t.Helper()
 	origin := httptest.NewServer(app)
 	t.Cleanup(origin.Close)
@@ -27,9 +27,7 @@ func brTestServer(t *testing.T, memoryMB int32, app http.HandlerFunc) func(path 
 			Backends: []*agentpb.EdgeBackend{{Url: origin.URL, Weight: 1}}, Deployment: &agentpb.EdgeDeployment{DeploymentId: "d"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	brServers[t.Name()] = s
-	t.Cleanup(func() { delete(brServers, t.Name()) })
-	return func(path string, hdr map[string]string) *http.Response {
+	return s.cache.st, func(path string, hdr map[string]string) *http.Response {
 		r := httptest.NewRequest("GET", "http://app.example.com"+path, nil)
 		r.RemoteAddr = "127.0.0.1:1"
 		for k, v := range hdr {
@@ -40,8 +38,6 @@ func brTestServer(t *testing.T, memoryMB int32, app http.HandlerFunc) func(path 
 		return rec.Result()
 	}
 }
-
-var brServers = map[string]*Server{}
 
 func bodyBytes(t *testing.T, r io.Reader) []byte {
 	t.Helper()
@@ -58,7 +54,7 @@ func TestCacheServesBrCopyAfterFirstHit(t *testing.T) {
 	big := bytes.Repeat([]byte("const table = { alpha: 1, beta: 2, gamma: 3 };\n"), 20000) // ~940 KiB: disk tier
 	types := map[string]string{"/app.js": "text/javascript; charset=utf-8", "/big.js": "text/javascript", "/photo.png": "image/png",
 		"/fixed.js": "text/javascript", "/small.js": "text/javascript"}
-	get := brTestServer(t, 64, func(w http.ResponseWriter, r *http.Request) {
+	st, get := brTestServer(t, 64, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", types[r.URL.Path])
 		w.Header().Set("Cache-Control", "public, max-age=600")
 		w.Header().Set("ETag", `"v1"`)
@@ -110,8 +106,15 @@ func TestCacheServesBrCopyAfterFirstHit(t *testing.T) {
 				t.Fatalf("%s with Accept-Encoding %q: encoding %q, ETag %q", path, ae, plain.Header.Get("Content-Encoding"), plain.Header.Get("ETag"))
 			}
 		}
-		if nm := get(path, map[string]string{"Accept-Encoding": browser, "If-None-Match": `W/"v1"`}); nm.StatusCode != http.StatusNotModified || nm.Header.Get("ETag") != `W/"v1"` {
-			t.Fatalf("%s: conditional request: %d, ETag %q", path, nm.StatusCode, nm.Header.Get("ETag"))
+		plain := get(path, map[string]string{"Accept-Encoding": browser, "Cache-Control": "no-transform"})
+		if plain.Header.Get("Content-Encoding") != "" || !bytes.Equal(bodyBytes(t, plain.Body), want) {
+			t.Errorf("%s: a no-transform request received a transformed response", path)
+		}
+		for ae, etag := range map[string]string{browser: `W/"v1"`, "identity": `"v1"`} {
+			nm := get(path, map[string]string{"Accept-Encoding": ae, "If-None-Match": `W/"v1"`})
+			if nm.StatusCode != http.StatusNotModified || nm.Header.Get("ETag") != etag || !strings.Contains(strings.Join(nm.Header.Values("Vary"), ","), "Accept-Encoding") {
+				t.Errorf("%s: conditional request (%s): %d, ETag %q, Vary %q", path, ae, nm.StatusCode, nm.Header.Get("ETag"), nm.Header.Values("Vary"))
+			}
 		}
 	}
 	for _, path := range []string{"/photo.png", "/fixed.js", "/small.js"} {
@@ -120,9 +123,11 @@ func TestCacheServesBrCopyAfterFirstHit(t *testing.T) {
 		}
 	}
 	// Accounting returns to zero when everything goes.
-	st := brServers[t.Name()].cache.st
-	if st.memCost <= 0 || st.diskBrCost <= 0 {
-		t.Fatalf("memCost %d, diskBrCost %d", st.memCost, st.diskBrCost)
+	st.mu.RLock()
+	memCost, diskBrCost := st.memCost, st.diskBrCost
+	st.mu.RUnlock()
+	if memCost <= 0 || diskBrCost <= 0 {
+		t.Fatalf("memCost %d, diskBrCost %d", memCost, diskBrCost)
 	}
 	st.purgeAll()
 	if st.memCost != 0 || st.memBytes != 0 || st.diskBrCost != 0 || st.diskBytes != 0 {
@@ -130,10 +135,93 @@ func TestCacheServesBrCopyAfterFirstHit(t *testing.T) {
 	}
 }
 
+func TestCacheRefreshBrEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"memory", cacheBrMin},
+		{"disk", cacheMemoryThreshold + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newCacheStore(t.TempDir(), quietLog())
+			e := entry("a", "h", "d", tc.size)
+			if !st.put(e) || e.br == nil {
+				t.Fatal("expected compressible entry")
+			}
+			st.attachBr(e, []byte("br"))
+			refresh := func(h http.Header) *cacheEntry {
+				return st.refresh(e, refreshedHeader(e.header, h), time.Now(), cacheParams{ttl: time.Minute})
+			}
+			e = refresh(http.Header{"Cache-Control": {"public, max-age=60"}})
+			if e.brBytes() == 0 {
+				t.Fatal("a normal refresh lost the compressed copy")
+			}
+			e = refresh(http.Header{"Cache-Control": {"public, max-age=60, no-transform"}})
+			var wantCost int64
+			if !e.disk {
+				wantCost = e.cost()
+			}
+			if e.br != nil || st.diskBrCost != 0 || st.memCost != wantCost {
+				t.Fatalf("no-transform retained a copy: br=%d mem=%d diskBr=%d", e.brBytes(), st.memCost, st.diskBrCost)
+			}
+			e = refresh(http.Header{"Cache-Control": {"public, max-age=60"}})
+			if e.br == nil || e.brBytes() != 0 {
+				t.Fatal("expected a fresh compression slot")
+			}
+			old := e
+			e = refresh(http.Header{"Content-Digest": {"sha-256=:digest:"}})
+			st.attachBr(old, []byte("late")) // a compressor that started before the 304
+			if e.br != nil {
+				t.Fatal("a digest now covers the original bytes")
+			}
+			st.purgeAll()
+			if st.memCost != 0 || st.diskBrCost != 0 {
+				t.Fatalf("unaccounted bytes after purge: mem=%d diskBr=%d", st.memCost, st.diskBrCost)
+			}
+		})
+	}
+}
+
+func TestCacheRefreshHeaderBudget(t *testing.T) {
+	st := newCacheStore("", quietLog())
+	e := entry("a", "h", "d", cacheBrMin)
+	if !st.put(e) {
+		t.Fatal("put")
+	}
+	st.configure(st.memCost+128, 0, cacheMaxObjectDefault)
+	h := e.header.Clone()
+	h.Set("Link", strings.Repeat("x", 256))
+	st.refresh(e, h, time.Now(), cacheParams{ttl: time.Minute})
+	if st.lookup("a", nil) != nil || st.memCost != 0 {
+		t.Fatalf("an oversized refreshed entry survived: mem=%d", st.memCost)
+	}
+}
+
+func TestCacheTrimDiskBrOnResize(t *testing.T) {
+	st := newCacheStore(t.TempDir(), quietLog())
+	for _, key := range []string{"a", "b"} {
+		e := entry(key, "h", "d", cacheMemoryThreshold+1)
+		if !st.put(e) {
+			t.Fatal("put")
+		}
+		st.attachBr(e, make([]byte, 1024))
+	}
+	st.configure(4096, cacheDiskDefault, cacheMaxObjectDefault)
+	a, b := st.lookup("a", nil), st.lookup("b", nil)
+	if a == nil || b == nil || a.brBytes() != 0 || b.brBytes() != 1024 || st.diskBrCost != 1024 || st.memCost != 1024 {
+		t.Fatalf("expected both disk entries and just the newest compressed copy: mem=%d diskBr=%d", st.memCost, st.diskBrCost)
+	}
+	st.purgeAll()
+	if st.memCost != 0 || st.diskBrCost != 0 {
+		t.Fatalf("after purge: mem=%d diskBr=%d", st.memCost, st.diskBrCost)
+	}
+}
+
 // Responses without a body used to count as nothing: any visitor could grow the shared
 // ingress process without limit by varying the query string.
 func TestCacheBoundsEntriesWithoutBody(t *testing.T) {
-	get := brTestServer(t, 16, func(w http.ResponseWriter, r *http.Request) {
+	store, get := brTestServer(t, 16, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Header().Set("Location", "https://www.example.com"+r.URL.Path)
 		w.WriteHeader(http.StatusMovedPermanently)
@@ -152,7 +240,7 @@ func TestCacheBoundsEntriesWithoutBody(t *testing.T) {
 		}
 	}
 	grown := heap() - before
-	st := brServers[t.Name()].cache.st.stats()
+	st := store.stats()
 	t.Logf("entries %d, evictions %d, heap growth %d MiB for a 16 MiB cache", st.memEntries, st.evictions, grown>>20)
 	if st.evictions == 0 || grown > 32<<20 {
 		t.Fatalf("a 16 MiB cache holds %d MiB in %d entries", grown>>20, st.memEntries)

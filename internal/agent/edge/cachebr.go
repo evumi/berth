@@ -23,8 +23,7 @@ const (
 	cacheBrLevel = 5 // as staticbundle's pre-compressed files
 )
 
-// brBody is an entry's br representation. Entries are immutable once stored, so it hangs off a
-// pointer that refresh (a 304: same body) carries over to the new copy.
+// brBody is shared across 304 refreshes while the headers still allow compression.
 type brBody struct {
 	claimed atomic.Bool
 	body    atomic.Pointer[[]byte]
@@ -35,6 +34,16 @@ func brEligible(status int, h http.Header, size int64, encoding string) bool {
 	return status == http.StatusOK && encoding == "" && size >= cacheBrMin && size <= cacheBrMax &&
 		compressibleType(h.Get("Content-Type")) && !noTransform(h) &&
 		h.Get("Content-Md5") == "" && h.Get("Digest") == "" && h.Get("Content-Digest") == "" && h.Get("Repr-Digest") == ""
+}
+
+// A 304 may change Cache-Control or supply a digest. A fresh slot when compression
+// becomes legal again keeps an old in-flight compressor from publishing into it.
+func (e *cacheEntry) updateBrEligibility() {
+	if !brEligible(e.status, e.header, e.size, e.encoding) {
+		e.br = nil
+	} else if e.br == nil {
+		e.br = &brBody{}
+	}
 }
 
 func compressibleType(ct string) bool {
@@ -54,7 +63,7 @@ func compressibleType(ct string) bool {
 // brFor returns ent's br body when the client names br and does not prefer the plain body. The
 // first hit that could use one starts the compression and is served as stored.
 func (c *edgeCache) brFor(r *http.Request, ent *cacheEntry) []byte {
-	if ent.br == nil {
+	if ent.br == nil || noTransform(r.Header) {
 		return nil
 	}
 	q, explicit, ok := encodingWeightHeader(r.Header, "br")
@@ -120,6 +129,27 @@ func (s *cacheStore) attachBr(ent *cacheEntry, b []byte) {
 	}
 	s.mu.Unlock()
 	removeFiles(toRemove)
+}
+
+// trimDiskBr releases only the compressed copies on a budget cut, keeping the
+// originals on disk. Readers may still hold a reference to the previous bytes.
+func (s *cacheStore) trimDiskBr() {
+	for el := s.diskLRU.Back(); el != nil && s.diskBrCost > s.memLimit/4; el = el.Prev() {
+		e := el.Value.(*cacheEntry)
+		if e.brBytes() > 0 {
+			s.unchargeBr(e)
+			e.br.body.Store(nil)
+			e.br.claimed.Store(false)
+		}
+	}
+}
+
+func (s *cacheStore) unchargeBr(e *cacheEntry) {
+	n := e.brBytes()
+	s.memCost -= n
+	if e.disk {
+		s.diskBrCost -= n
+	}
 }
 
 // brBytes is what an entry's br body adds to the memory tier.

@@ -1,9 +1,10 @@
 # Edge HTTP response cache
 
 A per-ingress-node response cache inside the edge proxy (`internal/agent/edge/cache*.go`).
-RFC 9111 semantics, only for responses the backend explicitly allows. No cross-node sharing,
-no forced-caching rules (public buckets' download domains are the one exception, "Storage hosts"), no transforms. Every ordinary application hostname goes through the
-edge (ARCHITECTURE "Application error provenance"), so every public HTTP service can use it.
+Each node stores responses the backend explicitly allows it to cache. Public bucket download
+domains can also use the bucket's cache settings (see "Storage hosts"). Every ordinary
+application hostname goes through the edge (ARCHITECTURE "Application error provenance"),
+so every public HTTP service can use it.
 
 ## What is cached
 
@@ -64,13 +65,24 @@ the limit keeps the garbage collector running and slows every request on the nod
 
 ### Compressed copies
 
-An uncompressed 200 response of a compressible type (text, JSON, JavaScript, XML, SVG, WASM and
-the like, 1 KiB to 8 MiB, no `no-transform`, no digest header) gets one `br` copy, made in the
-background after its first hit from a client that accepts `br`, one at a time per node. Later hits
-from such clients are answered with it (`Content-Encoding: br`, the ETag made weak), and Traefik
-passes it through instead of compressing the body again on every hit. Copies live in memory and
-count toward `memory_mb` (those of disk-tier entries up to a quarter of it); they are not saved
-across restarts. Other clients get the stored body, which Traefik compresses as before.
+The edge can keep a Brotli (`br`) copy of an uncompressed 200 response between 1 KiB and 8 MiB
+for compressible types such as text, JSON, JavaScript, XML, SVG and WASM. The first eligible
+hit starts background compression. Only one compression runs at a time per node. A busy node
+can try again on a later hit. The edge keeps the copy if it saves at least 10% and fits within
+512 KiB. Later hits can use it directly, so Traefik avoids compressing the same bytes on every
+request. Other clients get the stored representation from the edge. Traefik can still apply
+its own `zstd` or `gzip` compression.
+
+The client must explicitly accept `br` without preferring `identity`. The edge skips this
+transformation if the request or response says `Cache-Control: no-transform` or if the
+response carries a digest. It sends a weak ETag for the compressed copy and includes
+`Vary: Accept-Encoding` on hits that can vary by coding, including conditional 304 responses.
+If the origin changes these restrictions during revalidation, the edge checks the new
+headers before reusing a copy.
+
+Compressed copies count toward `memory_mb`. Copies of disk entries can use up to a quarter
+of that budget. Reducing the budget drops the least recently used copies as needed while
+keeping the original bodies on disk. A restart discards the compressed copies.
 
 ## Freshness
 
@@ -91,7 +103,9 @@ entry.
   cacheable they fetch on their own.
 
 A conditional request (`If-None-Match` / `If-Modified-Since`) matching a fresh entry gets a
-304 from the edge without touching the origin.
+304 from the edge without touching the origin. When an origin 304 changes the fields used
+to select the stored variant, the edge discards the old entry. A foreground request goes
+back to the origin, and a background refresh leaves the cache empty until the next request.
 
 ## Purge
 

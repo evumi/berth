@@ -52,10 +52,10 @@ const cacheRevalidateMax = 32
 // Hit-for-Pass bounds: negative cache for uncacheable dynamic GET responses so concurrent
 // requests bypass singleflight instead of head-of-line blocking on <-f.decided.
 const (
-	hfpTTL          = 30 * time.Second
-	hfpShards       = 16
-	hfpMaxPerShard  = 256
-	hfpMaxKey       = 4 << 10 // a URL can be a megabyte long, and marks stay until replaced
+	hfpTTL         = 30 * time.Second
+	hfpShards      = 16
+	hfpMaxPerShard = 256
+	hfpMaxKey      = 4 << 10 // a URL can be a megabyte long, and marks stay until replaced
 )
 
 type hfpEntry struct {
@@ -800,9 +800,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	case cw.act == actDiscard && verdict == cacheRevalidated:
 		h := refreshedHeader(ent.header, storedHeader(cw.hdr))
 		p, ok := responsePolicy(ent.status, h, start, respTime)
-		if !ok {
-			// The 304's headers make the entry unstorable (private, no-store, a Set-Cookie):
-			// it goes, and the client gets the origin's own answer.
+		if !ok || !slices.Equal(p.vary, ent.vary) {
+			// A 304 can forbid storage or change the fields in the variant key.
+			// Only a foreground request still needs an answer from the origin.
 			c.st.removeKey(ent.key)
 			if w != nil {
 				s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
@@ -913,7 +913,8 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	host := hostOnly(r.Host)
 	var body io.ReadCloser
 	br := s.cache.brFor(r, ent)
-	if r.Method == http.MethodGet && !notModified(r, ent) {
+	unchanged := notModified(r, ent)
+	if r.Method == http.MethodGet && !unchanged {
 		if br != nil {
 			body = io.NopCloser(bytes.NewReader(br))
 		} else {
@@ -927,8 +928,9 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	}
 	s.cache.count(host, result)
 	h := w.Header()
-	age := strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10)
-	if notModified(r, ent) {
+	status := ent.status
+	if unchanged {
+		status = http.StatusNotModified
 		for _, k := range notModifiedHeaders {
 			if v := ent.header.Values(k); len(v) > 0 {
 				h[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
@@ -937,28 +939,24 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 		if br != nil {
 			weakenETag(h)
 		}
-		h.Set("Age", age)
-		h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
-		h.Set(CacheHeader, result)
-		w.WriteHeader(http.StatusNotModified)
-		return true
-	}
-	for k, vals := range ent.header {
-		h[k] = append([]string(nil), vals...)
+	} else {
+		for k, vals := range ent.header {
+			h[k] = append([]string(nil), vals...)
+		}
+		if br != nil {
+			brHeader(h, len(br))
+		}
+		// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
+		stripBerthTiming(h)
+		h.Add("Server-Timing", ingressTiming(s.tag))
 	}
 	if ent.br != nil {
 		addVary(h, "Accept-Encoding")
 	}
-	if br != nil {
-		brHeader(h, len(br))
-	}
-	// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
-	stripBerthTiming(h)
-	h.Add("Server-Timing", ingressTiming(s.tag))
-	h.Set("Age", age)
+	h.Set("Age", strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10))
 	h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
 	h.Set(CacheHeader, result)
-	w.WriteHeader(ent.status)
+	w.WriteHeader(status)
 	if body != nil {
 		// A hit does not pass the response inspection, which is where a request gives back its
 		// WAF response transaction. Give it back before the body: a slow reader of a large

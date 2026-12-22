@@ -356,6 +356,47 @@ func TestCacheVary(t *testing.T) {
 	}
 }
 
+func TestCacheVaryChangesOn304(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy string
+		wantCalls    int64
+	}{
+		{"synchronous", "public, max-age=1", 3}, // original, 304, refetch
+		{"background", "public, max-age=1, stale-while-revalidate=30", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := publicApp(tc.policy)
+			app.body = "en"
+			f := cacheFixture(t, app, nil)
+			get := func(lang string) (*http.Response, string) {
+				return f.get("/vary", map[string]string{"Accept-Language": lang})
+			}
+			get("en")
+			app.mu.Lock()
+			app.hook = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", "public, max-age=60")
+				w.Header().Set("Vary", "Accept-Encoding, Accept-Language")
+				if r.Header.Get("If-None-Match") == `"v1"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				_, _ = io.WriteString(w, r.Header.Get("Accept-Language"))
+			}
+			app.mu.Unlock()
+			f.advance(2 * time.Second)
+			if r, body := get("en"); r.StatusCode != http.StatusOK || body != "en" || app.count.Load() != tc.wantCalls {
+				t.Errorf("revalidation: %d %q, origin calls=%d", r.StatusCode, body, app.count.Load())
+			}
+			if r, body := get("de"); body != "de" || r.Header.Get(CacheHeader) != cacheMiss {
+				t.Fatalf("new language got %q (%s)", body, r.Header.Get(CacheHeader))
+			}
+			if _, body := get("en"); body != "en" {
+				t.Fatalf("English got %q", body)
+			}
+		})
+	}
+}
+
 func TestCacheEncodedBody(t *testing.T) {
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)

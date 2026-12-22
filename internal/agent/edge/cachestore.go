@@ -59,7 +59,7 @@ type cacheEntry struct {
 	elem *list.Element // in its tier's LRU
 	disk bool
 	br   *brBody // compressed representation (cachebr.go); nil: not eligible
-	// fixedCost caches cost(): add and remove must use the same number, so refresh keeps it.
+	// fixedCost caches cost() for this version of the headers.
 	fixedCost int64
 
 	// A storage host's entry (storage.go). storage is persisted; the limits below are the
@@ -138,6 +138,7 @@ func (s *cacheStore) configure(memLimit, diskLimit, maxObject int64) {
 	var toRemove []string
 	s.mu.Lock()
 	s.memLimit, s.diskLimit, s.maxObject = memLimit, diskLimit, maxObject
+	s.trimDiskBr()
 	s.evict(&toRemove)
 	s.mu.Unlock()
 	removeFiles(toRemove)
@@ -313,9 +314,7 @@ func (s *cacheStore) touch(e *cacheEntry) {
 func (s *cacheStore) put(e *cacheEntry) bool {
 	e.key = varyKeyEnc(e.primary, e.vary, e.varyVals, e.encoding)
 	e.size = int64(len(e.body))
-	if brEligible(e.status, e.header, e.size, e.encoding) {
-		e.br = &brBody{}
-	}
+	e.updateBrEligibility()
 
 	// Fast pre-check under RLock so unstoreable objects never touch disk.
 	s.mu.RLock()
@@ -459,6 +458,8 @@ func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Ti
 	s.mu.Lock()
 	ne := *e
 	ne.header, ne.storedAt, ne.initAge, ne.ttl, ne.swr, ne.sie, ne.etag, ne.lastMod = header, storedAt, p.initAge, p.ttl, p.swr, p.sie, p.etag, p.lastMod
+	ne.fixedCost = 0
+	ne.updateBrEligibility()
 	if s.entries[e.key] != e {
 		ne.elem = nil
 		s.mu.Unlock()
@@ -473,6 +474,13 @@ func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Ti
 	}
 	if ne.elem != nil {
 		ne.elem.Value = &ne
+	}
+	if ne.br != e.br {
+		s.unchargeBr(e)
+	}
+	if !ne.disk {
+		s.memCost += ne.cost() - e.cost()
+		s.evictMemory()
 	}
 	s.mu.Unlock()
 	if ne.disk {
@@ -499,12 +507,7 @@ func (s *cacheStore) remove(e *cacheEntry, toRemove *[]string) {
 	} else {
 		s.primary[e.primary] = vs
 	}
-	if n := e.brBytes(); n > 0 {
-		s.memCost -= n
-		if e.disk {
-			s.diskBrCost -= n
-		}
-	}
+	s.unchargeBr(e)
 	if e.disk {
 		s.diskLRU.Remove(e.elem)
 		s.diskBytes -= e.size
@@ -547,12 +550,16 @@ func (s *cacheStore) removeEntry(e *cacheEntry) {
 
 // evict trims both tiers to their limits, least recently used first (s.mu held).
 func (s *cacheStore) evict(toRemove *[]string) {
-	for s.memCost > s.memLimit && s.memLRU.Len() > 0 {
-		s.remove(s.memLRU.Back().Value.(*cacheEntry), toRemove)
-		s.evictions.Add(1)
-	}
 	for s.diskBytes > s.diskLimit && s.diskLRU.Len() > 0 {
 		s.remove(s.diskLRU.Back().Value.(*cacheEntry), toRemove)
+		s.evictions.Add(1)
+	}
+	s.evictMemory()
+}
+
+func (s *cacheStore) evictMemory() {
+	for s.memCost > s.memLimit && s.memLRU.Len() > 0 {
+		s.remove(s.memLRU.Back().Value.(*cacheEntry), nil)
 		s.evictions.Add(1)
 	}
 }
@@ -889,8 +896,6 @@ func (s *cacheStore) readMeta(metaPath, bodyPath string) (*cacheEntry, bool) {
 	e := &cacheEntry{key: m.Key, primary: m.Primary, host: m.Host, deploy: m.Deploy, path: m.Path, status: m.Status, header: m.Header, file: bodyPath, size: m.Size,
 		storedAt: m.StoredAt, initAge: time.Duration(m.InitAge), ttl: time.Duration(m.TTL), swr: time.Duration(m.SWR), sie: time.Duration(m.SIE),
 		vary: m.Vary, varyVals: m.VaryVals, encoding: m.Encoding, etag: m.ETag, lastMod: m.LastMod, disk: true, storage: m.Storage}
-	if brEligible(e.status, e.header, e.size, e.encoding) {
-		e.br = &brBody{}
-	}
+	e.updateBrEligibility()
 	return e, true
 }
