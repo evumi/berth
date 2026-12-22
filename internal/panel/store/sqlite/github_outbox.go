@@ -54,6 +54,10 @@ func (s *orgStore) FinishGitHubTask(ctx context.Context, key, claim string, vers
 		return err
 	})
 }
+func (s *orgStore) PostponeGitHubTask(ctx context.Context, key, claim string, version int64, until time.Time) error {
+	_, err := s.d.q.ExecContext(ctx, `UPDATE github_outbox SET claim='',lease_until=0,attempts=attempts-1,next_attempt=CASE WHEN version=? THEN CAST(? AS BIGINT) ELSE 0 END WHERE org_id=? AND key=? AND claim=?`, version, ts(until), s.org, key, claim)
+	return mapErr(err, "github task")
+}
 func (s *systemStore) DueGitHubTasks(ctx context.Context, at time.Time, limit int) ([][2]string, error) {
 	if limit <= 0 {
 		limit = 100

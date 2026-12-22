@@ -81,6 +81,19 @@ func (o *orgStore) FinishGitHubTask(ctx context.Context, key, claim string, vers
 	}
 	return nil
 }
+func (o *orgStore) PostponeGitHubTask(ctx context.Context, key, claim string, version int64, until time.Time) error {
+	defer o.lock()()
+	t := o.s.githubTasks[o.org+"|"+key]
+	if t == nil || t.Claim != claim {
+		return nil
+	}
+	t.Claim, t.LeaseUntil, t.NextAttempt = "", time.Time{}, until
+	t.Attempts--
+	if t.Version != version {
+		t.NextAttempt = time.Time{}
+	}
+	return nil
+}
 func (s *system) DueGitHubTasks(ctx context.Context, at time.Time, limit int) ([][2]string, error) {
 	m := (*Store)(s)
 	m.mu.Lock()

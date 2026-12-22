@@ -116,3 +116,32 @@ func TestFeedbackGivesUpEventually(t *testing.T) {
 		t.Fatalf("still queued: %v %v", rows, err)
 	}
 }
+
+// Waiting for the GitHub App to be configured again is no failed attempt: a report must survive
+// it however long it takes.
+func TestFeedbackWaitsForTheApp(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	if err := st.System().CreateOrg(ctx, &core.Org{ID: "org_b", Name: "b"}, "usr_b", nil); err != nil {
+		t.Fatal(err)
+	}
+	os := st.Org("org_b")
+	if err := os.EnqueueGitHubTask(ctx, &store.GitHubTask{Key: "b1", Kind: "refused", Payload: `{"InstallationID":1,"RepoID":1,"Number":1}`}); err != nil {
+		t.Fatal(err)
+	}
+	f := NewFeedback(New(Config{}), st, nil)
+	f.Forge = &stuckForge{} // GitLab and Gitea reports go on
+	f.drain(ctx)
+	f.Wait()
+	if rows, err := st.System().DueGitHubTasks(ctx, time.Now(), 100); err != nil || len(rows) != 0 {
+		t.Fatalf("asked for again at once: %v %v", rows, err)
+	}
+	at := time.Now().Add(2 * time.Minute)
+	task, err := os.ClaimGitHubTask(ctx, "b1", "c", at, at.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Attempts != 1 {
+		t.Fatalf("%d attempts, want this first one", task.Attempts)
+	}
+}

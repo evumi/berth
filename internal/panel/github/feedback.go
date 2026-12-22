@@ -152,12 +152,15 @@ func (f *Feedback) work(ctx context.Context, org, key string) bool {
 	if errors.Is(err, core.ErrNotFound) {
 		err = nil
 	}
-	retry := time.Time{}
 	if errors.Is(err, errNoApp) {
-		// Kept until the app is configured again, as before GitLab and Gitea feedback
-		// shared this outbox: nothing is acknowledged and lost meanwhile.
-		retry, err = time.Now().Add(time.Minute), nil
+		// Kept until the app is configured again, however long that takes: nothing is
+		// acknowledged and lost meanwhile.
+		if err := os.PostponeGitHubTask(context.Background(), task.Key, task.Claim, task.Version, time.Now().Add(time.Minute)); err != nil {
+			f.log.Warn("postpone github feedback", "err", err)
+		}
+		return true
 	}
+	retry := time.Time{}
 	if err != nil && task.Attempts >= maxFeedbackAttempts {
 		f.log.Warn("github feedback given up", "kind", task.Kind, "attempts", task.Attempts, "err", err)
 	} else if err != nil {
