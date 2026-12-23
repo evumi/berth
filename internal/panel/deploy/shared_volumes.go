@@ -115,6 +115,12 @@ func (r *run) noteVolumeLocks(ctx context.Context, node core.Node) {
 	if len(vols) == 0 || len(with) == 0 {
 		return
 	}
+	slices.Sort(vols)
+	if owner != nil {
+		slices.Sort(with[1:])
+	} else {
+		slices.Sort(with)
+	}
 	what := "volume " + vols[0] + " is"
 	if len(vols) > 1 {
 		what = "volumes " + strings.Join(vols, ", ") + " are"

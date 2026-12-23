@@ -434,7 +434,7 @@ func TestSharedVolumeLockNotice(t *testing.T) {
 				t.Fatalf("owner placed on %s", got)
 			}
 			// Per deployment: the services named, "" for no warning.
-			for i, with := range []string{"", "web", "web, worker", "worker, cron"} {
+			for i, with := range []string{"", "web", "web, worker", "cron, worker"} {
 				if !tc.gv || !tc.share {
 					with = ""
 				}
