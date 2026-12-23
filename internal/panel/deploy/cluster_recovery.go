@@ -44,31 +44,44 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 			}
 			if c.kind == "postgres" && o != c.primary() && c.neverPromoted(ctx, o) {
 				// The claim predates the fence (a fence that failed before Berth withdrew claims
-				// on failure): drop it and lift whatever part of the fence took hold.
-				c.members[o].PromotionPending = false
-				if err := c.r.os.PutDBMember(ctx, c.members[o]); err != nil {
-					return err
-				}
+				// on failure): lift whatever part of the fence took hold and resume the paused
+				// proxies before clearing PromotionPending so a failure or crash retries cleanly.
 				if _, err := c.control(ctx, c.inst[c.primary()], "unfence", "", ""); err != nil {
 					return fmt.Errorf("unfence member %d after the interrupted switchover: %w", c.primary(), err)
+				}
+				if err := c.releaseForPrimary(ctx, o, c.primary()); err != nil {
+					return fmt.Errorf("resume the database proxies after the interrupted switchover: %w", err)
+				}
+				c.members[o].PromotionPending = false
+				if err := c.r.os.PutDBMember(ctx, c.members[o]); err != nil {
+					c.members[o].PromotionPending = true
+					return err
 				}
 				c.r.event(ctx, "", fmt.Sprintf("An interrupted switchover never promoted database member %d (it still replicates); member %d stays the primary.", o, c.primary()))
 				continue
 			}
-			if err := c.finishPromotion(ctx, o, nil); err != nil {
+			st, err := c.status(ctx, o)
+			if err != nil || st.GetRole() != "primary" || !st.GetReady() {
+				return errors.Join(err, fmt.Errorf("member %d promotion is unresolved; the former primary remains fenced", o))
+			}
+			// The switchover paused the proxies and may have stopped before it repointed and
+			// resumed them: without this ProxySQL keeps the target OFFLINE_SOFT, and PgBouncer
+			// stays paused (or points at the old primary) while the deployment reports live.
+			// Resume them BEFORE SetDBPrimary clears PromotionPending so a failure or crash
+			// mid-recovery retries cleanup on the next deployment.
+			if c.kind == "mysql" || c.kind == "postgres" {
+				if err := c.releaseForPrimary(ctx, o, o); err != nil {
+					return fmt.Errorf("resume the database proxies after the interrupted switchover: %w", err)
+				}
+			}
+			if err := c.setPrimary(ctx, o); err != nil {
 				return err
 			}
+			c.members[o].PromotionPending = false
 			// Promoted in place by the interrupted switchover: its container still says replica.
 			if c.inst[o] != nil && (c.kind == "postgres" || c.kind == "mysql" || c.kind == "redis") {
 				if err := c.restartPromoted(ctx, o); err != nil {
 					return err
-				}
-			}
-			// The switchover paused the target on the proxies (ProxySQL) and may have stopped
-			// before it resumed them: without this the member stays OFFLINE_SOFT.
-			if c.kind == "mysql" {
-				if err := c.eng.release(ctx, c); err != nil {
-					return fmt.Errorf("resume the database proxies after the interrupted switchover: %w", err)
 				}
 			}
 		}
@@ -147,6 +160,30 @@ func (c *cluster) neverPromoted(ctx context.Context, o int) bool {
 	}
 	st, err := c.status(ctx, p)
 	return err == nil && st.GetRole() == "primary"
+}
+
+// releaseForPrimary runs the engine's proxy release targeting primary while keeping
+// PromotionPending persisted in the store until release succeeds. The in-memory member
+// state is restored before returning so a failure or crash leaves the claim intact for retry.
+func (c *cluster) releaseForPrimary(ctx context.Context, pending, primary int) error {
+	savedRoles := make(map[int]core.DBRole, len(c.members))
+	for ord, m := range c.members {
+		savedRoles[ord] = m.Role
+		if ord == primary {
+			m.Role = core.DBPrimary
+		} else if m.Role == core.DBPrimary {
+			m.Role = core.DBReplica
+		}
+	}
+	wasPending := c.members[pending].PromotionPending
+	c.members[pending].PromotionPending = false
+	defer func() {
+		for ord, role := range savedRoles {
+			c.members[ord].Role = role
+		}
+		c.members[pending].PromotionPending = wasPending
+	}()
+	return c.eng.release(ctx, c)
 }
 
 // reconcileMongoPrimary records the member the replica set actually elected as the primary

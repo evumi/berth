@@ -1,10 +1,17 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,6 +107,11 @@ func (r *run) predeploy(ctx context.Context) error {
 	if r.jobCfg == nil || len(r.jobCfg.Predeploy) == 0 {
 		return nil
 	}
+	fp := r.predeployFingerprint()
+	if r.predeployDone(fp) {
+		r.event(ctx, "", "The predeploy command already ran for this version; waking without it.")
+		return nil
+	}
 	if r.svc.Stateful && len(r.svc.Volumes) > 0 {
 		return errors.New("predeploy commands are not supported for stateful services with volumes (they would run next to the copy that owns the volumes)")
 	}
@@ -150,9 +162,104 @@ func (r *run) predeploy(ctx context.Context) error {
 		r.logf(ctx, "The predeploy command failed after %s (exit code %d).", since(start), jr.GetExitCode())
 		return errors.New(why)
 	}
+	r.o.predeployed.Store(r.predeployKey(), fp)
 	r.logf(ctx, "The predeploy command finished in %s.", since(start))
 	r.event(ctx, "", "The predeploy command succeeded.")
 	return nil
+}
+
+func (r *run) predeployKey() [2]string { return [2]string{r.svc.ID, r.env.ID} }
+
+// predeployDone reports whether this run only starts again what already went live with its
+// predeploy command: a wake from scale to zero runs the live deployment's image while a visitor
+// waits for the answer. The command runs after all when any resolved input changed (variables,
+// linked database or storage credentials, DuckDB env, config files, command/entrypoint/user,
+// image, or service host), or when the panel restarted. Resuming a paused service is not
+// included: someone chose to start it, possibly with new settings.
+func (r *run) predeployDone(fp string) bool {
+	if r.dep.Trigger != core.TriggerWake || r.dep.RollbackOf == "" {
+		return false
+	}
+	last, ok := r.o.predeployed.Load(r.predeployKey())
+	return ok && last == fp
+}
+
+// predeployFingerprint hashes every already-resolved input that reaches the predeploy container
+// (excluding per-deployment metadata like BERTH_DEPLOYMENT_ID that always changes on wake).
+// No database queries are needed and no values are stored or logged.
+func (r *run) predeployFingerprint() string {
+	h := sha256.New()
+	writeStr := func(s string) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+		_, _ = h.Write(n[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeBytes := func(b []byte) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+		_, _ = h.Write(n[:])
+		_, _ = h.Write(b)
+	}
+	writeInt := func(v int64) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(v))
+		_, _ = h.Write(n[:])
+	}
+	writeStr("image")
+	writeStr(r.image)
+	writeStr("user")
+	writeStr(r.svc.User)
+	writeStr("host")
+	writeStr(r.serviceHost)
+	writeStr("predeploy")
+	writeInt(int64(len(r.jobCfg.Predeploy)))
+	for _, a := range r.jobCfg.Predeploy {
+		writeStr(a)
+	}
+	writeStr("entrypoint")
+	writeInt(int64(len(r.svc.Entrypoint)))
+	for _, a := range r.svc.Entrypoint {
+		writeStr(a)
+	}
+	env := make(map[string]string, len(r.vars)+len(r.duckEnv)+2)
+	for k, v := range r.vars {
+		if !core.DeploymentVariable(k) {
+			env[k] = v
+		}
+	}
+	if r.svc.Source.Type == core.SourceWorker {
+		env["BERTH_WORKER_REVISION"] = r.dep.CommitSHA
+	}
+	maps.Copy(env, r.duckEnv)
+	if _, set := r.vars["PORT"]; r.svc.Port > 0 && !set {
+		env["PORT"] = strconv.Itoa(r.svc.Port)
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	writeStr("env")
+	writeInt(int64(len(keys)))
+	for _, k := range keys {
+		writeStr(k)
+		writeStr(env[k])
+	}
+	files := slices.Clone(r.configFiles)
+	slices.SortFunc(files, func(a, b *agentpb.ContainerFile) int {
+		return cmp.Compare(a.GetPath(), b.GetPath())
+	})
+	writeStr("files")
+	writeInt(int64(len(files)))
+	for _, f := range files {
+		writeStr(f.GetPath())
+		writeInt(int64(f.GetMode()))
+		writeInt(int64(f.GetUid()))
+		writeInt(int64(f.GetGid()))
+		writeBytes(f.GetContent())
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func quoteArgv(argv []string) string {

@@ -26,7 +26,9 @@ import (
 	"github.com/railwayapp/railpack/core"
 	"github.com/railwayapp/railpack/core/logger"
 	"github.com/railwayapp/railpack/core/mise"
+	"github.com/railwayapp/railpack/core/plan"
 
+	berthcore "github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/gitsrc"
 )
 
@@ -60,6 +62,48 @@ func secretsHash(orgKey []byte, secrets map[string]string) string {
 		h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// installSecretsHash is secretsHash for the layers that install dependencies: without the
+// metadata every deployment changes, so that they are reused until a value they may use changes.
+func installSecretsHash(orgKey []byte, secrets map[string]string) string {
+	stable := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		if !berthcore.PerDeployVariable(k) {
+			stable[k] = v
+		}
+	}
+	return secretsHash(orgKey, stable)
+}
+
+// setSecretHashes passes both hashes to a Dockerfile Berth generated. Secret mount contents are
+// absent from BuildKit's cache keys; these digests (never the values) stand in for them:
+// BERTH_INSTALL_HASH before the install step, BERTH_SECRETS_HASH before the build step.
+func setSecretHashes(attrs map[string]string, orgKey []byte, secrets map[string][]byte) {
+	if len(secrets) == 0 {
+		return
+	}
+	env := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		env[k] = string(v)
+	}
+	attrs["build-arg:BERTH_INSTALL_HASH"] = installSecretsHash(orgKey, env)
+	attrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(orgKey, env)
+}
+
+// writeRailpackPlan writes the unmodified Railpack plan to planDir. Install steps must keep
+// "*" when Railpack emits it: narrowing step.Secrets in railpack@v0.43.0 activates an unpinned
+// alpine:latest helper image and an unkeyed sha256sum /used-secrets-hash step, violating the
+// per-org HMAC secretsHash invariant above.
+func writeRailpackPlan(planDir string, p *plan.BuildPlan) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("railpack: marshal plan: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(planDir, railpackPlanFile), b, 0o600); err != nil {
+		return fmt.Errorf("railpack: write plan: %w", err)
+	}
+	return nil
 }
 
 // railpackCacheKey prefixes every mount cache id so caches never cross projects (and, with
@@ -126,14 +170,7 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 		if r.res == nil || !r.res.Success || r.res.Plan == nil {
 			return errors.New("railpack: could not plan the app (see build log)")
 		}
-		b, err := json.Marshal(r.res.Plan)
-		if err != nil {
-			return fmt.Errorf("railpack: marshal plan: %w", err)
-		}
-		if err := os.WriteFile(filepath.Join(planDir, railpackPlanFile), b, 0o600); err != nil {
-			return fmt.Errorf("railpack: write plan: %w", err)
-		}
-		return nil
+		return writeRailpackPlan(planDir, r.res.Plan)
 	})
 }
 

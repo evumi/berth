@@ -235,6 +235,18 @@ func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostE
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
+		// Receive the bounded body before taking a shared forwarding slot so slow clients on
+		// one tenant cannot tie up slots needed by other sites on the node.
+		body, err := receiveBody(w, r, maxAnalyticsEvent)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if len(body) > maxAnalyticsEvent {
+			http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		// The routing key (no port, no trailing dot, lower case): "example.com." is the same
 		// site as "example.com" and shares its slots.
 		release, limit := s.analyticsUp.admit(hostOnly(r.Host))
@@ -243,29 +255,18 @@ func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostE
 			if now, last := time.Now().Unix(), s.analyticsUp.warned.Load(); now-last >= 60 && s.analyticsUp.warned.CompareAndSwap(last, now) {
 				s.log.Warn("edge: analytics events refused, forwarding is at its limit", "host", hostKey(r), "limit", limit)
 			}
-			w.Header().Set("Cache-Control", "no-store")
 			http.Error(w, "analytics busy", http.StatusServiceUnavailable)
 			return
 		}
 		defer release()
-		s.forwardEvent(w, r, e)
+		s.forwardEvent(w, r, e, body)
 	}
 }
 
 // forwardEvent posts the beacon to the provider with the visitor's address and user agent
 // (the provider derives unique visitors and countries from them). Cookies stay here. The
 // upstream call outlives the visitor's connection: beacons are often sent while a page unloads.
-func (s *Server) forwardEvent(w http.ResponseWriter, r *http.Request, e *hostEntry) {
-	w.Header().Set("Cache-Control", "no-store")
-	body, err := outbound.ReadLimited(r.Body, maxAnalyticsEvent)
-	if err == outbound.ErrTooLarge {
-		http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
+func (s *Server) forwardEvent(w http.ResponseWriter, r *http.Request, e *hostEntry, body []byte) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), analyticsUpstreamTTL)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.analytics.DataAPI, bytes.NewReader(body))

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { HeadContent, Link, Outlet, Scripts, createRootRouteWithContext } from '@tanstack/react-router'
+import { HeadContent, Link, Outlet, Scripts, createRootRouteWithContext, useHydrated } from '@tanstack/react-router'
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
 import appCss from '@/styles.css?url'
 import 'skullet/styles.css'
@@ -7,13 +7,14 @@ import { LoadingProvider } from '@/components/loading'
 import { themeBootScript } from '@/lib/theme'
 import { useInputModality } from '@/lib/input-modality'
 import { sidebarBootScript } from '@/lib/sidebar'
-import { homeBootScript } from '@/components/landing/skeleton'
+import { RoutePending, homeBootScript } from '@/components/landing/skeleton'
+import { langBootScript } from '@/lib/lang-boot'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
-import { ServerWarnings } from '@/components/quota'
+import { ServerWarnings } from '@/components/server-warnings'
 import { Button } from '@/components/ui/button'
-import { HeroLayout } from '@/components/shell'
-import { useT, errorText } from '@/i18n'
+import { HeroLayout } from '@/components/hero-layout'
+import { useT, errorText, loadActiveLang, useLangBootError } from '@/i18n'
 import { CircleAlert, Link2Off, RotateCw } from 'lucide-react'
 import { useAssetRecovery } from '@/components/app-recovery'
 
@@ -73,6 +74,7 @@ function RootDocument({ children }: { children: ReactNode }) {
         <script dangerouslySetInnerHTML={{ __html: themeBootScript }} />
         <script dangerouslySetInnerHTML={{ __html: sidebarBootScript }} />
         <script dangerouslySetInnerHTML={{ __html: homeBootScript }} />
+        <script dangerouslySetInnerHTML={{ __html: langBootScript }} />
         <HeadContent />
       </head>
       <body>
@@ -85,9 +87,19 @@ function RootDocument({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext()
+  // Every hard load hydrates the one shell prerendered for "/". Whatever page the address names,
+  // the first render has to repeat that shell, or React drops it and starts over.
+  const hydrated = useHydrated()
+  const langBootError = useLangBootError()
   return (
     <QueryClientProvider client={queryClient}>
-      <Outlet />
+      {!hydrated ? (
+        <RoutePending />
+      ) : langBootError ? (
+        <RootError error={langBootError} reset={() => void loadActiveLang()} />
+      ) : (
+        <Outlet />
+      )}
       <Toaster />
       <ServerWarnings />
     </QueryClientProvider>

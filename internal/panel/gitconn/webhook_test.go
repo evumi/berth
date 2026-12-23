@@ -653,3 +653,102 @@ func TestWebhookUnverifiableEvents(t *testing.T) {
 		t.Fatalf("prs %+v: the repository name must come from the instance", w.h.prs)
 	}
 }
+
+// A repo admin on a shared connection knows the webhook secret and can forge updated_at (e.g.
+// 2099-01-01T00:00:00Z) in a payload. verifyPull must overwrite ev.UpdatedAt with the instance
+// API's timestamp, and zero it on the API-error close fallback so git_push_heads is never
+// poisoned.
+func TestVerifyPullOverwritesForgedUpdatedAt(t *testing.T) {
+	const forged = "2099-01-01T00:00:00Z"
+	realTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("gitlab verified and fallback close", func(t *testing.T) {
+		w := newWhFx(t, func(f *fx) *core.GitConnection { f.glRepo(55, "acme/web"); return f.glConn() })
+		send := func(delivery, action string, iid int) {
+			t.Helper()
+			body := glMR(action, iid, 55, 55)
+			body["object_attributes"].(map[string]any)["updated_at"] = forged
+			if rec := w.serve(w.conn.ID, glRequest(t, "Merge Request Hook", w.sec, delivery, body)); rec.Code != http.StatusAccepted {
+				t.Fatalf("%s: %d %s", delivery, rec.Code, rec.Body)
+			}
+			w.wh.Wait()
+		}
+
+		// Normal verify: instance timestamp replaces the forged 2099 timestamp.
+		w.gl.SetMergeRequest(gitlabtest.MergeRequest{
+			Project: 55, IID: 1, SHA: sha1, SourceBranch: "feat", SourceProject: 55,
+			UpdatedAt: realTime.Format(time.RFC3339),
+		})
+		send("ts-1", "open", 1)
+
+		// Normal verify when instance omits updated_at: forged timestamp is zeroed, not preserved.
+		w.gl.SetMergeRequest(gitlabtest.MergeRequest{
+			Project: 55, IID: 2, SHA: sha1, SourceBranch: "feat", SourceProject: 55,
+		})
+		send("ts-2", "open", 2)
+
+		// API-error close fallback: forged timestamp is explicitly zeroed.
+		w.gl.FailNext("GET /projects/55", 502, `{"message":"bad gateway"}`, 1)
+		send("ts-3", "close", 3)
+
+		w.h.mu.Lock()
+		defer w.h.mu.Unlock()
+		if len(w.h.prs) != 3 {
+			t.Fatalf("prs = %+v, want 3", w.h.prs)
+		}
+		if got := w.h.prs[0].Ev.UpdatedAt; !got.Equal(realTime) {
+			t.Fatalf("verified UpdatedAt = %v, want %v", got, realTime)
+		}
+		if got := w.h.prs[1].Ev.UpdatedAt; !got.IsZero() {
+			t.Fatalf("verified UpdatedAt without instance timestamp = %v, want zero", got)
+		}
+		if got := w.h.prs[2].Ev.UpdatedAt; !got.IsZero() {
+			t.Fatalf("fallback close UpdatedAt = %v, want zero (forged timestamp leaked)", got)
+		}
+	})
+
+	t.Run("gitea verified and fallback close", func(t *testing.T) {
+		w := newWhFx(t, func(f *fx) *core.GitConnection {
+			f.gt.AddRepo(giteatest.Repo{ID: 7, FullName: "acme/api", DefaultBranch: "main"})
+			return f.gtConn()
+		})
+		post := func(delivery, action string, number int) {
+			t.Helper()
+			repo := map[string]any{"id": 7, "full_name": "acme/api", "default_branch": "main"}
+			b, _ := json.Marshal(map[string]any{"action": action, "number": number, "pull_request": map[string]any{
+				"number": number, "title": "T", "updated_at": forged,
+				"head": map[string]any{"ref": "topic", "sha": sha1, "repo": repo},
+				"base": map[string]any{"ref": "main", "repo": repo}}})
+			r := httptest.NewRequest(http.MethodPost, "/x", bytes.NewReader(b))
+			r.Header.Set("X-Gitea-Event", "pull_request")
+			r.Header.Set("X-Gitea-Delivery", delivery)
+			r.Header.Set("X-Gitea-Signature", giteatest.Sign(w.sec, b))
+			if rec := w.serve(w.conn.ID, r); rec.Code != http.StatusAccepted {
+				t.Fatalf("%s: %d %s", delivery, rec.Code, rec.Body)
+			}
+			w.wh.Wait()
+		}
+
+		w.gt.SetPull("acme/api", giteatest.Pull{
+			Number: 1, HeadSHA: sha1, HeadRef: "topic", HeadRepoID: 7,
+			UpdatedAt: realTime.Format(time.RFC3339),
+		})
+		post("gts-1", "opened", 1)
+
+		w.gt.ForceStatus = 502
+		post("gts-2", "closed", 2)
+		w.gt.ForceStatus = 0
+
+		w.h.mu.Lock()
+		defer w.h.mu.Unlock()
+		if len(w.h.prs) != 2 {
+			t.Fatalf("prs = %+v, want 2", w.h.prs)
+		}
+		if got := w.h.prs[0].Ev.UpdatedAt; !got.Equal(realTime) {
+			t.Fatalf("gitea verified UpdatedAt = %v, want %v", got, realTime)
+		}
+		if got := w.h.prs[1].Ev.UpdatedAt; !got.IsZero() {
+			t.Fatalf("gitea fallback close UpdatedAt = %v, want zero", got)
+		}
+	})
+}

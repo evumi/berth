@@ -1283,7 +1283,8 @@ func (o *Orchestrator) offlineTarget(ctx context.Context, svc *core.Service, env
 	var allowed []string
 	wrongArch := false
 	for _, n := range all {
-		if n.Worker && !n.Cordoned && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService && o.connected(n.ID) {
+		// What moves is bound to a node by its data or its port: never to an ephemeral one.
+		if n.Worker && !n.Cordoned && !n.Ephemeral && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService && o.connected(n.ID) {
 			// The move reuses the live image; a node of another architecture cannot start it.
 			if core.ArchMismatch(arch, n.Arch) {
 				wrongArch = true

@@ -7,6 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +26,16 @@ import (
 // sendConcurrency bounds how many nodes sync() talks to at once (G4): Put() must not queue
 // behind a sync() that is serially waiting out 5-second Send timeouts one node at a time.
 const sendConcurrency = 8
+
+// routeRetryEvery is the earliest the manager asks again for a route push that failed for the
+// same desired state: the refresher already retries with its own backoff in between.
+const routeRetryEvery = time.Minute
+
+// maxGeoBytes bounds the geo profiles one route push carries. Every host repeats the full
+// rule list (up to 48 KiB), so enough opted-in domains would push a message past the 16 MiB
+// limit of the control stream, which ends it for every ingress node. A quarter of the limit
+// leaves the rest of the push its room.
+const maxGeoBytes = 4 << 20
 
 type Agents interface {
 	Connected(string) bool
@@ -59,6 +73,7 @@ type View struct {
 	Nodes           []NodeStatus     `json:"nodes"`
 	DatabaseVersion string           `json:"database_version"`
 	Error           string           `json:"error,omitempty"`
+	DroppedHosts    int              `json:"dropped_hosts,omitempty"`
 }
 type Manager struct {
 	c Config
@@ -84,6 +99,13 @@ type Manager struct {
 	// revision; see Put) and is sent right away, bypassing backoff for the old desired state.
 	lastSig map[string]desiredSig
 	wake    chan struct{}
+
+	// routeFailedKey/At: the last desired state whose route push failed, and when. The
+	// refresher retries failed nodes itself with its own backoff; asking again for the same
+	// state sooner would push every route to every healthy node again.
+	routeFailedKey string
+	routeFailedAt  time.Time
+	geoDropped     int // hosts left without geo routing by the size budget, for the log
 }
 type desiredSig struct {
 	enabled  bool
@@ -181,6 +203,10 @@ func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
 func (m *Manager) Kick() {
 	m.mu.Lock()
 	m.applied = ""
+	// A new service toggle or setting change keeps the same snapshot key when GeoPlatform and
+	// node readiness did not change; clear route failure backoff so it pushes right away.
+	m.routeFailedKey = ""
+	m.routeFailedAt = time.Time{}
 	m.generation++
 	m.mu.Unlock()
 	select {
@@ -252,7 +278,7 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 	hash := sha256.Sum256(b)
 	key := hex.EncodeToString(hash[:])
 	m.mu.Lock()
-	applied, why := m.applied, m.routeError
+	applied, why, dropped := m.applied, m.routeError, m.geoDropped
 	m.mu.Unlock()
 	if p.Enabled {
 		v.State = "preparing"
@@ -265,6 +291,12 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 		for _, n := range v.Nodes {
 			if n.State == "failed" || n.State == "agent_too_old" {
 				v.State = "failed"
+			}
+		}
+		if dropped > 0 {
+			v.DroppedHosts = dropped
+			if v.State == "active" {
+				v.State = "degraded"
 			}
 		}
 	} else if !wantsDatabase(p) {
@@ -280,6 +312,9 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 	// that no longer exists. Surface it instead of silently selecting nothing (G7).
 	if v.Error == "" && !defaultNodeExists {
 		v.Error = "The saved default fallback node no longer exists; choose another node and save"
+	}
+	if v.Error == "" && p.Enabled && dropped > 0 {
+		v.Error = fmt.Sprintf("%d opted-in domain(s) exceeded the route push geo profile budget and are served without geographic routing", dropped)
 	}
 	return v, ready, key, nil
 }
@@ -331,10 +366,12 @@ func (m *Manager) sync(ctx context.Context) {
 	// Remove geographic routes before unloading readers. Edge still has safe fallback
 	// when a node restarts or becomes unavailable between heartbeat and route delivery.
 	m.mu.Lock()
-	needs := m.applied != key
+	unconfirmed := m.applied != key && m.c.Routes != nil
+	due := unconfirmed && !(m.routeFailedKey == key && time.Since(m.routeFailedAt) < routeRetryEvery)
 	m.mu.Unlock()
-	if needs && m.c.Routes != nil {
+	if due {
 		err = m.c.Routes.RefreshRoutes(ctx)
+		unconfirmed = err != nil
 		m.mu.Lock()
 		if err == nil {
 			// Service policies are read during rendering, outside the snapshot hash.
@@ -343,13 +380,17 @@ func (m *Manager) sync(ctx context.Context) {
 				m.applied = key
 			}
 			m.routeError = ""
+			m.routeFailedKey = ""
 		} else {
 			m.routeError = "Some ingress nodes have not confirmed the routing configuration"
+			m.routeFailedKey, m.routeFailedAt = key, time.Now()
 		}
 		m.mu.Unlock()
-		if err != nil && !v.Settings.Enabled {
-			return
-		}
+	}
+	// With no database wanted all that is left is unloading them, which waits for the routes: some
+	// node may still hold geographic ones.
+	if unconfirmed && !wantsDatabase(v.Settings) {
+		return
 	}
 	if m.c.Agents == nil {
 		return
@@ -460,6 +501,7 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		return nil, err
 	}
 	if !ready {
+		m.warnGeoDropped(0, 0, 0)
 		return out, nil
 	}
 	ip, err := m.c.IPs.ClientIP(ctx)
@@ -478,6 +520,11 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 	svcs := map[[2]string]*core.Service{}
 	envs := map[[2]string]*core.Environment{}
 	policies := map[[2]string]*core.ServiceGeoRouting{}
+	type geoHostRef struct {
+		id        string
+		createdAt time.Time
+	}
+	var geoHosts []geoHostRef
 	for _, d := range ds {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
@@ -503,21 +550,27 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		env, seenEnv := envs[ek]
 		if !seenEnv {
 			env, err = os.Environment(ctx, d.EnvironmentID)
-			if err != nil {
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return nil, err
+			}
+			if err != nil {
+				env = nil // deleted meanwhile: skip the domain, never fail another tenant's render
 			}
 			envs[ek] = env
 		}
-		if env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
+		if env == nil || env.ProjectID != svc.ProjectID || env.Status == core.EnvDeleted {
 			continue
 		}
 		policy, seenPolicy := policies[sk]
 		if !seenPolicy {
 			policy, err = os.ServiceGeoRouting(ctx, svc.ID)
-			if err != nil {
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return nil, err
 			}
-			policies[sk] = policy
+			policies[sk] = policy // nil when the service was deleted meanwhile
+		}
+		if policy == nil {
+			continue
 		}
 		enabled := policy.Previews
 		if env.Kind == core.EnvProduction {
@@ -526,9 +579,44 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 		if !enabled {
 			continue
 		}
-		h := out.Hosts[d.ID]
-		h.Geo = &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, DefaultNodeAuto: v.Settings.DefaultNodeAuto, Rules: v.Settings.Rules, ClientIP: ip}
-		out.Hosts[d.ID] = h
+		geoHosts = append(geoHosts, geoHostRef{id: d.ID, createdAt: d.CreatedAt})
+	}
+	profile := &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, DefaultNodeAuto: v.Settings.DefaultNodeAuto, Rules: v.Settings.Rules, ClientIP: ip}
+	b, _ := json.Marshal(profile)
+	// Hosts beyond the budget are served without geo routing. Order oldest domains first
+	// (CreatedAt ascending, ID as tie-breaker) so adding a new domain with a random dom_ ID
+	// never evicts an existing domain from geo routing.
+	if limit := maxGeoBytes / max(len(b), 1); len(geoHosts) > limit {
+		slices.SortFunc(geoHosts, func(a, b geoHostRef) int {
+			if !a.createdAt.Equal(b.createdAt) {
+				if a.createdAt.Before(b.createdAt) {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.id, b.id)
+		})
+		m.warnGeoDropped(len(geoHosts)-limit, limit, len(b))
+		geoHosts = geoHosts[:limit]
+	} else {
+		m.warnGeoDropped(0, limit, len(b))
+	}
+	for _, ref := range geoHosts {
+		h := out.Hosts[ref.id]
+		h.Geo = profile
+		out.Hosts[ref.id] = h
 	}
 	return out, nil
+}
+
+// warnGeoDropped logs when the number of hosts left without geo routing changes.
+func (m *Manager) warnGeoDropped(dropped, limit, profileBytes int) {
+	m.mu.Lock()
+	changed := m.geoDropped != dropped
+	m.geoDropped = dropped
+	m.mu.Unlock()
+	if changed && dropped > 0 {
+		slog.Warn("geo routing: too many domains opted in for one route push; the rest are served without it",
+			"served", limit, "without", dropped, "profile_bytes", profileBytes, "budget_bytes", maxGeoBytes)
+	}
 }

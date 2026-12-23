@@ -904,6 +904,104 @@ func TestCatchUpCopiesWhatTheOldStorageAcceptedLast(t *testing.T) {
 	}
 }
 
+// An upload through the panel uses the administrator's key, which a switch does not revoke. One
+// that began before the switch still goes to the old storage and must reach the new one.
+func TestCatchUpWaitsForPanelUploads(t *testing.T) {
+	f := migSetup(t)
+	f.seed(t)
+	bucket := f.bucketID(t, "uploads")
+	f.migrate(t)
+	f.until(t, "the final pass", step(stepFinal))
+	ctx, slow, sent := context.Background(), newSlowBody(), make(chan error, 1)
+	go func() {
+		sent <- f.m.Upload(ctx, "org1", "project", "", bucket, Object{Key: "report.pdf", Metadata: map[string]string{}}, slow, false)
+	}()
+	<-slow.started
+	f.until(t, "the switch", switched)
+	f.clock = f.clock.Add(time.Minute)
+	later, laterSent := newSlowBody(), make(chan error, 1) // to the new storage: nothing waits for it
+	go func() {
+		laterSent <- f.m.Upload(ctx, "org1", "project", "", bucket, Object{Key: "later.pdf", Metadata: map[string]string{}}, later, false)
+	}()
+	<-later.started
+	for range 5 {
+		f.tick(t)
+	}
+	if d := f.doc(t); d.Archive.CatchUp != catchUpPending {
+		t.Fatal("the last copy did not wait for the upload")
+	}
+	close(slow.finish)
+	must(t, <-sent)
+	f.until(t, "the catch-up", finished)
+	if _, ok := f.nw.objects["uploads"]["report.pdf"]; !ok {
+		t.Fatal("the uploaded file is missing from the storage in use")
+	}
+	close(later.finish)
+	must(t, <-laterSent)
+	if _, ok := f.nw.objects["uploads"]["later.pdf"]; !ok {
+		t.Fatal("the later file went to the old storage")
+	}
+}
+
+// An NTP backward clock jump before the storage switch must not cause catch-up to treat an
+// in-flight upload to the old storage as having started after the switch, nor let archive
+// expiry drop the archived storage while an upload targeting it is still running.
+func TestCatchUpWaitsForPanelUploadsAcrossNTPBackwardStep(t *testing.T) {
+	f := migSetup(t)
+	f.seed(t)
+	bucket := f.bucketID(t, "uploads")
+	f.migrate(t)
+	f.until(t, "the final pass", step(stepFinal))
+
+	ctx := context.Background()
+	slow, sent := newSlowBody(), make(chan error, 1)
+	go func() {
+		sent <- f.m.Upload(ctx, "org1", "project", "", bucket, Object{Key: "ntp-report.pdf", Metadata: map[string]string{}}, slow, false)
+	}()
+	<-slow.started
+
+	// Step the wall clock backward BEFORE the switch so a.Since is earlier than the upload's start.
+	f.clock = f.clock.Add(-30 * time.Minute)
+	f.until(t, "the switch", switched)
+
+	// An upload started after the switch targets the new cluster and must not block catch-up.
+	later, laterSent := newSlowBody(), make(chan error, 1)
+	go func() {
+		laterSent <- f.m.Upload(ctx, "org1", "project", "", bucket, Object{Key: "ntp-after.pdf", Metadata: map[string]string{}}, later, false)
+	}()
+	<-later.started
+
+	for range 5 {
+		f.tick(t)
+	}
+	if d := f.doc(t); d.Archive == nil || d.Archive.CatchUp != catchUpPending {
+		t.Fatalf("catch-up completed early after NTP backward step: %+v", d.Archive)
+	}
+
+	// Jumping past ExpiresAt while an upload to the archived storage is still in flight must not
+	// drop the archive out from under the upload.
+	beforeExpiry := f.clock
+	f.clock = f.doc(t).Archive.ExpiresAt.Add(time.Hour)
+	f.tick(t)
+	if d := f.doc(t); d.Archive == nil {
+		t.Fatal("archive expired while an upload targeting it was still in flight")
+	}
+	f.clock = beforeExpiry
+
+	close(slow.finish)
+	must(t, <-sent)
+	f.until(t, "the catch-up", finished)
+	if _, ok := f.nw.objects["uploads"]["ntp-report.pdf"]; !ok {
+		t.Fatal("the pre-switch upload is missing from the new cluster after NTP backward step")
+	}
+
+	close(later.finish)
+	must(t, <-laterSent)
+	if _, ok := f.nw.objects["uploads"]["ntp-after.pdf"]; !ok {
+		t.Fatal("the post-switch upload did not land on the new cluster")
+	}
+}
+
 func TestCrossTenantMigrationCalls(t *testing.T) {
 	f := migSetup(t)
 	ctx := context.Background()

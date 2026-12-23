@@ -3,6 +3,8 @@ package edge
 import (
 	"math"
 	"net/http"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -126,6 +128,10 @@ func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cachePa
 			p.vary = append(p.vary, http.CanonicalHeaderKey(v))
 		}
 	}
+	if len(p.vary) > 1 {
+		sort.Strings(p.vary)
+		p.vary = slices.Compact(p.vary)
+	}
 	date, hasDate := http.ParseTime(h.Get("Date"))
 	switch {
 	case c.hasSMaxAge:
@@ -165,6 +171,35 @@ func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cachePa
 	}
 	p.initAge = max(apparent, corrected)
 	return p, true
+}
+
+// sameVarySet compares two Vary header token lists independent of order or duplicates
+// (handling both canonicalized lists and legacy unsorted disk-restored entries).
+func sameVarySet(a, b []string) bool {
+	if slices.Equal(a, b) {
+		return true
+	}
+	norm := func(xs []string) []string {
+		if len(xs) <= 1 {
+			return xs
+		}
+		cp := slices.Clone(xs)
+		sort.Strings(cp)
+		return slices.Compact(cp)
+	}
+	return slices.Equal(norm(a), norm(b))
+}
+
+// entryAcceptsEncoding reports whether r accepts e's stored encoding or a ready br copy.
+func entryAcceptsEncoding(r *http.Request, e *cacheEntry) bool {
+	if acceptsEncoding(r, e.encoding) {
+		return true
+	}
+	if e.br != nil && e.br.body.Load() != nil {
+		_, ok := brPreferredWeight(r.Header)
+		return ok
+	}
+	return false
 }
 
 // acceptsEncoding: the request can take a body in the entry's Content-Encoding (RFC 9110

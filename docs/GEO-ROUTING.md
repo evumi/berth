@@ -355,6 +355,15 @@ GOTOOLCHAIN=auto go test ./internal/agent/edge -run TestGeo -bench BenchmarkGeoP
 - Older ingress agents cannot pass the explicit `Hello.geo_routing` capability gate. A previous
   connection's ready report cannot activate a reconnected node. Route application is confirmed
   per ingress, not a claim of a simultaneous atomic switch across all machines.
+- When one ingress does not confirm a route push, the route refresher retries it with its own
+  backoff; the manager asks for another full push of the same state no sooner than a minute
+  later (a changed setting goes out at once). Databases are unloaded only after the routes that
+  used them were confirmed; loading them never waits for that, city headers included.
+- Every opted-in host carries the full rule list in its route entry (up to 48 KiB), and one
+  push must stay under the 16 MiB limit of the control stream. The geo profiles of one push
+  therefore share a 4 MiB budget: when more domains are opted in than fit (about 350 with 249
+  countries and 3 regions each; thousands with a short list), the rest, by domain id, are served
+  without geographic routing and the panel logs a warning. The wire format is unchanged.
 
 ## View Edge runtime logs in the panel
 

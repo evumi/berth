@@ -40,6 +40,8 @@ type WorkflowJobEvent struct {
 	Status         string
 	Conclusion     string
 	Labels         []string
+	// RunnerName is the runner GitHub gave the job; empty until one has it.
+	RunnerName string
 }
 
 // Webhook serves POST /api/v1/github/webhook.
@@ -227,6 +229,7 @@ type payload struct {
 		Status     string   `json:"status"`
 		Conclusion string   `json:"conclusion"`
 		Labels     []string `json:"labels"`
+		RunnerName string   `json:"runner_name"`
 	} `json:"workflow_job"`
 	Action       string `json:"action"`
 	Installation struct {
@@ -250,9 +253,10 @@ type payload struct {
 	// pull_request
 	Number      int `json:"number"`
 	PullRequest struct {
-		Title  string `json:"title"`
-		Merged bool   `json:"merged"`
-		Head   struct {
+		Title     string          `json:"title"`
+		Merged    bool            `json:"merged"`
+		UpdatedAt json.RawMessage `json:"updated_at"`
+		Head      struct {
 			SHA  string `json:"sha"`
 			Ref  string `json:"ref"`
 			Repo *struct {
@@ -311,6 +315,7 @@ func (h *Webhook) Handle(ctx context.Context, event string, body []byte) error {
 			Status:         p.WorkflowJob.Status,
 			Conclusion:     p.WorkflowJob.Conclusion,
 			Labels:         p.WorkflowJob.Labels,
+			RunnerName:     p.WorkflowJob.RunnerName,
 		})
 	case "installation":
 		h.App.Forget(p.Installation.ID)
@@ -361,7 +366,7 @@ func (h *Webhook) Handle(ctx context.Context, event string, body []byte) error {
 		}
 		ev := PullRequestEvent{Action: p.Action, InstallationID: p.Installation.ID, RepoID: pr.Base.Repo.ID,
 			RepoFullName: pr.Base.Repo.FullName, Number: p.Number, Title: pr.Title, HeadSHA: pr.Head.SHA,
-			HeadRef: pr.Head.Ref, Merged: pr.Merged}
+			HeadRef: pr.Head.Ref, Merged: pr.Merged, UpdatedAt: parseTime(pr.UpdatedAt)}
 		if pr.Head.Repo != nil {
 			ev.HeadRepoID = pr.Head.Repo.ID
 		}

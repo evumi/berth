@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/gitprovider"
@@ -293,9 +294,10 @@ func (c *client) PullRequest(ctx context.Context, repo *gitprovider.Repo, number
 		return nil, err
 	}
 	var pr struct {
-		State  string `json:"state"` // open | closed
-		Merged bool   `json:"merged"`
-		Head   struct {
+		State     string `json:"state"` // open | closed
+		Merged    bool   `json:"merged"`
+		UpdatedAt string `json:"updated_at"`
+		Head      struct {
 			SHA  string `json:"sha"`
 			Ref  string `json:"ref"`
 			Repo *struct {
@@ -318,6 +320,9 @@ func (c *client) PullRequest(ctx context.Context, repo *gitprovider.Repo, number
 		Open: pr.State == "open", Merged: pr.Merged}
 	if pr.Head.Repo != nil {
 		info.HeadRepoID = pr.Head.Repo.ID
+	}
+	if t, err := time.Parse(time.RFC3339, pr.UpdatedAt); err == nil {
+		info.UpdatedAt = t.UTC()
 	}
 	return info, nil
 }

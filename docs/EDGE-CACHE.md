@@ -1,9 +1,10 @@
 # Edge HTTP response cache
 
 A per-ingress-node response cache inside the edge proxy (`internal/agent/edge/cache*.go`).
-RFC 9111 semantics, only for responses the backend explicitly allows. No cross-node sharing,
-no forced-caching rules (public buckets' download domains are the one exception, "Storage hosts"), no transforms. Every ordinary application hostname goes through the
-edge (ARCHITECTURE "Application error provenance"), so every public HTTP service can use it.
+Each node stores responses the backend explicitly allows it to cache. Public bucket download
+domains can also use the bucket's cache settings (see "Storage hosts"). Every ordinary
+application hostname goes through the edge (ARCHITECTURE "Application error provenance"),
+so every public HTTP service can use it.
 
 ## What is cached
 
@@ -32,8 +33,8 @@ declaration a shared response may be served to other visitors.
 ## Key
 
 `host + deployment_id + GET + canonical path?query` (query pairs sorted) is the primary key.
-The response's `Vary` names (minus `Accept-Encoding`: Traefik compresses on the client leg, the
-edge sees plain bodies) select the stored variant by the request's header values. An entry
+The response's `Vary` names (minus `Accept-Encoding`: most applications answer with plain
+bodies, see "Compressed copies") select the stored variant by the request's header values. An entry
 whose body carries a `Content-Encoding` is served only to requests whose `Accept-Encoding`
 lists it. `deployment_id` in the key makes a new deployment an automatic invalidation; old
 entries age out by LRU.
@@ -56,6 +57,52 @@ injection counters (pages that got the snippet, pages left without it by reason,
 are kept the same way in `edge-analytics.json` next to the saved edge table; a host that left
 the table is dropped from it.
 
+The memory limit counts what an entry really holds: body, headers, keys and bookkeeping (a
+redirect without a body is over a kilobyte), so many small responses cannot outgrow it. The
+agent raises its own soft memory limit (128 MiB) by the cache's `memory_mb` and the static hot
+cache's 128 MiB when it applies the table, unless the operator set `GOMEMLIMIT`: a live heap over
+the limit keeps the garbage collector running and slows every request on the node.
+
+### Compressed copies
+
+The edge can keep a Brotli (`br`) copy of an uncompressed 200 response between 1 KiB and 8 MiB
+for compressible types such as text, JSON, JavaScript, XML, SVG and WASM. The first eligible
+hit starts background compression. Only one compression runs at a time per node. A busy node
+can try again on a later hit. The edge keeps the copy if it saves at least 10% and fits within
+512 KiB. Later hits can use it directly, so Traefik avoids compressing the same bytes on every
+request. Other clients get the stored representation from the edge. Traefik can still apply
+its own `zstd`, `br` or `gzip` compression.
+
+The client must explicitly accept `br` without preferring `identity` or another coding (such as
+`zstd` or `gzip`) via RFC 9110 q-values. The edge skips this
+transformation if the request or response says `Cache-Control: no-transform` or if the
+response carries a digest. It sends a weak ETag for the compressed copy and includes
+`Vary: Accept-Encoding` on cacheable compressible responses, including misses and conditional
+304 responses.
+If the origin changes these restrictions during revalidation, the edge checks the new
+headers before reusing a copy.
+
+Compressed copies count toward `memory_mb` (and are reported in `edge_cache_bytes{tier="memory"}`).
+Copies of disk entries can use up to a quarter of that budget. Exceeding or reducing the budget
+drops the least recently used copies as needed while
+keeping the original bodies on disk. A restart discards the compressed copies.
+
+### Measuring compression cost
+
+Run this benchmark from the repository root to compare compressing every memory hit with
+serving a warmed Brotli copy of the same 256 KiB JavaScript payload.
+
+```sh
+GOTOOLCHAIN=auto go test ./internal/agent/edge -run '^$' -bench '^BenchmarkEdgeCacheBrotliHit$' -benchmem -count=3
+```
+
+Both cases use the same Brotli level and verify the decoded body before timing. The benchmark
+excludes the initial compression of the cached copy, Traefik, TLS and network I/O. To measure
+the effect on a running ingress, warm the URL with a client that accepts Brotli, then check
+for `X-Berth-Cache: HIT` and `Content-Encoding: br`. Compare the combined CPU time of Traefik
+and the agent per completed request at the same concurrency. Measure a `no-store` response
+separately as a control.
+
 ## Freshness
 
 Age is RFC 9111 §4.2.3: `max(now − Date, Age) + resident time`, sent as `Age` on every served
@@ -75,7 +122,9 @@ entry.
   cacheable they fetch on their own.
 
 A conditional request (`If-None-Match` / `If-Modified-Since`) matching a fresh entry gets a
-304 from the edge without touching the origin.
+304 from the edge without touching the origin. When an origin 304 changes the fields used
+to select the stored variant, the edge discards the old entry. A foreground request goes
+back to the origin, and a background refresh leaves the cache empty until the next request.
 
 ## Purge
 
@@ -85,9 +134,10 @@ A conditional request (`If-None-Match` / `If-Modified-Since`) matching a fresh e
   purge per hostname of the service and refreshes routes. Purges travel in
   `ApplyRoutes.edge.purge` (`{id, host, prefix}`) for ten minutes; every ingress node executes
   each id once (the ids it ran are kept with the table). A newer purge of a host drops the
-  older ones it covers (same prefix, a longer one, or all of them when it has no prefix), and
-  the list is capped at 256 entries, oldest first. A `PURGE` method from backends is out of
-  scope.
+  older ones it covers (same prefix, a longer one, or all of them when it has no prefix). A host
+  has at most 64 prefixes in the list; the next one becomes a purge of the whole host. Beyond
+  2048 entries in all the oldest go first, never those of the request itself. A `PURGE` method
+  from backends is out of scope.
 
 ## Pipeline
 
@@ -120,7 +170,7 @@ own `Server-Timing` values (`berth-*`) are not stored either; a served entry car
   forwarding as many as it may, 16 per hostname (`limit="host"`) and 64 in all (`limit="edge"`).
   A beacon never waits for a slot, and page requests do not use these slots.
   `edge_waf_in_flight`, `edge_waf_capacity`, `edge_waf_queued` and
-  `edge_waf_queue_rejected_total{reason="full|timeout"}` are the WAF request-phase admission
+  `edge_waf_queue_rejected_total{reason="full|timeout|buffering"}` are the WAF request-phase admission
   queue (WAF.md); `edge_waf_response_transactions`, `edge_waf_response_capacity` and
   `edge_waf_response_overflow_total` are the WAF response-inspection admission (WAF.md);
   `edge_waf_rate_keys` and `edge_waf_rate_overflow_total` are the clients the custom-rule rate

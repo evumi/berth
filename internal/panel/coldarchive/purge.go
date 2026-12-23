@@ -356,7 +356,10 @@ func (m *Manager) fetchRemoteManifest(ctx context.Context, rem Remote, prefix, o
 		return nil, fmt.Errorf("parse remote cold archive manifest: %w", err)
 	}
 	if parsed.OrgID != orgID || (parsed.OrgSlug != "" && parsed.OrgSlug != orgSlug) {
-		return nil, fmt.Errorf("remote cold archive manifest org mismatch: %w", core.ErrConflict)
+		// As after a new installation that was given the old one's bucket. Writing here would
+		// replace archives that installation's backup can still read.
+		return nil, fmt.Errorf("the bucket holds the archive of another organization with this name (%s): move it away or set another prefix: %w",
+			manifestRemoteKey(prefix, orgSlug), core.ErrConflict)
 	}
 	parsed.OrgSlug = orgSlug
 	if parsed.Watermarks == nil {
@@ -651,30 +654,7 @@ func (m *Manager) processPendingPurgesLocked(
 				return derr
 			}
 			if remoteMF != nil {
-				mergePendingPurges(&mf.PendingPurges, remoteMF.PendingPurges)
-				mergePendingDeletes(&mf.PendingDeletes, remoteMF.PendingDeletes)
-				byKey := make(map[string]core.ColdArchivePartition, len(mf.Partitions)+len(remoteMF.Partitions))
-				for _, p := range mf.Partitions {
-					byKey[p.Dataset+"|"+p.DayUTC+"|"+p.Part] = p
-				}
-				for _, rp := range remoteMF.Partitions {
-					k := rp.Dataset + "|" + rp.DayUTC + "|" + rp.Part
-					if _, ok := byKey[k]; !ok {
-						byKey[k] = rp
-					}
-				}
-				mf.Partitions = mf.Partitions[:0]
-				for _, p := range byKey {
-					mf.Partitions = append(mf.Partitions, p)
-				}
-				if mf.Watermarks == nil {
-					mf.Watermarks = map[string]int64{}
-				}
-				for ds, wm := range remoteMF.Watermarks {
-					if ValidateDataset(ds) == nil && wm > mf.Watermarks[ds] {
-						mf.Watermarks[ds] = wm
-					}
-				}
+				m.mergeRemoteManifest(orgSlug, mf, remoteMF)
 				matcher = newPurgeMatcher(mf.PendingPurges)
 			}
 			mf.RemoteManifestPending = false

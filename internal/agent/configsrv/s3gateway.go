@@ -37,6 +37,7 @@ const (
 	maxS3ConnsPerEnv = 512
 	maxS3Members     = 16
 	s3ReplayBytes    = 1 << 20
+	s3ReplayPerEnv   = 8 << 20 // what one environment's waiting requests may keep in all
 	s3DialTimeout    = 3 * time.Second
 )
 
@@ -342,8 +343,9 @@ type s3Session struct {
 	mu        sync.Mutex
 	be        net.Conn
 	addr      string
-	buf       []byte // what the client sent, kept until the first response byte
-	keep      bool   // buf holds everything sent so far
+	buf       []byte        // what the client sent, kept until the first response byte
+	keep      bool          // buf holds everything sent so far
+	kept      *atomic.Int64 // bytes in the environment's replay buffers
 	clientEOF bool
 	closed    bool
 	tried     map[string]bool
@@ -371,7 +373,9 @@ func (s *Server) proxyS3(c net.Conn, network string, port int) {
 	x.touch()
 	if s.s3Conns[id] == nil {
 		s.s3Conns[id] = map[*s3Session]struct{}{}
+		s.s3Kept[id] = &atomic.Int64{}
 	}
+	x.kept = s.s3Kept[id]
 	s.s3Conns[id][x] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
@@ -380,6 +384,7 @@ func (s *Server) proxyS3(c net.Conn, network string, port int) {
 		delete(s.s3Conns[id], x)
 		if len(s.s3Conns[id]) == 0 {
 			delete(s.s3Conns, id)
+			delete(s.s3Kept, id)
 		}
 		s.mu.Unlock()
 	}()
@@ -541,10 +546,14 @@ func (x *s3Session) upstream() {
 			x.wmu.Lock()
 			x.mu.Lock()
 			if x.keep {
-				if len(x.buf)+n <= s3ReplayBytes {
+				switch {
+				case len(x.buf)+n > s3ReplayBytes:
+					x.dropReplayLocked()
+				case x.kept.Add(int64(n)) > s3ReplayPerEnv:
+					x.kept.Add(-int64(n))
+					x.dropReplayLocked()
+				default:
 					x.buf = append(x.buf, p[:n]...)
-				} else {
-					x.keep, x.buf = false, nil
 				}
 			}
 			be, rw := x.be, x.rw
@@ -586,6 +595,12 @@ func (x *s3Session) upstream() {
 	}
 }
 
+// dropReplayLocked gives the session's replay buffer back; x.mu is held.
+func (x *s3Session) dropReplayLocked() {
+	x.kept.Add(-int64(len(x.buf)))
+	x.keep, x.buf = false, nil
+}
+
 // downstream copies the member's bytes to the client and handles failover. It returns when the
 // session is over.
 func (x *s3Session) downstream() {
@@ -603,7 +618,7 @@ func (x *s3Session) downstream() {
 				if !x.responded.Load() {
 					x.responded.Store(true)
 					x.mu.Lock()
-					x.keep, x.buf = false, nil
+					x.dropReplayLocked()
 					x.mu.Unlock()
 				}
 				if _, werr := x.client.Write(p[:n]); werr != nil {
@@ -664,6 +679,7 @@ func (x *s3Session) close() {
 		return
 	}
 	x.closed = true
+	x.dropReplayLocked()
 	be, addr := x.be, x.addr
 	x.mu.Unlock()
 	_ = x.client.Close()

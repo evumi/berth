@@ -285,7 +285,8 @@ func (g *Gate) resolve(ctx context.Context, host, userID string) (*core.Environm
 	if d == nil {
 		return g.resolveSandboxPreview(ctx, host, userID)
 	}
-	if _, err := g.c.Store.System().Membership(ctx, d.OrgID, userID); errors.Is(err, core.ErrNotFound) {
+	m, err := g.c.Store.System().Membership(ctx, d.OrgID, userID)
+	if errors.Is(err, core.ErrNotFound) {
 		return nil, errNoAccess
 	} else if err != nil {
 		return nil, err
@@ -304,6 +305,14 @@ func (g *Gate) resolve(ctx context.Context, host, userID string) (*core.Environm
 	}
 	if !p.Protected(env.Kind) {
 		return nil, nil
+	}
+	// Any role may look, but a member limited to selected projects only at those, as in the API.
+	if core.NormalizeRole(m.Role) != core.RoleOwner && core.NormalizeAccessScope(m.AccessScope) == core.ScopeSelectedProjects {
+		if _, err := os.ProjectMembership(ctx, p.ID, userID); errors.Is(err, core.ErrNotFound) {
+			return nil, errNoAccess
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	return env, nil
 }

@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -27,6 +29,7 @@ import (
 const (
 	defaultMaxConcurrentPerStaticNode = 4
 	defaultJobTimeoutMinutes          = 60
+	maxJobTimeoutMinutes              = 360
 )
 
 // GitHubClient is the subset of *github.App used to mint ephemeral JIT configs and reconcile jobs.
@@ -85,9 +88,21 @@ type Manager struct {
 	nowFn       func() time.Time
 	maxPerNode  int
 	reconcileIn time.Duration
+	started     time.Time
 
+	// schedMu serializes everything that reads a job's placement and writes it back.
 	schedMu sync.Mutex
-	wg      sync.WaitGroup
+	notRun  map[string]int // job ID -> runners that ended without running it; under schedMu
+	// verifyMu guards verifiedLeases (leaseID -> true iff GitHub positively confirmed a trusted job).
+	// A false entry is sticky so a lease touched by an untrusted/unknown job can never become trusted.
+	verifyMu       sync.Mutex
+	verifiedLeases map[string]bool
+	// recording keeps a job's other webhooks behind the one still creating its record.
+	recording keyLock
+	placing   sync.Map // job IDs with a placement attempt under way
+	pass      atomic.Uint64
+	asked     sync.Map // job ID -> reconcile pass of its last origin lookup
+	wg        sync.WaitGroup
 }
 
 // New constructs a ghrunner Manager.
@@ -123,7 +138,62 @@ func New(cfg Config) (*Manager, error) {
 		nowFn:       nowFn,
 		maxPerNode:  maxPer,
 		reconcileIn: recIn,
+		started:        nowFn().UTC(),
+		notRun:         map[string]int{},
+		verifiedLeases: map[string]bool{},
 	}, nil
+}
+
+func (m *Manager) markLeaseVerified(leaseID string, trusted bool) {
+	if leaseID == "" {
+		return
+	}
+	m.verifyMu.Lock()
+	if cur, ok := m.verifiedLeases[leaseID]; !ok || cur {
+		m.verifiedLeases[leaseID] = trusted
+	}
+	m.verifyMu.Unlock()
+}
+
+func (m *Manager) clearLeaseVerified(leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	m.verifyMu.Lock()
+	if cur, ok := m.verifiedLeases[leaseID]; ok && cur {
+		delete(m.verifiedLeases, leaseID)
+	}
+	m.verifyMu.Unlock()
+}
+
+func (m *Manager) isLeaseConfirmed(leaseID string) bool {
+	if leaseID == "" {
+		return false
+	}
+	m.verifyMu.Lock()
+	_, ok := m.verifiedLeases[leaseID]
+	m.verifyMu.Unlock()
+	return ok
+}
+
+func (m *Manager) consumeVerifiedTrusted(leaseID string) bool {
+	if leaseID == "" {
+		return false
+	}
+	m.verifyMu.Lock()
+	v := m.verifiedLeases[leaseID]
+	delete(m.verifiedLeases, leaseID)
+	m.verifyMu.Unlock()
+	return v
+}
+
+func (m *Manager) forgetVerified(leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	m.verifyMu.Lock()
+	delete(m.verifiedLeases, leaseID)
+	m.verifyMu.Unlock()
 }
 
 func (m *Manager) now() time.Time { return m.nowFn().UTC() }
@@ -188,8 +258,8 @@ func validateProfile(p *core.RunnerProfile) error {
 	if p.TimeoutMinutes <= 0 {
 		p.TimeoutMinutes = defaultJobTimeoutMinutes
 	}
-	if p.TimeoutMinutes > 360 {
-		p.TimeoutMinutes = 360
+	if p.TimeoutMinutes > maxJobTimeoutMinutes {
+		p.TimeoutMinutes = maxJobTimeoutMinutes
 	}
 	return nil
 }
@@ -198,9 +268,13 @@ func validateProfile(p *core.RunnerProfile) error {
 
 // HandleWorkflowJob satisfies github.Webhook.WorkflowJobs.
 func (m *Manager) HandleWorkflowJob(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
+	// Every action waits for a "queued" delivery of the same job that is still recording it.
+	recorded := m.recording.lock(orgID + "/" + strconv.FormatInt(ev.JobID, 10))
+	if ev.Action == "queued" {
+		return m.onJobQueued(ctx, orgID, ev, recorded)
+	}
+	recorded()
 	switch ev.Action {
-	case "queued":
-		return m.onJobQueued(ctx, orgID, ev)
 	case "in_progress":
 		return m.onJobInProgress(ctx, orgID, ev)
 	case "completed":
@@ -210,7 +284,10 @@ func (m *Manager) HandleWorkflowJob(ctx context.Context, orgID string, ev github
 	}
 }
 
-func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
+// onJobQueued records and places a job. recorded releases the lock that holds back the
+// job's other webhooks, and is called before the slow placement.
+func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.WorkflowJobEvent, recorded func()) error {
+	defer recorded()
 	os := m.st.Org(orgID)
 
 	// Idempotent against redelivered webhooks.
@@ -230,33 +307,22 @@ func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.Workf
 	// Hard Rule 7 security gate: block public repos and fork PRs unless explicitly allowed,
 	// and always classify fork/PR origin so PR runs get read-only cache tokens and never reuse
 	// warm same_org_hourly VMs.
-	isFork, isPR := false, false
+	var origin github.WorkflowRunOrigin
 	var originErr error
 	if m.gh != nil {
-		if origClient, ok := m.gh.(interface {
-			WorkflowRunOrigin(ctx context.Context, installationID, repoID, runID int64) (github.WorkflowRunOrigin, error)
-		}); ok {
-			origin, err := origClient.WorkflowRunOrigin(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
-			originErr = err
-			isFork = origin.IsFork
-			isPR = origin.IsPR
-		} else {
-			forked, err := m.gh.IsWorkflowRunFromFork(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
-			originErr = err
-			isFork = forked
-		}
+		origin, originErr = m.runOrigin(ctx, ev.InstallationID, ev.RepoID, ev.RunID)
 	}
-	if !ev.IsPrivate {
-		if !profile.AllowPublicRepos {
-			return m.recordRejected(ctx, os, profile, ev, isFork, "public repositories are disabled on this runner profile")
-		}
-		if !profile.AllowForkPRs {
-			if m.gh == nil || originErr != nil || isFork {
-				return m.recordRejected(ctx, os, profile, ev, true, "fork pull requests are disabled on this runner profile")
-			}
-		}
-	} else if !profile.AllowForkPRs && m.gh != nil && originErr == nil && isFork {
-		return m.recordRejected(ctx, os, profile, ev, true, "fork pull requests are disabled on this runner profile")
+	// With no GitHub client an origin can never be verified, so a public repository is
+	// only served if its forks are too.
+	fork := origin.IsFork && originErr == nil || m.gh == nil && !ev.IsPrivate
+	if reason := rejection(profile, ev.IsPrivate, fork); reason != "" {
+		return m.recordRejected(ctx, os, profile, ev, fork, reason)
+	}
+	isFork, isPR := origin.IsFork, origin.IsPR
+	held := ""
+	if originErr != nil {
+		isFork, isPR, held = false, false, originUnverified
+		m.log.Warn("cannot verify the origin of a runner job", "org", orgID, "gh_job", ev.JobID, "err", originErr)
 	}
 
 	job := &core.RunnerJob{
@@ -275,7 +341,11 @@ func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.Workf
 		Labels:               ev.Labels,
 		Status:               core.RunnerJobQueued,
 		ExecutionMode:        profile.ExecutionMode,
+		Error:                held,
 		QueuedAt:             m.now(),
+	}
+	if held != "" {
+		m.asked.Store(job.ID, m.pass.Load())
 	}
 	if err := os.CreateRunnerJob(ctx, job); err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -283,7 +353,8 @@ func (m *Manager) onJobQueued(ctx context.Context, orgID string, ev github.Workf
 		}
 		return err
 	}
-	return m.scheduleJob(ctx, orgID, profile, job)
+	recorded()
+	return m.place(ctx, orgID, job.ID)
 }
 
 func (m *Manager) recordRejected(ctx context.Context, os store.OrgStore, profile *core.RunnerProfile, ev github.WorkflowJobEvent, isFork bool, reason string) error {
@@ -312,6 +383,52 @@ func (m *Manager) recordRejected(ctx context.Context, os store.OrgStore, profile
 	return nil
 }
 
+// place makes one attempt to give a queued job a runner. The webhook, the dispatcher and
+// the reconciler all get here, so only one attempt per job runs at a time and it starts
+// from the job as it is now.
+func (m *Manager) place(ctx context.Context, orgID, jobID string) error {
+	if _, busy := m.placing.LoadOrStore(jobID, true); busy {
+		return nil
+	}
+	defer m.placing.Delete(jobID)
+	job, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
+	if err != nil || !unplaced(job) {
+		return err
+	}
+	profile, err := m.st.Org(orgID).RunnerProfile(ctx, job.ProfileID)
+	if err != nil || !profile.Enabled {
+		return err
+	}
+	if job.Error == originUnverified && (m.gh == nil || !m.verifyOrigin(ctx, profile, job, false)) {
+		return nil
+	}
+	return m.scheduleJob(ctx, orgID, profile, job)
+}
+
+func unplaced(job *core.RunnerJob) bool {
+	return job.Status == core.RunnerJobQueued && job.NodeID == "" && job.MachineID == "" && job.LeaseID == ""
+}
+
+// assign writes upd to a job that is still queued and unplaced. Otherwise the job ended or
+// got a runner meanwhile, and the caller gives up what it made for it.
+func (m *Manager) assign(ctx context.Context, orgID, jobID string, upd store.RunnerJobUpdate) (bool, error) {
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+	job, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
+	if err != nil || !unplaced(job) {
+		return false, err
+	}
+	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, jobID, upd); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// wait records why a queued job has no runner yet.
+func (m *Manager) wait(ctx context.Context, orgID, jobID, why string) {
+	_, _ = m.assign(ctx, orgID, jobID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &why})
+}
+
 // scheduleJob executes Berth's cost-first 3-tier placement ladder:
 //  1. Tier 1a: free static/cluster node with gVisor sandbox (non-Docker jobs, 1-3s startup, $0)
 //  2. Tier 1b: free dedicated CI-only static host (full Docker/Compose jobs, $0)
@@ -333,7 +450,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 			if err != nil {
 				msg = "static sandbox runner dispatch failed: " + err.Error()
 			}
-			_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
+			m.wait(ctx, orgID, job.ID, msg)
 			return nil
 		}
 	}
@@ -351,7 +468,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 			if err != nil {
 				msg = "dedicated CI runner dispatch failed: " + err.Error()
 			}
-			_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
+			m.wait(ctx, orgID, job.ID, msg)
 			return nil
 		}
 	}
@@ -359,7 +476,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 	// Tier 2: elastic cloud VM via unified machines.Manager (tries warm same_org_hourly VM first!).
 	if m.machines == nil {
 		msg := "no static runner capacity and elastic cloud pools are not configured"
-		_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg})
+		_, _ = m.assign(ctx, orgID, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobFailed, Error: &msg})
 		return nil
 	}
 
@@ -379,7 +496,7 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 	if err != nil {
 		// Tier 3: respect Kill Switch / budget / capacity caps without crashing webhook processing.
 		msg := "waiting for runner capacity: " + err.Error()
-		_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
+		m.wait(ctx, orgID, job.ID, msg)
 		return nil
 	}
 
@@ -389,24 +506,24 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 		tier = "hourly_reuse"
 	}
 	emptyErr := ""
-	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
+	ok, err := m.assign(ctx, orgID, job.ID, store.RunnerJobUpdate{
 		Status:        core.RunnerJobProvisioning,
 		ExecutionMode: &mode,
 		TierUsed:      &tier,
 		MachineID:     &acq.Machine.ID,
 		LeaseID:       &acq.Lease.ID,
 		Error:         &emptyErr,
-	}); err != nil {
-		// Clean up the acquired VM/lease if persisting the job assignment failed.
+	})
+	if !ok {
+		// The job ended or got a runner while the VM was being made.
 		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		_ = m.machines.Release(relCtx, acq.Lease.ID, acq.Machine.ID, "assign_failed", false)
 		if !acq.Reused {
 			_ = m.machines.DeleteMachine(relCtx, acq.Machine.ID)
 		}
-		return err
 	}
-	return nil
+	return err
 }
 
 func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profile *core.RunnerProfile, job *core.RunnerJob, arch string, dedicatedCI bool) (bool, error) {
@@ -472,7 +589,7 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 		return false, nil
 	}
 
-	jit, err := m.gh.GenerateRepoJITConfig(ctx, job.GitHubInstallationID, job.GitHubRepoID, "berth-"+job.ID, job.Labels)
+	jit, err := m.gh.GenerateRepoJITConfig(ctx, job.GitHubInstallationID, job.GitHubRepoID, runnerName(lease.ID), job.Labels)
 	if err != nil {
 		_ = m.st.System().ReleaseMachineLease(ctx, lease.ID, "jit_failed", m.now())
 		return false, fmt.Errorf("generate jit config: %w", err)
@@ -490,7 +607,7 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 	}
 	started := m.now()
 	emptyErr := ""
-	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
+	ok, err := m.assign(ctx, orgID, job.ID, store.RunnerJobUpdate{
 		Status:        core.RunnerJobRunning,
 		ExecutionMode: &execMode,
 		TierUsed:      &tier,
@@ -498,17 +615,21 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 		LeaseID:       &lease.ID,
 		StartedAt:     &started,
 		Error:         &emptyErr,
-	}); err != nil {
+	})
+	if !ok {
 		_ = m.st.System().ReleaseMachineLease(ctx, lease.ID, "dispatch_failed", m.now())
-		return false, err
+		// A job that ended needs no other tier either.
+		return err == nil, err
 	}
 
-	cacheURL, cacheTok := m.mintCacheCredentials(profile, job)
+	cacheURL, cacheTok := m.mintCacheCredentials(profile, job, lease.ID)
 	cmd := &agentpb.PanelMessage{
 		RequestId: ids.New("cmd"),
 		Cmd: &agentpb.PanelMessage_RunEphemeralRunner{
 			RunEphemeralRunner: &agentpb.RunEphemeralRunner{
-				JobId:            job.ID,
+				// The agent names the container after this. The job may be placed on the same node
+				// again while another one still runs in this container.
+				JobId:            lease.ID,
 				OrgId:            orgID,
 				Image:            profile.Image,
 				EncodedJitConfig: jit.EncodedJITConfig,
@@ -524,19 +645,18 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 
 	// Execute asynchronously so the GitHub webhook returns 202 promptly while the container runs.
 	m.wg.Add(1)
-	go func(nodeID, leaseID, machineID string, startedAt time.Time) {
+	go func(nodeID, leaseID string) {
 		defer m.wg.Done()
 		runCtx, cancel := context.WithTimeout(context.Background(), ttl)
 		defer cancel()
-		res, sendErr := m.agents.Send(runCtx, nodeID, cmd)
-		fin := m.now()
-		billSec := max(int(fin.Sub(startedAt).Seconds()), 0)
-
-		upd := store.RunnerJobUpdate{
-			Status:          core.RunnerJobCompleted,
-			FinishedAt:      &fin,
-			BillableSeconds: &billSec,
+		// Cancelled between recording the placement and here: a stop command would have
+		// found no container yet.
+		if _, err := m.st.Org(orgID).RunnerJobByLease(runCtx, leaseID); errors.Is(err, core.ErrNotFound) {
+			m.releaseIfHeld(runCtx, leaseID, "cancelled", false)
+			return
 		}
+		res, sendErr := m.agents.Send(runCtx, nodeID, cmd)
+		upd := store.RunnerJobUpdate{Status: core.RunnerJobCompleted}
 		outcome := "completed"
 		if sendErr != nil {
 			msg := sendErr.Error()
@@ -563,52 +683,101 @@ func (m *Manager) tryDispatchStaticNode(ctx context.Context, orgID string, profi
 				outcome = "failed"
 			}
 		}
-		m.schedMu.Lock()
-		transitioned := false
-		if cur, err := m.st.Org(orgID).RunnerJob(runCtx, job.ID); err == nil && !cur.Status.IsTerminal() {
-			if err := m.st.Org(orgID).UpdateRunnerJobState(runCtx, job.ID, upd); err == nil {
-				transitioned = true
-			}
+		if m.giveBack(runCtx, orgID, leaseID, outcome == "completed") {
+			return
 		}
-		m.schedMu.Unlock()
-		if transitioned {
-			if m.machines != nil {
-				_ = m.machines.Release(runCtx, leaseID, machineID, outcome, outcome == "completed")
-			} else {
-				_ = m.st.System().ReleaseMachineLease(runCtx, leaseID, outcome, fin)
-			}
-			m.dispatchQueuedJobs(runCtx)
+		// GitHub may have given this container to another job meanwhile: finish whichever
+		// job holds the lease now.
+		cur, err := m.finish(runCtx, orgID, upd, func() (*core.RunnerJob, error) {
+			return m.st.Org(orgID).RunnerJobByLease(runCtx, leaseID)
+		})
+		if err != nil {
+			m.log.Warn("finish runner job failed", "lease", leaseID, "err", err)
+			return
 		}
-	}(chosen.ID, lease.ID, chosen.MachineID, started)
+		if cur != nil {
+			m.release(runCtx, leaseID, cur.MachineID, outcome, outcome == "completed")
+		} else if !m.releaseIfHeld(runCtx, leaseID, outcome, outcome == "completed") {
+			return
+		}
+		m.dispatchQueuedJobs(runCtx)
+	}(chosen.ID, lease.ID)
 
 	return true, nil
 }
 
 func (m *Manager) onJobInProgress(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
-	job, err := m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
-	if err != nil {
-		return nil
+	unrecorded := m.verifyBeforeFollow(ctx, orgID, ev)
+	m.schedMu.Lock()
+	after, err := m.followLocked(ctx, orgID, ev, unrecorded)
+	if err == nil {
+		var job *core.RunnerJob
+		job, err = m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
+		switch {
+		case errors.Is(err, core.ErrNotFound):
+			err = nil
+		case err == nil && !job.Status.IsTerminal():
+			upd := store.RunnerJobUpdate{Status: core.RunnerJobRunning}
+			// Preserve the first start timestamp across repeated in_progress deliveries/reconciles.
+			if job.StartedAt.IsZero() {
+				now := m.now()
+				upd.StartedAt = &now
+			}
+			err = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, upd)
+		}
 	}
-	if job.Status.IsTerminal() {
-		return nil
+	m.schedMu.Unlock()
+	if m.cleanUp(ctx, orgID, after) {
+		m.dispatchQueuedJobs(ctx)
 	}
-	now := m.now()
-	return m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
-		Status:    core.RunnerJobRunning,
-		StartedAt: &now,
-	})
+	return err
 }
 
 func (m *Manager) onJobCompleted(ctx context.Context, orgID string, ev github.WorkflowJobEvent) error {
-	job, err := m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
-	if err != nil {
-		return nil
+	unrecorded := m.verifyBeforeFollow(ctx, orgID, ev)
+	var after runnerCleanup
+	err := m.finishJob(ctx, orgID, ev.Conclusion, func() (*core.RunnerJob, error) {
+		var err error
+		if after, err = m.followLocked(ctx, orgID, ev, unrecorded); err != nil {
+			return nil, err
+		}
+		return m.st.Org(orgID).RunnerJobByGitHubID(ctx, ev.JobID)
+	})
+	if m.cleanUp(ctx, orgID, after) {
+		m.dispatchQueuedJobs(ctx)
 	}
-	return m.finishJob(ctx, orgID, job, ev.Conclusion)
+	return err
 }
 
-func (m *Manager) finishJob(ctx context.Context, orgID string, job *core.RunnerJob, conclusion string) error {
+// finish moves the job pick returns to the state in upd, once. pick runs under schedMu so
+// the placement it sees cannot move before the job is finished. A nil job means there was
+// nothing left to finish.
+func (m *Manager) finish(ctx context.Context, orgID string, upd store.RunnerJobUpdate, pick func() (*core.RunnerJob, error)) (*core.RunnerJob, error) {
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+	cur, err := pick()
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil || cur == nil || cur.Status.IsTerminal() {
+		return nil, err
+	}
 	now := m.now()
+	billSec := 0
+	if !cur.StartedAt.IsZero() {
+		billSec = max(int(now.Sub(cur.StartedAt).Seconds()), 0)
+	}
+	upd.FinishedAt, upd.BillableSeconds = &now, &billSec
+	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, cur.ID, upd); err != nil {
+		return nil, err
+	}
+	m.asked.Delete(cur.ID)
+	delete(m.notRun, cur.ID)
+	return cur, nil
+}
+
+// finishJob applies a GitHub conclusion to the picked job and gives up its runner.
+func (m *Manager) finishJob(ctx context.Context, orgID, conclusion string, pick func() (*core.RunnerJob, error)) error {
 	st := core.RunnerJobCompleted
 	outcome := "completed"
 	switch strings.ToLower(conclusion) {
@@ -619,69 +788,124 @@ func (m *Manager) finishJob(ctx context.Context, orgID string, job *core.RunnerJ
 		st = core.RunnerJobFailed
 		outcome = "failed"
 	}
-
-	// Atomically guard the non-terminal -> terminal transition so duplicate webhooks/callbacks
-	// never release or increment job counters twice.
-	m.schedMu.Lock()
-	cur, err := m.st.Org(orgID).RunnerJob(ctx, job.ID)
-	if err != nil {
-		m.schedMu.Unlock()
+	cur, err := m.finish(ctx, orgID, store.RunnerJobUpdate{Status: st}, pick)
+	if err != nil || cur == nil {
 		return err
 	}
-	if cur.Status.IsTerminal() {
-		m.schedMu.Unlock()
-		return nil
-	}
-	billSec := 0
-	if !cur.StartedAt.IsZero() {
-		billSec = max(int(now.Sub(cur.StartedAt).Seconds()), 0)
-	}
-	if err := m.st.Org(orgID).UpdateRunnerJobState(ctx, cur.ID, store.RunnerJobUpdate{
-		Status:          st,
-		FinishedAt:      &now,
-		BillableSeconds: &billSec,
-	}); err != nil {
-		m.schedMu.Unlock()
-		return err
-	}
-	m.schedMu.Unlock()
-
-	if cur.LeaseID != "" || cur.MachineID != "" {
-		if m.machines != nil {
-			_ = m.machines.Release(ctx, cur.LeaseID, cur.MachineID, outcome, outcome != "cancelled")
-			// If a standalone VM job was cancelled while still running inside the VM, never return
-			// that potentially dirty/busy VM to the same_org_hourly warm pool: destroy it.
-			if outcome == "cancelled" && cur.MachineID != "" {
-				if inst, merr := m.st.System().Machine(ctx, cur.MachineID); merr == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner {
-					_ = m.machines.DeleteMachine(ctx, cur.MachineID)
-				}
-			}
-		} else if cur.LeaseID != "" {
-			_ = m.st.System().ReleaseMachineLease(ctx, cur.LeaseID, outcome, now)
-		}
-	}
+	m.releaseFinished(ctx, cur, outcome)
 	m.dispatchQueuedJobs(ctx)
 	return nil
 }
 
+func (m *Manager) releaseFinished(ctx context.Context, cur *core.RunnerJob, outcome string) {
+	if cur.LeaseID == "" && cur.MachineID == "" {
+		return
+	}
+	// Fail-closed standalone runner VM reuse: keep a same_org_hourly VM warm ONLY when GitHub
+	// positively confirmed (webhook or GetWorkflowJob with matching RunnerName) that a trusted job
+	// ran on this lease and was not cancelled.
+	destroyStandalone := outcome == "cancelled"
+	if cur.MachineID != "" && cur.NodeID == "" {
+		if !m.consumeVerifiedTrusted(cur.LeaseID) || !trustedJob(cur) {
+			destroyStandalone = true
+		}
+	} else {
+		m.forgetVerified(cur.LeaseID)
+	}
+	if destroyStandalone && cur.LeaseID != "" && m.cache != nil {
+		m.cache.Demote(cur.LeaseID)
+	}
+	if destroyStandalone && cur.MachineID != "" {
+		_ = m.st.Tx(ctx, func(tx store.Store) error {
+			return singleUse(ctx, tx, cur.MachineID)
+		})
+	}
+	m.release(ctx, cur.LeaseID, cur.MachineID, outcome, outcome != "cancelled")
+	if destroyStandalone && cur.MachineID != "" && m.machines != nil {
+		if inst, err := m.st.System().Machine(ctx, cur.MachineID); err == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner && !inst.State.IsTerminal() {
+			_ = m.machines.DeleteMachine(ctx, cur.MachineID)
+		}
+	}
+}
+
+func (m *Manager) release(ctx context.Context, leaseID, machineID, outcome string, completed bool) {
+	if m.machines != nil {
+		_ = m.machines.Release(ctx, leaseID, machineID, outcome, completed)
+	} else if leaseID != "" {
+		_ = m.st.System().ReleaseMachineLease(ctx, leaseID, outcome, m.now())
+	}
+}
+
+// releaseIfHeld releases a lease no job holds any more. A released one is left alone, so
+// its machine is not counted or destroyed twice.
+func (m *Manager) releaseIfHeld(ctx context.Context, leaseID, outcome string, completed bool) bool {
+	lease, err := m.st.System().MachineLease(ctx, leaseID)
+	if err != nil || !lease.ReleasedAt.IsZero() {
+		m.forgetVerified(leaseID)
+		return false
+	}
+	destroyStandalone := false
+	if lease.NodeID == "" && lease.MachineID != "" {
+		if !completed || outcome == "cancelled" || !m.consumeVerifiedTrusted(leaseID) {
+			destroyStandalone = true
+		}
+	} else {
+		m.forgetVerified(leaseID)
+	}
+	if destroyStandalone && lease.MachineID != "" {
+		if m.cache != nil {
+			m.cache.Demote(lease.ID)
+		}
+		_ = m.st.Tx(ctx, func(tx store.Store) error {
+			return singleUse(ctx, tx, lease.MachineID)
+		})
+	}
+	m.release(ctx, lease.ID, lease.MachineID, outcome, completed)
+	if destroyStandalone && lease.MachineID != "" && m.machines != nil {
+		if inst, err := m.st.System().Machine(ctx, lease.MachineID); err == nil && inst.BootstrapMode == core.BootstrapStandaloneRunner && !inst.State.IsTerminal() {
+			_ = m.machines.DeleteMachine(ctx, lease.MachineID)
+		}
+	}
+	return true
+}
+
 // CancelJob explicitly cancels a queued/running runner job for orgID.
 func (m *Manager) CancelJob(ctx context.Context, orgID, jobID string) error {
-	job, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
+	cur, err := m.finish(ctx, orgID, store.RunnerJobUpdate{Status: core.RunnerJobCancelled}, func() (*core.RunnerJob, error) {
+		return m.st.Org(orgID).RunnerJob(ctx, jobID)
+	})
 	if err != nil {
 		return err
 	}
-	if job.Status.IsTerminal() {
-		return nil
+	if cur == nil {
+		_, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
+		return err
 	}
-	if job.NodeID != "" && m.agents != nil {
-		_, _ = m.agents.Send(ctx, job.NodeID, &agentpb.PanelMessage{
+	m.stopContainer(ctx, orgID, cur.NodeID, cur.LeaseID)
+	m.releaseFinished(ctx, cur, "cancelled")
+	m.dispatchQueuedJobs(ctx)
+	return nil
+}
+
+// stopContainer stops the runner container of a lease.
+func (m *Manager) stopContainer(ctx context.Context, orgID, nodeID, leaseID string) {
+	if nodeID == "" || m.agents == nil {
+		return
+	}
+	names := []string{leaseID}
+	// Earlier releases named the container after the job its runner was made for. One that runs
+	// since before this panel started may be such a container.
+	if lease, err := m.st.System().MachineLease(ctx, leaseID); err == nil && lease.OrgID == orgID && lease.AcquiredAt.Before(m.started) {
+		names = append(names, lease.ConsumerRef)
+	}
+	for _, name := range names {
+		_, _ = m.agents.Send(ctx, nodeID, &agentpb.PanelMessage{
 			RequestId: ids.New("cmd"),
 			Cmd: &agentpb.PanelMessage_StopEphemeralRunner{
-				StopEphemeralRunner: &agentpb.StopEphemeralRunner{JobId: job.ID, OrgId: orgID},
+				StopEphemeralRunner: &agentpb.StopEphemeralRunner{JobId: name, OrgId: orgID},
 			},
 		})
 	}
-	return m.finishJob(ctx, orgID, job, "cancelled")
 }
 
 // ---------- Standalone VM Callbacks (Bootstrap / Claim / Complete) ----------
@@ -739,7 +963,9 @@ func (m *Manager) ClaimJobForMachine(ctx context.Context, runnerToken string) (*
 }
 
 // CompleteJobFromMachine handles POST /api/v1/internal/runner/complete from a standalone VM.
-func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID, status string) error {
+// The job is the one now placed on the VM: GitHub may have given its runner to another job
+// than the one it was made for. runner is what the VM was given with it (prepareStandalonePayload).
+func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, runner, status string) error {
 	if m.machines == nil {
 		return errors.New("ghrunner: machines manager not configured")
 	}
@@ -747,16 +973,15 @@ func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID
 	if err != nil {
 		return err
 	}
-	orgID, err := m.st.System().RunnerJobOrgByID(ctx, jobID)
+	on, err := m.st.System().RunnerJobByMachineID(ctx, inst.ID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	// Defense-in-depth: ensure the VM actually owns this job (and bound org if hourly).
-	job, err := m.st.Org(orgID).RunnerJob(ctx, jobID)
-	if err != nil {
-		return err
-	}
-	if job.MachineID != inst.ID || (inst.BoundOrgID != "" && inst.BoundOrgID != orgID) {
+	orgID := on.OrgID
+	if inst.BoundOrgID != "" && inst.BoundOrgID != orgID {
 		return core.ErrNotFound
 	}
 	conclusion := "success"
@@ -765,7 +990,31 @@ func (m *Manager) CompleteJobFromMachine(ctx context.Context, runnerToken, jobID
 	} else if strings.EqualFold(status, "cancelled") {
 		conclusion = "cancelled"
 	}
-	return m.finishJob(ctx, orgID, job, conclusion)
+	if lease, err := m.st.System().MachineLease(ctx, on.LeaseID); err == nil && isRunner(runner, lease) && m.giveBack(ctx, orgID, lease.ID, conclusion == "success") {
+		return nil
+	}
+	return m.finishJob(ctx, orgID, conclusion, func() (*core.RunnerJob, error) {
+		job, err := m.st.Org(orgID).RunnerJob(ctx, on.ID)
+		if err != nil || job.MachineID != inst.ID {
+			return nil, err
+		}
+		// A late or repeated report of an earlier runner must not finish what a warm VM was
+		// given next.
+		lease, err := m.st.System().MachineLease(ctx, job.LeaseID)
+		if err != nil || !isRunner(runner, lease) {
+			return nil, err
+		}
+		return job, nil
+	})
+}
+
+// isRunner reports whether a VM means the runner of lease by name. A VM that got its runner from
+// an earlier release names the job it was made for.
+func isRunner(name string, lease *core.MachineLease) bool {
+	if strings.HasPrefix(name, ids.MachineLease+"_") {
+		return name == lease.ID
+	}
+	return name == lease.ConsumerRef
 }
 
 func (m *Manager) prepareStandalonePayload(ctx context.Context, job *core.RunnerJob) (*machines.StandaloneJobPayload, error) {
@@ -773,22 +1022,26 @@ func (m *Manager) prepareStandalonePayload(ctx context.Context, job *core.Runner
 		return nil, errors.New("ghrunner: github client not configured")
 	}
 	prof, _ := m.st.Org(job.OrgID).RunnerProfile(ctx, job.ProfileID)
-	jit, err := m.gh.GenerateRepoJITConfig(ctx, job.GitHubInstallationID, job.GitHubRepoID, "berth-"+job.ID, job.Labels)
+	lease, err := m.st.System().MachineLease(ctx, job.LeaseID)
 	if err != nil {
 		return nil, err
 	}
-	now := m.now()
-	_ = m.st.Org(job.OrgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
-		Status:    core.RunnerJobRunning,
-		StartedAt: &now,
-	})
+	jit, err := m.gh.GenerateRepoJITConfig(ctx, job.GitHubInstallationID, job.GitHubRepoID, runnerName(lease.ID), job.Labels)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.startOnVM(ctx, job); err != nil {
+		return nil, err
+	}
 	timeoutSec := defaultJobTimeoutMinutes * 60
 	if prof != nil && prof.TimeoutMinutes > 0 {
 		timeoutSec = prof.TimeoutMinutes * 60
 	}
-	cacheURL, cacheTok := m.mintCacheCredentials(prof, job)
+	cacheURL, cacheTok := m.mintCacheCredentials(prof, job, lease.ID)
 	return &machines.StandaloneJobPayload{
-		JobID:            job.ID,
+		// The VM sends this back with its report. It has to name the runner: the same job can be
+		// placed on this VM twice.
+		JobID:            lease.ID,
 		EncodedJITConfig: jit.EncodedJITConfig,
 		CacheURL:         cacheURL,
 		CacheToken:       cacheTok,
@@ -797,7 +1050,25 @@ func (m *Manager) prepareStandalonePayload(ctx context.Context, job *core.Runner
 	}, nil
 }
 
-func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.RunnerJob) (string, string) {
+// startOnVM marks job running unless it ended or moved while its runner was being made.
+func (m *Manager) startOnVM(ctx context.Context, job *core.RunnerJob) error {
+	m.schedMu.Lock()
+	defer m.schedMu.Unlock()
+	cur, err := m.st.Org(job.OrgID).RunnerJob(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Status.IsTerminal() || cur.LeaseID != job.LeaseID {
+		return fmt.Errorf("runner job %s left this runner: %w", job.ID, core.ErrConflict)
+	}
+	now := m.now()
+	return m.st.Org(job.OrgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{
+		Status:    core.RunnerJobRunning,
+		StartedAt: &now,
+	})
+}
+
+func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.RunnerJob, leaseID string) (string, string) {
 	if m.cache == nil || profile == nil || !profile.CacheEnabled || m.panelURL == nil {
 		return "", ""
 	}
@@ -805,9 +1076,10 @@ func (m *Manager) mintCacheCredentials(profile *core.RunnerProfile, job *core.Ru
 	if base == "" {
 		return "", ""
 	}
-	readOnly := job.IsForkPR || job.IsPR || !job.IsPrivate
-	ttl := time.Duration(max(profile.TimeoutMinutes, defaultJobTimeoutMinutes)+15) * time.Minute
-	tok := m.cache.MintToken(job.OrgID, job.GitHubRepoID, readOnly, m.now().Add(ttl))
+	// Fail-closed: runner cache tokens start read-only until GitHub positively confirms
+	// via webhook or reconciler that a trusted job is running on leaseID (Promote).
+	ttl := time.Duration(max(profile.TimeoutMinutes, defaultJobTimeoutMinutes))*time.Minute + runnerTokenSlack
+	tok := m.cache.MintRunnerToken(job.OrgID, job.GitHubRepoID, leaseID, true, m.now().Add(ttl))
 	return base + "/api/v1/internal/runner/cache/", tok
 }
 
@@ -817,22 +1089,17 @@ func (m *Manager) dispatchQueuedJobs(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	for i := range active {
-		j := active[i]
-		if j.Status != core.RunnerJobQueued || j.MachineID != "" || j.NodeID != "" {
-			continue
+	for _, j := range active {
+		if unplaced(&j) {
+			_ = m.place(ctx, j.OrgID, j.ID)
 		}
-		prof, err := m.st.Org(j.OrgID).RunnerProfile(ctx, j.ProfileID)
-		if err != nil || !prof.Enabled {
-			continue
-		}
-		_ = m.scheduleJob(ctx, j.OrgID, prof, &j)
 	}
 }
 
 // ReconcileOnce checks active non-terminal jobs against GitHub to recover from missed webhooks
 // and re-dispatches queued jobs as capacity becomes available.
 func (m *Manager) ReconcileOnce(ctx context.Context) {
+	m.pass.Add(1)
 	active, err := m.st.System().ActiveRunnerJobs(ctx, 200)
 	if err != nil {
 		return
@@ -840,16 +1107,26 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 	for i := range active {
 		j := active[i]
 		if m.gh != nil {
-			det, err := m.gh.GetWorkflowJob(ctx, j.GitHubInstallationID, j.GitHubRepoID, j.GitHubJobID)
-			if err == nil && strings.EqualFold(det.Status, "completed") {
-				_ = m.finishJob(ctx, j.OrgID, &j, det.Conclusion)
-				continue
+			// A missed webhook is replayed from what GitHub says now, the runner it used included.
+			if det, err := m.gh.GetWorkflowJob(ctx, j.GitHubInstallationID, j.GitHubRepoID, j.GitHubJobID); err == nil {
+				ev := github.WorkflowJobEvent{
+					InstallationID: j.GitHubInstallationID, RepoID: j.GitHubRepoID, RepoFullName: j.GitHubRepoFullName, IsPrivate: j.IsPrivate,
+					RunID: j.GitHubRunID, JobID: j.GitHubJobID, HeadSHA: j.HeadSHA, Labels: j.Labels, Conclusion: det.Conclusion, RunnerName: det.RunnerName,
+				}
+				if strings.EqualFold(det.Status, "completed") {
+					ev.Action = "completed"
+					_ = m.onJobCompleted(ctx, j.OrgID, ev)
+					continue
+				}
+				if lease, ours := runnerLease(det.RunnerName); ours && (lease != j.LeaseID || !m.isLeaseConfirmed(lease)) {
+					ev.Action = "in_progress"
+					_ = m.onJobInProgress(ctx, j.OrgID, ev)
+					continue
+				}
 			}
 		}
-		if j.Status == core.RunnerJobQueued && j.MachineID == "" && j.NodeID == "" {
-			if prof, err := m.st.Org(j.OrgID).RunnerProfile(ctx, j.ProfileID); err == nil && prof.Enabled {
-				_ = m.scheduleJob(ctx, j.OrgID, prof, &j)
-			}
+		if unplaced(&j) {
+			_ = m.place(ctx, j.OrgID, j.ID)
 		}
 	}
 }

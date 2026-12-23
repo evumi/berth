@@ -1411,3 +1411,115 @@ func TestMeteringIsolatesErrorsAcrossOrgsAndSandboxes(t *testing.T) {
 		t.Fatalf("sbxA1 exec count after recovery = %d, want 1", a1Count)
 	}
 }
+
+func TestForkRejectsPersistentOrVolumeOnEphemeralNode(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	ephemNode := core.Node{ID: "node_ephem", Name: "ephem-1", Status: core.NodeOnline, Worker: true, Runsc: true, Ephemeral: true}
+	durableNode := core.Node{ID: "node_durable", Name: "durable-1", Status: core.NodeOnline, Worker: true, Runsc: true, Ephemeral: false}
+	f.st.nodes[ephemNode.ID] = &ephemNode
+	f.st.nodes[durableNode.ID] = &durableNode
+	f.agents.connected = append(f.agents.connected, ephemNode.ID, durableNode.ID)
+	f.agents.sbxNodes[ephemNode.ID] = true
+	f.agents.sbxNodes[durableNode.ID] = true
+	f.agents.runscNodes[ephemNode.ID] = true
+	f.agents.runscNodes[durableNode.ID] = true
+
+	// Create must propagate Persistent=true to PickSandboxNode for both volume and persistent sandboxes.
+	f.picker.node = durableNode
+	if _, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{Template: "alpine", StorageMode: core.SandboxStorageVolume}); err != nil {
+		t.Fatalf("create volume sandbox: %v", err)
+	}
+	if !f.picker.lastReq.Persistent {
+		t.Fatal("Create with StorageMode=volume must request Persistent=true from node picker")
+	}
+
+	// Create an ephemeral tmpfs sandbox on the ephemeral node.
+	f.picker.node = ephemNode
+	srcEphem, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{Template: "alpine"})
+	if err != nil {
+		t.Fatalf("create ephemeral sandbox: %v", err)
+	}
+	if f.picker.lastReq.Persistent {
+		t.Fatal("Create with ephemeral tmpfs must not require Persistent=true")
+	}
+
+	callsBefore := func() int {
+		f.agents.mu.Lock()
+		defer f.agents.mu.Unlock()
+		return len(f.agents.calls)
+	}()
+
+	// Forking into persistent lifecycle or volume storage on an ephemeral node must fail closed.
+	for _, tc := range []struct {
+		name string
+		in   ForkInput
+	}{
+		{"persistent lifecycle on ephemeral node", ForkInput{LifecycleMode: core.SandboxLifecyclePersistent}},
+		{"volume storage on ephemeral node", ForkInput{StorageMode: core.SandboxStorageVolume}},
+		{"persistent volume on ephemeral node", ForkInput{LifecycleMode: core.SandboxLifecyclePersistent, StorageMode: core.SandboxStorageVolume}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := f.mgr.Fork(ctx, "org_a", "usr_1", srcEphem.ID, tc.in)
+			var uErr *UnavailableError
+			if !errors.As(err, &uErr) {
+				t.Fatalf("Fork(%s) err = %v, want *UnavailableError", tc.name, err)
+			}
+			if !strings.Contains(uErr.Message, "ephemeral") {
+				t.Fatalf("Fork(%s) message = %q, want mention of ephemeral node", tc.name, uErr.Message)
+			}
+		})
+	}
+	f.agents.mu.Lock()
+	callsAfter := len(f.agents.calls)
+	f.agents.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("rejected forks must not dispatch agent commands; calls grew %d -> %d", callsBefore, callsAfter)
+	}
+
+	// Forking as ephemeral tmpfs on the same ephemeral node is still allowed.
+	f.agents.sendFn = func(_ context.Context, _ string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		switch {
+		case cmd.GetCreateSandbox() != nil:
+			return &agentpb.CommandResult{
+				Ok:     true,
+				Result: &agentpb.CommandResult_CreateSandbox{CreateSandbox: &agentpb.CreateSandboxResult{ContainerId: "ctr_" + cmd.GetCreateSandbox().GetSandboxId()}},
+			}, nil
+		case cmd.GetForkSandbox() != nil:
+			return &agentpb.CommandResult{
+				Ok:     true,
+				Result: &agentpb.CommandResult_CreateSandbox{CreateSandbox: &agentpb.CreateSandboxResult{ContainerId: "ctr_" + cmd.GetForkSandbox().GetTarget().GetSandboxId()}},
+			}, nil
+		default:
+			return &agentpb.CommandResult{Ok: true}, nil
+		}
+	}
+	ephemFork, err := f.mgr.Fork(ctx, "org_a", "usr_1", srcEphem.ID, ForkInput{
+		StorageMode:   core.SandboxStorageTmpfs,
+		LifecycleMode: core.SandboxLifecycleEphemeral,
+	})
+	if err != nil {
+		t.Fatalf("ephemeral tmpfs Fork on ephemeral node failed: %v", err)
+	}
+	if ephemFork.NodeID != ephemNode.ID {
+		t.Fatalf("ephemeral fork node = %q, want %q", ephemFork.NodeID, ephemNode.ID)
+	}
+
+	// Forking into persistent volume on a non-ephemeral node succeeds.
+	f.picker.node = durableNode
+	srcDurable, err := f.mgr.Create(ctx, "org_a", "usr_1", CreateInput{Template: "alpine"})
+	if err != nil {
+		t.Fatalf("create durable source sandbox: %v", err)
+	}
+	durableFork, err := f.mgr.Fork(ctx, "org_a", "usr_1", srcDurable.ID, ForkInput{
+		StorageMode:   core.SandboxStorageVolume,
+		LifecycleMode: core.SandboxLifecyclePersistent,
+	})
+	if err != nil {
+		t.Fatalf("persistent volume Fork on non-ephemeral node failed: %v", err)
+	}
+	if durableFork.NodeID != durableNode.ID || durableFork.StorageMode != core.SandboxStorageVolume || durableFork.LifecycleMode != core.SandboxLifecyclePersistent {
+		t.Fatalf("unexpected durable fork: %+v", durableFork)
+	}
+}

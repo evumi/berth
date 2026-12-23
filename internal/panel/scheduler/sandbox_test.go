@@ -200,3 +200,20 @@ func TestPickSandboxNodeMemoryAndRegionEnforcement(t *testing.T) {
 		t.Fatalf("pinned matching region+memory = (%s, %v), want n_us_big", got.ID, err)
 	}
 }
+
+func TestPersistentSandboxAvoidsTemporaryNodes(t *testing.T) {
+	ctx := context.Background()
+	s := New(nodes{
+		{ID: "n_elastic", Worker: true, Runsc: true, Ephemeral: true, MemoryMB: 32768, Status: core.NodeOnline},
+		{ID: "n_static", Worker: true, Runsc: true, MemoryMB: 4096, Status: core.NodeOnline},
+	}, usage{})
+	s.SetSandboxCaps(fakeSandboxCaps{sbx: map[string]bool{"n_elastic": true, "n_static": true}})
+	for persistent, want := range map[bool]string{false: "n_elastic", true: "n_static"} {
+		if n, err := s.PickSandboxNode(ctx, SandboxPlacementRequest{Persistent: persistent}); err != nil || n.ID != want {
+			t.Errorf("persistent %v: %s %v, want %s", persistent, n.ID, err, want)
+		}
+	}
+	if _, err := s.PickSandboxNode(ctx, SandboxPlacementRequest{Persistent: true, NodeID: "n_elastic"}); !errors.Is(err, ErrNoNode) {
+		t.Errorf("chosen by hand: %v", err)
+	}
+}

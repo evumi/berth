@@ -631,10 +631,19 @@ func (s *Syncer) SyncNode(ctx context.Context, nodeID string) error {
 	next := map[string]string{}
 	var ups []*agentpb.EnvConfig
 	var keep []string
+	var failed []error
 	for _, id := range ids {
 		ec, fp, err := s.entry(ctx, want[id], id, node)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return err
+			}
+			// One environment's broken source must not stall the others on the node. It keeps
+			// what the agent has: the old fingerprint, or "" so a later removal is still sent.
+			failed = append(failed, fmt.Errorf("environment %s: %w", id, err))
+			next[id] = prev[id]
+			keep = append(keep, id)
+			continue
 		}
 		if ec == nil {
 			continue
@@ -654,7 +663,7 @@ func (s *Syncer) SyncNode(ctx context.Context, nodeID string) error {
 		}
 		sort.Strings(remove)
 		if len(ups) == 0 && len(remove) == 0 {
-			return nil
+			return errors.Join(failed...)
 		}
 	}
 	msgs := s.batches(ups)
@@ -677,7 +686,7 @@ func (s *Syncer) SyncNode(ctx context.Context, nodeID string) error {
 		s.sent[nodeID] = next
 	}
 	s.mu.Unlock()
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *Syncer) batches(ups []*agentpb.EnvConfig) []*agentpb.SetConfig {

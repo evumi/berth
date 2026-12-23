@@ -514,3 +514,32 @@ func TestUserinfoScopeAndAudience(t *testing.T) {
 		t.Fatalf("userinfo accepted MCP-bound token: %d", res2.StatusCode)
 	}
 }
+
+// One IPv6 subscriber holds a whole /64: moving inside it buys no further pending sign-ins or
+// client registrations, as at the login limiter.
+func TestCapsAreSharedByAnIPv6Block(t *testing.T) {
+	p := newPendingStore(time.Now)
+	expires := time.Now().Add(time.Minute)
+	var err error
+	for i := range maxPendingPerIP + 1 {
+		ctx := withOrigin(context.Background(), Origin{IP: fmt.Sprintf("2001:db8:0:1::%x", i+1)})
+		err = p.addDevice(ctx, ClientID, randomID(18), fmt.Sprintf("D%04d", i), expires, []string{"projects:read"})
+		if err != nil && i < maxPendingPerIP {
+			t.Fatalf("pending %d: %v", i, err)
+		}
+	}
+	if !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("pending over the cap of one /64: %v", err)
+	}
+
+	l := newWindowLimiter(1, time.Hour, time.Now)
+	if ok, _ := l.allow("2001:db8:0:2::1"); !ok {
+		t.Fatal("first registration refused")
+	}
+	if ok, _ := l.allow("2001:db8:0:2::2"); ok {
+		t.Fatal("a second address of the same /64 got its own budget")
+	}
+	if ok, _ := l.allow("2001:db8:0:3::1"); !ok {
+		t.Fatal("another /64 refused")
+	}
+}

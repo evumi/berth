@@ -40,10 +40,10 @@ import { cn } from '@/lib/utils'
 import { CopyButton, ErrorState, Mono, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
 import { OTelWaterfallDrawer } from './otel-waterfall'
+import { toastError } from './toast-error'
 import {
   canEditArchitecture,
   canTriageErrors,
-  toastError,
   useEffectiveProjectRole,
   useMe,
   useOrgMembership,

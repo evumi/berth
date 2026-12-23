@@ -102,9 +102,7 @@ func (o *Orchestrator) cancelFailover(nodeID string) {
 // also pushes the east-west backends. It runs in its own goroutine so the agent callback does not
 // wait for the pushes. With onlineOnly the push is skipped while the node is not online.
 func (o *Orchestrator) refreshRoutesAsync(nodeID string, onlineOnly bool) {
-	o.mu.Lock()
 	base := o.runCtx
-	o.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(base, o.cfg.RouteTimeout)
 		defer cancel()

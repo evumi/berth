@@ -28,6 +28,8 @@ type resetResponse struct {
 
 // resetPreviewLibSQL discovers and drops user schema under the same write transaction.
 // Closing the stream rolls back any failure before COMMIT. Credentials and bindings survive.
+// Virtual tables go before plain ones: after VACUUM an FTS5 table's helper tables can sort
+// ahead of it, and SQLite refuses to drop those on their own.
 func resetPreviewLibSQL(ctx context.Context, addr, token string) error {
 	hc := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer hc.CloseIdleConnections()
@@ -78,7 +80,7 @@ func resetPreviewLibSQL(ctx context.Context, addr, token string) error {
 	execute := func(sql string) any {
 		return map[string]any{"type": "execute", "stmt": map[string]any{"sql": sql, "want_rows": true}}
 	}
-	result, err := call(ctx, []any{execute("PRAGMA foreign_keys=OFF"), execute("BEGIN IMMEDIATE"), execute("SELECT type,name FROM sqlite_schema WHERE type IN ('table','view','trigger') AND substr(name,1,7) <> 'sqlite_' ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END LIMIT 1001")})
+	result, err := call(ctx, []any{execute("PRAGMA foreign_keys=OFF"), execute("BEGIN IMMEDIATE"), execute("SELECT type,name FROM sqlite_schema WHERE type IN ('table','view','trigger') AND substr(name,1,7) <> 'sqlite_' ORDER BY CASE WHEN type='trigger' THEN 0 WHEN type='view' THEN 1 WHEN sql LIKE 'CREATE VIRTUAL TABLE%' THEN 2 ELSE 3 END LIMIT 1001")})
 	if err != nil {
 		return err
 	}

@@ -4,10 +4,9 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowDownToLine, CloudOff, Eraser, Pause, Play, RefreshCw, Search, TerminalSquare } from 'lucide-react'
 import { ApiError, streamLogs } from '@/lib/api'
 import { q } from '@/lib/queries'
-import type { LogLine } from '@/lib/types'
-import { SeenLines, capBuffer } from '@/lib/logs'
+import { SeenLines, batched, capBuffer, logTime, numbered, type ShownLine } from '@/lib/logs'
 import { cn, shortId } from '@/lib/utils'
-import { errorText, localeFor, useLang, useT } from '@/i18n'
+import { errorText, useLang, useT, type Lang } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, Dot, Segmented } from '@/components/common'
 import { Button } from '@/components/ui/button'
@@ -74,7 +73,7 @@ function LiveLogs() {
   const instance =
     picked.env === env.id && picked.id && (!detail.isSuccess || instances.some((i) => i.id === picked.id)) ? picked.id : ''
   const setInstance = (id: string) => setPicked({ env: env.id, id })
-  const [lines, setLines] = React.useState<LogLine[]>([])
+  const [lines, setLines] = React.useState<ShownLine[]>([])
   const [paused, setPaused] = React.useState(false)
   const [pending, setPending] = React.useState(0)
   const [omitted, setOmitted] = React.useState(0)
@@ -87,14 +86,14 @@ function LiveLogs() {
   const [failure, setFailure] = React.useState<ApiError | null>(null)
   const [attempt, setAttempt] = React.useState(0)
   const hasLive = !!live
-  const buffer = React.useRef<LogLine[]>([])
+  const buffer = React.useRef<ShownLine[]>([])
   // Lines dropped from the buffer while paused (it keeps at most MAX_LINES).
   const dropped = React.useRef(0)
   const pausedRef = React.useRef(paused)
   pausedRef.current = paused
   const scroller = React.useRef<HTMLDivElement>(null)
 
-  // Batch incoming lines per animation frame so a chatty service does not re-render per line.
+  // Batch incoming lines so a chatty service does not re-render per line.
   React.useEffect(() => {
     if (!hasLive) return
     setLines([])
@@ -104,9 +103,7 @@ function LiveLogs() {
     setConn('connecting')
     setFailure(null)
     const seen = new SeenLines()
-    let raf = 0
     const flush = () => {
-      raf = 0
       if (pausedRef.current) {
         dropped.current += capBuffer(buffer.current, MAX_LINES)
         setPending(buffer.current.length)
@@ -117,6 +114,7 @@ function LiveLogs() {
       buffer.current = []
       if (batch.length) setLines((l) => (l.length + batch.length > MAX_LINES ? [...l, ...batch].slice(-MAX_LINES) : [...l, ...batch]))
     }
+    const batches = batched(flush)
     const s = streamLogs(
       org,
       svc.id,
@@ -128,19 +126,19 @@ function LiveLogs() {
         onFail: (e) => setFailure(e),
         onLine: (l) => {
           if (!seen.add(l)) return
-          buffer.current.push(l)
-          // Animation frames stop in a background tab; keep the buffer bounded without them.
+          buffer.current.push(numbered(l))
+          // Timers are slowed in a background tab; keep the buffer bounded without them.
           if (buffer.current.length >= 2 * MAX_LINES) {
             const n = capBuffer(buffer.current, MAX_LINES)
             if (pausedRef.current) dropped.current += n
           }
-          if (!raf) raf = requestAnimationFrame(flush)
+          batches.schedule()
         },
       },
     )
     return () => {
       s.close()
-      if (raf) cancelAnimationFrame(raf)
+      batches.cancel()
     }
   }, [org, svc.id, env.id, instance, hasLive, attempt])
 
@@ -172,9 +170,6 @@ function LiveLogs() {
     const el = scroller.current
     if (el && follow) el.scrollTop = el.scrollHeight
   }, [visible, follow])
-
-  const time = (iso: string) =>
-    new Date(iso).toLocaleTimeString(lang === 'en' ? 'en-GB' : localeFor(lang), { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
   if (deps.isSuccess && !live) {
     return (
@@ -233,7 +228,7 @@ function LiveLogs() {
           </label>
           <div className="ml-auto flex items-center gap-1 sm:ml-0">
             <CopyButton
-              value={visible.map((l) => `${l.at} [${l.instance_id}] ${l.stderr ? 'stderr' : 'stdout'} ${l.line}`).join('\n')}
+              value={() => visible.map((l) => `${l.at} [${l.instance_id}] ${l.stderr ? 'stderr' : 'stdout'} ${l.line}`).join('\n')}
               label={t.logs.copyVisible}
             />
             <Button size="sm" variant={paused ? 'primary' : 'secondary'} onClick={() => (paused ? resume() : setPaused(true))}>
@@ -274,22 +269,8 @@ function LiveLogs() {
               {lines.length ? t.logs.noMatch : t.logs.connecting}
             </div>
           ) : (
-            visible.map((l, i) => (
-              <div
-                key={i}
-                className={cn(
-                  'flex gap-3 border-l-2 border-transparent px-3.5 hover:bg-white/5',
-                  l.stderr && 'border-term-err bg-[rgb(247_110_102/0.07)]',
-                )}
-              >
-                <span className="shrink-0 select-none tabular-nums text-term-muted">{time(l.at)}</span>
-                <span className="hidden shrink-0 select-none sm:inline" style={{ color: TAG_COLORS[tagOf(l.instance_id) % TAG_COLORS.length] }}>
-                  {shortId(l.instance_id).slice(0, 6)}
-                </span>
-                <span className={cn('min-w-0 whitespace-pre-wrap break-all', l.stderr ? 'text-term-err' : 'text-term-fg')}>
-                  <Highlight text={l.line} needle={needle} />
-                </span>
-              </div>
+            visible.map((l) => (
+              <LiveRow key={l.id} line={l} lang={lang} needle={needle} tagColor={TAG_COLORS[tagOf(l.instance_id) % TAG_COLORS.length]!} />
             ))
           )}
         </div>
@@ -317,6 +298,26 @@ function LiveLogs() {
     </div>
   )
 }
+
+// Memoised: a new batch renders its own rows, not the thousands already there.
+const LiveRow = React.memo(function LiveRow({ line: l, lang, needle, tagColor }: { line: ShownLine; lang: Lang; needle: string; tagColor: string }) {
+  return (
+    <div
+      className={cn(
+        'flex gap-3 border-l-2 border-transparent px-3.5 hover:bg-white/5',
+        l.stderr && 'border-term-err bg-[rgb(247_110_102/0.07)]',
+      )}
+    >
+      <span className="shrink-0 select-none tabular-nums text-term-muted">{logTime(lang, l.at, 'Invalid Date')}</span>
+      <span className="hidden shrink-0 select-none sm:inline" style={{ color: tagColor }}>
+        {shortId(l.instance_id).slice(0, 6)}
+      </span>
+      <span className={cn('min-w-0 whitespace-pre-wrap break-all', l.stderr ? 'text-term-err' : 'text-term-fg')}>
+        <Highlight text={l.line} needle={needle} />
+      </span>
+    </div>
+  )
+})
 
 function Highlight({ text, needle }: { text: string; needle: string }) {
   if (!needle) return <>{text}</>

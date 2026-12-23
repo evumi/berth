@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"path"
 	"regexp"
@@ -49,8 +50,31 @@ var jwtRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$
 // its length.
 var gtidRe = regexp.MustCompile(`^[0-9a-fA-F:,\- \n]*$`)
 
-// identRe bounds the user names written into a Postgres conninfo.
+// identRe bounds the member ordinal written into a Postgres conninfo and the database names of
+// the application databases this agent creates (appDBName is stricter still).
 var identRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,63}$`)
+
+// pgNameRe is a Postgres database name the proxy read entries (proxy_read) are made for: what a
+// user creates by hand may hold "-" and ".", like POSTGRES_DB, which the panel does not restrict.
+// Space, quotes, "=", ";", "#", "," and backslash stay out: they end a name or a value in
+// PgBouncer's ini or in a connection string.
+var pgNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,63}$`)
+
+// pgUserRe is a POSTGRES_USER as the panel accepts it (databases.ValidateCredentialVariable:
+// letters, digits, "_", "." and "-", no length limit, which this bounds).
+var pgUserRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,255}$`)
+
+// connValue writes v as a connection-string value: a plain word as it is, anything else in single
+// quotes with libpq's backslash escapes. pgNameRe and pgUserRe only let plain words through; this
+// keeps a later widening of them from writing an unquoted value into a connection string.
+func connValue(v string) string {
+	if plainRe.MatchString(v) {
+		return v
+	}
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
+}
+
+var plainRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // appDBName matches exactly what the panel's identifierFor (internal/panel/databases) ever
 // generates for provision_app_db/deprovision_app_db's Target: the only name this agent ever
@@ -87,7 +111,16 @@ type Runner struct {
 	// writes a new private key into it (*docker.Runtime implements it). Optional: nil is safe,
 	// see docker.Runtime.AddRedact's doc comment.
 	Redact Redactor
-	active sync.Map // container id → an operation is running
+	// api replaces Docker for command execution in tests.
+	api  docker.ExecClient
+	lock opLock
+}
+
+func (r *Runner) execAPI() docker.ExecClient {
+	if r.api != nil {
+		return r.api
+	}
+	return r.Docker
 }
 
 // Redactor is the agent runtime capability external_tls_rotate needs (*docker.Runtime).
@@ -143,11 +176,16 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 	if err := validate(q); err != nil {
 		return nil, err
 	}
-	// One operation per container: two switchovers must not interleave their steps.
-	if _, busy := r.active.LoadOrStore(q.GetContainerId(), true); busy {
-		return nil, errors.New("another database operation is running in this container")
+	// One changing operation per container: two switchovers must not interleave their steps. A
+	// read takes no part: the database page polls status every 15 s, and a poll that met a
+	// running promote used to be refused, or it refused the promote's next step.
+	if !readOnlyOp(q.GetOp()) {
+		release, err := r.lock.acquire(ctx, q.GetContainerId(), opLockWait)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	defer r.active.Delete(q.GetContainerId())
 	ins, env, err := dbbrowse.Scoped(ctx, r.Docker, q.GetContainerId(), dbbrowse.Scope{Instance: q.GetInstanceId(), Org: q.GetOrgId(), Service: q.GetServiceId(), Env: q.GetEnvironmentId()})
 	if err != nil {
 		return nil, err
@@ -226,6 +264,60 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 	return res, nil
 }
 
+// opLockWait bounds how long an operation waits for the one running in its container. The
+// panel's own step timeouts are longer, so a refusal after it names the running operation.
+const opLockWait = 30 * time.Second
+
+// readOnlyOp lists the operations that only read: they change nothing a switchover depends on.
+func readOnlyOp(op string) bool {
+	switch op {
+	case "status", "databases", "proxy_config", "proxy_runtime", "external_tls_config", "probe":
+		return true
+	}
+	return false
+}
+
+// opLock serializes the changing operations of one container. The zero value is ready.
+type opLock struct {
+	mu   sync.Mutex
+	busy map[string]chan struct{}
+}
+
+// acquire waits up to max (and for ctx) for the container's running operation, then holds the
+// lock until release.
+func (l *opLock) acquire(ctx context.Context, id string, max time.Duration) (release func(), err error) {
+	timer := time.NewTimer(max)
+	defer timer.Stop()
+	for {
+		l.mu.Lock()
+		running, busy := l.busy[id]
+		if !busy {
+			if l.busy == nil {
+				l.busy = map[string]chan struct{}{}
+			}
+			done := make(chan struct{})
+			l.busy[id] = done
+			l.mu.Unlock()
+			return func() {
+				l.mu.Lock()
+				delete(l.busy, id)
+				l.mu.Unlock()
+				close(done)
+			}, nil
+		}
+		l.mu.Unlock()
+		select {
+		case <-running:
+		case <-ctx.Done():
+			return nil, errBusy
+		case <-timer.C:
+			return nil, errBusy
+		}
+	}
+}
+
+var errBusy = errors.New("another database operation is running in this container")
+
 func validate(q *agentpb.DatabaseControl) error {
 	if op := q.GetOp(); op == "provision_app_db" || op == "deprovision_app_db" {
 		// Target here is not a member alias (an application's dedicated database/role name
@@ -277,7 +369,7 @@ func validate(q *agentpb.DatabaseControl) error {
 			return errors.New("invalid database list")
 		}
 		for name := range strings.SplitSeq(q.GetPosition(), "\n") {
-			if !identRe.MatchString(name) {
+			if !pgNameRe.MatchString(name) {
 				return errors.New("invalid database list")
 			}
 		}
@@ -372,8 +464,11 @@ sleep 1`}, timeout: 5 * time.Second}
 		return &op{steps: []step{clear, signal, reload}}, nil
 	case "fence":
 		// Reject new TCP clients and terminate existing ones before reading the final LSN.
-		// Replication connections remain allowed; the local socket is for this control session.
-		fence := psql(env, `\! sed -i '1i host all all all reject # berth-fence\nlocal all all reject # berth-fence' "$PGDATA/pg_hba.conf"
+		// Replication connections remain allowed. The local socket stays open: it is how this
+		// agent reads the member (status, databases) and lifts the fence, and a "local" reject
+		// locked it out of all three, a repeated fence included. Only agent execs use the
+		// socket; no application reaches it.
+		fence := psql(env, `\! sed -i '1i host all all all reject # berth-fence' "$PGDATA/pg_hba.conf"
 \if :SHELL_ERROR
 SELECT 1/0;
 \endif
@@ -438,10 +533,10 @@ CHECKPOINT;
 		}
 		user := env["POSTGRES_USER"]
 		member := env["BERTH_MEMBER"]
-		if !identRe.MatchString(user) || !identRe.MatchString(member) {
+		if !pgUserRe.MatchString(user) || !identRe.MatchString(member) {
 			return nil, errors.New("database user cannot be used for replication")
 		}
-		conninfo := "conninfo=host=" + q.GetTarget() + " port=5432 user=" + user + " application_name=m" + member
+		conninfo := "conninfo=host=" + q.GetTarget() + " port=5432 user=" + connValue(user) + " application_name=m" + member
 		sql := "ALTER SYSTEM SET primary_conninfo = :'conninfo';\nSELECT pg_reload_conf();\n"
 		return &op{steps: []step{psql(env, sql, 15*time.Second, conninfo)}}, nil
 	case "provision_app_db":
@@ -463,17 +558,51 @@ CHECKPOINT;
 		alterRole.env = append(alterRole.env, "APPDB_PASSWORD="+q.GetPosition())
 		createDB := psql(env, `CREATE DATABASE :"name" OWNER :"name";`, 15*time.Second, "name="+name)
 		createDB.tolerate = contains("already exists")
-		revoke := psql(env, `REVOKE ALL ON DATABASE :"name" FROM PUBLIC;`, 10*time.Second, "name="+name)
+		// Every database grants CONNECT to PUBLIC, so the role could also enter the instance's
+		// main database (the session's own: POSTGRES_DB) and list its tables there. Berth itself
+		// connects as POSTGRES_USER, a superuser; login roles someone made by hand had their
+		// access through PUBLIC too and get it by name first.
+		revoke := psql(env, `REVOKE ALL ON DATABASE :"name" FROM PUBLIC;
+SELECT current_database() AS berth_main \gset
+SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), rolname) FROM pg_roles
+ WHERE rolcanlogin AND NOT rolsuper AND rolname !~ :'apps' AND has_database_privilege('public', current_database(), 'CONNECT') \gexec
+REVOKE CONNECT ON DATABASE :"berth_main" FROM PUBLIC;
+`, 10*time.Second, "name="+name, "apps="+appDBName.String())
 		return &op{steps: []step{createRole, alterRole, createDB, revoke}}, nil
 	case "deprovision_app_db":
-		// DROP DATABASE/ROLE IF EXISTS are themselves idempotent, so (unlike provisioning) this
-		// is one script. Terminating the role's own backends first lets the drop proceed even
-		// while the application still holds a connection open.
+		// DROP DATABASE/ROLE IF EXISTS are themselves idempotent, so (unlike provisioning) the
+		// last script is one. Terminating the role's own backends first lets the drop proceed even
+		// while the application still holds a connection open. DROP ROLE also fails for as long as
+		// the role owns anything in another database (a large object it created in the main
+		// database or in postgres, where CONNECT is open to everyone), and then its login
+		// survives the removal: DROP OWNED runs in each database the role could enter first.
+		name := q.GetTarget()
+		mainDB := env["POSTGRES_DB"]
+		if mainDB == "" {
+			mainDB = env["POSTGRES_USER"] // the image's default
+		}
+		var steps []step
+		seen := map[string]bool{}
+		for _, db := range []string{mainDB, "postgres", "template1"} {
+			if seen[db] {
+				continue
+			}
+			seen[db] = true
+			e := maps.Clone(env)
+			e["POSTGRES_DB"] = db
+			owned := psql(e, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'name') AS berth_role \gset
+\if :berth_role
+DROP OWNED BY :"name";
+\endif
+`, 20*time.Second, "name="+name)
+			owned.tolerate = contains(`database "` + db + `" does not exist`)
+			steps = append(steps, owned)
+		}
 		sql := `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :'name' AND pid <> pg_backend_pid();
 DROP DATABASE IF EXISTS :"name";
 DROP ROLE IF EXISTS :"name";
 `
-		return &op{steps: []step{psql(env, sql, 20*time.Second, "name="+q.GetTarget())}}, nil
+		return &op{steps: append(steps, psql(env, sql, 20*time.Second, "name="+name))}, nil
 	}
 	return nil, unsupported(q)
 }
@@ -482,7 +611,7 @@ DROP ROLE IF EXISTS :"name";
 func parsePgDatabases(out []byte) (*agentpb.DatabaseControlResult, error) {
 	var names []string
 	for l := range strings.SplitSeq(string(out), "\n") {
-		if l = strings.TrimSpace(l); identRe.MatchString(l) {
+		if l = strings.TrimSpace(l); pgNameRe.MatchString(l) {
 			names = append(names, l)
 		}
 	}
@@ -555,13 +684,7 @@ func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, erro
 // Older agents used KILL, which leaves per-database holds even in transaction
 // containers. Clear those before the global hold, regardless of the current mode.
 func (r *Runner) resumePostgresSessions(ctx context.Context, containerID string, env map[string]string) (*agentpb.DatabaseControlResult, error) {
-	show := pgbouncerAdmin(env, "SHOW DATABASES", 10*time.Second, nil)
-	for i, arg := range show.argv {
-		if arg == "-tA" {
-			show.argv[i] = "--csv"
-		}
-	}
-	out, err := r.exec(ctx, containerID, show)
+	out, err := r.exec(ctx, containerID, pgbouncerCSV(env, "SHOW DATABASES"))
 	if err != nil {
 		return nil, err
 	}
@@ -635,12 +758,23 @@ func mysqlRoot(env map[string]string, sql string, timeout time.Duration) step {
 	return mysql(env, "3306", "root", env["MYSQL_ROOT_PASSWORD"], sql, timeout)
 }
 
+// mysqlStatusSQL's fourth column is the lag in seconds: 0 once the replica executed everything it
+// received, as the Postgres query reports 0 when replay reached the received LSN, else the age of
+// the transaction it applied last, or -1 when GTID_SUBSET = 0 (confirmed behind) and no applied
+// transaction timestamp is available yet (fresh restart or first large transaction). That age
+// alone read as lag on an idle primary: 30 s without a write and every replica lagged. The
+// received set and not LAST_QUEUED_TRANSACTION, which is empty after a restart although the relay
+// log may still hold a backlog.
 const mysqlStatusSQL = `SELECT @@global.read_only,
 	IFNULL((SELECT SERVICE_STATE FROM performance_schema.replication_connection_status LIMIT 1), ''),
 	IFNULL((SELECT SERVICE_STATE FROM performance_schema.replication_applier_status LIMIT 1), ''),
-	IFNULL((SELECT TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), 0),
+	IF(GTID_SUBSET(IFNULL((SELECT RECEIVED_TRANSACTION_SET FROM performance_schema.replication_connection_status LIMIT 1), ''), @@global.gtid_executed), 0,
+		IFNULL((SELECT GREATEST(TIMESTAMPDIFF(SECOND, LAST_APPLIED_TRANSACTION_ORIGINAL_COMMIT_TIMESTAMP, NOW()), 0) FROM performance_schema.replication_applier_status_by_worker WHERE LAST_APPLIED_TRANSACTION <> '' ORDER BY LAST_APPLIED_TRANSACTION_END_APPLY_TIMESTAMP DESC LIMIT 1), -1)),
 	REPLACE(@@global.gtid_executed, '\n', '');
 `
+
+// sqlIdent quotes s as a MySQL identifier.
+func sqlIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
 // sqlString quotes s as a MySQL string literal.
 func sqlString(s string) string {
@@ -658,6 +792,13 @@ func planMySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		// read-only (the panel reopens it) instead of writable beside the new primary.
 		sql := "SET PERSIST super_read_only = ON;\nSET PERSIST read_only = ON;\n" + mysqlStatusSQL
 		return &op{steps: []step{mysqlClearPromoted(), mysqlRoot(env, sql, 30*time.Second)}, parse: parseMySQLStatus}, nil
+	case "unfence":
+		// Undoes the SQL half of fence, in promote's order (read_only OFF alone leaves
+		// super_read_only on). The panel sends it when a fence failed, before the proxies
+		// resume on this member: without it they resumed on a primary that refuses writes.
+		// The in-place mark fence removed stays removed: a restart then comes up read-only,
+		// as every primary does until the panel makes it writable (member script).
+		return &op{steps: []step{mysqlRoot(env, "SET PERSIST super_read_only = OFF;\nSET PERSIST read_only = OFF;\n", 30*time.Second)}}, nil
 	case "mark_promoted":
 		// The member was promoted in place: a restart of this container starts it writable
 		// (the panel's MySQL member script), without recreating it.
@@ -740,16 +881,37 @@ func parseMySQLStatus(out []byte) (*agentpb.DatabaseControlResult, error) {
 	if f[0] == "0" {
 		return &agentpb.DatabaseControlResult{Role: "primary", Ready: true, Position: f[4]}, nil
 	}
-	lag, _ := strconv.ParseInt(f[3], 10, 64)
-	return &agentpb.DatabaseControlResult{Role: "replica", Ready: f[1] == "ON" && f[2] == "ON", Lag: lag, Position: f[4]}, nil
+	lag, err := strconv.ParseInt(f[3], 10, 64)
+	ready := f[1] == "ON" && f[2] == "ON"
+	if err != nil || lag < 0 {
+		// Replica has unapplied received transactions (GTID_SUBSET = 0) with no applied
+		// transaction timestamp yet: never report lag=0 or Ready=true.
+		ready = false
+		lag = -1
+	}
+	return &agentpb.DatabaseControlResult{Role: "replica", Ready: ready, Lag: lag, Position: f[4]}, nil
 }
 
 // ProxySQL: proxy_pause takes the old primary out of rotation (OFFLINE_SOFT: running
 // transactions finish, nothing new starts on it) and waits until it has no connection in use;
-// with the writer hostgroup then empty, new writes wait in ProxySQL. proxy_resume puts the
+// with no writer online then, new writes wait in ProxySQL. proxy_resume puts the
 // member back online, where the monitor files it under readers or writers by read_only.
 func proxysqlAdmin(env map[string]string, sql string) step {
 	return mysql(env, "6032", "berth", env["MYSQL_ROOT_PASSWORD"], sql, 10*time.Second)
+}
+
+// proxysqlEdit edits the configured servers and loads them. The monitor files the writable member
+// in the writer hostgroup at runtime only, so a plain load removes it there: its transactions
+// break, and the monitor's next pass puts it back online, even when the edit was to pause it. The
+// runtime's writers are therefore loaded with the edit (which applies to them too) and then taken
+// out of the configuration again, where a later load would bring back a former primary. except is
+// a member the monitor is to file anew, by its read_only. SAVE MYSQL SERVERS FROM RUNTIME is no
+// shortcut: it loses the OFFLINE_HARD slots kept for members to come.
+func proxysqlEdit(env map[string]string, except, edit string) step {
+	const drop = "DELETE FROM mysql_servers WHERE hostgroup_id = 10;\n"
+	return proxysqlAdmin(env, drop+
+		"INSERT INTO mysql_servers SELECT * FROM runtime_mysql_servers WHERE hostgroup_id = 10 AND status IN ('ONLINE', 'OFFLINE_SOFT') AND hostname <> "+sqlString(except)+";\n"+
+		edit+"LOAD MYSQL SERVERS TO RUNTIME;\n"+drop)
 }
 
 func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
@@ -766,13 +928,14 @@ func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error
 	host := sqlString(q.GetTarget())
 	switch q.GetOp() {
 	case "proxy_pause":
-		set := proxysqlAdmin(env, "UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostname="+host+";\nLOAD MYSQL SERVERS TO RUNTIME;\n")
+		set := proxysqlEdit(env, "", "UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostname="+host+";\n")
 		used := proxysqlAdmin(env, "SELECT IFNULL(SUM(ConnUsed), 0) FROM stats_mysql_connection_pool WHERE srv_host="+host+";\n")
 		return &op{steps: []step{set, used}, poll: func(out []byte) bool { return strings.TrimSpace(string(out)) == "0" }, pollFor: 30 * time.Second}, nil
 	case "proxy_resume":
-		return &op{steps: []step{proxysqlAdmin(env, "UPDATE mysql_servers SET status='ONLINE' WHERE hostname="+host+";\nLOAD MYSQL SERVERS TO RUNTIME;\n")}}, nil
+		// A former primary may still be filed as a writer: it must not come back online there.
+		return &op{steps: []step{proxysqlEdit(env, q.GetTarget(), "UPDATE mysql_servers SET status='ONLINE' WHERE hostname="+host+";\n")}}, nil
 	case "proxy_offline":
-		return &op{steps: []step{proxysqlAdmin(env, "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname="+host+" AND hostgroup_id=20;\nLOAD MYSQL SERVERS TO RUNTIME;\n")}}, nil
+		return &op{steps: []step{proxysqlEdit(env, q.GetTarget(), "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname="+host+" AND hostgroup_id=20;\n")}}, nil
 	}
 	return nil, unsupported(q)
 }
@@ -1353,11 +1516,11 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout+5*time.Second)
 	defer cancel()
 	argv := execArgv(s)
-	ex, err := r.Docker.ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: s.env, AttachStdin: s.stdin != "", AttachStdout: true, AttachStderr: true})
+	ex, err := r.execAPI().ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: s.env, AttachStdin: s.stdin != "", AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
-	att, err := r.Docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	att, err := r.execAPI().ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
@@ -1378,19 +1541,20 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 		}
 		return nil, errors.New("output interrupted or too large")
 	}
-	state, err := r.Docker.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	// The engine records the exit code a moment after it closes the output.
+	code, err := docker.ExecExit(ctx, r.execAPI(), ex.ID)
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
-	if state.ExitCode != 0 {
+	if code != 0 {
 		if s.tolerate != nil && s.tolerate(stderr.String()) {
 			return out.Bytes(), nil
 		}
 		// stderr stays here: client errors can quote the statement, and some carry a password.
-		if state.ExitCode == 137 {
+		if code == 137 {
 			return nil, errors.New("timed out")
 		}
-		return nil, fmt.Errorf("client exited with status %d", state.ExitCode)
+		return nil, fmt.Errorf("client exited with status %d", code)
 	}
 	return out.Bytes(), nil
 }

@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 
 func TestExternalTLSFingerprintWant(t *testing.T) {
 	e := newTestEnv(t, 1)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	stored, _, err := dbexternal.IssueCert([]string{"stored.example.com"}, time.Now())
 	if err != nil {
@@ -82,12 +83,17 @@ func TestEnsureProxiesPlatformHotReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.o.secrets = box
+	e.secrets = box
 	certPEM, keyPEM, err := dbexternal.IssueCert([]string{"acme-mydb.db.example.com"}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.o.SetExternalTLSDependencies(filesCapability(true), nil, "example.com", fakeDBCert(string(certPEM), keyPEM, nil))
+	var current atomic.Pointer[DBCertificateSource]
+	renew := func(s DBCertificateSource) { current.Store(&s) }
+	renew(fakeDBCert(string(certPEM), keyPEM, nil))
+	e.configure(func(o *Orchestrator) {
+		o.SetExternalTLSDependencies(filesCapability(true), nil, "example.com", func(ctx context.Context) (string, []byte, error) { return (*current.Load())(ctx) })
+	})
 
 	svc := e.service("svc_pgp", func(s *core.Service) {
 		s.Port, s.Public, s.Stateful = 5432, false, true
@@ -129,7 +135,7 @@ func TestEnsureProxiesPlatformHotReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.o.SetExternalTLSDependencies(filesCapability(true), nil, "example.com", fakeDBCert(string(certPEM2), keyPEM2, nil))
+	renew(fakeDBCert(string(certPEM2), keyPEM2, nil))
 	externalRunsBefore = externalRunCount(e)
 	d3 := e.queue(svc.ID, func(d *core.Deployment) { d.Trigger = "config" })
 	e.wait(d3.ID, core.DeployLive)

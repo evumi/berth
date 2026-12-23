@@ -52,6 +52,7 @@ func TestWriteApp(t *testing.T) {
 		"COPY --chown=bun:bun package.json bun.lock ./\n",
 		`RUN --mount=type=cache,target=/home/bun/.bun/install/cache,uid=1000,gid=1000 --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "install", "--frozen-lockfile"]`,
 		// sorted, as secret mounts, never build args; HMAC cache-busting ARG only
+		"ARG BERTH_INSTALL_HASH\n",
 		"ARG BERTH_SECRETS_HASH\n",
 		`RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "run", "build"]`,
 		`RUN ["test", "-f", "dist/server/server.js"]`,
@@ -67,16 +68,16 @@ func TestWriteApp(t *testing.T) {
 		}
 	}
 	for _, line := range strings.Split(df, "\n") {
-		if strings.HasPrefix(line, "ARG ") && line != "ARG BERTH_SECRETS_HASH" {
+		if strings.HasPrefix(line, "ARG ") && line != "ARG BERTH_SECRETS_HASH" && line != "ARG BERTH_INSTALL_HASH" {
 			t.Errorf("Dockerfile must never expose secret keys as ARG (got %q):\n%s", line, df)
 		}
 	}
 	copyManifestIdx := strings.Index(df, "COPY --chown=bun:bun package.json bun.lock ./\n")
-	argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+	argIdx := strings.Index(df, "ARG BERTH_INSTALL_HASH\n")
 	installIdx := strings.Index(df, `["bun", "install", "--frozen-lockfile"]`)
 	copyAllIdx := strings.Index(df, "COPY --chown=bun:bun . .\n")
 	if copyManifestIdx < 0 || argIdx < copyManifestIdx || installIdx < argIdx || copyAllIdx < installIdx {
-		t.Errorf("expected COPY manifests -> ARG BERTH_SECRETS_HASH -> RUN install -> COPY . .:\n%s", df)
+		t.Errorf("expected COPY manifests -> ARG BERTH_INSTALL_HASH -> RUN install -> COPY . .:\n%s", df)
 	}
 	if strings.Contains(df, "BERTH_SQLITE_PATH") {
 		t.Errorf("Dockerfile:\n%s", df)
@@ -227,10 +228,10 @@ func TestWriteAppFallsBackToCopyAllForRepoConfigAndPatches(t *testing.T) {
 				t.Fatalf("expected fallback to COPY --chown=bun:bun . .:\n%s", df)
 			}
 			copyAllIdx := strings.Index(df, "COPY --chown=bun:bun . .\n")
-			argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+			argIdx := strings.Index(df, "ARG BERTH_INSTALL_HASH\n")
 			installIdx := strings.Index(df, `["bun", "install", "--frozen-lockfile"]`)
 			if copyAllIdx < 0 || argIdx < copyAllIdx || installIdx < argIdx {
-				t.Fatalf("expected COPY . . -> ARG BERTH_SECRETS_HASH -> RUN install:\n%s", df)
+				t.Fatalf("expected COPY . . -> ARG BERTH_INSTALL_HASH -> RUN install:\n%s", df)
 			}
 		})
 	}

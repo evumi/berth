@@ -153,8 +153,11 @@ func TestPostgresFenceClosesClientPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.steps) != 1 || !strings.Contains(p.steps[0].stdin, "host all all all reject") || !strings.Contains(p.steps[0].stdin, "local all all reject") {
+	if len(p.steps) != 1 || !strings.Contains(p.steps[0].stdin, "host all all all reject") {
 		t.Fatal("TCP clients not blocked")
+	}
+	if strings.Contains(p.steps[0].stdin, "local all") {
+		t.Fatal("the fence rejects the local socket, which is how the agent reads and unfences the member")
 	}
 	s := p.steps[0]
 	if s.argv[3] != "/var/run/postgresql" || !strings.Contains(s.stdin, "pg_terminate_backend(p, 5000)") || strings.Index(s.stdin, "pg_terminate_backend") > strings.Index(s.stdin, "CHECKPOINT") {
@@ -344,6 +347,9 @@ func TestProvisionAppDB(t *testing.T) {
 	if p.steps[3].tolerate != nil {
 		t.Fatal("revoke must not tolerate failures")
 	}
+	if !strings.Contains(p.steps[3].stdin, "REVOKE CONNECT ON DATABASE :\"berth_main\" FROM PUBLIC") {
+		t.Fatalf("the main database still accepts the application's role: %q", p.steps[3].stdin)
+	}
 }
 
 func TestDeprovisionAppDB(t *testing.T) {
@@ -355,16 +361,34 @@ func TestDeprovisionAppDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.steps) != 1 {
-		t.Fatalf("steps = %d, want 1", len(p.steps))
+	// DROP OWNED in each database the role could enter (the main one, postgres, template1), then
+	// the drop itself.
+	if len(p.steps) != 4 {
+		t.Fatalf("steps = %d, want 4", len(p.steps))
 	}
-	s := p.steps[0]
+	var dbs []string
+	for _, o := range p.steps[:3] {
+		if !strings.Contains(o.stdin, `DROP OWNED BY :"name"`) {
+			t.Fatalf("stdin = %q", o.stdin)
+		}
+		for _, e := range o.env {
+			if db, ok := strings.CutPrefix(e, "PGDATABASE="); ok {
+				dbs = append(dbs, db)
+			}
+		}
+	}
+	if !slices.Equal(dbs, []string{"app", "postgres", "template1"}) {
+		t.Fatalf("DROP OWNED runs in %v", dbs)
+	}
+	s := p.steps[3]
 	if !strings.Contains(s.stdin, "DROP DATABASE IF EXISTS") || !strings.Contains(s.stdin, "DROP ROLE IF EXISTS") ||
 		!strings.Contains(s.stdin, "pg_terminate_backend") {
 		t.Fatalf("stdin = %q", s.stdin)
 	}
-	if strings.Contains(strings.Join(s.argv, " "), secret) {
-		t.Errorf("admin password in argv %q", s.argv)
+	for _, st := range p.steps {
+		if strings.Contains(strings.Join(st.argv, " "), secret) {
+			t.Errorf("admin password in argv %q", st.argv)
+		}
 	}
 }
 
@@ -706,7 +730,7 @@ func TestFileReadsRunWithoutTheTimeoutWrapper(t *testing.T) {
 	for _, s := range f.steps {
 		argv := execArgv(s)
 		switch s.argv[0] {
-		case "cat", "dd":
+		case "cat", "dd", "rm":
 			if argv[0] != s.argv[0] {
 				t.Errorf("the read file is handled through %q", argv)
 			}
@@ -747,7 +771,7 @@ func TestProxySQLOfflinePlan(t *testing.T) {
 		t.Fatalf("steps = %d, want 1", len(p.steps))
 	}
 	want := "UPDATE mysql_servers SET status='OFFLINE_HARD' WHERE hostname='db--m2' AND hostgroup_id=20;\nLOAD MYSQL SERVERS TO RUNTIME;\n"
-	if p.steps[0].stdin != want {
+	if !strings.Contains(p.steps[0].stdin, want) {
 		t.Fatalf("stdin = %q, want %q", p.steps[0].stdin, want)
 	}
 }

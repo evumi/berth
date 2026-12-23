@@ -72,6 +72,9 @@ type Config struct {
 	// CloudflareToken enables DNS-01, so generated names under BaseDomain share a wildcard
 	// certificate per parent name (e.g. *.<org>.preview.<base>) instead of one cert each.
 	CloudflareToken string
+	// SlowOrder is how long an order may run before the certificates the same sync already
+	// obtained are activated without waiting for it (default 5 s).
+	SlowOrder time.Duration
 	// MaxOrdersPerHour caps new orders across all names (default 20; LE allows 300/3h).
 	MaxOrdersPerHour int
 	// MaxOrdersPerOrgPerHour caps first issuances of one org's names (default half of
@@ -121,6 +124,9 @@ type Config struct {
 func (c *Config) defaults() {
 	if c.DirectoryURL == "" {
 		c.DirectoryURL = LetsEncrypt
+	}
+	if c.SlowOrder <= 0 {
+		c.SlowOrder = 5 * time.Second
 	}
 	if c.MaxOrdersPerHour == 0 {
 		c.MaxOrdersPerHour = 20
@@ -569,6 +575,28 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		due = append(due, dueOrder{plan: p, valid: valid, renewal: have && len(c.CertPEM) > 0, notAfter: c.NotAfter})
 	}
+	// publish puts the certificates obtained so far into the routes and marks them issued.
+	publish := func() error {
+		if !changed && len(activate) == 0 {
+			return nil
+		}
+		m.setStatus(ctx, activate, "deploying", "")
+		if m.routes != nil {
+			if err := m.routes.RefreshRoutes(ctx); err != nil {
+				m.setStatus(ctx, activate, "deploying", "Certificate issued; waiting for ingress confirmation. The next certificate sync retries automatically.")
+				m.log.Warn("push routes after certificate change", "err", err)
+				return err
+			}
+		}
+		// The signed certificate is now included in an acknowledged route refresh.
+		// Existing nodes marked degraded/offline still recover through normal node reconciliation.
+		m.setStatus(ctx, activate, "issued", "")
+		if err := m.activateProjectCertificates(ctx); err != nil {
+			return err
+		}
+		changed, activate = false, nil
+		return nil
+	}
 	for _, o := range orderQueue(due) {
 		p := o.plan
 		if ctx.Err() != nil {
@@ -627,9 +655,25 @@ func (m *Manager) Sync(ctx context.Context) error {
 				return err
 			}
 		}
-		orderCtx, cancel := context.WithTimeout(ctx, orderTimeout)
-		sharedRevoked, err := m.obtain(orderCtx, p, o.renewal)
-		cancel()
+		var sharedRevoked bool
+		var err error
+		ordered := make(chan struct{})
+		go func() {
+			defer close(ordered)
+			orderCtx, cancel := context.WithTimeout(ctx, orderTimeout)
+			defer cancel()
+			sharedRevoked, err = m.obtain(orderCtx, p, o.renewal)
+		}()
+		// An order can take up to orderTimeout. What the pass already has does not wait for a slow
+		// one: a domain whose certificate was issued in seconds used to stay without HTTPS until
+		// every order had ended. Quick orders still share one push. A failed push is repeated
+		// after the orders and by the next sync.
+		select {
+		case <-ordered:
+		case <-time.After(m.cfg.SlowOrder):
+			_ = publish()
+			<-ordered
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -680,24 +724,8 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		changed = true
 	}
-	if changed || len(activate) > 0 {
-		m.setStatus(ctx, activate, "deploying", "")
-		if m.routes != nil {
-			if err := m.routes.RefreshRoutes(ctx); err != nil {
-				m.setStatus(ctx, activate, "deploying", "Certificate issued; waiting for ingress confirmation. The next certificate sync retries automatically.")
-				m.log.Warn("push routes after certificate change", "err", err)
-				return err
-			}
-		}
-		// The signed certificate is now included in an acknowledged route refresh.
-		// Existing nodes marked degraded/offline still recover through normal node reconciliation.
-		for i := range activate {
-			activate[i].CertStatus = "deploying"
-		}
-		m.setStatus(ctx, activate, "issued", "")
-		if err := m.activateProjectCertificates(ctx); err != nil {
-			return err
-		}
+	if err := publish(); err != nil {
+		return err
 	}
 
 	m.reconcileDBRecords(ctx)
@@ -822,12 +850,15 @@ func leafOf(certPEM []byte) (*x509.Certificate, error) {
 }
 
 func (m *Manager) setStatus(ctx context.Context, ds []core.Domain, status, msg string) {
-	for _, d := range ds {
+	for i := range ds {
+		d := &ds[i]
 		if d.CertStatus == status && d.CertError == msg {
 			continue
 		}
+		prevStatus, prevErr := d.CertStatus, d.CertError
 		d.CertStatus, d.CertError = status, msg
-		if err := m.st.Org(d.OrgID).UpdateDomain(ctx, &d); err != nil && !errors.Is(err, core.ErrNotFound) {
+		if err := m.st.Org(d.OrgID).UpdateDomain(ctx, d); err != nil && !errors.Is(err, core.ErrNotFound) {
+			d.CertStatus, d.CertError = prevStatus, prevErr
 			m.log.Warn("update domain cert status", "domain", d.ID, "err", err)
 		}
 	}

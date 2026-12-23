@@ -1,6 +1,7 @@
 package flags
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/configdoc"
@@ -34,6 +36,70 @@ type Handler struct {
 	Source  Source
 	Limiter *configdoc.Limiter // nil: no limit
 	MaxWait time.Duration      // default 60s
+
+	// parsed keeps each environment's last parsed document in an LRU: parsing one near the
+	// size limit per evaluation costs more than the evaluation. Evaluators only read it.
+	mu        sync.Mutex
+	parsed    map[string]*list.Element
+	parsedLRU *list.List
+}
+
+const maxParsed = 256
+
+type parsedDoc struct {
+	envKey string
+	digest string
+	doc    Document
+}
+
+// parseDoc is overridden in tests to verify exact JSON parse counts.
+var parseDoc = Parse
+
+// document is snap's parsed document. A new digest replaces the cached one.
+func (h *Handler) document(envKey string, snap Snapshot) (Document, error) {
+	if snap.Digest != "" {
+		h.mu.Lock()
+		if el, ok := h.parsed[envKey]; ok {
+			c := el.Value.(*parsedDoc)
+			if c.digest == snap.Digest {
+				if h.parsedLRU.Front() != el {
+					h.parsedLRU.MoveToFront(el)
+				}
+				doc := c.doc
+				h.mu.Unlock()
+				return doc, nil
+			}
+		}
+		h.mu.Unlock()
+	}
+	raw := snap.Doc
+	if len(raw) == 0 {
+		raw = Empty
+	}
+	doc, err := parseDoc(raw)
+	if err != nil || snap.Digest == "" {
+		return doc, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.parsed == nil {
+		h.parsed = make(map[string]*list.Element, 16)
+		h.parsedLRU = list.New()
+	}
+	if el, ok := h.parsed[envKey]; ok {
+		c := el.Value.(*parsedDoc)
+		c.digest, c.doc = snap.Digest, doc
+		h.parsedLRU.MoveToFront(el)
+		return doc, nil
+	}
+	for len(h.parsed) >= maxParsed && h.parsedLRU.Len() > 0 {
+		oldest := h.parsedLRU.Back()
+		h.parsedLRU.Remove(oldest)
+		delete(h.parsed, oldest.Value.(*parsedDoc).envKey)
+	}
+	el := h.parsedLRU.PushFront(&parsedDoc{envKey: envKey, digest: snap.Digest, doc: doc})
+	h.parsed[envKey] = el
+	return doc, nil
 }
 
 const pathPrefix = "/v1/flags"
@@ -113,19 +179,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// For single-key reads, verify key existence before honoring If-None-Match so a nonexistent
-	// key returns 404 rather than 304 against the document ETag.
+	// key returns 404 rather than 304 against the document ETag. Reuse the parsed flag below when
+	// the snapshot does not change during a long poll so uncached reads parse only once.
+	var foundFlag *Flag
 	if sub != "" {
-		found, err := findFlagKey(snap.Doc, sub)
+		doc, err := h.document(envKey, snap)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
 			return
 		}
-		if found == nil {
+		foundFlag = findFlagInDoc(doc, sub)
+		if foundFlag == nil {
 			writeErr(w, http.StatusNotFound, "not_found", "no such feature flag")
 			return
 		}
 	}
 
+	snapChanged := false
 	inm := r.Header.Get("If-None-Match")
 	if inm != "" && etagMatch(inm, snapDigest(snap)) {
 		if wait == 0 {
@@ -147,6 +217,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				lookupErr(w, err)
 				return
 			}
+			snapChanged = true
 		}
 	}
 
@@ -155,10 +226,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = Empty
 	}
 	if sub != "" {
-		found, err := findFlagKey(body, sub)
-		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
-			return
+		found := foundFlag
+		if snapChanged {
+			doc, err := h.document(envKey, snap)
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
+				return
+			}
+			found = findFlagInDoc(doc, sub)
 		}
 		if found == nil {
 			writeErr(w, http.StatusNotFound, "not_found", "no such feature flag")
@@ -225,7 +300,7 @@ func (h *Handler) serveEvaluate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	doc, err := Parse(snap.Doc)
+	doc, err := h.document(envKey, snap)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable", "flags could not be read")
 		return
@@ -278,21 +353,14 @@ func ValidateEvalInput(ctx EvalContext, keys []string) error {
 	return nil
 }
 
-func findFlagKey(raw []byte, key string) (*Flag, error) {
-	if len(raw) == 0 {
-		raw = Empty
-	}
-	doc, err := Parse(raw)
-	if err != nil {
-		return nil, err
-	}
+func findFlagInDoc(doc Document, key string) *Flag {
 	for i := range doc.Flags {
 		if doc.Flags[i].Key == key {
 			f := doc.Flags[i]
-			return &f, nil
+			return &f
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func snapDigest(s Snapshot) string {

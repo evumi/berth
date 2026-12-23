@@ -54,11 +54,18 @@ func (s *orgStore) FinishGitHubTask(ctx context.Context, key, claim string, vers
 		return err
 	})
 }
+func (s *orgStore) PostponeGitHubTask(ctx context.Context, key, claim string, version int64, until time.Time) error {
+	_, err := s.d.q.ExecContext(ctx, `UPDATE github_outbox SET claim='',lease_until=0,attempts=attempts-1,next_attempt=CASE WHEN version=? THEN CAST(? AS BIGINT) ELSE 0 END WHERE org_id=? AND key=? AND claim=?`, version, ts(until), s.org, key, claim)
+	return mapErr(err, "github task")
+}
 func (s *systemStore) DueGitHubTasks(ctx context.Context, at time.Time, limit int) ([][2]string, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id,key FROM github_outbox WHERE lease_until<=? AND next_attempt<=? ORDER BY next_attempt,org_id,key LIMIT ?`, ts(at), ts(at), limit)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id,key FROM (
+		SELECT org_id,key,next_attempt,ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY next_attempt,key) AS n
+		FROM github_outbox WHERE lease_until<=? AND next_attempt<=?) AS due
+		WHERE n=1 ORDER BY next_attempt,org_id LIMIT ?`, ts(at), ts(at), limit)
 	if err != nil {
 		return nil, err
 	}

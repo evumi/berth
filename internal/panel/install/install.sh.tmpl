@@ -432,6 +432,10 @@ if [ "$INGRESS" = 1 ]; then
 	DYN="$ROOT$DATA_DIR/traefik/dynamic"
 	mkdir -p "$DYN"
 	chmod 0700 "$DYN"
+	# Before the running one goes: a failed pull must not leave the node without its ingress.
+	if ! "$ENGINE" image inspect "$TRAEFIK_IMAGE" >/dev/null 2>&1; then
+		"$ENGINE" pull "$TRAEFIK_IMAGE" >/dev/null || die "could not pull $TRAEFIK_IMAGE; the running Traefik, if any, was left alone"
+	fi
 	if "$ENGINE" container inspect berth-traefik >/dev/null 2>&1; then
 		"$ENGINE" rm -f berth-traefik >/dev/null
 	fi

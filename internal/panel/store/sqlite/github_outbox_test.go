@@ -36,6 +36,11 @@ func githubOutboxCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(
 			_, err := sa.ClaimGitHubTask(ctx, task.Key, "later", now.Add(2*time.Minute), now.Add(3*time.Minute))
 			must(t, err)
 		},
+		"PostponeGitHubTask": func(t *testing.T) {
+			must(t, sb.PostponeGitHubTask(ctx, task.Key, claimed.Claim, claimed.Version, time.Time{}))
+			_, err := sa.ClaimGitHubTask(ctx, task.Key, "early", now, now.Add(time.Minute)) // A's claim still holds
+			nf(t, err)
+		},
 		"GitHubDeployment": func(t *testing.T) { _, err := sb.GitHubDeployment(ctx, a.deployment.ID); nf(t, err) },
 		"PutGitHubDeployment": func(t *testing.T) {
 			nf(t, sb.PutGitHubDeployment(ctx, mapping))
@@ -89,6 +94,34 @@ func TestGitHubOutboxClaimsAndVersions(t *testing.T) {
 	if len(rows) != 0 {
 		t.Fatal(rows)
 	}
+}
+
+func TestGitHubOutboxPostponeIsNoAttempt(t *testing.T) {
+	db := openTest(t)
+	g := buildGraph(t, db, "outbox", 111)
+	os, ctx, at := db.Org(g.org.ID), context.Background(), time.Now()
+	task := &store.GitHubTask{Key: "dep", Kind: "deployment", TargetID: g.deployment.ID}
+	must(t, os.EnqueueGitHubTask(ctx, task))
+	claim := func(name string, after time.Duration) *store.GitHubTask {
+		t.Helper()
+		c, err := os.ClaimGitHubTask(ctx, task.Key, name, at.Add(after), at.Add(after+time.Minute))
+		must(t, err)
+		return c
+	}
+	first := claim("one", 0)
+	must(t, os.PostponeGitHubTask(ctx, task.Key, "another", first.Version, time.Time{}))
+	must(t, os.PostponeGitHubTask(ctx, task.Key, first.Claim, first.Version, at.Add(5*time.Minute)))
+	if rows, err := db.System().DueGitHubTasks(ctx, at.Add(4*time.Minute), 100); err != nil || len(rows) != 0 {
+		t.Fatalf("due before its time: %v %v", rows, err)
+	}
+	second := claim("two", 6*time.Minute)
+	if first.Attempts != 1 || second.Attempts != 1 {
+		t.Fatalf("attempts %d, then %d", first.Attempts, second.Attempts)
+	}
+	// A newer version does not wait for the time the older one was given.
+	must(t, os.EnqueueGitHubTask(ctx, task))
+	must(t, os.PostponeGitHubTask(ctx, task.Key, second.Claim, second.Version, at.Add(time.Hour)))
+	claim("three", 6*time.Minute)
 }
 
 func TestGitHubOutboxSurvivesReopen(t *testing.T) {

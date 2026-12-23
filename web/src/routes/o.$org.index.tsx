@@ -144,7 +144,8 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
   const inDemoOrg = !!me.demo_mode && me.demo_org_id === org
   const demoNow = useDemoNow(inDemoOrg && !project.demo_protected)
   const demoLeft = inDemoOrg && !project.demo_protected ? formatDemoRemaining(lang, project.created_at, me.demo_ttl_seconds ?? 14400, demoNow) : null
-  const [services, envs] = useQueries({ queries: [q.services(org, project.id), q.environments(org, project.id)] })
+  // Environments rarely change; with a card per project, poll them less often than services.
+  const [services, envs] = useQueries({ queries: [q.services(org, project.id), { ...q.environments(org, project.id), refetchInterval: 60_000 }] })
   const prod = envs.data?.items.find((e) => e.kind === 'production')
   const previews = visibleEnvs(envs.data?.items ?? []).filter((e) => e.kind === 'preview').length
   const items = services.data?.items ?? []

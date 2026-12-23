@@ -88,6 +88,7 @@ type Manager struct {
 	tun      map[string]bool // from Hello
 	removed  map[string]bool
 	control  string // control node tailnet IP, "" until known
+	synced   bool   // a Sync has run, so control is authoritative
 	onJoined func(nodeID string)
 }
 
@@ -195,6 +196,33 @@ func (m *Manager) ControlIP() string {
 	return m.control
 }
 
+// RegistryHost is where agents reach the panel registry: ControlIP, or until a Sync has run
+// (Headscale down at panel start) the host's own tailnet address, as nodes fall back to theirs.
+// Without it the image reference and credentials stay empty for as long as Headscale is down.
+// Only the registry uses it: the control stream address is announced only once Headscale
+// confirmed the host.
+func (m *Manager) RegistryHost() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	control, synced := m.control, m.synced
+	m.mu.Unlock()
+	if synced || control != "" {
+		return control
+	}
+	local, err := m.cfg.LocalAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range local {
+		if a.Is4() && tailnetPrefix.Contains(a) {
+			return a.String()
+		}
+	}
+	return ""
+}
+
 func (m *Manager) user(ctx context.Context) (string, error) {
 	m.mu.Lock()
 	id := m.userID
@@ -274,7 +302,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		return fmt.Errorf("mesh: list nodes: %w", err)
 	}
 	m.mu.Lock()
-	m.control = control
+	m.control, m.synced = control, true
 	present := map[string]bool{}
 	var pn []PolicyNode
 	controlListed := false

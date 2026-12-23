@@ -99,6 +99,10 @@ the same change.
   builds use. Railpack cache ids are `<org>-<project>` in production and
   `<org>-<project>-<env>` in a preview. Railpack's secrets hash (readable by build steps) is
   HMAC-SHA256 under a per-org key derived from the node's random `<data dir>/build-hash.key`.
+  It runs the build step again in every deployment, because it covers `BERTH_DEPLOYMENT_ID` and
+  the commit SHA; what invalidates an install step leaves those two out (`reuseInstallSteps`, and
+  `BERTH_INSTALL_HASH` next to `BERTH_SECRETS_HASH` in the Dockerfiles Berth generates), so
+  dependencies are installed again only when a manifest or a build variable changes.
   Agents explicitly advertise `Hello.preview_build_isolation`; preview scheduling requires it
   on the current connection (including volume-pinned builds), and command dispatch rechecks
   it on every retry. Older agents still build production; previews require upgrading an
@@ -334,6 +338,9 @@ previous live deployment once the new one is live.
    pushes it to the panel registry (P1). Image tag: `berth/<serviceid>:<deploymentid>` locally,
    `<registry host:port>/<orgid>/<serviceid>:<deploymentid>` with the registry (instances of a
    pushed image may run on any worker; local images stay on the build node).
+   The registry address is the control node's mesh IP; until the first mesh sync (Headscale
+   down at panel start) it is the panel host's own tailnet address. While there is still no
+   address the build is local and only a worker may build it.
    Redeploying a live local image and rolling back both restrict placement to the source
    deployment's recorded nodes. A missing node record requires a rebuild from source.
    Clone/fetch sideband progress is streamed through the secret redactor, with carriage-return
@@ -705,7 +712,11 @@ several copies puts them all on one node. CPU placement checks reservations on t
 it will stop, while overlapping strategies need additional CPU headroom. Memory placement
 keeps the existing heartbeat estimate and least-loaded fallback. When that
 node cannot run the service (offline, excluded) the deployment fails instead of starting on
-empty volumes elsewhere, so failover does not move services with volumes. A node that was
+empty volumes elsewhere, so failover does not move services with volumes. A node that is on its
+way back is waited for first, without holding a deployment slot (`run.awaitNodes`): one offline
+for less than the disconnect grace, or connected for less than 30 s and not in the mesh yet.
+After a panel restart the agents reconnect one by one and the first of them starts the queue. A
+node that was
 removed releases the pin (the stored row is cleared), with a warning event (the service starts
 on new, empty volumes).
 
@@ -1116,7 +1127,9 @@ A service can bring files and its own entrypoint, so apps that are configured on
   Orders per sync: the panel's own names first, then renewals (soonest expiry first), then
   first issuances one org at a time (round robin). Caps: 20 orders per hour overall, and at most
   half of that per org for first issuances (renewals are exempt), so one org adding many
-  domains cannot starve the others.
+  domains cannot starve the others. The certificates of a sync go to the nodes in one push after
+  its orders; when an order runs longer than 5 s (`certs.Config.SlowOrder`), those obtained so
+  far are pushed without waiting for it.
 - **Custom domain DNS** (`internal/panel/certs`: `domain_dns.go` checker, `dns_resolver.go`,
   `domain_proxy.go` prober, `domain_verify.go` verifier). Custom hostnames (every domain that
   does not use a platform certificate) follow a Vercel-style flow: the UI lists the records to
@@ -1334,12 +1347,16 @@ Every response the ingress answers, or forwards from an app, carries:
 
 Every one of those routers (tenant hosts, their `-read` GET/HEAD variant, edge-fronted hosts,
 platform pages and the panel itself) also carries `berth-compress` (Traefik's `compress`
-middleware: `zstd`/`br`/`gzip`, 1 KiB minimum response size, Traefik's own default exclusions
-plus `text/event-stream` and `application/grpc`). It is ordered after the headers middleware and
+middleware: `zstd`/`gzip`, 1 KiB minimum response size). Traefik excludes only `application/grpc`
+by itself, so the list names `text/event-stream` and every already compressed media type (images,
+fonts, video, audio, archives, PDF). It compresses on every request, which is most of what a
+response costs, so the edge compresses once wherever it can (static bundles, and `br` copies in
+its response cache, EDGE-CACHE.md) and Traefik passes those through; `br` is left out of
+Traefik's list because its level is not configurable and costs several times gzip's CPU. It is
+ordered after the headers middleware and
 before `retry`, so it compresses the one response retry settles on rather than running again per
-retried attempt, and still runs on a substituted platform error page. It is unconditionally on:
-unlike WAF/Moe, response compression carries no resource or security trade-off that needs admin
-control, so there is no platform setting for it. It is never attached to the ACME challenge
+retried attempt, and still runs on a substituted platform error page. It is unconditionally on;
+there is no platform setting for it. It is never attached to the ACME challenge
 router or the bare HTTP→HTTPS redirect (neither has a body), and it never reaches past Traefik:
 it rewrites only the Traefik→client leg, so the agent's loopback hop to the edge proxy or the
 application, where WAF inspects the plain body, is unaffected.
@@ -1556,7 +1573,10 @@ archives.
   with the connection's token; `Build.fetch_ref` names the pull/merge request ref that holds a
   fork's head, and `Build.allow_private_host` the one trusted host the agent may reach on a
   private address. Commit statuses and the preview comment go through the GitHub feedback
-  outbox, which routes connection services to `gitconn.Manager` (`github.Forge`). The panel
+  outbox, which routes connection services to `gitconn.Manager` (`github.Forge`). Up to 8
+  organizations report at once, each its own tasks in order, so an instance that does not answer
+  delays only its organization; a report that keeps failing is dropped after 200 attempts (about
+  two days). The panel
   reaches instances with a guarded client (public addresses only, no redirects); platform
   admins list trusted hosts (`system_settings` `git.trusted_hosts`) that may resolve to private
   addresses. GitLab builds get a read-only project deploy token minted per deployment
@@ -1570,7 +1590,11 @@ archives.
   fails (GitHub's redelivery then runs it again; a claim left `processing` by a restart expires
   after the processing timeout + 1 min). Pushes older than the latest processed push of the
   branch (`repository.pushed_at`, `github_push_heads`) and pushes of the commit a service already
-  runs or is deploying are ignored. A delivery that arrives while the same delivery (id or body)
+  runs or is deploying are ignored; one repository's pushes are processed one at a time, so two
+  delivered together cannot queue the older commit last. Events of a pull request older than the
+  latest processed one (by its `updated_at`, kept in the same table) are ignored too, so a late
+  `synchronize` brings back neither an older commit nor the preview of a pull request that was
+  closed since. A delivery that arrives while the same delivery (id or body)
   is still processing gets 503 with `Retry-After`, so GitHub retries it instead of dropping it
   if the first copy fails. A pull request `synchronize` whose head is already stored is a
   duplicate only when every service of the pull request's repository has a deployment of that
@@ -1614,6 +1638,9 @@ eligible worker capacity minus a per-node 10% planning reserve, rounded up; expl
 and org limits take precedence and are never rewritten by node changes. CPU requests enforce this reserve during placement; memory remains a planning budget. No eligible known capacity means zero inherited resource quota.
 The API returns the resolved limits and the org's configured footprint, so the web client
 does not duplicate quota defaults. Service/preview count defaults remain policy limits.
+The inherited budget follows `summary.planning`: in-service workers whatever their connection
+state, minus nodes being removed only. Mesh readiness holds back placement, not the budget
+(`capacity.Service.Removing`), so a panel start does not momentarily make it zero.
 
 Node resource details are platform-admin-only; org members see aggregate hardware and the
 planning budget without other tenants' allocations. Admin allocations sum CPU reservations
@@ -1858,7 +1885,8 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
 - **Schedulable** = worker, not cordoned, online. A cordoned node is still a placement candidate
   when listed in `only` (volume pin, external-access pin, an image that exists only there), so
   stateful services keep running on it until their data moves.
-- **Build node**: online, not cordoned, worker or builder; builders first, then most free memory.
+- **Build node**: online, not cordoned, worker or builder; builders first, then the node with
+  fewer builds of this panel under way (`BuildOpts.InFlight`), then most free memory.
   Without a registry the image stays on the build node, so only workers qualify
   (`BuildOpts.NeedWorker`). The queue's "no worker" check and offline failover also need a worker.
 - **Architecture**: Hello reports `GOARCH`. With a registry and one worker architecture that
@@ -2584,14 +2612,22 @@ that is taken is not rechecked.
   consulted for the full name first, so that form is answered with the route's virtual IP and
   the bare name still falls through to the engine.
   The agent's DNS listens on the gateway (its UDP and TCP sockets bound to the bridge,
-  `SO_BINDTODEVICE`, so it does not depend on the isolation rules), which answers the names the
+  `SO_BINDTODEVICE`, so it does not depend on the isolation rules; a bridge removed and
+  created again under the same name gets a new interface index, which each apply notices by
+  reading the sockets' binding back and binds them to again, in place, with no field on the
+  wire), which answers the names the
   panel listed for *that bridge's* environment in `ApplyEnvProxies` (slug, stable `<svc>.<env>.berth.internal`
   and short names, member and instance aliases) with the route's virtual IP (TTL 5 s; AAAA and
   other types: an empty answer) and forwards everything else to the host's resolvers (loopback
   ones included: the dataplane runs in the host namespace). Only a `QUERY` with exactly one
   question is answered or relayed (another opcode: `NOTIMP`, another count: `FORMERR`, neither
   reaches the host's resolvers), and relayed queries are bounded per environment (64 at a time)
-  inside the node's pool (512), so one tenant flooding its gateway cannot starve the others.
+  inside the node's pool (512, or 64 per applied environment if that is more, up to 2048), so
+  one tenant flooding its gateway cannot starve the others. The listener knows its network,
+  not the organization that owns it, so the pool grows with the number of networks rather than
+  being shared out per organization. A TCP query connection lives at most 10 s and each
+  answer has 2 s to leave, so a client that sends queries and never reads cannot hold one of
+  the 64 connection slots; a failed write ends the connection.
   Host resolver options retain their non-`ndots` values, then use `ndots:15` so both short and
   dotted service names search the agent first. Resolver-relative diagnostics use `nslookup db`.
   An explicit absolute DNS query such as `db.` bypasses search and can be sent directly to the
@@ -3318,7 +3354,9 @@ connection and external access".
   or the IPv6 document fails on a host with a global IPv6 address, since Docker also binds
   `::`) a nonempty allowlist prevents publication. An explicit live allowlist update failure
   disables restart and stops the affected external container where supported; panel fallback
-  requests a stop on older agents. If the node is unreachable or Docker cannot stop it, closure
+  requests a stop on older agents. A listener the dataplane serves closes in the same case: it
+  stays only while the kernel's rules hold exactly its allowlist, so a failed periodic rewrite
+  does not close it. If the node is unreachable or Docker cannot stop it, closure
   remains unconfirmed. Later firewall loss during periodic reconciliation reports failure and
   retries rules, but does not automatically stop existing containers. The agent reports
   `external_allowlist=false` with the reason, and
@@ -3423,8 +3461,9 @@ connection and external access".
     1.3 with AES-GCM or ChaCha20, X25519MLKEM768 negotiated in practice; the certificate chain
     as stored, leaf first) and forwards to the member answering `ROLE master` with the same
     tracker as the internal route (its own probes). A handshake must finish within 10 s
-    (waiting for a slot included), at most 64 handshakes run at once per dataplane (the rest
-    wait within their 10 s), and at most 20 000 connections per port; once established there is
+    (waiting for a slot included), at most 64 server flights (key exchange and signature) are
+    computed at once per dataplane (the rest wait within their 10 s; a client that has not sent
+    its ClientHello holds no slot), and at most 20 000 connections per port; once established there is
     no idle deadline, both legs get keepalive (30 s/10 s/3) and `TCP_USER_TIMEOUT` 60 s like
     internal connections, and the backend leg is plaintext on the node (to a local member's
     container address, or a member's mesh address). A failover closes the old master's TLS
@@ -3603,7 +3642,7 @@ protection and toolbar".
     │        + Set-Cookie __Host-berth_bind=B (30 d, kept if present)   + __Host-berth_gate_state_<id>=S (10 min)
     │ 2. GET <panel>/gate/authorize?…  (panel session; else 302 /login?next=…, back here after login)
     │    panel: host → domain (System().AllDomains) → Org(domain.org): environment, project;
-    │           membership(org, user) any role; environment protected
+    │           membership(org, user) any role (selected_projects: a project grant); environment protected
     │    ◀── 302 https://web-pr-1…/_berth/callback?t=<gate token, nonce N>&rd=/dash
     │ 3. GET /_berth/callback   edge: signature, host, org+env, expiry, state_<id> == S, H(bind) == H(B)
     │    ◀── 302 /dash   + Set-Cookie __Host-berth_gate=<token>; Secure; HttpOnly; SameSite=Lax; Max-Age=<left>
@@ -4067,7 +4106,8 @@ only a new or changed member count is checked, so an existing two-member cluster
   continues from there; from the switchover on, cancel does not interrupt.
 - **Switchover** per engine:
   - Postgres: PgBouncer pauses on every proxy (running transactions finish, new ones wait), the
-    old primary rejects new TCP and socket clients, terminates existing clients, checkpoints
+    old primary rejects new TCP clients (the local socket stays open for the agent's own
+    execs), terminates existing clients, checkpoints
     and stops cleanly (which ships all its WAL; the fence reloads the configuration in one
     statement and waits for it in the next, because a backend applies a reload only between
     statements, and it terminates the other sessions one by one), the target is promoted
@@ -4137,7 +4177,9 @@ only a new or changed member count is checked, so an existing two-member cluster
   A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready
   and primary, the deployment fails with the old primary fenced and proxies paused. The marker
   survives panel restarts; subsequent deployments refuse to restart the old primary until the
-  target is confirmed. An unresolved marker can require operator recovery. Postgres keeps its
+  target is confirmed; once it is, that deployment points every proxy at the new primary and
+  resumes it (ProxySQL's members, PgBouncer's primary file and pause) before it goes on.
+  An unresolved marker can require operator recovery. Postgres keeps its
   fence across container restarts; only an explicit control operation removes it. When the
   fence itself fails, nothing was promoted: the pending promotion is withdrawn, the old primary
   is unfenced and the proxies resume on it (Postgres, MySQL). A Postgres marker left by an
@@ -4276,7 +4318,9 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
   the primary member, `DatabaseControl databases`, and passed in `proxy_read`'s `position`, so
   the proxy runs no client; an agent without the op lists them through the proxy. A database
   created later gets its entry within `databases.ReadRefresh`, 5 minutes) and reloads (`DatabaseControl proxy_read`; it checks with
-  `SHOW DATABASES` that the entries loaded, and reloads nothing when the file is unchanged). The
+  `SHOW DATABASES` that the entries loaded, then records the file's SHA-256 in
+  `berth-read.applied`; it reloads nothing while that record matches, so a reload that failed is
+  retried rather than remembered as done). The
   proxy script seeds `<POSTGRES_DB>_ro` on the primary so reads work before the first
   `proxy_read`. A replica rejects writes, so a write on the read URL fails; **while the entry falls
   back to the primary it does not**: the read entry is a routing choice, not a role, so use a
@@ -4286,8 +4330,14 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
   member until the first `proxy_read`, then exactly the chosen ones; the writer and reader
   hostgroups 10 and 20 and their `read_only` monitor are unchanged). The user also exists in MySQL
   with `SELECT` on the application's database only (not on `mysql.*`), created once by
-  `proxy_read` through the proxy's writer and replicated to the members, so even a fallback read
-  cannot write. Its password is the application user's at creation; rotating `MYSQL_PASSWORD` is
+  `proxy_read` through the proxy's writer and replicated to the members (it is created again
+  while its `SELECT` grant is missing, not only while the user is), so even a fallback read
+  cannot write. `proxy_read` loads hostgroup 30 only when the runtime's list differs from the
+  chosen one. The monitor puts the writer into hostgroup 10 at runtime only, so every load (here
+  and in `proxy_pause`, `proxy_resume` and `proxy_offline`, `dbcontrol.proxysqlEdit`) carries the
+  runtime's writer rows along and takes them out of the configured table again: a load without
+  them breaks the writer's running transactions, and the monitor puts it back `ONLINE`, a paused
+  one too. The user's password is the application user's at creation; rotating `MYSQL_PASSWORD` is
   not followed (recreate the user, or redeploy after dropping it). The external TLS port (3307)
   has no read entry.
 - **Redis/Valkey**: the same host, port `6381` (`databases.RedisReadPort`). Each node's forwarder
@@ -4668,7 +4718,8 @@ feature flags** (Berth's own org-level progressive rollouts and internal admin p
   edits never change the edge digest. Hosts with no exposed flags (or in wake mode) answer `404`
   without setting a cookie. `internal/agent/edge` evaluates `GET`/`POST /_berth/flags` directly at
   the edge after Attack Mode PoW and preview/access gate checks, enforces per-IP (60/10s),
-  per-host (600/10s), and 64-concurrency limits, issues an HMAC-SHA256 signed host-bound
+  per-host (600/10s), and 64-concurrency limits (a POST body is received, within 5 s, before a
+  concurrency slot is taken), issues an HMAC-SHA256 signed host-bound
   `HttpOnly`, `SameSite=Lax` anonymous cookie (`__Host-berth_ff_id` on HTTPS / `berth_ff_id` on
   HTTP, signed with `ApplyEdge.flags_key = 15` derived from the panel `gate.KeyRing` and stripped
   before proxying upstream), requires same-origin on `POST`, and never returns `salt`, `overrides`,
@@ -4765,7 +4816,9 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   agent binaries, marks `pending.json` `rolled_back` and exits, so the supervisor starts the old
   panel, which records the failed result (shown in the UI; that version is not retried
   automatically). An old binary that starts with a `pending.json` for another version (the swap
-  never happened) discards it and restores the agents.
+  never happened) discards it and restores the agents. When that `pending.json` shows the new
+  version had started and never became healthy (a rollback killed after the binary went back),
+  the old panel also restores the database backup.
 - **Agent rollout**: after a healthy panel upgrade (and on `POST /updates/agents`), the panel
   sends `UpdateAgent{version, sha256, url, builder_sha256, builder_url}` to connected agents whose
   Hello says `self_update` (field 21; `arch` field 20; `builder_version` field 450). The URLs are
@@ -4794,7 +4847,8 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   serves.
 - **Automatic upgrades** (off by default): only signed releases, only inside the window
   (`HH:MM`–`HH:MM` UTC, default 03:00–05:00, may wrap midnight), never a version that already
-  rolled back; audited with an empty actor.
+  rolled back, and after a failure before the swap (download, backup, install) the same version
+  is tried again no sooner than an hour later; audited with an empty actor.
 - **Browser recovery**: the update page reloads its document when polling observes a changed
   running panel version, preserving the route, query and fragment. Missing lazy JS/CSS assets
   during navigation also trigger one reload per entry bundle per tab; a persistent failure
@@ -5177,7 +5231,10 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   (like an instance), prepares it (network, pull) and runs the command as a RunJob of the new
   image (run id `pre_...`, timeout 30 min); its output goes into the deployment log prefixed
   `[predeploy] `. A non-zero exit, a timeout or a refused job fails the deployment and the old
-  version keeps serving untouched. Stateful services with volumes cannot have one.
+  version keeps serving untouched. Stateful services with volumes cannot have one. A wake from
+  scale to zero starts what already went live, so it runs the command again only when someone set
+  or deleted a variable that reaches the service since, or when the panel restarted in between
+  (what the command last ran with is kept in memory); resuming a paused service runs it.
 - **Teardown and leftovers**: a cancel (API, a deleted service via `Hooks.ServiceDeleting`, a
   closed or sleeping preview noticed by the run's 15 s watch) persists `cancel_requested` and
   sends `CancelJob{run_id, org_id}` to the original node. Recovery repeats a pending cancel;
@@ -5242,7 +5299,8 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   through the panel or the mesh, and it keeps going while the panel is down (the cache is in
   memory; an agent restarted while the panel is down waits for the full sync, like config).
   Several nodes running the same consumer share the queue through atomic claims; the queue's
-  `concurrency` (batches in flight) is a limit on its in-flight set, across nodes. A sleeping
+  `concurrency` (batches in flight) is a limit on its in-flight set, across nodes. Each environment's queues are
+  polled apart from the others', so a Valkey that answers slowly delays only its own deliveries. A sleeping
   preview has no running containers, so nothing is claimed and messages wait (it is not woken).
   Every agent also ticks the queues it caches every 5 s, so delays, alarms and expired leases
   move on wherever nothing consumes. The panel does no delivery and holds no loop for queues.
@@ -5273,7 +5331,7 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   timeout or a reset retries the batch with the backoff (10 s doubling, capped at 1 h, computed
   in Lua and in Go alike); after `max_attempts` the message goes to the DLQ. A 2xx answer may
   carry `{acks, retries, ackAll, retryAll}`: explicit entries first, then `retryAll`, else
-  implicit ack. A connection that cannot be opened (no listener yet, a stopping container) is
+  implicit ack; with `failed` the retried messages count as failures. A connection that cannot be opened (no listener yet, a stopping container) is
   not an attempt: the batch is released and tried again 5 s later. Pull leases are
   `<message id>.<attempt>`, so a late ack after the visibility timeout does nothing.
   `dedup_id` is per queue for 24 h. A retry uses the same id for each logical message, returns
@@ -5572,9 +5630,11 @@ The dashboard transfers object bodies through member-only, same-origin content e
 The panel resolves org/project/environment/bucket scope and streams to the verified internal
 storage client; no browser-supplied upstream URL is accepted. This keeps connect-src and img-src
 restricted to the panel origin without requiring CORS changes for file management. Uploads are
-limited to 256 MiB, ten minutes and the shared three-transfer budget, using bounded SDK buffers.
-The per-project lock covers the duplicate preflight and write; external S3 writers are outside
-that lock. Download readers hold a transfer slot until closed. Only known raster-image MIME types
+limited to 256 MiB, ten minutes and the shared three-transfer budget, using bounded SDK buffers;
+one organization's uploads and downloads take at most two of the three. The project lock is held to
+resolve the bucket, not while the body moves, so an upload never delays the project's deployments.
+A second panel upload of an object that is still being sent answers 409; external S3 writers are
+outside that check. Download readers hold a transfer slot until closed. Only known raster-image MIME types
 can be previewed inline; tenant HTML/SVG and other types are attachments with nosniff, no-store
 and sandbox CSP. CORS and presigned URLs remain available for application direct transfers.
 Folders are trailing-slash zero-byte objects; the browser preserves directory-relative paths
@@ -5682,7 +5742,7 @@ proxy's (§20): a TCP listener on every environment bridge's gateway, forwarding
   ones by tier and latency; then the down members as a last resort (a stale verdict must not make
   a recovered member unreachable). A member that is down is skipped, not failed.
 - **Failover without a client error.** Until the first byte of a response, the client's bytes
-  (up to 1 MiB) are kept. If the member fails before answering (refused after accept, reset,
+  (up to 1 MiB, and 8 MiB across an environment's connections) are kept. If the member fails before answering (refused after accept, reset,
   closed, or taken down by the probes) the connection moves to the next member and the bytes are
   replayed, so a write whose member dies in flight still succeeds (S3 requests are idempotent).
   A member that goes down also loses its connections: the ones that have not answered yet (they
@@ -5800,7 +5860,9 @@ member) and the running bound applications to restart. `drainArchive` then revok
 and queues `queueRestart` redeploys (`config` trigger, keeping the live image) and retries
 whatever could not be done until it has. The archive's catch-up job copies, from the old storage,
 what it accepted after the final pass (`mirrorStale`: objects the cluster lacks and copies of
-older versions, never an object the cluster wrote itself). The archive is kept 7 days (`archiveTTL`):
+older versions, never an object the cluster wrote itself). It waits for uploads through the panel
+that began before the switch: they use the administrator's key, which stays valid. The archive is
+kept 7 days (`archiveTTL`):
 `RollbackArchive` runs the same transfer in reverse (`kindRollback`: cluster to archive, diff
 passes, final pass) and `switchStorage` again, after which the cluster is the archive;
 `DeleteArchive` (confirmed with the project name) and the expiry delete every service of the
@@ -6188,8 +6250,10 @@ agent ──LogChunk{IMPORT} (redacted, capped)──▶ panel log tail ─▶ G
   optional auth header held in memory for that download only (dropped on a cross-host redirect,
   never stored, logged or audited). The history keeps the URL without query or user info. Files
   sit under the data directory but outside the recovery archive's allowlist; the janitor removes
-  orphans, fails imports a restart interrupted (downloads, runs; uploads resume) and discards
-  unstarted ones after 24 h. One unfinished import per database (a partial unique index, and a
+  orphans, fails imports a restart interrupted (downloads, runs; uploads resume, and a fully
+  uploaded file is inspected) and discards
+  unstarted ones after 24 h. A `running` row without a staged file (a restore or panel move does
+  not carry it) is closed as "outcome unknown" when the user cancels it. One unfinished import per database (a partial unique index, and a
   manager lock around the check) plus three limits bound the disk, since staging shares it with
   the panel's database: a per-org quota, a panel-wide cap, and a free-space floor
   (`--import-org-max-bytes`, `--import-total-max-bytes`, `--import-min-free-bytes`). Usage is the
@@ -6330,9 +6394,15 @@ sandbox for hostile database administrators or their functions/operators/views.
 Query queue time consumes a 10-second session-bound budget. StopStream cancels queries even
 while queued; HTTP cancellation sends it, and disconnect cancels the agent session. Native
 connections have an 8-second deadline and 1 MiB inbound transfer budget; final responses cap
-at 512 KiB/200 rows. libSQL response reads cap at 512 KiB. Drivers can still allocate one
-protocol packet before rejecting it; these are managed database servers, not arbitrary
-untrusted network endpoints. PostgreSQL additionally enforces server statement/lock timeouts.
+at 512 KiB/200 rows. libSQL response reads cap at 512 KiB. The PostgreSQL driver refuses any
+protocol message over 512 KiB before allocating it; the MySQL driver has no read limit, so a
+read can still allocate one packet (up to 16 MiB) before the inbound budget cuts it. These are
+managed database servers, not arbitrary untrusted network endpoints. A read that runs past
+the byte budget or the inbound budget after some rows are in hand returns those rows with
+`truncated: true` and abandons the rest of the result (the connection is closed, which ends
+the read-only transaction) instead of failing; a first row or value over the budget is
+`result_too_large`. Writes never take this path: they fail without committing.
+PostgreSQL additionally enforces server statement/lock timeouts.
 MySQL/libSQL client disconnect cannot guarantee immediate server-side interruption of all
 operations; no execution success or rollback is inferred from cancellation.
 
@@ -6362,7 +6432,7 @@ ordinary deployment command slot. Each node has a ten-minute command timeout. Th
 is persisted separately under `node_cleanup.last.<node ID>`, including warnings and orphan
 volume candidates. Disconnected nodes and agents without the new command are reported explicitly.
 
-Before dispatch, the panel computes the image keep list and valid service/environment volume
+Before dispatching to each node, the panel computes the image keep list and valid service/environment volume
 prefixes through `SystemStore.RetainedImages` and `VolumeScopes`. If either lookup fails, it
 must not dispatch a cleanup with incomplete protection data. Images of nonterminal and live
 deployments, any deployment with a starting/healthy/draining instance, and the newest N
@@ -6717,9 +6787,17 @@ Provisioning is the agent's fixed, argv-only `DatabaseControl` operations `provi
 member exactly like every other member control command (`api.databaseMembers`'s "status"):
 `CREATE ROLE`, `ALTER ROLE ... PASSWORD` (the new password travels through the exec's
 environment via psql's `\getenv`, never argv or a shell), `CREATE DATABASE ... OWNER`, `REVOKE
-ALL ... FROM PUBLIC`, each its own exec so an idempotent retry (`CREATE ROLE/DATABASE` have no
-`IF NOT EXISTS`) can tolerate "already exists" on one statement without skipping the next.
-Deprovisioning terminates the role's own backends, then `DROP DATABASE/ROLE IF EXISTS`. No SQL
+ALL ... FROM PUBLIC` on the new database, and `REVOKE CONNECT ... FROM PUBLIC` on the instance's
+main database (`POSTGRES_DB`; otherwise the role could connect there and list its tables). The
+administrator, PgBouncer, replication and the backups connect as the `POSTGRES_USER` superuser,
+and the login roles that exist by then get `CONNECT` by name first; a role someone creates later
+needs its own `GRANT CONNECT`. Each is its own exec so an idempotent retry (`CREATE
+ROLE/DATABASE` have no `IF NOT EXISTS`) can tolerate "already exists" on one statement without
+skipping the next.
+Deprovisioning runs `DROP OWNED BY` in the main database, `postgres` and `template1` (the role
+can create objects, large objects included, in any of them, and `DROP ROLE` fails while it owns
+one, which left its login alive), terminates the role's own backends, then `DROP DATABASE/ROLE IF
+EXISTS`. No SQL
 or shell string is built from a caller-supplied value anywhere in this path: `Target` is
 re-validated against the pattern above (`appDBName`), independently, by the agent itself.
 Binding an existing redis database instead allocates a logical database index (1-15; 0 stays
@@ -7152,7 +7230,7 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   than the watermark, so the next round reopens. A reopening during a silence shows at once and
   is announced when the silence ends (`notified_at` before `reopened_at`).
 - **Uptime probes** (`internal/panel/uptime`) run from the panel: a 5-second scheduler starts
-  due probes (at most 16 at once, one per monitor). The dialer's `Control` hook is
+  due probes (at most 16 at once, 12 of them one org's, one per monitor). The dialer's `Control` hook is
   `outbound.PublicGuard`, which runs after DNS on every connection, so redirects (at most 5,
   http/https only) and DNS rebinding cannot reach loopback, private, link-local/metadata,
   CGNAT/mesh, ULA, reserved, documentation or IPv6 transition ranges, and the panel host's own
@@ -7204,6 +7282,8 @@ Migration 0089 adds `services.autoscale` (JSON) and `scale_events`. API contract
   scrape interval (at most 30 s long and not older than 30 s); no fresh interval is "unknown", never
   zero. Samples and intervals are stamped with the panel's receive time, not the agent's clock.
   Placeholder routers (wake, not ready) do not count as traffic.
+  The edge's latency sample of a WebSocket (101) or an event stream is the time to its response
+  headers, not the connection's lifetime; the connection still counts as in flight.
 - **Decisions** (`autoscale.Decide`, pure and table-tested): for each target, wanted =
   ceil(current x measured / target); within 10 % of the target nothing changes; the largest
   wanted count wins. The controller looks every 10 s (the heartbeat period). A scale-up waits 30 s
@@ -7627,7 +7707,8 @@ platform-allowlisted custom ports):
 - **Phase 2 Forwarded (`mode: "forwarded"`)**: runs an L4 TCP forwarder on a designated ingress
   or listener node's `dataplane`, forwarding over the encrypted node mesh to the worker container
   with optional `PROXY` protocol and CIDR filtering, so services can expose stable public TCP
-  ports without moving containers onto the ingress host.
+  ports without moving containers onto the ingress host. A node whose agent stream dropped keeps its backends for the same reconnect window as in
+  the HTTP routes and the east-west proxies (`presence.Clock`).
 
 ## RBAC, project isolation, backup encryption and ChatOps
 
@@ -7678,7 +7759,8 @@ protobuf imports:
      allowlist checks and per-IP/per-host rate limiting (`internal/agent/edge/otel_rum.go`).
   2. `berth-otel` aggregates 1-minute RED buckets (40-bucket log latency histogram, 200 ops/min
      cap overflowing to `__other__`) and smart-retains traces (100% errors & slow ≥
-     `slow_threshold_ms`, default `10%` fast normal, max 64 spans/trace), drained every 5 s via
+     `slow_threshold_ms`, default `10%` fast normal, max 64 spans/trace; at most 2048 traces and, in memory, a quarter of the process memory limit —
+     32 MiB without one — evicting normal, then slow, then error traces), drained every 5 s via
      compressed `AgentMessage.otel_batch` (`OtelTelemetryBatch`, ≤ 512 KiB compressed) with
      `OtelBatchAck` (`throttle_ms` backpressure, 8 MiB RAM queue, 4 MiB `otel-state.json` spool,
      `+5m` / `-retention_days` clock-skew guard, cross-node W3C `trace_id` stitching).
@@ -7729,7 +7811,9 @@ bounded panel memory:
   `<DataDir>/archive/orgs/<org-slug>/<dataset>/dt=YYYY-MM-DD/part-NNNN.parquet[.berth]`
   with optional XChaCha20-Poly1305 encryption (`disaster.NewEncryptedWriter`, data key sealed
   under `secrets.Box` in `system_settings`), atomic per-org `manifest.json`, Archive-Before-Prune
-  watermarks (`pause_prune` compliance mode), incremental S3/R2 sync, `panelmove` pre-copy
+  watermarks (`pause_prune` compliance mode), incremental S3/R2 sync (a panel without its local
+  index, or with the one of a backup, merges the bucket's into it before it archives or ingests;
+  a restore marks the index for that), `panelmove` pre-copy
   (`/api/v1/panel-move/archive/`), `berth-panel archive status|export|sync-down`, and org-scoped
   Parquet download + single-day `trace_id`/`request_id` lookup APIs.
 - **High-scale Edge hosting, 100% raw micro-batch ingest & Compaction (`internal/agent/edge`,
@@ -7926,19 +8010,29 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     `cost_tier` (default `0` for free/static nodes; elastic pools default to `10`). Agents cannot
     overwrite these columns.
   - Stateful deployments (volumes, databases, DuckDB) pass `scheduler.WithNoEphemeral` so they never
-    land on `ephemeral` cloud nodes.
+    land on `ephemeral` cloud nodes. The scheduler takes a node listed in `only` for one the work is
+    bound to, so whoever passes a choice of nodes (database members, offline moves, restores)
+    leaves cordoned and ephemeral ones out. Before automatic reclamation, `machines` checks live
+    services and calls `OrgStore.DataNodeIDs` for each organization once per sweep. Volume pins
+    and database member records protect even stopped services. If the check fails, the VM stays.
+    A failed lookup of a provider instance also defers orphan cleanup until the next sweep.
   - `dedicated_ci` requires `worker=false` and `ingress=false` (enforced on `PATCH /nodes/{node}`,
     `Enroll`, and `Scheduler.Schedulable`) so CI workloads with native Docker never share a host
     with production services.
-  - `BuildNode` sorts `CostTier` ascending before free memory, and `deploy.Orchestrator` hooks
+  - `BuildNode` sorts `CostTier` ascending before builds under way and free memory, and `deploy.Orchestrator` hooks
     `machines.BuilderScaler` to auto-provision an elastic builder or stateless worker when no
-    online node exists. Builds on `ephemeral` nodes with a Panel Registry automatically attach
-    org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`).
+    online node exists. A deployment waiting for a new elastic worker gives up its concurrency
+    slot (`parkSlot`) and retries placement until the scheduler accepts the node (the agent connects
+    before the node has joined the mesh), for at most three minutes. For builds on `ephemeral` nodes with a Panel Registry the panel names an
+    org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`). It has no
+    effect yet: the agent takes `Build.push` out of the request and pushes through dockerd, which
+    trusts the registry's CA, and without a push target BuildKit does not use the cache.
 - **Cost-first GitHub Actions runners (`internal/panel/ghrunner`):**
   - `internal/panel/github/webhook.go` dispatches `workflow_job` events to `ghrunner.Manager`.
-    Public repositories and fork pull requests are rejected by default (Hard Rule 7; public repos
-    with `allow_public_repos=true` still fail-closed verify `IsWorkflowRunFromFork` unless
-    `allow_fork_prs=true`).
+    Public repositories and fork pull requests are rejected by default (Hard Rule 7). If GitHub
+    cannot say whether a run comes from a fork, the job stays queued and unplaced, saying so, and
+    the reconciler and dispatcher ask again (at most once per job per reconcile pass) before
+    placing or rejecting it; meanwhile it counts as untrusted.
   - **Tier 1a (`static_free`, `sandbox`):** standard jobs run on free static `runner` nodes via
     `RunEphemeralRunner(mode="sandbox")`, strictly requiring gVisor (`runsc`) + `BERTH-SBX-FWD/IN`
     isolation, UID `1000:1000`, `CapDrop: ALL`, `Privileged: false`, no `docker.sock`, no host binds
@@ -7950,11 +8044,38 @@ self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/d
     `standalone_runner` cloud VMs with full native Docker/Compose/Testcontainers. Pools on hourly
     clouds (Vultr, Hetzner) may enable `reuse_policy: "same_org_hourly"` to wipe `_work`/containers/volumes
     and reuse a warm VM strictly for the **same organization's private non-fork repos** until 5
-    minutes before the next billable hour.
+    minutes before the next billable hour. A VM provisioned for any other job (fork, PR or public
+    repo) is single-use from birth: its instance is `ephemeral_vm` with no bound org, whatever the
+    pool says, so it is destroyed rather than offered to a later job however that job ends.
+  - **A runner is its lease, and a job follows it:** GitHub does not give a job the runner made
+    for it, only any online runner of the repository with matching labels. Each runner is named
+    `berth-<lease id>`, and its container and VM report go by the lease too, since a job can be
+    placed on the same machine twice. When `in_progress` or `completed` names another runner than
+    the job's own, the two jobs exchange placements (node or VM, lease, container), so finishing,
+    cancelling and VM callbacks always act on the machine the job is really on. A rejected job
+    that takes a runner gets it stopped, and the job it was made for is queued again. A job
+    without a record (its `queued` webhook was missed) is judged by the same rules when it starts:
+    it is stopped, or it keeps the runner and the other job gets a new one. An allowed untrusted
+    job (fork, PR or public repo) and one without a record make the VM they took single-use and
+    the runner's cache token read-only (tokens carry the lease; the proxy keeps demoted leases in
+    `index.json`). A runner that ended well while GitHub still has its job waiting ran another
+    job: its own goes back to the queue, at once the first time and in the next reconcile pass the
+    second. A third such runner fails the job, or an image that exits at once would be started for
+    ever. The reconciler replays missed webhooks from the job's state at GitHub, `runner_name`
+    included.
+  - **One placement per job:** the webhook, the dispatcher and the reconciler make one attempt
+    per job at a time, from the job as it is now. A runner made for a job that ended or got one
+    meanwhile is given up, and finished job rows are never updated again. A stop also ends a
+    container runner that still waits for a slot on the node or for its image.
   - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
     (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
     enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,
-    7-day TTL, and 10 GiB LRU disk-cap reclamation.
+    7-day TTL, and 10 GiB LRU disk-cap reclamation. An org keeps at most 1000 committed entries,
+    dropping its own least recently used. The cap covers committed and uncommitted
+    bytes (plus one 64 KiB buffer per active upload): uploads are charged the larger of the
+    declared and claimed size before writing, and get it back if they fail. Uncommitted uploads
+    may hold at most half of the cap and one org a quarter (never less than one maximum-size
+    artifact or the whole cap), with 507 beyond that and 429 past 32 open reservations per org.
   - **CLI & MCP (`cli/catalog/specs_cloud_compute.go`):** `berth cloud` and `berth runner`
     commands mirror every platform/org route with `bearerScopes` parity (`cloud provider-create`
     and `provider-update` are marked `secretInputs` so credentials stay CLI-only).
@@ -8011,7 +8132,7 @@ production panels can never turn on automatic deletion from the UI:
 ## Sentry SDK ingestion, Source Maps, migration importers, Scale-to-Zero & Edge PoW Attack Mode
 
 - **Sentry SDK ingestion, breadcrumbs & Source Map v3 symbolication (`internal/panel/otel/sentry.go`, `internal/panel/otelstore/sourcemaps.go`, `sourcemap_vlq.go`):**
-  SQLite/PG migration `0121` adds `otel_sentry_keys(project_num PK, org_id, project_id, service_id, environment_id, public_key, ...)` so official Sentry SDKs can target `https://<public_key>@<host>/api/v1/sentry/<project_num>`. Incoming `/envelope/` and `/store/` payloads (capped at `512 KiB`, rate-limited per IP and per `project_num`, authenticated in constant time) share the existing `otelstore` fingerprinting, alerting, and per-org `errors.db` storage, extracting up to 15 sanitized breadcrumbs (`berth.breadcrumbs`, URL query/fragment stripped) and `sentry.{browser,os,runtime,user}` context. Source Maps are stored gzip-compressed in per-org `traces.db` (`error_sourcemaps`), accept JSON, `multipart/form-data`, and `sentry-cli` compatible release-file uploads (`/sentry-compat/releases/{release}/files`), and are resolved at ingest via a zero-dependency ECMA-426 Base64-VLQ decoder for both Sentry and OTLP trace exceptions.
+  SQLite/PG migration `0121` adds `otel_sentry_keys(project_num PK, org_id, project_id, service_id, environment_id, public_key, ...)` so official Sentry SDKs can target `https://<public_key>@<host>/api/v1/sentry/<project_num>`. Incoming `/envelope/` and `/store/` payloads (capped at `512 KiB`, rate-limited per IP and per `project_num`, authenticated in constant time) share the existing `otelstore` fingerprinting, alerting, and per-org `errors.db` storage, extracting up to 15 sanitized breadcrumbs (`berth.breadcrumbs`, URL query/fragment stripped) and `sentry.{browser,os,runtime,user}` context. Source Maps are stored gzip-compressed in per-org `traces.db` (`error_sourcemaps`), accept JSON, `multipart/form-data`, and `sentry-cli` compatible release-file uploads (`/sentry-compat/releases/{release}/files`), and are resolved at ingest via a zero-dependency ECMA-426 Base64-VLQ decoder for both Sentry and OTLP trace exceptions. Parsed maps are shared by the whole process, keyed by stored content and bounded to 24 MiB of decoded memory (a map over half of that is parsed per request but not kept); concurrent requests decode a map once, and at most 2 decodes run at a time.
 - **Competitor-to-portable migration importers (`internal/panel/portable/migrate`):**
   `POST /api/v1/orgs/{org}/import` accepts `source_format` (`berth`, `auto`, `coolify`, `dokploy`, `caprover`, `vercel`, `railway`, `render`, `fly`, `heroku`, `compose`) and optional `project_name`, decoding JSON, YAML, TOML (`fly.toml`), and Heroku `Procfile` into validated `BerthExport` documents before running the standard transactional dry-run/apply importer. Plaintext env values are always stripped (`value: null`) with non-leaking warnings, sleep/auto-stop directives map to `scale_to_zero`, unmanaged database images trigger Berth Managed Database suggestions, shell commands split to argv without `sh -c`, and unsafe Docker primitives (host bind mounts, engine sockets, `privileged`, `network_mode: host`) are dropped with warnings.
 - **Stateless service Scale-to-Zero (`internal/panel/scaletozero`, `internal/panel/deploy/scale_to_zero.go`):**

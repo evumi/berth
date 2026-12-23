@@ -133,7 +133,7 @@ func (m *multiNodeFlags) setup(c config, db *sqlite.DB, srv *agentsrv.Server, bo
 			return nil, errors.New("--registry without a mesh needs --registry-addr IP:PORT (a LAN address every node reaches)")
 		}
 		r, err := registry.New(registry.Config{
-			Addr: addr, HostFunc: out.mesh.ControlIP, DataDir: filepath.Join(c.dataDir, "registry"),
+			Addr: addr, HostFunc: out.mesh.RegistryHost, DataDir: filepath.Join(c.dataDir, "registry"),
 			Log: log.With("component", "registry"),
 		}, registrySealer{box}, srv.CA().IssueServerCert)
 		if err != nil {

@@ -30,6 +30,7 @@ type memStore struct {
 	store.Store
 	mu                    sync.Mutex
 	orgs                  map[string]*core.Org
+	nodes                 map[string]*core.Node
 	projects              map[string]*core.Project
 	settings              map[string][]byte
 	sandboxes             map[string]*core.Sandbox
@@ -53,6 +54,7 @@ func newMemStore() *memStore {
 			"org_a": {ID: "org_a", Slug: "acme", Name: "Acme"},
 			"org_b": {ID: "org_b", Slug: "beta", Name: "Beta"},
 		},
+		nodes:       map[string]*core.Node{},
 		projects:    map[string]*core.Project{},
 		settings:    map[string][]byte{},
 		sandboxes:   map[string]*core.Sandbox{},
@@ -74,6 +76,19 @@ func (m *memStore) Tx(_ context.Context, fn func(store.Store) error) error {
 type memSysStore struct {
 	store.SystemStore
 	m *memStore
+}
+
+func (s *memSysStore) Node(_ context.Context, id string) (*core.Node, error) {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	if n, ok := s.m.nodes[id]; ok {
+		if n == nil {
+			return nil, core.ErrNotFound
+		}
+		cp := *n
+		return &cp, nil
+	}
+	return &core.Node{ID: id, Name: id, Status: core.NodeOnline, Worker: true, Runsc: true}, nil
 }
 
 func (s *memSysStore) SystemSetting(_ context.Context, key string) ([]byte, error) {

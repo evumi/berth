@@ -2,12 +2,14 @@ package configsrv
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,6 +37,26 @@ func (f *fakeDocker) EnvNetwork(ctx context.Context, name string) (Net, bool, er
 	defer f.mu.Unlock()
 	n, ok := f.nets[name]
 	return n, ok, nil
+}
+
+// macOS only configures one IPv4 loopback address by default. Use the
+// IPv6 loopback for the second bridge there, keeping real listeners for both.
+func twoBridges(t *testing.T, envA, envB string) (*fakeDocker, string, string) {
+	t.Helper()
+	a, b := "127.0.0.1", "127.0.0.2"
+	ln, err := net.Listen("tcp4", b+":0")
+	if errors.Is(err, syscall.EADDRNOTAVAIL) {
+		b = "::1"
+	} else if err != nil {
+		t.Fatal(err)
+	} else {
+		ln.Close()
+	}
+	d := &fakeDocker{nets: map[string]Net{
+		"berth-" + envA: {Name: "berth-" + envA, Gateways: []netip.Addr{netip.MustParseAddr(a)}},
+		"berth-" + envB: {Name: "berth-" + envB, Gateways: []netip.Addr{netip.MustParseAddr(b)}},
+	}}
+	return d, a, b
 }
 
 func freePort(t *testing.T) int {
@@ -65,10 +87,7 @@ func th(tok string, exp time.Time) *agentpb.ConfigTokenHash {
 func TestServerIsolation(t *testing.T) {
 	ctx := context.Background()
 	port := freePort(t)
-	d := &fakeDocker{nets: map[string]Net{
-		"berth-enva": {Name: "berth-enva", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}},
-		"berth-envb": {Name: "berth-envb", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.3")}},
-	}}
+	d, gwA, gwB := twoBridges(t, "enva", "envb")
 	refreshed := 0
 	now := time.Now()
 	s := New(Config{Port: port, Docker: d, OnListen: func(context.Context) error { refreshed++; return nil },
@@ -80,7 +99,7 @@ func TestServerIsolation(t *testing.T) {
 	if refreshed != 1 {
 		t.Fatalf("isolation refreshed %d times", refreshed)
 	}
-	if u := s.URL("berth-enva"); u != "http://127.0.0.2:"+strconv.Itoa(port) {
+	if u := s.URL("berth-enva"); u != "http://"+net.JoinHostPort(gwA, strconv.Itoa(port)) {
 		t.Fatalf("url %s", u)
 	}
 	ta, _ := configdoc.NewToken()
@@ -103,28 +122,28 @@ func TestServerIsolation(t *testing.T) {
 		b, _ := io.ReadAll(res.Body)
 		return res.StatusCode, string(b)
 	}
-	if c, b := get("127.0.0.2", ta, "/v1/config"); c != 200 || b != `{"who":"a"}` {
+	if c, b := get(gwA, ta, "/v1/config"); c != 200 || b != `{"who":"a"}` {
 		t.Fatalf("A: %d %s", c, b)
 	}
-	if c, b := get("127.0.0.3", tb, "/v1/config/who"); c != 200 || b != `"b"` {
+	if c, b := get(gwB, tb, "/v1/config/who"); c != 200 || b != `"b"` {
 		t.Fatalf("B: %d %s", c, b)
 	}
 	// B's token on A's bridge (spoofing another environment) and A's token on B's: refused
-	if c, _ := get("127.0.0.2", tb, "/v1/config"); c != 401 {
+	if c, _ := get(gwA, tb, "/v1/config"); c != 401 {
 		t.Fatalf("B's token on A's gateway: %d", c)
 	}
-	if c, _ := get("127.0.0.3", ta, "/v1/config"); c != 401 {
+	if c, _ := get(gwB, ta, "/v1/config"); c != 401 {
 		t.Fatalf("A's token on B's gateway: %d", c)
 	}
 	// the rotated token works until it expires
-	if c, _ := get("127.0.0.2", old, "/v1/config"); c != 200 {
+	if c, _ := get(gwA, old, "/v1/config"); c != 200 {
 		t.Fatalf("previous token in its grace period: %d", c)
 	}
 	now = now.Add(11 * time.Minute)
-	if c, _ := get("127.0.0.2", old, "/v1/config"); c != 401 {
+	if c, _ := get(gwA, old, "/v1/config"); c != 401 {
 		t.Fatalf("previous token after expiry: %d", c)
 	}
-	if c, _ := get("127.0.0.2", ta, "/v1/config"); c != 200 {
+	if c, _ := get(gwA, ta, "/v1/config"); c != 200 {
 		t.Fatalf("current token: %d", c)
 	}
 
@@ -133,10 +152,10 @@ func TestServerIsolation(t *testing.T) {
 	if got := s.Cached(); len(got) != 1 || got[0] != "enva" {
 		t.Fatalf("cached after prune: %v", got)
 	}
-	if c, _ := get("127.0.0.3", tb, "/v1/config"); c != 503 {
+	if c, _ := get(gwB, tb, "/v1/config"); c != 503 {
 		t.Fatalf("pruned env: %d", c)
 	}
-	if c, _ := get("127.0.0.2", ta, "/v1/config"); c != 200 {
+	if c, _ := get(gwA, ta, "/v1/config"); c != 200 {
 		t.Fatalf("kept env: %d", c)
 	}
 
@@ -160,7 +179,7 @@ func TestServerIsolation(t *testing.T) {
 	delete(d.nets, "berth-envb")
 	d.mu.Unlock()
 	must(t, s.Reconcile(ctx))
-	if _, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.3", strconv.Itoa(port)), time.Second); err == nil {
+	if _, err := net.DialTimeout("tcp", net.JoinHostPort(gwB, strconv.Itoa(port)), time.Second); err == nil {
 		t.Fatal("listener of a removed network still open")
 	}
 	if !s.Status().GetRunning() || s.Status().GetPort() != int32(port) {
@@ -173,13 +192,13 @@ func TestServerIsolation(t *testing.T) {
 func TestServerLongPollAndOffline(t *testing.T) {
 	ctx := context.Background()
 	port := freePort(t)
-	d := &fakeDocker{nets: map[string]Net{"berth-enva": {Name: "berth-enva", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}}}}
+	d := &fakeDocker{nets: map[string]Net{"berth-enva": {Name: "berth-enva", Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}}
 	s := New(Config{Port: port, Docker: d})
 	defer s.Close()
 	tok, _ := configdoc.NewToken()
 	// the push arrives before any listener: Apply opens it for an existing network
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Upsert: []*agentpb.EnvConfig{envCfg("enva", `{"v":1}`, 1, th(tok, time.Time{}))}}))
-	base := "http://127.0.0.2:" + strconv.Itoa(port) + "/v1/config"
+	base := "http://127.0.0.1:" + strconv.Itoa(port) + "/v1/config"
 	etag := `"` + configdoc.Digest([]byte(`{"v":1}`)) + `"`
 	type result struct {
 		code int

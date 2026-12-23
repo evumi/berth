@@ -173,7 +173,7 @@ func TestGenerateStaticCommandDockerfileExecFormAndSecretMounts(t *testing.T) {
 		t.Fatalf("Dockerfile must never use sh -c:\n%s", df)
 	}
 	for _, line := range strings.Split(df, "\n") {
-		if strings.HasPrefix(line, "ARG ") && line != "ARG BERTH_SECRETS_HASH" {
+		if strings.HasPrefix(line, "ARG ") && line != "ARG BERTH_SECRETS_HASH" && line != "ARG BERTH_INSTALL_HASH" {
 			t.Fatalf("Dockerfile must never use ARG for secrets (got %q):\n%s", line, df)
 		}
 	}
@@ -212,7 +212,7 @@ func TestGenerateStaticCommandDockerfileExecFormAndSecretMounts(t *testing.T) {
 }
 
 func TestGenerateStaticCommandDockerfileManifestCopySafetyAndSecretsOrder(t *testing.T) {
-	t.Run("ARG BERTH_SECRETS_HASH precedes RUN install", func(t *testing.T) {
+	t.Run("each hash precedes the step it invalidates", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"site"}`), 0o644)
 		_ = os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n"), 0o644)
@@ -221,11 +221,13 @@ func TestGenerateStaticCommandDockerfileManifestCopySafetyAndSecretsOrder(t *tes
 			t.Fatal(err)
 		}
 		copyManifestIdx := strings.Index(df, "COPY package.json pnpm-lock.yaml ./\n")
-		argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+		argIdx := strings.Index(df, "ARG BERTH_INSTALL_HASH\n")
 		installIdx := strings.Index(df, `["pnpm","install","--frozen-lockfile"]`)
 		copyAllIdx := strings.Index(df, "COPY . .\n")
-		if copyManifestIdx < 0 || argIdx < copyManifestIdx || installIdx < argIdx || copyAllIdx < installIdx {
-			t.Fatalf("expected COPY manifests -> ARG BERTH_SECRETS_HASH -> RUN install -> COPY . .:\n%s", df)
+		buildArgIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+		buildIdx := strings.Index(df, `["pnpm","run","build"]`)
+		if copyManifestIdx < 0 || argIdx < copyManifestIdx || installIdx < argIdx || copyAllIdx < installIdx || buildArgIdx < copyAllIdx || buildIdx < buildArgIdx {
+			t.Fatalf("expected COPY manifests -> install hash -> RUN install -> COPY . . -> secrets hash -> RUN build:\n%s", df)
 		}
 	})
 
@@ -353,10 +355,10 @@ func TestGenerateStaticCommandDockerfileManifestCopySafetyAndSecretsOrder(t *tes
 				t.Fatal(err)
 			}
 			copyAllIdx := strings.Index(df, "COPY . .\n")
-			argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+			argIdx := strings.Index(df, "ARG BERTH_INSTALL_HASH\n")
 			installIdx := strings.Index(df, tc.wantFirst)
-			if copyAllIdx < 0 || argIdx < copyAllIdx || installIdx < argIdx {
-				t.Fatalf("expected COPY . . -> ARG BERTH_SECRETS_HASH -> RUN install:\n%s", df)
+			if copyAllIdx < 0 || argIdx < copyAllIdx || installIdx < argIdx || strings.Index(df, "ARG BERTH_SECRETS_HASH\n") < installIdx {
+				t.Fatalf("expected COPY . . -> install hash -> RUN install -> secrets hash:\n%s", df)
 			}
 			if strings.Contains(df, "COPY package.json") || strings.Contains(df, "COPY requirements.txt") {
 				t.Fatalf("must not use manifest-only COPY:\n%s", df)
@@ -375,11 +377,11 @@ func TestGenerateStaticCommandDockerfileManifestCopySafetyAndSecretsOrder(t *tes
 			t.Fatal(err)
 		}
 		copyReqIdx := strings.Index(df, "COPY requirements.txt ./\n")
-		argIdx := strings.Index(df, "ARG BERTH_SECRETS_HASH\n")
+		argIdx := strings.Index(df, "ARG BERTH_INSTALL_HASH\n")
 		installIdx := strings.Index(df, `["pip","install","-r","requirements.txt"]`)
 		copyAllIdx := strings.Index(df, "COPY . .\n")
-		if copyReqIdx < 0 || argIdx < copyReqIdx || installIdx < argIdx || copyAllIdx < installIdx {
-			t.Fatalf("expected manifest COPY -> ARG BERTH_SECRETS_HASH -> pip install -> COPY . .:\n%s", df)
+		if copyReqIdx < 0 || argIdx < copyReqIdx || installIdx < argIdx || copyAllIdx < installIdx || strings.Index(df, "ARG BERTH_SECRETS_HASH\n") < copyAllIdx {
+			t.Fatalf("expected manifest COPY -> install hash -> pip install -> COPY . . -> secrets hash:\n%s", df)
 		}
 	})
 }

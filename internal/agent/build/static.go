@@ -400,16 +400,7 @@ func (b *Builder) buildStaticWithBuildKit(
 		solve.LocalMounts["dockerfile"] = dfFS
 		solve.Frontend = "dockerfile.v0"
 		solve.FrontendAttrs["filename"] = "Dockerfile"
-		if len(secrets) > 0 {
-			// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
-			// HMAC digest (never raw values) so install layers stay cached across code-only
-			// edits while install and build steps invalidate whenever any secret changes.
-			env := make(map[string]string, len(secrets))
-			for k, v := range secrets {
-				env[k] = string(v)
-			}
-			solve.FrontendAttrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
-		}
+		setSecretHashes(solve.FrontendAttrs, b.orgHashKey(req.GetOrgId()), secrets)
 
 	default:
 		kind = KindStaticRailpack
@@ -648,19 +639,20 @@ func generateStaticCommandDockerfile(dir string, buildCmd []string, secretKeys [
 	}
 	if len(manifests) > 0 && len(install) > 0 {
 		df.WriteString("COPY " + strings.Join(manifests, " ") + " ./\n")
-		if len(secretKeys) > 0 {
-			df.WriteString("ARG BERTH_SECRETS_HASH\n")
-		}
-		df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
-		df.WriteString("COPY . .\n")
 	} else {
 		df.WriteString("COPY . .\n")
+	}
+	if len(install) > 0 {
 		if len(secretKeys) > 0 {
-			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+			df.WriteString("ARG BERTH_INSTALL_HASH\n")
 		}
-		if len(install) > 0 {
-			df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
+		df.WriteString("RUN" + cacheMount + mounts.String() + " " + jsonArgv(install) + "\n")
+		if len(manifests) > 0 {
+			df.WriteString("COPY . .\n")
 		}
+	}
+	if len(secretKeys) > 0 {
+		df.WriteString("ARG BERTH_SECRETS_HASH\n")
 	}
 	df.WriteString("RUN" + mounts.String() + " " + jsonArgv(buildCmd) + "\n")
 	return df.String(), nil

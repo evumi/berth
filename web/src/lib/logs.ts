@@ -1,3 +1,4 @@
+import { localeFor, type Lang } from '@/i18n'
 import type { LogLine } from './types'
 
 const key = (l: LogLine) => `${l.at}\u0000${l.instance_id}\u0000${l.stderr ? 1 : 0}\u0000${l.line}`
@@ -44,4 +45,44 @@ export function capBuffer<T>(buf: T[], max: number): number {
   if (over <= 0) return 0
   buf.splice(0, over)
   return over
+}
+
+/** A line with the id it got on arrival: the render key, so trimming the buffer moves no row. */
+export type ShownLine = LogLine & { id: number }
+
+let lastId = 0
+export const numbered = (l: LogLine): ShownLine => ({ ...l, id: ++lastId })
+
+/** About eight renders a second, however fast a service talks. */
+export const FLUSH_MS = 125
+
+/** Runs `flush` once, FLUSH_MS after the first `schedule` of a burst. */
+export function batched(flush: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return {
+    schedule() {
+      timer ??= setTimeout(() => {
+        timer = undefined
+        flush()
+      }, FLUSH_MS)
+    },
+    cancel() {
+      clearTimeout(timer)
+      timer = undefined
+    },
+  }
+}
+
+const clocks = new Map<Lang, Intl.DateTimeFormat>()
+
+/** HH:MM:SS of a log line; `invalid` for a timestamp that does not parse. */
+export function logTime(lang: Lang, iso: string, invalid: string): string {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return invalid
+  let f = clocks.get(lang)
+  if (!f) {
+    f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    clocks.set(lang, f)
+  }
+  return f.format(ms)
 }

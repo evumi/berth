@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -55,5 +56,37 @@ func TestCostTierAndEphemeralAndDedicatedCIGuards(t *testing.T) {
 	dedRunners, err := s.RunnerNodes(ctx, RunnerOpts{Arch: "amd64", RequireDedicatedCI: true})
 	if err != nil || len(dedRunners) != 1 || dedRunners[0].Node.ID != "n_dedci" {
 		t.Fatalf("RunnerNodes dedicated_ci mismatch: %+v err=%v", dedRunners, err)
+	}
+}
+
+// A list of nodes for an image or a build is a choice, not a binding: temporary machines must not
+// slip in through it.
+func TestChoicesForDataLeaveOutTemporaryNodes(t *testing.T) {
+	ctx := context.Background()
+	data := WithNoEphemeral(ctx)
+	s := New(nodes{
+		{ID: "n_elastic", Status: core.NodeOnline, Worker: true, Builder: true, Ephemeral: true, MemoryMB: 32768, Arch: "amd64"},
+		{ID: "n_static", Status: core.NodeOnline, Worker: true, MemoryMB: 4096, Arch: "amd64"},
+		{ID: "n_arm", Status: core.NodeOnline, Worker: true, MemoryMB: 4096, Arch: "arm64"},
+	}, nil)
+	if got, err := s.ArchNodes(ctx, "amd64"); err != nil || !slices.Equal(got, []string{"n_elastic", "n_static"}) {
+		t.Errorf("nodes for a service without data: %v %v", got, err)
+	}
+	if got, err := s.ArchNodes(data, "amd64"); err != nil || !slices.Equal(got, []string{"n_static"}) {
+		t.Errorf("nodes for a service with data: %v %v", got, err)
+	}
+	for _, tt := range []struct {
+		name       string
+		ctx        context.Context
+		needWorker bool
+		want       string
+	}{
+		{"the image goes to a registry", data, false, "n_elastic"},
+		{"it stays, and so does no data", ctx, true, "n_elastic"},
+		{"it stays, and so does the data", data, true, "n_static"},
+	} {
+		if n, err := s.BuildNode(tt.ctx, BuildOpts{NeedWorker: tt.needWorker}); err != nil || (n.ID == "n_elastic") != (tt.want == "n_elastic") {
+			t.Errorf("%s: built on %s (%v), want %s", tt.name, n.ID, err, tt.want)
+		}
 	}
 }

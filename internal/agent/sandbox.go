@@ -19,10 +19,17 @@ import (
 )
 
 const (
+	// File, snapshot and usage operations: short commands in a container.
 	sandboxFileConcurrency   = 8
+	sandboxPerOrgFileOps     = 4
 	sandboxPerSandboxFileOps = 2
-	sandboxMaxExecStreams    = 64
-	sandboxRetryDelay        = 5 * time.Second
+	// Streamed uploads and downloads last as long as the client takes, so they have their own
+	// slots and never hold back the operations above.
+	sandboxTransferConcurrency = 16
+	sandboxPerOrgTransfers     = 8
+	sandboxPerSandboxTransfers = 2
+	sandboxMaxExecStreams      = 64
+	sandboxRetryDelay          = 5 * time.Second
 )
 
 // SandboxRuntime is the sandbox container lifecycle and execution surface (*docker.Runtime).
@@ -78,12 +85,7 @@ type sandboxDeadline struct {
 	retryAt      time.Time
 }
 
-type sandboxOpSlot struct {
-	sem  chan struct{}
-	refs int
-}
-
-// sandboxManager coordinates sandbox lifecycle, streaming execs, bounded per-sandbox and
+// sandboxManager coordinates sandbox lifecycle, streaming execs, bounded per-sandbox, per-org and
 // node-wide file/snapshot concurrency, the P1a preview forwarder, the lazy P1b allowlist
 // egress proxy, and the sleeping local hard-deadline watchdog.
 type sandboxManager struct {
@@ -97,11 +99,9 @@ type sandboxManager struct {
 	preview    *sandboxPreviewForwarder
 	dataSrv    *sandboxdata.Server
 	onDataPort func()
-	fileSem    chan struct{}
+	fileOps    *opLimiter // file, snapshot and usage operations
+	transfers  *opLimiter // streamed uploads and downloads
 	now        func() time.Time
-
-	sbxOpMu  sync.Mutex
-	sbxOpSem map[string]*sandboxOpSlot // sandboxID -> per-sandbox file/snapshot concurrency cap (2)
 
 	execMu       sync.Mutex
 	execs        map[string]context.CancelFunc            // streamID -> cancel
@@ -141,8 +141,8 @@ func newSandboxManager(
 		send:         send,
 		proxy:        proxy,
 		preview:      newSandboxPreviewForwarder(log, backendIP),
-		fileSem:      make(chan struct{}, sandboxFileConcurrency),
-		sbxOpSem:     map[string]*sandboxOpSlot{},
+		fileOps:      newOpLimiter(sandboxFileConcurrency, sandboxPerOrgFileOps, sandboxPerSandboxFileOps),
+		transfers:    newOpLimiter(sandboxTransferConcurrency, sandboxPerOrgTransfers, sandboxPerSandboxTransfers),
 		now:          time.Now,
 		execs:        map[string]context.CancelFunc{},
 		sandboxExecs: map[string]map[string]context.CancelFunc{},
@@ -768,65 +768,11 @@ func sandboxExecErrorCode(err error) (string, string) {
 	}
 }
 
-// acquireSandboxOp enforces a per-sandbox concurrency cap (2) BEFORE acquiring the node-wide
-// file/snapshot semaphore (8) so one tenant can never starve other sandboxes on the node (H5).
-func (m *sandboxManager) acquireSandboxOp(ctx context.Context, sandboxID string) (func(), error) {
-	var slot *sandboxOpSlot
-	if sandboxID != "" {
-		m.sbxOpMu.Lock()
-		if m.sbxOpSem == nil {
-			m.sbxOpSem = map[string]*sandboxOpSlot{}
-		}
-		slot = m.sbxOpSem[sandboxID]
-		if slot == nil {
-			slot = &sandboxOpSlot{sem: make(chan struct{}, sandboxPerSandboxFileOps)}
-			m.sbxOpSem[sandboxID] = slot
-		}
-		slot.refs++
-		m.sbxOpMu.Unlock()
-
-		releaseRef := func() {
-			m.sbxOpMu.Lock()
-			slot.refs--
-			if slot.refs == 0 {
-				delete(m.sbxOpSem, sandboxID)
-			}
-			m.sbxOpMu.Unlock()
-		}
-
-		select {
-		case slot.sem <- struct{}{}:
-		case <-ctx.Done():
-			releaseRef()
-			return nil, ctx.Err()
-		}
-		select {
-		case m.fileSem <- struct{}{}:
-		case <-ctx.Done():
-			<-slot.sem
-			releaseRef()
-			return nil, ctx.Err()
-		}
-		return func() {
-			<-m.fileSem
-			<-slot.sem
-			releaseRef()
-		}, nil
-	}
-
-	select {
-	case m.fileSem <- struct{}{}:
-		return func() { <-m.fileSem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
 func (m *sandboxManager) FileOp(ctx context.Context, req *agentpb.SandboxFileOp) (*agentpb.SandboxFileResult, error) {
 	if m == nil || m.rt == nil {
 		return nil, errors.New("sandboxes are not available on this node")
 	}
-	release, err := m.acquireSandboxOp(ctx, req.GetSandboxId())
+	release, err := m.fileOps.acquire(ctx, req.GetOrgId(), req.GetSandboxId())
 	if err != nil {
 		return nil, err
 	}
@@ -863,7 +809,7 @@ func (m *sandboxManager) Snapshot(ctx context.Context, req *agentpb.SandboxSnaps
 	if m == nil || m.rt == nil {
 		return nil, errors.New("sandboxes are not available on this node")
 	}
-	release, err := m.acquireSandboxOp(ctx, req.GetSandboxId())
+	release, err := m.fileOps.acquire(ctx, req.GetOrgId(), req.GetSandboxId())
 	if err != nil {
 		return nil, err
 	}
@@ -894,7 +840,7 @@ func (m *sandboxManager) Usage(ctx context.Context, req *agentpb.SandboxUsage) (
 	if m == nil || m.rt == nil {
 		return nil, errors.New("sandboxes are not available on this node")
 	}
-	release, err := m.acquireSandboxOp(ctx, req.GetSandboxId())
+	release, err := m.fileOps.acquire(ctx, req.GetOrgId(), req.GetSandboxId())
 	if err != nil {
 		return nil, err
 	}
@@ -1097,7 +1043,7 @@ func (m *sandboxManager) Revert(ctx context.Context, req *agentpb.RevertSandbox)
 	if !ok {
 		return errors.New("sandbox revert is not supported on this runtime")
 	}
-	release, err := m.acquireSandboxOp(ctx, req.GetSandboxId())
+	release, err := m.fileOps.acquire(ctx, req.GetOrgId(), req.GetSandboxId())
 	if err != nil {
 		return err
 	}
@@ -1117,7 +1063,7 @@ func (m *sandboxManager) Fork(ctx context.Context, req *agentpb.ForkSandbox) (*a
 	if target == nil {
 		return nil, errors.New("fork target spec is required")
 	}
-	release, err := m.acquireSandboxOp(ctx, req.GetSourceSandboxId())
+	release, err := m.fileOps.acquire(ctx, req.GetSourceOrgId(), req.GetSourceSandboxId())
 	if err != nil {
 		return nil, err
 	}

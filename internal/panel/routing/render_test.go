@@ -181,10 +181,15 @@ func TestCompressAttachedToTenantEdgeAndPanelNotACME(t *testing.T) {
 		t.Fatal("berth-compress middleware definition missing")
 	}
 	if mw.Compress.MinResponseBodyBytes != 1024 ||
-		!slices.Equal(mw.Compress.Encodings, []string{"zstd", "br", "gzip"}) ||
-		!slices.Contains(mw.Compress.ExcludedContentTypes, "text/event-stream") ||
-		!slices.Contains(mw.Compress.ExcludedContentTypes, "application/grpc") {
+		!slices.Equal(mw.Compress.Encodings, []string{"zstd", "br", "gzip"}) {
 		t.Fatalf("compress settings: %+v", mw.Compress)
+	}
+	// Traefik excludes nothing but application/grpc by itself: streams must stay unbuffered, and
+	// compressing what is already compressed costs CPU on every request for nothing.
+	for _, ct := range []string{"text/event-stream", "application/grpc", "image/jpeg", "image/png", "image/webp", "font/woff2", "video/mp4", "application/zip"} {
+		if !slices.Contains(mw.Compress.ExcludedContentTypes, ct) {
+			t.Fatalf("%s is not excluded: %v", ct, mw.Compress.ExcludedContentTypes)
+		}
 	}
 	// Edge-fronted (protected/toolbar) hosts go through the edge proxy's own router, not a
 	// direct service: compress belongs there too.

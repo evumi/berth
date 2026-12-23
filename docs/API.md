@@ -113,7 +113,7 @@ Endpoints outside `/api/v1` (CORS `*`, never with credentials; none of them read
 |---|---|---|
 | GET | `/.well-known/oauth-authorization-server/oauth`, `/oauth/.well-known/openid-configuration` | Authorization server metadata (RFC 8414): the OpenID document plus `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, `client_id_metadata_document_supported: true` and, when registration is on, `registration_endpoint` |
 | GET | `/.well-known/oauth-protected-resource/mcp` (also without `/mcp`) | Protected resource metadata (RFC 9728): `{resource: "<panel>/mcp", authorization_servers: ["<panel>/oauth"], scopes_supported, bearer_methods_supported: ["header"], resource_name}`. 404 when MCP is off |
-| POST | `/oauth/register` | `{redirect_uris, client_name?, client_uri?, grant_types?, response_types?, token_endpoint_auth_method?}` → 201 `{client_id, client_id_issued_at, redirect_uris, grant_types: ["authorization_code","refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", client_name?, client_uri?}`. Only public clients (`none`), only `authorization_code`/`refresh_token` and `code`; redirect URIs are `https` or loopback `http` (`127.0.0.1`, `[::1]`, `localhost`), without fragments. 10 registrations per IP per hour (429 with `Retry-After`); at most 10,000 clients (503 `temporarily_unavailable`). A client unused for 30 days is deleted. 404 when registration is off |
+| POST | `/oauth/register` | `{redirect_uris, client_name?, client_uri?, grant_types?, response_types?, token_endpoint_auth_method?}` → 201 `{client_id, client_id_issued_at, redirect_uris, grant_types: ["authorization_code","refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", client_name?, client_uri?}`. Only public clients (`none`), only `authorization_code`/`refresh_token` and `code`; redirect URIs are `https` or loopback `http` (`127.0.0.1`, `[::1]`, `localhost`), without fragments. 10 registrations per IPv4 address or IPv6 /64 per hour (429 with `Retry-After`); at most 10,000 clients (503 `temporarily_unavailable`). A client unused for 30 days is deleted. 404 when registration is off |
 | GET | `/oauth/authorize` | Authorization code + PKCE (`S256`). A third-party client must send `resource=<panel>/mcp` (RFC 8707); without it, or with another resource, it gets `invalid_target`. Redirect URIs must match exactly, except that a loopback redirect may use any port (RFC 8252) |
 | POST | `/oauth/token`, `/oauth/revoke` | Token and revocation. A third-party token request that names a `resource` must name the grant's; refresh keeps the audience. Access tokens last 1 h; a grant unused for 30 days expires |
 | POST | `/mcp` | The remote MCP endpoint, below |
@@ -722,7 +722,8 @@ the most copies go first, newest first, after draining.
   so `resources.cpu_milli` / `resources.memory_mb` must be set (422 `autoscale.cpu_percent` /
   `autoscale.memory_percent`). `qps_per_replica` (1–100000), `p95_latency_ms` (50–60000), and
   `in_flight_per_replica` (1–10000) scale on HTTP ingress metrics, so the service must be HTTP
-  with a port. When autoscaling is blocked by quotas/capacity or pinned at `max`, the
+  with a port. `p95_latency_ms` adds replicas only when the ingress saw at least 20 requests in
+  30 seconds: among fewer, one slow request is the P95. When autoscaling is blocked by quotas/capacity or pinned at `max`, the
   `autoscale_blocked` and `autoscale_at_max` alert rules fire.
 - 422 `autoscale` for a Worker and for a service that cannot be scaled in place (see above).
 - Setting it clamps the saved `replicas` into `min`–`max`. While it is set, `replicas` is the
@@ -2332,7 +2333,8 @@ ARCHITECTURE "Preview protection and toolbar" has the flow and the trust model.
   everywhere until the next route push. Projects that existed before this feature have previews protected and the toolbar
   on previews.
   - A **protected** environment answers only visitors signed in to Berth as a member (any role)
-    of the org, or holding a share link. Browsers are sent to the panel to sign in; other
+    of the org, or holding a share link. A member with `access_scope: selected_projects` needs a grant
+    on the project. Browsers are sent to the panel to sign in; other
     clients (no `Accept: text/html`, or not `GET`/`HEAD`) get `401` with
     `WWW-Authenticate: Berth realm="preview"`.
   - `forward_user` adds `X-Berth-User: <email>` to requests of signed-in visitors (not share
@@ -2348,7 +2350,8 @@ ARCHITECTURE "Preview protection and toolbar" has the flow and the trust model.
     reach the app.
 - **Gate (panel, not under `/api/v1`).** `GET /gate/authorize?host=<hostname>&rd=<path>&state=<s>`
   is where an edge sends a browser. Without a panel session: `302 /login?next=<this URL>`.
-  Unknown hostname: 404; caller not a member of the hostname's org: 403; environment not
+  Unknown hostname: 404; caller not a member of the hostname's org, or limited to
+  selected projects without this one: 403; environment not
   protected: `302` to the hostname without a token. Otherwise `302
   https://<hostname>/_berth/callback?t=<gate token>&rd=<path>`. `rd` must be a path on the same
   origin (else `/`); `state` is 16 to 64 of `[A-Za-z0-9_-]` (else 400) and becomes the token's
@@ -2959,6 +2962,9 @@ per environment (previews get their own the first time they deploy the database)
 variables of the database service (`POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD`,
 `MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`, plus `MONGO_INITDB_DATABASE` on a MongoDB created
 with an application database).
+A `MYSQL_ROOT_PASSWORD` you write yourself may have at most 32 characters (a replica logs in to its
+primary with it, and MySQL refuses a longer replication password); a longer one is a 422 with a
+field error on `value`.
 Linked services get `POSTGRES_URL` / `MYSQL_URL` / `REDIS_URL` / `MONGODB_URL` with the database's
 stable service/environment hostname as host (e.g. `postgres://app:…@svc-<id>.env-<id>.berth.internal:5432/app?sslmode=disable`).
 A MongoDB created with an application database has `MONGODB_URL`
@@ -3029,7 +3035,7 @@ missing from the panel's tzdata) falls back the same way and logs a warning. `ho
 legacy view: -1 when disabled, else the schedule's hour.
 
 `retention` replaces the target's `retention_days` for that database: `keep_last` 1-1000 (the
-newest N backups of each environment), or `keep_for` with `unit` `days` (1-3650), `weeks`
+newest N backups of each environment; failed and running ones do not count), or `keep_for` with `unit` `days` (1-3650), `weeks`
 (1-520) or `months` (1-120; a month before March 31 is February 28). Neither: `retention_days`.
 
 After each successful backup, objects of that service and environment beyond the retention
@@ -3937,9 +3943,13 @@ send time in Unix milliseconds; `attempts` starts at 1. The answer settles the b
 
 - 2xx with an empty body (or not JSON): every message is acknowledged.
 - 2xx with `{"acks": [id], "retries": [{"id", "delaySeconds"?}], "ackAll": true, "retryAll":
-  {"delaySeconds"?}}` (all optional): `retryAll` retries every message not in `acks`; otherwise
-  the `retries` are retried and every other message is acknowledged (implicit ack).
-- Anything else (non-2xx, a timeout, a reset): every message is retried with the backoff.
+  {"delaySeconds"?}, "failed": true}` (all optional): `retryAll` retries every message not in
+  `acks`; otherwise the `retries` are retried and every other message is acknowledged (implicit
+  ack). `failed` counts the retried messages as failures.
+- Anything else (non-2xx, a timeout, a reset): every message is retried with the backoff. The SDK
+  handlers answer 500 when the queue handler fails, unless it acknowledged messages before: then
+  they log the error and answer 200 with those `acks`, `retryAll` and `failed`, so only the
+  others come back.
 
 An alarm (`Berth-Source: alarm`, `Berth-Alarm-Key: <key>`): `{"key", "scheduledTime" (Unix ms),
 "data", "retryCount", "isRetry"}`; 2xx acknowledges it.
@@ -4145,7 +4155,7 @@ differences: GET's `certificates` is filtered to `project_id == ""` or `project_
 Environment defaults to production when omitted. Browsing is limited to 120 requests per user per minute, independently of SQL execution and secret reveals; 429 includes `Retry-After` seconds.
 Only a managed database and its own project environment are allowed; archived/archiving environments are rejected. The agent verifies all four org/service/environment/instance labels on the running container. The endpoint never accepts SQL, a host, port, credential or command from the caller.
 
-Postgres/MySQL use fixed reads and read-only sessions/transactions; MongoDB streams batches and replaces documents over 4 KiB with an explicit message; Redis scans keys and displays bounded value samples; libSQL uses a 1-minute read-only token, never its admin token. SQL/Mongo pages contain at most 50 rows, offsets at most 10,000. Results cap at 512 KiB; larger SQL/Redis results fail without returning partial content. One browser per container, 10 s including agent queue time, panel 15 s, and a container `timeout` watchdog kills CLI clients after 8 s (the image must contain it). Redis/libSQL reads use cancelable connections. Metadata pagination is best effort while data changes; this is a browser, not an export or interactive SQL console.
+Postgres/MySQL use fixed reads and read-only sessions/transactions; MongoDB streams batches and replaces documents over 4 KiB with an explicit message; Redis scans keys and displays bounded value samples; libSQL uses a 1-minute read-only token, never its admin token. SQL/Mongo pages contain at most 50 rows, offsets at most 10,000. Results cap at 512 KiB; larger SQL/Redis results fail without returning partial content (a Redis reply is also bounded by its number of elements, so a stream of tiny fields is refused as too large). One browser per container, 10 s including agent queue time, panel 15 s, and a container `timeout` watchdog kills CLI clients after 8 s (the image must contain it). Redis/libSQL reads use cancelable connections. Metadata pagination is best effort while data changes; this is a browser, not an export or interactive SQL console.
 
 Audit stores only actor/service/environment, not rows, keys, query text or credentials. The database workspace automatically loads the table list and first table on entry, and reloads read-only browsing when the table/environment changes or refresh is requested. SQL execution remains explicit. Data clears when hidden/unmounted and never enters React Query or browser storage.
 
@@ -4165,7 +4175,8 @@ truncated: boolean, duration_ms: number, mode: "read" | "write"}`. SQL NULL is J
 non-null values are display strings (PostgreSQL uses its native text representation, including
 arrays and bytea; MySQL binary columns use `0x`-prefixed hex while text columns remain text;
 libSQL blobs are base64). The top-level columns and rows arrays are never null.
-At most 200 rows and 512 KiB JSON; `truncated` indicates omitted rows, not a rollback.
+At most 200 rows and 512 KiB JSON; `truncated` indicates omitted rows (past the row limit or the
+byte budget), not a rollback.
 `affected_rows` is the number of changed rows; reads report zero.
 SQL is at most 32 KiB. Workbench limits are independent of secret reveals: 60 SQL
 requests and 120 browsing requests per user per minute, across organizations and services.
@@ -4190,7 +4201,8 @@ additional restriction, not the read-only enforcement. Existing database views, 
 triggers and extensions remain trusted database code; this is not a sandbox for malicious
 database administrators or externally side-effecting installed functions.
 
-Read SQL failures are sanitized 422; a read result over 200 rows/512 KiB is 422 and a
+Read SQL failures are sanitized 422; a read whose first row alone exceeds 512 KiB is 422 (a read
+that exceeds 200 rows/512 KiB after that returns the rows that fit with `truncated: true`) and a
 read timeout is 504 `query_timeout`. Unavailable/old agents are 503. Engine rejections that
 cannot have committed a single statement (syntax error, missing table/column/function,
 insufficient database privilege) return 422 `invalid` or 403 `database_permission`. Agent
@@ -5360,7 +5372,7 @@ clients to use sandboxes without granting `terminal` access to production contai
 | POST | `/orgs/{org}/sandboxes/{sandbox}/snapshots` | `eng+` (`sandboxes:write`) | `{name}` — archive `/home/user` as `1000:1000` to org S3 storage → 201 `SandboxSnapshot` |
 | GET | `/orgs/{org}/sandboxes/usage` & `/usage/export` | `viewer+` (`sandboxes:read`) | Query immutable sandbox usage ledger (`?granularity=hour\|day&group_by=org\|project\|external_user\|template\|sandbox&from=&to=&project_id=&external_user_id=&template=`) or export raw slices (`?format=ndjson\|csv`, `Cache-Control: no-store`); retained independently of 7-day sandbox row pruning |
 
-Direct worker data plane (P2d): when a base domain is configured and a worker node has active sandboxes, Traefik routes `https://sbx.<base>/v1/n/<node_id>/sandboxes/<sandbox>/{exec,exec/ws,terminal,stats,files,files/stream,files/watch,processes...,code/...}` directly to the node's lazy `sandboxdata` HTTP/WS server with local Ed25519 `bst_v1.*` verification (zero Panel round-trip, zero per-sandbox Traefik reload). `GET /files/watch` streams debounced SSE filesystem events (`?path=/home/user&debounce_ms=100`).
+Direct worker data plane (P2d): when a base domain is configured and a worker node has active sandboxes, Traefik routes `https://sbx.<base>/v1/n/<node_id>/sandboxes/<sandbox>/{exec,exec/ws,terminal,stats,files,files/stream,files/watch,processes...,code/...}` directly to the node's lazy `sandboxdata` HTTP/WS server with local Ed25519 `bst_v1.*` verification (zero Panel round-trip, zero per-sandbox Traefik reload). `GET /files/watch` streams debounced SSE filesystem events (`?path=/home/user&debounce_ms=100`). At most 2 file transfers per sandbox, 8 per organization and 16 per node run at once; more wait for a slot, up to 32 per organization and 64 per node in all, then 429 `rate_limited`. Other operations do not wait for them. A transfer that spends more than a minute waiting for its client, plus the time the bytes moved so far take at 8 KiB/s, ends: an upload answers 408 `timeout` and writes nothing.
 
 Org quotas (`PATCH /orgs/{org}/` and `GET /orgs/{org}/quota`) additionally accept and report
 `max_sandboxes` (default `10`), `max_sandbox_cpu_milli` (default `8000`),

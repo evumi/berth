@@ -417,9 +417,20 @@ type compressMW struct {
 const CompressionEnabled = true
 
 var compressSettings = middleware{Compress: &compressMW{
+	// Keep br alongside zstd and gzip: when the edge already returns Content-Encoding: br
+	// (static bundles and warmed cache hits), Traefik passes it through without re-compressing,
+	// while cache misses, dynamic/SSR/injected responses, br-only clients, and older agents
+	// during rolling upgrades still get Brotli.
 	Encodings:            []string{"zstd", "br", "gzip"},
 	MinResponseBodyBytes: 1024,
-	ExcludedContentTypes: []string{"text/event-stream", "application/grpc"},
+	// Traefik has no default exclusions but application/grpc: without this list every image,
+	// font, video and archive is compressed again on every request and comes out no smaller.
+	ExcludedContentTypes: []string{"text/event-stream", "application/grpc",
+		"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/heic", "image/jxl",
+		"font/woff", "font/woff2", "application/font-woff", "application/font-woff2",
+		"video/mp4", "video/webm", "video/quicktime", "video/ogg", "audio/mpeg", "audio/mp4", "audio/aac", "audio/ogg", "audio/webm", "audio/flac",
+		"application/zip", "application/gzip", "application/x-gzip", "application/zstd", "application/x-7z-compressed", "application/x-rar-compressed",
+		"application/x-bzip2", "application/x-xz", "application/pdf"},
 }}
 
 // retryMW is attached only to GET/HEAD routes: no response does not prove that a write
@@ -894,6 +905,18 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 	sort.Strings(expect)
 
 	var ae *agentpb.ApplyEdge
+	var geoJSON map[*core.GeoProfile][]byte
+	marshalGeo := func(p *core.GeoProfile) []byte {
+		if b, ok := geoJSON[p]; ok {
+			return b
+		}
+		b, _ := json.Marshal(p)
+		if geoJSON == nil {
+			geoJSON = map[*core.GeoProfile][]byte{}
+		}
+		geoJSON[p] = b
+		return b
+	}
 	for _, dm := range in.Domains {
 		host := strings.ToLower(dm.Hostname)
 		if !isValidHost(host) {
@@ -1012,7 +1035,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			}
 			if onEdge {
 				if eh.Geo != nil {
-					h.GeoProfileJson, _ = json.Marshal(eh.Geo)
+					h.GeoProfileJson = marshalGeo(eh.Geo)
 				}
 				if eh.Script != nil && !opt.NoMoe {
 					h.ScriptProfileJson, _ = json.Marshal(eh.Script)
@@ -1101,7 +1124,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 			h := &agentpb.EdgeHost{Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
 				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, CacheOff: eh.CacheOff, Deployment: eh.Deployment}
 			if eh.Geo != nil {
-				h.GeoProfileJson, _ = json.Marshal(eh.Geo)
+				h.GeoProfileJson = marshalGeo(eh.Geo)
 			}
 			if eh.Script != nil && !opt.NoMoe {
 				h.ScriptProfileJson, _ = json.Marshal(eh.Script)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -615,5 +616,26 @@ func TestCloseCancelsInFlightCleanImagesAndPreservesAgentError(t *testing.T) {
 	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("Close took %s", time.Since(start))
+	}
+}
+
+// Nodes are cleaned one after another, so a later node may be asked long after the run began:
+// an image a deployment picked up meanwhile (a rollback) must be in its keep list.
+func TestEachNodeGetsAFreshKeepList(t *testing.T) {
+	m, s, a := fixture(t)
+	s.nodes = []core.Node{{ID: "nod_a"}, {ID: "nod_b"}}
+	a.send = func(context.Context, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+		s.images = []string{"app:live", "app:rollback"}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: &agentpb.NodeCleanupResult{}}}, nil
+	}
+	if err := m.RunNow(); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, m)
+	if a.count() != 2 {
+		t.Fatalf("%d commands", a.count())
+	}
+	if got := a.calls[1].GetNodeCleanup().GetKeepImages(); !slices.Contains(got, "app:rollback") {
+		t.Fatalf("second node's keep list %v", got)
 	}
 }

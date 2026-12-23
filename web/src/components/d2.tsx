@@ -5,10 +5,10 @@ import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { D2Status, D2View, Environment } from '@/lib/types'
 import { useT } from '@/i18n'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { Dot, ErrorState, Segmented } from './common'
 import { CodeBlock, type CodeBlockLanguage } from './code-block'
-import { DatabaseWorkbench, type DatabaseSource } from './database-workbench'
+import type { DatabaseSource } from './database-workbench'
 import { Button } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
@@ -17,6 +17,10 @@ import { Field } from './ui/input'
 import { Menu, MenuContent, MenuItem, MenuTrigger } from './ui/menu'
 import { NativeSelect } from './ui/select'
 import { ConfirmDialog } from './confirm'
+import { d2Key } from '@/lib/d2-key'
+
+// The workbench brings the SQL editor (CodeMirror); only the query tab needs it.
+const DatabaseWorkbench = React.lazy(() => import('./database-workbench').then((m) => ({ default: m.DatabaseWorkbench })))
 
 export type D2Tab = 'overview' | 'query' | 'docs'
 
@@ -29,8 +33,6 @@ const statusTone: Record<D2Status, 'ok' | 'progress' | 'danger' | 'neutral'> = {
   disabled: 'neutral',
   deleting: 'progress',
 }
-
-export const d2Key = (org: string, project: string, env?: string) => (env ? ['d2', org, project, env] : ['d2', org, project])
 
 /** The ⋯ menu beside the environment chip: turning D2 off deletes every environment's data. */
 export function D2Actions({ onDisable }: { onDisable: () => void }) {
@@ -172,7 +174,11 @@ function D2Query({ org, project, env, view, canWrite, owner }: { org: string; pr
   }), [org, project, env.id])
   if (!canWrite) return <Callout>{t.d2.queryMembersOnly}</Callout>
   if (view.status !== 'ready') return view.status === 'failed' ? <Callout tone="danger" title={t.d2.status.failed}>{t.d2.failedHint}</Callout> : <Callout>{t.d2.notReady}</Callout>
-  return <DatabaseWorkbench key={`${org}/${project}/${env.id}`} org={org} service={D2_TARGET} environment={env} owner={owner} source={source} />
+  return (
+    <React.Suspense fallback={<Skeleton className="h-40 w-full" />}>
+      <DatabaseWorkbench key={`${org}/${project}/${env.id}`} org={org} service={D2_TARGET} environment={env} owner={owner} source={source} />
+    </React.Suspense>
+  )
 }
 
 type Snippet = { id: string; label: string; lang: CodeBlockLanguage; install?: string; code: string }

@@ -64,11 +64,11 @@ import { useBackupStorage } from './backup-storage'
 import { useLang, useT } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { useReleaseText } from '@/i18n/release'
+import { toastError } from './toast-error'
 import {
   canDeployEnv,
   canQueryDatabase,
   shouldQueryReleasePolicy,
-  toastError,
   useEffectiveProjectRole,
   useMe,
   useOrgMembership,
@@ -80,7 +80,7 @@ import { ReleaseNotice, releaseToast, useReleaseGate } from './release'
 import { Button } from './ui/button'
 import { toast } from './ui/feedback'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from './ui/menu'
-import { d2Key } from './d2'
+import { d2Key } from '@/lib/d2-key'
 
 export interface ProjectCanvasProps {
   org: string

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/diskguard"
@@ -489,19 +491,11 @@ func (m *Manager) execute(s Settings, slot string) {
 		m.cfg.Log.Error("node cleanup list nodes", "err", err)
 		return
 	}
-	images, protectErr := m.cfg.Store.RetainedImages(m.ctx, s.KeepDeployments)
-	var scopes []store.DeployScope
-	if protectErr == nil {
-		scopes, protectErr = m.cfg.Store.VolumeScopes(m.ctx)
-	}
-	if protectErr != nil {
-		m.cfg.Log.Error("node cleanup protection snapshot", "err", protectErr)
-	}
-	req := &agentpb.NodeCleanup{KeepImages: images, KnownVolumePrefixes: prefixes(scopes), PruneImages: true, PruneBuildCache: s.BuildCache, BuildCacheKeepBytes: s.BuildCacheKeepGB * (1 << 30), PruneStoppedContainers: s.StoppedContainers, ReportOrphanVolumes: true}
+	base := &agentpb.NodeCleanup{PruneImages: true, PruneBuildCache: s.BuildCache, BuildCacheKeepBytes: s.BuildCacheKeepGB * (1 << 30), PruneStoppedContainers: s.StoppedContainers, ReportOrphanVolumes: true}
 	if s.TempDirs {
-		req.TempDirMaxAgeSeconds = 24 * 60 * 60
+		base.TempDirMaxAgeSeconds = 24 * 60 * 60
 	}
-	req.LogMaxAgeSeconds, req.LogMaxBytes = int64(s.LogDays)*24*60*60, int64(s.LogMB)<<20
+	base.LogMaxAgeSeconds, base.LogMaxBytes = int64(s.LogDays)*24*60*60, int64(s.LogMB)<<20
 	for _, n := range nodes {
 		m.mu.Lock()
 		earlyDone := m.earlyActive[n.ID]
@@ -515,6 +509,12 @@ func (m *Manager) execute(s Settings, slot string) {
 		}
 		r := Result{NodeID: n.ID, Status: "failed", StartedAt: time.Now().UTC()}
 		r.normalize()
+		// Read for each node: the ones before it may have taken many minutes, and a deployment
+		// recorded meanwhile (a rollback) needs its image kept.
+		images, known, protectErr := m.protection(m.ctx, s)
+		if protectErr != nil {
+			m.cfg.Log.Error("node cleanup protection snapshot", "node", n.ID, "err", protectErr)
+		}
 		switch {
 		case m.cfg.Agents == nil || !m.cfg.Agents.Connected(n.ID):
 			r.Status = "offline"
@@ -522,6 +522,8 @@ func (m *Manager) execute(s Settings, slot string) {
 		case protectErr != nil:
 			r.Error = "cleanup protection lists could not be loaded"
 		default:
+			req := proto.Clone(base).(*agentpb.NodeCleanup)
+			req.KeepImages, req.KnownVolumePrefixes = images, known
 			ctx, cancel := context.WithTimeout(m.ctx, m.cfg.NodeTimeout)
 			res, err := m.cfg.Agents.Send(ctx, n.ID, &agentpb.PanelMessage{RequestId: "cleanup-" + slot + "-" + n.ID, Cmd: &agentpb.PanelMessage_NodeCleanup{NodeCleanup: req}})
 			cancel()

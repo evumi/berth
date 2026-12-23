@@ -19,6 +19,9 @@ type hookStore struct {
 	store.Store
 	once   sync.Once
 	before func()
+	// afterServices runs after the first ServicesByRepo.
+	afterServices func()
+	servicesOnce  sync.Once
 }
 
 func (h *hookStore) Org(id string) store.OrgStore { return &hookOrg{OrgStore: h.Store.Org(id), h: h} }
@@ -26,6 +29,18 @@ func (h *hookStore) Org(id string) store.OrgStore { return &hookOrg{OrgStore: h.
 type hookOrg struct {
 	store.OrgStore
 	h *hookStore
+}
+
+func (o *hookOrg) ServicesByRepo(ctx context.Context, repo core.RepoRef) ([]core.Service, error) {
+	svcs, err := o.OrgStore.ServicesByRepo(ctx, repo)
+	if o.h.afterServices != nil {
+		first := false
+		o.h.servicesOnce.Do(func() { first = true })
+		if first {
+			o.h.afterServices()
+		}
+	}
+	return svcs, err
 }
 
 func (o *hookOrg) UpdateEnvironment(ctx context.Context, e *core.Environment) error {

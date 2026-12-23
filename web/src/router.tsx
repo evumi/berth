@@ -4,9 +4,16 @@ import { routeTree } from './routeTree.gen'
 import { ApiError } from './lib/api'
 import { applyCspNonce } from './lib/csp'
 import { installAssetRecovery } from './lib/app-recovery'
-import { PageSkeleton } from './components/shell'
+import { PageSkeleton } from './components/page-skeleton'
+import { toast } from './components/ui/feedback'
+import { getT, loadActiveLang, onLangLoadError } from './i18n'
 
-export function getRouter() {
+const langLoadFailed = () => toast(getT().common.assetLoadFailed, 'danger')
+
+// Start awaits this before it renders or hydrates, so the catalog is there for the first frame.
+export async function getRouter() {
+  await loadActiveLang()
+  onLangLoadError(langLoadFailed)
   applyCspNonce()
   // A 401 anywhere means the session is gone: drop every cached query and mutation (another
   // account may sign in next on this tab) and go to the login page.
@@ -63,6 +70,6 @@ export function getRouter() {
 
 declare module '@tanstack/react-router' {
   interface Register {
-    router: ReturnType<typeof getRouter>
+    router: Awaited<ReturnType<typeof getRouter>>
   }
 }

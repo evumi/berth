@@ -236,17 +236,19 @@ func (c Claimed) Lease() string { return Lease(c.ID, c.Attempt) }
 func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibility time.Duration, limit int, wait time.Duration, node string) ([]Claimed, error) {
 	b := d.Base()
 	nowMS := []byte(ms(now))
+	dlqCutoff := []byte(ms(now.Add(-d.retention())))
 	// Fast read-only check: skip scriptClaim + WAITAOF fsync barrier on idle queues with
-	// nothing ready, due, or expired.
+	// nothing ready, due, expired, or expired in the DLQ.
 	check, err := each(ctx, ex, [][][]byte{
 		{[]byte("XLEN"), []byte(b + "ready")},
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "delayed"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "inflight"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
+		{[]byte("ZRANGEBYSCORE"), []byte(b + "dlq"), []byte("-inf"), dlqCutoff, []byte("LIMIT"), []byte("0"), []byte("1")},
 	})
 	if err != nil {
 		return nil, err
 	}
-	if check[0].GetInt() == 0 && len(check[1].GetArray()) == 0 && len(check[2].GetArray()) == 0 {
+	if check[0].GetInt() == 0 && len(check[1].GetArray()) == 0 && len(check[2].GetArray()) == 0 && len(check[3].GetArray()) == 0 {
 		return nil, nil
 	}
 	r, err := durableOneScript(ctx, ex, callScript(scClaim, []string{b}, ms(now), strconv.Itoa(max), dms(visibility),
@@ -276,15 +278,18 @@ func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibi
 func Tick(ctx context.Context, ex Execer, d Def, now time.Time, node string) error {
 	b := d.Base()
 	nowMS := []byte(ms(now))
-	// Fast read-only check: skip scriptTick + WAITAOF fsync barrier when 0 messages would move.
+	dlqCutoff := []byte(ms(now.Add(-d.retention())))
+	// Fast read-only check: skip scriptTick + WAITAOF fsync barrier when 0 messages would move
+	// and no expired DLQ entries need trimming.
 	check, err := each(ctx, ex, [][][]byte{
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "delayed"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "inflight"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
+		{[]byte("ZRANGEBYSCORE"), []byte(b + "dlq"), []byte("-inf"), dlqCutoff, []byte("LIMIT"), []byte("0"), []byte("1")},
 	})
 	if err != nil {
 		return err
 	}
-	if len(check[0].GetArray()) == 0 && len(check[1].GetArray()) == 0 {
+	if len(check[0].GetArray()) == 0 && len(check[1].GetArray()) == 0 && len(check[2].GetArray()) == 0 {
 		return nil
 	}
 	_, err = durableOneScript(ctx, ex, callScript(scTick, []string{b}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
@@ -338,12 +343,12 @@ func Fail(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, delay
 }
 
 // Release gives back in-flight messages that never reached a consumer; the attempt does not
-// count.
-func Release(ctx context.Context, ex Execer, d Def, now time.Time, delay time.Duration, reason string, ids ...string) error {
-	if len(ids) == 0 {
+// count. A lease that ran out and was claimed again is left to its new holder.
+func Release(ctx context.Context, ex Execer, d Def, now time.Time, delay time.Duration, reason string, leases ...string) error {
+	if len(leases) == 0 {
 		return nil
 	}
-	_, err := durableOneScript(ctx, ex, callScript(scRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, ids...)...))
+	_, err := durableOneScript(ctx, ex, callScript(scRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, leases...)...))
 	return err
 }
 
@@ -422,7 +427,8 @@ func ReadStats(ctx context.Context, ex Execer, d Def, now time.Time) (*Stats, []
 		{[]byte("XLEN"), []byte(b + "ready")},
 		{[]byte("ZCARD"), []byte(b + "inflight")},
 		{[]byte("ZCARD"), []byte(b + "delayed")},
-		{[]byte("ZCARD"), []byte(b + "dlq")},
+		// Entries older than the retention have no message left.
+		{[]byte("ZCOUNT"), []byte(b + "dlq"), []byte("(" + ms(now.Add(-d.retention()))), []byte("+inf")},
 	}
 	cur := now.UnixMilli() / 60000
 	for i := int64(59); i >= 0; i-- {

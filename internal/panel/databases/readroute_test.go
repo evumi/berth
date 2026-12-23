@@ -80,6 +80,7 @@ func TestReadMembers(t *testing.T) {
 		{"at the threshold is still in", "n1", "nrt", []ReadTarget{primary, m("pg--m1", "n1", "nrt", true, 30*time.Second)}, []string{"pg--m1"}, false},
 		{"all lag: the primary", "n1", "nrt", []ReadTarget{primary, m("pg--m1", "n1", "nrt", true, time.Minute), m("pg--m2", "n2", "nrt", true, time.Hour)}, []string{"pg--m0"}, true},
 		{"not replicating: the primary", "n1", "nrt", []ReadTarget{primary, m("pg--m1", "n1", "nrt", false, 0)}, []string{"pg--m0"}, true},
+		{"unknown negative lag: the primary", "n1", "nrt", []ReadTarget{primary, m("pg--m1", "n1", "nrt", true, -time.Second)}, []string{"pg--m0"}, true},
 		{"did not answer: the primary", "n1", "nrt", []ReadTarget{primary, {Alias: "pg--m1", NodeID: "n1", Region: "nrt"}}, []string{"pg--m0"}, true},
 		{"single copy: the primary", "n0", "nrt", []ReadTarget{primary}, []string{"pg--m0"}, true},
 		{"the primary is never a replica", "n0", "nrt", []ReadTarget{primary, m("pg--m1", "n1", "sgp", true, 0)}, []string{"pg--m1"}, false},
@@ -127,8 +128,16 @@ func TestPgBouncerScriptHasReadEntry(t *testing.T) {
 	if _, read := render(""); read != "app_ro = host=pg--m0 port=5432 dbname=app\n" {
 		t.Errorf("default read file %q", read)
 	}
-	if _, read := render("a b;rm"); !strings.HasPrefix(read, "app_ro = ") {
-		t.Errorf("an unsafe database name reached the file: %q", read)
+	for _, valid := range []string{"my-app", "app.v2", "my-app.prod_1"} {
+		want := valid + "_ro = host=pg--m0 port=5432 dbname=" + valid + "\n"
+		if _, read := render(valid); read != want {
+			t.Errorf("valid database name %q: got %q, want %q", valid, read, want)
+		}
+	}
+	for _, bad := range []string{"a b;rm", "app=bad", "app#comment", "app'quote", "postgres", "pgbouncer", "template1", strings.Repeat("a", 61)} {
+		if _, read := render(bad); read != "app_ro = host=pg--m0 port=5432 dbname=app\n" {
+			t.Errorf("unsafe or reserved database name %q reached the file: %q", bad, read)
+		}
 	}
 }
 

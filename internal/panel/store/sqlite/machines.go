@@ -338,6 +338,10 @@ func (s *systemStore) TransitionMachineState(ctx context.Context, id string, exp
 		sets = append(sets, "bound_org_id = ?")
 		args = append(args, *upd.BoundOrgID)
 	}
+	if upd.ReusePolicy != nil {
+		sets = append(sets, "reuse_policy = ?")
+		args = append(args, string(*upd.ReusePolicy))
+	}
 	if upd.RunnerTokenHash != nil {
 		sets = append(sets, "runner_token_hash = ?")
 		args = append(args, upd.RunnerTokenHash)
@@ -476,6 +480,11 @@ func (s *systemStore) CreateMachineLease(ctx context.Context, l *core.MachineLea
 		l.ID, l.MachineID, l.NodeID, l.PoolID, l.Consumer, l.ConsumerRef, l.OrgID,
 		ts(l.AcquiredAt), ts(l.ExpiresAt), ts(l.ReleasedAt), l.Outcome)
 	return mapErr(err, "machine lease")
+}
+
+func (s *systemStore) MachineLease(ctx context.Context, id string) (*core.MachineLease, error) {
+	l, err := scanMachineLease(s.d.q.QueryRowContext(ctx, `SELECT `+machineLeaseCols+` FROM machine_leases WHERE id = ?`, id))
+	return l, mapErr(err, "machine lease")
 }
 
 func (s *systemStore) ReleaseMachineLease(ctx context.Context, id, outcome string, at time.Time) error {

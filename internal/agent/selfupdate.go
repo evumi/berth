@@ -55,6 +55,9 @@ type selfUpdater struct {
 	dataplane func(ctx context.Context, bin string) bool
 
 	mu sync.Mutex // one update at a time
+	// installed is the version swapped in, once the agent is about to restart into it. Another
+	// swap would replace the kept previous binary with one that has never run.
+	installed string
 }
 
 func newSelfUpdater(version string, log *slog.Logger, caPEM func() []byte, restart func()) *selfUpdater {
@@ -167,6 +170,9 @@ func (u *selfUpdater) apply(ctx context.Context, req *agentpb.UpdateAgent) (rest
 		return false, errors.New("an agent update is already running")
 	}
 	defer u.mu.Unlock()
+	if u.installed != "" {
+		return false, fmt.Errorf("version %s is installed and the agent is restarting", u.installed)
+	}
 	want := req.GetVersion()
 	if _, ok := selfupdate.Parse(want); !ok {
 		return false, fmt.Errorf("invalid version %q", want)
@@ -284,6 +290,7 @@ func (u *selfUpdater) apply(ctx context.Context, req *agentpb.UpdateAgent) (rest
 		u.onBuilderUpdated(ctx)
 	}
 	keep = true
+	u.installed = want
 	legacyTarget.Store(legacy)
 	if legacy && dpCtl.Load() != nil {
 		u.log.Info("the new agent binary has no dataplane: the forwarded connections move back into the agent at the restart")

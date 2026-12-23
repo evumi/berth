@@ -125,6 +125,8 @@ var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 		return nil, err
 	}
 	// Directives contain only validated integers and regexp-quoted/escaped literals.
+	// No SecRxPreFilter: it would cost a third less on JSON bodies, but Coraza 3.8.1 skips patterns
+	// that do match (TestCRSBlocksWhatALiteralFilterWouldSkip).
 	var directives strings.Builder
 	fmt.Fprintf(&directives, `Include @coraza.conf-recommended
 SecRuleEngine On

@@ -34,6 +34,37 @@ const (
 	shutdownDeadline = 5 * time.Second
 )
 
+// The socket side of a bridge binding, as variables so that a test can stand in for the
+// kernel where there is no SO_BINDTODEVICE.
+var (
+	bindDevice    = bindToDevice
+	socketIfIndex = boundIfIndex
+	// deviceIndices snapshots every interface name -> ifindex in a single net.Interfaces call
+	// (one Linux RTM_GETLINK dump) so Apply checks N bridges in O(N) instead of O(N^2).
+	deviceIndices = func() (map[string]int, error) {
+		ifs, err := net.Interfaces()
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]int, len(ifs))
+		for _, ifi := range ifs {
+			if ifi.Name != "" {
+				if _, exists := out[ifi.Name]; !exists {
+					out[ifi.Name] = ifi.Index
+				}
+			}
+		}
+		return out, nil
+	}
+)
+
+// maxPooledInflight bounds the forward pool that grows with the number of networks: each
+// forward holds a socket and a goroutine, and the host resolvers see them all.
+const maxPooledInflight = 2048
+
+// tcpWriteTimeout bounds one answer written to a TCP client; a variable only for tests.
+var tcpWriteTimeout = 2 * time.Second
+
 // SearchDomain sends libc/c-ares lookups to the agent before Docker can answer
 // a retired proxy's network alias with its 600-second TTL.
 const SearchDomain = "agent.berth.internal"
@@ -54,7 +85,12 @@ type Config struct {
 	Port           int             // default 53
 	Upstreams      func() []string // host:port resolvers for other names; nil/empty: SERVFAIL
 	ForwardTimeout time.Duration   // per upstream attempt, default 2s
-	MaxInflight    int             // concurrent forwards, default 512; beyond: SERVFAIL at once
+	// MaxInflight is the concurrent forwards, beyond which a query gets SERVFAIL at once. Unset
+	// (the default), the limit is 512 or MaxInflightPerNetwork per applied network if that is
+	// more, up to 2048: a listener knows its network, not the organization that owns it, so a
+	// share per organization is not possible and every network instead keeps its own slots
+	// whatever the others do. Set, it is a fixed limit.
+	MaxInflight int
 	// MaxInflightPerNetwork bounds one environment's concurrent forwards (default 64), so one
 	// tenant flooding its gateway cannot use up the shared pool.
 	MaxInflightPerNetwork int
@@ -64,9 +100,13 @@ type Config struct {
 
 // Server serves the VIP names of every applied network on its gateways.
 type Server struct {
-	cfg       Config
-	log       *slog.Logger
-	inflight  chan struct{}
+	cfg Config
+	log *slog.Logger
+	// active forwards and their limit (see Config.MaxInflight); poolGrows: the limit follows the
+	// number of networks.
+	active    atomic.Int64
+	limit     atomic.Int64
+	poolGrows bool
 	udpClient *dns.Client
 	tcpClient *dns.Client
 
@@ -102,7 +142,8 @@ func New(cfg Config) *Server {
 	if cfg.ForwardTimeout <= 0 {
 		cfg.ForwardTimeout = defaultTimeout
 	}
-	if cfg.MaxInflight <= 0 {
+	poolGrows := cfg.MaxInflight <= 0
+	if poolGrows {
 		cfg.MaxInflight = defaultInflight
 	}
 	if cfg.MaxInflightPerNetwork <= 0 {
@@ -116,15 +157,25 @@ func New(cfg Config) *Server {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{
+	s := &Server{
 		cfg:       cfg,
 		log:       log.With("component", "vipdns"),
-		inflight:  make(chan struct{}, cfg.MaxInflight),
+		poolGrows: poolGrows,
 		udpClient: &dns.Client{Net: "udp", Timeout: cfg.ForwardTimeout, UDPSize: udpBufSize},
 		tcpClient: &dns.Client{Net: "tcp", Timeout: cfg.ForwardTimeout},
 		ctx:       ctx,
 		cancel:    cancel,
 		listeners: map[netip.AddrPort]*listener{},
+	}
+	s.limit.Store(int64(cfg.MaxInflight))
+	return s
+}
+
+// sizePoolLocked sets the forward limit for the applied networks, so that one network using
+// all of its own slots never leaves another without any.
+func (s *Server) sizePoolLocked(networks int) {
+	if s.poolGrows {
+		s.limit.Store(int64(min(maxPooledInflight, max(s.cfg.MaxInflight, networks*s.cfg.MaxInflightPerNetwork))))
 	}
 }
 
@@ -175,11 +226,13 @@ func (s *Server) Apply(nets map[string]Network) error {
 			delete(s.listeners, ap)
 		}
 	}
+	var ifaces ifIndexSnapshot // lazy single net.Interfaces snapshot per Apply pass
 	for ap, w := range wanted {
 		if l, ok := s.listeners[ap]; ok {
-			if l.device != w.device {
-				// Restored from a process that did not bind (or the bridge name changed):
-				// rebinding in place keeps the sockets and their queued queries.
+			if l.device != w.device || l.movedTo(w.device, &ifaces) {
+				// Restored from a process that did not bind, the bridge name changed, or the
+				// bridge was recreated: rebinding in place keeps the sockets and their queued
+				// queries.
 				if err := l.bind(w.device); err != nil {
 					errs = append(errs, fmt.Errorf("vipdns: bind %s to %q (network %q): %w", ap, w.device, w.network, err))
 				}
@@ -216,6 +269,7 @@ func (s *Server) Apply(nets map[string]Network) error {
 	if slotsChanged {
 		s.publishNetSlotsLocked()
 	}
+	s.sizePoolLocked(len(nets))
 	s.mu.Unlock()
 
 	for _, l := range stale {
@@ -270,7 +324,7 @@ func (s *Server) open(ap netip.AddrPort, device, network string, names map[strin
 		if device == "" {
 			return nil
 		}
-		return bindToDevice(c, device)
+		return bindDevice(c, device)
 	}}
 	pc, err := lc.ListenPacket(context.Background(), "udp4", addr)
 	if err != nil {
@@ -286,6 +340,51 @@ func (s *Server) open(ap netip.AddrPort, device, network string, names map[strin
 	return l, nil
 }
 
+// ifIndexSnapshot loads the host's interface table at most once per Apply pass.
+type ifIndexSnapshot struct {
+	loaded bool
+	byName map[string]int
+}
+
+func (snap *ifIndexSnapshot) lookup(device string) (int, bool) {
+	if !snap.loaded {
+		snap.loaded = true
+		if byName, err := deviceIndices(); err == nil {
+			snap.byName = byName
+		}
+	}
+	idx, ok := snap.byName[device]
+	return idx, ok
+}
+
+// movedTo reports whether l's sockets are bound to something other than the interface device
+// has now. A bridge removed and recreated under the same name (the engine names it after the
+// network) gets a new index, and a socket still bound to the old one never sees a packet again.
+// A socket whose binding cannot be read counts as moved: binding again is harmless.
+func (l *listener) movedTo(device string, snap *ifIndexSnapshot) bool {
+	if device == "" {
+		return false
+	}
+	want, ok := snap.lookup(device)
+	if !ok {
+		return false // no such bridge now; the reconcile that sees it come back binds
+	}
+	for _, c := range []any{l.pc, l.tl} {
+		sc, ok := c.(syscall.Conn)
+		if !ok {
+			return false
+		}
+		raw, err := sc.SyscallConn()
+		if err != nil {
+			return false
+		}
+		if got, err := socketIfIndex(raw); err != nil || got != want {
+			return true
+		}
+	}
+	return false
+}
+
 // bind sets SO_BINDTODEVICE on both sockets of l.
 func (l *listener) bind(device string) error {
 	for _, c := range []any{l.pc, l.tl} {
@@ -297,7 +396,7 @@ func (l *listener) bind(device string) error {
 		if err != nil {
 			return err
 		}
-		if err := bindToDevice(raw, device); err != nil {
+		if err := bindDevice(raw, device); err != nil {
 			return err
 		}
 	}
@@ -481,13 +580,12 @@ func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
 		s.log.Debug("dns forward limit of the network reached", "network", network)
 		return servfail(req)
 	}
-	select {
-	case s.inflight <- struct{}{}:
-		defer func() { <-s.inflight }()
-	default:
+	if s.active.Add(1) > s.limit.Load() {
+		s.active.Add(-1)
 		s.log.Debug("dns forward limit reached")
 		return servfail(req)
 	}
+	defer s.active.Add(-1)
 	var upstreams []string
 	if s.cfg.Upstreams != nil {
 		upstreams = s.cfg.Upstreams()
@@ -586,8 +684,10 @@ func (l *limitListener) Accept() (net.Conn, error) {
 	}
 }
 
-// limitConn releases its slot on Close and never lets a read deadline extend past
-// the per-connection limit, which the dns server would otherwise renew per query.
+// limitConn releases its slot on Close and never lets a read or write deadline extend past
+// the per-connection limit, which the dns server would otherwise renew per query. The server
+// sets no write deadline of its own, so a client that sends queries and never reads the
+// answers would block the handler in Write, out of reach of the read deadline, and keep the slot.
 type limitConn struct {
 	net.Conn
 	once     sync.Once
@@ -610,11 +710,27 @@ func (c *limitConn) clamp(t time.Time) time.Time {
 
 func (c *limitConn) SetReadDeadline(t time.Time) error { return c.Conn.SetReadDeadline(c.clamp(t)) }
 
+func (c *limitConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(c.clamp(t)) }
+
 func (c *limitConn) SetDeadline(t time.Time) error {
-	if err := c.Conn.SetWriteDeadline(t); err != nil {
+	if err := c.SetWriteDeadline(t); err != nil {
 		return err
 	}
 	return c.SetReadDeadline(t)
+}
+
+// Write gives one answer tcpWriteTimeout to leave. A failed write may have left half a message
+// on the stream and the server would only try the next query, so the connection ends there.
+func (c *limitConn) Write(p []byte) (int, error) {
+	err := c.SetWriteDeadline(time.Now().Add(tcpWriteTimeout))
+	n := 0
+	if err == nil {
+		n, err = c.Conn.Write(p)
+	}
+	if err != nil {
+		_ = c.Close()
+	}
+	return n, err
 }
 
 // hostPort53 formats a resolver address for forwarding.

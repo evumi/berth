@@ -17,7 +17,7 @@ func (f fakeReadiness) ReadyNodes(serviceID string) []string { return f[serviceI
 // the database's own node, as before. A failed or unconfirmed ingress never produces a record.
 func TestDBRecordsWantedMultiIngress(t *testing.T) {
 	e := newTestEnv(t, 3)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	svc, _ := platformProxySetup(t, e, "org11", "kappa", "svc_pg11", "mydb11", "postgres")
 	setNodeIPs(t, e, map[string]string{"node1": "203.0.113.41", "node2": "203.0.113.42", "node3": "203.0.113.43"})

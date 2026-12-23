@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -26,6 +27,12 @@ import (
 const maxOutput = 512 << 10
 const limit = 50
 
+// redisElementCost is charged per reply element: a stream of one-character fields costs about
+// 200 bytes per field once decoded and re-encoded, far more than its payload.
+const redisElementCost = 128
+
+const browseTooLargeMsg = "result exceeds 512 KiB; select a smaller table or key"
+
 type Result struct {
 	Columns []string   `json:"columns"`
 	Rows    [][]string `json:"rows"`
@@ -35,7 +42,16 @@ type Result struct {
 }
 type Runner struct {
 	Docker *client.Client
+	// api replaces Docker for command execution in tests.
+	api    docker.ExecClient
 	active sync.Map
+}
+
+func (r *Runner) execAPI() docker.ExecClient {
+	if r.api != nil {
+		return r.api
+	}
+	return r.Docker
 }
 
 func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentpb.DatabaseBrowseResult, error) {
@@ -80,6 +96,9 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	if ctx.Err() != nil {
 		return nil, errors.New("database browsing timed out after 10 seconds")
 	}
+	if errors.Is(err, valkey.ErrTooLarge) {
+		return nil, errors.New(browseTooLargeMsg)
+	}
 	if err != nil {
 		return nil, errors.New("database browsing failed; check engine availability and permissions")
 	}
@@ -93,7 +112,7 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	}
 	raw, err := json.Marshal(out)
 	if err != nil || len(raw) > maxOutput {
-		return nil, errors.New("result exceeds 512 KiB; select a smaller table or key")
+		return nil, errors.New(browseTooLargeMsg)
 	}
 	return &agentpb.DatabaseBrowseResult{Json: raw}, nil
 }
@@ -176,11 +195,11 @@ func (r *Runner) exec(ctx context.Context, id string, argv, env []string) ([]byt
 	// Docker disconnect does not terminate exec processes. The in-container watchdog
 	// bounds the client even if the agent disconnects; missing timeout fails closed.
 	argv = append([]string{"timeout", "-s", "KILL", "8"}, argv...)
-	ex, err := r.Docker.ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: env, AttachStdout: true, AttachStderr: true})
+	ex, err := r.execAPI().ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: env, AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
-	att, err := r.Docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	att, err := r.execAPI().ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
 	}
@@ -191,13 +210,18 @@ func (r *Runner) exec(ctx context.Context, id string, argv, env []string) ([]byt
 	if _, err = stdcopy.StdCopy(&out, &stderr, att.Reader); err != nil {
 		return nil, errors.New("database output interrupted or too large")
 	}
-	state, err := r.Docker.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
-	if err != nil || state.ExitCode != 0 {
+	// The engine records the exit code a moment after it closes the output.
+	if code, err := docker.ExecExit(ctx, r.execAPI(), ex.ID); err != nil || code != 0 {
 		return nil, errors.New("database query failed")
 	}
 	return out.Bytes(), nil
 }
 func csvResult(raw []byte, delimiter rune) (*Result, error) {
+	probe := csv.NewReader(bytes.NewReader(raw))
+	probe.Comma = delimiter
+	if first, err := probe.Read(); err == nil && len(first) == 1 {
+		raw = quoteBlankLines(raw)
+	}
 	r := csv.NewReader(bytes.NewReader(raw))
 	r.Comma = delimiter
 	rows, err := r.ReadAll()
@@ -210,6 +234,26 @@ func csvResult(raw []byte, delimiter rune) (*Result, error) {
 		out.Rows = rows[1:]
 	}
 	return out, nil
+}
+
+// quoteBlankLines turns each empty record of a one-column CSV into "". The reader skips
+// blank lines, which would drop every NULL and empty value; with several columns an
+// empty record cannot occur, so only this case needs it.
+func quoteBlankLines(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inQuote, lineStart := false, true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inQuote && lineStart && (c == '\n' || (c == '\r' && i+1 < len(raw) && raw[i+1] == '\n')) {
+			out = append(out, '"', '"')
+		}
+		if c == '"' {
+			inQuote = !inQuote
+		}
+		lineStart = !inQuote && c == '\n'
+		out = append(out, c)
+	}
+	return out
 }
 func tsvResult(raw []byte) (*Result, error) {
 	out := &Result{Columns: []string{}, Rows: [][]string{}}
@@ -282,7 +326,7 @@ func (r *Runner) redis(ctx context.Context, q *agentpb.DatabaseBrowse, c contain
 		for _, s := range args {
 			c.Args = append(c.Args, []byte(s))
 		}
-		res, e := valkey.Run(ctx, addr, "", env["REDIS_PASSWORD"], []*agentpb.ValkeyCommand{c})
+		res, e := valkey.RunCounted(ctx, addr, "", env["REDIS_PASSWORD"], []*agentpb.ValkeyCommand{c}, redisElementCost)
 		if e != nil {
 			return nil, e
 		}

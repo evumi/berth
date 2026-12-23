@@ -12,8 +12,7 @@ import (
 )
 
 func (s *systemStore) PruneEdgeTraffic(ctx context.Context, before time.Time) error {
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM edge_traffic_hourly WHERE hour_unix < ?`, before.UTC().Unix())
-	return mapErr(err, "prune edge traffic")
+	return mapErr(s.pruneInChunks(ctx, pruneEdgeTraffic, before.UTC().Unix()), "prune edge traffic")
 }
 
 func (s *orgStore) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTrafficBucket) error {

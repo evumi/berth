@@ -4,9 +4,12 @@ import { serviceOtelActive } from '@/lib/otel'
 import { useOrgVariablesText } from '@/i18n/org-variables'
 import { useEdgeOverviewText } from '@/i18n/edge-overview'
 import { useCloudComputeText } from '@/i18n/cloud-compute'
-import { RouteSkeleton } from './page-skeleton'
+import { PageSkeleton, containerCls } from './page-skeleton'
+import { LangToggle, ThemeToggle, ctlCls } from './prefs-toggles'
+import { HeroLayout } from './hero-layout'
+import { useEffectiveProjectRole, useMe, useOrgMembership } from './session'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
-import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Dialog as D } from 'radix-ui'
 import {
   Activity,
@@ -26,9 +29,7 @@ import {
   Clock,
   Cloud,
   Database,
-  GitBranch,
   GitPullRequest,
-  ArrowUpRight,
   HardDrive,
   ListOrdered,
   PanelLeftClose,
@@ -71,7 +72,7 @@ import {
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { normalizeRole, ownVolumes, type Me, type OrgMembership, type ProjectRole, type Role } from '@/lib/types'
+import { normalizeRole, ownVolumes } from '@/lib/types'
 import {
   can,
   canAccessSandboxes,
@@ -98,7 +99,7 @@ import { SIDEBAR_COLLAPSED_KEY, setSidebarRootAttr } from '@/lib/sidebar'
 import { LANG_META, SUPPORTED_LANGS, setLang, useLang, useT, errorText, type Lang } from '@/i18n'
 import { Lockup, Logo, PageTitleSlotProvider } from './common'
 import { Button } from './ui/button'
-import { Kbd, StatusPill } from './ui/badge'
+import { Kbd } from './ui/badge'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Field, Input } from './ui/input'
 import {
@@ -111,7 +112,7 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from './ui/menu'
-import { Skeleton, toast } from './ui/feedback'
+import { Skeleton } from './ui/feedback'
 import { useWorkerText } from './worker/text'
 import { useDocsText } from '@/i18n/docs'
 import { useCliAuthText } from '@/i18n/cli-auth'
@@ -120,33 +121,8 @@ import { useCIText } from '@/i18n/ci'
 import { formatDemoHours, useDemoText } from '@/i18n/demo'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
-export function useMe(): Me {
-  const { data } = useSuspenseQuery(q.me())
-  if (!data) throw new Error('not signed in')
-  return data
-}
-
-export function useOrgMembership(org: string): OrgMembership | undefined {
-  const me = useMe()
-  return me.orgs.find((m) => m.org.id === org)
-}
-
-export function useOrgFeatureFlags(org: string): readonly string[] {
-  return useOrgMembership(org)?.feature_flags ?? []
-}
-
-export function useHasOrgFeatureFlag(org: string, key: string): boolean {
-  return useOrgFeatureFlags(org).includes(key)
-}
-
-export function useOrgRole(org: string): Role {
-  return normalizeRole(useOrgMembership(org)?.role)
-}
-
-export function useEffectiveProjectRole(org: string, project: string): Role | ProjectRole {
-  return effectiveProjectRoleFor(useOrgMembership(org), project)
-}
-
+// Re-exported for the console's pages, which import them together with the role checks.
+export { useEffectiveProjectRole, useHasOrgFeatureFlag, useMe, useOrgFeatureFlags, useOrgMembership, useOrgRole } from './session'
 export {
   can,
   canAccessSandboxes,
@@ -164,9 +140,6 @@ export {
   effectiveProjectRoleFor,
   shouldQueryReleasePolicy,
 }
-
-/** Pages use the available width up to 1600 px; reading sections may constrain further. */
-export const containerCls = 'mx-auto w-full max-w-[1600px] min-w-0 px-4 sm:px-6'
 
 function NewOrgDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const t = useT()
@@ -269,55 +242,6 @@ function useScope(org: string) {
   const svc = useQuery({ ...q.service(org, service ?? ''), enabled: !!service })
   const project = params.project ?? pathProject ?? svc.data?.project_id
   return { project, service }
-}
-
-const themeIcon: Record<ThemePref, LucideIcon> = { light: Sun, dark: Moon, system: Monitor }
-const ctlCls =
-  'grid size-8 shrink-0 place-items-center rounded-full border border-border-light bg-surface text-subtitle shadow-xs transition-colors hover:bg-fill-weak hover:text-title [&_svg]:size-4'
-
-export function ThemeToggle({ className }: { className?: string }) {
-  const t = useT()
-  const theme = useTheme()
-  const ThemeIcon = themeIcon[theme]
-  return (
-    <button
-      type="button"
-      aria-label={t.common.theme}
-      title={`${t.common.theme}: ${theme === 'light' ? t.common.themeLight : theme === 'dark' ? t.common.themeDark : t.common.themeSystem}`}
-      onClick={() => setTheme(theme === 'dark' ? 'light' : theme === 'light' ? 'system' : 'dark')}
-      className={cn(ctlCls, className)}
-    >
-      <ThemeIcon strokeWidth={1.8} />
-    </button>
-  )
-}
-
-export function LangToggle({ className }: { className?: string }) {
-  const t = useT()
-  const lang = useLang()
-  return (
-    <Menu>
-      <MenuTrigger asChild>
-        <button
-          type="button"
-          aria-label={t.common.languageLabel}
-          title={`${t.common.languageLabel}: ${LANG_META[lang].label}`}
-          className={cn(ctlCls, className)}
-        >
-          <Languages strokeWidth={1.8} />
-        </button>
-      </MenuTrigger>
-      <MenuContent align="end" className="min-w-40">
-        <MenuRadioGroup value={lang} onValueChange={(v) => setLang(v as Lang)}>
-          {SUPPORTED_LANGS.map((l) => (
-            <MenuRadioItem key={l} value={l}>
-              {LANG_META[l].label}
-            </MenuRadioItem>
-          ))}
-        </MenuRadioGroup>
-      </MenuContent>
-    </Menu>
-  )
 }
 
 function Avatar({ name, className }: { name: string; className?: string }) {
@@ -1344,181 +1268,6 @@ export function AppShell({ org, children }: { org: string; children: React.React
   )
 }
 
-export function FullPageSkeleton() {
-  // The prerendered skeleton follows the persisted rail through sidebarBootScript's root attribute.
-  return <div className="app-shell shell-skeleton" aria-busy="true">
-    <aside className="app-sidebar" aria-hidden>
-      <div className="sidebar-brand"><Logo className="size-7 opacity-40" /><Skeleton className="scope-label h-4 w-20" /></div>
-      {/* Same boxes as the real switcher (48px, mb-4) and nav rows (40px, 4px apart). */}
-      <div className="sidebar-context mb-4"><Skeleton className="h-12 w-full rounded-xl" /></div>
-      <div className="sidebar-navigation flex flex-col gap-1">{[0, 1, 2, 3, 4].map((i) => (
-        <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded" /><Skeleton className="scope-label h-3.5 w-24" /></div>
-      ))}</div>
-    </aside>
-    <div className="app-sheet">
-      <div className="app-header flex h-16 items-center justify-between gap-3 px-5"><Skeleton className="h-4 w-32" /><Skeleton className="size-8 rounded-full" /></div>
-      <div className={cn(containerCls, 'app-content pt-8')}><PageSkeleton immediate /></div>
-    </div>
-  </div>
-}
-
-/** Sign-in and first-run setup while the route loads: the same split shell, the form sketched. */
-export function AuthSkeleton() {
-  return <AuthShell busy>
-    <Skeleton className="h-8 w-48" />
-    <Skeleton className="mt-3 h-4 w-60 max-w-full" />
-    <Skeleton className="mt-8 h-10 w-full" />
-    <Skeleton className="mt-4 h-10 w-full" />
-    <Skeleton className="mt-6 h-11 w-full" />
-  </AuthShell>
-}
-
-export function PageSkeleton({ immediate }: { immediate?: boolean } = {}) {
-  return <RouteSkeleton immediate={immediate} />
-}
-
-const artTimes = ['0:01', '0:38', '0:06', '0:01']
-
-/** The showcase beside the form: one deployment going live and a preview on the side. Wide screens only. */
-function AuthArt() {
-  const t = useT()
-  return (
-    <aside aria-hidden className="auth-art m-3 ml-0 hidden flex-col lg:flex">
-      <div className="relative flex flex-1 items-center justify-center px-10 pt-16 xl:px-16">
-        <div className="relative w-full max-w-[440px]">
-          <div className="auth-card rounded-2xl p-5">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-sm font-medium text-subtitle">{t.auth.artDeploy}</span>
-              <StatusPill tone="live">{t.status.live}</StatusPill>
-            </div>
-            <div className="mt-3 flex min-w-0 items-center gap-2 font-mono text-[13px] text-title">
-              <GitBranch className="size-3.5 shrink-0 text-description" />
-              <span>main</span>
-              <span className="text-description">·</span>
-              <span className="text-description">a3f9c21</span>
-              <span className="truncate font-sans text-subtitle">feat: new checkout</span>
-            </div>
-            <ol className="mt-4 flex flex-col gap-2.5 border-t border-border-light pt-4">
-              {t.auth.artSteps.map((step, i) => (
-                <li key={step} className="flex items-center gap-2.5 text-sm text-title">
-                  <span className="grid size-4 shrink-0 place-items-center rounded-full bg-success text-white">
-                    <Check className="size-2.5" strokeWidth={3} />
-                  </span>
-                  <span className="flex-1 truncate">{step}</span>
-                  <span className="font-mono text-xs text-description">{artTimes[i]}</span>
-                </li>
-              ))}
-            </ol>
-            <div className="mt-4 flex items-center gap-2 rounded-lg bg-fill-weak px-3 py-2 font-mono text-[13px] text-title">
-              <Globe className="size-3.5 shrink-0 text-description" />
-              <span className="flex-1 truncate">app.example.com</span>
-              <ArrowUpRight className="size-3.5 shrink-0 text-description" />
-            </div>
-          </div>
-          <div className="auth-card absolute -right-6 -top-14 w-[248px] rotate-[2deg] rounded-xl px-4 py-3 xl:-right-12">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-xs font-medium text-subtitle">
-                <GitPullRequest className="size-3.5" />
-                {t.auth.artPreview} · #128
-              </span>
-              <StatusPill tone="building">{t.status.building}</StatusPill>
-            </div>
-            <div className="mt-1.5 truncate font-mono text-xs text-description">pr-128.preview.example.com</div>
-          </div>
-        </div>
-      </div>
-      <div className="px-10 pb-12 pt-10 xl:px-16">
-        <p className="max-w-[520px] text-balance text-[32px]/[40px] font-medium tracking-[-0.02em] text-title">{t.auth.artHeadline}</p>
-        <p className="mt-3 max-w-[480px] text-pretty font-desc text-base text-subtitle">{t.auth.artLede}</p>
-      </div>
-    </aside>
-  )
-}
-
-function AuthShell({ children, wide, busy }: { children: React.ReactNode; wide?: boolean; busy?: boolean }) {
-  const t = useT()
-  return (
-    <div className="grid min-h-dvh bg-bg lg:grid-cols-[minmax(0,1fr)_clamp(480px,54%,960px)]" aria-busy={busy || undefined}>
-      <div className="flex min-h-dvh min-w-0 flex-col">
-        <div className="flex h-16 shrink-0 items-center justify-between gap-3 px-5 sm:px-8 lg:h-[76px] lg:px-12">
-          {/* Signed out, "/" is the public landing page. */}
-          <Link to="/" className="-mx-1 flex min-h-11 items-center rounded-sm px-1 hover:opacity-80">
-            <Lockup />
-          </Link>
-          <div className="flex items-center gap-2">
-            <LangToggle />
-            <ThemeToggle />
-          </div>
-        </div>
-        <main className="flex flex-1 flex-col px-5 pb-10 pt-4 sm:items-center sm:justify-center sm:px-8 lg:px-12">
-          <div className={cn('w-full', !busy && 'animate-reveal', wide ? 'max-w-[520px]' : 'max-w-[380px]')}>{children}</div>
-        </main>
-        <p className="px-5 pb-6 font-desc text-xs text-description sm:px-8 lg:px-12">{t.app.tagline}</p>
-      </div>
-      <AuthArt />
-    </div>
-  )
-}
-
-/**
- * Sign-in, registration and first-run setup: the form flat on the left with no card around it,
- * a deployment showcase on the right (wide screens). `wide` for forms with lists (the CLI consent page).
- */
-export function AuthLayout({ children, wide }: { children: React.ReactNode; wide?: boolean }) {
-  return <AuthShell wide={wide}>{children}</AuthShell>
-}
-
-/** "What happens next" steps (setup) and the divider label above them. */
-export function Steps({ title, steps }: { title: string; steps: { title: string; body: string }[] }) {
-  return (
-    <>
-      <div className="mb-4 mt-7 flex items-center gap-3 font-desc text-xs text-description before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">
-        {title}
-      </div>
-      <ol className="flex flex-col gap-3">
-        {steps.map((s, i) => (
-          <li key={i} className="grid grid-cols-[24px_minmax(0,1fr)] gap-2.5 font-desc text-base text-description">
-            <span className="grid size-6 place-items-center rounded-full bg-fill font-sans text-xs font-medium text-subtitle">
-              {i + 1}
-            </span>
-            <div>
-              <b className="block font-sans font-medium text-title">{s.title}</b>
-              {s.body}
-            </div>
-          </li>
-        ))}
-      </ol>
-    </>
-  )
-}
-
-/** A centered card: 404, errors, the no-team screen. */
-export function HeroLayout({ children, below }: { children: React.ReactNode; below?: React.ReactNode }) {
-  return (
-    <div className="relative isolate flex min-h-dvh flex-col overflow-hidden bg-bg">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[520px] bg-[radial-gradient(60%_70%_at_50%_0%,var(--bg-medium),transparent_75%)]"
-      />
-      <header className="flex h-16 shrink-0 items-center justify-between gap-3 px-4 sm:px-6">
-        <Link to="/" className="rounded-xs" aria-label="Berth">
-          <Lockup />
-        </Link>
-        <div className="flex items-center gap-2">
-          <LangToggle />
-          <ThemeToggle />
-        </div>
-      </header>
-      <main className="flex flex-1 flex-col items-center px-4 pb-8 pt-6 sm:justify-center sm:pb-16 sm:pt-0">
-        <section className="flex w-full max-w-[440px] animate-reveal flex-col items-center rounded-2xl border border-border-light bg-surface px-5 py-7 text-center shadow-hero sm:p-9">
-          {children}
-        </section>
-        {below && <div className="mt-5 max-w-[520px] text-center font-desc text-xs text-description">{below}</div>}
-      </main>
-    </div>
-  )
-}
-
 export function NoOrgScreen() {
   const t = useT()
   const [open, setOpen] = React.useState(true)
@@ -1536,8 +1285,4 @@ export function NoOrgScreen() {
       <NewOrgDialog open={open} onOpenChange={setOpen} />
     </HeroLayout>
   )
-}
-
-export function toastError(t: ReturnType<typeof useT>, e: unknown) {
-  toast(errorText(t, e), 'danger')
 }

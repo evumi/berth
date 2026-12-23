@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,8 @@ const (
 	defaultNormalRatio          = 0.1
 	maxEventClockFuture         = 5 * time.Minute
 	maxEventClockPast           = 90 * 24 * time.Hour
+	// Without a memory limit to take a share of.
+	defaultRetainedTraceBytes = 32 << 20
 )
 
 type redKey struct {
@@ -65,7 +68,8 @@ type retainedTrace struct {
 	isError   bool
 	isSlow    bool
 	prio      int // 0=normal, 1=slow, 2=error
-	approxSz  int
+	approxSz  int // size on the uplink, for Drain
+	heapSz    int // size in memory, for the retention budget
 	updatedAt int64
 	prev      *retainedTrace // toward head (newer)
 	next      *retainedTrace // toward tail (older)
@@ -87,9 +91,13 @@ type aggregator struct {
 	redSvcCount map[redSvcBucket]int
 	traces      map[traceKey]*retainedTrace
 	// 3-tier intrusive doubly-linked lists (head=newest, tail=oldest) for O(1) priority eviction and O(N) Drain.
-	traceHead [3]*retainedTrace
-	traceTail [3]*retainedTrace
-	svcLive   map[string]*svcLiveness
+	traceHead           [3]*retainedTrace
+	traceTail           [3]*retainedTrace
+	retainedBytesByPrio [3]int
+	svcLive             map[string]*svcLiveness
+	// retainedBytes is the heap held by linked traces; maxRetainedBytes bounds it.
+	retainedBytes    int
+	maxRetainedBytes int
 
 	dropped atomic.Uint64
 }
@@ -102,7 +110,17 @@ func newAggregator(now func() time.Time) *aggregator {
 		redSvcCount: map[redSvcBucket]int{},
 		traces:      map[traceKey]*retainedTrace{},
 		svcLive:     map[string]*svcLiveness{},
+
+		maxRetainedBytes: retainedTraceBudget(debug.SetMemoryLimit(-1)),
 	}
+}
+
+// retainedTraceBudget leaves most of the process's memory to ingest and egress.
+func retainedTraceBudget(memoryLimit int64) int {
+	if memoryLimit <= 0 || memoryLimit == math.MaxInt64 {
+		return defaultRetainedTraceBytes
+	}
+	return int(memoryLimit / 4)
 }
 
 func (a *aggregator) Dropped() uint64 {
@@ -343,6 +361,8 @@ func (a *aggregator) linkTraceFrontLocked(rt *retainedTrace, prio int) {
 		a.traceTail[prio] = rt
 	}
 	a.traceHead[prio] = rt
+	a.retainedBytes += rt.heapSz
+	a.retainedBytesByPrio[prio] += rt.heapSz
 }
 
 func (a *aggregator) unlinkTraceLocked(rt *retainedTrace) {
@@ -359,6 +379,27 @@ func (a *aggregator) unlinkTraceLocked(rt *retainedTrace) {
 	}
 	rt.prev = nil
 	rt.next = nil
+	a.retainedBytes -= rt.heapSz
+	a.retainedBytesByPrio[p] -= rt.heapSz
+}
+
+// protectedBytesLocked returns the total heap held by traces strictly higher priority than prio,
+// which an incoming trace of priority prio is not permitted to evict.
+func (a *aggregator) protectedBytesLocked(prio int) int {
+	total := 0
+	for p := prio + 1; p < len(a.retainedBytesByPrio); p++ {
+		total += a.retainedBytesByPrio[p]
+	}
+	return total
+}
+
+func (a *aggregator) hasEvictableTraceLocked(prio int) bool {
+	for p := 0; p <= prio; p++ {
+		if a.traceTail[p] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []parsedSpan, slowThresholdUS int64, normalRatio float64) {
@@ -440,88 +481,102 @@ func (a *aggregator) retainTraceAt(id verifiedIdentity, traceID string, spans []
 	root := spans[chosenRoot]
 
 	if existing != nil {
-		// Merge spans into existing retained trace (deduplicating by span_id).
+		// Merge spans into a candidate bundle so an oversized growth is rejected before
+		// mutating the retained trace or evicting lower-priority traces.
 		merged, addedSpans, addedErrors := mergeSpanWires(existing.bundle.Spans, spans, id)
-		existing.bundle.SpanCount += addedSpans
-		existing.bundle.ErrorSpanCount += addedErrors
-		prevEndNS := existing.bundle.StartedAtNS + existing.bundle.DurationUS*1000
-		if existing.bundle.StartedAtNS == 0 || minStart < existing.bundle.StartedAtNS {
-			existing.bundle.StartedAtNS = minStart
+		nextBundle := existing.bundle
+		nextBundle.SpanCount += addedSpans
+		nextBundle.ErrorSpanCount += addedErrors
+		prevEndNS := nextBundle.StartedAtNS + nextBundle.DurationUS*1000
+		if nextBundle.StartedAtNS == 0 || minStart < nextBundle.StartedAtNS {
+			nextBundle.StartedAtNS = minStart
 		}
 		newEndNS := max(prevEndNS, maxEnd)
-		if newEndNS > existing.bundle.StartedAtNS {
-			existing.bundle.DurationUS = (newEndNS - existing.bundle.StartedAtNS) / 1000
+		if newEndNS > nextBundle.StartedAtNS {
+			nextBundle.DurationUS = (newEndNS - nextBundle.StartedAtNS) / 1000
 		}
+		nextIsError := existing.isError
 		if anyError || anyException {
-			existing.isError = true
+			nextIsError = true
 			if anyError {
-				existing.bundle.Status = "error"
+				nextBundle.Status = "error"
 			}
-			if existing.bundle.ErrorType == "" {
-				existing.bundle.ErrorType = errType
+			if nextBundle.ErrorType == "" {
+				nextBundle.ErrorType = errType
 			}
-			if existing.bundle.ErrorMessage == "" {
-				existing.bundle.ErrorMessage = errMsg
+			if nextBundle.ErrorMessage == "" {
+				nextBundle.ErrorMessage = errMsg
 			}
 		}
-		if existing.bundle.DurationUS >= slowThresholdUS {
-			existing.isSlow = true
+		nextIsSlow := existing.isSlow || nextBundle.DurationUS >= slowThresholdUS
+		if nextBundle.RequestID == "" && reqID != "" {
+			nextBundle.RequestID = reqID
 		}
-		if existing.bundle.RequestID == "" && reqID != "" {
-			existing.bundle.RequestID = reqID
-		}
-		if existing.bundle.HTTPRoute == "" {
+		if nextBundle.HTTPRoute == "" {
 			for i := range spans {
 				if spans[i].httpRoute != "" {
-					existing.bundle.HTTPRoute = spans[i].httpRoute
+					nextBundle.HTTPRoute = spans[i].httpRoute
 					break
 				}
 			}
 		}
 		if rootIdx >= 0 {
-			existing.bundle.RootSpanName = root.name
-			existing.bundle.RootKind = root.kind
+			nextBundle.RootSpanName = root.name
+			nextBundle.RootKind = root.kind
 			if id.ProjectID != "" {
-				existing.bundle.ProjectID = id.ProjectID
+				nextBundle.ProjectID = id.ProjectID
 			}
 			if id.ServiceID != "" {
-				existing.bundle.ServiceID = id.ServiceID
+				nextBundle.ServiceID = id.ServiceID
 			}
 			if root.serviceName != "" {
-				existing.bundle.ServiceName = root.serviceName
+				nextBundle.ServiceName = root.serviceName
 			}
 			if id.EnvID != "" {
-				existing.bundle.EnvironmentID = id.EnvID
+				nextBundle.EnvironmentID = id.EnvID
 			}
 			if id.DeploymentID != "" {
-				existing.bundle.DeploymentID = id.DeploymentID
+				nextBundle.DeploymentID = id.DeploymentID
 			}
 			if id.InstanceID != "" {
-				existing.bundle.InstanceID = id.InstanceID
+				nextBundle.InstanceID = id.InstanceID
 			}
 			if root.httpMethod != "" {
-				existing.bundle.HTTPMethod = root.httpMethod
+				nextBundle.HTTPMethod = root.httpMethod
 			}
 			if root.httpRoute != "" {
-				existing.bundle.HTTPRoute = root.httpRoute
+				nextBundle.HTTPRoute = root.httpRoute
 			}
 			if root.httpStatus > 0 {
-				existing.bundle.HTTPStatus = root.httpStatus
+				nextBundle.HTTPStatus = root.httpStatus
 			}
 		}
-		existing.bundle.Spans = trimSpans(merged, maxSpansPerTrace)
-		existing.approxSz = estimateTraceBytes(&existing.bundle)
-		existing.updatedAt = nowNS
-		a.unlinkTraceLocked(existing)
-		a.linkTraceFrontLocked(existing, tracePriority(existing.isError, existing.isSlow))
-		return
-	}
-
-	if len(a.traces) >= maxRetainedTraces {
-		if !a.evictOneTraceLocked(anyError || anyException, isSlow) {
+		nextBundle.Spans = trimSpans(merged, maxSpansPerTrace)
+		nextHeapSz := retainedTraceBytes(&nextBundle)
+		nextPrio := tracePriority(nextIsError, nextIsSlow)
+		// Verify the grown trace can fit after evicting <= nextPrio traces before evicting any.
+		if a.protectedBytesLocked(nextPrio)+nextHeapSz > a.maxRetainedBytes {
 			a.dropped.Add(1)
 			return
 		}
+		a.unlinkTraceLocked(existing) // before its size changes
+		existing.bundle = nextBundle
+		existing.isError = nextIsError
+		existing.isSlow = nextIsSlow
+		existing.approxSz = estimateTraceBytes(&existing.bundle)
+		existing.heapSz = nextHeapSz
+		existing.updatedAt = nowNS
+		for a.retainedBytes+existing.heapSz > a.maxRetainedBytes && a.evictOneTraceLocked(existing.isError, existing.isSlow) {
+		}
+		a.linkTraceFrontLocked(existing, nextPrio)
+		return
+	}
+
+	incomingError := anyError || anyException
+	incomingPrio := tracePriority(incomingError, isSlow)
+	if len(a.traces) >= maxRetainedTraces && !a.hasEvictableTraceLocked(incomingPrio) {
+		a.dropped.Add(1)
+		return
 	}
 
 	wires, uniqueSpans, uniqueErrors := mergeSpanWires(nil, spans, id)
@@ -559,13 +614,26 @@ func (a *aggregator) retainTraceAt(id verifiedIdentity, traceID string, spans []
 	rt := &retainedTrace{
 		key:       tk,
 		bundle:    bundle,
-		isError:   anyError || anyException,
+		isError:   incomingError,
 		isSlow:    isSlow,
 		approxSz:  estimateTraceBytes(&bundle),
+		heapSz:    retainedTraceBytes(&bundle),
 		updatedAt: nowNS,
 	}
+	// Confirm the incoming trace can actually fit even after evicting all lower-or-equal
+	// priority traces so an oversized incoming trace never wipes out existing traces.
+	if a.protectedBytesLocked(incomingPrio)+rt.heapSz > a.maxRetainedBytes {
+		a.dropped.Add(1)
+		return
+	}
+	for len(a.traces) >= maxRetainedTraces || a.retainedBytes+rt.heapSz > a.maxRetainedBytes {
+		if !a.evictOneTraceLocked(rt.isError, rt.isSlow) {
+			a.dropped.Add(1)
+			return
+		}
+	}
 	a.traces[tk] = rt
-	a.linkTraceFrontLocked(rt, tracePriority(rt.isError, rt.isSlow))
+	a.linkTraceFrontLocked(rt, incomingPrio)
 }
 
 // evictOneTraceLocked makes room for a new trace in O(1) by popping the oldest normal fast
@@ -1460,6 +1528,36 @@ func estimateTraceBytes(tb *otelwire.TraceBundle) int {
 			for k, v := range ev.Attributes {
 				sz += len(k) + len(v) + 6
 			}
+		}
+	}
+	return sz
+}
+
+// retainedTraceBytes estimates the heap behind a retained trace. Unlike the uplink size it
+// counts struct, slice and map overhead, which dominates spans with many short attributes.
+func retainedTraceBytes(tb *otelwire.TraceBundle) int {
+	const (
+		traceOverhead = 1024
+		spanOverhead  = 448
+		eventOverhead = 96
+		mapOverhead   = 64
+		entryOverhead = 80
+	)
+	attrs := func(m map[string]string) int {
+		if m == nil {
+			return 0
+		}
+		n := mapOverhead
+		for k, v := range m {
+			n += entryOverhead + len(k) + len(v)
+		}
+		return n
+	}
+	sz := traceOverhead + len(tb.RootSpanName) + len(tb.HTTPRoute) + len(tb.ErrorMessage)
+	for _, s := range tb.Spans {
+		sz += spanOverhead + len(s.Name) + len(s.StatusMessage) + attrs(s.Attributes)
+		for _, ev := range s.Events {
+			sz += eventOverhead + len(ev.Name) + attrs(ev.Attributes)
 		}
 	}
 	return sz

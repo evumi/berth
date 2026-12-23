@@ -85,15 +85,34 @@ func checkDurableReplies(replies []*agentpb.ValkeyReply, nCmds, replicas int) ([
 		}
 		return nil, ErrDurabilityUnknown
 	}
+	// Publish scripts reject for quota or memory before they write. A pipeline they all
+	// rejected stored nothing; one rejected in part is uncertain and still carries the
+	// refusal, which keeps a spilling send in its cell.
+	rejected, refusal := 0, error(nil)
+	for _, r := range replies[:nCmds] {
+		if r.GetError() == "" {
+			continue
+		}
+		if err := replyErr(r); errors.Is(err, ErrFull) || errors.Is(err, ErrQuota) {
+			rejected, refusal = rejected+1, err
+		}
+	}
+	if rejected == nCmds && nCmds > 0 {
+		return nil, refusal
+	}
+	unknown := ErrDurabilityUnknown
+	if refusal != nil {
+		unknown = fmt.Errorf("%w (%w)", ErrDurabilityUnknown, refusal)
+	}
 	ack := replies[nCmds]
 	a := ack.GetArray()
 	if ack.GetError() != "" || !ack.GetIsArray() || len(a) != 2 ||
 		!a[0].GetIsInt() || a[0].GetInt() != 1 || !a[1].GetIsInt() || a[1].GetInt() < int64(replicas) {
-		return nil, ErrDurabilityUnknown
+		return nil, unknown
 	}
 	for _, r := range replies[:nCmds] {
 		if r.GetError() != "" {
-			return nil, ErrDurabilityUnknown
+			return nil, unknown
 		}
 	}
 	return replies[:nCmds], nil

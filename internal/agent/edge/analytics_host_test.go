@@ -1,9 +1,11 @@
 package edge
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -339,5 +341,33 @@ func TestAnalyticsEventSlotsArePerHost(t *testing.T) {
 	wg.Wait()
 	if code := post(host); code != http.StatusAccepted {
 		t.Fatalf("the site's beacon after its slots were freed: %d, want 202", code)
+	}
+}
+
+// The forwarding slots are shared by every site on the node: a beacon that never arrives in full
+// gives its slot back, and its connection does not wait for the rest.
+func TestAnalyticsStalledBeaconIsCutOff(t *testing.T) {
+	st := newEvumiStub(t)
+	f := analyticsFixture(t, st, "/js/script.js", http.DefaultTransport)
+	srv := httptest.NewServer(f.edge)
+	defer srv.Close()
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\n{", analyticsEventPath, host)
+	_ = c.SetReadDeadline(time.Now().Add(bodyReceiveTimeout + 5*time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("no answer after the receive timeout: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("stalled beacon: %d, want 400", resp.StatusCode)
+	}
+	f.edge.analyticsUp.emu.Lock()
+	defer f.edge.analyticsUp.emu.Unlock()
+	if n := f.edge.analyticsUp.forwarding; n != 0 {
+		t.Fatalf("%d forwarding slots still held", n)
 	}
 }

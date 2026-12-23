@@ -117,10 +117,6 @@ func (s *Scheduler) noNode(nodes []core.Node, would func(core.Node) bool) error 
 	return fmt.Errorf("%w (%s): %w", ErrNotIsolated, strings.Join(why, "; "), ErrNoNode)
 }
 
-// Excluded reports whether a node is filtered out by SetExclude (e.g. being removed); its
-// capacity is leaving, so capacity planning drops it too.
-func (s *Scheduler) Excluded(nodeID string) bool { return s.exclude != nil && s.exclude(nodeID) }
-
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
 // observations do not affect eligibility: a newly connected worker can report them later.
 // DedicatedCI nodes never accept production workloads.
@@ -180,8 +176,8 @@ func (s *Scheduler) WorkerArchs(ctx context.Context) ([]string, error) {
 }
 
 // ArchNodes returns the ids of schedulable workers that can run an image built for arch, or nil
-// when every one runs it and no restriction is needed. Cordoned workers are left out: placement
-// lets a node listed in only take work even when cordoned, and an arch list must not do that.
+// when every one runs it and no restriction is needed. Cordoned workers, and ephemeral ones under
+// NoEphemeral, are left out: placement lets a node listed in only take work all the same.
 func (s *Scheduler) ArchNodes(ctx context.Context, arch string) ([]string, error) {
 	if arch == "" {
 		return nil, nil
@@ -192,9 +188,9 @@ func (s *Scheduler) ArchNodes(ctx context.Context, arch string) ([]string, error
 	}
 	out := []string{}
 	uniform := true
-	regions := regionsOf(ctx)
+	c := ConstraintFrom(ctx)
 	for _, n := range nodes {
-		if !s.Schedulable(n) || !core.InRegions(n.Region, regions) {
+		if !s.Schedulable(n) || !core.InRegions(n.Region, c.Regions) || c.NoEphemeral && n.Ephemeral {
 			continue
 		}
 		switch {
@@ -221,9 +217,11 @@ func (s *Scheduler) Workers(ctx context.Context) ([]Candidate, error) {
 	return s.candidates(ctx, nil)
 }
 
-// candidates returns the nodes placement may use. Cordoned workers are only candidates when
-// pinned by id in only: they take no new work, but work explicitly pinned to them still lands.
-// The deployment regions of ctx apply on top of everything, pins included.
+// candidates returns the nodes placement may use. Cordoned workers, and ephemeral ones under
+// NoEphemeral, are only candidates when pinned by id in only: they take no new work, but work
+// bound to them (its volume or port is there) still lands. A caller that passes a choice of nodes
+// for new work has to leave them out itself. The deployment regions of ctx apply on top of
+// everything, pins included.
 func (s *Scheduler) candidates(ctx context.Context, only []string) ([]Candidate, error) {
 	out, _, err := s.candidatesAll(ctx, only)
 	return out, err
@@ -287,6 +285,8 @@ type BuildOpts struct {
 	AllowCordoned bool
 	// Preview requires an explicit capability from the live agent connection.
 	Preview bool
+	// InFlight is how many builds the caller already has under way on each node.
+	InFlight map[string]int
 }
 
 // PreviewBuildIsolation fails closed when the connection provider lacks the capability.
@@ -295,8 +295,8 @@ func (s *Scheduler) PreviewBuildIsolation(nodeID string) bool {
 	return ok && u.PreviewBuildIsolation(nodeID)
 }
 
-// BuildNode picks a builder first, then avoids low-disk nodes, then picks the online node with
-// the most free memory.
+// BuildNode picks a builder first, then avoids low-disk nodes, then prefers a cheaper node, then
+// one with fewer builds under way, then the one with the most free memory.
 func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, error) {
 	nodes, err := s.nodes.ListNodes(ctx)
 	if err != nil {
@@ -315,6 +315,9 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		}
 		if opts.NeedWorker && !n.Worker || !core.InRegions(n.Region, regions) {
 			continue
+		}
+		if opts.NeedWorker && n.Ephemeral && ConstraintFrom(ctx).NoEphemeral {
+			continue // the instances would have to run here
 		}
 		if opts.Preview && !s.PreviewBuildIsolation(n.ID) {
 			continue
@@ -346,6 +349,9 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		}
 		if a.Node.CostTier != b.Node.CostTier {
 			return a.Node.CostTier < b.Node.CostTier
+		}
+		if x, y := opts.InFlight[a.Node.ID], opts.InFlight[b.Node.ID]; x != y {
+			return x < y
 		}
 		if a.FreeMB != b.FreeMB {
 			return a.FreeMB > b.FreeMB

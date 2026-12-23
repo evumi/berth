@@ -18,7 +18,8 @@ import {
   rowsNeedingValue,
 } from '@/lib/log-drains'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
+import { can, useOrgRole } from '@/components/shell'
 import { Dot, ErrorState, PageActions, RowStat, Segmented } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { ConfirmDialog } from '@/components/confirm'

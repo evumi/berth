@@ -1,20 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { useCloudComputeText } from '@/i18n/cloud-compute'
+import { GIT_SECTIONS, type GitSection } from '@/lib/git-sections'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const GIT_SECTIONS = ['github', 'app', 'runners', 'gitlab', 'gitea'] as const
-export type GitSection = (typeof GIT_SECTIONS)[number]
-
-export function isGitSection(value: unknown): value is GitSection {
-  return typeof value === 'string' && GIT_SECTIONS.some((section) => section === value)
-}
-
-export function currentGitSection(search: { section?: unknown }, allowApp: boolean): GitSection {
-  if (!isGitSection(search.section)) return 'github'
-  if (search.section === 'app' && !allowApp) return 'github'
-  return search.section
-}
+export { GIT_SECTIONS, currentGitSection, isGitSection, type GitSection } from '@/lib/git-sections'
 
 export function GitSectionNav({
   org,

@@ -3,6 +3,7 @@ package edgecache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -146,14 +147,14 @@ func TestManager(t *testing.T) {
 	if in, _ = m.EdgeInput(ctx, []core.Domain{d}); len(in.Purges) != 2 {
 		t.Fatalf("a later prefix purge is not covered by the older host purge: %+v", in.Purges)
 	}
-	for i := range maxPurges + 10 {
+	for i := range 10 {
 		if _, err := m.Purge(ctx, "org", svc.ID, "/p"+strconv.Itoa(i)+"/"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	in, _ = m.EdgeInput(ctx, []core.Domain{d})
-	if len(in.Purges) != maxPurges || in.Purges[len(in.Purges)-1].Prefix != "/p"+strconv.Itoa(maxPurges+9)+"/" {
-		t.Fatalf("bounded, newest kept: %d %+v", len(in.Purges), in.Purges[len(in.Purges)-1])
+	if len(in.Purges) != 12 || in.Purges[len(in.Purges)-1].Prefix != "/p9/" {
+		t.Fatalf("other prefixes add up, newest last: %d %+v", len(in.Purges), in.Purges[len(in.Purges)-1])
 	}
 	// A service without hostnames purges nothing and pushes nothing.
 	svc2 := &core.Service{ID: "svc2", ProjectID: project.ID, Slug: "api"}
@@ -200,5 +201,108 @@ func TestPurgeHostsForStorageHosts(t *testing.T) {
 	in, _ = m.EdgeInput(ctx, nil)
 	if len(in.Purges) != 2 || in.Purges[0].Host != "assets.example.org" || in.Purges[1].Host != "cdn.example.org" || in.Purges[1].Prefix != "" {
 		t.Fatalf("after a host purge: %+v", in.Purges)
+	}
+}
+
+func TestPurgeListLimits(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	m := New(Config{Store: memstore.New(), Routes: &fakeRoutes{}, Edge: fakeEdge{}, Now: func() time.Time { return now }})
+	purge := func(prefix string, hosts ...string) {
+		t.Helper()
+		now = now.Add(time.Millisecond)
+		if n, err := m.PurgeHosts(ctx, hosts, prefix); err != nil || n != len(hosts) {
+			t.Fatalf("purge %d hosts: %d %v", len(hosts), n, err)
+		}
+	}
+	list := func() map[string][]string {
+		t.Helper()
+		in, err := m.EdgeInput(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]string{}
+		for _, p := range in.Purges {
+			out[p.Host] = append(out[p.Host], p.Prefix)
+		}
+		return out
+	}
+
+	// A site that purges page by page keeps to its share of the list.
+	purge("/", "quiet.example.com")
+	for i := range maxHostPurges {
+		purge(fmt.Sprintf("/page-%04d", i), "busy.example.com")
+	}
+	if got := list(); len(got["busy.example.com"]) != maxHostPurges || len(got["quiet.example.com"]) != 1 {
+		t.Fatalf("lists of %d and %d", len(got["busy.example.com"]), len(got["quiet.example.com"]))
+	}
+	purge("/one-more", "busy.example.com")
+	if got := list(); len(got["busy.example.com"]) != 1 || got["busy.example.com"][0] != "" {
+		t.Fatalf("after %d prefixes: %q, want one purge of everything", maxHostPurges+1, got["busy.example.com"])
+	}
+	for i := range 2 * maxPurges {
+		purge(fmt.Sprintf("/more-%05d", i), "busy.example.com")
+	}
+	if got := list(); len(got["quiet.example.com"]) != 1 || len(got["busy.example.com"]) > maxHostPurges {
+		t.Fatalf("a busy site left %d purges of another host and has %d", len(got["quiet.example.com"]), len(got["busy.example.com"]))
+	}
+
+	// Every hostname of a service is purged, however many it has.
+	many := make([]string, maxPurges+100)
+	for i := range many {
+		many[i] = fmt.Sprintf("h%05d.example.com", i)
+	}
+	purge("", many...)
+	got := list()
+	for _, h := range many {
+		if len(got[h]) != 1 {
+			t.Fatalf("%s is not purged", h)
+		}
+	}
+	// The next request brings the list back to its limit.
+	purge("", "last.example.com")
+	if got := list(); len(got) != maxPurges || len(got["last.example.com"]) != 1 {
+		t.Fatalf("%d hosts on the list, want %d", len(got), maxPurges)
+	}
+}
+
+// A backward wall-clock jump (NTP step) or same-timestamp bursts must never disable maxPurges.
+func TestPurgeLimitSurvivesBackwardClockStepAndSameTimestamp(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	m := New(Config{Store: memstore.New(), Routes: &fakeRoutes{}, Edge: fakeEdge{}, Now: func() time.Time { return now }})
+
+	initial := make([]string, maxPurges)
+	for i := range initial {
+		initial[i] = fmt.Sprintf("init-%04d.example.com", i)
+	}
+	if _, err := m.PurgeHosts(ctx, initial, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an NTP backward clock jump of 5 minutes.
+	now = now.Add(-5 * time.Minute)
+	if _, err := m.PurgeHosts(ctx, []string{"after-ntp-1.example.com", "after-ntp-2.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	in, err := m.EdgeInput(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Purges) != maxPurges {
+		t.Fatalf("after backward clock step: %d purges, want %d", len(in.Purges), maxPurges)
+	}
+	// Same-timestamp burst must still enforce maxPurges while preserving the newest batch.
+	if _, err := m.PurgeHosts(ctx, []string{"same-ts.example.com"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	in, err = m.EdgeInput(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Purges) != maxPurges {
+		t.Fatalf("after same-timestamp purge: %d purges, want %d", len(in.Purges), maxPurges)
+	}
+	if in.Purges[len(in.Purges)-1].Host != "same-ts.example.com" {
+		t.Fatalf("newest purge lost: last=%+v", in.Purges[len(in.Purges)-1])
 	}
 }

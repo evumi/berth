@@ -329,8 +329,9 @@ func TestCrossTenant(t *testing.T) {
 		"CreateEnvironment": func(t *testing.T) {
 			notFound(t, sb.CreateEnvironment(ctx, &core.Environment{ProjectID: a.project.ID, Kind: core.EnvPreview, Name: "pr-9"}))
 		},
-		"Environment":  func(t *testing.T) { _, err := sb.Environment(ctx, a.prod.ID); notFound(t, err) },
-		"Environments": func(t *testing.T) { l, err := sb.Environments(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"Environment":     func(t *testing.T) { _, err := sb.Environment(ctx, a.prod.ID); notFound(t, err) },
+		"Environments":    func(t *testing.T) { l, err := sb.Environments(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"OrgEnvironments": func(t *testing.T) { l, err := sb.OrgEnvironments(ctx); must(t, err); noA(t, l) },
 		"EnvironmentForPR": func(t *testing.T) {
 			_, err := sb.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: a.repoID}, a.preview.PRNumber)
 			notFound(t, err)
@@ -361,8 +362,9 @@ func TestCrossTenant(t *testing.T) {
 			s.Defaults()
 			notFound(t, sb.CreateService(ctx, s))
 		},
-		"Service":  func(t *testing.T) { _, err := sb.Service(ctx, a.service.ID); notFound(t, err) },
-		"Services": func(t *testing.T) { l, err := sb.Services(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"Service":     func(t *testing.T) { _, err := sb.Service(ctx, a.service.ID); notFound(t, err) },
+		"Services":    func(t *testing.T) { l, err := sb.Services(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"OrgServices": func(t *testing.T) { l, err := sb.OrgServices(ctx); must(t, err); noA(t, l) },
 		"UpdateService": func(t *testing.T) {
 			s := *a.service
 			s.Name = "hijack"
@@ -606,6 +608,16 @@ func TestCrossTenant(t *testing.T) {
 			l, err := sb.ServiceInstances(ctx, a.service.ID, a.prod.ID)
 			must(t, err)
 			noA(t, l)
+		},
+		"DataNodeIDs": func(t *testing.T) {
+			sa := db.Org(a.org.ID)
+			must(t, sa.SetVolumeNode(ctx, a.service.ID, a.prod.ID, "node-a"))
+			must(t, sa.PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, NodeID: "member-a", Role: core.DBPrimary}))
+			nodes, err := sb.DataNodeIDs(ctx)
+			must(t, err)
+			if len(nodes) != 0 {
+				t.Fatalf("B reads A's data nodes: %v", nodes)
+			}
 		},
 		"VolumeNode": func(t *testing.T) {
 			must(t, db.Org(a.org.ID).SetVolumeNode(ctx, a.service.ID, a.prod.ID, "node-a"))

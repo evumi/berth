@@ -3,7 +3,7 @@ import { Copy, Eye, EyeOff, Lock } from 'lucide-react'
 import { api } from '@/lib/api'
 import type { Variable } from '@/lib/types'
 import { useT } from '@/i18n'
-import { toastError } from '@/components/shell'
+import { toastError } from '@/components/toast-error'
 import { Button } from '@/components/ui/button'
 
 /** Mount with a key containing org/env/id/updated_at/permission. No query or mutation cache. */

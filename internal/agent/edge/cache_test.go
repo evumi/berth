@@ -356,6 +356,47 @@ func TestCacheVary(t *testing.T) {
 	}
 }
 
+func TestCacheVaryChangesOn304(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy string
+		wantCalls    int64
+	}{
+		{"synchronous", "public, max-age=1", 3}, // original, 304, refetch
+		{"background", "public, max-age=1, stale-while-revalidate=30", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := publicApp(tc.policy)
+			app.body = "en"
+			f := cacheFixture(t, app, nil)
+			get := func(lang string) (*http.Response, string) {
+				return f.get("/vary", map[string]string{"Accept-Language": lang})
+			}
+			get("en")
+			app.mu.Lock()
+			app.hook = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", "public, max-age=60")
+				w.Header().Set("Vary", "Accept-Encoding, Accept-Language")
+				if r.Header.Get("If-None-Match") == `"v1"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				_, _ = io.WriteString(w, r.Header.Get("Accept-Language"))
+			}
+			app.mu.Unlock()
+			f.advance(2 * time.Second)
+			if r, body := get("en"); r.StatusCode != http.StatusOK || body != "en" || app.count.Load() != tc.wantCalls {
+				t.Errorf("revalidation: %d %q, origin calls=%d", r.StatusCode, body, app.count.Load())
+			}
+			if r, body := get("de"); body != "de" || r.Header.Get(CacheHeader) != cacheMiss {
+				t.Fatalf("new language got %q (%s)", body, r.Header.Get(CacheHeader))
+			}
+			if _, body := get("en"); body != "en" {
+				t.Fatalf("English got %q", body)
+			}
+		})
+	}
+}
+
 func TestCacheEncodedBody(t *testing.T) {
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
@@ -643,18 +684,21 @@ func TestCacheStoreTiersAndRecovery(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "edge-cache")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st := newCacheStore(dir, log)
-	st.configure(100, 1<<20, 1<<20)
-	st.threshold = 50
 	now := time.Unix(1_800_000_000, 0)
 	mk := func(key string, size int) *cacheEntry {
 		return &cacheEntry{primary: key, host: "h", deploy: "d", path: "/" + key, status: 200, header: http.Header{"Content-Type": {"text/plain"}}, body: []byte(strings.Repeat("x", size)), storedAt: now, ttl: time.Minute}
 	}
+	probe := mk("a", 40)
+	probe.key, probe.size = "a", 40
+	mem := 2*probe.cost() + 20 // the memory tier holds two 40-byte entries, not three
+	st.configure(mem, 1<<20, 1<<20)
+	st.threshold = 50
 	for _, k := range []string{"a", "b", "c"} {
 		if !st.put(mk(k, 40)) {
 			t.Fatal(k)
 		}
 	}
-	// a, b, c of 40 bytes in a 100-byte memory tier: a was evicted.
+	// a, b, c in a memory tier with room for two: a was evicted.
 	if st.lookup("a", nil) != nil || st.lookup("b", nil) == nil || st.lookup("c", nil) == nil || st.evictions.Load() != 1 {
 		t.Fatalf("LRU eviction: stats=%+v", st.stats())
 	}
@@ -685,7 +729,7 @@ func TestCacheStoreTiersAndRecovery(t *testing.T) {
 		t.Fatal("over max object")
 	}
 	// Disk limit of 1 KiB: a third 500-byte entry evicts the least recently used disk entry.
-	st.configure(100, 1000, 1<<20)
+	st.configure(mem, 1000, 1<<20)
 	if st.lookup("big", nil) != nil || st.lookup("big2", nil) == nil {
 		t.Fatal("disk LRU")
 	}

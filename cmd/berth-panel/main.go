@@ -702,7 +702,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	analyticsSvc := analytics.New(analyticsCfg)
 	// ---- end service analytics ----
-	resources := &capacity.Service{Store: db, Scheduler: sched}
+	resources := &capacity.Service{Store: db, Scheduler: sched, Removing: srv.Excluded}
 	// ---- east-west + multi-ingress routing (owner: orchestrator; eastwest.go) ----
 	passthrough, err := c.edge.passthrough(c.multi.headscaleURL)
 	if err != nil {
@@ -1135,7 +1135,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	router.SetPushed(ingressMgr.RoutesPushed)
 	// ---- end node cleanup ----
 	// ---- public TCP/UDP ports forwarder (owner: orchestrator) ----
-	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{Log: log.With("component", "publictcp")})
+	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{DisconnectGrace: c.multi.offlineGrace, Log: log.With("component", "publictcp")})
 	// ---- end public TCP/UDP ports forwarder ----
 	// ---- isolated sandboxes (docs/proposals/sandboxes.md) ----
 	sandboxMgr := newSandboxManager(db, box, reg, sched, router, c.dataDir, c.baseDomain, c.publicIP, mn.registry.Addr, c.p2.backupAllowPrivate, log.With("component", "sandboxes"))

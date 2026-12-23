@@ -34,6 +34,10 @@ const (
 	maxExecBodyBytes      = 2 << 20
 	maxJSONFileBytes      = 6 << 20
 	maxConcurrentStreams  = 64
+	// Uploads and downloads, running or waiting for their turn in the backend. They last as long as
+	// their client takes, so they are counted apart from the other streams.
+	maxTransfers    = 64
+	maxOrgTransfers = maxTransfers / 2
 )
 
 // WatchEvent represents one filesystem change event emitted by /files/watch SSE.
@@ -116,6 +120,10 @@ type Server struct {
 
 	sem chan struct{}
 
+	transfersMu  sync.Mutex
+	transfers    int
+	orgTransfers map[string]int
+
 	deltaMu sync.Mutex
 	deltas  map[string]*deltaAccum
 }
@@ -135,6 +143,8 @@ func New(nodeID string, backend Backend, log *slog.Logger) *Server {
 		streams:     map[uint64]activeStream{},
 		sem:         make(chan struct{}, maxConcurrentStreams),
 		deltas:      map[string]*deltaAccum{},
+
+		orgTransfers: map[string]int{},
 	}
 }
 
@@ -560,6 +570,30 @@ func (s *Server) acquireStream(w http.ResponseWriter) (func(), bool) {
 		writeErrJSON(w, http.StatusTooManyRequests, "rate_limited", "too many concurrent data-plane streams on this node")
 		return nil, false
 	}
+}
+
+// acquireTransfer counts an upload or download. The backend runs only a few at once, so one
+// organization with many stalled clients would otherwise fill the queue and turn everybody away.
+func (s *Server) acquireTransfer(w http.ResponseWriter, orgID string) (func(), bool) {
+	s.transfersMu.Lock()
+	ok := s.transfers < maxTransfers && s.orgTransfers[orgID] < maxOrgTransfers
+	if ok {
+		s.transfers++
+		s.orgTransfers[orgID]++
+	}
+	s.transfersMu.Unlock()
+	if !ok {
+		writeErrJSON(w, http.StatusTooManyRequests, "rate_limited", "too many concurrent file transfers on this node")
+		return nil, false
+	}
+	return func() {
+		s.transfersMu.Lock()
+		defer s.transfersMu.Unlock()
+		s.transfers--
+		if s.orgTransfers[orgID]--; s.orgTransfers[orgID] == 0 {
+			delete(s.orgTransfers, orgID)
+		}
+	}, true
 }
 
 // ---- Exec ----
@@ -1115,7 +1149,7 @@ func (s *Server) handleFilesDelete(w http.ResponseWriter, r *http.Request, claim
 }
 
 func (s *Server) handleFilesStreamGet(w http.ResponseWriter, r *http.Request, claims *sandboxtoken.Claims) {
-	rel, ok := s.acquireStream(w)
+	rel, ok := s.acquireTransfer(w, claims.Org)
 	if !ok {
 		return
 	}
@@ -1135,7 +1169,7 @@ func (s *Server) handleFilesStreamGet(w http.ResponseWriter, r *http.Request, cl
 	}
 	streamCtx, releaseStream := s.registerStream(r.Context(), claims)
 	defer releaseStream()
-	n, err := s.backend.StreamReadFile(streamCtx, claims.Sandbox, claims.Org, p, archive, maxStreamBytes, w)
+	n, err := s.backend.StreamReadFile(streamCtx, claims.Sandbox, claims.Org, p, archive, maxStreamBytes, newPatientWriter(w))
 	if err != nil {
 		if n == 0 {
 			writeErrJSON(w, http.StatusBadRequest, "invalid", safeBackendError(err))
@@ -1146,7 +1180,7 @@ func (s *Server) handleFilesStreamGet(w http.ResponseWriter, r *http.Request, cl
 }
 
 func (s *Server) handleFilesStreamPut(w http.ResponseWriter, r *http.Request, claims *sandboxtoken.Claims) {
-	rel, ok := s.acquireStream(w)
+	rel, ok := s.acquireTransfer(w, claims.Org)
 	if !ok {
 		return
 	}
@@ -1167,7 +1201,12 @@ func (s *Server) handleFilesStreamPut(w http.ResponseWriter, r *http.Request, cl
 	}
 	streamCtx, releaseStream := s.registerStream(r.Context(), claims)
 	defer releaseStream()
-	n, err := s.backend.StreamWriteFile(streamCtx, claims.Sandbox, claims.Org, p, mode, archive, maxStreamBytes, r.Body)
+	src := newPatientReader(w, r.Body)
+	n, err := s.backend.StreamWriteFile(streamCtx, claims.Sandbox, claims.Org, p, mode, archive, maxStreamBytes, src)
+	if err != nil && src.gaveUp.Load() {
+		writeErrJSON(w, http.StatusRequestTimeout, "timeout", "the upload stopped or was too slow")
+		return
+	}
 	if err != nil {
 		writeErrJSON(w, http.StatusBadRequest, "invalid", safeBackendError(err))
 		return

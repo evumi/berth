@@ -327,15 +327,17 @@ func TestPullRequest(t *testing.T) {
 	s, c := setup(t)
 	s.AddProject(gitlabtest.Project{ID: 7, FullName: "g/a", AccessLevel: 30})
 	repo := &gitprovider.Repo{ID: 7}
+	t1 := time.Date(2026, 5, 10, 14, 30, 0, 0, time.UTC)
+	t2 := time.Date(2026, 5, 10, 15, 45, 12, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
 		mr   gitlabtest.MergeRequest
 		want gitprovider.PullRequestInfo
 	}{
-		{"opened from a fork", gitlabtest.MergeRequest{Project: 7, IID: 1, SHA: sha, SourceBranch: "feat/x", SourceProject: 9},
-			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "feat/x", HeadRepoID: 9, BaseRepoID: 7, Open: true}},
-		{"merged", gitlabtest.MergeRequest{Project: 7, IID: 2, SHA: sha, SourceBranch: "b", SourceProject: 7, State: "merged"},
-			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "b", HeadRepoID: 7, BaseRepoID: 7, Merged: true}},
+		{"opened from a fork", gitlabtest.MergeRequest{Project: 7, IID: 1, SHA: sha, SourceBranch: "feat/x", SourceProject: 9, UpdatedAt: "2026-05-10T14:30:00Z"},
+			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "feat/x", HeadRepoID: 9, BaseRepoID: 7, Open: true, UpdatedAt: t1}},
+		{"merged", gitlabtest.MergeRequest{Project: 7, IID: 2, SHA: sha, SourceBranch: "b", SourceProject: 7, State: "merged", UpdatedAt: "2026-05-10 15:45:12 UTC"},
+			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "b", HeadRepoID: 7, BaseRepoID: 7, Merged: true, UpdatedAt: t2}},
 		{"closed", gitlabtest.MergeRequest{Project: 7, IID: 3, SHA: sha, SourceBranch: "b", SourceProject: 7, State: "closed"},
 			gitprovider.PullRequestInfo{HeadSHA: sha, HeadRef: "b", HeadRepoID: 7, BaseRepoID: 7}},
 	} {

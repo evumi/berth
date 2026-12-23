@@ -10,11 +10,11 @@ import (
 // ResetPreviewData empties only the shared preview's source buckets. Buckets, bindings,
 // policies and replica destinations remain; external copies are never implicitly destroyed.
 func (m *Manager) ResetPreviewData(ctx context.Context, org, project string) error {
+	defer m.lock(org, project)()
 	os, _, env, err := m.scope(ctx, org, project, "preview")
 	if err != nil {
 		return err
 	}
-	defer m.lock(org, project)()
 	d, err := load(ctx, os, project)
 	if err != nil {
 		return err
@@ -26,6 +26,14 @@ func (m *Manager) ResetPreviewData(ctx context.Context, org, project string) err
 		// carries the purge's deletes to the standby anyway.
 		if running && strings.HasPrefix(key, org+"/"+project+"/") && !strings.Contains(key, "/standby/") {
 			busy = true
+		}
+	}
+	if !busy {
+		for _, u := range m.uploads {
+			if u.org == org && u.project == project && u.envID == env.ID {
+				busy = true
+				break
+			}
 		}
 	}
 	m.mu.Unlock()

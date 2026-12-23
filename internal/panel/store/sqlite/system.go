@@ -639,15 +639,51 @@ func (s *systemStore) PutMetrics(ctx context.Context, points []store.MetricPoint
 	})
 }
 
+// A backlog deleted in one statement holds SQLite's only writer for over a second, so the
+// prune commits every pruneChunk rows and pauses to let waiting writers in.
+const (
+	pruneChunk = 2000
+	prunePause = 25 * time.Millisecond
+)
+
+// pruneQueries pick their rows by primary key: these tables have no rowid to share between
+// SQLite and PostgreSQL.
+var pruneQueries = []string{
+	`DELETE FROM metrics WHERE (instance_id, at) IN (SELECT instance_id, at FROM metrics WHERE at < ? LIMIT ?)`,
+	`DELETE FROM node_metrics WHERE (node_id, at) IN (SELECT node_id, at FROM node_metrics WHERE at < ? LIMIT ?)`,
+	`DELETE FROM http_metrics WHERE (org_id, service_id, environment_id, at, node_id, router) IN
+		(SELECT org_id, service_id, environment_id, at, node_id, router FROM http_metrics WHERE at < ? LIMIT ?)`,
+}
+
+const pruneEdgeTraffic = `DELETE FROM edge_traffic_hourly WHERE (org_id, service_id, environment_id, hour_unix) IN
+	(SELECT org_id, service_id, environment_id, hour_unix FROM edge_traffic_hourly WHERE hour_unix < ? LIMIT ?)`
+
 func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error {
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE at < ?`, ts(before)); err != nil {
-		return err
+	for _, q := range pruneQueries {
+		if err := s.pruneInChunks(ctx, q, ts(before)); err != nil {
+			return err
+		}
 	}
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE at < ?`, ts(before)); err != nil {
-		return err
+	return nil
+}
+
+// pruneInChunks runs a delete whose last parameter is its row limit until a short chunk.
+func (s *systemStore) pruneInChunks(ctx context.Context, query string, before int64) error {
+	for {
+		res, err := s.d.q.ExecContext(ctx, query, before, pruneChunk)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n < pruneChunk {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(prunePause):
+		}
 	}
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM http_metrics WHERE at < ?`, ts(before))
-	return err
 }
 
 const nodeMetricCols = `node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb, ingress_mb,
@@ -705,12 +741,22 @@ func (s *systemStore) NodeMetrics(ctx context.Context, nodeID string, since time
 	return s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics WHERE node_id = ? AND at >= ? ORDER BY at`, nodeID, ts(since))
 }
 
-func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
-	pts, err := s.queryNodeMetrics(ctx, `SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
+// latestNodeMetricsQuery seeks the primary key (node_id, at) once per node instead of grouping
+// every retained minute. The telemetry store reads its own table the same way.
+const latestNodeMetricsQuery = `WITH RECURSIVE seen(nid) AS (
+		SELECT MIN(node_id) FROM node_metrics
+		UNION ALL
+		SELECT (SELECT MIN(node_id) FROM node_metrics WHERE node_id > nid) FROM seen WHERE nid IS NOT NULL
+	)
+	SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
 		m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb
-		FROM node_metrics m
-		JOIN (SELECT node_id, MAX(at) AS max_at FROM node_metrics WHERE at >= ? GROUP BY node_id) latest
-		ON m.node_id = latest.node_id AND m.at = latest.max_at`, ts(since))
+	FROM seen
+	JOIN node_metrics m ON m.node_id = seen.nid
+		AND m.at = (SELECT MAX(at) FROM node_metrics WHERE node_id = seen.nid AND at >= ?)
+	WHERE seen.nid IS NOT NULL`
+
+func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
+	pts, err := s.queryNodeMetrics(ctx, latestNodeMetricsQuery, ts(since))
 	if err != nil {
 		return nil, err
 	}

@@ -3,7 +3,6 @@ package dbcontrol
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -12,14 +11,16 @@ import (
 
 // fakeProxy answers the steps proxy_read runs in a proxy container and records them.
 type fakeProxy struct {
-	steps    []step
-	dbs      string // pg_database listing
-	readFile string // current berth-read.ini
-	user     string // MySQL: how many read users exist
-	runtime  string // ProxySQL runtime hostgroup count, "" counts the INSERTs
-	shown    string // PgBouncer SHOW DATABASES in CSV, "" echoes the written file
-	written  string
-	inserts  int
+	steps      []step
+	dbs        string // pg_database listing
+	readFile   string // current berth-read.ini
+	applied    string // the marker of the last verified reload (berth-read.applied)
+	failReload int    // RELOAD fails this many times
+	user       string // MySQL: how many SELECT grants the read user has (its user always exists)
+	runtime    string // ProxySQL runtime read hostgroup, one hostname per line; a load replaces it
+	stuck      bool   // a load leaves the runtime as it is
+	shown      string // PgBouncer SHOW DATABASES in CSV, "" echoes the written file
+	written    string
 }
 
 func (f *fakeProxy) exec(_ context.Context, s step) ([]byte, error) {
@@ -28,11 +29,22 @@ func (f *fakeProxy) exec(_ context.Context, s step) ([]byte, error) {
 	switch {
 	case strings.Contains(a, "FROM pg_database"):
 		return []byte(f.dbs), nil
+	case strings.HasPrefix(a, "cat "+pgbouncerReadAppliedFile):
+		return []byte(f.applied), nil
 	case strings.HasPrefix(a, "cat "):
 		return []byte(f.readFile), nil
-	case strings.HasPrefix(a, "dd "):
-		f.written = s.stdin
+	case strings.HasPrefix(a, "rm -f "+pgbouncerReadAppliedFile):
+		f.applied = ""
 		return nil, nil
+	case strings.HasPrefix(a, "dd of="+pgbouncerReadAppliedFile):
+		f.applied = s.stdin
+		return nil, nil
+	case strings.HasPrefix(a, "dd "):
+		f.written, f.readFile = s.stdin, s.stdin
+		return nil, nil
+	case strings.HasSuffix(a, "-c RELOAD") && f.failReload > 0:
+		f.failReload--
+		return nil, errors.New("client exited with status 2")
 	case strings.Contains(a, "SHOW DATABASES"):
 		if f.shown != "" {
 			return []byte(f.shown), nil
@@ -46,14 +58,22 @@ func (f *fakeProxy) exec(_ context.Context, s step) ([]byte, error) {
 		}
 		return []byte(b.String()), nil
 	case strings.Contains(s.stdin, "FROM mysql.user"):
+		return []byte("1\n"), nil // the client that made the user died before its GRANT
+	case strings.Contains(s.stdin, "FROM information_schema.SCHEMA_PRIVILEGES"):
 		return []byte(f.user + "\n"), nil
-	case strings.Contains(s.stdin, "FROM runtime_mysql_servers"):
-		if f.runtime != "" {
-			return []byte(f.runtime + "\n"), nil
+	case strings.Contains(s.stdin, "INSERT INTO mysql_servers (hostgroup_id"):
+		if !f.stuck {
+			var hosts []string
+			for _, l := range strings.Split(s.stdin, "\n") {
+				if _, rest, ok := strings.Cut(l, "VALUES (30, '"); ok {
+					h, _, _ := strings.Cut(rest, "'")
+					hosts = append(hosts, h)
+				}
+			}
+			f.runtime = strings.Join(hosts, "\n")
 		}
-		return []byte(strconv.Itoa(f.inserts) + "\n"), nil
-	case strings.Contains(s.stdin, "INSERT INTO mysql_servers"):
-		f.inserts = strings.Count(s.stdin, "INSERT INTO mysql_servers")
+	case strings.Contains(s.stdin, "FROM runtime_mysql_servers"):
+		return []byte(f.runtime + "\n"), nil
 	}
 	return nil, nil
 }
@@ -118,7 +138,7 @@ func TestPostgresProxyReadWritesTheReadFileAndReloads(t *testing.T) {
 		}
 	}
 	// Nothing changed: nothing written, no reload.
-	f2 := &fakeProxy{dbs: "app\nshop\npostgres\n", readFile: want}
+	f2 := &fakeProxy{dbs: "app\nshop\npostgres\n", applied: sha256Hex([]byte(want))}
 	if _, err := proxyRead(context.Background(), readQ("postgres", "db--m1", "db--m2"), proxyEnv, f2.exec); err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +149,69 @@ func TestPostgresProxyReadWritesTheReadFileAndReloads(t *testing.T) {
 	f3 := &fakeProxy{dbs: "app\n", shown: "name,host,port,database\napp,h,5432,app\n"}
 	if _, err := proxyRead(context.Background(), readQ("postgres", "db--m1"), proxyEnv, f3.exec); err == nil || !strings.Contains(err.Error(), "app_ro") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Sequence A -> B (reload fails) -> A must not skip rewriting berth-read.ini and reloading when
+// returning to A: the failed B attempt overwrote berth-read.ini, so .applied must be cleared
+// before writing .ini.
+func TestPostgresProxyReadOscillationAfterFailedReload(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeProxy{dbs: "app\n"}
+	wantA := "app_ro = host=db--m1 port=5432 dbname=app\n"
+	wantB := "app_ro = host=db--m2 port=5432 dbname=app\n"
+
+	// 1. Apply host set A.
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatalf("apply A: %v", err)
+	}
+	if f.readFile != wantA || strings.TrimSpace(f.applied) != sha256Hex([]byte(wantA)) {
+		t.Fatalf("after A: readFile=%q applied=%q", f.readFile, f.applied)
+	}
+
+	// 2. Attempt host set B, where RELOAD fails after writing berth-read.ini.
+	f.failReload = 1
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m2"), proxyEnv, f.exec); err == nil {
+		t.Fatal("B reload failure returned nil")
+	}
+	if f.readFile != wantB {
+		t.Fatalf("expected failed B attempt to have written B to ini, got %q", f.readFile)
+	}
+	if strings.TrimSpace(f.applied) != "" {
+		t.Fatalf("stale .applied hash survived overwrite on failed reload: %q", f.applied)
+	}
+
+	// 3. Oscillate back to A: must rewrite berth-read.ini back to A and RELOAD.
+	beforeWrites := f.ran("dd of=" + pgbouncerReadFile)
+	beforeReloads := f.ran("RELOAD")
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatalf("re-apply A after failed B: %v", err)
+	}
+	if f.readFile != wantA {
+		t.Fatalf("berth-read.ini stayed stale after returning to A: %q", f.readFile)
+	}
+	if f.ran("dd of="+pgbouncerReadFile) != beforeWrites+1 || f.ran("RELOAD") != beforeReloads+1 {
+		t.Fatalf("returning to A skipped rewrite/reload: writes %d->%d reloads %d->%d",
+			beforeWrites, f.ran("dd of="+pgbouncerReadFile), beforeReloads, f.ran("RELOAD"))
+	}
+	if strings.TrimSpace(f.applied) != sha256Hex([]byte(wantA)) {
+		t.Fatalf("after re-apply A: applied=%q", f.applied)
+	}
+
+	// 4. Same sequence when PgBouncer refuses the reload (SHOW DATABASES misses the entry).
+	f.shown = "name,host,port,database\napp,h,5432,app\n"
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m2"), proxyEnv, f.exec); err == nil {
+		t.Fatal("refused B reload returned nil")
+	}
+	if strings.TrimSpace(f.applied) != "" {
+		t.Fatalf("stale .applied hash survived refused reload: %q", f.applied)
+	}
+	f.shown = ""
+	if _, err := proxyRead(ctx, readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatalf("re-apply A after refused B: %v", err)
+	}
+	if f.readFile != wantA || strings.TrimSpace(f.applied) != sha256Hex([]byte(wantA)) {
+		t.Fatalf("after recovery to A: readFile=%q applied=%q", f.readFile, f.applied)
 	}
 }
 
@@ -153,7 +236,8 @@ func TestMySQLProxyReadCreatesTheUserAndFillsTheHostgroup(t *testing.T) {
 			t.Fatalf("a password is in argv: %q", s.argv)
 		}
 	}
-	// The user exists already: nothing is created (a statement per call would fill the binlog).
+	// The user exists already and so does its grant: nothing is created (a statement per call
+	// would fill the binlog). A user without its grant gets it: the first run above is that case.
 	f2 := &fakeProxy{user: "1"}
 	if _, err := proxyRead(context.Background(), readQ("mysql", "db--m1"), proxyEnv, f2.exec); err != nil {
 		t.Fatal(err)
@@ -162,7 +246,7 @@ func TestMySQLProxyReadCreatesTheUserAndFillsTheHostgroup(t *testing.T) {
 		t.Fatal("an existing read user was created again")
 	}
 	// The runtime table disagreeing with the list is an error.
-	f3 := &fakeProxy{user: "1", runtime: "5"}
+	f3 := &fakeProxy{user: "1", runtime: "db--m9", stuck: true}
 	if _, err := proxyRead(context.Background(), readQ("mysql", "db--m1"), proxyEnv, f3.exec); err == nil {
 		t.Fatal("a runtime that does not hold the list was reported done")
 	}
@@ -231,7 +315,7 @@ func TestProxySQLProxyConfigReadsVersionLine(t *testing.T) {
 // when nothing changed: only the read file is read, without the timeout wrapper.
 func TestPostgresProxyReadWithTheListRunsNoClient(t *testing.T) {
 	want := "app_ro = host=db--m1 port=5432 dbname=app\n"
-	f := &fakeProxy{readFile: want}
+	f := &fakeProxy{applied: sha256Hex([]byte(want))}
 	q := readQ("postgres", "db--m1")
 	q.Position = "app\npostgres"
 	if err := validate(q); err != nil {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -402,16 +403,20 @@ func (s *Server) handle(c *net.UnixConn) {
 			res.Err = fmt.Sprintf("unknown op %q", req.Op)
 		}
 		if err := writeFrame(c, res); err != nil {
-			for _, f := range send {
-				_ = f.Close()
-			}
+			closeFiles(send)
 			return
 		}
 		if len(send) > 0 {
 			err := sendFiles(c, send)
-			for _, f := range send {
-				_ = f.Close()
+			if err == nil && runtime.GOOS == "darwin" {
+				// Darwin can reset TCP sessions whose last descriptors are still
+				// in transit via SCM_RIGHTS. Release succeeds only once. Keep our
+				// copies until the agent closes this channel after taking them.
+				_ = c.SetReadDeadline(time.Now().Add(requestTimeout))
+				defer closeFiles(send)
+				continue
 			}
+			closeFiles(send)
 			if err != nil {
 				s.log.Warn("dataplane: release: descriptors not passed on", "err", err)
 				return
@@ -421,6 +426,12 @@ func (s *Server) handle(c *net.UnixConn) {
 			after()
 			return
 		}
+	}
+}
+
+func closeFiles(files []*os.File) {
+	for _, f := range files {
+		_ = f.Close()
 	}
 }
 

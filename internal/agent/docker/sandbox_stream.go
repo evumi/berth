@@ -598,12 +598,12 @@ func execTarGzStreamOutLimited(ctx context.Context, cli ExecClient, containerID,
 	if copyErr != nil {
 		return lw.n, fmt.Errorf("stream archive read: %w", copyErr)
 	}
-	ins, err := cli.ExecInspect(ctx, cr.ID, client.ExecInspectOptions{})
+	code, err := ExecExit(ctx, cli, cr.ID)
 	if err != nil {
-		return lw.n, fmt.Errorf("exec inspect: %w", err)
+		return lw.n, err
 	}
-	if ins.ExitCode != 0 {
-		return lw.n, fmt.Errorf("read archive stream failed (exit %d)", ins.ExitCode)
+	if code != 0 {
+		return lw.n, fmt.Errorf("read archive stream failed (exit %d)", code)
 	}
 	return lw.n, nil
 }
@@ -678,14 +678,14 @@ func execSafeTarExtract(ctx context.Context, cli ExecClient, containerID, user, 
 	inErr := <-inErrCh
 	close(done)
 
-	ins, err := cli.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	code, err := ExecExit(ctx, cli, ex.ID)
 	if err != nil {
-		return -1, fmt.Errorf("exec inspect: %w", err)
+		return -1, err
 	}
-	if inErr != nil && !(entriesDone != nil && entriesDone.Load() && isBenignBrokenPipe(inErr) && ins.ExitCode == 0) {
-		return ins.ExitCode, fmt.Errorf("stream archive extract: %w", inErr)
+	if inErr != nil && !(entriesDone != nil && entriesDone.Load() && isBenignBrokenPipe(inErr) && code == 0) {
+		return code, fmt.Errorf("stream archive extract: %w", inErr)
 	}
-	return ins.ExitCode, nil
+	return code, nil
 }
 
 func execStreamOutLimited(ctx context.Context, cli ExecClient, containerID, user string, argv []string, dst io.Writer, maxBytes int64, red *redact.Redactor) (int64, error) {
@@ -739,12 +739,12 @@ func execStreamOutLimited(ctx context.Context, cli ExecClient, containerID, user
 	if copyErr != nil {
 		return lw.n, fmt.Errorf("stream file read: %w", copyErr)
 	}
-	ins, err := cli.ExecInspect(ctx, cr.ID, client.ExecInspectOptions{})
+	code, err := ExecExit(ctx, cli, cr.ID)
 	if err != nil {
-		return lw.n, fmt.Errorf("exec inspect: %w", err)
+		return lw.n, err
 	}
-	if ins.ExitCode != 0 {
-		return lw.n, fmt.Errorf("read stream failed (exit %d)", ins.ExitCode)
+	if code != 0 {
+		return lw.n, fmt.Errorf("read stream failed (exit %d)", code)
 	}
 	return lw.n, nil
 }
@@ -800,12 +800,12 @@ func execStreamInLimited(ctx context.Context, cli ExecClient, containerID, user 
 	if inErr != nil {
 		return written, fmt.Errorf("stream file write: %w", inErr)
 	}
-	ins, err := cli.ExecInspect(ctx, cr.ID, client.ExecInspectOptions{})
+	code, err := ExecExit(ctx, cli, cr.ID)
 	if err != nil {
-		return written, fmt.Errorf("exec inspect: %w", err)
+		return written, err
 	}
-	if ins.ExitCode != 0 {
-		return written, fmt.Errorf("write stream failed (exit %d)", ins.ExitCode)
+	if code != 0 {
+		return written, fmt.Errorf("write stream failed (exit %d)", code)
 	}
 	return written, nil
 }

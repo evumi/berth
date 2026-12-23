@@ -23,6 +23,7 @@ import { timezoneList, tzWithOffset } from '@/lib/backup-schedule'
 import type { FreezeWindow, FrozenState, ReleasePolicy, ReleasePolicyBody, ReleaseRole } from '@/lib/types'
 import { fmtDateTime, useLang, useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
+import { RELEASE_SECTIONS, type ReleaseSection } from '@/lib/release'
 import { Segmented } from '@/components/common'
 import { SwitchRow } from '@/components/project-settings'
 import { PendingApprovals, usePendingApprovals } from '@/components/release'
@@ -133,8 +134,6 @@ function FreezeRow({ w, disabled, showProblem, onChange, onRemove }: { w: Freeze
   )
 }
 
-export const RELEASE_SECTIONS = ['rules', 'freezes', 'pending'] as const
-export type ReleaseSection = (typeof RELEASE_SECTIONS)[number]
 
 /**
  * A release controls page below its header: three tabs over one policy draft. Rules and

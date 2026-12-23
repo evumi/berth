@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,10 +29,15 @@ const purgeWindow = 10 * time.Minute
 // maxPrefix bounds a purge prefix.
 const maxPrefix = 512
 
-// maxPurges bounds the list the edge table carries: a purge of a host supersedes the older
-// purges of that host it covers (same prefix, a longer one, or any when it has none), and
-// beyond this many distinct purges inside purgeWindow the oldest go first.
-const maxPurges = 256
+// The list the edge table carries is bounded twice. A purge of a host supersedes the older purges
+// of that host it covers (same prefix, a longer one, or any when it has none), and in place of
+// more than maxHostPurges a host gets one purge of everything: a site that purges page by page
+// cannot push the purges of others off the list. Beyond maxPurges the oldest go first, but never
+// those of the request at hand, which no node has seen yet.
+const (
+	maxHostPurges = 64
+	maxPurges     = 2048
+)
 
 type Agents interface {
 	EdgeCacheStatus(nodeID string) (agentsrv.EdgeCacheStatus, bool)
@@ -46,15 +52,28 @@ type Config struct {
 }
 
 type Manager struct {
-	c      Config
-	mu     sync.Mutex
-	purges []purge
-	seq    int64
+	c       Config
+	mu      sync.Mutex
+	purges  []purge
+	seq     int64
+	lastNow time.Time
 }
 
 type purge struct {
 	id, host, prefix string
+	seq              int64
 	at               time.Time
+}
+
+// nowLocked returns a non-decreasing timestamp under m.mu so concurrent calls and backward
+// wall-clock steps (NTP) cannot invert purge order or disable list bounds.
+func (m *Manager) nowLocked() time.Time {
+	now := m.c.Now()
+	if !m.lastNow.IsZero() && now.Before(m.lastNow) {
+		return m.lastNow
+	}
+	m.lastNow = now
+	return now
 }
 
 // NodeStatus is one ingress node's cache as of its last heartbeat.
@@ -198,23 +217,36 @@ func (m *Manager) PurgeHosts(ctx context.Context, hosts []string, prefix string)
 }
 
 func (m *Manager) purgeHosts(ctx context.Context, hosts []string, prefix string) (int, error) {
-	now := m.c.Now()
 	m.mu.Lock()
+	now := m.nowLocked()
+	batchSeq := m.seq
 	n := 0
 	for _, h := range hosts {
 		m.seq++
-		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(h), prefix: prefix, at: now}
-		kept := m.purges[:0]
-		for _, q := range m.purges {
-			if q.host != p.host || !strings.HasPrefix(q.prefix, p.prefix) {
-				kept = append(kept, q)
+		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(h), prefix: prefix, seq: m.seq, at: now}
+		own := 0
+		kept := slices.DeleteFunc(m.purges, func(q purge) bool {
+			if now.Sub(q.at) > purgeWindow || q.host == p.host && strings.HasPrefix(q.prefix, p.prefix) {
+				return true
 			}
+			if q.host == p.host {
+				own++
+			}
+			return false
+		})
+		if own >= maxHostPurges {
+			p.prefix = ""
+			kept = slices.DeleteFunc(kept, func(q purge) bool { return q.host == p.host })
 		}
 		m.purges = append(kept, p)
-		if len(m.purges) > maxPurges {
-			m.purges = append(m.purges[:0], m.purges[len(m.purges)-maxPurges:]...)
-		}
 		n++
+	}
+	older := slices.IndexFunc(m.purges, func(q purge) bool { return q.seq > batchSeq })
+	if older < 0 {
+		older = len(m.purges)
+	}
+	if drop := min(len(m.purges)-maxPurges, older); drop > 0 {
+		m.purges = slices.Delete(m.purges, 0, drop)
 	}
 	m.mu.Unlock()
 	if n == 0 {
@@ -274,8 +306,8 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 		h.CacheOff = v
 		out.Hosts[d.ID] = h
 	}
-	now := m.c.Now()
 	m.mu.Lock()
+	now := m.nowLocked()
 	kept := m.purges[:0]
 	for _, p := range m.purges {
 		if now.Sub(p.at) <= purgeWindow {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"sync"
@@ -13,7 +14,8 @@ import (
 )
 
 // Handlers are the functions Handler calls, one per Berth-Source. A nil function answers 404
-// for its source. A returned error (or a panic) answers 500, so the platform retries.
+// for its source. A returned error (or a panic) answers 500, so the platform retries. A Queue
+// function that fails after acknowledging messages has only the others retried; its error is logged.
 type Handlers struct {
 	Queue     func(ctx context.Context, batch *MessageBatch) error
 	Alarm     func(ctx context.Context, alarm *AlarmInfo) error
@@ -34,6 +36,7 @@ type MessageBatch struct {
 	retries  []retryEntry
 	ackAll   bool
 	retryAll *retryAllEntry
+	failed   bool
 }
 
 type retryEntry struct {
@@ -103,6 +106,21 @@ func (b *MessageBatch) RetryAll(opts RetryOptions) {
 	b.ackAll, b.retryAll = false, &retryAllEntry{DelaySeconds: max(0, opts.DelaySeconds)}
 }
 
+// keepAcks settles a batch whose handler failed: what was acknowledged stays so, as in Workers,
+// and the rest is retried. It returns false when nothing was; the batch then fails as a whole.
+func (b *MessageBatch) keepAcks() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.ackAll && len(b.acks) == 0 {
+		return false
+	}
+	b.failed = true
+	if !b.ackAll && b.retryAll == nil {
+		b.retryAll = &retryAllEntry{}
+	}
+	return true
+}
+
 func (b *MessageBatch) settlement() any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -111,7 +129,8 @@ func (b *MessageBatch) settlement() any {
 		Retries  []retryEntry   `json:"retries"`
 		AckAll   bool           `json:"ackAll,omitempty"`
 		RetryAll *retryAllEntry `json:"retryAll,omitempty"`
-	}{Acks: b.acks, Retries: b.retries, AckAll: b.ackAll, RetryAll: b.retryAll}
+		Failed   bool           `json:"failed,omitempty"`
+	}{Acks: b.acks, Retries: b.retries, AckAll: b.ackAll, RetryAll: b.retryAll, Failed: b.failed}
 	if out.Acks == nil {
 		out.Acks = []string{}
 	}
@@ -184,8 +203,12 @@ func Handler(h Handlers) http.Handler {
 				return
 			}
 			if err := call(func() error { return h.Queue(ctx, batch) }); err != nil {
-				http.Error(w, "handler failed: "+err.Error(), http.StatusInternalServerError)
-				return
+				if !batch.keepAcks() {
+					http.Error(w, "handler failed: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				// The answer is a 200, so nothing else reports the error.
+				slog.ErrorContext(ctx, "berth: queue handler failed after acknowledging messages", "queue", batch.Queue, "err", err)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(batch.settlement())

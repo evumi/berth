@@ -144,6 +144,7 @@ type Server struct {
 
 	s3Listeners map[string]*s3Listener             // gateway:port -> S3 gateway listener (s3gateway.go)
 	s3Conns     map[string]map[*s3Session]struct{} // env id -> open proxied client connections
+	s3Kept      map[string]*atomic.Int64           // env id -> bytes those keep for a replay
 	s3probing   bool
 	s3stop      context.CancelFunc
 	s3rot       atomic.Uint64
@@ -174,7 +175,7 @@ func New(cfg Config) *Server {
 		netGWs: map[string][]string{}, failed: map[string]string{}, notReady: map[string]time.Time{}, kvListeners: map[string]net.Listener{}, kvReadListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
 		otelGRPCListeners: map[string]*listener{},
 		dbListeners:       map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
-		s3Listeners: map[string]*s3Listener{}, s3Conns: map[string]map[*s3Session]struct{}{}, s3h: map[string]*s3Health{}, s3counts: map[string]map[string]*s3Counter{},
+		s3Listeners: map[string]*s3Listener{}, s3Conns: map[string]map[*s3Session]struct{}{}, s3Kept: map[string]*atomic.Int64{}, s3h: map[string]*s3Health{}, s3counts: map[string]map[string]*s3Counter{},
 		wakeCh: make(chan struct{}, 1)}
 	if cfg.OtelGRPCPort > 0 {
 		s.otelGRPCServer = s.newOtelGRPCServer()

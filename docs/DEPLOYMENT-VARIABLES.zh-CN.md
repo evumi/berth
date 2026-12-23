@@ -81,12 +81,16 @@ Dockerfile 示例：
 ```dockerfile
 FROM node:22 AS build
 WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
 ARG BERTH_ENV
 ARG BERTH_DEPLOYMENT_ID
 ARG BERTH_GIT_COMMIT_SHA
-RUN npm ci && npm run build
+RUN npm run build
 ```
+
+`ARG` 的值一变，它后面的 `RUN` 就会重新执行，而 `BERTH_DEPLOYMENT_ID` 每次部署都不同：请把这些参数声明在安装依赖的步骤之后。Berth 自动生成的构建也是这样处理的：在锁文件或你的构建变量变化之前，安装步骤一直复用；构建步骤则每次部署都会执行。
 
 Node.js / Bun 运行时示例：
 

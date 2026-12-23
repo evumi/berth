@@ -820,6 +820,9 @@ func (m *Manager) pickRestoreNode(ctx context.Context, os store.OrgStore, svc *c
 		if !n.Worker || n.Cordoned || n.Status != core.NodeOnline || n.OfflineState != core.NodeInService {
 			return "", &InputError{Field: "target_node_id", Msg: "target node is not an online, schedulable worker"}
 		}
+		if n.Ephemeral {
+			return "", &InputError{Field: "target_node_id", Msg: "target node is a temporary cloud machine; the restored data would be deleted with it"}
+		}
 		if !regionEligible(n) {
 			return "", &InputError{Field: "target_node_id", Msg: "target node has no region, and the service is restricted to deployment regions"}
 		}
@@ -844,7 +847,7 @@ func (m *Manager) pickRestoreNode(ctx context.Context, os store.OrgStore, svc *c
 	}
 	for i := range nodes {
 		n := &nodes[i]
-		if n.Worker && !n.Cordoned && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService && regionEligible(n) {
+		if n.Worker && !n.Cordoned && !n.Ephemeral && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService && regionEligible(n) {
 			return n.ID, nil
 		}
 	}

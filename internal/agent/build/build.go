@@ -753,19 +753,12 @@ func resolvedBuildEnv(req *agentpb.Build, sha string) map[string]string {
 }
 
 // applyDockerfileBuildArgs populates BuildKit dockerfile.v0 build-args from BuildEnv and then
-// computes BERTH_SECRETS_HASH last so a user BuildEnv key of the same name can never spoof it.
+// computes the secret hashes last so a user BuildEnv key of the same name can never spoof them.
 func applyDockerfileBuildArgs(attrs map[string]string, req *agentpb.Build, secrets map[string][]byte, orgKey []byte) {
 	for k, v := range req.GetBuildEnv() {
 		attrs["build-arg:"+k] = v
 	}
-	if req.GetWorkerApp() && len(secrets) > 0 {
-		// Secret mount contents are absent from BuildKit cache keys. Pass an org-scoped
-		// HMAC digest (never raw values) as BERTH_SECRETS_HASH so install and build steps
-		// invalidate whenever any secret changes while staying cached across code-only edits.
-		env := make(map[string]string, len(secrets))
-		for k, v := range secrets {
-			env[k] = string(v)
-		}
-		attrs["build-arg:BERTH_SECRETS_HASH"] = secretsHash(orgKey, env)
+	if req.GetWorkerApp() {
+		setSecretHashes(attrs, orgKey, secrets)
 	}
 }

@@ -187,17 +187,21 @@ func WriteApp(dir string, a App) (string, error) {
 		df.WriteString("USER bun\n")
 		df.WriteString("COPY --chown=bun:bun " + strings.Join(manifests, " ") + " ./\n")
 		if len(keys) > 0 {
-			// HMAC digest passed via build-arg (never raw secrets) busts install and build steps when secrets change.
-			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+			// HMAC digests passed via build-args (never raw secrets) run a step again when a secret
+			// changed; the install step's leaves out what differs in every deployment.
+			df.WriteString("ARG BERTH_INSTALL_HASH\n")
 		}
 		df.WriteString("RUN" + bunCacheMount + mounts.String() + " " + argv(install) + "\n")
 		df.WriteString("COPY --chown=bun:bun . .\n")
 	} else {
 		df.WriteString("COPY --chown=bun:bun . .\nUSER bun\n")
 		if len(keys) > 0 {
-			df.WriteString("ARG BERTH_SECRETS_HASH\n")
+			df.WriteString("ARG BERTH_INSTALL_HASH\n")
 		}
 		df.WriteString("RUN" + bunCacheMount + mounts.String() + " " + argv(install) + "\n")
+	}
+	if len(keys) > 0 {
+		df.WriteString("ARG BERTH_SECRETS_HASH\n")
 	}
 	df.WriteString("RUN" + mounts.String() + " " + argv(c.Build) + "\n")
 	// Fail the build, not the first start, when the build did not produce the entry module.

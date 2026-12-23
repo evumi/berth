@@ -7,10 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -49,9 +51,10 @@ const cacheRevalidateMax = 32
 // Hit-for-Pass bounds: negative cache for uncacheable dynamic GET responses so concurrent
 // requests bypass singleflight instead of head-of-line blocking on <-f.decided.
 const (
-	hfpTTL          = 30 * time.Second
-	hfpShards       = 16
-	hfpMaxPerShard  = 256
+	hfpTTL         = 30 * time.Second
+	hfpShards      = 16
+	hfpMaxPerShard = 256
+	hfpMaxKey      = 4 << 10 // a URL can be a megabyte long, and marks stay until replaced
 )
 
 type hfpEntry struct {
@@ -77,6 +80,11 @@ type edgeCache struct {
 	flights map[string]*cacheFlight
 	// revalidating holds one token per background revalidation in flight.
 	revalidating chan struct{}
+	// compressing holds the token of the one background compression in flight (cachebr.go).
+	compressing chan struct{}
+	compressMu  sync.Mutex
+	closed      bool
+	compressWG  sync.WaitGroup
 
 	hfp [hfpShards]hfpShard
 
@@ -110,7 +118,7 @@ func (f *cacheFlight) decide(store bool) {
 
 func newEdgeCache(dir string, log *slog.Logger, now func() time.Time) *edgeCache {
 	c := &edgeCache{st: newCacheStore(dir, log), now: now, log: log, flights: map[string]*cacheFlight{}, hosts: map[string]*hostCounters{},
-		revalidating: make(chan struct{}, cacheRevalidateMax)}
+		revalidating: make(chan struct{}, cacheRevalidateMax), compressing: make(chan struct{}, 1)}
 	for i := range c.hfp {
 		c.hfp[i].entries = map[string]hfpEntry{}
 	}
@@ -141,6 +149,9 @@ func (c *edgeCache) isHitForPass(key string, now time.Time) bool {
 }
 
 func (c *edgeCache) markHitForPass(key, host, path string, now time.Time) {
+	if len(key) > hfpMaxKey {
+		return // still correct without the mark: such requests wait for one another
+	}
 	sh := &c.hfp[hfpShardIdx(key)]
 	nowNS := now.UnixNano()
 	sh.mu.RLock()
@@ -171,7 +182,7 @@ func (c *edgeCache) markHitForPass(key, host, path string, now time.Time) {
 			}
 		}
 	}
-	sh.entries[key] = hfpEntry{host: host, path: path, expires: exp}
+	sh.entries[key] = hfpEntry{host: host, path: strings.Clone(path), expires: exp}
 	sh.mu.Unlock()
 }
 
@@ -272,8 +283,13 @@ func (c *edgeCache) saveCounters() {
 	}
 }
 
-// close keeps what a restart would lose: the memory tier's entries and the counters.
+// close waits for any in-flight background compression and keeps what a restart would lose:
+// the memory tier's entries and the counters.
 func (c *edgeCache) close() {
+	c.compressMu.Lock()
+	c.closed = true
+	c.compressMu.Unlock()
+	c.compressWG.Wait()
 	c.saveCounters()
 	if !c.enabled.Load() {
 		return
@@ -317,7 +333,39 @@ func (c *edgeCache) configure(cfg *agentpb.EdgeCacheConfig) {
 		c.purgeHitForPass(func(hfpEntry) bool { return false })
 	}
 	c.st.configure(mem, disk, obj)
+	if !enabled {
+		mem = 0
+	}
+	raiseMemoryLimit(mem + maxHotStaticCacheBytes)
 }
+
+// systemMemoryBytes detects total available host/cgroup memory (0 when unknown); overridable in tests.
+var systemMemoryBytes = detectSystemMemory
+
+// raiseMemoryLimit makes room for the edge's caches in the process's soft memory limit, bounded
+// against available system/cgroup memory so an oversized cache setting never disables Go's soft
+// limit. An operator's GOMEMLIMIT stays as set.
+var raiseMemoryLimit = func(caches int64) {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	if base := agentMemoryBase(); base > 0 {
+		if limit := computeMemoryLimit(base, caches, systemMemoryBytes()); limit > 0 {
+			debug.SetMemoryLimit(limit)
+		}
+	}
+}
+
+// agentMemoryBase is the limit the process started with; 0: leave the limit alone.
+var agentMemoryBase = sync.OnceValue(func() int64 {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return 0
+	}
+	if l := debug.SetMemoryLimit(-1); l < math.MaxInt64 {
+		return l
+	}
+	return 0
+})
 
 // sync follows a table change: hosts that left, changed deployment, went to sleep or turned
 // the cache off lose their entries; purges not run before are executed; host counters follow
@@ -439,6 +487,12 @@ func (c *edgeCache) writeMetrics(w http.ResponseWriter) {
 	fmt.Fprintln(w, "# HELP edge_cache_bytes Bytes held per tier.")
 	fmt.Fprintln(w, "# TYPE edge_cache_bytes gauge")
 	fmt.Fprintf(w, "edge_cache_bytes{tier=\"memory\"} %d\nedge_cache_bytes{tier=\"disk\"} %d\n", st.memBytes, st.diskBytes)
+	fmt.Fprintln(w, "# HELP edge_cache_memory_cost_bytes Total memory budget charged (bodies, compressed copies, headers and bookkeeping).")
+	fmt.Fprintln(w, "# TYPE edge_cache_memory_cost_bytes gauge")
+	fmt.Fprintf(w, "edge_cache_memory_cost_bytes %d\n", st.memCost)
+	fmt.Fprintln(w, "# HELP edge_cache_br_bytes Compressed Brotli copies held in memory by entry tier.")
+	fmt.Fprintln(w, "# TYPE edge_cache_br_bytes gauge")
+	fmt.Fprintf(w, "edge_cache_br_bytes{tier=\"memory\"} %d\nedge_cache_br_bytes{tier=\"disk\"} %d\n", st.brBytes-st.diskBrBytes, st.diskBrBytes)
 	fmt.Fprintln(w, "# HELP edge_cache_entries Entries held per tier.")
 	fmt.Fprintln(w, "# TYPE edge_cache_entries gauge")
 	fmt.Fprintf(w, "edge_cache_entries{tier=\"memory\"} %d\nedge_cache_entries{tier=\"disk\"} %d\n", st.memEntries, st.diskEntries)
@@ -621,9 +675,6 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 			ent = nil // old entries used untrusted inbound headers as Vary values
 		}
 	}
-	if ent != nil && !acceptsEncoding(r, ent.encoding) {
-		ent = nil
-	}
 	if ent != nil && e.analytics != nil && isHTML(ent.header) {
 		ent = nil // stored before analytics was on: a hit would skip the snippet
 	}
@@ -658,7 +709,7 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 			case <-r.Context().Done():
 				return
 			}
-			if fe := f.entry; fe != nil && slicesEqual(varyValues(r.Header, fe.vary), fe.varyVals) && acceptsEncoding(r, fe.encoding) {
+			if fe := f.entry; fe != nil && slicesEqual(varyValues(r.Header, fe.vary), fe.varyVals) && entryAcceptsEncoding(r, fe) {
 				if s.serveEntry(w, r, fe, cacheHit, rid) {
 					return
 				}
@@ -755,6 +806,11 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			}
 			return actPass
 		}
+		if brEligibleHeaders(status, h, p.encoding) {
+			if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err != nil || (cl >= cacheBrMin && cl <= cacheBrMax) {
+				addVary(h, "Accept-Encoding")
+			}
+		}
 		params = p
 		return actTee
 	})
@@ -766,9 +822,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	case cw.act == actDiscard && verdict == cacheRevalidated:
 		h := refreshedHeader(ent.header, storedHeader(cw.hdr))
 		p, ok := responsePolicy(ent.status, h, start, respTime)
-		if !ok {
-			// The 304's headers make the entry unstorable (private, no-store, a Set-Cookie):
-			// it goes, and the client gets the origin's own answer.
+		if !ok || !sameVarySet(p.vary, ent.vary) {
+			// A 304 can forbid storage or change the fields in the variant key.
+			// Only a foreground request still needs an answer from the origin.
 			c.st.removeKey(ent.key)
 			if w != nil {
 				s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
@@ -789,7 +845,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
 		return nil
 	case cw.stored():
-		ne := &cacheEntry{primary: key, host: host, deploy: deploymentOf(e), path: r.URL.EscapedPath(), status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
+		ne := &cacheEntry{primary: key, host: host, deploy: deploymentOf(e), path: strings.Clone(r.URL.EscapedPath()), status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
 			storedAt: respTime, initAge: params.initAge, ttl: params.ttl, swr: params.swr, sie: params.sie, vary: params.vary, varyVals: varyValues(r.Header, params.vary),
 			encoding: params.encoding, etag: params.etag, lastMod: params.lastMod}
 		ne.header.Set("Content-Length", strconv.Itoa(len(ne.body)))
@@ -876,49 +932,73 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	if w == nil {
 		return true
 	}
-	host := hostOnly(r.Host)
-	var body io.ReadCloser
-	if r.Method == http.MethodGet && !notModified(r, ent) {
-		var err error
-		if body, err = s.cache.st.open(ent); err != nil {
-			s.cache.st.removeEntry(ent)
-			return false
-		}
-		defer body.Close()
+	br := s.cache.brFor(r, ent)
+	if br == nil && !acceptsEncoding(r, ent.encoding) {
+		// Concurrent disk-br eviction removed the only representation this client accepts.
+		return false
 	}
-	s.cache.count(host, result)
+	unchanged := notModified(r, ent)
+	var memBody []byte
+	var diskBody io.ReadCloser
+	if r.Method == http.MethodGet && !unchanged {
+		if br != nil {
+			memBody = br
+		} else if !ent.disk {
+			memBody = ent.body
+		} else {
+			var err error
+			if diskBody, err = s.cache.st.open(ent); err != nil {
+				s.cache.st.removeEntry(ent)
+				return false
+			}
+			defer diskBody.Close()
+		}
+	}
+	s.cache.count(ent.host, result)
 	h := w.Header()
-	age := strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10)
-	if notModified(r, ent) {
+	status := ent.status
+	if unchanged {
+		status = http.StatusNotModified
 		for _, k := range notModifiedHeaders {
 			if v := ent.header.Values(k); len(v) > 0 {
-				h[k] = append([]string(nil), v...)
+				h[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
 			}
 		}
-		h.Set("Age", age)
-		h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
-		h.Set(CacheHeader, result)
-		w.WriteHeader(http.StatusNotModified)
-		return true
+		if br != nil {
+			weakenETag(h)
+		}
+	} else {
+		for k, vals := range ent.header {
+			h[k] = append([]string(nil), vals...)
+		}
+		if br != nil {
+			brHeader(h, len(br))
+		}
+		// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
+		if len(h["Server-Timing"]) > 0 {
+			stripBerthTiming(h)
+		}
+		h["Server-Timing"] = append(h["Server-Timing"], s.ingressTiming)
 	}
-	for k, vals := range ent.header {
-		h[k] = append([]string(nil), vals...)
+	if ent.br != nil {
+		addVary(h, "Accept-Encoding")
 	}
-	// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
-	stripBerthTiming(h)
-	h.Add("Server-Timing", ingressTiming(s.tag))
-	h.Set("Age", age)
+	h.Set("Age", strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10))
 	h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
 	h.Set(CacheHeader, result)
-	w.WriteHeader(ent.status)
-	if body != nil {
+	w.WriteHeader(status)
+	if memBody != nil || diskBody != nil {
 		// A hit does not pass the response inspection, which is where a request gives back its
 		// WAF response transaction. Give it back before the body: a slow reader of a large
 		// cached object otherwise keeps one for as long as it reads.
 		if state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState); state != nil {
 			state.finish()
 		}
-		_, _ = io.Copy(w, body)
+		if memBody != nil {
+			_, _ = w.Write(memBody)
+		} else {
+			_, _ = io.Copy(w, diskBody)
+		}
 	}
 	return true
 }

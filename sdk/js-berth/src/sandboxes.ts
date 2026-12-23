@@ -274,7 +274,7 @@ export interface WebSocketLike {
 export type WebSocketFactory = (url: string, init: { headers: Record<string, string> }) => WebSocketLike;
 
 export interface SandboxRequestOptions {
-  /** Per-request timeout override in milliseconds. */
+  /** Per-request timeout override in milliseconds, for the whole request including its body. */
   timeoutMs?: number;
   /** Optional caller AbortSignal to cancel the request. */
   signal?: AbortSignal;
@@ -443,7 +443,7 @@ export interface SandboxClientOptions {
   projectId?: string;
   /** Bearer access token with sandboxes:read / sandboxes:write. Default: BERTH_TOKEN. */
   token?: string;
-  /** Default request timeout in ms (default 90000). */
+  /** Default request timeout in ms (default 90000). A download only has to keep moving. */
   timeoutMs?: number;
   /** Custom fetch implementation. Default: globalThis.fetch. */
   fetch?: FetchLike;
@@ -1261,20 +1261,63 @@ export class SandboxClient {
     if (query.external_user_id) params.set('external_user_id', query.external_user_id);
     if (query.template) params.set('template', query.template);
     const url = `${this.sandboxBaseUrl(base, orgId, projectId)}/usage/export?${params.toString()}`;
-    const res = await fetchWithTimeout(f, url, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, this.timeoutMs, reqOpts);
-    const text = await res.text();
-    if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
-    return text;
+    return fetchWithTimeout(f, url, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, this.timeoutMs, reqOpts, async (res, progress) => {
+      const text = isStreamed(res) ? new TextDecoder().decode(await readBody(res, progress)) : await res.text();
+      if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
+      return text;
+    });
   }
 }
 
-async function fetchWithTimeout(
+/** Not every fetch that can be passed in has a web stream as its body. */
+const isStreamed = (res: Response) => typeof res.body?.getReader === 'function';
+
+/** The whole body; calls progress for every chunk of it. */
+async function readBody(res: Response, progress: () => void): Promise<Uint8Array> {
+  if (!res.body || !isStreamed(res)) return new Uint8Array(await res.arrayBuffer());
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+      progress();
+    }
+  } catch (e) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel failures on an already-errored stream
+    }
+    throw e;
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * read consumes the response, so the signal and a timeout given with the request cover the body as
+ * well as the headers. The default timeout knows nothing about the size of the body: it only ends a
+ * transfer that stalls, and starts again whenever read calls progress.
+ */
+async function fetchWithTimeout<T>(
   f: FetchLike,
   url: string,
   init: { method: string; headers: Record<string, string>; body?: string | Uint8Array },
   defaultTimeoutMs: number | undefined,
-  reqOpts?: SandboxRequestOptions,
-): Promise<Response> {
+  reqOpts: SandboxRequestOptions | undefined,
+  read: (res: Response, progress: () => void) => Promise<T>,
+): Promise<T> {
   const effectiveTimeoutMs =
     reqOpts?.timeoutMs !== undefined ? reqOpts.timeoutMs : reqOpts?.signal ? undefined : defaultTimeoutMs;
   const ctrl = new AbortController();
@@ -1290,16 +1333,21 @@ async function fetchWithTimeout(
   }
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  if (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) {
+  const startTimer = () => {
+    if (effectiveTimeoutMs === undefined || effectiveTimeoutMs <= 0) return;
+    clearTimeout(timer);
     timer = setTimeout(() => {
       timedOut = true;
       ctrl.abort();
     }, effectiveTimeoutMs);
     (timer as unknown as { unref?: () => void }).unref?.();
-  }
+  };
+  const progress = reqOpts?.timeoutMs === undefined ? startTimer : () => {};
+  startTimer();
   try {
-    return await f(url, { ...init, signal: ctrl.signal });
+    return await read(await f(url, { ...init, signal: ctrl.signal }), progress);
   } catch (e) {
+    if (e instanceof BerthError) throw e;
     if (timedOut) throw new BerthError('timeout', `request timed out after ${effectiveTimeoutMs} ms`);
     throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
   } finally {
@@ -1537,7 +1585,7 @@ export class SandboxDataClient {
     const params = new URLSearchParams({ path: p });
     if (opts.mode) params.set('mode', opts.mode);
     if (opts.archiveTarGz) params.set('format', 'tar.gz');
-    const res = await fetchWithTimeout(
+    return fetchWithTimeout(
       f,
       `${this.baseUrl}/files/stream?${params.toString()}`,
       {
@@ -1550,10 +1598,12 @@ export class SandboxDataClient {
       },
       this.timeoutMs,
       opts,
+      async (res) => {
+        const text = await res.text();
+        if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
+        return text ? (JSON.parse(text) as SandboxFileWriteResult) : { path: p };
+      },
     );
-    const text = await res.text();
-    if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
-    return text ? (JSON.parse(text) as SandboxFileWriteResult) : { path: p };
   }
 
   async downloadFileStream(
@@ -1566,7 +1616,7 @@ export class SandboxDataClient {
     const f = this.getFetch();
     const params = new URLSearchParams({ path: p });
     if (opts.archiveTarGz) params.set('format', 'tar.gz');
-    const res = await fetchWithTimeout(
+    return fetchWithTimeout(
       f,
       `${this.baseUrl}/files/stream?${params.toString()}`,
       {
@@ -1575,12 +1625,14 @@ export class SandboxDataClient {
       },
       this.timeoutMs,
       opts,
+      async (res, progress) => {
+        if (res.status < 200 || res.status > 299) {
+          const text = await res.text();
+          throw responseError(res.status, text, res.headers.get('retry-after'));
+        }
+        return readBody(res, progress);
+      },
     );
-    if (res.status < 200 || res.status > 299) {
-      const text = await res.text();
-      throw responseError(res.status, text, res.headers.get('retry-after'));
-    }
-    return new Uint8Array(await res.arrayBuffer());
   }
 
   async *watchFiles(path = '/home/user', opts: { debounceMs?: number; signal?: AbortSignal } = {}): AsyncIterable<SandboxWatchEvent> {
@@ -1589,16 +1641,20 @@ export class SandboxDataClient {
     const p = path.trim() || '/home/user';
     const params = new URLSearchParams({ path: p });
     if (opts.debounceMs) params.set('debounce_ms', String(opts.debounceMs));
-    const res = await fetchWithTimeout(
-      f,
-      `${this.baseUrl}/files/watch?${params.toString()}`,
-      {
+    if (opts.signal?.aborted) return;
+    let res: Response;
+    try {
+      // No timeout: SSE watch streams are long-lived. The signal goes to fetch itself so it
+      // still cancels the stream after the headers arrived.
+      res = await f(`${this.baseUrl}/files/watch?${params.toString()}`, {
         method: 'GET',
         headers: { authorization: `Bearer ${this.token}`, accept: 'text/event-stream' },
-      },
-      undefined, // SSE watch streams are long-lived; cancel via opts.signal.
-      { signal: opts.signal },
-    );
+        signal: opts.signal ?? new AbortController().signal,
+      });
+    } catch (e) {
+      if (opts.signal?.aborted) return;
+      throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
+    }
     if (res.status < 200 || res.status > 299) {
       const text = await res.text();
       throw responseError(res.status, text, res.headers.get('retry-after'));
@@ -1676,7 +1732,13 @@ export class SandboxDataClient {
       return;
     }
 
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      if (opts.signal?.aborted) return;
+      throw new BerthError('network', `watch stream failed: ${(e as Error)?.message ?? e}`, { cause: e });
+    }
     for (const rawLine of text.split(/\r?\n/)) {
       const ev = processLine(rawLine);
       if (ev) yield ev;

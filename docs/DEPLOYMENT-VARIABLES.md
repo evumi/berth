@@ -103,12 +103,16 @@ Dockerfile example:
 ```dockerfile
 FROM node:22 AS build
 WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
 ARG BERTH_ENV
 ARG BERTH_DEPLOYMENT_ID
 ARG BERTH_GIT_COMMIT_SHA
-RUN npm ci && npm run build
+RUN npm run build
 ```
+
+A `RUN` after an `ARG` runs again whenever the value changes, and `BERTH_DEPLOYMENT_ID` changes in every deployment: declare these arguments after the step that installs dependencies. The builds Berth generates do the same: the install step is reused until the lockfile or one of your build variables changes, and the build step runs in every deployment.
 
 Node.js / Bun runtime example:
 

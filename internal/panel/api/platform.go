@@ -69,19 +69,13 @@ func (o userOrg) CountServices(ctx context.Context) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	ps, err := o.OrgStore.Projects(ctx)
+	all, err := o.OrgStore.OrgServices(ctx)
 	if err != nil {
 		return n, err
 	}
-	for _, p := range ps {
-		all, err := o.OrgStore.Services(ctx, p.ID)
-		if err != nil {
-			return n, err
-		}
-		for _, svc := range all {
-			if svc.Platform == core.PlatformValkey {
-				n--
-			}
+	for _, svc := range all {
+		if svc.Platform == core.PlatformValkey {
+			n--
 		}
 	}
 	return n, nil
@@ -147,11 +141,6 @@ func (o userOrg) Instance(ctx context.Context, id string) (*core.Instance, error
 		return nil, fmt.Errorf("instance %s: %w", id, core.ErrNotFound)
 	}
 	return i, err
-}
-
-// QuotaServices includes dedicated storage while keeping it hidden from service APIs.
-func (o userOrg) QuotaServices(ctx context.Context, projectID string) ([]core.Service, error) {
-	return o.OrgStore.Services(ctx, projectID)
 }
 
 // Domains hides domains of platform-managed services from user-facing APIs.

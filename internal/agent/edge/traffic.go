@@ -396,15 +396,15 @@ func (c *edgeTrafficCollector) recordWithAddr(
 			EnvironmentID: envID,
 			AtNS:          now.UnixNano(),
 			RequestID:     requestID,
-			Host:          truncateString(host, maxTrafficHostLen),
-			Method:        truncateString(method, 16),
-			Path:          truncateString(cleanPath, maxTrafficPathLen),
-			RouteKey:      truncateString(evRoute, maxTrafficPathLen),
+			Host:          truncateUTF8(host, maxTrafficHostLen),
+			Method:        methodName(method),
+			Path:          truncateUTF8(cleanPath, maxTrafficPathLen),
+			RouteKey:      truncateUTF8(evRoute, maxTrafficPathLen),
 			Status:        int32(status),
 			Bytes:         respBytes,
 			DurationUS:    durationUS,
 			TrafficClass:  trafficClassString(cls, isProbe),
-			ReferrerHost:  truncateString(ref, maxTrafficHostLen),
+			ReferrerHost:  strings.Clone(truncateUTF8(ref, maxTrafficHostLen)),
 			VisitorHash:   vhHex,
 		})
 	}
@@ -786,6 +786,17 @@ func sanitizeTrafficUTF8(s string) string {
 	return s
 }
 
+// methodName is a request's method on its own. net/http's is a slice of the request line, so even
+// "GET" would keep the URL behind it for as long as the method is kept.
+func methodName(m string) string {
+	for _, known := range [...]string{http.MethodGet, http.MethodPost, http.MethodHead, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions} {
+		if m == known {
+			return known
+		}
+	}
+	return strings.Clone(truncateUTF8(m, 16))
+}
+
 func sanitizeTrafficPath(raw string) string {
 	if raw == "" {
 		return "/"
@@ -822,9 +833,12 @@ func incBoundedMap(m *map[string]uint64, other *uint64, key string, delta uint64
 	if *m == nil {
 		*m = map[string]uint64{}
 	}
-	if _, exists := (*m)[key]; !exists && len(*m) >= limit {
-		*other += delta
-		return
+	if _, exists := (*m)[key]; !exists {
+		if len(*m) >= limit {
+			*other += delta
+			return
+		}
+		key = strings.Clone(key) // it may be a slice of a long URL or header
 	}
 	(*m)[key] += delta
 }
@@ -844,7 +858,7 @@ func incBoundedAsset(m *map[string]*trafficAssetStat, otherReqs, otherBytes *uin
 			return
 		}
 		st = &trafficAssetStat{}
-		(*m)[key] = st
+		(*m)[strings.Clone(key)] = st
 	}
 	st.requests += reqs
 	st.bytes += bytes

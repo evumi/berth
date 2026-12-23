@@ -107,12 +107,9 @@ func (o *Orchestrator) MigrateService(ctx context.Context, orgID, serviceID, env
 		}
 		return nil, err
 	}
-	o.mu.Lock()
-	base := o.runCtx
-	o.mu.Unlock()
 	out := *m
 	o.bg.Add(1)
-	go o.runMigration(base, m)
+	go o.runMigration(o.runCtx, m)
 	return &out, nil
 }
 
@@ -169,6 +166,8 @@ func (o *Orchestrator) migrationTargetReady(ctx context.Context, svc *core.Servi
 		return fmt.Errorf("node %s does not run services (it is not a worker): %w", nodeName(*n), core.ErrConflict)
 	case n.Cordoned:
 		return fmt.Errorf("node %s is cordoned: %w", nodeName(*n), core.ErrConflict)
+	case n.Ephemeral && svc.KeepsData():
+		return fmt.Errorf("node %s is a temporary cloud machine, and the service's data would be deleted with it: %w", nodeName(*n), core.ErrConflict)
 	case n.Status != core.NodeOnline || n.OfflineState != core.NodeInService || !o.connected(n.ID):
 		return fmt.Errorf("node %s is not online and in service: %w", nodeName(*n), core.ErrConflict)
 	case len(svc.DeploymentRegions) > 0 && n.Region == "":
@@ -178,12 +177,19 @@ func (o *Orchestrator) migrationTargetReady(ctx context.Context, svc *core.Servi
 	}
 	// Check direct public port availability and capabilities on toNode when migrating production.
 	if svc.Source.Type != core.SourceDatabase {
-		if env, err := o.store.Org(svc.OrgID).Environment(ctx, envID); err == nil && env.Kind == core.EnvProduction {
+		env, err := o.store.Org(svc.OrgID).Environment(ctx, envID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		if err == nil && env.Kind == core.EnvProduction {
 			ports, err := o.store.Org(svc.OrgID).ServicePublicPorts(ctx, svc.ID)
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return err
 			}
 			if dbexternal.HasDirectPorts(ports) {
+				if n.Ephemeral {
+					return fmt.Errorf("node %s is a temporary cloud machine, and services with direct public ports require a permanent node: %w", nodeName(*n), core.ErrConflict)
+				}
 				ok, why, err := o.publicPortNodeCanHost(ctx, *n, svc.ID, ports)
 				if err != nil {
 					return err

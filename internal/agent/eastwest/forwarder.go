@@ -305,9 +305,11 @@ type forwardState struct {
 	extRoutes []netfwd.RouteSpec
 	extRules  []ExternalRule
 	// extWithheld: external listeners not served because their allowlist is not enforced;
-	// extServed: route keys the dataplane serves (under Manager.mu).
+	// extServed: route keys the dataplane serves; extFiltered: by route key, the allowlist the
+	// kernel's rules held when it was last applied with rules in place (under Manager.mu).
 	extWithheld []string
 	extServed   map[string]bool
+	extFiltered map[string]string
 	// extClosing: ports of served listeners the applied set dropped. Their rule becomes a DROP
 	// until the listener has closed (rules go in before a listener opens and come out after it
 	// closed); the next reconcile removes it. Under Manager.mu.
@@ -616,30 +618,57 @@ func (m *Manager) natReadyLocked() bool {
 	return m.fwd.nat
 }
 
+// canonicalAllowKey returns an order- and duplicate-independent key for a
+// port's allowlist, using canonical masked CIDR strings.
+func canonicalAllowKey(allow []netip.Prefix) string {
+	if len(allow) == 0 {
+		return ""
+	}
+	ss := make([]string, len(allow))
+	for i, p := range allow {
+		ss[i] = p.Masked().String()
+	}
+	sort.Strings(ss)
+	ss = slices.Compact(ss)
+	return strings.Join(ss, ",")
+}
+
 // applyExternalLocked serves the external TLS listeners, after isolateLocked wrote their
-// allowlists. A listener whose allowlist restricts its sources is not opened while the rules are
-// not enforced (ARCHITECTURE §14 "Enforcement failure"); one already served keeps serving, as a
-// container keeps publishing, while the rules are retried. A closed one is never served.
+// allowlists. A listener whose allowlist restricts its sources is not served while the rules are
+// not enforced (ARCHITECTURE §14 "Enforcement failure"), except one the kernel already filters by
+// this same list: a failed periodic rewrite changes nothing there. A closed one is never served.
 func (m *Manager) applyExternalLocked() error {
 	ext := m.externalApplier()
 	if ext == nil {
 		return nil
 	}
+	defer m.publishIngressStatusLocked()
 	enforced, why, _ := m.ExternalAllowlist()
 	var serve []netfwd.RouteSpec
 	var withheld []string
-	served := map[string]bool{}
+	served, filtered := map[string]bool{}, map[string]string{}
 	for i, sp := range m.fwd.extRoutes {
 		r := m.fwd.extRules[i]
 		if r.Closed {
 			continue
 		}
-		if len(r.Allow) > 0 && !enforced && !m.fwd.extServed[sp.Key] {
+		allow := canonicalAllowKey(r.Allow)
+		kept := m.fwd.extServed[sp.Key] && m.fwd.extFiltered[sp.Key] == allow
+		if len(r.Allow) > 0 && !enforced && !kept {
 			withheld = append(withheld, strconv.Itoa(int(r.HostPort)))
 			continue
 		}
 		serve = append(serve, sp)
 		served[sp.Key] = true
+		if enforced || kept {
+			filtered[sp.Key] = allow
+		}
+	}
+	// isolateLocked already rewrote BERTH-EXTERNAL-INPUT when enforced is true: record what the
+	// kernel actually filters now so a partial ext.Apply failure cannot leave a stale allowlist
+	// cached and fail open if a subsequent rule rewrite fails.
+	if enforced {
+		m.fwd.extFiltered = filtered
 	}
 	m.fwd.extWithheld = withheld
 	var werr error
@@ -653,7 +682,7 @@ func (m *Manager) applyExternalLocked() error {
 	}
 	err := ext.Apply(serve)
 	if err == nil {
-		m.fwd.extServed = served
+		m.fwd.extServed, m.fwd.extFiltered = served, filtered
 		if len(m.fwd.extClosing) > 0 {
 			m.spawn(m.reconcileLater) // the closed listeners' DROP rules go now
 		}

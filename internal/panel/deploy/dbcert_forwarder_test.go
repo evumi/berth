@@ -52,7 +52,7 @@ func setNodeIPs(t *testing.T, e *tenv, ips map[string]string) {
 // missing from DBRecordsWanted and certs.reconcileDBRecords deleted its specific A record.
 func TestDBRecordsWantedForwarderRedis(t *testing.T) {
 	e := newTestEnv(t, 2)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	svc := forwarderRedisSetup(t, e, "org8", "eta", "svc_rd8", "cache8", "node1")
 	setNodeIPs(t, e, map[string]string{"node1": "203.0.113.21", "node2": "203.0.113.22"})
@@ -100,7 +100,7 @@ func TestDBRecordsWantedForwarderRedis(t *testing.T) {
 // proxy stays out of the wanted set (unchanged behavior).
 func TestDBRecordsWantedMemberOnlyPostgresStaysOut(t *testing.T) {
 	e := newTestEnv(t, 1)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	svc := newPlatformOrg(t, e, "org9", "theta", "svc_pg9", "pg9", "postgres")
 	if err := e.st.Org("org9").SetExternalAccess(ctx, &store.ExternalAccess{OrgID: "org9", ServiceID: svc.ID, Enabled: true, TLS: true, TLSIssuer: platformTLSIssuer, NodeID: "node1", Port: 25432}); err != nil {
@@ -140,7 +140,7 @@ func TestOnDBCertificateForwarderRedis(t *testing.T) {
 		return a, trig
 	}
 	e.start()
-	defer e.stop()
+	e.stop()
 	svc := forwarderRedisSetup(t, e, "org10", "iota", "svc_rd10", "cache10", "node1")
 	certPEM, keyPEM, err := dbexternal.IssueCert([]string{"iota-cache10.db.example.com"}, time.Now())
 	if err != nil {

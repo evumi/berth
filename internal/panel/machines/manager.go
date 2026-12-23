@@ -549,7 +549,41 @@ func (m *Manager) SetKillSwitch(ctx context.Context, paused bool, reason, actorI
 		if err != nil {
 			return ks, 0, err
 		}
+		// Protect enrolled berth_node machines that hold durable tenant data (volumes,
+		// database members, live stateful instances, or persistent/volume sandboxes), fail-closed.
+		liveByNode := make(map[string][]*core.Instance)
+		live, liveErr := m.st.System().AllLiveInstances(ctx)
+		if liveErr == nil {
+			for i := range live {
+				li := &live[i]
+				if li.NodeID != "" {
+					liveByNode[li.NodeID] = append(liveByNode[li.NodeID], li)
+				}
+			}
+		}
+		_, dataSandboxByNode, sbxErr := m.sandboxNodeState(ctx)
+		if dataSandboxByNode == nil {
+			dataSandboxByNode = map[string]bool{}
+		}
+		pins := sync.OnceValues(func() (map[string]bool, error) { return m.dataNodes(ctx) })
 		for _, inst := range list {
+			if inst.BootstrapMode == core.BootstrapBerthNode && inst.NodeID != "" {
+				dataErr := liveErr
+				if dataErr == nil {
+					dataErr = sbxErr
+				}
+				if dataErr == nil {
+					if _, sbxVol, nerr := m.checkNodeSandboxes(ctx, inst.NodeID); nerr != nil {
+						dataErr = nerr
+					} else if sbxVol {
+						dataSandboxByNode[inst.NodeID] = true
+					}
+				}
+				if m.holdsData(ctx, inst, liveByNode[inst.NodeID], dataSandboxByNode, dataErr, pins) {
+					m.log.Warn("kill-switch skipping elastic machine holding tenant data", "machine", inst.ID, "node", inst.NodeID)
+					continue
+				}
+			}
 			if err := m.DeleteMachine(ctx, inst.ID); err != nil {
 				m.log.Warn("kill-switch delete machine failed", "machine", inst.ID, "err", err)
 				continue
@@ -654,6 +688,8 @@ func (m *Manager) Acquire(ctx context.Context, req AcquireRequest) (*AcquireResu
 		inst, err := m.ProvisionMachine(ctx, ProvisionRequest{
 			PoolID:     pool.ID,
 			BoundOrgID: req.OrgID,
+			// A VM built for work that may not take a warm one must not become one.
+			SingleUse: pool.BootstrapMode == core.BootstrapStandaloneRunner && !req.AllowReuseHourly,
 		})
 		if err != nil {
 			if errors.Is(err, ErrKillSwitchActive) {
@@ -775,6 +811,9 @@ func poolHasRole(r core.MachinePoolRoles, role string) bool {
 type ProvisionRequest struct {
 	PoolID     string
 	BoundOrgID string
+	// SingleUse makes the instance ephemeral and unbound whatever the pool's reuse_policy says.
+	// Everything after creation reads the instance's policy, never the pool's.
+	SingleUse bool
 }
 
 // ProvisionMachine enforces Kill Switch + pool/provider quotas, persists Intent before calling
@@ -819,8 +858,12 @@ func (m *Manager) ProvisionMachine(ctx context.Context, req ProvisionRequest) (*
 	}
 	name := "berth-" + strings.ReplaceAll(machineID, "_", "-")
 
+	reuse := pool.ReusePolicy
+	if req.SingleUse {
+		reuse = core.ReuseEphemeralVM
+	}
 	boundOrg := ""
-	if pool.BootstrapMode == core.BootstrapStandaloneRunner && pool.ReusePolicy == core.ReuseSameOrgHourly {
+	if pool.BootstrapMode == core.BootstrapStandaloneRunner && reuse == core.ReuseSameOrgHourly {
 		boundOrg = req.BoundOrgID
 	}
 
@@ -833,7 +876,7 @@ func (m *Manager) ProvisionMachine(ctx context.Context, req ProvisionRequest) (*
 		Arch:               pool.Arch,
 		State:              core.MachineIntent,
 		BootstrapMode:      pool.BootstrapMode,
-		ReusePolicy:        pool.ReusePolicy,
+		ReusePolicy:        reuse,
 		BoundOrgID:         boundOrg,
 		BootstrapTokenHash: bootHash,
 		BootstrapExpiresAt: now.Add(defaultBootstrapTTL),

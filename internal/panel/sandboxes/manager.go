@@ -897,6 +897,7 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		MemoryMB:               memoryMB,
 		RequireRunsc:           runtimeMode == core.SandboxRuntimeRunsc,
 		RequireEgressIsolation: networkMode != core.SandboxNetworkIsolated,
+		Persistent:             lifecycleMode == core.SandboxLifecyclePersistent || storageMode == core.SandboxStorageVolume,
 	})
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {

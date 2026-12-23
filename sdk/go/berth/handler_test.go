@@ -1,10 +1,13 @@
 package berth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -86,6 +89,39 @@ func TestHandlerQueue(t *testing.T) {
 			}
 			if string(m2.Body) != "\x00\x01" || m2.ContentType != "bytes" || m2.Attempts != 2 || string(m3.Body) != "hi" {
 				t.Fatalf("m2 %+v m3 %+v", m2, m3)
+			}
+		})
+	}
+}
+
+func TestFailedBatchKeepsAcks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		do   func(b *MessageBatch)
+		code int
+		body string
+	}{
+		{"acknowledged messages", func(b *MessageBatch) {
+			b.Messages[0].Ack()
+			b.Messages[1].Retry(RetryOptions{DelaySeconds: 30})
+		}, 200, `{"acks":["m1"],"retries":[{"id":"m2","delaySeconds":30}],"retryAll":{},"failed":true}`},
+		{"the whole batch", func(b *MessageBatch) { b.AckAll() }, 200, `{"acks":[],"retries":[],"ackAll":true,"failed":true}`},
+		{"nothing acknowledged", func(b *MessageBatch) { b.Messages[0].Retry(RetryOptions{}) }, 500, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			defer log.SetOutput(log.Writer()) // SetDefault redirects it
+			defer slog.SetDefault(slog.Default())
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+			code, body := serve(Handlers{Queue: func(_ context.Context, b *MessageBatch) error {
+				tc.do(b)
+				return errors.New("smtp down")
+			}}, signedRequest("queue", testBatch, handlerSecret, time.Now()))
+			if strings.Contains(logged.String(), "smtp down") == (tc.code == 500) {
+				t.Fatalf("the error has to be logged when the answer does not carry it: %d, log %q", code, logged.String())
+			}
+			if code != tc.code || tc.body != "" && strings.TrimSpace(body) != tc.body {
+				t.Fatalf("%d %s, want %d %s", code, body, tc.code, tc.body)
 			}
 		})
 	}

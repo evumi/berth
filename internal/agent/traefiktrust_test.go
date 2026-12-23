@@ -284,7 +284,8 @@ func TestUpdateTrustedProxiesDebouncesABurstIntoOneRestart(t *testing.T) {
 	srv := f.server(t)
 	defer srv.Close()
 	dir := t.TempDir()
-	p := &ingressSetup{cli: dockerClient(t, srv.URL), cfg: Config{DataDir: dir}, node: "n1", trustDebounce: 30 * time.Millisecond}
+	// Every call writes a file: the burst has to fit even on a busy machine.
+	p := &ingressSetup{cli: dockerClient(t, srv.URL), cfg: Config{DataDir: dir}, node: "n1", trustDebounce: 300 * time.Millisecond}
 
 	p.updateTrustedProxies([]string{"10.0.0.0/8"})
 	p.updateTrustedProxies([]string{"10.0.0.0/8", "172.16.0.0/12"})

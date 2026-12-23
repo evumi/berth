@@ -6,7 +6,7 @@ import { wafAPI, type WAFCondition, type WAFConditionField, type WAFConditionOp,
 import { WAF_LIMITS, WAF_METHODS, WAF_FIELDS, FIELD_OPS, applyBody, blankCondition, blankRule, cleanInput, conditionError, defaultParams, groupPresets, paramErrors, parseValues, presetApplied, recommendedToAdd, ruleErrors, ruleToInput, ruleUpdate, ruleValid, summarizeCondition, unavailable, type SummaryLabels } from '@/lib/waf-rules'
 import { ErrorState, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
-import { toastError } from './shell'
+import { toastError } from './toast-error'
 import { SwitchRow } from './project-settings'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'

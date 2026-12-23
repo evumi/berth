@@ -534,11 +534,14 @@ func (c *cluster) placeMode(ctx context.Context, prefer []string, strict bool) (
 	// first; one without can only hold a member the others never need to dial.
 	var meshed, free []string
 	for _, n := range all {
-		if !used[n.ID] {
-			free = append(free, n.ID)
-			if n.BackendIP != "" && !core.LoopbackBackend(n.BackendIP) {
-				meshed = append(meshed, n.ID)
-			}
+		// The placer takes a listed node for one the member is bound to, so nodes that get no new
+		// data are left out here.
+		if used[n.ID] || n.Cordoned || n.Ephemeral || n.OfflineState != core.NodeInService {
+			continue
+		}
+		free = append(free, n.ID)
+		if n.BackendIP != "" && !core.LoopbackBackend(n.BackendIP) {
+			meshed = append(meshed, n.ID)
 		}
 	}
 	for _, cand := range [][]string{meshed, free} {

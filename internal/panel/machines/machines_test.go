@@ -48,6 +48,12 @@ func (f fakePanelInfo) AgentEndpoints(context.Context) ([]string, error) {
 
 func setupTestManager(t *testing.T, caps cloudprov.Capabilities) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time]) {
 	t.Helper()
+	mgr, fp, nc, clock, _ := setupTestManagerDB(t, caps, nil)
+	return mgr, fp, nc, clock
+}
+
+func setupTestManagerDB(t *testing.T, caps cloudprov.Capabilities, wrap func(store.Store) store.Store) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time], *sqlite.DB) {
+	t.Helper()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -71,8 +77,12 @@ func setupTestManager(t *testing.T, caps cloudprov.Capabilities) (*machines.Mana
 	clock := &atomic.Pointer[time.Time]{}
 	clock.Store(&nowVal)
 
+	var st store.Store = db
+	if wrap != nil {
+		st = wrap(st)
+	}
 	mgr, err := machines.New(machines.Config{
-		Store:    db,
+		Store:    st,
 		Secrets:  box,
 		Registry: reg,
 		Nodes:    nc,
@@ -83,7 +93,7 @@ func setupTestManager(t *testing.T, caps cloudprov.Capabilities) (*machines.Mana
 	if err != nil {
 		t.Fatal(err)
 	}
-	return mgr, fp, nc, clock
+	return mgr, fp, nc, clock, db
 }
 
 func TestBerthNodeProvisionBootstrapAndPerSecondReclaim(t *testing.T) {
@@ -307,16 +317,43 @@ func TestVultrHourlySameOrgReuseAndBoundaryReclaim(t *testing.T) {
 	}
 }
 
+type failedMachineLookup struct{ store.Store }
+type failedMachineSystem struct{ store.SystemStore }
+
+func (s failedMachineLookup) System() store.SystemStore {
+	return failedMachineSystem{s.Store.System()}
+}
+
+func (failedMachineSystem) MachineByProviderID(context.Context, string, string) (*core.MachineInstance, error) {
+	return nil, errors.New("store unavailable")
+}
+
+func TestOrphanSweepKeepsMachineWhenLookupFails(t *testing.T) {
+	mgr, fp, _, clock, _ := setupTestManagerDB(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond},
+		func(st store.Store) store.Store { return failedMachineLookup{st} })
+	if _, err := mgr.CreateProvider(t.Context(), machines.CreateProviderInput{
+		Name: "guard", Kind: core.CloudProviderFake, Credentials: []byte("test-key"), Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fp.PlantOrphan(cloudprov.Instance{ID: "maybe-owned", State: "running",
+		Labels: map[string]string{"berth-panel": "pnl-test01"}, CreatedAt: clock.Load().Add(-time.Hour)})
+	rep, err := mgr.ReconcileOnce(t.Context())
+	if err != nil || rep.OrphansDeleted != 0 || fp.Deletes.Load() != 0 {
+		t.Fatalf("sweep after lookup failure: %+v err=%v deletes=%d", rep, err, fp.Deletes.Load())
+	}
+}
+
 func TestOrphanSweepAndKillSwitch(t *testing.T) {
 	mgr, fp, _, clock := setupTestManager(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond})
 	ctx := context.Background()
 
 	prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{
-		Name:        "gcp-guard",
-		Kind:        core.CloudProviderFake,
-		Credentials: []byte("key-abcd"),
+		Name:         "gcp-guard",
+		Kind:         core.CloudProviderFake,
+		Credentials:  []byte("key-abcd"),
 		MaxInstances: 5,
-		Enabled:     true,
+		Enabled:      true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -721,5 +758,512 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	}
 	if refreshed.PublicIP != "45.32.5.99" {
 		t.Fatalf("expected ReconcileOnce to backfill PublicIP=45.32.5.99, got %q", refreshed.PublicIP)
+	}
+}
+
+type placementStore struct {
+	store.Store
+	unavailable bool
+}
+
+type unavailablePlacements struct{ store.OrgStore }
+
+func (s *placementStore) Org(id string) store.OrgStore {
+	org := s.Store.Org(id)
+	if s.unavailable {
+		return unavailablePlacements{org}
+	}
+	return org
+}
+
+func (unavailablePlacements) DataNodeIDs(context.Context) ([]string, error) {
+	return nil, errors.New("placement read failed")
+}
+
+// A service's data can be on an elastic machine from before the scheduler kept it away. Neither
+// the end of the machine's lifetime nor idleness may delete it.
+func TestMachineWithDataIsNeverReclaimed(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name string
+		put  func(t *testing.T, os store.OrgStore, env string) (remove func())
+	}{
+		{"the volume of a stopped service", func(t *testing.T, os store.OrgStore, env string) func() {
+			if err := os.CreateService(ctx, &core.Service{ID: "svc_1", ProjectID: "prj_1", Slug: "files", Source: core.Source{Type: core.SourceImage, Image: "x"},
+				Stateful: true, Volumes: []core.Volume{{Name: "data", MountPath: "/data"}}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.SetVolumeNode(ctx, "svc_1", env, "nod_1"); err != nil {
+				t.Fatal(err)
+			}
+			return func() { _ = os.SetVolumeNode(ctx, "svc_1", env, "nod_2") }
+		}},
+		{"a stopped database member", func(t *testing.T, os store.OrgStore, env string) func() {
+			if err := os.CreateService(ctx, &core.Service{ID: "svc_1", ProjectID: "prj_1", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "x"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.PutDBMember(ctx, &core.DBMember{ServiceID: "svc_1", EnvironmentID: env, NodeID: "nod_1", Role: core.DBPrimary}); err != nil {
+				t.Fatal(err)
+			}
+			return func() {
+				if err := os.DeleteDBMember(ctx, "svc_1", env, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{"a member of a database cluster", func(t *testing.T, os store.OrgStore, env string) func() {
+			if err := os.CreateService(ctx, &core.Service{ID: "svc_1", ProjectID: "prj_1", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "x"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.CreateDeployment(ctx, &core.Deployment{ID: "dep_1", ProjectID: "prj_1", ServiceID: "svc_1", EnvironmentID: env, Status: core.DeployLive}); err != nil {
+				t.Fatal(err)
+			}
+			i := &core.Instance{ID: "ins_1", DeploymentID: "dep_1", ServiceID: "svc_1", EnvironmentID: env, NodeID: "nod_1", State: core.InstanceHealthy}
+			if err := os.CreateInstance(ctx, i); err != nil {
+				t.Fatal(err)
+			}
+			return func() { i.State = core.InstanceStopped; _ = os.UpdateInstance(ctx, i) }
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			placements := new(placementStore)
+			mgr, fp, _, clock, db := setupTestManagerDB(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond}, func(st store.Store) store.Store {
+				placements.Store = st
+				return placements
+			})
+			if err := db.System().CreateUser(ctx, &core.User{ID: "usr_1", Email: "a@example.com", PasswordHash: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.System().CreateOrg(ctx, &core.Org{ID: "org_1", Name: "Acme", Slug: "acme"}, "usr_1", &core.OrgKey{WrappedDEK: []byte("k"), KEKVersion: 1}); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"nod_1", "nod_2"} {
+				if err := db.System().UpsertNode(ctx, &core.Node{ID: id, Name: id, Status: core.NodeOnline, Worker: true, Ephemeral: id == "nod_1", CertSerial: id}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			os := db.Org("org_1")
+			env, err := os.CreateProject(ctx, &core.Project{ID: "prj_1", Name: "app", Slug: "app"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			remove := tt.put(t, os, env.ID)
+
+			prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{Name: "p", Kind: core.CloudProviderFake, Credentials: []byte("key-1234"), Enabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.CreatePool(ctx, &core.MachinePool{Name: "workers", ProviderID: prov.ID, BootstrapMode: core.BootstrapBerthNode, Roles: core.MachinePoolRoles{Worker: true},
+				InstanceType: "small", BillingUnit: core.BillingSecond, MaxInstances: 1, IdleTTLSeconds: 60, MaxLifetimeSeconds: 3600, Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+			acq, err := mgr.Acquire(ctx, machines.AcquireRequest{Consumer: "worker", ConsumerRef: "dep_1", BootstrapMode: core.BootstrapBerthNode, Role: "worker", TTL: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, tok, _ := strings.Cut(fp.UserData[acq.Machine.ProviderInstanceID], "BOOT_TOKEN='")
+			tok, _, _ = strings.Cut(tok, "'")
+			if _, err := mgr.ExchangeBootstrapToken(ctx, tok); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.OnNodeEnrolled(ctx, acq.Machine.ID, "nod_1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Release(ctx, acq.Lease.ID, acq.Machine.ID, "done", false); err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range []time.Duration{10 * time.Minute, time.Hour, 10 * time.Minute, time.Hour} { // idle, expired, past the grace, much later
+				now := clock.Load().Add(d)
+				clock.Store(&now)
+				if _, err := mgr.ReconcileOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if n := fp.Deletes.Load(); n != 0 {
+					t.Fatalf("the machine was deleted with the data on it")
+				}
+			}
+			if m, err := db.System().Machine(ctx, acq.Machine.ID); err != nil || !strings.Contains(m.LastError, "stores data") {
+				t.Fatalf("nothing says why it is kept: %+v %v", m, err)
+			}
+			remove()
+			placements.unavailable = true
+			if _, err := mgr.ReconcileOnce(ctx); err != nil || fp.Deletes.Load() != 0 {
+				t.Fatalf("unsafe cleanup on a failed placement read: deletes=%d err=%v", fp.Deletes.Load(), err)
+			}
+			placements.unavailable = false
+			if _, err := mgr.ReconcileOnce(ctx); err != nil || fp.Deletes.Load() != 1 {
+				t.Fatalf("still there without the data: %v", err)
+			}
+		})
+	}
+}
+
+type fakeDrainer struct {
+	mu      sync.Mutex
+	drained []string
+}
+
+func (d *fakeDrainer) DrainNodeForMachine(_ context.Context, nodeID string) error {
+	d.mu.Lock()
+	d.drained = append(d.drained, nodeID)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *fakeDrainer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.drained)
+}
+
+func setupTestManagerWithDrainer(t *testing.T, caps cloudprov.Capabilities, drainer machines.NodeDrainer, wrap func(store.Store) store.Store) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time], *sqlite.DB) {
+	t.Helper()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	kek := make([]byte, 32)
+	for i := range kek {
+		kek[i] = byte(i + 3)
+	}
+	box, err := secrets.New(kek, db.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := fake.New(caps)
+	reg := cloudprov.NewRegistry()
+	reg.Register(core.CloudProviderFake, fp.Factory())
+	nc := &fakeNodeControl{}
+	nowVal := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	clock := &atomic.Pointer[time.Time]{}
+	clock.Store(&nowVal)
+	var st store.Store = db
+	if wrap != nil {
+		st = wrap(st)
+	}
+	mgr, err := machines.New(machines.Config{
+		Store:    st,
+		Secrets:  box,
+		Registry: reg,
+		Nodes:    nc,
+		Drainer:  drainer,
+		Panel:    fakePanelInfo{},
+		PanelID:  "pnl-sbx01",
+		Now:      func() time.Time { return *clock.Load() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mgr, fp, nc, clock, db
+}
+
+func TestReconcileProtectsSandboxesAndDoesNotDrainDataNodesOnExpiry(t *testing.T) {
+	ctx := context.Background()
+
+	seedOrgAndPool := func(t *testing.T, mgr *machines.Manager, db *sqlite.DB) (*core.MachinePool, string) {
+		t.Helper()
+		if err := db.System().CreateUser(ctx, &core.User{ID: "usr_1", Email: "a@example.com", PasswordHash: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.System().CreateOrg(ctx, &core.Org{ID: "org_1", Name: "Acme", Slug: "acme"}, "usr_1", &core.OrgKey{WrappedDEK: []byte("k"), KEKVersion: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Name: "nod_1", Status: core.NodeOnline, Worker: true, Ephemeral: true, CertSerial: "nod_1"}); err != nil {
+			t.Fatal(err)
+		}
+		env, err := db.Org("org_1").CreateProject(ctx, &core.Project{ID: "prj_1", Name: "app", Slug: "app"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{Name: "p", Kind: core.CloudProviderFake, Credentials: []byte("key-1234"), Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := &core.MachinePool{
+			Name: "workers", ProviderID: prov.ID, BootstrapMode: core.BootstrapBerthNode,
+			Roles: core.MachinePoolRoles{Worker: true}, InstanceType: "small",
+			BillingUnit: core.BillingSecond, MaxInstances: 2, IdleTTLSeconds: 60, MaxLifetimeSeconds: 3600, Enabled: true,
+		}
+		if err := mgr.CreatePool(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		return pool, env.ID
+	}
+
+	provisionEnrolled := func(t *testing.T, mgr *machines.Manager, fp *fake.Provider, nodeID string) *core.MachineInstance {
+		t.Helper()
+		acq, err := mgr.Acquire(ctx, machines.AcquireRequest{Consumer: "worker", ConsumerRef: "ref_" + nodeID, BootstrapMode: core.BootstrapBerthNode, Role: "worker", TTL: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tok, _ := strings.Cut(fp.UserData[acq.Machine.ProviderInstanceID], "BOOT_TOKEN='")
+		tok, _, _ = strings.Cut(tok, "'")
+		if _, err := mgr.ExchangeBootstrapToken(ctx, tok); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.OnNodeEnrolled(ctx, acq.Machine.ID, nodeID); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.Release(ctx, acq.Lease.ID, acq.Machine.ID, "done", false); err != nil {
+			t.Fatal(err)
+		}
+		return acq.Machine
+	}
+
+	mkSandbox := func(t *testing.T, db *sqlite.DB, id, nodeID string, storage core.SandboxStorageMode, lifecycle core.SandboxLifecycleMode, status core.SandboxStatus, now time.Time) {
+		t.Helper()
+		if err := db.Org("org_1").CreateSandbox(ctx, &core.Sandbox{
+			ID: id, Name: id, Template: "alpine", Image: "alpine:3.21", NodeID: nodeID, Status: status,
+			CPUMilli: 500, MemoryMB: 256, DiskMB: 512, NetworkMode: core.SandboxNetworkIsolated,
+			RuntimeMode: core.SandboxRuntimeRunsc, RootfsMode: core.SandboxRootfsReadonly,
+			StorageMode: storage, WorkspaceMode: core.SandboxWorkspaceWrite, LifecycleMode: lifecycle,
+			IdleAction: core.SandboxIdleKill, IdleTimeoutSeconds: 300, TokenEpoch: 1, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("active and paused ephemeral sandboxes keep node busy against idle reclaim", func(t *testing.T) {
+		for _, status := range []core.SandboxStatus{core.SandboxCreating, core.SandboxRunning, core.SandboxPaused} {
+			t.Run(string(status), func(t *testing.T) {
+				drainer := &fakeDrainer{}
+				mgr, fp, _, clock, db := setupTestManagerWithDrainer(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond}, drainer, nil)
+				seedOrgAndPool(t, mgr, db)
+				inst := provisionEnrolled(t, mgr, fp, "nod_1")
+				mkSandbox(t, db, "sbx_busy", "nod_1", core.SandboxStorageTmpfs, core.SandboxLifecycleEphemeral, status, *clock.Load())
+
+				// Past IdleTTL (60s) but before ExpiresAt (1h): must NOT be reclaimed while sandbox is active/paused.
+				t1 := clock.Load().Add(10 * time.Minute)
+				clock.Store(&t1)
+				if _, err := mgr.ReconcileOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if fp.Deletes.Load() != 0 {
+					t.Fatalf("machine deleted while %s sandbox was on it", status)
+				}
+				if cur, _ := db.System().Machine(ctx, inst.ID); cur.State != core.MachineReady {
+					t.Fatalf("machine state = %s, want ready", cur.State)
+				}
+
+				// Once sandbox is removed and IdleTTL elapses, idle reclaim succeeds.
+				if err := db.Org("org_1").DeleteSandbox(ctx, "sbx_busy"); err != nil {
+					t.Fatal(err)
+				}
+				t2 := clock.Load().Add(2 * time.Minute)
+				clock.Store(&t2)
+				if _, err := mgr.ReconcileOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if fp.Deletes.Load() != 1 {
+					t.Fatalf("expected machine reclaimed after sandbox deletion, deletes=%d", fp.Deletes.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("stopped volume sandbox or persistent sandbox or live DB is never drained on ExpiresAt", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			seed func(t *testing.T, db *sqlite.DB, envID string, now time.Time)
+		}{
+			{"stopped volume sandbox", func(t *testing.T, db *sqlite.DB, _ string, now time.Time) {
+				mkSandbox(t, db, "sbx_vol", "nod_1", core.SandboxStorageVolume, core.SandboxLifecycleEphemeral, core.SandboxStopped, now)
+			}},
+			{"running persistent sandbox", func(t *testing.T, db *sqlite.DB, _ string, now time.Time) {
+				mkSandbox(t, db, "sbx_pers", "nod_1", core.SandboxStorageTmpfs, core.SandboxLifecyclePersistent, core.SandboxRunning, now)
+			}},
+			{"live stateful DB instance", func(t *testing.T, db *sqlite.DB, envID string, _ time.Time) {
+				os := db.Org("org_1")
+				if err := os.CreateService(ctx, &core.Service{ID: "svc_db", ProjectID: "prj_1", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "postgres:17"}}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.CreateDeployment(ctx, &core.Deployment{ID: "dep_db", ProjectID: "prj_1", ServiceID: "svc_db", EnvironmentID: envID, Status: core.DeployLive}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.CreateInstance(ctx, &core.Instance{ID: "ins_db", DeploymentID: "dep_db", ServiceID: "svc_db", EnvironmentID: envID, NodeID: "nod_1", State: core.InstanceHealthy}); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				drainer := &fakeDrainer{}
+				mgr, fp, _, clock, db := setupTestManagerWithDrainer(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond}, drainer, nil)
+				_, envID := seedOrgAndPool(t, mgr, db)
+				inst := provisionEnrolled(t, mgr, fp, "nod_1")
+				tc.seed(t, db, envID, *clock.Load())
+
+				// Advance well past ExpiresAt (1h) and past the 5m drain grace window.
+				for _, step := range []time.Duration{2 * time.Hour, 10 * time.Minute, time.Hour} {
+					tNext := clock.Load().Add(step)
+					clock.Store(&tNext)
+					if _, err := mgr.ReconcileOnce(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if fp.Deletes.Load() != 0 {
+						t.Fatalf("data-holding machine deleted past ExpiresAt")
+					}
+					if drainer.count() != 0 {
+						t.Fatalf("DrainNodeForMachine called %d times on data-holding node; must NOT drain", drainer.count())
+					}
+					cur, err := db.System().Machine(ctx, inst.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if cur.State != core.MachineReady {
+						t.Fatalf("data-holding machine stranded in state %s, want ready", cur.State)
+					}
+					if !strings.Contains(cur.LastError, "stores data") {
+						t.Fatalf("expected stores data note, got %q", cur.LastError)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("expired standalone runner lease forces single-use and destroys VM", func(t *testing.T) {
+		mgr, fp, _, clock := setupTestManager(t, cloudprov.Capabilities{BillingUnit: core.BillingHour, MinBillableSeconds: 3600})
+		prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{Name: "vultr", Kind: core.CloudProviderFake, Credentials: []byte("key-1234"), Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := &core.MachinePool{
+			Name: "hourly-runners", ProviderID: prov.ID, BootstrapMode: core.BootstrapStandaloneRunner,
+			Roles: core.MachinePoolRoles{Runner: true}, Region: "ewr", InstanceType: "vc2-2c-4gb",
+			BillingUnit: core.BillingHour, ReusePolicy: core.ReuseSameOrgHourly, MaxInstances: 2,
+			IdleTTLSeconds: 180, MaxLifetimeSeconds: 10800, Enabled: true,
+		}
+		if err := mgr.CreatePool(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		acq, err := mgr.Acquire(ctx, machines.AcquireRequest{
+			Consumer: "github_runner", ConsumerRef: "job_timeout", OrgID: "org_1",
+			BootstrapMode: core.BootstrapStandaloneRunner, Role: "runner", AllowReuseHourly: true, TTL: 15 * time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tok, _ := strings.Cut(fp.UserData[acq.Machine.ProviderInstanceID], "BOOT_TOKEN='")
+		tok, _, _ = strings.Cut(tok, "'")
+		if _, err := mgr.ExchangeBootstrapToken(ctx, tok); err != nil {
+			t.Fatal(err)
+		}
+		// Advance past lease TTL (15m) while still well within the paid hour (40m left).
+		t20 := clock.Load().Add(20 * time.Minute)
+		clock.Store(&t20)
+		rep, err := mgr.ReconcileOnce(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.ExpiredLeases != 1 {
+			t.Fatalf("ExpiredLeases = %d, want 1", rep.ExpiredLeases)
+		}
+		if fp.Deletes.Load() != 1 {
+			t.Fatalf("standalone VM with expired unverified lease must be destroyed, deletes=%d", fp.Deletes.Load())
+		}
+	})
+}
+
+func TestSetKillSwitchSkipsDataHoldingMachines(t *testing.T) {
+	ctx := context.Background()
+	placements := new(placementStore)
+	mgr, fp, _, clock, db := setupTestManagerDB(t, cloudprov.Capabilities{BillingUnit: core.BillingSecond}, func(st store.Store) store.Store {
+		placements.Store = st
+		return placements
+	})
+	if err := db.System().CreateUser(ctx, &core.User{ID: "usr_1", Email: "a@example.com", PasswordHash: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.System().CreateOrg(ctx, &core.Org{ID: "org_1", Name: "Acme", Slug: "acme"}, "usr_1", &core.OrgKey{WrappedDEK: []byte("k"), KEKVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"nod_data", "nod_stateless"} {
+		if err := db.System().UpsertNode(ctx, &core.Node{ID: id, Name: id, Status: core.NodeOnline, Worker: true, Ephemeral: true, CertSerial: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Org("org_1").CreateSandbox(ctx, &core.Sandbox{
+		ID: "sbx_vol_ks", Name: "vol", Template: "alpine", Image: "alpine:3.21", NodeID: "nod_data",
+		Status: core.SandboxStopped, CPUMilli: 500, MemoryMB: 256, DiskMB: 512,
+		NetworkMode: core.SandboxNetworkIsolated, RuntimeMode: core.SandboxRuntimeRunsc,
+		RootfsMode: core.SandboxRootfsReadonly, StorageMode: core.SandboxStorageVolume,
+		WorkspaceMode: core.SandboxWorkspaceWrite, LifecycleMode: core.SandboxLifecyclePersistent,
+		IdleAction: core.SandboxIdleStop, IdleTimeoutSeconds: 300, TokenEpoch: 1, CreatedAt: *clock.Load(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{Name: "p", Kind: core.CloudProviderFake, Credentials: []byte("key-1234"), MaxInstances: 5, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPool := &core.MachinePool{
+		Name: "workers", ProviderID: prov.ID, BootstrapMode: core.BootstrapBerthNode,
+		Roles: core.MachinePoolRoles{Worker: true}, InstanceType: "small", MaxInstances: 3, Enabled: true,
+	}
+	runnerPool := &core.MachinePool{
+		Name: "runners", ProviderID: prov.ID, BootstrapMode: core.BootstrapStandaloneRunner,
+		Roles: core.MachinePoolRoles{Runner: true}, InstanceType: "small", MaxInstances: 2, Enabled: true,
+	}
+	if err := mgr.CreatePool(ctx, workerPool); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.CreatePool(ctx, runnerPool); err != nil {
+		t.Fatal(err)
+	}
+
+	mData, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: workerPool.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.OnNodeEnrolled(ctx, mData.ID, "nod_data"); err != nil {
+		t.Fatal(err)
+	}
+	mStateless, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: workerPool.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.OnNodeEnrolled(ctx, mStateless.ID, "nod_stateless"); err != nil {
+		t.Fatal(err)
+	}
+	mRunner, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: runnerPool.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Kill switch with terminateAll=true must preserve mData while terminating mStateless and mRunner.
+	ks, term, err := mgr.SetKillSwitch(ctx, true, "cost spike", "usr_1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ks.Paused || term != 2 {
+		t.Fatalf("SetKillSwitch = (paused=%v term=%d), want (true, 2)", ks.Paused, term)
+	}
+	gotData, _ := db.System().Machine(ctx, mData.ID)
+	gotStateless, _ := db.System().Machine(ctx, mStateless.ID)
+	gotRunner, _ := db.System().Machine(ctx, mRunner.ID)
+	if gotData.State != core.MachineReady {
+		t.Fatalf("data-holding machine was terminated: state=%s", gotData.State)
+	}
+	if gotStateless.State != core.MachineDeleted || gotRunner.State != core.MachineDeleted {
+		t.Fatalf("stateless=%s runner=%s, want both deleted", gotStateless.State, gotRunner.State)
+	}
+	if fp.Deletes.Load() != 2 {
+		t.Fatalf("cloud deletes = %d, want 2", fp.Deletes.Load())
+	}
+
+	// Even after deleting the sandbox, if DataNodeIDs lookup fails, SetKillSwitch must fail closed and keep mData.
+	if err := db.Org("org_1").DeleteSandbox(ctx, "sbx_vol_ks"); err != nil {
+		t.Fatal(err)
+	}
+	placements.unavailable = true
+	_, term, err = mgr.SetKillSwitch(ctx, true, "retry during db outage", "usr_1", true)
+	if err != nil || term != 0 || fp.Deletes.Load() != 2 {
+		t.Fatalf("SetKillSwitch failed open during DataNodeIDs error: term=%d deletes=%d err=%v", term, fp.Deletes.Load(), err)
+	}
+	placements.unavailable = false
+	_, term, err = mgr.SetKillSwitch(ctx, true, "clean retry", "usr_1", true)
+	if err != nil || term != 1 || fp.Deletes.Load() != 3 {
+		t.Fatalf("SetKillSwitch after data removed: term=%d deletes=%d err=%v", term, fp.Deletes.Load(), err)
 	}
 }

@@ -229,9 +229,10 @@ func (s *orgStore) DeleteOTelDestination(ctx context.Context, id string) error {
 
 func (s *orgStore) PutOTelDestinationDelivery(ctx context.Context, id string, lastSuccess, lastError time.Time, class string) error {
 	succ, fail := ts(lastSuccess), ts(lastError)
+	// The casts are for PostgreSQL, which reads a parameter compared with 0 as a 32-bit integer.
 	_, err := s.d.q.ExecContext(ctx, `UPDATE otel_destinations
-		SET last_success_at = CASE WHEN ? > 0 THEN ? ELSE last_success_at END,
-		    last_error_at = CASE WHEN ? > 0 THEN ? ELSE last_error_at END,
+		SET last_success_at = CASE WHEN CAST(? AS BIGINT) > 0 THEN ? ELSE last_success_at END,
+		    last_error_at = CASE WHEN CAST(? AS BIGINT) > 0 THEN ? ELSE last_error_at END,
 		    last_error_class = ?
 		WHERE org_id = ? AND id = ?`, succ, succ, fail, fail, class, s.org, id)
 	return mapErr(err, "otel destination")

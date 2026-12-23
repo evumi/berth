@@ -161,7 +161,7 @@ func TestDNSProbeTellsALateAddressFromATakenPort(t *testing.T) {
 	port := int(freeAddr(t).Port())
 	cfg := vipdns.Config{Port: port}
 
-	dnsProbeAddr = netip.MustParseAddr("127.0.0.2")
+	dnsProbeAddr = netip.MustParseAddr("127.0.0.1")
 	if again, err := dnsProbe(cfg); err != nil || again {
 		t.Fatalf("free address: again=%v err=%v", again, err)
 	}

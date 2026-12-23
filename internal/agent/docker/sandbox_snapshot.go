@@ -281,15 +281,15 @@ func execTarStreamOut(ctx context.Context, cli ExecClient, containerID, user str
 	if copyErr != nil && !errors.Is(copyErr, io.EOF) {
 		return copyErr
 	}
-	in, err := cli.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	code, err := ExecExit(ctx, cli, ex.ID)
 	if err != nil {
 		return fmt.Errorf("snapshot exec inspect: %w", err)
 	}
-	if in.ExitCode == 126 || in.ExitCode == 127 {
+	if code == 126 || code == 127 {
 		return ErrSandboxUtilityMissing
 	}
-	if in.ExitCode != 0 {
-		return fmt.Errorf("tar snapshot failed (exit %d)", in.ExitCode)
+	if code != 0 {
+		return fmt.Errorf("tar snapshot failed (exit %d)", code)
 	}
 	return nil
 }
@@ -567,6 +567,7 @@ func isBenignBrokenPipe(err error) bool {
 	}
 	return errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ENOTCONN) || // macOS, when the peer has just closed
 		errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, net.ErrClosed)
 }
@@ -631,7 +632,7 @@ func execTarExtract(ctx context.Context, cli ExecClient, containerID, user, dir 
 	if ctx.Err() != nil {
 		return -1, ctx.Err()
 	}
-	in, err := cli.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	code, err := ExecExit(ctx, cli, ex.ID)
 	if err != nil {
 		return -1, fmt.Errorf("exec inspect: %w", err)
 	}
@@ -639,18 +640,18 @@ func execTarExtract(ctx context.Context, cli ExecClient, containerID, user, dir 
 		// On Linux, when tar exits 0 immediately after the first 512-byte EOF zero block while
 		// stdin still has unread bytes, closing the peer end of the Unix socket can reset the
 		// read half with ECONNRESET in addition to EPIPE/ECONNRESET on the write half.
-		if !(in.ExitCode == 0 && entriesDone.Load() && isBenignBrokenPipe(copyErr)) {
-			return in.ExitCode, fmt.Errorf("exec output: %w", copyErr)
+		if !(code == 0 && entriesDone.Load() && isBenignBrokenPipe(copyErr)) {
+			return code, fmt.Errorf("exec output: %w", copyErr)
 		}
 	}
 	if werr != nil {
 		// BusyBox tar may exit 0 immediately after reading the first 512-byte EOF zero block,
 		// closing stdin while the second EOF zero block is still being flushed.
-		if !(in.ExitCode == 0 && entriesDone.Load() && isBenignBrokenPipe(werr)) {
-			return in.ExitCode, fmt.Errorf("exec input: %w", werr)
+		if !(code == 0 && entriesDone.Load() && isBenignBrokenPipe(werr)) {
+			return code, fmt.Errorf("exec input: %w", werr)
 		}
 	}
-	return in.ExitCode, nil
+	return code, nil
 }
 
 // sanitizeTarStream reads a tar archive from r, validates every entry against traversal, special

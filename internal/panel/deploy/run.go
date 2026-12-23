@@ -267,7 +267,7 @@ func (r *run) execute(ctx context.Context) error {
 	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
 	// Stateful services (volumes, databases, embedded DuckDB) must never land on ephemeral
 	// cloud-provisioned nodes whose local storage is destroyed on idle reclamation.
-	if svc.Stateful || len(svc.Volumes) > 0 || svc.Source.Type == core.SourceDatabase || svc.DuckDB != nil {
+	if svc.KeepsData() {
 		ctx = scheduler.WithNoEphemeral(ctx)
 	}
 	env, err := r.os.Environment(ctx, r.dep.EnvironmentID)
@@ -454,6 +454,9 @@ func (r *run) execute(ctx context.Context) error {
 	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
 		return err
 	}
+	if err := r.awaitNodes(ctx); err != nil {
+		return err
+	}
 	if err := r.predeploy(ctx); err != nil {
 		return err
 	}
@@ -635,50 +638,84 @@ func commitSuffix(sha string) string {
 }
 
 func (r *run) build(ctx context.Context) (retErr error) {
-	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
-	var releaseBuilder func(string)
-	if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && !(len(r.svc.Volumes) > 0 && r.o.reg == nil) {
-		builderRegion := ""
-		if r.o.reg == nil && len(r.svc.DeploymentRegions) > 0 {
-			builderRegion = r.svc.DeploymentRegions[0]
+	// Without a registry address (none configured, or the control node's mesh IP not known yet)
+	// the image stays on the build node, which must then be able to run it.
+	local := r.o.reg == nil || r.o.reg.ImageRef(r.dep.OrgID, r.svc.ID, r.dep.ID) == ""
+	var (
+		node           core.Node
+		done           = func() {}
+		err            error
+		releaseBuilder func(string)
+		pinnedVolume   bool
+	)
+	defer func() { done() }()
+	defer func() {
+		if releaseBuilder == nil {
+			return
 		}
-		r.event(ctx, core.DeployQueued, "No online build node available; provisioning an elastic cloud builder.")
-		rel, scaleErr := r.o.machineScaler.EnsureBuilder(ctx, r.dep.OrgID, r.dep.ID, r.o.reg == nil, builderRegion)
-		if scaleErr == nil {
-			releaseBuilder = rel
-			node, err = r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
+		if retErr != nil {
+			releaseBuilder("failed")
 		} else {
-			r.o.log.Warn("elastic builder scale-up failed", "deployment", r.dep.ID, "err", scaleErr)
+			releaseBuilder("completed")
 		}
-	}
-	if releaseBuilder != nil {
-		defer func() {
-			if retErr != nil {
-				releaseBuilder("failed")
-			} else {
-				releaseBuilder("completed")
-			}
-		}()
-	}
+	}()
 	// Without a registry the image stays on the build node, so a service with volumes must be
-	// built on the node holding them (even when cordoned): placement is pinned there.
-	if len(r.svc.Volumes) > 0 && r.o.reg == nil {
+	// built on the node holding them (even when cordoned): placement is pinned there. Wait for
+	// that node while it is reconnecting (panel restart) before giving up.
+	if len(r.svc.Volumes) > 0 && local {
 		pin, pinErr := r.volumeNode(ctx)
 		if pinErr != nil {
 			return pinErr
 		}
 		if pin != "" {
+			if n, out := r.outsideNode(ctx, pin); out {
+				return volumeRegionErr(ctx, n) // before building: the image could only run there
+			}
+			if err := r.awaitNodeList(ctx, [][]string{{pin}}); err != nil {
+				return err
+			}
 			n, e := r.o.store.System().Node(ctx, pin)
 			if e != nil {
 				return e
 			}
-			if n, out := r.outsideNode(ctx, pin); out {
-				return volumeRegionErr(ctx, n) // before building: the image could only run there
-			}
 			if n.Status != core.NodeOnline || !n.Worker {
 				return fmt.Errorf("the service's volumes are on node %s, which is offline or not a worker; restore it before deploying", nodeName(*n))
 			}
-			node, err = *n, nil
+			pinnedVolume = true
+			node, done = *n, r.o.builds.add(n.ID)
+		}
+	}
+	if !pinnedVolume {
+		opts := scheduler.BuildOpts{NeedWorker: local, Preview: r.env.Kind == core.EnvPreview}
+		node, done, err = r.o.builds.pick(ctx, r.o.placer, opts)
+		if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && !(len(r.svc.Volumes) > 0 && local) {
+			builderRegion := ""
+			if local && len(r.svc.DeploymentRegions) > 0 {
+				builderRegion = r.svc.DeploymentRegions[0]
+			}
+			r.event(ctx, core.DeployQueued, "No online build node available; provisioning an elastic cloud builder.")
+			// Booting a machine takes minutes: another deployment may use the slot meanwhile.
+			unpark, parked := r.o.parkSlot()
+			defer parked()
+			rel, scaleErr := r.o.machineScaler.EnsureBuilder(ctx, r.dep.OrgID, r.dep.ID, local, builderRegion)
+			if scaleErr == nil {
+				releaseBuilder = rel
+				deadline := time.Now().Add(elasticWorkerReadyWait)
+				werr := r.waitForNewBuilder(ctx, opts, deadline)
+				if uerr := unpark(ctx); uerr != nil {
+					return uerr
+				}
+				if werr != nil {
+					err = werr
+				} else {
+					node, done, err = r.pickNewBuilder(ctx, opts, deadline)
+				}
+			} else {
+				r.o.log.Warn("elastic builder scale-up failed", "deployment", r.dep.ID, "err", scaleErr)
+				if uerr := unpark(ctx); uerr != nil {
+					return uerr
+				}
+			}
 		}
 	}
 	if err != nil {
@@ -953,6 +990,10 @@ func nodeName(n core.Node) string {
 
 // ---------- instances ----------
 
+// elasticWorkerReadyWait bounds how long a deployment waits for the scheduler to accept the
+// elastic worker it asked for: the agent connects before the node has joined the mesh.
+var elasticWorkerReadyWait = 3 * time.Minute
+
 func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 	pctx := scheduler.WithPrefer(r.withPlaced(ctx), r.imageNodes())
 	nodes, err := r.placeWithReplacement(pctx, n, r.svc.Strategy == core.StrategyRecreate)
@@ -962,8 +1003,20 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 			region = r.svc.DeploymentRegions[0]
 		}
 		r.event(ctx, core.DeployStarting, "No worker node available; provisioning an elastic cloud worker...")
-		if release, serr := r.o.machineScaler.EnsureWorker(ctx, r.dep.OrgID, r.dep.ID, region, r.imageArch); serr == nil {
-			nodes, err = r.placeWithReplacement(pctx, n, r.svc.Strategy == core.StrategyRecreate)
+		// Booting a machine takes minutes: another deployment may use the slot meanwhile.
+		unpark, parked := r.o.parkSlot()
+		defer parked()
+		release, serr := r.o.machineScaler.EnsureWorker(ctx, r.dep.OrgID, r.dep.ID, region, r.imageArch)
+		if serr == nil {
+			deadline := time.Now().Add(elasticWorkerReadyWait)
+			werr := r.waitForNewWorker(pctx, n, deadline)
+			if uerr := unpark(ctx); uerr != nil {
+				nodes, err = nil, uerr
+			} else if werr != nil {
+				nodes, err = nil, werr
+			} else {
+				nodes, err = r.placeOnNewWorker(pctx, n, deadline)
+			}
 			if err == nil {
 				// Keep the startup lease alive until this deployment finishes and records live
 				// instances (released in releaseReservations), so ReconcileOnce sees the live
@@ -976,6 +1029,9 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 			}
 		} else {
 			r.o.log.Warn("elastic worker scale-up failed", "deployment", r.dep.ID, "err", serr)
+			if uerr := unpark(ctx); uerr != nil {
+				return nil, uerr
+			}
 		}
 	}
 	for _, node := range nodes {
@@ -983,6 +1039,70 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 	}
 	r.warnLowDisk(ctx, nodes)
 	return nodes, err
+}
+
+// waitForNewBuilder waits while parked for a newly connected elastic builder to join the mesh
+// and become selectable by the scheduler, without holding an in-flight build count.
+func (r *run) waitForNewBuilder(ctx context.Context, opts scheduler.BuildOpts, deadline time.Time) error {
+	for {
+		_, err := r.o.placer.BuildNode(ctx, opts)
+		if !errors.Is(err, scheduler.ErrNoNode) || !time.Now().Before(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(r.o.cfg.CancelPoll):
+		}
+	}
+}
+
+// pickNewBuilder picks and counts a build on a newly ready elastic builder once this run holds
+// its deployment slot again.
+func (r *run) pickNewBuilder(ctx context.Context, opts scheduler.BuildOpts, deadline time.Time) (core.Node, func(), error) {
+	for {
+		node, done, err := r.o.builds.pick(ctx, r.o.placer, opts)
+		if !errors.Is(err, scheduler.ErrNoNode) || !time.Now().Before(deadline) {
+			return node, done, err
+		}
+		select {
+		case <-ctx.Done():
+			return core.Node{}, func() {}, ctx.Err()
+		case <-time.After(r.o.cfg.CancelPoll):
+		}
+	}
+}
+
+// waitForNewWorker waits while parked for the scheduler to accept a worker that just connected
+// (it skips the node until it has joined the mesh) without holding CPU reservations.
+func (r *run) waitForNewWorker(ctx context.Context, n int, deadline time.Time) error {
+	for {
+		_, err := r.placeOnce(ctx, n, r.svc.Strategy == core.StrategyRecreate, false)
+		if !errors.Is(err, scheduler.ErrNoNode) || !time.Now().Before(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(r.o.cfg.CancelPoll):
+		}
+	}
+}
+
+// placeOnNewWorker reserves capacity on a worker that just connected once this run holds its
+// deployment slot again.
+func (r *run) placeOnNewWorker(ctx context.Context, n int, deadline time.Time) ([]core.Node, error) {
+	for {
+		nodes, err := r.placeOnce(ctx, n, r.svc.Strategy == core.StrategyRecreate, true)
+		if !errors.Is(err, scheduler.ErrNoNode) || !time.Now().Before(deadline) {
+			return nodes, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(r.o.cfg.CancelPoll):
+		}
+	}
 }
 
 // imageNodes are the nodes that run (or, draining or left behind, last ran) the service's
@@ -1031,7 +1151,7 @@ func (r *run) warnLowDisk(ctx context.Context, nodes []core.Node) {
 }
 
 func (r *run) canScaleElasticWorker() bool {
-	if r.svc.Stateful || len(r.svc.Volumes) > 0 || r.svc.Source.Type == core.SourceDatabase || r.svc.DuckDB != nil || len(r.pubPorts) > 0 || r.ext != nil {
+	if r.svc.KeepsData() || len(r.pubPorts) > 0 || r.ext != nil {
 		return false
 	}
 	if r.pinnedNode() != "" || len(r.only) > 0 {
@@ -1041,6 +1161,10 @@ func (r *run) canScaleElasticWorker() bool {
 }
 
 func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool) ([]core.Node, error) {
+	return r.placeOnce(ctx, n, replacement, true)
+}
+
+func (r *run) placeOnce(ctx context.Context, n int, replacement, reserve bool) ([]core.Node, error) {
 	only, err := r.placeOnly() // external access pins a database to its port's node
 	if err != nil {
 		return nil, err
@@ -1089,9 +1213,13 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 		var consume func(string, func() error) (bool, error)
 		nodes, consume, err = p.ReservePlace(ctx, n, r.svc.Resources, only, replace, together)
 		if err == nil {
-			r.mu.Lock()
-			r.reservations = append(r.reservations, consume)
-			r.mu.Unlock()
+			if reserve {
+				r.mu.Lock()
+				r.reservations = append(r.reservations, consume)
+				r.mu.Unlock()
+			} else {
+				_, _ = consume("", nil)
+			}
 		}
 	} else {
 		if together {
@@ -2450,9 +2578,7 @@ func (r *run) drainAsync(insts []*core.Instance) {
 	r.mu.Lock()
 	r.draining = true // the journal entry stays until the drain is done (crash recovery)
 	r.mu.Unlock()
-	o.mu.Lock()
 	base := o.runCtx
-	o.mu.Unlock()
 	o.bg.Go(func() {
 		ctx := context.WithoutCancel(base)
 		r.event(ctx, "", fmt.Sprintf("Draining %d previous instance(s) for %ds.", len(insts), r.svc.DrainSecs))

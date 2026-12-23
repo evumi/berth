@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
@@ -204,6 +205,16 @@ func (o *orgStore) RunnerJobByGitHubID(ctx context.Context, githubJobID int64) (
 	return j, mapErr(err, "runner job")
 }
 
+func (o *orgStore) RunnerJobByLease(ctx context.Context, leaseID string) (*core.RunnerJob, error) {
+	if leaseID == "" {
+		return nil, fmt.Errorf("runner job: %w", core.ErrNotFound)
+	}
+	j, err := scanRunnerJob(o.d.q.QueryRowContext(ctx, `SELECT `+runnerJobCols+` FROM runner_jobs
+		WHERE org_id = ? AND lease_id = ? AND status IN ('queued', 'provisioning', 'running')
+		ORDER BY queued_at ASC LIMIT 1`, o.OrgID(), leaseID))
+	return j, mapErr(err, "runner job")
+}
+
 func (o *orgStore) ListRunnerJobs(ctx context.Context, status core.RunnerJobStatus, limit int) ([]core.RunnerJob, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -261,6 +272,14 @@ func (o *orgStore) UpdateRunnerJobState(ctx context.Context, id string, upd stor
 		sets = append(sets, "container_id = ?")
 		args = append(args, *upd.ContainerID)
 	}
+	if upd.IsForkPR != nil {
+		sets = append(sets, "is_fork_pr = ?")
+		args = append(args, b2i(*upd.IsForkPR))
+	}
+	if upd.IsPR != nil {
+		sets = append(sets, "is_pr = ?")
+		args = append(args, b2i(*upd.IsPR))
+	}
 	if upd.Error != nil {
 		sets = append(sets, "error = ?")
 		args = append(args, *upd.Error)
@@ -278,8 +297,19 @@ func (o *orgStore) UpdateRunnerJobState(ctx context.Context, id string, upd stor
 		args = append(args, *upd.BillableSeconds)
 	}
 	args = append(args, o.OrgID(), id)
-	res, err := o.d.q.ExecContext(ctx, `UPDATE runner_jobs SET `+strings.Join(sets, ", ")+` WHERE org_id = ? AND id = ?`, args...)
-	return affected(res, err, "runner job")
+	// A finished job is history: only active rows change.
+	res, err := o.d.q.ExecContext(ctx, `UPDATE runner_jobs SET `+strings.Join(sets, ", ")+
+		` WHERE org_id = ? AND id = ? AND status IN ('queued', 'provisioning', 'running')`, args...)
+	if err != nil {
+		return mapErr(err, "runner job")
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	if _, err := o.RunnerJob(ctx, id); err != nil {
+		return err
+	}
+	return fmt.Errorf("runner job %s is finished: %w", id, core.ErrConflict)
 }
 
 // ---------- Cross-org system lookups for webhooks, callbacks & reconciler ----------

@@ -132,6 +132,9 @@ func TestHelloDBForwarderOnPodman(t *testing.T) {
 }
 
 func TestNewForwarderOffReasons(t *testing.T) {
+	prev := forwarderHostPrefixes
+	t.Cleanup(func() { forwarderHostPrefixes = prev })
+	forwarderHostPrefixes = func() ([]netip.Prefix, error) { return nil, nil }
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cases := []struct {
 		name    string

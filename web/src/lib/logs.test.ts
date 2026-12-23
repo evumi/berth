@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { LogLine } from './types'
-import { SeenLines, capBuffer } from './logs'
+import { FLUSH_MS, SeenLines, batched, capBuffer, logTime, numbered } from './logs'
 
 const line = (at: string, text: string, instance = 'ins_a', stderr = false): LogLine => ({ at, line: text, instance_id: instance, stderr })
 
@@ -45,5 +45,36 @@ describe('capBuffer', () => {
     expect(capBuffer(buf, 3)).toBe(2)
     expect(buf).toEqual([3, 4, 5])
     expect(capBuffer(buf, 3)).toBe(0)
+  })
+})
+
+describe('batched', () => {
+  it('flushes once per burst, at most every FLUSH_MS', () => {
+    vi.useFakeTimers()
+    const flush = vi.fn()
+    const b = batched(flush)
+    b.schedule()
+    b.schedule()
+    vi.advanceTimersByTime(FLUSH_MS - 1)
+    expect(flush).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(flush).toHaveBeenCalledOnce()
+    b.schedule()
+    b.cancel()
+    vi.advanceTimersByTime(FLUSH_MS * 2)
+    expect(flush).toHaveBeenCalledOnce()
+    vi.useRealTimers()
+  })
+})
+
+describe('log rows', () => {
+  it('numbers lines in arrival order and formats the time as toLocaleTimeString did', () => {
+    const [a, b] = [numbered(line('2026-10-26T03:04:05Z', 'x')), numbered(line('2026-10-26T03:04:05Z', 'x'))]
+    expect(b.id).toBeGreaterThan(a.id)
+    const opts = { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' } as const
+    for (const [lang, locale] of [['zh', 'zh-CN'], ['en', 'en-GB'], ['ja', 'ja-JP'], ['es', 'es-ES']] as const) {
+      expect(logTime(lang, a.at, '-')).toBe(new Date(a.at).toLocaleTimeString(locale, opts))
+    }
+    expect(logTime('en', 'nonsense', '-')).toBe('-')
   })
 })

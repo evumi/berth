@@ -27,6 +27,7 @@
 package redact
 
 import (
+	"bytes"
 	"encoding/base64"
 	"net/url"
 	"sort"
@@ -70,9 +71,13 @@ type Redactor struct {
 	dfa32  []uint32 // used when numStates*stride <= maxDFACells
 
 	// Fallback failure-link automaton (populated only when flat DFA would exceed maxDFACells).
-	next []map[byte]int32
-	fail []int32
-	root [256]int32
+	// The states are numbered breadth first, so the children of s are the states
+	// kids[s]..kids[s+1]-1 and label holds the byte that leads to each. A value of tens of KiB
+	// makes hundreds of thousands of states, so a state must stay a few bytes, not a map.
+	kids  []int32
+	label []byte
+	fail  []int32
+	root  [256]int32
 
 	outLen []int32   // longest substring match length ending at state (with tokFlag if tok[s] != nil)
 	tok    [][]int32 // dense slice indexed by state; nil when no token-only patterns exist
@@ -155,44 +160,60 @@ func compilePatterns(seen map[string]bool) *Redactor {
 	}
 	sort.Strings(patterns) // deterministic automaton
 
-	// Build temporary trie.
-	next := []map[byte]int32{{}}
-	outLen := []int32{0}
-	depth := []int32{0}
+	// Build the trie level by level from the sorted patterns. under[s] is the range of
+	// patterns that pass through state s.
+	numStates := 1
+	prev := ""
+	for _, p := range patterns {
+		n := 0
+		for n < len(p) && n < len(prev) && p[n] == prev[n] {
+			n++
+		}
+		numStates += len(p) - n
+		prev = p
+	}
+	kids := make([]int32, numStates+1)
+	label := make([]byte, numStates)
+	outLen := make([]int32, numStates)
+	depth := make([]int32, numStates)
+	under := make([]struct{ lo, hi int32 }, numStates)
+	under[0].hi = int32(len(patterns))
 	var tokMap map[int32][]int32
 	var used [256]bool
 	maxLen := 0
 
-	for _, p := range patterns {
-		token := seen[p]
-		s := int32(0)
-		for i := 0; i < len(p); i++ {
-			c := p[i]
+	states := int32(1)
+	for s := range int32(numStates) {
+		kids[s] = states
+		lo, hi, d := under[s].lo, under[s].hi, int(depth[s])
+		// The one pattern that ends here sorts before those that go on.
+		if lo < hi && len(patterns[lo]) == d {
+			if seen[patterns[lo]] {
+				if tokMap == nil {
+					tokMap = map[int32][]int32{}
+				}
+				tokMap[s] = append(tokMap[s], int32(d))
+			} else {
+				outLen[s] = int32(d)
+			}
+			maxLen = max(maxLen, d)
+			lo++
+		}
+		for lo < hi {
+			c := patterns[lo][d]
 			used[c] = true
-			n, ok := next[s][c]
-			if !ok {
-				n = int32(len(next))
-				next = append(next, map[byte]int32{})
-				outLen = append(outLen, 0)
-				depth = append(depth, depth[s]+1)
-				next[s][c] = n
+			end := lo + 1
+			for end < hi && patterns[end][d] == c {
+				end++
 			}
-			s = n
-		}
-		if token {
-			if tokMap == nil {
-				tokMap = map[int32][]int32{}
-			}
-			tokMap[s] = append(tokMap[s], int32(len(p)))
-		} else if int32(len(p)) > outLen[s] {
-			outLen[s] = int32(len(p))
-		}
-		if len(p) > maxLen {
-			maxLen = len(p)
+			label[states], depth[states] = c, int32(d+1)
+			under[states].lo, under[states].hi = lo, end
+			states++
+			lo = end
 		}
 	}
+	kids[numStates] = states
 
-	numStates := len(next)
 	fail := make([]int32, numStates)
 	r := &Redactor{
 		outLen: outLen,
@@ -225,34 +246,32 @@ func compilePatterns(seen map[string]bool) *Redactor {
 
 	stride := int(r.stride)
 	cells := int64(numStates) * int64(stride)
-	queue := make([]int32, 0, numStates)
+
+	// inherit gives state n what its failure state fn also matches.
+	inherit := func(n, fn int32) {
+		fail[n] = fn
+		if outLen[fn] > outLen[n] {
+			outLen[n] = outLen[fn]
+		}
+		if t := tokMap[fn]; len(t) > 0 {
+			tokMap[n] = append(tokMap[n], t...)
+		}
+	}
 
 	if cells <= maxDFACells {
 		// Build flat state-ID DFA first, propagating fail links and outputs in BFS order.
 		raw := make([]int32, numStates*stride)
-		for c, n := range next[0] {
-			raw[int(r.alpha[c])] = n
-			fail[n] = 0
-			queue = append(queue, n)
+		for n := kids[0]; n < kids[1]; n++ {
+			raw[int(r.alpha[label[n]])] = n
 		}
-		for head := 0; head < len(queue); head++ {
-			s := queue[head]
-			f := fail[s]
-			sOff := int(s) * stride
-			fOff := int(f) * stride
+		for s := 1; s < numStates; s++ {
+			sOff := s * stride
+			fOff := int(fail[s]) * stride
 			copy(raw[sOff:sOff+stride], raw[fOff:fOff+stride])
-			for c, n := range next[s] {
-				cls := int(r.alpha[c])
-				fn := raw[fOff+cls]
-				fail[n] = fn
+			for n := kids[s]; n < kids[s+1]; n++ {
+				cls := int(r.alpha[label[n]])
+				inherit(n, raw[fOff+cls])
 				raw[sOff+cls] = n
-				if outLen[fn] > outLen[n] {
-					outLen[n] = outLen[fn]
-				}
-				if t := tokMap[fn]; len(t) > 0 {
-					tokMap[n] = append(tokMap[n], t...)
-				}
-				queue = append(queue, n)
 			}
 		}
 		if len(tokMap) > 0 {
@@ -288,38 +307,16 @@ func compilePatterns(seen map[string]bool) *Redactor {
 	}
 
 	// Fallback failure-link automaton for huge secret counts exceeding maxDFACells.
-	for _, n := range next[0] {
-		fail[n] = 0
-		queue = append(queue, n)
+	r.kids, r.label, r.fail = kids, label, fail
+	for n := kids[0]; n < kids[1]; n++ {
+		r.root[label[n]] = n
 	}
-	for head := 0; head < len(queue); head++ {
-		s := queue[head]
-		for c, n := range next[s] {
+	for s := 1; s < numStates; s++ {
+		for n := kids[s]; n < kids[s+1]; n++ {
 			f := fail[s]
-			for {
-				if t, ok := next[f][c]; ok && t != n {
-					fail[n] = t
-					break
-				}
-				if f == 0 {
-					fail[n] = 0
-					break
-				}
-				f = fail[f]
-			}
-			if outLen[fail[n]] > outLen[n] {
-				outLen[n] = outLen[fail[n]]
-			}
-			if t := tokMap[fail[n]]; len(t) > 0 {
-				tokMap[n] = append(tokMap[n], t...)
-			}
-			queue = append(queue, n)
+			r.step(&f, label[n])
+			inherit(n, f)
 		}
-	}
-	r.next = next
-	r.fail = fail
-	for c := range r.root {
-		r.root[c] = next[0][byte(c)]
 	}
 	if len(tokMap) > 0 {
 		r.tok = make([][]int32, numStates)
@@ -557,21 +554,17 @@ func tokenFitsString(b string, start, end, prev int) bool {
 	return core.LogTokenFits(b[start], b[end-1], before, after)
 }
 
+// step advances the fallback automaton's state *s by c.
 func (r *Redactor) step(s *int32, c byte) {
-	for {
-		if n, ok := r.next[*s][c]; ok {
-			*s = n
-			return
-		}
-		if *s == 0 {
+	for *s != 0 {
+		lo, hi := r.kids[*s], r.kids[*s+1]
+		if i := bytes.IndexByte(r.label[lo:hi], c); i >= 0 {
+			*s = lo + int32(i)
 			return
 		}
 		*s = r.fail[*s]
-		if *s == 0 {
-			*s = r.root[c]
-			return
-		}
 	}
+	*s = r.root[c]
 }
 
 // Redact returns b with every match replaced by Mask. It returns b itself when nothing matched.

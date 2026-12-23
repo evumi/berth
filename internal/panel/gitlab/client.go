@@ -362,6 +362,7 @@ func (c *client) PullRequest(ctx context.Context, repo *gitprovider.Repo, number
 		SourceProjectID int64  `json:"source_project_id"`
 		TargetProjectID int64  `json:"target_project_id"`
 		State           string `json:"state"` // opened | closed | merged | locked
+		UpdatedAt       string `json:"updated_at"`
 	}
 	if err := c.do(ctx, http.MethodGet, projectPath(repo.ID)+"/merge_requests/"+strconv.Itoa(number), nil, nil, &mr); err != nil {
 		return nil, err
@@ -370,5 +371,6 @@ func (c *client) PullRequest(ctx context.Context, repo *gitprovider.Repo, number
 		return nil, fmt.Errorf("gitlab: merge request %d: malformed head sha", number)
 	}
 	return &gitprovider.PullRequestInfo{HeadSHA: mr.SHA, HeadRef: mr.SourceBranch, HeadRepoID: mr.SourceProjectID,
-		BaseRepoID: mr.TargetProjectID, Open: mr.State == "opened", Merged: mr.State == "merged"}, nil
+		BaseRepoID: mr.TargetProjectID, Open: mr.State == "opened", Merged: mr.State == "merged",
+		UpdatedAt: parseTime(mr.UpdatedAt)}, nil
 }

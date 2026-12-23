@@ -101,10 +101,10 @@ func (m *Manager) view(ctx context.Context, st *projectState, j *store.CronJob, 
 	if s := st.services[j.ServiceID]; s != nil {
 		v.ServiceName = s.Name
 	}
-	if target := st.targetForScope(ctx, j, env); target != nil {
+	if target, _ := st.targetForScope(ctx, j, env); target != nil {
 		env = target
 	}
-	v.PausedReason = st.paused(ctx, j, env)
+	v.PausedReason, _ = st.paused(ctx, j, env)
 	if v.PausedReason == "" {
 		if sched, err := cronexpr.Parse(j.Schedule); err == nil {
 			if n := sched.Next(m.now()); !n.IsZero() {
@@ -411,13 +411,21 @@ func (m *Manager) RunNow(ctx context.Context, orgID, projectID, jobID, envID, by
 	if err != nil {
 		return nil, err
 	}
-	if target := st.targetForScope(ctx, j, env); target != nil {
+	target, err := st.targetForScope(ctx, j, env)
+	if err != nil {
+		return nil, err
+	}
+	if target != nil {
 		env = target
 	}
-	if !slices.ContainsFunc(st.envsOf(ctx, j), func(e core.Environment) bool { return e.ID == env.ID }) {
+	if !slices.ContainsFunc(st.envsOf(ctx, j), func(t evalTarget) bool { return t.env.ID == env.ID }) {
 		return nil, conflict("this job does not run in that environment")
 	}
-	switch why := st.paused(ctx, j, env); why {
+	why, err := st.paused(ctx, j, env)
+	if err != nil {
+		return nil, err
+	}
+	switch why {
 	case "", PausedDisabled:
 	case PausedNoDeploy:
 		return nil, conflict("the service has no running deployment in this environment")

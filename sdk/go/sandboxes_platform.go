@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -507,12 +508,64 @@ func (c *SandboxClient) UploadFileStream(ctx context.Context, sandboxID, filePat
 	if c.baseURL == "" || c.orgID == "" || c.token == "" {
 		return nil, &Error{Code: "missing_env", Message: "baseURL, orgID, and token are required"}
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
-		defer cancel()
+	ctx, moved, done := c.transferContext(ctx)
+	defer done()
+	return uploadStreamTo(ctx, c.hc, c.sandboxBasePrefix()+"/"+url.PathEscape(sandboxID), c.token, filePath, src, mode, false, moved)
+}
+
+// transferContext gives a transfer without a deadline a context that ends when nothing moved for
+// the default timeout. That timeout cannot be for the whole transfer: how long one takes depends
+// on the size of the file. The transfer calls moved as bytes go by, and done at the end.
+func (c *SandboxClient) transferContext(ctx context.Context) (_ context.Context, moved, done func()) {
+	if _, ok := ctx.Deadline(); ok || c.timeout <= 0 {
+		return ctx, nil, func() {}
 	}
-	return uploadStreamTo(ctx, c.hc, c.sandboxBasePrefix()+"/"+url.PathEscape(sandboxID), c.token, filePath, src, mode, false)
+	ctx, cancel := context.WithCancelCause(ctx)
+	var mu sync.Mutex
+	stopped := false
+	timer := time.AfterFunc(c.timeout, func() {
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
+		cancel(context.DeadlineExceeded)
+	})
+	moved = func() {
+		mu.Lock()
+		if !stopped {
+			timer.Reset(c.timeout)
+		}
+		mu.Unlock()
+	}
+	done = func() {
+		mu.Lock()
+		stopped = true
+		timer.Stop()
+		mu.Unlock()
+		cancel(nil)
+	}
+	return ctx, moved, done
+}
+
+// movingBody calls moved for every read that returns something.
+type movingBody struct {
+	io.ReadCloser
+	moved func()
+}
+
+func (b movingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.moved()
+	}
+	return n, err
+}
+
+// transferError is err, or the timeout that ended the transfer.
+func transferError(ctx context.Context, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		return &Error{Code: "timeout", Message: "request timed out", Err: err}
+	}
+	return &Error{Code: "network", Message: err.Error(), Err: err}
 }
 
 // DownloadFileStream streams raw bytes from /files/stream into dst.
@@ -524,12 +577,9 @@ func (c *SandboxClient) DownloadFileStream(ctx context.Context, sandboxID, fileP
 	if c.baseURL == "" || c.orgID == "" || c.token == "" {
 		return 0, &Error{Code: "missing_env", Message: "baseURL, orgID, and token are required"}
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
-		defer cancel()
-	}
-	return downloadStreamFrom(ctx, c.hc, c.sandboxBasePrefix()+"/"+url.PathEscape(sandboxID), c.token, filePath, false, dst)
+	ctx, moved, done := c.transferContext(ctx)
+	defer done()
+	return downloadStreamFrom(ctx, c.hc, c.sandboxBasePrefix()+"/"+url.PathEscape(sandboxID), c.token, filePath, false, dst, moved)
 }
 
 // QueryUsage queries aggregated metering buckets from the immutable sandbox usage ledger.
@@ -618,12 +668,12 @@ func (d *SandboxDataClient) BaseURL() string { return d.baseURL }
 
 // UploadFileStream streams a single binary file or tar.gz directory archive directly to the worker.
 func (d *SandboxDataClient) UploadFileStream(ctx context.Context, filePath string, src io.Reader, mode string, archiveTarGz bool) (*SandboxFileWriteResult, error) {
-	return uploadStreamTo(ctx, d.hc, d.baseURL, d.token, filePath, src, mode, archiveTarGz)
+	return uploadStreamTo(ctx, d.hc, d.baseURL, d.token, filePath, src, mode, archiveTarGz, nil)
 }
 
 // DownloadFileStream streams a single binary file or tar.gz directory archive directly from the worker.
 func (d *SandboxDataClient) DownloadFileStream(ctx context.Context, filePath string, archiveTarGz bool, dst io.Writer) (int64, error) {
-	return downloadStreamFrom(ctx, d.hc, d.baseURL, d.token, filePath, archiveTarGz, dst)
+	return downloadStreamFrom(ctx, d.hc, d.baseURL, d.token, filePath, archiveTarGz, dst, nil)
 }
 
 // WatchFiles subscribes to the direct worker SSE file watcher (/files/watch) until ctx ends or onEvent returns false.
@@ -715,7 +765,7 @@ func (d *SandboxDataClient) WatchFiles(ctx context.Context, dirPath string, debo
 	return sc.Err()
 }
 
-func uploadStreamTo(ctx context.Context, hc *http.Client, baseURL, token, filePath string, src io.Reader, mode string, archiveTarGz bool) (*SandboxFileWriteResult, error) {
+func uploadStreamTo(ctx context.Context, hc *http.Client, baseURL, token, filePath string, src io.Reader, mode string, archiveTarGz bool, moved func()) (*SandboxFileWriteResult, error) {
 	if baseURL == "" || token == "" {
 		return nil, &Error{Code: "missing_env", Message: "baseURL and token are required"}
 	}
@@ -741,17 +791,30 @@ func uploadStreamTo(ctx context.Context, hc *http.Client, baseURL, token, filePa
 	} else {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
+	if moved != nil && req.Body != nil && req.Body != http.NoBody {
+		req.Body = movingBody{req.Body, moved} // after NewRequest, which reads the length off src
+		if origGetBody := req.GetBody; origGetBody != nil {
+			req.GetBody = func() (io.ReadCloser, error) {
+				b, gerr := origGetBody()
+				if gerr != nil || b == nil || b == http.NoBody {
+					return b, gerr
+				}
+				return movingBody{b, moved}, nil
+			}
+		}
+	}
 	res, err := hc.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, &Error{Code: "timeout", Message: "request timed out", Err: err}
-		}
-		return nil, &Error{Code: "network", Message: err.Error(), Err: err}
+		return nil, transferError(ctx, err)
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	respBody := res.Body
+	if moved != nil {
+		respBody = movingBody{respBody, moved}
+	}
+	data, err := io.ReadAll(io.LimitReader(respBody, 1<<20))
 	if err != nil {
-		return nil, &Error{Code: "network", Message: err.Error(), Err: err}
+		return nil, transferError(ctx, err)
 	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return nil, responseError(res.StatusCode, data, res.Header)
@@ -764,7 +827,7 @@ func uploadStreamTo(ctx context.Context, hc *http.Client, baseURL, token, filePa
 	return &out, nil
 }
 
-func downloadStreamFrom(ctx context.Context, hc *http.Client, baseURL, token, filePath string, archiveTarGz bool, dst io.Writer) (int64, error) {
+func downloadStreamFrom(ctx context.Context, hc *http.Client, baseURL, token, filePath string, archiveTarGz bool, dst io.Writer, moved func()) (int64, error) {
 	if baseURL == "" || token == "" {
 		return 0, &Error{Code: "missing_env", Message: "baseURL and token are required"}
 	}
@@ -784,15 +847,20 @@ func downloadStreamFrom(ctx context.Context, hc *http.Client, baseURL, token, fi
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := hc.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, &Error{Code: "timeout", Message: "request timed out", Err: err}
-		}
-		return 0, &Error{Code: "network", Message: err.Error(), Err: err}
+		return 0, transferError(ctx, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 		return 0, responseError(res.StatusCode, b, res.Header)
 	}
-	return io.Copy(dst, res.Body)
+	body := res.Body
+	if moved != nil {
+		body = movingBody{body, moved}
+	}
+	n, err := io.Copy(dst, body)
+	if err != nil && ctx.Err() != nil {
+		err = transferError(ctx, err)
+	}
+	return n, err
 }

@@ -78,6 +78,7 @@ interface Settle {
   retries: { id: string; delaySeconds?: number }[];
   ackAll?: true;
   retryAll?: { delaySeconds?: number };
+  failed?: true;
 }
 
 function makeBatch(raw: { queue?: unknown; messages?: unknown }): { batch: MessageBatch; settle: Settle } {
@@ -172,7 +173,9 @@ async function readRequestBody(request: Request, maxBytes = MAX_DELIVERY_BODY): 
  * A Fetch API handler for everything the platform pushes: queue batches, alarms and Cron HTTP
  * targets, told apart by Berth-Source. It verifies Berth-Signature (401 when it fails), calls the
  * matching handler and answers the platform: 200 with the batch settlement, 204 for an alarm or
- * cron call, 500 when the handler throws (the platform retries), 404 when there is no handler.
+ * cron call, 500 when the handler throws (the platform retries), 404 when there is no handler. A
+ * queue handler that throws after acknowledging messages answers 200: only the others are retried,
+ * and the error goes to the console.
  */
 export function createHandler(handlers: Handlers): FetchHandler {
   return async (request) => {
@@ -204,7 +207,16 @@ export function createHandler(handlers: Handlers): FetchHandler {
         case 'queue': {
           if (!handlers.queue) return text(404, 'no queue handler');
           const { batch, settle } = makeBatch(payload);
-          await handlers.queue(batch, env, ctx);
+          try {
+            await handlers.queue(batch, env, ctx);
+          } catch (e) {
+            // What was acknowledged stays so, as in Workers: a 500 would bring the whole batch back.
+            if (!settle.ackAll && settle.acks.length === 0) throw e;
+            if (!settle.ackAll) settle.retryAll ??= {};
+            settle.failed = true;
+            // The answer is a 200, so nothing else reports the error.
+            console.error('berth: queue handler failed after acknowledging messages', e);
+          }
           await Promise.all(pending);
           return json(200, settle);
         }

@@ -3,7 +3,9 @@ package memstore
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -64,6 +66,32 @@ func (o *orgStore) SetVolumeNode(ctx context.Context, serviceID, envID, nodeID s
 	}
 	o.s.volumeNodes[o.org+"|"+serviceID+"|"+envID] = nodeID
 	return nil
+}
+
+func (o *orgStore) DataNodeIDs(ctx context.Context) ([]string, error) {
+	defer o.lock()()
+	nodes := map[string]bool{}
+	add := func(serviceID, envID, nodeID string) {
+		svc, env := o.s.services[serviceID], o.s.envs[envID]
+		if nodeID != "" && svc != nil && svc.OrgID == o.org && !svc.Deleting &&
+			env != nil && env.OrgID == o.org && !env.Status.RemovesData() {
+			nodes[nodeID] = true
+		}
+	}
+	for key, nodeID := range o.s.volumeNodes {
+		if scope, ok := strings.CutPrefix(key, o.org+"|"); ok {
+			serviceID, envID, _ := strings.Cut(scope, "|")
+			add(serviceID, envID, nodeID)
+		}
+	}
+	for _, members := range o.s.dbMembers {
+		for _, m := range members {
+			if m.OrgID == o.org {
+				add(m.ServiceID, m.EnvironmentID, m.NodeID)
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(nodes)), nil
 }
 
 func (o *orgStore) VolumeGeneration(ctx context.Context, serviceID, envID string) (int, error) {

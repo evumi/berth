@@ -15,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/telemetry"
 )
 
@@ -103,7 +105,7 @@ func isColdArchivePath(parts []string) bool {
 	if len(parts) == 4 && parts[3] == "manifest.json" {
 		return true
 	}
-	if len(parts) == 6 && (parts[3] == "otel-traces" || parts[3] == "waf-events") {
+	if len(parts) == 6 && slices.Contains(core.ColdArchiveDatasets, parts[3]) {
 		return coldDayDirRegex.MatchString(parts[4]) && coldPartFileRegex.MatchString(parts[5])
 	}
 	return false
@@ -737,7 +739,7 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 		}
 	}
 	for _, pd := range mf.PendingDeletes {
-		if pd.Dataset != "otel-traces" && pd.Dataset != "waf-events" {
+		if !slices.Contains(core.ColdArchiveDatasets, pd.Dataset) {
 			return errors.New("invalid pending_deletes dataset")
 		}
 		if !coldDayUTCRegex.MatchString(pd.DayUTC) {
@@ -772,7 +774,7 @@ func validateColdArchiveOrg(path, slug string, diskFiles map[string]string, orgI
 		if p.OrgSlug != "" && p.OrgSlug != slug {
 			return errors.New("partition org_slug mismatch")
 		}
-		if p.Dataset != "otel-traces" && p.Dataset != "waf-events" {
+		if !slices.Contains(core.ColdArchiveDatasets, p.Dataset) {
 			return errors.New("invalid partition dataset")
 		}
 		if !coldDayUTCRegex.MatchString(p.DayUTC) {
@@ -859,6 +861,42 @@ func sealRestoredShards(ctx context.Context, dir string) error {
 			return nil
 		})
 		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// markColdIndexes makes the panel merge a restored cold archive index with the one in the bucket
+// before it writes there (coldarchive.OrgManifest.RemoteManifestPending). The bucket's can list
+// days that were archived after the backup was made.
+func markColdIndexes(dir string) error {
+	orgs := filepath.Join(dir, "archive", "orgs")
+	entries, err := os.ReadDir(orgs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		path := filepath.Join(orgs, e.Name(), "manifest.json")
+		raw, err := readBoundedFile(path, maxColdManifestBytes)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read restored cold archive manifest %s: %w", e.Name(), err)
+		}
+		var mf map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &mf); err != nil {
+			return fmt.Errorf("parse restored cold archive manifest %s: %w", e.Name(), err)
+		}
+		mf["remote_manifest_pending"] = json.RawMessage("true")
+		if raw, err = json.Marshal(mf); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			return err
 		}
 	}
@@ -1007,6 +1045,9 @@ func RestoreTelemetryArchive(ctx context.Context, archive, dataDir string, key [
 		return m, err
 	}
 	if err := sealRestoredShards(ctx, stage); err != nil {
+		return m, err
+	}
+	if err := markColdIndexes(stage); err != nil {
 		return m, err
 	}
 	if err := syncTree(stage); err != nil {

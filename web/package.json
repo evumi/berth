@@ -8,6 +8,7 @@
     "build": "vite build && node scripts/pack-assets.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run && node --test scripts/pack-assets.test.mjs",
+    "test:first-load": "node --test scripts/first-load.test.mjs",
     "screenshots": "playwright test",
     "e2e:real": "vite build && playwright test -c playwright.real.config.ts",
     "build:toolbar": "tsc -p toolbar/tsconfig.json && node toolbar/build.mjs",

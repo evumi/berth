@@ -12,8 +12,8 @@ import {
   runnerWorkflowSnippet,
 } from './cloud-compute'
 import { isPlatformSection, PLATFORM_SECTIONS } from '@/components/platform-settings-nav'
-import { CLOUD_SECTIONS, currentCloudSection, isCloudSection } from '@/components/cloud-settings-nav'
-import { currentGitSection, GIT_SECTIONS, isGitSection } from '@/components/git-settings-nav'
+import { CLOUD_SECTIONS, currentCloudSection, isCloudSection } from './cloud-sections'
+import { currentGitSection, GIT_SECTIONS, isGitSection } from './git-sections'
 
 describe('cloud compute helpers', () => {
   it('registers all 5 cloud providers with billing defaults', () => {

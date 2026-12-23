@@ -1,32 +1,42 @@
 package databases
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/testutil"
 )
 
-func renderRedisMemberConfig(t *testing.T, password string) string {
+func renderRedisMemberConfig(t *testing.T, dir string, env ...string) (string, error) {
 	t.Helper()
-	cfg := t.TempDir() + "/berth-redis.conf"
-	script := strings.Replace(redisMemberScript, "cfg=/data/berth-redis.conf", "cfg="+cfg, 1)
-	script = script[:strings.Index(script, "chown ")] + `cat "$cfg"`
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "BERTH_ROLE=primary", "REDIS_PASSWORD=" + password, "BERTH_MEMBER_HOST=m0"}
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
+	script, _, ok := strings.Cut(redisMemberScript, "chown ")
+	if !ok {
+		t.Fatal("missing end of Redis configuration")
 	}
-	return string(out)
+	// Keep the member's promotion and reseed markers in the same test directory as its config.
+	cmd := exec.CommandContext(t.Context(), "sh")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(strings.ReplaceAll(script, "/data/", "./"))
+	cmd.Env = append([]string{"PATH=" + testutil.SHA256Path(t)}, env...)
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	out, err := os.ReadFile(filepath.Join(dir, "berth-redis.conf"))
+	return string(out), err
 }
 
 // The member config carries the forwarder probe user with the hash the panel and the agents
 // derive (sha256sum in the container == core.RedisProbePasswordHash), never the probe password.
 func TestRedisMemberProbeUser(t *testing.T) {
 	for _, pw := range []string{"secret", `p%s"w'\x $(id)`} {
-		out := renderRedisMemberConfig(t, pw)
+		out, err := renderRedisMemberConfig(t, t.TempDir(), "BERTH_ROLE=primary", "REDIS_PASSWORD="+pw, "BERTH_MEMBER_HOST=m0")
+		if err != nil {
+			t.Fatal(err)
+		}
 		want := "user berth-probe on #" + core.RedisProbePasswordHash(pw) + " " + core.RedisProbeRules + "\n"
 		if !strings.Contains(out, want) {
 			t.Fatalf("config lacks %q:\n%s", want, out)

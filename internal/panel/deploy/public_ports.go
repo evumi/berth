@@ -358,6 +358,9 @@ func publicPortNodeIP(node *core.Node) string {
 // publicPortNodeCanHost reports whether node n can host all direct public ports of svcID
 // (allowlist capability, UDP capability, and every direct host port free on n).
 func (o *Orchestrator) publicPortNodeCanHost(ctx context.Context, n core.Node, svcID string, ports []core.ServicePublicPort) (bool, string, error) {
+	if n.Ephemeral && dbexternal.HasDirectPorts(ports) {
+		return false, "destination node is a temporary cloud machine", nil
+	}
 	for _, p := range ports {
 		if p.Mode != core.PublicPortDirect {
 			continue
@@ -385,7 +388,7 @@ func (o *Orchestrator) publicPortNodeCanHost(ctx context.Context, n core.Node, s
 	return true, "", nil
 }
 
-// findPublicPortTarget finds an eligible online, uncordoned worker (other than excludeNode)
+// findPublicPortTarget finds an eligible online, uncordoned, permanent worker (other than excludeNode)
 // matching svc's regions, resources, image architecture, and where all direct public ports of
 // svc are free (and allowlist/UDP requirements are met). Returns "" if no eligible node exists.
 func (o *Orchestrator) findPublicPortTarget(ctx context.Context, excludeNode string, svc *core.Service, envID string, ports []core.ServicePublicPort) (string, error) {
@@ -403,7 +406,7 @@ func (o *Orchestrator) findPublicPortTarget(ctx context.Context, excludeNode str
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 	var allowed []string
 	for _, n := range nodes {
-		if n.ID == excludeNode || !n.Worker || n.Status != core.NodeOnline || n.Cordoned || n.OfflineState != core.NodeInService {
+		if n.ID == excludeNode || !n.Worker || n.Status != core.NodeOnline || n.Cordoned || n.Ephemeral || n.OfflineState != core.NodeInService {
 			continue
 		}
 		if core.ArchMismatch(arch, n.Arch) {

@@ -1,8 +1,11 @@
 package vipdns
 
 import (
+	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -42,4 +45,54 @@ func BenchmarkVIPDNSHostUpstreams(b *testing.B) {
 			}
 		})
 	})
+}
+
+func BenchmarkApplyDeviceIndexLookup(b *testing.B) {
+	const numBridges = 100
+	index := make(map[string]int, numBridges)
+	for i := range numBridges {
+		index[fmt.Sprintf("br-bench-%03d", i)] = 100 + i
+	}
+	oldBind, oldBound, oldIndices := bindDevice, socketIfIndex, deviceIndices
+	b.Cleanup(func() { bindDevice, socketIfIndex, deviceIndices = oldBind, oldBound, oldIndices })
+	var lookups int
+	bindDevice = func(syscall.RawConn, string) error { return nil }
+	socketIfIndex = func(syscall.RawConn) (int, error) { return 0, nil }
+	deviceIndices = func() (map[string]int, error) {
+		lookups++
+		return index, nil
+	}
+
+	srv := New(Config{Port: 5353, Log: quietLog()})
+	b.Cleanup(func() {
+		srv.mu.Lock()
+		srv.listeners = map[netip.AddrPort]*listener{}
+		srv.mu.Unlock()
+		_ = srv.Close()
+	})
+	nets := make(map[string]Network, numBridges)
+	for i := range numBridges {
+		dev := fmt.Sprintf("br-bench-%03d", i)
+		netName := fmt.Sprintf("env-%03d", i)
+		gw := netip.AddrFrom4([4]byte{10, 10, byte(i), 1})
+		ap := netip.AddrPortFrom(gw, 5353)
+		l := &listener{addr: ap, device: dev}
+		l.network.Store(&netName)
+		empty := map[string]netip.Addr{}
+		l.names.Store(&empty)
+		srv.listeners[ap] = l
+		nets[netName] = Network{Gateways: []netip.Addr{gw}, Device: dev}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := srv.Apply(nets); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	if lookups != b.N {
+		b.Fatalf("deviceIndices called %d times over %d Apply iterations (want %d)", lookups, b.N, b.N)
+	}
 }

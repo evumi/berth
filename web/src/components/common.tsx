@@ -172,8 +172,8 @@ async function writeLater(text: Promise<string | undefined>): Promise<boolean | 
 }
 
 /**
- * Copies `value`. A function value is called on click (e.g. to fetch a secret first); it may
- * return undefined to cancel (its own error handling already ran). A failed copy says so.
+ * Copies `value`. A function value is called on click (e.g. to fetch a secret or to build a long
+ * text); a promise may resolve to undefined to cancel (its own error handling already ran). A failed copy says so.
  */
 export function CopyButton({
   value,
@@ -181,7 +181,7 @@ export function CopyButton({
   label,
   ariaLabel,
 }: {
-  value: string | (() => Promise<string | undefined>)
+  value: string | (() => string | Promise<string | undefined>)
   className?: string
   label?: string
   ariaLabel?: string
@@ -193,12 +193,13 @@ export function CopyButton({
   async function copy() {
     if (busyRef.current) return
     let ok: boolean | 'cancelled'
-    if (typeof value === 'string') ok = await writeText(value)
+    const text = typeof value === 'function' ? value() : value
+    if (typeof text === 'string') ok = await writeText(text)
     else {
       busyRef.current = true
       setBusy(true)
       try {
-        ok = await writeLater(value())
+        ok = await writeLater(text)
       } finally {
         busyRef.current = false
         setBusy(false)

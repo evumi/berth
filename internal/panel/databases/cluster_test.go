@@ -239,16 +239,11 @@ func TestPgBouncerConfigVersionAndRoleAuth(t *testing.T) {
 // Three or more members give the primary a write quorum; fewer keep writes without a replica.
 func TestRedisQuorum(t *testing.T) {
 	render := func(env map[string]string) (string, error) {
-		cfg := t.TempDir() + "/berth-redis.conf"
-		script := strings.Replace(redisMemberScript, "cfg=/data/berth-redis.conf", "cfg="+cfg, 1)
-		script = script[:strings.Index(script, "chown ")] + `cat "$cfg"`
-		cmd := exec.Command("sh", "-c", script)
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "BERTH_ROLE=primary", "REDIS_PASSWORD=pw", "BERTH_MEMBER_HOST=m0"}
+		vars := []string{"BERTH_ROLE=primary", "REDIS_PASSWORD=pw", "BERTH_MEMBER_HOST=m0"}
 		for k, v := range env {
-			cmd.Env = append(cmd.Env, k+"="+v)
+			vars = append(vars, k+"="+v)
 		}
-		out, err := cmd.Output()
-		return string(out), err
+		return renderRedisMemberConfig(t, t.TempDir(), vars...)
 	}
 	for _, tc := range []struct {
 		kind    string
@@ -360,6 +355,17 @@ func TestPostgresPoolModes(t *testing.T) {
 	}
 }
 
+// The root passwords Berth generates must fit the limit it enforces on the ones users set.
+func TestGeneratedMySQLRootPasswordFitsReplication(t *testing.T) {
+	c := Generate("mysql")
+	if c.RootPassword == "" {
+		t.Fatal("no root password generated")
+	}
+	if err := ValidateCredentialVariable("mysql", "MYSQL_ROOT_PASSWORD", c.RootPassword); err != nil {
+		t.Fatalf("the generated root password is refused: %v", err)
+	}
+}
+
 func TestValidateCredentialVariableAndProxySecretEnv(t *testing.T) {
 	for _, tc := range []struct {
 		kind, key, val string
@@ -374,6 +380,11 @@ func TestValidateCredentialVariableAndProxySecretEnv(t *testing.T) {
 		{"redis", "REDIS_PASSWORD", "line1\nrequirepass hacked", true},
 		{"mysql", "MYSQL_PASSWORD", "ok'pass", false},
 		{"mysql", "MYSQL_PASSWORD", "bad\rpass", true},
+		{"mysql", "MYSQL_PASSWORD", strings.Repeat("p", 64), false},
+		{"mysql", "MYSQL_ROOT_PASSWORD", strings.Repeat("r", 32), false},
+		{"mysql", "MYSQL_ROOT_PASSWORD", strings.Repeat("r", 33), true},
+		{"mysql", "MYSQL_ROOT_PASSWORD", "bad\nroot", true},
+		{"postgres", "MYSQL_ROOT_PASSWORD", strings.Repeat("r", 33), false},
 		{"postgres", "UNRELATED_VAR", "has\nnewline", false},
 	} {
 		err := ValidateCredentialVariable(tc.kind, tc.key, tc.val)
@@ -478,16 +489,12 @@ func TestRedisMemberStartsPromotedInPlace(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		script := strings.ReplaceAll(redisMemberScript, "/data/", dir+"/")
-		script = script[:strings.Index(script, "chown ")] + `cat "$cfg"`
-		cmd := exec.Command("sh", "-c", script)
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "BERTH_ROLE=replica", "BERTH_PRIMARY_HOST=x--m0", "REDIS_PASSWORD=pw", "BERTH_MEMBER_HOST=x--m1", EnvStartToken + "=" + token}
-		out, err := cmd.Output()
+		out, err := renderRedisMemberConfig(t, dir, "BERTH_ROLE=replica", "BERTH_PRIMARY_HOST=x--m0", "REDIS_PASSWORD=pw", "BERTH_MEMBER_HOST=x--m1", EnvStartToken+"="+token)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, serr := os.Stat(promoted)
-		return string(out), serr == nil
+		return out, serr == nil
 	}
 	if out, kept := render("tok-a", "tok-a"); strings.Contains(out, "replicaof") || !kept {
 		t.Errorf("same container: replicaof present or mark dropped (kept %v):\n%s", kept, out)
@@ -803,6 +810,7 @@ func TestProxyReadRouteCompatibleAndCurrent(t *testing.T) {
 		current bool
 	}{
 		{"3a68738aa46c", true},  // v0.2.1 kept across redeploy
+		{"99d59b6539f1", true},  // prior script kept across redeploy (only initial rodb seed changed)
 		{"f810632fbc7a", false}, // pre PG 15-17 search_path fix: read-route ok, redeploy upgrades
 	} {
 		line := "# berth-postgres-proxy " + tc.hash

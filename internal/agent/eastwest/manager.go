@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -176,6 +177,8 @@ type Manager struct {
 	fwd forwardState
 	// ingress: database external ingress listeners (ingress.go). Under mu.
 	ingress ingressState
+	// ingressSeen is the last status built, for a reader that must not wait for mu.
+	ingressSeen atomic.Pointer[agentpb.DBIngressStatus]
 	// pubTCP: Phase 2 forwarded L4 TCP public port listeners (public_tcp.go). Under mu.
 	pubTCP publicTCPState
 }
@@ -463,6 +466,7 @@ func (m *Manager) Init(ctx context.Context) {
 	if err := m.reconcileLocked(ctx); err != nil {
 		m.cfg.Log.Warn("env proxies at start", "err", err)
 	}
+	m.publishIngressStatusLocked()
 }
 
 // Apply replaces the proxy set. A stale version returns the applied version and a warning.
@@ -866,6 +870,8 @@ func (m *Manager) reconcileLater() {
 	}
 }
 
+const pullTimeout = 10 * time.Minute
+
 func (m *Manager) ensureImage(ctx context.Context) error {
 	ok, err := m.cfg.Docker.ImagePresent(ctx, m.cfg.Image)
 	if err != nil {
@@ -874,6 +880,9 @@ func (m *Manager) ensureImage(ctx context.Context) error {
 	if ok {
 		return nil
 	}
+	// The manager lock is held: a registry that stops answering must not stop rule rewrites.
+	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
+	defer cancel()
 	if err := m.cfg.Docker.PullImage(ctx, m.cfg.Image); err != nil {
 		return fmt.Errorf("pull env proxy image: %w", err)
 	}

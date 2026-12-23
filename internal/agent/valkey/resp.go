@@ -39,6 +39,10 @@ type Conn struct {
 	c     net.Conn
 	r     *bufio.Reader
 	total int
+	// ElementCost is charged against MaxTotal for every reply element, whatever its type.
+	// The default 0 counts string bytes only; a caller that decodes untrusted arrays of
+	// tiny elements sets it, because each one costs far more memory than its payload.
+	ElementCost int
 }
 
 // Dial connects to addr; ctx bounds the connect and every later exchange.
@@ -178,6 +182,9 @@ func (c *Conn) read(depth int) (*agentpb.ValkeyReply, error) {
 	l, err := c.line()
 	if err != nil {
 		return nil, err
+	}
+	if c.total += c.ElementCost; c.total > MaxTotal {
+		return nil, ErrTooLarge
 	}
 	body := string(l[1:])
 	switch l[0] {

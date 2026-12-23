@@ -144,6 +144,7 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 
 	var anyErr bool
 	var throttleMS int32
+	var capDropped uint64
 	for orgID, data := range byOrg {
 		org, err := m.cfg.Store.Org(orgID).Get(ctx)
 		if err != nil {
@@ -155,11 +156,16 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			continue
 		}
 		if totalBytes, uerr := m.orgDiskUsageBytes(ctx, orgID, org.Slug, maxBytes, retentionDays); uerr == nil && totalBytes >= maxBytes {
-			// Drop only the over-cap org's records and trigger async FIFO prune so one noisy
-			// org never pauses the shared node uplink for other organizations.
+			// Drop only the over-cap org's traces and trigger async FIFO prune so one noisy
+			// org never pauses the shared node uplink for other organizations. RED buckets are
+			// tiny and are what dashboards and alerts read, so they are always kept.
 			m.schedulePrune(orgID, org.Slug)
-			m.cfg.Log.Debug("otel batch dropped org over storage cap", "node", nodeID, "org", orgID, "bytes", totalBytes, "max_bytes", maxBytes)
-			continue
+			m.cfg.Log.Debug("otel batch dropped traces of org over storage cap", "node", nodeID, "org", orgID, "traces", len(data.traces), "bytes", totalBytes, "max_bytes", maxBytes)
+			capDropped += uint64(len(data.traces))
+			data.traces = nil
+			if len(data.buckets) == 0 {
+				continue
+			}
 		}
 		// Never trust batch-supplied OrgSlug, ProjectID, CommitSHA, or DeploymentCreatedAtNS;
 		// resolve authoritatively via org-scoped store.
@@ -242,6 +248,13 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 				m.schedulePrune(orgID, org.Slug)
 			}
 		}
+	}
+
+	// A rejected batch comes again; count its dropped traces only once.
+	if !anyErr && capDropped > 0 {
+		m.mu.Lock()
+		m.capDropped[nodeID] += capDropped
+		m.mu.Unlock()
 	}
 
 	return &agentpb.OtelBatchAck{

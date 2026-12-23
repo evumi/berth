@@ -126,7 +126,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Server", errorpage.ServerName)
 	berthID := errorpage.ID(s.tag, deploymentOf(e), rid)
 	h.Set("X-Berth-Id", berthID)
-	h.Set("Server-Timing", ingressTiming(s.tag))
+	h.Set("Server-Timing", s.ingressTiming)
 	if e == nil {
 		// The cache's Prometheus text, for a scraper on this node: the listener is loopback
 		// only and Traefik routes by tenant hostname, so a loopback Host never comes from a
@@ -187,8 +187,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
-		done := s.latency.begin(e.cfg.GetServiceId(), e.cfg.GetEnvId())
-		defer done()
+		lr := s.latency.track(e.cfg.GetServiceId(), e.cfg.GetEnvId())
+		defer lr.finish()
+		if e.static == nil || len(e.static.proxies) > 0 {
+			r = withClientIPCache(r)
+			if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
+				c.latency = lr
+			}
+		}
 	}
 	if e.static != nil {
 		if s.proxyArtifact(w, r, t, e, v, rid) {
@@ -716,6 +722,11 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			if err := s.inspectWAFResponse(r, resp, e, rid); err != nil {
 				return err
 			}
+			if isStream(resp) {
+				if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
+					c.latency.responded()
+				}
+			}
 			optedOut := analyticsOptedOut(resp.Header)
 			if variesClientIdentity(resp.Header) {
 				privatize(resp.Header)
@@ -780,6 +791,15 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 		},
 	}
 	return rp
+}
+
+// isStream: the response lasts as long as the connection does.
+func isStream(resp *http.Response) bool {
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return true
+	}
+	mt, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
 }
 
 func isTimeoutError(err error) bool {
@@ -1054,7 +1074,10 @@ func privatize(h http.Header) {
 }
 
 func addVary(h http.Header, field string) {
-	for _, line := range h.Values("Vary") {
+	for _, line := range h["Vary"] {
+		if line == field {
+			return
+		}
 		for v := range strings.SplitSeq(line, ",") {
 			v = strings.TrimSpace(v)
 			if v == "*" || strings.EqualFold(v, field) {
@@ -1062,7 +1085,7 @@ func addVary(h http.Header, field string) {
 			}
 		}
 	}
-	h.Add("Vary", field)
+	h["Vary"] = append(h["Vary"], field)
 }
 
 // forwarded restores the X-Forwarded-* headers Traefik set (ReverseProxy.Rewrite removes them

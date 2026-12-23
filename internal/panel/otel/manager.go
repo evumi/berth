@@ -68,6 +68,8 @@ type Manager struct {
 	installed  map[string]string
 	configHash map[string]string
 	nodeErrors map[string]string
+	// capDropped counts traces refused per node because their org was at its storage cap.
+	capDropped map[string]uint64
 
 	dynMu     sync.RWMutex
 	dynPolicy map[string]dynamicOverride // key: serviceID + ":" + envID
@@ -109,6 +111,7 @@ func New(cfg Config) *Manager {
 		installed:     map[string]string{},
 		configHash:    map[string]string{},
 		nodeErrors:    map[string]string{},
+		capDropped:    map[string]uint64{},
 		dynPolicy:     map[string]dynamicOverride{},
 		errGroupCache: map[string]errorGroupEntry{},
 		errGroupRate:  map[string]svcRateWindow{},
@@ -278,6 +281,7 @@ func (m *Manager) View(ctx context.Context) (*PlatformView, error) {
 		if msg := m.nodeErrors[n.ID]; msg != "" && p.Enabled {
 			st.State, st.Error = "failed", msg
 		}
+		st.Dropped += m.capDropped[n.ID]
 		m.mu.Unlock()
 		out.Nodes = append(out.Nodes, NodeStatus{Node: n.ID, Name: n.Name, OTelPluginStatus: st})
 	}

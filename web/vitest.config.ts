@@ -12,5 +12,7 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts'],
     environment: 'node',
+    // Tests read catalogs synchronously; the app loads only the active one.
+    setupFiles: ['./src/i18n/test-setup.ts'],
   },
 })

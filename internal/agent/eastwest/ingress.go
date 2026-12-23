@@ -205,7 +205,7 @@ func (m *Manager) ApplyDBIngress(ctx context.Context, req *agentpb.ApplyDBIngres
 	}
 	m.mu.Lock()
 	if m.ingress.version != "" && versionLess(req.GetVersion(), m.ingress.version) {
-		st := m.ingressStatusLocked()
+		st := cloneIngressStatus(m.publishIngressStatusLocked())
 		m.mu.Unlock()
 		return st, nil
 	}
@@ -224,7 +224,7 @@ func (m *Manager) ApplyDBIngress(ctx context.Context, req *agentpb.ApplyDBIngres
 	}
 	saveErr := m.saveIngressLocked()
 	err := m.reconcileLocked(ctx)
-	st := m.ingressStatusLocked()
+	st := cloneIngressStatus(m.publishIngressStatusLocked())
 	m.mu.Unlock()
 	if saveErr != nil {
 		m.cfg.Log.Warn("ingress state file", "err", saveErr)
@@ -266,14 +266,34 @@ func (m *Manager) ingressStatusLocked() *agentpb.DBIngressStatus {
 	return out
 }
 
-// DBIngressStatus is what Heartbeat.db_ingress carries; nil without any listener.
-func (m *Manager) DBIngressStatus() *agentpb.DBIngressStatus {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// publishIngressStatusLocked rebuilds and atomically publishes the ingress status snapshot
+// for lock-free readers (DBIngressStatus). Must be called with m.mu held.
+func (m *Manager) publishIngressStatusLocked() *agentpb.DBIngressStatus {
 	if m.ingress.version == "" {
+		m.ingressSeen.Store(nil)
 		return nil
 	}
-	return m.ingressStatusLocked()
+	st := m.ingressStatusLocked()
+	m.ingressSeen.Store(st)
+	return st
+}
+
+func cloneIngressStatus(st *agentpb.DBIngressStatus) *agentpb.DBIngressStatus {
+	if st == nil {
+		return nil
+	}
+	return proto.Clone(st).(*agentpb.DBIngressStatus)
+}
+
+// DBIngressStatus is what Heartbeat.db_ingress carries; nil without any listener. It never
+// waits for a reconcile (an image pull can hold the lock for minutes, and a heartbeat that late
+// marks the node offline): while one runs, it returns the latest published snapshot.
+func (m *Manager) DBIngressStatus() *agentpb.DBIngressStatus {
+	if !m.mu.TryLock() {
+		return cloneIngressStatus(m.ingressSeen.Load())
+	}
+	defer m.mu.Unlock()
+	return cloneIngressStatus(m.publishIngressStatusLocked())
 }
 
 // persistableIngress is the set without keys and probe passwords, which never reach the disk.
@@ -391,7 +411,11 @@ func (m *Manager) ProbeIngress(ctx context.Context) {
 			p.reason = probeReason(err)
 			m.cfg.Log.Warn("database ingress check failed", "listener", l.GetId(), "port", l.GetPort(), "reason", p.reason)
 		}
+		if m.ingress.probes == nil {
+			m.ingress.probes = map[string]ingressProbe{}
+		}
 		m.ingress.probes[l.GetId()] = p
+		m.publishIngressStatusLocked()
 		m.mu.Unlock()
 	}
 	if len(todo) == 1 {

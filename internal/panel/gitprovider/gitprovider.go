@@ -53,6 +53,9 @@ type PullRequestEvent struct {
 	HeadRef        string
 	HeadRepoID     int64 // 0 when the head repository was deleted
 	Merged         bool
+	// UpdatedAt is when the pull request last changed, by the provider's clock. It orders the
+	// events of one pull request; zero: the provider did not say.
+	UpdatedAt time.Time
 }
 
 func (e PullRequestEvent) Repo() core.RepoRef {
@@ -178,4 +181,5 @@ type PullRequestInfo struct {
 	BaseRepoID int64
 	Open       bool
 	Merged     bool
+	UpdatedAt  time.Time
 }

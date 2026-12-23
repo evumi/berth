@@ -1,3 +1,4 @@
+import http.client
 import json
 import threading
 import unittest
@@ -5,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from berth_config import BerthConfigError, BerthSandboxError, SandboxClient
+from berth_config import BerthConfigError, BerthSandboxError, SandboxClient, SandboxDataClient
 
 TOKEN = "btk_sandbox_secret_token"
 
@@ -214,6 +215,23 @@ class _FakeResponse:
 
 
 class SandboxClientUnitTest(unittest.TestCase):
+    def test_body_cut_short_is_a_network_error(self):
+        class Cut(_FakeResponse):
+            def read(self):
+                raise http.client.IncompleteRead(b"{", 10)
+
+        data = SandboxDataClient("https://sbx.example", TOKEN)
+        panel = SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN)
+        with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=None: Cut({})):
+            for call in (
+                lambda: panel.get("sbx_1"),
+                lambda: data.download_file_stream("/a"),
+                lambda: data.upload_file_stream("/a", b"x"),
+            ):
+                with self.assertRaises(BerthSandboxError) as caught:
+                    call()
+                self.assertEqual(caught.exception.code, "network")
+
     def test_timeouts_for_exec_create_and_snapshot(self):
         calls = []
 

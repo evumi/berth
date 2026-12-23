@@ -385,6 +385,8 @@ type tenv struct {
 	edge    routing.EdgeSource // nil: no edge routes
 	fw      *fakeForwarder     // nil: no agent forwarder information (every Redis keeps proxies)
 	reserve bool               // placement holds CPU reservations against the store, as in production
+	opts    []envOpt           // of the last start
+	setup   []func(*Orchestrator)
 	// wrap, when set, replaces the agents and router the orchestrator gets (the production
 	// wrapper chain, see connected_chain_test.go).
 	wrap func(e *tenv, a Agents, r Router) (Agents, Router)
@@ -413,7 +415,17 @@ func newTestEnv(t *testing.T, nodes int, opts ...envOpt) *tenv {
 	return e
 }
 
+// configure applies f before the orchestrator runs, as cmd/berth-panel does: its setters are not
+// for a running one, whose loops read what they set.
+func (e *tenv) configure(f func(*Orchestrator)) {
+	e.t.Helper()
+	e.stop()
+	e.setup = append(e.setup, f)
+	e.start(e.opts...)
+}
+
 func (e *tenv) start(opts ...envOpt) {
+	e.opts = opts
 	sched := scheduler.New(e.st.System(), e.agents)
 	if e.reserve {
 		sched.SetReservationStore(e.st)
@@ -446,9 +458,11 @@ func (e *tenv) start(opts ...envOpt) {
 		e.t.Fatal(err)
 	}
 	// External access is TLS-only, so every agent here supports the certificate files. No base
-	// domain/certificate source by default (platform-issuer tests set their own with
-	// SetExternalTLSDependencies again).
+	// domain/certificate source by default (platform-issuer tests set their own, see configure).
 	o.SetExternalTLSDependencies(filesCapability(true), func(core.Node) string { return "198.51.100.1" }, "", nil)
+	for _, f := range e.setup {
+		f(o)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.o, e.cancel, e.done = o, cancel, make(chan struct{})
 	go func() { _ = o.Run(ctx); close(e.done) }()

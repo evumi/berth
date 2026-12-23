@@ -289,8 +289,12 @@ type Orchestrator struct {
 
 	kick chan struct{}
 
+	// runCtx ends with Run. Agents say hello before and while Run starts, so it exists from New on
+	// and is never replaced: what a hello starts then stops with the panel too.
+	runCtx  context.Context
+	stopRun context.CancelFunc
+
 	mu         sync.Mutex
-	runCtx     context.Context
 	active     map[string]*activeRun    // service|env -> the running deployment
 	held       map[string]int           // "svc|env", "svc|" or "|env": a stop is in progress, no run starts
 	pausing    map[string]bool          // service ids with a pause, a resume or a paused sweep in progress
@@ -313,11 +317,16 @@ type Orchestrator struct {
 	kept       map[string]keptInst // old instance id -> kept running until routes are confirmed
 	runs       map[string]*run     // deployment id -> run in progress (address updates)
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
+	builds     builds              // builds under way per node (builders.go)
 	wg         sync.WaitGroup      // deployment workers
 	bg         bgGroup             // drains, route syncs
 	// settle: a route sync after finished runs is in flight (settleRoutes); settleAgain: one
 	// more finished while it was.
 	settling, settleAgain bool
+	// predeployed is the last predeploy fingerprint of each {service, environment}. In memory
+	// only: what a restart forgot runs once more.
+	predeployed sync.Map
+	helloAt     map[string]time.Time // node id -> its last Hello (await_nodes.go)
 
 	dbCertMu      sync.Mutex
 	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)
@@ -352,7 +361,9 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("deploy journal: %w", err)
 	}
+	runCtx, stopRun := context.WithCancel(context.Background())
 	return &Orchestrator{
+		runCtx: runCtx, stopRun: stopRun,
 		cfg: cfg, store: d.Store, agents: d.Agents, placer: d.Placer, router: d.Router,
 		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, logCap: d.LogLimit,
 		staticStore: d.StaticStore, staticTransfer: d.StaticTransfer, staticIngress: d.StaticIngress, staticQuota: d.StaticQuota, staticCaps: d.StaticCaps,
@@ -360,10 +371,9 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{}, queuedWhy: map[string]string{},
-		kept: map[string]keptInst{}, runs: map[string]*run{},
+		kept: map[string]keptInst{}, runs: map[string]*run{}, helloAt: map[string]time.Time{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
 		recoveries:    map[string]*recovery{},
-		runCtx:        context.Background(),
 	}, nil
 }
 
@@ -399,9 +409,8 @@ func (o *Orchestrator) RefreshRoutes(ctx context.Context) error {
 func (o *Orchestrator) Loaded() <-chan struct{} { return o.loaded }
 
 func (o *Orchestrator) Run(ctx context.Context) error {
-	o.mu.Lock()
-	o.runCtx = ctx
-	o.mu.Unlock()
+	defer context.AfterFunc(ctx, o.stopRun)()
+	ctx = o.runCtx // not the caller's: a run that sees its context end must see shuttingDown too
 	defer o.stopFailovers()
 	for ctx.Err() == nil {
 		if err := o.RecoverNodeOffline(ctx); err != nil {
@@ -813,10 +822,7 @@ func (o *Orchestrator) stopRunsN(ctx context.Context, hold string, cause error) 
 }
 
 func (o *Orchestrator) shuttingDown() bool {
-	o.mu.Lock()
-	c := o.runCtx
-	o.mu.Unlock()
-	return c != nil && c.Err() != nil
+	return o.runCtx != nil && o.runCtx.Err() != nil
 }
 
 // ---------- waiting for route confirmations ----------

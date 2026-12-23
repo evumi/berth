@@ -29,11 +29,15 @@ type GitHubOutboxStore interface {
 	// Finish deletes only the claimed version on success. A newer version is released
 	// immediately; failed attempts are retained for retry. An obsolete claim is a no-op.
 	FinishGitHubTask(ctx context.Context, key, claim string, version int64, retryAt time.Time) error
+	// Postpone is Finish for a claim that was no attempt, because nobody could be told: it does
+	// not count in Attempts.
+	PostponeGitHubTask(ctx context.Context, key, claim string, version int64, until time.Time) error
 	GitHubDeployment(ctx context.Context, deploymentID string) (*GitHubDeployment, error)
 	PutGitHubDeployment(context.Context, *GitHubDeployment) error
 }
 
 type GitHubOutboxSystemStore interface {
-	// DueGitHubTasks returns org/key pairs only; workers claim through Org(orgID).
+	// DueGitHubTasks returns org/key pairs only, each organization's first due task; workers
+	// claim through Org(orgID).
 	DueGitHubTasks(ctx context.Context, now time.Time, limit int) ([][2]string, error)
 }

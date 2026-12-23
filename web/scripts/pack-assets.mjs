@@ -3,6 +3,23 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 
+// The shell's boot script (src/lib/lang-boot.ts) preloads the active language's catalog; only a
+// finished build knows the hashed file names.
+export async function writeLangChunks(root) {
+  const marker = '"__BERTH_LANG_CHUNKS__"'
+  const shellPath = join(root, '_shell.html')
+  const shell = await readFile(shellPath, 'utf8')
+  if (!shell.includes(marker)) return
+  const names = await readdir(join(root, 'assets'))
+  const chunks = {}
+  for (const lang of ['zh', 'en', 'ja', 'es']) {
+    const found = names.filter((n) => new RegExp(`^${lang}-[\\w-]{8}\\.js$`).test(n))
+    if (found.length !== 1) throw new Error(`Expected one ${lang} catalog chunk, found ${found.length}`)
+    chunks[lang] = `/assets/${found[0]}`
+  }
+  await writeFile(shellPath, shell.replace(marker, () => JSON.stringify(chunks)))
+}
+
 // Keep Vite's normal output for preview. Existing make/release copies also carry this smaller
 // subtree, which is the only part go:embed includes in the panel binary.
 export async function packAssets(root) {
@@ -34,6 +51,8 @@ export async function packAssets(root) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { rawBytes, packedBytes } = await packAssets(fileURLToPath(new URL('../dist/client', import.meta.url)))
+  const root = fileURLToPath(new URL('../dist/client', import.meta.url))
+  await writeLangChunks(root)
+  const { rawBytes, packedBytes } = await packAssets(root)
   console.log(`Embedded web assets: ${rawBytes} → ${packedBytes} bytes`)
 }

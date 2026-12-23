@@ -88,6 +88,10 @@ func (m *Manager) Run(ctx context.Context) {
 	t := time.NewTicker(m.cfg.Tick)
 	defer t.Stop()
 	sem := make(chan struct{}, m.cfg.Concurrency)
+	// One org's share of sem: monitors that take their whole timeout leave a quarter of the
+	// slots to the other orgs.
+	share := max(1, m.cfg.Concurrency*3/4)
+	orgSems := map[string]chan struct{}{}
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for {
@@ -108,14 +112,23 @@ func (m *Manager) Run(ctx context.Context) {
 			if now.Sub(mon.LastCheckedAt) < time.Duration(mon.IntervalSeconds)*time.Second || !m.probe.claim(mon.ID) {
 				continue
 			}
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				m.probe.release(mon.ID)
-				return
+			org := orgSems[mon.OrgID]
+			if org == nil {
+				org = make(chan struct{}, share)
+				orgSems[mon.OrgID] = org
 			}
+			// Each due probe waits on its own, so an org at its share holds up only itself.
+			// claim bounds the goroutines to one per monitor.
 			wg.Go(func() {
-				defer func() { <-sem; m.probe.release(mon.ID) }()
+				defer m.probe.release(mon.ID)
+				for _, slots := range []chan struct{}{org, sem} {
+					select {
+					case slots <- struct{}{}:
+						defer func() { <-slots }()
+					case <-ctx.Done():
+						return
+					}
+				}
 				m.CheckNow(ctx, mon)
 			})
 		}

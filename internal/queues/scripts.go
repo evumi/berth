@@ -58,6 +58,8 @@ local function ready(b, id, now, ret)
 end
 local function dead(b, id, now, reason, ret)
   local m = b .. "m:" .. id
+  -- the messages of older entries have expired
+  redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)
   redis.call("ZADD", b .. "dlq", now, id)
   redis.call("HSET", m, "r", reason, "x", now)
   redis.call("PEXPIRE", m, ret)
@@ -116,7 +118,8 @@ local function tick(b, now, maxa, ret, node)
     end
   end
   if #exp > 0 then redis.call("LTRIM", b .. "log", 0, 199) end
-  return #due + #exp
+  local trimmed = redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)
+  return #due + #exp + trimmed
 end
 `
 
@@ -295,14 +298,16 @@ return {retried, deadn}
 `
 
 // scriptRelease gives back in-flight messages that never reached a consumer (no instance
-// answered the connection): the attempt does not count. ARGV: now, delay, error, then ids.
+// answered the connection): the attempt does not count. ARGV: now, delay, error, then leases.
 const scriptRelease = `#!lua flags=allow-oom
+` + luaLib + `
 local b = KEYS[1]
 local now = tonumber(ARGV[1])
 local n = 0
 for i = 4, #ARGV do
-  local id = ARGV[i]
-  if redis.call("ZREM", b .. "inflight", id) == 1 then
+  local id = inflight(b, ARGV[i])
+  if id then
+    redis.call("ZREM", b .. "inflight", id)
     local m = b .. "m:" .. id
     if redis.call("EXISTS", m) == 1 then
       redis.call("HINCRBY", m, "a", -1)

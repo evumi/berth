@@ -44,6 +44,7 @@ func (s scaleSignals) EdgeLoad(maxAge time.Duration) (map[[2]string]autoscale.Ed
 		out[k] = autoscale.EdgeLoad{
 			P95LatencyMS: v.P95LatencyMS,
 			HaveP95:      v.HaveP95,
+			Requests:     v.SampleCount,
 			AvgInFlight:  v.AvgInFlight,
 			HaveInFlight: v.HaveInFlight,
 		}

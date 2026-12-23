@@ -122,7 +122,7 @@ func (m *Manager) PresignMicroBatch(ctx context.Context, orgID, orgSlug, dataset
 	// Allocate partName and register the pending grant while still holding lockOrg so two
 	// concurrent ingress nodes never receive the same part sequence number.
 	unlock := m.lockOrg(orgSlug)
-	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	mf, err := m.loadManifestForWriteLocked(ctx, orgID, orgSlug, cfg)
 	if err != nil {
 		unlock()
 		return PresignUploadGrant{}, err
@@ -331,7 +331,7 @@ func (m *Manager) CommitPresignedBatch(ctx context.Context, orgID, orgSlug, gran
 	unlock := m.lockOrg(orgSlug)
 	defer unlock()
 
-	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	mf, err := m.loadManifestForWriteLocked(ctx, orgID, orgSlug, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +433,7 @@ func (m *Manager) IngestInlineBatch(ctx context.Context, orgID, orgSlug, dataset
 	unlock := m.lockOrg(orgSlug)
 	defer unlock()
 
-	mf, err := loadManifest(m.cfg.DataDir, orgID, orgSlug)
+	mf, err := m.loadManifestForWriteLocked(ctx, orgID, orgSlug, cfg)
 	if err != nil {
 		return nil, err
 	}

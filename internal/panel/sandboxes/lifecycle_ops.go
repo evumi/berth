@@ -1118,6 +1118,18 @@ func (m *Manager) Fork(ctx context.Context, orgID, actorUserID, sourceSandboxID 
 	if !core.ValidSandboxLifecycleMode(lifecycleMode) {
 		return nil, invalid("lifecycle_mode", "lifecycle_mode must be ephemeral or persistent")
 	}
+	if lifecycleMode == core.SandboxLifecyclePersistent || storageMode == core.SandboxStorageVolume {
+		node, err := m.store.System().Node(ctx, src.NodeID)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				return nil, &UnavailableError{Message: "source sandbox node is unavailable", Err: err}
+			}
+			return nil, fmt.Errorf("load source sandbox node: %w", err)
+		}
+		if node.Ephemeral {
+			return nil, &UnavailableError{Message: "cannot fork a persistent or volume-backed sandbox onto an ephemeral cloud node"}
+		}
+	}
 	idleAction := in.IdleAction
 	if idleAction == "" {
 		idleAction = src.IdleAction

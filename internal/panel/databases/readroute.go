@@ -92,7 +92,7 @@ type ReadTarget struct {
 func ReadMembers(node, region string, ms []ReadTarget, primary string, maxLag time.Duration) (aliases []string, fallback bool) {
 	var ok []ReadTarget
 	for _, m := range ms {
-		if !m.Primary && m.Ready && m.Known && m.Lag <= maxLag {
+		if !m.Primary && m.Ready && m.Known && m.Lag >= 0 && m.Lag <= maxLag {
 			ok = append(ok, m)
 		}
 	}

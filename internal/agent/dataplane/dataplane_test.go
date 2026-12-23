@@ -420,6 +420,7 @@ func TestAdoptAndRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewClient(ClientConfig{Socket: sock})
+	defer c.Close()
 	ctx := context.Background()
 	if err := c.Adopt(ctx, BundleForwarder, files, state); err != nil {
 		t.Fatal(err)
@@ -665,6 +666,26 @@ func TestNotReadyRefusesAdopt(t *testing.T) {
 	if conn, err := net.DialTimeout("tcp", l.String(), time.Second); err == nil {
 		conn.Close()
 		t.Fatal("the handed-over listener is still open in the dataplane")
+	}
+}
+
+func TestPeerCredentials(t *testing.T) {
+	a, b, err := unixPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	defer b.Close()
+	raw, err := a.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid, err := peerUID(raw); err != nil || uid != os.Geteuid() {
+		t.Fatalf("peer UID %d, want %d: %v", uid, os.Geteuid(), err)
+	}
+	a.Close()
+	if _, err := peerUID(raw); err == nil {
+		t.Fatal("peer credentials accepted on a closed socket")
 	}
 }
 

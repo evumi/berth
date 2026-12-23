@@ -98,11 +98,17 @@ func (r *Runner) Exec(ctx context.Context, req *agentpb.ValkeyExec) (*agentpb.Va
 
 // Run connects to addr, authenticates and runs cmds as one pipeline.
 func Run(ctx context.Context, addr, user, password string, cmds []*agentpb.ValkeyCommand) (*agentpb.ValkeyResult, error) {
+	return RunCounted(ctx, addr, user, password, cmds, 0)
+}
+
+// RunCounted is Run with elementCost bytes charged per reply element (see Conn.ElementCost).
+func RunCounted(ctx context.Context, addr, user, password string, cmds []*agentpb.ValkeyCommand, elementCost int) (*agentpb.ValkeyResult, error) {
 	c, err := Dial(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("valkey: connect: %w", stripAddr(err))
 	}
 	defer c.Close()
+	c.ElementCost = elementCost
 	if err := c.Auth(user, password); err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/panel/gitlab"
 	"github.com/evumi/berth/internal/panel/gitprovider"
@@ -94,7 +95,7 @@ func TestParsePushProjectIDFallback(t *testing.T) {
 
 func mr(action, oldrev string) m {
 	oa := m{"action": action, "iid": 12, "title": "Add thing", "source_branch": "feat", "source_project_id": 7,
-		"target_project_id": 7, "last_commit": m{"id": sha}}
+		"target_project_id": 7, "last_commit": m{"id": sha}, "updated_at": "2026-01-15 12:00:05 UTC"}
 	if oldrev != "" {
 		oa["oldrev"] = oldrev
 	}
@@ -129,7 +130,8 @@ func TestParseMergeRequest(t *testing.T) {
 				return
 			}
 			want := gitprovider.PullRequestEvent{Action: tt.action, ConnectionID: "c1", RepoID: 7, RepoFullName: "grp/app", Number: 12,
-				Title: "Add thing", HeadSHA: sha, HeadRef: "feat", HeadRepoID: 7, Merged: tt.merged}
+				Title: "Add thing", HeadSHA: sha, HeadRef: "feat", HeadRepoID: 7, Merged: tt.merged,
+				UpdatedAt: time.Date(2026, 1, 15, 12, 0, 5, 0, time.UTC)}
 			if d.PullRequest == nil || *d.PullRequest != want {
 				t.Fatalf("pr = %+v, want %+v", d.PullRequest, want)
 			}

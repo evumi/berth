@@ -307,8 +307,13 @@ func (s *Server) MarkAllOffline(ctx context.Context) {
 func (s *Server) Run(ctx context.Context) {
 	t := time.NewTicker(15 * time.Second)
 	defer t.Stop()
-	prune := time.NewTicker(time.Hour)
-	defer prune.Stop()
+	// Pruning has its own goroutine so that a long backlog does not delay the flushes.
+	pruned := make(chan struct{})
+	go func() {
+		defer close(pruned)
+		s.pruneLoop(ctx, pruneDelay, pruneEvery)
+	}()
+	defer func() { <-pruned }()
 	s.RefreshMeshControl(ctx)
 	for {
 		select {
@@ -322,14 +327,34 @@ func (s *Server) Run(ctx context.Context) {
 				s.log.Warn("flush metrics", "err", err)
 			}
 			s.RefreshMeshControl(ctx)
-		case <-prune.C:
-			if err := s.st.System().PruneMetrics(ctx, s.now().Add(-7*24*time.Hour)); err != nil {
-				s.log.Warn("prune metrics", "err", err)
-			}
-			if err := s.st.System().PruneEdgeTraffic(ctx, s.now().Add(-core.EdgeTrafficRetention)); err != nil {
-				s.log.Warn("prune edge traffic", "err", err)
-			}
 		}
+	}
+}
+
+const (
+	// The first prune runs soon after start: waiting a whole period means a panel that is
+	// restarted more often than that never prunes.
+	pruneDelay = time.Minute
+	pruneEvery = time.Hour
+)
+
+// pruneLoop deletes expired metrics after first and then every period, until ctx ends.
+func (s *Server) pruneLoop(ctx context.Context, first, period time.Duration) {
+	t := time.NewTimer(first)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := s.st.System().PruneMetrics(ctx, s.now().Add(-7*24*time.Hour)); err != nil && ctx.Err() == nil {
+			s.log.Warn("prune metrics", "err", err)
+		}
+		if err := s.st.System().PruneEdgeTraffic(ctx, s.now().Add(-core.EdgeTrafficRetention)); err != nil && ctx.Err() == nil {
+			s.log.Warn("prune edge traffic", "err", err)
+		}
+		t.Reset(period)
 	}
 }
 

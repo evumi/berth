@@ -31,6 +31,7 @@ type Signals interface {
 type EdgeLoad struct {
 	P95LatencyMS float64
 	HaveP95      bool
+	Requests     uint64 // what the P95 was taken from
 	AvgInFlight  float64
 	HaveInFlight bool
 }
@@ -437,6 +438,9 @@ func (c *Controller) measure(ctx context.Context, os store.OrgStore, svc *core.S
 			if el, ok := edgeLoad[[2]string{svc.ID, env.ID}]; ok {
 				if el.HaveP95 {
 					load.P95LatencyMS, load.HaveP95 = el.P95LatencyMS, true
+					if el.Requests < MinP95Requests { // may keep the replicas, not add any
+						load.P95LatencyMS = min(el.P95LatencyMS, float64(svc.Autoscale.P95LatencyMS))
+					}
 				} else {
 					load.P95LatencyMS, load.HaveP95 = 0, true
 				}

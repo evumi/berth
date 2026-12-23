@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -40,6 +41,9 @@ type Config struct {
 	Resync      time.Duration // 30s
 	Debounce    time.Duration // 200ms
 	PushTimeout time.Duration // 20s
+	// DisconnectGrace is how long a node that dropped its agent stream keeps its backends
+	// (presence.Clock, shared with the HTTP routes and the east-west proxies).
+	DisconnectGrace time.Duration
 	Log         *slog.Logger
 }
 
@@ -252,10 +256,13 @@ func (m *Manager) compute(ctx context.Context) (map[string][]*agentpb.PublicTCPP
 		return nil, err
 	}
 	nodeRegion := map[string]string{}
-	nodeOnline := map[string]bool{}
+	// A dropped control stream does not stop the node's containers. Withdrawing their backends
+	// at once would close every client session on a listener left with none.
+	clock := presence.Clock{Grace: m.cfg.DisconnectGrace}
+	nodeServing := map[string]bool{}
 	for _, n := range nodes {
 		nodeRegion[n.ID] = n.Region
-		nodeOnline[n.ID] = n.Status == core.NodeOnline
+		nodeServing[n.ID] = clock.Serving(n)
 	}
 
 	live, err := m.st.System().AllLiveInstances(ctx)
@@ -264,7 +271,7 @@ func (m *Manager) compute(ctx context.Context) (map[string][]*agentpb.PublicTCPP
 	}
 	instBySvc := map[string][]core.Instance{}
 	for _, inst := range live {
-		if inst.State == core.InstanceHealthy && inst.Weight > 0 && nodeOnline[inst.NodeID] {
+		if inst.State == core.InstanceHealthy && inst.Weight > 0 && nodeServing[inst.NodeID] {
 			instBySvc[inst.ServiceID] = append(instBySvc[inst.ServiceID], inst)
 		}
 	}

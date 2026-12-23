@@ -86,6 +86,9 @@ type State struct {
 	// knew them when the move began. Complete retires the agent endpoints on them: nothing
 	// answers there for good, and DNS names are not listed because they follow the panel.
 	SourceHosts []string `json:"source_hosts,omitempty"`
+	// Retiring are the old machine's listed addresses while Complete takes them off the live list
+	// and puts them on the retired one: in between only this knows them.
+	Retiring []string `json:"retiring,omitempty"`
 	// What the lists were before the move, restored when it is cancelled.
 	PreviousEndpoints []string `json:"previous_endpoints"`
 	PreviousBackends  []string `json:"previous_backends"`
@@ -712,16 +715,17 @@ func (m *Manager) cancel(ctx context.Context) error {
 	if err := m.restoreHeadscale(ctx, s, removed); err != nil {
 		return err
 	}
-	var first error
-	if cur, err := m.cfg.Endpoints.AgentEndpoints(ctx); err == nil && (slices.Contains(cur, s.GRPCEndpoint) || slices.Contains(cur, s.GRPCPublicEndpoint)) {
-		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, without(without(cur, s.GRPCEndpoint, s.PreviousEndpoints), s.GRPCPublicEndpoint, s.PreviousEndpoints)); err != nil {
-			first = err
-		}
+	// A list that cannot be read is a failure too: the move is the only record of what to undo.
+	cur, first := m.cfg.Endpoints.AgentEndpoints(ctx)
+	if first == nil && (slices.Contains(cur, s.GRPCEndpoint) || slices.Contains(cur, s.GRPCPublicEndpoint)) {
+		_, first = m.cfg.Endpoints.SetAgentEndpoints(ctx, without(without(cur, s.GRPCEndpoint, s.PreviousEndpoints), s.GRPCPublicEndpoint, s.PreviousEndpoints))
 	}
-	if cur, err := m.cfg.Backends.PanelBackends(ctx); err == nil && slices.Contains(cur, s.HTTPBackend) {
-		if _, err := m.cfg.Backends.SetPanelBackends(ctx, without(cur, s.HTTPBackend, s.PreviousBackends)); err != nil && first == nil {
-			first = err
-		}
+	cur, err = m.cfg.Backends.PanelBackends(ctx)
+	if err == nil && slices.Contains(cur, s.HTTPBackend) {
+		_, err = m.cfg.Backends.SetPanelBackends(ctx, without(cur, s.HTTPBackend, s.PreviousBackends))
+	}
+	if first == nil {
+		first = err
 	}
 	if first != nil {
 		return fmt.Errorf("restore the address lists: %w", first)
@@ -972,8 +976,8 @@ func (m *Manager) Complete(ctx context.Context) error {
 		return fmt.Errorf("the panel move has not been promoted on this panel: %w", core.ErrConflict)
 	}
 	// Before the state goes: it is the only record of where the old panel was.
-	if err := m.retireSource(ctx, s); err != nil && m.cfg.Log != nil {
-		m.cfg.Log("panel move: retire the old panel's agent addresses", err)
+	if err := m.retireSource(ctx, s); err != nil {
+		return fmt.Errorf("retire the old panel's agent addresses: %w", err)
 	}
 	return m.cfg.Settings.DeleteSystemSetting(ctx, SettingKey)
 }
@@ -1039,13 +1043,17 @@ func (m *Manager) retireSource(ctx context.Context, s *State) error {
 			retired = append(retired, addr)
 		}
 	}
-	for _, a := range live {
+	for _, a := range slices.Concat(live, s.Retiring) {
 		add(a)
 	}
 	for _, h := range s.SourceHosts {
 		add(net.JoinHostPort(h, strconv.Itoa(m.cfg.GRPCPort)))
 	}
 	if len(keep) != len(live) {
+		s.Retiring = slices.DeleteFunc(slices.Clone(live), func(a string) bool { return !old(a) })
+		if err := m.save(ctx, s); err != nil {
+			return err
+		}
 		if _, err := m.cfg.Endpoints.SetAgentEndpoints(ctx, keep); err != nil {
 			return err
 		}

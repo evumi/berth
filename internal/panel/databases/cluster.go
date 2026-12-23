@@ -284,6 +284,7 @@ func ServiceProxyConfigVersion(svc *core.Service) string {
 // current script.
 var compatiblePgBouncerConfigs = []string{
 	"# berth-postgres-proxy 3a68738aa46c",
+	"# berth-postgres-proxy 99d59b6539f1",
 }
 
 // readRoutePgBouncerConfigs are earlier PgBouncer script versions that serve read entries
@@ -722,7 +723,8 @@ printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /
 [ -f ` + PgBouncerPrimaryFile + ` ] || printf '* = host=%s port=5432\n' "$BERTH_PRIMARY_HOST" > ` + PgBouncerPrimaryFile + `
 # Until the agent's first proxy_read the read entry of the application database is the primary.
 rodb=${POSTGRES_DB:-app}
-case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
+case "$rodb" in ''|*[!A-Za-z0-9_.-]*|postgres|pgbouncer|template*) rodb=app ;; esac
+if [ "${#rodb}" -gt 60 ]; then rodb=app; fi
 [ -f ` + PgBouncerReadFile + ` ] || printf '%s_ro = host=%s port=5432 dbname=%s\n' "$rodb" "$BERTH_PRIMARY_HOST" "$rodb" > ` + PgBouncerReadFile + `
 # statement_timeout, idle_in_transaction_session_timeout and lock_timeout are ignored so clients
 # that send them as startup parameters (slonik, some JDBC setups) can connect; the pooler does
@@ -1130,6 +1132,10 @@ func ProxySecretEnv(kind string, env map[string]string) map[string]string {
 	return out
 }
 
+// MySQLRootPasswordMax is the longest root password MySQL accepts as a replication source
+// password (CHANGE REPLICATION SOURCE TO ... SOURCE_PASSWORD).
+const MySQLRootPasswordMax = 32
+
 // ValidateCredentialVariable checks whether value is safe for database credential key on a
 // database service of kind (preventing config-file / newline injection in member and proxy
 // startup scripts). Empty kind checks all known credential keys.
@@ -1157,7 +1163,17 @@ func ValidateCredentialVariable(kind, key, value string) error {
 		if kind == "" || kind == "postgres" {
 			return checkNoCtl()
 		}
-	case "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD":
+	case "MYSQL_ROOT_PASSWORD":
+		if kind == "" || kind == "mysql" {
+			// A replica logs in to its primary as root with this password, and MySQL limits
+			// the password of a replication source to 32 characters: a longer one made
+			// "follow" fail on every member. Berth's own passwords have exactly 32.
+			if len(value) > MySQLRootPasswordMax {
+				return fmt.Errorf("%s may be at most %d characters: MySQL replication, which database members use to follow their primary, rejects a longer password", key, MySQLRootPasswordMax)
+			}
+			return checkNoCtl()
+		}
+	case "MYSQL_USER", "MYSQL_PASSWORD":
 		if kind == "" || kind == "mysql" {
 			return checkNoCtl()
 		}

@@ -334,6 +334,25 @@ func TestVisibilityTimeoutAndRestart(t *testing.T) {
 	if len(cl) != 1 || cl[0].Attempt != 1 {
 		t.Fatalf("release counted as an attempt: %+v", cl)
 	}
+	if _, err := Ack(ctx, c, d, now.Add(45*time.Second), Outcome{Result: "ok"}, cl[0].Lease()); err != nil {
+		t.Fatal(err)
+	}
+	// A late release leaves the message to whoever claimed it since.
+	publish(t, c, d, now, `3`, 0, "")
+	first := claim(t, c, d, now.Add(50*time.Second), 1, 10*time.Second, 0)
+	second := claim(t, c, d, now.Add(60*time.Second), 1, 10*time.Second, 0)
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("claims: %+v %+v", first, second)
+	}
+	if err := Release(ctx, c, d, now.Add(61*time.Second), 0, "no instance answered", first[0].Lease()); err != nil {
+		t.Fatal(err)
+	}
+	if cl := claim(t, c, d, now.Add(62*time.Second), 1, 10*time.Second, 0); len(cl) != 0 {
+		t.Fatalf("a late release gave away a held message: %+v", cl)
+	}
+	if n, err := Ack(ctx, c, d, now.Add(63*time.Second), Outcome{Result: "ok"}, second[0].Lease()); err != nil || n != 1 {
+		t.Fatalf("the holder could not settle: %d %v", n, err)
+	}
 }
 
 func TestConcurrencyAndBudget(t *testing.T) {
@@ -422,5 +441,78 @@ func TestQuotaAndFull(t *testing.T) {
 	}
 	if err := DeleteData(ctx, admin, d); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A batch the quota rejects whole stored nothing and says so; one it cuts short is uncertain
+// but still a quota answer, so a spilling send does not take it to another cell.
+func TestBatchOverQuota(t *testing.T) {
+	admin := testValkey(t)
+	c, env := envUser(t, admin)
+	d := Def{Env: env, Name: "q"}
+	now := time.Now()
+	ctx := context.Background()
+	batch := func() []New {
+		return []New{{ID: NewID(), Sealed: []byte("x")}, {ID: NewID(), Sealed: []byte("x")}}
+	}
+	_, err := PublishBatch(ctx, c, d, batch(), now, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = PublishBatch(ctx, c, d, batch(), now, 3)
+	if !errors.Is(err, ErrQuota) || !errors.Is(err, ErrDurabilityUnknown) {
+		t.Fatalf("partly over the limit: %v", err)
+	}
+	_, err = PublishBatch(ctx, c, d, batch(), now, 3)
+	if !errors.Is(err, ErrQuota) || errors.Is(err, ErrDurabilityUnknown) {
+		t.Fatalf("wholly over the limit: %v", err)
+	}
+}
+
+// A dead letter whose message expired with the retention is neither counted nor kept.
+func TestExpiredDeadLetters(t *testing.T) {
+	admin := testValkey(t)
+	c, env := envUser(t, admin)
+	d := Def{Env: env, Name: "q", MaxAttempts: 1, Retention: time.Hour}
+	ctx := context.Background()
+	now := time.Now()
+	die := func(at time.Time) {
+		t.Helper()
+		if _, _, err := Publish(ctx, c, d, New{ID: NewID(), Sealed: []byte("x")}, at, 0); err != nil {
+			t.Fatal(err)
+		}
+		cl, err := Claim(ctx, c, d, at, 1, time.Minute, 0, 0, "n")
+		if err != nil || len(cl) != 1 {
+			t.Fatalf("claim: %v %v", cl, err)
+		}
+		if _, dead, err := Fail(ctx, c, d, at, Outcome{Result: "failed"}, -1, cl[0].Lease()); err != nil || dead != 1 {
+			t.Fatalf("fail: %d %v", dead, err)
+		}
+	}
+	dead := func(at time.Time) int64 {
+		t.Helper()
+		st, _, err := ReadStats(ctx, c, d, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Dead
+	}
+	// The stream is trimmed against the server's clock, so the older death is in the past.
+	die(now.Add(-d.Retention - time.Second))
+	if n := dead(now); n != 0 {
+		t.Fatalf("%d dead letters counted after they expired", n)
+	}
+	die(now)
+	r, err := one(ctx, c, [][]byte{[]byte("ZCARD"), []byte(d.Base() + "dlq")})
+	if err != nil || r.GetInt() != 1 || dead(now) != 1 {
+		t.Fatalf("dead letter set holds %d entries: %v", r.GetInt(), err)
+	}
+	// Tick alone trims expired DLQ entries without requiring another failure.
+	if err := Tick(ctx, c, d, now.Add(d.Retention+time.Second), "n"); err != nil {
+		t.Fatal(err)
+	}
+	r, err = one(ctx, c, [][]byte{[]byte("ZCARD"), []byte(d.Base() + "dlq")})
+	if err != nil || r.GetInt() != 0 {
+		t.Fatalf("tick left %d expired entries in dlq: %v", r.GetInt(), err)
 	}
 }

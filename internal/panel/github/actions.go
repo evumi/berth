@@ -241,6 +241,7 @@ type WorkflowJobDetails struct {
 	Conclusion string   `json:"conclusion"`
 	Labels     []string `json:"labels"`
 	HeadSHA    string   `json:"head_sha"`
+	RunnerName string   `json:"runner_name"` // empty until a runner has the job
 }
 
 // GenerateRepoJITConfig mints a single-use, job-scoped ephemeral runner JIT configuration for a repository.

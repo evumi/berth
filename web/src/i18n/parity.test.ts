@@ -151,6 +151,7 @@ describe('i18n key parity', () => {
 
     vi.resetModules()
     const mod = await import('./index')
+    for (const l of mod.SUPPORTED_LANGS) await mod.loadLang(l)
     expect(mod.getT().common.save).toBe(zh.common.save)
     expect(doc.documentElement.lang).toBe('zh-CN')
 
@@ -169,5 +170,43 @@ describe('i18n key parity', () => {
     expect(store.get('berth_lang')).toBe('es')
     expect(doc.documentElement.lang).toBe('es-ES')
     expect(mod.getT().common.save).toBe(es.common.save)
+  })
+
+  async function freshI18n(stored: string) {
+    const store = new Map<string, string>([['berth_lang', stored]])
+    vi.stubGlobal('window', {})
+    vi.stubGlobal('document', { documentElement: { lang: '' }, querySelector: () => null })
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v) },
+    })
+    vi.resetModules()
+    return { store, mod: await import('./index') }
+  }
+
+  it('loads only the active catalog and switches once the next one has arrived', async () => {
+    const { store, mod } = await freshI18n('ja')
+    await mod.loadActiveLang()
+    expect(mod.getT().common.save).toBe(ja.common.save)
+    expect(mod.getT('en').common.save).toBe(ja.common.save)
+
+    mod.setLang('en')
+    expect(mod.getT().common.save).toBe(ja.common.save)
+    await vi.waitFor(() => expect(mod.getT().common.save).toBe(en.common.save))
+    expect(store.get('berth_lang')).toBe('en')
+    expect(mod.SHELL_LOADING).toBe(zh.common.loading)
+  })
+
+  it('keeps the current language when a catalog cannot be downloaded', async () => {
+    vi.doMock('./es', () => { throw new Error('Failed to fetch dynamically imported module') })
+    const { store, mod } = await freshI18n('en')
+    await mod.loadActiveLang()
+    const failed = vi.fn()
+    mod.onLangLoadError(failed)
+    mod.setLang('es')
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce())
+    expect(mod.getT().common.save).toBe(en.common.save)
+    expect(store.get('berth_lang')).toBe('en')
+    vi.doUnmock('./es')
   })
 })
