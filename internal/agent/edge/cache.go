@@ -78,6 +78,7 @@ type edgeCache struct {
 
 	fmu     sync.Mutex
 	flights map[string]*cacheFlight
+	fetches map[*cacheFetch]struct{} // origin fetches in flight (guarded by fmu)
 	// revalidating holds one token per background revalidation in flight.
 	revalidating chan struct{}
 	// compressing holds the token of the one background compression in flight (cachebr.go).
@@ -105,6 +106,7 @@ type cacheFlight struct {
 	decided   chan struct{}
 	willStore bool
 	once      sync.Once
+	finished  sync.Once
 	done      chan struct{}
 	entry     *cacheEntry // nil: the response was not stored
 }
@@ -116,8 +118,59 @@ func (f *cacheFlight) decide(store bool) {
 	})
 }
 
+// cacheFetch is one origin fetch in progress. A purge that runs meanwhile marks it, so the
+// response, which may predate the purge, is not stored after it.
+type cacheFetch struct {
+	key, host, deploy, path string
+	flight                  *cacheFlight
+	purged                  bool // guarded by edgeCache.fmu
+}
+
+func (c *edgeCache) track(m *cacheFetch) {
+	c.fmu.Lock()
+	c.fetches[m] = struct{}{}
+	c.fmu.Unlock()
+}
+
+func (c *edgeCache) untrack(m *cacheFetch) {
+	c.fmu.Lock()
+	delete(c.fetches, m)
+	c.fmu.Unlock()
+}
+
+// invalidate marks the matching fetches in flight, and detaches their flights so a request that
+// arrives after the purge does not wait for the old response. Call it before purging the store:
+// put checks the mark after storing (see storeFetched), so one of the two always sees the entry.
+func (c *edgeCache) invalidate(match func(*cacheFetch) bool) {
+	c.fmu.Lock()
+	defer c.fmu.Unlock()
+	for m := range c.fetches {
+		if !match(m) {
+			continue
+		}
+		m.purged = true
+		if m.flight != nil && c.flights[m.key] == m.flight {
+			delete(c.flights, m.key)
+		}
+	}
+}
+
+// storeFetched stores what m fetched unless a purge covering it ran since the fetch began.
+func (c *edgeCache) storeFetched(m *cacheFetch, e *cacheEntry) bool {
+	if !c.st.put(e) {
+		return false
+	}
+	c.fmu.Lock()
+	purged := m.purged
+	c.fmu.Unlock()
+	if purged {
+		c.st.removeEntry(e)
+	}
+	return !purged
+}
+
 func newEdgeCache(dir string, log *slog.Logger, now func() time.Time) *edgeCache {
-	c := &edgeCache{st: newCacheStore(dir, log), now: now, log: log, flights: map[string]*cacheFlight{}, hosts: map[string]*hostCounters{},
+	c := &edgeCache{st: newCacheStore(dir, log), now: now, log: log, flights: map[string]*cacheFlight{}, fetches: map[*cacheFetch]struct{}{}, hosts: map[string]*hostCounters{},
 		revalidating: make(chan struct{}, cacheRevalidateMax), compressing: make(chan struct{}, 1)}
 	for i := range c.hfp {
 		c.hfp[i].entries = map[string]hfpEntry{}
@@ -329,6 +382,7 @@ func (c *edgeCache) configure(cfg *agentpb.EdgeCacheConfig) {
 	}
 	c.enabled.Store(enabled)
 	if !enabled {
+		c.invalidate(func(*cacheFetch) bool { return true })
 		c.st.purgeAll()
 		c.purgeHitForPass(func(hfpEntry) bool { return false })
 	}
@@ -371,6 +425,10 @@ var agentMemoryBase = sync.OnceValue(func() int64 {
 // the cache off lose their entries; purges not run before are executed; host counters follow
 // the table.
 func (c *edgeCache) sync(t *table, prevPurged map[string]bool, purges []*agentpb.EdgePurge) {
+	c.invalidate(func(m *cacheFetch) bool {
+		h := t.hosts[m.host]
+		return h == nil || !h.cache || m.deploy != deploymentOf(h)
+	})
 	n := c.st.purge(func(e *cacheEntry) bool {
 		h := t.hosts[e.host]
 		return h != nil && h.cache && e.deploy == deploymentOf(h)
@@ -384,6 +442,7 @@ func (c *edgeCache) sync(t *table, prevPurged map[string]bool, purges []*agentpb
 			continue
 		}
 		host := hostOnly(p.GetHost())
+		c.invalidate(func(m *cacheFetch) bool { return m.host == host && strings.HasPrefix(m.path, p.GetPrefix()) })
 		if p.GetPrefix() == "" {
 			n += c.st.purgeHost(host)
 			c.purgeHitForPass(func(e hfpEntry) bool { return e.host != host })
@@ -513,15 +572,19 @@ func (c *edgeCache) join(key string) (*cacheFlight, bool) {
 	return f, true
 }
 
+// finish ends the flight; only the first call counts. fetch calls it as soon as the entry is
+// stored, before the leader's own client has read the body.
 func (c *edgeCache) finish(key string, f *cacheFlight, e *cacheEntry) {
-	c.fmu.Lock()
-	if c.flights[key] == f {
-		delete(c.flights, key)
-	}
-	c.fmu.Unlock()
-	f.entry = e
-	f.decide(e != nil)
-	close(f.done)
+	f.finished.Do(func() {
+		c.fmu.Lock()
+		if c.flights[key] == f {
+			delete(c.flights, key)
+		}
+		c.fmu.Unlock()
+		f.entry = e
+		f.decide(e != nil)
+		close(f.done)
+	})
 }
 
 // cacheAction is what the writer does with an origin response once its status is known.
@@ -532,122 +595,6 @@ const (
 	actTee                        // to the client and into the store
 	actDiscard                    // dropped; the caller answers from the store instead
 )
-
-// cacheWriter sits between the reverse proxy and the client. decide runs at WriteHeader with
-// the response headers; in tee mode the body is also buffered (up to limit) for the store.
-// w is nil for a background revalidation (nothing goes to a client).
-type cacheWriter struct {
-	w        http.ResponseWriter
-	hdr      http.Header
-	decide   func(status int, h http.Header) cacheAction
-	flight   *cacheFlight // told when the store decision is known (nil: none waiting)
-	limit    int64
-	act      cacheAction
-	wrote    bool
-	status   int
-	buf      []byte
-	overflow bool
-}
-
-func newCacheWriter(w http.ResponseWriter, limit int64, flight *cacheFlight, decide func(int, http.Header) cacheAction) *cacheWriter {
-	hdr := http.Header{}
-	if w != nil {
-		hdr = w.Header().Clone()
-	}
-	return &cacheWriter{w: w, hdr: hdr, limit: limit, flight: flight, decide: decide}
-}
-
-func (cw *cacheWriter) Header() http.Header { return cw.hdr }
-
-func (cw *cacheWriter) WriteHeader(code int) {
-	if code >= 100 && code < 200 {
-		if cw.w != nil {
-			cw.w.WriteHeader(code)
-		}
-		return
-	}
-	if cw.wrote {
-		return
-	}
-	cw.wrote, cw.status = true, code
-	cw.act = cw.decide(code, cw.hdr)
-	if cw.act == actTee {
-		if cl, err := strconv.ParseInt(cw.hdr.Get("Content-Length"), 10, 64); err == nil && cl > 0 {
-			if capSize := min(cl, cw.limit, 64<<10); capSize > 0 {
-				cw.buf = make([]byte, 0, capSize)
-			}
-		}
-	}
-	if cw.flight != nil && cw.act != actTee {
-		cw.flight.decide(false)
-	}
-	if cw.act == actDiscard || cw.w == nil {
-		return
-	}
-	dst := cw.w.Header()
-	clear(dst)
-	maps.Copy(dst, cw.hdr)
-	cw.w.WriteHeader(code)
-}
-
-func (cw *cacheWriter) Write(p []byte) (int, error) {
-	if !cw.wrote {
-		cw.WriteHeader(http.StatusOK)
-	}
-	if cw.act == actTee && !cw.overflow {
-		if int64(len(cw.buf)+len(p)) > cw.limit {
-			cw.overflow, cw.buf = true, nil
-			if cw.flight != nil {
-				cw.flight.decide(false)
-			}
-		} else {
-			cw.buf = append(cw.buf, p...)
-		}
-	}
-	if cw.act == actDiscard || cw.w == nil {
-		return len(p), nil
-	}
-	return cw.w.Write(p)
-}
-
-func (cw *cacheWriter) Flush() {
-	if cw.wrote && cw.act != actDiscard && cw.w != nil {
-		_ = http.NewResponseController(cw.w).Flush()
-	}
-}
-
-// Unwrap lets ResponseController reach the client connection (upgrades hijack it).
-func (cw *cacheWriter) Unwrap() http.ResponseWriter { return cw.w }
-
-// forwardTrailers copies fields populated after WriteHeader by ReverseProxy.
-func (cw *cacheWriter) forwardTrailers() {
-	if cw.w == nil || cw.act == actDiscard || !cw.wrote {
-		return
-	}
-	for _, line := range cw.hdr.Values("Trailer") {
-		for field := range strings.SplitSeq(line, ",") {
-			field = http.CanonicalHeaderKey(strings.TrimSpace(field))
-			if field == "" || isBerthClientHeader(field) {
-				continue
-			}
-			if values, ok := cw.hdr[field]; ok {
-				cw.w.Header()[field] = append([]string(nil), values...)
-			}
-		}
-	}
-	for field, values := range cw.hdr {
-		if after, ok := strings.CutPrefix(field, http.TrailerPrefix); ok {
-			name := after
-			if !isBerthClientHeader(name) {
-				cw.w.Header()[field] = append([]string(nil), values...)
-			}
-			cw.overflow = true // undeclared trailers cannot be represented in a cache entry
-		}
-	}
-}
-
-// stored says whether a complete body was buffered for the store.
-func (cw *cacheWriter) stored() bool { return cw.wrote && cw.act == actTee && !cw.overflow }
 
 // cacheApplies: the host's responses may be cached at all.
 func (s *Server) cacheApplies(e *hostEntry) bool {
@@ -685,7 +632,7 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 			if s.serveEntry(w, r, ent, cacheHit, rid) {
 				return
 			}
-		case age < ent.ttl+ent.swr:
+		case age < ent.ttl+ent.swr && !inspectsResponses(e):
 			if s.serveEntry(w, r, ent, cacheStale, rid) {
 				s.revalidateAsync(r, e, key, ent, rid)
 				return
@@ -698,6 +645,9 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 	}
 	f, lead := c.join(key)
 	if !lead {
+		if ent != nil && !requestNoCache(r) && ent.age(now) < ent.ttl+ent.swr && s.serveEntry(w, r, ent, cacheStale, rid) {
+			return // the leader is already revalidating (see inspectsResponses)
+		}
 		select {
 		case <-f.decided:
 		case <-r.Context().Done():
@@ -756,6 +706,13 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	var respTime time.Time // when the origin's headers arrived (RFC 9111 response_time)
 	verdict := cacheMiss
 	hasCookie := hasRequestCookie(r)
+	track := &cacheFetch{key: key, host: host, deploy: deploymentOf(e), path: strings.Clone(r.URL.EscapedPath()), flight: f}
+	c.track(track)
+	defer c.untrack(track)
+	// A body that breaks off must not be stored. Under the HTTP server the reverse proxy panics
+	// for one; a background revalidation has no server and would carry on as if it were complete.
+	broken := new(atomic.Bool)
+	out = out.WithContext(context.WithValue(out.Context(), brokenBodyKey{}, broken))
 	_, _, maxObject := c.st.limits()
 	if e.storage != nil {
 		maxObject = e.storage.maxObject
@@ -814,8 +771,20 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		params = p
 		return actTee
 	})
+	cw.room = c.st
+	proxied := false
+	defer func() {
+		if f != nil && cw.act == actTee {
+			c.finish(key, f, nil) // not stored (a no-op if it was): nobody waits for this client
+		}
+		cw.close(proxied)
+	}()
 	s.reverseProxy(out, e, v, rid).ServeHTTP(cw, s.withPool(out, e))
-	cw.forwardTrailers()
+	proxied = true
+	cw.checkTrailers()
+	if cw.act == actTee && broken.Load() {
+		return nil // ent, if any, stays: this response says nothing reliable
+	}
 	switch {
 	case !cw.wrote:
 		return nil // nothing was written (client gone)
@@ -845,7 +814,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
 		return nil
 	case cw.stored():
-		ne := &cacheEntry{primary: key, host: host, deploy: deploymentOf(e), path: strings.Clone(r.URL.EscapedPath()), status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
+		ne := &cacheEntry{primary: key, host: host, deploy: track.deploy, path: track.path, status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
 			storedAt: respTime, initAge: params.initAge, ttl: params.ttl, swr: params.swr, sie: params.sie, vary: params.vary, varyVals: varyValues(r.Header, params.vary),
 			encoding: params.encoding, etag: params.etag, lastMod: params.lastMod}
 		ne.header.Set("Content-Length", strconv.Itoa(len(ne.body)))
@@ -861,13 +830,19 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if w != nil {
 			c.count(host, verdict)
 		}
-		if c.st.put(ne) {
-			c.clearHitForPass(key)
-			return ne
+		if int64(len(ne.body)) <= c.st.threshold {
+			cw.release() // the entry is charged to the memory tier from here on
 		}
-		return nil
+		if !c.storeFetched(track, ne) {
+			return nil
+		}
+		c.clearHitForPass(key)
+		if f != nil {
+			c.finish(key, f, ne) // before the deferred close, which waits for this client
+		}
+		return ne
 	default:
-		if cw.act == actTee && cw.overflow {
+		if cw.act == actTee && cw.overflow && !cw.noRoom {
 			// The body outgrew the object limit (or carried trailers) after MISS was sent: it
 			// was never storable, so it counts as a bypass like a declared oversize body.
 			verdict = cacheBypass
@@ -901,7 +876,7 @@ func (s *Server) revalidateAsync(r *http.Request, e *hostEntry, key string, ent 
 		c.finish(key, f, nil)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), cacheRevalidateKey{}, true), cacheRevalidateTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), cacheRevalidateTimeout)
 	req := r.Clone(ctx)
 	req.Body, req.Header = http.NoBody, r.Header.Clone()
 	go func() {
@@ -911,9 +886,13 @@ func (s *Server) revalidateAsync(r *http.Request, e *hostEntry, key string, ent 
 	}()
 }
 
-// cacheRevalidateKey marks a background revalidation: no client, so the WAF response phase
-// (which needs the request's inspection state) is skipped for it.
-type cacheRevalidateKey struct{}
+// brokenBodyKey carries the flag the reverse proxy sets when reading the origin's body failed.
+type brokenBodyKey struct{}
+
+// inspectsResponses: the host's WAF judges response headers. That needs the transaction of an
+// inspected request, which a background revalidation does not have, so a stale entry of such a
+// host is revalidated by the request that finds it; the others are served stale meanwhile.
+func inspectsResponses(e *hostEntry) bool { return e.waf != nil && e.waf.ResponseHeaders }
 
 func hasRequestCookie(r *http.Request) bool {
 	for _, v := range r.Header["Cookie"] {

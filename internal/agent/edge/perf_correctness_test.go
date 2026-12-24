@@ -439,7 +439,7 @@ func TestCacheWriterPreallocCapped(t *testing.T) {
 	rec := httptest.NewRecorder()
 	cw := newCacheWriter(rec, 8<<20, nil, func(int, http.Header) cacheAction { return actTee })
 	cw.Header().Set("Content-Length", "8388608")
-	cw.WriteHeader(http.StatusOK)
+	_, _ = cw.Write([]byte("x"))
 	if cap(cw.buf) != 64<<10 {
 		t.Fatalf("preallocated cap(cw.buf) = %d, want %d", cap(cw.buf), 64<<10)
 	}
@@ -447,10 +447,12 @@ func TestCacheWriterPreallocCapped(t *testing.T) {
 	recSmall := httptest.NewRecorder()
 	cwSmall := newCacheWriter(recSmall, 8<<20, nil, func(int, http.Header) cacheAction { return actTee })
 	cwSmall.Header().Set("Content-Length", "1024")
-	cwSmall.WriteHeader(http.StatusOK)
+	_, _ = cwSmall.Write([]byte("x"))
 	if cap(cwSmall.buf) != 1024 {
 		t.Fatalf("small preallocated cap(cw.buf) = %d, want 1024", cap(cwSmall.buf))
 	}
+	cw.close(true)
+	cwSmall.close(true)
 }
 
 func TestEdgeCacheHitForPassSkipsCookieAndHTMLInjection(t *testing.T) {
