@@ -16,8 +16,11 @@ function restParam(pattern: string, pathname: string): string {
 
 // Apply the reservation before tenant interception, including encoded paths that a framework
 // may decode or normalize again. Exact system endpoints are installed separately by runner.
+// Every pass costs time in proportion to the path, and `%252525...` needs one per nested
+// layer, so a path still encoded after MAX_DECODES counts as reserved: no real URL nests that deep.
+const MAX_DECODES = 8;
 export function isReservedPath(pathname: string): boolean {
-  for (;;) {
+  for (let pass = 0; pass <= MAX_DECODES; pass++) {
     const normalized = posix.normalize(pathname.replaceAll('\\', '/'));
     if (normalized === '/__berth' || normalized.startsWith('/__berth/')) return true;
     try {
@@ -26,6 +29,7 @@ export function isReservedPath(pathname: string): boolean {
       pathname = decoded;
     } catch { return false; }
   }
+  return true;
 }
 
 export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, file: string, rest?: { name: string; pattern: string }) {

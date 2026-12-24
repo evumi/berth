@@ -46,7 +46,7 @@ func decodeScript(raw []byte) *scriptProfile {
 // scriptFor returns the decoded profile for raw, reusing the copy of the table being replaced
 // (and of other hosts in this table) when the bytes are the same: the key is the content, so
 // a changed profile is decoded again and one no host carries any more is dropped with next.
-// The caller holds s.mu (or is New).
+// The caller holds s.applyMu (or is New).
 func (s *Server) scriptFor(raw []byte, next map[string]*scriptProfile) *scriptProfile {
 	if len(raw) == 0 {
 		return nil

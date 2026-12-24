@@ -137,7 +137,10 @@ type Server struct {
 	tag           string
 	ingressTiming string
 	tab           atomic.Pointer[table]
-	mu    sync.Mutex // serializes Apply
+	applyMu       sync.Mutex // serializes Apply; held while the WAF engine compiles its profiles
+	// mu guards pools for the health checks, which must not wait for an Apply. Only Apply
+	// writes pools, so it reads them under applyMu alone.
+	mu    sync.Mutex
 	pools map[string]*pool
 	// outages survives pool rebuilds: it is keyed by host (outage.go).
 	outages *outageTracker
@@ -376,8 +379,8 @@ func (s *Server) ApplyWithClientIP(ae *agentpb.ApplyEdge, policy *core.WAFClient
 			return fmt.Errorf("invalid client IP policy: %w", err)
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	if err := s.apply(ae, policy); err != nil {
 		return err
 	}
@@ -604,7 +607,9 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			}
 		}
 	}
+	s.mu.Lock()
 	s.pools = pools
+	s.mu.Unlock()
 	s.linkOutages(t, pools)
 	s.scripts = decoded
 	s.tab.Store(t)

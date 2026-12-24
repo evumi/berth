@@ -45,6 +45,7 @@ type Manager struct {
 	configureMu                                               sync.Mutex
 	desired                                                   *agentpb.SetWAFPlugin
 	profiles                                                  []core.WAFProfile
+	profilesGen                                               uint64 // changes with profiles; see start
 	cmd                                                       *exec.Cmd
 	wait                                                      chan error
 	listener                                                  net.Listener
@@ -319,13 +320,17 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	}
 	m.mu.Lock()
 	m.profiles = append([]core.WAFProfile(nil), ps...)
+	m.profilesGen++
 	c := m.client.Load()
 	m.mu.Unlock()
 	if c == nil {
 		return nil
 	} // The edge must keep fail-closed profiles even when no engine is running.
 	var result wafwire.ConfigureResult
-	err := c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &result)
+	cctx, cancel := context.WithCancel(ctx)
+	go cancelUnresponsive(cctx, cancel, c, configureProbeEvery, configureProbeTimeout)
+	err := c.Call(cctx, "/configure", wafwire.Configure{Profiles: ps}, &result)
+	cancel()
 	if err != nil {
 		if _, ok := errors.AsType[*wafwire.StatusError](err); !ok {
 			// The plugin did not answer at all: it may be dead or stuck, worth a restart
@@ -346,6 +351,35 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 		return fmt.Errorf("%d of %d WAF profiles rejected", len(result.Failed), len(ps))
 	}
 	return nil
+}
+
+// Variables so the tests need not wait.
+var (
+	configureProbeEvery   = time.Second
+	configureProbeTimeout = 5 * time.Second
+)
+
+// cancelUnresponsive cancels a running /configure when the plugin stops answering at all. The
+// edge publishes no routes until Configure returns. Compiling rules may take long, but the
+// plugin answers /hello meanwhile; a stuck one does not, and must not hold the node's routes
+// for the whole compile budget. It returns once ctx ends.
+func cancelUnresponsive(ctx context.Context, cancel context.CancelFunc, c *wafwire.Client, every, timeout time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pctx, done := context.WithTimeout(ctx, timeout)
+		err := c.Call(pctx, "/hello", nil, nil)
+		done()
+		if _, answered := errors.AsType[*wafwire.StatusError](err); err != nil && !answered {
+			cancel()
+			return
+		}
+	}
 }
 
 // errRulesOnly is Inspect's answer on a node that was given no plugin. The edge treats it like
@@ -764,24 +798,37 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 		m.stop()
 		return errors.New("WAF version or protocol mismatch")
 	}
-	m.configureMu.Lock()
-	defer m.configureMu.Unlock()
-	m.mu.Lock()
-	ps := append([]core.WAFProfile(nil), m.profiles...)
-	m.mu.Unlock()
-	var configured wafwire.ConfigureResult
-	if err = c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &configured); err != nil {
+	if err := m.configureStarted(ctx, c, d); err != nil {
 		m.stop()
-		return errors.New("WAF configuration failed")
+		return err
 	}
-	m.mu.Lock()
-	m.client.Store(c)
-	m.active = d
-	m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true, RejectedProfiles: configured.Failed}
-	m.mu.Unlock()
 	m.runningCPU.Store(d.CpuLimit)
 	m.runningMemoryMB.Store(d.MemoryLimitMb)
 	return nil
+}
+
+// configureStarted gives a new process the current profiles and puts it into service. Configure
+// does not wait for it (it only records profiles while no client is set), so a slow start holds
+// no routes; profiles that changed meanwhile are sent before the client is published.
+func (m *Manager) configureStarted(ctx context.Context, c *wafwire.Client, d *agentpb.SetWAFPlugin) error {
+	for {
+		m.mu.Lock()
+		ps, gen := append([]core.WAFProfile(nil), m.profiles...), m.profilesGen
+		m.mu.Unlock()
+		var configured wafwire.ConfigureResult
+		if err := c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &configured); err != nil {
+			return errors.New("WAF configuration failed")
+		}
+		m.mu.Lock()
+		if m.profilesGen == gen {
+			m.client.Store(c)
+			m.active = d
+			m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true, RejectedProfiles: configured.Failed}
+			m.mu.Unlock()
+			return nil
+		}
+		m.mu.Unlock()
+	}
 }
 
 // Capacity reports how many concurrent inspections the running plugin can accept, so the edge

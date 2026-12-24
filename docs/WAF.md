@@ -389,6 +389,13 @@ content (too many profiles, a cancelled request) is a non-200. The agent never r
 plugin process over a rejected profile — the process is fine, the data was bad, and restarting
 would not fix that — only over an actually unreachable plugin (no HTTP answer at all).
 
+An edge table is published after its profiles are configured, so new routes wait for the
+compilation, for at most 30 seconds. While it waits the agent asks `/hello` every second: a plugin
+that leaves one unanswered for 5 seconds is stuck, not busy, so the agent gives up, publishes the
+table (affected hosts follow their failure policy) and restarts the plugin. A plugin that is still
+starting holds no routes: it gets the latest profiles before it goes into service. Backend health
+checks never wait for the plugin.
+
 ## Isolation and resource limits
 
 The ingress agent must run as root on Linux to establish isolation. The child drops to
