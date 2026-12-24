@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -733,7 +734,8 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			}
 			stripClientHeaders(resp.Trailer)
 			if resp.StatusCode != http.StatusSwitchingProtocols {
-				resp.Body = &identityTrailerBody{ReadCloser: resp.Body, trailer: resp.Trailer}
+				broken, _ := r.Context().Value(brokenBodyKey{}).(*atomic.Bool)
+				resp.Body = &identityTrailerBody{ReadCloser: resp.Body, trailer: resp.Trailer, broken: broken}
 			}
 			// The wake page is the panel's own and keeps its X-Berth-Error.
 			if !e.cfg.GetWake() {
@@ -974,12 +976,16 @@ func (w *identityResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 type identityTrailerBody struct {
 	io.ReadCloser
 	trailer http.Header
+	broken  *atomic.Bool // set when the body ends in an error (nil: nobody asks)
 }
 
 func (b *identityTrailerBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil {
 		stripClientHeaders(b.trailer)
+		if err != io.EOF && b.broken != nil {
+			b.broken.Store(true)
+		}
 	}
 	return n, err
 }

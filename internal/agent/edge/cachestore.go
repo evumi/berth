@@ -11,8 +11,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,7 +113,10 @@ type cacheStore struct {
 	// memCost is what the memory tier really holds: bodies, br copies, and each entry's headers,
 	// keys and bookkeeping. Eviction goes by it: a redirect or 404 without a body costs over a
 	// kilobyte, and counting bodies alone let such entries pile up without any limit.
-	memCost        int64
+	memCost int64
+	// transfers are the buffers of responses still being received or sent (cachewriter.go). They
+	// may take half of memLimit, and entries make room for them.
+	transfers      int64
 	diskBrCost     int64 // the part of memCost that is br copies of disk-tier entries
 	lruGen         int64 // monotonic counter for sampled LRU promotion under s.mu
 	memLimitAtomic atomic.Int64
@@ -159,7 +164,8 @@ func (s *cacheStore) limits() (memLimit, diskLimit, maxObject int64) {
 }
 
 // cacheKey is the primary key: host, deployment, method and the canonical path?query (query
-// pairs sorted, so parameter order does not split the cache).
+// pairs sorted by name, so parameter order does not split the cache). Pairs of the same name
+// keep their order: it means something to the application (?sort=name&sort=date).
 func cacheKey(host, deploy, method, path, rawQuery string) string {
 	var b strings.Builder
 	b.Grow(len(host) + len(deploy) + len(method) + len(path) + len(rawQuery) + 4)
@@ -172,11 +178,24 @@ func cacheKey(host, deploy, method, path, rawQuery string) string {
 	b.WriteString(path)
 	if rawQuery != "" {
 		pairs := strings.Split(rawQuery, "&")
-		sort.Strings(pairs)
+		if len(pairs) > 1 {
+			slices.SortStableFunc(pairs, func(a, b string) int { return strings.Compare(queryName(a), queryName(b)) })
+		}
 		b.WriteByte('?')
 		b.WriteString(strings.Join(pairs, "&"))
 	}
 	return b.String()
+}
+
+// queryName is the decoded name of a query pair, as the application compares names.
+func queryName(pair string) string {
+	name, _, _ := strings.Cut(pair, "=")
+	if strings.ContainsAny(name, "%+") {
+		if n, err := url.QueryUnescape(name); err == nil {
+			return n
+		}
+	}
+	return name
 }
 
 // varyValues are the request's values of the Vary names, joined the way a cache compares them.
@@ -600,8 +619,28 @@ func (s *cacheStore) evict(toRemove *[]string) {
 	s.evictMemory()
 }
 
+// reserveTransfer charges n more bytes to a response buffer that already holds held. One buffer
+// is always admitted, so an object larger than the budget (bound for disk) can still be cached.
+func (s *cacheStore) reserveTransfer(held, n int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.transfers > held && s.transfers+n > s.memLimit/2 {
+		return false
+	}
+	s.transfers += n
+	s.evictMemory()
+	return true
+}
+
+func (s *cacheStore) releaseTransfer(n int64) {
+	s.mu.Lock()
+	s.transfers -= n
+	s.mu.Unlock()
+}
+
 func (s *cacheStore) evictMemory() {
-	for s.memCost > s.memLimit && s.memLRU.Len() > 0 {
+	limit := s.memLimit - min(s.transfers, s.memLimit/2)
+	for s.memCost > limit && s.memLRU.Len() > 0 {
 		s.remove(s.memLRU.Back().Value.(*cacheEntry), nil)
 		s.evictions.Add(1)
 	}

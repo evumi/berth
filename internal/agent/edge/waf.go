@@ -579,9 +579,6 @@ func (s *Server) prepareWAFResponse(r *http.Request, e *hostEntry) (*http.Reques
 }
 func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hostEntry, rid string) error {
 	p := e.waf
-	if v, _ := r.Context().Value(cacheRevalidateKey{}).(bool); v {
-		return nil // a background cache revalidation has no request inspection to continue
-	}
 	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
 	// The response phase ends with this call, inspected or not: the transaction is released
 	// here, not when the response body ends. A WebSocket (101), a download or an event stream
