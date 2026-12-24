@@ -50,10 +50,13 @@ describe('Git Worker app mode', () => {
   });
 
   test('immutable caching requires a fingerprint in the filename', () => {
-    for (const path of ['/assets/app.js', '/assets/config.json', '/assets/app-1a2b.js', '/assets/deadbeef/app.js', '/index.html']) {
+    for (const path of ['/assets/app.js', '/assets/config.json', '/assets/app-1a2b.js', '/assets/deadbeef/app.js', '/index.html',
+      '/files/report-20261224.pdf', '/backup.1735000000.json', '/assets/theme-20261224.css', '/assets/page-UserList.js', '/assets/theme-Summer24.css',
+      '/assets/theme-summer24.css', '/assets/vendor-iPhone15.js', '/fonts/Inter-SemiBold.woff2', '/img/photo-IMG_2041.jpg', '/assets/index-BkQ2xY9.js']) {
       expect(assetCacheControl(path)).toBe('public, max-age=0, must-revalidate');
     }
-    for (const path of ['/assets/app-1a2b3c4d.js', '/static/app.deadbeef.css', '/app.0123456789abcdef.js.map']) {
+    for (const path of ['/assets/app-1a2b3c4d.js', '/static/app.deadbeef.css', '/app.0123456789abcdef.js.map', '/img/logo-1234567a.svg',
+      '/assets/index-BkQ2xY9z.js', '/assets/index-D_8sKx1Q.css', '/assets/index-BkQ2xY9z.js.map', '/_astro/page.DvXqTGhW.js']) {
       expect(assetCacheControl(path)).toBe('public, max-age=31536000, immutable');
     }
   });

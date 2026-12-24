@@ -37,11 +37,21 @@ export function scanAssets(dir: string): Map<string, string> {
   return files;
 }
 
-// Conservatively recognize hexadecimal fingerprints in file names. A directory name alone
-// (including /assets/) says nothing about whether a URL changes with the file's contents.
+// Conservatively recognize fingerprints in file names: a wrong guess pins an old file in browsers
+// for a year, a missed one only costs a 304. A directory name alone (including /assets/) says
+// nothing about whether a URL changes with the file's contents.
+// - hexadecimal, 8 to 64 digits with at least one letter: digits alone are dates and versions;
+// - Vite's and Rollup's default, 8 base64url characters, on scripts and styles only: mixed case
+//   that does not read as words (`UserList`, `Summer24`). Hashes with a `-` are not recognized,
+//   because the token could not be told from the name before it.
+function isFingerprinted(name: string): boolean {
+  if (/[.-](?=\d*[a-f])[a-f0-9]{8,64}\./i.test(name)) return true;
+  const token = /[.-](\w{8})\.(?:m?js|css)(?:\.map)?$/.exec(name)?.[1];
+  return token !== undefined && /[a-z]/.test(token) && /[A-Z]/.test(token) && !/^[A-Z]?[a-z]+(?:[A-Z][a-z]+)*\d*$/.test(token);
+}
+
 export function assetCacheControl(pathname: string): string {
-  const fingerprinted = /[.-][a-f0-9]{8,64}(?=\.)/i.test(basename(pathname));
-  return fingerprinted ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate';
+  return isFingerprinted(basename(pathname)) ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate';
 }
 
 // Unfingerprinted files revalidate on every load, so give browsers a cheap 304 path.

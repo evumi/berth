@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { createRoutes, createFallback, type WorkerRequest } from './router';
+import { createRoutes, createFallback, isReservedPath, type WorkerRequest } from './router';
 import type { FunctionContext } from '../../../sdk/js-berth/src/worker';
 
 const req = (method = 'GET', url = 'http://worker.test/a') => Object.assign(new Request(url, { method }), { params: { id: '42' } }) as WorkerRequest;
@@ -94,6 +94,21 @@ describe('Worker HTTP contract', () => {
       expect(await (await fetch(new URL('/__berth-public', server.url))).text()).toBe('intercepted');
       expect(calls).toBe(1);
     } finally { await server.stop(true); }
+  });
+
+  test('the reserved path check does a bounded number of decodes', () => {
+    const nested = (layers: number, path: string) => { for (let i = 0; i < layers; i++) path = encodeURIComponent(path); return '/' + path; };
+    expect(isReservedPath(nested(8, '__berth/events'))).toBe(true);
+    expect(isReservedPath(nested(3, 'blog/a b'))).toBe(false);
+    expect(isReservedPath(nested(8, 'blog/a b'))).toBe(false);
+    // Undecodable or not, deeper nesting is refused instead of decoded on.
+    expect(isReservedPath('/%' + '25'.repeat(7_500) + '41')).toBe(true);
+
+    const decode = globalThis.decodeURIComponent;
+    let calls = 0;
+    globalThis.decodeURIComponent = value => { calls++; return decode(value); };
+    try { isReservedPath('/%' + '25'.repeat(7_500) + '41'); } finally { globalThis.decodeURIComponent = decode; }
+    expect(calls).toBeLessThan(10);
   });
 
   test('catch-all receives the decoded remainder and loses to more specific routes in Bun', async () => {

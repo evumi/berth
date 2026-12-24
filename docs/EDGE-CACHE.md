@@ -32,7 +32,9 @@ declaration a shared response may be served to other visitors.
 
 ## Key
 
-`host + deployment_id + GET + canonical path?query` (query pairs sorted) is the primary key.
+`host + deployment_id + GET + canonical path?query` is the primary key. Query pairs are sorted by
+name only: `?a=1&b=2` and `?b=2&a=1` share an entry, while pairs of the same name keep their order
+(`?sort=name&sort=date` and `?sort=date&sort=name` can mean different things).
 The response's `Vary` names (minus `Accept-Encoding`: most applications answer with plain
 bodies, see "Compressed copies") select the stored variant by the request's header values. An entry
 whose body carries a `Content-Encoding` is served only to requests whose `Accept-Encoding`
@@ -58,7 +60,15 @@ are kept the same way in `edge-analytics.json` next to the saved edge table; a h
 the table is dropped from it.
 
 The memory limit counts what an entry really holds: body, headers, keys and bookkeeping (a
-redirect without a body is over a kilobyte), so many small responses cannot outgrow it. The
+redirect without a body is over a kilobyte), so many small responses cannot outgrow it.
+
+Responses still being received or sent count too. The edge reads the origin at the origin's own
+pace into a buffer and sends the client from it, so a slow client delays neither the entry nor the
+requests waiting for it. These buffers together take at most half of `memory_mb` (one is always
+admitted, whatever its size), and stored entries make room for them. A response that finds no room
+is proxied without being stored, at its client's pace. A response whose body breaks off is never stored.
+
+The
 agent raises its own soft memory limit (128 MiB) by the cache's `memory_mb` and the static hot
 cache's 128 MiB when it applies the table, unless the operator set `GOMEMLIMIT`: a live heap over
 the limit keeps the garbage collector running and slows every request on the node.
@@ -110,7 +120,10 @@ entry.
 
 - fresh → `HIT`;
 - stale within `stale-while-revalidate` → `STALE`, revalidated in the background (one per
-  key, at most 32 per node at once; past that the next request for the key tries again);
+  key, at most 32 per node at once; past that the next request for the key tries again). If the
+  origin breaks off mid-body, the stored entry stays. On a host with WAF response inspection the
+  request that finds the stale entry revalidates it itself and waits for the origin, because the
+  inspection belongs to a client request; the other requests get `STALE` meanwhile;
 - stale beyond that → revalidated synchronously with `If-None-Match` / `If-Modified-Since`
   from the stored validators; a 304 refreshes the entry and answers `REVALIDATED`, a new
   response is stored and answers `MISS`;
@@ -138,6 +151,9 @@ back to the origin, and a background refresh leaves the cache empty until the ne
   has at most 64 prefixes in the list; the next one becomes a purge of the whole host. Beyond
   2048 entries in all the oldest go first, never those of the request itself. A `PURGE` method
   from backends is out of scope.
+
+A purge also covers the origin requests in flight when it runs: their clients get the response,
+but it is not stored.
 
 ## Pipeline
 
