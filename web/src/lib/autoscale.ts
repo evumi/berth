@@ -4,11 +4,10 @@ import type { Autoscale, Service } from './types'
 export const AUTOSCALE_MAX = 20
 
 /** Why a service cannot scale automatically, decided from the fields the service already has. */
-export type AutoscaleBlock = 'database' | 'worker' | 'volumes'
+export type AutoscaleBlock = 'database' | 'volumes'
 
 export function autoscaleBlock(s: Pick<Service, 'source' | 'volumes' | 'stateful' | 'd2'>): AutoscaleBlock | undefined {
   if (s.source.type === 'database' || s.d2) return 'database'
-  if (s.source.type === 'worker') return 'worker'
   if (s.stateful || (s.volumes?.length ?? 0) > 0) return 'volumes'
   return undefined
 }

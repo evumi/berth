@@ -26,9 +26,6 @@ func validateAutoscale(s *core.Service) error {
 	if a == nil {
 		return nil
 	}
-	if s.Source.Type == core.SourceWorker {
-		return invalid("autoscale", "Workers cannot be autoscaled")
-	}
 	if why := deploy.Scalable(s); why != "" {
 		return invalid("autoscale", "autoscaling needs a service that runs several interchangeable copies: "+why)
 	}

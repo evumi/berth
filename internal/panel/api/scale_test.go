@@ -294,7 +294,7 @@ func TestAutoscaleServiceKinds(t *testing.T) {
 	sw.w.owner.must(201, "POST", o+"/projects", map[string]string{"name": "Functions"}, &project)
 	var doc workerView
 	sw.w.owner.must(201, "POST", o+"/projects/"+project.Project.ID+"/worker", map[string]string{}, &doc)
-	if r, _ := sw.patch(doc.Service.ID, map[string]any{"autoscale": cpu}); r.status != 422 || r.errField() != "autoscale" {
+	if r, svc := sw.patch(doc.Service.ID, map[string]any{"autoscale": map[string]any{"min": 2, "max": 3, "in_flight_per_replica": 20}}); r.status != 200 || svc.Autoscale == nil || svc.Replicas != 2 {
 		t.Fatalf("worker: %d %s", r.status, r.body)
 	}
 
