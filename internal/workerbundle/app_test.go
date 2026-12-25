@@ -61,7 +61,7 @@ func TestWriteApp(t *testing.T) {
 		"USER bun\n",
 		"COPY --chown=bun:bun . .\n",
 		"ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=libsql\n",
-		`CMD ["bun", "run", "--no-install", ".berth/runner.ts"]`,
+		`CMD ["bun", "run", "--no-install", ".berth/main.ts"]`,
 	} {
 		if !strings.Contains(df, want) {
 			t.Errorf("Dockerfile lacks %q:\n%s", want, df)

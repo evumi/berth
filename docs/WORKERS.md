@@ -1,6 +1,6 @@
 # 轻函数 Worker
 
-在新项目中选择 **Worker / 轻函数**，进入「函数」工作台：左边管理源码和 npm 依赖，中间编辑 TypeScript，右边发送 HTTP 请求，底部查看日志和部署记录。不需要 Git 仓库。一个项目环境的每个副本运行一个 Bun 进程和容器，同一副本内的多个函数共享该进程；项目和环境之间沿用 Berth 的容器、网络、变量和存储隔离。同项目的函数不是相互隔离的安全主体。
+在新项目中选择 **Worker / 轻函数**，进入「函数」工作台：左边管理源码和 npm 依赖，中间编辑 TypeScript，右边发送 HTTP 请求，底部查看日志和部署记录。不需要 Git 仓库。一个项目环境的每个副本运行一个容器，默认其中只有一个 Bun 进程（可用 `WORKER_PROCESSES` 增加），同一副本内的多个函数共享该进程；项目和环境之间沿用 Berth 的容器、网络、变量和存储隔离。同项目的函数不是相互隔离的安全主体。
 
 工作台使用独立的全屏布局，文件树、编辑器和调试区分别滚动。日志面板位于编辑器下方，可以收起；顶部可以切换环境、保存或发布，也可以返回项目。窄屏通过「文件 / 代码 / HTTP 调试」切换面板。
 
@@ -141,6 +141,41 @@ export async function onStop(runtime: WorkerRuntime) {
 - 模块顶层在启动 import 时执行，早于 onStart。onStart 成功后才开始监听；失败则启动失败。SIGTERM/SIGINT 开始后，包括旧 keep-alive 连接在内的新请求返回 503，已开始的请求继续排空，再调用 onStop。排空和 onStop 共用 8 秒上限；SIGKILL/断电不会执行 onStop。
 - 异常会写入容器日志并经现有 agent 脱敏；默认 HTTP 500 不返回堆栈。onError 自己失败时也返回通用 500。
 
+### 响应之后的工作
+
+`ctx.waitUntil(promise)` 让任务在响应返回之后继续执行，不拖慢响应。失败只写日志。Worker 停止时会等待这些任务，但与请求排空、`onStop` 共用 8 秒上限；不能丢失的工作应放进队列。Git 全栈 Worker 的自定义框架从 `fetch(request, env, ctx)` 的第三个参数取得同一个方法，TanStack Start 可以在拦截器的 `ctx` 上使用。
+
+```ts
+export async function POST(ctx: FunctionContext) {
+  const order = await ctx.request.json()
+  ctx.waitUntil(fetch('https://example.com/hook', { method: 'POST', body: JSON.stringify(order) }))
+  return { accepted: true }
+}
+```
+
+### WebSocket
+
+`ctx.upgradeWebSocket(handlers)` 把当前请求升级为 WebSocket，并返回要交还的响应：
+
+```ts
+// functions/ws.ts
+export function GET(ctx: FunctionContext) {
+  if (ctx.request.headers.get('origin') !== Bun.env.BERTH_PUBLIC_URL) return new Response('Forbidden', { status: 403 })
+  return ctx.upgradeWebSocket({
+    open(socket) { socket.send('ready') },
+    message(socket, data) { socket.send(data) },
+    close(socket, code, reason) {},
+  })
+}
+```
+
+- 先检查用户身份和 `Origin`，再升级：浏览器从任何网站发起 WebSocket 都会带上 Cookie。
+- 升级发生在调用的那一刻。拦截器要在 `next(ctx)` 之前拒绝请求；之后修改响应不再有效，需要的响应头用第二个参数 `{ headers }` 传入。
+- 普通 HTTP 请求得到 426，握手不完整得到 400。
+- 单条消息最多 1 MiB。客户端读得太慢、积压超过 1 MiB 时会被断开，不会悄悄丢消息。
+- 处理函数抛错时写日志并以 1011 关闭连接。异步的 `message` 不会互相等待，需要顺序时由应用排队。
+- 发布、缩容或重启时连接以 1001 关闭，客户端应自动重连。连接只属于一个进程，向其他副本或进程的连接广播需要经过 KV、队列或数据库。
+
 ## 依赖和版本
 
 Bun 直接运行 TS，无需先编译 JavaScript 或生成可执行二进制。部署时由平台生成固定 Dockerfile、package.json、tsconfig 和路由清单，使用固定版本和 digest 的 Bun 镜像。依赖在隔离的 BuildKit 中通过 `bun install --ignore-scripts` 安装；应用请求期间使用 `--no-install`，不会临时下载包。依赖安装脚本未开启，因此依赖必须支持这种安装方式。
@@ -188,7 +223,28 @@ Worker 的手动 preview 独立于 Git PR 预览。混合项目的新 Git PR 环
 
 ## 并发与容量
 
-每个副本的 Bun 进程可以同时处理多个 HTTP 请求。每次请求有独立的 `ctx.state`；模块变量和 `ctx.runtime.state` 只在同一进程内由全部函数共享，不在副本之间同步，`onStart` 也在每个副本各执行一次。多副本时，需要共享的状态放 KV、D2 或对象存储。异步等待可以交错执行，但长循环和 JSON 解析等同步计算仍占用同一个 JS 线程。跨 `await` 的应用级“先读后改”不是原子操作；计数使用 SDK 的 `$inc` 或 SQL 原子更新。
+每个 Bun 进程可以同时处理多个 HTTP 请求。每次请求有独立的 `ctx.state`；模块变量和 `ctx.runtime.state` 只在同一进程内由全部函数共享，不在副本之间同步，`onStart` 也在每个副本各执行一次。多副本时，需要共享的状态放 KV、D2 或对象存储。异步等待可以交错执行，但长循环和 JSON 解析等同步计算仍占用同一个 JS 线程。跨 `await` 的应用级“先读后改”不是原子操作；计数使用 SDK 的 `$inc` 或 SQL 原子更新。
+
+平台不限制一个请求处理多久，也不会因为暂时没有输出而断开（以前超过 10 秒没有输出会被切断）。客户端断开时 `ctx.request.signal` 会触发，长任务应监听它。队列和定时器仍按各自设置的超时时间执行。
+
+### 自动扩缩容
+
+在服务设置中可以为 Worker 开启自动扩缩容，与其他服务的规则相同，只作用于生产环境。以等待外部接口为主的 Worker 适合用「每个副本的并发请求数」，以计算为主的适合用 CPU。仍带旧 `/data` 卷的 Worker 需要先移除该卷。
+
+### 单副本多进程
+
+服务变量 `WORKER_PROCESSES`（1 到 16，默认 1）设置每个容器内的 Bun 进程数。各进程监听同一端口，由内核按连接分配，因此一段长计算只占住其中一个进程。修改后需要重新部署；旧镜像要重新构建一次才支持。
+
+- 只有 CPU 上限大于 1 核时才能提高计算吞吐，建议不超过 CPU 核数。默认的 0.25 核不会受益。
+- 每个进程独立加载应用，空载约多占 30 MiB，另有一个管理进程。请相应提高内存上限。
+- `ctx.runtime.state`、模块变量、`onStart` 和 `onStop` 都是每个进程各一份。
+- 运行中退出的进程会被替换；启动 10 秒内退出或一分钟内反复退出时整个容器退出，由平台按启动失败或重启处理。
+
+### 并发上限
+
+服务变量 `WORKER_MAX_CONCURRENCY`（默认不限制）设置每个进程同时处理的 HTTP 请求数，流式响应算到最后一个字节。超出的请求立即得到 503 和 `Retry-After: 1`，不排队，也不经过拦截器。健康检查、平台签名事件和已建立的 WebSocket 不受限制。这两个变量的值无效时，新版本启动失败，旧版本继续服务。
+
+经过边缘代理的域名会按负载分流：轮到的副本比最空闲的副本至少多 2 个在途请求时，请求改发给后者。金丝雀发布的流量比例不受影响。
 
 默认限制为每容器 128 MiB、0.25 CPU，CPU/内存可在服务设置中调整。Worker 没有卷，可以在服务设置中调整副本数（分布到多个节点）和发布策略。未配置镜像仓库时，构建出的镜像只在构建节点上，所有副本都运行在该节点，不能跨节点容错。HTTP 调试只发往在线节点上的实例，失败时不会换一个副本重试（请求不一定可以重复执行）。D2 数据库本身也可以设置 1–5 个实例（1 个主节点加副本），主节点所在机器离线约 2 分钟后自动切换到同步最新的副本。早期创建、仍带 `/data` 卷的 Worker 在移除该卷前固定单副本、recreate 发布，可以在服务设置中一键移除后再调整副本数。本地 SQLite 模式已移除，以前保存为 SQLite 的 Worker 可以改为不使用数据库或 libSQL 一次，旧文件不会迁移。
 

@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import type { FunctionContext, FunctionHandler, WorkerLifecycle, WorkerRuntime } from '@evumi/berth/worker';
+import { createHost, type WorkerHost } from './host';
 
 export const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'] as const;
 type Method = typeof METHODS[number];
@@ -32,7 +33,7 @@ export function isReservedPath(pathname: string): boolean {
   return true;
 }
 
-export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, file: string, rest?: { name: string; pattern: string }) {
+export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, file: string, host: WorkerHost, rest?: { name: string; pattern: string }) {
   return async (request: WorkerRequest): Promise<Response> => {
     if (isReservedPath(new URL(request.url).pathname)) {
       return new Response(request.method === 'HEAD' ? null : '{"error":"Not Found"}', {
@@ -42,7 +43,10 @@ export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, 
     const params = rest ? { ...(request.params ?? {}) } : request.params ?? {};
     if (rest) params[rest.name] = restParam(rest.pattern, new URL(request.url).pathname);
     if (!('params' in request) || rest) Object.defineProperty(request, 'params', { value: params, configurable: true });
-    const context: FunctionContext = { request, params, query: new URL(request.url).searchParams, state: new Map(), runtime };
+    const context: FunctionContext = { request, params, query: new URL(request.url).searchParams, state: new Map(), runtime,
+      waitUntil: host.waitUntil,
+      upgradeWebSocket: (handlers, options) => host.upgradeWebSocket(request, handlers, options?.headers),
+    };
     const head = (result: Response): Response => {
       if (request.method !== 'HEAD') return result;
       // Never consume a streaming GET just to answer HEAD.
@@ -70,8 +74,8 @@ export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, 
   };
 }
 
-export function createFallback(lifecycle: WorkerLifecycle, runtime: WorkerRuntime) {
-  return dispatch(() => Response.json({ error: 'Not Found' }, { status: 404 }), lifecycle, runtime, '<unmatched>');
+export function createFallback(lifecycle: WorkerLifecycle, runtime: WorkerRuntime, host: WorkerHost = createHost()) {
+  return dispatch(() => Response.json({ error: 'Not Found' }, { status: 404 }), lifecycle, runtime, '<unmatched>', host);
 }
 
 export function response(value: unknown): Response {
@@ -84,7 +88,7 @@ export function response(value: unknown): Response {
 
 // A path is selected before its method, so a missing method cannot fall through to a less
 // specific parameter route. The platform owns these semantics independently of Bun versions.
-export function createRoutes(entries: readonly RouteEntry[], lifecycle: WorkerLifecycle = {}, runtime: WorkerRuntime = { state: new Map(), startedAt: new Date() }) {
+export function createRoutes(entries: readonly RouteEntry[], lifecycle: WorkerLifecycle = {}, runtime: WorkerRuntime = { state: new Map(), startedAt: new Date() }, host: WorkerHost = createHost()) {
   for (const name of ['default', 'onStart', 'onStop', 'onError'] as const) {
     if (lifecycle[name] !== undefined && typeof lifecycle[name] !== 'function') throw new TypeError(`__interceptor__: ${name} must be a function`);
   }
@@ -107,7 +111,7 @@ export function createRoutes(entries: readonly RouteEntry[], lifecycle: WorkerLi
         return new Response(null, { status: method === 'OPTIONS' ? 204 : 405, headers: { Allow: allowed } });
       }
       return handler(context);
-    }, lifecycle, runtime, entry.file, entry.rest ? { name: entry.rest, pattern: entry.path } : undefined);
+    }, lifecycle, runtime, entry.file, host, entry.rest ? { name: entry.rest, pattern: entry.path } : undefined);
   }
   return routes;
 }

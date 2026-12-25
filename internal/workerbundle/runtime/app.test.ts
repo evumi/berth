@@ -183,7 +183,7 @@ describe('Git Worker app mode', () => {
   test('runner drains background work before onStop on SIGTERM', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'berth-runner-'));
     temporaryDirs.push(dir);
-    for (const file of ['runner.ts', 'router.ts', 'app.ts']) copyFileSync(join(import.meta.dir, file), join(dir, file));
+    for (const file of ['runner.ts', 'router.ts', 'app.ts', 'host.ts', 'settings.ts']) copyFileSync(join(import.meta.dir, file), join(dir, file));
     // Resolve the real SDK source without requiring a package build or install in this fixture.
     writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: {
       '@evumi/berth': [join(import.meta.dir, '../../../sdk/js-berth/src/index.ts')],

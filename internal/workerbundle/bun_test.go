@@ -71,7 +71,7 @@ func TestWorkerBunRuntime(t *testing.T) {
 	_ = l.Close()
 	stopFile := filepath.Join(t.TempDir(), "stopped")
 	eventFile := filepath.Join(t.TempDir(), "event")
-	cmd := exec.CommandContext(ctx, bun, "run", "--no-install", ".berth/runner.ts")
+	cmd := exec.CommandContext(ctx, bun, "run", "--no-install", ".berth/main.ts")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port), "STOP_FILE="+stopFile, "EVENT_FILE="+eventFile, "BERTH_SIGNING_SECRET=fixture-signing-secret")
 	var output lockedBuffer
@@ -201,7 +201,7 @@ func TestWorkerBunRuntime(t *testing.T) {
 	if out, err := install.CombinedOutput(); err != nil {
 		t.Fatalf("failed fixture install: %v\n%s", err, out)
 	}
-	startup := exec.CommandContext(ctx, bun, "run", "--no-install", ".berth/runner.ts")
+	startup := exec.CommandContext(ctx, bun, "run", "--no-install", ".berth/main.ts")
 	startup.Dir = failed
 	if out, err := startup.CombinedOutput(); err == nil || strings.Contains(string(out), "Berth Worker listening") {
 		t.Fatalf("startup failure served traffic: %v\n%s", err, out)

@@ -214,7 +214,7 @@ func WriteApp(dir string, a App) (string, error) {
 	if c.Assets != "" {
 		df.WriteString("RUN " + argv([]string{"test", "-d", c.Assets}) + "\n")
 	}
-	df.WriteString("ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + a.Database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \"" + AppDir + "/runner.ts\"]\n")
+	df.WriteString("ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + a.Database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \"" + AppDir + "/main.ts\"]\n")
 	if err := write("Dockerfile", df.String()); err != nil {
 		return "", fmt.Errorf("worker: %w", err)
 	}
