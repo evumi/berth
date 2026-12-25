@@ -297,7 +297,7 @@ func Write(parent string, s Source) (string, error) {
 		database = "none"
 	}
 	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nRUN [\"chown\", \"bun:bun\", \"/app\"]\nUSER bun\n" +
-		copyManifests + install + "\nCOPY --chown=bun:bun . .\nENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
+		copyManifests + install + "\nCOPY --chown=bun:bun . .\nENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/main.ts\"]\n"
 	if err := write("Dockerfile", dockerfile); err != nil {
 		return "", err
 	}

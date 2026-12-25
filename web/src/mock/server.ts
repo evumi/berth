@@ -760,7 +760,7 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
   if (b.autoscale) {
     const a = b.autoscale
     const bad = (message: string, field = 'autoscale') => err(422, 'invalid', message, field)
-    if (autoscaleBlock(s)) return bad('automatic scaling is not available for services with volumes, databases or Workers')
+    if (autoscaleBlock(s)) return bad('automatic scaling is not available for databases or services with volumes')
     if (!Number.isInteger(a.min) || !Number.isInteger(a.max) || a.min < 1 || a.max < a.min || a.max > 20) return bad('replicas must satisfy 1 <= min <= max <= 20', 'autoscale.max')
     if (!a.cpu_percent && !a.memory_percent && !a.qps_per_replica) return bad('set at least one target', 'autoscale')
     if (a.cpu_percent && (a.cpu_percent < 10 || a.cpu_percent > 95)) return bad('cpu_percent must be 10 to 95', 'autoscale.cpu_percent')

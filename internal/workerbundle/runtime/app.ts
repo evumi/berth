@@ -1,10 +1,11 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
-import type { FunctionContext, WorkerLifecycle, WorkerRuntime } from '@evumi/berth/worker';
+import type { FunctionContext, UpgradeWebSocket, WorkerLifecycle, WorkerRuntime } from '@evumi/berth/worker';
+import { createHost, type WorkerHost } from './host';
 import { dispatch, type WorkerRequest } from './router';
 
 type Env = Record<string, string | undefined>;
-export interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; passThroughOnException(): void }
+export interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; passThroughOnException(): void; upgradeWebSocket: UpgradeWebSocket }
 export type AppFetch = (request: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
 // Accepts the shapes frameworks emit: `export default { fetch }` (TanStack Start, Hono,
@@ -74,19 +75,10 @@ export function notModified(request: Request, headers: Headers): boolean {
   return !Number.isNaN(since) && Date.parse(headers.get('last-modified')!) <= since;
 }
 
-export function createAppFallback(mod: unknown, assetsDir: string | null, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, env: Env = process.env) {
+export function createAppFallback(mod: unknown, assetsDir: string | null, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, env: Env = process.env, host: WorkerHost = createHost()) {
   const fetchApp = resolveAppFetch(mod);
   const files = assetsDir ? scanAssets(assetsDir) : new Map<string, string>();
-  const pending = new Set<Promise<unknown>>();
-  const ctx: ExecutionContext = {
-    waitUntil(promise) {
-      const tracked = Promise.resolve(promise).catch(error => console.error('Worker waitUntil failed', error));
-      pending.add(tracked);
-      void tracked.finally(() => pending.delete(tracked));
-    },
-    passThroughOnException() {},
-  };
-  const handler = dispatch(async ({ request }: FunctionContext) => {
+  const handler = dispatch(async ({ request, waitUntil, upgradeWebSocket }: FunctionContext) => {
     if (files.size > 0 && (request.method === 'GET' || request.method === 'HEAD')) {
       let pathname: string | undefined;
       try { pathname = decodeURIComponent(new URL(request.url).pathname); } catch { /* not a file name */ }
@@ -99,12 +91,7 @@ export function createAppFallback(mod: unknown, assetsDir: string | null, lifecy
         return new Response(body, { headers });
       }
     }
-    return fetchApp(request, env, ctx);
-  }, lifecycle, runtime, '<app>');
-  return Object.assign((request: WorkerRequest) => handler(request), {
-    async drain() {
-      // Tasks may register more work while settling. Called only after HTTP requests drain.
-      while (pending.size) await Promise.allSettled([...pending]);
-    },
-  });
+    return fetchApp(request, env, { waitUntil, passThroughOnException() {}, upgradeWebSocket });
+  }, lifecycle, runtime, '<app>', host);
+  return Object.assign((request: WorkerRequest) => handler(request), { drain: host.drain });
 }

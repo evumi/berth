@@ -17,7 +17,6 @@ const zh = {
     turnedOff: '已关闭自动扩缩容，副本数保持当前值',
     blocked: {
       database: '数据库不支持自动扩缩容。',
-      worker: 'Worker 不支持自动扩缩容。',
       volumes: '带存储卷的服务不支持自动扩缩容：多个副本不能共用同一个卷。',
     },
     autoHint: '负载变化后约半分钟内加副本，缩容会更慢，避免来回抖动。保存后立即生效，不用重新部署。',
@@ -184,7 +183,6 @@ const en: typeof zh = {
     turnedOff: 'Automatic scaling is off; the replica count stays where it is',
     blocked: {
       database: 'Databases cannot scale automatically.',
-      worker: 'Workers cannot scale automatically.',
       volumes: 'Services with volumes cannot scale automatically: copies cannot share a volume.',
     },
     autoHint: 'It reacts within about half a minute when load changes, and scales down slowly to avoid flapping. Changes take effect when you save, without a deployment.',
@@ -351,7 +349,6 @@ const ja: typeof zh = {
     turnedOff: 'オートスケーリングをオフにしました。レプリカ数は現在の値のまま維持されます',
     blocked: {
       database: 'データベースはオートスケーリングに対応していません。',
-      worker: 'Worker はオートスケーリングに対応していません。',
       volumes: 'ボリュームを持つサービスはオートスケーリングできません（複数のレプリカで同じボリュームを共有できないため）。',
     },
     autoHint: '負荷の変化から約 30 秒以内にスケールアウトし、フラッピングを防ぐためスケールインは緩やかに行います。保存すると再デプロイなしで即座に有効になります。',
@@ -518,7 +515,6 @@ const es: typeof zh = {
     turnedOff: 'Escalado automático desactivado; se mantiene el número actual de réplicas',
     blocked: {
       database: 'Las bases de datos no admiten escalado automático.',
-      worker: 'Los Workers no admiten escalado automático.',
       volumes: 'Los servicios con volúmenes no admiten escalado automático: varias réplicas no pueden compartir un mismo volumen.',
     },
     autoHint: 'Reacciona en aproximadamente medio minuto cuando cambia la carga y reduce réplicas gradualmente para evitar oscilaciones. Los cambios surten efecto al guardar, sin necesidad de desplegar.',
