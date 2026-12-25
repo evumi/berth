@@ -91,7 +91,8 @@ export function createAppFallback(mod: unknown, assetsDir: string | null, lifecy
         return new Response(body, { headers });
       }
     }
-    return fetchApp(request, env, { waitUntil, passThroughOnException() {}, upgradeWebSocket });
+    // An interceptor may pass next() a context it built before waitUntil was part of it.
+    return fetchApp(request, env, { waitUntil: waitUntil ?? host.waitUntil, passThroughOnException() {}, upgradeWebSocket });
   }, lifecycle, runtime, '<app>', host);
   return Object.assign((request: WorkerRequest) => handler(request), { drain: host.drain });
 }

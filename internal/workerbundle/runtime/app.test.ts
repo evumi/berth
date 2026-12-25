@@ -160,6 +160,14 @@ describe('Git Worker app mode', () => {
     await drain;
     expect(drained).toBe(true);
   });
+  test('waitUntil works behind an interceptor that builds its own context', async () => {
+    const lifecycle = { default: (ctx: any, next: any) => next({ request: ctx.request, params: ctx.params, query: ctx.query, state: ctx.state, runtime: ctx.runtime }) };
+    const handle = createAppFallback({ default: (_r: Request, _e: unknown, ctx: { waitUntil(p: Promise<unknown>): void }) => {
+      ctx.waitUntil(Promise.resolve());
+      return new Response('ok');
+    } }, null, lifecycle, runtime(), {});
+    expect(await (await handle(req('GET', '/'))).text()).toBe('ok');
+  });
   test('draining includes work registered by another background task', async () => {
     let finish!: () => void;
     let finishNested!: () => void;

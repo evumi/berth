@@ -92,7 +92,7 @@ func TestWorkerContextIsPrivateDeterministicAndDoesNotExecuteSource(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(dockerfile), BunImage) || !strings.Contains(string(dockerfile), `"--no-install"`) || !strings.Contains(string(dockerfile), "USER bun") {
+	if !strings.Contains(string(dockerfile), BunImage) || !strings.Contains(string(dockerfile), `"--no-install"`) || !strings.Contains(string(dockerfile), "USER bun") || !strings.Contains(string(dockerfile), `CMD ["bun", "run", "--no-install", ".berth/main.ts"]`) {
 		t.Fatalf("Dockerfile %s", dockerfile)
 	}
 	s.Lockfile = "{\"lockfileVersion\":1}"
