@@ -5,9 +5,9 @@ const form = (over: Partial<ReturnType<typeof toAutoscaleForm>> = {}) => ({ ...t
 
 describe('autoscaleBlock', () => {
   const git = { source: { type: 'git' as const }, stateful: false }
-  it('blocks databases, Workers and volumes', () => {
+  it('blocks databases and volumes, not Workers', () => {
     expect(autoscaleBlock({ ...git, source: { type: 'database' } })).toBe('database')
-    expect(autoscaleBlock({ ...git, source: { type: 'worker' } })).toBe('worker')
+    expect(autoscaleBlock({ ...git, source: { type: 'worker' } })).toBeUndefined()
     expect(autoscaleBlock({ ...git, volumes: [{ name: 'd', mount_path: '/d' }] })).toBe('volumes')
     expect(autoscaleBlock(git)).toBeUndefined()
   })

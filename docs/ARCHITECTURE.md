@@ -3662,7 +3662,12 @@ protection and toolbar".
   edge runs (see "Edge availability"). The ACME router is untouched. A (service, environment) whose every domain goes through the edge gets no
   Traefik service; the edge holds its backends (weighted like a canary, with active health
   checks on the service's health path every 10 s and passive skipping of a backend that refused
-  a connection for 10 s). The active check uses the service's `health.timeout_seconds`
+  a connection for 10 s). Backends take turns by weight; a turn passes to the backend of the same
+  weight (and region choice) with the fewest open requests when the one whose turn it is has at
+  least 2 more. Counts are per edge; an upgraded connection or event stream counts only until it is
+  established, and a backend that answered 5xx or dropped a connection in the last 10 s takes no turns of others (failing
+  fast must not look idle). Only equal weights are compared, so load does not change a canary's
+  split, except an even one (50/50), where the slower version gets less. The active check uses the service's `health.timeout_seconds`
   (`EdgeHost.health_timeout_seconds`, the value Traefik's check gets; 2 s from an older panel,
   at most 60 s). One failed check keeps the backend: it is checked again after 1 s and leaves
   the pool after 3 consecutive failures, so a slow answer, a restart or a planned writer
@@ -6207,8 +6212,14 @@ locks fail the deployment. Source-only edits inherit the prior lock. Worker buil
 Git credentials or build-time application secrets. Old agents fail closed when they cannot
 return a Worker revision and dependency lock.
 
-One project/environment has one Bun process, native file routes, request-local state and
-process-local runtime state. Same-project `@/` imports are normal module calls. The root
+Each replica runs one Bun process by default, with native file routes, request-local state and
+process-local runtime state. The image starts `.berth/main.ts`, which loads the runner in place, or
+with `WORKER_PROCESSES` > 1 supervises that many runners sharing the port through SO_REUSEPORT
+(the supervisor never imports tenant modules; a runner that dies within 10 s of its start, or
+repeatedly, ends the container). `WORKER_MAX_CONCURRENCY` bounds the HTTP requests of one process
+(503 above it; health and signed events exempt). The runner lifts Bun's 10 s idle timeout for every
+request it accepts. `ctx.upgradeWebSocket` sends the handshake at the call, not from the returned
+Response, so interceptors may rebuild the response. Same-project `@/` imports are normal module calls. The root
 interceptor and lifecycle contract, method selection and system endpoints are documented in
 [WORKERS.md](WORKERS.md). The system health/event endpoints bypass HTTP interception. Native
 Bun executes TS directly; there is no tenant install or binary compilation during requests.

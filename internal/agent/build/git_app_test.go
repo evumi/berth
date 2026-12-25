@@ -110,7 +110,7 @@ func TestGitAppTanStackBun(t *testing.T) {
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	_ = listener.Close()
-	cmd := exec.CommandContext(ctx, bun, "run", "--no-install", ".berth/runner.ts")
+	cmd := exec.CommandContext(ctx, bun, "run", "--no-install", ".berth/main.ts")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "NODE_ENV=production", "context=not-a-request-context", "inlineCss=not-request-options", "PORT="+strconv.Itoa(port))
 	var logs fixtureLog
