@@ -34,7 +34,7 @@ env:
   GOTOOLCHAIN: auto
   PNPM_VERSION: '10'
   NODE_VERSION: '24'
-  BUN_VERSION: '1.4.3'
+  BUN_VERSION: '1.5.0'
 
 jobs:
   scope:
