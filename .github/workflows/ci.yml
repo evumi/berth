@@ -34,7 +34,7 @@ env:
   GOTOOLCHAIN: auto
   PNPM_VERSION: '10'
   NODE_VERSION: '24'
-  BUN_VERSION: '1.4.3'
+  BUN_VERSION: '1.5.0'
 
 jobs:
   scope:
@@ -90,7 +90,8 @@ jobs:
           set -eu
           read -r -a pkgs <<< "$GO_PKGS"
           echo "Running ${#pkgs[@]} package(s) (est. weight ${{ matrix.weight }}s)"
-          go test -race -vet=all -count=1 "${pkgs[@]}"
+          # panel/api and panel/coldarchive take 7 to 10 minutes on a busy runner.
+          go test -race -vet=all -count=1 -timeout 20m "${pkgs[@]}"
       - name: Compile affected binaries
         if: matrix.shard == 1 && needs.scope.outputs.go_cmds != ''
         env:

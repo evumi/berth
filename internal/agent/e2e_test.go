@@ -321,6 +321,9 @@ func TestStoppingAgentClosesItsStream(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("no session")
 	}
+	// The panel has the session as soon as Hello arrives, while the agent may still be setting
+	// the stream up: stopping it then resets the stream by design. A heartbeat proves it is up.
+	s.waitHeartbeat(t)
 	stopped := time.Now()
 	cancel()
 	select {

@@ -74,7 +74,7 @@ jobs:
           cache: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.5.0'
       - name: Test Worker platform packages and Bun runtime
         # Broader panel packages (`api`, `store/sqlite`, `deploy`) run with `-race` in `ci.yml`.
         run: |

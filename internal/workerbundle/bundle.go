@@ -25,8 +25,8 @@ const (
 	MaxSourceBytes = 1 << 20
 	MaxLockBytes   = 1 << 20
 	// Pin the runtime as well as the package lock: rebuilding must not silently upgrade Bun.
-	BunVersion = "1.4.3"
-	BunImage   = "oven/bun:" + BunVersion + "-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288"
+	BunVersion = "1.5.0"
+	BunImage   = "oven/bun:" + BunVersion + "-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d"
 	EventPath  = "/__berth/events"
 )
 
