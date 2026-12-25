@@ -291,7 +291,8 @@ describe.if(process.platform === 'linux')('several processes', () => {
   test('an invalid limit is reported once, before any process starts', async () => {
     const w = run('', { WORKER_PROCESSES: '3', WORKER_MAX_CONCURRENCY: 'many' });
     expect(await w.child.exited).not.toBe(0);
-    expect(w.stderr().match(/error: WORKER_MAX_CONCURRENCY must be/g)).toHaveLength(1);
+    // From the start of the line: on GitHub Actions Bun repeats every error as an ::error annotation.
+    expect(w.stderr().match(/^error: WORKER_MAX_CONCURRENCY must be/gm)).toHaveLength(1);
     expect(w.stderr()).not.toContain('Worker process exited');
   });
 
