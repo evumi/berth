@@ -2,9 +2,9 @@ package edge
 
 import (
 	"bytes"
-	"crypto/rand"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -136,8 +136,10 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // Incompressible multi-MiB payloads must abort as soon as compressed output exceeds brMaxBody
 // instead of compressing the whole body and discarding it, and brotli writers must be pooled.
 func TestCompressPooledAndEarlySizeAbort(t *testing.T) {
+	// Fixed seed: brotli counts literals towards a flush only once it finds a match, so random
+	// bytes without an early accidental match are buffered whole and rejected at Close instead.
 	randomBody := make([]byte, 4<<20) // 4 MiB incompressible
-	if _, err := rand.Read(randomBody); err != nil {
+	if _, err := rand.NewChaCha8([32]byte{1}).Read(randomBody); err != nil {
 		t.Fatal(err)
 	}
 

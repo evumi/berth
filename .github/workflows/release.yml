@@ -108,7 +108,8 @@ jobs:
         set -eu
         read -r -a pkgs <<< "$GO_PKGS"
         echo "Running ${#pkgs[@]} package(s) (est. weight ${{ matrix.weight }}s)"
-        go test -race -vet=all -count=1 "${pkgs[@]}"
+        # panel/api and panel/coldarchive take 7 to 10 minutes on a busy runner.
+        go test -race -vet=all -count=1 -timeout 20m "${pkgs[@]}"
 
   # Full non-Go validation on untagged main pushes: runs in parallel with go-tests and skips
   # the ~4m 16-binary cross-compilation & release packaging that untagged pushes never publish.
