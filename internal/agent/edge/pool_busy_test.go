@@ -2,8 +2,11 @@ package edge
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -22,6 +25,7 @@ func TestPickLessBusy(t *testing.T) {
 		{"a busy backend passes its turn on", []int{1, 1}, []int64{2, 0}, -1, []int{0, 300}},
 		{"all turns go to the least busy", []int{1, 1, 1}, []int64{9, 5, 1}, -1, []int{0, 0, 300}},
 		{"weights of a canary hold under load", []int{90, 10}, []int64{50, 0}, -1, []int{270, 30}},
+		{"equally idle backends share the turns", []int{1, 1, 1, 1}, []int64{9, 0, 0, 0}, -1, []int{0, 100, 100, 100}},
 		{"never to an unhealthy one", []int{1, 1, 1}, []int64{9, 0, 1}, 1, []int{0, 0, 300}},
 	}
 	for _, tc := range tests {
@@ -99,9 +103,47 @@ func TestFastFailingBackendAttractsNoTurns(t *testing.T) {
 	if n := count(); n > 51 {
 		t.Fatalf("broken backend got %d of 100 requests, want its own turns", n)
 	}
-	now = now.Add(failedPause)
+	failed := now
+	now = failed.Add(-time.Hour)
+	if got := p.lessBusy(now, ok, func(*backend) bool { return true }); got != broken {
+		t.Fatal("a clock that went back extends the pause")
+	}
+	now = failed.Add(failedPause)
 	if got := p.lessBusy(now, ok, func(*backend) bool { return true }); got != broken {
 		t.Fatal("a backend without recent failures takes no turns")
+	}
+}
+
+func TestDroppedConnectionPausesBackend(t *testing.T) {
+	now := time.Now()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{"EOF", context.Background(), io.EOF, true},
+		{"cut answer", context.Background(), io.ErrUnexpectedEOF, true},
+		{"reset", context.Background(), &net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},
+		{"client left", canceled, io.EOF, false},
+		{"reused connection ended", context.Background(), errors.New("http: server closed idle connection"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			broken, ok := &backend{addr: "192.0.2.1:80", weight: 1}, &backend{addr: "192.0.2.2:80", weight: 1}
+			p := newPool([]*backend{broken, ok}, "/")
+			tr := &poolTransport{now: func() time.Time { return now }, base: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, tc.err })}
+			r, _ := http.NewRequest("GET", "http://app/", nil)
+			if _, err := tr.RoundTrip(r.WithContext(context.WithValue(tc.ctx, poolKey{}, p))); !errors.Is(err, tc.err) {
+				t.Fatal(err)
+			}
+			ok.load.active.Store(50)
+			if paused := p.lessBusy(now, ok, func(*backend) bool { return true }) == ok; paused != tc.want {
+				t.Fatalf("paused = %v, want %v", paused, tc.want)
+			}
+		})
 	}
 }
 

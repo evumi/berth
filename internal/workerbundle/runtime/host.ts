@@ -50,6 +50,8 @@ export function createHost() {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         return new Response('Expected a WebSocket request', { status: 426, headers: { Upgrade: 'websocket' } });
       }
+      // HEAD falls back to a GET handler, but only GET can start a WebSocket (RFC 6455 4.1).
+      if (request.method !== 'GET') return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET' } });
       if (closing || !server) return new Response('Service Unavailable', { status: 503 });
       if (!server.upgrade(request, { data: { handlers }, headers })) return new Response('Invalid WebSocket handshake', { status: 400 });
       upgraded.add(request);
@@ -68,7 +70,10 @@ export function createHost() {
         const socket = ws.data.socket = wrap(ws);
         run(ws, () => ws.data.handlers.open?.(socket));
       },
-      message(ws: ServerSocket, data: string | Buffer) { run(ws, () => ws.data.handlers.message?.(ws.data.socket!, data)); },
+      message(ws: ServerSocket, data: string | Buffer) {
+        const { handlers, socket } = ws.data;
+        if (socket) run(ws, () => handlers.message?.(socket, data)); // none: refused in open()
+      },
       close(ws: ServerSocket, code: number, reason: string) {
         if (sockets.delete(ws)) run(ws, () => ws.data.handlers.close?.(ws.data.socket!, code, reason));
       },

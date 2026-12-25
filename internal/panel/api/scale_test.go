@@ -297,6 +297,16 @@ func TestAutoscaleServiceKinds(t *testing.T) {
 	if r, svc := sw.patch(doc.Service.ID, map[string]any{"autoscale": map[string]any{"min": 2, "max": 3, "in_flight_per_replica": 20}}); r.status != 200 || svc.Autoscale == nil || svc.Replicas != 2 {
 		t.Fatalf("worker: %d %s", r.status, r.body)
 	}
+	// One created long ago that still has its /data volume cannot.
+	os := sw.h.db.Org(sw.w.orgA)
+	legacy, err := os.Service(t.Context(), doc.Service.ID)
+	must(t, err)
+	legacy.Autoscale, legacy.Replicas, legacy.Strategy = nil, 1, core.StrategyRecreate
+	legacy.Stateful, legacy.Volumes = true, []core.Volume{{Name: "data", MountPath: "/data"}}
+	must(t, os.UpdateService(t.Context(), legacy))
+	if r, _ := sw.patch(doc.Service.ID, map[string]any{"autoscale": cpu}); r.status != 422 || r.errField() != "autoscale" {
+		t.Fatalf("worker with its old volume: %d %s", r.status, r.body)
+	}
 
 	// A new service can be created autoscaled (the same validation).
 	r := sw.w.owner.do("POST", o+"/projects/"+sw.w.project+"/services", map[string]any{"name": "born-auto",

@@ -33,10 +33,12 @@ const port = Number(Bun.env.PORT || 3000);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
 // Existing keep-alive connections may send more requests after stop() closes the listener.
 // Refuse new work while allowing handlers already running to finish before onStop.
+// Health checks and signed events in progress: they take none of the places of the limit.
+let exempt = 0;
 const accepting = (handler: (request: WorkerRequest) => Response | Promise<Response>, limited: boolean) => async (request: WorkerRequest): Promise<Response> => {
   if (stopping) return Response.json({ error: 'Service Unavailable' }, { status: 503, headers: { Connection: 'close' } });
   // pendingRequests counts this one, and a streamed response until its last byte.
-  if (limited && server.pendingRequests > limit) {
+  if (limited && server.pendingRequests - exempt > limit) {
     return Response.json({ error: 'Too many concurrent requests' }, { status: 503, headers: { 'Retry-After': '1' } });
   }
   // Bun closes a connection that is silent for 10 s, also while the handler still works: slow
@@ -44,6 +46,10 @@ const accepting = (handler: (request: WorkerRequest) => Response | Promise<Respo
   // request may take is up to the caller, which ends it by disconnecting. The connection keeps
   // this setting afterwards; the ingress closes the ones it no longer uses.
   server.timeout(request, 0);
+  if (!limited) {
+    exempt++;
+    try { return await handler(request); } finally { exempt--; }
+  }
   const result = await handler(request);
   return host.isUpgraded(request) ? undefined as unknown as Response : result;
 };
@@ -67,7 +73,10 @@ console.log(`Berth Worker listening on ${port}`);
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
-  const drain = (async () => { host.closeSockets(); await server.stop(); await host.drain(); await lifecycle.onStop?.(runtime); })();
+  // An open event stream or a stuck request keeps server.stop() waiting: onStop still gets the last
+  // second. WebSockets cannot, Bun does not wait for the client's close frame.
+  const served = (async () => { host.closeSockets(); await server.stop(); await host.drain(); })();
+  const drain = (async () => { await Promise.race([served, Bun.sleep(7000)]); await lifecycle.onStop?.(runtime); })();
   try { await Promise.race([drain, Bun.sleep(8000)]); }
   catch (error) { console.error('Worker shutdown failed', error); }
   await server.stop(true);

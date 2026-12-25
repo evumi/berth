@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { createHmac } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHost } from './host';
 import { maxConcurrency, processCount } from './settings';
 
 const cleanup: (() => Promise<void> | void)[] = [];
@@ -22,7 +24,8 @@ function run(manifest: string, env: Record<string, string> = {}) {
     '@evumi/berth': [join(import.meta.dir, '../../../sdk/js-berth/src/index.ts')],
   } } }));
   writeFileSync(join(dir, 'manifest.ts'), `
-    export const assets = null; export const events = {};
+    export const assets = null;
+    ${manifest.includes('const events') ? '' : 'export const events = {};'}
     ${manifest.includes('const app') ? '' : 'export const app = null;'}
     ${manifest.includes('const lifecycle') ? '' : 'export const lifecycle = {};'}
     ${manifest.includes('const entries') ? '' : 'export const entries = [];'}
@@ -43,6 +46,14 @@ function run(manifest: string, env: Record<string, string> = {}) {
     ready: () => until(() => fetch(base + '/__berth/health').then(r => r.ok, () => false), 'the Worker'),
   };
 }
+
+/** Delivers a signed cron event, as the platform does. */
+const sendEvent = (base: string, secret: string) => {
+  const body = JSON.stringify({ name: 'fixture', scheduledTime: 1, cron: '* * * * *' });
+  const at = Math.floor(Date.now() / 1000);
+  const mac = createHmac('sha256', secret).update(`${at}.${body}`).digest('hex');
+  return fetch(base + '/__berth/events', { method: 'POST', body, headers: { 'Berth-Source': 'cron', 'Berth-Signature': `t=${at},v1=${mac}` } });
+};
 
 const open = async (url: string) => {
   const ws = new WebSocket(url.replace('http', 'ws'));
@@ -94,6 +105,37 @@ describe('requests', () => {
     expect(w.log()).toBe('background');
     expect(w.stderr()).toContain('background failure');
   });
+
+  test('events in progress take no place of the limit', async () => {
+    const secret = 'fixture-signing-secret';
+    const w = run(`import { appendFileSync } from 'node:fs';
+      export const events = { async scheduled() { appendFileSync(Bun.env.LOG, 'event;'); await Bun.sleep(1500); } };
+      export const entries = [{ path: '/', file: 'a', handlers: { GET: () => 'ok' } },
+        { path: '/hold', file: 'h', handlers: { GET: async () => { appendFileSync(Bun.env.LOG, 'hold;'); await Bun.sleep(500); return 'held'; } } }];`,
+      { WORKER_MAX_CONCURRENCY: '1', BERTH_SIGNING_SECRET: secret });
+    await w.ready();
+    const event = sendEvent(w.base, secret);
+    await until(() => w.log() === 'event;', 'the event');
+    expect((await fetch(w.base)).status).toBe(200);
+    const held = fetch(w.base + '/hold');
+    await until(() => w.log() === 'event;hold;', 'the request');
+    expect((await fetch(w.base)).status).toBe(503); // the limit itself still holds
+    expect((await held).status).toBe(200);
+    expect((await event).ok).toBe(true);
+    expect((await fetch(w.base)).status).toBe(200); // the place count is balanced again
+  });
+
+  test('onStop runs although an event stream stays open', async () => {
+    const w = run(`import { appendFileSync } from 'node:fs';
+      export const lifecycle = { onStop() { appendFileSync(Bun.env.LOG, 'stop'); } };
+      export const entries = [{ path: '/', file: 'a', handlers: { GET: () => new Response(new ReadableStream({ start(c) { c.enqueue('a'); } })) } }];`);
+    await w.ready();
+    const stream = await fetch(w.base);
+    w.child.kill('SIGTERM');
+    expect(await w.child.exited).toBe(0);
+    expect(w.log()).toBe('stop');
+    await stream.body?.cancel().catch(() => {});
+  }, 15_000);
 
   test('requests over the limit get 503, platform endpoints do not', async () => {
     const w = run(`export const entries = [
@@ -163,6 +205,41 @@ describe('WebSocket', () => {
     expect(await raw('/ws?deny')).toContain(' 403 ');
   });
 
+  // Written before waitUntil and upgradeWebSocket were part of the context.
+  const ownContext = `import { appendFileSync } from 'node:fs';
+    export const lifecycle = { default: ({ request, params, query, state, runtime }, next) => next({ request: new Request(request), params, query, state, runtime }) };
+    const use = ctx => { ctx.waitUntil(Bun.sleep(1).then(() => appendFileSync(Bun.env.LOG, 'background;')));
+      return ctx.upgradeWebSocket({ message: (s, d) => { s.send(d); } }); };`;
+  for (const [kind, manifest] of [
+    ['function', `export const entries = [{ path: '/ws', file: 'ws', handlers: { GET: use } }];`],
+    ['framework entry', 'export const app = { default: { fetch: (request, env, ctx) => use(ctx) } };'],
+  ]) test(`a ${kind} gets both methods behind an interceptor with its own context`, async () => {
+    const w = run(ownContext + manifest);
+    await w.ready();
+    const c = await open(w.base + '/ws');
+    c.ws.send('x');
+    await until(() => c.messages.length === 1 && w.log() === 'background;', 'the echo and the background work');
+    c.ws.close();
+  });
+
+  test('only GET upgrades', () => {
+    const request = new Request('http://x/', { method: 'HEAD', headers: { upgrade: 'websocket' } });
+    const refused = createHost().upgradeWebSocket(request, {});
+    expect([refused.status, refused.headers.get('allow')]).toEqual([405, 'GET']);
+  });
+
+  test('a message on a connection refused while stopping reaches no handler', () => {
+    const host = createHost();
+    host.closeSockets();
+    const seen: string[] = [];
+    const ws = { data: { handlers: { open: () => seen.push('open'), message: () => seen.push('message'), close: () => seen.push('close') } },
+      close: (code: number) => seen.push(String(code)) } as unknown as Parameters<typeof host.websocket.open>[0];
+    host.websocket.open(ws);
+    host.websocket.message(ws, 'x');
+    host.websocket.close(ws, 1001, '');
+    expect(seen).toEqual(['1001']);
+  });
+
   test('a framework entry upgrades through its third argument', async () => {
     const w = run(`export const app = { default: { fetch: (request, env, ctx) => ctx.upgradeWebSocket({ message: (s, d) => { s.send(d); } }) } };`);
     await w.ready();
@@ -209,6 +286,13 @@ describe.if(process.platform === 'linux')('several processes', () => {
     const w = run(`export const lifecycle = { onStart() { throw new Error('no database'); } };`, { WORKER_PROCESSES: '2' });
     expect(await w.child.exited).toBe(1);
     expect(w.stderr()).toContain('no database');
+  });
+
+  test('an invalid limit is reported once, before any process starts', async () => {
+    const w = run('', { WORKER_PROCESSES: '3', WORKER_MAX_CONCURRENCY: 'many' });
+    expect(await w.child.exited).not.toBe(0);
+    expect(w.stderr().match(/error: WORKER_MAX_CONCURRENCY must be/g)).toHaveLength(1);
+    expect(w.stderr()).not.toContain('Worker process exited');
   });
 
   test('an invalid count ends the container', async () => {

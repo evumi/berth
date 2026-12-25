@@ -58,7 +58,12 @@ export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, 
       const next = async (ctx: FunctionContext = context): Promise<Response> => {
         if (called) throw new Error('next() may only be called once');
         called = true;
-        return response(await terminal(ctx));
+        // An interceptor may build its own context, also one written before these two existed.
+        // upgradeWebSocket stays bound to Bun's own Request, the only one it can upgrade.
+        const complete = typeof ctx.waitUntil === 'function' && typeof ctx.upgradeWebSocket === 'function' ? ctx : {
+          ...ctx, waitUntil: ctx.waitUntil ?? context.waitUntil, upgradeWebSocket: ctx.upgradeWebSocket ?? context.upgradeWebSocket,
+        };
+        return response(await terminal(complete));
       };
       return head(response(await (lifecycle.default ? lifecycle.default(context, next) : next(context))));
     } catch (error) {

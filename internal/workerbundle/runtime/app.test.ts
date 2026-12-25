@@ -30,11 +30,12 @@ describe('Git Worker app mode', () => {
   test('entry shapes', async () => {
     const r = new Request('http://x/');
     const ok = () => new Response('ok');
+    const execution = { waitUntil() {}, passThroughOnException() {}, upgradeWebSocket: () => new Response(null) };
     for (const mod of [{ default: { fetch: ok } }, { default: ok }, { fetch: ok }]) {
-      expect(await (await resolveAppFetch(mod)(r, {}, { waitUntil() {}, passThroughOnException() {} })).text()).toBe('ok');
+      expect(await (await resolveAppFetch(mod)(r, {}, execution)).text()).toBe('ok');
     }
     const self = { name: 'bound', fetch(this: { name: string }) { return new Response(this.name); } };
-    expect(await (await resolveAppFetch({ default: self })(r, {}, { waitUntil() {}, passThroughOnException() {} })).text()).toBe('bound');
+    expect(await (await resolveAppFetch({ default: self })(r, {}, execution)).text()).toBe('bound');
     for (const mod of [{}, { default: {} }, { default: 'x' }]) expect(() => resolveAppFetch(mod)).toThrow('worker entry must export');
   });
 
@@ -69,14 +70,14 @@ describe('Git Worker app mode', () => {
     expect(etag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]+"$/);
     const conditional = (headers: Record<string, string>) =>
       handle(Object.assign(new Request('http://worker.test/favicon.ico', { headers }), { params: {} }) as WorkerRequest);
-    for (const headers of [{ 'if-none-match': etag }, { 'if-none-match': `"other", ${etag.slice(2)}` }, { 'if-none-match': '*' }, { 'if-modified-since': lastModified }]) {
+    for (const headers of [{ 'if-none-match': etag }, { 'if-none-match': `"other", ${etag.slice(2)}` }, { 'if-none-match': '*' }, { 'if-modified-since': lastModified }] as Record<string, string>[]) {
       const res = await conditional(headers);
       expect(res.status).toBe(304);
       expect(await res.text()).toBe('');
       expect(res.headers.get('etag')).toBe(etag);
     }
     // If-None-Match wins over If-Modified-Since.
-    for (const headers of [{ 'if-none-match': '"other"', 'if-modified-since': lastModified }, { 'if-modified-since': 'Thu, 01 Jan 1970 00:00:00 GMT' }]) {
+    for (const headers of [{ 'if-none-match': '"other"', 'if-modified-since': lastModified }, { 'if-modified-since': 'Thu, 01 Jan 1970 00:00:00 GMT' }] as Record<string, string>[]) {
       const res = await conditional(headers);
       expect(res.status).toBe(200);
       expect(await res.text()).toBe('icon');
@@ -159,14 +160,6 @@ describe('Git Worker app mode', () => {
     resolveLater();
     await drain;
     expect(drained).toBe(true);
-  });
-  test('waitUntil works behind an interceptor that builds its own context', async () => {
-    const lifecycle = { default: (ctx: any, next: any) => next({ request: ctx.request, params: ctx.params, query: ctx.query, state: ctx.state, runtime: ctx.runtime }) };
-    const handle = createAppFallback({ default: (_r: Request, _e: unknown, ctx: { waitUntil(p: Promise<unknown>): void }) => {
-      ctx.waitUntil(Promise.resolve());
-      return new Response('ok');
-    } }, null, lifecycle, runtime(), {});
-    expect(await (await handle(req('GET', '/'))).text()).toBe('ok');
   });
   test('draining includes work registered by another background task', async () => {
     let finish!: () => void;

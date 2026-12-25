@@ -42,8 +42,9 @@ type load struct {
 	// ends. Upgraded connections and event streams count only until they are established: they
 	// are mostly idle, and a replica that joins without any would get every other request.
 	active atomic.Int64
-	// failed is when the backend last answered 5xx (Unix nanoseconds). A broken replica answers
-	// fastest, so by open requests alone it would look like the best one.
+	// failed is when the backend last answered 5xx or dropped a connection (Unix nanoseconds, 0
+	// for never). A broken replica fails fastest, so by open requests alone it would look like
+	// the best one.
 	failed atomic.Int64
 }
 
@@ -55,6 +56,7 @@ type pool struct {
 	mu       sync.Mutex
 	timeout  time.Duration // active check timeout (pool.mu)
 	backends []*backend
+	next     int // where lessBusy starts looking, so equally idle backends take turns (pool.mu)
 
 	lastReason string // reason of the latest failure, active or passive (pool.mu)
 	// out links the pool to the outage tracker (set by Apply; nil in unit tests). outOpen is
@@ -145,20 +147,32 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 // turn goes to that one. Below it plain round robin spreads better than chasing small numbers.
 const busyMargin = 2
 
-// failedPause is how long a backend that answered 5xx gets only its own turns.
+// failedPause is how long a backend that failed a request gets only its own turns. A later success
+// does not end it: a half-broken replica answers some requests. The 503 of a Worker at its
+// WORKER_MAX_CONCURRENCY counts too: with several processes one can refuse while the container has
+// few requests open, and it must not attract more. If every backend failed lately, all of them
+// keep their own turns, which is plain round robin.
 const failedPause = 10 * time.Second
 
 // lessBusy returns the backend that takes picked's turn. Only backends of the same weight are
 // compared: the weights split traffic between versions (canary). Versions with equal weights
 // cannot be told apart here, so load does shift an even split.
+// The caller holds p.mu.
 func (p *pool) lessBusy(now time.Time, picked *backend, ok func(*backend) bool) *backend {
 	best, least := picked, picked.load.active.Load()-busyMargin
-	for _, b := range p.backends {
+	nowNS, start := now.UnixNano(), p.next
+	for i := range p.backends {
+		at := (start + i) % len(p.backends)
+		b := p.backends[at]
 		if b == picked || b.weight != picked.weight || !ok(b) {
 			continue
 		}
-		if n := b.load.active.Load(); n <= least && now.UnixNano()-b.load.failed.Load() >= int64(failedPause) {
-			best, least = b, n-1
+		// A clock that went back must not extend the pause.
+		if last := b.load.failed.Load(); last != 0 && nowNS >= last && nowNS-last < int64(failedPause) {
+			continue
+		}
+		if n := b.load.active.Load(); n <= least {
+			best, least, p.next = b, n-1, at+1
 		}
 	}
 	return best
@@ -368,6 +382,11 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		b.load.active.Add(-1)
 		lastErr = err
 		if !isDialError(err) {
+			// The backend accepted the connection and dropped it. Not its fault: a client that
+			// left, and a keep-alive connection that ended as it was reused.
+			if req.Context().Err() == nil && !isServerClosedIdleError(err) {
+				b.load.failed.Store(t.now().UnixNano())
+			}
 			// Not evidence either way for an outage: on a lossy link a connection is made
 			// now and then and the request still dies on it.
 			return nil, err
