@@ -22,6 +22,10 @@ type backend struct {
 	addr         string // host:port
 	weight       int
 
+	// active counts the requests this edge has open on the backend, a streamed body and an
+	// upgraded connection included. Shared by the pools that replace each other (inherit).
+	active *atomic.Int64
+
 	cur       int       // smooth weighted round robin state (pool.mu)
 	downUntil time.Time // passive: a dial failed (pool.mu)
 	unhealthy bool      // out of the pool: HealthFailures active checks failed in a row (pool.mu)
@@ -63,7 +67,14 @@ func healthTimeout(seconds int32) time.Duration {
 	return min(time.Duration(seconds)*time.Second, maxHealthTimeout)
 }
 
-func newPool(bs []*backend, healthPath string) *pool { return &pool{backends: bs, health: healthPath} }
+func newPool(bs []*backend, healthPath string) *pool {
+	for _, b := range bs {
+		if b.active == nil {
+			b.active = new(atomic.Int64)
+		}
+	}
+	return &pool{backends: bs, health: healthPath}
+}
 
 // same reports whether the pool already has exactly these backends, so Apply keeps its
 // health state across tables.
@@ -100,10 +111,13 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 				best = b
 			}
 		}
-		if best != nil {
-			best.cur -= total
+		if best == nil {
+			return nil
 		}
-		return best
+		// The turn is spent even when a less busy backend takes the request: a backend that was
+		// slow for a while must not get all the turns it missed at once.
+		best.cur -= total
+		return p.lessBusy(best, func(b *backend) bool { return !skip[b] && ok(b) })
 	}
 	healthy := func(b *backend) bool { return !b.unhealthy && !now.Before(b.downUntil) }
 	// failOpen: a backend taken out only because its checks timed out. A slow answer is a busy
@@ -115,6 +129,25 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 		return b
 	}
 	return p.pickPrimaryLocked(choose, failOpen, geo)
+}
+
+// busyMargin is how many more open requests than the least busy backend one may have before its
+// turn goes to that one. Below it plain round robin spreads better than chasing small numbers.
+const busyMargin = 2
+
+// lessBusy returns the backend that takes picked's turn. Only backends of the same weight are
+// compared: the weights split traffic between versions (canary), which load must not change.
+func (p *pool) lessBusy(picked *backend, ok func(*backend) bool) *backend {
+	best, least := picked, picked.active.Load()-busyMargin
+	for _, b := range p.backends {
+		if b == picked || b.weight != picked.weight || !ok(b) {
+			continue
+		}
+		if n := b.active.Load(); n <= least {
+			best, least = b, n-1
+		}
+	}
+	return best
 }
 
 // pickPrimaryLocked is the pick among backends that pass ok, in geo order.
@@ -165,18 +198,20 @@ func (p *pool) setTimeout(d time.Duration) {
 // pool, and a backend that was failing must not take traffic again just because another one
 // joined. New backends start in the pool (the deployment checked them) and are checked first.
 func (p *pool) inherit(old *pool) {
-	if p.health != old.health || p.host != old.host {
-		return
-	}
+	sameCheck := p.health == old.health && p.host == old.host
 	old.mu.Lock()
 	defer old.mu.Unlock()
 	for _, b := range p.backends {
 		for _, o := range old.backends {
-			if o.addr == b.addr {
+			if o.addr != b.addr {
+				continue
+			}
+			b.active = o.active // its requests stay open across the change
+			if sameCheck {
 				b.unhealthy, b.fails, b.downUntil = o.unhealthy, o.fails, o.downUntil
 				b.streak, b.reason, b.slow = o.streak, o.reason, o.slow
-				break
 			}
+			break
 		}
 	}
 }
@@ -301,12 +336,15 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		out.URL.Scheme = "http"
 		out.URL.Host = b.addr
+		b.active.Add(1)
 		resp, err := t.base.RoundTrip(out)
 		if err == nil {
+			resp.Body = countBody(resp.Body, b.active)
 			timing.record(b.node, t.now().Sub(start))
 			p.reached(t.now())
 			return resp, nil
 		}
+		b.active.Add(-1)
 		lastErr = err
 		if !isDialError(err) {
 			// Not evidence either way for an outage: on a lossy link a connection is made
@@ -326,6 +364,30 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		lastErr = errNoBackend
 	}
 	return nil, lastErr
+}
+
+// countBody ends the backend's open request when the body is closed, which ReverseProxy always
+// does. An upgraded connection's body must stay writable.
+func countBody(body io.ReadCloser, active *atomic.Int64) io.ReadCloser {
+	c := &countedBody{ReadCloser: body, active: active}
+	if w, ok := body.(io.Writer); ok {
+		return struct {
+			*countedBody
+			io.Writer
+		}{c, w}
+	}
+	return c
+}
+
+type countedBody struct {
+	io.ReadCloser
+	active *atomic.Int64
+	once   sync.Once
+}
+
+func (c *countedBody) Close() error {
+	c.once.Do(func() { c.active.Add(-1) })
+	return c.ReadCloser.Close()
 }
 
 // reached ends an open outage: a backend answered a proxied request.
