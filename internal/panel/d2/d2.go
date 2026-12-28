@@ -299,13 +299,26 @@ func (m *Manager) Disable(ctx context.Context, orgID, projectID string) error {
 	if err != nil {
 		return err
 	}
-	for _, l := range linksForDisable {
-		s, err := os.Service(ctx, l.ServiceID)
+	if len(linksForDisable) > 0 {
+		svcs, err := os.Services(ctx, projectID)
 		if err != nil {
 			return err
 		}
-		if s.Source.Type == core.SourceWorker {
-			return core.ErrConflict
+		byID := make(map[string]*core.Service, len(svcs))
+		for i := range svcs {
+			byID[svcs[i].ID] = &svcs[i]
+		}
+		for _, l := range linksForDisable {
+			s := byID[l.ServiceID]
+			if s == nil {
+				s, err = os.Service(ctx, l.ServiceID)
+				if err != nil {
+					return err
+				}
+			}
+			if s.Source.Type == core.SourceWorker {
+				return core.ErrConflict
+			}
 		}
 	}
 	if m.Teardown == nil {
@@ -573,15 +586,28 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, svc *core.Service
 	if err != nil {
 		return nil, err
 	}
-	for _, l := range links {
-		t, err := os.Service(ctx, l.ServiceID)
-		if errors.Is(err, core.ErrNotFound) {
-			continue
-		}
+	if len(links) > 0 {
+		svcs, err := os.Services(ctx, svc.ProjectID)
 		if err != nil {
 			return nil, err
 		}
-		v.Bindings = append(v.Bindings, Binding{ServiceID: t.ID, Name: t.Name, Locked: svc.OwnerServiceID == t.ID || t.Source.Type == core.SourceWorker})
+		byID := make(map[string]*core.Service, len(svcs))
+		for i := range svcs {
+			byID[svcs[i].ID] = &svcs[i]
+		}
+		for _, l := range links {
+			t := byID[l.ServiceID]
+			if t == nil {
+				t, err = os.Service(ctx, l.ServiceID)
+				if errors.Is(err, core.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+			v.Bindings = append(v.Bindings, Binding{ServiceID: t.ID, Name: t.Name, Locked: svc.OwnerServiceID == t.ID || t.Source.Type == core.SourceWorker})
+		}
 	}
 	sort.Slice(v.Bindings, func(i, j int) bool {
 		if v.Bindings[i].Name != v.Bindings[j].Name {

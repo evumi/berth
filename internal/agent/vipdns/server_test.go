@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -392,7 +393,7 @@ func TestForwardSlotsPerNetwork(t *testing.T) {
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	up := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
-		if r.Question[0].Name == "slow." {
+		if strings.HasPrefix(r.Question[0].Name, "slow") {
 			started <- struct{}{}
 			<-release
 		}
@@ -422,8 +423,8 @@ func TestForwardSlotsPerNetwork(t *testing.T) {
 		}
 		return r
 	}
-	for range 2 {
-		go ask(srvA, "slow.")
+	for i := range 2 {
+		go ask(srvA, "slow"+strconv.Itoa(i)+".")
 	}
 	for range 2 {
 		select {

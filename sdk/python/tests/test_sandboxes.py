@@ -187,136 +187,202 @@ class SandboxClientTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, "bad_request")
 
         self.srv.next_error = (429, {"error": {"code": "rate_limited", "message": "slow down"}}, {"Retry-After": "4"})
+        no_retry = SandboxClient(base_url=self.srv.url, org_id="org_1", token=TOKEN, max_retries=0)
         with self.assertRaises(BerthSandboxError) as cm:
-            c.list()
+            no_retry.list()
+        no_retry.close()
         self.assertEqual((cm.exception.code, cm.exception.status, cm.exception.retry_after), ("rate_limited", 429, 4.0))
         self.assertNotIn(TOKEN, str(cm.exception))
+
+        # Idempotent GET retries transient 503 and succeeds; POST does not retry.
+        self.srv.next_error = (503, {"error": {"code": "unavailable", "message": "retry me"}}, {})
+        with SandboxClient(base_url=self.srv.url, org_id="org_1", token=TOKEN, retry_base_delay=0.001) as rc:
+            items = rc.list()
+            self.assertEqual(len(items), 1)
+            self.srv.next_error = (503, {"error": {"code": "unavailable", "message": "no post retry"}}, {})
+            with self.assertRaises(BerthSandboxError) as pcm:
+                rc.create(template="python")
+            self.assertEqual(pcm.exception.status, 503)
 
         empty = SandboxClient(base_url="", org_id="", token="")
         with self.assertRaises(BerthSandboxError) as cm:
             empty.templates()
         self.assertEqual(cm.exception.code, "missing_env")
+        c.close()
 
 
-class _FakeResponse:
-    def __init__(self, body, status=200):
+class _FakeHTTPResp:
+    def __init__(self, body, status=200, headers=None):
         self.status = status
-        self.headers = {"Content-Type": "application/json"}
-        self._raw = json.dumps(body).encode("utf-8")
+        self._headers = {"Content-Type": "application/json", **(headers or {})}
+        self._raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.will_close = False
 
-    def read(self):
-        return self._raw
+    def getheader(self, name, default=None):
+        for k, v in self._headers.items():
+            if k.lower() == name.lower():
+                return v
+        return default
 
-    def __enter__(self):
-        return self
+    def read(self, n=-1):
+        if n is None or n < 0:
+            out, self._raw = self._raw, b""
+            return out
+        out, self._raw = self._raw[:n], self._raw[n:]
+        return out
 
-    def __exit__(self, *args):
-        return False
+
+class _FakeConn:
+    def __init__(self, host, port, timeout=None, context=None, *, handler):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.sock = mock.Mock()
+        self._handler = handler
+        self._resp = None
+
+    def request(self, method, target, body=None, headers=None):
+        self._resp = self._handler(method, f"https://{self.host}{target}", self.timeout, body, headers or {})
+
+    def getresponse(self):
+        return self._resp
+
+    def close(self):
+        self.sock = None
 
 
 class SandboxClientUnitTest(unittest.TestCase):
     def test_body_cut_short_is_a_network_error(self):
-        class Cut(_FakeResponse):
-            def read(self):
+        class Cut(_FakeHTTPResp):
+            def read(self, n=-1):
                 raise http.client.IncompleteRead(b"{", 10)
 
-        data = SandboxDataClient("https://sbx.example", TOKEN)
-        panel = SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN)
-        with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=None: Cut({})):
-            for call in (
-                lambda: panel.get("sbx_1"),
-                lambda: data.download_file_stream("/a"),
-                lambda: data.upload_file_stream("/a", b"x"),
-            ):
-                with self.assertRaises(BerthSandboxError) as caught:
-                    call()
-                self.assertEqual(caught.exception.code, "network")
+        def handler(method, url, timeout, body, headers):
+            return Cut({})
+
+        with mock.patch("http.client.HTTPSConnection", side_effect=lambda h, p, timeout=None, context=None: _FakeConn(h, p, timeout, context, handler=handler)):
+            with SandboxDataClient("https://sbx.example", TOKEN, max_retries=0) as data, SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN, max_retries=0) as panel:
+                for call in (
+                    lambda: panel.get("sbx_1"),
+                    lambda: data.download_file_stream("/a"),
+                    lambda: data.upload_file_stream("/a", b"x"),
+                ):
+                    with self.assertRaises(BerthSandboxError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, "network")
 
     def test_timeouts_for_exec_create_and_snapshot(self):
         calls = []
 
-        def fake_urlopen(req, timeout=None):
-            calls.append((req.get_method(), req.full_url, timeout, json.loads(req.data.decode("utf-8")) if req.data else None))
-            return _FakeResponse({"id": "sbx_1", "status": "running", "exit_code": 0})
+        def handler(method, url, timeout, body, headers):
+            calls.append((method, url, timeout, json.loads(body.decode("utf-8")) if body else None))
+            return _FakeHTTPResp({"id": "sbx_1", "status": "running", "exit_code": 0})
 
-        c = SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN)
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            c.get("sbx_1")
-            self.assertEqual(calls[-1][2], 90.0)
+        with mock.patch("http.client.HTTPSConnection", side_effect=lambda h, p, timeout=None, context=None: _FakeConn(h, p, timeout, context, handler=handler)):
+            with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN) as c:
+                c.get("sbx_1")
+                self.assertEqual(calls[-1][2], 90.0)
 
-            c.exec("sbx_1", cmd="echo hi")
-            self.assertEqual(calls[-1][2], 90.0)
+                c.exec("sbx_1", cmd="echo hi")
+                self.assertEqual(calls[-1][2], 90.0)
 
-            c.exec("sbx_1", cmd="echo hi", timeout_ms=5_000)
-            self.assertEqual(calls[-1][2], 90.0)
+                c.exec("sbx_1", cmd="echo hi", timeout_ms=5_000)
+                self.assertEqual(calls[-1][2], 90.0)
 
-            c.exec("sbx_1", cmd="sleep 200", timeout_ms=300_000)
-            self.assertEqual(calls[-1][2], 330.0)
+                c.exec("sbx_1", cmd="sleep 200", timeout_ms=300_000)
+                self.assertEqual(calls[-1][2], 330.0)
 
-            c.exec("sbx_1", cmd="sleep 600", timeout_ms=600_000)
-            self.assertEqual(calls[-1][2], 630.0)
+                c.exec("sbx_1", cmd="sleep 600", timeout_ms=600_000)
+                self.assertEqual(calls[-1][2], 630.0)
 
-            c.exec("sbx_1", cmd="sleep 900", timeout_ms=900_000)
-            self.assertEqual(calls[-1][2], 630.0)
+                c.exec("sbx_1", cmd="sleep 900", timeout_ms=900_000)
+                self.assertEqual(calls[-1][2], 630.0)
 
-            c.exec("sbx_1", cmd="echo hi", timeout_ms=600_000, timeout=15.0)
-            self.assertEqual(calls[-1][2], 15.0)
+                c.exec("sbx_1", cmd="echo hi", timeout_ms=600_000, timeout=15.0)
+                self.assertEqual(calls[-1][2], 15.0)
 
-            c.create(template="python")
-            self.assertEqual(calls[-1][2], 330.0)
+                c.create(template="python")
+                self.assertEqual(calls[-1][2], 330.0)
 
-            c.create(template="python", timeout=45.0)
-            self.assertEqual(calls[-1][2], 45.0)
+                c.create(template="python", timeout=45.0)
+                self.assertEqual(calls[-1][2], 45.0)
 
-            c.create_snapshot("sbx_1", "cp1")
-            self.assertEqual(calls[-1][2], 330.0)
+                c.create_snapshot("sbx_1", "cp1")
+                self.assertEqual(calls[-1][2], 330.0)
 
-            c.create_snapshot("sbx_1", "cp1", timeout=60.0)
-            self.assertEqual(calls[-1][2], 60.0)
+                c.create_snapshot("sbx_1", "cp1", timeout=60.0)
+                self.assertEqual(calls[-1][2], 60.0)
 
-        long_client = SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN, timeout=500.0)
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            long_client.create(template="python")
-            self.assertEqual(calls[-1][2], 500.0)
-            long_client.exec("sbx_1", cmd="sleep 600", timeout_ms=600_000)
-            self.assertEqual(calls[-1][2], 630.0)
+            with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN, timeout=500.0) as long_client:
+                long_client.create(template="python")
+                self.assertEqual(calls[-1][2], 500.0)
+                long_client.exec("sbx_1", cmd="sleep 600", timeout_ms=600_000)
+                self.assertEqual(calls[-1][2], 630.0)
 
     def test_kill_reason_trim_and_positive_query_params(self):
         calls = []
 
-        def fake_urlopen(req, timeout=None):
-            calls.append((req.get_method(), req.full_url, json.loads(req.data.decode("utf-8")) if req.data else None))
-            return _FakeResponse({"id": "sbx_1", "status": "stopped", "items": [], "entries": []})
+        def handler(method, url, timeout, body, headers):
+            calls.append((method, url, json.loads(body.decode("utf-8")) if body else None))
+            return _FakeHTTPResp({"id": "sbx_1", "status": "stopped", "items": [], "entries": []})
 
-        c = SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN)
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            c.kill("sbx_1")
-            self.assertEqual(calls[-1], ("POST", "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/kill", {}))
+        with mock.patch("http.client.HTTPSConnection", side_effect=lambda h, p, timeout=None, context=None: _FakeConn(h, p, timeout, context, handler=handler)):
+            with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN) as c:
+                c.kill("sbx_1")
+                self.assertEqual(calls[-1], ("POST", "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/kill", {}))
 
-            c.kill("  sbx_1  ", "  oom loop  ")
-            self.assertEqual(
-                calls[-1],
-                ("POST", "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/kill", {"reason": "oom loop"}),
-            )
+                c.kill("  sbx_1  ", "  oom loop  ")
+                self.assertEqual(
+                    calls[-1],
+                    ("POST", "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/kill", {"reason": "oom loop"}),
+                )
 
-            c.kill("sbx_1", reason="manual stop")
-            self.assertEqual(calls[-1][2], {"reason": "manual stop"})
+                c.kill("sbx_1", reason="manual stop")
+                self.assertEqual(calls[-1][2], {"reason": "manual stop"})
 
-            c.kill("sbx_1", "   ")
-            self.assertEqual(calls[-1][2], {})
+                c.kill("sbx_1", "   ")
+                self.assertEqual(calls[-1][2], {})
 
-            c.list(limit=0)
-            self.assertEqual(calls[-1][1], "https://panel.example/api/v1/orgs/org_1/sandboxes")
+                c.list(limit=0)
+                self.assertEqual(calls[-1][1], "https://panel.example/api/v1/orgs/org_1/sandboxes")
 
-            c.list_files("  sbx_1  ", "  /home/user  ", depth=0)
-            self.assertEqual(
-                calls[-1][1],
-                "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/files?list=1&path=%2Fhome%2Fuser",
-            )
+                c.list_files("  sbx_1  ", "  /home/user  ", depth=0)
+                self.assertEqual(
+                    calls[-1][1],
+                    "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/files?list=1&path=%2Fhome%2Fuser",
+                )
 
-        with self.assertRaises(BerthSandboxError) as cm:
-            c.kill("   ")
-        self.assertEqual(cm.exception.code, "bad_request")
+                with self.assertRaises(BerthSandboxError) as cm:
+                    c.kill("   ")
+                self.assertEqual(cm.exception.code, "bad_request")
+
+    def test_keepalive_pool_reuse_and_stale_socket_retry(self):
+        created = []
+        fail_reused_once = [True]
+
+        class _ReuseConn(_FakeConn):
+            def request(self, method, target, body=None, headers=None):
+                if self is created[0] and fail_reused_once[0] and len(created) == 1 and getattr(self, "_used", False):
+                    fail_reused_once[0] = False
+                    raise http.client.RemoteDisconnected("stale keep-alive socket")
+                self._used = True
+                super().request(method, target, body=body, headers=headers)
+
+        def make_conn(h, p, timeout=None, context=None):
+            c = _ReuseConn(h, p, timeout, context, handler=lambda *a: _FakeHTTPResp({"items": []}))
+            created.append(c)
+            return c
+
+        with mock.patch("http.client.HTTPSConnection", side_effect=make_conn):
+            with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN) as c:
+                c.list()
+                self.assertEqual(len(created), 1)
+                # Second call reuses conn 0, hits RemoteDisconnected once, retries on fresh conn 1!
+                c.list()
+                self.assertEqual(len(created), 2)
+                # Third call reuses warm conn 1 without creating conn 2!
+                c.list()
+                self.assertEqual(len(created), 2)
 
 
 if __name__ == "__main__":

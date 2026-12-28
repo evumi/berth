@@ -79,8 +79,8 @@ func TestDiskBrEvictsColdEntriesForHotEntry(t *testing.T) {
 	// Fill the 256 KiB disk-br budget with the two cold entries.
 	st.attachBr(cold1, bytes.Repeat([]byte("1"), brSize))
 	st.attachBr(cold2, bytes.Repeat([]byte("2"), brSize))
-	if st.diskBrCost != 2*brSize {
-		t.Fatalf("diskBrCost = %d, want %d", st.diskBrCost, 2*brSize)
+	if st.diskBrCost.Load() != 2*brSize {
+		t.Fatalf("diskBrCost = %d, want %d", st.diskBrCost.Load(), 2*brSize)
 	}
 	// Now attach a br copy for the newest/hot entry: cold1's br copy must be evicted so hot gets one.
 	st.attachBr(hot, bytes.Repeat([]byte("3"), brSize))
@@ -93,8 +93,8 @@ func TestDiskBrEvictsColdEntriesForHotEntry(t *testing.T) {
 	if cold2.brBytes() != brSize {
 		t.Fatalf("cold2 br should remain: bytes=%d", cold2.brBytes())
 	}
-	if st.diskBrCost != 2*brSize || st.diskBrCost > st.memLimit/4 {
-		t.Fatalf("diskBrCost = %d, budget = %d", st.diskBrCost, st.memLimit/4)
+	if st.diskBrCost.Load() != 2*brSize || st.diskBrCost.Load() > st.memLimitAtomic.Load()/4 {
+		t.Fatalf("diskBrCost = %d, budget = %d", st.diskBrCost.Load(), st.memLimitAtomic.Load()/4)
 	}
 
 	// An entry whose br copy exceeds the current disk-br budget must not be permanently bricked:
@@ -117,8 +117,8 @@ func TestDiskBrEvictsColdEntriesForHotEntry(t *testing.T) {
 		t.Fatalf("after raising memLimit, tiny failed to attach br: bytes=%d", tiny.brBytes())
 	}
 	st.purgeAll()
-	if st.memCost != 0 || st.brBytes != 0 || st.diskBrCost != 0 || st.diskBytes != 0 {
-		t.Fatalf("accounting leak after purge: memCost=%d brBytes=%d diskBrCost=%d diskBytes=%d", st.memCost, st.brBytes, st.diskBrCost, st.diskBytes)
+	if st.memCost.Load() != 0 || st.brBytes.Load() != 0 || st.diskBrCost.Load() != 0 || st.diskBytes.Load() != 0 {
+		t.Fatalf("accounting leak after purge: memCost=%d brBytes=%d diskBrCost=%d diskBytes=%d", st.memCost.Load(), st.brBytes.Load(), st.diskBrCost.Load(), st.diskBytes.Load())
 	}
 }
 

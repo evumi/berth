@@ -48,45 +48,47 @@ export const Route = createFileRoute('/o/$org/projects/$project/new')({
 
 type SourceKind = 'git' | 'image' | 'template'
 
-const defaults = {
-  sourceType: 'git' as SourceKind,
-  staticConfig: defaultStaticForm(),
-  // 'github': a repository of the org's GitHub App installations or Git connections (push deploys);
-  // 'url': any public https repository (manual deploys).
-  gitMode: 'github' as 'github' | 'url',
-  // The picked repository: of the GitHub App ('github') or of a Git connection (its id).
-  // '' follows the default (GitHub, else the first connection).
-  repoSource: '',
-  repoId: 0,
-  repoFullName: '',
-  repoCloneUrl: '',
-  repoCanAdmin: true,
-  repoUrl: '',
-  branch: 'main',
-  image: '',
-  // The saved registry credential that pulls the image ('' none); owners only.
-  registryCredential: '',
-  name: '',
-  nameTouched: false,
-  domain: '',
-  port: '3000',
-  replicas: '1',
-  strategy: 'bluegreen' as Strategy,
-  canaryPercent: '10',
-  healthPath: '',
-  kind: 'http' as ServiceKind,
-  grpcService: '',
-  healthCommand: [] as string[],
-  cpu: '1',
-  cpuRequest: '0',
-  memoryMb: '512',
-  command: [] as string[],
-  stateful: false,
-  public: true,
-  subdir: '',
-  dockerfilePath: '',
+function createDefaults() {
+  return {
+    sourceType: 'git' as SourceKind,
+    staticConfig: defaultStaticForm(),
+    // 'github': a repository of the org's GitHub App installations or Git connections (push deploys);
+    // 'url': any public https repository (manual deploys).
+    gitMode: 'github' as 'github' | 'url',
+    // The picked repository: of the GitHub App ('github') or of a Git connection (its id).
+    // '' follows the default (GitHub, else the first connection).
+    repoSource: '',
+    repoId: 0,
+    repoFullName: '',
+    repoCloneUrl: '',
+    repoCanAdmin: true,
+    repoUrl: '',
+    branch: 'main',
+    image: '',
+    // The saved registry credential that pulls the image ('' none); owners only.
+    registryCredential: '',
+    name: '',
+    nameTouched: false,
+    domain: '',
+    port: '3000',
+    replicas: '1',
+    strategy: 'bluegreen' as Strategy,
+    canaryPercent: '10',
+    healthPath: '',
+    kind: 'http' as ServiceKind,
+    grpcService: '',
+    healthCommand: [] as string[],
+    cpu: '1',
+    cpuRequest: '0',
+    memoryMb: '512',
+    command: [] as string[],
+    stateful: false,
+    public: true,
+    subdir: '',
+    dockerfilePath: '',
+  }
 }
-type Values = typeof defaults
+type Values = ReturnType<typeof createDefaults>
 
 // Ports of well-known images, so "just paste an image" works without opening advanced settings.
 const knownPorts: [RegExp, number][] = [
@@ -142,7 +144,7 @@ function Wizard() {
   const existingWorker = services.data?.items.find((service) => service.source.type === 'worker')
 
   const form = useForm({
-    defaultValues: defaults,
+    defaultValues: React.useMemo(createDefaults, []),
     onSubmitMeta: { deploy: true },
     onSubmit: async ({ value, meta }) => {
       setSubmitError(null)

@@ -15,23 +15,29 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/cli/catalog"
 )
 
 type staticSiteState struct {
-	Org         string `json:"org"`
-	Project     string `json:"project"`
-	Service     string `json:"service"`
-	Environment string `json:"environment"`
-	URL         string `json:"url"`
-	LastID      string `json:"last_deployment_id"`
-	LastSHA     string `json:"last_sha256"`
-	PendingID   string `json:"pending_deployment_id,omitempty"`
-	Input       string `json:"input,omitempty"`
+	Org         string            `json:"org"`
+	Project     string            `json:"project"`
+	Service     string            `json:"service"`
+	Environment string            `json:"environment"`
+	URL         string            `json:"url"`
+	LastID      string            `json:"last_deployment_id"`
+	LastSHA     string            `json:"last_sha256"`
+	PendingID   string            `json:"pending_deployment_id,omitempty"`
+	Input       string            `json:"input,omitempty"`
+	FileHashes  map[string]string `json:"file_hashes,omitempty"`
+	nextHashes  map[string]string
 }
 
-const stateName = ".berth/site.json"
+const (
+	stateName     = ".berth/site.json"
+	maxStateBytes = 4 << 20
+)
 
 func readStaticState(root *os.Root) (staticSiteState, error) {
 	var state staticSiteState
@@ -52,7 +58,7 @@ func readStaticState(root *os.Root) (staticSiteState, error) {
 	if err != nil {
 		return state, err
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > 64<<10 {
+	if !fi.Mode().IsRegular() || fi.Size() > maxStateBytes {
 		return state, errors.New("invalid .berth/site.json file")
 	}
 	f, err := root.Open(stateName)
@@ -63,11 +69,11 @@ func readStaticState(root *os.Root) (staticSiteState, error) {
 	if !sameStaticFile(f, fi) {
 		return state, errors.New(".berth/site.json changed or is a hardlink")
 	}
-	b, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
+	b, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	if err != nil {
 		return state, err
 	}
-	if len(b) > 64<<10 || json.Unmarshal(b, &state) != nil || state.Input != "" && (!filepath.IsLocal(state.Input) || isReservedStaticPath(filepath.ToSlash(state.Input))) {
+	if len(b) > maxStateBytes || json.Unmarshal(b, &state) != nil || state.Input != "" && (!filepath.IsLocal(state.Input) || isReservedStaticPath(filepath.ToSlash(state.Input))) {
 		return state, errors.New("invalid .berth/site.json")
 	}
 	return state, nil
@@ -167,13 +173,14 @@ func staticBinding(path string) (*os.Root, staticSiteState, string, error) {
 }
 
 func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+	link := readProjectLink()
 	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
 		fmt.Fprintln(errOut, "Usage: berth publish [file-or-dir] [flags]\nPublishes a directory, .zip, .tar.gz or file. Reuses .berth/site.json on later runs.")
 		fs.PrintDefaults()
 	}
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL")
+	panel := fs.String("panel", envOrDefault("BERTH_PANEL", link.Panel), "Panel origin URL")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	org := fs.String("org", os.Getenv("BERTH_ORG"), catalog.IDUsage("org"))
 	project := fs.String("project", os.Getenv("BERTH_PROJECT"), catalog.IDUsage("project"))
@@ -242,12 +249,17 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		return err
 	}
 	defer root.Close()
+	// Precedence: Flags > BERTH_* env > .berth/project.json > saved binding (.berth/site.json).
+	if *org == "" {
+		*org = link.Org
+	}
 	if *org == "" {
 		*org = state.Org
 	}
 	if *org == "" {
 		return errors.New("--org is required (or set BERTH_ORG)")
 	}
+	sameLinkOrg := link.Org == "" || link.Org == *org
 	sameOrg := state.Org == *org
 	// An explicit create target takes precedence over both a saved binding
 	// and BERTH_SERVICE. A service ID and a new site name are ambiguous.
@@ -260,15 +272,30 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	if createSite {
 		*service = ""
 	}
-	if *project == "" && sameOrg && (*service == "" || state.Service == *service) {
-		*project = state.Project
+	if *project == "" {
+		if link.Project != "" && sameLinkOrg && (*service == "" || link.Service == "" || link.Service == *service) {
+			*project = link.Project
+		} else if sameOrg && (*service == "" || state.Service == *service) {
+			*project = state.Project
+		}
 	}
-	if !createSite && *service == "" && sameOrg && *project == state.Project {
-		*service = state.Service
+	if !createSite && *service == "" {
+		if link.Service != "" && sameLinkOrg && (*project == "" || link.Project == "" || link.Project == *project) {
+			*service = link.Service
+		} else if sameOrg && *project == state.Project {
+			*service = state.Service
+		}
 	}
 	sameService := sameOrg && *service != "" && state.Service == *service
-	if *env == "" && sameService {
-		*env = state.Environment
+	if *env == "" {
+		linkEnvMatches := link.Environment != "" && sameLinkOrg &&
+			((*service != "" && ((link.Service != "" && *service == link.Service) || (link.Service == "" && link.Project != "" && *project == link.Project))) ||
+				(*service == "" && link.Project != "" && *project == link.Project))
+		if linkEnvMatches {
+			*env = link.Environment
+		} else if sameService {
+			*env = state.Environment
+		}
 	}
 	for key, value := range map[string]string{"org": *org, "project": *project, "service": *service, "env": *env} {
 		if value != "" && catalog.ValidID(value) != nil {
@@ -319,82 +346,157 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		// An explicit empty base requires no live deployment, including on first bind.
 		q.Set("base_deployment_id", base)
 	}
-	input, err := openStaticInput(ctx, source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
 	h := transport()
-	if *service == "" {
-		if *name == "" {
-			*name = siteName(source)
+	var (
+		b          []byte
+		nextHashes map[string]string
+		patched    bool
+	)
+	// Automatic SHA-256 delta-patch fast path: when republishing a directory to an existing
+	// bound site with a confirmed LastID and cached file hashes, send a compact PATCH instead
+	// of re-archiving and uploading unchanged files.
+	if *service != "" && sameTarget && !*force && base != "" && base == state.LastID && len(state.FileHashes) > 0 {
+		plan, useDelta, deltaErr := buildStaticDeltaPlan(ctx, source, state.FileHashes)
+		if deltaErr != nil {
+			return deltaErr
 		}
-		create, _ := catalog.Lookup("service create")
-		createArgs := catalog.Args{"org": *org, "project": *project, "name": *name, "kind": "static"}
-		// The panel chooses analytics defaults on creation. The upload still
-		// starts the requested lifetime from the server's publication time.
-		if *ttl != "" && *ttl != "0" {
-			createArgs["static-ttl"] = *ttl
-		}
-		if explicit["auto-evumi"] {
-			createArgs["auto-evumi"] = *autoEvumi
-			q.Del("auto_evumi")
-		}
-		// Inference is a creation default. A subsequent deploy-only upload must
-		// never change a site's settings or require additional scopes.
-		if kind := inferArtifactKind(input.singlePath); kind != "" && !explicit["artifact-kind"] {
-			createArgs["static-artifact-kind"] = kind
-			if !explicit["auto-viewer"] {
-				createArgs["static-auto-viewer"] = true
+		if useDelta {
+			patchBody := map[string]any{
+				"base_deployment_id": base,
+				"source":             "cli",
 			}
-		}
-		for _, key := range []string{"artifact-kind", "title", "description", "tags"} {
-			if explicit[key] {
-				createArgs["static-"+key] = fs.Lookup(key).Value.String()
-				q.Del(strings.ReplaceAll(key, "-", "_"))
+			if *env != "" {
+				patchBody["environment_id"] = *env
 			}
-		}
-		req, err := create.Build(createArgs)
-		if err != nil {
-			return err
-		}
-		b, err := callRaw(ctx, s, origin, h, req.Method, req.URL(), req.Body)
-		if err != nil {
-			return err
-		}
-		var created struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(b, &created) != nil || catalog.ValidID(created.ID) != nil {
-			return errors.New("API returned a service without an ID")
-		}
-		*service = created.ID
-		fmt.Fprintf(errOut, "Created static site %s.\n", *service)
-		state = staticSiteState{Org: *org, Project: *project, Service: *service, Environment: *env, Input: state.Input}
-		if err := state.save(root); err != nil {
-			return fmt.Errorf("created %s, could not save .berth/site.json: %w", *service, err)
+			if msg != "" {
+				patchBody["message"] = msg
+			}
+			if *ttl != "" {
+				if seconds, err := catalog.StaticTTL(*ttl); err == nil {
+					patchBody["ttl_seconds"] = seconds
+				}
+			}
+			fs.Visit(func(f *flag.Flag) {
+				switch f.Name {
+				case "spa":
+					patchBody["spa_fallback"] = f.Value.String() == "true"
+				case "clean-urls", "auto-viewer", "auto-evumi", "directory-listing":
+					patchBody[strings.ReplaceAll(f.Name, "-", "_")] = f.Value.String() == "true"
+				case "artifact-kind", "title", "description":
+					patchBody[strings.ReplaceAll(f.Name, "-", "_")] = f.Value.String()
+				case "tags":
+					var tags []string
+					for part := range strings.SplitSeq(f.Value.String(), ",") {
+						if t := strings.TrimSpace(part); t != "" {
+							tags = append(tags, t)
+						}
+					}
+					patchBody["tags"] = tags
+				}
+			})
+			if len(plan.upsert) > 0 {
+				patchBody["upsert"] = plan.upsert
+			}
+			if len(plan.deletes) > 0 {
+				patchBody["delete"] = plan.deletes
+			}
+			encoded, merr := json.Marshal(patchBody)
+			if merr == nil && len(encoded) <= staticPatchLimit {
+				fmt.Fprintf(errOut, "Patching %s (%d changed, %d deleted, %d unchanged skipped)…\n", *service, len(plan.upsert), len(plan.deletes), plan.unchanged)
+				ph := *h
+				ph.Timeout = 10 * time.Minute
+				pb, perr := callRaw(ctx, s, origin, &ph, http.MethodPatch, "/orgs/"+*org+"/services/"+*service+"/static-files", encoded)
+				if perr == nil {
+					b = pb
+					nextHashes = plan.nextHashes
+					patched = true
+				} else if pe, ok := errors.AsType[*panelResponseError](perr); !ok || (pe.status != http.StatusNotFound && pe.status != http.StatusMethodNotAllowed &&
+					!(pe.status == http.StatusConflict && pending != "" && pending != base && pe.liveDeploymentID == pending)) {
+					return perr
+				}
+			}
 		}
 	}
-	b, err := input.publish(ctx, s, origin, h, *org, *service, q, errOut)
-	// A deployment-only grant cannot GET deployment status. The panel's
-	// guarded write confirms the last live base, or tells us our own pending
-	// upload went live. Only retry that exact ID, with the same guard.
-	if conflict, ok := errors.AsType[*panelResponseError](err); ok && conflict.status == http.StatusConflict &&
-		pending != "" && pending != base && conflict.liveDeploymentID == pending {
-		base = pending
-		q.Set("base_deployment_id", base)
+
+	if !patched {
+		input, err := openStaticInput(ctx, source)
+		if err != nil {
+			return err
+		}
+		defer input.Close()
+		if *service == "" {
+			if *name == "" {
+				*name = siteName(source)
+			}
+			create, _ := catalog.Lookup("service create")
+			createArgs := catalog.Args{"org": *org, "project": *project, "name": *name, "kind": "static"}
+			// The panel chooses analytics defaults on creation. The upload still
+			// starts the requested lifetime from the server's publication time.
+			if *ttl != "" && *ttl != "0" {
+				createArgs["static-ttl"] = *ttl
+			}
+			if explicit["auto-evumi"] {
+				createArgs["auto-evumi"] = *autoEvumi
+				q.Del("auto_evumi")
+			}
+			// Inference is a creation default. A subsequent deploy-only upload must
+			// never change a site's settings or require additional scopes.
+			if kind := inferArtifactKind(input.singlePath); kind != "" && !explicit["artifact-kind"] {
+				createArgs["static-artifact-kind"] = kind
+				if !explicit["auto-viewer"] {
+					createArgs["static-auto-viewer"] = true
+				}
+			}
+			for _, key := range []string{"artifact-kind", "title", "description", "tags"} {
+				if explicit[key] {
+					createArgs["static-"+key] = fs.Lookup(key).Value.String()
+					q.Del(strings.ReplaceAll(key, "-", "_"))
+				}
+			}
+			req, err := create.Build(createArgs)
+			if err != nil {
+				return err
+			}
+			cb, err := callRaw(ctx, s, origin, h, req.Method, req.URL(), req.Body)
+			if err != nil {
+				return err
+			}
+			var created struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(cb, &created) != nil || catalog.ValidID(created.ID) != nil {
+				return errors.New("API returned a service without an ID")
+			}
+			*service = created.ID
+			fmt.Fprintf(errOut, "Created static site %s.\n", *service)
+			state = staticSiteState{Org: *org, Project: *project, Service: *service, Environment: *env, Input: state.Input}
+			if err := state.save(root); err != nil {
+				return fmt.Errorf("created %s, could not save .berth/site.json: %w", *service, err)
+			}
+		}
 		b, err = input.publish(ctx, s, origin, h, *org, *service, q, errOut)
-	}
-	if err != nil {
-		return err
+		// A deployment-only grant cannot GET deployment status. The panel's
+		// guarded write confirms the last live base, or tells us our own pending
+		// upload went live. Only retry that exact ID, with the same guard.
+		if conflict, ok := errors.AsType[*panelResponseError](err); ok && conflict.status == http.StatusConflict &&
+			pending != "" && pending != base && conflict.liveDeploymentID == pending {
+			base = pending
+			q.Set("base_deployment_id", base)
+			b, err = input.publish(ctx, s, origin, h, *org, *service, q, errOut)
+		}
+		if err != nil {
+			return err
+		}
+		nextHashes = input.fileHashes
 	}
 	if !sameTarget {
 		state = staticSiteState{Input: state.Input}
 	}
 	state.Org, state.Project, state.Service, state.Environment = *org, *project, *service, *env
 	if !*force && state.LastID != base {
-		state.LastID, state.LastSHA = base, ""
+		state.LastID, state.LastSHA, state.FileHashes = base, "", nil
 	}
+	state.nextHashes = nextHashes
 	return state.finish(ctx, s, origin, h, root, b, *wait && !*noWait, *asJSON, out, errOut)
 }
 
@@ -451,6 +553,7 @@ func (state staticSiteState) finish(ctx context.Context, s store, origin string,
 			return err
 		}
 	}
+	started := time.Now()
 	if follow && !terminalStatus[dep.Status] {
 		fmt.Fprintf(errOut, "Following deployment %s.\n", dep.ID)
 		status, msg, err := followDeployment(ctx, s, origin, h, state.Org, dep.ID, errOut, true)
@@ -486,6 +589,7 @@ func (state staticSiteState) finish(ctx context.Context, s store, origin string,
 	}
 	if dep.Status == "live" {
 		state.LastID, state.LastSHA, state.PendingID = dep.ID, dep.SHA, ""
+		state.FileHashes = state.nextHashes
 		if err := save(); err != nil {
 			return err
 		}
@@ -496,6 +600,9 @@ func (state staticSiteState) finish(ctx context.Context, s store, origin string,
 	u, err := url.Parse(dep.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return fmt.Errorf("deployment %s is live but no HTTPS URL was returned", dep.ID)
+	}
+	if isTerminalWriter(errOut) {
+		fmt.Fprintf(errOut, "Live in %s → %s\n", formatElapsed(time.Since(started)), clickableURL(dep.URL))
 	}
 	_, err = fmt.Fprintln(out, dep.URL)
 	return err

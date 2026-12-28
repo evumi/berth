@@ -21,3 +21,8 @@ it('loads as ESM', () => {
 it('loads as CJS', () => {
   expect(run(['-e', `const m = require(${JSON.stringify(dist('cjs/index.js'))});\n${check}`])).toBe('true function function function function function');
 });
+
+it('loads ./sandboxes subpath as ESM and CJS', () => {
+  expect(run(['--input-type=module', '-e', `import * as s from ${JSON.stringify(dist('esm/sandboxes.js'))}; console.log(typeof s.createSandboxClient, typeof s.SandboxClient, typeof s.SandboxDataClient);`])).toBe('function function function');
+  expect(run(['-e', `const s = require(${JSON.stringify(dist('cjs/sandboxes.js'))}); console.log(typeof s.createSandboxClient, typeof s.SandboxClient, typeof s.SandboxDataClient);`])).toBe('function function function');
+});

@@ -2,7 +2,7 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import type { FunctionContext, UpgradeWebSocket, WorkerLifecycle, WorkerRuntime } from '@evumi/berth/worker';
 import { createHost, type WorkerHost } from './host';
-import { dispatch, type WorkerRequest } from './router';
+import { dispatch, requestURL, type WorkerRequest } from './router';
 
 type Env = Record<string, string | undefined>;
 export interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; passThroughOnException(): void; upgradeWebSocket: UpgradeWebSocket }
@@ -75,20 +75,77 @@ export function notModified(request: Request, headers: Headers): boolean {
   return !Number.isNaN(since) && Date.parse(headers.get('last-modified')!) <= since;
 }
 
+interface CachedAsset {
+  path: string;
+  cacheControl: string;
+  etag: string;
+  etagValue: string;
+  lastModified: string;
+  lastModifiedMs: number;
+  contentType: string;
+}
+
+function buildAssetCache(files: Map<string, string>): Map<string, CachedAsset> {
+  const cache = new Map<string, CachedAsset>();
+  for (const [pathname, filePath] of files) {
+    const file = Bun.file(filePath);
+    const etag = `W/"${file.size.toString(16)}-${Math.floor(file.lastModified).toString(16)}"`;
+    const lastModified = new Date(file.lastModified).toUTCString();
+    cache.set(pathname, {
+      path: filePath,
+      cacheControl: assetCacheControl(pathname),
+      etag,
+      etagValue: etag.slice(2),
+      lastModified,
+      lastModifiedMs: Date.parse(lastModified),
+      contentType: file.type,
+    });
+  }
+  return cache;
+}
+
+function assetNotModified(request: Request, asset: CachedAsset): boolean {
+  const match = request.headers.get('if-none-match');
+  if (match !== null) {
+    // Weak comparison (RFC 9110 13.1.2): W/ prefixes are ignored.
+    return match.split(',').some(t => { t = t.trim(); return t === '*' || t.replace(/^W\//, '') === asset.etagValue; });
+  }
+  const ifMod = request.headers.get('if-modified-since');
+  if (ifMod === null) return false;
+  const since = Date.parse(ifMod);
+  return !Number.isNaN(since) && asset.lastModifiedMs <= since;
+}
+
 export function createAppFallback(mod: unknown, assetsDir: string | null, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, env: Env = process.env, host: WorkerHost = createHost()) {
   const fetchApp = resolveAppFetch(mod);
-  const files = assetsDir ? scanAssets(assetsDir) : new Map<string, string>();
+  const assets = assetsDir ? buildAssetCache(scanAssets(assetsDir)) : new Map<string, CachedAsset>();
   const handler = dispatch(async ({ request, waitUntil, upgradeWebSocket }: FunctionContext) => {
-    if (files.size > 0 && (request.method === 'GET' || request.method === 'HEAD')) {
-      let pathname: string | undefined;
-      try { pathname = decodeURIComponent(new URL(request.url).pathname); } catch { /* not a file name */ }
-      const file = pathname === undefined ? undefined : files.get(pathname);
-      if (file && pathname) {
-        const body = Bun.file(file);
-        const headers = assetHeaders(body, pathname);
-        if (notModified(request, headers)) return new Response(null, { status: 304, headers });
-        headers.set('content-type', body.type);
-        return new Response(body, { headers });
+    if (assets.size > 0 && (request.method === 'GET' || request.method === 'HEAD')) {
+      const rawPath = requestURL(request).pathname;
+      let pathname: string | undefined = rawPath;
+      if (rawPath.includes('%')) {
+        try { pathname = decodeURIComponent(rawPath); } catch { pathname = undefined; }
+      }
+      const asset = pathname === undefined ? undefined : assets.get(pathname);
+      if (asset) {
+        if (assetNotModified(request, asset)) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              'cache-control': asset.cacheControl,
+              etag: asset.etag,
+              'last-modified': asset.lastModified,
+            },
+          });
+        }
+        return new Response(Bun.file(asset.path), {
+          headers: {
+            'cache-control': asset.cacheControl,
+            etag: asset.etag,
+            'last-modified': asset.lastModified,
+            'content-type': asset.contentType,
+          },
+        });
       }
     }
     return fetchApp(request, env, { waitUntil, passThroughOnException() {}, upgradeWebSocket });

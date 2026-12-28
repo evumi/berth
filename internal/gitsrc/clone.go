@@ -87,6 +87,13 @@ type Options struct {
 	// TempDir is the parent of the checkout directory. Empty = os.TempDir().
 	TempDir string
 
+	// CacheDir, when non-empty, keeps a persistent bare git object cache at that path so
+	// subsequent clones of the same repository perform incremental fetches and check out into
+	// an isolated temporary worktree (Checkout.Close removes the worktree, never CacheDir).
+	// Callers MUST strictly scope CacheDir per tenant and trust boundary (never cross-org or
+	// preview->prod).
+	CacheDir string
+
 	// Progress receives untrusted remote sideband output, including carriage-return updates.
 	// Callers must redact it before exposing it in logs. Nil disables progress.
 	Progress io.Writer
@@ -208,39 +215,53 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 		ref = "remote HEAD"
 	}
 	obs.setStage(fmt.Sprintf("fetching ref %q (depth 1, %s)", ref, authDescription), u.Scheme == "https")
-	repo, err := fetch(ctx, root, remoteURL, opts.Ref, opts.FetchRef, auth, opts.Progress)
-	if err != nil {
-		if errors.Is(err, netguard.ErrNotAllowed) || strings.Contains(err.Error(), netguard.ErrNotAllowed.Error()) {
-			// the wrapped dial error names the resolved address
-			return nil, fmt.Errorf("gitsrc: repository host: %w", netguard.ErrNotAllowed)
+	var (
+		hash   plumbing.Hash
+		commit *object.Commit
+	)
+	if opts.CacheDir != "" {
+		hash, commit, err = cloneFromMirror(ctx, obs, root, remoteURL, opts.CacheDir, opts.Ref, opts.FetchRef, auth, opts.Progress, maxBytes)
+		if err != nil {
+			if errors.Is(err, netguard.ErrNotAllowed) || strings.Contains(err.Error(), netguard.ErrNotAllowed.Error()) {
+				return nil, fmt.Errorf("gitsrc: repository host: %w", netguard.ErrNotAllowed)
+			}
+			return nil, wrapCtx(ctx, err)
 		}
-		return nil, wrapCtx(ctx, err)
-	}
-	obs.downloaded()
-	if err := ctx.Err(); err != nil {
-		return nil, wrapCtx(ctx, err)
-	}
+	} else {
+		repo, err := fetch(ctx, root, remoteURL, opts.Ref, opts.FetchRef, auth, opts.Progress)
+		if err != nil {
+			if errors.Is(err, netguard.ErrNotAllowed) || strings.Contains(err.Error(), netguard.ErrNotAllowed.Error()) {
+				// the wrapped dial error names the resolved address
+				return nil, fmt.Errorf("gitsrc: repository host: %w", netguard.ErrNotAllowed)
+			}
+			return nil, wrapCtx(ctx, err)
+		}
+		obs.downloaded()
+		if err := ctx.Err(); err != nil {
+			return nil, wrapCtx(ctx, err)
+		}
 
-	hash, err := resolve(repo, opts.Ref)
-	if err != nil {
-		return nil, err
-	}
-	commit, err := repo.CommitObject(hash)
-	if err != nil {
-		return nil, fmt.Errorf("gitsrc: commit %s: %w", hash, err)
-	}
-	obs.setStage("checking tree", false)
-	if err := checkTree(ctx, repo, commit, maxBytes); err != nil {
-		return nil, wrapCtx(ctx, err)
-	}
+		hash, err = resolve(repo, opts.Ref)
+		if err != nil {
+			return nil, err
+		}
+		commit, err = repo.CommitObject(hash)
+		if err != nil {
+			return nil, fmt.Errorf("gitsrc: commit %s: %w", hash, err)
+		}
+		obs.setStage("checking tree", false)
+		if err := checkTree(ctx, repo, commit, maxBytes); err != nil {
+			return nil, wrapCtx(ctx, err)
+		}
 
-	wt, err := repo.Worktree()
-	if err != nil {
-		return nil, fmt.Errorf("gitsrc: worktree: %w", err)
-	}
-	obs.setStage("checking out", false)
-	if err := wt.Checkout(&git.CheckoutOptions{Hash: hash, Force: true}); err != nil {
-		return nil, fmt.Errorf("gitsrc: checkout: %w", err)
+		wt, err := repo.Worktree()
+		if err != nil {
+			return nil, fmt.Errorf("gitsrc: worktree: %w", err)
+		}
+		obs.setStage("checking out", false)
+		if err := wt.Checkout(&git.CheckoutOptions{Hash: hash, Force: true}); err != nil {
+			return nil, fmt.Errorf("gitsrc: checkout: %w", err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, wrapCtx(ctx, err)
@@ -285,18 +306,338 @@ func fetch(ctx context.Context, root, remoteURL, ref, fetchRef string, auth tran
 	case strings.HasPrefix(ref, "refs/"):
 		return git.PlainCloneContext(ctx, root, false, cloneOpts(plumbing.ReferenceName(ref)))
 	}
-	repo, err := git.PlainCloneContext(ctx, root, false, cloneOpts(plumbing.NewBranchReferenceName(ref)))
-	if err == nil || !isRefNotFound(err) {
-		return repo, err
-	}
-	if err := os.RemoveAll(root); err != nil {
+	// Resolve branch vs tag via one remote ref listing before fetching, avoiding a throwaway
+	// failed clone and directory wipe when ref is a tag or does not exist.
+	repo, err := initRemote(root, remoteURL)
+	if err != nil {
 		return nil, err
 	}
-	repo, err = git.PlainCloneContext(ctx, root, false, cloneOpts(plumbing.NewTagReferenceName(ref)))
-	if err != nil && isRefNotFound(err) {
-		return nil, fmt.Errorf("%w: no branch or tag %q", ErrInvalidRef, ref)
+	rem, err := repo.Remote("origin")
+	if err != nil {
+		return nil, fmt.Errorf("gitsrc: remote: %w", err)
 	}
-	return repo, err
+	targetRef, _, _, err := resolveRemoteRef(ctx, rem, ref, auth)
+	if err != nil {
+		return nil, err
+	}
+	err = repo.FetchContext(ctx, &git.FetchOptions{
+		RemoteName: "origin",
+		RefSpecs:   []config.RefSpec{config.RefSpec("+" + string(targetRef) + ":" + string(targetRef))},
+		Depth:      1,
+		Auth:       auth,
+		Tags:       git.NoTags,
+		Progress:   progress,
+		Force:      true,
+	})
+	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		return nil, err
+	}
+	if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, targetRef)); err != nil {
+		return nil, fmt.Errorf("gitsrc: set head: %w", err)
+	}
+	return repo, nil
+}
+
+// resolveRemoteRef resolves ref against the remote's advertised refs in a single ListContext
+// roundtrip. Branch names take precedence over tags. For annotated tags, peeledHash carries
+// the peeled commit hash when advertised by the remote (refs/tags/<name>^{}).
+func resolveRemoteRef(ctx context.Context, rem *git.Remote, ref string, auth transport.AuthMethod) (targetRef plumbing.ReferenceName, hash, peeledHash plumbing.Hash, err error) {
+	refs, err := rem.ListContext(ctx, &git.ListOptions{Auth: auth})
+	if err != nil {
+		return "", plumbing.ZeroHash, plumbing.ZeroHash, err
+	}
+	byName := make(map[plumbing.ReferenceName]*plumbing.Reference, len(refs))
+	for _, r := range refs {
+		byName[r.Name()] = r
+	}
+	lookup := func(name plumbing.ReferenceName) (plumbing.ReferenceName, plumbing.Hash, plumbing.Hash, bool) {
+		r, ok := byName[name]
+		if !ok {
+			return "", plumbing.ZeroHash, plumbing.ZeroHash, false
+		}
+		if r.Type() == plumbing.SymbolicReference {
+			if target, tok := byName[r.Target()]; tok {
+				return target.Name(), target.Hash(), peeledOf(byName, target.Name()), true
+			}
+			return r.Target(), plumbing.ZeroHash, plumbing.ZeroHash, true
+		}
+		return r.Name(), r.Hash(), peeledOf(byName, r.Name()), true
+	}
+	switch {
+	case ref == "":
+		if name, h, p, ok := lookup(plumbing.HEAD); ok {
+			return name, h, p, nil
+		}
+		return "", plumbing.ZeroHash, plumbing.ZeroHash, fmt.Errorf("%w: remote HEAD not found", ErrInvalidRef)
+	case strings.HasPrefix(ref, "refs/"):
+		if name, h, p, ok := lookup(plumbing.ReferenceName(ref)); ok {
+			return name, h, p, nil
+		}
+		return "", plumbing.ZeroHash, plumbing.ZeroHash, fmt.Errorf("%w: remote ref %q not found", ErrInvalidRef, ref)
+	default:
+		if name, h, p, ok := lookup(plumbing.NewBranchReferenceName(ref)); ok {
+			return name, h, p, nil
+		}
+		if name, h, p, ok := lookup(plumbing.NewTagReferenceName(ref)); ok {
+			return name, h, p, nil
+		}
+		return "", plumbing.ZeroHash, plumbing.ZeroHash, fmt.Errorf("%w: no branch or tag %q", ErrInvalidRef, ref)
+	}
+}
+
+func peeledOf(byName map[plumbing.ReferenceName]*plumbing.Reference, name plumbing.ReferenceName) plumbing.Hash {
+	if p, ok := byName[plumbing.ReferenceName(string(name)+"^{}")]; ok && p.Type() == plumbing.HashReference {
+		return p.Hash()
+	}
+	return plumbing.ZeroHash
+}
+
+type mirrorLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	mirrorLocksMu sync.Mutex
+	mirrorLocks   = map[string]*mirrorLock{}
+)
+
+func lockMirror(dir string) func() {
+	mirrorLocksMu.Lock()
+	l := mirrorLocks[dir]
+	if l == nil {
+		l = &mirrorLock{}
+		mirrorLocks[dir] = l
+	}
+	l.refs++
+	mirrorLocksMu.Unlock()
+	l.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mirrorLocksMu.Lock()
+			l.refs--
+			if l.refs == 0 {
+				delete(mirrorLocks, dir)
+			}
+			mirrorLocksMu.Unlock()
+			l.mu.Unlock()
+		})
+	}
+}
+
+func openOrInitMirror(cacheDir, remoteURL string) (*git.Repository, error) {
+	if err := os.MkdirAll(filepath.Dir(cacheDir), 0o700); err != nil {
+		return nil, fmt.Errorf("gitsrc: cache parent dir: %w", err)
+	}
+	repo, err := git.PlainOpen(cacheDir)
+	if err == nil {
+		rem, rerr := repo.Remote("origin")
+		if rerr == nil && len(rem.Config().URLs) == 1 && rem.Config().URLs[0] == remoteURL {
+			return repo, nil
+		}
+		// Update remote URL (never storing credentials) or recreate if corrupt.
+		_ = repo.DeleteRemote("origin")
+		if _, cerr := repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{remoteURL}}); cerr == nil {
+			return repo, nil
+		}
+	}
+	// Corrupt or missing bare cache: recreate cleanly.
+	_ = os.RemoveAll(cacheDir)
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return nil, fmt.Errorf("gitsrc: cache dir: %w", err)
+	}
+	repo, err = git.PlainInit(cacheDir, true)
+	if err != nil {
+		return nil, fmt.Errorf("gitsrc: init cache: %w", err)
+	}
+	if _, err := repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{remoteURL}}); err != nil {
+		return nil, fmt.Errorf("gitsrc: cache remote: %w", err)
+	}
+	return repo, nil
+}
+
+func cloneFromMirror(
+	ctx context.Context,
+	obs *cloneObservation,
+	root, remoteURL, cacheDir, ref, fetchRef string,
+	auth transport.AuthMethod,
+	progress io.Writer,
+	maxBytes int64,
+) (plumbing.Hash, *object.Commit, error) {
+	cacheDir = filepath.Clean(cacheDir)
+	unlock := lockMirror(cacheDir)
+	defer unlock()
+
+	repo, err := openOrInitMirror(cacheDir, remoteURL)
+	if err != nil {
+		return plumbing.ZeroHash, nil, err
+	}
+
+	var hash plumbing.Hash
+	if IsCommitSHA(ref) {
+		var ferr error
+		repo, ferr = fetchCommitInto(ctx, repo, cacheDir, remoteURL, ref, fetchRef, auth, progress, true)
+		if ferr != nil {
+			return plumbing.ZeroHash, nil, ferr
+		}
+		hash = plumbing.NewHash(ref)
+		if _, err := repo.CommitObject(hash); err != nil {
+			return plumbing.ZeroHash, nil, fmt.Errorf("%w: commit %s not found", ErrInvalidRef, ref)
+		}
+	} else {
+		rem, err := repo.Remote("origin")
+		if err != nil {
+			return plumbing.ZeroHash, nil, fmt.Errorf("gitsrc: remote: %w", err)
+		}
+		// Always contact remote with caller's auth to authenticate and resolve the latest ref tip.
+		targetRef, advHash, peeledHash, err := resolveRemoteRef(ctx, rem, ref, auth)
+		if err != nil {
+			return plumbing.ZeroHash, nil, err
+		}
+		cachedCommit := plumbing.ZeroHash
+		if peeledHash != plumbing.ZeroHash {
+			if _, cerr := repo.CommitObject(peeledHash); cerr == nil {
+				cachedCommit = peeledHash
+			}
+		} else if advHash != plumbing.ZeroHash {
+			if _, cerr := repo.CommitObject(advHash); cerr == nil {
+				cachedCommit = advHash
+			}
+		}
+		if cachedCommit != plumbing.ZeroHash {
+			hash = cachedCommit
+			obs.log("reusing cached commit %s from bare mirror", hash.String()[:7])
+		} else {
+			err = repo.FetchContext(ctx, &git.FetchOptions{
+				RemoteName: "origin",
+				RefSpecs:   []config.RefSpec{config.RefSpec("+" + string(targetRef) + ":" + string(targetRef))},
+				Depth:      1,
+				Auth:       auth,
+				Tags:       git.NoTags,
+				Progress:   progress,
+				Force:      true,
+			})
+			if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+				return plumbing.ZeroHash, nil, err
+			}
+			r, rerr := repo.Reference(targetRef, true)
+			if rerr != nil {
+				return plumbing.ZeroHash, nil, fmt.Errorf("gitsrc: resolve %q: %w", ref, rerr)
+			}
+			hash = r.Hash()
+			if tag, terr := repo.TagObject(hash); terr == nil {
+				c, cerr := tag.Commit()
+				if cerr != nil {
+					return plumbing.ZeroHash, nil, fmt.Errorf("%w: tag %q does not point to a commit", ErrInvalidRef, ref)
+				}
+				hash = c.Hash
+			}
+		}
+	}
+	obs.downloaded()
+	if err := ctx.Err(); err != nil {
+		return plumbing.ZeroHash, nil, err
+	}
+	commit, err := repo.CommitObject(hash)
+	if err != nil {
+		return plumbing.ZeroHash, nil, fmt.Errorf("gitsrc: commit %s: %w", hash, err)
+	}
+	obs.setStage("checking tree", false)
+	if err := checkTree(ctx, repo, commit, maxBytes); err != nil {
+		return plumbing.ZeroHash, nil, err
+	}
+	obs.setStage("checking out", false)
+	if err := checkoutTree(ctx, repo, commit, root); err != nil {
+		return plumbing.ZeroHash, nil, err
+	}
+	return hash, commit, nil
+}
+
+// checkoutTree materializes commit's tree directly into an isolated root directory without
+// mutating the bare mirror cache. checkTree must run first to validate symlinks and size.
+func checkoutTree(ctx context.Context, repo *git.Repository, commit *object.Commit, root string) error {
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return fmt.Errorf("gitsrc: checkout dir: %w", err)
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return fmt.Errorf("gitsrc: tree: %w", err)
+	}
+	walker := object.NewTreeWalker(tree, true, nil)
+	defer walker.Close()
+	for n := 0; ; n++ {
+		if n%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		name, entry, err := walker.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("gitsrc: walk tree: %w", err)
+		}
+		dst := filepath.Join(root, filepath.FromSlash(name))
+		switch entry.Mode {
+		case filemode.Dir, filemode.Submodule:
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return fmt.Errorf("gitsrc: checkout mkdir %s: %w", name, err)
+			}
+		case filemode.Symlink:
+			blob, err := repo.BlobObject(entry.Hash)
+			if err != nil {
+				return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
+			}
+			r, err := blob.Reader()
+			if err != nil {
+				return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
+			}
+			target, err := io.ReadAll(r)
+			_ = r.Close()
+			if err != nil {
+				return fmt.Errorf("gitsrc: symlink %s: %w", name, err)
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return fmt.Errorf("gitsrc: checkout mkdir: %w", err)
+			}
+			if err := os.Symlink(string(target), dst); err != nil {
+				return fmt.Errorf("gitsrc: checkout symlink %s: %w", name, err)
+			}
+		default:
+			blob, err := repo.BlobObject(entry.Hash)
+			if err != nil {
+				return fmt.Errorf("gitsrc: blob %s: %w", name, err)
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return fmt.Errorf("gitsrc: checkout mkdir: %w", err)
+			}
+			perm := os.FileMode(0o644)
+			if entry.Mode == filemode.Executable {
+				perm = 0o755
+			}
+			r, err := blob.Reader()
+			if err != nil {
+				return fmt.Errorf("gitsrc: blob %s: %w", name, err)
+			}
+			f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+			if err != nil {
+				_ = r.Close()
+				return fmt.Errorf("gitsrc: checkout file %s: %w", name, err)
+			}
+			_, copyErr := io.Copy(f, r)
+			closeErr := f.Close()
+			_ = r.Close()
+			if copyErr != nil {
+				return fmt.Errorf("gitsrc: checkout file %s: %w", name, copyErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("gitsrc: checkout file %s: %w", name, closeErr)
+			}
+		}
+	}
+	return nil
 }
 
 func isRefNotFound(err error) bool {
@@ -323,13 +664,18 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha, fetchRef string, aut
 	if err != nil {
 		return nil, err
 	}
-	err = repo.FetchContext(ctx, &git.FetchOptions{
+	return fetchCommitInto(ctx, repo, root, remoteURL, sha, fetchRef, auth, progress, false)
+}
+
+func fetchCommitInto(ctx context.Context, repo *git.Repository, repoDir, remoteURL, sha, fetchRef string, auth transport.AuthMethod, progress io.Writer, bare bool) (*git.Repository, error) {
+	err := repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: "origin",
-		RefSpecs:   []config.RefSpec{config.RefSpec(sha + ":" + pinnedRef)},
+		RefSpecs:   []config.RefSpec{config.RefSpec("+" + sha + ":" + pinnedRef)},
 		Depth:      1,
 		Auth:       auth,
 		Tags:       git.NoTags,
 		Progress:   progress,
+		Force:      true,
 	})
 	if err == nil || errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return repo, nil
@@ -351,6 +697,7 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha, fetchRef string, aut
 			Auth:       auth,
 			Tags:       git.NoTags,
 			Progress:   progress,
+			Force:      true,
 		})
 		switch {
 		case err == nil || errors.Is(err, git.NoErrAlreadyUpToDate):
@@ -359,13 +706,17 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha, fetchRef string, aut
 			}
 			// The ref moved past this commit: look for it among the branches too. The depth-1
 			// fetch left a shallow boundary at the ref's tip that a full fetch would stop at,
-			// so the full fetch starts over in a fresh repository.
+			// so clear shallow state before the full fetch.
 			refspecs = append(refspecs, FetchRefSpec(fetchRef))
-			if err := os.RemoveAll(root); err != nil {
-				return nil, err
-			}
-			if repo, err = initRemote(root, remoteURL); err != nil {
-				return nil, err
+			if bare {
+				_ = os.Remove(filepath.Join(repoDir, "shallow"))
+			} else {
+				if err := os.RemoveAll(repoDir); err != nil {
+					return nil, err
+				}
+				if repo, err = initRemote(repoDir, remoteURL); err != nil {
+					return nil, err
+				}
 			}
 		case isRefNotFound(err) && ctx.Err() == nil:
 			// the remote has no such ref (anymore); a missing ref must not fail the fallback
@@ -373,12 +724,16 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha, fetchRef string, aut
 			return nil, err
 		}
 	}
+	if bare {
+		_ = os.Remove(filepath.Join(repoDir, "shallow"))
+	}
 	err = repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: "origin",
 		RefSpecs:   refspecs,
 		Auth:       auth,
 		Tags:       git.NoTags,
 		Progress:   progress,
+		Force:      true,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return nil, err

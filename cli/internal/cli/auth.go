@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -54,8 +56,76 @@ func normalizePanel(raw string) (string, error) {
 	return strings.TrimSuffix(u.String(), "/"), nil
 }
 
+var sharedHTTPTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 64
+	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 90 * time.Second
+	return t
+}()
+
 func transport() *http.Client {
-	return &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{
+		Transport:     sharedHTTPTransport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func validPanelEndpoint(panel, endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	u, err := url.Parse(endpoint)
+	return err == nil && u.User == nil && u.Fragment == "" && u.Scheme+"://"+u.Host == panel
+}
+
+type tokenCacheKey struct {
+	dir, panel string
+}
+
+type cachedToken struct {
+	accessToken string
+	expiry      time.Time
+	mtime       time.Time
+	size        int64
+}
+
+var (
+	tokenCacheMu sync.RWMutex
+	tokenCache   = map[tokenCacheKey]cachedToken{}
+)
+
+const tokenExpiryBuffer = 30 * time.Second
+
+func tokenFresh(expiry time.Time) bool {
+	return expiry.IsZero() || time.Until(expiry) > tokenExpiryBuffer
+}
+
+func updateTokenCache(s store, panel string, tok *oauth2.Token) {
+	if tok == nil || tok.AccessToken == "" {
+		invalidateTokenCache(s, panel)
+		return
+	}
+	fi, err := os.Stat(s.path(panel))
+	if err != nil {
+		invalidateTokenCache(s, panel)
+		return
+	}
+	tokenCacheMu.Lock()
+	tokenCache[tokenCacheKey{dir: s.dir, panel: panel}] = cachedToken{
+		accessToken: tok.AccessToken,
+		expiry:      tok.Expiry,
+		mtime:       fi.ModTime(),
+		size:        fi.Size(),
+	}
+	tokenCacheMu.Unlock()
+}
+
+func invalidateTokenCache(s store, panel string) {
+	tokenCacheMu.Lock()
+	delete(tokenCache, tokenCacheKey{dir: s.dir, panel: panel})
+	tokenCacheMu.Unlock()
 }
 
 func authContext(ctx context.Context, h *http.Client) context.Context {
@@ -288,28 +358,64 @@ func accessToken(ctx context.Context, s store, panel string, h *http.Client) (st
 	if s.token != "" {
 		return s.token, nil
 	}
+	credPath := s.path(panel)
+	if fi, err := os.Stat(credPath); err == nil {
+		key := tokenCacheKey{dir: s.dir, panel: panel}
+		tokenCacheMu.RLock()
+		entry, ok := tokenCache[key]
+		tokenCacheMu.RUnlock()
+		if ok && entry.mtime.Equal(fi.ModTime()) && entry.size == fi.Size() && tokenFresh(entry.expiry) {
+			return entry.accessToken, nil
+		}
+	}
 	unlock, err := s.lock(ctx, panel)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
+	// Re-check cache after acquiring lock in case a sibling goroutine just refreshed.
+	if fi, err := os.Stat(credPath); err == nil {
+		key := tokenCacheKey{dir: s.dir, panel: panel}
+		tokenCacheMu.RLock()
+		entry, ok := tokenCache[key]
+		tokenCacheMu.RUnlock()
+		if ok && entry.mtime.Equal(fi.ModTime()) && entry.size == fi.Size() && tokenFresh(entry.expiry) {
+			return entry.accessToken, nil
+		}
+	}
 	c, err := s.read(panel)
 	if err != nil {
+		invalidateTokenCache(s, panel)
 		return "", err
 	}
 	if c.Token.Valid() {
+		updateTokenCache(s, panel, c.Token)
 		return c.Token.AccessToken, nil
 	}
-	cfg, endpoint, err := discover(ctx, h, panel, nil)
-	if err != nil {
-		return "", err
+	var cfg *oauth2.Config
+	var endpoint string
+	if validPanelEndpoint(panel, c.TokenEndpoint) && validPanelEndpoint(panel, c.RevocationEndpoint) {
+		cfg = &oauth2.Config{
+			ClientID: clientID,
+			Endpoint: oauth2.Endpoint{TokenURL: c.TokenEndpoint, AuthStyle: oauth2.AuthStyleInParams},
+		}
+		endpoint = c.RevocationEndpoint
+	} else {
+		cfg, endpoint, err = discover(ctx, h, panel, nil)
+		if err != nil {
+			return "", err
+		}
+		c.TokenEndpoint = cfg.Endpoint.TokenURL
+		c.RevocationEndpoint = endpoint
 	}
 	token, err := cfg.TokenSource(authContext(ctx, h), c.Token).Token()
 	if err != nil {
+		invalidateTokenCache(s, panel)
 		return "", safeAuthError(err)
 	}
 	c.Token = token
 	if err := s.save(c); err != nil {
+		invalidateTokenCache(s, panel)
 		// The persisted refresh token has already been consumed. Revoke the new grant
 		// before discarding its only usable token, even if the command was canceled.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -332,9 +438,12 @@ func logout(ctx context.Context, s store, panel string, h *http.Client) error {
 	if err != nil {
 		return err
 	}
-	_, endpoint, err := discover(ctx, h, panel, nil)
-	if err != nil {
-		return err
+	endpoint := c.RevocationEndpoint
+	if !validPanelEndpoint(panel, endpoint) {
+		_, endpoint, err = discover(ctx, h, panel, nil)
+		if err != nil {
+			return err
+		}
 	}
 	if err := revokeToken(ctx, h, endpoint, c.Token); err != nil {
 		return err
@@ -354,7 +463,10 @@ func revokeToken(ctx context.Context, h *http.Client, endpoint string, credentia
 	if err != nil {
 		return errors.New("revocation failed; credentials retained so you can retry")
 	}
-	defer res.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		res.Body.Close()
+	}()
 	if res.StatusCode != 200 {
 		return errors.New("revocation failed; credentials retained so you can retry")
 	}

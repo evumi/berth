@@ -1,12 +1,14 @@
 package staticbundle
 
 import (
-	"bytes"
 	"errors"
-	"io"
+	"fmt"
 	"maps"
+	"runtime"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 )
 
 // Rule files are compiled into the manifest, never exposed as downloadable
@@ -47,8 +49,10 @@ func headerRuleEqual(a, b HeaderRule) bool {
 	return a.Path == b.Path && maps.Equal(a.Headers, b.Headers)
 }
 
-// Patch reads unchanged entries directly from the verified source, one at a
-// time. Input paths are exact manifest keys, never host filesystem names.
+// Patch streams unchanged entries (raw, .br, .gz) directly from the verified
+// source bundle without re-hashing or re-compressing, while preparing upserts
+// in parallel and preserving deterministic sorted ZIP entry order.
+// Input paths are exact manifest keys, never host filesystem names.
 func (b *Bundle) Patch(dest string, upserts []MemoryFile, deleted []string, opts PackOptions) (*PackResult, error) {
 	if len(upserts)+len(deleted) == 0 || len(upserts) > MaxFiles || len(deleted) > MaxFiles {
 		return nil, errors.New("invalid patch size")
@@ -57,7 +61,7 @@ func (b *Bundle) Patch(dest string, upserts []MemoryFile, deleted []string, opts
 	if err := b.manifest.inheritedRules(&opts); err != nil {
 		return nil, err
 	}
-	touched := map[string]bool{}
+	touched := make(map[string]bool, len(upserts)+len(deleted))
 	touch := func(name string) error {
 		if clean, err := CleanPath(name); err != nil || clean != name || touched[name] {
 			return errors.New("invalid or duplicate patch path")
@@ -76,30 +80,99 @@ func (b *Bundle) Patch(dest string, upserts []MemoryFile, deleted []string, opts
 			return nil, err
 		}
 	}
-	var inputs packInputs
-	for _, f := range upserts {
+
+	type patchOp struct {
+		name      string
+		upsertIdx int // >= 0 for upsert, -1 for unchanged copy from b
+	}
+	ops := make([]patchOp, 0, len(upserts)+len(b.manifest.Files))
+	var totalRaw int64
+	for i, f := range upserts {
 		if err := touch(f.Path); err != nil {
 			return nil, err
 		}
-		if err := inputs.add(f.Path, int64(len(f.Data)), func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(f.Data)), nil }); err != nil {
-			return nil, err
+		if len(f.Data) > MaxFileBytes {
+			return nil, fmt.Errorf("staticbundle: invalid size for %q (limit %d MiB)", f.Path, MaxFileBytes>>20)
 		}
+		totalRaw += int64(len(f.Data))
+		if totalRaw > MaxBundleBytes {
+			return nil, fmt.Errorf("staticbundle: raw files exceed %d MiB", MaxBundleBytes>>20)
+		}
+		ops = append(ops, patchOp{name: f.Path, upsertIdx: i})
 	}
 	for name, meta := range b.manifest.Files {
 		if touched[name] {
 			continue
 		}
-		if err := inputs.add(name, meta.Size, func() (io.ReadCloser, error) {
-			e, ok := b.Lookup(name)
-			if !ok {
-				return nil, errors.New("missing static file")
+		if meta.Size < 0 || meta.Size > MaxFileBytes {
+			return nil, fmt.Errorf("staticbundle: invalid size for %q (limit %d MiB)", name, MaxFileBytes>>20)
+		}
+		totalRaw += meta.Size
+		if totalRaw > MaxBundleBytes {
+			return nil, fmt.Errorf("staticbundle: raw files exceed %d MiB", MaxBundleBytes>>20)
+		}
+		ops = append(ops, patchOp{name: name, upsertIdx: -1})
+	}
+	if len(ops) == 0 {
+		return nil, errors.New("staticbundle: no files to publish")
+	}
+	if len(ops) > MaxFiles {
+		return nil, fmt.Errorf("staticbundle: exceeds maximum file count of %d", MaxFiles)
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].name < ops[j].name })
+
+	// Prepare upserted files (parallel when > 1).
+	prepared := make([]preparedFile, len(upserts))
+	if len(upserts) == 1 {
+		prepared[0] = prepareFileBytes(upserts[0].Path, upserts[0].Data)
+	} else if len(upserts) > 1 {
+		workers := min(max(runtime.GOMAXPROCS(0), 1), len(upserts))
+		idxCh := make(chan int, len(upserts))
+		for i := range upserts {
+			idxCh <- i
+		}
+		close(idxCh)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range idxCh {
+					prepared[i] = prepareFileBytes(upserts[i].Path, upserts[i].Data)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for i := range prepared {
+		if prepared[i].err != nil {
+			return nil, prepared[i].err
+		}
+	}
+
+	pw, err := newPackWriter(dest, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer pw.cleanupOnErr()
+
+	copyBuf := make([]byte, 64<<10)
+	for _, op := range ops {
+		if op.upsertIdx >= 0 {
+			if err := pw.addPrepared(prepared[op.upsertIdx]); err != nil {
+				return nil, err
 			}
-			return io.NopCloser(e.RawReader()), nil
-		}); err != nil {
+			continue
+		}
+		e, ok := b.Lookup(op.name)
+		if !ok {
+			return nil, errors.New("missing static file")
+		}
+		if err := pw.copyEntryFromBundle(e, copyBuf); err != nil {
 			return nil, err
 		}
 	}
-	return inputs.pack(dest, opts)
+	return pw.finish()
 }
 
 type Change struct {

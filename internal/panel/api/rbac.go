@@ -234,23 +234,18 @@ func (s *server) resolveProjectID(r *http.Request) (string, error) {
 		return svc.ProjectID, nil
 	}
 	if id := chi.URLParam(r, "domain"); id != "" {
-		ds, err := os.Domains(ctx, "", "")
+		dom, err := os.Domain(ctx, id)
 		if err != nil {
 			return "", err
 		}
-		for _, dom := range ds {
-			if dom.ID == id {
-				if isStorageDomain(dom) {
-					return "", notFound("domain")
-				}
-				svc, err := os.Service(ctx, dom.ServiceID)
-				if err != nil {
-					return "", err
-				}
-				return svc.ProjectID, nil
-			}
+		if isStorageDomain(*dom) {
+			return "", notFound("domain")
 		}
-		return "", notFound("domain")
+		svc, err := os.Service(ctx, dom.ServiceID)
+		if err != nil {
+			return "", err
+		}
+		return svc.ProjectID, nil
 	}
 	if id := chi.URLParam(r, "share"); id != "" {
 		sh, err := os.ShareLink(ctx, id)
@@ -868,30 +863,57 @@ func (o scopedOrg) CreateDomain(ctx context.Context, d *core.Domain) error {
 	return o.OrgStore.CreateDomain(ctx, d)
 }
 
-func (o scopedOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
-	ds, err := o.Domains(ctx, "", "")
+func (o scopedOrg) Domain(ctx context.Context, id string) (*core.Domain, error) {
+	d, err := o.OrgStore.Domain(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := o.serviceProject(ctx, d.ServiceID); err != nil {
+		return nil, fmt.Errorf("domain %s: %w", id, core.ErrNotFound)
+	}
+	return d, nil
+}
+
+func (o scopedOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
+	if _, err := o.Domain(ctx, d.ID); err != nil {
 		return err
 	}
-	for _, cur := range ds {
-		if cur.ID == d.ID {
-			return o.OrgStore.UpdateDomain(ctx, d)
-		}
-	}
-	return fmt.Errorf("domain %s: %w", d.ID, core.ErrNotFound)
+	return o.OrgStore.UpdateDomain(ctx, d)
 }
 
 func (o scopedOrg) DeleteDomain(ctx context.Context, id string) error {
-	ds, err := o.Domains(ctx, "", "")
-	if err != nil {
+	if _, err := o.Domain(ctx, id); err != nil {
 		return err
 	}
+	return o.OrgStore.DeleteDomain(ctx, id)
+}
+
+func (o scopedOrg) OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error) {
+	ds, err := o.OrgStore.OrgLatestDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Deployment, 0, len(ds))
 	for _, d := range ds {
-		if d.ID == id {
-			return o.OrgStore.DeleteDomain(ctx, id)
+		if o.allow(d.ProjectID) {
+			out = append(out, d)
 		}
 	}
-	return fmt.Errorf("domain %s: %w", id, core.ErrNotFound)
+	return out, nil
+}
+
+func (o scopedOrg) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {
+	ds, err := o.OrgStore.OrgLiveDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Deployment, 0, len(ds))
+	for _, d := range ds {
+		if o.allow(d.ProjectID) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }
 
 func (o scopedOrg) Deployment(ctx context.Context, id string) (*core.Deployment, error) {

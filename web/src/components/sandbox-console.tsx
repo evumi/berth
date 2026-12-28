@@ -1,4 +1,5 @@
 import * as React from 'react'
+import '@wterm/dom/src/terminal.css'
 import { Terminal, type TerminalHandle } from '@wterm/react'
 import type { GhosttyCore } from '@wterm/ghostty'
 import { Link2Off, Lock, Maximize2, Minimize2, Plug, RotateCw, ServerOff, SquareTerminal } from 'lucide-react'

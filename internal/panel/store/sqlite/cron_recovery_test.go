@@ -126,22 +126,36 @@ func TestOpenUsesFullDurabilityOnEveryConnection(t *testing.T) {
 	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	ctx := context.Background()
+
+	// The dedicated single writer connection must run synchronous=FULL + WAL.
+	c, err := db.db.Conn(ctx)
+	must(t, err)
+	var mode int
+	var journal string
+	must(t, c.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&mode))
+	must(t, c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal))
+	_ = c.Close()
+	if mode != 2 || strings.ToLower(journal) != "wal" {
+		t.Fatalf("writer durability mode=%d journal=%s", mode, journal)
+	}
+
+	// Concurrent reader connections must run WAL + query_only=1.
 	var conns []*sql.Conn
 	defer func() {
-		for _, c := range conns {
-			_ = c.Close()
+		for _, rc := range conns {
+			_ = rc.Close()
 		}
 	}()
 	for range 3 {
-		c, err := db.db.Conn(ctx)
+		rc, err := db.readDB.Conn(ctx)
 		must(t, err)
-		conns = append(conns, c)
-		var mode int
-		var journal string
-		must(t, c.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&mode))
-		must(t, c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal))
-		if mode != 2 || strings.ToLower(journal) != "wal" {
-			t.Fatalf("durability mode=%d journal=%s", mode, journal)
+		conns = append(conns, rc)
+		var qonly int
+		var rjournal string
+		must(t, rc.QueryRowContext(ctx, "PRAGMA query_only").Scan(&qonly))
+		must(t, rc.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&rjournal))
+		if qonly != 1 || strings.ToLower(rjournal) != "wal" {
+			t.Fatalf("reader query_only=%d journal=%s", qonly, rjournal)
 		}
 	}
 }

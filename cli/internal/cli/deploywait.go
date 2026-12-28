@@ -51,6 +51,14 @@ func deployAndWait(ctx context.Context, s store, panel string, h *http.Client, m
 	if err := printJSON(final, out); err != nil {
 		return err
 	}
+	if status == "live" && isTerminalWriter(errOut) {
+		var finalDep struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(final, &finalDep) == nil && finalDep.URL != "" {
+			fmt.Fprintf(errOut, "Live → %s\n", clickableURL(finalDep.URL))
+		}
+	}
 	if status != "live" {
 		if msg != "" {
 			return fmt.Errorf("deployment ended %s: %s", status, sanitize(msg))
@@ -67,6 +75,9 @@ func followDeployment(ctx context.Context, s store, panel string, h *http.Client
 	sh := *h
 	sh.Timeout = 0
 	printed, failures := 0, 0
+	tty := isTerminalWriter(w)
+	overallStart := time.Now()
+	stageStart := overallStart
 	for {
 		seen, progressed := 0, false
 		res, _, err := send(ctx, s, panel, &sh, "GET", "/orgs/"+org+"/deployments/"+dep+"/stream", nil, -1, "", "text/event-stream")
@@ -94,8 +105,21 @@ func followDeployment(ctx context.Context, s store, panel string, h *http.Client
 					Error  string `json:"error"`
 				}
 				if json.Unmarshal(data, &st) == nil {
-					if showStatus && status != st.Status && st.Status != "" {
-						fmt.Fprintf(w, "Deployment %s: %s\n", dep, sanitize(st.Status))
+					now := time.Now()
+					if status != st.Status && st.Status != "" {
+						if tty {
+							if status != "" {
+								fmt.Fprintf(w, "  ✓ %s (%s)\n", sanitize(status), formatElapsed(now.Sub(stageStart)))
+							}
+							if terminalStatus[st.Status] {
+								fmt.Fprintf(w, "Deployment %s: %s (%s total)\n", dep, sanitize(st.Status), formatElapsed(now.Sub(overallStart)))
+							} else {
+								fmt.Fprintf(w, "Deployment %s: %s…\n", dep, sanitize(st.Status))
+							}
+						} else if showStatus {
+							fmt.Fprintf(w, "Deployment %s: %s\n", dep, sanitize(st.Status))
+						}
+						stageStart = now
 					}
 					status, msg = st.Status, st.Error
 					return terminalStatus[st.Status]

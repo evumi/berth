@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"regexp"
 	"strings"
@@ -13,7 +14,127 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/otelwire"
+	"github.com/evumi/berth/internal/panel/store"
 )
+
+const (
+	ingestMetaCacheTTL      = 60 * time.Second
+	ingestMetaMissCacheTTL  = 5 * time.Second
+	maxSvcProjCacheEntries  = 4096
+	maxDepMetaCacheEntries  = 8192
+)
+
+type orgSvcCacheKey struct {
+	orgID     string
+	serviceID string
+}
+
+type orgDepCacheKey struct {
+	orgID        string
+	deploymentID string
+}
+
+type cachedProjectID struct {
+	projectID string
+	expiresAt time.Time
+}
+
+type depMeta struct {
+	sha         string
+	createdAtNS int64
+}
+
+type cachedDepMeta struct {
+	meta      depMeta
+	expiresAt time.Time
+}
+
+func (m *Manager) resolveServiceProject(ctx context.Context, os store.OrgStore, orgID, svcID string, now time.Time) string {
+	if svcID == "" {
+		return ""
+	}
+	k := orgSvcCacheKey{orgID: orgID, serviceID: svcID}
+	m.metaMu.RLock()
+	if c, ok := m.svcProjCache[k]; ok && now.Before(c.expiresAt) {
+		m.metaMu.RUnlock()
+		return c.projectID
+	}
+	m.metaMu.RUnlock()
+
+	svc, err := os.Service(ctx, svcID)
+	var proj string
+	ttl := time.Duration(0)
+	if err == nil && svc != nil {
+		proj = svc.ProjectID
+		ttl = ingestMetaCacheTTL
+	} else if errors.Is(err, core.ErrNotFound) {
+		ttl = ingestMetaMissCacheTTL
+	}
+	if ttl > 0 {
+		m.metaMu.Lock()
+		if m.svcProjCache == nil {
+			m.svcProjCache = map[orgSvcCacheKey]cachedProjectID{}
+		}
+		if len(m.svcProjCache) >= maxSvcProjCacheEntries {
+			for ck, cv := range m.svcProjCache {
+				if !now.Before(cv.expiresAt) {
+					delete(m.svcProjCache, ck)
+				}
+			}
+			if len(m.svcProjCache) >= maxSvcProjCacheEntries {
+				clear(m.svcProjCache)
+			}
+		}
+		m.svcProjCache[k] = cachedProjectID{projectID: proj, expiresAt: now.Add(ttl)}
+		m.metaMu.Unlock()
+	}
+	return proj
+}
+
+func (m *Manager) resolveDeploymentMeta(ctx context.Context, os store.OrgStore, orgID, depID string, now time.Time) depMeta {
+	if depID == "" {
+		return depMeta{}
+	}
+	k := orgDepCacheKey{orgID: orgID, deploymentID: depID}
+	m.metaMu.RLock()
+	if c, ok := m.depMetaCache[k]; ok && now.Before(c.expiresAt) {
+		m.metaMu.RUnlock()
+		return c.meta
+	}
+	m.metaMu.RUnlock()
+
+	var dm depMeta
+	dep, err := os.Deployment(ctx, depID)
+	ttl := time.Duration(0)
+	if err == nil && dep != nil {
+		dm.sha = dep.CommitSHA
+		if !dep.CreatedAt.IsZero() {
+			dm.createdAtNS = dep.CreatedAt.UTC().UnixNano()
+		}
+		ttl = ingestMetaCacheTTL
+	} else if errors.Is(err, core.ErrNotFound) {
+		ttl = ingestMetaMissCacheTTL
+	}
+	if ttl > 0 {
+		m.metaMu.Lock()
+		if m.depMetaCache == nil {
+			m.depMetaCache = map[orgDepCacheKey]cachedDepMeta{}
+		}
+		if len(m.depMetaCache) >= maxDepMetaCacheEntries {
+			for ck, cv := range m.depMetaCache {
+				if !now.Before(cv.expiresAt) {
+					delete(m.depMetaCache, ck)
+				}
+			}
+			if len(m.depMetaCache) >= maxDepMetaCacheEntries {
+				clear(m.depMetaCache)
+			}
+		}
+		m.depMetaCache[k] = cachedDepMeta{meta: dm, expiresAt: now.Add(ttl)}
+		m.metaMu.Unlock()
+	}
+	return dm
+}
 
 var safeSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 var hexTraceRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -168,13 +289,9 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			}
 		}
 		// Never trust batch-supplied OrgSlug, ProjectID, CommitSHA, or DeploymentCreatedAtNS;
-		// resolve authoritatively via org-scoped store.
+		// resolve authoritatively via org-scoped store with bounded org-scoped caching.
 		os := m.cfg.Store.Org(orgID)
 		svcProjects := map[string]string{}
-		type depMeta struct {
-			sha         string
-			createdAtNS int64
-		}
 		depCache := map[string]depMeta{}
 		resolveProject := func(svcID string) string {
 			if svcID == "" {
@@ -183,10 +300,7 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			if p, ok := svcProjects[svcID]; ok {
 				return p
 			}
-			p := ""
-			if svc, serr := os.Service(ctx, svcID); serr == nil && svc != nil {
-				p = svc.ProjectID
-			}
+			p := m.resolveServiceProject(ctx, os, orgID, svcID, now)
 			svcProjects[svcID] = p
 			return p
 		}
@@ -197,13 +311,7 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			if dm, ok := depCache[depID]; ok {
 				return dm
 			}
-			var dm depMeta
-			if dep, derr := os.Deployment(ctx, depID); derr == nil && dep != nil {
-				dm.sha = dep.CommitSHA
-				if !dep.CreatedAt.IsZero() {
-					dm.createdAtNS = dep.CreatedAt.UTC().UnixNano()
-				}
-			}
+			dm := m.resolveDeploymentMeta(ctx, os, orgID, depID, now)
 			depCache[depID] = dm
 			return dm
 		}

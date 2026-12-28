@@ -2,9 +2,12 @@ package build
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/netguard"
@@ -126,15 +129,30 @@ func (b *Builder) prepareSource(ctx context.Context, req *agentpb.Build, worker 
 		dial = &netguard.Policy{AllowPrivate: b.cfg.AllowPrivateGit, Deny: b.cfg.DialDeny}
 	}
 	var co *gitsrc.Checkout
+	cacheDir := gitCacheDir(b.cfg.StateDir, req.GetOrgId(), req.GetPreview(), req.GetRepoUrl())
 	err := runStageEvery(ctx, out, fmt.Sprintf("cloning %s (ref %q)", req.GetRepoUrl(), req.GetRef()), 30*time.Second, func() error {
 		progress := newGitProgress(out)
 		defer progress.Flush()
 		var err error
-		co, err = gitsrc.Clone(ctx, gitsrc.Options{Dial: dial, URL: req.GetRepoUrl(), Ref: req.GetRef(), Token: req.GetGitToken(), User: req.GetGitUser(), FetchRef: req.GetFetchRef(), AllowPrivateHost: req.GetAllowPrivateHost(), Subdir: req.GetSubdir(), AllowLocal: b.cfg.AllowLocalGit, AllowPrivate: b.cfg.AllowPrivateGit, MaxBytes: b.cfg.MaxRepoBytes, Timeout: b.cfg.CloneTimeout, StallTimeout: b.cfg.CloneStallTimeout, TempDir: b.cfg.TempDir, Progress: progress, Logf: func(format string, args ...any) { out.Line("git: " + fmt.Sprintf(format, args...)) }})
+		co, err = gitsrc.Clone(ctx, gitsrc.Options{Dial: dial, URL: req.GetRepoUrl(), Ref: req.GetRef(), Token: req.GetGitToken(), User: req.GetGitUser(), FetchRef: req.GetFetchRef(), AllowPrivateHost: req.GetAllowPrivateHost(), Subdir: req.GetSubdir(), AllowLocal: b.cfg.AllowLocalGit, AllowPrivate: b.cfg.AllowPrivateGit, MaxBytes: b.cfg.MaxRepoBytes, Timeout: b.cfg.CloneTimeout, StallTimeout: b.cfg.CloneStallTimeout, TempDir: b.cfg.TempDir, CacheDir: cacheDir, Progress: progress, Logf: func(format string, args ...any) { out.Line("git: " + fmt.Sprintf(format, args...)) }})
 		return err
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	return co, func() { _ = co.Close() }, nil
+}
+
+// gitCacheDir returns the strictly tenant- and scope-isolated bare git mirror path under
+// StateDir (Rules 2 & 7: never shared across orgs or between preview and production).
+func gitCacheDir(stateDir, orgID string, preview bool, repoURL string) string {
+	if stateDir == "" || orgID == "" || repoURL == "" {
+		return ""
+	}
+	scope := "prod"
+	if preview {
+		scope = "preview"
+	}
+	sum := sha256.Sum256([]byte(repoURL))
+	return filepath.Join(stateDir, "git-cache", orgID, scope, hex.EncodeToString(sum[:])+".git")
 }

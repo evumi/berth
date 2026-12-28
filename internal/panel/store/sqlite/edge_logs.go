@@ -109,15 +109,27 @@ func (s *systemStore) PruneNodeEdgeLogs(ctx context.Context, node string, since 
 	if maxBytes <= 0 {
 		return core.ErrInvalid
 	}
-	return s.d.atomic(ctx, func(t *DB) error {
-		if _, err := t.q.ExecContext(ctx, `DELETE FROM node_edge_logs WHERE node_id=? AND received_at<?`, node, ts(since)); err != nil {
-			return err
-		}
-		// The payload budget includes a per-entry metadata allowance. SQLite indexes
-		// and allocated database pages are separate from this retained-log budget.
-		_, err := t.q.ExecContext(ctx, `DELETE FROM node_edge_logs WHERE node_id=? AND id IN (
- SELECT id FROM (SELECT id,SUM(size_bytes) OVER (ORDER BY id DESC) AS total FROM node_edge_logs WHERE node_id=?) WHERE total>?
-)`, node, node, maxBytes)
+	if err := pruneChunks(ctx, s.d.q,
+		`DELETE FROM node_edge_logs WHERE id IN (SELECT id FROM node_edge_logs WHERE node_id = ? AND received_at < ? LIMIT ?)`,
+		node, ts(since), pruneChunk); err != nil {
 		return err
-	})
+	}
+	// The payload budget includes a per-entry metadata allowance. SQLite indexes
+	// and allocated database pages are separate from this retained-log budget.
+	// Find the highest id whose cumulative newest-first size exceeds maxBytes, then
+	// delete all rows at or below that boundary in bounded lock-yielding chunks.
+	var cutoffID int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT id FROM (
+		SELECT id, SUM(size_bytes) OVER (ORDER BY id DESC) AS total
+		FROM node_edge_logs WHERE node_id = ?
+	) AS ranked WHERE total > ? ORDER BY id DESC LIMIT 1`, node, maxBytes).Scan(&cutoffID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return pruneChunks(ctx, s.d.q,
+		`DELETE FROM node_edge_logs WHERE id IN (SELECT id FROM node_edge_logs WHERE node_id = ? AND id <= ? LIMIT ?)`,
+		node, cutoffID, pruneChunk)
 }

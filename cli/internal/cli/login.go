@@ -138,7 +138,13 @@ func signIn(ctx context.Context, s store, panel string, h *http.Client, extra st
 	if after != nil {
 		newID = after.ID
 	}
-	if err := switchCredentials(ctx, s, panel, h, revokeEndpoint, &credentials{Panel: panel, Token: token, GrantID: newID}, signedIn, startID, errOut); err != nil {
+	if err := switchCredentials(ctx, s, panel, h, revokeEndpoint, &credentials{
+		Panel:              panel,
+		Token:              token,
+		GrantID:            newID,
+		TokenEndpoint:      cfg.Endpoint.TokenURL,
+		RevocationEndpoint: revokeEndpoint,
+	}, signedIn, startID, errOut); err != nil {
 		discard()
 		return err
 	}

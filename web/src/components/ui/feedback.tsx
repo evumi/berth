@@ -1,13 +1,10 @@
 import * as React from 'react'
-import { useSyncExternalStore } from 'react'
 import { CircleAlert, CircleCheck, Info, TriangleAlert, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tile } from './card'
-import { LoadingBar } from '../loading'
 
-export function Skeleton({ className }: { className?: string }) {
-  return <LoadingBar><div className={cn('skeleton h-4', className)} aria-hidden /></LoadingBar>
-}
+export { Skeleton } from './skeleton'
+export { toast, Toaster } from './toaster'
 
 export function EmptyState({
   icon: Icon,
@@ -89,58 +86,6 @@ export function Callout({
         </div>
       </div>
       {action && <div className="ml-6 shrink-0 self-center sm:ml-0">{action}</div>}
-    </div>
-  )
-}
-
-// ---------- Toasts: tiny module store, no provider needed ----------
-
-type Toast = { id: number; tone: 'ok' | 'danger' | 'info' | 'warn'; text: string }
-let toasts: Toast[] = []
-const subs = new Set<() => void>()
-let seq = 0
-
-export function toast(text: string, tone: Toast['tone'] = 'ok') {
-  const id = ++seq
-  toasts = [...toasts, { id, tone, text }]
-  subs.forEach((f) => f())
-  setTimeout(() => {
-    toasts = toasts.filter((t) => t.id !== id)
-    subs.forEach((f) => f())
-  }, tone === 'warn' ? 9000 : 4200)
-}
-
-export function Toaster() {
-  const list = useSyncExternalStore(
-    (f) => {
-      subs.add(f)
-      return () => subs.delete(f)
-    },
-    () => toasts,
-    () => toasts,
-  )
-  return (
-    <div
-      className="pointer-events-none fixed inset-x-0 bottom-6 z-[60] flex flex-col items-center gap-2 px-4 sm:bottom-12"
-      aria-live="polite"
-    >
-      {list.map((t) => {
-        const Icon = t.tone === 'ok' ? CircleCheck : t.tone === 'danger' || t.tone === 'warn' ? CircleAlert : Info
-        return (
-          <div
-            key={t.id}
-            className="pointer-events-auto flex max-w-[min(28rem,calc(100vw-2rem))] animate-reveal items-center gap-2.5 rounded-xl bg-surface-strong py-2.5 pl-3 pr-4 text-base font-medium text-body shadow-popover ring-[0.5px] ring-border-light"
-          >
-            <Icon
-              className={cn(
-                'size-[18px] shrink-0',
-                t.tone === 'ok' ? 'text-success' : t.tone === 'danger' ? 'text-danger' : t.tone === 'warn' ? 'text-warning' : 'text-description',
-              )}
-            />
-            <span className="min-w-0">{t.text}</span>
-          </div>
-        )
-      })}
     </div>
   )
 }

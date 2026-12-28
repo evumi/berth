@@ -83,7 +83,8 @@ const (
 )
 
 type server struct {
-	opts Options
+	opts        Options
+	hasDefaults bool
 	// deployDefault and deployMax bound berth_deploy's following.
 	deployDefault, deployMax time.Duration
 }
@@ -103,10 +104,11 @@ func New(opts Options) *mcp.Server {
 		}
 	}
 	opts.MaxResultBytes = min(opts.MaxResultBytes, opts.HardMaxBytes)
+	hasDefaults := opts.Defaults != nil
 	if opts.Defaults == nil {
 		opts.Defaults = func(context.Context) map[string]string { return nil }
 	}
-	s := &server{opts: opts, deployDefault: 900 * time.Second, deployMax: 1800 * time.Second}
+	s := &server{opts: opts, hasDefaults: hasDefaults, deployDefault: 900 * time.Second, deployMax: 1800 * time.Second}
 	if opts.Surface == SurfaceRemote {
 		s.deployDefault, s.deployMax = 600*time.Second, 600*time.Second
 	}

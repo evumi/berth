@@ -32,7 +32,7 @@ type staticPreparer interface {
 	PrepareStatic(ctx context.Context, path string) (StaticUpload, error)
 }
 
-func (s *server) registerStaticTool(srv *mcp.Server) {
+func buildStaticToolDescriptor(surface string, maxTimeoutSec int) *mcp.Tool {
 	str := map[string]any{"type": "string"}
 	b := map[string]any{"type": "boolean"}
 	file := obj(map[string]any{"path": str, "content": str, "encoding": map[string]any{"type": "string", "enum": []string{"utf8", "base64"}}}, "path", "content")
@@ -53,18 +53,26 @@ func (s *server) registerStaticTool(srv *mcp.Server) {
 		"spa_fallback":       b, "clean_urls": b, "auto_viewer": b, "directory_listing": b,
 		"auto_evumi":      prop("boolean", "Enable or disable automatic Evumi analytics (needs services:write). Omit to leave unchanged."),
 		"wait":            prop("boolean", "Follow deployment to completion (default true)"),
-		"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": int(s.deployMax.Seconds())},
+		"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": maxTimeoutSec},
 	}
 	desc := "Replace files or patch a service with upsert and delete (deploy). Creating with project and name or changing metadata or settings also needs services:write."
-	if s.opts.Surface == SurfaceLocal {
+	if surface == SurfaceLocal {
 		props["dir"] = prop("string", "Local directory, archive or single file instead of files (up to 256 MiB)")
 	} else {
 		desc += " Remote request limit: 1 MiB."
 	}
 	schema := obj(props)
 	schema["additionalProperties"] = false
-	srv.AddTool(&mcp.Tool{Name: toolPublishStatic, Description: desc, InputSchema: schema,
-		Annotations: &mcp.ToolAnnotations{Title: "Publish static site", ReadOnlyHint: false, DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)}},
+	return &mcp.Tool{Name: toolPublishStatic, Description: desc, InputSchema: rawSchema(schema),
+		Annotations: &mcp.ToolAnnotations{Title: "Publish static site", ReadOnlyHint: false, DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)}}
+}
+
+func (s *server) registerStaticTool(srv *mcp.Server) {
+	tool := staticMeta.publishLocal
+	if s.opts.Surface == SurfaceRemote {
+		tool = staticMeta.publishRemote
+	}
+	srv.AddTool(tool,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			result, err := s.publishStatic(ctx, req)
 			if err != nil {

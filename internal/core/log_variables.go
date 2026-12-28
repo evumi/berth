@@ -15,8 +15,15 @@ import (
 // a value that another, non-public variable also holds is still redacted through that variable.
 // This affects log matching only, not variable storage, reveal APIs or build secret mounts.
 func PublicLogVariable(key, value string) bool {
-	if LogShapePublicFor(key, value) || LogPathPublic(key, value) || LogConnectionPublic(key, value) {
+	if LogBoolean(value) {
 		return true
+	}
+	if value != "" && !LogSecretName(key) {
+		if logSmallInt(value) ||
+			(logPathKey(key) && logCleanPath(value)) ||
+			logConnectionPublicKnownNonSecret(key, value) {
+			return true
+		}
 	}
 	switch key {
 	case "LOG_LEVEL", "OTEL_LOG_LEVEL":

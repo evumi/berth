@@ -3,9 +3,11 @@ package storageproxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -64,6 +66,37 @@ func BenchmarkStorageProxyPanelPassthrough(b *testing.B) {
 
 	req := httptest.NewRequest(http.MethodGet, "http://panel.example.com/api/v1/projects", nil)
 	req.Host = "panel.example.com"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			b.Fatalf("status = %d", w.Code)
+		}
+	}
+}
+
+func BenchmarkStorageProxyPublicBucketCached(b *testing.B) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	addr := strings.TrimPrefix(upstream.URL, "http://")
+	h, _ := fixture(b, addr)
+	defer h.transport.CloseIdleConnections()
+
+	req := httptest.NewRequest(http.MethodGet, "http://files.example.com/asset.txt", nil)
+	req.Host = "files.example.com"
+	// Warm route + bucket caches.
+	w0 := httptest.NewRecorder()
+	h.ServeHTTP(w0, req)
+	if w0.Code != http.StatusOK {
+		b.Fatalf("warmup status = %d", w0.Code)
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()

@@ -4,21 +4,11 @@ import { Link } from '@tanstack/react-router'
 import { ArrowUpRight, Check, GitBranch, GitPullRequest, Globe } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
-import { Lockup } from './common'
+import { Lockup } from './logo'
 import { LangToggle, ThemeToggle } from './prefs-toggles'
 import { StatusPill } from './ui/badge'
-import { Skeleton } from './ui/feedback'
 
-/** Sign-in and first-run setup while the route loads: the same split shell, the form sketched. */
-export function AuthSkeleton() {
-  return <AuthShell busy>
-    <Skeleton className="h-8 w-48" />
-    <Skeleton className="mt-3 h-4 w-60 max-w-full" />
-    <Skeleton className="mt-8 h-10 w-full" />
-    <Skeleton className="mt-4 h-10 w-full" />
-    <Skeleton className="mt-6 h-11 w-full" />
-  </AuthShell>
-}
+export { AuthSkeleton } from './auth-skeleton'
 
 const artTimes = ['0:01', '0:38', '0:06', '0:01']
 

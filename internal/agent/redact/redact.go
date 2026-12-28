@@ -47,6 +47,15 @@ const MinLineLen = 8
 // tokFlag is set in outLen[s] when state s has whole-token-only matches in tok[s].
 const tokFlag = int32(1 << 30)
 
+// longFlag is set in outLen[s] when state s triggers tail verification for patterns longer than
+// prefixDFALen in long[s].
+const longFlag = int32(1 << 29)
+
+// prefixDFALen is the prefix length compiled into the flat DFA when long multi-line/PEM/JSON
+// secrets would otherwise push the full trie past maxDFACells. Matching a prefix triggers an
+// exact tail check, keeping the flat DFA small and L1-cache-friendly with bit-identical output.
+const prefixDFALen = 32
+
 // Inline output bits stored in pre-multiplied DFA entries so non-matching bytes never load outLen.
 const (
 	dfa16OutBit = uint16(1 << 15)
@@ -61,6 +70,11 @@ var maxDFACells int64 = 2 << 20
 var Mask = []byte("***")
 
 const maskStr = "***"
+
+type longPattern struct {
+	pat   string
+	token bool
+}
 
 // Redactor is immutable after New and safe for concurrent use. A nil *Redactor redacts nothing.
 type Redactor struct {
@@ -79,9 +93,10 @@ type Redactor struct {
 	fail  []int32
 	root  [256]int32
 
-	outLen []int32   // longest substring match length ending at state (with tokFlag if tok[s] != nil)
-	tok    [][]int32 // dense slice indexed by state; nil when no token-only patterns exist
-	depth  []int32   // length of the prefix this state stands for
+	outLen []int32         // longest substring match length ending at state (with tokFlag/longFlag)
+	tok    [][]int32       // dense slice indexed by state; nil when no token-only patterns exist
+	long   [][]longPattern // dense slice indexed by state; nil unless prefix-DFA mode is active
+	depth  []int32         // length of the prefix this state stands for
 	maxLen int
 }
 
@@ -145,6 +160,40 @@ func newRawRedactor(patterns []string) *Redactor {
 	return compilePatterns(seen)
 }
 
+// estimateTrieSize computes exact trie state count, alphabet stride, and max pattern length
+// over already-sorted non-empty patterns without allocating the trie.
+func estimateTrieSize(patterns []string) (numStates, stride, maxLen int) {
+	numStates = 1
+	var used [256]bool
+	prev := ""
+	for _, p := range patterns {
+		if len(p) > maxLen {
+			maxLen = len(p)
+		}
+		n := 0
+		for n < len(p) && n < len(prev) && p[n] == prev[n] {
+			n++
+		}
+		numStates += len(p) - n
+		for i := n; i < len(p); i++ {
+			used[p[i]] = true
+		}
+		prev = p
+	}
+	usedCount := 0
+	for _, u := range used {
+		if u {
+			usedCount++
+		}
+	}
+	if usedCount == 256 {
+		stride = 256
+	} else {
+		stride = usedCount + 1
+	}
+	return numStates, stride, maxLen
+}
+
 func compilePatterns(seen map[string]bool) *Redactor {
 	if len(seen) == 0 {
 		return &Redactor{outLen: []int32{0}, depth: []int32{0}}
@@ -160,6 +209,47 @@ func compilePatterns(seen map[string]bool) *Redactor {
 	}
 	sort.Strings(patterns) // deterministic automaton
 
+	numStates, estStride, fullMaxLen := estimateTrieSize(patterns)
+	if int64(numStates)*int64(estStride) > maxDFACells && fullMaxLen > prefixDFALen {
+		if pr := compilePrefixDFA(patterns, seen, fullMaxLen); pr != nil {
+			return pr
+		}
+	}
+	return compileTrie(patterns, seen, nil, fullMaxLen)
+}
+
+// compilePrefixDFA compiles patterns longer than prefixDFALen into a flat DFA keyed by their
+// prefixDFALen-byte prefixes plus exact tail verification. Returns nil if even the prefix DFA
+// would exceed maxDFACells (letting compilePatterns fall back to the failure-link automaton).
+func compilePrefixDFA(patterns []string, seen map[string]bool, fullMaxLen int) *Redactor {
+	// Map every pattern <= prefixDFALen directly; map patterns > prefixDFALen to their prefix.
+	prefSet := make(map[string]struct{}, len(patterns))
+	shortSeen := make(map[string]bool, len(patterns))
+	longByPrefix := map[string][]longPattern{}
+	for _, p := range patterns {
+		tok := seen[p]
+		if len(p) <= prefixDFALen {
+			prefSet[p] = struct{}{}
+			shortSeen[p] = tok
+		} else {
+			pref := p[:prefixDFALen]
+			prefSet[pref] = struct{}{}
+			longByPrefix[pref] = append(longByPrefix[pref], longPattern{pat: p, token: tok})
+		}
+	}
+	prefPatterns := make([]string, 0, len(prefSet))
+	for p := range prefSet {
+		prefPatterns = append(prefPatterns, p)
+	}
+	sort.Strings(prefPatterns)
+	pStates, pStride, _ := estimateTrieSize(prefPatterns)
+	if int64(pStates)*int64(pStride) > maxDFACells {
+		return nil
+	}
+	return compileTrie(prefPatterns, shortSeen, longByPrefix, fullMaxLen)
+}
+
+func compileTrie(patterns []string, seen map[string]bool, longByPrefix map[string][]longPattern, fullMaxLen int) *Redactor {
 	// Build the trie level by level from the sorted patterns. under[s] is the range of
 	// patterns that pass through state s.
 	numStates := 1
@@ -179,8 +269,8 @@ func compilePatterns(seen map[string]bool) *Redactor {
 	under := make([]struct{ lo, hi int32 }, numStates)
 	under[0].hi = int32(len(patterns))
 	var tokMap map[int32][]int32
+	var longMap map[int32][]longPattern
 	var used [256]bool
-	maxLen := 0
 
 	states := int32(1)
 	for s := range int32(numStates) {
@@ -188,15 +278,23 @@ func compilePatterns(seen map[string]bool) *Redactor {
 		lo, hi, d := under[s].lo, under[s].hi, int(depth[s])
 		// The one pattern that ends here sorts before those that go on.
 		if lo < hi && len(patterns[lo]) == d {
-			if seen[patterns[lo]] {
-				if tokMap == nil {
-					tokMap = map[int32][]int32{}
+			pat := patterns[lo]
+			if tok, ok := seen[pat]; ok {
+				if tok {
+					if tokMap == nil {
+						tokMap = map[int32][]int32{}
+					}
+					tokMap[s] = append(tokMap[s], int32(d))
+				} else {
+					outLen[s] = int32(d)
 				}
-				tokMap[s] = append(tokMap[s], int32(d))
-			} else {
-				outLen[s] = int32(d)
 			}
-			maxLen = max(maxLen, d)
+			if lp := longByPrefix[pat]; len(lp) > 0 {
+				if longMap == nil {
+					longMap = map[int32][]longPattern{}
+				}
+				longMap[s] = append(longMap[s], lp...)
+			}
 			lo++
 		}
 		for lo < hi {
@@ -218,7 +316,7 @@ func compilePatterns(seen map[string]bool) *Redactor {
 	r := &Redactor{
 		outLen: outLen,
 		depth:  depth,
-		maxLen: maxLen,
+		maxLen: fullMaxLen,
 	}
 
 	// Build byte -> equivalence class map. All bytes absent from every pattern share class 0.
@@ -256,6 +354,12 @@ func compilePatterns(seen map[string]bool) *Redactor {
 		if t := tokMap[fn]; len(t) > 0 {
 			tokMap[n] = append(tokMap[n], t...)
 		}
+		if lp := longMap[fn]; len(lp) > 0 {
+			if longMap == nil {
+				longMap = map[int32][]longPattern{}
+			}
+			longMap[n] = append(longMap[n], lp...)
+		}
 	}
 
 	if cells <= maxDFACells {
@@ -279,6 +383,13 @@ func compilePatterns(seen map[string]bool) *Redactor {
 			for st, lens := range tokMap {
 				r.tok[st] = lens
 				outLen[st] |= tokFlag
+			}
+		}
+		if len(longMap) > 0 {
+			r.long = make([][]longPattern, numStates)
+			for st, pats := range longMap {
+				r.long[st] = pats
+				outLen[st] |= longFlag
 			}
 		}
 		// Pre-multiply state IDs by stride and fold the output presence flag into the sign bit.
@@ -375,16 +486,17 @@ func (r *Redactor) spans(b []byte) []span {
 	return out
 }
 
-// scan is spans plus the automaton state after the last byte, whose depth is the length of the
-// longest suffix of b that could still grow into a match.
+// scan is spans plus the length of the longest suffix of b that could still grow into a match
+// (for Stream lookback).
 //
 // prev is the byte that precedes b (already emitted by a Stream), or -1: whole-token matches
 // need it to tell a token from the end of a longer word.
-func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
+func (r *Redactor) scan(b []byte, prev int) ([]span, int) {
 	if r.Empty() || len(b) == 0 {
 		return nil, 0
 	}
 	var out []span
+	pending := 0
 	if dfa := r.dfa32; dfa != nil {
 		alpha := &r.alpha
 		var row uint32
@@ -393,10 +505,11 @@ func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
 			if int32(row) < 0 {
 				row &^= dfa32OutBit
 				st := int32(row / r.stride)
-				out = r.recordMatchBytes(out, b, i, st, r.outLen[st], prev)
+				out, pending = r.recordMatchBytes(out, b, i, st, r.outLen[st], prev, pending)
 			}
 		}
-		return out, int32(row / r.stride)
+		st := int32(row / r.stride)
+		return out, max(int(r.depth[st]), pending)
 	}
 	if dfa := r.dfa16; dfa != nil {
 		alpha := &r.alpha
@@ -406,10 +519,11 @@ func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
 			if int16(row) < 0 {
 				row &^= dfa16OutBit
 				st := int32(uint32(row) / r.stride)
-				out = r.recordMatchBytes(out, b, i, st, r.outLen[st], prev)
+				out, pending = r.recordMatchBytes(out, b, i, st, r.outLen[st], prev, pending)
 			}
 		}
-		return out, int32(uint32(row) / r.stride)
+		st := int32(uint32(row) / r.stride)
+		return out, max(int(r.depth[st]), pending)
 	}
 	outLen := r.outLen
 	s := int32(0)
@@ -424,17 +538,18 @@ func (r *Redactor) scan(b []byte, prev int) ([]span, int32) {
 			r.step(&s, c)
 		}
 		if o := outLen[s]; o != 0 {
-			out = r.recordMatchBytes(out, b, i, s, o, prev)
+			out, pending = r.recordMatchBytes(out, b, i, s, o, prev, pending)
 		}
 	}
-	return out, s
+	return out, max(int(r.depth[s]), pending)
 }
 
-func (r *Redactor) scanString(b string, prev int) ([]span, int32) {
+func (r *Redactor) scanString(b string, prev int) ([]span, int) {
 	if r.Empty() || len(b) == 0 {
 		return nil, 0
 	}
 	var out []span
+	pending := 0
 	if dfa := r.dfa32; dfa != nil {
 		alpha := &r.alpha
 		var row uint32
@@ -443,10 +558,11 @@ func (r *Redactor) scanString(b string, prev int) ([]span, int32) {
 			if int32(row) < 0 {
 				row &^= dfa32OutBit
 				st := int32(row / r.stride)
-				out = r.recordMatchString(out, b, i, st, r.outLen[st], prev)
+				out, pending = r.recordMatchString(out, b, i, st, r.outLen[st], prev, pending)
 			}
 		}
-		return out, int32(row / r.stride)
+		st := int32(row / r.stride)
+		return out, max(int(r.depth[st]), pending)
 	}
 	if dfa := r.dfa16; dfa != nil {
 		alpha := &r.alpha
@@ -456,10 +572,11 @@ func (r *Redactor) scanString(b string, prev int) ([]span, int32) {
 			if int16(row) < 0 {
 				row &^= dfa16OutBit
 				st := int32(uint32(row) / r.stride)
-				out = r.recordMatchString(out, b, i, st, r.outLen[st], prev)
+				out, pending = r.recordMatchString(out, b, i, st, r.outLen[st], prev, pending)
 			}
 		}
-		return out, int32(uint32(row) / r.stride)
+		st := int32(uint32(row) / r.stride)
+		return out, max(int(r.depth[st]), pending)
 	}
 	outLen := r.outLen
 	s := int32(0)
@@ -474,14 +591,18 @@ func (r *Redactor) scanString(b string, prev int) ([]span, int32) {
 			r.step(&s, c)
 		}
 		if o := outLen[s]; o != 0 {
-			out = r.recordMatchString(out, b, i, s, o, prev)
+			out, pending = r.recordMatchString(out, b, i, s, o, prev, pending)
 		}
 	}
-	return out, s
+	return out, max(int(r.depth[s]), pending)
 }
 
-func (r *Redactor) recordMatchBytes(out []span, b []byte, i int, s, o int32, prev int) []span {
-	l := int(o &^ tokFlag)
+func bytesEqualString(b []byte, s string) bool {
+	return len(b) == len(s) && string(b) == s
+}
+
+func (r *Redactor) recordMatchBytes(out []span, b []byte, i int, s, o int32, prev, pending int) ([]span, int) {
+	l := int(o &^ (tokFlag | longFlag))
 	if o&tokFlag != 0 {
 		for _, t := range r.tok[s] {
 			if int(t) > l && i+1-int(t) >= 0 && tokenFitsBytes(b, i+1-int(t), i+1, prev) {
@@ -489,14 +610,37 @@ func (r *Redactor) recordMatchBytes(out []span, b []byte, i int, s, o int32, pre
 			}
 		}
 	}
-	if l == 0 {
-		return out
+	if l > 0 {
+		out = mergeSpan(out, span{i + 1 - l, i + 1})
 	}
-	return mergeSpan(out, span{i + 1 - l, i + 1})
+	if o&longFlag != 0 {
+		start := i + 1 - prefixDFALen
+		for _, lp := range r.long[s] {
+			end := start + len(lp.pat)
+			if end <= len(b) {
+				if n := len(out); n > 0 && out[n-1].start <= start && out[n-1].end >= end {
+					continue
+				}
+				if bytesEqualString(b[start+prefixDFALen:end], lp.pat[prefixDFALen:]) {
+					if !lp.token || tokenFitsBytes(b, start, end, prev) {
+						out = mergeSpan(out, span{start, end})
+					}
+				}
+			} else {
+				avail := len(b) - (start + prefixDFALen)
+				if avail == 0 || bytesEqualString(b[start+prefixDFALen:], lp.pat[prefixDFALen:prefixDFALen+avail]) {
+					if d := len(b) - start; d > pending {
+						pending = d
+					}
+				}
+			}
+		}
+	}
+	return out, pending
 }
 
-func (r *Redactor) recordMatchString(out []span, b string, i int, s, o int32, prev int) []span {
-	l := int(o &^ tokFlag)
+func (r *Redactor) recordMatchString(out []span, b string, i int, s, o int32, prev, pending int) ([]span, int) {
+	l := int(o &^ (tokFlag | longFlag))
 	if o&tokFlag != 0 {
 		for _, t := range r.tok[s] {
 			if int(t) > l && i+1-int(t) >= 0 && tokenFitsString(b, i+1-int(t), i+1, prev) {
@@ -504,10 +648,33 @@ func (r *Redactor) recordMatchString(out []span, b string, i int, s, o int32, pr
 			}
 		}
 	}
-	if l == 0 {
-		return out
+	if l > 0 {
+		out = mergeSpan(out, span{i + 1 - l, i + 1})
 	}
-	return mergeSpan(out, span{i + 1 - l, i + 1})
+	if o&longFlag != 0 {
+		start := i + 1 - prefixDFALen
+		for _, lp := range r.long[s] {
+			end := start + len(lp.pat)
+			if end <= len(b) {
+				if n := len(out); n > 0 && out[n-1].start <= start && out[n-1].end >= end {
+					continue
+				}
+				if b[start+prefixDFALen:end] == lp.pat[prefixDFALen:] {
+					if !lp.token || tokenFitsString(b, start, end, prev) {
+						out = mergeSpan(out, span{start, end})
+					}
+				}
+			} else {
+				avail := len(b) - (start + prefixDFALen)
+				if avail == 0 || b[start+prefixDFALen:] == lp.pat[prefixDFALen:prefixDFALen+avail] {
+					if d := len(b) - start; d > pending {
+						pending = d
+					}
+				}
+			}
+		}
+	}
+	return out, pending
 }
 
 func mergeSpan(out []span, sp span) []span {
@@ -515,11 +682,16 @@ func mergeSpan(out []span, sp span) []span {
 		if sp.start < out[k].start {
 			out[k].start = sp.start
 		}
-		out[k].end = sp.end
+		if sp.end > out[k].end {
+			out[k].end = sp.end
+		}
 		// a longer match can swallow earlier spans
 		for k > 0 && out[k].start <= out[k-1].end {
 			if out[k-1].start < out[k].start {
 				out[k].start = out[k-1].start
+			}
+			if out[k-1].end > out[k].end {
+				out[k].end = out[k-1].end
 			}
 			out[k-1] = out[k]
 			out = out[:k]

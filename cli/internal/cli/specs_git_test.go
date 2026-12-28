@@ -63,7 +63,7 @@ func TestGitConnectReadsTheTokenFromStdin(t *testing.T) {
 // No command carries a token as a flag value, so none can leave one in shell history.
 func TestGitCommandsHaveNoTokenValueFlag(t *testing.T) {
 	for _, name := range []string{"git connect", "git rotate", "git rename"} {
-		for _, p := range reg.byName[name].cmd.Params {
+		for _, p := range getRegistry().byName[name].cmd.Params {
 			if p.Name == "token" || p.Name == "password" {
 				t.Errorf("%s has a --%s flag", name, p.Name)
 			}

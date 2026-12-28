@@ -38,6 +38,28 @@ func (s *orgStore) ProjectMembers(ctx context.Context, projectID string) ([]core
 	return ms, us, rows.Err()
 }
 
+func (s *orgStore) AllProjectMemberships(ctx context.Context) ([]core.ProjectMembership, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, project_id, user_id, role, created_by, created_at, updated_at
+		FROM project_memberships WHERE org_id = ? ORDER BY created_at, project_id, user_id`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.ProjectMembership{}
+	for rows.Next() {
+		var pm core.ProjectMembership
+		var role string
+		var cr, up int64
+		if err := rows.Scan(&pm.OrgID, &pm.ProjectID, &pm.UserID, &role, &pm.CreatedBy, &cr, &up); err != nil {
+			return nil, err
+		}
+		pm.Role = core.NormalizeRole(core.Role(role))
+		pm.CreatedAt, pm.UpdatedAt = fromTS(cr), fromTS(up)
+		out = append(out, pm)
+	}
+	return out, rows.Err()
+}
+
 func (s *orgStore) UserProjectMemberships(ctx context.Context, userID string) ([]core.ProjectMembership, error) {
 	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, project_id, user_id, role, created_by, created_at, updated_at
 		FROM project_memberships WHERE org_id = ? AND user_id = ? ORDER BY created_at, project_id`, s.org, userID)

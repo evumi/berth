@@ -1,7 +1,7 @@
 import * as React from 'react'
-import { onServerWarnings } from '@/lib/api'
+import { onServerWarnings } from '@/lib/http'
 import { quotaWarningText, useT } from '@/i18n'
-import { toast } from './ui/feedback'
+import { toast } from './ui/toaster'
 
 /** Shows quota advisories from successful requests (e.g. over a hardware-derived budget). */
 export function ServerWarnings() {

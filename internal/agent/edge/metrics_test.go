@@ -241,9 +241,7 @@ func TestEdgeLatencyTrackerConcurrentBeginDoneAndPrune(t *testing.T) {
 	sh.mu.Lock()
 	sh.pruneLocked(clock())
 	sh.mu.Unlock()
-	oldSL.mu.Lock()
-	wasPruned := oldSL.pruned
-	oldSL.mu.Unlock()
+	wasPruned := oldSL.pruned.Load()
 	if !wasPruned {
 		t.Fatal("expected idle serviceLatency to be marked pruned")
 	}

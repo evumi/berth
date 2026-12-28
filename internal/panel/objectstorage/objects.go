@@ -201,28 +201,33 @@ func (m *Manager) PatchBucketSettings(ctx context.Context, org, project, env, id
 	return b, nil
 }
 func (m *Manager) ListObjects(ctx context.Context, org, project, env, id, prefix, cursor string, limit int) (*ObjectPage, error) {
-	unlock := m.lock(org, project)
-	defer unlock()
+	unlock := m.rlock(org, project)
 	os, p, e, err := m.scope(ctx, org, project, env)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	if err = enabled(d); err != nil {
+		unlock()
 		return nil, err
 	}
 	b, err := bucket(d, e.ID, id)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
+	bucketName := b.Name
 	c, err := m.primary(ctx, os, d)
+	unlock()
 	if err != nil {
 		return nil, err
 	}
-	v, err := c.List(ctx, b.Name, prefix, cursor, limit, false)
+	v, err := c.List(ctx, bucketName, prefix, cursor, limit, false)
 	if err != nil {
 		return nil, upstreamError(err)
 	}
@@ -244,38 +249,82 @@ func (m *Manager) Presign(ctx context.Context, org, project, env, id string, in 
 	if strings.ContainsAny(in.ContentType, "\r\n") {
 		return nil, invalid("content_type", "Invalid content type.")
 	}
-	unlock := m.lock(org, project)
-	defer unlock()
+	var bucketName, endpoint string
+	var c Client
+	unlock := m.rlock(org, project)
 	os, p, e, err := m.scope(ctx, org, project, env)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
 	if err = enabled(d); err != nil {
+		unlock()
 		return nil, err
 	}
 	b, err := bucket(d, e.ID, id)
 	if err != nil {
+		unlock()
 		return nil, err
 	}
-	if err = m.ensureDomain(ctx, org, os, p, e, d); err != nil {
-		return nil, err
+	needsEnsure := m.EnsureDomain != nil && (d.DefaultDomain == "" || d.PrimaryDomain == "")
+	if !needsEnsure {
+		bucketName = b.Name
+		endpoint, err = m.endpointHost(ctx, os, d)
+		if err == nil && endpoint != "" {
+			c, err = m.primary(ctx, os, d)
+		}
+		unlock()
+		if err != nil {
+			return nil, err
+		}
+		if endpoint == "" {
+			return nil, unavailable()
+		}
+	} else {
+		unlock()
+		wunlock := m.lock(org, project)
+		os, p, e, err = m.scope(ctx, org, project, env)
+		if err != nil {
+			wunlock()
+			return nil, err
+		}
+		d, err = load(ctx, os, p.ID)
+		if err != nil {
+			wunlock()
+			return nil, err
+		}
+		if err = enabled(d); err != nil {
+			wunlock()
+			return nil, err
+		}
+		b, err = bucket(d, e.ID, id)
+		if err != nil {
+			wunlock()
+			return nil, err
+		}
+		if err = m.ensureDomain(ctx, org, os, p, e, d); err != nil {
+			wunlock()
+			return nil, err
+		}
+		bucketName = b.Name
+		endpoint, err = m.endpointHost(ctx, os, d)
+		if err == nil && endpoint != "" {
+			c, err = m.primary(ctx, os, d)
+		}
+		wunlock()
+		if err != nil {
+			return nil, err
+		}
+		if endpoint == "" {
+			return nil, unavailable()
+		}
 	}
-	endpoint, err := m.endpointHost(ctx, os, d)
-	if err != nil {
-		return nil, err
-	}
-	if endpoint == "" {
-		return nil, unavailable()
-	}
-	c, err := m.primary(ctx, os, d)
-	if err != nil {
-		return nil, err
-	}
-	u, err := c.Presign(ctx, "https://"+endpoint, b.Name, in)
+	u, err := c.Presign(ctx, "https://"+endpoint, bucketName, in)
 	if err != nil {
 		return nil, upstreamError(err)
 	}
@@ -294,29 +343,40 @@ func (m *Manager) DeleteObjects(ctx context.Context, org, project, env, id strin
 			return invalid("keys", "An object key is invalid.")
 		}
 	}
-	unlock := m.lock(org, project)
-	defer unlock()
+	unlock := m.rlock(org, project)
 	os, p, e, err := m.scope(ctx, org, project, env)
 	if err != nil {
+		unlock()
 		return err
 	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
+		unlock()
 		return err
 	}
 	if err = enabled(d); err != nil {
+		unlock()
 		return err
 	}
 	b, err := bucket(d, e.ID, id)
 	if err != nil {
+		unlock()
 		return err
 	}
+	bucketName := b.Name
 	c, err := m.primary(ctx, os, d)
+	unlock()
 	if err != nil {
 		return err
 	}
+	if bd, ok := c.(batchDeleter); ok && len(keys) > 1 {
+		if err = bd.DeleteBatch(ctx, bucketName, keys); err != nil {
+			return upstreamError(err)
+		}
+		return nil
+	}
 	for _, key := range keys {
-		if err = c.Delete(ctx, b.Name, key); err != nil {
+		if err = c.Delete(ctx, bucketName, key); err != nil {
 			return upstreamError(err)
 		}
 	}

@@ -127,6 +127,26 @@ func IsInternalDispatch(ctx context.Context) bool {
 	return v
 }
 
+type preauthBearerKey struct{}
+
+// WithPreauthenticatedBearer attaches a Bearer already authenticated by /mcp to an internal
+// dispatch context so /api/v1 skips duplicate DB token lookups across batched MCP calls.
+// LoadUser honors it ONLY when IsInternalDispatch(ctx) is also true.
+func WithPreauthenticatedBearer(ctx context.Context, b *Bearer) context.Context {
+	if b == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, preauthBearerKey{}, b)
+}
+
+func preauthenticatedBearer(ctx context.Context) *Bearer {
+	if !IsInternalDispatch(ctx) {
+		return nil
+	}
+	b, _ := ctx.Value(preauthBearerKey{}).(*Bearer)
+	return b
+}
+
 type mcpCallKey struct{}
 
 // MCPCall is the MCP tool call behind an internally dispatched request; the API audits

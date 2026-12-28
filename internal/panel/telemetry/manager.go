@@ -728,13 +728,13 @@ func (m *Manager) SweepAll(ctx context.Context) {
 			}
 		}
 
-		if err := m.cfg.Store.PruneEdgeTraffic(ctx, o.ID, o.Slug, cfg.EdgeHotDays, now); err != nil {
+		if err := m.cfg.Store.pruneEdgeTraffic(ctx, o.ID, o.Slug, cfg.EdgeHotDays, now, false); err != nil {
 			m.cfg.Log.Warn("telemetry prune edge traffic", "org", o.ID, "err", err)
 		}
-		if err := m.cfg.Store.PruneServiceMetrics(ctx, o.ID, o.Slug, core.TelemetryDefaultMetrics1mDays, cfg.Metrics1hDays, now); err != nil {
+		if err := m.cfg.Store.pruneServiceMetrics(ctx, o.ID, o.Slug, core.TelemetryDefaultMetrics1mDays, cfg.Metrics1hDays, now, false); err != nil {
 			m.cfg.Log.Warn("telemetry prune service metrics", "org", o.ID, "err", err)
 		}
-		if err := m.cfg.Store.PruneHTTPMetrics(ctx, o.ID, o.Slug, core.TelemetryDefaultMetrics1mDays, cfg.Metrics1hDays, now); err != nil {
+		if err := m.cfg.Store.pruneHTTPMetrics(ctx, o.ID, o.Slug, core.TelemetryDefaultMetrics1mDays, cfg.Metrics1hDays, now, false); err != nil {
 			m.cfg.Log.Warn("telemetry prune http metrics", "org", o.ID, "err", err)
 		}
 
@@ -747,8 +747,12 @@ func (m *Manager) SweepAll(ctx context.Context) {
 			coldWAFWM = cold.ColdWatermarkSec(o.Slug, core.ColdDatasetWAFEvents)
 		}
 		wafBefore := now.Add(-time.Duration(wafRetainDays) * 24 * time.Hour)
-		if err := m.cfg.Store.PruneWAFEvents(ctx, o.ID, o.Slug, wafBefore, coldWAFWM, pauseWAF, now); err != nil {
+		if err := m.cfg.Store.pruneWAFEvents(ctx, o.ID, o.Slug, wafBefore, coldWAFWM, pauseWAF, now, false); err != nil {
 			m.cfg.Log.Warn("telemetry prune waf events", "org", o.ID, "err", err)
+		}
+		// Coalesce incremental_vacuum + WAL checkpoint to once per org after all 4 hot prunes.
+		if err := m.cfg.Store.ReclaimOrgHot(ctx, o.ID, o.Slug); err != nil {
+			m.cfg.Log.Warn("telemetry reclaim org hot db", "org", o.ID, "err", err)
 		}
 
 		if _, err := m.cfg.Store.SealPastYears(ctx, o.ID, o.Slug, now); err != nil {

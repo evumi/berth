@@ -94,7 +94,7 @@ func runCase(t *testing.T, c specCase) (capture, string) {
 	if c.spec == "static stats" && (!strings.Contains(out.String(), "123") || !strings.Contains(out.String(), "45") || strings.Contains(out.String(), "series") || strings.Contains(out.String(), "summary")) {
 		t.Errorf("expected the traffic summary only, got %s", out.String())
 	}
-	if sp := reg.byName[c.spec]; sp != nil && sp.out == outUpload {
+	if sp := getRegistry().byName[c.spec]; sp != nil && sp.out == outUpload {
 		if string(got.body) != c.file {
 			t.Fatalf("%v: uploaded %q, want %q", c.args, got.body, c.file)
 		}
@@ -145,15 +145,17 @@ func TestEverySpecIsCoveredAndListed(t *testing.T) {
 		}
 	}
 	var help bytes.Buffer
+	reg := getRegistry()
+	nu := getNounUse()
 	for _, noun := range reg.nouns() {
 		if err := reg.help(&help, noun); err != nil {
 			t.Fatal(err)
 		}
-		if nounUse[noun] == "" {
+		if nu[noun] == "" {
 			t.Errorf("group %s has no description", noun)
 		}
 	}
-	for _, s := range specs {
+	for _, s := range getSpecs() {
 		if !covered[s.name] {
 			t.Errorf("no request test for %q", s.name)
 		}

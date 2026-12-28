@@ -33,7 +33,18 @@ func durableScripts(ctx context.Context, ex Execer, calls ...scriptCall) ([]*age
 	if r, ok := ex.(ReplicaAcker); ok {
 		replicas = max(r.ReplicaAcks(), 0)
 	}
-	waitCmd := [][]byte{cmdWAITAOF, argOne, []byte(strconv.Itoa(replicas)), argWaitAOFTimeout}
+	var repArg []byte
+	switch replicas {
+	case 0:
+		repArg = argZero
+	case 1:
+		repArg = argOne
+	case 2:
+		repArg = argTwo
+	default:
+		repArg = []byte(strconv.Itoa(replicas))
+	}
+	waitCmd := [][]byte{cmdWAITAOF, argOne, repArg, argWaitAOFTimeout}
 	pipeline := make([][][]byte, len(calls)+1)
 	for i := range calls {
 		pipeline[i] = calls[i].cmd
@@ -124,4 +135,14 @@ func durableOneScript(ctx context.Context, ex Execer, call scriptCall) (*agentpb
 		return nil, err
 	}
 	return r[0], nil
+}
+
+// replicatedOrFastScript skips WAITAOF on single-node (ReplicaAcks() == 0) Claim/Tick calls
+// because queues are at-least-once and single-node restarts redeliver cleanly, while still
+// enforcing WAITAOF when replicated (ReplicaAcks() > 0) so failover never loses state.
+func replicatedOrFastScript(ctx context.Context, ex Execer, call scriptCall) (*agentpb.ValkeyReply, error) {
+	if r, ok := ex.(ReplicaAcker); ok && r.ReplicaAcks() > 0 {
+		return durableOneScript(ctx, ex, call)
+	}
+	return oneScript(ctx, ex, call)
 }

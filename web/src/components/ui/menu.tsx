@@ -72,6 +72,17 @@ export function MenuSeparator() {
   return <M.Separator className="mx-2 my-1 h-px bg-border-light" />
 }
 
+const HasTooltipProvider = React.createContext(false)
+
+/** Single app-level Tooltip.Provider hoisted into the shell so Tooltips share skip-delay state. */
+export function TooltipProvider({ children }: { children: React.ReactNode }) {
+  return (
+    <T.Provider delayDuration={300} skipDelayDuration={150}>
+      <HasTooltipProvider.Provider value>{children}</HasTooltipProvider.Provider>
+    </T.Provider>
+  )
+}
+
 export function Tooltip({
   content,
   children,
@@ -81,22 +92,22 @@ export function Tooltip({
   children: React.ReactNode
   side?: 'top' | 'bottom' | 'left' | 'right'
 }) {
-  return (
-    <T.Provider delayDuration={300}>
-      <T.Root>
-        <T.Trigger asChild>{children}</T.Trigger>
-        <T.Portal>
-          <T.Content
-            side={side}
-            sideOffset={6}
-            className="z-50 max-w-80 rounded-sm bg-surface-strong px-2 py-1 font-desc text-xs text-body shadow-popover ring-[0.5px] ring-border-light data-[state=delayed-open]:animate-fade-in"
-          >
-            {content}
-          </T.Content>
-        </T.Portal>
-      </T.Root>
-    </T.Provider>
+  const hasProvider = React.useContext(HasTooltipProvider)
+  const tree = (
+    <T.Root>
+      <T.Trigger asChild>{children}</T.Trigger>
+      <T.Portal>
+        <T.Content
+          side={side}
+          sideOffset={6}
+          className="z-50 max-w-80 rounded-sm bg-surface-strong px-2 py-1 font-desc text-xs text-body shadow-popover ring-[0.5px] ring-border-light data-[state=delayed-open]:animate-fade-in"
+        >
+          {content}
+        </T.Content>
+      </T.Portal>
+    </T.Root>
   )
+  return hasProvider ? tree : <T.Provider delayDuration={300} skipDelayDuration={150}>{tree}</T.Provider>
 }
 
 export function Switch({ className, ...props }: React.ComponentProps<typeof S.Root>) {

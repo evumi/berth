@@ -47,7 +47,8 @@ func (d *dispatcher) pullWithProgress(ctx context.Context, id string, req *agent
 	agg := newPullAggregator(time.Now, func(s string) {
 		d.deployLine(ctx, id, false, red.Redact([]byte(s+"\n")))
 	})
-	err := d.rt.PullImage(docker.WithPullProgress(ctx, agg.observe), req.GetImage(), req.GetAuth())
+	pctx := docker.WithPullOrg(ctx, req.GetOrgId(), req.GetProjectId())
+	err := d.rt.PullImage(docker.WithPullProgress(pctx, agg.observe), req.GetImage(), req.GetAuth())
 	agg.finish(err == nil)
 	d.deployEOF(ctx, id)
 	return err

@@ -32,6 +32,159 @@ type sqlConn struct {
 	pg bool
 }
 
+// splitConn routes non-transactional read-only queries to the SQLite reader pool and all writes
+// (including INSERT/UPDATE/DELETE ... RETURNING) to the single-connection writer pool.
+type splitConn struct {
+	write *sqlConn
+	read  *sqlConn
+}
+
+func (s *splitConn) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	return s.write.ExecContext(ctx, q, args...)
+}
+
+func (s *splitConn) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if isReadOnlyQuery(q) {
+		return s.read.QueryContext(ctx, q, args...)
+	}
+	return s.write.QueryContext(ctx, q, args...)
+}
+
+func (s *splitConn) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	if isReadOnlyQuery(q) {
+		return s.read.QueryRowContext(ctx, q, args...)
+	}
+	return s.write.QueryRowContext(ctx, q, args...)
+}
+
+func (s *splitConn) PrepareContext(ctx context.Context, q string) (*sqlStmt, error) {
+	if isReadOnlyQuery(q) {
+		return s.read.PrepareContext(ctx, q)
+	}
+	return s.write.PrepareContext(ctx, q)
+}
+
+// isReadOnlyQuery reports whether q is a pure read-only SQLite query (SELECT or WITH ... SELECT)
+// safe to execute on the query_only reader pool. Statements with write clauses (INSERT/UPDATE/DELETE
+// including RETURNING, PRAGMA, DDL, VACUUM) return false and run on the writer pool.
+func isReadOnlyQuery(q string) bool {
+	i := skipSQLTrivia(q, 0)
+	tok, next := readSQLWord(q, i)
+	if strings.EqualFold(tok, "SELECT") {
+		return true
+	}
+	if !strings.EqualFold(tok, "WITH") {
+		return false
+	}
+	// Walk past CTE definitions (each ending in `(...)` at depth 0) to inspect the main verb.
+	depth := 0
+	seenCTEBody := false
+	for pos := next; pos < len(q); {
+		pos = skipSQLTrivia(q, pos)
+		if pos >= len(q) {
+			return false
+		}
+		ch := q[pos]
+		switch ch {
+		case '\'':
+			pos = skipSQLQuoted(q, pos, '\'')
+		case '"':
+			pos = skipSQLQuoted(q, pos, '"')
+		case '(':
+			depth++
+			pos++
+		case ')':
+			if depth > 0 {
+				depth--
+				if depth == 0 && seenCTEBody {
+					// Look ahead past the CTE body closing paren.
+					la := skipSQLTrivia(q, pos+1)
+					if la < len(q) && q[la] == ',' {
+						seenCTEBody = false
+						pos = la + 1
+						continue
+					}
+					verb, _ := readSQLWord(q, la)
+					return strings.EqualFold(verb, "SELECT") || strings.EqualFold(verb, "VALUES")
+				}
+			}
+			pos++
+		default:
+			if depth == 0 && isSQLIdentStart(ch) {
+				w, end := readSQLWord(q, pos)
+				if strings.EqualFold(w, "AS") {
+					seenCTEBody = true
+				}
+				pos = end
+			} else {
+				pos++
+			}
+		}
+	}
+	return false
+}
+
+func skipSQLTrivia(q string, i int) int {
+	for i < len(q) {
+		switch {
+		case q[i] == ' ' || q[i] == '\t' || q[i] == '\n' || q[i] == '\r':
+			i++
+		case q[i] == '-' && i+1 < len(q) && q[i+1] == '-':
+			i += 2
+			for i < len(q) && q[i] != '\n' {
+				i++
+			}
+		case q[i] == '/' && i+1 < len(q) && q[i+1] == '*':
+			i += 2
+			for i+1 < len(q) && !(q[i] == '*' && q[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(q) {
+				i += 2
+			} else {
+				i = len(q)
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipSQLQuoted(q string, i int, quote byte) int {
+	i++
+	for i < len(q) {
+		if q[i] == quote {
+			if i+1 < len(q) && q[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+func isSQLIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isSQLIdentPart(c byte) bool {
+	return isSQLIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func readSQLWord(q string, i int) (string, int) {
+	if i >= len(q) || !isSQLIdentStart(q[i]) {
+		return "", i
+	}
+	j := i + 1
+	for j < len(q) && isSQLIdentPart(q[j]) {
+		j++
+	}
+	return q[i:j], j
+}
+
 // sqlTx is a transaction on sqlConn with the same rewriting.
 type sqlTx struct {
 	*sql.Tx

@@ -2,6 +2,7 @@ package build
 
 import (
 	"encoding/json"
+	"runtime"
 	"testing"
 
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
@@ -21,8 +22,10 @@ func TestBuildkitdDefaultLimits(t *testing.T) {
 	if r.Memory <= 0 || r.Memory > 4<<30 || r.MemorySwap != r.Memory {
 		t.Errorf("memory %d swap %d", r.Memory, r.MemorySwap)
 	}
-	if r.NanoCPUs < 1e9 || r.NanoCPUs > 2e9 {
-		t.Errorf("cpus %d", r.NanoCPUs)
+	hostCPUs := max(int64(runtime.NumCPU())*1e9, int64(1e9))
+	wantCPU := min(max(int64(2e9), int64(runtime.NumCPU())*3e9/4), hostCPUs)
+	if r.NanoCPUs != wantCPU {
+		t.Errorf("cpus %d, want %d", r.NanoCPUs, wantCPU)
 	}
 
 	u, err := New(Config{BuildkitMemoryBytes: -1, BuildkitNanoCPUs: -1, BuildkitPidsLimit: -1})

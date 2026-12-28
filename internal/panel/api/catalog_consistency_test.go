@@ -203,4 +203,8 @@ var withoutCommand = map[string]bool{
 	"GET /orgs/{org}/projects/{project}/environments/{env}/flags/versions":           true,
 	"GET /orgs/{org}/projects/{project}/environments/{env}/flags/versions/{version}": true,
 	"POST /orgs/{org}/projects/{project}/environments/{env}/flags/rollback":          true,
+	// Composite UI summary, SSE invalidation stream, and batch deployment endpoints.
+	"GET /orgs/{org}/nav-summary":        true,
+	"GET /orgs/{org}/events":             true,
+	"POST /orgs/{org}/deployments/batch": true,
 }

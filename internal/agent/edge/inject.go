@@ -156,29 +156,41 @@ func (s *Server) injectPage(resp *http.Response, pg pageInfo) {
 	resp.TransferEncoding = nil
 }
 
+// injectChunkPool reuses 32 KiB read chunks across streaming HTML injections.
+var injectChunkPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
+}
+
+var injectGzipPool sync.Pool
+
 // injector is the streaming body. buf holds bytes read but not yet released: from cand (the
 // last </body>) on when there is one, else the last len("</body>")-1 bytes (a tag split
 // across reads).
 type injector struct {
-	body    io.ReadCloser
-	gz      bool
-	src     io.Reader // body, or a gzip reader over it (created on the first Read)
-	hold    int
-	release func()
-	once    sync.Once
+	body     io.ReadCloser
+	gz       bool
+	zr       *gzip.Reader
+	src      io.Reader // body, or a gzip reader over it (created on the first Read)
+	hold     int
+	release  func()
+	once     sync.Once
 
 	snippets  []string // inserted before the last </body>
 	analytics string   // inserted after snippets unless a tracker of the page came first
 	note      func(outcome string)
 	sniff     *trackerSniff
 
-	buf     []byte
-	base    int64 // offset in the decoded body of buf[0]
-	cand    int   // index of the last </body> in buf, -1 none
-	scanned int   // buf[:scanned] has been searched
-	out     []byte
-	err     error // from src, returned once out is drained
-	chunk   []byte
+	buf      []byte
+	base     int64 // offset in the decoded body of buf[0]
+	cand     int   // index of the last </body> in buf, -1 none
+	scanned  int   // buf[:scanned] has been searched
+	out      []byte
+	err      error // from src, returned once out is drained
+	chunkPtr *[]byte
+	chunk    []byte
 }
 
 func (in *injector) Read(p []byte) (int, error) {
@@ -198,14 +210,26 @@ func (in *injector) Read(p []byte) (int, error) {
 func (in *injector) fill() {
 	if in.src == nil {
 		in.cand = -1
-		in.chunk = make([]byte, 32<<10)
+		in.chunkPtr = injectChunkPool.Get().(*[]byte)
+		in.chunk = *in.chunkPtr
 		in.src = in.body
 		if in.gz {
-			zr, err := gzip.NewReader(in.body)
+			var zr *gzip.Reader
+			var err error
+			if pooled := injectGzipPool.Get(); pooled != nil {
+				zr = pooled.(*gzip.Reader)
+				err = zr.Reset(in.body)
+			} else {
+				zr, err = gzip.NewReader(in.body)
+			}
 			if err != nil {
+				if zr != nil {
+					injectGzipPool.Put(zr)
+				}
 				in.err = err
 				return
 			}
+			in.zr = zr
 			in.src = zr
 		}
 	}
@@ -283,18 +307,66 @@ func (in *injector) count(outcome string) {
 	}
 }
 
-func (in *injector) done() { in.once.Do(in.release) }
+func (in *injector) done() {
+	in.once.Do(func() {
+		if in.chunkPtr != nil {
+			injectChunkPool.Put(in.chunkPtr)
+			in.chunkPtr = nil
+			in.chunk = nil
+		}
+		if in.zr != nil {
+			_ = in.zr.Close()
+			injectGzipPool.Put(in.zr)
+			in.zr = nil
+		}
+		if in.release != nil {
+			in.release()
+		}
+	})
+}
 
 func (in *injector) Close() error {
 	in.done()
 	return in.body.Close()
 }
 
+// indexFold locates ASCII tag sep (starting with '<') inside s case-insensitively using
+// SIMD-accelerated bytes.IndexByte to skip non-tag regions at memory bandwidth.
 func indexFold(s, sep []byte) int {
-	for i := 0; i+len(sep) <= len(s); i++ {
-		if s[i] == '<' && bytes.EqualFold(s[i:i+len(sep)], sep) {
-			return i
+	if len(sep) == 0 {
+		return 0
+	}
+	first := sep[0]
+	limit := len(s) - len(sep) + 1
+	for off := 0; off < limit; {
+		i := bytes.IndexByte(s[off:limit], first)
+		if i < 0 {
+			return -1
 		}
+		pos := off + i
+		if equalFoldASCII(s[pos:pos+len(sep)], sep) {
+			return pos
+		}
+		off = pos + 1
 	}
 	return -1
+}
+
+func equalFoldASCII(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }

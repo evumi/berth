@@ -27,18 +27,36 @@ const (
 // analyticsSnippet is the collection script for a host (the routing profile's ScriptURL,
 // DataDomain and DataAPI). Pages load it first-party; the edge proxies to these URLs.
 type analyticsSnippet struct {
-	ScriptURL  string
-	DataDomain string
-	DataAPI    string
+	ScriptURL        string
+	DataDomain       string
+	DataAPI          string
+	cachedHTML       string
+	cachedDirectHTML string
+}
+
+func newAnalyticsSnippet(scriptURL, dataDomain, dataAPI string) *analyticsSnippet {
+	return &analyticsSnippet{
+		ScriptURL:        scriptURL,
+		DataDomain:       dataDomain,
+		DataAPI:          dataAPI,
+		cachedHTML:       snippetHTML(analyticsScriptPath, dataDomain, analyticsEventPath),
+		cachedDirectHTML: snippetHTML(scriptURL, dataDomain, dataAPI),
+	}
 }
 
 func (a *analyticsSnippet) html() string {
+	if a.cachedHTML != "" {
+		return a.cachedHTML
+	}
 	return snippetHTML(analyticsScriptPath, a.DataDomain, analyticsEventPath)
 }
 
 // directHTML loads the script from the provider itself, for pages whose CSP admits the
 // provider but not their own origin.
 func (a *analyticsSnippet) directHTML() string {
+	if a.cachedDirectHTML != "" {
+		return a.cachedDirectHTML
+	}
 	return snippetHTML(a.ScriptURL, a.DataDomain, a.DataAPI)
 }
 

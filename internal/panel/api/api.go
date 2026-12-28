@@ -358,6 +358,10 @@ type server struct {
 	demoLoginIPs *auth.Limiter
 	// flagsEvalLimiter bounds POST .../flags/evaluate per user (flags.go).
 	flagsEvalLimiter revealLimiter
+	// firstOrgID caches the immutable first org ID after /setup completes.
+	firstOrgID atomic.Pointer[string]
+	// orgEvents broadcasts lightweight org-scoped SSE invalidations (IDs & kinds only).
+	orgEvents orgEventHub
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -517,7 +521,7 @@ const apiPrefix = "/api/v1"
 
 func (s *server) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.recoverer, noStore, quotaWarnings)
+	r.Use(s.recoverer, apiCompress, noStore, quotaWarnings)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, notFound("route")) })
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, &Error{Status: http.StatusMethodNotAllowed, Code: codeInvalid, Message: "method not allowed"})
@@ -796,6 +800,9 @@ func (s *server) routes() http.Handler {
 				projAdmin := s.requireProjectAdmin
 				r.Get("/", s.getOrg)
 				r.Get("/quota", s.orgQuota)
+				r.Get("/nav-summary", s.navSummary)
+				r.Get("/events", s.streamOrgEvents)
+				r.With(nonViewer).Post("/deployments/batch", s.createBatchDeployments)
 				r.With(orgWide).Get("/feature-flags", s.getOrgEffectiveFeatureFlags)
 				r.With(owner).Patch("/", s.patchOrg)
 				r.With(orgWide).Get("/members", s.listMembers)
@@ -1177,8 +1184,8 @@ func decode(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
 		if errors.Is(err, io.EOF) {
 			return invalid("", "request body required")
 		}
-		// The decoder's message can quote input; keep it generic.
-		return invalid("", "malformed JSON body")
+		// Name the mismatched field type without echoing untrusted input.
+		return buildSafeJSONError(err)
 	}
 	if dec.More() {
 		return invalid("", "unexpected data after JSON body")
@@ -1246,12 +1253,30 @@ func (s *server) kick() {
 // routesChanged pushes the routes and returns a warning for the caller's response when the
 // push did not reach every ingress node (the change is saved; it applies with a later push).
 // The warning names no node: tenants do not see the platform's nodes.
+const routesChangedFastTimeout = 2 * time.Second
+
 func (s *server) routesChanged(ctx context.Context) string {
 	var warn string
 	if s.d.Routes != nil {
-		if err := s.d.Routes.RefreshRoutes(ctx); err != nil {
-			s.log.WarnContext(ctx, "refresh routes", "err", err)
-			warn = routesWarning(err)
+		done := make(chan error, 1)
+		bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		go func() {
+			defer bgCancel()
+			done <- s.d.Routes.RefreshRoutes(bgCtx)
+		}()
+		timer := time.NewTimer(routesChangedFastTimeout)
+		select {
+		case err := <-done:
+			timer.Stop()
+			if err != nil {
+				s.log.WarnContext(ctx, "refresh routes", "err", err)
+				warn = routesWarning(err)
+			}
+		case <-ctx.Done():
+			timer.Stop()
+			warn = "routes are still propagating to ingress nodes"
+		case <-timer.C:
+			warn = "routes are still propagating to ingress nodes"
 		}
 	}
 	if s.d.Certs != nil {

@@ -641,3 +641,82 @@ func TestCloneRejectsInvalidUser(t *testing.T) {
 		}
 	}
 }
+
+func TestClonePersistentBareMirrorReuseAndIsolation(t *testing.T) {
+	f := newFixture(t)
+	h1 := f.commit(t, "initial", map[string]string{"app.txt": "v1"})
+	must(t, f.repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewTagReferenceName("v1.0.0"), h1)))
+
+	cacheA := filepath.Join(t.TempDir(), "org-a-prod.git")
+	cacheB := filepath.Join(t.TempDir(), "org-b-prod.git")
+
+	// First clone populates persistent bare mirror cacheA.
+	co1, err := Clone(context.Background(), Options{
+		URL: f.url(), Ref: "main", AllowLocal: true, TempDir: t.TempDir(), CacheDir: cacheA,
+	})
+	if err != nil {
+		t.Fatalf("first cached clone: %v", err)
+	}
+	if co1.CommitSHA != h1.String() {
+		t.Fatalf("commit = %s, want %s", co1.CommitSHA, h1)
+	}
+	got, err := os.ReadFile(filepath.Join(co1.Dir, "app.txt"))
+	must(t, err)
+	if string(got) != "v1" {
+		t.Fatalf("app.txt = %q, want v1", got)
+	}
+	co1.Close()
+
+	// Checkout.Close() must remove only the isolated worktree, keeping cacheA intact.
+	if _, err := os.Stat(co1.Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree was not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheA, "HEAD")); err != nil {
+		t.Fatalf("bare mirror was deleted by Checkout.Close: %v", err)
+	}
+
+	// Tag disambiguation works cleanly against the warm mirror.
+	coTag, err := Clone(context.Background(), Options{
+		URL: f.url(), Ref: "v1.0.0", AllowLocal: true, TempDir: t.TempDir(), CacheDir: cacheA,
+	})
+	if err != nil {
+		t.Fatalf("tag clone from mirror: %v", err)
+	}
+	defer coTag.Close()
+	if coTag.CommitSHA != h1.String() {
+		t.Fatalf("tag commit = %s, want %s", coTag.CommitSHA, h1)
+	}
+
+	// Incremental fetch after a new commit picks up v2 cleanly from the same mirror.
+	h2 := f.commit(t, "second", map[string]string{"app.txt": "v2", "new.txt": "ok"})
+	co2, err := Clone(context.Background(), Options{
+		URL: f.url(), Ref: h2.String(), AllowLocal: true, TempDir: t.TempDir(), CacheDir: cacheA,
+	})
+	if err != nil {
+		t.Fatalf("incremental cached clone: %v", err)
+	}
+	defer co2.Close()
+	if co2.CommitSHA != h2.String() {
+		t.Fatalf("commit = %s, want %s", co2.CommitSHA, h2)
+	}
+	got, err = os.ReadFile(filepath.Join(co2.Dir, "app.txt"))
+	must(t, err)
+	if string(got) != "v2" {
+		t.Fatalf("app.txt = %q, want v2", got)
+	}
+
+	// Separate CacheDir remains completely isolated.
+	coB, err := Clone(context.Background(), Options{
+		URL: f.url(), Ref: "v1.0.0", AllowLocal: true, TempDir: t.TempDir(), CacheDir: cacheB,
+	})
+	if err != nil {
+		t.Fatalf("isolated cacheB clone: %v", err)
+	}
+	defer coB.Close()
+	if _, err := os.Stat(filepath.Join(cacheB, "HEAD")); err != nil {
+		t.Fatalf("cacheB mirror missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(coB.Dir, "new.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("isolated tag checkout unexpectedly has v2 file: %v", err)
+	}
+}

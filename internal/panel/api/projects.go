@@ -9,12 +9,28 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/oauth"
 )
 
 func (s *server) listProjects(w http.ResponseWriter, r *http.Request) {
-	ps, err := s.org(r).Projects(r.Context())
+	ctx := r.Context()
+	os := s.org(r)
+	ps, err := os.Projects(ctx)
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if hasInclude(r, "summary") {
+		if err := requireBearerScope(r, oauth.ScopeServicesRead); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		enriched, err := s.listProjectsWithSummary(ctx, os, ps)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, items(enriched))
 		return
 	}
 	writeJSON(w, http.StatusOK, items(ps))
@@ -48,6 +64,7 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, os, "project.create", "project:"+p.ID, map[string]any{"name": name})
+	s.emitOrgEvent(os.OrgID(), orgEvent{Kind: "project", ProjectID: p.ID})
 	writeJSON(w, http.StatusCreated, map[string]any{"project": p, "production_environment": env})
 }
 

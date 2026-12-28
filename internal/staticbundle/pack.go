@@ -5,8 +5,8 @@ package staticbundle
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,11 +20,14 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
+	kgzip "github.com/klauspost/compress/gzip"
 	"github.com/evumi/berth/internal/core"
 )
 
@@ -275,6 +278,7 @@ func PackTar(r io.Reader, destPath string, opts PackOptions) (*PackResult, error
 	var inputs packInputs
 	var spool *os.File
 	var pw *packWriter
+	var pipe *tarPackPipeline
 	var err error
 	if opts.StripSingleRoot || opts.PromoteSingleHTML {
 		spool, err = os.CreateTemp("", "berth-tar-*")
@@ -289,6 +293,7 @@ func PackTar(r io.Reader, destPath string, opts PackOptions) (*PackResult, error
 			return nil, err
 		}
 		defer pw.cleanupOnErr()
+		pipe = newTarPackPipeline(pw)
 	}
 
 	for n := 0; ; n++ {
@@ -297,29 +302,54 @@ func PackTar(r io.Reader, destPath string, opts PackOptions) (*PackResult, error
 			break
 		}
 		if err != nil {
+			if pipe != nil {
+				pipe.abort()
+			}
 			return nil, fmt.Errorf("staticbundle: read tar: %w", err)
 		}
 		if n >= MaxTarEntries {
+			if pipe != nil {
+				pipe.abort()
+			}
 			return nil, fmt.Errorf("staticbundle: tar exceeds %d entry limit", MaxTarEntries)
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := checkDirectory(hdr.Name); err != nil {
+				if pipe != nil {
+					pipe.abort()
+				}
 				return nil, err
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			name, err := CleanPath(hdr.Name)
 			if err != nil {
+				if pipe != nil {
+					pipe.abort()
+				}
 				return nil, fmt.Errorf("staticbundle: %w", err)
 			}
-			if hdr.Size > MaxFileBytes {
+			if hdr.Size < 0 || hdr.Size > MaxFileBytes {
+				if pipe != nil {
+					pipe.abort()
+				}
 				return nil, fmt.Errorf("staticbundle: file %q exceeds %d MiB", name, MaxFileBytes>>20)
 			}
 			if ignoreArchiveFile(name, opts) {
 				continue
 			}
-			if pw != nil {
-				if err := pw.addFile(name, tr, hdr.Size); err != nil {
+			if pipe != nil {
+				limit := int64(MaxFileBytes)
+				if name == RedirectsFile || name == HeadersFile {
+					limit = MaxRuleFileBytes
+				}
+				data, err := readBounded(tr, limit, name)
+				if err != nil {
+					pipe.abort()
+					return nil, err
+				}
+				if err := pipe.submit(name, data); err != nil {
+					pipe.abort()
 					return nil, err
 				}
 				continue
@@ -334,20 +364,35 @@ func PackTar(r io.Reader, destPath string, opts PackOptions) (*PackResult, error
 				return nil, fmt.Errorf("staticbundle: spool tar: %w", err)
 			}
 		case tar.TypeSymlink:
+			if pipe != nil {
+				pipe.abort()
+			}
 			return nil, fmt.Errorf("staticbundle: symlink %q is not allowed", hdr.Name)
 		case tar.TypeLink:
+			if pipe != nil {
+				pipe.abort()
+			}
 			return nil, fmt.Errorf("staticbundle: hardlink %q is not allowed", hdr.Name)
 		case tar.TypeXGlobalHeader:
 			continue
 		default:
+			if pipe != nil {
+				pipe.abort()
+			}
 			return nil, fmt.Errorf("staticbundle: unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
 		}
 	}
 	// Consume padding and verify a gzip trailer through the same decompression cap.
 	if _, err := io.Copy(io.Discard, stream); err != nil {
+		if pipe != nil {
+			pipe.abort()
+		}
 		return nil, fmt.Errorf("staticbundle: tar trailer: %w", err)
 	}
-	if pw != nil {
+	if pipe != nil {
+		if err := pipe.finish(); err != nil {
+			return nil, err
+		}
 		return pw.finish()
 	}
 	return inputs.pack(destPath, opts)
@@ -357,6 +402,7 @@ type packWriter struct {
 	destPath string
 	tmpPath  string
 	file     *os.File
+	bw       *bufio.Writer
 	cw       *countingHashWriter
 	zw       *zip.Writer
 	opts     PackOptions
@@ -366,6 +412,168 @@ type packWriter struct {
 	redirectsRaw []byte
 	headersRaw   []byte
 	done         bool
+}
+
+type preparedFile struct {
+	name   string
+	isRule bool
+	data   []byte
+	br     []byte
+	gz     []byte
+	meta   FileMeta
+	err    error
+}
+
+type tarJob struct {
+	slot int
+	name string
+	data []byte
+}
+
+// tarPackPipeline hashes and compresses tar entries in parallel across GOMAXPROCS
+// workers while writing finished entries into pw in exact tar stream order.
+type tarPackPipeline struct {
+	pw       *packWriter
+	window   int
+	tokens   chan struct{}
+	jobs     chan tarJob
+	ring     []chan preparedFile
+	seq      int
+	cancel   chan struct{}
+	cancelOp sync.Once
+	wg       sync.WaitGroup
+	writerCh chan error
+	closed   bool
+}
+
+func newTarPackPipeline(pw *packWriter) *tarPackPipeline {
+	workers := max(runtime.GOMAXPROCS(0), 1)
+	window := workers * 2
+	p := &tarPackPipeline{
+		pw:       pw,
+		window:   window,
+		tokens:   make(chan struct{}, window),
+		jobs:     make(chan tarJob, window),
+		ring:     make([]chan preparedFile, window),
+		cancel:   make(chan struct{}),
+		writerCh: make(chan error, 1),
+	}
+	for i := range window {
+		p.tokens <- struct{}{}
+		p.ring[i] = make(chan preparedFile, 1)
+	}
+	for range workers {
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			for j := range p.jobs {
+				select {
+				case <-p.cancel:
+					p.ring[j.slot] <- preparedFile{}
+					continue
+				default:
+				}
+				p.ring[j.slot] <- prepareFileBytes(j.name, j.data)
+			}
+		}()
+	}
+	go func() {
+		var firstErr error
+		idx := 0
+		for {
+			pf, ok := <-p.ring[idx%p.window]
+			if !ok {
+				break
+			}
+			idx++
+			if firstErr == nil {
+				if pf.err != nil {
+					firstErr = pf.err
+					p.doCancel()
+				} else if err := p.pw.addPrepared(pf); err != nil {
+					firstErr = err
+					p.doCancel()
+				}
+			}
+			p.tokens <- struct{}{}
+		}
+		p.writerCh <- firstErr
+	}()
+	return p
+}
+
+func (p *tarPackPipeline) doCancel() {
+	p.cancelOp.Do(func() { close(p.cancel) })
+}
+
+func (p *tarPackPipeline) submit(name string, data []byte) error {
+	select {
+	case <-p.cancel:
+		return p.finish()
+	case <-p.tokens:
+	}
+	select {
+	case <-p.cancel:
+		p.tokens <- struct{}{}
+		return p.finish()
+	default:
+	}
+	slot := p.seq % p.window
+	p.seq++
+	p.jobs <- tarJob{slot: slot, name: name, data: data}
+	return nil
+}
+
+func (p *tarPackPipeline) finish() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	close(p.jobs)
+	p.wg.Wait()
+	// Close the next expected ring slot so the writer exits once it finishes all submitted items.
+	close(p.ring[p.seq%p.window])
+	return <-p.writerCh
+}
+
+func (p *tarPackPipeline) abort() {
+	p.doCancel()
+	_ = p.finish()
+}
+
+func prepareFileBytes(clean string, data []byte) preparedFile {
+	if clean == RedirectsFile || clean == HeadersFile {
+		if len(data) > MaxRuleFileBytes {
+			return preparedFile{name: clean, err: fmt.Errorf("staticbundle: file %q exceeds limit of %d bytes", clean, MaxRuleFileBytes)}
+		}
+		return preparedFile{name: clean, isRule: true, data: data}
+	}
+	sum := sha256.Sum256(data)
+	hexSum := hex.EncodeToString(sum[:])
+	ct := detectContentType(clean, data)
+	meta := FileMeta{
+		SHA256:      hexSum,
+		ETag:        `"` + hexSum[:32] + `"`,
+		Size:        int64(len(data)),
+		ContentType: ct,
+		Immutable:   isFingerprinted(clean),
+	}
+	pf := preparedFile{
+		name: clean,
+		data: data,
+		meta: meta,
+	}
+	if shouldCompress(clean, len(data)) {
+		if br, ok := compressBrotli(data); ok {
+			pf.br = br
+			pf.meta.BrotliSize = int64(len(br))
+		}
+		if gz, ok := compressGzip(data); ok {
+			pf.gz = gz
+			pf.meta.GzipSize = int64(len(gz))
+		}
+	}
+	return pf
 }
 
 type countingHashWriter struct {
@@ -397,11 +605,13 @@ func newPackWriter(destPath string, opts PackOptions) (*packWriter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("staticbundle: create temp: %w", err)
 	}
-	cw := &countingHashWriter{w: tmp, h: sha256.New()}
+	bw := bufio.NewWriterSize(tmp, 256<<10)
+	cw := &countingHashWriter{w: bw, h: sha256.New()}
 	return &packWriter{
 		destPath: destPath,
 		tmpPath:  tmp.Name(),
 		file:     tmp,
+		bw:       bw,
 		cw:       cw,
 		zw:       zip.NewWriter(cw),
 		opts:     opts,
@@ -426,71 +636,112 @@ func (pw *packWriter) addFile(rawPath string, r io.Reader, declaredSize int64) e
 	if err != nil {
 		return fmt.Errorf("staticbundle: %w", err)
 	}
+	if declaredSize < 0 || declaredSize > MaxFileBytes {
+		return fmt.Errorf("staticbundle: file %q exceeds maximum file size of %d MiB", clean, MaxFileBytes>>20)
+	}
+	limit := int64(MaxFileBytes)
+	if clean == RedirectsFile || clean == HeadersFile {
+		limit = MaxRuleFileBytes
+	}
+	data, err := readBounded(r, limit, clean)
+	if err != nil {
+		return err
+	}
+	pf := prepareFileBytes(clean, data)
+	if pf.err != nil {
+		return pf.err
+	}
+	return pw.addPrepared(pf)
+}
+
+func (pw *packWriter) addPrepared(pf preparedFile) error {
+	clean, err := CleanPath(pf.name)
+	if err != nil {
+		return fmt.Errorf("staticbundle: %w", err)
+	}
 	if pw.seen[clean] {
 		return fmt.Errorf("staticbundle: duplicate path %q", clean)
 	}
 	pw.seen[clean] = true
-
 	if len(pw.seen) > MaxFiles {
 		return fmt.Errorf("staticbundle: exceeds maximum file count of %d", MaxFiles)
 	}
-	if declaredSize < 0 || declaredSize > MaxFileBytes {
-		return fmt.Errorf("staticbundle: file %q exceeds maximum file size of %d MiB", clean, MaxFileBytes>>20)
-	}
-
-	// Capture top-level _redirects and _headers for compilation; do not serve them publicly.
-	if clean == RedirectsFile || clean == HeadersFile {
-		data, err := readBounded(r, MaxRuleFileBytes, clean)
-		if err != nil {
-			return err
-		}
+	if pf.isRule {
 		if clean == RedirectsFile {
-			pw.redirectsRaw = data
+			pw.redirectsRaw = pf.data
 		} else {
-			pw.headersRaw = data
+			pw.headersRaw = pf.data
 		}
 		return nil
 	}
-
-	data, err := readBounded(r, MaxFileBytes, clean)
-	if err != nil {
+	if err := pw.writeStoreEntry(clean, pf.data); err != nil {
 		return err
 	}
-
-	sum := sha256.Sum256(data)
-	hexSum := hex.EncodeToString(sum[:])
-	ct := detectContentType(clean, data)
-
-	meta := FileMeta{
-		SHA256:      hexSum,
-		ETag:        `"` + hexSum[:32] + `"`,
-		Size:        int64(len(data)),
-		ContentType: ct,
-		Immutable:   isFingerprinted(clean),
-	}
-
-	if err := pw.writeStoreEntry(clean, data); err != nil {
-		return err
-	}
-
-	if shouldCompress(clean, len(data)) {
-		if br, ok := compressBrotli(data); ok {
-			if err := pw.writeStoreEntry(BrotliPrefix+clean, br); err != nil {
-				return err
-			}
-			meta.BrotliSize = int64(len(br))
-		}
-		if gz, ok := compressGzip(data); ok {
-			if err := pw.writeStoreEntry(GzipPrefix+clean, gz); err != nil {
-				return err
-			}
-			meta.GzipSize = int64(len(gz))
+	if len(pf.br) > 0 {
+		if err := pw.writeStoreEntry(BrotliPrefix+clean, pf.br); err != nil {
+			return err
 		}
 	}
-
-	pw.manifest.Files[clean] = meta
+	if len(pf.gz) > 0 {
+		if err := pw.writeStoreEntry(GzipPrefix+clean, pf.gz); err != nil {
+			return err
+		}
+	}
+	pw.manifest.Files[clean] = pf.meta
 	pw.manifest.FileCount++
-	pw.manifest.RawBytes += meta.Size
+	pw.manifest.RawBytes += pf.meta.Size
+	return nil
+}
+
+// copyEntryFromBundle streams an unchanged verified entry (raw, .br, .gz) directly from an open
+// source Bundle without re-hashing or re-compressing.
+func (pw *packWriter) copyEntryFromBundle(e *Entry, copyBuf []byte) error {
+	clean, err := CleanPath(e.Path)
+	if err != nil {
+		return fmt.Errorf("staticbundle: %w", err)
+	}
+	if pw.seen[clean] {
+		return fmt.Errorf("staticbundle: duplicate path %q", clean)
+	}
+	pw.seen[clean] = true
+	if len(pw.seen) > MaxFiles {
+		return fmt.Errorf("staticbundle: exceeds maximum file count of %d", MaxFiles)
+	}
+	if err := pw.writeStoreEntryReader(clean, e.RawReader(), e.Meta.Size, copyBuf); err != nil {
+		return err
+	}
+	if e.HasBrotli() {
+		if err := pw.writeStoreEntryReader(BrotliPrefix+clean, e.BrotliReader(), e.Meta.BrotliSize, copyBuf); err != nil {
+			return err
+		}
+	}
+	if e.HasGzip() {
+		if err := pw.writeStoreEntryReader(GzipPrefix+clean, e.GzipReader(), e.Meta.GzipSize, copyBuf); err != nil {
+			return err
+		}
+	}
+	pw.manifest.Files[clean] = e.Meta
+	pw.manifest.FileCount++
+	pw.manifest.RawBytes += e.Meta.Size
+	return nil
+}
+
+func (pw *packWriter) writeStoreEntryReader(name string, r io.Reader, expectedSize int64, copyBuf []byte) error {
+	fh := &zip.FileHeader{
+		Name:   name,
+		Method: zip.Store,
+	}
+	w, err := pw.zw.CreateHeader(fh)
+	if err != nil {
+		return fmt.Errorf("staticbundle: zip header %q: %w", name, err)
+	}
+	n, err := io.CopyBuffer(w, r, copyBuf)
+	if err != nil {
+		return fmt.Errorf("staticbundle: write %q: %w", name, err)
+	}
+	if n != expectedSize {
+		return fmt.Errorf("staticbundle: short copy for %q: wrote %d of %d bytes", name, n, expectedSize)
+	}
 	return nil
 }
 
@@ -574,6 +825,9 @@ func (pw *packWriter) finish() (*PackResult, error) {
 	if err := pw.zw.Close(); err != nil {
 		return nil, fmt.Errorf("staticbundle: close zip: %w", err)
 	}
+	if err := pw.bw.Flush(); err != nil {
+		return nil, fmt.Errorf("staticbundle: flush: %w", err)
+	}
 	if err := pw.file.Sync(); err != nil {
 		return nil, fmt.Errorf("staticbundle: sync: %w", err)
 	}
@@ -623,13 +877,27 @@ func shouldCompress(cleanPath string, size int) bool {
 	return compressibleExts[ext]
 }
 
+var (
+	brotliWriterPool = sync.Pool{
+		New: func() any { return brotli.NewWriterLevel(io.Discard, 5) },
+	}
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := kgzip.NewWriterLevel(io.Discard, 6)
+			return w
+		},
+	}
+)
+
 func compressBrotli(raw []byte) ([]byte, bool) {
 	var buf bytes.Buffer
-	w := brotli.NewWriterLevel(&buf, 5)
-	if _, err := w.Write(raw); err != nil {
-		return nil, false
-	}
-	if err := w.Close(); err != nil {
+	w := brotliWriterPool.Get().(*brotli.Writer)
+	w.Reset(&buf)
+	_, werr := w.Write(raw)
+	cerr := w.Close()
+	w.Reset(io.Discard)
+	brotliWriterPool.Put(w)
+	if werr != nil || cerr != nil {
 		return nil, false
 	}
 	b := buf.Bytes()
@@ -641,14 +909,13 @@ func compressBrotli(raw []byte) ([]byte, bool) {
 
 func compressGzip(raw []byte) ([]byte, bool) {
 	var buf bytes.Buffer
-	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-	if err != nil {
-		return nil, false
-	}
-	if _, err := w.Write(raw); err != nil {
-		return nil, false
-	}
-	if err := w.Close(); err != nil {
+	w := gzipWriterPool.Get().(*kgzip.Writer)
+	w.Reset(&buf)
+	_, werr := w.Write(raw)
+	cerr := w.Close()
+	w.Reset(io.Discard)
+	gzipWriterPool.Put(w)
+	if werr != nil || cerr != nil {
 		return nil, false
 	}
 	b := buf.Bytes()

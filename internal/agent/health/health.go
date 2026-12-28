@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -90,6 +91,21 @@ type Checker struct {
 	State ContainerState // optional
 	// unit lets tests run with sub-second intervals; zero means time.Second.
 	Unit time.Duration
+
+	trOnce sync.Once
+	tr     *http.Transport
+}
+
+func (c *Checker) httpTransport() *http.Transport {
+	c.trOnce.Do(func() {
+		c.tr = &http.Transport{
+			Proxy:               nil, // probes go straight to the backend, never through HTTP_PROXY
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+		}
+	})
+	return c.tr
 }
 
 // engineProbes are the readiness probes selected by CheckHealth.probe.
@@ -119,7 +135,11 @@ func nextGap(passed bool, failGap, retry, confirm, interval time.Duration) (gap,
 func (c *Checker) Check(ctx context.Context, req *agentpb.CheckHealth) *agentpb.HealthResult {
 	var password string
 	res := c.check(ctx, req, &password)
-	res.Detail = clip(c.redactor(ctx, req, password).String(res.Detail), maxDetail)
+	// Healthy details are fixed format strings ("healthy after N probes") containing no external
+	// output, so skip ContainerSecrets Docker inspection and redactor compilation on success.
+	if !res.GetHealthy() {
+		res.Detail = clip(c.redactor(ctx, req, password).String(res.Detail), maxDetail)
+	}
 	return res
 }
 
@@ -196,12 +216,8 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 		Timeout: timeout,
 		// 3xx counts as healthy, so never follow a redirect to somewhere else
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{
-			Proxy:             nil, // probes go straight to the backend, never through HTTP_PROXY
-			DisableKeepAlives: true,
-		},
+		Transport:     c.httpTransport(),
 	}
-	defer client.CloseIdleConnections()
 
 	engine := engineProbes[req.GetProbe()]
 	password := ""
@@ -228,36 +244,59 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 	last := "no probe completed"
 	var failGap time.Duration
 	restarts := 0
+	verifiedRunning := false
 	notice, _ := ctx.Value(noticeKey{}).(func(string))
-	for attempt := 1; ; attempt++ {
-		if c.State != nil && req.GetContainerId() != "" {
-			running, detail, err := c.State.ContainerRunning(ctx, req.GetContainerId())
-			if err == nil && !running {
-				if rs, ok := c.State.(ContainerRestarter); ok && req.GetRestartExited() && restarts < MaxCleanExitRestarts {
-					if again, rerr := rs.RestartCleanExit(ctx, req.GetContainerId()); rerr == nil && again {
-						restarts++
-						passes = 0
-						if notice != nil {
-							notice(fmt.Sprintf("Container exited (%s); restarting it (%d of %d).", detail, restarts, MaxCleanExitRestarts))
-						}
-						running = true
-					} else if rerr != nil {
-						detail += fmt.Sprintf(" (restart failed: %v)", rerr)
-					}
+
+	// checkRunning inspects container state and handles optional clean-exit restarts.
+	// It returns (restarted, terminalResult). If terminalResult != nil, the container exited
+	// and cannot be restarted.
+	checkRunning := func() (bool, *agentpb.HealthResult) {
+		if c.State == nil || req.GetContainerId() == "" {
+			verifiedRunning = true
+			return false, nil
+		}
+		running, detail, err := c.State.ContainerRunning(ctx, req.GetContainerId())
+		if err != nil {
+			return false, nil
+		}
+		if running {
+			verifiedRunning = true
+			return false, nil
+		}
+		if rs, ok := c.State.(ContainerRestarter); ok && req.GetRestartExited() && restarts < MaxCleanExitRestarts {
+			if again, rerr := rs.RestartCleanExit(ctx, req.GetContainerId()); rerr == nil && again {
+				restarts++
+				passes = 0
+				verifiedRunning = false
+				if notice != nil {
+					notice(fmt.Sprintf("Container exited (%s); restarting it (%d of %d).", detail, restarts, MaxCleanExitRestarts))
 				}
-				if !running {
-					if restarts > 0 {
-						detail += fmt.Sprintf(" after %d restart(s)", restarts)
-					}
-					return &agentpb.HealthResult{Detail: "container is not running: " + detail}
-				}
+				return true, nil
+			} else if rerr != nil {
+				detail += fmt.Sprintf(" (restart failed: %v)", rerr)
 			}
 		}
+		if restarts > 0 {
+			detail += fmt.Sprintf(" after %d restart(s)", restarts)
+		}
+		return false, &agentpb.HealthResult{Detail: "container is not running: " + detail}
+	}
+
+	for attempt := 1; ; attempt++ {
 		err := probe()
 		if err == nil {
 			passes++
 			last = fmt.Sprintf("passed %d/%d", passes, threshold)
 			if passes >= threshold {
+				if !verifiedRunning {
+					restarted, terminal := checkRunning()
+					if terminal != nil {
+						return terminal
+					}
+					if restarted {
+						goto sleep
+					}
+				}
 				return &agentpb.HealthResult{Healthy: true, Detail: fmt.Sprintf("healthy after %d probes", attempt)}
 			}
 		} else {
@@ -266,9 +305,15 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 			if dl, _ := ctx.Deadline(); time.Now().Before(dl) || attempt == 1 {
 				last = err.Error()
 			}
+			// Only inspect ContainerRunning after a probe fails (skips Docker inspect on
+			// healthy attempt #1 while still failing fast on crashed containers).
+			if _, terminal := checkRunning(); terminal != nil {
+				return terminal
+			}
 		}
+	sleep:
 		var gap time.Duration
-		gap, failGap = nextGap(err == nil, failGap, retry, confirm, interval)
+		gap, failGap = nextGap(err == nil && passes > 0, failGap, retry, confirm, interval)
 		t := time.NewTimer(gap)
 		select {
 		case <-ctx.Done():

@@ -84,9 +84,16 @@ type Manager struct {
 	Gateways  func() []GatewayNode
 	EdgeHosts func(hosts []string) map[string]EdgeHostTotals
 	mu        sync.Mutex
-	locks     map[string]*sync.Mutex
+	locks     map[string]*sync.RWMutex
 	syncing   map[string]bool
 	transfers chan struct{}
+	// bgTransfers isolates background replica/mirror copies from interactive user uploads.
+	bgTransfers chan struct{}
+	// clientMu guards pooled S3/VaultS3 clients and HTTP transports keyed by endpoint+credentials.
+	clientMu   sync.RWMutex
+	transports map[string]*http.Transport
+	extTr      *http.Transport
+	s3Pool     map[[32]byte]*s3Client
 	// orgTransfers holds each organization's share of transfers, uploads tracks in-flight panel
 	// uploads by unique token (with target service ID and switch generation), and switchGen is a
 	// monotonic per-project counter incremented on every storage switch.

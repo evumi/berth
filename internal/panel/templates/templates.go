@@ -28,6 +28,7 @@ import (
 	"testing/fstest"
 
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/sync/errgroup"
 	"gopkg.in/yaml.v3"
 
 	"github.com/evumi/berth/internal/core"
@@ -1194,26 +1195,48 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 	// succeeded (they are never anything the transaction itself touches, so nothing else needs
 	// undoing) and fail before ever opening the transaction.
 	var pending []pendingBind
+	pgBindIndices := make([]int, 0, len(planned))
 	for i := range planned {
 		pd := &planned[i]
 		if pd.existing == nil {
 			continue
 		}
 		for _, idx := range linkToPlanIndices(plan, pd.spec.LinkTo) {
-			pb := pendingBind{pd: pd, planIndex: idx}
+			pending = append(pending, pendingBind{pd: pd, planIndex: idx})
 			if pd.existing.Source.DatabaseKind == "postgres" {
-				p, perr := in.Databases.PrepareLinkExistingPostgres(ctx, in.Store, orgID, pd.existing.ID, t.ID, pd.spec.PoolMode)
-				if perr != nil {
-					for _, prev := range pending {
-						if prev.prepared != nil {
-							in.Databases.RollbackLinkExistingPostgres(ctx, in.Store, orgID, prev.prepared, by)
-						}
-					}
-					return nil, perr
-				}
-				pb.prepared = p
+				pgBindIndices = append(pgBindIndices, len(pending)-1)
 			}
-			pending = append(pending, pb)
+		}
+	}
+	if len(pgBindIndices) == 1 {
+		k := pgBindIndices[0]
+		p, perr := in.Databases.PrepareLinkExistingPostgres(ctx, in.Store, orgID, pending[k].pd.existing.ID, t.ID, pending[k].pd.spec.PoolMode)
+		if perr != nil {
+			return nil, perr
+		}
+		pending[k].prepared = p
+	} else if len(pgBindIndices) > 1 {
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(4)
+		for _, k := range pgBindIndices {
+			k := k
+			g.Go(func() error {
+				p, perr := in.Databases.PrepareLinkExistingPostgres(gctx, in.Store, orgID, pending[k].pd.existing.ID, t.ID, pending[k].pd.spec.PoolMode)
+				if perr != nil {
+					return perr
+				}
+				pending[k].prepared = p
+				return nil
+			})
+		}
+		if perr := g.Wait(); perr != nil {
+			rbCtx := context.WithoutCancel(ctx)
+			for _, prev := range pending {
+				if prev.prepared != nil {
+					in.Databases.RollbackLinkExistingPostgres(rbCtx, in.Store, orgID, prev.prepared, by)
+				}
+			}
+			return nil, perr
 		}
 	}
 	err = in.Store.Tx(ctx, func(tx store.Store) error {

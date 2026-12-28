@@ -102,9 +102,16 @@ func (r *Runtime) RemoveInstance(ctx context.Context, instanceID string) error {
 		if _, err := r.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			return fmt.Errorf("remove container: %w", err)
 		}
+		r.invalidateCgroupMeta(c.ID)
 	}
 	r.redactMu.Lock()
 	delete(r.redact, instanceID)
+	for _, c := range res.Items {
+		if c.Labels[LabelInstance] == instanceID {
+			delete(r.logRedactorCache, c.ID)
+		}
+	}
+	r.redactGen++
 	r.redactMu.Unlock()
 	return nil
 }

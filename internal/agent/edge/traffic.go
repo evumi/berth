@@ -5,10 +5,12 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"net"
 	"net/http"
 	"net/netip"
@@ -91,8 +93,41 @@ type trafficShard struct {
 }
 
 type cachedDailySalt struct {
-	dayNum int64
-	salt   []byte
+	dayNum    int64
+	salt      []byte
+	ipadState []byte // marshaled sha256 state after absorbing (key XOR 0x36)
+	opadState []byte // marshaled sha256 state after absorbing (key XOR 0x5c)
+}
+
+var sha256Pool = sync.Pool{
+	New: func() any { return sha256.New() },
+}
+
+func newCachedDailySalt(dayNum int64, salt []byte) *cachedDailySalt {
+	var key [sha256.BlockSize]byte
+	if len(salt) > sha256.BlockSize {
+		sum := sha256.Sum256(salt)
+		copy(key[:], sum[:])
+	} else {
+		copy(key[:], salt)
+	}
+	var ipad, opad [sha256.BlockSize]byte
+	for i := range sha256.BlockSize {
+		ipad[i] = key[i] ^ 0x36
+		opad[i] = key[i] ^ 0x5c
+	}
+	h := sha256.New()
+	_, _ = h.Write(ipad[:])
+	ipadState, _ := h.(encoding.BinaryMarshaler).MarshalBinary()
+	h.Reset()
+	_, _ = h.Write(opad[:])
+	opadState, _ := h.(encoding.BinaryMarshaler).MarshalBinary()
+	return &cachedDailySalt{
+		dayNum:    dayNum,
+		salt:      salt,
+		ipadState: ipadState,
+		opadState: opadState,
+	}
 }
 
 // edgeTrafficCollector aggregates privacy-preserving per-hour HTTP traffic deltas in memory
@@ -202,30 +237,36 @@ func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay 
 }
 
 func (c *edgeTrafficCollector) salt(now time.Time) []byte {
+	return c.cachedSalt(now).salt
+}
+
+func (c *edgeTrafficCollector) cachedSalt(now time.Time) *cachedDailySalt {
 	dayNum := utcDayNumber(now)
 	if cs := c.saltCache.Load(); cs != nil && cs.dayNum == dayNum {
-		return cs.salt
+		return cs
 	}
 	day := now.UTC().Format("2006-01-02")
 	c.saltMu.RLock()
 	if salt := c.panelSalts[day]; len(salt) >= 16 {
-		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
+		cs := newCachedDailySalt(dayNum, salt)
+		c.saltCache.Store(cs)
 		c.saltMu.RUnlock()
-		return salt
+		return cs
 	}
 	if c.localDay == day && len(c.localSalt) >= 16 {
-		salt := c.localSalt
-		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
+		cs := newCachedDailySalt(dayNum, c.localSalt)
+		c.saltCache.Store(cs)
 		c.saltMu.RUnlock()
-		return salt
+		return cs
 	}
 	c.saltMu.RUnlock()
 
 	c.saltMu.Lock()
 	defer c.saltMu.Unlock()
 	if salt := c.panelSalts[day]; len(salt) >= 16 {
-		c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: salt})
-		return salt
+		cs := newCachedDailySalt(dayNum, salt)
+		c.saltCache.Store(cs)
+		return cs
 	}
 	if c.localDay != day || len(c.localSalt) < 16 {
 		buf := make([]byte, 32)
@@ -233,8 +274,9 @@ func (c *edgeTrafficCollector) salt(now time.Time) []byte {
 		c.localDay = day
 		c.localSalt = buf
 	}
-	c.saltCache.Store(&cachedDailySalt{dayNum: dayNum, salt: c.localSalt})
-	return c.localSalt
+	cs := newCachedDailySalt(dayNum, c.localSalt)
+	c.saltCache.Store(cs)
+	return cs
 }
 
 func (c *edgeTrafficCollector) record(
@@ -367,7 +409,7 @@ func (c *edgeTrafficCollector) recordWithAddr(
 				routeKey = core.NormalizeTrafficRoute(cleanPath)
 				ref = getRef()
 				if hasVisitorIdentity {
-					visitorHash = hashVisitorAddr(c.salt(now), clientAddr, fallbackIP, hdrs.userAgent)
+					visitorHash = hashVisitorAddrWithSalt(c.cachedSalt(now), clientAddr, fallbackIP, hdrs.userAgent)
 					hasVisitorHash = true
 				}
 			}
@@ -387,7 +429,7 @@ func (c *edgeTrafficCollector) recordWithAddr(
 			vhHex = hex.EncodeToString(vhBuf[:])
 		} else if hasVisitorIdentity {
 			var vhBuf [8]byte
-			binary.BigEndian.PutUint64(vhBuf[:], hashVisitorAddr(c.salt(now), clientAddr, fallbackIP, hdrs.userAgent))
+			binary.BigEndian.PutUint64(vhBuf[:], hashVisitorAddrWithSalt(c.cachedSalt(now), clientAddr, fallbackIP, hdrs.userAgent))
 			vhHex = hex.EncodeToString(vhBuf[:])
 		}
 		(*sinkPtr)(core.EdgeTrafficEvent{
@@ -731,6 +773,54 @@ func hashVisitor(salt []byte, clientIP, userAgent string) uint64 {
 		}
 	}
 	return hashVisitorAddr(salt, addr, clientIP, userAgent)
+}
+
+// hashVisitorAddrWithSalt computes HMAC-SHA256(cs.salt, normIP + "\x00" + ua[:256]) using
+// the cached ipad/opad SHA-256 mid-states and a pooled hash.Hash (0 allocations, 2 fewer
+// compression blocks per 2xx page view). Output is bit-identical to hashVisitorAddr.
+func hashVisitorAddrWithSalt(cs *cachedDailySalt, addr netip.Addr, fallbackIP, userAgent string) uint64 {
+	if cs == nil || len(cs.ipadState) == 0 || len(cs.opadState) == 0 {
+		var salt []byte
+		if cs != nil {
+			salt = cs.salt
+		}
+		return hashVisitorAddr(salt, addr, fallbackIP, userAgent)
+	}
+	var msgBuf [64 + 1 + 256]byte
+	n := 0
+	if addr.IsValid() {
+		addr = addr.Unmap()
+		if addr.Is6() {
+			addr = netip.PrefixFrom(addr, 64).Masked().Addr()
+		}
+		n = len(addr.AppendTo(msgBuf[:0]))
+	} else if fallbackIP != "" {
+		norm := core.NormalizeVisitorIP(fallbackIP)
+		if len(norm) <= 64 {
+			n = copy(msgBuf[:], norm)
+		} else {
+			return hashVisitorAddr(cs.salt, addr, fallbackIP, userAgent)
+		}
+	}
+	msgBuf[n] = 0
+	n++
+	if len(userAgent) > 256 {
+		userAgent = userAgent[:256]
+	}
+	n += copy(msgBuf[n:], userAgent)
+
+	h := sha256Pool.Get().(hash.Hash)
+	_ = h.(encoding.BinaryUnmarshaler).UnmarshalBinary(cs.ipadState)
+	_, _ = h.Write(msgBuf[:n])
+	var innerSum [sha256.Size]byte
+	h.Sum(innerSum[:0])
+
+	_ = h.(encoding.BinaryUnmarshaler).UnmarshalBinary(cs.opadState)
+	_, _ = h.Write(innerSum[:])
+	var outSum [sha256.Size]byte
+	h.Sum(outSum[:0])
+	sha256Pool.Put(h)
+	return binary.BigEndian.Uint64(outSum[:8])
 }
 
 // hashVisitorAddr hashes the normalized visitor IP directly from netip.Addr (avoiding the

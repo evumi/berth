@@ -130,3 +130,40 @@ func TestAWSProviderLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestAWSListInstanceTypesPagination(t *testing.T) {
+	var seenTokens []string
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		form, _ := url.ParseQuery(string(raw))
+		if form.Get("Action") != "DescribeInstanceTypes" {
+			http.Error(w, "unexpected action", http.StatusBadRequest)
+			return
+		}
+		tok := form.Get("NextToken")
+		seenTokens = append(seenTokens, tok)
+		switch tok {
+		case "":
+			_, _ = w.Write([]byte(`<DescribeInstanceTypesResponse><nextToken>page-2</nextToken><instanceTypeSet><item><instanceType>c7g.large</instanceType><vCpuInfo><defaultVCpus>2</defaultVCpus></vCpuInfo><memoryInfo><sizeInMiB>4096</sizeInMiB></memoryInfo><processorInfo><supportedArchitectures><item>arm64</item></supportedArchitectures></processorInfo></item></instanceTypeSet></DescribeInstanceTypesResponse>`))
+		case "page-2":
+			_, _ = w.Write([]byte(`<DescribeInstanceTypesResponse><instanceTypeSet><item><instanceType>m6i.xlarge</instanceType><vCpuInfo><defaultVCpus>4</defaultVCpus></vCpuInfo><memoryInfo><sizeInMiB>16384</sizeInMiB></memoryInfo><processorInfo><supportedArchitectures><item>x86_64</item></supportedArchitectures></processorInfo></item></instanceTypeSet></DescribeInstanceTypesResponse>`))
+		default:
+			http.Error(w, "unexpected token "+tok, http.StatusBadRequest)
+		}
+	})
+
+	p, err := New(`{"region":"us-east-1"}`, []byte(`{"access_key_id":"AKIA1234","secret_access_key":"super-secret"}`), handlerClient(h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.ListInstanceTypes(context.Background(), "us-east-1")
+	if err != nil {
+		t.Fatalf("ListInstanceTypes: %v", err)
+	}
+	if len(seenTokens) != 2 || seenTokens[0] != "" || seenTokens[1] != "page-2" {
+		t.Fatalf("expected 2 paginated calls, got tokens %v", seenTokens)
+	}
+	if len(got) != 2 || got[0].ID != "c7g.large" || got[0].Arch != "arm64" || got[1].ID != "m6i.xlarge" || got[1].Arch != "amd64" {
+		t.Fatalf("unexpected instance types: %+v", got)
+	}
+}

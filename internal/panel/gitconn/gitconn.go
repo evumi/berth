@@ -62,11 +62,12 @@ type Manager struct {
 	cfg Config
 	log *slog.Logger
 
-	mu        sync.Mutex
-	hookLocks map[core.RepoRef]*hookLock
-	trustedAt time.Time
-	trustedC  []string
-	repos     map[core.RepoRef]cachedRepo
+	mu         sync.Mutex
+	hookLocks  map[core.RepoRef]*hookLock
+	trustedAt  time.Time
+	trustedC   []string
+	repos      map[core.RepoRef]cachedRepo
+	transports map[string]*http.Transport
 }
 
 type cachedRepo struct {
@@ -250,27 +251,55 @@ func (m *Manager) trusted(ctx context.Context, baseURL string) bool {
 // may resolve to a private address; loopback, link-local (metadata) and the panel's own
 // addresses stay refused even then. Redirects are never followed.
 func (m *Manager) httpClient(trustedHost string) *http.Client {
-	guard := outbound.PublicGuard{}
-	dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		d := &net.Dialer{Timeout: m.cfg.Timeout}
-		if !m.cfg.AllowPrivate {
-			privateOK := trustedHost != "" && strings.EqualFold(addr, trustedHost)
-			d.Control = func(network, address string, c syscall.RawConn) error {
-				if err := guard.Control(network, address, c); err == nil {
-					return nil
+	key := strings.ToLower(trustedHost)
+	m.mu.Lock()
+	if m.transports == nil {
+		m.transports = map[string]*http.Transport{}
+	}
+	tr, ok := m.transports[key]
+	if !ok {
+		if len(m.transports) >= 32 {
+			for k, old := range m.transports {
+				if k != "" {
+					old.CloseIdleConnections()
+					delete(m.transports, k)
+					break
 				}
-				if privateOK && privateButNotLocal(address) {
-					return nil
-				}
-				return outbound.ErrPrivateAddress
 			}
 		}
-		return d.DialContext(ctx, network, addr)
+		guard := outbound.PublicGuard{}
+		th := trustedHost
+		dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: m.cfg.Timeout, KeepAlive: 30 * time.Second}
+			if !m.cfg.AllowPrivate {
+				privateOK := th != "" && strings.EqualFold(addr, th)
+				d.Control = func(network, address string, c syscall.RawConn) error {
+					if err := guard.Control(network, address, c); err == nil {
+						return nil
+					}
+					if privateOK && privateButNotLocal(address) {
+						return nil
+					}
+					return outbound.ErrPrivateAddress
+				}
+			}
+			return d.DialContext(ctx, network, addr)
+		}
+		tr = &http.Transport{
+			Proxy:               nil,
+			DialContext:         dialer,
+			TLSHandshakeTimeout: m.cfg.Timeout,
+			ForceAttemptHTTP2:   true,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     60 * time.Second,
+		}
+		m.transports[key] = tr
 	}
+	m.mu.Unlock()
 	return &http.Client{
-		Timeout: m.cfg.Timeout,
-		Transport: &http.Transport{Proxy: nil, DialContext: dialer, TLSHandshakeTimeout: m.cfg.Timeout,
-			MaxIdleConns: 10, IdleConnTimeout: 30 * time.Second},
+		Timeout:       m.cfg.Timeout,
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

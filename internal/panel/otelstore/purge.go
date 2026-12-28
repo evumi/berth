@@ -260,6 +260,9 @@ func purgeOTelTracesDB(ctx context.Context, db *sql.DB, hasErrSchema bool, proje
 			if _, err := tx.ExecContext(ctx, `DELETE FROM trace_usage WHERE service_id IN (`+ph+`)`, args...); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM service_map_1h WHERE source_service_id IN (`+ph+`) OR target_service_id IN (`+ph+`)`, append(args, args...)...); err != nil && !strings.Contains(err.Error(), "no such table") {
+				return err
+			}
 			for start := 0; start < len(affectedTraceRows); start += purgeChunkSize {
 				end := min(start+purgeChunkSize, len(affectedTraceRows))
 				sub := affectedTraceRows[start:end]

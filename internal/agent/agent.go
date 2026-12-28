@@ -47,8 +47,12 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-// outQueue is the per-session send buffer in front of the single writer goroutine.
-const outQueue = 256
+// hiOutQueue / loOutQueue are the 2-tier priority send buffers in front of the single writer
+// goroutine: control/RPC/heartbeat frames always preempt log and OTel batches.
+const (
+	hiOutQueue = 256
+	loOutQueue = 256
+)
 
 const defaultOtelGRPCPort = 7303
 
@@ -102,8 +106,21 @@ type agent struct {
 }
 
 type session struct {
-	out  chan *agentpb.AgentMessage
-	done chan struct{}
+	hiOut chan *agentpb.AgentMessage // Heartbeat, Result, Event, ExecOutput, SandboxExecOutput, WafEventsJson
+	loOut chan *agentpb.AgentMessage // Log, OtelBatch
+	done  chan struct{}
+}
+
+func isLowPriorityAgentMsg(m *agentpb.AgentMessage) bool {
+	if m == nil {
+		return false
+	}
+	switch m.GetMsg().(type) {
+	case *agentpb.AgentMessage_Log, *agentpb.AgentMessage_OtelBatch:
+		return true
+	default:
+		return false
+	}
 }
 
 // Run connects to the panel and serves commands until ctx is cancelled. It reconnects with
@@ -793,7 +810,11 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 		return nil, fmt.Errorf("send hello: %w", err)
 	}
 	a.log.Info("connected to panel", "panel", addr, "path", a.pathOf(addr), "containers", len(hello.GetContainers()))
-	s := &session{out: make(chan *agentpb.AgentMessage, outQueue), done: make(chan struct{})}
+	s := &session{
+		hiOut: make(chan *agentpb.AgentMessage, hiOutQueue),
+		loOut: make(chan *agentpb.AgentMessage, loOutQueue),
+		done:  make(chan struct{}),
+	}
 	r := &stream{addr: addr, sess: s, cancel: cancel, done: make(chan struct{}), acked: make(chan struct{})}
 	errc := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -825,7 +846,8 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 		}
 		gcancel()
 	}()
-	// the only goroutine that calls st.Send after Hello
+	// the only goroutine that calls st.Send after Hello; drains hiOut before loOut so
+	// log/OTel bursts never stall heartbeats or deploy RPC results.
 	go func() {
 		defer wg.Done()
 		defer close(sent)
@@ -833,7 +855,25 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 			select {
 			case <-sctx.Done():
 				return
-			case m := <-s.out:
+			case m := <-s.hiOut:
+				if err := st.Send(m); err != nil {
+					errc <- fmt.Errorf("send: %w", err)
+					cancel()
+					return
+				}
+				continue
+			default:
+			}
+			select {
+			case <-sctx.Done():
+				return
+			case m := <-s.hiOut:
+				if err := st.Send(m); err != nil {
+					errc <- fmt.Errorf("send: %w", err)
+					cancel()
+					return
+				}
+			case m := <-s.loOut:
 				if err := st.Send(m); err != nil {
 					errc <- fmt.Errorf("send: %w", err)
 					cancel()
@@ -1014,8 +1054,9 @@ func (a *agent) takeover(ctx context.Context, cur *stream, addr string) (*stream
 	return nil, nil, err
 }
 
-// send queues m on the current session. It returns false (dropping m) when there is no session
-// or ctx ends; results stay in the idempotency cache, so the panel's retry still gets them.
+// send queues m on the current session's priority queue. It returns false (dropping m) when
+// there is no session or ctx ends; results stay in the idempotency cache, so the panel's retry
+// still gets them.
 func (a *agent) send(ctx context.Context, m *agentpb.AgentMessage) bool {
 	a.sessMu.Lock()
 	s := a.sess
@@ -1023,8 +1064,12 @@ func (a *agent) send(ctx context.Context, m *agentpb.AgentMessage) bool {
 	if s == nil {
 		return false
 	}
+	q := s.hiOut
+	if isLowPriorityAgentMsg(m) && s.loOut != nil {
+		q = s.loOut
+	}
 	select {
-	case s.out <- m:
+	case q <- m:
 		return true
 	case <-s.done:
 		return false
@@ -1389,7 +1434,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			return
 		}
 		select {
-		case s.out <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
+		case s.hiOut <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():
 			a.edge.requeueTrafficDeltas(trafficDeltas)
 			return
@@ -1443,6 +1488,12 @@ func (a *agent) eventsLoop(ctx context.Context) {
 		start := time.Now()
 		err := a.rt.Events(ctx, func(ev *agentpb.ContainerEvent) {
 			a.containersChanged(ev)
+			switch ev.GetAction() {
+			case "stop", "die", "destroy", "kill", "oom":
+				if a.disp != nil && ev.GetContainerId() != "" {
+					a.disp.invalidateInvoke(ev.GetContainerId())
+				}
+			}
 			if ev.GetAction() == "destroy" && ev.GetInstanceId() != "" && a.otel != nil {
 				a.otel.UnregisterInstance(ev.GetInstanceId())
 			} else if ev.GetAction() == "start" && a.otel != nil && a.otelRecover != nil && ev.GetContainerId() != "" {

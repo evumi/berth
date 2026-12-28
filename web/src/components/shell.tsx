@@ -1,9 +1,5 @@
 import * as React from 'react'
-import { useGeoText } from '@/i18n/geo'
 import { serviceOtelActive } from '@/lib/otel'
-import { useOrgVariablesText } from '@/i18n/org-variables'
-import { useEdgeOverviewText } from '@/i18n/edge-overview'
-import { useCloudComputeText } from '@/i18n/cloud-compute'
 import { PageSkeleton, containerCls } from './page-skeleton'
 import { LangToggle, ThemeToggle, ctlCls } from './prefs-toggles'
 import { HeroLayout } from './hero-layout'
@@ -97,7 +93,8 @@ import { dismissVersion, dismissedVersion, fmtVersion } from '@/lib/updates'
 import { setTheme, useTheme, type ThemePref } from '@/lib/theme'
 import { SIDEBAR_COLLAPSED_KEY, setSidebarRootAttr } from '@/lib/sidebar'
 import { LANG_META, SUPPORTED_LANGS, setLang, useLang, useT, errorText, type Lang } from '@/i18n'
-import { Lockup, Logo, PageTitleSlotProvider } from './common'
+import { Lockup, Logo } from './logo'
+import { PageTitleSlotProvider } from './common'
 import { Button } from './ui/button'
 import { Kbd } from './ui/badge'
 import { Dialog, DialogContent } from './ui/dialog'
@@ -111,14 +108,9 @@ import {
   MenuRadioItem,
   MenuSeparator,
   MenuTrigger,
+  TooltipProvider,
 } from './ui/menu'
-import { Skeleton } from './ui/feedback'
-import { useWorkerText } from './worker/text'
-import { useDocsText } from '@/i18n/docs'
-import { useCliAuthText } from '@/i18n/cli-auth'
-import { useReleaseText } from '@/i18n/release'
-import { useCIText } from '@/i18n/ci'
-import { formatDemoHours, useDemoText } from '@/i18n/demo'
+import { Skeleton } from './ui/skeleton'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 // Re-exported for the console's pages, which import them together with the role checks.
@@ -201,12 +193,20 @@ function SidebarScopeSwitcher({ org, project, service, compact }: { org: string;
   </>
 }
 
+function fmtDemoHours(lang: Lang, ttlSeconds: number): string {
+  const hrs = Math.max(1, Math.round(ttlSeconds / 3600))
+  if (lang === 'zh') return `${hrs} 小时`
+  if (lang === 'ja') return `${hrs} 時間`
+  if (lang === 'es') return `${hrs} h`
+  return hrs === 1 ? '1 hour' : `${hrs} hours`
+}
+
 function DemoBanner({ org }: { org: string }) {
+  const t = useT()
   const me = useMe()
   const lang = useLang()
-  const d = useDemoText()
   if (!me.demo_mode || !me.demo_org_id || me.demo_org_id !== org) return null
-  const hours = formatDemoHours(lang, me.demo_ttl_seconds ?? 14400)
+  const hours = fmtDemoHours(lang, me.demo_ttl_seconds ?? 14400)
   return (
     <div
       role="status"
@@ -215,8 +215,8 @@ function DemoBanner({ org }: { org: string }) {
     >
       <div className="flex min-w-0 items-center gap-2">
         <Sparkles aria-hidden className="size-4 shrink-0" />
-        <span className="font-medium">{d.bannerTitle}</span>
-        <span className="text-info-fg/90">{d.bannerBody(hours)}</span>
+        <span className="font-medium">{t.nav.demoBannerTitle}</span>
+        <span className="text-info-fg/90">{t.nav.demoBannerBody(hours)}</span>
       </div>
       {me.platform_admin && (
         <Link
@@ -225,7 +225,7 @@ function DemoBanner({ org }: { org: string }) {
           search={{ section: 'demo' }}
           className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80"
         >
-          {d.bannerManage}
+          {t.nav.demoBannerManage}
         </Link>
       )}
     </div>
@@ -293,8 +293,6 @@ function ThemeRadios() {
 
 function UserMenu() {
   const t = useT()
-  const c = useCliAuthText()
-  const docsText = useDocsText()
   const me = useMe()
   const { org } = useParams({ strict: false }) as { org?: string }
   const logout = useLogout()
@@ -321,15 +319,15 @@ function UserMenu() {
           <MenuItem asChild>
             <Link to="/o/$org/account" params={{ org }}>
               <UserRound />
-              {c.accountSettings}
+              {t.nav.accountSettings}
             </Link>
           </MenuItem>
         )}
         <MenuItem asChild>
-          <Link to="/docs"><BookOpen />{docsText.docs}</Link>
+          <Link to="/docs"><BookOpen />{t.nav.docs}</Link>
         </MenuItem>
         <MenuItem asChild>
-          <Link to="/"><House />{docsText.home}</Link>
+          <Link to="/"><House />{t.nav.home}</Link>
         </MenuItem>
         <MenuSeparator />
         <MenuLabel>{t.common.theme}</MenuLabel>
@@ -619,7 +617,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText(), cloud = useCloudComputeText()
+  const t = useT()
   const me = useMe()
   const membership = useOrgMembership(org)
   const role = normalizeRole(membership?.role)
@@ -644,14 +642,14 @@ function useOrgTabs(org: string): TabItem[] {
   items.push({ to: '/o/$org/alerts', label: t.nav.alerts, icon: BellRing, warn: firing.data?.items.length || undefined })
   items.push({ to: '/o/$org/uptime', label: t.nav.uptime, icon: HeartPulse })
   if (role === 'owner') items.push({ to: '/o/$org/audit', label: t.nav.audit, icon: ScrollText })
-  if (me.platform_admin) items.push({ to: '/o/$org/plugins', label: geo.plugins, icon: Puzzle })
-  if (me.platform_admin) items.push({ to: '/o/$org/edge', label: edge.title, icon: Radar })
+  if (me.platform_admin) items.push({ to: '/o/$org/plugins', label: t.nav.plugins, icon: Puzzle })
+  if (me.platform_admin) items.push({ to: '/o/$org/edge', label: t.nav.edge, icon: Radar })
   items.push({ to: '/o/$org/settings', label: t.nav.settings, icon: Settings, heading: true })
   items.push(
       { to: '/o/$org/settings', label: t.orgSettings.tabs.general, icon: SlidersHorizontal, exact: true, nested: true },
 
       { to: '/o/$org/settings/git', label: t.github.settingsTitle, icon: GitPullRequest, nested: true },
-      { to: '/o/$org/settings/variables', label: orgVars.nav, icon: KeyRound, nested: true },
+      { to: '/o/$org/settings/variables', label: t.nav.orgVariables, icon: KeyRound, nested: true },
       { to: '/o/$org/settings/notifications', label: t.orgSettings.tabs.notifications, icon: Monitor, nested: true },
       { to: '/o/$org/settings/backups', label: t.orgSettings.tabs.backups, icon: Archive, nested: true },
       { to: '/o/$org/settings/analytics', label: t.orgSettings.tabs.analytics, icon: ChartColumn, nested: true },
@@ -660,12 +658,12 @@ function useOrgTabs(org: string): TabItem[] {
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/https', label: t.orgSettings.tabs.https, icon: ShieldCheck, nested: true })
   // GET /orgs/{org}/log-drains needs member; only owners change drains.
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/log-drains', label: t.logDrains.title, icon: Waypoints, nested: true })
-  if (role !== 'viewer') items.push({ to: '/o/$org/settings/release', label: rel.nav, icon: ShieldCheck, nested: true, warn: waiting.data?.items.length || undefined })
-  if (role === 'owner') items.push({ to: '/o/$org/settings/machine-tokens', label: ci.tokens.nav, icon: KeyRound, nested: true })
+  if (role !== 'viewer') items.push({ to: '/o/$org/settings/release', label: t.nav.releaseControls, icon: ShieldCheck, nested: true, warn: waiting.data?.items.length || undefined })
+  if (role === 'owner') items.push({ to: '/o/$org/settings/machine-tokens', label: t.nav.machineTokens, icon: KeyRound, nested: true })
   if (role === 'owner') items.push({ to: '/o/$org/settings/registry-credentials', label: t.remoteBuild.registries, icon: SlidersHorizontal, nested: true })
   if (me.platform_admin) items.push(
     { to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true },
-    { to: '/o/$org/settings/cloud', label: cloud.nav, icon: Cloud, nested: true },
+    { to: '/o/$org/settings/cloud', label: t.nav.cloudCompute, icon: Cloud, nested: true },
     { to: '/o/$org/settings/system', label: t.orgSettings.tabs.system, icon: Settings, nested: true },
   )
   return items
@@ -868,7 +866,6 @@ const ALL_TABS = [
 // Navigation belongs to the shell: a portal owned by a suspended route is hidden too.
 function ServiceTabs({ org, service }: { org: string; service: string }) {
   const t = useT()
-  const w = useWorkerText()
   const me = useMe()
   const serviceQuery = useQuery(q.service(org, service))
   const svc = serviceQuery.data
@@ -940,8 +937,8 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
         if (tab.key === 'functions') {
           const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`
           return (
-            <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} activeProps={{ className: '' }} aria-current={active ? 'page' : undefined} className={scopeTabCls(active)} title={w.title} aria-label={w.title}>
-              <Icon className="size-4 shrink-0" /><span className="scope-label truncate">{w.title}</span>
+            <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} activeProps={{ className: '' }} aria-current={active ? 'page' : undefined} className={scopeTabCls(active)} title={t.nav.functions} aria-label={t.nav.functions}>
+              <Icon className="size-4 shrink-0" /><span className="scope-label truncate">{t.nav.functions}</span>
             </Link>
           )
         }
@@ -1102,8 +1099,6 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const navService = service ?? (functionsPage ? workerService.data : undefined)
   const [cmd, setCmd] = React.useState(false)
   const [drawer, setDrawer] = React.useState(false)
-  const accountText = useCliAuthText()
-  const docsText = useDocsText()
   const locationKey = useRouterState({ select: (s) => s.location.href })
   React.useEffect(() => setDrawer(false), [locationKey])
   const [collapsed, setCollapsed] = React.useState(false)
@@ -1143,6 +1138,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
   }, [])
 
   return (
+    <TooltipProvider>
     <div className={cn('app-shell', rail && 'sidebar-rail', workbench && 'app-shell-worker')} data-worker-shell={functionsPage ? '' : undefined} data-sidebar-motion={sidebarMotion ? '' : undefined}>
       <aside className="app-sidebar">
         <Link to="/o/$org" params={{ org }} className="sidebar-brand" aria-label="Berth">
@@ -1222,8 +1218,8 @@ export function AppShell({ org, children }: { org: string; children: React.React
                       <LangToggle />
                     </div>
                     <div className="flex gap-2">
-                      <Button asChild variant="ghost"><Link to="/docs"><BookOpen />{docsText.docs}</Link></Button>
-                      <Button asChild variant="ghost"><Link to="/"><House />{docsText.home}</Link></Button>
+                      <Button asChild variant="ghost"><Link to="/docs"><BookOpen />{t.nav.docs}</Link></Button>
+                      <Button asChild variant="ghost"><Link to="/"><House />{t.nav.home}</Link></Button>
                     </div>
                     <div className="flex min-w-0 items-center gap-2.5">
                       {/* The avatar menu is hidden on phones, so this row is the way to the account page. */}
@@ -1236,7 +1232,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
                           </div>
                         </div>
                       ) : (
-                        <Link to="/o/$org/account" params={{ org }} onClick={() => setDrawer(false)} aria-label={`${accountText.accountSettings}: ${me.user.email}`} className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1 hover:bg-tertiary-hover">
+                        <Link to="/o/$org/account" params={{ org }} onClick={() => setDrawer(false)} aria-label={`${t.nav.accountSettings}: ${me.user.email}`} className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1 hover:bg-tertiary-hover">
                           <Avatar name={me.user.name} />
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-base font-medium text-title">{me.user.name}</div>
@@ -1265,6 +1261,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
       </div>
       {cmd && <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />}
     </div>
+    </TooltipProvider>
   )
 }
 

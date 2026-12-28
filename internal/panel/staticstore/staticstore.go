@@ -5,6 +5,7 @@ package staticstore
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -142,6 +143,9 @@ type Manager struct {
 
 	trOnce sync.Once
 	tr     *http.Transport
+
+	s3Mu      sync.RWMutex
+	s3Clients map[[32]byte]*minio.Client
 }
 
 // Close releases idle HTTP connections held by the shared external S3 transport.
@@ -536,7 +540,17 @@ func (m *Manager) newExternalS3(cfg *core.StaticStorageConfig, secretKey string)
 	if region == "" {
 		region = "us-east-1"
 	}
-	cli, err := minio.New(u.Host, &minio.Options{
+	// Key cached minio.Client by a SHA-256 fingerprint of endpoint + credentials so plaintext secrets
+	// never live as map keys and repeated Put/Open/Delete calls reuse client state and connections.
+	fp := externalS3Fingerprint(u.Scheme, u.Host, region, cfg.AccessKey, secretKey)
+	m.s3Mu.RLock()
+	cli := m.s3Clients[fp]
+	m.s3Mu.RUnlock()
+	if cli != nil {
+		return &minioExternalS3{c: cli}, nil
+	}
+
+	cli, err = minio.New(u.Host, &minio.Options{
 		Creds:        credentials.NewStaticV4(cfg.AccessKey, secretKey, ""),
 		Secure:       u.Scheme == "https",
 		Region:       region,
@@ -546,7 +560,32 @@ func (m *Manager) newExternalS3(cfg *core.StaticStorageConfig, secretKey string)
 	if err != nil {
 		return nil, err
 	}
+	m.s3Mu.Lock()
+	if m.s3Clients == nil {
+		m.s3Clients = make(map[[32]byte]*minio.Client)
+	}
+	if len(m.s3Clients) >= 64 {
+		clear(m.s3Clients)
+	}
+	m.s3Clients[fp] = cli
+	m.s3Mu.Unlock()
 	return &minioExternalS3{c: cli}, nil
+}
+
+func externalS3Fingerprint(scheme, host, region, accessKey, secretKey string) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(scheme))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(host))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(region))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(accessKey))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(secretKey))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 type minioExternalS3 struct {
@@ -560,7 +599,7 @@ func (s *minioExternalS3) BucketExists(ctx context.Context, bucket string) (bool
 func (s *minioExternalS3) Put(ctx context.Context, bucket, key string, r io.Reader, size int64) error {
 	_, err := s.c.PutObject(ctx, bucket, key, r, size, minio.PutObjectOptions{
 		ContentType: "application/vnd.berth.site+zip",
-		NumThreads:  1,
+		NumThreads:  4,
 	})
 	return err
 }
@@ -1042,16 +1081,37 @@ func hashFile(path string) (int64, string, error) {
 }
 
 func copyFileAtomic(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+
+	// Same-filesystem fast path: hard-link src to a private temp entry and atomically
+	// rename into dst without copying bundle bytes. Falls back to full copy on EXDEV
+	// or filesystems without hard-link support.
+	if fi, err := os.Lstat(src); err == nil && fi.Mode().IsRegular() {
+		var rnd [8]byte
+		if _, rerr := rand.Read(rnd[:]); rerr == nil {
+			linkTmp := filepath.Join(dir, ".bundle-link-"+hex.EncodeToString(rnd[:])+".tmp")
+			if err := os.Link(src, linkTmp); err == nil {
+				if err := os.Chmod(linkTmp, 0o600); err != nil {
+					_ = os.Remove(linkTmp)
+				} else if err := os.Rename(linkTmp, dst); err == nil {
+					return nil
+				} else {
+					_ = os.Remove(linkTmp)
+				}
+			}
+		}
+	}
+
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".bundle-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".bundle-*.tmp")
 	if err != nil {
 		return err
 	}

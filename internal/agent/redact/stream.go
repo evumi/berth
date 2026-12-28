@@ -35,9 +35,9 @@ func (s *Stream) Write(p []byte) []byte {
 	if s.R.Empty() {
 		return buf
 	}
-	sp, st := s.R.scan(buf, s.prev)
+	sp, hold := s.R.scan(buf, s.prev)
 	sp = withForced(sp, s.forced, len(buf))
-	cut := len(buf) - int(s.R.depth[st])
+	cut := len(buf) - hold
 	// Never cut inside a match: keep the whole match back.
 	for _, x := range sp {
 		if x.start < cut && cut < x.end {

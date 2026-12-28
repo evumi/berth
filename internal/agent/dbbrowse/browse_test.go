@@ -65,7 +65,7 @@ func TestDatabaseIdentifiersAndReadBounds(t *testing.T) {
 					t.Fatal(joined)
 				}
 			case "mongodb":
-				if strings.Contains(joined, "toArray()") || !strings.Contains(joined, "$bsonSize") || !strings.Contains(joined, "batchSize:1") {
+				if strings.Contains(joined, "toArray()") || !strings.Contains(joined, "$bsonSize") || !strings.Contains(joined, "batchSize:51") {
 					t.Fatal("unbounded MongoDB read")
 				}
 			}

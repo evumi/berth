@@ -139,9 +139,11 @@ func dryRun(r *http.Request) bool {
 // ---------- compose ----------
 
 type composeReq struct {
-	ComposeYAML string `json:"compose_yaml"`
-	RepoURL     string `json:"repo_url"`
-	Branch      string `json:"branch"`
+	ComposeYAML string            `json:"compose_yaml"`
+	RepoURL     string            `json:"repo_url"`
+	Branch      string            `json:"branch"`
+	Env         map[string]string `json:"env,omitempty"`
+	AutoDeploy  bool              `json:"auto_deploy,omitempty"`
 }
 
 type importResult struct {
@@ -210,7 +212,7 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("branch", "invalid branch name"))
 		return
 	}
-	plan, err := compose.Parse(ctx, []byte(req.ComposeYAML), compose.Options{RepoURL: req.RepoURL, Branch: req.Branch})
+	plan, err := compose.Parse(ctx, []byte(req.ComposeYAML), compose.Options{RepoURL: req.RepoURL, Branch: req.Branch, Env: req.Env})
 	if err != nil {
 		s.writeError(w, r, p2Error(err))
 		return
@@ -252,6 +254,42 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 	for _, c := range created {
 		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "from": "compose"})
 	}
+	if req.AutoDeploy && s.d.Deploys != nil && len(created) > 0 {
+		if envs, err := os.Environments(ctx, p.ID); err == nil {
+			var prod *core.Environment
+			for i := range envs {
+				if envs[i].Kind == core.EnvProduction && !envs[i].CapabilityScope && envs[i].Status == core.EnvActive {
+					prod = &envs[i]
+					break
+				}
+			}
+			if prod != nil {
+				anyDomain := false
+				// Queue databases first, then application services so linked DBs start immediately.
+				for pass := range 2 {
+					for i := range created {
+						svc := &created[i]
+						isDB := svc.Source.Type == core.SourceDatabase
+						if (pass == 0 && !isDB) || (pass == 1 && isDB) {
+							continue
+						}
+						d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: prod.ID, Trigger: "compose", CreatedBy: s.user(r).ID}
+						if err := s.releaseGuard(r, os, d); err != nil {
+							continue
+						}
+						if made, err := s.ensureGeneratedDomain(ctx, os, svc, prod); err == nil && made {
+							anyDomain = true
+						}
+						_ = s.enqueue(r, os, d)
+					}
+				}
+				if anyDomain {
+					s.routesChanged(ctx)
+				}
+			}
+		}
+	}
+	s.emitOrgEvent(os.OrgID(), orgEvent{Kind: "service", ProjectID: p.ID})
 	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: created, PublicPorts: plan.AllocatedPublicPorts(), Warnings: plan.Warnings}))
 }
 
@@ -260,7 +298,31 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 const publicTemplatesCacheControl = "public, max-age=60, stale-while-revalidate=300"
 
 func (s *server) listTemplates(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, items(templates.All()))
+	key := templates.SnapshotKey()
+	snap := s.publicTemplates.Load()
+	if snap == nil || snap.key != key {
+		body, err := json.Marshal(items(templates.All()))
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		sum := sha256.Sum256(body)
+		snap = &publicTemplatesSnapshot{
+			key:  key,
+			body: body,
+			etag: `"` + hex.EncodeToString(sum[:16]) + `"`,
+		}
+		s.publicTemplates.Store(snap)
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("ETag", snap.etag)
+	if etagMatches(r.Header.Get("If-None-Match"), snap.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(snap.body)
 }
 
 type publicTemplatesSnapshot struct {

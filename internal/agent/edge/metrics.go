@@ -2,7 +2,9 @@ package edge
 
 import (
 	"fmt"
+	"hash/maphash"
 	"io"
+	"maps"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -34,27 +36,43 @@ type latencyKey struct {
 	envID     string
 }
 
+const (
+	// activeCountShift packs activeInSlot (upper 20 positive bits, up to 1,048,575 concurrent
+	// requests per service per 5s slot) and activeStartSumUS (lower 43 bits, microsecond offsets
+	// within the 5s slot: max 1,048,575 * 5,000,000 = 5.24e12 < 2^43 = 8.79e12) into a single
+	// atomic.Int64, halving per-request atomic RMWs and guaranteeing zero tearing between count
+	// and start-offset sum.
+	activeCountShift = 43
+	activeSumMask    = (int64(1) << activeCountShift) - 1
+	maxSlotOffsetUS  = latencySlotSeconds * 1_000_000
+)
+
 type latencySlot struct {
-	epoch        int64 // unix / latencySlotSeconds
-	buckets      [24]uint64
-	count        uint64
-	inFlightArea float64 // request-seconds integrated inside this slot
+	epoch           int64 // immutable once published into serviceLatency.slots
+	_               [120]byte
+	buckets         [24]atomic.Uint64
+	_               [64]byte
+	activePacked    atomic.Int64 // (activeInSlot << 43) | activeStartSumUS
+	_               [120]byte
+	completedAreaNS atomic.Int64 // exact overlap nanoseconds of completed requests in this slot
+	_               [120]byte
 }
 
 type serviceLatency struct {
-	mu         sync.Mutex
-	slots      [latencySlotCount]latencySlot
-	inFlight   int64
-	lastUpdate time.Time
-	lastActive time.Time
-	pruned     bool
-	_          [64]byte // pad to avoid false sharing between adjacent services on 128B cache lines
+	mu           sync.Mutex // only acquired on 5-second slot rollover and idle pruning
+	slots        [latencySlotCount]atomic.Pointer[latencySlot]
+	lastActiveNS atomic.Int64
+	pruned       atomic.Bool
+	_            [64]byte // separate read-mostly fields from hot inFlight counter
+	inFlight     atomic.Int64
+	_            [120]byte // pad to avoid false sharing between adjacent services on 128B cache lines
 }
 
 type latencyShard struct {
+	snap atomic.Pointer[map[latencyKey]*serviceLatency] // copy-on-write map for lock-free reads
 	mu   sync.RWMutex
 	svcs map[latencyKey]*serviceLatency
-	_    [96]byte // 128B cache-line padding to prevent false sharing across cores (Apple Silicon / ARM64)
+	_    [88]byte // 128B cache-line padding to prevent false sharing across cores (Apple Silicon / ARM64)
 }
 
 // edgeLatencyTracker keeps a lightweight 30-second sliding window of latency histograms and
@@ -75,25 +93,26 @@ func newEdgeLatencyTracker(now func() time.Time) *edgeLatencyTracker {
 	empty := map[latencyKey]struct{}{}
 	tr.routed.Store(&empty)
 	for i := range tr.shards {
-		tr.shards[i].svcs = map[latencyKey]*serviceLatency{}
+		m := map[latencyKey]*serviceLatency{}
+		tr.shards[i].svcs = m
+		tr.shards[i].snap.Store(&m)
 	}
 	return tr
 }
 
+func (sh *latencyShard) publishLocked() {
+	next := make(map[latencyKey]*serviceLatency, len(sh.svcs))
+	maps.Copy(next, sh.svcs)
+	sh.snap.Store(&next)
+}
+
+var (
+	latencyShardSeed1 = maphash.MakeSeed()
+	latencyShardSeed2 = maphash.MakeSeed()
+)
+
 func latencyShardIndex(serviceID, envID string) int {
-	var h uint32 = 2166136261
-	for i := 0; i < len(serviceID); i++ {
-		h ^= uint32(serviceID[i])
-		h *= 16777619
-	}
-	h ^= 0
-	h *= 16777619
-	for i := 0; i < len(envID); i++ {
-		h ^= uint32(envID[i])
-		h *= 16777619
-	}
-	// Mix high bits down so sequential suffixes like svc_0..svc_7 spread across distinct shards.
-	h ^= h >> 16
+	h := maphash.String(latencyShardSeed1, serviceID) ^ maphash.String(latencyShardSeed2, envID)
 	return int(h & (latencyShardCount - 1))
 }
 
@@ -136,46 +155,39 @@ func latencyBucketIndex(d time.Duration) int {
 	return lo
 }
 
-// integrate adds current inFlight * elapsed into the appropriate 5-second slot(s). Caller holds mu.
-func (sl *serviceLatency) integrate(now time.Time) {
-	if sl.lastUpdate.IsZero() {
-		sl.lastUpdate = now
-		return
-	}
-	if !now.After(sl.lastUpdate) {
-		return
-	}
-	from := sl.lastUpdate
-	sl.lastUpdate = now
-	if sl.inFlight <= 0 {
-		return
-	}
-	// Cap integration horizon to the sliding window so a clock jump cannot skew averages.
-	if now.Sub(from) > latencyWindowSeconds*time.Second {
-		from = now.Add(-latencyWindowSeconds * time.Second)
-	}
-	cur := from
-	for cur.Before(now) {
-		ep := cur.Unix() / latencySlotSeconds
-		nextBoundary := time.Unix((ep+1)*latencySlotSeconds, 0)
-		end := now
-		if nextBoundary.Before(end) {
-			end = nextBoundary
-		}
-		dt := end.Sub(cur).Seconds()
-		slot := sl.slotFor(ep)
-		slot.inFlightArea += float64(sl.inFlight) * dt
-		cur = end
-	}
-}
-
+// slotFor returns the slot for epoch, advancing the ring monotonically under sl.mu only on
+// 5-second rollovers. An older goroutine can never roll a slot back to an earlier epoch.
 func (sl *serviceLatency) slotFor(epoch int64) *latencySlot {
 	idx := int(((epoch % latencySlotCount) + latencySlotCount) % latencySlotCount)
-	slot := &sl.slots[idx]
-	if slot.epoch != epoch {
-		*slot = latencySlot{epoch: epoch}
+	if slot := sl.slots[idx].Load(); slot != nil {
+		if slot.epoch == epoch {
+			return slot
+		}
+		if slot.epoch > epoch {
+			return nil
+		}
 	}
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	if slot := sl.slots[idx].Load(); slot != nil {
+		if slot.epoch == epoch {
+			return slot
+		}
+		if slot.epoch > epoch {
+			return nil
+		}
+	}
+	slot := &latencySlot{epoch: epoch}
+	sl.slots[idx].Store(slot)
 	return slot
+}
+
+func (sl *serviceLatency) loadSlot(epoch int64) *latencySlot {
+	idx := int(((epoch % latencySlotCount) + latencySlotCount) % latencySlotCount)
+	if slot := sl.slots[idx].Load(); slot != nil && slot.epoch == epoch {
+		return slot
+	}
+	return nil
 }
 
 // begin marks a proxied request starting for (serviceID, envID) and returns a finish callback
@@ -185,12 +197,14 @@ func (t *edgeLatencyTracker) begin(serviceID, envID string) func() {
 }
 
 // latencyRequest is one tracked request. Its methods run on the request's goroutine; a nil
-// one (not tracked) does nothing.
+// one (not tracked) does nothing. Kept to 40 bytes (48-byte Go size class).
 type latencyRequest struct {
-	t       *edgeLatencyTracker
-	sl      *serviceLatency
-	start   time.Time
-	sampled bool
+	t          *edgeLatencyTracker
+	sl         *serviceLatency
+	startSlot  *latencySlot
+	startNS    int64
+	startOffUS uint32
+	sampled    bool
 }
 
 // track is begin for a request that may turn out to be a stream (WebSocket, event stream):
@@ -198,20 +212,37 @@ type latencyRequest struct {
 // ends the in-flight count. A stream lives as long as the visitor stays, and its lifetime as a
 // latency sample would scale the service up on P95.
 func (t *edgeLatencyTracker) track(serviceID, envID string) *latencyRequest {
+	return t.trackInto(nil, serviceID, envID)
+}
+
+// trackInto populates dst (typically embedded in a pooled reqState) instead of heap-allocating
+// a latencyRequest on every proxied request.
+func (t *edgeLatencyTracker) trackInto(dst *latencyRequest, serviceID, envID string) *latencyRequest {
 	if t == nil || serviceID == "" || envID == "" {
 		return nil
 	}
 	start := t.now()
+	startNS := start.UnixNano()
 	key := latencyKey{serviceID: serviceID, envID: envID}
 	sh := &t.shards[latencyShardIndex(serviceID, envID)]
 
-	// Lock-free-for-readers lookup of the per-service tracker; only take the shard write lock
-	// the first time a (serviceID, envID) is seen. Lock ordering is always sh.mu -> sl.mu.
+	// Lock-free map lookup via copy-on-write shard snapshot; only take the shard write lock
+	// the first time a (serviceID, envID) is seen.
 	var sl *serviceLatency
+	var startSlot *latencySlot
+	var startOffUS int64
+	startEpoch := start.Unix() / latencySlotSeconds
+	startOffUS = (startNS - startEpoch*latencySlotSeconds*int64(time.Second)) / 1000
+	if startOffUS < 0 {
+		startOffUS = 0
+	} else if startOffUS > maxSlotOffsetUS {
+		startOffUS = maxSlotOffsetUS
+	}
+	packedDelta := (int64(1) << activeCountShift) | startOffUS
 	for {
-		sh.mu.RLock()
-		sl = sh.svcs[key]
-		sh.mu.RUnlock()
+		if snap := sh.snap.Load(); snap != nil {
+			sl = (*snap)[key]
+		}
 		if sl == nil {
 			sh.mu.Lock()
 			sl = sh.svcs[key]
@@ -223,27 +254,47 @@ func (t *edgeLatencyTracker) track(serviceID, envID string) *latencyRequest {
 					sh.mu.Unlock()
 					return nil
 				}
-				sl = &serviceLatency{lastUpdate: start, lastActive: start, inFlight: 1}
+				sl = &serviceLatency{}
+				sl.lastActiveNS.Store(startNS)
 				sh.svcs[key] = sl
-				sh.mu.Unlock()
-				break
+				sh.publishLocked()
 			}
 			sh.mu.Unlock()
 		}
 
-		sl.mu.Lock()
-		if sl.pruned {
-			sl.mu.Unlock()
+		// Register in the start slot BEFORE publishing inFlight so snapshot()'s
+		// min(inFlightBefore, inFlightAfter) bracket can never mistake a just-started request
+		// for one that has been in flight across the entire 30s window.
+		startSlot = sl.slotFor(startEpoch)
+		if startSlot != nil {
+			startSlot.activePacked.Add(packedDelta)
+		}
+		// Dekker handshake with pruneLocked: increment inFlight before checking pruned.
+		sl.inFlight.Add(1)
+		if sl.pruned.Load() {
+			sl.inFlight.Add(-1)
+			if startSlot != nil {
+				startSlot.activePacked.Add(-packedDelta)
+			}
+			sl = nil
 			continue
 		}
-		sl.integrate(start)
-		sl.inFlight++
-		sl.lastActive = start
-		sl.mu.Unlock()
+		if startNS-sl.lastActiveNS.Load() >= int64(time.Second) {
+			sl.lastActiveNS.Store(startNS)
+		}
 		break
 	}
 
-	return &latencyRequest{t: t, sl: sl, start: start}
+	if dst == nil {
+		dst = &latencyRequest{}
+	}
+	dst.t = t
+	dst.sl = sl
+	dst.startSlot = startSlot
+	dst.startNS = startNS
+	dst.startOffUS = uint32(startOffUS)
+	dst.sampled = false
+	return dst
 }
 
 func (lr *latencyRequest) responded() {
@@ -253,41 +304,102 @@ func (lr *latencyRequest) responded() {
 }
 
 func (lr *latencyRequest) finish() {
-	if lr != nil {
+	if lr != nil && lr.sl != nil {
 		lr.record(true)
+		lr.sl = nil
+		lr.startSlot = nil
 	}
 }
 
 func (lr *latencyRequest) record(done bool) {
 	end := lr.t.now()
-	bidx := latencyBucketIndex(max(end.Sub(lr.start), 0))
+	endNS := end.UnixNano()
+	endEpoch := end.Unix() / latencySlotSeconds
 	sl := lr.sl
-	sl.mu.Lock()
-	defer sl.mu.Unlock()
-	sl.integrate(end)
-	if done && sl.inFlight > 0 {
-		sl.inFlight--
+	var endSlot *latencySlot
+	if lr.startSlot != nil && lr.startSlot.epoch == endEpoch {
+		endSlot = lr.startSlot
+	} else {
+		endSlot = sl.slotFor(endEpoch)
 	}
 	if !lr.sampled {
 		lr.sampled = true
-		slot := sl.slotFor(end.Unix() / latencySlotSeconds)
-		slot.buckets[bidx]++
-		slot.count++
+		if endSlot != nil {
+			dur := time.Duration(max(endNS-lr.startNS, 0))
+			endSlot.buckets[latencyBucketIndex(dur)].Add(1)
+		}
 	}
-	sl.lastActive = end
+	if done {
+		// Decrement inFlight BEFORE releasing activePacked so snapshot()'s
+		// min(inFlightBefore, inFlightAfter) bracket never overcounts olderActive.
+		sl.inFlight.Add(-1)
+		if lr.startSlot != nil {
+			lr.startSlot.activePacked.Add(-((int64(1) << activeCountShift) | int64(lr.startOffUS)))
+		}
+		// Attribute exact completed request-seconds to each overlapped 5s slot in the window.
+		startNS := lr.startNS
+		if endNS > startNS {
+			if lr.startSlot != nil && lr.startSlot.epoch == endEpoch {
+				endSlot.completedAreaNS.Add(endNS - startNS)
+			} else {
+				const slotDurNS = latencySlotSeconds * int64(time.Second)
+				winStartNS := (endEpoch - latencySlotCount + 1) * slotDurNS
+				fromNS := max(startNS, winStartNS)
+				if fromNS < endNS {
+					fromEpoch := fromNS / slotDurNS
+					if fromNS < 0 && fromNS%slotDurNS != 0 {
+						fromEpoch--
+					}
+					if fromEpoch == endEpoch {
+						if endSlot != nil {
+							endSlot.completedAreaNS.Add(endNS - fromNS)
+						}
+					} else {
+						for ep := fromEpoch; ep <= endEpoch; ep++ {
+							s0 := max(fromNS, ep*slotDurNS)
+							s1 := min(endNS, (ep+1)*slotDurNS)
+							if s1 > s0 {
+								if slot := sl.slotFor(ep); slot != nil {
+									slot.completedAreaNS.Add(s1 - s0)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if endNS-sl.lastActiveNS.Load() >= int64(time.Second) {
+		sl.lastActiveNS.Store(endNS)
+	}
 }
 
 func (sh *latencyShard) pruneLocked(now time.Time) {
+	nowNS := now.UnixNano()
+	ttlNS := int64(serviceIdleTTL)
+	removed := false
 	for k, sl := range sh.svcs {
+		if sl.inFlight.Load() != 0 || nowNS-sl.lastActiveNS.Load() <= ttlNS {
+			continue
+		}
 		sl.mu.Lock()
-		idle := sl.inFlight == 0 && now.Sub(sl.lastActive) > serviceIdleTTL
-		if idle {
-			sl.pruned = true
+		idle := false
+		if sl.inFlight.Load() == 0 && nowNS-sl.lastActiveNS.Load() > ttlNS {
+			sl.pruned.Store(true)
+			if sl.inFlight.Load() == 0 {
+				idle = true
+			} else {
+				sl.pruned.Store(false)
+			}
 		}
 		sl.mu.Unlock()
 		if idle {
 			delete(sh.svcs, k)
+			removed = true
 		}
+	}
+	if removed {
+		sh.publishLocked()
 	}
 }
 
@@ -298,14 +410,18 @@ func (t *edgeLatencyTracker) snapshot() (metrics []*agentpb.EdgeServiceLatency, 
 		return nil, latencyWindowSeconds, 0, nil
 	}
 	now := t.now()
+	nowNS := now.UnixNano()
 	nowEpoch := now.Unix() / latencySlotSeconds
 	minEpoch := nowEpoch - latencySlotCount + 1
 	// Actual elapsed duration covered by slots [minEpoch..nowEpoch] up to now (25..30s),
 	// eliminating the 5s slot-rollover sawtooth bias on steady concurrency.
-	elapsed := now.Sub(time.Unix(minEpoch*latencySlotSeconds, 0)).Seconds()
-	if elapsed < 1 {
-		elapsed = 1
+	const slotDurNS = latencySlotSeconds * int64(time.Second)
+	windowStartNS := minEpoch * slotDurNS
+	elapsedNS := nowNS - windowStartNS
+	if elapsedNS < int64(time.Second) {
+		elapsedNS = int64(time.Second)
 	}
+	elapsed := float64(elapsedNS) / float64(time.Second)
 
 	var routed map[latencyKey]struct{}
 	if rp := t.routed.Load(); rp != nil {
@@ -319,24 +435,48 @@ func (t *edgeLatencyTracker) snapshot() (metrics []*agentpb.EdgeServiceLatency, 
 		sh.mu.Lock()
 		sh.pruneLocked(now)
 		for k, sl := range sh.svcs {
-			sl.mu.Lock()
-			sl.integrate(now)
+			// Bracket slot reads with inFlightBefore/inFlightAfter: any request present in
+			// min(inFlightBefore, inFlightAfter) completed track()'s activeInSlot.Add(1)
+			// before step 1 and has not yet executed finish()'s activeInSlot.Add(-1) before
+			// step 3, eliminating tearing between total in-flight count and per-slot active sums.
+			inFlightBefore := max(sl.inFlight.Load(), 0)
 			var sum [24]uint64
 			var count uint64
-			var area float64
-			for si := range sl.slots {
-				slot := &sl.slots[si]
-				if slot.epoch < minEpoch || slot.epoch > nowEpoch {
+			var totalAreaNS int64
+			var inWindowActive int64
+			for ep := minEpoch; ep <= nowEpoch; ep++ {
+				slot := sl.loadSlot(ep)
+				if slot == nil {
 					continue
 				}
 				for b := range sum {
-					sum[b] += slot.buckets[b]
+					v := slot.buckets[b].Load()
+					sum[b] += v
+					count += v
 				}
-				count += slot.count
-				area += slot.inFlightArea
+				if ca := slot.completedAreaNS.Load(); ca > 0 {
+					totalAreaNS += ca
+				}
+				if packed := slot.activePacked.Load(); packed > 0 {
+					act := packed >> activeCountShift
+					if act > 0 {
+						inWindowActive += act
+						epStartNS := ep * slotDurNS
+						spanNS := max(nowNS-epStartNS, 0)
+						startSumNS := (packed & activeSumMask) * 1000
+						actAreaNS := act*spanNS - startSumNS
+						if actAreaNS > 0 {
+							totalAreaNS += min(actAreaNS, act*spanNS)
+						}
+					}
+				}
 			}
-			curInFlight := sl.inFlight
-			sl.mu.Unlock()
+			inFlightAfter := max(sl.inFlight.Load(), 0)
+			olderActive := max(min(inFlightBefore, inFlightAfter)-inWindowActive, 0)
+			totalAreaNS += olderActive * elapsedNS
+
+			curInFlight := inFlightAfter
+			area := float64(totalAreaNS) / float64(time.Second)
 			_, isRouted := routed[k]
 			if count == 0 && area == 0 && curInFlight == 0 && !isRouted {
 				continue

@@ -95,6 +95,9 @@ var bearerScopes = map[string]string{
 	"GET /nodes/{node}/edge-logs":                                                       oauth.ScopePlatformAdmin,
 	"GET /nodes/{node}/metrics":                                                         oauth.ScopePlatformAdmin,
 	"GET /orgs/{org}/":                                                                  oauth.ScopeOrgRead,
+	"GET /orgs/{org}/nav-summary":                                                       oauth.ScopeOrgRead,
+	"GET /orgs/{org}/events":                                                            oauth.ScopeOrgRead,
+	"POST /orgs/{org}/deployments/batch":                                                oauth.ScopeDeploy,
 	"PATCH /orgs/{org}/":                                                                oauth.ScopeOrgAdmin,
 	"GET /orgs/{org}/audit":                                                             oauth.ScopeOrgAdmin,
 	"DELETE /orgs/{org}/backup-target":                                                  oauth.ScopeOrgAdmin,
@@ -760,4 +763,38 @@ func (s *server) requireScope(next http.Handler) http.Handler {
 func (s *server) isMember(r *http.Request, org, userID string) bool {
 	_, err := s.d.Store.System().Membership(r.Context(), org, userID)
 	return err == nil
+}
+
+// bearerHasScope reports whether the caller holds scope. Browser cookie sessions have no bearer
+// token and pass through (RBAC/platform-admin checks still apply); OAuth and machine tokens must
+// explicitly hold scope and be allowed to use it.
+func bearerHasScope(r *http.Request, scope string) bool {
+	b := auth.BearerFrom(r.Context())
+	if b == nil {
+		return true
+	}
+	if b.IsMachine() && !machinetokens.AllowedScope(scope) {
+		return false
+	}
+	return b.HasScope(scope)
+}
+
+// requireBearerScope enforces scope for bearer-authenticated requests on expanded/combined routes.
+func requireBearerScope(r *http.Request, scope string) error {
+	b := auth.BearerFrom(r.Context())
+	if b == nil {
+		return nil
+	}
+	if b.IsMachine() && !machinetokens.AllowedScope(scope) {
+		return &Error{Status: http.StatusForbidden, Code: codeForbidden, RequiredScope: scope,
+			Message: "machine tokens are not allowed to use scope " + scope}
+	}
+	if !b.HasScope(scope) {
+		msg := "the CLI sign-in was not granted " + scope + "; run `berth login` again to grant it"
+		if b.IsMachine() {
+			msg = "the machine token was not granted " + scope
+		}
+		return &Error{Status: http.StatusForbidden, Code: codeForbidden, RequiredScope: scope, Message: msg}
+	}
+	return nil
 }

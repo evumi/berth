@@ -13,7 +13,7 @@ export class WorkerLanguageService {
   private readonly directories = new Set<string>()
   private readonly options: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
-    lib: ['lib.es2023.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'], types: ['bun'], typeRoots: ['/node_modules/@types'],
+    lib: ['lib.es2023.d.ts'], types: ['bun'], typeRoots: ['/node_modules/@types'],
     strict: true, allowJs: true, checkJs: true, resolveJsonModule: true, allowImportingTsExtensions: true,
     allowSyntheticDefaultImports: true, esModuleInterop: true, skipLibCheck: true, noEmit: true,
     paths: { '@/*': ['/project/*'] },

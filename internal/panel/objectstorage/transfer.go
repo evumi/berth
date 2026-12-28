@@ -217,35 +217,40 @@ func (m *Manager) OpenObject(ctx context.Context, org, project, env, id, key str
 			release()
 		}
 	}()
-	unlock := m.lock(org, project)
-	defer unlock()
+	unlock := m.rlock(org, project)
 	os, p, e, err := m.scope(ctx, org, project, env)
 	if err != nil {
+		unlock()
 		return Object{}, nil, err
 	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
+		unlock()
 		return Object{}, nil, err
 	}
 	if err = enabled(d); err != nil {
+		unlock()
 		return Object{}, nil, err
 	}
 	b, err := bucket(d, e.ID, id)
 	if err != nil {
+		unlock()
 		return Object{}, nil, err
 	}
+	bucketName := b.Name
 	c, err := m.primary(ctx, os, d)
+	unlock()
 	if err != nil {
 		return Object{}, nil, err
 	}
-	object, err := c.Stat(ctx, b.Name, key)
+	object, err := c.Stat(ctx, bucketName, key)
 	if missingObject(err) {
 		return Object{}, nil, core.ErrNotFound
 	}
 	if err != nil {
 		return Object{}, nil, upstreamError(err)
 	}
-	body, err := c.Read(ctx, b.Name, key)
+	body, err := c.Read(ctx, bucketName, key)
 	if err != nil {
 		return Object{}, nil, upstreamError(err)
 	}

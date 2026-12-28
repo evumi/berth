@@ -1,6 +1,6 @@
 import { cn } from '@/lib/utils'
 import { LoadingSkeleton } from './loading'
-import { Skeleton } from './ui/feedback'
+import { Skeleton } from './ui/skeleton'
 
 export function AnalyticsSkeleton() {
   return <LoadingSkeleton>

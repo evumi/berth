@@ -40,6 +40,8 @@ const (
 	orphanCreationGrace              = 2 * time.Minute
 	consecutiveFailureAlertThreshold = 3
 	maxWarmProvisionPerSweep         = 2
+	providerCatalogCacheTTL          = 15 * time.Minute
+	maxProviderTypesCacheEntries     = 256
 )
 
 var (
@@ -117,6 +119,28 @@ type Manager struct {
 	panelID             string
 	standaloneBootstrap StandaloneBootstrapHook
 	failStreak          map[string]int
+
+	cacheMu      sync.RWMutex
+	driverCache  map[string]cachedDriver
+	regionsCache map[string]cachedRegions
+	typesCache   map[string]cachedInstanceTypes
+}
+
+type cachedDriver struct {
+	fingerprint string
+	drv         cloudprov.Provider
+}
+
+type cachedRegions struct {
+	fingerprint string
+	expiresAt   time.Time
+	items       []cloudprov.RegionOption
+}
+
+type cachedInstanceTypes struct {
+	fingerprint string
+	expiresAt   time.Time
+	items       []cloudprov.InstanceTypeOption
 }
 
 // New constructs a Manager.
@@ -153,9 +177,12 @@ func New(cfg Config) (*Manager, error) {
 		log:         log,
 		nowFn:       nowFn,
 		reconcileIn: recIn,
-		onAlert:     cfg.OnAlert,
-		panelID:     cfg.PanelID,
-		failStreak:  map[string]int{},
+		onAlert:      cfg.OnAlert,
+		panelID:      cfg.PanelID,
+		failStreak:   map[string]int{},
+		driverCache:  map[string]cachedDriver{},
+		regionsCache: map[string]cachedRegions{},
+		typesCache:   map[string]cachedInstanceTypes{},
 	}, nil
 }
 
@@ -328,7 +355,7 @@ func (m *Manager) UpdateProvider(ctx context.Context, id string, in UpdateProvid
 		p.CredentialsLast4 = cloudprov.Last4(in.Credentials)
 	} else if in.ConfigJSON != nil {
 		// Validate updated config_json against the driver even when credentials are unchanged.
-		if _, err := m.buildDriver(p); err != nil {
+		if _, err := m.buildDriverFresh(p); err != nil {
 			return nil, fmt.Errorf("invalid provider configuration: %w: %w", err, core.ErrInvalid)
 		}
 	}
@@ -336,6 +363,7 @@ func (m *Manager) UpdateProvider(ctx context.Context, id string, in UpdateProvid
 	if err := m.st.System().UpdateCloudProvider(ctx, p); err != nil {
 		return nil, err
 	}
+	m.invalidateProviderCaches(p.ID)
 	return p, nil
 }
 
@@ -356,15 +384,69 @@ func (m *Manager) DeleteProvider(ctx context.Context, id string) error {
 			return fmt.Errorf("provider still has machine pool %s; delete pools first: %w", pool.Name, core.ErrConflict)
 		}
 	}
-	return m.st.System().DeleteCloudProvider(ctx, id)
+	if err := m.st.System().DeleteCloudProvider(ctx, id); err != nil {
+		return err
+	}
+	m.invalidateProviderCaches(id)
+	return nil
 }
 
-func (m *Manager) buildDriver(p *core.CloudProvider) (cloudprov.Provider, error) {
+func providerCacheFingerprint(p *core.CloudProvider) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(p.ID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(p.Kind))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(p.ConfigJSON))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(p.CredentialsNonce)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(p.CredentialsCiphertext)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (m *Manager) invalidateProviderCaches(id string) {
+	m.cacheMu.Lock()
+	delete(m.driverCache, id)
+	delete(m.regionsCache, id)
+	prefix := id + "\x00"
+	for k := range m.typesCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.typesCache, k)
+		}
+	}
+	m.cacheMu.Unlock()
+}
+
+func (m *Manager) buildDriverFresh(p *core.CloudProvider) (cloudprov.Provider, error) {
 	creds, err := m.secrets.OpenSystemSecret(credSealPurpose, p.ID, p.CredentialsCiphertext, p.CredentialsNonce)
 	if err != nil {
 		return nil, err
 	}
 	return m.reg.Build(p.Kind, p.ConfigJSON, creds, m.httpClient)
+}
+
+func (m *Manager) buildDriver(p *core.CloudProvider) (cloudprov.Provider, error) {
+	fp := providerCacheFingerprint(p)
+	m.cacheMu.RLock()
+	if entry, ok := m.driverCache[p.ID]; ok && entry.fingerprint == fp {
+		m.cacheMu.RUnlock()
+		return entry.drv, nil
+	}
+	m.cacheMu.RUnlock()
+
+	drv, err := m.buildDriverFresh(p)
+	if err != nil {
+		return nil, err
+	}
+	m.cacheMu.Lock()
+	if cur, ok := m.driverCache[p.ID]; ok && cur.fingerprint == fp {
+		m.cacheMu.Unlock()
+		return cur.drv, nil
+	}
+	m.driverCache[p.ID] = cachedDriver{fingerprint: fp, drv: drv}
+	m.cacheMu.Unlock()
+	return drv, nil
 }
 
 // ValidateProvider tests credentials against the remote cloud API and records the result.
@@ -392,11 +474,29 @@ func (m *Manager) ListProviderRegions(ctx context.Context, id string) ([]cloudpr
 	if err != nil {
 		return nil, err
 	}
+	fp := providerCacheFingerprint(p)
+	now := m.now()
+	m.cacheMu.RLock()
+	if entry, ok := m.regionsCache[id]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+		out := append([]cloudprov.RegionOption(nil), entry.items...)
+		m.cacheMu.RUnlock()
+		return out, nil
+	}
+	m.cacheMu.RUnlock()
+
 	drv, err := m.buildDriver(p)
 	if err != nil {
 		return nil, err
 	}
-	return drv.ListRegions(ctx)
+	items, err := drv.ListRegions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cached := append([]cloudprov.RegionOption(nil), items...)
+	m.cacheMu.Lock()
+	m.regionsCache[id] = cachedRegions{fingerprint: fp, expiresAt: now.Add(providerCatalogCacheTTL), items: cached}
+	m.cacheMu.Unlock()
+	return items, nil
 }
 
 func (m *Manager) ListProviderInstanceTypes(ctx context.Context, id, region string) ([]cloudprov.InstanceTypeOption, error) {
@@ -404,11 +504,40 @@ func (m *Manager) ListProviderInstanceTypes(ctx context.Context, id, region stri
 	if err != nil {
 		return nil, err
 	}
+	fp := providerCacheFingerprint(p)
+	now := m.now()
+	cacheKey := id + "\x00" + region
+	m.cacheMu.RLock()
+	if entry, ok := m.typesCache[cacheKey]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+		out := append([]cloudprov.InstanceTypeOption(nil), entry.items...)
+		m.cacheMu.RUnlock()
+		return out, nil
+	}
+	m.cacheMu.RUnlock()
+
 	drv, err := m.buildDriver(p)
 	if err != nil {
 		return nil, err
 	}
-	return drv.ListInstanceTypes(ctx, region)
+	items, err := drv.ListInstanceTypes(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	cached := append([]cloudprov.InstanceTypeOption(nil), items...)
+	m.cacheMu.Lock()
+	if len(m.typesCache) >= maxProviderTypesCacheEntries {
+		for k, v := range m.typesCache {
+			if !now.Before(v.expiresAt) {
+				delete(m.typesCache, k)
+			}
+		}
+		if len(m.typesCache) >= maxProviderTypesCacheEntries {
+			clear(m.typesCache)
+		}
+	}
+	m.typesCache[cacheKey] = cachedInstanceTypes{fingerprint: fp, expiresAt: now.Add(providerCatalogCacheTTL), items: cached}
+	m.cacheMu.Unlock()
+	return items, nil
 }
 
 // ---------- Machine Pool Management ----------
@@ -925,7 +1054,7 @@ func (m *Manager) ProvisionMachine(ctx context.Context, req ProvisionRequest) (*
 	if pool.ProviderConfigJSON != "" {
 		_ = json.Unmarshal([]byte(pool.ProviderConfigJSON), &provCfg)
 	}
-	userData, err := m.renderUserData(pool, bootToken)
+	userData, err := m.renderUserData(pool, prov.Kind, bootToken)
 	if err != nil {
 		errMsg := safeErrString(err)
 		_ = m.st.System().TransitionMachineState(ctx, inst.ID, core.MachineCreating, core.MachineFailed, store.MachineUpdate{LastError: &errMsg})

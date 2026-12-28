@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strconv"
@@ -90,56 +92,41 @@ func (s *server) queueDeployment(ctx context.Context, tos store.OrgStore, d *cor
 	return tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: s.now(), Status: core.DeployQueued, Message: msg})
 }
 
-func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
+func (s *server) createOneDeployment(r *http.Request, os store.OrgStore, svc *core.Service, req createDeploymentReq) (*core.Deployment, bool, error) {
 	ctx := r.Context()
-	os := s.org(r)
-	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	var req createDeploymentReq
-	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
-		s.writeError(w, r, err)
-		return
+	if role := core.NormalizeRole(s.effectiveRole(r, svc.ProjectID)); role == "" || role == core.RoleViewer {
+		return nil, false, forbidden("viewers cannot perform write operations")
 	}
 	if svc.Paused {
-		s.writeError(w, r, errServicePaused)
-		return
+		return nil, false, errServicePaused
 	}
 	env, err := s.envForService(ctx, os, svc, req.EnvironmentID)
 	if err == nil {
 		err = deployableEnv(env)
 	}
 	if err != nil {
-		s.writeError(w, r, err)
-		return
+		return nil, false, err
 	}
 	if s.d.Deploys == nil {
 		// Without an orchestrator a queued deployment would never move; say so instead.
-		s.writeError(w, r, unavailable("the deployment orchestrator"))
-		return
+		return nil, false, unavailable("the deployment orchestrator")
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
 	switch req.Mode {
 	case "", "rebuild":
 		if svc.IsUploadStatic() {
-			s.writeError(w, r, invalid("source.repo_url", "This static site has no Git repository configured. Deploy a local directory with 'berth deploy --service <id> --dir ./dist' or connect a repository."))
-			return
+			return nil, false, invalid("source.repo_url", "This static site has no Git repository configured. Deploy a local directory with 'berth deploy --service <id> --dir ./dist' or connect a repository.")
 		}
 	case "redeploy":
 		if req.Ref != "" {
-			s.writeError(w, r, invalid("ref", "redeploy uses the live image; omit ref"))
-			return
+			return nil, false, invalid("ref", "redeploy uses the live image; omit ref")
 		}
 		live, err := os.LiveDeployment(ctx, svc.ID, env.ID)
 		if err != nil {
-			s.writeError(w, r, err)
-			return
+			return nil, false, err
 		}
 		if live.Image == "" && live.StaticBundleSHA256 == "" {
-			s.writeError(w, r, conflict("the live deployment has no artifact to reuse"))
-			return
+			return nil, false, conflict("the live deployment has no artifact to reuse")
 		}
 		d.Image, d.CommitSHA, d.CommitMessage = live.Image, live.CommitSHA, live.CommitMessage
 		if live.StaticBundleSHA256 != "" {
@@ -153,22 +140,19 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 			d.StaticRulesJSON = live.StaticRulesJSON
 		}
 	default:
-		s.writeError(w, r, invalid("mode", "mode must be rebuild or redeploy"))
-		return
+		return nil, false, invalid("mode", "mode must be rebuild or redeploy")
 	}
 
 	if req.Mode != "redeploy" && svc.Source.Type == core.SourceWorker && !svc.Source.WorkerApp() {
 		doc, err := os.WorkerDocument(ctx, svc.ProjectID)
 		if err != nil {
-			s.writeError(w, r, err)
-			return
+			return nil, false, err
 		}
 		d.CommitSHA = doc.Revision
 	}
 	if req.Ref != "" {
 		if svc.Source.Type != core.SourceGit && !svc.Source.WorkerApp() || !shaRe.MatchString(req.Ref) {
-			s.writeError(w, r, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service or Git Worker"))
-			return
+			return nil, false, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service or Git Worker")
 		}
 		d.CommitSHA = req.Ref
 	}
@@ -182,28 +166,46 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 			_, err = previews.PinDeployment(ctx, os, env, svc, d, nil)
 		}
 		if err != nil {
-			s.writeError(w, r, githubErr(err))
-			return
+			return nil, false, githubErr(err)
 		}
 	}
 	// Enforce release policy before creating any generated domain side effect.
 	if err := s.releaseGuard(r, os, d); err != nil {
-		s.writeError(w, r, err)
-		return
+		return nil, false, err
 	}
 	created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := s.enqueue(r, os, d); err != nil {
+		return nil, false, err
+	}
+	return d, created, nil
+}
+
+func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := s.enqueue(r, os, d); err != nil {
+	var req createDeploymentReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	d, created, err := s.createOneDeployment(r, os, svc, req)
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	if created {
 		s.routesChanged(ctx)
 	}
-	s.audit(r, os, "deployment.create", "deployment:"+d.ID, map[string]any{"service_id": svc.ID, "environment_id": env.ID})
+	s.audit(r, os, "deployment.create", "deployment:"+d.ID, map[string]any{"service_id": svc.ID, "environment_id": d.EnvironmentID})
+	s.emitOrgEvent(os.OrgID(), orgEvent{Kind: "deployment", ProjectID: svc.ProjectID, ServiceID: svc.ID})
 	writeJSON(w, http.StatusCreated, d)
 }
 
@@ -250,6 +252,7 @@ func (s *server) rollbackDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, os, "deployment.rollback", "deployment:"+d.ID, map[string]any{"rollback_of": target.ID})
+	s.emitOrgEvent(os.OrgID(), orgEvent{Kind: "deployment", ProjectID: target.ProjectID, ServiceID: target.ServiceID})
 	writeJSON(w, http.StatusCreated, d)
 }
 
@@ -435,10 +438,28 @@ func (s *server) getDeployment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) buildLog(w http.ResponseWriter, r *http.Request) {
-	log, err := s.org(r).BuildLog(r.Context(), chi.URLParam(r, "deployment"))
+	ctx := r.Context()
+	os := s.org(r)
+	id := chi.URLParam(r, "deployment")
+	d, err := os.Deployment(ctx, id)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	log, err := os.BuildLog(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if d.Status.Terminal() && !d.LogsPruned {
+		sum := sha256.Sum256(log)
+		etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

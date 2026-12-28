@@ -1,14 +1,17 @@
 import * as React from 'react'
 import { createPortal } from 'react-dom'
-import { Check, ChevronDown, Copy, RefreshCw, TriangleAlert } from 'lucide-react'
+import { Check, ChevronDown, Copy } from 'lucide-react'
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
 import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger, Tooltip } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
-import { fmtDateTime, useLang, useT, errorText } from '@/i18n'
+import { fmtDateTime, useLang, useT } from '@/i18n'
 import type { EnvStatus, IngressOutage, NodeStatus, ServiceEnvStatus } from '@/lib/types'
 import type { StatusKey } from '@/lib/release'
+
+export { Logo, Lockup } from './logo'
+export { ErrorState } from './error-state'
 
 type Tone = 'ok' | 'warn' | 'danger' | 'progress' | 'neutral'
 
@@ -300,63 +303,6 @@ export function PageHeader({
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-2 max-sm:[&>*]:flex-1">{actions}</div>}
       {slot && <div ref={slot.actions.set} className="flex shrink-0 flex-wrap items-center gap-2 empty:hidden max-sm:[&>*]:flex-1" />}
     </div>
-  )
-}
-
-export function ErrorState({ error, onRetry, className }: { error: unknown; onRetry?: () => void; className?: string }) {
-  const t = useT()
-  return (
-    <div
-      className={cn(
-        'flex flex-col items-center justify-center gap-3 rounded-lg border border-danger-border bg-danger-bg px-6 py-10 text-center',
-        className,
-      )}
-      role="alert"
-    >
-      <span className="grid size-10 place-items-center rounded-full bg-surface text-danger-fg shadow-xs">
-        <TriangleAlert className="size-5" />
-      </span>
-      <p className="max-w-md font-desc text-base text-body">{errorText(t, error)}</p>
-      {onRetry && (
-        <Button size="sm" variant="secondary" className="bg-surface" onClick={onRetry}>
-          <RefreshCw />
-          {t.common.retry}
-        </Button>
-      )}
-    </div>
-  )
-}
-
-/**
- * The Berth mark: a boat moored at the waterline, knocked out of a rounded tile. The tile takes
- * currentColor and the boat the page ground, so it inverts with the theme.
- */
-export function Logo({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" className={cn('size-6 shrink-0 text-title', className)} fill="none" aria-hidden>
-      <rect width="24" height="24" rx="6.5" fill="currentColor" />
-      <path d="M8.6 11.2V8.4a.9.9 0 0 1 .9-.9h3.2l2.6 3.7" stroke="var(--bg)" strokeWidth="1.7" strokeLinejoin="round" />
-      <path
-        d="M4.9 11.2h14.2l-1.75 3.9a1.6 1.6 0 0 1-1.46.95H8.11a1.6 1.6 0 0 1-1.46-.95Z"
-        fill="var(--bg)"
-      />
-      <path
-        d="M4.6 18.9c1.23.85 2.47.85 3.7 0s2.47-.85 3.7 0 2.47.85 3.7 0 2.47-.85 3.7 0"
-        stroke="var(--bg)"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
-}
-
-/** Mark + "Berth" wordmark. */
-export function Lockup({ className, size = 'md' }: { className?: string; size?: 'sm' | 'md' }) {
-  return (
-    <span className={cn('inline-flex items-center gap-2 whitespace-nowrap text-title', className)}>
-      <Logo className={size === 'sm' ? 'size-[18px]' : 'size-5'} />
-      <span className={cn('font-medium tracking-[-0.01em]', size === 'sm' ? 'text-base' : 'text-lg')}>Berth</span>
-    </span>
   )
 }
 

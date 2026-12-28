@@ -123,17 +123,13 @@ func (s *Store) IngestExternalErrors(ctx context.Context, orgID, orgSlug string,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	written := 0
-	for _, ev := range prepared {
-		if err := upsertExtractedError(ctx, tx, ev, now); err != nil {
-			return 0, err
-		}
-		written++
+	if err := upsertExtractedErrorsBatch(ctx, tx, prepared, now); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	return written, nil
+	return len(prepared), nil
 }
 
 // PutSourceMap validates, compresses, and stores a Source Map v3 artifact for (serviceID, release, filePath).
@@ -237,7 +233,7 @@ func (s *Store) PutSourceMap(ctx context.Context, orgID, orgSlug, serviceID, rel
 
 // ListSourceMaps returns source map metadata for a service (optionally filtered by release).
 func (s *Store) ListSourceMaps(ctx context.Context, orgID, orgSlug, serviceID, release string) ([]core.OTelSourceMapMeta, error) {
-	h, releaseHandle, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, releaseHandle, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +245,7 @@ func (s *Store) ListSourceMaps(ctx context.Context, orgID, orgSlug, serviceID, r
 	h.writeMu.RLock()
 	defer h.writeMu.RUnlock()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil || db == nil {
 		return []core.OTelSourceMapMeta{}, err
 	}
@@ -361,7 +357,7 @@ func (s *Store) LookupSourceMap(ctx context.Context, orgID, orgSlug, serviceID s
 		h.writeMu.RLock()
 		defer h.writeMu.RUnlock()
 
-		db, derr := h.getTracesDB(ctx, false, s.now())
+		db, derr := h.getTracesReadDB(ctx, s.now())
 		if derr != nil {
 			openErr = derr
 			return
@@ -389,7 +385,7 @@ func (h *orgHandle) fetchSourceMapBlob(ctx context.Context, k sourceMapKey, now 
 	h.writeMu.RLock()
 	defer h.writeMu.RUnlock()
 
-	db, err := h.getTracesDB(ctx, false, now)
+	db, err := h.getTracesReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}

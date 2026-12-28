@@ -1,18 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { useT } from '@/i18n'
+import { PLATFORM_SECTIONS, type PlatformSection } from '@/lib/route-sections'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'git', 'staticStorage', 'publicPorts', 'sandboxes', 'telemetry', 'demo', 'featureFlags'] as const
-export type PlatformSection = (typeof PLATFORM_SECTIONS)[number]
-
-export function isPlatformSection(value: unknown): value is PlatformSection {
-  return typeof value === 'string' && PLATFORM_SECTIONS.some((section) => section === value)
-}
-
-export function currentPlatformSection(search: { section?: unknown; github_app?: unknown }): PlatformSection {
-  return isPlatformSection(search.section) ? search.section : 'domain'
-}
+export { PLATFORM_SECTIONS, currentPlatformSection, isPlatformSection, type PlatformSection } from '@/lib/route-sections'
 
 export function PlatformSectionNav({ org, current, className }: { org: string; current: PlatformSection; className?: string }) {
   const t = useT()

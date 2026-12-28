@@ -46,9 +46,37 @@ func (s *server) register(srv *mcp.Server) {
 	s.registerPrompts(srv)
 }
 
-func (s *server) registerTools(srv *mcp.Server) {
-	// Every tool sets all four hints (TestEveryToolIsAnnotated). The panel is the only
-	// world the tools touch, so none is open-world.
+type staticToolMeta struct {
+	readOnlyAnn    *mcp.ToolAnnotations
+	contextTool    *mcp.Tool
+	searchTool     *mcp.Tool
+	readTool       *mcp.Tool
+	writeTool      *mcp.Tool
+	diagnoseTool   *mcp.Tool
+	overviewTool   *mcp.Tool
+	deployLocal    *mcp.Tool
+	deployRemote   *mcp.Tool
+	logsDefault    *mcp.Tool
+	publishLocal   *mcp.Tool
+	publishRemote  *mcp.Tool
+	deployCmd      catalog.Command
+	logsCmd        catalog.Command
+}
+
+var (
+	staticMetaOnce sync.Once
+	staticMeta     staticToolMeta
+)
+
+func rawSchema(v map[string]any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return json.RawMessage(b)
+}
+
+func buildStaticMeta() {
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false), IdempotentHint: true, OpenWorldHint: new(false)}
 	callProps := func(write bool) map[string]any {
 		p := map[string]any{
@@ -64,47 +92,135 @@ func (s *server) registerTools(srv *mcp.Server) {
 		}
 		return p
 	}
-	srv.AddTool(&mcp.Tool{Name: toolContext, Annotations: readOnly, InputSchema: obj(map[string]any{}),
-		Description: "Who you are on this Berth panel: user, granted organizations and scopes, defaults, server mode."}, s.handle(s.context))
-	srv.AddTool(&mcp.Tool{Name: toolSearch, Annotations: readOnly,
-		Description: "Find Berth commands with their parameters, scope and tool. Empty query and group list the groups.",
-		InputSchema: obj(map[string]any{
-			"query":  prop("string", "Keywords"),
-			"group":  prop("string", `Command group, e.g. "service"`),
-			"method": prop("string", "GET, POST, PUT, PATCH or DELETE"),
-			"limit":  prop("integer", "Default 20, at most 50"),
-		})}, s.handle(s.searchTool))
 	read := callProps(false)
 	read["calls"] = map[string]any{"type": "array", "maxItems": maxBatch, "description": "Batch of {command, args} or {path, query}",
 		"items": obj(map[string]any{"command": prop("string", ""), "args": prop("object", ""), "path": prop("string", ""), "query": prop("object", "")})}
-	srv.AddTool(&mcp.Tool{Name: toolRead, Annotations: readOnly, InputSchema: obj(read),
-		Description: "Run a read-only (GET) Berth command: {command, args}, {path, query}, or up to 10 at once in calls."}, s.handle(s.readTool))
-	if !s.opts.ReadOnly {
-		s.registerStaticTool(srv)
-		srv.AddTool(&mcp.Tool{Name: toolWrite, InputSchema: obj(callProps(true)),
-			Annotations: &mcp.ToolAnnotations{Title: "Change Berth", DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)},
-			Description: "Run a Berth command that changes something: {command, args} or {method, path, query, body}. One change per call."}, s.handle(s.writeTool))
-		create, _ := catalog.Lookup("deployment create")
-		deploy := s.schema(create, s.opts.Defaults(context.Background()))
+
+	create, _ := catalog.Lookup("deployment create")
+	logsCmd, _ := catalog.Lookup("logs")
+
+	buildDeployTool := func(defSec, maxSec int) *mcp.Tool {
+		s := &server{}
+		deploy := s.schema(create, nil)
 		props := deploy["properties"].(map[string]any)
 		props["rollback_of"] = prop("string", "Deployment ID to roll back to (then only org is needed)")
 		props["wait"] = prop("boolean", "Follow until it ends (default true)")
-		props["timeout_seconds"] = prop("integer", fmt.Sprintf("Stop following after this (default %d, at most %d)", int(s.deployDefault.Seconds()), int(s.deployMax.Seconds())))
+		props["timeout_seconds"] = prop("integer", fmt.Sprintf("Stop following after this (default %d, at most %d)", defSec, maxSec))
 		props["log_lines"] = prop("integer", "Build log lines to return (default 80)")
 		delete(deploy, "required")
-		srv.AddTool(&mcp.Tool{Name: toolDeploy, InputSchema: deploy,
+		return &mcp.Tool{Name: toolDeploy, InputSchema: rawSchema(deploy),
 			Annotations: &mcp.ToolAnnotations{Title: "Deploy", DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)},
-			Description: "Deploy a service (or roll back) and follow it to the end. Cancelling stops following, not the deployment."}, s.handle(s.deployTool))
+			Description: "Deploy a service (or roll back) and follow it to the end. Cancelling stops following, not the deployment."}
 	}
-	logs, _ := catalog.Lookup("logs")
-	logSchema := s.schema(logs, s.opts.Defaults(context.Background()))
-	lp := logSchema["properties"].(map[string]any)
-	delete(lp, "follow")
-	lp["tail"] = prop("integer", "Lines (default 200, at most 2000)")
-	lp["deployment"] = prop("string", "Read this deployment's stored build log instead")
-	delete(logSchema, "required")
-	srv.AddTool(&mcp.Tool{Name: toolLogs, Annotations: readOnly, InputSchema: logSchema,
-		Description: "Recent container logs of a service, or a deployment's build log. Bounded; never follows."}, s.handle(s.logsTool))
+
+	buildLogsTool := func() *mcp.Tool {
+		s := &server{}
+		logSchema := s.schema(logsCmd, nil)
+		lp := logSchema["properties"].(map[string]any)
+		delete(lp, "follow")
+		lp["tail"] = prop("integer", "Lines (default 200, at most 2000)")
+		lp["deployment"] = prop("string", "Read this deployment's stored build log instead")
+		delete(logSchema, "required")
+		return &mcp.Tool{Name: toolLogs, Annotations: readOnly, InputSchema: rawSchema(logSchema),
+			Description: "Recent container logs of a service, or a deployment's build log. Bounded; never follows."}
+	}
+
+	staticMeta = staticToolMeta{
+		readOnlyAnn: readOnly,
+		contextTool: &mcp.Tool{Name: toolContext, Annotations: readOnly, InputSchema: rawSchema(obj(map[string]any{})),
+			Description: "Who you are on this Berth panel: user, granted organizations and scopes, defaults, server mode."},
+		searchTool: &mcp.Tool{Name: toolSearch, Annotations: readOnly,
+			Description: "Find Berth commands with their parameters, scope and tool. Empty query and group list the groups.",
+			InputSchema: rawSchema(obj(map[string]any{
+				"query":  prop("string", "Keywords"),
+				"group":  prop("string", `Command group, e.g. "service"`),
+				"method": prop("string", "GET, POST, PUT, PATCH or DELETE"),
+				"limit":  prop("integer", "Default 20, at most 50"),
+			}))},
+		readTool: &mcp.Tool{Name: toolRead, Annotations: readOnly, InputSchema: rawSchema(obj(read)),
+			Description: "Run a read-only (GET) Berth command: {command, args}, {path, query}, or up to 10 at once in calls."},
+		writeTool: &mcp.Tool{Name: toolWrite, InputSchema: rawSchema(obj(callProps(true))),
+			Annotations: &mcp.ToolAnnotations{Title: "Change Berth", DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)},
+			Description: "Run a Berth command that changes something: {command, args} or {method, path, query, body}. One change per call."},
+		diagnoseTool: &mcp.Tool{Name: toolDiagnose, Annotations: readOnly,
+			Description: "Diagnose a deployment or service in one parallel turn: deployment, build log tail, service check, stderr logs.",
+			InputSchema: rawSchema(obj(map[string]any{
+				"org":        prop("string", "Org ID"),
+				"deployment": prop("string", "Deployment ID"),
+				"service":    prop("string", "Service ID"),
+				"env":        prop("string", "Env ID"),
+				"log_lines":  prop("integer", "Build log lines (default 80, max 500)"),
+			}))},
+		overviewTool: &mcp.Tool{Name: toolOverview, Annotations: readOnly,
+			Description: "Read-only org/project snapshot in one parallel turn: projects, services, and domains.",
+			InputSchema: rawSchema(obj(map[string]any{
+				"org":     prop("string", "Org ID"),
+				"project": prop("string", "Project ID"),
+				"env":     prop("string", "Env ID"),
+			}))},
+		deployLocal:   buildDeployTool(900, 1800),
+		deployRemote:  buildDeployTool(600, 600),
+		logsDefault:   buildLogsTool(),
+		publishLocal:  buildStaticToolDescriptor(SurfaceLocal, 1800),
+		publishRemote: buildStaticToolDescriptor(SurfaceRemote, 600),
+		deployCmd:     create,
+		logsCmd:       logsCmd,
+	}
+}
+
+func (s *server) registerTools(srv *mcp.Server) {
+	staticMetaOnce.Do(buildStaticMeta)
+	// Every tool sets all four hints (TestEveryToolIsAnnotated). The panel is the only
+	// world the tools touch, so none is open-world.
+	srv.AddTool(staticMeta.contextTool, s.handle(s.context))
+	srv.AddTool(staticMeta.searchTool, s.handle(s.searchTool))
+	srv.AddTool(staticMeta.readTool, s.handle(s.readTool))
+	srv.AddTool(staticMeta.diagnoseTool, s.handle(func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (*result, error) {
+		return s.diagnoseTool(ctx, req, args)
+	}))
+	srv.AddTool(staticMeta.overviewTool, s.handle(func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (*result, error) {
+		return s.overviewTool(ctx, req, args)
+	}))
+
+	var defs map[string]string
+	if s.hasDefaults {
+		defs = s.defaults(context.Background())
+	}
+
+	if !s.opts.ReadOnly {
+		s.registerStaticTool(srv)
+		srv.AddTool(staticMeta.writeTool, s.handle(s.writeTool))
+		if len(defs) == 0 {
+			if s.opts.Surface == SurfaceRemote {
+				srv.AddTool(staticMeta.deployRemote, s.handle(s.deployTool))
+			} else {
+				srv.AddTool(staticMeta.deployLocal, s.handle(s.deployTool))
+			}
+		} else {
+			deploy := s.schema(staticMeta.deployCmd, defs)
+			props := deploy["properties"].(map[string]any)
+			props["rollback_of"] = prop("string", "Deployment ID to roll back to (then only org is needed)")
+			props["wait"] = prop("boolean", "Follow until it ends (default true)")
+			props["timeout_seconds"] = prop("integer", fmt.Sprintf("Stop following after this (default %d, at most %d)", int(s.deployDefault.Seconds()), int(s.deployMax.Seconds())))
+			props["log_lines"] = prop("integer", "Build log lines to return (default 80)")
+			delete(deploy, "required")
+			srv.AddTool(&mcp.Tool{Name: toolDeploy, InputSchema: deploy,
+				Annotations: staticMeta.deployLocal.Annotations,
+				Description: staticMeta.deployLocal.Description}, s.handle(s.deployTool))
+		}
+	}
+	if len(defs) == 0 {
+		srv.AddTool(staticMeta.logsDefault, s.handle(s.logsTool))
+	} else {
+		logSchema := s.schema(staticMeta.logsCmd, defs)
+		lp := logSchema["properties"].(map[string]any)
+		delete(lp, "follow")
+		lp["tail"] = prop("integer", "Lines (default 200, at most 2000)")
+		lp["deployment"] = prop("string", "Read this deployment's stored build log instead")
+		delete(logSchema, "required")
+		srv.AddTool(&mcp.Tool{Name: toolLogs, Annotations: staticMeta.readOnlyAnn, InputSchema: logSchema,
+			Description: staticMeta.logsDefault.Description}, s.handle(s.logsTool))
+	}
 }
 
 // result is what a command returns: the answer and the CLI command that does the same.
@@ -256,7 +372,8 @@ func (s *server) writeTool(ctx context.Context, _ *mcp.CallToolRequest, args map
 	return s.run(ctx, toolWrite, c, s.opts.MaxResultBytes)
 }
 
-// batch runs up to maxBatch reads, batchParallel at a time; each gets its own result or error.
+// batch runs up to maxBatch reads, batchParallel at a time; all calls execute in parallel first,
+// then MaxResultBytes is distributed via water-filling so tiny replies do not starve a larger one.
 func (s *server) batch(ctx context.Context, v any) (*result, error) {
 	list, ok := v.([]any)
 	if !ok || len(list) == 0 || len(list) > maxBatch {
@@ -277,31 +394,88 @@ func (s *server) batch(ctx context.Context, v any) (*result, error) {
 		}
 		calls[i] = c
 	}
-	out := make([]any, len(calls))
-	budget := max(s.opts.MaxResultBytes/len(calls), 2<<10)
+
+	type batchRaw struct {
+		raw *rawResult
+		err error
+	}
+	raws := make([]batchRaw, len(calls))
 	sem := make(chan struct{}, batchParallel)
 	var wg sync.WaitGroup
-	truncated := false
-	var mu sync.Mutex
 	for i, c := range calls {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			r, err := s.run(ctx, toolRead, c, budget)
-			if err != nil {
-				out[i] = map[string]any{"error": sanitize(err.Error())}
-				return
-			}
-			if r.text != "" {
-				r.Data = r.text
-			}
-			mu.Lock()
-			truncated = truncated || r.Truncated
-			mu.Unlock()
-			out[i] = r
+			raw, err := s.runRaw(ctx, toolRead, c)
+			raws[i] = batchRaw{raw: raw, err: err}
 		})
 	}
 	wg.Wait()
+
+	out := make([]any, len(calls))
+	budgets := make([]int, len(calls))
+	active := make([]int, 0, len(calls))
+	rem := s.opts.MaxResultBytes - 64 // batch envelope overhead
+
+	for i, br := range raws {
+		if br.err != nil {
+			errObj := map[string]any{"error": sanitize(br.err.Error())}
+			out[i] = errObj
+			if sz, ok := jsonSizeBounded(errObj, rem); ok {
+				rem -= sz + 1
+			}
+			continue
+		}
+		if calls[i].full {
+			budgets[i] = s.opts.HardMaxBytes
+			continue
+		}
+		active = append(active, i)
+	}
+
+	// Water-filling: repeatedly assign natural size to any reply fitting within the current fair share.
+	if rem < len(active)*(1<<10) {
+		rem = len(active) * (1 << 10)
+	}
+	for len(active) > 0 {
+		fair := rem / len(active)
+		if fair <= 0 {
+			break
+		}
+		var next []int
+		progressed := false
+		for _, idx := range active {
+			if sz, ok := raws[idx].raw.totalSizeBounded(fair); ok {
+				budgets[idx] = max(sz, 1<<10)
+				rem -= sz
+				progressed = true
+			} else {
+				next = append(next, idx)
+			}
+		}
+		active = next
+		if !progressed {
+			break
+		}
+	}
+	for pos, idx := range active {
+		share := rem / (len(active) - pos)
+		budgets[idx] = max(share, 1<<10)
+		rem -= share
+	}
+
+	truncated := false
+	for i, br := range raws {
+		if br.err != nil {
+			continue
+		}
+		r := s.shape(br.raw, budgets[i])
+		if r.text != "" {
+			r.Data = r.text
+		}
+		truncated = truncated || r.Truncated
+		out[i] = r
+	}
 	return &result{Status: 200, Data: map[string]any{"results": out}, Truncated: truncated}, nil
 }
 
@@ -311,6 +485,9 @@ type call struct {
 	args, query           map[string]any
 	body                  any
 	hasBody, full         bool
+	// skipDefaults disables automatic session default injection in commandArgs;
+	// composite workflow tools set this so they explicitly control cross-project scoping.
+	skipDefaults bool
 }
 
 func parseCall(m map[string]any, write bool) (call, error) {
@@ -364,6 +541,14 @@ func (s *server) run(ctx context.Context, tool string, c call, budget int) (*res
 	if c.full {
 		budget = s.opts.HardMaxBytes
 	}
+	raw, err := s.runRaw(ctx, tool, c)
+	if err != nil {
+		return nil, err
+	}
+	return s.shape(raw, budget), nil
+}
+
+func (s *server) runRaw(ctx context.Context, tool string, c call) (*rawResult, error) {
 	if c.command != "" {
 		cmd, ok := catalog.Lookup(c.command)
 		if !ok {
@@ -372,7 +557,7 @@ func (s *server) run(ctx context.Context, tool string, c call, budget int) (*res
 		if err := s.usable(cmd, tool); err != nil {
 			return nil, err
 		}
-		args, err := s.commandArgs(ctx, cmd, c.args)
+		args, err := s.commandArgsWithDefaults(ctx, cmd, c.args, !c.skipDefaults)
 		if err == nil && (cmd.Name == "static publish-files" || cmd.Name == "static patch") {
 			args["source"] = "mcp"
 		}
@@ -383,7 +568,7 @@ func (s *server) run(ctx context.Context, tool string, c call, budget int) (*res
 		if err != nil {
 			return nil, fmt.Errorf("%s: %v. %s", cmd.Name, err, summary(cmd))
 		}
-		return s.send(ctx, &cmd, req, cliLine(cmd, args), budget)
+		return s.fetch(ctx, &cmd, req, cliLine(cmd, args))
 	}
 	method := "GET"
 	if tool == toolWrite {
@@ -437,11 +622,24 @@ func (s *server) run(ctx context.Context, tool string, c call, budget int) (*res
 	if c.hasBody {
 		line += " --data-file <file>"
 	}
-	return s.send(ctx, cmd, req, line, budget)
+	return s.fetch(ctx, cmd, req, line)
 }
 
 // commandArgs checks the names, fills session defaults and leaves values to catalog.Build.
 func (s *server) commandArgs(ctx context.Context, cmd catalog.Command, given map[string]any) (catalog.Args, error) {
+	return s.commandArgsWithDefaults(ctx, cmd, given, true)
+}
+
+func argString(args catalog.Args, k string) string {
+	v, ok := args[k]
+	if !ok || v == nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return s
+}
+
+func (s *server) commandArgsWithDefaults(ctx context.Context, cmd catalog.Command, given map[string]any, useDefaults bool) (catalog.Args, error) {
 	params := cmd.ToolParams()
 	args := catalog.Args{}
 	for k, v := range given {
@@ -450,10 +648,39 @@ func (s *server) commandArgs(ctx context.Context, cmd catalog.Command, given map
 		}
 		args[k] = v
 	}
+	if !useDefaults {
+		return args, nil
+	}
 	defaults := s.defaults(ctx)
+	givenOrg := argString(args, "org")
+	givenProject := argString(args, "project")
+	givenService := argString(args, "service")
+	sameOrg := defaults["org"] == "" || givenOrg == "" || givenOrg == defaults["org"]
+	sameProject := sameOrg && (defaults["project"] == "" || givenProject == "" || givenProject == defaults["project"])
+	sameService := sameProject && (defaults["service"] == "" || givenService == "" || givenService == defaults["service"])
 	for _, p := range params {
-		if _, ok := args[p.Name]; !ok && p.EnvDefault != "" && defaults[p.Name] != "" {
+		if _, ok := args[p.Name]; ok || p.EnvDefault == "" || defaults[p.Name] == "" {
+			continue
+		}
+		switch p.Name {
+		case "org":
 			args[p.Name] = defaults[p.Name]
+		case "project":
+			if sameOrg {
+				args[p.Name] = defaults[p.Name]
+			}
+		case "service":
+			if sameProject {
+				args[p.Name] = defaults[p.Name]
+			}
+		case "env":
+			if sameService {
+				args[p.Name] = defaults[p.Name]
+			}
+		default:
+			if sameOrg {
+				args[p.Name] = defaults[p.Name]
+			}
 		}
 	}
 	return args, nil
@@ -493,7 +720,55 @@ func requestTimeout(cmd *catalog.Command, req *catalog.Request) time.Duration {
 	}
 }
 
+type rawKind int
+
+const (
+	rawEmpty rawKind = iota
+	rawJSON
+	rawText
+	rawBinary
+)
+
+type rawResult struct {
+	status  int
+	command string
+	line    string
+	note    string
+	kind    rawKind
+	data    any
+	text    string
+	bin     []byte
+}
+
+func (r *rawResult) totalSizeBounded(budget int) (int, bool) {
+	overhead := len(r.line) + 256
+	if overhead > budget {
+		return overhead, false
+	}
+	switch r.kind {
+	case rawEmpty:
+		return overhead, true
+	case rawBinary:
+		sz := overhead + base64.StdEncoding.EncodedLen(len(r.bin))
+		return sz, sz <= budget
+	case rawText:
+		sz := overhead + len(r.text)
+		return sz, sz <= budget
+	default:
+		sz, ok := jsonSizeBounded(r.data, budget-overhead)
+		return overhead + sz, ok
+	}
+}
+
 func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Request, line string, budget int) (*result, error) {
+	raw, err := s.fetch(ctx, cmd, req, line)
+	if err != nil {
+		return nil, err
+	}
+	return s.shape(raw, budget), nil
+}
+
+func (s *server) fetch(ctx context.Context, cmd *catalog.Command, req *catalog.Request, line string) (*rawResult, error) {
 	// Inspect the final body so command flags, merged data and raw paths agree.
 	if cmd != nil && s.opts.GrantedScopes != nil {
 		switch cmd.Name {
@@ -517,34 +792,24 @@ func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Re
 	if err != nil {
 		return nil, s.apiError(ctx, err)
 	}
-	r := &result{Status: res.Status, CLI: line}
+	raw := &rawResult{status: res.Status, line: line}
 	if cmd != nil {
-		r.Command = cmd.Name
+		raw.command = cmd.Name
 		if cmd.HighRisk {
-			r.Note = "This result is now in the conversation context."
+			raw.note = "This result is now in the conversation context."
 		}
 	}
 	// Preserve binary snapshot files for a lossless reconciliation via files[].
 	// A shortened base64 payload could be mistaken for the complete asset.
 	if cmd != nil && cmd.Name == "static file-read" && (!utf8.Valid(res.Body) || bytes.IndexByte(res.Body, 0) >= 0) {
-		if base64.StdEncoding.EncodedLen(len(res.Body))+len(line)+128 > budget {
-			r.Truncated = true
-			r.Hint = "Binary file exceeds this result limit. Use truncate:false or berth static file-read."
-			r.Data = map[string]any{"size_bytes": len(res.Body)}
-		} else {
-			r.Data = map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(res.Body)}
-		}
-		return r, nil
+		raw.kind = rawBinary
+		raw.bin = res.Body
+		return raw, nil
 	}
 	if mt, _, _ := mime.ParseMediaType(res.ContentType); req.Out == catalog.OutText || mt != "" && mt != "application/json" {
-		r.text, r.Truncated = tailText(sanitize(string(res.Body)), budget)
-		if r.Truncated {
-			r.Hint = "only the end is shown; pass truncate:false for more"
-		}
-		if r.text == "" {
-			r.text = "(empty)"
-		}
-		return r, nil
+		raw.kind = rawText
+		raw.text = sanitize(string(res.Body))
+		return raw, nil
 	}
 	body := res.Body
 	if req.CommandName == "static stats" {
@@ -554,7 +819,8 @@ func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Re
 		}
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		return r, nil
+		raw.kind = rawEmpty
+		return raw, nil
 	}
 	var data any
 	if decode(body, &data) != nil {
@@ -562,16 +828,46 @@ func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Re
 	}
 	if cmd != nil && len(cmd.Redact) > 0 {
 		data = redact(data, cmd.Redact)
-		r.Note = "One-time credentials in this answer were withheld: " + strings.Join(cmd.Redact, ", ") + ". Run the cli command in a terminal to see them."
+		raw.note = "One-time credentials in this answer were withheld: " + strings.Join(cmd.Redact, ", ") + ". Run the cli command in a terminal to see them."
 	}
-	r.Data, r.Truncated = truncateJSON(data, max(budget-len(line)-256, 1<<10))
-	if r.Truncated {
-		r.Hint = "narrow the request (limit, cursor, prefix) or pass truncate:false"
-		if s.opts.Surface == SurfaceLocal {
-			r.Hint += "; the cli command prints everything"
+	raw.kind = rawJSON
+	raw.data = data
+	return raw, nil
+}
+
+func (s *server) shape(raw *rawResult, budget int) *result {
+	r := &result{Status: raw.status, Command: raw.command, CLI: raw.line, Note: raw.note}
+	switch raw.kind {
+	case rawEmpty:
+		return r
+	case rawBinary:
+		if base64.StdEncoding.EncodedLen(len(raw.bin))+len(raw.line)+128 > budget {
+			r.Truncated = true
+			r.Hint = "Binary file exceeds this result limit. Use truncate:false or berth static file-read."
+			r.Data = map[string]any{"size_bytes": len(raw.bin)}
+		} else {
+			r.Data = map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(raw.bin)}
 		}
+		return r
+	case rawText:
+		r.text, r.Truncated = tailText(raw.text, budget)
+		if r.Truncated {
+			r.Hint = "only the end is shown; pass truncate:false for more"
+		}
+		if r.text == "" {
+			r.text = "(empty)"
+		}
+		return r
+	default:
+		r.Data, r.Truncated = truncateJSON(raw.data, max(budget-len(raw.line)-256, 1<<10))
+		if r.Truncated {
+			r.Hint = "narrow the request (limit, cursor, prefix) or pass truncate:false"
+			if s.opts.Surface == SurfaceLocal {
+				r.Hint += "; the cli command prints everything"
+			}
+		}
+		return r
 	}
-	return r, nil
 }
 
 func decode(b []byte, v any) error {

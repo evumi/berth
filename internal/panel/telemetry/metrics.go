@@ -46,6 +46,20 @@ func (s *Store) PutServiceMetrics(ctx context.Context, orgID, orgSlug string, sa
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		insStmt, err := tx.PrepareContext(ctx, `INSERT INTO metrics_1m(
+			instance_id, service_id, environment_id, node_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(instance_id, at) DO UPDATE SET
+				service_id = CASE WHEN excluded.service_id != '' THEN excluded.service_id ELSE metrics_1m.service_id END,
+				environment_id = CASE WHEN excluded.environment_id != '' THEN excluded.environment_id ELSE metrics_1m.environment_id END,
+				cpu_milli = excluded.cpu_milli,
+				memory_mb = excluded.memory_mb,
+				net_rx_bytes = excluded.net_rx_bytes,
+				net_tx_bytes = excluded.net_tx_bytes`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = insStmt.Close() }()
 		dirtyHours := map[int64]bool{}
 		dirty := map[int64]bool{}
 		for _, p := range samples {
@@ -53,16 +67,7 @@ func (s *Store) PutServiceMetrics(ctx context.Context, orgID, orgSlug string, sa
 				continue
 			}
 			atNS := p.At.UTC().UnixNano()
-			if _, err := tx.ExecContext(ctx, `INSERT INTO metrics_1m(
-				instance_id, service_id, environment_id, node_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(instance_id, at) DO UPDATE SET
-					service_id = CASE WHEN excluded.service_id != '' THEN excluded.service_id ELSE metrics_1m.service_id END,
-					environment_id = CASE WHEN excluded.environment_id != '' THEN excluded.environment_id ELSE metrics_1m.environment_id END,
-					cpu_milli = excluded.cpu_milli,
-					memory_mb = excluded.memory_mb,
-					net_rx_bytes = excluded.net_rx_bytes,
-					net_tx_bytes = excluded.net_tx_bytes`,
+			if _, err := insStmt.ExecContext(ctx,
 				p.InstanceID, p.ServiceID, p.EnvironmentID, p.NodeID, atNS, p.CPUMilli, p.MemoryMB, p.NetRxBytes, p.NetTxBytes); err != nil {
 				return err
 			}
@@ -201,7 +206,7 @@ func (s *Store) ServiceMetrics1d(ctx context.Context, orgID, orgSlug, serviceID,
 	}
 
 	// Merge live/unrolled/dirty hours from hot.db service_metrics_1h, pushing watermark bounds into SQL.
-	hdb, err := h.getHotDB(ctx, false, now)
+	hdb, err := h.getHotReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +360,29 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		atNS, cpu, mem, rx, tx int64
 	}
 
+	// Carry forward the latest net counter baseline per instance across contiguous hours so
+	// multi-hour rollups avoid N+1 baseline lookups.
+	prev := map[string]netPrev{}
+	prevAtNS := map[string]int64{}
+	var lastHr int64
+	hasLastHr := false
+	var baseStmt *sql.Stmt
+	if len(hours) > 0 {
+		baseStmt, err = hdb.PrepareContext(ctx, `SELECT at, net_rx_bytes, net_tx_bytes
+			FROM metrics_1m
+			WHERE instance_id = ? AND at < ? AND at >= ?
+			ORDER BY at DESC LIMIT 1`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = baseStmt.Close() }()
+	}
+
 	for _, hr := range hours {
+		if hasLastHr && hr != lastHr+hourSec {
+			clear(prev)
+			clear(prevAtNS)
+		}
 		r, err := hdb.QueryContext(ctx, `SELECT instance_id, service_id, environment_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes
 			FROM metrics_1m
 			WHERE service_id != '' AND at >= ? AND at < ?
@@ -380,17 +407,23 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		}
 		_ = r.Close()
 
-		// Look back up to 24h for the most recent prior sample per instance as net baseline.
-		prev := map[string]netPrev{}
+		// Look back up to 24h for the most recent prior sample per instance as net baseline,
+		// reusing carried-forward state when the previous contiguous hour was just processed.
 		hrStartNS := hr * 1e9
 		lookbackNS := (hr - daySec) * 1e9
 		for inst := range seenInst {
-			var prx, ptx int64
-			if err := hdb.QueryRowContext(ctx, `SELECT net_rx_bytes, net_tx_bytes
-				FROM metrics_1m
-				WHERE instance_id = ? AND at < ? AND at >= ?
-				ORDER BY at DESC LIMIT 1`, inst, hrStartNS, lookbackNS).Scan(&prx, &ptx); err == nil {
+			if pAt, ok := prevAtNS[inst]; ok {
+				if pAt < lookbackNS {
+					delete(prev, inst)
+				}
+				continue
+			}
+			var pat, prx, ptx int64
+			if err := baseStmt.QueryRowContext(ctx, inst, hrStartNS, lookbackNS).Scan(&pat, &prx, &ptx); err == nil {
 				prev[inst] = netPrev{rx: prx, tx: ptx}
+				prevAtNS[inst] = pat
+			} else {
+				prevAtNS[inst] = -1
 			}
 		}
 
@@ -414,6 +447,7 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 			// If no prior baseline exists within 24h, treat the first sample as baseline (0 delta)
 			// so lifetime cumulative counters are never attributed to a single hour.
 			prev[sr.inst] = netPrev{rx: sr.rx, tx: sr.tx}
+			prevAtNS[sr.inst] = sr.atNS
 
 			sk := svcEnv{svc: sr.svc, env: sr.env}
 			netRxByScope[sk] += drx
@@ -438,6 +472,21 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		if err != nil {
 			return err
 		}
+		ins1h, err := tx.PrepareContext(ctx, `INSERT INTO service_metrics_1h(
+			service_id, environment_id, hour_utc,
+			cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max,
+			net_rx_bytes, net_tx_bytes, replicas_avg_x10, replicas_max, sample_count)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(service_id, environment_id, hour_utc) DO UPDATE SET
+				cpu_milli_avg=excluded.cpu_milli_avg, cpu_milli_max=excluded.cpu_milli_max,
+				memory_mb_avg=excluded.memory_mb_avg, memory_mb_max=excluded.memory_mb_max,
+				net_rx_bytes=excluded.net_rx_bytes, net_tx_bytes=excluded.net_tx_bytes,
+				replicas_avg_x10=excluded.replicas_avg_x10, replicas_max=excluded.replicas_max,
+				sample_count=excluded.sample_count`)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		for sk, mins := range byScopeMin {
 			var cpuSum, cpuMax, memSum, memMax, repSum, count int64
 			var repMax int
@@ -459,24 +508,16 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 			if count == 0 {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO service_metrics_1h(
-				service_id, environment_id, hour_utc,
-				cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max,
-				net_rx_bytes, net_tx_bytes, replicas_avg_x10, replicas_max, sample_count)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(service_id, environment_id, hour_utc) DO UPDATE SET
-					cpu_milli_avg=excluded.cpu_milli_avg, cpu_milli_max=excluded.cpu_milli_max,
-					memory_mb_avg=excluded.memory_mb_avg, memory_mb_max=excluded.memory_mb_max,
-					net_rx_bytes=excluded.net_rx_bytes, net_tx_bytes=excluded.net_tx_bytes,
-					replicas_avg_x10=excluded.replicas_avg_x10, replicas_max=excluded.replicas_max,
-					sample_count=excluded.sample_count`,
+			if _, err := ins1h.ExecContext(ctx,
 				sk.svc, sk.env, hr,
 				cpuSum/count, cpuMax, memSum/count, memMax,
 				netRxByScope[sk], netTxByScope[sk], repSum/count, repMax, count); err != nil {
+				_ = ins1h.Close()
 				_ = tx.Rollback()
 				return err
 			}
 		}
+		_ = ins1h.Close()
 		_, _ = tx.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'svc_metrics_1h' AND hour_utc = ?`, hr)
 		if day := (hr / daySec) * daySec; day < todaySec && day >= pruned1h {
 			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('svc_metrics_1d', ?)`, day)
@@ -484,6 +525,8 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		lastHr = hr
+		hasLastHr = true
 	}
 	if wm1h < curHour {
 		if err := saveWatermark(ctx, hdb, "svc_metrics_1h", curHour, now); err != nil {
@@ -595,19 +638,26 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 				_ = tx.Rollback()
 				return err
 			}
+			ins1d, err := tx.PrepareContext(ctx, `INSERT INTO service_metrics_1d(
+				service_id, environment_id, day_utc,
+				cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max,
+				net_rx_bytes, net_tx_bytes, replicas_avg_x10, replicas_max, sample_count)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
 			for _, row := range batch {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO service_metrics_1d(
-					service_id, environment_id, day_utc,
-					cpu_milli_avg, cpu_milli_max, memory_mb_avg, memory_mb_max,
-					net_rx_bytes, net_tx_bytes, replicas_avg_x10, replicas_max, sample_count)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				if _, err := ins1d.ExecContext(ctx,
 					row.svc, row.env, day,
 					row.cpuAvg, row.cpuMax, row.memAvg, row.memMax,
 					row.rx, row.tx, row.repX10, row.repMax, row.samples); err != nil {
+					_ = ins1d.Close()
 					_ = tx.Rollback()
 					return err
 				}
 			}
+			_ = ins1d.Close()
 			if err := tx.Commit(); err != nil {
 				return err
 			}
@@ -622,6 +672,10 @@ func (h *orgHandle) rollupServiceMetricsLocked(ctx context.Context, now time.Tim
 
 // PruneServiceMetrics deletes expired 1m and 1h service metric rows after rolling them up.
 func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, hot1mDays, hot1hDays int, now time.Time) error {
+	return s.pruneServiceMetrics(ctx, orgID, orgSlug, hot1mDays, hot1hDays, now, true)
+}
+
+func (s *Store) pruneServiceMetrics(ctx context.Context, orgID, orgSlug string, hot1mDays, hot1hDays int, now time.Time, reclaim bool) error {
 	if hot1mDays <= 0 {
 		hot1mDays = core.TelemetryDefaultMetrics1mDays
 	}
@@ -650,7 +704,9 @@ func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 	}
 	if wm1h := loadWatermark(ctx, hdb, "svc_metrics_1h"); wm1h > 0 {
 		cut1m := min(now.Add(-time.Duration(hot1mDays)*24*time.Hour).Unix(), wm1h)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM metrics_1m WHERE at < ?`, cut1m*1e9); err != nil {
+		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+			`DELETE FROM metrics_1m WHERE (instance_id, at) IN (SELECT instance_id, at FROM metrics_1m WHERE at < ? LIMIT ?)`,
+			cut1m*1e9, telemetryPruneChunk); err != nil {
 			return err
 		}
 		if prev := loadWatermark(ctx, hdb, "svc_metrics_1m_pruned_before"); cut1m > prev {
@@ -660,7 +716,9 @@ func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 	}
 	if wm1d := loadWatermark(ctx, hdb, "svc_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM service_metrics_1h WHERE hour_utc < ?`, cut1h); err != nil {
+		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+			`DELETE FROM service_metrics_1h WHERE (service_id, environment_id, hour_utc) IN (SELECT service_id, environment_id, hour_utc FROM service_metrics_1h WHERE hour_utc < ? LIMIT ?)`,
+			cut1h, telemetryPruneChunk); err != nil {
 			return err
 		}
 		if prev := loadWatermark(ctx, hdb, "svc_metrics_1h_pruned_before"); cut1h > prev {
@@ -668,7 +726,9 @@ func (s *Store) PruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'svc_metrics_1d' AND day_utc < ?`, cut1h)
 	}
-	ReclaimDB(ctx, hdb)
+	if reclaim {
+		ReclaimDB(ctx, hdb)
+	}
 	return nil
 }
 
@@ -690,6 +750,19 @@ func (s *Store) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoi
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		insStmt, err := tx.PrepareContext(ctx, `INSERT INTO node_metrics_1m(
+			node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb,
+			ingress_mb, proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(node_id, at) DO UPDATE SET
+				detailed=excluded.detailed, mem_total_mb=excluded.mem_total_mb, mem_used_mb=excluded.mem_used_mb,
+				workloads_mb=excluded.workloads_mb, buildkit_mb=excluded.buildkit_mb, ingress_mb=excluded.ingress_mb,
+				proxies_mb=excluded.proxies_mb, registry_mb=excluded.registry_mb, agent_mb=excluded.agent_mb,
+				panel_mb=excluded.panel_mb, system_other_mb=excluded.system_other_mb`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = insStmt.Close() }()
 		dirtyHours := map[int64]bool{}
 		dirty := map[int64]bool{}
 		for _, p := range points {
@@ -700,15 +773,7 @@ func (s *Store) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoi
 			if p.Detailed {
 				det = 1
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO node_metrics_1m(
-				node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb,
-				ingress_mb, proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(node_id, at) DO UPDATE SET
-					detailed=excluded.detailed, mem_total_mb=excluded.mem_total_mb, mem_used_mb=excluded.mem_used_mb,
-					workloads_mb=excluded.workloads_mb, buildkit_mb=excluded.buildkit_mb, ingress_mb=excluded.ingress_mb,
-					proxies_mb=excluded.proxies_mb, registry_mb=excluded.registry_mb, agent_mb=excluded.agent_mb,
-					panel_mb=excluded.panel_mb, system_other_mb=excluded.system_other_mb`,
+			if _, err := insStmt.ExecContext(ctx,
 				p.NodeID, p.At.UTC().UnixNano(), det, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB,
 				p.IngressMB, p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
 				return err
@@ -882,7 +947,7 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 	}
 
 	// Fold unrolled/dirty hours from system/hot.db, pushing watermark bounds into SQL.
-	hdb, err := s.sys.getHotDB(ctx, false, now)
+	hdb, err := s.sys.getHotReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1150,18 +1215,25 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 				_ = tx.Rollback()
 				return err
 			}
+			ins1d, err := tx.PrepareContext(ctx, `INSERT INTO node_metrics_1d(
+				node_id, day_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
+				workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
+				registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
 			for _, row := range batch {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO node_metrics_1d(
-					node_id, day_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
-					workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-					registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				if _, err := ins1d.ExecContext(ctx,
 					row.nodeID, day, row.det, row.total, row.usedA, row.usedM, row.wlA, row.wlM,
 					row.bkA, row.ingA, row.prxA, row.regA, row.agA, row.panA, row.othA, row.samples); err != nil {
+					_ = ins1d.Close()
 					_ = tx.Rollback()
 					return err
 				}
 			}
+			_ = ins1d.Close()
 			if err := tx.Commit(); err != nil {
 				return err
 			}
@@ -1199,7 +1271,9 @@ func (s *Store) PruneNodeMetrics(ctx context.Context, hot1mDays, hot1hDays int, 
 	}
 	if wm1h := loadWatermark(ctx, hdb, "node_metrics_1h"); wm1h > 0 {
 		cut1m := min(now.Add(-time.Duration(hot1mDays)*24*time.Hour).Unix(), wm1h)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM node_metrics_1m WHERE at < ?`, cut1m*1e9); err != nil {
+		if _, err := deleteInChunksYielding(ctx, &s.sys.writeMu, hdb,
+			`DELETE FROM node_metrics_1m WHERE (node_id, at) IN (SELECT node_id, at FROM node_metrics_1m WHERE at < ? LIMIT ?)`,
+			cut1m*1e9, telemetryPruneChunk); err != nil {
 			return err
 		}
 		if prev := loadWatermark(ctx, hdb, "node_metrics_1m_pruned_before"); cut1m > prev {
@@ -1209,7 +1283,9 @@ func (s *Store) PruneNodeMetrics(ctx context.Context, hot1mDays, hot1hDays int, 
 	}
 	if wm1d := loadWatermark(ctx, hdb, "node_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM node_metrics_1h WHERE hour_utc < ?`, cut1h); err != nil {
+		if _, err := deleteInChunksYielding(ctx, &s.sys.writeMu, hdb,
+			`DELETE FROM node_metrics_1h WHERE (node_id, hour_utc) IN (SELECT node_id, hour_utc FROM node_metrics_1h WHERE hour_utc < ? LIMIT ?)`,
+			cut1h, telemetryPruneChunk); err != nil {
 			return err
 		}
 		if prev := loadWatermark(ctx, hdb, "node_metrics_1h_pruned_before"); cut1h > prev {
@@ -1412,7 +1488,7 @@ func (s *Store) HTTPMetrics1d(ctx context.Context, orgID, orgSlug, serviceID, en
 	}
 
 	// Fold unrolled/dirty hours from hot.db, pushing watermark bounds into SQL.
-	hdb, err := h.getHotDB(ctx, false, now)
+	hdb, err := h.getHotReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1631,6 +1707,19 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 		if err != nil {
 			return err
 		}
+		ins1h, err := tx.PrepareContext(ctx, `INSERT INTO http_metrics_1h(
+			service_id, environment_id, hour_utc, requests, peak_qps, avg_qps,
+			status_2xx, status_3xx, status_4xx, status_5xx, statuses_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(service_id, environment_id, hour_utc) DO UPDATE SET
+				requests=excluded.requests, peak_qps=excluded.peak_qps, avg_qps=excluded.avg_qps,
+				status_2xx=excluded.status_2xx, status_3xx=excluded.status_3xx,
+				status_4xx=excluded.status_4xx, status_5xx=excluded.status_5xx,
+				statuses_json=excluded.statuses_json`)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		for k, a := range aggByHour {
 			var qpsSum, peak float64
 			for _, q := range a.minQPS {
@@ -1644,20 +1733,14 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 				avg = qpsSum / float64(len(a.minQPS))
 			}
 			sb, _ := json.Marshal(a.statuses)
-			if _, err := tx.ExecContext(ctx, `INSERT INTO http_metrics_1h(
-				service_id, environment_id, hour_utc, requests, peak_qps, avg_qps,
-				status_2xx, status_3xx, status_4xx, status_5xx, statuses_json)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(service_id, environment_id, hour_utc) DO UPDATE SET
-					requests=excluded.requests, peak_qps=excluded.peak_qps, avg_qps=excluded.avg_qps,
-					status_2xx=excluded.status_2xx, status_3xx=excluded.status_3xx,
-					status_4xx=excluded.status_4xx, status_5xx=excluded.status_5xx,
-					statuses_json=excluded.statuses_json`,
+			if _, err := ins1h.ExecContext(ctx,
 				k.svc, k.env, k.hour, a.requests, peak, avg, a.s2, a.s3, a.s4, a.s5, string(sb)); err != nil {
+				_ = ins1h.Close()
 				_ = tx.Rollback()
 				return err
 			}
 		}
+		_ = ins1h.Close()
 		_, _ = tx.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'http_metrics_1h' AND hour_utc = ?`, hr)
 		if day := (hr / daySec) * daySec; day < todaySec && day >= pruned1h {
 			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO dirty_days(dataset, day_utc) VALUES ('http_metrics_1d', ?)`, day)
@@ -1784,21 +1867,28 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 				_ = tx.Rollback()
 				return err
 			}
+			ins1d, err := tx.PrepareContext(ctx, `INSERT INTO http_metrics_1d(
+				service_id, environment_id, day_utc, requests, peak_qps, avg_qps,
+				status_2xx, status_3xx, status_4xx, status_5xx, statuses_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
 			for sk, a := range byScope {
 				avg := 0.0
 				if a.hours > 0 {
 					avg = a.avgSum / float64(a.hours)
 				}
 				sb, _ := json.Marshal(a.statuses)
-				if _, err := tx.ExecContext(ctx, `INSERT INTO http_metrics_1d(
-					service_id, environment_id, day_utc, requests, peak_qps, avg_qps,
-					status_2xx, status_3xx, status_4xx, status_5xx, statuses_json)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				if _, err := ins1d.ExecContext(ctx,
 					sk.svc, sk.env, day, a.req, a.peak, avg, a.s2, a.s3, a.s4, a.s5, string(sb)); err != nil {
+					_ = ins1d.Close()
 					_ = tx.Rollback()
 					return err
 				}
 			}
+			_ = ins1d.Close()
 			if err := tx.Commit(); err != nil {
 				return err
 			}
@@ -1813,6 +1903,10 @@ func (h *orgHandle) rollupHTTPMetricsLocked(ctx context.Context, now time.Time) 
 
 // PruneHTTPMetrics rolls up and prunes expired 1m/1h HTTP metrics in <org>/hot.db.
 func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot1mDays, hot1hDays int, now time.Time) error {
+	return s.pruneHTTPMetrics(ctx, orgID, orgSlug, hot1mDays, hot1hDays, now, true)
+}
+
+func (s *Store) pruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot1mDays, hot1hDays int, now time.Time, reclaim bool) error {
 	if hot1mDays <= 0 {
 		hot1mDays = core.TelemetryDefaultMetrics1mDays
 	}
@@ -1841,7 +1935,9 @@ func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 	}
 	if wm1h := loadWatermark(ctx, hdb, "http_metrics_1h"); wm1h > 0 {
 		cut1m := min(now.Add(-time.Duration(hot1mDays)*24*time.Hour).Unix(), wm1h)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM http_metrics_1m WHERE at < ?`, cut1m*1e9); err != nil {
+		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+			`DELETE FROM http_metrics_1m WHERE (service_id, environment_id, at, node_id, router) IN (SELECT service_id, environment_id, at, node_id, router FROM http_metrics_1m WHERE at < ? LIMIT ?)`,
+			cut1m*1e9, telemetryPruneChunk); err != nil {
 			return err
 		}
 		if prev := loadWatermark(ctx, hdb, "http_metrics_1m_pruned_before"); cut1m > prev {
@@ -1851,7 +1947,9 @@ func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 	}
 	if wm1d := loadWatermark(ctx, hdb, "http_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM http_metrics_1h WHERE hour_utc < ?`, cut1h); err != nil {
+		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+			`DELETE FROM http_metrics_1h WHERE (service_id, environment_id, hour_utc) IN (SELECT service_id, environment_id, hour_utc FROM http_metrics_1h WHERE hour_utc < ? LIMIT ?)`,
+			cut1h, telemetryPruneChunk); err != nil {
 			return err
 		}
 		if prev := loadWatermark(ctx, hdb, "http_metrics_1h_pruned_before"); cut1h > prev {
@@ -1859,6 +1957,8 @@ func (s *Store) PruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'http_metrics_1d' AND day_utc < ?`, cut1h)
 	}
-	ReclaimDB(ctx, hdb)
+	if reclaim {
+		ReclaimDB(ctx, hdb)
+	}
 	return nil
 }

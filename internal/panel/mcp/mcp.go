@@ -155,7 +155,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Settings.ScopeChallenge && r.Method == http.MethodPost {
 		ch = &challenge{clientID: b.ClientID, have: b.Scopes}
 	}
-	d := &dispatcher{api: h.cfg.API, authorization: r.Header.Get("Authorization"), remoteAddr: r.RemoteAddr, host: r.Host,
+	d := &dispatcher{api: h.cfg.API, bearer: b, authorization: r.Header.Get("Authorization"), remoteAddr: r.RemoteAddr, host: r.Host,
 		userAgent: r.UserAgent(), forwardedFor: r.Header.Get("X-Forwarded-For"), forwardedProto: r.Header.Get("X-Forwarded-Proto"), challenge: ch}
 	srv := mcpserver.New(mcpserver.Options{
 		Doer: d, Version: h.cfg.Version, Panel: strings.TrimSuffix(h.cfg.PanelURL(), "/"),

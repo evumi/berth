@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"log/slog"
 	"net/http"
@@ -226,13 +227,10 @@ func newStaticBundlePool(sitesDir string, fetchFn func(ctx context.Context, bund
 	return p
 }
 
+var hotShardSeed = maphash.MakeSeed()
+
 func hotShardIndex(key string) int {
-	var h uint32 = 2166136261
-	for i := 0; i < len(key); i++ {
-		h ^= uint32(key[i])
-		h *= 16777619
-	}
-	return int(h & (hotStaticShards - 1))
+	return int(maphash.String(hotShardSeed, key) & (hotStaticShards - 1))
 }
 
 func (p *staticBundlePool) bundlePath(bundleID string) string {
@@ -483,15 +481,17 @@ func (p *staticBundlePool) getHotEntry(key string) ([]byte, string, bool) {
 	e, ok := sh.items[key]
 	var data []byte
 	var outcome string
+	atFront := false
 	if ok {
 		data = e.data
 		outcome = e.outcome
+		atFront = e.elem == sh.lru.Front()
 	}
 	sh.mu.RUnlock()
 	if !ok {
 		return nil, "", false
 	}
-	if sh.mu.TryLock() {
+	if !atFront && sh.mu.TryLock() {
 		if cur, exists := sh.items[key]; exists {
 			sh.lru.MoveToFront(cur.elem)
 		}

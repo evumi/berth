@@ -170,7 +170,7 @@ func (s *server) getHTTPSView(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	certRecords, err := s.d.Store.System().Certificates(r.Context())
+	certRecords, err := s.d.Store.System().CertificatesMeta(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
 		return

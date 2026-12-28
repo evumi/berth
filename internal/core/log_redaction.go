@@ -24,6 +24,36 @@ var LogSecretMarkers = []string{
 // LogSecretName reports whether the variable name looks like it holds a secret.
 // Exact uppercase "PWD" (POSIX working directory) is not a secret marker; lowercase "pwd" is.
 func LogSecretName(key string) bool {
+	hasLower := false
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 0x80 {
+			return logSecretNameUnicode(key)
+		}
+		if c >= 'a' && c <= 'z' {
+			hasLower = true
+		}
+	}
+	if !hasLower {
+		for _, m := range LogSecretMarkers {
+			if m == "PWD" && key == "PWD" {
+				continue
+			}
+			if strings.Contains(key, m) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range LogSecretMarkers {
+		if containsASCIIUpper(key, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func logSecretNameUnicode(key string) bool {
 	k := strings.ToUpper(key)
 	for _, m := range LogSecretMarkers {
 		if m == "PWD" && key == "PWD" {
@@ -34,6 +64,77 @@ func LogSecretName(key string) bool {
 		}
 	}
 	return false
+}
+
+// containsASCIIUpper reports whether ASCII string s contains ASCII-uppercase needle
+// case-insensitively without allocating.
+func containsASCIIUpper(s, needle string) bool {
+	n := len(needle)
+	if n == 0 {
+		return true
+	}
+	limit := len(s) - n
+	if limit < 0 {
+		return false
+	}
+	first := needle[0]
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			sc := s[i+j]
+			if sc >= 'a' && sc <= 'z' {
+				sc -= 'a' - 'A'
+			}
+			if sc != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuffixASCIIUpper(s, upperSuffix string) bool {
+	if len(s) < len(upperSuffix) {
+		return false
+	}
+	off := len(s) - len(upperSuffix)
+	for i := 0; i < len(upperSuffix); i++ {
+		c := s[off+i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upperSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalASCIIUpper(s, upper string) bool {
+	if len(s) != len(upper) {
+		return false
+	}
+	for i := 0; i < len(upper); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upper[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // LogRelaxedValues returns the values of env that get the whole-token rule: short (LogTokenOnly),
@@ -93,11 +194,18 @@ func LogTokenFits(first, last byte, before, after int) bool {
 
 // LogBoolean reports the boolean words true/false/yes/no/on/off in any case.
 func LogBoolean(value string) bool {
-	switch strings.ToLower(value) {
-	case "true", "false", "yes", "no", "on", "off":
-		return true
+	switch len(value) {
+	case 2:
+		return strings.EqualFold(value, "no") || strings.EqualFold(value, "on")
+	case 3:
+		return strings.EqualFold(value, "yes") || strings.EqualFold(value, "off")
+	case 4:
+		return strings.EqualFold(value, "true")
+	case 5:
+		return strings.EqualFold(value, "false")
+	default:
+		return false
 	}
-	return false
 }
 
 func logSmallInt(value string) bool {
@@ -133,7 +241,16 @@ func logCleanPath(v string) bool {
 		return false
 	}
 	letter := false
-	for _, seg := range strings.Split(v[1:], "/") {
+	rest := v[1:]
+	for {
+		idx := strings.IndexByte(rest, '/')
+		var seg string
+		if idx >= 0 {
+			seg = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			seg = rest
+		}
 		if seg == "" || seg == "." || seg == ".." || len(seg) > 64 {
 			return false
 		}
@@ -144,6 +261,9 @@ func logCleanPath(v string) bool {
 				return false
 			}
 			letter = letter || isLetter
+		}
+		if idx < 0 {
+			break
 		}
 	}
 	return letter
@@ -169,10 +289,39 @@ func LogConnectionPublic(key, value string) bool {
 	if value == "" || LogSecretName(key) {
 		return false
 	}
-	k := strings.ToUpper(key)
+	return logConnectionPublicKnownNonSecret(key, value)
+}
+
+func logConnectionPublicKnownNonSecret(key, value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] >= 0x80 {
+			return logConnectionPublicUpper(strings.ToUpper(key), value)
+		}
+	}
 	switch {
-	case k == "ENV" || k == "ENVIRONMENT" || k == "NODE_ENV" || k == "RAILS_ENV" || k == "APP_ENV" ||
-		k == "PHP_ENV" || k == "FLASK_ENV" || k == "DJANGO_ENV" || strings.HasSuffix(k, "_ENV"):
+	case equalASCIIUpper(key, "ENV") || equalASCIIUpper(key, "ENVIRONMENT") || hasSuffixASCIIUpper(key, "_ENV"):
+		return logRunMode(value)
+	case equalASCIIUpper(key, "PROTOCOL") || equalASCIIUpper(key, "SCHEME") ||
+		hasSuffixASCIIUpper(key, "_PROTOCOL") || hasSuffixASCIIUpper(key, "_SCHEME"):
+		return logProtocol(value)
+	case hasSuffixASCIIUpper(key, "_PORT"):
+		return logPort(value)
+	case hasSuffixASCIIUpper(key, "_HOST") || hasSuffixASCIIUpper(key, "_HOSTNAME"):
+		return logHostname(value)
+	case equalASCIIUpper(key, "DATABASE_NAME") || hasSuffixASCIIUpper(key, "_USER") || hasSuffixASCIIUpper(key, "_USERNAME") ||
+		hasSuffixASCIIUpper(key, "_DB") || hasSuffixASCIIUpper(key, "_DATABASE") ||
+		hasSuffixASCIIUpper(key, "_DB_NAME") || hasSuffixASCIIUpper(key, "_DATABASE_NAME"):
+		return logIdentifier(value)
+	}
+	return false
+}
+
+func logConnectionPublicUpper(k, value string) bool {
+	switch {
+	case k == "ENV" || k == "ENVIRONMENT" || strings.HasSuffix(k, "_ENV"):
 		return logRunMode(value)
 	case k == "PROTOCOL" || k == "SCHEME" || strings.HasSuffix(k, "_PROTOCOL") || strings.HasSuffix(k, "_SCHEME"):
 		return logProtocol(value)
@@ -259,10 +408,16 @@ func logHostname(v string) bool {
 			return false
 		}
 	}
-	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
+	rest := host
+	for {
+		idx := strings.IndexByte(rest, '.')
+		var label string
+		if idx >= 0 {
+			label = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			label = rest
+		}
 		if len(label) == 0 || len(label) > 63 {
 			return false
 		}
@@ -272,6 +427,9 @@ func logHostname(v string) bool {
 			if !ok {
 				return false
 			}
+		}
+		if idx < 0 {
+			break
 		}
 	}
 	return true

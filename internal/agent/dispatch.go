@@ -113,6 +113,14 @@ type dispatcher struct {
 	httpSem   chan struct{}
 	runnerSem chan struct{}
 	jobs      jobTable
+
+	// Pooled per-(containerID, backendAddr) InvokeHTTP cache & keep-alive transports (invoke.go).
+	invokeMu     sync.Mutex
+	invokeByAddr map[string]*invokeTarget
+
+	// Verified staged static .site metadata cache (static.go).
+	staticCacheMu sync.Mutex
+	staticCache   map[string]verifiedStaticEntry
 }
 
 // DatabaseImporter runs RunImport (*dbimport.Runner).
@@ -588,6 +596,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Run{Run: r}}
 
 	case *agentpb.PanelMessage_Stop:
+		d.invalidateInvoke(c.Stop.GetContainerId())
 		if err := d.rt.StopContainer(ctx, c.Stop); err != nil {
 			return fail(err, nil)
 		}
@@ -610,6 +619,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: r}}
 
 	case *agentpb.PanelMessage_Remove:
+		if c.Remove.GetContainerId() != "" {
+			d.invalidateInvoke(c.Remove.GetContainerId())
+		}
 		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() == "" && c.Remove.GetJobRunId() != "" {
 			return d.removeJob(ctx, c.Remove.GetJobRunId(), c.Remove.GetOrgId())
 		}
@@ -730,11 +742,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(fmt.Errorf("trust registry: %w", err), redact.New(authSecrets(c.Pull.GetAuth())))
 		}
 		red := redact.New(authSecrets(c.Pull.GetAuth()))
+		pctx := docker.WithPullOrg(ctx, c.Pull.GetOrgId(), c.Pull.GetProjectId())
 		var err error
 		if c.Pull.GetProgress() {
-			err = d.pullWithProgress(ctx, id, c.Pull, red)
+			err = d.pullWithProgress(pctx, id, c.Pull, red)
 		} else {
-			err = d.rt.PullImage(ctx, c.Pull.GetImage(), c.Pull.GetAuth())
+			err = d.rt.PullImage(pctx, c.Pull.GetImage(), c.Pull.GetAuth())
 		}
 		if err != nil {
 			return fail(err, red)
@@ -1472,17 +1485,122 @@ func collectCreateSandboxSecrets(req *agentpb.CreateSandbox) []string {
 	return vals
 }
 
+const (
+	logCoalesceMaxBytes = 32 << 10
+	logCoalesceWindow   = 30 * time.Millisecond
+)
+
+// logCoalescer batches consecutive same-Stderr, same-InstanceID log lines up to 32 KiB or
+// 30 ms before queuing into session.loOut, preserving line boundaries and flushing strictly
+// before EOF.
+type logCoalescer struct {
+	ctx      context.Context
+	send     func(context.Context, *agentpb.AgentMessage) bool
+	streamID string
+	kind     agentpb.LogKind
+
+	mu         sync.Mutex
+	buf        []byte
+	stderr     bool
+	instanceID string
+	atUnixNano int64
+	timer      *time.Timer
+	closed     bool
+}
+
+func newLogCoalescer(ctx context.Context, send func(context.Context, *agentpb.AgentMessage) bool, streamID string, kind agentpb.LogKind) *logCoalescer {
+	return &logCoalescer{ctx: ctx, send: send, streamID: streamID, kind: kind}
+}
+
+func (c *logCoalescer) Add(instanceID string, atUnixNano int64, stderr bool, line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	var emit *agentpb.AgentMessage
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if len(c.buf) > 0 && (c.stderr != stderr || c.instanceID != instanceID || len(c.buf)+len(line) > logCoalesceMaxBytes) {
+		emit = c.takeLocked()
+	}
+	if len(c.buf) == 0 {
+		c.stderr = stderr
+		c.instanceID = instanceID
+		c.atUnixNano = atUnixNano
+	}
+	c.buf = append(c.buf, line...)
+	if len(c.buf) >= logCoalesceMaxBytes {
+		if emit == nil {
+			emit = c.takeLocked()
+		} else {
+			// Rare case where single line >= 32 KiB after flushing previous batch: emit both.
+			second := c.takeLocked()
+			c.mu.Unlock()
+			c.send(c.ctx, emit)
+			c.send(c.ctx, second)
+			return
+		}
+	} else if c.timer == nil {
+		c.timer = time.AfterFunc(logCoalesceWindow, c.flushTimer)
+	}
+	c.mu.Unlock()
+	if emit != nil {
+		c.send(c.ctx, emit)
+	}
+}
+
+func (c *logCoalescer) takeLocked() *agentpb.AgentMessage {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if len(c.buf) == 0 {
+		return nil
+	}
+	data := make([]byte, len(c.buf))
+	copy(data, c.buf)
+	c.buf = c.buf[:0]
+	return &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+		StreamId:   c.streamID,
+		Kind:       c.kind,
+		InstanceId: c.instanceID,
+		AtUnixNano: c.atUnixNano,
+		Stderr:     c.stderr,
+		Data:       data,
+	}}}
+}
+
+func (c *logCoalescer) flushTimer() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	emit := c.takeLocked()
+	c.mu.Unlock()
+	if emit != nil {
+		c.send(c.ctx, emit)
+	}
+}
+
+func (c *logCoalescer) Close() {
+	c.mu.Lock()
+	c.closed = true
+	emit := c.takeLocked()
+	c.mu.Unlock()
+	if emit != nil {
+		c.send(c.ctx, emit)
+	}
+}
+
 func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.StreamLogs) *agentpb.CommandResult {
+	coal := newLogCoalescer(ctx, d.send, id, agentpb.LogKind_LOG_KIND_CONTAINER)
 	err := d.rt.Logs(ctx, req, func(l docker.LogLine) {
-		d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
-			StreamId:   id,
-			Kind:       agentpb.LogKind_LOG_KIND_CONTAINER,
-			InstanceId: l.InstanceID,
-			AtUnixNano: l.At.UnixNano(),
-			Stderr:     l.Stderr,
-			Data:       l.Data,
-		}}})
+		coal.Add(l.InstanceID, l.At.UnixNano(), l.Stderr, l.Data)
 	})
+	coal.Close()
 	d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
 		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_CONTAINER, InstanceId: req.GetInstanceId(),
 		AtUnixNano: time.Now().UnixNano(), Eof: true,
@@ -1520,25 +1638,28 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 		cancel()
 		d.removeStream(id)
 	}()
-	// A push target: build into the local Docker store, then push through dockerd (which
-	// trusts the registry CA via certs.d); see dockerPusher.
+	// When push.CaPem is supplied, pass Push through to berth-builder so BuildKit pushes
+	// directly via ExporterImage (+ remoteRegistryCache) without redundant docker load + PushImage.
+	// Legacy panels without CaPem build locally and push through dockerd via certs.d.
 	push := req.GetPush()
 	if push.GetServer() != "" && d.pusher != nil {
 		if err := d.trustRegistry(push); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}
-		local := proto.Clone(req).(*agentpb.Build)
-		local.Push = nil
-		req = local
+		if push.GetCaPem() == "" {
+			local := proto.Clone(req).(*agentpb.Build)
+			local.Push = nil
+			req = local
+		} else {
+			push = nil
+		}
 	} else {
 		push = nil
 	}
+	coal := newLogCoalescer(sctx, d.send, id, agentpb.LogKind_LOG_KIND_BUILD)
 	var mu sync.Mutex // the builder may log from several goroutines
 	lw := redact.NewLineWriter(red, func(line []byte) {
-		d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
-			StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD,
-			AtUnixNano: time.Now().UnixNano(), Data: line,
-		}}})
+		coal.Add("", time.Now().UnixNano(), false, line)
 	})
 	res, err := d.builder.Build(ctx, req, func(chunk []byte) {
 		mu.Lock()
@@ -1548,6 +1669,7 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 	mu.Lock()
 	lw.Flush()
 	mu.Unlock()
+	coal.Close()
 	d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
 		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD, AtUnixNano: time.Now().UnixNano(), Eof: true,
 	}}})

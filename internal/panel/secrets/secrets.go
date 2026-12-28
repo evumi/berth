@@ -27,6 +27,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
+	"golang.org/x/sync/singleflight"
 )
 
 // KEKVersion is recorded on wrapped DEKs so a later KEK rotation can find old wraps.
@@ -98,10 +99,12 @@ type Box struct {
 	keys KeySource
 	// macKey is derived from the KEK for keyed hashes of low-volume secrets (recovery codes),
 	// so the KEK itself is used for nothing but sealing.
-	macKey []byte
+	macKey          []byte
+	recoveryCodeKey []byte
 
-	mu   sync.Mutex
-	deks map[string]cipher.AEAD
+	mu    sync.RWMutex
+	deks  map[string]cipher.AEAD
+	dekSF singleflight.Group
 }
 
 // New builds a Box from a 32-byte KEK. keys may be nil for cert-key, NewOrgKey,
@@ -116,15 +119,24 @@ func New(kek []byte, keys KeySource) (*Box, error) {
 	}
 	m := hmac.New(sha256.New, kek)
 	m.Write([]byte("berth-derived-mac-key-v1"))
-	return &Box{kek: a, keys: keys, macKey: m.Sum(nil), deks: map[string]cipher.AEAD{}}, nil
+	macKey := m.Sum(nil)
+	rm := hmac.New(sha256.New, macKey)
+	rm.Write([]byte("recovery-code"))
+	return &Box{
+		kek:             a,
+		keys:            keys,
+		macKey:          macKey,
+		recoveryCodeKey: rm.Sum(nil),
+		deks:            map[string]cipher.AEAD{},
+	}, nil
 }
 
 // RecoveryCodeKey is the HMAC key two-factor recovery codes are stored under: derived from the
 // KEK, so the database alone cannot confirm a guessed code, and stable across restarts.
 func (b *Box) RecoveryCodeKey() []byte {
-	m := hmac.New(sha256.New, b.macKey)
-	m.Write([]byte("recovery-code"))
-	return m.Sum(nil)
+	out := make([]byte, len(b.recoveryCodeKey))
+	copy(out, b.recoveryCodeKey)
+	return out
 }
 
 // Open loads or creates the KEK at path and returns a Box.
@@ -186,35 +198,47 @@ func (b *Box) NewOrgKey(orgID string) (*core.OrgKey, error) {
 }
 
 func (b *Box) dek(ctx context.Context, orgID string) (cipher.AEAD, error) {
-	b.mu.Lock()
+	b.mu.RLock()
 	a, ok := b.deks[orgID]
-	b.mu.Unlock()
+	b.mu.RUnlock()
 	if ok {
 		return a, nil
 	}
 	if b.keys == nil {
 		return nil, errors.New("secrets: no key source configured")
 	}
-	k, err := b.keys.OrgKey(ctx, orgID)
-	if err != nil {
-		return nil, fmt.Errorf("secrets: org key: %w", err)
-	}
-	ns := b.kek.NonceSize()
-	if k.OrgID != orgID || len(k.WrappedDEK) <= ns {
-		return nil, ErrDecrypt
-	}
-	dek, err := open(b.kek, k.WrappedDEK[:ns], k.WrappedDEK[ns:], dekAAD(orgID))
+	v, err, _ := b.dekSF.Do(orgID, func() (any, error) {
+		b.mu.RLock()
+		if cached, ok := b.deks[orgID]; ok {
+			b.mu.RUnlock()
+			return cached, nil
+		}
+		b.mu.RUnlock()
+		k, err := b.keys.OrgKey(ctx, orgID)
+		if err != nil {
+			return nil, fmt.Errorf("secrets: org key: %w", err)
+		}
+		ns := b.kek.NonceSize()
+		if k.OrgID != orgID || len(k.WrappedDEK) <= ns {
+			return nil, ErrDecrypt
+		}
+		dek, err := open(b.kek, k.WrappedDEK[:ns], k.WrappedDEK[ns:], dekAAD(orgID))
+		if err != nil {
+			return nil, err
+		}
+		aead, err := newAEAD(dek)
+		if err != nil {
+			return nil, err
+		}
+		b.mu.Lock()
+		b.deks[orgID] = aead
+		b.mu.Unlock()
+		return aead, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	a, err = newAEAD(dek)
-	if err != nil {
-		return nil, err
-	}
-	b.mu.Lock()
-	b.deks[orgID] = a
-	b.mu.Unlock()
-	return a, nil
+	return v.(cipher.AEAD), nil
 }
 
 // VariableAAD binds a ciphertext to its row: org|project|environment|service|key.
@@ -545,35 +569,28 @@ func (b *Box) RevealVariable(ctx context.Context, os store.OrgStore, envID, vari
 	if err != nil {
 		return "", err
 	}
-	vars, err := os.Variables(ctx, envID)
+	v, err := os.Variable(ctx, variableID)
 	if err != nil {
 		return "", err
 	}
-	for i := range vars {
-		v := &vars[i]
-		if v.ID != variableID {
-			continue
-		}
-		if v.OrgID != os.OrgID() || v.EnvironmentID != e.ID || v.ProjectID != e.ProjectID {
-			return "", core.ErrNotFound
-		}
-		if v.ServiceID != "" {
-			svc, err := os.Service(ctx, v.ServiceID)
-			if err != nil {
-				return "", err
-			}
-			if svc.Platform != "" || svc.ProjectID != e.ProjectID {
-				return "", core.ErrNotFound
-			}
-		}
-		pt, err := b.DecryptVariable(ctx, v)
+	if v.OrgID != os.OrgID() || v.EnvironmentID != e.ID || v.ProjectID != e.ProjectID {
+		return "", core.ErrNotFound
+	}
+	if v.ServiceID != "" {
+		svc, err := os.Service(ctx, v.ServiceID)
 		if err != nil {
 			return "", err
 		}
-		defer clear(pt)
-		return string(pt), nil
+		if svc.Platform != "" || svc.ProjectID != e.ProjectID {
+			return "", core.ErrNotFound
+		}
 	}
-	return "", core.ErrNotFound
+	pt, err := b.DecryptVariable(ctx, v)
+	if err != nil {
+		return "", err
+	}
+	defer clear(pt)
+	return string(pt), nil
 }
 
 // SealUserSecret encrypts a per-user secret that is not tied to an org (a TOTP shared secret)

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -147,6 +148,42 @@ type OrgPlatformFlagsView struct {
 type PlatformService struct {
 	Store store.Store
 	Now   func() time.Time
+
+	cacheMu     sync.RWMutex
+	cachedFlags []store.PlatformFeatureFlag
+	cachedAt    time.Time
+	cachedValid bool
+}
+
+const platformFlagsCacheTTL = 5 * time.Second
+
+func (s *PlatformService) invalidatePlatformFlags() {
+	s.cacheMu.Lock()
+	s.cachedValid = false
+	s.cachedFlags = nil
+	s.cacheMu.Unlock()
+}
+
+func (s *PlatformService) platformFlags(ctx context.Context) ([]store.PlatformFeatureFlag, error) {
+	now := s.now()
+	s.cacheMu.RLock()
+	if s.cachedValid && now.Sub(s.cachedAt) < platformFlagsCacheTTL {
+		out := s.cachedFlags
+		s.cacheMu.RUnlock()
+		return out, nil
+	}
+	s.cacheMu.RUnlock()
+
+	stored, err := s.Store.System().PlatformFeatureFlags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.cacheMu.Lock()
+	s.cachedFlags = stored
+	s.cachedAt = s.now()
+	s.cachedValid = true
+	s.cacheMu.Unlock()
+	return stored, nil
 }
 
 func (s *PlatformService) now() time.Time {
@@ -517,6 +554,7 @@ func (s *PlatformService) savePlatformFlagTx(ctx context.Context, sys store.Syst
 	if err := sys.PutPlatformFeatureFlag(ctx, row); err != nil {
 		return nil, err
 	}
+	s.invalidatePlatformFlags()
 	// If variants changed, normalize any existing org overrides whose variant is no longer valid
 	// so subsequent unrelated org flag edits never fail with 422.
 	if in.HasVariants {
@@ -581,7 +619,11 @@ func (s *PlatformService) Delete(ctx context.Context, key string) error {
 		if pf.HoldoutRequired && pf.Status == string(ff.StatusRunning) {
 			return &ff.FieldError{Field: "holdout_required", Message: "a running holdout_required flag cannot be deleted"}
 		}
-		return sys.DeletePlatformFeatureFlag(ctx, key)
+		if err := sys.DeletePlatformFeatureFlag(ctx, key); err != nil {
+			return err
+		}
+		s.invalidatePlatformFlags()
+		return nil
 	})
 }
 
@@ -718,7 +760,7 @@ func (s *PlatformService) Effective(ctx context.Context, orgID string, isInterna
 
 // EffectiveWithAttrs evaluates all platform feature flags for (orgID, isInternal, attrs).
 func (s *PlatformService) EffectiveWithAttrs(ctx context.Context, orgID string, isInternal bool, attrs map[string]string) (map[string]ff.Result, []string, error) {
-	stored, err := s.Store.System().PlatformFeatureFlags(ctx)
+	stored, err := s.platformFlags(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -751,8 +793,10 @@ func (s *PlatformService) EffectiveWithAttrs(ctx context.Context, orgID string, 
 		evalAttrs[k] = v
 	}
 	evalAttrs["org_id"] = orgID
-	if org, err := s.Store.Org(orgID).Get(ctx); err == nil {
-		evalAttrs["org_slug"] = org.Slug
+	if evalAttrs["org_slug"] == "" {
+		if org, err := s.Store.Org(orgID).Get(ctx); err == nil {
+			evalAttrs["org_slug"] = org.Slug
+		}
 	}
 
 	results := make(map[string]ff.Result, len(all)+len(explicit))

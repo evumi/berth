@@ -110,14 +110,20 @@ func (m *Middleware) LoadUser(next http.Handler) http.Handler {
 				m.fail(w, r, ErrTwoCredentials)
 				return
 			}
-			if m.Bearer == nil {
-				m.fail(w, r, fmt.Errorf("bearer tokens are not accepted here: %w", core.ErrUnauthorized))
-				return
-			}
-			b, err := m.Bearer.AuthenticateBearer(r.Context(), bt)
-			if err != nil {
-				m.fail(w, r, err)
-				return
+			var b *Bearer
+			var err error
+			if pre := preauthenticatedBearer(r.Context()); pre != nil {
+				b = pre
+			} else {
+				if m.Bearer == nil {
+					m.fail(w, r, fmt.Errorf("bearer tokens are not accepted here: %w", core.ErrUnauthorized))
+					return
+				}
+				b, err = m.Bearer.AuthenticateBearer(r.Context(), bt)
+				if err != nil {
+					m.fail(w, r, err)
+					return
+				}
 			}
 			// An MCP grant must not become a general API token (RFC 8707 audience).
 			if b.Resource == store.OAuthResourceMCP && !IsInternalDispatch(r.Context()) {

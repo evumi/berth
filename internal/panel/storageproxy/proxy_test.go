@@ -67,7 +67,7 @@ func (s *fakeOrg) ServiceInstances(_ context.Context, service, env string) ([]co
 	return s.instances, nil
 }
 
-func fixture(t *testing.T, address string) (*Handler, *fakeStore) {
+func fixture(t testing.TB, address string) (*Handler, *fakeStore) {
 	t.Helper()
 	ip, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -451,5 +451,70 @@ func TestBucketCacheInvalidateMaxStaleAndFailClosed(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/a.txt", nil))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("outage after max-stale status = %d, want 500", w.Code)
+	}
+}
+
+func TestRouteCacheTTLAndInvalidate(t *testing.T) {
+	h, _ := fixture(t, "127.0.0.1:9000")
+	h.transport.DialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			buf := make([]byte, 4096)
+			_, _ = server.Read(buf)
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+		}()
+		return client, nil
+	}
+	var bucketPublicCalls atomic.Int32
+	h.cfg.BucketPublic = func(context.Context, string, string, string) (bool, error) {
+		bucketPublicCalls.Add(1)
+		return true, nil
+	}
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	h.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	// Multiple requests within the 3s route TTL hit the atomic route cache (only 1 BucketPublic check).
+	for range 5 {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/file.txt", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+	}
+	if got := bucketPublicCalls.Load(); got != 1 {
+		t.Fatalf("BucketPublic called %d times within 3s TTL, want 1", got)
+	}
+
+	// Advancing past 3s expires the route cache and triggers a fresh check.
+	advance(routeCacheTTL + time.Millisecond)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/file.txt", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("post-TTL status = %d, want 200", w.Code)
+	}
+	if got := bucketPublicCalls.Load(); got != 2 {
+		t.Fatalf("BucketPublic called %d times after 3s TTL, want 2", got)
+	}
+
+	// Invalidate clears the route cache immediately.
+	h.Invalidate()
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/file.txt", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("post-Invalidate status = %d, want 200", w.Code)
+	}
+	if got := bucketPublicCalls.Load(); got != 3 {
+		t.Fatalf("BucketPublic called %d times after Invalidate, want 3", got)
 	}
 }

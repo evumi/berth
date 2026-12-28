@@ -182,7 +182,7 @@ func (m *Manager) AuthenticateRunnerMachine(ctx context.Context, rawRunnerToken 
 // real join tokens and GitHub JIT configs are fetched once over HTTPS on boot.
 // Both modes work on stock Linux cloud images (auto-installing Docker, Tailscale when
 // the panel uses a node mesh, and runner prerequisites) as well as pre-baked Golden Images.
-func (m *Manager) renderUserData(pool *core.MachinePool, bootstrapToken string) (string, error) {
+func (m *Manager) renderUserData(pool *core.MachinePool, providerKind core.CloudProviderKind, bootstrapToken string) (string, error) {
 	panelURL := ""
 	if m.panel != nil {
 		panelURL = strings.TrimRight(m.panel.PanelURL(), "/")
@@ -200,9 +200,11 @@ chmod 700 "$TMPDIR_BOOT"
 cleanup() { rm -rf "$TMPDIR_BOOT"; }
 trap cleanup EXIT
 
+APT_UPDATED=0
 if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq
+    APT_UPDATED=1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq jq curl git ca-certificates >/dev/null
   fi
 fi
@@ -221,10 +223,29 @@ CACHE_TOK=$(jq -r '.initial_job.cache_token // empty' "$EXCHANGE_FILE")
 TIMEOUT_SEC=$(jq -r '.initial_job.timeout_seconds // 3600' "$EXCHANGE_FILE")
 rm -f "$EXCHANGE_FILE"
 
+RUNNER_DIR="/opt/actions-runner"
+RUNNER_DL_PID=""
+if [ ! -x "$RUNNER_DIR/run.sh" ]; then
+  mkdir -p "$RUNNER_DIR"
+  (
+    ARCH=$(uname -m)
+    [ "$ARCH" = "aarch64" ] && RARCH="arm64" || RARCH="x64"
+    RVER=$(curl -fsSL --max-time 10 https://api.github.com/repos/actions/runner/releases/latest 2>/dev/null | jq -r '.tag_name // empty' | sed 's/^v//' || true)
+    [ -n "$RVER" ] || RVER="2.338.2"
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/actions/runner/releases/download/v${RVER}/actions-runner-linux-${RARCH}-${RVER}.tar.gz" | tar -xz -C "$RUNNER_DIR"
+  ) &
+  RUNNER_DL_PID=$!
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 check >/dev/null 2>&1 || true
+    if [ "$APT_UPDATED" -eq 0 ]; then
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq || true
+    fi
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq docker.io >/dev/null 2>&1 || true
   fi
+fi
+if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh"
   sh "$TMPDIR_BOOT/get-docker.sh"
 fi
@@ -246,14 +267,8 @@ if getent group docker >/dev/null 2>&1; then
   usermod -aG docker runner 2>/dev/null || true
 fi
 
-RUNNER_DIR="/opt/actions-runner"
-if [ ! -x "$RUNNER_DIR/run.sh" ]; then
-  mkdir -p "$RUNNER_DIR"
-  ARCH=$(uname -m)
-  [ "$ARCH" = "aarch64" ] && RARCH="arm64" || RARCH="x64"
-  RVER=$(curl -fsSL --max-time 10 https://api.github.com/repos/actions/runner/releases/latest 2>/dev/null | jq -r '.tag_name // empty' | sed 's/^v//' || true)
-  [ -n "$RVER" ] || RVER="2.338.2"
-  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/actions/runner/releases/download/v${RVER}/actions-runner-linux-${RARCH}-${RVER}.tar.gz" | tar -xz -C "$RUNNER_DIR"
+if [ -n "$RUNNER_DL_PID" ]; then
+  wait "$RUNNER_DL_PID"
   if [ -x "$RUNNER_DIR/bin/installdependencies.sh" ]; then
     "$RUNNER_DIR/bin/installdependencies.sh" >/dev/null 2>&1 || true
   fi
@@ -330,39 +345,10 @@ poweroff || true
 `, panelURL, bootstrapToken), nil
 	}
 
-	// berth_node bootstrap: exchange bootstrap_token for one-time BERTH_JOIN_TOKEN, ensure Docker
-	// (and Tailscale when the panel uses a node mesh) are installed, then run /install.sh.
-	return fmt.Sprintf(`#!/bin/sh
-set -eu
-PANEL_URL='%s'
-BOOT_TOKEN='%s'
-TMPDIR_BOOT=$(mktemp -d)
-chmod 700 "$TMPDIR_BOOT"
-cleanup() { rm -rf "$TMPDIR_BOOT"; }
-trap cleanup EXIT
-
-if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq jq curl ca-certificates >/dev/null
-  fi
-fi
-
-EXCHANGE_FILE="$TMPDIR_BOOT/exchange.json"
-curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -X POST "$PANEL_URL/api/v1/internal/bootstrap/exchange" \
-  -H 'Content-Type: application/json' \
-  -d "{\"token\":\"$BOOT_TOKEN\"}" > "$EXCHANGE_FILE"
-
-JOIN_TOKEN=$(jq -r '.join_token' "$EXCHANGE_FILE")
-GRPC_ADDR=$(jq -r '.grpc_addr' "$EXCHANGE_FILE")
-GRPC_ADDRS=$(jq -r '(.grpc_addrs // [.grpc_addr]) | map(select(. != null and . != "")) | join(" ")' "$EXCHANGE_FILE")
-CA_FP=$(jq -r '.ca_fingerprint' "$EXCHANGE_FILE")
-MACHINE_NAME=$(jq -r '.machine_name // empty' "$EXCHANGE_FILE")
-rm -f "$EXCHANGE_FILE"
-
-INSTALL_SH="$TMPDIR_BOOT/install.sh"
-curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "$PANEL_URL/install.sh" -o "$INSTALL_SH"
-
+	// Only probe Vultr's instance metadata endpoint on Vultr VMs (saves 1-2s timeout on AWS/GCP/Hetzner/etc.).
+	vultrVPCBlock := ""
+	if providerKind == core.CloudProviderVultr {
+		vultrVPCBlock = `
 # If running on Vultr with a private VPC NIC attached in metadata that cloud-init has not
 # configured yet, bring it up with MTU 1450 so private panel_endpoints are reachable.
 if [ -n "$GRPC_ADDRS" ] && command -v ip >/dev/null 2>&1; then
@@ -400,7 +386,58 @@ VPCEOF
     rm -f "$META_JSON"
   fi
 fi
+`
+	}
 
+	// berth_node bootstrap: exchange bootstrap_token for one-time BERTH_JOIN_TOKEN, ensure Docker
+	// (and Tailscale when the panel uses a node mesh) are installed, then run /install.sh.
+	return fmt.Sprintf(`#!/bin/sh
+set -eu
+PANEL_URL='%s'
+BOOT_TOKEN='%s'
+TMPDIR_BOOT=$(mktemp -d)
+chmod 700 "$TMPDIR_BOOT"
+cleanup() { rm -rf "$TMPDIR_BOOT"; }
+trap cleanup EXIT
+
+if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq jq curl ca-certificates >/dev/null
+  fi
+fi
+
+INSTALL_SH="$TMPDIR_BOOT/install.sh"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "$PANEL_URL/install.sh" -o "$INSTALL_SH" &
+INSTALL_DL_PID=$!
+
+DOCKER_DL_PID=""
+if ! command -v docker >/dev/null 2>&1; then
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh" &
+  DOCKER_DL_PID=$!
+fi
+
+EXCHANGE_FILE="$TMPDIR_BOOT/exchange.json"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -X POST "$PANEL_URL/api/v1/internal/bootstrap/exchange" \
+  -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$BOOT_TOKEN\"}" > "$EXCHANGE_FILE"
+
+JOIN_TOKEN=$(jq -r '.join_token' "$EXCHANGE_FILE")
+GRPC_ADDR=$(jq -r '.grpc_addr' "$EXCHANGE_FILE")
+GRPC_ADDRS=$(jq -r '(.grpc_addrs // [.grpc_addr]) | map(select(. != null and . != "")) | join(" ")' "$EXCHANGE_FILE")
+CA_FP=$(jq -r '.ca_fingerprint' "$EXCHANGE_FILE")
+MACHINE_NAME=$(jq -r '.machine_name // empty' "$EXCHANGE_FILE")
+rm -f "$EXCHANGE_FILE"
+
+wait "$INSTALL_DL_PID"
+NEED_MESH=0
+TS_DL_PID=""
+if grep -q "^MESH='1'" "$INSTALL_SH" && ! command -v tailscale >/dev/null 2>&1; then
+  NEED_MESH=1
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://tailscale.com/install.sh -o "$TMPDIR_BOOT/install-tailscale.sh" &
+  TS_DL_PID=$!
+fi
+%s
 # Pick the first gRPC endpoint whose TLS listener responds (prefers private VPC endpoints).
 PICKED_GRPC="$GRPC_ADDR"
 for cand in $GRPC_ADDRS; do
@@ -432,11 +469,50 @@ if command -v ip >/dev/null 2>&1 && [ -n "$GRPC_HOST" ]; then
   esac
 fi
 
-if ! command -v docker >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 check >/dev/null 2>&1 || true
+# Consolidate Docker + Tailscale + base packages into one apt-get update/install pass on Debian/Ubuntu.
+if command -v apt-get >/dev/null 2>&1 && [ -r /etc/os-release ]; then
+  APT_PKGS=""
+  OS_ID=$(. /etc/os-release && echo "${ID:-}")
+  OS_CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
+  if [ "$OS_ID" = "ubuntu" ] || [ "$OS_ID" = "debian" ]; then
+    if [ -n "$OS_CODENAME" ]; then
+      KEY_PIDS=""
+      mkdir -p /etc/apt/keyrings
+      if ! command -v docker >/dev/null 2>&1; then
+        (
+          curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" -o /etc/apt/keyrings/docker.asc &&
+          chmod a+r /etc/apt/keyrings/docker.asc &&
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${OS_ID} ${OS_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+        ) &
+        KEY_PIDS="$KEY_PIDS $!"
+        APT_PKGS="$APT_PKGS docker-ce docker-ce-cli containerd.io"
+      fi
+      if [ "$NEED_MESH" -eq 1 ]; then
+        (
+          curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.noarmor.gpg" -o /etc/apt/keyrings/tailscale-archive-keyring.gpg &&
+          curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+        ) &
+        KEY_PIDS="$KEY_PIDS $!"
+        APT_PKGS="$APT_PKGS tailscale"
+      fi
+      KEYS_OK=1
+      for pid in $KEY_PIDS; do
+        if ! wait "$pid"; then KEYS_OK=0; fi
+      done
+      if [ "$KEYS_OK" -eq 1 ] && [ -n "$APT_PKGS" ]; then
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq &&
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq $APT_PKGS >/dev/null || true
+      fi
+    fi
   fi
-  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh"
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  if [ -n "$DOCKER_DL_PID" ]; then
+    wait "$DOCKER_DL_PID"
+  else
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh"
+  fi
   sh "$TMPDIR_BOOT/get-docker.sh"
 fi
 systemctl enable --now docker
@@ -447,9 +523,15 @@ while [ "$i" -lt 30 ]; do
   i=$((i + 1))
 done
 
-if grep -q "^MESH='1'" "$INSTALL_SH" && ! command -v tailscale >/dev/null 2>&1; then
-  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://tailscale.com/install.sh -o "$TMPDIR_BOOT/install-tailscale.sh"
+if [ "$NEED_MESH" -eq 1 ] && ! command -v tailscale >/dev/null 2>&1; then
+  if [ -n "$TS_DL_PID" ]; then
+    wait "$TS_DL_PID"
+  else
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://tailscale.com/install.sh -o "$TMPDIR_BOOT/install-tailscale.sh"
+  fi
   sh "$TMPDIR_BOOT/install-tailscale.sh"
+fi
+if [ "$NEED_MESH" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   systemctl enable --now tailscaled || true
 fi
 
@@ -462,7 +544,7 @@ if [ -n "$BACKEND_IP" ]; then
 fi
 export BERTH_JOIN_TOKEN="$JOIN_TOKEN"
 sh "$INSTALL_SH" "$@"
-`, panelURL, bootstrapToken), nil
+`, panelURL, bootstrapToken, vultrVPCBlock), nil
 }
 
 func validGRPCAddr(s string) bool {

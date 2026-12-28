@@ -10,12 +10,8 @@ import {
   VolumeRestoreDialog,
   parseVolumeManifest,
 } from '@/components/backup-actions'
-import {
-  ServiceBackupPanel,
-  ServiceBackupTabList,
-  isServiceBackupTab,
-  type ServiceBackupTab,
-} from '@/components/service-backup-tabs'
+import { ServiceBackupPanel, ServiceBackupTabList } from '@/components/service-backup-tabs'
+import { isServiceBackupTab, type ServiceBackupTab } from '@/lib/route-sections'
 import { useBackupStorage } from '@/components/backup-storage'
 import { clean, defaultSchedule, describeSchedule, sameSchedule } from '@/lib/backup-schedule'
 import { api, ApiError } from '@/lib/api'

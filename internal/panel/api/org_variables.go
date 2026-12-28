@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -437,24 +436,58 @@ func orgVariableTargets(ctx context.Context, os store.OrgStore, v *core.OrgVaria
 // orgVariableAffectedTargets computes the union of targets reached by prev (optional) and cur
 // in a single pass outside any write transaction.
 func orgVariableAffectedTargets(ctx context.Context, os store.OrgStore, prev, cur *core.OrgVariable) ([]orgVariableTarget, error) {
-	uo := userOrg{os}
 	projects, err := os.Projects(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if len(projects) == 0 {
+		return []orgVariableTarget{}, nil
+	}
+	projNames := make(map[string]string, len(projects))
+	for _, p := range projects {
+		projNames[p.ID] = p.Name
+	}
+	allSvcs, err := os.OrgServices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svcsByProj := map[string][]core.Service{}
+	for _, svc := range allSvcs {
+		if svc.Platform != "" && svc.Platform != core.PlatformD2 {
+			continue
+		}
+		if _, ok := projNames[svc.ProjectID]; !ok {
+			continue
+		}
+		svcsByProj[svc.ProjectID] = append(svcsByProj[svc.ProjectID], svc)
+	}
+	allEnvs, err := os.OrgEnvironments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	envsByProj := map[string][]core.Environment{}
+	for _, e := range allEnvs {
+		if _, ok := projNames[e.ProjectID]; !ok {
+			continue
+		}
+		envsByProj[e.ProjectID] = append(envsByProj[e.ProjectID], e)
+	}
+	liveDeps, err := os.OrgLiveDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	liveSet := make(map[[2]string]bool, len(liveDeps))
+	for _, d := range liveDeps {
+		liveSet[[2]string{d.ServiceID, d.EnvironmentID}] = true
+	}
+
 	out := []orgVariableTarget{}
 	for _, p := range projects {
-		svcs, err := uo.Services(ctx, p.ID)
-		if err != nil {
-			return nil, err
-		}
+		svcs := svcsByProj[p.ID]
 		if len(svcs) == 0 {
 			continue
 		}
-		envs, err := os.Environments(ctx, p.ID)
-		if err != nil {
-			return nil, err
-		}
+		envs := envsByProj[p.ID]
 		for ei := range envs {
 			e := &envs[ei]
 			var vars []core.Variable
@@ -470,14 +503,12 @@ func orgVariableAffectedTargets(ctx context.Context, os store.OrgStore, prev, cu
 					}
 					loaded = true
 				}
-				live := false
-				if _, err := os.LiveDeployment(ctx, svc.ID, e.ID); err == nil {
-					live = true
-				} else if !errors.Is(err, core.ErrNotFound) {
-					return nil, err
-				}
-				out = append(out, orgVariableTarget{ServiceID: svc.ID, ServiceName: svc.Name, ProjectID: p.ID, ProjectName: p.Name,
-					EnvironmentID: e.ID, EnvironmentName: e.Name, EnvironmentKind: e.Kind, Live: live, OverriddenBy: overrideForKey(vars, svc.ID, cur.Key)})
+				out = append(out, orgVariableTarget{
+					ServiceID: svc.ID, ServiceName: svc.Name, ProjectID: p.ID, ProjectName: p.Name,
+					EnvironmentID: e.ID, EnvironmentName: e.Name, EnvironmentKind: e.Kind,
+					Live:         liveSet[[2]string{svc.ID, e.ID}],
+					OverriddenBy: overrideForKey(vars, svc.ID, cur.Key),
+				})
 			}
 		}
 	}

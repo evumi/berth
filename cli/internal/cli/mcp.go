@@ -25,9 +25,10 @@ var mcpTransport = func() mcp.Transport { return &mcp.StdioTransport{} }
 // protocol; the one log line goes to errOut. It starts without credentials so that
 // berth_search works before berth login.
 func mcpCommand(ctx context.Context, args []string, errOut io.Writer, version string) error {
+	link := readProjectLink()
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL or saved default)")
+	panel := fs.String("panel", envOrDefault("BERTH_PANEL", link.Panel), "Panel origin URL (default: BERTH_PANEL, .berth/project.json, or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	readOnly := fs.Bool("read-only", false, "Offer only read tools")
 	highRisk := fs.Bool("enable-high-risk", false, "Show high-risk commands (secret reveal, database data, nodes, platform); the grant's scopes still apply")
@@ -64,8 +65,29 @@ func mcpCommand(ctx context.Context, args []string, errOut io.Writer, version st
 		Doer: d, Version: version, Panel: d.panel, ReadOnly: *readOnly, HighRisk: *highRisk,
 		Surface: mcpserver.SurfaceLocal, MaxResultBytes: maxResult, Logger: log,
 		Defaults: func(context.Context) map[string]string {
-			return map[string]string{"org": os.Getenv("BERTH_ORG"), "project": os.Getenv("BERTH_PROJECT"),
-				"service": os.Getenv("BERTH_SERVICE"), "env": os.Getenv("BERTH_ENV")}
+			link := readProjectLink()
+			org := envOrDefault("BERTH_ORG", link.Org)
+			sameOrg := link.Org == "" || org == link.Org
+			project := os.Getenv("BERTH_PROJECT")
+			if project == "" && sameOrg {
+				project = link.Project
+			}
+			sameProject := sameOrg && (link.Project == "" || project == link.Project)
+			service := os.Getenv("BERTH_SERVICE")
+			if service == "" && sameProject {
+				service = link.Service
+			}
+			sameService := sameProject && (link.Service == "" || service == link.Service)
+			env := os.Getenv("BERTH_ENV")
+			if env == "" && sameService {
+				env = link.Environment
+			}
+			return map[string]string{
+				"org":     org,
+				"project": project,
+				"service": service,
+				"env":     env,
+			}
 		},
 	})
 	if d.err != nil {
@@ -136,6 +158,9 @@ func (d *localDoer) sendBody(ctx context.Context, h *http.Client, r *catalog.Req
 		return nil, errors.New("API request failed; check the panel connection")
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if res.StatusCode == http.StatusUnauthorized {
+			invalidateTokenCache(d.s, d.panel)
+		}
 		defer res.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		return nil, &mcpserver.APIError{Status: res.StatusCode, ContentType: res.Header.Get("Content-Type"), Body: b, RetryAfter: res.Header.Get("Retry-After")}

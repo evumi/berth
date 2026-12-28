@@ -673,3 +673,30 @@ func TestBlockedIPUsesSharedNonPublicGuard(t *testing.T) {
 		t.Fatal("blockedIP rejected public IP 93.184.216.34")
 	}
 }
+
+func TestExternalS3ClientCachedByFingerprint(t *testing.T) {
+	mgr := New(Config{DataDir: t.TempDir()}, memstore.New(), nil, nil)
+	cfgA := &core.StaticStorageConfig{
+		Endpoint:  "https://s3.example.com",
+		Region:    "us-east-1",
+		AccessKey: "AKIA_ONE",
+	}
+	c1, err := mgr.newExternalS3(cfgA, "secret-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := mgr.newExternalS3(cfgA, "secret-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.(*minioExternalS3).c != c2.(*minioExternalS3).c {
+		t.Fatal("expected identical endpoint/credentials to reuse cached minio.Client")
+	}
+	c3, err := mgr.newExternalS3(cfgA, "secret-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.(*minioExternalS3).c == c3.(*minioExternalS3).c {
+		t.Fatal("expected different secret key to produce a distinct minio.Client")
+	}
+}

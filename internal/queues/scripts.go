@@ -86,6 +86,7 @@ local function inflight(b, x)
   return id
 end
 local function tick(b, now, maxa, ret, node)
+  local woke = false
   local due = redis.call("ZRANGEBYSCORE", b .. "delayed", "-inf", now, "LIMIT", 0, 500)
   for _, id in ipairs(due) do
     redis.call("ZREM", b .. "delayed", id)
@@ -97,6 +98,7 @@ local function tick(b, now, maxa, ret, node)
         redis.call("ZREM", b .. "alarms", k)
       end
       ready(b, id, now, ret)
+      woke = true
     end
   end
   local exp = redis.call("ZRANGEBYSCORE", b .. "inflight", "-inf", now, "LIMIT", 0, 500)
@@ -114,9 +116,11 @@ local function tick(b, now, maxa, ret, node)
         dead(b, id, now, "expired", ret)
       else
         ready(b, id, now, ret)
+        woke = true
       end
     end
   end
+  if woke then redis.call("PUBLISH", b .. "wake", "1") end
   if #exp > 0 then redis.call("LTRIM", b .. "log", 0, 199) end
   local trimmed = redis.call("ZREMRANGEBYSCORE", b .. "dlq", "-inf", now - ret)
   return #due + #exp + trimmed
@@ -158,6 +162,7 @@ if due > now then
   redis.call("ZADD", b .. "delayed", due, id)
 else
   redis.call("XADD", b .. "ready", "MINID", "~", tostring(now - tonumber(ARGV[7])), "*", "m", id, "t", ARGV[2])
+  redis.call("PUBLISH", b .. "wake", "1")
 end
 local sk = b .. "st:" .. math.floor(now / 60000)
 redis.call("HINCRBY", sk, "pub", 1)
@@ -406,6 +411,7 @@ for _, id in ipairs(ids) do
     end
   end
 end
+if n > 0 then redis.call("PUBLISH", b .. "wake", "1") end
 return n
 `
 

@@ -375,6 +375,8 @@ func (r *Runtime) PauseSandbox(ctx context.Context, req *agentpb.PauseSandbox) (
 		}
 	}
 
+	r.forgetSandboxCache(sbxID)
+	r.invalidateCgroupMeta(ins.ID)
 	if err := r.markSandboxPaused(sbxID, ckptID); err != nil && r.log != nil {
 		r.log.Warn("write sandbox paused marker failed", "sandbox", sbxID, "err", err)
 	}
@@ -562,6 +564,8 @@ func (r *Runtime) ResumeSandbox(ctx context.Context, req *agentpb.ResumeSandbox,
 		}
 		r.clearSandboxPaused(sbxID)
 		r.pruneSandboxCheckpoints(sbxID, "")
+		wsRO := ins.Container.Config != nil && ins.Container.Config.Labels[LabelSandboxWorkspace] == string(core.SandboxWorkspaceReadOnly)
+		r.cacheSandboxInfo(sbxID, containerID, orgID, wsRO)
 		return &agentpb.ResumeSandboxResult{
 			ContainerId:  containerID,
 			RestoredMode: "memory",

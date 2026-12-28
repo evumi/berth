@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	minisign "github.com/jedisct1/go-minisign"
@@ -118,28 +119,40 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	download := func(n string, limit int64) ([]byte, error) {
+	checkAsset := func(n string, limit int64) error {
 		for _, a := range rel.Assets {
 			if a.Name != n {
 				continue
 			}
 			if a.Size > limit {
-				return nil, fmt.Errorf("release file %s is larger than expected", n)
+				return fmt.Errorf("release file %s is larger than expected", n)
 			}
 			if a.Size <= 0 {
-				return nil, errors.New("release asset has invalid size")
+				return errors.New("release asset has invalid size")
 			}
-			return publicGet(ctx, h, source, rel.TagName+"/"+n, limit)
+			return nil
 		}
-		return nil, fmt.Errorf("release %s has no %s", rel.TagName, n)
+		return fmt.Errorf("release %s has no %s", rel.TagName, n)
 	}
-	sums, err := download("SHA256SUMS", 1<<20)
-	if err != nil {
+	if err := checkAsset("SHA256SUMS", 1<<20); err != nil {
 		return err
 	}
-	sig, err := download("SHA256SUMS.minisig", 64<<10)
-	if err != nil {
+	if err := checkAsset("SHA256SUMS.minisig", 64<<10); err != nil {
 		return fmt.Errorf("%w; unsigned releases are not installed", err)
+	}
+	var (
+		sums, sig     []byte
+		sumsErr, sErr error
+		wg            sync.WaitGroup
+	)
+	wg.Go(func() { sums, sumsErr = publicGet(ctx, h, source, rel.TagName+"/SHA256SUMS", 1<<20) })
+	wg.Go(func() { sig, sErr = publicGet(ctx, h, source, rel.TagName+"/SHA256SUMS.minisig", 64<<10) })
+	wg.Wait()
+	if sumsErr != nil {
+		return sumsErr
+	}
+	if sErr != nil {
+		return fmt.Errorf("%w; unsigned releases are not installed", sErr)
 	}
 	if err := verifySignature(releasePublicKey, rel.TagName, sums, sig); err != nil {
 		return err
@@ -148,19 +161,101 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(errOut, "Downloading %s %s...\n", name, rel.TagName)
-	bin, err := download(name, 256<<20)
-	if err != nil {
+	if err := checkAsset(name, 256<<20); err != nil {
 		return err
 	}
-	got := sha256.Sum256(bin)
-	if hex.EncodeToString(got[:]) != want {
-		return errors.New("the downloaded binary does not match the signed checksum; nothing was installed")
-	}
-	if err := replaceExecutable(bin); err != nil {
+	fmt.Fprintf(errOut, "Downloading %s %s...\n", name, rel.TagName)
+	if err := downloadAndReplaceExecutable(ctx, h, source, rel.TagName+"/"+name, 256<<20, want); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Updated berth %s -> %s\n", currentVersion, rel.TagName)
+	return nil
+}
+
+// downloadAndReplaceExecutable streams the release binary directly into a temp file next to the
+// running executable while hashing via io.TeeReader, keeping peak RAM bounded to ~128 KiB.
+func downloadAndReplaceExecutable(ctx context.Context, h *http.Client, source, path string, limit int64, wantSHA string) error {
+	exe, err := executablePath()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return err
+	}
+	dir := filepath.Dir(exe)
+	tmp, err := os.CreateTemp(dir, ".berth-update-*")
+	if err != nil {
+		return fmt.Errorf("cannot write next to %s; reinstall it manually or run with permission to replace it", exe)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(source, "/")+"/"+path, nil)
+	if err != nil {
+		_ = tmp.Close()
+		return errors.New("invalid public release URL")
+	}
+	req.Header.Set("User-Agent", "berth-cli")
+	res, err := h.Do(req)
+	if err != nil {
+		_ = tmp.Close()
+		return errors.New("could not reach public release source")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		_ = tmp.Close()
+		return fmt.Errorf("public release source returned HTTP %d", res.StatusCode)
+	}
+
+	hasher := sha256.New()
+	bw := bufio.NewWriterSize(tmp, 128<<10)
+	n, err := io.Copy(bw, io.TeeReader(io.LimitReader(res.Body, limit+1), hasher))
+	if err != nil {
+		_ = tmp.Close()
+		return errors.New("public release download interrupted")
+	}
+	if n > limit {
+		_ = tmp.Close()
+		return errors.New("release file is larger than expected")
+	}
+	if err := bw.Flush(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != wantSHA {
+		_ = tmp.Close()
+		return errors.New("the downloaded binary does not match the signed checksum; nothing was installed")
+	}
+	if err := tmp.Chmod(0o755); err != nil && runtime.GOOS != "windows" {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		// A running .exe cannot be overwritten but can be renamed.
+		old := exe + ".old"
+		_ = os.Remove(old)
+		if err := os.Rename(exe, old); err != nil {
+			return err
+		}
+		if err := os.Rename(tmpName, exe); err != nil {
+			_ = os.Rename(old, exe)
+			return err
+		}
+		cleanup = false
+		return nil
+	}
+	if err := os.Rename(tmpName, exe); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -240,46 +335,4 @@ func newerVersion(tag, current string) bool {
 	}
 	// Same version: a release beats its own prerelease.
 	return t[4] == "" && c[4] != ""
-}
-
-// replaceExecutable swaps the running binary for bin atomically (rename within the directory).
-func replaceExecutable(bin []byte) error {
-	exe, err := executablePath()
-	if err != nil {
-		return err
-	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
-		return err
-	}
-	dir := filepath.Dir(exe)
-	tmp, err := os.CreateTemp(dir, ".berth-update-*")
-	if err != nil {
-		return fmt.Errorf("cannot write next to %s; reinstall it manually or run with permission to replace it", exe)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(bin); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o755); err != nil && runtime.GOOS != "windows" {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if runtime.GOOS == "windows" {
-		// A running .exe cannot be overwritten but can be renamed.
-		old := exe + ".old"
-		_ = os.Remove(old)
-		if err := os.Rename(exe, old); err != nil {
-			return err
-		}
-		if err := os.Rename(tmp.Name(), exe); err != nil {
-			_ = os.Rename(old, exe)
-			return err
-		}
-		return nil
-	}
-	return os.Rename(tmp.Name(), exe)
 }

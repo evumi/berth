@@ -21,6 +21,7 @@ import (
 // dispatch mark that lets an MCP-audience token through.
 type dispatcher struct {
 	api                                        http.Handler
+	bearer                                     *auth.Bearer
 	authorization, remoteAddr, host, userAgent string
 	forwardedFor, forwardedProto               string
 	challenge                                  *challenge
@@ -34,6 +35,9 @@ func (d *dispatcher) request(ctx context.Context, r *catalog.Request, accept str
 		return nil, errors.New("path must be /api/v1-relative")
 	}
 	ctx = auth.WithInternalDispatch(ctx)
+	if d.bearer != nil {
+		ctx = auth.WithPreauthenticatedBearer(ctx, d.bearer)
+	}
 	if tool, _ := ctx.Value(toolKey{}).(string); tool != "" {
 		call := auth.MCPCall{Tool: tool}
 		if c, ok := catalog.MatchRoute(r.Method, r.Path); ok {

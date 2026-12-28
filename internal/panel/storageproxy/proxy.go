@@ -21,6 +21,8 @@ import (
 const (
 	bucketCacheTTL      = 5 * time.Second
 	bucketCacheMaxStale = 10 * time.Second
+	routeCacheTTL       = 3 * time.Second
+	routeCacheMaxSize   = 4096
 )
 
 type Config struct {
@@ -41,12 +43,54 @@ type bucketSnapshot struct {
 	ver        uint64
 }
 
+type cachedRoute struct {
+	backendAddr string
+	bucket      string
+	domainID    string
+	ver         uint64
+	validUntil  time.Time
+}
+
+type routeTable struct {
+	ver    uint64
+	routes map[string]cachedRoute
+}
+
+type proxyTarget struct {
+	address string
+	bucket  string
+}
+
+type proxyTargetKey struct{}
+
+type proxyBufPool struct {
+	p sync.Pool
+}
+
+func (b *proxyBufPool) Get() []byte {
+	if v := b.p.Get(); v != nil {
+		return *v.(*[]byte)
+	}
+	buf := make([]byte, 32<<10)
+	return buf
+}
+
+func (b *proxyBufPool) Put(buf []byte) {
+	if cap(buf) == 32<<10 {
+		s := buf[:32<<10]
+		b.p.Put(&s)
+	}
+}
+
 type Handler struct {
 	cfg       Config
 	transport *http.Transport
+	proxy     *httputil.ReverseProxy
 	now       func() time.Time
 
 	cache      atomic.Pointer[bucketSnapshot]
+	routes     atomic.Pointer[routeTable]
+	routeMu    sync.Mutex
 	version    atomic.Uint64
 	refreshing atomic.Bool
 	coldMu     sync.Mutex
@@ -54,7 +98,7 @@ type Handler struct {
 
 func New(cfg Config) *Handler {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return &Handler{cfg: cfg, transport: &http.Transport{
+	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			// Targets come exclusively from validated node records. Never resolve DNS
@@ -67,9 +111,44 @@ func New(cfg Config) *Handler {
 		},
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       30 * time.Second,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   4,
-	}}
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+	}
+	rp := &httputil.ReverseProxy{
+		Transport:  tr,
+		BufferPool: &proxyBufPool{},
+		Rewrite: func(p *httputil.ProxyRequest) {
+			target := p.In.Context().Value(proxyTargetKey{}).(proxyTarget)
+			p.Out.URL = &url.URL{
+				Scheme:   "http",
+				Host:     target.address,
+				Path:     "/" + target.bucket + p.In.URL.Path,
+				RawPath:  "/" + target.bucket + p.In.URL.EscapedPath(),
+				RawQuery: p.In.URL.RawQuery,
+			}
+			p.Out.Host = target.address
+			// An allowlist also removes backend-specific replication/proxy credentials
+			// and browser cookies, not just AWS Authorization headers.
+			p.Out.Header = make(http.Header, len(requestHeaders))
+			for _, name := range requestHeaders {
+				if values := p.In.Header.Values(name); len(values) != 0 {
+					p.Out.Header[name] = append([]string(nil), values...)
+				}
+			}
+			p.Out.Body = nil
+			p.Out.ContentLength = 0
+			p.Out.TransferEncoding = nil
+			p.Out.Trailer = nil
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del("Set-Cookie")
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			http.Error(w, "Storage unavailable", http.StatusServiceUnavailable)
+		},
+	}
+	return &Handler{cfg: cfg, transport: tr, proxy: rp}
 }
 
 func (h *Handler) next(w http.ResponseWriter, r *http.Request) {
@@ -80,9 +159,10 @@ func (h *Handler) next(w http.ResponseWriter, r *http.Request) {
 	h.cfg.Next.ServeHTTP(w, r)
 }
 
-// Invalidate marks the cached bucket-domain table stale so the next lookup refreshes it.
+// Invalidate marks the cached bucket-domain and route tables stale so the next lookup refreshes them.
 func (h *Handler) Invalidate() {
 	h.version.Add(1)
+	h.routes.Store(nil)
 }
 
 func (h *Handler) isPanelHost(host string) bool {
@@ -187,6 +267,50 @@ func (h *Handler) lookupBucket(ctx context.Context, host string) (*core.Domain, 
 	return nil, false, nil
 }
 
+func (h *Handler) resolveRoute(ctx context.Context, host string, d core.Domain) (string, int) {
+	ver := h.version.Load()
+	now := h.currentTime()
+	if rt := h.routes.Load(); rt != nil && rt.ver == ver {
+		if entry, ok := rt.routes[host]; ok &&
+			entry.ver == ver &&
+			entry.domainID == d.ID &&
+			entry.bucket == d.StorageBucket &&
+			now.Before(entry.validUntil) {
+			return entry.backendAddr, 0
+		}
+	}
+	address, status := h.backend(ctx, d)
+	if status != 0 || address == "" {
+		return address, status
+	}
+	// Cache only positive, org-verified resolutions for a short TTL (3s).
+	h.routeMu.Lock()
+	curVer := h.version.Load()
+	if curVer == ver {
+		cur := h.routes.Load()
+		nextMap := make(map[string]cachedRoute, 8)
+		if cur != nil && cur.ver == ver {
+			if len(cur.routes) < routeCacheMaxSize {
+				for k, v := range cur.routes {
+					if now.Before(v.validUntil) {
+						nextMap[k] = v
+					}
+				}
+			}
+		}
+		nextMap[host] = cachedRoute{
+			backendAddr: address,
+			bucket:      d.StorageBucket,
+			domainID:    d.ID,
+			ver:         ver,
+			validUntil:  now.Add(routeCacheTTL),
+		}
+		h.routes.Store(&routeTable{ver: ver, routes: nextMap})
+	}
+	h.routeMu.Unlock()
+	return address, 0
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
 		h.next(w, r)
@@ -215,7 +339,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	address, status := h.backend(r.Context(), *domain)
+	address, status := h.resolveRoute(r.Context(), reqHost, *domain)
 	if status != 0 {
 		http.Error(w, http.StatusText(status), status)
 		return
@@ -227,39 +351,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "response-* query parameters are not supported on a public bucket domain", http.StatusBadRequest)
 		return
 	}
-	proxy := &httputil.ReverseProxy{
-		Transport: h.transport,
-		Rewrite: func(p *httputil.ProxyRequest) {
-			p.Out.URL = &url.URL{
-				Scheme:   "http",
-				Host:     address,
-				Path:     "/" + domain.StorageBucket + r.URL.Path,
-				RawPath:  "/" + domain.StorageBucket + r.URL.EscapedPath(),
-				RawQuery: r.URL.RawQuery,
-			}
-			p.Out.Host = address
-			// An allowlist also removes backend-specific replication/proxy credentials
-			// and browser cookies, not just AWS Authorization headers.
-			p.Out.Header = make(http.Header)
-			for _, name := range requestHeaders {
-				if values := r.Header.Values(name); len(values) != 0 {
-					p.Out.Header[name] = append([]string(nil), values...)
-				}
-			}
-			p.Out.Body = nil
-			p.Out.ContentLength = 0
-			p.Out.TransferEncoding = nil
-			p.Out.Trailer = nil
-		},
-		ModifyResponse: func(resp *http.Response) error {
-			resp.Header.Del("Set-Cookie")
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			http.Error(w, "Storage unavailable", http.StatusServiceUnavailable)
-		},
-	}
-	proxy.ServeHTTP(w, r)
+	ctx := context.WithValue(r.Context(), proxyTargetKey{}, proxyTarget{
+		address: address,
+		bucket:  domain.StorageBucket,
+	})
+	h.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func (h *Handler) backend(ctx context.Context, d core.Domain) (string, int) {

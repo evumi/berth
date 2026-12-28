@@ -195,16 +195,14 @@ func (s *server) listMembers(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	allPMs, _ := os.AllProjectMemberships(ctx)
+	pmsByUser := make(map[string][]core.ProjectGrant, len(ms))
+	for _, pm := range allPMs {
+		pmsByUser[pm.UserID] = append(pmsByUser[pm.UserID], core.ProjectGrant{ProjectID: pm.ProjectID, Role: pm.Role})
+	}
 	out := make([]memberView, len(ms))
 	for i := range ms {
-		var grants []core.ProjectGrant
-		if pms, err := os.UserProjectMemberships(ctx, ms[i].UserID); err == nil && len(pms) > 0 {
-			grants = make([]core.ProjectGrant, len(pms))
-			for j, pm := range pms {
-				grants[j] = core.ProjectGrant{ProjectID: pm.ProjectID, Role: pm.Role}
-			}
-		}
-		out[i] = memberView{User: us[i], Role: ms[i].Role, AccessScope: core.NormalizeAccessScope(ms[i].AccessScope), ProjectGrants: grants}
+		out[i] = memberView{User: us[i], Role: ms[i].Role, AccessScope: core.NormalizeAccessScope(ms[i].AccessScope), ProjectGrants: pmsByUser[ms[i].UserID]}
 	}
 	writeJSON(w, http.StatusOK, items(out))
 }

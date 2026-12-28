@@ -37,7 +37,7 @@ const (
 	// OverflowOperation collects high-cardinality operations beyond MaxOpsPerBucket.
 	OverflowOperation = "__other__"
 
-	schemaVersion = 1
+	schemaVersion = 2
 )
 
 var (
@@ -103,6 +103,14 @@ type closeJob struct {
 	flight *openFlight
 }
 
+type dbPreference int
+
+const (
+	dbAny dbPreference = iota
+	dbTraces
+	dbMetrics
+)
+
 type orgHandle struct {
 	orgID       string
 	orgSlug     string
@@ -111,12 +119,15 @@ type orgHandle struct {
 	metricsPath string
 
 	// dbMu guards lazy creation of tracesDB/metricsDB/yearDBs within an already-pooled orgHandle.
-	dbMu             sync.Mutex
-	tracesDB         *sql.DB
-	metricsDB        *sql.DB
-	yearDBs          map[int]*otelYearShard
-	sealedYears      map[int]bool
-	errorSchemaReady bool
+	dbMu                sync.Mutex
+	tracesDB            *sql.DB
+	tracesReadDB        *sql.DB
+	metricsDB           *sql.DB
+	metricsReadDB       *sql.DB
+	yearDBs             map[int]*otelYearShard
+	sealedYears         map[int]bool
+	errorSchemaReady    bool
+	serviceMapReady     bool
 
 	// writeMu serializes writes, rollups, and prunes for this org while permitting
 	// concurrent read-only queries under RLock without blocking any other org.
@@ -298,6 +309,10 @@ func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
 // false and the org has no existing on-disk database files, acquire returns (nil, nil, nil)
 // without creating any directory or file.
 func (s *Store) acquire(ctx context.Context, orgID, orgSlug string, create bool) (*orgHandle, func(), error) {
+	return s.acquireFor(ctx, orgID, orgSlug, create, dbAny)
+}
+
+func (s *Store) acquireFor(ctx context.Context, orgID, orgSlug string, create bool, prefer dbPreference) (*orgHandle, func(), error) {
 	if strings.TrimSpace(orgID) == "" {
 		return nil, nil, fmt.Errorf("missing org_id: %w", core.ErrInvalid)
 	}
@@ -344,7 +359,7 @@ func (s *Store) acquire(ctx context.Context, orgID, orgSlug string, create bool)
 
 		_ = s.finishClose(expired)
 
-		h, err := s.openOrgHandle(ctx, orgID, orgSlug, create)
+		h, err := s.openOrgHandle(ctx, orgID, orgSlug, create, prefer)
 
 		s.mu.Lock()
 		delete(s.opening, orgSlug)
@@ -449,7 +464,7 @@ func (s *Store) evictOverflowLocked() []closeJob {
 	return out
 }
 
-func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create bool) (*orgHandle, error) {
+func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create bool, prefer dbPreference) (*orgHandle, error) {
 	dir := s.orgDir(orgSlug)
 	tracesPath := filepath.Join(dir, "traces.db")
 	metricsPath := filepath.Join(dir, "metrics.db")
@@ -471,23 +486,35 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 		closedCh:    make(chan struct{}),
 	}
 
-	// Verify ownership of any existing DB files before pooling or writing.
-	if tracesExists {
-		db, err := openDB(ctx, tracesPath, orgID, false, initTracesSchema, s.now())
+	// Verify org ownership lazily: open only the DB needed by the caller (or one existing DB
+	// when the preferred DB doesn't exist yet), leaving the other DB unopened until first use.
+	now := s.now()
+	switch {
+	case prefer == dbMetrics && metricsExists:
+		wdb, rdb, err := openDBPair(ctx, metricsPath, orgID, false, initMetricsSchema, now)
 		if err != nil {
 			return nil, err
 		}
-		h.tracesDB = db
-	}
-	if metricsExists {
-		db, err := openDB(ctx, metricsPath, orgID, false, initMetricsSchema, s.now())
+		h.metricsDB, h.metricsReadDB = wdb, rdb
+	case prefer == dbTraces && tracesExists:
+		wdb, rdb, err := openDBPair(ctx, tracesPath, orgID, false, initTracesSchema, now)
 		if err != nil {
-			_ = h.closeDBs()
 			return nil, err
 		}
-		h.metricsDB = db
-	}
-	if !tracesExists && !metricsExists && len(warmYears) > 0 {
+		h.tracesDB, h.tracesReadDB = wdb, rdb
+	case tracesExists:
+		wdb, rdb, err := openDBPair(ctx, tracesPath, orgID, false, initTracesSchema, now)
+		if err != nil {
+			return nil, err
+		}
+		h.tracesDB, h.tracesReadDB = wdb, rdb
+	case metricsExists:
+		wdb, rdb, err := openDBPair(ctx, metricsPath, orgID, false, initMetricsSchema, now)
+		if err != nil {
+			return nil, err
+		}
+		h.metricsDB, h.metricsReadDB = wdb, rdb
+	case len(warmYears) > 0:
 		y := warmYears[len(warmYears)-1]
 		meta, err := telemetry.ReadShardMeta(ctx, filepath.Join(dir, telemetry.YearFileName(y)))
 		if err != nil {
@@ -514,12 +541,34 @@ func (h *orgHandle) getTracesDB(ctx context.Context, create bool, now time.Time)
 			return nil, err
 		}
 	}
-	db, err := openDB(ctx, h.tracesPath, h.orgID, create, initTracesSchema, now)
+	wdb, rdb, err := openDBPair(ctx, h.tracesPath, h.orgID, create, initTracesSchema, now)
 	if err != nil {
 		return nil, err
 	}
-	h.tracesDB = db
-	return db, nil
+	h.tracesDB = wdb
+	h.tracesReadDB = rdb
+	return wdb, nil
+}
+
+func (h *orgHandle) getTracesReadDB(ctx context.Context, now time.Time) (*sql.DB, error) {
+	h.dbMu.Lock()
+	if h.tracesReadDB != nil {
+		rdb := h.tracesReadDB
+		h.dbMu.Unlock()
+		return rdb, nil
+	}
+	h.dbMu.Unlock()
+	wdb, err := h.getTracesDB(ctx, false, now)
+	if err != nil || wdb == nil {
+		return nil, err
+	}
+	h.dbMu.Lock()
+	rdb := h.tracesReadDB
+	if rdb == nil {
+		rdb = h.tracesDB
+	}
+	h.dbMu.Unlock()
+	return rdb, nil
 }
 
 func (h *orgHandle) getMetricsDB(ctx context.Context, create bool, now time.Time) (*sql.DB, error) {
@@ -536,24 +585,57 @@ func (h *orgHandle) getMetricsDB(ctx context.Context, create bool, now time.Time
 			return nil, err
 		}
 	}
-	db, err := openDB(ctx, h.metricsPath, h.orgID, create, initMetricsSchema, now)
+	wdb, rdb, err := openDBPair(ctx, h.metricsPath, h.orgID, create, initMetricsSchema, now)
 	if err != nil {
 		return nil, err
 	}
-	h.metricsDB = db
-	return db, nil
+	h.metricsDB = wdb
+	h.metricsReadDB = rdb
+	return wdb, nil
+}
+
+func (h *orgHandle) getMetricsReadDB(ctx context.Context, now time.Time) (*sql.DB, error) {
+	h.dbMu.Lock()
+	if h.metricsReadDB != nil {
+		rdb := h.metricsReadDB
+		h.dbMu.Unlock()
+		return rdb, nil
+	}
+	h.dbMu.Unlock()
+	wdb, err := h.getMetricsDB(ctx, false, now)
+	if err != nil || wdb == nil {
+		return nil, err
+	}
+	h.dbMu.Lock()
+	rdb := h.metricsReadDB
+	if rdb == nil {
+		rdb = h.metricsDB
+	}
+	h.dbMu.Unlock()
+	return rdb, nil
 }
 
 func (h *orgHandle) closeDBs() error {
 	h.dbMu.Lock()
-	tdb, mdb := h.tracesDB, h.metricsDB
-	h.tracesDB, h.metricsDB = nil, nil
+	tdb, trdb := h.tracesDB, h.tracesReadDB
+	mdb, mrdb := h.metricsDB, h.metricsReadDB
+	h.tracesDB, h.tracesReadDB = nil, nil
+	h.metricsDB, h.metricsReadDB = nil, nil
 	years := h.yearDBs
 	h.yearDBs = nil
 	h.errorSchemaReady = false
+	h.serviceMapReady = false
 	h.dbMu.Unlock()
 
 	var firstErr error
+	for _, rdb := range []*sql.DB{trdb, mrdb} {
+		if rdb == nil || rdb == tdb || rdb == mdb {
+			continue
+		}
+		if err := rdb.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, db := range []*sql.DB{tdb, mdb} {
 		if db == nil {
 			continue
@@ -581,10 +663,23 @@ func fileExists(path string) bool {
 	return err == nil && !st.IsDir()
 }
 
-func openDB(ctx context.Context, path, expectedOrgID string, create bool, initSchema func(context.Context, *sql.DB) error, now time.Time) (*sql.DB, error) {
-	existed := fileExists(path)
-	if !create && !existed {
-		return nil, os.ErrNotExist
+func uriPath(p string) string {
+	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(p)
+}
+
+func isMemorySQLitePath(path string) bool {
+	if path == "" || path == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(path)
+	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
+}
+
+func openDBPair(ctx context.Context, path, expectedOrgID string, create bool, initSchema func(context.Context, *sql.DB) error, now time.Time) (writeDB, readDB *sql.DB, err error) {
+	isMem := isMemorySQLitePath(path)
+	existed := !isMem && fileExists(path)
+	if !create && !existed && !isMem {
+		return nil, nil, os.ErrNotExist
 	}
 	v := url.Values{}
 	v.Add("_pragma", "busy_timeout(5000)")
@@ -592,72 +687,103 @@ func openDB(ctx context.Context, path, expectedOrgID string, create bool, initSc
 	v.Add("_pragma", "journal_mode(WAL)")
 	v.Add("_pragma", "synchronous(NORMAL)")
 	v.Add("_pragma", "foreign_keys(1)")
+	v.Add("_pragma", "cache_size(-8000)")
+	v.Add("_pragma", "temp_store(MEMORY)")
+	v.Add("_pragma", "mmap_size(67108864)")
 	v.Add("_txlock", "immediate")
 
-	db, err := sql.Open("sqlite", "file:"+path+"?"+v.Encode())
+	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", filepath.Base(path), err)
+		return nil, nil, fmt.Errorf("open %s: %w", filepath.Base(path), err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	failNew := func(cause error) (*sql.DB, error) {
+	failNew := func(cause error) (*sql.DB, *sql.DB, error) {
 		_ = db.Close()
-		if !existed {
+		if !existed && !isMem {
 			_ = os.Remove(path)
 			_ = os.Remove(path + "-wal")
 			_ = os.Remove(path + "-shm")
 		}
-		return nil, cause
+		return nil, nil, cause
 	}
 
 	if !existed {
-		// Ensure auto_vacuum=INCREMENTAL is set before any table allocates page 2.
-		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
-			return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
-		}
-		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
-			return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
+		if !isMem {
+			// Ensure auto_vacuum=INCREMENTAL is set before any table allocates page 2.
+			if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+				return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
+			}
+			if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+				return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
+			}
 		}
 		if err := initSchema(ctx, db); err != nil {
 			return failNew(fmt.Errorf("init schema %s: %w", filepath.Base(path), err))
 		}
 	}
 
-	if err := verifyOrInitMeta(ctx, db, expectedOrgID, create && !existed, now); err != nil {
+	gotVer, err := verifyOrInitMeta(ctx, db, expectedOrgID, create && !existed, now)
+	if err != nil {
 		return failNew(err)
 	}
-	if existed {
-		// Ensure any newer columns/tables/indexes exist on an already-owned DB (both read and write paths).
+	// Gate schema DDL on schema_version so reopening an up-to-date DB avoids DDL and ALTER TABLE overhead.
+	if existed && gotVer < schemaVersion {
 		if err := initSchema(ctx, db); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("ensure schema %s: %w", filepath.Base(path), err)
+			return nil, nil, fmt.Errorf("ensure schema %s: %w", filepath.Base(path), err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE otel_meta SET schema_version = ?`, schemaVersion); err != nil {
+			_ = db.Close()
+			return nil, nil, fmt.Errorf("update schema_version %s: %w", filepath.Base(path), err)
 		}
 	}
-	return db, nil
+
+	if isMem {
+		return db, db, nil
+	}
+	rv := url.Values{}
+	rv.Add("_pragma", "busy_timeout(5000)")
+	rv.Add("_pragma", "journal_mode(WAL)")
+	rv.Add("_pragma", "query_only(1)")
+	rv.Add("_pragma", "cache_size(-8000)")
+	rv.Add("_pragma", "temp_store(MEMORY)")
+	rv.Add("_pragma", "mmap_size(67108864)")
+	rdb, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+rv.Encode())
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("open reader %s: %w", filepath.Base(path), err)
+	}
+	rdb.SetMaxOpenConns(4)
+	rdb.SetMaxIdleConns(4)
+	return db, rdb, nil
 }
 
-func verifyOrInitMeta(ctx context.Context, db *sql.DB, expectedOrgID string, allowInsert bool, now time.Time) error {
-	var gotOrgID string
-	err := db.QueryRowContext(ctx, `SELECT org_id FROM otel_meta LIMIT 1`).Scan(&gotOrgID)
+func verifyOrInitMeta(ctx context.Context, db *sql.DB, expectedOrgID string, allowInsert bool, now time.Time) (int, error) {
+	var (
+		gotOrgID string
+		gotVer   int
+	)
+	err := db.QueryRowContext(ctx, `SELECT org_id, schema_version FROM otel_meta LIMIT 1`).Scan(&gotOrgID, &gotVer)
 	if err == nil {
 		if gotOrgID != expectedOrgID {
-			return ErrOrgMismatch
+			return 0, ErrOrgMismatch
 		}
-		return nil
+		return gotVer, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		// Missing otel_meta table or unreadable file on an existing DB is treated as mismatch/corrupt.
-		return fmt.Errorf("verify otel_meta: %w", ErrOrgMismatch)
+		return 0, fmt.Errorf("verify otel_meta: %w", ErrOrgMismatch)
 	}
 	if !allowInsert {
-		return ErrOrgMismatch
+		return 0, ErrOrgMismatch
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO otel_meta(org_id, schema_version, created_at) VALUES (?, ?, ?)`,
 		expectedOrgID, schemaVersion, now.Unix()); err != nil {
-		return fmt.Errorf("write otel_meta: %w", err)
+		return 0, fmt.Errorf("write otel_meta: %w", err)
 	}
-	return nil
+	return schemaVersion, nil
 }
 
 func initTracesSchema(ctx context.Context, db *sql.DB) error {
@@ -731,12 +857,13 @@ CREATE TABLE IF NOT EXISTS trace_spans (
 
 CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_start
 	ON trace_spans(trace_id, start_ns ASC);
-CREATE INDEX IF NOT EXISTS idx_trace_spans_svc_time
-	ON trace_spans(service_id, environment_id, start_ns DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_svc_env_time_row
+	ON trace_spans(service_id, environment_id, start_ns DESC, trace_row_id);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_row_id
 	ON trace_spans(trace_row_id);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_start
 	ON trace_spans(start_ns);
+DROP INDEX IF EXISTS idx_trace_spans_svc_time;
 
 CREATE TABLE IF NOT EXISTS trace_usage (
 	service_id TEXT NOT NULL,
@@ -749,12 +876,47 @@ CREATE TABLE IF NOT EXISTS trace_usage (
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return err
 	}
-	// Idempotently add request_id on pre-existing per-org traces.db files.
-	if _, err := db.ExecContext(ctx, `ALTER TABLE trace_summaries ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+	// Idempotently add request_id on pre-existing per-org traces.db files without triggering an error.
+	if err := ensureTableColumn(ctx, db, "trace_summaries", "request_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_trace_summaries_request_id ON trace_summaries(request_id) WHERE request_id != ''`)
 	return err
+}
+
+// ensureServiceMapSchemaTx lazily creates service_map_1h inside tx on first cross-service
+// edge write so single-service orgs pay zero extra SQLite schema pages. Callers invoke
+// markServiceMapReady only after tx commits.
+func (h *orgHandle) ensureServiceMapSchemaTx(ctx context.Context, tx *sql.Tx) error {
+	h.dbMu.Lock()
+	ready := h.serviceMapReady
+	h.dbMu.Unlock()
+	if ready {
+		return nil
+	}
+
+	const ddl = `
+CREATE TABLE IF NOT EXISTS service_map_1h (
+	bucket_ts INTEGER NOT NULL,
+	source_service_id TEXT NOT NULL,
+	source_service_name TEXT NOT NULL DEFAULT '',
+	source_environment_id TEXT NOT NULL DEFAULT '',
+	target_service_id TEXT NOT NULL,
+	target_service_name TEXT NOT NULL DEFAULT '',
+	target_environment_id TEXT NOT NULL DEFAULT '',
+	calls INTEGER NOT NULL DEFAULT 0,
+	errors INTEGER NOT NULL DEFAULT 0,
+	duration_sum_us INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(bucket_ts, source_service_id, source_environment_id, target_service_id, target_environment_id)
+) WITHOUT ROWID;`
+	_, err := tx.ExecContext(ctx, ddl)
+	return err
+}
+
+func (h *orgHandle) markServiceMapReady() {
+	h.dbMu.Lock()
+	h.serviceMapReady = true
+	h.dbMu.Unlock()
 }
 
 // ensureErrorSchema idempotently creates the error tracking tables inside traces.db on
@@ -792,9 +954,22 @@ func (h *orgHandle) hasErrorSchema(ctx context.Context, db *sql.DB) (bool, error
 	if err != nil {
 		return false, err
 	}
-	// Ensure newer indexes/tables (e.g. error_events_1m) exist on already-initialized DBs.
-	if err := initErrorsSchema(ctx, db); err != nil {
-		return false, err
+	// Check whether all current error tables/indexes exist before attempting DDL on the writer pool
+	// (so read-only queries on tracesReadDB never fail with query_only=1).
+	var present int
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name IN ('error_events_1m', 'error_issue_buckets_1m', 'idx_error_issues_last_seen', 'idx_error_issues_status_last_seen')`).Scan(&present)
+	hasCol, colErr := tableHasColumn(ctx, db, "error_issues", "resolved_in_deployment_at")
+	if colErr != nil {
+		return false, colErr
+	}
+	if present < 4 || !hasCol {
+		wdb, err := h.getTracesDB(ctx, false, time.Now().UTC())
+		if err != nil || wdb == nil {
+			return false, err
+		}
+		if err := initErrorsSchema(ctx, wdb); err != nil {
+			return false, err
+		}
 	}
 	h.dbMu.Lock()
 	h.errorSchemaReady = true
@@ -840,6 +1015,10 @@ CREATE INDEX IF NOT EXISTS idx_error_issues_proj_env_status
 	ON error_issues(org_id, project_id, environment_id, status, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_issues_svc_env_status
 	ON error_issues(org_id, service_id, environment_id, status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_error_issues_last_seen
+	ON error_issues(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_error_issues_status_last_seen
+	ON error_issues(status, last_seen_at);
 
 CREATE TABLE IF NOT EXISTS error_buckets_1h (
 	issue_id TEXT NOT NULL REFERENCES error_issues(id) ON DELETE CASCADE,
@@ -878,13 +1057,13 @@ CREATE INDEX IF NOT EXISTS idx_error_issue_buckets_1m_org_ts
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return err
 	}
-	return ensureErrorIssueColumn(ctx, db, "resolved_in_deployment_at", "INTEGER NOT NULL DEFAULT 0")
+	return ensureTableColumn(ctx, db, "error_issues", "resolved_in_deployment_at", "INTEGER NOT NULL DEFAULT 0")
 }
 
-func ensureErrorIssueColumn(ctx context.Context, db *sql.DB, colName, colDef string) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(error_issues)`)
+func tableHasColumn(ctx context.Context, db *sql.DB, tableName, colName string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+tableName+`)`)
 	if err != nil {
-		return err
+		return false, err
 	}
 	found := false
 	for rows.Next() {
@@ -894,7 +1073,7 @@ func ensureErrorIssueColumn(ctx context.Context, db *sql.DB, colName, colDef str
 		var dflt sql.NullString
 		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
 			_ = rows.Close()
-			return err
+			return false, err
 		}
 		if name == colName {
 			found = true
@@ -903,13 +1082,18 @@ func ensureErrorIssueColumn(ctx context.Context, db *sql.DB, colName, colDef str
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
+		return false, err
 	}
 	_ = rows.Close()
-	if found {
-		return nil
+	return found, nil
+}
+
+func ensureTableColumn(ctx context.Context, db *sql.DB, tableName, colName, colDef string) error {
+	found, err := tableHasColumn(ctx, db, tableName, colName)
+	if err != nil || found {
+		return err
 	}
-	_, err = db.ExecContext(ctx, `ALTER TABLE error_issues ADD COLUMN `+colName+` `+colDef)
+	_, err = db.ExecContext(ctx, `ALTER TABLE `+tableName+` ADD COLUMN `+colName+` `+colDef)
 	return err
 }
 

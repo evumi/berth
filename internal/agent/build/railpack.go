@@ -17,13 +17,17 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
-	"github.com/railwayapp/railpack/core"
+	"github.com/moby/buildkit/solver/pb"
+	"github.com/opencontainers/go-digest"
+	railpackbk "github.com/railwayapp/railpack/buildkit"
 	"github.com/railwayapp/railpack/core/logger"
 	"github.com/railwayapp/railpack/core/mise"
 	"github.com/railwayapp/railpack/core/plan"
@@ -121,34 +125,40 @@ func railpackCacheKey(orgID, projectID string, previewEnvID string) string {
 // variable the build may see (build_env and build_secrets); Railpack records their names (not
 // values) in the plan as secrets, and the frontend mounts them from the session.
 func planRailpack(ctx context.Context, appDir, planDir string, env map[string]string, out *lineWriter) error {
-	if err := checkRailpackEnv(appDir, env); err != nil {
+	p, err := planRailpackPlan(ctx, appDir, env, out)
+	if err != nil {
 		return err
+	}
+	return writeRailpackPlan(planDir, p)
+}
+
+// planRailpackPlan runs Railpack planning in the cancellable worker and returns the validated
+// BuildPlan in memory for direct in-process LLB generation.
+func planRailpackPlan(ctx context.Context, appDir string, env map[string]string, out *lineWriter) (*plan.BuildPlan, error) {
+	if err := checkRailpackEnv(appDir, env); err != nil {
+		return nil, err
 	}
 	if err := checkRailpackSource(appDir); err != nil {
-		return err
+		return nil, err
 	}
 	if err := checkRailpackPlanningSafety(appDir, env); err != nil {
-		return err
+		return nil, err
 	}
 	if err := checkPlannerMiseCache(mise.InstallDir); err != nil {
-		return err
+		return nil, err
 	}
 	if err := runStage(ctx, out, "railpack: preparing mise "+pinnedMiseVersion, func() error {
 		return ensureMise(ctx, out)
 	}); err != nil {
-		return fmt.Errorf("railpack: %w", err)
+		return nil, fmt.Errorf("railpack: %w", err)
 	}
-	return runStageEvery(ctx, out, "generating build plan (detecting the app and resolving tool versions)", 10*time.Second, func() error {
-		type result struct {
-			res *core.BuildResult
-			err error
-		}
+	var built *plan.BuildPlan
+	err := runStageEvery(ctx, out, "generating build plan (detecting the app and resolving tool versions)", 10*time.Second, func() error {
 		res, err := generatePlan(ctx, appDir, env)
-		r := result{res: res, err: err}
-		if r.res != nil {
-			for i, m := range r.res.Logs {
+		if res != nil {
+			for i, m := range res.Logs {
 				if i == maxRailpackLogs {
-					out.Line(fmt.Sprintf("railpack: (%d more messages)", len(r.res.Logs)-i))
+					out.Line(fmt.Sprintf("railpack: (%d more messages)", len(res.Logs)-i))
 					break
 				}
 				level := ""
@@ -157,21 +167,295 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 				}
 				out.Line(fmt.Sprintf("railpack%s: %s", level, summarize(out.redact, m.Msg)))
 			}
-			if len(r.res.DetectedProviders) > 0 && r.res.DetectedProviders[0] != "" {
-				out.Line("railpack: detected " + strings.Join(r.res.DetectedProviders, ", "))
+			if len(res.DetectedProviders) > 0 && res.DetectedProviders[0] != "" {
+				out.Line("railpack: detected " + strings.Join(res.DetectedProviders, ", "))
 			}
 		}
-		if r.err != nil {
-			if ctx.Err() != nil || errors.Is(r.err, context.DeadlineExceeded) || errors.Is(r.err, context.Canceled) {
-				return r.err
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return err
 			}
-			return fmt.Errorf("railpack: plan (transient, retry): %s", summarize(out.redact, r.err.Error()))
+			return fmt.Errorf("railpack: plan (transient, retry): %s", summarize(out.redact, err.Error()))
 		}
-		if r.res == nil || !r.res.Success || r.res.Plan == nil {
+		if res == nil || !res.Success || res.Plan == nil {
 			return errors.New("railpack: could not plan the app (see build log)")
 		}
-		return writeRailpackPlan(planDir, r.res.Plan)
+		built = res.Plan
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return built, nil
+}
+
+// isRailpackInstallStep reports whether a Railpack step installs tools or dependencies (whose
+// cache should survive per-deployment metadata changes such as BERTH_DEPLOYMENT_ID and
+// BERTH_GIT_COMMIT_SHA).
+func isRailpackInstallStep(name string) bool {
+	return name == "install" || strings.HasPrefix(name, "install:") || strings.HasPrefix(name, "packages:")
+}
+
+// railpackStepSecretsHash returns the per-org HMAC-SHA256 invalidation hash for one Railpack
+// step, or "" when the step mounts no secrets. Install steps exclude per-deployment metadata
+// (BERTH_DEPLOYMENT_ID, BERTH_GIT_COMMIT_SHA) so dependency layers stay cached across deploys;
+// build steps hash the full environment. Explicit secret subsets are hashed in-process under
+// the org key, never via Railpack's unpinned alpine:latest + sha256sum fallback.
+func railpackStepSecretsHash(orgKey []byte, env map[string]string, step *plan.Step) string {
+	if len(step.Secrets) == 0 {
+		return ""
+	}
+	install := isRailpackInstallStep(step.Name)
+	if slices.Contains(step.Secrets, "*") {
+		if install {
+			return installSecretsHash(orgKey, env)
+		}
+		return secretsHash(orgKey, env)
+	}
+	subset := make(map[string]string, len(step.Secrets))
+	for _, k := range step.Secrets {
+		if install && berthcore.PerDeployVariable(k) {
+			continue
+		}
+		if v, ok := env[k]; ok {
+			subset[k] = v
+		}
+	}
+	return secretsHash(orgKey, subset)
+}
+
+type railpackLLBOpts struct {
+	Platform  string
+	OrgKey    []byte
+	Env       map[string]string
+	CacheKey  string
+	SessionID string
+	NoCache   bool
+}
+
+const railpackStepTagPrefix = "\x00berth-rp-step:"
+
+// buildRailpackLLB converts a Railpack BuildPlan directly into a BuildKit LLB definition and
+// OCI image config JSON in-process. All steps normalize to wildcard "*" before calling
+// ConvertPlanToLLB (suppressing Railpack's unpinned alpine:latest + unkeyed sha256sum path),
+// and each step's /secrets-hash mount is rewritten in the LLB DAG to its per-step keyed HMAC
+// (installSecretsHash for install steps, full secretsHash for build steps).
+func buildRailpackLLB(ctx context.Context, src *plan.BuildPlan, opts railpackLLBOpts) (*pb.Definition, []byte, error) {
+	if src == nil {
+		return nil, nil, errors.New("railpack: nil build plan")
+	}
+	plat, err := railpackbk.ParsePlatformWithDefaults(opts.Platform)
+	if err != nil {
+		return nil, nil, fmt.Errorf("railpack: platform %q: %w", opts.Platform, err)
+	}
+	defaultHash := secretsHash(opts.OrgKey, opts.Env)
+
+	// Shallow-copy the plan and deep-copy Steps/Commands so src is never mutated.
+	work := *src
+	work.Steps = make([]plan.Step, len(src.Steps))
+	stepHashes := make([]string, len(src.Steps))
+	stepIsInstall := make([]bool, len(src.Steps))
+	origNames := map[string]string{}
+	needRewrite := false
+	for i := range src.Steps {
+		st := src.Steps[i]
+		if len(st.Secrets) > 0 {
+			h := railpackStepSecretsHash(opts.OrgKey, opts.Env, &st)
+			stepHashes[i] = h
+			stepIsInstall[i] = isRailpackInstallStep(st.Name)
+			// Always normalize to "*" so railpack/buildkit never pulls alpine:latest or runs sha256sum.
+			st.Secrets = []string{"*"}
+			if h != defaultHash {
+				needRewrite = true
+				st.Commands = slices.Clone(st.Commands)
+				for j, cmd := range st.Commands {
+					if execCmd, ok := cmd.(plan.ExecCommand); ok {
+						tag := fmt.Sprintf("%s%d:%d\x00", railpackStepTagPrefix, i, j)
+						origNames[tag] = execCmd.CustomName
+						execCmd.CustomName = tag
+						st.Commands[j] = execCmd
+					}
+				}
+			}
+		}
+		work.Steps[i] = st
+	}
+
+	llbState, image, err := railpackbk.ConvertPlanToLLB(&work, railpackbk.ConvertPlanOptions{
+		BuildPlatform: plat,
+		SecretsHash:   defaultHash,
+		CacheKey:      opts.CacheKey,
+		SessionID:     opts.SessionID,
+		NoCache:       opts.NoCache,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("railpack: convert plan to LLB: %w", err)
+	}
+	def, err := llbState.Marshal(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("railpack: marshal LLB: %w", err)
+	}
+	pbDef := def.ToPB()
+	if needRewrite {
+		pbDef, err = rewriteRailpackSecretsHash(pbDef, defaultHash, stepHashes, stepIsInstall, origNames)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	imageBytes, err := json.Marshal(image)
+	if err != nil {
+		return nil, nil, fmt.Errorf("railpack: marshal image config: %w", err)
+	}
+	return pbDef, imageBytes, nil
+}
+
+// rewriteRailpackSecretsHash rewrites /secrets-hash FileOp mounts on tagged ExecOps in a
+// marshaled LLB DAG so install steps depend on their installSecretsHash while build steps keep
+// the full secretsHash, then restores original llb.customname metadata.
+func rewriteRailpackSecretsHash(
+	in *pb.Definition,
+	defaultHash string,
+	stepHashes []string,
+	stepIsInstall []bool,
+	origNames map[string]string,
+) (*pb.Definition, error) {
+	if in == nil || len(in.Def) == 0 {
+		return in, nil
+	}
+	// First pass: locate the default /secrets-hash FileOp vertex.
+	var defaultHashDgst string
+	var defaultHashOp *pb.Op
+	for _, dt := range in.Def {
+		var op pb.Op
+		if err := op.UnmarshalVT(dt); err != nil {
+			return nil, fmt.Errorf("railpack: unmarshal LLB op: %w", err)
+		}
+		if f := op.GetFile(); f != nil && len(op.Inputs) == 0 && len(f.Actions) == 1 {
+			if mk := f.Actions[0].GetMkfile(); mk != nil && mk.Path == "/secrets-hash" && string(mk.Data) == defaultHash {
+				defaultHashDgst = digest.FromBytes(dt).String()
+				defaultHashOp = op.CloneVT()
+				break
+			}
+		}
+	}
+	if defaultHashOp == nil {
+		// Nothing mounted /secrets-hash; still strip any tags from metadata.
+		out := in.CloneVT()
+		for _, meta := range out.Metadata {
+			stripStepTag(meta, origNames)
+		}
+		return out, nil
+	}
+
+	out := &pb.Definition{
+		Def:      make([][]byte, 0, len(in.Def)+4),
+		Metadata: make(map[string]*pb.OpMetadata, len(in.Metadata)+4),
+		Source:   in.Source,
+	}
+	remap := make(map[string]string, len(in.Def))
+	hashVertexByVal := map[string]string{defaultHash: defaultHashDgst}
+
+	ensureHashVertex := func(hashVal string, install bool) (string, error) {
+		if dgst, ok := hashVertexByVal[hashVal]; ok {
+			return dgst, nil
+		}
+		clone := defaultHashOp.CloneVT()
+		clone.GetFile().Actions[0].GetMkfile().Data = []byte(hashVal)
+		raw, err := clone.MarshalVT()
+		if err != nil {
+			return "", fmt.Errorf("railpack: marshal secrets hash op: %w", err)
+		}
+		dgst := digest.FromBytes(raw).String()
+		out.Def = append(out.Def, raw)
+		label := "[railpack] secrets hash"
+		if install {
+			label = "[railpack] install secrets hash"
+		}
+		out.Metadata[dgst] = &pb.OpMetadata{Description: map[string]string{"llb.customname": label}}
+		hashVertexByVal[hashVal] = dgst
+		return dgst, nil
+	}
+
+	for _, dt := range in.Def {
+		oldDgst := digest.FromBytes(dt).String()
+		var op pb.Op
+		if err := op.UnmarshalVT(dt); err != nil {
+			return nil, fmt.Errorf("railpack: unmarshal LLB op: %w", err)
+		}
+		var meta *pb.OpMetadata
+		if m, ok := in.Metadata[oldDgst]; ok && m != nil {
+			meta = m.CloneVT()
+		}
+		changed := false
+		for _, inp := range op.Inputs {
+			if mapped, ok := remap[inp.Digest]; ok && mapped != inp.Digest {
+				inp.Digest = mapped
+				changed = true
+			}
+		}
+		if stepIdx, tagged := parseStepTag(meta, origNames); tagged && stepIdx >= 0 && stepIdx < len(stepHashes) {
+			if exec := op.GetExec(); exec != nil && stepHashes[stepIdx] != "" && stepHashes[stepIdx] != defaultHash {
+				for _, mnt := range exec.Mounts {
+					if mnt.Dest == "/secrets-hash" && mnt.Input >= 0 && int(mnt.Input) < len(op.Inputs) {
+						if op.Inputs[mnt.Input].Digest == defaultHashDgst {
+							newHashDgst, err := ensureHashVertex(stepHashes[stepIdx], stepIsInstall[stepIdx])
+							if err != nil {
+								return nil, err
+							}
+							op.Inputs[mnt.Input].Digest = newHashDgst
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		newBytes := dt
+		newDgst := oldDgst
+		if changed {
+			var err error
+			newBytes, err = op.MarshalVT()
+			if err != nil {
+				return nil, fmt.Errorf("railpack: marshal LLB op: %w", err)
+			}
+			newDgst = digest.FromBytes(newBytes).String()
+			remap[oldDgst] = newDgst
+		}
+		out.Def = append(out.Def, newBytes)
+		if meta != nil {
+			out.Metadata[newDgst] = meta
+		}
+	}
+	return out, nil
+}
+
+func parseStepTag(meta *pb.OpMetadata, origNames map[string]string) (int, bool) {
+	if meta == nil || meta.Description == nil {
+		return -1, false
+	}
+	tag := meta.Description["llb.customname"]
+	if !strings.HasPrefix(tag, railpackStepTagPrefix) {
+		return -1, false
+	}
+	orig := origNames[tag]
+	if orig == "" {
+		delete(meta.Description, "llb.customname")
+	} else {
+		meta.Description["llb.customname"] = orig
+	}
+	rest := strings.TrimPrefix(tag, railpackStepTagPrefix)
+	idxStr, _, ok := strings.Cut(rest, ":")
+	if !ok {
+		return -1, false
+	}
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil {
+		return -1, false
+	}
+	return idx, true
+}
+
+func stripStepTag(meta *pb.OpMetadata, origNames map[string]string) {
+	_, _ = parseStepTag(meta, origNames)
 }
 
 // Railpack and mise messages can quote the files they read (and mise output); only a bounded
@@ -433,6 +717,64 @@ var pinnedMise = map[string]miseArtifact{
 
 var miseGate = make(chan struct{}, 1)
 
+type miseVerifyKey struct {
+	path    string
+	dev     uint64
+	ino     uint64
+	size    int64
+	mtimeNS int64
+	wantSHA string
+}
+
+var (
+	miseVerifiedMu sync.Mutex
+	miseVerified   miseVerifyKey
+	// miseHashFile hashes a file on disk; overridden in unit tests to count disk reads.
+	miseHashFile = fileSHA256
+)
+
+func verifyMiseBinary(bin, wantSHA string) error {
+	fi, err := os.Lstat(bin)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", bin)
+	}
+	var key miseVerifyKey
+	hasStat := false
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && wantSHA != "" {
+		key = miseVerifyKey{
+			path:    bin,
+			dev:     uint64(st.Dev),
+			ino:     uint64(st.Ino),
+			size:    fi.Size(),
+			mtimeNS: fi.ModTime().UnixNano(),
+			wantSHA: wantSHA,
+		}
+		hasStat = true
+		miseVerifiedMu.Lock()
+		cached := miseVerified == key
+		miseVerifiedMu.Unlock()
+		if cached {
+			return nil
+		}
+	}
+	sum, err := miseHashFile(bin)
+	if err != nil {
+		return err
+	}
+	if sum != wantSHA {
+		return fmt.Errorf("%s does not match the pinned mise checksum; remove it", bin)
+	}
+	if hasStat {
+		miseVerifiedMu.Lock()
+		miseVerified = key
+		miseVerifiedMu.Unlock()
+	}
+	return nil
+}
+
 func ensureMise(ctx context.Context, out *lineWriter) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -478,19 +820,11 @@ func ensureMise(ctx context.Context, out *lineWriter) error {
 		return err
 	}
 	bin := filepath.Join(dir, "mise-"+mise.Version)
-	if fi, err := os.Lstat(bin); err == nil {
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("%s is not a regular file", bin)
-		}
-		sum, err := fileSHA256(bin)
-		if err != nil {
-			return err
-		}
-		if sum != art.binarySHA256 {
-			return fmt.Errorf("%s does not match the pinned mise checksum; remove it", bin)
-		}
+	if err := verifyMiseBinary(bin, art.binarySHA256); err == nil {
 		out.Line("mise: using the verified cached binary")
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
 	out.Line("mise: downloading and verifying " + asset)

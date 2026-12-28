@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import type { Messages } from './zh'
-import { ApiError } from '@/lib/api'
+import { ApiError } from '@/lib/http'
 import { reloadAppOnce } from '@/lib/app-recovery'
 
 export type Lang = 'zh' | 'en' | 'ja' | 'es'
@@ -114,6 +114,17 @@ function initial(): Lang {
 let lang: Lang = typeof window === 'undefined' ? 'zh' : initial()
 let langBootError: unknown = null
 const subs = new Set<() => void>()
+const featureLoaders = new Set<(l: Lang) => Promise<unknown>>()
+
+export function getActiveLang(): Lang {
+  return lang
+}
+
+/** Registers a feature i18n loader so language switches preload active feature chunks before swapping. */
+export function registerFeatureCatalog(loader: (l: Lang) => Promise<unknown>): () => void {
+  featureLoaders.add(loader)
+  return () => featureLoaders.delete(loader)
+}
 
 function applyHtmlLang() {
   if (typeof document !== 'undefined' && document.documentElement) {
@@ -188,8 +199,9 @@ function switchTo(l: Lang) {
 export function setLang(l: Lang) {
   if (!isLang(l)) return
   wanted = l
-  if (dicts[l]) return switchTo(l)
-  loadLang(l).then(
+  const loadFeatures = () => Promise.all([...featureLoaders].map((fn) => fn(l)))
+  if (dicts[l] && featureLoaders.size === 0) return switchTo(l)
+  Promise.all([dicts[l] ? Promise.resolve(dicts[l]) : loadLang(l), loadFeatures()]).then(
     () => {
       if (wanted === l) switchTo(l)
     },

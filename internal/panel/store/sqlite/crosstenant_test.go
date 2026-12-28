@@ -427,6 +427,15 @@ func TestCrossTenant(t *testing.T) {
 			notFound(t, sb.CreateDomain(ctx, &core.Domain{ServiceID: a.service.ID, EnvironmentID: b.prod.ID, Hostname: "x1.example.com"}))
 			notFound(t, sb.CreateDomain(ctx, &core.Domain{ServiceID: b.service.ID, EnvironmentID: a.prod.ID, Hostname: "x2.example.com"}))
 		},
+		"Domain": func(t *testing.T) {
+			_, err := sb.Domain(ctx, a.domain.ID)
+			notFound(t, err)
+			d, err := sb.Domain(ctx, b.domain.ID)
+			must(t, err)
+			if d.ID != b.domain.ID {
+				t.Fatalf("got %q, want %q", d.ID, b.domain.ID)
+			}
+		},
 		"Domains": func(t *testing.T) {
 			l, err := sb.Domains(ctx, a.service.ID, "")
 			must(t, err)
@@ -520,6 +529,25 @@ func TestCrossTenant(t *testing.T) {
 		},
 		"ProjectLiveDeployments": func(t *testing.T) {
 			projectList(t, sb.ProjectLiveDeployments, a.project.ID, b.project.ID, noA)
+		},
+		"OrgLatestDeployments": func(t *testing.T) {
+			l, err := sb.OrgLatestDeployments(ctx)
+			must(t, err)
+			noA(t, l)
+		},
+		"OrgLiveDeployments": func(t *testing.T) {
+			l, err := sb.OrgLiveDeployments(ctx)
+			must(t, err)
+			noA(t, l)
+		},
+		"AllProjectMemberships": func(t *testing.T) {
+			ms, err := sb.AllProjectMemberships(ctx)
+			must(t, err)
+			for _, m := range ms {
+				if m.OrgID == a.org.ID || m.ProjectID == a.project.ID {
+					t.Fatalf("org B saw org A project membership: %+v", m)
+				}
+			}
 		},
 		"ProjectServiceInstances": func(t *testing.T) {
 			projectList(t, sb.ProjectServiceInstances, a.project.ID, b.project.ID, noA)

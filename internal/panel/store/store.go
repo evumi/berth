@@ -60,6 +60,7 @@ type SystemStore interface {
 	// CreateOrg creates the org, its owner membership and its data key in one transaction.
 	CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error
 	OrgsForUser(ctx context.Context, userID string) ([]core.Org, []core.Membership, error)
+	UserProjectMembershipsAll(ctx context.Context, userID string) ([]core.ProjectMembership, error)
 	Membership(ctx context.Context, orgID, userID string) (*core.Membership, error)
 	OrgKey(ctx context.Context, orgID string) (*core.OrgKey, error)
 
@@ -121,6 +122,8 @@ type SystemStore interface {
 	// platform base domain; tenant custom domains always get their own cert.
 	UpsertCertificate(ctx context.Context, c *core.Certificate) error
 	Certificates(ctx context.Context) ([]core.Certificate, error)
+	// CertificatesMeta lists certificate metadata and public PEM without encrypted private key blobs.
+	CertificatesMeta(ctx context.Context) ([]core.Certificate, error)
 	PutACMEToken(ctx context.Context, token, keyAuth string, expires time.Time) error
 	ACMEToken(ctx context.Context, token string, now time.Time) (string, error)
 
@@ -471,6 +474,7 @@ type OrgStore interface {
 
 	// Per-project memberships (project_memberships).
 	ProjectMembers(ctx context.Context, projectID string) ([]core.ProjectMembership, []core.User, error)
+	AllProjectMemberships(ctx context.Context) ([]core.ProjectMembership, error)
 	UserProjectMemberships(ctx context.Context, userID string) ([]core.ProjectMembership, error)
 	ProjectMembership(ctx context.Context, projectID, userID string) (*core.ProjectMembership, error)
 	PutProjectMembership(ctx context.Context, pm *core.ProjectMembership) error
@@ -563,6 +567,7 @@ type OrgStore interface {
 	DeleteOrgVariable(ctx context.Context, id string) error
 
 	CreateDomain(ctx context.Context, d *core.Domain) error
+	Domain(ctx context.Context, id string) (*core.Domain, error)
 	// Domains lists this org's domains; empty serviceID or environmentID matches all in the org.
 	Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error)
 	// ProjectDomains is Domains(service, "") of every service of the project, in Domains' order
@@ -599,6 +604,10 @@ type OrgStore interface {
 	// every pair that has one: one read for a project listing instead of one per pair.
 	ProjectLatestDeployments(ctx context.Context, projectID string) ([]core.Deployment, error)
 	ProjectLiveDeployments(ctx context.Context, projectID string) ([]core.Deployment, error)
+	// OrgLatestDeployments and OrgLiveDeployments return the newest / live deployment per
+	// (service, environment) across the org in one query.
+	OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error)
+	OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error)
 	AddDeployEvent(ctx context.Context, e *core.DeployEvent) error
 	DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error)
 	// AppendBuildLog and AddDeployEvent write nothing (and no error) once the deployment's logs

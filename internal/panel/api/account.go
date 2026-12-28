@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/core"
+	ff "github.com/evumi/berth/internal/flags"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
@@ -322,13 +323,18 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 	}
 	b := auth.BearerFrom(r.Context())
 	platformAdmin := s.isPlatformAdmin(r.Context(), u.ID)
+	allPMs, _ := s.d.Store.System().UserProjectMembershipsAll(r.Context(), u.ID)
+	pmsByOrg := make(map[string][]core.ProjectMembership, len(orgs))
+	for _, pm := range allPMs {
+		pmsByOrg[pm.OrgID] = append(pmsByOrg[pm.OrgID], pm)
+	}
 	out := make([]orgRole, 0, len(orgs))
 	for i := range orgs {
 		if b != nil && !b.HasOrg(orgs[i].ID) {
 			continue
 		}
 		var proles map[string]core.Role
-		if pms, err := s.d.Store.Org(orgs[i].ID).UserProjectMemberships(r.Context(), u.ID); err == nil && len(pms) > 0 {
+		if pms := pmsByOrg[orgs[i].ID]; len(pms) > 0 {
 			proles = make(map[string]core.Role, len(pms))
 			for _, pm := range pms {
 				proles[pm.ProjectID] = pm.Role
@@ -355,7 +361,14 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 		}
 		var orgFlags []string
 		if s.d.PlatformFlags != nil {
-			if _, enabled, ferr := s.d.PlatformFlags.Effective(r.Context(), orgs[i].ID, platformAdmin); ferr == nil {
+			type effectiveWithAttrs interface {
+				EffectiveWithAttrs(ctx context.Context, orgID string, isInternal bool, attrs map[string]string) (map[string]ff.Result, []string, error)
+			}
+			if fa, ok := s.d.PlatformFlags.(effectiveWithAttrs); ok {
+				if _, enabled, ferr := fa.EffectiveWithAttrs(r.Context(), orgs[i].ID, platformAdmin, map[string]string{"org_slug": orgs[i].Slug}); ferr == nil {
+					orgFlags = enabled
+				}
+			} else if _, enabled, ferr := s.d.PlatformFlags.Effective(r.Context(), orgs[i].ID, platformAdmin); ferr == nil {
 				orgFlags = enabled
 			}
 		}
@@ -429,12 +442,8 @@ func (s *server) isPlatformAdmin(ctx context.Context, userID string) bool {
 	if b := auth.BearerFrom(ctx); b != nil && b.IsMachine() {
 		return false
 	}
-	f, ok := s.d.Store.System().(firstOrgFinder)
+	id, ok := s.cachedFirstOrgID(ctx)
 	if !ok {
-		return false
-	}
-	id, err := f.FirstOrgID(ctx)
-	if err != nil {
 		return false
 	}
 	m, err := s.d.Store.System().Membership(ctx, id, userID)

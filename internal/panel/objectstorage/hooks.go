@@ -11,7 +11,7 @@ import (
 // PublicBucket is the anonymous read gateway's authorization check. A domain alone never
 // grants access after storage is disabled or its bucket's environment has been removed.
 func (m *Manager) PublicBucket(ctx context.Context, org, project, name string) (bool, error) {
-	unlock := m.lock(org, project)
+	unlock := m.rlock(org, project)
 	defer unlock()
 	os := m.Store.Org(org)
 	p, err := os.Project(ctx, project)

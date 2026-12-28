@@ -81,6 +81,11 @@ type Manager struct {
 	sentryRateMu   sync.Mutex
 	sentryProjRate map[int64]svcRateWindow
 
+	// Org-scoped immutable metadata caches for OTel batch ingestion (60s TTL, bounded).
+	metaMu       sync.RWMutex
+	svcProjCache map[orgSvcCacheKey]cachedProjectID
+	depMetaCache map[orgDepCacheKey]cachedDepMeta
+
 	wake    chan struct{}
 	pruneCh chan *orgPruneReq
 }
@@ -115,6 +120,8 @@ func New(cfg Config) *Manager {
 		dynPolicy:     map[string]dynamicOverride{},
 		errGroupCache: map[string]errorGroupEntry{},
 		errGroupRate:  map[string]svcRateWindow{},
+		svcProjCache:  map[orgSvcCacheKey]cachedProjectID{},
+		depMetaCache:  map[orgDepCacheKey]cachedDepMeta{},
 		wake:          make(chan struct{}, 1),
 		pruneCh:       make(chan *orgPruneReq, 32),
 	}

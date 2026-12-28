@@ -147,6 +147,105 @@ function diffsWithoutShiki(): Plugin {
 // (src/i18n/zh.ts, ...) takes its own from it. As one module that file would sit in a chunk every
 // catalog loads, all four languages of it; a copy per catalog (including transitive imports
 // within src/i18n/) is tree-shaken to what that catalog uses.
+// Standalone 4-language feature i18n modules keep zh/en/ja/es side-by-side for parity tests and
+// dev ergonomics, but in client production builds each route would otherwise bundle 3 unused
+// languages. Transform them into tiny per-locale loaders that fetch only the active language chunk.
+interface FeatureI18nSpec {
+  hook: string
+  vars: Record<'zh' | 'en' | 'ja' | 'es', string>
+  pureHelper?: string
+}
+
+const FEATURE_I18N: Record<string, FeatureI18nSpec> = {
+  'otel.ts': { hook: 'useOTelText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'sandboxes.ts': { hook: 'useSandboxText', vars: { zh: 'sandboxesZh', en: 'sandboxesEn', ja: 'sandboxesJa', es: 'sandboxesEs' } },
+  'cloud-compute.ts': { hook: 'useCloudComputeText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'telemetry.ts': { hook: 'useTelemetryText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'benchmark.ts': { hook: 'useBenchmarkText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'feature-flags.ts': { hook: 'useFeatureFlagsText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'landing.ts': { hook: 'useLandingText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'release.ts': { hook: 'useReleaseText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'project-canvas.ts': { hook: 'useProjectCanvasText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'ingress.ts': { hook: 'useIngressText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'security.ts': { hook: 'useSecurityText', vars: { zh: 'securityZh', en: 'securityEn', ja: 'securityJa', es: 'securityEs' } },
+  'cli-auth.ts': { hook: 'useCliAuthText', vars: { zh: 'cliAuthZh', en: 'cliAuthEn', ja: 'cliAuthJa', es: 'cliAuthEs' }, pureHelper: 'scope' },
+  'accounts.ts': { hook: 'useAccountText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'edge-overview.ts': { hook: 'useEdgeOverviewText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'geo.ts': { hook: 'useGeoText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'status-pages.ts': { hook: 'useStatusPageText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+  'transfer.ts': { hook: 'useTransferText', vars: { zh: 'zh', en: 'en', ja: 'ja', es: 'es' } },
+}
+
+export function splitFeatureI18n(): Plugin {
+  const featureBaseRe = /\/src\/i18n\/([^/?]+)$/
+  const featureQueryRe = /^(.+\/src\/i18n\/([^/?]+))\?feature-lang=(zh|en|ja|es)$/
+  const tailExportRe = /^export\s+(?:(?:const\s+(?:otelStrings|cloudComputeText|telemetryText|benchmarkText|featureFlagsText|projectCanvasMessages|ingressText|accountText|edgeOverviewText|geoText|statusPageText|transferText|use[A-Z]\w*)|function\s+use[A-Z]\w*)\b|\{)/m
+  return {
+    name: 'berth:split-feature-i18n',
+    apply: 'build',
+    enforce: 'pre',
+    resolveId(source) {
+      const m = featureQueryRe.exec(source.replace(/\\/g, '/'))
+      if (m && FEATURE_I18N[m[2]!]) return source
+      return null
+    },
+    load(id) {
+      const norm = id.replace(/\\/g, '/')
+      const m = featureQueryRe.exec(norm)
+      if (!m) return null
+      const [, filePath, fileName, lang] = m
+      const spec = FEATURE_I18N[fileName!]
+      if (!spec) return null
+      let src = readFileSync(filePath!, 'utf8')
+      // Drop the bottom map/hook exports so only the active language object is reachable.
+      const tailMatch = tailExportRe.exec(src)
+      if (tailMatch && tailMatch.index !== undefined) {
+        src = src.slice(0, tailMatch.index)
+      }
+      // Remove `export ` from the four locale constants so unused locales tree-shake cleanly.
+      for (const v of Object.values(spec.vars)) {
+        src = src.replace(new RegExp(`^export\\s+const\\s+${v}\\b`, 'm'), `const ${v}`)
+      }
+      if (spec.pureHelper) {
+        src = src.replace(new RegExp(`(?<!function\\s+)(?<!const\\s+)\\b${spec.pureHelper}\\(`, 'g'), `/*#__PURE__*/ ${spec.pureHelper}(`)
+      }
+      // Drop unused runtime imports from '.' so the locale data chunk has zero runtime deps.
+      src = src.replace(/^import\s+\{[^}]*\}\s+from\s+['"]\.['"];?\s*$/gm, '')
+      return `${src}\nexport default ${spec.vars[lang as 'zh' | 'en' | 'ja' | 'es']};\n`
+    },
+    transform(_code, id, options) {
+      if (options?.ssr || this.environment?.name === 'ssr') return null
+      const norm = id.replace(/\\/g, '/')
+      if (norm.includes('?')) return null
+      const m = featureBaseRe.exec(norm)
+      if (!m) return null
+      const spec = FEATURE_I18N[m[1]!]
+      if (!spec) return null
+      const qPath = JSON.stringify(norm)
+      return {
+        code: `
+import { getActiveLang, registerFeatureCatalog, useLang } from '@/i18n'
+const loaders = {
+  zh: () => import(${qPath.slice(0, -1)}?feature-lang=zh").then((m) => m.default),
+  en: () => import(${qPath.slice(0, -1)}?feature-lang=en").then((m) => m.default),
+  ja: () => import(${qPath.slice(0, -1)}?feature-lang=ja").then((m) => m.default),
+  es: () => import(${qPath.slice(0, -1)}?feature-lang=es").then((m) => m.default),
+}
+const cache: Record<string, any> = {}
+const ensure = async (l: 'zh' | 'en' | 'ja' | 'es') => (cache[l] ??= await loaders[l]())
+registerFeatureCatalog(ensure)
+await ensure(getActiveLang())
+export function ${spec.hook}() {
+  const l = useLang()
+  return cache[l] ?? cache[getActiveLang()] ?? Object.values(cache)[0]
+}
+`,
+        map: null,
+      }
+    },
+  }
+}
+
 export function textsPerCatalog(): Plugin {
   const catalogEntry = /\/src\/i18n\/(zh|en|ja|es)\.ts$/
   const catalogModule = /\/src\/i18n\/.+\?catalog=(zh|en|ja|es)$/
@@ -216,13 +315,21 @@ export default defineConfig({
   build: {
     // The panel's CSP has no data: fonts (font-src 'self'); ship fonts as files, however small.
     assetsInlineLimit: (file) => (/\.(woff2?|ttf|otf)$/.test(file) ? false : undefined),
-    // Keep Lucide icons in one shared chunk instead of ~100 tiny per-icon files so route switches
-    // do not fan out dozens of tiny module fetches over high-RTT links.
+    // Isolate React and root-shell UI from Lucide icons so the first load never downloads
+    // ~180 Lucide icons or Radix overlays, while keeping route switches to one icon chunk.
     rolldownOptions: {
       output: {
         codeSplitting: {
+          includeDependenciesRecursively: false,
           groups: [
+            { name: 'react', test: /node_modules[\\/](?:react|react-dom|scheduler|use-sync-external-store)[\\/]/, priority: 30 },
+            {
+              name: 'root-ui',
+              test: /src[\\/](?:components[\\/](?:error-state|logo|page-skeleton|loading|loading-skeleton|settings-skeleton|route-defaults|prefs-toggles|hero-layout|auth-skeleton|server-warnings|app-recovery|landing[\\/]skeleton|ui[\\/](?:skeleton|toaster|button))|lib[\\/](?:http|theme|sidebar|csp|input-modality|app-recovery|utils|lang-boot|route-sections))\.(?:ts|tsx)$/,
+              priority: 25,
+            },
             { name: 'icons', test: /node_modules[\\/]lucide-react[\\/]/, priority: 20 },
+            { name: 'route-tree', test: /src[\\/]routes[\\/][^?]+\.tsx$/, priority: 10 },
           ],
         },
       },
@@ -234,6 +341,7 @@ export default defineConfig({
     formatterAssetsPlugin(),
     diffsStyleNonce(),
     diffsWithoutShiki(),
+    splitFeatureI18n(),
     textsPerCatalog(),
     tanstackStart({
       spa: { enabled: true },

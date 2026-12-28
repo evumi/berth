@@ -9,8 +9,10 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // MemoryFile is a relative path and its already-decoded contents.
@@ -84,14 +86,19 @@ func (in *packInputs) pack(destPath string, opts PackOptions) (*PackResult, erro
 		return nil, err
 	}
 	defer pw.cleanupOnErr()
-	for _, file := range files {
-		r, err := file.open()
+
+	if len(files) == 1 {
+		r, err := files[0].open()
 		if err != nil {
-			return nil, fmt.Errorf("staticbundle: open %q: %w", file.name, err)
+			return nil, fmt.Errorf("staticbundle: open %q: %w", files[0].name, err)
 		}
-		err = pw.addFile(file.name, r, file.size)
+		err = pw.addFile(files[0].name, r, files[0].size)
 		r.Close()
 		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := packFilesParallel(pw, files); err != nil {
 			return nil, err
 		}
 	}
@@ -101,6 +108,141 @@ func (in *packInputs) pack(destPath string, opts PackOptions) (*PackResult, erro
 	}
 	result.StrippedRoot, result.PromotedHTML = root, promoted
 	return result, nil
+}
+
+// packFilesParallel reads, hashes, and compresses sorted packSources across a
+// GOMAXPROCS worker pool while feeding results into pw in exact sorted order.
+func packFilesParallel(pw *packWriter, files []packSource) error {
+	workers := min(max(runtime.GOMAXPROCS(0), 1), len(files))
+	window := min(workers*2, len(files))
+	tokens := make(chan struct{}, window)
+	ring := make([]chan preparedFile, window)
+	for i := range window {
+		tokens <- struct{}{}
+		ring[i] = make(chan preparedFile, 1)
+	}
+	type job struct {
+		idx  int
+		slot int
+	}
+	jobs := make(chan job, window)
+	cancel := make(chan struct{})
+	var cancelOnce sync.Once
+	doCancel := func() { cancelOnce.Do(func() { close(cancel) }) }
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				select {
+				case <-cancel:
+					ring[j.slot] <- preparedFile{}
+					continue
+				default:
+				}
+				f := files[j.idx]
+				pf := prepareSource(f)
+				ring[j.slot] <- pf
+			}
+		}()
+	}
+
+	// Producer feeds bounded in-flight jobs.
+	go func() {
+		defer close(jobs)
+		for i := range files {
+			select {
+			case <-cancel:
+				return
+			case <-tokens:
+			}
+			select {
+			case <-cancel:
+				tokens <- struct{}{}
+				return
+			default:
+			}
+			jobs <- job{idx: i, slot: i % window}
+		}
+	}()
+
+	var firstErr error
+	for i := range files {
+		pf := <-ring[i%window]
+		if firstErr == nil {
+			if pf.err != nil {
+				firstErr = pf.err
+				doCancel()
+			} else if err := pw.addPrepared(pf); err != nil {
+				firstErr = err
+				doCancel()
+			}
+		}
+		if firstErr != nil {
+			// Stop waiting for subsequent slots once we cancel; drain happens below.
+			doCancel()
+			// Break only after releasing token so producer cannot block.
+			tokens <- struct{}{}
+			break
+		}
+		tokens <- struct{}{}
+	}
+
+	// Wait for producer (which closes jobs) and all workers to finish cleanly.
+	// Drain any remaining ring messages while workers wind down.
+	doneDrain := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneDrain)
+	}()
+	for {
+		select {
+		case <-doneDrain:
+			return firstErr
+		default:
+			drained := false
+			for i := range ring {
+				select {
+				case <-ring[i]:
+					select {
+					case tokens <- struct{}{}:
+					default:
+					}
+					drained = true
+				default:
+				}
+			}
+			if !drained {
+				runtime.Gosched()
+			}
+		}
+	}
+}
+
+func prepareSource(f packSource) preparedFile {
+	clean, err := CleanPath(f.name)
+	if err != nil {
+		return preparedFile{name: f.name, err: fmt.Errorf("staticbundle: %w", err)}
+	}
+	if f.size < 0 || f.size > MaxFileBytes {
+		return preparedFile{name: clean, err: fmt.Errorf("staticbundle: file %q exceeds maximum file size of %d MiB", clean, MaxFileBytes>>20)}
+	}
+	r, err := f.open()
+	if err != nil {
+		return preparedFile{name: clean, err: fmt.Errorf("staticbundle: open %q: %w", clean, err)}
+	}
+	limit := int64(MaxFileBytes)
+	if clean == RedirectsFile || clean == HeadersFile {
+		limit = MaxRuleFileBytes
+	}
+	data, err := readBounded(r, limit, clean)
+	r.Close()
+	if err != nil {
+		return preparedFile{name: clean, err: err}
+	}
+	return prepareFileBytes(clean, data)
 }
 
 func checkDirectory(name string) error {

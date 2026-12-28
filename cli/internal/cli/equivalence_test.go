@@ -24,7 +24,7 @@ func TestFlagsAndArgsBuildTheSameRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	built := 0
-	for _, s := range specs {
+	for _, s := range getSpecs() {
 		for _, withData := range []bool{false, true} {
 			var flags []string
 			args := catalog.Args{}

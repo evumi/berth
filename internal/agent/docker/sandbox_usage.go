@@ -2,13 +2,11 @@ package docker
 
 import (
 	"context"
-	"encoding/json"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -117,13 +115,23 @@ func (r *Runtime) recordSandboxCPU(containerID string, cur cpuSample, updateBase
 func (r *Runtime) oneSandboxStat(ctx context.Context, containerID, sandboxID string, updateBaseline bool) *agentpb.SandboxStats {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if sample, ok := r.readCgroupStatsFast(sctx, containerID); ok {
+		cur := cpuSample{total: sample.cpuNS, at: sample.at}
+		return &agentpb.SandboxStats{
+			SandboxId:  sandboxID,
+			CpuMilli:   r.recordSandboxCPU(containerID, cur, updateBaseline),
+			MemoryMb:   int32(sample.memBytes >> 20),
+			NetRxBytes: sample.netRx,
+			NetTxBytes: sample.netTx,
+		}
+	}
 	res, err := r.cli.ContainerStats(sctx, containerID, client.ContainerStatsOptions{})
 	if err != nil {
 		return nil
 	}
 	defer res.Body.Close()
-	var s container.StatsResponse
-	if err := json.NewDecoder(res.Body).Decode(&s); err != nil {
+	s, err := decodeSlimStats(res.Body)
+	if err != nil {
 		return nil
 	}
 	out := &agentpb.SandboxStats{SandboxId: sandboxID}
@@ -133,7 +141,7 @@ func (r *Runtime) oneSandboxStat(ctx context.Context, containerID, sandboxID str
 	}
 	cur := cpuSample{total: s.CPUStats.CPUUsage.TotalUsage, at: at}
 	out.CpuMilli = r.recordSandboxCPU(containerID, cur, updateBaseline)
-	out.MemoryMb = int32(usedMemory(&s) >> 20)
+	out.MemoryMb = int32(slimUsedMemory(s.MemoryStats.Usage, s.MemoryStats.Stats.InactiveFile, s.MemoryStats.Stats.TotalInactiveFile) >> 20)
 	for _, n := range s.Networks {
 		out.NetRxBytes += int64(n.RxBytes)
 		out.NetTxBytes += int64(n.TxBytes)

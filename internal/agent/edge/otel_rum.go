@@ -2,11 +2,11 @@ package edge
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	randv2 "math/rand/v2"
 	"mime"
 	"net/http"
 	"slices"
@@ -35,6 +35,10 @@ const (
 	edgeSpanHostReqPerSec      = 20.0      // per-host edge span emission rate limit
 	edgeSpanHostBurst          = 40
 	maxEdgeSpanHostBuckets     = 1024
+	edgeSpanBatchSize          = 128
+	edgeSpanFlushInterval      = 150 * time.Millisecond
+	edgeSpanMaxQueue           = 1024
+	edgeSpanMaxQueuePerHost    = 256
 	rumIPReqPerSec             = 0.5 // 30 req/min per (host, clientIP)
 	rumIPBurst                 = 10
 	rumHostReqPerSec           = 5.0 // 300 req/min per host
@@ -68,6 +72,22 @@ type OTelEdgeSpanStats struct {
 	DroppedInFlight  uint64
 }
 
+type edgeSpanEntry struct {
+	tracer       OTelEdgeTracer
+	profile      *core.OTelRUMProfile
+	host         string
+	rid          string
+	berthID      string
+	traceID      string
+	spanID       string
+	parentSpanID string
+	method       string
+	path         string
+	status       int
+	startNS      int64
+	endNS        int64
+}
+
 type otelRUMState struct {
 	now                     func() time.Time
 	mu                      sync.Mutex
@@ -83,6 +103,18 @@ type otelRUMState struct {
 	edgeSpanEmitted         uint64
 	edgeSpanDroppedRate     uint64
 	edgeSpanDroppedInFlight uint64
+
+	// Bounded micro-batch ring for Berth Edge root spans: flushes every 150ms or 128 spans.
+	edgeRing          [edgeSpanMaxQueue]edgeSpanEntry
+	edgeHead          int
+	edgeCount         int
+	edgeHostQueued    map[string]int
+	edgeFlushCh       chan struct{}
+	edgeStopCh        chan struct{}
+	edgeDoneCh        chan struct{}
+	edgeWorkerRunning bool
+	edgeClosed        bool
+	closeOnce         sync.Once
 }
 
 func newOTelRUMState(now func() time.Time) *otelRUMState {
@@ -96,6 +128,228 @@ func newOTelRUMState(now func() time.Time) *otelRUMState {
 		ipByHost:       map[string]map[string]*rumBucket{},
 		edgeHostFlight: map[string]int{},
 		edgeHostLimit:  map[string]*rumBucket{},
+		edgeHostQueued: map[string]int{},
+		edgeFlushCh:    make(chan struct{}, 1),
+	}
+}
+
+func (st *otelRUMState) enqueueEdgeSpan(entry edgeSpanEntry) bool {
+	now := st.now()
+	st.mu.Lock()
+	if st.edgeClosed {
+		st.mu.Unlock()
+		return false
+	}
+	if st.edgeCount >= edgeSpanMaxQueue || st.edgeHostQueued[entry.host] >= edgeSpanMaxQueuePerHost {
+		st.edgeSpanDroppedInFlight++
+		st.mu.Unlock()
+		return false
+	}
+	hb := st.edgeHostLimit[entry.host]
+	if hb == nil {
+		if len(st.edgeHostLimit) >= maxEdgeSpanHostBuckets {
+			st.sweepIdleLocked(now, entry.host)
+		}
+		if len(st.edgeHostLimit) >= maxEdgeSpanHostBuckets {
+			evictOldestIP(st.edgeHostLimit)
+		}
+		hb = &rumBucket{lim: rate.NewLimiter(rate.Limit(edgeSpanHostReqPerSec), edgeSpanHostBurst)}
+		st.edgeHostLimit[entry.host] = hb
+	}
+	hb.lastSeen = now
+	if !hb.lim.AllowN(now, 1) {
+		st.edgeSpanDroppedRate++
+		st.mu.Unlock()
+		return false
+	}
+
+	tail := (st.edgeHead + st.edgeCount) % edgeSpanMaxQueue
+	st.edgeRing[tail] = entry
+	st.edgeCount++
+	st.edgeHostQueued[entry.host]++
+	st.edgeSpanEmitted++
+	shouldFlush := st.edgeCount >= edgeSpanBatchSize
+	if !st.edgeWorkerRunning {
+		st.edgeWorkerRunning = true
+		st.edgeStopCh = make(chan struct{})
+		st.edgeDoneCh = make(chan struct{})
+		go st.runEdgeSpanFlusher(st.edgeStopCh, st.edgeDoneCh)
+	}
+	st.mu.Unlock()
+	if shouldFlush {
+		select {
+		case st.edgeFlushCh <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (st *otelRUMState) drainEdgeSpans(maxN int) []edgeSpanEntry {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.edgeCount == 0 {
+		return nil
+	}
+	n := min(st.edgeCount, maxN)
+	batch := make([]edgeSpanEntry, n)
+	for i := range n {
+		idx := (st.edgeHead + i) % edgeSpanMaxQueue
+		batch[i] = st.edgeRing[idx]
+		st.edgeRing[idx] = edgeSpanEntry{}
+		h := batch[i].host
+		if st.edgeHostQueued[h] <= 1 {
+			delete(st.edgeHostQueued, h)
+		} else {
+			st.edgeHostQueued[h]--
+		}
+	}
+	st.edgeHead = (st.edgeHead + n) % edgeSpanMaxQueue
+	st.edgeCount -= n
+	return batch
+}
+
+const edgeSpanShutdownTimeout = 5 * time.Second
+
+func (st *otelRUMState) runEdgeSpanFlusher(stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
+	timer := time.NewTimer(edgeSpanFlushInterval)
+	defer timer.Stop()
+	idleTicks := 0
+	for {
+		select {
+		case <-stopCh:
+			drainCtx, cancel := context.WithTimeout(context.Background(), edgeSpanShutdownTimeout)
+			defer cancel()
+			for drainCtx.Err() == nil {
+				batch := st.drainEdgeSpans(edgeSpanBatchSize)
+				if len(batch) == 0 {
+					return
+				}
+				flushEdgeSpanBatch(drainCtx, batch)
+			}
+			return
+		case <-st.edgeFlushCh:
+			idleTicks = 0
+			for {
+				batch := st.drainEdgeSpans(edgeSpanBatchSize)
+				if len(batch) == 0 {
+					break
+				}
+				flushEdgeSpanBatch(context.Background(), batch)
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(edgeSpanFlushInterval)
+		case <-timer.C:
+			batch := st.drainEdgeSpans(edgeSpanBatchSize)
+			if len(batch) > 0 {
+				idleTicks = 0
+				flushEdgeSpanBatch(context.Background(), batch)
+				for {
+					more := st.drainEdgeSpans(edgeSpanBatchSize)
+					if len(more) == 0 {
+						break
+					}
+					flushEdgeSpanBatch(context.Background(), more)
+				}
+				timer.Reset(edgeSpanFlushInterval)
+				continue
+			}
+			idleTicks++
+			if idleTicks >= 2 {
+				st.mu.Lock()
+				if st.edgeCount == 0 {
+					st.edgeWorkerRunning = false
+					st.mu.Unlock()
+					return
+				}
+				st.mu.Unlock()
+				idleTicks = 0
+			}
+			timer.Reset(edgeSpanFlushInterval)
+		}
+	}
+}
+
+func (st *otelRUMState) close() {
+	if st == nil {
+		return
+	}
+	st.closeOnce.Do(func() {
+		st.mu.Lock()
+		st.edgeClosed = true
+		stopCh := st.edgeStopCh
+		doneCh := st.edgeDoneCh
+		running := st.edgeWorkerRunning
+		st.mu.Unlock()
+		if running && stopCh != nil {
+			close(stopCh)
+			if doneCh != nil {
+				t := time.NewTimer(edgeSpanShutdownTimeout)
+				defer t.Stop()
+				select {
+				case <-doneCh:
+				case <-t.C:
+				}
+			}
+		}
+	})
+}
+
+func flushEdgeSpanBatch(parentCtx context.Context, entries []edgeSpanEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	type groupKey struct {
+		tracer   OTelEdgeTracer
+		orgID    string
+		projID   string
+		envID    string
+		svcID    string
+		deployID string
+		svcName  string
+	}
+	var order []groupKey
+	groups := make(map[groupKey][]edgeSpanEntry, 4)
+	for _, e := range entries {
+		if e.tracer == nil || e.profile == nil {
+			continue
+		}
+		k := groupKey{
+			tracer:   e.tracer,
+			orgID:    e.profile.OrgID,
+			projID:   e.profile.ProjectID,
+			envID:    e.profile.EnvironmentID,
+			svcID:    e.profile.ServiceID,
+			deployID: e.profile.DeploymentID,
+			svcName:  e.profile.ServiceName,
+		}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], e)
+	}
+	for _, k := range order {
+		if parentCtx.Err() != nil {
+			return
+		}
+		grp := groups[k]
+		body := buildEdgeSpanBatchOTLPJSON(grp[0].profile.ServiceName, grp)
+		if len(body) == 0 {
+			continue
+		}
+		rid, berthID := "", ""
+		if len(grp) == 1 {
+			rid, berthID = grp[0].rid, grp[0].berthID
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+		_ = grp[0].tracer.IngestEdgeSpan(ctx, grp[0].profile, rid, berthID, body)
+		cancel()
 	}
 }
 
@@ -539,8 +793,19 @@ func truncateUTF8(s string, maxBytes int) string {
 }
 
 func randHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
+	var buf [16]byte
+	b := buf[:nBytes]
+	rng := ridRandPool.Get().(*randv2.ChaCha8)
+	v1 := rng.Uint64()
+	var v2 uint64
+	if nBytes > 8 {
+		v2 = rng.Uint64()
+	}
+	ridRandPool.Put(rng)
+	binary.LittleEndian.PutUint64(buf[:8], v1)
+	if nBytes > 8 {
+		binary.LittleEndian.PutUint64(buf[8:16], v2)
+	}
 	// Guarantee non-zero per W3C Trace Context spec.
 	allZero := true
 	for _, v := range b {
@@ -552,7 +817,9 @@ func randHex(nBytes int) string {
 	if allZero {
 		b[len(b)-1] = 1
 	}
-	return hex.EncodeToString(b)
+	var out [32]byte
+	hex.Encode(out[:nBytes*2], b)
+	return string(out[:nBytes*2])
 }
 
 type edgeTraceResponseWriter struct {
@@ -635,24 +902,39 @@ func (s *Server) startEdgeTrace(w http.ResponseWriter, r *http.Request, e *hostE
 		if !sampled && status < 500 {
 			return
 		}
-		release, allowed := s.rum.allowAndAcquireEdgeSpan(host)
-		if !allowed {
-			return
-		}
-		go func() {
-			defer release()
-			body := buildEdgeSpanOTLPJSON(profile.ServiceName, traceID, edgeSpanID, parentSpanID, method, path, host, status, startNS, endNS)
-			if len(body) == 0 {
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = tracer.IngestEdgeSpan(ctx, profile, rid, berthID, body)
-		}()
+		s.rum.enqueueEdgeSpan(edgeSpanEntry{
+			tracer:       tracer,
+			profile:      profile,
+			host:         host,
+			rid:          rid,
+			berthID:      berthID,
+			traceID:      traceID,
+			spanID:       edgeSpanID,
+			parentSpanID: parentSpanID,
+			method:       method,
+			path:         path,
+			status:       status,
+			startNS:      startNS,
+			endNS:        endNS,
+		})
 	}
 }
 
 func buildEdgeSpanOTLPJSON(serviceName, traceID, spanID, parentSpanID, method, path, host string, status int, startNS, endNS int64) []byte {
+	return buildEdgeSpanBatchOTLPJSON(serviceName, []edgeSpanEntry{{
+		traceID:      traceID,
+		spanID:       spanID,
+		parentSpanID: parentSpanID,
+		method:       method,
+		path:         path,
+		host:         host,
+		status:       status,
+		startNS:      startNS,
+		endNS:        endNS,
+	}})
+}
+
+func buildEdgeSpanBatchOTLPJSON(serviceName string, entries []edgeSpanEntry) []byte {
 	type anyVal struct {
 		StringValue string `json:"stringValue,omitempty"`
 		IntValue    string `json:"intValue,omitempty"`
@@ -661,27 +943,50 @@ func buildEdgeSpanOTLPJSON(serviceName, traceID, spanID, parentSpanID, method, p
 		Key   string `json:"key"`
 		Value anyVal `json:"value"`
 	}
-	statusCode := 1 // OK
-	if status >= 500 {
-		statusCode = 2 // ERROR
+	type spanStatus struct {
+		Code int `json:"code"`
 	}
-	span := map[string]any{
-		"traceId":           traceID,
-		"spanId":            spanID,
-		"name":              method + " " + path,
-		"kind":              2, // SPAN_KIND_SERVER
-		"startTimeUnixNano": strconv.FormatInt(startNS, 10),
-		"endTimeUnixNano":   strconv.FormatInt(endNS, 10),
-		"status":            map[string]any{"code": statusCode},
-		"attributes": []kv{
-			{Key: "http.request.method", Value: anyVal{StringValue: method}},
-			{Key: "url.path", Value: anyVal{StringValue: path}},
-			{Key: "server.address", Value: anyVal{StringValue: host}},
-			{Key: "http.response.status_code", Value: anyVal{IntValue: strconv.Itoa(status)}},
-		},
+	type spanDoc struct {
+		TraceID           string     `json:"traceId"`
+		SpanID            string     `json:"spanId"`
+		ParentSpanID      string     `json:"parentSpanId,omitempty"`
+		Name              string     `json:"name"`
+		Kind              int        `json:"kind"`
+		StartTimeUnixNano string     `json:"startTimeUnixNano"`
+		EndTimeUnixNano   string     `json:"endTimeUnixNano"`
+		Status            spanStatus `json:"status"`
+		Attributes        []kv       `json:"attributes"`
 	}
-	if parentSpanID != "" {
-		span["parentSpanId"] = parentSpanID
+	spans := make([]spanDoc, 0, len(entries))
+	for _, e := range entries {
+		statusCode := 1 // OK
+		if e.status >= 500 {
+			statusCode = 2 // ERROR
+		}
+		attrs := make([]kv, 0, 6)
+		attrs = append(attrs,
+			kv{Key: "http.request.method", Value: anyVal{StringValue: e.method}},
+			kv{Key: "url.path", Value: anyVal{StringValue: e.path}},
+			kv{Key: "server.address", Value: anyVal{StringValue: e.host}},
+			kv{Key: "http.response.status_code", Value: anyVal{IntValue: strconv.Itoa(e.status)}},
+		)
+		if e.rid != "" {
+			attrs = append(attrs, kv{Key: "berth.request_id", Value: anyVal{StringValue: e.rid}})
+		}
+		if e.berthID != "" {
+			attrs = append(attrs, kv{Key: "berth.id", Value: anyVal{StringValue: e.berthID}})
+		}
+		spans = append(spans, spanDoc{
+			TraceID:           e.traceID,
+			SpanID:            e.spanID,
+			ParentSpanID:      e.parentSpanID,
+			Name:              e.method + " " + e.path,
+			Kind:              2, // SPAN_KIND_SERVER
+			StartTimeUnixNano: strconv.FormatInt(e.startNS, 10),
+			EndTimeUnixNano:   strconv.FormatInt(e.endNS, 10),
+			Status:            spanStatus{Code: statusCode},
+			Attributes:        attrs,
+		})
 	}
 	payload := map[string]any{
 		"resourceSpans": []any{
@@ -694,7 +999,7 @@ func buildEdgeSpanOTLPJSON(serviceName, traceID, spanID, parentSpanID, method, p
 				"scopeSpans": []any{
 					map[string]any{
 						"scope": map[string]any{"name": "berth.edge"},
-						"spans": []any{span},
+						"spans": spans,
 					},
 				},
 			},

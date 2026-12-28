@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"io"
 	"log/slog"
 	"net/http"
@@ -58,10 +59,11 @@ type cacheEntry struct {
 	etag     string
 	lastMod  string
 
-	elem     *list.Element // in its tier's LRU
+	elem     *list.Element // in its shard's tier LRU
 	disk     bool
 	br       *brBody // compressed representation (cachebr.go); nil: not eligible
-	touchGen int64   // cacheStore.lruGen when last placed/promoted (guarded by cacheStore.mu)
+	touchGen int64   // cacheShard.lruGen when last placed/promoted (guarded by shard.mu)
+	touchSeq int64   // global monotonic sequence from cacheStore.lruSeq for cross-shard LRU eviction
 	// fixedCost caches cost() for this version of the headers.
 	fixedCost int64
 
@@ -98,49 +100,128 @@ func (e *cacheEntry) age(now time.Time) time.Duration {
 	return e.initAge + max(0, now.Sub(e.storedAt))
 }
 
-// cacheStore holds entries in a memory LRU and a disk LRU. An entry is in exactly one tier.
-// Every method is safe for concurrent use. Disk writes and file unlinks execute outside mu.
+// cloneEntry copies all immutable/metadata fields of e while reading touchSeq atomically
+// so refresh and persistMemory never race with lock-free lookup promotions.
+func cloneEntry(e *cacheEntry) cacheEntry {
+	return cacheEntry{
+		key:           e.key,
+		primary:       e.primary,
+		host:          e.host,
+		deploy:        e.deploy,
+		path:          e.path,
+		status:        e.status,
+		header:        e.header,
+		body:          e.body,
+		file:          e.file,
+		size:          e.size,
+		storedAt:      e.storedAt,
+		initAge:       e.initAge,
+		ttl:           e.ttl,
+		swr:           e.swr,
+		sie:           e.sie,
+		vary:          e.vary,
+		varyVals:      e.varyVals,
+		encoding:      e.encoding,
+		etag:          e.etag,
+		lastMod:       e.lastMod,
+		elem:          e.elem,
+		disk:          e.disk,
+		br:            e.br,
+		touchGen:      e.touchGen,
+		touchSeq:      atomic.LoadInt64(&e.touchSeq),
+		fixedCost:     e.fixedCost,
+		storage:       e.storage,
+		objLimit:      e.objLimit,
+		maxVariants:   e.maxVariants,
+		hostDiskLimit: e.hostDiskLimit,
+	}
+}
+
+const cacheShardCount = 32
+
+type cacheShard struct {
+	mu      sync.RWMutex
+	entries map[string]*cacheEntry   // by key
+	primary map[string][]*cacheEntry // variants by primary key
+	memLRU  *list.List               // front = most recently used
+	diskLRU *list.List
+	lruGen  int64
+	_       [64]byte // cache-line padding to avoid false sharing across cores
+}
+
+// cacheStore holds entries in a 32-shard memory LRU and disk LRU partitioned by FNV hash
+// of the primary key. An entry is in exactly one tier and one shard. Every method is safe
+// for concurrent use. Disk writes and file unlinks execute outside shard locks, and cross-
+// shard evictions lock at most one shard at a time so deadlocks are impossible.
 type cacheStore struct {
-	mu        sync.RWMutex
-	entries   map[string]*cacheEntry   // by key
-	primary   map[string][]*cacheEntry // variants by primary key
-	memLRU    *list.List               // front = most recently used
-	diskLRU   *list.List
-	memBytes  int64
-	diskBytes int64
+	shards [cacheShardCount]cacheShard
+
+	memBytes    atomic.Int64
+	diskBytes   atomic.Int64
 	// brBytes is the total bytes of live br copies held in RAM (both memory-tier and disk-tier).
-	brBytes int64
+	brBytes atomic.Int64
 	// memCost is what the memory tier really holds: bodies, br copies, and each entry's headers,
 	// keys and bookkeeping. Eviction goes by it: a redirect or 404 without a body costs over a
 	// kilobyte, and counting bodies alone let such entries pile up without any limit.
-	memCost int64
+	memCost     atomic.Int64
+	diskBrCost  atomic.Int64 // the part of memCost that is br copies of disk-tier entries
+	memEntries  atomic.Int64
+	diskEntries atomic.Int64
+	_           [112]byte    // isolate lruSeq on its own 128B cache line for hot read-only hits
+	lruSeq      atomic.Int64 // global monotonic sequence for cross-shard LRU victim selection
+	_           [120]byte
+
 	// transfers are the buffers of responses still being received or sent (cachewriter.go). They
 	// may take half of memLimit, and entries make room for them.
-	transfers      int64
-	diskBrCost     int64 // the part of memCost that is br copies of disk-tier entries
-	lruGen         int64 // monotonic counter for sampled LRU promotion under s.mu
-	memLimitAtomic atomic.Int64
+	transferMu      sync.Mutex
+	transfers       int64
+	transfersAtomic atomic.Int64
+
 	// storageDisk are the disk-tier bytes of storage-host entries, in all and per host: they
 	// share half of the disk tier, so a busy bucket cannot push the applications' pages out.
-	storageDisk int64
-	hostDisk    map[string]int64
-	memLimit    int64
-	diskLimit   int64
-	maxObject   int64
-	threshold   int64
-	dir         string // "" : no disk tier
-	runID       string
-	fileSeq     atomic.Uint64
-	evictions   atomic.Int64
-	log         *slog.Logger
+	storageDisk    atomic.Int64
+	storageEvictMu sync.Mutex // serializes storage-host disk budget reservation + eviction
+	diskBrMu       sync.Mutex // serializes disk-tier brotli 25% cap trim + attach
+	hostDiskMu     sync.Mutex
+	hostDisk       map[string]int64
+
+	configureMu     sync.Mutex
+	memLimitAtomic  atomic.Int64
+	diskLimitAtomic atomic.Int64
+	maxObjectAtomic atomic.Int64
+	threshold       int64
+	dir             string // "" : no disk tier
+	runID           string
+	fileSeq         atomic.Uint64
+	evictions       atomic.Int64
+	log             *slog.Logger
+}
+
+var cacheShardSeed = maphash.MakeSeed()
+
+func cacheShardIndex(primary string) int {
+	return int(maphash.String(cacheShardSeed, primary) & (cacheShardCount - 1))
 }
 
 func newCacheStore(dir string, log *slog.Logger) *cacheStore {
 	var nonce [4]byte
 	_, _ = rand.Read(nonce[:])
-	s := &cacheStore{entries: map[string]*cacheEntry{}, primary: map[string][]*cacheEntry{}, memLRU: list.New(), diskLRU: list.New(), hostDisk: map[string]int64{},
-		memLimit: cacheMemoryDefault, diskLimit: cacheDiskDefault, maxObject: cacheMaxObjectDefault, threshold: cacheMemoryThreshold, dir: dir, runID: hex.EncodeToString(nonce[:]), log: log}
+	s := &cacheStore{
+		hostDisk:  map[string]int64{},
+		threshold: cacheMemoryThreshold,
+		dir:       dir,
+		runID:     hex.EncodeToString(nonce[:]),
+		log:       log,
+	}
+	for i := range s.shards {
+		s.shards[i].entries = map[string]*cacheEntry{}
+		s.shards[i].primary = map[string][]*cacheEntry{}
+		s.shards[i].memLRU = list.New()
+		s.shards[i].diskLRU = list.New()
+	}
 	s.memLimitAtomic.Store(cacheMemoryDefault)
+	s.diskLimitAtomic.Store(cacheDiskDefault)
+	s.maxObjectAtomic.Store(cacheMaxObjectDefault)
 	return s
 }
 
@@ -148,19 +229,18 @@ func newCacheStore(dir string, log *slog.Logger) *cacheStore {
 // tier off (its entries go).
 func (s *cacheStore) configure(memLimit, diskLimit, maxObject int64) {
 	var toRemove []string
-	s.mu.Lock()
-	s.memLimit, s.diskLimit, s.maxObject = memLimit, diskLimit, maxObject
+	s.configureMu.Lock()
 	s.memLimitAtomic.Store(memLimit)
+	s.diskLimitAtomic.Store(diskLimit)
+	s.maxObjectAtomic.Store(maxObject)
+	s.configureMu.Unlock()
 	s.trimDiskBr()
-	s.evict(&toRemove)
-	s.mu.Unlock()
+	s.evictGlobal(&toRemove)
 	removeFiles(toRemove)
 }
 
 func (s *cacheStore) limits() (memLimit, diskLimit, maxObject int64) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.memLimit, s.diskLimit, s.maxObject
+	return s.memLimitAtomic.Load(), s.diskLimitAtomic.Load(), s.maxObjectAtomic.Load()
 }
 
 // cacheKey is the primary key: host, deployment, method and the canonical path?query (query
@@ -288,11 +368,13 @@ func entryEncodingWeight(req http.Header, e *cacheEntry) (q float64, exp bool, r
 }
 
 // lookup returns the best variant of primary whose Vary values and Content-Encoding match the
-// request, marking it used. Runs under RLock so concurrent cache hits scale linearly across
-// CPU cores, skipping LRU promotion for hot front/recent entries to avoid TryLock contention.
+// request, marking it used. Runs under a single shard's RLock so concurrent cache hits scale
+// linearly across CPU cores, skipping LRU promotion for hot front/recent entries to avoid
+// TryLock contention.
 func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
-	s.mu.RLock()
-	variants := s.primary[primary]
+	sh := &s.shards[cacheShardIndex(primary)]
+	sh.mu.RLock()
+	variants := sh.primary[primary]
 	var found *cacheEntry
 	if len(variants) == 1 {
 		e := variants[0]
@@ -322,23 +404,45 @@ func (s *cacheStore) lookup(primary string, req http.Header) *cacheEntry {
 	needPromote := false
 	if found != nil && found.elem != nil {
 		var front *list.Element
-		var lruLen int
 		if found.disk {
-			front, lruLen = s.diskLRU.Front(), s.diskLRU.Len()
+			front = sh.diskLRU.Front()
 		} else {
-			front, lruLen = s.memLRU.Front(), s.memLRU.Len()
+			front = sh.memLRU.Front()
 		}
-		if front != found.elem {
+		if front == found.elem {
+			// Invariant: touchSeq stays strictly monotonic from Front -> Back inside every shard.
+			// Fast path: if found already holds the latest global touchSeq, return with zero
+			// writes and zero extra atomic loads so parallel hot-key reads stay L1-shared.
+			if curSeq := s.lruSeq.Load(); curSeq != atomic.LoadInt64(&found.touchSeq) {
+				totalTier := s.memEntries.Load()
+				if found.disk {
+					totalTier = s.diskEntries.Load()
+				}
+				globalThreshold := min(int64(16), max(int64(1), totalTier/2))
+				if curSeq-atomic.LoadInt64(&found.touchSeq) >= globalThreshold {
+					atomic.StoreInt64(&found.touchSeq, s.lruSeq.Add(1))
+				}
+			}
+		} else {
+			var back *list.Element
+			var lruLen int
+			if found.disk {
+				back, lruLen = sh.diskLRU.Back(), sh.diskLRU.Len()
+			} else {
+				back, lruLen = sh.memLRU.Back(), sh.memLRU.Len()
+			}
+			// Only update touchSeq alongside MoveToFront inside touchLocked so Back() is ALWAYS
+			// the minimum touchSeq in its shard. Always promote a hit on the LRU tail.
 			threshold := int64(min(16, max(1, lruLen/2)))
-			needPromote = s.lruGen-found.touchGen >= threshold
+			needPromote = found.elem == back || sh.lruGen-found.touchGen >= threshold
 		}
 	}
-	s.mu.RUnlock()
-	if needPromote && s.mu.TryLock() {
-		if s.entries[found.key] == found {
-			s.touch(found)
+	sh.mu.RUnlock()
+	if needPromote && sh.mu.TryLock() {
+		if sh.entries[found.key] == found {
+			s.touchLocked(sh, found)
 		}
-		s.mu.Unlock()
+		sh.mu.Unlock()
 	}
 	return found
 }
@@ -355,46 +459,50 @@ func slicesEqual(a, b []string) bool {
 	return true
 }
 
-func (s *cacheStore) touch(e *cacheEntry) {
+func (s *cacheStore) touchLocked(sh *cacheShard, e *cacheEntry) {
 	if e.elem == nil {
 		return
 	}
-	s.lruGen++
-	e.touchGen = s.lruGen
+	sh.lruGen++
+	e.touchGen = sh.lruGen
+	atomic.StoreInt64(&e.touchSeq, s.lruSeq.Add(1))
 	if e.disk {
-		s.diskLRU.MoveToFront(e.elem)
+		sh.diskLRU.MoveToFront(e.elem)
 	} else {
-		s.memLRU.MoveToFront(e.elem)
+		sh.memLRU.MoveToFront(e.elem)
 	}
 }
 
 // put stores e (replacing the same variant). Bodies above the memory threshold go to disk;
 // without a disk tier they are not stored. e.body must be set; put decides the tier.
-// Disk writes and evicted file unlinks run outside s.mu so readers are never stalled on I/O.
+// Disk writes and evicted file unlinks run outside shard locks so readers are never stalled.
 func (s *cacheStore) put(e *cacheEntry) bool {
 	e.key = varyKeyEnc(e.primary, e.vary, e.varyVals, e.encoding)
 	e.size = int64(len(e.body))
 	e.updateBrEligibility()
 
-	// Fast pre-check under RLock so unstoreable objects never touch disk.
-	s.mu.RLock()
-	limit := s.maxObject
+	sh := &s.shards[cacheShardIndex(e.primary)]
+
+	// Fast pre-check using atomic limits + single-shard RLock so unstoreable objects never touch disk.
+	limit := s.maxObjectAtomic.Load()
 	if e.objLimit > 0 {
 		limit = e.objLimit
 	}
-	needDisk := e.size > s.threshold
-	dir := s.dir
-	diskLimit := s.diskLimit
-	storageShare := s.storageShare()
-	tooManyVariants := false
-	if e.maxVariants > 0 && s.entries[e.key] == nil && len(s.primary[e.primary]) >= e.maxVariants {
-		tooManyVariants = true
-	}
-	s.mu.RUnlock()
-
-	if e.size > limit || tooManyVariants {
+	if e.size > limit {
 		return false
 	}
+	if e.maxVariants > 0 {
+		sh.mu.RLock()
+		tooMany := sh.entries[e.key] == nil && len(sh.primary[e.primary]) >= e.maxVariants
+		sh.mu.RUnlock()
+		if tooMany {
+			return false
+		}
+	}
+	needDisk := e.size > s.threshold
+	dir := s.dir
+	diskLimit := s.diskLimitAtomic.Load()
+	storageShare := s.storageShare()
 	if needDisk {
 		if dir == "" || diskLimit <= 0 || e.size > diskLimit {
 			return false
@@ -402,7 +510,7 @@ func (s *cacheStore) put(e *cacheEntry) bool {
 		if e.storage && (e.size > storageShare || (e.hostDiskLimit > 0 && e.size > e.hostDiskLimit)) {
 			return false
 		}
-		// Write body and meta to a unique generation path completely outside s.mu.
+		// Write body and meta to a unique generation path completely outside shard locks.
 		if !s.writeDiskUnique(e, dir) {
 			return false
 		}
@@ -411,104 +519,175 @@ func (s *cacheStore) put(e *cacheEntry) bool {
 	}
 
 	var toRemove []string
-	s.mu.Lock()
-	limit = s.maxObject
+	storageLocked := false
+	if e.disk && e.storage {
+		// Serialize storage-host disk eviction + insertion so concurrent storage writers
+		// cannot race and overcommit the 50% storage share or per-host disk cap.
+		s.storageEvictMu.Lock()
+		storageLocked = true
+		if !s.makeRoomStorage(e, &toRemove) {
+			s.storageEvictMu.Unlock()
+			removeEntryFiles(e.file)
+			removeFiles(toRemove)
+			return false
+		}
+	}
+
+	sh.mu.Lock()
+	limit = s.maxObjectAtomic.Load()
 	if e.objLimit > 0 {
 		limit = e.objLimit
 	}
 	if e.size > limit {
-		s.mu.Unlock()
+		sh.mu.Unlock()
+		if storageLocked {
+			s.storageEvictMu.Unlock()
+		}
 		if e.disk {
 			removeEntryFiles(e.file)
 		}
+		removeFiles(toRemove)
 		return false
 	}
 	if e.disk {
-		if s.dir == "" || s.diskLimit <= 0 || e.size > s.diskLimit {
-			s.mu.Unlock()
+		if s.dir == "" || s.diskLimitAtomic.Load() <= 0 || e.size > s.diskLimitAtomic.Load() {
+			sh.mu.Unlock()
+			if storageLocked {
+				s.storageEvictMu.Unlock()
+			}
 			removeEntryFiles(e.file)
+			removeFiles(toRemove)
 			return false
 		}
 	}
 	if e.maxVariants > 0 {
 		n := 0
-		for _, v := range s.primary[e.primary] {
+		for _, v := range sh.primary[e.primary] {
 			if v.key != e.key {
 				n++
 			}
 		}
 		if n >= e.maxVariants {
-			s.mu.Unlock()
+			sh.mu.Unlock()
+			if storageLocked {
+				s.storageEvictMu.Unlock()
+			}
 			if e.disk {
 				removeEntryFiles(e.file)
 			}
+			removeFiles(toRemove)
 			return false
 		}
 	}
-	if e.disk && e.storage && !s.makeRoomStorage(e, &toRemove) {
-		s.mu.Unlock()
-		removeEntryFiles(e.file)
-		removeFiles(toRemove)
-		return false
+	if old := sh.entries[e.key]; old != nil {
+		s.removeLocked(sh, old, &toRemove)
 	}
-	if old := s.entries[e.key]; old != nil {
-		s.remove(old, &toRemove)
-	}
-	s.entries[e.key] = e
-	s.primary[e.primary] = append(s.primary[e.primary], e)
-	s.lruGen++
-	e.touchGen = s.lruGen
+	sh.entries[e.key] = e
+	sh.primary[e.primary] = append(sh.primary[e.primary], e)
+	sh.lruGen++
+	e.touchGen = sh.lruGen
+	atomic.StoreInt64(&e.touchSeq, s.lruSeq.Add(1))
 	if e.disk {
-		e.elem = s.diskLRU.PushFront(e)
-		s.diskBytes += e.size
+		e.elem = sh.diskLRU.PushFront(e)
+		s.diskBytes.Add(e.size)
+		s.diskEntries.Add(1)
 		s.countStorageDisk(e, 1)
 	} else {
-		e.elem = s.memLRU.PushFront(e)
-		s.memBytes += e.size
-		s.memCost += e.cost()
+		e.elem = sh.memLRU.PushFront(e)
+		s.memBytes.Add(e.size)
+		s.memCost.Add(e.cost())
+		s.memEntries.Add(1)
 	}
-	s.evict(&toRemove)
-	s.mu.Unlock()
+	sh.mu.Unlock()
+	if storageLocked {
+		s.storageEvictMu.Unlock()
+	}
 
+	s.evictGlobal(&toRemove)
 	removeFiles(toRemove)
 	return true
 }
 
 // storageShare is the node-wide disk-tier bytes storage-host entries may hold.
-func (s *cacheStore) storageShare() int64 { return s.diskLimit / 2 }
+func (s *cacheStore) storageShare() int64 { return s.diskLimitAtomic.Load() / 2 }
 
 func (s *cacheStore) countStorageDisk(e *cacheEntry, sign int64) {
 	if !e.disk || !e.storage {
 		return
 	}
-	s.storageDisk += sign * e.size
+	s.storageDisk.Add(sign * e.size)
+	s.hostDiskMu.Lock()
 	if s.hostDisk[e.host] += sign * e.size; s.hostDisk[e.host] <= 0 {
 		delete(s.hostDisk, e.host)
+	}
+	s.hostDiskMu.Unlock()
+}
+
+func (s *cacheStore) hostDiskUsed(host string) int64 {
+	s.hostDiskMu.Lock()
+	n := s.hostDisk[host]
+	s.hostDiskMu.Unlock()
+	return n
+}
+
+// evictOldestStorage removes the globally least-recently-used storage-host disk entry
+// (filtered to onlyHost when non-empty) by locking at most one shard at a time.
+func (s *cacheStore) evictOldestStorage(onlyHost string, toRemove *[]string) bool {
+	for {
+		victimShard := -1
+		var victimSeq int64
+		var victim *cacheEntry
+		for i := range s.shards {
+			sh := &s.shards[i]
+			sh.mu.RLock()
+			for el := sh.diskLRU.Back(); el != nil; el = el.Prev() {
+				x := el.Value.(*cacheEntry)
+				if x.storage && (onlyHost == "" || x.host == onlyHost) {
+					seq := atomic.LoadInt64(&x.touchSeq)
+					if victimShard < 0 || seq < victimSeq {
+						victimShard = i
+						victimSeq = seq
+						victim = x
+					}
+					break // LRU tail first: earlier entries in this shard are newer
+				}
+			}
+			sh.mu.RUnlock()
+		}
+		if victimShard < 0 {
+			return false
+		}
+		sh := &s.shards[victimShard]
+		sh.mu.Lock()
+		if sh.entries[victim.key] == victim {
+			s.removeLocked(sh, victim, toRemove)
+			s.evictions.Add(1)
+			sh.mu.Unlock()
+			return true
+		}
+		sh.mu.Unlock()
 	}
 }
 
 // makeRoomStorage evicts the least recently used storage-host entries (the host's own first)
-// until e fits its host's cap and the node-wide storage share; false when it never could
-// (s.mu held).
+// until e fits its host's cap and the node-wide storage share; false when it never could.
 func (s *cacheStore) makeRoomStorage(e *cacheEntry, toRemove *[]string) bool {
 	share, hostCap := s.storageShare(), e.hostDiskLimit
 	if e.size > share || hostCap > 0 && e.size > hostCap {
 		return false
 	}
-	evict := func(over func() bool, only string) {
-		for el := s.diskLRU.Back(); el != nil && over(); {
-			prev := el.Prev()
-			if x := el.Value.(*cacheEntry); x.storage && (only == "" || x.host == only) {
-				s.remove(x, toRemove)
-				s.evictions.Add(1)
+	if hostCap > 0 {
+		for s.hostDiskUsed(e.host)+e.size > hostCap {
+			if !s.evictOldestStorage(e.host, toRemove) {
+				break
 			}
-			el = prev
 		}
 	}
-	if hostCap > 0 {
-		evict(func() bool { return s.hostDisk[e.host]+e.size > hostCap }, e.host)
+	for s.storageDisk.Load()+e.size > share {
+		if !s.evictOldestStorage("", toRemove) {
+			break
+		}
 	}
-	evict(func() bool { return s.storageDisk+e.size > share }, "")
 	return true
 }
 
@@ -517,18 +696,19 @@ func (s *cacheStore) makeRoomStorage(e *cacheEntry, toRemove *[]string) bool {
 // without the lock. The copy keeps e's body or file and its place in the LRU. When e is no
 // longer in the store (evicted or replaced meanwhile) the copy is returned but not stored.
 func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Time, p cacheParams) *cacheEntry {
-	s.mu.Lock()
-	ne := *e
+	sh := &s.shards[cacheShardIndex(e.primary)]
+	sh.mu.Lock()
+	ne := cloneEntry(e)
 	ne.header, ne.storedAt, ne.initAge, ne.ttl, ne.swr, ne.sie, ne.etag, ne.lastMod = header, storedAt, p.initAge, p.ttl, p.swr, p.sie, p.etag, p.lastMod
 	ne.fixedCost = 0
 	ne.updateBrEligibility()
-	if s.entries[e.key] != e {
+	if sh.entries[e.key] != e {
 		ne.elem = nil
-		s.mu.Unlock()
+		sh.mu.Unlock()
 		return &ne
 	}
-	s.entries[e.key] = &ne
-	vs := s.primary[e.primary]
+	sh.entries[e.key] = &ne
+	vs := sh.primary[e.primary]
 	for i, v := range vs {
 		if v == e {
 			vs[i] = &ne
@@ -541,23 +721,24 @@ func (s *cacheStore) refresh(e *cacheEntry, header http.Header, storedAt time.Ti
 		s.unchargeBr(e)
 	}
 	if !ne.disk {
-		s.memCost += ne.cost() - e.cost()
-		s.evictMemory()
+		s.memCost.Add(ne.cost() - e.cost())
 	}
-	s.mu.Unlock()
-	if ne.disk {
+	sh.mu.Unlock()
+	if !ne.disk {
+		s.evictMemoryGlobal()
+	} else {
 		s.writeMetaRefresh(&ne)
 	}
 	return &ne
 }
 
-// remove drops e from the in-memory index and records its disk file for deferred unlink (s.mu held).
-func (s *cacheStore) remove(e *cacheEntry, toRemove *[]string) {
-	if s.entries[e.key] != e {
+// removeLocked drops e from sh's index and records its disk file for deferred unlink (sh.mu held).
+func (s *cacheStore) removeLocked(sh *cacheShard, e *cacheEntry, toRemove *[]string) {
+	if sh.entries[e.key] != e {
 		return
 	}
-	delete(s.entries, e.key)
-	vs := s.primary[e.primary]
+	delete(sh.entries, e.key)
+	vs := sh.primary[e.primary]
 	for i, v := range vs {
 		if v == e {
 			vs = append(vs[:i], vs[i+1:]...)
@@ -565,103 +746,201 @@ func (s *cacheStore) remove(e *cacheEntry, toRemove *[]string) {
 		}
 	}
 	if len(vs) == 0 {
-		delete(s.primary, e.primary)
+		delete(sh.primary, e.primary)
 	} else {
-		s.primary[e.primary] = vs
+		sh.primary[e.primary] = vs
 	}
 	s.unchargeBr(e)
 	if e.disk {
-		s.diskLRU.Remove(e.elem)
-		s.diskBytes -= e.size
+		sh.diskLRU.Remove(e.elem)
+		s.diskBytes.Add(-e.size)
+		s.diskEntries.Add(-1)
 		s.countStorageDisk(e, -1)
 		if toRemove != nil && e.file != "" {
 			*toRemove = append(*toRemove, e.file)
 		}
 	} else {
-		s.memLRU.Remove(e.elem)
-		s.memBytes -= e.size
-		s.memCost -= e.cost()
+		sh.memLRU.Remove(e.elem)
+		s.memBytes.Add(-e.size)
+		s.memCost.Add(-e.cost())
+		s.memEntries.Add(-1)
 	}
 	e.elem = nil
 }
 
-// removeKey drops a single entry by key in O(1), unlinking disk files outside s.mu.
-func (s *cacheStore) removeKey(key string) {
+// removeKeyPrimary drops a single entry in O(1) using its known primary key.
+func (s *cacheStore) removeKeyPrimary(primary, key string) {
 	var toRemove []string
-	s.mu.Lock()
-	if e := s.entries[key]; e != nil {
-		s.remove(e, &toRemove)
+	sh := &s.shards[cacheShardIndex(primary)]
+	sh.mu.Lock()
+	if e := sh.entries[key]; e != nil {
+		s.removeLocked(sh, e, &toRemove)
 	}
-	s.mu.Unlock()
+	sh.mu.Unlock()
 	removeFiles(toRemove)
 }
 
-// removeEntry drops e if it is still the active entry for e.key in O(1), unlinking outside s.mu.
+// removeKey drops a single entry by key, checking the direct primary shard first.
+func (s *cacheStore) removeKey(key string) {
+	var toRemove []string
+	direct := cacheShardIndex(key)
+	sh := &s.shards[direct]
+	sh.mu.Lock()
+	if e := sh.entries[key]; e != nil {
+		s.removeLocked(sh, e, &toRemove)
+		sh.mu.Unlock()
+		removeFiles(toRemove)
+		return
+	}
+	sh.mu.Unlock()
+	// Key may include Vary/encoding suffix whose primary hashed to another shard.
+	for i := range s.shards {
+		if i == direct {
+			continue
+		}
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		_, ok := sh.entries[key]
+		sh.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		sh.mu.Lock()
+		if e := sh.entries[key]; e != nil {
+			s.removeLocked(sh, e, &toRemove)
+		}
+		sh.mu.Unlock()
+		break
+	}
+	removeFiles(toRemove)
+}
+
+// removeEntry drops e if it is still the active entry for e.key in O(1), unlinking outside locks.
 func (s *cacheStore) removeEntry(e *cacheEntry) {
 	if e == nil {
 		return
 	}
 	var toRemove []string
-	s.mu.Lock()
-	if s.entries[e.key] == e {
-		s.remove(e, &toRemove)
+	sh := &s.shards[cacheShardIndex(e.primary)]
+	sh.mu.Lock()
+	if sh.entries[e.key] == e {
+		s.removeLocked(sh, e, &toRemove)
 	}
-	s.mu.Unlock()
+	sh.mu.Unlock()
 	removeFiles(toRemove)
 }
 
-// evict trims both tiers to their limits, least recently used first (s.mu held).
-func (s *cacheStore) evict(toRemove *[]string) {
-	for s.diskBytes > s.diskLimit && s.diskLRU.Len() > 0 {
-		s.remove(s.diskLRU.Back().Value.(*cacheEntry), toRemove)
-		s.evictions.Add(1)
+// evictGlobal trims both tiers to their limits, globally least recently used first across
+// all 32 shards, locking at most one shard at a time.
+func (s *cacheStore) evictGlobal(toRemove *[]string) {
+	for s.diskBytes.Load() > s.diskLimitAtomic.Load() && s.diskEntries.Load() > 0 {
+		victimShard := -1
+		var victimSeq int64
+		for i := range s.shards {
+			sh := &s.shards[i]
+			sh.mu.RLock()
+			if el := sh.diskLRU.Back(); el != nil {
+				seq := atomic.LoadInt64(&el.Value.(*cacheEntry).touchSeq)
+				if victimShard < 0 || seq < victimSeq {
+					victimShard = i
+					victimSeq = seq
+				}
+			}
+			sh.mu.RUnlock()
+		}
+		if victimShard < 0 {
+			break
+		}
+		sh := &s.shards[victimShard]
+		sh.mu.Lock()
+		if el := sh.diskLRU.Back(); el != nil && s.diskBytes.Load() > s.diskLimitAtomic.Load() {
+			s.removeLocked(sh, el.Value.(*cacheEntry), toRemove)
+			s.evictions.Add(1)
+		}
+		sh.mu.Unlock()
 	}
-	s.evictMemory()
+	s.evictMemoryGlobal()
 }
 
 // reserveTransfer charges n more bytes to a response buffer that already holds held. One buffer
 // is always admitted, so an object larger than the budget (bound for disk) can still be cached.
 func (s *cacheStore) reserveTransfer(held, n int64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.transfers > held && s.transfers+n > s.memLimit/2 {
+	s.transferMu.Lock()
+	memLimit := s.memLimitAtomic.Load()
+	if s.transfers > held && s.transfers+n > memLimit/2 {
+		s.transferMu.Unlock()
 		return false
 	}
 	s.transfers += n
-	s.evictMemory()
+	s.transfersAtomic.Store(s.transfers)
+	s.transferMu.Unlock()
+	s.evictMemoryGlobal()
 	return true
 }
 
 func (s *cacheStore) releaseTransfer(n int64) {
-	s.mu.Lock()
+	s.transferMu.Lock()
 	s.transfers -= n
-	s.mu.Unlock()
+	s.transfersAtomic.Store(s.transfers)
+	s.transferMu.Unlock()
 }
 
-func (s *cacheStore) evictMemory() {
-	limit := s.memLimit - min(s.transfers, s.memLimit/2)
-	for s.memCost > limit && s.memLRU.Len() > 0 {
-		s.remove(s.memLRU.Back().Value.(*cacheEntry), nil)
-		s.evictions.Add(1)
+func (s *cacheStore) memEffectiveLimit() int64 {
+	memLim := s.memLimitAtomic.Load()
+	tr := s.transfersAtomic.Load()
+	return memLim - min(tr, memLim/2)
+}
+
+func (s *cacheStore) evictMemoryGlobal() {
+	for s.memCost.Load() > s.memEffectiveLimit() && s.memEntries.Load() > 0 {
+		victimShard := -1
+		var victimSeq int64
+		for i := range s.shards {
+			sh := &s.shards[i]
+			sh.mu.RLock()
+			if el := sh.memLRU.Back(); el != nil {
+				seq := atomic.LoadInt64(&el.Value.(*cacheEntry).touchSeq)
+				if victimShard < 0 || seq < victimSeq {
+					victimShard = i
+					victimSeq = seq
+				}
+			}
+			sh.mu.RUnlock()
+		}
+		if victimShard < 0 {
+			break
+		}
+		sh := &s.shards[victimShard]
+		sh.mu.Lock()
+		if el := sh.memLRU.Back(); el != nil && s.memCost.Load() > s.memEffectiveLimit() {
+			s.removeLocked(sh, el.Value.(*cacheEntry), nil)
+			s.evictions.Add(1)
+		}
+		sh.mu.Unlock()
 	}
 }
 
 // purge drops every entry keep returns false for; it returns how many went.
 func (s *cacheStore) purge(keep func(*cacheEntry) bool) int {
 	var toRemove []string
-	s.mu.Lock()
-	var gone []*cacheEntry
-	for _, e := range s.entries {
-		if !keep(e) {
-			gone = append(gone, e)
+	total := 0
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		var gone []*cacheEntry
+		for _, e := range sh.entries {
+			if !keep(e) {
+				gone = append(gone, e)
+			}
 		}
+		for _, e := range gone {
+			s.removeLocked(sh, e, &toRemove)
+		}
+		total += len(gone)
+		sh.mu.Unlock()
 	}
-	for _, e := range gone {
-		s.remove(e, &toRemove)
-	}
-	s.mu.Unlock()
 	removeFiles(toRemove)
-	return len(gone)
+	return total
 }
 
 func (s *cacheStore) purgeAll() int { return s.purge(func(*cacheEntry) bool { return false }) }
@@ -683,18 +962,84 @@ type cacheStats struct {
 }
 
 func (s *cacheStore) stats() cacheStats {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	br := s.brBytes.Load()
 	return cacheStats{
-		memBytes:    s.memBytes + s.brBytes,
-		diskBytes:   s.diskBytes,
-		memCost:     s.memCost,
-		brBytes:     s.brBytes,
-		diskBrBytes: s.diskBrCost,
-		memEntries:  s.memLRU.Len(),
-		diskEntries: s.diskLRU.Len(),
+		memBytes:    s.memBytes.Load() + br,
+		diskBytes:   s.diskBytes.Load(),
+		memCost:     s.memCost.Load(),
+		brBytes:     br,
+		diskBrBytes: s.diskBrCost.Load(),
+		memEntries:  int(s.memEntries.Load()),
+		diskEntries: int(s.diskEntries.Load()),
 		evictions:   s.evictions.Load(),
 	}
+}
+
+// Helper inspection methods for white-box tests across the 32 shards.
+func (s *cacheStore) getEntry(key string) *cacheEntry {
+	direct := cacheShardIndex(key)
+	sh := &s.shards[direct]
+	sh.mu.RLock()
+	e := sh.entries[key]
+	sh.mu.RUnlock()
+	if e != nil {
+		return e
+	}
+	for i := range s.shards {
+		if i == direct {
+			continue
+		}
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		e = sh.entries[key]
+		sh.mu.RUnlock()
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func (s *cacheStore) allEntries() []*cacheEntry {
+	var out []*cacheEntry
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for _, e := range sh.entries {
+			out = append(out, e)
+		}
+		sh.mu.RUnlock()
+	}
+	return out
+}
+
+func (s *cacheStore) variantCount() int {
+	n := 0
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for _, vs := range sh.primary {
+			n += len(vs)
+		}
+		sh.mu.RUnlock()
+	}
+	return n
+}
+
+func (s *cacheStore) newestMemEntry() *cacheEntry {
+	var best *cacheEntry
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		if el := sh.memLRU.Front(); el != nil {
+			e := el.Value.(*cacheEntry)
+			if best == nil || atomic.LoadInt64(&e.touchSeq) > atomic.LoadInt64(&best.touchSeq) {
+				best = e
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	return best
 }
 
 // storageHostStats is what one storage host's entries hold now, both tiers.
@@ -703,20 +1048,23 @@ type storageHostStats struct{ bytes, entries int64 }
 // storageHosts totals the storage-host entries per host. It walks the index, so it is for the
 // heartbeat (every few seconds), not for a request.
 func (s *cacheStore) storageHosts() map[string]storageHostStats {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	var out map[string]storageHostStats
-	for _, e := range s.entries {
-		if !e.storage {
-			continue
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for _, e := range sh.entries {
+			if !e.storage {
+				continue
+			}
+			if out == nil {
+				out = map[string]storageHostStats{}
+			}
+			h := out[e.host]
+			h.bytes += e.size
+			h.entries++
+			out[e.host] = h
 		}
-		if out == nil {
-			out = map[string]storageHostStats{}
-		}
-		h := out[e.host]
-		h.bytes += e.size
-		h.entries++
-		out[e.host] = h
+		sh.mu.RUnlock()
 	}
 	return out
 }
@@ -850,12 +1198,13 @@ func (s *cacheStore) writeMetaRefresh(ne *cacheEntry) {
 		s.log.Warn("edge cache: write metadata", "err", err)
 		return
 	}
-	s.mu.RLock()
-	stillActive := s.entries[ne.key] == ne
+	sh := &s.shards[cacheShardIndex(ne.primary)]
+	sh.mu.RLock()
+	stillActive := sh.entries[ne.key] == ne
 	if stillActive {
 		err = os.Rename(tmpPath, metaPath)
 	}
-	s.mu.RUnlock()
+	sh.mu.RUnlock()
 	if !stillActive {
 		_ = os.Remove(tmpPath)
 	} else if err != nil {
@@ -909,11 +1258,8 @@ func (s *cacheStore) load() {
 	}
 	sort.Slice(es, func(i, j int) bool { return es[i].storedAt.Before(es[j].storedAt) })
 	var toRemove []string
-	s.mu.Lock()
 	for _, e := range es {
-		if old := s.entries[e.key]; old != nil {
-			s.remove(old, &toRemove)
-		}
+		sh := &s.shards[cacheShardIndex(e.primary)]
 		// A body small enough for the memory tier was saved by persistMemory when the last
 		// process stopped: it goes back to memory, and its files go (an entry is in one tier).
 		if e.size <= s.threshold {
@@ -924,25 +1270,38 @@ func (s *cacheStore) load() {
 				continue
 			}
 			e.body, e.file, e.disk = body, "", false
-			s.entries[e.key] = e
-			s.primary[e.primary] = append(s.primary[e.primary], e)
-			s.lruGen++
-			e.touchGen = s.lruGen
-			e.elem = s.memLRU.PushFront(e)
-			s.memBytes += e.size
-			s.memCost += e.cost()
+			sh.mu.Lock()
+			if old := sh.entries[e.key]; old != nil {
+				s.removeLocked(sh, old, &toRemove)
+			}
+			sh.entries[e.key] = e
+			sh.primary[e.primary] = append(sh.primary[e.primary], e)
+			sh.lruGen++
+			e.touchGen = sh.lruGen
+			atomic.StoreInt64(&e.touchSeq, s.lruSeq.Add(1))
+			e.elem = sh.memLRU.PushFront(e)
+			s.memBytes.Add(e.size)
+			s.memCost.Add(e.cost())
+			s.memEntries.Add(1)
+			sh.mu.Unlock()
 			continue
 		}
-		s.entries[e.key] = e
-		s.primary[e.primary] = append(s.primary[e.primary], e)
-		s.lruGen++
-		e.touchGen = s.lruGen
-		e.elem = s.diskLRU.PushFront(e)
-		s.diskBytes += e.size
+		sh.mu.Lock()
+		if old := sh.entries[e.key]; old != nil {
+			s.removeLocked(sh, old, &toRemove)
+		}
+		sh.entries[e.key] = e
+		sh.primary[e.primary] = append(sh.primary[e.primary], e)
+		sh.lruGen++
+		e.touchGen = sh.lruGen
+		atomic.StoreInt64(&e.touchSeq, s.lruSeq.Add(1))
+		e.elem = sh.diskLRU.PushFront(e)
+		s.diskBytes.Add(e.size)
+		s.diskEntries.Add(1)
 		s.countStorageDisk(e, 1)
+		sh.mu.Unlock()
 	}
-	s.evict(&toRemove)
-	s.mu.Unlock()
+	s.evictGlobal(&toRemove)
 	removeFiles(toRemove)
 }
 
@@ -951,18 +1310,22 @@ func (s *cacheStore) load() {
 // back. Least recently used first, so the files' order is the LRU order load rebuilds. It
 // returns how many entries were saved; without a cache directory nothing is.
 func (s *cacheStore) persistMemory() int {
-	s.mu.RLock()
 	dir := s.dir
 	if dir == "" {
-		s.mu.RUnlock()
 		return 0
 	}
-	snap := make([]cacheEntry, 0, s.memLRU.Len())
-	for el := s.memLRU.Back(); el != nil; el = el.Prev() {
-		// Copy: requests still being answered read e without the lock.
-		snap = append(snap, *el.Value.(*cacheEntry))
+	var snap []cacheEntry
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for el := sh.memLRU.Back(); el != nil; el = el.Prev() {
+			// Copy: requests still being answered read e without the lock.
+			snap = append(snap, cloneEntry(el.Value.(*cacheEntry)))
+		}
+		sh.mu.RUnlock()
 	}
-	s.mu.RUnlock()
+	// Preserve global LRU order (oldest first) across shards.
+	sort.Slice(snap, func(i, j int) bool { return snap[i].touchSeq < snap[j].touchSeq })
 	n := 0
 	for i := range snap {
 		if s.writeDiskUnique(&snap[i], dir) {

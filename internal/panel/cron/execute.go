@@ -155,23 +155,67 @@ func (m *Manager) runCommand(ctx context.Context, os store.OrgStore, a *activeRu
 	stop, fwd := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(fwd)
-		write := func(c *agentpb.LogChunk) bool {
-			if len(c.GetData()) > 0 {
-				_ = os.AppendCronRunLog(context.WithoutCancel(ctx), r.ID, red.Bytes(c.GetData()))
+		const (
+			logFlushBytes = 16 << 10
+			logFlushEvery = 250 * time.Millisecond
+		)
+		var buf []byte
+		flushTimer := time.NewTimer(logFlushEvery)
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
 			}
-			return !c.GetEof()
+		}
+		defer flushTimer.Stop()
+		timerActive := false
+		flush := func() {
+			if len(buf) == 0 {
+				return
+			}
+			_ = os.AppendCronRunLog(context.WithoutCancel(ctx), r.ID, red.Bytes(buf))
+			buf = buf[:0]
+			if timerActive {
+				if !flushTimer.Stop() {
+					select {
+					case <-flushTimer.C:
+					default:
+					}
+				}
+				timerActive = false
+			}
+		}
+		defer flush()
+		consume := func(c *agentpb.LogChunk) bool {
+			if len(c.GetData()) > 0 {
+				buf = append(buf, red.Bytes(c.GetData())...)
+				if len(buf) >= logFlushBytes {
+					flush()
+				} else if !timerActive {
+					flushTimer.Reset(logFlushEvery)
+					timerActive = true
+				}
+			}
+			if c.GetEof() {
+				flush()
+				return false
+			}
+			return true
 		}
 		for {
 			select {
 			case c, ok := <-logs:
-				if !ok || !write(c) {
+				if !ok || !consume(c) {
 					return
 				}
+			case <-flushTimer.C:
+				timerActive = false
+				flush()
 			case <-stop:
 				for {
 					select {
 					case c, ok := <-logs:
-						if !ok || !write(c) {
+						if !ok || !consume(c) {
 							return
 						}
 					default:

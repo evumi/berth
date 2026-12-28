@@ -29,11 +29,14 @@ Session:
   logout       Revoke the current CLI grant and remove saved credentials
   whoami       Show your account and authorized organizations
   panel        List saved panels, show the default, or switch with panel use <URL>
+  link         Link current directory to a Berth org/project/service (.berth/project.json)
+  status       Show service, instances, deployments, and domains in parallel
   publish      Publish a static directory, archive or file (berth publish --help)
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
   backup       Offline backup utilities (backup decrypt)
   mcp          Serve this panel to AI agents over MCP on stdio (--read-only, --enable-high-risk)
+  completion   Generate shell completions (bash, zsh, fish)
   self-update  Install the latest signed CLI release (--check, --version)
   version      Show CLI version
 
@@ -66,8 +69,6 @@ line; logs are text with --plain).
 IDs are explicit. Mutating commands run at once. Authorization follows the granted scopes.
 `
 
-var reg = newRegistry(specs)
-
 // Run executes one command. Tokens are never written to stdout or errors.
 func Run(ctx context.Context, args []string, out, errOut io.Writer, version string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
@@ -75,7 +76,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		if len(args) > 1 {
 			noun = args[1]
 		}
-		return reg.help(out, noun)
+		return getRegistry().help(out, noun)
 	}
 	if args[0] == "version" || args[0] == "--version" {
 		fmt.Fprintln(out, version)
@@ -90,6 +91,15 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	if args[0] == "panel" {
 		return panelCommand(ctx, args[1:], out, errOut)
+	}
+	if args[0] == "link" {
+		return linkCommand(args[1:], out, errOut)
+	}
+	if args[0] == "status" {
+		return statusCommand(ctx, args[1:], out, errOut)
+	}
+	if args[0] == "completion" {
+		return completionCommand(args[1:], out, errOut)
 	}
 	if args[0] == "backup" {
 		return backupCommand(args[1:], out, errOut)
@@ -119,14 +129,15 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	switch args[0] {
 	case "login", "logout", "api", "sql":
 	default:
-		sp, consumed = reg.lookup(args)
+		sp, consumed = getRegistry().lookup(args)
 		if sp == nil {
 			return fmt.Errorf("unknown command %q; run berth help", strings.Join(args[:min(2, len(args))], " "))
 		}
 	}
+	link := readProjectLink()
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL or saved default)")
+	panel := fs.String("panel", envOrDefault("BERTH_PANEL", link.Panel), "Panel origin URL (default: BERTH_PANEL, .berth/project.json, or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	var device, local bool
 	var scope, deviceName, path, method, data string
@@ -134,9 +145,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	var in *invocation
 	switch args[0] {
 	case "sql":
-		fs.StringVar(&sqlo.org, "org", os.Getenv("BERTH_ORG"), catalog.IDUsage("org"))
-		fs.StringVar(&sqlo.service, "service", os.Getenv("BERTH_SERVICE"), catalog.IDUsage("service"))
-		fs.StringVar(&sqlo.env, "env", os.Getenv("BERTH_ENV"), "Environment ID (default production; or BERTH_ENV)")
+		fs.StringVar(&sqlo.org, "org", envOrDefault("BERTH_ORG", link.Org), catalog.IDUsage("org"))
+		fs.StringVar(&sqlo.service, "service", envOrDefault("BERTH_SERVICE", link.Service), catalog.IDUsage("service"))
+		fs.StringVar(&sqlo.env, "env", envOrDefault("BERTH_ENV", link.Environment), "Environment ID (default production; or BERTH_ENV)")
 		fs.StringVar(&sqlo.query, "query", "", "One SQL statement (default: read --file, piped stdin, or open a prompt)")
 		fs.StringVar(&sqlo.file, "file", "", "Read one SQL statement from a file (- for stdin)")
 		fs.BoolVar(&sqlo.write, "write", false, "Allow INSERT/UPDATE/DELETE (owners only; each statement is confirmed)")
@@ -368,7 +379,10 @@ func call(ctx context.Context, s store, panel string, h *http.Client, method, pa
 	return render(b, out)
 }
 
-func removeCredentials(s store, panel string) error { return os.Remove(s.path(panel)) }
+func removeCredentials(s store, panel string) error {
+	invalidateTokenCache(s, panel)
+	return os.Remove(s.path(panel))
+}
 
 // readValueFile reads a variable value from a file or stdin, without a trailing newline.
 func readValueFile(p string) (string, error) {

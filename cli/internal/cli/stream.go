@@ -8,17 +8,48 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/evumi/berth/cli/catalog"
 )
 
+const httpMaxRetries = 3
+
+var httpRetryBase = 150 * time.Millisecond
+
+func isIdempotentMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodPut || method == http.MethodDelete
+}
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+}
+
+func retryDelay(attempt int, retryAfter string) time.Duration {
+	if retryAfter != "" {
+		if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 {
+			return min(time.Duration(secs)*time.Second, 5*time.Second)
+		}
+	}
+	base := httpRetryBase << min(attempt, 4)
+	if base > 3*time.Second {
+		base = 3 * time.Second
+	}
+	// Apply +/- 25% jitter to spread retries.
+	jitter := time.Duration(rand.Int64N(int64(max(base/2, time.Nanosecond)))) - base/4
+	return max(base+jitter, time.Millisecond)
+}
+
 // send performs one authenticated API request and returns the response. The caller owns the
 // body. Errors from the panel become the same safe messages as request's.
+// Idempotent GET/PUT/DELETE requests with replayable bodies retry boundedly on 429/502/503/504.
 func send(ctx context.Context, s store, panel string, h *http.Client, method, path string, body io.Reader, size int64, contentType string, accept string) (*http.Response, string, error) {
 	if err := checkPath(path); err != nil {
 		return nil, "", err
@@ -27,32 +58,71 @@ func send(ctx context.Context, s store, panel string, h *http.Client, method, pa
 	if err != nil {
 		return nil, "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, panel+"/api/v1"+path, body)
-	if err != nil {
-		return nil, "", err
+
+	seeker, isSeekable := body.(io.Seeker)
+	var startOffset int64
+	if isSeekable {
+		if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+			startOffset = pos
+		} else {
+			isSeekable = false
+		}
 	}
-	if size >= 0 {
-		req.ContentLength = size
+	canRetry := isIdempotentMethod(method) && accept != "text/event-stream" && (body == nil || isSeekable)
+	maxAttempts := 1
+	if canRetry {
+		maxAttempts = 1 + httpMaxRetries
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", accept)
-	req.Header.Set("User-Agent", "berth-cli")
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	res, err := h.Do(req)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 && isSeekable {
+			if _, err := seeker.Seek(startOffset, io.SeekStart); err != nil {
+				return nil, "", errors.New("API request failed; check the panel connection")
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, panel+"/api/v1"+path, body)
+		if err != nil {
 			return nil, "", err
 		}
-		return nil, "", errors.New("API request failed; check the panel connection")
+		if size >= 0 {
+			req.ContentLength = size
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", accept)
+		req.Header.Set("User-Agent", "berth-cli")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		res, err := h.Do(req)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, "", err
+			}
+			if attempt+1 < maxAttempts {
+				if sleepCtx(ctx, retryDelay(attempt, "")) != nil {
+					return nil, "", ctx.Err()
+				}
+				continue
+			}
+			return nil, "", errors.New("API request failed; check the panel connection")
+		}
+		if res.StatusCode == http.StatusUnauthorized {
+			invalidateTokenCache(s, panel)
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			res.Body.Close()
+			if attempt+1 < maxAttempts && isRetryableStatus(res.StatusCode) {
+				if sleepCtx(ctx, retryDelay(attempt, res.Header.Get("Retry-After"))) != nil {
+					return nil, "", ctx.Err()
+				}
+				continue
+			}
+			return nil, "", apiError(res, b, token)
+		}
+		return res, token, nil
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		defer res.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-		return nil, "", apiError(res, b, token)
-	}
-	return res, token, nil
+	return nil, "", errors.New("API request failed; check the panel connection")
 }
 
 func checkPath(path string) error {
@@ -193,6 +263,7 @@ func upload(ctx context.Context, s store, panel string, h *http.Client, path, fi
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
 	res.Body.Close()
 	fmt.Fprintf(out, "Uploaded %d bytes\n", st.Size())
 	return nil

@@ -465,6 +465,51 @@ func (s *systemStore) Certificates(ctx context.Context) ([]core.Certificate, err
 	return out, rows.Err()
 }
 
+func (s *systemStore) CertificatesMeta(ctx context.Context) ([]core.Certificate, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, domains, cert_pem, not_after, renew_after, updated_at, org_id, project_id, dns_managed, purpose FROM certificates ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Certificate
+	for rows.Next() {
+		var c core.Certificate
+		var doms string
+		var na, ra, ua int64
+		if err := rows.Scan(&c.ID, &doms, &c.CertPEM, &na, &ra, &ua, &c.OrgID, &c.ProjectID, &c.DNSManaged, &c.Purpose); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(doms), &c.Domains); err != nil {
+			return nil, fmt.Errorf("certificate %s domains: %w", c.ID, err)
+		}
+		c.NotAfter, c.RenewAfter, c.UpdatedAt = fromTS(na), fromTS(ra), fromTS(ua)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *systemStore) UserProjectMembershipsAll(ctx context.Context, userID string) ([]core.ProjectMembership, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, project_id, user_id, role, created_by, created_at, updated_at
+		FROM project_memberships WHERE user_id = ? ORDER BY org_id, created_at, project_id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.ProjectMembership{}
+	for rows.Next() {
+		var pm core.ProjectMembership
+		var role string
+		var cr, up int64
+		if err := rows.Scan(&pm.OrgID, &pm.ProjectID, &pm.UserID, &role, &pm.CreatedBy, &cr, &up); err != nil {
+			return nil, err
+		}
+		pm.Role = core.NormalizeRole(core.Role(role))
+		pm.CreatedAt, pm.UpdatedAt = fromTS(cr), fromTS(up)
+		out = append(out, pm)
+	}
+	return out, rows.Err()
+}
+
 func (s *systemStore) SystemSetting(ctx context.Context, key string) ([]byte, error) {
 	var v []byte
 	err := s.d.q.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, key).Scan(&v)
@@ -669,8 +714,14 @@ func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error 
 
 // pruneInChunks runs a delete whose last parameter is its row limit until a short chunk.
 func (s *systemStore) pruneInChunks(ctx context.Context, query string, before int64) error {
+	return pruneChunks(ctx, s.d.q, query, before, pruneChunk)
+}
+
+// pruneChunks executes a bounded DELETE statement repeatedly until fewer than pruneChunk rows
+// are deleted, yielding the SQLite writer lock between chunks so concurrent writes proceed.
+func pruneChunks(ctx context.Context, q querier, query string, args ...any) error {
 	for {
-		res, err := s.d.q.ExecContext(ctx, query, before, pruneChunk)
+		res, err := q.ExecContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

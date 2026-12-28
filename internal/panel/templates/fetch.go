@@ -4,14 +4,18 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -45,8 +49,10 @@ func (e *FetchError) Error() string { return e.Msg }
 const (
 	maxTarball = 16 << 20
 	// Bounds the decompressed stream, so a small archive cannot make the panel inflate gigabytes.
-	maxUnpacked  = 64 << 20
-	fetchTimeout = 30 * time.Second
+	maxUnpacked          = 64 << 20
+	fetchTimeout         = 30 * time.Second
+	githubFetchCacheTTL  = 5 * time.Minute
+	maxGitHubCacheItems  = 64
 )
 
 var (
@@ -59,7 +65,55 @@ var (
 type GitHub struct {
 	Client *http.Client
 	API    string
-	Tokens TokenSource // may be nil: anonymous
+	Tokens TokenSource      // may be nil: anonymous
+	Now    func() time.Time // optional clock override for tests
+
+	mu          sync.Mutex
+	branchCache map[githubBranchKey]githubBranchEntry
+	snapCache   map[githubSnapKey]githubSnapEntry
+}
+
+type githubBranchKey struct {
+	api        string
+	tokenScope string
+	owner      string
+	name       string
+	branch     string
+}
+
+type githubBranchEntry struct {
+	sha       string
+	etag      string
+	expiresAt time.Time
+}
+
+type githubSnapKey struct {
+	api        string
+	tokenScope string
+	owner      string
+	name       string
+	sha        string
+	subdir     string
+}
+
+type githubSnapEntry struct {
+	files     map[string]string
+	expiresAt time.Time
+}
+
+func (g *GitHub) now() time.Time {
+	if g.Now != nil {
+		return g.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func tokenCacheScope(token string) string {
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
 
 func (g *GitHub) Fetch(ctx context.Context, orgID, repo, branch, subdir string) (*Snapshot, error) {
@@ -80,21 +134,72 @@ func (g *GitHub) Fetch(ctx context.Context, orgID, repo, branch, subdir string) 
 			return nil, &FetchError{"could not get access to the template repository"}
 		}
 	}
-	// Pin the branch to a commit first, so the files and the recorded commit agree.
-	ref := make([]string, 0, 4)
-	for seg := range strings.SplitSeq(branch, "/") {
-		ref = append(ref, url.PathEscape(seg))
+	tokenScope := tokenCacheScope(token)
+	now := g.now()
+	bKey := githubBranchKey{api: api, tokenScope: tokenScope, owner: owner, name: name, branch: branch}
+
+	var sha, cachedETag string
+	g.mu.Lock()
+	if bEntry, ok := g.branchCache[bKey]; ok {
+		if now.Before(bEntry.expiresAt) {
+			sha = bEntry.sha
+		} else {
+			cachedETag = bEntry.etag
+			sha = bEntry.sha
+		}
 	}
-	body, err := g.get(ctx, api+"/repos/"+owner+"/"+name+"/commits/"+strings.Join(ref, "/"), "application/vnd.github.sha", token, 256)
-	if err != nil {
-		return nil, err
+	g.mu.Unlock()
+
+	if sha == "" || cachedETag != "" {
+		// Pin the branch to a commit first, so the files and the recorded commit agree.
+		ref := make([]string, 0, 4)
+		for seg := range strings.SplitSeq(branch, "/") {
+			ref = append(ref, url.PathEscape(seg))
+		}
+		commitURL := api + "/repos/" + owner + "/" + name + "/commits/" + strings.Join(ref, "/")
+		body, etag, notMod, err := g.getConditional(ctx, commitURL, "application/vnd.github.sha", token, cachedETag, 256)
+		if err != nil {
+			return nil, err
+		}
+		if notMod && sha != "" {
+			if etag == "" {
+				etag = cachedETag
+			}
+		} else {
+			sha = strings.TrimSpace(string(body))
+			if !commitSHA.MatchString(sha) {
+				return nil, &FetchError{"GitHub did not return a commit for the template branch"}
+			}
+		}
+		g.mu.Lock()
+		if g.branchCache == nil {
+			g.branchCache = map[githubBranchKey]githubBranchEntry{}
+		}
+		if len(g.branchCache) >= maxGitHubCacheItems {
+			for k, v := range g.branchCache {
+				if !now.Before(v.expiresAt) {
+					delete(g.branchCache, k)
+				}
+			}
+			if len(g.branchCache) >= maxGitHubCacheItems {
+				clear(g.branchCache)
+			}
+		}
+		g.branchCache[bKey] = githubBranchEntry{sha: sha, etag: etag, expiresAt: now.Add(githubFetchCacheTTL)}
+		g.mu.Unlock()
 	}
-	sha := strings.TrimSpace(string(body))
-	if !commitSHA.MatchString(sha) {
-		return nil, &FetchError{"GitHub did not return a commit for the template branch"}
+
+	sKey := githubSnapKey{api: api, tokenScope: tokenScope, owner: owner, name: name, sha: sha, subdir: subdir}
+	g.mu.Lock()
+	if sEntry, ok := g.snapCache[sKey]; ok && now.Before(sEntry.expiresAt) {
+		cloned := maps.Clone(sEntry.files)
+		g.mu.Unlock()
+		return &Snapshot{Commit: sha, Files: cloned}, nil
 	}
+	g.mu.Unlock()
+
 	// GitHub redirects to a short-lived codeload URL; the client drops Authorization on the way.
-	resp, err := g.open(ctx, api+"/repos/"+owner+"/"+name+"/tarball/"+sha, "", token)
+	resp, err := g.open(ctx, api+"/repos/"+owner+"/"+name+"/tarball/"+sha, "", token, "")
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +211,22 @@ func (g *GitHub) Fetch(ctx context.Context, orgID, repo, branch, subdir string) 
 	if err := workerbundle.ValidateApp(files); err != nil {
 		return nil, &FetchError{"template source cannot be copied: " + strings.TrimPrefix(err.Error(), "worker: ")}
 	}
+	g.mu.Lock()
+	if g.snapCache == nil {
+		g.snapCache = map[githubSnapKey]githubSnapEntry{}
+	}
+	if len(g.snapCache) >= maxGitHubCacheItems {
+		for k, v := range g.snapCache {
+			if !now.Before(v.expiresAt) {
+				delete(g.snapCache, k)
+			}
+		}
+		if len(g.snapCache) >= maxGitHubCacheItems {
+			clear(g.snapCache)
+		}
+	}
+	g.snapCache[sKey] = githubSnapEntry{files: maps.Clone(files), expiresAt: now.Add(githubFetchCacheTTL)}
+	g.mu.Unlock()
 	return &Snapshot{Commit: sha, Files: files}, nil
 }
 
@@ -121,7 +242,7 @@ func githubRepo(repo string) (owner, name string, ok bool) {
 	return parts[0], parts[1], true
 }
 
-func (g *GitHub) open(ctx context.Context, u, accept, token string) (*http.Response, error) {
+func (g *GitHub) open(ctx context.Context, u, accept, token, ifNoneMatch string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, &FetchError{"could not fetch the template source"}
@@ -131,6 +252,9 @@ func (g *GitHub) open(ctx context.Context, u, accept, token string) (*http.Respo
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
 	req.Header.Set("User-Agent", "berth-panel")
 	c := g.Client
@@ -144,7 +268,7 @@ func (g *GitHub) open(ctx context.Context, u, accept, token string) (*http.Respo
 		}
 		return nil, &FetchError{"could not reach GitHub to fetch the template source"}
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && !(ifNoneMatch != "" && resp.StatusCode == http.StatusNotModified) {
 		resp.Body.Close()
 		msg := fmt.Sprintf("GitHub answered %d when fetching the template source", resp.StatusCode)
 		if resp.StatusCode == http.StatusNotFound && token == "" {
@@ -155,17 +279,21 @@ func (g *GitHub) open(ctx context.Context, u, accept, token string) (*http.Respo
 	return resp, nil
 }
 
-func (g *GitHub) get(ctx context.Context, u, accept, token string, limit int64) ([]byte, error) {
-	resp, err := g.open(ctx, u, accept, token)
+func (g *GitHub) getConditional(ctx context.Context, u, accept, token, ifNoneMatch string, limit int64) (body []byte, etag string, notModified bool, err error) {
+	resp, err := g.open(ctx, u, accept, token, ifNoneMatch)
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	defer resp.Body.Close()
+	etag = resp.Header.Get("ETag")
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, etag, true, nil
+	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
-		return nil, &FetchError{"could not read GitHub's answer"}
+		return nil, "", false, &FetchError{"could not read GitHub's answer"}
 	}
-	return b, nil
+	return b, etag, false, nil
 }
 
 type limitedReader struct {

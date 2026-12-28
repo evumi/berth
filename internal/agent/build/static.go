@@ -29,6 +29,7 @@ import (
 	"github.com/moby/buildkit/session/auth/authprovider"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
 	"github.com/moby/buildkit/util/progress/progressui"
+	"github.com/railwayapp/railpack/core/plan"
 	"github.com/tonistiigi/fsutil"
 	"golang.org/x/sync/errgroup"
 
@@ -351,7 +352,11 @@ func (b *Builder) buildStaticWithBuildKit(
 		secrets[k] = []byte(v)
 	}
 
-	var kind string
+	var (
+		kind   string
+		rpPlan *plan.BuildPlan
+		rpEnv  map[string]string
+	)
 	sel, err := selectStaticFrontend(co.Root, co.Dir, req.GetDockerfilePath(), spec.buildCommand)
 	if err != nil {
 		return nil, "", err
@@ -404,30 +409,16 @@ func (b *Builder) buildStaticWithBuildKit(
 
 	default:
 		kind = KindStaticRailpack
-		planDir, err := os.MkdirTemp(b.cfg.TempDir, "berth-plan-")
+		rpEnv = map[string]string{}
+		maps.Copy(rpEnv, req.GetBuildEnv())
+		maps.Copy(rpEnv, req.GetBuildSecrets())
+		rpPlan, err = planRailpackPlan(ctx, co.Dir, rpEnv, out)
 		if err != nil {
-			return nil, "", fmt.Errorf("static: plan dir: %w", err)
-		}
-		defer os.RemoveAll(planDir)
-		env := map[string]string{}
-		maps.Copy(env, req.GetBuildEnv())
-		maps.Copy(env, req.GetBuildSecrets())
-		if err := planRailpack(ctx, co.Dir, planDir, env, out); err != nil {
 			return nil, "", err
 		}
-		for k, v := range env {
+		for k, v := range rpEnv {
 			secrets[k] = []byte(v)
 		}
-		planFS, err := fsutil.NewFS(planDir)
-		if err != nil {
-			return nil, "", fmt.Errorf("static: plan dir: %w", err)
-		}
-		solve.LocalMounts["dockerfile"] = planFS
-		solve.Frontend = "gateway.v0"
-		solve.FrontendAttrs["source"] = b.cfg.RailpackFrontend
-		solve.FrontendAttrs["filename"] = railpackPlanFile
-		solve.FrontendAttrs["build-arg:cache-key"] = railpackCacheKey(req.GetOrgId(), req.GetProjectId(), previewEnv(req))
-		solve.FrontendAttrs["build-arg:secrets-hash"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
 	}
 
 	out.Line("==> builder: " + kind)
@@ -439,11 +430,17 @@ func (b *Builder) buildStaticWithBuildKit(
 		}),
 	}
 
+	releaseSlot, err := b.acquireBuildSlot(ctx, out)
+	if err != nil {
+		return nil, "", err
+	}
+	defer releaseSlot()
+
 	var bk *bkclient.Client
 	var release func()
 	err = runStage(ctx, out, "preparing BuildKit", func() error {
 		var aerr error
-		bk, release, aerr = b.daemons.acquire(ctx, pool{org: req.GetOrgId(), preview: req.GetPreview()}, out)
+		bk, release, aerr = b.daemons.acquireWithCA(ctx, pool{org: req.GetOrgId(), preview: req.GetPreview()}, pushRegistryCA(req.GetPush()), out)
 		return aerr
 	})
 	if err != nil {
@@ -478,12 +475,36 @@ func (b *Builder) buildStaticWithBuildKit(
 		}
 		eg, egCtx := errgroup.WithContext(ctx)
 		inner := gateway.SolveRequest{Frontend: solve.Frontend, FrontendOpt: solve.FrontendAttrs}
+		_, noCache := solve.FrontendAttrs["no-cache"]
 		solve.Frontend, solve.FrontendAttrs = "", nil
 		eg.Go(func() error {
 			_, err := bk.Build(egCtx, solve, "berth-static", func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
-				res, err := c.Solve(ctx, inner)
-				if err != nil {
-					return nil, err
+				var (
+					res *gateway.Result
+					err error
+				)
+				if rpPlan != nil {
+					pbDef, imgBytes, lerr := buildRailpackLLB(ctx, rpPlan, railpackLLBOpts{
+						Platform:  req.GetPlatform(),
+						OrgKey:    b.orgHashKey(req.GetOrgId()),
+						Env:       rpEnv,
+						CacheKey:  railpackCacheKey(req.GetOrgId(), req.GetProjectId(), previewEnv(req)),
+						SessionID: c.BuildOpts().SessionID,
+						NoCache:   noCache,
+					})
+					if lerr != nil {
+						return nil, lerr
+					}
+					res, err = c.Solve(ctx, gateway.SolveRequest{Definition: pbDef})
+					if err != nil {
+						return nil, err
+					}
+					res.AddMeta(exptypes.ExporterImageConfigKey, imgBytes)
+				} else {
+					res, err = c.Solve(ctx, inner)
+					if err != nil {
+						return nil, err
+					}
 				}
 				ref, err := res.SingleRef()
 				if err != nil {

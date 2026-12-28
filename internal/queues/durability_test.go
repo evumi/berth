@@ -348,7 +348,7 @@ func TestTickAndClaimTrimExpiredDLQ(t *testing.T) {
 							out[i] = &agentpb.ValkeyReply{IsArray: true}
 						}
 					case "WAITAOF":
-						out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{IsInt: true, Int: 1}, {IsInt: true, Int: 0}}}
+						t.Fatalf("mode %s unexpectedly sent WAITAOF", mode)
 					default:
 						t.Fatalf("unexpected command %q", string(c[0]))
 					}
@@ -368,5 +368,130 @@ func TestTickAndClaimTrimExpiredDLQ(t *testing.T) {
 				t.Fatalf("mode %s: sawDLQCheck=%v sawScript=%v, want both true", mode, sawDLQCheck, sawScript)
 			}
 		})
+	}
+}
+
+func TestActiveClaimAndTickNeverWaitAOF(t *testing.T) {
+	d := Def{Env: "e", Name: "active"}
+	now := time.UnixMilli(1761470000000)
+	t.Run("claim", func(t *testing.T) {
+		sawScript := false
+		ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+			out := make([]*agentpb.ValkeyReply, len(cmds))
+			for i, c := range cmds {
+				switch string(c[0]) {
+				case "WAITAOF":
+					t.Fatal("Claim must not invoke WAITAOF")
+				case "XLEN":
+					out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 1}
+				case "ZRANGEBYSCORE":
+					out[i] = &agentpb.ValkeyReply{IsArray: true}
+				case "EVALSHA", "EVAL":
+					sawScript = true
+					out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{
+						IsArray: true,
+						Array: []*agentpb.ValkeyReply{
+							{Str: []byte("msg_1")},
+							{Str: []byte("sealed")},
+							{Str: []byte("")},
+							{IsInt: true, Int: 1},
+							{Str: []byte("1761470000000")},
+							{Str: []byte("0")},
+						},
+					}}}
+				default:
+					t.Fatalf("unexpected command %q", string(c[0]))
+				}
+			}
+			return out, nil
+		})
+		cl, err := Claim(context.Background(), ex, d, now, 10, time.Minute, 0, 0, "n")
+		if err != nil || len(cl) != 1 || cl[0].ID != "msg_1" || !sawScript {
+			t.Fatalf("claim=%+v err=%v sawScript=%v", cl, err, sawScript)
+		}
+	})
+	t.Run("tick", func(t *testing.T) {
+		sawScript := false
+		ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+			out := make([]*agentpb.ValkeyReply, len(cmds))
+			for i, c := range cmds {
+				switch string(c[0]) {
+				case "WAITAOF":
+					t.Fatal("Tick must not invoke WAITAOF")
+				case "ZRANGEBYSCORE":
+					out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte("msg_due")}}}
+				case "EVALSHA", "EVAL":
+					sawScript = true
+					out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 1}
+				default:
+					t.Fatalf("unexpected command %q", string(c[0]))
+				}
+			}
+			return out, nil
+		})
+		if err := Tick(context.Background(), ex, d, now, "n"); err != nil || !sawScript {
+			t.Fatalf("tick err=%v sawScript=%v", err, sawScript)
+		}
+	})
+	t.Run("replicated_claim_and_tick_preserve_waitaof", func(t *testing.T) {
+		for _, mode := range []string{"claim", "tick"} {
+			for _, replicaCount := range []int64{1, 0} {
+				sawWaitAOF := false
+				ex := replicatedExec{func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+					out := make([]*agentpb.ValkeyReply, len(cmds))
+					for i, c := range cmds {
+						switch string(c[0]) {
+						case "XLEN":
+							out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 1}
+						case "ZRANGEBYSCORE":
+							out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte("msg_due")}}}
+						case "EVALSHA", "EVAL":
+							if mode == "tick" {
+								out[i] = &agentpb.ValkeyReply{IsInt: true, Int: 1}
+							} else {
+								out[i] = &agentpb.ValkeyReply{IsArray: true}
+							}
+						case "WAITAOF":
+							sawWaitAOF = true
+							if string(c[1]) != "1" || string(c[2]) != "1" {
+								t.Fatalf("mode %s WAITAOF args = %q", mode, c)
+							}
+							out[i] = &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{IsInt: true, Int: 1}, {IsInt: true, Int: replicaCount}}}
+						default:
+							t.Fatalf("unexpected command %q", string(c[0]))
+						}
+					}
+					return out, nil
+				}}
+				var err error
+				if mode == "tick" {
+					err = Tick(context.Background(), ex, d, now, "n")
+				} else {
+					_, err = Claim(context.Background(), ex, d, now, 10, time.Minute, 0, 0, "n")
+				}
+				if !sawWaitAOF {
+					t.Fatalf("replicated %s omitted WAITAOF", mode)
+				}
+				if replicaCount == 1 && err != nil {
+					t.Fatalf("replicated %s failed with acked replica: %v", mode, err)
+				}
+				if replicaCount == 0 && !errors.Is(err, ErrDurabilityUnknown) {
+					t.Fatalf("replicated %s without replica ack err=%v, want ErrDurabilityUnknown", mode, err)
+				}
+			}
+		}
+	})
+}
+
+func TestPublishEmitsWakeEvent(t *testing.T) {
+	if !strings.Contains(scriptPublish, `redis.call("PUBLISH", b .. "wake", "1")`) {
+		t.Fatal("scriptPublish missing PUBLISH wake event")
+	}
+	if !strings.Contains(luaLib, `redis.call("PUBLISH", b .. "wake", "1")`) {
+		t.Fatal("luaLib ready() missing PUBLISH wake event")
+	}
+	d := Def{Env: "env1", Name: "jobs"}
+	if got := d.WakeChannel(); got != "e:env1:q:jobs:wake" {
+		t.Fatalf("WakeChannel() = %q", got)
 	}
 }

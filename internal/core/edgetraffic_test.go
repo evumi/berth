@@ -269,3 +269,26 @@ func TestCanonicalTrafficHostAndExtractReferrerHost(t *testing.T) {
 		}
 	}
 }
+
+func TestEdgeTrafficHotPathAllocsAndEdgeCases(t *testing.T) {
+	// Edge cases for NormalizeTrafficRoute (trailing slash, leading non-slash, multiple dynamic segments)
+	for _, tc := range []struct{ in, want string }{
+		{"", "/"},
+		{"/", "/"},
+		{"no-slash", "no-slash"},
+		{"/42", "/:id"},
+		{"/users/42/", "/users/:id/"},
+		{"/a/123/b/456/c", "/a/:id/b/:id/c"},
+		{"/static//empty", "/static//empty"},
+	} {
+		if got := NormalizeTrafficRoute(tc.in); got != tc.want {
+			t.Errorf("NormalizeTrafficRoute(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = NormalizeTrafficRoute("/docs/getting-started/overview")
+		_ = CanonicalTrafficHost("fluxaipro.art")
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs for static NormalizeTrafficRoute and canonical host, got %.1f", allocs)
+	}
+}

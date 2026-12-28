@@ -23,6 +23,10 @@ type credentials struct {
 	// GrantID names the panel grant behind Token, so a login replacing this sign-in can tell
 	// whether another login switched it meanwhile. Empty in credentials saved before it existed.
 	GrantID string `json:"grant_id,omitempty"`
+	// Persisted OAuth endpoints (validated against Panel origin) avoid an extra OIDC discovery
+	// round-trip on every refresh or logout.
+	TokenEndpoint      string `json:"token_endpoint,omitempty"`
+	RevocationEndpoint string `json:"revocation_endpoint,omitempty"`
 }
 
 type store struct {
@@ -156,7 +160,11 @@ func (s store) save(c *credentials) error {
 	if err != nil {
 		return err
 	}
-	return s.writeFile(s.path(c.Panel), b)
+	if err := s.writeFile(s.path(c.Panel), b); err != nil {
+		return err
+	}
+	updateTokenCache(s, c.Panel, c.Token)
+	return nil
 }
 
 func (s store) writeFile(path string, b []byte) error {

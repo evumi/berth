@@ -101,7 +101,7 @@ func (r *Runner) RunVolumeBackup(ctx context.Context, req *agentpb.RunVolumeBack
 		upload := make(chan error, 1)
 		go func(key string) {
 			_, err := s3.PutObject(ctx, req.GetTarget().GetBucket(), key, pr, -1, minio.PutObjectOptions{
-				ContentType: contentType, PartSize: partSize,
+				ContentType: contentType, PartSize: partSize, NumThreads: 4,
 			})
 			_ = pr.CloseWithError(err)
 			upload <- err

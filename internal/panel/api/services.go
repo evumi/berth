@@ -531,16 +531,80 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.routesChanged(ctx)
 	}
 	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID})
+	s.emitOrgEvent(os.OrgID(), orgEvent{Kind: "service", ProjectID: p.ID, ServiceID: svc.ID})
 	writeJSON(w, http.StatusCreated, outService(&svc))
 }
 
 func (s *server) getService(w http.ResponseWriter, r *http.Request) {
-	svc, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service"))
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, outService(svc))
+	incStatus := hasInclude(r, "status")
+	incProj := hasInclude(r, "project")
+	incEnvs := hasInclude(r, "environments")
+	if !incStatus && !incProj && !incEnvs {
+		writeJSON(w, http.StatusOK, outService(svc))
+		return
+	}
+	if incProj || incEnvs {
+		if err := requireBearerScope(r, oauth.ScopeProjectsRead); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	type serviceDetailOut struct {
+		serviceOut
+		Environments        []envStatus        `json:"environments,omitempty"`
+		Project             *core.Project      `json:"project,omitempty"`
+		ProjectEnvironments []core.Environment `json:"project_environments,omitempty"`
+	}
+	out := serviceDetailOut{serviceOut: outService(svc)}
+	if incProj {
+		p, err := os.Project(ctx, svc.ProjectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		out.Project = p
+	}
+	var envs []core.Environment
+	if incEnvs || incStatus {
+		es, err := os.Environments(ctx, svc.ProjectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		envs = es
+		if incEnvs {
+			out.ProjectEnvironments = es
+		}
+	}
+	if incStatus && len(envs) > 0 {
+		ps, err := loadProjectSummaries(ctx, os, s.d.Store.System(), svc.ProjectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		ps.outages = s.ingressOutages(ctx)
+		statuses := make([]envStatus, 0, len(envs))
+		for _, e := range envs {
+			if e.Status == core.EnvDeleted {
+				continue
+			}
+			st, err := ps.summary(ctx, svc, &e)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			statuses = append(statuses, st)
+		}
+		out.Environments = statuses
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // patchService merges the JSON body onto the stored service (fields absent from the body keep

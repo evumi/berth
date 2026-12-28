@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -65,7 +67,7 @@ func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes in
 		RetentionDays: retentionDays,
 	}
 
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return usage, err
 	}
@@ -79,22 +81,25 @@ func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes in
 	usage.WarmBytes = warmDirDiskBytes(h.dir)
 	usage.TotalBytes = usage.TracesBytes + usage.MetricsBytes
 
-	tdb, err := h.getTracesDB(ctx, false, s.now())
+	tdb, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return usage, err
 	}
 	if tdb != nil {
-		var (
-			count int64
-			minNS sql.NullInt64
-		)
-		if err := tdb.QueryRowContext(ctx, `SELECT COUNT(*), MIN(started_at_ns) FROM trace_summaries`).Scan(&count, &minNS); err != nil {
+		var count int64
+		if err := tdb.QueryRowContext(ctx, `SELECT COALESCE(SUM(trace_count), 0) FROM trace_usage`).Scan(&count); err != nil {
 			return usage, err
 		}
 		usage.TraceCount = count
-		if count > 0 && minNS.Valid && minNS.Int64 > 0 {
-			t := time.Unix(0, minNS.Int64).UTC()
-			usage.OldestTraceAt = &t
+		if count > 0 {
+			var minNS sql.NullInt64
+			if err := tdb.QueryRowContext(ctx, `SELECT MIN(started_at_ns) FROM trace_summaries`).Scan(&minNS); err != nil {
+				return usage, err
+			}
+			if minNS.Valid && minNS.Int64 > 0 {
+				t := time.Unix(0, minNS.Int64).UTC()
+				usage.OldestTraceAt = &t
+			}
 		}
 	}
 	return usage, nil
@@ -207,13 +212,17 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 				if n < pruneChunkSize {
 					break
 				}
+				if err := yieldWriteMu(ctx, &h.writeMu); err != nil {
+					return deletedTraces, err
+				}
 			}
+			_, _ = tdb.ExecContext(ctx, `DELETE FROM service_map_1h WHERE bucket_ts < ?`, (traceCutoffNS/1e9/3600)*3600)
 		}
 		if ok, err := h.hasErrorSchema(ctx, tdb); err != nil {
 			return deletedTraces, err
 		} else if ok {
 			hasErrSchema = true
-			if err := pruneExpiredErrors(ctx, tdb, errorCutoffMS, error1mCutoffMS); err != nil {
+			if err := pruneExpiredErrors(ctx, &h.writeMu, tdb, h.orgID, errorCutoffMS, error1mCutoffMS); err != nil {
 				return deletedTraces, err
 			}
 			if warmRetentionDays > 0 {
@@ -232,7 +241,7 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 	if mdb != nil {
 		red1mCutoff := now.Add(-time.Duration(min(retentionDays, red1mRetentionDays)) * 24 * time.Hour).Unix()
 		red1hCutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
-		n1m, err := deleteMetricBucketsBefore(ctx, mdb, "service_red_1m", red1mCutoff, pruneChunkSize)
+		n1m, err := deleteMetricBucketsBefore(ctx, &h.writeMu, mdb, "service_red_1m", red1mCutoff, pruneChunkSize)
 		deletedMetrics += n1m
 		if err != nil {
 			if deletedMetrics > 0 {
@@ -240,7 +249,7 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			}
 			return deletedTraces, err
 		}
-		n1h, err := deleteMetricBucketsBefore(ctx, mdb, "service_red_1h", red1hCutoff, pruneChunkSize)
+		n1h, err := deleteMetricBucketsBefore(ctx, &h.writeMu, mdb, "service_red_1h", red1hCutoff, pruneChunkSize)
 		deletedMetrics += n1h
 		if err != nil {
 			if deletedMetrics > 0 {
@@ -276,8 +285,8 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 	metricsBytes := dbDiskBytes(h.metricsPath)
 
 	// 2a. Trim metrics.db first whenever it exceeds its 20% share of maxBytes (oldest
-	// 1m buckets first, then oldest 1h buckets), then re-measure totalBytes so oversized
-	// metrics never force unnecessary trace eviction.
+	// 1m buckets first, then oldest 1h buckets), deleting chunks while tracking live
+	// SQLite page count and running reclaimDB once per pass rather than every 2,000 rows.
 	var warmState otelWarmState
 	if warmRetentionDays > 0 {
 		warmState = h.loadWarmState()
@@ -292,20 +301,36 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 				beforeSec = warmState.REDWatermark
 			}
 			for metricsBytes > metricsWatermark {
-				n, maxDelTS, err := deleteOldestMetricBuckets(ctx, mdb, table, beforeSec, pruneChunkSize)
-				deletedMetrics += n
-				if err != nil {
-					if deletedMetrics > 0 {
-						_ = refreshMetricUsage(ctx, mdb)
+				passDeleted := int64(0)
+				for predictedDBBytes(ctx, mdb, metricsBytes) > metricsWatermark {
+					n, maxDelTS, err := deleteOldestMetricBuckets(ctx, mdb, table, beforeSec, pruneChunkSize)
+					deletedMetrics += n
+					passDeleted += n
+					if err != nil {
+						if deletedMetrics > 0 {
+							_ = refreshMetricUsage(ctx, mdb)
+						}
+						return deletedTraces, err
 					}
-					return deletedTraces, err
+					if n == 0 {
+						break
+					}
+					if table == "service_red_1h" && warmRetentionDays > 0 && maxDelTS >= warmState.REDHotPrunedBefore {
+						warmState.REDHotPrunedBefore = maxDelTS + 1
+						_ = h.saveWarmState(warmState)
+					}
+					if n < pruneChunkSize {
+						break
+					}
+					if err := yieldWriteMu(ctx, &h.writeMu); err != nil {
+						if deletedMetrics > 0 {
+							_ = refreshMetricUsage(ctx, mdb)
+						}
+						return deletedTraces, err
+					}
 				}
-				if n == 0 {
+				if passDeleted == 0 {
 					break
-				}
-				if table == "service_red_1h" && warmRetentionDays > 0 && maxDelTS >= warmState.REDHotPrunedBefore {
-					warmState.REDHotPrunedBefore = maxDelTS + 1
-					_ = h.saveWarmState(warmState)
 				}
 				reclaimDB(ctx, mdb)
 				newMetricsBytes := dbDiskBytes(h.metricsPath)
@@ -339,9 +364,8 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 	metricsBytes = dbDiskBytes(h.metricsPath)
 	totalBytes := tracesBytes + metricsBytes
 
-	// 2b. Evict oldest traces until total <= 85% watermark.
-	// In pause_prune mode, restrict size-based eviction to traces strictly before coldWMSec
-	// (or skip completely when coldWMSec <= 0) so unarchived traces are never silently dropped.
+	// 2b. Evict oldest traces until predicted post-reclaim size <= 85% watermark, releasing
+	// writeMu between chunks and running reclaimDB once when the target is reached.
 	if tdb != nil && totalBytes > maxBytes {
 		canEvictTraces := !coldPause || coldWMSec > 0
 		var maxTraceNS int64
@@ -349,13 +373,34 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			maxTraceNS = coldWMSec * 1e9
 		}
 		for canEvictTraces && totalBytes > watermark {
-			excess := totalBytes - watermark
-			n, err := deleteOldestTracesForBytes(ctx, tdb, tracesBytes, excess, maxTraceNS, pruneChunkSize)
-			deletedTraces += n
-			if err != nil {
-				return deletedTraces, err
+			passDeleted := int64(0)
+			for {
+				predTraces := predictedDBBytes(ctx, tdb, tracesBytes)
+				if predTraces+metricsBytes <= watermark {
+					break
+				}
+				excess := predTraces + metricsBytes - watermark
+				n, err := deleteOldestTracesForBytes(ctx, tdb, predTraces, excess, maxTraceNS, pruneChunkSize)
+				deletedTraces += n
+				passDeleted += n
+				if err != nil {
+					return deletedTraces, err
+				}
+				if n == 0 {
+					break
+				}
+				if n < pruneChunkSize {
+					// Short chunk means we either hit our byte estimate or exhausted traces;
+					// check predicted size or reclaim once.
+					if predictedDBBytes(ctx, tdb, tracesBytes)+metricsBytes <= watermark {
+						break
+					}
+				}
+				if err := yieldWriteMu(ctx, &h.writeMu); err != nil {
+					return deletedTraces, err
+				}
 			}
-			if n == 0 {
+			if passDeleted == 0 {
 				break
 			}
 			reclaimDB(ctx, tdb)
@@ -363,7 +408,6 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			metricsBytes = dbDiskBytes(h.metricsPath)
 			newTotal := newTracesBytes + metricsBytes
 			if newTotal >= totalBytes {
-				// Re-check if any evictable traces remain; if file is already at minimum schema pages, stop.
 				var rem int64
 				q := `SELECT COUNT(*) FROM trace_summaries`
 				var qargs []any
@@ -391,19 +435,32 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 			if warmRetentionDays == 0 || maxIssueMS > 0 {
 				for _, onlyStale := range []bool{true, false} {
 					for totalBytes > watermark {
-						n, maxDelMS, err := deleteOldestErrorIssues(ctx, tdb, onlyStale, maxIssueMS, errorPruneChunkSize)
-						if err != nil {
-							return deletedTraces, err
-						}
-						if n == 0 {
-							break
-						}
-						if warmRetentionDays > 0 && maxDelMS > 0 {
-							nextPruned := maxDelMS/1000 + 1
-							if nextPruned > warmState.ErrorHotPrunedBefore {
-								warmState.ErrorHotPrunedBefore = nextPruned
-								_ = h.saveWarmState(warmState)
+						passDeleted := int64(0)
+						for predictedDBBytes(ctx, tdb, tracesBytes)+metricsBytes > watermark {
+							n, maxDelMS, err := deleteOldestErrorIssues(ctx, tdb, onlyStale, maxIssueMS, errorPruneChunkSize)
+							if err != nil {
+								return deletedTraces, err
 							}
+							passDeleted += n
+							if n == 0 {
+								break
+							}
+							if warmRetentionDays > 0 && maxDelMS > 0 {
+								nextPruned := maxDelMS/1000 + 1
+								if nextPruned > warmState.ErrorHotPrunedBefore {
+									warmState.ErrorHotPrunedBefore = nextPruned
+									_ = h.saveWarmState(warmState)
+								}
+							}
+							if n < errorPruneChunkSize {
+								break
+							}
+							if err := yieldWriteMu(ctx, &h.writeMu); err != nil {
+								return deletedTraces, err
+							}
+						}
+						if passDeleted == 0 {
+							break
 						}
 						reclaimDB(ctx, tdb)
 						newTracesBytes := dbDiskBytes(h.tracesPath)
@@ -439,11 +496,24 @@ func (s *Store) PruneOrgWithWarm(ctx context.Context, orgID, orgSlug string, ret
 		const sourceMapPruneChunkSize = 10
 		if totalBytes > watermark && hasSourceMapSchema(ctx, tdb) {
 			for totalBytes > watermark {
-				n, err := deleteOldestSourceMaps(ctx, tdb, sourceMapPruneChunkSize)
-				if err != nil {
-					return deletedTraces, err
+				passDeleted := int64(0)
+				for predictedDBBytes(ctx, tdb, tracesBytes)+metricsBytes > watermark {
+					n, err := deleteOldestSourceMaps(ctx, tdb, sourceMapPruneChunkSize)
+					if err != nil {
+						return deletedTraces, err
+					}
+					passDeleted += n
+					if n == 0 {
+						break
+					}
+					if n < sourceMapPruneChunkSize {
+						break
+					}
+					if err := yieldWriteMu(ctx, &h.writeMu); err != nil {
+						return deletedTraces, err
+					}
 				}
-				if n == 0 {
+				if passDeleted == 0 {
 					break
 				}
 				reclaimDB(ctx, tdb)
@@ -633,7 +703,37 @@ func deleteTraceVictims(ctx context.Context, tx *sql.Tx, victims []traceRowMeta)
 	return nil
 }
 
-func deleteMetricBucketsBefore(ctx context.Context, db *sql.DB, table string, cutoffSec int64, chunk int) (int64, error) {
+func yieldWriteMu(ctx context.Context, mu *sync.RWMutex) error {
+	mu.Unlock()
+	select {
+	case <-ctx.Done():
+		mu.Lock()
+		return ctx.Err()
+	default:
+		runtime.Gosched()
+	}
+	mu.Lock()
+	return nil
+}
+
+// predictedDBBytes estimates the post-incremental_vacuum on-disk size of db using SQLite's
+// header page counters ((page_count - freelist_count) * page_size) in O(1) without running
+// incremental_vacuum or WAL checkpointing on every chunk.
+func predictedDBBytes(ctx context.Context, db *sql.DB, fallback int64) int64 {
+	var pageCount, freeCount, pageSize int64
+	if err := db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pageCount); err != nil {
+		return fallback
+	}
+	if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeCount); err != nil {
+		return fallback
+	}
+	if err := db.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil || pageSize <= 0 {
+		return fallback
+	}
+	return max((pageCount-freeCount)*pageSize, 0)
+}
+
+func deleteMetricBucketsBefore(ctx context.Context, mu *sync.RWMutex, db *sql.DB, table string, cutoffSec int64, chunk int) (int64, error) {
 	var total int64
 	for {
 		res, err := db.ExecContext(ctx, `DELETE FROM `+table+`
@@ -646,6 +746,9 @@ func deleteMetricBucketsBefore(ctx context.Context, db *sql.DB, table string, cu
 		total += n
 		if n < int64(chunk) {
 			return total, nil
+		}
+		if err := yieldWriteMu(ctx, mu); err != nil {
+			return total, err
 		}
 	}
 }
@@ -705,14 +808,37 @@ func deleteOldestMetricBuckets(ctx context.Context, db *sql.DB, table string, be
 	return int64(len(rowIDs)), maxTS, nil
 }
 
-func pruneExpiredErrors(ctx context.Context, db *sql.DB, errorCutoffMS, error1mCutoffMS int64) error {
-	if _, err := db.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE bucket_ts < ?`, errorCutoffMS); err != nil {
+func pruneExpiredErrors(ctx context.Context, mu *sync.RWMutex, db *sql.DB, orgID string, errorCutoffMS, error1mCutoffMS int64) error {
+	// Include org_id = ? in all 3 predicates so SQLite drives directly off
+	// idx_error_buckets_org_ts, idx_error_events_1m_org_ts, and idx_error_issue_buckets_1m_org_ts.
+	deleteErrChunks := func(q string, args ...any) error {
+		for {
+			res, err := db.ExecContext(ctx, q, args...)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			if n < pruneChunkSize {
+				return nil
+			}
+			if err := yieldWriteMu(ctx, mu); err != nil {
+				return err
+			}
+		}
+	}
+	if err := deleteErrChunks(`DELETE FROM error_buckets_1h WHERE (issue_id, bucket_ts) IN
+		(SELECT issue_id, bucket_ts FROM error_buckets_1h WHERE org_id = ? AND bucket_ts < ? LIMIT ?)`,
+		orgID, errorCutoffMS, pruneChunkSize); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM error_events_1m WHERE bucket_ts < ?`, error1mCutoffMS); err != nil {
+	if err := deleteErrChunks(`DELETE FROM error_events_1m WHERE (org_id, service_id, environment_id, bucket_ts) IN
+		(SELECT org_id, service_id, environment_id, bucket_ts FROM error_events_1m WHERE org_id = ? AND bucket_ts < ? LIMIT ?)`,
+		orgID, error1mCutoffMS, pruneChunkSize); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM error_issue_buckets_1m WHERE bucket_ts < ?`, error1mCutoffMS); err != nil {
+	if err := deleteErrChunks(`DELETE FROM error_issue_buckets_1m WHERE (issue_id, bucket_ts) IN
+		(SELECT issue_id, bucket_ts FROM error_issue_buckets_1m WHERE org_id = ? AND bucket_ts < ? LIMIT ?)`,
+		orgID, error1mCutoffMS, pruneChunkSize); err != nil {
 		return err
 	}
 	for {
@@ -722,6 +848,9 @@ func pruneExpiredErrors(ctx context.Context, db *sql.DB, errorCutoffMS, error1mC
 		}
 		if n < 500 {
 			break
+		}
+		if err := yieldWriteMu(ctx, mu); err != nil {
+			return err
 		}
 	}
 	return nil

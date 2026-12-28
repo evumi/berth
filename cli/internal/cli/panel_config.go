@@ -61,12 +61,18 @@ func (s store) savePanel(panel string) error {
 // Pin a legacy single login once. A selected panel remains selected even after
 // logout, so removing credentials never silently redirects work to another panel.
 func (s store) defaultPanel(ctx context.Context) (string, error) {
+	// Lock-free fast path: read config.json directly before taking config.json.lock.
+	// The lock is only needed when migrating a legacy single-login layout.
+	panel, err := s.configuredPanel()
+	if err != nil || panel != "" {
+		return panel, err
+	}
 	unlock, err := s.lockFile(ctx, filepath.Join(s.dir, "config.json.lock"))
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-	panel, err := s.configuredPanel()
+	panel, err = s.configuredPanel()
 	if err != nil || panel != "" {
 		return panel, err
 	}

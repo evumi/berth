@@ -2,7 +2,6 @@ package objectstorage
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,7 +64,11 @@ func (m *Manager) mirrorBucket(ctx context.Context, source, target Client, bucke
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	jobs := make(chan Object)
+	type mirrorJob struct {
+		obj       Object
+		targetHit bool
+	}
+	jobs := make(chan mirrorJob)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var first error
@@ -79,21 +82,23 @@ func (m *Manager) mirrorBucket(ctx context.Context, source, target Client, bucke
 	}
 	for range 3 {
 		wg.Go(func() {
-			for o := range jobs {
-				existing, err := target.Stat(ctx, bucketName, o.Key)
-				if err != nil && !notFoundObject(err) {
-					fail(err)
-					return
+			for j := range jobs {
+				if j.targetHit {
+					existing, err := target.Stat(ctx, bucketName, j.obj.Key)
+					if err != nil && !notFoundObject(err) {
+						fail(err)
+						return
+					}
+					if !needsCopy(mode, existing, err == nil, j.obj) {
+						continue
+					}
 				}
-				if !needsCopy(mode, existing, err == nil, o) {
-					continue
-				}
-				release, err := m.transferSlot(ctx)
+				release, err := m.bgTransferSlot(ctx)
 				if err != nil {
 					fail(err)
 					return
 				}
-				n, err := copyObject(ctx, source, target, bucketName, bucketName, o.Key)
+				n, err := copyObject(ctx, source, target, bucketName, bucketName, j.obj.Key)
 				release()
 				if err != nil {
 					fail(err)
@@ -106,34 +111,71 @@ func (m *Manager) mirrorBucket(ctx context.Context, source, target Client, bucke
 			}
 		})
 	}
-	cursor := ""
+	srcStream := &listStream{c: source, bucket: bucketName}
+	tgtStream := &listStream{c: target, bucket: bucketName}
+	tgtAvailable := true
 scan:
 	for {
-		page, err := source.List(ctx, bucketName, "", cursor, 1000, true)
+		srcObj, hasSrc, err := srcStream.peek(ctx)
 		if err != nil {
 			fail(err)
 			break
 		}
-		for _, o := range page.Items {
-			if !since.IsZero() && o.LastModified.Before(since) {
+		if !hasSrc {
+			break
+		}
+		srcStream.advance()
+
+		if !since.IsZero() && srcObj.LastModified.Before(since) {
+			continue
+		}
+		st.scanned.Add(1)
+		st.scannedBytes.Add(srcObj.Size)
+
+		// Merge-join source and target listings to avoid Stat() HEAD storms on unchanged objects.
+		skip := false
+		targetHit := false
+		for tgtAvailable {
+			tgtObj, hasTgt, err := tgtStream.peek(ctx)
+			if err != nil {
+				tgtAvailable = false
+				targetHit = true
+				break
+			}
+			if !hasTgt {
+				tgtAvailable = false
+				break
+			}
+			if tgtObj.Key < srcObj.Key {
+				tgtStream.advance()
 				continue
 			}
-			st.scanned.Add(1)
-			st.scannedBytes.Add(o.Size)
-			select {
-			case jobs <- o:
-			case <-ctx.Done():
-				break scan
+			if tgtObj.Key == srcObj.Key {
+				tgtStream.advance()
+				targetHit = true
+				switch mode {
+				case mirrorMissing:
+					skip = true
+				case mirrorDiffer:
+					if tgtObj.Size == srcObj.Size && srcObj.ETag != "" && tgtObj.ETag == srcObj.ETag {
+						skip = true
+					}
+				case mirrorStale:
+					if listingUnchanged(srcObj, tgtObj) {
+						skip = true
+					}
+				}
 			}
-		}
-		if page.Next == "" {
 			break
 		}
-		if page.Next == cursor {
-			fail(errors.New("storage repeated a continuation cursor"))
-			break
+		if skip {
+			continue
 		}
-		cursor = page.Next
+		select {
+		case jobs <- mirrorJob{obj: srcObj, targetHit: targetHit}:
+		case <-ctx.Done():
+			break scan
+		}
 	}
 	close(jobs)
 	wg.Wait()

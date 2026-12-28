@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -147,6 +148,8 @@ type Server struct {
 	// scripts are the decoded request scripts of the applied table, by profile bytes (moe.go).
 	scripts map[string]*scriptProfile
 	tr      http.RoundTripper
+	poolTr  *poolTransport
+	rp      *httputil.ReverseProxy
 
 	injecting   chan struct{} // MaxInjecting slots
 	analytics   analyticsStats
@@ -160,7 +163,6 @@ type Server struct {
 	// (wafWaiters, capped at wafQueueMax) until a slot opens or the inspection budget expires.
 	wafInFlight     atomic.Int64
 	wafSlotMu       sync.Mutex
-	wafActive       int64
 	wafWaiters      []chan struct{}
 	wafQueued       atomic.Int64
 	wafQueueFull    atomic.Uint64
@@ -320,6 +322,8 @@ func New(cfg Config) *Server {
 			WriteBufferSize:       32 << 10,
 		}
 	}
+	s.poolTr = &poolTransport{srv: s}
+	s.rp = s.newReverseProxy()
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, serviceHosts: map[serviceHostKey]map[string]struct{}{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
 	s.cache = newEdgeCache(cfg.CacheDir, s.log, cfg.Now)
 	s.staticPool = newStaticBundlePool(cfg.SitesDir, cfg.FetchStatic, s.log)
@@ -458,7 +462,11 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			if w <= 0 {
 				w = 1
 			}
-			bs = append(bs, &backend{addr: u.Host, weight: w, node: b.GetNodeId(), region: b.GetRegion()})
+			nodeTag := "unknown"
+			if nid := b.GetNodeId(); nid != "" {
+				nodeTag = errorpage.NodeTag(nid)
+			}
+			bs = append(bs, &backend{addr: u.Host, weight: w, node: b.GetNodeId(), nodeTag: nodeTag, region: b.GetRegion()})
 		}
 		healthHost := strings.ToLower(strings.TrimSuffix(h.GetHealthHost(), "."))
 		if healthHost != "" && !validHost.MatchString(healthHost) {
@@ -537,7 +545,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			e.toolbarPublic = toolbarPublicJSON(h)
 		}
 		if a := h.GetAnalytics(); a != nil && !h.GetWake() && a.GetScriptUrl() != "" && a.GetDataApi() != "" {
-			e.analytics = &analyticsSnippet{ScriptURL: a.GetScriptUrl(), DataDomain: a.GetDataDomain(), DataAPI: a.GetDataApi()}
+			e.analytics = newAnalyticsSnippet(a.GetScriptUrl(), a.GetDataDomain(), a.GetDataApi())
 		}
 		if !h.GetWake() {
 			if rp, err := decodeOTelRUM(h.GetOtelRumJson()); err != nil {
@@ -777,7 +785,10 @@ func (s *Server) setStopped(why string) {
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	hs := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	hs := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, Protocols: &protocols}
 	go s.healthLoop(ctx)
 	stopped := make(chan struct{})
 	go func() {
@@ -809,6 +820,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	cancel()
 	<-stopped
 	// After the last request: what a restart would lose goes to the cache directory.
+	s.rum.close()
 	s.cache.close()
 	s.staticPool.close()
 	s.saveAnalytics()
