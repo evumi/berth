@@ -93,13 +93,16 @@ func newEdgeLatencyTracker(now func() time.Time) *edgeLatencyTracker {
 	empty := map[latencyKey]struct{}{}
 	tr.routed.Store(&empty)
 	for i := range tr.shards {
-		m := map[latencyKey]*serviceLatency{}
-		tr.shards[i].svcs = m
-		tr.shards[i].snap.Store(&m)
+		tr.shards[i].svcs = map[latencyKey]*serviceLatency{}
+		// Publish an independent empty snapshot; aliasing svcs here would race
+		// lock-free readers against the first sh.svcs[key] = sl write.
+		tr.shards[i].publishLocked()
 	}
 	return tr
 }
 
+// publishLocked installs a fresh immutable copy of sh.svcs for lock-free lookups.
+// Callers must hold sh.mu (or be constructing the shard before it is shared).
 func (sh *latencyShard) publishLocked() {
 	next := make(map[latencyKey]*serviceLatency, len(sh.svcs))
 	maps.Copy(next, sh.svcs)

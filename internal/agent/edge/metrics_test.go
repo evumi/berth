@@ -1,7 +1,9 @@
 package edge
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -303,5 +305,192 @@ func TestEdgeLatencyTrackerConcurrentBeginDoneAndPrune(t *testing.T) {
 	snaps, _, _, _ = tr.snapshot()
 	if len(snaps) != 1 || snaps[0].CurrentInFlight != 0 {
 		t.Fatalf("after done: snaps=%+v, want CurrentInFlight=0", snaps)
+	}
+}
+
+func TestEdgeLatencyTrackerFirstAccessSnapshotImmutable(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	// Deterministic structural check across every shard: construction, first publish,
+	// subsequent publish, prune back to empty, and re-insert after prune must never
+	// mutate a previously published snapshot map.
+	tr := newEdgeLatencyTracker(clock)
+	var initSnaps [latencyShardCount]*map[latencyKey]*serviceLatency
+	for i := range tr.shards {
+		snap := tr.shards[i].snap.Load()
+		if snap == nil {
+			t.Fatalf("shard %d: expected non-nil initial snapshot", i)
+		}
+		if len(*snap) != 0 {
+			t.Fatalf("shard %d: expected empty initial snapshot, got len=%d", i, len(*snap))
+		}
+		initSnaps[i] = snap
+	}
+
+	// Collect one key per shard and one second key colliding on shard 0.
+	var shardKeys [latencyShardCount]latencyKey
+	var seen [latencyShardCount]bool
+	seenCount := 0
+	var secondShard0 latencyKey
+	hasSecondShard0 := false
+	for i := 0; seenCount < latencyShardCount || !hasSecondShard0; i++ {
+		if i > 100000 {
+			t.Fatalf("failed to find keys covering all %d shards (found %d)", latencyShardCount, seenCount)
+		}
+		k := latencyKey{serviceID: fmt.Sprintf("svc_snap_%d", i), envID: "env_prod"}
+		idx := latencyShardIndex(k.serviceID, k.envID)
+		if !seen[idx] {
+			seen[idx] = true
+			shardKeys[idx] = k
+			seenCount++
+		} else if idx == 0 && !hasSecondShard0 {
+			secondShard0 = k
+			hasSecondShard0 = true
+		}
+	}
+
+	// First access on every shard must publish a fresh snapshot and leave the initial snapshot empty.
+	for i, k := range shardKeys {
+		done := tr.begin(k.serviceID, k.envID)
+		done()
+		if len(*initSnaps[i]) != 0 || (*initSnaps[i])[k] != nil {
+			t.Fatalf("shard %d: initial snapshot was mutated on first access (aliased sh.svcs)", i)
+		}
+		cur := tr.shards[i].snap.Load()
+		if cur == nil || cur == initSnaps[i] || len(*cur) != 1 || (*cur)[k] == nil {
+			t.Fatalf("shard %d: expected fresh 1-entry snapshot after first access", i)
+		}
+	}
+
+	// Second key on shard 0 must not mutate the 1-entry snapshot.
+	sh0 := &tr.shards[0]
+	snap1 := sh0.snap.Load()
+	done2 := tr.begin(secondShard0.serviceID, secondShard0.envID)
+	done2()
+	if len(*snap1) != 1 || (*snap1)[secondShard0] != nil {
+		t.Fatal("shard 0: 1-entry snapshot was mutated on second key insert")
+	}
+	snap2 := sh0.snap.Load()
+	if snap2 == nil || snap2 == snap1 || len(*snap2) != 2 || (*snap2)[shardKeys[0]] == nil || (*snap2)[secondShard0] == nil {
+		t.Fatal("shard 0: expected fresh 2-entry snapshot after second key insert")
+	}
+
+	// Prune shard 0 back to empty: prior snapshot stays intact and new snapshot is independent.
+	advance(serviceIdleTTL + time.Second)
+	sh0.mu.Lock()
+	sh0.pruneLocked(clock())
+	sh0.mu.Unlock()
+	if len(*snap2) != 2 || (*snap2)[shardKeys[0]] == nil || (*snap2)[secondShard0] == nil {
+		t.Fatal("shard 0: pre-prune snapshot was mutated by pruneLocked")
+	}
+	emptyAfterPrune := sh0.snap.Load()
+	if emptyAfterPrune == nil || emptyAfterPrune == snap2 || len(*emptyAfterPrune) != 0 {
+		t.Fatal("shard 0: expected fresh empty snapshot after pruning all entries")
+	}
+
+	// Re-inserting after pruning to empty must not mutate emptyAfterPrune.
+	done3 := tr.begin(shardKeys[0].serviceID, shardKeys[0].envID)
+	done3()
+	if len(*emptyAfterPrune) != 0 || (*emptyAfterPrune)[shardKeys[0]] != nil {
+		t.Fatal("shard 0: post-prune empty snapshot was mutated on re-insert")
+	}
+	snapAfterReinsert := sh0.snap.Load()
+	if snapAfterReinsert == nil || snapAfterReinsert == emptyAfterPrune || len(*snapAfterReinsert) != 1 || (*snapAfterReinsert)[shardKeys[0]] == nil {
+		t.Fatal("shard 0: expected fresh 1-entry snapshot after re-insert")
+	}
+
+	// Concurrent first-access (-race): actively read the initial snapshot while the first
+	// trackInto populates the shard, then release a synchronized burst of cold callers.
+	tr2 := newEdgeLatencyTracker(clock)
+	sh := &tr2.shards[0]
+	initSnap := sh.snap.Load()
+	if initSnap == nil {
+		t.Fatal("expected non-nil initial shard snapshot")
+	}
+	readerReady := make(chan struct{})
+	writerDone := make(chan struct{})
+	var sawAliased atomic.Bool
+	var rwg sync.WaitGroup
+	rwg.Add(1)
+	go func() {
+		defer rwg.Done()
+		if (*initSnap)[shardKeys[0]] != nil {
+			sawAliased.Store(true)
+			close(readerReady)
+			return
+		}
+		close(readerReady)
+		for {
+			if (*initSnap)[shardKeys[0]] != nil {
+				sawAliased.Store(true)
+				return
+			}
+			select {
+			case <-writerDone:
+				return
+			default:
+			}
+		}
+	}()
+	<-readerReady
+	var firstReq latencyRequest
+	firstLR := tr2.trackInto(&firstReq, shardKeys[0].serviceID, shardKeys[0].envID)
+	close(writerDone)
+	rwg.Wait()
+	if sawAliased.Load() {
+		t.Fatal("initial shard snapshot observed entry written by concurrent first trackInto")
+	}
+	if firstLR == nil {
+		t.Fatal("expected first trackInto to succeed")
+	}
+	firstLR.finish()
+
+	const callers = 8
+	for _, k := range shardKeys[1:] {
+		start := make(chan struct{})
+		var ready sync.WaitGroup
+		var doneWG sync.WaitGroup
+		ready.Add(callers)
+		doneWG.Add(callers)
+		for range callers {
+			go func(key latencyKey) {
+				defer doneWG.Done()
+				ready.Done()
+				<-start
+				var req latencyRequest
+				lr := tr2.trackInto(&req, key.serviceID, key.envID)
+				if lr != nil {
+					lr.finish()
+				}
+			}(k)
+		}
+		ready.Wait()
+		close(start)
+		doneWG.Wait()
+	}
+
+	snaps, _, _, _ := tr2.snapshot()
+	if len(snaps) != latencyShardCount {
+		t.Fatalf("expected %d tracked services after concurrent first access, got %d", latencyShardCount, len(snaps))
+	}
+	for _, s := range snaps {
+		wantCount := uint64(callers)
+		if s.ServiceId == shardKeys[0].serviceID {
+			wantCount = 1
+		}
+		if s.SampleCount != wantCount || s.CurrentInFlight != 0 {
+			t.Fatalf("service %s: count=%d want %d, inFlight=%d want 0", s.ServiceId, s.SampleCount, wantCount, s.CurrentInFlight)
+		}
 	}
 }

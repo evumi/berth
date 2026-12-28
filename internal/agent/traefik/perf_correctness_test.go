@@ -11,16 +11,24 @@ func TestWriteFileIfChangedSkipsUnchangedCerts(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "site.crt")
 	content := []byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
-	if err := writeFileIfChanged(p, content, 0o600); err != nil {
+	changed, err := writeFileIfChanged(p, content, 0o600)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("initial cert write reported changed=false, want true")
 	}
 	oldTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
 	if err := os.Chtimes(p, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
 	// Identical content + mode must not rewrite the file.
-	if err := writeFileIfChanged(p, content, 0o600); err != nil {
+	changed, err = writeFileIfChanged(p, content, 0o600)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("unchanged cert write reported changed=true, want false")
 	}
 	info, err := os.Stat(p)
 	if err != nil {
@@ -31,8 +39,12 @@ func TestWriteFileIfChangedSkipsUnchangedCerts(t *testing.T) {
 	}
 	// Changed content must rewrite the file.
 	updated := []byte("-----BEGIN CERTIFICATE-----\nUPDATED\n-----END CERTIFICATE-----\n")
-	if err := writeFileIfChanged(p, updated, 0o600); err != nil {
+	changed, err = writeFileIfChanged(p, updated, 0o600)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("updated cert write reported changed=false, want true")
 	}
 	got, err := os.ReadFile(p)
 	if err != nil {
