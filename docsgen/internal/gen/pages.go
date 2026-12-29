@@ -42,7 +42,7 @@ type Site struct {
 }
 
 var guideList = []struct{ path, section string }{
-	{"cli/install", "start"}, {"cli/login", "start"}, {"cli/first-deploy", "start"},
+	{"cli/install", "start"}, {"cli/login", "start"}, {"cli/first-deploy", "start"}, {"cli/ci", "start"},
 	{"mcp/connect", "mcp"}, {"mcp/authorization", "mcp"}, {"mcp/secrets", "mcp"},
 	{"apps/headers", "apps"}, {"apps/services", "apps"}, {"apps/static-sites", "apps"}, {"apps/sandboxes", "apps"},
 	{"platform/architecture", "platform"}, {"platform/plugins", "platform"}, {"platform/otel", "platform"}, {"platform/notifications", "platform"}, {"platform/podman", "platform"}, {"platform/cloud-compute", "platform"}, {"platform/github-runners", "platform"}, {"platform/benchmark", "platform"},

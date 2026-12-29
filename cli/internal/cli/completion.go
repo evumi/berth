@@ -24,6 +24,7 @@ Examples:
 var builtinCommands = []struct{ name, desc string }{
 	{"api", "Call a relative /api/v1 path"},
 	{"backup", "Offline backup utilities"},
+	{"ci", "Deploy this repository from GitHub, GitLab or Gitea CI"},
 	{"completion", "Generate shell completions (bash, zsh, fish)"},
 	{"help", "Show help for commands and groups"},
 	{"link", "Link current directory to a Berth org/project/service"},
@@ -124,6 +125,7 @@ func writeBashCompletion(w io.Writer) error {
 	b.WriteString("    case \"${cmd}\" in\n")
 	b.WriteString("      completion) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"${cur}\") ); return 0 ;;\n")
 	b.WriteString("      panel) COMPREPLY=( $(compgen -W \"list current use\" -- \"${cur}\") ); return 0 ;;\n")
+	b.WriteString("      ci) COMPREPLY=( $(compgen -W \"setup\" -- \"${cur}\") ); return 0 ;;\n")
 	b.WriteString("      backup) COMPREPLY=( $(compgen -W \"decrypt\" -- \"${cur}\") ); return 0 ;;\n")
 	for _, g := range groups {
 		subs := subcommands[g.Name]
@@ -191,6 +193,7 @@ func writeZshCompletion(w io.Writer) error {
 	b.WriteString("    case \"${words[2]}\" in\n")
 	b.WriteString("      completion) subcmds=('bash:Bash completion' 'zsh:Zsh completion' 'fish:Fish completion') ;;\n")
 	b.WriteString("      panel) subcmds=('list:List saved panels' 'current:Show default panel' 'use:Set default panel') ;;\n")
+	b.WriteString("      ci) subcmds=('setup:Write the CI pipeline and connect it to a service') ;;\n")
 	b.WriteString("      backup) subcmds=('decrypt:Decrypt a Berth backup archive') ;;\n")
 	for _, g := range groups {
 		subs := subcommands[g.Name]
@@ -244,6 +247,7 @@ func writeFishCompletion(w io.Writer) error {
 	}
 	b.WriteString("complete -c berth -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'\n")
 	b.WriteString("complete -c berth -n '__fish_seen_subcommand_from panel' -a 'list current use'\n")
+	b.WriteString("complete -c berth -n '__fish_seen_subcommand_from ci' -a 'setup'\n")
 	b.WriteString("complete -c berth -n '__fish_seen_subcommand_from backup' -a 'decrypt'\n")
 	for _, g := range groups {
 		for _, c := range subcommands[g.Name] {

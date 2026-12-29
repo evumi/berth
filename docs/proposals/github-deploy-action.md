@@ -98,7 +98,21 @@ deploy:
 
 `production_deploy: manual` 已经足够：`previews.Push`（GitHub App、GitLab、Gitea 共用）和恢复服务时的补部署都会跳过它，且不影响预览。它不会阻止变量变更等平台动作。Action 在 `push` 事件里发现服务仍为 `auto` 时给出警告，不擅自修改设置。
 
+## `berth ci setup`：自动配置，不限于 GitHub
+
+在仓库目录运行一条命令，不需要手填地址和 ID：
+
+- **平台**：依次看 `origin` 的主机、组织的 Git 连接、主机名和已有的 CI 文件；仍认不出就问，或用 `--provider`。
+- **服务**：用仓库地址匹配服务，monorepo 再按子目录区分。没有匹配或有多个时才列出来选；没有终端时报错，不猜。
+- **GitHub** 用官方 Action 和部署信任。部署信任只用于 github.com：GitHub Enterprise Server 上的同名仓库或相同 id 在 github.com 上属于别人，所以必须用 `--use-token`。**GitLab、Gitea、Forgejo** 用 CLI 和项目级机器令牌（`BERTH_TOKEN`），因为面板的 OIDC 目前只认 GitHub。
+- CLI 的版本和校验和写死在流水线里；校验和在运行 `ci setup` 时用发布签名验证。
+- GitLab 的部署放在 `.post` 阶段的单个 job 里，所以无论项目怎样定义 stages，都最后运行；有 job 失败就不部署（`allow_failure` 的除外，也不等可选的手动 job）。已有 `.gitlab-ci.yml` 时不改它，另写一个文件供 include。
+- 找不到测试命令时写入必定失败的步骤，不放一个会通过的占位。
+- 所有可能的拒绝都在第一次修改之前检查；不提交、不推送、不自动创建机器令牌。
+
 ## 之后
+
+- GitLab 的 ID token 免密钥登录：需要面板支持第二个 OIDC issuer，并按项目 id 和 ref 绑定。
 
 - 控制台里管理部署信任；目前用 CLI（`berth service deploy-trust-create`）或 API。
 - 仓库改名不影响信任（绑定数字 id）。仓库被转移给别人时信任仍然有效，因此可选填 `repository_owner_id`，转移后即失配。

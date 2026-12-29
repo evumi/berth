@@ -25,9 +25,9 @@ type spec struct {
 	path               string // route under /api/v1; {x} is the value of --x
 	cachedPlaceholders []string
 	escaped            []string
-	tail    string // final placeholder for a relative path spanning multiple segments
-	query   []qparam
-	body    []field
+	tail               string // final placeholder for a relative path spanning multiple segments
+	query              []qparam
+	body               []field
 	// dataFile adds --data-file: a JSON object merged under the body flags.
 	dataFile bool
 	// rawBody accepts --data-file without the object requirement (arrays, strings).
@@ -437,6 +437,9 @@ func contains(list []string, v string) bool {
 }
 
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// imageDigest is a cheap shape check; the panel validates the repository.
+var imageDigest = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$`)
 
 // ValidID accepts the panel's ID alphabet: letters, digits, '_' and '-'.
 func ValidID(id string) error {

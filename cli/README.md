@@ -78,6 +78,8 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 - Its IDs apply only next to matching ones. `--service svc_other` does not use the linked environment.
 - Commands that change or remove something in place (`service delete`, `variable set`, `sql --write`) need their target as a flag or `BERTH_*` variable.
 
+`berth ci setup`, run in a clone of a repository, writes a GitHub, GitLab or Gitea pipeline that runs the tests and then deploys the service built from that repository. It fills in the panel and all IDs, shows a plan and asks before it changes anything (`berth ci setup --help`).
+
 | Group | What it covers |
 |---|---|
 | `org` | organization, quota, members, invitations, audit log, notifications, deployment `regions`, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
@@ -125,7 +127,7 @@ berth worker save --project prj_example --dir ./worker --revision abc123
 berth node drain --node node_example
 ```
 
-`deploy` queues a build and prints the deployment JSON. With `--wait` (also on `deployment rollback`) it writes the build log to stderr until the deployment reaches a final status, prints the final deployment JSON and exits non-zero unless it went live; a dropped stream is reopened and the log continues where it stopped; Ctrl-C stops following, not the deployment. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`.
+`deploy` queues a build and prints the deployment JSON. With `--wait` (also on `deployment rollback`) it writes the build log to stderr until the deployment reaches a final status, prints the final deployment JSON and exits non-zero unless it went live; a dropped stream is reopened and the log continues where it stopped; Ctrl-C stops following, not the deployment. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`. `--image repository@sha256:digest` deploys that image of the repository the service already uses.
 
 Flags map one to one onto the route's JSON fields; bodies that are easier to write as a file take `--data-file FILE` (`-` for stdin), on which body flags are merged. Boolean flags are sent only when given (`--enabled`, `--enabled=false`), so a PATCH changes nothing you did not name. Lists take comma-separated values; JSON-valued flags (`--protection`, `--document`, `--items`, `--cors`, `--headers`) take a JSON literal. A secret value can usually be read from a file instead of the command line: `--value-file` (variables), `--token-file`/`--key-secret-file` (`https provider-set`, `platform https-provider-set`); `-` reads stdin. `--token`/`--token-file` and `--key-secret`/`--key-secret-file` are exclusive.
 
