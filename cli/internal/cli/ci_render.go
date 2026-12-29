@@ -377,8 +377,9 @@ func (w workflow) deployCommand(sha, dir string) string {
 
 const noTestsComment = "# No tests were found. Put your test command here, or delete this "
 
-// renderGitLab keeps Berth's part in one job of the .post stage, which GitLab runs after every
-// other job has passed, whatever stages the project defines.
+// renderGitLab keeps Berth's part in one job of the .post stage, which GitLab runs last,
+// whatever stages the project defines. Like any stage, it does not wait for optional manual jobs
+// and runs although a job with allow_failure failed.
 func (w workflow) renderGitLab() string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }

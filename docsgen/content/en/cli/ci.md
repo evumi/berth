@@ -29,6 +29,8 @@ You choose from a list only when several services use the repository, or none do
 | Gitea | `.gitea/workflows/berth-deploy.yml` | `BERTH_TOKEN` |
 | Forgejo, Codeberg | `.forgejo/workflows/berth-deploy.yml` | `BERTH_TOKEN` |
 
+Deploy trusts work only for repositories on github.com. On GitHub Enterprise Server, add `--use-token` and save `BERTH_TOKEN`.
+
 For `BERTH_TOKEN`, the command prints the line that creates a [machine token](/docs/commands/org-machine-token-create) limited to the project, and the settings page to save it on. On GitLab, mark the variable masked and protected.
 
 GitLab and Gitea jobs download the Berth CLI at a fixed version. Its checksums are verified against the release signature when you run `ci setup` and are written into the file. Run the command again with `--force` to move to a newer version.
@@ -45,7 +47,7 @@ The panel accepts an image only from the repository the service already uses. Fo
 
 ## Tests {#tests}
 
-The test command comes from `package.json`, `go.mod` or a `test:` target in the `Makefile`; `--test-command` replaces it. When nothing is found, the pipeline contains a step that fails until you fill it in, so untested commits are not deployed by accident. An existing GitLab pipeline keeps its own tests, and Berth deploys after all its jobs passed.
+The test command comes from `package.json`, `go.mod` or a `test:` target in the `Makefile`; `--test-command` replaces it. When nothing is found, the pipeline contains a step that fails until you fill it in, so untested commits are not deployed by accident. An existing GitLab pipeline keeps its own tests, and Berth deploys last, in the `.post` stage. A failed job stops it, except one with `allow_failure`; optional manual jobs are not waited for.
 
 ## Pull requests {#pull-requests}
 

@@ -29,6 +29,8 @@ berth ci setup
 | Gitea | `.gitea/workflows/berth-deploy.yml` | `BERTH_TOKEN` |
 | Forgejo、Codeberg | `.forgejo/workflows/berth-deploy.yml` | `BERTH_TOKEN` |
 
+部署信任只适用于 github.com 上的仓库。GitHub Enterprise Server 请加 `--use-token`，并保存 `BERTH_TOKEN`。
+
 需要 `BERTH_TOKEN` 时，命令会打印创建项目级[机器令牌](/docs/commands/org-machine-token-create)的命令，以及保存它的设置页地址。在 GitLab 上请把变量设为 masked 和 protected。
 
 GitLab 和 Gitea 的 job 会下载固定版本的 Berth CLI。运行 `ci setup` 时会用发布签名验证校验和，并写进文件。要换新版本，带 `--force` 重新运行一次。
@@ -45,7 +47,7 @@ GitLab 和 Gitea 的 job 会下载固定版本的 Berth CLI。运行 `ci setup` 
 
 ## 测试 {#tests}
 
-测试命令来自 `package.json`、`go.mod` 或 `Makefile` 的 `test:` 目标，可用 `--test-command` 替换。什么都没找到时，流水线里会有一个必定失败的步骤，等你填好，以免部署没有测试过的提交。已有的 GitLab 流水线保留自己的测试，全部 job 通过后 Berth 才部署。
+测试命令来自 `package.json`、`go.mod` 或 `Makefile` 的 `test:` 目标，可用 `--test-command` 替换。什么都没找到时，流水线里会有一个必定失败的步骤，等你填好，以免部署没有测试过的提交。已有的 GitLab 流水线保留自己的测试，Berth 在最后的 `.post` 阶段部署。有 job 失败就不部署，但设了 `allow_failure` 的 job 除外；也不会等待可选的手动 job。
 
 ## Pull request {#pull-requests}
 

@@ -465,3 +465,55 @@ func TestParseRemote(t *testing.T) {
 		}
 	}
 }
+
+// A repository on another GitHub server shares neither names nor IDs with github.com.
+func TestCISetupTrustsOnlyGitHubDotCom(t *testing.T) {
+	asked := 0
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		io.WriteString(w, `{"id":999}`)
+	}))
+	defer api.Close()
+	old := githubAPI
+	githubAPI = api.URL
+	t.Cleanup(func() { githubAPI = old })
+	const enterprise, alias = "https://github.corp.example/acme/shop.git", "git@work:acme/shop.git"
+	cases := map[string]struct {
+		origin string
+		args   []string
+		want   string // error, or "" for success
+		id     string // of the trust
+	}{
+		"enterprise":              {origin: enterprise, want: "--use-token"},
+		"enterprise with an ID":   {origin: enterprise, args: []string{"--repository-id", "5"}, want: "--use-token"},
+		"enterprise with a token": {origin: enterprise, args: []string{"--use-token"}},
+		"alias":                   {origin: alias, want: "--repository-id"},
+		"alias with an ID":        {origin: alias, args: []string{"--repository-id", "5"}, id: "5"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			asked = 0
+			p := &ciPanel{services: []map[string]any{ciService("svc_1", "static", map[string]any{"type": "static"})}}
+			root := ciRepo(t, c.origin, ".", map[string]string{"package.json": nodeProject, "package-lock.json": "{}"})
+			args := append([]string{"ci", "setup", "--yes", "--org", "org_1", "--service", "svc_1", "--provider", "github", "--branch", "main"}, c.args...)
+			out, _, err := runWith(t, p.handler, "", args...)
+			_, statErr := os.Stat(filepath.Join(root, ".github"))
+			if c.want != "" {
+				if err == nil || !strings.Contains(err.Error(), c.want) || statErr == nil || len(p.writes) != 0 {
+					t.Fatalf("error = %v, want %q; writes %v", err, c.want, p.writes)
+				}
+			} else if err != nil || statErr != nil {
+				t.Fatal(err, statErr)
+			}
+			if asked != 0 {
+				t.Error("looked the repository up on github.com")
+			}
+			if trusts := strings.Join(p.writes, "\n"); c.id == "" && trusts != "" || !strings.Contains(trusts, c.id) {
+				t.Errorf("writes: %s", trusts)
+			}
+			if name == "enterprise with a token" {
+				wantAll(t, out, "https://github.corp.example/acme/shop/settings/secrets/actions")
+			}
+		})
+	}
+}

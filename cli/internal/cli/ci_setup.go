@@ -57,6 +57,7 @@ GitHub only:
   --github-environment NAME  Also require this GitHub environment
   --repository-id ID         Numeric ID, when neither Berth nor GitHub's public API can tell
   --use-token                Use the secret BERTH_TOKEN instead of a deploy trust
+                             (required for GitHub Enterprise Server)
 
 Run it in the project's directory: in a monorepo, the package's.
 `
@@ -125,6 +126,12 @@ func (r gitRemote) same(o gitRemote) bool {
 // alias reports a host without a dot: a name from the user's SSH configuration, which says
 // nothing about the real host.
 func (r gitRemote) alias() bool { return r.host != "" && !strings.Contains(r.host, ".") }
+
+// gitHubEnterprise reports a GitHub server other than github.com. Its repositories have their own
+// numeric IDs and its jobs their own identity issuer.
+func (g *ciSetup) gitHubEnterprise() bool {
+	return g.provider == providerGitHub && g.remote.host != "" && !g.remote.alias() && !strings.EqualFold(g.remote.host, "github.com")
+}
 
 // setupService is the part of a service the setup reads.
 type setupService struct {
@@ -322,7 +329,7 @@ func (g *ciSetup) run(ctx context.Context) error {
 	noTests := false
 	switch {
 	case g.provider == providerGitLab && !w.ownPipeline:
-		g.say("Tests:       your existing pipeline; Berth deploys after all its jobs passed")
+		g.say("Tests:       your existing pipeline; Berth deploys last, unless a job that must pass failed")
 	case w.project.test == "":
 		noTests = true
 		g.say("Tests:       none found; the pipeline fails until you fill in the marked step")
@@ -434,7 +441,10 @@ func (g *ciSetup) secretsPage(gitlabNote string) string {
 	host := g.remote.host
 	switch g.provider {
 	case providerGitHub:
-		return " at https://github.com/" + g.repository + "/settings/secrets/actions"
+		if !g.gitHubEnterprise() {
+			host = "github.com"
+		}
+		return " at https://" + host + "/" + g.repository + "/settings/secrets/actions"
 	case providerGitLab:
 		if host != "" {
 			return gitlabNote + " at https://" + host + "/" + g.repository + "/-/settings/ci_cd"
@@ -536,6 +546,11 @@ func (g *ciSetup) pickProvider(ctx context.Context, svc setupService, top string
 	case providerGitHub:
 		if !githubRepoRE.MatchString(g.repository) {
 			return errors.New("a GitHub repository is OWNER/NAME; set --repository")
+		}
+		// The same name or number on github.com is somebody else's repository, and a trust for it
+		// would let them deploy.
+		if g.gitHubEnterprise() && !g.useToken {
+			return fmt.Errorf("sign-in without a token works only for repositories on github.com, not on %s; add --use-token", sanitize(g.remote.host))
 		}
 		return nil
 	case providerGitLab, providerGitea:
@@ -754,6 +769,10 @@ func (g *ciSetup) githubRepositoryID(ctx context.Context, svc setupService) (str
 		if strings.EqualFold(r.FullName, g.repository) && r.ID > 0 {
 			return strconv.FormatInt(r.ID, 10), nil
 		}
+	}
+	if g.remote.alias() {
+		// Only the user's SSH configuration knows whether this is github.com.
+		return "", fmt.Errorf("the origin remote uses the SSH alias %s, so this command cannot tell whether %s is on github.com. If it is, add --repository-id with the output of: gh api --hostname github.com repos/%s --jq .id", sanitize(g.remote.host), g.repository, g.repository)
 	}
 	if id := publicRepositoryID(ctx, g.repository); id > 0 {
 		return strconv.FormatInt(id, 10), nil
