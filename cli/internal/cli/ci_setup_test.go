@@ -201,7 +201,7 @@ func TestCISetupGitHubMatchesTheService(t *testing.T) {
 	}
 	f := readFile(t, root, ".github/workflows/berth-deploy.yml")
 	wantAll(t, f, `branches: ["main"]`, `- run: "npm ci"`, `- run: "npm run test"`, "uses: evumi/berth-deploy@v1", `org: "org_1"`,
-		`service: "svc_web"`, `environment: "env_1"`, `panel: "http://127.0.0.1`, "permissions: { id-token: write }", "github.ref == 'refs/heads/main'")
+		`service: "svc_web"`, `environment: "env_1"`, `panel: "http://127.0.0.1`, "permissions: { id-token: write }", `concurrency: "berth-svc_web-${{ github.ref }}"`, "github.ref == 'refs/heads/main'")
 	if strings.Contains(f, "BERTH_TOKEN") {
 		t.Error("a trusted repository needs no token")
 	}
@@ -250,7 +250,7 @@ func TestCISetupGitLabAndGitea(t *testing.T) {
 		{name: "gitlab with its own pipeline", origin: "git@gitlab.com:g/site.git",
 			service: ciService("svc_1", "http", gitSource("https://gitlab.com/g/site", nil)),
 			files:   map[string]string{".gitlab-ci.yml": "unit:\n  script: [make]\n"}, file: ".gitlab/berth-deploy.yml",
-			want: []string{"berth-deploy:"}, not: []string{"test:\n"}, wantOut: []string{"include: [{ local: /.gitlab/berth-deploy.yml }]"}},
+			want: []string{"berth-deploy-svc_1:", "environment: \"berth/svc_1\""}, not: []string{"test:\n"}, wantOut: []string{"include: [{ local: /.gitlab/berth-deploy.yml }]"}},
 		{name: "gitlab image in its own registry", origin: "https://gitlab.com/g/app.git", args: []string{"--org", "org_1", "--service", "svc_1"},
 			service: ciService("svc_1", "http", map[string]any{"type": "image", "image": "registry.gitlab.com/g/app:latest"}),
 			files:   map[string]string{"Dockerfile": "FROM scratch"}, file: ".gitlab-ci.yml",
@@ -402,6 +402,46 @@ func TestCISetupNeedsOwnerForManualDeploys(t *testing.T) {
 	wantAll(t, string(b), "- run: exit 1")
 }
 
+func TestGitRemoteSame(t *testing.T) {
+	service := parseRemote("https://github.com/acme/web")
+	for remote, want := range map[string]bool{
+		"git@github.com:Acme/Web.git":           true,
+		"github-work:acme/web.git":              true, // an SSH alias
+		"ssh://git@ssh.github.com:443/acme/web": true,
+		"git@gitlab.com:acme/web.git":           false,
+		"github-work:acme/other.git":            false,
+		"":                                      false,
+	} {
+		if got := parseRemote(remote).same(service); got != want {
+			t.Errorf("%q: %v", remote, got)
+		}
+	}
+}
+
+func TestCISetupImageOnlyFromTheBranch(t *testing.T) {
+	w := workflow{kind: workflowImage, provider: providerGitHub, branch: "main", image: "ghcr.io/acme/web:latest", dir: ".", service: "svc_1"}
+	_, image, _ := strings.Cut(w.render(), "\n  image:\n")
+	image, _, _ = strings.Cut(image, "\n  deploy:\n")
+	wantAll(t, image, "github.ref == 'refs/heads/main'", "docker/build-push-action")
+}
+
+func TestPushImagePicksItsOwnRepository(t *testing.T) {
+	bin, digest := t.TempDir(), "@sha256:"+strings.Repeat("a", 64)
+	fake := "#!/bin/sh\ncat >/dev/null </dev/null\n[ \"$1\" = inspect ] && printf '%s\\n' 'other.example.com/acme/web" + digest + "' 'acme/web" + digest + "'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for image, want := range map[string]string{"docker.io/acme/web:latest": "acme/web" + digest, "ghcr.io/acme/web:latest": ""} {
+		lines := workflow{image: image}.pushImage("SHA", ".", "U", "P")
+		cmd := exec.Command("sh", "-e", "-c", strings.Join(lines, "\n")+"\necho \"got $image\"")
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != (want != "") || want != "" && string(out) != "got "+want+"\n" {
+			t.Errorf("%s: %v %s", image, err, out)
+		}
+	}
+}
+
 func TestPinnedCLIRejectsABadSignature(t *testing.T) {
 	ciRelease(t)
 	other, _ := testSigner(t)
@@ -413,11 +453,12 @@ func TestPinnedCLIRejectsABadSignature(t *testing.T) {
 
 func TestParseRemote(t *testing.T) {
 	for in, want := range map[string]gitRemote{
-		"git@github.com:acme/web.git":              {"github.com", "acme/web"},
-		"https://user:secret@gitlab.com/g/s/p.git": {"gitlab.com", "g/s/p"},
-		"ssh://git@code.example.com:2222/a/b/":     {"code.example.com", "a/b"},
-		"/srv/git/repo.git":                        {},
-		"":                                         {},
+		"git@github.com:acme/web.git":               {"github.com", "acme/web"},
+		"https://user:secret@gitlab.com/g/s/p.git":  {"gitlab.com", "g/s/p"},
+		"ssh://git@code.example.com:2222/a/b/":      {"code.example.com", "a/b"},
+		"ssh://git@ssh.github.com:443/acme/web.git": {"github.com", "acme/web"},
+		"/srv/git/repo.git":                         {},
+		"":                                          {},
 	} {
 		if got := parseRemote(in); got != want {
 			t.Errorf("%q: %+v", in, got)

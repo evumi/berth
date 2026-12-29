@@ -202,6 +202,8 @@ func (w workflow) renderGitHub() string {
 	p("  push:")
 	p("    branches: [%s]", yamlString(w.branch))
 	p("  workflow_dispatch:")
+	// For the whole run, not the deploy job: a slow older run must not deploy after a newer one.
+	p("concurrency: %s", yamlString("berth-"+w.service+"-${{ github.ref }}"))
 	p("permissions: {}")
 	p("jobs:")
 	p("  test:")
@@ -230,6 +232,8 @@ func (w workflow) renderGitHub() string {
 	}
 	step(w.project.test)
 	needs := "test"
+	// workflow_dispatch can start from any branch.
+	onBranch := func() { p("    if: github.ref == 'refs/heads/%s'", w.branch) }
 	if w.kind == workflowStatic {
 		step(w.project.build)
 		p("      - uses: actions/upload-artifact@v4")
@@ -245,6 +249,7 @@ func (w workflow) renderGitHub() string {
 		needs = "image"
 		p("  image:")
 		p("    needs: test")
+		onBranch() // the tag it pushes is the one the service runs
 		p("    runs-on: ubuntu-latest")
 		if host == "ghcr.io" {
 			p("    permissions: { contents: read, packages: write }")
@@ -278,13 +283,11 @@ func (w workflow) renderGitHub() string {
 	}
 	p("  deploy:")
 	p("    needs: %s", needs)
-	// workflow_dispatch can start from any branch.
-	p("    if: github.ref == 'refs/heads/%s'", w.branch)
+	onBranch()
 	p("    runs-on: ubuntu-latest")
 	if w.githubEnvironment != "" {
 		p("    environment: %s", yamlString(w.githubEnvironment))
 	}
-	p("    concurrency: %s", yamlString("berth-"+w.service))
 	if w.token {
 		p("    permissions: {}")
 	} else {
@@ -346,6 +349,7 @@ func (w workflow) installCLI(fetch string) []string {
 // pushImage builds and pushes the image, leaving repository@digest in $image.
 func (w workflow) pushImage(sha, dir, user, password string) []string {
 	repository, _, _ := cutImageTag(w.image)
+	local := strings.TrimPrefix(repository, "docker.io/") // as Docker prints it
 	login := `echo "$` + password + `" | docker login -u "$` + user + `" --password-stdin`
 	if host := registryHost(repository); host != "" {
 		login += " " + host
@@ -354,8 +358,9 @@ func (w workflow) pushImage(sha, dir, user, password string) []string {
 		login,
 		`docker build --label "org.opencontainers.image.revision=$` + sha + `" -t ` + w.image + ` "` + dir + `"`,
 		`docker push ` + w.image,
-		// On its own line: a failure here must stop the job.
-		`image="$(docker inspect --format '{{index .RepoDigests 0}}' ` + w.image + `)"`,
+		// The image may also have digests of other repositories. On its own line: finding none
+		// must stop the job.
+		`image="$(docker inspect --format '{{join .RepoDigests "\n"}}' ` + w.image + ` | grep -m1 '^` + regexp.QuoteMeta(local) + `@')"`,
 	}
 }
 
@@ -406,7 +411,12 @@ func (w workflow) renderGitLab() string {
 		}
 		p("")
 	}
-	p("berth-deploy:")
+	job := "berth-deploy"
+	if !w.ownPipeline {
+		// GitLab merges jobs of one name, and a repository can deploy several services.
+		job += "-" + w.service
+	}
+	p("%s:", job)
 	p("  stage: .post")
 	switch {
 	case w.kind == workflowImage:
@@ -421,6 +431,8 @@ func (w workflow) renderGitLab() string {
 	p("  rules:")
 	p("    - if: %s", yamlString(`$CI_COMMIT_BRANCH == "`+w.branch+`"`))
 	p("  resource_group: %s", yamlString("berth-"+w.service))
+	// GitLab refuses an older pipeline's deployment to an environment after a newer one.
+	p("  environment: %s", yamlString("berth/"+w.service))
 	p("  variables:")
 	p("    BERTH_PANEL: %s", yamlString(w.panel))
 	if w.kind == workflowImage {

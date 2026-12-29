@@ -119,8 +119,12 @@ type gitConnection struct {
 type gitRemote struct{ host, path string }
 
 func (r gitRemote) same(o gitRemote) bool {
-	return r.host != "" && strings.EqualFold(r.host, o.host) && strings.EqualFold(r.path, o.path)
+	return r.host != "" && strings.EqualFold(r.path, o.path) && (r.alias() || strings.EqualFold(r.host, o.host))
 }
+
+// alias reports a host without a dot: a name from the user's SSH configuration, which says
+// nothing about the real host.
+func (r gitRemote) alias() bool { return r.host != "" && !strings.Contains(r.host, ".") }
 
 // setupService is the part of a service the setup reads.
 type setupService struct {
@@ -409,6 +413,7 @@ func (g *ciSetup) run(ctx context.Context) error {
 		next("Make sure the GitHub environment %s exists and has the protection you want.", g.githubEnv)
 	}
 	if g.provider == providerGitea {
+		next("Avoid pushing again while a run is under way, or enable concurrency if your server supports it: an older run that finishes last deploys last.")
 		next("Check that a runner has the label ubuntu-latest, or change runs-on in the file.")
 	}
 	if noTests {
@@ -499,9 +504,9 @@ func (g *ciSetup) pickRepository(svc setupService, kind workflowKind) error {
 	}
 	if kind == workflowSource {
 		source := parseRemote(svc.Source.RepoURL)
-		if explicit && strings.EqualFold(g.repository, source.path) {
+		if explicit && strings.EqualFold(g.repository, source.path) || g.remote.same(source) {
 			g.remote = source // origin may be an SSH alias or a mirror
-		} else if !g.remote.same(source) {
+		} else {
 			return fmt.Errorf("service %s builds from %s/%s, and this directory's origin is another repository; run the command in a clone of it", sanitize(svc.Name), sanitize(source.host), sanitize(source.path))
 		}
 	}
@@ -547,9 +552,9 @@ func (g *ciSetup) pickProvider(ctx context.Context, svc setupService, top string
 func (g *ciSetup) detectProvider(ctx context.Context, svc setupService, top string) provider {
 	host := strings.ToLower(g.remote.host)
 	switch host {
-	case "github.com", "ssh.github.com":
+	case "github.com":
 		return providerGitHub
-	case "gitlab.com", "altssh.gitlab.com":
+	case "gitlab.com":
 		return providerGitLab
 	case "gitea.com", "codeberg.org":
 		return providerGitea
@@ -819,7 +824,7 @@ func (g *ciSetup) findService(ctx context.Context, dir string) (setupService, er
 		case err != nil:
 		case kind != workflowSource:
 			manual = append(manual, c)
-		case want.same(parseRemote(c.svc.Source.RepoURL)):
+		case want.same(parseRemote(c.svc.Source.RepoURL)), g.repository != "" && strings.EqualFold(want.path, parseRemote(c.svc.Source.RepoURL).path):
 			same = append(same, c)
 			if path.Clean("./"+strings.Trim(c.svc.Source.Subdir, "/")) == dir {
 				inDir = append(inDir, c)
@@ -1018,6 +1023,13 @@ func parseRemote(remote string) gitRemote {
 		r = gitRemote{u.Hostname(), u.Path}
 	} else if m := scpRemoteRE.FindStringSubmatch(remote); m != nil {
 		r = gitRemote{m[1], m[2]}
+	}
+	// The hosts for SSH over port 443.
+	switch strings.ToLower(r.host) {
+	case "ssh.github.com":
+		r.host = "github.com"
+	case "altssh.gitlab.com":
+		r.host = "gitlab.com"
 	}
 	r.path = strings.TrimSuffix(strings.Trim(r.path, "/"), ".git")
 	if r.path == "" {
