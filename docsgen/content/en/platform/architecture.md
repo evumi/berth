@@ -1,104 +1,157 @@
 ---
 nav: Architecture
-summary: Berth's system blueprint, four core engineering trade-offs, end-to-end request/deploy/telemetry journeys, port & socket matrix, and security boundaries.
+summary: The parts of Berth, the path of a visitor's request, what a deployment goes through, what happens when a part fails, and which ports to open
 ---
 
 # Architecture
 
-Most self-hosted PaaS tools fall into one of two extremes: a thin SSH wrapper over `docker compose`, or a full Kubernetes stack (etcd + CNI + CSI + ingress controllers) that consumes gigabytes of RAM before serving a single user request. Berth takes a third path: **a tiny set of cooperating Go processes that deliver multi-tenant isolation, multi-node scheduling, zero-downtime upgrades, and kernel-sandboxed workloads by default**.
+Berth is an app platform that runs on your own servers. You give it code, and it takes care of building, running, domains and certificates, monitoring and backups.
 
-- **Single Go control plane (`berth-panel`)**: embeds the pre-compressed SPA, `/api/v1` REST API, deployment scheduler, ACME issuer, and alert engine in one binary (~**40 MiB** steady RSS, zero etcd, zero external message brokers).
-- **Agent-dialed runtime (`berth-agent`) + persistent `dataplane` + on-demand `berth-builder`**: worker nodes never expose public management ports, restarting or upgrading the agent never drops live application connections, and the BuildKit/Railpack/Git stack lives in `berth-builder` (0 B RAM when idle).
-- **Air-gapped node plugins (`berth-waf`, `berth-moe`, `berth-otel`)**: shipped as signed opt-in binaries locked inside network-less Linux sandboxes, communicating exclusively over inherited Unix socket file descriptors.
+## What Berth is made of {#overview}
 
-## System architecture blueprint {#overview}
+Read it from top to bottom: how you use it, where visitors come in, what the platform manages for you, what it can run, where data is kept and where the machines come from.
 
-Click **Expand** in the top-right corner of the diagram to inspect every layer, component, and protocol full-screen.
-
-```diagram:berth-architecture
-Client  : Web SPA (TanStack Start / React 19 / Live Logs & TTY / OTel Waterfall) · CLI / Git (berth CLI / GitHub App / Compose / PR Previews) · MCP / API (MCP Server / OAuth 2.1 / REST /api/v1 / llms.txt)
-Ingress : Traefik v3 (ACME TLS / SNI) · Berth Edge (X-Berth-Id / traceparent) · WAF & Policy (berth-waf / Preview Gate) · Auth & RBAC (Session / OAuth / PAT) · Atomic Routing (Cache / RUM / Multi-Node)
-Service : [Left Pillar: Observability & Security (berth-otel / berth-waf / Redactor / Audit & Alerts)] | [Core Stack: berth-panel -> berth-agent+buildkitd+dataplane -> Platform Capabilities -> Data Access & EgressRelay] | [Right Pillar: Mesh & Plugins (Headscale / Registry:2 / pluginhost / cgroup v2 / Handoff)]
-Data    : berth.db (State DB) · Per-Org OTel DBs · Valkey KV · S3 Storage · Registry:2 · Managed DBs (PG/MySQL/Redis/Mongo) | Telemetry / Security / Governance pipelines
+```diagram:berth-layers
+How you use it: console, CLI, Git push, GitHub Action, AI tools
+Where visitors enter: domains and HTTPS, caching, protection, static sites, TCP and UDP ports
+What the platform manages: builds and deployments, team and roles, variables and secrets, monitoring and alerts, schedules and backups
+What it runs: websites and APIs, background jobs, Workers, sandboxes, GitHub runners
+Where data is kept: databases, D2, KV and queues, object storage, data disks
+Servers: your own servers, cloud machines, private network, Docker or Podman, gVisor
 ```
 
-## Four core engineering trade-offs {#design-choices}
+Most of these are optional. Turn them on when you need them.
 
-### 1. Single-binary panel + SQLite WAL / PostgreSQL
-Distributed control planes introduce etcd quorum management and split-brain upgrade hazards. Berth compiles the REST API, embedded SPA, scheduler, and alert engine into one `berth-panel` binary backed by SQLite WAL (or PostgreSQL), with an optional `handoff-proxy` that queues traffic during single-writer handoffs. **Result**: runs comfortably on a 1 vCPU / 1 GiB host and scales cleanly to dozens of worker nodes with the exact same topology.
+## How the servers work together {#servers}
 
-### 2. Agent-dialed mutual-TLS gRPC
-Push-based control planes force operators to expose SSH or management ports on every worker node. In Berth, every node connects outbound over the Headscale WireGuard mesh (`100.64.0.0/10`) to Panel `:7001` via mutual-TLS gRPC. **Result**: zero public management ports on worker nodes, and deployment secrets travel strictly in memory over mTLS.
+These features are spread over servers with three roles. The **control server** manages everything, **ingress servers** receive visitors and **worker servers** run your programs. One server can do all three when you start. Add more later.
 
-### 3. Decoupled `berth-agent` & `dataplane` processes
-Bundling control orchestration with packet forwarding means every agent restart drops active VIP proxies, private DNS, and external database TLS sessions. Berth separates forwarding into a persistent `berth-dataplane.service` in the host netns receiving incremental updates over `dataplane.sock`. **Result**: restarting, upgrading, or recovering `berth-agent` causes zero dropped traffic.
+```diagram:berth-architecture
+Visitors -> ingress servers: Traefik receives HTTPS; Berth Edge does caching, sign-in, the firewall and static sites
+Ingress servers -> worker servers: forward the request
+You and your team (console, CLI, Git push, AI tools) -> control server: berth-panel, panel database, image registry, Headscale private network
+Control server -> ingress servers: routes and certificates
+Control server -> worker servers: deploy, stop, scale
+Worker servers: your services, databases and storage, sandboxes and CI, plus berth-agent, berth-dataplane and berth-builder
+```
 
-### 4. Air-gapped plugin sandboxes (`pluginhost`)
-Linking WAF rule engines, JS sandboxes, or OTLP decoders directly into the agent bloats resident memory and widens the attack surface. Berth ships `berth-waf`, `berth-moe`, and `berth-otel` as separately signed binaries launched under `chroot`, `UID 65534`, `CLONE_NEWNET`, and dedicated `cgroup v2`, talking solely over inherited Unix FDs. **Result**: zero overhead when disabled, and OOMs or hostile payloads trigger isolated plugin restarts without touching user apps.
+Solid lines are visitor requests and dashed lines are management. The two paths are separate: a visitor to your site never goes through the panel.
 
-## Three end-to-end journeys {#data-flows}
+## What each part does {#components}
 
-The fastest way to understand Berth is to follow three real flows across the stack:
-
-### Journey 1: A public HTTPS request from browser to container
-
-1. **TLS & dynamic routing (Traefik v3)**: Traefik runs on `network_mode: host` on every ingress node, handling public `80/443`, automatic ACME certificates, and SNI passthrough for Headscale DERP. Dynamic route files in `<DataDir>/traefik/dynamic/` are updated atomically by `berth-agent` (temp file + `rename`).
-2. **Edge middleware & trace correlation (Berth Edge)**: requests pass through Berth Edge before hitting app containers:
-   - Stamps `X-Berth-Request-Id` and `X-Berth-Id` (`<node-tag>::<deployment>::<rid>`; see [X-Berth Headers](/docs/apps/headers)).
-   - When `edge_tracing` is enabled, injects/propagates W3C `traceparent`, echoes `X-Berth-Trace-Id`, and emits a verified Berth Edge root span linked to the request ID.
-   - Evaluates response caching, zero-container `static` site `.site` bundles, preview-environment gates, WAF rules (over Unix socket to `berth-waf`), and first-party Browser RUM (`/_berth/otel/v1/traces`).
-3. **Cross-node forwarding & sandboxed execution (`dataplane` → gVisor)**: when the target container sits on another worker node (or receives forwarded public L4 TCP traffic), traffic crosses the WireGuard mesh to the target `dataplane` VIP, enters the isolated environment bridge (`berth-<envID>`), and lands in the user container running under **gVisor (`runsc`)**.
-
-### Journey 2: A Git push or PR preview from commit to zero-downtime switch
-
-1. **Signed webhook & fork gate**: `berth-panel` verifies GitHub / GitLab / Gitea webhook signatures. **Fork PRs never auto-deploy**, and preview environments never implicitly inherit production variables.
-2. **Per-org isolated BuildKit pools (`buildkitd`)**: builds schedule onto eligible builders using two physically separate container pools per organization:
-   - Production pool: `berth-buildkit-<orgid>`;
-   - Preview pool: `berth-buildkit-<orgid>.preview` (separate network and state volume so PR steps can neither read nor poison production caches).
-   - Build secrets are mounted exclusively via **BuildKit Secret Mounts**, never passed as build args.
-3. **Mesh registry & atomic cutover**: artifacts push to the control node's mesh-only `registry:2` (Panel CA TLS + htpasswd). The target worker pulls and starts the new container; once HTTP/gRPC/exec health checks pass, `berth-agent` atomically switches Traefik routes and drains old instances over `drain_seconds`.
-
-### Journey 3: Telemetry & logs leaving a node with zero secret leakage
-
-1. **Zero-config bridge ingest**: enabled containers automatically receive `OTEL_EXPORTER_OTLP_*` variables plus a per-instance HMAC token (`Bearer botel_...`), exporting to their environment bridge gateway on `:7300/v1/otel` (HTTP) or `:7303` (gRPC h2c).
-2. **Dual Unix-socket air-gapped processing (`berth-otel`)**: `berth-agent` authenticates, rate-limits, and attaches verified `X-Berth-*` headers before forwarding raw bytes over `--listen-fd 3` (`otel.sock`) into the network-less `berth-otel` sandbox:
-   - Strips client-spoofed `berth.*` attributes and locks verified platform identity;
-   - Runs `redact.Redactor` across plain, base64, URL-encoded, and numeric secret matches;
-   - Aggregates 1-minute 40-bucket RED histograms and retains 100% of error and slow traces.
-3. **Dual isolated exits**:
-   - **Built-in storage**: compact RED buckets, retained trace envelopes, and fingerprinted error issues stream over mTLS gRPC to `berth-panel` and land in physically separated per-org databases at `<DataDir>/otel/<org-slug>/{traces,metrics,errors}.db`;
-   - **Optional forwarding**: redacted, compressed OTLP payloads return over `--egress-fd 4` (`otel-egress.sock`) to `berth-agent`'s `EgressRelay`, which injects destination API keys strictly in RAM and enforces `PublicGuard` / `DialDeny` before forwarding to Axiom, Datadog, Grafana, or Jaeger (see [OpenTelemetry (OTel)](/docs/platform/otel)).
-
-## Ports, sockets & storage topology {#ports-storage}
-
-| Channel | Scope & Auth | Purpose |
+| Name | Where | What it does |
 |---|---|---|
-| `:80` / `:443` | Public Host Net · Auto ACME TLS / SNI | Traefik v3 app ingress, panel access, Headscale DERP passthrough |
-| `:7000` | Loopback / `handoff-proxy` · Session / OAuth | `berth-panel` REST API, MCP Server, embedded SPA |
-| `:7001` | WireGuard mesh · Mutual TLS (Panel CA) | Agent control stream, heartbeats, deploy secrets, OTel batches |
-| `:8085` / UDP `3478` | Control / node mesh · WireGuard + API key | Headscale + `tailscaled` `100.64.0.0/10` encrypted mesh |
-| `registry:2` | Control mesh IP only · CA TLS + htpasswd | Cross-node build artifact distribution |
-| `:7300` | Env bridge gateway · Per-instance HMAC | Config gateway, D2 proxy, OTLP/HTTP (`/v1/otel`) |
-| `:7301` / `:7302` | Env bridge gateway · Env credential check | Region-aware project Valkey KV / Queues / Alarms proxy |
-| `:7303` | Env bridge gateway · Per-instance HMAC | OTLP/gRPC (h2c) ingest (configurable per platform) |
-| Unix Socket FD | Host file perms · Zero-net namespace | `dataplane.sock` updates, on-demand `berth-builder` IPC, and `waf` / `moe` / `otel` sandboxes |
-| SQLite / PG | Control `<DataDir>` · Panel process only | Primary `berth.db` and per-org isolated `otel/<org>/*.db` |
+| `berth-panel` | Control server | The console and the API. Decides which server runs what, gets certificates and sends alerts |
+| Panel database | Control server | Stores projects, settings and encrypted variables. SQLite by default, or PostgreSQL |
+| Image registry | Control server | Stores built images so every server can fetch them |
+| Headscale | Control server | Joins your servers into one encrypted private network |
+| Traefik | Ingress servers | Receives HTTPS and finds the service for the domain |
+| Berth Edge | Ingress servers | Caching, sign-in protection, firewall and traffic statistics. Also serves static sites directly |
+| `berth-agent` | Every server | Takes instructions from the panel, starts and stops containers, sends back logs and metrics |
+| `berth-dataplane` | Every server | Connects services on different servers and answers internal names |
+| `berth-builder` | Servers that build | Turns code into images. Starts for a build and exits afterwards |
 
-## Multi-tenancy & security boundaries {#security}
+There are also four optional plugins: a firewall rule set, JavaScript rules, routing by region and OpenTelemetry. All are off by default and use nothing until you turn them on. See [Platform plugins](/docs/platform/plugins).
 
-Every security invariant in Berth is enforced as a code-level contract rather than an operational convention:
+If you run out of servers, Berth can also start machines at a cloud provider and delete them when they are no longer needed. See [Cloud compute](/docs/platform/cloud-compute).
 
-| Threat Surface | Boundary | Code-Level Enforcement |
+## When a visitor opens your site {#request}
+
+```diagram:sequence
+title: The path of one visit
+actors: Visitor | Traefik | Berth Edge | Your service
+Visitor -> Traefik: Open https://your-domain
+Traefik -> Berth Edge: Pass to the right site
+Berth Edge -> Berth Edge: Check sign-in, firewall and cache
+Berth Edge -> Your service: Forward the request
+Your service --> Berth Edge: Return the content
+Berth Edge --> Visitor: Show the page
+note: Cached content and static sites are returned by Berth Edge right away
+```
+
+- If the service runs on another server, the request travels over the encrypted private network.
+- If the service has several copies, only healthy ones receive requests.
+- Every request has an ID you can use to find its log lines. See [X-Berth headers](/docs/apps/headers).
+- gRPC services skip Berth Edge. Traefik forwards to them directly.
+
+## When you deploy a new version {#deploy}
+
+```diagram:sequence
+title: The path of one deployment
+actors: You | berth-panel | Build server | Worker server | Ingress server
+You -> berth-panel: Push code
+berth-panel -> Build server: Start the build
+Build server --> berth-panel: Image is ready
+berth-panel -> Worker server: Start the new version
+Worker server --> berth-panel: Health check passed
+berth-panel -> Ingress server: Send visitors to the new version
+berth-panel -> Worker server: Stop the old version
+berth-panel --> You: Live
+note: If the health check fails, visitors are not switched and the old version keeps running
+```
+
+The old version finishes the requests it is handling before it stops, so visitors usually notice nothing. Services with a data disk are the exception. Two versions must not write to the same data, so the old one stops before the new one starts, with a short interruption.
+
+## When a part fails {#failures}
+
+| What fails | What happens |
+|---|---|
+| The panel stops | Live sites keep working. You cannot deploy, change settings or autoscale for now, and certificates are renewed once the panel is back |
+| `berth-agent` restarts | Running programs and open connections are not affected. It reconnects to the panel by itself |
+| One worker server is lost | Services with copies on other servers keep working. Those that ran only there are down |
+| The only ingress server is lost | Your sites are unreachable. Use at least two ingress servers for sites that matter |
+| A plugin crashes | It restarts by itself and does not take your programs down |
+
+If one server has all three roles and it fails, your sites and the panel go down together. Make regular [backups](/docs/apps/services#databases) and keep them somewhere else.
+
+## Which ports to open {#ports-storage}
+
+Only these matter for the internet:
+
+| Port | Where to open it | Used for |
 |---|---|---|
-| Cross-tenant access | Org scoping | Every tenant query uses `Store.Org(orgID)` with `org_id = ?`; cross-org IDs return `404`; OTel DBs split per org |
-| Container breakout | Kernel sandbox | User containers default to gVisor (`runsc`) when present; host mounts, engine sockets, and `--privileged` are forbidden |
-| Command injection | Zero shell strings | No `sh -c` anywhere; moby API, BuildKit Go client, `go-git`, and strict `argv` slices for host tools |
-| Secret exposure | Pre-egress mask | List APIs return `last4`; builds use BuildKit secret mounts; logs & OTel scrub secrets via `redact.Redactor` on-node |
-| PR cache poisoning | Preview isolation | Fork PRs never auto-deploy; previews never inherit prod vars; separate `.preview` build pools & org HMAC cache keys |
-| Outbound SSRF | IP guards | Outbound relays enforce `PublicGuard` + `DialDeny` on resolved IPs; same-org service targets route over private mesh |
+| 80 and 443 | Ingress servers | Sites, the panel and getting certificates |
+| UDP 3478 | Control server, with the private network | Helps servers find each other |
+| UDP 41641 | Every server, with the private network | Direct traffic between servers. It works without it, but takes a slower detour |
+| 20000 to 29999 | Only if you [open TCP or UDP ports](/docs/apps/services#public-ports) | Game servers, MQTT and similar |
 
-## Engines & further reading {#next}
+Worker servers connect to the panel themselves, so they need no open management port. They must be able to reach TCP 7001 on the control server. Allow only the IPs of those servers in your firewall. With the private network this is needed only while a server joins, and later traffic stays inside the network.
 
-- **Docker & Rootful Podman 6.0+**: `internal/agent/engine` abstracts container lifecycle, host firewall chains (Docker `DOCKER-USER` vs Podman `mangle/FORWARD`), log drivers, and `runsc` registration transparently. See [Podman Engine & Node Storage](/docs/platform/podman).
-- **Isolated node plugins**: see [Platform Plugins](/docs/platform/plugins) for signed bundle delivery, resource quotas, and cgroup v2 isolation across `berth-waf`, `berth-moe`, and `berth-otel`.
-- **Built-in observability**: see [OpenTelemetry (OTel)](/docs/platform/otel) for RED histograms, cross-node trace waterfalls, Request-ID correlation, and OTLP forwarding.
+The ports below are internal. **Do not open them to everyone**:
+
+| Port | Used for |
+|---|---|
+| 7000 | The panel's pages and API, which Traefik serves to the outside |
+| 7001 | `berth-agent` connects to the panel. Both sides must show a certificate |
+| 8085 | Headscale |
+| 7300 | Programs read config and send OpenTelemetry data (HTTP) |
+| 7301 and 7302 | Programs read and write KV |
+| 7303 | Programs send OpenTelemetry data (gRPC) |
+| 7305 and 7306 | Programs read and write object storage |
+
+## Where data is stored {#data}
+
+| Data | Location |
+|---|---|
+| Projects, settings, members and encrypted variables | The panel database |
+| Metrics, traffic statistics and traces | Separate files on the control server, kept apart for each team |
+| Your databases and data disks | The worker server that runs them |
+| Files of static sites | The control server, or S3 if you set it up |
+| Backups | The S3 storage you set up |
+
+A backup of the panel does not include your databases and data disks. [Back them up separately](/docs/apps/services#databases).
+
+## How Berth keeps things safe {#security}
+
+- **Teams cannot see each other.** Every query is limited to your team. Asking for someone else's project returns "not found", not "forbidden".
+- **Programs run in a sandbox.** On servers with gVisor, your program runs inside it and cannot reach the server's kernel directly. It also cannot read files on the server or control other containers.
+- **Secrets are not shown by accident.** Variables are stored encrypted and lists show only the last 4 characters. Secrets in logs become `***` before the logs leave the server.
+- **Secrets used in a build do not stay in the image.**
+- **Code from strangers does not run by itself.** A PR from someone else's fork deploys only after a team member approves it. Previews do not get production variables either.
+
+## Read more {#next}
+
+- [Platform plugins](/docs/platform/plugins)
+- [Use Podman instead of Docker](/docs/platform/podman)
+- [OpenTelemetry: see where a request went](/docs/platform/otel)
+- [Full engineering design](https://github.com/evumi/berth/blob/main/docs/ARCHITECTURE.md), for people who want to change the code
