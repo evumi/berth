@@ -108,7 +108,7 @@ url = "https://berth.example.com/mcp"
 | `berth_logs` | 只读 | 最近的运行日志（`tail` 最多 2000）或一次部署的构建日志，不持续跟随 |
 | `berth_write` | 会改动 | 执行一条有改动的命令，客户端应逐次确认 |
 | `berth_deploy` | 会改动 | 部署，或用 `rollback_of` 回滚，并跟到结束 |
-| `berth_publish_static` | 会改动 | 创建、整包替换或增量修补静态站点并跟到上线（详见[静态站点与 Artifact 发布](/docs/apps/static-sites#ai-publish)） |
+| `berth_publish_static` | 会改动 | 创建、整包替换或增量修补静态站点并跟到上线（详见[发布静态网站](/docs/apps/static-sites#ai-publish)） |
 
 所有工具的 `openWorldHint` 都是 `false`：它们只访问 Berth 面板。每个[命令页](/docs/commands)都说明由哪个工具执行。
 

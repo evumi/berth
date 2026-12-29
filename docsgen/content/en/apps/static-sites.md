@@ -1,285 +1,185 @@
 ---
-nav: Static sites & artifacts
-summary: Zero-container edge static hosting and artifact sites — one-click publishing from MCP agents, CLI, isolated sandboxes, and Studio with same-origin proxies and persistent KV state
+nav: Publish a static website
+summary: Turn a page, a folder or a frontend build into an HTTPS website. Drop files, run one command, connect a Git repository or ask your AI tool to publish
 ---
-# Static sites & artifacts
+# Publish a static website
 
-Berth static sites (`kind: "static"`) are served directly by ingress edge nodes with zero running containers (`instances: 0`, `port: 0`), consuming no team CPU, memory, or container-service quota. Beyond ordinary frontend builds, you can publish interactive HTML/CSS/JS prototypes, reports, slide decks, datasets, and diagrams from MCP agents, the CLI, isolated sandboxes, or the built-in Studio workbench as standalone HTTPS artifact sites with version snapshots, access protection, same-origin API proxies, and lightweight persistent state.
+Give Berth a page, a folder or the output of a frontend build, and it gives you an HTTPS address. You need no Dockerfile and no container.
 
-## Architecture, storage, and security boundaries {#architecture}
-
-Static sites belong to a project alongside HTTP services, Workers, and databases. Every publishing channel (web dropzone, Studio, CLI, MCP, sandbox export, and Git builds) flows through the same immutable bundle pipeline with full SSE progress streaming and persisted deployment logs:
-
-| Boundary | Behavior and limits |
-|---|---|
-| Runtime model | `kind: "static"`, `port: 0`, `instances: 0`. Ingress nodes pull the bundle over mTLS gRPC, verify its SHA-256 digest, and serve from local cache without depending on the storage backend at request time. |
-| Bundle format | Content-addressed immutable `.site` archive with `_berth_manifest.json`, pre-compressed Brotli and Gzip variants, and compiled `_redirects` / `_headers` rules. |
-| Archive limits | Up to `20,000` files, `32 MiB` per file, `256 MiB` packed `.site` bundle, and `512 MiB` decompressed tar/zip stream cap. Rejects symlinks, hardlinks, device nodes, `..` traversal, and reserved prefixes (`_berth`, `_berth_manifest.json`, `.git`, `.berth`). |
-| Storage backends | Inherits platform or org settings with optional per-service override: `local` (panel disk), `internal_s3` (managed project VaultS3), or `external_s3` (R2 / S3 / OSS / MinIO). Retains the last `5` snapshots per environment by default (`1–50` configurable) for instant rollback. |
-| Organization quota | Metered separately under `max_static_sites` (default `100`) and `max_static_mb` (default `1024 MiB`); does not consume `max_services`. |
-| Waiting page | Newly created empty static sites immediately receive a generated HTTPS hostname (`<slug>-production.<org>.<base-domain>`) and serve a waiting placeholder that polls `/_berth/static-ready` and reloads automatically once the first deployment goes `live`. |
-
-## One-click artifact publishing via MCP {#ai-publish}
-
-Berth ships a dedicated MCP tool, `berth_publish_static`, allowing Claude Desktop, Claude Code, Cursor, VS Code, or Codex to publish generated interactive prototypes (comparable to Claude Design / Claude Artifacts) directly onto a self-hosted HTTPS origin and stream the deployment to completion. See [Connect MCP](/docs/mcp/connect) for client setup.
-
-### 1. Transports and required scopes
-
-`berth_publish_static` supports two input modes depending on how the MCP client connects:
-
-| Transport | Endpoint / command | Input payload and cap | Best used when |
-|---|---|---|---|
-| Streamable HTTP | `https://berth.example.com/mcp` | Inline JSON `files` / `upsert` (`utf8` or `base64`), **1 MiB** request limit; local paths rejected | Remote clients (Claude Desktop, hosted agents) generating self-contained HTML/CSS/JS, Markdown, SVG, or CSV/JSON artifacts directly in conversation |
-| stdio | `berth mcp` | Inline `files` **plus local `dir`** (directory, `.zip`, `.tar.gz`, or single file respecting `.berthignore`), up to **256 MiB** | Local coding agents (Claude Code, Cursor, Codex) building a Vite / React / Tailwind prototype and publishing `./dist` |
-
-Required OAuth scopes:
-
-- **`deploy`**: publish to an existing static site (`replace` or `patch`).
-- **`services:write`**: auto-create a new site via `project` + `name`, or change service-wide settings, metadata, TTL, or analytics flags.
-- **`logs:read`**: follow SSE progress until `status: "live"` (without it, the call returns the accepted deployment only).
-- **`services:read`**: inspect live snapshots with `berth_read` (`static files` and `static file-read`) before patching.
-
-### 2. Create, publish, and iterate on an artifact
-
-:::tabs Choose a publishing mode
-### Inline files
-
-Pass `org`, `project`, `name`, and `files` to create the static service, provision its generated HTTPS domain, pack and stage the bundle, and wait until `live` in one tool call:
-
-```json
-{
-  "tool": "berth_publish_static",
-  "arguments": {
-    "org": "org_example",
-    "project": "prj_example",
-    "name": "pricing-calculator",
-    "artifact_kind": "site",
-    "title": "Pricing Calculator Prototype",
-    "description": "Interactive tier estimator generated in design review",
-    "tags": ["design", "prototype"],
-    "ttl_seconds": 604800,
-    "files": [
-      {
-        "path": "index.html",
-        "content": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Pricing Calculator</title><link rel=\"stylesheet\" href=\"./styles.css\"></head><body><main id=\"app\"></main><script type=\"module\" src=\"./app.js\"></script></body></html>"
-      },
-      {
-        "path": "styles.css",
-        "content": ":root{color-scheme:light dark}body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:48rem;padding:0 1rem}"
-      },
-      {
-        "path": "app.js",
-        "content": "document.getElementById('app').innerHTML = '<h1>Interactive Artifact</h1>'"
-      }
-    ]
-  }
-}
+```diagram:sequence
+title: From files to a website
+actors: You | Berth panel | Ingress server | Visitor
+You -> Berth panel: Upload a folder
+Berth panel -> Berth panel: Check and pack a new version
+Berth panel -> Ingress server: Send the new version
+Ingress server --> Berth panel: Ready
+Berth panel --> You: Return the address
+Visitor -> Ingress server: Open the address
+Ingress server --> Visitor: Return the page
+note: Every publish is a new version, so you can roll back to an earlier one
 ```
 
-For binary assets (PNG, WOFF2, PDF), include `"encoding": "base64"` on the file entry.
+Good fits are landing pages, documentation, React, Vue and Vite apps, and pages, reports or decks made by an AI tool. If you need a program that keeps running on a server, such as a Node.js API, [create a regular service](/docs/apps/services).
 
-### Local dir (stdio)
+## Publish your first site {#start}
 
-When a local agent builds `./dist` with Vite, Astro, or a static export, pass `dir` directly (up to 256 MiB):
+Pick any of these four ways. The result is the same.
 
-```json
-{
-  "tool": "berth_publish_static",
-  "arguments": {
-    "org": "org_example",
-    "project": "prj_example",
-    "name": "design-system-preview",
-    "dir": "./dist",
-    "spa_fallback": true,
-    "clean_urls": true,
-    "message": "Initial build from local workspace"
-  }
-}
+### Drop files in the console {#console}
+
+1. Open a project and choose **Static site** when you add a service.
+2. Enter a name and drop a folder, a `.zip`, a `.tar.gz` or a single HTML file.
+3. Select **Create and publish**. The address then appears on the service page.
+
+For a frontend project, drop the **build output** (usually `dist`, `build` or `out`), not the source code.
+
+### Run one command {#cli}
+
+[Install the CLI and sign in](/docs/cli/install), then run this in your project directory:
+
+```bash
+berth publish ./dist --org org_example --project prj_example --name docs
 ```
 
-### Patch update
+`./dist` is the folder to publish and `docs` is the name of the site. The command prints the address once the site is live.
 
-For follow-up edits, avoid replacing the full tree. Send only modified paths with `mode: "patch"` and pin the reviewed `base_deployment_id`:
+Berth remembers the folder and the site in `.berth/site.json`. To update the site later, run:
 
-```json
-{
-  "tool": "berth_publish_static",
-  "arguments": {
-    "mode": "patch",
-    "org": "org_example",
-    "service": "svc_example",
-    "base_deployment_id": "dep_reviewed",
-    "message": "Adjust mobile card spacing",
-    "upsert": [
-      {
-        "path": "styles.css",
-        "content": ":root{color-scheme:light dark}body{font-family:system-ui,sans-serif;margin:1.5rem auto;max-width:48rem;padding:0 1rem}"
-      }
-    ],
-    "delete": ["legacy.css"]
-  }
-}
-```
-:::
-
-By default, `berth_publish_static` follows SSE progress and returns structured JSON (`url`, `service_id`, `deployment_id`, `status`, `file_count`, `size_bytes`, `unchanged`, `log_tail`). Always verify `status === "live"` before announcing the URL. On `409 version_conflict`, inspect the live snapshot via `berth_read` (`static files`, `static file-read`, or `static diff`), reconcile concurrent changes, and retry with the new `base_deployment_id` (reserve `force: true` for intentional overwrites).
-
-### 3. Agent instruction recipe for design-to-publish workflows
-
-The MCP server exposes built-in `publish-static-site` and `remix-artifact` prompts. To make an agent automatically publish generated prototypes, dashboards, or reports without manual copying, add instructions like these to `CLAUDE.md`, `AGENTS.md`, or client project rules:
-
-```markdown
-When I ask you to create or update a web prototype, interactive artifact, report, or deck:
-1. Build self-contained static assets using relative asset paths (`./styles.css`, `./app.js`). Never embed API tokens or secrets in browser files.
-2. Publish directly to Berth via `berth_publish_static`:
-   - Target `org: "org_example"`, `project: "prj_design"` (or reuse the existing `service` ID on follow-up edits).
-   - Over local stdio MCP, build to `./dist` and pass `dir: "./dist"`. Over remote HTTP MCP, pass inline `files` (< 1 MiB total).
-   - On follow-up revisions, inspect live files (`static files` / `static file-read`), then call `berth_publish_static` with `mode: "patch"` and `base_deployment_id`.
-3. Wait until `status` is `"live"`. If deployment fails, inspect `log_tail` or `berth_logs` before retrying.
-4. Put the live HTTPS URL on its own line at the end of your reply.
+```bash
+berth publish -m "Update the home page"
 ```
 
-In the web console, opening any static site and clicking **CLI / MCP** copies pre-filled CLI commands, MCP JSON payloads, and agent instructions populated with that site's real `org`, `service`, `env`, and `base_deployment_id`.
+### Connect a Git repository {#git}
 
-## Turning a static site into a full artifact site {#artifact-site}
+To update the site on every push, choose **Build from Git** when you create it, then pick a repository and branch. Berth builds the project and publishes only the output directory.
 
-Beyond serving plain static files, Berth's edge runtime adds four capabilities that turn zero-container static services into self-contained, stateful, full-stack artifact sites.
+The output directory defaults to `dist`. If your project writes somewhere else, such as `build`, enter that name.
 
-### 1. Single-file promotion and Edge auto-viewer (`artifact_kind` / `auto_viewer`)
+Do you already build with GitHub Actions? See [Deploy with the GitHub Action](/docs/cli/action#static).
 
-- **Single HTML promotion**: uploading a single `.html` file (for example `prototype.html`) automatically promotes it to `/index.html` at the site root.
-- **Structured artifact rendering**: when a bundle has no `index.html` and holds a single structured source file, ingress edge nodes render it locally with a strict nonce-bound CSP (up to `256 KiB` preview, zero external script or remote image fetches):
+### Ask your AI tool {#ai-publish}
 
-| File extension | Automatic `artifact_kind` | Edge viewer behavior |
-|---|---|---|
-| `.md`, `.markdown` | `doc` | Local Goldmark document renderer with automatic heading TOC; raw HTML and non-`http(s)` links are escaped or stripped |
-| `.csv`, `.tsv`, `.json` | `data` | Escaped tabular viewer (up to `200` rows × `32` columns, `4096` bytes per cell) with raw file download |
-| `.svg` | `diagram` | Isolated SVG viewer page |
-| Image / PDF / audio / video | `gallery` (requires `auto_viewer: true`) | Single-asset viewer, or a paginated gallery (`100` items/page) for media-only directories |
+[Connect Berth to your AI tool](/docs/mcp/connect) (Claude, Cursor, Codex and others), then ask:
 
-Set `artifact_kind: "site"` to disable automatic document/data rendering when serving raw source files. `title` and `description` populate the Edge viewer header.
+```text
+Make a pricing calculator page and publish it to the Berth project prj_example.
+Name it pricing-calculator and give me the address when it is live.
+```
 
-### 2. Persistent JSON state without a backend (`/_berth/state/{key}`)
+To change it, say something like "make the title larger and update that site". The address stays the same.
 
-Interactive prototypes often need to persist form state, comments, checklists, or design settings across reloads. Enable the project KV capability and toggle **Artifact state** (`state_enabled: true`) on the static service to expose `/_berth/state/{key}` on the same origin:
+- A tool on your computer connected with `berth mcp` can publish a whole folder, up to 256 MiB.
+- Over a remote connection the files travel inside the request, up to 1 MiB at a time. That suits small pages.
+- **CLI / MCP** at the top right of the site's page has a ready-made prompt to copy.
 
-- **Isolation and durability**: stored in the environment's project KV under `artifact:<service_id>:<key>`, persisting across subsequent publishes.
-- **HTTP contract**:
-  - `GET /_berth/state/{key}` returns stored JSON (`200`, `application/json`, `Cache-Control: no-store`, or `404` when absent).
-  - `PUT /_berth/state/{key}` writes valid UTF-8 JSON up to **64 KiB** and returns `204` (`413` if oversized, `400` if invalid JSON).
-  - `DELETE /_berth/state/{key}` deletes the key and returns `204`.
-  - Keys must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`.
-- **Authorization and rate limits**:
-  - `PUT` and `DELETE` enforce same-origin checks (`Origin` / `Sec-Fetch-Site`).
-  - Writes require a signed-in org member on a Berth Gate-protected environment (share links alone do not grant write rights), unless `state_public_write: true` is explicitly enabled (never store sensitive data in public-write state).
-  - Rate-limited per client IP and service at **60 reads/min and 20 writes/min** (`429` with `Retry-After`).
+## Update and roll back {#update}
 
-Browser code inside an artifact reads and writes directly against the same origin:
+- **Update the whole site**: drop the files again or run `berth publish`. The new files replace the whole old version, so files you leave out are gone.
+- **Change a few words**: open the site's **Files** page, edit there and publish your changes.
+- **Replace a few files**: name the files to replace and delete. Everything else stays:
+
+```bash
+berth static patch --org org_example --service svc_example \
+  --file index.html=./index.html --delete old.css
+```
+
+- **Roll back**: open **Deployments**, find an earlier version and roll back to it. Berth keeps the last 5 versions by default.
+
+If publishing fails with `version_conflict`, someone updated the site after you and Berth stopped you from overwriting their work. Look at what changed, combine it with yours and publish again. Use `--force` only if you want to discard their changes.
+
+## Site settings {#settings}
+
+### Refreshing a page gives a 404 {#spa}
+
+In React, Vue and other single-page apps the browser handles the path, so there is no `/about` file on the server. Turn on the **SPA fallback**, or publish with `--spa`, to send unknown paths to the home page. Sites created by upload in the console have it on already.
+
+### Who can see it {#access}
+
+A site is public by default. Anyone with the address can open it.
+
+- **Only your team**: turn on access protection in the project's settings. Visitors then sign in first.
+- **Someone outside, for a while**: with protection on, create a share link that expires.
+- **Take it down automatically**: set a **site expiry**, or publish with `--ttl 7d`. The address then stops working but the files stay. Extend the expiry to bring the site back.
+
+### Redirects and headers {#rules}
+
+Add them under **Routing rules** in the site's settings, or put `_redirects` and `_headers` files in the folder you publish. New rules take effect on the next publish.
+
+### Your domain and your traffic {#domain}
+
+Add your own domain on the **Domains** page. Berth gets the HTTPS certificate for you. Visits are on the **Analytics** page, with no tracking code in your pages.
+
+## Files that are not web pages {#viewer}
+
+Publish a single Markdown, CSV, JSON or SVG file and Berth makes a page for it: Markdown becomes an article with a table of contents, CSV and JSON become a table, and SVG is shown as an image.
+
+Images, PDFs, audio and video work too. Publish them with `--auto-viewer`.
+
+## When a page needs to save data or call an API {#artifact-site}
+
+A static site runs no program of its own, but there are two ways to add what is missing.
+
+### Save small amounts of data {#state}
+
+This suits checkboxes, review notes and similar small data, with no database to set up. Turn on KV for the project, then turn on **Artifact state** in the site's settings. The page can now read and write:
 
 ```js
-// Read saved prototype review state
+// Read
 const res = await fetch('/_berth/state/review-notes')
-const state = res.ok ? await res.json() : { items: [] }
+const notes = res.ok ? await res.json() : []
 
-// Persist updated JSON state (up to 64 KiB UTF-8)
-state.items.push({ id: crypto.randomUUID(), text: 'Update header contrast' })
+// Save
+notes.push('Make the title larger')
 await fetch('/_berth/state/review-notes', {
   method: 'PUT',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(state),
+  body: JSON.stringify(notes),
 })
 ```
 
-### 3. Same-origin service proxies (`proxy_routes`)
+`review-notes` is a name you choose. The data stays when you publish again.
 
-When a static artifact needs server-side logic, database access, or secret-bearing upstream API calls, configure up to **10** same-origin proxy routes pointing at HTTP services or Workers in the same organization, project, and environment:
+By default only team members who signed in through access protection can write. If you allow public writes, any visitor can change or delete the data, so keep anything sensitive out of it.
 
-```json
-{
-  "proxy_routes": [
-    { "prefix": "/api/", "service_id": "svc_worker_api", "strip_prefix": true }
-  ]
-}
-```
+### Call a backend {#proxy}
 
-- Prefixes must begin and end with `/`, cannot use `/_berth/`, and match longest-prefix first.
-- Target services need no public hostname, browser calls avoid CORS preflights, and proxied paths inherit the static site's Berth Gate protection and WAF rules.
-- Keep private backend endpoints authenticated whenever the static site itself is public.
+For a database query or anything that needs a secret, put that part in a regular service or a Worker and add a **service proxy** in the site's settings. If `/api/` points to your API service, the page can call `fetch('/api/orders')` with no cross-origin problems, and the API service needs no public domain.
 
-### 4. Routing rules, headers, WASM isolation, and embedding
+When the site is public, that API is public too, so it must still check permissions itself.
 
-- **Routing flags**: `spa_fallback` (serves `/index.html` for unmatched non-asset routes), `clean_urls` (maps `/about` to `/about.html` or `/about/index.html`), `not_found_page` (default `/404.html`), and `directory_listing`.
-- **`_redirects` and `_headers`**: accepted in repository/upload root or managed visually under the service's **Rules** settings (service-level rules compile after repo rules, so service headers take precedence). Use the built-in **WASM Cross-Origin Isolation** preset when an artifact needs `SharedArrayBuffer` (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`).
-- **Iframe embedding**: copy the sandboxed embed snippet from the service's **Files (Studio)** toolbar to embed published prototypes into docs, wikis, or dashboards:
+Never put a secret in the files of the site. Every visitor can read them.
 
-```html
-<iframe src="https://pricing-calculator-production.acme.preview.example.com/" title="Berth" width="100%" height="600" sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer"></iframe>
-```
+## Publish from a sandbox {#sandbox}
 
-## CLI, Studio workbench, Git builds, and sandbox publishing {#workflows}
-
-### CLI publishing and incremental patches
+A page or report that an AI tool made in an [isolated sandbox](/docs/apps/sandboxes) can go live without downloading it first:
 
 ```bash
-# 1. Create a site and publish a directory, archive, or single file (writes .berth/site.json)
-berth publish ./dist --org org_example --project prj_example --name docs --spa --clean-urls
-
-# 2. Reuse the saved binding and optimistic lock on subsequent runs (logs on stderr, URL on stdout)
-berth publish -m "Refresh hero layout"
-
-# 3. Patch selected files without needing the full build directory (up to 16 MiB JSON)
-berth static patch --file index.html=index.html --file assets/chart.png=chart.png --delete old.css -m "Fix chart"
-
-# 4. Inspect snapshots and diff two retained deployments
-berth static files --org org_example --deployment dep_live
-berth static file-read --org org_example --deployment dep_live --path index.html
-berth static diff --org org_example --service svc_example --from dep_old --to dep_live
-```
-
-CLI and browser directory uploads share `.berthignore` semantics (per-segment Go `path.Match` syntax; `.git`, `.berth`, and OS metadata are skipped automatically). On `409 version_conflict`, inspect the live deployment ID reported in the error, reconcile changes, and retry with `--base-deployment-id dep_live` (use `--force` only for intentional overwrites). See [static publish-files](/docs/commands/static-publish-files), [static patch](/docs/commands/static-patch), and [static diff](/docs/commands/static-diff).
-
-### Console Studio workbench
-
-Every static site appears directly in its project's **Services** canvas and grid alongside other services. Opening a static site provides a dedicated workbench matching Berth's Worker layout:
-
-- **Overview**: 7-day Edge traffic summary, full-page drag-and-drop upload (folders, `.zip`, `.tar.gz`, or single files), live SSE deployment progress and logs, access status, and TTL indicator.
-- **Files (Studio)**: full-bleed CodeMirror editor paired with a network-isolated draft preview iframe (`sandbox="allow-scripts"`, CSP blocks outbound network calls), desktop/tablet/phone viewport toggles, Prettier formatting, UTF-8 text file creation/deletion (≤ 4 MiB per file), and atomic publishing via `PATCH /static-files`.
-- **Deployments**: per-snapshot file manifest explorer, side-by-side / unified **Compare versions** diff viewer, and instant rollback.
-- **Logs / Domains / Analytics / Settings**: full build/deployment log search (`source=build`), custom domains and ACME HTTPS, Edge traffic analytics, and visual `_redirects`, `_headers`, proxy routes, KV state, and metadata configuration.
-
-### Git-built static sites
-
-Select **Build from Git repository** during creation (or pass `--kind static --repo-url ...` in the CLI) for GitHub, GitLab, or Gitea repositories:
-
-- Configure `output_dir` (defaults to `dist`) and an optional exec-form `build_command` (`["pnpm", "run", "build"]`, never invoked through a shell).
-- Supports push-triggered builds, BuildKit secret mounts, redacted build logs, and PR/MR previews; only `output_dir` is packed into the `.site` bundle served from ingress with zero running containers.
-
-### Publishing directly from an isolated sandbox {#sandbox}
-
-When an agent needs to execute untrusted build or data-generation scripts (Node/Vite bundling, Python charts, static report generators) inside a locked-down [isolated sandbox](/docs/apps/sandboxes), publish `/home/user/dist` directly to a live static site:
-
-```bash
-# Export /home/user/dist from a running sandbox into a new static site
-berth sandbox publish --org org_example --sandbox sbx_01abc \
+berth sandbox publish --org org_example --sandbox sbx_example \
   --path /home/user/dist --project prj_example --name quarterly-report --wait
-
-# Replace an existing static site from a running sandbox
-berth sandbox publish --org org_example --sandbox sbx_01abc \
-  --path /home/user/dist --service svc_example --wait
 ```
 
-The control plane streams a filtered tar archive over the mTLS agent channel directly from the sandbox workspace, rejecting links and special files and applying sandbox secret redaction before packing — so the sandbox itself can stay completely `isolated` with no outbound network access. See [sandbox publish-static](/docs/commands/sandbox-publish-static).
+To update an existing site, use `--service svc_example` in place of `--project` and `--name`. The files from the sandbox replace the whole site.
 
-## Expiry, access protection, and traffic analytics {#operations}
+## Limits and defaults {#limits}
 
-- **Temporary site TTL**: pass `--ttl 24h` / `--ttl 7d`, `ttl_seconds` (up to `365d`, `0` clears), or set an expiry in settings. A background sweeper checks every minute, pauses expired sites, withdraws edge routes, records `service.static_expired`, and preserves bundle history so owners can extend and resume if needed.
-- **Private reviews and share links**: static sites inherit project-level Access Protection (Berth Gate) and signed, time-limited share links — ideal for internal design reviews or client demos without client-side password hacks.
-- **Zero-script Edge analytics and Evumi**: ingress nodes automatically count requests, estimated visitors, bytes transferred, and status codes with no script injection. View the 7-day trend on the site's **Overview**, full charts under **Analytics**, or via `berth static stats --org org_example --service svc_example --range 30d --table`. When an Evumi provider is configured, `auto_evumi` optionally provisions deeper analytics for public sites (enabled by default for sites with no expiry or more than 24 hours remaining; pass `--auto-evumi=false` to opt out).
+| Item | Value |
+|---|---|
+| One file | Up to 32 MiB |
+| One publish | Up to 256 MiB and 20,000 files |
+| Editing in the console | Text files up to 4 MiB |
+| Pages made for you from a file | Source file up to 256 KiB |
+| Versions kept | 5 by default, 1 to 50 |
+| Expiry | Up to 365 days, none by default |
+| Sites per team | 100 by default |
+| Storage per team | 1024 MiB by default |
+| Saved page data | 64 KiB per value; 60 reads and 20 writes a minute per visitor IP |
+| Service proxies | Up to 10 |
 
-## Related pages {#related}
+List files you do not want to publish in `.berthignore`, which works much like `.gitignore`. `.git` and `.berth` are always skipped.
 
-- [Services, Git and operations](/docs/apps/services)
-- [Isolated sandboxes](/docs/apps/sandboxes)
-- [Connect MCP](/docs/mcp/connect)
-- [Authorization and scopes](/docs/mcp/authorization)
-- [Command reference](/docs/commands) (search `static`)
+Static sites use none of your team's CPU, memory or service count.
+
+## Read more {#related}
+
+- [All berth static commands](/docs/commands) (search for `static`)
+- [Full technical reference](https://github.com/evumi/berth/blob/main/docs/STATIC-SITES.md): bundle format, storage, MCP parameters and API details

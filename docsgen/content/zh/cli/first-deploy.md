@@ -4,63 +4,102 @@ summary: 排入一次部署，并用 --wait 跟到结束
 ---
 # 第一次部署
 
-本页假设你已经[安装](/docs/cli/install)了 CLI 并[登录](/docs/cli/login)。
+先[安装](/docs/cli/install) CLI 并[登录](/docs/cli/login)。之后只要三步：找到服务的 ID，关联目录，部署。
 
-## 找到 ID {#ids}
+关联以后，平时最常用的就是这几条：
 
-命令使用 ID，不使用显示名。先列出你能访问的内容，`--table` 输出表格而不是 JSON：
+| 命令 | 作用 |
+|---|---|
+| [`berth link`](#link) | 记住这个目录对应哪个服务，以后不用再写 ID |
+| [`berth deploy --wait`](#deploy) | 部署，等到上线 |
+| [`berth status`](#status) | 看服务现在是否正常 |
+| [`berth logs --follow --plain`](#watch) | 实时看日志 |
+
+想按 Tab 自动补全这些命令，见[命令补全](/docs/cli/install#completion)。
+
+## 第一步：找到 ID {#ids}
+
+命令里用的是 ID，不是显示名称。先列出你的项目，再列出项目里的服务：
 
 ```bash
 berth projects --table
 berth services --project prj_example --table
 ```
 
-先设好默认值，之后就可以省掉这些参数：
+## 第二步：关联目录 {#link}
 
-```bash
-export BERTH_ORG=org_example
-export BERTH_SERVICE=svc_example
-export BERTH_ENV=env_example
-```
-
-也可以为一个目录保存默认值，在里面工作的人就都用同一套：
+在你的代码目录里运行一次：
 
 ```bash
 berth link --org org_example --service svc_example --env env_example
-berth link            # 查看当前关联
-berth link --unlink   # 解除关联
 ```
 
-它写入 `.berth/project.json`，里面只有 ID，没有密钥。CLI 会从当前目录向上查找，直到仓库根目录。优先级依次是命令行参数、`BERTH_*` 变量、目录关联。会原地修改或删除内容的命令（例如 `service delete`）仍然要用参数或变量指明目标。
+以后在这个目录里，就不用每次都写这些 ID 了。
 
-## 部署并跟随 {#deploy}
+它们保存在 `.berth/project.json` 里，只有 ID，没有密钥，可以提交到仓库，让同事也用同一套。
 
 ```bash
-berth deploy --service svc_example --env env_example --ref 0123abc --wait
+berth link            # 查看现在关联的是哪个服务
+berth link --unlink   # 取消关联
 ```
 
-不带 `--wait` 时，`deploy` 把构建排入队列并打印部署的 JSON。带 `--wait` 时，它把构建日志写到 stderr，直到部署到达最终状态，然后打印最终的部署 JSON；没有上线则退出码非零。日志流中断会自动重连，从断开的位置继续。Ctrl-C 只停止跟随，不取消部署。
+临时要操作别的服务，在命令里写上 `--service` 就行，它比关联优先。`service delete` 这类会修改或删除东西的命令，不会使用关联，必须写明目标，以免误删。
 
-`--ref` 指定提交 SHA（7 到 40 位小写十六进制）；分支名和标签要先解析成 SHA。`--mode redeploy` 复用线上镜像，不能和 `--ref` 一起用。
+在脚本里可以改用环境变量 `BERTH_ORG`、`BERTH_SERVICE` 和 `BERTH_ENV`。
 
-全部参数见 [berth deployment create](/docs/commands/deployment-create)。
+## 第三步：部署 {#deploy}
 
-## 之后再跟随 {#watch}
+```bash
+berth deploy --wait
+```
+
+终端会显示构建日志，直到新版本上线。没有上线时，命令以失败结束，所以也能放进脚本。按 Ctrl-C 只是不再看日志，部署会继续。
+
+不加 `--wait`，命令排好队就结束，部署在后台进行。
+
+其他常见情况：
+
+| 你想做的事 | 加上 |
+|---|---|
+| 部署某一个提交 | `--ref 0123abc`（提交的 SHA，不能写分支名） |
+| 不改代码，重新部署一次 | `--mode redeploy` |
+| 部署已经打包好的镜像 | [`--image`](#image) |
+
+整个过程的图和全部参数见 [berth deploy](/docs/commands/deployment-create#flow)。
+
+### 部署已经打包好的镜像 {#image}
+
+如果 CI 已经构建并推送了镜像，Berth 可以直接运行它，不用再构建一遍：
+
+```bash
+berth deploy --image ghcr.io/acme/web@sha256:<64 位十六进制> --wait
+```
+
+- 镜像要来自这个服务已经设置好的镜像仓库。
+- 要写 `@sha256:` 开头的那一串，不能写 `:latest` 这样的标签。标签会变，这一串不会，这样上线的一定是你指定的那个。
+- 需要面板 v0.5.21 或更新的版本。
+
+## 看日志 {#watch}
+
+```bash
+berth logs --follow --plain
+```
+
+这是程序运行时的日志。想接着看某次部署的构建日志：
 
 ```bash
 berth deployment watch --deployment dep_example --plain
-berth logs --service svc_example --env env_example --follow --plain
 ```
 
-`watch` 和 `logs` 为每个服务器推送事件打印一个 JSON 对象，加 `--plain` 则输出文本。
+去掉 `--plain` 会输出 JSON，适合给程序读取。
 
-## 查看服务状态 {#status}
+## 看服务是否正常 {#status}
 
 ```bash
-berth status --service svc_example --env env_example
+berth status
 ```
 
-`status` 一次显示服务及其实例、最近的部署和域名。加 `--json` 输出 JSON。
+一次显示正在运行的实例、最近的部署和域名。脚本里可以加 `--json`。
 
 ## 回滚 {#rollback}
 

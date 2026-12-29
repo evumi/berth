@@ -108,7 +108,7 @@ Instead of one tool per route, the server offers seven tools over the CLI's comm
 | `berth_logs` | Read only | Recent runtime logs (`tail` up to 2000) or a deployment's build log; never follows |
 | `berth_write` | Changes state | Runs one changing command; clients should confirm each call |
 | `berth_deploy` | Changes state | Deploys, or rolls back with `rollback_of`, and follows to the end |
-| `berth_publish_static` | Changes state | Creates, replaces, or patches a static site and follows to live (see [Static sites & artifacts](/docs/apps/static-sites#ai-publish)) |
+| `berth_publish_static` | Changes state | Creates, replaces, or patches a static site and follows to live (see [Publish a static website](/docs/apps/static-sites#ai-publish)) |
 
 `openWorldHint` is `false` on every tool: they only touch the Berth panel. Each [command page](/docs/commands) says which tool runs it.
 
