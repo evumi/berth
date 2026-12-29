@@ -14,6 +14,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ghoidc"
+	"github.com/evumi/berth/internal/panel/oauth"
 )
 
 // fakeOIDC accepts any token made by its token method, for the audience it was made for.
@@ -133,6 +134,15 @@ func TestDeployTrustCRUD(t *testing.T) {
 		if r := tw.owner.do("POST", tw.trusts(), good(change)); r.status != 422 {
 			t.Errorf("%s: %d %s", name, r.status, r.body)
 		}
+	}
+	// A token that cannot deploy cannot hand out the right to.
+	var ci struct {
+		Secret string `json:"secret"`
+	}
+	tw.owner.must(201, "POST", "/orgs/"+tw.orgA+"/machine-tokens", map[string]any{"name": "no-deploy", "role": "eng",
+		"scopes": []string{oauth.ScopeServicesWrite, oauth.ScopeServicesRead}, "expires_in_days": 7}, &ci)
+	if rec := tw.call("POST", tw.trusts(), ci.Secret, good(nil)); rec.Code != 403 || !strings.Contains(rec.Body.String(), `"required_scope":"deploy"`) {
+		t.Errorf("token without the deploy scope: %d %s", rec.Code, rec.Body)
 	}
 	var made deployTrustView
 	eng.must(201, "POST", tw.trusts(), good(nil), &made)

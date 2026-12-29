@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/machinetokens"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/releasepolicy"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -190,6 +191,11 @@ func (q *createDeployTrustReq) validate() error {
 func (s *server) createDeployTrust(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	os := s.org(r)
+	// A trust hands out the right to deploy, so its maker needs that right too.
+	if err := s.bearerNeeds(r, oauth.ScopeDeploy); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
 	if err != nil {
 		s.writeError(w, r, err)

@@ -1297,7 +1297,7 @@ characters turned into `-`, at most 32 characters.
 | POST | `/orgs/{org}/services/{service}/deploy-hooks` | `owner`/`admin`/`eng` (scope `deploy`): `{name, mode: "rebuild"\|"redeploy"\|"pull_image", allow_ref_override?, environment_id?}` → 201 `{token, hook}` (`bdh_...` shown once) |
 | DELETE | `/orgs/{org}/services/{service}/deploy-hooks/{hook}` | `owner`/`admin`/`eng` → 204 |
 | GET | `/orgs/{org}/services/{service}/deploy-trusts` | viewer: list the GitHub Actions deploy trusts of a service |
-| POST | `/orgs/{org}/services/{service}/deploy-trusts` | `owner`/`admin`/`eng`, and allowed to release by the project's policy: `{environment_id, repository_id?, repository_owner_id?, repository?, ref?, github_environment?}` → 201 trust. See [GitHub Actions deploy grants](#github-actions-deploy-grants) |
+| POST | `/orgs/{org}/services/{service}/deploy-trusts` | `owner`/`admin`/`eng` (scopes `services:write` and `deploy`), and allowed to release by the project's policy: `{environment_id, repository_id?, repository_owner_id?, repository?, ref?, github_environment?}` → 201 trust. See [GitHub Actions deploy grants](#github-actions-deploy-grants) |
 | DELETE | `/orgs/{org}/services/{service}/deploy-trusts/{trust}` | `owner`/`admin`/`eng` → 204; its grants stop working at once |
 | POST | `/deploy-grants/github` | Public (no session): `Authorization: Bearer <GitHub Actions OIDC token>`, body `{org_id, service_id, environment_id}` → 201 `{token, expires_in}` |
 | POST | `/deploy-hooks` or `/deploy-hooks/{token}` | Public (no session): authenticate with `Authorization: Bearer bdh_...` or path token; optional `{ref?}` when `allow_ref_override` is enabled → 201 deployment (rate-limited; subject to release policies) |
