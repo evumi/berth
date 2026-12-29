@@ -1,3 +1,20 @@
+## 部署过程 {#flow}
+
+带 `--wait` 运行时，从敲下命令到上线会经过这几步：
+
+```diagram:sequence
+title: berth deploy --wait 的过程
+actors: 你的终端 | Berth 面板 | 你的服务器
+你的终端 -> Berth 面板: berth deploy --wait
+Berth 面板 --> 你的终端: 已排队，返回部署 ID
+Berth 面板 -> 你的服务器: 构建并启动新版本
+Berth 面板 --> 你的终端: 实时显示构建日志
+你的服务器 --> Berth 面板: 健康检查通过
+Berth 面板 -> 你的服务器: 把访问切到新版本
+Berth 面板 --> 你的终端: 已上线，命令成功结束
+note: 不带 --wait 时，命令在第 2 步之后就结束，部署在后台继续
+```
+
 ## 示例 {#examples}
 
 部署指定提交并跟到结束：

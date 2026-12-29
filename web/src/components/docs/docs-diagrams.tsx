@@ -26,7 +26,7 @@ const diagramFrameCopy = {
   es: { expandAria: 'Ampliar diagrama de arquitectura', expandTitle: 'Ampliar diagrama', expand: 'Ampliar' },
 }
 
-function DiagramFrame({
+export function DiagramFrame({
   testId,
   title,
   className = '',

@@ -1,3 +1,20 @@
+## How it works {#flow}
+
+With `--wait`, this is what happens between running the command and the new version being live:
+
+```diagram:sequence
+title: What berth deploy --wait does
+actors: Your terminal | Berth panel | Your server
+Your terminal -> Berth panel: berth deploy --wait
+Berth panel --> Your terminal: Queued, with a deployment ID
+Berth panel -> Your server: Build and start the new version
+Berth panel --> Your terminal: Show the build log as it runs
+Your server --> Berth panel: Health check passed
+Berth panel -> Your server: Switch visitors over
+Berth panel --> Your terminal: Live, the command succeeds
+note: Without --wait, the command ends after step 2 and the deployment goes on
+```
+
 ## Examples {#examples}
 
 Deploy a commit and follow it to the end:

@@ -1,27 +1,40 @@
 ---
 nav: GitHub Action
-summary: 在 workflow 里部署静态站点、镜像和源码
+summary: 测试通过后，让 GitHub 自动部署到 Berth
 ---
-# 用 GitHub Action 部署
+# 用 GitHub Action 自动部署
 
-[`evumi/berth-deploy`](https://github.com/evumi/berth-deploy) 让 Berth 成为 GitHub Actions workflow 里的一个步骤。GitHub 负责跑测试；测试通过后，这个步骤发起部署、打印部署日志，并等到新版本上线。部署失败，步骤就失败。
+配好以后，你只管推代码：GitHub 先跑测试，测试通过就通知 Berth 部署，等新版本上线后打一个绿勾。测试没过，或者部署失败，线上还是原来的版本，GitHub 上会显示红叉和原因。
 
-本页适合自己编写 workflow 的人。[`berth ci setup`](/docs/cli/ci) 可以替你写好文件并填好所有值。
+```diagram:sequence
+title: 从推送代码到上线
+actors: 你 | GitHub | Berth 面板 | 你的服务器
+你 -> GitHub: 推送代码
+GitHub -> GitHub: 运行测试
+GitHub -> Berth 面板: 测试通过，请求部署
+Berth 面板 -> 你的服务器: 构建并启动新版本
+你的服务器 --> Berth 面板: 健康检查通过
+Berth 面板 -> 你的服务器: 把访问切到新版本
+Berth 面板 --> GitHub: 已上线
+GitHub --> 你: 显示绿勾
+note: 测试没过就不会部署；部署失败时 GitHub 显示红叉和原因
+```
 
-## 选择部署内容 {#choose}
+最省事的办法是在项目目录里运行 [`berth ci setup`](/docs/cli/ci)，它会替你把下面的事都做完。想自己动手，或者想弄清楚每一步在做什么，就接着往下看。
 
-| 你的服务 | 步骤里设置 | Berth 做什么 |
-|---|---|---|
-| 没有仓库的静态站点 | `static-dir` 或 `static-archive` | 发布 workflow 构建好的文件 |
-| 镜像服务 | `image` | 运行 workflow 推送的那个镜像 |
-| Git 服务、Git Worker | 不用设置 | 构建 workflow 测试过的提交 |
-| 任意 | `redeploy` 或 `rollback-to` | 重新启动线上版本，或回到之前的部署 |
+## 三步配好 {#start}
 
-一个步骤只做一次部署，所以最多设置其中一项。Compose 应用的每个服务，用单独的步骤或 matrix job 部署。
+这里以“代码在 GitHub，由 Berth 负责构建”的服务为例。如果你部署的是[静态网站](#static)或[自己打包的镜像](#image)，前两步一样，只有第三步的文件不同。
 
-## 开始之前 {#prepare}
+### 第一步：让 Berth 别再自己部署 {#step-1}
 
-**1. 找到 ID。** ID 不是密钥，可以直接写进 workflow。
+服务连着 GitHub 仓库时，Berth 默认一收到推送就部署，不会等测试。先把它关掉，不然每次推送会部署两遍：
+
+```bash
+berth service update --org org_example --service svc_example --production-deploy manual
+```
+
+命令里的 `org_...`、`svc_...`、`env_...` 是组织、服务和环境的 ID，可以这样查。环境请选 `production` 那个：
 
 ```bash
 berth project list --org org_example
@@ -29,64 +42,63 @@ berth service list --org org_example --project prj_example
 berth environment list --org org_example --project prj_example
 ```
 
-环境选 kind 为 `production` 的那个。
+### 第二步：告诉 Berth 信任哪个仓库 {#step-2}
 
-**2. 关闭 push 自动部署。** 服务连接了仓库时需要这一步，否则 Berth 会不等测试就自己部署每次 push。预览环境不受影响。
-
-```bash
-berth service update --org org_example --service svc_example --production-deploy manual
-```
-
-**3. 选择登录方式。**
-
-| | 部署信任 | 机器令牌 |
-|---|---|---|
-| 需要保存的密钥 | 无 | GitHub 里的 `BERTH_TOKEN` |
-| 能部署什么 | 一个服务，仅生产环境 | 令牌所属项目的服务 |
-| 有效期 | 每次登录 15 分钟 | 直到过期或被撤销 |
-| 要求 | 面板 v0.5.21 或更新，有公网 HTTPS 地址；仓库在 github.com | runner 能访问的任意面板 |
-
-## 免令牌登录 {#trust}
-
-GitHub 会向 Berth 证明 job 属于哪个仓库和分支。信任只需创建一次：
+这样 GitHub 来部署时，Berth 就认得它，你不用在 GitHub 里存任何密码。先查出仓库的数字 ID：
 
 ```bash
 gh api repos/acme/web --jq .id
+```
+
+再把它填进来。下面的意思是：`acme/web` 仓库的 `main` 分支，可以部署这个服务。
+
+```bash
 berth service deploy-trust-create --org org_example --service svc_example --env env_example \
   --repository acme/web --repository-id 123456789 --ref refs/heads/main
 ```
 
-第一条命令打印仓库的数字 ID，仓库改名后它不变。用 `--github-environment production` 代替 `--ref`，可以改为要求某个 GitHub 环境；两个都写则都必须匹配。加上 `--repository-owner-id` 后，仓库转移给别人时信任随即失效。你的 CLI 登录需要 `services:write` 和 `deploy` 权限范围。
+这一步需要面板 v0.5.21 或更新的版本，并且 GitHub 能从公网访问你的面板。条件不满足的话，[改用令牌](#token)。
 
-然后允许部署 job 申请身份令牌，并在步骤里去掉 `token`：
+### 第三步：添加 workflow 文件 {#step-3}
 
-```yaml
-    permissions:
-      id-token: write
-```
-
-[berth service deploy-trusts](/docs/commands/service-deploy-trusts) 列出服务的信任；[删除信任](/docs/commands/service-deploy-trust-delete)后，用它登录的授权立即失效。
-
-## 用机器令牌登录 {#token}
-
-由组织所有者创建一个只限该项目的令牌：
-
-```bash
-berth org machine-token-create --org org_example --project prj_example --name ci-deploy \
-  --role eng --scopes deploy,services:read,logs:read --expires-in-days 90
-```
-
-把它保存为仓库或环境的 secret `BERTH_TOKEN`，再传给步骤：
+在仓库里新建 `.github/workflows/deploy.yml`，粘贴下面的内容，然后改两处：把 `make test` 换成你的测试命令，把最后四行换成你自己的面板地址和 ID。
 
 ```yaml
-          token: ${{ secrets.BERTH_TOKEN }}
+name: Deploy
+on:
+  push:
+    branches: [main]
+concurrency: berth-production
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: { id-token: write }
+    steps:
+      - uses: evumi/berth-deploy@v1
+        with:
+          panel: https://berth.example.com
+          org: org_example
+          service: svc_example
+          environment: env_example
 ```
 
-`services:read` 让步骤可以跟随部署，`logs:read` 让它可以打印日志。
+提交并推送到 `main`，打开 GitHub 的 Actions 页面就能看到它在跑。部署日志会直接显示在那里。
 
-## 静态站点 {#static}
+有两行最好别动：
 
-保存为 `.github/workflows/deploy.yml`。它在一个 job 里构建站点，在下一个 job 里发布同一份文件，所以有部署权限的 job 不会运行你的依赖包。
+- `id-token: write` 让 GitHub 能向 Berth 证明自己的身份，少了它就登录不了。
+- `concurrency` 让多次推送排队部署。它要留在文件最外层，否则旧代码可能在新代码之后才部署上去。
+
+## 部署静态网站 {#static}
+
+网站由 GitHub 构建好，再把成品交给 Berth 发布。第三步的文件换成这个：
 
 ```yaml
 name: Deploy
@@ -123,13 +135,15 @@ jobs:
           static-dir: dist
 ```
 
-- 目录里的所有普通文件都会发布，包括隐藏文件。目录里的 `.berthignore` 可以排除文件。
-- 上限：20,000 个文件，单个文件 32 MiB，总计 256 MiB。不接受符号链接。
-- 已经有 `.zip`、`.tar`、`.tar.gz` 或 `.tgz` 时，改用 `static-archive`。
+如果你的网站不是构建到 `dist` 目录，记得把三处 `dist` 都改掉。
 
-## Docker 镜像 {#image}
+发布前留意一下目录里有什么：除了 `.git` 这类文件，**里面的所有文件都会公开**，包括隐藏文件。不想发布的，写进该目录下的 `.berthignore`。单个文件不能超过 32 MiB，总共不能超过 256 MiB 或 20,000 个文件。
 
-需要面板 v0.5.21 或更新。workflow 推送镜像后，Berth 按 digest 运行它，中途标签被移动也不影响结果。
+已经有现成的压缩包时，把 `static-dir` 换成 `static-archive`，支持 `.zip`、`.tar`、`.tar.gz` 和 `.tgz`。
+
+## 部署自己打包的镜像 {#image}
+
+GitHub 构建并推送镜像，Berth 运行的就是刚推上去的那一个。它认的是镜像的 digest，也就是内容的唯一指纹，所以就算 `latest` 后来指向了别的镜像，也不会部署错。需要面板 v0.5.21 或更新的版本。
 
 ```yaml
 name: Deploy
@@ -179,46 +193,35 @@ jobs:
           verify-revision: true
 ```
 
-- 服务必须已经使用同一个镜像仓库。设为 `ghcr.io/acme/web:latest` 的服务接受 `ghcr.io/acme/web` 的任意 digest，不接受其他仓库。
-- Berth 用服务上保存的镜像仓库凭据拉取；私有镜像需要先保存凭据。
-- 设了 `verify-revision` 后，镜像的 `org.opencontainers.image.revision` 标签必须等于本次运行的提交，否则 Berth 拒绝部署。
-- 如果只推送会移动的标签，用 `pull: true` 代替 `image`，Berth 会重新拉取服务上配置的标签。
+有两点要先准备好：
 
-## 由 Berth 构建源码 {#source}
+- 服务在 Berth 里要已经设置成同一个镜像，比如 `ghcr.io/acme/web:latest`。Berth 不接受别的镜像仓库。
+- 私有镜像要先在服务上保存拉取用的账号，否则 Berth 拉不下来。
 
-适用于 Git 服务和 Git Worker。Berth 构建的是 workflow 测试过的提交，即使分支上已经有了新提交。
+`verify-revision: true` 是多一道保险：Berth 会检查镜像确实是用这次提交构建的。
 
-```yaml
-name: Deploy
-on:
-  push:
-    branches: [main]
-concurrency: berth-production
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    permissions: { contents: read }
-    steps:
-      - uses: actions/checkout@v4
-      - run: make test
-  deploy:
-    needs: test
-    runs-on: ubuntu-latest
-    permissions: { id-token: write }
-    steps:
-      - uses: evumi/berth-deploy@v1
-        with:
-          panel: https://berth.example.com
-          org: org_example
-          service: svc_example
-          environment: env_example
+如果你的流程只能推送 `latest` 这样的标签，拿不到 digest，就把 `image` 那行换成 `pull: true`，并删掉 `verify-revision`。
+
+## 改用令牌登录 {#token}
+
+面板版本较旧，或者用的是 GitHub Enterprise Server 时，用令牌代替第二步。请组织所有者创建一个：
+
+```bash
+berth org machine-token-create --org org_example --project prj_example --name ci-deploy \
+  --role eng --scopes deploy,services:read,logs:read --expires-in-days 90
 ```
 
-`ref` 可以指定构建另一个提交。它只接受提交 SHA，不接受分支名或标签名。
+令牌只显示一次。把它存到 GitHub 仓库的 Settings → Secrets and variables → Actions，名字叫 `BERTH_TOKEN`，然后在 workflow 的 `with` 下面加一行：
 
-## 手动回滚或重启 {#rollback}
+```yaml
+          token: ${{ secrets.BERTH_TOKEN }}
+```
 
-再写一个 workflow，就可以在 Actions 页面点按钮运行：
+令牌能部署这个项目里的所有服务，90 天后过期，记得到期前换新的。
+
+## 加一个回滚按钮 {#rollback}
+
+再建一个文件 `.github/workflows/rollback.yml`。之后在 Actions 页面点 Run workflow，填上想回到的部署 ID 就行；什么都不填，则重启当前版本。
 
 ```yaml
 name: Roll back
@@ -244,39 +247,11 @@ jobs:
           redeploy: ${{ inputs.deployment == '' }}
 ```
 
-运行时要选信任里指定的分支。`berth deployment list --org org_example --service svc_example` 会打印部署 ID。
+部署 ID 在面板的部署记录里能看到，也可以运行 `berth deployment list --org org_example --service svc_example`。
 
-## 输入参数 {#inputs}
+## 上线后再检查一下 {#after}
 
-| 参数 | 默认值 | 作用 |
-|---|---|---|
-| `panel` | 必填 | 面板地址，HTTPS |
-| `org`、`service`、`environment` | 必填 | ID，不是名称 |
-| `token` | | 机器令牌。留空则用部署信任登录 |
-| `static-dir` | | 要发布的目录 |
-| `static-archive` | | 要发布的压缩包 |
-| `image` | | `repository@sha256:...` |
-| `ref` | 本次运行的提交 | Berth 构建的提交 SHA |
-| `pull` | `false` | 重新拉取服务上配置的标签 |
-| `redeploy` | `false` | 重新启动线上版本 |
-| `rollback-to` | | 要回到的部署 ID |
-| `message` | | 静态部署的备注 |
-| `verify-revision` | `false` | 检查镜像的 revision 标签 |
-| `wait` | `true` | 等待结果 |
-| `timeout-minutes` | `30` | 等待多久，最多 360 |
-| `on-approval` | `wait` | 设为 `detach` 时，遇到需要审批的发布就结束步骤 |
-| `on-superseded` | `fail` | 设为 `ignore` 时，上线前被更新的部署取代也算通过 |
-
-## 输出 {#outputs}
-
-| 输出 | 值 |
-|---|---|
-| `deployment-id` | `dep_...` |
-| `status` | `live`、`failed`、`cancelled`、`rolled_back`、`superseded`、`awaiting_approval`、`timed_out` 或 `unknown` |
-| `url` | 服务地址 |
-| `deployment-url` | 面板里的部署页面 |
-
-给步骤设一个 `id`，后面就能使用这些值，例如做冒烟测试。没上线时步骤会失败，所以下面的检查只在新版本上线后运行：
+想在部署成功后自动访问一次网站，确认它真的正常，可以这样写：
 
 ```yaml
       - id: berth
@@ -291,36 +266,83 @@ jobs:
           URL: ${{ steps.berth.outputs.url }}
 ```
 
-## 各种情况下的行为 {#behavior}
+没有上线时，部署这一步会失败，后面的检查也就不会运行。
 
-- **部署失败**：步骤失败，并给出 Berth 的原因。旧版本继续服务，使用 recreate 策略的服务除外。
-- **发布策略要求审批**：步骤会等待，并给出审批页面的链接。
-- **取消 workflow**：部署也会取消，已经在切换流量的除外。
-- **等待超时**：步骤失败，部署在 Berth 里继续进行。
-- **面板重启**：Berth 会重新启动这次部署一次，步骤转而跟随新的部署。
-- **发起部署时连接中断**：Action 不会重复发送请求。它会查找自己发起的部署并继续跟随；找不到就失败，并提示你去检查。
+## 你可能想知道 {#faq}
 
-`concurrency` 要写在 workflow 顶层，不要写在部署 job 上。否则较旧提交的慢任务可能在新提交之后才部署。
+### 部署失败会影响线上吗？ {#faq-failure}
 
-## Pull request 与 fork {#pull-requests}
+一般不会，旧版本会继续运行。例外是发布策略设为 recreate 的服务：它要先停旧版本再启动新版本。
 
-Action 拒绝在 pull request 事件中运行，所以 fork 的代码不会被部署。需要预览环境时，请在 Berth 里连接仓库；运行 fork 的代码之前会先请求审批。
+### 在 GitHub 上取消了，部署会停吗？ {#faq-cancel}
 
-`workflow_run` 只能配合机器令牌使用，并且只在同一仓库的 push 之后部署。使用部署信任时，请把测试和部署放在同一个 workflow 里，用 `needs` 连接。
+会一起取消。但如果 Berth 已经开始把访问切到新版本，就会让它做完。
 
-## 常见问题 {#troubleshooting}
+### 等太久会怎样？ {#faq-timeout}
 
-| 提示 | 处理办法 |
+默认最多等 30 分钟，超时后这一步显示失败，但 Berth 会继续部署，可以去面板看结果。构建比较慢的话，用 `timeout-minutes` 调长。
+
+### 发布需要审批怎么办？ {#faq-approval}
+
+步骤会停下来等，并给出审批页面的链接。不想让它一直等，就设 `on-approval: detach`。
+
+### 别人提的 pull request 会被部署吗？ {#faq-fork}
+
+不会。这个 Action 在 pull request 里会直接拒绝运行。想预览 PR，请在 Berth 里连接仓库，用它的预览环境。
+
+### 一次能部署多个服务吗？ {#faq-many}
+
+一个步骤部署一个服务。有几个服务就写几个步骤，Compose 应用也一样。
+
+### 不用 GitHub 可以吗？ {#faq-other}
+
+GitLab、Gitea 和 Forgejo 请用 [`berth ci setup`](/docs/cli/ci)。其他 CI 里，设好 `BERTH_PANEL` 和 `BERTH_TOKEN` 两个变量，再运行 [`berth deploy --wait`](/docs/commands/deployment-create) 就行。
+
+## 报错了怎么办 {#troubleshooting}
+
+| 看到这句 | 这样处理 |
 |---|---|
-| `set token to a Berth machine token, or give the job "permissions: id-token: write"` | 给部署 job 加上这项权限，或传入 `token`。 |
-| `The panel did not accept this workflow` | 日志里列出了 GitHub 提供的 job 信息，请把仓库 ID、ref 和环境与信任逐项对比。 |
-| `this Berth panel cannot sign in GitHub workflows yet` | 把面板更新到 v0.5.21 或更新版本，或改用机器令牌。 |
-| `this Berth panel cannot deploy an image by digest yet` | 更新面板，或改用 `pull: true`。 |
-| `the panel has no such service for this sign-in` | 检查 `org` 和 `service`，并确认令牌属于该服务的项目。 |
-| `the token needs the scope services:read` | 按上面的权限范围重新创建令牌，或设 `wait: false`。 |
-| `Berth also deploys every push to this branch by itself` | 把生产部署改为手动，见[开始之前](#prepare)。 |
-| `static-dir ... is not a directory` | 先在这个 job 里构建站点，或先下载它的 artifact。 |
+| `give the job "permissions: id-token: write"` | 部署的 job 少了 `id-token: write`，参照第三步补上。 |
+| `The panel did not accept this workflow` | Berth 不认识这个仓库或分支。日志里列出了 GitHub 报上来的信息，和第二步填的对比一下。 |
+| `this Berth panel cannot sign in GitHub workflows yet` | 面板版本太旧。更新面板，或[改用令牌](#token)。 |
+| `this Berth panel cannot deploy an image by digest yet` | 面板版本太旧。更新面板，或改用 `pull: true`。 |
+| `the panel has no such service for this sign-in` | 组织或服务的 ID 填错了，或者令牌属于另一个项目。 |
+| `the token needs the scope services:read` | 令牌权限不够，按[上面的命令](#token)重新创建一个。 |
+| `Berth also deploys every push to this branch by itself` | 忘了做[第一步](#step-1)，现在每次推送会部署两遍。 |
+| `is not a directory. Did the build step run in this job` | 找不到要发布的目录。检查构建输出到了哪里，路径有没有写对。 |
 
-## 其他平台 {#other}
+## 全部参数 {#inputs}
 
-这个 Action 只用于 GitHub。GitLab、Gitea 和 Forgejo 可以用 [`berth ci setup`](/docs/cli/ci) 生成使用 CLI 的流水线。在其他 CI 系统里，设好 `BERTH_PANEL` 和 `BERTH_TOKEN`，再运行 [`berth deploy --wait`](/docs/commands/deployment-create) 或 [`berth publish`](/docs/apps/static-sites)。
+平时用不到这么多，需要时再来查。前四个必填；`static-dir` 到 `rollback-to` 这几项最多写一个，都不写就由 Berth 构建当前提交。
+
+| 参数 | 不写时 | 作用 |
+|---|---|---|
+| `panel` | 必填 | 面板地址，以 `https://` 开头 |
+| `org` | 必填 | 组织 ID |
+| `service` | 必填 | 服务 ID |
+| `environment` | 必填 | 环境 ID |
+| `token` | 免密码登录 | 机器令牌 |
+| `static-dir` | | 要发布的目录 |
+| `static-archive` | | 要发布的压缩包 |
+| `image` | | 要运行的镜像，写成 `镜像名@sha256:...` |
+| `ref` | 当前提交 | 让 Berth 构建另一个提交，填提交 SHA，不能填分支名 |
+| `pull` | `false` | 重新拉取服务上设置的镜像 |
+| `redeploy` | `false` | 重启当前版本 |
+| `rollback-to` | | 要回到的部署 ID |
+| `message` | | 给静态网站的这次发布写句备注 |
+| `verify-revision` | `false` | 检查镜像是不是用这次提交构建的 |
+| `wait` | `true` | 是否等到部署结束 |
+| `timeout-minutes` | `30` | 最多等几分钟，上限 360 |
+| `on-approval` | `wait` | 需要审批时：`wait` 继续等，`detach` 不等 |
+| `on-superseded` | `fail` | 还没上线就被更新的部署顶替时：`fail` 算失败，`ignore` 算通过 |
+
+## 后续步骤能拿到的结果 {#outputs}
+
+| 名称 | 内容 |
+|---|---|
+| `url` | 网站地址 |
+| `status` | 部署结果，成功时是 `live` |
+| `deployment-id` | 部署 ID |
+| `deployment-url` | 面板里这次部署的页面 |
+
+用法见[上线后再检查一下](#after)。
