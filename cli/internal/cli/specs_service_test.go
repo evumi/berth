@@ -107,6 +107,10 @@ var serviceCases = []specCase{
 	{spec: "service deploy-trust-delete", args: []string{"service", "deploy-trust-delete", "--org", "org_1", "--service", "svc_1", "--trust", "dtr_1"}, method: "DELETE", uri: svc + "/deploy-trusts/dtr_1"},
 
 	{spec: "deployment create", args: []string{"deployment", "create", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--ref", "abcdef0"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"rebuild","ref":"abcdef0"}`},
+	{spec: "deployment create", args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--image", "ghcr.io/a/b@sha256:" + strings.Repeat("a", 64), "--ref", "abcdef0"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"image","image":"ghcr.io/a/b@sha256:` + strings.Repeat("a", 64) + `","ref":"abcdef0"}`},
+	{args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--image", ""}, errContains: "--image"},
+	{args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--image", "ghcr.io/a/b:latest"}, errContains: "sha256"},
+	{args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "image"}, errContains: "--image"},
 	{spec: "deployment create", args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "redeploy"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"redeploy","ref":""}`},
 	{spec: "deployment list", args: []string{"deployment", "list", "--org", "org_1", "--service", "svc_1", "--status", "live,failed", "--limit", "5"}, method: "GET", uri: svc + "/deployments?limit=5&status=live%2Cfailed"},
 	{spec: "deployment get", args: []string{"deployment", "get", "--org", "org_1", "--deployment", "dep_1"}, method: "GET", uri: org + "/deployments/dep_1"},

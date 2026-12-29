@@ -33,6 +33,7 @@ Session:
   link         Link current directory to a Berth org/project/service (.berth/project.json)
   status       Show service, instances, deployments, and domains in parallel
   publish      Publish a static directory, archive or file (berth publish --help)
+  ci setup     Deploy this repository from GitHub, GitLab or Gitea CI (berth ci setup --help)
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
   backup       Offline backup utilities (backup decrypt)
@@ -90,6 +91,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	if len(args) > 1 && args[0] == "static" && args[1] == "publish" {
 		return publishCommand(ctx, args[2:], out, errOut)
+	}
+	if args[0] == "ci" {
+		return ciCommand(ctx, args[1:], out, errOut)
 	}
 	if args[0] == "panel" {
 		return panelCommand(ctx, args[1:], out, errOut)

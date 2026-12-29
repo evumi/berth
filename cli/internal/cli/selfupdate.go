@@ -53,21 +53,15 @@ type releaseManifest struct {
 	} `json:"assets"`
 }
 
-// selfUpdate installs the latest (or the named) signed CLI release over the running binary:
-// the release's SHA256SUMS must verify against the release public key and the downloaded
-// binary must match its listed checksum, or nothing is installed. It is `berth self-update`;
-// `berth update` is the panel and agent updater.
-func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.Writer) error {
-	if version != "" && !releaseTag.MatchString(version) {
-		return errors.New("--version must be a release tag such as v0.0.40")
-	}
+// releaseSource is the public release address and a client that never leaves its host.
+func releaseSource() (*http.Client, string, error) {
 	source := os.Getenv("BERTH_UPDATE_RELEASE_URL")
 	if source == "" {
 		source = defaultReleaseURL
 	}
 	u, urlErr := url.Parse(source)
 	if urlErr != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("public release source must be an HTTPS URL without credentials, query or fragment")
+		return nil, "", errors.New("public release source must be an HTTPS URL without credentials, query or fragment")
 	}
 	h := &http.Client{Transport: updateTransport, Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.URL.Scheme != "https" || (req.URL.Host != u.Host || req.URL.User != nil) {
@@ -77,6 +71,59 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 		req.Header.Del("Cookie")
 		return nil
 	}}
+	return h, source, nil
+}
+
+// pinnedCLI names the release a CI job downloads: the running version, or the latest for a
+// development build. The checksums are verified against the release key here, so the job only
+// has to compare them.
+func pinnedCLI(ctx context.Context) (cliRelease, error) {
+	h, source, err := releaseSource()
+	if err != nil {
+		return cliRelease{}, err
+	}
+	r := cliRelease{base: strings.TrimRight(source, "/"), tag: currentVersion}
+	if !releaseTag.MatchString(r.tag) {
+		b, err := publicGet(ctx, h, source, "latest.json", 1<<20)
+		if err != nil {
+			return cliRelease{}, err
+		}
+		var rel releaseManifest
+		if json.Unmarshal(b, &rel) != nil || !releaseTag.MatchString(rel.TagName) {
+			return cliRelease{}, errors.New("release source returned an unexpected release")
+		}
+		r.tag = rel.TagName
+	}
+	sums, err := publicGet(ctx, h, source, r.tag+"/SHA256SUMS", 1<<20)
+	if err != nil {
+		return cliRelease{}, err
+	}
+	sig, err := publicGet(ctx, h, source, r.tag+"/SHA256SUMS.minisig", 64<<10)
+	if err != nil {
+		return cliRelease{}, err
+	}
+	if err := verifySignature(releasePublicKey, r.tag, sums, sig); err != nil {
+		return cliRelease{}, err
+	}
+	if r.amd64, err = sumFor(sums, "berth-linux-amd64"); err != nil {
+		return cliRelease{}, err
+	}
+	r.arm64, err = sumFor(sums, "berth-linux-arm64")
+	return r, err
+}
+
+// selfUpdate installs the latest (or the named) signed CLI release over the running binary:
+// the release's SHA256SUMS must verify against the release public key and the downloaded
+// binary must match its listed checksum, or nothing is installed. It is `berth self-update`;
+// `berth update` is the panel and agent updater.
+func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.Writer) error {
+	if version != "" && !releaseTag.MatchString(version) {
+		return errors.New("--version must be a release tag such as v0.0.40")
+	}
+	h, source, err := releaseSource()
+	if err != nil {
+		return err
+	}
 	path := "latest.json"
 	if version != "" {
 		path = version + "/release.json"

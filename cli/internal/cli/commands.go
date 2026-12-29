@@ -38,10 +38,10 @@ type spec struct {
 }
 
 var (
-	regOnce      sync.Once
-	lazyReg      *registry
-	lazySpecs    []*spec
-	lazyNounUse  map[string]string
+	regOnce     sync.Once
+	lazyReg     *registry
+	lazySpecs   []*spec
+	lazyNounUse map[string]string
 )
 
 func initRegistry() {
@@ -448,6 +448,10 @@ func (r *registry) help(w io.Writer, noun string) error {
 	}
 	if noun == "status" {
 		fmt.Fprint(w, statusHelp)
+		return nil
+	}
+	if noun == "ci" {
+		fmt.Fprint(w, ciSetupHelp)
 		return nil
 	}
 	if noun == "completion" {

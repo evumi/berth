@@ -140,16 +140,25 @@ var serviceSpecs = []*spec{
 
 	// ---- deployments ----
 	{name: "deployment create", use: "Queue a deployment", method: "POST", path: svcP + "/deployments", scope: "deploy", wait: true, aliases: []string{"deploy"},
-		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("ref", "ref", "Commit SHA (7 to 40 lowercase hex characters)"), str("mode", "mode", "rebuild (default) or redeploy"),
+		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("ref", "ref", "Commit SHA (7 to 40 lowercase hex characters)"), str("mode", "mode", "rebuild (default), redeploy or image"),
+			str("image", "image", "Deploy this image instead: repository@sha256:digest, from the repository the service already uses (implies --mode image)"),
 			str("override-reason", "override_reason", "Owners only (scope deploy:approve): release past the project's release policy; at most 500 characters")},
 		before: func(in *invocation) error {
 			mode, _ := in.body["mode"].(string)
+			image, hasImage := in.body["image"].(string)
 			if mode == "" {
 				mode = "rebuild"
+				if hasImage {
+					mode = "image"
+				}
 				in.body["mode"] = mode
 			}
-			if mode != "rebuild" && mode != "redeploy" {
-				return errors.New("--mode must be rebuild or redeploy")
+			if mode != "rebuild" && mode != "redeploy" && mode != "image" {
+				return errors.New("--mode must be rebuild, redeploy or image")
+			}
+			// An empty --image, such as an unset CI variable, must not become a plain deployment.
+			if hasImage != (mode == "image") || hasImage && !imageDigest.MatchString(image) {
+				return errors.New("--mode image needs --image repository@sha256:digest, and --image works only with it")
 			}
 			ref, _ := in.body["ref"].(string)
 			if mode == "redeploy" && ref != "" {
