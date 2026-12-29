@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,9 +53,19 @@ type pooledConn struct {
 type Runner struct {
 	Docker Inspector
 
-	mu   sync.Mutex
-	pool map[string][]pooledConn
-	now  func() time.Time // optional clock override for tests
+	mu      sync.Mutex
+	pool    map[string][]pooledConn
+	sweeper *time.Timer // runs while pool holds connections
+	closed  bool
+	now     func() time.Time // optional clock override for tests
+	idleTTL time.Duration    // optional poolIdleTTL override for tests
+}
+
+func (r *Runner) ttl() time.Duration {
+	if r.idleTTL > 0 {
+		return r.idleTTL
+	}
+	return poolIdleTTL
 }
 
 func (r *Runner) clock() time.Time {
@@ -64,15 +75,49 @@ func (r *Runner) clock() time.Time {
 	return time.Now()
 }
 
-// Close closes every idle pooled connection held by the runner.
+// Close closes every idle pooled connection; connections in use are closed when they are done.
 func (r *Runner) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
+	if r.sweeper != nil {
+		r.sweeper.Stop()
+	}
 	for id, list := range r.pool {
 		for _, p := range list {
 			_ = p.conn.Close()
 		}
 		delete(r.pool, id)
+	}
+}
+
+// sweep closes the connections nobody used for the TTL: a container that gets no more requests
+// must not keep them open.
+func (r *Runner) sweep() {
+	now := r.clock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sweeper = nil
+	for id, list := range r.pool {
+		list = slices.DeleteFunc(list, func(p pooledConn) bool {
+			idle := now.Sub(p.lastUsed) > r.ttl()
+			if idle {
+				_ = p.conn.Close()
+			}
+			return idle
+		})
+		if len(list) == 0 {
+			delete(r.pool, id)
+		} else {
+			r.pool[id] = list
+		}
+	}
+	r.scheduleSweepLocked()
+}
+
+func (r *Runner) scheduleSweepLocked() {
+	if r.sweeper == nil && !r.closed && len(r.pool) > 0 {
+		r.sweeper = time.AfterFunc(r.ttl()/2, r.sweep)
 	}
 }
 
@@ -84,7 +129,7 @@ func (r *Runner) takeConn(containerID, addr string, pwHash [32]byte) *Conn {
 	for len(list) > 0 {
 		last := list[len(list)-1]
 		list = list[:len(list)-1]
-		if now.Sub(last.lastUsed) > poolIdleTTL || last.addr != addr || last.pwHash != pwHash {
+		if now.Sub(last.lastUsed) > r.ttl() || last.addr != addr || last.pwHash != pwHash {
 			_ = last.conn.Close()
 			continue
 		}
@@ -102,14 +147,18 @@ func (r *Runner) takeConn(containerID, addr string, pwHash [32]byte) *Conn {
 func (r *Runner) putConn(containerID, addr string, pwHash [32]byte, c *Conn) {
 	now := r.clock()
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		_ = c.Close()
+		return
+	}
 	if r.pool == nil {
 		r.pool = make(map[string][]pooledConn)
 	}
-	// Evict expired entries for this container and opportunistically prune stale containers.
 	list := r.pool[containerID]
 	kept := list[:0]
 	for _, p := range list {
-		if now.Sub(p.lastUsed) > poolIdleTTL || p.addr != addr || p.pwHash != pwHash {
+		if now.Sub(p.lastUsed) > r.ttl() || p.addr != addr || p.pwHash != pwHash {
 			_ = p.conn.Close()
 			continue
 		}
@@ -122,26 +171,7 @@ func (r *Runner) putConn(containerID, addr string, pwHash [32]byte, c *Conn) {
 		kept = append(kept, pooledConn{conn: c, addr: addr, pwHash: pwHash, lastUsed: now})
 	}
 	r.pool[containerID] = kept
-	if len(r.pool) > 64 {
-		for id, bucket := range r.pool {
-			if id == containerID {
-				continue
-			}
-			alive := bucket[:0]
-			for _, p := range bucket {
-				if now.Sub(p.lastUsed) > poolIdleTTL {
-					_ = p.conn.Close()
-					continue
-				}
-				alive = append(alive, p)
-			}
-			if len(alive) == 0 {
-				delete(r.pool, id)
-			} else {
-				r.pool[id] = alive
-			}
-		}
-	}
+	r.scheduleSweepLocked()
 	r.mu.Unlock()
 	if toClose != nil {
 		_ = toClose.Close()
@@ -212,8 +242,18 @@ func (r *Runner) execPooled(ctx context.Context, containerID, addr, password str
 	}
 	pwHash := sha256.Sum256([]byte(password))
 
-	if c := r.takeConn(containerID, addr, pwHash); c != nil {
+	for {
+		c := r.takeConn(containerID, addr, pwHash)
+		if c == nil {
+			break
+		}
 		c.Reset(ctx)
+		// Commands must not be replayed once sent, so find out before sending whether the
+		// server closed the connection (a restart, its idle timeout).
+		if !c.quiet() {
+			_ = c.Close()
+			continue
+		}
 		replies, err := c.Pipeline(args)
 		if err == nil {
 			r.putConn(containerID, addr, pwHash, c)

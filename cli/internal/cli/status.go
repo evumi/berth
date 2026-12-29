@@ -21,7 +21,8 @@ import (
 const statusHelp = `Show a service's status, instances, recent deployments, and domains in parallel:
   berth status [--org ORG] [--service SVC] [--env ENV] [--json] [--panel URL]
 
-Uses Flags > BERTH_* env > .berth/project.json for defaults.
+Uses Flags > BERTH_* env > .berth/project.json for defaults. Exits non-zero when the service or
+every section fails.
 `
 
 type statusReport struct {
@@ -39,11 +40,11 @@ func statusCommand(ctx context.Context, args []string, out, errOut io.Writer) er
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() { fmt.Fprint(errOut, statusHelp) }
-	panel := fs.String("panel", envOrDefault("BERTH_PANEL", link.Panel), "Panel origin URL")
+	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
-	org := fs.String("org", envOrDefault("BERTH_ORG", link.Org), catalog.IDUsage("org"))
-	service := fs.String("service", envOrDefault("BERTH_SERVICE", link.Service), catalog.IDUsage("service"))
-	env := fs.String("env", envOrDefault("BERTH_ENV", link.Environment), catalog.IDUsage("env"))
+	org := fs.String("org", os.Getenv("BERTH_ORG"), catalog.IDUsage("org"))
+	service := fs.String("service", os.Getenv("BERTH_SERVICE"), catalog.IDUsage("service"))
+	env := fs.String("env", os.Getenv("BERTH_ENV"), catalog.IDUsage("env"))
 	asJSON := fs.Bool("json", false, "Print combined JSON report")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -53,6 +54,18 @@ func statusCommand(ctx context.Context, args []string, out, errOut io.Writer) er
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments; run berth status --help")
+	}
+	s, err := configStore(*dir)
+	if err != nil {
+		return err
+	}
+	s.token = strings.TrimSpace(os.Getenv("BERTH_TOKEN"))
+	normalized, err := s.resolvePanel(ctx, *panel, &link, errOut)
+	if err != nil {
+		return err
+	}
+	if err := link.fill("status", fs, map[string]*string{"org": org, "service": service, "env": env}, nil); err != nil {
+		return err
 	}
 	if *org == "" {
 		return errors.New("--org is required (or set BERTH_ORG or run berth link)")
@@ -70,21 +83,6 @@ func statusCommand(ctx context.Context, args []string, out, errOut io.Writer) er
 		if err := catalog.ValidID(*env); err != nil {
 			return fmt.Errorf("--env: %w", err)
 		}
-	}
-	s, err := configStore(*dir)
-	if err != nil {
-		return err
-	}
-	s.token = strings.TrimSpace(os.Getenv("BERTH_TOKEN"))
-	if *panel == "" {
-		*panel, err = s.defaultPanel(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	normalized, err := normalizePanel(*panel)
-	if err != nil {
-		return err
 	}
 	h := transport()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -147,9 +145,19 @@ func statusCommand(ctx context.Context, args []string, out, errOut io.Writer) er
 		if err != nil {
 			return err
 		}
-		return printJSON(b, out)
+		err = printJSON(b, out)
+		return errors.Join(err, report.failed())
 	}
-	return printStatusSummary(report, out)
+	return errors.Join(printStatusSummary(report, out), report.failed())
+}
+
+// failed turns a report without a single section into a failure, so a script does not take
+// it for a healthy service. The sections already carry their own errors.
+func (r statusReport) failed() error {
+	if r.InstancesError != "" && r.DeploymentsError != "" && r.DomainsError != "" {
+		return errors.New("could not read instances, deployments or domains: " + r.InstancesError)
+	}
+	return nil
 }
 
 func printStatusSummary(report statusReport, out io.Writer) error {

@@ -160,4 +160,23 @@ const invalid: string = Bun.env.PORT
     expect(messages(a)).toEqual([])
     expect(messages(b).some((message) => message.includes('Cannot find module'))).toBe(true)
   })
+
+  // Reported as unknown, or as the wrong shape, when the editor compiles without lib.dom or
+  // with too few of @types/node's modules.
+  it.each(Object.entries({
+    'fetch handler': `export default { async fetch(req: Request): Promise<Response> { return Response.json({ q: new URL(req.url).searchParams.get('q') }, { headers: { x: '1' } }) } }`,
+    'fetch types': `const body: BodyInit = 'x'; const headers: HeadersInit = [['a', 'b']]; const init: ResponseInit = { headers }; export const r = new Response(body, init); export const f = (i: RequestInfo | URL, o?: RequestInit) => fetch(i, o)`,
+    'form data': `export function f(d: FormData) { for (const [k, v] of d) console.log(k, v) }`,
+    headers: `export const r = [...new Headers()].map(([k, v]) => k + v)`,
+    crypto: `export let k: CryptoKey; export let j: JsonWebKey; export let a: AlgorithmIdentifier; export const h = (b: BufferSource) => crypto.subtle.digest('SHA-256', b)`,
+    streams: `export let u: UnderlyingSource; export const s = new ReadableStream({ start(c) { c.enqueue('x'); c.close() } }).pipeThrough(new TextEncoderStream()).pipeThrough(new CompressionStream('gzip'))`,
+    events: `export let l: EventListenerOrEventListenerObject; export const e = new EventSource('https://example.com'); e.onmessage = (m) => m.data; export const c = new AbortController(); c.signal.addEventListener('abort', () => {})`,
+    globals: `export const g = [self, navigator.userAgent, new URLPattern({ pathname: '/a/:id' }), new WebSocket('wss://example.com'), new BroadcastChannel('a')]`,
+    documents: `export const a = document.createElement('a'); export let i: ImageData; export let b: ImageBitmap; export let g: GPUDevice`,
+    'html rewriter': `export const f = (r: Response) => new HTMLRewriter().on('a', { element(e) { e.setAttribute('b', 'c') } }).transform(r)`,
+    'node modules': `import { createHmac } from 'node:crypto'; import fs from 'node:fs/promises'; import http from 'node:http'; import { test } from 'node:test'; import dgram from 'node:dgram'; import cluster from 'node:cluster'; import inspector from 'node:inspector'; import repl from 'node:repl'; import trace from 'node:trace_events'; import domain from 'node:domain'; import punycode from 'punycode'; import * as wasi from 'node:wasi'; export const m = [createHmac, fs, http, test, dgram, cluster, inspector, repl, trace, domain, punycode, wasi]`,
+    bun: `import { SQL } from 'bun'; import { expect, test } from 'bun:test'; test('a', () => { expect(1).toBe(1) }); export const s = Bun.serve({ port: 0, fetch: () => new Response(''), websocket: { message(ws, m) { ws.send(m) } } }); export const q = new SQL('x')`,
+  }))('accepts the standard APIs a Worker can use: %s', (_, content) => {
+    expect(messages(create(project(content)))).toEqual([])
+  })
 })

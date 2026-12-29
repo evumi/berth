@@ -360,8 +360,6 @@ type server struct {
 	flagsEvalLimiter revealLimiter
 	// firstOrgID caches the immutable first org ID after /setup completes.
 	firstOrgID atomic.Pointer[string]
-	// orgEvents broadcasts lightweight org-scoped SSE invalidations (IDs & kinds only).
-	orgEvents orgEventHub
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -800,9 +798,6 @@ func (s *server) routes() http.Handler {
 				projAdmin := s.requireProjectAdmin
 				r.Get("/", s.getOrg)
 				r.Get("/quota", s.orgQuota)
-				r.Get("/nav-summary", s.navSummary)
-				r.Get("/events", s.streamOrgEvents)
-				r.With(nonViewer).Post("/deployments/batch", s.createBatchDeployments)
 				r.With(orgWide).Get("/feature-flags", s.getOrgEffectiveFeatureFlags)
 				r.With(owner).Patch("/", s.patchOrg)
 				r.With(orgWide).Get("/members", s.listMembers)
@@ -1193,6 +1188,20 @@ func decode(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
 	return nil
 }
 
+// buildSafeJSONError extracts field-level type info from json.UnmarshalTypeError without ever
+// echoing untrusted user input or secret values.
+func buildSafeJSONError(err error) error {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) && te.Field != "" && len(te.Field) <= 64 {
+		want := "valid value"
+		if te.Type != nil {
+			want = te.Type.String()
+		}
+		return invalid(te.Field, "expected "+want)
+	}
+	return invalid("", "malformed JSON body")
+}
+
 // decodeOptional is decode for endpoints whose every field is optional: an empty body (with
 // or without a Content-Type) is {}. A non-empty body must still be application/json.
 func decodeOptional(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
@@ -1248,45 +1257,49 @@ func (s *server) kick() {
 	}
 }
 
-// routesChanged tells the router and certificate manager after domain/service changes. Errors
-// are logged, not returned: the store change already happened and the orchestrator retries.
+// routesChangedWait bounds how long a request waits for the push to the ingress nodes;
+// routesPushTimeout bounds the push itself, which goes on after the request.
+const (
+	routesChangedWait = 2 * time.Second
+	routesPushTimeout = 30 * time.Second
+)
+
 // routesChanged pushes the routes and returns a warning for the caller's response when the
 // push did not reach every ingress node (the change is saved; it applies with a later push).
 // The warning names no node: tenants do not see the platform's nodes.
-const routesChangedFastTimeout = 2 * time.Second
-
 func (s *server) routesChanged(ctx context.Context) string {
-	var warn string
-	if s.d.Routes != nil {
-		done := make(chan error, 1)
-		bgCtx, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		go func() {
-			defer bgCancel()
-			done <- s.d.Routes.RefreshRoutes(bgCtx)
-		}()
-		timer := time.NewTimer(routesChangedFastTimeout)
-		select {
-		case err := <-done:
-			timer.Stop()
-			if err != nil {
-				s.log.WarnContext(ctx, "refresh routes", "err", err)
-				warn = routesWarning(err)
-			}
-		case <-ctx.Done():
-			timer.Stop()
-			warn = "routes are still propagating to ingress nodes"
-		case <-timer.C:
-			warn = "routes are still propagating to ingress nodes"
+	if s.d.Routes == nil {
+		s.certsChanged()
+		return ""
+	}
+	done := make(chan error, 1)
+	go func() {
+		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), routesPushTimeout)
+		defer cancel()
+		err := s.d.Routes.RefreshRoutes(pushCtx)
+		if err != nil {
+			// Logged here: the request may have stopped waiting.
+			s.log.WarnContext(pushCtx, "refresh routes", "err", err)
 		}
+		// After the push, so that a new domain's HTTP-01 challenge finds its route.
+		s.certsChanged()
+		done <- err
+	}()
+	timer := time.NewTimer(routesChangedWait)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return routesWarning(err)
+		}
+		return ""
+	case <-ctx.Done():
+	case <-timer.C:
 	}
-	if s.d.Certs != nil {
-		s.d.Certs.DomainsChanged()
-	}
-	return warn
+	return "routes are still propagating to ingress nodes"
 }
 
-// certsChanged tells the certificate manager that hostnames went away (the orchestrator
-// already pushed the routes).
+// certsChanged tells the certificate manager that hostnames changed, once the routes are pushed.
 func (s *server) certsChanged() {
 	if s.d.Certs != nil {
 		s.d.Certs.DomainsChanged()

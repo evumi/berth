@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -118,6 +119,14 @@ func splitContainerSecrets(strict, envVals, env []string) (allStrict, tokenOnly 
 	allStrict = append(allStrict, strict...)
 	allStrict = append(allStrict, envStrict...)
 	return allStrict, tokenOnly
+}
+
+// pruneLogRedactors forgets the compiled redactors (which hold secret values) of containers that
+// are gone, however they were removed. One still needed for a stopped container is rebuilt.
+func (r *Runtime) pruneLogRedactors(running map[string]bool) {
+	r.redactMu.Lock()
+	defer r.redactMu.Unlock()
+	maps.DeleteFunc(r.logRedactorCache, func(id string, _ cachedLogRedactor) bool { return !running[id] })
 }
 
 // logRedactor returns a cached immutable *redact.Redactor keyed by (containerID, redactGen)

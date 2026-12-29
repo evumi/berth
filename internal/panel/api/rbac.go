@@ -888,20 +888,6 @@ func (o scopedOrg) DeleteDomain(ctx context.Context, id string) error {
 	return o.OrgStore.DeleteDomain(ctx, id)
 }
 
-func (o scopedOrg) OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error) {
-	ds, err := o.OrgStore.OrgLatestDeployments(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]core.Deployment, 0, len(ds))
-	for _, d := range ds {
-		if o.allow(d.ProjectID) {
-			out = append(out, d)
-		}
-	}
-	return out, nil
-}
-
 func (o scopedOrg) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {
 	ds, err := o.OrgStore.OrgLiveDeployments(ctx)
 	if err != nil {

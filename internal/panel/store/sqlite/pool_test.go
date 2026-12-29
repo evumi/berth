@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,6 +25,9 @@ func TestPoolKeepsConnectionsBetweenBursts(t *testing.T) {
 		t.Fatal("file-backed SQLite store did not open a separate reader pool")
 	}
 	rmax := readMaxConns()
+	if rmax > 8 {
+		t.Fatalf("%d readers, each with its own page cache", rmax)
+	}
 	ctx := context.Background()
 	burst := func() {
 		conns := make([]*sql.Conn, rmax)
@@ -163,12 +168,13 @@ func TestPerfIndexesUsedByQueries(t *testing.T) {
 		ServiceID: g.service.ID, EnvironmentID: g.prod.ID, Status: core.DeployBuilding,
 	})
 
-	checks := []struct {
+	type check struct {
 		name  string
 		query string
 		args  []any
 		index string
-	}{
+	}
+	checks := []check{
 		{
 			name:  "ActiveDeployments uses deployments_active",
 			query: `SELECT org_id, id FROM deployments WHERE status IN ('dispatching','waiting_runner','building','artifact_ready','staging','starting','healthy','switching') ORDER BY created_at, rowid`,
@@ -179,6 +185,26 @@ func TestPerfIndexesUsedByQueries(t *testing.T) {
 			query: `SELECT DISTINCT deployments.org_id, deployments.service_id, deployments.environment_id FROM deployments WHERE deployments.logs_pruned = 0 AND deployments.status IN ('failed','rolled_back','superseded','cancelled')`,
 			index: "deployments_unpruned",
 		},
+		{
+			name:  "Deployments of a service uses deployments_svc_created",
+			query: `SELECT id FROM deployments WHERE org_id = ? AND service_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+			args:  []any{"org", "svc", 20},
+			index: "deployments_svc_created",
+		},
+		{
+			name:  "expired sessions uses sessions_expires",
+			query: `DELETE FROM sessions WHERE expires_at <= ?`,
+			args:  []any{0},
+			index: "sessions_expires",
+		},
+	}
+	// Every index costs each write: one that no query picks must not be in the migration.
+	migration, err := migrationFS.ReadFile("migrations/0126_perf_indexes.sql")
+	must(t, err)
+	for _, m := range regexp.MustCompile(`INDEX IF NOT EXISTS (\w+)`).FindAllStringSubmatch(string(migration), -1) {
+		if !slices.ContainsFunc(checks, func(c check) bool { return c.index == m[1] }) {
+			t.Errorf("index %s has no query that uses it", m[1])
+		}
 	}
 	for _, tc := range checks {
 		plan := explain(t, db, tc.query, tc.args...)

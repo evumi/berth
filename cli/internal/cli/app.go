@@ -17,6 +17,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/evumi/berth/cli/catalog"
+	linkids "github.com/evumi/berth/cli/internal/link"
 )
 
 const helpHeader = `Berth CLI
@@ -49,7 +50,8 @@ Common flags (after the command):
   --panel URL       Override the saved default for this command (or BERTH_PANEL)
   --config-dir DIR  Credential directory (or BERTH_CONFIG_DIR)
   BERTH_TOKEN       Bearer token (e.g. a bmt_ machine token) for headless CI without login
-  --org, --project, --service, --env take defaults from BERTH_ORG, BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV.
+  --org, --project, --service, --env take defaults from BERTH_ORG, BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV,
+  then from .berth/project.json (berth help link).
 
 Examples:
   berth login --panel https://berth.example.com
@@ -66,7 +68,7 @@ Examples:
 
 Data commands print JSON; --table prints a table for people (streams print one JSON event per
 line; logs are text with --plain).
-IDs are explicit. Mutating commands run at once. Authorization follows the granted scopes.
+Mutating commands run at once; destructive ones never take their target from .berth/project.json. Authorization follows the granted scopes.
 `
 
 // Run executes one command. Tokens are never written to stdout or errors.
@@ -137,7 +139,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	link := readProjectLink()
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", envOrDefault("BERTH_PANEL", link.Panel), "Panel origin URL (default: BERTH_PANEL, .berth/project.json, or saved default)")
+	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL, .berth/project.json, or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	var device, local bool
 	var scope, deviceName, path, method, data string
@@ -145,9 +147,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	var in *invocation
 	switch args[0] {
 	case "sql":
-		fs.StringVar(&sqlo.org, "org", envOrDefault("BERTH_ORG", link.Org), catalog.IDUsage("org"))
-		fs.StringVar(&sqlo.service, "service", envOrDefault("BERTH_SERVICE", link.Service), catalog.IDUsage("service"))
-		fs.StringVar(&sqlo.env, "env", envOrDefault("BERTH_ENV", link.Environment), "Environment ID (default production; or BERTH_ENV)")
+		fs.StringVar(&sqlo.org, "org", os.Getenv("BERTH_ORG"), catalog.IDUsage("org"))
+		fs.StringVar(&sqlo.service, "service", os.Getenv("BERTH_SERVICE"), catalog.IDUsage("service"))
+		fs.StringVar(&sqlo.env, "env", os.Getenv("BERTH_ENV"), "Environment ID (default production; or BERTH_ENV)")
 		fs.StringVar(&sqlo.query, "query", "", "One SQL statement (default: read --file, piped stdin, or open a prompt)")
 		fs.StringVar(&sqlo.file, "file", "", "Read one SQL statement from a file (- for stdin)")
 		fs.BoolVar(&sqlo.write, "write", false, "Allow INSERT/UPDATE/DELETE (owners only; each statement is confirmed)")
@@ -183,13 +185,17 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if args[0] != "login" && args[0] != "logout" {
 		s.token = strings.TrimSpace(os.Getenv("BERTH_TOKEN"))
 	}
-	if *panel == "" {
-		*panel, err = s.defaultPanel(ctx)
-		if err != nil {
-			return err
-		}
+	normalized, err := s.resolvePanel(ctx, *panel, &link, errOut)
+	if err != nil {
+		return err
 	}
-	normalized, err := normalizePanel(*panel)
+	switch {
+	case args[0] == "sql":
+		ids := map[string]*string{"org": &sqlo.org, "service": &sqlo.service, "env": &sqlo.env}
+		err = link.fill("sql --write", fs, ids, func(name string) bool { return sqlo.write && name == "service" })
+	case in != nil && in.spec.name != "static patch": // which looks at .berth/site.json first
+		err = link.fill(in.spec.name, fs, in.ids, func(name string) bool { return linkids.NeedsExplicit(in.spec.cmd, name) })
+	}
 	if err != nil {
 		return err
 	}
@@ -265,7 +271,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		return deployStaticDir(ctx, s, normalized, h, in, out, errOut)
 	}
 	if in.spec.name == "static patch" {
-		return patchStatic(ctx, s, normalized, h, fs, in, out, errOut)
+		return patchStatic(ctx, s, normalized, h, fs, in, link, out, errOut)
 	}
 	if err := in.resolve(fs); err != nil {
 		return err

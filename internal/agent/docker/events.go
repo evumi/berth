@@ -173,6 +173,7 @@ func (r *Runtime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, error) 
 		}
 	}
 	r.statsMu.Unlock()
+	r.pruneLogRedactors(live)
 	return res, nil
 }
 

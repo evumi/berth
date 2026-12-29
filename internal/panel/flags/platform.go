@@ -150,15 +150,21 @@ type PlatformService struct {
 	Now   func() time.Time
 
 	cacheMu     sync.RWMutex
+	cacheGen    uint64 // counts invalidations
 	cachedFlags []store.PlatformFeatureFlag
 	cachedAt    time.Time
 	cachedValid bool
 }
 
+// platformFlagsCacheTTL is also how long another panel replica may answer with the old flags:
+// invalidation reaches only this process.
 const platformFlagsCacheTTL = 5 * time.Second
 
+// invalidatePlatformFlags must run after the change is committed; before that, a concurrent
+// reader would cache the old rows again.
 func (s *PlatformService) invalidatePlatformFlags() {
 	s.cacheMu.Lock()
+	s.cacheGen++
 	s.cachedValid = false
 	s.cachedFlags = nil
 	s.cacheMu.Unlock()
@@ -172,6 +178,7 @@ func (s *PlatformService) platformFlags(ctx context.Context) ([]store.PlatformFe
 		s.cacheMu.RUnlock()
 		return out, nil
 	}
+	gen := s.cacheGen
 	s.cacheMu.RUnlock()
 
 	stored, err := s.Store.System().PlatformFeatureFlags(ctx)
@@ -179,9 +186,11 @@ func (s *PlatformService) platformFlags(ctx context.Context) ([]store.PlatformFe
 		return nil, err
 	}
 	s.cacheMu.Lock()
-	s.cachedFlags = stored
-	s.cachedAt = s.now()
-	s.cachedValid = true
+	if s.cacheGen == gen { // else these rows may predate a change
+		s.cachedFlags = stored
+		s.cachedAt = now
+		s.cachedValid = true
+	}
 	s.cacheMu.Unlock()
 	return stored, nil
 }
@@ -383,6 +392,7 @@ func (s *PlatformService) Create(ctx context.Context, in PlatformFlagInput, acto
 		out = v
 		return nil
 	})
+	s.invalidatePlatformFlags()
 	return out, err
 }
 
@@ -428,6 +438,7 @@ func (s *PlatformService) Update(ctx context.Context, key string, in PlatformFla
 		out = v
 		return nil
 	})
+	s.invalidatePlatformFlags()
 	return out, err
 }
 
@@ -554,7 +565,6 @@ func (s *PlatformService) savePlatformFlagTx(ctx context.Context, sys store.Syst
 	if err := sys.PutPlatformFeatureFlag(ctx, row); err != nil {
 		return nil, err
 	}
-	s.invalidatePlatformFlags()
 	// If variants changed, normalize any existing org overrides whose variant is no longer valid
 	// so subsequent unrelated org flag edits never fail with 422.
 	if in.HasVariants {
@@ -610,7 +620,7 @@ func (s *PlatformService) Delete(ctx context.Context, key string) error {
 	if _, isCat := catalogByKey(key); isCat {
 		return &ff.FieldError{Field: "key", Message: "built-in catalog flags cannot be deleted; set status to off instead"}
 	}
-	return s.Store.Tx(ctx, func(st store.Store) error {
+	err := s.Store.Tx(ctx, func(st store.Store) error {
 		sys := st.System()
 		pf, err := sys.PlatformFeatureFlag(ctx, key)
 		if err != nil {
@@ -622,9 +632,10 @@ func (s *PlatformService) Delete(ctx context.Context, key string) error {
 		if err := sys.DeletePlatformFeatureFlag(ctx, key); err != nil {
 			return err
 		}
-		s.invalidatePlatformFlags()
 		return nil
 	})
+	s.invalidatePlatformFlags()
+	return err
 }
 
 // ListFlagOrgs returns paginated org assignments for one platform flag.

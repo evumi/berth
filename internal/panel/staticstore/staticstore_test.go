@@ -700,3 +700,19 @@ func TestExternalS3ClientCachedByFingerprint(t *testing.T) {
 		t.Fatal("expected different secret key to produce a distinct minio.Client")
 	}
 }
+
+func TestCopyFileAtomicRepeatLeavesNoTempFiles(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src.site")
+	if err := os.WriteFile(src, []byte("bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for range 2 { // the second copy links onto the same inode
+		if err := copyFileAtomic(src, filepath.Join(dir, "b.site")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 1 || left[0].Name() != "b.site" {
+		t.Fatalf("files after repeated copies: %v", left)
+	}
+}

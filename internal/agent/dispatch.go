@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -114,7 +115,7 @@ type dispatcher struct {
 	runnerSem chan struct{}
 	jobs      jobTable
 
-	// Pooled per-(containerID, backendAddr) InvokeHTTP cache & keep-alive transports (invoke.go).
+	// Redaction context of recently invoked containers, by backend address (invoke.go).
 	invokeMu     sync.Mutex
 	invokeByAddr map[string]*invokeTarget
 
@@ -1486,121 +1487,73 @@ func collectCreateSandboxSecrets(req *agentpb.CreateSandbox) []string {
 }
 
 const (
-	logCoalesceMaxBytes = 32 << 10
-	logCoalesceWindow   = 30 * time.Millisecond
+	buildLogBatchBytes = 32 << 10
+	buildLogWindow     = 30 * time.Millisecond
 )
 
-// logCoalescer batches consecutive same-Stderr, same-InstanceID log lines up to 32 KiB or
-// 30 ms before queuing into session.loOut, preserving line boundaries and flushing strictly
-// before EOF.
-type logCoalescer struct {
-	ctx      context.Context
-	send     func(context.Context, *agentpb.AgentMessage) bool
-	streamID string
-	kind     agentpb.LogKind
+// buildLogBatcher joins build log lines into chunks. Only build logs: their lines have no time
+// of their own, while a chunk of container logs carries the one timestamp the panel stores and
+// resumes from.
+type buildLogBatcher struct {
+	emit func([]byte)
 
-	mu         sync.Mutex
-	buf        []byte
-	stderr     bool
-	instanceID string
-	atUnixNano int64
-	timer      *time.Timer
-	closed     bool
+	mu     sync.Mutex // held while emitting, so batches and Close keep their order
+	buf    []byte
+	timer  *time.Timer
+	closed bool
 }
 
-func newLogCoalescer(ctx context.Context, send func(context.Context, *agentpb.AgentMessage) bool, streamID string, kind agentpb.LogKind) *logCoalescer {
-	return &logCoalescer{ctx: ctx, send: send, streamID: streamID, kind: kind}
-}
-
-func (c *logCoalescer) Add(instanceID string, atUnixNano int64, stderr bool, line []byte) {
-	if len(line) == 0 {
+func (b *buildLogBatcher) Add(line []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || len(line) == 0 {
 		return
 	}
-	var emit *agentpb.AgentMessage
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
+	if len(b.buf)+len(line) > buildLogBatchBytes {
+		b.flushLocked()
 	}
-	if len(c.buf) > 0 && (c.stderr != stderr || c.instanceID != instanceID || len(c.buf)+len(line) > logCoalesceMaxBytes) {
-		emit = c.takeLocked()
-	}
-	if len(c.buf) == 0 {
-		c.stderr = stderr
-		c.instanceID = instanceID
-		c.atUnixNano = atUnixNano
-	}
-	c.buf = append(c.buf, line...)
-	if len(c.buf) >= logCoalesceMaxBytes {
-		if emit == nil {
-			emit = c.takeLocked()
-		} else {
-			// Rare case where single line >= 32 KiB after flushing previous batch: emit both.
-			second := c.takeLocked()
-			c.mu.Unlock()
-			c.send(c.ctx, emit)
-			c.send(c.ctx, second)
-			return
-		}
-	} else if c.timer == nil {
-		c.timer = time.AfterFunc(logCoalesceWindow, c.flushTimer)
-	}
-	c.mu.Unlock()
-	if emit != nil {
-		c.send(c.ctx, emit)
+	b.buf = append(b.buf, line...)
+	if len(b.buf) >= buildLogBatchBytes {
+		b.flushLocked()
+	} else if b.timer == nil {
+		b.timer = time.AfterFunc(buildLogWindow, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.flushLocked()
+		})
 	}
 }
 
-func (c *logCoalescer) takeLocked() *agentpb.AgentMessage {
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
+func (b *buildLogBatcher) flushLocked() {
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
 	}
-	if len(c.buf) == 0 {
-		return nil
-	}
-	data := make([]byte, len(c.buf))
-	copy(data, c.buf)
-	c.buf = c.buf[:0]
-	return &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
-		StreamId:   c.streamID,
-		Kind:       c.kind,
-		InstanceId: c.instanceID,
-		AtUnixNano: c.atUnixNano,
-		Stderr:     c.stderr,
-		Data:       data,
-	}}}
-}
-
-func (c *logCoalescer) flushTimer() {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	emit := c.takeLocked()
-	c.mu.Unlock()
-	if emit != nil {
-		c.send(c.ctx, emit)
+	if len(b.buf) > 0 {
+		b.emit(bytes.Clone(b.buf))
+		b.buf = b.buf[:0]
 	}
 }
 
-func (c *logCoalescer) Close() {
-	c.mu.Lock()
-	c.closed = true
-	emit := c.takeLocked()
-	c.mu.Unlock()
-	if emit != nil {
-		c.send(c.ctx, emit)
-	}
+// Close emits what is left; nothing is emitted after it returns.
+func (b *buildLogBatcher) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.flushLocked()
+	b.closed = true
 }
 
 func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.StreamLogs) *agentpb.CommandResult {
-	coal := newLogCoalescer(ctx, d.send, id, agentpb.LogKind_LOG_KIND_CONTAINER)
 	err := d.rt.Logs(ctx, req, func(l docker.LogLine) {
-		coal.Add(l.InstanceID, l.At.UnixNano(), l.Stderr, l.Data)
+		d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+			StreamId:   id,
+			Kind:       agentpb.LogKind_LOG_KIND_CONTAINER,
+			InstanceId: l.InstanceID,
+			AtUnixNano: l.At.UnixNano(),
+			Stderr:     l.Stderr,
+			Data:       l.Data,
+		}}})
 	})
-	coal.Close()
 	d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
 		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_CONTAINER, InstanceId: req.GetInstanceId(),
 		AtUnixNano: time.Now().UnixNano(), Eof: true,
@@ -1656,11 +1609,14 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 	} else {
 		push = nil
 	}
-	coal := newLogCoalescer(sctx, d.send, id, agentpb.LogKind_LOG_KIND_BUILD)
+	batch := &buildLogBatcher{emit: func(data []byte) {
+		d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+			StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD,
+			AtUnixNano: time.Now().UnixNano(), Data: data,
+		}}})
+	}}
 	var mu sync.Mutex // the builder may log from several goroutines
-	lw := redact.NewLineWriter(red, func(line []byte) {
-		coal.Add("", time.Now().UnixNano(), false, line)
-	})
+	lw := redact.NewLineWriter(red, batch.Add)
 	res, err := d.builder.Build(ctx, req, func(chunk []byte) {
 		mu.Lock()
 		_, _ = lw.Write(chunk)
@@ -1669,7 +1625,7 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 	mu.Lock()
 	lw.Flush()
 	mu.Unlock()
-	coal.Close()
+	batch.Close()
 	d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
 		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD, AtUnixNano: time.Now().UnixNano(), Eof: true,
 	}}})

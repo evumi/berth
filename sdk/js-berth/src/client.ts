@@ -175,11 +175,10 @@ function computeRetryDelayMs(attempt: number, baseMs: number, retryAfter: string
   return Math.max(1, Math.round(delay * (0.5 + Math.random() * 0.5)));
 }
 
+// Not unref'd: the caller awaits this wait, and with nothing else pending Node would exit
+// in the middle of the request.
 function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    (t as { unref?: () => void }).unref?.();
-  });
+  return new Promise((resolve) => void setTimeout(resolve, ms));
 }
 
 function normalizeConfigBase(url: string): string {
@@ -216,6 +215,7 @@ export function createClient(opts: ClientOptions = {}): Client {
 
     const canRetry = IDEMPOTENT_METHODS.has(method);
     const maxAttempts = 1 + (canRetry ? maxRetries : 0);
+    let maybeDone = false; // an earlier attempt may have gone through, only its answer was lost
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const ctrl = new AbortController();
@@ -236,8 +236,10 @@ export function createClient(opts: ClientOptions = {}): Client {
       } finally {
         clearTimeout(timer);
       }
+      if (method === 'DELETE' && maybeDone && status === 404) return undefined as T;
       if (status < 200 || status > 299) {
         if (canRetry && RETRYABLE_STATUSES.has(status) && attempt + 1 < maxAttempts) {
+          maybeDone ||= status !== 429;
           await sleepMs(computeRetryDelayMs(attempt, retryBaseMs, retryAfter));
           continue;
         }

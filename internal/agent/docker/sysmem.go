@@ -28,6 +28,11 @@ func (r *Runtime) SystemMemory(ctx context.Context) (SystemMemory, error) {
 	if err != nil {
 		return SystemMemory{}, fmt.Errorf("list system containers: %w", err)
 	}
+	running := make(map[string]bool, len(list.Items))
+	for _, c := range list.Items {
+		running[c.ID] = true
+	}
+	r.pruneCgroupMeta(running) // this list is unfiltered, so it covers every cached container
 	var out SystemMemory
 	var mu sync.Mutex
 	sem := make(chan struct{}, 8)

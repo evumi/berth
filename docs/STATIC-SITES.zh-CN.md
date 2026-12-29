@@ -193,6 +193,7 @@ await fetch('/_berth/state/review-notes', {
 
 ```bash
 # 首次发布目录、压缩包或单文件，自动建站并写入 .berth/site.json
+# （.berth/site-hashes.json 是增量发布用的缓存，可随时删除）
 berth publish ./dist --org org_example --project prj_example --name docs --spa --clean-urls
 
 # 后续直接复用绑定与乐观锁（stderr 输出日志，stdout 单独输出上线 URL）

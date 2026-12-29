@@ -109,8 +109,6 @@ type Server struct {
 	poolGrows bool
 	udpClient *dns.Client
 	tcpClient *dns.Client
-	cache     *dnsCache
-	udpPool   *udpConnPool
 
 	ctx    context.Context // cancelled by Close so pending forwards stop
 	cancel context.CancelFunc
@@ -165,8 +163,6 @@ func New(cfg Config) *Server {
 		poolGrows: poolGrows,
 		udpClient: &dns.Client{Net: "udp", Timeout: cfg.ForwardTimeout, UDPSize: udpBufSize},
 		tcpClient: &dns.Client{Net: "tcp", Timeout: cfg.ForwardTimeout},
-		cache:     newDNSCache(nil),
-		udpPool:   newUDPConnPool(),
 		ctx:       ctx,
 		cancel:    cancel,
 		listeners: map[netip.AddrPort]*listener{},
@@ -303,7 +299,6 @@ func (s *Server) Close() error {
 	// Give answered-locally queries their chance first, then abort forwards.
 	wg.Wait()
 	s.cancel()
-	s.udpPool.close()
 	return nil
 }
 
@@ -320,15 +315,7 @@ func normalizeNames(in map[string]netip.Addr) map[string]netip.Addr {
 }
 
 func canonical(name string) string {
-	if len(name) > 0 && name[len(name)-1] == '.' {
-		name = name[:len(name)-1]
-	}
-	for i := 0; i < len(name); i++ {
-		if name[i] >= 'A' && name[i] <= 'Z' {
-			return strings.ToLower(name)
-		}
-	}
-	return name
+	return strings.TrimSuffix(strings.ToLower(name), ".")
 }
 
 func (s *Server) open(ap netip.AddrPort, device, network string, names map[string]netip.Addr) (*listener, error) {
@@ -528,7 +515,7 @@ func (s *Server) resolve(l *listener, req *dns.Msg, tcp bool) *dns.Msg {
 	if s.log.Enabled(s.ctx, slog.LevelDebug) {
 		s.log.Debug("dns forward", "network", network, "name", q.Name)
 	}
-	return s.forwardCanonical(req, name, tcp, network)
+	return s.forward(req, tcp, network)
 }
 
 func refuse(req *dns.Msg, rcode int) *dns.Msg {
@@ -591,71 +578,6 @@ func (s *Server) answer(req *dns.Msg, ip netip.Addr) *dns.Msg {
 }
 
 func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
-	name := ""
-	if len(req.Question) > 0 {
-		name = canonical(req.Question[0].Name)
-	}
-	return s.forwardCanonical(req, name, tcp, network)
-}
-
-func (s *Server) forwardCanonical(req *dns.Msg, canonicalName string, tcp bool, network string) *dns.Msg {
-	var upstreams []string
-	if s.cfg.Upstreams != nil {
-		upstreams = s.cfg.Upstreams()
-	}
-	if len(upstreams) == 0 {
-		return servfail(req)
-	}
-	cacheable := s.cache != nil && len(req.Question) == 1 && !req.CheckingDisabled
-	var key dnsCacheKey
-	if cacheable {
-		q := req.Question[0]
-		do := false
-		if opt := req.IsEdns0(); opt != nil {
-			do = opt.Do()
-		}
-		key = dnsCacheKey{
-			qname:       canonicalName,
-			qtype:       q.Qtype,
-			qclass:      q.Qclass,
-			do:          do,
-			upstreamsFP: fingerprintUpstreams(upstreams),
-		}
-		if hit := s.cache.get(key, req); hit != nil {
-			return hit
-		}
-		s.cache.misses.Add(1)
-		f, lead := s.cache.joinFlight(key)
-		if !lead {
-			timer := time.NewTimer(s.cfg.ForwardTimeout)
-			select {
-			case <-f.done:
-				timer.Stop()
-				if f.msg != nil {
-					return adaptCachedMsg(f.msg, req, 0)
-				}
-			case <-s.ctx.Done():
-				timer.Stop()
-				return servfail(req)
-			case <-timer.C:
-				return servfail(req)
-			}
-			// Leader failed or returned non-cacheable/truncated reply: fall through to own attempt.
-			return s.forwardUpstream(req, tcp, network, upstreams)
-		}
-		var leaderResp *dns.Msg
-		defer func() { s.cache.finishFlight(key, f, leaderResp) }()
-		resp := s.forwardUpstream(req, tcp, network, upstreams)
-		if resp != nil && !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
-			leaderResp = resp
-			s.cache.put(key, resp)
-		}
-		return resp
-	}
-	return s.forwardUpstream(req, tcp, network, upstreams)
-}
-
-func (s *Server) forwardUpstream(req *dns.Msg, tcp bool, network string, upstreams []string) *dns.Msg {
 	per := s.netSlots(network)
 	select {
 	case per <- struct{}{}:
@@ -674,6 +596,10 @@ func (s *Server) forwardUpstream(req *dns.Msg, tcp bool, network string, upstrea
 		return servfail(req)
 	}
 	defer s.active.Add(-1)
+	var upstreams []string
+	if s.cfg.Upstreams != nil {
+		upstreams = s.cfg.Upstreams()
+	}
 	var truncated *dns.Msg
 	for _, up := range upstreams {
 		if s.ctx.Err() != nil {
@@ -706,10 +632,10 @@ func (s *Server) forwardUpstream(req *dns.Msg, tcp bool, network string, upstrea
 	return servfail(req)
 }
 
-// exchange asks one upstream: pooled UDP first, TCP for TCP clients and truncated UDP replies.
+// exchange asks one upstream: UDP first, TCP for TCP clients and truncated UDP replies.
 func (s *Server) exchange(req *dns.Msg, upstream string, tcp bool) (*dns.Msg, error) {
 	if !tcp {
-		resp, err := s.exchangeUDP(req, upstream)
+		resp, err := s.exchangeOnce(s.udpClient, req, upstream)
 		if err != nil || !resp.Truncated {
 			return resp, err
 		}
@@ -719,29 +645,6 @@ func (s *Server) exchange(req *dns.Msg, upstream string, tcp bool) (*dns.Msg, er
 		return resp, nil
 	}
 	return s.exchangeOnce(s.tcpClient, req, upstream)
-}
-
-func (s *Server) exchangeUDP(req *dns.Msg, upstream string) (*dns.Msg, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.ForwardTimeout)
-	defer cancel()
-	conn, err := s.udpPool.get(ctx, s.udpClient, upstream)
-	if err != nil {
-		return nil, err
-	}
-	resp, _, err := s.udpClient.ExchangeWithConnContext(ctx, req, conn)
-	if err != nil || resp == nil {
-		_ = conn.Close()
-		if err != nil {
-			return nil, err
-		}
-		return nil, errors.New("empty reply")
-	}
-	if resp.Id != req.Id || resp.Truncated {
-		_ = conn.Close()
-	} else {
-		s.udpPool.put(upstream, conn)
-	}
-	return resp, nil
 }
 
 func (s *Server) exchangeOnce(c *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, error) {

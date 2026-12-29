@@ -316,7 +316,6 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			"POST /orgs/{org}/telemetry/compact",
 			"GET /orgs/{org}/release-policy",
 			"GET /orgs/{org}/approvals",
-			"GET /orgs/{org}/nav-summary",
 			"GET /orgs/{org}/shared-databases",
 			"PUT /orgs/{org}/services/{service}/org-share",
 			"GET /orgs/{org}/org-variables",
@@ -585,10 +584,6 @@ func (o projectOrg) DeleteDomain(ctx context.Context, id string) error {
 		return err
 	}
 	return o.OrgStore.DeleteDomain(ctx, id)
-}
-
-func (o projectOrg) OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error) {
-	return o.OrgStore.ProjectLatestDeployments(ctx, o.projectID)
 }
 
 func (o projectOrg) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {

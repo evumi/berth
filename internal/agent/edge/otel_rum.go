@@ -37,8 +37,9 @@ const (
 	maxEdgeSpanHostBuckets     = 1024
 	edgeSpanBatchSize          = 128
 	edgeSpanFlushInterval      = 150 * time.Millisecond
-	edgeSpanMaxQueue           = 1024
+	edgeSpanMaxQueue           = 1024 // spans held per tracer, until they are sent
 	edgeSpanMaxQueuePerHost    = 256
+	edgeSpanSendersPerTracer   = 8
 	rumIPReqPerSec             = 0.5 // 30 req/min per (host, clientIP)
 	rumIPBurst                 = 10
 	rumHostReqPerSec           = 5.0 // 300 req/min per host
@@ -88,6 +89,14 @@ type edgeSpanEntry struct {
 	endNS        int64
 }
 
+// edgeSpanSends is one tracer's share: a tracer that does not answer fills its own queue and
+// keeps its own senders busy, never another's.
+type edgeSpanSends struct {
+	queued  int               // spans not sent yet, batched or not
+	batches [][]edgeSpanEntry // one deployment each
+	senders int
+}
+
 type otelRUMState struct {
 	now                     func() time.Time
 	mu                      sync.Mutex
@@ -104,23 +113,22 @@ type otelRUMState struct {
 	edgeSpanDroppedRate     uint64
 	edgeSpanDroppedInFlight uint64
 
-	// Bounded micro-batch ring for Berth Edge root spans: flushes every 150ms or 128 spans.
-	edgeRing          [edgeSpanMaxQueue]edgeSpanEntry
-	edgeHead          int
-	edgeCount         int
-	edgeHostQueued    map[string]int
-	edgeFlushCh       chan struct{}
-	edgeStopCh        chan struct{}
-	edgeDoneCh        chan struct{}
-	edgeWorkerRunning bool
-	edgeClosed        bool
-	closeOnce         sync.Once
+	// Edge root spans wait here for edgeSpanFlushInterval, or until edgeSpanBatchSize of them.
+	edgeQueue      []edgeSpanEntry
+	edgeHostQueued map[string]int
+	edgeSends      map[OTelEdgeTracer]*edgeSpanSends
+	edgeTimerSet   bool
+	edgeClosed     bool
+	edgeSenders    sync.WaitGroup
+	edgeCtx        context.Context // ends the sends still running when close gives up on them
+	edgeCancel     context.CancelFunc
 }
 
 func newOTelRUMState(now func() time.Time) *otelRUMState {
 	if now == nil {
 		now = time.Now
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &otelRUMState{
 		now:            now,
 		hostFlight:     map[string]int{},
@@ -129,20 +137,25 @@ func newOTelRUMState(now func() time.Time) *otelRUMState {
 		edgeHostFlight: map[string]int{},
 		edgeHostLimit:  map[string]*rumBucket{},
 		edgeHostQueued: map[string]int{},
-		edgeFlushCh:    make(chan struct{}, 1),
+		edgeSends:      map[OTelEdgeTracer]*edgeSpanSends{},
+		edgeCtx:        ctx,
+		edgeCancel:     cancel,
 	}
 }
 
 func (st *otelRUMState) enqueueEdgeSpan(entry edgeSpanEntry) bool {
-	now := st.now()
-	st.mu.Lock()
-	if st.edgeClosed {
-		st.mu.Unlock()
+	if entry.tracer == nil || entry.profile == nil {
 		return false
 	}
-	if st.edgeCount >= edgeSpanMaxQueue || st.edgeHostQueued[entry.host] >= edgeSpanMaxQueuePerHost {
+	now := st.now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.edgeClosed {
+		return false
+	}
+	sends := st.edgeSends[entry.tracer]
+	if sends != nil && sends.queued >= edgeSpanMaxQueue || st.edgeHostQueued[entry.host] >= edgeSpanMaxQueuePerHost {
 		st.edgeSpanDroppedInFlight++
-		st.mu.Unlock()
 		return false
 	}
 	hb := st.edgeHostLimit[entry.host]
@@ -159,152 +172,36 @@ func (st *otelRUMState) enqueueEdgeSpan(entry edgeSpanEntry) bool {
 	hb.lastSeen = now
 	if !hb.lim.AllowN(now, 1) {
 		st.edgeSpanDroppedRate++
-		st.mu.Unlock()
 		return false
 	}
 
-	tail := (st.edgeHead + st.edgeCount) % edgeSpanMaxQueue
-	st.edgeRing[tail] = entry
-	st.edgeCount++
+	if sends == nil {
+		sends = &edgeSpanSends{}
+		st.edgeSends[entry.tracer] = sends
+	}
+	sends.queued++
 	st.edgeHostQueued[entry.host]++
 	st.edgeSpanEmitted++
-	shouldFlush := st.edgeCount >= edgeSpanBatchSize
-	if !st.edgeWorkerRunning {
-		st.edgeWorkerRunning = true
-		st.edgeStopCh = make(chan struct{})
-		st.edgeDoneCh = make(chan struct{})
-		go st.runEdgeSpanFlusher(st.edgeStopCh, st.edgeDoneCh)
-	}
-	st.mu.Unlock()
-	if shouldFlush {
-		select {
-		case st.edgeFlushCh <- struct{}{}:
-		default:
-		}
+	st.edgeQueue = append(st.edgeQueue, entry)
+	if len(st.edgeQueue) >= edgeSpanBatchSize {
+		st.flushEdgeSpansLocked()
+	} else if !st.edgeTimerSet {
+		st.edgeTimerSet = true
+		time.AfterFunc(edgeSpanFlushInterval, func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			st.edgeTimerSet = false
+			st.flushEdgeSpansLocked()
+		})
 	}
 	return true
 }
 
-func (st *otelRUMState) drainEdgeSpans(maxN int) []edgeSpanEntry {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.edgeCount == 0 {
-		return nil
-	}
-	n := min(st.edgeCount, maxN)
-	batch := make([]edgeSpanEntry, n)
-	for i := range n {
-		idx := (st.edgeHead + i) % edgeSpanMaxQueue
-		batch[i] = st.edgeRing[idx]
-		st.edgeRing[idx] = edgeSpanEntry{}
-		h := batch[i].host
-		if st.edgeHostQueued[h] <= 1 {
-			delete(st.edgeHostQueued, h)
-		} else {
-			st.edgeHostQueued[h]--
-		}
-	}
-	st.edgeHead = (st.edgeHead + n) % edgeSpanMaxQueue
-	st.edgeCount -= n
-	return batch
-}
-
 const edgeSpanShutdownTimeout = 5 * time.Second
 
-func (st *otelRUMState) runEdgeSpanFlusher(stopCh, doneCh chan struct{}) {
-	defer close(doneCh)
-	timer := time.NewTimer(edgeSpanFlushInterval)
-	defer timer.Stop()
-	idleTicks := 0
-	for {
-		select {
-		case <-stopCh:
-			drainCtx, cancel := context.WithTimeout(context.Background(), edgeSpanShutdownTimeout)
-			defer cancel()
-			for drainCtx.Err() == nil {
-				batch := st.drainEdgeSpans(edgeSpanBatchSize)
-				if len(batch) == 0 {
-					return
-				}
-				flushEdgeSpanBatch(drainCtx, batch)
-			}
-			return
-		case <-st.edgeFlushCh:
-			idleTicks = 0
-			for {
-				batch := st.drainEdgeSpans(edgeSpanBatchSize)
-				if len(batch) == 0 {
-					break
-				}
-				flushEdgeSpanBatch(context.Background(), batch)
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(edgeSpanFlushInterval)
-		case <-timer.C:
-			batch := st.drainEdgeSpans(edgeSpanBatchSize)
-			if len(batch) > 0 {
-				idleTicks = 0
-				flushEdgeSpanBatch(context.Background(), batch)
-				for {
-					more := st.drainEdgeSpans(edgeSpanBatchSize)
-					if len(more) == 0 {
-						break
-					}
-					flushEdgeSpanBatch(context.Background(), more)
-				}
-				timer.Reset(edgeSpanFlushInterval)
-				continue
-			}
-			idleTicks++
-			if idleTicks >= 2 {
-				st.mu.Lock()
-				if st.edgeCount == 0 {
-					st.edgeWorkerRunning = false
-					st.mu.Unlock()
-					return
-				}
-				st.mu.Unlock()
-				idleTicks = 0
-			}
-			timer.Reset(edgeSpanFlushInterval)
-		}
-	}
-}
-
-func (st *otelRUMState) close() {
-	if st == nil {
-		return
-	}
-	st.closeOnce.Do(func() {
-		st.mu.Lock()
-		st.edgeClosed = true
-		stopCh := st.edgeStopCh
-		doneCh := st.edgeDoneCh
-		running := st.edgeWorkerRunning
-		st.mu.Unlock()
-		if running && stopCh != nil {
-			close(stopCh)
-			if doneCh != nil {
-				t := time.NewTimer(edgeSpanShutdownTimeout)
-				defer t.Stop()
-				select {
-				case <-doneCh:
-				case <-t.C:
-				}
-			}
-		}
-	})
-}
-
-func flushEdgeSpanBatch(parentCtx context.Context, entries []edgeSpanEntry) {
-	if len(entries) == 0 {
-		return
-	}
+// flushEdgeSpansLocked hands the waiting spans to their tracers' senders, one batch per
+// deployment (a request to the plugin carries one identity). Caller holds mu.
+func (st *otelRUMState) flushEdgeSpansLocked() {
 	type groupKey struct {
 		tracer   OTelEdgeTracer
 		orgID    string
@@ -316,10 +213,7 @@ func flushEdgeSpanBatch(parentCtx context.Context, entries []edgeSpanEntry) {
 	}
 	var order []groupKey
 	groups := make(map[groupKey][]edgeSpanEntry, 4)
-	for _, e := range entries {
-		if e.tracer == nil || e.profile == nil {
-			continue
-		}
+	for _, e := range st.edgeQueue {
 		k := groupKey{
 			tracer:   e.tracer,
 			orgID:    e.profile.OrgID,
@@ -334,23 +228,75 @@ func flushEdgeSpanBatch(parentCtx context.Context, entries []edgeSpanEntry) {
 		}
 		groups[k] = append(groups[k], e)
 	}
+	st.edgeQueue = nil
 	for _, k := range order {
-		if parentCtx.Err() != nil {
-			return
+		sends := st.edgeSends[k.tracer]
+		sends.batches = append(sends.batches, groups[k])
+		if sends.senders < edgeSpanSendersPerTracer {
+			sends.senders++
+			st.edgeSenders.Add(1)
+			go st.sendEdgeSpans(k.tracer, sends)
 		}
-		grp := groups[k]
-		body := buildEdgeSpanBatchOTLPJSON(grp[0].profile.ServiceName, grp)
-		if len(body) == 0 {
-			continue
-		}
-		rid, berthID := "", ""
-		if len(grp) == 1 {
-			rid, berthID = grp[0].rid, grp[0].berthID
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
-		_ = grp[0].tracer.IngestEdgeSpan(ctx, grp[0].profile, rid, berthID, body)
-		cancel()
 	}
+}
+
+// sendEdgeSpans sends the tracer's batches until none is left.
+func (st *otelRUMState) sendEdgeSpans(tracer OTelEdgeTracer, sends *edgeSpanSends) {
+	defer st.edgeSenders.Done()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for len(sends.batches) > 0 {
+		batch := sends.batches[0]
+		sends.batches[0] = nil
+		sends.batches = sends.batches[1:]
+		st.mu.Unlock()
+		sendEdgeSpanBatch(st.edgeCtx, tracer, batch)
+		st.mu.Lock()
+		sends.queued -= len(batch)
+		for _, e := range batch {
+			if st.edgeHostQueued[e.host]--; st.edgeHostQueued[e.host] <= 0 {
+				delete(st.edgeHostQueued, e.host)
+			}
+		}
+	}
+	sends.senders--
+	if sends.queued == 0 {
+		delete(st.edgeSends, tracer)
+	}
+}
+
+func sendEdgeSpanBatch(ctx context.Context, tracer OTelEdgeTracer, batch []edgeSpanEntry) {
+	if ctx.Err() != nil {
+		return
+	}
+	profile := batch[0].profile
+	body := buildEdgeSpanBatchOTLPJSON(profile.ServiceName, batch)
+	if len(body) == 0 {
+		return
+	}
+	// The headers name one request; the spans of a larger batch each name their own.
+	rid, berthID := "", ""
+	if len(batch) == 1 {
+		rid, berthID = batch[0].rid, batch[0].berthID
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = tracer.IngestEdgeSpan(ctx, profile, rid, berthID, body)
+}
+
+// close sends what is queued, for at most edgeSpanShutdownTimeout.
+func (st *otelRUMState) close() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.edgeClosed = true
+	st.flushEdgeSpansLocked()
+	st.mu.Unlock()
+	t := time.AfterFunc(edgeSpanShutdownTimeout, st.edgeCancel)
+	defer t.Stop()
+	st.edgeSenders.Wait()
+	st.edgeCancel()
 }
 
 func (st *otelRUMState) sweepIdleLocked(now time.Time, keepHost string) {

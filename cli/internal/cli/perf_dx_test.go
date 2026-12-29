@@ -304,16 +304,16 @@ func TestLinkPrecedenceCompletionStatusAndTTY(t *testing.T) {
 	})
 	seed(t, s, server2.URL, false)
 	t.Setenv("BERTH_PANEL", server2.URL)
-	if err := Run(t.Context(), []string{"service", "get"}, io.Discard, io.Discard, "test"); err != nil {
+	if err := Run(t.Context(), []string{"service", "get", "--service", "svc_other"}, io.Discard, io.Discard, "test"); err != nil {
 		t.Fatalf("env override: %v", err)
 	}
-	if gotPath != "/api/v1/orgs/org_env/services/svc_linked" {
+	if gotPath != "/api/v1/orgs/org_env/services/svc_other" {
 		t.Fatalf("env precedence path = %q", gotPath)
 	}
-	if err := Run(t.Context(), []string{"service", "get", "--org", "org_flag"}, io.Discard, io.Discard, "test"); err != nil {
+	if err := Run(t.Context(), []string{"service", "get", "--org", "org_flag", "--service", "svc_other"}, io.Discard, io.Discard, "test"); err != nil {
 		t.Fatalf("flag override: %v", err)
 	}
-	if gotPath != "/api/v1/orgs/org_flag/services/svc_linked" {
+	if gotPath != "/api/v1/orgs/org_flag/services/svc_other" {
 		t.Fatalf("flag precedence path = %q", gotPath)
 	}
 
@@ -565,26 +565,25 @@ func TestLinkPrecedenceForMCPAndPublish(t *testing.T) {
 		}
 	})
 
-	// --- 2. berth publish precedence: Flags > BERTH_* > .berth/project.json > saved defaults (.berth/site.json & default panel) ---
-	// Seed a stale .berth/site.json pointing at saved org/service to verify .berth/project.json beats it.
+	// --- 2. berth publish precedence: Flags > BERTH_* > .berth/site.json > .berth/project.json ---
 	if err := os.MkdirAll(filepath.Join(sub, ".berth"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	staleSite := `{"org":"org_site","project":"prj_site","service":"svc_site","environment":"env_site","input":"dist"}`
-	if err := os.WriteFile(filepath.Join(sub, stateName), []byte(staleSite), 0o600); err != nil {
+	boundSite := `{"org":"org_site","project":"prj_site","service":"svc_site","environment":"env_site","input":"dist"}`
+	if err := os.WriteFile(filepath.Join(sub, stateName), []byte(boundSite), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// 2a. .berth/project.json beats saved default panel and .berth/site.json.
+	// 2a. The site's own binding beats the linked service; the linked panel beats the default.
 	var out, errOut bytes.Buffer
 	if err := Run(t.Context(), []string{"publish", "./dist", "--force"}, &out, &errOut, "test"); err != nil {
 		t.Fatalf("publish with link: %v (%s)", err, errOut.String())
 	}
-	if got, _ := linkP.lastPath.Load().(string); got != "POST /api/v1/orgs/org_link/services/svc_link/static-upload" {
+	if got, _ := linkP.lastPath.Load().(string); got != "POST /api/v1/orgs/org_site/services/svc_site/static-upload" {
 		t.Fatalf("publish link path = %q", got)
 	}
-	if gotEnv, _ := linkP.lastEnv.Load().(string); gotEnv != "env_link" {
-		t.Fatalf("publish link env = %q, want env_link", gotEnv)
+	if gotEnv, _ := linkP.lastEnv.Load().(string); gotEnv != "env_site" {
+		t.Fatalf("publish env = %q, want env_site", gotEnv)
 	}
 	if savedP.hits.Load() != 0 {
 		t.Fatalf("saved panel hit unexpectedly")

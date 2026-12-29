@@ -483,15 +483,11 @@ func TestActiveClaimAndTickNeverWaitAOF(t *testing.T) {
 	})
 }
 
-func TestPublishEmitsWakeEvent(t *testing.T) {
-	if !strings.Contains(scriptPublish, `redis.call("PUBLISH", b .. "wake", "1")`) {
-		t.Fatal("scriptPublish missing PUBLISH wake event")
-	}
-	if !strings.Contains(luaLib, `redis.call("PUBLISH", b .. "wake", "1")`) {
-		t.Fatal("luaLib ready() missing PUBLISH wake event")
-	}
-	d := Def{Env: "env1", Name: "jobs"}
-	if got := d.WakeChannel(); got != "e:env1:q:jobs:wake" {
-		t.Fatalf("WakeChannel() = %q", got)
+// Nothing subscribes to a wake channel, so a PUBLISH would only cost every message a command.
+func TestScriptsDoNotPublishUnusedEvents(t *testing.T) {
+	for name, src := range map[string]string{"lib": luaLib, "publish": scriptPublish} {
+		if strings.Contains(src, `"PUBLISH"`) {
+			t.Errorf("script %s publishes an event without a subscriber", name)
+		}
 	}
 }

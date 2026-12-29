@@ -424,6 +424,8 @@ func buildHardenedSQL(orgID string, files []string, q normalizedQuery, cfg core.
 	return sb.String(), nil
 }
 
+const maxSchemaProbeFiles = 64
+
 // needsUnionByName avoids DuckDB's costly union_by_name=true schema-merge planning when
 // querying a single file or multiple files whose Parquet footers share an identical schema.
 func needsUnionByName(files []string, override *bool) bool {
@@ -432,6 +434,10 @@ func needsUnionByName(files []string, override *bool) bool {
 	}
 	if len(files) <= 1 {
 		return false
+	}
+	// Reading every footer here only pays off for a few files; past that DuckDB merges them.
+	if len(files) > maxSchemaProbeFiles {
+		return true
 	}
 	var baseline string
 	for _, path := range files {

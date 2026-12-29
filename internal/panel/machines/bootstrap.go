@@ -200,11 +200,9 @@ chmod 700 "$TMPDIR_BOOT"
 cleanup() { rm -rf "$TMPDIR_BOOT"; }
 trap cleanup EXIT
 
-APT_UPDATED=0
 if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq
-    APT_UPDATED=1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq jq curl git ca-certificates >/dev/null
   fi
 fi
@@ -239,13 +237,9 @@ fi
 
 if ! command -v docker >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
-    if [ "$APT_UPDATED" -eq 0 ]; then
-      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq || true
-    fi
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq docker.io >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 check >/dev/null 2>&1 || true
   fi
-fi
-if ! command -v docker >/dev/null 2>&1; then
+  # Not the distribution's docker.io package: jobs need the buildx and compose plugins.
   curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh"
   sh "$TMPDIR_BOOT/get-docker.sh"
 fi
@@ -485,7 +479,7 @@ if command -v apt-get >/dev/null 2>&1 && [ -r /etc/os-release ]; then
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${OS_ID} ${OS_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
         ) &
         KEY_PIDS="$KEY_PIDS $!"
-        APT_PKGS="$APT_PKGS docker-ce docker-ce-cli containerd.io"
+        APT_PKGS="$APT_PKGS docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
       fi
       if [ "$NEED_MESH" -eq 1 ]; then
         (
@@ -508,6 +502,9 @@ if command -v apt-get >/dev/null 2>&1 && [ -r /etc/os-release ]; then
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 check >/dev/null 2>&1 || true
+  fi
   if [ -n "$DOCKER_DL_PID" ]; then
     wait "$DOCKER_DL_PID"
   else

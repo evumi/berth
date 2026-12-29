@@ -772,7 +772,7 @@ func TestDiagnoseUnwrapsDeploymentEnvelopeAndNoCrossEnvLeak(t *testing.T) {
 	// 3. Diagnose targeting another service (svc_2 != default svc_1) must not leak default env_1.
 	f.reset()
 	res, text = callTool(t, cs, toolDiagnose, map[string]any{"service": "svc_2"})
-	if res.IsError || !strings.Contains(text, `svc_2 crash`) {
+	if res.IsError || !strings.Contains(text, `svc_2 crash`) || !strings.Contains(text, "env_1 was not applied") {
 		t.Fatalf("diagnose svc_2 failed: %s", text)
 	}
 	for _, req := range f.requests() {
@@ -797,16 +797,16 @@ func TestDiagnoseUnwrapsDeploymentEnvelopeAndNoCrossEnvLeak(t *testing.T) {
 		t.Fatalf("expected default svc_1 diagnose to inherit env_1, got %v", f.requests())
 	}
 
-	// 5. Direct berth_read / commandArgs targeting another service (svc_2 != default svc_1) must not leak env_1.
+	if !strings.Contains(text, "svc_1 warn") || strings.Contains(text, "was not applied") {
+		t.Fatalf("diagnose svc_1: %s", text)
+	}
+
+	// 5. A direct command keeps the session environment for another service too. Dropping it
+	// would mean production; the panel refuses an environment of another project.
 	f.reset()
 	res, text = callTool(t, cs, toolRead, map[string]any{"command": "domain list", "args": map[string]any{"service": "svc_2"}})
-	if res.IsError || !strings.Contains(text, `svc2.example.com`) {
-		t.Fatalf("berth_read domain list svc_2 failed: %s", text)
-	}
-	for _, req := range f.requests() {
-		if strings.Contains(req, "environment=env_1") {
-			t.Fatalf("commandArgs leaked default env_1 to svc_2: %s", req)
-		}
+	if reqs := f.requests(); !res.IsError || len(reqs) != 1 || !strings.Contains(reqs[0], "/svc_2/domains?environment=env_1") {
+		t.Fatalf("session environment dropped: %v %s", reqs, text)
 	}
 }
 

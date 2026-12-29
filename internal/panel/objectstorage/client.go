@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -326,6 +327,8 @@ type s3Client struct {
 	tokenMu  sync.Mutex
 	token    string
 	tokenExp time.Time
+	// noMultiDelete is set once the server refuses multi-object deletes.
+	noMultiDelete atomic.Bool
 }
 
 func newS3Client(c Connection) (Client, error) {
@@ -435,6 +438,11 @@ func (c *s3Client) login(ctx context.Context) error {
 	if c.currentToken() != "" {
 		return nil
 	}
+	return c.authenticate(ctx)
+}
+
+// authenticate always asks the server for a new token.
+func (c *s3Client) authenticate(ctx context.Context) error {
 	var res struct {
 		Token string `json:"token"`
 	}
@@ -450,7 +458,9 @@ func (c *s3Client) login(ctx context.Context) error {
 	c.tokenMu.Unlock()
 	return nil
 }
-func (c *s3Client) Verify(ctx context.Context) error { return c.login(ctx) }
+
+// Verify proves the storage answers now, so it must not trust a cached token.
+func (c *s3Client) Verify(ctx context.Context) error { return c.authenticate(ctx) }
 func (c *s3Client) Buckets(ctx context.Context) ([]string, error) {
 	bs, err := c.s3.ListBuckets(ctx)
 	out := []string{}
@@ -645,25 +655,70 @@ func (c *s3Client) Read(ctx context.Context, b, k string) (io.ReadCloser, error)
 	return c.s3.GetObject(ctx, b, k, minio.GetObjectOptions{})
 }
 func (c *s3Client) Write(ctx context.Context, b string, o Object, r io.Reader) error {
-	_, err := c.s3.PutObject(ctx, b, o.Key, r, o.Size, minio.PutObjectOptions{ContentType: o.ContentType, UserMetadata: o.Metadata, CacheControl: o.CacheControl, ContentDisposition: o.ContentDisposition, ContentEncoding: o.ContentEncoding, NumThreads: 4})
+	_, err := c.s3.PutObject(ctx, b, o.Key, r, o.Size, minio.PutObjectOptions{ContentType: o.ContentType, UserMetadata: o.Metadata, CacheControl: o.CacheControl, ContentDisposition: o.ContentDisposition, ContentEncoding: o.ContentEncoding})
 	return err
 }
 func (c *s3Client) Delete(ctx context.Context, b, k string) error {
 	return c.s3.RemoveObject(ctx, b, k, minio.RemoveObjectOptions{})
 }
+
+// DeleteBatch deletes keys with one multi-object request. Keys the server did not confirm, and
+// all keys on a server without that API, are deleted one by one.
 func (c *s3Client) DeleteBatch(ctx context.Context, b string, keys []string) error {
-	objectsCh := make(chan minio.ObjectInfo, len(keys))
-	for _, k := range keys {
-		objectsCh <- minio.ObjectInfo{Key: k}
-	}
-	close(objectsCh)
-	var firstErr error
-	for r := range c.s3.RemoveObjects(ctx, b, objectsCh, minio.RemoveObjectsOptions{}) {
-		if r.Err != nil && !notFoundObject(r.Err) && firstErr == nil {
-			firstErr = r.Err
+	pending := keys
+	var errs []error
+	if !c.noMultiDelete.Load() {
+		objects := make(chan minio.ObjectInfo, len(keys))
+		for _, k := range keys {
+			objects <- minio.ObjectInfo{Key: k}
+		}
+		close(objects)
+		settled := make(map[string]bool, len(keys))
+		var failed error
+		for r := range c.s3.RemoveObjectsWithResult(ctx, b, objects, minio.RemoveObjectsOptions{}) {
+			var resp minio.ErrorResponse
+			switch {
+			case r.Err == nil:
+				settled[r.ObjectName] = true
+			case r.ObjectName == "":
+				// an unreadable answer: nothing is confirmed
+			case !errors.As(r.Err, &resp):
+				failed = r.Err // the request never got an answer
+			case resp.StatusCode == 0 && resp.Code != "NotImplemented" && resp.Code != "MethodNotAllowed":
+				// an error for this key alone, inside an accepted request
+				settled[r.ObjectName] = true
+				if resp.Code != "NoSuchKey" && resp.Code != "NoSuchObject" {
+					errs = append(errs, fmt.Errorf("delete %q: %w", r.ObjectName, r.Err))
+				}
+			case resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented:
+				c.noMultiDelete.Store(true)
+			case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode >= 500:
+				failed = r.Err
+			}
+		}
+		if failed != nil {
+			return failed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pending = nil
+		for _, k := range keys {
+			if !settled[k] {
+				pending = append(pending, k)
+			}
 		}
 	}
-	return firstErr
+	for _, k := range pending {
+		if err := c.Delete(ctx, b, k); err != nil {
+			errs = append(errs, fmt.Errorf("delete %q: %w", k, err))
+			var resp minio.ErrorResponse
+			if ctx.Err() != nil || !errors.As(err, &resp) {
+				break // no answer from the server: the other keys would fail the same way
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 func (c *s3Client) Presign(ctx context.Context, endpoint, b string, in PresignInput) (string, error) {
 	u, err := url.Parse(endpoint)

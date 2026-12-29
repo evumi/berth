@@ -49,10 +49,13 @@ func (e *FetchError) Error() string { return e.Msg }
 const (
 	maxTarball = 16 << 20
 	// Bounds the decompressed stream, so a small archive cannot make the panel inflate gigabytes.
-	maxUnpacked          = 64 << 20
-	fetchTimeout         = 30 * time.Second
-	githubFetchCacheTTL  = 5 * time.Minute
-	maxGitHubCacheItems  = 64
+	maxUnpacked  = 64 << 20
+	fetchTimeout = 30 * time.Second
+	// A push to a template branch may stay unseen this long.
+	githubFetchCacheTTL = 5 * time.Minute
+	maxGitHubCacheItems = 64
+	// Bounds the source text kept in memory; one app is at most workerbundle.MaxAppSourceBytes.
+	maxGitHubCacheBytes = 32 << 20
 )
 
 var (
@@ -98,7 +101,44 @@ type githubSnapKey struct {
 
 type githubSnapEntry struct {
 	files     map[string]string
+	bytes     int
 	expiresAt time.Time
+}
+
+// cacheSnapshot keeps files within the item and byte budgets, dropping expired snapshots
+// first and then those closest to expiry. The caller holds g.mu.
+func (g *GitHub) cacheSnapshot(key githubSnapKey, files map[string]string, now time.Time) {
+	e := githubSnapEntry{files: maps.Clone(files), expiresAt: now.Add(githubFetchCacheTTL)}
+	for name, content := range files {
+		e.bytes += len(name) + len(content)
+	}
+	if g.snapCache == nil {
+		g.snapCache = map[githubSnapKey]githubSnapEntry{}
+	}
+	delete(g.snapCache, key)
+	g.dropExpired(now)
+	total := e.bytes
+	for _, v := range g.snapCache {
+		total += v.bytes
+	}
+	for len(g.snapCache) > 0 && (total > maxGitHubCacheBytes || len(g.snapCache) >= maxGitHubCacheItems) {
+		var oldest githubSnapKey
+		var at time.Time
+		for k, v := range g.snapCache {
+			if at.IsZero() || v.expiresAt.Before(at) {
+				oldest, at = k, v.expiresAt
+			}
+		}
+		total -= g.snapCache[oldest].bytes
+		delete(g.snapCache, oldest)
+	}
+	if total <= maxGitHubCacheBytes {
+		g.snapCache[key] = e
+	}
+}
+
+func (g *GitHub) dropExpired(now time.Time) {
+	maps.DeleteFunc(g.snapCache, func(_ githubSnapKey, v githubSnapEntry) bool { return !now.Before(v.expiresAt) })
 }
 
 func (g *GitHub) now() time.Time {
@@ -138,32 +178,27 @@ func (g *GitHub) Fetch(ctx context.Context, orgID, repo, branch, subdir string) 
 	now := g.now()
 	bKey := githubBranchKey{api: api, tokenScope: tokenScope, owner: owner, name: name, branch: branch}
 
-	var sha, cachedETag string
 	g.mu.Lock()
-	if bEntry, ok := g.branchCache[bKey]; ok {
-		if now.Before(bEntry.expiresAt) {
-			sha = bEntry.sha
-		} else {
-			cachedETag = bEntry.etag
-			sha = bEntry.sha
-		}
-	}
+	g.dropExpired(now)
+	cached, ok := g.branchCache[bKey]
 	g.mu.Unlock()
+	sha := cached.sha
 
-	if sha == "" || cachedETag != "" {
+	// An expired commit counts only when GitHub confirms its ETag; without one it is read again.
+	if !ok || !now.Before(cached.expiresAt) {
 		// Pin the branch to a commit first, so the files and the recorded commit agree.
 		ref := make([]string, 0, 4)
 		for seg := range strings.SplitSeq(branch, "/") {
 			ref = append(ref, url.PathEscape(seg))
 		}
 		commitURL := api + "/repos/" + owner + "/" + name + "/commits/" + strings.Join(ref, "/")
-		body, etag, notMod, err := g.getConditional(ctx, commitURL, "application/vnd.github.sha", token, cachedETag, 256)
+		body, etag, notMod, err := g.getConditional(ctx, commitURL, "application/vnd.github.sha", token, cached.etag, 256)
 		if err != nil {
 			return nil, err
 		}
-		if notMod && sha != "" {
+		if notMod {
 			if etag == "" {
-				etag = cachedETag
+				etag = cached.etag
 			}
 		} else {
 			sha = strings.TrimSpace(string(body))
@@ -212,20 +247,7 @@ func (g *GitHub) Fetch(ctx context.Context, orgID, repo, branch, subdir string) 
 		return nil, &FetchError{"template source cannot be copied: " + strings.TrimPrefix(err.Error(), "worker: ")}
 	}
 	g.mu.Lock()
-	if g.snapCache == nil {
-		g.snapCache = map[githubSnapKey]githubSnapEntry{}
-	}
-	if len(g.snapCache) >= maxGitHubCacheItems {
-		for k, v := range g.snapCache {
-			if !now.Before(v.expiresAt) {
-				delete(g.snapCache, k)
-			}
-		}
-		if len(g.snapCache) >= maxGitHubCacheItems {
-			clear(g.snapCache)
-		}
-	}
-	g.snapCache[sKey] = githubSnapEntry{files: maps.Clone(files), expiresAt: now.Add(githubFetchCacheTTL)}
+	g.cacheSnapshot(sKey, files, now)
 	g.mu.Unlock()
 	return &Snapshot{Commit: sha, Files: files}, nil
 }

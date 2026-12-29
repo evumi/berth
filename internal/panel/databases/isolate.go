@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -365,6 +366,9 @@ type PreparedPostgresLink struct {
 	envIDs   []string // environments Provision succeeded on, in order (for Rollback)
 }
 
+// rollbackTimeout bounds undoing a failed bind, which outlives the request that asked for it.
+const rollbackTimeout = 2 * time.Minute
+
 // PrepareLinkExistingPostgres validates databaseID (a Postgres database owned by orgID) and
 // provisions its dedicated, isolated database/role on every environment the binding will need
 // it in. This is the slow half of binding an existing Postgres database: Isolator.Provision is
@@ -397,7 +401,15 @@ func (m *Manager) PrepareLinkExistingPostgres(ctx context.Context, st store.Stor
 		if err := m.Isolator.Provision(ctx, db, e.ID, p.name, p.password, requiredPoolMode); err != nil {
 			// Undo whatever succeeded before this host failed, then report the failure - never
 			// leave a partially provisioned link for the caller to discover was ever attempted.
-			m.RollbackLinkExistingPostgres(ctx, st, orgID, p, "")
+			// The failed host is undone too: a lost answer or a timeout may have left its
+			// database and role behind. After a conflict nothing was sent to it.
+			var conflict *LinkConflictError
+			if !errors.As(err, &conflict) {
+				p.envIDs = append(p.envIDs, e.ID)
+			}
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+			defer cancel()
+			m.RollbackLinkExistingPostgres(rbCtx, st, orgID, p, "")
 			return nil, err
 		}
 		p.envIDs = append(p.envIDs, e.ID)

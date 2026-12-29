@@ -67,7 +67,7 @@ type Config struct {
 	BuildkitNanoCPUs    int64
 	BuildkitPidsLimit   int64
 	// BuildConcurrency caps BuildKit solve concurrency across all orgs on this agent.
-	// 0 defaults dynamically to clamp(NumCPU/2, 1, 8); max 64.
+	// 0 defaults to 1; max 64.
 	BuildConcurrency int
 
 	// NetworkHook runs after a buildkitd network is created or found, before the daemon starts:
@@ -108,20 +108,16 @@ type Config struct {
 }
 
 // DefaultBuildkitLimits are the per-daemon limits when Config leaves them 0: memory
-// min(4 GiB, half the host), max(2, 3/4 of host) CPUs (clamped to host CPUs), 4096 pids.
-// Without them one build can fork-bomb or starve the node it shares with user containers.
+// min(4 GiB, half the host), min(2, half the host's) CPUs (at least one), 4096 pids. Without
+// them one build can fork-bomb or starve the node it shares with user containers.
 func DefaultBuildkitLimits() (memBytes, nanoCPUs, pids int64) {
 	memBytes = 4 << 30
 	if total := hostMemBytes(); total > 0 && total/2 < memBytes {
 		memBytes = total / 2
 	}
-	hostCPUs := max(int64(runtime.NumCPU())*1e9, int64(1e9))
-	cpus := min(max(int64(2e9), int64(runtime.NumCPU())*3e9/4), hostCPUs)
+	cpus := int64(runtime.NumCPU()) * 1e9 / 2
+	cpus = min(max(cpus, 1e9), 2e9)
 	return memBytes, cpus, 4096
-}
-
-func defaultBuildConcurrency() int {
-	return min(max(runtime.NumCPU()/2, 1), 8)
 }
 
 // hostMemBytes reads MemTotal from /proc/meminfo; 0 when unknown.
@@ -159,13 +155,15 @@ type Builder struct {
 	log     *slog.Logger
 	daemons *daemons
 	slots   chan struct{}
+	// sources bounds the builds that hold a checkout but no build slot yet.
+	sources chan struct{}
 	hashKey []byte // see secretsHash
 }
 
 // New validates cfg, applies defaults and starts the idle reaper.
 func New(cfg Config) (*Builder, error) {
 	if cfg.BuildConcurrency == 0 {
-		cfg.BuildConcurrency = defaultBuildConcurrency()
+		cfg.BuildConcurrency = 1
 	}
 	if cfg.BuildConcurrency < 1 || cfg.BuildConcurrency > 64 {
 		return nil, errors.New("build: concurrency must be between 1 and 64")
@@ -212,7 +210,8 @@ func New(cfg Config) (*Builder, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger, slots: make(chan struct{}, cfg.BuildConcurrency)}
+	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger, slots: make(chan struct{}, cfg.BuildConcurrency),
+		sources: make(chan struct{}, cfg.BuildConcurrency+1)}
 	if b.docker == nil {
 		c, err := cfg.Engine.NewClient()
 		if err != nil {
@@ -338,6 +337,12 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	if err != nil {
 		return nil, err
 	}
+	// Held until the build slot is taken, so queued builds cannot pile up checkouts and planners.
+	releaseSource, err := b.acquireSourceSlot(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSource()
 	co, cleanup, err := b.prepareSource(ctx, req, worker, out)
 	if err != nil {
 		return nil, err
@@ -362,7 +367,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	}
 
 	if req.GetStaticSite() {
-		return b.buildStatic(ctx, req, co, pf, out)
+		return b.buildStatic(ctx, req, co, pf, releaseSource, out)
 	}
 
 	var sel selection
@@ -450,6 +455,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		return nil, err
 	}
 	defer releaseSlot()
+	releaseSource()
 
 	var bk *bkclient.Client
 	var release func()

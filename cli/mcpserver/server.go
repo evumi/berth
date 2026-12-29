@@ -69,6 +69,9 @@ type Options struct {
 	ReadOnly, HighRisk bool
 	// Defaults are org/project/service/env values a call may leave out (local: BERTH_*).
 	Defaults func(ctx context.Context) map[string]string
+	// Linked are the same values from a project link file. They are weaker: used only next to
+	// matching IDs, and never as the target of a destructive command.
+	Linked func(ctx context.Context) map[string]string
 	// MaxResultBytes is where results are truncated (default 24 KiB); HardMaxBytes bounds a
 	// call with truncate:false (default 8 MiB local, 1 MiB remote).
 	MaxResultBytes, HardMaxBytes int
@@ -104,7 +107,7 @@ func New(opts Options) *mcp.Server {
 		}
 	}
 	opts.MaxResultBytes = min(opts.MaxResultBytes, opts.HardMaxBytes)
-	hasDefaults := opts.Defaults != nil
+	hasDefaults := opts.Defaults != nil || opts.Linked != nil
 	if opts.Defaults == nil {
 		opts.Defaults = func(context.Context) map[string]string { return nil }
 	}

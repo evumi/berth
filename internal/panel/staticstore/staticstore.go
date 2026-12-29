@@ -599,7 +599,6 @@ func (s *minioExternalS3) BucketExists(ctx context.Context, bucket string) (bool
 func (s *minioExternalS3) Put(ctx context.Context, bucket, key string, r io.Reader, size int64) error {
 	_, err := s.c.PutObject(ctx, bucket, key, r, size, minio.PutObjectOptions{
 		ContentType: "application/vnd.berth.site+zip",
-		NumThreads:  4,
 	})
 	return err
 }
@@ -1097,6 +1096,8 @@ func copyFileAtomic(src, dst string) error {
 				if err := os.Chmod(linkTmp, 0o600); err != nil {
 					_ = os.Remove(linkTmp)
 				} else if err := os.Rename(linkTmp, dst); err == nil {
+					// rename keeps the old name when dst already is this inode.
+					_ = os.Remove(linkTmp)
 					return nil
 				} else {
 					_ = os.Remove(linkTmp)

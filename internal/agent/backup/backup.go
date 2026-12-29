@@ -325,7 +325,7 @@ func (r *Runner) Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.Back
 	}
 	go func() {
 		_, err := s3.PutObject(ctx, req.GetTarget().GetBucket(), req.GetObjectKey(), pr, -1, minio.PutObjectOptions{
-			ContentType: contentType, PartSize: partSize, NumThreads: 4,
+			ContentType: contentType, PartSize: partSize,
 		})
 		_ = pr.CloseWithError(err) // unblock the writer if the upload stops early
 		upload <- err

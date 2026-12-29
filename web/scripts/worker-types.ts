@@ -8,25 +8,8 @@ import type { Plugin } from 'vite'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const require = createRequire(import.meta.url)
 
-// Unused Node-only modules that Workers never load; pruning them cuts ~700 KB raw from worker-types.json.
-const UNUSED_NODE_FILES = new Set([
-  'inspector.d.ts',
-  'inspector.generated.d.ts',
-  'inspector/promises.d.ts',
-  'test.d.ts',
-  'test/reporters.d.ts',
-  'quic.d.ts',
-  'repl.d.ts',
-  'dgram.d.ts',
-  'cluster.d.ts',
-  'wasi.d.ts',
-  'trace_events.d.ts',
-  'sea.d.ts',
-  'vfs.d.ts',
-  'ffi.d.ts',
-  'domain.d.ts',
-  'punycode.d.ts',
-])
+// Node modules that Bun, the Workers' runtime, does not provide.
+const UNUSED_NODE_FILES = new Set(['quic.d.ts', 'sea.d.ts', 'vfs.d.ts', 'ffi.d.ts'])
 
 // Compile declarations from the same sources shipped to Workers. Never execute SDK or tenant code.
 export function workerTypeFiles(): Record<string, string> {
@@ -43,10 +26,10 @@ export function workerTypeFiles(): Record<string, string> {
     }
   }
   const tsDir = dirname(require.resolve('typescript'))
-  // The editor compiles with es2023 + bun-types + undici-types (worker-language/service.ts).
-  // Excluding browser lib.dom*.d.ts (~2.3 MB), webworker, scripthost, and lib.*.full cuts
-  // bundle size and TS language-worker parse time dramatically while keeping full WinterCG APIs.
-  const unused = /^lib\.(dom(\..*)?|webworker(\..*)?|scripthost|.*\.full)\.d\.ts$/
+  // The editor compiles with es2023 + dom (worker-language/service.ts); bun-types alone lacks
+  // BodyInit, HeadersInit, RequestInfo, self and more. The Web Worker and Windows Script Host
+  // libraries are reachable only from the lib.*.full bundles it never loads.
+  const unused = /^lib\.(webworker(\..*)?|scripthost|.*\.full)\.d\.ts$/
   for (const name of readdirSync(tsDir)) {
     if (/^lib\..*\.d\.ts$/.test(name) && !unused.test(name)) {
       files[`/typescript/${name}`] = readFileSync(join(tsDir, name), 'utf8')
@@ -107,7 +90,7 @@ export function workerTypesPlugin(): Plugin {
       if (id === '\0berth:worker-language-types') return `export default ${JSON.stringify(workerTypeFiles())}`
       if (id !== '\0berth:worker-language-types-loader') return
       // Dev and tests inline the declarations. A build ships them as their own hashed asset so the
-      // Worker script holds only the compiler and fetches compact runtime types once an editor opens.
+      // Worker script holds only the compiler and fetches several MB of text once an editor opens.
       if (!build) return `export default async () => (await import('virtual:worker-language-types')).default`
       const ref = this.emitFile({ type: 'asset', name: 'worker-types.json', source: JSON.stringify(workerTypeFiles()) })
       return `export default async () => {

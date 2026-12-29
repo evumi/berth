@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -247,5 +248,69 @@ func TestGitHubFetchCacheTTLAndETag304(t *testing.T) {
 	s4, err := g.Fetch(ctx, "org_a", "https://github.com/evumi/tpl", "main", "")
 	if err != nil || s4.Commit != sha2 || s4.Files["package.json"] != `{"v":2}` {
 		t.Fatalf("updated sha fetch: %+v err=%v", s4, err)
+	}
+}
+
+// Without an ETag nothing confirms an expired commit, so it is asked for again.
+func TestExpiredBranchWithoutETagIsReadAgain(t *testing.T) {
+	var sha atomic.Value
+	sha.Store(strings.Repeat("a", 40))
+	archive := tarball(t, tarEntry{name: "tpl-x/package.json", body: `{}`})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/commits/") {
+			_, _ = w.Write([]byte(sha.Load().(string)))
+			return
+		}
+		_, _ = w.Write(archive)
+	}))
+	t.Cleanup(srv.Close)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	g := &GitHub{Client: srv.Client(), API: srv.URL, Now: func() time.Time { return now }}
+	fetch := func() string {
+		t.Helper()
+		s, err := g.Fetch(context.Background(), "org_a", "https://github.com/evumi/tpl", "main", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Commit
+	}
+	fetch()
+	want := strings.Repeat("b", 40)
+	sha.Store(want)
+	now = now.Add(githubFetchCacheTTL)
+	if got := fetch(); got != want {
+		t.Fatalf("commit after expiry = %s, want the branch's new one", got)
+	}
+}
+
+func TestSnapshotCacheStaysWithinItsByteBudget(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	g := &GitHub{}
+	size := func() (n int) {
+		for _, e := range g.snapCache {
+			for name, content := range e.files {
+				n += len(name) + len(content)
+			}
+		}
+		return n
+	}
+	big := map[string]string{"a.txt": strings.Repeat("x", 8<<20)}
+	key := func(i int) githubSnapKey { return githubSnapKey{sha: strconv.Itoa(i)} }
+	for i := range 10 {
+		now = now.Add(time.Second)
+		g.cacheSnapshot(key(i), big, now)
+		if size() > maxGitHubCacheBytes {
+			t.Fatalf("%d bytes cached after %d snapshots", size(), i+1)
+		}
+		if _, ok := g.snapCache[key(i)]; !ok {
+			t.Fatalf("snapshot %d was not cached", i)
+		}
+	}
+	if _, ok := g.snapCache[key(0)]; ok {
+		t.Fatal("the oldest snapshot outlived newer ones")
+	}
+	g.cacheSnapshot(key(99), map[string]string{"a": "b"}, now.Add(githubFetchCacheTTL))
+	if len(g.snapCache) != 1 {
+		t.Fatalf("%d snapshots kept, want only the unexpired one", len(g.snapCache))
 	}
 }

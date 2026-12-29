@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
 import random
 import socket
 import time
+import urllib.error
 import urllib.parse
-from typing import Any, BinaryIO, Iterator, Mapping, Optional, Sequence, Union
+import urllib.request
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from . import (
     BerthConfigError,
-    _ConnectionPool,
-    _STALE_CONN_ERRORS,
     _response_error,
     _retry_after,
-    _safe_close,
     _shared_ssl_context,
 )
 
@@ -66,70 +66,129 @@ def _retry_delay(attempt: int, base: float, retry_after_header: Optional[str]) -
     return delay * (0.5 + random.random() * 0.5)
 
 
-def _parse_origin(base_url: str) -> tuple[str, str, Optional[int], str]:
-    parsed = urllib.parse.urlsplit(base_url)
-    scheme = (parsed.scheme or "http").lower()
-    host = parsed.hostname or ""
-    port = parsed.port
-    path_prefix = parsed.path.rstrip("/")
-    return scheme, host, port, path_prefix
+def _origin(url: str) -> tuple[str, Optional[str], Optional[int]]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
 
 
-def _send_stream_body(
-    conn: http.client.HTTPConnection,
-    method: str,
-    target: str,
-    headers: dict[str, str],
-    body: Union[bytes, bytearray, memoryview, BinaryIO, None],
-    chunk_size: int = _STREAM_CHUNK_SIZE,
-) -> http.client.HTTPResponse:
-    """Send an HTTP request over conn, supporting bytes or BinaryIO (fixed-length or chunked)."""
-    if body is None or isinstance(body, (bytes, bytearray, memoryview)):
-        if body is not None:
-            headers.setdefault("Content-Length", str(len(body)))
-        conn.request(method, target, body=body, headers=headers)
-        return conn.getresponse()
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects as urllib does, but keeps the token on the origin it was issued for."""
 
-    # File-like BinaryIO: determine Content-Length if seekable, otherwise stream chunked.
-    content_length: Optional[int] = None
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def _remaining(stream: Any) -> Optional[tuple[int, int]]:
+    """Position and bytes left of a seekable stream, or None when it can only be read once."""
     try:
-        pos = body.tell()
-        body.seek(0, os.SEEK_END)
-        end = body.tell()
-        body.seek(pos, os.SEEK_SET)
-        content_length = max(0, end - pos)
-    except (AttributeError, OSError, ValueError):
-        content_length = None
-
-    conn.putrequest(method, target)
-    for k, v in headers.items():
-        conn.putheader(k, v)
-    if content_length is not None:
-        conn.putheader("Content-Length", str(content_length))
-        conn.endheaders()
-        while True:
-            chunk = body.read(chunk_size)
-            if not chunk:
-                break
-            conn.send(chunk)
-    else:
-        conn.putheader("Transfer-Encoding", "chunked")
-        conn.endheaders()
-        while True:
-            chunk = body.read(chunk_size)
-            if not chunk:
-                break
-            conn.send(f"{len(chunk):x}\r\n".encode("ascii"))
-            conn.send(chunk)
-            conn.send(b"\r\n")
-        conn.send(b"0\r\n\r\n")
-    return conn.getresponse()
+        pos = stream.tell()
+        end = stream.seek(0, os.SEEK_END)
+        stream.seek(pos, os.SEEK_SET)
+        return pos, max(0, end - pos)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
 
 
-class SandboxClient:
+def _chunks(stream: Any, size: int) -> Iterator[bytes]:
+    while True:
+        chunk = stream.read(size)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _read_chunks(resp: Any, size: int) -> Iterator[bytes]:
+    yield from _chunks(resp, size)
+    # Reading in pieces does not notice a connection that ended early on every Python version.
+    if resp.length:
+        raise http.client.IncompleteRead(b"", resp.length)
+
+
+class _Transport:
+    """Requests over urllib: proxies from the environment, redirects, one connection each.
+
+    Nothing is kept open between requests, so a client can be shared by threads and forked
+    processes, and a request is sent again only when its answer says it was not handled.
+    """
+
+    def __init__(self, timeout: float, max_retries: int, retry_base_delay: float) -> None:
+        self._timeout = float(timeout)
+        self._max_retries = max(0, int(max_retries))
+        self._retry_base = max(0.0, float(retry_base_delay))
+        self._opener: Optional[urllib.request.OpenerDirector] = None
+
+    def close(self) -> None:
+        """Kept for ``with``; no connection outlives its request."""
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @contextlib.contextmanager
+    def _open(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        data: Any = None,
+        timeout: Optional[float] = None,
+    ) -> Iterator[Any]:
+        """Yields a 2xx response. Failures, also while reading it, become BerthSandboxError."""
+        opener = self._opener
+        if opener is None:
+            https = urllib.request.HTTPSHandler(context=_shared_ssl_context())
+            opener = self._opener = urllib.request.build_opener(_RedirectHandler, https)
+        late = "request timed out" if timeout is None else f"request timed out after {timeout:g} s"
+        limit = {} if timeout is None else {"timeout": timeout}
+        try:
+            req = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+            with opener.open(req, **limit) as resp:
+                yield resp
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except (OSError, http.client.HTTPException):
+                body = b""
+            finally:
+                e.close()
+            header = e.headers.get("Retry-After") if e.headers else None
+            err = _wrap_error(_response_error(e.code, body, header))
+            err._retry_header = header  # type: ignore[attr-defined]
+            raise err from None
+        except (socket.timeout, TimeoutError) as e:
+            raise BerthSandboxError("timeout", late) from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                raise BerthSandboxError("timeout", late) from e
+            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
+        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
+            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+
+    def _with_retries(self, method: str, once: Callable[[], Any], *, replayable: bool = True) -> Any:
+        """Runs once, again after a 429, 502, 503 or 504 of an idempotent method. None when a
+        DELETE finds nothing after such an answer: the earlier one went through."""
+        attempts = 1 + (self._max_retries if replayable and method in _IDEMPOTENT_METHODS else 0)
+        maybe_done = False
+        for attempt in range(attempts):
+            try:
+                return once()
+            except BerthSandboxError as e:
+                if method == "DELETE" and maybe_done and e.status == 404:
+                    return None
+                if e.status not in _RETRYABLE_STATUSES or attempt + 1 >= attempts:
+                    raise
+                maybe_done = maybe_done or e.status != 429
+                delay = _retry_delay(attempt, self._retry_base, getattr(e, "_retry_header", None))
+            time.sleep(delay)
+        raise AssertionError("unreachable")
+
+
+class SandboxClient(_Transport):
     """HTTP client for Berth's org-scoped Isolated Sandboxes API.
 
-    Uses a thread-safe stdlib ``http.client`` LIFO keep-alive connection pool.
+    Uses only the Python standard library (``urllib.request``).
     """
 
     def __init__(
@@ -142,7 +201,6 @@ class SandboxClient:
         timeout: float = 90.0,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         retry_base_delay: float = _DEFAULT_RETRY_BASE,
-        max_idle_conns: int = 16,
     ) -> None:
         raw_url = base_url if base_url is not None else (os.environ.get("BERTH_PANEL") or os.environ.get("BERTH_URL") or "")
         raw_org = org_id if org_id is not None else os.environ.get("BERTH_ORG", "")
@@ -154,29 +212,15 @@ class SandboxClient:
         self._org_id = raw_org.strip()
         self._project_id = (project_id or "").strip()
         self._token = raw_token.strip()
-        self._timeout = float(timeout)
-        self._max_retries = max(0, int(max_retries))
-        self._retry_base = max(0.0, float(retry_base_delay))
-        scheme, host, port, path_prefix = _parse_origin(base) if base else ("http", "", None, "")
-        self._path_prefix = path_prefix
-        self._pool: Optional[_ConnectionPool] = (
-            _ConnectionPool(scheme, host, port, max_idle=max_idle_conns) if host else None
-        )
-
-    def close(self) -> None:
-        if self._pool is not None:
-            self._pool.close()
+        super().__init__(timeout, max_retries, retry_base_delay)
 
     def __enter__(self) -> "SandboxClient":
         return self
 
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
-
-    def _sandbox_path_prefix(self) -> str:
+    def _sandbox_prefix(self) -> str:
         if self._project_id:
-            return f"{self._path_prefix}/api/v1/orgs/{_seg(self._org_id)}/projects/{_seg(self._project_id)}/sandboxes"
-        return f"{self._path_prefix}/api/v1/orgs/{_seg(self._org_id)}/sandboxes"
+            return f"{self._base_url}/api/v1/orgs/{_seg(self._org_id)}/projects/{_seg(self._project_id)}/sandboxes"
+        return f"{self._base_url}/api/v1/orgs/{_seg(self._org_id)}/sandboxes"
 
     def _exec_timeout(self, timeout_ms: Optional[int], override: Optional[float] = None) -> float:
         if override is not None:
@@ -194,35 +238,6 @@ class SandboxClient:
         if self._project_id:
             raise BerthSandboxError("bad_request", f"{op} requires an org-scoped SandboxClient (omit project_id)")
 
-    def _send_pooled(
-        self,
-        method: str,
-        target: str,
-        headers: dict[str, str],
-        data: Optional[bytes],
-        timeout: float,
-    ) -> tuple[int, str, Optional[str], bytes]:
-        pool = self._pool
-        assert pool is not None
-        for stale_attempt in range(2):
-            conn, reused = pool.acquire(timeout)
-            keep = False
-            try:
-                resp = _send_stream_body(conn, method, target, dict(headers), data)
-                status = resp.status
-                content_type = resp.getheader("Content-Type") or ""
-                retry_after = resp.getheader("Retry-After")
-                raw = resp.read()
-                keep = not resp.will_close
-                return status, content_type, retry_after, raw
-            except _STALE_CONN_ERRORS:
-                if reused and stale_attempt == 0:
-                    continue
-                raise
-            finally:
-                pool.release(conn, keep)
-        raise OSError("exhausted keep-alive retry")
-
     def _request(
         self,
         method: str,
@@ -233,22 +248,21 @@ class SandboxClient:
         timeout: Optional[float] = None,
         expect_json: bool = True,
     ) -> tuple[Any, str]:
-        if not self._base_url or not self._org_id or not self._token or self._pool is None:
+        if not self._base_url or not self._org_id or not self._token:
             raise BerthSandboxError(
                 "missing_env",
                 "base_url, org_id, and token are required (or set BERTH_PANEL, BERTH_ORG, BERTH_TOKEN)",
             )
-        target = f"{self._sandbox_path_prefix()}{suffix}"
+        url = f"{self._sandbox_prefix()}{suffix}"
         if query:
             items = [(k, str(v)) for k, v in query.items() if v is not None and v != ""]
             if items:
-                target = f"{target}?{urllib.parse.urlencode(items)}"
+                url = f"{url}?{urllib.parse.urlencode(items)}"
 
         data: Optional[bytes] = None
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
-            "Connection": "keep-alive",
         }
         if body is not None:
             try:
@@ -258,29 +272,12 @@ class SandboxClient:
             headers["Content-Type"] = "application/json"
 
         effective_timeout = self._timeout if timeout is None else float(timeout)
-        can_retry = method in _IDEMPOTENT_METHODS
-        max_attempts = 1 + (self._max_retries if can_retry else 0)
 
-        status = 0
-        content_type = ""
-        raw = b""
-        for attempt in range(max_attempts):
-            try:
-                status, content_type, retry_after, raw = self._send_pooled(
-                    method, target, headers, data, effective_timeout
-                )
-            except (socket.timeout, TimeoutError) as e:
-                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-            except (OSError, http.client.HTTPException) as e:
-                raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+        def once() -> tuple[int, str, bytes]:
+            with self._open(method, url, headers, data, effective_timeout) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read()
 
-            if 200 <= status < 300:
-                break
-            if can_retry and status in _RETRYABLE_STATUSES and attempt + 1 < max_attempts:
-                time.sleep(_retry_delay(attempt, self._retry_base, retry_after))
-                continue
-            raise _wrap_error(_response_error(status, raw, retry_after))
-
+        status, content_type, raw = self._with_retries(method, once) or (204, "", b"")
         if status == 204 or not raw.strip():
             return None, content_type
         ct_lower = content_type.lower()
@@ -937,11 +934,10 @@ class SandboxClient:
         return "" if data is None else (data if isinstance(data, str) else json.dumps(data))
 
 
-class SandboxDataClient:
+class SandboxDataClient(_Transport):
     """Direct worker data-plane client using a per-sandbox bst_v1.* token (auto-fallback to panel).
 
-    Uses a thread-safe stdlib ``http.client`` LIFO keep-alive pool and supports streaming
-    ``BinaryIO`` uploads and chunked downloads.
+    Supports streaming ``BinaryIO`` uploads and chunked downloads.
     """
 
     def __init__(
@@ -952,31 +948,13 @@ class SandboxDataClient:
         timeout: float = 90.0,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         retry_base_delay: float = _DEFAULT_RETRY_BASE,
-        max_idle_conns: int = 16,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
         self._token = token.strip()
-        self._timeout = float(timeout)
-        self._max_retries = max(0, int(max_retries))
-        self._retry_base = max(0.0, float(retry_base_delay))
-        scheme, host, port, path_prefix = _parse_origin(self._base_url) if self._base_url else ("http", "", None, "")
-        self._scheme = scheme
-        self._host = host
-        self._port = port
-        self._path_prefix = path_prefix
-        self._pool: Optional[_ConnectionPool] = (
-            _ConnectionPool(scheme, host, port, max_idle=max_idle_conns) if host else None
-        )
-
-    def close(self) -> None:
-        if self._pool is not None:
-            self._pool.close()
+        super().__init__(timeout, max_retries, retry_base_delay)
 
     def __enter__(self) -> "SandboxDataClient":
         return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
 
     @classmethod
     def from_issued(cls, panel_base_url: str, issued: Mapping[str, Any], *, timeout: float = 90.0) -> "SandboxDataClient":
@@ -997,7 +975,7 @@ class SandboxDataClient:
         return self._base_url
 
     def _require_ready(self) -> None:
-        if not self._base_url or not self._token or self._pool is None:
+        if not self._base_url or not self._token:
             raise BerthSandboxError("missing_env", "base_url and token are required")
 
     def upload_file_stream(
@@ -1011,7 +989,6 @@ class SandboxDataClient:
         chunk_size: int = _STREAM_CHUNK_SIZE,
     ) -> dict[str, Any]:
         self._require_ready()
-        assert self._pool is not None
         clean_path = path.strip()
         if not clean_path:
             raise BerthSandboxError("bad_request", "path is required")
@@ -1020,73 +997,28 @@ class SandboxDataClient:
             params.append(("mode", mode))
         if archive_tar_gz:
             params.append(("format", "tar.gz"))
-        target = f"{self._path_prefix}/files/stream?{urllib.parse.urlencode(params)}"
+        url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/gzip" if archive_tar_gz else "application/octet-stream",
-            "Connection": "keep-alive",
         }
         effective_timeout = self._timeout if timeout is None else float(timeout)
 
-        # Determine if stream can be rewound for retry on stale socket or transient 429/5xx.
-        start_pos: Optional[int] = None
         is_bytes = isinstance(data, (bytes, bytearray, memoryview))
-        if not is_bytes:
-            try:
-                start_pos = data.tell()  # type: ignore[union-attr]
-            except (AttributeError, OSError):
-                start_pos = None
-        can_replay = is_bytes or start_pos is not None
-        max_attempts = 1 + (self._max_retries if can_replay else 0)
+        rest = None if is_bytes else _remaining(data)
+        size = memoryview(data).nbytes if is_bytes else rest[1] if rest else 0  # type: ignore[arg-type]
+        if is_bytes or rest is not None:
+            headers["Content-Length"] = str(size)  # otherwise urllib sends it chunked
 
-        for attempt in range(max_attempts):
-            if attempt > 0 and start_pos is not None:
-                data.seek(start_pos, os.SEEK_SET)  # type: ignore[union-attr]
-            try:
-                status, retry_after, raw = self._upload_once(target, headers, data, start_pos, effective_timeout, chunk_size)
-            except (socket.timeout, TimeoutError) as e:
-                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-            except (OSError, http.client.HTTPException) as e:
-                raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
-
-            if 200 <= status < 300:
-                if raw.strip():
-                    return json.loads(raw.decode("utf-8"))
-                return {"path": clean_path, "size": len(data) if is_bytes else 0}
-            if can_replay and status in _RETRYABLE_STATUSES and attempt + 1 < max_attempts:
-                time.sleep(_retry_delay(attempt, self._retry_base, retry_after))
-                continue
-            raise _wrap_error(_response_error(status, raw, retry_after))
-        raise BerthSandboxError("network", "upload failed")
-
-    def _upload_once(
-        self,
-        target: str,
-        headers: dict[str, str],
-        data: Union[bytes, bytearray, memoryview, BinaryIO],
-        start_pos: Optional[int],
-        timeout: float,
-        chunk_size: int,
-    ) -> tuple[int, Optional[str], bytes]:
-        assert self._pool is not None
-        is_bytes = isinstance(data, (bytes, bytearray, memoryview))
-        for stale_attempt in range(2):
-            if stale_attempt > 0 and start_pos is not None:
-                data.seek(start_pos, os.SEEK_SET)  # type: ignore[union-attr]
-            conn, reused = self._pool.acquire(timeout)
-            keep = False
-            try:
-                resp = _send_stream_body(conn, "PUT", target, dict(headers), data, chunk_size=chunk_size)
+        def once() -> dict[str, Any]:
+            if rest is not None:
+                data.seek(rest[0], os.SEEK_SET)  # type: ignore[union-attr]
+            body = data if is_bytes else _chunks(data, chunk_size)
+            with self._open("PUT", url, headers, body, effective_timeout) as resp:
                 raw = resp.read()
-                keep = not resp.will_close
-                return resp.status, resp.getheader("Retry-After"), raw
-            except _STALE_CONN_ERRORS:
-                if reused and stale_attempt == 0 and (is_bytes or start_pos is not None):
-                    continue
-                raise
-            finally:
-                self._pool.release(conn, keep)
-        raise OSError("exhausted keep-alive retry")
+            return json.loads(raw.decode("utf-8")) if raw.strip() else {"path": clean_path, "size": size}
+
+        return self._with_retries("PUT", once, replayable=is_bytes or rest is not None)
 
     def download_file_stream(
         self,
@@ -1103,98 +1035,27 @@ class SandboxDataClient:
         returns the total number of bytes written; otherwise returns the complete ``bytes``.
         """
         self._require_ready()
-        assert self._pool is not None
         clean_path = path.strip()
         if not clean_path:
             raise BerthSandboxError("bad_request", "path is required")
         params = [("path", clean_path)]
         if archive_tar_gz:
             params.append(("format", "tar.gz"))
-        target = f"{self._path_prefix}/files/stream?{urllib.parse.urlencode(params)}"
-        headers = {"Authorization": f"Bearer {self._token}", "Connection": "keep-alive"}
+        url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
+        headers = {"Authorization": f"Bearer {self._token}"}
         effective_timeout = self._timeout if timeout is None else float(timeout)
 
-        dest_start: Optional[int] = None
-        if dest is not None:
-            try:
-                dest_start = dest.tell()
-            except (AttributeError, OSError):
-                dest_start = None
-        can_retry = dest is None or dest_start is not None
-        max_attempts = 1 + (self._max_retries if can_retry else 0)
-
-        for attempt in range(max_attempts):
-            if attempt > 0 and dest is not None and dest_start is not None:
-                dest.seek(dest_start, os.SEEK_SET)
-                try:
-                    dest.truncate(dest_start)
-                except (AttributeError, OSError):
-                    pass
-            try:
-                status, retry_after, result = self._download_once(
-                    target, headers, effective_timeout, dest, dest_start, chunk_size
-                )
-            except (socket.timeout, TimeoutError) as e:
-                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-            except (OSError, http.client.HTTPException) as e:
-                raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
-
-            if 200 <= status < 300:
-                return result
-            err_body = result if isinstance(result, bytes) else b""
-            if can_retry and status in _RETRYABLE_STATUSES and attempt + 1 < max_attempts:
-                time.sleep(_retry_delay(attempt, self._retry_base, retry_after))
-                continue
-            raise _wrap_error(_response_error(status, err_body, retry_after))
-        raise BerthSandboxError("network", "download failed")
-
-    def _download_once(
-        self,
-        target: str,
-        headers: dict[str, str],
-        timeout: float,
-        dest: Optional[BinaryIO],
-        dest_start: Optional[int],
-        chunk_size: int,
-    ) -> tuple[int, Optional[str], Union[bytes, int]]:
-        assert self._pool is not None
-        for stale_attempt in range(2):
-            conn, reused = self._pool.acquire(timeout)
-            keep = False
-            try:
-                conn.request("GET", target, headers=headers)
-                resp = conn.getresponse()
-                retry_after = resp.getheader("Retry-After")
-                if not (200 <= resp.status < 300):
-                    err_body = resp.read()
-                    keep = not resp.will_close
-                    return resp.status, retry_after, err_body
+        def once() -> Union[bytes, int]:
+            with self._open("GET", url, headers, None, effective_timeout) as resp:
                 if dest is None:
-                    raw = resp.read()
-                    keep = not resp.will_close
-                    return resp.status, retry_after, raw
+                    return resp.read()
                 total = 0
-                while True:
-                    chunk = resp.read(chunk_size)
-                    if not chunk:
-                        break
+                for chunk in _read_chunks(resp, chunk_size):
                     dest.write(chunk)
                     total += len(chunk)
-                keep = not resp.will_close
-                return resp.status, retry_after, total
-            except _STALE_CONN_ERRORS:
-                if reused and stale_attempt == 0 and (dest is None or dest_start is not None):
-                    if dest is not None and dest_start is not None:
-                        dest.seek(dest_start, os.SEEK_SET)
-                        try:
-                            dest.truncate(dest_start)
-                        except (AttributeError, OSError):
-                            pass
-                    continue
-                raise
-            finally:
-                self._pool.release(conn, keep)
-        raise OSError("exhausted keep-alive retry")
+                return total
+
+        return self._with_retries("GET", once)
 
     def iter_download_file_stream(
         self,
@@ -1206,79 +1067,30 @@ class SandboxDataClient:
     ) -> Iterator[bytes]:
         """Yield raw chunks from the worker /files/stream download without buffering the full body."""
         self._require_ready()
-        assert self._pool is not None
         clean_path = path.strip()
         if not clean_path:
             raise BerthSandboxError("bad_request", "path is required")
         params = [("path", clean_path)]
         if archive_tar_gz:
             params.append(("format", "tar.gz"))
-        target = f"{self._path_prefix}/files/stream?{urllib.parse.urlencode(params)}"
-        headers = {"Authorization": f"Bearer {self._token}", "Connection": "keep-alive"}
+        url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
+        headers = {"Authorization": f"Bearer {self._token}"}
         effective_timeout = self._timeout if timeout is None else float(timeout)
 
-        conn: Optional[http.client.HTTPConnection] = None
-        keep = False
-        try:
-            for stale_attempt in range(2):
-                conn, reused = self._pool.acquire(effective_timeout)
-                try:
-                    conn.request("GET", target, headers=headers)
-                    resp = conn.getresponse()
-                    break
-                except _STALE_CONN_ERRORS:
-                    self._pool.release(conn, False)
-                    conn = None
-                    if reused and stale_attempt == 0:
-                        continue
-                    raise
-            assert conn is not None
-            if not (200 <= resp.status < 300):
-                body = resp.read()
-                retry_after = resp.getheader("Retry-After")
-                keep = not resp.will_close
-                raise _wrap_error(_response_error(resp.status, body, retry_after))
-            while True:
-                chunk = resp.read(chunk_size)
-                if not chunk:
-                    break
-                yield chunk
-            keep = not resp.will_close
-        except BerthSandboxError:
-            raise
-        except (socket.timeout, TimeoutError) as e:
-            raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-        except (OSError, http.client.HTTPException) as e:
-            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
-        finally:
-            if conn is not None:
-                self._pool.release(conn, keep)
+        with self._open("GET", url, headers, None, effective_timeout) as resp:
+            yield from _read_chunks(resp, chunk_size)
 
     def watch_files(self, path: str = "/home/user", *, debounce_ms: int = 100, timeout: Optional[float] = None):
         """Yield parsed WatchEvent dicts from the worker SSE /files/watch stream."""
         self._require_ready()
         clean_path = path.strip() or "/home/user"
         params = [("path", clean_path), ("debounce_ms", str(debounce_ms))]
-        target = f"{self._path_prefix}/files/watch?{urllib.parse.urlencode(params)}"
+        url = f"{self._base_url}/files/watch?{urllib.parse.urlencode(params)}"
         headers = {"Authorization": f"Bearer {self._token}", "Accept": "text/event-stream"}
         eff_timeout = float(timeout) if timeout is not None else None
-        if self._scheme == "https":
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                self._host, self._port, timeout=eff_timeout, context=_shared_ssl_context()
-            )
-        else:
-            conn = http.client.HTTPConnection(self._host, self._port, timeout=eff_timeout)
-        try:
-            conn.request("GET", target, headers=headers)
-            resp = conn.getresponse()
-            if not (200 <= resp.status < 300):
-                body = resp.read()
-                raise _wrap_error(_response_error(resp.status, body, resp.getheader("Retry-After")))
+        with self._open("GET", url, headers, None, eff_timeout) as resp:
             event_name = ""
-            while True:
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
+            for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     event_name = ""
@@ -1299,11 +1111,3 @@ class SandboxDataClient:
                         raise BerthSandboxError(code, msg)
                     if event_name in ("", "change"):
                         yield json.loads(payload)
-        except BerthSandboxError:
-            raise
-        except (socket.timeout, TimeoutError) as e:
-            raise BerthSandboxError("timeout", "watch stream timed out") from e
-        except (OSError, http.client.HTTPException) as e:
-            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
-        finally:
-            _safe_close(conn)

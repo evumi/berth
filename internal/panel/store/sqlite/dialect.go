@@ -3,9 +3,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +32,43 @@ import (
 type sqlConn struct {
 	*sql.DB
 	pg bool
+	// single marks SQLite's one-connection writer pool, and txOwner is the goroutine whose
+	// transaction holds that connection (0 when none does); see checkTx.
+	single  bool
+	txOwner atomic.Uint64
 }
+
+// errOuterStoreInTx reports a transaction callback that used the store it was called on instead
+// of the one passed to it.
+var errOuterStoreInTx = errors.New("store used inside its own transaction: use the store passed to the callback")
+
+// checkTx refuses a statement that could never run: the calling goroutine's own transaction holds
+// the only connection, so waiting for it would block every writer until the context ends.
+func (c *sqlConn) checkTx() error {
+	if owner := c.txOwner.Load(); owner != 0 && owner == goroutineID() {
+		return errOuterStoreInTx
+	}
+	return nil
+}
+
+// goroutineID reads the number from the "goroutine N [running]:" header. A context cannot tell
+// the transaction's own goroutine from others that share it, which may wait their turn.
+func goroutineID() uint64 {
+	var buf [64]byte
+	s := strings.TrimPrefix(string(buf[:runtime.Stack(buf[:], false)]), "goroutine ")
+	s, _, _ = strings.Cut(s, " ")
+	id, _ := strconv.ParseUint(s, 10, 64)
+	return id
+}
+
+// outerStoreRow is a pool that only fails, because database/sql offers no other way to build a
+// *sql.Row carrying an error.
+var outerStoreRow = sql.OpenDB(failConnector{})
+
+type failConnector struct{}
+
+func (failConnector) Connect(context.Context) (driver.Conn, error) { return nil, errOuterStoreInTx }
+func (failConnector) Driver() driver.Driver                        { return nil }
 
 // splitConn routes non-transactional read-only queries to the SQLite reader pool and all writes
 // (including INSERT/UPDATE/DELETE ... RETURNING) to the single-connection writer pool.
@@ -219,6 +257,9 @@ func (s *sqlStmt) QueryRowContext(ctx context.Context, args ...any) *sql.Row {
 }
 
 func (c *sqlConn) PrepareContext(ctx context.Context, q string) (*sqlStmt, error) {
+	if err := c.checkTx(); err != nil {
+		return nil, err
+	}
 	if c.pg {
 		q = rewritePG(q)
 	}
@@ -230,16 +271,25 @@ func (c *sqlConn) PrepareContext(ctx context.Context, q string) (*sqlStmt, error
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	if err := c.checkTx(); err != nil {
+		return nil, err
+	}
 	q, args = prepare(c.pg, q, args)
 	return c.DB.ExecContext(ctx, q, args...)
 }
 
 func (c *sqlConn) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if err := c.checkTx(); err != nil {
+		return nil, err
+	}
 	q, args = prepare(c.pg, q, args)
 	return c.DB.QueryContext(ctx, q, args...)
 }
 
 func (c *sqlConn) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	if c.checkTx() != nil {
+		return outerStoreRow.QueryRowContext(ctx, q)
+	}
 	q, args = prepare(c.pg, q, args)
 	return c.DB.QueryRowContext(ctx, q, args...)
 }
@@ -258,6 +308,9 @@ func (c *sqlConn) QueryRow(q string, args ...any) *sql.Row {
 }
 
 func (c *sqlConn) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sqlTx, error) {
+	if err := c.checkTx(); err != nil {
+		return nil, err
+	}
 	tx, err := c.DB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err

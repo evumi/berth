@@ -492,7 +492,7 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    (t as unknown as { unref?: () => void }).unref?.();
+    // Not unref'd: Node would exit in the middle of the request the caller awaits.
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -692,6 +692,7 @@ export class SandboxClient {
     const extSignal = reqOpts?.signal;
     const canRetry = SANDBOX_IDEMPOTENT_METHODS.has(method);
     const maxAttempts = 1 + (canRetry ? this.maxRetries : 0);
+    let maybeDone = false; // an earlier attempt may have gone through, only its answer was lost
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const ctrl = new AbortController();
@@ -735,8 +736,10 @@ export class SandboxClient {
         if (timer !== undefined) clearTimeout(timer);
         if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
       }
+      if (method === 'DELETE' && maybeDone && status === 404) return undefined as T;
       if (status < 200 || status > 299) {
         if (canRetry && SANDBOX_RETRYABLE_STATUSES.has(status) && attempt + 1 < maxAttempts) {
+          maybeDone ||= status !== 429;
           await sleepWithSignal(sandboxRetryDelayMs(attempt, this.retryBaseMs, retryAfter), extSignal);
           continue;
         }

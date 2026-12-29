@@ -51,8 +51,9 @@ type DB struct {
 	readDB *sqlConn
 	q      querier
 	inTx   bool
-	pg     bool // PostgreSQL instead of SQLite
-	spN    int  // savepoint counter within this transaction
+	pg     bool   // PostgreSQL instead of SQLite
+	path   string // SQLite database file; empty for in-memory databases and PostgreSQL
+	spN    int    // savepoint counter within this transaction
 }
 
 var _ store.Store = (*DB)(nil)
@@ -62,8 +63,10 @@ const (
 	connIdleTime = 5 * time.Minute
 )
 
+// readMaxConns is capped: each reader holds its own page cache, and a host with many cores does
+// not need one per core.
 func readMaxConns() int {
-	return max(4, runtime.NumCPU())
+	return min(max(4, runtime.NumCPU()), 8)
 }
 
 // isMemorySQLitePath reports whether path opens a per-connection in-memory or temporary SQLite
@@ -105,7 +108,7 @@ func Open(path string) (*DB, error) {
 	wdb.SetMaxIdleConns(1)
 	wdb.SetConnMaxIdleTime(connIdleTime)
 
-	writeConn := &sqlConn{DB: wdb}
+	writeConn := &sqlConn{DB: wdb, single: true}
 	d := &DB{db: writeConn, q: writeConn}
 	if err := d.migrate(context.Background()); err != nil {
 		_ = wdb.Close()
@@ -133,6 +136,7 @@ func Open(path string) (*DB, error) {
 		rdb.SetMaxIdleConns(rmax)
 		rdb.SetConnMaxIdleTime(connIdleTime)
 		readConn := &sqlConn{DB: rdb}
+		d.path = path
 		d.readDB = readConn
 		d.q = &splitConn{write: writeConn, read: readConn}
 	}
@@ -169,7 +173,15 @@ func (d *DB) atomicKey(ctx context.Context, lockKey int64, fn func(*DB) error) e
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
-	t := &DB{db: d.db, readDB: d.readDB, q: tx, inTx: true, pg: d.pg}
+	// A panic in fn must not keep the only writer connection. After Commit this does nothing.
+	defer func() { _ = tx.Rollback() }()
+	if d.db.single {
+		id := goroutineID()
+		d.db.txOwner.Store(id)
+		// The next transaction may already own the connection once this one has committed.
+		defer d.db.txOwner.CompareAndSwap(id, 0)
+	}
+	t := &DB{db: d.db, readDB: d.readDB, q: tx, inTx: true, pg: d.pg, path: d.path}
 	if d.pg {
 		// SQLite's IMMEDIATE transactions run one writer at a time, and the store's
 		// read-then-write sequences rely on it. Mirror that on PostgreSQL with a two-level

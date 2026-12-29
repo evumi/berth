@@ -192,7 +192,8 @@ Prefixes must start and end with `/`, cannot use `/_berth/`, and match longest-p
 ### CLI publishing and incremental patches
 
 ```bash
-# Create a site and publish a directory, archive, or single file (writes .berth/site.json)
+# Create a site and publish a directory, archive, or single file (writes .berth/site.json, and
+# .berth/site-hashes.json: a cache for incremental publishing that is safe to delete)
 berth publish ./dist --org org_example --project prj_example --name docs --spa --clean-urls
 
 # Reuse the saved binding and optimistic lock (progress on stderr, live URL on stdout)

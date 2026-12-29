@@ -530,11 +530,6 @@ func TestCrossTenant(t *testing.T) {
 		"ProjectLiveDeployments": func(t *testing.T) {
 			projectList(t, sb.ProjectLiveDeployments, a.project.ID, b.project.ID, noA)
 		},
-		"OrgLatestDeployments": func(t *testing.T) {
-			l, err := sb.OrgLatestDeployments(ctx)
-			must(t, err)
-			noA(t, l)
-		},
 		"OrgLiveDeployments": func(t *testing.T) {
 			l, err := sb.OrgLiveDeployments(ctx)
 			must(t, err)

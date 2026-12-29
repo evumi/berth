@@ -519,7 +519,6 @@ func (d Def) Prefix() string {
 	return Prefix(d.Env)
 }
 func (d Def) Base() string              { return d.Prefix() + "q:" + d.Name + ":" }
-func (d Def) WakeChannel() string       { return d.Base() + "wake" }
 func (d Def) DayKey(t time.Time) string { return d.Prefix() + "qday:" + t.UTC().Format("20060102") }
 
 // IsAlarms reports whether d is the environment's alarm queue.

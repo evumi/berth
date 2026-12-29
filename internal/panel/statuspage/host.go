@@ -3,6 +3,7 @@ package statuspage
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,21 +16,33 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-const hostCacheTTL = 15 * time.Second
+// hostCacheTTL is also how long another panel replica may keep a changed or removed custom
+// domain: invalidation reaches only this process.
+const hostCacheTTL = 5 * time.Second
 
 type customHostSnap struct {
-	domains map[string]struct{} // nil means unknown/uninitialized
-	pages   map[string]*store.StatusPage
+	domains map[string]struct{}
+	pages   map[string]*store.StatusPage // filled as hosts are asked for
 	exp     int64
 }
 
 type hostLookupCache struct {
 	snap atomic.Pointer[customHostSnap]
+	gen  atomic.Uint64 // counts invalidations
 	mu   sync.Mutex
 }
 
 func (c *hostLookupCache) invalidate() {
+	c.gen.Add(1)
 	c.snap.Store(nil)
+}
+
+// store publishes s unless an invalidation since gen was read may have made it stale.
+func (c *hostLookupCache) store(s *customHostSnap, gen uint64) {
+	c.snap.Store(s)
+	if c.gen.Load() != gen {
+		c.snap.CompareAndSwap(s, nil)
+	}
 }
 
 func isIPOrLocalhost(host string) bool {
@@ -43,74 +56,55 @@ func isIPOrLocalhost(host string) bool {
 }
 
 func (m *Manager) lookupCustomHost(ctx context.Context, host string) (*store.StatusPage, error) {
-	now := m.now().UnixNano()
-	if s := m.hostCache.snap.Load(); s != nil && now < s.exp {
-		if _, ok := s.domains[host]; !ok {
-			return nil, core.ErrNotFound
-		}
-		if p, ok := s.pages[host]; ok {
-			return p, nil
-		}
-	}
-	m.hostCache.mu.Lock()
-	if s := m.hostCache.snap.Load(); s != nil && now < s.exp {
-		_, hasDomain := s.domains[host]
-		p := s.pages[host]
-		m.hostCache.mu.Unlock()
-		if !hasDomain {
-			return nil, core.ErrNotFound
-		}
-		if p != nil {
-			return p, nil
-		}
-		// Known custom domain not yet hydrated in pages map.
-		p, err := m.cfg.Store.System().StatusPageByCustomDomain(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		m.hostCache.mu.Lock()
-		if cur := m.hostCache.snap.Load(); cur != nil && m.now().UnixNano() < cur.exp {
-			nextPages := make(map[string]*store.StatusPage, len(cur.pages)+1)
-			for k, v := range cur.pages {
-				nextPages[k] = v
-			}
-			nextPages[host] = p
-			m.hostCache.snap.Store(&customHostSnap{domains: cur.domains, pages: nextPages, exp: cur.exp})
-		}
-		m.hostCache.mu.Unlock()
-		return p, nil
-	}
-	ds, err := m.cfg.Store.System().StatusPageCustomDomains(ctx)
+	c := &m.hostCache
+	gen := c.gen.Load()
+	s, err := m.customHosts(ctx)
 	if err != nil {
-		m.hostCache.mu.Unlock()
 		return m.cfg.Store.System().StatusPageByCustomDomain(ctx, host)
 	}
-	domSet := make(map[string]struct{}, len(ds))
-	for _, d := range ds {
-		domSet[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))] = struct{}{}
-	}
-	snap := &customHostSnap{
-		domains: domSet,
-		pages:   map[string]*store.StatusPage{},
-		exp:     m.now().Add(hostCacheTTL).UnixNano(),
-	}
-	m.hostCache.snap.Store(snap)
-	_, ok := domSet[host]
-	m.hostCache.mu.Unlock()
-	if !ok {
+	if _, ok := s.domains[host]; !ok {
 		return nil, core.ErrNotFound
+	}
+	if p := s.pages[host]; p != nil {
+		return p, nil
 	}
 	p, err := m.cfg.Store.System().StatusPageByCustomDomain(ctx, host)
 	if err != nil {
 		return nil, err
 	}
-	m.hostCache.mu.Lock()
-	if cur := m.hostCache.snap.Load(); cur == snap {
-		nextPages := map[string]*store.StatusPage{host: p}
-		m.hostCache.snap.Store(&customHostSnap{domains: cur.domains, pages: nextPages, exp: cur.exp})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur := c.snap.Load(); cur != nil && c.gen.Load() == gen {
+		pages := maps.Clone(cur.pages)
+		pages[host] = p
+		c.store(&customHostSnap{domains: cur.domains, pages: pages, exp: cur.exp}, gen)
 	}
-	m.hostCache.mu.Unlock()
 	return p, nil
+}
+
+// customHosts returns the current snapshot, loading the domain list once it is due.
+func (m *Manager) customHosts(ctx context.Context) (*customHostSnap, error) {
+	c := &m.hostCache
+	if s := c.snap.Load(); s != nil && m.now().UnixNano() < s.exp {
+		return s, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := m.now()
+	if s := c.snap.Load(); s != nil && now.UnixNano() < s.exp {
+		return s, nil
+	}
+	gen := c.gen.Load()
+	ds, err := m.cfg.Store.System().StatusPageCustomDomains(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s := &customHostSnap{domains: make(map[string]struct{}, len(ds)), pages: map[string]*store.StatusPage{}, exp: now.Add(hostCacheTTL).UnixNano()}
+	for _, d := range ds {
+		s.domains[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))] = struct{}{}
+	}
+	c.store(s, gen)
+	return s, nil
 }
 
 // HostHandler resolves custom_domain requests to the bound public status page and refuses

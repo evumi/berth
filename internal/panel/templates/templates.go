@@ -26,9 +26,9 @@ import (
 	"strings"
 	"sync"
 	"testing/fstest"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
-	"golang.org/x/sync/errgroup"
 	"gopkg.in/yaml.v3"
 
 	"github.com/evumi/berth/internal/core"
@@ -1123,6 +1123,9 @@ func linkToPlanIndices(plan *compose.Plan, names []string) []int {
 	return idx
 }
 
+// bindTimeout bounds creating one bind's isolated databases, about 45 seconds per environment.
+const bindTimeout = 5 * time.Minute
+
 // pendingBind is one database-bind match (a plannedDB with Bind=existing, matched to one
 // plan.Services entry by LinkTo) that Install resolves before its write transaction starts.
 // prepared is set only for a postgres bind: Install provisions it (the slow, agent-calling
@@ -1194,49 +1197,39 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 	// which already exist. If a later prepare fails, roll back every one that already
 	// succeeded (they are never anything the transaction itself touches, so nothing else needs
 	// undoing) and fail before ever opening the transaction.
+	//
+	// A browser that disconnects must not interrupt a node half way through creating a database,
+	// nor stop the rollback: both would leave an orphaned database and role.
+	agentCtx := context.WithoutCancel(ctx)
 	var pending []pendingBind
-	pgBindIndices := make([]int, 0, len(planned))
+	rollbackBinds := func() {
+		rbCtx, cancel := context.WithTimeout(agentCtx, bindTimeout)
+		defer cancel()
+		for _, pb := range pending {
+			if pb.prepared != nil {
+				in.Databases.RollbackLinkExistingPostgres(rbCtx, in.Store, orgID, pb.prepared, by)
+			}
+		}
+	}
 	for i := range planned {
 		pd := &planned[i]
 		if pd.existing == nil {
 			continue
 		}
 		for _, idx := range linkToPlanIndices(plan, pd.spec.LinkTo) {
-			pending = append(pending, pendingBind{pd: pd, planIndex: idx})
+			pb := pendingBind{pd: pd, planIndex: idx}
 			if pd.existing.Source.DatabaseKind == "postgres" {
-				pgBindIndices = append(pgBindIndices, len(pending)-1)
-			}
-		}
-	}
-	if len(pgBindIndices) == 1 {
-		k := pgBindIndices[0]
-		p, perr := in.Databases.PrepareLinkExistingPostgres(ctx, in.Store, orgID, pending[k].pd.existing.ID, t.ID, pending[k].pd.spec.PoolMode)
-		if perr != nil {
-			return nil, perr
-		}
-		pending[k].prepared = p
-	} else if len(pgBindIndices) > 1 {
-		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(4)
-		for _, k := range pgBindIndices {
-			k := k
-			g.Go(func() error {
-				p, perr := in.Databases.PrepareLinkExistingPostgres(gctx, in.Store, orgID, pending[k].pd.existing.ID, t.ID, pending[k].pd.spec.PoolMode)
+				// One at a time: cancelling a sibling mid-way would leave its database and role behind.
+				bindCtx, cancel := context.WithTimeout(agentCtx, bindTimeout)
+				p, perr := in.Databases.PrepareLinkExistingPostgres(bindCtx, in.Store, orgID, pd.existing.ID, t.ID, pd.spec.PoolMode)
+				cancel()
 				if perr != nil {
-					return perr
+					rollbackBinds()
+					return nil, perr
 				}
-				pending[k].prepared = p
-				return nil
-			})
-		}
-		if perr := g.Wait(); perr != nil {
-			rbCtx := context.WithoutCancel(ctx)
-			for _, prev := range pending {
-				if prev.prepared != nil {
-					in.Databases.RollbackLinkExistingPostgres(rbCtx, in.Store, orgID, prev.prepared, by)
-				}
+				pb.prepared = p
 			}
-			return nil, perr
+			pending = append(pending, pb)
 		}
 	}
 	err = in.Store.Tx(ctx, func(tx store.Store) error {
@@ -1340,11 +1333,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		// The transaction rolled back, including every bind it just committed; a postgres
 		// bind's isolated database/role was provisioned before the transaction, though, and is
 		// now an orphan unless it is dropped again.
-		for _, pb := range pending {
-			if pb.prepared != nil {
-				in.Databases.RollbackLinkExistingPostgres(ctx, in.Store, orgID, pb.prepared, by)
-			}
-		}
+		rollbackBinds()
 		return nil, err
 	}
 	if len(res.Databases) > 0 || len(res.Bound) > 0 {

@@ -47,11 +47,12 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-// hiOutQueue / loOutQueue are the 2-tier priority send buffers in front of the single writer
-// goroutine: control/RPC/heartbeat frames always preempt log and OTel batches.
+// Send buffers in front of the single writer goroutine. Only heartbeats skip the line: they are
+// complete snapshots, while the panel relies on every other message arriving in the order it was
+// sent (a command's output before its result).
 const (
-	hiOutQueue = 256
-	loOutQueue = 256
+	beatQueue = 4
+	outQueue  = 256
 )
 
 const defaultOtelGRPCPort = 7303
@@ -106,21 +107,9 @@ type agent struct {
 }
 
 type session struct {
-	hiOut chan *agentpb.AgentMessage // Heartbeat, Result, Event, ExecOutput, SandboxExecOutput, WafEventsJson
-	loOut chan *agentpb.AgentMessage // Log, OtelBatch
+	beats chan *agentpb.AgentMessage // Heartbeat
+	out   chan *agentpb.AgentMessage // everything else, in order
 	done  chan struct{}
-}
-
-func isLowPriorityAgentMsg(m *agentpb.AgentMessage) bool {
-	if m == nil {
-		return false
-	}
-	switch m.GetMsg().(type) {
-	case *agentpb.AgentMessage_Log, *agentpb.AgentMessage_OtelBatch:
-		return true
-	default:
-		return false
-	}
 }
 
 // Run connects to the panel and serves commands until ctx is cancelled. It reconnects with
@@ -488,8 +477,10 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 				}
 				defer a.disp.ingress.close()
 			}
-			a.disp.valkey = &valkey.Runner{Docker: cli}
-			a.disp.browse = &dbbrowse.Runner{Docker: cli}
+			vk, browse := &valkey.Runner{Docker: cli}, &dbbrowse.Runner{Docker: cli}
+			defer vk.Close()
+			defer browse.Close()
+			a.disp.valkey, a.disp.browse = vk, browse
 			// Redact (optional): rt is the Runtime external_tls_rotate's new private key must
 			// be added to (its redaction set lives there, not in this standalone client); rt
 			// implements dbcontrol.Redactor through *docker.Runtime or the mesh wrapper.
@@ -811,8 +802,8 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 	}
 	a.log.Info("connected to panel", "panel", addr, "path", a.pathOf(addr), "containers", len(hello.GetContainers()))
 	s := &session{
-		hiOut: make(chan *agentpb.AgentMessage, hiOutQueue),
-		loOut: make(chan *agentpb.AgentMessage, loOutQueue),
+		beats: make(chan *agentpb.AgentMessage, beatQueue),
+		out:   make(chan *agentpb.AgentMessage, outQueue),
 		done:  make(chan struct{}),
 	}
 	r := &stream{addr: addr, sess: s, cancel: cancel, done: make(chan struct{}), acked: make(chan struct{})}
@@ -846,39 +837,27 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 		}
 		gcancel()
 	}()
-	// the only goroutine that calls st.Send after Hello; drains hiOut before loOut so
-	// log/OTel bursts never stall heartbeats or deploy RPC results.
+	// the only goroutine that calls st.Send after Hello; a waiting heartbeat goes first, so a
+	// burst of logs cannot make the node look dead
 	go func() {
 		defer wg.Done()
 		defer close(sent)
 		for {
+			var m *agentpb.AgentMessage
 			select {
-			case <-sctx.Done():
-				return
-			case m := <-s.hiOut:
-				if err := st.Send(m); err != nil {
-					errc <- fmt.Errorf("send: %w", err)
-					cancel()
-					return
-				}
-				continue
+			case m = <-s.beats:
 			default:
+				select {
+				case <-sctx.Done():
+					return
+				case m = <-s.beats:
+				case m = <-s.out:
+				}
 			}
-			select {
-			case <-sctx.Done():
+			if err := st.Send(m); err != nil {
+				errc <- fmt.Errorf("send: %w", err)
+				cancel()
 				return
-			case m := <-s.hiOut:
-				if err := st.Send(m); err != nil {
-					errc <- fmt.Errorf("send: %w", err)
-					cancel()
-					return
-				}
-			case m := <-s.loOut:
-				if err := st.Send(m); err != nil {
-					errc <- fmt.Errorf("send: %w", err)
-					cancel()
-					return
-				}
 			}
 		}
 	}()
@@ -1054,9 +1033,8 @@ func (a *agent) takeover(ctx context.Context, cur *stream, addr string) (*stream
 	return nil, nil, err
 }
 
-// send queues m on the current session's priority queue. It returns false (dropping m) when
-// there is no session or ctx ends; results stay in the idempotency cache, so the panel's retry
-// still gets them.
+// send queues m on the current session. It returns false (dropping m) when there is no session
+// or ctx ends; results stay in the idempotency cache, so the panel's retry still gets them.
 func (a *agent) send(ctx context.Context, m *agentpb.AgentMessage) bool {
 	a.sessMu.Lock()
 	s := a.sess
@@ -1064,12 +1042,8 @@ func (a *agent) send(ctx context.Context, m *agentpb.AgentMessage) bool {
 	if s == nil {
 		return false
 	}
-	q := s.hiOut
-	if isLowPriorityAgentMsg(m) && s.loOut != nil {
-		q = s.loOut
-	}
 	select {
-	case q <- m:
+	case s.out <- m:
 		return true
 	case <-s.done:
 		return false
@@ -1434,7 +1408,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			return
 		}
 		select {
-		case s.hiOut <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
+		case s.beats <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():
 			a.edge.requeueTrafficDeltas(trafficDeltas)
 			return

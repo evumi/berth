@@ -320,7 +320,6 @@ func (m *daemons) ensureModeWithCA(ctx context.Context, p pool, mode Mode, ca *r
 		caPEM = ca.caPEM
 	}
 
-	started := false
 	info, err := m.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	switch {
 	case cerrdefs.IsNotFound(err):
@@ -328,7 +327,6 @@ func (m *daemons) ensureModeWithCA(ctx context.Context, p pool, mode Mode, ca *r
 		if err := m.createWithCA(ctx, p, mode, sp, out, mirrorConfig, caPEM, mirrorHash); err != nil {
 			return nil, err
 		}
-		started = true
 	case err != nil:
 		return nil, fmt.Errorf("build: inspect buildkitd: %w", err)
 	default:
@@ -353,7 +351,6 @@ func (m *daemons) ensureModeWithCA(ctx context.Context, p pool, mode Mode, ca *r
 			if err := m.createWithCA(ctx, p, mode, sp, out, mirrorConfig, caPEM, mirrorHash); err != nil {
 				return nil, err
 			}
-			started = true
 		} else if ctr.State == nil || !ctr.State.Running {
 			out.Line("starting buildkitd for " + p.what())
 			// A previous copy/start attempt may have failed after creating the container.
@@ -363,11 +360,11 @@ func (m *daemons) ensureModeWithCA(ctx context.Context, p pool, mode Mode, ca *r
 			if _, err := m.docker.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
 				return nil, fmt.Errorf("build: start buildkitd: %w", err)
 			}
-			started = true
 		}
 	}
 
-	if sp.remountCG && started {
+	// Every time: an earlier build may have started the daemon and stopped before this finished.
+	if sp.remountCG {
 		if err := m.execSimple(ctx, name, []string{"mount", "-o", "remount,rw", "/sys/fs/cgroup"}); err != nil {
 			return nil, fmt.Errorf("build: prepare buildkitd cgroups: %w", err)
 		}

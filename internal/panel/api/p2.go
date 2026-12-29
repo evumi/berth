@@ -139,11 +139,9 @@ func dryRun(r *http.Request) bool {
 // ---------- compose ----------
 
 type composeReq struct {
-	ComposeYAML string            `json:"compose_yaml"`
-	RepoURL     string            `json:"repo_url"`
-	Branch      string            `json:"branch"`
-	Env         map[string]string `json:"env,omitempty"`
-	AutoDeploy  bool              `json:"auto_deploy,omitempty"`
+	ComposeYAML string `json:"compose_yaml"`
+	RepoURL     string `json:"repo_url"`
+	Branch      string `json:"branch"`
 }
 
 type importResult struct {
@@ -212,7 +210,7 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("branch", "invalid branch name"))
 		return
 	}
-	plan, err := compose.Parse(ctx, []byte(req.ComposeYAML), compose.Options{RepoURL: req.RepoURL, Branch: req.Branch, Env: req.Env})
+	plan, err := compose.Parse(ctx, []byte(req.ComposeYAML), compose.Options{RepoURL: req.RepoURL, Branch: req.Branch})
 	if err != nil {
 		s.writeError(w, r, p2Error(err))
 		return
@@ -254,42 +252,6 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 	for _, c := range created {
 		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "from": "compose"})
 	}
-	if req.AutoDeploy && s.d.Deploys != nil && len(created) > 0 {
-		if envs, err := os.Environments(ctx, p.ID); err == nil {
-			var prod *core.Environment
-			for i := range envs {
-				if envs[i].Kind == core.EnvProduction && !envs[i].CapabilityScope && envs[i].Status == core.EnvActive {
-					prod = &envs[i]
-					break
-				}
-			}
-			if prod != nil {
-				anyDomain := false
-				// Queue databases first, then application services so linked DBs start immediately.
-				for pass := range 2 {
-					for i := range created {
-						svc := &created[i]
-						isDB := svc.Source.Type == core.SourceDatabase
-						if (pass == 0 && !isDB) || (pass == 1 && isDB) {
-							continue
-						}
-						d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: prod.ID, Trigger: "compose", CreatedBy: s.user(r).ID}
-						if err := s.releaseGuard(r, os, d); err != nil {
-							continue
-						}
-						if made, err := s.ensureGeneratedDomain(ctx, os, svc, prod); err == nil && made {
-							anyDomain = true
-						}
-						_ = s.enqueue(r, os, d)
-					}
-				}
-				if anyDomain {
-					s.routesChanged(ctx)
-				}
-			}
-		}
-	}
-	s.emitOrgEvent(os.OrgID(), orgEvent{Kind: "service", ProjectID: p.ID})
 	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: created, PublicPorts: plan.AllocatedPublicPorts(), Warnings: plan.Warnings}))
 }
 

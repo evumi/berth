@@ -18,26 +18,66 @@ import (
 	"time"
 
 	"github.com/evumi/berth/cli/catalog"
+	linkids "github.com/evumi/berth/cli/internal/link"
 )
 
 type staticSiteState struct {
-	Org         string            `json:"org"`
-	Project     string            `json:"project"`
-	Service     string            `json:"service"`
-	Environment string            `json:"environment"`
-	URL         string            `json:"url"`
-	LastID      string            `json:"last_deployment_id"`
-	LastSHA     string            `json:"last_sha256"`
-	PendingID   string            `json:"pending_deployment_id,omitempty"`
-	Input       string            `json:"input,omitempty"`
-	FileHashes  map[string]string `json:"file_hashes,omitempty"`
+	Org         string `json:"org"`
+	Project     string `json:"project"`
+	Service     string `json:"service"`
+	Environment string `json:"environment"`
+	URL         string `json:"url"`
+	LastID      string `json:"last_deployment_id"`
+	LastSHA     string `json:"last_sha256"`
+	PendingID   string `json:"pending_deployment_id,omitempty"`
+	Input       string `json:"input,omitempty"`
 	nextHashes  map[string]string
 }
 
+// staticHashes are the files of one live deployment, for the next incremental publish. They
+// are a cache in their own file: site.json stays small enough for every CLI version.
+type staticHashes struct {
+	Deployment string            `json:"deployment_id"`
+	Files      map[string]string `json:"files"`
+}
+
 const (
-	stateName     = ".berth/site.json"
-	maxStateBytes = 4 << 20
+	stateName      = ".berth/site.json"
+	hashesName     = ".berth/site-hashes.json"
+	maxStateBytes  = 64 << 10
+	maxHashesBytes = 4 << 20
 )
+
+// readStaticHashes returns the file hashes of deployment, or nil when they are missing,
+// damaged or of another deployment. The next publish then uploads everything.
+func readStaticHashes(root *os.Root, deployment string) map[string]string {
+	fi, err := root.Lstat(hashesName)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxHashesBytes {
+		return nil
+	}
+	f, err := root.Open(hashesName)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if !sameStaticFile(f, fi) {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxHashesBytes))
+	var h staticHashes
+	if err != nil || json.Unmarshal(b, &h) != nil || h.Deployment != deployment {
+		return nil
+	}
+	return h.Files
+}
+
+func (h staticHashes) save(root *os.Root) error {
+	data, err := json.Marshal(h)
+	if err != nil || len(data) >= maxHashesBytes {
+		return err
+	}
+	return replaceBerthFile(root, hashesName, append(data, '\n'))
+}
 
 func readStaticState(root *os.Root) (staticSiteState, error) {
 	var state staticSiteState
@@ -81,11 +121,15 @@ func readStaticState(root *os.Root) (staticSiteState, error) {
 
 // Replace the binding atomically. It contains no credentials and is never part of a bundle.
 func (st staticSiteState) save(root *os.Root) error {
-	if err := root.Mkdir(".berth", 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
+		return err
+	}
+	return replaceBerthFile(root, stateName, append(data, '\n'))
+}
+
+func replaceBerthFile(root *os.Root, target string, data []byte) error {
+	if err := root.Mkdir(".berth", 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	name := ".berth/site-" + rand.Text()
@@ -94,11 +138,11 @@ func (st staticSiteState) save(root *os.Root) error {
 		return err
 	}
 	defer root.Remove(name)
-	_, err = f.Write(append(data, '\n'))
+	_, err = f.Write(data)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return root.Rename(name, stateName)
+	return root.Rename(name, target)
 }
 
 func siteName(input string) string {
@@ -180,7 +224,7 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		fmt.Fprintln(errOut, "Usage: berth publish [file-or-dir] [flags]\nPublishes a directory, .zip, .tar.gz or file. Reuses .berth/site.json on later runs.")
 		fs.PrintDefaults()
 	}
-	panel := fs.String("panel", envOrDefault("BERTH_PANEL", link.Panel), "Panel origin URL")
+	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	org := fs.String("org", os.Getenv("BERTH_ORG"), catalog.IDUsage("org"))
 	project := fs.String("project", os.Getenv("BERTH_PROJECT"), catalog.IDUsage("project"))
@@ -234,13 +278,7 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		return err
 	}
 	s.token = strings.TrimSpace(os.Getenv("BERTH_TOKEN"))
-	if *panel == "" {
-		*panel, err = s.defaultPanel(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	origin, err := normalizePanel(*panel)
+	origin, err := s.resolvePanel(ctx, *panel, &link, errOut)
 	if err != nil {
 		return err
 	}
@@ -249,17 +287,17 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 		return err
 	}
 	defer root.Close()
-	// Precedence: Flags > BERTH_* env > .berth/project.json > saved binding (.berth/site.json).
-	if *org == "" {
-		*org = link.Org
-	}
+	// Precedence: flags > BERTH_* env > saved binding (.berth/site.json) > .berth/project.json.
+	// The binding is this site; the link is only the directory's usual service.
 	if *org == "" {
 		*org = state.Org
 	}
 	if *org == "" {
+		*org = link.Org
+	}
+	if *org == "" {
 		return errors.New("--org is required (or set BERTH_ORG)")
 	}
-	sameLinkOrg := link.Org == "" || link.Org == *org
 	sameOrg := state.Org == *org
 	// An explicit create target takes precedence over both a saved binding
 	// and BERTH_SERVICE. A service ID and a new site name are ambiguous.
@@ -272,29 +310,27 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	if createSite {
 		*service = ""
 	}
-	if *project == "" {
-		if link.Project != "" && sameLinkOrg && (*service == "" || link.Service == "" || link.Service == *service) {
-			*project = link.Project
-		} else if sameOrg && (*service == "" || state.Service == *service) {
-			*project = state.Project
-		}
+	if *project == "" && sameOrg && (*service == "" || state.Service == *service) {
+		*project = state.Project
 	}
-	if !createSite && *service == "" {
-		if link.Service != "" && sameLinkOrg && (*project == "" || link.Project == "" || link.Project == *project) {
-			*service = link.Service
-		} else if sameOrg && *project == state.Project {
-			*service = state.Service
+	if !createSite && *service == "" && sameOrg && *project == state.Project {
+		*service = state.Service
+	}
+	linked := link.ids().Fill(linkids.IDs{Org: *org, Project: *project, Service: *service})
+	if state.Service == "" {
+		if *project == "" {
+			*project = linked.Project
+		}
+		if !createSite && *service == "" {
+			*service = linked.Service
 		}
 	}
 	sameService := sameOrg && *service != "" && state.Service == *service
 	if *env == "" {
-		linkEnvMatches := link.Environment != "" && sameLinkOrg &&
-			((*service != "" && ((link.Service != "" && *service == link.Service) || (link.Service == "" && link.Project != "" && *project == link.Project))) ||
-				(*service == "" && link.Project != "" && *project == link.Project))
-		if linkEnvMatches {
-			*env = link.Environment
-		} else if sameService {
+		if sameService {
 			*env = state.Environment
+		} else if !explicit["env"] {
+			*env = linked.Env
 		}
 	}
 	for key, value := range map[string]string{"org": *org, "project": *project, "service": *service, "env": *env} {
@@ -355,8 +391,8 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	// Automatic SHA-256 delta-patch fast path: when republishing a directory to an existing
 	// bound site with a confirmed LastID and cached file hashes, send a compact PATCH instead
 	// of re-archiving and uploading unchanged files.
-	if *service != "" && sameTarget && !*force && base != "" && base == state.LastID && len(state.FileHashes) > 0 {
-		plan, useDelta, deltaErr := buildStaticDeltaPlan(ctx, source, state.FileHashes)
+	if *service != "" && sameTarget && !*force && base != "" && base == state.LastID {
+		plan, useDelta, deltaErr := buildStaticDeltaPlan(ctx, source, readStaticHashes(root, base))
 		if deltaErr != nil {
 			return deltaErr
 		}
@@ -410,9 +446,13 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 					b = pb
 					nextHashes = plan.nextHashes
 					patched = true
-				} else if pe, ok := errors.AsType[*panelResponseError](perr); !ok || (pe.status != http.StatusNotFound && pe.status != http.StatusMethodNotAllowed &&
-					!(pe.status == http.StatusConflict && pending != "" && pending != base && pe.liveDeploymentID == pending)) {
-					return perr
+				} else if !patchUnsupported(perr) {
+					// Our own pending upload went live meanwhile: the full upload below moves
+					// to that base.
+					pe, ok := errors.AsType[*panelResponseError](perr)
+					if !ok || pe.status != http.StatusConflict || pending == "" || pending == base || pe.liveDeploymentID != pending {
+						return perr
+					}
 				}
 			}
 		}
@@ -494,10 +534,20 @@ func publishCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	}
 	state.Org, state.Project, state.Service, state.Environment = *org, *project, *service, *env
 	if !*force && state.LastID != base {
-		state.LastID, state.LastSHA, state.FileHashes = base, "", nil
+		state.LastID, state.LastSHA = base, ""
 	}
 	state.nextHashes = nextHashes
 	return state.finish(ctx, s, origin, h, root, b, *wait && !*noWait, *asJSON, out, errOut)
+}
+
+// patchUnsupported: an older panel, or a proxy in front of it, does not know the incremental
+// route. The full upload carries the same base deployment, so falling back stays guarded.
+func patchUnsupported(err error) bool {
+	switch responseStatus(err) {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	}
+	return false
 }
 
 func inferArtifactKind(path string) string {
@@ -589,9 +639,12 @@ func (state staticSiteState) finish(ctx context.Context, s store, origin string,
 	}
 	if dep.Status == "live" {
 		state.LastID, state.LastSHA, state.PendingID = dep.ID, dep.SHA, ""
-		state.FileHashes = state.nextHashes
 		if err := save(); err != nil {
 			return err
+		}
+		if root != nil && len(state.nextHashes) > 0 {
+			// Only a cache: without it the next publish uploads everything.
+			_ = staticHashes{Deployment: dep.ID, Files: state.nextHashes}.save(root)
 		}
 	}
 	if asJSON || !follow {

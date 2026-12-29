@@ -51,7 +51,6 @@ func TestApplySkipsUnchangedBerthYaml(t *testing.T) {
 func TestConfirmUsesSingleServiceEndpointAndBackoff(t *testing.T) {
 	var listCalls atomic.Int32
 	var singleCalls atomic.Int32
-	var ready atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/http/services" {
@@ -62,8 +61,8 @@ func TestConfirmUsesSingleServiceEndpointAndBackoff(t *testing.T) {
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/http/services/") {
 			name := strings.TrimPrefix(r.URL.Path, "/api/http/services/")
-			singleCalls.Add(1)
-			if !ready.Load() {
+			// Traefik loads the document between the first and the second question.
+			if singleCalls.Add(1) == 1 {
 				http.Error(w, "service not found: "+name, http.StatusNotFound)
 				return
 			}
@@ -75,38 +74,106 @@ func TestConfirmUsesSingleServiceEndpointAndBackoff(t *testing.T) {
 	defer srv.Close()
 
 	w := newWriter(t, srv.URL)
-	w.PollInterval = 250 * time.Millisecond
-	w.ConfirmTimeout = 2 * time.Second
+	// Only a second question asked well before PollInterval can confirm in time.
+	w.PollInterval = time.Minute
+	w.ConfirmTimeout = 10 * time.Second
 
-	go func() {
-		time.Sleep(40 * time.Millisecond)
-		ready.Store(true)
-	}()
-
-	start := time.Now()
 	res, warn, err := w.Apply(context.Background(), &agentpb.ApplyRoutes{
 		Version:        "1",
 		TraefikYaml:    []byte("http: {}\n"),
 		ExpectServices: []string{"berth-config-deadbeef"},
 	})
-	elapsed := time.Since(start)
 	if err != nil || warn != "" || !res.GetConfirmed() {
 		t.Fatalf("res=%+v warn=%q err=%v", res, warn, err)
 	}
 	if listCalls.Load() != 0 {
 		t.Fatalf("expected 0 listServices calls when single-service endpoint works, got %d", listCalls.Load())
 	}
-	if singleCalls.Load() < 2 {
-		t.Fatalf("expected >=2 single-service calls, got %d", singleCalls.Load())
-	}
-	// With 25ms initial backoff instead of 250ms fixed poll, a 40ms reload confirms well under 200ms.
-	if elapsed > 220*time.Millisecond {
-		t.Fatalf("confirm took %v; expected fast initial 25ms backoff", elapsed)
+	if n := singleCalls.Load(); n != 2 {
+		t.Fatalf("expected 2 single-service calls, got %d", n)
 	}
 	// Persistent default HTTP client reused across Apply calls.
 	c1 := w.httpClient()
 	c2 := w.httpClient()
 	if c1 == nil || c1 != c2 {
 		t.Fatal("expected persistent http.Client on Writer")
+	}
+}
+
+// configReplaced backdates berth.yaml and returns a check of whether an apply replaced it.
+func configReplaced(t *testing.T, w *Writer) func() bool {
+	t.Helper()
+	cfg := filepath.Join(w.Dir, configFile)
+	past := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(cfg, past, past); err != nil {
+		t.Fatal(err)
+	}
+	return func() bool {
+		st, err := os.Stat(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !st.ModTime().Equal(past)
+	}
+}
+
+// Traefik only watches berth.yaml. When a rotation fails between the certificate and its key,
+// the retry must still replace berth.yaml, even if both files are in place by then.
+func TestApplyReloadsAfterAFailureBetweenCertAndKey(t *testing.T) {
+	ft := newFakeTraefik(t)
+	ft.services.Store([]string{"svc-a@file"})
+	w := newWriter(t, ft.srv.URL)
+	apply := func(version, cert, key string) error {
+		_, _, err := w.Apply(context.Background(), &agentpb.ApplyRoutes{
+			Version: version, TraefikYaml: []byte("http: {}\n"), ExpectServices: []string{"svc-a"},
+			Certs: []*agentpb.CertFile{{Name: "c", CertPem: []byte(cert), KeyPem: []byte(key)}},
+		})
+		return err
+	}
+	if err := apply("1", "cert 1", "key 1"); err != nil {
+		t.Fatal(err)
+	}
+	replaced := configReplaced(t, w)
+
+	key := filepath.Join(w.Dir, certsDir, "c.key")
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(key, "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply("2", "cert 2", "key 2"); err == nil {
+		t.Fatal("the key could not be written, but the apply succeeded")
+	}
+	if err := os.RemoveAll(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte("key 2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply("2", "cert 2", "key 2"); err != nil {
+		t.Fatal(err)
+	}
+	if !replaced() {
+		t.Fatal("Traefik was never told about the new certificate")
+	}
+}
+
+// With nothing to expect there is no evidence that Traefik loaded the document, so the next
+// apply writes it again.
+func TestApplyWithoutExpectedServicesProvesNothing(t *testing.T) {
+	w := newWriter(t, newFakeTraefik(t).srv.URL)
+	for _, version := range []string{"1", "2"} {
+		var replaced func() bool
+		if version == "2" {
+			replaced = configReplaced(t, w)
+		}
+		res, warn, err := w.Apply(context.Background(), &agentpb.ApplyRoutes{Version: version, TraefikYaml: []byte("http: {}\n")})
+		if err != nil || warn != "" || !res.GetConfirmed() {
+			t.Fatalf("apply %s: res=%+v warn=%q err=%v", version, res, warn, err)
+		}
+		if replaced != nil && !replaced() {
+			t.Fatal("an unproven document was not written again")
+		}
 	}
 }

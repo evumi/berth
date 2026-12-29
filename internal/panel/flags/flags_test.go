@@ -310,3 +310,74 @@ func TestProjectServiceLifecycleAndPublicHandler(t *testing.T) {
 		t.Fatalf("stale CAS write got %v, want core.ErrConflict", err)
 	}
 }
+
+// readDuringTx reads the flags after a change is written but before it commits, as a request
+// served by another connection would.
+type readDuringTx struct {
+	store.Store
+	before func()
+}
+
+func (s readDuringTx) Tx(ctx context.Context, fn func(store.Store) error) error {
+	return s.Store.Tx(ctx, func(st store.Store) error {
+		if err := fn(st); err != nil {
+			return err
+		}
+		s.before()
+		return nil
+	})
+}
+
+func TestPlatformFlagChangeIsVisibleOnceCommitted(t *testing.T) {
+	ctx := context.Background()
+	db, org, _, _, _, _ := openFlagsTestDB(t)
+	const key = "experimental-storage-cluster"
+	svc := &PlatformService{Store: db}
+	old, err := svc.platformFlags(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The reader finds the cache empty and stores the rows it read before the commit.
+	svc.Store = readDuringTx{db, func() {
+		svc.cacheMu.Lock()
+		svc.cachedFlags, svc.cachedAt, svc.cachedValid = old, svc.now(), true
+		svc.cacheMu.Unlock()
+	}}
+	if _, err := svc.SetInternalAccess(ctx, key, true, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := svc.IsEnabled(ctx, org, true, key); err != nil || !ok {
+		t.Fatalf("flag still reads as before the change: %v %v", ok, err)
+	}
+}
+
+// afterRead changes the flags between a reader's query and its cache write.
+type afterRead struct {
+	store.Store
+	fn func()
+}
+
+type afterReadSystem struct {
+	store.SystemStore
+	fn func()
+}
+
+func (s afterRead) System() store.SystemStore { return afterReadSystem{s.Store.System(), s.fn} }
+
+func (s afterReadSystem) PlatformFeatureFlags(ctx context.Context) ([]store.PlatformFeatureFlag, error) {
+	fs, err := s.SystemStore.PlatformFeatureFlags(ctx)
+	s.fn()
+	return fs, err
+}
+
+func TestPlatformFlagsReadBeforeAChangeAreNotCached(t *testing.T) {
+	db, _, _, _, _, _ := openFlagsTestDB(t)
+	svc := &PlatformService{Store: db}
+	svc.Store = afterRead{db, svc.invalidatePlatformFlags}
+	if _, err := svc.platformFlags(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if svc.cachedValid {
+		t.Fatal("rows read before a change were cached after it")
+	}
+}

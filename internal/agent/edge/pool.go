@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -88,6 +89,7 @@ type backendRing struct {
 	backends     []*backend
 	slots        []*backend
 	rr           atomic.Uint64
+	fallback     atomic.Uint64 // turns taken over from an unavailable slot
 	lessBusyNext atomic.Uint64
 }
 
@@ -181,7 +183,7 @@ func (r *backendRing) pick(nowNS int64, skip map[*backend]bool, skipped []*backe
 		return r.lessBusyFast(nowNS, b, skip, skipped, failOpen)
 	}
 	// Fallback when the selected slot is unhealthy or skipped: select among surviving eligible
-	// backends proportionally by weight in O(len(backends)) with zero additional atomic writes.
+	// backends proportionally by weight in O(len(backends)).
 	totalWeight := 0
 	for _, cand := range r.backends {
 		if !isSkippedBackend(cand, skip, skipped) && cand.eligible(nowNS, failOpen) {
@@ -191,7 +193,11 @@ func (r *backendRing) pick(nowNS int64, skip map[*backend]bool, skipped []*backe
 	if totalWeight == 0 {
 		return nil
 	}
-	target := int(pos % uint64(totalWeight))
+	// These turns have a counter of their own: pos only takes the values of the unavailable slots
+	// here, and reusing it sent some survivors more than their share. Multiplying by 2^64/phi
+	// spreads consecutive turns evenly over the weights, so no survivor gets them in a run.
+	hi, _ := bits.Mul64((r.fallback.Add(1)-1)*0x9E3779B97F4A7C15, uint64(totalWeight))
+	target := int(hi)
 	acc := 0
 	var picked *backend
 	for _, cand := range r.backends {

@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/health"
@@ -29,17 +31,13 @@ const (
 // errNotInstance: the SSRF guard refused the backend address.
 var errNotInstance = errors.New("backend_addr is not the address of a running instance on this node")
 
-type invokeVerifyKey struct{}
-
-// invokeTarget caches a verified running container's secrets, base redactor, and keep-alive
-// HTTP transport keyed by backendAddr so repeated InvokeHTTP / InvokeWorkerHTTP calls avoid
-// repeated ListManaged + ContainerSecrets + DFA compile + TCP handshake overhead.
+// invokeTarget caches what a container's responses are redacted with, by backend address, so
+// repeated invocations skip the engine's inspect and the redactor's compilation. It never
+// vouches for the address: every connection checks its owner again.
 type invokeTarget struct {
 	containerID  string
-	backendAddr  string
 	secrets      []string
 	baseRedactor *redact.Redactor
-	transport    *http.Transport
 	verifiedAt   time.Time
 }
 
@@ -47,62 +45,37 @@ func (d *dispatcher) invalidateInvoke(containerID string) {
 	if d == nil || containerID == "" {
 		return
 	}
-	var closed []*http.Transport
 	d.invokeMu.Lock()
+	defer d.invokeMu.Unlock()
 	for addr, t := range d.invokeByAddr {
 		if t.containerID == containerID {
 			delete(d.invokeByAddr, addr)
-			if t.transport != nil {
-				closed = append(closed, t.transport)
-			}
 		}
 	}
-	d.invokeMu.Unlock()
-	for _, tr := range closed {
-		tr.CloseIdleConnections()
-	}
 }
 
-func (d *dispatcher) evictInvokeAddr(addr, containerID string) {
-	if d == nil || addr == "" {
-		return
-	}
-	var tr *http.Transport
+func (d *dispatcher) cachedInvokeTarget(addr, expectedCID string) *invokeTarget {
 	d.invokeMu.Lock()
-	if cur := d.invokeByAddr[addr]; cur != nil && (containerID == "" || cur.containerID == containerID) {
-		delete(d.invokeByAddr, addr)
-		tr = cur.transport
+	defer d.invokeMu.Unlock()
+	t := d.invokeByAddr[addr]
+	if t == nil || time.Since(t.verifiedAt) >= invokeCacheTTL || (expectedCID != "" && t.containerID != expectedCID) {
+		return nil
 	}
-	d.invokeMu.Unlock()
-	if tr != nil {
-		tr.CloseIdleConnections()
-	}
+	return t
 }
 
-func newInvokeTransport() *http.Transport {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return &http.Transport{
-		Proxy: nil, // never through HTTP(S)_PROXY: the target is a local backend
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			// Re-check after TCP establishment and before net/http writes any request bytes:
-			// a released host port may have been assigned to another tenant since the first lookup.
-			if verify, _ := ctx.Value(invokeVerifyKey{}).(func(context.Context) error); verify != nil {
-				if err := verify(ctx); err != nil {
-					_ = conn.Close()
-					return nil, err
-				}
-			}
-			return conn, nil
-		},
-		MaxIdleConns:           16,
-		MaxIdleConnsPerHost:    16,
-		IdleConnTimeout:        30 * time.Second,
-		MaxResponseHeaderBytes: 64 << 10,
+func (d *dispatcher) storeInvokeTarget(addr string, t *invokeTarget) {
+	d.invokeMu.Lock()
+	defer d.invokeMu.Unlock()
+	if d.invokeByAddr == nil {
+		d.invokeByAddr = map[string]*invokeTarget{}
 	}
+	for a, old := range d.invokeByAddr { // a missed stop event must not keep secrets around
+		if time.Since(old.verifiedAt) >= invokeCacheTTL {
+			delete(d.invokeByAddr, a)
+		}
+	}
+	d.invokeByAddr[addr] = t
 }
 
 // invokeHTTP is InvokeHTTP. The only reachable targets are the published backend addresses of
@@ -116,125 +89,79 @@ func (d *dispatcher) invokeHTTP(ctx context.Context, req *agentpb.InvokeHTTP) *a
 			vals = append(vals, v)
 		}
 	}
-	reqRed := func() *redact.Redactor {
-		if len(vals) == 0 {
-			return nil
-		}
-		return redact.New(vals)
-	}
 	if err := validateInvoke(req); err != nil {
-		return fail(err, reqRed())
+		return fail(err, redact.New(vals))
 	}
+	if t := d.cachedInvokeTarget(req.GetBackendAddr(), req.GetExpectedContainerId()); t != nil {
+		if result, owned := d.invokeOn(ctx, req, t, vals); owned {
+			return result
+		}
+		// The address changed hands since the last call and nothing was sent: look it up afresh.
+		d.invalidateInvoke(t.containerID)
+	}
+	t, refused := d.lookupInvokeTarget(ctx, req, vals)
+	if refused != nil {
+		return refused
+	}
+	result, _ := d.invokeOn(ctx, req, t, vals)
+	return result
+}
 
-	addr := req.GetBackendAddr()
-	expectedCID := req.GetExpectedContainerId()
-	now := time.Now()
-
-	var target *invokeTarget
-	d.invokeMu.Lock()
-	if cur := d.invokeByAddr[addr]; cur != nil && now.Sub(cur.verifiedAt) < invokeCacheTTL {
-		if expectedCID == "" || cur.containerID == expectedCID {
-			target = cur
+func (d *dispatcher) lookupInvokeTarget(ctx context.Context, req *agentpb.InvokeHTTP, vals []string) (*invokeTarget, *agentpb.CommandResult) {
+	containers, err := d.rt.ListManaged(ctx)
+	if err != nil {
+		return nil, fail(err, redact.New(vals))
+	}
+	t := &invokeTarget{verifiedAt: time.Now()}
+	for _, c := range containers {
+		if invokeTargetMatches(c, req.GetBackendAddr(), req.GetExpectedContainerId()) {
+			t.containerID = c.GetContainerId()
+			break
 		}
 	}
-	d.invokeMu.Unlock()
-
-	if target == nil {
-		containers, err := d.rt.ListManaged(ctx)
+	if t.containerID == "" {
+		return nil, &agentpb.CommandResult{Error: errNotInstance.Error()}
+	}
+	if cs, okCS := d.rt.(health.ContainerSecrets); okCS {
+		v, err := cs.ContainerSecrets(ctx, t.containerID)
 		if err != nil {
-			return fail(err, reqRed())
-		}
-		cid := ""
-		for _, c := range containers {
-			if invokeTargetMatches(c, req) {
-				cid = c.GetContainerId()
-				break
+			if req.GetExpectedContainerId() != "" {
+				return nil, &agentpb.CommandResult{Error: "cannot load worker response redaction context"}
 			}
+			return t, nil // not cached: the next call tries to load them again
 		}
-		if cid == "" {
-			d.evictInvokeAddr(addr, "")
-			return &agentpb.CommandResult{Error: errNotInstance.Error()}
-		}
-		var containerSecrets []string
-		if cs, okCS := d.rt.(health.ContainerSecrets); okCS {
-			if v, err := cs.ContainerSecrets(ctx, cid); err == nil {
-				containerSecrets = v
-			} else if expectedCID != "" {
-				return &agentpb.CommandResult{Error: "cannot load worker response redaction context"}
-			}
-		}
-		var baseRed *redact.Redactor
-		if len(containerSecrets) > 0 {
-			baseRed = redact.New(containerSecrets)
-		}
-		fresh := &invokeTarget{
-			containerID:  cid,
-			backendAddr:  addr,
-			secrets:      containerSecrets,
-			baseRedactor: baseRed,
-			verifiedAt:   now,
-		}
-		var oldTr *http.Transport
-		d.invokeMu.Lock()
-		if d.invokeByAddr == nil {
-			d.invokeByAddr = map[string]*invokeTarget{}
-		}
-		if prev := d.invokeByAddr[addr]; prev != nil {
-			if prev.containerID == cid && prev.transport != nil {
-				fresh.transport = prev.transport
-			} else if prev.transport != nil {
-				oldTr = prev.transport
-			}
-		}
-		if fresh.transport == nil {
-			fresh.transport = newInvokeTransport()
-		}
-		d.invokeByAddr[addr] = fresh
-		d.invokeMu.Unlock()
-		if oldTr != nil {
-			oldTr.CloseIdleConnections()
-		}
-		target = fresh
+		t.secrets, t.baseRedactor = v, redact.New(v)
 	}
+	d.storeInvokeTarget(req.GetBackendAddr(), t)
+	return t, nil
+}
 
-	var red *redact.Redactor
-	if len(vals) == 0 {
-		red = target.baseRedactor
-	} else if len(target.secrets) == 0 {
-		red = redact.New(vals)
-	} else {
-		merged := make([]string, 0, len(vals)+len(target.secrets))
-		merged = append(merged, vals...)
-		merged = append(merged, target.secrets...)
-		red = redact.New(merged)
+// invokeOn sends the request to t's container. owned is false when the address no longer
+// belongs to it; nothing was sent then.
+func (d *dispatcher) invokeOn(ctx context.Context, req *agentpb.InvokeHTTP, t *invokeTarget, vals []string) (_ *agentpb.CommandResult, owned bool) {
+	red := t.baseRedactor
+	if len(vals) > 0 {
+		red = redact.New(append(slices.Clone(vals), t.secrets...))
 	}
-
-	var verify func(context.Context) error
-	if expectedCID != "" {
-		verify = func(ctx context.Context) error {
-			current, err := d.rt.ListManaged(ctx)
-			if err != nil {
-				return errNotInstance
-			}
+	var lost atomic.Bool
+	result := doInvoke(ctx, req, red, func(ctx context.Context) error {
+		current, err := d.rt.ListManaged(ctx)
+		if err == nil {
 			for _, c := range current {
-				if invokeTargetMatches(c, req) {
+				if invokeTargetMatches(c, req.GetBackendAddr(), t.containerID) {
 					return nil
 				}
 			}
-			return errNotInstance
+			lost.Store(true)
 		}
-	}
-
-	result, hadTransportErr := doInvokeWithTransport(ctx, req, red, target.transport, verify)
-	if hadTransportErr {
-		d.evictInvokeAddr(addr, target.containerID)
-	}
-	result.ContainerId = target.containerID
-	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_InvokeHttp{InvokeHttp: result}}
+		return errNotInstance
+	})
+	result.ContainerId = t.containerID
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_InvokeHttp{InvokeHttp: result}}, !lost.Load()
 }
 
-func invokeTargetMatches(c *agentpb.RunningContainer, req *agentpb.InvokeHTTP) bool {
-	return c.GetBackendAddr() != "" && c.GetBackendAddr() == req.GetBackendAddr() && c.GetState() == "running" && (req.GetExpectedContainerId() == "" || c.GetContainerId() == req.GetExpectedContainerId())
+func invokeTargetMatches(c *agentpb.RunningContainer, addr, containerID string) bool {
+	return c.GetBackendAddr() != "" && c.GetBackendAddr() == addr && c.GetState() == "running" && (containerID == "" || c.GetContainerId() == containerID)
 }
 
 func validateInvoke(req *agentpb.InvokeHTTP) error {
@@ -273,24 +200,35 @@ func validateInvoke(req *agentpb.InvokeHTTP) error {
 }
 
 func doInvoke(ctx context.Context, req *agentpb.InvokeHTTP, red *redact.Redactor, verify func(context.Context) error) *agentpb.InvokeHTTPResult {
-	tr := newInvokeTransport()
-	defer tr.CloseIdleConnections()
-	res, _ := doInvokeWithTransport(ctx, req, red, tr, verify)
-	return res
-}
-
-func doInvokeWithTransport(ctx context.Context, req *agentpb.InvokeHTTP, red *redact.Redactor, tr *http.Transport, verify func(context.Context) error) (*agentpb.InvokeHTTPResult, bool) {
 	timeout := time.Duration(req.GetTimeoutMs()) * time.Millisecond
 	if timeout <= 0 {
 		timeout = invokeDefaultTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if verify != nil {
-		ctx = context.WithValue(ctx, invokeVerifyKey{}, verify)
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// Re-check after TCP establishment and before net/http writes any request bytes:
+		// a released host port may have been assigned to another tenant since the first lookup.
+		if err := verify(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
 	}
 	cl := &http.Client{
-		Transport:     tr,
+		Transport: &http.Transport{
+			Proxy:       nil, // never through HTTP(S)_PROXY: the target is a local backend
+			DialContext: dial,
+			// A kept connection the app is closing fails a POST, and net/http silently sends a
+			// GET again: a cron job (often a GET) must run once.
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 64 << 10,
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	start := time.Now()
@@ -302,7 +240,7 @@ func doInvokeWithTransport(ctx context.Context, req *agentpb.InvokeHTTP, red *re
 	hr, err := http.NewRequestWithContext(ctx, req.GetMethod(), "http://"+req.GetBackendAddr()+req.GetPath(), body)
 	if err != nil {
 		res.Error = red.String(err.Error())
-		return res, false
+		return res
 	}
 	for k, v := range req.GetHeaders() {
 		hr.Header.Set(k, v)
@@ -318,7 +256,7 @@ func doInvokeWithTransport(ctx context.Context, req *agentpb.InvokeHTTP, red *re
 		} else {
 			res.Error = red.String(err.Error())
 		}
-		return res, true
+		return res
 	}
 	defer resp.Body.Close()
 	// Read past the snippet by the longest secret, redact, then cut: a secret that straddles
@@ -350,7 +288,7 @@ func doInvokeWithTransport(ctx context.Context, req *agentpb.InvokeHTTP, red *re
 		snip = snip[:invokeSnippet]
 	}
 	res.BodySnippet = snip
-	return res, false
+	return res
 }
 
 // secretHeader: header values the agent redacts from the result. Only credentials: redacting

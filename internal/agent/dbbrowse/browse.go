@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,11 +87,64 @@ type Runner struct {
 	poolMu    sync.Mutex
 	pgPool    map[pgPoolKey][]pooledPGConn
 	mysqlPool map[pgPoolKey]*pooledMySQL
+	sweeper   *time.Timer // runs while a pool holds something
+	closed    bool
+	idleTTL   time.Duration // replaces readPoolIdleTTL in tests
 }
 
-// Close releases all idle pooled read connections held by the runner.
+func (r *Runner) ttl() time.Duration {
+	if r.idleTTL > 0 {
+		return r.idleTTL
+	}
+	return readPoolIdleTTL
+}
+
+// sweep closes what nobody used for the TTL: idle sessions count against the tenant database's
+// connection limit.
+func (r *Runner) sweep() {
+	now := time.Now()
+	r.poolMu.Lock()
+	defer r.poolMu.Unlock()
+	r.sweeper = nil
+	for key, list := range r.pgPool {
+		if list = r.dropIdleLocked(list, now); len(list) == 0 {
+			delete(r.pgPool, key)
+		} else {
+			r.pgPool[key] = list
+		}
+	}
+	for key, entry := range r.mysqlPool {
+		if now.Sub(entry.lastUsed) > r.ttl() {
+			delete(r.mysqlPool, key)
+			_ = entry.db.Close()
+		}
+	}
+	r.scheduleSweepLocked()
+}
+
+func (r *Runner) scheduleSweepLocked() {
+	if r.sweeper == nil && !r.closed && len(r.pgPool)+len(r.mysqlPool) > 0 {
+		r.sweeper = time.AfterFunc(r.ttl()/2, r.sweep)
+	}
+}
+
+func (r *Runner) dropIdleLocked(list []pooledPGConn, now time.Time) []pooledPGConn {
+	return slices.DeleteFunc(list, func(p pooledPGConn) bool {
+		idle := now.Sub(p.lastUsed) > r.ttl()
+		if idle {
+			closePGConn(p.conn)
+		}
+		return idle
+	})
+}
+
+// Close releases the pooled read connections; a connection in use is closed when it is done.
 func (r *Runner) Close() {
 	r.poolMu.Lock()
+	r.closed = true
+	if r.sweeper != nil {
+		r.sweeper.Stop()
+	}
 	pgs := r.pgPool
 	r.pgPool = nil
 	mys := r.mysqlPool
@@ -257,7 +311,7 @@ func (r *Runner) takePGReadConn(ctx context.Context, key pgPoolKey) (*pgconn.PgC
 	for len(list) > 0 {
 		last := list[len(list)-1]
 		list = list[:len(list)-1]
-		if now.Sub(last.lastUsed) > readPoolIdleTTL {
+		if now.Sub(last.lastUsed) > r.ttl() {
 			closePGConn(last.conn)
 			continue
 		}
@@ -276,48 +330,18 @@ func (r *Runner) takePGReadConn(ctx context.Context, key pgPoolKey) (*pgconn.PgC
 func (r *Runner) putPGReadConn(key pgPoolKey, conn *pgconn.PgConn, wire *queryConn) {
 	now := time.Now()
 	r.poolMu.Lock()
-	if r.pgPool == nil {
-		r.pgPool = make(map[pgPoolKey][]pooledPGConn)
-	}
-	list := r.pgPool[key]
-	kept := list[:0]
-	for _, p := range list {
-		if now.Sub(p.lastUsed) > readPoolIdleTTL {
-			closePGConn(p.conn)
-			continue
+	list := r.dropIdleLocked(r.pgPool[key], now)
+	keep := !r.closed && len(list) < readPoolMaxIdle
+	if keep {
+		if r.pgPool == nil {
+			r.pgPool = make(map[pgPoolKey][]pooledPGConn)
 		}
-		kept = append(kept, p)
-	}
-	var drop *pgconn.PgConn
-	if len(kept) >= readPoolMaxIdle {
-		drop = conn
-	} else {
-		kept = append(kept, pooledPGConn{conn: conn, wire: wire, lastUsed: now})
-	}
-	r.pgPool[key] = kept
-	if len(r.pgPool) > 32 {
-		for k, bucket := range r.pgPool {
-			if k == key {
-				continue
-			}
-			alive := bucket[:0]
-			for _, p := range bucket {
-				if now.Sub(p.lastUsed) > readPoolIdleTTL {
-					closePGConn(p.conn)
-					continue
-				}
-				alive = append(alive, p)
-			}
-			if len(alive) == 0 {
-				delete(r.pgPool, k)
-			} else {
-				r.pgPool[k] = alive
-			}
-		}
+		r.pgPool[key] = append(list, pooledPGConn{conn: conn, wire: wire, lastUsed: now})
+		r.scheduleSweepLocked()
 	}
 	r.poolMu.Unlock()
-	if drop != nil {
-		closePGConn(drop)
+	if !keep {
+		closePGConn(conn)
 	}
 }
 
@@ -328,20 +352,19 @@ func (r *Runner) getMySQLReadPool(addr string, env map[string]string) (*sql.DB, 
 	key := pgPoolKey{addr: addr, user: user, db: dbName, pwHash: sha256.Sum256([]byte(pw))}
 	now := time.Now()
 
+	// Held to the end (nothing below does I/O), so concurrent first uses share one pool.
 	r.poolMu.Lock()
+	defer r.poolMu.Unlock()
+	if r.closed {
+		return nil, key, errors.New("database browser is closed")
+	}
 	if entry := r.mysqlPool[key]; entry != nil {
-		if now.Sub(entry.lastUsed) <= readPoolIdleTTL {
+		if now.Sub(entry.lastUsed) <= r.ttl() {
 			entry.lastUsed = now
-			db := entry.db
-			r.poolMu.Unlock()
-			return db, key, nil
+			return entry.db, key, nil
 		}
-		old := entry.db
 		delete(r.mysqlPool, key)
-		r.poolMu.Unlock()
-		_ = old.Close()
-	} else {
-		r.poolMu.Unlock()
+		_ = entry.db.Close()
 	}
 
 	cfg := mysql.NewConfig()
@@ -364,22 +387,12 @@ func (r *Runner) getMySQLReadPool(addr string, env map[string]string) (*sql.DB, 
 	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(readPoolMaxIdle)
 	db.SetMaxIdleConns(readPoolMaxIdle)
-	db.SetConnMaxIdleTime(readPoolIdleTTL)
-
-	r.poolMu.Lock()
+	db.SetConnMaxIdleTime(r.ttl())
 	if r.mysqlPool == nil {
 		r.mysqlPool = make(map[pgPoolKey]*pooledMySQL)
 	}
-	if len(r.mysqlPool) >= 32 {
-		for k, entry := range r.mysqlPool {
-			if now.Sub(entry.lastUsed) > readPoolIdleTTL {
-				_ = entry.db.Close()
-				delete(r.mysqlPool, k)
-			}
-		}
-	}
 	r.mysqlPool[key] = &pooledMySQL{db: db, lastUsed: now}
-	r.poolMu.Unlock()
+	r.scheduleSweepLocked()
 	return db, key, nil
 }
 

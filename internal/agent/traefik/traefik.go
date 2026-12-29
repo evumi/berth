@@ -249,7 +249,11 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 		w.confirmed = false
 		return res, joinWarnings(relayWarn, "routes written but Traefik does not show services: "+strings.Join(missing, ", ")), nil
 	}
-	w.confirmed = true
+	// Without expected services nothing shows that Traefik loaded the document (older panels):
+	// keep the next apply writing it.
+	if len(req.GetExpectServices()) > 0 {
+		w.confirmed = true
+	}
 	res.Confirmed = true
 	return res, relayWarn, nil
 }

@@ -2993,18 +2993,20 @@ func (r *Runtime) scheduleWarmReplenish() {
 			r.warmReplenishMu.Unlock()
 			return
 		}
-		spec := proto.Clone(r.lastWarmSync).(*agentpb.SandboxPoolSync)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		r.warmReplenishCancel = cancel
+		if r.warmReplenishCtx == nil {
+			r.warmReplenishCtx, r.warmReplenishCancel = context.WithCancel(context.Background())
+		}
+		ctx, cancel := context.WithTimeout(r.warmReplenishCtx, 2*time.Minute)
 		r.warmReplenishMu.Unlock()
+		defer cancel()
 
-		defer func() {
-			cancel()
-			r.warmReplenishMu.Lock()
-			r.warmReplenishCancel = nil
-			r.warmReplenishMu.Unlock()
-		}()
-		_ = r.syncSandboxPool(ctx, spec, false)
+		r.warmSyncMu.Lock()
+		defer r.warmSyncMu.Unlock()
+		// Read the spec only now: a panel sync may have replaced it while this run waited.
+		r.warmReplenishMu.Lock()
+		spec := proto.Clone(r.lastWarmSync).(*agentpb.SandboxPoolSync)
+		r.warmReplenishMu.Unlock()
+		_ = r.syncSandboxPoolLocked(ctx, spec)
 	})
 }
 
@@ -3027,11 +3029,7 @@ func (r *Runtime) stopWarmReplenish() {
 // Never holds r.warmMu across network image pulls or container creation so sandbox lifecycle
 // operations on the node are never stalled by warm-pool maintenance.
 func (r *Runtime) SyncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolSync) error {
-	return r.syncSandboxPool(ctx, req, true)
-}
-
-func (r *Runtime) syncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolSync, remember bool) error {
-	if remember && req != nil {
+	if req != nil {
 		r.warmReplenishMu.Lock()
 		if !r.warmReplenishClosed {
 			r.lastWarmSync = proto.Clone(req).(*agentpb.SandboxPoolSync)
@@ -3040,7 +3038,11 @@ func (r *Runtime) syncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolS
 	}
 	r.warmSyncMu.Lock()
 	defer r.warmSyncMu.Unlock()
+	return r.syncSandboxPoolLocked(ctx, req)
+}
 
+// syncSandboxPoolLocked is SyncSandboxPool for a caller that holds warmSyncMu.
+func (r *Runtime) syncSandboxPoolLocked(ctx context.Context, req *agentpb.SandboxPoolSync) error {
 	var errs []error
 
 	// 1. Pre-pull requested public template images into the image store + pull ledger.

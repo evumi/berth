@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/evumi/berth/cli/catalog"
@@ -44,6 +45,10 @@ func (s *server) diagnoseTool(ctx context.Context, _ any, args map[string]any) (
 	// leak across orgs, projects, or unrelated services).
 	if !explicitEnv && depID == "" && sameOrg && defaults["env"] != "" && defaults["service"] != "" && svcID == defaults["service"] {
 		envID = defaults["env"]
+	}
+	note := ""
+	if v := s.pinned(ctx)["env"]; v != "" && envID == "" && svcID != "" {
+		note = "The session environment " + v + " was not applied to this service; production is shown. Pass env to choose."
 	}
 	if org == "" {
 		return nil, errors.New("org is required (or configure BERTH_ORG)")
@@ -171,7 +176,7 @@ func (s *server) diagnoseTool(ctx context.Context, _ any, args map[string]any) (
 		}
 	}
 
-	out := &result{Status: 200, Command: toolDiagnose}
+	out := &result{Status: 200, Command: toolDiagnose, Note: note}
 	out.Data, out.Truncated = truncateJSON(data, max(s.opts.MaxResultBytes-256, 1<<10))
 	if out.Truncated {
 		out.Hint = "lower log_lines or inspect individual resources with berth_read"
@@ -206,6 +211,10 @@ func (s *server) overviewTool(ctx context.Context, _ any, args map[string]any) (
 	if !explicitEnv && projectID != "" && sameOrg && defaults["env"] != "" && defaults["project"] != "" && projectID == defaults["project"] {
 		envID = defaults["env"]
 	}
+	note := ""
+	if v := s.pinned(ctx)["env"]; v != "" && envID == "" {
+		note = "The session environment " + v + " was not applied; domains are those of production. Pass project and env to choose."
+	}
 
 	const (
 		maxOverviewProjects = 5
@@ -217,11 +226,14 @@ func (s *server) overviewTool(ctx context.Context, _ any, args map[string]any) (
 		mu         sync.Mutex
 		projectIDs []string
 		serviceIDs []string
+
+		totalProjects, totalServices int
 	)
 	servicesByProject := map[string]any{}
+	listsCut := false
 
 	if projectID != "" {
-		projectIDs = []string{projectID}
+		projectIDs, totalProjects = []string{projectID}, 1
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			r, err := s.run(ctx, toolRead, call{command: "project list", args: map[string]any{"org": org}, skipDefaults: true}, s.opts.MaxResultBytes)
@@ -241,6 +253,8 @@ func (s *server) overviewTool(ctx context.Context, _ any, args map[string]any) (
 			} else {
 				servicesByProject[projectID] = r.Data
 				serviceIDs = append(serviceIDs, extractItemIDs(r.Data, maxOverviewServices)...)
+				totalServices += len(extractItemIDs(r.Data, math.MaxInt))
+				listsCut = listsCut || r.Truncated
 			}
 			mu.Unlock()
 		})
@@ -252,6 +266,8 @@ func (s *server) overviewTool(ctx context.Context, _ any, args map[string]any) (
 		} else {
 			data["projects"] = r.Data
 			projectIDs = extractItemIDs(r.Data, maxOverviewProjects)
+			totalProjects = len(extractItemIDs(r.Data, math.MaxInt))
+			listsCut = listsCut || r.Truncated
 		}
 		if len(projectIDs) > 0 {
 			sem := make(chan struct{}, batchParallel)
@@ -266,6 +282,8 @@ func (s *server) overviewTool(ctx context.Context, _ any, args map[string]any) (
 						servicesByProject[pid] = map[string]any{"error": sanitize(serr.Error())}
 					} else {
 						servicesByProject[pid] = sr.Data
+						totalServices += len(extractItemIDs(sr.Data, math.MaxInt))
+						listsCut = listsCut || sr.Truncated
 						if len(serviceIDs) < maxOverviewServices {
 							for _, sid := range extractItemIDs(sr.Data, maxOverviewServices-len(serviceIDs)) {
 								serviceIDs = append(serviceIDs, sid)
@@ -306,10 +324,28 @@ func (s *server) overviewTool(ctx context.Context, _ any, args map[string]any) (
 	}
 	data["domains"] = domainsByService
 
-	out := &result{Status: 200, Command: toolOverview}
+	// Say what is missing, or a partial snapshot reads as the whole organization.
+	omitted := map[string]any{}
+	if n := totalProjects - len(projectIDs); n > 0 {
+		omitted["projects_without_services"] = n
+	}
+	if n := totalServices - len(serviceIDs); n > 0 {
+		omitted["services_without_domains"] = n
+	}
+	if listsCut {
+		omitted["long_lists_cut"] = true
+	}
+	if len(omitted) > 0 {
+		data["omitted"] = omitted
+	}
+
+	out := &result{Status: 200, Command: toolOverview, Note: note}
+	if len(omitted) > 0 {
+		out.Hint = fmt.Sprintf("only the first %d projects and %d services were expanded; pass project, or use berth_read", maxOverviewProjects, maxOverviewServices)
+	}
 	out.Data, out.Truncated = truncateJSON(data, max(s.opts.MaxResultBytes-256, 1<<10))
 	if out.Truncated {
-		out.Hint = fmt.Sprintf("pass project to scope the overview, or use berth_read for full details")
+		out.Hint = "pass project to scope the overview, or use berth_read for full details"
 	}
 	return out, nil
 }

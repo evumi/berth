@@ -176,6 +176,22 @@ func isMemorySQLitePath(path string) bool {
 	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
 }
 
+// A panel keeps shards of many organizations open at once and each reader has its own page cache,
+// so readers stay small and leave soon after a burst; mmap serves most of their pages anyway.
+const (
+	readerCache    = "cache_size(-2000)"
+	readerMaxOpen  = 4
+	readerMaxIdle  = 2
+	readerIdleTime = time.Minute
+)
+
+// LimitReaders bounds a shard's reader pool.
+func LimitReaders(db *sql.DB) {
+	db.SetMaxOpenConns(readerMaxOpen)
+	db.SetMaxIdleConns(readerMaxIdle)
+	db.SetConnMaxIdleTime(readerIdleTime)
+}
+
 func openShardReadPool(path string) (*sql.DB, error) {
 	if isMemorySQLitePath(path) {
 		return nil, nil
@@ -184,15 +200,14 @@ func openShardReadPool(path string) (*sql.DB, error) {
 	rv.Add("_pragma", "busy_timeout(5000)")
 	rv.Add("_pragma", "journal_mode(WAL)")
 	rv.Add("_pragma", "query_only(1)")
-	rv.Add("_pragma", "cache_size(-8000)")
+	rv.Add("_pragma", readerCache)
 	rv.Add("_pragma", "temp_store(MEMORY)")
 	rv.Add("_pragma", "mmap_size(67108864)")
 	rdb, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+rv.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("open reader %s: %w", filepath.Base(path), err)
 	}
-	rdb.SetMaxOpenConns(4)
-	rdb.SetMaxIdleConns(4)
+	LimitReaders(rdb)
 	return rdb, nil
 }
 
@@ -218,7 +233,29 @@ func ReclaimDB(ctx context.Context, db *sql.DB) {
 		return
 	}
 	_, _ = db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
-	_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	TruncateWAL(ctx, db)
+}
+
+// TruncateWAL checkpoints db without waiting out its busy timeout: callers hold the
+// organization's write lock, and one long query would otherwise stall ingest for seconds. With a
+// reader in the way SQLite still copies what it can, and a later checkpoint truncates the file.
+func TruncateWAL(ctx context.Context, db *sql.DB) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	var busy int
+	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busy); err != nil {
+		return
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA busy_timeout = `+strconv.Itoa(busy))
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout = 100`); err != nil {
+		return
+	}
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 }
 
 const telemetryMetaDDL = `
@@ -306,7 +343,7 @@ func openWritableShardSingle(ctx context.Context, path string, expected ShardMet
 	v.Add("_pragma", "journal_mode(WAL)")
 	v.Add("_pragma", "synchronous(NORMAL)")
 	v.Add("_pragma", "foreign_keys(1)")
-	v.Add("_pragma", "cache_size(-8000)")
+	v.Add("_pragma", "cache_size(-4000)")
 	v.Add("_pragma", "temp_store(MEMORY)")
 	v.Add("_pragma", "mmap_size(67108864)")
 	v.Add("_txlock", "immediate")
@@ -406,7 +443,7 @@ func OpenReadOnlyShard(ctx context.Context, path string, expected ShardMeta) (*s
 	v.Set("mode", "ro")
 	v.Add("_pragma", "busy_timeout(5000)")
 	v.Add("_pragma", "query_only(1)")
-	v.Add("_pragma", "cache_size(-8000)")
+	v.Add("_pragma", readerCache)
 	v.Add("_pragma", "temp_store(MEMORY)")
 	v.Add("_pragma", "mmap_size(67108864)")
 	if st.Mode().Perm()&0o200 == 0 && !fileExists(path+"-wal") {
@@ -420,8 +457,7 @@ func OpenReadOnlyShard(ctx context.Context, path string, expected ShardMeta) (*s
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 	} else {
-		db.SetMaxOpenConns(4)
-		db.SetMaxIdleConns(4)
+		LimitReaders(db)
 	}
 	meta, err := scanMeta(ctx, db)
 	if err != nil {

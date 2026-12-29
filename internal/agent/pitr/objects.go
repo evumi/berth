@@ -108,7 +108,7 @@ func (o s3Objects) Put(ctx context.Context, key string, body io.Reader, size int
 	if err := backup.ValidateKey(key); err != nil {
 		return err
 	}
-	_, err := o.c.PutObject(ctx, o.bucket, key, body, size, minio.PutObjectOptions{ContentType: "application/octet-stream", PartSize: partSize, NumThreads: 4})
+	_, err := o.c.PutObject(ctx, o.bucket, key, body, size, minio.PutObjectOptions{ContentType: "application/octet-stream", PartSize: partSize})
 	return err
 }
 

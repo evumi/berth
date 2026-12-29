@@ -704,25 +704,25 @@ func (s *Store) pruneServiceMetrics(ctx context.Context, orgID, orgSlug string, 
 	}
 	if wm1h := loadWatermark(ctx, hdb, "svc_metrics_1h"); wm1h > 0 {
 		cut1m := min(now.Add(-time.Duration(hot1mDays)*24*time.Hour).Unix(), wm1h)
+		if err := advanceWatermark(ctx, hdb, "svc_metrics_1m_pruned_before", cut1m, now); err != nil {
+			return err
+		}
 		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
 			`DELETE FROM metrics_1m WHERE (instance_id, at) IN (SELECT instance_id, at FROM metrics_1m WHERE at < ? LIMIT ?)`,
 			cut1m*1e9, telemetryPruneChunk); err != nil {
 			return err
 		}
-		if prev := loadWatermark(ctx, hdb, "svc_metrics_1m_pruned_before"); cut1m > prev {
-			_ = saveWatermark(ctx, hdb, "svc_metrics_1m_pruned_before", cut1m, now)
-		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'svc_metrics_1h' AND hour_utc < ?`, cut1m)
 	}
 	if wm1d := loadWatermark(ctx, hdb, "svc_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
+		if err := advanceWatermark(ctx, hdb, "svc_metrics_1h_pruned_before", cut1h, now); err != nil {
+			return err
+		}
 		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
 			`DELETE FROM service_metrics_1h WHERE (service_id, environment_id, hour_utc) IN (SELECT service_id, environment_id, hour_utc FROM service_metrics_1h WHERE hour_utc < ? LIMIT ?)`,
 			cut1h, telemetryPruneChunk); err != nil {
 			return err
-		}
-		if prev := loadWatermark(ctx, hdb, "svc_metrics_1h_pruned_before"); cut1h > prev {
-			_ = saveWatermark(ctx, hdb, "svc_metrics_1h_pruned_before", cut1h, now)
 		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'svc_metrics_1d' AND day_utc < ?`, cut1h)
 	}
@@ -1271,25 +1271,25 @@ func (s *Store) PruneNodeMetrics(ctx context.Context, hot1mDays, hot1hDays int, 
 	}
 	if wm1h := loadWatermark(ctx, hdb, "node_metrics_1h"); wm1h > 0 {
 		cut1m := min(now.Add(-time.Duration(hot1mDays)*24*time.Hour).Unix(), wm1h)
+		if err := advanceWatermark(ctx, hdb, "node_metrics_1m_pruned_before", cut1m, now); err != nil {
+			return err
+		}
 		if _, err := deleteInChunksYielding(ctx, &s.sys.writeMu, hdb,
 			`DELETE FROM node_metrics_1m WHERE (node_id, at) IN (SELECT node_id, at FROM node_metrics_1m WHERE at < ? LIMIT ?)`,
 			cut1m*1e9, telemetryPruneChunk); err != nil {
 			return err
 		}
-		if prev := loadWatermark(ctx, hdb, "node_metrics_1m_pruned_before"); cut1m > prev {
-			_ = saveWatermark(ctx, hdb, "node_metrics_1m_pruned_before", cut1m, now)
-		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'node_metrics_1h' AND hour_utc < ?`, cut1m)
 	}
 	if wm1d := loadWatermark(ctx, hdb, "node_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
+		if err := advanceWatermark(ctx, hdb, "node_metrics_1h_pruned_before", cut1h, now); err != nil {
+			return err
+		}
 		if _, err := deleteInChunksYielding(ctx, &s.sys.writeMu, hdb,
 			`DELETE FROM node_metrics_1h WHERE (node_id, hour_utc) IN (SELECT node_id, hour_utc FROM node_metrics_1h WHERE hour_utc < ? LIMIT ?)`,
 			cut1h, telemetryPruneChunk); err != nil {
 			return err
-		}
-		if prev := loadWatermark(ctx, hdb, "node_metrics_1h_pruned_before"); cut1h > prev {
-			_ = saveWatermark(ctx, hdb, "node_metrics_1h_pruned_before", cut1h, now)
 		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'node_metrics_1d' AND day_utc < ?`, cut1h)
 	}
@@ -1935,25 +1935,25 @@ func (s *Store) pruneHTTPMetrics(ctx context.Context, orgID, orgSlug string, hot
 	}
 	if wm1h := loadWatermark(ctx, hdb, "http_metrics_1h"); wm1h > 0 {
 		cut1m := min(now.Add(-time.Duration(hot1mDays)*24*time.Hour).Unix(), wm1h)
+		if err := advanceWatermark(ctx, hdb, "http_metrics_1m_pruned_before", cut1m, now); err != nil {
+			return err
+		}
 		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
 			`DELETE FROM http_metrics_1m WHERE (service_id, environment_id, at, node_id, router) IN (SELECT service_id, environment_id, at, node_id, router FROM http_metrics_1m WHERE at < ? LIMIT ?)`,
 			cut1m*1e9, telemetryPruneChunk); err != nil {
 			return err
 		}
-		if prev := loadWatermark(ctx, hdb, "http_metrics_1m_pruned_before"); cut1m > prev {
-			_ = saveWatermark(ctx, hdb, "http_metrics_1m_pruned_before", cut1m, now)
-		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_hours WHERE dataset = 'http_metrics_1h' AND hour_utc < ?`, cut1m)
 	}
 	if wm1d := loadWatermark(ctx, hdb, "http_metrics_1d"); wm1d > 0 {
 		cut1h := min(now.Add(-time.Duration(hot1hDays)*24*time.Hour).Unix(), wm1d)
+		if err := advanceWatermark(ctx, hdb, "http_metrics_1h_pruned_before", cut1h, now); err != nil {
+			return err
+		}
 		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
 			`DELETE FROM http_metrics_1h WHERE (service_id, environment_id, hour_utc) IN (SELECT service_id, environment_id, hour_utc FROM http_metrics_1h WHERE hour_utc < ? LIMIT ?)`,
 			cut1h, telemetryPruneChunk); err != nil {
 			return err
-		}
-		if prev := loadWatermark(ctx, hdb, "http_metrics_1h_pruned_before"); cut1h > prev {
-			_ = saveWatermark(ctx, hdb, "http_metrics_1h_pruned_before", cut1h, now)
 		}
 		_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'http_metrics_1d' AND day_utc < ?`, cut1h)
 	}

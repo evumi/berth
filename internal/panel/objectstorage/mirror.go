@@ -43,6 +43,28 @@ func staleCopy(existing, o Object) bool {
 	return existing.Metadata["berth-source-etag"] != o.ETag || modified != o.LastModified.UTC().Format(time.RFC3339Nano)
 }
 
+type mirrorJob struct {
+	obj       Object
+	targetHit bool
+}
+
+// copyListed copies one listed object; n is -1 when there was nothing to copy.
+//
+// The listing can be long out of date, and outside mirrorDiffer the target serves writes: only a
+// Stat right before the copy, after any wait for a slot, keeps what an application just wrote.
+func copyListed(ctx context.Context, source, target Client, bucket string, mode int, j mirrorJob) (int64, error) {
+	if j.targetHit || mode != mirrorDiffer {
+		existing, err := target.Stat(ctx, bucket, j.obj.Key)
+		if err != nil && !notFoundObject(err) {
+			return -1, err
+		}
+		if !needsCopy(mode, existing, err == nil, j.obj) {
+			return -1, nil
+		}
+	}
+	return copyObject(ctx, source, target, bucket, bucket, j.obj.Key)
+}
+
 func needsCopy(mode int, existing Object, found bool, o Object) bool {
 	switch {
 	case !found:
@@ -64,10 +86,6 @@ func (m *Manager) mirrorBucket(ctx context.Context, source, target Client, bucke
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type mirrorJob struct {
-		obj       Object
-		targetHit bool
-	}
 	jobs := make(chan mirrorJob)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -83,22 +101,12 @@ func (m *Manager) mirrorBucket(ctx context.Context, source, target Client, bucke
 	for range 3 {
 		wg.Go(func() {
 			for j := range jobs {
-				if j.targetHit {
-					existing, err := target.Stat(ctx, bucketName, j.obj.Key)
-					if err != nil && !notFoundObject(err) {
-						fail(err)
-						return
-					}
-					if !needsCopy(mode, existing, err == nil, j.obj) {
-						continue
-					}
-				}
 				release, err := m.bgTransferSlot(ctx)
 				if err != nil {
 					fail(err)
 					return
 				}
-				n, err := copyObject(ctx, source, target, bucketName, bucketName, j.obj.Key)
+				n, err := copyListed(ctx, source, target, bucketName, mode, j)
 				release()
 				if err != nil {
 					fail(err)

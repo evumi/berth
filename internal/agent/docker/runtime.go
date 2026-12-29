@@ -112,6 +112,7 @@ type Runtime struct {
 	warmReplenishMu     sync.Mutex
 	lastWarmSync        *agentpb.SandboxPoolSync
 	warmReplenishTimer  *time.Timer
+	warmReplenishCtx    context.Context // ends with stopWarmReplenish
 	warmReplenishCancel context.CancelFunc
 	warmReplenishClosed bool
 	sbxNow             func() time.Time

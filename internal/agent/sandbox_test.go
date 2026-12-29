@@ -1745,7 +1745,7 @@ func TestHeartbeatLoopBoundsSlowSandboxStats(t *testing.T) {
 		mesh: &meshNode{backend: "127.0.0.1"},
 		disp: &dispatcher{sandboxes: mgr},
 	}
-	sess := &session{hiOut: make(chan *agentpb.AgentMessage, 4), loOut: make(chan *agentpb.AgentMessage, 4)}
+	sess := &session{beats: make(chan *agentpb.AgentMessage, 4), out: make(chan *agentpb.AgentMessage, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -1754,7 +1754,7 @@ func TestHeartbeatLoopBoundsSlowSandboxStats(t *testing.T) {
 	}()
 
 	select {
-	case msg := <-sess.hiOut:
+	case msg := <-sess.beats:
 		if msg.GetHeartbeat() == nil {
 			t.Fatalf("expected heartbeat message, got %+v", msg)
 		}

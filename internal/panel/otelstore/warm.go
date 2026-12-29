@@ -112,6 +112,26 @@ func (h *orgHandle) saveWarmState(st otelWarmState) error {
 	return nil
 }
 
+// updateWarmState rewrites the state from what is on disk now. The caller holds writeMu, and must
+// not keep a state it loaded before giving writeMu up: ingest records late days in between.
+func (h *orgHandle) updateWarmState(change func(*otelWarmState)) error {
+	st := h.loadWarmState()
+	change(&st)
+	return h.saveWarmState(st)
+}
+
+// evictableBefore is the time (unix seconds) before which every hot row is in the warm rollup.
+// Days that turned dirty after the sweep's rollup are held back for the next one; known lists the
+// days that were already dirty then, which are in sealed years and would block eviction forever.
+func evictableBefore(watermark int64, dirty, known []int64) int64 {
+	for _, d := range dirty {
+		if d < watermark && !slices.Contains(known, d) {
+			watermark = d
+		}
+	}
+	return watermark
+}
+
 func (h *orgHandle) markWarmDirtyDays(redDays, errDays map[int64]bool) {
 	if len(redDays) == 0 && len(errDays) == 0 {
 		return

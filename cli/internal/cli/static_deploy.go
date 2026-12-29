@@ -475,6 +475,9 @@ func buildStaticDeltaPlan(ctx context.Context, dir string, prevHashes map[string
 			entry.Encoding = "base64"
 			entry.Content = new(base64.StdEncoding.EncodeToString(data))
 		}
+		// The file may have changed since the first pass; remember what is sent.
+		sum := sha256.Sum256(data)
+		nextHashes[rel] = hex.EncodeToString(sum[:])
 		left -= int64(len(*entry.Content)) + int64(len(rel)) + 64
 		if left < 0 {
 			return nil, false, nil

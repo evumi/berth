@@ -198,7 +198,7 @@ func isASCIIWord(c byte) bool {
 // search scores visible commands against the query: name and group words count most, then the
 // description, the path and the parameter names. It caps the returned slice within maxBytes
 // without injecting string markers into commands, reporting truncated=true when trimmed.
-func (s *server) search(query, group, method string, limit, maxBytes int, defaults map[string]string) (any, bool) {
+func (s *server) search(query, group, method string, limit, maxBytes int, defaults func(catalog.Command) map[string]string) (any, bool) {
 	terms := queryWords(query)
 	method = strings.ToUpper(method)
 	if len(terms) == 0 && group == "" && method == "" {
@@ -267,7 +267,7 @@ func (s *server) search(query, group, method string, limit, maxBytes int, defaul
 		item := searchHit{Command: c.Name, Use: c.Use, Method: c.Method, Path: c.Path, Scope: c.Scope,
 			HighRisk: c.HighRisk || highRiskGroups[c.Group], ReadOnly: c.ReadOnly, Tool: s.access(c).tool,
 			Destructive: c.Destructive, Idempotent: c.Idempotent,
-			Params: s.schema(c, defaults), CLI: usage(c)}
+			Params: s.schema(c, defaults(c)), CLI: usage(c)}
 		itemBytes := size(item) + 1
 		if maxBytes > 0 && used+itemBytes > maxBytes {
 			truncated = true

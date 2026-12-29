@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -424,7 +425,6 @@ type traceIngestTx struct {
 	updSummaryStmt *sql.Stmt
 	insSpanStmt    *sql.Stmt
 	selParentStmt  *sql.Stmt
-	selChildStmt   *sql.Stmt
 
 	usageDelta map[[2]string]*traceUsageDelta
 	smDelta    map[serviceMapKey]*serviceMapAgg
@@ -486,9 +486,6 @@ func (b *traceIngestTx) close() {
 	}
 	if b.selParentStmt != nil {
 		_ = b.selParentStmt.Close()
-	}
-	if b.selChildStmt != nil {
-		_ = b.selChildStmt.Close()
 	}
 }
 
@@ -556,28 +553,47 @@ func (b *traceIngestTx) lookupParentSpan(ctx context.Context, traceID, parentID 
 	return ref, true, nil
 }
 
-func (b *traceIngestTx) recordStitchedChildEdges(ctx context.Context, traceID string, parent preparedSpan, newlyInserted map[string]bool) error {
-	if b.selChildStmt == nil {
-		st, err := b.tx.PrepareContext(ctx, `SELECT span_id, service_id, service_name, environment_id, start_ns, status, duration_us
-			FROM trace_spans WHERE trace_id = ? AND parent_span_id = ?`)
-		if err != nil {
+// stitchedChildrenSQL finds the stored children of n spans of one trace by index seek, so its cost
+// follows the batch and not the size of the trace.
+func stitchedChildrenSQL(n int) string {
+	return `SELECT parent_span_id, span_id, service_id, service_name, environment_id, start_ns, status, duration_us
+		FROM trace_spans WHERE trace_row_id = ? AND parent_span_id IN (` + placeholders(n) + `)`
+}
+
+// recordStitchedChildEdges adds the edges from newly inserted spans to children that arrived in
+// an earlier batch.
+func (b *traceIngestTx) recordStitchedChildEdges(ctx context.Context, traceRowID int64, inserted []preparedSpan, newlyInserted map[string]bool) error {
+	const batchMax = 500 // stays under SQLite's bind parameter limit
+	for chunk := range slices.Chunk(inserted, batchMax) {
+		parents := make(map[string]preparedSpan, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, traceRowID)
+		for _, sp := range chunk {
+			parents[sp.spanID] = sp
+			args = append(args, sp.spanID)
+		}
+		if err := b.addChildEdges(ctx, stitchedChildrenSQL(len(chunk)), args, parents, newlyInserted); err != nil {
 			return err
 		}
-		b.selChildStmt = st
 	}
-	rows, err := b.selChildStmt.QueryContext(ctx, traceID, parent.spanID)
+	return nil
+}
+
+func (b *traceIngestTx) addChildEdges(ctx context.Context, query string, args []any, parents map[string]preparedSpan, newlyInserted map[string]bool) error {
+	rows, err := b.tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			spanID, svcID, svcName, envID, status string
-			startNS, durUS                        int64
+			parentID, spanID, svcID, svcName, envID, status string
+			startNS, durUS                                  int64
 		)
-		if err := rows.Scan(&spanID, &svcID, &svcName, &envID, &startNS, &status, &durUS); err != nil {
+		if err := rows.Scan(&parentID, &spanID, &svcID, &svcName, &envID, &startNS, &status, &durUS); err != nil {
 			return err
 		}
+		parent := parents[parentID]
 		if newlyInserted[spanID] || svcID == parent.svcID {
 			continue
 		}
@@ -918,9 +934,9 @@ func (b *traceIngestTx) upsertTraceBundle(ctx context.Context, orgID string, tb 
 					b.addServiceMapEdge(sp.startNS, pref.serviceID, pref.serviceName, pref.envID, sp.svcID, sp.svcName, sp.envID, sp.status, sp.durUS)
 				}
 			}
-			if err := b.recordStitchedChildEdges(ctx, tb.TraceID, sp, newlyInserted); err != nil {
-				return err
-			}
+		}
+		if err := b.recordStitchedChildEdges(ctx, ex.id, insertedPrep, newlyInserted); err != nil {
+			return err
 		}
 	}
 	if len(insertedSpanList) > 0 {

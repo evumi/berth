@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -449,5 +450,53 @@ func TestResolveBuildSkipsNonIdentifierKeys(t *testing.T) {
 	must(t, err)
 	if len(build) != 1 || build["PLAIN"] != "v-PLAIN" {
 		t.Fatalf("build env = %v, want only PLAIN", build)
+	}
+}
+
+type slowKeys struct {
+	real    KeySource
+	started chan struct{}
+}
+
+func (s *slowKeys) OrgKey(ctx context.Context, org string) (*core.OrgKey, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(150 * time.Millisecond):
+	}
+	return s.real.OrgKey(ctx, org)
+}
+
+type oneKey struct{ k *core.OrgKey }
+
+func (o oneKey) OrgKey(context.Context, string) (*core.OrgKey, error) { return o.k, nil }
+
+// A request that is cancelled while it loads the org key must not fail an unrelated one.
+func TestOrgKeyLoadSurvivesACancelledCaller(t *testing.T) {
+	kek := bytes.Repeat([]byte{3}, 32)
+	b0, _ := New(kek, nil)
+	k, err := b0.NewOrgKey("org_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &slowKeys{real: oneKey{k}, started: make(chan struct{}, 1)}
+	b, _ := New(kek, src)
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := b.dek(ctx, "org_a"); first <- err }()
+	<-src.started
+	res := make(chan error, 1)
+	go func() { _, err := b.dek(context.Background(), "org_a"); res <- err }()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled caller: %v", err)
+	}
+	if err := <-res; err != nil {
+		t.Fatalf("the other caller failed: %v", err)
 	}
 }

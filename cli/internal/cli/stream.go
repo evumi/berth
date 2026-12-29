@@ -49,7 +49,9 @@ func retryDelay(attempt int, retryAfter string) time.Duration {
 
 // send performs one authenticated API request and returns the response. The caller owns the
 // body. Errors from the panel become the same safe messages as request's.
-// Idempotent GET/PUT/DELETE requests with replayable bodies retry boundedly on 429/502/503/504.
+// Idempotent GET/PUT/DELETE requests with replayable bodies retry boundedly on 429/502/503/504
+// and connection failures. A DELETE that finds nothing on such a retry succeeded: an earlier
+// attempt went through and only its answer was lost.
 func send(ctx context.Context, s store, panel string, h *http.Client, method, path string, body io.Reader, size int64, contentType string, accept string) (*http.Response, string, error) {
 	if err := checkPath(path); err != nil {
 		return nil, "", err
@@ -59,33 +61,36 @@ func send(ctx context.Context, s store, panel string, h *http.Client, method, pa
 		return nil, "", err
 	}
 
-	seeker, isSeekable := body.(io.Seeker)
-	var startOffset int64
-	if isSeekable {
-		if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
-			startOffset = pos
-		} else {
-			isSeekable = false
-		}
-	}
-	canRetry := isIdempotentMethod(method) && accept != "text/event-stream" && (body == nil || isSeekable)
+	// Every attempt reads its own section: the transport closes a request body, and may still
+	// be reading it when an early answer arrives.
+	at, replayable := body.(io.ReaderAt)
+	replayable = replayable && size >= 0
+	section := func() (io.ReadCloser, error) { return io.NopCloser(io.NewSectionReader(at, 0, size)), nil }
+	canRetry := isIdempotentMethod(method) && accept != "text/event-stream" && (body == nil || replayable)
 	maxAttempts := 1
 	if canRetry {
 		maxAttempts = 1 + httpMaxRetries
 	}
 
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 && isSeekable {
-			if _, err := seeker.Seek(startOffset, io.SeekStart); err != nil {
-				return nil, "", errors.New("API request failed; check the panel connection")
+	var lastErr error  // the panel's latest answer
+	maybeDone := false // an earlier attempt may have reached the panel
+	for attempt := range maxAttempts {
+		reqBody := body
+		if replayable {
+			reqBody = http.NoBody
+			if size > 0 {
+				reqBody, _ = section()
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, method, panel+"/api/v1"+path, body)
+		req, err := http.NewRequestWithContext(ctx, method, panel+"/api/v1"+path, reqBody)
 		if err != nil {
 			return nil, "", err
 		}
 		if size >= 0 {
 			req.ContentLength = size
+		}
+		if replayable && size > 0 {
+			req.GetBody = section
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", accept)
@@ -99,10 +104,14 @@ func send(ctx context.Context, s store, panel string, h *http.Client, method, pa
 				return nil, "", err
 			}
 			if attempt+1 < maxAttempts {
+				maybeDone = true
 				if sleepCtx(ctx, retryDelay(attempt, "")) != nil {
 					return nil, "", ctx.Err()
 				}
 				continue
+			}
+			if lastErr != nil {
+				return nil, "", lastErr
 			}
 			return nil, "", errors.New("API request failed; check the panel connection")
 		}
@@ -112,13 +121,19 @@ func send(ctx context.Context, s store, panel string, h *http.Client, method, pa
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 			res.Body.Close()
+			if method == http.MethodDelete && maybeDone && res.StatusCode == http.StatusNotFound {
+				res.StatusCode, res.Status, res.Body = http.StatusNoContent, "204 No Content", http.NoBody
+				return res, token, nil
+			}
+			lastErr = apiError(res, b, token)
 			if attempt+1 < maxAttempts && isRetryableStatus(res.StatusCode) {
+				maybeDone = maybeDone || res.StatusCode != http.StatusTooManyRequests
 				if sleepCtx(ctx, retryDelay(attempt, res.Header.Get("Retry-After"))) != nil {
 					return nil, "", ctx.Err()
 				}
 				continue
 			}
-			return nil, "", apiError(res, b, token)
+			return nil, "", lastErr
 		}
 		return res, token, nil
 	}
@@ -145,6 +160,23 @@ type panelResponseError struct {
 	status           int
 	requiredScope    string
 	liveDeploymentID string
+}
+
+// statusError is an answer without the panel's error envelope, such as a proxy page.
+type statusError struct {
+	error
+	status int
+}
+
+// responseStatus is the HTTP status behind an error of send, or 0.
+func responseStatus(err error) int {
+	if e, ok := errors.AsType[*panelResponseError](err); ok {
+		return e.status
+	}
+	if e, ok := errors.AsType[*statusError](err); ok {
+		return e.status
+	}
+	return 0
 }
 
 func apiError(res *http.Response, b []byte, token string) error {
@@ -178,13 +210,14 @@ func apiError(res *http.Response, b []byte, token string) error {
 			status: res.StatusCode, requiredScope: requiredScope, liveDeploymentID: e.LiveDeploymentID,
 		}
 	}
+	err := fmt.Errorf("API returned HTTP %d", res.StatusCode)
 	switch res.StatusCode {
 	case 401:
-		return errors.New("API returned 401; run berth logout then berth login to renew authorization")
+		err = errors.New("API returned 401; run berth logout then berth login to renew authorization")
 	case 403:
-		return errors.New("API returned 403; check granted organizations, scopes and role")
+		err = errors.New("API returned 403; check granted organizations, scopes and role")
 	}
-	return fmt.Errorf("API returned HTTP %d", res.StatusCode)
+	return &statusError{error: err, status: res.StatusCode}
 }
 
 // scopeHint is the CLI's way to get a missing scope: a new login asking for it, ticked on the

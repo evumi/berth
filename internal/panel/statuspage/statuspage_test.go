@@ -3,7 +3,9 @@ package statuspage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -133,5 +135,100 @@ func TestPublicPagePreservesActiveIncidentPastResolvedLimit(t *testing.T) {
 	}
 	if !strings.Contains(string(cached.Atom), active.Title) {
 		t.Fatalf("atom feed missing active incident %q", active.Title)
+	}
+}
+
+// hostStore serves one custom domain and runs a hook after each read, to change the page
+// between a lookup's query and its cache write.
+type hostStore struct {
+	store.Store
+	sys *hostSystem
+}
+
+type hostSystem struct {
+	store.SystemStore
+	domains   []string
+	slug      string
+	afterRead func()
+}
+
+func (s hostStore) System() store.SystemStore { return s.sys }
+
+func (s *hostSystem) StatusPageCustomDomains(context.Context) ([]string, error) {
+	ds := s.domains
+	s.afterRead()
+	return ds, nil
+}
+
+func (s *hostSystem) StatusPageByCustomDomain(_ context.Context, d string) (*store.StatusPage, error) {
+	if !slices.Contains(s.domains, d) {
+		return nil, core.ErrNotFound
+	}
+	p := &store.StatusPage{Slug: s.slug, CustomDomain: d}
+	s.afterRead()
+	return p, nil
+}
+
+func TestCustomHostChangeDuringLookupIsNotCached(t *testing.T) {
+	const host = "status.example.com"
+	ctx := context.Background()
+	newManager := func(sys *hostSystem) *Manager {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		return New(Config{Store: hostStore{sys: sys}, Now: func() time.Time { return now }})
+	}
+
+	// Added while the domain list is read: the old list would send it to the control plane.
+	sys := &hostSystem{slug: "acme"}
+	m := newManager(sys)
+	sys.afterRead = func() {
+		if sys.domains == nil {
+			sys.domains = []string{host}
+			m.invalidate("acme")
+		}
+	}
+	_, _ = m.lookupCustomHost(ctx, host) // overlaps the change: either answer is right
+	if _, err := m.lookupCustomHost(ctx, host); err != nil {
+		t.Errorf("the added domain does not answer: %v", err)
+	}
+
+	// Renamed while the page is read, with another request refilling the cache in between.
+	sys = &hostSystem{slug: "old", domains: []string{host}, afterRead: func() {}}
+	m = newManager(sys)
+	_, _ = m.lookupCustomHost(ctx, "other.example.com") // caches the list
+	sys.afterRead = func() {
+		if sys.slug == "old" {
+			sys.slug = "new"
+			m.invalidate("old", "new")
+			_, _ = m.lookupCustomHost(ctx, "other.example.com")
+		}
+	}
+	_, _ = m.lookupCustomHost(ctx, host)
+	if p, err := m.lookupCustomHost(ctx, host); err != nil || p.Slug != "new" {
+		t.Errorf("after the rename: %+v %v", p, err)
+	}
+}
+
+func TestCustomHostLookupsAreCachedUntilTheTTL(t *testing.T) {
+	const host = "status.example.com"
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	reads := 0
+	sys := &hostSystem{domains: []string{host}, slug: "acme", afterRead: func() { reads++ }}
+	m := New(Config{Store: hostStore{sys: sys}, Now: func() time.Time { return now }})
+	for range 3 {
+		if p, err := m.lookupCustomHost(ctx, host); err != nil || p.Slug != "acme" {
+			t.Fatalf("lookup: %+v %v", p, err)
+		}
+		if _, err := m.lookupCustomHost(ctx, "other.example.com"); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("unknown host: %v", err)
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("store reads = %d, want 2", reads)
+	}
+	sys.domains = nil // changed by another replica
+	now = now.Add(hostCacheTTL)
+	if _, err := m.lookupCustomHost(ctx, host); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("a domain another replica removed still answers after the TTL: %v", err)
 	}
 }

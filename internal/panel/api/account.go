@@ -437,6 +437,23 @@ type firstOrgFinder interface {
 	FirstOrgID(ctx context.Context) (string, error)
 }
 
+// cachedFirstOrgID returns the immutable first org ID after /setup completes.
+func (s *server) cachedFirstOrgID(ctx context.Context) (string, bool) {
+	if p := s.firstOrgID.Load(); p != nil && *p != "" {
+		return *p, true
+	}
+	f, ok := s.d.Store.System().(firstOrgFinder)
+	if !ok {
+		return "", false
+	}
+	id, err := f.FirstOrgID(ctx)
+	if err != nil || id == "" {
+		return "", false
+	}
+	s.firstOrgID.Store(&id)
+	return id, true
+}
+
 // isPlatformAdmin: owners of the first org (created by /setup) are platform admins.
 func (s *server) isPlatformAdmin(ctx context.Context, userID string) bool {
 	if b := auth.BearerFrom(ctx); b != nil && b.IsMachine() {

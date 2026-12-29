@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -80,6 +81,29 @@ func (c *Conn) Reset(ctx context.Context) {
 		_ = c.c.SetDeadline(time.Now().Add(30 * time.Second))
 	}
 	c.total = 0
+}
+
+// quiet reports whether an idle connection is still usable: open, with nothing to read (no
+// reply is outstanding, so any byte or an end of stream means it is not).
+func (c *Conn) quiet() bool {
+	if c.r.Buffered() > 0 {
+		return false
+	}
+	sc, ok := c.c.(syscall.Conn)
+	if !ok {
+		return true
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var rerr error
+	err = raw.Read(func(fd uintptr) bool {
+		var b [1]byte
+		_, rerr = syscall.Read(int(fd), b[:]) // the socket is non-blocking
+		return true
+	})
+	return err == nil && (rerr == syscall.EAGAIN || rerr == syscall.EWOULDBLOCK)
 }
 
 // Encode appends one command as a RESP array of bulk strings.

@@ -511,37 +511,41 @@ func (s *Store) pruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 		capBoundSec = wm
 	}
 
-	var maxDeletedNS int64
-	// 1. Delete age-expired rows in bounded lock-yielding chunks using idx_waf_events_at.
-	_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE at < ?`, cutoffSec*1e9).Scan(&maxDeletedNS)
-	if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
-		`DELETE FROM waf_events WHERE id IN (SELECT id FROM waf_events WHERE at < ? LIMIT ?)`,
-		cutoffSec*1e9, telemetryPruneChunk); err != nil {
+	// The 100k row cap may reach past the age cutoff.
+	var capCutoffID string
+	err = hdb.QueryRowContext(ctx, `SELECT id FROM waf_events ORDER BY id DESC LIMIT 1 OFFSET 100000`).Scan(&capCutoffID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// 2. Enforce the 100k row cap with a single LIMIT 1 OFFSET 100000 lookup on the PK index,
-	// deleting excess rows in bounded chunks while yielding writeMu between chunks.
-	var capCutoffID string
-	if err := hdb.QueryRowContext(ctx, `SELECT id FROM waf_events ORDER BY id DESC LIMIT 1 OFFSET 100000`).Scan(&capCutoffID); err == nil {
+	var maxDeletedNS int64
+	if err := hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE at < ?`, cutoffSec*1e9).Scan(&maxDeletedNS); err != nil {
+		return err
+	}
+	if capCutoffID != "" {
 		var capMaxNS int64
-		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9).Scan(&capMaxNS)
-		if capMaxNS > maxDeletedNS {
-			maxDeletedNS = capMaxNS
-		}
-		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
-			`DELETE FROM waf_events WHERE id IN (SELECT id FROM waf_events WHERE id <= ? AND at < ? LIMIT ?)`,
-			capCutoffID, capBoundSec*1e9, telemetryPruneChunk); err != nil {
+		if err := hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9).Scan(&capMaxNS); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		maxDeletedNS = max(maxDeletedNS, capMaxNS)
 	}
 	prunedSec := cutoffSec
 	if maxDeletedNS > 0 && maxDeletedNS/1e9+1 > prunedSec {
 		prunedSec = min(maxDeletedNS/1e9+1, wm)
 	}
-	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); prunedSec > prev {
-		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", prunedSec, now)
+	if err := advanceWatermark(ctx, hdb, "waf_daily_pruned_before", prunedSec, now); err != nil {
+		return err
+	}
+	if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+		`DELETE FROM waf_events WHERE id IN (SELECT id FROM waf_events WHERE at < ? LIMIT ?)`,
+		cutoffSec*1e9, telemetryPruneChunk); err != nil {
+		return err
+	}
+	if capCutoffID != "" {
+		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+			`DELETE FROM waf_events WHERE id IN (SELECT id FROM waf_events WHERE id <= ? AND at < ? LIMIT ?)`,
+			capCutoffID, capBoundSec*1e9, telemetryPruneChunk); err != nil {
+			return err
+		}
 	}
 	if reclaim {
 		ReclaimDB(ctx, hdb)

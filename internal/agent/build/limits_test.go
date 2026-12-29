@@ -2,7 +2,6 @@ package build
 
 import (
 	"encoding/json"
-	"runtime"
 	"testing"
 
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
@@ -22,10 +21,8 @@ func TestBuildkitdDefaultLimits(t *testing.T) {
 	if r.Memory <= 0 || r.Memory > 4<<30 || r.MemorySwap != r.Memory {
 		t.Errorf("memory %d swap %d", r.Memory, r.MemorySwap)
 	}
-	hostCPUs := max(int64(runtime.NumCPU())*1e9, int64(1e9))
-	wantCPU := min(max(int64(2e9), int64(runtime.NumCPU())*3e9/4), hostCPUs)
-	if r.NanoCPUs != wantCPU {
-		t.Errorf("cpus %d, want %d", r.NanoCPUs, wantCPU)
+	if r.NanoCPUs < 1e9 || r.NanoCPUs > 2e9 {
+		t.Errorf("cpus %d", r.NanoCPUs)
 	}
 
 	u, err := New(Config{BuildkitMemoryBytes: -1, BuildkitNanoCPUs: -1, BuildkitPidsLimit: -1})
@@ -93,5 +90,16 @@ func TestBuildkitdRecreatedOnLimitChange(t *testing.T) {
 	}
 	if daemonCurrent(nil, pool{org: "orgA"}, ModeStandard, "img", a.limitsKey(), a.spec(ModeStandard).runtimeKey()) {
 		t.Fatal("container without labels kept")
+	}
+}
+
+func TestBuildConcurrencyDefaultsToOne(t *testing.T) {
+	b, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if cap(b.slots) != 1 {
+		t.Fatalf("build slots = %d, want 1", cap(b.slots))
 	}
 }

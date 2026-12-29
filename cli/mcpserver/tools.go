@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"mime"
 	"net/url"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/evumi/berth/cli/catalog"
+	"github.com/evumi/berth/cli/internal/link"
 )
 
 //go:fix inline
@@ -278,7 +280,8 @@ func errorResult(err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: sanitize(err.Error())}}}
 }
 
-func (s *server) defaults(ctx context.Context) map[string]string {
+// pinned are the defaults the user set for the whole session (BERTH_*).
+func (s *server) pinned(ctx context.Context) map[string]string {
 	out := map[string]string{}
 	for k, v := range s.opts.Defaults(ctx) {
 		if v != "" {
@@ -286,6 +289,42 @@ func (s *server) defaults(ctx context.Context) map[string]string {
 		}
 	}
 	return out
+}
+
+// linked are the values the project link adds next to the IDs in given.
+func (s *server) linked(ctx context.Context, given link.IDs) link.IDs {
+	if s.opts.Linked == nil {
+		return given
+	}
+	m := s.opts.Linked(ctx)
+	return link.IDs{Org: m["org"], Project: m["project"], Service: m["service"], Env: m["env"]}.Fill(given)
+}
+
+// defaults are the values a call that names nothing gets.
+func (s *server) defaults(ctx context.Context) map[string]string {
+	out := s.pinned(ctx)
+	ids := s.linked(ctx, link.IDs{Org: out["org"], Project: out["project"], Service: out["service"], Env: out["env"]})
+	for _, k := range []string{"org", "project", "service", "env"} {
+		if v := ids.Get(k); v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// commandDefaults returns the defaults to advertise per command: a destructive one does not
+// take its target from the link.
+func (s *server) commandDefaults(ctx context.Context) func(catalog.Command) map[string]string {
+	all, pinned := s.defaults(ctx), s.pinned(ctx)
+	return func(c catalog.Command) map[string]string {
+		out := maps.Clone(all)
+		for k := range out {
+			if pinned[k] == "" && link.NeedsExplicit(c, k) {
+				delete(out, k)
+			}
+		}
+		return out
+	}
 }
 
 func (s *server) context(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*result, error) {
@@ -342,7 +381,7 @@ func (s *server) searchTool(ctx context.Context, _ *mcp.CallToolRequest, args ma
 		return nil, err
 	}
 	limit = min(max(limit, 1), 50)
-	data, truncated := s.search(query, group, method, limit, s.opts.MaxResultBytes, s.defaults(ctx))
+	data, truncated := s.search(query, group, method, limit, s.opts.MaxResultBytes, s.commandDefaults(ctx))
 	r := &result{Status: 200, Data: data, Truncated: truncated}
 	if truncated {
 		r.Hint = "lower limit or narrow the query"
@@ -651,37 +690,32 @@ func (s *server) commandArgsWithDefaults(ctx context.Context, cmd catalog.Comman
 	if !useDefaults {
 		return args, nil
 	}
-	defaults := s.defaults(ctx)
-	givenOrg := argString(args, "org")
-	givenProject := argString(args, "project")
-	givenService := argString(args, "service")
-	sameOrg := defaults["org"] == "" || givenOrg == "" || givenOrg == defaults["org"]
-	sameProject := sameOrg && (defaults["project"] == "" || givenProject == "" || givenProject == defaults["project"])
-	sameService := sameProject && (defaults["service"] == "" || givenService == "" || givenService == defaults["service"])
+	// A session default always applies: leaving out an environment the user pinned would mean
+	// production. The panel refuses one that belongs to another project.
+	pinned := s.pinned(ctx)
+	value := func(k string) string {
+		if _, ok := args[k]; ok {
+			return argString(args, k)
+		}
+		return pinned[k]
+	}
+	linked := s.linked(ctx, link.IDs{Org: value("org"), Project: value("project"), Service: value("service"), Env: value("env")})
 	for _, p := range params {
-		if _, ok := args[p.Name]; ok || p.EnvDefault == "" || defaults[p.Name] == "" {
+		if _, ok := args[p.Name]; ok || p.EnvDefault == "" {
 			continue
 		}
-		switch p.Name {
-		case "org":
-			args[p.Name] = defaults[p.Name]
-		case "project":
-			if sameOrg {
-				args[p.Name] = defaults[p.Name]
-			}
-		case "service":
-			if sameProject {
-				args[p.Name] = defaults[p.Name]
-			}
-		case "env":
-			if sameService {
-				args[p.Name] = defaults[p.Name]
-			}
-		default:
-			if sameOrg {
-				args[p.Name] = defaults[p.Name]
-			}
+		if v := pinned[p.Name]; v != "" {
+			args[p.Name] = v
+			continue
 		}
+		v := linked.Get(p.Name)
+		if v == "" {
+			continue
+		}
+		if link.NeedsExplicit(cmd, p.Name) {
+			return nil, link.ExplicitError(cmd.Name, p.Name)
+		}
+		args[p.Name] = v
 	}
 	return args, nil
 }

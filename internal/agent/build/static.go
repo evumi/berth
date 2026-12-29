@@ -201,7 +201,7 @@ func isPureStaticRepo(dir, dockerfilePath string, buildCmd []string) bool {
 	return true
 }
 
-func (b *Builder) buildStatic(ctx context.Context, req *agentpb.Build, co *gitsrc.Checkout, pf *platformFiles, out *lineWriter) (*agentpb.BuildResult, error) {
+func (b *Builder) buildStatic(ctx context.Context, req *agentpb.Build, co *gitsrc.Checkout, pf *platformFiles, releaseSource func(), out *lineWriter) (*agentpb.BuildResult, error) {
 	spec, err := resolveStaticSpec(req, pf)
 	if err != nil {
 		return nil, err
@@ -250,7 +250,7 @@ func (b *Builder) buildStatic(ctx context.Context, req *agentpb.Build, co *gitsr
 			return nil, fmt.Errorf("static: %w", err)
 		}
 	} else {
-		packRes, kind, err = b.buildStaticWithBuildKit(ctx, req, co, spec, bundlePath, packOpts, out)
+		packRes, kind, err = b.buildStaticWithBuildKit(ctx, req, co, spec, bundlePath, packOpts, releaseSource, out)
 		if err != nil {
 			return nil, err
 		}
@@ -329,6 +329,7 @@ func (b *Builder) buildStaticWithBuildKit(
 	spec *resolvedStaticSpec,
 	bundlePath string,
 	packOpts staticbundle.PackOptions,
+	releaseSource func(),
 	out *lineWriter,
 ) (*staticbundle.PackResult, string, error) {
 	solve := bkclient.SolveOpt{
@@ -435,6 +436,7 @@ func (b *Builder) buildStaticWithBuildKit(
 		return nil, "", err
 	}
 	defer releaseSlot()
+	releaseSource()
 
 	var bk *bkclient.Client
 	var release func()

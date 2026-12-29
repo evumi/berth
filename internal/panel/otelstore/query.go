@@ -1,12 +1,14 @@
 package otelstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -656,7 +658,7 @@ func tryQueryTracesByRecency(
 func traceMembership(strategy traceStrategy, serviceIDs []string, envID string, fromNS, toNS int64, hasFrom, hasTo bool) (string, []any) {
 	ph := placeholders(len(serviceIDs))
 	var args []any
-	match := func(prefix, timeColumn string, upperNS int64, hasUpper bool) string {
+	match := func(prefix, timeColumn string, upTo bool) string {
 		c := prefix + "service_id IN (" + ph + ")"
 		for _, id := range serviceIDs {
 			args = append(args, id)
@@ -669,25 +671,22 @@ func traceMembership(strategy traceStrategy, serviceIDs []string, envID string, 
 			c += " AND " + prefix + timeColumn + " >= ?"
 			args = append(args, fromNS)
 		}
-		if hasUpper {
+		if upTo && hasTo {
 			c += " AND " + prefix + timeColumn + " <= ?"
-			args = append(args, upperNS)
+			args = append(args, toNS)
 		}
 		return c
 	}
-	// Bound child span start_ns by toNS + 1h so historical queries stay bounded on the
-	// covering index idx_trace_spans_svc_env_time_row without missing child spans of traces
-	// that started near toNS.
-	spanUpperNS := toNS + time.Hour.Nanoseconds()
+	// Spans have no upper bound: a trace that started in the window may reach a service hours later.
 	if strategy == traceByRecency {
-		root := match("ts.", "started_at_ns", toNS, hasTo)
-		span := match("sp.", "start_ns", spanUpperNS, hasTo)
-		return "((" + root + ") OR EXISTS (SELECT 1 FROM trace_spans sp INDEXED BY idx_trace_spans_row_id WHERE sp.trace_row_id = ts.id AND " + span + "))", args
+		root := match("ts.", "started_at_ns", true)
+		span := match("sp.", "start_ns", false)
+		return "((" + root + ") OR EXISTS (SELECT 1 FROM trace_spans sp INDEXED BY idx_trace_spans_row_parent WHERE sp.trace_row_id = ts.id AND " + span + "))", args
 	}
 	// A UNION inside IN (...) drives off idx_trace_summaries_svc_env_start and the covering
 	// idx_trace_spans_svc_env_time_row instead of running a subquery on every summary.
-	root := match("", "started_at_ns", toNS, hasTo)
-	span := match("", "start_ns", spanUpperNS, hasTo)
+	root := match("", "started_at_ns", true)
+	span := match("", "start_ns", false)
 	return "ts.id IN (SELECT id FROM trace_summaries WHERE " + root + " UNION SELECT trace_row_id FROM trace_spans WHERE " + span + ")", args
 }
 
@@ -800,9 +799,9 @@ func (s *Store) GetTrace(ctx context.Context, orgID, orgSlug, traceID string) (*
 }
 
 // QueryServiceMap aggregates cross-service caller -> callee dependency edges
-// where parent.service_id != child.service_id. Reads from the pre-aggregated service_map_1h
-// table first, falling back gracefully to trace_spans for legacy data written before
-// service_map_1h existed or when service_map_1h is empty.
+// where parent.service_id != child.service_id. Whole hours come from the pre-aggregated
+// service_map_1h; spans supply the partial hours at both ends of the window and everything before
+// otel_meta.service_map_since, which was stored before the table was kept.
 func (s *Store) QueryServiceMap(ctx context.Context, orgID, orgSlug string, serviceIDs []string, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error) {
 	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
@@ -820,147 +819,136 @@ func (s *Store) QueryServiceMap(ctx context.Context, orgID, orgSlug string, serv
 	if db == nil {
 		return []core.OTelServiceMapEdge{}, nil
 	}
-
-	if edges, handled, err := queryServiceMapPreagg(ctx, db, serviceIDs, envID, from, to); err != nil {
-		return nil, err
-	} else if handled {
-		return edges, nil
-	}
-
-	return queryServiceMapFromSpans(ctx, db, serviceIDs, envID, from, to)
-}
-
-func queryServiceMapPreagg(ctx context.Context, db *sql.DB, serviceIDs []string, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, bool, error) {
-	var hasAny int
-	err := db.QueryRowContext(ctx, `SELECT 1 FROM service_map_1h LIMIT 1`).Scan(&hasAny)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
+	// One snapshot, so a span ingested between the queries is counted exactly once.
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		// Legacy DBs opened before schema v2 may not have service_map_1h yet.
-		if strings.Contains(err.Error(), "no such table") {
-			return nil, false, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	var where []string
-	var args []any
+	var since int64
+	if err := tx.QueryRowContext(ctx, `SELECT service_map_since FROM otel_meta LIMIT 1`).Scan(&since); err != nil {
+		return nil, err
+	}
+	const hourNS = int64(time.Hour)
+	fromNS, endNS := int64(0), int64(math.MaxInt64) // [fromNS, endNS)
 	if !from.IsZero() {
-		where = append(where, "bucket_ts >= ?")
-		args = append(args, (from.UTC().Unix()/3600)*3600)
+		fromNS = max(from.UTC().UnixNano(), 0)
 	}
 	if !to.IsZero() {
-		where = append(where, "bucket_ts <= ?")
-		args = append(args, (to.UTC().Unix()/3600)*3600)
+		endNS = to.UTC().UnixNano() + 1
 	}
+	// Whole hours [firstNS, lastNS) are read from the table.
+	firstNS := max((fromNS+hourNS-1)/hourNS*hourNS, since*1e9)
+	lastNS := endNS
+	if !to.IsZero() {
+		lastNS = endNS / hourNS * hourNS
+	}
+
+	acc := serviceMapEdges{}
+	if firstNS >= lastNS {
+		if err := acc.addSpans(ctx, tx, serviceIDs, envID, fromNS, endNS); err != nil {
+			return nil, err
+		}
+		return acc.sorted(), nil
+	}
+	if err := acc.addSpans(ctx, tx, serviceIDs, envID, fromNS, firstNS); err != nil {
+		return nil, err
+	}
+	if err := acc.addHours(ctx, tx, serviceIDs, envID, firstNS/1e9, lastNS/1e9); err != nil {
+		return nil, err
+	}
+	if err := acc.addSpans(ctx, tx, serviceIDs, envID, lastNS, endNS); err != nil {
+		return nil, err
+	}
+	return acc.sorted(), nil
+}
+
+type serviceMapTotal struct {
+	edge     core.OTelServiceMapEdge
+	durSumUS int64
+}
+
+// serviceMapEdges sums edges by source and target service.
+type serviceMapEdges map[[2]string]*serviceMapTotal
+
+// addHours adds the service_map_1h buckets in [fromSec, endSec).
+func (m serviceMapEdges) addHours(ctx context.Context, tx *sql.Tx, serviceIDs []string, envID string, fromSec, endSec int64) error {
+	where := []string{"bucket_ts >= ?", "bucket_ts < ?"}
+	args := []any{fromSec, endSec}
 	if envID != "" {
 		where = append(where, "source_environment_id = ? AND target_environment_id = ?")
 		args = append(args, envID, envID)
 	}
-	if len(serviceIDs) > 0 {
-		ph := placeholders(len(serviceIDs))
-		where = append(where, fmt.Sprintf("(source_service_id IN (%s) OR target_service_id IN (%s))", ph, ph))
-		for _, id := range serviceIDs {
-			args = append(args, id)
-		}
-		for _, id := range serviceIDs {
-			args = append(args, id)
-		}
-	}
-
-	q := `SELECT
+	where, args = serviceMapScope(where, args, "source_service_id", "target_service_id", serviceIDs)
+	err := m.add(ctx, tx, `SELECT
 		source_service_id,
 		MAX(source_service_name),
 		target_service_id,
 		MAX(target_service_name),
-		SUM(calls) AS calls,
-		SUM(errors) AS errors,
-		SUM(duration_sum_us) AS dur_sum_us
-		FROM service_map_1h`
-	if len(where) > 0 {
-		q += ` WHERE ` + strings.Join(where, " AND ")
+		SUM(calls),
+		SUM(errors),
+		SUM(duration_sum_us)
+		FROM service_map_1h
+		WHERE `+strings.Join(where, " AND ")+`
+		GROUP BY source_service_id, target_service_id`, args)
+	if err != nil && strings.Contains(err.Error(), "no such table") {
+		return nil // created with the first cross-service edge
 	}
-	q += ` GROUP BY source_service_id, target_service_id
-		ORDER BY calls DESC, source_service_id ASC, target_service_id ASC`
-
-	rows, err := db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-
-	edges := []core.OTelServiceMapEdge{}
-	for rows.Next() {
-		var (
-			e        core.OTelServiceMapEdge
-			durSumUS int64
-		)
-		if err := rows.Scan(
-			&e.SourceServiceID, &e.SourceServiceName,
-			&e.TargetServiceID, &e.TargetServiceName,
-			&e.Calls, &e.Errors, &durSumUS,
-		); err != nil {
-			return nil, false, err
-		}
-		e.ErrorRate = safeRatio(e.Errors, e.Calls)
-		e.AvgMS = avgMS(durSumUS, e.Calls)
-		edges = append(edges, e)
-	}
-	return edges, true, rows.Err()
+	return err
 }
 
-func queryServiceMapFromSpans(ctx context.Context, db *sql.DB, serviceIDs []string, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error) {
+// addSpans adds the edges of child spans that started in [fromNS, endNS).
+func (m serviceMapEdges) addSpans(ctx context.Context, tx *sql.Tx, serviceIDs []string, envID string, fromNS, endNS int64) error {
+	if fromNS >= endNS {
+		return nil
+	}
 	where := []string{
 		"c.parent_span_id != ''",
 		"p.service_id != c.service_id",
+		"c.start_ns >= ?",
+		"c.start_ns < ?",
 	}
-	var args []any
-
-	if !from.IsZero() {
-		where = append(where, "c.start_ns >= ?")
-		args = append(args, from.UTC().UnixNano())
-	}
-	if !to.IsZero() {
-		where = append(where, "c.start_ns <= ?")
-		args = append(args, to.UTC().UnixNano())
-	}
+	args := []any{fromNS, endNS}
 	if envID != "" {
 		where = append(where, "c.environment_id = ? AND p.environment_id = ?")
 		args = append(args, envID, envID)
 	}
-	if len(serviceIDs) > 0 {
-		ph := placeholders(len(serviceIDs))
-		where = append(where, fmt.Sprintf("(p.service_id IN (%s) OR c.service_id IN (%s))", ph, ph))
-		for _, id := range serviceIDs {
-			args = append(args, id)
-		}
-		for _, id := range serviceIDs {
-			args = append(args, id)
-		}
-	}
-
-	q := `SELECT
+	where, args = serviceMapScope(where, args, "p.service_id", "c.service_id", serviceIDs)
+	return m.add(ctx, tx, `SELECT
 		p.service_id,
 		MAX(p.service_name),
 		c.service_id,
 		MAX(c.service_name),
-		COUNT(*) AS calls,
-		SUM(CASE WHEN c.status = 'error' THEN 1 ELSE 0 END) AS errors,
-		SUM(c.duration_us) AS dur_sum_us
+		COUNT(*),
+		SUM(CASE WHEN c.status = 'error' THEN 1 ELSE 0 END),
+		SUM(c.duration_us)
 		FROM trace_spans c
 		JOIN trace_spans p ON p.trace_id = c.trace_id AND p.span_id = c.parent_span_id
-		WHERE ` + strings.Join(where, " AND ") + `
-		GROUP BY p.service_id, c.service_id
-		ORDER BY calls DESC, p.service_id ASC, c.service_id ASC`
+		WHERE `+strings.Join(where, " AND ")+`
+		GROUP BY p.service_id, c.service_id`, args)
+}
 
-	rows, err := db.QueryContext(ctx, q, args...)
+func serviceMapScope(where []string, args []any, source, target string, serviceIDs []string) ([]string, []any) {
+	if len(serviceIDs) == 0 {
+		return where, args
+	}
+	ph := placeholders(len(serviceIDs))
+	where = append(where, fmt.Sprintf("(%s IN (%s) OR %s IN (%s))", source, ph, target, ph))
+	for range 2 {
+		for _, id := range serviceIDs {
+			args = append(args, id)
+		}
+	}
+	return where, args
+}
+
+func (m serviceMapEdges) add(ctx context.Context, tx *sql.Tx, query string, args []any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-
-	edges := []core.OTelServiceMapEdge{}
 	for rows.Next() {
 		var (
 			e        core.OTelServiceMapEdge
@@ -971,13 +959,39 @@ func queryServiceMapFromSpans(ctx context.Context, db *sql.DB, serviceIDs []stri
 			&e.TargetServiceID, &e.TargetServiceName,
 			&e.Calls, &e.Errors, &durSumUS,
 		); err != nil {
-			return nil, err
+			return err
 		}
-		e.ErrorRate = safeRatio(e.Errors, e.Calls)
-		e.AvgMS = avgMS(durSumUS, e.Calls)
-		edges = append(edges, e)
+		k := [2]string{e.SourceServiceID, e.TargetServiceID}
+		t := m[k]
+		if t == nil {
+			m[k] = &serviceMapTotal{edge: e, durSumUS: durSumUS}
+			continue
+		}
+		t.edge.SourceServiceName = max(t.edge.SourceServiceName, e.SourceServiceName)
+		t.edge.TargetServiceName = max(t.edge.TargetServiceName, e.TargetServiceName)
+		t.edge.Calls += e.Calls
+		t.edge.Errors += e.Errors
+		t.durSumUS += durSumUS
 	}
-	return edges, rows.Err()
+	return rows.Err()
+}
+
+// sorted returns the edges with the busiest first.
+func (m serviceMapEdges) sorted() []core.OTelServiceMapEdge {
+	out := make([]core.OTelServiceMapEdge, 0, len(m))
+	for _, t := range m {
+		t.edge.ErrorRate = safeRatio(t.edge.Errors, t.edge.Calls)
+		t.edge.AvgMS = avgMS(t.durSumUS, t.edge.Calls)
+		out = append(out, t.edge)
+	}
+	slices.SortFunc(out, func(a, b core.OTelServiceMapEdge) int {
+		return cmp.Or(
+			cmp.Compare(b.Calls, a.Calls),
+			cmp.Compare(a.SourceServiceID, b.SourceServiceID),
+			cmp.Compare(a.TargetServiceID, b.TargetServiceID),
+		)
+	})
+	return out
 }
 
 func placeholders(n int) string {

@@ -197,6 +197,8 @@ func (b *Box) NewOrgKey(orgID string) (*core.OrgKey, error) {
 	return &core.OrgKey{OrgID: orgID, WrappedDEK: append(nonce, ct...), KEKVersion: KEKVersion, CreatedAt: time.Now().UTC()}, nil
 }
 
+const dekLoadTimeout = 15 * time.Second
+
 func (b *Box) dek(ctx context.Context, orgID string) (cipher.AEAD, error) {
 	b.mu.RLock()
 	a, ok := b.deks[orgID]
@@ -207,7 +209,10 @@ func (b *Box) dek(ctx context.Context, orgID string) (cipher.AEAD, error) {
 	if b.keys == nil {
 		return nil, errors.New("secrets: no key source configured")
 	}
-	v, err, _ := b.dekSF.Do(orgID, func() (any, error) {
+	// The load is shared, so it must not end with the request that happened to start it.
+	ch := b.dekSF.DoChan(orgID, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dekLoadTimeout)
+		defer cancel()
 		b.mu.RLock()
 		if cached, ok := b.deks[orgID]; ok {
 			b.mu.RUnlock()
@@ -235,10 +240,15 @@ func (b *Box) dek(ctx context.Context, orgID string) (cipher.AEAD, error) {
 		b.mu.Unlock()
 		return aead, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("secrets: org key: %w", ctx.Err())
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(cipher.AEAD), nil
 	}
-	return v.(cipher.AEAD), nil
 }
 
 // VariableAAD binds a ciphertext to its row: org|project|environment|service|key.

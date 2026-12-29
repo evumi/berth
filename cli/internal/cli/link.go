@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/evumi/berth/cli/catalog"
+	linkids "github.com/evumi/berth/cli/internal/link"
 )
 
 const projectLinkRelPath = ".berth/project.json"
@@ -30,15 +32,85 @@ type projectLink struct {
 	Environment string `json:"env,omitempty"`
 }
 
-func envOrDefault(envKey, fallback string) string {
-	if v := os.Getenv(envKey); v != "" {
-		return v
-	}
-	return fallback
+func (l projectLink) ids() linkids.IDs {
+	return linkids.IDs{Org: l.Org, Project: l.Project, Service: l.Service, Env: l.Environment}
 }
 
-// readProjectLink searches from the current directory upward for .berth/project.json.
-// Invalid, oversized, or symlinked files are ignored so they never break commands.
+// envIDs are the BERTH_* variables behind the ID flags.
+var envIDs = map[string]string{"org": "BERTH_ORG", "project": "BERTH_PROJECT", "service": "BERTH_SERVICE", "env": "BERTH_ENV"}
+
+// fill completes the ID flags a command has. A flag the user typed is left alone, also when
+// it is empty (--env "" asks for production). needsExplicit names the flags a link must not
+// choose for command.
+func (l projectLink) fill(command string, fs *flag.FlagSet, flags map[string]*string, needsExplicit func(string) bool) error {
+	typed := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { typed[f.Name] = true })
+	// A variable counts even when the command has no flag for it: the shell is then set up
+	// for another resource than the directory.
+	given := func(name string) string {
+		if p := flags[name]; p != nil {
+			return *p
+		}
+		return os.Getenv(envIDs[name])
+	}
+	filled := l.ids().Fill(linkids.IDs{Org: given("org"), Project: given("project"), Service: given("service"), Env: given("env")})
+	for _, name := range []string{"org", "project", "service", "env"} {
+		p, id := flags[name], filled.Get(name)
+		if p == nil || *p != "" || typed[name] || id == "" {
+			continue
+		}
+		if needsExplicit != nil && needsExplicit(name) {
+			return linkids.ExplicitError("berth "+command, "--"+name+" (or "+envIDs[name]+")")
+		}
+		*p = id
+	}
+	return nil
+}
+
+// resolvePanel picks the panel a command talks to: --panel or BERTH_PANEL, the linked panel,
+// the saved default. A link file arrives with a repository, so its panel is used only when
+// the user already signed in to it, and never together with BERTH_TOKEN. IDs of a panel that
+// is not the one in use are dropped from link.
+func (s store) resolvePanel(ctx context.Context, explicit string, link *projectLink, errOut io.Writer) (string, error) {
+	panel, err := explicit, error(nil)
+	switch {
+	case explicit != "":
+	case link.Panel == "":
+		panel, err = s.defaultPanel(ctx)
+	default:
+		reason := ""
+		if s.token != "" {
+			reason = "BERTH_TOKEN is not sent to a panel chosen by a file"
+		} else if _, err := s.read(link.Panel); err != nil {
+			reason = "you are not signed in to it"
+		}
+		if reason == "" {
+			panel = link.Panel
+			break
+		}
+		panel, err = s.defaultPanel(ctx)
+		if err != nil {
+			return "", fmt.Errorf("ignoring panel %s from %s: %s; use --panel or BERTH_PANEL if you trust it: %w", link.Panel, projectLinkRelPath, reason, err)
+		}
+		if panel != link.Panel {
+			fmt.Fprintf(errOut, "Ignoring panel %s from %s: %s. Using %s.\n", link.Panel, projectLinkRelPath, reason, panel)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if panel, err = normalizePanel(panel); err != nil {
+		return "", err
+	}
+	if link.Panel != "" && link.Panel != panel {
+		*link = projectLink{}
+	}
+	return panel, nil
+}
+
+// readProjectLink searches from the current directory upward for .berth/project.json, up to
+// the repository root or the home directory. Invalid, oversized or symlinked files and files
+// of other users are ignored so they never break commands.
 func readProjectLink() projectLink {
 	link, _, _ := findProjectLink()
 	return link
@@ -49,18 +121,26 @@ func findProjectLink() (projectLink, string, bool) {
 	if err != nil {
 		return projectLink{}, "", false
 	}
+	var home os.FileInfo
+	if h, err := os.UserHomeDir(); err == nil {
+		home, _ = os.Stat(h)
+	}
 	dir := cwd
 	for range 32 {
 		berthDir := filepath.Join(dir, ".berth")
 		di, err := os.Lstat(berthDir)
-		if err == nil && di.IsDir() && di.Mode()&os.ModeSymlink == 0 {
+		if err == nil && di.IsDir() && ownedByUser(di) {
 			p := filepath.Join(berthDir, "project.json")
-			fi, err := os.Lstat(p)
-			if err == nil && fi.Mode().IsRegular() && fi.Size() <= 16<<10 {
-				if link, ok := parseProjectLinkFile(p); ok {
-					return link, p, true
-				}
+			if link, ok := parseProjectLinkFile(p); ok {
+				return link, p, true
 			}
+		}
+		// .git is a file in worktrees and submodules.
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			break
+		}
+		if fi, err := os.Stat(dir); err == nil && home != nil && os.SameFile(fi, home) {
+			break
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -72,8 +152,21 @@ func findProjectLink() (projectLink, string, bool) {
 }
 
 func parseProjectLinkFile(path string) (projectLink, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) > 16<<10 {
+	const limit = 16 << 10
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || !ownedByUser(fi) {
+		return projectLink{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return projectLink{}, false
+	}
+	defer f.Close()
+	if cur, err := f.Stat(); err != nil || !os.SameFile(fi, cur) {
+		return projectLink{}, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(b) > limit {
 		return projectLink{}, false
 	}
 	var link projectLink
@@ -126,7 +219,13 @@ const linkHelp = `Project directory link (.berth/project.json):
                                    Save contextual defaults to .berth/project.json (zero secrets)
   berth link --unlink              Remove .berth/project.json from the current directory
 
-Precedence: CLI flags > BERTH_* env vars > .berth/project.json > saved defaults.
+Precedence: CLI flags > BERTH_* env vars > .berth/project.json > saved defaults. For berth
+publish and static patch an existing .berth/site.json comes before the link.
+
+The link is found from the current directory up to the repository root or your home directory.
+Its panel is used only when you are signed in to it, never with BERTH_TOKEN. Its IDs apply
+only next to matching ones: another --service does not use the linked environment.
+Destructive commands need their target as a flag or BERTH_* variable.
 `
 
 func linkCommand(args []string, out, errOut io.Writer) error {

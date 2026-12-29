@@ -710,13 +710,13 @@ func (s *Store) pruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hot
 	if watermark == 0 {
 		return nil
 	}
+	if err := advanceWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now); err != nil {
+		return err
+	}
 	if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
 		`DELETE FROM edge_traffic_hourly WHERE rowid IN (SELECT rowid FROM edge_traffic_hourly WHERE hour_unix < ? LIMIT ?)`,
 		cutoff, telemetryPruneChunk); err != nil {
 		return err
-	}
-	if prev := loadWatermark(ctx, hdb, "edge_daily_pruned_before"); cutoff > prev {
-		_ = saveWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now)
 	}
 	_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc < ?`, cutoff)
 	if reclaim {
@@ -747,6 +747,16 @@ func loadWatermark(ctx context.Context, db *sql.DB, dataset string) int64 {
 		return 0
 	}
 	return ts
+}
+
+// advanceWatermark records that rows before ts are being pruned. It comes before the delete, which
+// gives up the write lock between chunks and may be cut short: a day that is only partly deleted
+// must never be rolled up again from what is left.
+func advanceWatermark(ctx context.Context, db *sql.DB, dataset string, ts int64, now time.Time) error {
+	if ts <= loadWatermark(ctx, db, dataset) {
+		return nil
+	}
+	return saveWatermark(ctx, db, dataset, ts, now)
 }
 
 func saveWatermark(ctx context.Context, db *sql.DB, dataset string, ts int64, now time.Time) error {

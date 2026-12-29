@@ -89,6 +89,8 @@ type invocation struct {
 	strs  map[string]*string
 	ints  map[string]*int
 	bools map[string]*bool
+	// ids are the flags with a BERTH_* default; a project link may fill them too.
+	ids map[string]*string
 	// transfer flags
 	file, output, contentType string
 	plain                     bool
@@ -105,8 +107,7 @@ type invocation struct {
 
 // bind declares the spec's flags on fs and returns the invocation that reads them.
 func (s *spec) bind(fs *flag.FlagSet) *invocation {
-	in := &invocation{spec: s, query: url.Values{}, set: map[string]bool{}, strs: map[string]*string{}, ints: map[string]*int{}, bools: map[string]*bool{}}
-	link := readProjectLink()
+	in := &invocation{spec: s, query: url.Values{}, set: map[string]bool{}, strs: map[string]*string{}, ids: map[string]*string{}, ints: map[string]*int{}, bools: map[string]*bool{}}
 	declared := map[string]bool{}
 	declare := func(name, usage, env string) {
 		if declared[name] {
@@ -116,20 +117,11 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 		def := ""
 		if env != "" {
 			def = os.Getenv(env)
-			if def == "" {
-				switch env {
-				case "BERTH_ORG":
-					def = link.Org
-				case "BERTH_PROJECT":
-					def = link.Project
-				case "BERTH_SERVICE":
-					def = link.Service
-				case "BERTH_ENV":
-					def = link.Environment
-				}
-			}
 		}
 		in.strs[name] = fs.String(name, def, usage)
+		if env != "" {
+			in.ids[name] = in.strs[name]
+		}
 	}
 	for _, p := range s.cmd.Params {
 		switch p.In {
@@ -312,7 +304,7 @@ func (in *invocation) loader(flag, path string) catalog.Loader {
 	return func() (any, error) { return readValueFile(path) }
 }
 
-// given reports whether a flag was typed, or filled from its BERTH_* environment default.
+// given reports whether a flag was typed, or filled from its BERTH_* variable or the link.
 func (in *invocation) given(flag string) bool {
 	if in.spec.name == "sandbox publish-static" && (flag == "project-id" || flag == "service-id") && in.set[strings.TrimSuffix(flag, "-id")] {
 		return true

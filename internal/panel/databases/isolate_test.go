@@ -525,3 +525,55 @@ func TestExistingPostgresPreviewHosts(t *testing.T) {
 		})
 	}
 }
+
+// lostIsolator fails after the node may have started, like a timed-out agent call.
+type lostIsolator struct {
+	fakeIsolator
+	failEnv string
+	err     error
+	onFail  func()
+}
+
+func (f *lostIsolator) Provision(ctx context.Context, db *core.Service, envID, name, password, mode string) error {
+	if envID == f.failEnv {
+		f.onFail()
+		return f.err
+	}
+	return f.fakeIsolator.Provision(ctx, db, envID, name, password, mode)
+}
+
+func (f *lostIsolator) Deprovision(ctx context.Context, db *core.Service, envID, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.fakeIsolator.Deprovision(ctx, db, envID, name)
+}
+
+func TestFailedPostgresBindUndoesEveryHostItReached(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want int // hosts undone
+	}{
+		"lost answer":  {err: context.DeadlineExceeded, want: 2},
+		"nothing sent": {err: &LinkConflictError{Message: "no running primary"}, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := setup(t)
+			db := f.newDB(t, "postgres")
+			_, hosts, _, _, _, err := linkExistingHosts(ctx, f.os, db)
+			if err != nil || len(hosts) != 2 {
+				t.Fatalf("hosts = %d, %v; want 2", len(hosts), err)
+			}
+			iso := &lostIsolator{failEnv: hosts[1].ID, err: tc.err, onFail: cancel}
+			f.m.Isolator = iso
+			if _, err := f.m.PrepareLinkExistingPostgres(ctx, f.ms, f.org, db.ID, "app", ""); !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want %v", err, tc.err)
+			}
+			if len(iso.deprovisioned) != tc.want {
+				t.Fatalf("undone on %v, want %d hosts", iso.deprovisioned, tc.want)
+			}
+		})
+	}
+}

@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import threading
 import unittest
@@ -211,56 +212,38 @@ class SandboxClientTest(unittest.TestCase):
         c.close()
 
 
-class _FakeHTTPResp:
-    def __init__(self, body, status=200, headers=None):
+class FakeResponse(io.BytesIO):
+    """What urllib's opener returns, from memory."""
+
+    def __init__(self, body, status=200, content_type="application/json"):
+        super().__init__(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
         self.status = status
-        self._headers = {"Content-Type": "application/json", **(headers or {})}
-        self._raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
-        self.will_close = False
-
-    def getheader(self, name, default=None):
-        for k, v in self._headers.items():
-            if k.lower() == name.lower():
-                return v
-        return default
-
-    def read(self, n=-1):
-        if n is None or n < 0:
-            out, self._raw = self._raw, b""
-            return out
-        out, self._raw = self._raw[:n], self._raw[n:]
-        return out
+        self.headers = {"Content-Type": content_type}
+        self.length = 0
 
 
-class _FakeConn:
-    def __init__(self, host, port, timeout=None, context=None, *, handler):
-        self.host = host
-        self.port = port
-        self.timeout = timeout
-        self.sock = mock.Mock()
-        self._handler = handler
-        self._resp = None
+def patch_open(handler):
+    """Answers every request with handler(method, url, timeout, body)."""
 
-    def request(self, method, target, body=None, headers=None):
-        self._resp = self._handler(method, f"https://{self.host}{target}", self.timeout, body, headers or {})
+    def fake_open(self, req, data=None, timeout=None):
+        body = req.data
+        if body is not None and not isinstance(body, (bytes, bytearray)):
+            body = b"".join(body)
+        return handler(req.get_method(), req.full_url, timeout, body)
 
-    def getresponse(self):
-        return self._resp
-
-    def close(self):
-        self.sock = None
+    return mock.patch("urllib.request.OpenerDirector.open", fake_open)
 
 
 class SandboxClientUnitTest(unittest.TestCase):
     def test_body_cut_short_is_a_network_error(self):
-        class Cut(_FakeHTTPResp):
+        class Cut(FakeResponse):
             def read(self, n=-1):
                 raise http.client.IncompleteRead(b"{", 10)
 
-        def handler(method, url, timeout, body, headers):
+        def handler(method, url, timeout, body):
             return Cut({})
 
-        with mock.patch("http.client.HTTPSConnection", side_effect=lambda h, p, timeout=None, context=None: _FakeConn(h, p, timeout, context, handler=handler)):
+        with patch_open(handler):
             with SandboxDataClient("https://sbx.example", TOKEN, max_retries=0) as data, SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN, max_retries=0) as panel:
                 for call in (
                     lambda: panel.get("sbx_1"),
@@ -274,11 +257,11 @@ class SandboxClientUnitTest(unittest.TestCase):
     def test_timeouts_for_exec_create_and_snapshot(self):
         calls = []
 
-        def handler(method, url, timeout, body, headers):
+        def handler(method, url, timeout, body):
             calls.append((method, url, timeout, json.loads(body.decode("utf-8")) if body else None))
-            return _FakeHTTPResp({"id": "sbx_1", "status": "running", "exit_code": 0})
+            return FakeResponse({"id": "sbx_1", "status": "running", "exit_code": 0})
 
-        with mock.patch("http.client.HTTPSConnection", side_effect=lambda h, p, timeout=None, context=None: _FakeConn(h, p, timeout, context, handler=handler)):
+        with patch_open(handler):
             with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN) as c:
                 c.get("sbx_1")
                 self.assertEqual(calls[-1][2], 90.0)
@@ -322,11 +305,11 @@ class SandboxClientUnitTest(unittest.TestCase):
     def test_kill_reason_trim_and_positive_query_params(self):
         calls = []
 
-        def handler(method, url, timeout, body, headers):
+        def handler(method, url, timeout, body):
             calls.append((method, url, json.loads(body.decode("utf-8")) if body else None))
-            return _FakeHTTPResp({"id": "sbx_1", "status": "stopped", "items": [], "entries": []})
+            return FakeResponse({"id": "sbx_1", "status": "stopped", "items": [], "entries": []})
 
-        with mock.patch("http.client.HTTPSConnection", side_effect=lambda h, p, timeout=None, context=None: _FakeConn(h, p, timeout, context, handler=handler)):
+        with patch_open(handler):
             with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN) as c:
                 c.kill("sbx_1")
                 self.assertEqual(calls[-1], ("POST", "https://panel.example/api/v1/orgs/org_1/sandboxes/sbx_1/kill", {}))
@@ -355,34 +338,6 @@ class SandboxClientUnitTest(unittest.TestCase):
                 with self.assertRaises(BerthSandboxError) as cm:
                     c.kill("   ")
                 self.assertEqual(cm.exception.code, "bad_request")
-
-    def test_keepalive_pool_reuse_and_stale_socket_retry(self):
-        created = []
-        fail_reused_once = [True]
-
-        class _ReuseConn(_FakeConn):
-            def request(self, method, target, body=None, headers=None):
-                if self is created[0] and fail_reused_once[0] and len(created) == 1 and getattr(self, "_used", False):
-                    fail_reused_once[0] = False
-                    raise http.client.RemoteDisconnected("stale keep-alive socket")
-                self._used = True
-                super().request(method, target, body=body, headers=headers)
-
-        def make_conn(h, p, timeout=None, context=None):
-            c = _ReuseConn(h, p, timeout, context, handler=lambda *a: _FakeHTTPResp({"items": []}))
-            created.append(c)
-            return c
-
-        with mock.patch("http.client.HTTPSConnection", side_effect=make_conn):
-            with SandboxClient(base_url="https://panel.example", org_id="org_1", token=TOKEN) as c:
-                c.list()
-                self.assertEqual(len(created), 1)
-                # Second call reuses conn 0, hits RemoteDisconnected once, retries on fresh conn 1!
-                c.list()
-                self.assertEqual(len(created), 2)
-                # Third call reuses warm conn 1 without creating conn 2!
-                c.list()
-                self.assertEqual(len(created), 2)
 
 
 if __name__ == "__main__":

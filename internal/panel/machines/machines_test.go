@@ -734,6 +734,13 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 			t.Fatalf("standalone_runner user_data missing %q", want)
 		}
 	}
+	// Workflows call `docker buildx` and `docker compose`; the distribution's package has neither.
+	if strings.Contains(runnerUD, "-qq docker.io") {
+		t.Fatal("standalone_runner installs docker.io, which lacks the buildx and compose plugins")
+	}
+	if !strings.Contains(nodeUD, "docker-buildx-plugin docker-compose-plugin") {
+		t.Fatal("berth_node installs Docker without the buildx and compose plugins")
+	}
 	for name, script := range map[string]string{"berth_node": nodeUD, "standalone_runner": runnerUD} {
 		cmd := exec.Command("sh", "-n")
 		cmd.Stdin = strings.NewReader(script)

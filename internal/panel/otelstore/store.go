@@ -687,7 +687,7 @@ func openDBPair(ctx context.Context, path, expectedOrgID string, create bool, in
 	v.Add("_pragma", "journal_mode(WAL)")
 	v.Add("_pragma", "synchronous(NORMAL)")
 	v.Add("_pragma", "foreign_keys(1)")
-	v.Add("_pragma", "cache_size(-8000)")
+	v.Add("_pragma", "cache_size(-4000)")
 	v.Add("_pragma", "temp_store(MEMORY)")
 	v.Add("_pragma", "mmap_size(67108864)")
 	v.Add("_txlock", "immediate")
@@ -747,7 +747,7 @@ func openDBPair(ctx context.Context, path, expectedOrgID string, create bool, in
 	rv.Add("_pragma", "busy_timeout(5000)")
 	rv.Add("_pragma", "journal_mode(WAL)")
 	rv.Add("_pragma", "query_only(1)")
-	rv.Add("_pragma", "cache_size(-8000)")
+	rv.Add("_pragma", "cache_size(-2000)")
 	rv.Add("_pragma", "temp_store(MEMORY)")
 	rv.Add("_pragma", "mmap_size(67108864)")
 	rdb, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+rv.Encode())
@@ -755,8 +755,7 @@ func openDBPair(ctx context.Context, path, expectedOrgID string, create bool, in
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("open reader %s: %w", filepath.Base(path), err)
 	}
-	rdb.SetMaxOpenConns(4)
-	rdb.SetMaxIdleConns(4)
+	telemetry.LimitReaders(rdb)
 	return db, rdb, nil
 }
 
@@ -787,11 +786,13 @@ func verifyOrInitMeta(ctx context.Context, db *sql.DB, expectedOrgID string, all
 }
 
 func initTracesSchema(ctx context.Context, db *sql.DB) error {
+	// service_map_since is the first hour service_map_1h fully covers; see QueryServiceMap.
 	const ddl = `
 CREATE TABLE IF NOT EXISTS otel_meta (
 	org_id TEXT PRIMARY KEY,
 	schema_version INTEGER NOT NULL,
-	created_at INTEGER NOT NULL
+	created_at INTEGER NOT NULL,
+	service_map_since INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS acked_batches (
@@ -859,11 +860,12 @@ CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_start
 	ON trace_spans(trace_id, start_ns ASC);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_svc_env_time_row
 	ON trace_spans(service_id, environment_id, start_ns DESC, trace_row_id);
-CREATE INDEX IF NOT EXISTS idx_trace_spans_row_id
-	ON trace_spans(trace_row_id);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_row_parent
+	ON trace_spans(trace_row_id, parent_span_id);
 CREATE INDEX IF NOT EXISTS idx_trace_spans_start
 	ON trace_spans(start_ns);
 DROP INDEX IF EXISTS idx_trace_spans_svc_time;
+DROP INDEX IF EXISTS idx_trace_spans_row_id;
 
 CREATE TABLE IF NOT EXISTS trace_usage (
 	service_id TEXT NOT NULL,
@@ -880,7 +882,18 @@ CREATE TABLE IF NOT EXISTS trace_usage (
 	if err := ensureTableColumn(ctx, db, "trace_summaries", "request_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_trace_summaries_request_id ON trace_summaries(request_id) WHERE request_id != ''`)
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_trace_summaries_request_id ON trace_summaries(request_id) WHERE request_id != ''`); err != nil {
+		return err
+	}
+	// Spans stored before service_map_1h existed were never counted in it, so in an older file it
+	// is complete only from the hour after the newest of them. -1 marks "not worked out yet" in
+	// case the panel stops between the two statements.
+	if err := ensureTableColumn(ctx, db, "otel_meta", "service_map_since", "INTEGER NOT NULL DEFAULT -1"); err != nil {
+		return err
+	}
+	_, err := db.ExecContext(ctx, `UPDATE otel_meta
+		SET service_map_since = COALESCE((SELECT (MAX(start_ns) / 3600000000000 + 1) * 3600 FROM trace_spans), 0)
+		WHERE service_map_since < 0`)
 	return err
 }
 

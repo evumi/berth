@@ -99,6 +99,11 @@ export class DocumentCollection<T extends object> {
     await this.execute(`INSERT INTO ${TABLE} (collection, id, data) VALUES (?, ?, ?)`, [this.name, id, text]);
     return { insertedId: id };
   }
+  /**
+   * Inserts up to 1000 documents in statements of 200. Each statement is atomic, the call is not:
+   * when a later one fails (a duplicate _id, a lost connection), the earlier documents stay. Up to
+   * 200 documents are therefore inserted all or nothing.
+   */
   async insertMany(documents: readonly (Omit<T, '_id'> & { _id?: string })[]): Promise<{ insertedIds: string[]; insertedCount: number }> {
     if (!Array.isArray(documents)) invalid('documents must be an array');
     if (documents.length === 0) return { insertedIds: [], insertedCount: 0 };
@@ -146,6 +151,11 @@ export class DocumentCollection<T extends object> {
     const rows = await this.execute(`UPDATE ${TABLE} SET data = ${u.sql} WHERE collection = ? AND (${f.sql}) RETURNING id`, [...u.args, this.name, ...f.args]);
     return { matchedCount: rows.length };
   }
+  /**
+   * Runs up to 1000 operations in order, consecutive inserts in statements of 200. All operations
+   * are validated before the first one runs, but there is no surrounding transaction: when one
+   * fails, those before it stay applied and the later ones do not run.
+   */
   async bulkWrite(operations: readonly BulkWriteOperation<T>[]): Promise<BulkWriteResult> {
     if (!Array.isArray(operations)) invalid('operations must be an array');
     if (operations.length > 1000) invalid('bulkWrite is limited to 1000 operations');

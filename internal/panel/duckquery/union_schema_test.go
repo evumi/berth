@@ -1,6 +1,7 @@
 package duckquery
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,5 +96,30 @@ func TestNeedsUnionByNameAutoSchemaDetection(t *testing.T) {
 	}
 	if !strings.Contains(sqlMixed, "union_by_name=true") {
 		t.Fatalf("mixed-schema files must enable union_by_name=true:\n%s", sqlMixed)
+	}
+}
+
+// Footers are read in the panel process, so a query over many files must not open each of them.
+func TestNeedsUnionByNameSkipsProbeForManyFiles(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "p.parquet")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[struct {
+		OrgID string `parquet:"org_id"`
+	}](f)
+	if err := errors.Join(w.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	files := make([]string, maxSchemaProbeFiles+1)
+	for i := range files {
+		files[i] = p
+	}
+	if needsUnionByName(files[:maxSchemaProbeFiles], nil) {
+		t.Error("identical files were not probed")
+	}
+	if !needsUnionByName(files, nil) {
+		t.Error("footers were read for more files than the limit")
 	}
 }

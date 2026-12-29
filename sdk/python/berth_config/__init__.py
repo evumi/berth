@@ -53,89 +53,6 @@ def _clone(v: Any) -> Any:
     return copy.deepcopy(v)
 
 
-class _ConnectionPool:
-    """Thread-safe LIFO HTTP/HTTPS keep-alive connection pool backed by stdlib http.client."""
-
-    def __init__(self, scheme: str, host: str, port: Optional[int], *, max_idle: int = 16) -> None:
-        self._scheme = scheme
-        self._host = host
-        self._port = port
-        self._max_idle = max(1, int(max_idle))
-        self._lock = threading.Lock()
-        self._idle: list[http.client.HTTPConnection] = []
-        self._closed = False
-
-    def acquire(self, timeout: Optional[float]) -> tuple[http.client.HTTPConnection, bool]:
-        """Return (conn, reused). Raises OSError if closed."""
-        with self._lock:
-            if self._closed:
-                raise OSError("connection pool is closed")
-            while self._idle:
-                conn = self._idle.pop()
-                if conn.sock is not None:
-                    conn.timeout = timeout
-                    try:
-                        conn.sock.settimeout(timeout)
-                    except OSError:
-                        _safe_close(conn)
-                        continue
-                    return conn, True
-                _safe_close(conn)
-        return self._new_connection(timeout), False
-
-    def _new_connection(self, timeout: Optional[float]) -> http.client.HTTPConnection:
-        if self._scheme == "https":
-            return http.client.HTTPSConnection(
-                self._host,
-                self._port,
-                timeout=timeout,
-                context=_shared_ssl_context(),
-            )
-        return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
-
-    def release(self, conn: http.client.HTTPConnection, reusable: bool) -> None:
-        if not reusable or conn.sock is None:
-            _safe_close(conn)
-            return
-        discard: Optional[http.client.HTTPConnection] = None
-        with self._lock:
-            if self._closed:
-                discard = conn
-            elif len(self._idle) >= self._max_idle:
-                # LIFO keeps the hottest sockets warm; evict the oldest idle socket.
-                discard = self._idle.pop(0)
-                self._idle.append(conn)
-            else:
-                self._idle.append(conn)
-        if discard is not None:
-            _safe_close(discard)
-
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            conns = self._idle
-            self._idle = []
-        for conn in conns:
-            _safe_close(conn)
-
-
-def _safe_close(conn: http.client.HTTPConnection) -> None:
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
-_STALE_CONN_ERRORS = (
-    http.client.RemoteDisconnected,
-    http.client.BadStatusLine,
-    http.client.CannotSendRequest,
-    http.client.ResponseNotReady,
-    ConnectionResetError,
-    BrokenPipeError,
-)
-
-
 class BerthConfigError(Exception):
     """code: unauthorized, not_found, bad_request, unavailable, rate_limited, timeout, network,
     invalid_response, missing_env, fallback, closed, subscriber."""
@@ -193,15 +110,11 @@ class Client:
         url = url if url is not None else os.environ.get("BERTH_CONFIG_URL", "")
         self._token = token if token is not None else os.environ.get("BERTH_CONFIG_TOKEN", "")
         self._endpoint = None
-        self._pool: Optional[_ConnectionPool] = None
         if url and self._token:
             base = url.rstrip("/")
             if base.endswith("/v1"):
                 base = base[:-3]
-            ep = urllib.parse.urlsplit(base + "/v1/config")
-            self._endpoint = ep
-            if ep.hostname:
-                self._pool = _ConnectionPool(ep.scheme or "http", ep.hostname, ep.port, max_idle=4)
+            self._endpoint = urllib.parse.urlsplit(base + "/v1/config")
         self._fallback = fallback
         self._timeout = timeout
         self._wait = min(60, max(1, int(wait)))
@@ -265,7 +178,7 @@ class Client:
         return unsubscribe
 
     def close(self) -> None:
-        """Stops the poll thread, aborts its in-flight request, and closes pooled sockets."""
+        """Stops the poll thread and aborts its in-flight request. Cached reads keep working."""
         self._stop.set()
         with self._lock:
             self._subs.clear()
@@ -278,8 +191,6 @@ class Client:
         t = self._thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout=2)
-        if self._pool is not None:
-            self._pool.close()
 
     def __enter__(self) -> "Client":
         return self
@@ -333,17 +244,12 @@ class Client:
         return doc
 
     def _request(self, long_poll: bool) -> bool:
-        """One request over the keep-alive pool. On 200 stores the document. Returns True when changed."""
+        """One request. On 200 stores the document. Returns True when it changed."""
         ep = self._endpoint
-        pool = self._pool
-        assert ep is not None and pool is not None
+        assert ep is not None
         path = ep.path
         timeout = self._timeout
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "Accept": "application/json",
-            "Connection": "keep-alive",
-        }
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
         with self._lock:
             etag = self._etag
         if long_poll:
@@ -351,49 +257,35 @@ class Client:
             timeout += self._wait
             if etag:
                 headers["If-None-Match"] = etag
-
-        res: Optional[http.client.HTTPResponse] = None
-        body = b""
-        for attempt in range(2):
-            try:
-                conn, reused = pool.acquire(timeout)
-            except OSError as e:
+        # A connection per request: a pooled socket would be shared with a forked child, and at
+        # one long poll a minute there is little to save.
+        if ep.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                ep.hostname, ep.port, timeout=timeout, context=_shared_ssl_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(ep.hostname, ep.port, timeout=timeout)
+        try:
+            conn.connect()
+            # Registered after connect so close() always has a socket to shut down; a close()
+            # that ran before this point is seen through _stop.
+            with self._lock:
                 if self._stop.is_set():
-                    raise BerthConfigError("closed", "client closed") from e
-                raise BerthConfigError("network", f"{type(e).__name__}: {e}") from e
-            keep = False
-            try:
-                if conn.sock is None:
-                    conn.connect()
-                # Register active socket so close() can shut it down immediately during long-poll.
-                with self._lock:
-                    if self._stop.is_set():
-                        raise BerthConfigError("closed", "client closed")
-                    self._conn = conn
-                conn.request("GET", path, headers=headers)
-                res = conn.getresponse()
-                body = res.read()
-                keep = (not res.will_close) and (not self._stop.is_set())
-                break
-            except _STALE_CONN_ERRORS as e:
-                if reused and attempt == 0 and not self._stop.is_set():
-                    continue
-                if self._stop.is_set():
-                    raise BerthConfigError("closed", "client closed") from e
-                raise BerthConfigError("network", f"{type(e).__name__}: {e}") from e
-            except (socket.timeout, TimeoutError) as e:
-                raise BerthConfigError("timeout", f"request timed out after {timeout:g} s") from e
-            except (OSError, http.client.HTTPException) as e:
-                if self._stop.is_set():
-                    raise BerthConfigError("closed", "client closed") from e
-                raise BerthConfigError("network", f"{type(e).__name__}: {e}") from e
-            finally:
-                with self._lock:
-                    if self._conn is conn:
-                        self._conn = None
-                pool.release(conn, keep)
-
-        assert res is not None
+                    raise BerthConfigError("closed", "client closed")
+                self._conn = conn
+            conn.request("GET", path, headers=headers)
+            res = conn.getresponse()
+            body = res.read()
+        except (socket.timeout, TimeoutError) as e:
+            raise BerthConfigError("timeout", f"request timed out after {timeout:g} s") from e
+        except (OSError, http.client.HTTPException) as e:
+            if self._stop.is_set():
+                raise BerthConfigError("closed", "client closed") from e
+            raise BerthConfigError("network", f"{type(e).__name__}: {e}") from e
+        finally:
+            conn.close()
+            with self._lock:
+                self._conn = None
         if res.status == 304:
             return False
         if res.status != 200:

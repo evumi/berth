@@ -12,10 +12,3 @@ CREATE INDEX IF NOT EXISTS deployments_unpruned
 
 CREATE INDEX IF NOT EXISTS sessions_expires
     ON sessions(expires_at);
-
-CREATE INDEX IF NOT EXISTS variables_svc
-    ON variables(org_id, service_id)
-    WHERE service_id <> '';
-
-CREATE INDEX IF NOT EXISTS uptime_daily_rollups_day
-    ON uptime_daily_rollups(day_utc);

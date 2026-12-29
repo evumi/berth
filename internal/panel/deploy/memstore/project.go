@@ -21,10 +21,6 @@ func (o *orgStore) ProjectLiveDeployments(ctx context.Context, projectID string)
 	return o.newestDeployments(projectID, true), nil
 }
 
-func (o *orgStore) OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error) {
-	return o.newestDeployments("", false), nil
-}
-
 func (o *orgStore) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {
 	return o.newestDeployments("", true), nil
 }

@@ -604,9 +604,7 @@ type OrgStore interface {
 	// every pair that has one: one read for a project listing instead of one per pair.
 	ProjectLatestDeployments(ctx context.Context, projectID string) ([]core.Deployment, error)
 	ProjectLiveDeployments(ctx context.Context, projectID string) ([]core.Deployment, error)
-	// OrgLatestDeployments and OrgLiveDeployments return the newest / live deployment per
-	// (service, environment) across the org in one query.
-	OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error)
+	// OrgLiveDeployments is ProjectLiveDeployments across the org in one query.
 	OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error)
 	AddDeployEvent(ctx context.Context, e *core.DeployEvent) error
 	DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error)

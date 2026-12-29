@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/evumi/berth/cli/catalog"
+	"github.com/evumi/berth/cli/internal/link"
 )
 
 const toolPublishStatic = "berth_publish_static"
@@ -187,18 +188,27 @@ func (s *server) parseStatic(ctx context.Context, raw []byte) (*staticRequest, e
 			return nil, errors.New("use nonempty tags of up to 64 characters without commas")
 		}
 	}
-	defaults := s.defaults(ctx)
+	pinned := s.pinned(ctx)
 	if in.Org == "" {
-		in.Org = defaults["org"]
+		in.Org = pinned["org"]
 	}
 	if in.Service == "" && in.Name == "" && in.Project == "" {
-		in.Service = defaults["service"]
+		in.Service = pinned["service"]
 	}
 	if in.Project == "" && in.Service == "" {
-		in.Project = defaults["project"]
+		in.Project = pinned["project"]
 	}
 	if in.Env == "" {
-		in.Env = defaults["env"]
+		in.Env = pinned["env"]
+	}
+	// Publishing replaces a site, so a project link never picks the service.
+	linked := s.linked(ctx, link.IDs{Org: in.Org, Project: in.Project, Service: in.Service, Env: in.Env})
+	if in.Service == "" && in.Name == "" && linked.Service != "" {
+		return nil, link.ExplicitError(toolPublishStatic, "service")
+	}
+	in.Org, in.Env = linked.Org, linked.Env
+	if in.Service == "" {
+		in.Project = linked.Project
 	}
 	if in.Mode == "patch" && (in.Service == "" || in.Name != "") {
 		return nil, errors.New("patch mode requires an existing service")

@@ -88,6 +88,12 @@ func (m *Manager) Recover(ctx context.Context) {
 		m.log().Warn("cron recovery", "err", err)
 		return
 	}
+	m.recoverRuns(ctx, runs)
+}
+
+// recoverRuns takes over the runs nobody observes any more: a previous panel's, or this one's
+// after a store error ended the observer early. Until then the job's later slots are skipped.
+func (m *Manager) recoverRuns(ctx context.Context, runs []store.CronRun) {
 	for _, r := range runs {
 		if r.Status == store.RunQueued {
 			continue
@@ -100,7 +106,7 @@ func (m *Manager) Recover(ctx context.Context) {
 		if r.ExecutionKind != "command" || r.NodeID == "" {
 			m.mu.Unlock()
 			r.Status, r.FinishedAt, r.Error = store.RunResultUnknown, m.now(), "the panel lost the response; this run will not be sent again"
-			if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil && !errors.Is(err, core.ErrNotFound) {
+			if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil && !errors.Is(err, core.ErrNotFound) && !errors.Is(err, core.ErrConflict) {
 				m.log().Warn("cron recovery", "run", r.ID, "err", err)
 			}
 			continue
@@ -108,7 +114,9 @@ func (m *Manager) Recover(ctx context.Context) {
 		r.Status, r.Error = store.RunRecovering, "waiting for the original node to report the execution result"
 		if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil {
 			m.mu.Unlock()
-			m.log().Warn("cron recovery", "run", r.ID, "err", err)
+			if !errors.Is(err, core.ErrConflict) { // it ended after the list was read
+				m.log().Warn("cron recovery", "run", r.ID, "err", err)
+			}
 			continue
 		}
 		m.startLocked(ctx, r)
@@ -404,7 +412,7 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 }
 
 // Dispatch starts queued runs, oldest first, at most MaxConcurrent per project.
-// Recovery runs on startup (Run) and explicit Recover calls, not inside every 5s dispatch tick.
+// It first recovers unobserved runs from the same list, so an idle panel reads it once.
 func (m *Manager) Dispatch(ctx context.Context) {
 	m.init()
 	if ctx.Err() != nil {
@@ -415,6 +423,7 @@ func (m *Manager) Dispatch(ctx context.Context) {
 		m.log().Warn("cron dispatch", "err", err)
 		return
 	}
+	m.recoverRuns(ctx, runs)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	busy := map[string]int{}

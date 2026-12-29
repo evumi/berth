@@ -986,7 +986,6 @@ func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 	})
 }
 
-// Domains lists an org's domains; empty serviceID or environmentID matches all in the org.
 func (s *orgStore) Domain(ctx context.Context, id string) (*core.Domain, error) {
 	doms, err := queryDomains(ctx, s.d.q, `SELECT `+domainCols+` FROM domains WHERE org_id = ? AND id = ?`, s.org, id)
 	if err != nil {
@@ -998,6 +997,7 @@ func (s *orgStore) Domain(ctx context.Context, id string) (*core.Domain, error) 
 	return &doms[0], nil
 }
 
+// Domains lists an org's domains; empty serviceID or environmentID matches all in the org.
 func (s *orgStore) Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error) {
 	q := `SELECT ` + domainCols + ` FROM domains WHERE org_id = ?`
 	args := []any{s.org}
@@ -1304,10 +1304,6 @@ func (s *orgStore) ProjectLatestDeployments(ctx context.Context, projectID strin
 
 func (s *orgStore) ProjectLiveDeployments(ctx context.Context, projectID string) ([]core.Deployment, error) {
 	return s.newestDeployments(ctx, "s.project_id = ?", ` AND d.status = 'live'`, s.org, projectID)
-}
-
-func (s *orgStore) OrgLatestDeployments(ctx context.Context) ([]core.Deployment, error) {
-	return s.newestDeployments(ctx, "1 = 1", "", s.org)
 }
 
 func (s *orgStore) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {

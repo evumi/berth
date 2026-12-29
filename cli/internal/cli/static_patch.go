@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/evumi/berth/cli/catalog"
+	linkids "github.com/evumi/berth/cli/internal/link"
 )
 
 const staticPatchLimit = 16 << 20
@@ -77,7 +78,7 @@ func patchFiles(ctx context.Context, pairs []string) ([]catalog.StaticFile, erro
 	return files, nil
 }
 
-func patchStatic(ctx context.Context, s store, origin string, h *http.Client, fs *flag.FlagSet, in *invocation, out, errOut io.Writer) error {
+func patchStatic(ctx context.Context, s store, origin string, h *http.Client, fs *flag.FlagSet, in *invocation, link projectLink, out, errOut io.Writer) error {
 	root, err := os.OpenRoot(".")
 	if err != nil {
 		return err
@@ -88,6 +89,23 @@ func patchStatic(ctx context.Context, s store, origin string, h *http.Client, fs
 		return err
 	}
 	fs.Visit(func(f *flag.Flag) { in.set[f.Name] = true })
+	if state.Org == "" && *in.strs["org"] == "" {
+		*in.strs["org"] = link.Org
+	}
+	org, service := *in.strs["org"], *in.strs["service"]
+	if org == "" {
+		org = state.Org
+	}
+	if service == "" && org == state.Org {
+		service = state.Service
+	}
+	if service == "" && link.Service != "" {
+		return linkids.ExplicitError("berth static patch", "--service (or BERTH_SERVICE)")
+	}
+	// Without a binding for this service, a link to the same one still names its environment.
+	if env := in.strs["env"]; *env == "" && !in.set["env"] && *in.strs["data-file"] == "" && service != "" && (state.Org != org || state.Service != service) {
+		*env = link.ids().Fill(linkids.IDs{Org: org, Project: os.Getenv("BERTH_PROJECT"), Service: service}).Env
+	}
 	args := in.args()
 	if len(in.patchFiles) > 0 {
 		if in.set["upsert"] || in.set["data-file"] {
@@ -98,13 +116,6 @@ func patchStatic(ctx context.Context, s store, origin string, h *http.Client, fs
 			return err
 		}
 		args["upsert"] = files
-	}
-	org, service := *in.strs["org"], *in.strs["service"]
-	if org == "" {
-		org = state.Org
-	}
-	if service == "" && org == state.Org {
-		service = state.Service
 	}
 	args["org"], args["service"] = org, service
 	// Build once to respect explicit JSON body values (including an empty base).
