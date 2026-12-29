@@ -1286,7 +1286,7 @@ characters turned into `-`, at most 32 characters.
 | Method | Path | Body / notes |
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/migrate-backend` | member: `{environment_id, confirm?}` → 201 `{deployment, mode, instances, total, org_id, service_id, service, environment_id}`. Queues a deployment with `trigger: migrate` that reuses the live image and recreates only the routed instances published on a loopback address of a node that has a mesh address (`instances`) and counts every routed instance in `total`. `mode` is `rolling` (a service that may run several copies: one instance at a time on its own node, the new copy is routed before the old one leaves, the others keep serving) or `restart` (a stateful service with volumes or a database: its copy is stopped and started once, a clustered database replaces its members through its own procedure). `restart` without `confirm: true` → 409 `{error, needs_confirm: true, mode, instances, message}` and nothing is queued. Nothing to migrate → 409 `conflict`. Instances that already publish on a mesh address are never touched. Audited `deployment.migrate_backend` |
-| POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, ref?, override_reason?}` → 201 deployment (status queued). A production release is checked against the project's release policy first ("Release controls"): 403 when it is for owners only, 409 `release_frozen` in a freeze; with required approvals the deployment is queued but held. `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
+| POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, mode?, ref?, image?, override_reason?}` → 201 deployment (status queued). `mode` is `rebuild` (default), `redeploy` or `image` ([deploy an image by digest](#deploy-an-image-by-digest)). A production release is checked against the project's release policy first ("Release controls"): 403 when it is for owners only, 409 `release_frozen` in a freeze; with required approvals the deployment is queued but held. `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
 | POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: body optional `{override_reason?}` → 201 new deployment reusing that deployment's image or retained static bundle; 503 like above. A rollback passes freezes; it needs approvals only when the policy sets `rollback_needs_approval` |
 | POST | `/orgs/{org}/deployments/{deployment}/cancel` | member: no body → the deployment, now `cancelled`; only before `switching` (else 409); a `recreate` deployment enters `switching` before it stops the previous version, so it cannot be cancelled after that |
 | GET | `/orgs/{org}/services/{service}/deployments?environment=&status=&before=&limit=` | newest first, all environments unless `environment` is set; `status` is a comma-separated list of statuses (any of them matches); `limit` 1–100 (default 20). When a full page comes back, `next` is an opaque cursor (the last deployment's time and id) to pass as `before`; deployments that share a timestamp are neither skipped nor repeated. An unknown status or malformed `before` is 422 `invalid` |
@@ -1296,7 +1296,54 @@ characters turned into `-`, at most 32 characters.
 | GET | `/orgs/{org}/services/{service}/deploy-hooks` | viewer: list production deploy hooks (`id`, `name`, `mode`, `allow_ref_override`, `trigger_count`, `last_triggered_at`; never returns hook token) |
 | POST | `/orgs/{org}/services/{service}/deploy-hooks` | `owner`/`admin`/`eng` (scope `deploy`): `{name, mode: "rebuild"\|"redeploy"\|"pull_image", allow_ref_override?, environment_id?}` → 201 `{token, hook}` (`bdh_...` shown once) |
 | DELETE | `/orgs/{org}/services/{service}/deploy-hooks/{hook}` | `owner`/`admin`/`eng` → 204 |
+| GET | `/orgs/{org}/services/{service}/deploy-trusts` | viewer: list the GitHub Actions deploy trusts of a service |
+| POST | `/orgs/{org}/services/{service}/deploy-trusts` | `owner`/`admin`/`eng` (scopes `services:write` and `deploy`), and allowed to release by the project's policy: `{environment_id, repository_id?, repository_owner_id?, repository?, ref?, github_environment?}` → 201 trust. See [GitHub Actions deploy grants](#github-actions-deploy-grants) |
+| DELETE | `/orgs/{org}/services/{service}/deploy-trusts/{trust}` | `owner`/`admin`/`eng` → 204; its grants stop working at once |
+| POST | `/deploy-grants/github` | Public (no session): `Authorization: Bearer <GitHub Actions OIDC token>`, body `{org_id, service_id, environment_id}` → 201 `{token, expires_in}` |
 | POST | `/deploy-hooks` or `/deploy-hooks/{token}` | Public (no session): authenticate with `Authorization: Bearer bdh_...` or path token; optional `{ref?}` when `allow_ref_override` is enabled → 201 deployment (rate-limited; subject to release policies) |
+
+#### Deploy an image by digest
+
+`POST /orgs/{org}/services/{service}/deployments` with
+`{environment_id, mode: "image", image: "ghcr.io/acme/web@sha256:<64 hex>", ref?}` deploys an
+image a CI system has already pushed.
+
+- `image` is a digest without a tag, in the repository the service already uses: `source.image`
+  of an image service, `build.actions.image_repository` of a Git service with the
+  `github_actions` executor. Another repository, a tag, or another kind of service is 422. Docker
+  Hub spellings (`nginx`, `docker.io/library/nginx`) count as the same repository.
+- The pull credential is the one configured on the service; a request cannot choose one.
+- `ref` is the full 40-hex commit the image was built from. It is required for Git services and
+  optional for image services. When it is set, the node refuses the image unless its
+  `org.opencontainers.image.revision` label is that commit.
+- Pull request previews refuse this mode; they deploy their approved commit.
+- `source.image` does not change. A later deployment without `mode` pulls the configured tag again;
+  redeploy, rollback, scaling and failover keep the digest.
+- `image` without `mode: "image"` is 422, so it is never silently ignored.
+
+#### GitHub Actions deploy grants
+
+A deploy trust lets the GitHub Actions jobs of one repository deploy one service to its production
+environment without a stored secret. `repository_id` is GitHub's numeric id (default: the
+service's connected GitHub repository). At least one of `ref` (one full ref, no wildcards) and
+`github_environment` is required; every field that is set must match. `repository_owner_id` also
+ends the trust when the repository is transferred. A service has at most 10 trusts.
+
+A job requests a GitHub OIDC token with the audience `berth-deploy:<panel host>` and exchanges it at
+`POST /deploy-grants/github` for a `bdg_` token that lives 15 minutes. The panel needs a public
+https address (503 otherwise).
+
+- The events `push`, `workflow_dispatch`, `release`, `schedule` and `repository_dispatch` are
+  accepted. Pull request events are not, and neither is `workflow_run`: its token names the
+  default branch even when a fork's pull request started the chain.
+- Each GitHub token is accepted once. An unknown service and a trust that does not match both answer
+  403 with the same message, and do not use up the token. Rate-limited per address.
+- A grant acts as an engineer on that service and environment only: read the service and its
+  domains, queue a deployment, upload static files, read, follow, cancel and roll back
+  deployments. Other objects are 404, other endpoints 403. Release policies, freezes and
+  approvals apply; a policy that lets only owners release refuses grants.
+- Audited as `deploy_trust.create`, `deploy_trust.delete` and `deploy_grant.create` (with the
+  repository, ref, commit, run and actor). Deployments have `created_by: "trust:<id>"`.
 
 Every deployment carries `logs_pruned` (bool): its build log and events were deleted by log
 retention (per service and environment, the newest 10 deployments created within 5 days keep
@@ -4730,7 +4777,7 @@ part of the message. Other pull failures (network, timeout) keep the plain `coul
 <image> on node <node>: <error>`.
 Tenant IDs are always resolved through the org scope.
 
-Deployment creation accepts `mode:rebuild|redeploy`, default `rebuild`. Redeploy uses the live
+Deployment creation accepts `mode:rebuild|redeploy|image`, default `rebuild`. Redeploy uses the live
 image and rejects `ref`; rollback also reuses a historical artifact. Remote deployments expose
 `build_executor` and pass through `dispatching`, `waiting_runner`, `building` and
 `artifact_ready` before the normal start/health/switch phases. The remote-build view carries

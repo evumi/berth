@@ -25,6 +25,11 @@ func (s *server) audit(r *http.Request, os store.OrgStore, action, target string
 	if u := s.user(r); u != nil {
 		actor = u.ID
 	}
+	s.auditAs(r, os, actor, action, target, meta)
+}
+
+// auditAs is audit for a public endpoint whose caller has no user.
+func (s *server) auditAs(r *http.Request, os store.OrgStore, actor, action, target string, meta map[string]any) {
 	if err := audit.Record(r.Context(), os, actor, action, target, meta); err != nil {
 		s.log.ErrorContext(r.Context(), "audit", "action", action, "err", err)
 	}

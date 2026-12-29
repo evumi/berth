@@ -1,4 +1,4 @@
-// Package machinetokens generates and authenticates CI/CD machine tokens (bmt_) and deploy hook tokens (bdh_).
+// Package machinetokens generates and authenticates CI/CD machine tokens (bmt_), deploy hook tokens (bdh_) and deploy grants (bdg_).
 package machinetokens
 
 import (
@@ -23,6 +23,7 @@ import (
 const (
 	MachinePrefix    = "bmt_"
 	DeployHookPrefix = "bdh_"
+	GrantPrefix      = "bdg_"
 	tokenRandomBytes = 32
 	tokenEncodedLen  = 43 // base64.RawURLEncoding.EncodedLen(32)
 	touchThrottle    = 60 * time.Second
@@ -61,6 +62,12 @@ func NewMachineSecret() (secret string, hash []byte, last4 string) {
 // NewDeployHookSecret creates a new bdh_ secret, its SHA-256 hash, and its last 4 characters.
 func NewDeployHookSecret() (secret string, hash []byte, last4 string) {
 	return newSecret(DeployHookPrefix)
+}
+
+// NewGrantSecret creates a new bdg_ deploy grant secret and its SHA-256 hash.
+func NewGrantSecret() (secret string, hash []byte) {
+	secret, hash, _ = newSecret(GrantPrefix)
+	return secret, hash
 }
 
 func newSecret(prefix string) (secret string, hash []byte, last4 string) {
@@ -153,8 +160,49 @@ func (a *Authenticator) now() time.Time {
 	return time.Now().UTC()
 }
 
-// AuthenticateBearer resolves a bmt_ bearer token into an auth.Bearer.
+// GrantScopes are what every deploy grant holds. The API narrows it further to a list of routes.
+var GrantScopes = []string{oauth.ScopeDeploy, oauth.ScopeServicesRead, oauth.ScopeLogsRead}
+
+// authenticateGrant resolves a bdg_ deploy grant. It acts as an engineer, limited to the
+// service and environment of its trust.
+func (a *Authenticator) authenticateGrant(ctx context.Context, token string) (*auth.Bearer, error) {
+	bad := fmt.Errorf("invalid or expired deploy grant: %w", core.ErrUnauthorized)
+	if !ValidFormat(GrantPrefix, token) {
+		return nil, bad
+	}
+	g, err := a.Store.System().DeployGrantByHash(ctx, Hash(token))
+	if errors.Is(err, core.ErrNotFound) || err == nil && !a.now().Before(g.ExpiresAt) {
+		return nil, bad
+	}
+	if err != nil {
+		return nil, err
+	}
+	t, err := a.Store.Org(g.OrgID).DeployTrust(ctx, g.TrustID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, bad
+	}
+	if err != nil {
+		return nil, err
+	}
+	name := "github:" + t.Repository
+	return &auth.Bearer{
+		User:           &core.User{ID: "trust:" + t.ID, Email: name, Name: name},
+		ClientID:       "deploy-grant",
+		Resource:       store.TokenResourceMachine,
+		OrgIDs:         []string{t.OrgID},
+		Scopes:         slices.Clone(GrantScopes),
+		MachineTokenID: g.ID,
+		ProjectID:      t.ProjectID,
+		MachineRole:    core.RoleEng,
+		Deploy:         &auth.DeployTarget{ServiceID: t.ServiceID, EnvironmentID: t.EnvironmentID},
+	}, nil
+}
+
+// AuthenticateBearer resolves a bmt_ machine token or bdg_ deploy grant into an auth.Bearer.
 func (a *Authenticator) AuthenticateBearer(ctx context.Context, token string) (*auth.Bearer, error) {
+	if a != nil && a.Store != nil && strings.HasPrefix(token, GrantPrefix) {
+		return a.authenticateGrant(ctx, token)
+	}
 	if a == nil || a.Store == nil || !ValidFormat(MachinePrefix, token) {
 		return nil, fmt.Errorf("invalid machine token: %w", core.ErrUnauthorized)
 	}

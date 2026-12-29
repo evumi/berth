@@ -514,6 +514,9 @@ var bearerScopes = map[string]string{
 	"GET /orgs/{org}/services/{service}/deploy-hooks":                                         oauth.ScopeServicesRead,
 	"POST /orgs/{org}/services/{service}/deploy-hooks":                                        oauth.ScopeDeploy,
 	"DELETE /orgs/{org}/services/{service}/deploy-hooks/{hook}":                               oauth.ScopeServicesWrite,
+	"GET /orgs/{org}/services/{service}/deploy-trusts":                                        oauth.ScopeServicesRead,
+	"POST /orgs/{org}/services/{service}/deploy-trusts":                                       oauth.ScopeServicesWrite,
+	"DELETE /orgs/{org}/services/{service}/deploy-trusts/{trust}":                             oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/status-pages":                                                            oauth.ScopeOrgRead,
 	"POST /orgs/{org}/status-pages":                                                           oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/status-pages/{page}":                                                     oauth.ScopeOrgRead,
@@ -702,6 +705,11 @@ func (s *server) requireScope(next http.Handler) http.Handler {
 				return
 			}
 			next.ServeHTTP(w, r)
+			return
+		}
+		if b.Deploy != nil && !grantRoutes[r.Method+" "+rel] {
+			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden,
+				Message: "a deploy grant can only deploy its service and follow the result"})
 			return
 		}
 		if b.IsMachine() && (strings.HasPrefix(rel, "/account/") || strings.HasPrefix(rel, "/oauth/")) {

@@ -43,12 +43,17 @@ type Config struct {
 // to preserve their full precision. Optional claims remain empty when absent.
 type Claims struct {
 	jwt.Claims
+	Repository        string `json:"repository"`
 	RepositoryID      string `json:"repository_id"`
 	RepositoryOwnerID string `json:"repository_owner_id"`
 	WorkflowRef       string `json:"workflow_ref"`
 	JobWorkflowRef    string `json:"job_workflow_ref"`
 	EventName         string `json:"event_name"`
 	Ref               string `json:"ref"`
+	SHA               string `json:"sha"`
+	Actor             string `json:"actor"`
+	// Environment is the job's deployment environment, "" when it has none.
+	Environment       string `json:"environment"`
 	RunID             string `json:"run_id"`
 	RunAttempt        string `json:"run_attempt"`
 	RunnerEnvironment string `json:"runner_environment"`

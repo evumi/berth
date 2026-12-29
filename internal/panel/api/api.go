@@ -140,6 +140,9 @@ type Deps struct {
 	// P1 GitHub App and previews (github.go). Nil: those routes answer 503.
 	ActionsWorkflowRefs []string
 	GitHub              GitHubApp
+	// GitHubOIDC verifies GitHub Actions job tokens for deploy grants (deploy_trusts.go). Nil:
+	// the exchange answers 503.
+	GitHubOIDC GitHubOIDC
 	// GitLab and Gitea connections (gitconn.go). Nil: those routes answer 503.
 	GitConnections GitConnections
 	GitWebhook     GitWebhook
@@ -280,6 +283,7 @@ type server struct {
 	scriptHookIPs   *auth.Limiter
 	deployHooks     revealLimiter
 	deployHookIPs   *auth.Limiter
+	deployGrantIPs  *auth.Limiter
 	// registryChecks throttles the wizard's anonymous registry probes, per user.
 	registryChecks revealLimiter
 	// registryChecker is the lazily built default when Deps.RegistryChecker is nil.
@@ -465,6 +469,7 @@ func newServer(d Deps) *server {
 	s.scriptHookIPs = auth.NewLimiter(120, time.Minute, d.Clock)
 	s.deployHooks = revealLimiter{limit: deployHookPerHookPerMin, window: time.Minute}
 	s.deployHookIPs = auth.NewLimiter(deployHookIPFallbackLimit, time.Minute, d.Clock)
+	s.deployGrantIPs = auth.NewLimiter(deployGrantIPLimit, time.Minute, d.Clock)
 	s.registryChecks = revealLimiter{limit: registryChecksPerMinute, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
@@ -535,8 +540,9 @@ func (s *server) routes() http.Handler {
 	r.Get(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
 	r.Post(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
 	r.Patch(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
-	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)         // public; authenticated by Authorization: Bearer bdh_...
-	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook) // public; authenticated by bdh_... path token
+	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)                 // public; authenticated by Authorization: Bearer bdh_...
+	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)         // public; authenticated by bdh_... path token
+	r.Post(apiPrefix+"/deploy-grants/github", s.exchangeGitHubDeployGrant) // public; authenticated by a GitHub Actions OIDC token
 	// Public Sentry SDK-compatible ingestion endpoints (authenticated by X-Sentry-Auth / sentry_key + project_num).
 	r.Options(apiPrefix+"/sentry/api/{project_num}/envelope", s.optionsSentryIngest)
 	r.Options(apiPrefix+"/sentry/api/{project_num}/envelope/", s.optionsSentryIngest)
@@ -1073,6 +1079,7 @@ func (s *server) routes() http.Handler {
 				s.apiTokenRoutes(r)
 				s.machineTokenRoutes(r)
 				s.deployHookRoutes(r)
+				s.deployTrustRoutes(r)
 				s.sandboxRoutes(r, orgWide, orgEng, arch)
 			})
 		})
@@ -1235,6 +1242,9 @@ func (s *server) org(r *http.Request) store.OrgStore {
 	}
 	if b := auth.BearerFrom(r.Context()); b != nil && b.ProjectID != "" {
 		os = projectOrg{OrgStore: os, projectID: b.ProjectID}
+		if b.Deploy != nil {
+			os = grantOrg{OrgStore: os, target: *b.Deploy}
+		}
 	}
 	return os
 }

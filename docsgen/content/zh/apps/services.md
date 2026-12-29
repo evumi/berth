@@ -46,6 +46,7 @@ summary: 服务类型（http、grpc、background、static）、公网 TCP/UDP �
 
 - **CI/CD 机器令牌（`bmt_`）**：组织所有者可签发有效期 `1–365` 天的无头流水线令牌，角色上限为 `viewer`、`qa` 或 `eng`（绝不可为 `owner`），支持限定权限范围、单个项目作用域与来源 `allow_cidrs`。明文仅在创建时展示一次，禁止访问账号、OAuth、MCP 与敏感变量解密接口。详见 [org machine-tokens](/docs/commands/org-machine-tokens) 与 [org machine-token-create](/docs/commands/org-machine-token-create)。
 - **生产部署钩子（`bdh_`）**：面向无状态触发场景（`rebuild` / `redeploy` / `pull_image`，Git 构建可选允许传入指定 commit SHA `ref`），支持在 CI 或外部系统中凭 `Authorization: Bearer bdh_...` 一键触发生产部署而无需签发完整 API 令牌。详见 [service deploy-hooks](/docs/commands/service-deploy-hooks) 与 [service deploy-hook-create](/docs/commands/service-deploy-hook-create)。
+- **GitHub Actions 部署信任**：指定 GitHub 仓库的 job 用 OIDC 令牌换取 15 分钟有效的授权（`bdg_`），只能把一个服务部署到生产环境，GitHub 里不需要保存密钥。信任可以绑定分支、GitHub environment 或两者。详见 [service deploy-trust-create](/docs/commands/service-deploy-trust-create)。
 - **公开状态页**：面向外部用户发布脱敏状态页（`/api/v1/public/status/{slug}` 与 `/feed.atom` Atom 订阅源），关联 Berth 服务状态与拨测监控，支持手动故障时间线与影响组件标注。
 
 ## 组织变量与可移植导出 {#variables-export}

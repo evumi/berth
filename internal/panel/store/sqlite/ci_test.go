@@ -38,6 +38,75 @@ func addCICrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[string]f
 	}
 	must(t, sa.CreateDeployHook(ctx, dhA, 10))
 
+	trust := func(id string) *store.DeployTrust {
+		return &store.DeployTrust{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, RepositoryID: id, Ref: "refs/heads/main", CreatedBy: a.user.ID, CreatedAt: now}
+	}
+	trA := trust("42")
+	must(t, sa.CreateDeployTrust(ctx, trA, 10))
+	grant := func(secret, trustID string) *store.DeployGrant {
+		h := sha256.Sum256([]byte(secret))
+		return &store.DeployGrant{TrustID: trustID, Hash: h[:], CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
+	}
+
+	cases["CreateDeployTrust"] = func(t *testing.T) {
+		nf(t, sb.CreateDeployTrust(ctx, trust("43"), 10))
+		preview := trust("44")
+		preview.EnvironmentID = a.preview.ID
+		if err := sa.CreateDeployTrust(ctx, preview, 10); !errors.Is(err, core.ErrInvalid) {
+			t.Fatalf("preview deploy trust: want ErrInvalid, got %v", err)
+		}
+		open := trust("45")
+		open.Ref = ""
+		if err := sa.CreateDeployTrust(ctx, open, 10); !errors.Is(err, core.ErrInvalid) {
+			t.Fatalf("trust of every branch: want ErrInvalid, got %v", err)
+		}
+		if err := sa.CreateDeployTrust(ctx, trust("42"), 10); !errors.Is(err, core.ErrConflict) {
+			t.Fatalf("duplicate deploy trust: want ErrConflict, got %v", err)
+		}
+		if err := sa.CreateDeployTrust(ctx, trust("46"), 1); !errors.Is(err, core.ErrQuotaExceeded) {
+			t.Fatalf("deploy trust limit: want ErrQuotaExceeded, got %v", err)
+		}
+	}
+	cases["DeployTrusts"] = func(t *testing.T) {
+		_, err := sb.DeployTrusts(ctx, a.service.ID)
+		nf(t, err)
+	}
+	cases["DeployTrust"] = func(t *testing.T) {
+		_, err := sb.DeployTrust(ctx, trA.ID)
+		nf(t, err)
+	}
+	cases["DeleteDeployTrust"] = func(t *testing.T) {
+		nf(t, sb.DeleteDeployTrust(ctx, trA.ID))
+		if _, err := sa.DeployTrust(ctx, trA.ID); err != nil {
+			t.Fatalf("org A deploy trust deleted by org B: %v", err)
+		}
+	}
+	cases["CreateDeployGrant"] = func(t *testing.T) {
+		nf(t, sb.CreateDeployGrant(ctx, grant("bdg_b", trA.ID), "jti-b", now.Add(time.Hour)))
+		if got, err := sa.DeployTrust(ctx, trA.ID); err != nil || !got.LastUsedAt.IsZero() {
+			t.Fatalf("org A deploy trust used by org B: %+v %v", got, err)
+		}
+		// The refused request did not spend the jti; the accepted one does, exactly once.
+		must(t, sa.CreateDeployGrant(ctx, grant("bdg_a", trA.ID), "jti-b", now.Add(time.Hour)))
+		if err := sa.CreateDeployGrant(ctx, grant("bdg_replay", trA.ID), "jti-b", now.Add(time.Hour)); !errors.Is(err, core.ErrConflict) {
+			t.Fatalf("replayed jti: want ErrConflict, got %v", err)
+		}
+		_, err := db.System().DeployGrantByHash(ctx, grant("bdg_replay", "").Hash)
+		nf(t, err)
+
+		// Deleting a trust revokes its grants.
+		tr := trust("47")
+		must(t, sa.CreateDeployTrust(ctx, tr, 10))
+		must(t, sa.CreateDeployGrant(ctx, grant("bdg_c", tr.ID), "jti-c", now.Add(time.Hour)))
+		g, err := db.System().DeployGrantByHash(ctx, grant("bdg_c", "").Hash)
+		must(t, err)
+		if g.OrgID != a.org.ID || g.TrustID != tr.ID || !g.ExpiresAt.Equal(now.Add(15*time.Minute).Truncate(time.Nanosecond)) {
+			t.Fatalf("grant %+v", g)
+		}
+		must(t, sa.DeleteDeployTrust(ctx, tr.ID))
+		_, err = db.System().DeployGrantByHash(ctx, grant("bdg_c", "").Hash)
+		nf(t, err)
+	}
 	cases["CreateMachineToken"] = func(t *testing.T) {
 		h := sha256.Sum256([]byte("bmt_cross_proj"))
 		err := sb.CreateMachineToken(ctx, &store.MachineToken{

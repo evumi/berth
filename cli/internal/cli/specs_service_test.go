@@ -102,6 +102,9 @@ var serviceCases = []specCase{
 	{spec: "service deploy-hooks", args: []string{"service", "deploy-hooks", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/deploy-hooks"},
 	{spec: "service deploy-hook-create", args: []string{"service", "deploy-hook-create", "--org", "org_1", "--service", "svc_1", "--name", "ci-prod", "--mode", "rebuild", "--allow-ref-override"}, method: "POST", uri: svc + "/deploy-hooks", body: `{"name":"ci-prod","mode":"rebuild","allow_ref_override":true}`},
 	{spec: "service deploy-hook-delete", args: []string{"service", "deploy-hook-delete", "--org", "org_1", "--service", "svc_1", "--hook", "dhk_1"}, method: "DELETE", uri: svc + "/deploy-hooks/dhk_1"},
+	{spec: "service deploy-trusts", args: []string{"service", "deploy-trusts", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/deploy-trusts"},
+	{spec: "service deploy-trust-create", args: []string{"service", "deploy-trust-create", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--repository-id", "42", "--repository", "acme/web", "--ref", "refs/heads/main"}, method: "POST", uri: svc + "/deploy-trusts", body: `{"environment_id":"env_1","repository_id":"42","repository":"acme/web","ref":"refs/heads/main"}`},
+	{spec: "service deploy-trust-delete", args: []string{"service", "deploy-trust-delete", "--org", "org_1", "--service", "svc_1", "--trust", "dtr_1"}, method: "DELETE", uri: svc + "/deploy-trusts/dtr_1"},
 
 	{spec: "deployment create", args: []string{"deployment", "create", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--ref", "abcdef0"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"rebuild","ref":"abcdef0"}`},
 	{spec: "deployment create", args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "redeploy"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"redeploy","ref":""}`},

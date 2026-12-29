@@ -1007,11 +1007,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	var remoteBuilds *remotebuild.Manager
 	var wakeRemote func()
+	// One verifier (and key cache) for build callbacks and deploy grants; their audiences differ.
+	ghOIDC, err := ghoidc.New(ghoidc.Config{Issuer: "https://token.actions.githubusercontent.com", JWKSURL: "https://token.actions.githubusercontent.com/.well-known/jwks"})
+	if err != nil {
+		return err
+	}
 	if c.actionsWorkflowRefs != "" {
-		verifier, err := ghoidc.New(ghoidc.Config{Issuer: "https://token.actions.githubusercontent.com", JWKSURL: "https://token.actions.githubusercontent.com/.well-known/jwks"})
-		if err != nil {
-			return err
-		}
 		publicURL := pu.Public()
 		parsed, err := url.Parse(publicURL)
 		if err != nil {
@@ -1021,7 +1022,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		for i := range refs {
 			refs[i] = strings.TrimSpace(refs[i])
 		}
-		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: ghTokens, Verifier: verifier, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, ClientIP: clientIP, Wake: func() {
+		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: ghTokens, Verifier: ghOIDC, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, ClientIP: clientIP, Wake: func() {
 			if wakeRemote != nil {
 				wakeRemote()
 			}
@@ -1440,6 +1441,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Logger: log.With("component", "api"),
 		GitHub: ghApp, GitHubWebhook: webhook, GitConnections: gitConns, GitWebhook: gitHook, Previews: prev, GitHubSettings: ghSettings,
 		ActionsWorkflowRefs: actionsRefs(c.actionsWorkflowRefs),
+		GitHubOIDC:          ghOIDC,
 		P2:                  data.apiDeps(),
 		TrustedProxies:      trusted,
 		TrustedProxySource:  proxySource,

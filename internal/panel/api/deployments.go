@@ -24,6 +24,8 @@ type createDeploymentReq struct {
 	Mode          string `json:"mode"`
 	EnvironmentID string `json:"environment_id"`
 	Ref           string `json:"ref"`
+	// Image is repository@sha256:<digest>, for mode "image" only.
+	Image string `json:"image"`
 	// OverrideReason releases past the project's release policy (owners; release.go).
 	OverrideReason string `json:"override_reason"`
 }
@@ -123,7 +125,17 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
+	if req.Image != "" && req.Mode != "image" {
+		s.writeError(w, r, invalid("image", `image needs mode "image"`))
+		return
+	}
 	switch req.Mode {
+	case "image":
+		if d.Image, err = s.digestImage(svc, env, req); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		d.CommitSHA = req.Ref
 	case "", "rebuild":
 		if svc.IsUploadStatic() {
 			s.writeError(w, r, invalid("source.repo_url", "This static site has no Git repository configured. Deploy a local directory with 'berth deploy --service <id> --dir ./dist' or connect a repository."))
@@ -155,7 +167,7 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 			d.StaticRulesJSON = live.StaticRulesJSON
 		}
 	default:
-		s.writeError(w, r, invalid("mode", "mode must be rebuild or redeploy"))
+		s.writeError(w, r, invalid("mode", "mode must be rebuild, redeploy or image"))
 		return
 	}
 
@@ -167,7 +179,7 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		}
 		d.CommitSHA = doc.Revision
 	}
-	if req.Ref != "" {
+	if req.Ref != "" && req.Mode != "image" {
 		if svc.Source.Type != core.SourceGit && !svc.Source.WorkerApp() || !shaRe.MatchString(req.Ref) {
 			s.writeError(w, r, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service or Git Worker"))
 			return
@@ -205,7 +217,11 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	if created {
 		s.routesChanged(ctx)
 	}
-	s.audit(r, os, "deployment.create", "deployment:"+d.ID, map[string]any{"service_id": svc.ID, "environment_id": env.ID})
+	meta := map[string]any{"service_id": svc.ID, "environment_id": env.ID}
+	if req.Mode == "image" {
+		meta["image"] = d.Image
+	}
+	s.audit(r, os, "deployment.create", "deployment:"+d.ID, meta)
 	writeJSON(w, http.StatusCreated, d)
 }
 
