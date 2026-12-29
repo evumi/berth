@@ -6,6 +6,8 @@ summary: Real-host QPS numbers on 2 vCPU / 4 GB nodes across HTTP, PostgreSQL, R
 
 How many QPS can Berth handle on budget 2 vCPU / 4 GB Linux servers, and what actually happens when you turn on Edge HTTP Cache, WAF, and OpenTelemetry? We ran **167 benchmark runs (1.69M+ requests)** on five real Vultr Tokyo `2 vCPU / 4 GB` VMs (mixed Docker and Podman + gVisor) so you can see the numbers at a glance.
 
+**These numbers were measured on v0.3.1.** Later versions brought more performance work and the full benchmark has not been repeated, so treat them as a guide rather than results for the current version.
+
 ## At-a-glance QPS summary {#summary}
 
 Every public figure below goes end-to-end through **HTTPS TLS 1.3 → Traefik v3 → Berth Edge** (measured on `v0.3.1`; all four bottlenecks uncovered during testing were fixed in `v0.3.2`, noted below).

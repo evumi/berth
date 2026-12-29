@@ -1,61 +1,73 @@
 ---
 nav: GitHub Actions Runner
-summary: 成本优先的 GitHub Actions 自托管 Runner 平台，支持免费静态 gVisor 沙箱、专用 CI 机、按小时暖机复用、弹性云 VM 与持久化缓存代理
+summary: 用自己的服务器跑 GitHub Actions：三步配好，需要 Docker 时怎么办，任务会在哪里运行，以及怎么排查一直排队的任务
 ---
-# GitHub Actions 自托管 Runner
+# 用自己的服务器跑 GitHub Actions
 
-Berth 可以把你现有的静态服务器与弹性云机器池统一变成**成本优先的 GitHub Actions 自托管 Runner 平台**。当 GitHub 推送 `workflow_job` Webhook 时，Berth 会匹配组织下的 Runner Profile、通过 GitHub API 签发一次性 JIT Runner 配置，并自动选择满足隔离与 Docker 要求的最低成本算力层级执行作业。
+GitHub Actions 的任务默认在 GitHub 的机器上运行，私有仓库超出免费额度要付费。你也可以让它们在自己的服务器上跑，只要在工作流里改一行 `runs-on`。
 
-## 成本优先调度层级 {#tiers}
+每个任务都在全新的环境里运行，跑完就删，不会影响同一台服务器上的网站。
 
-在创建任何按量付费云机器之前，Berth 始终优先消耗已有的免费算力：
-
-```diagram:runner-tiers-flow
-GitHub workflow_job Webhook -> 安全策略校验（默认拒绝公开/Fork PR）-> 签发一次性 JIT Config
-  1. Tier 0a（$0）       : static_free / sandbox       — 共享静态节点，gVisor (runsc)，非 root，无 docker.sock
-  2. Tier 0b（$0）       : static_free / dedicated_ci  — 专用免费静态 CI 机（worker=false, ingress=false），原生 Docker
-  3. Tier 1（$0 增量）   : hourly_reuse / vm           — 按小时云已付整点内的暖机复用，作业间彻底清理工作区与 Docker
-  4. Tier 2（按需弹性）  : elastic_vm / elastic_node   — 全新 Spot/按需云 VM，空闲或作业结束自动回收
+```diagram:sequence
+title: 推送代码之后
+actors: GitHub | Berth 面板 | 你的服务器
+GitHub -> Berth 面板: 有一个测试任务
+Berth 面板 -> Berth 面板: 检查标签和仓库是否允许
+Berth 面板 -> 你的服务器: 启动一个临时环境
+你的服务器 -> GitHub: 领取任务并运行
+你的服务器 --> GitHub: 结果和日志
+note: 跑完后临时环境会删掉，结果和平时一样在 GitHub 上看
 ```
 
-| 层级与模式 | 边际成本 | 隔离边界与适用场景 |
-|---|---|---|
-| **Tier 0a** · `static_free`（`sandbox`） | **$0** | 共享静态节点上的 gVisor（`runsc`）一次性容器，非 root、`CapDrop: ALL`、无 `docker.sock`。适合 Go / Node / Python / Rust / Java 与单测。 |
-| **Tier 0b** · `static_free`（`dedicated_ci`） | **$0** | 专用免费静态 CI 机（`worker=false`、`ingress=false`），与生产业务物理隔离，可运行完整 Docker、Compose 与 Testcontainers。 |
-| **Tier 1** · `hourly_reuse`（`vm`） | **已付小时内 $0 增量** | Vultr / Hetzner 等按小时云上启用 `same_org_hourly` 的暖机；仅限同组织私有非 Fork 仓库，每次作业后清空 `_work` 与 Docker 容器/卷。 |
-| **Tier 2** · `elastic_vm` / `elastic_node` | 按秒或按小时计费 | 全新 Spot 或按需云 VM（`ephemeral_vm`），作业结束或空闲到期自动销毁。适合突发溢流、Docker 构建与 `amd64` / `arm64` 多架构 CI。 |
+## 三步配好 {#setup}
 
-## 前置条件与 GitHub App 配置 {#github-app}
+### 1. 让 GitHub 通知 Berth {#github-app}
 
-1. **配置面板公网 HTTPS 域名**：在 **设置 → 平台 → 访问域名** 为面板绑定公网 HTTPS 域名，确保 GitHub 能投递 `workflow_job` Webhook，且 Runner 能访问面板的引导与缓存代理接口。
-2. **配置 GitHub App 权限与事件**：
-   - **新建 GitHub App（一键启用）**：在 **设置 → Git 配置** 创建平台 GitHub App 前，打开**「同时启用 GitHub Actions 自托管 Runner（可选）」**开关，Berth 会自动在清单中附加 `Repository administration: Read & write` 权限与 `workflow_job` 事件。
-   - **已有 GitHub App（补充权限）**：在 GitHub App 设置页补充授予 **Repository administration（Read & write）**（用于调用 `generate-jitconfig`）和 **Actions（Read）** 权限，并在 Webhook 事件中勾选 **`workflow_job`**。
-3. **授权并连接到组织**：将 GitHub App 安装到目标账号/组织并勾选仓库，随后在 **设置 → Git 配置** 中连接到当前 Berth 组织。
+面板要有一个公网能访问的 HTTPS 域名。
 
-## 准备静态节点与云机器池 {#capacity}
+- **还没有创建 GitHub App**：在**设置 → Git 配置**里创建时，打开**同时启用 GitHub Actions 自托管 Runner**。
+- **已经有了**：到 GitHub 的 App 设置里，给仓库权限加上 **Administration（读写）**，确认 **Actions** 至少是只读，并勾选 **Workflow job** 事件。GitHub 会要求安装了它的账号重新确认权限。
 
-### 免费静态 gVisor Runner 节点（Tier 0a）
+然后把 App 安装到你的账号，并连接到当前组织。
 
-任意在线且已启用 gVisor（`runsc`）的 Docker 节点都可以在不影响在线服务的前提下运行 `$0` 成本的纯语言 CI 作业：
+### 2. 选一台服务器来跑 {#capacity}
 
-1. 进入 **节点**（`/o/<org>/nodes`），点击目标节点操作菜单中的 **配置 Runner 与成本层级**。
-2. 开启 **允许运行 GitHub Actions Runner** 并保持 **成本层级 = 0**（也可使用命令 `berth node update --node <node-id> --runner true --cost-tier 0`）。
+在**节点**里打开那台服务器的菜单，点**配置 Runner 与成本层级**，打开**允许运行 GitHub Actions Runner**。
 
-### 免费专用 CI 静态节点（Tier 0b，可选）
+这台服务器要用 Docker，并且装了 gVisor。gVisor 会把任务和你的网站隔开。
 
-如果你有闲置的免费主机（如 Oracle Always-Free ARM 或空闲 VPS），希望无需开付费云 VM 就能跑完整 Docker CI：
+### 3. 新建 Profile，改工作流 {#profiles}
 
-1. 在该主机上启动 `berth-agent` 时传入 `--allow-dedicated-ci-runner`（若已安装 Sysbox 可选配 `--dedicated-ci-runtime=sysbox-runc`）。
-2. 在 **节点 → 配置 Runner 与成本层级** 中勾选 **标记为专用 CI 节点（Dedicated CI）**（系统会自动关闭 `worker` 角色且拒绝 Ingress 节点，确保生产业务与 CI 完全物理隔离）。
+Profile 决定哪些任务由 Berth 来跑。组织所有者在**设置 → Git 配置 → GitHub Runner** 里点**新建 Profile**，匹配标签填 `self-hosted, berth`，其他用默认值就行。
 
-### 备用弹性云机器池（Tier 1 / Tier 2，可选）
+然后在仓库的工作流里写上同样的标签：
 
-在 **设置 → 云算力**（`/o/<org>/settings/cloud`）添加云厂商凭据并创建 `standalone_runner`（完整原生 Docker VM）或 `berth_node`（弹性 gVisor 节点）机器池。详细配置见 [云算力与弹性机器](/docs/platform/cloud-compute)。
+```yaml
+name: CI
+on: [push, pull_request]
 
-## Runner Profile 与 Workflow 接入 {#profiles}
+jobs:
+  test:
+    # 普通任务
+    runs-on: [self-hosted, berth]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm test
 
-组织 Owner 可在 **设置 → Git 配置 → GitHub Runner**（`/o/<org>/settings/git?section=runners`）创建路由 Profile：
+  docker-test:
+    # 需要 Docker 的任务，见下一节
+    runs-on: [self-hosted, berth, docker]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --abort-on-container-exit
+```
+
+这个环境比 GitHub 的干净，Node、Go、Python 这些没有预装，要像上面那样用 `setup-node` 这类步骤安装。
+
+推送后，在同一页的**最近 Runner 作业**里能看到它在哪里运行。
 
 ```diagram:runner-console-preview
 设置 -> Git 配置 -> GitHub Actions 自托管 Runner
@@ -64,84 +76,78 @@ GitHub workflow_job Webhook -> 安全策略校验（默认拒绝公开/Fork PR�
 - 节点计算角色：Runner + Tier 0 免费优先（gVisor）与专用 CI 机配置
 ```
 
-- **`match_labels`**：匹配规则；仅当 `workflow_job` 的 `runs-on` 包含这里列出的全部标签时才会命中（例如 `["self-hosted", "berth"]` 或 `["self-hosted", "berth", "docker"]`）。
-- **`execution_mode`**：
-  - `auto`（推荐）：无需 Docker 时优先走免费 gVisor 沙箱；需要 Docker 时自动路由到专用 CI 静态机或独立云 VM。
-  - `sandbox`：仅在共享/弹性 Berth 节点以 gVisor 一次性容器运行（无 Docker 守护进程）。
-  - `dedicated_ci`：仅调度到专用 CI 静态节点。
-  - `vm`：仅调度到 `standalone_runner` 独立弹性云 VM（原生 Docker / Compose / Testcontainers）。
-- **`pool_ids`**：回退使用的弹性云机器池列表（调度器始终按最低 `cost_tier` 排序尝试）。
-- **资源与安全策略**：可配置 `arch`（`amd64` / `arm64` / 不限）、`cpu_milli`、`memory_mb`、`timeout_minutes`、`cache_enabled`、`allow_public_repos` 与 `allow_fork_prs`。
+## 需要 Docker 怎么办 {#docker}
 
-在仓库的 `.github/workflows/ci.yml` 中直接引用对应标签即可：
+普通服务器上的临时环境里没有 Docker，因为给它 Docker 就等于给它整台服务器。需要 `docker build`、Compose 或 Testcontainers 时，有两个选择：
 
-```yaml
-name: CI
-on: [push, pull_request]
+| 做法 | 适合 |
+|---|---|
+| 用一台空闲的服务器专门跑 CI | 手里有闲置的机器，不想多花钱 |
+| 自动开云主机，用完就删 | 用得不多，或者需要更大的机器 |
 
-jobs:
-  unit-tests:
-    # 命中纯语言 Profile（优先调度到 $0 免费静态节点 gVisor 沙箱）
-    runs-on: [self-hosted, berth]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
-      - run: go test ./...
+**专用服务器**：先给这台机器的 `berth-agent` 加上启动参数 `--allow-dedicated-ci-runner`，再在**配置 Runner 与成本层级**里勾选**标记为专用 CI 节点**。它不能同时跑网站，也不能当访问入口。
 
-  integration-docker:
-    # 命中 require_docker=true 的 Profile（专用 CI 机 -> 整点复用暖机 -> 弹性云 VM）
-    runs-on: [self-hosted, berth, docker]
-    steps:
-      - uses: actions/checkout@v4
-      - run: docker compose up --abort-on-container-exit
+**云主机**：在[云算力](/docs/platform/cloud-compute)里建一个“独立 GitHub Runner VM”的机器池，然后在 Profile 里选它。
+
+再新建一个 Profile，标签填 `self-hosted, berth, docker`，打开**需要完整 Docker**。
+
+## 任务会在哪里运行 {#tiers}
+
+执行模式是“自动”时，Berth 从最省钱的开始试：
+
+```diagram:runner-tiers-flow
+收到任务，先检查仓库是否允许，然后依次尝试：
+  1. 你的服务器（不花钱）：不需要 Docker 的任务，和网站互相隔离
+  2. 专用 CI 服务器（不花钱）：有的话，需要 Docker 的任务也能跑
+  3. 已经付过钱的云主机（不再加钱）：按小时计费，这个小时还没用完就接着用
+  4. 新开一台云主机（按用量付费）：前面都不行时才开，用完自动删除
 ```
 
-## 持久化 Actions 缓存代理 {#cache-proxy}
+都没有空位时，任务会排队等着。
 
-当 Runner Profile 开启 `cache_enabled: true` 时，Berth 会为每个作业自动注入短时效 HMAC 签名的 `ACTIONS_CACHE_URL` 与 `ACTIONS_RUNTIME_TOKEN`，指向面板内置缓存代理（`/api/v1/runner-cache/...`）：
+想固定在某一种上，把 Profile 的执行模式改成沙箱、专用 CI 节点或云 VM。
 
-- **租户与仓库级隔离**：缓存数据按 `(org_id, repo_id)` 严格分区，不同组织与仓库之间不可互通。
-- **PR 与公开库只读保护**：PR 与公开仓库作业仅签发只读缓存令牌，防止缓存投毒。
-- **重启持久化与容量上限**：通过磁盘原子写入的 `index.json` 在面板重启后保留缓存索引，并受 7 天 TTL 与 10 GiB LRU 空间上限保护。
+## 让构建更快 {#cache-proxy}
 
-## 安全边界 {#security}
+`actions/cache` 可以直接用，不用改。缓存保存在你的面板里，不走 GitHub。
 
-- **共享节点强隔离**：共享静态与弹性 Berth 节点上的 Runner 容器严格运行在 gVisor（`runsc`）内，强制 `CapDrop: ALL`、`Privileged: false`、非 root（`uid=1001`），绝不挂载宿主机目录或容器引擎套接字。
-- **默认拒绝公开仓库与 Fork PR**：Profile 默认 `allow_public_repos: false` 且 `allow_fork_prs: false`；即使开启公开仓库支持，外部 Fork PR 仍默认拦截，除非显式开启 `allow_fork_prs`。
-- **一次性 JIT 注册**：每次作业动态签发单次有效的 GitHub `--jitconfig`，不留存长期注册的静态 Runner 令牌。
-- **`same_org_hourly` 洗净复用**：仅对同一组织的私有非 Fork 仓库开放整点暖机复用，每次作业完成后自动清空工作目录与全部 Docker 容器/卷，并在进入下一个计费小时前 5 分钟强制销毁。
+- 每个仓库的缓存互相分开。
+- 7 天没用到会清理，总共最多 10 GiB。
+- PR 和公开仓库的任务只能读缓存，不能写，防止有人往里面放恶意内容。
 
-## CLI 命令参考 {#cli}
+## 公开仓库和外部 PR {#security}
 
-可通过 `berth` CLI 管理节点 Runner 角色、组织 Profile 与实时作业：
+默认只接受私有仓库的任务，**Fork 来的 PR 一律拒绝**。
+
+别人提交的 PR 可以修改工作流，相当于能在你的服务器上运行任何代码。除非完全清楚风险，不要打开**允许 Fork Pull Request**。
+
+其他保护：
+
+- 普通服务器上的任务用 gVisor 隔离，不用 root 运行，碰不到服务器的文件和 Docker。
+- 每个任务用一次性的凭证向 GitHub 注册，用完就失效。
+- 云主机只给同一个组织的私有仓库复用，PR 的任务不会复用，每次用完都会清空。
+
+## 任务一直排队怎么办 {#troubleshooting}
+
+| 现象 | 怎么办 |
+|---|---|
+| Berth 里看不到这个任务 | 检查 GitHub App 有没有勾选 Workflow job 事件，以及 `runs-on` 有没有包含 Profile 的全部标签 |
+| 状态是“排队中” | 没有能跑它的机器：检查服务器在不在线、有没有打开 Runner、CPU 架构对不对、内存够不够 |
+| 状态是“已拒绝” | 公开仓库或 Fork 的 PR，默认不允许 |
+| 提示找不到 `docker` | 见[需要 Docker 怎么办](#docker) |
+| 跑到一半被停掉 | 超过了 Profile 里的超时时间，默认 60 分钟，最长 6 小时 |
+
+## 命令行 {#cli}
 
 ```bash
-# 为静态节点开启免费 gVisor GitHub Actions Runner 角色
-berth node update --node nod_example --runner true --cost-tier 0
+berth node update --node nod_example --runner=true
 
-# 创建纯语言与 Docker 两种 Runner Profile
-berth runner profile-create \
-  --org org_example \
-  --name default-ci \
-  --match-labels self-hosted,berth \
-  --execution-mode auto \
-  --cpu-milli 2000 \
-  --memory-mb 4096
+berth runner profile-create --name default-ci --match-labels self-hosted,berth
+berth runner profile-create --name docker-ci --match-labels self-hosted,berth,docker \
+  --require-docker=true --pool-ids mpl_example
 
-berth runner profile-create \
-  --org org_example \
-  --name docker-ci \
-  --match-labels self-hosted,berth,docker \
-  --execution-mode vm \
-  --require-docker true \
-  --pool-ids mpl_example
-
-# 查看实时/历史 Runner 作业或取消卡住的作业
-berth runner job-list --org org_example --status running
-berth runner job-cancel --org org_example --job rjb_example
+berth runner job-list --status running
+berth runner job-cancel --job rjb_example
 ```
 
-完整参数见 [runner profile-create](/docs/commands/runner-profile-create)、[runner profile-list](/docs/commands/runner-profile-list)、[runner profile-update](/docs/commands/runner-profile-update)、[runner job-list](/docs/commands/runner-job-list)、[runner job-cancel](/docs/commands/runner-job-cancel) 与 [node update](/docs/commands/node-update)。
+全部参数见 [runner profile-create](/docs/commands/runner-profile-create)。

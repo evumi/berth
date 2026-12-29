@@ -1,40 +1,124 @@
 ---
-nav: 云算力与弹性机器
-summary: 面向 GCP、Vultr、AWS、Hetzner 与 OCI 的统一多云开关机引擎，涵盖成本优先调度、黄金镜像、暖机池与全局熔断开关
+nav: 云算力
+summary: 自己的服务器不够用时，自动去云厂商开一台，用完自动删掉。怎么接入云厂商、怎么控制花费、怎么开得更快
 ---
-# 云算力与弹性机器
+# 云算力
 
-Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`machine_pools`、`machines`、`machine_leases`），用同一套能力为镜像构建、无状态服务、沙箱与 [GitHub Actions 自托管 Runner](/docs/platform/github-runners) 按需开机和自动回收。系统始终优先使用自有免费静态节点（`cost_tier: 0`），仅在静态节点满载或作业需要独立虚拟机时才向云厂商弹性扩容。
+自己的服务器忙不过来时，Berth 可以自动去云厂商开一台机器，用完再自动删掉。平时不开机，就不花钱。
 
-## 控制台入口与分 Tab 结构 {#console}
+适合这些情况：
 
-平台管理员在左侧菜单 **设置 → 云算力**（`/o/<org>/settings/cloud`）中统一管理，页面与「平台」设置一样按功能拆分为 4 个 Tab：
+- 偶尔需要构建镜像，不想一直养一台大机器
+- 跑 [GitHub Actions](/docs/platform/github-runners)，尤其是要用 Docker 的测试
+- 访问量突然变大，需要临时多跑几个副本
 
-```diagram:cloud-compute-console
-设置 -> 云算力 (/o/<org>/settings/cloud)
-[ 云厂商凭据 | 弹性机器池 | 云主机实例 | 全局熔断开关 ]
-- 云厂商凭据：GCP / Vultr / AWS / Hetzner / OCI 加密凭据（仅显末 4 位）与限流上限
-- 弹性机器池：berth_node / standalone_runner、Spot、计费粒度与复用策略
-- 云主机实例：开机引导、整点复用作业数、排空（Drain）与销毁
-- 全局熔断开关：一键暂停新开机，或暂停并销毁全部活跃云机器
+不适合放数据库，或者任何要长期保存数据的服务。这类服务不会被放到临时机器上。
+
+```diagram:sequence
+title: 什么时候开机，什么时候删
+actors: 任务 | Berth 面板 | 你的服务器 | 云厂商
+任务 -> Berth 面板: 要构建一个镜像
+Berth 面板 -> 你的服务器: 有空吗？
+你的服务器 --> Berth 面板: 都满了
+Berth 面板 -> 云厂商: 开一台机器
+云厂商 --> Berth 面板: 准备好了
+Berth 面板 -> 云厂商: 在新机器上运行任务
+Berth 面板 -> 云厂商: 空闲一段时间后删掉
+note: 你的服务器有空时，不会去云厂商开机
 ```
 
-- **云厂商凭据**（`?section=providers`）：通过面板密钥盒加密保存多云凭据（保存后仅显示末 4 位）、一键校验云端连通性，并配置单云账号并发上限（`max_instances`）与每小时最多创建数（`max_creates_per_hour`）。
-- **弹性机器池**（`?section=pools`）：定义可复用的机器池模板（引导模式、区域、架构、规格、Spot 抢占式、计费粒度与复用策略）。在新建/编辑弹窗中可点击**拉取云端区域与规格**直接读取云 API 实时目录。
-- **云主机实例**（`?section=machines`）：实时查看每台云机器的创建、引导、租约活跃、整点复用作业数和预计回收时间，支持手动排空（Drain）与立即销毁。
-- **全局熔断开关**（`?section=killSwitch`）：一键暂停所有云上新开机器，或暂停并异步销毁全部活跃弹性云机器（不影响静态自有节点）。当熔断开启时，其他云算力 Tab 顶部也会持续显示醒目的红色提示条。
+支持 Google Cloud、Vultr、AWS、Hetzner 和 Oracle Cloud。
 
-## 支持的云厂商 {#providers}
+## 开始使用 {#console}
 
-所有云驱动共用统一接口（`Validate`、`Create`、`Get`、`Delete`、`ListManaged`、`ListRegions`、`ListInstanceTypes`），并为每台创建的虚拟机自动打上 `berth-managed` 与 `berth-panel:<panel-id>` 标签，方便后台对账与零泄漏回收。
+需要平台管理员操作，都在**设置 → 云算力**里。
 
-:::tabs 云厂商配置示例
-### Google Cloud (GCE)
+### 1. 添加云厂商
 
-`kind: "gcp"` — 按秒计费，支持 Spot 抢占式实例。请为服务账号授予 `roles/compute.instanceAdmin.v1` 和 `roles/iam.serviceAccountUser` 角色。
+在**云厂商凭据**里点**添加云厂商**，按[下面的格式](#providers)填凭据，保存后点**校验连通性**。
+
+顺便设好两个上限，防止意外花钱：
+
+- **最大实例上限**：同时最多开几台，不填是 10 台
+- **每小时最多创建**：不填是 30 台
+
+### 2. 新建机器池
+
+机器池就是“要开什么样的机器”。在**弹性机器池**里点**新建机器池**，主要选这几项：
+
+| 选项 | 怎么选 |
+|---|---|
+| 引导模式 | 构建镜像和跑服务，选 **Berth 弹性节点**。跑要用 Docker 的 GitHub Actions，选**独立 GitHub Runner VM** |
+| 区域、规格 | 点**拉取云端区域与规格**，从列表里选 |
+| Spot | 便宜，但云厂商可能随时收回。构建和测试可以用 |
+| 最大实例数 | 这个池最多同时开几台，默认 5 台 |
+
+### 3. 试一下
+
+点**手动开一台**，到**云主机实例**里看状态变成“就绪”，然后点**销毁**。这一步会产生一点费用。
+
+之后就不用管了，需要时会自动开机。
+
+## 控制花费 {#guardrails}
+
+**发现费用不对，马上停**：打开**全局熔断开关**。
+
+- **暂停云扩容**：不再开新机器，已经开的继续跑完。
+- **暂停并立即销毁全部云机器**：全部删掉。你自己的服务器不受影响。
+
+```bash
+berth cloud kill-switch-set --paused=true --reason "排查账单"
+```
+
+平时还有这些保护：
+
+- 每台机器最多运行 6 小时，可以改。到时间会先停止接新任务，再删除。
+- 开机超过 10 分钟还没准备好，就当作失败，删掉重来。
+- 定期和云厂商核对，发现没人管的机器会自动清理。
+- 连续 3 次开机失败，会发[通知](/docs/platform/notifications)给平台管理员。
+
+## 什么时候删机器 {#lifecycle}
+
+| 云厂商怎么计费 | 什么时候删 |
+|---|---|
+| 按秒（Google Cloud、AWS、Oracle Cloud） | 空闲 5 分钟后删，可以改 |
+| 按小时（Vultr、Hetzner） | 反正一小时的钱已经付了，可以留着给下一个任务用，到下一个小时前 5 分钟再删 |
+
+只有“独立 GitHub Runner VM”可以这样留着用，需要把**安全复用策略**选为 `same_org_hourly`。只有同一个组织的私有仓库能复用，PR 触发的任务不能。每次用完会清空工作目录和全部 Docker 容器。默认是用完就删。
+
+不想等开机，可以把机器池的**最小实例数**设成 1，一直留一台。这台会一直计费，而且只支持 Berth 弹性节点。
+
+## 开得更快 {#golden-images}
+
+第一次开机要现场安装软件，大约需要 80–150 秒。提前做好一个装好软件的镜像，可以缩短到 20–30 秒：
+
+1. 在云厂商开一台 Ubuntu 24.04，把 Berth 仓库下载到上面。
+2. 运行下面对应的脚本。
+3. 关机，用这台机器创建镜像或快照。
+4. 把镜像的 ID 填到机器池的**黄金镜像**里，比如 Vultr 填 `snapshot:<uuid>`，AWS 填 `ami-...`。
+
+```bash
+# Berth 弹性节点
+sudo bash scripts/golden-image/prepare-berth-node.sh
+
+# 独立 GitHub Runner VM
+sudo bash scripts/golden-image/prepare-standalone-runner.sh
+```
+
+x86 和 ARM 要分别做。
+
+## 各个云厂商怎么填 {#providers}
+
+凭据加密保存，之后只能看到末 4 位。
+
+:::tabs 选择云厂商
+### Google Cloud
+
+按秒计费。服务账号需要 `roles/compute.instanceAdmin.v1` 和 `roles/iam.serviceAccountUser` 两个角色。
+
+凭据：
 
 ```json
-// 凭据 JSON（标准 GCP Service Account 密钥文件）
 {
   "type": "service_account",
   "project_id": "my-gcp-project",
@@ -43,8 +127,9 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
+配置：
+
 ```json
-// 默认扩展配置 JSON
 {
   "project_id": "my-gcp-project",
   "default_zone": "us-central1-a",
@@ -55,21 +140,23 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
-推荐机器池参数：`instance_type: "e2-standard-4"`、`spot: true`、`billing_unit: "second"`、`reuse_policy: "ephemeral_vm"`。
+常用规格：`e2-standard-4`。
 
 ### Vultr
 
-`kind: "vultr"` — 按小时计费，支持自定义快照、挂载私网 VPC 与 `same_org_hourly` 整点复用。
+按小时计费。
+
+凭据：
 
 ```json
-// 凭据 JSON
 {
   "api_key": "YOUR_VULTR_API_KEY"
 }
 ```
 
+配置：
+
 ```json
-// 默认扩展配置 JSON
 {
   "sshkey_id": [],
   "firewall_group_id": "",
@@ -80,22 +167,24 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
-若控制面板的 gRPC（`7001`）仅对 Vultr 私有 VPC 开放，将 VPC UUID 填入 `attach_vpc`（或 `vpc_id`）即可；引导脚本会自动读取 Vultr 元数据配置私网网卡并将私网 IP 传入 `--backend-ip`。独立 Runner 推荐搭配 `billing_unit: "hour"` 与 `reuse_policy: "same_org_hourly"`。
+面板的 7001 端口只对 Vultr 内网开放时，把 VPC 的 ID 填到 `attach_vpc`。
 
-### AWS EC2
+### AWS
 
-`kind: "aws"` — 按秒计费，支持 Spot 实例与 Graviton ARM64（`c7g.*`）。
+按秒计费。
+
+凭据：
 
 ```json
-// 凭据 JSON
 {
   "access_key_id": "AKIA...",
   "secret_access_key": "..."
 }
 ```
 
+配置：
+
 ```json
-// 默认扩展配置 JSON
 {
   "region": "us-east-1",
   "default_ami": "ami-xxxxxxxx",
@@ -105,21 +194,23 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
-推荐机器池参数：`instance_type: "c7g.large"`、`arch: "arm64"`、`spot: true`、`billing_unit: "second"`、`reuse_policy: "ephemeral_vm"`。
+常用规格：`c7g.large`（ARM，架构选 `arm64`）。
 
-### Hetzner Cloud
+### Hetzner
 
-`kind: "hetzner"` — 按小时计费，高性价比 x86_64 与 Ampere ARM64（`cax*`）。
+按小时计费。
+
+凭据：
 
 ```json
-// 凭据 JSON
 {
   "api_token": "YOUR_HETZNER_CLOUD_API_TOKEN"
 }
 ```
 
+配置：
+
 ```json
-// 默认扩展配置 JSON
 {
   "ssh_keys": [],
   "firewalls": [],
@@ -128,14 +219,15 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
-推荐机器池参数：`region: "fsn1"`、`instance_type: "cax21"`、`arch: "arm64"`、`billing_unit: "hour"`、`reuse_policy: "same_org_hourly"`。
+常用规格：`cax21`（ARM，架构选 `arm64`），区域 `fsn1`。
 
-### Oracle Cloud (OCI)
+### Oracle Cloud
 
-`kind: "oci"` — 按秒计费，支持免费额度 Ampere ARM64（`VM.Standard.A1.Flex`）。
+按秒计费。
+
+凭据：
 
 ```json
-// 凭据 JSON
 {
   "tenancy_ocid": "ocid1.tenancy.oc1...",
   "user_ocid": "ocid1.user.oc1...",
@@ -144,8 +236,9 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
+配置：
+
 ```json
-// 默认扩展配置 JSON
 {
   "region": "us-ashburn-1",
   "compartment_ocid": "ocid1.compartment.oc1...",
@@ -155,12 +248,34 @@ Berth 内置统一的多云虚拟机生命周期引擎（`cloud_providers`、`ma
 }
 ```
 
-可通过池级 `provider_config_json` 指定弹性规格，例如 `{"ocpus": 4, "memory_gb": 24}`。
+免费额度里的 ARM 规格是 `VM.Standard.A1.Flex`。CPU 和内存在机器池的配置里写，比如 `{"ocpus": 4, "memory_gb": 24}`。
 :::
 
-## 引导模式与计费感知生命周期 {#lifecycle}
+## 常见问题 {#troubleshooting}
 
-每个弹性机器池需在两种引导模式中二选一，决定云机器是加入 Berth 集群还是保持在生产网之外：
+| 现象 | 怎么办 |
+|---|---|
+| 一直没有开机 | 看熔断开关有没有打开，两个上限有没有到 |
+| 开机了但一直不就绪 | 确认机器能访问面板的 HTTPS 地址。Berth 弹性节点还要能访问面板的 7001 端口 |
+| 提示规格或区域不存在 | 重新拉取云端目录再选。ARM 规格要把架构选成 `arm64` |
+| 自己的服务器明明有空，还是开了云机器 | 任务可能需要不同的 CPU 架构，或者需要完整的 Docker |
+
+## 命令行 {#cli}
+
+```bash
+berth cloud provider-create --name my-vultr --kind vultr --credentials-file ./vultr.json
+berth cloud provider-validate --provider cpr_example
+berth cloud provider-instance-types --provider cpr_example --region nrt
+
+berth cloud pool-list
+berth cloud machine-provision --pool-id mpl_example
+berth cloud machine-list
+berth cloud machine-delete --machine mch_example
+```
+
+用文件传凭据，密钥就不会留在命令历史里。全部命令见[命令参考](/docs/commands/cloud-provider-create)。
+
+## 参考：两种机器的区别 {#modes}
 
 ```diagram:cloud-lifecycle-arch
 berth-panel（云厂商凭据 · 机器池 · Reconciler · 零密钥 HTTPS 引导）
@@ -168,62 +283,11 @@ berth-panel（云厂商凭据 · 机器池 · Reconciler · 零密钥 HTTPS 引�
   └── 仅 HTTPS 引导与轮询       ──▶ standalone_runner（不入私网，原生 Docker / Compose / Testcontainers，整点复用或用完即毁）
 ```
 
-| 引导模式 | 网络与集群边界 | 适用负载与隔离 |
+| | Berth 弹性节点 | 独立 GitHub Runner VM |
 |---|---|---|
-| `berth_node` | 加入 Berth 集群（`ephemeral: true`），禁止提升为 Ingress | 镜像构建、无状态服务、gVisor Runner 与沙箱；强制 `runsc` 隔离，禁止有状态卷与数据库 |
-| `standalone_runner` | 永不接入生产私网，仅通过面板 HTTPS 引导与轮询通信 | 独立 GitHub Actions Runner 整机，提供原生 Docker / Compose / Testcontainers |
+| 命令行里的名字 | `berth_node` | `standalone_runner` |
+| 用来做什么 | 构建、无状态服务、沙箱、不用 Docker 的 Actions | 需要完整 Docker 的 Actions |
+| 和你的服务器连通吗 | 加入 Berth 内网 | 不加入，只通过 HTTPS 和面板通信 |
+| 怎么隔离 | 每个容器用 gVisor 隔离 | 一个任务独占一台机器 |
 
-回收策略会按云厂商计费粒度自动适配：
-
-- **按秒计费（`billing_unit: "second"`，如 GCP / AWS / OCI）**：所有租约释放并超过 `idle_ttl_seconds` 后立即销毁（`ephemeral_vm` 独立 Runner 在单次作业完成后直接销毁）。
-- **按小时计费（`billing_unit: "hour"`，如 Vultr / Hetzner）**：当 `standalone_runner` 池启用 `reuse_policy: "same_org_hourly"` 时，机器会绑定到单个组织的私有非 Fork 仓库；每次作业结束后自动清空 `_work` 目录与全部 Docker 容器/卷，并在距离下一个计费整点前 5 分钟（或超过 `idle_ttl_seconds`）自动销毁，避免重复支付整点最低消费。
-- **暖机池（`min_instances`）与存活容器保护**：配置 `min_instances > 0` 时，后台 Reconciler 会自动维持最小暖机数（熔断开启时自动暂停）；承载在线无状态容器的弹性 `berth_node` 不会被误判为空闲回收，触及 `max_lifetime_seconds` 时也会先优雅排空再销毁。
-- **BuildKit 远程镜像层缓存**：落在 `ephemeral` 弹性构建机上的构建，在面板镜像仓库可用时会自动开启 BuildKit 远程层缓存（`type=registry,mode=max,ignore-error=true`），按 `(org_id, service_id, env_id, arch)` 严格隔离。
-
-## 制作黄金镜像提速至 30 秒内 {#golden-images}
-
-使用云厂商默认 Ubuntu 24.04 镜像冷启动时，首次开机需在线安装 Docker、gVisor 或 Runner（约 80–150 秒）。按云与架构提前制作一次黄金镜像并填入池的 `image_ref`，即可把冷启动压缩到约 20–30 秒：
-
-```bash
-# 用于 berth_node 池（预装 Docker + gVisor runsc + Berth 依赖）
-sudo bash scripts/golden-image/prepare-berth-node.sh
-
-# 用于 standalone_runner 池（预装 Docker + GitHub actions/runner）
-sudo bash scripts/golden-image/prepare-standalone-runner.sh
-```
-
-脚本执行完毕后关闭模板机关机制作 GCE Image、Vultr Snapshot（`snapshot:<uuid>`）、AWS AMI（`ami-...`）、Hetzner Snapshot 或 OCI Custom Image 即可。
-
-## 安全与成本护栏 {#guardrails}
-
-- **零密钥 cloud-init**：传递给云厂商的 `user_data` 仅包含短时效、一次性的 `bootstrap_token`，虚拟机启动后再通过 HTTPS（`Cache-Control: no-store`）换取实际加入脚本或 JIT 配置；云元数据中不落任何长期令牌或私钥。
-- **禁止有状态负载与入口漂移**：弹性节点禁止提升为 Ingress（返回 HTTP `422`）；带持久化卷、托管数据库或 DuckDB 的服务绝不会触发或调度到弹性云节点。
-- **并发、速率与僵尸机上限**：单云凭据受 `max_instances` 和 `max_creates_per_hour` 限流；每台机器受 `boot_timeout_seconds` 和 `max_lifetime_seconds` 硬上限约束，后台 Reconciler 会定期与云端实例列表对账并清理孤儿机器。
-- **全局熔断与运维告警**：可通过 **设置 → 云算力 → 全局熔断开关** 或 [cloud kill-switch-set](/docs/commands/cloud-kill-switch-set) 紧急止损。连续 3 次开机失败、孤儿实例自动清理及熔断强杀均会推送告警到平台管理员组织的通知渠道。
-
-## CLI 命令参考 {#cli}
-
-所有云算力操作均可通过 `berth` CLI 执行（需 `platform:admin` 权限）：
-
-```bash
-# 从文件读取凭据添加并校验云厂商（不进 shell 历史）
-berth cloud provider-create --name vultr-nrt --kind vultr --credentials-file ./vultr.json
-berth cloud provider-validate --provider cpr_example
-
-# 查询云端实时区域与实例规格目录
-berth cloud provider-regions --provider cpr_example
-berth cloud provider-instance-types --provider cpr_example --region nrt
-
-# 查看机器池、手动开一台验证、查看/排空/销毁实例
-berth cloud pool-list
-berth cloud machine-provision --pool-id mpl_example
-berth cloud machine-list
-berth cloud machine-drain --machine mch_example
-berth cloud machine-delete --machine mch_example
-
-# 全局熔断开关（暂停新开机，或暂停并销毁全部活跃云机器）
-berth cloud kill-switch-set --paused true --reason "排查账单"
-berth cloud kill-switch-set --paused true --terminate-all true
-```
-
-更多参数详见 [cloud provider-create](/docs/commands/cloud-provider-create)、[cloud provider-validate](/docs/commands/cloud-provider-validate)、[cloud pool-create](/docs/commands/cloud-pool-create)、[cloud machine-provision](/docs/commands/cloud-machine-provision)、[cloud machine-delete](/docs/commands/cloud-machine-delete) 与 [cloud kill-switch-set](/docs/commands/cloud-kill-switch-set)。
+临时机器永远不会成为访问入口，也不会运行带数据卷的服务。交给云厂商的开机脚本里只有一个很快失效的一次性令牌，没有长期密钥。

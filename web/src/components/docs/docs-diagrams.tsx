@@ -315,8 +315,6 @@ function HonkCardShowcase() {
     HonkSampleKey,
     {
       tab: string
-      level: string
-      refId: string
       status: string
       heading: string
       sub: string
@@ -327,9 +325,7 @@ function HonkCardShowcase() {
     }
   > = {
     run: {
-      tab: zh ? '部署中 (run)' : 'Deploying (run)',
-      level: 'passive',
-      refId: 'deployment:dep_fv7nog5p5g3f',
+      tab: zh ? '部署中' : 'Deploying',
       status: zh ? '部署中' : 'Deploying',
       heading: 'shop / checkout-api',
       sub: zh ? '部署 · production' : 'Deployment · production',
@@ -337,9 +333,7 @@ function HonkCardShowcase() {
       cta: zh ? '在 Berth 查看部署' : 'View deployment in Berth',
     },
     ok: {
-      tab: zh ? '已上线 (ok)' : 'Live (ok)',
-      level: 'active',
-      refId: 'deployment:dep_fv7nog5p5g3f',
+      tab: zh ? '已上线' : 'Live',
       status: zh ? '已上线' : 'Live',
       heading: 'shop / checkout-api',
       sub: zh ? '部署 · production' : 'Deployment · production',
@@ -347,9 +341,7 @@ function HonkCardShowcase() {
       cta: zh ? '在 Berth 查看部署' : 'View deployment in Berth',
     },
     bad: {
-      tab: zh ? '告警触发 (bad)' : 'Alert firing (bad)',
-      level: 'timeSensitive',
-      refId: 'incident:inc_9k2m4p8x1q7v',
+      tab: zh ? '告警触发' : 'Alert firing',
       status: zh ? '告警触发' : 'Firing',
       heading: 'shop / checkout-api',
       sub: zh ? 'OTel 错误率 · production' : 'OTel error rate · production',
@@ -369,9 +361,7 @@ function HonkCardShowcase() {
       cta: zh ? '在 Berth 查看告警' : 'Inspect incident in Berth',
     },
     warn: {
-      tab: zh ? '证书预警 (warn)' : 'Cert expiring (warn)',
-      level: 'active',
-      refId: '',
+      tab: zh ? '证书预警' : 'Cert expiring',
       status: zh ? '7 天后过期' : 'Expires in 7 days',
       heading: 'api.example.com',
       sub: zh ? '证书' : 'Certificate',
@@ -382,9 +372,7 @@ function HonkCardShowcase() {
       cta: zh ? '检查域名证书' : 'Inspect certificate',
     },
     info: {
-      tab: zh ? '已取消 (info)' : 'Cancelled (info)',
-      level: 'active',
-      refId: 'deployment:dep_fv7nog5p5g3f',
+      tab: zh ? '已取消' : 'Cancelled',
       status: zh ? '已取消' : 'Cancelled',
       heading: 'shop / checkout-api',
       sub: zh ? '部署 · production' : 'Deployment · production',
@@ -503,56 +491,6 @@ function HonkCardShowcase() {
               style={{ background: 'rgba(127,127,127,.14)' }}
             >
               {cur.cta}
-            </div>
-          </div>
-        </div>
-
-        {/* Right column: real delivery metadata + 5-tone token strip */}
-        <div className="flex flex-col gap-3 rounded-xl border border-border-light bg-surface/60 p-3.5 text-xs">
-          <div className="font-medium text-title">
-            {zh ? '该状态的实际投递参数（honk.go）' : 'Wire parameters for this state (honk.go)'}
-          </div>
-          <div className="grid grid-cols-2 gap-x-4 gap-y-2 font-mono text-[11.5px]">
-            <div>
-              <div className="font-sans text-[10.5px] text-helper">tone (t / c)</div>
-              <div className="mt-0.5 inline-flex items-center gap-1.5 text-title">
-                <span className="size-2.5 rounded-xs" style={{ background: tone.color }} />
-                {active} · {tone.color}
-              </div>
-            </div>
-            <div>
-              <div className="font-sans text-[10.5px] text-helper">push level</div>
-              <div className="mt-0.5 text-title">{cur.level}</div>
-            </div>
-            <div className="col-span-2">
-              <div className="font-sans text-[10.5px] text-helper">
-                {zh ? '原地替换主体 ID (body.id)' : 'In-place replacement ID (body.id)'}
-              </div>
-              <div className="mt-0.5 truncate text-title">
-                {cur.refId || (zh ? '（一次性事件，不覆盖历史消息）' : '(one-off event, does not replace prior cards)')}
-              </div>
-            </div>
-          </div>
-
-          <div className="border-t border-border-light pt-2.5">
-            <div className="mb-1.5 font-sans text-[11px] font-medium text-subtitle">
-              {zh ? '五种内置 Tone 色阶（浅色/深色气泡通用）' : 'Built-in 5-tone palette (light & dark bubbles)'}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {(['ok', 'run', 'warn', 'bad', 'info'] as const).map((k) => {
-                const tk = HONK_TONES[k]
-                return (
-                  <span
-                    key={k}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10.5px]"
-                    style={{ background: tk.tint, color: tk.color }}
-                  >
-                    <span>{tk.glyph}</span>
-                    <span>{k}</span>
-                    <span>{tk.color}</span>
-                  </span>
-                )
-              })}
             </div>
           </div>
         </div>
@@ -830,7 +768,7 @@ function CloudLifecycleDiagram() {
           {zh ? 'Berth 控制面 · 统一多云生命周期引擎（berth-panel）' : 'Berth Control Plane · Unified Multi-Cloud Engine (berth-panel)'}
         </text>
         {[
-          { x: 46, w: 186, label: zh ? 'Cloud Providers' : 'Cloud Providers', sub: 'GCP · Vultr · AWS · Hetzner · OCI' },
+          { x: 46, w: 186, label: zh ? 'Cloud Providers' : 'Cloud Providers', sub: 'GCP·Vultr·AWS·Hetzner·OCI' },
           { x: 242, w: 140, label: zh ? 'Machine Pools' : 'Machine Pools', sub: zh ? '规格 · Spot · 计费' : 'Plan · Spot · Billing' },
           { x: 392, w: 162, label: zh ? 'Reconciler & 熔断' : 'Reconciler & Kill Switch', sub: zh ? '暖机 · 对账 · 超时回收' : 'Warm pool · Reap · Alerts' },
           { x: 564, w: 150, label: zh ? '零密钥 Bootstrap' : 'Zero-Secret Bootstrap', sub: zh ? '一次性 HTTPS Token' : 'Single-use HTTPS Token' },
@@ -899,60 +837,52 @@ function CloudLifecycleDiagram() {
 
 function RunnerTiersDiagram() {
   const zh = useLang() === 'zh'
-  const title = zh ? 'GitHub Actions Runner 四层成本优先调度流程' : 'GitHub Actions Runner 4-Tier Cost-First Dispatch Flow'
+  const title = zh ? '任务会在哪里运行：从最省钱的开始试' : 'Where a job runs: the cheapest option first'
 
   const tiers = [
     {
-      tier: 'Tier 0a',
-      name: zh ? '免费静态 gVisor 沙箱' : 'Free Static gVisor Sandbox',
-      code: 'static_free · sandbox',
-      cost: '$0',
+      name: zh ? '你的服务器' : 'Your servers',
+      cost: zh ? '不花钱' : 'Free',
       costBg: 'var(--arch-green-chip)',
       costFg: 'var(--arch-green-fg)',
       cardBg: 'var(--arch-green-bg)',
       border: 'var(--arch-green-border)',
       desc: zh
-        ? '共享自有静态节点（cost_tier=0），gVisor (runsc) 一次性容器、非 root、无 docker.sock。适合 Go / Node / Python / Rust / 单测。'
-        : 'Shared owned static nodes (cost_tier=0), ephemeral gVisor (runsc), non-root, no docker.sock. Ideal for Go, Node, Python, Rust, tests.',
+        ? '不需要 Docker 的任务在这里跑，和网站互相隔离。'
+        : 'Jobs that do not need Docker run here, isolated from your sites.',
     },
     {
-      tier: 'Tier 0b',
-      name: zh ? '免费专用 CI 静态机' : 'Free Dedicated CI Static Host',
-      code: 'static_free · dedicated_ci',
-      cost: '$0',
+      name: zh ? '专用 CI 服务器' : 'A dedicated CI server',
+      cost: zh ? '不花钱' : 'Free',
       costBg: 'var(--arch-teal-chip)',
       costFg: 'var(--arch-teal-fg)',
       cardBg: 'var(--arch-teal-bg)',
       border: 'var(--arch-teal-border)',
       desc: zh
-        ? '闲置自有机器（worker=false, ingress=false）与生产业务物理隔离，免费运行完整 Docker / Compose / Testcontainers。'
-        : 'Idle owned hardware (worker=false, ingress=false) isolated from production apps; runs full Docker / Compose / Testcontainers at $0.',
+        ? '有这样一台机器时，需要 Docker 的任务也能跑。'
+        : 'If you have one, it also runs jobs that need Docker.',
     },
     {
-      tier: 'Tier 1',
-      name: zh ? '已付小时暖机复用 VM' : 'Paid Hourly Warm Reuse VM',
-      code: 'hourly_reuse · vm',
-      cost: zh ? '$0 增量' : '$0 delta',
+      name: zh ? '已经付过钱的云主机' : 'A cloud machine already paid for',
+      cost: zh ? '不再加钱' : 'No extra cost',
       costBg: 'var(--arch-blue-chip)',
       costFg: 'var(--arch-blue-fg)',
       cardBg: 'var(--arch-blue-bg)',
       border: 'var(--arch-blue-border)',
       desc: zh
-        ? '按小时计费云（Vultr / Hetzner）上处于已付整点内的 standalone_runner；仅限同组织私有非 Fork 仓，作业间洗净工作区与 Docker。'
-        : 'Warm standalone_runner VM within its paid hour (Vultr / Hetzner); same-org private non-fork repos only, workspace & Docker wiped between jobs.',
+        ? '按小时计费的云主机，这个小时还没用完就接着用。'
+        : 'Billed per hour, and reused until the hour is over.',
     },
     {
-      tier: 'Tier 2',
-      name: zh ? '全新弹性云 VM / 节点' : 'Fresh Elastic Cloud VM / Node',
-      code: 'elastic_vm · elastic_node',
-      cost: zh ? '按秒 / 按小时' : 'Per-sec / hr',
+      name: zh ? '新开一台云主机' : 'A new cloud machine',
+      cost: zh ? '按用量付费' : 'Pay as you go',
       costBg: 'var(--arch-amber-chip)',
       costFg: 'var(--arch-amber-fg)',
       cardBg: 'var(--arch-amber-bg)',
       border: 'var(--arch-amber-border)',
       desc: zh
-        ? '静态与暖机耗尽时自动向最低 cost_tier 的 Spot / 按需云池扩容，支持多架构（amd64 / arm64）与完整整机隔离，用完自动销毁。'
-        : 'Bursts to the lowest cost_tier Spot or On-Demand cloud pool when free/warm capacity is exhausted; supports amd64/arm64 and auto-reclaims.',
+        ? '前面都不行时才开，用完自动删除。'
+        : 'Started only when nothing else works, and deleted after use.',
     },
   ]
 
@@ -966,14 +896,14 @@ function RunnerTiersDiagram() {
         >
           <div className="text-xs font-semibold sm:text-sm" style={{ color: 'var(--arch-purple-fg)' }}>
             {zh
-              ? 'GitHub workflow_job Webhook → 校验安全策略（拒绝公开/Fork PR）→ 签发一次性 JIT Config'
-              : 'GitHub workflow_job Webhook → Policy Check (Fail-Closed Public/Fork) → Mint Single-Use JIT Config'}
+              ? '收到任务，先检查仓库是否允许'
+              : 'A job arrives, and its repository is checked first'}
           </div>
           <span
             className="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-medium"
             style={{ background: 'var(--arch-purple-chip)', color: 'var(--arch-purple-fg)' }}
           >
-            {zh ? '由低到高依次尝试' : 'Evaluated lowest-cost first'}
+            {zh ? '按 1 到 4 依次尝试' : 'Tried in order, 1 to 4'}
           </span>
         </div>
 
@@ -981,7 +911,7 @@ function RunnerTiersDiagram() {
         <div className="grid gap-3 md:grid-cols-2">
           {tiers.map((t, idx) => (
             <div
-              key={t.tier}
+              key={t.name}
               className="flex flex-col justify-between gap-2 rounded-xl border p-3.5"
               style={{ background: t.cardBg, borderColor: t.border }}
             >
@@ -995,7 +925,7 @@ function RunnerTiersDiagram() {
                       {idx + 1}
                     </span>
                     <span className="text-xs font-semibold sm:text-[13px]" style={{ color: 'var(--arch-text)' }}>
-                      {t.tier} · {t.name}
+                      {t.name}
                     </span>
                   </div>
                   <span
@@ -1004,9 +934,6 @@ function RunnerTiersDiagram() {
                   >
                     {t.cost}
                   </span>
-                </div>
-                <div className="mt-1.5 font-mono text-[11px]" style={{ color: 'var(--arch-subtext)' }}>
-                  {t.code}
                 </div>
                 <p className="mt-1.5 text-xs leading-5" style={{ color: 'var(--arch-text)' }}>
                   {t.desc}
