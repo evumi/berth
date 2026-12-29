@@ -60,13 +60,13 @@ const zh: Copy = {
 const W = 960
 const H = 640
 
-function Zone({ x, y, w, h, text }: { x: number; y: number; w: number; h: number; text: string[] }) {
+function Zone({ x, y, w, h, tone, text }: { x: number; y: number; w: number; h: number; tone: string; text: string[] }) {
   return (
     <g>
-      <rect x={x} y={y} width={w} height={h} rx={12} fill="var(--fill-weak)" stroke="var(--border)" />
-      <text x={x + 18} y={y + 28} fontSize={14.5} fontWeight={500} fill="var(--text-title)">
+      <rect x={x} y={y} width={w} height={h} rx={12} fill={`var(--arch-${tone}-bg)`} stroke={`var(--arch-${tone}-border)`} />
+      <text x={x + 18} y={y + 28} fontSize={14.5} fontWeight={500} fill="var(--arch-text)">
         {text[0]}
-        <tspan dx={10} fontSize={12.5} fontWeight={400} fill="var(--text-description)">
+        <tspan dx={10} fontSize={12.5} fontWeight={400} fill="var(--arch-subtext)">
           {text[1]}
         </tspan>
       </text>
@@ -77,11 +77,11 @@ function Zone({ x, y, w, h, text }: { x: number; y: number; w: number; h: number
 function Card({ x, y, w, h = 58, text }: { x: number; y: number; w: number; h?: number; text: string[] }) {
   return (
     <g>
-      <rect x={x} y={y} width={w} height={h} rx={8} fill="var(--surface)" stroke="var(--border)" />
-      <text x={x + w / 2} y={y + h / 2 - 4} textAnchor="middle" fontSize={13.5} fontWeight={500} fill="var(--text-title)">
+      <rect x={x} y={y} width={w} height={h} rx={8} fill="var(--arch-card-bg)" stroke="var(--arch-card-border)" />
+      <text x={x + w / 2} y={y + h / 2 - 4} textAnchor="middle" fontSize={13.5} fontWeight={500} fill="var(--arch-text)">
         {text[0]}
       </text>
-      <text x={x + w / 2} y={y + h / 2 + 15} textAnchor="middle" fontSize={12} fill="var(--text-description)">
+      <text x={x + w / 2} y={y + h / 2 + 15} textAnchor="middle" fontSize={12} fill="var(--arch-subtext)">
         {text[1]}
       </text>
     </g>
@@ -92,18 +92,18 @@ function Card({ x, y, w, h = 58, text }: { x: number; y: number; w: number; h?: 
 export function BerthArchDiagram() {
   const c = pickLang(useLang(), { zh, en, ja: en, es: en })
   const id = React.useId()
-  const line = { fill: 'none', stroke: 'var(--text-description)', strokeWidth: 1.4, markerEnd: `url(#${id})` }
+  const line = { fill: 'none', stroke: 'var(--arch-subtext)', strokeWidth: 1.4, markerEnd: `url(#${id})` }
   const dashed = { ...line, strokeDasharray: '5 4' }
-  const label = { fontSize: 12, fill: 'var(--text-body)' }
+  const label = { fontSize: 12, fill: 'var(--arch-text)' }
 
   return (
-    <DiagramFrame testId="doc-diagram-berth" title={c.title}>
+    <DiagramFrame testId="doc-diagram-berth" title={c.title} className="berth-arch-diagram">
       {/* Scrolls on a phone: shrunk to its width, the text could not be read. */}
       <div className="overflow-x-auto max-sm:pt-9" tabIndex={0} role="group" aria-label={c.title}>
         <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${c.title}. ${c.desc}`} className="mx-auto block h-auto w-full min-w-[680px] select-none" fontFamily="var(--font-sans)">
           <defs>
             <marker id={id} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-              <path d="M 0 1 L 9 5 L 0 9 z" fill="var(--text-description)" />
+              <path d="M 0 1 L 9 5 L 0 9 z" fill="var(--arch-subtext)" />
             </marker>
           </defs>
 
@@ -112,12 +112,12 @@ export function BerthArchDiagram() {
           <path d="M 220 66 V 108" {...line} />
           <path d="M 705 66 V 108" {...dashed} />
 
-          <Zone x={10} y={110} w={420} h={206} text={c.ingress} />
+          <Zone x={10} y={110} w={420} h={206} tone="teal" text={c.ingress} />
           <Card x={28} y={156} w={384} text={c.traefik} />
           <path d="M 220 214 V 236" {...line} />
           <Card x={28} y={238} w={384} text={c.edge} />
 
-          <Zone x={550} y={110} w={400} h={206} text={c.control} />
+          <Zone x={550} y={110} w={400} h={206} tone="blue" text={c.control} />
           <Card x={568} y={156} w={364} text={c.panel} />
           <Card x={568} y={238} w={148} text={c.db} />
           <Card x={724} y={238} w={100} text={c.registry} />
@@ -136,7 +136,7 @@ export function BerthArchDiagram() {
             {c.deploy}
           </text>
 
-          <Zone x={10} y={400} w={940} h={196} text={c.worker} />
+          <Zone x={10} y={400} w={940} h={196} tone="green" text={c.worker} />
           <Card x={28} y={444} w={296} text={c.apps} />
           <Card x={332} y={444} w={296} text={c.data} />
           <Card x={636} y={444} w={296} text={c.jobs} />

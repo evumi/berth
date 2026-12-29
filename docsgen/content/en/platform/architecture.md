@@ -9,15 +9,17 @@ Berth is an app platform that runs on your own servers. You give it code, and it
 
 ## What Berth is made of {#overview}
 
-Read it from top to bottom: how you use it, where visitors come in, what the platform manages for you, what it can run, where data is kept and where the machines come from.
+Read it from top to bottom: how you use it, where visitors come in, what the platform does for you, and where data is kept. Monitoring is on the left and servers are on the right.
 
 ```diagram:berth-layers
-How you use it: console, CLI, Git push, GitHub Action, AI tools
-Where visitors enter: domains and HTTPS, caching, protection, static sites, TCP and UDP ports
-What the platform manages: builds and deployments, team and roles, variables and secrets, monitoring and alerts, schedules and backups
-What it runs: websites and APIs, background jobs, Workers, sandboxes, GitHub runners
-Where data is kept: databases, D2, KV and queues, object storage, data disks
-Servers: your own servers, cloud machines, private network, Docker or Podman, gVisor
+How you use it: console, CLI and Git, AI tools and API
+Where visitors come in: Traefik (domains and HTTPS), Berth Edge (cache and static sites), protection, sign-in, balancing
+Control panel, berth-panel: build and deploy, approvals, team and roles, secrets
+Runs your programs, berth-agent: sites and APIs, background jobs, cron jobs, Workers, gRPC services, sandboxes, GitHub runners, templates
+Built-in capabilities: KV cache, queues, delayed jobs, config, feature flags
+Monitoring: logs, metrics, traces, alerts
+Servers: your own, cloud machines, private network, gVisor isolation
+Where data is kept: databases, D2, KV, object storage, image registry, telemetry
 ```
 
 Most of these are optional. Turn them on when you need them.
