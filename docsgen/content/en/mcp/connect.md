@@ -1,54 +1,51 @@
 ---
 nav: Connect MCP
-summary: Streamable HTTP and stdio, client configuration, tools, prompts, resources and audit
+summary: Let Claude, Cursor, Codex and other AI tools view and operate Berth. How to connect, what to ask, and what to do when it does not work
 ---
 # Connect MCP
 
-Berth is an MCP server. An agent can inspect and operate it within the permissions of the person who connects it.
+MCP is the common way to connect AI tools to other systems. Once Berth is connected you can tell your AI "deploy the web service" or "find out why that deployment failed", and it does it for you.
 
-## Two ways in {#transports}
+The AI acts as you, but you decide what it may do. It reaches only the organizations you tick, does only what you allow, and you can revoke it at any time.
 
-| Transport | Where | Sign-in | Use it when |
-|---|---|---|---|
-| Streamable HTTP | `https://berth.example.com/mcp` | OAuth 2.1 in the browser, or a `berth login` token | The agent runs elsewhere, or you do not want the CLI installed. |
-| stdio | `berth mcp` | The credentials of `berth login` | The agent runs on your machine. |
+```diagram:sequence
+title: From connecting to getting work done
+actors: You | AI tool | Berth panel
+You -> AI tool: Enter Berth's MCP address
+AI tool -> Berth panel: Ask to connect
+Berth panel -> You: Open the consent page
+You -> Berth panel: Choose access, then Authorize
+Berth panel --> AI tool: Connected
+You -> AI tool: "Why did web fail to deploy?"
+AI tool -> Berth panel: Read the deployment and logs
+AI tool --> You: Explain the cause
+note: You authorize once. The AI tool renews its access by itself
+```
 
-Both serve the same tools, resources and prompts. Every call is an ordinary `/api/v1` request made with the caller's own token, so roles, scopes, organization binding (an ID of another organization is "not found"), rate limits and audit records are those of the CLI and the web UI.
+## Connect your AI tool {#clients}
 
-## Connect a client {#clients}
+Replace `berth.example.com` with your panel's domain. You can also open **Account settings → Authorizations → Connect an AI agent** in the console, where the configuration already contains your address.
 
-:::tabs Choose a client
+:::tabs Choose your tool
 ### Claude Code
 
-Terminal:
+Run in a terminal:
 
 ```bash
 claude mcp add --transport http berth https://berth.example.com/mcp
-
-# On this machine, after berth login
-claude mcp add berth -- berth mcp
-
-# Read access only
-claude mcp add berth-ro -- berth mcp --read-only
 ```
+
+Then type `/mcp` in Claude Code and choose `berth` to authorize it.
 
 ### Claude Desktop
 
-Remote: Settings, Connectors, Add custom connector. Name it `Berth` and use the URL `https://berth.example.com/mcp`. Claude Desktop opens the panel's consent page.
-
-Local, in `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`):
-
-```json
-{
-  "mcpServers": {
-    "berth": { "command": "berth", "args": ["mcp"] }
-  }
-}
-```
+1. Open **Settings → Connectors** and add a custom connector.
+2. Enter `Berth` as the name and `https://berth.example.com/mcp` as the URL.
+3. Your browser opens the consent page. Confirm it.
 
 ### Cursor
 
-`~/.cursor/mcp.json` for all projects, or `.cursor/mcp.json` for one project:
+Add this to `~/.cursor/mcp.json` (every project) or `.cursor/mcp.json` in a project (that project only):
 
 ```json
 {
@@ -58,11 +55,9 @@ Local, in `claude_desktop_config.json` (macOS: `~/Library/Application Support/Cl
 }
 ```
 
-For a local server use `{"mcpServers": {"berth": {"command": "berth", "args": ["mcp"]}}}`.
-
 ### VS Code
 
-`.vscode/mcp.json` in the workspace (GitHub Copilot agent mode), or MCP: Add Server from the command palette:
+Add this to `.vscode/mcp.json` in your project, or run **MCP: Add Server** from the command palette:
 
 ```json
 {
@@ -72,93 +67,155 @@ For a local server use `{"mcpServers": {"berth": {"command": "berth", "args": ["
 }
 ```
 
-For a local server use `{"servers": {"berth": {"type": "stdio", "command": "berth", "args": ["mcp"]}}}`.
-
 ### Codex
 
-`~/.codex/config.toml`, then run `codex mcp login berth`:
+Add this to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.berth]
 url = "https://berth.example.com/mcp"
 ```
+
+Then run this and authorize in your browser:
+
+```bash
+codex mcp login berth
+```
 :::
 
-Any client that speaks Streamable HTTP and the MCP authorization spec works the same way. A client without OAuth support can send `Authorization: Bearer <token>` with a token from `berth login`; it lasts an hour and `berth mcp` refreshes it on its own.
+Other tools that support MCP work the same way. Give them this address.
 
-## Authorization {#auth}
+## What to choose on the consent page {#auth}
 
-1. An unauthenticated request gets `401`, and the response header points to the protected resource metadata.
-2. The metadata names the panel's authorization server, `/oauth`: PKCE `S256`, public clients only.
-3. The client identifies itself with a client ID metadata document URL or registers dynamically, then runs authorization code with PKCE.
-4. On the consent page you choose the organizations and scopes. High-risk scopes need your password and last at most a day; `terminal` and `platform:admin` are never granted to a third-party client.
-5. The resulting tokens are bound to `/mcp`; `/api/v1` refuses them.
+The first connection opens Berth's consent page in your browser:
 
-What a caller may do is their role ∩ the grant's scopes ∩ the grant's organizations. The details are in [Authorization and scopes](/docs/mcp/authorization).
+1. **Check who is asking.** Continue only if you just started connecting from your AI tool.
+2. **Choose organizations.** The AI cannot see the ones you leave out.
+3. **Choose permissions.** "Default" lets it view, deploy, and change services and variables. Choose "Read only" if it should only look.
+4. Select **Authorize** and return to your AI tool.
 
-## Seven tools {#tools}
+[Authorization and permissions](/docs/mcp/authorization) explains each permission.
 
-Instead of one tool per route, the server offers seven tools over the CLI's command table. A new CLI command reaches MCP without a new tool, and the tool list stays small.
+## Things to ask once connected {#try}
 
-| Tool | Kind | What it does |
+- "Which projects and services are in Berth?"
+- "Deploy the web service and give me the address when it is live."
+- "Why did that deployment fail? Do not change anything yet."
+- "Show me the recent errors from api."
+- "Publish this folder as a website." See [Publish a static website](/docs/apps/static-sites#ai-publish).
+- "Roll web back to the previous version."
+
+Most AI tools ask before making a change. Read the request before you agree, especially for production.
+
+## Use the berth command on your machine instead {#transports}
+
+The steps above connect straight to the panel with nothing to install, which suits most people. If you have [installed the Berth CLI and signed in](/docs/cli/install), your AI tool can start `berth mcp` on your machine instead. It uses your command-line sign-in, so there is no separate authorization.
+
+| | Remote (recommended) | Local |
 |---|---|---|
-| `berth_context` | Read only | Your user, granted organizations and scopes, defaults, server mode |
-| `berth_search` | Read only | Finds commands with their parameters, scope, tool and their own `destructive` and `idempotent` hints |
-| `berth_read` | Read only | Runs a read command, or up to 10 at once in `calls` |
-| `berth_logs` | Read only | Recent runtime logs (`tail` up to 2000) or a deployment's build log; never follows |
-| `berth_write` | Changes state | Runs one changing command; clients should confirm each call |
-| `berth_deploy` | Changes state | Deploys, or rolls back with `rollback_of`, and follows to the end |
-| `berth_publish_static` | Changes state | Creates, replaces, or patches a static site and follows to live (see [Static sites & artifacts](/docs/apps/static-sites#ai-publish)) |
+| How it connects | `https://berth.example.com/mcp` | Runs `berth mcp` |
+| Needs the CLI | No | Yes, after `berth login` |
+| Where permissions come from | Chosen on the consent page | The same as `berth login` |
+| Good for | Claude Desktop, hosted AI, most cases | People already using the command line, or a service linked with `berth link` |
 
-`openWorldHint` is `false` on every tool: they only touch the Berth panel. Each [command page](/docs/commands) says which tool runs it.
+:::tabs Local configuration
+### Claude Code
 
-## Secrets {#secrets}
+```bash
+claude mcp add berth -- berth mcp
+```
 
-- `variable list`, `org-variable list` and every other read return metadata and `last4`, never values.
-- Commands whose answer is a secret (`variable reveal`, `org-variable reveal`, `database reveal`, `storage presign`) are not available over MCP at all. Run them in a terminal with the CLI.
-- Commands that also hand out a one-time credential do their work, and the credential in the answer is replaced with `<withheld over MCP>`.
-- A value you ask the agent to set (`variable set`) passes through the conversation, but is never echoed back, logged, or written to the audit log.
+### Claude Desktop and Cursor
 
-See [Secrets, read-only and high risk](/docs/mcp/secrets).
+For Claude Desktop, edit `claude_desktop_config.json`, found in `~/Library/Application Support/Claude/` on macOS and `%APPDATA%\Claude\` on Windows. For Cursor, edit `~/.cursor/mcp.json`.
 
-## Read-only and high risk {#modes}
+```json
+{
+  "mcpServers": {
+    "berth": { "command": "berth", "args": ["mcp"] }
+  }
+}
+```
 
-| Option | Effect |
-|---|---|
-| `berth mcp --read-only` | Leaves out `berth_write`, `berth_deploy`, and `berth_publish_static`; only the `diagnose-deployment` prompt remains. |
-| `berth mcp --enable-high-risk` | Shows high-risk commands: `database query`, `database browse`, `kv`, queue messages, storage objects, and isolated sandbox writes (`sandbox create`, `sandbox exec`, `sandbox file-*`, `sandbox port-*`, `sandbox kill`). The grant needs the matching scope too (e.g. `sandboxes:write`). See [Isolated sandboxes](/docs/apps/sandboxes#mcp). |
-| `/mcp?high_risk=1` | The same switch for the remote endpoint. |
+### VS Code
 
-## Prompts {#prompts}
+```json
+{
+  "servers": {
+    "berth": { "type": "stdio", "command": "berth", "args": ["mcp"] }
+  }
+}
+```
+:::
 
-| Prompt | Arguments | What it does |
+## Allow less, or more {#modes}
+
+| You want it to | Local | Remote |
 |---|---|---|
-| `deploy-service` | `org`, `service`, `env?` | Deploys and follows, and explains a failure |
-| `deploy-repo` | `org`, `project`, `repo_url`, `branch?`, `name?` | Creates a service from Git (and a database if needed), sets variables, deploys |
-| `publish-static-site` | `org`, `project?`, `service?`, `name?` | Inspects the live snapshot, publishes a static site or artifact, follows logs, and reports the live URL |
-| `remix-artifact` | `org`, `service`, `project?`, `deployment?`, `name?` | Forks or inspects an existing static site, patches the reviewed version, and confirms the live URL |
-| `diagnose-deployment` | `org`, `deployment` | Reads the deployment, its logs and the service's stored logs; explains the cause and changes nothing |
+| Look but not change anything | `berth mcp --read-only` | Choose "Read only" when authorizing |
+| Query database contents, operate sandboxes and so on | `berth mcp --enable-high-risk` | Use the address `https://berth.example.com/mcp?high_risk=1` |
 
-## Resources {#resources}
+Actions in the second row are high risk, so the AI does not see them by default. After you turn them on, the authorization must also include the matching permission. See [Secrets and read-only](/docs/mcp/secrets).
 
-| URI | Content |
+## When it does not work {#troubleshooting}
+
+| What you see | What to do |
 |---|---|
-| `berth://context` | As `berth_context` |
+| The consent page does not open | Reconnect from the MCP list in your AI tool. For Codex, run `codex mcp login berth` |
+| A permission (scope) is missing | Reconnect and tick it on the consent page |
+| A command is hidden or high risk | Turn on high-risk commands as described above |
+| An organization or service is not found | You did not tick that organization, or you have no access there |
+| The answer is a secret and cannot be returned | This is deliberate. Use the `berth` command in a terminal |
+| 404, the MCP endpoint is turned off | The panel's administrator turned it off with `--mcp=false` |
+| Local mode keeps saying you are not signed in | Run `berth login` in a terminal, then restart the AI tool |
+
+If a tool cannot authorize by itself, it can send the header `Authorization: Bearer <token>` with a token from `berth login`. The token lasts 1 hour, so this suits quick tests only.
+
+## Reference: the nine tools the AI gets {#tools}
+
+You do not need this day to day. It helps when you write prompts or track down a problem.
+
+Berth has hundreds of commands, and one tool for each would swamp the AI. There are nine tools instead: the AI searches first, then runs what it found.
+
+| Tool | Changes anything? | What it does |
+|---|---|---|
+| `berth_context` | No | Who am I, which organizations and permissions do I have |
+| `berth_search` | No | Finds commands and their parameters |
+| `berth_overview` | No | Projects, services and domains at once |
+| `berth_read` | No | Runs a command that only reads, up to 10 at once |
+| `berth_logs` | No | Recent runtime logs, or the build log of a deployment |
+| `berth_diagnose` | No | Deployment state, build log, health check and error logs at once |
+| `berth_deploy` | Yes | Deploys or rolls back, and waits for the end |
+| `berth_publish_static` | Yes | Publishes or updates a static website |
+| `berth_write` | Yes | Runs any other command that changes something, one at a time |
+
+You can safely set the first six to "always allow". Confirm the last three each time. Every [command page](/docs/commands) says which tool runs it.
+
+## Reference: ready-made prompts {#prompts}
+
+Some tools let you pick these directly. In Claude Code, type `/` to see them.
+
+| Prompt | What it does | You provide |
+|---|---|---|
+| `deploy-service` | Deploys a service and explains a failure | `org`, `service`, optional `env` |
+| `deploy-repo` | Creates a service from a Git repository and deploys it | `org`, `project`, `repo_url`, optional `branch`, `name` |
+| `publish-static-site` | Publishes a static website | `org`, optional `project`, `service`, `name` |
+| `remix-artifact` | Copies or edits a published page | `org`, `service`, optional `project`, `deployment`, `name` |
+| `diagnose-deployment` | Finds out why a deployment failed without changing anything | `org`, `deployment` |
+
+## Reference: what you can attach {#resources}
+
+Tools that support MCP resources can attach these to a conversation.
+
+| Address | Contents |
+|---|---|
+| `berth://context` | Current identity and permissions |
 | `berth://orgs/{org}/projects` | Projects |
 | `berth://orgs/{org}/projects/{project}/services` | Services of a project |
-| `berth://orgs/{org}/services/{service}` | A service |
-| `berth://orgs/{org}/services/{service}/deployments{?env}` | Its deployments, newest first |
-| `berth://orgs/{org}/services/{service}/logs{?env}` | The last 200 runtime log lines (text) |
-| `berth://orgs/{org}/services/{service}/metrics{?env}` | CPU and memory of its instances |
-| `berth://orgs/{org}/deployments/{deployment}` | A deployment with events and instances |
-| `berth://orgs/{org}/deployments/{deployment}/log` | Its build and run log (text) |
-| `berth://nodes/{node}/metrics` | A node's memory (platform admins on local `berth mcp --enable-high-risk`) |
-
-A resource read is the matching command through the same checks as `berth_read`.
-
-## Audit {#audit}
-
-Every MCP action is recorded with the calling user and grant (`grant_id`, `client_id`), never with arguments, bodies or values.
-
-- Changes and high-risk reads are recorded as `mcp.tool_called` in the organization's audit log, next to the action's own audit record.
-- Other reads, including `resources/read`, leave an `mcp tool called` line in the panel log.
+| `berth://orgs/{org}/services/{service}` | One service |
+| `berth://orgs/{org}/services/{service}/deployments{?env}` | Deployments, newest first |
+| `berth://orgs/{org}/services/{service}/logs{?env}` | The last 200 log lines |
+| `berth://orgs/{org}/services/{service}/metrics{?env}` | CPU and memory |
+| `berth://orgs/{org}/deployments/{deployment}` | Details of a deployment |
+| `berth://orgs/{org}/deployments/{deployment}/log` | The log of that deployment |
+| `berth://nodes/{node}/metrics` | A server's memory. Platform administrators only, in local mode with `--enable-high-risk` |

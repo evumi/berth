@@ -1,95 +1,166 @@
 ---
-nav: Podman 引擎与节点存储
-summary: 工作与入口节点可选 rootful Podman 6.0+、agent 参数、gVisor runsc 注册、与 Docker 的差异及系统存储清理
+nav: Podman 和磁盘清理
+summary: 服务器用 Podman 代替 Docker：该不该用，怎么安装和检查，怎么在两者之间切换；以及磁盘快满时怎么安全清理
 ---
-# Podman 引擎与节点存储
+# Podman 和磁盘清理
 
-Docker Engine 仍是 Berth 的默认容器引擎（且控制节点仍必须使用 Docker）。工作节点和入口节点可以按需选用 **rootful Podman 6.0+**（通过 Podman 的 Docker 兼容 API，`internal/agent/engine`）。节点之间通过私网、发布端口和镜像仓库通信，因此 Docker 与 Podman 节点可以在同一集群中混部。
+这一页讲两件事：
 
-## 前置条件 {#prerequisites}
+- [用 Podman 代替 Docker 运行程序](#choose)
+- [服务器磁盘快满了，怎么安全清理](#storage)。用 Docker 的服务器也适用
 
-节点安装脚本与 `berth-agent` 启动时都会做严格前置检查，不满足要求会直接报错中止，不会静默回退到 Docker：
+## 该用 Docker 还是 Podman {#choose}
 
-- **Podman 6.0 或更高版本**，需在运行安装脚本前通过发行版软件包安装好。**Podman 5 会被拒绝**：它不会像 Docker 和 Podman 6 那样，把 Berth 的网络与节点上其他容器网络隔开。
-- **rootful 系统服务**（`podman.socket` 监听 `/run/podman/podman.sock`）。**明确拒绝 rootless Podman**：Berth 的东西向隔离规则、网桥网关监听和端口发布都依赖宿主机网络命名空间中的网桥。
-- **cgroup v2**（统一 cgroup 层级，内存、CPU 与 PID 限制依赖它）。
-- **`iptables` 命令**（即使 netavark 使用 nftables 驱动，安装 `iptables-nft` 即可满足）。
-- **`nft` 命令与 `nft_fib_inet`**：`nft` 命令，以及支持 `inet` 族 nftables `fib` 表达式（`nft_fib_inet`）的内核（netavark 发布容器端口需要这两者；发行版自带内核都支持，部分精简或自定义内核不支持）。
-- 常规节点前提（systemd、私网或 mesh 模式下的 Tailscale）。Podman 节点无需安装 Docker。
+Podman 和 Docker 一样，都是运行容器的软件。**没有特别的理由，就用 Docker**，它是默认选项，不用看这一页。
 
-## 安装 Podman 节点 {#install}
+适合选 Podman 的情况：
 
-取用面板**节点 → 添加节点**生成的加入命令，加上 `--engine podman`（或设置环境变量 `BERTH_ENGINE=podman`）：
+- 你的系统（比如 Fedora）自带 Podman，不想再装一个 Docker
+- 公司规定不能用 Docker
+
+在 Berth 里用起来没有区别：同样的控制台，同样的部署方式，你的镜像也不用改。一部分服务器用 Docker，另一部分用 Podman，可以放在一起。
+
+**控制服务器必须用 Docker**，也就是运行面板的那台。只有后来添加的服务器可以选 Podman。
+
+## 先检查服务器 {#prerequisites}
+
+| 需要 | 怎么检查 |
+|---|---|
+| Podman 6.0 或更新 | `podman --version` |
+| `iptables` 和 `nft` 两个命令 | `command -v iptables nft` |
+| cgroup v2 | `stat -fc %T /sys/fs/cgroup` 显示 `cgroup2fs` |
+| systemd，并能用 root 运行 | `systemctl --version` |
+
+Podman 要先自己用系统的软件包装好，Berth 不会替你装。
+
+很多系统自带的还是 Podman 5，**不能用**，因为它没法把 Berth 的网络和机器上其他容器的网络隔开。也不能用普通用户启动的 Podman（rootless），Berth 需要系统级的服务。
+
+不满足也没关系，安装脚本会先检查，缺什么就说什么，然后停下，不会装到一半，也不会偷偷改用 Docker。
+
+## 安装 {#install}
+
+1. 在控制台打开**节点 → 添加节点**，点**生成命令**。
+2. 在复制的命令**末尾加上 `--engine podman`**，用 root 在新服务器上运行。大致是这样：
 
 ```bash
-curl -fsSLo /tmp/berth-node-install.sh https://berth.example.com/install.sh
-sudo sh /tmp/berth-node-install.sh \
+curl -fsSL https://berth.example.com/install.sh | sudo sh -s -- \
   --panel berth.example.com:7001 \
-  --token '<one-time-join-token>' \
-  --ca-sha256 '<panel-ca-sha256>' \
-  --hostname node03 \
-  --public-ip 203.0.113.30 \
+  --token '<一次性令牌>' \
+  --ca-sha256 '<指纹>' \
   --engine podman
 ```
 
-安装脚本会校验 Podman 6.0+、rootful 模式、cgroup v2、`iptables` 与 `nft`/`nft_fib_inet`，启用 `podman.socket` 与 `podman-restart.service`（确保主机重启后带重启策略的容器自动拉起），将面板私有镜像仓库 CA 信任写入 `/etc/containers/certs.d`，默认安装并注册 gVisor（`runsc`，除非传 `--no-gvisor`），并让 `berth-agent.service` 带 `--container-engine podman` 启动。
+装好后等一两分钟，这台服务器会出现在**节点**页面，名字旁边写着 Podman 和版本号。
 
-安装后验证：
+安装脚本会顺便做好这些事：打开 Podman 的系统服务，让容器在重启机器后自动恢复，安装 gVisor 隔离。
+
+**检查有没有装好**：
 
 ```bash
 systemctl is-active podman.socket berth-agent berth-dataplane
-systemctl is-enabled podman-restart.service
+```
+
+三行都是 `active` 就对了。不对的话看日志：
+
+```bash
 sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
 ```
 
-## Agent 参数与环境变量 {#flags}
+## 装不上怎么办 {#troubleshooting}
 
-| 参数 | 环境变量 | 默认值 | 说明 |
-|---|---|---|---|
-| `--container-engine` | `BERTH_CONTAINER_ENGINE` | `docker` | `docker` 或 `podman`（rootful）。若套接字背后是另一个引擎，agent 拒绝启动（`ErrMismatch`）。 |
-| `--engine-socket` | `BERTH_ENGINE_SOCKET` | Docker：`DOCKER_HOST` / `/var/run/docker.sock`；Podman：`CONTAINER_HOST` / `unix:///run/podman/podman.sock` | 支持 `unix:///path`、绝对路径或 `tcp://host:port`。 |
-| `--docker-certs-dir` | — | Docker：`/etc/docker/certs.d`；Podman：`/etc/containers/certs.d` | 信任面板镜像仓库 CA 的目录（`trust-registry` 使用 `--certs-dir`）。 |
-| `--containers-conf-dir` | — | `/etc/containers/containers.conf.d` | `berth-agent setup-runtime` 在 Podman 下写入或移除 drop-in 的目录。 |
+| 提示 | 怎么办 |
+|---|---|
+| `Podman is not installed` | 先用系统的软件包管理器安装 Podman 6.0 或更新版本 |
+| `is too old; Berth needs 6.0 or newer` | 升级 Podman。系统仓库里没有新版本的话，换新一点的系统，或者用 Docker |
+| `the iptables command is required` | 安装 `iptables-nft` |
+| `the nft command is required` | 安装 `nftables` |
+| `is served by rootless Podman` | 停掉普通用户的 Podman 服务，改用系统级的 `podman.socket` |
+| `Berth needs cgroup v2` | 换用默认启用 cgroup v2 的系统，或者修改启动参数后重启 |
+| `lacks the nftables fib expression` | 内核被精简过，换成发行版自带的内核，或者用 Docker |
+| `a node cannot switch engines in place` | 这台已经装过另一种，见下一节 |
 
-## Podman 下的 gVisor（`runsc`） {#gvisor}
+## 在 Docker 和 Podman 之间切换 {#limitations}
 
-**rootless Podman 不能替代 gVisor。** 无论底层引擎是 Docker 还是 Podman，只要节点具备 gVisor，用户容器都会使用 `runsc` 运行，且始终禁止挂载引擎 API 套接字、宿主机路径和特权模式。
+装好的服务器不能直接切换，要移走再重装。**下面的卸载会影响这台服务器上的数据，先做备份。**
 
-- Berth 不修改用户的 `containers.conf`，而是通过 `berth-agent setup-runtime --container-engine podman --name runsc --path /usr/local/bin/runsc` 写入独立 drop-in：`/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf`。
-- 使其生效只需重启 `podman.service`（仅 API 服务），运行中的容器由 `conmon` 托管不受影响。
-- 由于 Podman 6.2 的 Docker 兼容创建接口会忽略 `HostConfig.Runtime`（6.2 之后已在上游修复），安装脚本还会启动 `berth-podman-runsc.service`：第二个以 `runsc` 为默认运行时的 rootful Podman API 服务，监听 `unix:///run/berth/podman-runsc.sock`（可通过 `/etc/berth/agent.env` 的 `BERTH_RUNSC_SOCKET` 覆盖）。agent 通过该套接字创建 gVisor 容器（SELinux 下附加 `label=disable`）并通过主套接字管理它们，仅在 drop-in 存在且该服务实际返回 `runsc` 时才上报 gVisor 就绪。
-- `--gvisor-only` 会自动从 `berth-agent.service` 识别已有 Podman 节点。
+1. 在**节点**页面选择**排空**，把服务移到其他服务器。带数据盘的服务不会自动移走，要先单独处理。
+2. 确认这台服务器上没有你需要的东西了，在**节点**页面把它下线并删除，再按[卸载文档](https://github.com/evumi/berth/blob/main/docs/UNINSTALL.zh-CN.md)卸载。
+3. 重新添加节点，按需要加或不加 `--engine podman`。
 
-## 与 Docker 节点的差异 {#differences}
+## gVisor 隔离 {#gvisor}
 
-| 维度 | Docker | rootful Podman |
-|---|---|---|
-| API 套接字 | `/var/run/docker.sock` | `unix:///run/podman/podman.sock`（`podman.socket`）；gVisor 容器经 `berth-podman-runsc.service`（`unix:///run/berth/podman-runsc.sock`）创建 |
-| 转发流量防火墙挂点 | `filter` / `DOCKER-USER` | `mangle` / `FORWARD`（早于 netavark 的 iptables 与 nftables 规则执行） |
-| 默认网桥 | `bridge`（`docker0`） | `podman`（`podman0`） |
-| 仓库 CA 信任目录 | `/etc/docker/certs.d` | `/etc/containers/certs.d` |
-| 容器日志驱动 | `json-file`（`max-size` × `max-file`） | `k8s-file`（总预算写入 `max-size`，原地截断留存） |
-| 网桥 DNS | `127.0.0.11` 内嵌 DNS | 各网桥网关上的 `aardvark-dns`，把未知与服务名转发到 `berth-vip`（`--vip-range`）上的 agent dataplane DNS |
-| BuildKit（`buildkitd`） | 普通容器（`buildctl dial-stdio`） | 相同容器，附加 `SecurityOpt: ["unmask=ALL"]`（SELinux enforcing 主机以 `container_engine_t` 运行） |
-| 东西向转发器 | 默认启用 agent dataplane 转发器 | 与 Docker 节点一样运行 agent forwarder（不可用时回退 HAProxy 环境代理并上报 `db_forwarder_off_reason`） |
+gVisor 在程序和服务器内核之间加了一层隔离，程序就算被攻破，也很难影响整台机器。不管用 Docker 还是 Podman，安装脚本都会默认装上它。
 
-## 限制与引擎切换 {#limitations}
-
-- **控制节点仍需要 Docker**：面板私有镜像仓库与 Headscale 容器运行在 Docker 上，`scripts/install.sh` 不提供 `--engine podman`。
-- **不支持原地切换引擎**：安装脚本会拒绝在已安装节点上切换 Docker 与 Podman。如需更换，请在面板中排空并移除节点，运行 `scripts/uninstall.sh`（会自动从 `berth-agent.service` 识别引擎，也可显式传 `--engine podman`），再使用目标 `--engine` 重新安装。
-- **拒绝不支持的环境**：低于 6.0 的 Podman、rootless Podman 和 cgroup v1 主机都会被拒绝。
-
-## 节点存储分布与安全清理 {#storage}
-
-平台管理员可在**系统设置 → 存储**或通过 CLI 查看各节点磁盘占用（镜像、构建缓存、日志、服务卷与孤立卷）并执行安全清理：
+节点页面显示“gVisor 隔离”就是生效了。显示“标准隔离”，说明没装上，可以在这台服务器上单独补装：
 
 ```bash
-# 查看各节点存储占用（--fresh 1 触发实时测量，最多等待 15 秒）
-berth platform storage --fresh 1
-
-# 先演练预览，再释放未用镜像、构建缓存、日志或临时目录
-berth platform storage-cleanup-preview
-berth platform storage-cleanup
+curl -fsSL https://berth.example.com/install.sh | sudo sh -s -- --gvisor-only
 ```
 
-常规清理永远不会删除孤立服务卷；请先用 [platform storage-volume-preview](/docs/commands/platform-storage-volume-preview) 核验后再用 [platform storage-volume-delete](/docs/commands/platform-storage-volume-delete) 显式删除。详见 [platform storage](/docs/commands/platform-storage) 和 [platform storage-cleanup](/docs/commands/platform-storage-cleanup)。
+它会自己认出这台用的是 Podman，正在运行的容器不会停。
+
+## 磁盘快满了怎么清理 {#storage}
+
+服务器用久了，旧镜像、构建缓存和日志会慢慢占满磁盘。平台管理员可以在控制台清理：
+
+1. 打开**系统设置 → 存储**，看每台服务器被什么占满了。
+2. 选要清理的种类，先看**会释放多少空间**。
+3. 确认后清理。
+
+| 种类 | 清掉之后会怎样 |
+|---|---|
+| 没在用的镜像 | 正在运行的程序不受影响。回滚到很旧的版本时可能要重新下载 |
+| 构建缓存 | 下一次构建会慢一些 |
+| 已经轮换的旧日志 | 这些旧日志就看不到了 |
+| 临时目录 | 没有影响 |
+
+**你的数据不会被清掉。** 服务的数据盘不在清理范围里。
+
+也可以用命令行。先预览，再清理：
+
+```bash
+berth platform storage
+berth platform storage-cleanup-preview --images --build-cache
+berth platform storage-cleanup --images --build-cache
+```
+
+只想清理一台服务器，加上 `--node <节点 ID>`。这些命令需要管理员权限，登录时加上 `--scopes platform:admin`。
+
+### 删除没人用的数据盘
+
+服务删掉以后，它的数据盘可能还留在服务器上，叫“孤立卷”。普通清理不会碰它，因为里面也许还有你要的数据。
+
+确定不要了，先检查它确实没人用，再删除：
+
+```bash
+berth platform storage-volume-preview --node <节点 ID> --volume <卷名>
+berth platform storage-volume-delete --node <节点 ID> --volume <卷名> --confirm <卷名>
+```
+
+**删除后无法恢复。** `--confirm` 要把卷名完整再写一遍，防止删错。
+
+## 参考：手动调整的参数 {#flags}
+
+一般用不到，安装脚本已经设好了。
+
+| 参数 | 环境变量 | 作用 |
+|---|---|---|
+| `--container-engine` | `BERTH_CONTAINER_ENGINE` | `docker`（默认）或 `podman`。和实际的引擎对不上时，agent 拒绝启动 |
+| `--engine-socket` | `BERTH_ENGINE_SOCKET` | 引擎的地址。Podman 默认是 `unix:///run/podman/podman.sock` |
+| `--docker-certs-dir` | | 信任镜像仓库证书的目录。Podman 默认是 `/etc/containers/certs.d` |
+| `--containers-conf-dir` | | `berth-agent setup-runtime` 写 Podman 配置的目录，默认 `/etc/containers/containers.conf.d` |
+
+## 参考：和 Docker 的内部差异 {#differences}
+
+排查网络或日志问题时可能用得上。
+
+| | Docker | Podman |
+|---|---|---|
+| 接口 | `/var/run/docker.sock` | `/run/podman/podman.sock` |
+| 隔离规则写在 | `filter` 表的 `DOCKER-USER` | `mangle` 表的 `FORWARD` |
+| 默认网桥 | `docker0` | `podman0` |
+| 容器日志格式 | `json-file` | `k8s-file` |
+| 容器里的 DNS | `127.0.0.11` | 每个网桥自己的 `aardvark-dns` |
+| 仓库证书目录 | `/etc/docker/certs.d` | `/etc/containers/certs.d` |
+
+gVisor 在 Podman 上还多一个服务，叫 `berth-podman-runsc.service`。Podman 6.2 的 Docker 兼容接口会忽略“用哪种运行时”的设置，所以 Berth 另外启动了一个默认使用 gVisor 的 Podman 接口，地址是 `/run/berth/podman-runsc.sock`。你自己的 `containers.conf` 不会被修改，Berth 只多写一个文件：`/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf`。

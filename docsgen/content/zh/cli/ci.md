@@ -20,6 +20,8 @@ berth ci setup
 
 只有多个服务使用这个仓库，或者一个都没有时，才需要从列表里选。直接上传的静态站点和镜像服务不记录仓库，所以总是要选一次，或者用 `--org` 和 `--service` 指定。
 
+在 GitHub 上，流水线使用 `evumi/berth-deploy` Action。想自己编写 workflow 或调整它的行为，见 [GitHub Action](/docs/cli/action)。
+
 ## 平台 {#platforms}
 
 | 平台 | 文件 | 登录方式 |

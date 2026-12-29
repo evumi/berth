@@ -6,6 +6,8 @@ summary: 2 核 4G 真机实测：纯 HTTP、PostgreSQL、Redis、内置 KV、Edg
 
 买几台最便宜的 2 核 4G 云主机跑 Berth，到底能扛多少 QPS？开了 Edge 缓存、WAF 防火墙和 OpenTelemetry 之后会不会变慢？我们在 5 台 Vultr 东京 `2 vCPU / 4 GB` 实机（Docker 与 Podman + gVisor 混部）上跑了 **167 组压测、169 万+ 次请求**，直接给你一张一眼看懂的账单。
 
+**这些数字是在 v0.3.1 上测的**。之后的版本又做了不少性能优化，还没有重新完整测过，所以请把它当作参考，不代表当前版本的成绩。
+
 ## 一眼看懂：实测 QPS 总表 {#summary}
 
 下面的公网数字全部走完完整链路：**HTTPS TLS 1.3 → Traefik v3 → Berth Edge**（实测基准为 `v0.3.1`，压测中发现的 4 个瓶颈已全部在 `v0.3.2` 修复，见各节说明）。

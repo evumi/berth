@@ -21,6 +21,11 @@ export function GuideView({ path }: { path: string }) {
   const { guides } = useDocsData()
   const index = guides.guides.findIndex((g) => g.path === path)
   const guide = guides.guides[index]
+  // On a direct visit the content arrives after the router looked for the #section, so go there now.
+  React.useEffect(() => {
+    const id = decodeURIComponent(window.location.hash.slice(1))
+    if (id && window.scrollY === 0) document.getElementById(id)?.scrollIntoView()
+  }, [path])
   if (!guide) return <DocsNotFound />
   const { prev, next } = neighbors(guides.guides, index)
   const crumb = { start: t.start, mcp: t.mcp, apps: t.apps, platform: t.platform }[guide.section]

@@ -1,61 +1,73 @@
 ---
 nav: GitHub Actions runners
-summary: Cost-first self-hosted GitHub Actions runners on Berth using free static gVisor sandboxes, dedicated CI hosts, hourly warm VM reuse, elastic cloud VMs, and a persistent Actions Cache Proxy
+summary: Run GitHub Actions on your own servers. Set it up in three steps, what to do when you need Docker, where jobs run, and how to fix a job that stays queued
 ---
-# GitHub Actions self-hosted runners
+# Run GitHub Actions on your own servers
 
-Berth turns your existing static servers and elastic cloud pools into a **cost-first GitHub Actions runner platform**. When GitHub dispatches a `workflow_job` webhook, Berth matches it against your organization's Runner Profiles, mints a single-use GitHub JIT runner configuration, and routes the job to the lowest-cost tier that satisfies its isolation and Docker requirements.
+GitHub Actions jobs normally run on GitHub's machines, and private repositories pay beyond the free allowance. You can run them on your own servers instead by changing one line, `runs-on`, in your workflow.
 
-## Cost-first scheduling tiers {#tiers}
+Every job runs in a fresh environment that is deleted afterwards, and does not affect the sites on the same server.
 
-Berth always attempts free owned capacity before provisioning any paid cloud VM:
-
-```diagram:runner-tiers-flow
-GitHub workflow_job Webhook -> Policy Check (block public/fork PRs) -> Mint Single-Use JIT Config
-  1. Tier 0a ($0)       : static_free / sandbox       — shared static nodes, gVisor (runsc), non-root, no docker.sock
-  2. Tier 0b ($0)       : static_free / dedicated_ci  — dedicated static host (worker=false, ingress=false), full Docker
-  3. Tier 1 ($0 delta)  : hourly_reuse / vm           — warm standalone_runner VM within paid hour, wiped between jobs
-  4. Tier 2 (on-demand) : elastic_vm / elastic_node   — fresh Spot/On-Demand cloud VM, auto-reclaimed after idle or job
+```diagram:sequence
+title: After you push code
+actors: GitHub | Berth panel | Your server
+GitHub -> Berth panel: There is a test job
+Berth panel -> Berth panel: Check labels and repository
+Berth panel -> Your server: Start a temporary environment
+Your server -> GitHub: Take the job and run it
+Your server --> GitHub: Result and logs
+note: The environment is deleted, and you see the result on GitHub as usual
 ```
 
-| Tier & mode | Marginal cost | Isolation and best-fit workloads |
-|---|---|---|
-| **Tier 0a** · `static_free` (`sandbox`) | **$0** | Ephemeral gVisor (`runsc`) container on shared static nodes (non-root, `CapDrop: ALL`, zero `docker.sock`). Ideal for Go, Node, Python, Rust, Java, lint, and unit tests. |
-| **Tier 0b** · `static_free` (`dedicated_ci`) | **$0** | Dedicated free static host (`worker=false`, `ingress=false`), physically isolated from production apps. Runs full Docker, Compose, and Testcontainers. |
-| **Tier 1** · `hourly_reuse` (`vm`) | **$0 within paid hour** | Warm `standalone_runner` VM on hourly clouds (Vultr / Hetzner) with `same_org_hourly`; private non-fork repos only, `_work` and Docker state wiped between jobs. |
-| **Tier 2** · `elastic_vm` / `elastic_node` | Pay-per-second or per-hour | Fresh Spot or On-Demand cloud VM (`ephemeral_vm`), destroyed automatically on idle or completion. Handles burst overflow, Docker builds, and `amd64` / `arm64` CI. |
+## Set it up in three steps {#setup}
 
-## Prerequisites and GitHub App setup {#github-app}
+### 1. Let GitHub tell Berth {#github-app}
 
-1. **Public HTTPS panel domain**: Configure your panel's public domain under **Settings → Platform → Access domain** so GitHub can deliver `workflow_job` webhooks and runners can reach the bootstrap and cache proxy endpoints.
-2. **GitHub App permissions & events**:
-   - **Creating a new GitHub App (one-click)**: Under **Settings → Git**, enable the optional **"Also enable GitHub Actions Self-Hosted Runners"** toggle before clicking create. Berth automatically adds `Repository administration: Read & write` and the `workflow_job` webhook event to the App manifest.
-   - **Updating an existing GitHub App**: In your GitHub App settings, grant **Repository administration (Read & write)** (required by GitHub's `generate-jitconfig` API) and **Actions (Read)**, then subscribe to the **`workflow_job`** webhook event.
-3. **Connect the repository**: Install the GitHub App on your account or organization and connect it to the target Berth organization under **Settings → Git**.
+The panel needs an HTTPS domain that is reachable from the internet.
 
-## Preparing static nodes and cloud pools {#capacity}
+- **No GitHub App yet**: when you create it under **Settings → Git**, turn on **Also enable GitHub Actions Self-Hosted Runners**.
+- **You already have one**: in the App's settings on GitHub, add the repository permission **Administration (read and write)**, check that **Actions** is at least read-only, and select the **Workflow job** event. GitHub asks the accounts that installed it to accept the new permissions.
 
-### Free static gVisor runner nodes (Tier 0a)
+Then install the App on your account and connect it to this organization.
 
-Any online Docker node with gVisor (`runsc`) can run fast `$0` pure-language CI jobs alongside normal workloads with zero host Docker exposure:
+### 2. Choose a server {#capacity}
 
-1. Open **Nodes** (`/o/<org>/nodes`), open the node's action menu, and select **Configure Runner & Cost Tier**.
-2. Enable **Allow GitHub Actions Runners** and keep **Cost Tier = 0** (or run `berth node update --node <node-id> --runner true --cost-tier 0`).
+Open that server's menu under **Nodes**, select **Configure Runner & Cost Tier**, and turn on **Allow GitHub Actions Runners**.
 
-### Dedicated CI static hosts (Tier 0b, optional)
+The server must use Docker and have gVisor installed. gVisor keeps jobs apart from your sites.
 
-To run full Docker / Compose / Testcontainers on a spare free machine (such as an Oracle Always-Free ARM instance or idle VPS) without spinning up paid cloud VMs:
+### 3. Create a profile and change the workflow {#profiles}
 
-1. Start `berth-agent` on that host with `--allow-dedicated-ci-runner` (optionally `--dedicated-ci-runtime=sysbox-runc` if Sysbox is installed).
-2. In **Nodes → Configure Runner & Cost Tier**, enable **Mark as Dedicated CI Node** (Berth automatically sets `worker=false` and refuses ingress nodes so production traffic and workloads stay physically isolated).
+A profile decides which jobs Berth runs. An organization owner selects **New Profile** under **Settings → Git → GitHub Runners**, enters `self-hosted, berth` as the match labels, and can leave the rest as it is.
 
-### Fallback elastic cloud pools (Tier 1 & Tier 2, optional)
+Then use the same labels in your repository's workflow:
 
-Configure cloud providers and `standalone_runner` (for full Docker VMs) or `berth_node` (for elastic gVisor burst) pools under **Settings → Cloud Compute** (`/o/<org>/settings/cloud`). See [Cloud Compute & elastic machines](/docs/platform/cloud-compute).
+```yaml
+name: CI
+on: [push, pull_request]
 
-## Runner Profiles and workflow usage {#profiles}
+jobs:
+  test:
+    # A normal job
+    runs-on: [self-hosted, berth]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm test
 
-Organization owners create Runner Profiles under **Settings → Git → GitHub Runners** (`/o/<org>/settings/git?section=runners`):
+  docker-test:
+    # A job that needs Docker, see the next section
+    runs-on: [self-hosted, berth, docker]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --abort-on-container-exit
+```
+
+This environment is leaner than GitHub's. Node, Go, Python and so on are not preinstalled, so add a step such as `setup-node`, as above.
+
+After a push, **Recent Runner Jobs** on the same page shows where it runs.
 
 ```diagram:runner-console-preview
 Settings -> Git -> GitHub Actions Self-Hosted Runners
@@ -64,84 +76,78 @@ Settings -> Git -> GitHub Actions Self-Hosted Runners
 - Nodes: Runner + Tier 0 Free First (gVisor) and Dedicated CI static host configuration
 ```
 
-- **`match_labels`**: Every label listed here must appear in a job's `runs-on` array to match (for example `["self-hosted", "berth"]` or `["self-hosted", "berth", "docker"]`).
-- **`execution_mode`**:
-  - `auto` (recommended): uses free gVisor sandboxes when `require_docker` is false, and routes to Dedicated CI static hosts or isolated cloud VMs when `require_docker` is true.
-  - `sandbox`: forces gVisor ephemeral containers on shared/elastic Berth nodes (no Docker daemon).
-  - `dedicated_ci`: forces static `dedicated_ci` hosts only.
-  - `vm`: forces isolated `standalone_runner` cloud VMs (native Docker / Compose / Testcontainers).
-- **`pool_ids`**: Ordered list of fallback cloud pools (Berth always evaluates candidates by lowest `cost_tier` first).
-- **Resource & policy controls**: Configure `arch` (`amd64` / `arm64` / any), `cpu_milli`, `memory_mb`, `timeout_minutes`, `cache_enabled`, `allow_public_repos`, and `allow_fork_prs`.
+## When you need Docker {#docker}
 
-Reference your profile labels directly in `.github/workflows/ci.yml`:
+The temporary environment on a normal server has no Docker, because giving a job Docker means giving it the whole server. For `docker build`, Compose or Testcontainers you have two options:
 
-```yaml
-name: CI
-on: [push, pull_request]
+| Option | Good for |
+|---|---|
+| A spare server used only for CI | You have an idle machine and do not want to spend more |
+| Cloud machines that are deleted after use | You need it rarely, or need a larger machine |
 
-jobs:
-  unit-tests:
-    # Matches a pure-language profile (Tier 0a gVisor sandbox at $0)
-    runs-on: [self-hosted, berth]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
-      - run: go test ./...
+**A dedicated server**: first add the start option `--allow-dedicated-ci-runner` to `berth-agent` on that machine, then select **Mark as Dedicated CI Node** under **Configure Runner & Cost Tier**. It cannot run sites or be an ingress at the same time.
 
-  integration-docker:
-    # Matches a require_docker=true profile (Tier 0b dedicated_ci -> Tier 1 hourly_reuse -> Tier 2 elastic_vm)
-    runs-on: [self-hosted, berth, docker]
-    steps:
-      - uses: actions/checkout@v4
-      - run: docker compose up --abort-on-container-exit
+**Cloud machines**: create a "Standalone GitHub Runner VM" pool under [Cloud compute](/docs/platform/cloud-compute), then select it in the profile.
+
+Then create another profile with the labels `self-hosted, berth, docker` and turn on the option that requires full Docker.
+
+## Where a job runs {#tiers}
+
+With the execution mode "Auto", Berth starts with the cheapest option:
+
+```diagram:runner-tiers-flow
+A job arrives and its repository is checked, then Berth tries in order:
+  1. Your servers (free): jobs that do not need Docker, isolated from your sites
+  2. A dedicated CI server (free): if you have one, also jobs that need Docker
+  3. A cloud machine already paid for (no extra cost): billed per hour, reused until the hour is over
+  4. A new cloud machine (pay as you go): only when nothing else works, deleted after use
 ```
 
-## Persistent Actions Cache Proxy {#cache-proxy}
+If there is no room anywhere, the job waits in the queue.
 
-When `cache_enabled: true` is set on a Runner Profile, Berth injects a short-lived HMAC-signed `ACTIONS_CACHE_URL` and `ACTIONS_RUNTIME_TOKEN` into every dispatched job pointing at the panel's built-in cache proxy (`/api/v1/runner-cache/...`):
+To always use one of them, change the profile's execution mode to the sandbox, dedicated CI node or cloud VM.
 
-- **Strict tenant & repo isolation**: Cache blobs are partitioned by `(org_id, repo_id)` and cannot be read across organizations or repositories.
-- **Read-only PR/public tokens**: Pull request and public-repository jobs receive read-only cache tokens to prevent cache poisoning.
-- **Restart-safe bounded storage**: Cache entries persist across panel restarts via an atomic on-disk `index.json`, bounded by a 7-day TTL and a 10 GiB LRU disk budget.
+## Faster builds {#cache-proxy}
 
-## Security boundaries {#security}
+`actions/cache` works without changes. The cache is kept in your panel and does not go through GitHub.
 
-- **Shared-node isolation**: On shared static or elastic Berth nodes, GitHub Actions jobs run strictly inside gVisor (`runsc`) with `CapDrop: ALL`, `Privileged: false`, non-root `uid=1001`, and zero host bind mounts or container engine sockets.
-- **Public repos & fork PRs blocked by default**: Every profile defaults to `allow_public_repos: false` and `allow_fork_prs: false`. Even when `allow_public_repos` is enabled, fork pull requests remain fail-closed unless `allow_fork_prs` is explicitly turned on.
-- **Single-use JIT registration**: Every job receives a freshly minted, one-shot GitHub JIT configuration (`--jitconfig`) scoped to that single run.
-- **Strict `same_org_hourly` hygiene**: Hourly warm reuse only accepts jobs from the bound organization's private non-fork repositories, wipes the runner workspace and all Docker containers/volumes after every job, and destroys the VM 5 minutes before the next paid hourly boundary.
+- Each repository has its own cache.
+- Entries not used for 7 days are removed, and the total is limited to 10 GiB.
+- Jobs from pull requests and public repositories can read the cache but not write to it, so nobody can plant malicious content.
 
-## CLI reference {#cli}
+## Public repositories and outside pull requests {#security}
 
-Inspect and manage runner profiles, node compute roles, and live jobs from the CLI:
+By default only jobs from private repositories are accepted, and **pull requests from forks are always refused**.
+
+A pull request can change the workflow, so its author could run any code on your server. Do not turn on **Allow Fork Pull Requests** unless you fully understand the risk.
+
+Other protections:
+
+- Jobs on normal servers are isolated with gVisor, do not run as root, and cannot reach the server's files or Docker.
+- Each job registers with GitHub using a credential that works once.
+- Cloud machines are reused only for private repositories of the same organization, never for pull requests, and are wiped after each job.
+
+## If a job stays queued {#troubleshooting}
+
+| What you see | What to do |
+|---|---|
+| Berth does not list the job | Check that the GitHub App has the Workflow job event, and that `runs-on` contains every label of the profile |
+| The status is "Queued" | No machine can run it. Check that the server is online, runners are allowed on it, the CPU architecture matches, and it has enough memory |
+| The status is "Rejected" | It is from a public repository or a fork, which is not allowed by default |
+| `docker` is not found | See [when you need Docker](#docker) |
+| It is stopped halfway | It ran longer than the profile's timeout, 60 minutes by default and 6 hours at most |
+
+## Command line {#cli}
 
 ```bash
-# Enable a static node for free gVisor GitHub Actions jobs
-berth node update --node nod_example --runner true --cost-tier 0
+berth node update --node nod_example --runner=true
 
-# Create pure-language and Docker-enabled runner profiles
-berth runner profile-create \
-  --org org_example \
-  --name default-ci \
-  --match-labels self-hosted,berth \
-  --execution-mode auto \
-  --cpu-milli 2000 \
-  --memory-mb 4096
+berth runner profile-create --name default-ci --match-labels self-hosted,berth
+berth runner profile-create --name docker-ci --match-labels self-hosted,berth,docker \
+  --require-docker=true --pool-ids mpl_example
 
-berth runner profile-create \
-  --org org_example \
-  --name docker-ci \
-  --match-labels self-hosted,berth,docker \
-  --execution-mode vm \
-  --require-docker true \
-  --pool-ids mpl_example
-
-# List live & historical runner jobs or cancel a stuck job
-berth runner job-list --org org_example --status running
-berth runner job-cancel --org org_example --job rjb_example
+berth runner job-list --status running
+berth runner job-cancel --job rjb_example
 ```
 
-See the full command pages for [runner profile-create](/docs/commands/runner-profile-create), [runner profile-list](/docs/commands/runner-profile-list), [runner profile-update](/docs/commands/runner-profile-update), [runner job-list](/docs/commands/runner-job-list), [runner job-cancel](/docs/commands/runner-job-cancel), and [node update](/docs/commands/node-update).
+All options are under [runner profile-create](/docs/commands/runner-profile-create).

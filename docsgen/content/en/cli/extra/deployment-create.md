@@ -1,3 +1,20 @@
+## How it works {#flow}
+
+With `--wait`, this is what happens between running the command and the new version being live:
+
+```diagram:sequence
+title: What berth deploy --wait does
+actors: Your terminal | Berth panel | Your server
+Your terminal -> Berth panel: berth deploy --wait
+Berth panel --> Your terminal: Queued, with a deployment ID
+Berth panel -> Your server: Build and start the new version
+Berth panel --> Your terminal: Show the build log as it runs
+Your server --> Berth panel: Health check passed
+Berth panel -> Your server: Switch visitors over
+Berth panel --> Your terminal: Live, the command succeeds
+note: Without --wait, the command ends after step 2 and the deployment goes on
+```
+
 ## Examples {#examples}
 
 Deploy a commit and follow it to the end:
@@ -11,6 +28,14 @@ Redeploy without rebuilding, reusing the live image:
 ```bash
 berth deploy --service svc_example --env env_example --mode redeploy
 ```
+
+Run an image that CI has already built and pushed:
+
+```bash
+berth deploy --service svc_example --env env_example --image ghcr.io/acme/web@sha256:<64 hex characters> --wait
+```
+
+The image must come from the repository the service already uses, and be named by digest, not by tag. Add `--ref` with the commit it was built from, and the panel refuses the image unless its `org.opencontainers.image.revision` label matches. Needs a panel v0.5.21 or newer.
 
 An owner releasing past the release policy:
 

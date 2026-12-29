@@ -1,10 +1,12 @@
 ---
 nav: 安装
-summary: Homebrew、发布目录的二进制，或从源码构建
+summary: 用 Homebrew 安装，或者直接下载程序，也可以从源码构建
 ---
 # 安装 CLI
 
-Berth CLI 是一个单文件程序 `berth`。它通过面板公开的 `/api/v1` 接口工作，要求面板版本为 0.0.34 或更新。
+装好后，你可以在终端里用 `berth` 命令部署、看日志、管理服务。面板版本需要 0.0.34 或更新。
+
+大多数人用 Homebrew 就行。Windows 请[直接下载](#binary)。
 
 ## Homebrew {#homebrew}
 
@@ -15,17 +17,30 @@ brew install evumi/berth/cli
 berth version
 ```
 
-用 `brew upgrade evumi/berth/cli` 升级。Homebrew 会校验已签名发布版本的固定 SHA-256。
+以后升级：
 
-## 发布目录的二进制 {#binary}
+```bash
+brew upgrade evumi/berth/cli
+```
 
-每个标签的发布包含 `berth-{linux,darwin,windows}-{amd64,arm64}`（Windows 的文件以 `.exe` 结尾），校验和在 `SHA256SUMS`。
+## 直接下载 {#binary}
 
-1. 从 `https://releases.evumi.dev/berth/<tag>/` 下载适合你系统的二进制和 `SHA256SUMS`。
-2. 校验校验和。
-3. 把二进制改名为 `berth`（Windows 为 `berth.exe`），放进 `PATH`。
+先看你的电脑要哪个文件：
 
-这样安装的程序可以自我更新：
+| 电脑 | 文件 |
+|---|---|
+| Mac（M 系列芯片） | `berth-darwin-arm64` |
+| Mac（Intel） | `berth-darwin-amd64` |
+| Linux（x86） | `berth-linux-amd64` |
+| Linux（ARM） | `berth-linux-arm64` |
+| Windows（x86） | `berth-windows-amd64.exe` |
+| Windows（ARM） | `berth-windows-arm64.exe` |
+
+1. 从 `https://releases.evumi.dev/berth/<tag>/` 下载对应的文件和 `SHA256SUMS`。
+2. 算出文件的 SHA-256，和 `SHA256SUMS` 里的对一下，确认文件没有损坏或被改过。
+3. 改名为 `berth`（Windows 是 `berth.exe`），放到 `PATH` 里的目录。Mac 和 Linux 还要运行 `chmod +x berth`。
+
+以后可以自己更新：
 
 ```bash
 berth self-update --check
@@ -33,11 +48,11 @@ berth self-update
 berth self-update --version vX.Y.Z
 ```
 
-`self-update` 会校验 minisign 签名和 SHA-256。`BERTH_UPDATE_RELEASE_URL` 可以指定受信任的 HTTPS 镜像。
+更新时会自动检查签名和校验和。下载慢的话，可以用 `BERTH_UPDATE_RELEASE_URL` 指定一个你信任的 HTTPS 镜像。
 
 ## 从源码构建 {#source}
 
-在仓库的 `cli` 目录里：
+需要先安装 Go。在仓库的 `cli` 目录里：
 
 ```bash
 go build -o berth ./cmd/berth
@@ -52,6 +67,16 @@ berth version
 berth help
 ```
 
-`berth help` 列出命令组，`berth help <group>` 列出该组的每条命令及其路由、参数和所需的 OAuth 权限范围。同样的命令在[命令参考](/docs/commands)中逐条说明。
+`berth help` 列出有哪些类命令，`berth help service` 看某一类的详细用法。也可以在网页上看[命令参考](/docs/commands)。
+
+## 按 Tab 自动补全 {#completion}
+
+运行你用的 shell 对应的那一行。bash 需要写进 `~/.bashrc` 才会一直生效：
+
+```bash
+source <(berth completion bash)                                   # bash
+berth completion zsh > "${fpath[1]}/_berth"                       # zsh
+berth completion fish > ~/.config/fish/completions/berth.fish     # fish
+```
 
 下一步：[登录面板](/docs/cli/login)。

@@ -1,10 +1,12 @@
 ---
 nav: Install
-summary: Homebrew, a release binary, or a build from source
+summary: Install with Homebrew, download the program directly, or build it from source
 ---
 # Install the CLI
 
-The Berth CLI is a single binary, `berth`. It talks to your panel's public `/api/v1` API and needs a panel version 0.0.34 or newer.
+Once installed, the `berth` command lets you deploy, read logs and manage services from a terminal. Your panel must be version 0.0.34 or newer.
+
+Homebrew is the easiest for most people. On Windows, [download it directly](#binary).
 
 ## Homebrew {#homebrew}
 
@@ -15,17 +17,30 @@ brew install evumi/berth/cli
 berth version
 ```
 
-Upgrade with `brew upgrade evumi/berth/cli`. Homebrew verifies the pinned SHA-256 checksum of the signed release.
+To upgrade later:
 
-## Release binary {#binary}
+```bash
+brew upgrade evumi/berth/cli
+```
 
-Tagged releases include `berth-{linux,darwin,windows}-{amd64,arm64}` (Windows binaries end in `.exe`) and their checksums in `SHA256SUMS`.
+## Direct download {#binary}
 
-1. Download the binary for your system and `SHA256SUMS` from `https://releases.evumi.dev/berth/<tag>/`.
-2. Verify the checksum.
-3. Rename the binary to `berth` (or `berth.exe`) and put it on your `PATH`.
+First find the file for your computer:
 
-An installation made this way updates itself:
+| Computer | File |
+|---|---|
+| Mac (M series) | `berth-darwin-arm64` |
+| Mac (Intel) | `berth-darwin-amd64` |
+| Linux (x86) | `berth-linux-amd64` |
+| Linux (ARM) | `berth-linux-arm64` |
+| Windows (x86) | `berth-windows-amd64.exe` |
+| Windows (ARM) | `berth-windows-arm64.exe` |
+
+1. Download that file and `SHA256SUMS` from `https://releases.evumi.dev/berth/<tag>/`.
+2. Compute the file's SHA-256 and compare it with `SHA256SUMS`, to be sure it is complete and unchanged.
+3. Rename it to `berth` (`berth.exe` on Windows) and move it to a directory on your `PATH`. On Mac and Linux also run `chmod +x berth`.
+
+Later it can update itself:
 
 ```bash
 berth self-update --check
@@ -33,11 +48,11 @@ berth self-update
 berth self-update --version vX.Y.Z
 ```
 
-`self-update` verifies the minisign signature and the SHA-256 checksum. `BERTH_UPDATE_RELEASE_URL` can select a trusted HTTPS mirror.
+Updates check the signature and checksum for you. If downloads are slow, set `BERTH_UPDATE_RELEASE_URL` to an HTTPS mirror you trust.
 
 ## Build from source {#source}
 
-From the `cli` directory of the repository:
+You need Go installed. From the `cli` directory of the repository:
 
 ```bash
 go build -o berth ./cmd/berth
@@ -52,6 +67,16 @@ berth version
 berth help
 ```
 
-`berth help` lists the command groups and `berth help <group>` lists every command of a group with its route, flags and the OAuth scope it needs. The same commands are documented in the [command reference](/docs/commands).
+`berth help` lists the groups of commands, and `berth help service` shows one group in detail. You can also read the [command reference](/docs/commands) on the web.
+
+## Complete commands with Tab {#completion}
+
+Run the line for your shell. For bash, add it to `~/.bashrc` to keep it:
+
+```bash
+source <(berth completion bash)                                   # bash
+berth completion zsh > "${fpath[1]}/_berth"                       # zsh
+berth completion fish > ~/.config/fish/completions/berth.fish     # fish
+```
 
 Next: [sign in to your panel](/docs/cli/login).

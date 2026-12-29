@@ -1,95 +1,166 @@
 ---
-nav: Podman engine and node storage
-summary: Opt-in rootful Podman 6.0+ on worker and ingress nodes, agent flags, gVisor runsc registration, Docker differences, and system storage cleanup
+nav: Podman and disk cleanup
+summary: Using Podman instead of Docker on a server. Whether to choose it, how to install and check it, and how to switch, plus how to free disk space safely
 ---
-# Podman engine and node storage
+# Podman and disk cleanup
 
-Docker Engine remains Berth's default container engine (and is still required on the control node). Worker and ingress nodes can opt in to **rootful Podman 6.0+** through Podman's Docker-compatible API (`internal/agent/engine`), and mixed Docker + Podman clusters work seamlessly because nodes communicate over the mesh, published ports, and the registry.
+This page covers two things:
 
-## Prerequisites {#prerequisites}
+- [Running programs with Podman instead of Docker](#choose)
+- [Freeing space safely when a server's disk fills up](#storage), which applies to Docker servers too
 
-Both the node installer and `berth-agent` run strict preflight checks and refuse unsupported setups instead of silently falling back to Docker:
+## Docker or Podman? {#choose}
 
-- **Podman 6.0 or newer** installed from your distribution's packages before running the installer. **Podman 5 is refused**: it does not keep Berth's networks apart from the node's other container networks the way Docker and Podman 6 do.
-- **Rootful system service** (`podman.socket` listening on `/run/podman/podman.sock`). **Rootless Podman is refused**: Berth's east-west isolation rules, bridge gateway listeners, and container port publishing require bridges in the host network namespace.
-- **cgroup v2** (unified cgroup hierarchy, required for memory, CPU, and PIDs limits).
-- **`iptables` command** (the `iptables-nft` package works even when netavark uses the nftables driver).
-- **`nft` command and `nft_fib_inet`**: the `nft` command and a kernel with the nftables `fib` expression for the `inet` family (`nft_fib_inet`), required by netavark to publish container ports (stock distribution kernels have it; some minimal or custom kernels do not).
-- Standard node prerequisites (systemd, private networking / Tailscale for mesh mode). Docker does not need to be installed on a Podman node.
+Podman, like Docker, is software that runs containers. **Unless you have a particular reason, use Docker.** It is the default and you can skip this page.
 
-## Installing a Podman node {#install}
+Podman makes sense when:
 
-Take the join command from **Nodes → Add node** and add `--engine podman` (or set `BERTH_ENGINE=podman`):
+- your system, such as Fedora, comes with Podman and you do not want to add Docker
+- your company does not allow Docker
+
+Nothing else changes in Berth. The console and the way you deploy are the same, and your images need no changes. Some servers can use Docker and others Podman side by side.
+
+**The control server must use Docker.** That is the one running the panel. Only servers you add later can use Podman.
+
+## Check the server first {#prerequisites}
+
+| It needs | How to check |
+|---|---|
+| Podman 6.0 or newer | `podman --version` |
+| The `iptables` and `nft` commands | `command -v iptables nft` |
+| cgroup v2 | `stat -fc %T /sys/fs/cgroup` prints `cgroup2fs` |
+| systemd, and root access | `systemctl --version` |
+
+Install Podman yourself from your system's packages first. Berth does not install it for you.
+
+Many systems still ship Podman 5, which **does not work**: it cannot keep Berth's networks apart from other container networks on the machine. Podman started by an ordinary user (rootless) does not work either, because Berth needs the system service.
+
+You cannot break anything by trying. The install script checks first, tells you what is missing and stops. It does not leave a half-finished installation or quietly use Docker instead.
+
+## Install {#install}
+
+1. In the console open **Nodes → Add node** and select **Generate command**.
+2. **Add `--engine podman` to the end** of the copied command and run it as root on the new server. It looks roughly like this:
 
 ```bash
-curl -fsSLo /tmp/berth-node-install.sh https://berth.example.com/install.sh
-sudo sh /tmp/berth-node-install.sh \
+curl -fsSL https://berth.example.com/install.sh | sudo sh -s -- \
   --panel berth.example.com:7001 \
-  --token '<one-time-join-token>' \
-  --ca-sha256 '<panel-ca-sha256>' \
-  --hostname node03 \
-  --public-ip 203.0.113.30 \
+  --token '<one-time token>' \
+  --ca-sha256 '<fingerprint>' \
   --engine podman
 ```
 
-The installer verifies Podman 6.0+, rootful mode, cgroup v2, `iptables`, and `nft`/`nft_fib_inet`, enables `podman.socket` and `podman-restart.service` (required so containers with restart policies come back after a reboot), trusts the panel registry CA in `/etc/containers/certs.d`, installs and registers gVisor (`runsc`) unless `--no-gvisor` is passed, and configures `berth-agent.service` with `--container-engine podman`.
+After a minute or two the server appears on the **Nodes** page with Podman and its version next to the name.
 
-Verify the node after installation:
+The script also turns on Podman's system service, makes containers come back after a reboot, and installs gVisor isolation.
+
+**Check that it worked**:
 
 ```bash
 systemctl is-active podman.socket berth-agent berth-dataplane
-systemctl is-enabled podman-restart.service
+```
+
+You should see `active` three times. If not, read the log:
+
+```bash
 sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
 ```
 
-## Agent flags and environment variables {#flags}
+## If it does not install {#troubleshooting}
 
-| Flag | Environment variable | Default | Notes |
-|---|---|---|---|
-| `--container-engine` | `BERTH_CONTAINER_ENGINE` | `docker` | `docker` or `podman` (rootful). Agent refuses to start if the socket is served by the other engine (`ErrMismatch`). |
-| `--engine-socket` | `BERTH_ENGINE_SOCKET` | `DOCKER_HOST` / `/var/run/docker.sock` (Docker); `CONTAINER_HOST` / `unix:///run/podman/podman.sock` (Podman) | Accepts `unix:///path`, an absolute path, or `tcp://host:port`. |
-| `--docker-certs-dir` | — | `/etc/docker/certs.d` (Docker); `/etc/containers/certs.d` (Podman) | Directory where the panel registry CA is trusted (`trust-registry` uses `--certs-dir`). |
-| `--containers-conf-dir` | — | `/etc/containers/containers.conf.d` | Used by `berth-agent setup-runtime` on Podman to write/remove Berth's runtime drop-in. |
+| Message | What to do |
+|---|---|
+| `Podman is not installed` | Install Podman 6.0 or newer with your system's package manager |
+| `is too old; Berth needs 6.0 or newer` | Upgrade Podman. If your system has no newer package, use a newer system or Docker |
+| `the iptables command is required` | Install `iptables-nft` |
+| `the nft command is required` | Install `nftables` |
+| `is served by rootless Podman` | Stop the ordinary user's Podman service and use the system-wide `podman.socket` |
+| `Berth needs cgroup v2` | Use a system with cgroup v2 on by default, or change the boot parameters and reboot |
+| `lacks the nftables fib expression` | The kernel has been cut down. Use your distribution's own kernel, or Docker |
+| `a node cannot switch engines in place` | The server already uses the other one. See the next section |
 
-## gVisor (`runsc`) under Podman {#gvisor}
+## Switch between Docker and Podman {#limitations}
 
-**Rootless Podman is not a substitute for gVisor.** Under either Docker or Podman, user containers run with `runsc` whenever the node has it installed, with no container engine socket, no host bind mounts, and no privileged mode.
+An installed server cannot switch directly. You move its work away and install it again. **Uninstalling affects the data on that server, so back it up first.**
 
-- Instead of editing `containers.conf`, `berth-agent setup-runtime --container-engine podman --name runsc --path /usr/local/bin/runsc` writes a dedicated drop-in at `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf`.
-- Loading the drop-in restarts `podman.service` (the API service only); running containers stay up under `conmon`.
-- Because Podman 6.2's Docker-compatible create call ignores `HostConfig.Runtime` (fixed upstream after 6.2), the installer also runs `berth-podman-runsc.service`: a second rootful Podman API service with `runsc` as its default runtime listening on `unix:///run/berth/podman-runsc.sock` (override via `BERTH_RUNSC_SOCKET` in `/etc/berth/agent.env`). The agent creates gVisor containers through that socket (with SELinux labelling off via `label=disable`) and manages them through the main socket, advertising `runsc` only while both Berth's drop-in and that service answer with `runsc`.
-- `--gvisor-only` detects an already-installed Podman node from `berth-agent.service` automatically.
+1. On the **Nodes** page choose **Drain** to move services to other servers. Services with a data disk do not move by themselves, so deal with those first.
+2. Make sure nothing you need is left on the server, take it offline and delete it on the **Nodes** page, then follow the [uninstall guide](https://github.com/evumi/berth/blob/main/docs/UNINSTALL.md).
+3. Add the node again, with or without `--engine podman`.
 
-## Differences from Docker nodes {#differences}
+## gVisor isolation {#gvisor}
 
-| Area | Docker | Rootful Podman |
-|---|---|---|
-| API socket | `/var/run/docker.sock` | `unix:///run/podman/podman.sock` (`podman.socket`); gVisor creation via `berth-podman-runsc.service` (`unix:///run/berth/podman-runsc.sock`) |
-| Forwarded firewall hook | `filter` / `DOCKER-USER` | `mangle` / `FORWARD` (runs ahead of both iptables and nftables netavark rules) |
-| Default bridge | `bridge` (`docker0`) | `podman` (`podman0`) |
-| Registry CA trust | `/etc/docker/certs.d` | `/etc/containers/certs.d` |
-| Container log driver | `json-file` (`max-size` × `max-file`) | `k8s-file` (combined `max-size` budget, truncated in place) |
-| Bridge DNS | Embedded DNS at `127.0.0.11` | `aardvark-dns` on each bridge gateway, forwarding unknown/service names to agent dataplane DNS on `berth-vip` (`--vip-range`) |
-| BuildKit (`buildkitd`) | Ordinary container (`buildctl dial-stdio`) | Same container, adding `SecurityOpt: ["unmask=ALL"]` (and `container_engine_t` on enforcing SELinux hosts) |
-| East-west forwarder | Agent dataplane forwarder (default) | Runs on Podman nodes as on Docker (falls back to HAProxy env proxies with `db_forwarder_off_reason` if unavailable) |
+gVisor puts a layer between your program and the server's kernel, so a compromised program can hardly affect the machine. The install script adds it by default with both Docker and Podman.
 
-## Limitations and switching engines {#limitations}
-
-- **Control node requires Docker**: the panel's registry container and Headscale run on Docker; `scripts/install.sh` has no `--engine podman` flag.
-- **No in-place engine switch**: the installer refuses to switch an installed node between Docker and Podman. To change engines, drain the node in the panel, remove it, run `scripts/uninstall.sh` (it reads the engine from `berth-agent.service`, or accepts `--engine podman`), and reinstall with the target `--engine`.
-- **Unsupported setups are refused**: Podman older than 6.0, rootless Podman, and cgroup v1 hosts are refused.
-
-## Node storage breakdown and safe cleanup {#storage}
-
-Platform administrators can inspect per-node disk usage (images, build cache, logs, service volumes, and orphan volumes) and run safe cleanups from **System settings → Storage** or the CLI:
+"gVisor isolation" on the Nodes page means it is working. "Standard isolation" means it is not installed. You can add it on that server:
 
 ```bash
-# Inspect storage across nodes (--fresh re-measures up to 15 s)
-berth platform storage --fresh 1
-
-# Dry-run before freeing unused images, build cache, logs, or temporary directories
-berth platform storage-cleanup-preview
-berth platform storage-cleanup
+curl -fsSL https://berth.example.com/install.sh | sudo sh -s -- --gvisor-only
 ```
 
-Orphan service volumes are never deleted by a general cleanup; verify and remove them explicitly with [platform storage-volume-preview](/docs/commands/platform-storage-volume-preview) and [platform storage-volume-delete](/docs/commands/platform-storage-volume-delete). See [platform storage](/docs/commands/platform-storage) and [platform storage-cleanup](/docs/commands/platform-storage-cleanup).
+It recognizes that the server uses Podman, and running containers keep running.
+
+## Free disk space {#storage}
+
+Over time, old images, build cache and logs fill a server's disk. A platform administrator can clean up in the console:
+
+1. Open **System settings → Storage** to see what is using the space on each server.
+2. Choose what to clean and look at **how much it would free** first.
+3. Confirm.
+
+| What | What happens afterwards |
+|---|---|
+| Unused images | Running programs are not affected. Rolling back to a very old version may need a new download |
+| Build cache | The next build is slower |
+| Old, rotated logs | Those old logs are gone |
+| Temporary directories | Nothing |
+
+**Your data is not cleaned up.** Data disks of services are never part of this.
+
+On the command line, preview first and then clean:
+
+```bash
+berth platform storage
+berth platform storage-cleanup-preview --images --build-cache
+berth platform storage-cleanup --images --build-cache
+```
+
+Add `--node <node ID>` for a single server. These commands need administrator permission, so sign in with `--scopes platform:admin`.
+
+### Delete a data disk nobody uses
+
+After you delete a service, its data disk may still be on the server. This is called an orphan volume. Normal cleanup leaves it alone, because it may hold data you want.
+
+When you are sure you do not need it, check that nothing uses it and then delete it:
+
+```bash
+berth platform storage-volume-preview --node <node ID> --volume <volume name>
+berth platform storage-volume-delete --node <node ID> --volume <volume name> --confirm <volume name>
+```
+
+**This cannot be undone.** `--confirm` repeats the full volume name so that you do not delete the wrong one.
+
+## Reference: settings you can change by hand {#flags}
+
+You rarely need these. The install script sets them.
+
+| Flag | Environment variable | Effect |
+|---|---|---|
+| `--container-engine` | `BERTH_CONTAINER_ENGINE` | `docker` (default) or `podman`. The agent refuses to start if it does not match the real engine |
+| `--engine-socket` | `BERTH_ENGINE_SOCKET` | Address of the engine. For Podman, `unix:///run/podman/podman.sock` |
+| `--docker-certs-dir` | | Where registry certificates are trusted. For Podman, `/etc/containers/certs.d` |
+| `--containers-conf-dir` | | Where `berth-agent setup-runtime` writes Podman configuration, `/etc/containers/containers.conf.d` by default |
+
+## Reference: internal differences from Docker {#differences}
+
+Useful when you track down a network or log problem.
+
+| | Docker | Podman |
+|---|---|---|
+| Interface | `/var/run/docker.sock` | `/run/podman/podman.sock` |
+| Isolation rules are in | `DOCKER-USER` of the `filter` table | `FORWARD` of the `mangle` table |
+| Default bridge | `docker0` | `podman0` |
+| Container log format | `json-file` | `k8s-file` |
+| DNS inside containers | `127.0.0.11` | `aardvark-dns` on each bridge |
+| Registry certificates | `/etc/docker/certs.d` | `/etc/containers/certs.d` |
+
+With gVisor, Podman servers have one more service, `berth-podman-runsc.service`. The Docker-compatible interface of Podman 6.2 ignores which runtime was asked for, so Berth starts a second Podman interface that uses gVisor by default, at `/run/berth/podman-runsc.sock`. Your own `containers.conf` is not changed. Berth only adds the file `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf`.

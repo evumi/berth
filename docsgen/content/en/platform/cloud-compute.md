@@ -1,40 +1,124 @@
 ---
-nav: Cloud Compute & elastic machines
-summary: Unified multi-cloud VM lifecycle across GCP, Vultr, AWS, Hetzner, and OCI with cost-first scheduling, golden images, warm pools, and a global kill switch
+nav: Cloud compute
+summary: When your own servers are full, rent a machine from a cloud provider automatically and delete it when it is done. How to connect a provider, control what you spend and start faster
 ---
-# Cloud Compute & elastic machines
+# Cloud compute
 
-Berth includes a unified multi-cloud VM lifecycle engine (`cloud_providers`, `machine_pools`, `machines`, and `machine_leases`) that provisions and reclaims cloud VMs on demand for builds, stateless services, sandboxes, and [GitHub Actions self-hosted runners](/docs/platform/github-runners). Free owned static nodes (`cost_tier: 0`) are always scheduled first; Berth bursts to cloud VMs only when static capacity is full or an isolated VM is required.
+When your own servers are too busy, Berth can start a machine at a cloud provider and delete it once it is no longer needed. While nothing runs there, it costs nothing.
 
-## Console layout {#console}
+It fits when you:
 
-Platform administrators manage Cloud Compute from **Settings → Cloud Compute** (`/o/<org>/settings/cloud`), organized into four dedicated tabs:
+- build images now and then and do not want to keep a large machine around
+- run [GitHub Actions](/docs/platform/github-runners), especially tests that need Docker
+- need a few more copies during a sudden rise in traffic
 
-```diagram:cloud-compute-console
-Settings -> Cloud Compute (/o/<org>/settings/cloud)
-[ Cloud Providers | Machine Pools | Elastic Machines | Kill Switch ]
-- Cloud Providers: GCP / Vultr / AWS / Hetzner / OCI sealed credentials (last4) + rate limits
-- Machine Pools: berth_node or standalone_runner, Spot, billing_unit, reuse_policy
-- Elastic Machines: live provisioning, warm reuse counts, Drain / Destroy actions
-- Kill Switch: pause all cloud provisioning or pause & terminate all active VMs
+It is not for databases or any service that has to keep its data. Those are never placed on temporary machines.
+
+```diagram:sequence
+title: When a machine starts and when it is deleted
+actors: Job | Berth panel | Your servers | Cloud provider
+Job -> Berth panel: Build an image
+Berth panel -> Your servers: Any room?
+Your servers --> Berth panel: All full
+Berth panel -> Cloud provider: Start a machine
+Cloud provider --> Berth panel: Ready
+Berth panel -> Cloud provider: Run the job there
+Berth panel -> Cloud provider: Delete it when idle
+note: No cloud machine is started while your servers have room
 ```
 
-- **Cloud Providers** (`?section=providers`): Store sealed cloud credentials (`secrets.Box`, showing only the last 4 characters after save), validate API connectivity, and configure per-provider concurrency (`max_instances`) and hourly creation (`max_creates_per_hour`) guardrails.
-- **Machine Pools** (`?section=pools`): Define reusable VM templates shared across builders, stateless workers, sandboxes, and GitHub Actions runners. Click **Fetch Cloud Catalog** inside the pool editor to pull live regions and VM plans directly from the provider API.
-- **Elastic Machines** (`?section=machines`): Monitor live VM provisioning, bootstrap progress, active leases, hourly warm reuse counts, and scheduled reclamation, or manually drain and destroy individual VMs.
-- **Kill Switch** (`?section=killSwitch`): Immediately pause all new cloud VM provisioning across every pool, or pause and terminate every active elastic VM in one action. When active, a red banner remains visible across all other Cloud Compute tabs.
+Google Cloud, Vultr, AWS, Hetzner and Oracle Cloud are supported.
 
-## Supported cloud providers {#providers}
+## Get started {#console}
 
-Every provider implements the same `cloudprov.Provider` interface (`Validate`, `Create`, `Get`, `Delete`, `ListManaged`, `ListRegions`, `ListInstanceTypes`) and tags created instances with `berth-managed` and `berth-panel:<panel-id>` so orphaned VMs can always be reconciled and cleaned up safely.
+A platform administrator does this under **Settings → Cloud Compute**.
 
-:::tabs Provider configuration
-### Google Cloud (GCE)
+### 1. Add a provider
 
-`kind: "gcp"` — per-second billing, Spot/Preemptible VMs supported. Grant `roles/compute.instanceAdmin.v1` and `roles/iam.serviceAccountUser` to the Service Account.
+Select **Add** under **Cloud Providers**, enter the credentials [in the format below](#providers), save, and check the connection.
+
+Set two limits at the same time to avoid surprise costs:
+
+- **Maximum instances**: how many machines may run at once, 10 if left empty
+- **Maximum created per hour**: 30 if left empty
+
+### 2. Create a machine pool
+
+A pool describes what kind of machine to start. Create one under **Machine Pools**. These choices matter most:
+
+| Option | What to choose |
+|---|---|
+| Bootstrap mode | **Berth Elastic Node** for building images and running services. **Standalone GitHub Runner VM** for GitHub Actions that need Docker |
+| Region and type | Select **Fetch Cloud Catalog** and pick from the list |
+| Spot | Cheaper, but the provider may take it back at any time. Fine for builds and tests |
+| Max instances | How many this pool may run at once, 5 by default |
+
+### 3. Try it
+
+Select **Provision One**, wait under **Elastic Machines** until the state is "Ready", then select **Destroy**. This step costs a little money.
+
+From now on machines start by themselves when needed.
+
+## Control what you spend {#guardrails}
+
+**If the bill looks wrong, stop it at once** with the **Kill Switch**.
+
+- Pausing starts no new machines and lets the running ones finish.
+- Pausing and terminating deletes them all. Your own servers are not affected.
+
+```bash
+berth cloud kill-switch-set --paused=true --reason "Checking the bill"
+```
+
+These protections are always on:
+
+- A machine runs for 6 hours at most, which you can change. It then stops taking jobs and is deleted.
+- A machine that is not ready after 10 minutes counts as failed and is deleted.
+- Berth regularly compares its list with the provider's and removes machines nobody is using.
+- After 3 failed starts in a row, platform administrators get a [notification](/docs/platform/notifications).
+
+## When machines are deleted {#lifecycle}
+
+| How the provider bills | When it is deleted |
+|---|---|
+| Per second (Google Cloud, AWS, Oracle Cloud) | After 5 idle minutes, which you can change |
+| Per hour (Vultr, Hetzner) | The hour is already paid for, so it can be kept for the next job until 5 minutes before the next hour |
+
+Only Standalone GitHub Runner VMs can be kept like this. Set the **reuse policy** to `same_org_hourly`. Only private repositories of the same organization can reuse a machine, and jobs from pull requests cannot. The work directory and all Docker containers are wiped after each job. By default a machine is deleted after use.
+
+To avoid waiting for a start, set the pool's **minimum instances** to 1 and one machine is always kept. It is billed all the time, and only works with Berth Elastic Nodes.
+
+## Start faster {#golden-images}
+
+The first start installs software and takes about 80–150 seconds. With an image that already has it, this drops to 20–30 seconds:
+
+1. Start an Ubuntu 24.04 machine at your provider and download the Berth repository to it.
+2. Run the matching script below.
+3. Shut it down and create an image or snapshot from it.
+4. Enter the image's ID in the pool's **golden image** field, such as `snapshot:<uuid>` for Vultr or `ami-...` for AWS.
+
+```bash
+# Berth Elastic Node
+sudo bash scripts/golden-image/prepare-berth-node.sh
+
+# Standalone GitHub Runner VM
+sudo bash scripts/golden-image/prepare-standalone-runner.sh
+```
+
+Make separate images for x86 and ARM.
+
+## What to enter for each provider {#providers}
+
+Credentials are stored encrypted, and afterwards only the last 4 characters are visible.
+
+:::tabs Choose a provider
+### Google Cloud
+
+Billed per second. The service account needs the roles `roles/compute.instanceAdmin.v1` and `roles/iam.serviceAccountUser`.
+
+Credentials:
 
 ```json
-// Credentials JSON (standard Service Account key file)
 {
   "type": "service_account",
   "project_id": "my-gcp-project",
@@ -43,8 +127,9 @@ Every provider implements the same `cloudprov.Provider` interface (`Validate`, `
 }
 ```
 
+Configuration:
+
 ```json
-// Default config JSON
 {
   "project_id": "my-gcp-project",
   "default_zone": "us-central1-a",
@@ -55,21 +140,23 @@ Every provider implements the same `cloudprov.Provider` interface (`Validate`, `
 }
 ```
 
-Recommended pool defaults: `instance_type: "e2-standard-4"`, `spot: true`, `billing_unit: "second"`, `reuse_policy: "ephemeral_vm"`.
+A common type: `e2-standard-4`.
 
 ### Vultr
 
-`kind: "vultr"` — per-hour billing, custom snapshots, private VPC attachment, and `same_org_hourly` warm reuse supported.
+Billed per hour.
+
+Credentials:
 
 ```json
-// Credentials JSON
 {
   "api_key": "YOUR_VULTR_API_KEY"
 }
 ```
 
+Configuration:
+
 ```json
-// Default config JSON
 {
   "sshkey_id": [],
   "firewall_group_id": "",
@@ -80,22 +167,24 @@ Recommended pool defaults: `instance_type: "e2-standard-4"`, `spot: true`, `bill
 }
 ```
 
-When your Berth control plane accepts gRPC (`:7001`) over a Vultr private VPC, add the VPC UUID to `attach_vpc` (or `vpc_id`). Berth automatically brings up the private NIC from Vultr metadata and passes its private address as `--backend-ip`. Recommended pool defaults: `region: "nrt"` or `"ewr"`, `instance_type: "vc2-2c-4gb"`, `billing_unit: "hour"`, `reuse_policy: "same_org_hourly"` for standalone runners.
+If the panel's port 7001 is open only inside your Vultr network, put the VPC's ID in `attach_vpc`.
 
-### AWS EC2
+### AWS
 
-`kind: "aws"` — per-second billing, Spot instances and Graviton ARM64 (`c7g.*`) supported.
+Billed per second.
+
+Credentials:
 
 ```json
-// Credentials JSON
 {
   "access_key_id": "AKIA...",
   "secret_access_key": "..."
 }
 ```
 
+Configuration:
+
 ```json
-// Default config JSON
 {
   "region": "us-east-1",
   "default_ami": "ami-xxxxxxxx",
@@ -105,21 +194,23 @@ When your Berth control plane accepts gRPC (`:7001`) over a Vultr private VPC, a
 }
 ```
 
-Recommended pool defaults: `instance_type: "c7g.large"`, `arch: "arm64"`, `spot: true`, `billing_unit: "second"`, `reuse_policy: "ephemeral_vm"`.
+A common type: `c7g.large` (ARM, so choose `arm64`).
 
-### Hetzner Cloud
+### Hetzner
 
-`kind: "hetzner"` — per-hour billing, low-cost x86_64 and Ampere ARM64 (`cax*`) instances supported.
+Billed per hour.
+
+Credentials:
 
 ```json
-// Credentials JSON
 {
   "api_token": "YOUR_HETZNER_CLOUD_API_TOKEN"
 }
 ```
 
+Configuration:
+
 ```json
-// Default config JSON
 {
   "ssh_keys": [],
   "firewalls": [],
@@ -128,14 +219,15 @@ Recommended pool defaults: `instance_type: "c7g.large"`, `arch: "arm64"`, `spot:
 }
 ```
 
-Recommended pool defaults: `region: "fsn1"`, `instance_type: "cax21"`, `arch: "arm64"`, `billing_unit: "hour"`, `reuse_policy: "same_org_hourly"`.
+A common type: `cax21` (ARM, so choose `arm64`) in region `fsn1`.
 
-### Oracle Cloud (OCI)
+### Oracle Cloud
 
-`kind: "oci"` — per-second billing, Always-Free Ampere ARM64 (`VM.Standard.A1.Flex`) supported.
+Billed per second.
+
+Credentials:
 
 ```json
-// Credentials JSON
 {
   "tenancy_ocid": "ocid1.tenancy.oc1...",
   "user_ocid": "ocid1.user.oc1...",
@@ -144,8 +236,9 @@ Recommended pool defaults: `region: "fsn1"`, `instance_type: "cax21"`, `arch: "a
 }
 ```
 
+Configuration:
+
 ```json
-// Default config JSON
 {
   "region": "us-ashburn-1",
   "compartment_ocid": "ocid1.compartment.oc1...",
@@ -155,12 +248,34 @@ Recommended pool defaults: `region: "fsn1"`, `instance_type: "cax21"`, `arch: "a
 }
 ```
 
-Override shape sizing per pool with `provider_config_json`, for example `{"ocpus": 4, "memory_gb": 24}`.
+The ARM type in the free tier is `VM.Standard.A1.Flex`. Set CPU and memory in the pool's configuration, such as `{"ocpus": 4, "memory_gb": 24}`.
 :::
 
-## Bootstrap modes and billing-aware lifecycle {#lifecycle}
+## Common problems {#troubleshooting}
 
-Each Machine Pool chooses one of two bootstrap modes depending on whether VMs should join the Berth cluster or stay strictly outside the production mesh:
+| What you see | What to do |
+|---|---|
+| No machine starts | Check whether the kill switch is on or one of the two limits is reached |
+| It starts but is never ready | Check that it can reach the panel's HTTPS address. A Berth Elastic Node also needs the panel's port 7001 |
+| The type or region does not exist | Fetch the catalog again and pick from it. For ARM types, set the architecture to `arm64` |
+| A cloud machine started although your servers had room | The job may need another CPU architecture, or full Docker |
+
+## Command line {#cli}
+
+```bash
+berth cloud provider-create --name my-vultr --kind vultr --credentials-file ./vultr.json
+berth cloud provider-validate --provider cpr_example
+berth cloud provider-instance-types --provider cpr_example --region nrt
+
+berth cloud pool-list
+berth cloud machine-provision --pool-id mpl_example
+berth cloud machine-list
+berth cloud machine-delete --machine mch_example
+```
+
+Passing credentials in a file keeps the key out of your shell history. The [command reference](/docs/commands/cloud-provider-create) lists every command.
+
+## Reference: the two kinds of machine {#modes}
 
 ```diagram:cloud-lifecycle-arch
 berth-panel (Cloud Providers · Machine Pools · Reconciler · Zero-Secret HTTPS Bootstrap)
@@ -168,62 +283,11 @@ berth-panel (Cloud Providers · Machine Pools · Reconciler · Zero-Secret HTTPS
   └── HTTPS bootstrap & poll only   ──▶ standalone_runner (no mesh, native Docker / Compose / Testcontainers, hourly reuse or ephemeral_vm)
 ```
 
-| Bootstrap mode | Network boundary | Workloads and isolation |
+| | Berth Elastic Node | Standalone GitHub Runner VM |
 |---|---|---|
-| `berth_node` | Joins Berth mesh (`ephemeral: true`); never promoted to ingress | Builders, stateless workers, gVisor runners, and sandboxes under `runsc`; stateful volumes and databases are blocked |
-| `standalone_runner` | Outside production mesh; HTTPS bootstrap and poll only | Dedicated GitHub Actions runners with native Docker, Compose, and Testcontainers inside an isolated VM |
+| Name on the command line | `berth_node` | `standalone_runner` |
+| Used for | Builds, stateless services, sandboxes, Actions without Docker | Actions that need full Docker |
+| Connected to your servers | Joins Berth's private network | Does not join, and talks to the panel only over HTTPS |
+| Isolation | gVisor around each container | One job has the machine to itself |
 
-Lifecycle reclamation adapts automatically to each cloud's billing unit:
-
-- **Per-second billing (`billing_unit: "second"`, e.g. GCP / AWS / OCI)**: VMs are reclaimed once all leases finish and `idle_ttl_seconds` elapses (or immediately after each job for `ephemeral_vm` standalone runners).
-- **Per-hour billing (`billing_unit: "hour"`, e.g. Vultr / Hetzner)**: For `standalone_runner` pools with `reuse_policy: "same_org_hourly"`, Berth binds the warm VM to one organization's private non-fork repositories, wipes `_work` and all Docker containers/volumes between jobs, and automatically destroys the VM 5 minutes before the next paid hourly boundary (or after `idle_ttl_seconds`).
-- **Warm pools (`min_instances`) & live-container protection**: Setting `min_instances > 0` keeps that many warm VMs online (automatically suppressed when the Kill Switch is paused). Elastic `berth_node` workers hosting live stateless containers are never reaped as idle; when `max_lifetime_seconds` is reached, Berth gracefully drains them before termination.
-- **Remote BuildKit cache**: Builds dispatched onto `ephemeral` cloud builders automatically enable BuildKit remote registry caching (`type=registry,mode=max,ignore-error=true`) scoped strictly to `(org_id, service_id, env_id, arch)` when the panel registry is configured.
-
-## Golden images for fast startup {#golden-images}
-
-Booting stock Ubuntu 24.04 installs Docker, gVisor (`runsc`), and runner binaries on first boot (~80–150 seconds). To bring cold boot times down to ~20–30 seconds, bake a golden image once per cloud and architecture and set its ID in `image_ref`:
-
-```bash
-# For berth_node pools (Docker + gVisor runsc + Berth prerequisites)
-sudo bash scripts/golden-image/prepare-berth-node.sh
-
-# For standalone_runner pools (Docker + preinstalled GitHub actions/runner)
-sudo bash scripts/golden-image/prepare-standalone-runner.sh
-```
-
-Power off the template VM after the script finishes and capture a GCE Image, Vultr Snapshot (`snapshot:<uuid>`), AWS AMI (`ami-...`), Hetzner Snapshot, or OCI Custom Image.
-
-## Security and cost guardrails {#guardrails}
-
-- **Zero-secret cloud-init**: Instance `user_data` contains only a short-lived, single-use `bootstrap_token` redeemed over HTTPS (`Cache-Control: no-store`). Join tokens, cloud credentials, and GitHub JIT configs never appear in cloud provider metadata.
-- **No stateful or ingress placement on ephemeral VMs**: Ephemeral nodes cannot be promoted to ingress (`HTTP 422`), and stateful services (volumes, managed databases, DuckDB) never scale or land on ephemeral cloud nodes.
-- **Hard rate and instance limits**: Every cloud provider enforces `max_instances` and `max_creates_per_hour`, and every machine carries a hard `max_lifetime_seconds` and `boot_timeout_seconds` cap so wedged VMs are automatically reaped and audited against the cloud API.
-- **Global Kill Switch & operational alerts**: Engage the Kill Switch in **Settings → Cloud Compute → Kill Switch** or via [cloud kill-switch-set](/docs/commands/cloud-kill-switch-set). Three consecutive provisioning failures, orphaned VM cleanups, and emergency terminations automatically notify the platform admin organization's configured alert channels.
-
-## CLI reference {#cli}
-
-Manage providers, pools, machines, and the kill switch from the terminal (all require `platform:admin`):
-
-```bash
-# Register and validate a cloud provider without putting secrets in shell history
-berth cloud provider-create --name vultr-nrt --kind vultr --credentials-file ./vultr.json
-berth cloud provider-validate --provider cpr_example
-
-# Inspect live regions and plans reported by the cloud API
-berth cloud provider-regions --provider cpr_example
-berth cloud provider-instance-types --provider cpr_example --region nrt
-
-# Create a pool, manually test-provision one VM, inspect, drain, or delete
-berth cloud pool-list
-berth cloud machine-provision --pool-id mpl_example
-berth cloud machine-list
-berth cloud machine-drain --machine mch_example
-berth cloud machine-delete --machine mch_example
-
-# Emergency kill switch (pause provisioning, optionally terminate all active VMs)
-berth cloud kill-switch-set --paused true --reason "investigating spend"
-berth cloud kill-switch-set --paused true --terminate-all true
-```
-
-See the full command pages for [cloud provider-create](/docs/commands/cloud-provider-create), [cloud provider-validate](/docs/commands/cloud-provider-validate), [cloud pool-create](/docs/commands/cloud-pool-create), [cloud machine-provision](/docs/commands/cloud-machine-provision), [cloud machine-delete](/docs/commands/cloud-machine-delete), and [cloud kill-switch-set](/docs/commands/cloud-kill-switch-set).
+Temporary machines never become an ingress and never run services with volumes. The startup script given to the provider contains only a one-time token that expires soon, and no long-lived key.

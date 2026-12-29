@@ -1,76 +1,184 @@
 ---
-nav: 服务、Git 与运维能力
-summary: 服务类型（http、grpc、background、static）、公网 TCP/UDP 端口、GitLab/Gitea、自动伸缩、Eng/QA 权限隔离、发布管控、CI 令牌与部署钩子、备份加密恢复与状态页
+nav: 部署和管理服务
+summary: 选对服务类型，推送代码自动部署，流量大时加副本，出问题时回滚，以及审批、备份、域名和端口
 ---
-# 服务、Git 与运维能力
+# 部署和管理服务
 
-本页汇总控制台、CLI 和 MCP 中常用的应用生命周期与运维能力，与[第一次部署](/docs/cli/first-deploy)、[X-Berth 请求头](/docs/apps/headers)、[OpenTelemetry](/docs/platform/otel) 和[通知渠道](/docs/platform/notifications)配合阅读。
+在 Berth 里，每个要运行的程序就是一个**服务**，比如一个网站、一个接口、一个后台任务。这一页按你想做的事来找。
 
-## 服务类型 {#kinds}
+| 你想做的事 | 看这里 |
+|---|---|
+| 不知道该建哪种服务 | [选择服务类型](#kinds) |
+| 推送代码后自动更新 | [推送代码自动部署](#git) |
+| 访问变多，机器忙不过来 | [增加副本](#scaling) |
+| 新版本有问题 | [回滚和暂停](#rollback) |
+| 上线前要有人同意 | [上线审批](#releases) |
+| 限制同事能做什么 | [成员权限](#roles) |
+| 从 CI 或其他系统部署 | [从外部触发部署](#ci-status) |
+| 多个服务用同一个变量 | [共享变量](#variables-export) |
+| 绑定域名和 HTTPS | [域名和证书](#dns) |
+| 开放游戏、MQTT 这类端口 | [开放 TCP / UDP 端口](#public-ports) |
+| 防止数据丢失 | [备份和恢复](#databases) |
 
-每个非数据库、非 Worker 服务都有一个 `kind`（默认为 `http`）。修改 `kind` 或 `health.command` 在下一次部署时生效，发布切换期间不会用错误协议探测旧实例：
+还没部署过？先看[第一次部署](/docs/cli/first-deploy)。
 
-| 类型 | 流量与域名 | 健康检查 | 说明 |
-|---|---|---|---|
-| `http` | 经 Berth 边缘与 Traefik 的公网或内网 HTTP/1.1 | HTTP `health.path` 或 TCP 建连 | 支持边缘缓存、工具栏、WAF、地域路由和统计 |
-| `grpc` | 公网 TLS HTTP/2（Traefik `websecure`）→ 容器 `h2c://`；必须配置端口 | `grpc.health.v1.Health/Check`（可选 `health.grpc_service`） | 绕过 HTTP 边缘代理；开启登录保护、拦截模式 WAF 或脚本的域名返回 `EDGE_UNAVAILABLE` |
-| `background` | 私有消费者/后台任务；`port` 必须为 `0`、`public` 为 false、无域名 | 可选 exec 形式 `health.command`（`["CMD", ...]`，不经 shell） | 忽略镜像自带 `HEALTHCHECK`；异常退出按重启策略拉起 |
-| `static` | 零容器边缘托管（`instances: 0`、`port: 0`），各入口节点直接从不可变 `.site` 包提供静态资源 | 无需探测（即时生效） | 支持 `_redirects`、`_headers`（服务 Header 覆写优先级高于仓库 `_headers`）、`clean_urls`、`spa_fallback`、预压缩 Brotli/gzip、WAF 响应头检测、归档直传与秒级回滚 |
+## 选择服务类型 {#kinds}
 
-可通过 [berth service create](/docs/commands/service-create) 或 [berth service update](/docs/commands/service-update) 配置。静态站点存储默认沿用平台配置（`panel_local`、S3 或 Berth 对象存储），亦可在组织级覆盖；完整发布方式、MCP 一键发布、同源代理与 `/_berth/state` 轻量状态见[静态站点与 Artifact 发布](/docs/apps/static-sites)。
+| 你要运行的 | 类型 | 要注意什么 |
+|---|---|---|
+| 网站或 HTTP 接口 | `http`（默认） | 填写程序监听的端口 |
+| gRPC 接口 | `grpc` | 必须填端口，程序要实现标准的 gRPC 健康检查 |
+| 队列消费者、定时处理等没有网址的程序 | `background` | 端口填 `0`，不能绑定域名 |
+| 只有 HTML、CSS、JS 文件 | `static` | 不运行容器，看[发布静态网站](/docs/apps/static-sites) |
 
-## 公网 TCP/UDP 端口暴露 {#public-ports}
+Berth 用**健康检查**判断新版本能不能用。`http` 服务可以填一个检查地址，比如 `/healthz`；不填就只看端口能不能连上。检查没通过，新版本不会上线，旧版本继续运行。
 
-非静态、非数据库的普通服务可通过两种模式对外暴露原始 TCP 或 UDP 端口（默认可分配区间 `20000–29999`，平台管理员可通过 [platform public-ports-set](/docs/commands/platform-public-ports-set) 追加自定义允许端口及默认 UDP 限速）：
+改了类型或健康检查，要重新部署一次才生效。
 
-- **直连模式（`mode: "direct"`）**：在服务所在工作节点绑定宿主机端口，并通过宿主机防火墙链强制执行 `allow_cidrs` 白名单与可选单 IP UDP 限速。
-- **L4 转发模式（`mode: "forwarded"`）**：在指定入口或监听节点（`listener_node_id`）拉起 L4 TCP 转发器，经加密节点网格转发至工作节点容器，支持可选 `PROXY` 协议与来源 CIDR 过滤。
-- **命令与配额**：通过 [service public-ports](/docs/commands/service-public-ports) 与 [service public-ports-set](/docs/commands/service-public-ports-set) 管理，受组织 `max_public_ports` 配额约束。
+gRPC 服务的域名不能开启访问保护、WAF 拦截或脚本，否则会返回 `EDGE_UNAVAILABLE`。
 
-## Git 平台：GitHub、GitLab 与 Gitea {#git}
+## 推送代码自动部署 {#git}
 
-除 GitHub App 外，组织还可以用访问令牌连接自托管或云端 **GitLab** 与 **Gitea** 实例：
+连接 Git 仓库后，推送到你选的分支就会部署到生产环境。项目开启 PR 预览后，每个 PR 还会有一个自己的网址，合并前就能打开看效果。
 
-- **推送部署与 MR/PR 预览**：关联仓库自动创建 Webhook，支持推送自动部署、合并请求/拉取请求预览环境、提交状态回写与预览地址评论。
-- **安全边界**：Fork PR 永不自动部署，必须由成员批准；预览环境默认不继承生产变量。访问令牌加密存储（仅展示 `last4`）。
-- **相关命令**：[git connect](/docs/commands/git-connect)、[git connections](/docs/commands/git-connections)、[git repos](/docs/commands/git-repos)、[git rotate](/docs/commands/git-rotate) 和 [git disconnect](/docs/commands/git-disconnect)。
+```diagram:sequence
+title: 从开 PR 到上线
+actors: 你 | Git 平台 | Berth 面板 | 你的服务器
+你 -> Git 平台: 开一个 PR
+Git 平台 -> Berth 面板: 通知有新代码
+Berth 面板 -> 你的服务器: 部署一份预览
+Berth 面板 --> Git 平台: 在 PR 里贴出预览网址
+你 -> Git 平台: 合并到主分支
+Git 平台 -> Berth 面板: 通知有新代码
+Berth 面板 -> 你的服务器: 部署到生产环境
+你的服务器 --> Berth 面板: 健康检查通过
+Berth 面板 --> Git 平台: 标记部署成功
+note: 别人从 fork 提的 PR 不会自动部署，要团队成员先同意
+```
 
-## 角色隔离、自动伸缩与生产发布管控 {#releases}
+- **GitHub**：在控制台安装 GitHub App，然后直接选仓库。
+- **GitLab 和 Gitea**：用访问令牌连接，自己搭建的也支持。命令行用 [git connect](/docs/commands/git-connect)。
+- **想先跑测试再部署**：用 [GitHub Action](/docs/cli/action)。
 
-- **能力级 RBAC 与项目隔离**：组织角色分为 `owner`、`eng`（旧 `member` 等效于 `eng`）、`qa` 与 `viewer`，并支持 `access_scope`（`all_projects` 全部项目或 `selected_projects` 仅授权项目）。受项目隔离的成员与机器令牌仅可见已授权项目（未授权项目返回 `404`，组织级管理路由返回 `403`）。服务/域名/端口/存储/备份等架构变更需 `owner`/`admin`/`eng`，`qa` 可执行部署、在策略允许时审批/驳回发布、管理变量、处理错误追踪与告警静默/拨测。详见 [project members](/docs/commands/project-members) 与 [project member-set](/docs/commands/project-member-set)。
-- **原地扩缩与自动伸缩**：无状态服务支持无需重新构建的原地扩缩，或在生产环境配置 `autoscale`（`min`、`max`，以及 `cpu_percent`、`memory_percent`、`qps_per_replica`、`p95_latency_ms`、`in_flight_per_replica` 的任意组合）。组织配额按 `max` 计入；触发配额/容量阻塞或触顶时由 `autoscale_blocked` / `autoscale_at_max` 告警提示。通过 [service scale-events](/docs/commands/service-scale-events) 查看扩缩记录。
-- **生产发布管控与 ChatOps 审批**：组织所有者（及项目级 `admin`）可配置显式 `deployer_roles` / `approver_roles` 角色集合（`owner`、`eng`、`qa`）、所需审批数 `required_approvals`（`0–3`）、禁止自审 `forbid_self_approval`、回滚审批 `rollback_needs_approval`、审批超时 `approval_timeout_hours`（`1–168`），以及带时区的一次性（`once`）或每周（`weekly`）冻结窗口。回滚不受冻结窗口阻塞，自动伸缩也不受冻结或待审发布阻塞；在账号页绑定 Telegram / Slack / 飞书 / Discord 聊天身份后，审批人可直接点击通知卡片按钮完成审批或驳回。详见 [org release-policy](/docs/commands/org-release-policy) 和 [org approvals](/docs/commands/org-approvals)。
-- **暂停与恢复**：[service pause](/docs/commands/service-pause) 会取消排队和运行中的部署并停止该服务在所有环境中的容器，同时完整保留配置、变量、域名、数据卷和历史（公网域名返回 `503 SERVICE_PAUSED`，新部署返回 `409 service_paused`）。[service resume](/docs/commands/service-resume) 直接使用现有上线镜像恢复运行（不重新构建），并补跑暂停期间错过的推送或活跃 PR 预览。
+预览环境不会自动带上生产环境的变量，避免把真实密钥交给还没审查的代码。需要哪个，再单独复制过去。
 
-## CI/CD 机器令牌、部署钩子与公开状态页 {#ci-status}
+## 增加副本 {#scaling}
 
-- **CI/CD 机器令牌（`bmt_`）**：组织所有者可签发有效期 `1–365` 天的无头流水线令牌，角色上限为 `viewer`、`qa` 或 `eng`（绝不可为 `owner`），支持限定权限范围、单个项目作用域与来源 `allow_cidrs`。明文仅在创建时展示一次，禁止访问账号、OAuth、MCP 与敏感变量解密接口。详见 [org machine-tokens](/docs/commands/org-machine-tokens) 与 [org machine-token-create](/docs/commands/org-machine-token-create)。
-- **生产部署钩子（`bdh_`）**：面向无状态触发场景（`rebuild` / `redeploy` / `pull_image`，Git 构建可选允许传入指定 commit SHA `ref`），支持在 CI 或外部系统中凭 `Authorization: Bearer bdh_...` 一键触发生产部署而无需签发完整 API 令牌。详见 [service deploy-hooks](/docs/commands/service-deploy-hooks) 与 [service deploy-hook-create](/docs/commands/service-deploy-hook-create)。
-- **GitHub Actions 部署信任**：指定 GitHub 仓库的 job 用 OIDC 令牌换取 15 分钟有效的授权（`bdg_`），只能把一个服务部署到生产环境，GitHub 里不需要保存密钥。信任可以绑定分支、GitHub environment 或两者。详见 [service deploy-trust-create](/docs/commands/service-deploy-trust-create)。
-- **公开状态页**：面向外部用户发布脱敏状态页（`/api/v1/public/status/{slug}` 与 `/feed.atom` Atom 订阅源），关联 Berth 服务状态与拨测监控，支持手动故障时间线与影响组件标注。
+访问变多时，可以让同一个服务多运行几份，流量会分给它们。不需要重新构建：
 
-## 组织变量与可移植导出 {#variables-export}
+```bash
+berth service scale --org org_example --service svc_example --replicas 3
+```
 
-- **组织级共享变量**：在组织级别一次定义变量，并按生产、预览、指定项目或指定服务（不含数据库）生效。变量值默认隐藏（仅返 `last4`；显式查看经审计接口 [org-variable reveal](/docs/commands/org-variable-reveal)，不向 MCP 开放）。改动前可用 [org-variable affected](/docs/commands/org-variable-affected) 和 [variable inherited](/docs/commands/variable-inherited) 查看影响范围。
-- **导出与导入**：[org export](/docs/commands/org-export) 将项目、服务（含 `otel` 配置）、变量名和域名导出为可移植文件（加 `--include-values` 可用口令加密导出变量值）；[org import](/docs/commands/org-import) 支持先用 `--dry-run` 预览计划再应用。
+也可以让 Berth 自动加减。下面的意思是：平时 1 份，最多 4 份，按平均 CPU 用到 70% 左右来调整：
 
-## 自动 DNS 记录与 HTTPS 服务商 {#dns}
+```bash
+berth service update --org org_example --service svc_example \
+  --autoscale '{"min":1,"max":4,"cpu_percent":70}'
+```
 
-Berth 将平台生成域名与组织自定义域名分开管理，支持自动 ACME DNS-01 通配符证书、自动续期，以及自定义域名的自动 DNS 记录写入。目前支持的 DNS 服务商：
+- 除了 CPU，还能按内存、每秒请求数、响应时间和同时处理的请求数来调整。
+- 自动伸缩只用于生产环境，每个服务最多 20 份。
+- 团队配额按最多的份数计算，上面的例子按 4 份算。
+- 把数据存在自己磁盘上的服务不能这样加副本，因为每份的数据会不一样。先把数据放到数据库或对象存储。
+- 想知道什么时候加过、为什么没加上，看 [service scale-events](/docs/commands/service-scale-events)。
 
-- Cloudflare
-- 阿里云 DNS
-- 腾讯云 DNSPod
-- 百度智能云 DNS
-- AWS Route 53
-- DigitalOcean
-- Hetzner
+## 回滚和暂停 {#rollback}
 
-已签发的证书可在不中断流量的前提下迁移至另一 DNS 服务商续期。
+**新版本有问题**：打开服务的**部署**页，找到之前正常的版本，点**回滚到这个版本**。Berth 直接用当时的镜像，不重新构建。命令行也可以：
 
-## 备份加密、一键恢复、数据卷备份与导入 {#databases}
+```bash
+berth deployment rollback --org org_example --deployment dep_example --wait
+```
 
-- **备份口令信封加密（`BERTHBK1`）**：组织所有者可通过 [org backup-encryption-set](/docs/commands/org-backup-encryption-set) 配置或轮换至少 16 位的备份加密口令；数据库转储、PostgreSQL PITR 归档与业务卷备份均以 Argon2id + 分帧 XChaCha20-Poly1305 加密，历史密钥版本保留以兼容旧备份读取与离线解密。
-- **一键恢复与受审下载**：可将成功的数据库备份一键恢复到全新数据库（[service backup-restore](/docs/commands/service-backup-restore)、[service backup-restores](/docs/commands/service-backup-restores)），或申请一次性下载链接获取原始密文或解密流（[service backup-download](/docs/commands/service-backup-download)，需 `secrets:reveal` 并留审计）。
-- **应用数据卷备份**：挂载命名卷的普通服务支持配置 `online` / `quiesce` 一致性模式与 `exclude_globs` 排除规则（[service backup-settings-set](/docs/commands/service-backup-settings-set)），并支持原地代次切换（`in_place`）或克隆新服务（`clone`）恢复。
-- **转储导入与备份计划**：支持 PostgreSQL、MySQL 和 MongoDB 的文件上传或 `http(s)` URL 导入（[database import-url](/docs/commands/database-import-url)、[database import-start](/docs/commands/database-import-start)，可选 `--backup-first`），以及按小时/天/周/月或 Cron 表达式结合时区与保留策略定时备份至组织 S3 目标（[org backup-target](/docs/commands/org-backup-target)）。
+回滚只换程序，不会把数据库改回去。
+
+**暂时不用这个服务**：可以[暂停](/docs/commands/service-pause)。所有环境的容器都会停下，网址会显示服务已暂停，但设置、变量、域名和数据都在。[恢复](/docs/commands/service-resume)时用原来的版本启动，暂停期间错过的推送也会补上。
+
+## 上线审批 {#releases}
+
+不想让生产环境随时都能更新，可以在项目设置的**发布管控**里设定：
+
+- **谁能部署、谁能批准**：按角色选择。
+- **要几个人同意**：0 到 3 个，还可以禁止自己批准自己。
+- **什么时候不能上线**：比如每周五下午到周一早上，或者某个节假日。
+
+等待审批的部署，可以在控制台处理。绑定了聊天账号的人，也能直接在 Telegram、Slack、飞书或 Discord 的消息里点按钮。
+
+不能上线的时段不会拦住回滚，出问题时随时能退回去。回滚默认也不用审批，需要的话可以单独打开。
+
+命令行设置见 [org release-policy](/docs/commands/org-release-policy)。
+
+## 成员权限 {#roles}
+
+| 角色 | 能做什么 |
+|---|---|
+| `owner` 所有者 | 所有事情，包括成员和团队设置 |
+| `eng` 工程师 | 创建和修改服务、域名、端口、存储和备份 |
+| `qa` 测试 | 部署、管理变量、处理报错和告警，规则允许时可以审批 |
+| `viewer` 访客 | 只能看 |
+
+还可以限制某个人只能进指定的项目，其他项目他看不到。命令行用 [project member-set](/docs/commands/project-member-set)。
+
+## 从外部触发部署 {#ci-status}
+
+按你的情况选一种：
+
+| 你的情况 | 用什么 |
+|---|---|
+| 用 GitHub Actions | [GitHub Action](/docs/cli/action)，GitHub 里不用保存密码 |
+| 用 GitLab CI、Jenkins 等 | [机器令牌](/docs/commands/org-machine-token-create)，可以限定角色、项目和来源 IP，有效期最长 365 天 |
+| 其他系统只需要“通知一下，去部署” | [部署钩子](/docs/commands/service-deploy-hook-create)，一个只能部署这个服务的密钥 |
+
+令牌和钩子的密钥只在创建时显示一次，请马上存进 CI 的密钥设置里。具体写法见[从 CI 部署](/docs/cli/ci)。
+
+## 共享变量 {#variables-export}
+
+好几个服务都要用同一个值（比如同一个第三方服务的密钥）时，在团队里定义一次就行，不用每个服务各填一遍。可以选择给生产环境、预览环境、某些项目或某些服务使用。
+
+改之前，可以用 [org-variable affected](/docs/commands/org-variable-affected) 看看会影响哪些服务。
+
+变量保存后默认只显示最后 4 位。有权限的人可以主动查看完整的值，每次查看都会留下记录。
+
+**搬到另一个团队或面板**：[org export](/docs/commands/org-export) 会把项目、服务、变量名和域名导出成文件，默认不含变量的值。[org import](/docs/commands/org-import) 负责导入，先加 `--dry-run` 可以只看会发生什么，不做改动。
+
+## 域名和证书 {#dns}
+
+在服务的**域名**页添加自己的域名，HTTPS 证书会自动申请和续期。
+
+如果你的域名在下面这些服务商，连接账号后，Berth 还能替你添加 DNS 记录，并申请 `*.example.com` 这样的通配符证书：
+
+Cloudflare、阿里云 DNS、腾讯云 DNSPod、百度智能云 DNS、AWS Route 53、DigitalOcean、Hetzner。
+
+域名在别的服务商也能用，按页面提示手动添加 DNS 记录即可。
+
+## 开放 TCP / UDP 端口 {#public-ports}
+
+网站和接口用域名访问就够了，不需要这一步。只有游戏服务器、MQTT 这类不走 HTTP 的程序，才需要对外开放端口。在服务设置的**网络**里添加，有两种方式：
+
+| 方式 | 外部连到哪里 | 适合 |
+|---|---|---|
+| 转发 | 你指定的一台服务器，再由它转给服务 | TCP 首选。可以运行多份，更新时不中断 |
+| 直连 | 运行这个服务的服务器 | UDP 只能用这种 |
+
+直连方式只能运行 1 份，更新时会先停旧版本，再启动新版本，所以会短暂中断。
+
+默认可用的端口是 20000 到 29999。端口开放后谁都能连，建议填上允许访问的 IP 范围。命令行用 [service public-ports-set](/docs/commands/service-public-ports-set)。
+
+## 备份和恢复 {#databases}
+
+**数据库**：先给团队设置一个 S3 存储位置，再给数据库选择每小时、每天、每周或每月自动备份。
+
+**恢复**：选一份备份，恢复到一个**新的数据库**，确认数据没问题后再切换过去。原来的数据库不会动。命令行用 [service backup-restore](/docs/commands/service-backup-restore)。
+
+**服务自己的数据盘**：也能备份。可以边运行边备份，也可以先停一下，保证文件前后一致。
+
+**从别处搬数据进来**：PostgreSQL、MySQL 和 MongoDB 可以上传导出文件，或者填一个下载地址。见 [database import-url](/docs/commands/database-import-url)。
+
+**加密备份**：所有者可以设置一个至少 16 位的[备份口令](/docs/commands/org-backup-encryption-set)，之后的备份都会加密。
+
+## 继续阅读 {#related}
+
+- [部署成功或失败时收到消息](/docs/platform/notifications)
+- [查看请求经过了哪些服务](/docs/platform/otel)
+- [程序能从请求头里读到什么](/docs/apps/headers)

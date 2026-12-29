@@ -1,6 +1,6 @@
 ---
 nav: Login and multiple panels
-summary: Browser sign-in, --device, saved panels and BERTH_* overrides
+summary: How to sign in, sign in without a browser, and switch between panels
 ---
 # Login and multiple panels
 
@@ -12,11 +12,11 @@ summary: Browser sign-in, --device, saved panels and BERTH_* overrides
 berth login --panel https://berth.example.com
 ```
 
-The default flow opens your browser and uses authorization code with PKCE and a random-port callback bound to `127.0.0.1`. The browser shows a one-click review: the default permissions in every organization you belong to, with your role in each. You approve it yourself. The CLI can never do more than your role allows in an organization.
+Your browser opens a page to confirm. Approve it and you are signed in. The CLI can never do more than you can in your organizations.
 
-**Customize access** on that page narrows organizations or permissions, or adds others, including high-risk ones. `--name` sets the machine label.
+To allow only some organizations or permissions, select **Customize access** on that page.
 
-By default the CLI asks for the OIDC scopes `openid` and `offline_access` plus the panel's default scopes. High-risk scopes are never requested by default. Ask for more with `--scopes`, comma or space separated; the extras appear as unchecked boxes on the consent page and are granted only if you tick them:
+High-risk permissions, such as approving releases, are not included by default. Ask for them with `--scopes`, then tick them on the page:
 
 ```bash
 berth login --panel https://berth.example.com --scopes deploy:approve

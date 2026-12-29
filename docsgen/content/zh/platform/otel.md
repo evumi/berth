@@ -1,14 +1,237 @@
 ---
 nav: OpenTelemetry（OTel）
-summary: 断网隔离的 berth-otel 插件、三段式上送链路、按组织隔离的内置 RED/Trace/服务拓扑/错误追踪看板、外发目标、moejs 钩子与 CLI/MCP
+summary: 看清一个请求慢在哪、错在哪：怎么打开、怎么让程序接入、怎么查慢请求和报错、怎么设告警，以及怎么发到 Grafana 等外部平台
 ---
 # OpenTelemetry（OTel）
 
-Berth 以独立签名节点插件（`berth-otel`）的形式提供 OpenTelemetry 可观测能力，配套按组织物理隔离的内置存储和可选 OTLP 外发。关闭插件时，Berth 不会下载二进制、不会启动采集进程、不会创建遥测数据库，也不会向容器注入任何 `OTEL_*` 环境变量。
+用户说“页面很慢”，日志里却看不出问题。OTel 会把一次请求走过的每一步画成时间图：先进了哪个服务，查了几次数据库，哪一步花了 3 秒。
 
-## 双 Unix Socket 断网隔离架构 {#architecture}
+打开之后，你能看到：
 
-`berth-otel` 与 `berth-agent` 分开构建，`berth-agent` 零链接 OTLP 依赖。在 Linux 上，每个工作节点或入口节点的 agent 会在精简 `chroot` 中以 UID/GID `65534` 启动 `berth-otel`，并启用 `CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWNS` 与独立 `berth-otel` cgroup v2（`pids.max=64`，可配 CPU 与 `memory.max`）。由于 `berth-otel` 完全断网、没有任何网络接口，它只通过两个继承的 Unix 域套接字（`--listen-fd 3` 和 `--egress-fd 4`）通信：
+- 每个服务的请求数、错误率和响应时间
+- 单个请求的完整过程，以及最慢的那一步
+- 哪个服务在调用哪个服务
+- 程序报的错，相同的错误自动归成一条
+
+不需要另外部署 Grafana 或 Sentry，数据保存在你自己的面板里。
+
+```diagram:sequence
+title: 从一次访问到一张时间图
+actors: 访客 | 你的程序 | 服务器上的 OTel 插件 | Berth 面板
+访客 -> 你的程序: 打开页面
+你的程序 -> 你的程序: 查数据库、调用其他服务
+你的程序 --> 访客: 返回页面
+你的程序 -> 服务器上的 OTel 插件: 发送每一步的耗时
+服务器上的 OTel 插件 -> 服务器上的 OTel 插件: 去掉密钥，挑出慢的和出错的
+服务器上的 OTel 插件 -> Berth 面板: 保存
+note: 你在面板里打开，就能看到这次请求慢在哪一步
+```
+
+## 打开并接入 {#workflow}
+
+### 1. 打开插件和项目开关
+
+1. 平台管理员在**插件 → OpenTelemetry** 里打开插件。整个平台只需要做一次。
+2. 在**项目设置 → 能力**里打开 OpenTelemetry。
+
+项目顶部会出现 **OTEL** 标签页。
+
+### 2. 让程序接入
+
+安装对应语言的 OpenTelemetry SDK。**不用填地址和密钥**，Berth 会用环境变量自动传给程序。
+
+:::tabs 选择语言
+### Node.js
+
+```bash
+npm install @opentelemetry/sdk-node @opentelemetry/auto-instrumentations-node
+```
+
+```js
+// telemetry.mjs
+import { NodeSDK } from '@opentelemetry/sdk-node'
+import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node'
+
+new NodeSDK({ instrumentations: [getNodeAutoInstrumentations()] }).start()
+```
+
+```bash
+node --import ./telemetry.mjs server.mjs
+```
+
+### Python
+
+```bash
+pip install opentelemetry-distro opentelemetry-exporter-otlp
+opentelemetry-bootstrap -a install
+opentelemetry-instrument uvicorn app:app --host 0.0.0.0 --port 8000
+```
+
+### Go
+
+```go
+exp, err := otlptracehttp.New(ctx)
+if err != nil {
+	return err
+}
+tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp))
+otel.SetTracerProvider(tp)
+defer tp.Shutdown(ctx)
+```
+:::
+
+### 3. 重新部署，然后访问几次
+
+环境变量要重新部署后才会生效。打开网站点几下，几秒后在**项目 → OTEL → 服务总览**里，状态会变成“接收中”。
+
+默认只采集 10% 的请求，所以刚接入时可能要多访问几次才看得到。想在测试时看到每一个请求，见[调整采集多少](#sampling)。
+
+## 查一个慢请求 {#slow}
+
+1. 打开 **OTEL → 跨服务 Trace**，选**慢请求**，或者填最小耗时。
+2. 点开一条，会看到时间图。最长的那一条就是最慢的步骤。
+3. 点**查看关联日志**，直接跳到这次请求的日志。要在程序的日志里带上 `trace_id` 才能对应起来。
+
+用户报错时，请他把响应头里的 `X-Berth-Id` 发给你，就能找到那一次请求。需要先在服务设置的 OTEL 里打开**边缘根 Span 与 Request-ID 关联**。
+
+想知道服务之间怎么互相调用，看**服务依赖图**。
+
+## 查程序的报错 {#errors}
+
+打开 **OTEL → 异常追踪**。相同的错误会归成一条，写明出现了多少次、第一次出现在哪个版本、出错的代码在哪一行。
+
+处理完点**已解决**。同样的错误再出现，会自动重新打开。也可以指派给同事，或者忽略。
+
+**已经在用 Sentry 的 SDK？** 不用改代码。在服务的 **OTEL → 异常追踪**里点**生成 DSN**，把程序里的 `SENTRY_DSN` 换成它。
+
+**前端代码压缩过，看不懂报错位置？** 上传 Source Map，会自动还原成原来的代码行：
+
+```bash
+berth otel sourcemap-upload --service svc_example --release v1.4.0 \
+  --file-path /assets/main.js --map-file dist/assets/main.js.map
+```
+
+## 出问题时通知我 {#alerts}
+
+在**告警 → 规则**里打开，默认都是关闭的：
+
+| 告警 | 默认什么时候触发 |
+|---|---|
+| 错误率过高 | 5 分钟内错误超过 5%，且至少有 20 个请求 |
+| 响应变慢 | 5 分钟内 P95 超过 1 秒，且至少有 20 个请求 |
+| 出现新的错误 | 出现没见过的错误，或已解决的错误又回来了 |
+| 错误突然变多 | 5 分钟内出现 50 次 |
+| 数据被丢弃 | 5 分钟内丢弃 10 条 |
+
+P95 的意思是：95% 的请求都比这个时间快。
+
+通知发到哪里，见[通知渠道](/docs/platform/notifications)。
+
+## 调整采集多少 {#sampling}
+
+在**服务 → 设置 → OTEL** 里修改：
+
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| 采集模式 | 跟随项目 | 可以单独为这个服务打开或关闭 |
+| SDK 头部采样率 | 0.1 | 程序上报多少请求，`0.1` 是 10%。调试时改成 `1` |
+| 正常请求瀑布留存比例 | 0.1 | 上报的正常请求里，保存多少条时间图 |
+| 慢请求阈值 | 500 毫秒 | 上报的请求里，超过这个时间或出错的全部保存 |
+| 包含预览环境 | 关 | 默认只采集生产环境 |
+
+注意：没有被采样的请求不会上报，所以默认设置下，偶尔出现一次的错误可能看不到。访问量不大的服务，可以把采样率设成 `1`。
+
+也可以写进代码仓库的 `berth.json`：
+
+```json
+{
+  "otel": {
+    "mode": "on",
+    "service_name": "checkout",
+    "traces_sampler_ratio": 0.5,
+    "slow_threshold_ms": 300,
+    "store_normal_ratio": 0.2,
+    "signals": ["traces", "metrics", "logs"],
+    "include_previews": false,
+    "edge_tracing": false
+  }
+}
+```
+
+或者用命令行：
+
+```bash
+berth service update --service svc_example --otel-mode on --otel-slow-ms 300
+```
+
+## 数据存在哪、存多久 {#storage}
+
+- 详细数据默认保存 **90 天**，每个组织最多 **100 MB**。先到哪个限制，就从最旧的开始清理。
+- 每天的汇总数据（请求数、错误率、耗时）默认保存 **365 天**，最长 3 年。
+- 每个组织的数据分开存放，互相看不到。
+
+100 MB 对访问量大的服务不太够，平台管理员可以在插件设置里调大：
+
+```bash
+berth platform otel-set --enabled=true --retention-days 90 --max-storage-mb-per-org 2048
+```
+
+变量里的密钥在离开服务器之前就会换成 `***`。
+
+## 发到 Grafana 等外部平台 {#export}
+
+已经有别的监控平台，可以同时发一份过去。组织所有者在**项目 → OTEL → 外发目标**里添加：
+
+- **云服务**：Grafana Cloud、Axiom、Datadog、Honeycomb、Better Stack、New Relic、SigNoz 都有预设，选好后填密钥就行。其他支持 OTLP 的平台可以自己填地址。
+- **自己部署的**：可以用[模板](/docs/apps/templates)一键装 Grafana LGTM、Jaeger 或 VictoriaTraces，再选它作为目标，不用开放到公网。
+
+```bash
+berth otel-destinations list
+berth otel-destinations test --destination otd_example
+```
+
+## 从浏览器收集 {#browser}
+
+想知道用户的浏览器里慢在哪，在服务设置里打开**浏览器 RUM 边缘上送入口**，再让网页里的 OpenTelemetry SDK 把数据发到同域名的 `/_berth/otel/v1/traces`。不需要密钥，只接受来自你自己域名的请求。
+
+## 用脚本调整 {#hooks-alerts}
+
+打开 [JavaScript 扩展](/docs/platform/plugins#moe)后，组织所有者可以写三种脚本，在服务的 OTEL 设置里选用。脚本出错或超时，会自动改用默认行为。
+
+| 类型 | 什么时候运行 | 能做什么 |
+|---|---|---|
+| `otel_sampling` | 每 60 秒 | 按访问量和错误率调整采样，比如刚发布时多采一些 |
+| `otel_alert` | 告警触发或恢复时 | 改写标题、内容和级别，或者不发送 |
+| `otel_error_group` | 出现新的错误时 | 自己决定哪些错误算同一个 |
+
+## 看不到数据怎么办 {#troubleshooting}
+
+| 现象 | 怎么办 |
+|---|---|
+| 状态是“尚无数据” | 确认已经重新部署、程序装了 SDK，然后多访问几次 |
+| 状态是“插件离线” | 请平台管理员在**插件 → OpenTelemetry** 里看这台服务器的状态 |
+| 状态是“已限流” | 发得太多了，调低采样率 |
+| 有的请求找不到 | 默认只采集 10%，见[调整采集多少](#sampling) |
+| 不确定程序拿到了什么 | 看服务设置里的**当前生效环境变量预览**，或运行 `berth otel env-preview --service svc_example` |
+| 没有 OTEL 标签页 | 项目设置的能力里还没打开 |
+
+## 常用命令 {#cli-mcp}
+
+AI 工具也能用这些命令，所以可以直接问它“为什么 web 服务变慢了”。
+
+```bash
+berth otel overview --project prj_example
+berth otel traces --service svc_example --status error --range 24h
+berth otel trace --trace 0123456789abcdef0123456789abcdef
+berth otel errors --service svc_example --status open
+berth otel service-map --project prj_example --range 1h
+```
+
+全部命令见[命令参考](/docs/commands/otel-overview)。
+
+## 参考：内部是怎么工作的 {#architecture}
+
+想了解安全设计，或者排查插件本身的问题时再看。
 
 ```diagram:otel-architecture
 容器 --(:7300/v1/otel 或 :7303 gRPC)--> berth-agent
@@ -32,157 +255,21 @@ Berth 以独立签名节点插件（`berth-otel`）的形式提供 OpenTelemetry
                  <DataDir>/otel/<org-slug>/*.db  (Axiom/Grafana/Jaeger/VT)
 ```
 
-外部目标的 API Key 始终只留在 `berth-agent` 内存中，永不进入 `berth-otel` 沙箱。OOM 或恶意畸形包最多只会导致 `berth-otel` 重启，不会影响 `berth-agent` 或业务容器。
+- **程序到服务器**：程序把数据发给本机的 `berth-agent`，端口是 7300（HTTP）或 7303（gRPC），不经过公网。每个容器有自己的令牌，不能冒充别的服务。
+- **处理**：由单独的 `berth-otel` 程序完成。它没有网络，只能通过两个 Unix 套接字和 `berth-agent` 通信。收到恶意数据最多让它自己重启，不影响你的网站。
+- **到面板**：每 5 秒压缩上传一次。连不上面板时先存在服务器上，恢复后补传。存满了会先丢正常的快请求，尽量留住错误。
+- **到外部平台**：由 `berth-agent` 发出，密钥只在它的内存里，`berth-otel` 看不到。
 
-## 四层启用与界面流程 {#workflow}
+## 参考：自动传给程序的变量 {#reporting}
 
-1. **平台插件页**（`/o/$org/plugins?plugin=otel`，平台管理员）：开启 `berth-otel`，设置单节点 CPU（`1–16` 核，默认 `1`）与内存上限（`64–4096` MiB，默认 `128`）、默认单组织保留天数（`1–90` 天，默认 `90`）与空间上限（`32–102400` MB，最大 100 GB，默认 `100`）、可选网桥 OTLP/gRPC 端口（默认 `7303`，`0` 关闭），并查看各节点 RSS/计数与各组织磁盘占用。另见[平台插件](/docs/platform/plugins)。
-2. **项目能力与项目 `OTEL` 标签页**：在**项目设置 → 能力**中打开 `otel`（需先启用平台插件）。项目顶部导航随即出现 **OTEL** 标签页（`/o/$org/projects/$project/otel`），包含四个视图：
-   - **服务概览**：展示项目内各服务的模式、实时上送状态（`receiving`、`idle`、`never_received`、`rate_limited`、`plugin_offline`、`disabled`）以及近 1 小时请求数、错误率与 P95 延迟，支持直接切换模式。
-   - **跨服务链路**：按状态、操作名、HTTP 状态码、最小耗时、服务或 `trace_id` 检索项目内所有服务的完整调用链。
-   - **交互式服务拓扑（Service Map）**：从跨服务 `trace_spans` 自动推导调用方到被调方的依赖图，展示每条边的调用量、错误率和平均耗时。
-   - **快速接入**：提供 Go、Node.js、Python 和 Worker 的最小 SDK 接入代码。
-3. **服务设置 `OTEL` 标签页**（`/o/$org/services/$service/settings?tab=otel`）：平台插件启用后，非数据库、非平台内部服务自动展示此标签页。可配置 `mode`（`auto` / `on` / `off`）、自定义 `service_name`、`protocol`（`http/protobuf` 或 `grpc`）、`signals`（`traces`、`metrics`、`logs`）、`traces_sampler_ratio`、`slow_threshold_ms`（默认 `500`）、`store_normal_ratio`（默认 `0.1`）、`include_previews`、`edge_tracing`、`browser_rum` / `browser_allowed_origins`，以及可选的仅组织所有者可绑定的 `moejs` 钩子 `ScriptVersion` ID（`jsv_*`）。页面底部提供**当前生效 `OTEL_*` 环境变量预览**（Bearer 令牌已掩码）与实时上送状态。
-4. **服务 `OTEL` 观测标签页**（`/o/$org/services/$service/otel`）：服务 OTel 生效时展示。包含 RED 趋势图（请求量、错误率、P50/P95/P99，支持 `15m` 到 `90d`）、可点击过滤下方链路的 Top Operations 表，以及带 **Span 瀑布抽屉**的链路浏览器。
+| 变量 | 内容 |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 本机的接收地址 |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`（默认）或 `grpc` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | 这个容器的令牌，日志里会隐藏 |
+| `OTEL_SERVICE_NAME` | 服务名 |
+| `OTEL_RESOURCE_ATTRIBUTES` | 组织、项目、环境和服务的 ID |
+| `OTEL_TRACES_EXPORTER`、`OTEL_METRICS_EXPORTER`、`OTEL_LOGS_EXPORTER` | `otlp` 或 `none` |
+| `OTEL_TRACES_SAMPLER`、`OTEL_TRACES_SAMPLER_ARG` | 采样方式和比例 |
 
-## 三段式遥测上送链路 {#reporting}
-
-### 第一段：应用到节点网桥
-
-服务 OTel 生效时，容器启动前会自动注入标准 OpenTelemetry 环境变量，官方 OTel SDK 无需硬编码地址即可直接上送：
-
-| 环境变量 | 值 | 说明 |
-|---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://<bridge-gw>:7300/v1/otel`（HTTP）或 `http://<bridge-gw>:7303`（gRPC） | 由 `berth-agent` 改写为当前环境网桥网关 IP |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`（默认）或 `grpc` | 与服务配置一致（`grpc` 需启用网桥 gRPC 端口） |
-| `OTEL_EXPORTER_OTLP_HEADERS` | `authorization=Bearer botel_<hmac>` | 凭据，自动加入容器日志与 Span 脱敏清单 |
-| `OTEL_SERVICE_NAME` | 自定义 `service_name` 或服务 slug | 已加入 `core.PublicLogVariable` 公开诊断变量白名单 |
-| `OTEL_RESOURCE_ATTRIBUTES` | `deployment.environment.name=...,berth.org=...,berth.project=...,berth.environment=...,berth.service=...` | 与用户自定义属性合并；入站时 `berth.*` 属性强制锁定 |
-| `OTEL_TRACES_EXPORTER`、`OTEL_METRICS_EXPORTER`、`OTEL_LOGS_EXPORTER` | `otlp` 或 `none` | 对应已启用的 `signals` |
-| `OTEL_TRACES_SAMPLER`、`OTEL_TRACES_SAMPLER_ARG` | `parentbased_traceidratio` 与采样率 | 生产与 Preview 默认均为 `0.1`（错误与慢请求链路在节点侧仍保持 100% 留存） |
-
-- **协议与校验**：HTTP 接口接收 `POST /v1/otel/v1/{traces,metrics,logs}`，同时支持 `application/x-protobuf` 与 `application/json` 以及 `Content-Encoding: gzip`（流式解压上限 `1 MiB`，超限返回 `413`）。网桥 OTLP/gRPC 监听 `--otel-grpc-port`（默认 `7303`，可设 `off`）。入站校验 `AnyValue` 嵌套深度 ≤ `8`、单请求条目数 ≤ `2048`（超限返回 `400`）。
-- **单实例鉴权与重启无中断**：`berth-agent` 使用 `<DataDir>/otel.key`（`0600`）按 `envID|instanceID|deploymentID` 确定性派生 `botel_<hmac>`，校验请求确实来自容器所属的 `berth-<envID>` 网桥，并执行单实例（`50 req/s`、`2 MiB/s`）与单组织（`200 req/s`、`8 MiB/s`）限流（超限返 `429` + `Retry-After: 1`）。agent 重启时从运行容器标签重建令牌表和脱敏器，业务容器无需重启。
-- **属性锁定与全脱敏**：`berth-otel` 会剥离客户端在 Resource、Span、Event、Link、Log、Metric 中自行伪造的所有 `berth.*` 属性，强制锁定平台校验后的 `berth.*` 身份属性，并用容器对应的 `redact.Redactor` 对字符串与数值属性全脱敏（私有变量及其 base64/URL 编码与 `botel_` 令牌均替换为 `***`；超过 `16 KiB` 的属性截断并标记 `berth.truncated=true`）。
-- **边缘根 Span 与 Request-ID 关联**：服务开启 `edge_tracing: true` 后，Berth Edge 会在入口注入/透传 W3C `traceparent`、在响应头返回 `X-Berth-Trace-Id`（与 `X-Berth-Id` 对应），并生成带有平台校验 `berth.request_id`（`X-Berth-Request-Id`）与 `berth.id`（`X-Berth-Id`）的边缘根 Span；在链路列表或 CLI 中可直接按 `trace_id`、`X-Berth-Request-Id` 或完整 `X-Berth-Id`（`--request-id`）检索对应 Trace。
-- **第一方浏览器 RUM 接入（`/_berth/otel/v1/traces`）**：开启 `browser_rum: true` 后，服务绑定域名上会开放第一方边缘 OTLP/HTTP Trace 接收口 `POST /_berth/otel/v1/traces`（可额外配置最多 `16` 个显式 `https://` `browser_allowed_origins`，禁用通配符）。Berth Edge 在转发到 `berth-otel` 前强制校验 `Origin` 白名单并执行严格匿名限流（单包 ≤ `128 KiB`、单 IP/域名 `30 req/min`、单域名 `300 req/min`、并发上限边缘 `64` / 单域名 `16`）。
-
-### 第二段：节点到 Panel 内置存储
-
-`berth-otel` 在节点本地先聚合裁剪，再批量压缩回传控制面：
-
-- **1 分钟 RED 聚合桶**：按 `(service_id, environment_id, bucket, operation)` 聚合，单服务每分钟上限 `200` 个操作键（超出归入 `__other__`），每条携带 40 桶对数延迟直方图（覆盖 `0.5 ms` 至 `>60 s`），支持跨节点按桶相加精确估算 P50/P95/P99。
-- **智能 Trace 留存**：`100%` 保留 `error` 链路与耗时 ≥ `slow_threshold_ms`（默认 `500 ms`）的慢链路；正常快请求按 `store_normal_ratio`（默认 `10%`）抽样留存。超过 `64` 个 Span 的链路优先保留根 Span、全部报错 Span 及最慢关键路径 Span（单 Span 属性 ≤ `4 KiB`，异常事件 ≤ `2 KiB`）。
-- **低优先级可靠上送**：`berth-agent` 每 `5 s` 抽取批次并压缩为 `OtelTelemetryBatch`（单批压缩上限 `512 KiB`，Panel 解压硬上限 `4 MiB`），附带单调 `batch_id`（`<node_id>:<seq>`）。节点内存队列上限 `8 MiB`，断连或退出时持久化最多 `4 MiB` 至 `<DataDir>/otel-state.json`。Panel 返回 `OtelBatchAck` 及 `throttle_ms` 背压；队列满时先淘汰普通快请求 Trace，优先保留 RED 桶与错误 Trace。Panel 执行 `+5 分钟` / `-retention_days` 时钟偏差守卫，并按 W3C `trace_id` 自动拼接跨节点调用链。
-
-### 第三段：可选 OTLP 外发目标
-
-组织所有者可在**组织设置 → 日志转发**（`/o/$org/settings/log-drains`）或直接进入**项目 → OpenTelemetry → 外发目标**配置外发目标（支持「组织内全部项目」或「仅指定项目」两种作用域，便于按项目分配独立 Axiom Dataset / Better Stack Source；与内置存储完全解耦，单目标内存队列 `8 MiB`，对 `429`/`5xx`/网络错误按 `500 ms` 到 `30 s` 指数退避重试）：
-
-- **外部 OTLP 后端**（`target_type: "external"`）：公网 `https://` OTLP/HTTP（基础 URL，不带末尾 `/v1/{signal}`）或 OTLP/gRPC（`https://host:port`）。控制台内置 **Grafana Cloud**（自动 Base64 Basic 鉴权）、**Axiom**（`Bearer` + `X-Axiom-Dataset`）、**Datadog**（`dd-api-key` + 多站点）、**Honeycomb**（`x-honeycomb-team`）、**Better Stack**（`Bearer`）、**New Relic**（`api-key`）与 **SigNoz**（`signoz-ingestion-key`）预设，选中后自动填充端点并按平台规范组装加密认证请求头，亦支持任意自定义 OTLP 后端。出站经 `outbound.PublicGuard` + `DialDeny`、TLS 1.2+ 且禁止重定向。
-- **同组织内网服务**（`target_type: "service"`）：直接指向同一组织内部署在 Berth 中的 OTel 后端服务，内置三个一键模板：**Grafana LGTM**（`otel-lgtm`：UI `:3000`、OTLP/gRPC `:4317`、OTLP/HTTP `:4318`）、**Jaeger v2**（`jaeger`：UI `:16686`、OTLP/gRPC `:4317`、OTLP/HTTP `:4318`）与 **VictoriaTraces**（`victoriatraces`：UI 与 OTLP/HTTP `:10428`、OTLP/gRPC `:4317`）。后端地址由 Panel 服务端校验解析，无需暴露公网 OTLP 端口。
-- **同源凭据守卫与外部跳转**：Header 值使用组织 DEK 加密存储（列表仅返 `last4`）。修改 `target_type`、`protocol`、外部 `scheme://host:port` 或目标 `service_id`/`port` 时必须重新填写全部 Header 值（否则返 `422`）。配置含 `{{trace_id}}` 占位符的 `https://` `trace_url_template` 后，Span 瀑布抽屉会显示一键跳转外部平台的按钮。
-
-## 按组织隔离的内置 SQLite 存储 {#storage}
-
-遥测数据不写入控制面主库 `berth.db`。每个产生 OTel 数据的组织会在面板数据目录下惰性创建物理隔离的双库：
-
-```text
-<DataDir>/otel/<org-slug>/
-  traces.db     # trace_summaries、trace_spans、trace_usage、acked_batches、otel_meta
-  metrics.db    # service_red_1m（7 天）、service_red_1h（最长 90 天）、metric_usage、acked_batches、otel_meta
-  errors.db     # error_issues、error_issue_buckets_1m（7 天）、error_issue_buckets_1h（90 天）、error_usage、otel_meta
-```
-
-- **物理隔离与连接池**：`Org.Slug` 创建后不可变（`^[a-z0-9][a-z0-9-]{0,62}$`），打开每个库时校验 `otel_meta.org_id` 防止同名重建误读，删除组织时自动清理整个 `<DataDir>/otel/<org-slug>/` 目录。LRU 连接池最多同时保持 `32` 个活跃组织的句柄组，空闲 `5 分钟` 自动 checkpoint 并关闭。
-- **90 天 / 100 MB 双触发 FIFO 清理**：每 `5 分钟`（以及单组织占用超过 `90%` 时异步触发）清理超过 `retention_days` 的记录（`1m` RED 桶与 `1m` 错误桶超过 `7 天`）；若 `traces.db + metrics.db + errors.db`（含 `-wal`）超过 `max_storage_mb_per_org`，按最早时间先淘汰旧 Trace 直到回落至 `85%` 水位线，同时为 `metrics.db` 保留最高 `20%` 的保护配额。清理后通过 `PRAGMA auto_vacuum = INCREMENTAL` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 真正回收磁盘空间。单个高流量组织不会抢占其他组织的配额或锁。
-
-## 轻量级错误追踪 {#errors}
-
-直接复用 `berth-otel` 入站遥测链路，无需额外接入 Sentry 或单独 SDK：
-
-- **自动异常提取与指纹聚类**：`berth-otel` 自动解析 OTLP `exception` Span 事件、异常 Span 状态与错误日志，覆盖 Go、Node.js/JS/TS 与 Python 堆栈（超过 `16 KiB` 的超长 Python traceback 亦会保留尾部真正异常帧），自动跳过框架与依赖帧（如 `node_modules`）定位业务代码 `culprit`，并将 UUID、数字、IP、时间戳等动态字面量归一化后生成确定性错误问题（`err_*`）。
-- **问题分诊与回归重开**：错误问题存入按组织隔离的 `errors.db`，支持 `open` / `resolved` / `ignored` 状态流转、指派处理人、首现/末现部署版本追踪、14 天小时趋势图、脱敏堆栈查看以及一键跳转示例 Trace 瀑布。已解决的问题若再次出现会自动重新打开为回归；`owner`/`eng` 与 `qa` 均可更新状态和指派人，`owner`/`eng` 可删除问题。
-- **分钟级尖峰告警**：`error_issue_buckets_1m` 按分钟记录发生频次，确保子小时窗口的 `error_spike` 告警准确识别突发异常峰值。
-
-## 可编程钩子、告警与日志关联 {#hooks-alerts}
-
-### 低频 `berth-moe`（`moejs`）钩子
-
-启用 JavaScript 扩展插件（`berth-moe`）后，组织**所有者**可在服务 OTel 设置中绑定在项目**脚本**下创建的对应类型（`otel_sampling`、`otel_alert`、`otel_error_group`）`ScriptVersion` ID（`jsv_*`）。钩子无状态且同步执行，绝不进入逐 Span 热路径，超时或出错时自动回退默认行为：
-
-| 钩子 | 触发时机 | 输入字段 | 输出（宿主边界夹紧） |
-|---|---|---|---|
-| `otel_sampling` | 控制面每 `60 s` 刷新（覆写有效期 `3 m`） | `service_id`、`environment_kind`、`recent_deployment_age_sec`、`rpm`、`error_rate`、`p95_ms`、`current_ratio` | `{traces_sampler_ratio?, slow_threshold_ms?, store_normal_ratio?}`（比例 `[0,1]`，`slow_threshold_ms` `[50,60000]`） |
-| `otel_alert` | OTel 告警触发或恢复时 | `event`、`service`、`environment`、`operation`、`error_rate`、`p95_ms`、`rpm`、`sample_trace_id`、`sample_error_type`、`sample_error_message`、`default_title`、`default_message` | `{suppress?, severity?, title?, message?, tags?}` |
-| `otel_error_group` | 遇到新错误模式时（LRU 缓存，≤ `10 次/分/服务`） | `service`、`operation`、`http_status`、`error_type`、`error_message_prefix` | `{fingerprint, label?}` |
-
-### OTel 与错误追踪告警规则
-
-内置五种服务级告警类型（默认关闭，可按组织、项目、服务或环境粒度配置）：
-
-| 类型 | 通知事件 | 默认阈值 | 窗口 | 最小请求数 |
-|---|---|---|---|---|
-| `otel_error_rate` | `service.otel_error_rate` | `5%`（`0.1–100%`） | `300 s`（`60–3600 s`） | `20` |
-| `otel_p95_latency` | `service.otel_p95_latency` | `1000 ms`（`50–60000 ms`） | `300 s`（`60–3600 s`） | `20` |
-| `otel_dropped` | `service.otel_dropped` | `10` 条丢弃/限流（`1–1,000,000`） | `300 s`（`60–3600 s`） | — |
-| `error_new` | `service.error_new` | 新出现或回归的错误问题 | `300 s`（`60–86400 s`） | — |
-| `error_spike` | `service.error_spike` | `50` 次错误事件（`1–1,000,000`） | `300 s`（`60–3600 s`） | — |
-
-### 日志与链路联动
-
-Berth 的 OTLP 日志外发器会从 JSON（`trace_id`、`traceId`、`trace.id`）和 logfmt 日志行中提取 W3C `trace_id`（32 位十六进制）与 `span_id`（16 位十六进制）。在 Span 瀑布抽屉中点击**查看日志**，可直接跳转到该服务预填了 `trace_id` 过滤条件的运行日志检索页。
-
-## `berth.json`、Compose 与可移植导出 {#berth-json}
-
-代码仓库可在 `berth.json` 中声明服务 OTel 配置，Docker Compose 导入也支持在服务下使用 `x-berth-otel` 扩展字段（同样会随 [org export](/docs/commands/org-export) 与 [org import](/docs/commands/org-import) 保留）：
-
-```json
-{
-  "otel": {
-    "mode": "on",
-    "service_name": "checkout",
-    "protocol": "http/protobuf",
-    "traces_sampler_ratio": 0.5,
-    "slow_threshold_ms": 300,
-    "store_normal_ratio": 0.2,
-    "signals": ["traces", "metrics", "logs"],
-    "include_previews": false,
-    "edge_tracing": false
-  }
-}
-```
-
-出于安全边界考虑，`berth.json`（及 Compose `x-berth-otel`）拒绝包含 `sampling_script`、`alert_script` 或 `error_group_script`，必须由组织所有者在 Berth 服务设置中绑定项目 `ScriptVersion` ID（`jsv_*`）。
-
-## CLI 与 MCP 命令 {#cli-mcp}
-
-所有 OTel 查询与管理路由均支持 CLI 和 MCP（MCP 不会暴露外发目标 Header 密钥，`platform` 组命令仅在本地 `berth mcp --enable-high-risk` 下可用）：
-
-```bash
-# 开启平台插件（平台管理员）
-berth platform otel-set --enabled=true --cpu-limit 1 --memory-limit-mb 128 --retention-days 90 --max-storage-mb-per-org 100
-
-# 开启项目能力并调整服务 OTel 配置
-berth capability set --project prj_example --capability otel --enabled=true
-berth service update --service svc_example --otel-mode on --otel-slow-ms 300 --otel-edge-tracing=true
-
-# 查询 RED 指标、链路、服务拓扑和生效的 OTEL_* 环境变量预览
-berth otel overview --project prj_example
-berth otel service-map --project prj_example --range 1h
-berth otel red --service svc_example --range 1h
-berth otel traces --service svc_example --status error --range 24h
-berth otel trace --trace 0123456789abcdef0123456789abcdef
-berth otel env-preview --service svc_example
-
-# 查询与处理聚类后的错误问题
-berth otel errors --service svc_example --status open
-berth otel error --issue err_example
-berth otel error-update --issue err_example --status resolved
-
-# 管理组织 OTel 外发目标
-berth otel-destinations list
-berth otel-destinations test --destination otd_example
-```
-
-详见命令页：[platform otel](/docs/commands/platform-otel)、[otel overview](/docs/commands/otel-overview)、[otel service-map](/docs/commands/otel-service-map)、[otel red](/docs/commands/otel-red)、[otel traces](/docs/commands/otel-traces)、[otel trace](/docs/commands/otel-trace)、[otel errors](/docs/commands/otel-errors)、[otel error](/docs/commands/otel-error)、[otel error-update](/docs/commands/otel-error-update)、[otel env-preview](/docs/commands/otel-env-preview) 和 [otel-destinations list](/docs/commands/otel-destinations-list)。
+每个容器每秒最多 50 次请求、2 MB 数据；每个组织在一台服务器上最多 200 次、8 MB。单次请求解压后最大 1 MB。超出会返回 `429` 或 `413`。

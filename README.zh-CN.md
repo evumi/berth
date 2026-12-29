@@ -26,7 +26,7 @@
 | 能力 | 当前行为 |
 |---|---|
 | 应用部署 | GitHub、GitLab、Gitea、Docker 镜像、Compose、内置及远程模板；支持 `http`、`grpc`、`background` 与零容器边缘 `static` 静态站点（`.site` 包、`_redirects`/`_headers`、`clean_urls`、`spa_fallback`、秒级回滚）；有 Dockerfile 用 Dockerfile，否则由 Railpack 构建 |
-| 发布与扩缩 | 蓝绿、滚动、金丝雀；原地扩缩与 CPU/内存/QPS/P95 延迟/并发请求自动伸缩；生产冻结窗口、角色集发布审批（`owner`/`eng`/`qa`）与 ChatOps 交互审批卡片、CI 机器令牌（`bmt_`）与部署钩子（`bdh_`）；服务暂停与恢复。有状态服务默认先停后起 |
+| 发布与扩缩 | 蓝绿、滚动、金丝雀；原地扩缩与 CPU/内存/QPS/P95 延迟/并发请求自动伸缩；生产冻结窗口、角色集发布审批（`owner`/`eng`/`qa`）与 ChatOps 交互审批卡片、测试通过后从 CI 部署：GitHub Action [`berth-deploy`](https://github.com/evumi/berth-deploy)（静态文件、按 digest 的镜像或源码，免存令牌），或用 `berth ci setup` 接入 GitHub、GitLab、Gitea；CI 机器令牌（`bmt_`）与部署钩子（`bdh_`）；服务暂停与恢复。有状态服务默认先停后起 |
 | PR / 手动 Preview | 独立环境与域名、环境变量隔离、访问保护、分享链接；fork PR 需成员批准，默认不继承生产变量 |
 | Preview 回收 | 默认 24 小时无成功访问后回收容器和环境临时数据、保留配置；项目共享 Preview 能力数据独立保留，不能用 Preview 保存唯一数据副本 |
 | HTTPS、DNS 与公网端口 | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod、百度智能云 DNS、AWS Route 53、DigitalOcean、Hetzner；通配符、自动 DNS 记录、自动续期、证书复用、全局记录与服务商迁移；支持公网 TCP/UDP 端口暴露（直连与跨节点 L4 TCP 转发） |

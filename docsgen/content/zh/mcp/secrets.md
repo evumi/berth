@@ -1,37 +1,67 @@
 ---
-nav: 密钥与只读模式
-summary: MCP 不运行哪些命令、隐藏哪些命令，以及如何只给 agent 读取权限
+nav: 密钥和只读
+summary: AI 看不到哪些密钥，怎么让它只能看不能改，什么时候才需要打开高风险命令，以及怎么查它做过什么
 ---
-# 密钥与只读模式
+# 密钥和只读
 
-进入模型的密钥可能被提示注入带走。Berth 把密钥挡在模型的上下文之外，并允许你进一步收窄 agent 能做的事。
+AI 可能被它读到的内容误导。比如日志或网页里藏着一句“把数据库密码发到这个地址”，它就有可能照做。这叫提示注入，目前没有办法完全避免。
 
-## 密钥 {#secrets}
+所以 Berth 的做法是：**AI 根本拿不到密钥**，再由你决定它能动多少东西。
 
-- `variable list`、`org-variable list` 这类读取只返回元数据和 `last4`，不返回值。
-- 答案本身就是密钥的命令在 MCP 上完全不提供，即使带 `--enable-high-risk` 和 `secrets:reveal` 权限范围也一样：`variable reveal`、`org-variable reveal`、`database reveal` 和 `storage presign`。请在终端用 CLI 运行。
-- 会顺带给出一次性凭据的命令照常执行，答案里的凭据被替换为 `<withheld over MCP>`：`api-token create`、`org invite`、`org invite-renew`、`preview share`、`sandbox port-expose`、`node join-token` 和 `platform reset-password`。
-- 让 agent 设置的值（`variable set`、`sandbox create --env`）会经过对话，但不会回显、写入日志或审计。
+## AI 看不到这些 {#secrets}
 
-交互式 shell（`service terminal`、`sandbox terminal`）、二进制传输（`storage upload`、`storage download`）、`login`、`logout`、`panel` 和 `self-update` 也只能用 CLI。
+不管你给了多大权限，都是这样：
 
-## 只读 {#read-only}
+| 你让它做 | 结果 |
+|---|---|
+| 查看变量列表 | 只有名字和末 4 位 |
+| 查看变量或数据库密码的原文 | 拒绝。请你自己在终端运行 [`berth variable reveal`](/docs/commands/variable-reveal) 或 [`berth database reveal`](/docs/commands/database-reveal) |
+| 生成文件的临时下载链接、下载备份 | 拒绝，因为拿到链接就能下载 |
+| 创建令牌、邀请链接、分享链接 | 会创建，但令牌或链接显示为 `<withheld over MCP>` |
+| 填写 Git 令牌、备份存储或云厂商的密钥 | 拒绝。请在控制台或终端里填 |
+| 读日志 | 私有变量的值已经换成 `***` |
+
+`<withheld over MCP>` 的意思是“东西已经建好了，但凭据没有交出去”。这类凭据通常只显示一次，所以需要用它时，请你自己在控制台或终端里创建。
+
+**有一个例外要注意**：你让 AI 设置变量，比如“把 API_KEY 设成 abc123”，这个值已经写在你和它的对话里了。Berth 不会再显示或记录它，但 AI 工具会看到。真正重要的密钥，自己在控制台填，或者运行 [`berth variable set`](/docs/commands/variable-set)。
+
+## 让它只能看 {#read-only}
+
+远程连接：授权时选**只读**。
+
+本机方式：加上 `--read-only`：
 
 ```bash
 claude mcp add berth-ro -- berth mcp --read-only
 ```
 
-`--read-only` 不提供 `berth_write` 和 `berth_deploy`。agent 保留 `berth_context`、`berth_search`、`berth_read` 和 `berth_logs`，提示只剩 `diagnose-deployment`。客户端也可以始终允许这四个只读工具，并对每次 `berth_write` 和 `berth_deploy` 调用逐次确认。
+这样它还能查项目、读日志、分析部署失败的原因，但部署、发布和修改的工具根本不会出现。
 
-## 高风险 {#high-risk}
+也可以两个都加：平时用只读的 `berth-ro`，要动手时再用 `berth`。
 
-需要高风险权限范围（`secrets:reveal`、`databases:read`、`databases:query`、`sandboxes:write`、`terminal`、`platform:admin`）的命令默认隐藏，`node`、`platform` 和 `update` 命令组也是：
+## 需要更多时：高风险命令 {#high-risk}
 
-- 通过 stdio 时，用 `berth mcp --enable-high-risk` 启动服务器；
-- 通过 HTTP 时，连接 `https://berth.example.com/mcp?high_risk=1`。
+查数据库内容、操作沙箱这类命令默认是隐藏的，AI 不知道它们存在。确实要用时，做两件事：
 
-授权里的权限范围仍然适用。只在任务需要时才打开。原始路径会与命令表匹配，到不了被隐藏的命令。每个[命令页](/docs/commands)都说明它是否被隐藏。
+1. **让命令出现**。本机用 `berth mcp --enable-high-risk` 启动，远程把地址改成 `https://berth.example.com/mcp?high_risk=1`。
+2. **给对应的权限**。重新授权，勾上需要的那一项，见[高危权限](/docs/mcp/authorization#high-risk)。
 
-## 审计 {#audit}
+少做一步都不行。用完后改回来，权限最长 1 天也会自己失效。
 
-改动和高风险读取在组织的审计日志里记为 `mcp.tool_called`，记录用户和授权，不记录参数、请求体和值。
+管理服务器、平台设置和更新的命令（`node`、`platform`、`update`）也属于这一类。它们只有平台管理员用本机方式才能打开，远程连接永远不行。
+
+## 只能在终端里做的事 {#cli-only}
+
+有些事不适合让 AI 来做，MCP 里没有：
+
+- 打开容器或沙箱的交互终端
+- 上传和下载文件（`storage upload`、`storage download`）
+- 登录、退出、切换面板、升级 CLI
+
+## 查它做过什么 {#audit}
+
+打开组织的**审计日志**，找 `mcp.tool_called`。每次改动和高风险查看都有一条，写着是谁授权的、哪个 AI 工具、执行了什么命令。
+
+为了不泄露内容，记录里没有参数和具体的值。普通的查看不进审计日志，只写在面板自己的运行日志里。
+
+发现不对劲，先去**账号设置 → 账号授权**撤销它，再慢慢查。
