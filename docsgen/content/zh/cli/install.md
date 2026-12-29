@@ -54,4 +54,14 @@ berth help
 
 `berth help` 列出命令组，`berth help <group>` 列出该组的每条命令及其路由、参数和所需的 OAuth 权限范围。同样的命令在[命令参考](/docs/commands)中逐条说明。
 
+## Shell 补全 {#completion}
+
+运行对应 shell 的那一行。bash 需要写进 `~/.bashrc` 才会一直生效：
+
+```bash
+source <(berth completion bash)                                   # bash
+berth completion zsh > "${fpath[1]}/_berth"                       # zsh
+berth completion fish > ~/.config/fish/completions/berth.fish     # fish
+```
+
 下一步：[登录面板](/docs/cli/login)。

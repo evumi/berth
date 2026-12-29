@@ -20,6 +20,8 @@ It never commits or pushes. Review the file, then push it. Until you do, pushes 
 
 You choose from a list only when several services use the repository, or none does. Uploaded static sites and image services do not record a repository, so they always need that choice, or `--org` and `--service`.
 
+On GitHub, the pipeline uses the `evumi/berth-deploy` action. To write that workflow yourself or change what it does, see [GitHub Action](/docs/cli/action).
+
 ## Platforms {#platforms}
 
 | Platform | File | Sign-in |

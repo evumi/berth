@@ -12,6 +12,14 @@ Redeploy without rebuilding, reusing the live image:
 berth deploy --service svc_example --env env_example --mode redeploy
 ```
 
+Run an image that CI has already built and pushed:
+
+```bash
+berth deploy --service svc_example --env env_example --image ghcr.io/acme/web@sha256:<64 hex characters> --wait
+```
+
+The image must come from the repository the service already uses, and be named by digest, not by tag. Add `--ref` with the commit it was built from, and the panel refuses the image unless its `org.opencontainers.image.revision` label matches. Needs a panel v0.5.21 or newer.
+
 An owner releasing past the release policy:
 
 ```bash

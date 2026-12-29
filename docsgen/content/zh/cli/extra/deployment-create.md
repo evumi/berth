@@ -12,6 +12,14 @@ berth deploy --service svc_example --env env_example --ref 0123abc --wait
 berth deploy --service svc_example --env env_example --mode redeploy
 ```
 
+运行 CI 已经构建并推送的镜像：
+
+```bash
+berth deploy --service svc_example --env env_example --image ghcr.io/acme/web@sha256:<64 位十六进制> --wait
+```
+
+镜像必须来自服务已配置的那个镜像仓库，并且用 digest 指定，不能用标签。加上 `--ref` 指明构建它的提交后，镜像的 `org.opencontainers.image.revision` 标签必须与之一致，否则面板拒绝部署。需要面板 v0.5.21 或更新。
+
 所有者越过发布策略：
 
 ```bash

@@ -23,6 +23,16 @@ export BERTH_SERVICE=svc_example
 export BERTH_ENV=env_example
 ```
 
+也可以为一个目录保存默认值，在里面工作的人就都用同一套：
+
+```bash
+berth link --org org_example --service svc_example --env env_example
+berth link            # 查看当前关联
+berth link --unlink   # 解除关联
+```
+
+它写入 `.berth/project.json`，里面只有 ID，没有密钥。CLI 会从当前目录向上查找，直到仓库根目录。优先级依次是命令行参数、`BERTH_*` 变量、目录关联。会原地修改或删除内容的命令（例如 `service delete`）仍然要用参数或变量指明目标。
+
 ## 部署并跟随 {#deploy}
 
 ```bash
@@ -44,11 +54,23 @@ berth logs --service svc_example --env env_example --follow --plain
 
 `watch` 和 `logs` 为每个服务器推送事件打印一个 JSON 对象，加 `--plain` 则输出文本。
 
+## 查看服务状态 {#status}
+
+```bash
+berth status --service svc_example --env env_example
+```
+
+`status` 一次显示服务及其实例、最近的部署和域名。加 `--json` 输出 JSON。
+
 ## 回滚 {#rollback}
 
 ```bash
 berth deployment rollback --deployment dep_example --wait
 ```
+
+## 从 CI 部署 {#ci}
+
+想在测试通过后自动部署，运行 [`berth ci setup`](/docs/cli/ci)，或使用 [GitHub Action](/docs/cli/action)。
 
 ## 从 agent 部署 {#agent}
 

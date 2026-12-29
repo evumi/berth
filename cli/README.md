@@ -80,6 +80,8 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 
 `berth ci setup`, run in a clone of a repository, writes a GitHub, GitLab or Gitea pipeline that runs the tests and then deploys the service built from that repository. It fills in the panel and all IDs, shows a plan and asks before it changes anything (`berth ci setup --help`).
 
+`berth status` shows the instances, recent deployments and domains of the default or given service, as text or with `--json`. `berth completion bash|zsh|fish` prints a completion script (`berth completion --help`).
+
 | Group | What it covers |
 |---|---|
 | `org` | organization, quota, members, invitations, audit log, notifications, deployment `regions`, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |

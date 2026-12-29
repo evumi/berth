@@ -54,4 +54,14 @@ berth help
 
 `berth help` lists the command groups and `berth help <group>` lists every command of a group with its route, flags and the OAuth scope it needs. The same commands are documented in the [command reference](/docs/commands).
 
+## Shell completion {#completion}
+
+Run the line for your shell. For bash, add it to `~/.bashrc` to keep it:
+
+```bash
+source <(berth completion bash)                                   # bash
+berth completion zsh > "${fpath[1]}/_berth"                       # zsh
+berth completion fish > ~/.config/fish/completions/berth.fish     # fish
+```
+
 Next: [sign in to your panel](/docs/cli/login).
