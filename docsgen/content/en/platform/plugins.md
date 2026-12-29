@@ -1,59 +1,150 @@
 ---
 nav: Platform plugins
-summary: The four optional platform plugins at /o/$org/plugins, shared pluginhost signing and Linux CLONE_NEWNET/chroot/cgroup v2 isolation
+summary: What the four optional plugins do, whether you need them, where to turn them on, and what to set in your project afterwards
 ---
 # Platform plugins
 
-Platform administrators manage Berth's four optional plugins from one page: `/o/$org/plugins`. Every plugin is disabled by default so unused capabilities add zero background binaries, processes, or idle memory.
+Berth has four plugins. All are off by default and use no memory until you need them. Each solves a specific problem.
 
-## The four plugins {#catalog}
+| You want to | Turn on | Runs on |
+|---|---|---|
+| Stop attacks such as scanning and injection | [Firewall](#waf) | Ingress servers |
+| Decide with a few lines of code how requests and deployments are handled | [JavaScript extensions](#moe) | Ingress servers |
+| Send visitors to the copy of a service nearest to them | [Geographic routing](#geo) | Ingress servers |
+| See where a request is slow or fails | [OpenTelemetry](#otel) | Worker and ingress servers |
 
-| Plugin | URL query | Binary / module | Target nodes | Purpose |
-|---|---|---|---|---|
-| **Firewall (WAF)** | `?plugin=waf` | `berth-waf` (Coraza v3.8.1 + OWASP CRS v4.25.0) | Ingress | HTTP request inspection (phases 1–2), optional response phase 3, rate limits, IP rules, per-project exclusions and event logs |
-| **JavaScript extensions** | `?plugin=scripts` | `berth-moe` (MoeJS v0.1.0) | Ingress | Synchronous sandboxed JS hooks (`request`, `deploy`, `webhook`, `notification`, and low-frequency OTel hooks) |
-| **Geographic routing** | `?plugin=geo` | `geoplugin` (DB-IP country lite `.mmdb` mmap in Edge) | Ingress | Country lookup (`X-Berth-Client-Country`) and post-ingress region preference for opted-in public stateless HTTP services |
-| **OpenTelemetry** | `?plugin=otel` | `berth-otel` (OTLP engine) | Worker and ingress | Bridge OTLP ingestion, redaction, 1m RED histograms, smart trace retention, per-org SQLite storage, and optional OTLP export |
+## How to turn one on {#enable}
 
-## Signed distribution and shared isolation (`pluginhost`) {#isolation}
+There are two steps, and nothing happens until you have done both:
 
-The three executable plugins (`berth-waf`, `berth-moe`, and `berth-otel`) are shipped as separate official Linux `amd64` / `arm64` release artifacts — none of their engines are linked into `berth-panel` or `berth-agent`. Shared panel and agent infrastructure (`internal/panel/pluginhost` and `internal/agent/pluginhost`) enforces the same supply-chain and runtime boundary across them:
+1. **A platform administrator turns on the plugin.** Open **Plugins** in the sidebar, choose one, switch it on and save.
+2. **Enable it in a project or service.** Turning a plugin on only makes it available. It does not change any existing website. The sections below say where to enable each one.
 
-1. **Signed release staging**: when enabled, `berth-panel` downloads `SHA256SUMS` and `SHA256SUMS.minisig` for the matching release tag, verifies the minisign signature against the pinned release public key, checks the binary's SHA-256 (max `64 MiB`), caches it under `<DataDir>/plugins/<name>/<version>/berth-<name>-linux-<arch>`, and serves it at `/downloads/plugins/<version>/berth-waf-linux-<arch>` for `berth-waf` and `/downloads/<name>/<version>/<binary>` for `berth-moe` and `berth-otel` with `Cache-Control: public, max-age=31536000, immutable`.
-2. **Agent verification**: root Linux agents verify the version matches the running agent, download with redirects and cookies disabled, check SHA-256 atomically, and install the executable `0555`. When disabled, supervision loops sleep with no idle timers.
-3. **Linux sandbox**: each binary plugin runs as an unprivileged child process (`UID/GID 65534`, empty supplementary groups) inside a minimal `chroot` with:
-   - `CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWNS` (zero network interfaces, private PID/IPC/mount namespaces)
-   - `Pdeathsig: SIGKILL` (exits immediately if the agent exits)
-   - `cgroup v2` containment under `/sys/fs/cgroup/berth-<name>` (`pids.max = 64`, `memory.max` from configured MiB limit) plus `GOMAXPROCS`, `GOMEMLIMIT`, and RSS supervision
-   - Private `0600` Unix domain socket inherited as `--listen-fd 3` (and for `berth-otel`, a second pre-connected Unix socket `--egress-fd 4` to `berth-agent`'s outbound relay so credentials never enter the sandbox)
+```diagram:sequence
+title: What happens when you turn on a plugin
+actors: Platform admin | Berth panel | Ingress server | Project member
+Platform admin -> Berth panel: Switch the plugin on
+Berth panel -> Berth panel: Download, check the signature
+Berth panel -> Ingress server: Ask it to install
+Ingress server -> Ingress server: Check again and start
+Ingress server --> Berth panel: Running
+Project member -> Berth panel: Enable it in a project
+Berth panel -> Ingress server: Send the project's settings
+note: Turning a plugin off stops it, and your settings are kept
+```
 
-## Firewall: Coraza WAF (`berth-waf`) {#waf}
+The first time takes a moment to download. The plugin page lists the state of every server. Once they all show "Running" or "Enabled" you are set.
 
-- Runs Coraza + OWASP CRS on ingress nodes; Edge sends request phases 1–2 (and optional response status/header phase 3) over the private Unix socket and replays the buffered request body (default `128 KiB` prefix) to the upstream app.
-- Default visitor IP handling detects direct and verified Cloudflare traffic automatically; custom reverse proxies can be configured with explicit headers and trusted CIDRs.
-- Each project controls production and preview policies independently (`enabled`, `mode` log/block, `paranoia`, `fail_mode`, `response_headers`, and CRS rule exclusions).
-- CLI: [platform waf](/docs/commands/platform-waf), [platform waf-set](/docs/commands/platform-waf-set), [platform waf-reinstall](/docs/commands/platform-waf-reinstall), [waf get](/docs/commands/waf-get), [waf set](/docs/commands/waf-set), [waf events](/docs/commands/waf-events).
+## Firewall: stop attacks {#waf}
 
-## JavaScript extensions: MoeJS (`berth-moe`) {#moe}
+It checks each request before your program sees it and recognizes common attacks such as SQL injection, cross-site scripting and scanners. The rules come from the widely used OWASP rule set, so you do not have to write them.
 
-- Executes immutable, versioned JS scripts exporting `default function(input)` with no host I/O, network, timers, `eval`, or `Function` constructor. Source is capped at `64 KiB`, input `128 KiB`, output `32 KiB`, approximate VM memory `16 MiB`, and execution `250 ms` (`50 ms` for edge request rules).
-- Supports five hook families:
-  - **Request rules** (`request`, per project): run after preview gate and WAF to `allow`, `log`, `block` (403), `redirect` (root-relative), or `respond` (4xx/5xx plain text).
-  - **Deployment admission** (`deploy`, per project): allow or deny deploys before image resolution or builds.
-  - **Inbound webhook converters** (`webhook`, per project): transform signed `POST /script-webhooks/{org}/{webhook}` payloads into `{event: "deploy", ref, commit}` or `{event: "ignore"}`.
-  - **Notification templates** (`notification`, per org): customize plain-text titles and messages across notification channels, falling back to built-in text on error.
-  - **Low-frequency OTel hooks** (`otel_sampling`, `otel_alert`, `otel_error_group`, per service): dynamic sampling overrides, alert enrichment/suppression, and custom error grouping without touching the per-span hot path.
-- CLI: [platform moe](/docs/commands/platform-moe), [platform moe-set](/docs/commands/platform-moe-set), [script list](/docs/commands/script-list), [script create](/docs/commands/script-create), [script bind](/docs/commands/script-bind), [script test](/docs/commands/script-test).
+**Enable it in a project**: project settings → **Previews & access** → **Firewall**. Production and previews are set separately.
 
-## Geographic routing: GeoIP (`geoplugin`) {#geo}
+**Do it in this order so that real users are not blocked by mistake:**
 
-- Unlike the three binary plugins, `geoplugin` is a data-backed module inside ingress Edge with no separate process or IPC hop.
-- Agents download the monthly `dbip-country-lite-YYYY-MM.mmdb.gz` database (checksum-verified against the pinned release baseline, refreshed every `24 h`) and share one read-only memory-mapped lookup table across all opted-in services.
-- Populates `X-Berth-Client-Country` (when not already provided by a verified Cloudflare peer) and selects preferred backend regions after a request reaches ingress.
-- CLI: [platform geo](/docs/commands/platform-geo), [platform geo-set](/docs/commands/platform-geo-set), [service geo](/docs/commands/service-geo), [service geo-set](/docs/commands/service-geo-set).
+1. Start with **Record only**, which is the default. It blocks nothing and notes what it would have blocked.
+2. Use your site normally for a few days, then look under **Events** for normal requests that were recorded.
+3. If there are any, allow that rule under **Rule exclusions**. If the site is an API for a mobile app or a separate front end, you usually also need to allow PUT/PATCH/DELETE and common API bodies, or those requests look suspicious.
+4. When there are no false alarms, switch to **Block**. Blocked visitors see a 403 page.
 
-## OpenTelemetry (`berth-otel`) {#otel}
+You can also:
 
-- Runs on worker and ingress nodes with dual Unix sockets (`--listen-fd 3` + `--egress-fd 4`) to ingest bridge OTLP traffic, redact secrets, aggregate 1-minute RED histograms, retain error/slow/sampled traces, and optionally forward to external OTLP endpoints or in-Berth OTel services.
-- Full architecture, 4-tier UI workflow, per-org SQLite storage, and SDK setup are covered in the [OpenTelemetry (OTel) guide](/docs/platform/otel).
-- CLI: [platform otel](/docs/commands/platform-otel), [platform otel-set](/docs/commands/platform-otel-set).
+- **Write your own rules.** Block by path, method, source IP, country or User-Agent, or limit how often each IP may call. Starting from a preset is quickest.
+- **Use attack mode.** Turn it on while bots are flooding your site. A visitor's browser solves a small puzzle before it gets in, which people barely notice. Anything that is not a browser, such as an app's API calls or a webhook, is stopped with 429, so add those paths to the bypass list. Attack mode does not need the firewall plugin.
+
+**Good to know:**
+
+- The firewall checks requests, not the content of the pages you return.
+- It checks the first 128 KB of a request body by default. Larger requests are not refused for their size.
+- If the plugin itself fails, requests are let through by default so your site stays up. If security matters more, change this to reject (503).
+- Behind Cloudflare, the visitor's real IP is recognized automatically. For another proxy, enter its address ranges in the plugin's settings.
+- Events are kept for 7 days by default and never contain the content of a request.
+
+Command line: [waf get](/docs/commands/waf-get), [waf set](/docs/commands/waf-set), [waf events](/docs/commands/waf-events). The platform switch is [platform waf-set](/docs/commands/platform-waf-set).
+
+## JavaScript extensions: write your own rules {#moe}
+
+Some needs are too small to change and redeploy a program for. Write a few lines of JavaScript instead, and Berth runs them at the right moment.
+
+| Type | When it runs | What it can do | Where to write it |
+|---|---|---|---|
+| Request rule | Before each request reaches your program | Allow, block, redirect, or answer with text | Project settings → Extensions |
+| Deployment policy | Before each deployment starts | Allow or refuse the deployment | Project settings → Extensions |
+| Webhook converter | When another system sends a notification | Turn its format into "deploy" or "ignore" | Project settings → Extensions |
+| Notification template | Before each notification is sent | Rewrite the title and text | The organization's notification settings |
+
+For example, to redirect an old address to a new one:
+
+```js
+export default function (input) {
+  if (input.path === '/old-pricing') {
+    return { action: 'redirect', location: '/pricing', status: 301 }
+  }
+  return { action: 'allow' }
+}
+```
+
+**How to work with it**: the editor has ready-made examples. Change one, select **Run test** to see the result, **Save as new version**, then **Activate**. Saved versions are kept, so you can switch back at any time.
+
+**Limits**:
+
+- A script cannot reach the network or read files, and does not see cookies, headers or request bodies.
+- A request rule may run for 50 milliseconds, other types for 250. The code may be up to 64 KB.
+- If a request rule fails, the request is let through by default. You can choose to refuse it instead.
+- If a notification template fails, the built-in text is used, so no notification is lost.
+
+OpenTelemetry has three script types of its own. See [scripts and alerts for OTel](/docs/platform/otel#hooks-alerts).
+
+Command line: [script create](/docs/commands/script-create), [script test](/docs/commands/script-test), [script bind](/docs/commands/script-bind).
+
+## Geographic routing: use the nearest copy {#geo}
+
+When a service has copies in several places, such as Hong Kong and the western United States, this sends visitors from Hong Kong to the Hong Kong copy first.
+
+**Setting it up:**
+
+1. On the **Nodes** page, give each server a region such as `hk` or `us-west`, based on where the machine really is.
+2. Under **Plugins → Geographic routing**, turn it on and write the rules: visitors from which country prefer which regions. Countries use two-letter codes such as `CN` and `US`.
+3. In the service, open **Settings → Networking** and turn on regional preference for production or previews.
+
+If no healthy copy is available in the preferred region, the default server or a copy elsewhere is used, so the site still opens.
+
+**What it does not do:**
+
+- It does not add copies in other places. Add them in the service's settings.
+- It does not decide which ingress server a visitor reaches first. Your DNS does.
+- It is not available for services with a data disk, databases and services that are not public, because their data lives in one place.
+
+Once it is on, your program can also read the visitor's country from the `X-Berth-Client-Country` header. For the city, turn on city-level location headers, and the ingress servers download about 130 MB more data. IP locations are approximate, so do not rely on them where accuracy is required.
+
+Command line: [platform geo-set](/docs/commands/platform-geo-set), [service geo-set](/docs/commands/service-geo-set).
+
+## OpenTelemetry: see where a request is slow {#otel}
+
+Logs tell you what happened. This tells you where the time went. It draws a timeline of the services a request passed through, the database queries it made, and which step was slowest.
+
+**Enable it in a project**: project settings → **Capabilities**, and turn on OpenTelemetry. Then add an OpenTelemetry SDK to your program. Berth fills in the address and key.
+
+The [OpenTelemetry guide](/docs/platform/otel) covers the rest.
+
+## Do plugins affect security or speed? {#isolation}
+
+- **Nothing while they are off.** No download, no process, no memory.
+- **A failing plugin does not take your site down.** The firewall, JavaScript extensions and OpenTelemetry are separate programs with a memory limit, and restart by themselves after a crash. Geographic routing is only a lookup file inside the ingress.
+- **Plugins cannot reach the network.** Those three programs run isolated, with no network and no administrator rights.
+- **Only official releases are installed.** The panel and the server each check a signature or checksum, and install nothing that does not match.
+
+### Technical details of the isolation
+
+Plugins run as UID/GID `65534` in a minimal `chroot` with their own network, process, IPC and mount namespaces. cgroup v2 limits their resources: 64 processes, and the memory set for the plugin. They talk to `berth-agent` only through a private Unix socket and stop with it. The panel checks the minisign signature of the release files with a built-in public key, the server then checks the SHA-256, and the plugin's version must equal the agent's.
+
+## If a plugin does not install {#troubleshooting}
+
+| What you see | What to do |
+|---|---|
+| It stays on "Pending" or "Installing" | The server is downloading. Check that it can reach the panel, and that the panel can reach the internet |
+| It says the agent must be upgraded | Upgrade that server to the panel's version on the **Updates** page |
+| The firewall shows "Failed" | Retry the installation from the plugin's settings |
+| The project says the platform has not turned it on | Ask a platform administrator to turn it on under **Plugins** |
+| All plugins are fine but your site is unchanged | The second step is probably missing: enable it in the project or service |

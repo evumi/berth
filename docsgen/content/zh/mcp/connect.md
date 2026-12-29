@@ -1,54 +1,51 @@
 ---
 nav: 连接 MCP
-summary: Streamable HTTP 和 stdio、客户端配置、工具、提示、资源与审计
+summary: 让 Claude、Cursor、Codex 这些 AI 工具帮你查看和操作 Berth：怎么连接、连好后能做什么、连不上怎么办
 ---
 # 连接 MCP
 
-Berth 是一个 MCP 服务器。agent 在连接者本人的权限内查看和操作它。
+MCP 是 AI 工具连接外部系统的通用方式。连上 Berth 后，你可以直接对 AI 说“部署一下 web 服务”或“看看刚才为什么部署失败”，它会替你去做。
 
-## 两种接入方式 {#transports}
+AI 用的是你的身份，但权限由你决定：只能访问你勾选的组织，做你允许的事，随时可以撤销。
 
-| 方式 | 地址 | 登录 | 适用场景 |
-|---|---|---|---|
-| Streamable HTTP | `https://berth.example.com/mcp` | 浏览器里 OAuth 2.1 授权，或 `berth login` 的令牌 | agent 在别处运行，或不想安装 CLI。 |
-| stdio | `berth mcp` | 沿用 `berth login` 的凭据 | agent 在本机运行。 |
+```diagram:sequence
+title: 从连接到干活
+actors: 你 | AI 工具 | Berth 面板
+你 -> AI 工具: 填入 Berth 的 MCP 地址
+AI 工具 -> Berth 面板: 请求连接
+Berth 面板 -> 你: 打开授权页
+你 -> Berth 面板: 选择组织和权限，点“授权”
+Berth 面板 --> AI 工具: 连接成功
+你 -> AI 工具: “看看 web 为什么部署失败”
+AI 工具 -> Berth 面板: 读取部署和日志
+AI 工具 --> 你: 告诉你原因
+note: 授权只需要做一次，之后 AI 工具会自动续期
+```
 
-两种方式提供同样的工具、资源和提示。每次调用都是用调用者自己的令牌发出的普通 `/api/v1` 请求，所以角色、权限范围、组织绑定（其他组织的 ID 是“不存在”）、限流和审计记录都与 CLI 和网页界面一致。
+## 连接你的 AI 工具 {#clients}
 
-## 连接客户端 {#clients}
+把下面的 `berth.example.com` 换成你的面板域名。也可以打开控制台的**账号设置 → 账号授权 → 连接 AI agent**，那里的配置已经填好了你的地址。
 
-:::tabs 选择客户端
+:::tabs 选择你用的工具
 ### Claude Code
 
-终端：
+在终端运行：
 
 ```bash
 claude mcp add --transport http berth https://berth.example.com/mcp
-
-# 本机，已 berth login
-claude mcp add berth -- berth mcp
-
-# 只读
-claude mcp add berth-ro -- berth mcp --read-only
 ```
+
+然后在 Claude Code 里输入 `/mcp`，选择 `berth` 完成授权。
 
 ### Claude Desktop
 
-远程：设置，Connectors，添加自定义连接器。名称填 `Berth`，URL 填 `https://berth.example.com/mcp`。Claude Desktop 会打开面板的同意页。
-
-本地，写在 `claude_desktop_config.json`（macOS：`~/Library/Application Support/Claude/`，Windows：`%APPDATA%\Claude\`）：
-
-```json
-{
-  "mcpServers": {
-    "berth": { "command": "berth", "args": ["mcp"] }
-  }
-}
-```
+1. 打开**设置 → Connectors**，添加自定义连接器。
+2. 名称填 `Berth`，URL 填 `https://berth.example.com/mcp`。
+3. 浏览器会打开授权页，确认即可。
 
 ### Cursor
 
-`~/.cursor/mcp.json`（所有项目）或 `.cursor/mcp.json`（单个项目）：
+写进 `~/.cursor/mcp.json`（所有项目都能用）或项目里的 `.cursor/mcp.json`（只给这个项目用）：
 
 ```json
 {
@@ -58,11 +55,9 @@ claude mcp add berth-ro -- berth mcp --read-only
 }
 ```
 
-本地服务器用 `{"mcpServers": {"berth": {"command": "berth", "args": ["mcp"]}}}`。
-
 ### VS Code
 
-工作区里的 `.vscode/mcp.json`（GitHub Copilot 的 agent 模式），或在命令面板运行 MCP: Add Server：
+写进项目里的 `.vscode/mcp.json`，或者在命令面板运行 **MCP: Add Server**：
 
 ```json
 {
@@ -72,93 +67,155 @@ claude mcp add berth-ro -- berth mcp --read-only
 }
 ```
 
-本地服务器用 `{"servers": {"berth": {"type": "stdio", "command": "berth", "args": ["mcp"]}}}`。
-
 ### Codex
 
-`~/.codex/config.toml`，然后运行 `codex mcp login berth`：
+写进 `~/.codex/config.toml`：
 
 ```toml
 [mcp_servers.berth]
 url = "https://berth.example.com/mcp"
 ```
+
+再运行下面的命令，在浏览器里授权：
+
+```bash
+codex mcp login berth
+```
 :::
 
-任何支持 Streamable HTTP 和 MCP 授权规范的客户端都一样。不支持 OAuth 的客户端可以发送 `Authorization: Bearer <token>`，令牌来自 `berth login`，有效期一小时，`berth mcp` 会自动刷新。
+其他支持 MCP 的工具也一样，填这个地址就行。
 
-## 授权 {#auth}
+## 在授权页上选什么 {#auth}
 
-1. 未认证的请求得到 `401`，响应头指向受保护资源的元数据。
-2. 元数据给出面板的授权服务器 `/oauth`：PKCE `S256`，仅公开客户端。
-3. 客户端用元数据文档 URL 标识自己，或动态注册，然后走授权码加 PKCE。
-4. 在同意页选择组织和权限范围。高风险权限需要密码，最长一天；`terminal` 和 `platform:admin` 不授予第三方客户端。
-5. 得到的令牌只绑定 `/mcp`，`/api/v1` 不接受。
+第一次连接时，浏览器会打开 Berth 的授权页：
 
-能做的事 = 你的角色 ∩ 授权的权限范围 ∩ 授权的组织。详见[授权与权限范围](/docs/mcp/authorization)。
+1. **看清是谁在请求**。只有你自己刚刚在 AI 工具里点了连接，才继续。
+2. **选组织**。没勾选的组织，AI 完全看不到。
+3. **选权限**。“默认”可以查看、部署、改服务和变量；只想让它看，就选“只读”。
+4. 点**授权**，回到 AI 工具。
 
-## 七个工具 {#tools}
+每项权限是什么意思，见[授权和权限](/docs/mcp/authorization)。
 
-服务器不是每条路由一个工具，而是在 CLI 的命令表之上提供七个工具。新的 CLI 命令不需要新工具就能用于 MCP，工具列表也保持很短。
+## 连好后试试这些话 {#try}
 
-| 工具 | 类型 | 说明 |
+- “Berth 里有哪些项目和服务？”
+- “部署 web 服务，等它上线后告诉我网址。”
+- “刚才的部署为什么失败？先别改东西。”
+- “看看 api 最近的错误日志。”
+- “把这个文件夹发布成网站。”见[发布静态网站](/docs/apps/static-sites#ai-publish)。
+- “把 web 回滚到上一个版本。”
+
+AI 工具通常会在改动前问你一次。涉及生产环境时，看清楚再同意。
+
+## 不走网络，用本机的 berth 命令 {#transports}
+
+上面的方式直接连面板，不用安装任何东西，适合大多数人。如果你已经[装好并登录了 Berth CLI](/docs/cli/install)，也可以让 AI 工具在本机启动 `berth mcp`，它直接用你在命令行里的登录，不再单独授权。
+
+| | 远程（推荐） | 本机 |
 |---|---|---|
-| `berth_context` | 只读 | 你的用户、已授权的组织和权限范围、默认值、服务器模式 |
-| `berth_search` | 只读 | 查找命令及其参数、权限范围、所属工具，以及各自的 `destructive` 和 `idempotent` 提示 |
-| `berth_read` | 只读 | 执行一条只读命令，或在 `calls` 里一次最多 10 条 |
-| `berth_logs` | 只读 | 最近的运行日志（`tail` 最多 2000）或一次部署的构建日志，不持续跟随 |
-| `berth_write` | 会改动 | 执行一条有改动的命令，客户端应逐次确认 |
-| `berth_deploy` | 会改动 | 部署，或用 `rollback_of` 回滚，并跟到结束 |
-| `berth_publish_static` | 会改动 | 创建、整包替换或增量修补静态站点并跟到上线（详见[发布静态网站](/docs/apps/static-sites#ai-publish)） |
+| 怎么连 | `https://berth.example.com/mcp` | 运行 `berth mcp` |
+| 要装 CLI 吗 | 不用 | 要，并先运行 `berth login` |
+| 权限从哪来 | 在授权页单独选 | 和 `berth login` 的一样 |
+| 适合 | Claude Desktop、云端的 AI、大多数情况 | 已经在用命令行，或想用 `berth link` 关联好的服务 |
 
-所有工具的 `openWorldHint` 都是 `false`：它们只访问 Berth 面板。每个[命令页](/docs/commands)都说明由哪个工具执行。
+:::tabs 本机方式的配置
+### Claude Code
 
-## 密钥 {#secrets}
+```bash
+claude mcp add berth -- berth mcp
+```
 
-- `variable list`、`org-variable list` 和其他读取只返回元数据和 `last4`，不返回值。
-- 答案本身就是密钥的命令（`variable reveal`、`org-variable reveal`、`database reveal`、`storage presign`）在 MCP 上完全不提供，请在终端用 CLI。
-- 会顺带给出一次性凭据的命令照常执行，答案里的凭据被替换为 `<withheld over MCP>`。
-- 让 agent 设置的值（`variable set`）会经过对话，但不会回显、写入日志或审计。
+### Claude Desktop 和 Cursor
 
-见[密钥与只读模式](/docs/mcp/secrets)。
+Claude Desktop 写进 `claude_desktop_config.json`，macOS 上在 `~/Library/Application Support/Claude/`，Windows 上在 `%APPDATA%\Claude\`。Cursor 写进 `~/.cursor/mcp.json`。
 
-## 只读与高风险 {#modes}
+```json
+{
+  "mcpServers": {
+    "berth": { "command": "berth", "args": ["mcp"] }
+  }
+}
+```
 
-| 选项 | 效果 |
-|---|---|
-| `berth mcp --read-only` | 不提供 `berth_write`、`berth_deploy` 和 `berth_publish_static`，提示只剩 `diagnose-deployment`。 |
-| `berth mcp --enable-high-risk` | 显示高风险命令：`database query`、`database browse`、`kv`、队列消息、存储对象，以及隔离沙箱写入与执行命令（`sandbox create`、`sandbox exec`、`sandbox file-*`、`sandbox port-*`、`sandbox kill`）。授权里仍需包含对应的权限范围（如 `sandboxes:write`）。详见[隔离沙箱 MCP 指南](/docs/apps/sandboxes#mcp)。 |
-| `/mcp?high_risk=1` | 远程方式下的同一个开关。 |
+### VS Code
 
-## 提示 {#prompts}
+```json
+{
+  "servers": {
+    "berth": { "type": "stdio", "command": "berth", "args": ["mcp"] }
+  }
+}
+```
+:::
 
-| 提示 | 参数 | 说明 |
+## 只让它看，或者放开更多 {#modes}
+
+| 你想要 | 本机 | 远程 |
 |---|---|---|
-| `deploy-service` | `org`, `service`, `env?` | 部署并跟随，失败时解释原因 |
-| `deploy-repo` | `org`, `project`, `repo_url`, `branch?`, `name?` | 从 Git 创建服务（需要时创建数据库），设置变量并部署 |
-| `publish-static-site` | `org`, `project?`, `service?`, `name?` | 检查线上快照、发布静态站点或 Artifact、跟随日志并返回上线 URL |
-| `remix-artifact` | `org`, `service`, `project?`, `deployment?`, `name?` | 基于已有静态站点创建副本或增量修补并确认上线 URL |
-| `diagnose-deployment` | `org`, `deployment` | 读取部署、日志和服务保存的日志，解释原因，不做改动 |
+| 只能看，不能改 | `berth mcp --read-only` | 授权时选“只读” |
+| 能查数据库内容、操作沙箱等 | `berth mcp --enable-high-risk` | 地址改成 `https://berth.example.com/mcp?high_risk=1` |
 
-## 资源 {#resources}
+第二行这类操作风险高，AI 默认看不到。打开之后，授权里还要有对应的权限才能用。见[密钥和只读](/docs/mcp/secrets)。
 
-| URI | 内容 |
+## 连不上或用不了 {#troubleshooting}
+
+| 现象 | 怎么办 |
 |---|---|
-| `berth://context` | 同 `berth_context` |
-| `berth://orgs/{org}/projects` | 项目 |
+| 授权页没有弹出来 | 在 AI 工具的 MCP 列表里点重新连接。Codex 要运行 `codex mcp login berth` |
+| 提示缺少某个权限（scope） | 重新连接，在授权页勾上这一项 |
+| 说命令被隐藏，或是高风险 | 按上一节打开高风险命令 |
+| 说找不到某个组织或服务 | 授权时没有勾选那个组织，或者你在那里没有权限 |
+| 说答案是密钥，不能执行 | 这是有意的。请在终端里用 `berth` 命令 |
+| 返回 404，提示 MCP 已关闭 | 面板管理员用 `--mcp=false` 关掉了它 |
+| 本机方式一直提示没有登录 | 在终端运行 `berth login`，再重启 AI 工具 |
+
+工具不支持自动授权时，可以让它发送请求头 `Authorization: Bearer <令牌>`。令牌来自 `berth login`，只有 1 小时有效，所以只适合临时测试。
+
+## 参考：AI 拿到的九个工具 {#tools}
+
+平时不用关心这些。写提示词或排查问题时可以看。
+
+Berth 的命令有几百条，如果每条都做成一个工具，AI 会被淹没。所以这里只有九个，AI 先搜索，再执行。
+
+| 工具 | 会改东西吗 | 做什么 |
+|---|---|---|
+| `berth_context` | 不会 | 我是谁，能访问哪些组织，有哪些权限 |
+| `berth_search` | 不会 | 查找命令和它的参数 |
+| `berth_overview` | 不会 | 一次看完项目、服务和域名 |
+| `berth_read` | 不会 | 执行一条查看命令，一次最多 10 条 |
+| `berth_logs` | 不会 | 读最近的运行日志，或某次部署的构建日志 |
+| `berth_diagnose` | 不会 | 一次收集部署状态、构建日志、健康检查和错误日志 |
+| `berth_deploy` | 会 | 部署或回滚，并等到结束 |
+| `berth_publish_static` | 会 | 发布或更新静态网站 |
+| `berth_write` | 会 | 执行其他会改动的命令，一次一条 |
+
+前六个工具可以放心设成“始终允许”，后三个建议每次确认。每条命令由哪个工具执行，在[命令页](/docs/commands)上都有写。
+
+## 参考：现成的提示 {#prompts}
+
+有些工具可以直接选用这些提示，比如在 Claude Code 里输入 `/` 就能看到。
+
+| 提示 | 做什么 | 要填 |
+|---|---|---|
+| `deploy-service` | 部署一个服务，失败时解释原因 | `org`、`service`，可选 `env` |
+| `deploy-repo` | 从 Git 仓库创建服务并部署 | `org`、`project`、`repo_url`，可选 `branch`、`name` |
+| `publish-static-site` | 发布静态网站 | `org`，可选 `project`、`service`、`name` |
+| `remix-artifact` | 复制或修改一个已发布的页面 | `org`、`service`，可选 `project`、`deployment`、`name` |
+| `diagnose-deployment` | 找出部署失败的原因，不改任何东西 | `org`、`deployment` |
+
+## 参考：可以附加的资料 {#resources}
+
+支持 MCP 资源的工具，可以把下面的内容直接附到对话里。
+
+| 地址 | 内容 |
+|---|---|
+| `berth://context` | 当前身份和权限 |
+| `berth://orgs/{org}/projects` | 项目列表 |
 | `berth://orgs/{org}/projects/{project}/services` | 一个项目的服务 |
 | `berth://orgs/{org}/services/{service}` | 一个服务 |
-| `berth://orgs/{org}/services/{service}/deployments{?env}` | 它的部署，最新的在前 |
-| `berth://orgs/{org}/services/{service}/logs{?env}` | 最近 200 行运行日志（文本） |
-| `berth://orgs/{org}/services/{service}/metrics{?env}` | 各实例的 CPU 和内存 |
-| `berth://orgs/{org}/deployments/{deployment}` | 一次部署及其事件和实例 |
-| `berth://orgs/{org}/deployments/{deployment}/log` | 它的构建和运行日志（文本） |
-| `berth://nodes/{node}/metrics` | 节点的内存（平台管理员，本地 `berth mcp --enable-high-risk`） |
-
-读取资源等同于用同样的检查执行对应的 `berth_read` 命令。
-
-## 审计 {#audit}
-
-每次 MCP 操作都记录调用的用户和授权（`grant_id`、`client_id`），不记录参数、请求体和值。
-
-- 改动和高风险读取在组织的审计日志里记为 `mcp.tool_called`，和操作本身的审计记录并列。
-- 其他读取，包括 `resources/read`，在面板日志里留下一行 `mcp tool called`。
+| `berth://orgs/{org}/services/{service}/deployments{?env}` | 部署记录，新的在前 |
+| `berth://orgs/{org}/services/{service}/logs{?env}` | 最近 200 行日志 |
+| `berth://orgs/{org}/services/{service}/metrics{?env}` | CPU 和内存 |
+| `berth://orgs/{org}/deployments/{deployment}` | 一次部署的详情 |
+| `berth://orgs/{org}/deployments/{deployment}/log` | 这次部署的日志 |
+| `berth://nodes/{node}/metrics` | 服务器的内存。只有平台管理员能用，而且要用本机方式加 `--enable-high-risk` |

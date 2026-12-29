@@ -1,59 +1,150 @@
 ---
 nav: 平台插件
-summary: /o/$org/plugins 下的四个可选平台插件、共用 pluginhost 签名分发以及 Linux CLONE_NEWNET/chroot/cgroup v2 沙箱隔离
+summary: 四个可选插件各能做什么，该不该开，在哪里开，开完之后项目里还要设置什么
 ---
 # 平台插件
 
-平台管理员在 `/o/$org/plugins` 统一管理 Berth 的四个可选平台插件。所有插件默认关闭，未启用时不下载额外二进制、不运行后台进程，也不占用空闲内存。
+Berth 有四个插件，默认全部关闭，不用就不占内存。它们解决的是比较具体的问题，需要时再打开。
 
-## 四个平台插件 {#catalog}
+| 你想要 | 打开哪个 | 运行在 |
+|---|---|---|
+| 拦住扫描、注入这类攻击 | [防火墙](#waf) | 入口服务器 |
+| 自己写几行代码，决定请求、部署怎么处理 | [JavaScript 扩展](#moe) | 入口服务器 |
+| 让访客优先访问离得近的那份服务 | [地域路由](#geo) | 入口服务器 |
+| 看清一个请求慢在哪、错在哪 | [OpenTelemetry](#otel) | 工作和入口服务器 |
 
-| 插件 | 页面参数 | 载体 | 目标节点 | 用途 |
-|---|---|---|---|---|
-| **防火墙（WAF）** | `?plugin=waf` | `berth-waf`（Coraza v3.8.1 + OWASP CRS v4.25.0） | 入口节点 | HTTP 请求检测（Phase 1–2）、可选响应 Phase 3、速率限制、IP 规则、项目排除项与事件审计 |
-| **JavaScript 扩展** | `?plugin=scripts` | `berth-moe`（MoeJS v0.1.0） | 入口节点 | 同步沙箱 JS 钩子（`request`、`deploy`、`webhook`、`notification` 及低频 OTel 钩子） |
-| **地域路由（GeoIP）** | `?plugin=geo` | `geoplugin`（边缘进程内只读 mmap DB-IP 国家库） | 入口节点 | 国家码解析（`X-Berth-Client-Country`）与公网无状态 HTTP 服务的入口后地域优选 |
-| **OpenTelemetry** | `?plugin=otel` | `berth-otel`（OTLP 引擎） | 工作与入口节点 | 网桥 OTLP 接入、脱敏、1 分钟 RED 直方图、智能 Trace 留存、按组织 SQLite 存储与可选外发 |
+## 怎么打开 {#enable}
 
-## 签名分发与共用沙箱底座（`pluginhost`） {#isolation}
+分两步，缺一步都不会生效：
 
-三个独立可执行插件（`berth-waf`、`berth-moe`、`berth-otel`）作为单独的官方 Linux `amd64` / `arm64` 发布产物分发，其底层引擎不链接进 `berth-panel` 或 `berth-agent`。控制面与节点侧共用的插件基础设施（`internal/panel/pluginhost`、`internal/agent/pluginhost`）提供一致的供应链校验与运行时边界：
+1. **平台管理员打开插件**。在左侧点**插件**，选中其中一个，打开开关，保存。
+2. **在项目或服务里启用**。打开插件只是让大家可以用，不会改变任何现有网站。每个插件在哪里启用，见下面各节。
 
-1. **签名校验与控制面缓存**：启用插件后，`berth-panel` 拉取对应发布版本的 `SHA256SUMS` 与 `SHA256SUMS.minisig`，使用内置发布公钥校验 minisign 签名并核对 SHA-256（最大 `64 MiB`），缓存至 `<DataDir>/plugins/<name>/<version>/berth-<name>-linux-<arch>`，并通过 `/downloads/plugins/<version>/berth-waf-linux-<arch>`（`berth-waf`）或 `/downloads/<name>/<version>/<binary>`（`berth-moe`、`berth-otel`）配合 `Cache-Control: public, max-age=31536000, immutable` 分发给节点。
-2. **节点校验与零空闲开销**：root Linux agent 校验插件版本与自身一致，禁用重定向与 Cookie 下载并原子校验 SHA-256，以 `0555` 权限落盘。禁用态守护循环完全休眠，无空闲定时器。
-3. **Linux 进程沙箱**：每个可执行插件以非特权身份（UID/GID `65534`，清空附加组）运行在最小 `chroot` 中，具备：
-   - `CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWNS`（零网络接口，独立 PID/IPC/挂载命名空间）
-   - `Pdeathsig: SIGKILL`（agent 退出时子进程立即退出）
-   - `cgroup v2` 隔离 `/sys/fs/cgroup/berth-<name>`（`pids.max = 64`、按配置 MiB 写入 `memory.max`），并结合 `GOMAXPROCS`、`GOMEMLIMIT` 与 RSS 巡检
-   - 经 `--listen-fd 3` 继承的 `0600` 私有 Unix 域套接字（`berth-otel` 还通过 `--egress-fd 4` 继承一条连向 `berth-agent` 出站中继的预连接套接字，外部凭据永不进入沙箱）
+```diagram:sequence
+title: 打开一个插件后发生什么
+actors: 平台管理员 | Berth 面板 | 入口服务器 | 项目成员
+平台管理员 -> Berth 面板: 打开插件开关
+Berth 面板 -> Berth 面板: 下载插件，核对官方签名
+Berth 面板 -> 入口服务器: 通知安装
+入口服务器 -> 入口服务器: 再次核对，然后启动
+入口服务器 --> Berth 面板: 运行中
+项目成员 -> Berth 面板: 在自己的项目里启用
+Berth 面板 -> 入口服务器: 下发这个项目的设置
+note: 关闭插件会停止运行，但你的设置会保留
+```
 
-## 防火墙：Coraza WAF（`berth-waf`） {#waf}
+第一次打开需要一点时间下载。插件页会列出每台服务器的状态，都显示“运行中”或“已启用”就好了。
 
-- 在入口节点运行 Coraza + OWASP CRS；边缘代理通过私有 Unix 套接字发送请求 Phase 1–2（及可选响应状态/头 Phase 3）进行检测，再把缓冲的请求体（默认前缀 `128 KiB`）完整回放给上游应用。
-- 默认访客 IP 策略自动兼容直连与经过校验的 Cloudflare 流量；使用其他反代时可单独配置可信头与 CIDR。
-- 每个项目可独立控制生产与 Preview 策略（开关、`log`/`block` 模式、严格度、`fail_mode`、`response_headers` 与 CRS 规则排除）。
-- CLI：[platform waf](/docs/commands/platform-waf)、[platform waf-set](/docs/commands/platform-waf-set)、[platform waf-reinstall](/docs/commands/platform-waf-reinstall)、[waf get](/docs/commands/waf-get)、[waf set](/docs/commands/waf-set)、[waf events](/docs/commands/waf-events)。
+## 防火墙：拦住攻击 {#waf}
 
-## JavaScript 扩展：MoeJS（`berth-moe`） {#moe}
+它会在请求到达你的程序之前检查一遍，认出 SQL 注入、跨站脚本、扫描器这类常见攻击。规则来自业界常用的 OWASP 规则集，不用自己写。
 
-- 执行不可变版本化的 JS 脚本，导出 `default function(input)`，不提供任何宿主 I/O、网络、定时器、`eval` 或 `Function` 构造器。源码上限 `64 KiB`、输入 `128 KiB`、输出 `32 KiB`、VM 内存约 `16 MiB`、超时 `250 ms`（边缘请求规则 `50 ms`）。
-- 支持五类钩子：
-  - **请求规则**（`request`，项目级）：在预览门禁与 WAF 之后运行，可执行 `allow`、`log`、`block`（403）、根相对路径 `redirect` 或纯文本 4xx/5xx `respond`。
-  - **部署准入**（`deploy`，项目级）：在镜像解析和构建前判定是否放行部署。
-  - **入站 Webhook 转换**（`webhook`，项目级）：将签名的 `POST /script-webhooks/{org}/{webhook}` 请求转换为 `{event: "deploy", ref, commit}` 或 `{event: "ignore"}`。
-  - **通知模板**（`notification`，组织级）：自定义各通知渠道的纯文本标题与正文，失败时自动回退内置文案。
-  - **低频 OTel 钩子**（`otel_sampling`、`otel_alert`、`otel_error_group`，服务级）：动态采样覆写、告警富化/抑制与自定义错误分组，绝不进入逐 Span 热路径。
-- CLI：[platform moe](/docs/commands/platform-moe)、[platform moe-set](/docs/commands/platform-moe-set)、[script list](/docs/commands/script-list)、[script create](/docs/commands/script-create)、[script bind](/docs/commands/script-bind)、[script test](/docs/commands/script-test)。
+**在项目里启用**：项目设置 → **预览与保护** → **防火墙**。生产环境和预览环境分开设置。
 
-## 地域路由：GeoIP（`geoplugin`） {#geo}
+**建议这样用，避免误拦正常用户：**
 
-- 与三个独立二进制插件不同，`geoplugin` 是入口边缘进程内的数据模块，无额外进程与 IPC 开销。
-- 节点下载月度 `dbip-country-lite-YYYY-MM.mmdb.gz`（按发布内置校验和核验基线，每 `24 h` 检查更新），并通过一份共享只读 mmap 供所有开启地域路由的服务查询。
-- 在非 Cloudflare 校验请求时填充 `X-Berth-Client-Country`，并在请求到达入口后优先选择配置地域内的健康副本。
-- CLI：[platform geo](/docs/commands/platform-geo)、[platform geo-set](/docs/commands/platform-geo-set)、[service geo](/docs/commands/service-geo)、[service geo-set](/docs/commands/service-geo-set)。
+1. 先选**只记录**，这也是默认模式。它不拦任何请求，只记下“如果开了拦截，会拦哪些”。
+2. 正常使用几天，在**命中事件**里看有没有正常请求被记录。
+3. 有的话，在**规则排除**里放行那条规则。给手机 App 或前后端分离的网站做接口时，通常还要打开“允许 PUT/PATCH/DELETE 和常见 API 请求体”，不然 `PUT`、`DELETE` 这类请求会被当成可疑。
+4. 确认没有误报，再换成**拦截**。被拦的访客会看到 403 页面。
 
-## OpenTelemetry（`berth-otel`） {#otel}
+还可以：
 
-- 在工作与入口节点上以双 Unix 套接字（`--listen-fd 3` + `--egress-fd 4`）运行，负责网桥 OTLP 接入、敏感值脱敏、1 分钟 RED 直方图聚合、错/慢/采样 Trace 留存与可选 OTLP 外发。
-- 完整架构、四层界面配置、按组织 SQLite 存储与 SDK 接入见 [OpenTelemetry（OTel）指南](/docs/platform/otel)。
-- CLI：[platform otel](/docs/commands/platform-otel)、[platform otel-set](/docs/commands/platform-otel-set)。
+- **自己写规则**。按路径、请求方法、来源 IP、国家或 User-Agent 拦截，也可以限制每个 IP 的访问频率。从预设里挑一条改最快。
+- **攻击模式**。网站正被大量机器人冲击时打开，访客的浏览器要先算一道小题才能进入，普通人几乎无感。注意：不是浏览器的请求（比如 App 接口、Webhook）会被挡住，返回 429，可以把它们的路径加进放行列表。它不需要打开防火墙插件。
+
+**要知道的事：**
+
+- 防火墙检查请求，不检查返回的网页内容。
+- 默认只检查请求体的前 128 KB，更大的请求不会因此被拒绝。
+- 插件自己出问题时，默认放行请求，保证网站能访问。更看重安全的话，可以改成拒绝（503）。
+- 前面有 Cloudflare 时会自动识别访客的真实 IP。用的是其他代理，要在插件设置里填写它的网段。
+- 事件默认保留 7 天，不保存请求内容。
+
+命令行：[waf get](/docs/commands/waf-get)、[waf set](/docs/commands/waf-set)、[waf events](/docs/commands/waf-events)；平台开关是 [platform waf-set](/docs/commands/platform-waf-set)。
+
+## JavaScript 扩展：自己写规则 {#moe}
+
+有些需求很小，不值得改程序再重新部署。这时可以写几行 JavaScript，让 Berth 在特定时刻替你执行。
+
+| 类型 | 什么时候运行 | 能做什么 | 在哪里写 |
+|---|---|---|---|
+| 请求规则 | 每个请求转给程序之前 | 放行、拦截、跳转，或直接返回一段文字 | 项目设置 → 扩展 |
+| 部署策略 | 每次部署开始之前 | 允许或拒绝这次部署 | 项目设置 → 扩展 |
+| Webhook 转换 | 收到外部系统的通知时 | 把对方的格式翻译成“部署”或“忽略” | 项目设置 → 扩展 |
+| 通知模板 | 发出每条通知之前 | 改写标题和正文 | 组织的通知设置 |
+
+例如，把旧网址跳转到新网址：
+
+```js
+export default function (input) {
+  if (input.path === '/old-pricing') {
+    return { action: 'redirect', location: '/pricing', status: 301 }
+  }
+  return { action: 'allow' }
+}
+```
+
+**用起来是这样的**：编辑器里有现成的示例，挑一个改，点**运行测试**看结果，点**保存为新版本**，再点**启用**。保存过的版本不会丢，出问题随时切回去。
+
+**限制**：
+
+- 脚本不能访问网络，不能读文件，也拿不到 Cookie、请求头和请求体。
+- 请求规则最多运行 50 毫秒，其他类型 250 毫秒。代码最大 64 KB。
+- 请求规则出错时默认放行。可以改成“脚本无法运行时拒绝请求”。
+- 通知模板出错时会改用默认文案，通知不会丢。
+
+OpenTelemetry 还有三种自己的脚本，见 [OTel 的脚本和告警](/docs/platform/otel#hooks-alerts)。
+
+命令行：[script create](/docs/commands/script-create)、[script test](/docs/commands/script-test)、[script bind](/docs/commands/script-bind)。
+
+## 地域路由：访问更近的服务 {#geo}
+
+同一个服务在几个地方都有副本时，比如香港和美国西部，它让香港的访客优先用香港那份。
+
+**设置步骤：**
+
+1. 在**节点**页面给每台服务器填上地域，比如 `hk`、`us-west`。按机器实际所在的位置填。
+2. 在**插件 → 地域路由**里打开开关，写规则：哪个国家的访客，优先去哪些地域。国家用两位代码，比如 `CN`、`US`。
+3. 打开服务的**设置 → 网络**，为生产环境或预览环境开启地域优先。
+
+首选地域没有健康的副本时，会自动改用默认节点或其他地方的副本，不会因此打不开。
+
+**它不做这些事：**
+
+- 不会替你在其他地方增加副本，要自己在服务设置里加。
+- 不决定访客先连到哪台入口服务器，那由你的 DNS 决定。
+- 带数据盘的服务、数据库和不公开的服务用不了，因为它们的数据只在一个地方。
+
+打开后，你的程序还能从请求头 `X-Berth-Client-Country` 读到访客的国家。需要城市的话，打开“城市级位置请求头”，入口服务器会多下载约 130 MB 的数据。IP 定位只是大概位置，不要用在必须准确的地方。
+
+命令行：[platform geo-set](/docs/commands/platform-geo-set)、[service geo-set](/docs/commands/service-geo-set)。
+
+## OpenTelemetry：看清请求慢在哪 {#otel}
+
+日志告诉你发生了什么，它告诉你时间花在哪。一个请求先后经过了哪些服务、查了几次数据库、哪一步最慢，会画成一张时间图。
+
+**在项目里启用**：项目设置 → **能力**，打开 OpenTelemetry。然后让程序接入 OpenTelemetry SDK，地址和密钥 Berth 会自动注入。
+
+完整的接入方法见 [OpenTelemetry 指南](/docs/platform/otel)。
+
+## 会不会影响安全和性能 {#isolation}
+
+- **关着的时候没有代价。** 没有下载、没有进程、不占内存。
+- **插件出错不会拖垮网站。** 防火墙、JavaScript 扩展和 OpenTelemetry 都是单独的程序，有内存上限，崩溃了会自己重启。地域路由只是入口里的一份查询数据。
+- **插件连不上网。** 上面三个程序运行在没有网络的隔离环境里，也没有管理员权限。
+- **只装官方发布的版本。** 面板和服务器各核对一次签名或校验值，对不上就不安装。
+
+### 隔离的技术细节
+
+插件以 UID/GID `65534` 运行在最小的 `chroot` 里，使用独立的网络、进程、IPC 和挂载命名空间，资源由 cgroup v2 限制（最多 64 个进程，内存按插件设置）。它们只通过私有的 Unix 套接字和 `berth-agent` 通信，并随 agent 一起退出。面板用内置的公钥核对发布文件的 minisign 签名，服务器再核对 SHA-256，而且插件版本必须和 agent 版本一致。
+
+## 装不上怎么办 {#troubleshooting}
+
+| 现象 | 怎么办 |
+|---|---|
+| 一直显示“等待中”或“安装中” | 服务器正在下载。检查它能不能访问面板，面板能不能访问外网 |
+| 显示“需要升级 Agent” | 先在**更新**页面把这台服务器升级到和面板一样的版本 |
+| 防火墙显示“失败” | 插件页的设置里有**重试安装** |
+| 项目里显示平台没有开启 | 请平台管理员先在**插件**页面打开 |
+| 插件都正常，但网站没变化 | 多半是第二步没做：在项目或服务里启用 |

@@ -1,283 +1,289 @@
 ---
 nav: 隔离沙箱
-summary: 用于不可信代码执行与 agent 工具调用的短生命周期 gVisor 隔离沙箱——涵盖 CLI、MCP、文件读写、交互式终端、预览端口、快照与 SDK
+summary: 开一台用完就扔的小机器，放心运行 AI 写的代码或来历不明的程序：怎么创建、运行、联网、预览、保存，以及怎么让 AI 来用
 ---
 # 隔离沙箱
 
-Berth 隔离沙箱是短生命周期、强隔离的容器执行环境，适用于不可信代码执行、自动化 agent 工具调用、临时构建验证和 Web 预览。它直接运行在现有 Berth 工作节点（Docker 或 Podman）上，空闲时不额外占用常驻内存。
+沙箱是一台**用完就扔的小机器**。你在里面运行代码，不管它做什么，都碰不到你的服务器、网站和数据。
 
-## 安全边界与生命周期 {#security}
+适合这些事：
 
-每个沙箱在创建时默认启用全套安全约束：
+- 运行 AI 刚写好、你还没看过的代码
+- 让 AI 助手有个地方写文件、跑命令、调试
+- 试一个来历不明的脚本或软件包
+- 在你的产品里，给每个用户一个运行代码的地方
 
-| 隔离维度 | 默认策略 | 说明 |
-|---|---|---|
-| 内核隔离 | **gVisor (`runsc`)** | 默认强制使用用户态内核隔离。除非平台管理员通过 `platform sandbox-settings-set --allow-standard-runtime=true` 显式允许，否则标准运行时（`runc`/`crun`）会被直接拒绝（`403`）。 |
-| 权限与用户 | `UID 1000:1000`、`CapDrop: ALL`、`no-new-privileges` | 禁止宿主机 bind mount、禁止挂载容器引擎 socket、禁止 `--privileged`。 |
-| 文件系统 | 只读根文件系统 + 限容 `tmpfs`（`/home/user`、`/tmp`） | 防止写满宿主机磁盘（`disk_mb` 范围 `64–4096 MiB`）。可选 `rootfs_mode=writable` 以支持 `apt`/`apk` 安装系统包，但仍保持 `UID 1000:1000`、`CapDrop: ALL` 与限容工作区。 |
-| 网络隔离 | **`isolated`（完全断网）** | 无网卡、无 DNS、零外联。可选 `internet`（仅公网出站，iptables 阻断内网/Mesh/元数据 `169.254.169.254`/面板接口；Podman 下每个沙箱独立 L2 网桥防同节点互通）或 `allowlist`（宿主机认证 HTTP/HTTPS 代理白名单 + 阻断直连 TCP/UDP/DNS 绕过）。 |
-| 环境变量密钥 | 只写加密存储（仅返回 `last4`） | 私有环境变量的明文、Base64、URL 编码形式以及代理凭据都会在 `exec`、交互终端与 `file-read` 返回前自动脱敏为 `***`。 |
-| 存活周期 | 闲置超时 `60–3600` 秒（默认 `300` 秒），**最长 24 小时硬上限** | 每次命令执行、文件操作或终端输入自动刷新闲置计时；已结束的沙箱记录保留 **7 天** 供审计回溯，之后自动清理。 |
+要长期运行的网站和接口，请用[服务](/docs/apps/services)，不要用沙箱。
 
-## 内置模板与自定义模板 {#templates}
-
-创建沙箱时可用 `--template <key>` 选择内置模板、`--template-id <stpl_...>` 使用组织保存的自定义模板，或用 `--image <ref>` 指定一次性公开/私有仓库镜像：
-
-| 模板键 | 镜像 | 适用场景 |
-|---|---|---|
-| `claude-code` | `docker/sandbox-templates:claude-code-minimal` | 预装 Anthropic Claude Code CLI 与 Git（默认预设 Anthropic/GitHub/npm 白名单与 `ANTHROPIC_API_KEY`） |
-| `codex` | `docker/sandbox-templates:codex` | 预装 OpenAI Codex CLI、Node.js、Python 3 与 Git（默认预设 OpenAI/GitHub/npm 白名单与 `OPENAI_API_KEY`） |
-| `alpine` | `alpine:3.21` | 极简 musl/BusyBox Linux（约 3.6 MB），冷启动最快 |
-| `void` | `ghcr.io/void-linux/void-musl:latest` | 极简 musl Void Linux（约 19.5 MB，内置 `xbps`） |
-| `debian` | `debian:bookworm-slim` | 极简 Debian 12 glibc Linux（约 28 MB） |
-| `arch` | `archlinux:base` | 极简滚动 Arch Linux 基础镜像（内置 `pacman`） |
-| `base` | `ubuntu:24.04` | 通用 Ubuntu Linux 工具环境 |
-| `python` | `python:3.13-slim` | Python 脚本、数据分析、代码执行 |
-| `node` | `node:22-slim` | Node.js 22 LTS 应用与脚本 |
-| `bun` | `oven/bun:1-slim` | 高速 JS/TS 运行与构建 |
-| `go` | `golang:1.25-alpine` | Go 编译与测试 |
-| `rust` | `rust:1.86-slim` | Rust 与 Cargo 工具链 |
-
-### 组织自定义模板
-
-每个组织最多可保存 50 个可复用的自定义模板（`stpl_...`），将镜像、私有 Registry 凭据、默认 CPU/内存/磁盘/PIDs 上限、网络模式与域名白名单、文件系统模式、闲置超时以及只写加密默认环境变量（查询仅返回键名和 `last4`）打包成预设：
-
-```bash
-# 保存一个带域名白名单与加密环境变量的 Arch Linux 自定义模板
-berth sandbox template-create --name arch-tools \
-  --description "Minimal Arch Linux with package mirror allowlist" \
-  --image archlinux:base \
-  --cpu-milli 1500 --memory-mb 1024 \
-  --network-mode allowlist --egress-allowlist archlinux.org,github.com \
-  --env '{"BUILD_TOKEN":"secret-value"}'
-
-# 同时列出内置模板与组织自定义模板
-berth sandbox templates
-
-# 基于自定义模板启动沙箱（启动时仍可按需覆盖配额或追加环境变量）
-berth sandbox create --name build-check --template-id stpl_01abc --memory-mb 2048
-
-# 更新或删除自定义模板
-berth sandbox template-update --template stpl_01abc --network-mode isolated
-berth sandbox template-delete --template stpl_01abc
+```diagram:sequence
+title: 一个沙箱的一生
+actors: 你或 AI | Berth 面板 | 沙箱
+你或 AI -> Berth 面板: 新建一个 Python 沙箱
+Berth 面板 -> 沙箱: 启动，默认不联网
+你或 AI -> 沙箱: 写入文件
+你或 AI -> 沙箱: 运行命令
+沙箱 --> 你或 AI: 返回输出
+你或 AI -> Berth 面板: 用完了，销毁
+Berth 面板 -> 沙箱: 删除里面的所有内容
+note: 忘了销毁也没关系，闲置 5 分钟会自动删除
 ```
 
-## CLI 使用指南 {#cli}
+## 在控制台试一次 {#start}
 
-### 1. 登录并申请沙箱权限范围
+1. 点左侧的**沙箱**，再点**新建沙箱**。
+2. 选一个模板，比如 **Python 3.13**，其他都不用改，点**创建并打开**。
+3. 在下方输入 `python3 -c "print(6*7)"` 并回车，会看到 `42`。
+4. 用完点**立即销毁**。
 
-`sandboxes:write` 属于高风险权限范围（授权页需要密码二次确认，单次授权最长 24 小时）：
+同一个页面上还能编辑文件、开放预览网址和保存快照。
+
+能看到**沙箱**这一项的，是组织所有者和能访问全部项目的成员。只被分配了部分项目的成员看不到。只能查看的成员可以看，但不能新建和运行。
+
+## 用命令行 {#cli}
+
+先登录，并申请沙箱权限。它是高危权限，要输入密码，到期后重新登录一次：
 
 ```bash
-# 只读查看沙箱列表、模板和快照
-berth login --scopes sandboxes:read
-
-# 完整操作（创建、执行命令、交互终端、读写文件、开放预览端口、快照、销毁）
 berth login --scopes sandboxes:read,sandboxes:write
 ```
 
-在 CI/CD 或无人值守 Agent 环境中，组织所有者可签发带 `sandboxes:read,sandboxes:write` 权限的机器令牌（`bmt_...`，需全项目 `eng` 角色）：
+然后新建、运行、销毁：
 
 ```bash
-berth org machine-token-create --name ci-sandbox --role eng \
-  --scopes sandboxes:read,sandboxes:write --expires-days 30
+berth sandbox create --org org_example --name demo --template python
+berth sandbox exec --org org_example --sandbox sbx_01abc --cmd 'python3 -c "print(6*7)"'
+berth sandbox kill --org org_example --sandbox sbx_01abc
 ```
 
-### 2. 创建沙箱、执行命令与连接交互式终端
+`sbx_01abc` 换成第一条命令返回的 `id`。下面的例子都省略了 `--org`，先设置一次就不用每次写：
 
 ```bash
-# 查看内置模板与平台限制
-berth sandbox templates
+export BERTH_ORG=org_example
+```
 
-# 创建完全断网的 Python 沙箱（默认 gVisor、isolated、只读根文件系统）
-berth sandbox create --name py-eval --template python --idle-timeout-seconds 600
+想像普通服务器那样操作，就打开一个终端：
 
-# 创建域名白名单沙箱（仅允许通过代理访问 PyPI 和 GitHub）
-berth sandbox create --name pkg-test --template python \
-  --network-mode allowlist --egress-allowlist pypi.org,files.pythonhosted.org,github.com \
-  --env '{"API_KEY":"secret-value"}'
-
-# 以 argv 数组方式执行（无 shell 拼接）或运行 shell 片段
-berth sandbox exec --sandbox sbx_01abc --argv '["python3","-c","print(6*7)"]'
-berth sandbox exec --sandbox sbx_01abc --cmd 'ls -la /home/user' --timeout-ms 15000
-
-# 打开交互式 PTY 终端（与 berth service terminal 相同的 WebSocket PTY 协议）
+```bash
 berth sandbox terminal --sandbox sbx_01abc --shell bash
 ```
 
-### 3. 读写与管理工作区文件
+## 选择模板 {#templates}
 
-所有文件操作均在容器内以 `UID 1000:1000` 执行，并严格限制在 `/home/user` 和 `/tmp` 之内（指向目录外的符号链接、FIFO 管道与设备文件均会被拒绝）：
+| 你想做的事 | 模板 |
+|---|---|
+| 让 AI 分析数据、画图。变量会保留到下一次运行 | `code-interpreter` |
+| 在沙箱里运行 Claude Code 或 Codex | `claude-code`、`codex` |
+| 运行某种语言的代码 | `python`、`node`、`bun`、`go`、`rust` |
+| 要一个普通的 Linux | `base`（Ubuntu）、`debian`、`alpine`（最小、启动最快）、`arch`、`void` |
+
+都不合适，可以用任意镜像，比如 `--image ghcr.io/acme/tool:1.2`。镜像里要有 `/bin/sh` 和 `sleep`。
+
+### 保存成自己的模板
+
+每次都要填同样的镜像、内存和域名，可以存成团队模板。在控制台的**沙箱 → 自定义模板**里新建，或者：
 
 ```bash
-# 写入文件（自动创建不存在的嵌套目录）
-berth sandbox file-write --sandbox sbx_01abc \
-  --path /home/user/app/main.py \
-  --content 'print("hello from berth sandbox")' \
-  --mode 0644
+berth sandbox template-create --name data-tools \
+  --image python:3.13-slim --memory-mb 2048 \
+  --network-mode allowlist --egress-allowlist pypi.org,files.pythonhosted.org
+berth sandbox create --name report --template-id stpl_01abc
+```
 
-# 递归列出目录（深度 1–4）
+每个组织最多 50 个。
+
+## 要不要联网 {#network}
+
+默认**完全断网**，这是最安全的。需要下载东西时，再放开一点：
+
+| 模式 | 能访问什么 | 什么时候用 |
+|---|---|---|
+| `isolated`（默认） | 什么都不能 | 只是运行代码 |
+| `allowlist` | 只有你列出的域名，只支持 HTTP 和 HTTPS | 要装软件包、调用某个 API。**需要联网时首选** |
+| `internet` | 整个公网，但碰不到你的内网 | 事先不知道要访问哪里 |
+
+例如，只允许从 PyPI 装包：
+
+```bash
+berth sandbox create --name with-pip --template python \
+  --network-mode allowlist --egress-allowlist pypi.org,files.pythonhosted.org
+```
+
+可以写通配符，比如 `*.github.com`，最多 64 个域名。`claude-code` 和 `codex` 模板默认就是白名单模式，需要的域名已经填好。
+
+为什么不直接用 `internet`？因为恶意代码能把沙箱里的数据发到任何地方。白名单能挡住这一点。
+
+## 读写文件 {#files}
+
+文件放在 `/home/user` 或 `/tmp`，其他位置默认不能写。
+
+```bash
+berth sandbox file-write --sandbox sbx_01abc --path /home/user/app/main.py --content 'print("hello")'
 berth sandbox file-list --sandbox sbx_01abc --path /home/user --depth 3
-
-# 读取文件（支持 utf8 或 --encoding base64，私有环境变量自动脱敏）
 berth sandbox file-read --sandbox sbx_01abc --path /home/user/app/main.py
-
-# 删除文件或目录
 berth sandbox file-delete --sandbox sbx_01abc --path /home/user/app
 ```
 
-### 4. 临时 HTTPS 预览端口
+- 中间的文件夹会自动创建。图片这类文件加上 `--encoding base64`。
+- 用这些命令时，单个文件最大 4 MB。
+- 要用 `apt` 或 `apk` 装系统软件，新建时加上 `--rootfs-mode writable`。
 
-每个运行中的沙箱最多同时暴露 2 个 TCP 端口，自动分配临时 HTTPS 地址（`<short>-<port>.<org>.preview.<base-domain>`）。预览端口**默认开启访问保护**，仅组织成员通过 Berth Gate 登录或携带一次性 `access_token` 方可访问：
+## 传入密钥 {#secrets}
+
+程序需要 API 密钥时，新建时用环境变量传进去：
 
 ```bash
-# 在沙箱内启动 Web 服务后开放 8080 端口（默认 protected=true）
-berth sandbox port-expose --sandbox sbx_01abc --container-port 8080 --protected=true
-# -> 返回预览 url 与仅展示一次的 access_token (bsx_...)
-
-# 脚本访问受保护预览（Edge 会在转发给沙箱前剥离该请求头）
-curl -H "X-Berth-Sandbox-Token: bsx_..." https://<short>-8080.<org>.preview.example.com/
-
-# 浏览器访问可使用 ?_berth_sandbox_token=bsx_...，Edge 会 302 换发 __Host-berth_sandbox Cookie 并清理 URL
-
-# 撤销端口（销毁或删除沙箱时也会立即撤销所有预览路由）
-berth sandbox port-unexpose --sandbox sbx_01abc --port 8080
+berth sandbox create --name agent --template claude-code --env '{"ANTHROPIC_API_KEY":"你的密钥"}'
 ```
 
-### 5. 加密工作区快照与生命周期管理
+密钥加密保存，之后只能看到名字和末 4 位。命令输出和文件内容里出现它，会自动换成 `***`。
 
-当组织已配置 S3 备份目标时，可将 `/home/user`（上限 256 MiB）打包加密保存为快照，后续快速恢复到新沙箱中：
+但是，**沙箱里的代码能读到这个密钥**。运行不信任的代码时，换一种办法：在控制台新建沙箱，选**域名白名单**，在高级选项里点**添加凭据规则**。这样沙箱里只有一个占位符，请求离开沙箱时，Berth 才在外面把真正的密钥加上去。
+
+## 让别人打开沙箱里的网页 {#ports}
+
+沙箱里启动了网站，可以给它一个临时网址：
 
 ```bash
-# 保存当前工作区快照
+berth sandbox proc-start --sandbox sbx_01abc --cmd 'python3 -m http.server 8080'
+berth sandbox port-expose --sandbox sbx_01abc --container-port 8080
+```
+
+第一条让程序在后台一直运行，第二条返回网址和一个只显示一次的访问令牌。
+
+默认只有两种人能打开：登录了 Berth 的团队成员，或者带着令牌的人。
+
+- 在脚本里访问，加请求头 `X-Berth-Sandbox-Token: <令牌>`。
+- 用浏览器访问，在网址后面加 `?_berth_sandbox_token=<令牌>`。
+- 想让所有人都能打开，加上 `--protected=false`。
+
+每个沙箱最多开放 2 个端口。沙箱销毁后网址立刻失效。
+
+想把做好的网页长期留下来，可以[直接发布成静态网站](/docs/apps/static-sites#sandbox)。
+
+## 它会活多久 {#lifetime}
+
+| 时间 | 会发生什么 |
+|---|---|
+| 5 分钟没有动静 | 自动销毁。可以改成 1 到 60 分钟：`--idle-timeout-seconds 1800` |
+| 满 24 小时 | 不管在不在用，都会销毁 |
+| 结束 7 天后 | 列表里的记录也会清掉 |
+
+每次运行命令或读写文件，都会重新计时。**销毁后，里面的文件就没有了。** 想留下来，看下一节。
+
+## 想把东西留下来 {#keep}
+
+有四种办法：
+
+| 你想要 | 用什么 |
+|---|---|
+| 装好的环境下次直接用 | **快照**：存下 `/home/user`，以后从它新建 |
+| 今天没做完，明天接着做 | **持久化沙箱**：可以停止，再启动 |
+| 连正在运行的程序也保持原样 | **暂停和恢复** |
+| 从现在的状态分出一份去试 | **克隆** |
+
+### 快照
+
+```bash
 berth sandbox snapshot-create --sandbox sbx_01abc --name deps-installed
-
-# 查看快照并从快照创建新沙箱
-berth sandbox snapshots
-berth sandbox create --name py-warm --template python --from-snapshot-id sbs_01xyz
-
-# 延长闲置超时、立即销毁容器、删除记录
-berth sandbox timeout --sandbox sbx_01abc --idle-timeout-seconds 1800
-berth sandbox kill --sandbox sbx_01abc --reason "done"
-berth sandbox delete --sandbox sbx_01abc
+berth sandbox create --name again --template python --from-snapshot-id sbs_01xyz
 ```
 
-### 6. 组织配额与平台策略
+需要组织先配置好对象存储，在**设置 → 备份存储**。快照会加密保存。改坏了，也可以把正在运行的沙箱退回到某个快照：
 
 ```bash
-# 调整组织沙箱配额（组织所有者）
-berth org update --max-sandboxes 20 --max-sandbox-cpu-milli 16000 --max-sandbox-memory-mb 16384
-
-# 查看或配置平台默认策略（平台管理员）：后台模板预拉与按需温热池
-berth platform sandbox-settings
-berth platform sandbox-settings-set \
-  --allow-standard-runtime=false \
-  --prepull-templates python,node,alpine \
-  --warm-pool '{}'
+berth sandbox revert --sandbox sbx_01abc --snapshot-id sbs_01xyz
 ```
 
-## MCP 接入指南 {#mcp}
-
-沙箱命令直接复用 Berth 现有的 MCP 工具（`berth_search`、`berth_read`、`berth_write`），无需膨胀工具列表。客户端基础配置请先参考[连接 MCP](/docs/mcp/connect)。
-
-### 1. 开启高风险命令并授予沙箱权限范围
-
-创建沙箱与在容器内执行任意命令需要高风险权限范围 `sandboxes:write`，因此接入 MCP 时需显式开启高风险模式：
-
-:::tabs 选择接入方式
-### stdio（本机 `berth mcp`）
+### 持久化沙箱
 
 ```bash
-# 建议为 Agent 使用独立配置目录，只授予沙箱相关权限范围
-BERTH_CONFIG_DIR=~/.config/berth-sandbox-agent \
-  berth login --name sandbox-agent --scopes sandboxes:read,sandboxes:write
-
-# Claude Code 接入
-claude mcp add berth-sandbox -- env BERTH_CONFIG_DIR=~/.config/berth-sandbox-agent \
-  berth mcp --enable-high-risk
+berth sandbox create --name workspace --template node \
+  --storage-mode volume --lifecycle-mode persistent --idle-action stop
+berth sandbox stop --sandbox sbx_01abc
+berth sandbox start --sandbox sbx_01abc
 ```
 
-### Streamable HTTP（远程 `/mcp`）
+文件放在服务器的磁盘上，没有 24 小时的限制。`--idle-action stop` 让它闲置时停下来，而不是删掉。用 `kill` 销毁，文件还是会没有。
 
-在 MCP 客户端配置远程地址 `https://berth.example.com/mcp?high_risk=1`，并在浏览器 OAuth 同意页勾选 `sandboxes:read` 与 `sandboxes:write`（需要输入密码确认，有效期最长 24 小时）。
+### 暂停和恢复
+
+```bash
+berth sandbox pause --sandbox sbx_01abc
+berth sandbox resume --sandbox sbx_01abc
+```
+
+连内存里的状态也会保留。需要服务器支持 gVisor 的内存保存，而且白名单模式的沙箱不能暂停。
+
+### 克隆
+
+```bash
+berth sandbox fork --sandbox sbx_01abc --name experiment
+```
+
+新的沙箱和原来的在同一台服务器上，之后互不影响。
+
+## 让 AI 使用沙箱 {#mcp}
+
+让 Claude Code 这类工具在沙箱里跑代码，而不是在你的电脑上。
+
+:::tabs 选择连接方式
+### 远程
+
+1. 在 AI 工具里填这个地址：`https://berth.example.com/mcp?high_risk=1`。
+2. 在授权页勾上“查看沙箱与用量”和“操作沙箱”，输入密码。
+
+### 本机
+
+```bash
+berth login --scopes sandboxes:read,sandboxes:write
+claude mcp add berth-sandbox -- berth mcp --enable-high-risk
+```
 :::
 
-若未开启 `--enable-high-risk` / `?high_risk=1`，Agent 仍可通过 `berth_read` 调用只读命令（`sandbox templates`、`sandbox list`、`sandbox get`、`sandbox snapshots`），而 `sandbox create`、`sandbox exec`、`sandbox file-*`、`sandbox port-*`、`sandbox kill` 和 `sandbox snapshot-*` 会保持隐藏。
+然后直接说：“在 Berth 新建一个 Python 沙箱，运行这段代码，告诉我结果，最后把沙箱销毁。”
 
-### 2. 典型 AI Agent 执行闭环
+- 沙箱权限最长 1 天后失效，到时重新授权。
+- 没有打开高风险命令时，AI 只能查看沙箱，不能新建和运行。
+- 开放端口时，AI 能拿到网址，但拿不到访问令牌。
+- 每次操作都有审计记录，但不会记下代码和文件内容。
 
-1. **检索沙箱命令与参数**（`berth_search`）：
-   ```json
-   { "tool": "berth_search", "arguments": { "query": "sandbox" } }
-   ```
-2. **创建断网沙箱**（`berth_write`）：
-   ```json
-   {
-     "tool": "berth_write",
-     "arguments": {
-       "command": "sandbox create",
-       "params": {
-         "org": "org_example",
-         "name": "agent-eval",
-         "template": "python",
-         "network_mode": "isolated",
-         "idle_timeout_seconds": 300
-       }
-     }
-   }
-   ```
-3. **写入代码到 `/home/user`**（`berth_write`）：
-   ```json
-   {
-     "tool": "berth_write",
-     "arguments": {
-       "command": "sandbox file-write",
-       "params": {
-         "org": "org_example",
-         "sandbox": "sbx_01abc",
-         "path": "/home/user/solve.py",
-         "content": "print(sum(range(101)))\n"
-       }
-     }
-   }
-   ```
-4. **执行代码并读取结果**（`berth_write`，标记为 `destructive: true` 方便客户端逐次确认）：
-   ```json
-   {
-     "tool": "berth_write",
-     "arguments": {
-       "command": "sandbox exec",
-       "params": {
-         "org": "org_example",
-         "sandbox": "sbx_01abc",
-         "argv": ["python3", "/home/user/solve.py"],
-         "timeout_ms": 15000
-       }
-     }
-   }
-   ```
-5. **任务结束后立即销毁**（`berth_write`）：
-   ```json
-   {
-     "tool": "berth_write",
-     "arguments": {
-       "command": "sandbox kill",
-       "params": { "org": "org_example", "sandbox": "sbx_01abc", "reason": "task complete" }
-     }
-   }
-   ```
+怎么连接 AI 工具，见[连接 MCP](/docs/mcp/connect)。
 
-### 3. MCP 安全防护机制
+### 参考：AI 实际发出的调用
 
-- **不暴露交互式 PTY**：`sandbox terminal` 仅限 CLI 与 Web 控制台使用；MCP 侧统一使用结构化的 `sandbox exec`。
-- **预览访问令牌自动遮蔽**：通过 MCP 调用 `sandbox port-expose` 会照常开放预览并返回 `url`，但一次性 `access_token` 会被替换为 `<withheld over MCP>`，避免凭据进入模型上下文。
-- **输出与文件读取自动脱敏**：创建沙箱时注入的私有环境变量在 `sandbox exec` 输出与 `sandbox file-read` 内容中均会自动脱敏。
-- **防提示注入外泄**：默认使用 `network_mode: "isolated"` 完全断网；确需拉取依赖时推荐使用 `network_mode: "allowlist"` 仅放行指定域名。
-- **完整审计记录**：所有 MCP 沙箱写入与执行调用都会记录 `mcp.tool_called` 以及对应的沙箱审计事件（`sandbox.create`、`sandbox.exec`、`sandbox.file_read`、`sandbox.kill`），绝不记录命令参数、文件内容或密钥值。
+自己写 AI 助手时可以照着做。都用 `berth_write` 工具，参数名和命令行一样：
 
-## 官方 SDK {#sdks}
+```json
+{
+  "command": "sandbox create",
+  "args": { "org": "org_example", "name": "agent-eval", "template": "python", "idle-timeout-seconds": 300 }
+}
+```
 
-官方提供 Go（`sdks/go`）、JavaScript/TypeScript（`@evumi/berth`）和 Python（`berth-sdk`）类型化客户端，封装了沙箱创建、命令执行、流式输出、文件读写、预览端口、快照和销毁操作：
+```json
+{
+  "command": "sandbox file-write",
+  "args": { "org": "org_example", "sandbox": "sbx_01abc", "path": "/home/user/solve.py", "content": "print(sum(range(101)))\n" }
+}
+```
+
+```json
+{
+  "command": "sandbox exec",
+  "args": { "org": "org_example", "sandbox": "sbx_01abc", "argv": ["python3", "/home/user/solve.py"], "timeout-ms": 15000 }
+}
+```
+
+```json
+{
+  "command": "sandbox kill",
+  "args": { "org": "org_example", "sandbox": "sbx_01abc", "reason": "task complete" }
+}
+```
+
+## 在你的程序里使用 {#sdks}
+
+官方提供 JavaScript / TypeScript（`@evumi/berth`）、Python（`berth-sdk`）和 Go（`sdks/go`）的 SDK。记得在最后销毁沙箱，出错时也要。
 
 :::tabs 选择语言
 ### TypeScript / JavaScript
@@ -330,10 +336,62 @@ res, err := client.Sandboxes.Exec(ctx, orgID, sbx.ID, berth.SandboxExecRequest{
 ```
 :::
 
-## 相关文档 {#related}
+在服务器或 CI 里运行，不能打开浏览器登录，就用**机器令牌**。由组织所有者创建：
 
-- [沙箱 CLI 命令参考](/docs/commands)（搜索 `sandbox`）
-- [从隔离沙箱直接发布静态站点](/docs/apps/static-sites#sandbox)
-- [连接 MCP](/docs/mcp/connect)
-- [授权与权限范围](/docs/mcp/authorization)
-- [密钥与只读模式](/docs/mcp/secrets)
+```bash
+berth org machine-token-create --name ci-sandbox --role eng \
+  --scopes sandboxes:read,sandboxes:write --expires-in-days 30
+```
+
+要让你的用户在浏览器里直接操作某一个沙箱，不要把上面的令牌交给他们。用 [`berth sandbox token-create`](/docs/commands/sandbox-token-create) 签发只对这一个沙箱有效的短期令牌。
+
+## 能用多少 {#limits}
+
+| | 默认 | 可以调到 |
+|---|---|---|
+| CPU | 1 核（`--cpu-milli 1000`） | 0.1 到 16 核 |
+| 内存 | 512 MB（`--memory-mb`） | 128 MB 到 16 GB |
+| 工作区 | 256 MB（`--disk-mb`） | 4 GB；持久化沙箱 50 GB |
+| 进程数 | 256（`--pids-limit`） | 32 到 2048 |
+| 单条命令 | 60 秒（`--timeout-ms`） | 10 分钟 |
+
+普通沙箱的文件放在内存里，所以工作区不能超过内存的 75%。需要大空间时，用持久化沙箱。
+
+整个组织默认最多同时有 10 个沙箱，合计 8 核 CPU、8 GB 内存。组织所有者可以调整：
+
+```bash
+berth org update --max-sandboxes 20 --max-sandbox-cpu-milli 16000 --max-sandbox-memory-mb 16384
+```
+
+谁用了多少，在**沙箱 → 用量账本**里看，也可以导出 CSV。
+
+## 为什么是安全的 {#security}
+
+- **和服务器内核隔开。** 默认用 gVisor 运行，代码碰不到真正的内核。
+- **没有管理员权限。** 代码以普通用户运行，不能提权，也看不到服务器上的文件。
+- **默认断网。** 联网模式也进不了你的内网、面板和云厂商的内部接口。
+- **占不满服务器。** CPU、内存、磁盘和进程数都有上限。
+
+没有任何隔离是绝对的。运行真正危险的程序时，最好再用一台单独的服务器。
+
+## 遇到问题 {#troubleshooting}
+
+| 现象 | 怎么办 |
+|---|---|
+| 看不到“沙箱”菜单 | 你只被分配了部分项目。请组织所有者调整访问范围 |
+| 提示缺少 `sandboxes:write` | 权限到期了，重新运行 `berth login --scopes sandboxes:read,sandboxes:write` |
+| 装包时连不上网络 | 默认是断网的。换成 `allowlist`，并加上要访问的域名 |
+| 没有可用的服务器 | 沙箱需要装了 gVisor 的工作服务器，见[安装 gVisor](/docs/platform/podman#gvisor) |
+| 写文件提示空间不足 | 调大 `--disk-mb`，同时调大 `--memory-mb`，或者用持久化沙箱 |
+| 沙箱自己消失了 | 闲置太久。调大 `--idle-timeout-seconds` |
+| 不能停止 | 只有持久化沙箱能停止，普通沙箱只能销毁 |
+
+## 给平台管理员 {#platform}
+
+- **想启动更快**：提前下载常用模板的镜像，只占磁盘。还可以预先准备几个空容器，每个大约占 20 到 50 MB 内存。
+- **服务器装不了 gVisor**：可以允许普通运行方式，但隔离会弱很多，只适合运行可信的代码。
+
+```bash
+berth platform sandbox-settings-set --prepull-templates python,node,alpine
+berth platform sandbox-settings
+```

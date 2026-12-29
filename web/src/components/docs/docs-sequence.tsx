@@ -25,7 +25,7 @@ export function SequenceDiagram({ source }: { source: string }) {
     <DiagramFrame testId="doc-diagram-sequence" title={s.title}>
       {/* Scrolls on a phone: shrunk to its width, the text could not be read. */}
       <div className="overflow-x-auto max-sm:pt-9" tabIndex={0} role="group" aria-label={s.title}>
-        <svg viewBox={`0 0 ${WIDTH} ${height}`} role="img" aria-label={label} className="mx-auto block h-auto w-full min-w-[640px] select-none" fontFamily="var(--font-sans)">
+        <svg viewBox={`0 0 ${WIDTH} ${height}`} role="img" aria-label={label} className="mx-auto block h-auto w-full min-w-[600px] select-none" fontFamily="var(--font-sans)">
           <defs>
             <marker id={id} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
               <path d="M 0 1 L 9 5 L 0 9 z" fill="var(--text-description)" />
