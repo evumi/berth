@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"time"
 
@@ -44,12 +45,25 @@ func (d *DB) SaveUpdateSettings(ctx context.Context, s updates.Settings) error {
 }
 
 // VacuumInto writes a consistent, compacted copy of the database to path (which must not
-// exist), while the panel keeps running: the pre-upgrade backup.
+// exist), while the panel keeps running: the pre-upgrade backup. It reads through a connection of
+// its own, because the copy takes as long as the database is large and must not hold the writer.
 func (d *DB) VacuumInto(ctx context.Context, path string) error {
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("backup %s already exists", path)
 	}
-	if _, err := d.db.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
+	src := d.db.DB
+	if d.path != "" {
+		v := url.Values{}
+		v.Add("_pragma", "busy_timeout(10000)")
+		v.Add("_pragma", "cache_size(-8000)")
+		db, err := sql.Open("sqlite", "file:"+uriPath(d.path)+"?"+v.Encode())
+		if err != nil {
+			return fmt.Errorf("vacuum into: %w", err)
+		}
+		defer db.Close()
+		src = db
+	}
+	if _, err := src.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
 		return fmt.Errorf("vacuum into: %w", err)
 	}
 	return nil

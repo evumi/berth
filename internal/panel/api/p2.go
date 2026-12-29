@@ -260,7 +260,31 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 const publicTemplatesCacheControl = "public, max-age=60, stale-while-revalidate=300"
 
 func (s *server) listTemplates(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, items(templates.All()))
+	key := templates.SnapshotKey()
+	snap := s.publicTemplates.Load()
+	if snap == nil || snap.key != key {
+		body, err := json.Marshal(items(templates.All()))
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		sum := sha256.Sum256(body)
+		snap = &publicTemplatesSnapshot{
+			key:  key,
+			body: body,
+			etag: `"` + hex.EncodeToString(sum[:16]) + `"`,
+		}
+		s.publicTemplates.Store(snap)
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("ETag", snap.etag)
+	if etagMatches(r.Header.Get("If-None-Match"), snap.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(snap.body)
 }
 
 type publicTemplatesSnapshot struct {

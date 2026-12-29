@@ -2,8 +2,11 @@ package duckquery
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/parquet-go/parquet-go"
 
 	"github.com/evumi/berth/internal/core"
 )
@@ -54,6 +57,7 @@ type QueryRequest struct {
 	Filters       QueryFilters `json:"filters,omitempty"`
 	Limit         int          `json:"limit,omitempty"`
 	Offset        int          `json:"offset,omitempty"`
+	UnionByName   *bool        `json:"union_by_name,omitempty"` // nil: auto-detect whether staged files have differing schemas
 }
 
 // QueryResult is the structured JSON payload returned to the panel API and Web Explorer.
@@ -87,6 +91,7 @@ type normalizedQuery struct {
 	Filters       QueryFilters
 	Limit         int
 	Offset        int
+	UnionByName   *bool
 }
 
 var allowedGroupBy = map[string]map[string]string{
@@ -288,6 +293,7 @@ func normalizeQueryRequest(req QueryRequest, now time.Time) (normalizedQuery, er
 	if n.Offset < 0 || n.Offset > maxQueryOffset {
 		return n, fmt.Errorf("offset must be between 0 and %d: %w", maxQueryOffset, core.ErrInvalid)
 	}
+	n.UnionByName = req.UnionByName
 	return n, nil
 }
 
@@ -358,18 +364,27 @@ func buildHardenedSQL(orgID string, files []string, q normalizedQuery, cfg core.
 		threads = core.DuckDBDefaultThreads
 	}
 
+	unionByName := needsUnionByName(files, q.UnionByName)
 	var source string
 	if len(files) > maxExplicitParquetArgs {
 		// Use a single glob inside the private per-query allowedDir so thousands of staged
 		// micro-parts never blow past Linux MAX_ARG_STRLEN (128 KiB) on execve.
 		globPath := strings.TrimRight(allowedDir, "/") + "/p-*.parquet"
-		source = fmt.Sprintf("read_parquet(%s, union_by_name=true)", sqlLiteral(globPath))
+		if unionByName {
+			source = fmt.Sprintf("read_parquet(%s, union_by_name=true)", sqlLiteral(globPath))
+		} else {
+			source = fmt.Sprintf("read_parquet(%s)", sqlLiteral(globPath))
+		}
 	} else {
 		fileList := make([]string, len(files))
 		for i, f := range files {
 			fileList[i] = sqlLiteral(f)
 		}
-		source = fmt.Sprintf("read_parquet([%s], union_by_name=true)", strings.Join(fileList, ", "))
+		if unionByName {
+			source = fmt.Sprintf("read_parquet([%s], union_by_name=true)", strings.Join(fileList, ", "))
+		} else {
+			source = fmt.Sprintf("read_parquet([%s])", strings.Join(fileList, ", "))
+		}
 	}
 
 	whereClause := buildWhereClause(orgID, q)
@@ -407,6 +422,54 @@ func buildHardenedSQL(orgID string, files []string, q normalizedQuery, cfg core.
 	sb.WriteString(selectSQL)
 	sb.WriteString(";\n")
 	return sb.String(), nil
+}
+
+const maxSchemaProbeFiles = 64
+
+// needsUnionByName avoids DuckDB's costly union_by_name=true schema-merge planning when
+// querying a single file or multiple files whose Parquet footers share an identical schema.
+func needsUnionByName(files []string, override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	if len(files) <= 1 {
+		return false
+	}
+	// Reading every footer here only pays off for a few files; past that DuckDB merges them.
+	if len(files) > maxSchemaProbeFiles {
+		return true
+	}
+	var baseline string
+	for _, path := range files {
+		sig, ok := parquetSchemaSignature(path)
+		if !ok {
+			// Fall back safely when a file cannot be inspected (e.g. non-existent test paths).
+			return true
+		}
+		if baseline == "" {
+			baseline = sig
+		} else if sig != baseline {
+			return true
+		}
+	}
+	return false
+}
+
+func parquetSchemaSignature(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() < 12 {
+		return "", false
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		return "", false
+	}
+	return pf.Schema().String(), true
 }
 
 func buildWhereClause(orgID string, q normalizedQuery) string {

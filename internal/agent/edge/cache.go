@@ -610,7 +610,7 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 	if !requestCacheable(r) || e.storage != nil && r.URL.RawQuery != "" {
 		c.count(host, cacheBypass)
 		w.Header().Set(CacheHeader, cacheBypass)
-		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+		s.serveProxy(w, r, e, v, rid, nil)
 		return
 	}
 	deploy := deploymentOf(e)
@@ -711,8 +711,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	defer c.untrack(track)
 	// A body that breaks off must not be stored. Under the HTTP server the reverse proxy panics
 	// for one; a background revalidation has no server and would carry on as if it were complete.
-	broken := new(atomic.Bool)
-	out = out.WithContext(context.WithValue(out.Context(), brokenBodyKey{}, broken))
+	var broken atomic.Bool
 	_, _, maxObject := c.st.limits()
 	if e.storage != nil {
 		maxObject = e.storage.maxObject
@@ -779,7 +778,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		}
 		cw.close(proxied)
 	}()
-	s.reverseProxy(out, e, v, rid).ServeHTTP(cw, s.withPool(out, e))
+	s.serveProxy(cw, out, e, v, rid, &broken)
 	proxied = true
 	cw.checkTrailers()
 	if cw.act == actTee && broken.Load() {
@@ -794,9 +793,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if !ok || !sameVarySet(p.vary, ent.vary) {
 			// A 304 can forbid storage or change the fields in the variant key.
 			// Only a foreground request still needs an answer from the origin.
-			c.st.removeKey(ent.key)
+			c.st.removeKeyPrimary(ent.primary, ent.key)
 			if w != nil {
-				s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+				s.serveProxy(w, r, e, v, rid, nil)
 			}
 			return nil
 		}
@@ -805,13 +804,13 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if s.serveEntry(w, r, ent, cacheRevalidated, rid) {
 			return ent
 		}
-		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e)) // the entry vanished: plain
+		s.serveProxy(w, r, e, v, rid, nil) // the entry vanished: plain
 		return nil
 	case cw.act == actDiscard:
 		if s.serveEntry(w, r, ent, cacheStale, rid) {
 			return nil
 		}
-		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+		s.serveProxy(w, r, e, v, rid, nil)
 		return nil
 	case cw.stored():
 		ne := &cacheEntry{primary: key, host: host, deploy: track.deploy, path: track.path, status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
@@ -856,7 +855,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if ent != nil && r.Method == http.MethodGet && cw.status != http.StatusNotModified && cw.status < 500 {
 			// A full response that was not stored supersedes the entry (RFC 9111 §4.3.3): it
 			// is not served stale any more.
-			c.st.removeKey(ent.key)
+			c.st.removeKeyPrimary(ent.primary, ent.key)
 		}
 		return nil
 	}
@@ -962,16 +961,18 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	if ent.br != nil {
 		addVary(h, "Accept-Encoding")
 	}
-	h.Set("Age", strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10))
-	h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
-	h.Set(CacheHeader, result)
+	h["Age"] = []string{strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10)}
+	h["X-Berth-Id"] = []string{errorpage.ID(s.tag, ent.deploy, rid)}
+	h[CacheHeader] = []string{result}
 	w.WriteHeader(status)
 	if memBody != nil || diskBody != nil {
 		// A hit does not pass the response inspection, which is where a request gives back its
 		// WAF response transaction. Give it back before the body: a slow reader of a large
 		// cached object otherwise keeps one for as long as it reads.
-		if state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState); state != nil {
-			state.finish()
+		if s.wafResponseHeld.Load() > 0 {
+			if state := wafResponseOf(r); state != nil {
+				state.finish()
+			}
 		}
 		if memBody != nil {
 			_, _ = w.Write(memBody)

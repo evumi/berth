@@ -1,4 +1,4 @@
-import { ErrorState } from './common'
+import { ErrorState } from './error-state'
 import { RouteSkeleton } from './page-skeleton'
 import { useAssetRecovery } from './app-recovery'
 import { useT } from '@/i18n'

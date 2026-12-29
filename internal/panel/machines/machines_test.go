@@ -631,6 +631,7 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	})
 	reg := cloudprov.NewRegistry()
 	reg.Register(core.CloudProviderFake, fp.Factory())
+	reg.Register(core.CloudProviderVultr, fp.Factory())
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	mgr, err := machines.New(machines.Config{
 		Store:    db,
@@ -646,10 +647,25 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	}
 
 	prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{
-		Name: "vultr-sim", Kind: core.CloudProviderFake, Credentials: []byte(`{"api_key":"k-1234"}`),
+		Name: "vultr-sim", Kind: core.CloudProviderVultr, Credentials: []byte(`{"api_key":"k-1234"}`),
 		MaxInstances: 5, MaxCreatesPerHour: 20, Enabled: true,
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	nonVultrProv, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{
+		Name: "generic-sim", Kind: core.CloudProviderFake, Credentials: []byte(`{"api_key":"k-5678"}`),
+		MaxInstances: 5, MaxCreatesPerHour: 20, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonVultrPool := &core.MachinePool{
+		Name: "generic-node-pool", ProviderID: nonVultrProv.ID, BootstrapMode: core.BootstrapBerthNode,
+		Roles: core.MachinePoolRoles{Builder: true}, Region: "us-east-1", InstanceType: "c7g.large",
+		MaxInstances: 2, Enabled: true,
+	}
+	if err := mgr.CreatePool(ctx, nonVultrPool); err != nil {
 		t.Fatal(err)
 	}
 	nodePool := &core.MachinePool{
@@ -678,6 +694,14 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	mRun, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: runnerPool.ID})
 	if err != nil {
 		t.Fatal(err)
+	}
+	mNonVultr, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: nonVultrPool.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonVultrUD := fp.UserData[mNonVultr.ProviderInstanceID]
+	if strings.Contains(nonVultrUD, "169.254.169.254/v1.json") || strings.Contains(nonVultrUD, "99-berth-vpc-") {
+		t.Fatalf("non-vultr user_data must skip Vultr metadata probe:\n%s", nonVultrUD)
 	}
 
 	// Verify both generated cloud-init scripts pass POSIX sh syntax check and include cold-boot installs.
@@ -709,6 +733,13 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 		if !strings.Contains(runnerUD, want) {
 			t.Fatalf("standalone_runner user_data missing %q", want)
 		}
+	}
+	// Workflows call `docker buildx` and `docker compose`; the distribution's package has neither.
+	if strings.Contains(runnerUD, "-qq docker.io") {
+		t.Fatal("standalone_runner installs docker.io, which lacks the buildx and compose plugins")
+	}
+	if !strings.Contains(nodeUD, "docker-buildx-plugin docker-compose-plugin") {
+		t.Fatal("berth_node installs Docker without the buildx and compose plugins")
 	}
 	for name, script := range map[string]string{"berth_node": nodeUD, "standalone_runner": runnerUD} {
 		cmd := exec.Command("sh", "-n")

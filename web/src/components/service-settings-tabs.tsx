@@ -1,17 +1,10 @@
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
+import { settingsPanelId, settingsTabId, type ServiceSettingsTab } from '@/lib/route-sections'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const SERVICE_SETTINGS_TABS = ['general', 'deploy', 'networking', 'resources', 'otel', 'danger'] as const
-export type ServiceSettingsTab = (typeof SERVICE_SETTINGS_TABS)[number]
-
-export function isServiceSettingsTab(value: unknown): value is ServiceSettingsTab {
-  return typeof value === 'string' && (SERVICE_SETTINGS_TABS as readonly string[]).includes(value)
-}
-
-export const settingsTabId = (tab: ServiceSettingsTab) => `svc-settings-tab-${tab}`
-export const settingsPanelId = (tab: ServiceSettingsTab) => `svc-settings-panel-${tab}`
+export { SERVICE_SETTINGS_TABS, isServiceSettingsTab, settingsPanelId, settingsTabId, type ServiceSettingsTab } from '@/lib/route-sections'
 
 /**
  * The section strip of the service settings page. Each tab is a link to `?tab=<id>` (general

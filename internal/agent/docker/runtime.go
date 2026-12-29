@@ -82,26 +82,39 @@ type Runtime struct {
 	libpod  *engine.Libpod
 
 	redactMu         sync.Mutex
+	redactGen        uint64
 	redact           map[string][]string              // instance id -> RunContainer.redact (memory only)
 	redactHydrated   map[string]bool                  // sbx:<id> hydrated from container env + persisted .redact
 	sbxRedactorCache map[string]cachedSandboxRedactor // sbx:<id> -> compiled base redactor
+	logRedactorCache map[string]cachedLogRedactor     // container id -> compiled log redactor
 
-	statsMu sync.Mutex
-	prev    map[string]cpuSample
-	sbxPrev map[string]sandboxCPUSample
+	statsMu     sync.Mutex
+	prev        map[string]cpuSample
+	sbxPrev     map[string]sandboxCPUSample
+	cgroupMu    sync.Mutex
+	cgroupCache map[string]cgroupMeta
+
+	sbxCacheMu sync.RWMutex
+	sbxCache   map[string]cachedSandboxInfo // sandbox_id -> cached container metadata
 
 	volUsage volumeUsageCache
 
-	removed            ttlSet // instance id -> removed by RemoveInstance (teardown.go)
-	panelStopped       ttlSet // instance id -> stopped by the panel (StopContainer), short-lived
-	jobState           *jobJournal
-	jobStop            context.CancelFunc
-	jobDone            chan struct{}
-	snapshotDial       netguard.Policy
-	warmSyncMu         sync.Mutex           // serializes SyncSandboxPool without blocking sandbox ops
-	warmClaimMu        sync.Mutex           // serializes warm-pool claim/evict Docker ops (never held across pulls/creates)
-	warmMu             sync.Mutex           // protects warmClaims map only (never held across I/O)
-	warmClaims         map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
+	removed             ttlSet // instance id -> removed by RemoveInstance (teardown.go)
+	panelStopped        ttlSet // instance id -> stopped by the panel (StopContainer), short-lived
+	jobState            *jobJournal
+	jobStop             context.CancelFunc
+	jobDone             chan struct{}
+	snapshotDial        netguard.Policy
+	warmSyncMu          sync.Mutex           // serializes SyncSandboxPool without blocking sandbox ops
+	warmClaimMu         sync.Mutex           // serializes warm-pool claim/evict Docker ops (never held across pulls/creates)
+	warmMu              sync.Mutex           // protects warmClaims map only (never held across I/O)
+	warmClaims          map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
+	warmReplenishMu     sync.Mutex
+	lastWarmSync        *agentpb.SandboxPoolSync
+	warmReplenishTimer  *time.Timer
+	warmReplenishCtx    context.Context // ends with stopWarmReplenish
+	warmReplenishCancel context.CancelFunc
+	warmReplenishClosed bool
 	sbxNow             func() time.Time
 	nowFn              func() time.Time
 	sbxCheckpointDir   string
@@ -189,6 +202,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 
 // Close releases the client.
 func (r *Runtime) Close() error {
+	r.stopWarmReplenish()
 	if r.jobStop != nil {
 		r.jobStop()
 		<-r.jobDone
@@ -387,7 +401,11 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	// panel only lists them in r.red, which does not reach this agent's log stream.
 	if vals := append(append([]string(nil), req.GetRedact()...), fileSecrets(req.GetFiles())...); len(vals) > 0 {
 		r.redactMu.Lock()
+		if r.redact == nil {
+			r.redact = map[string][]string{}
+		}
 		r.redact[req.GetInstanceId()] = vals
+		r.redactGen++
 		r.redactMu.Unlock()
 	}
 
@@ -447,6 +465,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	}
 	// The binding appears once the container is running; it can lag start by a moment.
 	deadline := time.Now().Add(5 * time.Second)
+	pollWait := 10 * time.Millisecond
 	for {
 		ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if err != nil {
@@ -472,11 +491,14 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		if time.Now().After(deadline) {
 			return nil, errors.New("container port was not published")
 		}
+		t := time.NewTimer(pollWait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-t.C:
 		}
+		pollWait = min(pollWait*2, 100*time.Millisecond)
 	}
 }
 
@@ -716,8 +738,10 @@ func imageOrgAllowed(image string, imageLabels map[string]string, containerOrg s
 	return nil
 }
 
-// PullImage pulls image with optional registry credentials (a pre-pull: it carries no org, so
-// it records nothing in the ledger; RunContainer pulls again for an org that has not).
+// PullImage pulls image with optional registry credentials. When ctx carries tenant scope via
+// WithPullOrg (PullImage.OrgId / ProjectId), the pulled digest is recorded in PullLedger under
+// that principal (or "*" for anonymous pulls) so RunContainer's admitImage skips a redundant
+// second pull.
 func (r *Runtime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
 	if isLocalBuild(image) {
 		return invalid("image %s is built on the node and never pulled", image)
@@ -732,7 +756,15 @@ func (r *Runtime) PullImage(ctx context.Context, image string, auth *agentpb.Reg
 		}
 		return nil
 	}
-	return r.pull(ctx, image, auth)
+	if err := r.pull(ctx, image, auth); err != nil {
+		return err
+	}
+	if owner := pullOrgFromContext(ctx); owner.org != "" && r.pulls != nil {
+		if id, _, found, err := (cliImages{r}).inspectImage(ctx, image); err == nil && found {
+			r.pulls.record(id, principalFor(owner, auth))
+		}
+	}
+	return nil
 }
 
 // VerifyImageRevision inspects metadata only. Digest pinning prevents a concurrent pull
@@ -890,8 +922,11 @@ func (r *Runtime) RemoveContainer(ctx context.Context, containerID string) error
 	if inst := ins.Config.Labels[LabelInstance]; inst != "" {
 		r.redactMu.Lock()
 		delete(r.redact, inst)
+		delete(r.logRedactorCache, ins.ID)
+		r.redactGen++
 		r.redactMu.Unlock()
 	}
+	r.invalidateCgroupMeta(ins.ID)
 	return nil
 }
 
@@ -1038,7 +1073,11 @@ func (r *Runtime) AddRedact(instanceID string, values []string) {
 		return
 	}
 	r.redactMu.Lock()
+	if r.redact == nil {
+		r.redact = map[string][]string{}
+	}
 	r.redact[instanceID] = append(r.redact[instanceID], values...)
+	r.redactGen++
 	r.redactMu.Unlock()
 }
 

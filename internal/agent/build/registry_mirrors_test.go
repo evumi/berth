@@ -3,10 +3,17 @@ package build
 import (
 	"archive/tar"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"strings"
 	"testing"
@@ -338,5 +345,119 @@ func TestBuildkitSkipsPlainHTTPDockerMirrors(t *testing.T) {
 	}
 	if kept, n := withoutPlainHTTP([]string{"https://user:secret@mirror.example"}); n != 0 || len(kept) != 1 {
 		t.Fatal("non-HTTP entries must still reach validation")
+	}
+}
+
+func testSelfSignedCAPEM(t *testing.T, cn string) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestBuildkitRegistryCAInjectedWithoutHostMount(t *testing.T) {
+	ca1 := testSelfSignedCAPEM(t, "berth-ca-1")
+	ca2 := testSelfSignedCAPEM(t, "berth-ca-2")
+
+	cfg1, hash1, err := buildkitRegistryConfig(nil, nil, &registryCA{server: "https://Registry.Internal:5000/", caPEM: ca1})
+	if err != nil || len(hash1) != 64 {
+		t.Fatalf("buildkitRegistryConfig: err=%v hash=%q", err, hash1)
+	}
+	var decoded struct {
+		Registry map[string]resolverconfig.RegistryConfig `toml:"registry"`
+	}
+	if err := toml.Unmarshal(cfg1, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := decoded.Registry["registry.internal:5000"]
+	if !ok || entry.PlainHTTP == nil || *entry.PlainHTTP || len(entry.RootCAs) != 1 || entry.RootCAs[0] != buildkitRegistryCAPath {
+		t.Fatalf("unexpected registry CA config: %+v\n%s", entry, cfg1)
+	}
+	_, hash2, err := buildkitRegistryConfig(nil, nil, &registryCA{server: "registry.internal:5000", caPEM: ca2})
+	if err != nil || hash1 == hash2 {
+		t.Fatalf("rotating CA must change config digest: h1=%q h2=%q err=%v", hash1, hash2, err)
+	}
+	if _, _, err := buildkitRegistryConfig(nil, nil, &registryCA{server: "registry.internal:5000", caPEM: []byte("not-a-cert")}); err == nil {
+		t.Fatal("invalid CA PEM must be rejected")
+	}
+
+	var files map[string]string
+	cli, err := client.New(client.WithHost("http://docker.test"), client.WithAPIVersion("1.56"), client.WithHTTPClient(&http.Client{Transport: buildRoundTripper(func(r *http.Request) (*http.Response, error) {
+		body, status := "{}", http.StatusOK
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/volumes/create"):
+			body = `{"Name":"state"}`
+		case strings.HasSuffix(r.URL.Path, "/networks/create"):
+			body = `{"Id":"network"}`
+		case strings.Contains(r.URL.Path, "/networks/"):
+			status, body = http.StatusNotFound, `{"message":"not found"}`
+		case strings.Contains(r.URL.Path, "/images/"):
+		case strings.HasSuffix(r.URL.Path, "/containers/create"):
+			var req struct {
+				Cmd        []string
+				Labels     map[string]string
+				HostConfig struct{ Mounts []struct{ Type string } }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			if req.Labels[labelMirrors] != hash1 || !strings.Contains(strings.Join(req.Cmd, " "), "--config "+buildkitMirrorConfigPath) {
+				t.Errorf("CA config hash/flag missing: %+v", req)
+			}
+			for _, mnt := range req.HostConfig.Mounts {
+				if mnt.Type != "volume" {
+					t.Errorf("host mount introduced: %+v", mnt)
+				}
+			}
+			body, status = `{"Id":"buildkit"}`, http.StatusCreated
+		case strings.HasSuffix(r.URL.Path, "/archive"):
+			files = map[string]string{}
+			tr := tar.NewReader(r.Body)
+			for {
+				hdr, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Error(err)
+					break
+				}
+				raw, _ := io.ReadAll(tr)
+				files[hdr.Name] = string(raw)
+			}
+		case strings.HasSuffix(r.URL.Path, "/start"):
+			status = http.StatusNoContent
+		default:
+			t.Errorf("unexpected Docker API %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	m := newDaemons(cli, &Config{NamePrefix: "berth-test-", BuildkitImage: DefaultBuildkitImage}, slog.Default())
+	sp := m.spec(ModeStandard)
+	sp.args = append(sp.args, "--config", buildkitMirrorConfigPath)
+	if err := m.createWithCA(context.Background(), pool{org: "org"}, ModeStandard, sp, newLineWriter(NewRedactor(nil), nil), cfg1, ca1, hash1); err != nil {
+		t.Fatal(err)
+	}
+	if files["berth-buildkitd.toml"] != string(cfg1) || files["berth-registry-ca.crt"] != string(ca1) {
+		t.Fatalf("copied files mismatch: got keys=%v", files)
 	}
 }

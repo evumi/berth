@@ -316,40 +316,53 @@ func (p *Provider) ListInstanceTypes(ctx context.Context, region string) ([]clou
 	if region == "" {
 		region = p.cfg.Region
 	}
-	raw, err := p.do(ctx, region, url.Values{
-		"Action":     {"DescribeInstanceTypes"},
-		"MaxResults": {"100"},
-	})
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Items []struct {
-			Type   string `xml:"instanceType"`
-			VCPUs  int    `xml:"vCpuInfo>defaultVCpus"`
-			MemMiB int    `xml:"memoryInfo>sizeInMiB"`
-			Archs  []string `xml:"processorInfo>supportedArchitectures>item"`
-		} `xml:"instanceTypeSet>item"`
-	}
-	if err := xml.Unmarshal(raw, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]cloudprov.InstanceTypeOption, 0, len(resp.Items))
-	for _, it := range resp.Items {
-		arch := "amd64"
-		for _, a := range it.Archs {
-			if a == "arm64" {
-				arch = "arm64"
-				break
-			}
+	const maxPages = 50
+	out := make([]cloudprov.InstanceTypeOption, 0, 100)
+	nextToken := ""
+	for page := 0; page < maxPages; page++ {
+		params := url.Values{
+			"Action":     {"DescribeInstanceTypes"},
+			"MaxResults": {"100"},
 		}
-		out = append(out, cloudprov.InstanceTypeOption{
-			ID:       it.Type,
-			Name:     it.Type,
-			VCPUs:    it.VCPUs,
-			MemoryMB: it.MemMiB,
-			Arch:     arch,
-		})
+		if nextToken != "" {
+			params.Set("NextToken", nextToken)
+		}
+		raw, err := p.do(ctx, region, params)
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			NextToken string `xml:"nextToken"`
+			Items     []struct {
+				Type   string   `xml:"instanceType"`
+				VCPUs  int      `xml:"vCpuInfo>defaultVCpus"`
+				MemMiB int      `xml:"memoryInfo>sizeInMiB"`
+				Archs  []string `xml:"processorInfo>supportedArchitectures>item"`
+			} `xml:"instanceTypeSet>item"`
+		}
+		if err := xml.Unmarshal(raw, &resp); err != nil {
+			return nil, err
+		}
+		for _, it := range resp.Items {
+			arch := "amd64"
+			for _, a := range it.Archs {
+				if a == "arm64" {
+					arch = "arm64"
+					break
+				}
+			}
+			out = append(out, cloudprov.InstanceTypeOption{
+				ID:       it.Type,
+				Name:     it.Type,
+				VCPUs:    it.VCPUs,
+				MemoryMB: it.MemMiB,
+				Arch:     arch,
+			})
+		}
+		if resp.NextToken == "" {
+			break
+		}
+		nextToken = resp.NextToken
 	}
 	return out, nil
 }

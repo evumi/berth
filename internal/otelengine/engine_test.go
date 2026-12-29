@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2127,5 +2128,63 @@ func TestJSONStringBytesMatchesEncodingJSON(t *testing.T) {
 		if got := jsonStringBytes(s); got != len(raw) {
 			t.Fatalf("sample %q: jsonStringBytes=%d, len(json.Marshal)=%d (%s)", s, got, len(raw), string(raw))
 		}
+	}
+}
+
+// One request from the edge carries many requests' spans: each keeps the id it names. A
+// container naming one is ignored.
+func TestRequestIDFromSpanAttributesOnlyForEdge(t *testing.T) {
+	for _, tc := range []struct {
+		name, instance, header string
+		want                   []string
+	}{
+		{"edge batch", "berth-edge", "", []string{"req-1", "req-2"}},
+		{"header wins", "berth-edge", "req-header", []string{"req-header", "req-header"}},
+		{"container", "inst_1", "", []string{"", ""}},
+		{"container with header", "inst_1", "req-header", []string{"", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+			eng := New(context.Background(), Config{Version: "v1", Now: func() time.Time { return now }})
+			defer eng.Close()
+			eng.ApplyConfig(otelwire.PluginConfig{
+				NodeID: "node_1",
+				Orgs: []otelwire.OrgConfig{{OrgID: "org_1", Services: []otelwire.ServicePolicy{
+					{ServiceID: "svc_1", EnvironmentID: "env_1", ServiceName: "web", StoreNormalRatio: 1, Enabled: true},
+				}}},
+				RedactByInst: map[string][]string{"inst_1": {}},
+			})
+			var spans []*tracepb.Span
+			for i := range tc.want {
+				spans = append(spans, &tracepb.Span{
+					TraceId: makeID(byte(i+1), 16), SpanId: makeID(byte(i+1), 8), Name: "GET /", Kind: tracepb.Span_SPAN_KIND_SERVER,
+					StartTimeUnixNano: uint64(now.UnixNano()), EndTimeUnixNano: uint64(now.Add(time.Millisecond).UnixNano()),
+					Attributes: []*commonpb.KeyValue{strKV("berth.request_id", fmt.Sprintf("req-%d", i+1)), strKV("berth.id", fmt.Sprintf("id-%d", i+1))},
+				})
+			}
+			body, err := proto.Marshal(&coltracepb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{{Spans: spans}}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(body))
+			setStdHeaders(req)
+			req.Header.Set(otelwire.HeaderInstanceID, tc.instance)
+			if tc.header != "" {
+				req.Header.Set(otelwire.HeaderRequestID, tc.header)
+			}
+			rec := httptest.NewRecorder()
+			eng.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("ingest = %d %s", rec.Code, rec.Body)
+			}
+			var got []string
+			for _, tr := range eng.DrainBatch(1 << 20).Traces {
+				got = append(got, tr.RequestID)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("request ids = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

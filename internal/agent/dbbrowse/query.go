@@ -3,6 +3,7 @@ package dbbrowse
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -98,10 +100,11 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 	if !q.GetResetPreview() && ValidateQuery(q.GetSql(), q.GetWrite()) != nil {
 		return fail("invalid")
 	}
-	if _, busy := r.active.LoadOrStore(q.GetContainerId(), true); busy {
+	release, ok := r.acquireSlot(q.GetContainerId(), q.GetWrite())
+	if !ok {
 		return fail("busy")
 	}
-	defer r.active.Delete(q.GetContainerId())
+	defer release()
 	ins, err := r.Docker.ContainerInspect(ctx, q.GetContainerId(), client.ContainerInspectOptions{})
 	if err != nil {
 		return fail("unavailable")
@@ -134,7 +137,11 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 		if e != nil {
 			return fail("unavailable")
 		}
-		err = queryPostgres(ctx, addr, env, q, out)
+		if !q.GetWrite() {
+			err = r.queryPostgresRead(ctx, addr, env, q, out)
+		} else {
+			err = queryPostgres(ctx, addr, env, q, out)
+		}
 	case "mysql":
 		addr, e := backend(c, "3306/tcp")
 		if e != nil {
@@ -240,26 +247,87 @@ func addQueryRow(out *QueryResult, values []any) error {
 		}
 		row[i] = &s
 	}
-	raw, err := json.Marshal(row)
-	added := len(raw)
+	added := jsonRowEncodedLen(row)
 	if len(out.Rows) > 0 {
 		added++ // Comma between rows; the envelope already includes [].
 	}
-	if err != nil || added > maxOutput-out.jsonBytes {
+	if added > maxOutput-out.jsonBytes {
 		return errResultTooLarge
 	}
 	out.jsonBytes += added
 	out.Rows = append(out.Rows, row)
 	return nil
 }
-func queryPostgres(ctx context.Context, addr string, env map[string]string, q *agentpb.DatabaseQuery, out *QueryResult) error {
+
+// jsonRowEncodedLen computes the exact byte length encoding/json produces for row ([]*string)
+// without allocating or marshaling every row twice.
+func jsonRowEncodedLen(row []*string) int {
+	n := 2 // '[' and ']'
+	for i, cell := range row {
+		if i > 0 {
+			n++ // ','
+		}
+		if cell == nil {
+			n += 4 // null
+			continue
+		}
+		n += jsonStringEncodedLen(*cell)
+	}
+	return n
+}
+
+func jsonStringEncodedLen(s string) int {
+	n := 2 // surrounding quotes
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch b {
+			case '\\', '"', '\b', '\f', '\n', '\r', '\t':
+				n += 2
+			case '<', '>', '&':
+				n += 6 // \u003c / \u003e / \u0026
+			default:
+				if b < 0x20 {
+					n += 6 // \u00xx
+				} else {
+					n++
+				}
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			// encoding/json replaces each invalid UTF-8 byte with U+FFFD (3 UTF-8 bytes).
+			n += 3
+		} else if r == '\u2028' || r == '\u2029' {
+			n += 6
+		} else {
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
+func closePGConn(conn *pgconn.PgConn) {
+	if conn == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = conn.Conn().Close()
+	_ = conn.Close(closeCtx)
+}
+
+func dialPostgresConn(ctx context.Context, addr string, env map[string]string, write bool) (*pgconn.PgConn, *queryConn, error) {
 	cfg, err := pgconn.ParseConfig("")
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	n, _ := strconv.Atoi(port)
 	cfg.Host = host
@@ -284,33 +352,89 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	cfg.SSLCertMode = "disable"
 	cfg.SSLNegotiation = ""
 	cfg.ConnectTimeout = 3 * time.Second
-	cfg.DialFunc = queryDial
+	var wire *queryConn
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialQueryConn(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		wire = c
+		return c, nil
+	}
 	// The driver allocates a whole message before the wire budget sees a byte of it, so a
 	// single 1 GB value would take 1 GB of the shared agent. No row over the output
 	// budget can be returned anyway.
 	cfg.MaxProtocolMessageBodyLen = maxOutput
 	cfg.RuntimeParams = map[string]string{"search_path": "pg_catalog,public", "statement_timeout": "8000", "lock_timeout": "1000", "default_transaction_read_only": "on"}
-	if q.GetWrite() {
+	if write {
 		cfg.RuntimeParams["default_transaction_read_only"] = "off"
 	}
 	conn, err := pgconn.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, wire, nil
+}
+
+func (r *Runner) queryPostgresRead(ctx context.Context, addr string, env map[string]string, q *agentpb.DatabaseQuery, out *QueryResult) error {
+	key := pgPoolKey{
+		addr:   addr,
+		user:   env["POSTGRES_USER"],
+		db:     env["POSTGRES_DB"],
+		pwHash: sha256.Sum256([]byte(env["POSTGRES_PASSWORD"])),
+	}
+	for attempt := range 2 {
+		conn, wire := r.takePGReadConn(ctx, key)
+		reused := conn != nil
+		if !reused {
+			var err error
+			conn, wire, err = dialPostgresConn(ctx, addr, env, false)
+			if err != nil {
+				return err
+			}
+		}
+		clean, err := execPostgresOnConn(ctx, conn, q, out)
+		if err == nil && clean {
+			r.putPGReadConn(key, conn, wire)
+			return nil
+		}
+		closePGConn(conn)
+		if err == nil {
+			return nil
+		}
+		// Only retry if an idle pooled connection broke before returning rows or PG errors.
+		if !reused || len(out.Rows) > 0 || queryErrorCode(err) != "" || resultTooLarge(err) || ctx.Err() != nil || attempt > 0 {
+			return err
+		}
+		out.Columns = []string{}
+		out.Rows = [][]*string{}
+		out.jsonBytes = 0
+		out.Truncated = false
+	}
+	return errors.New("postgres read query failed")
+}
+
+func queryPostgres(ctx context.Context, addr string, env map[string]string, q *agentpb.DatabaseQuery, out *QueryResult) error {
+	conn, _, err := dialPostgresConn(ctx, addr, env, q.GetWrite())
 	if err != nil {
 		return err
 	}
 	// Closing the socket aborts any uncommitted transaction without draining a
 	// failed/oversized result. Bound Terminate too, including on canceled queries.
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = conn.Conn().Close()
-		_ = conn.Close(closeCtx)
-	}()
+	defer closePGConn(conn)
+	_, err = execPostgresOnConn(ctx, conn, q, out)
+	return err
+}
+
+// execPostgresOnConn runs q on an open PgConn and reports clean=true only when the
+// transaction ended cleanly and the connection is safe to return to the read pool.
+func execPostgresOnConn(ctx context.Context, conn *pgconn.PgConn, q *agentpb.DatabaseQuery, out *QueryResult) (clean bool, err error) {
 	begin := "BEGIN READ ONLY"
 	if q.GetWrite() {
 		begin = "BEGIN READ WRITE"
 	}
 	if _, err = conn.ExecParams(ctx, begin, nil, nil, nil, nil).Close(); err != nil {
-		return err
+		return false, err
 	}
 	// Parse rejects multiple statements. Nil result formats request PostgreSQL
 	// text representations, preserving NULL and integers without type codecs.
@@ -319,7 +443,7 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 		out.Columns = append(out.Columns, f.Name)
 	}
 	if err = initQueryBudget(out); err != nil {
-		return err
+		return false, err
 	}
 	for rows.NextRow() {
 		values := make([]any, len(rows.Values()))
@@ -329,7 +453,7 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 			}
 		}
 		if err = appendQueryRow(out, values); err != nil {
-			return err
+			return false, err
 		}
 		if out.Truncated {
 			break
@@ -337,8 +461,8 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	}
 	if out.Truncated && out.Mode == "read" {
 		// Rows past the limit are not wanted and draining them would fail a result that is
-		// already in hand. The deferred close ends the read-only transaction.
-		return nil
+		// already in hand. Leaving clean=false ensures the caller closes the connection.
+		return false, nil
 	}
 	// Close drains through ReadyForQuery, including deferred errors. Its reads
 	// remain bounded by the query context, socket deadline and wire budget.
@@ -346,9 +470,9 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	if err != nil {
 		if resultTooLarge(err) && out.Mode == "read" && len(out.Rows) > 0 {
 			out.Truncated = true
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	if tag.Insert() || tag.Update() || tag.Delete() {
 		out.AffectedRows = tag.RowsAffected()
@@ -359,9 +483,9 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	}
 	tag, err = conn.ExecParams(ctx, end, nil, nil, nil, nil).Close()
 	if err == nil && q.GetWrite() && tag.String() != "COMMIT" {
-		return errors.New("transaction did not commit")
+		return false, errors.New("transaction did not commit")
 	}
-	return err
+	return err == nil && !q.GetWrite(), err
 }
 func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agentpb.DatabaseQuery, out *QueryResult) (err error) {
 	var wire *queryConn
@@ -585,6 +709,16 @@ type queryConn struct {
 	// exhausted records that the budget ended a read, for drivers that report only
 	// "invalid connection" and lose the cause.
 	exhausted atomic.Bool
+}
+
+func (c *queryConn) resetBudget(ctx context.Context, limit int64) {
+	c.remaining = limit
+	c.exhausted.Store(false)
+	deadline := time.Now().Add(8 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = c.Conn.SetDeadline(deadline)
 }
 
 func (c *queryConn) Read(p []byte) (int, error) {

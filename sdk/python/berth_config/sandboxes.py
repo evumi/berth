@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
+import random
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Optional, Sequence, Union
 
-from . import BerthConfigError, _response_error
+from . import (
+    BerthConfigError,
+    _response_error,
+    _retry_after,
+    _shared_ssl_context,
+)
 
 __all__ = ["BerthSandboxError", "SandboxClient", "SandboxDataClient"]
 
@@ -20,6 +28,11 @@ _EXEC_DEFAULT_TIMEOUT_MS = 60_000
 _EXEC_TIMEOUT_BUFFER_S = 30.0
 _EXEC_MAX_TIMEOUT_S = 630.0
 _LONG_OP_TIMEOUT_S = 330.0
+_IDEMPOTENT_METHODS = frozenset(("GET", "PUT", "DELETE"))
+_RETRYABLE_STATUSES = frozenset((429, 502, 503, 504))
+_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_RETRY_BASE = 0.2
+_STREAM_CHUNK_SIZE = 65536
 
 
 class BerthSandboxError(BerthConfigError):
@@ -45,7 +58,134 @@ def _seg(value: str) -> str:
     return urllib.parse.quote(value, safe="")
 
 
-class SandboxClient:
+def _retry_delay(attempt: int, base: float, retry_after_header: Optional[str]) -> float:
+    ra = _retry_after(retry_after_header)
+    if ra is not None and ra > 0:
+        return min(ra, 5.0)
+    delay = min(base * (2 ** attempt), 5.0)
+    return delay * (0.5 + random.random() * 0.5)
+
+
+def _origin(url: str) -> tuple[str, Optional[str], Optional[int]]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects as urllib does, but keeps the token on the origin it was issued for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+def _remaining(stream: Any) -> Optional[tuple[int, int]]:
+    """Position and bytes left of a seekable stream, or None when it can only be read once."""
+    try:
+        pos = stream.tell()
+        end = stream.seek(0, os.SEEK_END)
+        stream.seek(pos, os.SEEK_SET)
+        return pos, max(0, end - pos)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _chunks(stream: Any, size: int) -> Iterator[bytes]:
+    while True:
+        chunk = stream.read(size)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _read_chunks(resp: Any, size: int) -> Iterator[bytes]:
+    yield from _chunks(resp, size)
+    # Reading in pieces does not notice a connection that ended early on every Python version.
+    if resp.length:
+        raise http.client.IncompleteRead(b"", resp.length)
+
+
+class _Transport:
+    """Requests over urllib: proxies from the environment, redirects, one connection each.
+
+    Nothing is kept open between requests, so a client can be shared by threads and forked
+    processes, and a request is sent again only when its answer says it was not handled.
+    """
+
+    def __init__(self, timeout: float, max_retries: int, retry_base_delay: float) -> None:
+        self._timeout = float(timeout)
+        self._max_retries = max(0, int(max_retries))
+        self._retry_base = max(0.0, float(retry_base_delay))
+        self._opener: Optional[urllib.request.OpenerDirector] = None
+
+    def close(self) -> None:
+        """Kept for ``with``; no connection outlives its request."""
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @contextlib.contextmanager
+    def _open(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        data: Any = None,
+        timeout: Optional[float] = None,
+    ) -> Iterator[Any]:
+        """Yields a 2xx response. Failures, also while reading it, become BerthSandboxError."""
+        opener = self._opener
+        if opener is None:
+            https = urllib.request.HTTPSHandler(context=_shared_ssl_context())
+            opener = self._opener = urllib.request.build_opener(_RedirectHandler, https)
+        late = "request timed out" if timeout is None else f"request timed out after {timeout:g} s"
+        limit = {} if timeout is None else {"timeout": timeout}
+        try:
+            req = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+            with opener.open(req, **limit) as resp:
+                yield resp
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except (OSError, http.client.HTTPException):
+                body = b""
+            finally:
+                e.close()
+            header = e.headers.get("Retry-After") if e.headers else None
+            err = _wrap_error(_response_error(e.code, body, header))
+            err._retry_header = header  # type: ignore[attr-defined]
+            raise err from None
+        except (socket.timeout, TimeoutError) as e:
+            raise BerthSandboxError("timeout", late) from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                raise BerthSandboxError("timeout", late) from e
+            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
+        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
+            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+
+    def _with_retries(self, method: str, once: Callable[[], Any], *, replayable: bool = True) -> Any:
+        """Runs once, again after a 429, 502, 503 or 504 of an idempotent method. None when a
+        DELETE finds nothing after such an answer: the earlier one went through."""
+        attempts = 1 + (self._max_retries if replayable and method in _IDEMPOTENT_METHODS else 0)
+        maybe_done = False
+        for attempt in range(attempts):
+            try:
+                return once()
+            except BerthSandboxError as e:
+                if method == "DELETE" and maybe_done and e.status == 404:
+                    return None
+                if e.status not in _RETRYABLE_STATUSES or attempt + 1 >= attempts:
+                    raise
+                maybe_done = maybe_done or e.status != 429
+                delay = _retry_delay(attempt, self._retry_base, getattr(e, "_retry_header", None))
+            time.sleep(delay)
+        raise AssertionError("unreachable")
+
+
+class SandboxClient(_Transport):
     """HTTP client for Berth's org-scoped Isolated Sandboxes API.
 
     Uses only the Python standard library (``urllib.request``).
@@ -59,6 +199,8 @@ class SandboxClient:
         *,
         project_id: Optional[str] = None,
         timeout: float = 90.0,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_base_delay: float = _DEFAULT_RETRY_BASE,
     ) -> None:
         raw_url = base_url if base_url is not None else (os.environ.get("BERTH_PANEL") or os.environ.get("BERTH_URL") or "")
         raw_org = org_id if org_id is not None else os.environ.get("BERTH_ORG", "")
@@ -70,7 +212,10 @@ class SandboxClient:
         self._org_id = raw_org.strip()
         self._project_id = (project_id or "").strip()
         self._token = raw_token.strip()
-        self._timeout = float(timeout)
+        super().__init__(timeout, max_retries, retry_base_delay)
+
+    def __enter__(self) -> "SandboxClient":
+        return self
 
     def _sandbox_prefix(self) -> str:
         if self._project_id:
@@ -127,29 +272,12 @@ class SandboxClient:
             headers["Content-Type"] = "application/json"
 
         effective_timeout = self._timeout if timeout is None else float(timeout)
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
-                status = resp.status
-                content_type = resp.headers.get("Content-Type", "")
-                raw = resp.read()
-        except urllib.error.HTTPError as e:
-            try:
-                err_body = e.read()
-                retry_after = e.headers.get("Retry-After") if e.headers else None
-                status = e.code
-            finally:
-                e.close()
-            raise _wrap_error(_response_error(status, err_body, retry_after)) from None
-        except (socket.timeout, TimeoutError) as e:
-            raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
-        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
-            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
 
+        def once() -> tuple[int, str, bytes]:
+            with self._open(method, url, headers, data, effective_timeout) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+
+        status, content_type, raw = self._with_retries(method, once) or (204, "", b"")
         if status == 204 or not raw.strip():
             return None, content_type
         ct_lower = content_type.lower()
@@ -806,13 +934,27 @@ class SandboxClient:
         return "" if data is None else (data if isinstance(data, str) else json.dumps(data))
 
 
-class SandboxDataClient:
-    """Direct worker data-plane client using a per-sandbox bst_v1.* token (auto-fallback to panel)."""
+class SandboxDataClient(_Transport):
+    """Direct worker data-plane client using a per-sandbox bst_v1.* token (auto-fallback to panel).
 
-    def __init__(self, base_url: str, token: str, *, timeout: float = 90.0) -> None:
+    Supports streaming ``BinaryIO`` uploads and chunked downloads.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        timeout: float = 90.0,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_base_delay: float = _DEFAULT_RETRY_BASE,
+    ) -> None:
         self._base_url = base_url.strip().rstrip("/")
         self._token = token.strip()
-        self._timeout = float(timeout)
+        super().__init__(timeout, max_retries, retry_base_delay)
+
+    def __enter__(self) -> "SandboxDataClient":
+        return self
 
     @classmethod
     def from_issued(cls, panel_base_url: str, issued: Mapping[str, Any], *, timeout: float = 90.0) -> "SandboxDataClient":
@@ -839,11 +981,12 @@ class SandboxDataClient:
     def upload_file_stream(
         self,
         path: str,
-        data: bytes,
+        data: Union[bytes, bytearray, memoryview, BinaryIO],
         *,
         mode: Optional[str] = None,
         archive_tar_gz: bool = False,
         timeout: Optional[float] = None,
+        chunk_size: int = _STREAM_CHUNK_SIZE,
     ) -> dict[str, Any]:
         self._require_ready()
         clean_path = path.strip()
@@ -860,27 +1003,22 @@ class SandboxDataClient:
             "Content-Type": "application/gzip" if archive_tar_gz else "application/octet-stream",
         }
         effective_timeout = self._timeout if timeout is None else float(timeout)
-        req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
-        try:
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+
+        is_bytes = isinstance(data, (bytes, bytearray, memoryview))
+        rest = None if is_bytes else _remaining(data)
+        size = memoryview(data).nbytes if is_bytes else rest[1] if rest else 0  # type: ignore[arg-type]
+        if is_bytes or rest is not None:
+            headers["Content-Length"] = str(size)  # otherwise urllib sends it chunked
+
+        def once() -> dict[str, Any]:
+            if rest is not None:
+                data.seek(rest[0], os.SEEK_SET)  # type: ignore[union-attr]
+            body = data if is_bytes else _chunks(data, chunk_size)
+            with self._open("PUT", url, headers, body, effective_timeout) as resp:
                 raw = resp.read()
-                return json.loads(raw.decode("utf-8")) if raw.strip() else {"path": clean_path, "size": len(data)}
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read()
-                retry_after = e.headers.get("Retry-After") if e.headers else None
-                status = e.code
-            finally:
-                e.close()
-            raise _wrap_error(_response_error(status, body, retry_after)) from None
-        except (socket.timeout, TimeoutError) as e:
-            raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
-        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
-            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+            return json.loads(raw.decode("utf-8")) if raw.strip() else {"path": clean_path, "size": size}
+
+        return self._with_retries("PUT", once, replayable=is_bytes or rest is not None)
 
     def download_file_stream(
         self,
@@ -888,7 +1026,14 @@ class SandboxDataClient:
         *,
         archive_tar_gz: bool = False,
         timeout: Optional[float] = None,
-    ) -> bytes:
+        dest: Optional[BinaryIO] = None,
+        chunk_size: int = _STREAM_CHUNK_SIZE,
+    ) -> Union[bytes, int]:
+        """Download a file or archive.
+
+        When ``dest`` (a ``BinaryIO``) is provided, streams chunks directly into ``dest`` and
+        returns the total number of bytes written; otherwise returns the complete ``bytes``.
+        """
         self._require_ready()
         clean_path = path.strip()
         if not clean_path:
@@ -897,27 +1042,43 @@ class SandboxDataClient:
         if archive_tar_gz:
             params.append(("format", "tar.gz"))
         url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
+        headers = {"Authorization": f"Bearer {self._token}"}
         effective_timeout = self._timeout if timeout is None else float(timeout)
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._token}"}, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read()
-                retry_after = e.headers.get("Retry-After") if e.headers else None
-                status = e.code
-            finally:
-                e.close()
-            raise _wrap_error(_response_error(status, body, retry_after)) from None
-        except (socket.timeout, TimeoutError) as e:
-            raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
-            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
-        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
-            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+
+        def once() -> Union[bytes, int]:
+            with self._open("GET", url, headers, None, effective_timeout) as resp:
+                if dest is None:
+                    return resp.read()
+                total = 0
+                for chunk in _read_chunks(resp, chunk_size):
+                    dest.write(chunk)
+                    total += len(chunk)
+                return total
+
+        return self._with_retries("GET", once)
+
+    def iter_download_file_stream(
+        self,
+        path: str,
+        *,
+        archive_tar_gz: bool = False,
+        timeout: Optional[float] = None,
+        chunk_size: int = _STREAM_CHUNK_SIZE,
+    ) -> Iterator[bytes]:
+        """Yield raw chunks from the worker /files/stream download without buffering the full body."""
+        self._require_ready()
+        clean_path = path.strip()
+        if not clean_path:
+            raise BerthSandboxError("bad_request", "path is required")
+        params = [("path", clean_path)]
+        if archive_tar_gz:
+            params.append(("format", "tar.gz"))
+        url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
+        headers = {"Authorization": f"Bearer {self._token}"}
+        effective_timeout = self._timeout if timeout is None else float(timeout)
+
+        with self._open("GET", url, headers, None, effective_timeout) as resp:
+            yield from _read_chunks(resp, chunk_size)
 
     def watch_files(self, path: str = "/home/user", *, debounce_ms: int = 100, timeout: Optional[float] = None):
         """Yield parsed WatchEvent dicts from the worker SSE /files/watch stream."""
@@ -925,53 +1086,28 @@ class SandboxDataClient:
         clean_path = path.strip() or "/home/user"
         params = [("path", clean_path), ("debounce_ms", str(debounce_ms))]
         url = f"{self._base_url}/files/watch?{urllib.parse.urlencode(params)}"
-        req = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {self._token}", "Accept": "text/event-stream"},
-            method="GET",
-        )
-        open_kwargs: dict[str, Any] = {}
-        if timeout is not None:
-            open_kwargs["timeout"] = float(timeout)
-        try:
-            with urllib.request.urlopen(req, **open_kwargs) as resp:
-                event_name = ""
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        event_name = ""
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "text/event-stream"}
+        eff_timeout = float(timeout) if timeout is not None else None
+        with self._open("GET", url, headers, None, eff_timeout) as resp:
+            event_name = ""
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    event_name = ""
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[len("event:") :].strip()
+                elif line.startswith("data:"):
+                    payload = line[len("data:") :].strip()
+                    if not payload:
                         continue
-                    if line.startswith("event:"):
-                        event_name = line[len("event:") :].strip()
-                    elif line.startswith("data:"):
-                        payload = line[len("data:") :].strip()
-                        if not payload:
-                            continue
-                        if event_name == "error":
-                            try:
-                                err_obj = json.loads(payload)
-                                code = str(err_obj.get("code") or "unavailable")
-                                msg = str(err_obj.get("message") or payload)
-                            except ValueError:
-                                code, msg = "unavailable", payload
-                            raise BerthSandboxError(code, msg)
-                        if event_name in ("", "change"):
-                            yield json.loads(payload)
-        except BerthSandboxError:
-            raise
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read()
-                retry_after = e.headers.get("Retry-After") if e.headers else None
-                status = e.code
-            finally:
-                e.close()
-            raise _wrap_error(_response_error(status, body, retry_after)) from None
-        except (socket.timeout, TimeoutError) as e:
-            raise BerthSandboxError("timeout", "watch stream timed out") from e
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise BerthSandboxError("timeout", "watch stream timed out") from e
-            raise BerthSandboxError("network", f"watch stream failed: {e.reason}") from e
-        except (OSError, http.client.HTTPException) as e:  # e.g. a body cut short
-            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+                    if event_name == "error":
+                        try:
+                            err_obj = json.loads(payload)
+                            code = str(err_obj.get("code") or "unavailable")
+                            msg = str(err_obj.get("message") or payload)
+                        except ValueError:
+                            code, msg = "unavailable", payload
+                        raise BerthSandboxError(code, msg)
+                    if event_name in ("", "change"):
+                        yield json.loads(payload)

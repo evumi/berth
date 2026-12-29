@@ -2,7 +2,7 @@ import { createHmac, createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { checkSignature, verifySignature } from '../src/index.js';
-import { hmacSha256, sha256, toHex } from '../src/sha256.js';
+import { hmacSha256, hmacSha256Pure, sha256, sha256Pure, toHex } from '../src/sha256.js';
 
 interface Vector {
   name: string;
@@ -31,15 +31,21 @@ describe('shared vectors', () => {
 });
 
 describe('sha256 / hmac', () => {
-  it('matches node:crypto for many lengths and keys', () => {
+  it('matches node:crypto for many lengths and keys (native and pure streaming fallback)', () => {
     for (let n = 0; n < 300; n++) {
       const data = randomBytes(n);
-      expect(toHex(sha256(data))).toBe(createHash('sha256').update(data).digest('hex'));
+      const wantHash = createHash('sha256').update(data).digest('hex');
+      expect(toHex(sha256(data))).toBe(wantHash);
+      expect(toHex(sha256Pure(data.subarray(0, n >> 2), data.subarray(n >> 2, n >> 1), data.subarray(n >> 1)))).toBe(wantHash);
       const key = randomBytes((n * 7) % 150);
-      expect(toHex(hmacSha256(key, data.subarray(0, n >> 1), data.subarray(n >> 1)))).toBe(createHmac('sha256', key).update(data).digest('hex'));
+      const wantHmac = createHmac('sha256', key).update(data).digest('hex');
+      expect(toHex(hmacSha256(key, data.subarray(0, n >> 1), data.subarray(n >> 1)))).toBe(wantHmac);
+      expect(toHex(hmacSha256Pure(key, data.subarray(0, n >> 1), data.subarray(n >> 1)))).toBe(wantHmac);
     }
     const big = randomBytes(300 * 1024);
-    expect(toHex(sha256(big))).toBe(createHash('sha256').update(big).digest('hex'));
+    const wantBig = createHash('sha256').update(big).digest('hex');
+    expect(toHex(sha256(big))).toBe(wantBig);
+    expect(toHex(sha256Pure(big.subarray(0, 123), big.subarray(123, 65537), big.subarray(65537)))).toBe(wantBig);
   });
 });
 

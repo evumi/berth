@@ -41,8 +41,16 @@ type reqClientIPCache struct {
 	latency *latencyRequest
 }
 
+func clientIPCacheOf(r *http.Request) *reqClientIPCache {
+	if st := reqStateOf(r); st != nil {
+		return &st.ipCache
+	}
+	c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	return c
+}
+
 func invalidateClientIPCache(r *http.Request) {
-	if cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); cache != nil {
+	if cache := clientIPCacheOf(r); cache != nil {
 		cache.edgeDone = false
 		cache.edgePolicy = nil
 		cache.lastDone = false
@@ -52,7 +60,7 @@ func invalidateClientIPCache(r *http.Request) {
 }
 
 func withClientIPCache(r *http.Request) *http.Request {
-	if _, ok := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); ok {
+	if clientIPCacheOf(r) != nil {
 		return r
 	}
 	return r.WithContext(context.WithValue(r.Context(), reqClientIPKey{}, &reqClientIPCache{}))
@@ -217,7 +225,7 @@ func pick(r *http.Request, peer netip.Addr, chain string, p *clientPolicy) (clie
 // resolveAddr is the client address under p and whether it came from a verified Cloudflare
 // peer. The address is invalid when the request's peer address does not parse.
 func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
-	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	cache := clientIPCacheOf(r)
 	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		return cache.lastAddr, cache.lastCF
 	}
@@ -243,7 +251,7 @@ func resolveAddr(r *http.Request, p *clientPolicy) (netip.Addr, bool) {
 
 // resolveClientIP is resolveAddr as text; "" when the peer address is unusable.
 func resolveClientIP(r *http.Request, p *clientPolicy) (string, bool) {
-	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	cache := clientIPCacheOf(r)
 	if cache != nil && cache.lastDone && cache.lastPolicy == p {
 		if !cache.lastAddr.IsValid() {
 			return "", false

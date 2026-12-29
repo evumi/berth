@@ -232,7 +232,7 @@ func TestEnableProvisionsValkey(t *testing.T) {
 		t.Fatalf("service %+v", svc)
 	}
 	script := strings.Join(svc.Command, " ")
-	for _, want := range []string{"--maxmemory 64mb", "--maxmemory-policy noeviction", "--appendonly yes", "--appendfsync everysec", "--aclfile", "--databases 1"} {
+	for _, want := range []string{"--maxmemory 64mb", "--maxmemory-policy noeviction", "--appendonly yes", "--appendfsync always", "--aclfile", "--databases 1"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("command lacks %q: %s", want, script)
 		}

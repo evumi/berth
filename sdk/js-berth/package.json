@@ -66,6 +66,16 @@
         "types": "./dist/cjs/worker.d.ts",
         "default": "./dist/cjs/worker.js"
       }
+    },
+    "./sandboxes": {
+      "import": {
+        "types": "./dist/esm/sandboxes.d.ts",
+        "default": "./dist/esm/sandboxes.js"
+      },
+      "require": {
+        "types": "./dist/cjs/sandboxes.d.ts",
+        "default": "./dist/cjs/sandboxes.js"
+      }
     }
   },
   "files": [

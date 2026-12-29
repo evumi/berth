@@ -590,6 +590,47 @@ func (y *system) Certificates(ctx context.Context) ([]core.Certificate, error) {
 	return out, nil
 }
 
+func (y *system) CertificatesMeta(ctx context.Context) ([]core.Certificate, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]core.Certificate, 0, len(s.certs))
+	for _, c := range s.certs {
+		v := *c
+		v.KeyCipher = nil
+		v.KeyNonce = nil
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (y *system) UserProjectMembershipsAll(ctx context.Context, userID string) ([]core.ProjectMembership, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []core.ProjectMembership{}
+	for k, pm := range s.projectMembers {
+		if k[2] == userID {
+			if p, ok := s.projects[k[1]]; !ok || p.OrgID != k[0] {
+				continue
+			}
+			pm.Role = core.NormalizeRole(pm.Role)
+			out = append(out, pm)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OrgID != out[j].OrgID {
+			return out[i].OrgID < out[j].OrgID
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ProjectID < out[j].ProjectID
+	})
+	return out, nil
+}
+
 func (y *system) SystemSetting(ctx context.Context, key string) ([]byte, error) {
 	s := y.st()
 	s.mu.Lock()
@@ -1411,6 +1452,15 @@ func (o *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 	d2.OrgID = o.org
 	o.s.domains[d.ID] = d2
 	return nil
+}
+
+func (o *orgStore) Domain(ctx context.Context, id string) (*core.Domain, error) {
+	defer o.lock()()
+	d, ok := o.s.domains[id]
+	if !ok || d.OrgID != o.org {
+		return nil, notFound("domain", id)
+	}
+	return cpDomain(d), nil
 }
 
 func (o *orgStore) Domains(ctx context.Context, serviceID, envID string) ([]core.Domain, error) {

@@ -89,7 +89,7 @@ func (s *server) serviceLogs(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	pump(ctx, es, s.heartbeat, lines, func(l core.LogLine) (bool, error) { return false, es.send("log", l) })
+	pumpBatched(ctx, es, s.heartbeat, "log", lines)
 }
 
 type metricPoint struct {

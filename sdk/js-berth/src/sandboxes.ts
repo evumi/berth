@@ -445,6 +445,10 @@ export interface SandboxClientOptions {
   token?: string;
   /** Default request timeout in ms (default 90000). A download only has to keep moving. */
   timeoutMs?: number;
+  /** Max retries for idempotent GET/PUT/DELETE on 429/502/503/504. Default 3. */
+  maxRetries?: number;
+  /** Base backoff in ms for idempotent retries. Default 150. */
+  retryBaseMs?: number;
   /** Custom fetch implementation. Default: globalThis.fetch. */
   fetch?: FetchLike;
   /** Custom WebSocket factory for execStream / pty (receives Authorization header for non-browser runtimes). */
@@ -465,6 +469,33 @@ const EXEC_DEFAULT_TIMEOUT_MS = 60_000;
 const EXEC_TIMEOUT_BUFFER_MS = 30_000;
 const EXEC_MAX_TIMEOUT_MS = 630_000;
 const LONG_OP_TIMEOUT_MS = 330_000;
+const SANDBOX_IDEMPOTENT_METHODS = new Set(['GET', 'PUT', 'DELETE']);
+const SANDBOX_RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+function sandboxRetryDelayMs(attempt: number, baseMs: number, retryAfter: string | null): number {
+  if (retryAfter) {
+    const secs = Number(retryAfter.trim());
+    if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 5000);
+  }
+  const delay = Math.min(baseMs * (1 << Math.min(attempt, 4)), 5000);
+  return Math.max(1, Math.round(delay * (0.5 + Math.random() * 0.5)));
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new BerthError('network', 'request aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new BerthError('network', 'request aborted'));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    // Not unref'd: Node would exit in the middle of the request the caller awaits.
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 const seg = (s: string) => encodeURIComponent(s);
 
@@ -572,22 +603,44 @@ function defaultWebSocketFactory(url: string, init: { headers: Record<string, st
 export class SandboxClient {
   private readonly opts: SandboxClientOptions;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseMs: number;
+  private readonly fixedBase?: string;
+  private readonly fixedOrgId?: string;
+  private readonly fixedProjectId: string;
+  private readonly fixedSandboxBase?: string;
 
   constructor(opts: SandboxClientOptions = {}) {
     this.opts = opts;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS;
+    this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
+    this.retryBaseMs = Math.max(1, opts.retryBaseMs ?? 150);
+    this.fixedProjectId = (opts.projectId ?? '').trim();
+    if (opts.baseUrl !== undefined) {
+      const trimmed = opts.baseUrl.trim();
+      if (trimmed) this.fixedBase = trimmed.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
+    }
+    if (opts.orgId !== undefined) {
+      const trimmed = opts.orgId.trim();
+      if (trimmed) this.fixedOrgId = trimmed;
+    }
+    if (this.fixedBase && this.fixedOrgId) {
+      this.fixedSandboxBase = this.sandboxBaseUrl(this.fixedBase, this.fixedOrgId, this.fixedProjectId);
+    }
   }
 
-  private resolveConfig(): { base: string; orgId: string; projectId: string; token: string } {
-    const rawUrl = (this.opts.baseUrl ?? env('BERTH_PANEL') ?? env('BERTH_URL'))?.trim();
-    const orgId = (this.opts.orgId ?? env('BERTH_ORG'))?.trim();
-    const projectId = (this.opts.projectId ?? '').trim();
+  private resolveConfig(): { base: string; orgId: string; projectId: string; token: string; sandboxBase: string } {
+    const base =
+      this.fixedBase ??
+      (this.opts.baseUrl ?? env('BERTH_PANEL') ?? env('BERTH_URL'))?.trim().replace(/\/+$/, '').replace(/\/api\/v1$/, '');
+    const orgId = this.fixedOrgId ?? (this.opts.orgId ?? env('BERTH_ORG'))?.trim();
+    const projectId = this.fixedProjectId;
     const token = (this.opts.token ?? env('BERTH_TOKEN'))?.trim();
-    if (!rawUrl || !orgId || !token) {
+    if (!base || !orgId || !token) {
       throw new BerthError('missing_env', 'baseUrl, orgId, and token are required (or set BERTH_PANEL, BERTH_ORG, BERTH_TOKEN)');
     }
-    const base = rawUrl.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
-    return { base, orgId, projectId, token };
+    const sandboxBase = this.fixedSandboxBase ?? this.sandboxBaseUrl(base, orgId, projectId);
+    return { base, orgId, projectId, token, sandboxBase };
   }
 
   private sandboxBaseUrl(base: string, orgId: string, projectId: string): string {
@@ -618,7 +671,7 @@ export class SandboxClient {
     body?: unknown,
     reqOpts?: SandboxRequestOptions,
   ): Promise<T> {
-    const { base, orgId, projectId, token } = this.resolveConfig();
+    const { sandboxBase, token } = this.resolveConfig();
     const f: FetchLike | undefined = this.opts.fetch ?? (globalThis.fetch as FetchLike | undefined);
     if (!f) throw new BerthError('network', 'no fetch available: pass one in SandboxClient({ fetch })');
 
@@ -629,61 +682,77 @@ export class SandboxClient {
       }
     }
     const qs = params.toString();
-    const url = `${this.sandboxBaseUrl(base, orgId, projectId)}${suffix}${qs ? `?${qs}` : ''}`;
+    const url = `${sandboxBase}${suffix}${qs ? `?${qs}` : ''}`;
     const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json' };
-    if (body !== undefined) headers['content-type'] = 'application/json';
+    const encodedBody = body === undefined ? undefined : JSON.stringify(body);
+    if (encodedBody !== undefined) headers['content-type'] = 'application/json';
 
     const effectiveTimeoutMs =
       reqOpts?.timeoutMs !== undefined ? reqOpts.timeoutMs : reqOpts?.signal ? undefined : this.timeoutMs;
-    const ctrl = new AbortController();
     const extSignal = reqOpts?.signal;
-    let onExtAbort: (() => void) | undefined;
-    if (extSignal) {
-      if (extSignal.aborted) {
-        ctrl.abort(extSignal.reason);
-      } else {
-        onExtAbort = () => ctrl.abort(extSignal.reason);
-        extSignal.addEventListener('abort', onExtAbort, { once: true });
+    const canRetry = SANDBOX_IDEMPOTENT_METHODS.has(method);
+    const maxAttempts = 1 + (canRetry ? this.maxRetries : 0);
+    let maybeDone = false; // an earlier attempt may have gone through, only its answer was lost
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ctrl = new AbortController();
+      let onExtAbort: (() => void) | undefined;
+      if (extSignal) {
+        if (extSignal.aborted) {
+          ctrl.abort(extSignal.reason);
+        } else {
+          onExtAbort = () => ctrl.abort(extSignal.reason);
+          extSignal.addEventListener('abort', onExtAbort, { once: true });
+        }
+      }
+
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, effectiveTimeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }
+
+      let status: number;
+      let text: string;
+      let retryAfter: string | null;
+      try {
+        const res = await f(url, {
+          method,
+          headers,
+          body: encodedBody,
+          signal: ctrl.signal,
+        });
+        status = res.status;
+        retryAfter = res.headers.get('retry-after');
+        text = await res.text();
+      } catch (e) {
+        if (timedOut) throw new BerthError('timeout', `request timed out after ${effectiveTimeoutMs} ms`);
+        throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
+      }
+      if (method === 'DELETE' && maybeDone && status === 404) return undefined as T;
+      if (status < 200 || status > 299) {
+        if (canRetry && SANDBOX_RETRYABLE_STATUSES.has(status) && attempt + 1 < maxAttempts) {
+          maybeDone ||= status !== 429;
+          await sleepWithSignal(sandboxRetryDelayMs(attempt, this.retryBaseMs, retryAfter), extSignal);
+          continue;
+        }
+        throw responseError(status, text, retryAfter);
+      }
+      if (status === 204 || text === '') return undefined as T;
+      try {
+        return JSON.parse(text) as T;
+      } catch (e) {
+        throw new BerthError('invalid_response', 'response is not JSON', { status, cause: e });
       }
     }
-
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        ctrl.abort();
-      }, effectiveTimeoutMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
-    }
-
-    let status: number;
-    let text: string;
-    let retryAfter: string | null;
-    try {
-      const res = await f(url, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      status = res.status;
-      retryAfter = res.headers.get('retry-after');
-      text = await res.text();
-    } catch (e) {
-      if (timedOut) throw new BerthError('timeout', `request timed out after ${effectiveTimeoutMs} ms`);
-      throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
-    }
-    if (status < 200 || status > 299) throw responseError(status, text, retryAfter);
-    if (status === 204 || text === '') return undefined as T;
-    try {
-      return JSON.parse(text) as T;
-    } catch (e) {
-      throw new BerthError('invalid_response', 'response is not JSON', { status, cause: e });
-    }
+    throw new BerthError('network', 'request failed');
   }
 
   private withTimeout(reqOpts: SandboxRequestOptions | undefined, timeoutMs: number | undefined): SandboxRequestOptions | undefined {
@@ -741,8 +810,8 @@ export class SandboxClient {
     if (!hasCmd && !hasArgv) throw new BerthError('bad_request', 'one of cmd or argv is required');
     if (hasCmd && hasArgv) throw new BerthError('bad_request', 'cmd and argv are mutually exclusive');
 
-    const { base, orgId, projectId, token } = this.resolveConfig();
-    const wsBase = this.sandboxBaseUrl(base, orgId, projectId)
+    const { sandboxBase, token } = this.resolveConfig();
+    const wsBase = sandboxBase
       .replace(/^http:\/\//i, 'ws://')
       .replace(/^https:\/\//i, 'wss://');
     const wsUrl = `${wsBase}/${seg(id)}/exec/ws`;
@@ -750,13 +819,14 @@ export class SandboxClient {
     const ws = factory(wsUrl, { headers: { authorization: `Bearer ${token}` } });
 
     const queue: SandboxExecStreamEvent[] = [];
+    let queueHead = 0;
     let waiter: (() => void) | null = null;
     let done = false;
     let socketClosed = false;
     let cancelled = false;
     let streamErr: Error | null = null;
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
     let exitInfo: SandboxExecResult | null = null;
     let resolveResult!: (res: SandboxExecResult) => void;
     let rejectResult!: (err: unknown) => void;
@@ -818,8 +888,8 @@ export class SandboxClient {
       const typ = msg.type;
       if (typ === 'stdout' || typ === 'stderr') {
         const chunk = typeof msg.data === 'string' ? msg.data : '';
-        if (typ === 'stdout') stdout += chunk;
-        else stderr += chunk;
+        if (typ === 'stdout') stdoutChunks.push(chunk);
+        else stderrChunks.push(chunk);
         queue.push({ type: typ, data: chunk });
         wake();
       } else if (typ === 'exit') {
@@ -834,8 +904,8 @@ export class SandboxClient {
         };
         exitInfo = {
           exit_code: exitEvent.exit_code,
-          stdout,
-          stderr,
+          stdout: stdoutChunks.join(''),
+          stderr: stderrChunks.join(''),
           duration_ms: exitEvent.duration_ms,
           timed_out: exitEvent.timed_out,
           truncated: exitEvent.truncated,
@@ -910,8 +980,16 @@ export class SandboxClient {
       async *[Symbol.asyncIterator](): AsyncIterator<SandboxExecStreamEvent> {
         try {
           while (true) {
-            if (queue.length > 0) {
-              yield queue.shift()!;
+            if (queueHead < queue.length) {
+              const ev = queue[queueHead++]!;
+              if (queueHead >= queue.length) {
+                queue.length = 0;
+                queueHead = 0;
+              } else if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+                queue.splice(0, queueHead);
+                queueHead = 0;
+              }
+              yield ev;
               continue;
             }
             if (done) {
@@ -1368,7 +1446,9 @@ function openPTYHandle(wsUrl: string, token: string, factory: WebSocketFactory):
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8');
   const queue: SandboxPTYEvent[] = [];
+  let queueHead = 0;
   const pendingSends: Array<string | Uint8Array> = [];
+  let pendingHead = 0;
   let waiter: (() => void) | null = null;
   let done = false;
   let opened = ws.readyState === 1;
@@ -1409,14 +1489,16 @@ function openPTYHandle(wsUrl: string, token: string, factory: WebSocketFactory):
       closeSocket(1000);
       return;
     }
-    while (pendingSends.length > 0 && !done && !socketClosed) {
-      const next = pendingSends.shift()!;
+    while (pendingHead < pendingSends.length && !done && !socketClosed) {
+      const next = pendingSends[pendingHead++]!;
       try {
         ws.send(next);
       } catch {
         break;
       }
     }
+    pendingSends.length = 0;
+    pendingHead = 0;
   };
 
   const pushBinaryOutput = (bytes: Uint8Array) => {
@@ -1512,8 +1594,16 @@ function openPTYHandle(wsUrl: string, token: string, factory: WebSocketFactory):
     async *[Symbol.asyncIterator](): AsyncIterator<SandboxPTYEvent> {
       try {
         while (true) {
-          if (queue.length > 0) {
-            yield queue.shift()!;
+          if (queueHead < queue.length) {
+            const ev = queue[queueHead++]!;
+            if (queueHead >= queue.length) {
+              queue.length = 0;
+              queueHead = 0;
+            } else if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+              queue.splice(0, queueHead);
+              queueHead = 0;
+            }
+            yield ev;
             continue;
           }
           if (done) return;
@@ -1535,17 +1625,21 @@ export class SandboxDataClient {
   private readonly fetchImpl?: FetchLike;
   private readonly webSocketImpl?: WebSocketFactory;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseMs: number;
 
   constructor(
     baseUrl: string,
     token: string,
-    opts: { fetch?: FetchLike; webSocket?: WebSocketFactory; timeoutMs?: number } = {},
+    opts: { fetch?: FetchLike; webSocket?: WebSocketFactory; timeoutMs?: number; maxRetries?: number; retryBaseMs?: number } = {},
   ) {
     this.baseUrl = baseUrl.trim().replace(/\/+$/, '');
     this.token = token.trim();
     this.fetchImpl = opts.fetch;
     this.webSocketImpl = opts.webSocket;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS;
+    this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
+    this.retryBaseMs = Math.max(1, opts.retryBaseMs ?? 150);
   }
 
   static fromIssued(
@@ -1585,25 +1679,33 @@ export class SandboxDataClient {
     const params = new URLSearchParams({ path: p });
     if (opts.mode) params.set('mode', opts.mode);
     if (opts.archiveTarGz) params.set('format', 'tar.gz');
-    return fetchWithTimeout(
-      f,
-      `${this.baseUrl}/files/stream?${params.toString()}`,
-      {
-        method: 'PUT',
-        headers: {
-          authorization: `Bearer ${this.token}`,
-          'content-type': opts.archiveTarGz ? 'application/gzip' : 'application/octet-stream',
-        },
-        body,
+    const url = `${this.baseUrl}/files/stream?${params.toString()}`;
+    const init = {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        'content-type': opts.archiveTarGz ? 'application/gzip' : 'application/octet-stream',
       },
-      this.timeoutMs,
-      opts,
-      async (res) => {
-        const text = await res.text();
-        if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
-        return text ? (JSON.parse(text) as SandboxFileWriteResult) : { path: p };
-      },
-    );
+      body,
+    };
+    const maxAttempts = 1 + this.maxRetries;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await fetchWithTimeout(f, url, init, this.timeoutMs, opts, async (res) => {
+          const text = await res.text();
+          if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
+          return text ? (JSON.parse(text) as SandboxFileWriteResult) : { path: p };
+        });
+      } catch (e) {
+        if (e instanceof BerthError && e.status !== undefined && SANDBOX_RETRYABLE_STATUSES.has(e.status) && attempt + 1 < maxAttempts) {
+          const ra = e.retryAfterMs !== undefined ? String(e.retryAfterMs / 1000) : null;
+          await sleepWithSignal(sandboxRetryDelayMs(attempt, this.retryBaseMs, ra), opts.signal);
+          continue;
+        }
+        throw e;
+      }
+    }
+    throw new BerthError('network', 'upload failed');
   }
 
   async downloadFileStream(
@@ -1616,23 +1718,31 @@ export class SandboxDataClient {
     const f = this.getFetch();
     const params = new URLSearchParams({ path: p });
     if (opts.archiveTarGz) params.set('format', 'tar.gz');
-    return fetchWithTimeout(
-      f,
-      `${this.baseUrl}/files/stream?${params.toString()}`,
-      {
-        method: 'GET',
-        headers: { authorization: `Bearer ${this.token}` },
-      },
-      this.timeoutMs,
-      opts,
-      async (res, progress) => {
-        if (res.status < 200 || res.status > 299) {
-          const text = await res.text();
-          throw responseError(res.status, text, res.headers.get('retry-after'));
+    const url = `${this.baseUrl}/files/stream?${params.toString()}`;
+    const init = {
+      method: 'GET',
+      headers: { authorization: `Bearer ${this.token}` },
+    };
+    const maxAttempts = 1 + this.maxRetries;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await fetchWithTimeout(f, url, init, this.timeoutMs, opts, async (res, progress) => {
+          if (res.status < 200 || res.status > 299) {
+            const text = await res.text();
+            throw responseError(res.status, text, res.headers.get('retry-after'));
+          }
+          return readBody(res, progress);
+        });
+      } catch (e) {
+        if (e instanceof BerthError && e.status !== undefined && SANDBOX_RETRYABLE_STATUSES.has(e.status) && attempt + 1 < maxAttempts) {
+          const ra = e.retryAfterMs !== undefined ? String(e.retryAfterMs / 1000) : null;
+          await sleepWithSignal(sandboxRetryDelayMs(attempt, this.retryBaseMs, ra), opts.signal);
+          continue;
         }
-        return readBody(res, progress);
-      },
-    );
+        throw e;
+      }
+    }
+    throw new BerthError('network', 'download failed');
   }
 
   async *watchFiles(path = '/home/user', opts: { debounceMs?: number; signal?: AbortSignal } = {}): AsyncIterable<SandboxWatchEvent> {

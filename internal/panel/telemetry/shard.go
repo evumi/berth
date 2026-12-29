@@ -36,7 +36,8 @@ const (
 	ShardKindOTelStatsYear = "otel_stats_year"
 
 	// CurrentSchemaVersion is written to telemetry_meta on newly created shards.
-	CurrentSchemaVersion = 1
+	// Bumped whenever new tables/indexes are added so existing shards migrate once on open.
+	CurrentSchemaVersion = 2
 
 	// DefaultSealGrace is how far past UTC Jan 1 00:00 we wait before sealing the prior year
 	// so late-arriving data from Dec 31 finishes rolling up first.
@@ -167,6 +168,49 @@ func uriPath(p string) string {
 	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(p)
 }
 
+func isMemorySQLitePath(path string) bool {
+	if path == "" || path == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(path)
+	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
+}
+
+// A panel keeps shards of many organizations open at once and each reader has its own page cache,
+// so readers stay small and leave soon after a burst; mmap serves most of their pages anyway.
+const (
+	readerCache    = "cache_size(-2000)"
+	readerMaxOpen  = 4
+	readerMaxIdle  = 2
+	readerIdleTime = time.Minute
+)
+
+// LimitReaders bounds a shard's reader pool.
+func LimitReaders(db *sql.DB) {
+	db.SetMaxOpenConns(readerMaxOpen)
+	db.SetMaxIdleConns(readerMaxIdle)
+	db.SetConnMaxIdleTime(readerIdleTime)
+}
+
+func openShardReadPool(path string) (*sql.DB, error) {
+	if isMemorySQLitePath(path) {
+		return nil, nil
+	}
+	rv := url.Values{}
+	rv.Add("_pragma", "busy_timeout(5000)")
+	rv.Add("_pragma", "journal_mode(WAL)")
+	rv.Add("_pragma", "query_only(1)")
+	rv.Add("_pragma", readerCache)
+	rv.Add("_pragma", "temp_store(MEMORY)")
+	rv.Add("_pragma", "mmap_size(67108864)")
+	rdb, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+rv.Encode())
+	if err != nil {
+		return nil, fmt.Errorf("open reader %s: %w", filepath.Base(path), err)
+	}
+	LimitReaders(rdb)
+	return rdb, nil
+}
+
 func fileExists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && !st.IsDir()
@@ -189,7 +233,29 @@ func ReclaimDB(ctx context.Context, db *sql.DB) {
 		return
 	}
 	_, _ = db.ExecContext(ctx, `PRAGMA incremental_vacuum`)
-	_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	TruncateWAL(ctx, db)
+}
+
+// TruncateWAL checkpoints db without waiting out its busy timeout: callers hold the
+// organization's write lock, and one long query would otherwise stall ingest for seconds. With a
+// reader in the way SQLite still copies what it can, and a later checkpoint truncates the file.
+func TruncateWAL(ctx context.Context, db *sql.DB) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	var busy int
+	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busy); err != nil {
+		return
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA busy_timeout = `+strconv.Itoa(busy))
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout = 100`); err != nil {
+		return
+	}
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 }
 
 const telemetryMetaDDL = `
@@ -208,30 +274,66 @@ CREATE TABLE IF NOT EXISTS telemetry_meta (
 // OpenWritableShard opens (or lazily creates) a writable WAL SQLite shard and verifies its
 // telemetry_meta ownership. If the shard is already marked sealed, it returns ErrShardSealed.
 func OpenWritableShard(ctx context.Context, path string, expected ShardMeta, create bool, initSchema func(context.Context, *sql.DB) error, now time.Time) (*sql.DB, error) {
+	wdb, _, err := openWritableShardSingle(ctx, path, expected, create, initSchema, now)
+	return wdb, err
+}
+
+// OpenWritableShardPair opens (or lazily creates) a writable WAL SQLite shard with a dedicated
+// single-connection writer pool and a 4-connection query_only reader pool, returning both pools
+// alongside the verified ShardMeta. For :memory: paths, writeDB and readDB share one pool.
+func OpenWritableShardPair(ctx context.Context, path string, expected ShardMeta, create bool, initSchema func(context.Context, *sql.DB) error, now time.Time) (writeDB, readDB *sql.DB, meta ShardMeta, err error) {
+	wdb, meta, err := openWritableShardSingle(ctx, path, expected, create, initSchema, now)
+	if err != nil {
+		return nil, nil, ShardMeta{}, err
+	}
+	rdb, err := openShardReadPool(path)
+	if err != nil {
+		_ = wdb.Close()
+		return nil, nil, ShardMeta{}, err
+	}
+	if rdb == nil {
+		rdb = wdb
+	}
+	return wdb, rdb, meta, nil
+}
+
+func openWritableShardSingle(ctx context.Context, path string, expected ShardMeta, create bool, initSchema func(context.Context, *sql.DB) error, now time.Time) (*sql.DB, ShardMeta, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
 		now = now.UTC()
 	}
-	existed := fileExists(path)
-	if !create && !existed {
-		return nil, os.ErrNotExist
+	isMem := isMemorySQLitePath(path)
+	var existed bool
+	var perm os.FileMode
+	if !isMem {
+		st, statErr := os.Stat(path)
+		if statErr == nil && !st.IsDir() {
+			existed = true
+			perm = st.Mode().Perm()
+		}
+	}
+	if !create && !existed && !isMem {
+		return nil, ShardMeta{}, os.ErrNotExist
 	}
 	if existed {
-		// Check whether an existing shard is sealed (including 0400 read-only mode) before opening rw.
-		meta, err := ReadShardMeta(ctx, path)
-		if err != nil {
-			return nil, err
+		// Only pre-read via immutable ro handle when file permissions are read-only (0400 sealed),
+		// avoiding a double open on normal writable shards.
+		if perm&0o200 == 0 {
+			meta, err := ReadShardMeta(ctx, path)
+			if err != nil {
+				return nil, ShardMeta{}, err
+			}
+			if err := matchShardMeta(meta, expected); err != nil {
+				return nil, ShardMeta{}, err
+			}
+			if meta.Sealed {
+				return nil, ShardMeta{}, ErrShardSealed
+			}
 		}
-		if err := matchShardMeta(meta, expected); err != nil {
-			return nil, err
-		}
-		if meta.Sealed {
-			return nil, ErrShardSealed
-		}
-	} else {
+	} else if !isMem {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
+			return nil, ShardMeta{}, err
 		}
 	}
 
@@ -241,28 +343,40 @@ func OpenWritableShard(ctx context.Context, path string, expected ShardMeta, cre
 	v.Add("_pragma", "journal_mode(WAL)")
 	v.Add("_pragma", "synchronous(NORMAL)")
 	v.Add("_pragma", "foreign_keys(1)")
+	v.Add("_pragma", "cache_size(-4000)")
+	v.Add("_pragma", "temp_store(MEMORY)")
+	v.Add("_pragma", "mmap_size(67108864)")
 	v.Add("_txlock", "immediate")
 
 	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", filepath.Base(path), err)
+		return nil, ShardMeta{}, fmt.Errorf("open %s: %w", filepath.Base(path), err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	targetVer := expected.SchemaVersion
+	if targetVer <= 0 {
+		targetVer = CurrentSchemaVersion
+	}
+
 	if !existed {
-		failNew := func(cause error) (*sql.DB, error) {
+		failNew := func(cause error) (*sql.DB, ShardMeta, error) {
 			_ = db.Close()
-			_ = os.Remove(path)
-			_ = os.Remove(path + "-wal")
-			_ = os.Remove(path + "-shm")
-			return nil, cause
+			if !isMem {
+				_ = os.Remove(path)
+				_ = os.Remove(path + "-wal")
+				_ = os.Remove(path + "-shm")
+			}
+			return nil, ShardMeta{}, cause
 		}
-		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
-			return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
-		}
-		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
-			return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
+		if !isMem {
+			if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+				return failNew(fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err))
+			}
+			if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+				return failNew(fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err))
+			}
 		}
 		if _, err := db.ExecContext(ctx, telemetryMetaDDL); err != nil {
 			return failNew(fmt.Errorf("init meta on %s: %w", filepath.Base(path), err))
@@ -272,59 +386,88 @@ func OpenWritableShard(ctx context.Context, path string, expected ShardMeta, cre
 				return failNew(fmt.Errorf("init schema on %s: %w", filepath.Base(path), err))
 			}
 		}
-		ver := expected.SchemaVersion
-		if ver <= 0 {
-			ver = CurrentSchemaVersion
-		}
 		if _, err := db.ExecContext(ctx, `INSERT INTO telemetry_meta(scope, org_id, shard_kind, shard_year, schema_version, sealed, sealed_at, created_at)
 			VALUES (?, ?, ?, ?, ?, 0, 0, ?)`,
-			expected.Scope, expected.OrgID, expected.ShardKind, expected.ShardYear, ver, now.Unix()); err != nil {
+			expected.Scope, expected.OrgID, expected.ShardKind, expected.ShardYear, targetVer, now.Unix()); err != nil {
 			return failNew(fmt.Errorf("write telemetry_meta on %s: %w", filepath.Base(path), err))
 		}
-		_ = os.Chmod(path, 0o600)
-		return db, nil
+		if !isMem {
+			_ = os.Chmod(path, 0o600)
+		}
+		meta := ShardMeta{
+			Scope:         expected.Scope,
+			OrgID:         expected.OrgID,
+			ShardKind:     expected.ShardKind,
+			ShardYear:     expected.ShardYear,
+			SchemaVersion: targetVer,
+			CreatedAt:     now,
+		}
+		return db, meta, nil
 	}
 
-	if err := verifyMetaOnDB(ctx, db, expected, true); err != nil {
+	meta, err := verifyMetaOnDB(ctx, db, expected, true)
+	if err != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, ShardMeta{}, err
 	}
-	if initSchema != nil {
+	// Gate schema initialization by schema_version so reopening an up-to-date shard pays zero DDL overhead.
+	if initSchema != nil && meta.SchemaVersion < targetVer {
 		if err := initSchema(ctx, db); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("ensure schema on %s: %w", filepath.Base(path), err)
+			return nil, ShardMeta{}, fmt.Errorf("ensure schema on %s: %w", filepath.Base(path), err)
 		}
+		if _, err := db.ExecContext(ctx, `UPDATE telemetry_meta SET schema_version = ?`, targetVer); err != nil {
+			_ = db.Close()
+			return nil, ShardMeta{}, fmt.Errorf("update schema_version on %s: %w", filepath.Base(path), err)
+		}
+		meta.SchemaVersion = targetVer
 	}
-	return db, nil
+	return db, meta, nil
 }
 
 // OpenReadOnlyShard opens an existing shard in read-only mode (using immutable=1 when sealed,
-// so no WAL/SHM or lock files are created) and verifies telemetry_meta ownership.
+// so no WAL/SHM or lock files are created) and verifies telemetry_meta ownership in a single open.
 func OpenReadOnlyShard(ctx context.Context, path string, expected ShardMeta) (*sql.DB, ShardMeta, error) {
-	if !fileExists(path) {
-		return nil, ShardMeta{}, os.ErrNotExist
-	}
-	meta, err := ReadShardMeta(ctx, path)
+	st, err := os.Stat(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ShardMeta{}, os.ErrNotExist
+		}
 		return nil, ShardMeta{}, err
 	}
-	if err := matchShardMeta(meta, expected); err != nil {
-		return nil, ShardMeta{}, err
+	if st.IsDir() {
+		return nil, ShardMeta{}, os.ErrNotExist
 	}
 
 	v := url.Values{}
 	v.Set("mode", "ro")
 	v.Add("_pragma", "busy_timeout(5000)")
 	v.Add("_pragma", "query_only(1)")
-	if meta.Sealed && !fileExists(path+"-wal") {
+	v.Add("_pragma", readerCache)
+	v.Add("_pragma", "temp_store(MEMORY)")
+	v.Add("_pragma", "mmap_size(67108864)")
+	if st.Mode().Perm()&0o200 == 0 && !fileExists(path+"-wal") {
 		v.Set("immutable", "1")
 	}
 	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
 	if err != nil {
 		return nil, ShardMeta{}, fmt.Errorf("open ro %s: %w", filepath.Base(path), err)
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	if isMemorySQLitePath(path) {
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+	} else {
+		LimitReaders(db)
+	}
+	meta, err := scanMeta(ctx, db)
+	if err != nil {
+		_ = db.Close()
+		return nil, ShardMeta{}, err
+	}
+	if err := matchShardMeta(meta, expected); err != nil {
+		_ = db.Close()
+		return nil, ShardMeta{}, err
+	}
 	return db, meta, nil
 }
 
@@ -394,18 +537,18 @@ func matchShardMeta(got, want ShardMeta) error {
 	return nil
 }
 
-func verifyMetaOnDB(ctx context.Context, db *sql.DB, want ShardMeta, rejectSealed bool) error {
+func verifyMetaOnDB(ctx context.Context, db *sql.DB, want ShardMeta, rejectSealed bool) (ShardMeta, error) {
 	got, err := scanMeta(ctx, db)
 	if err != nil {
-		return err
+		return ShardMeta{}, err
 	}
 	if err := matchShardMeta(got, want); err != nil {
-		return err
+		return ShardMeta{}, err
 	}
 	if rejectSealed && got.Sealed {
-		return ErrShardSealed
+		return got, ErrShardSealed
 	}
-	return nil
+	return got, nil
 }
 
 // ShardFullySealed reports whether a shard has finished every phase of sealing

@@ -561,30 +561,33 @@ func (o projectOrg) CreateDomain(ctx context.Context, d *core.Domain) error {
 	return o.OrgStore.CreateDomain(ctx, d)
 }
 
-func (o projectOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
-	ds, err := o.Domains(ctx, "", "")
+func (o projectOrg) Domain(ctx context.Context, id string) (*core.Domain, error) {
+	d, err := o.OrgStore.Domain(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := o.Service(ctx, d.ServiceID); err != nil {
+		return nil, fmt.Errorf("domain %s: %w", id, core.ErrNotFound)
+	}
+	return d, nil
+}
+
+func (o projectOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
+	if _, err := o.Domain(ctx, d.ID); err != nil {
 		return err
 	}
-	for _, cur := range ds {
-		if cur.ID == d.ID {
-			return o.OrgStore.UpdateDomain(ctx, d)
-		}
-	}
-	return fmt.Errorf("domain %s: %w", d.ID, core.ErrNotFound)
+	return o.OrgStore.UpdateDomain(ctx, d)
 }
 
 func (o projectOrg) DeleteDomain(ctx context.Context, id string) error {
-	ds, err := o.Domains(ctx, "", "")
-	if err != nil {
+	if _, err := o.Domain(ctx, id); err != nil {
 		return err
 	}
-	for _, d := range ds {
-		if d.ID == id {
-			return o.OrgStore.DeleteDomain(ctx, id)
-		}
-	}
-	return fmt.Errorf("domain %s: %w", id, core.ErrNotFound)
+	return o.OrgStore.DeleteDomain(ctx, id)
+}
+
+func (o projectOrg) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {
+	return o.OrgStore.ProjectLiveDeployments(ctx, o.projectID)
 }
 
 func (o projectOrg) DeleteVariable(ctx context.Context, id string) error {

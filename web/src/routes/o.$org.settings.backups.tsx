@@ -13,12 +13,8 @@ import { can, useOrgRole } from '@/components/shell'
 import { BesideTitle, ErrorState } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { RestoreSteps } from '@/components/backups'
-import {
-  BackupSectionNav,
-  currentBackupSection,
-  isBackupSection,
-  type BackupSection,
-} from '@/components/backup-settings-nav'
+import { BackupSectionNav } from '@/components/backup-settings-nav'
+import { currentBackupSection, isBackupSection, type BackupSection } from '@/lib/route-sections'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'

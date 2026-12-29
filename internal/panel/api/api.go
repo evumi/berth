@@ -358,6 +358,8 @@ type server struct {
 	demoLoginIPs *auth.Limiter
 	// flagsEvalLimiter bounds POST .../flags/evaluate per user (flags.go).
 	flagsEvalLimiter revealLimiter
+	// firstOrgID caches the immutable first org ID after /setup completes.
+	firstOrgID atomic.Pointer[string]
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -517,7 +519,7 @@ const apiPrefix = "/api/v1"
 
 func (s *server) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.recoverer, noStore, quotaWarnings)
+	r.Use(s.recoverer, apiCompress, noStore, quotaWarnings)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, notFound("route")) })
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, &Error{Status: http.StatusMethodNotAllowed, Code: codeInvalid, Message: "method not allowed"})
@@ -1177,13 +1179,27 @@ func decode(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
 		if errors.Is(err, io.EOF) {
 			return invalid("", "request body required")
 		}
-		// The decoder's message can quote input; keep it generic.
-		return invalid("", "malformed JSON body")
+		// Name the mismatched field type without echoing untrusted input.
+		return buildSafeJSONError(err)
 	}
 	if dec.More() {
 		return invalid("", "unexpected data after JSON body")
 	}
 	return nil
+}
+
+// buildSafeJSONError extracts field-level type info from json.UnmarshalTypeError without ever
+// echoing untrusted user input or secret values.
+func buildSafeJSONError(err error) error {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) && te.Field != "" && len(te.Field) <= 64 {
+		want := "valid value"
+		if te.Type != nil {
+			want = te.Type.String()
+		}
+		return invalid(te.Field, "expected "+want)
+	}
+	return invalid("", "malformed JSON body")
 }
 
 // decodeOptional is decode for endpoints whose every field is optional: an empty body (with
@@ -1241,27 +1257,49 @@ func (s *server) kick() {
 	}
 }
 
-// routesChanged tells the router and certificate manager after domain/service changes. Errors
-// are logged, not returned: the store change already happened and the orchestrator retries.
+// routesChangedWait bounds how long a request waits for the push to the ingress nodes;
+// routesPushTimeout bounds the push itself, which goes on after the request.
+const (
+	routesChangedWait = 2 * time.Second
+	routesPushTimeout = 30 * time.Second
+)
+
 // routesChanged pushes the routes and returns a warning for the caller's response when the
 // push did not reach every ingress node (the change is saved; it applies with a later push).
 // The warning names no node: tenants do not see the platform's nodes.
 func (s *server) routesChanged(ctx context.Context) string {
-	var warn string
-	if s.d.Routes != nil {
-		if err := s.d.Routes.RefreshRoutes(ctx); err != nil {
-			s.log.WarnContext(ctx, "refresh routes", "err", err)
-			warn = routesWarning(err)
+	if s.d.Routes == nil {
+		s.certsChanged()
+		return ""
+	}
+	done := make(chan error, 1)
+	go func() {
+		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), routesPushTimeout)
+		defer cancel()
+		err := s.d.Routes.RefreshRoutes(pushCtx)
+		if err != nil {
+			// Logged here: the request may have stopped waiting.
+			s.log.WarnContext(pushCtx, "refresh routes", "err", err)
 		}
+		// After the push, so that a new domain's HTTP-01 challenge finds its route.
+		s.certsChanged()
+		done <- err
+	}()
+	timer := time.NewTimer(routesChangedWait)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return routesWarning(err)
+		}
+		return ""
+	case <-ctx.Done():
+	case <-timer.C:
 	}
-	if s.d.Certs != nil {
-		s.d.Certs.DomainsChanged()
-	}
-	return warn
+	return "routes are still propagating to ingress nodes"
 }
 
-// certsChanged tells the certificate manager that hostnames went away (the orchestrator
-// already pushed the routes).
+// certsChanged tells the certificate manager that hostnames changed, once the routes are pushed.
 func (s *server) certsChanged() {
 	if s.d.Certs != nil {
 		s.d.Certs.DomainsChanged()

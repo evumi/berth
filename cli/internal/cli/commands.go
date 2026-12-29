@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/evumi/berth/cli/catalog"
 )
@@ -36,22 +37,44 @@ type spec struct {
 	cmd         catalog.Command
 }
 
-var specs = func() []*spec {
-	var out []*spec
-	for _, c := range catalog.All() {
-		out = append(out, &spec{name: c.Name, scope: c.Scope, out: c.Out, wait: c.Wait, cmd: c})
-	}
-	return out
-}()
+var (
+	regOnce      sync.Once
+	lazyReg      *registry
+	lazySpecs    []*spec
+	lazyNounUse  map[string]string
+)
 
-// nounUse is the one-line description of each command group in `berth help`.
-var nounUse = func() map[string]string {
-	m := map[string]string{}
-	for _, g := range catalog.Groups() {
-		m[g.Name] = g.Use
-	}
-	return m
-}()
+func initRegistry() {
+	regOnce.Do(func() {
+		all := catalog.All()
+		specs := make([]*spec, 0, len(all))
+		for _, c := range all {
+			specs = append(specs, &spec{name: c.Name, scope: c.Scope, out: c.Out, wait: c.Wait, cmd: c})
+		}
+		nu := map[string]string{}
+		for _, g := range catalog.Groups() {
+			nu[g.Name] = g.Use
+		}
+		lazySpecs = specs
+		lazyNounUse = nu
+		lazyReg = newRegistry(specs)
+	})
+}
+
+func getRegistry() *registry {
+	initRegistry()
+	return lazyReg
+}
+
+func getSpecs() []*spec {
+	initRegistry()
+	return lazySpecs
+}
+
+func getNounUse() map[string]string {
+	initRegistry()
+	return lazyNounUse
+}
 
 // invocation is one parsed command: the resolved route and its inputs.
 type invocation struct {
@@ -66,6 +89,8 @@ type invocation struct {
 	strs  map[string]*string
 	ints  map[string]*int
 	bools map[string]*bool
+	// ids are the flags with a BERTH_* default; a project link may fill them too.
+	ids map[string]*string
 	// transfer flags
 	file, output, contentType string
 	plain                     bool
@@ -82,7 +107,7 @@ type invocation struct {
 
 // bind declares the spec's flags on fs and returns the invocation that reads them.
 func (s *spec) bind(fs *flag.FlagSet) *invocation {
-	in := &invocation{spec: s, query: url.Values{}, set: map[string]bool{}, strs: map[string]*string{}, ints: map[string]*int{}, bools: map[string]*bool{}}
+	in := &invocation{spec: s, query: url.Values{}, set: map[string]bool{}, strs: map[string]*string{}, ids: map[string]*string{}, ints: map[string]*int{}, bools: map[string]*bool{}}
 	declared := map[string]bool{}
 	declare := func(name, usage, env string) {
 		if declared[name] {
@@ -94,6 +119,9 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 			def = os.Getenv(env)
 		}
 		in.strs[name] = fs.String(name, def, usage)
+		if env != "" {
+			in.ids[name] = in.strs[name]
+		}
 	}
 	for _, p := range s.cmd.Params {
 		switch p.In {
@@ -276,7 +304,7 @@ func (in *invocation) loader(flag, path string) catalog.Loader {
 	return func() (any, error) { return readValueFile(path) }
 }
 
-// given reports whether a flag was typed, or filled from its BERTH_* environment default.
+// given reports whether a flag was typed, or filled from its BERTH_* variable or the link.
 func (in *invocation) given(flag string) bool {
 	if in.spec.name == "sandbox publish-static" && (flag == "project-id" || flag == "service-id") && in.set[strings.TrimSuffix(flag, "-id")] {
 		return true
@@ -414,11 +442,24 @@ func (r *registry) help(w io.Writer, noun string) error {
 		fmt.Fprint(w, panelHelp)
 		return nil
 	}
+	if noun == "link" {
+		fmt.Fprint(w, linkHelp)
+		return nil
+	}
+	if noun == "status" {
+		fmt.Fprint(w, statusHelp)
+		return nil
+	}
+	if noun == "completion" {
+		fmt.Fprint(w, completionHelp)
+		return nil
+	}
+	nu := getNounUse()
 	if noun == "" {
 		fmt.Fprint(w, helpHeader)
 		fmt.Fprintln(w, "Command groups (berth help <group> lists its commands):")
 		for _, n := range r.nouns() {
-			fmt.Fprintf(w, "  %-14s %s\n", n, nounUse[n])
+			fmt.Fprintf(w, "  %-14s %s\n", n, nu[n])
 		}
 		fmt.Fprint(w, helpFooter)
 		return nil
@@ -427,7 +468,7 @@ func (r *registry) help(w io.Writer, noun string) error {
 	if len(specs) == 0 {
 		return fmt.Errorf("unknown command group %q; run berth help", noun)
 	}
-	fmt.Fprintf(w, "berth %s: %s\n\n", noun, nounUse[noun])
+	fmt.Fprintf(w, "berth %s: %s\n\n", noun, nu[noun])
 	if noun == "static" {
 		fmt.Fprintln(w, "  static publish <file-or-dir>       Alias of berth publish (see berth help publish)")
 	}

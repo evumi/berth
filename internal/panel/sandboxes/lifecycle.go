@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -13,6 +15,7 @@ import (
 
 const (
 	reaperBatchLimit       = 100
+	reaperConcurrency      = 8
 	reconcileCreatingGrace = 2 * time.Minute
 	reconcileRunningGrace  = 15 * time.Second
 )
@@ -43,13 +46,38 @@ func (m *Manager) ReapOnce(ctx context.Context) {
 	if err != nil {
 		m.log.Warn("reaper: list expired sandboxes", "err", err)
 	} else {
-		refreshNeeded := false
-		for _, ref := range refs {
-			if m.reapOne(ctx, ref, now) {
-				refreshNeeded = true
+		var refreshNeeded atomic.Bool
+		switch len(refs) {
+		case 0:
+		case 1:
+			if m.reapOne(ctx, refs[0], now) {
+				refreshNeeded.Store(true)
 			}
+		default:
+			workers := min(reaperConcurrency, len(refs))
+			jobs := make(chan core.SandboxRef, len(refs))
+			for _, ref := range refs {
+				jobs <- ref
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for ref := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						if m.reapOne(ctx, ref, now) {
+							refreshNeeded.Store(true)
+						}
+					}
+				}()
+			}
+			wg.Wait()
 		}
-		if refreshNeeded {
+		if refreshNeeded.Load() {
 			m.bestEffortRefreshRoutes(ctx)
 		}
 	}
@@ -564,6 +592,7 @@ func hasPositiveWarmPool(m map[string]int) bool {
 func buildPoolSync(settings core.SandboxPlatformSettings, hasRunsc bool) *agentpb.SandboxPoolSync {
 	var images []string
 	warm := map[string]int32{}
+	targetsByImage := map[string]*agentpb.SandboxPoolTarget{}
 	for _, key := range settings.PrepullTemplates {
 		if tpl, ok := LookupTemplate(key); ok && !slices.Contains(images, tpl.Image) {
 			images = append(images, tpl.Image)
@@ -577,6 +606,26 @@ func buildPoolSync(settings core.SandboxPlatformSettings, hasRunsc bool) *agentp
 			}
 			if tpl, ok := LookupTemplate(key); ok {
 				warm[tpl.Image] = int32(count)
+				cpu := tpl.DefaultCPUMilli
+				if cpu <= 0 {
+					cpu = core.DefaultSandboxCPUMilli
+				}
+				mem := tpl.DefaultMemoryMB
+				if mem <= 0 {
+					mem = core.DefaultSandboxMemoryMB
+				}
+				disk := tpl.DefaultDiskMB
+				if disk <= 0 {
+					disk = core.DefaultSandboxDiskMB
+				}
+				targetsByImage[tpl.Image] = &agentpb.SandboxPoolTarget{
+					Image:     tpl.Image,
+					Count:     int32(count),
+					CpuMilli:  int32(cpu),
+					MemoryMb:  int32(mem),
+					DiskMb:    int32(disk),
+					PidsLimit: int32(core.DefaultSandboxPids),
+				}
 				if !slices.Contains(images, tpl.Image) {
 					images = append(images, tpl.Image)
 				}
@@ -584,6 +633,16 @@ func buildPoolSync(settings core.SandboxPlatformSettings, hasRunsc bool) *agentp
 		}
 	}
 	sort.Strings(images)
+	var warmTargets []*agentpb.SandboxPoolTarget
+	if len(targetsByImage) > 0 {
+		warmTargets = make([]*agentpb.SandboxPoolTarget, 0, len(targetsByImage))
+		for _, t := range targetsByImage {
+			warmTargets = append(warmTargets, t)
+		}
+		sort.Slice(warmTargets, func(i, j int) bool {
+			return warmTargets[i].GetImage() < warmTargets[j].GetImage()
+		})
+	}
 	// Always prefer runsc on runsc-capable nodes; use standard runtime on non-runsc nodes ONLY
 	// when explicitly allowed by platform settings (fail closed otherwise).
 	useRunsc := hasRunsc || !settings.AllowStandardRuntime
@@ -591,6 +650,7 @@ func buildPoolSync(settings core.SandboxPlatformSettings, hasRunsc bool) *agentp
 		PrepullImages: images,
 		WarmPool:      warm,
 		UseRunsc:      useRunsc,
+		WarmTargets:   warmTargets,
 	}
 }
 

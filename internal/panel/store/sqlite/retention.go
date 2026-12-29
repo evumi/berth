@@ -125,14 +125,18 @@ func (s *orgStore) PruneDeployLogs(ctx context.Context, serviceID, environmentID
 
 // DeployLogScopes lists the (org, service, environment) groups that have a deployment
 // PruneDeployLogs would prune: prunable, not pruned yet, not serving, and too old or outside the
-// newest Keep (ranked like PruneDeployLogs: created_at, then rowid).
+// newest Keep (ranked like PruneDeployLogs: created_at, then rowid). Filtering logs_pruned = 0
+// first drives off the partial deployments_unpruned index so pruned history is never rescanned.
 func (s *systemStore) DeployLogScopes(ctx context.Context, r store.DeployLogRetention) ([]store.DeployScope, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT DISTINCT org_id, service_id, environment_id FROM (
-		SELECT org_id, service_id, environment_id, id, logs_pruned, status, created_at,
-			ROW_NUMBER() OVER (PARTITION BY org_id, service_id, environment_id ORDER BY created_at DESC, rowid DESC) AS rn
-		FROM deployments) AS deployments
-		WHERE logs_pruned = 0 AND status IN `+prunableStatuses+` AND (rn > ? OR created_at < ?) AND `+notServing+`
-		ORDER BY org_id, service_id, environment_id`, max(r.Keep, 0), ts(r.Since))
+	rows, err := s.d.q.QueryContext(ctx, `SELECT DISTINCT deployments.org_id, deployments.service_id, deployments.environment_id
+		FROM deployments
+		WHERE deployments.logs_pruned = 0 AND deployments.status IN `+prunableStatuses+` AND `+notServing+`
+		AND (deployments.created_at < ? OR deployments.id NOT IN (
+			SELECT d2.id FROM deployments d2
+			WHERE d2.org_id = deployments.org_id AND d2.service_id = deployments.service_id AND d2.environment_id = deployments.environment_id
+			ORDER BY d2.created_at DESC, d2.rowid DESC LIMIT ?
+		))
+		ORDER BY deployments.org_id, deployments.service_id, deployments.environment_id`, ts(r.Since), max(r.Keep, 0))
 	if err != nil {
 		return nil, err
 	}

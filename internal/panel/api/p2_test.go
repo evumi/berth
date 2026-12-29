@@ -209,6 +209,23 @@ volumes:
 	}
 }
 
+// Importing needs only projects:write, so it must not deploy: that takes the deploy scope.
+func TestComposeImportDoesNotDeploy(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	var got importResult
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/compose", map[string]any{
+		"compose_yaml": "services:\n  web:\n    image: nginx:1.27\n    ports: ['80']\n", "auto_deploy": true}, &got)
+	if len(got.Services) != 1 {
+		t.Fatalf("services = %d, want 1", len(got.Services))
+	}
+	ds, err := h.db.Org(w.orgA).Deployments(context.Background(), got.Services[0].ID, w.prod, 10)
+	must(t, err)
+	if len(ds) != 0 {
+		t.Fatalf("the import queued %d deployments", len(ds))
+	}
+}
+
 func TestComposeAndTemplateQuota(t *testing.T) {
 	h, w, _ := p2Harness(t)
 	c := w.owner

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -62,8 +63,10 @@ type yearShard struct {
 	year     int
 	path     string
 	db       *sql.DB
+	readDB   *sql.DB
 	readOnly bool
 	sealed   bool
+	meta     ShardMeta
 }
 
 type orgHandle struct {
@@ -72,10 +75,14 @@ type orgHandle struct {
 	dir     string
 	hotPath string
 
-	dbMu        sync.Mutex
-	hotDB       *sql.DB
-	yearDBs     map[int]*yearShard
-	sealedYears map[int]bool
+	dbMu          sync.Mutex
+	hotDB         *sql.DB
+	hotReadDB     *sql.DB
+	hotMeta       ShardMeta
+	hotMetaLoaded bool
+	yearDBs       map[int]*yearShard
+	yearMeta      map[int]ShardMeta
+	sealedYears   map[int]bool
 
 	writeMu sync.RWMutex
 
@@ -94,6 +101,7 @@ type systemHandle struct {
 	writeMu     sync.RWMutex
 	dbMu        sync.Mutex
 	hotDB       *sql.DB
+	hotReadDB   *sql.DB
 	yearDBs     map[int]*yearShard
 	sealedYears map[int]bool
 	lastUsed    time.Time
@@ -369,18 +377,22 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 		dir:      dir,
 		hotPath:  hotPath,
 		yearDBs:  map[int]*yearShard{},
+		yearMeta: map[int]ShardMeta{},
 		closedCh: make(chan struct{}),
 	}
 
 	// Verify ownership of existing shards before pooling.
 	if hotExists {
-		db, err := OpenWritableShard(ctx, hotPath, ShardMeta{
+		wdb, rdb, meta, err := OpenWritableShardPair(ctx, hotPath, ShardMeta{
 			Scope: ScopeOrg, OrgID: orgID, ShardKind: ShardKindHot,
 		}, false, initOrgHotSchema, s.now())
 		if err != nil {
 			return nil, err
 		}
-		h.hotDB = db
+		h.hotDB = wdb
+		h.hotReadDB = rdb
+		h.hotMeta = meta
+		h.hotMetaLoaded = true
 	} else if len(years) > 0 {
 		// Verify at least the newest existing yearly shard belongs to orgID.
 		y := years[len(years)-1]
@@ -393,6 +405,7 @@ func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create
 		}); err != nil {
 			return nil, err
 		}
+		h.yearMeta[y] = meta
 	}
 	return h, nil
 }
@@ -487,7 +500,7 @@ func (h *orgHandle) getHotDB(ctx context.Context, create bool, now time.Time) (*
 	if !create && !fileExists(h.hotPath) {
 		return nil, nil
 	}
-	db, err := OpenWritableShard(ctx, h.hotPath, ShardMeta{
+	wdb, rdb, meta, err := OpenWritableShardPair(ctx, h.hotPath, ShardMeta{
 		Scope: ScopeOrg, OrgID: h.orgID, ShardKind: ShardKindHot,
 	}, create, initOrgHotSchema, now)
 	if err != nil {
@@ -496,8 +509,32 @@ func (h *orgHandle) getHotDB(ctx context.Context, create bool, now time.Time) (*
 		}
 		return nil, err
 	}
-	h.hotDB = db
-	return db, nil
+	h.hotDB = wdb
+	h.hotReadDB = rdb
+	h.hotMeta = meta
+	h.hotMetaLoaded = true
+	return wdb, nil
+}
+
+func (h *orgHandle) getHotReadDB(ctx context.Context, now time.Time) (*sql.DB, error) {
+	h.dbMu.Lock()
+	if h.hotReadDB != nil {
+		rdb := h.hotReadDB
+		h.dbMu.Unlock()
+		return rdb, nil
+	}
+	h.dbMu.Unlock()
+	wdb, err := h.getHotDB(ctx, false, now)
+	if err != nil || wdb == nil {
+		return nil, err
+	}
+	h.dbMu.Lock()
+	rdb := h.hotReadDB
+	if rdb == nil {
+		rdb = h.hotDB
+	}
+	h.dbMu.Unlock()
+	return rdb, nil
 }
 
 func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now time.Time) (*sql.DB, error) {
@@ -510,6 +547,8 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			}
 			_ = closeYearShard(ys)
 			delete(h.yearDBs, year)
+		} else if !writable && ys.readDB != nil {
+			return ys.readDB, nil
 		} else {
 			return ys.db, nil
 		}
@@ -535,7 +574,11 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			}
 			return nil, err
 		}
-		h.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		h.yearDBs[year] = &yearShard{year: year, path: path, db: db, readDB: db, readOnly: true, sealed: meta.Sealed, meta: meta}
+		if h.yearMeta == nil {
+			h.yearMeta = map[int]ShardMeta{}
+		}
+		h.yearMeta[year] = meta
 		if meta.Sealed {
 			if h.sealedYears == nil {
 				h.sealedYears = map[int]bool{}
@@ -544,7 +587,7 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 		}
 		return db, nil
 	}
-	db, err := OpenWritableShard(ctx, path, expected, true, initOrgYearSchema, now)
+	wdb, rdb, meta, err := OpenWritableShardPair(ctx, path, expected, true, initOrgYearSchema, now)
 	if err != nil {
 		if errors.Is(err, ErrShardSealed) {
 			if h.sealedYears == nil {
@@ -554,12 +597,17 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 		}
 		return nil, err
 	}
-	h.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: false, sealed: false}
-	return db, nil
+	h.yearDBs[year] = &yearShard{year: year, path: path, db: wdb, readDB: rdb, readOnly: false, sealed: false, meta: meta}
+	if h.yearMeta == nil {
+		h.yearMeta = map[int]ShardMeta{}
+	}
+	h.yearMeta[year] = meta
+	return wdb, nil
 }
 
 func (h *orgHandle) closeYearLocked(year int) error {
 	delete(h.sealedYears, year)
+	delete(h.yearMeta, year)
 	ys, ok := h.yearDBs[year]
 	if !ok {
 		return nil
@@ -571,12 +619,21 @@ func (h *orgHandle) closeYearLocked(year int) error {
 func (h *orgHandle) closeDBs() error {
 	h.dbMu.Lock()
 	hot := h.hotDB
+	hotRead := h.hotReadDB
 	h.hotDB = nil
+	h.hotReadDB = nil
+	h.hotMetaLoaded = false
 	years := h.yearDBs
 	h.yearDBs = map[int]*yearShard{}
+	h.yearMeta = map[int]ShardMeta{}
 	h.dbMu.Unlock()
 
 	var firstErr error
+	if hotRead != nil && hotRead != hot {
+		if err := hotRead.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if hot != nil {
 		_, _ = hot.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := hot.Close(); err != nil && firstErr == nil {
@@ -608,7 +665,7 @@ func (sh *systemHandle) getHotDB(ctx context.Context, create bool, now time.Time
 	if !create && !fileExists(sh.hotPath) {
 		return nil, nil
 	}
-	db, err := OpenWritableShard(ctx, sh.hotPath, ShardMeta{
+	wdb, rdb, _, err := OpenWritableShardPair(ctx, sh.hotPath, ShardMeta{
 		Scope: ScopeSystem, ShardKind: ShardKindHot,
 	}, create, initSystemHotSchema, now)
 	if err != nil {
@@ -617,8 +674,31 @@ func (sh *systemHandle) getHotDB(ctx context.Context, create bool, now time.Time
 		}
 		return nil, err
 	}
-	sh.hotDB = db
-	return db, nil
+	sh.hotDB = wdb
+	sh.hotReadDB = rdb
+	return wdb, nil
+}
+
+func (sh *systemHandle) getHotReadDB(ctx context.Context, now time.Time) (*sql.DB, error) {
+	sh.dbMu.Lock()
+	sh.lastUsed = now
+	if sh.hotReadDB != nil {
+		rdb := sh.hotReadDB
+		sh.dbMu.Unlock()
+		return rdb, nil
+	}
+	sh.dbMu.Unlock()
+	wdb, err := sh.getHotDB(ctx, false, now)
+	if err != nil || wdb == nil {
+		return nil, err
+	}
+	sh.dbMu.Lock()
+	rdb := sh.hotReadDB
+	if rdb == nil {
+		rdb = sh.hotDB
+	}
+	sh.dbMu.Unlock()
+	return rdb, nil
 }
 
 func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, now time.Time) (*sql.DB, error) {
@@ -632,6 +712,8 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 			}
 			_ = closeYearShard(ys)
 			delete(sh.yearDBs, year)
+		} else if !writable && ys.readDB != nil {
+			return ys.readDB, nil
 		} else {
 			return ys.db, nil
 		}
@@ -656,7 +738,7 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 			}
 			return nil, err
 		}
-		sh.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		sh.yearDBs[year] = &yearShard{year: year, path: path, db: db, readDB: db, readOnly: true, sealed: meta.Sealed, meta: meta}
 		if meta.Sealed {
 			if sh.sealedYears == nil {
 				sh.sealedYears = map[int]bool{}
@@ -665,7 +747,7 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 		}
 		return db, nil
 	}
-	db, err := OpenWritableShard(ctx, path, expected, true, initSystemYearSchema, now)
+	wdb, rdb, meta, err := OpenWritableShardPair(ctx, path, expected, true, initSystemYearSchema, now)
 	if err != nil {
 		if errors.Is(err, ErrShardSealed) {
 			if sh.sealedYears == nil {
@@ -675,8 +757,8 @@ func (sh *systemHandle) getYearDB(ctx context.Context, year int, writable bool, 
 		}
 		return nil, err
 	}
-	sh.yearDBs[year] = &yearShard{year: year, path: path, db: db, readOnly: false, sealed: false}
-	return db, nil
+	sh.yearDBs[year] = &yearShard{year: year, path: path, db: wdb, readDB: rdb, readOnly: false, sealed: false, meta: meta}
+	return wdb, nil
 }
 
 func (sh *systemHandle) closeYearLocked(year int) error {
@@ -692,12 +774,19 @@ func (sh *systemHandle) closeYearLocked(year int) error {
 func (sh *systemHandle) closeDBs() error {
 	sh.dbMu.Lock()
 	hot := sh.hotDB
+	hotRead := sh.hotReadDB
 	sh.hotDB = nil
+	sh.hotReadDB = nil
 	years := sh.yearDBs
 	sh.yearDBs = map[int]*yearShard{}
 	sh.dbMu.Unlock()
 
 	var firstErr error
+	if hotRead != nil && hotRead != hot {
+		if err := hotRead.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if hot != nil {
 		_, _ = hot.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := hot.Close(); err != nil && firstErr == nil {
@@ -713,13 +802,20 @@ func (sh *systemHandle) closeDBs() error {
 }
 
 func closeYearShard(ys *yearShard) error {
-	if ys == nil || ys.db == nil {
+	if ys == nil {
 		return nil
+	}
+	var rerr error
+	if ys.readDB != nil && ys.readDB != ys.db {
+		rerr = ys.readDB.Close()
+	}
+	if ys.db == nil {
+		return rerr
 	}
 	if !ys.readOnly {
 		_, _ = ys.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
-	return ys.db.Close()
+	return errors.Join(rerr, ys.db.Close())
 }
 
 // ---- Lifecycle: sealing, expiry, and usage reporting ----
@@ -963,24 +1059,52 @@ func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string) (core.Telem
 	if !fileExists(hotPath) && len(years) == 0 {
 		return usage, nil
 	}
-	// Verify ownership before reporting bytes.
+	// Verify ownership before reporting bytes, reusing cached ShardMeta on the pooled handle
+	// so OrgUsage avoids repeatedly opening/closing every shard DB.
 	if fileExists(hotPath) {
-		meta, err := ReadShardMeta(ctx, hotPath)
-		if err != nil {
-			return usage, err
-		}
-		if err := matchShardMeta(meta, ShardMeta{Scope: ScopeOrg, OrgID: orgID, ShardKind: ShardKindHot}); err != nil {
+		h.dbMu.Lock()
+		meta, ok := h.hotMeta, h.hotMetaLoaded
+		h.dbMu.Unlock()
+		if !ok {
+			var rerr error
+			meta, rerr = ReadShardMeta(ctx, hotPath)
+			if rerr != nil {
+				return usage, rerr
+			}
+			if err := matchShardMeta(meta, ShardMeta{Scope: ScopeOrg, OrgID: orgID, ShardKind: ShardKindHot}); err != nil {
+				return usage, err
+			}
+			h.dbMu.Lock()
+			h.hotMeta = meta
+			h.hotMetaLoaded = true
+			h.dbMu.Unlock()
+		} else if err := matchShardMeta(meta, ShardMeta{Scope: ScopeOrg, OrgID: orgID, ShardKind: ShardKindHot}); err != nil {
 			return usage, err
 		}
 		usage.HotBytes = DBDiskBytes(hotPath)
 	}
 	for _, y := range years {
 		p := filepath.Join(dir, YearFileName(y))
-		meta, err := ReadShardMeta(ctx, p)
-		if err != nil {
-			return usage, err
-		}
-		if err := matchShardMeta(meta, ShardMeta{Scope: ScopeOrg, OrgID: orgID, ShardKind: ShardKindStatsYear, ShardYear: y}); err != nil {
+		h.dbMu.Lock()
+		meta, ok := h.yearMeta[y]
+		h.dbMu.Unlock()
+		want := ShardMeta{Scope: ScopeOrg, OrgID: orgID, ShardKind: ShardKindStatsYear, ShardYear: y}
+		if !ok {
+			var rerr error
+			meta, rerr = ReadShardMeta(ctx, p)
+			if rerr != nil {
+				return usage, rerr
+			}
+			if err := matchShardMeta(meta, want); err != nil {
+				return usage, err
+			}
+			h.dbMu.Lock()
+			if h.yearMeta == nil {
+				h.yearMeta = map[int]ShardMeta{}
+			}
+			h.yearMeta[y] = meta
+			h.dbMu.Unlock()
+		} else if err := matchShardMeta(meta, want); err != nil {
 			return usage, err
 		}
 		usage.WarmBytes += DBDiskBytes(p)
@@ -1042,11 +1166,15 @@ func (s *Store) WithOrgHot(ctx context.Context, orgID, orgSlug string, create bo
 	if create {
 		h.writeMu.Lock()
 		defer h.writeMu.Unlock()
-	} else {
-		h.writeMu.RLock()
-		defer h.writeMu.RUnlock()
+		db, err := h.getHotDB(ctx, true, s.now())
+		if err != nil || db == nil {
+			return err
+		}
+		return fn(db)
 	}
-	db, err := h.getHotDB(ctx, create, s.now())
+	h.writeMu.RLock()
+	defer h.writeMu.RUnlock()
+	db, err := h.getHotReadDB(ctx, s.now())
 	if err != nil || db == nil {
 		return err
 	}
@@ -1079,15 +1207,67 @@ func (s *Store) WithSystemHot(ctx context.Context, create bool, fn func(*sql.DB)
 	if create {
 		s.sys.writeMu.Lock()
 		defer s.sys.writeMu.Unlock()
-	} else {
-		s.sys.writeMu.RLock()
-		defer s.sys.writeMu.RUnlock()
+		db, err := s.sys.getHotDB(ctx, true, s.now())
+		if err != nil || db == nil {
+			return err
+		}
+		return fn(db)
 	}
-	db, err := s.sys.getHotDB(ctx, create, s.now())
+	s.sys.writeMu.RLock()
+	defer s.sys.writeMu.RUnlock()
+	db, err := s.sys.getHotReadDB(ctx, s.now())
 	if err != nil || db == nil {
 		return err
 	}
 	return fn(db)
+}
+
+// ReclaimOrgHot runs incremental vacuum + WAL truncate checkpoint once on an org's hot.db
+// if it exists, allowing SweepAll to coalesce reclamation after pruning all datasets.
+func (s *Store) ReclaimOrgHot(ctx context.Context, orgID, orgSlug string) error {
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return err
+	}
+	defer release()
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	hdb, err := h.getHotDB(ctx, false, s.now())
+	if err != nil || hdb == nil {
+		return err
+	}
+	ReclaimDB(ctx, hdb)
+	return nil
+}
+
+const telemetryPruneChunk = 2000
+
+// deleteInChunksYielding executes a bounded DELETE statement (whose last argument is
+// telemetryPruneChunk) in chunks, releasing and re-acquiring mu between full chunks so
+// concurrent ingest and read traffic is not starved. Caller MUST hold mu.Lock() on entry;
+// mu.Lock() is held on return.
+func deleteInChunksYielding(ctx context.Context, mu *sync.RWMutex, db *sql.DB, query string, args ...any) (int64, error) {
+	var total int64
+	for {
+		res, err := db.ExecContext(ctx, query, args...)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < telemetryPruneChunk {
+			return total, nil
+		}
+		mu.Unlock()
+		select {
+		case <-ctx.Done():
+			mu.Lock()
+			return total, ctx.Err()
+		default:
+			runtime.Gosched()
+		}
+		mu.Lock()
+	}
 }
 
 // WithSystemYear executes fn against telemetry/system/stats-<year>.db.

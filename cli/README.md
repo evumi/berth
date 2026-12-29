@@ -72,6 +72,12 @@ export BERTH_ORG=org_example        # optional defaults, also BERTH_PROJECT, BER
 
 Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `berth help <group>` every command of a group with its route, flags and the OAuth scope it needs. Organization, project, service and environment values are IDs, not display names; `--org`, `--project`, `--service` and `--env` fall back to `BERTH_ORG`, `BERTH_PROJECT`, `BERTH_SERVICE` and `BERTH_ENV`.
 
+`berth link --org org_example --service svc_example --env env_example` saves the same defaults for a directory in `.berth/project.json`. The CLI looks for it up to the repository root or your home directory; flags and `BERTH_*` variables come first, and for `berth publish` an existing `.berth/site.json` does too. The file can come from someone else's repository, so it is limited:
+
+- Its panel is used only when you are signed in to that panel, and never with `BERTH_TOKEN`. Otherwise the CLI says so and uses your default panel.
+- Its IDs apply only next to matching ones. `--service svc_other` does not use the linked environment.
+- Commands that change or remove something in place (`service delete`, `variable set`, `sql --write`) need their target as a flag or `BERTH_*` variable.
+
 | Group | What it covers |
 |---|---|
 | `org` | organization, quota, members, invitations, audit log, notifications, deployment `regions`, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
@@ -212,7 +218,7 @@ Publishing needs `deploy`. Creating a site, editing metadata or setting `--ttl`,
 
 Directory uploads in the CLI and browser share the same `.berthignore` rules. Patterns use Go `path.Match` syntax per path component. For example, `[Dd]rafts/` skips both directory names and `assets/**/*.map` excludes maps at every depth under `assets`. A later `!` pattern can include a file only if its parent directories are included.
 
-The CLI saves the input path and deployment binding in `.berth/site.json` in the working directory, or next to an outside input. The next `berth publish` reuses it and checks whether the live version changed. Without a saved deployment for this service and environment, publishing requires an empty site by default.
+The CLI saves the input path and deployment binding in `.berth/site.json` in the working directory, or next to an outside input. The next `berth publish` reuses it and checks whether the live version changed. `.berth/site-hashes.json` next to it is a cache of the published files, so the next publish of a directory sends only what changed. Deleting it is safe. Without a saved deployment for this service and environment, publishing requires an empty site by default.
 
 The CLI records accepted uploads separately from the last confirmed live version. If an upload fails or is cancelled, the previous version remains the base. If the panel confirms that the pending upload went live, the CLI can retry once against that exact ID. Changes from other publishers still produce a conflict.
 

@@ -660,3 +660,26 @@ func TestNewMigrationSentryScaleToZeroAndAttackModeCommands(t *testing.T) {
 		t.Fatalf("expected attack_mode with auto_trigger_rps in body: %s", req.Body)
 	}
 }
+
+func TestMatchRouteTrieZeroAllocsAndWildcards(t *testing.T) {
+	// Warm up sync.Once trie.
+	if c, ok := MatchRoute("GET", "/orgs/org_1/services/svc_1"); !ok || c.Name != "service get" {
+		t.Fatalf("warmup match failed: %v %v", ok, c.Name)
+	}
+	// Multi-segment static file-read tail wildcard.
+	if c, ok := MatchRoute("GET", "/orgs/org_1/deployments/dep_1/static-files/a/b/c.png"); !ok || c.Name != "static file-read" {
+		t.Fatalf("tail wildcard match failed: %v %v", ok, c.Name)
+	}
+	// Special project sandbox publish-static route.
+	if c, ok := MatchRoute("POST", "/orgs/org_1/projects/prj_1/sandboxes/sbx_1/publish-static"); !ok || c.Name != "sandbox publish-static" {
+		t.Fatalf("project sandbox publish-static failed: %v %v", ok, c.Name)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		_, _ = MatchRoute("GET", "/orgs/org_1/projects/prj_1/environments/env_1/kv/k?foo=1")
+		_, _ = MatchRoute("GET", "/nodes/resources")
+		_, _ = MatchRoute("GET", "/orgs/org_1/deployments/dep_1/static-files/assets/app.js")
+		_, _ = MatchRoute("POST", "/orgs/org_1/projects/prj_1/sandboxes/sbx_1/publish-static")
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs in MatchRoute trie, got %.1f", allocs)
+	}
+}

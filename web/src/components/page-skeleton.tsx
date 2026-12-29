@@ -1,33 +1,21 @@
-import * as React from 'react'
 import { useHydrated, useRouterState } from '@tanstack/react-router'
 import { LoadingSkeleton } from './loading'
 import { AnalyticsSkeleton, ConfigEditorSkeleton, EditorSkeleton, ResourceGridSkeleton, SkeletonTabs, TableSkeleton } from './loading-skeleton'
 import { SettingsSkeleton } from './settings-skeleton'
-import { Skeleton } from './ui/feedback'
-import { Logo } from './common'
+import { Skeleton } from './ui/skeleton'
+import { Logo } from './logo'
 import { cn } from '@/lib/utils'
 
 /** Pages use the available width up to 1600 px; reading sections may constrain further. */
 export const containerCls = 'mx-auto w-full max-w-[1600px] min-w-0 px-4 sm:px-6'
 
-/**
- * Pending content follows the destination; the surrounding shell stays mounted.
- * Client navigations defer mounting the skullet-measured tree by 150ms so fast/cached route
- * switches never pay synchronous getBoundingClientRect/getComputedStyle layout work.
- */
+/** Pending content follows the destination; the surrounding shell stays mounted. */
 export function RouteSkeleton({ immediate = false }: { immediate?: boolean } = {}) {
   // The SPA is prerendered once at '/'. Match its first frame even on deep links.
   const hydrated = useHydrated()
   const path = useRouterState({ select: (state) => state.location.pathname })
-  const [mounted, setMounted] = React.useState(() => immediate || typeof window === 'undefined')
-  React.useEffect(() => {
-    if (mounted) return
-    const id = window.setTimeout(() => setMounted(true), 150)
-    return () => window.clearTimeout(id)
-  }, [mounted])
-  if (!mounted) return null
   return (
-    <div className={immediate ? 'min-w-0 [animation:skeleton-appear_1ms_300ms_backwards]' : 'min-w-0 [animation:skeleton-appear_1ms_150ms_backwards]'}>
+    <div className={immediate ? 'min-w-0' : 'min-w-0 [animation:skeleton-appear_1ms_120ms_backwards]'}>
       <RouteSkeletonContent path={hydrated ? path : '/'} />
     </div>
   )

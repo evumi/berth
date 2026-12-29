@@ -4,10 +4,12 @@ package webui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -80,14 +82,15 @@ func NewWithOrigin(fsys fs.FS, origin func(*http.Request) string) http.Handler {
 		}
 	}
 	return &handler{
-		fsys:      fsys,
-		shell:     shell,
-		scriptSrc: scriptSources(shell),
-		styleSrc:  strings.Join(inlineHashes(shell, styleElem), " "),
-		hasNonce:  bytes.Contains(shell, noncePlaceholder),
-		hasOrigin: bytes.Contains(shell, originPlaceholder),
-		origin:    origin,
-		formatter: newFormatterAssets(),
+		fsys:         fsys,
+		shell:        shell,
+		scriptSrc:    scriptSources(shell),
+		styleSrc:     strings.Join(inlineHashes(shell, styleElem), " "),
+		preloadLinks: shellPreloadLinks(shell),
+		hasNonce:     bytes.Contains(shell, noncePlaceholder),
+		hasOrigin:    bytes.Contains(shell, originPlaceholder),
+		origin:       origin,
+		formatter:    newFormatterAssets(),
 	}
 }
 
@@ -98,6 +101,7 @@ type handler struct {
 	shell           []byte
 	scriptSrc       string
 	styleSrc        string
+	preloadLinks    []string
 	hasNonce        bool // the shell carries noncePlaceholder
 	hasOrigin       bool // the shell carries originPlaceholder
 	origin          func(*http.Request) string
@@ -108,9 +112,35 @@ var (
 	// An inline <script> element: attributes, then the body (raw text, hashed as is).
 	scriptElem = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
 	// An inline <style> element, as skullet's SSR output emits it (no nonce on the server).
-	styleElem = regexp.MustCompile(`(?is)<style\b([^>]*)>(.*?)</style\s*>`)
-	srcAttr   = regexp.MustCompile(`(?i)(^|\s)src\s*=`)
+	styleElem        = regexp.MustCompile(`(?is)<style\b([^>]*)>(.*?)</style\s*>`)
+	srcAttr          = regexp.MustCompile(`(?i)(^|\s)src\s*=`)
+	styleHrefRe      = regexp.MustCompile(`(?i)<link\b[^>]*rel=["']stylesheet["'][^>]*href=["'](/assets/[^"']+\.css)["']`)
+	moduleScriptRe   = regexp.MustCompile(`(?i)<script\b[^>]*type=["']module["'][^>]*src=["'](/assets/[^"']+\.js)["']`)
+	shellGzipPool    = sync.Pool{New: func() any { w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed); return w }}
 )
+
+func shellPreloadLinks(shell []byte) []string {
+	if len(shell) == 0 {
+		return nil
+	}
+	var links []string
+	seen := map[string]bool{}
+	for _, m := range styleHrefRe.FindAllSubmatch(shell, 4) {
+		href := string(m[1])
+		if !seen[href] {
+			seen[href] = true
+			links = append(links, "<"+href+">; rel=preload; as=style")
+		}
+	}
+	for _, m := range moduleScriptRe.FindAllSubmatch(shell, 4) {
+		src := string(m[1])
+		if !seen[src] {
+			seen[src] = true
+			links = append(links, "<"+src+">; rel=modulepreload")
+		}
+	}
+	return links
+}
 
 // scriptSources allows the app's own files and, by hash, exactly the inline scripts the shell
 // carries (theme boot, scroll restoration, router bootstrap). The hashes come from the built
@@ -193,7 +223,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if name != "" && !isShell(name) {
 		// Sidecars and build metadata are not public paths. In particular the compressed shell
 		// must never bypass nonce replacement by being requested directly.
-		if strings.HasSuffix(name, ".gz") || strings.HasPrefix(name, ".") {
+		if strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".br") || strings.HasPrefix(name, ".") {
 			http.NotFound(w, r)
 			return
 		}
@@ -235,11 +265,29 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.setSecurityHeaders(w, r, nonce)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Add("Vary", "Accept-Encoding")
+	for _, link := range h.preloadLinks {
+		w.Header().Add("Link", link)
+	}
 	// no-store, not just no-cache: the body carries this response's nonce.
 	w.Header().Set("Cache-Control", "no-cache, no-store")
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(body)
+	if r.Method == http.MethodHead {
+		return
 	}
+	if len(body) >= 1024 {
+		enc, ok := contentEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ","), false, true)
+		if ok && enc == "gzip" {
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := shellGzipPool.Get().(*gzip.Writer)
+			gz.Reset(w)
+			_, _ = gz.Write(body)
+			_ = gz.Close()
+			gz.Reset(io.Discard)
+			shellGzipPool.Put(gz)
+			return
+		}
+	}
+	_, _ = w.Write(body)
 }
 
 func isShell(name string) bool {

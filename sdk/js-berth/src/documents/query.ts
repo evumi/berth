@@ -57,8 +57,41 @@ export function compileFilter(filter: Filter = {}): Fragment {
           append({ sql: `${typeSQL(field)} IS ${operand ? 'NOT ' : ''}NULL`, args: [] });
         } else if (operator === '$in') {
           if (!Array.isArray(operand) || operand.length > 100) invalid('$in requires at most 100 scalar values');
-          const choices = operand.map(v => comparison(field, '=', v));
-          append({ sql: choices.length ? choices.map(c => `(${c.sql})`).join(' OR ') : '0', args: choices.flatMap(c => c.args) });
+          if (operand.length === 0) {
+            append({ sql: '0', args: [] });
+          } else {
+            const strings: string[] = [];
+            const numbers: number[] = [];
+            let hasNull = false, hasTrue = false, hasFalse = false;
+            for (const v of operand) {
+              scalar(v);
+              if (v === null) hasNull = true;
+              else if (v === true) hasTrue = true;
+              else if (v === false) hasFalse = true;
+              else if (typeof v === 'string') strings.push(v);
+              else numbers.push(v);
+            }
+            const type = typeSQL(field), expr = valueSQL(field);
+            const clauses: string[] = [], inArgs: SQLValue[] = [];
+            if (hasNull) clauses.push(`(${type} = 'null')`);
+            if (hasTrue) clauses.push(`(${type} = 'true')`);
+            if (hasFalse) clauses.push(`(${type} = 'false')`);
+            if (strings.length === 1) {
+              clauses.push(`(${type} = 'text' AND ${expr} = ?)`);
+              inArgs.push(strings[0]!);
+            } else if (strings.length > 1) {
+              clauses.push(`(${type} = 'text' AND ${expr} IN (${strings.map(() => '?').join(', ')}))`);
+              inArgs.push(...strings);
+            }
+            if (numbers.length === 1) {
+              clauses.push(`(${type} IN ('integer', 'real') AND ${expr} = ?)`);
+              inArgs.push(numbers[0]!);
+            } else if (numbers.length > 1) {
+              clauses.push(`(${type} IN ('integer', 'real') AND ${expr} IN (${numbers.map(() => '?').join(', ')}))`);
+              inArgs.push(...numbers);
+            }
+            append({ sql: clauses.join(' OR '), args: inArgs });
+          }
         } else if (operator === '$ne') {
           const equal = comparison(field, '=', operand);
           append({ sql: `NOT coalesce((${equal.sql}), 0)`, args: equal.args });

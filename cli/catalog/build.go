@@ -19,11 +19,12 @@ import (
 // query and JSON body, and how the answer is shown. Commands are data so that every route a
 // CLI token may call (the panel's bearer scope table) has one line here and one table-driven test.
 type spec struct {
-	name    string // "service get"
-	use     string
-	method  string
-	path    string // route under /api/v1; {x} is the value of --x
-	escaped []string
+	name               string // "service get"
+	use                string
+	method             string
+	path               string // route under /api/v1; {x} is the value of --x
+	cachedPlaceholders []string
+	escaped            []string
 	tail    string // final placeholder for a relative path spanning multiple segments
 	query   []qparam
 	body    []field
@@ -94,8 +95,6 @@ type invocation struct {
 	set map[string]bool
 }
 
-var placeholder = regexp.MustCompile(`\{([a-z_]+)\}`)
-
 // envDefaults are parameters a CLI shell session may pin with BERTH_* variables.
 var envDefaults = map[string]string{"org": "BERTH_ORG", "project": "BERTH_PROJECT", "service": "BERTH_SERVICE", "env": "BERTH_ENV"}
 
@@ -117,12 +116,30 @@ var flagUsage = map[string]string{
 // IDUsage is the help text of an ID parameter such as "org".
 func IDUsage(name string) string { return flagUsage[name] }
 
-func (s *spec) placeholders() []string {
+func scanPlaceholders(path string) []string {
 	var out []string
-	for _, m := range placeholder.FindAllStringSubmatch(s.path, -1) {
-		out = append(out, m[1])
+	for i := 0; i < len(path); i++ {
+		if path[i] != '{' {
+			continue
+		}
+		start := i + 1
+		j := start
+		for j < len(path) && ((path[j] >= 'a' && path[j] <= 'z') || path[j] == '_') {
+			j++
+		}
+		if j > start && j < len(path) && path[j] == '}' {
+			out = append(out, path[start:j])
+			i = j
+		}
 	}
 	return out
+}
+
+func (s *spec) placeholders() []string {
+	if s.cachedPlaceholders != nil {
+		return s.cachedPlaceholders
+	}
+	return scanPlaceholders(s.path)
 }
 
 // Loader supplies the content of a file parameter (--data-file, --value-file, --dir, ...).

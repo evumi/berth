@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -73,7 +74,27 @@ type Writer struct {
 	// at EdgeClosedURL, with a warning, so they fail closed.
 	PanelRelayURL string
 
-	mu sync.Mutex
+	mu          sync.Mutex
+	defaultHTTP *http.Client
+	confirmed   bool // true only after the last Apply confirmed with Traefik
+}
+
+func (w *Writer) httpClient() *http.Client {
+	if w.HTTP != nil {
+		return w.HTTP
+	}
+	if w.defaultHTTP == nil {
+		w.defaultHTTP = &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        16,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		}
+	}
+	return w.defaultHTTP
 }
 
 // Init creates the dynamic and certificate directories.
@@ -120,11 +141,6 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 	if last != "" && versionLess(req.GetVersion(), last) {
 		return &agentpb.ApplyRoutesResult{Version: last}, fmt.Sprintf("%v: %s < applied %s", ErrStale, req.GetVersion(), last), nil
 	}
-	if err := w.Init(); err != nil {
-		return nil, "", err
-	}
-	certDir := filepath.Join(w.Dir, certsDir)
-	keep := map[string]bool{}
 	for _, c := range req.GetCerts() {
 		if !certNameRE.MatchString(c.GetName()) || strings.Contains(c.GetName(), "..") {
 			return nil, "", fmt.Errorf("invalid certificate name %q", c.GetName())
@@ -132,12 +148,30 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 		if len(c.GetCertPem()) == 0 || len(c.GetKeyPem()) == 0 {
 			return nil, "", fmt.Errorf("certificate %q: empty cert or key", c.GetName())
 		}
+	}
+	if err := w.Init(); err != nil {
+		return nil, "", err
+	}
+	certDir := filepath.Join(w.Dir, certsDir)
+	keep := map[string]bool{}
+	certsChanged := false
+	for _, c := range req.GetCerts() {
 		crt, key := c.GetName()+".crt", c.GetName()+".key"
-		if err := writeFileIfChanged(filepath.Join(certDir, crt), c.GetCertPem(), 0o600); err != nil {
+		changed, err := writeFileIfChanged(filepath.Join(certDir, crt), c.GetCertPem(), 0o600)
+		if err != nil {
 			return nil, "", err
 		}
-		if err := writeFileIfChanged(filepath.Join(certDir, key), c.GetKeyPem(), 0o600); err != nil {
+		if changed {
+			certsChanged = true
+			w.confirmed = false
+		}
+		changed, err = writeFileIfChanged(filepath.Join(certDir, key), c.GetKeyPem(), 0o600)
+		if err != nil {
 			return nil, "", err
+		}
+		if changed {
+			certsChanged = true
+			w.confirmed = false
 		}
 		keep[crt], keep[key] = true, true
 	}
@@ -162,8 +196,19 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 		}
 		doc = bytes.ReplaceAll(doc, []byte(PanelRelayURLToken), []byte(relay))
 	}
-	if err := atomicfile.WriteVia(filepath.Join(w.Dir, stagingDir), filepath.Join(w.Dir, configFile), doc, 0o600); err != nil {
+	stagePath := filepath.Join(w.Dir, stagingDir)
+	configPath := filepath.Join(w.Dir, configFile)
+	// Force a rename when any cert/key file changed under the same path (Traefik only watches
+	// top-level config files, not certs/) or when the previous apply was not confirmed (or this
+	// Writer has not yet confirmed an apply).
+	forceReload := certsChanged || !w.confirmed
+	wrote, err := writeViaIfChanged(stagePath, configPath, doc, 0o600, forceReload)
+	if err != nil {
+		w.confirmed = false
 		return nil, "", err
+	}
+	if wrote {
+		w.confirmed = false
 	}
 	if err := w.saveVersion(req.GetVersion()); err != nil {
 		return nil, "", err
@@ -182,12 +227,32 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 	}
 
 	res = &agentpb.ApplyRoutesResult{Version: req.GetVersion()}
-	missing, err := w.confirm(ctx, req.GetExpectServices())
-	if err != nil {
-		return res, joinWarnings(relayWarn, "routes written but not confirmed: "+err.Error()), nil
+	var reload func() error
+	if !wrote {
+		// Even when files match a previously confirmed apply, if Traefik no longer reports the
+		// expected services (e.g. after a Traefik restart), trigger one atomic rename so its
+		// file provider reloads before polling continues.
+		reload = func() error {
+			w.confirmed = false
+			return atomicfile.WriteVia(stagePath, configPath, doc, 0o600)
+		}
+	}
+	missing, confirmErr, writeErr := w.confirm(ctx, req.GetExpectServices(), reload)
+	if writeErr != nil {
+		return nil, "", writeErr
+	}
+	if confirmErr != nil {
+		w.confirmed = false
+		return res, joinWarnings(relayWarn, "routes written but not confirmed: "+confirmErr.Error()), nil
 	}
 	if len(missing) > 0 {
+		w.confirmed = false
 		return res, joinWarnings(relayWarn, "routes written but Traefik does not show services: "+strings.Join(missing, ", ")), nil
+	}
+	// Without expected services nothing shows that Traefik loaded the document (older panels):
+	// keep the next apply writing it.
+	if len(req.GetExpectServices()) > 0 {
+		w.confirmed = true
 	}
 	res.Confirmed = true
 	return res, relayWarn, nil
@@ -195,13 +260,37 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 
 // writeFileIfChanged skips rewriting a cert or key whose bytes and permissions already match,
 // avoiding unnecessary fsyncs and Traefik TLS reloads when routes change without rotating certs.
-func writeFileIfChanged(path string, content []byte, mode os.FileMode) error {
+// It reports whether the file was written.
+func writeFileIfChanged(path string, content []byte, mode os.FileMode) (bool, error) {
+	if fileMatches(path, content, mode) {
+		return false, nil
+	}
+	if err := atomicfile.Write(path, content, mode); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// writeViaIfChanged skips rewriting berth.yaml when rendered bytes and permissions already match
+// and force is false, avoiding redundant fsyncs and Traefik file-provider reloads.
+// It reports whether the file was written.
+func writeViaIfChanged(stageDir, path string, content []byte, mode os.FileMode, force bool) (bool, error) {
+	if !force && fileMatches(path, content, mode) {
+		return false, nil
+	}
+	if err := atomicfile.WriteVia(stageDir, path, content, mode); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func fileMatches(path string, content []byte, mode os.FileMode) bool {
 	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == mode && info.Size() == int64(len(content)) {
 		if existing, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(existing, content) {
-			return nil
+			return true
 		}
 	}
-	return atomicfile.Write(path, content, mode)
+	return false
 }
 
 func joinWarnings(ws ...string) string {
@@ -214,22 +303,20 @@ func joinWarnings(ws ...string) string {
 	return strings.Join(out, "; ")
 }
 
-func (w *Writer) confirm(ctx context.Context, expect []string) (missing []string, err error) {
+func (w *Writer) confirm(ctx context.Context, expect []string, reload func() error) (missing []string, confirmErr, writeErr error) {
 	if len(expect) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	timeout := w.ConfirmTimeout
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	poll := w.PollInterval
-	if poll <= 0 {
-		poll = 250 * time.Millisecond
+	maxPoll := w.PollInterval
+	if maxPoll <= 0 {
+		maxPoll = 250 * time.Millisecond
 	}
-	client := w.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	}
+	wait := min(25*time.Millisecond, maxPoll)
+	client := w.httpClient()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	want := make([]string, 0, len(expect))
@@ -239,33 +326,129 @@ func (w *Writer) confirm(ctx context.Context, expect []string) (missing []string
 		}
 		want = append(want, s)
 	}
+	baseURL := strings.TrimRight(w.APIURL, "/") + "/api/http/services"
+	// Prefer direct /api/http/services/<name> lookups when confirming a small set (including the
+	// berth-config-<hash>@file marker) to avoid fetching and decoding the full service list on
+	// every poll. Fall back cleanly to listServices when the server doesn't implement the single
+	// service endpoint or when checking many services.
+	useSingle := len(want) <= 8
 	// known: a poll succeeded, so missing is real. A poll cut short by the deadline must not
 	// replace that answer with a transport error.
 	known := false
+	var probeBuf []string
 	for {
-		have, lerr := listServices(ctx, client, strings.TrimRight(w.APIURL, "/")+"/api/http/services")
+		m, lerr := probeServices(ctx, client, baseURL, want, &useSingle, probeBuf[:0])
 		if lerr == nil {
+			probeBuf = m
 			known = true
-			missing = missing[:0]
-			for _, s := range want {
-				if !have[s] {
-					missing = append(missing, s)
-				}
-			}
+			missing = append(missing[:0], m...)
 			if len(missing) == 0 {
-				return nil, nil
+				return nil, nil, nil
 			}
 		}
-		t := time.NewTimer(poll)
+		if reload != nil && ctx.Err() == nil {
+			fn := reload
+			reload = nil
+			if werr := fn(); werr != nil {
+				return nil, nil, werr
+			}
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			if known {
-				return missing, nil
+				return missing, nil, nil
 			}
-			return nil, lerr
+			return nil, lerr, nil
 		case <-t.C:
 		}
+		wait = min(wait*2, maxPoll)
+	}
+}
+
+// probeServices runs one Traefik API check for want. It clears *useSingle and falls back to
+// listServices in the same call when the server does not implement single-service lookups.
+func probeServices(ctx context.Context, client *http.Client, baseURL string, want []string, useSingle *bool, missing []string) ([]string, error) {
+	if *useSingle {
+		var supported bool
+		var err error
+		missing, supported, err = checkServicesSingle(ctx, client, baseURL, want, missing[:0])
+		if err != nil {
+			return nil, err
+		}
+		if supported {
+			return missing, nil
+		}
+		*useSingle = false
+	}
+	have, err := listServices(ctx, client, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	missing = missing[:0]
+	for _, s := range want {
+		if !have[s] {
+			missing = append(missing, s)
+		}
+	}
+	return missing, nil
+}
+
+// checkServicesSingle queries GET /api/http/services/<name> for each wanted service.
+// supported is false when the server returns a bare 404 (not Traefik's "service not found"
+// response) or unexpected status indicating the single-service route isn't implemented.
+func checkServicesSingle(ctx context.Context, client *http.Client, baseURL string, want, missing []string) ([]string, bool, error) {
+	for _, s := range want {
+		found, supported, err := getService(ctx, client, baseURL, s)
+		if err != nil {
+			return nil, true, err
+		}
+		if !supported {
+			return nil, false, nil
+		}
+		if !found {
+			missing = append(missing, s)
+		}
+	}
+	return missing, true, nil
+}
+
+func getService(ctx context.Context, client *http.Client, baseURL, name string) (found, supported bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/"+url.PathEscape(name), nil)
+	if err != nil {
+		return false, true, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, true, fmt.Errorf("traefik api: %w", err)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	if err != nil {
+		return false, true, fmt.Errorf("traefik api: %w", err)
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var item struct {
+			Name string `json:"name"`
+		}
+		if jerr := json.Unmarshal(body, &item); jerr != nil {
+			return false, false, nil
+		}
+		if item.Name != "" && item.Name != name {
+			return false, true, nil
+		}
+		return true, true, nil
+	case http.StatusNotFound:
+		// Real Traefik replies "service not found: <name>". A bare 404 or generic page means the
+		// endpoint isn't served here, so let the caller fall back to listServices.
+		if bytes.Contains(bytes.ToLower(body), []byte("service not found")) {
+			return false, true, nil
+		}
+		return false, false, nil
+	default:
+		return false, true, fmt.Errorf("traefik api: status %d", resp.StatusCode)
 	}
 }
 
@@ -348,5 +531,6 @@ func (w *Writer) saveVersion(v string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return atomicfile.Write(w.StateFile, b, 0o600)
+	_, err := writeFileIfChanged(w.StateFile, b, 0o600)
+	return err
 }

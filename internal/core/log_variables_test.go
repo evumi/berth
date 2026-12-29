@@ -234,3 +234,18 @@ func TestPublicHostnameOrderIndependentAndSkipsWildcard(t *testing.T) {
 		t.Fatalf("wildcard first: got %q, want app.berth.app", got)
 	}
 }
+
+func TestLogRedactionZeroAllocs(t *testing.T) {
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = LogSecretName("DATABASE_URL")
+		_ = LogSecretName("db_password")
+		_ = LogSecretName("REDIS_HOST")
+		_ = PublicLogVariable("DATA_DIR", "/home/node/.flowise")
+		_ = PublicLogVariable("DB_HOST", "db.internal:5432")
+		_ = PublicLogVariable("NODE_ENV", "production")
+		_ = PublicLogVariable("db_user", "postgres")
+		_ = PublicLogVariable("FEATURE_FLAG", "TRUE")
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs on ASCII log classification hot paths, got %.1f", allocs)
+	}
+}

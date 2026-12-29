@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,13 +20,23 @@ import (
 
 const labelMirrors = "berth.buildkit.mirrors"
 const buildkitMirrorConfigPath = "/tmp/berth-buildkitd.toml"
+const buildkitRegistryCAPath = "/tmp/berth-registry-ca.crt"
 const buildkitGHCRMirrorsEnv = "BERTH_BUILDKIT_GHCR_MIRRORS"
+
+type registryCA struct {
+	server string
+	caPEM  []byte
+}
 
 // Only node administrator settings are inherited. BuildKit mirrors also resolve tags,
 // so Docker's pull-only GHCR hosts.toml must not be imported as equivalent configuration.
 // No credentials or tenant build variables enter this registry configuration.
 // skipped counts Docker's plain-HTTP mirrors, which BuildKit never inherits.
 func (m *daemons) registryMirrors(ctx context.Context) (config []byte, hash string, skipped int, err error) {
+	return m.registryConfig(ctx, nil)
+}
+
+func (m *daemons) registryConfig(ctx context.Context, ca *registryCA) (config []byte, hash string, skipped int, err error) {
 	ghcr := configuredGHCRMirrors(os.Getenv(buildkitGHCRMirrorsEnv))
 	info, err := m.docker.Info(ctx, client.InfoOptions{})
 	if err != nil {
@@ -35,7 +46,7 @@ func (m *daemons) registryMirrors(ctx context.Context) (config []byte, hash stri
 	if info.Info.RegistryConfig != nil {
 		dockerHub, skipped = withoutPlainHTTP(info.Info.RegistryConfig.Mirrors)
 	}
-	config, hash, err = buildkitMirrorConfig(dockerHub, ghcr)
+	config, hash, err = buildkitRegistryConfig(dockerHub, ghcr, ca)
 	return config, hash, skipped, err
 }
 
@@ -64,13 +75,29 @@ func configuredGHCRMirrors(value string) []string {
 	return mirrors
 }
 
+func normalizeRegistryHost(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "https://"), "http://")
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || len(s) > 255 || strings.ContainsAny(s, " /\\\t\r\n@#?") {
+		return "", errors.New("build: invalid registry server host")
+	}
+	return strings.ToLower(s), nil
+}
+
 func buildkitMirrorConfig(dockerHub, ghcr []string) ([]byte, string, error) {
-	if len(dockerHub) == 0 && len(ghcr) == 0 {
+	return buildkitRegistryConfig(dockerHub, ghcr, nil)
+}
+
+func buildkitRegistryConfig(dockerHub, ghcr []string, ca *registryCA) ([]byte, string, error) {
+	hasCA := ca != nil && strings.TrimSpace(ca.server) != "" && len(bytes.TrimSpace(ca.caPEM)) > 0
+	if len(dockerHub) == 0 && len(ghcr) == 0 && !hasCA {
 		return nil, "", nil
 	}
 	type registryConfig struct {
 		Mirrors []string `toml:"mirrors,omitempty"`
 		HTTP    bool     `toml:"http"`
+		CA      []string `toml:"ca,omitempty"`
 	}
 	registries := map[string]registryConfig{}
 	sources := []struct {
@@ -116,6 +143,20 @@ func buildkitMirrorConfig(dockerHub, ghcr []string) ([]byte, string, error) {
 		}
 		registries[source.host] = registryConfig{Mirrors: mirrors, HTTP: false}
 	}
+	if hasCA {
+		host, err := normalizeRegistryHost(ca.server)
+		if err != nil {
+			return nil, "", err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(ca.caPEM) {
+			return nil, "", errors.New("build: invalid registry CA certificate PEM")
+		}
+		entry := registries[host]
+		entry.HTTP = false
+		entry.CA = []string{buildkitRegistryCAPath}
+		registries[host] = entry
+	}
 	config := struct {
 		Registry map[string]registryConfig `toml:"registry"`
 	}{Registry: registries}
@@ -123,21 +164,40 @@ func buildkitMirrorConfig(dockerHub, ghcr []string) ([]byte, string, error) {
 	if err := toml.NewEncoder(&b).Encode(config); err != nil {
 		return nil, "", errors.New("build: encode registry mirror configuration")
 	}
-	sum := sha256.Sum256(b.Bytes())
-	return b.Bytes(), hex.EncodeToString(sum[:]), nil
+	h := sha256.New()
+	h.Write(b.Bytes())
+	if hasCA {
+		h.Write([]byte{0})
+		h.Write(ca.caPEM)
+	}
+	return b.Bytes(), hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (m *daemons) copyMirrorConfig(ctx context.Context, name string, config []byte) error {
-	if len(config) == 0 {
+	return m.copyRegistryConfig(ctx, name, config, nil)
+}
+
+func (m *daemons) copyRegistryConfig(ctx context.Context, name string, config, caPEM []byte) error {
+	if len(config) == 0 && len(caPEM) == 0 {
 		return nil
 	}
 	var archive bytes.Buffer
 	tw := tar.NewWriter(&archive)
-	if err := tw.WriteHeader(&tar.Header{Name: "berth-buildkitd.toml", Mode: 0644, Size: int64(len(config)), Typeflag: tar.TypeReg}); err != nil {
-		return err
+	if len(config) > 0 {
+		if err := tw.WriteHeader(&tar.Header{Name: "berth-buildkitd.toml", Mode: 0644, Size: int64(len(config)), Typeflag: tar.TypeReg}); err != nil {
+			return err
+		}
+		if _, err := tw.Write(config); err != nil {
+			return err
+		}
 	}
-	if _, err := tw.Write(config); err != nil {
-		return err
+	if len(caPEM) > 0 {
+		if err := tw.WriteHeader(&tar.Header{Name: "berth-registry-ca.crt", Mode: 0644, Size: int64(len(caPEM)), Typeflag: tar.TypeReg}); err != nil {
+			return err
+		}
+		if _, err := tw.Write(caPEM); err != nil {
+			return err
+		}
 	}
 	if err := tw.Close(); err != nil {
 		return err

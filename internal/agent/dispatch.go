@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -113,6 +114,14 @@ type dispatcher struct {
 	httpSem   chan struct{}
 	runnerSem chan struct{}
 	jobs      jobTable
+
+	// Redaction context of recently invoked containers, by backend address (invoke.go).
+	invokeMu     sync.Mutex
+	invokeByAddr map[string]*invokeTarget
+
+	// Verified staged static .site metadata cache (static.go).
+	staticCacheMu sync.Mutex
+	staticCache   map[string]verifiedStaticEntry
 }
 
 // DatabaseImporter runs RunImport (*dbimport.Runner).
@@ -588,6 +597,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Run{Run: r}}
 
 	case *agentpb.PanelMessage_Stop:
+		d.invalidateInvoke(c.Stop.GetContainerId())
 		if err := d.rt.StopContainer(ctx, c.Stop); err != nil {
 			return fail(err, nil)
 		}
@@ -610,6 +620,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: r}}
 
 	case *agentpb.PanelMessage_Remove:
+		if c.Remove.GetContainerId() != "" {
+			d.invalidateInvoke(c.Remove.GetContainerId())
+		}
 		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() == "" && c.Remove.GetJobRunId() != "" {
 			return d.removeJob(ctx, c.Remove.GetJobRunId(), c.Remove.GetOrgId())
 		}
@@ -730,11 +743,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(fmt.Errorf("trust registry: %w", err), redact.New(authSecrets(c.Pull.GetAuth())))
 		}
 		red := redact.New(authSecrets(c.Pull.GetAuth()))
+		pctx := docker.WithPullOrg(ctx, c.Pull.GetOrgId(), c.Pull.GetProjectId())
 		var err error
 		if c.Pull.GetProgress() {
-			err = d.pullWithProgress(ctx, id, c.Pull, red)
+			err = d.pullWithProgress(pctx, id, c.Pull, red)
 		} else {
-			err = d.rt.PullImage(ctx, c.Pull.GetImage(), c.Pull.GetAuth())
+			err = d.rt.PullImage(pctx, c.Pull.GetImage(), c.Pull.GetAuth())
 		}
 		if err != nil {
 			return fail(err, red)
@@ -1472,6 +1486,63 @@ func collectCreateSandboxSecrets(req *agentpb.CreateSandbox) []string {
 	return vals
 }
 
+const (
+	buildLogBatchBytes = 32 << 10
+	buildLogWindow     = 30 * time.Millisecond
+)
+
+// buildLogBatcher joins build log lines into chunks. Only build logs: their lines have no time
+// of their own, while a chunk of container logs carries the one timestamp the panel stores and
+// resumes from.
+type buildLogBatcher struct {
+	emit func([]byte)
+
+	mu     sync.Mutex // held while emitting, so batches and Close keep their order
+	buf    []byte
+	timer  *time.Timer
+	closed bool
+}
+
+func (b *buildLogBatcher) Add(line []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || len(line) == 0 {
+		return
+	}
+	if len(b.buf)+len(line) > buildLogBatchBytes {
+		b.flushLocked()
+	}
+	b.buf = append(b.buf, line...)
+	if len(b.buf) >= buildLogBatchBytes {
+		b.flushLocked()
+	} else if b.timer == nil {
+		b.timer = time.AfterFunc(buildLogWindow, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.flushLocked()
+		})
+	}
+}
+
+func (b *buildLogBatcher) flushLocked() {
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
+	if len(b.buf) > 0 {
+		b.emit(bytes.Clone(b.buf))
+		b.buf = b.buf[:0]
+	}
+}
+
+// Close emits what is left; nothing is emitted after it returns.
+func (b *buildLogBatcher) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.flushLocked()
+	b.closed = true
+}
+
 func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.StreamLogs) *agentpb.CommandResult {
 	err := d.rt.Logs(ctx, req, func(l docker.LogLine) {
 		d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
@@ -1520,26 +1591,32 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 		cancel()
 		d.removeStream(id)
 	}()
-	// A push target: build into the local Docker store, then push through dockerd (which
-	// trusts the registry CA via certs.d); see dockerPusher.
+	// When push.CaPem is supplied, pass Push through to berth-builder so BuildKit pushes
+	// directly via ExporterImage (+ remoteRegistryCache) without redundant docker load + PushImage.
+	// Legacy panels without CaPem build locally and push through dockerd via certs.d.
 	push := req.GetPush()
 	if push.GetServer() != "" && d.pusher != nil {
 		if err := d.trustRegistry(push); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}
-		local := proto.Clone(req).(*agentpb.Build)
-		local.Push = nil
-		req = local
+		if push.GetCaPem() == "" {
+			local := proto.Clone(req).(*agentpb.Build)
+			local.Push = nil
+			req = local
+		} else {
+			push = nil
+		}
 	} else {
 		push = nil
 	}
-	var mu sync.Mutex // the builder may log from several goroutines
-	lw := redact.NewLineWriter(red, func(line []byte) {
+	batch := &buildLogBatcher{emit: func(data []byte) {
 		d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
 			StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD,
-			AtUnixNano: time.Now().UnixNano(), Data: line,
+			AtUnixNano: time.Now().UnixNano(), Data: data,
 		}}})
-	})
+	}}
+	var mu sync.Mutex // the builder may log from several goroutines
+	lw := redact.NewLineWriter(red, batch.Add)
 	res, err := d.builder.Build(ctx, req, func(chunk []byte) {
 		mu.Lock()
 		_, _ = lw.Write(chunk)
@@ -1548,6 +1625,7 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 	mu.Lock()
 	lw.Flush()
 	mu.Unlock()
+	batch.Close()
 	d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
 		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD, AtUnixNano: time.Now().UnixNano(), Eof: true,
 	}}})

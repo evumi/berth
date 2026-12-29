@@ -2,6 +2,8 @@ export type JSONScalar = string | number | boolean | null;
 export type JSONValue = JSONScalar | JSONValue[] | { [key: string]: JSONValue };
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
 
+const utf8 = new TextEncoder();
+
 export class DocumentError extends Error {
   constructor(public readonly code: 'invalid_input' | 'database_error' | 'invalid_data', message: string) {
     super(message);
@@ -47,11 +49,20 @@ export function validateJSON(value: unknown, ancestors = new Set<object>(), dept
   ancestors.delete(value);
 }
 
+/** Serializes an already-validated JSON value and checks the 1 MiB UTF-8 byte limit. */
+export function serializeValidatedJSON(value: unknown): string {
+  const text = JSON.stringify(value);
+  // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes, so length * 3 <= MAX_DOCUMENT_BYTES
+  // guarantees the UTF-8 byte size fits without allocating a TextEncoder buffer.
+  if (text.length * 3 > MAX_DOCUMENT_BYTES && utf8.encode(text).byteLength > MAX_DOCUMENT_BYTES) {
+    invalid('Document exceeds 1 MiB');
+  }
+  return text;
+}
+
 export function jsonText(value: unknown): string {
   validateJSON(value);
-  const text = JSON.stringify(value);
-  if (new TextEncoder().encode(text).byteLength > MAX_DOCUMENT_BYTES) invalid('Document exceeds 1 MiB');
-  return text;
+  return serializeValidatedJSON(value);
 }
 
 export function scalar(value: unknown): asserts value is JSONScalar {

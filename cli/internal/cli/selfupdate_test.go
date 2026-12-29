@@ -161,7 +161,7 @@ func TestSelfUpdateCheckAndSize(t *testing.T) {
 		t.Error("bad --version accepted")
 	}
 	// The panel updater keeps its own group.
-	if len(reg.byNoun["update"]) == 0 {
+	if len(getRegistry().byNoun["update"]) == 0 {
 		t.Error("the panel updater group is gone")
 	}
 }

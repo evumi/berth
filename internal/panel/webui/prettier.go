@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -29,6 +30,7 @@ type formatterEntry struct {
 	file    formatterFile
 	mu      sync.Mutex
 	data    []byte
+	gzData  []byte
 	loading chan struct{}
 	retryAt time.Time
 }
@@ -68,15 +70,20 @@ func newFormatterAssets() *formatterAssets {
 // A finite allowlist bounds memory, and concurrent callers share each verified download.
 // Failed fetches have a cooldown so an unavailable CDN cannot cause a request storm.
 func (a *formatterAssets) load(ctx context.Context, name string, entry *formatterEntry) ([]byte, error) {
+	data, _, err := a.loadWithGzip(ctx, name, entry)
+	return data, err
+}
+
+func (a *formatterAssets) loadWithGzip(ctx context.Context, name string, entry *formatterEntry) ([]byte, []byte, error) {
 	entry.mu.Lock()
 	if entry.data != nil {
-		data := entry.data
+		data, gz := entry.data, entry.gzData
 		entry.mu.Unlock()
-		return data, nil
+		return data, gz, nil
 	}
 	if time.Now().Before(entry.retryAt) {
 		entry.mu.Unlock()
-		return nil, fmt.Errorf("formatter resource unavailable")
+		return nil, nil, fmt.Errorf("formatter resource unavailable")
 	}
 	if entry.loading == nil {
 		entry.loading = make(chan struct{})
@@ -86,14 +93,14 @@ func (a *formatterAssets) load(ctx context.Context, name string, entry *formatte
 	entry.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	case <-loading:
 		entry.mu.Lock()
 		defer entry.mu.Unlock()
 		if entry.data == nil {
-			return nil, fmt.Errorf("formatter resource unavailable")
+			return nil, nil, fmt.Errorf("formatter resource unavailable")
 		}
-		return entry.data, nil
+		return entry.data, entry.gzData, nil
 	}
 }
 
@@ -101,11 +108,11 @@ func (a *formatterAssets) download(name string, entry *formatterEntry) {
 	// A caller closing their editor must not cancel a download another editor awaits.
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	var data []byte
+	var data, gzData []byte
 	defer func() {
 		entry.mu.Lock()
 		defer entry.mu.Unlock()
-		entry.data = data
+		entry.data, entry.gzData = data, gzData
 		if data == nil {
 			entry.retryAt = time.Now().Add(30 * time.Second)
 		}
@@ -138,6 +145,12 @@ func (a *formatterAssets) download(name string, entry *formatterEntry) {
 	if hex.EncodeToString(sum[:]) != entry.file.SHA256 {
 		return
 	}
+	var buf bytes.Buffer
+	if zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed); err == nil {
+		if _, err := zw.Write(body); err == nil && zw.Close() == nil && buf.Len() < len(body) {
+			gzData = buf.Bytes()
+		}
+	}
 	data = body
 }
 
@@ -153,7 +166,7 @@ func (h *handler) serveFormatter(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	h.setSecurityHeaders(w, r, "")
-	data, err := a.load(r.Context(), name, entry)
+	data, gzData, err := a.loadWithGzip(r.Context(), name, entry)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Retry-After", "30")
@@ -162,6 +175,16 @@ func (h *handler) serveFormatter(w http.ResponseWriter, r *http.Request) bool {
 	}
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Add("Vary", "Accept-Encoding")
+	if len(gzData) > 0 {
+		enc, ok := contentEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ","), false, true)
+		if ok && enc == "gzip" {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"`+entry.file.SHA256+`-gz"`)
+			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(gzData))
+			return true
+		}
+	}
 	w.Header().Set("ETag", `"`+entry.file.SHA256+`"`)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	return true

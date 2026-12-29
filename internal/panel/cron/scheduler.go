@@ -11,6 +11,20 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
+// nextMinuteDelay returns the duration until the next minute boundary after now,
+// clamped to [50ms, time.Minute] so clock steps are handled promptly.
+func nextMinuteDelay(now time.Time) time.Duration {
+	next := now.Truncate(time.Minute).Add(time.Minute)
+	d := next.Sub(now)
+	if d < 50*time.Millisecond {
+		return 50 * time.Millisecond
+	}
+	if d > time.Minute {
+		return time.Minute
+	}
+	return d
+}
+
 // Run recovers runs a previous panel left behind, then schedules and dispatches until ctx ends.
 func (m *Manager) Run(ctx context.Context) error {
 	m.init()
@@ -18,12 +32,17 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.runCtx = ctx
 	m.mu.Unlock()
 	m.Recover(ctx)
-	m.Evaluate(ctx, m.now())
+	now := m.now()
+	m.Evaluate(ctx, now)
 	m.Dispatch(ctx)
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	lastMinute := m.now().Truncate(time.Minute)
-	lastDispatch, lastPrune := m.now(), time.Time{}
+
+	minTimer := time.NewTimer(nextMinuteDelay(now))
+	defer minTimer.Stop()
+	dispatchTick := time.NewTicker(dispatchEvery)
+	defer dispatchTick.Stop()
+
+	lastMinute := now.Truncate(time.Minute)
+	lastPrune := time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -32,17 +51,26 @@ func (m *Manager) Run(ctx context.Context) error {
 			return nil
 		case <-m.kickCh:
 			m.Dispatch(ctx)
-		case <-tick.C:
-			now := m.now()
-			if min := now.Truncate(time.Minute); !min.Equal(lastMinute) { // the clock may step back
-				lastMinute = min
+		case <-minTimer.C:
+			now = m.now()
+			if curMin := now.Truncate(time.Minute); !curMin.Equal(lastMinute) { // the clock may step back
+				lastMinute = curMin
 				m.Evaluate(ctx, now)
 				m.Dispatch(ctx)
-				lastDispatch = now
-			} else if now.Sub(lastDispatch) >= dispatchEvery {
-				m.Dispatch(ctx)
-				lastDispatch = now
 			}
+			minTimer.Reset(nextMinuteDelay(now))
+			if now.Sub(lastPrune) >= pruneEvery {
+				lastPrune = now
+				m.prune(ctx, now)
+			}
+		case <-dispatchTick.C:
+			now = m.now()
+			if curMin := now.Truncate(time.Minute); !curMin.Equal(lastMinute) {
+				lastMinute = curMin
+				m.Evaluate(ctx, now)
+				minTimer.Reset(nextMinuteDelay(now))
+			}
+			m.Dispatch(ctx)
 			if now.Sub(lastPrune) >= pruneEvery {
 				lastPrune = now
 				m.prune(ctx, now)
@@ -60,6 +88,12 @@ func (m *Manager) Recover(ctx context.Context) {
 		m.log().Warn("cron recovery", "err", err)
 		return
 	}
+	m.recoverRuns(ctx, runs)
+}
+
+// recoverRuns takes over the runs nobody observes any more: a previous panel's, or this one's
+// after a store error ended the observer early. Until then the job's later slots are skipped.
+func (m *Manager) recoverRuns(ctx context.Context, runs []store.CronRun) {
 	for _, r := range runs {
 		if r.Status == store.RunQueued {
 			continue
@@ -72,7 +106,7 @@ func (m *Manager) Recover(ctx context.Context) {
 		if r.ExecutionKind != "command" || r.NodeID == "" {
 			m.mu.Unlock()
 			r.Status, r.FinishedAt, r.Error = store.RunResultUnknown, m.now(), "the panel lost the response; this run will not be sent again"
-			if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil && !errors.Is(err, core.ErrNotFound) {
+			if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil && !errors.Is(err, core.ErrNotFound) && !errors.Is(err, core.ErrConflict) {
 				m.log().Warn("cron recovery", "run", r.ID, "err", err)
 			}
 			continue
@@ -80,7 +114,9 @@ func (m *Manager) Recover(ctx context.Context) {
 		r.Status, r.Error = store.RunRecovering, "waiting for the original node to report the execution result"
 		if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil {
 			m.mu.Unlock()
-			m.log().Warn("cron recovery", "run", r.ID, "err", err)
+			if !errors.Is(err, core.ErrConflict) { // it ended after the list was read
+				m.log().Warn("cron recovery", "run", r.ID, "err", err)
+			}
 			continue
 		}
 		m.startLocked(ctx, r)
@@ -376,17 +412,18 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 }
 
 // Dispatch starts queued runs, oldest first, at most MaxConcurrent per project.
+// It first recovers unobserved runs from the same list, so an idle panel reads it once.
 func (m *Manager) Dispatch(ctx context.Context) {
 	m.init()
 	if ctx.Err() != nil {
 		return
 	}
-	m.Recover(ctx)
 	runs, err := m.Store.System().UnfinishedCronRuns(ctx)
 	if err != nil {
 		m.log().Warn("cron dispatch", "err", err)
 		return
 	}
+	m.recoverRuns(ctx, runs)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	busy := map[string]int{}

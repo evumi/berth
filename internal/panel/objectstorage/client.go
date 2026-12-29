@@ -3,6 +3,7 @@ package objectstorage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -14,6 +15,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -23,6 +26,16 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/signer"
 )
+
+const (
+	vaultTokenTTL   = 10 * time.Minute
+	maxPooledS3     = 128
+	maxPooledTrans  = 128
+)
+
+type batchDeleter interface {
+	DeleteBatch(ctx context.Context, bucket string, keys []string) error
+}
 
 // primary is the member the panel talks to for administration and console data: the head of a
 // single source, or for a cluster the first member that has a routable instance (the head first),
@@ -133,17 +146,110 @@ func (m *Manager) localClientAs(ctx context.Context, os store.OrgStore, service,
 			continue
 		}
 		endpoint := "http://" + ap.String()
-		tr := fixedTransport(ap.String())
+		tr := m.pooledLocalTransport(ap.String())
 		return m.newClient(ctx, Connection{endpoint, Region, cred.AccessKey, cred.SecretKey, tr})
 	}
 	return nil, unavailable()
 }
+
+func (m *Manager) pooledLocalTransport(address string) *http.Transport {
+	m.clientMu.RLock()
+	tr := m.transports[address]
+	m.clientMu.RUnlock()
+	if tr != nil {
+		return tr
+	}
+	m.clientMu.Lock()
+	defer m.clientMu.Unlock()
+	if tr = m.transports[address]; tr != nil {
+		return tr
+	}
+	if m.transports == nil {
+		m.transports = make(map[string]*http.Transport)
+	}
+	if len(m.transports) >= maxPooledTrans {
+		for k, old := range m.transports {
+			old.CloseIdleConnections()
+			delete(m.transports, k)
+		}
+	}
+	tr = fixedTransport(address)
+	m.transports[address] = tr
+	return tr
+}
+
+func (m *Manager) pooledExternalTransport() *http.Transport {
+	m.clientMu.RLock()
+	tr := m.extTr
+	m.clientMu.RUnlock()
+	if tr != nil {
+		return tr
+	}
+	m.clientMu.Lock()
+	defer m.clientMu.Unlock()
+	if m.extTr == nil {
+		m.extTr = newExternalTransport()
+	}
+	return m.extTr
+}
+
+func (m *Manager) externalConnection(endpoint, region string, c credential) (Connection, error) {
+	conn, err := validateExternalEndpoint(endpoint, region, c)
+	if err != nil {
+		return Connection{}, err
+	}
+	conn.Transport = m.pooledExternalTransport()
+	return conn, nil
+}
+
+func clientCacheKey(c Connection) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(c.Endpoint))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(c.Region))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(c.AccessKey))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(c.SecretKey))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func (m *Manager) newClient(ctx context.Context, c Connection) (Client, error) {
 	if m.Client != nil {
 		return m.Client(ctx, c)
 	}
-	return newS3Client(c)
+	if c.Region == "" {
+		c.Region = Region
+	}
+	key := clientCacheKey(c)
+	m.clientMu.RLock()
+	cached := m.s3Pool[key]
+	m.clientMu.RUnlock()
+	if cached != nil {
+		return cached, nil
+	}
+	created, err := newS3Client(c)
+	if err != nil {
+		return nil, err
+	}
+	sc, ok := created.(*s3Client)
+	if !ok {
+		return created, nil
+	}
+	m.clientMu.Lock()
+	if m.s3Pool == nil {
+		m.s3Pool = make(map[[32]byte]*s3Client)
+	}
+	if len(m.s3Pool) >= maxPooledS3 {
+		clear(m.s3Pool)
+	}
+	m.s3Pool[key] = sc
+	m.clientMu.Unlock()
+	return sc, nil
 }
+
 func fixedTransport(address string) *http.Transport {
 	d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -151,13 +257,14 @@ func fixedTransport(address string) *http.Transport {
 			return nil, errors.New("unexpected storage backend")
 		}
 		return d.DialContext(ctx, network, address)
-	}, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 30 * time.Second, MaxIdleConns: 4}
+	}, ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 60 * time.Second, MaxIdleConns: 64, MaxIdleConnsPerHost: 32}
 }
 
 func publicAddress(ip netip.Addr) bool {
 	return outbound.PublicGuard{}.Allowed(ip, 443)
 }
-func externalConnection(endpoint, region string, c credential) (Connection, error) {
+
+func validateExternalEndpoint(endpoint, region string, c credential) (Connection, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return Connection{}, invalid("endpoint", "Use an HTTPS S3 endpoint without a path, query or credentials.")
@@ -165,8 +272,15 @@ func externalConnection(endpoint, region string, c credential) (Connection, erro
 	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && !publicAddress(ip) {
 		return Connection{}, invalid("endpoint", "External storage must use a public address.")
 	}
+	if region == "" {
+		region = Region
+	}
+	return Connection{Endpoint: strings.TrimRight(endpoint, "/"), Region: region, AccessKey: c.AccessKey, SecretKey: c.SecretKey}, nil
+}
+
+func newExternalTransport() *http.Transport {
 	dial := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: time.Minute, IdleConnTimeout: 30 * time.Second, MaxIdleConns: 4}
+	tr := &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: time.Minute, IdleConnTimeout: 60 * time.Second, MaxIdleConns: 64, MaxIdleConnsPerHost: 16}
 	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
@@ -194,17 +308,27 @@ func externalConnection(endpoint, region string, c credential) (Connection, erro
 		}
 		return nil, last
 	}
-	if region == "" {
-		region = Region
+	return tr
+}
+
+func externalConnection(endpoint, region string, c credential) (Connection, error) {
+	conn, err := validateExternalEndpoint(endpoint, region, c)
+	if err != nil {
+		return Connection{}, err
 	}
-	return Connection{strings.TrimRight(endpoint, "/"), region, c.AccessKey, c.SecretKey, tr}, nil
+	conn.Transport = newExternalTransport()
+	return conn, nil
 }
 
 type s3Client struct {
-	s3    *minio.Client
-	conn  Connection
-	http  *http.Client
-	token string
+	s3       *minio.Client
+	conn     Connection
+	http     *http.Client
+	tokenMu  sync.Mutex
+	token    string
+	tokenExp time.Time
+	// noMultiDelete is set once the server refuses multi-object deletes.
+	noMultiDelete atomic.Bool
 }
 
 func newS3Client(c Connection) (Client, error) {
@@ -221,7 +345,30 @@ func newS3Client(c Connection) (Client, error) {
 	}
 	return &s3Client{s3: s, conn: c, http: &http.Client{Transport: c.Transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
+
+func (c *s3Client) currentToken() string {
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	if c.token != "" && time.Now().Before(c.tokenExp) {
+		return c.token
+	}
+	return ""
+}
+
+func (c *s3Client) clearToken(prev string) {
+	c.tokenMu.Lock()
+	if c.token == prev {
+		c.token = ""
+		c.tokenExp = time.Time{}
+	}
+	c.tokenMu.Unlock()
+}
+
 func (c *s3Client) admin(ctx context.Context, method, path string, in, out any) error {
+	return c.adminWithToken(ctx, method, path, in, out, path != "/api/v1/auth/login")
+}
+
+func (c *s3Client) adminWithToken(ctx context.Context, method, path string, in, out any, useAuth bool) error {
 	var b []byte
 	var err error
 	if in != nil {
@@ -230,17 +377,36 @@ func (c *s3Client) admin(ctx context.Context, method, path string, in, out any) 
 			return err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.conn.Endpoint+path, bytes.NewReader(b))
+	send := func(tok string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, c.conn.Endpoint+path, bytes.NewReader(b))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		return c.http.Do(req)
+	}
+	tok := ""
+	if useAuth {
+		tok = c.currentToken()
+	}
+	resp, err := send(tok)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
+	if resp.StatusCode == http.StatusUnauthorized && useAuth && tok != "" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		c.clearToken(tok)
+		if err := c.login(ctx); err != nil {
+			return err
+		}
+		resp, err = send(c.currentToken())
+		if err != nil {
+			return err
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -269,22 +435,32 @@ func (e *adminError) Error() string {
 	return fmt.Sprintf("storage administration returned HTTP %d", e.status)
 }
 func (c *s3Client) login(ctx context.Context) error {
-	if c.token != "" {
+	if c.currentToken() != "" {
 		return nil
 	}
+	return c.authenticate(ctx)
+}
+
+// authenticate always asks the server for a new token.
+func (c *s3Client) authenticate(ctx context.Context) error {
 	var res struct {
 		Token string `json:"token"`
 	}
-	if err := c.admin(ctx, "POST", "/api/v1/auth/login", map[string]string{"accessKey": c.conn.AccessKey, "secretKey": c.conn.SecretKey}, &res); err != nil {
+	if err := c.adminWithToken(ctx, "POST", "/api/v1/auth/login", map[string]string{"accessKey": c.conn.AccessKey, "secretKey": c.conn.SecretKey}, &res, false); err != nil {
 		return err
 	}
 	if res.Token == "" {
 		return errors.New("storage authentication returned no token")
 	}
+	c.tokenMu.Lock()
 	c.token = res.Token
+	c.tokenExp = time.Now().Add(vaultTokenTTL)
+	c.tokenMu.Unlock()
 	return nil
 }
-func (c *s3Client) Verify(ctx context.Context) error { return c.login(ctx) }
+
+// Verify proves the storage answers now, so it must not trust a cached token.
+func (c *s3Client) Verify(ctx context.Context) error { return c.authenticate(ctx) }
 func (c *s3Client) Buckets(ctx context.Context) ([]string, error) {
 	bs, err := c.s3.ListBuckets(ctx)
 	out := []string{}
@@ -440,7 +616,9 @@ func (c *s3Client) List(ctx context.Context, b, prefix, cursor string, limit int
 	defer cancel()
 	out := &ObjectPage{Items: []Object{}, Prefixes: []string{}}
 	count := 0
-	for x := range c.s3.ListObjects(ctx, b, minio.ListObjectsOptions{Prefix: prefix, StartAfter: after, Recursive: recursive, MaxKeys: limit}) {
+	// Request limit+1 keys so checking whether a next page exists fits in 1 S3 round-trip.
+	maxKeys := min(limit+1, 1000)
+	for x := range c.s3.ListObjects(ctx, b, minio.ListObjectsOptions{Prefix: prefix, StartAfter: after, Recursive: recursive, MaxKeys: maxKeys}) {
 		if x.Err != nil {
 			return nil, x.Err
 		}
@@ -477,11 +655,70 @@ func (c *s3Client) Read(ctx context.Context, b, k string) (io.ReadCloser, error)
 	return c.s3.GetObject(ctx, b, k, minio.GetObjectOptions{})
 }
 func (c *s3Client) Write(ctx context.Context, b string, o Object, r io.Reader) error {
-	_, err := c.s3.PutObject(ctx, b, o.Key, r, o.Size, minio.PutObjectOptions{ContentType: o.ContentType, UserMetadata: o.Metadata, CacheControl: o.CacheControl, ContentDisposition: o.ContentDisposition, ContentEncoding: o.ContentEncoding, NumThreads: 1})
+	_, err := c.s3.PutObject(ctx, b, o.Key, r, o.Size, minio.PutObjectOptions{ContentType: o.ContentType, UserMetadata: o.Metadata, CacheControl: o.CacheControl, ContentDisposition: o.ContentDisposition, ContentEncoding: o.ContentEncoding})
 	return err
 }
 func (c *s3Client) Delete(ctx context.Context, b, k string) error {
 	return c.s3.RemoveObject(ctx, b, k, minio.RemoveObjectOptions{})
+}
+
+// DeleteBatch deletes keys with one multi-object request. Keys the server did not confirm, and
+// all keys on a server without that API, are deleted one by one.
+func (c *s3Client) DeleteBatch(ctx context.Context, b string, keys []string) error {
+	pending := keys
+	var errs []error
+	if !c.noMultiDelete.Load() {
+		objects := make(chan minio.ObjectInfo, len(keys))
+		for _, k := range keys {
+			objects <- minio.ObjectInfo{Key: k}
+		}
+		close(objects)
+		settled := make(map[string]bool, len(keys))
+		var failed error
+		for r := range c.s3.RemoveObjectsWithResult(ctx, b, objects, minio.RemoveObjectsOptions{}) {
+			var resp minio.ErrorResponse
+			switch {
+			case r.Err == nil:
+				settled[r.ObjectName] = true
+			case r.ObjectName == "":
+				// an unreadable answer: nothing is confirmed
+			case !errors.As(r.Err, &resp):
+				failed = r.Err // the request never got an answer
+			case resp.StatusCode == 0 && resp.Code != "NotImplemented" && resp.Code != "MethodNotAllowed":
+				// an error for this key alone, inside an accepted request
+				settled[r.ObjectName] = true
+				if resp.Code != "NoSuchKey" && resp.Code != "NoSuchObject" {
+					errs = append(errs, fmt.Errorf("delete %q: %w", r.ObjectName, r.Err))
+				}
+			case resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented:
+				c.noMultiDelete.Store(true)
+			case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode >= 500:
+				failed = r.Err
+			}
+		}
+		if failed != nil {
+			return failed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pending = nil
+		for _, k := range keys {
+			if !settled[k] {
+				pending = append(pending, k)
+			}
+		}
+	}
+	for _, k := range pending {
+		if err := c.Delete(ctx, b, k); err != nil {
+			errs = append(errs, fmt.Errorf("delete %q: %w", k, err))
+			var resp minio.ErrorResponse
+			if ctx.Err() != nil || !errors.As(err, &resp) {
+				break // no answer from the server: the other keys would fail the same way
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 func (c *s3Client) Presign(ctx context.Context, endpoint, b string, in PresignInput) (string, error) {
 	u, err := url.Parse(endpoint)

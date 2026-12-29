@@ -460,7 +460,9 @@ func (s *Server) handler(l *listener, tcp bool) dns.Handler {
 			resp.Truncate(clientUDPSize(req))
 		}
 		if err := w.WriteMsg(resp); err != nil {
-			s.log.Debug("dns write failed", "addr", l.addr.String(), "err", err)
+			if s.log.Enabled(s.ctx, slog.LevelDebug) {
+				s.log.Debug("dns write failed", "addr", l.addr.String(), "err", err)
+			}
 		}
 	})
 }
@@ -497,7 +499,9 @@ func (s *Server) resolve(l *listener, req *dns.Msg, tcp bool) *dns.Msg {
 			ip, ok = names[lookup]
 		}
 		if ok {
-			s.log.Debug("dns answer", "network", network, "name", q.Name, "type", dns.TypeToString[q.Qtype])
+			if s.log.Enabled(s.ctx, slog.LevelDebug) {
+				s.log.Debug("dns answer", "network", network, "name", q.Name, "type", dns.TypeToString[q.Qtype])
+			}
 			return s.answer(req, ip)
 		}
 	}
@@ -508,7 +512,9 @@ func (s *Server) resolve(l *listener, req *dns.Msg, tcp bool) *dns.Msg {
 		r.Authoritative, r.RecursionAvailable = true, true
 		return r
 	}
-	s.log.Debug("dns forward", "network", network, "name", q.Name)
+	if s.log.Enabled(s.ctx, slog.LevelDebug) {
+		s.log.Debug("dns forward", "network", network, "name", q.Name)
+	}
 	return s.forward(req, tcp, network)
 }
 
@@ -577,12 +583,16 @@ func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
 	case per <- struct{}{}:
 		defer func() { <-per }()
 	default:
-		s.log.Debug("dns forward limit of the network reached", "network", network)
+		if s.log.Enabled(s.ctx, slog.LevelDebug) {
+			s.log.Debug("dns forward limit of the network reached", "network", network)
+		}
 		return servfail(req)
 	}
 	if s.active.Add(1) > s.limit.Load() {
 		s.active.Add(-1)
-		s.log.Debug("dns forward limit reached")
+		if s.log.Enabled(s.ctx, slog.LevelDebug) {
+			s.log.Debug("dns forward limit reached")
+		}
 		return servfail(req)
 	}
 	defer s.active.Add(-1)
@@ -597,7 +607,9 @@ func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
 		}
 		resp, err := s.exchange(req, up, tcp)
 		if err != nil {
-			s.log.Debug("dns upstream failed", "upstream", up, "err", err)
+			if s.log.Enabled(s.ctx, slog.LevelDebug) {
+				s.log.Debug("dns upstream failed", "upstream", up, "err", err)
+			}
 			continue
 		}
 		if resp.Truncated && !tcp {

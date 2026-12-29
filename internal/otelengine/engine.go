@@ -698,14 +698,26 @@ func (e *Engine) processTraces(req *coltracepb.ExportTraceServiceRequest, id ver
 		for _, ss := range rs.GetScopeSpans() {
 			sanitizeScope(ss.Scope, red)
 			for _, sp := range ss.GetSpans() {
+				// A batch from the edge names each span's request in its attributes, which
+				// sanitizing removes. Only the agent sets this instance id: a container's own
+				// berth.* attributes are never read.
+				reqID, berthID := id.RequestID, id.BerthID
+				if id.InstanceID == "berth-edge" {
+					if reqID == "" {
+						reqID = stringAttr(sp.GetAttributes(), "berth.request_id")
+					}
+					if berthID == "" {
+						berthID = stringAttr(sp.GetAttributes(), "berth.id")
+					}
+				}
 				sanitizeSpan(sp, red)
 				if id.InstanceID == "berth-edge" {
 					sp.Attributes = upsertBoolAttr(sp.Attributes, "berth.edge", true)
-					if id.RequestID != "" {
-						sp.Attributes = upsertStringAttr(sp.Attributes, "berth.request_id", id.RequestID)
+					if reqID != "" {
+						sp.Attributes = upsertStringAttr(sp.Attributes, "berth.request_id", reqID)
 					}
-					if id.BerthID != "" {
-						sp.Attributes = upsertStringAttr(sp.Attributes, "berth.id", id.BerthID)
+					if berthID != "" {
+						sp.Attributes = upsertStringAttr(sp.Attributes, "berth.id", berthID)
 					}
 				}
 			}
@@ -1131,6 +1143,15 @@ func sanitizeKeyValues(kvs []*commonpb.KeyValue, red *redact.Redactor) ([]*commo
 		filtered = upsertBoolAttr(filtered, "berth.truncated", true)
 	}
 	return filtered, truncated
+}
+
+func stringAttr(kvs []*commonpb.KeyValue, key string) string {
+	for _, kv := range kvs {
+		if kv.GetKey() == key {
+			return strings.TrimSpace(kv.GetValue().GetStringValue())
+		}
+	}
+	return ""
 }
 
 func upsertStringAttr(kvs []*commonpb.KeyValue, key, val string) []*commonpb.KeyValue {

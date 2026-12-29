@@ -29,7 +29,7 @@ type Options struct {
 // Client returns an HTTP client for user-supplied URLs. It never uses an environment proxy, and
 // unless AllowPrivate is set it refuses connections to internal addresses.
 func Client(opts Options) *http.Client {
-	dialer := &net.Dialer{Timeout: opts.Timeout}
+	dialer := &net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}
 	if !opts.AllowPrivate {
 		dialer.Control = DenyPrivate
 	}
@@ -38,8 +38,10 @@ func Client(opts Options) *http.Client {
 			Proxy:               nil,
 			DialContext:         dialer.DialContext,
 			TLSHandshakeTimeout: opts.Timeout,
-			MaxIdleConns:        10,
-			IdleConnTimeout:     30 * time.Second,
+			ForceAttemptHTTP2:   true,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     60 * time.Second,
 		},
 		Timeout: opts.Timeout,
 	}

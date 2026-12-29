@@ -53,6 +53,12 @@ type ObjectStore interface {
 	Remove(ctx context.Context, bucket, key string) error
 }
 
+// ShallowLister is optionally implemented by ObjectStore backends to list only direct
+// children of prefix (Recursive: false), letting retain() skip scanning pitr/wal/ subtrees.
+type ShallowLister interface {
+	ListShallow(ctx context.Context, bucket, prefix string) ([]Object, error)
+}
+
 // Object is one stored backup.
 type Object struct {
 	Key          string
@@ -566,14 +572,39 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 	cutoff := keep.Cutoff(m.cfg.Now())
 	svcPrefix := servicePrefix(t, orgID, serviceID)
 	prefix := objectPrefix(t, orgID, serviceID, env.ID)
+	volRoot := prefix + "volumes/"
 	legacy := env.Kind == core.EnvProduction
-	listPrefix := prefix
-	if legacy {
-		listPrefix = svcPrefix
-	}
-	objs, err := s3.List(ctx, t.Bucket, listPrefix)
-	if err != nil {
-		return err
+	var objs []Object
+	if sl, ok := s3.(ShallowLister); ok {
+		// Use non-recursive listing for logical backups and narrow recursive listing to volumes/
+		// so retention never scans thousands of pitr/wal/ segments.
+		direct, err := sl.ListShallow(ctx, t.Bucket, prefix)
+		if err != nil {
+			return err
+		}
+		objs = append(objs, direct...)
+		if legacy {
+			legObjs, err := sl.ListShallow(ctx, t.Bucket, svcPrefix)
+			if err != nil {
+				return err
+			}
+			objs = append(objs, legObjs...)
+		}
+		volObjs, err := s3.List(ctx, t.Bucket, volRoot)
+		if err != nil {
+			return err
+		}
+		objs = append(objs, volObjs...)
+	} else {
+		listPrefix := prefix
+		if legacy {
+			listPrefix = svcPrefix
+		}
+		var err error
+		objs, err = s3.List(ctx, t.Bucket, listPrefix)
+		if err != nil {
+			return err
+		}
 	}
 	ours := func(key string) bool {
 		if rest, ok := strings.CutPrefix(key, prefix); ok {
@@ -595,7 +626,6 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 		objects []Object
 	}
 	volGroups := map[string]*volGroup{}
-	volRoot := prefix + "volumes/"
 	for _, o := range objs {
 		if ours(o.Key) && isBackupObject(o.Key) {
 			logical = append(logical, o)
@@ -824,6 +854,21 @@ func (o minioObjects) List(ctx context.Context, bucket, prefix string) ([]Object
 	for obj := range o.c.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if obj.Err != nil {
 			return out, obj.Err
+		}
+		out = append(out, Object{Key: obj.Key, LastModified: obj.LastModified, Size: obj.Size})
+	}
+	return out, nil
+}
+
+func (o minioObjects) ListShallow(ctx context.Context, bucket, prefix string) ([]Object, error) {
+	var out []Object
+	for obj := range o.c.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: false}) {
+		if obj.Err != nil {
+			return out, obj.Err
+		}
+		// Skip virtual directory prefixes returned by non-recursive listing.
+		if strings.HasSuffix(obj.Key, "/") && obj.Size == 0 {
+			continue
 		}
 		out = append(out, Object{Key: obj.Key, LastModified: obj.LastModified, Size: obj.Size})
 	}

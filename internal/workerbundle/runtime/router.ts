@@ -33,17 +33,31 @@ export function isReservedPath(pathname: string): boolean {
   return true;
 }
 
+const PARSED_URL = Symbol('berth.url');
+
+// Parse request.url at most once per request and share it across router dispatch and app asset lookup.
+export function requestURL(request: Request): URL {
+  const holder = request as Request & { [PARSED_URL]?: URL };
+  let parsed = holder[PARSED_URL];
+  if (!parsed) {
+    parsed = new URL(request.url);
+    holder[PARSED_URL] = parsed;
+  }
+  return parsed;
+}
+
 export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, file: string, host: WorkerHost, rest?: { name: string; pattern: string }) {
   return async (request: WorkerRequest): Promise<Response> => {
-    if (isReservedPath(new URL(request.url).pathname)) {
+    const url = requestURL(request);
+    if (isReservedPath(url.pathname)) {
       return new Response(request.method === 'HEAD' ? null : '{"error":"Not Found"}', {
         status: 404, headers: { 'content-type': 'application/json' },
       });
     }
     const params = rest ? { ...(request.params ?? {}) } : request.params ?? {};
-    if (rest) params[rest.name] = restParam(rest.pattern, new URL(request.url).pathname);
+    if (rest) params[rest.name] = restParam(rest.pattern, url.pathname);
     if (!('params' in request) || rest) Object.defineProperty(request, 'params', { value: params, configurable: true });
-    const context: FunctionContext = { request, params, query: new URL(request.url).searchParams, state: new Map(), runtime,
+    const context: FunctionContext = { request, params, query: url.searchParams, state: new Map(), runtime,
       waitUntil: host.waitUntil,
       upgradeWebSocket: (handlers, options) => host.upgradeWebSocket(request, handlers, options?.headers),
     };

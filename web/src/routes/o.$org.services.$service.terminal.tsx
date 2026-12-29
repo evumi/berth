@@ -26,6 +26,9 @@ export const Route = createFileRoute('/o/$org/services/$service/terminal')({
 })
 
 function TerminalTab() {
+  React.useEffect(() => {
+    void import('@wterm/dom/src/terminal.css')
+  }, [])
   const t = useT()
   const { org, svc, env } = useServiceEnv()
   const role = useEffectiveProjectRole(org, svc.project_id)

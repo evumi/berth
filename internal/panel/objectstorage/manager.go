@@ -24,20 +24,31 @@ func (m *Manager) now() time.Time {
 	}
 	return time.Now().UTC()
 }
-func (m *Manager) lock(org, project string) func() {
+func (m *Manager) projectLock(org, project string) *sync.RWMutex {
 	m.mu.Lock()
 	if m.locks == nil {
-		m.locks = map[string]*sync.Mutex{}
+		m.locks = map[string]*sync.RWMutex{}
 	}
 	k := org + "/" + project
 	l := m.locks[k]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = &sync.RWMutex{}
 		m.locks[k] = l
 	}
 	m.mu.Unlock()
+	return l
+}
+
+func (m *Manager) lock(org, project string) func() {
+	l := m.projectLock(org, project)
 	l.Lock()
 	return l.Unlock
+}
+
+func (m *Manager) rlock(org, project string) func() {
+	l := m.projectLock(org, project)
+	l.RLock()
+	return l.RUnlock
 }
 
 func (m *Manager) scope(ctx context.Context, org, project, env string) (store.OrgStore, *core.Project, *core.Environment, error) {
@@ -230,7 +241,7 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, 
 	return v, nil
 }
 func (m *Manager) Get(ctx context.Context, org, project, env string) (*View, error) {
-	unlock := m.lock(org, project)
+	unlock := m.rlock(org, project)
 	defer unlock()
 	os, p, e, err := m.scope(ctx, org, project, env)
 	if err != nil {
@@ -415,6 +426,7 @@ func (m *Manager) ensureDomain(ctx context.Context, org string, os store.OrgStor
 		return err
 	}
 	// Keep existing clients on the previous address until the new certificate is deployed.
+	prevPrimary, prevDefault := d.PrimaryDomain, d.DefaultDomain
 	if d.PrimaryDomain == "" {
 		d.PrimaryDomain = d.DefaultDomain
 		if d.PrimaryDomain == "" {
@@ -422,6 +434,9 @@ func (m *Manager) ensureDomain(ctx context.Context, org string, os store.OrgStor
 		}
 	}
 	d.DefaultDomain = hostname
+	if d.PrimaryDomain == prevPrimary && d.DefaultDomain == prevDefault {
+		return nil
+	}
 	return m.save(ctx, os, p.ID, d)
 }
 func (m *Manager) serviceSpec(project, name, orgSlug string) *core.Service {
@@ -580,7 +595,7 @@ func upstreamError(err error) error {
 // ResolveBucket is the routing/API seam. It never returns credentials or cross-environment
 // bucket records, even though all environments can share a storage process.
 func (m *Manager) ResolveBucket(ctx context.Context, org, project, env, id string) (*Bucket, error) {
-	unlock := m.lock(org, project)
+	unlock := m.rlock(org, project)
 	defer unlock()
 	os, _, e, err := m.scope(ctx, org, project, env)
 	if err != nil {

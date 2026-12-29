@@ -1,12 +1,14 @@
 package otelstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -64,7 +66,7 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 		Operations: []core.OTelOperationStats{},
 	}
 
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbMetrics)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +76,7 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 	defer release()
 
 	now := s.now()
-	db, err := h.getMetricsDB(ctx, false, now)
+	db, err := h.getMetricsReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -84,9 +86,8 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 	//   - 1h (3600s): windows <= 30d inside the configured hot 1h retention window
 	//   - 1d (86400s): windows > 30d or starting before hotRetentionDays (up to 3 years), reading
 	//     yearly warm stats-<YYYY>.db shards and folding live/unrolled hours from service_red_1h.
-	// The window and the retention alone pick the tier: an idle window is empty, not an
-	// invitation to report whatever the surrounding coarse bucket holds.
-	var rows []redRow
+	// Stream rows directly into acc without allocating intermediate []redRow slices.
+	acc := newREDAccumulator()
 	resSec := 3600
 	useDaily := to.Sub(from) > 30*24*time.Hour || from.Before(now.Add(-time.Duration(hotRetentionDays)*24*time.Hour))
 	useHourly := !useDaily && (to.Sub(from) > 48*time.Hour || from.Before(now.Add(-red1mRetentionDays*24*time.Hour)))
@@ -94,115 +95,133 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 	switch {
 	case useDaily:
 		resSec = 86400
-		rows, err = h.queryRED1dRows(ctx, serviceID, envID, from, to, now)
+		err = h.streamRED1dRows(ctx, serviceID, envID, from, to, now, acc.add)
 	case db == nil:
 	case useHourly:
-		rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, from, to)
+		err = streamREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, from, to, acc.add)
 	default:
 		resSec = 60
-		rows, err = queryREDRows(ctx, db, "service_red_1m", 60, serviceID, envID, from, to)
+		err = streamREDRows(ctx, db, "service_red_1m", 60, serviceID, envID, from, to, acc.add)
 	}
 	if err != nil {
 		return nil, err
 	}
 	// The disk cap evicts fine buckets before coarse ones. Coarser buckets may then stand
 	// in, but only those lying wholly inside the window.
-	if len(rows) == 0 && !useDaily && !useHourly && db != nil {
+	if acc.rowCount == 0 && !useDaily && !useHourly && db != nil {
 		if lo, hi, ok := wholeBuckets(from, to, 3600); ok {
 			resSec = 3600
-			if rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, lo, hi); err != nil {
+			if err = streamREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, lo, hi, acc.add); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if len(rows) == 0 && !useDaily {
+	if acc.rowCount == 0 && !useDaily {
 		if lo, hi, ok := wholeBuckets(from, to, daySec); ok {
 			resSec = 86400
-			if rows, err = h.queryRED1dRows(ctx, serviceID, envID, lo, hi, now); err != nil {
+			if err = h.streamRED1dRows(ctx, serviceID, envID, lo, hi, now, acc.add); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if len(rows) == 0 {
+	if acc.rowCount == 0 {
 		return empty, nil
 	}
 
-	type agg struct {
-		requests int64
-		errors   int64
-		durSumUS int64
-		hist     []uint32
+	return acc.finish(from, to, resSec), nil
+}
+
+type redAgg struct {
+	requests int64
+	errors   int64
+	durSumUS int64
+	hist     []uint32
+}
+
+type redAccumulator struct {
+	rowCount   int
+	byBucket   map[int64]*redAgg
+	byOp       map[string]*redAgg
+	totalReq   int64
+	totalErr   int64
+	totalDurUS int64
+	totalHist  []uint32
+}
+
+func newREDAccumulator() *redAccumulator {
+	return &redAccumulator{
+		byBucket: map[int64]*redAgg{},
+		byOp:     map[string]*redAgg{},
 	}
-	byBucket := map[int64]*agg{}
-	byOp := map[string]*agg{}
-	var totalReq, totalErr, totalDurUS int64
-	var totalHist []uint32
+}
 
-	for _, r := range rows {
-		hCounts := otelwire.DecodeHist(r.histBlob)
-		totalReq += r.requests
-		totalErr += r.errors
-		totalDurUS += r.durSumUS
-		totalHist = otelwire.MergeHist(totalHist, hCounts)
+func (a *redAccumulator) add(bucketTS int64, operation string, requests, errorsCount, durSumUS int64, histBlob []byte) {
+	a.rowCount++
+	hCounts := otelwire.DecodeHist(histBlob)
+	a.totalReq += requests
+	a.totalErr += errorsCount
+	a.totalDurUS += durSumUS
+	a.totalHist = otelwire.MergeHist(a.totalHist, hCounts)
 
-		ba := byBucket[r.bucketTS]
-		if ba == nil {
-			ba = &agg{}
-			byBucket[r.bucketTS] = ba
-		}
-		ba.requests += r.requests
-		ba.errors += r.errors
-		ba.durSumUS += r.durSumUS
-		ba.hist = otelwire.MergeHist(ba.hist, hCounts)
-
-		oa := byOp[r.operation]
-		if oa == nil {
-			oa = &agg{}
-			byOp[r.operation] = oa
-		}
-		oa.requests += r.requests
-		oa.errors += r.errors
-		oa.durSumUS += r.durSumUS
-		oa.hist = otelwire.MergeHist(oa.hist, hCounts)
+	ba := a.byBucket[bucketTS]
+	if ba == nil {
+		ba = &redAgg{}
+		a.byBucket[bucketTS] = ba
 	}
+	ba.requests += requests
+	ba.errors += errorsCount
+	ba.durSumUS += durSumUS
+	ba.hist = otelwire.MergeHist(ba.hist, hCounts)
 
-	bucketKeys := make([]int64, 0, len(byBucket))
-	for ts := range byBucket {
+	oa := a.byOp[operation]
+	if oa == nil {
+		oa = &redAgg{}
+		a.byOp[operation] = oa
+	}
+	oa.requests += requests
+	oa.errors += errorsCount
+	oa.durSumUS += durSumUS
+	oa.hist = otelwire.MergeHist(oa.hist, hCounts)
+}
+
+func (a *redAccumulator) finish(from, to time.Time, resSec int) *core.OTelREDSummary {
+	bucketKeys := make([]int64, 0, len(a.byBucket))
+	for ts := range a.byBucket {
 		bucketKeys = append(bucketKeys, ts)
 	}
 	sort.Slice(bucketKeys, func(i, j int) bool { return bucketKeys[i] < bucketKeys[j] })
 
 	series := make([]core.OTelREDPoint, 0, len(bucketKeys))
 	for _, ts := range bucketKeys {
-		a := byBucket[ts]
+		ba := a.byBucket[ts]
 		series = append(series, core.OTelREDPoint{
 			Bucket:    time.Unix(ts, 0).UTC(),
-			Requests:  a.requests,
-			Errors:    a.errors,
-			ErrorRate: safeRatio(a.errors, a.requests),
-			P50MS:     otelwire.HistQuantileMS(a.hist, 0.50),
-			P95MS:     otelwire.HistQuantileMS(a.hist, 0.95),
-			P99MS:     otelwire.HistQuantileMS(a.hist, 0.99),
-			AvgMS:     avgMS(a.durSumUS, a.requests),
+			Requests:  ba.requests,
+			Errors:    ba.errors,
+			ErrorRate: safeRatio(ba.errors, ba.requests),
+			P50MS:     otelwire.HistQuantileMS(ba.hist, 0.50),
+			P95MS:     otelwire.HistQuantileMS(ba.hist, 0.95),
+			P99MS:     otelwire.HistQuantileMS(ba.hist, 0.99),
+			AvgMS:     avgMS(ba.durSumUS, ba.requests),
 		})
 	}
 
-	ops := make([]core.OTelOperationStats, 0, len(byOp))
-	for op, a := range byOp {
+	ops := make([]core.OTelOperationStats, 0, len(a.byOp))
+	for op, oa := range a.byOp {
 		var timeShare float64
-		if totalDurUS > 0 {
-			timeShare = float64(a.durSumUS) / float64(totalDurUS)
+		if a.totalDurUS > 0 {
+			timeShare = float64(oa.durSumUS) / float64(a.totalDurUS)
 		}
 		ops = append(ops, core.OTelOperationStats{
 			Operation:   op,
-			Requests:    a.requests,
-			Errors:      a.errors,
-			ErrorRate:   safeRatio(a.errors, a.requests),
-			P50MS:       otelwire.HistQuantileMS(a.hist, 0.50),
-			P95MS:       otelwire.HistQuantileMS(a.hist, 0.95),
-			P99MS:       otelwire.HistQuantileMS(a.hist, 0.99),
-			AvgMS:       avgMS(a.durSumUS, a.requests),
-			TotalTimeMS: round2(float64(a.durSumUS) / 1000.0),
+			Requests:    oa.requests,
+			Errors:      oa.errors,
+			ErrorRate:   safeRatio(oa.errors, oa.requests),
+			P50MS:       otelwire.HistQuantileMS(oa.hist, 0.50),
+			P95MS:       otelwire.HistQuantileMS(oa.hist, 0.95),
+			P99MS:       otelwire.HistQuantileMS(oa.hist, 0.99),
+			AvgMS:       avgMS(oa.durSumUS, oa.requests),
+			TotalTimeMS: round2(float64(oa.durSumUS) / 1000.0),
 			TimeShare:   timeShare,
 		})
 	}
@@ -220,15 +239,15 @@ func (s *Store) QueryREDWithRetention(ctx context.Context, orgID, orgSlug, servi
 		From:              from,
 		To:                to,
 		ResolutionSeconds: resSec,
-		TotalRequests:     totalReq,
-		TotalErrors:       totalErr,
-		ErrorRate:         safeRatio(totalErr, totalReq),
-		P50MS:             otelwire.HistQuantileMS(totalHist, 0.50),
-		P95MS:             otelwire.HistQuantileMS(totalHist, 0.95),
-		P99MS:             otelwire.HistQuantileMS(totalHist, 0.99),
+		TotalRequests:     a.totalReq,
+		TotalErrors:       a.totalErr,
+		ErrorRate:         safeRatio(a.totalErr, a.totalReq),
+		P50MS:             otelwire.HistQuantileMS(a.totalHist, 0.50),
+		P95MS:             otelwire.HistQuantileMS(a.totalHist, 0.95),
+		P99MS:             otelwire.HistQuantileMS(a.totalHist, 0.99),
 		Series:            series,
 		Operations:        ops,
-	}, nil
+	}
 }
 
 // wholeBuckets returns the first and last start of the step-sized buckets contained in
@@ -239,16 +258,7 @@ func wholeBuckets(from, to time.Time, step int64) (time.Time, time.Time, bool) {
 	return time.Unix(lo, 0).UTC(), time.Unix(hi, 0).UTC(), lo <= hi
 }
 
-type redRow struct {
-	bucketTS  int64
-	operation string
-	requests  int64
-	errors    int64
-	durSumUS  int64
-	histBlob  []byte
-}
-
-func queryREDRows(ctx context.Context, db *sql.DB, table string, stepSec int64, serviceID, envID string, from, to time.Time) ([]redRow, error) {
+func streamREDRows(ctx context.Context, db *sql.DB, table string, stepSec int64, serviceID, envID string, from, to time.Time, visit func(bucketTS int64, op string, req, errs, durSumUS int64, histBlob []byte)) error {
 	fromSec := (from.Unix() / stepSec) * stepSec
 	toSec := to.Unix()
 	var (
@@ -268,19 +278,23 @@ func queryREDRows(ctx context.Context, db *sql.DB, table string, stepSec int64, 
 	}
 	sqlRows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer sqlRows.Close()
 
-	var out []redRow
 	for sqlRows.Next() {
-		var r redRow
-		if err := sqlRows.Scan(&r.bucketTS, &r.operation, &r.requests, &r.errors, &r.durSumUS, &r.histBlob); err != nil {
-			return nil, err
+		var (
+			bucketTS          int64
+			op                string
+			req, errs, durSum int64
+			histBlob          []byte
+		)
+		if err := sqlRows.Scan(&bucketTS, &op, &req, &errs, &durSum, &histBlob); err != nil {
+			return err
 		}
-		out = append(out, r)
+		visit(bucketTS, op, req, errs, durSum, histBlob)
 	}
-	return out, sqlRows.Err()
+	return sqlRows.Err()
 }
 
 // traceStrategy is how a service or project filter finds its traces. Both select the same rows.
@@ -328,7 +342,7 @@ func hasSelectiveTraceFilters(f TraceFilter) bool {
 
 func (s *Store) queryTracesWithStats(ctx context.Context, orgID, orgSlug string, f TraceFilter, strategy traceStrategy) ([]core.OTelTraceSummary, traceQueryStats, error) {
 	var stats traceQueryStats
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -337,7 +351,7 @@ func (s *Store) queryTracesWithStats(ctx context.Context, orgID, orgSlug string,
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, stats, err
 	}
@@ -663,13 +677,14 @@ func traceMembership(strategy traceStrategy, serviceIDs []string, envID string, 
 		}
 		return c
 	}
+	// Spans have no upper bound: a trace that started in the window may reach a service hours later.
 	if strategy == traceByRecency {
 		root := match("ts.", "started_at_ns", true)
 		span := match("sp.", "start_ns", false)
-		return "((" + root + ") OR EXISTS (SELECT 1 FROM trace_spans sp INDEXED BY idx_trace_spans_row_id WHERE sp.trace_row_id = ts.id AND " + span + "))", args
+		return "((" + root + ") OR EXISTS (SELECT 1 FROM trace_spans sp INDEXED BY idx_trace_spans_row_parent WHERE sp.trace_row_id = ts.id AND " + span + "))", args
 	}
-	// A UNION inside IN (...) drives off idx_trace_summaries_svc_env_start and
-	// idx_trace_spans_svc_time instead of running a subquery on every summary.
+	// A UNION inside IN (...) drives off idx_trace_summaries_svc_env_start and the covering
+	// idx_trace_spans_svc_env_time_row instead of running a subquery on every summary.
 	root := match("", "started_at_ns", true)
 	span := match("", "start_ns", false)
 	return "ts.id IN (SELECT id FROM trace_summaries WHERE " + root + " UNION SELECT trace_row_id FROM trace_spans WHERE " + span + ")", args
@@ -678,7 +693,7 @@ func traceMembership(strategy traceStrategy, serviceIDs []string, envID string, 
 // GetTrace returns the full cross-service span waterfall for traceID sorted by start_unix_ns.
 func (s *Store) GetTrace(ctx context.Context, orgID, orgSlug, traceID string) (*core.OTelTraceDetail, error) {
 	traceID = strings.ToLower(strings.TrimSpace(traceID))
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -687,7 +702,7 @@ func (s *Store) GetTrace(ctx context.Context, orgID, orgSlug, traceID string) (*
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -784,9 +799,11 @@ func (s *Store) GetTrace(ctx context.Context, orgID, orgSlug, traceID string) (*
 }
 
 // QueryServiceMap aggregates cross-service caller -> callee dependency edges
-// where parent.service_id != child.service_id.
+// where parent.service_id != child.service_id. Whole hours come from the pre-aggregated
+// service_map_1h; spans supply the partial hours at both ends of the window and everything before
+// otel_meta.service_map_since, which was stored before the table was kept.
 func (s *Store) QueryServiceMap(ctx context.Context, orgID, orgSlug string, serviceIDs []string, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error) {
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -795,64 +812,143 @@ func (s *Store) QueryServiceMap(ctx context.Context, orgID, orgSlug string, serv
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, err
 	}
 	if db == nil {
 		return []core.OTelServiceMapEdge{}, nil
 	}
+	// One snapshot, so a span ingested between the queries is counted exactly once.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 
+	var since int64
+	if err := tx.QueryRowContext(ctx, `SELECT service_map_since FROM otel_meta LIMIT 1`).Scan(&since); err != nil {
+		return nil, err
+	}
+	const hourNS = int64(time.Hour)
+	fromNS, endNS := int64(0), int64(math.MaxInt64) // [fromNS, endNS)
+	if !from.IsZero() {
+		fromNS = max(from.UTC().UnixNano(), 0)
+	}
+	if !to.IsZero() {
+		endNS = to.UTC().UnixNano() + 1
+	}
+	// Whole hours [firstNS, lastNS) are read from the table.
+	firstNS := max((fromNS+hourNS-1)/hourNS*hourNS, since*1e9)
+	lastNS := endNS
+	if !to.IsZero() {
+		lastNS = endNS / hourNS * hourNS
+	}
+
+	acc := serviceMapEdges{}
+	if firstNS >= lastNS {
+		if err := acc.addSpans(ctx, tx, serviceIDs, envID, fromNS, endNS); err != nil {
+			return nil, err
+		}
+		return acc.sorted(), nil
+	}
+	if err := acc.addSpans(ctx, tx, serviceIDs, envID, fromNS, firstNS); err != nil {
+		return nil, err
+	}
+	if err := acc.addHours(ctx, tx, serviceIDs, envID, firstNS/1e9, lastNS/1e9); err != nil {
+		return nil, err
+	}
+	if err := acc.addSpans(ctx, tx, serviceIDs, envID, lastNS, endNS); err != nil {
+		return nil, err
+	}
+	return acc.sorted(), nil
+}
+
+type serviceMapTotal struct {
+	edge     core.OTelServiceMapEdge
+	durSumUS int64
+}
+
+// serviceMapEdges sums edges by source and target service.
+type serviceMapEdges map[[2]string]*serviceMapTotal
+
+// addHours adds the service_map_1h buckets in [fromSec, endSec).
+func (m serviceMapEdges) addHours(ctx context.Context, tx *sql.Tx, serviceIDs []string, envID string, fromSec, endSec int64) error {
+	where := []string{"bucket_ts >= ?", "bucket_ts < ?"}
+	args := []any{fromSec, endSec}
+	if envID != "" {
+		where = append(where, "source_environment_id = ? AND target_environment_id = ?")
+		args = append(args, envID, envID)
+	}
+	where, args = serviceMapScope(where, args, "source_service_id", "target_service_id", serviceIDs)
+	err := m.add(ctx, tx, `SELECT
+		source_service_id,
+		MAX(source_service_name),
+		target_service_id,
+		MAX(target_service_name),
+		SUM(calls),
+		SUM(errors),
+		SUM(duration_sum_us)
+		FROM service_map_1h
+		WHERE `+strings.Join(where, " AND ")+`
+		GROUP BY source_service_id, target_service_id`, args)
+	if err != nil && strings.Contains(err.Error(), "no such table") {
+		return nil // created with the first cross-service edge
+	}
+	return err
+}
+
+// addSpans adds the edges of child spans that started in [fromNS, endNS).
+func (m serviceMapEdges) addSpans(ctx context.Context, tx *sql.Tx, serviceIDs []string, envID string, fromNS, endNS int64) error {
+	if fromNS >= endNS {
+		return nil
+	}
 	where := []string{
 		"c.parent_span_id != ''",
 		"p.service_id != c.service_id",
+		"c.start_ns >= ?",
+		"c.start_ns < ?",
 	}
-	var args []any
-
-	if !from.IsZero() {
-		where = append(where, "c.start_ns >= ?")
-		args = append(args, from.UTC().UnixNano())
-	}
-	if !to.IsZero() {
-		where = append(where, "c.start_ns <= ?")
-		args = append(args, to.UTC().UnixNano())
-	}
+	args := []any{fromNS, endNS}
 	if envID != "" {
 		where = append(where, "c.environment_id = ? AND p.environment_id = ?")
 		args = append(args, envID, envID)
 	}
-	if len(serviceIDs) > 0 {
-		ph := placeholders(len(serviceIDs))
-		where = append(where, fmt.Sprintf("(p.service_id IN (%s) OR c.service_id IN (%s))", ph, ph))
-		for _, id := range serviceIDs {
-			args = append(args, id)
-		}
-		for _, id := range serviceIDs {
-			args = append(args, id)
-		}
-	}
-
-	q := `SELECT
+	where, args = serviceMapScope(where, args, "p.service_id", "c.service_id", serviceIDs)
+	return m.add(ctx, tx, `SELECT
 		p.service_id,
 		MAX(p.service_name),
 		c.service_id,
 		MAX(c.service_name),
-		COUNT(*) AS calls,
-		SUM(CASE WHEN c.status = 'error' THEN 1 ELSE 0 END) AS errors,
-		SUM(c.duration_us) AS dur_sum_us
+		COUNT(*),
+		SUM(CASE WHEN c.status = 'error' THEN 1 ELSE 0 END),
+		SUM(c.duration_us)
 		FROM trace_spans c
 		JOIN trace_spans p ON p.trace_id = c.trace_id AND p.span_id = c.parent_span_id
-		WHERE ` + strings.Join(where, " AND ") + `
-		GROUP BY p.service_id, c.service_id
-		ORDER BY calls DESC, p.service_id ASC, c.service_id ASC`
+		WHERE `+strings.Join(where, " AND ")+`
+		GROUP BY p.service_id, c.service_id`, args)
+}
 
-	rows, err := db.QueryContext(ctx, q, args...)
+func serviceMapScope(where []string, args []any, source, target string, serviceIDs []string) ([]string, []any) {
+	if len(serviceIDs) == 0 {
+		return where, args
+	}
+	ph := placeholders(len(serviceIDs))
+	where = append(where, fmt.Sprintf("(%s IN (%s) OR %s IN (%s))", source, ph, target, ph))
+	for range 2 {
+		for _, id := range serviceIDs {
+			args = append(args, id)
+		}
+	}
+	return where, args
+}
+
+func (m serviceMapEdges) add(ctx context.Context, tx *sql.Tx, query string, args []any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-
-	edges := []core.OTelServiceMapEdge{}
 	for rows.Next() {
 		var (
 			e        core.OTelServiceMapEdge
@@ -863,13 +959,39 @@ func (s *Store) QueryServiceMap(ctx context.Context, orgID, orgSlug string, serv
 			&e.TargetServiceID, &e.TargetServiceName,
 			&e.Calls, &e.Errors, &durSumUS,
 		); err != nil {
-			return nil, err
+			return err
 		}
-		e.ErrorRate = safeRatio(e.Errors, e.Calls)
-		e.AvgMS = avgMS(durSumUS, e.Calls)
-		edges = append(edges, e)
+		k := [2]string{e.SourceServiceID, e.TargetServiceID}
+		t := m[k]
+		if t == nil {
+			m[k] = &serviceMapTotal{edge: e, durSumUS: durSumUS}
+			continue
+		}
+		t.edge.SourceServiceName = max(t.edge.SourceServiceName, e.SourceServiceName)
+		t.edge.TargetServiceName = max(t.edge.TargetServiceName, e.TargetServiceName)
+		t.edge.Calls += e.Calls
+		t.edge.Errors += e.Errors
+		t.durSumUS += durSumUS
 	}
-	return edges, rows.Err()
+	return rows.Err()
+}
+
+// sorted returns the edges with the busiest first.
+func (m serviceMapEdges) sorted() []core.OTelServiceMapEdge {
+	out := make([]core.OTelServiceMapEdge, 0, len(m))
+	for _, t := range m {
+		t.edge.ErrorRate = safeRatio(t.edge.Errors, t.edge.Calls)
+		t.edge.AvgMS = avgMS(t.durSumUS, t.edge.Calls)
+		out = append(out, t.edge)
+	}
+	slices.SortFunc(out, func(a, b core.OTelServiceMapEdge) int {
+		return cmp.Or(
+			cmp.Compare(b.Calls, a.Calls),
+			cmp.Compare(a.SourceServiceID, b.SourceServiceID),
+			cmp.Compare(a.TargetServiceID, b.TargetServiceID),
+		)
+	})
+	return out
 }
 
 func placeholders(n int) string {

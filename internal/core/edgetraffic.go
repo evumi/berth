@@ -288,22 +288,40 @@ func NormalizeTrafficRoute(cleanPath string) string {
 	if cleanPath == "" || cleanPath == "/" {
 		return "/"
 	}
-	parts := strings.Split(cleanPath, "/")
-	changed := false
-	for i := 1; i < len(parts); i++ {
-		seg := parts[i]
-		if seg == "" {
-			continue
-		}
-		if isDynamicRouteSegment(seg) {
-			parts[i] = ":id"
-			changed = true
-		}
-	}
-	if !changed {
+	firstSlash := strings.IndexByte(cleanPath, '/')
+	if firstSlash < 0 {
 		return cleanPath
 	}
-	return strings.Join(parts, "/")
+	var b strings.Builder
+	pos := firstSlash + 1
+	written := 0
+	for pos <= len(cleanPath) {
+		rel := strings.IndexByte(cleanPath[pos:], '/')
+		var end int
+		if rel >= 0 {
+			end = pos + rel
+		} else {
+			end = len(cleanPath)
+		}
+		seg := cleanPath[pos:end]
+		if seg != "" && isDynamicRouteSegment(seg) {
+			if written == 0 {
+				b.Grow(len(cleanPath))
+			}
+			b.WriteString(cleanPath[written:pos])
+			b.WriteString(":id")
+			written = end
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	if written == 0 {
+		return cleanPath
+	}
+	b.WriteString(cleanPath[written:])
+	return b.String()
 }
 
 func isDynamicRouteSegment(seg string) bool {
@@ -855,6 +873,9 @@ func MergeEdgeTrafficBucket(base, delta EdgeTrafficBucket) EdgeTrafficBucket {
 // public suffixes such as "www.co.uk" or "www.com.cn").
 // Returns "" for empty, invalid UTF-8, invalid port, or malformed host inputs.
 func CanonicalTrafficHost(raw string) string {
+	if !strings.HasPrefix(raw, "www.") && isValidTrafficHostname(raw) {
+		return raw
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" || !utf8.ValidString(s) {
 		return ""
@@ -960,11 +981,16 @@ func ExtractReferrerHost(referer, currentHost string, selfHosts map[string]struc
 	if h == "" {
 		return "(direct)"
 	}
-	if cur := CanonicalTrafficHost(currentHost); cur != "" && h == cur {
-		return "(direct)"
-	}
 	if _, self := selfHosts[h]; self {
 		return "(direct)"
+	}
+	if currentHost != "" {
+		if h == currentHost && !strings.HasPrefix(currentHost, "www.") {
+			return "(direct)"
+		}
+		if cur := CanonicalTrafficHost(currentHost); cur != "" && h == cur {
+			return "(direct)"
+		}
 	}
 	return h
 }

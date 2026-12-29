@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -195,18 +196,24 @@ func (s *Server) setWAFCapacity(c int64) {
 	s.wafSlotMu.Lock()
 	s.wafCapacity.Store(c)
 	s.wakeWAFWaitersLocked(s.wafSlotLimit())
-	s.wafInFlight.Store(s.wafActive)
 	s.wafSlotMu.Unlock()
 }
 
-// wakeWAFWaitersLocked wakes queued waiters in FIFO order up to cap. Caller holds wafSlotMu.
+// wakeWAFWaitersLocked wakes queued waiters in FIFO order up to cap via atomic CAS on
+// wafInFlight. Caller holds wafSlotMu.
 func (s *Server) wakeWAFWaitersLocked(cap int64) {
-	for s.wafActive < cap && len(s.wafWaiters) > 0 {
+	for len(s.wafWaiters) > 0 {
+		cur := s.wafInFlight.Load()
+		if cur >= cap {
+			break
+		}
+		if !s.wafInFlight.CompareAndSwap(cur, cur+1) {
+			continue
+		}
 		ch := s.wafWaiters[0]
 		s.wafWaiters[0] = nil
 		s.wafWaiters = s.wafWaiters[1:]
 		s.wafQueued.Add(-1)
-		s.wafActive++
 		close(ch)
 	}
 	if len(s.wafWaiters) == 0 {
@@ -214,23 +221,43 @@ func (s *Server) wakeWAFWaitersLocked(cap int64) {
 	}
 }
 
-// acquireWAFSlot reserves one of the node's wafCapacity engine slots, waiting in FIFO order
-// (bounded by wafQueueMax and ctx's deadline) when all slots are busy.
+// acquireWAFSlot reserves one of the node's wafCapacity engine slots. The uncontended common
+// path is lock-free via atomic CAS on wafInFlight; saturated bursts queue in FIFO order
+// (bounded by wafQueueMax and ctx's deadline).
 func (s *Server) acquireWAFSlot(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		s.wafQueueTimeout.Add(1)
 		return false
 	}
-	s.wafSlotMu.Lock()
 	cap := s.wafSlotLimit()
-	s.wakeWAFWaitersLocked(cap)
-	if s.wafActive < cap {
-		s.wafActive++
-		s.wafInFlight.Store(s.wafActive)
-		s.wafSlotMu.Unlock()
-		return true
+	for {
+		if s.wafQueued.Load() > 0 {
+			break
+		}
+		cur := s.wafInFlight.Load()
+		if cur >= cap {
+			break
+		}
+		if s.wafInFlight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
-	s.wafInFlight.Store(s.wafActive)
+
+	s.wafSlotMu.Lock()
+	cap = s.wafSlotLimit()
+	s.wakeWAFWaitersLocked(cap)
+	if len(s.wafWaiters) == 0 {
+		for {
+			cur := s.wafInFlight.Load()
+			if cur >= cap {
+				break
+			}
+			if s.wafInFlight.CompareAndSwap(cur, cur+1) {
+				s.wafSlotMu.Unlock()
+				return true
+			}
+		}
+	}
 	if len(s.wafWaiters) >= wafQueueMax {
 		s.wafSlotMu.Unlock()
 		s.wafQueueFull.Add(1)
@@ -239,6 +266,9 @@ func (s *Server) acquireWAFSlot(ctx context.Context) bool {
 	ch := make(chan struct{})
 	s.wafWaiters = append(s.wafWaiters, ch)
 	s.wafQueued.Add(1)
+	// Dekker handshake: re-check capacity after publishing wafQueued so a concurrent fast-path
+	// release cannot leave this waiter stranded.
+	s.wakeWAFWaitersLocked(cap)
 	s.wafSlotMu.Unlock()
 
 	select {
@@ -271,17 +301,118 @@ func (s *Server) acquireWAFSlot(ctx context.Context) bool {
 }
 
 func (s *Server) releaseWAFSlot() {
+	if s.wafQueued.Load() == 0 {
+		for {
+			cur := s.wafInFlight.Load()
+			if cur <= 0 {
+				return
+			}
+			if s.wafInFlight.CompareAndSwap(cur, cur-1) {
+				// Dekker re-check: if a waiter enqueued just before our CAS, wake it now.
+				if s.wafQueued.Load() > 0 {
+					s.wafSlotMu.Lock()
+					s.wakeWAFWaitersLocked(s.wafSlotLimit())
+					s.wafSlotMu.Unlock()
+				}
+				return
+			}
+		}
+	}
 	s.wafSlotMu.Lock()
 	s.releaseWAFSlotLocked()
 	s.wafSlotMu.Unlock()
 }
 
 func (s *Server) releaseWAFSlotLocked() {
-	if s.wafActive > 0 {
-		s.wafActive--
+	for {
+		cur := s.wafInFlight.Load()
+		if cur <= 0 {
+			break
+		}
+		if s.wafInFlight.CompareAndSwap(cur, cur-1) {
+			break
+		}
 	}
 	s.wakeWAFWaitersLocked(s.wafSlotLimit())
-	s.wafInFlight.Store(s.wafActive)
+}
+
+// wafNeedsHeaderStrip reports (with 0 allocations) whether h contains any Berth gate cookie
+// or sandbox token header that must be stripped before sending headers to the WAF engine.
+func wafNeedsHeaderStrip(h http.Header, e *hostEntry) bool {
+	if vals := h["Cookie"]; len(vals) > 0 {
+		for _, line := range vals {
+			for part := range strings.SplitSeq(line, ";") {
+				p := strings.TrimSpace(part)
+				if p == "" {
+					continue
+				}
+				name, _, _ := strings.Cut(p, "=")
+				if isBerthCookie(strings.TrimSpace(name)) {
+					return true
+				}
+			}
+		}
+	}
+	checkSandboxAuth := e != nil && e.cfg.GetSandboxTokenHash() != ""
+	for k, vals := range h {
+		if equalFoldDash(k, "x-berth-sandbox-token") {
+			return true
+		}
+		if checkSandboxAuth && strings.EqualFold(k, "Authorization") {
+			for _, val := range vals {
+				tok := bearerToken(val)
+				if tok != "" && (matchSandboxToken(e, tok) || strings.HasPrefix(tok, "bsx_")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// readBoundedBody reads at most limit+1 bytes from r using a pre-sized buffer (bounded to
+// avoid untrusted Content-Length OOM amplification) to avoid io.ReadAll's repeated doublings.
+func readBoundedBody(r io.Reader, limit, contentLength int64) ([]byte, error) {
+	maxRead := limit + 1
+	initCap := int64(512)
+	if contentLength > 0 {
+		initCap = min(contentLength, maxRead, 64<<10)
+	} else if maxRead < initCap {
+		initCap = maxRead
+	}
+	buf := make([]byte, 0, initCap)
+	for int64(len(buf)) < maxRead {
+		if len(buf) == cap(buf) {
+			newCap := min(int64(cap(buf))*2, maxRead)
+			if newCap <= int64(cap(buf)) {
+				newCap = maxRead
+			}
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		rem := int(min(int64(cap(buf)-len(buf)), maxRead-int64(len(buf))))
+		n, err := r.Read(buf[len(buf) : len(buf)+rem])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
+func wafResponseOf(r *http.Request) *wafResponseState {
+	if st := reqStateOf(r); st != nil {
+		if st.hasWAFResp {
+			return &st.wafResp
+		}
+		return nil
+	}
+	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
+	return state
 }
 
 func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry, rid string) bool {
@@ -332,11 +463,14 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		r.Header.Del("CF-Connecting-IP")
 		invalidateClientIPCache(r)
 	}
-	hdrs := r.Header.Clone()
-	// The WAF has no reason to see gate credentials, share tokens, or sandbox preview tokens.
-	stripGateCookiesHeader(hdrs)
-	stripSandboxTokenHeader(hdrs)
-	stripSandboxAuthHeader(hdrs, e)
+	hdrs := r.Header
+	if wafNeedsHeaderStrip(hdrs, e) {
+		hdrs = r.Header.Clone()
+		// The WAF has no reason to see gate credentials, share tokens, or sandbox preview tokens.
+		stripGateCookiesHeader(hdrs)
+		stripSandboxTokenHeader(hdrs)
+		stripSandboxAuthHeader(hdrs, e)
+	}
 	uri := r.URL.EscapedPath()
 	if query := cutTokenParams(r.URL.RawQuery); query != "" {
 		uri += "?" + query
@@ -362,7 +496,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 			s.endWAFBuffering(org)
 			return unavailable()
 		}
-		saved, err := io.ReadAll(io.LimitReader(r.Body, int64(p.BodyLimitKB*1024)+1))
+		saved, err := readBoundedBody(r.Body, int64(p.BodyLimitKB*1024), r.ContentLength)
 		_ = controller.SetReadDeadline(time.Time{})
 		s.endWAFBuffering(org)
 		original := r.Body
@@ -388,7 +522,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		return unavailable()
 	}
 	defer s.releaseWAFSlot()
-	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
+	state := wafResponseOf(r)
 	if state != nil {
 		// The engine keeps this request's transaction until its response headers arrive, and
 		// keeps a bounded number of them. The edge counts them itself and never sends the
@@ -546,11 +680,19 @@ func (s *Server) prepareWAFResponse(r *http.Request, e *hostEntry) (*http.Reques
 	if p == nil || !p.ResponseHeaders || e.cfg.GetWake() {
 		return r, func() {}
 	}
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
 		return r, func() {}
 	}
-	state := &wafResponseState{token: hex.EncodeToString(b)}
+	var state *wafResponseState
+	if st := reqStateOf(r); st != nil {
+		st.wafResp = wafResponseState{token: hex.EncodeToString(b[:])}
+		st.hasWAFResp = true
+		state = &st.wafResp
+	} else {
+		state = &wafResponseState{token: hex.EncodeToString(b[:])}
+		r = r.WithContext(context.WithValue(r.Context(), wafResponseKey{}, state))
+	}
 	state.done = func() {
 		// Only a transaction the engine still keeps is released: one never sent (the response
 		// phase was at capacity, or the request inspection did not get that far) and one the
@@ -574,12 +716,11 @@ func (s *Server) prepareWAFResponse(r *http.Request, e *hostEntry) (*http.Reques
 			s.wafResponseHeld.Add(-1)
 		}
 	}
-	r = r.WithContext(context.WithValue(r.Context(), wafResponseKey{}, state))
 	return r, state.finish
 }
 func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hostEntry, rid string) error {
 	p := e.waf
-	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
+	state := wafResponseOf(r)
 	// The response phase ends with this call, inspected or not: the transaction is released
 	// here, not when the response body ends. A WebSocket (101), a download or an event stream
 	// used to keep one for as long as the connection lived, and that many long connections

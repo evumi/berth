@@ -1,18 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { useT } from '@/i18n'
+import { BACKUP_SECTIONS, type BackupSection } from '@/lib/route-sections'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const BACKUP_SECTIONS = ['target', 'encryption', 'restore'] as const
-export type BackupSection = (typeof BACKUP_SECTIONS)[number]
-
-export function isBackupSection(value: unknown): value is BackupSection {
-  return typeof value === 'string' && BACKUP_SECTIONS.some((section) => section === value)
-}
-
-export function currentBackupSection(search: { section?: unknown }): BackupSection {
-  return isBackupSection(search.section) ? search.section : 'target'
-}
+export { BACKUP_SECTIONS, currentBackupSection, isBackupSection, type BackupSection } from '@/lib/route-sections'
 
 export function BackupSectionNav({
   org,

@@ -25,9 +25,10 @@ var mcpTransport = func() mcp.Transport { return &mcp.StdioTransport{} }
 // protocol; the one log line goes to errOut. It starts without credentials so that
 // berth_search works before berth login.
 func mcpCommand(ctx context.Context, args []string, errOut io.Writer, version string) error {
+	link := readProjectLink()
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL or saved default)")
+	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL, .berth/project.json, or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	readOnly := fs.Bool("read-only", false, "Offer only read tools")
 	highRisk := fs.Bool("enable-high-risk", false, "Show high-risk commands (secret reveal, database data, nodes, platform); the grant's scopes still apply")
@@ -45,14 +46,12 @@ func mcpCommand(ctx context.Context, args []string, errOut io.Writer, version st
 		return err
 	}
 	d := &localDoer{s: s, h: transport(), ua: "berth-cli/" + version + " mcp"}
-	if *panel == "" {
-		*panel, d.err = s.defaultPanel(ctx)
-	}
-	if d.err == nil {
-		if d.panel, err = normalizePanel(*panel); err != nil {
+	if *panel != "" {
+		if _, err := normalizePanel(*panel); err != nil {
 			return err
 		}
 	}
+	d.panel, d.err = s.resolvePanel(ctx, *panel, &link, errOut)
 	maxResult := 0
 	if v := os.Getenv("BERTH_MCP_MAX_RESULT_BYTES"); v != "" {
 		if maxResult, err = strconv.Atoi(v); err != nil || maxResult < 1024 {
@@ -64,8 +63,19 @@ func mcpCommand(ctx context.Context, args []string, errOut io.Writer, version st
 		Doer: d, Version: version, Panel: d.panel, ReadOnly: *readOnly, HighRisk: *highRisk,
 		Surface: mcpserver.SurfaceLocal, MaxResultBytes: maxResult, Logger: log,
 		Defaults: func(context.Context) map[string]string {
-			return map[string]string{"org": os.Getenv("BERTH_ORG"), "project": os.Getenv("BERTH_PROJECT"),
-				"service": os.Getenv("BERTH_SERVICE"), "env": os.Getenv("BERTH_ENV")}
+			out := map[string]string{}
+			for name, env := range envIDs {
+				out[name] = os.Getenv(env)
+			}
+			return out
+		},
+		// Read again on every call: berth link can change it while an agent is connected.
+		Linked: func(context.Context) map[string]string {
+			link := readProjectLink()
+			if link.Panel != "" && link.Panel != d.panel {
+				return nil
+			}
+			return map[string]string{"org": link.Org, "project": link.Project, "service": link.Service, "env": link.Environment}
 		},
 	})
 	if d.err != nil {
@@ -136,6 +146,9 @@ func (d *localDoer) sendBody(ctx context.Context, h *http.Client, r *catalog.Req
 		return nil, errors.New("API request failed; check the panel connection")
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if res.StatusCode == http.StatusUnauthorized {
+			invalidateTokenCache(d.s, d.panel)
+		}
 		defer res.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		return nil, &mcpserver.APIError{Status: res.StatusCode, ContentType: res.Header.Get("Content-Type"), Body: b, RetryAfter: res.Header.Get("Retry-After")}

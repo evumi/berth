@@ -38,6 +38,7 @@ var (
 	argZero           = []byte("0")
 	argOne            = []byte("1")
 	argTwo            = []byte("2")
+	argEmpty          = []byte{}
 	argWaitAOFTimeout = []byte("5000")
 )
 
@@ -177,6 +178,9 @@ func PublishBatch(ctx context.Context, ex Execer, d Def, messages []New, now tim
 		return nil, errors.New("queues: 1 to 100 messages")
 	}
 	calls := make([]scriptCall, len(messages))
+	// Pack all 15-arg command slices and formatted integers into flat slabs to cut allocations.
+	argSlab := make([][]byte, len(messages)*15)
+	numBuf := make([]byte, 0, len(messages)*16)
 	baseBytes := []byte(d.Base())
 	dayBytes := []byte(d.DayKey(now))
 	nowBytes := []byte(ms(now))
@@ -190,15 +194,37 @@ func PublishBatch(ctx context.Context, ex Execer, d Def, messages []New, now tim
 			dueBytes = nowBytes
 			ttlBytes = retBytes
 		} else {
-			dueBytes = []byte(ms(now.Add(m.Delay)))
-			ttlBytes = []byte(dms(hashTTL(ret, m.Delay)))
+			start := len(numBuf)
+			numBuf = strconv.AppendInt(numBuf, now.Add(m.Delay).UnixMilli(), 10)
+			dueBytes = numBuf[start:len(numBuf):len(numBuf)]
+			start = len(numBuf)
+			numBuf = strconv.AppendInt(numBuf, hashTTL(ret, m.Delay).Milliseconds(), 10)
+			ttlBytes = numBuf[start:len(numBuf):len(numBuf)]
 		}
-		cmd := [][]byte{
-			cmdEVALSHA, scPublish.sha, argTwo,
-			baseBytes, dayBytes,
-			[]byte(m.ID), nowBytes, dueBytes, m.Sealed, []byte(m.DedupID),
-			ttlBytes, retBytes, limBytes, []byte(strconv.Itoa(m.Size)), dedupWinBytes,
+		dedupBytes := argEmpty
+		if m.DedupID != "" {
+			dedupBytes = []byte(m.DedupID)
 		}
+		sizeStart := len(numBuf)
+		numBuf = strconv.AppendInt(numBuf, int64(m.Size), 10)
+		sizeBytes := numBuf[sizeStart:len(numBuf):len(numBuf)]
+
+		cmd := argSlab[i*15 : (i+1)*15 : (i+1)*15]
+		cmd[0] = cmdEVALSHA
+		cmd[1] = scPublish.sha
+		cmd[2] = argTwo
+		cmd[3] = baseBytes
+		cmd[4] = dayBytes
+		cmd[5] = []byte(m.ID)
+		cmd[6] = nowBytes
+		cmd[7] = dueBytes
+		cmd[8] = m.Sealed
+		cmd[9] = dedupBytes
+		cmd[10] = ttlBytes
+		cmd[11] = retBytes
+		cmd[12] = limBytes
+		cmd[13] = sizeBytes
+		cmd[14] = dedupWinBytes
 		calls[i] = scriptCall{script: scPublish, cmd: cmd}
 	}
 	replies, err := durableScripts(ctx, ex, calls...)
@@ -237,8 +263,8 @@ func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibi
 	b := d.Base()
 	nowMS := []byte(ms(now))
 	dlqCutoff := []byte(ms(now.Add(-d.retention())))
-	// Fast read-only check: skip scriptClaim + WAITAOF fsync barrier on idle queues with
-	// nothing ready, due, expired, or expired in the DLQ.
+	// Fast read-only check: skip scriptClaim on idle queues with nothing ready, due,
+	// expired, or expired in the DLQ.
 	check, err := each(ctx, ex, [][][]byte{
 		{[]byte("XLEN"), []byte(b + "ready")},
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "delayed"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
@@ -251,7 +277,9 @@ func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibi
 	if check[0].GetInt() == 0 && len(check[1].GetArray()) == 0 && len(check[2].GetArray()) == 0 && len(check[3].GetArray()) == 0 {
 		return nil, nil
 	}
-	r, err := durableOneScript(ctx, ex, callScript(scClaim, []string{b}, ms(now), strconv.Itoa(max), dms(visibility),
+	// Skip WAITAOF on single-node Valkey (at-least-once redelivery on crash), while preserving
+	// WAITAOF whenever ReplicaAcks() > 0 so replicated failover never drops claimed state.
+	r, err := replicatedOrFastScript(ctx, ex, callScript(scClaim, []string{b}, ms(now), strconv.Itoa(max), dms(visibility),
 		strconv.Itoa(limit), strconv.Itoa(ClaimBudget), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node, dms(wait)))
 	if err != nil {
 		return nil, err
@@ -279,8 +307,8 @@ func Tick(ctx context.Context, ex Execer, d Def, now time.Time, node string) err
 	b := d.Base()
 	nowMS := []byte(ms(now))
 	dlqCutoff := []byte(ms(now.Add(-d.retention())))
-	// Fast read-only check: skip scriptTick + WAITAOF fsync barrier when 0 messages would move
-	// and no expired DLQ entries need trimming.
+	// Fast read-only check: skip scriptTick when 0 messages would move and no expired DLQ
+	// entries need trimming.
 	check, err := each(ctx, ex, [][][]byte{
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "delayed"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
 		{[]byte("ZRANGEBYSCORE"), []byte(b + "inflight"), []byte("-inf"), nowMS, []byte("LIMIT"), []byte("0"), []byte("1")},
@@ -292,7 +320,8 @@ func Tick(ctx context.Context, ex Execer, d Def, now time.Time, node string) err
 	if len(check[0].GetArray()) == 0 && len(check[1].GetArray()) == 0 && len(check[2].GetArray()) == 0 {
 		return nil
 	}
-	_, err = durableOneScript(ctx, ex, callScript(scTick, []string{b}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
+	// Skip WAITAOF on single-node Valkey, while preserving WAITAOF whenever ReplicaAcks() > 0.
+	_, err = replicatedOrFastScript(ctx, ex, callScript(scTick, []string{b}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
 	return err
 }
 

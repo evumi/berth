@@ -106,6 +106,22 @@ const LabelProject = "berth.project"
 // imageOwner is who asks to run an image: the container's org and project labels.
 type imageOwner struct{ org, project string }
 
+type pullOrgKey struct{}
+
+// WithPullOrg attaches optional tenant scope to ctx for PullImage so the pulled image digest
+// can be recorded in PullLedger and RunContainer's admitImage skips a redundant second pull.
+func WithPullOrg(ctx context.Context, orgID, projectID string) context.Context {
+	if orgID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, pullOrgKey{}, imageOwner{org: orgID, project: projectID})
+}
+
+func pullOrgFromContext(ctx context.Context) imageOwner {
+	o, _ := ctx.Value(pullOrgKey{}).(imageOwner)
+	return o
+}
+
 func ownerOf(labels map[string]string) imageOwner {
 	return imageOwner{org: labels[LabelOrg], project: labels[LabelProject]}
 }

@@ -2,20 +2,18 @@ import type { ReactNode } from 'react'
 import { HeadContent, Link, Outlet, Scripts, createRootRouteWithContext, useHydrated } from '@tanstack/react-router'
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
 import appCss from '@/styles.css?url'
-import 'skullet/styles.css'
-import { LoadingProvider } from '@/components/loading'
+import onestFontUrl from '@/fonts/onest-latin-wght.woff2?url'
 import { themeBootScript } from '@/lib/theme'
 import { useInputModality } from '@/lib/input-modality'
 import { sidebarBootScript } from '@/lib/sidebar'
 import { RoutePending, homeBootScript } from '@/components/landing/skeleton'
 import { langBootScript } from '@/lib/lang-boot'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
-import { Toaster } from '@/components/ui/feedback'
+import { Toaster } from '@/components/ui/toaster'
 import { ServerWarnings } from '@/components/server-warnings'
 import { Button } from '@/components/ui/button'
 import { HeroLayout } from '@/components/hero-layout'
 import { useT, errorText, loadActiveLang, useLangBootError } from '@/i18n'
-import { CircleAlert, Link2Off, RotateCw } from 'lucide-react'
 import { useAssetRecovery } from '@/components/app-recovery'
 
 const favicon =
@@ -56,6 +54,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { name: 'twitter:image', content: '__BERTH_ORIGIN__/og-image.png' },
     ],
     links: [
+      { rel: 'preload', href: onestFontUrl, as: 'font', type: 'font/woff2', crossOrigin: 'anonymous' },
       { rel: 'stylesheet', href: appCss },
       { rel: 'icon', href: favicon },
     ],
@@ -78,7 +77,7 @@ function RootDocument({ children }: { children: ReactNode }) {
         <HeadContent />
       </head>
       <body>
-        <LoadingProvider>{children}</LoadingProvider>
+        {children}
         <Scripts />
       </body>
     </html>
@@ -111,7 +110,12 @@ function NotFound() {
   return (
     <HeroLayout>
       <span className="grid size-14 place-items-center rounded-lg border border-border-light bg-surface text-title shadow-xs">
-        <Link2Off className="size-6" strokeWidth={1.8} />
+        <svg viewBox="0 0 24 24" className="size-6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M9 17H7A5 5 0 0 1 7 7" />
+          <path d="M15 7h2a5 5 0 0 1 4 8" />
+          <line x1="8" x2="12" y1="12" y2="12" />
+          <line x1="2" x2="22" y1="2" y2="22" />
+        </svg>
       </span>
       <h1 className="mt-5 text-3xl font-medium text-title">{t.notFound.title}</h1>
       <p className="mt-2 text-pretty font-desc text-base text-description">{t.notFound.body}</p>
@@ -131,7 +135,11 @@ function RootError({ error, reset }: { error: unknown; reset: () => void }) {
   return (
     <HeroLayout>
       <span className="grid size-14 place-items-center rounded-lg border border-danger-border bg-danger-bg text-danger-fg">
-        <CircleAlert className="size-6" strokeWidth={1.8} />
+        <svg viewBox="0 0 24 24" className="size-6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" x2="12" y1="8" y2="12" />
+          <line x1="12" x2="12.01" y1="16" y2="16" />
+        </svg>
       </span>
       <h1 className="mt-5 text-3xl font-medium text-title">{t.notFound.errorTitle}</h1>
       <p className="mt-2 text-pretty font-desc text-base text-description">{t.notFound.errorBody}</p>
@@ -139,7 +147,10 @@ function RootError({ error, reset }: { error: unknown; reset: () => void }) {
         {assetError ? t.common.assetLoadFailed : errorText(t, error)}
       </p>
       <Button variant="primary" size="xl" className="mt-6 w-full" onClick={retry}>
-        <RotateCw />
+        <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+          <path d="M21 3v5h-5" />
+        </svg>
         {t.notFound.reload}
       </Button>
       <Button asChild variant="ghost" className="mt-2 w-full">

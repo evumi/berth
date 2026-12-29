@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strconv"
@@ -435,10 +437,30 @@ func (s *server) getDeployment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) buildLog(w http.ResponseWriter, r *http.Request) {
-	log, err := s.org(r).BuildLog(r.Context(), chi.URLParam(r, "deployment"))
+	ctx := r.Context()
+	os := s.org(r)
+	id := chi.URLParam(r, "deployment")
+	d, err := os.Deployment(ctx, id)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	log, err := os.BuildLog(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if d.Status.Terminal() && !d.LogsPruned {
+		sum := sha256.Sum256(log)
+		etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+		w.Header().Set("ETag", etag)
+		// Always revalidated: a cancelled build still appends lines after its final status, and
+		// access can end at any time.
+		w.Header().Set("Cache-Control", "private, no-cache")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

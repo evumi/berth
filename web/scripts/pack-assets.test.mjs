@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { gunzipSync } from 'node:zlib'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 import { packAssets, writeLangChunks } from './pack-assets.mjs'
 
-test('pack keeps preview intact, embeds one representation, and replaces stale output deterministically', async () => {
+test('pack keeps preview intact, emits .gz and .br sidecars when smaller, and replaces stale output deterministically', async () => {
   const root = await mkdtemp(join(tmpdir(), 'berth-assets-'))
   try {
     await mkdir(join(root, 'assets'))
@@ -15,17 +15,25 @@ test('pack keeps preview intact, embeds one representation, and replaces stale o
     await writeFile(join(root, 'icon.svg'), '<svg/>')
     await writeFile(join(root, '_shell.html'), '<html>__BERTH_CSP_NONCE__</html>'.repeat(10))
     const first = await packAssets(root)
-    const compressed = await readFile(join(root, 'packed/assets/app-hash.js.gz'))
-    assert.equal(gunzipSync(compressed).toString(), script)
+    const compressedGz = await readFile(join(root, 'packed/assets/app-hash.js.gz'))
+    const compressedBr = await readFile(join(root, 'packed/assets/app-hash.js.br'))
+    assert.equal(gunzipSync(compressedGz).toString(), script)
+    assert.equal(brotliDecompressSync(compressedBr).toString(), script)
+    assert.ok(compressedBr.length < compressedGz.length)
     assert.equal(await readFile(join(root, 'assets/app-hash.js'), 'utf8'), script)
-    assert.deepEqual(await readdir(join(root, 'packed/assets')), ['app-hash.js.gz'])
+    assert.deepEqual((await readdir(join(root, 'packed/assets'))).sort(), ['app-hash.js.br', 'app-hash.js.gz'])
     assert.equal(await readFile(join(root, 'packed/icon.svg'), 'utf8'), '<svg/>')
     assert.ok(first.packedBytes < first.rawBytes)
+    assert.ok(first.brotliBytes > 0 && first.gzipBytes > 0)
     await writeFile(join(root, 'packed/stale.js'), 'stale')
     assert.deepEqual(await packAssets(root), first)
-    assert.deepEqual(await readFile(join(root, 'packed/assets/app-hash.js.gz')), compressed)
+    assert.deepEqual(await readFile(join(root, 'packed/assets/app-hash.js.gz')), compressedGz)
+    assert.deepEqual(await readFile(join(root, 'packed/assets/app-hash.js.br')), compressedBr)
     assert.ok(!(await readdir(join(root, 'packed'))).includes('stale.js'))
     await writeFile(join(root, 'bad.gz'), 'input sidecar')
+    await assert.rejects(packAssets(root), /Precompressed input/)
+    await rm(join(root, 'bad.gz'))
+    await writeFile(join(root, 'bad.br'), 'input brotli sidecar')
     await assert.rejects(packAssets(root), /Precompressed input/)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
@@ -41,8 +49,10 @@ test('pack carries the generated docs files (Markdown twins, llms.txt, JSON data
     await writeFile(join(root, 'llms.txt'), '# Berth\n'.repeat(40))
     await packAssets(root)
     assert.equal(gunzipSync(await readFile(join(root, 'packed/docs/cli/install.md.gz'))).toString(), twin)
-    assert.deepEqual(await readdir(join(root, 'packed/docs/data/en/commands')), ['whoami.json.gz'])
+    assert.equal(brotliDecompressSync(await readFile(join(root, 'packed/docs/cli/install.md.br'))).toString(), twin)
+    assert.deepEqual((await readdir(join(root, 'packed/docs/data/en/commands'))).sort(), ['whoami.json.br', 'whoami.json.gz'])
     assert.ok((await readdir(join(root, 'packed'))).includes('llms.txt.gz'))
+    assert.ok((await readdir(join(root, 'packed'))).includes('llms.txt.br'))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

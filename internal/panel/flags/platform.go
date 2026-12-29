@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -147,6 +148,51 @@ type OrgPlatformFlagsView struct {
 type PlatformService struct {
 	Store store.Store
 	Now   func() time.Time
+
+	cacheMu     sync.RWMutex
+	cacheGen    uint64 // counts invalidations
+	cachedFlags []store.PlatformFeatureFlag
+	cachedAt    time.Time
+	cachedValid bool
+}
+
+// platformFlagsCacheTTL is also how long another panel replica may answer with the old flags:
+// invalidation reaches only this process.
+const platformFlagsCacheTTL = 5 * time.Second
+
+// invalidatePlatformFlags must run after the change is committed; before that, a concurrent
+// reader would cache the old rows again.
+func (s *PlatformService) invalidatePlatformFlags() {
+	s.cacheMu.Lock()
+	s.cacheGen++
+	s.cachedValid = false
+	s.cachedFlags = nil
+	s.cacheMu.Unlock()
+}
+
+func (s *PlatformService) platformFlags(ctx context.Context) ([]store.PlatformFeatureFlag, error) {
+	now := s.now()
+	s.cacheMu.RLock()
+	if s.cachedValid && now.Sub(s.cachedAt) < platformFlagsCacheTTL {
+		out := s.cachedFlags
+		s.cacheMu.RUnlock()
+		return out, nil
+	}
+	gen := s.cacheGen
+	s.cacheMu.RUnlock()
+
+	stored, err := s.Store.System().PlatformFeatureFlags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.cacheMu.Lock()
+	if s.cacheGen == gen { // else these rows may predate a change
+		s.cachedFlags = stored
+		s.cachedAt = now
+		s.cachedValid = true
+	}
+	s.cacheMu.Unlock()
+	return stored, nil
 }
 
 func (s *PlatformService) now() time.Time {
@@ -346,6 +392,7 @@ func (s *PlatformService) Create(ctx context.Context, in PlatformFlagInput, acto
 		out = v
 		return nil
 	})
+	s.invalidatePlatformFlags()
 	return out, err
 }
 
@@ -391,6 +438,7 @@ func (s *PlatformService) Update(ctx context.Context, key string, in PlatformFla
 		out = v
 		return nil
 	})
+	s.invalidatePlatformFlags()
 	return out, err
 }
 
@@ -572,7 +620,7 @@ func (s *PlatformService) Delete(ctx context.Context, key string) error {
 	if _, isCat := catalogByKey(key); isCat {
 		return &ff.FieldError{Field: "key", Message: "built-in catalog flags cannot be deleted; set status to off instead"}
 	}
-	return s.Store.Tx(ctx, func(st store.Store) error {
+	err := s.Store.Tx(ctx, func(st store.Store) error {
 		sys := st.System()
 		pf, err := sys.PlatformFeatureFlag(ctx, key)
 		if err != nil {
@@ -581,8 +629,13 @@ func (s *PlatformService) Delete(ctx context.Context, key string) error {
 		if pf.HoldoutRequired && pf.Status == string(ff.StatusRunning) {
 			return &ff.FieldError{Field: "holdout_required", Message: "a running holdout_required flag cannot be deleted"}
 		}
-		return sys.DeletePlatformFeatureFlag(ctx, key)
+		if err := sys.DeletePlatformFeatureFlag(ctx, key); err != nil {
+			return err
+		}
+		return nil
 	})
+	s.invalidatePlatformFlags()
+	return err
 }
 
 // ListFlagOrgs returns paginated org assignments for one platform flag.
@@ -718,7 +771,7 @@ func (s *PlatformService) Effective(ctx context.Context, orgID string, isInterna
 
 // EffectiveWithAttrs evaluates all platform feature flags for (orgID, isInternal, attrs).
 func (s *PlatformService) EffectiveWithAttrs(ctx context.Context, orgID string, isInternal bool, attrs map[string]string) (map[string]ff.Result, []string, error) {
-	stored, err := s.Store.System().PlatformFeatureFlags(ctx)
+	stored, err := s.platformFlags(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -751,8 +804,10 @@ func (s *PlatformService) EffectiveWithAttrs(ctx context.Context, orgID string, 
 		evalAttrs[k] = v
 	}
 	evalAttrs["org_id"] = orgID
-	if org, err := s.Store.Org(orgID).Get(ctx); err == nil {
-		evalAttrs["org_slug"] = org.Slug
+	if evalAttrs["org_slug"] == "" {
+		if org, err := s.Store.Org(orgID).Get(ctx); err == nil {
+			evalAttrs["org_slug"] = org.Slug
+		}
 	}
 
 	results := make(map[string]ff.Result, len(all)+len(explicit))

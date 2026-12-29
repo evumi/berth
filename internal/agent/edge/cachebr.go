@@ -193,65 +193,142 @@ func (c *edgeCache) compress(ent *cacheEntry) {
 // attachBr publishes the br body of ent and counts it in the memory tier.
 func (s *cacheStore) attachBr(ent *cacheEntry, b []byte) {
 	var toRemove []string
-	s.mu.Lock()
-	cur := s.entries[ent.key]
 	n := int64(len(b))
-	// Still stored (maybe refreshed), not evicted or replaced meanwhile. The copies of
-	// disk-tier entries live in memory but not in its LRU, so they share a 25% cap of
-	// memLimit and evict cold disk br copies to make room for hot ones.
-	if cur != nil && cur.br == ent.br && ent.br.body.Load() == nil {
-		if cur.disk {
-			budget := s.memLimit / 4
+	sh := &s.shards[cacheShardIndex(ent.primary)]
+
+	// Check whether ent is still live and eligible BEFORE evicting any cold disk-br copies,
+	// so a stale background compressor (after refresh/eviction) can never evict live entries.
+	sh.mu.RLock()
+	cur := sh.entries[ent.key]
+	stillValid := cur != nil && cur.br == ent.br && ent.br.body.Load() == nil
+	isDisk := stillValid && cur.disk
+	sh.mu.RUnlock()
+	if !stillValid {
+		return
+	}
+
+	if isDisk {
+		// Serialize disk-br cap checks + trimming + publish so concurrent disk-br compressors
+		// cannot race and overcommit the 25% memLimit cap.
+		s.diskBrMu.Lock()
+		memLim := s.memLimitAtomic.Load()
+		budget := memLim / 4
+		if n > budget {
+			ent.br.minBudget.Store(n)
+			ent.br.claimed.Store(false)
+			s.diskBrMu.Unlock()
+			return
+		}
+		// Re-verify liveness under diskBrMu before trimming cold entries.
+		sh.mu.RLock()
+		cur = sh.entries[ent.key]
+		stillValid = cur != nil && cur.disk && cur.br == ent.br && ent.br.body.Load() == nil
+		sh.mu.RUnlock()
+		if !stillValid {
+			s.diskBrMu.Unlock()
+			return
+		}
+		if s.diskBrCost.Load()+n > budget {
+			s.trimDiskBrToLocked(budget - n)
+		}
+		sh.mu.Lock()
+		cur = sh.entries[ent.key]
+		attached := false
+		if cur != nil && cur.disk && cur.br == ent.br && ent.br.body.Load() == nil {
+			budget = s.memLimitAtomic.Load() / 4
 			if n > budget {
 				ent.br.minBudget.Store(n)
 				ent.br.claimed.Store(false)
+			} else if s.diskBrCost.Load()+n <= budget {
+				ent.br.minBudget.Store(0)
+				ent.br.body.Store(&b)
+				s.brBytes.Add(n)
+				s.memCost.Add(n)
+				s.diskBrCost.Add(n)
+				attached = true
 			} else {
-				s.trimDiskBrTo(budget - n)
-				if s.diskBrCost+n <= budget {
-					ent.br.minBudget.Store(0)
-					ent.br.body.Store(&b)
-					s.brBytes += n
-					s.memCost += n
-					s.diskBrCost += n
-					s.evict(&toRemove)
-				} else {
-					ent.br.claimed.Store(false)
-				}
+				ent.br.claimed.Store(false)
 			}
-		} else if cur.cost()+n > s.memLimit {
+		}
+		sh.mu.Unlock()
+		s.diskBrMu.Unlock()
+		if attached {
+			s.evictGlobal(&toRemove)
+			removeFiles(toRemove)
+		}
+		return
+	}
+
+	sh.mu.Lock()
+	cur = sh.entries[ent.key]
+	memLim := s.memLimitAtomic.Load()
+	attached := false
+	if cur != nil && !cur.disk && cur.br == ent.br && ent.br.body.Load() == nil {
+		if cur.cost()+n > memLim {
 			ent.br.minBudget.Store(cur.cost() + n)
 			ent.br.claimed.Store(false)
 		} else {
 			ent.br.minBudget.Store(0)
 			ent.br.body.Store(&b)
-			s.brBytes += n
-			s.memCost += n
-			s.evict(&toRemove)
+			s.brBytes.Add(n)
+			s.memCost.Add(n)
+			attached = true
 		}
 	}
-	s.mu.Unlock()
-	removeFiles(toRemove)
+	sh.mu.Unlock()
+	if attached {
+		s.evictGlobal(&toRemove)
+		removeFiles(toRemove)
+	}
 }
 
 // trimDiskBr releases only the compressed copies on a budget cut, keeping the
 // originals on disk. Readers may still hold a reference to the previous bytes.
 func (s *cacheStore) trimDiskBr() {
-	s.trimDiskBrTo(s.memLimit / 4)
+	s.diskBrMu.Lock()
+	defer s.diskBrMu.Unlock()
+	s.trimDiskBrToLocked(s.memLimitAtomic.Load() / 4)
 }
 
-// trimDiskBrTo evicts cold LRU disk-tier br copies until diskBrCost <= target (s.mu held).
-func (s *cacheStore) trimDiskBrTo(target int64) {
+// trimDiskBrToLocked evicts cold LRU disk-tier br copies across all 32 shards until
+// diskBrCost <= target, locking at most one shard at a time. Caller holds s.diskBrMu.
+func (s *cacheStore) trimDiskBrToLocked(target int64) {
 	if target < 0 {
 		target = 0
 	}
-	for el := s.diskLRU.Back(); el != nil && s.diskBrCost > target; el = el.Prev() {
-		e := el.Value.(*cacheEntry)
-		if e.brBytes() > 0 {
-			s.unchargeBr(e)
-			e.br.body.Store(nil)
-			e.br.minBudget.Store(0)
-			e.br.claimed.Store(false)
+	for s.diskBrCost.Load() > target {
+		victimShard := -1
+		var victimSeq int64
+		var victim *cacheEntry
+		for i := range s.shards {
+			sh := &s.shards[i]
+			sh.mu.RLock()
+			for el := sh.diskLRU.Back(); el != nil; el = el.Prev() {
+				e := el.Value.(*cacheEntry)
+				if e.brBytes() > 0 {
+					seq := atomic.LoadInt64(&e.touchSeq)
+					if victimShard < 0 || seq < victimSeq {
+						victimShard = i
+						victimSeq = seq
+						victim = e
+					}
+					break
+				}
+			}
+			sh.mu.RUnlock()
 		}
+		if victimShard < 0 {
+			break
+		}
+		sh := &s.shards[victimShard]
+		sh.mu.Lock()
+		if sh.entries[victim.key] == victim && victim.brBytes() > 0 {
+			s.unchargeBr(victim)
+			victim.br.body.Store(nil)
+			victim.br.minBudget.Store(0)
+			victim.br.claimed.Store(false)
+		}
+		sh.mu.Unlock()
 	}
 }
 
@@ -260,10 +337,10 @@ func (s *cacheStore) unchargeBr(e *cacheEntry) {
 	if n == 0 {
 		return
 	}
-	s.brBytes -= n
-	s.memCost -= n
+	s.brBytes.Add(-n)
+	s.memCost.Add(-n)
 	if e.disk {
-		s.diskBrCost -= n
+		s.diskBrCost.Add(-n)
 	}
 }
 

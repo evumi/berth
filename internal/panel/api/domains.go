@@ -121,7 +121,7 @@ func (s *server) listDomains(w http.ResponseWriter, r *http.Request) {
 // domainViewsFor adds certificate metadata, the freshest DNS state, the ACME retry time and
 // the combined state to domains of one project.
 func (s *server) domainViewsFor(ctx context.Context, ds []core.Domain, project string) ([]domainView, error) {
-	certs, err := s.d.Store.System().Certificates(ctx)
+	certs, err := s.d.Store.System().CertificatesMeta(ctx)
 	if err != nil {
 		return nil, err
 	}

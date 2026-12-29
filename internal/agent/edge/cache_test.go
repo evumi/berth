@@ -282,12 +282,11 @@ func TestCacheHitMissAndRequestIds(t *testing.T) {
 	}
 	// The stored entry has no X-Berth-* header at all.
 	st := f.edge.cache.st
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if len(st.entries) != 1 {
-		t.Fatalf("%d entries", len(st.entries))
+	entries := st.allEntries()
+	if len(entries) != 1 {
+		t.Fatalf("%d entries", len(entries))
 	}
-	for _, e := range st.entries {
+	for _, e := range entries {
 		for k := range e.header {
 			if strings.HasPrefix(strings.ToLower(k), "x-berth-") || k == "Age" || k == "Server" {
 				t.Fatalf("stored header %s", k)

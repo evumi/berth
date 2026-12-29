@@ -1,11 +1,11 @@
 import { createRouter } from '@tanstack/react-router'
 import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
 import { routeTree } from './routeTree.gen'
-import { ApiError } from './lib/api'
+import { ApiError } from './lib/http'
 import { applyCspNonce } from './lib/csp'
 import { installAssetRecovery } from './lib/app-recovery'
 import { PageSkeleton } from './components/page-skeleton'
-import { toast } from './components/ui/feedback'
+import { toast } from './components/ui/toaster'
 import { getT, loadActiveLang, onLangLoadError } from './i18n'
 
 const langLoadFailed = () => toast(getT().common.assetLoadFailed, 'danger')

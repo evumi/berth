@@ -8,27 +8,50 @@ import type { Plugin } from 'vite'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const require = createRequire(import.meta.url)
 
+// Node modules that Bun, the Workers' runtime, does not provide.
+const UNUSED_NODE_FILES = new Set(['quic.d.ts', 'sea.d.ts', 'vfs.d.ts', 'ffi.d.ts'])
+
 // Compile declarations from the same sources shipped to Workers. Never execute SDK or tenant code.
 export function workerTypeFiles(): Record<string, string> {
   const files: Record<string, string> = {}
-  function collect(directory: string, target: string, declarationsOnly = true) {
+  function collect(directory: string, target: string, declarationsOnly = true, skip?: (rel: string) => boolean, baseDir = directory) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const source = join(directory, entry.name)
-      if (entry.isDirectory()) collect(source, `${target}/${entry.name}`, declarationsOnly)
-      else if (entry.name.endsWith('.d.ts') || (!declarationsOnly && entry.name === 'package.json')) files[`${target}/${entry.name}`] = readFileSync(source, 'utf8')
+      const rel = relative(baseDir, source).replaceAll('\\', '/')
+      if (skip?.(rel)) continue
+      if (entry.isDirectory()) collect(source, `${target}/${entry.name}`, declarationsOnly, skip, baseDir)
+      else if (entry.name.endsWith('.d.ts') || (!declarationsOnly && entry.name === 'package.json')) {
+        files[`${target}/${entry.name}`] = readFileSync(source, 'utf8')
+      }
     }
   }
   const tsDir = dirname(require.resolve('typescript'))
-  // The editor compiles with es2023 + dom (worker-language/service.ts); the Web Worker and
-  // Windows Script Host libraries are reachable only from the lib.*.full bundles it never loads.
+  // The editor compiles with es2023 + dom (worker-language/service.ts); bun-types alone lacks
+  // BodyInit, HeadersInit, RequestInfo, self and more. The Web Worker and Windows Script Host
+  // libraries are reachable only from the lib.*.full bundles it never loads.
   const unused = /^lib\.(webworker(\..*)?|scripthost|.*\.full)\.d\.ts$/
-  for (const name of readdirSync(tsDir)) if (/^lib\..*\.d\.ts$/.test(name) && !unused.test(name)) files[`/typescript/${name}`] = readFileSync(join(tsDir, name), 'utf8')
+  for (const name of readdirSync(tsDir)) {
+    if (/^lib\..*\.d\.ts$/.test(name) && !unused.test(name)) {
+      files[`/typescript/${name}`] = readFileSync(join(tsDir, name), 'utf8')
+    }
+  }
   const bunPackage = require.resolve('@types/bun/package.json')
   const bunTypes = require.resolve('bun-types/package.json', { paths: [dirname(bunPackage)] })
   const nodePackage = require.resolve('@types/node/package.json')
   collect(dirname(bunPackage), '/node_modules/@types/bun', false)
   collect(dirname(bunTypes), '/node_modules/bun-types', false)
-  collect(dirname(nodePackage), '/node_modules/@types/node', false)
+  collect(dirname(nodePackage), '/node_modules/@types/node', false, (rel) => UNUSED_NODE_FILES.has(rel))
+  // Strip pruned triple-slash references from @types/node/index.d.ts so TS doesn't warn on missing files.
+  const nodeIndex = files['/node_modules/@types/node/index.d.ts']
+  if (nodeIndex) {
+    files['/node_modules/@types/node/index.d.ts'] = nodeIndex
+      .split('\n')
+      .filter((line) => {
+        const m = /^\s*\/\/\/\s*<reference\s+path="([^"]+)"\s*\/>/.exec(line)
+        return !m || !UNUSED_NODE_FILES.has(m[1]!)
+      })
+      .join('\n')
+  }
   const undici = require.resolve('undici-types/package.json', { paths: [dirname(nodePackage)] })
   collect(dirname(undici), '/node_modules/undici-types', false)
   // Names only: these optional bindings never contain an organization's actual values.
@@ -67,7 +90,7 @@ export function workerTypesPlugin(): Plugin {
       if (id === '\0berth:worker-language-types') return `export default ${JSON.stringify(workerTypeFiles())}`
       if (id !== '\0berth:worker-language-types-loader') return
       // Dev and tests inline the declarations. A build ships them as their own hashed asset so the
-      // Worker script holds only the compiler and fetches ~7 MB of text once an editor opens.
+      // Worker script holds only the compiler and fetches several MB of text once an editor opens.
       if (!build) return `export default async () => (await import('virtual:worker-language-types')).default`
       const ref = this.emitFile({ type: 'asset', name: 'worker-types.json', source: JSON.stringify(workerTypeFiles()) })
       return `export default async () => {

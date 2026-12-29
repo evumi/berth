@@ -123,15 +123,14 @@ func TestCacheServesBrCopyAfterFirstHit(t *testing.T) {
 		}
 	}
 	// Accounting returns to zero when everything goes.
-	st.mu.RLock()
-	memCost, diskBrCost := st.memCost, st.diskBrCost
-	st.mu.RUnlock()
-	if memCost <= 0 || diskBrCost <= 0 {
-		t.Fatalf("memCost %d, diskBrCost %d", memCost, diskBrCost)
+	snap := st.stats()
+	if snap.memCost <= 0 || snap.diskBrBytes <= 0 {
+		t.Fatalf("memCost %d, diskBrCost %d", snap.memCost, snap.diskBrBytes)
 	}
 	st.purgeAll()
-	if st.memCost != 0 || st.memBytes != 0 || st.diskBrCost != 0 || st.diskBytes != 0 {
-		t.Fatalf("after purge: memCost %d, memBytes %d, diskBrCost %d, diskBytes %d", st.memCost, st.memBytes, st.diskBrCost, st.diskBytes)
+	snap = st.stats()
+	if snap.memCost != 0 || snap.memBytes != 0 || snap.diskBrBytes != 0 || snap.diskBytes != 0 {
+		t.Fatalf("after purge: memCost %d, memBytes %d, diskBrCost %d, diskBytes %d", snap.memCost, snap.memBytes, snap.diskBrBytes, snap.diskBytes)
 	}
 }
 
@@ -162,8 +161,8 @@ func TestCacheRefreshBrEligibility(t *testing.T) {
 			if !e.disk {
 				wantCost = e.cost()
 			}
-			if e.br != nil || st.diskBrCost != 0 || st.memCost != wantCost {
-				t.Fatalf("no-transform retained a copy: br=%d mem=%d diskBr=%d", e.brBytes(), st.memCost, st.diskBrCost)
+			if e.br != nil || st.diskBrCost.Load() != 0 || st.memCost.Load() != wantCost {
+				t.Fatalf("no-transform retained a copy: br=%d mem=%d diskBr=%d", e.brBytes(), st.memCost.Load(), st.diskBrCost.Load())
 			}
 			e = refresh(http.Header{"Cache-Control": {"public, max-age=60"}})
 			if e.br == nil || e.brBytes() != 0 {
@@ -176,8 +175,8 @@ func TestCacheRefreshBrEligibility(t *testing.T) {
 				t.Fatal("a digest now covers the original bytes")
 			}
 			st.purgeAll()
-			if st.memCost != 0 || st.diskBrCost != 0 {
-				t.Fatalf("unaccounted bytes after purge: mem=%d diskBr=%d", st.memCost, st.diskBrCost)
+			if st.memCost.Load() != 0 || st.diskBrCost.Load() != 0 {
+				t.Fatalf("unaccounted bytes after purge: mem=%d diskBr=%d", st.memCost.Load(), st.diskBrCost.Load())
 			}
 		})
 	}
@@ -189,12 +188,12 @@ func TestCacheRefreshHeaderBudget(t *testing.T) {
 	if !st.put(e) {
 		t.Fatal("put")
 	}
-	st.configure(st.memCost+128, 0, cacheMaxObjectDefault)
+	st.configure(st.memCost.Load()+128, 0, cacheMaxObjectDefault)
 	h := e.header.Clone()
 	h.Set("Link", strings.Repeat("x", 256))
 	st.refresh(e, h, time.Now(), cacheParams{ttl: time.Minute})
-	if st.lookup("a", nil) != nil || st.memCost != 0 {
-		t.Fatalf("an oversized refreshed entry survived: mem=%d", st.memCost)
+	if st.lookup("a", nil) != nil || st.memCost.Load() != 0 {
+		t.Fatalf("an oversized refreshed entry survived: mem=%d", st.memCost.Load())
 	}
 }
 
@@ -209,12 +208,12 @@ func TestCacheTrimDiskBrOnResize(t *testing.T) {
 	}
 	st.configure(4096, cacheDiskDefault, cacheMaxObjectDefault)
 	a, b := st.lookup("a", nil), st.lookup("b", nil)
-	if a == nil || b == nil || a.brBytes() != 0 || b.brBytes() != 1024 || st.diskBrCost != 1024 || st.memCost != 1024 {
-		t.Fatalf("expected both disk entries and just the newest compressed copy: mem=%d diskBr=%d", st.memCost, st.diskBrCost)
+	if a == nil || b == nil || a.brBytes() != 0 || b.brBytes() != 1024 || st.diskBrCost.Load() != 1024 || st.memCost.Load() != 1024 {
+		t.Fatalf("expected both disk entries and just the newest compressed copy: mem=%d diskBr=%d", st.memCost.Load(), st.diskBrCost.Load())
 	}
 	st.purgeAll()
-	if st.memCost != 0 || st.diskBrCost != 0 {
-		t.Fatalf("after purge: mem=%d diskBr=%d", st.memCost, st.diskBrCost)
+	if st.memCost.Load() != 0 || st.diskBrCost.Load() != 0 {
+		t.Fatalf("after purge: mem=%d diskBr=%d", st.memCost.Load(), st.diskBrCost.Load())
 	}
 }
 

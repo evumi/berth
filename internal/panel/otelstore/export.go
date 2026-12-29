@@ -53,7 +53,7 @@ type archivedSpan struct {
 // TraceDaysBefore returns sorted UTC day-start seconds present in hot traces.db
 // within [minDaySec, beforeDaySec).
 func (s *Store) TraceDaysBefore(ctx context.Context, orgID, orgSlug string, minDaySec, beforeDaySec int64) ([]int64, error) {
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil || h == nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func (s *Store) TraceDaysBefore(ctx context.Context, orgID, orgSlug string, minD
 	h.writeMu.RLock()
 	defer h.writeMu.RUnlock()
 
-	tdb, err := h.getTracesDB(ctx, false, s.now())
+	tdb, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil || tdb == nil {
 		return nil, err
 	}
@@ -86,118 +86,131 @@ func (s *Store) TraceDaysBefore(ctx context.Context, orgID, orgSlug string, minD
 }
 
 // ExportTracesInRange streams hot traces with started_at_ns in [fromSec*1e9, toSec*1e9)
-// in bounded chunks of 256 traces so cold archival keeps memory low.
+// in bounded chunks of 256 traces so cold archival keeps memory low. Each chunk is read from
+// the query_only reader pool under a brief writeMu.RLock() which is released BEFORE JSON
+// marshaling and invoking fn, so Parquet/Zstd/encryption I/O never stalls trace ingestion.
 func (s *Store) ExportTracesInRange(ctx context.Context, orgID, orgSlug string, fromSec, toSec int64, fn func(ArchivedTraceRow) error) error {
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil || h == nil {
 		return err
 	}
 	defer release()
 
-	h.writeMu.RLock()
-	defer h.writeMu.RUnlock()
-
-	tdb, err := h.getTracesDB(ctx, false, s.now())
-	if err != nil || tdb == nil {
-		return err
-	}
-
 	const batchSize = 256
+	type pending struct {
+		rowID int64
+		row   ArchivedTraceRow
+		spans []archivedSpan
+	}
 	var lastID int64
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		rows, err := tdb.QueryContext(ctx, `SELECT
-				id, trace_id, request_id, service_id, service_name, environment_id,
-				deployment_id, instance_id, root_span_name, root_kind,
-				http_method, http_route, http_status, status,
-				started_at_ns, ended_at_ns, duration_us, span_count, error_span_count,
-				error_type, error_message
-			FROM trace_summaries
-			WHERE started_at_ns >= ? AND started_at_ns < ? AND id > ?
-			ORDER BY id ASC
-			LIMIT ?`, fromSec*1e9, toSec*1e9, lastID, batchSize)
+		batch, err := func() ([]pending, error) {
+			h.writeMu.RLock()
+			defer h.writeMu.RUnlock()
+
+			tdb, err := h.getTracesReadDB(ctx, s.now())
+			if err != nil || tdb == nil {
+				return nil, err
+			}
+			rows, err := tdb.QueryContext(ctx, `SELECT
+					id, trace_id, request_id, service_id, service_name, environment_id,
+					deployment_id, instance_id, root_span_name, root_kind,
+					http_method, http_route, http_status, status,
+					started_at_ns, ended_at_ns, duration_us, span_count, error_span_count,
+					error_type, error_message
+				FROM trace_summaries
+				WHERE started_at_ns >= ? AND started_at_ns < ? AND id > ?
+				ORDER BY id ASC
+				LIMIT ?`, fromSec*1e9, toSec*1e9, lastID, batchSize)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]pending, 0, batchSize)
+			for rows.Next() {
+				var p pending
+				p.row.OrgID = orgID
+				if err := rows.Scan(
+					&p.rowID, &p.row.TraceID, &p.row.RequestID, &p.row.ServiceID, &p.row.ServiceName, &p.row.EnvironmentID,
+					&p.row.DeploymentID, &p.row.InstanceID, &p.row.RootSpanName, &p.row.RootKind,
+					&p.row.HTTPMethod, &p.row.HTTPRoute, &p.row.HTTPStatus, &p.row.Status,
+					&p.row.StartedAtNS, &p.row.EndedAtNS, &p.row.DurationUS, &p.row.SpanCount, &p.row.ErrorSpanCount,
+					&p.row.ErrorType, &p.row.ErrorMessage,
+				); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				lastID = p.rowID
+				out = append(out, p)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			_ = rows.Close()
+			if len(out) == 0 {
+				return nil, nil
+			}
+
+			// Load child spans for this batch in a single parameterized query.
+			ph := make([]string, len(out))
+			args := make([]any, len(out))
+			idxByRow := make(map[int64]int, len(out))
+			for i, p := range out {
+				ph[i] = "?"
+				args[i] = p.rowID
+				idxByRow[p.rowID] = i
+			}
+			sRows, err := tdb.QueryContext(ctx, fmt.Sprintf(`SELECT
+					trace_row_id, span_id, parent_span_id, service_id, service_name, environment_id,
+					name, kind, start_ns, duration_us, status, status_message, attrs_json, events_json
+				FROM trace_spans
+				WHERE trace_row_id IN (%s)
+				ORDER BY trace_row_id ASC, start_ns ASC`, strings.Join(ph, ",")), args...)
+			if err != nil {
+				return nil, err
+			}
+			for sRows.Next() {
+				var rowID int64
+				var sp archivedSpan
+				var attrsStr, eventsStr string
+				if err := sRows.Scan(
+					&rowID, &sp.SpanID, &sp.ParentSpanID, &sp.ServiceID, &sp.ServiceName, &sp.EnvironmentID,
+					&sp.Name, &sp.Kind, &sp.StartNS, &sp.DurationUS, &sp.Status, &sp.StatusMessage,
+					&attrsStr, &eventsStr,
+				); err != nil {
+					_ = sRows.Close()
+					return nil, err
+				}
+				if attrsStr != "" && attrsStr != "{}" {
+					sp.Attrs = json.RawMessage(attrsStr)
+				}
+				if eventsStr != "" && eventsStr != "[]" {
+					sp.Events = json.RawMessage(eventsStr)
+				}
+				if idx, ok := idxByRow[rowID]; ok {
+					out[idx].spans = append(out[idx].spans, sp)
+				}
+			}
+			if err := sRows.Err(); err != nil {
+				_ = sRows.Close()
+				return nil, err
+			}
+			_ = sRows.Close()
+			return out, nil
+		}()
 		if err != nil {
 			return err
 		}
-		type pending struct {
-			rowID int64
-			row   ArchivedTraceRow
-		}
-		batch := make([]pending, 0, batchSize)
-		for rows.Next() {
-			var p pending
-			p.row.OrgID = orgID
-			if err := rows.Scan(
-				&p.rowID, &p.row.TraceID, &p.row.RequestID, &p.row.ServiceID, &p.row.ServiceName, &p.row.EnvironmentID,
-				&p.row.DeploymentID, &p.row.InstanceID, &p.row.RootSpanName, &p.row.RootKind,
-				&p.row.HTTPMethod, &p.row.HTTPRoute, &p.row.HTTPStatus, &p.row.Status,
-				&p.row.StartedAtNS, &p.row.EndedAtNS, &p.row.DurationUS, &p.row.SpanCount, &p.row.ErrorSpanCount,
-				&p.row.ErrorType, &p.row.ErrorMessage,
-			); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			lastID = p.rowID
-			batch = append(batch, p)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		_ = rows.Close()
 		if len(batch) == 0 {
 			return nil
 		}
 
-		// Load child spans for this batch in a single parameterized query.
-		placeholders := make([]string, len(batch))
-		args := make([]any, len(batch))
-		for i, p := range batch {
-			placeholders[i] = "?"
-			args[i] = p.rowID
-		}
-		spanMap := make(map[int64][]archivedSpan, len(batch))
-		sRows, err := tdb.QueryContext(ctx, fmt.Sprintf(`SELECT
-				trace_row_id, span_id, parent_span_id, service_id, service_name, environment_id,
-				name, kind, start_ns, duration_us, status, status_message, attrs_json, events_json
-			FROM trace_spans
-			WHERE trace_row_id IN (%s)
-			ORDER BY trace_row_id ASC, start_ns ASC`, strings.Join(placeholders, ",")), args...)
-		if err != nil {
-			return err
-		}
-		for sRows.Next() {
-			var rowID int64
-			var sp archivedSpan
-			var attrsStr, eventsStr string
-			if err := sRows.Scan(
-				&rowID, &sp.SpanID, &sp.ParentSpanID, &sp.ServiceID, &sp.ServiceName, &sp.EnvironmentID,
-				&sp.Name, &sp.Kind, &sp.StartNS, &sp.DurationUS, &sp.Status, &sp.StatusMessage,
-				&attrsStr, &eventsStr,
-			); err != nil {
-				_ = sRows.Close()
-				return err
-			}
-			if attrsStr != "" && attrsStr != "{}" {
-				sp.Attrs = json.RawMessage(attrsStr)
-			}
-			if eventsStr != "" && eventsStr != "[]" {
-				sp.Events = json.RawMessage(eventsStr)
-			}
-			spanMap[rowID] = append(spanMap[rowID], sp)
-		}
-		if err := sRows.Err(); err != nil {
-			_ = sRows.Close()
-			return err
-		}
-		_ = sRows.Close()
-
 		for i := range batch {
-			spans := spanMap[batch[i].rowID]
-			if len(spans) > 0 {
-				if raw, err := json.Marshal(spans); err == nil {
+			if len(batch[i].spans) > 0 {
+				if raw, err := json.Marshal(batch[i].spans); err == nil {
 					batch[i].row.SpansJSON = string(raw)
 				}
 			} else {

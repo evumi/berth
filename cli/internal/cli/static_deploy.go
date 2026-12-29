@@ -3,8 +3,12 @@ package cli
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/cli/catalog"
 )
@@ -115,18 +120,23 @@ func matchBerthIgnore(rules []ignoreRule, rel string, isDir bool) bool {
 }
 
 func matchSegmentPrefix(dirPat, rel string) bool {
-	parts := strings.Split(rel, "/")
-	for i := 0; i < len(parts)-1; i++ {
-		sub := strings.Join(parts[:i+1], "/")
-		if strings.Contains(dirPat, "/") {
-			if globMatch(dirPat, sub) {
+	hasSlash := strings.Contains(dirPat, "/")
+	prev := 0
+	for {
+		idx := strings.IndexByte(rel[prev:], '/')
+		if idx < 0 {
+			return false
+		}
+		slash := prev + idx
+		if hasSlash {
+			if globMatch(dirPat, rel[:slash]) {
 				return true
 			}
-		} else if globMatch(dirPat, parts[i]) {
+		} else if globMatch(dirPat, rel[prev:slash]) {
 			return true
 		}
+		prev = slash + 1
 	}
-	return false
 }
 
 func globMatch(pattern, name string) bool {
@@ -173,23 +183,14 @@ func packStaticDirTarGz(dir string, w io.Writer) (fileCount int, totalBytes int6
 }
 
 func packStaticDir(ctx context.Context, dir string, w io.Writer, singlePath *string) (fileCount int, totalBytes int64, err error) {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return 0, 0, fmt.Errorf("--dir %s: %w", dir, err)
-	}
-	if !info.IsDir() {
-		return 0, 0, fmt.Errorf("--dir %s is not a directory", dir)
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer root.Close()
+	return packStaticDirWithHashes(ctx, dir, w, singlePath, nil)
+}
+
+func collectStaticDirFiles(ctx context.Context, root *os.Root) ([]string, error) {
 	rules, err := loadBerthIgnore(root)
 	if err != nil {
-		return 0, 0, fmt.Errorf("read .berthignore: %w", err)
+		return nil, fmt.Errorf("read .berthignore: %w", err)
 	}
-
 	var files []string
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -229,18 +230,43 @@ func packStaticDir(ctx context.Context, dir string, w io.Writer, singlePath *str
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	if len(files) == 0 {
-		return 0, 0, errors.New("--dir contains no deployable files")
+		return nil, errors.New("--dir contains no deployable files")
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func packStaticDirWithHashes(ctx context.Context, dir string, w io.Writer, singlePath *string, hashes map[string]string) (fileCount int, totalBytes int64, err error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("--dir %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return 0, 0, fmt.Errorf("--dir %s is not a directory", dir)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer root.Close()
+	files, err := collectStaticDirFiles(ctx, root)
+	if err != nil {
+		return 0, 0, err
 	}
 	if singlePath != nil && len(files) == 1 {
 		*singlePath = files[0]
 	}
-	sort.Strings(files)
 
-	gz := gzip.NewWriter(w)
+	bw := bufio.NewWriterSize(w, 256<<10)
+	gz, err := gzip.NewWriterLevel(bw, gzip.BestSpeed)
+	if err != nil {
+		return 0, 0, err
+	}
 	tw := tar.NewWriter(gz)
+	hasher := sha256.New()
 	for _, rel := range files {
 		if ctx.Err() != nil {
 			return 0, 0, ctx.Err()
@@ -287,12 +313,20 @@ func packStaticDir(ctx context.Context, dir string, w io.Writer, singlePath *str
 			f.Close()
 			return 0, 0, fmt.Errorf("%q changed during pack or is a hardlink", rel)
 		}
-		_, cerr := io.Copy(tw, f)
+		var src io.Reader = f
+		if hashes != nil {
+			hasher.Reset()
+			src = io.TeeReader(f, hasher)
+		}
+		_, cerr := io.Copy(tw, src)
 		_ = f.Close()
 		if cerr != nil {
 			_ = tw.Close()
 			_ = gz.Close()
 			return 0, 0, cerr
+		}
+		if hashes != nil {
+			hashes[rel] = hex.EncodeToString(hasher.Sum(nil))
 		}
 	}
 	if err := tw.Close(); err != nil {
@@ -302,7 +336,160 @@ func packStaticDir(ctx context.Context, dir string, w io.Writer, singlePath *str
 	if err := gz.Close(); err != nil {
 		return 0, 0, err
 	}
+	if err := bw.Flush(); err != nil {
+		return 0, 0, err
+	}
 	return len(files), totalBytes, nil
+}
+
+const (
+	autoDeltaMaxBytes = 12 << 20 // stay comfortably below the 16 MiB JSON patch limit
+	autoDeltaMaxOps   = 500
+)
+
+type staticDeltaPlan struct {
+	upsert     []catalog.StaticFile
+	deletes    []string
+	nextHashes map[string]string
+	unchanged  int
+}
+
+// buildStaticDeltaPlan compares a local static directory against prevHashes from .berth/site.json.
+// Returns (plan, true, nil) when a delta patch is strictly beneficial and fits within patch limits;
+// returns (nil, false, nil) to fall back to a full tar.gz upload.
+func buildStaticDeltaPlan(ctx context.Context, dir string, prevHashes map[string]string) (*staticDeltaPlan, bool, error) {
+	if len(prevHashes) == 0 {
+		return nil, false, nil
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.IsDir() {
+		return nil, false, nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	files, err := collectStaticDirFiles(ctx, root)
+	if err != nil {
+		return nil, false, err
+	}
+
+	nextHashes := make(map[string]string, len(files))
+	var changedPaths []string
+	unchanged := 0
+	hasher := sha256.New()
+	var totalBytes int64
+	for _, rel := range files {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		full := filepath.FromSlash(rel)
+		fi, err := root.Lstat(full)
+		if err != nil {
+			return nil, false, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, false, fmt.Errorf("%q changed to a non-regular file during pack", rel)
+		}
+		if fi.Size() > staticMaxFileBytes {
+			return nil, false, fmt.Errorf("%q exceeds %d MiB single-file limit", rel, staticMaxFileBytes>>20)
+		}
+		totalBytes += fi.Size()
+		if totalBytes > staticMaxArchiveSize {
+			return nil, false, fmt.Errorf("directory exceeds %d MiB total size limit", staticMaxArchiveSize>>20)
+		}
+		f, err := root.Open(full)
+		if err != nil {
+			return nil, false, err
+		}
+		if !sameStaticFile(f, fi) {
+			f.Close()
+			return nil, false, fmt.Errorf("%q changed during pack or is a hardlink", rel)
+		}
+		hasher.Reset()
+		_, cerr := io.Copy(hasher, f)
+		f.Close()
+		if cerr != nil {
+			return nil, false, cerr
+		}
+		sum := hex.EncodeToString(hasher.Sum(nil))
+		nextHashes[rel] = sum
+		if prevHashes[rel] == sum {
+			unchanged++
+		} else {
+			changedPaths = append(changedPaths, rel)
+		}
+	}
+
+	var deletes []string
+	for oldPath := range prevHashes {
+		if _, exists := nextHashes[oldPath]; !exists {
+			deletes = append(deletes, oldPath)
+		}
+	}
+	sort.Strings(deletes)
+
+	// Only use delta patch when at least one file was reused unchanged AND there are actual changes.
+	if unchanged == 0 || (len(changedPaths) == 0 && len(deletes) == 0) {
+		return nil, false, nil
+	}
+	if len(changedPaths)+len(deletes) > autoDeltaMaxOps {
+		return nil, false, nil
+	}
+
+	upserts := make([]catalog.StaticFile, 0, len(changedPaths))
+	left := int64(autoDeltaMaxBytes)
+	for _, rel := range changedPaths {
+		full := filepath.FromSlash(rel)
+		fi, err := root.Lstat(full)
+		if err != nil {
+			return nil, false, err
+		}
+		if fi.Size() > left {
+			return nil, false, nil
+		}
+		f, err := root.Open(full)
+		if err != nil {
+			return nil, false, err
+		}
+		if !sameStaticFile(f, fi) {
+			f.Close()
+			return nil, false, fmt.Errorf("%q changed during pack or is a hardlink", rel)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, left+1))
+		f.Close()
+		if err != nil {
+			return nil, false, err
+		}
+		if int64(len(data)) > left {
+			return nil, false, nil
+		}
+		entry := catalog.StaticFile{Path: rel}
+		if utf8.Valid(data) && !bytes.Contains(data, []byte{0}) {
+			entry.Content = new(string(data))
+		} else {
+			entry.Encoding = "base64"
+			entry.Content = new(base64.StdEncoding.EncodeToString(data))
+		}
+		// The file may have changed since the first pass; remember what is sent.
+		sum := sha256.Sum256(data)
+		nextHashes[rel] = hex.EncodeToString(sum[:])
+		left -= int64(len(*entry.Content)) + int64(len(rel)) + 64
+		if left < 0 {
+			return nil, false, nil
+		}
+		upserts = append(upserts, entry)
+	}
+	return &staticDeltaPlan{
+		upsert:     upserts,
+		deletes:    deletes,
+		nextHashes: nextHashes,
+		unchanged:  unchanged,
+	}, true, nil
 }
 
 func deployStaticDir(ctx context.Context, s store, panel string, h *http.Client, in *invocation, out, errOut io.Writer) error {
@@ -384,6 +571,14 @@ func deployStaticDir(ctx context.Context, s store, panel string, h *http.Client,
 	if err := printJSON(final, out); err != nil {
 		return err
 	}
+	if status == "live" && isTerminalWriter(errOut) {
+		var finalDep struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(final, &finalDep) == nil && finalDep.URL != "" {
+			fmt.Fprintf(errOut, "Live → %s\n", clickableURL(finalDep.URL))
+		}
+	}
 	if status != "live" {
 		if msg != "" {
 			return fmt.Errorf("deployment ended %s: %s", status, sanitize(msg))
@@ -401,6 +596,7 @@ type staticInput struct {
 	name, contentType string
 	singlePath        string
 	size              int64
+	fileHashes        map[string]string
 }
 
 func (i *staticInput) Close() {
@@ -422,9 +618,13 @@ func openStaticInput(ctx context.Context, name string) (*staticInput, error) {
 			return nil, err
 		}
 		input.packedDir, input.name, input.contentType = true, "site.tar.gz", "application/gzip"
-		_, _, err = packStaticDir(ctx, filepath.Clean(name), input.file, &input.singlePath)
+		hashes := map[string]string{}
+		count, _, err := packStaticDirWithHashes(ctx, filepath.Clean(name), input.file, &input.singlePath, hashes)
 		if err == nil {
 			input.size, err = input.file.Seek(0, io.SeekCurrent)
+			if count <= 10000 {
+				input.fileHashes = hashes
+			}
 		}
 		if err != nil || input.size > staticMaxArchiveSize {
 			input.Close()

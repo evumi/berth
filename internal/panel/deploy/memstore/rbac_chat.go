@@ -44,6 +44,30 @@ func (o *orgStore) ProjectMembers(ctx context.Context, projectID string) ([]core
 	return ms, us, nil
 }
 
+func (o *orgStore) AllProjectMemberships(ctx context.Context) ([]core.ProjectMembership, error) {
+	defer o.lock()()
+	out := []core.ProjectMembership{}
+	for k, pm := range o.s.projectMembers {
+		if k[0] == o.org {
+			if p, ok := o.s.projects[k[1]]; !ok || p.OrgID != o.org {
+				continue
+			}
+			pm.Role = core.NormalizeRole(pm.Role)
+			out = append(out, pm)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		if out[i].ProjectID != out[j].ProjectID {
+			return out[i].ProjectID < out[j].ProjectID
+		}
+		return out[i].UserID < out[j].UserID
+	})
+	return out, nil
+}
+
 func (o *orgStore) UserProjectMemberships(ctx context.Context, userID string) ([]core.ProjectMembership, error) {
 	defer o.lock()()
 	out := []core.ProjectMembership{}

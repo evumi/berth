@@ -598,13 +598,18 @@ func (s *systemStore) EnabledUptimeMonitors(ctx context.Context) ([]store.Uptime
 }
 
 func (s *systemStore) PruneAlertData(ctx context.Context, checksBefore, incidentsBefore time.Time) error {
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM uptime_checks WHERE at < ?`, ts(checksBefore)); err != nil {
+	if err := pruneChunks(ctx, s.d.q,
+		`DELETE FROM uptime_checks WHERE (monitor_id, at) IN (SELECT monitor_id, at FROM uptime_checks WHERE at < ? LIMIT ?)`,
+		ts(checksBefore), pruneChunk); err != nil {
 		return err
 	}
 	rollupCutoff := checksBefore.Add(store.UptimeCheckRetention).UTC().AddDate(0, 0, -store.UptimeDailyRollupRetentionDays).Format("2006-01-02")
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM uptime_daily_rollups WHERE day_utc < ?`, rollupCutoff); err != nil {
+	if err := pruneChunks(ctx, s.d.q,
+		`DELETE FROM uptime_daily_rollups WHERE (org_id, monitor_id, day_utc) IN (SELECT org_id, monitor_id, day_utc FROM uptime_daily_rollups WHERE day_utc < ? LIMIT ?)`,
+		rollupCutoff, pruneChunk); err != nil {
 		return err
 	}
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM alert_incidents WHERE state = 'resolved' AND resolved_at < ?`, ts(incidentsBefore))
-	return err
+	return pruneChunks(ctx, s.d.q,
+		`DELETE FROM alert_incidents WHERE id IN (SELECT id FROM alert_incidents WHERE state = 'resolved' AND resolved_at < ? LIMIT ?)`,
+		ts(incidentsBefore), pruneChunk)
 }

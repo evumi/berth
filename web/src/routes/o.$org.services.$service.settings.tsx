@@ -41,21 +41,22 @@ import { Callout, toast } from '@/components/ui/feedback'
 import { SettingsCard } from '@/components/settings-card'
 import { ServiceDeploymentRegions } from '@/components/deployment-regions'
 import { ServiceNodeMigration } from '@/components/service-node-migration'
-import { ServiceSettingsPanel, ServiceSettingsTabList, isServiceSettingsTab, type ServiceSettingsTab } from '@/components/service-settings-tabs'
+import { ServiceSettingsPanel, ServiceSettingsTabList } from '@/components/service-settings-tabs'
+import { isServiceSettingsTab, type ServiceSettingsTab } from '@/lib/route-sections'
+
+const SETTINGS_TAB_ALIASES: Record<string, ServiceSettingsTab> = { variables: 'deploy', domains: 'networking' }
 
 export const Route = createFileRoute('/o/$org/services/$service/settings')({
   // `?tab=<section>` picks a section; general (the default) and unknown values drop it.
   // `variables` and `domains` open the section that links to those pages.
   validateSearch: (s: Record<string, unknown>): { tab?: ServiceSettingsTab } => {
-    const tab = typeof s.tab === 'string' ? (TAB_ALIASES[s.tab] ?? s.tab) : undefined
+    const tab = typeof s.tab === 'string' ? (SETTINGS_TAB_ALIASES[s.tab] ?? s.tab) : undefined
     return { tab: isServiceSettingsTab(tab) && tab !== 'general' ? tab : undefined }
   },
   component: SettingsTab,
 })
 
 type FormValues = ReturnType<typeof toValues>
-
-const TAB_ALIASES: Record<string, ServiceSettingsTab> = { variables: 'deploy', domains: 'networking' }
 
 /** Which section shows each field of the service form, for the unsaved-change markers. */
 const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {

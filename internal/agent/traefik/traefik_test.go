@@ -224,16 +224,18 @@ func TestWriteFileIfChangedLstatAndSymlink(t *testing.T) {
 	p := filepath.Join(dir, "cert.pem")
 	content := []byte("CERT-DATA")
 
-	if err := writeFileIfChanged(p, content, 0o600); err != nil {
-		t.Fatal(err)
+	changed, err := writeFileIfChanged(p, content, 0o600)
+	if err != nil || !changed {
+		t.Fatalf("initial write: changed=%v err=%v", changed, err)
 	}
 	past := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 	if err := os.Chtimes(p, past, past); err != nil {
 		t.Fatal(err)
 	}
 	// Identical regular file + matching mode skips rewrite.
-	if err := writeFileIfChanged(p, content, 0o600); err != nil {
-		t.Fatal(err)
+	changed, err = writeFileIfChanged(p, content, 0o600)
+	if err != nil || changed {
+		t.Fatalf("unchanged write: changed=%v err=%v", changed, err)
 	}
 	st, err := os.Lstat(p)
 	if err != nil {
@@ -247,8 +249,9 @@ func TestWriteFileIfChangedLstatAndSymlink(t *testing.T) {
 	if err := os.Chmod(p, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeFileIfChanged(p, content, 0o600); err != nil {
-		t.Fatal(err)
+	changed, err = writeFileIfChanged(p, content, 0o600)
+	if err != nil || !changed {
+		t.Fatalf("chmod rewrite: changed=%v err=%v", changed, err)
 	}
 	if got := mode(t, p); got != 0o600 {
 		t.Fatalf("mode = %v, want 0600", got)
@@ -263,8 +266,9 @@ func TestWriteFileIfChangedLstatAndSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skip(err)
 	}
-	if err := writeFileIfChanged(link, content, 0o600); err != nil {
-		t.Fatal(err)
+	changed, err = writeFileIfChanged(link, content, 0o600)
+	if err != nil || !changed {
+		t.Fatalf("symlink rewrite: changed=%v err=%v", changed, err)
 	}
 	lst, err := os.Lstat(link)
 	if err != nil {
@@ -272,5 +276,225 @@ func TestWriteFileIfChangedLstatAndSymlink(t *testing.T) {
 	}
 	if !lst.Mode().IsRegular() || lst.Mode().Perm() != 0o600 {
 		t.Fatalf("symlink was not replaced with regular 0600 file: mode=%v", lst.Mode())
+	}
+}
+
+func TestApplySkipsUnchangedAndReloadsOnCertRotation(t *testing.T) {
+	ft := newFakeTraefik(t)
+	ft.services.Store([]string{"api@internal", "svc-a@file"})
+	w := newWriter(t, ft.srv.URL)
+	configPath := filepath.Join(w.Dir, configFile)
+	past := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	doc := []byte("tls:\n  certificates:\n    - certFile: ${BERTH_CERT_DIR}/c1.crt\n      keyFile: ${BERTH_CERT_DIR}/c1.key\nhttp:\n  services:\n    svc-a:\n      loadBalancer:\n        servers:\n          - url: http://127.0.0.1:8001\n")
+	apply := func(ver, certPEM, keyPEM string) {
+		t.Helper()
+		res, warn, err := w.Apply(context.Background(), &agentpb.ApplyRoutes{
+			Version:        ver,
+			TraefikYaml:    doc,
+			Certs:          []*agentpb.CertFile{{Name: "c1", CertPem: []byte(certPEM), KeyPem: []byte(keyPEM)}},
+			ExpectServices: []string{"svc-a"},
+		})
+		if err != nil || warn != "" || !res.Confirmed {
+			t.Fatalf("apply v%s: res=%+v warn=%q err=%v", ver, res, warn, err)
+		}
+	}
+
+	apply("1", "CERT-1", "KEY-1")
+
+	// Unchanged YAML and certs must not rewrite berth.yaml.
+	if err := os.Chtimes(configPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	apply("1", "CERT-1", "KEY-1")
+	apply("2", "CERT-1", "KEY-1")
+	st, err := os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(past) {
+		t.Fatalf("unchanged apply rewrote berth.yaml: modtime=%v want=%v", st.ModTime(), past)
+	}
+
+	// Rotating the certificate under the same path must rewrite berth.yaml so Traefik reloads.
+	apply("3", "CERT-2", "KEY-1")
+	st, err = os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ModTime().Equal(past) {
+		t.Fatalf("cert-only rotation did not rewrite berth.yaml")
+	}
+	if got, _ := os.ReadFile(filepath.Join(w.Dir, certsDir, "c1.crt")); string(got) != "CERT-2" {
+		t.Fatalf("c1.crt = %q, want CERT-2", got)
+	}
+
+	// Rotating only the private key under the same path must also rewrite berth.yaml.
+	if err := os.Chtimes(configPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	apply("4", "CERT-2", "KEY-2")
+	st, err = os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ModTime().Equal(past) {
+		t.Fatalf("key-only rotation did not rewrite berth.yaml")
+	}
+	if got, _ := os.ReadFile(filepath.Join(w.Dir, certsDir, "c1.key")); string(got) != "KEY-2" {
+		t.Fatalf("c1.key = %q, want KEY-2", got)
+	}
+
+	// Repeating the rotated state skips rewriting again.
+	if err := os.Chtimes(configPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	apply("5", "CERT-2", "KEY-2")
+	st, err = os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(past) {
+		t.Fatalf("unchanged post-rotation apply rewrote berth.yaml: modtime=%v want=%v", st.ModTime(), past)
+	}
+}
+
+func TestApplyRetriesRewriteAfterFailedConfirmAndServiceLoss(t *testing.T) {
+	w := newWriter(t, "")
+	w.ConfirmTimeout = 25 * time.Millisecond
+	w.PollInterval = 5 * time.Millisecond
+	configPath := filepath.Join(w.Dir, configFile)
+
+	var ready atomic.Bool
+	var requireRewrite atomic.Bool
+	past := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/http/services/svc-a@file" {
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		}
+		ok := ready.Load()
+		if requireRewrite.Load() {
+			st, err := os.Lstat(configPath)
+			ok = err == nil && !st.ModTime().Equal(past)
+		}
+		if ok {
+			rw.WriteHeader(http.StatusOK)
+			_, _ = rw.Write([]byte(`{"name":"svc-a@file"}`))
+			return
+		}
+		rw.WriteHeader(http.StatusNotFound)
+		_, _ = rw.Write([]byte("service not found: svc-a@file"))
+	}))
+	t.Cleanup(srv.Close)
+	w.APIURL = srv.URL
+	doc := []byte("http:\n  services:\n    svc-a:\n      loadBalancer:\n        servers:\n          - url: http://127.0.0.1:8001\n")
+
+	// Failed confirmation leaves the writer unconfirmed.
+	res, warn, err := w.Apply(context.Background(), &agentpb.ApplyRoutes{
+		Version: "1", TraefikYaml: doc, ExpectServices: []string{"svc-a"},
+	})
+	if err != nil || res.Confirmed || warn == "" {
+		t.Fatalf("unconfirmed apply: res=%+v warn=%q err=%v", res, warn, err)
+	}
+
+	// Retry with identical version and YAML must rewrite berth.yaml.
+	if err := os.Chtimes(configPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	ready.Store(true)
+	res, warn, err = w.Apply(context.Background(), &agentpb.ApplyRoutes{
+		Version: "1", TraefikYaml: doc, ExpectServices: []string{"svc-a"},
+	})
+	if err != nil || warn != "" || !res.Confirmed {
+		t.Fatalf("retry apply: res=%+v warn=%q err=%v", res, warn, err)
+	}
+	st, err := os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ModTime().Equal(past) {
+		t.Fatalf("retry after unconfirmed apply did not rewrite berth.yaml")
+	}
+
+	// Once confirmed, an unchanged apply skips rewriting.
+	if err := os.Chtimes(configPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	res, warn, err = w.Apply(context.Background(), &agentpb.ApplyRoutes{
+		Version: "2", TraefikYaml: doc, ExpectServices: []string{"svc-a"},
+	})
+	if err != nil || warn != "" || !res.Confirmed {
+		t.Fatalf("steady apply: res=%+v warn=%q err=%v", res, warn, err)
+	}
+	st, err = os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(past) {
+		t.Fatalf("unchanged confirmed apply rewrote berth.yaml")
+	}
+
+	// If Traefik stops reporting the expected service, Apply must rewrite berth.yaml and recover.
+	requireRewrite.Store(true)
+	w.ConfirmTimeout = 300 * time.Millisecond
+	res, warn, err = w.Apply(context.Background(), &agentpb.ApplyRoutes{
+		Version: "3", TraefikYaml: doc, ExpectServices: []string{"svc-a"},
+	})
+	if err != nil || warn != "" || !res.Confirmed {
+		t.Fatalf("recovery apply: res=%+v warn=%q err=%v", res, warn, err)
+	}
+	st, err = os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ModTime().Equal(past) {
+		t.Fatalf("recovery apply did not rewrite berth.yaml")
+	}
+
+	// A new Writer (after an agent restart) must not blindly skip rewriting on its first apply.
+	requireRewrite.Store(false)
+	ready.Store(true)
+	if err := os.Chtimes(configPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	w2 := &Writer{
+		Dir:            w.Dir,
+		StateFile:      w.StateFile,
+		APIURL:         srv.URL,
+		ConfirmTimeout: 300 * time.Millisecond,
+		PollInterval:   5 * time.Millisecond,
+	}
+	res, warn, err = w2.Apply(context.Background(), &agentpb.ApplyRoutes{
+		Version: "3", TraefikYaml: doc, ExpectServices: []string{"svc-a"},
+	})
+	if err != nil || warn != "" || !res.Confirmed {
+		t.Fatalf("restarted writer apply: res=%+v warn=%q err=%v", res, warn, err)
+	}
+	st, err = os.Lstat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ModTime().Equal(past) {
+		t.Fatalf("first apply on restarted writer did not rewrite berth.yaml")
+	}
+}
+
+func TestApplyBadCertDoesNotWriteEarlierCerts(t *testing.T) {
+	w := newWriter(t, "http://127.0.0.1:1")
+	_, _, err := w.Apply(context.Background(), &agentpb.ApplyRoutes{
+		Version:     "1",
+		TraefikYaml: []byte("http: {}\n"),
+		Certs: []*agentpb.CertFile{
+			{Name: "good", CertPem: []byte("CERT"), KeyPem: []byte("KEY")},
+			{Name: "../bad", CertPem: []byte("CERT"), KeyPem: []byte("KEY")},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected invalid cert error")
+	}
+	if _, statErr := os.Stat(filepath.Join(w.Dir, certsDir, "good.crt")); !os.IsNotExist(statErr) {
+		t.Fatalf("earlier cert was written despite invalid later cert: %v", statErr)
 	}
 }

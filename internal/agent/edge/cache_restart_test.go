@@ -47,12 +47,12 @@ func TestMemoryTierSurvivesARestart(t *testing.T) {
 	if st.memEntries != 2 || st.diskEntries != 1 || st.memBytes != 2100 || st.diskBytes != int64(cacheMemoryThreshold+1) {
 		t.Fatalf("after restart: %+v", st)
 	}
-	got := next.entries[small.key]
+	got := next.getEntry(small.key)
 	if got == nil || got.disk || string(got.body) != string(small.body) || got.file != "" || got.host != "a.example" || got.deploy != "dep_1" || got.ttl != time.Hour {
 		t.Fatalf("restored entry %+v", got)
 	}
 	// The newest stored is the most recently used, as the disk tier's order after a restart.
-	if next.memLRU.Front().Value.(*cacheEntry).primary != "small" {
+	if next.newestMemEntry().primary != "small" {
 		t.Fatal("memory LRU order was not rebuilt by stored time")
 	}
 	// An entry is in one tier: the memory entries' files are gone, the disk entry's stay.
@@ -71,7 +71,7 @@ func TestMemoryTierSurvivesARestart(t *testing.T) {
 		t.Fatal(n)
 	}
 	tight := newCacheStore(dir, quietLog())
-	tight.memLimit = small.cost() // room for one of the two
+	tight.configure(small.cost(), cacheDiskDefault, cacheMaxObjectDefault) // room for one of the two
 	tight.load()
 	if st := tight.stats(); st.memBytes > 2000 || st.memEntries != 1 {
 		t.Fatalf("over the memory limit after a restart: %+v", st)

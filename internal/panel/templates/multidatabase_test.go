@@ -3,9 +3,12 @@ package templates
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -551,4 +554,110 @@ func TestInstallExistingPostgresWithoutPreviewInstance(t *testing.T) {
 	if err != nil || len(links) != 1 || links[0].IsolatedDB != v["DATABASE_NAME"] {
 		t.Fatalf("isolated link not saved: %v", err)
 	}
+}
+
+// The node runs CREATE DATABASE to its end even when the panel stops waiting for the answer.
+type ctxIsolator struct {
+	mu      sync.Mutex
+	bad     string
+	started func() // called once a database is being created
+	created []string
+	dropped []string
+	wg      sync.WaitGroup
+}
+
+func (f *ctxIsolator) Provision(ctx context.Context, db *core.Service, env, name, _, _ string) error {
+	if db.ID == f.bad {
+		time.Sleep(20 * time.Millisecond)
+		return errors.New("second database refused")
+	}
+	if f.started != nil {
+		f.started()
+	}
+	done := make(chan struct{})
+	f.wg.Add(1)
+	go func() {
+		defer f.wg.Done()
+		time.Sleep(60 * time.Millisecond)
+		f.mu.Lock()
+		f.created = append(f.created, env+"/"+name)
+		f.mu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return nil
+	}
+}
+
+func (f *ctxIsolator) Deprovision(ctx context.Context, _ *core.Service, env, name string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dropped = append(f.dropped, env+"/"+name)
+	return nil
+}
+
+func TestFailedBindLeavesNoOrphanedDatabase(t *testing.T) {
+	tpl := &Template{
+		ID: "bindtpl", Name: "n", Icon: "i", Description: Text{EN: "e", ZH: "z"},
+		Databases: []Database{
+			{Name: "db", Kind: "postgres", EnvPrefix: "DATABASE", Bind: "existing", LinkTo: []string{"app"}},
+			{Name: "db2", Kind: "postgres", EnvPrefix: "OTHER", Bind: "existing", LinkTo: []string{"app"}},
+		},
+		Compose: `services: {app: {image: a:1, ports: ["8080"], environment: {DATABASE_HOST: "${DATABASE_HOST}", OTHER_HOST: "${OTHER_HOST}"}}}`,
+	}
+	for _, tc := range []struct {
+		name      string
+		refuse    bool // the second instance refuses
+		cancelled bool // the browser disconnects while the first database is being created
+	}{
+		{name: "another bind fails", refuse: true},
+		{name: "request cancelled", cancelled: true},
+		{name: "request cancelled and another bind fails", refuse: true, cancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, org, p, _, in := setup(t)
+			first, second := existingDB(t, in, org, p, "postgres"), existingDB(t, in, org, p, "postgres")
+			iso := &ctxIsolator{}
+			if tc.refuse {
+				iso.bad = second.ID
+			}
+			if tc.cancelled {
+				iso.started = cancel
+			}
+			in.Databases.Isolator = iso
+			// The in-memory store ignores a cancelled context; a real transaction does not start.
+			in.Store = ctxTxStore{in.Store}
+			_, err := in.Install(ctx, org, p.ID, "usr_x", tpl, nil, false, map[string]DatabaseChoice{
+				"DATABASE": {Mode: "existing", ServiceID: first.ID}, "OTHER": {Mode: "existing", ServiceID: second.ID}})
+			if err == nil {
+				t.Fatal("the install succeeded")
+			}
+			iso.wg.Wait()
+			if len(iso.created) == 0 {
+				t.Fatal("setup: no database was created")
+			}
+			for _, c := range iso.created {
+				if !slices.Contains(iso.dropped, c) {
+					t.Errorf("database and role %s left on the instance (dropped %v)", c, iso.dropped)
+				}
+			}
+		})
+	}
+}
+
+type ctxTxStore struct{ store.Store }
+
+func (s ctxTxStore) Tx(ctx context.Context, fn func(store.Store) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.Tx(ctx, fn)
 }

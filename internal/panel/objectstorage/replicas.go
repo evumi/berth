@@ -1,7 +1,9 @@
 package objectstorage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/url"
@@ -125,7 +127,7 @@ func (m *Manager) AddReplica(ctx context.Context, org, project, env string, in R
 		if in.AccessKey == "" || in.SecretKey == "" {
 			return nil, invalid("secret_key", "Destination credentials are required.")
 		}
-		connection, err := externalConnection(in.Endpoint, r.Region, credential{in.AccessKey, in.SecretKey})
+		connection, err := m.externalConnection(in.Endpoint, r.Region, credential{in.AccessKey, in.SecretKey})
 		if err != nil {
 			return nil, err
 		}
@@ -291,9 +293,31 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		unlock()
 		return
 	}
+	snapshotBytes := func(doc *document) []byte {
+		cp := *doc
+		cp.Version = 2
+		if cp.Cluster != nil {
+			cp.Version = 3
+		}
+		b, _ := json.Marshal(&cp)
+		return b
+	}
+	// Keep the raw persisted bytes (before version upgrade) so a legacy v1 document still upgrades once.
+	persistedBytes, _ := json.Marshal(d)
+	saveIfChanged := func() error {
+		cur := snapshotBytes(d)
+		if bytes.Equal(cur, persistedBytes) {
+			return nil
+		}
+		if err := m.save(ctx, os, project, d); err != nil {
+			return err
+		}
+		persistedBytes = cur
+		return nil
+	}
 	// An archive whose time is up goes first: it needs no answering storage to be deleted.
 	if m.expireArchive(ctx, org, project, os, d) {
-		_ = m.save(ctx, os, project, d)
+		_ = saveIfChanged()
 	}
 	gateway := d.gatewayFingerprint()
 	source, err := m.verifiedPrimary(ctx, os, d)
@@ -317,7 +341,7 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 			d.Status = "failed"
 			d.Error = "The primary storage is unavailable or its credentials need attention."
 		}
-		_ = m.save(ctx, os, project, d)
+		_ = saveIfChanged()
 		unlock()
 		return
 	}
@@ -327,11 +351,15 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 	// Reads remain side-effect free; an offline source keeps its existing endpoint.
 	env, err := os.Environment(ctx, d.SourceEnvironmentID)
 	if err == nil {
+		prevPrimary, prevDefault := d.PrimaryDomain, d.DefaultDomain
 		err = m.ensureDomain(ctx, org, os, p, env, d)
+		if err == nil && (d.PrimaryDomain != prevPrimary || d.DefaultDomain != prevDefault) {
+			persistedBytes = snapshotBytes(d)
+		}
 	}
 	if err != nil {
 		d.Error = "The storage endpoint could not be updated; the existing address is retained."
-		_ = m.save(ctx, os, project, d)
+		_ = saveIfChanged()
 		unlock()
 		return
 	}
@@ -418,7 +446,7 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		r.Pending = false
 		ready = append(ready, *r)
 	}
-	if err = m.save(ctx, os, project, d); err == nil && d.gatewayFingerprint() != gateway {
+	if err = saveIfChanged(); err == nil && d.gatewayFingerprint() != gateway {
 		m.pushProject(ctx, os, project) // read standbys and keys the gateways use changed
 	}
 	if err != nil {
@@ -452,7 +480,7 @@ func (m *Manager) replicaClient(ctx context.Context, os store.OrgStore, d *docum
 	if err != nil {
 		return nil, err
 	}
-	connection, err := externalConnection(r.Endpoint, r.Region, creds)
+	connection, err := m.externalConnection(r.Endpoint, r.Region, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -536,9 +564,13 @@ func (m *Manager) syncReplica(ctx context.Context, org, project string, d *docum
 	}
 }
 
-// maxTransfers bounds the object bodies moving through the panel at once: each may hold an SDK
-// part buffer of 16 MiB.
-const maxTransfers = 3
+// maxTransfers bounds interactive object bodies moving through the panel at once: each may hold
+// an SDK part buffer of 16 MiB. Background replica/mirror syncs use a separate semaphore so
+// background traffic never starves interactive uploads and downloads.
+const (
+	maxTransfers   = 3
+	maxBgTransfers = 3
+)
 
 func (m *Manager) transferSlot(ctx context.Context) (func(), error) {
 	m.mu.Lock()
@@ -554,6 +586,73 @@ func (m *Manager) transferSlot(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	}
 }
+
+func (m *Manager) bgTransferSlot(ctx context.Context) (func(), error) {
+	m.mu.Lock()
+	if m.bgTransfers == nil {
+		m.bgTransfers = make(chan struct{}, maxBgTransfers)
+	}
+	sem := m.bgTransfers
+	m.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// listStream streams S3 List pages sequentially so source and target listings can be
+// merge-joined in sorted key order without buffering entire buckets in memory.
+type listStream struct {
+	c      Client
+	bucket string
+	prefix string
+	cursor string
+	items  []Object
+	idx    int
+	done   bool
+}
+
+func (s *listStream) peek(ctx context.Context) (Object, bool, error) {
+	for s.idx >= len(s.items) {
+		if s.done {
+			return Object{}, false, nil
+		}
+		page, err := s.c.List(ctx, s.bucket, s.prefix, s.cursor, 1000, true)
+		if err != nil {
+			return Object{}, false, err
+		}
+		s.items = page.Items
+		s.idx = 0
+		if page.Next == "" {
+			s.done = true
+		} else if page.Next == s.cursor {
+			return Object{}, false, errors.New("storage repeated a continuation cursor")
+		} else {
+			s.cursor = page.Next
+		}
+		if len(s.items) == 0 && s.done {
+			return Object{}, false, nil
+		}
+	}
+	return s.items[s.idx], true, nil
+}
+
+func (s *listStream) advance() {
+	s.idx++
+}
+
+func listingUnchanged(src, tgt Object) bool {
+	if src.Size != tgt.Size || src.ETag == "" || src.ETag != tgt.ETag {
+		return false
+	}
+	if !src.LastModified.IsZero() && !tgt.LastModified.IsZero() && tgt.LastModified.Before(src.LastModified) {
+		return false
+	}
+	return true
+}
+
 func (m *Manager) copyObjects(ctx context.Context, source, target Client, sourceBucket, targetBucket, prefix string) (int64, int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -573,7 +672,7 @@ func (m *Manager) copyObjects(ctx context.Context, source, target Client, source
 	for range 3 {
 		wg.Go(func() {
 			for o := range jobs {
-				release, err := m.transferSlot(ctx)
+				release, err := m.bgTransferSlot(ctx)
 				if err != nil {
 					fail(err)
 					return
@@ -593,29 +692,54 @@ func (m *Manager) copyObjects(ctx context.Context, source, target Client, source
 			}
 		})
 	}
-	cursor := ""
+	srcStream := &listStream{c: source, bucket: sourceBucket, prefix: prefix}
+	tgtStream := &listStream{c: target, bucket: targetBucket, prefix: prefix}
+	tgtAvailable := true
 scan:
 	for {
-		page, err := source.List(ctx, sourceBucket, prefix, cursor, 1000, true)
+		srcObj, hasSrc, err := srcStream.peek(ctx)
 		if err != nil {
 			fail(err)
 			break
 		}
-		for _, o := range page.Items {
-			select {
-			case jobs <- o:
-			case <-ctx.Done():
-				break scan
+		if !hasSrc {
+			break
+		}
+		srcStream.advance()
+
+		// Merge-join against sorted target listing to skip HEAD Stat() storms on unchanged objects.
+		skip := false
+		for tgtAvailable {
+			tgtObj, hasTgt, err := tgtStream.peek(ctx)
+			if err != nil {
+				// Fall back to per-object Stat on target list errors (e.g., bucket missing).
+				tgtAvailable = false
+				break
 			}
-		}
-		if page.Next == "" {
+			if !hasTgt {
+				tgtAvailable = false
+				break
+			}
+			if tgtObj.Key < srcObj.Key {
+				tgtStream.advance()
+				continue
+			}
+			if tgtObj.Key == srcObj.Key {
+				tgtStream.advance()
+				if listingUnchanged(srcObj, tgtObj) {
+					skip = true
+				}
+			}
 			break
 		}
-		if page.Next == cursor {
-			fail(errors.New("storage repeated a continuation cursor"))
-			break
+		if skip {
+			continue
 		}
-		cursor = page.Next
+		select {
+		case jobs <- srcObj:
+		case <-ctx.Done():
+			break scan
+		}
 	}
 	close(jobs)
 	wg.Wait()

@@ -20,7 +20,7 @@ type cacheControl struct {
 
 func parseCacheControl(h http.Header) cacheControl {
 	var c cacheControl
-	for _, line := range h.Values("Cache-Control") {
+	for _, line := range h["Cache-Control"] {
 		for d := range strings.SplitSeq(line, ",") {
 			d = strings.TrimSpace(d)
 			if d == "" {
@@ -85,19 +85,26 @@ func requestCacheable(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
-	if r.Header.Get("Authorization") != "" || r.Header.Get("Range") != "" || r.Header.Get("Upgrade") != "" {
+	h := r.Header
+	if headerFirst(h, "Authorization") != "" || headerFirst(h, "Range") != "" || headerFirst(h, "Upgrade") != "" {
 		return false // an upgrade (WebSocket) handshake is never a stored GET's request
 	}
-	return !parseCacheControl(r.Header).noStore
+	if len(h["Cache-Control"]) == 0 {
+		return true
+	}
+	return !parseCacheControl(h).noStore
 }
 
 // requestNoCache: the client wants the origin consulted (RFC 9111 §5.2.1.4 / Pragma).
 func requestNoCache(r *http.Request) bool {
-	c := parseCacheControl(r.Header)
-	if c.noCache || (c.hasMaxAge && c.maxAge == 0) {
-		return true
+	h := r.Header
+	if len(h["Cache-Control"]) > 0 {
+		c := parseCacheControl(h)
+		if c.noCache || (c.hasMaxAge && c.maxAge == 0) {
+			return true
+		}
 	}
-	for _, p := range r.Header.Values("Pragma") {
+	for _, p := range h["Pragma"] {
 		if strings.EqualFold(strings.TrimSpace(p), "no-cache") {
 			return true
 		}
@@ -323,7 +330,7 @@ func acceptsEventStream(r *http.Request) bool {
 // notModified: the request's conditions match the stored entry (RFC 9110 §13.1), so a 304
 // is the answer.
 func notModified(r *http.Request, e *cacheEntry) bool {
-	if inm := r.Header.Get("If-None-Match"); inm != "" {
+	if inm := headerFirst(r.Header, "If-None-Match"); inm != "" {
 		if strings.TrimSpace(inm) == "*" {
 			return true
 		}
@@ -334,7 +341,7 @@ func notModified(r *http.Request, e *cacheEntry) bool {
 		}
 		return false
 	}
-	if ims := r.Header.Get("If-Modified-Since"); ims != "" && e.lastMod != "" {
+	if ims := headerFirst(r.Header, "If-Modified-Since"); ims != "" && e.lastMod != "" {
 		since, err1 := http.ParseTime(ims)
 		last, err2 := http.ParseTime(e.lastMod)
 		return err1 == nil && err2 == nil && !last.After(since)

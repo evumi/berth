@@ -313,14 +313,7 @@ func TestStorageVariantAndVaryValueCaps(t *testing.T) {
 	app := newStorageApp("Cache-Control", "public, max-age=60", "Vary", "Origin")
 	f := storageFixture(t, app, nil)
 	variants := func() int {
-		st := f.edge.cache.st
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		n := 0
-		for _, vs := range st.primary {
-			n += len(vs)
-		}
-		return n
+		return f.edge.cache.st.variantCount()
 	}
 	for i := range storageMaxVariants + 4 {
 		f.get("/o", map[string]string{"Origin": fmt.Sprintf("https://site%d.example.com", i)})
@@ -556,15 +549,13 @@ func TestStorageDiskShare(t *testing.T) {
 				t.Fatalf("storage entry %d", i)
 			}
 		}
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		if st.storageDisk > 4*mib {
-			t.Fatalf("storage holds %d bytes of disk, share is %d", st.storageDisk, 4*mib)
+		if st.storageDisk.Load() > 4*mib {
+			t.Fatalf("storage holds %d bytes of disk, share is %d", st.storageDisk.Load(), 4*mib)
 		}
-		if st.entries[app.key] == nil {
+		if st.getEntry(app.key) == nil {
 			t.Fatal("an application's entry was evicted for a storage host")
 		}
-		if st.entries[varyKey("cdn.example.com/0", nil, nil)] != nil {
+		if st.getEntry(varyKey("cdn.example.com/0", nil, nil)) != nil {
 			t.Fatal("the oldest storage entry should have gone first")
 		}
 	})
@@ -588,8 +579,8 @@ func TestStorageDiskShare(t *testing.T) {
 				t.Fatalf("entry %d", i)
 			}
 		}
-		st.mu.Lock()
-		defer st.mu.Unlock()
+		st.hostDiskMu.Lock()
+		defer st.hostDiskMu.Unlock()
 		if got := st.hostDisk["cdn.example.com"]; got > 2*mib {
 			t.Fatalf("host holds %d, cap %d", got, 2*mib)
 		}
@@ -601,15 +592,15 @@ func TestStorageDiskShare(t *testing.T) {
 		st := newStore(t)
 		e := entry("cdn.example.com", "/a", 1*mib, true, 0)
 		st.put(e)
-		if st.purgeHost("cdn.example.com"); st.storageDisk != 0 || len(st.hostDisk) != 0 {
-			t.Fatalf("accounting after purge: %d %v", st.storageDisk, st.hostDisk)
+		if st.purgeHost("cdn.example.com"); st.storageDisk.Load() != 0 || len(st.hostDisk) != 0 {
+			t.Fatalf("accounting after purge: %d %v", st.storageDisk.Load(), st.hostDisk)
 		}
 		st.put(entry("cdn.example.com", "/b", 1*mib, true, 0))
 		st2 := newCacheStore(st.dir, quietLog())
 		st2.configure(64*mib, 8*mib, 8*mib)
 		st2.load()
-		if st2.storageDisk != 1*mib || st2.hostDisk["cdn.example.com"] != 1*mib {
-			t.Fatalf("after reload: %d %v", st2.storageDisk, st2.hostDisk)
+		if st2.storageDisk.Load() != 1*mib || st2.hostDisk["cdn.example.com"] != 1*mib {
+			t.Fatalf("after reload: %d %v", st2.storageDisk.Load(), st2.hostDisk)
 		}
 	})
 }

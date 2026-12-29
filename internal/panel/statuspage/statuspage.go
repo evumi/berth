@@ -71,9 +71,10 @@ type Config struct {
 type Manager struct {
 	cfg Config
 
-	mu    sync.RWMutex
-	gen   uint64
-	cache map[string]*CachedPublic
+	mu        sync.RWMutex
+	gen       uint64
+	cache     map[string]*CachedPublic
+	hostCache hostLookupCache
 }
 
 // CachedPublic holds pre-serialized sanitized JSON + Atom bytes and their ETags.
@@ -100,6 +101,7 @@ func New(cfg Config) *Manager {
 func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }
 
 func (m *Manager) invalidate(slugs ...string) {
+	m.hostCache.invalidate()
 	m.mu.Lock()
 	m.gen++
 	for _, s := range slugs {

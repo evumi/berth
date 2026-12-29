@@ -47,8 +47,13 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-// outQueue is the per-session send buffer in front of the single writer goroutine.
-const outQueue = 256
+// Send buffers in front of the single writer goroutine. Only heartbeats skip the line: they are
+// complete snapshots, while the panel relies on every other message arriving in the order it was
+// sent (a command's output before its result).
+const (
+	beatQueue = 4
+	outQueue  = 256
+)
 
 const defaultOtelGRPCPort = 7303
 
@@ -102,8 +107,9 @@ type agent struct {
 }
 
 type session struct {
-	out  chan *agentpb.AgentMessage
-	done chan struct{}
+	beats chan *agentpb.AgentMessage // Heartbeat
+	out   chan *agentpb.AgentMessage // everything else, in order
+	done  chan struct{}
 }
 
 // Run connects to the panel and serves commands until ctx is cancelled. It reconnects with
@@ -471,8 +477,10 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 				}
 				defer a.disp.ingress.close()
 			}
-			a.disp.valkey = &valkey.Runner{Docker: cli}
-			a.disp.browse = &dbbrowse.Runner{Docker: cli}
+			vk, browse := &valkey.Runner{Docker: cli}, &dbbrowse.Runner{Docker: cli}
+			defer vk.Close()
+			defer browse.Close()
+			a.disp.valkey, a.disp.browse = vk, browse
 			// Redact (optional): rt is the Runtime external_tls_rotate's new private key must
 			// be added to (its redaction set lives there, not in this standalone client); rt
 			// implements dbcontrol.Redactor through *docker.Runtime or the mesh wrapper.
@@ -793,7 +801,11 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 		return nil, fmt.Errorf("send hello: %w", err)
 	}
 	a.log.Info("connected to panel", "panel", addr, "path", a.pathOf(addr), "containers", len(hello.GetContainers()))
-	s := &session{out: make(chan *agentpb.AgentMessage, outQueue), done: make(chan struct{})}
+	s := &session{
+		beats: make(chan *agentpb.AgentMessage, beatQueue),
+		out:   make(chan *agentpb.AgentMessage, outQueue),
+		done:  make(chan struct{}),
+	}
 	r := &stream{addr: addr, sess: s, cancel: cancel, done: make(chan struct{}), acked: make(chan struct{})}
 	errc := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -825,20 +837,27 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 		}
 		gcancel()
 	}()
-	// the only goroutine that calls st.Send after Hello
+	// the only goroutine that calls st.Send after Hello; a waiting heartbeat goes first, so a
+	// burst of logs cannot make the node look dead
 	go func() {
 		defer wg.Done()
 		defer close(sent)
 		for {
+			var m *agentpb.AgentMessage
 			select {
-			case <-sctx.Done():
-				return
-			case m := <-s.out:
-				if err := st.Send(m); err != nil {
-					errc <- fmt.Errorf("send: %w", err)
-					cancel()
+			case m = <-s.beats:
+			default:
+				select {
+				case <-sctx.Done():
 					return
+				case m = <-s.beats:
+				case m = <-s.out:
 				}
+			}
+			if err := st.Send(m); err != nil {
+				errc <- fmt.Errorf("send: %w", err)
+				cancel()
+				return
 			}
 		}
 	}()
@@ -1389,7 +1408,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			return
 		}
 		select {
-		case s.out <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
+		case s.beats <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():
 			a.edge.requeueTrafficDeltas(trafficDeltas)
 			return
@@ -1443,6 +1462,12 @@ func (a *agent) eventsLoop(ctx context.Context) {
 		start := time.Now()
 		err := a.rt.Events(ctx, func(ev *agentpb.ContainerEvent) {
 			a.containersChanged(ev)
+			switch ev.GetAction() {
+			case "stop", "die", "destroy", "kill", "oom":
+				if a.disp != nil && ev.GetContainerId() != "" {
+					a.disp.invalidateInvoke(ev.GetContainerId())
+				}
+			}
 			if ev.GetAction() == "destroy" && ev.GetInstanceId() != "" && a.otel != nil {
 				a.otel.UnregisterInstance(ev.GetInstanceId())
 			} else if ev.GetAction() == "start" && a.otel != nil && a.otelRecover != nil && ev.GetContainerId() != "" {

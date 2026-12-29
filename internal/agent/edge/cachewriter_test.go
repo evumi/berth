@@ -34,9 +34,7 @@ func (f *fixture) stalledGet(path string, read int64) net.Conn {
 }
 
 func (s *cacheStore) transferBytes() int64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.transfers
+	return s.transfersAtomic.Load()
 }
 
 func (f *fixture) waitNoTransfers() {
@@ -177,7 +175,7 @@ func (f *fixture) do2(path string) (*http.Response, string) {
 
 func TestReserveTransfer(t *testing.T) {
 	s := newCacheStore("", nil)
-	s.memLimit = 100
+	s.configure(100, cacheDiskDefault, cacheMaxObjectDefault)
 	if !s.reserveTransfer(0, 80) || !s.reserveTransfer(80, 40) {
 		t.Fatal("a single buffer may exceed the budget")
 	}

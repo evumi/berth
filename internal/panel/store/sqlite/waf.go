@@ -219,21 +219,22 @@ func (s *orgStore) WAFEvents(ctx context.Context, f core.WAFEventFilter) ([]core
 	return out, rows.Err()
 }
 func (s *orgStore) PruneWAFEvents(ctx context.Context, before time.Time) error {
-	return s.tx(ctx, func(t *orgStore) error {
-		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM waf_events WHERE org_id = ? AND at < ?`, t.org, ts(before)); err != nil {
-			return err
-		}
-		var cutoffID string
-		err := t.d.q.QueryRowContext(ctx, `SELECT id FROM waf_events WHERE org_id = ? ORDER BY id DESC LIMIT 1 OFFSET 99999`, t.org).Scan(&cutoffID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		_, err = t.d.q.ExecContext(ctx, `DELETE FROM waf_events WHERE org_id = ? AND id < ?`, t.org, cutoffID)
+	if err := pruneChunks(ctx, s.d.q,
+		`DELETE FROM waf_events WHERE org_id = ? AND id IN (SELECT id FROM waf_events WHERE org_id = ? AND at < ? LIMIT ?)`,
+		s.org, s.org, ts(before), pruneChunk); err != nil {
 		return err
-	})
+	}
+	var cutoffID string
+	err := s.d.q.QueryRowContext(ctx, `SELECT id FROM waf_events WHERE org_id = ? ORDER BY id DESC LIMIT 1 OFFSET 99999`, s.org).Scan(&cutoffID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return pruneChunks(ctx, s.d.q,
+		`DELETE FROM waf_events WHERE org_id = ? AND id IN (SELECT id FROM waf_events WHERE org_id = ? AND id < ? LIMIT ?)`,
+		s.org, s.org, cutoffID, pruneChunk)
 }
 
 func (s *orgStore) WAFStats(ctx context.Context, project string) (core.WAFStats, error) {

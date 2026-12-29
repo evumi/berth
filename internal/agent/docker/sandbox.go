@@ -150,6 +150,39 @@ type warmClaim struct {
 	deadlineUnix int64
 }
 
+type cachedSandboxInfo struct {
+	containerID string
+	orgID       string
+	workspaceRO bool
+}
+
+func (r *Runtime) cacheSandboxInfo(sandboxID, containerID, orgID string, wsRO bool) {
+	if sandboxID == "" || containerID == "" || orgID == "" {
+		return
+	}
+	r.sbxCacheMu.Lock()
+	if r.sbxCache == nil {
+		r.sbxCache = map[string]cachedSandboxInfo{}
+	}
+	r.sbxCache[sandboxID] = cachedSandboxInfo{
+		containerID: containerID,
+		orgID:       orgID,
+		workspaceRO: wsRO,
+	}
+	r.sbxCacheMu.Unlock()
+}
+
+func (r *Runtime) forgetSandboxCache(sandboxID string) {
+	if sandboxID == "" {
+		return
+	}
+	r.sbxCacheMu.Lock()
+	delete(r.sbxCache, sandboxID)
+	r.sbxCacheMu.Unlock()
+}
+
+var warmReplenishDebounce = 250 * time.Millisecond
+
 var sandboxIDRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 // sandboxOverwrittenEnv reports whether sandboxCreateOptionsForAt overwrites key k with a fixed
@@ -929,6 +962,7 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 	r.clearSandboxPaused(sandboxID)
 	r.clearSandboxDeadlineOverride(sandboxID)
 	r.pruneSandboxCheckpoints(sandboxID, "")
+	r.cacheSandboxInfo(sandboxID, containerID, orgID, req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly))
 	return &agentpb.CreateSandboxResult{ContainerId: containerID}, nil
 }
 
@@ -1188,6 +1222,7 @@ func (r *Runtime) DestroyExpiredSandbox(ctx context.Context, sandboxID, containe
 
 func (r *Runtime) forgetSandboxState(sandboxID string, containerIDs ...string) {
 	r.CleanupSandboxProcesses(context.Background(), sandboxID)
+	r.forgetSandboxCache(sandboxID)
 	r.warmMu.Lock()
 	if claim, ok := r.warmClaims[sandboxID]; ok {
 		if claim.containerID != "" {
@@ -1212,6 +1247,9 @@ func (r *Runtime) forgetSandboxState(sandboxID string, containerIDs ...string) {
 			}
 		}
 		r.statsMu.Unlock()
+		for _, cid := range containerIDs {
+			r.invalidateCgroupMeta(cid)
+		}
 	}
 }
 
@@ -1293,6 +1331,27 @@ func (r *Runtime) ListSandboxes(ctx context.Context) ([]*agentpb.RunningSandbox,
 // findSandboxContainer locates the sandbox container owned by (sandboxID, orgID) and verifies
 // it carries none of LabelInstance, LabelSystem, or LabelNoExec.
 func (r *Runtime) findSandboxContainer(ctx context.Context, sandboxID, orgID string) (container.InspectResponse, bool, error) {
+	// Fast path: look up cached sandboxID -> containerID and perform a single ContainerInspect
+	// instead of scanning ContainerList across all containers on the node.
+	r.sbxCacheMu.RLock()
+	cached, hasCached := r.sbxCache[sandboxID]
+	r.sbxCacheMu.RUnlock()
+	if hasCached && cached.orgID == orgID && cached.containerID != "" {
+		ins, err := r.cli.ContainerInspect(ctx, cached.containerID, client.ContainerInspectOptions{})
+		if err == nil && sandboxOwned(ins.Container, sandboxID, orgID) {
+			return ins.Container, true, nil
+		}
+		if err != nil && !cerrdefs.IsNotFound(err) {
+			return container.InspectResponse{}, false, fmt.Errorf("inspect sandbox container: %w", err)
+		}
+		// Evict stale mapping before falling through to full discovery.
+		r.sbxCacheMu.Lock()
+		if cur, ok := r.sbxCache[sandboxID]; ok && cur.containerID == cached.containerID {
+			delete(r.sbxCache, sandboxID)
+		}
+		r.sbxCacheMu.Unlock()
+	}
+
 	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{
 		All:     true,
 		Filters: client.Filters{}.Add("label", LabelSandbox+"="+sandboxID),
@@ -1317,6 +1376,8 @@ func (r *Runtime) findSandboxContainer(ctx context.Context, sandboxID, orgID str
 		if !sandboxOwned(ins.Container, sandboxID, orgID) {
 			continue
 		}
+		wsRO := ins.Container.Config != nil && ins.Container.Config.Labels[LabelSandboxWorkspace] == string(core.SandboxWorkspaceReadOnly)
+		r.cacheSandboxInfo(sandboxID, ins.Container.ID, orgID, wsRO)
 		return ins.Container, true, nil
 	}
 
@@ -1327,6 +1388,7 @@ func (r *Runtime) findSandboxContainer(ctx context.Context, sandboxID, orgID str
 	if ok && claim.orgID == orgID {
 		ins, err := r.cli.ContainerInspect(ctx, claim.containerID, client.ContainerInspectOptions{})
 		if err == nil && sandboxOwned(ins.Container, sandboxID, orgID) {
+			r.cacheSandboxInfo(sandboxID, ins.Container.ID, orgID, false)
 			return ins.Container, true, nil
 		}
 	}
@@ -1348,6 +1410,7 @@ func (r *Runtime) findSandboxContainer(ctx context.Context, sandboxID, orgID str
 				}
 				r.warmClaims[sandboxID] = warmClaim{containerID: ins.Container.ID, orgID: orgID, deadlineUnix: dl}
 				r.warmMu.Unlock()
+				r.cacheSandboxInfo(sandboxID, ins.Container.ID, orgID, false)
 				return ins.Container, true, nil
 			}
 		}
@@ -1988,7 +2051,8 @@ func runSandboxExec(
 
 	code := -1
 	ictx, icancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	for range 20 {
+	pollWait := 5 * time.Millisecond
+	for {
 		in, ierr := cli.ExecInspect(ictx, ex.ID, client.ExecInspectOptions{})
 		if ierr != nil {
 			break
@@ -1997,8 +2061,16 @@ func runSandboxExec(
 			code = in.ExitCode
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		t := time.NewTimer(pollWait)
+		select {
+		case <-ictx.Done():
+			t.Stop()
+			goto doneInspect
+		case <-t.C:
+		}
+		pollWait = min(pollWait*2, 50*time.Millisecond)
 	}
+doneInspect:
 	icancel()
 
 	end := &agentpb.SandboxExecOutput{
@@ -2760,11 +2832,11 @@ func sandboxRuntimeLabel(runtime string) string {
 
 func (r *Runtime) claimWarmContainer(ctx context.Context, req *agentpb.CreateSandbox, wantRuntime string) (string, bool) {
 	r.warmClaimMu.Lock()
-	defer r.warmClaimMu.Unlock()
 	list, err := r.cli.ContainerList(ctx, client.ContainerListOptions{
 		Filters: client.Filters{}.Add("label", LabelSandboxWarm+"=1").Add("status", "running"),
 	})
 	if err != nil || len(list.Items) == 0 {
+		r.warmClaimMu.Unlock()
 		return "", false
 	}
 	wantImg := NormalizeImageRef(req.GetImage())
@@ -2779,7 +2851,7 @@ func (r *Runtime) claimWarmContainer(ctx context.Context, req *agentpb.CreateSan
 	}
 	wantDisk := int(req.GetDiskMb())
 	if wantDisk == 0 {
-		wantDisk = core.DefaultSandboxDiskMB
+		wantDisk = min(core.DefaultSandboxDiskMB, core.MaxSandboxTmpfsDiskMB(wantMem))
 	}
 	wantPids := int(req.GetPidsLimit())
 	if wantPids == 0 {
@@ -2828,14 +2900,128 @@ func (r *Runtime) claimWarmContainer(ctx context.Context, req *agentpb.CreateSan
 			deadlineUnix: req.GetHardDeadlineUnix(),
 		}
 		r.warmMu.Unlock()
+		r.warmClaimMu.Unlock()
+		r.scheduleWarmReplenish()
 		return c.ID, true
 	}
+	r.warmClaimMu.Unlock()
 	return "", false
 }
 
+type warmSpecKey struct {
+	normImg  string
+	cpuMilli int
+	memMB    int
+	diskMB   int
+	pids     int
+}
+
 type warmPoolTarget struct {
-	raw   string
-	count int
+	raw      string
+	count    int
+	cpuMilli int
+	memMB    int
+	diskMB   int
+	pids     int
+}
+
+func (t warmPoolTarget) key() warmSpecKey {
+	return warmSpecKey{
+		normImg:  NormalizeImageRef(t.raw),
+		cpuMilli: t.cpuMilli,
+		memMB:    t.memMB,
+		diskMB:   t.diskMB,
+		pids:     t.pids,
+	}
+}
+
+func normalizeWarmTarget(img string, count, cpuMilli, memMB, diskMB, pids int) (warmPoolTarget, error) {
+	if err := checkImageRef(img); err != nil {
+		return warmPoolTarget{}, err
+	}
+	if cpuMilli == 0 {
+		cpuMilli = core.DefaultSandboxCPUMilli
+	}
+	if cpuMilli < core.MinSandboxCPUMilli || cpuMilli > core.MaxSandboxCPUMilliLimit {
+		return warmPoolTarget{}, invalid("warm target cpu_milli %d out of range [%d,%d]", cpuMilli, core.MinSandboxCPUMilli, core.MaxSandboxCPUMilliLimit)
+	}
+	if memMB == 0 {
+		memMB = core.DefaultSandboxMemoryMB
+	}
+	if memMB < core.MinSandboxMemoryMB || memMB > core.MaxSandboxMemoryMBLimit {
+		return warmPoolTarget{}, invalid("warm target memory_mb %d out of range [%d,%d]", memMB, core.MinSandboxMemoryMB, core.MaxSandboxMemoryMBLimit)
+	}
+	if diskMB == 0 {
+		diskMB = min(core.DefaultSandboxDiskMB, core.MaxSandboxTmpfsDiskMB(memMB))
+	}
+	if diskMB < core.MinSandboxDiskMB || diskMB > core.MaxSandboxDiskMBLimit {
+		return warmPoolTarget{}, invalid("warm target disk_mb %d out of range [%d,%d]", diskMB, core.MinSandboxDiskMB, core.MaxSandboxDiskMBLimit)
+	}
+	if diskMB > memMB {
+		return warmPoolTarget{}, invalid("warm target tmpfs disk_mb %d exceeds memory_mb %d", diskMB, memMB)
+	}
+	if pids == 0 {
+		pids = core.DefaultSandboxPids
+	}
+	if pids < core.MinSandboxPids || pids > core.MaxSandboxPids {
+		return warmPoolTarget{}, invalid("warm target pids_limit %d out of range [%d,%d]", pids, core.MinSandboxPids, core.MaxSandboxPids)
+	}
+	return warmPoolTarget{
+		raw:      img,
+		count:    min(count, sandboxMaxWarmPerImage),
+		cpuMilli: cpuMilli,
+		memMB:    memMB,
+		diskMB:   diskMB,
+		pids:     pids,
+	}, nil
+}
+
+func (r *Runtime) scheduleWarmReplenish() {
+	r.warmReplenishMu.Lock()
+	defer r.warmReplenishMu.Unlock()
+	if r.warmReplenishClosed || r.lastWarmSync == nil {
+		return
+	}
+	if r.warmReplenishTimer != nil {
+		r.warmReplenishTimer.Reset(warmReplenishDebounce)
+		return
+	}
+	r.warmReplenishTimer = time.AfterFunc(warmReplenishDebounce, func() {
+		r.warmReplenishMu.Lock()
+		r.warmReplenishTimer = nil
+		if r.warmReplenishClosed || r.lastWarmSync == nil {
+			r.warmReplenishMu.Unlock()
+			return
+		}
+		if r.warmReplenishCtx == nil {
+			r.warmReplenishCtx, r.warmReplenishCancel = context.WithCancel(context.Background())
+		}
+		ctx, cancel := context.WithTimeout(r.warmReplenishCtx, 2*time.Minute)
+		r.warmReplenishMu.Unlock()
+		defer cancel()
+
+		r.warmSyncMu.Lock()
+		defer r.warmSyncMu.Unlock()
+		// Read the spec only now: a panel sync may have replaced it while this run waited.
+		r.warmReplenishMu.Lock()
+		spec := proto.Clone(r.lastWarmSync).(*agentpb.SandboxPoolSync)
+		r.warmReplenishMu.Unlock()
+		_ = r.syncSandboxPoolLocked(ctx, spec)
+	})
+}
+
+func (r *Runtime) stopWarmReplenish() {
+	r.warmReplenishMu.Lock()
+	r.warmReplenishClosed = true
+	if r.warmReplenishTimer != nil {
+		r.warmReplenishTimer.Stop()
+		r.warmReplenishTimer = nil
+	}
+	cancel := r.warmReplenishCancel
+	r.warmReplenishMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // SyncSandboxPool pulls pre-pull images (0 RAM) and reconciles opt-in warm empty containers.
@@ -2843,9 +3029,20 @@ type warmPoolTarget struct {
 // Never holds r.warmMu across network image pulls or container creation so sandbox lifecycle
 // operations on the node are never stalled by warm-pool maintenance.
 func (r *Runtime) SyncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolSync) error {
+	if req != nil {
+		r.warmReplenishMu.Lock()
+		if !r.warmReplenishClosed {
+			r.lastWarmSync = proto.Clone(req).(*agentpb.SandboxPoolSync)
+		}
+		r.warmReplenishMu.Unlock()
+	}
 	r.warmSyncMu.Lock()
 	defer r.warmSyncMu.Unlock()
+	return r.syncSandboxPoolLocked(ctx, req)
+}
 
+// syncSandboxPoolLocked is SyncSandboxPool for a caller that holds warmSyncMu.
+func (r *Runtime) syncSandboxPoolLocked(ctx context.Context, req *agentpb.SandboxPoolSync) error {
 	var errs []error
 
 	// 1. Pre-pull requested public template images into the image store + pull ledger.
@@ -2860,19 +3057,41 @@ func (r *Runtime) SyncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolS
 		}
 	}
 
-	// 2. Validate desired warm pool targets and pre-pull all warm images BEFORE acquiring any
-	// warm pool lock so network pulls never block sandbox create/destroy/reap.
-	wantByNorm := map[string]warmPoolTarget{}
+	// 2. Validate desired warm pool targets (supporting typed WarmTargets with template resource
+	// specs as well as legacy WarmPool image->count entries) and pre-pull all warm images BEFORE
+	// acquiring any warm pool lock so network pulls never block sandbox create/destroy/reap.
+	wantBySpec := map[warmSpecKey]warmPoolTarget{}
+	coveredImages := map[string]bool{}
+	for _, wt := range req.GetWarmTargets() {
+		img := wt.GetImage()
+		if img == "" || wt.GetCount() <= 0 || isLocalBuild(img) {
+			continue
+		}
+		t, err := normalizeWarmTarget(img, int(wt.GetCount()), int(wt.GetCpuMilli()), int(wt.GetMemoryMb()), int(wt.GetDiskMb()), int(wt.GetPidsLimit()))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		k := t.key()
+		if prev, exists := wantBySpec[k]; exists {
+			t.count = min(prev.count+t.count, sandboxMaxWarmPerImage)
+		}
+		wantBySpec[k] = t
+		coveredImages[k.normImg] = true
+	}
 	for img, n := range req.GetWarmPool() {
 		if img == "" || n <= 0 || isLocalBuild(img) {
 			continue
 		}
-		if err := checkImageRef(img); err != nil {
+		if coveredImages[NormalizeImageRef(img)] {
+			continue
+		}
+		t, err := normalizeWarmTarget(img, int(n), 0, 0, 0, 0)
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		cnt := min(int(n), sandboxMaxWarmPerImage)
-		wantByNorm[NormalizeImageRef(img)] = warmPoolTarget{raw: img, count: cnt}
+		wantBySpec[t.key()] = t
 	}
 
 	runtime := ""
@@ -2881,47 +3100,60 @@ func (r *Runtime) SyncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolS
 		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if !ok && len(wantByNorm) > 0 {
+		if !ok && len(wantBySpec) > 0 {
 			return errors.Join(append(errs, errors.New("runsc requested for warm pool but gVisor is unavailable"))...)
 		}
 		runtime = RuntimeGVisor
 	}
 	wantRTLabel := sandboxRuntimeLabel(runtime)
 
-	pulledWarm := map[string]bool{}
-	for norm, want := range wantByNorm {
+	pulledImg := map[string]bool{}
+	for k, want := range wantBySpec {
+		if pulledImg[k.normImg] {
+			continue
+		}
 		if err := r.prepullPublicImage(ctx, want.raw); err != nil {
 			errs = append(errs, fmt.Errorf("warm pool image %s: %w", want.raw, err))
 			continue
 		}
-		pulledWarm[norm] = true
+		pulledImg[k.normImg] = true
 	}
 
 	// 3. Reconcile existing warm containers and compute deficits without holding r.warmMu.
-	needByNorm, err := r.reconcileWarmPool(ctx, wantByNorm, runtime, wantRTLabel)
+	needBySpec, err := r.reconcileWarmPool(ctx, wantBySpec, runtime, wantRTLabel)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
 
 	// 4. Create missing warm containers WITHOUT holding r.warmMu or r.warmClaimMu across Docker I/O.
-	for norm, need := range needByNorm {
-		if need <= 0 || !pulledWarm[norm] {
+	for k, need := range needBySpec {
+		if need <= 0 || !pulledImg[k.normImg] {
 			continue
 		}
-		want := wantByNorm[norm]
+		want := wantBySpec[k]
 		for range need {
-			id, err := r.createWarmContainer(ctx, want.raw, runtime)
+			id, err := r.createWarmContainerForSpec(ctx, want, runtime)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("create warm sandbox %s: %w", want.raw, err))
 				break
 			}
-			r.trimSurplusWarm(ctx, id, norm, wantRTLabel, want.count)
+			r.trimSurplusWarm(ctx, id, k, wantRTLabel, want.count)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (r *Runtime) reconcileWarmPool(ctx context.Context, wantByNorm map[string]warmPoolTarget, runtime, wantRTLabel string) (map[string]int, error) {
+func warmSpecOfContainer(labels map[string]string) warmSpecKey {
+	return warmSpecKey{
+		normImg:  NormalizeImageRef(labels[LabelImageRef]),
+		cpuMilli: warmLabelInt(labels, LabelSandboxCPU, core.DefaultSandboxCPUMilli),
+		memMB:    warmLabelInt(labels, LabelSandboxMem, core.DefaultSandboxMemoryMB),
+		diskMB:   warmLabelInt(labels, LabelSandboxDisk, core.DefaultSandboxDiskMB),
+		pids:     warmLabelInt(labels, LabelSandboxPids, core.DefaultSandboxPids),
+	}
+}
+
+func (r *Runtime) reconcileWarmPool(ctx context.Context, wantBySpec map[warmSpecKey]warmPoolTarget, runtime, wantRTLabel string) (map[warmSpecKey]int, error) {
 	r.warmClaimMu.Lock()
 	list, err := r.cli.ContainerList(ctx, client.ContainerListOptions{
 		All:     true,
@@ -2932,7 +3164,7 @@ func (r *Runtime) reconcileWarmPool(ctx context.Context, wantByNorm map[string]w
 		return nil, fmt.Errorf("list warm sandboxes: %w", err)
 	}
 
-	have := map[string][]string{}
+	have := map[warmSpecKey][]string{}
 	var evict []string
 	for _, c := range list.Items {
 		name := strings.TrimPrefix(firstName(c.Names), "/")
@@ -2940,9 +3172,9 @@ func (r *Runtime) reconcileWarmPool(ctx context.Context, wantByNorm map[string]w
 		if !strings.HasPrefix(name, SandboxWarmNamePrefix) {
 			continue
 		}
-		norm := NormalizeImageRef(c.Labels[LabelImageRef])
-		want, ok := wantByNorm[norm]
-		if !ok || c.State != container.StateRunning || len(have[norm]) >= want.count {
+		sk := warmSpecOfContainer(c.Labels)
+		want, ok := wantBySpec[sk]
+		if !ok || c.State != container.StateRunning || len(have[sk]) >= want.count {
 			evict = append(evict, c.ID)
 			continue
 		}
@@ -2963,23 +3195,23 @@ func (r *Runtime) reconcileWarmPool(ctx context.Context, wantByNorm map[string]w
 				continue
 			}
 		}
-		have[norm] = append(have[norm], c.ID)
+		have[sk] = append(have[sk], c.ID)
 	}
 	for _, id := range evict {
 		_, _ = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	}
 	r.warmClaimMu.Unlock()
 
-	needByNorm := make(map[string]int, len(wantByNorm))
-	for norm, want := range wantByNorm {
-		if need := want.count - len(have[norm]); need > 0 {
-			needByNorm[norm] = need
+	needBySpec := make(map[warmSpecKey]int, len(wantBySpec))
+	for sk, want := range wantBySpec {
+		if need := want.count - len(have[sk]); need > 0 {
+			needBySpec[sk] = need
 		}
 	}
-	return needByNorm, nil
+	return needBySpec, nil
 }
 
-func (r *Runtime) trimSurplusWarm(ctx context.Context, createdID, norm, wantRTLabel string, wantCount int) {
+func (r *Runtime) trimSurplusWarm(ctx context.Context, createdID string, sk warmSpecKey, wantRTLabel string, wantCount int) {
 	if createdID == "" || wantCount <= 0 {
 		return
 	}
@@ -2998,7 +3230,7 @@ func (r *Runtime) trimSurplusWarm(ctx context.Context, createdID, norm, wantRTLa
 		if !strings.HasPrefix(name, SandboxWarmNamePrefix) {
 			continue
 		}
-		if NormalizeImageRef(c.Labels[LabelImageRef]) != norm || c.Labels[LabelSandboxRuntime] != wantRTLabel {
+		if warmSpecOfContainer(c.Labels) != sk || c.Labels[LabelSandboxRuntime] != wantRTLabel {
 			continue
 		}
 		count++
@@ -3038,21 +3270,29 @@ func (r *Runtime) prepullPublicImage(ctx context.Context, image string) error {
 }
 
 func sandboxWarmCreateOptions(warmName, image, runtime string, podman bool, extra map[string]string) client.ContainerCreateOptions {
+	return sandboxWarmCreateOptionsForSpec(
+		warmName, image, runtime,
+		core.DefaultSandboxCPUMilli, core.DefaultSandboxMemoryMB, core.DefaultSandboxDiskMB, core.DefaultSandboxPids,
+		podman, extra,
+	)
+}
+
+func sandboxWarmCreateOptionsForSpec(warmName, image, runtime string, cpuMilli, memMB, diskMB, pids int, podman bool, extra map[string]string) client.ContainerCreateOptions {
 	labels := map[string]string{
 		LabelManaged:        "1",
 		LabelSandboxWarm:    "1",
 		LabelImageRef:       image,
 		LabelSandboxRuntime: sandboxRuntimeLabel(runtime),
-		LabelSandboxCPU:     strconv.Itoa(core.DefaultSandboxCPUMilli),
-		LabelSandboxMem:     strconv.Itoa(core.DefaultSandboxMemoryMB),
-		LabelSandboxDisk:    strconv.Itoa(core.DefaultSandboxDiskMB),
-		LabelSandboxPids:    strconv.Itoa(core.DefaultSandboxPids),
+		LabelSandboxCPU:     strconv.Itoa(cpuMilli),
+		LabelSandboxMem:     strconv.Itoa(memMB),
+		LabelSandboxDisk:    strconv.Itoa(diskMB),
+		LabelSandboxPids:    strconv.Itoa(pids),
 	}
 	maps.Copy(labels, extra)
 
-	pids64 := int64(core.DefaultSandboxPids)
-	memBytes := int64(core.DefaultSandboxMemoryMB) << 20
-	tmpMB := min(256, max(32, core.DefaultSandboxDiskMB/2))
+	pids64 := int64(pids)
+	memBytes := int64(memMB) << 20
+	tmpMB := min(256, max(32, diskMB/2))
 	stopTimeout := sandboxStopWait
 
 	return client.ContainerCreateOptions{
@@ -3077,11 +3317,11 @@ func sandboxWarmCreateOptions(warmName, image, runtime string, podman bool, extr
 			Runtime:        runtime,
 			NetworkMode:    container.NetworkMode("none"),
 			Tmpfs: map[string]string{
-				SandboxHomeDir: sandboxHomeTmpfsOpts(core.DefaultSandboxDiskMB, podman),
+				SandboxHomeDir: sandboxHomeTmpfsOpts(diskMB, podman),
 				"/tmp":         fmt.Sprintf("rw,size=%dm,mode=1777,nodev,nosuid,exec", tmpMB),
 			},
 			Resources: container.Resources{
-				NanoCPUs:   int64(core.DefaultSandboxCPUMilli) * 1_000_000,
+				NanoCPUs:   int64(cpuMilli) * 1_000_000,
 				Memory:     memBytes,
 				MemorySwap: memBytes,
 				PidsLimit:  &pids64,
@@ -3091,10 +3331,21 @@ func sandboxWarmCreateOptions(warmName, image, runtime string, podman bool, extr
 }
 
 func (r *Runtime) createWarmContainer(ctx context.Context, image, runtime string) (string, error) {
+	return r.createWarmContainerForSpec(ctx, warmPoolTarget{
+		raw:      image,
+		cpuMilli: core.DefaultSandboxCPUMilli,
+		memMB:    core.DefaultSandboxMemoryMB,
+		diskMB:   core.DefaultSandboxDiskMB,
+		pids:     core.DefaultSandboxPids,
+	}, runtime)
+}
+
+func (r *Runtime) createWarmContainerForSpec(ctx context.Context, spec warmPoolTarget, runtime string) (string, error) {
 	var suffix [8]byte
 	_, _ = rand.Read(suffix[:])
 	warmName := SandboxWarmNamePrefix + hex.EncodeToString(suffix[:])
 
+	image := spec.raw
 	unlockImg := r.pulls.lockImage(image)
 	_, imgLabels, found, err := (cliImages{r}).inspectImage(ctx, image)
 	if err != nil {
@@ -3110,7 +3361,7 @@ func (r *Runtime) createWarmContainer(ctx context.Context, image, runtime string
 		return "", err
 	}
 
-	opts := sandboxWarmCreateOptions(warmName, image, runtime, r.engine.EngineKind() == engine.Podman, r.extra)
+	opts := sandboxWarmCreateOptionsForSpec(warmName, image, runtime, spec.cpuMilli, spec.memMB, spec.diskMB, spec.pids, r.engine.EngineKind() == engine.Podman, r.extra)
 	r.engineLogConfig(opts.HostConfig)
 	res, err := r.create(ctx, opts)
 	unlockImg()

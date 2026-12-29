@@ -69,6 +69,9 @@ type Options struct {
 	ReadOnly, HighRisk bool
 	// Defaults are org/project/service/env values a call may leave out (local: BERTH_*).
 	Defaults func(ctx context.Context) map[string]string
+	// Linked are the same values from a project link file. They are weaker: used only next to
+	// matching IDs, and never as the target of a destructive command.
+	Linked func(ctx context.Context) map[string]string
 	// MaxResultBytes is where results are truncated (default 24 KiB); HardMaxBytes bounds a
 	// call with truncate:false (default 8 MiB local, 1 MiB remote).
 	MaxResultBytes, HardMaxBytes int
@@ -83,7 +86,8 @@ const (
 )
 
 type server struct {
-	opts Options
+	opts        Options
+	hasDefaults bool
 	// deployDefault and deployMax bound berth_deploy's following.
 	deployDefault, deployMax time.Duration
 }
@@ -103,10 +107,11 @@ func New(opts Options) *mcp.Server {
 		}
 	}
 	opts.MaxResultBytes = min(opts.MaxResultBytes, opts.HardMaxBytes)
+	hasDefaults := opts.Defaults != nil || opts.Linked != nil
 	if opts.Defaults == nil {
 		opts.Defaults = func(context.Context) map[string]string { return nil }
 	}
-	s := &server{opts: opts, deployDefault: 900 * time.Second, deployMax: 1800 * time.Second}
+	s := &server{opts: opts, hasDefaults: hasDefaults, deployDefault: 900 * time.Second, deployMax: 1800 * time.Second}
 	if opts.Surface == SurfaceRemote {
 		s.deployDefault, s.deployMax = 600*time.Second, 600*time.Second
 	}

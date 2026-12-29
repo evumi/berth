@@ -29,6 +29,7 @@ type otelYearShard struct {
 	year     int
 	path     string
 	db       *sql.DB
+	readDB   *sql.DB
 	readOnly bool
 	sealed   bool
 }
@@ -109,6 +110,26 @@ func (h *orgHandle) saveWarmState(st otelWarmState) error {
 		return err
 	}
 	return nil
+}
+
+// updateWarmState rewrites the state from what is on disk now. The caller holds writeMu, and must
+// not keep a state it loaded before giving writeMu up: ingest records late days in between.
+func (h *orgHandle) updateWarmState(change func(*otelWarmState)) error {
+	st := h.loadWarmState()
+	change(&st)
+	return h.saveWarmState(st)
+}
+
+// evictableBefore is the time (unix seconds) before which every hot row is in the warm rollup.
+// Days that turned dirty after the sweep's rollup are held back for the next one; known lists the
+// days that were already dirty then, which are in sealed years and would block eviction forever.
+func evictableBefore(watermark int64, dirty, known []int64) int64 {
+	for _, d := range dirty {
+		if d < watermark && !slices.Contains(known, d) {
+			watermark = d
+		}
+	}
+	return watermark
 }
 
 func (h *orgHandle) markWarmDirtyDays(redDays, errDays map[int64]bool) {
@@ -193,6 +214,8 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			}
 			_ = closeOTelYearShard(ys)
 			delete(h.yearDBs, year)
+		} else if !writable && ys.readDB != nil {
+			return ys.readDB, nil
 		} else {
 			return ys.db, nil
 		}
@@ -221,7 +244,7 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 			}
 			return nil, err
 		}
-		h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readOnly: true, sealed: meta.Sealed}
+		h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readDB: db, readOnly: true, sealed: meta.Sealed}
 		if meta.Sealed {
 			if h.sealedYears == nil {
 				h.sealedYears = map[int]bool{}
@@ -230,7 +253,7 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 		}
 		return db, nil
 	}
-	db, err := telemetry.OpenWritableShard(ctx, path, expected, true, initOTelYearSchema, now)
+	wdb, rdb, _, err := telemetry.OpenWritableShardPair(ctx, path, expected, true, initOTelYearSchema, now)
 	if err != nil {
 		if errors.Is(err, telemetry.ErrShardSealed) {
 			if h.sealedYears == nil {
@@ -243,8 +266,8 @@ func (h *orgHandle) getYearDB(ctx context.Context, year int, writable bool, now 
 		}
 		return nil, err
 	}
-	h.yearDBs[year] = &otelYearShard{year: year, path: path, db: db, readOnly: false, sealed: false}
-	return db, nil
+	h.yearDBs[year] = &otelYearShard{year: year, path: path, db: wdb, readDB: rdb, readOnly: false, sealed: false}
+	return wdb, nil
 }
 
 func (h *orgHandle) closeYearLocked(year int) error {
@@ -261,13 +284,20 @@ func (h *orgHandle) closeYearLocked(year int) error {
 }
 
 func closeOTelYearShard(ys *otelYearShard) error {
-	if ys == nil || ys.db == nil {
+	if ys == nil {
 		return nil
+	}
+	var rerr error
+	if ys.readDB != nil && ys.readDB != ys.db {
+		rerr = ys.readDB.Close()
+	}
+	if ys.db == nil {
+		return rerr
 	}
 	if !ys.readOnly {
 		_, _ = ys.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
-	return ys.db.Close()
+	return errors.Join(rerr, ys.db.Close())
 }
 
 func utcDayStart(t time.Time) int64 {
@@ -702,7 +732,9 @@ func (h *orgHandle) expireWarmYearsLocked(warmRetentionDays int, now time.Time) 
 	return removed, nil
 }
 
-func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string, from, to time.Time, now time.Time) ([]redRow, error) {
+// streamRED1dRows streams daily RED rows directly from yearly warm shards and unrolled/dirty
+// hot hours into visit without buffering intermediate []redRow slices.
+func (h *orgHandle) streamRED1dRows(ctx context.Context, serviceID, envID string, from, to time.Time, now time.Time, visit func(bucketTS int64, op string, req, errs, durSumUS int64, histBlob []byte)) error {
 	h.writeMu.RLock()
 	defer h.writeMu.RUnlock()
 
@@ -710,13 +742,30 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 	toDay := (to.UTC().Unix() / daySec) * daySec
 	years := telemetry.YearRange(from, to)
 
-	var out []redRow
+	mdb, err := h.getMetricsReadDB(ctx, now)
+	if err != nil {
+		return err
+	}
+	var (
+		st        otelWarmState
+		dirtyDays map[int64]bool
+	)
+	if mdb != nil {
+		st = h.loadWarmState()
+		if len(st.REDDirtyDays) > 0 {
+			dirtyDays = make(map[int64]bool, len(st.REDDirtyDays))
+			for _, d := range st.REDDirtyDays {
+				dirtyDays[d] = true
+			}
+		}
+	}
+
 	coveredDays := map[int64]bool{}
 	var missingYears []int
 	for _, y := range years {
 		ydb, err := h.getYearDB(ctx, y, false, now)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if ydb == nil {
 			missingYears = append(missingYears, y)
@@ -739,49 +788,35 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 		}
 		rows, err := ydb.QueryContext(ctx, q, args...)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for rows.Next() {
-			var r redRow
-			if err := rows.Scan(&r.bucketTS, &r.operation, &r.requests, &r.errors, &r.durSumUS, &r.histBlob); err != nil {
+			var (
+				bucketTS           int64
+				op                 string
+				req, errs, durSum  int64
+				histBlob           []byte
+			)
+			if err := rows.Scan(&bucketTS, &op, &req, &errs, &durSum, &histBlob); err != nil {
 				_ = rows.Close()
-				return nil, err
+				return err
 			}
-			coveredDays[r.bucketTS] = true
-			out = append(out, r)
+			if dirtyDays[bucketTS] {
+				continue
+			}
+			coveredDays[bucketTS] = true
+			visit(bucketTS, op, req, errs, durSum, histBlob)
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			return nil, err
+			return err
 		}
 		_ = rows.Close()
 	}
 
 	// Merge any live/unrolled/dirty days from service_red_1h so 3-year queries stay real-time,
 	// pushing watermark + dirty-day + unbacked-year bounds into SQL to avoid scanning rolled-up days.
-	mdb, err := h.getMetricsDB(ctx, false, now)
-	if err != nil {
-		return nil, err
-	}
 	if mdb != nil {
-		st := h.loadWarmState()
-		dirtyDays := make(map[int64]bool, len(st.REDDirtyDays))
-		for _, d := range st.REDDirtyDays {
-			dirtyDays[d] = true
-		}
-		if len(dirtyDays) > 0 {
-			filtered := out[:0]
-			for _, r := range out {
-				if !dirtyDays[r.bucketTS] {
-					filtered = append(filtered, r)
-				}
-			}
-			out = filtered
-			for d := range dirtyDays {
-				delete(coveredDays, d)
-			}
-		}
-
 		toEnd := toDay + daySec
 		ranges := hotScanRanges(fromDay, toEnd, st.REDWatermark, dirtyDays, missingYears)
 		if len(ranges) > 0 {
@@ -808,29 +843,33 @@ func (h *orgHandle) queryRED1dRows(ctx context.Context, serviceID, envID string,
 			q.WriteString(`)`)
 			sqlRows, err := mdb.QueryContext(ctx, q.String(), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for sqlRows.Next() {
-				var hr redRow
-				if err := sqlRows.Scan(&hr.bucketTS, &hr.operation, &hr.requests, &hr.errors, &hr.durSumUS, &hr.histBlob); err != nil {
+				var (
+					hrTS              int64
+					op                string
+					req, errs, durSum int64
+					histBlob          []byte
+				)
+				if err := sqlRows.Scan(&hrTS, &op, &req, &errs, &durSum, &histBlob); err != nil {
 					_ = sqlRows.Close()
-					return nil, err
+					return err
 				}
-				day := (hr.bucketTS / daySec) * daySec
+				day := (hrTS / daySec) * daySec
 				if coveredDays[day] && day < st.REDWatermark && !dirtyDays[day] {
 					continue
 				}
-				hr.bucketTS = day
-				out = append(out, hr)
+				visit(day, op, req, errs, durSum, histBlob)
 			}
 			if err := sqlRows.Err(); err != nil {
 				_ = sqlRows.Close()
-				return nil, err
+				return err
 			}
 			_ = sqlRows.Close()
 		}
 	}
-	return out, nil
+	return nil
 }
 
 type secRange struct{ lo, hi int64 }

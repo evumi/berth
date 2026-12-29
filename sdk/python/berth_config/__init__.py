@@ -14,6 +14,7 @@ import json
 import os
 import random
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -24,6 +25,32 @@ __version__ = "0.1.0"
 
 Document = dict
 _TRANSIENT = {"network", "timeout", "unavailable", "rate_limited", "invalid_response"}
+_IMMUTABLE_SCALARS = (str, int, float, bool, type(None))
+
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+
+
+def _shared_ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    ctx = _SSL_CONTEXT
+    if ctx is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+            ctx = _SSL_CONTEXT
+    return ctx
+
+
+def _clone(v: Any) -> Any:
+    """Fast-path deep clone for JSON-shaped documents, avoiding copy.deepcopy on scalars."""
+    if isinstance(v, _IMMUTABLE_SCALARS):
+        return v
+    if isinstance(v, dict):
+        return {k: _clone(val) for k, val in v.items()}
+    if isinstance(v, list):
+        return [_clone(item) for item in v]
+    return copy.deepcopy(v)
 
 
 class BerthConfigError(Exception):
@@ -111,13 +138,13 @@ class Client:
 
     def get(self, key: str, default: Any = None) -> Any:
         doc = self._load()
-        return copy.deepcopy(doc[key]) if key in doc else default
+        return _clone(doc[key]) if key in doc else default
 
     def get_all(self, keys: Optional[Iterable[str]] = None) -> dict:
         doc = self._load()
         if keys is None:
-            return copy.deepcopy(doc)
-        return {k: copy.deepcopy(doc[k]) for k in keys if k in doc}
+            return _clone(doc)
+        return {k: _clone(doc[k]) for k in keys if k in doc}
 
     def has(self, key: str) -> bool:
         return key in self._load()
@@ -206,7 +233,7 @@ class Client:
         fb = self._fallback
         try:
             if isinstance(fb, dict):
-                doc = copy.deepcopy(fb)
+                doc = _clone(fb)
             else:
                 with open(fb, encoding="utf-8") as f:  # type: ignore[arg-type]
                     doc = json.load(f)
@@ -230,8 +257,14 @@ class Client:
             timeout += self._wait
             if etag:
                 headers["If-None-Match"] = etag
-        cls = http.client.HTTPSConnection if ep.scheme == "https" else http.client.HTTPConnection
-        conn = cls(ep.hostname, ep.port, timeout=timeout)
+        # A connection per request: a pooled socket would be shared with a forked child, and at
+        # one long poll a minute there is little to save.
+        if ep.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                ep.hostname, ep.port, timeout=timeout, context=_shared_ssl_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(ep.hostname, ep.port, timeout=timeout)
         try:
             conn.connect()
             # Registered after connect so close() always has a socket to shut down; a close()
@@ -304,7 +337,7 @@ class Client:
             doc = self._doc
         for cb in subs:
             try:
-                cb(copy.deepcopy(doc))
+                cb(_clone(doc))
             except Exception as e:
                 self._report(BerthConfigError("subscriber", str(e)))
 

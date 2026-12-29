@@ -254,12 +254,16 @@ func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health fun
 // public address is on no interface, and probes must still treat it as the panel's own.
 func hostAddrsWith(publicIP string) func() []netip.Addr {
 	extra, err := netip.ParseAddr(publicIP)
+	if err != nil {
+		return outbound.HostAddrs
+	}
+	extra = extra.Unmap().WithZone("")
 	return func() []netip.Addr {
-		addrs := outbound.HostAddrs()
-		if err == nil {
-			addrs = append(addrs, extra.Unmap())
-		}
-		return addrs
+		base := outbound.HostAddrs()
+		out := make([]netip.Addr, len(base)+1)
+		copy(out, base)
+		out[len(base)] = extra
+		return out
 	}
 }
 

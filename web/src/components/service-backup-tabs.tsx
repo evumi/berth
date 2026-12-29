@@ -1,16 +1,9 @@
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
+import { backupPanelId, backupTabId, type ServiceBackupTab } from '@/lib/route-sections'
 import { TabCount, tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const SERVICE_BACKUP_TABS = ['backups', 'schedule', 'pitr', 'volume', 'restores'] as const
-export type ServiceBackupTab = (typeof SERVICE_BACKUP_TABS)[number]
-
-export function isServiceBackupTab(value: unknown): value is ServiceBackupTab {
-  return typeof value === 'string' && (SERVICE_BACKUP_TABS as readonly string[]).includes(value)
-}
-
-export const backupTabId = (tab: ServiceBackupTab) => `svc-backup-tab-${tab}`
-export const backupPanelId = (tab: ServiceBackupTab) => `svc-backup-panel-${tab}`
+export { SERVICE_BACKUP_TABS, backupPanelId, backupTabId, isServiceBackupTab, type ServiceBackupTab } from '@/lib/route-sections'
 
 /**
  * Underline tab bar for the service backups page. Each tab links to `?tab=<id>`

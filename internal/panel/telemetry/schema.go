@@ -225,6 +225,9 @@ CREATE TABLE IF NOT EXISTS waf_events (
 	event          BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_waf_events_proj_id ON waf_events(project_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_waf_events_proj_action ON waf_events(project_id, action);
+CREATE INDEX IF NOT EXISTS idx_waf_events_proj_at ON waf_events(project_id, at);
+CREATE INDEX IF NOT EXISTS idx_waf_events_svc ON waf_events(service_id);
 CREATE INDEX IF NOT EXISTS idx_waf_events_at ON waf_events(at);
 `
 	_, err := db.ExecContext(ctx, ddl)
@@ -315,6 +318,7 @@ CREATE TABLE IF NOT EXISTS waf_daily_stats (
 	PRIMARY KEY (project_id, service_id, environment_id, day_utc, action, rule_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_waf_daily_stats_proj_day ON waf_daily_stats(project_id, day_utc);
+CREATE INDEX IF NOT EXISTS idx_waf_daily_stats_svc ON waf_daily_stats(service_id);
 `
 	_, err := db.ExecContext(ctx, ddl)
 	return err

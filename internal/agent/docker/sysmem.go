@@ -2,12 +2,10 @@ package docker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -23,38 +21,47 @@ type SystemMemory struct {
 	Other    uint64 // any other berth.system container
 }
 
-// SystemMemory sums the memory of running buildkitd and berth.system containers. Docker label
-// filters are ANDed, so the two kinds are listed separately.
+// SystemMemory sums the memory of running buildkitd and berth.system containers in a single
+// ContainerList RPC.
 func (r *Runtime) SystemMemory(ctx context.Context) (SystemMemory, error) {
+	list, err := r.cli.ContainerList(ctx, client.ContainerListOptions{})
+	if err != nil {
+		return SystemMemory{}, fmt.Errorf("list system containers: %w", err)
+	}
+	running := make(map[string]bool, len(list.Items))
+	for _, c := range list.Items {
+		running[c.ID] = true
+	}
+	r.pruneCgroupMeta(running) // this list is unfiltered, so it covers every cached container
 	var out SystemMemory
 	var mu sync.Mutex
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
-	for _, label := range []string{labelBuildkit, LabelSystem} {
-		list, err := r.cli.ContainerList(ctx, client.ContainerListOptions{Filters: client.Filters{}.Add("label", label)})
-		if err != nil {
-			return SystemMemory{}, fmt.Errorf("list system containers: %w", err)
+	for _, c := range list.Items {
+		// A system container never carries berth.instance; one that does is counted as a
+		// workload by Stats already.
+		if c.Labels[LabelInstance] != "" {
+			continue
 		}
-		for _, c := range list.Items {
-			// A system container never carries berth.instance; one that does is counted as a
-			// workload by Stats already.
-			if c.Labels[LabelInstance] != "" {
-				continue
-			}
-			kind := labelBuildkit
-			if label == LabelSystem {
-				kind = c.Labels[LabelSystem]
-			}
-			wg.Go(func() {
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				if mem, ok := r.containerMemory(ctx, c.ID); ok {
-					mu.Lock()
-					out.add(kind, mem)
-					mu.Unlock()
-				}
-			})
+		var kind string
+		switch {
+		case c.Labels[labelBuildkit] != "":
+			kind = labelBuildkit
+		case c.Labels[LabelSystem] != "":
+			kind = c.Labels[LabelSystem]
+		default:
+			continue
 		}
+		cid := c.ID
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if mem, ok := r.containerMemory(ctx, cid); ok {
+				mu.Lock()
+				out.add(kind, mem)
+				mu.Unlock()
+			}
+		})
 	}
 	wg.Wait()
 	return out, nil
@@ -79,14 +86,17 @@ func (m *SystemMemory) add(kind string, mem uint64) {
 func (r *Runtime) containerMemory(ctx context.Context, id string) (uint64, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if mem, ok := r.readCgroupMemoryFast(ctx, id); ok {
+		return mem, true
+	}
 	res, err := r.cli.ContainerStats(ctx, id, client.ContainerStatsOptions{})
 	if err != nil {
 		return 0, false
 	}
 	defer res.Body.Close()
-	var s container.StatsResponse
-	if err := json.NewDecoder(res.Body).Decode(&s); err != nil {
+	mem, err := decodeSlimMemStats(res.Body)
+	if err != nil {
 		return 0, false
 	}
-	return usedMemory(&s), true
+	return mem, true
 }

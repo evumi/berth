@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
-import { Lockup } from './common'
+import { Lockup } from './logo'
 import { LangToggle, ThemeToggle } from './prefs-toggles'
 
 /** A centered card: 404, errors, the no-team screen. */

@@ -172,9 +172,10 @@ type daemons struct {
 	cfg    *Config
 	log    *slog.Logger
 
-	mu   sync.Mutex
-	orgs map[pool]*daemon
-	mode Mode // resolved mode once auto has decided
+	mu     sync.Mutex
+	orgs   map[pool]*daemon
+	mode   Mode        // resolved mode once auto has decided
+	lastCA *registryCA // remembered panel registry CA so non-push callers don't churn running daemons
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -205,13 +206,17 @@ func (m *daemons) get(p pool) *daemon {
 // acquire makes sure the pool's buildkitd runs and returns a connected client. release must be
 // called when the build is done; the reaper never stops a daemon with builds in flight.
 func (m *daemons) acquire(ctx context.Context, p pool, out *lineWriter) (*bkclient.Client, func(), error) {
+	return m.acquireWithCA(ctx, p, nil, out)
+}
+
+func (m *daemons) acquireWithCA(ctx context.Context, p pool, ca *registryCA, out *lineWriter) (*bkclient.Client, func(), error) {
 	d := m.get(p)
 	if err := waitBuildkitLock(ctx, &d.mu, out); err != nil {
 		return nil, nil, err
 	}
 	defer d.mu.Unlock()
 
-	c, err := m.ensure(ctx, p, out)
+	c, err := m.ensureWithCA(ctx, p, ca, out)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -235,8 +240,17 @@ func (m *daemons) acquire(ctx context.Context, p pool, out *lineWriter) (*bkclie
 var errDaemonExited = errors.New("buildkitd exited")
 
 func (m *daemons) ensure(ctx context.Context, p pool, out *lineWriter) (*bkclient.Client, error) {
+	return m.ensureWithCA(ctx, p, nil, out)
+}
+
+func (m *daemons) ensureWithCA(ctx context.Context, p pool, ca *registryCA, out *lineWriter) (*bkclient.Client, error) {
 	m.mu.Lock()
 	mode := m.mode
+	if ca != nil && ca.server != "" && len(ca.caPEM) > 0 {
+		m.lastCA = &registryCA{server: ca.server, caPEM: append([]byte(nil), ca.caPEM...)}
+	} else if m.lastCA != nil {
+		ca = m.lastCA
+	}
 	m.mu.Unlock()
 
 	if mode == ModeAuto {
@@ -253,9 +267,9 @@ func (m *daemons) ensure(ctx context.Context, p pool, out *lineWriter) (*bkclien
 		}
 	}
 	if mode != ModeAuto {
-		return m.ensureMode(ctx, p, mode, out)
+		return m.ensureModeWithCA(ctx, p, mode, ca, out)
 	}
-	c, err := m.ensureMode(ctx, p, ModeRootless, out)
+	c, err := m.ensureModeWithCA(ctx, p, ModeRootless, ca, out)
 	if err == nil {
 		m.setMode(ModeRootless)
 		return c, nil
@@ -269,7 +283,7 @@ func (m *daemons) ensure(ctx context.Context, p pool, out *lineWriter) (*bkclien
 		return nil, err
 	}
 	_, _ = m.docker.VolumeRemove(ctx, m.volumeName(p, ModeRootless), client.VolumeRemoveOptions{})
-	c, err = m.ensureMode(ctx, p, ModeStandard, out)
+	c, err = m.ensureModeWithCA(ctx, p, ModeStandard, ca, out)
 	if err == nil {
 		m.setMode(ModeStandard)
 	}
@@ -285,9 +299,13 @@ func (m *daemons) setMode(mode Mode) {
 }
 
 func (m *daemons) ensureMode(ctx context.Context, p pool, mode Mode, out *lineWriter) (*bkclient.Client, error) {
+	return m.ensureModeWithCA(ctx, p, mode, nil, out)
+}
+
+func (m *daemons) ensureModeWithCA(ctx context.Context, p pool, mode Mode, ca *registryCA, out *lineWriter) (*bkclient.Client, error) {
 	name := m.containerName(p)
 	sp := m.spec(mode)
-	mirrorConfig, mirrorHash, skippedMirrors, err := m.registryMirrors(ctx)
+	mirrorConfig, mirrorHash, skippedMirrors, err := m.registryConfig(ctx, ca)
 	if err != nil {
 		return nil, err
 	}
@@ -297,12 +315,16 @@ func (m *daemons) ensureMode(ctx context.Context, p pool, mode Mode, out *lineWr
 	if len(mirrorConfig) > 0 {
 		sp.args = append(sp.args, "--config", buildkitMirrorConfigPath)
 	}
+	var caPEM []byte
+	if ca != nil && strings.TrimSpace(ca.server) != "" && len(bytes.TrimSpace(ca.caPEM)) > 0 {
+		caPEM = ca.caPEM
+	}
 
 	info, err := m.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	switch {
 	case cerrdefs.IsNotFound(err):
 		out.Line("starting buildkitd for " + p.what())
-		if err := m.create(ctx, p, mode, sp, out, mirrorConfig, mirrorHash); err != nil {
+		if err := m.createWithCA(ctx, p, mode, sp, out, mirrorConfig, caPEM, mirrorHash); err != nil {
 			return nil, err
 		}
 	case err != nil:
@@ -326,13 +348,13 @@ func (m *daemons) ensureMode(ctx context.Context, p pool, mode Mode, out *lineWr
 				return nil, err
 			}
 			out.Line("starting buildkitd for " + p.what())
-			if err := m.create(ctx, p, mode, sp, out, mirrorConfig, mirrorHash); err != nil {
+			if err := m.createWithCA(ctx, p, mode, sp, out, mirrorConfig, caPEM, mirrorHash); err != nil {
 				return nil, err
 			}
 		} else if ctr.State == nil || !ctr.State.Running {
 			out.Line("starting buildkitd for " + p.what())
 			// A previous copy/start attempt may have failed after creating the container.
-			if err := m.copyMirrorConfig(ctx, name, mirrorConfig); err != nil {
+			if err := m.copyRegistryConfig(ctx, name, mirrorConfig, caPEM); err != nil {
 				return nil, err
 			}
 			if _, err := m.docker.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
@@ -341,6 +363,7 @@ func (m *daemons) ensureMode(ctx context.Context, p pool, mode Mode, out *lineWr
 		}
 	}
 
+	// Every time: an earlier build may have started the daemon and stopped before this finished.
 	if sp.remountCG {
 		if err := m.execSimple(ctx, name, []string{"mount", "-o", "remount,rw", "/sys/fs/cgroup"}); err != nil {
 			return nil, fmt.Errorf("build: prepare buildkitd cgroups: %w", err)
@@ -356,6 +379,10 @@ func (m *daemons) ensureMode(ctx context.Context, p pool, mode Mode, out *lineWr
 }
 
 func (m *daemons) create(ctx context.Context, p pool, mode Mode, sp daemonSpec, out *lineWriter, mirrorConfig []byte, mirrorHash string) error {
+	return m.createWithCA(ctx, p, mode, sp, out, mirrorConfig, nil, mirrorHash)
+}
+
+func (m *daemons) createWithCA(ctx context.Context, p pool, mode Mode, sp daemonSpec, out *lineWriter, mirrorConfig, caPEM []byte, mirrorHash string) error {
 	name := m.containerName(p)
 	labels := m.labels(p)
 	labels[labelImage] = sp.image
@@ -407,10 +434,10 @@ func (m *daemons) create(ctx context.Context, p pool, mode Mode, sp daemonSpec, 
 	if err != nil && !cerrdefs.IsConflict(err) {
 		return fmt.Errorf("build: create buildkitd: %w", err)
 	}
-	if err := m.copyMirrorConfig(ctx, name, mirrorConfig); err != nil {
+	if err := m.copyRegistryConfig(ctx, name, mirrorConfig, caPEM); err != nil {
 		return err
 	}
-	if len(mirrorConfig) > 0 {
+	if len(mirrorConfig) > 0 && len(caPEM) == 0 {
 		out.Line("buildkitd: using administrator-configured registry mirrors")
 	}
 	if _, err := m.docker.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
@@ -597,6 +624,8 @@ func (m *daemons) connect(ctx context.Context, name, addr string) (*bkclient.Cli
 		return nil, fmt.Errorf("build: buildkit client: %w", err)
 	}
 	deadline := time.Now().Add(m.cfg.StartTimeout)
+	pollDelay := 50 * time.Millisecond
+	const maxPollDelay = 250 * time.Millisecond
 	for {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, err = c.ListWorkers(pctx)
@@ -617,12 +646,15 @@ func (m *daemons) connect(ctx context.Context, name, addr string) (*bkclient.Cli
 			_ = c.Close()
 			return nil, fmt.Errorf("build: buildkitd not ready after %s: %w", m.cfg.StartTimeout, err)
 		}
+		t := time.NewTimer(pollDelay)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			_ = c.Close()
 			return nil, ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+		case <-t.C:
 		}
+		pollDelay = min(pollDelay*2, maxPollDelay)
 	}
 }
 

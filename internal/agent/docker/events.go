@@ -2,7 +2,6 @@ package docker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -37,8 +36,12 @@ func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)
 				return fmt.Errorf("docker events: stream closed")
 			}
 			if ev := toEvent(m); ev != nil {
-				if ev.Action == string(events.ActionStart) {
+				switch ev.Action {
+				case string(events.ActionStart):
 					ev.BackendAddr, ev.ExtraBackendAddrs = r.currentBackend(ctx, ev.ContainerId)
+					r.invalidateCgroupMeta(ev.ContainerId)
+				case string(events.ActionDie), string(events.ActionStop), string(events.ActionOOM):
+					r.invalidateCgroupMeta(ev.ContainerId)
 				}
 				emit(ev)
 				if stop := r.userStop(ctx, ev); stop != nil {
@@ -57,7 +60,9 @@ func (r *Runtime) currentBackend(ctx context.Context, id string) (string, map[in
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var addr string // the backend address seen while extra ports were still unbound
-	for range 10 {
+	deadline := time.Now().Add(time.Second)
+	wait := 10 * time.Millisecond
+	for {
 		ins, found, err := r.inspectManaged(ctx, id)
 		if err != nil || !found || ins.Config == nil || len(ins.Config.ExposedPorts) == 0 {
 			return addr, nil
@@ -69,13 +74,18 @@ func (r *Runtime) currentBackend(ctx context.Context, id string) (string, map[in
 				return a, x
 			}
 		}
+		if time.Now().After(deadline) {
+			return addr, nil
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return addr, nil
-		case <-time.After(100 * time.Millisecond):
+		case <-t.C:
 		}
+		wait = min(wait*2, 100*time.Millisecond)
 	}
-	return addr, nil
 }
 
 // userStop is the stop event Docker sends after `docker stop` and Podman's compat event stream
@@ -163,19 +173,34 @@ func (r *Runtime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, error) 
 		}
 	}
 	r.statsMu.Unlock()
+	r.pruneLogRedactors(live)
 	return res, nil
 }
 
 func (r *Runtime) oneStat(ctx context.Context, id, instance string) *agentpb.ContainerStats {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if sample, ok := r.readCgroupStatsFast(ctx, id); ok {
+		cur := cpuSample{total: sample.cpuNS, at: sample.at}
+		r.statsMu.Lock()
+		prev, havePrev := r.prev[id]
+		r.prev[id] = cur
+		r.statsMu.Unlock()
+		return &agentpb.ContainerStats{
+			InstanceId: instance,
+			CpuMilli:   cpuMilli(prev, cur, havePrev),
+			MemoryMb:   int32(sample.memBytes >> 20),
+			NetRxBytes: sample.netRx,
+			NetTxBytes: sample.netTx,
+		}
+	}
 	res, err := r.cli.ContainerStats(ctx, id, client.ContainerStatsOptions{})
 	if err != nil {
 		return nil
 	}
 	defer res.Body.Close()
-	var s container.StatsResponse
-	if err := json.NewDecoder(res.Body).Decode(&s); err != nil {
+	s, err := decodeSlimStats(res.Body)
+	if err != nil {
 		return nil
 	}
 	out := &agentpb.ContainerStats{InstanceId: instance}
@@ -191,7 +216,7 @@ func (r *Runtime) oneStat(ctx context.Context, id, instance string) *agentpb.Con
 	r.statsMu.Unlock()
 	out.CpuMilli = cpuMilli(prev, cur, ok)
 
-	out.MemoryMb = int32(usedMemory(&s) >> 20)
+	out.MemoryMb = int32(slimUsedMemory(s.MemoryStats.Usage, s.MemoryStats.Stats.InactiveFile, s.MemoryStats.Stats.TotalInactiveFile) >> 20)
 	for _, n := range s.Networks {
 		out.NetRxBytes += int64(n.RxBytes)
 		out.NetTxBytes += int64(n.TxBytes)

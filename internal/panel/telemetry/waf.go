@@ -29,6 +29,14 @@ func (s *Store) AddWAFEvents(ctx context.Context, orgID, orgSlug string, events 
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		insStmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO waf_events(
+			id, project_id, environment_id, service_id, at, action, request_id, event)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = insStmt.Close() }()
+
 		dirty := map[int64]bool{}
 		for _, e := range events {
 			if e.OrgID != "" && e.OrgID != orgID {
@@ -41,9 +49,7 @@ func (s *Store) AddWAFEvents(ctx context.Context, orgID, orgSlug string, events 
 			if len(b) > 8192 {
 				return core.ErrInvalid
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO waf_events(
-				id, project_id, environment_id, service_id, at, action, request_id, event)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			if _, err := insStmt.ExecContext(ctx,
 				e.ID, e.ProjectID, e.EnvironmentID, e.ServiceID, e.At.UTC().UnixNano(), e.Action, e.RequestID, b); err != nil {
 				return err
 			}
@@ -188,7 +194,7 @@ func (s *Store) WAFDailyTrend(ctx context.Context, orgID, orgSlug, projectID, se
 	}
 
 	// Fold live/unrolled/dirty hot WAF events.
-	hdb, err := h.getHotDB(ctx, false, now)
+	hdb, err := h.getHotReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -425,15 +431,22 @@ func (h *orgHandle) rollupWAFDailyLocked(ctx context.Context, now time.Time) err
 				_ = tx.Rollback()
 				return err
 			}
+			insStmt, err := tx.PrepareContext(ctx, `INSERT INTO waf_daily_stats(
+				project_id, service_id, environment_id, day_utc, action, rule_id, count)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
 			for k, c := range counts {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO waf_daily_stats(
-					project_id, service_id, environment_id, day_utc, action, rule_id, count)
-					VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				if _, err := insStmt.ExecContext(ctx,
 					k.proj, k.svc, k.env, day, k.action, k.ruleID, c); err != nil {
+					_ = insStmt.Close()
 					_ = tx.Rollback()
 					return err
 				}
 			}
+			_ = insStmt.Close()
 			if err := tx.Commit(); err != nil {
 				return err
 			}
@@ -448,6 +461,10 @@ func (h *orgHandle) rollupWAFDailyLocked(ctx context.Context, now time.Time) err
 // row-cap deletion may drop rows at or after coldWatermarkSec (or any rows when coldWatermarkSec <= 0),
 // preserving the Archive-Before-Prune compliance invariant.
 func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, before time.Time, coldWatermarkSec int64, pausePrune bool, now time.Time) error {
+	return s.pruneWAFEvents(ctx, orgID, orgSlug, before, coldWatermarkSec, pausePrune, now, true)
+}
+
+func (s *Store) pruneWAFEvents(ctx context.Context, orgID, orgSlug string, before time.Time, coldWatermarkSec int64, pausePrune bool, now time.Time, reclaim bool) error {
 	if now.IsZero() {
 		now = s.now()
 	} else {
@@ -494,62 +511,125 @@ func (s *Store) PruneWAFEvents(ctx context.Context, orgID, orgSlug string, befor
 		capBoundSec = wm
 	}
 
-	var maxDeletedNS int64
-	// 1. Delete age-expired rows using idx_waf_events_at directly.
-	_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE at < ?`, cutoffSec*1e9).Scan(&maxDeletedNS)
-	if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE at < ?`, cutoffSec*1e9); err != nil {
+	// The 100k row cap may reach past the age cutoff.
+	var capCutoffID string
+	err = hdb.QueryRowContext(ctx, `SELECT id FROM waf_events ORDER BY id DESC LIMIT 1 OFFSET 100000`).Scan(&capCutoffID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// 2. Enforce the 100k row cap with a single LIMIT 1 OFFSET 100000 lookup on the PK index
-	// instead of scanning OFFSET 100000 twice and materializing an IN (...) subquery.
-	var capCutoffID string
-	if err := hdb.QueryRowContext(ctx, `SELECT id FROM waf_events ORDER BY id DESC LIMIT 1 OFFSET 100000`).Scan(&capCutoffID); err == nil {
+	var maxDeletedNS int64
+	if err := hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE at < ?`, cutoffSec*1e9).Scan(&maxDeletedNS); err != nil {
+		return err
+	}
+	if capCutoffID != "" {
 		var capMaxNS int64
-		_ = hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9).Scan(&capMaxNS)
-		if capMaxNS > maxDeletedNS {
-			maxDeletedNS = capMaxNS
-		}
-		if _, err := hdb.ExecContext(ctx, `DELETE FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9); err != nil {
+		if err := hdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM waf_events WHERE id <= ? AND at < ?`, capCutoffID, capBoundSec*1e9).Scan(&capMaxNS); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		maxDeletedNS = max(maxDeletedNS, capMaxNS)
 	}
 	prunedSec := cutoffSec
 	if maxDeletedNS > 0 && maxDeletedNS/1e9+1 > prunedSec {
 		prunedSec = min(maxDeletedNS/1e9+1, wm)
 	}
-	if prev := loadWatermark(ctx, hdb, "waf_daily_pruned_before"); prunedSec > prev {
-		_ = saveWatermark(ctx, hdb, "waf_daily_pruned_before", prunedSec, now)
+	if err := advanceWatermark(ctx, hdb, "waf_daily_pruned_before", prunedSec, now); err != nil {
+		return err
 	}
-	ReclaimDB(ctx, hdb)
+	if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+		`DELETE FROM waf_events WHERE id IN (SELECT id FROM waf_events WHERE at < ? LIMIT ?)`,
+		cutoffSec*1e9, telemetryPruneChunk); err != nil {
+		return err
+	}
+	if capCutoffID != "" {
+		if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+			`DELETE FROM waf_events WHERE id IN (SELECT id FROM waf_events WHERE id <= ? AND at < ? LIMIT ?)`,
+			capCutoffID, capBoundSec*1e9, telemetryPruneChunk); err != nil {
+			return err
+		}
+	}
+	if reclaim {
+		ReclaimDB(ctx, hdb)
+	}
 	return nil
 }
 
-// ExportWAFEventsInRange streams raw WAF events in [fromSec, toSec) for Phase 4 cold Parquet archival.
+// ExportWAFEventsInRange streams raw WAF events in [fromSec, toSec) for Phase 4 cold Parquet
+// archival. Reads run in 256-row chunks from the reader pool and release writeMu.RLock() before
+// invoking fn so Parquet/Zstd/encryption I/O never blocks concurrent org writes.
 func (s *Store) ExportWAFEventsInRange(ctx context.Context, orgID, orgSlug string, fromSec, toSec int64, fn func(core.WAFEvent) error) error {
-	return s.WithOrgHot(ctx, orgID, orgSlug, false, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, `SELECT event FROM waf_events WHERE at >= ? AND at < ? ORDER BY at ASC, id ASC`,
-			fromSec*1e9, toSec*1e9)
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil || h == nil {
+		return err
+	}
+	defer release()
+
+	const batchSize = 256
+	fromNS := fromSec * 1e9
+	toNS := toSec * 1e9
+	var (
+		hasCursor bool
+		lastAt    int64
+		lastID    string
+	)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		batch, err := func() ([]core.WAFEvent, error) {
+			h.writeMu.RLock()
+			defer h.writeMu.RUnlock()
+			rdb, err := h.getHotReadDB(ctx, s.now())
+			if err != nil || rdb == nil {
+				return nil, err
+			}
+			var rows *sql.Rows
+			if !hasCursor {
+				rows, err = rdb.QueryContext(ctx, `SELECT at, id, event FROM waf_events
+					WHERE at >= ? AND at < ?
+					ORDER BY at ASC, id ASC LIMIT ?`, fromNS, toNS, batchSize)
+			} else {
+				rows, err = rdb.QueryContext(ctx, `SELECT at, id, event FROM waf_events
+					WHERE at >= ? AND at < ? AND (at > ? OR (at = ? AND id > ?))
+					ORDER BY at ASC, id ASC LIMIT ?`, lastAt, toNS, lastAt, lastAt, lastID, batchSize)
+			}
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			out := make([]core.WAFEvent, 0, batchSize)
+			for rows.Next() {
+				var atNS int64
+				var id string
+				var raw []byte
+				if err := rows.Scan(&atNS, &id, &raw); err != nil {
+					return nil, err
+				}
+				var e core.WAFEvent
+				if err := json.Unmarshal(raw, &e); err != nil {
+					return nil, err
+				}
+				lastAt = atNS
+				lastID = id
+				hasCursor = true
+				out = append(out, e)
+			}
+			return out, rows.Err()
+		}()
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var raw []byte
-			if err := rows.Scan(&raw); err != nil {
-				return err
-			}
-			var e core.WAFEvent
-			if err := json.Unmarshal(raw, &e); err != nil {
-				return err
-			}
-			if err := fn(e); err != nil {
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, ev := range batch {
+			if err := fn(ev); err != nil {
 				return err
 			}
 		}
-		return rows.Err()
-	})
+		if len(batch) < batchSize {
+			return nil
+		}
+	}
 }
 
 // WAFEventDaysBefore returns sorted distinct UTC day timestamps (< beforeDaySec) currently present in hot waf_events.

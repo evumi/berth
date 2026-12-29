@@ -20,6 +20,8 @@ var wantHints = map[string]struct{ readOnly, destructive, idempotent bool }{
 	toolSearch:        {readOnly: true, idempotent: true},
 	toolRead:          {readOnly: true, idempotent: true},
 	toolLogs:          {readOnly: true, idempotent: true},
+	toolDiagnose:      {readOnly: true, idempotent: true},
+	toolOverview:      {readOnly: true, idempotent: true},
 	toolWrite:         {destructive: true},
 	toolPublishStatic: {destructive: true},
 	toolDeploy:        {destructive: true}, // rollback_of runs deployment rollback
@@ -120,6 +122,20 @@ func TestToolHintsCoverReachableCommands(t *testing.T) {
 			t.Fatal(name)
 		}
 		reach[toolPublishStatic] = append(reach[toolPublishStatic], c)
+	}
+	for _, name := range diagnoseCommands {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatalf("berth_diagnose runs unknown command %s", name)
+		}
+		reach[toolDiagnose] = append(reach[toolDiagnose], c)
+	}
+	for _, name := range overviewCommands {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatalf("berth_overview runs unknown command %s", name)
+		}
+		reach[toolOverview] = append(reach[toolOverview], c)
 	}
 	for tool, cmds := range reach {
 		want, ok := wantHints[tool]

@@ -25,7 +25,54 @@ import (
 	"github.com/evumi/berth/internal/staticbundle"
 )
 
-const staticChunkSize = 1 << 20 // 1 MiB
+const (
+	staticChunkSize      = 1 << 20   // 1 MiB
+	staticWriteBufSize   = 256 << 10 // 256 KiB bufio.Writer for staged packfile writes
+)
+
+type verifiedStaticEntry struct {
+	sha256  string
+	size    int64
+	modTime int64 // UnixNano
+}
+
+func (d *dispatcher) lookupVerifiedStatic(bid, destPath, wantSHA string) (int64, bool) {
+	d.staticCacheMu.Lock()
+	ent, ok := d.staticCache[bid]
+	d.staticCacheMu.Unlock()
+	if !ok || !strings.EqualFold(ent.sha256, wantSHA) {
+		return 0, false
+	}
+	fi, err := os.Stat(destPath)
+	if err != nil || fi.Size() != ent.size || fi.ModTime().UnixNano() != ent.modTime {
+		d.evictVerifiedStatic(bid)
+		return 0, false
+	}
+	return ent.size, true
+}
+
+func (d *dispatcher) recordVerifiedStatic(bid, destPath, sha string) {
+	fi, err := os.Stat(destPath)
+	if err != nil {
+		return
+	}
+	d.staticCacheMu.Lock()
+	if d.staticCache == nil {
+		d.staticCache = map[string]verifiedStaticEntry{}
+	}
+	d.staticCache[bid] = verifiedStaticEntry{
+		sha256:  strings.ToLower(sha),
+		size:    fi.Size(),
+		modTime: fi.ModTime().UnixNano(),
+	}
+	d.staticCacheMu.Unlock()
+}
+
+func (d *dispatcher) evictVerifiedStatic(bid string) {
+	d.staticCacheMu.Lock()
+	delete(d.staticCache, bid)
+	d.staticCacheMu.Unlock()
+}
 
 var safeStaticBundleID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
@@ -172,10 +219,26 @@ func (d *dispatcher) stageStaticBundle(ctx context.Context, req *agentpb.StageSt
 	}
 	destPath := filepath.Join(sitesDir, bid+".site")
 
-	// Fast path: already staged on disk with matching SHA-256 and valid packfile structure.
+	// Sub-ms fast path: verified in-memory metadata matches current file (size, mtime, sha256).
+	if size, ok := d.lookupVerifiedStatic(bid, destPath, wantSHA); ok {
+		return &agentpb.CommandResult{
+			Ok: true,
+			Result: &agentpb.CommandResult_StageStaticBundle{
+				StageStaticBundle: &agentpb.StageStaticBundleResult{
+					BundleId:  bid,
+					Sha256:    wantSHA,
+					SizeBytes: size,
+					Cached:    true,
+				},
+			},
+		}
+	}
+
+	// Cold disk fast path: already staged on disk with matching SHA-256 and valid packfile structure.
 	if gotSHA, size, err := staticbundle.VerifyFileSHA256(destPath, wantSHA); err == nil {
 		if b, oerr := staticbundle.Open(destPath); oerr == nil {
 			_ = b.Close()
+			d.recordVerifiedStatic(bid, destPath, gotSHA)
 			return &agentpb.CommandResult{
 				Ok: true,
 				Result: &agentpb.CommandResult_StageStaticBundle{
@@ -196,6 +259,7 @@ func (d *dispatcher) stageStaticBundle(ctx context.Context, req *agentpb.StageSt
 	if req.GetS3() != nil && req.GetObjectKey() != "" {
 		size, gotSHA, err := d.downloadStaticFromS3(ctx, req.GetS3(), req.GetObjectKey(), destPath, wantSHA)
 		if err == nil {
+			d.recordVerifiedStatic(bid, destPath, gotSHA)
 			return &agentpb.CommandResult{
 				Ok: true,
 				Result: &agentpb.CommandResult_StageStaticBundle{
@@ -224,6 +288,7 @@ func (d *dispatcher) stageStaticBundle(ctx context.Context, req *agentpb.StageSt
 		}
 		return fail(err, red)
 	}
+	d.recordVerifiedStatic(bid, destPath, gotSHA)
 
 	return &agentpb.CommandResult{
 		Ok: true,
@@ -344,8 +409,13 @@ func writeVerifiedStaticBundle(destPath, wantSHA string, copyFn func(io.Writer) 
 	}()
 
 	h := sha256.New()
-	lim := &cappedWriter{w: io.MultiWriter(tmp, h), max: staticbundle.MaxBundleBytes}
+	bw := bufio.NewWriterSize(tmp, staticWriteBufSize)
+	lim := &cappedWriter{w: io.MultiWriter(bw, h), max: staticbundle.MaxBundleBytes}
 	if err := copyFn(lim); err != nil {
+		_ = tmp.Close()
+		return 0, "", err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = tmp.Close()
 		return 0, "", err
 	}
@@ -408,6 +478,7 @@ func (d *dispatcher) pruneStaticBundles(req *agentpb.PruneStaticBundles) *agentp
 		if evictor != nil {
 			evictor.EvictStaticBundle(bid)
 		}
+		d.evictVerifiedStatic(bid)
 		p := filepath.Join(sitesDir, bid+".site")
 		if fi, err := os.Stat(p); err == nil {
 			if os.Remove(p) == nil {

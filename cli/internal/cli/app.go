@@ -17,6 +17,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/evumi/berth/cli/catalog"
+	linkids "github.com/evumi/berth/cli/internal/link"
 )
 
 const helpHeader = `Berth CLI
@@ -29,11 +30,14 @@ Session:
   logout       Revoke the current CLI grant and remove saved credentials
   whoami       Show your account and authorized organizations
   panel        List saved panels, show the default, or switch with panel use <URL>
+  link         Link current directory to a Berth org/project/service (.berth/project.json)
+  status       Show service, instances, deployments, and domains in parallel
   publish      Publish a static directory, archive or file (berth publish --help)
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
   backup       Offline backup utilities (backup decrypt)
   mcp          Serve this panel to AI agents over MCP on stdio (--read-only, --enable-high-risk)
+  completion   Generate shell completions (bash, zsh, fish)
   self-update  Install the latest signed CLI release (--check, --version)
   version      Show CLI version
 
@@ -46,7 +50,8 @@ Common flags (after the command):
   --panel URL       Override the saved default for this command (or BERTH_PANEL)
   --config-dir DIR  Credential directory (or BERTH_CONFIG_DIR)
   BERTH_TOKEN       Bearer token (e.g. a bmt_ machine token) for headless CI without login
-  --org, --project, --service, --env take defaults from BERTH_ORG, BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV.
+  --org, --project, --service, --env take defaults from BERTH_ORG, BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV,
+  then from .berth/project.json (berth help link).
 
 Examples:
   berth login --panel https://berth.example.com
@@ -63,10 +68,8 @@ Examples:
 
 Data commands print JSON; --table prints a table for people (streams print one JSON event per
 line; logs are text with --plain).
-IDs are explicit. Mutating commands run at once. Authorization follows the granted scopes.
+Mutating commands run at once; destructive ones never take their target from .berth/project.json. Authorization follows the granted scopes.
 `
-
-var reg = newRegistry(specs)
 
 // Run executes one command. Tokens are never written to stdout or errors.
 func Run(ctx context.Context, args []string, out, errOut io.Writer, version string) error {
@@ -75,7 +78,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		if len(args) > 1 {
 			noun = args[1]
 		}
-		return reg.help(out, noun)
+		return getRegistry().help(out, noun)
 	}
 	if args[0] == "version" || args[0] == "--version" {
 		fmt.Fprintln(out, version)
@@ -90,6 +93,15 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	if args[0] == "panel" {
 		return panelCommand(ctx, args[1:], out, errOut)
+	}
+	if args[0] == "link" {
+		return linkCommand(args[1:], out, errOut)
+	}
+	if args[0] == "status" {
+		return statusCommand(ctx, args[1:], out, errOut)
+	}
+	if args[0] == "completion" {
+		return completionCommand(args[1:], out, errOut)
 	}
 	if args[0] == "backup" {
 		return backupCommand(args[1:], out, errOut)
@@ -119,14 +131,15 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	switch args[0] {
 	case "login", "logout", "api", "sql":
 	default:
-		sp, consumed = reg.lookup(args)
+		sp, consumed = getRegistry().lookup(args)
 		if sp == nil {
 			return fmt.Errorf("unknown command %q; run berth help", strings.Join(args[:min(2, len(args))], " "))
 		}
 	}
+	link := readProjectLink()
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL or saved default)")
+	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL, .berth/project.json, or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	var device, local bool
 	var scope, deviceName, path, method, data string
@@ -172,13 +185,17 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if args[0] != "login" && args[0] != "logout" {
 		s.token = strings.TrimSpace(os.Getenv("BERTH_TOKEN"))
 	}
-	if *panel == "" {
-		*panel, err = s.defaultPanel(ctx)
-		if err != nil {
-			return err
-		}
+	normalized, err := s.resolvePanel(ctx, *panel, &link, errOut)
+	if err != nil {
+		return err
 	}
-	normalized, err := normalizePanel(*panel)
+	switch {
+	case args[0] == "sql":
+		ids := map[string]*string{"org": &sqlo.org, "service": &sqlo.service, "env": &sqlo.env}
+		err = link.fill("sql --write", fs, ids, func(name string) bool { return sqlo.write && name == "service" })
+	case in != nil && in.spec.name != "static patch": // which looks at .berth/site.json first
+		err = link.fill(in.spec.name, fs, in.ids, func(name string) bool { return linkids.NeedsExplicit(in.spec.cmd, name) })
+	}
 	if err != nil {
 		return err
 	}
@@ -254,7 +271,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		return deployStaticDir(ctx, s, normalized, h, in, out, errOut)
 	}
 	if in.spec.name == "static patch" {
-		return patchStatic(ctx, s, normalized, h, fs, in, out, errOut)
+		return patchStatic(ctx, s, normalized, h, fs, in, link, out, errOut)
 	}
 	if err := in.resolve(fs); err != nil {
 		return err
@@ -368,7 +385,10 @@ func call(ctx context.Context, s store, panel string, h *http.Client, method, pa
 	return render(b, out)
 }
 
-func removeCredentials(s store, panel string) error { return os.Remove(s.path(panel)) }
+func removeCredentials(s store, panel string) error {
+	invalidateTokenCache(s, panel)
+	return os.Remove(s.path(panel))
+}
 
 // readValueFile reads a variable value from a file or stdin, without a trailing newline.
 func readValueFile(p string) (string, error) {

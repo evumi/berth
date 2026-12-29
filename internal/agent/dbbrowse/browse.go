@@ -4,13 +4,17 @@ package dbbrowse
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,13 +23,20 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
-const maxOutput = 512 << 10
-const limit = 50
+const (
+	maxOutput          = 512 << 10
+	limit              = 50
+	maxConcurrentReads = 4
+	readPoolMaxIdle    = 4
+	readPoolIdleTTL    = 30 * time.Second
+)
 
 // redisElementCost is charged per reply element: a stream of one-character fields costs about
 // 200 bytes per field once decoded and re-encoded, far more than its payload.
@@ -40,11 +51,161 @@ type Result struct {
 	Cursor  string     `json:"cursor,omitempty"`
 	Objects bool       `json:"objects"`
 }
+
+type containerSlot struct {
+	readers int
+	writing bool
+}
+
+type pgPoolKey struct {
+	addr   string
+	user   string
+	db     string
+	pwHash [32]byte
+}
+
+type pooledPGConn struct {
+	conn     *pgconn.PgConn
+	wire     *queryConn
+	lastUsed time.Time
+}
+
+type pooledMySQL struct {
+	db       *sql.DB
+	lastUsed time.Time
+}
+
 type Runner struct {
 	Docker *client.Client
 	// api replaces Docker for command execution in tests.
 	api    docker.ExecClient
-	active sync.Map
+	active sync.Map // retained for direct test fault injection; production uses per-container RW slots
+
+	slotsMu sync.Mutex
+	slots   map[string]*containerSlot
+
+	poolMu    sync.Mutex
+	pgPool    map[pgPoolKey][]pooledPGConn
+	mysqlPool map[pgPoolKey]*pooledMySQL
+	sweeper   *time.Timer // runs while a pool holds something
+	closed    bool
+	idleTTL   time.Duration // replaces readPoolIdleTTL in tests
+}
+
+func (r *Runner) ttl() time.Duration {
+	if r.idleTTL > 0 {
+		return r.idleTTL
+	}
+	return readPoolIdleTTL
+}
+
+// sweep closes what nobody used for the TTL: idle sessions count against the tenant database's
+// connection limit.
+func (r *Runner) sweep() {
+	now := time.Now()
+	r.poolMu.Lock()
+	defer r.poolMu.Unlock()
+	r.sweeper = nil
+	for key, list := range r.pgPool {
+		if list = r.dropIdleLocked(list, now); len(list) == 0 {
+			delete(r.pgPool, key)
+		} else {
+			r.pgPool[key] = list
+		}
+	}
+	for key, entry := range r.mysqlPool {
+		if now.Sub(entry.lastUsed) > r.ttl() {
+			delete(r.mysqlPool, key)
+			_ = entry.db.Close()
+		}
+	}
+	r.scheduleSweepLocked()
+}
+
+func (r *Runner) scheduleSweepLocked() {
+	if r.sweeper == nil && !r.closed && len(r.pgPool)+len(r.mysqlPool) > 0 {
+		r.sweeper = time.AfterFunc(r.ttl()/2, r.sweep)
+	}
+}
+
+func (r *Runner) dropIdleLocked(list []pooledPGConn, now time.Time) []pooledPGConn {
+	return slices.DeleteFunc(list, func(p pooledPGConn) bool {
+		idle := now.Sub(p.lastUsed) > r.ttl()
+		if idle {
+			closePGConn(p.conn)
+		}
+		return idle
+	})
+}
+
+// Close releases the pooled read connections; a connection in use is closed when it is done.
+func (r *Runner) Close() {
+	r.poolMu.Lock()
+	r.closed = true
+	if r.sweeper != nil {
+		r.sweeper.Stop()
+	}
+	pgs := r.pgPool
+	r.pgPool = nil
+	mys := r.mysqlPool
+	r.mysqlPool = nil
+	r.poolMu.Unlock()
+	for _, list := range pgs {
+		for _, p := range list {
+			closePGConn(p.conn)
+		}
+	}
+	for _, entry := range mys {
+		_ = entry.db.Close()
+	}
+}
+
+// acquireSlot enforces up to 4 concurrent read operations per container, or 1 exclusive write
+// operation, so schema browsing never conflicts with read SQL query tabs.
+func (r *Runner) acquireSlot(id string, write bool) (func(), bool) {
+	if _, busy := r.active.Load(id); busy {
+		return nil, false
+	}
+	r.slotsMu.Lock()
+	if r.slots == nil {
+		r.slots = make(map[string]*containerSlot)
+	}
+	s := r.slots[id]
+	if s == nil {
+		s = &containerSlot{}
+		r.slots[id] = s
+	}
+	if write {
+		if s.writing || s.readers > 0 {
+			r.slotsMu.Unlock()
+			return nil, false
+		}
+		s.writing = true
+	} else {
+		if s.writing || s.readers >= maxConcurrentReads {
+			r.slotsMu.Unlock()
+			return nil, false
+		}
+		s.readers++
+	}
+	r.slotsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.slotsMu.Lock()
+			if cur := r.slots[id]; cur == s {
+				if write {
+					cur.writing = false
+				} else if cur.readers > 0 {
+					cur.readers--
+				}
+				if !cur.writing && cur.readers == 0 {
+					delete(r.slots, id)
+				}
+			}
+			r.slotsMu.Unlock()
+		})
+	}, true
 }
 
 func (r *Runner) execAPI() docker.ExecClient {
@@ -57,11 +218,11 @@ func (r *Runner) execAPI() docker.ExecClient {
 func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentpb.DatabaseBrowseResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	// A slow browser must not start several clients alongside the database process.
-	if _, busy := r.active.LoadOrStore(q.GetContainerId(), true); busy {
+	release, ok := r.acquireSlot(q.GetContainerId(), false)
+	if !ok {
 		return nil, errors.New("database browsing already in progress")
 	}
-	defer r.active.Delete(q.GetContainerId())
+	defer release()
 	if q.GetOffset() < 0 || q.GetOffset() > 10000 || len(q.GetCollection()) > 200 || len(q.GetSchema()) > 100 || strings.ContainsAny(q.GetCollection()+q.GetSchema(), "\x00\r\n") {
 		return nil, errors.New("invalid browsing parameters")
 	}
@@ -75,28 +236,33 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 		out, err = r.redis(ctx, q, c, env)
 	case "libsql":
 		out, err = r.libsql(ctx, q, c)
+	case "postgres":
+		if r.api == nil {
+			if addr, berr := backend(c, "5432/tcp"); berr == nil {
+				out, err = r.browsePostgresNative(ctx, q, addr, env)
+			} else {
+				out, err = r.browseExec(ctx, q, env)
+			}
+		} else {
+			out, err = r.browseExec(ctx, q, env)
+		}
+	case "mysql":
+		if r.api == nil {
+			if addr, berr := backend(c, "3306/tcp"); berr == nil {
+				out, err = r.browseMySQLNative(ctx, q, addr, env)
+			} else {
+				out, err = r.browseExec(ctx, q, env)
+			}
+		} else {
+			out, err = r.browseExec(ctx, q, env)
+		}
 	default:
-		argv, extra, e := plan(q, env)
-		if e != nil {
-			return nil, e
-		}
-		raw, e := r.exec(ctx, q.GetContainerId(), argv, extra)
-		if e != nil {
-			return nil, e
-		}
-		switch q.GetKind() {
-		case "postgres":
-			out, err = csvResult(raw, ',')
-		case "mysql":
-			out, err = tsvResult(raw)
-		case "mongodb":
-			out, err = mongoResult(raw, q.GetCollection() == "")
-		}
+		out, err = r.browseExec(ctx, q, env)
 	}
 	if ctx.Err() != nil {
 		return nil, errors.New("database browsing timed out after 10 seconds")
 	}
-	if errors.Is(err, valkey.ErrTooLarge) {
+	if errors.Is(err, valkey.ErrTooLarge) || resultTooLarge(err) {
 		return nil, errors.New(browseTooLargeMsg)
 	}
 	if err != nil {
@@ -115,6 +281,294 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 		return nil, errors.New(browseTooLargeMsg)
 	}
 	return &agentpb.DatabaseBrowseResult{Json: raw}, nil
+}
+
+func (r *Runner) browseExec(ctx context.Context, q *agentpb.DatabaseBrowse, env map[string]string) (*Result, error) {
+	argv, extra, err := plan(q, env)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := r.exec(ctx, q.GetContainerId(), argv, extra)
+	if err != nil {
+		return nil, err
+	}
+	switch q.GetKind() {
+	case "postgres":
+		return csvResult(raw, ',')
+	case "mysql":
+		return tsvResult(raw)
+	case "mongodb":
+		return mongoResult(raw, q.GetCollection() == "")
+	}
+	return nil, errors.New("unsupported database engine")
+}
+
+func (r *Runner) takePGReadConn(ctx context.Context, key pgPoolKey) (*pgconn.PgConn, *queryConn) {
+	now := time.Now()
+	r.poolMu.Lock()
+	defer r.poolMu.Unlock()
+	list := r.pgPool[key]
+	for len(list) > 0 {
+		last := list[len(list)-1]
+		list = list[:len(list)-1]
+		if now.Sub(last.lastUsed) > r.ttl() {
+			closePGConn(last.conn)
+			continue
+		}
+		if len(list) == 0 {
+			delete(r.pgPool, key)
+		} else {
+			r.pgPool[key] = list
+		}
+		last.wire.resetBudget(ctx, 2*maxOutput)
+		return last.conn, last.wire
+	}
+	delete(r.pgPool, key)
+	return nil, nil
+}
+
+func (r *Runner) putPGReadConn(key pgPoolKey, conn *pgconn.PgConn, wire *queryConn) {
+	now := time.Now()
+	r.poolMu.Lock()
+	list := r.dropIdleLocked(r.pgPool[key], now)
+	keep := !r.closed && len(list) < readPoolMaxIdle
+	if keep {
+		if r.pgPool == nil {
+			r.pgPool = make(map[pgPoolKey][]pooledPGConn)
+		}
+		r.pgPool[key] = append(list, pooledPGConn{conn: conn, wire: wire, lastUsed: now})
+		r.scheduleSweepLocked()
+	}
+	r.poolMu.Unlock()
+	if !keep {
+		closePGConn(conn)
+	}
+}
+
+func (r *Runner) getMySQLReadPool(addr string, env map[string]string) (*sql.DB, pgPoolKey, error) {
+	user := env["MYSQL_USER"]
+	pw := env["MYSQL_PASSWORD"]
+	dbName := env["MYSQL_DATABASE"]
+	key := pgPoolKey{addr: addr, user: user, db: dbName, pwHash: sha256.Sum256([]byte(pw))}
+	now := time.Now()
+
+	// Held to the end (nothing below does I/O), so concurrent first uses share one pool.
+	r.poolMu.Lock()
+	defer r.poolMu.Unlock()
+	if r.closed {
+		return nil, key, errors.New("database browser is closed")
+	}
+	if entry := r.mysqlPool[key]; entry != nil {
+		if now.Sub(entry.lastUsed) <= r.ttl() {
+			entry.lastUsed = now
+			return entry.db, key, nil
+		}
+		delete(r.mysqlPool, key)
+		_ = entry.db.Close()
+	}
+
+	cfg := mysql.NewConfig()
+	cfg.Net = "tcp"
+	cfg.Addr = addr
+	cfg.User = user
+	cfg.Passwd = pw
+	cfg.DBName = dbName
+	cfg.Timeout = 3 * time.Second
+	cfg.ReadTimeout = 8 * time.Second
+	cfg.WriteTimeout = 8 * time.Second
+	cfg.MultiStatements = false
+	cfg.MaxAllowedPacket = maxOutput
+	cfg.AllowAllFiles = false
+	cfg.Logger = quietLogger{}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, key, err
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(readPoolMaxIdle)
+	db.SetMaxIdleConns(readPoolMaxIdle)
+	db.SetConnMaxIdleTime(r.ttl())
+	if r.mysqlPool == nil {
+		r.mysqlPool = make(map[pgPoolKey]*pooledMySQL)
+	}
+	r.mysqlPool[key] = &pooledMySQL{db: db, lastUsed: now}
+	r.scheduleSweepLocked()
+	return db, key, nil
+}
+
+func (r *Runner) evictMySQLReadPool(key pgPoolKey, db *sql.DB) {
+	r.poolMu.Lock()
+	if cur := r.mysqlPool[key]; cur != nil && cur.db == db {
+		delete(r.mysqlPool, key)
+	}
+	r.poolMu.Unlock()
+	_ = db.Close()
+}
+
+func postgresBrowseSQL(q *agentpb.DatabaseBrowse) string {
+	off := strconv.Itoa(int(q.GetOffset()))
+	table := q.GetCollection()
+	schema := q.GetSchema()
+	if table == "" {
+		return `SELECT table_schema AS schema, table_name AS name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY 1,2 LIMIT 51 OFFSET ` + off
+	}
+	if schema == "" {
+		schema = "public"
+	}
+	return "SELECT * FROM " + quoted(schema, `"`) + "." + quoted(table, `"`) + " LIMIT 51 OFFSET " + off
+}
+
+func mysqlBrowseSQL(q *agentpb.DatabaseBrowse) string {
+	off := strconv.Itoa(int(q.GetOffset()))
+	table := q.GetCollection()
+	if table == "" {
+		return `SELECT TABLE_NAME AS name FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME LIMIT 51 OFFSET ` + off
+	}
+	return "SELECT /*+ MAX_EXECUTION_TIME(5000) */ * FROM " + quoted(table, "`") + " LIMIT 51 OFFSET " + off
+}
+
+func (r *Runner) browsePostgresNative(ctx context.Context, q *agentpb.DatabaseBrowse, addr string, env map[string]string) (*Result, error) {
+	key := pgPoolKey{
+		addr:   addr,
+		user:   env["POSTGRES_USER"],
+		db:     env["POSTGRES_DB"],
+		pwHash: sha256.Sum256([]byte(env["POSTGRES_PASSWORD"])),
+	}
+	sqlText := postgresBrowseSQL(q)
+	for attempt := range 2 {
+		conn, wire := r.takePGReadConn(ctx, key)
+		reused := conn != nil
+		if !reused {
+			var err error
+			conn, wire, err = dialPostgresConn(ctx, addr, env, false)
+			if err != nil {
+				if attempt == 0 && r.Docker != nil {
+					// Fallback to container CLI exec if TCP port is unreachable.
+					return r.browseExec(ctx, q, env)
+				}
+				return nil, err
+			}
+		}
+		out, err := runPostgresBrowseOnConn(ctx, conn, sqlText)
+		if err == nil {
+			r.putPGReadConn(key, conn, wire)
+			return out, nil
+		}
+		closePGConn(conn)
+		if !reused || ctx.Err() != nil {
+			return nil, err
+		}
+		// Retry once on a fresh connection when a pooled idle connection dropped.
+	}
+	return nil, errors.New("postgres browse failed")
+}
+
+func runPostgresBrowseOnConn(ctx context.Context, conn *pgconn.PgConn, sqlText string) (*Result, error) {
+	if _, err := conn.ExecParams(ctx, "BEGIN READ ONLY", nil, nil, nil, nil).Close(); err != nil {
+		return nil, err
+	}
+	rows := conn.ExecParams(ctx, sqlText, nil, nil, nil, nil)
+	out := &Result{Columns: []string{}, Rows: [][]string{}}
+	for _, f := range rows.FieldDescriptions() {
+		out.Columns = append(out.Columns, f.Name)
+	}
+	approxBytes := 64
+	for _, col := range out.Columns {
+		approxBytes += len(col) + 4
+	}
+	for rows.NextRow() {
+		vals := rows.Values()
+		row := make([]string, len(vals))
+		for i, v := range vals {
+			if v != nil {
+				row[i] = string(v)
+				approxBytes += len(v) + 4
+			} else {
+				approxBytes += 4
+			}
+		}
+		if approxBytes > maxOutput {
+			return nil, errResultTooLarge
+		}
+		out.Rows = append(out.Rows, row)
+	}
+	if _, err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecParams(ctx, "ROLLBACK", nil, nil, nil, nil).Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *Runner) browseMySQLNative(ctx context.Context, q *agentpb.DatabaseBrowse, addr string, env map[string]string) (*Result, error) {
+	db, key, err := r.getMySQLReadPool(addr, env)
+	if err != nil {
+		return r.browseExec(ctx, q, env)
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		r.evictMySQLReadPool(key, db)
+		if r.Docker != nil && ctx.Err() == nil {
+			return r.browseExec(ctx, q, env)
+		}
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, mysqlBrowseSQL(q))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, err
+	}
+	out := &Result{Columns: cols, Rows: [][]string{}}
+	approxBytes := 64
+	for _, col := range cols {
+		approxBytes += len(col) + 4
+	}
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := make([]string, len(cols))
+		for i, v := range vals {
+			switch x := v.(type) {
+			case nil:
+				row[i] = "NULL"
+			case []byte:
+				if mysqlBinaryType(types[i].DatabaseTypeName()) {
+					row[i] = "0x" + hex.EncodeToString(x)
+				} else {
+					row[i] = string(x)
+				}
+			case time.Time:
+				row[i] = x.Format(time.RFC3339Nano)
+			default:
+				row[i] = fmt.Sprint(x)
+			}
+			approxBytes += len(row[i]) + 4
+		}
+		if approxBytes > maxOutput {
+			return nil, errResultTooLarge
+		}
+		out.Rows = append(out.Rows, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Scope is the instance a panel command names; the container must carry all of it as labels.
@@ -171,11 +625,11 @@ func plan(q *agentpb.DatabaseBrowse, env map[string]string) ([]string, []string,
 		encoded, _ := json.Marshal(table)
 		script := `const c=new Mongo("mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=3000&connectTimeoutMS=3000&socketTimeoutMS=6000");const a=c.getDB("admin");a.auth(process.env.MONGO_INITDB_ROOT_USERNAME,process.env.MONGO_INITDB_ROOT_PASSWORD);const d=c.getDB("app");let n=0;print("[");function emit(x){const s=EJSON.stringify(x);if(n)print(",");print(s);n++;}`
 		if table == "" {
-			script += `let res=d.runCommand({listCollections:1,filter:{type:"collection"},nameOnly:true,cursor:{batchSize:1},maxTimeMS:5000});let skipped=0;while(res.ok&&res.cursor){for(const x of res.cursor.firstBatch||res.cursor.nextBatch||[]){if(skipped++>=` + off + `&&n<51)emit({name:x.name});}if(n>=51||res.cursor.id.isZero())break;res=d.runCommand({getMore:res.cursor.id,collection:"$cmd.listCollections",batchSize:1,maxTimeMS:5000});}if(!res.ok)throw new Error("list collections failed");if(res.cursor&&!res.cursor.id.isZero())d.runCommand({killCursors:"$cmd.listCollections",cursors:[res.cursor.id]});`
+			script += `let res=d.runCommand({listCollections:1,filter:{type:"collection"},nameOnly:true,cursor:{batchSize:51},maxTimeMS:5000});let skipped=0;while(res.ok&&res.cursor){for(const x of res.cursor.firstBatch||res.cursor.nextBatch||[]){if(skipped++>=` + off + `&&n<51)emit({name:x.name});}if(n>=51||res.cursor.id.isZero())break;res=d.runCommand({getMore:res.cursor.id,collection:"$cmd.listCollections",batchSize:51,maxTimeMS:5000});}if(!res.ok)throw new Error("list collections failed");if(res.cursor&&!res.cursor.id.isZero())d.runCommand({killCursors:"$cmd.listCollections",cursors:[res.cursor.id]});`
 		} else {
 			// Size the document on the server before transferring it. A legal 16 MiB
 			// document must not be materialized 51 times inside the database's mongosh.
-			script += `const cur=d.getCollection(` + string(encoded) + `).aggregate([{$skip:` + off + `},{$limit:51},{$replaceWith:{$cond:[{$lte:[{$bsonSize:"$$ROOT"},4096]},"$$ROOT",{preview:"Document exceeds 4 KiB; use a database client to read it"}]}}],{batchSize:1,maxTimeMS:5000,allowDiskUse:false});try{while(cur.hasNext())emit(cur.next());}finally{cur.close();}`
+			script += `const cur=d.getCollection(` + string(encoded) + `).aggregate([{$skip:` + off + `},{$limit:51},{$replaceWith:{$cond:[{$lte:[{$bsonSize:"$$ROOT"},4096]},"$$ROOT",{preview:"Document exceeds 4 KiB; use a database client to read it"}]}}],{batchSize:51,maxTimeMS:5000,allowDiskUse:false});try{while(cur.hasNext())emit(cur.next());}finally{cur.close();}`
 		}
 		script += `print("]");`
 		return []string{"mongosh", "--quiet", "--nodb", "--eval", script}, nil, nil

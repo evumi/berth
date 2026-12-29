@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // ParamIn is where a parameter goes in the request.
@@ -62,6 +63,10 @@ type Command struct {
 	// Destructive commands may remove or overwrite state; Idempotent ones can be repeated
 	// with the same effect. Both become MCP tool hints (see safety.go).
 	Destructive, Idempotent bool
+
+	toolParams   []Param
+	searchTokens []string
+	useLower     string
 
 	spec *spec
 }
@@ -137,12 +142,17 @@ func init() {
 }
 
 func newCommand(s *spec) Command {
+	s.cachedPlaceholders = scanPlaceholders(s.path)
+	if s.cachedPlaceholders == nil {
+		s.cachedPlaceholders = []string{}
+	}
 	c := Command{
 		Name: s.name, Use: s.use, Method: s.method, Path: s.path, Scope: s.scope,
 		Group: strings.SplitN(s.name, " ", 2)[0], Out: s.out, Aliases: s.aliases,
 		HighRisk: highRiskScopes[s.scope], ReadOnly: s.method == "GET", Wait: s.wait, spec: s,
 		Secret: secretAnswers[s.name], SecretInput: secretInputs[s.name], Redact: oneTimeCredentials[s.name],
 		Destructive: isDestructive(s), Idempotent: s.method != "POST" && s.name != "static patch",
+		useLower: strings.ToLower(s.use),
 	}
 	envDefault := func(name string, k Kind) string {
 		if k != KindString {
@@ -150,7 +160,7 @@ func newCommand(s *spec) Command {
 		}
 		return envDefaults[name]
 	}
-	for _, p := range s.placeholders() {
+	for _, p := range s.cachedPlaceholders {
 		u := flagUsage[p]
 		if u == "" {
 			u = strings.ReplaceAll(p, "_", " ")
@@ -168,7 +178,72 @@ func newCommand(s *spec) Command {
 		c.Params = append(c.Params, Param{Name: DataFileFlag, In: InData, Kind: KindJSON, File: true, CLIOnly: false,
 			Usage: "Read a JSON request body from a file (or - for stdin); body flags are merged on top"})
 	}
+	c.toolParams = computeToolParams(c)
+	c.searchTokens = computeSearchTokens(c.Name, c.Aliases)
 	return c
+}
+
+func computeToolParams(c Command) []Param {
+	var out []Param
+	seen := make(map[string]bool, len(c.Params))
+	for _, p := range c.Params {
+		if p.CLIOnly {
+			continue
+		}
+		if p.In == InData {
+			p.Name, p.File = DataParam, false
+			if c.RawBody() {
+				p.Usage = "The JSON request body"
+			} else {
+				p.Usage = "JSON object request body; other parameters are merged on top"
+			}
+		}
+		if seen[p.Name] {
+			continue
+		}
+		seen[p.Name] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func computeSearchTokens(name string, aliases []string) []string {
+	var out []string
+	out = appendLowerWords(out, name)
+	for _, a := range aliases {
+		out = appendLowerWords(out, a)
+	}
+	return out
+}
+
+// appendLowerWords appends lowercase ASCII [a-z0-9]+ runs from s to dst.
+func appendLowerWords(dst []string, s string) []string {
+	i := 0
+	for i < len(s) {
+		for i < len(s) && !isWordASCII(s[i]) {
+			i++
+		}
+		start := i
+		hasUpper := false
+		for i < len(s) && isWordASCII(s[i]) {
+			if s[i] >= 'A' && s[i] <= 'Z' {
+				hasUpper = true
+			}
+			i++
+		}
+		if i > start {
+			if hasUpper {
+				dst = append(dst, strings.ToLower(s[start:i]))
+			} else {
+				dst = append(dst, s[start:i])
+			}
+		}
+	}
+	return dst
+}
+
+func isWordASCII(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // All returns every command in table order.
@@ -192,28 +267,17 @@ func (c Command) RawBody() bool { return c.spec.rawBody && !c.spec.dataFile }
 // values (--value-file to value, --data-file to data) and a name shared by a path ID and a
 // query parameter appears once.
 func (c Command) ToolParams() []Param {
-	var out []Param
-	seen := map[string]bool{}
-	for _, p := range c.Params {
-		if p.CLIOnly {
-			continue
-		}
-		if p.In == InData {
-			p.Name, p.File = DataParam, false
-			if c.RawBody() {
-				p.Usage = "The JSON request body"
-			} else {
-				p.Usage = "JSON object request body; other parameters are merged on top"
-			}
-		}
-		if seen[p.Name] {
-			continue
-		}
-		seen[p.Name] = true
-		out = append(out, p)
+	if c.toolParams != nil {
+		return c.toolParams
 	}
-	return out
+	return computeToolParams(c)
 }
+
+// SearchTokens returns the precomputed normalized [a-z0-9]+ tokens from the command name and aliases.
+func (c Command) SearchTokens() []string { return c.searchTokens }
+
+// UseLower returns the precomputed lowercased command description.
+func (c Command) UseLower() string { return c.useLower }
 
 // Group is a command group with its description.
 type Group struct {
@@ -235,57 +299,137 @@ func Groups() []Group {
 	return out
 }
 
+type routeNode struct {
+	literals map[string]*routeNode
+	param    *routeNode
+	cmdIdx   int
+	tailIdx  int
+}
+
+func newRouteNode() *routeNode {
+	return &routeNode{cmdIdx: -1, tailIdx: -1}
+}
+
+var (
+	routeTrieOnce sync.Once
+	routeTries    map[string]*routeNode
+)
+
+func buildRouteTrie() {
+	tries := make(map[string]*routeNode, 6)
+	insert := func(method, path string, cmdIdx int, hasTail bool, overwrite bool) {
+		root := tries[method]
+		if root == nil {
+			root = newRouteNode()
+			tries[method] = root
+		}
+		cur := root
+		rest := strings.TrimPrefix(strings.TrimSuffix(path, "/"), "/")
+		for {
+			var seg string
+			idx := strings.IndexByte(rest, '/')
+			if idx >= 0 {
+				seg = rest[:idx]
+				rest = rest[idx+1:]
+			} else {
+				seg = rest
+			}
+			if strings.HasPrefix(seg, "{") {
+				if cur.param == nil {
+					cur.param = newRouteNode()
+				}
+				cur = cur.param
+			} else {
+				if cur.literals == nil {
+					cur.literals = map[string]*routeNode{}
+				}
+				next := cur.literals[seg]
+				if next == nil {
+					next = newRouteNode()
+					cur.literals[seg] = next
+				}
+				cur = next
+			}
+			if idx < 0 {
+				break
+			}
+		}
+		if overwrite || cur.cmdIdx < 0 {
+			cur.cmdIdx = cmdIdx
+		}
+		if hasTail && (overwrite || cur.tailIdx < 0) {
+			cur.tailIdx = cmdIdx
+		}
+	}
+	for i, c := range commands {
+		insert(c.Method, c.Path, i, c.spec.tail != "", false)
+	}
+	// Both sandbox publication routes need the same high-risk checks, even
+	// on raw requests from a local client that can reach uncatalogued paths.
+	if idx, ok := byName["sandbox publish-static"]; ok {
+		insert("POST", "/orgs/{org}/projects/{project}/sandboxes/{sandbox}/publish-static", idx, false, true)
+	}
+	routeTries = tries
+}
+
+func matchRouteTrie(n *routeNode, rest string, score int, bestIdx, bestScore *int) {
+	var seg, tail string
+	hasMore := false
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		seg = rest[:idx]
+		tail = rest[idx+1:]
+		hasMore = true
+	} else {
+		seg = rest
+	}
+	if child := n.literals[seg]; child != nil {
+		nextScore := score + 1
+		if !hasMore {
+			if child.cmdIdx >= 0 && (nextScore > *bestScore || (nextScore == *bestScore && child.cmdIdx < *bestIdx)) {
+				*bestIdx = child.cmdIdx
+				*bestScore = nextScore
+			}
+		} else {
+			if child.tailIdx >= 0 && (nextScore > *bestScore || (nextScore == *bestScore && child.tailIdx < *bestIdx)) {
+				*bestIdx = child.tailIdx
+				*bestScore = nextScore
+			}
+			matchRouteTrie(child, tail, nextScore, bestIdx, bestScore)
+		}
+	}
+	if seg != "" && n.param != nil {
+		child := n.param
+		if !hasMore {
+			if child.cmdIdx >= 0 && (score > *bestScore || (score == *bestScore && child.cmdIdx < *bestIdx)) {
+				*bestIdx = child.cmdIdx
+				*bestScore = score
+			}
+		} else {
+			if child.tailIdx >= 0 && (score > *bestScore || (score == *bestScore && child.tailIdx < *bestIdx)) {
+				*bestIdx = child.tailIdx
+				*bestScore = score
+			}
+			matchRouteTrie(child, tail, score, bestIdx, bestScore)
+		}
+	}
+}
+
 // MatchRoute finds the command for a concrete /api/v1-relative path (escaped as sent, query
 // ignored). A literal segment beats a placeholder, so /nodes/resources is not /nodes/{node}.
 func MatchRoute(method, path string) (Command, bool) {
+	routeTrieOnce.Do(buildRouteTrie)
+	root := routeTries[method]
+	if root == nil {
+		return Command{}, false
+	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
-	got := routeSegments(path)
-	// Both sandbox publication routes need the same high-risk checks, even
-	// on raw requests from a local client that can reach uncatalogued paths.
-	if method == "POST" && len(got) == 7 && got[0] == "orgs" && got[1] != "" && got[2] == "projects" &&
-		got[3] != "" && got[4] == "sandboxes" && got[5] != "" && got[6] == "publish-static" {
-		return Lookup("sandbox publish-static")
-	}
-	best, bestScore := -1, -1
-	for i, c := range commands {
-		if c.Method != method {
-			continue
-		}
-		want := routeSegments(c.Path)
-		// The static file endpoint consumes a validated relative path (chi wildcard).
-		if len(got) < len(want) || len(got) > len(want) && c.spec.tail == "" {
-			continue
-		}
-		score := 0
-		ok := true
-		for j, w := range want {
-			if strings.HasPrefix(w, "{") {
-				if got[j] == "" {
-					ok = false
-					break
-				}
-				continue
-			}
-			if w != got[j] {
-				ok = false
-				break
-			}
-			score++
-		}
-		if ok && score > bestScore {
-			best, bestScore = i, score
-		}
-	}
-	if best < 0 {
+	path = strings.TrimPrefix(strings.TrimSuffix(path, "/"), "/")
+	bestIdx, bestScore := -1, -1
+	matchRouteTrie(root, path, 0, &bestIdx, &bestScore)
+	if bestIdx < 0 {
 		return Command{}, false
 	}
-	return commands[best], true
-}
-
-// routeSegments splits a path; a trailing slash does not count (chi mounts "/x/" and "/x").
-func routeSegments(p string) []string {
-	p = strings.TrimSuffix(p, "/")
-	return strings.Split(strings.TrimPrefix(p, "/"), "/")
+	return commands[bestIdx], true
 }

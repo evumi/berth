@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -46,20 +47,38 @@ type querier interface {
 
 // DB is the SQLite store. It is safe for concurrent use.
 type DB struct {
-	db   *sqlConn
-	q    querier
-	inTx bool
-	pg   bool // PostgreSQL instead of SQLite
-	spN  int  // savepoint counter within this transaction
+	db     *sqlConn
+	readDB *sqlConn
+	q      querier
+	inTx   bool
+	pg     bool   // PostgreSQL instead of SQLite
+	path   string // SQLite database file; empty for in-memory databases and PostgreSQL
+	spN    int    // savepoint counter within this transaction
 }
 
 var _ store.Store = (*DB)(nil)
 
 // Connection pool bounds (see Open).
 const (
-	maxConns     = 8
 	connIdleTime = 5 * time.Minute
 )
+
+// readMaxConns is capped: each reader holds its own page cache, and a host with many cores does
+// not need one per core.
+func readMaxConns() int {
+	return min(max(4, runtime.NumCPU()), 8)
+}
+
+// isMemorySQLitePath reports whether path opens a per-connection in-memory or temporary SQLite
+// database (`""`, `":memory:"`, or `mode=memory`). Such databases cannot share state across
+// separate sql.DB pools without shared-cache lock hazards, so they stay on a single pool.
+func isMemorySQLitePath(path string) bool {
+	if path == "" || path == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(path)
+	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
+}
 
 // uriPath escapes the characters a SQLite URI filename reads as syntax: a '#' or '?' in a
 // directory name otherwise cuts the path short and opens another file.
@@ -68,39 +87,70 @@ func uriPath(p string) string {
 }
 
 // Open opens (creating if needed) the database at path and applies pending migrations.
+// File-backed SQLite databases split into a dedicated single-connection writer pool and a
+// concurrent query_only reader pool so reads never queue behind writer transactions.
 func Open(path string) (*DB, error) {
-	v := url.Values{}
-	v.Add("_pragma", "busy_timeout(10000)")
-	v.Add("_pragma", "journal_mode(WAL)")
-	v.Add("_pragma", "foreign_keys(1)")
+	wv := url.Values{}
+	wv.Add("_pragma", "busy_timeout(10000)")
+	wv.Add("_pragma", "journal_mode(WAL)")
+	wv.Add("_pragma", "foreign_keys(1)")
 	// A committed task transition must survive an OS crash before we discard agent evidence.
-	v.Add("_pragma", "synchronous(FULL)")
-	// Keep 32 MiB of page cache and in-memory temp tables per connection instead of SQLite's 2 MiB default.
-	v.Add("_pragma", "cache_size(-32000)")
-	v.Add("_pragma", "temp_store(MEMORY)")
+	wv.Add("_pragma", "synchronous(FULL)")
+	wv.Add("_pragma", "cache_size(-32000)")
+	wv.Add("_pragma", "temp_store(MEMORY)")
 	// IMMEDIATE avoids SQLITE_BUSY on read->write lock upgrades, which busy_timeout cannot fix.
-	v.Add("_txlock", "immediate")
-	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
+	wv.Add("_txlock", "immediate")
+	wdb, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+wv.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	db.SetMaxOpenConns(maxConns)
-	// database/sql keeps 2 idle connections by default: every burst of more concurrent queries
-	// (background loops waking together) closed the extra ones, and the next burst reopened
-	// them, re-reading the whole schema each time (most of an idle panel's CPU). Keep them, but
-	// close one unused for connIdleTime so a quiet panel holds only what it still uses.
-	db.SetMaxIdleConns(maxConns)
-	db.SetConnMaxIdleTime(connIdleTime)
-	conn := &sqlConn{DB: db}
-	d := &DB{db: conn, q: conn}
+	wdb.SetMaxOpenConns(1)
+	wdb.SetMaxIdleConns(1)
+	wdb.SetConnMaxIdleTime(connIdleTime)
+
+	writeConn := &sqlConn{DB: wdb, single: true}
+	d := &DB{db: writeConn, q: writeConn}
 	if err := d.migrate(context.Background()); err != nil {
-		db.Close()
+		_ = wdb.Close()
 		return nil, err
+	}
+
+	if !isMemorySQLitePath(path) {
+		rv := url.Values{}
+		rv.Add("_pragma", "busy_timeout(10000)")
+		rv.Add("_pragma", "journal_mode(WAL)")
+		rv.Add("_pragma", "query_only(1)")
+		rv.Add("_pragma", "cache_size(-8000)")
+		rv.Add("_pragma", "temp_store(MEMORY)")
+		rdb, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+rv.Encode())
+		if err != nil {
+			_ = wdb.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		rmax := readMaxConns()
+		rdb.SetMaxOpenConns(rmax)
+		// database/sql keeps 2 idle connections by default: every burst of more concurrent queries
+		// (background loops waking together) closed the extra ones, and the next burst reopened
+		// them, re-reading the whole schema each time (most of an idle panel's CPU). Keep them, but
+		// close one unused for connIdleTime so a quiet panel holds only what it still uses.
+		rdb.SetMaxIdleConns(rmax)
+		rdb.SetConnMaxIdleTime(connIdleTime)
+		readConn := &sqlConn{DB: rdb}
+		d.path = path
+		d.readDB = readConn
+		d.q = &splitConn{write: writeConn, read: readConn}
 	}
 	return d, nil
 }
 
-func (d *DB) Close() error { return d.db.Close() }
+func (d *DB) Close() error {
+	var rerr error
+	if d.readDB != nil && d.readDB != d.db {
+		rerr = d.readDB.Close()
+	}
+	werr := d.db.Close()
+	return errors.Join(rerr, werr)
+}
 
 func (d *DB) Org(orgID string) store.OrgStore { return &orgStore{d: d, org: orgID} }
 
@@ -123,7 +173,15 @@ func (d *DB) atomicKey(ctx context.Context, lockKey int64, fn func(*DB) error) e
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
-	t := &DB{db: d.db, q: tx, inTx: true, pg: d.pg}
+	// A panic in fn must not keep the only writer connection. After Commit this does nothing.
+	defer func() { _ = tx.Rollback() }()
+	if d.db.single {
+		id := goroutineID()
+		d.db.txOwner.Store(id)
+		// The next transaction may already own the connection once this one has committed.
+		defer d.db.txOwner.CompareAndSwap(id, 0)
+	}
+	t := &DB{db: d.db, readDB: d.readDB, q: tx, inTx: true, pg: d.pg, path: d.path}
 	if d.pg {
 		// SQLite's IMMEDIATE transactions run one writer at a time, and the store's
 		// read-then-write sequences rely on it. Mirror that on PostgreSQL with a two-level

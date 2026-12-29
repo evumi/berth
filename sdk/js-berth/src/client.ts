@@ -119,6 +119,10 @@ export interface ClientOptions {
   token?: string;
   /** Per request. Default 10000. */
   timeoutMs?: number;
+  /** Max retries for idempotent GET/PUT/DELETE on 429/502/503/504. Default 3. */
+  maxRetries?: number;
+  /** Base retry delay in ms. Default 150. */
+  retryBaseMs?: number;
   /** Custom fetch. Default: globalThis.fetch. */
   fetch?: FetchLike;
 }
@@ -159,45 +163,96 @@ function sendResult(r: Record<string, unknown>): SendResult {
   return out;
 }
 
+const IDEMPOTENT_METHODS = new Set(['GET', 'PUT', 'DELETE']);
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+function computeRetryDelayMs(attempt: number, baseMs: number, retryAfter: string | null): number {
+  if (retryAfter) {
+    const secs = Number(retryAfter.trim());
+    if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 5000);
+  }
+  const delay = Math.min(baseMs * (1 << Math.min(attempt, 4)), 5000);
+  return Math.max(1, Math.round(delay * (0.5 + Math.random() * 0.5)));
+}
+
+// Not unref'd: the caller awaits this wait, and with nothing else pending Node would exit
+// in the middle of the request.
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => void setTimeout(resolve, ms));
+}
+
+function normalizeConfigBase(url: string): string {
+  return url.replace(/\/+$/, '').replace(/\/v1$/, '') + '/v1';
+}
+
 /** A client for queues and alarms. URL and token default to the environment, read lazily. */
 export function createClient(opts: ClientOptions = {}): Client {
   const timeoutMs = opts.timeoutMs ?? 10_000;
+  const maxRetries = Math.max(0, opts.maxRetries ?? 3);
+  const retryBaseMs = Math.max(1, opts.retryBaseMs ?? 150);
+  const fixedBase = opts.url ? normalizeConfigBase(opts.url) : undefined;
+  let cachedRawUrl: string | undefined;
+  let cachedNormBase: string | undefined;
 
   async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const url = opts.url ?? env('BERTH_CONFIG_URL');
+    let base = fixedBase;
+    if (!base) {
+      const url = env('BERTH_CONFIG_URL');
+      if (!url) throw new BerthError('missing_env', 'BERTH_CONFIG_URL and BERTH_CONFIG_TOKEN are not set');
+      if (url !== cachedRawUrl) {
+        cachedRawUrl = url;
+        cachedNormBase = normalizeConfigBase(url);
+      }
+      base = cachedNormBase!;
+    }
     const token = opts.token ?? env('BERTH_CONFIG_TOKEN');
-    if (!url || !token) throw new BerthError('missing_env', 'BERTH_CONFIG_URL and BERTH_CONFIG_TOKEN are not set');
-    const base = url.replace(/\/+$/, '').replace(/\/v1$/, '') + '/v1';
+    if (!token) throw new BerthError('missing_env', 'BERTH_CONFIG_URL and BERTH_CONFIG_TOKEN are not set');
     const f: FetchLike | undefined = opts.fetch ?? (globalThis.fetch as FetchLike | undefined);
     if (!f) throw new BerthError('network', 'no fetch available: pass one in createClient({ fetch })');
     const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json' };
-    if (body !== undefined) headers['content-type'] = 'application/json';
+    const encodedBody = body === undefined ? undefined : JSON.stringify(body);
+    if (encodedBody !== undefined) headers['content-type'] = 'application/json';
 
-    const ctrl = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => ((timedOut = true), ctrl.abort()), timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
-    let status: number;
-    let text: string;
-    let retryAfter: string | null;
-    try {
-      const res = await f(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: ctrl.signal });
-      status = res.status;
-      retryAfter = res.headers.get('retry-after');
-      text = await res.text();
-    } catch (e) {
-      if (timedOut) throw new BerthError('timeout', `request timed out after ${timeoutMs} ms`);
-      throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
-    } finally {
-      clearTimeout(timer);
+    const canRetry = IDEMPOTENT_METHODS.has(method);
+    const maxAttempts = 1 + (canRetry ? maxRetries : 0);
+    let maybeDone = false; // an earlier attempt may have gone through, only its answer was lost
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ctrl = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => ((timedOut = true), ctrl.abort()), timeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+      let status: number;
+      let text: string;
+      let retryAfter: string | null;
+      try {
+        const res = await f(base + path, { method, headers, body: encodedBody, signal: ctrl.signal });
+        status = res.status;
+        retryAfter = res.headers.get('retry-after');
+        text = await res.text();
+      } catch (e) {
+        if (timedOut) throw new BerthError('timeout', `request timed out after ${timeoutMs} ms`);
+        throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (method === 'DELETE' && maybeDone && status === 404) return undefined as T;
+      if (status < 200 || status > 299) {
+        if (canRetry && RETRYABLE_STATUSES.has(status) && attempt + 1 < maxAttempts) {
+          maybeDone ||= status !== 429;
+          await sleepMs(computeRetryDelayMs(attempt, retryBaseMs, retryAfter));
+          continue;
+        }
+        throw responseError(status, text, retryAfter);
+      }
+      if (status === 204 || text === '') return undefined as T;
+      try {
+        return JSON.parse(text) as T;
+      } catch (e) {
+        throw new BerthError('invalid_response', 'response is not JSON', { status, cause: e });
+      }
     }
-    if (status < 200 || status > 299) throw responseError(status, text, retryAfter);
-    if (status === 204 || text === '') return undefined as T;
-    try {
-      return JSON.parse(text) as T;
-    } catch (e) {
-      throw new BerthError('invalid_response', 'response is not JSON', { status, cause: e });
-    }
+    throw new BerthError('network', 'request failed');
   }
 
   function queue(name: string): Queue {
@@ -284,7 +339,7 @@ export function createClient(opts: ClientOptions = {}): Client {
   return { queue, alarm };
 }
 
-const defaultClient = createClient();
+const defaultClient = /*#__PURE__*/ createClient();
 
 /** A queue of this environment, using BERTH_CONFIG_URL / BERTH_CONFIG_TOKEN (read at each request). */
 export const queue = (name: string): Queue => defaultClient.queue(name);

@@ -29,6 +29,7 @@ import (
 	"github.com/moby/buildkit/util/progress/progressui"
 	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/client"
+	"github.com/railwayapp/railpack/core/plan"
 	"github.com/tonistiigi/fsutil"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -65,7 +66,8 @@ type Config struct {
 	BuildkitMemoryBytes int64
 	BuildkitNanoCPUs    int64
 	BuildkitPidsLimit   int64
-	// BuildConcurrency caps builds across all orgs on this agent. 0 defaults to 1; max 64.
+	// BuildConcurrency caps BuildKit solve concurrency across all orgs on this agent.
+	// 0 defaults to 1; max 64.
 	BuildConcurrency int
 
 	// NetworkHook runs after a buildkitd network is created or found, before the daemon starts:
@@ -153,6 +155,8 @@ type Builder struct {
 	log     *slog.Logger
 	daemons *daemons
 	slots   chan struct{}
+	// sources bounds the builds that hold a checkout but no build slot yet.
+	sources chan struct{}
 	hashKey []byte // see secretsHash
 }
 
@@ -206,7 +210,8 @@ func New(cfg Config) (*Builder, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger, slots: make(chan struct{}, cfg.BuildConcurrency)}
+	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger, slots: make(chan struct{}, cfg.BuildConcurrency),
+		sources: make(chan struct{}, cfg.BuildConcurrency+1)}
 	if b.docker == nil {
 		c, err := cfg.Engine.NewClient()
 		if err != nil {
@@ -332,11 +337,12 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	if err != nil {
 		return nil, err
 	}
-	releaseSlot, err := b.acquireBuildSlot(ctx, out)
+	// Held until the build slot is taken, so queued builds cannot pile up checkouts and planners.
+	releaseSource, err := b.acquireSourceSlot(ctx, out)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseSlot()
+	defer releaseSource()
 	co, cleanup, err := b.prepareSource(ctx, req, worker, out)
 	if err != nil {
 		return nil, err
@@ -361,7 +367,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	}
 
 	if req.GetStaticSite() {
-		return b.buildStatic(ctx, req, co, pf, out)
+		return b.buildStatic(ctx, req, co, pf, releaseSource, out)
 	}
 
 	var sel selection
@@ -405,6 +411,10 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		}
 	}
 
+	var (
+		rpPlan *plan.BuildPlan
+		rpEnv  map[string]string
+	)
 	switch sel.Kind {
 	case KindDockerfile, KindWorker:
 		dfFS, err := fsutil.NewFS(sel.DockerfileDir)
@@ -416,33 +426,19 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		solve.FrontendAttrs["filename"] = sel.DockerfileName
 		applyDockerfileBuildArgs(solve.FrontendAttrs, req, secrets, b.orgHashKey(req.GetOrgId()))
 	case KindRailpack:
-		planDir, err := os.MkdirTemp(b.cfg.TempDir, "berth-plan-")
-		if err != nil {
-			return nil, fmt.Errorf("build: plan dir: %w", err)
-		}
-		defer os.RemoveAll(planDir)
 		// Railpack reads its configuration (RAILPACK_*) and the app's build-time variables from
-		// one environment; it lists their names in the plan and the frontend mounts each from
+		// one environment; it lists their names in the plan and the LLB mounts each from
 		// the session as a secret, so non-secret build env travels the same way.
-		env := map[string]string{}
-		maps.Copy(env, req.GetBuildEnv())
-		maps.Copy(env, req.GetBuildSecrets())
-		if err := planRailpack(ctx, co.Dir, planDir, env, out); err != nil {
+		rpEnv = map[string]string{}
+		maps.Copy(rpEnv, req.GetBuildEnv())
+		maps.Copy(rpEnv, req.GetBuildSecrets())
+		rpPlan, err = planRailpackPlan(ctx, co.Dir, rpEnv, out)
+		if err != nil {
 			return nil, err
 		}
-		for k, v := range env {
+		for k, v := range rpEnv {
 			secrets[k] = []byte(v)
 		}
-		planFS, err := fsutil.NewFS(planDir)
-		if err != nil {
-			return nil, fmt.Errorf("build: plan dir: %w", err)
-		}
-		solve.LocalMounts["dockerfile"] = planFS
-		solve.Frontend = "gateway.v0"
-		solve.FrontendAttrs["source"] = b.cfg.RailpackFrontend
-		solve.FrontendAttrs["filename"] = railpackPlanFile
-		solve.FrontendAttrs["build-arg:cache-key"] = railpackCacheKey(req.GetOrgId(), req.GetProjectId(), previewEnv(req))
-		solve.FrontendAttrs["build-arg:secrets-hash"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
 	}
 
 	solve.Session = []session.Attachable{
@@ -452,11 +448,20 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		}),
 	}
 
+	// Acquire the node's CPU build slot only for the BuildKit solve/export phase so
+	// network-bound git clones and planning do not stall queued builds.
+	releaseSlot, err := b.acquireBuildSlot(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSlot()
+	releaseSource()
+
 	var bk *bkclient.Client
 	var release func()
 	err = runStage(ctx, out, "preparing BuildKit", func() error {
 		var err error
-		bk, release, err = b.daemons.acquire(ctx, pool{org: req.GetOrgId(), preview: req.GetPreview()}, out)
+		bk, release, err = b.daemons.acquireWithCA(ctx, pool{org: req.GetOrgId(), preview: req.GetPreview()}, pushRegistryCA(req.GetPush()), out)
 		return err
 	})
 	if err != nil {
@@ -494,21 +499,48 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 			return err
 		}
 		eg, egCtx := errgroup.WithContext(ctx)
-		// The frontend runs nested in a gateway build so the image config can be stamped with the
-		// org (the Railpack frontend has no label option, and a Dockerfile LABEL must not be able
-		// to claim another org).
+		// The frontend (or in-process Railpack LLB) runs nested in a gateway build so the image
+		// config can be stamped with the org (a Dockerfile LABEL must not claim another org).
+		cacheImports := gatewayCacheImports(solve.CacheImports)
 		inner := gateway.SolveRequest{
 			Frontend:     solve.Frontend,
 			FrontendOpt:  solve.FrontendAttrs,
-			CacheImports: gatewayCacheImports(solve.CacheImports),
+			CacheImports: cacheImports,
 		}
+		_, noCache := solve.FrontendAttrs["no-cache"]
 		solve.Frontend, solve.FrontendAttrs = "", nil
 		stamp := map[string]string{LabelImageOrg: req.GetOrgId()}
 		eg.Go(func() error {
 			_, err := bk.Build(egCtx, solve, "berth", func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
-				res, err := c.Solve(ctx, inner)
-				if err != nil {
-					return nil, err
+				var (
+					res *gateway.Result
+					err error
+				)
+				if rpPlan != nil {
+					pbDef, imgBytes, lerr := buildRailpackLLB(ctx, rpPlan, railpackLLBOpts{
+						Platform:  req.GetPlatform(),
+						OrgKey:    b.orgHashKey(req.GetOrgId()),
+						Env:       rpEnv,
+						CacheKey:  railpackCacheKey(req.GetOrgId(), req.GetProjectId(), previewEnv(req)),
+						SessionID: c.BuildOpts().SessionID,
+						NoCache:   noCache,
+					})
+					if lerr != nil {
+						return nil, lerr
+					}
+					res, err = c.Solve(ctx, gateway.SolveRequest{
+						Definition:   pbDef,
+						CacheImports: cacheImports,
+					})
+					if err != nil {
+						return nil, err
+					}
+					res.AddMeta(exptypes.ExporterImageConfigKey, imgBytes)
+				} else {
+					res, err = c.Solve(ctx, inner)
+					if err != nil {
+						return nil, err
+					}
 				}
 				if err := labelImageConfig(res, stamp); err != nil {
 					return nil, err
@@ -616,6 +648,13 @@ func registryAuth(push *agentpb.RegistryAuth) authprovider.AuthConfigProvider {
 			ServerAddress: push.GetServer(),
 		}, nil
 	}
+}
+
+func pushRegistryCA(push *agentpb.RegistryAuth) *registryCA {
+	if push == nil || strings.TrimSpace(push.GetServer()) == "" || strings.TrimSpace(push.GetCaPem()) == "" {
+		return nil
+	}
+	return &registryCA{server: push.GetServer(), caPEM: []byte(push.GetCaPem())}
 }
 
 func sameRegistry(host, server string) bool {

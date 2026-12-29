@@ -1,6 +1,6 @@
 import { LoadingSkeleton } from './loading'
 import { SkeletonTabs } from './loading-skeleton'
-import { Skeleton } from './ui/feedback'
+import { Skeleton } from './ui/skeleton'
 
 /**
  * Reserve the settings body while keeping the parent title and navigation in place. The shape

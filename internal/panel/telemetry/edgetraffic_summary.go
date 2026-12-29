@@ -220,7 +220,7 @@ func (s *Store) EdgeTrafficSummaries(ctx context.Context, orgID, orgSlug string,
 		start = trendFrom
 	}
 	days := make(map[edgeDayKey]edgeSummaryDay)
-	hot, err := h.getHotDB(ctx, false, now)
+	hot, err := h.getHotReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}

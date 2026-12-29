@@ -20,12 +20,8 @@ import { githubReturnSearch, type GitHubReturnSearch } from '@/lib/github-nav'
 import { QuotaUsage } from '@/components/quota'
 import { StaticStorageSettingsCard } from '@/components/static-storage-settings'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
-import {
-  OrgGeneralSectionNav,
-  currentOrgGeneralSection,
-  isOrgGeneralSection,
-  type OrgGeneralSection,
-} from '@/components/org-settings-nav'
+import { OrgGeneralSectionNav } from '@/components/org-settings-nav'
+import { currentOrgGeneralSection, isOrgGeneralSection, type OrgGeneralSection } from '@/lib/route-sections'
 
 
 /** Set by the panel's GitHub redirects (docs/API.md "GitHub") or general settings section tab. */

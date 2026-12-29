@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,5 +343,103 @@ func TestUnknownRecoveryAndHTTPReplyLossNeverReplay(t *testing.T) {
 	w.m.wg.Wait()
 	if len(f.invokes) != 1 {
 		t.Fatalf("HTTP invocations %d", len(f.invokes))
+	}
+}
+
+// flakyStore fails the write that finishes a run, `fail` times (SQLITE_BUSY, a Postgres failover).
+type flakyStore struct {
+	store.Store
+	fail *atomic.Int32
+	read *atomic.Int32
+}
+type flakyOrg struct {
+	store.OrgStore
+	f flakyStore
+}
+
+func (f flakyStore) Org(id string) store.OrgStore { return flakyOrg{f.Store.Org(id), f} }
+func (o flakyOrg) UpdateCronRun(ctx context.Context, r *store.CronRun, from ...string) error {
+	if r.Finished() && o.f.fail.Add(-1) >= 0 {
+		return errors.New("database is locked (5) (SQLITE_BUSY)")
+	}
+	return o.OrgStore.UpdateCronRun(ctx, r, from...)
+}
+func (o flakyOrg) CronRun(ctx context.Context, id string) (*store.CronRun, error) {
+	if o.f.read.Add(-1) >= 0 {
+		return nil, errors.New("database is locked (5) (SQLITE_BUSY)")
+	}
+	return o.OrgStore.CronRun(ctx, id)
+}
+
+// One failed store call ends the observer of a run early. Dispatch must take the run over
+// again; left unfinished, it would make every later slot of its job skipped.
+func TestTransientStoreErrorDoesNotStopTheJob(t *testing.T) {
+	httpTarget := Target{Kind: "http", Path: "/x", Method: "GET"}
+	for _, tc := range []struct {
+		name                  string
+		target                Target
+		failWrites, failReads int32
+	}{
+		{"command, final write fails", cmdTarget, 1, 0},
+		{"command, observer read fails", cmdTarget, 0, 1},
+		{"http, final write fails", httpTarget, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, f := recoveryWorld(t)
+			f.lostRunReply = tc.failReads > 0
+			fail, read := &atomic.Int32{}, &atomic.Int32{}
+			fail.Store(tc.failWrites)
+			read.Store(tc.failReads)
+			ctx := context.Background()
+			w.clock = time.Date(2026, 10, 26, 9, 59, 40, 0, time.UTC)
+			j := w.job(t, "every-minute", "* * * * *", tc.target)
+			w.m.Store = flakyStore{w.st, fail, read}
+			w.clock = time.Date(2026, 10, 26, 10, 0, 1, 0, time.UTC)
+			w.m.Evaluate(ctx, w.clock)
+			w.m.Dispatch(ctx)
+			w.m.wg.Wait()
+			if n := w.runs(t, j.ID); len(n) != 1 || n[0].Finished() {
+				t.Fatalf("setup: the store error did not leave the run unfinished: %+v", n)
+			}
+			for range 3 {
+				w.m.Dispatch(ctx)
+				w.m.wg.Wait()
+				w.clock = w.clock.Add(time.Minute)
+				w.m.Evaluate(ctx, w.clock)
+			}
+			w.m.Dispatch(ctx)
+			w.m.wg.Wait()
+			runs := w.runs(t, j.ID)
+			if len(runs) != 4 {
+				t.Fatalf("runs = %d, want 4", len(runs))
+			}
+			for _, r := range runs {
+				if !r.Finished() || r.Status == store.RunSkipped {
+					t.Errorf("run %s is %s", r.ID, r.Status)
+				}
+			}
+		})
+	}
+}
+
+// Dispatch also sees the runs this panel is still waiting for; those stay with their observer.
+func TestDispatchLeavesObservedRunsAlone(t *testing.T) {
+	w, _ := recoveryWorld(t)
+	j := w.job(t, "cleanup", "@daily", cmdTarget)
+	r := previousRun(t, w, j, "http") // unobserved, it would be closed as result_unknown
+	w.m.init()
+	w.m.mu.Lock()
+	w.m.active[r.ID] = &activeRun{id: r.ID, project: w.project}
+	w.m.mu.Unlock()
+	w.m.Dispatch(context.Background())
+	if got := w.runs(t, j.ID); got[0].Status != store.RunRunning {
+		t.Fatalf("an observed run became %s", got[0].Status)
+	}
+	w.m.mu.Lock()
+	delete(w.m.active, r.ID)
+	w.m.mu.Unlock()
+	w.m.Dispatch(context.Background())
+	if got := w.runs(t, j.ID); got[0].Status != store.RunResultUnknown {
+		t.Fatalf("an unobserved run stayed %s", got[0].Status)
 	}
 }

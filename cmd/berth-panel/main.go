@@ -1544,7 +1544,16 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// "HTTPS only" (panel domain) redirects IP and plain-http access, loopback excepted.
 	// The internal origin exempts only authenticated machine API paths from public redirects.
 	health := &healthz{move: panelmove.Handler(c.dataDir, moveRuntime)}
-	hs := &http.Server{Handler: health, ReadHeaderTimeout: 10 * time.Second}
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	protos.SetUnencryptedHTTP2(true)
+	hs := &http.Server{
+		Handler:           health,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		Protocols:         &protos,
+	}
 	sp := storageproxy.New(storageproxy.Config{
 		Store:        db,
 		Next:         statusPageMgr.HostHandler(internalURLHandler(c.internalURL, pu, scaleToZeroMgr.WakeHandler(prev.WakeHandler(mux))), apiHandler, webUI),

@@ -7,19 +7,21 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -117,11 +119,83 @@ func clearCookie(w http.ResponseWriter, base string, secure bool) {
 	setCookie(w, base, "", -1, secure)
 }
 
+type reqStateKey struct{}
+
+// reqState consolidates per-request edge state into a single pooled struct attached once
+// to the request context, avoiding per-request ReverseProxy, poolTransport, closure, and
+// multiple context.WithValue allocations on the hot proxy path.
+type reqState struct {
+	ipCache    reqClientIPCache
+	timing     upstreamTiming
+	latencyReq latencyRequest
+	wafResp    wafResponseState
+	hasWAFResp bool
+	idRW       identityResponseWriter
+
+	e         *hostEntry
+	v         *visitor
+	rid       string
+	inReq     *http.Request
+	pool      *pool
+	geo       *geoChoice
+	broken    *atomic.Bool
+	inject    bool
+	protected bool
+}
+
+var reqStatePool = sync.Pool{
+	New: func() any { return new(reqState) },
+}
+
+func acquireReqState() *reqState {
+	return reqStatePool.Get().(*reqState)
+}
+
+func releaseReqState(st *reqState) {
+	if st == nil {
+		return
+	}
+	*st = reqState{}
+	reqStatePool.Put(st)
+}
+
+func reqStateOf(r *http.Request) *reqState {
+	if r == nil {
+		return nil
+	}
+	st, _ := r.Context().Value(reqStateKey{}).(*reqState)
+	return st
+}
+
+// ridRandPool pools ChaCha8 PRNGs seeded from crypto/rand for high-throughput non-secret
+// correlation IDs (X-Berth-Request-Id). Security tokens (bind, state, CSRF, PoW, CSP nonces,
+// WAF transactions) ALWAYS stay on crypto/rand directly.
+var ridRandPool = sync.Pool{
+	New: func() any {
+		var seed [32]byte
+		if _, err := rand.Read(seed[:]); err != nil {
+			panic(err)
+		}
+		return randv2.NewChaCha8(seed)
+	},
+}
+
+func fastRequestID() string {
+	rng := ridRandPool.Get().(*randv2.ChaCha8)
+	v := rng.Uint64()
+	ridRandPool.Put(rng)
+	var raw [8]byte
+	binary.LittleEndian.PutUint64(raw[:], v)
+	var enc [11]byte // base64.RawURLEncoding.EncodedLen(8) == 11
+	base64.RawURLEncoding.Encode(enc[:], raw[:])
+	return string(enc[:])
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t := s.tab.Load()
 	host := hostOnly(r.Host)
 	e := t.hosts[host]
-	rid := randomB64(8)
+	rid := fastRequestID()
 	// Set once here: the proxied response copies the app's headers on top of these.
 	h := w.Header()
 	h.Set("Server", errorpage.ServerName)
@@ -140,6 +214,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})
 		return
 	}
+	// Only attach pooled reqState when a downstream stage uses it (proxy, WAF, gate,
+	// attack mode, latency tracking, or artifact proxy). Pure static/redirect hits skip the
+	// r.WithContext + context.WithValue allocations entirely.
+	var st *reqState
+	if e.storage != nil || e.static == nil || e.waf != nil ||
+		e.cfg.GetProtected() || e.attackMode != nil ||
+		(e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "") ||
+		(e.static != nil && len(e.static.proxies) > 0) {
+		st = acquireReqState()
+		defer releaseReqState(st)
+		r = r.WithContext(context.WithValue(r.Context(), reqStateKey{}, st))
+	}
+
 	if e.storage != nil {
 		// Before /_berth/: a bucket may hold a key under that prefix, and a storage host
 		// serves none of the edge's own endpoints.
@@ -160,9 +247,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if v, ok = s.gate(w, r, t, e, host, secure, rid); !ok {
 			return
 		}
-	}
-	if e.static == nil || e.waf != nil || e.script != nil || e.geo != nil {
-		r = withClientIPCache(r)
 	}
 	w, finishTraffic := s.startEdgeTraffic(w, r, t, e, host, rid)
 	defer finishTraffic()
@@ -188,14 +272,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
-		lr := s.latency.track(e.cfg.GetServiceId(), e.cfg.GetEnvId())
+		lr := s.latency.trackInto(&st.latencyReq, e.cfg.GetServiceId(), e.cfg.GetEnvId())
 		defer lr.finish()
-		if e.static == nil || len(e.static.proxies) > 0 {
-			r = withClientIPCache(r)
-			if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
-				c.latency = lr
-			}
-		}
+		st.ipCache.latency = lr
 	}
 	if e.static != nil {
 		if s.proxyArtifact(w, r, t, e, v, rid) {
@@ -669,7 +748,12 @@ func cutParam(raw, name string) (rest, value string, found bool) {
 // proxy forwards to the host's backends, through the response cache where the host allows it
 // (docs/EDGE-CACHE.md "Pipeline").
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, v *visitor, rid string) {
-	w = &identityResponseWriter{ResponseWriter: w}
+	if st := reqStateOf(r); st != nil {
+		st.idRW.ResponseWriter = w
+		w = &st.idRW
+	} else {
+		w = &identityResponseWriter{ResponseWriter: w}
+	}
 	defer stripClientHeaders(w.Header())
 	if len(e.pool.backends) == 0 {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.DeploymentNotReady, RequestID: rid})
@@ -679,18 +763,43 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 		s.serveCached(w, r, e, v, rid)
 		return
 	}
-	s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+	s.serveProxy(w, r, e, v, rid, nil)
 }
 
-// reverseProxy builds the proxy for one request: header hygiene, the visitor header, WAF
-// response inspection, privacy marking and toolbar injection. Serve it with withPool.
-func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid string) *httputil.ReverseProxy {
-	inject := (e.toolbar != nil || e.analytics != nil) && wantsHTML(r) && (r.Method == http.MethodGet)
-	protected := e.cfg.GetProtected()
-	rp := &httputil.ReverseProxy{
-		Transport:  &poolTransport{base: s.tr, now: s.cfg.Now},
+// serveProxy populates the request's pooled reqState and dispatches through the Server's
+// singleton httputil.ReverseProxy.
+func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, e *hostEntry, v *visitor, rid string, broken *atomic.Bool) {
+	st := reqStateOf(r)
+	if st == nil {
+		st = acquireReqState()
+		defer releaseReqState(st)
+		r = r.WithContext(context.WithValue(r.Context(), reqStateKey{}, st))
+	}
+	st.e = e
+	st.v = v
+	st.rid = rid
+	st.inReq = r
+	st.pool = e.pool
+	st.geo = nil
+	if e.geo != nil && !e.cfg.GetWake() {
+		st.geo = s.geoChoice(r, e.geo)
+	}
+	st.broken = broken
+	st.inject = (e.toolbar != nil || e.analytics != nil) && wantsHTML(r) && (r.Method == http.MethodGet)
+	st.protected = e.cfg.GetProtected()
+	st.timing.reset()
+	s.rp.ServeHTTP(w, r)
+}
+
+// newReverseProxy constructs the Server's singleton ReverseProxy once in New. Per-request
+// metadata rides on the pooled reqState attached to the request context.
+func (s *Server) newReverseProxy() *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Transport:  s.poolTr,
 		BufferPool: s.proxyPool,
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			st := reqStateOf(pr.In)
+			e, v, rid, inject := st.e, st.v, st.rid, st.inject
 			out := pr.Out
 			if e.storage != nil {
 				rewriteStorage(pr, e.storage)
@@ -720,22 +829,30 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if resp == nil || resp.Request == nil {
+				return nil
+			}
+			st := reqStateOf(resp.Request)
+			if st == nil || st.e == nil {
+				return nil
+			}
+			r, e, rid, inject, protected := st.inReq, st.e, st.rid, st.inject, st.protected
+			if r == nil {
+				r = resp.Request
+			}
 			if err := s.inspectWAFResponse(r, resp, e, rid); err != nil {
 				return err
 			}
-			if isStream(resp) {
-				if c, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache); c != nil {
-					c.latency.responded()
-				}
+			if isStream(resp) && st.ipCache.latency != nil {
+				st.ipCache.latency.responded()
 			}
 			optedOut := analyticsOptedOut(resp.Header)
 			if variesClientIdentity(resp.Header) {
 				privatize(resp.Header)
 			}
 			stripClientHeaders(resp.Trailer)
-			if resp.StatusCode != http.StatusSwitchingProtocols {
-				broken, _ := r.Context().Value(brokenBodyKey{}).(*atomic.Bool)
-				resp.Body = &identityTrailerBody{ReadCloser: resp.Body, trailer: resp.Trailer, broken: broken}
+			if resp.StatusCode != http.StatusSwitchingProtocols && (st.broken != nil || len(resp.Trailer) > 0 || resp.ContentLength < 0 || resp.ProtoMajor >= 2) {
+				resp.Body = &identityTrailerBody{ReadCloser: resp.Body, trailer: resp.Trailer, broken: st.broken}
 			}
 			// The wake page is the panel's own and keeps its X-Berth-Error.
 			if !e.cfg.GetWake() {
@@ -748,12 +865,8 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 				e.storage.shapeResponse(resp)
 			}
 			stripBerthTiming(resp.Header)
-			if resp.Request != nil {
-				if t, _ := resp.Request.Context().Value(upstreamTimingKey{}).(*upstreamTiming); t != nil {
-					if v := t.entry(); v != "" {
-						resp.Header.Add("Server-Timing", v)
-					}
-				}
+			if v := st.timing.entry(); v != "" {
+				resp.Header.Add("Server-Timing", v)
 			}
 			if protected {
 				privatize(resp.Header)
@@ -767,6 +880,12 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			st := reqStateOf(r)
+			var e *hostEntry
+			var rid string
+			if st != nil {
+				e, rid = st.e, st.rid
+			}
 			if errors.Is(err, errWAFBlocked) {
 				errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
 				return
@@ -782,7 +901,7 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			k := errorpage.UpstreamError
 			if errors.Is(err, errNoBackend) {
 				k = errorpage.DeploymentNotReady
-				if e.pool != nil {
+				if e != nil && e.pool != nil {
 					e.pool.out.Load().down(e.pool, s.cfg.Now(), true)
 				}
 			}
@@ -792,7 +911,6 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			errorpage.Write(w, r, errorpage.Page{Kind: k, RequestID: rid})
 		},
 	}
-	return rp
 }
 
 // isStream: the response lasts as long as the connection does.
@@ -883,7 +1001,7 @@ func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) 
 // came from a verified Cloudflare peer. ok is false when there is none to report.
 func (s *Server) clientIP(r *http.Request, e *hostEntry) (client netip.Addr, cloudflare, ok bool) {
 	policy := e.clientPolicy()
-	cache, _ := r.Context().Value(reqClientIPKey{}).(*reqClientIPCache)
+	cache := clientIPCacheOf(r)
 	if cache != nil && cache.edgeDone && cache.edgePolicy == policy {
 		return cache.edgeAddr, cache.edgeCF, cache.edgeOK
 	}
@@ -925,9 +1043,63 @@ func validCountry(country string) bool {
 	return len(country) == 2 && country != "XX" && country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z'
 }
 
+func foldDashByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	if b == '_' {
+		return '-'
+	}
+	return b
+}
+
+// hasFoldDashPrefix reports whether s starts with prefix (lowercase ASCII with '-'),
+// folding ASCII uppercase to lowercase and '_' to '-' with zero allocations.
+func hasFoldDashPrefix(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if foldDashByte(s[i]) != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalFoldDash(s, lowerDash string) bool {
+	if len(s) != len(lowerDash) {
+		return false
+	}
+	for i := 0; i < len(lowerDash); i++ {
+		if foldDashByte(s[i]) != lowerDash[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func isClientIdentityHeader(name string) bool {
-	n := strings.ReplaceAll(strings.ToLower(name), "_", "-")
-	return slices.ContainsFunc(clientIdentityHeaders, func(h string) bool { return n == strings.ToLower(h) })
+	const prefix = "x-berth-client-"
+	if !hasFoldDashPrefix(name, prefix) {
+		return false
+	}
+	rest := name[len(prefix):]
+	switch len(rest) {
+	case 2:
+		return equalFoldDash(rest, "ip")
+	case 4:
+		return equalFoldDash(rest, "city")
+	case 6:
+		return equalFoldDash(rest, "region")
+	case 7:
+		return equalFoldDash(rest, "country")
+	case 8:
+		return equalFoldDash(rest, "latitude")
+	case 9:
+		return equalFoldDash(rest, "longitude")
+	}
+	return false
 }
 
 // clientIdentityHeaders are the headers the edge derives from the visitor: a response that
@@ -938,8 +1110,7 @@ const clientIPKey = "X-Berth-Client-Ip"
 var clientIdentityHeaders = []string{ClientIPHeader, ClientCountryHeader, ClientCityHeader, ClientRegionHeader, ClientLatitudeHeader, ClientLongitudeHeader}
 
 func isBerthClientHeader(name string) bool {
-	n := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(name, http.TrailerPrefix)), "_", "-")
-	return strings.HasPrefix(n, "x-berth-client-")
+	return hasFoldDashPrefix(strings.TrimPrefix(name, http.TrailerPrefix), "x-berth-client-")
 }
 
 func stripClientHeaders(h http.Header) {
@@ -1006,7 +1177,7 @@ func cutTokenParams(raw string) string {
 // stripSandboxTokenHeader drops X-Berth-Sandbox-Token (and '_' spellings) from h.
 func stripSandboxTokenHeader(h http.Header) {
 	for k := range h {
-		if strings.ReplaceAll(strings.ToLower(k), "_", "-") == "x-berth-sandbox-token" {
+		if equalFoldDash(k, "x-berth-sandbox-token") {
 			delete(h, k)
 		}
 	}
@@ -1038,8 +1209,7 @@ func stripSandboxAuthHeader(h http.Header, e *hostEntry) {
 // spellings with '_' for '-' (CGI, WSGI and Rack servers map both to HTTP_X_BERTH_*).
 func stripBerthHeaders(h http.Header) {
 	for k := range h {
-		n := strings.ReplaceAll(strings.ToLower(k), "_", "-")
-		if strings.HasPrefix(n, "x-berth-") {
+		if hasFoldDashPrefix(k, "x-berth-") {
 			delete(h, k) // the map key itself: non-canonical keys (with '_') are not reached by Del
 		}
 	}
@@ -1157,10 +1327,18 @@ func stripGateCookiesHeader(h http.Header) {
 }
 
 func hostOnly(h string) string {
-	if hh, _, err := net.SplitHostPort(h); err == nil {
-		h = hh
+	if strings.IndexByte(h, ':') >= 0 {
+		if hh, _, err := net.SplitHostPort(h); err == nil {
+			h = hh
+		}
 	}
-	return strings.ToLower(strings.TrimSuffix(h, "."))
+	h = strings.TrimSuffix(h, ".")
+	for i := 0; i < len(h); i++ {
+		if h[i] >= 'A' && h[i] <= 'Z' {
+			return strings.ToLower(h)
+		}
+	}
+	return h
 }
 
 // isHTTPS: Traefik terminates TLS and says so in X-Forwarded-Proto.

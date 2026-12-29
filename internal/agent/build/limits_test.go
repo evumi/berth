@@ -92,3 +92,14 @@ func TestBuildkitdRecreatedOnLimitChange(t *testing.T) {
 		t.Fatal("container without labels kept")
 	}
 }
+
+func TestBuildConcurrencyDefaultsToOne(t *testing.T) {
+	b, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if cap(b.slots) != 1 {
+		t.Fatalf("build slots = %d, want 1", cap(b.slots))
+	}
+}

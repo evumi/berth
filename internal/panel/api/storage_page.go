@@ -66,20 +66,37 @@ func (s *server) getSystemStorage(w http.ResponseWriter, r *http.Request) {
 	for _, o := range orgs {
 		names[o.ID] = o.Name
 	}
+	// Batch-load org services once per visible org to eliminate N+1 Service lookups.
+	svcsByOrg := map[string]map[string]core.Service{}
+	for _, su := range v.Services {
+		if _, ok := names[su.OrgID]; !ok {
+			continue
+		}
+		if _, loaded := svcsByOrg[su.OrgID]; loaded {
+			continue
+		}
+		svcs, err := s.d.Store.Org(su.OrgID).OrgServices(ctx)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		m := make(map[string]core.Service, len(svcs))
+		for _, svc := range svcs {
+			if svc.Platform == "" || svc.Platform == core.PlatformD2 {
+				m[svc.ID] = svc
+			}
+		}
+		svcsByOrg[su.OrgID] = m
+	}
 	out := storageResponse{StorageView: v, Services: make([]storageService, 0, len(v.Services))}
 	for _, su := range v.Services {
 		row := storageService{ServiceUsage: su}
 		if name, ok := names[su.OrgID]; ok {
 			row.Visible, row.OrgName = true, name
-			svc, err := s.d.Store.Org(su.OrgID).Service(ctx, su.ServiceID)
-			switch {
-			case errors.Is(err, core.ErrNotFound):
-				row.Deleted = true
-			case err != nil:
-				s.writeError(w, r, err)
-				return
-			default:
+			if svc, ok := svcsByOrg[su.OrgID][su.ServiceID]; ok {
 				row.ServiceName, row.ProjectID = svc.Name, svc.ProjectID
+			} else {
+				row.Deleted = true
 			}
 		}
 		out.Services = append(out.Services, row)

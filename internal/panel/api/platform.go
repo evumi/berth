@@ -143,6 +143,17 @@ func (o userOrg) Instance(ctx context.Context, id string) (*core.Instance, error
 	return i, err
 }
 
+func (o userOrg) Domain(ctx context.Context, id string) (*core.Domain, error) {
+	d, err := o.OrgStore.Domain(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if o.platform(ctx, d.ServiceID) {
+		return nil, hidden(d.ServiceID)
+	}
+	return d, nil
+}
+
 // Domains hides domains of platform-managed services from user-facing APIs.
 func (o userOrg) Domains(ctx context.Context, serviceID, envID string) ([]core.Domain, error) {
 	if serviceID != "" && o.platform(ctx, serviceID) {
@@ -164,9 +175,30 @@ func (o userOrg) ProjectDomains(ctx context.Context, projectID string) ([]core.D
 }
 
 func (o userOrg) visibleDomains(ctx context.Context, ds []core.Domain) []core.Domain {
+	if len(ds) == 0 {
+		return ds
+	}
+	// Batch-load org services once when filtering multiple domains to avoid N+1 Service lookups.
+	var hiddenSvcs map[string]bool
+	if len(ds) > 1 {
+		if all, err := o.OrgStore.OrgServices(ctx); err == nil {
+			hiddenSvcs = make(map[string]bool)
+			for _, svc := range all {
+				if svc.Platform != "" && svc.Platform != core.PlatformD2 {
+					hiddenSvcs[svc.ID] = true
+				}
+			}
+		}
+	}
 	out := ds[:0]
 	known := map[string]bool{}
 	for _, d := range ds {
+		if hiddenSvcs != nil {
+			if !hiddenSvcs[d.ServiceID] {
+				out = append(out, d)
+			}
+			continue
+		}
 		p, ok := known[d.ServiceID]
 		if !ok {
 			p = o.platform(ctx, d.ServiceID)
@@ -182,52 +214,24 @@ func (o userOrg) visibleDomains(ctx context.Context, ds []core.Domain) []core.Do
 // Storage domains are managed through the bucket-scoped API, which also protects the
 // generated endpoint from removal. In particular an attached service is otherwise visible.
 func (o userOrg) DeleteDomain(ctx context.Context, id string) error {
-	ps, err := o.OrgStore.Projects(ctx)
+	d, err := o.OrgStore.Domain(ctx, id)
 	if err != nil {
 		return err
 	}
-	for _, p := range ps {
-		svcs, err := o.OrgStore.Services(ctx, p.ID)
-		if err != nil {
-			return err
-		}
-		for _, svc := range svcs {
-			ds, err := o.OrgStore.Domains(ctx, svc.ID, "")
-			if err != nil {
-				return err
-			}
-			for _, d := range ds {
-				if d.ID == id && isStorageDomain(d) {
-					return hidden(id)
-				}
-			}
-		}
+	if isStorageDomain(*d) || o.platform(ctx, d.ServiceID) {
+		return hidden(id)
 	}
 	return o.OrgStore.DeleteDomain(ctx, id)
 }
 
 // DeleteVariable keeps hidden platform services' variables unreachable through user APIs.
 func (o userOrg) DeleteVariable(ctx context.Context, id string) error {
-	ps, err := o.OrgStore.Projects(ctx)
+	v, err := o.OrgStore.Variable(ctx, id)
 	if err != nil {
 		return err
 	}
-	for _, p := range ps {
-		envs, err := o.OrgStore.Environments(ctx, p.ID)
-		if err != nil {
-			return err
-		}
-		for _, e := range envs {
-			vars, err := o.OrgStore.Variables(ctx, e.ID)
-			if err != nil {
-				return err
-			}
-			for _, v := range vars {
-				if v.ID == id && v.ServiceID != "" && o.platform(ctx, v.ServiceID) {
-					return hidden(id)
-				}
-			}
-		}
+	if v.ServiceID != "" && o.platform(ctx, v.ServiceID) {
+		return hidden(id)
 	}
 	return o.OrgStore.DeleteVariable(ctx, id)
 }

@@ -56,7 +56,23 @@ type egressUpstream struct {
 	headerName    string
 	headerPrefix  string
 	secretValue   string
+	redactor      *redact.Redactor // compiled once in parseEgressUpstreams
 }
+
+var (
+	sandboxUpstreamBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 16<<10)
+			return &b
+		},
+	}
+	sandboxTunnelBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32<<10)
+			return &b
+		},
+	}
+)
 
 type allowlistEntry struct {
 	token     string
@@ -278,6 +294,7 @@ func (p *sandboxEgressProxy) parseEgressUpstreams(secrets []*agentpb.SandboxEgre
 			headerName:    http.CanonicalHeaderKey(hdr),
 			headerPrefix:  prefix,
 			secretValue:   val,
+			redactor:      redact.New([]string{val}),
 		}
 		if !p.policy.AllowLocal {
 			extraDomains = append(extraDomains, host)
@@ -1108,7 +1125,10 @@ func (p *sandboxEgressProxy) handleUpstreamInject(w http.ResponseWriter, r *http
 	defer resp.Body.Close()
 
 	// Never echo the injected host-side secret back to the sandbox container (B13).
-	red := redact.New([]string{up.secretValue})
+	red := up.redactor
+	if red == nil {
+		red = redact.New([]string{up.secretValue})
+	}
 	for _, h := range proxyHopHeaders {
 		resp.Header.Del(h)
 	}
@@ -1122,7 +1142,9 @@ func (p *sandboxEgressProxy) handleUpstreamInject(w http.ResponseWriter, r *http
 	w.WriteHeader(resp.StatusCode)
 	fl, canFlush := w.(http.Flusher)
 	redStream := redact.NewStream(red)
-	buf := make([]byte, 16<<10)
+	bufPtr := sandboxUpstreamBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer sandboxUpstreamBufPool.Put(bufPtr)
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
@@ -1358,19 +1380,35 @@ func bridgeTCPIdle(clientConn net.Conn, clientReader io.Reader, upConn net.Conn,
 }
 
 func idleCopy(dst net.Conn, src io.Reader, srcConn net.Conn, timeout time.Duration) {
-	buf := make([]byte, 32<<10)
+	bufPtr := sandboxTunnelBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer sandboxTunnelBufPool.Put(bufPtr)
+
+	refreshEvery := timeout / 4
+	var lastRefresh time.Time
+	refreshDeadlines := func(now time.Time) {
+		if timeout <= 0 {
+			return
+		}
+		if !lastRefresh.IsZero() && now.Sub(lastRefresh) < refreshEvery {
+			return
+		}
+		dl := now.Add(timeout)
+		if srcConn != nil {
+			_ = srcConn.SetReadDeadline(dl)
+		}
+		_ = dst.SetWriteDeadline(dl)
+		lastRefresh = now
+	}
+
 	for {
 		if timeout > 0 {
-			dl := time.Now().Add(timeout)
-			if srcConn != nil {
-				_ = srcConn.SetReadDeadline(dl)
-			}
-			_ = dst.SetWriteDeadline(dl)
+			refreshDeadlines(time.Now())
 		}
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
 			if timeout > 0 {
-				_ = dst.SetWriteDeadline(time.Now().Add(timeout))
+				refreshDeadlines(time.Now())
 			}
 			nw, werr := dst.Write(buf[:nr])
 			if werr != nil || nw != nr {

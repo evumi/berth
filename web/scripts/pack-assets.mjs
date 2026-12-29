@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gzipSync } from 'node:zlib'
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib'
 
 // The shell's boot script (src/lib/lang-boot.ts) preloads the active language's catalog; only a
 // finished build knows the hashed file names.
@@ -20,6 +20,12 @@ export async function writeLangChunks(root) {
   await writeFile(shellPath, shell.replace(marker, () => JSON.stringify(chunks)))
 }
 
+const BROTLI_OPTS = {
+  params: {
+    [constants.BROTLI_PARAM_QUALITY]: 11,
+  },
+}
+
 // Keep Vite's normal output for preview. Existing make/release copies also carry this smaller
 // subtree, which is the only part go:embed includes in the panel binary.
 export async function packAssets(root) {
@@ -27,7 +33,7 @@ export async function packAssets(root) {
   await rm(packed, { recursive: true, force: true })
   await mkdir(packed, { recursive: true })
   await writeFile(join(packed, '.keep'), '')
-  let rawBytes = 0, packedBytes = 0
+  let rawBytes = 0, packedBytes = 0, brotliBytes = 0, gzipBytes = 0
   async function visit(relative = '') {
     for (const entry of await readdir(join(root, relative), { withFileTypes: true })) {
       if (!relative && entry.name === 'packed') continue
@@ -35,24 +41,40 @@ export async function packAssets(root) {
       if (entry.isDirectory()) { await visit(name); continue }
       if (!entry.isFile()) throw new Error(`Unexpected web asset: ${name}`)
       // Sidecars are generated here; accepting input sidecars could create ambiguous URLs.
-      if (entry.name.endsWith('.gz')) throw new Error(`Precompressed input asset: ${name}`)
+      if (entry.name.endsWith('.gz') || entry.name.endsWith('.br')) {
+        throw new Error(`Precompressed input asset: ${name}`)
+      }
       const data = await readFile(join(root, name))
-      const compressed = gzipSync(data, { level: 9 })
-      const useGzip = compressed.length < data.length
-      const output = join(packed, name + (useGzip ? '.gz' : ''))
-      await mkdir(dirname(output), { recursive: true })
-      await writeFile(output, useGzip ? compressed : data)
+      const gz = gzipSync(data, { level: 9 })
+      const br = brotliCompressSync(data, BROTLI_OPTS)
+      const useGzip = gz.length < data.length
+      const useBrotli = br.length < data.length && br.length < gz.length
+      await mkdir(dirname(join(packed, name)), { recursive: true })
       rawBytes += data.length
-      packedBytes += useGzip ? compressed.length : data.length
+      if (!useGzip && !useBrotli) {
+        await writeFile(join(packed, name), data)
+        packedBytes += data.length
+      } else {
+        if (useGzip) {
+          await writeFile(join(packed, `${name}.gz`), gz)
+          packedBytes += gz.length
+          gzipBytes += gz.length
+        }
+        if (useBrotli) {
+          await writeFile(join(packed, `${name}.br`), br)
+          packedBytes += br.length
+          brotliBytes += br.length
+        }
+      }
     }
   }
   await visit()
-  return { rawBytes, packedBytes }
+  return { rawBytes, packedBytes, gzipBytes, brotliBytes }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL('../dist/client', import.meta.url))
   await writeLangChunks(root)
-  const { rawBytes, packedBytes } = await packAssets(root)
-  console.log(`Embedded web assets: ${rawBytes} → ${packedBytes} bytes`)
+  const { rawBytes, packedBytes, gzipBytes, brotliBytes } = await packAssets(root)
+  console.log(`Embedded web assets: ${rawBytes} → ${packedBytes} bytes (gz=${gzipBytes}, br=${brotliBytes})`)
 }

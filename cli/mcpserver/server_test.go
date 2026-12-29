@@ -31,6 +31,12 @@ func (f *fakeDoer) record(r *catalog.Request) {
 	f.sent = append(f.sent, r.Method+" "+r.URL())
 }
 
+func (f *fakeDoer) reset() {
+	f.mu.Lock()
+	f.sent = nil
+	f.mu.Unlock()
+}
+
 func (f *fakeDoer) requests() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -120,8 +126,8 @@ func TestToolsAndModes(t *testing.T) {
 		readOnly bool
 		want     []string
 	}{
-		{false, []string{toolContext, toolDeploy, toolLogs, toolPublishStatic, toolRead, toolSearch, toolWrite}},
-		{true, []string{toolContext, toolLogs, toolRead, toolSearch}},
+		{false, []string{toolContext, toolDeploy, toolDiagnose, toolLogs, toolOverview, toolPublishStatic, toolRead, toolSearch, toolWrite}},
+		{true, []string{toolContext, toolDiagnose, toolLogs, toolOverview, toolRead, toolSearch}},
 	} {
 		cs := connect(t, Options{Doer: &fakeDoer{}, ReadOnly: tc.readOnly})
 		res, err := cs.ListTools(context.Background(), nil)
@@ -140,8 +146,8 @@ func TestToolsAndModes(t *testing.T) {
 			t.Errorf("read-only %v: tools %v", tc.readOnly, names)
 		}
 		b, _ := json.Marshal(res.Tools)
-		// About 4 bytes a token: the definitions stay near 1.5k tokens.
-		if len(b) > 7000 {
+		// About 4 bytes a token: the 9 tool definitions stay near 2k tokens.
+		if len(b) > 8500 {
 			t.Errorf("tool definitions are %d bytes", len(b))
 		}
 		t.Logf("read-only %v: %d tools, %d bytes", tc.readOnly, len(names), len(b))
@@ -552,4 +558,354 @@ func TestContextAndSearch(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &tinyOut); err != nil || !tinyOut.Truncated || len(tinyOut.Data.Commands) != 1 {
 		t.Fatalf("single oversized hit should be included with truncated=true: %s", text)
 	}
+}
+
+func TestBatchWaterFilling(t *testing.T) {
+	// 9 tiny replies (~20 B each) + 1 large reply (~6 KiB) inside a 10 KiB MaxResultBytes:
+	// with equal splitting each would get 1 KiB and starve the large reply; water-filling keeps it intact!
+	largePayload := fmt.Sprintf(`{"id":"svc_big","notes":"%s"}`, strings.Repeat("a", 5000))
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		if strings.HasSuffix(r.Path, "/svc_big") {
+			return jsonResponse(largePayload), nil
+		}
+		return jsonResponse(`{"ok":true}`), nil
+	}}
+	cs := connect(t, Options{Doer: f, MaxResultBytes: 10 << 10})
+	var calls []any
+	for i := range 9 {
+		calls = append(calls, map[string]any{"command": "service get", "args": map[string]any{"org": "org_1", "service": fmt.Sprintf("svc_%d", i)}})
+	}
+	calls = append(calls, map[string]any{"command": "service get", "args": map[string]any{"org": "org_1", "service": "svc_big"}})
+	res, text := callTool(t, cs, toolRead, map[string]any{"calls": calls})
+	if res.IsError {
+		t.Fatalf("batch water-fill failed: %s", text)
+	}
+	var out struct {
+		Truncated bool `json:"truncated"`
+		Data      struct {
+			Results []struct {
+				Truncated bool           `json:"truncated"`
+				Data      map[string]any `json:"data"`
+			} `json:"results"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Truncated || out.Data.Results[9].Truncated {
+		t.Fatalf("water-filling should not truncate 5 KiB reply when 9 sibling replies are tiny: %v", out.Data.Results[9].Truncated)
+	}
+	if notes, _ := out.Data.Results[9].Data["notes"].(string); len(notes) != 5000 {
+		t.Fatalf("large reply notes len = %d, want 5000", len(notes))
+	}
+}
+
+func TestTruncateJSONSinglePassEdgeCases(t *testing.T) {
+	// Huge array (20,000 items) with metadata key: must stop early and preserve metadata + exact limit.
+	items := make([]any, 20000)
+	for i := range items {
+		items[i] = map[string]any{"id": fmt.Sprintf("item_%d", i), "desc": "hello <world> & \"quotes\"\n"}
+	}
+	payload := map[string]any{"items": items, "next": "cursor_42", "total": json.Number("20000")}
+	got, trunc := truncateJSON(payload, 4096)
+	if !trunc {
+		t.Fatal("expected truncation")
+	}
+	b, err := json.Marshal(got)
+	if err != nil || len(b) > 4096 {
+		t.Fatalf("marshaled len = %d (err=%v), want <= 4096", len(b), err)
+	}
+	m := got.(map[string]any)
+	if m["next"] != "cursor_42" || m["total"] != json.Number("20000") {
+		t.Fatalf("metadata lost: next=%v total=%v", m["next"], m["total"])
+	}
+	arr := m["items"].([]any)
+	if len(arr) < 2 || arr[len(arr)-1] != Marker {
+		t.Fatalf("items tail = %v, want Marker", arr[len(arr)-1])
+	}
+
+	// Huge map with 2000 keys must still respect limit.
+	hugeMap := make(map[string]any, 2000)
+	for i := range 2000 {
+		hugeMap[fmt.Sprintf("key_%04d", i)] = "val"
+	}
+	gotMap, trunc := truncateJSON(hugeMap, 1024)
+	if !trunc {
+		t.Fatal("expected huge map truncation")
+	}
+	if b, err := json.Marshal(gotMap); err != nil || len(b) > 1024 {
+		t.Fatalf("huge map marshaled len = %d (err=%v), want <= 1024", len(b), err)
+	}
+
+	// Multi-byte UTF-8 and HTML-escaped chars must never exceed limit.
+	htmlStr := strings.Repeat("<&>日本語", 5000)
+	gotStr, trunc := truncateJSON(htmlStr, 512)
+	if !trunc {
+		t.Fatal("expected string truncation")
+	}
+	if b, err := json.Marshal(gotStr); err != nil || len(b) > 512 {
+		t.Fatalf("htmlStr marshaled len = %d (err=%v), want <= 512", len(b), err)
+	}
+}
+
+func TestDiagnoseAndOverviewTools(t *testing.T) {
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		switch {
+		case r.Path == "/orgs/org_1/deployments/dep_1":
+			return jsonResponse(`{"deployment":{"id":"dep_1","status":"failed","service_id":"svc_1","environment_id":"env_1"},"events":[{"kind":"failed"}],"instances":[]}`), nil
+		case r.Path == "/orgs/org_1/deployments/dep_1/build-log":
+			return &Response{Status: 200, ContentType: "text/plain", Body: []byte("step 1\nerror: build broke\n")}, nil
+		case r.Path == "/orgs/org_1/services/svc_1/check":
+			return jsonResponse(`{"ready":false,"warnings":["no health path"]}`), nil
+		case r.Path == "/orgs/org_1/services/svc_1/logs/search":
+			return jsonResponse(`{"items":[{"stream":"stderr","line":"panic: nil pointer"}]}`), nil
+		case r.Path == "/orgs/org_1/projects":
+			return jsonResponse(`{"items":[{"id":"prj_1","name":"app"}]}`), nil
+		case r.Path == "/orgs/org_1/projects/prj_1/services":
+			return jsonResponse(`{"items":[{"id":"svc_1","name":"web"}]}`), nil
+		case r.Path == "/orgs/org_1/services/svc_1/domains":
+			return jsonResponse(`{"items":[{"hostname":"web.example.com"}]}`), nil
+		default:
+			return nil, &APIError{Status: 404}
+		}
+	}}
+	cs := connect(t, Options{Doer: f, ReadOnly: true, Defaults: func(context.Context) map[string]string { return map[string]string{"org": "org_1"} }})
+
+	res, text := callTool(t, cs, toolDiagnose, map[string]any{"deployment": "dep_1"})
+	if res.IsError {
+		t.Fatalf("diagnose failed: %s", text)
+	}
+	for _, want := range []string{`"status":"failed"`, `error: build broke`, `no health path`, `panic: nil pointer`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnose missing %q in %s", want, text)
+		}
+	}
+
+	res, text = callTool(t, cs, toolOverview, map[string]any{})
+	if res.IsError {
+		t.Fatalf("overview failed: %s", text)
+	}
+	for _, want := range []string{`"prj_1"`, `"svc_1"`, `"web.example.com"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("overview missing %q in %s", want, text)
+		}
+	}
+}
+
+func TestDiagnoseUnwrapsDeploymentEnvelopeAndNoCrossEnvLeak(t *testing.T) {
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		switch r.Path {
+		case "/orgs/org_1/deployments/dep_2":
+			// Real panel envelope: {"deployment":{...},"events":[...],"instances":[...]}.
+			return jsonResponse(`{"deployment":{"id":"dep_2","status":"failed","service_id":"svc_2","environment_id":"env_2"},"events":[{"kind":"build_failed"}],"instances":[]}`), nil
+		case "/orgs/org_1/deployments/dep_2/build-log":
+			return &Response{Status: 200, ContentType: "text/plain", Body: []byte("compiling\nboom\n")}, nil
+		case "/orgs/org_1/deployments/dep_no_env":
+			return jsonResponse(`{"deployment":{"id":"dep_no_env","status":"failed","service_id":"svc_2"},"events":[],"instances":[]}`), nil
+		case "/orgs/org_1/deployments/dep_no_env/build-log":
+			return &Response{Status: 200, ContentType: "text/plain", Body: []byte("failed\n")}, nil
+		case "/orgs/org_1/services/svc_2/check":
+			return jsonResponse(`{"ready":false,"warnings":["missing port"]}`), nil
+		case "/orgs/org_1/services/svc_2/logs/search":
+			if r.Query.Get("environment") == "env_1" {
+				return nil, &APIError{Status: 404}
+			}
+			return jsonResponse(`{"items":[{"stream":"stderr","line":"svc_2 crash"}]}`), nil
+		case "/orgs/org_1/services/svc_2/deployments":
+			if r.Query.Get("environment") == "env_1" {
+				return nil, &APIError{Status: 404}
+			}
+			return jsonResponse(`{"items":[{"id":"dep_2","status":"failed"}]}`), nil
+		case "/orgs/org_1/services/svc_2/domains":
+			if r.Query.Get("environment") == "env_1" {
+				return nil, &APIError{Status: 404}
+			}
+			return jsonResponse(`{"items":[{"hostname":"svc2.example.com"}]}`), nil
+		case "/orgs/org_1/services/svc_1/check":
+			return jsonResponse(`{"ready":true}`), nil
+		case "/orgs/org_1/services/svc_1/logs/search":
+			return jsonResponse(`{"items":[{"stream":"stderr","line":"svc_1 warn"}]}`), nil
+		case "/orgs/org_1/services/svc_1/deployments":
+			return jsonResponse(`{"items":[]}`), nil
+		default:
+			return nil, &APIError{Status: 404}
+		}
+	}}
+	defaults := map[string]string{"org": "org_1", "project": "prj_1", "service": "svc_1", "env": "env_1"}
+	cs := connect(t, Options{Doer: f, ReadOnly: true, Defaults: func(context.Context) map[string]string { return defaults }})
+
+	// 1. Diagnose by deployment unwraps response.deployment -> uses svc_2 + env_2 (never defaults["env"]=env_1).
+	res, text := callTool(t, cs, toolDiagnose, map[string]any{"deployment": "dep_2"})
+	if res.IsError {
+		t.Fatalf("diagnose dep_2 failed: %s", text)
+	}
+	for _, want := range []string{`"service":"svc_2"`, `missing port`, `svc_2 crash`, `boom`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnose dep_2 missing %q in %s", want, text)
+		}
+	}
+	var sawSvc2Env2 bool
+	for _, req := range f.requests() {
+		if strings.Contains(req, "/svc_2/") && strings.Contains(req, "environment=env_1") {
+			t.Fatalf("leaked default env_1 to svc_2: %s", req)
+		}
+		if strings.Contains(req, "/orgs/org_1/services/svc_2/logs/search") && strings.Contains(req, "environment=env_2") {
+			sawSvc2Env2 = true
+		}
+	}
+	if !sawSvc2Env2 {
+		t.Fatalf("expected svc_2 logs/search with deployment's environment=env_2, got %v", f.requests())
+	}
+
+	// 2. Deployment without environment_id must not leak default env_1 via commandArgs fallback.
+	f.reset()
+	res, text = callTool(t, cs, toolDiagnose, map[string]any{"deployment": "dep_no_env"})
+	if res.IsError || !strings.Contains(text, `svc_2 crash`) {
+		t.Fatalf("diagnose dep_no_env failed: %s", text)
+	}
+	for _, req := range f.requests() {
+		if strings.Contains(req, "environment=env_1") {
+			t.Fatalf("leaked default env_1 via commandArgs on dep_no_env: %s", req)
+		}
+	}
+
+	// 3. Diagnose targeting another service (svc_2 != default svc_1) must not leak default env_1.
+	f.reset()
+	res, text = callTool(t, cs, toolDiagnose, map[string]any{"service": "svc_2"})
+	if res.IsError || !strings.Contains(text, `svc_2 crash`) || !strings.Contains(text, "env_1 was not applied") {
+		t.Fatalf("diagnose svc_2 failed: %s", text)
+	}
+	for _, req := range f.requests() {
+		if strings.Contains(req, "environment=env_1") {
+			t.Fatalf("leaked default env_1 to svc_2 diagnose: %s", req)
+		}
+	}
+
+	// 4. Diagnose with no args targets default svc_1 and DOES inherit default env_1.
+	f.reset()
+	res, text = callTool(t, cs, toolDiagnose, map[string]any{})
+	if res.IsError || !strings.Contains(text, `svc_1 warn`) {
+		t.Fatalf("diagnose default svc_1 failed: %s", text)
+	}
+	var sawSvc1Env1 bool
+	for _, req := range f.requests() {
+		if strings.Contains(req, "/orgs/org_1/services/svc_1/logs/search") && strings.Contains(req, "environment=env_1") {
+			sawSvc1Env1 = true
+		}
+	}
+	if !sawSvc1Env1 {
+		t.Fatalf("expected default svc_1 diagnose to inherit env_1, got %v", f.requests())
+	}
+
+	if !strings.Contains(text, "svc_1 warn") || strings.Contains(text, "was not applied") {
+		t.Fatalf("diagnose svc_1: %s", text)
+	}
+
+	// 5. A direct command keeps the session environment for another service too. Dropping it
+	// would mean production; the panel refuses an environment of another project.
+	f.reset()
+	res, text = callTool(t, cs, toolRead, map[string]any{"command": "domain list", "args": map[string]any{"service": "svc_2"}})
+	if reqs := f.requests(); !res.IsError || len(reqs) != 1 || !strings.Contains(reqs[0], "/svc_2/domains?environment=env_1") {
+		t.Fatalf("session environment dropped: %v %s", reqs, text)
+	}
+}
+
+func TestOverviewNoCrossProjectEnvLeak(t *testing.T) {
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		switch r.Path {
+		case "/orgs/org_1/projects":
+			return jsonResponse(`{"items":[{"id":"prj_1","name":"one"},{"id":"prj_2","name":"two"}]}`), nil
+		case "/orgs/org_1/projects/prj_1/services":
+			return jsonResponse(`{"items":[{"id":"svc_1","name":"web1"}]}`), nil
+		case "/orgs/org_1/projects/prj_2/services":
+			return jsonResponse(`{"items":[{"id":"svc_2","name":"web2"}]}`), nil
+		case "/orgs/org_1/services/svc_1/domains":
+			return jsonResponse(`{"items":[{"hostname":"one.example.com"}]}`), nil
+		case "/orgs/org_1/services/svc_2/domains":
+			// Simulates panel envForService rejecting another project's environment ID with 404.
+			if env := r.Query.Get("environment"); env != "" && env != "env_2" {
+				return nil, &APIError{Status: 404}
+			}
+			return jsonResponse(`{"items":[{"hostname":"two.example.com"}]}`), nil
+		default:
+			return nil, &APIError{Status: 404}
+		}
+	}}
+	defaults := map[string]string{"org": "org_1", "project": "prj_1", "service": "svc_1", "env": "env_1"}
+	cs := connect(t, Options{Doer: f, ReadOnly: true, Defaults: func(context.Context) map[string]string { return defaults }})
+
+	// 1. Org-wide overview across prj_1 and prj_2 must NOT send env_1 (neither explicitly nor via commandArgs).
+	res, text := callTool(t, cs, toolOverview, map[string]any{})
+	if res.IsError {
+		t.Fatalf("org overview failed: %s", text)
+	}
+	for _, want := range []string{`"one.example.com"`, `"two.example.com"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("org overview missing %q in %s", want, text)
+		}
+	}
+	for _, req := range f.requests() {
+		if strings.Contains(req, "environment=env_1") {
+			t.Fatalf("org overview leaked default env_1: %s", req)
+		}
+	}
+
+	// 2. Overview explicitly scoped to prj_2 (different from default prj_1) must NOT send env_1.
+	f.reset()
+	res, text = callTool(t, cs, toolOverview, map[string]any{"project": "prj_2"})
+	if res.IsError || !strings.Contains(text, `"two.example.com"`) {
+		t.Fatalf("prj_2 overview failed: %s", text)
+	}
+	for _, req := range f.requests() {
+		if strings.Contains(req, "environment=env_1") {
+			t.Fatalf("prj_2 overview leaked default env_1: %s", req)
+		}
+	}
+
+	// 3. Overview explicitly scoped to matching default prj_1 DOES scope to env_1.
+	f.reset()
+	res, text = callTool(t, cs, toolOverview, map[string]any{"project": "prj_1"})
+	if res.IsError || !strings.Contains(text, `"one.example.com"`) {
+		t.Fatalf("prj_1 overview failed: %s", text)
+	}
+	var sawPrj1Env1 bool
+	for _, req := range f.requests() {
+		if req == "GET /orgs/org_1/services/svc_1/domains?environment=env_1" {
+			sawPrj1Env1 = true
+		}
+	}
+	if !sawPrj1Env1 {
+		t.Fatalf("expected prj_1 overview to scope to env_1, got %v", f.requests())
+	}
+
+	// 4. Overview with explicit project + env honors the explicit env.
+	f.reset()
+	res, text = callTool(t, cs, toolOverview, map[string]any{"project": "prj_2", "env": "env_2"})
+	if res.IsError || !strings.Contains(text, `"two.example.com"`) {
+		t.Fatalf("prj_2 + env_2 overview failed: %s", text)
+	}
+	var sawPrj2Env2 bool
+	for _, req := range f.requests() {
+		if req == "GET /orgs/org_1/services/svc_2/domains?environment=env_2" {
+			sawPrj2Env2 = true
+		}
+	}
+	if !sawPrj2Env2 {
+		t.Fatalf("expected prj_2 + env_2 overview to pass environment=env_2, got %v", f.requests())
+	}
+}
+
+func TestNewServerConcurrentReuse(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				srv := New(Options{Doer: &fakeDoer{}, Surface: SurfaceRemote})
+				if srv == nil {
+					t.Error("nil server")
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

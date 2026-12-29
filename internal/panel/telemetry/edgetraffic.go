@@ -370,7 +370,7 @@ func (s *Store) EdgeTrafficDaily(ctx context.Context, orgID, orgSlug, serviceID,
 
 	// Fold unrolled / dirty / current-day hours from hot.db, pushing watermark + dirty-day
 	// + missing-shard bounds into SQL so multi-month queries skip already-rolled-up hot rows.
-	hdb, err := h.getHotDB(ctx, false, now)
+	hdb, err := h.getHotReadDB(ctx, now)
 	if err != nil {
 		return nil, err
 	}
@@ -650,12 +650,19 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 			_ = tx.Rollback()
 			return err
 		}
+		upsertStmt, err := tx.PrepareContext(ctx, edgeTrafficUpsertSQL("edge_traffic_daily", "day_utc"))
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		for _, b := range merged {
-			if err := execEdgeTrafficUpsert(ctx, tx, "edge_traffic_daily", "day_utc", b, day); err != nil {
+			if err := execEdgeTrafficUpsertStmt(ctx, upsertStmt.ExecContext, b, day); err != nil {
+				_ = upsertStmt.Close()
 				_ = tx.Rollback()
 				return err
 			}
 		}
+		_ = upsertStmt.Close()
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -668,6 +675,10 @@ func (h *orgHandle) rollupEdgeTrafficDailyLocked(ctx context.Context, now time.T
 // PruneEdgeTraffic deletes hot hourly edge traffic rows older than hotRetentionDays, strictly
 // never deleting rows past the edge_daily rollup watermark (Rollup-Before-Prune).
 func (s *Store) PruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hotRetentionDays int, now time.Time) error {
+	return s.pruneEdgeTraffic(ctx, orgID, orgSlug, hotRetentionDays, now, true)
+}
+
+func (s *Store) pruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hotRetentionDays int, now time.Time, reclaim bool) error {
 	if hotRetentionDays <= 0 {
 		hotRetentionDays = core.TelemetryDefaultEdgeHotDays
 	}
@@ -699,14 +710,18 @@ func (s *Store) PruneEdgeTraffic(ctx context.Context, orgID, orgSlug string, hot
 	if watermark == 0 {
 		return nil
 	}
-	if _, err := hdb.ExecContext(ctx, `DELETE FROM edge_traffic_hourly WHERE hour_unix < ?`, cutoff); err != nil {
+	if err := advanceWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now); err != nil {
 		return err
 	}
-	if prev := loadWatermark(ctx, hdb, "edge_daily_pruned_before"); cutoff > prev {
-		_ = saveWatermark(ctx, hdb, "edge_daily_pruned_before", cutoff, now)
+	if _, err := deleteInChunksYielding(ctx, &h.writeMu, hdb,
+		`DELETE FROM edge_traffic_hourly WHERE rowid IN (SELECT rowid FROM edge_traffic_hourly WHERE hour_unix < ? LIMIT ?)`,
+		cutoff, telemetryPruneChunk); err != nil {
+		return err
 	}
 	_, _ = hdb.ExecContext(ctx, `DELETE FROM dirty_days WHERE dataset = 'edge_daily' AND day_utc < ?`, cutoff)
-	ReclaimDB(ctx, hdb)
+	if reclaim {
+		ReclaimDB(ctx, hdb)
+	}
 	return nil
 }
 
@@ -732,6 +747,16 @@ func loadWatermark(ctx context.Context, db *sql.DB, dataset string) int64 {
 		return 0
 	}
 	return ts
+}
+
+// advanceWatermark records that rows before ts are being pruned. It comes before the delete, which
+// gives up the write lock between chunks and may be cut short: a day that is only partly deleted
+// must never be rolled up again from what is left.
+func advanceWatermark(ctx context.Context, db *sql.DB, dataset string, ts int64, now time.Time) error {
+	if ts <= loadWatermark(ctx, db, dataset) {
+		return nil
+	}
+	return saveWatermark(ctx, db, dataset, ts, now)
 }
 
 func saveWatermark(ctx context.Context, db *sql.DB, dataset string, ts int64, now time.Time) error {

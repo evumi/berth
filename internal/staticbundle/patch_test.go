@@ -3,6 +3,7 @@ package staticbundle
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/andybalholm/brotli"
 	"github.com/evumi/berth/internal/core"
 )
 
@@ -177,5 +179,107 @@ func TestLegacyBundlePatchNoDuplicateRulesAndDeterministicCompile(t *testing.T) 
 	}
 	if patched.Manifest.RuleSources == nil || patched.Manifest.RuleSources.Redirects != 1 || patched.Manifest.RuleSources.Headers != 1 {
 		t.Fatalf("unexpected migrated rule_sources: %+v", patched.Manifest.RuleSources)
+	}
+}
+
+func TestPatchStreamsUnchangedByteForByteAndPreservesServingIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	origPath := filepath.Join(dir, "orig.site")
+	unchangedHTML := bytes.Repeat([]byte("<html><body><h1>Static Bundle Fast Patch</h1></body></html>\n"), 200)
+	unchangedJS := bytes.Repeat([]byte("export function compute(x) { return x * 42; }\n"), 200)
+	unchangedBin := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5}
+	toModify := bytes.Repeat([]byte("body { color: #111; }\n"), 150)
+	modified := bytes.Repeat([]byte("body { color: #222; background: #fff; }\n"), 150)
+	added := bytes.Repeat([]byte(`{"version":2,"ok":true}`+"\n"), 120)
+
+	origFiles := []MemoryFile{
+		{"index.html", unchangedHTML},
+		{"assets/app.a1b2c3d4.js", unchangedJS},
+		{"assets/logo.png", unchangedBin},
+		{"assets/style.css", toModify},
+		{"old.txt", []byte("remove me")},
+	}
+	opts := PackOptions{
+		Redirects: []core.StaticRedirect{{From: "/old", To: "/", Status: 301}},
+	}
+	if _, err := PackMemoryFiles(origFiles, origPath, opts); err != nil {
+		t.Fatal(err)
+	}
+	src, err := Open(origPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	patchedPath := filepath.Join(dir, "patched.site")
+	patchedRes, err := src.Patch(patchedPath, []MemoryFile{
+		{"assets/style.css", modified},
+		{"data/config.json", added},
+	}, []string{"old.txt"}, opts)
+	if err != nil {
+		t.Fatalf("Patch: %v", err)
+	}
+
+	// Build a fresh reference pack from scratch with the exact final file set and compare!
+	refPath := filepath.Join(dir, "ref.site")
+	refRes, err := PackMemoryFiles([]MemoryFile{
+		{"index.html", unchangedHTML},
+		{"assets/app.a1b2c3d4.js", unchangedJS},
+		{"assets/logo.png", unchangedBin},
+		{"assets/style.css", modified},
+		{"data/config.json", added},
+	}, refPath, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patchedRes.SHA256 != refRes.SHA256 {
+		t.Fatalf("patched SHA256 %s != fresh pack SHA256 %s", patchedRes.SHA256, refRes.SHA256)
+	}
+	if _, _, err := VerifyFileSHA256(patchedPath, patchedRes.SHA256); err != nil {
+		t.Fatalf("VerifyFileSHA256: %v", err)
+	}
+
+	// Verify serving integrity of all raw, Brotli, and Gzip streams in the patched bundle.
+	pb, err := Open(patchedPath)
+	if err != nil {
+		t.Fatalf("Open patched: %v", err)
+	}
+	defer pb.Close()
+	if _, ok := pb.Lookup("old.txt"); ok {
+		t.Fatal("deleted file still present in patched bundle")
+	}
+	expected := map[string][]byte{
+		"index.html":             unchangedHTML,
+		"assets/app.a1b2c3d4.js": unchangedJS,
+		"assets/logo.png":        unchangedBin,
+		"assets/style.css":       modified,
+		"data/config.json":       added,
+	}
+	for name, want := range expected {
+		e, ok := pb.Lookup(name)
+		if !ok {
+			t.Fatalf("missing entry %q", name)
+		}
+		raw, err := io.ReadAll(e.RawReader())
+		if err != nil || !bytes.Equal(raw, want) {
+			t.Fatalf("%q raw mismatch: err=%v", name, err)
+		}
+		if e.HasBrotli() {
+			br, err := io.ReadAll(brotli.NewReader(e.BrotliReader()))
+			if err != nil || !bytes.Equal(br, want) {
+				t.Fatalf("%q brotli mismatch: err=%v", name, err)
+			}
+		}
+		if e.HasGzip() {
+			gr, err := gzip.NewReader(e.GzipReader())
+			if err != nil {
+				t.Fatalf("%q gzip open: %v", name, err)
+			}
+			gz, err := io.ReadAll(gr)
+			gr.Close()
+			if err != nil || !bytes.Equal(gz, want) {
+				t.Fatalf("%q gzip mismatch: err=%v", name, err)
+			}
+		}
 	}
 }

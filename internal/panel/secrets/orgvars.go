@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -116,24 +117,36 @@ func (l *orgLayer) value(ctx context.Context, key string) (string, bool, error) 
 // service. A reference to one that does not apply (another project, previews not allowed, no
 // such key) stays literal, so it never resolves to a value outside the variable's scope.
 func (l *orgLayer) expand(ctx context.Context, s string, buildOnly bool) (string, error) {
-	if len(l.vars) == 0 || !orgRef.MatchString(s) {
+	if len(l.vars) == 0 || !strings.Contains(s, "${{") {
 		return s, nil
 	}
-	var ferr error
-	out := orgRef.ReplaceAllStringFunc(s, func(m string) string {
-		key := orgRef.FindStringSubmatch(m)[1]
+	matches := orgRef.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s, nil
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, m := range matches {
+		b.WriteString(s[last:m[0]])
+		full := s[m[0]:m[1]]
+		key := s[m[2]:m[3]]
 		if v, ok := l.vars[key]; buildOnly && (!ok || !v.BuildTime) {
-			return m // a build only sees build-time org values, by reference too
+			b.WriteString(full)
+		} else {
+			val, ok, err := l.value(ctx, key)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				b.WriteString(full)
+			} else {
+				l.used[key] = true
+				b.WriteString(val)
+			}
 		}
-		val, ok, err := l.value(ctx, key)
-		if err != nil {
-			ferr = err
-		}
-		if !ok || err != nil {
-			return m
-		}
-		l.used[key] = true
-		return val
-	})
-	return out, ferr
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String(), nil
 }

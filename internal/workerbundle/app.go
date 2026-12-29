@@ -204,16 +204,19 @@ func WriteApp(dir string, a App) (string, error) {
 		df.WriteString("ARG BERTH_SECRETS_HASH\n")
 	}
 	df.WriteString("RUN" + mounts.String() + " " + argv(c.Build) + "\n")
-	// Fail the build, not the first start, when the build did not produce the entry module.
-	df.WriteString("RUN " + argv([]string{"test", "-f", c.Entry}) + "\n")
+	// Fail the build, not the first start, when the build did not produce the entry module,
+	// optional events/interceptor modules, or assets directory. Combine all checks into one
+	// argv-only RUN layer to avoid extra snapshot commits in BuildKit.
+	checks := []string{"test", "-f", c.Entry}
 	for _, p := range []string{c.Events, c.Interceptor} {
 		if p != "" {
-			df.WriteString("RUN " + argv([]string{"test", "-f", p}) + "\n")
+			checks = append(checks, "-a", "-f", p)
 		}
 	}
 	if c.Assets != "" {
-		df.WriteString("RUN " + argv([]string{"test", "-d", c.Assets}) + "\n")
+		checks = append(checks, "-a", "-d", c.Assets)
 	}
+	df.WriteString("RUN " + argv(checks) + "\n")
 	df.WriteString("ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + a.Database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \"" + AppDir + "/main.ts\"]\n")
 	if err := write("Dockerfile", df.String()); err != nil {
 		return "", fmt.Errorf("worker: %w", err)

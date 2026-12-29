@@ -780,6 +780,24 @@ func (a *Archiver) stream(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32
 	}
 }
 
+// walUploads bounds the segments uploading while more WAL is received, and with it the memory
+// they take (a copy and its compressed form each).
+const walUploads = 2
+
+// waitStatusEvery is how often the primary hears from a session that waits for an upload. It
+// ends a session that stays silent for wal_sender_timeout (60 s by default).
+const waitStatusEvery = time.Second
+
+// walUpload is a finished upload.
+type walUpload struct {
+	segno   uint64
+	partial bool
+	end     LSN    // archived up to here once everything before it is
+	buf     []byte // the copy of a complete segment, for reuse
+	bytes   int64
+	err     error
+}
+
 // leg streams one timeline. It returns the next timeline and its start when the server ends
 // this one; any other end is an error.
 func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, start LSN) (uint32, LSN, error) {
@@ -792,44 +810,84 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 		a.lastTLI, a.lastLSN = tli, start
 	}
 	a.mu.Unlock()
+
+	// Uploads run beside the stream, but only this goroutine reads their results, moves the
+	// archive's end and talks on rc.
+	upCtx, cancelUploads := context.WithCancel(ctx)
+	defer cancelUploads()
 	var (
+		results    = make(chan walUpload, walUploads)
+		inflight   int
+		free       [][]byte
+		done       = map[uint64]walUpload{} // finished ahead of an earlier segment
+		next       = start.SegNo(a.segSize) // the segment the archive waits for
+		uploadErr  error
+		failed     uint64 // the segment of uploadErr
+		advanced   bool   // the archive's end moved and the primary was not told yet
 		lastStatus = a.cfg.Now()
 		lastPart   = a.cfg.Now()
 		lastBeat   time.Time
-		// Track whether a .partial.gz was actually uploaded for the current segment so
-		// complete() skips blocking S3 DELETE calls when none was written. Always check
-		// the very first segment of a leg in case a prior run crashed after uploading a partial.
+		// The first segment may have an unfinished copy from an earlier run; later ones only
+		// when this leg uploaded it.
 		firstSeg   = true
 		hasPartial bool
 		partialSeg uint64
 	)
-	complete := func(segno uint64, data []byte) error {
-		uctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
-		n, err := putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, segno, false), a.cfg.Encryption, data)
-		if err != nil {
-			return fmt.Errorf("upload WAL segment: %w", err)
+	collect := func(u walUpload) {
+		inflight--
+		if u.buf != nil {
+			free = append(free, u.buf)
 		}
-		if firstSeg || (hasPartial && partialSeg == segno) {
-			// The unfinished copy is superseded; a failed delete only leaves a small object.
-			// If encryption was enabled mid-segment (across archiver restart), also clear any
-			// unencrypted partial copy on the first segment.
-			partialKey := a.segKey(tli, segno, true)
-			_ = a.cfg.Objects.Remove(uctx, partialKey)
-			if firstSeg {
-				if plainPartial, hadEnc := strings.CutSuffix(partialKey, ".enc"); hadEnc {
-					_ = a.cfg.Objects.Remove(uctx, plainPartial)
-				}
+		switch {
+		case u.err != nil && uploadErr == nil:
+			uploadErr, failed = u.err, u.segno
+		case u.err != nil:
+		case u.partial:
+			hasPartial, partialSeg = true, u.segno
+			a.archived(tli, u.end, u.bytes)
+			advanced = true
+		default:
+			done[u.segno] = u
+			for d, ok := done[next]; ok; d, ok = done[next] {
+				delete(done, next)
+				a.archived(tli, d.end, d.bytes)
+				next++
+				advanced = true
 			}
 		}
-		firstSeg = false
-		if hasPartial && partialSeg == segno {
-			hasPartial = false
+		if uploadErr != nil && failed == next {
+			cancelUploads() // nothing after the failed segment can count
 		}
-		a.archived(tli, SegLSN(segno+1, a.segSize), n)
-		return nil
 	}
-	sendStatus := func(reply bool) error {
+	// A lost replication connection says nothing about the uploads: what they finish is WAL
+	// the next session does not have to fetch and upload again.
+	defer func() {
+		for inflight > 0 {
+			collect(<-results)
+		}
+	}()
+	upload := func(u walUpload, data []byte, stale []string) {
+		inflight++
+		go func() {
+			uctx, cancel := context.WithTimeout(upCtx, 5*time.Minute)
+			defer cancel()
+			what := "upload WAL segment"
+			if u.partial {
+				what = "upload partial WAL segment"
+			}
+			u.bytes, u.err = putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, u.segno, u.partial), a.cfg.Encryption, data)
+			if u.err != nil {
+				u.err = fmt.Errorf("%s: %w", what, u.err)
+			} else {
+				// A failed delete only leaves a small object.
+				for _, key := range stale {
+					_ = a.cfg.Objects.Remove(uctx, key)
+				}
+			}
+			results <- u
+		}()
+	}
+	sendStatus := func() error {
 		a.mu.Lock()
 		flush := a.lastLSN
 		a.mu.Unlock()
@@ -840,29 +898,87 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 		buf = binary.BigEndian.AppendUint64(buf, uint64(flush))
 		buf = binary.BigEndian.AppendUint64(buf, uint64(flush))
 		buf = binary.BigEndian.AppendUint64(buf, uint64(a.cfg.Now().Sub(pgEpoch).Microseconds()))
-		if reply {
-			buf = append(buf, 1)
-		} else {
-			buf = append(buf, 0)
-		}
+		buf = append(buf, 0) // no reply wanted
 		rc.Frontend().Send(&pgproto3.CopyData{Data: buf})
-		return rc.Frontend().Flush()
+		if err := rc.Frontend().Flush(); err != nil {
+			return err
+		}
+		advanced, lastStatus = false, a.cfg.Now()
+		return nil
+	}
+	// waitUploads returns when at most n uploads are running; the primary keeps hearing from
+	// this session meanwhile.
+	waitUploads := func(n int) error {
+		if inflight <= n {
+			return uploadErr
+		}
+		t := time.NewTicker(waitStatusEvery)
+		defer t.Stop()
+		for inflight > n && uploadErr == nil {
+			select {
+			case u := <-results:
+				collect(u)
+			case <-t.C:
+				if err := sendStatus(); err != nil {
+					return err
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return uploadErr
+	}
+	complete := func(segno uint64, data []byte) error {
+		if err := waitUploads(walUploads - 1); err != nil {
+			return err
+		}
+		var buf []byte
+		if n := len(free); n > 0 {
+			buf, free = free[n-1], free[:n-1]
+		}
+		buf = append(buf[:0], data...) // the segmenter reuses data
+		// The unfinished copy is superseded. If encryption was turned on since it was written,
+		// it has the plain name.
+		var stale []string
+		if firstSeg || (hasPartial && partialSeg == segno) {
+			key := a.segKey(tli, segno, true)
+			stale = append(stale, key)
+			if plain, enc := strings.CutSuffix(key, ".enc"); enc && firstSeg {
+				stale = append(stale, plain)
+			}
+			hasPartial = false
+		}
+		firstSeg = false
+		upload(walUpload{segno: segno, end: SegLSN(segno+1, a.segSize), buf: buf}, buf, stale)
+		return nil
+	}
+	// uploadPartial stores the unfinished segment. Nothing may be in flight: its end counts as
+	// archived, so everything before it must be. It waits, as the segmenter owns the bytes.
+	uploadPartial := func() error {
+		segno, data, ok := seg.Partial()
+		if !ok || !seg.Dirty() {
+			return nil
+		}
+		upload(walUpload{segno: segno, partial: true, end: seg.Pos()}, data, nil)
+		if err := waitUploads(0); err != nil {
+			return err
+		}
+		seg.markClean()
+		return nil
 	}
 	tick := func() error {
+		for len(results) > 0 {
+			collect(<-results)
+		}
+		if uploadErr != nil {
+			return uploadErr
+		}
 		now := a.cfg.Now()
-		if now.Sub(lastPart) >= a.cfg.PartialEvery {
+		// While segments are uploading the archive's end moves anyway.
+		if inflight == 0 && now.Sub(lastPart) >= a.cfg.PartialEvery {
 			lastPart = now
-			if segno, data, ok := seg.Partial(); ok && seg.Dirty() {
-				uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				n, err := putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, segno, true), a.cfg.Encryption, data)
-				cancel()
-				if err != nil {
-					return fmt.Errorf("upload partial WAL segment: %w", err)
-				}
-				hasPartial = true
-				partialSeg = segno
-				seg.markClean()
-				a.archived(tli, seg.Pos(), n)
+			if err := uploadPartial(); err != nil {
+				return err
 			}
 		}
 		if now.Sub(lastBeat) >= a.cfg.HeartbeatEvery {
@@ -871,9 +987,8 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 				return err
 			}
 		}
-		if now.Sub(lastStatus) >= 10*time.Second {
-			lastStatus = now
-			return sendStatus(false)
+		if advanced || now.Sub(lastStatus) >= 10*time.Second {
+			return sendStatus()
 		}
 		return nil
 	}
@@ -909,17 +1024,6 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 					return 0, 0, err
 				}
 				a.update(func(s *Status) { s.Server = max(end, seg.Pos()) })
-				// A segment that just completed advanced the archived position: tell the
-				// primary at once so it can recycle.
-				a.mu.Lock()
-				done := a.lastLSN == seg.Pos()
-				a.mu.Unlock()
-				if done {
-					if err := sendStatus(false); err != nil {
-						return 0, 0, err
-					}
-					lastStatus = a.cfg.Now()
-				}
 			case 'k':
 				if len(m.Data) < 18 {
 					return 0, 0, errors.New("short keepalive")
@@ -927,26 +1031,20 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 				end := LSN(binary.BigEndian.Uint64(m.Data[1:9]))
 				a.update(func(s *Status) { s.Server = max(end, s.Server) })
 				if m.Data[17] == 1 {
-					if err := sendStatus(false); err != nil {
+					if err := sendStatus(); err != nil {
 						return 0, 0, err
 					}
-					lastStatus = a.cfg.Now()
 				}
 			}
 			if err := tick(); err != nil {
 				return 0, 0, err
 			}
 		case *pgproto3.CopyDone:
-			// The timeline ended (the primary was promoted past it): upload what it has, answer
-			// CopyDone and read the next timeline.
-			if segno, data, ok := seg.Partial(); ok && seg.Dirty() {
-				uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				n, err := putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, segno, true), a.cfg.Encryption, data)
-				cancel()
-				if err != nil {
-					return 0, 0, fmt.Errorf("upload partial WAL segment: %w", err)
-				}
-				a.archived(tli, seg.Pos(), n)
+			if err := waitUploads(0); err != nil {
+				return 0, 0, err
+			}
+			if err := uploadPartial(); err != nil {
+				return 0, 0, err
 			}
 			rc.Frontend().Send(&pgproto3.CopyDone{})
 			if err := rc.Frontend().Flush(); err != nil {

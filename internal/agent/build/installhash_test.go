@@ -2,13 +2,18 @@ package build
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/moby/buildkit/solver/pb"
+	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 	railpackbk "github.com/railwayapp/railpack/buildkit"
 	"github.com/railwayapp/railpack/core/plan"
@@ -133,5 +138,187 @@ func TestRailpackPlanPreservesWildcardSecretsNoUnkeyedHash(t *testing.T) {
 	badOut := marshalLLB(&narrowed)
 	if !strings.Contains(badOut, "alpine:latest") || !strings.Contains(badOut, "sha256sum") {
 		t.Fatal("expected narrowed secrets to trigger Railpack's alpine:latest / sha256sum path")
+	}
+}
+
+func TestBuildRailpackLLBSplitsInstallAndBuildSecretsHash(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+
+	extractSecretHashes := func(def *pb.Definition) (map[string]string, string) {
+		t.Helper()
+		mkfileData := map[string]string{}
+		var raw strings.Builder
+		opsByDgst := map[string]*pb.Op{}
+		for _, dt := range def.Def {
+			raw.Write(dt)
+			dgst := digest.FromBytes(dt).String()
+			var op pb.Op
+			if err := op.UnmarshalVT(dt); err != nil {
+				t.Fatal(err)
+			}
+			opsByDgst[dgst] = &op
+			if f := op.GetFile(); f != nil && len(f.Actions) == 1 {
+				if mk := f.Actions[0].GetMkfile(); mk != nil && mk.Path == "/secrets-hash" {
+					mkfileData[dgst] = string(mk.Data)
+				}
+			}
+		}
+		for _, meta := range def.Metadata {
+			for k, v := range meta.Description {
+				raw.WriteString(k + "=" + v + "\n")
+			}
+		}
+		byCmd := map[string]string{}
+		for _, op := range opsByDgst {
+			exec := op.GetExec()
+			if exec == nil {
+				continue
+			}
+			cmdLine := strings.Join(exec.Meta.Args, " ")
+			for _, mnt := range exec.Mounts {
+				if mnt.Dest == "/secrets-hash" && mnt.Input >= 0 && int(mnt.Input) < len(op.Inputs) {
+					if data, ok := mkfileData[op.Inputs[mnt.Input].Digest]; ok {
+						byCmd[cmdLine] = data
+					}
+				}
+			}
+		}
+		return byCmd, raw.String()
+	}
+
+	makePlan := func(installSecrets []string) *plan.BuildPlan {
+		installCmd := plan.ExecCommand{Cmd: "go mod download", CustomName: "custom install"}
+		return &plan.BuildPlan{
+			Secrets: []string{"BERTH", "BERTH_DEPLOYMENT_ID", "BERTH_GIT_COMMIT_SHA", "GOPRIVATE_TOKEN"},
+			Steps: []plan.Step{
+				{Name: "packages:mise", Inputs: []plan.Layer{{Image: "ghcr.io/railwayapp/railpack-builder:latest"}}},
+				{Name: "install", Inputs: []plan.Layer{{Step: "packages:mise"}}, Commands: []plan.Command{installCmd}, Secrets: installSecrets},
+				{Name: "build", Inputs: []plan.Layer{{Step: "install"}}, Commands: []plan.Command{plan.NewExecCommand("go build .")}, Secrets: []string{"*"}},
+			},
+			Deploy: plan.Deploy{Base: plan.Layer{Step: "build"}, StartCmd: "./app"},
+		}
+	}
+
+	buildFor := func(p *plan.BuildPlan, dep, sha, tok string) (installHash, buildHash, raw string, def *pb.Definition) {
+		t.Helper()
+		env := deployEnv(dep, sha)
+		env["GOPRIVATE_TOKEN"] = tok
+		def, imgBytes, err := buildRailpackLLB(context.Background(), p, railpackLLBOpts{
+			Platform:  "linux/amd64",
+			OrgKey:    key,
+			Env:       env,
+			CacheKey:  "org-proj",
+			SessionID: "sess-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(imgBytes) == 0 {
+			t.Fatal("empty image config JSON")
+		}
+		byCmd, rawStr := extractSecretHashes(def)
+		for cmd, h := range byCmd {
+			switch {
+			case strings.Contains(cmd, "go mod download"):
+				installHash = h
+			case strings.Contains(cmd, "go build"):
+				buildHash = h
+			}
+		}
+		return installHash, buildHash, rawStr, def
+	}
+
+	for _, tc := range []struct {
+		name           string
+		installSecrets []string
+	}{
+		{"wildcard", []string{"*"}},
+		{"narrowed", []string{"GOPRIVATE_TOKEN", "BERTH_DEPLOYMENT_ID"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := makePlan(tc.installSecrets)
+			i1, b1, raw1, def1 := buildFor(p, "dep_1", strings.Repeat("a", 40), "tok-1")
+			i2, b2, _, _ := buildFor(p, "dep_2", strings.Repeat("b", 40), "tok-1")
+			i3, b3, _, _ := buildFor(p, "dep_2", strings.Repeat("b", 40), "tok-2")
+
+			for _, forbidden := range []string{"alpine:latest", "sha256sum", "/used-secrets-hash", "hash used secrets", railpackStepTagPrefix} {
+				if strings.Contains(raw1, forbidden) {
+					t.Fatalf("LLB unexpectedly contains %q", forbidden)
+				}
+			}
+			if i1 == "" || b1 == "" {
+				t.Fatalf("missing secrets hashes: install=%q build=%q", i1, b1)
+			}
+			if i1 != i2 {
+				t.Fatalf("install hash changed across deployments: %q vs %q", i1, i2)
+			}
+			if b1 == b2 {
+				t.Fatal("build hash must change across deployments")
+			}
+			if i1 == b1 {
+				t.Fatal("install and build hashes must differ when deploy metadata is present")
+			}
+			if i3 == i2 || b3 == b2 {
+				t.Fatal("changing a real secret must invalidate both install and build steps")
+			}
+			// Verify original customname was preserved.
+			foundCustom := false
+			for _, meta := range def1.Metadata {
+				if meta.Description["llb.customname"] == "custom install" {
+					foundCustom = true
+				}
+			}
+			if !foundCustom {
+				t.Fatal("original custom install llb.customname was lost")
+			}
+		})
+	}
+}
+
+func TestVerifyMiseBinaryCachesChecksum(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "mise-test")
+	payload := []byte("mise-binary-v1")
+	if err := os.WriteFile(bin, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	want := hex.EncodeToString(sum[:])
+
+	var calls atomic.Int32
+	orig := miseHashFile
+	miseHashFile = func(p string) (string, error) {
+		calls.Add(1)
+		return orig(p)
+	}
+	t.Cleanup(func() {
+		miseHashFile = orig
+		miseVerifiedMu.Lock()
+		miseVerified = miseVerifyKey{}
+		miseVerifiedMu.Unlock()
+	})
+
+	if err := verifyMiseBinary(bin, want); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyMiseBinary(bin, want); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 hash call with cache hit on second call, got %d", got)
+	}
+	// Replacing the file with tampered content must invalidate the cache and fail.
+	tampered := filepath.Join(dir, "mise-tampered")
+	if err := os.WriteFile(tampered, []byte("tampered-binary-v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tampered, bin); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyMiseBinary(bin, want); err == nil {
+		t.Fatal("tampered binary must fail verification")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected re-hash after inode/content change, got %d", got)
 	}
 }

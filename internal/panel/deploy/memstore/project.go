@@ -21,11 +21,15 @@ func (o *orgStore) ProjectLiveDeployments(ctx context.Context, projectID string)
 	return o.newestDeployments(projectID, true), nil
 }
 
+func (o *orgStore) OrgLiveDeployments(ctx context.Context) ([]core.Deployment, error) {
+	return o.newestDeployments("", true), nil
+}
+
 func (o *orgStore) newestDeployments(projectID string, live bool) []core.Deployment {
 	defer o.lock()()
 	best := map[[2]string]*core.Deployment{}
 	for _, d := range o.s.deployments {
-		if d.OrgID != o.org || !o.inProject(d.ServiceID, projectID) || (live && d.Status != core.DeployLive) {
+		if d.OrgID != o.org || (projectID != "" && !o.inProject(d.ServiceID, projectID)) || (live && d.Status != core.DeployLive) {
 			continue
 		}
 		k := [2]string{d.ServiceID, d.EnvironmentID}

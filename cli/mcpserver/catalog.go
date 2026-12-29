@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -11,12 +10,14 @@ import (
 
 // Tool names.
 const (
-	toolContext = "berth_context"
-	toolSearch  = "berth_search"
-	toolRead    = "berth_read"
-	toolWrite   = "berth_write"
-	toolDeploy  = "berth_deploy"
-	toolLogs    = "berth_logs"
+	toolContext  = "berth_context"
+	toolSearch   = "berth_search"
+	toolRead     = "berth_read"
+	toolWrite    = "berth_write"
+	toolDeploy   = "berth_deploy"
+	toolLogs     = "berth_logs"
+	toolDiagnose = "berth_diagnose"
+	toolOverview = "berth_overview"
 )
 
 // highRiskGroups are hidden like high-risk scopes: they administer the platform itself.
@@ -163,13 +164,42 @@ type searchGroup struct {
 	Commands int    `json:"commands"`
 }
 
-var words = regexp.MustCompile(`[a-z0-9]+`)
+// queryWords extracts lowercase ASCII [a-z0-9]+ tokens from query without regexp overhead.
+func queryWords(s string) []string {
+	var out []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && !isASCIIWord(s[i]) {
+			i++
+		}
+		start := i
+		hasUpper := false
+		for i < len(s) && isASCIIWord(s[i]) {
+			if s[i] >= 'A' && s[i] <= 'Z' {
+				hasUpper = true
+			}
+			i++
+		}
+		if i > start {
+			if hasUpper {
+				out = append(out, strings.ToLower(s[start:i]))
+			} else {
+				out = append(out, s[start:i])
+			}
+		}
+	}
+	return out
+}
+
+func isASCIIWord(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
 
 // search scores visible commands against the query: name and group words count most, then the
 // description, the path and the parameter names. It caps the returned slice within maxBytes
 // without injecting string markers into commands, reporting truncated=true when trimmed.
-func (s *server) search(query, group, method string, limit, maxBytes int, defaults map[string]string) (any, bool) {
-	terms := words.FindAllString(strings.ToLower(query), -1)
+func (s *server) search(query, group, method string, limit, maxBytes int, defaults func(catalog.Command) map[string]string) (any, bool) {
+	terms := queryWords(query)
 	method = strings.ToUpper(method)
 	if len(terms) == 0 && group == "" && method == "" {
 		counts := map[string]int{}
@@ -196,32 +226,35 @@ func (s *server) search(query, group, method string, limit, maxBytes int, defaul
 			continue
 		}
 		score := 0
-		name := words.FindAllString(c.Name+" "+strings.Join(c.Aliases, " "), -1)
-		use := strings.ToLower(c.Use)
-		for _, t := range terms {
-			for _, w := range name {
-				switch {
-				case w == t:
-					score += 8
-				case strings.HasPrefix(w, t):
-					score += 4
+		if len(terms) > 0 {
+			name := c.SearchTokens()
+			use := c.UseLower()
+			params := c.ToolParams()
+			for _, t := range terms {
+				for _, w := range name {
+					switch {
+					case w == t:
+						score += 8
+					case strings.HasPrefix(w, t):
+						score += 4
+					}
 				}
-			}
-			if strings.Contains(use, t) {
-				score += 2
-			}
-			if strings.Contains(c.Path, t) {
-				score++
-			}
-			for _, p := range c.ToolParams() {
-				if strings.Contains(p.Name, t) {
+				if strings.Contains(use, t) {
+					score += 2
+				}
+				if strings.Contains(c.Path, t) {
 					score++
-					break
+				}
+				for _, p := range params {
+					if strings.Contains(p.Name, t) {
+						score++
+						break
+					}
 				}
 			}
-		}
-		if len(terms) > 0 && score == 0 {
-			continue
+			if score == 0 {
+				continue
+			}
 		}
 		hits = append(hits, scored{c, score})
 	}
@@ -234,7 +267,7 @@ func (s *server) search(query, group, method string, limit, maxBytes int, defaul
 		item := searchHit{Command: c.Name, Use: c.Use, Method: c.Method, Path: c.Path, Scope: c.Scope,
 			HighRisk: c.HighRisk || highRiskGroups[c.Group], ReadOnly: c.ReadOnly, Tool: s.access(c).tool,
 			Destructive: c.Destructive, Idempotent: c.Idempotent,
-			Params: s.schema(c, defaults), CLI: usage(c)}
+			Params: s.schema(c, defaults(c)), CLI: usage(c)}
 		itemBytes := size(item) + 1
 		if maxBytes > 0 && used+itemBytes > maxBytes {
 			truncated = true

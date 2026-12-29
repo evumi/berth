@@ -106,3 +106,43 @@ func TestBuildkitRuntimeChangeRecreatesOnlyIdleDaemonAndKeepsCache(t *testing.T)
 		}
 	}
 }
+
+// A build cancelled between starting the daemon and the remount leaves a running daemon with a
+// read-only cgroup mount, so a later build must do the remount.
+func TestBuildkitRemountsCgroupsOnRunningDaemon(t *testing.T) {
+	t.Setenv(buildkitGHCRMirrorsEnv, "")
+	cfg := &Config{NamePrefix: "berth-test-", BuildkitImage: DefaultBuildkitImage, StartTimeout: time.Nanosecond}
+	m := newDaemons(nil, cfg, slog.Default())
+	sp := m.spec(ModeStandard)
+	var firstExec string
+	cli, err := client.New(client.WithHost("http://docker.test"), client.WithAPIVersion("1.56"), client.WithHTTPClient(&http.Client{Transport: buildRoundTripper(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, `{}`
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/berth-test-org/json"):
+			encoded, _ := json.Marshal(map[string]any{"Config": map[string]any{"Labels": map[string]string{
+				LabelBuildkit: "1", LabelOrg: "org", labelMode: string(ModeStandard), labelImage: sp.image, labelLimits: m.limitsKey(), labelRuntime: sp.runtimeKey(),
+			}}, "State": map[string]bool{"Running": true}})
+			body = string(encoded)
+		case strings.HasSuffix(r.URL.Path, "/exec"):
+			raw, _ := io.ReadAll(r.Body)
+			if firstExec == "" {
+				firstExec = string(raw)
+			}
+			status, body = http.StatusInternalServerError, `{"message":"stop"}`
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	m.docker = cli
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := m.ensureMode(ctx, pool{org: "org"}, ModeStandard, newLineWriter(NewRedactor(nil), nil)); err == nil {
+		t.Fatal("fake must stop at the first exec")
+	}
+	if !strings.Contains(firstExec, "remount,rw") {
+		t.Fatalf("first exec on a running daemon = %q, want the cgroup remount", firstExec)
+	}
+}

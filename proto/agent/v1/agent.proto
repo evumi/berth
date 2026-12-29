@@ -1590,7 +1590,14 @@ message VolumeMount {
   string from_service = 3;
 }
 
-message RegistryAuth { string server = 1; string username = 2; string password = 3; }
+message RegistryAuth {
+  string server = 1;
+  string username = 2;
+  string password = 3;
+  // Optional PEM CA certificate for the panel's internal registry so buildkitd can trust it
+  // for direct image pushes and remote registry build caches.
+  string ca_pem = 4;
+}
 
 message StopContainer {
   string container_id = 1;
@@ -1666,6 +1673,10 @@ message PullImage {
   // matches this commit SHA. The panel must require matching PullImageResult proof, since
   // older agents ignore this field and report an unverified success.
   string expected_revision = 4;
+  // Optional tenant scope so PullImage records the pulled digest in PullLedger and RunContainer
+  // skips a redundant second pull.
+  string org_id = 5;
+  string project_id = 6;
 }
 
 message PullImageResult {
@@ -3022,11 +3033,23 @@ message SandboxSnapshotResult {
   string sha256 = 2;
 }
 
+// Warm container target for SandboxPoolSync carrying template resource dimensions so warm
+// containers match non-default templates (e.g. code-interpreter).
+message SandboxPoolTarget {
+  string image = 1;
+  int32 count = 2;
+  int32 cpu_milli = 3;
+  int32 memory_mb = 4;
+  int32 disk_mb = 5;
+  int32 pids_limit = 6;
+}
+
 // P1b: sync background template image pre-pull list and opt-in warm empty container counts (default 0).
 message SandboxPoolSync {
   repeated string prepull_images = 1;
   map<string, int32> warm_pool = 2; // image -> desired idle warm container count (0 = disabled)
   bool use_runsc = 3;
+  repeated SandboxPoolTarget warm_targets = 4;
 }
 
 // Ephemeral container telemetry for one running sandbox (reported on Heartbeat only when active > 0).

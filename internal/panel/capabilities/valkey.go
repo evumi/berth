@@ -76,7 +76,7 @@ p=$(printf 'berth-probe:%s' "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
 ph=$(printf '%s' "$p" | sha256sum | cut -c1-64)
 { echo "user default on #$h ~* &* +@all"; echo "user berth-probe on #$ph -@all +role +ping"; grep -v -e '^user default ' -e '^user berth-probe ' "$f" 2>/dev/null || true; } > "$f.new"
 mv "$f.new" "$f"
-set -- --appendonly yes --appendfsync everysec --databases 1 --maxmemory MAXMEMORYmb --maxmemory-policy noeviction --aclfile "$f"
+set -- --appendonly yes --appendfsync always --databases 1 --maxmemory MAXMEMORYmb --maxmemory-policy noeviction --aclfile "$f"
 if [ -n "${BERTH_ROLE:-}" ]; then
 	cfg=/data/berth-valkey.conf
 	role=$BERTH_ROLE

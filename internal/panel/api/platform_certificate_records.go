@@ -56,7 +56,7 @@ type certificateInventoryEntry struct {
 func (s *server) getPlatformCertificateRecords(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	sys := s.d.Store.System()
-	certificates, err := sys.Certificates(ctx)
+	certificates, err := sys.CertificatesMeta(ctx)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

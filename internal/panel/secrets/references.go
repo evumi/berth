@@ -143,6 +143,8 @@ func (b *Box) DiscoverServiceReferences(
 		}
 	}
 
+	envWideStaticMatches := map[string]map[string]string{}
+
 	for i := range sources {
 		svc := &sources[i]
 		if svc.Deleting || svc.Platform != "" || svc.Source.Type == core.SourceDatabase {
@@ -161,7 +163,7 @@ func (b *Box) DiscoverServiceReferences(
 			}
 		}
 		expandOrg := func(raw string) (string, error) {
-			if len(appOrg) == 0 || !orgRef.MatchString(raw) {
+			if len(appOrg) == 0 || !strings.Contains(raw, "${{") || !orgRef.MatchString(raw) {
 				return raw, nil
 			}
 			var ferr error
@@ -199,12 +201,25 @@ func (b *Box) DiscoverServiceReferences(
 			}
 		}
 		// 2. Environment-wide variables not overridden by this service.
+		// Pre-matched once for env-wide vars without ${{ org.* }} references.
 		for _, v := range envWide {
 			if seenKey[v.Key] {
 				continue
 			}
 			seenKey[v.Key] = true
-			val, err := expandOrg(string(envWidePlain[v.Key]))
+			raw := string(envWidePlain[v.Key])
+			if !strings.Contains(raw, "${{") {
+				matches, cached := envWideStaticMatches[v.Key]
+				if !cached {
+					matches = idx.matchValue(v.Key, raw)
+					envWideStaticMatches[v.Key] = matches
+				}
+				for dstID, kind := range matches {
+					record(svc.ID, dstID, v.Key, kind)
+				}
+				continue
+			}
+			val, err := expandOrg(raw)
 			if err != nil {
 				return nil, err
 			}

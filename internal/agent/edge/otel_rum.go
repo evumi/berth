@@ -2,11 +2,11 @@ package edge
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	randv2 "math/rand/v2"
 	"mime"
 	"net/http"
 	"slices"
@@ -35,6 +35,11 @@ const (
 	edgeSpanHostReqPerSec      = 20.0      // per-host edge span emission rate limit
 	edgeSpanHostBurst          = 40
 	maxEdgeSpanHostBuckets     = 1024
+	edgeSpanBatchSize          = 128
+	edgeSpanFlushInterval      = 150 * time.Millisecond
+	edgeSpanMaxQueue           = 1024 // spans held per tracer, until they are sent
+	edgeSpanMaxQueuePerHost    = 256
+	edgeSpanSendersPerTracer   = 8
 	rumIPReqPerSec             = 0.5 // 30 req/min per (host, clientIP)
 	rumIPBurst                 = 10
 	rumHostReqPerSec           = 5.0 // 300 req/min per host
@@ -68,6 +73,30 @@ type OTelEdgeSpanStats struct {
 	DroppedInFlight  uint64
 }
 
+type edgeSpanEntry struct {
+	tracer       OTelEdgeTracer
+	profile      *core.OTelRUMProfile
+	host         string
+	rid          string
+	berthID      string
+	traceID      string
+	spanID       string
+	parentSpanID string
+	method       string
+	path         string
+	status       int
+	startNS      int64
+	endNS        int64
+}
+
+// edgeSpanSends is one tracer's share: a tracer that does not answer fills its own queue and
+// keeps its own senders busy, never another's.
+type edgeSpanSends struct {
+	queued  int               // spans not sent yet, batched or not
+	batches [][]edgeSpanEntry // one deployment each
+	senders int
+}
+
 type otelRUMState struct {
 	now                     func() time.Time
 	mu                      sync.Mutex
@@ -83,12 +112,23 @@ type otelRUMState struct {
 	edgeSpanEmitted         uint64
 	edgeSpanDroppedRate     uint64
 	edgeSpanDroppedInFlight uint64
+
+	// Edge root spans wait here for edgeSpanFlushInterval, or until edgeSpanBatchSize of them.
+	edgeQueue      []edgeSpanEntry
+	edgeHostQueued map[string]int
+	edgeSends      map[OTelEdgeTracer]*edgeSpanSends
+	edgeTimerSet   bool
+	edgeClosed     bool
+	edgeSenders    sync.WaitGroup
+	edgeCtx        context.Context // ends the sends still running when close gives up on them
+	edgeCancel     context.CancelFunc
 }
 
 func newOTelRUMState(now func() time.Time) *otelRUMState {
 	if now == nil {
 		now = time.Now
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &otelRUMState{
 		now:            now,
 		hostFlight:     map[string]int{},
@@ -96,7 +136,167 @@ func newOTelRUMState(now func() time.Time) *otelRUMState {
 		ipByHost:       map[string]map[string]*rumBucket{},
 		edgeHostFlight: map[string]int{},
 		edgeHostLimit:  map[string]*rumBucket{},
+		edgeHostQueued: map[string]int{},
+		edgeSends:      map[OTelEdgeTracer]*edgeSpanSends{},
+		edgeCtx:        ctx,
+		edgeCancel:     cancel,
 	}
+}
+
+func (st *otelRUMState) enqueueEdgeSpan(entry edgeSpanEntry) bool {
+	if entry.tracer == nil || entry.profile == nil {
+		return false
+	}
+	now := st.now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.edgeClosed {
+		return false
+	}
+	sends := st.edgeSends[entry.tracer]
+	if sends != nil && sends.queued >= edgeSpanMaxQueue || st.edgeHostQueued[entry.host] >= edgeSpanMaxQueuePerHost {
+		st.edgeSpanDroppedInFlight++
+		return false
+	}
+	hb := st.edgeHostLimit[entry.host]
+	if hb == nil {
+		if len(st.edgeHostLimit) >= maxEdgeSpanHostBuckets {
+			st.sweepIdleLocked(now, entry.host)
+		}
+		if len(st.edgeHostLimit) >= maxEdgeSpanHostBuckets {
+			evictOldestIP(st.edgeHostLimit)
+		}
+		hb = &rumBucket{lim: rate.NewLimiter(rate.Limit(edgeSpanHostReqPerSec), edgeSpanHostBurst)}
+		st.edgeHostLimit[entry.host] = hb
+	}
+	hb.lastSeen = now
+	if !hb.lim.AllowN(now, 1) {
+		st.edgeSpanDroppedRate++
+		return false
+	}
+
+	if sends == nil {
+		sends = &edgeSpanSends{}
+		st.edgeSends[entry.tracer] = sends
+	}
+	sends.queued++
+	st.edgeHostQueued[entry.host]++
+	st.edgeSpanEmitted++
+	st.edgeQueue = append(st.edgeQueue, entry)
+	if len(st.edgeQueue) >= edgeSpanBatchSize {
+		st.flushEdgeSpansLocked()
+	} else if !st.edgeTimerSet {
+		st.edgeTimerSet = true
+		time.AfterFunc(edgeSpanFlushInterval, func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			st.edgeTimerSet = false
+			st.flushEdgeSpansLocked()
+		})
+	}
+	return true
+}
+
+const edgeSpanShutdownTimeout = 5 * time.Second
+
+// flushEdgeSpansLocked hands the waiting spans to their tracers' senders, one batch per
+// deployment (a request to the plugin carries one identity). Caller holds mu.
+func (st *otelRUMState) flushEdgeSpansLocked() {
+	type groupKey struct {
+		tracer   OTelEdgeTracer
+		orgID    string
+		projID   string
+		envID    string
+		svcID    string
+		deployID string
+		svcName  string
+	}
+	var order []groupKey
+	groups := make(map[groupKey][]edgeSpanEntry, 4)
+	for _, e := range st.edgeQueue {
+		k := groupKey{
+			tracer:   e.tracer,
+			orgID:    e.profile.OrgID,
+			projID:   e.profile.ProjectID,
+			envID:    e.profile.EnvironmentID,
+			svcID:    e.profile.ServiceID,
+			deployID: e.profile.DeploymentID,
+			svcName:  e.profile.ServiceName,
+		}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], e)
+	}
+	st.edgeQueue = nil
+	for _, k := range order {
+		sends := st.edgeSends[k.tracer]
+		sends.batches = append(sends.batches, groups[k])
+		if sends.senders < edgeSpanSendersPerTracer {
+			sends.senders++
+			st.edgeSenders.Add(1)
+			go st.sendEdgeSpans(k.tracer, sends)
+		}
+	}
+}
+
+// sendEdgeSpans sends the tracer's batches until none is left.
+func (st *otelRUMState) sendEdgeSpans(tracer OTelEdgeTracer, sends *edgeSpanSends) {
+	defer st.edgeSenders.Done()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for len(sends.batches) > 0 {
+		batch := sends.batches[0]
+		sends.batches[0] = nil
+		sends.batches = sends.batches[1:]
+		st.mu.Unlock()
+		sendEdgeSpanBatch(st.edgeCtx, tracer, batch)
+		st.mu.Lock()
+		sends.queued -= len(batch)
+		for _, e := range batch {
+			if st.edgeHostQueued[e.host]--; st.edgeHostQueued[e.host] <= 0 {
+				delete(st.edgeHostQueued, e.host)
+			}
+		}
+	}
+	sends.senders--
+	if sends.queued == 0 {
+		delete(st.edgeSends, tracer)
+	}
+}
+
+func sendEdgeSpanBatch(ctx context.Context, tracer OTelEdgeTracer, batch []edgeSpanEntry) {
+	if ctx.Err() != nil {
+		return
+	}
+	profile := batch[0].profile
+	body := buildEdgeSpanBatchOTLPJSON(profile.ServiceName, batch)
+	if len(body) == 0 {
+		return
+	}
+	// The headers name one request; the spans of a larger batch each name their own.
+	rid, berthID := "", ""
+	if len(batch) == 1 {
+		rid, berthID = batch[0].rid, batch[0].berthID
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = tracer.IngestEdgeSpan(ctx, profile, rid, berthID, body)
+}
+
+// close sends what is queued, for at most edgeSpanShutdownTimeout.
+func (st *otelRUMState) close() {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.edgeClosed = true
+	st.flushEdgeSpansLocked()
+	st.mu.Unlock()
+	t := time.AfterFunc(edgeSpanShutdownTimeout, st.edgeCancel)
+	defer t.Stop()
+	st.edgeSenders.Wait()
+	st.edgeCancel()
 }
 
 func (st *otelRUMState) sweepIdleLocked(now time.Time, keepHost string) {
@@ -539,8 +739,19 @@ func truncateUTF8(s string, maxBytes int) string {
 }
 
 func randHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
+	var buf [16]byte
+	b := buf[:nBytes]
+	rng := ridRandPool.Get().(*randv2.ChaCha8)
+	v1 := rng.Uint64()
+	var v2 uint64
+	if nBytes > 8 {
+		v2 = rng.Uint64()
+	}
+	ridRandPool.Put(rng)
+	binary.LittleEndian.PutUint64(buf[:8], v1)
+	if nBytes > 8 {
+		binary.LittleEndian.PutUint64(buf[8:16], v2)
+	}
 	// Guarantee non-zero per W3C Trace Context spec.
 	allZero := true
 	for _, v := range b {
@@ -552,7 +763,9 @@ func randHex(nBytes int) string {
 	if allZero {
 		b[len(b)-1] = 1
 	}
-	return hex.EncodeToString(b)
+	var out [32]byte
+	hex.Encode(out[:nBytes*2], b)
+	return string(out[:nBytes*2])
 }
 
 type edgeTraceResponseWriter struct {
@@ -635,24 +848,39 @@ func (s *Server) startEdgeTrace(w http.ResponseWriter, r *http.Request, e *hostE
 		if !sampled && status < 500 {
 			return
 		}
-		release, allowed := s.rum.allowAndAcquireEdgeSpan(host)
-		if !allowed {
-			return
-		}
-		go func() {
-			defer release()
-			body := buildEdgeSpanOTLPJSON(profile.ServiceName, traceID, edgeSpanID, parentSpanID, method, path, host, status, startNS, endNS)
-			if len(body) == 0 {
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = tracer.IngestEdgeSpan(ctx, profile, rid, berthID, body)
-		}()
+		s.rum.enqueueEdgeSpan(edgeSpanEntry{
+			tracer:       tracer,
+			profile:      profile,
+			host:         host,
+			rid:          rid,
+			berthID:      berthID,
+			traceID:      traceID,
+			spanID:       edgeSpanID,
+			parentSpanID: parentSpanID,
+			method:       method,
+			path:         path,
+			status:       status,
+			startNS:      startNS,
+			endNS:        endNS,
+		})
 	}
 }
 
 func buildEdgeSpanOTLPJSON(serviceName, traceID, spanID, parentSpanID, method, path, host string, status int, startNS, endNS int64) []byte {
+	return buildEdgeSpanBatchOTLPJSON(serviceName, []edgeSpanEntry{{
+		traceID:      traceID,
+		spanID:       spanID,
+		parentSpanID: parentSpanID,
+		method:       method,
+		path:         path,
+		host:         host,
+		status:       status,
+		startNS:      startNS,
+		endNS:        endNS,
+	}})
+}
+
+func buildEdgeSpanBatchOTLPJSON(serviceName string, entries []edgeSpanEntry) []byte {
 	type anyVal struct {
 		StringValue string `json:"stringValue,omitempty"`
 		IntValue    string `json:"intValue,omitempty"`
@@ -661,27 +889,50 @@ func buildEdgeSpanOTLPJSON(serviceName, traceID, spanID, parentSpanID, method, p
 		Key   string `json:"key"`
 		Value anyVal `json:"value"`
 	}
-	statusCode := 1 // OK
-	if status >= 500 {
-		statusCode = 2 // ERROR
+	type spanStatus struct {
+		Code int `json:"code"`
 	}
-	span := map[string]any{
-		"traceId":           traceID,
-		"spanId":            spanID,
-		"name":              method + " " + path,
-		"kind":              2, // SPAN_KIND_SERVER
-		"startTimeUnixNano": strconv.FormatInt(startNS, 10),
-		"endTimeUnixNano":   strconv.FormatInt(endNS, 10),
-		"status":            map[string]any{"code": statusCode},
-		"attributes": []kv{
-			{Key: "http.request.method", Value: anyVal{StringValue: method}},
-			{Key: "url.path", Value: anyVal{StringValue: path}},
-			{Key: "server.address", Value: anyVal{StringValue: host}},
-			{Key: "http.response.status_code", Value: anyVal{IntValue: strconv.Itoa(status)}},
-		},
+	type spanDoc struct {
+		TraceID           string     `json:"traceId"`
+		SpanID            string     `json:"spanId"`
+		ParentSpanID      string     `json:"parentSpanId,omitempty"`
+		Name              string     `json:"name"`
+		Kind              int        `json:"kind"`
+		StartTimeUnixNano string     `json:"startTimeUnixNano"`
+		EndTimeUnixNano   string     `json:"endTimeUnixNano"`
+		Status            spanStatus `json:"status"`
+		Attributes        []kv       `json:"attributes"`
 	}
-	if parentSpanID != "" {
-		span["parentSpanId"] = parentSpanID
+	spans := make([]spanDoc, 0, len(entries))
+	for _, e := range entries {
+		statusCode := 1 // OK
+		if e.status >= 500 {
+			statusCode = 2 // ERROR
+		}
+		attrs := make([]kv, 0, 6)
+		attrs = append(attrs,
+			kv{Key: "http.request.method", Value: anyVal{StringValue: e.method}},
+			kv{Key: "url.path", Value: anyVal{StringValue: e.path}},
+			kv{Key: "server.address", Value: anyVal{StringValue: e.host}},
+			kv{Key: "http.response.status_code", Value: anyVal{IntValue: strconv.Itoa(e.status)}},
+		)
+		if e.rid != "" {
+			attrs = append(attrs, kv{Key: "berth.request_id", Value: anyVal{StringValue: e.rid}})
+		}
+		if e.berthID != "" {
+			attrs = append(attrs, kv{Key: "berth.id", Value: anyVal{StringValue: e.berthID}})
+		}
+		spans = append(spans, spanDoc{
+			TraceID:           e.traceID,
+			SpanID:            e.spanID,
+			ParentSpanID:      e.parentSpanID,
+			Name:              e.method + " " + e.path,
+			Kind:              2, // SPAN_KIND_SERVER
+			StartTimeUnixNano: strconv.FormatInt(e.startNS, 10),
+			EndTimeUnixNano:   strconv.FormatInt(e.endNS, 10),
+			Status:            spanStatus{Code: statusCode},
+			Attributes:        attrs,
+		})
 	}
 	payload := map[string]any{
 		"resourceSpans": []any{
@@ -694,7 +945,7 @@ func buildEdgeSpanOTLPJSON(serviceName, traceID, spanID, parentSpanID, method, p
 				"scopeSpans": []any{
 					map[string]any{
 						"scope": map[string]any{"name": "berth.edge"},
-						"spans": []any{span},
+						"spans": spans,
 					},
 				},
 			},

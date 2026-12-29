@@ -246,7 +246,7 @@ func (h *orgHandle) preloadTraceSourceMaps(ctx context.Context, traces []otelwir
 		h.writeMu.RLock()
 		defer h.writeMu.RUnlock()
 
-		db, derr := h.getTracesDB(ctx, false, now)
+		db, derr := h.getTracesReadDB(ctx, now)
 		if derr != nil {
 			openErr = derr
 			return
@@ -615,22 +615,251 @@ func buildSampleAttrsJSON(spanAttrs, eventAttrs map[string]string) string {
 }
 
 func upsertExtractedError(ctx context.Context, tx *sql.Tx, ev extractedErrorEvent, now time.Time) error {
-	if ev.orgID == "" || ev.serviceID == "" {
+	return upsertExtractedErrorsBatch(ctx, tx, []extractedErrorEvent{ev}, now)
+}
+
+type errIssueKey struct {
+	orgID         string
+	serviceID     string
+	environmentID string
+	fingerprint   string
+}
+
+type errRegCheck struct {
+	tsMs                int64
+	deploymentID        string
+	deploymentCreatedAt int64
+}
+
+type aggregatedErrorGroup struct {
+	key         errIssueKey
+	fp          FingerprintResult
+	projectID   string
+	count       int64
+	firstSeenAt int64
+	firstDep    string
+	firstSHA    string
+	lastSeenAt  int64
+	lastDep     string
+	lastSHA     string
+	sampleTrace string
+	sampleSpan  string
+	sampleMsg   string
+	sampleStack string
+	sampleRoute string
+	sampleAttrs string
+	regChecks   []errRegCheck
+	buckets1h   map[int64]int64
+	buckets1m   map[int64]int64
+}
+
+func checkRegressionTrigger(resolvedAt int64, resolvedDepID string, resolvedDepAt int64, rc errRegCheck) bool {
+	if rc.deploymentID != "" {
+		if rc.deploymentID != resolvedDepID && rc.tsMs >= resolvedAt-regressionDeploySkewMS {
+			switch {
+			case rc.deploymentCreatedAt > 0 && resolvedDepAt > 0:
+				return rc.deploymentCreatedAt > resolvedDepAt
+			case rc.deploymentCreatedAt > 0 && resolvedDepID == "":
+				return rc.deploymentCreatedAt >= (resolvedAt-regressionDeploySkewMS)*1e6
+			case resolvedDepID != "" && resolvedDepAt == 0:
+				return rc.deploymentCreatedAt == 0 || rc.deploymentCreatedAt >= (resolvedAt-regressionDeploySkewMS)*1e6
+			case resolvedDepID == "" && rc.tsMs > resolvedAt+regressionNoDeployGrace:
+				return true
+			}
+		}
+		return false
+	}
+	return rc.tsMs > resolvedAt+regressionNoDeployGrace
+}
+
+// upsertExtractedErrorsBatch pre-aggregates duplicate error fingerprints and hourly/minute
+// bucket counts in memory before persisting them with prepared statements, eliminating
+// per-event read/modify/write amplification during error spikes.
+func upsertExtractedErrorsBatch(ctx context.Context, tx *sql.Tx, events []extractedErrorEvent, now time.Time) error {
+	if len(events) == 0 {
 		return nil
 	}
 	minMS := now.Add(-time.Duration(DefaultRetentionDays) * 24 * time.Hour).UnixMilli()
 	maxMS := now.Add(clockSkewFuture).UnixMilli()
-	tsMs := ev.eventTsMs
-	if tsMs <= 0 || tsMs < minMS || tsMs > maxMS {
-		tsMs = now.UTC().UnixMilli()
+	nowMS := now.UTC().UnixMilli()
+
+	groups := make(map[errIssueKey]*aggregatedErrorGroup, min(len(events), 64))
+	order := make([]*aggregatedErrorGroup, 0, min(len(events), 64))
+
+	for _, ev := range events {
+		if ev.orgID == "" || ev.serviceID == "" {
+			continue
+		}
+		tsMs := ev.eventTsMs
+		if tsMs <= 0 || tsMs < minMS || tsMs > maxMS {
+			tsMs = nowMS
+		}
+		fp := ComputeFingerprint(FingerprintInput{
+			ErrorType:  ev.errorType,
+			Message:    ev.message,
+			Stacktrace: ev.stacktrace,
+			Route:      ev.route,
+			SpanName:   ev.spanName,
+		})
+		k := errIssueKey{
+			orgID:         ev.orgID,
+			serviceID:     ev.serviceID,
+			environmentID: ev.environmentID,
+			fingerprint:   fp.Fingerprint,
+		}
+		b1h := (tsMs / hourMS) * hourMS
+		b1m := (tsMs / minuteMS) * minuteMS
+
+		g := groups[k]
+		if g == nil {
+			g = &aggregatedErrorGroup{
+				key:         k,
+				fp:          fp,
+				projectID:   ev.projectID,
+				count:       1,
+				firstSeenAt: tsMs,
+				firstDep:    ev.deploymentID,
+				firstSHA:    ev.commitSHA,
+				lastSeenAt:  tsMs,
+				lastDep:     ev.deploymentID,
+				lastSHA:     ev.commitSHA,
+				sampleTrace: ev.traceID,
+				sampleSpan:  ev.spanID,
+				sampleMsg:   ev.message,
+				sampleStack: ev.stacktrace,
+				sampleRoute: ev.route,
+				sampleAttrs: ev.attrsJSON,
+				regChecks:   []errRegCheck{{tsMs: tsMs, deploymentID: ev.deploymentID, deploymentCreatedAt: ev.deploymentCreatedAt}},
+				buckets1h:   map[int64]int64{b1h: 1},
+				buckets1m:   map[int64]int64{b1m: 1},
+			}
+			groups[k] = g
+			order = append(order, g)
+			continue
+		}
+
+		g.count++
+		g.buckets1h[b1h]++
+		g.buckets1m[b1m]++
+		if g.projectID == "" && ev.projectID != "" {
+			g.projectID = ev.projectID
+		}
+		if tsMs < g.firstSeenAt {
+			g.firstSeenAt = tsMs
+			if ev.deploymentID != "" {
+				g.firstDep = ev.deploymentID
+			}
+			if ev.commitSHA != "" {
+				g.firstSHA = ev.commitSHA
+			}
+		}
+		if tsMs >= g.lastSeenAt {
+			g.lastSeenAt = tsMs
+			if ev.deploymentID != "" {
+				g.lastDep = ev.deploymentID
+			}
+			if ev.commitSHA != "" {
+				g.lastSHA = ev.commitSHA
+			}
+			if ev.traceID != "" {
+				g.sampleTrace = ev.traceID
+			}
+			if ev.spanID != "" {
+				g.sampleSpan = ev.spanID
+			}
+			if ev.message != "" {
+				g.sampleMsg = ev.message
+			}
+			if ev.stacktrace != "" {
+				g.sampleStack = ev.stacktrace
+			}
+			if ev.route != "" {
+				g.sampleRoute = ev.route
+			}
+			if ev.attrsJSON != "" && ev.attrsJSON != "{}" {
+				g.sampleAttrs = ev.attrsJSON
+			}
+		} else if g.sampleStack == "" && ev.stacktrace != "" {
+			g.sampleStack = ev.stacktrace
+		}
+		g.regChecks = append(g.regChecks, errRegCheck{
+			tsMs:                tsMs,
+			deploymentID:        ev.deploymentID,
+			deploymentCreatedAt: ev.deploymentCreatedAt,
+		})
 	}
-	fp := ComputeFingerprint(FingerprintInput{
-		ErrorType:  ev.errorType,
-		Message:    ev.message,
-		Stacktrace: ev.stacktrace,
-		Route:      ev.route,
-		SpanName:   ev.spanName,
-	})
+	if len(order) == 0 {
+		return nil
+	}
+
+	selStmt, err := tx.PrepareContext(ctx, `SELECT id, project_id, status, resolved_at, resolved_in_deployment_id, resolved_in_deployment_at, regressed_at,
+		first_seen_at, first_deployment_id, first_commit_sha,
+		last_seen_at, last_deployment_id, last_commit_sha,
+		sample_trace_id, sample_span_id, sample_message, sample_stacktrace, sample_route, sample_attrs_json
+		FROM error_issues
+		WHERE org_id = ? AND service_id = ? AND environment_id = ? AND fingerprint = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = selStmt.Close() }()
+
+	insIssueStmt, err := tx.PrepareContext(ctx, `INSERT INTO error_issues (
+		id, org_id, project_id, service_id, environment_id, fingerprint,
+		error_type, title, culprit, status,
+		first_seen_at, first_deployment_id, first_commit_sha,
+		last_seen_at, last_deployment_id, last_commit_sha,
+		total_count, sample_trace_id, sample_span_id, sample_message,
+		sample_stacktrace, sample_route, sample_attrs_json
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = insIssueStmt.Close() }()
+
+	updIssueStmt, err := tx.PrepareContext(ctx, `UPDATE error_issues SET
+		project_id = ?,
+		status = ?,
+		regressed_at = ?,
+		first_seen_at = ?,
+		first_deployment_id = ?,
+		first_commit_sha = ?,
+		last_seen_at = ?,
+		last_deployment_id = ?,
+		last_commit_sha = ?,
+		total_count = total_count + ?,
+		sample_trace_id = ?,
+		sample_span_id = ?,
+		sample_message = ?,
+		sample_stacktrace = ?,
+		sample_route = ?,
+		sample_attrs_json = ?
+		WHERE id = ? AND org_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = updIssueStmt.Close() }()
+
+	ins1hStmt, err := tx.PrepareContext(ctx, `INSERT INTO error_buckets_1h(issue_id, org_id, bucket_ts, count)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(issue_id, bucket_ts) DO UPDATE SET count = count + excluded.count`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ins1hStmt.Close() }()
+
+	ins1mIssueStmt, err := tx.PrepareContext(ctx, `INSERT INTO error_issue_buckets_1m(issue_id, org_id, bucket_ts, count)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(issue_id, bucket_ts) DO UPDATE SET count = count + excluded.count`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ins1mIssueStmt.Close() }()
+
+	type svc1mKey struct {
+		orgID, svcID, envID string
+		bucketTS            int64
+	}
+	svc1mCounts := map[svc1mKey]int64{}
 
 	type existingIssue struct {
 		id                     string
@@ -654,190 +883,149 @@ func upsertExtractedError(ctx context.Context, tx *sql.Tx, ev extractedErrorEven
 		sampleAttrsJSON        string
 	}
 
-	var ex existingIssue
-	err := tx.QueryRowContext(ctx, `SELECT id, project_id, status, resolved_at, resolved_in_deployment_id, resolved_in_deployment_at, regressed_at,
-		first_seen_at, first_deployment_id, first_commit_sha,
-		last_seen_at, last_deployment_id, last_commit_sha,
-		sample_trace_id, sample_span_id, sample_message, sample_stacktrace, sample_route, sample_attrs_json
-		FROM error_issues
-		WHERE org_id = ? AND service_id = ? AND environment_id = ? AND fingerprint = ?`,
-		ev.orgID, ev.serviceID, ev.environmentID, fp.Fingerprint,
-	).Scan(
-		&ex.id, &ex.projectID, &ex.status, &ex.resolvedAt, &ex.resolvedInDeploymentID, &ex.resolvedInDeploymentAt, &ex.regressedAt,
-		&ex.firstSeenAt, &ex.firstDeploymentID, &ex.firstCommitSHA,
-		&ex.lastSeenAt, &ex.lastDeploymentID, &ex.lastCommitSHA,
-		&ex.sampleTraceID, &ex.sampleSpanID, &ex.sampleMessage, &ex.sampleStacktrace, &ex.sampleRoute, &ex.sampleAttrsJSON,
-	)
+	for _, g := range order {
+		var ex existingIssue
+		err := selStmt.QueryRowContext(ctx, g.key.orgID, g.key.serviceID, g.key.environmentID, g.key.fingerprint).Scan(
+			&ex.id, &ex.projectID, &ex.status, &ex.resolvedAt, &ex.resolvedInDeploymentID, &ex.resolvedInDeploymentAt, &ex.regressedAt,
+			&ex.firstSeenAt, &ex.firstDeploymentID, &ex.firstCommitSHA,
+			&ex.lastSeenAt, &ex.lastDeploymentID, &ex.lastCommitSHA,
+			&ex.sampleTraceID, &ex.sampleSpanID, &ex.sampleMessage, &ex.sampleStacktrace, &ex.sampleRoute, &ex.sampleAttrsJSON,
+		)
 
-	var issueID string
-	issueStatus := core.ErrorStatusOpen
-	if errors.Is(err, sql.ErrNoRows) {
-		issueID = ids.New(ids.ErrorIssue)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO error_issues (
-			id, org_id, project_id, service_id, environment_id, fingerprint,
-			error_type, title, culprit, status,
-			first_seen_at, first_deployment_id, first_commit_sha,
-			last_seen_at, last_deployment_id, last_commit_sha,
-			total_count, sample_trace_id, sample_span_id, sample_message,
-			sample_stacktrace, sample_route, sample_attrs_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-			issueID, ev.orgID, ev.projectID, ev.serviceID, ev.environmentID, fp.Fingerprint,
-			fp.ErrorType, fp.Title, fp.Culprit, core.ErrorStatusOpen,
-			tsMs, ev.deploymentID, ev.commitSHA,
-			tsMs, ev.deploymentID, ev.commitSHA,
-			ev.traceID, ev.spanID, ev.message,
-			ev.stacktrace, ev.route, ev.attrsJSON,
-		); err != nil {
+		var issueID string
+		issueStatus := core.ErrorStatusOpen
+		if errors.Is(err, sql.ErrNoRows) {
+			issueID = ids.New(ids.ErrorIssue)
+			if _, err := insIssueStmt.ExecContext(ctx,
+				issueID, g.key.orgID, g.projectID, g.key.serviceID, g.key.environmentID, g.key.fingerprint,
+				g.fp.ErrorType, g.fp.Title, g.fp.Culprit, core.ErrorStatusOpen,
+				g.firstSeenAt, g.firstDep, g.firstSHA,
+				g.lastSeenAt, g.lastDep, g.lastSHA,
+				g.count, g.sampleTrace, g.sampleSpan, g.sampleMsg,
+				g.sampleStack, g.sampleRoute, g.sampleAttrs,
+			); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return err
-		}
-	} else if err != nil {
-		return err
-	} else {
-		issueID = ex.id
-		newStatus := ex.status
-		newRegressedAt := ex.regressedAt
-
-		// Automatic regression detection: resolved -> regressed only on a strictly newer deployment
-		// (never on draining containers from an older deployment), or after 60s when deployment
-		// metadata is absent. Ignored issues stay ignored.
-		if ex.status == core.ErrorStatusResolved {
-			regressed := false
-			if ev.deploymentID != "" {
-				if ev.deploymentID != ex.resolvedInDeploymentID && tsMs >= ex.resolvedAt-regressionDeploySkewMS {
-					switch {
-					case ev.deploymentCreatedAt > 0 && ex.resolvedInDeploymentAt > 0:
-						if ev.deploymentCreatedAt > ex.resolvedInDeploymentAt {
-							regressed = true
-						}
-					case ev.deploymentCreatedAt > 0 && ex.resolvedInDeploymentID == "":
-						if ev.deploymentCreatedAt >= (ex.resolvedAt-regressionDeploySkewMS)*1e6 {
-							regressed = true
-						}
-					case ex.resolvedInDeploymentID != "" && ex.resolvedInDeploymentAt == 0:
-						if ev.deploymentCreatedAt == 0 || ev.deploymentCreatedAt >= (ex.resolvedAt-regressionDeploySkewMS)*1e6 {
-							regressed = true
-						}
-					case ex.resolvedInDeploymentID == "" && tsMs > ex.resolvedAt+regressionNoDeployGrace:
-						regressed = true
+		} else {
+			issueID = ex.id
+			newStatus := ex.status
+			newRegressedAt := ex.regressedAt
+			if ex.status == core.ErrorStatusResolved {
+				for _, rc := range g.regChecks {
+					if checkRegressionTrigger(ex.resolvedAt, ex.resolvedInDeploymentID, ex.resolvedInDeploymentAt, rc) {
+						newStatus = core.ErrorStatusRegressed
+						newRegressedAt = max(rc.tsMs, nowMS)
+						break
 					}
 				}
-			} else if tsMs > ex.resolvedAt+regressionNoDeployGrace {
-				regressed = true
 			}
-			if regressed {
-				newStatus = core.ErrorStatusRegressed
-				newRegressedAt = max(tsMs, now.UTC().UnixMilli())
+			issueStatus = newStatus
+
+			projID := ex.projectID
+			if projID == "" && g.projectID != "" {
+				projID = g.projectID
+			}
+			firstSeen := ex.firstSeenAt
+			firstDep := ex.firstDeploymentID
+			firstSHA := ex.firstCommitSHA
+			if g.firstSeenAt < firstSeen {
+				firstSeen = g.firstSeenAt
+				if g.firstDep != "" {
+					firstDep = g.firstDep
+				}
+				if g.firstSHA != "" {
+					firstSHA = g.firstSHA
+				}
+			}
+
+			lastSeen := ex.lastSeenAt
+			lastDep := ex.lastDeploymentID
+			lastSHA := ex.lastCommitSHA
+			sampleTrace := ex.sampleTraceID
+			sampleSpan := ex.sampleSpanID
+			sampleMsg := ex.sampleMessage
+			sampleStack := ex.sampleStacktrace
+			sampleRoute := ex.sampleRoute
+			sampleAttrs := ex.sampleAttrsJSON
+
+			if g.lastSeenAt >= lastSeen {
+				lastSeen = g.lastSeenAt
+				if g.lastDep != "" {
+					lastDep = g.lastDep
+				}
+				if g.lastSHA != "" {
+					lastSHA = g.lastSHA
+				}
+				if g.sampleTrace != "" {
+					sampleTrace = g.sampleTrace
+				}
+				if g.sampleSpan != "" {
+					sampleSpan = g.sampleSpan
+				}
+				if g.sampleMsg != "" {
+					sampleMsg = g.sampleMsg
+				}
+				if g.sampleStack != "" {
+					sampleStack = g.sampleStack
+				}
+				if g.sampleRoute != "" {
+					sampleRoute = g.sampleRoute
+				}
+				if g.sampleAttrs != "" && g.sampleAttrs != "{}" {
+					sampleAttrs = g.sampleAttrs
+				}
+			} else if sampleStack == "" && g.sampleStack != "" {
+				sampleStack = g.sampleStack
+			}
+
+			if _, err := updIssueStmt.ExecContext(ctx,
+				projID, newStatus, newRegressedAt,
+				firstSeen, firstDep, firstSHA,
+				lastSeen, lastDep, lastSHA,
+				g.count,
+				sampleTrace, sampleSpan, sampleMsg, sampleStack, sampleRoute, sampleAttrs,
+				issueID, g.key.orgID,
+			); err != nil {
+				return err
 			}
 		}
-		issueStatus = newStatus
 
-		projID := ex.projectID
-		if projID == "" && ev.projectID != "" {
-			projID = ev.projectID
-		}
-		firstSeen := ex.firstSeenAt
-		firstDep := ex.firstDeploymentID
-		firstSHA := ex.firstCommitSHA
-		if tsMs < firstSeen {
-			firstSeen = tsMs
-			if ev.deploymentID != "" {
-				firstDep = ev.deploymentID
-			}
-			if ev.commitSHA != "" {
-				firstSHA = ev.commitSHA
+		for b1h, cnt := range g.buckets1h {
+			if _, err := ins1hStmt.ExecContext(ctx, issueID, g.key.orgID, b1h, cnt); err != nil {
+				return err
 			}
 		}
-
-		lastSeen := ex.lastSeenAt
-		lastDep := ex.lastDeploymentID
-		lastSHA := ex.lastCommitSHA
-		sampleTrace := ex.sampleTraceID
-		sampleSpan := ex.sampleSpanID
-		sampleMsg := ex.sampleMessage
-		sampleStack := ex.sampleStacktrace
-		sampleRoute := ex.sampleRoute
-		sampleAttrs := ex.sampleAttrsJSON
-
-		if tsMs >= lastSeen {
-			lastSeen = tsMs
-			if ev.deploymentID != "" {
-				lastDep = ev.deploymentID
+		if issueStatus != core.ErrorStatusIgnored {
+			for b1m, cnt := range g.buckets1m {
+				if _, err := ins1mIssueStmt.ExecContext(ctx, issueID, g.key.orgID, b1m, cnt); err != nil {
+					return err
+				}
+				svc1mCounts[svc1mKey{
+					orgID:    g.key.orgID,
+					svcID:    g.key.serviceID,
+					envID:    g.key.environmentID,
+					bucketTS: b1m,
+				}] += cnt
 			}
-			if ev.commitSHA != "" {
-				lastSHA = ev.commitSHA
-			}
-			if ev.traceID != "" {
-				sampleTrace = ev.traceID
-			}
-			if ev.spanID != "" {
-				sampleSpan = ev.spanID
-			}
-			if ev.message != "" {
-				sampleMsg = ev.message
-			}
-			if ev.stacktrace != "" {
-				sampleStack = ev.stacktrace
-			}
-			if ev.route != "" {
-				sampleRoute = ev.route
-			}
-			if ev.attrsJSON != "" && ev.attrsJSON != "{}" {
-				sampleAttrs = ev.attrsJSON
-			}
-		} else if sampleStack == "" && ev.stacktrace != "" {
-			sampleStack = ev.stacktrace
-		}
-
-		if _, err := tx.ExecContext(ctx, `UPDATE error_issues SET
-			project_id = ?,
-			status = ?,
-			regressed_at = ?,
-			first_seen_at = ?,
-			first_deployment_id = ?,
-			first_commit_sha = ?,
-			last_seen_at = ?,
-			last_deployment_id = ?,
-			last_commit_sha = ?,
-			total_count = total_count + 1,
-			sample_trace_id = ?,
-			sample_span_id = ?,
-			sample_message = ?,
-			sample_stacktrace = ?,
-			sample_route = ?,
-			sample_attrs_json = ?
-			WHERE id = ? AND org_id = ?`,
-			projID, newStatus, newRegressedAt,
-			firstSeen, firstDep, firstSHA,
-			lastSeen, lastDep, lastSHA,
-			sampleTrace, sampleSpan, sampleMsg, sampleStack, sampleRoute, sampleAttrs,
-			issueID, ev.orgID,
-		); err != nil {
-			return err
 		}
 	}
 
-	bucket1h := (tsMs / hourMS) * hourMS
-	if _, err := tx.ExecContext(ctx, `INSERT INTO error_buckets_1h(issue_id, org_id, bucket_ts, count)
-		VALUES (?, ?, ?, 1)
-		ON CONFLICT(issue_id, bucket_ts) DO UPDATE SET count = count + 1`,
-		issueID, ev.orgID, bucket1h); err != nil {
-		return err
-	}
-
-	if issueStatus != core.ErrorStatusIgnored {
-		bucket1m := (tsMs / minuteMS) * minuteMS
-		if _, err := tx.ExecContext(ctx, `INSERT INTO error_events_1m(org_id, service_id, environment_id, bucket_ts, count)
-			VALUES (?, ?, ?, ?, 1)
-			ON CONFLICT(org_id, service_id, environment_id, bucket_ts) DO UPDATE SET count = count + 1`,
-			ev.orgID, ev.serviceID, ev.environmentID, bucket1m); err != nil {
+	if len(svc1mCounts) > 0 {
+		ins1mSvcStmt, err := tx.PrepareContext(ctx, `INSERT INTO error_events_1m(org_id, service_id, environment_id, bucket_ts, count)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(org_id, service_id, environment_id, bucket_ts) DO UPDATE SET count = count + excluded.count`)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO error_issue_buckets_1m(issue_id, org_id, bucket_ts, count)
-			VALUES (?, ?, ?, 1)
-			ON CONFLICT(issue_id, bucket_ts) DO UPDATE SET count = count + 1`,
-			issueID, ev.orgID, bucket1m); err != nil {
-			return err
+		for k, cnt := range svc1mCounts {
+			if _, err := ins1mSvcStmt.ExecContext(ctx, k.orgID, k.svcID, k.envID, k.bucketTS, cnt); err != nil {
+				_ = ins1mSvcStmt.Close()
+				return err
+			}
 		}
+		_ = ins1mSvcStmt.Close()
 	}
 	return nil
 }
@@ -897,7 +1085,7 @@ func (s *Store) QueryErrors(ctx context.Context, orgID, orgSlug string, f ErrorF
 		cur = &c
 	}
 
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -906,7 +1094,7 @@ func (s *Store) QueryErrors(ctx context.Context, orgID, orgSlug string, f ErrorF
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -1152,7 +1340,7 @@ func (s *Store) GetErrorIssue(ctx context.Context, orgID, orgSlug, issueID strin
 	if issueID == "" {
 		return nil, core.ErrNotFound
 	}
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -1161,7 +1349,7 @@ func (s *Store) GetErrorIssue(ctx context.Context, orgID, orgSlug, issueID strin
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -1439,7 +1627,7 @@ func (s *Store) DeleteErrorIssue(ctx context.Context, orgID, orgSlug, issueID st
 // QueryRecentNewErrors returns newly seen open issues or recently regressed issues for one
 // (service, environment) within [since, now], used by the error_new alert rule evaluator.
 func (s *Store) QueryRecentNewErrors(ctx context.Context, orgID, orgSlug, serviceID, envID string, since time.Time) ([]RecentErrorIssue, error) {
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -1448,7 +1636,7 @@ func (s *Store) QueryRecentNewErrors(ctx context.Context, orgID, orgSlug, servic
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -1532,7 +1720,7 @@ func (s *Store) QueryErrorIssuesByIDs(ctx context.Context, orgID, orgSlug string
 	if len(issueIDs) == 0 {
 		return out, nil
 	}
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return nil, err
 	}
@@ -1541,7 +1729,7 @@ func (s *Store) QueryErrorIssuesByIDs(ctx context.Context, orgID, orgSlug string
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -1608,7 +1796,7 @@ func (s *Store) QueryErrorIssuesByIDs(ctx context.Context, orgID, orgSlug string
 // in [since, until] plus the highest-volume active non-ignored issue over the window for alert context.
 func (s *Store) QueryErrorSpike(ctx context.Context, orgID, orgSlug, serviceID, envID string, since, until time.Time) (ErrorSpikeSummary, error) {
 	var out ErrorSpikeSummary
-	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	h, release, err := s.acquireFor(ctx, orgID, orgSlug, false, dbTraces)
 	if err != nil {
 		return out, err
 	}
@@ -1617,7 +1805,7 @@ func (s *Store) QueryErrorSpike(ctx context.Context, orgID, orgSlug, serviceID, 
 	}
 	defer release()
 
-	db, err := h.getTracesDB(ctx, false, s.now())
+	db, err := h.getTracesReadDB(ctx, s.now())
 	if err != nil {
 		return out, err
 	}

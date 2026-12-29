@@ -1,18 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { useT } from '@/i18n'
+import { ORG_GENERAL_SECTIONS, type OrgGeneralSection } from '@/lib/route-sections'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const ORG_GENERAL_SECTIONS = ['general', 'terminal', 'staticStorage'] as const
-export type OrgGeneralSection = (typeof ORG_GENERAL_SECTIONS)[number]
-
-export function isOrgGeneralSection(value: unknown): value is OrgGeneralSection {
-  return typeof value === 'string' && ORG_GENERAL_SECTIONS.some((section) => section === value)
-}
-
-export function currentOrgGeneralSection(search: { section?: unknown }): OrgGeneralSection {
-  return isOrgGeneralSection(search.section) ? search.section : 'general'
-}
+export { ORG_GENERAL_SECTIONS, currentOrgGeneralSection, isOrgGeneralSection, type OrgGeneralSection } from '@/lib/route-sections'
 
 export function OrgGeneralSectionNav({
   org,

@@ -155,3 +155,37 @@ it('opens the optional local libSQL adapter with FULL durability', async () => {
   try { await owned.collection('c').insertOne({ _id: 'one' }); expect(await owned.collection('c').countDocuments()).toBe(1); }
   finally { await owned.close(); }
 });
+
+it('supports insertMany, updateMany, deleteMany, bulkWrite and grouped $in queries', async () => {
+  const c = store.collection<{ tag?: string | null; n?: number; flag?: boolean }>('batch');
+  const ins = await c.insertMany([
+    { _id: 'd1', tag: 'a', n: 1, flag: true },
+    { _id: 'd2', tag: 'b', n: 2, flag: false },
+    { _id: 'd3', tag: 'a', n: 3, flag: true },
+    { _id: 'd4', tag: null, n: 4 },
+  ]);
+  expect(ins).toEqual({ insertedIds: ['d1', 'd2', 'd3', 'd4'], insertedCount: 4 });
+
+  // Mixed-type grouped $in preserves strict type separation (string '1' != number 1, bool true != number 1)
+  const matchedIn = (await c.find({ n: { $in: [1, 3, '2', true, null] } }).toArray()).map(d => d._id);
+  expect(matchedIn).toEqual(['d1', 'd3']);
+  const matchedTags = (await c.find({ tag: { $in: ['a', 'b', null] } }).toArray()).map(d => d._id);
+  expect(matchedTags).toEqual(['d1', 'd2', 'd3', 'd4']);
+
+  expect(await c.updateMany({ tag: 'a' }, { $inc: { n: 10 } })).toEqual({ matchedCount: 2 });
+  expect((await c.findOne({ _id: 'd1' }))?.n).toBe(11);
+  expect((await c.findOne({ _id: 'd3' }))?.n).toBe(13);
+
+  expect(await c.deleteMany({ tag: 'a' })).toEqual({ deletedCount: 2 });
+  expect(await c.countDocuments()).toBe(2);
+
+  const bulk = await c.bulkWrite([
+    { insertOne: { document: { _id: 'd5', tag: 'c', n: 5 } } },
+    { insertOne: { document: { _id: 'd6', tag: 'c', n: 6 } } },
+    { updateMany: { filter: { tag: 'c' }, update: { $set: { flag: true } } } },
+    { deleteOne: { filter: { tag: 'c' } } },
+  ]);
+  expect(bulk).toEqual({ insertedCount: 2, insertedIds: ['d5', 'd6'], matchedCount: 2, deletedCount: 1 });
+  expect(await c.findOne({ _id: 'd6' })).toEqual({ _id: 'd6', tag: 'c', n: 6, flag: true });
+  expect(await c.findOne({ _id: 'd5' })).toBeNull();
+});
