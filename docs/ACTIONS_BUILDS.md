@@ -53,7 +53,7 @@ Pull credentials go only to the node agent over the authenticated agent channel.
 
 Update agents alongside the panel before using this executor. Pull requests carry `expected_revision`; an updated agent checks the pulled image's `org.opencontainers.image.revision` label and returns `verified_revision`. The panel requires that proof before deployment continues. An older agent that supplies no proof fails closed.
 
-The deployment POST accepts `mode:rebuild` (default) or `mode:redeploy`. Redeploy reuses the live image and rejects an explicit ref; it does not rebuild. Rollback also reuses a historical image. Deleted registry artifacts or unavailable credentials cause explicit pull failure.
+The deployment POST accepts `mode:rebuild` (default), `mode:redeploy` or `mode:image`, which deploys a digest that another workflow pushed to `image_repository` ([API](API.md#deploy-an-image-by-digest)). Redeploy reuses the live image and rejects an explicit ref; it does not rebuild. Rollback also reuses a historical image. Deleted registry artifacts or unavailable credentials cause explicit pull failure.
 
 ## Authentication, recovery and limits
 

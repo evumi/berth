@@ -50,6 +50,7 @@ func validClaims(now time.Time) map[string]any {
 		"workflow_ref":     "org/repo/.github/workflows/build.yml@refs/heads/main",
 		"job_workflow_ref": "org/trusted/.github/workflows/build.yml@abcdef",
 		"event_name":       "push", "ref": "refs/heads/main", "run_id": "456", "run_attempt": "2", "runner_environment": "github-hosted",
+		"repository": "org/repo", "sha": "c0ffee", "actor": "octocat", "environment": "production",
 	}
 }
 func jwks(keys ...jose.JSONWebKey) string {
@@ -135,7 +136,8 @@ func TestVerify(t *testing.T) {
 			if err != nil && got != nil {
 				t.Fatal("claims returned on failure")
 			}
-			if tc.ok && (got.RepositoryID != c["repository_id"] || got.RepositoryOwnerID != "123" || got.WorkflowRef != c["workflow_ref"] || got.JobWorkflowRef != c["job_workflow_ref"] || got.EventName != "push" || got.Ref != "refs/heads/main" || got.RunID != "456" || got.RunAttempt != "2" || got.RunnerEnvironment != "github-hosted" || got.ID != "unique-token") {
+			if tc.ok && (got.RepositoryID != c["repository_id"] || got.RepositoryOwnerID != "123" || got.WorkflowRef != c["workflow_ref"] || got.JobWorkflowRef != c["job_workflow_ref"] || got.EventName != "push" || got.Ref != "refs/heads/main" || got.RunID != "456" || got.RunAttempt != "2" || got.RunnerEnvironment != "github-hosted" || got.ID != "unique-token" ||
+				got.Repository != "org/repo" || got.SHA != "c0ffee" || got.Actor != "octocat" || got.Environment != "production") {
 				t.Fatalf("claims lost: %+v", got)
 			}
 		})

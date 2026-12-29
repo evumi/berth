@@ -29,6 +29,8 @@ type Bearer struct {
 	ProjectID      string
 	MachineRole    core.Role
 	AllowCIDRs     []netip.Prefix
+	// Deploy narrows a machine credential to one service and environment (bdg_ deploy grants).
+	Deploy *DeployTarget
 	// Single-sandbox scoped token fields (set only for bst_v1. tokens).
 	SandboxID           string
 	SandboxNodeID       string
@@ -40,6 +42,9 @@ type Bearer struct {
 	// pass, e.g. to update throttled last_used_at.
 	OnAuthenticated func(context.Context)
 }
+
+// DeployTarget is all a GitHub Actions deploy grant can reach.
+type DeployTarget struct{ ServiceID, EnvironmentID string }
 
 func (b *Bearer) HasScope(s string) bool { return slices.Contains(b.Scopes, s) }
 func (b *Bearer) HasOrg(id string) bool  { return slices.Contains(b.OrgIDs, id) }
@@ -72,8 +77,8 @@ type BearerAuthenticator interface {
 	AuthenticateBearer(ctx context.Context, token string) (*Bearer, error)
 }
 
-// CompositeBearer dispatches bst_v1. sandbox tokens to Sandbox, bmt_ machine tokens to Machine,
-// and all other bearer tokens to OAuth.
+// CompositeBearer dispatches bst_v1. sandbox tokens to Sandbox, bmt_ machine tokens and bdg_
+// deploy grants to Machine, and all other bearer tokens to OAuth.
 type CompositeBearer struct {
 	Machine BearerAuthenticator
 	OAuth   BearerAuthenticator
@@ -87,7 +92,7 @@ func (c CompositeBearer) AuthenticateBearer(ctx context.Context, token string) (
 		}
 		return c.Sandbox.AuthenticateBearer(ctx, token)
 	}
-	if strings.HasPrefix(token, "bmt_") {
+	if strings.HasPrefix(token, "bmt_") || strings.HasPrefix(token, "bdg_") {
 		if c.Machine == nil {
 			return nil, fmt.Errorf("machine tokens are not accepted here: %w", core.ErrUnauthorized)
 		}

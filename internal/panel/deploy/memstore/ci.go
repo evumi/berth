@@ -234,3 +234,132 @@ func (s *system) DeployHookByHash(ctx context.Context, hash []byte) (*store.Depl
 	}
 	return nil, notFound("deploy hook", "")
 }
+
+func (o *orgStore) CreateDeployTrust(ctx context.Context, t *store.DeployTrust, max int) error {
+	defer o.lock()()
+	if t.RepositoryID == "" || t.Ref == "" && t.GitHubEnvironment == "" {
+		return fmt.Errorf("deploy trust: %w", core.ErrInvalid)
+	}
+	svc, ok := o.s.services[t.ServiceID]
+	if !ok || svc.OrgID != o.org {
+		return notFound("service", t.ServiceID)
+	}
+	env, ok := o.s.envs[t.EnvironmentID]
+	if !ok || env.OrgID != o.org {
+		return notFound("environment", t.EnvironmentID)
+	}
+	if env.ProjectID != svc.ProjectID || env.Kind != core.EnvProduction || env.Status == core.EnvDeleted {
+		return fmt.Errorf("deploy trust requires a production environment of this service: %w", core.ErrInvalid)
+	}
+	n := 0
+	for _, x := range o.s.deployTrusts {
+		if x.OrgID != o.org || x.ServiceID != svc.ID {
+			continue
+		}
+		n++
+		if x.EnvironmentID == env.ID && x.RepositoryID == t.RepositoryID && x.Ref == t.Ref && x.GitHubEnvironment == t.GitHubEnvironment {
+			return fmt.Errorf("deploy trust: %w", core.ErrConflict)
+		}
+	}
+	if max > 0 && n >= max {
+		return fmt.Errorf("at most %d deploy trusts per service: %w", max, core.ErrQuotaExceeded)
+	}
+	if t.ID == "" {
+		t.ID = ids.New("dtr")
+	}
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = time.Now().UTC()
+	}
+	t.OrgID, t.ProjectID = o.org, svc.ProjectID
+	if o.s.deployTrusts == nil {
+		o.s.deployTrusts = map[string]*store.DeployTrust{}
+	}
+	c := *t
+	o.s.deployTrusts[t.ID] = &c
+	return nil
+}
+
+func (o *orgStore) DeployTrusts(ctx context.Context, serviceID string) ([]store.DeployTrust, error) {
+	defer o.lock()()
+	if svc, ok := o.s.services[serviceID]; !ok || svc.OrgID != o.org {
+		return nil, notFound("service", serviceID)
+	}
+	out := []store.DeployTrust{}
+	for _, x := range o.s.deployTrusts {
+		if x.OrgID == o.org && x.ServiceID == serviceID {
+			out = append(out, *x)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if !out[a].CreatedAt.Equal(out[b].CreatedAt) {
+			return out[a].CreatedAt.After(out[b].CreatedAt)
+		}
+		return out[a].ID > out[b].ID
+	})
+	return out, nil
+}
+
+func (o *orgStore) DeployTrust(ctx context.Context, id string) (*store.DeployTrust, error) {
+	defer o.lock()()
+	if x, ok := o.s.deployTrusts[id]; ok && x.OrgID == o.org {
+		c := *x
+		return &c, nil
+	}
+	return nil, notFound("deploy trust", id)
+}
+
+func (o *orgStore) DeleteDeployTrust(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.deployTrusts[id]; !ok || x.OrgID != o.org {
+		return notFound("deploy trust", id)
+	}
+	delete(o.s.deployTrusts, id)
+	for k, g := range o.s.deployGrants {
+		if g.TrustID == id {
+			delete(o.s.deployGrants, k)
+		}
+	}
+	return nil
+}
+
+func (o *orgStore) CreateDeployGrant(ctx context.Context, g *store.DeployGrant, jti string, jtiExpires time.Time) error {
+	defer o.lock()()
+	if len(g.Hash) == 0 || jti == "" || !g.ExpiresAt.After(g.CreatedAt) {
+		return fmt.Errorf("deploy grant: %w", core.ErrInvalid)
+	}
+	t, ok := o.s.deployTrusts[g.TrustID]
+	if !ok || t.OrgID != o.org {
+		return notFound("deploy trust", g.TrustID)
+	}
+	if exp, used := o.s.buildTokens[jti]; used && !exp.Before(g.CreatedAt) {
+		return fmt.Errorf("deploy grant: %w", core.ErrConflict)
+	}
+	if o.s.buildTokens == nil {
+		o.s.buildTokens = map[string]time.Time{}
+	}
+	if o.s.deployGrants == nil {
+		o.s.deployGrants = map[string]*store.DeployGrant{}
+	}
+	if g.ID == "" {
+		g.ID = ids.New("dgr")
+	}
+	g.OrgID = o.org
+	o.s.buildTokens[jti] = jtiExpires
+	c := *g
+	c.Hash = bytes.Clone(g.Hash)
+	o.s.deployGrants[g.ID] = &c
+	t.LastUsedAt = g.CreatedAt
+	return nil
+}
+
+func (s *system) DeployGrantByHash(ctx context.Context, hash []byte) (*store.DeployGrant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, x := range s.deployGrants {
+		if bytes.Equal(x.Hash, hash) {
+			c := *x
+			return &c, nil
+		}
+	}
+	return nil, notFound("deploy grant", "")
+}

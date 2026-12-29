@@ -55,6 +55,38 @@ type DeployHook struct {
 	TriggerCount     int64
 }
 
+// DeployTrust lets GitHub Actions jobs of one repository deploy one service to its production
+// environment without a stored secret. A job proves itself with GitHub's OIDC token.
+type DeployTrust struct {
+	ID            string
+	OrgID         string
+	ProjectID     string
+	ServiceID     string
+	EnvironmentID string
+	// RepositoryID is GitHub's numeric id, so a renamed or re-created repository cannot take
+	// over the trust. RepositoryOwnerID is optional and also stops a transferred repository.
+	RepositoryID      string
+	RepositoryOwnerID string
+	Repository        string // owner/name when the trust was made; display only
+	// Ref ("refs/heads/main") and GitHubEnvironment: at least one is set, and all that are must match.
+	Ref               string
+	GitHubEnvironment string
+	CreatedBy         string
+	CreatedAt         time.Time
+	LastUsedAt        time.Time
+}
+
+// DeployGrant is the short-lived bearer token (bdg_...) a job receives for a DeployTrust.
+// It is deleted with its trust. Only the SHA-256 of the secret is stored.
+type DeployGrant struct {
+	ID        string
+	OrgID     string
+	TrustID   string
+	Hash      []byte
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
 // CIStore is the org-scoped store contract for machine tokens and deploy hooks (embedded in OrgStore).
 type CIStore interface {
 	CreateMachineToken(ctx context.Context, t *MachineToken, max int) error
@@ -68,6 +100,14 @@ type CIStore interface {
 	DeployHook(ctx context.Context, id string) (*DeployHook, error)
 	DeleteDeployHook(ctx context.Context, id string) error
 	RecordDeployHookTrigger(ctx context.Context, id string, at time.Time) error
+
+	CreateDeployTrust(ctx context.Context, t *DeployTrust, max int) error
+	DeployTrusts(ctx context.Context, serviceID string) ([]DeployTrust, error)
+	DeployTrust(ctx context.Context, id string) (*DeployTrust, error)
+	DeleteDeployTrust(ctx context.Context, id string) error
+	// CreateDeployGrant spends the GitHub token's jti and stores g in one transaction. A jti
+	// that was used before is ErrConflict and creates nothing.
+	CreateDeployGrant(ctx context.Context, g *DeployGrant, jti string, jtiExpires time.Time) error
 }
 
 // CISystemStore is the unscoped hash-lookup contract (embedded in SystemStore).
@@ -75,4 +115,5 @@ type CIStore interface {
 type CISystemStore interface {
 	MachineTokenByHash(ctx context.Context, hash []byte) (*MachineToken, error)
 	DeployHookByHash(ctx context.Context, hash []byte) (*DeployHook, error)
+	DeployGrantByHash(ctx context.Context, hash []byte) (*DeployGrant, error)
 }

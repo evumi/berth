@@ -7730,7 +7730,9 @@ platform-allowlisted custom ports):
   permits, manage variables, triage errors, and manage alert silences/monitors. CI/CD machine
   tokens (`bmt_*`, `viewer`/`qa`/`eng`, never `owner`, optionally project- and CIDR-scoped) and
   production deploy hooks (`bdh_*`) authenticate headless pipelines without exposing personal
-  sessions.
+  sessions. GitHub Actions jobs can instead exchange their OIDC token for a 15-minute deploy grant
+  (`bdg_*`, `api/deploy_trusts.go`) bound to one service and environment by a deploy trust; a route
+  list and an `OrgStore` wrapper keep it there.
 - **Backup envelope encryption, restore & volume backups**: optional per-org passphrase
   encryption derives an Argon2id KEK and seals database dumps, PostgreSQL PITR WAL/base archives,
   and application volume backups (`online` or `quiesce`, exclude globs) in framed

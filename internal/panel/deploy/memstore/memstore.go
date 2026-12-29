@@ -113,15 +113,17 @@ type Store struct {
 	apiTokens          map[string]*store.APIToken     // project API tokens (apitokens.go), created on first use
 	machineTokens      map[string]*store.MachineToken // CI machine tokens (ci.go), created on first use
 	deployHooks        map[string]*store.DeployHook   // service deploy hooks (ci.go), created on first use
+	deployTrusts       map[string]*store.DeployTrust  // GitHub deploy trusts (ci.go), created on first use
+	deployGrants       map[string]*store.DeployGrant  // grants of those trusts (ci.go), created on first use
 	statusPages        *statusPageTables              // public status pages & daily rollups (statuspage.go)
 	objectStorage      map[string]*store.ProjectObjectStorage
 	workerDrafts       map[string]*store.WorkerDocument
 	workerVersions     map[string]*store.WorkerDocument
-	remoteBuilds       map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
-	buildTokens        map[string]time.Time         // OIDC jti -> expiry
-	regCreds           map[string]*regCred          // registry credentials
-	rl                 *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
-	otelDests          map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
+	remoteBuilds       map[string]*core.RemoteBuild  // GitHub Actions builds (remotebuilds.go), created on first use
+	buildTokens        map[string]time.Time          // OIDC jti -> expiry
+	regCreds           map[string]*regCred           // registry credentials
+	rl                 *runtimeLogTables             // runtime logs and log drains (runtimelogs.go), created on first use
+	otelDests          map[string]*otelDestRow       // OTel export destinations (otel.go), created on first use
 	otelSentryKeys     map[int64]*core.OTelSentryKey // Sentry DSN keys by project_num (otel.go)
 	staticBundles      map[string]*core.StaticBundle
 	staticExpiredAt    map[string]time.Time
