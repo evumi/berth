@@ -374,8 +374,20 @@ if [ ! -c /dev/net/tun ]; then
 	fi
 	echo "berth install: warning: /dev/net/tun is missing; this node cannot join a mesh later" >&2
 fi
+TS_PINNED='[[.TailscaleVersion]]'
 if [ "$MESH" = 1 ] && ! command -v tailscale >/dev/null 2>&1; then
-	die "the panel runs a node mesh: install the Tailscale client first (https://tailscale.com/download/linux, e.g. curl -fsSL https://tailscale.com/install.sh | sh). The panel logs it in to its own Headscale; do not log in to tailscale.com."
+	die "the panel runs a node mesh: install the Tailscale client first (https://tailscale.com/download/linux, e.g. curl -fsSL https://tailscale.com/install.sh | TAILSCALE_VERSION=$TS_PINNED sh). The panel logs it in to its own Headscale; do not log in to tailscale.com."
+fi
+# warn_tailscale names a client that an older Headscale leaves unable to reach older nodes.
+warn_tailscale() {
+	TS_HAVE=$(tailscale version 2>/dev/null | head -n 1 | sed -n 's/^ *\([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*/\1 \2/p')
+	[ -n "$TS_HAVE" ] || return 0
+	if [ "${TS_HAVE% *}" -gt 1 ] || [ "${TS_HAVE#* }" -ge 106 ]; then
+		echo "berth install: warning: this node runs Tailscale ${TS_HAVE% *}.${TS_HAVE#* }. When the panel's Headscale is older than 0.29.8, it cannot reach nodes running a version before 1.106. Upgrade Headscale first, or install Tailscale $TS_PINNED here." >&2
+	fi
+}
+if [ "$MESH" = 1 ]; then
+	warn_tailscale
 fi
 
 # ---------- agent binary ----------

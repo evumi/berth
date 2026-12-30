@@ -584,7 +584,7 @@ BERTH_AGENT_EXTRA_ARGS=--backend-ip 10.10.0.10
 
 Berth 自动负责节点注册、发放 Headscale 预授权和管理 ACL；**Headscale 服务、TLS、Tailscale 客户端和主机防火墙由部署者准备**。不要把一个正在服务其他团队的 Headscale 直接交给 Berth 覆写 ACL，使用专用实例。
 
-仓库 Docker 集成测试固定 Headscale `0.29.6`，镜像 digest 见 [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go)。下面沿用该版本的配置结构；升级 Headscale 要对照对应版本配置和 API 重新验证，不盲目拉 `latest`。
+仓库 Docker 集成测试固定 Headscale `0.29.9`，镜像 digest 见 [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go)。下面沿用该版本的配置结构；升级 Headscale 要对照对应版本配置和 API 重新验证，不盲目拉 `latest`。
 
 可复用已经正确部署的专用 Headscale；继续前必须取得：REST URL、公开登录 URL、API Key、`policy.mode: database`，以及客户端信任的完整 TLS 证书链。
 
@@ -666,7 +666,7 @@ sudo docker run -d --name berth-headscale --restart unless-stopped \
   -v /etc/berth/headscale:/etc/headscale:ro \
   -v /var/lib/berth/headscale:/var/lib/headscale \
   -p 127.0.0.1:8085:8085 -p 3478:3478/udp \
-  headscale/headscale:0.29.6@sha256:cabe84f0699913dbca9320f0883dca7565dd08df3c5be29edfabbebeff763966 serve
+  headscale/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8 serve
 sudo docker logs --tail 100 berth-headscale
 curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:8085/health
 ```
@@ -680,6 +680,23 @@ curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:808
 ### 8.4 连接 panel 与 Headscale
 
 在每个节点（含控制节点）安装官方 Tailscale Linux 客户端，启动 `tailscaled`，检查 `/dev/net/tun`。不要执行登录 tailscale.com 的命令。当前安装入口见 [Tailscale Linux](https://tailscale.com/download/linux)。
+
+安装 Berth 测试过的版本并锁定，避免日常 `apt upgrade` 把它升走：
+
+```sh
+curl -fsSL https://tailscale.com/install.sh | sudo TAILSCALE_VERSION=1.104.7 sh
+sudo apt-mark hold tailscale
+```
+
+**先把 Headscale 升到 0.29.8 或更高，再让任何节点使用 Tailscale 1.106 或更高版本。** 旧版 Headscale 会把对端的版本报错（[juanfont/headscale#3724](https://github.com/juanfont/headscale/pull/3724)）：1.106 的节点因此使用旧版本节点不会应答的握手方式，两者之间完全不通。常见现象是跨节点服务报 `ECONNRESET`，`tailscale status` 里对端只有发送、没有接收。恢复方法是升级 Headscale，或把该节点退回 1.104.7：
+
+```sh
+sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1.104.7
+```
+
+控制节点的 Headscale 达到 0.29.8 后，可以解除锁定（`sudo apt-mark unhold tailscale`），每次只升级一台，确认它与其他节点互通后再升下一台。弹性节点和黄金镜像会安装并锁定同一版本。
+
+从较早的 0.29 版本升级 Headscale 时，先备份 `/etc/berth/headscale` 和 `/var/lib/berth/headscale`，再用上面的镜像和相同挂载重建容器；停机期间不要重启节点。Berth 不支持 Headscale 0.30，它会对数据库做不可逆的修改。
 
 在控制节点生成 Headscale API Key，把 stdout 重定向到 root-only 文件，避免显示出来：
 
