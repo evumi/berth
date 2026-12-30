@@ -37,6 +37,16 @@ func helloEngine(hello *agentpb.Hello) (engine, version string) {
 	return engine, version
 }
 
+// tailscaleVersion is a node's reported Tailscale version, "" for anything that is not a plain
+// version (see helloEngine).
+func tailscaleVersion(v string) string {
+	v = truncate(strings.TrimSpace(v), maxEngineVersionLen)
+	if !plain(v, "+~:") {
+		return ""
+	}
+	return v
+}
+
 // EngineWarnings names a Docker release that drops a container's network when its start fails
 // (moby/moby#53928: 29.0.0 up to 29.10.0). Berth repairs such containers, but only once it sees
 // them.

@@ -378,13 +378,20 @@ type NodeMetricPoint struct {
 	AgentMB       int       `json:"agent_mb"`
 	PanelMB       int       `json:"panel_mb"`
 	SystemOtherMB int       `json:"system_other_mb"` // other berth.system containers
+	// HeadscaleMB is the mesh's Headscale. nil: the node runs none, or its agent is too old to
+	// tell, which leaves it in OtherMB.
+	HeadscaleMB *int `json:"headscale_mb"`
 }
 
 // OtherMB is used memory not attributed to any owner above: the OS and processes Berth does
 // not run. Samples are taken at slightly different moments, so it is clamped at 0.
 func (p NodeMetricPoint) OtherMB() int {
+	var headscale int
+	if p.HeadscaleMB != nil {
+		headscale = *p.HeadscaleMB
+	}
 	return max(0, p.UsedMB-p.WorkloadsMB-p.BuildkitMB-p.IngressMB-p.ProxiesMB-p.RegistryMB-
-		p.AgentMB-p.PanelMB-p.SystemOtherMB)
+		p.AgentMB-p.PanelMB-p.SystemOtherMB-headscale)
 }
 
 // OrgUpdate names the org fields to change; nil fields keep their stored value.

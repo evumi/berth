@@ -130,6 +130,12 @@ type SystemMemoryReader interface {
 	SystemMemory(ctx context.Context) (docker.SystemMemory, error)
 }
 
+// HeadscaleNamer is told the name of the mesh's Headscale container when it is not the default,
+// so that SystemMemory finds it (*docker.Runtime, *meshRuntime).
+type HeadscaleNamer interface {
+	SetHeadscaleContainer(name string)
+}
+
 // memoryBreakdown splits the sampled used memory by owner. The panel derives the rest (OS and
 // processes Berth does not run) from memory_used_mb.
 func memoryBreakdown(n nodeSample, agentKiB uint64, stats []*agentpb.ContainerStats, sys docker.SystemMemory) *agentpb.MemoryBreakdown {
@@ -137,7 +143,7 @@ func memoryBreakdown(n nodeSample, agentKiB uint64, stats []*agentpb.ContainerSt
 	for _, c := range stats {
 		workloads += c.GetMemoryMb()
 	}
-	return &agentpb.MemoryBreakdown{
+	out := &agentpb.MemoryBreakdown{
 		TotalMb:       n.memTotalMB,
 		AgentMb:       int32(agentKiB >> 10),
 		WorkloadsMb:   workloads,
@@ -147,4 +153,9 @@ func memoryBreakdown(n nodeSample, agentKiB uint64, stats []*agentpb.ContainerSt
 		RegistryMb:    int32(sys.Registry >> 20),
 		SystemOtherMb: int32(sys.Other >> 20),
 	}
+	if sys.HasHeadscale {
+		mb := int32(sys.Headscale >> 20)
+		out.HeadscaleMb = &mb
+	}
+	return out
 }

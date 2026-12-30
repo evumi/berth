@@ -95,6 +95,8 @@ type HeadscaleSpec struct {
 	RestartMax int               `json:"restart_max,omitempty"`
 	CapAdd     []string          `json:"cap_add,omitempty"`
 	CapDrop    []string          `json:"cap_drop,omitempty"`
+	// Managed: Berth manages this Headscale (core.HeadscaleLabel), so the copy is labelled too.
+	Managed bool `json:"managed,omitempty"`
 }
 
 // Roots are the host paths that move, without repeats.

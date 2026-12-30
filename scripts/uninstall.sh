@@ -31,6 +31,7 @@ PANEL_LINK='/usr/local/bin/berth-panel'
 AGENT_BIN='/usr/local/bin/berth-agent'
 BUILDER_BIN='/usr/local/bin/berth-builder'
 CONF_DIR='/etc/berth'
+HOSTS_FILE='/etc/hosts'
 INSTALL_ENV="$CONF_DIR/install.env"
 PANEL_ENV="$CONF_DIR/panel.env"
 AGENT_ENV="$CONF_DIR/agent.env"
@@ -40,6 +41,8 @@ UNIT_DIR='/etc/systemd/system'
 UNITS=(berth-agent.service berth-podman-runsc.service berth-dataplane.service berth-panel.service)
 # Transient (systemd-run --collect) during a panel move: it can be stopped, not disabled.
 MOVE_IN_UNIT='berth-panel-move-in.service'
+# Transient too: an upgrade, rollback or set-up of the mesh's Headscale.
+HEADSCALE_OP_UNIT='berth-headscale-op.service'
 
 SERVICE_USER='berth'
 DEFAULT_DATA_DIR='/var/lib/berth'
@@ -56,7 +59,16 @@ PODMAN_CONF_DIR='/etc/containers/containers.conf.d'
 PANEL_CA_CN='Berth panel CA'
 VIP_LINK='berth-vip'
 WAF_CGROUP='/sys/fs/cgroup/berth-waf'
-HEADSCALE_NAME='berth-headscale'
+# The Headscale container; panel.env can give another name (discover_settings). An upgrade keeps
+# the old version as <name>-prev, its copies in headscale-backups and its state in headscale-ops.
+HEADSCALE_DEFAULT='berth-headscale'
+HEADSCALE_NAME=$HEADSCALE_DEFAULT
+# berth.headscale: created by Berth; berth.panel-move: recreated by a panel move, from an image
+# id, so its image has no name to go by (internal/core/headscale.go).
+HEADSCALE_FILTERS=(label=berth.headscale label=berth.panel-move)
+# Where its data can be: always the default directory for what Berth and the guide set up
+# (internal/panel/headscale), and the installer's --data-dir when that is another one.
+HEADSCALE_ROOTS=("$DEFAULT_DATA_DIR")
 # Chains of internal/agent/eastwest (iptables.go, external.go) and where they are jumped from.
 FILTER_CHAINS=(BERTH-ISOLATION BERTH-ISOLATION-INPUT BERTH-ISO-FWD BERTH-ISO-IN BERTH-EXTERNAL BERTH-EXTERNAL-INPUT)
 FILTER_JUMPS=(DOCKER-USER:BERTH-ISOLATION INPUT:BERTH-ISOLATION-INPUT DOCKER-USER:BERTH-EXTERNAL INPUT:BERTH-EXTERNAL-INPUT)
@@ -102,7 +114,9 @@ Modes:
                            and the images Berth built, gVisor and its runsc entry in
                            daemon.json when Berth installed them, the registry CA in certs.d,
                            (on a Podman node: Berth's containers.conf.d drop-in instead),
-                           the berth-headscale container and its directories, the mesh login
+                           the berth-headscale container, the old version an upgrade kept
+                           (berth-headscale-prev), its directories and backups: every other
+                           node still in the mesh loses its control plane. Also the mesh login
                            (tailscale logout, only while tailscale is on the login server
                            recorded in <agent data>/mesh.json) and the installer's berth user.
                            Recovery material (/etc/berth/recovery, recovery-exports) is kept
@@ -192,21 +206,45 @@ saved_value() {
 	sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# data_dir_arg prints the value after "--data-dir" in a command line read from a file.
-data_dir_arg() {
-	local word prev='' words=()
+# flag_arg FLAG LINE prints the value after FLAG in a command line read from a file.
+flag_arg() {
+	local flag=$1 word prev='' words=()
 	# read -a splits on blanks without glob expansion.
-	read -r -a words <<<"$1" || true
+	read -r -a words <<<"$2" || true
 	[ "${#words[@]}" -gt 0 ] || return 0
 	for word in "${words[@]}"; do
-		if [ "$prev" = '--data-dir' ]; then
+		if [ "$prev" = "$flag" ]; then
 			printf '%s\n' "$word"
 			return 0
 		fi
-		case "$word" in --data-dir=*) printf '%s\n' "${word#*=}"; return 0 ;; esac
+		case "$word" in "$flag"=*) printf '%s\n' "${word#*=}"; return 0 ;; esac
 		prev=$word
 	done
 	return 0
+}
+
+data_dir_arg() { flag_arg --data-dir "$1"; }
+
+# discover_headscale_name reads the container's name as the panel does: the flag, then the
+# environment, then the default.
+discover_headscale_name() {
+	local name=''
+	[ -r "$PANEL_ENV" ] || return 0
+	name=$(flag_arg --headscale-container "$(saved_value "$PANEL_ENV" BERTH_PANEL_EXTRA_ARGS)")
+	[ -n "$name" ] || name=$(flag_arg --headscale-container "$(saved_value "$PANEL_ENV" BERTH_PANEL_ARGS)")
+	if [ -z "$name" ]; then
+		name=$(saved_value "$PANEL_ENV" BERTH_HEADSCALE_CONTAINER)
+		# systemd accepts a quoted value in an environment file.
+		case "$name" in
+		\"*\") name=${name#\"} name=${name%\"} ;;
+		\'*\') name=${name#\'} name=${name%\'} ;;
+		esac
+	fi
+	case "$name" in
+	'') ;;
+	[!A-Za-z0-9]* | *[!A-Za-z0-9_.-]*) warn "the Headscale container name in $PANEL_ENV is malformed; looking for $HEADSCALE_NAME" ;;
+	*) HEADSCALE_NAME=$name ;;
+	esac
 }
 
 discover_settings() {
@@ -214,6 +252,7 @@ discover_settings() {
 		DATA_DIR=$(saved_value "$INSTALL_ENV" DATA_DIR)
 	fi
 	[ -n "$DATA_DIR" ] || DATA_DIR=$DEFAULT_DATA_DIR
+	[ "$DATA_DIR" = "$DEFAULT_DATA_DIR" ] || HEADSCALE_ROOTS=("$DATA_DIR" "$DEFAULT_DATA_DIR")
 	valid_data_dir "$DATA_DIR" || die "data directory must be a normalized absolute path that is not a system directory: $DATA_DIR"
 	GVISOR_SOURCE=$(saved_value "$INSTALL_ENV" GVISOR_SOURCE)
 	case "$GVISOR_SOURCE" in '' | apt | binary) ;; *) die "malformed GVISOR_SOURCE in $INSTALL_ENV" ;; esac
@@ -226,6 +265,7 @@ discover_settings() {
 	fi
 	[ -n "$PANEL_DATA" ] || PANEL_DATA="$DATA_DIR/panel"
 	valid_data_dir "$PANEL_DATA" || die "panel data directory is not a safe path: $PANEL_DATA"
+	discover_headscale_name
 
 	if [ -z "$AGENT_DATA" ] && [ -r "$UNIT_DIR/berth-dataplane.service" ]; then
 		AGENT_DATA=$(data_dir_arg "$(sed -n 's/^ExecStart=//p' "$UNIT_DIR/berth-dataplane.service" | tail -n 1)")
@@ -332,6 +372,14 @@ stop_services() {
 				run systemctl disable --now "$u"
 			fi
 		done
+		if systemctl is-active --quiet "$HEADSCALE_OP_UNIT" 2>/dev/null; then
+			found=1
+			if [ "$MODE" = purge ]; then
+				run systemctl stop "$HEADSCALE_OP_UNIT"
+			else
+				info "left running: $HEADSCALE_OP_UNIT; stopping it halfway could leave Headscale down"
+			fi
+		fi
 	fi
 	for u in "${UNITS[@]}"; do
 		if [ -e "$UNIT_DIR/$u" ]; then
@@ -394,6 +442,91 @@ list_ids() {
 	done | sort -u
 }
 
+# What find_headscale found: the containers that are the mesh's Headscale (name and image), and
+# why others were not taken for it. HS_LEFT=1: one may stay behind, so its data must too.
+HS_NAMES=()
+HS_IMAGES=()
+HS_SKIPPED=()
+HS_LEFT=0
+HS_LEFT_WHY="a Headscale container was left alone or could not be checked and may still use it; once it is gone, delete this by hand"
+
+# has_line TEXT LINE reports whether LINE is one of TEXT's lines.
+has_line() {
+	case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac
+	return 1
+}
+
+# find_headscale looks at the containers with Headscale's names, with a label Berth gives it, or
+# with its host directories mounted. A label is proof. An image name is proof for the default
+# names; under another name it can be a Headscale of the operator's own, so it must also use
+# Berth's directories. It changes and prints nothing.
+find_headscale() {
+	HS_NAMES=() HS_IMAGES=() HS_SKIPPED=() HS_LEFT=0
+	if [ "$HAVE_ENGINE" = 0 ] || ! "$ENGINE" info >/dev/null 2>&1; then
+		# Installed but not answering: a container may be there.
+		if has "$ENGINE"; then HS_LEFT=1; fi
+		return 0
+	fi
+	local labelled users ref line id name image seen='' ours root mounts=()
+	for root in "${HEADSCALE_ROOTS[@]}"; do mounts+=("volume=$root/headscale"); done
+	labelled=$(list_ids container "${HEADSCALE_FILTERS[@]}" || true)
+	users=$(list_ids container "volume=$CONF_DIR/headscale" "${mounts[@]}" || true)
+	while IFS= read -r ref; do
+		[ -n "$ref" ] || continue
+		line=$("$ENGINE" container inspect -f '{{.Id}} {{.Name}} {{.Config.Image}}' "$ref" 2>/dev/null || true)
+		[ -n "$line" ] || continue
+		read -r id name image <<<"$line"
+		name=${name#/}
+		if has_line "$seen" "$id"; then continue; fi
+		seen="$seen"$'\n'"$id"
+		ours=0
+		if has_line "$labelled" "$id"; then
+			ours=1
+		else
+			case "$image" in
+			headscale/headscale* | */headscale/headscale* | */juanfont/headscale*)
+				case "$name" in
+				"$HEADSCALE_DEFAULT" | "$HEADSCALE_DEFAULT-prev") ours=1 ;;
+				*) if has_line "$users" "$id"; then ours=1; fi ;;
+				esac
+				[ "$ours" = 1 ] || HS_SKIPPED+=("$name ($image) does not use Berth's Headscale directories, so it may be one of your own; remove it by hand if not")
+				;;
+			*) HS_SKIPPED+=("$name runs $image and has no Berth label, so it is not known to be Headscale") ;;
+			esac
+		fi
+		if [ "$ours" = 1 ]; then
+			HS_NAMES+=("$name")
+			HS_IMAGES+=("$image")
+		else
+			HS_LEFT=1
+		fi
+	done <<<"$HEADSCALE_NAME
+$HEADSCALE_NAME-prev
+$HEADSCALE_DEFAULT
+$HEADSCALE_DEFAULT-prev
+$labelled
+$users"
+}
+
+# warn_mesh says what purging the mesh's Headscale does to the other nodes. The --yes run is the
+# confirmation, so the dry run before it says the same.
+warn_mesh() {
+	[ "$MODE" = purge ] && [ "${#HS_NAMES[@]}" -gt 0 ] || return 0
+	local out='' n limit=()
+	if has timeout; then limit=(timeout 10); fi
+	# The first one is the current container; an old version kept next to it is stopped.
+	if out=$(${limit[@]+"${limit[@]}"} "$ENGINE" exec "${HS_NAMES[0]}" headscale nodes list --output json 2>/dev/null); then
+		case "$out" in '[]' | null) return 0 ;; esac
+		n=$(printf '%s\n' "$out" | { grep -o '"machine_key"' || true; } | wc -l | tr -d ' ')
+		[ "$n" != 1 ] || return 0
+		if [ "$n" -gt 1 ]; then
+			warn "this machine runs the mesh's Headscale (${HS_NAMES[0]}) and $n nodes are registered with it. The others lose the mesh's control plane for good: they stop reaching each other and cannot rejoin. Remove them from the panel first (docs/UNINSTALL.md), or use --keep-data."
+			return 0
+		fi
+	fi
+	warn "this machine has the mesh's Headscale (${HS_NAMES[0]}). If other nodes still use it, they lose the mesh's control plane for good: they stop reaching each other and cannot rejoin. Remove them from the panel first (docs/UNINSTALL.md), or use --keep-data."
+}
+
 remove_containers() {
 	step "$ENGINE_NAME containers"
 	if [ "$HAVE_ENGINE" = 0 ]; then
@@ -408,23 +541,25 @@ remove_containers() {
 		info "${desc#/}"
 		run "$ENGINE" rm -f -- "$id"
 	done < <(list_ids container "${CONTAINER_FILTERS[@]}")
-	# The operator-run Headscale (docs/DEPLOYMENT.md 8.3) has no label: matched by its name and
-	# image, removed with --purge only.
-	local hs_image
-	hs_image=$("$ENGINE" container inspect -f '{{.Config.Image}}' "$HEADSCALE_NAME" 2>/dev/null || true)
-	case "$hs_image" in
-	'') ;;
-	headscale/headscale* | */headscale/headscale*)
+	# Again: stop_services may have ended an upgrade that was renaming them.
+	find_headscale
+	local i name
+	for ((i = 0; i < ${#HS_NAMES[@]}; i++)); do
 		any=1
-		if [ "$MODE" = purge ]; then
-			info "$HEADSCALE_NAME ($hs_image)"
-			run "$ENGINE" rm -f -- "$HEADSCALE_NAME"
-		else
-			info "kept: $HEADSCALE_NAME ($hs_image); --purge removes it"
+		name=${HS_NAMES[i]}
+		if [ "$MODE" != purge ]; then
+			info "kept: $name (${HS_IMAGES[i]}); --purge removes it"
+			continue
 		fi
-		;;
-	*) info "left alone: a container named $HEADSCALE_NAME runs $hs_image, not headscale" ;;
-	esac
+		info "$name (${HS_IMAGES[i]})"
+		run "$ENGINE" rm -f -- "$name"
+		if [ "$APPLY" = 1 ] && "$ENGINE" container inspect "$name" >/dev/null 2>&1; then
+			HS_LEFT=1
+		fi
+	done
+	for ((i = 0; i < ${#HS_SKIPPED[@]}; i++)); do
+		info "left alone: ${HS_SKIPPED[i]}"
+	done
 	if [ "$any" = 1 ]; then FOUND=1; else info "no container with a Berth label"; fi
 }
 
@@ -831,7 +966,7 @@ remove_dir() {
 		return 0
 		;;
 	esac
-	for other in "$PANEL_DATA" "$PANEL_DATA-standby" "$AGENT_DATA" "$DATA_DIR/headscale"; do
+	for other in "$PANEL_DATA" "$PANEL_DATA-standby" "$AGENT_DATA" "$DATA_DIR/headscale" "$DEFAULT_DATA_DIR/headscale"; do
 		[ "$other" != "$dir" ] || continue
 		case "$other" in
 		"$dir"/*)
@@ -884,7 +1019,29 @@ remove_data() {
 		remove_dir "$AGENT_DATA" node.json
 	fi
 	remove_dir "$PANEL_DATA-standby" berth.db master.key
-	remove_dir "$DATA_DIR/headscale" db.sqlite noise_private.key
+	local root d keep_conf=''
+	if [ "$MODE" = purge ] && [ "$HS_LEFT" = 1 ]; then keep_conf="$CONF_DIR/headscale"; fi
+	for root in "${HEADSCALE_ROOTS[@]}"; do
+		if [ -n "$keep_conf" ]; then
+			for d in "$root/headscale" "$root/headscale-backups" "$root/headscale-ops"; do
+				if [ -d "$d" ]; then
+					FOUND=1
+					info "kept: $d ($HS_LEFT_WHY)"
+				fi
+			done
+			continue
+		fi
+		remove_dir "$root/headscale" db.sqlite noise_private.key
+		# Only Berth writes these two, and their entries are named by time: no marker to ask for.
+		remove_dir "$root/headscale-backups"
+		remove_dir "$root/headscale-ops"
+	done
+	# A panel move maps the mesh's name to this machine: left behind, the machine could never
+	# join a mesh of that name again.
+	if [ "$MODE" = purge ] && [ "$HS_LEFT" != 1 ] && grep -q '# berth panel move ' "$HOSTS_FILE" 2>/dev/null; then
+		FOUND=1
+		run sed -i '/# berth panel move /d' "$HOSTS_FILE"
+	fi
 	if [ -d "$CONF_DIR" ]; then
 		FOUND=1
 		local f
@@ -892,13 +1049,17 @@ remove_data() {
 			[ -e "$f" ] || [ -L "$f" ] || continue
 			if [ "$f" = "$CONF_DIR/recovery" ]; then
 				info "kept: $f (recovery key; copy it off this host, then delete it by hand)"
+			elif [ "$f" = "$keep_conf" ]; then
+				info "kept: $f ($HS_LEFT_WHY)"
 			elif [ "$MODE" = purge ]; then
 				run rm -rf -- "$f"
 			else
 				info "kept: $f"
 			fi
 		done
-		[ "$MODE" != purge ] || [ -d "$CONF_DIR/recovery" ] || run rmdir -- "$CONF_DIR"
+		if [ "$MODE" = purge ] && [ ! -d "$CONF_DIR/recovery" ] && { [ -z "$keep_conf" ] || [ ! -e "$keep_conf" ]; }; then
+			run rmdir -- "$CONF_DIR"
+		fi
 	fi
 	if [ -d "$DATA_DIR/recovery-exports" ]; then
 		FOUND=1
@@ -958,6 +1119,8 @@ main() {
 		echo "berth uninstall: mode $MODE, dry run (nothing is changed without --yes)"
 	fi
 	echo "    data dir $DATA_DIR, panel data $PANEL_DATA, agent data $AGENT_DATA, engine $ENGINE"
+	find_headscale
+	warn_mesh
 	stop_services
 	remove_containers
 	remove_networks

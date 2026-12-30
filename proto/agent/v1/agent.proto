@@ -255,6 +255,11 @@ message Hello {
   bool panel_epoch_supported = 76;
   // This agent can set its node up as the panel's new home (PanelMoveIn).
   bool panel_move_in = 77;
+  // Version of the Tailscale client on this node ("1.104.7"); empty: none, not readable, or an
+  // older agent. Some versions cannot talk to each other under an old Headscale.
+  string tailscale_version = 500;
+  // Understands PanelHeadscale (managed Headscale, docs/proposals/managed-headscale.md).
+  bool panel_headscale = 501;
   // Understands RunContainer.healthcheck_command and CheckHealth probe "container".
   bool container_healthcheck = 78;
   // Understands RunImport and FetchImport (database dump import).
@@ -620,6 +625,7 @@ message Heartbeat {
   repeated SandboxStats sandbox_stats = 392;
   int32 sandbox_data_port = 393;
   repeated SandboxUsageDelta sandbox_usage_deltas = 394;
+  string tailscale_version = 400; // as in Hello; an upgrade needs no agent restart
 }
 
 // S3GatewayStatus is the object storage gateway's state as of one heartbeat. Counters count from
@@ -662,7 +668,7 @@ message DataplaneStatus {
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
 // ContainerStats (usage minus reclaimable page cache); the rest of memory_used_mb is the OS
-// and processes Berth does not run (dockerd, tailscaled, Headscale, the panel).
+// and processes Berth does not run (dockerd, tailscaled, the panel).
 message MemoryBreakdown {
   int32 total_mb = 1;        // MemTotal
   int32 agent_mb = 2;        // this agent's resident set
@@ -672,6 +678,9 @@ message MemoryBreakdown {
   int32 proxies_mb = 6;      // east-west proxies (berth.system=envproxy)
   int32 registry_mb = 7;     // the panel registry (berth.system=registry)
   int32 system_other_mb = 8; // other berth.system containers
+  // The mesh's Headscale container. Unset: this node runs none, or an older agent, which
+  // leaves it in the unaccounted rest.
+  optional int32 headscale_mb = 9;
 }
 
 message ContainerStats {
@@ -738,6 +747,7 @@ message CommandResult {
     SandboxCodeResult sandbox_code = 90;
     DiagnoseInstanceResult diagnose_instance = 91;
     EphemeralRunnerResult ephemeral_runner = 92;
+    bytes headscale_json = 93; // PanelHeadscale: what the panel program printed
   }
 }
 // DiagnoseInstance asks for what the container engine reports about one service instance's
@@ -1116,6 +1126,7 @@ message PanelMessage {
     StopEphemeralRunner stop_ephemeral_runner = 101;
     // High-scale edge HLL precision and 100% raw Parquet micro-batch ingest config.
     SetEdgeIngestConfig edge_ingest_config = 102;
+    PanelHeadscale panel_headscale = 103;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1148,6 +1159,23 @@ message PanelMoveHeadscale {
   string data_dir = 2;      // the panel's data directory (the move's key and files are there)
   string container = 3;     // the Headscale container's name
   string binary_sha256 = 4; // hex, of the panel's program
+}
+
+// PanelHeadscale: this node runs the Headscale the panel manages. Only root can read its keys
+// and recreate its container, so the agent runs the panel program's "headscale" there, as for
+// PanelMoveHeadscale. Operations that recreate or restart the container run as their own
+// systemd unit, so an agent restart does not stop them halfway: the answer then only says that
+// it started, and "status" reads how it went. Answered with CommandResult.headscale_json.
+message PanelHeadscale {
+  // Answered with the result: "describe", "preflight", "status", "apikey", "cleanup".
+  // Started as a unit: "install", "upgrade", "rollback", "restart", "cert".
+  string op = 1;
+  string data_dir = 2;      // the panel's data directory
+  string container = 3;     // the Headscale container's name
+  string binary_sha256 = 4; // hex, of the panel's program
+  // JSON input of the operation (it can hold the certificate's private key): handed over in a
+  // file only root reads, never in argv or a log.
+  bytes input = 5;
 }
 
 // PanelEpoch names one generation of the control plane's data. Restoring a backup starts the

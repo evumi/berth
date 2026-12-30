@@ -22,6 +22,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/maintenance"
 	"github.com/evumi/berth/internal/selfupdate"
 )
 
@@ -108,6 +109,8 @@ type Deps struct {
 	Guard  *Guard
 	// Audit records an action in the platform org's audit log (actor "" = the panel itself).
 	Audit func(ctx context.Context, actor, action, target string, meta map[string]any)
+	// Maintenance is held while an upgrade or a rollout runs (nil: nothing else to exclude).
+	Maintenance *maintenance.Lock
 	// Restart asks the panel to shut down cleanly and restart into the new binary.
 	Restart func()
 }
@@ -240,6 +243,7 @@ type Manager struct {
 	check           checkState
 	up              UpgradeStatus
 	busy            bool
+	release         func() // gives Deps.Maintenance back; set while busy
 	caps            map[string]nodeCap
 	nodeState       map[string]string // per-node rollout state (updating, failed)
 	rolling         map[string]bool   // nodes in the running agent rollout
@@ -774,6 +778,10 @@ func (m *Manager) StartUpgrade(ctx context.Context, version string, allowUnsigne
 		m.mu.Unlock()
 		return conflict("an upgrade or agent rollout is already running")
 	}
+	if m.release, err = m.d.Maintenance.Acquire(maintenance.PanelUpgrade); err != nil {
+		m.mu.Unlock()
+		return conflict(err.Error())
+	}
 	m.busy = true
 	m.up = UpgradeStatus{State: StepDownload, Target: version, StartedAt: m.now()}
 	runCtx := m.ctx
@@ -795,6 +803,7 @@ func (m *Manager) fail(err error) {
 	m.up.State, m.up.Error, m.up.FinishedAt = StepFailed, err.Error(), m.now()
 	m.failedTarget, m.failedAt = m.up.Target, m.up.FinishedAt
 	m.busy = false
+	m.release()
 	m.mu.Unlock()
 	m.cfg.Log.Error("update failed", "err", err)
 }
@@ -983,4 +992,14 @@ func (m *Manager) installAgents(st *Staged) (string, error) {
 		}
 	}
 	return prev, nil
+}
+
+// Window is the configured update window ("22:00", "04:00"); the Headscale manager restarts
+// the mesh for a renewed certificate in it.
+func (m *Manager) Window(ctx context.Context) (start, end string) {
+	st, err := m.settings(ctx)
+	if err != nil {
+		return "", ""
+	}
+	return st.WindowStart, st.WindowEnd
 }

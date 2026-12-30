@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,17 +17,19 @@ func TestNodeMetricsAPI(t *testing.T) {
 	w := setupWorld(t, h)
 	ctx := context.Background()
 	sys := h.db.System()
-	for _, id := range []string{"n_new", "n_old", "n_idle"} {
+	for _, id := range []string{"n_new", "n_old", "n_idle", "n_mesh"} {
 		if err := sys.UpsertNode(ctx, &core.Node{ID: id, Name: id, Status: core.NodeOnline}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	now := time.Now().UTC().Truncate(time.Minute)
+	headscale := 35
 	if err := sys.PutNodeMetrics(ctx, []store.NodeMetricPoint{
 		{NodeID: "n_new", At: now.Add(-3 * time.Hour), Detailed: true, TotalMB: 4000, UsedMB: 2000},
 		{NodeID: "n_new", At: now.Add(-time.Minute), Detailed: true, TotalMB: 4000, UsedMB: 3000, WorkloadsMB: 1000,
 			BuildkitMB: 300, IngressMB: 40, ProxiesMB: 12, RegistryMB: 20, AgentMB: 50, PanelMB: 80, SystemOtherMB: 8},
 		{NodeID: "n_old", At: now.Add(-time.Minute), UsedMB: 700},
+		{NodeID: "n_mesh", At: now.Add(-time.Minute), Detailed: true, UsedMB: 1000, HeadscaleMB: &headscale},
 		{NodeID: "n_idle", At: now.Add(-time.Hour), Detailed: true, UsedMB: 700}, // stale: not current
 	}); err != nil {
 		t.Fatal(err)
@@ -49,6 +52,13 @@ func TestNodeMetricsAPI(t *testing.T) {
 	}
 	if m := mem["n_old"]; m == nil || m.Detailed || m.UsedMB != 700 || m.OtherMB != 700 {
 		t.Fatalf("n_old %+v", m)
+	}
+	if m := mem["n_mesh"]; m == nil || m.HeadscaleMB == nil || *m.HeadscaleMB != 35 || m.OtherMB != 965 || mem["n_new"].HeadscaleMB != nil {
+		t.Fatalf("n_mesh %+v", m)
+	}
+	// null, not absent or 0: a client tells "none here" from "uses nothing".
+	if b := string(w.owner.do("GET", "/nodes/n_new/metrics", nil).body); !strings.Contains(b, `"headscale_mb":null`) {
+		t.Fatalf("body %s", b)
 	}
 	if mem["n_idle"] != nil {
 		t.Fatalf("stale point shown as current: %+v", mem["n_idle"])

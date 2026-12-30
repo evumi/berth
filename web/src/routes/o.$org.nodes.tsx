@@ -5,6 +5,10 @@ import { Activity, AlertTriangle, Ban, Check, Cloud, Cpu, Globe, Hammer, MoreHor
 import { useCloudComputeText } from '@/i18n/cloud-compute'
 import { NodeIngressDialog } from '@/components/node-ingress'
 import { PanelMoveCard } from '@/components/panel-move'
+import { MeshCard } from '@/components/mesh-card'
+import { useMesh } from '@/components/mesh-parts'
+import { MeshSetupDialog } from '@/components/mesh-setup'
+import { issueText, joinVia, meshIssues, nodeMeshIssues, runningOperation, validPrivateIP, type JoinVia, type MeshIssue } from '@/lib/mesh'
 import { useIngressText } from '@/i18n/ingress'
 import { EdgeLogsDialog } from '@/components/edge-logs'
 import { useEdgeLogText } from '@/i18n/edge-logs'
@@ -18,6 +22,7 @@ import { MAX_PANEL_ENDPOINTS, agentEndpointState, isValidPanelEndpoint, meshCont
 import type { BerthNode, DrainItem, DrainResult, JoinTokenResult, NodePatch } from '@/lib/types'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError } from '@/components/toast-error'
+import { cn } from '@/lib/utils'
 import { useMe } from '@/components/shell'
 import { ErrorState, NodeStatusBadge, PageHeader } from '@/components/common'
 import { CodeBlock } from '@/components/code-block'
@@ -36,7 +41,7 @@ import { EngineBadge } from '@/components/node-engine'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Switch, Tooltip } from '@/components/ui/menu'
-import { Field, Input } from '@/components/ui/input'
+import { Field, Input, Radio } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
 // The node list is the default: it is what most visits are for.
@@ -245,10 +250,18 @@ function warningInfo(t: ReturnType<typeof useT>, w: string): { title: string; fi
   return k.other
 }
 
-function NodeWarnings({ nodes }: { nodes: BerthNode[] }) {
+/** Everything to look at on one node: what its agent reported, and the mesh's issues about it. */
+function nodeWarnings(t: ReturnType<typeof useT>, n: BerthNode, mesh: Map<string, MeshIssue[]>): { title: string; fix: string; raw: string }[] {
+  return [
+    ...(n.warnings ?? []).map((raw) => ({ ...warningInfo(t, raw), raw })),
+    ...(mesh.get(n.id) ?? []).map((i) => ({ ...issueText(t.mesh, i), raw: '' })),
+  ]
+}
+
+function NodeWarnings({ nodes, mesh }: { nodes: BerthNode[]; mesh: Map<string, MeshIssue[]> }) {
   const t = useT()
-  const withWarnings = nodes.filter((n) => n.warnings?.length)
-  const total = withWarnings.reduce((s, n) => s + n.warnings!.length, 0)
+  const withWarnings = nodes.map((n) => ({ id: n.id, name: n.name, items: nodeWarnings(t, n, mesh) })).filter((n) => n.items.length)
+  const total = withWarnings.reduce((s, n) => s + n.items.length, 0)
   if (!total) return null
   return (
     <div className="overflow-hidden rounded-lg border border-warning-border bg-warning-bg" data-testid="node-warnings">
@@ -269,24 +282,46 @@ function NodeWarnings({ nodes }: { nodes: BerthNode[] }) {
               <span className="truncate font-mono text-sm font-medium text-title">{n.name}</span>
             </span>
             <ul className="flex min-w-0 flex-1 flex-col divide-y divide-border-light">
-              {n.warnings!.map((w) => {
-                const info = warningInfo(t, w)
-                return (
-                  <li key={w} className="py-2.5 first:pt-0 last:pb-0 sm:first:pt-1">
-                    <div className="text-base font-medium text-title">{info.title}</div>
-                    <p className="mt-0.5 font-desc text-base text-subtitle">{info.fix}</p>
+              {n.items.map((w) => (
+                <li key={w.raw || w.title} className="py-2.5 first:pt-0 last:pb-0 sm:first:pt-1">
+                  <div className="text-base font-medium text-title">{w.title}</div>
+                  {w.fix && <p className="mt-0.5 font-desc text-base text-subtitle">{w.fix}</p>}
+                  {w.raw && (
                     <p className="mt-1.5 rounded-sm bg-fill-weak px-2 py-1 font-mono text-xs text-description [overflow-wrap:anywhere]">
-                      {w}
+                      {w.raw}
                     </p>
-                  </li>
-                )
-              })}
+                  )}
+                </li>
+              ))}
             </ul>
           </li>
         ))}
       </ul>
     </div>
   )
+}
+
+/** Critical issues of the whole mesh; the details and the actions are on the mesh card. */
+function MeshAlerts({ org, issues }: { org: string; issues: MeshIssue[] }) {
+  const t = useT()
+  return issues.map((i, n) => {
+    const { title, fix } = issueText(t.mesh, i)
+    return (
+      <div key={`${i.code}:${n}`} data-testid="mesh-alert">
+        <Callout
+          tone="danger"
+          title={title}
+          action={
+            <Button asChild size="sm">
+              <Link to="/o/$org/nodes" params={{ org }} search={{ tab: 'panel' }}>{t.mesh.viewCard}</Link>
+            </Button>
+          }
+        >
+          {fix}
+        </Callout>
+      </div>
+    )
+  })
 }
 
 function NodesPage() {
@@ -299,7 +334,10 @@ function NodesPage() {
   const me = useMe()
   // GET /nodes is platform-admin only; nobody else should poll it every 15 s for a 403.
   const nodes = useQuery({ ...q.nodes(), retry: false, enabled: me.platform_admin })
+  const mesh = useMesh(me.platform_admin)
   const [adding, setAdding] = React.useState(false)
+  const [settingUp, setSettingUp] = React.useState(false)
+  const meshByNode = React.useMemo(() => nodeMeshIssues(mesh.status), [mesh.status])
   const [offlineOf, setOfflineOf] = React.useState<BerthNode | null>(null)
   const [reportOf, setReportOf] = React.useState<string | null>(null)
   const [removing, setRemoving] = React.useState<BerthNode | null>(null)
@@ -329,6 +367,7 @@ function NodesPage() {
         header: t.nodes.columns.name,
         cell: (c) => {
           const n = c.row.original
+          const warnings = nodeWarnings(t, n, meshByNode)
           return (
             <div className="flex min-w-0 items-start gap-3">
               <Tile sm>
@@ -339,11 +378,11 @@ function NodesPage() {
                   <span className="truncate font-mono text-sm font-medium text-title">{n.name}</span>
                   {n.mesh_relayed && <RelayedBadge />}
                   <OfflineStatus node={n} onReport={() => setReportOf(n.id)} />
-                  {!!n.warnings?.length && (
-                    <Tooltip content={n.warnings.map((w) => warningInfo(t, w).title).join(' · ')}>
-                      <Badge tone="warn" tabIndex={0} aria-label={t.nodes.warn.count(n.warnings.length)}>
+                  {warnings.length > 0 && (
+                    <Tooltip content={warnings.map((w) => w.title).join(' · ')}>
+                      <Badge tone="warn" tabIndex={0} aria-label={t.nodes.warn.count(warnings.length)}>
                         <AlertTriangle />
-                        {n.warnings.length}
+                        {warnings.length}
                       </Badge>
                     </Tooltip>
                   )}
@@ -360,6 +399,7 @@ function NodesPage() {
                   <div>
                     <p className="font-desc text-xs text-description">
                       {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}
+                      {n.tailscale_version && ` · Tailscale ${n.tailscale_version}`}
                     </p>
                     <NodeMemoryBar node={n} onOpen={() => setMemoryOf(n)} />
                   </div>
@@ -418,6 +458,7 @@ function NodesPage() {
           <div className="whitespace-nowrap font-desc text-xs text-subtitle tabular-nums">
             {c.row.original.cpu_milli > 0 ? resourceCPU(c.row.original.cpu_milli) : t.resources.unknown} · {c.row.original.memory_mb > 0 ? resourceMemory(c.row.original.memory_mb) : t.resources.unknown}
             <div className="mt-0.5 font-mono text-description">v{c.row.original.version}</div>
+            {c.row.original.tailscale_version && <div className="mt-0.5 text-description">Tailscale {c.row.original.tailscale_version}</div>}
             <NodeMemoryBar node={c.row.original} onOpen={() => setMemoryOf(c.row.original)} />
           </div>
         ),
@@ -440,11 +481,16 @@ function NodesPage() {
         ),
       }),
     ],
-    [t, lang],
+    [t, lang, meshByNode],
   )
 
   const forbidden = !me.platform_admin || (nodes.error instanceof ApiError && (nodes.error.status === 403 || nodes.error.status === 404))
   const items = nodes.data?.items ?? []
+  const critical = meshIssues(mesh.status).filter((i) => i.severity === 'critical')
+  const add = () => {
+    if (runningOperation(mesh.status)?.kind === 'setup') setSettingUp(true)
+    else setAdding(true)
+  }
 
   return (
     <>
@@ -453,7 +499,8 @@ function NodesPage() {
         description={t.nodes.subtitle}
         actions={
           !forbidden && (
-            <Button variant="primary" onClick={() => setAdding(true)}>
+            // How a machine joins depends on the mesh, so its status comes first.
+            <Button variant="primary" disabled={mesh.pending} onClick={add}>
               <Plus />
               {t.nodes.add}
             </Button>
@@ -462,7 +509,7 @@ function NodesPage() {
       />
       {forbidden ? (
         <EmptyState icon={Server} title={t.nodes.forbidden} />
-      ) : nodes.isError ? (
+      ) : nodes.isError && !(mesh.restarting && nodes.data) ? (
         <ErrorState error={nodes.error} onRetry={() => nodes.refetch()} />
       ) : (
         <div className="flex flex-col gap-5">
@@ -483,6 +530,8 @@ function NodesPage() {
               </Link>
             ))}
           </nav>
+          {/* The mesh card on the panel tab shows them itself. */}
+          {tab !== 'panel' && <MeshAlerts org={org} issues={critical} />}
           {tab === 'overview' && (
             <div className="flex flex-col gap-6">
               {items.length > 0 && <NodeOverview nodes={items} />}
@@ -496,6 +545,11 @@ function NodesPage() {
                 <PanelEndpointsCard nodes={items} />
                 <PanelBackendsCard />
               </div>
+              {mesh.status && (
+                <div className="border-t border-border-light pt-8">
+                  <MeshCard org={org} status={mesh.status} stale={mesh.stale} restarting={mesh.restarting} onSetup={() => setSettingUp(true)} />
+                </div>
+              )}
               <div className="border-t border-border-light pt-8">
                 <PanelMoveCard nodes={items} />
               </div>
@@ -503,7 +557,7 @@ function NodesPage() {
           )}
           {tab === 'nodes' && (
             <>
-              {items.length > 0 && <NodeWarnings nodes={items} />}
+              {items.length > 0 && <NodeWarnings nodes={items} mesh={meshByNode} />}
               {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
           <Card className="min-w-0" data-testid="nodes-list">
             {nodes.isPending ? (
@@ -515,7 +569,7 @@ function NodesPage() {
                   title={t.nodes.emptyTitle}
                   body={t.nodes.emptyBody}
                   action={
-                    <Button variant="primary" onClick={() => setAdding(true)}>
+                    <Button variant="primary" disabled={mesh.pending} onClick={add}>
                       <Plus />
                       {t.nodes.add}
                     </Button>
@@ -544,7 +598,17 @@ function NodesPage() {
           )}
         </div>
       )}
-      <AddNodeDialog open={adding} onOpenChange={setAdding} />
+      <AddNodeDialog
+        open={adding}
+        onOpenChange={setAdding}
+        via={joinVia(mesh.status, items.length)}
+        controlOnLoopback={!!items[0]?.backend_ip.startsWith('127.')}
+        onSetup={() => {
+          setAdding(false)
+          setSettingUp(true)
+        }}
+      />
+      {mesh.status && <MeshSetupDialog open={settingUp} onOpenChange={setSettingUp} status={mesh.status} restarting={mesh.restarting} onAddNode={() => setAdding(true)} />}
       {offlineOf && <TakeOfflineDialog key={offlineOf.id} node={offlineOf} onClose={() => setOfflineOf(null)} />}
       <OfflineReportDialog node={items.find((n) => n.id === reportOf)} onClose={() => setReportOf(null)} />
       <PublicAddressDialog node={editing} onClose={() => setEditing(null)} />
@@ -843,8 +907,30 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
   )
 }
 
-function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+function AddNodeDialog({ open, onOpenChange, via, controlOnLoopback, onSetup }: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  via: JoinVia
+  controlOnLoopback: boolean
+  onSetup: () => void
+}) {
   const t = useT()
+  const a = t.mesh.add
+  const [reach, setReach] = React.useState<'private' | 'mesh'>('private')
+  const [stage, setStage] = React.useState<'question' | 'command'>('command')
+  const [privateIP, setPrivateIP] = React.useState('')
+  // Decided on opening: the node this dialog adds must not turn the question off half-way.
+  const [byPrivateIP, setByPrivateIP] = React.useState(false)
+  const [wasOpen, setWasOpen] = React.useState(false)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) {
+      setByPrivateIP(via !== 'mesh')
+      setStage(via === 'ask' ? 'question' : 'command')
+      setReach('private')
+      setPrivateIP('')
+    }
+  }
   const lang = useLang()
   const qc = useQueryClient()
   const [ingress, setIngress] = React.useState(false)
@@ -872,6 +958,41 @@ function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
+  if (stage === 'question') {
+    const options = [
+      { value: 'private', label: a.yes, hint: a.yesHint },
+      { value: 'mesh', label: a.no, hint: a.noHint },
+    ] as const
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent
+          title={t.nodes.addTitle}
+          description={a.question}
+          className="sm:max-w-xl"
+          footer={
+            <>
+              <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
+              <Button variant="primary" onClick={() => (reach === 'mesh' ? onSetup() : setStage('command'))}>{a.next}</Button>
+            </>
+          }
+        >
+          <div role="radiogroup" aria-label={a.question} className="flex flex-col gap-2" data-testid="add-node-question">
+            {options.map((o) => (
+              <label key={o.value} className={cn('flex cursor-pointer items-start gap-2.5 rounded-lg p-3 transition-colors duration-100 hover:bg-fill-weak', reach === o.value && 'bg-fill-weak')}>
+                <Radio name="add-node-reach" className="mt-0.5" checked={reach === o.value} onChange={() => setReach(o.value)} />
+                <span className="min-w-0">
+                  <span className="block text-base font-medium text-title">{o.label}</span>
+                  <span className="block font-desc text-sm text-description">{o.hint}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
+    )
+  }
+  const ip = privateIP.trim()
+  const badIP = byPrivateIP && !validPrivateIP(ip)
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -886,7 +1007,7 @@ function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v
           ) : (
             <>
               <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
-              <Button variant="primary" loading={gen.isPending} disabled={unavailable} onClick={() => gen.mutate(ingress)}>
+              <Button variant="primary" loading={gen.isPending} disabled={unavailable || badIP} onClick={() => gen.mutate(ingress)}>
                 {t.nodes.generate}
               </Button>
             </>
@@ -894,6 +1015,25 @@ function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v
         }
       >
         <div className="flex flex-col gap-4">
+          {byPrivateIP && (
+            <>
+              <Field label={a.privateIp} htmlFor="add-node-private-ip" error={ip && badIP ? a.privateIpInvalid : undefined}>
+                <Input
+                  id="add-node-private-ip"
+                  className="font-mono text-sm"
+                  value={privateIP}
+                  placeholder="10.10.0.11"
+                  aria-invalid={(!!ip && badIP) || undefined}
+                  autoComplete="off"
+                  spellCheck={false}
+                  // Part of the command shown below.
+                  readOnly={!!result || gen.isPending}
+                  onChange={(e) => setPrivateIP(e.target.value)}
+                />
+              </Field>
+              {controlOnLoopback && <Callout>{a.controlIp}</Callout>}
+            </>
+          )}
           <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg bg-fill-weak p-4 transition-colors hover:bg-fill">
             <span>
               <span className="block text-base font-medium text-title">{t.nodes.ingress}</span>
@@ -918,7 +1058,7 @@ function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v
           {result ? (
             <div className="flex flex-col gap-3 animate-fade-in">
               <CodeBlock
-                code={result.command}
+                code={byPrivateIP ? `${result.command} --backend-ip ${ip}` : result.command}
                 language="bash"
                 tone="terminal"
                 wrap

@@ -78,7 +78,8 @@ func TestNoUntrustedInterpolation(t *testing.T) {
 		"PanelURL": "PANEL_URL", "TraefikImage": "TRAEFIK_IMAGE", "RegistryAddr": "REGISTRY_ADDR", "Mesh": "MESH",
 		"Insecure": "INSECURE", "SHA256Amd64": "AGENT_SHA256_AMD64", "SHA256Arm64": "AGENT_SHA256_ARM64",
 		"BuilderSHA256Amd64": "BUILDER_SHA256_AMD64", "BuilderSHA256Arm64": "BUILDER_SHA256_ARM64",
-		"TailscaleVersion": "TS_PINNED",
+		"TailscaleVersion": "TS_PINNED", "TailscaleNewHandshake": "TS_HANDSHAKE",
+		"HeadscaleVersion": "HEADSCALE_VERSION", "HeadscaleFirstMixed": "HEADSCALE_MIXED",
 	}
 	n := 0
 	for _, node := range tree["install.sh"].Root.Nodes {

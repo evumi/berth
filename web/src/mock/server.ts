@@ -20,6 +20,7 @@ import { CHAT_URL_EXAMPLE, isAlertEvent, isChatKind, signedChatKind, telegramPri
 import { installNodeCleanupMock } from './node-cleanup'
 import { installPitrMock } from './pitr'
 import { installSystemStorageMock } from './system-storage'
+import { installMeshMock } from './mesh'
 import { installRegionsMock } from './regions'
 import { installAccountsMock } from './accounts'
 import { installCliAuthMock } from './cli-auth'
@@ -139,6 +140,7 @@ installTelemetryMock({
 })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
+installMeshMock({ on, json, err, admin: () => platformAdmin, flag, nodes: F.nodes })
 const twoFactor = createTwoFactorMock(flag)
 installAccountsMock(on, platformAdmin, twoFactor)
 installCliAuthMock(on, platformAdmin, ME)

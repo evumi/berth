@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 // Executor runs a binary with an argv slice (never a shell). Tests inject a fake: the real
@@ -37,6 +38,8 @@ type Joiner struct {
 	Exec    Executor
 	Binary  string // default "tailscale"
 	TempDir string // where the auth key file is written; default os.TempDir()
+
+	version atomic.Pointer[string] // of the last status read; Version
 }
 
 // Join brings the node into the mesh. The auth key goes through a 0600 file

@@ -3,6 +3,7 @@ package mesh
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -121,4 +122,51 @@ func TestStatusDecodesPeerTraffic(t *testing.T) {
 	if c.RxBytes != 0 || c.TxBytes != 0 || c.Active || !c.LastHandshake.IsZero() {
 		t.Fatalf("peer c: %+v", c)
 	}
+}
+
+func TestVersion(t *testing.T) {
+	for _, c := range []struct{ raw, want string }{
+		{"1.104.7-t0a1b2c3d4-g5e6f7a8b9", "1.104.7"},
+		{"1.104.7", "1.104.7"},
+		{"1.107.32-dev20260101-t0a1b2c3d4", "1.107.32-dev20260101"},
+		{"", ""},
+	} {
+		j := &Joiner{Exec: &scriptExec{status: `{"Version":"` + c.raw + `","BackendState":"Stopped"}`}}
+		if v := j.Version(); v != "" {
+			t.Fatalf("before a status read: %q", v)
+		}
+		if _, err := j.Status(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := j.Version(); got != c.want {
+			t.Errorf("%q: got %q want %q", c.raw, got, c.want)
+		}
+	}
+}
+
+// A tailscaled that only restarts keeps the last version; an uninstalled client has none.
+func TestVersionAfterFailures(t *testing.T) {
+	ex := &failExec{out: `{"Version":"1.104.7"}`}
+	j := &Joiner{Exec: ex}
+	read := func() string { _, _ = j.Status(context.Background()); return j.Version() }
+	if got := read(); got != "1.104.7" {
+		t.Fatalf("got %q", got)
+	}
+	ex.err = errors.New("exit status 1")
+	if got := read(); got != "1.104.7" {
+		t.Fatalf("tailscaled down: got %q", got)
+	}
+	ex.err = &exec.Error{Name: "tailscale", Err: exec.ErrNotFound}
+	if got := read(); got != "" {
+		t.Fatalf("uninstalled: got %q", got)
+	}
+}
+
+type failExec struct {
+	out string
+	err error
+}
+
+func (f *failExec) Run(context.Context, string, []string, []string) ([]byte, error) {
+	return []byte(f.out), f.err
 }

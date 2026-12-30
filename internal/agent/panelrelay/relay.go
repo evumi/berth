@@ -199,23 +199,7 @@ func (r *Relay) Serve(ctx context.Context, ln net.Listener) error {
 	r.restartProbesLocked()
 	r.mu.Unlock()
 	hs := &http.Server{Handler: r.proxy, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		<-ctx.Done()
-		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := hs.Shutdown(sc); err != nil {
-			_ = hs.Close()
-		}
-	}()
-	err := hs.Serve(ln)
-	cancel()
-	<-stopped
-	if !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return handover.Serve(ctx, hs, ln)
 }
 
 // Apply replaces the backend list and health path, restarts the probes and saves them for the

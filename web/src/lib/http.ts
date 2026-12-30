@@ -104,6 +104,9 @@ export const STATUS_CODES: Record<number, ErrorCode> = {
   503: 'unavailable',
 }
 
+/** Why a request was refused, as a code the page can translate (docs/API.md "Mesh"). */
+export interface ApiErrorReason { code: string; message: string; params?: Record<string, string> }
+
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
 export class ApiError extends Error {
   readonly status: number
@@ -116,6 +119,8 @@ export class ApiError extends Error {
   readonly envelope: boolean
   /** `data_migration_required` only: why the region list would leave data outside it. */
   readonly conflicts?: PlacementConflict[]
+  /** Mesh routes only. */
+  readonly reason?: ApiErrorReason
   constructor(
     status: number,
     code: ErrorCode,
@@ -125,6 +130,7 @@ export class ApiError extends Error {
     envelope = true,
     candidates?: string[],
     conflicts?: PlacementConflict[],
+    reason?: ApiErrorReason,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -135,6 +141,7 @@ export class ApiError extends Error {
     this.envelope = envelope
     this.candidates = candidates
     this.conflicts = conflicts
+    this.reason = reason
   }
 }
 

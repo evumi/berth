@@ -30,6 +30,7 @@ var (
 	_ SandboxWatchRuntime       = (*meshRuntime)(nil)
 	_ StorageMeter              = (*meshRuntime)(nil)
 	_ SystemMemoryReader        = (*meshRuntime)(nil)
+	_ HeadscaleNamer            = (*meshRuntime)(nil)
 	_ VolumeMeasurer            = (*meshRuntime)(nil)
 	_ health.ContainerSecrets   = (*meshRuntime)(nil)
 	_ health.ContainerRestarter = (*meshRuntime)(nil)

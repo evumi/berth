@@ -39,16 +39,22 @@ const (
 	KindStorageRepair        = "storage_repair"
 	KindStorageDisk          = "storage_disk"
 	KindStorageAmplification = "storage_amplification"
+	// Mesh control plane kinds (mesh.go): about the Headscale the nodes join through.
+	KindMeshControlDown     = "mesh_control_down"
+	KindMeshVersionConflict = "mesh_version_conflict"
+	KindMeshCertExpiring    = "mesh_cert_expiring"
+	KindMeshAPIKeyExpiring  = "mesh_api_key_expiring"
+	KindMeshUpgradeFailed   = "mesh_upgrade_failed"
 )
 
 // spec describes one kind: its notification event, which parameters it uses with their
 // bounds, and its built-in default.
 type spec struct {
 	event string
-	// threshold: count (crash loop), percent, or ms; 0 bounds mean the kind has none.
+	// threshold: count (crash loop), percent, ms or days; 0 bounds mean the kind has none.
 	tMin, tMax, tDefault float64
-	integer              bool   // the threshold is a count
-	unit                 string // optional explicit unit ("ms"); empty uses count/percent
+	integer              bool   // the threshold is a whole number
+	unit                 string // optional explicit unit ("ms", "days"); empty uses count/percent
 	wMin, wMax, wDefault int    // window in seconds; 0 bounds mean none
 	wStep                int    // the window is a multiple of this many seconds; 0 means 60
 	minRequests          int    // default; 0 means the kind has none
@@ -90,10 +96,18 @@ var specs = map[string]spec{
 	KindStorageDisk: {event: notify.StorageDiskLow, tMin: 1, tMax: 50, tDefault: 10, wMin: 60, wMax: 3600, wDefault: 300, enabled: true},
 	// Threshold: how far above the replica count the stored-to-object ratio may be, in percent.
 	KindStorageAmplification: {event: notify.StorageAmplification, tMin: 10, tMax: 1000, tDefault: 50, wMin: 300, wMax: 86400, wDefault: 1800},
+	// The window is how long Headscale must have been unavailable.
+	KindMeshControlDown:     {event: notify.MeshControlDown, wMin: 60, wMax: 3600, wDefault: 120, enabled: true, platform: true},
+	KindMeshVersionConflict: {event: notify.MeshVersionConflict, enabled: true, platform: true},
+	// Threshold: the days left below which it fires.
+	KindMeshCertExpiring:   {event: notify.MeshCertExpiring, tMin: 1, tMax: 60, tDefault: 14, integer: true, unit: "days", enabled: true, platform: true},
+	KindMeshAPIKeyExpiring: {event: notify.MeshAPIKeyExpiring, tMin: 1, tMax: 60, tDefault: 14, integer: true, unit: "days", enabled: true, platform: true},
+	KindMeshUpgradeFailed:  {event: notify.MeshUpgradeFailed, enabled: true, platform: true},
 }
 
 // Kinds lists the rule kinds in display order.
 var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindEdgeNoBackend, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike, KindNodeDisk, KindNodeOffline, KindNodeFlapping,
+	KindMeshControlDown, KindMeshVersionConflict, KindMeshCertExpiring, KindMeshAPIKeyExpiring, KindMeshUpgradeFailed,
 	KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification}
 
 // windowStep is the granularity of a kind's window in seconds.
@@ -116,8 +130,8 @@ const (
 // maxEventWindow bounds how long container events are remembered (the largest window).
 const maxEventWindow = 24 * time.Hour
 
-// Defaults are the org-wide built-in rules. platform adds the node rules of the platform
-// admins' org.
+// Defaults are the org-wide built-in rules. platform adds the node and mesh rules of the
+// platform admins' org.
 func Defaults(platform bool) []store.AlertRule {
 	var out []store.AlertRule
 	for _, k := range Kinds {
@@ -137,7 +151,7 @@ type Bounds struct {
 	Max     float64 `json:"max"`
 	Default float64 `json:"default"`
 	Integer bool    `json:"integer,omitempty"`
-	Unit    string  `json:"unit,omitempty"` // threshold: count | percent
+	Unit    string  `json:"unit,omitempty"` // threshold: count | percent | ms | days
 	// Step: a window is a multiple of this many seconds. Absent: whole minutes.
 	Step int `json:"step,omitempty"`
 }

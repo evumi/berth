@@ -531,6 +531,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		n.Arch = a
 	}
 	n.ContainerEngine, n.EngineVersion = helloEngine(hello)
+	n.TailscaleVersion = tailscaleVersion(hello.GetTailscaleVersion())
 	// Keep the last successful hardware report if Docker info is temporarily unavailable.
 	// Heartbeats update LastSeen, never this hardware timestamp.
 	if hello.GetCpuMilli() > 0 && hello.GetMemoryMb() > 0 {
@@ -560,7 +561,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 
 	c := &conn{nodeID: n.ID, version: hello.GetVersion(), stream: stream, done: make(chan struct{}), cancel: cancel,
-		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), retired: hello.GetPanelEndpointsRetired(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
+		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), retired: hello.GetPanelEndpointsRetired(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(), headscale: hello.GetPanelHeadscale(),
 		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
@@ -616,7 +617,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	last := now
 	ms := &meshSeen{ip: n.BackendIP, relayed: n.MeshRelayed, iso: hello.GetIsolation(), isoErr: hello.GetIsolationError(), pub: n.PublicIP,
 		ext: n.ExternalAllowlist, extErr: n.ExternalAllowlistError, extPorts: n.ExternalPorts,
-		edge: hello.GetEdge(), dpDown: hello.GetDataplane() != nil && !hello.GetDataplane().GetUp(), dpErr: hello.GetDataplane().GetError()}
+		edge: hello.GetEdge(), dpDown: hello.GetDataplane() != nil && !hello.GetDataplane().GetUp(), dpErr: hello.GetDataplane().GetError(),
+		tailscale: n.TailscaleVersion}
 	recvErr := make(chan error, 1)
 	go func() {
 		for {
@@ -718,6 +720,8 @@ type meshSeen struct {
 	// the forwarder's dataplane: whether it is down and why (nil heartbeats keep the last)
 	dpDown bool
 	dpErr  string
+	// Tailscale version; an older agent sends none in Hello and heartbeats alike
+	tailscale string
 }
 
 // Node warnings, shown with the node (GET /nodes). Each names the fix.
@@ -794,8 +798,8 @@ func DataplaneWarnings(dp *agentpb.DataplaneStatus) []string {
 	return []string{msg}
 }
 
-// recordMesh stores a heartbeat's mesh IP as the node's backend IP and its DERP-only flag, and
-// the isolation state, when they changed. A relayed node works but adds latency through the
+// recordMesh stores a heartbeat's mesh IP as the node's backend IP and its DERP-only flag, the
+// isolation state and the Tailscale version, when they changed. A relayed node works but adds latency through the
 // control node; it is flagged (Node.MeshRelayed, Node.Warnings) and logged.
 func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Heartbeat, hooks Hooks, ms *meshSeen) {
 	ip := hb.GetMeshIp()
@@ -808,7 +812,8 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 	edgeChanged := hb.GetEdge() != nil && !proto.Equal(hb.GetEdge(), ms.edge)
 	dp := hb.GetDataplane()
 	dpChanged := dp != nil && (!dp.GetUp() != ms.dpDown || (!dp.GetUp() && dp.GetError() != ms.dpErr))
-	if !meshChanged && !isoChanged && !extChanged && !pubChanged && !edgeChanged && !dpChanged {
+	tailscale := tailscaleVersion(hb.GetTailscaleVersion())
+	if !meshChanged && !isoChanged && !extChanged && !pubChanged && !edgeChanged && !dpChanged && tailscale == ms.tailscale {
 		return
 	}
 	n, err := s.st.System().Node(ctx, nodeID)
@@ -821,6 +826,7 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 	if pubChanged {
 		n.PublicIP = pub
 	}
+	n.TailscaleVersion = tailscale
 	n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts = hb.GetExternalAllowlist(), hb.GetExternalAllowlistError(), int(hb.GetExternalPorts())
 	edgeSt := ms.edge
 	if hb.GetEdge() != nil {
@@ -854,6 +860,7 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 		s.log.Warn("update node mesh state", "node", nodeID, "err", err)
 		return
 	}
+	ms.tailscale = tailscale
 	if edgeChanged {
 		if !edgeSt.GetRunning() {
 			s.log.Warn("ingress node's edge proxy is not running; its protected hostnames fail closed", "node", nodeID, "reason", edgeSt.GetError())

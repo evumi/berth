@@ -19,7 +19,7 @@
 | gVisor 与 `/etc/docker/daemon.json` 中的 `runsc` | 保留 | 由 Berth 安装的才删除（`--keep-runtime` 可保留） |
 | `/etc/docker/certs.d` 中的 registry CA | 保留 | 删除 |
 | mesh 登录（`tailscale` 连接 Berth 的 Headscale） | 保留 | 仅当 tailscale 仍连接 agent 记录的登录服务器时 `tailscale logout`（`--keep-mesh` 跳过） |
-| `berth-headscale` 容器及其目录 | 保留 | 删除 |
+| `berth-headscale` 容器、升级后保留的旧版本（`berth-headscale-prev`）及其目录和备份 | 保留 | 删除；仍在 mesh 中的其他节点会失去组网控制面 |
 | `berth` 用户 | 保留 | 是安装器创建的系统用户时才删除 |
 
 需要在同一台机器上重装时选择保留数据：用相同的 `--data-dir` 重新运行安装器，再重新部署各服务。卷名由组织、服务和环境 ID 推导，重新部署会挂回原来的卷。不想留下任何东西时选择 purge。
@@ -127,7 +127,7 @@ docker image ls --filter label=berth.org
 
 同一条 Docker 命令里的多个 `--filter label=` 必须同时满足，所以每个标签单独执行一次。先删容器，再删网络，最后（purge）删卷和镜像。
 
-`berth-headscale`（DEPLOYMENT.zh-CN.md 8.3）是你自己启动的容器，没有标签。脚本只在 `--purge` 且其镜像为 `headscale/headscale` 时删除它。
+Headscale 容器（DEPLOYMENT.zh-CN.md 8.3）和升级时为回滚保留的旧版本 `berth-headscale-prev` 只在 `--purge` 时删除。识别依据是标签 `berth.headscale`（由 Berth 托管）或 `berth.panel-move`（由面板迁移创建），或者使用上述名字且镜像为官方 Headscale。容器用了其他名字时，脚本从 `/etc/berth/panel.env` 的 `BERTH_HEADSCALE_CONTAINER` 或 `--headscale-container` 读取；名字不同又没有标签的容器，还必须挂载 `/var/lib/berth/headscale` 或 `/etc/berth/headscale`，以免误删你自己的 Headscale。只要其中有容器被保留、删除失败，或者容器引擎没有应答，Headscale 的目录也会保留，并给出提示。
 
 拉取的镜像会保留，不需要的自行删除，例如 `docker image rm traefik:v3.8.3 registry:2`；主机上没有其他需要镜像的东西时可用 `docker image prune -a`。purge 删除带多个 tag 的 Berth 镜像时，先逐个删 tag，再按 ID 删除。
 
@@ -190,9 +190,9 @@ gVisor 本身按 `gvisor.sh` 的安装方式处理：
 
 agent 把机器登录到面板的 Headscale（`tailscale up --login-server=...`），并把该服务器记录在 `<agent 数据目录>/mesh.json` 的 `login_server` 中。只有该文件存在、且 tailscale 的控制服务器（`tailscale debug prefs` 中的 `ControlURL`）与之相同（忽略末尾斜杠）时，purge 才执行 `tailscale logout`；接入你自己 tailnet 的机器不会被动。Tailscale 客户端是你安装的，脚本不卸载；不再需要时用包管理器删除。在面板中删除节点（第 3 节）时已经把它从 Headscale 中移除。
 
-控制节点上的 Headscale 是你运行的容器（DEPLOYMENT.zh-CN.md 8.3）：`berth-headscale`、`/etc/berth/headscale/`（配置与 TLS 副本）、`/var/lib/berth/headscale/`（数据库与密钥）以及 `/etc/berth/headscale-api-key`。purge 会删除它们。以下需要手工清理：
+控制节点上的 Headscale 是你运行的容器（DEPLOYMENT.zh-CN.md 8.3）：`berth-headscale`、`/etc/berth/headscale/`（配置与 TLS 副本）、`/var/lib/berth/headscale/`（数据库与密钥）以及 `/etc/berth/headscale-api-key`。升级还会产生 `/var/lib/berth/headscale-backups/`（副本，含 mesh 私钥）和 `/var/lib/berth/headscale-ops/`（操作状态）。purge 先停止正在运行的操作（`berth-headscale-op.service`），再删除以上全部内容。仍在 mesh 中的其他节点会永久失去组网控制面，所以请先移除节点（第 3 节）；脚本在开始前会给出警告，演练时也一样。以下需要手工清理：
 
-- 你在 `/etc/hosts` 中加的 `127.0.0.1 mesh.example.com`；
+- 你在 `/etc/hosts` 中加的 `127.0.0.1 mesh.example.com`（面板迁移加的那行由 `--purge` 删除）；
 - Certbot 证书及其续期：`sudo certbot delete --cert-name berth-mesh`，以及 `/etc/berth/mesh-cloudflare.ini`（purge 随 `/etc/berth` 删除）。
 
 使用的是已有 Headscale 时，在那里删除 Berth 的用户和节点：`headscale nodes list`、`headscale nodes delete -i <id>`。
@@ -225,6 +225,7 @@ for f in /etc/docker/certs.d/*/ca.crt; do openssl x509 -noout -subject -in "$f";
 | `/var/lib/berth/panel` | `berth.db`、`master.key`、`ca/`、`acme/`、`gate/`、`registry/`、`agent-binaries/`、`updates/`、`backups/` | `berth.db` 与 `master.key` |
 | `/var/lib/berth/agent` | `node.json`（身份与固定的 CA）、`mesh.json`、`traefik/dynamic/`、插件运行目录、日志 journal | `node.json` |
 | `/var/lib/berth/headscale` | Headscale 数据库与密钥 | `db.sqlite` 与 `noise_private.key` |
+| `/var/lib/berth/headscale-backups`、`/var/lib/berth/headscale-ops` | Headscale 升级时的副本（含私钥）与操作状态 | 无 |
 | `/etc/berth` | `install.env`、`panel.env`、`agent.env`、`headscale/`、`headscale-api-key` | 无：除 `recovery/` 目录外逐项删除 |
 
 数据目录中所有标记都存在时脚本才删除，`--data-dir` 或 `--agent-data-dir` 写错时不会误删。目录中有 `recovery-exports/`、位于 `/etc/berth`、`/opt/berth`、`/root` 或 `/home` 之下，或者与另一个数据目录相同或包含它（例如面板 `--data-dir` 就是 `/var/lib/berth` 本身）时，也拒绝删除。数据目录是符号链接时只删除链接，并提示目标目录被保留。`--keep-data` 不删除其中任何一项。

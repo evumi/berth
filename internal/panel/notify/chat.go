@@ -121,16 +121,30 @@ func DingTalkSign(secret, timestamp string) string {
 	return base64.StdEncoding.EncodeToString(m.Sum(nil))
 }
 
-// tone sorts an event for colors: bad (failures, firing alerts), warn (expiring certificates),
+// tone sorts an event for colors: bad (failures, firing alerts), warn (expiries that are not close),
 // good (live deployments, resolved alerts).
 func tone(e Event) string {
 	switch {
 	case e.State == StateResolved || e.Kind == DeploymentLive:
 		return "good"
-	case e.Kind == CertExpiring, e.Kind == GitTokenExpiring && e.Phase != PhaseExpired:
+	case e.Kind == CertExpiring, e.Kind == GitTokenExpiring && e.Phase != PhaseExpired,
+		(e.Kind == MeshCertExpiring || e.Kind == MeshAPIKeyExpiring) && !critical(e):
 		return "warn"
 	}
 	return "bad"
+}
+
+// critical reports whether a bad event is worth paging for at the highest severity.
+func critical(e Event) bool {
+	switch e.Kind {
+	case NodeOffline, StorageNoQuorum, ContainerCrashLoop, UptimeDown, MeshControlDown, MeshVersionConflict, MeshUpgradeFailed:
+		return true
+	case MeshCertExpiring:
+		return e.Value < 3 // days left
+	case MeshAPIKeyExpiring:
+		return e.Value < 0
+	}
+	return false
 }
 
 // clipRunes keeps s within n characters, ending with an ellipsis when cut.

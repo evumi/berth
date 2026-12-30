@@ -1027,6 +1027,9 @@ type Node struct {
 	// its version, from Hello. An agent that predates the fields counts as "docker".
 	ContainerEngine string `json:"container_engine"`
 	EngineVersion   string `json:"engine_version"`
+	// TailscaleVersion is the node's Tailscale client ("1.104.7"), from Hello and Heartbeat.
+	// "": none, not readable, or an older agent.
+	TailscaleVersion string `json:"tailscale_version"`
 	// Arch is the agent's GOARCH from its Hello (amd64, arm64). "": older agent, unknown.
 	Arch string `json:"arch"`
 	// Builder: the node runs builds and is preferred for them (a Mac mini or NAS at home).

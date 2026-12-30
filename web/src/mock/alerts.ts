@@ -34,6 +34,11 @@ const KINDS: AlertKindInfo[] = [
   { kind: 'node_disk', event: 'node.disk_high', threshold: { min: 1, max: 99, default: 90, integer: false, unit: 'percent' }, window: null, min_requests: null, default_enabled: false, scopable: false },
   { kind: 'node_offline', event: 'node.unreachable', threshold: null, window: { min: 15, max: 3600, default: 30, step: 15, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'node_flapping', event: 'node.flapping', threshold: { min: 2, max: 100, default: 3, integer: true, unit: 'count' }, window: { min: 600, max: 604800, default: 86400, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'mesh_control_down', event: 'mesh.control_down', threshold: null, window: { min: 60, max: 3600, default: 120, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'mesh_version_conflict', event: 'mesh.version_conflict', threshold: null, window: null, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'mesh_cert_expiring', event: 'mesh.cert_expiring', threshold: { min: 1, max: 60, default: 14, integer: true, unit: 'days' }, window: null, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'mesh_api_key_expiring', event: 'mesh.api_key_expiring', threshold: { min: 1, max: 60, default: 14, integer: true, unit: 'days' }, window: null, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'mesh_upgrade_failed', event: 'mesh.upgrade_failed', threshold: null, window: null, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_member_offline', event: 'storage.member_offline', threshold: null, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_no_quorum', event: 'storage.no_quorum', threshold: null, window: { min: 60, max: 3600, default: 60, integer: true }, min_requests: null, default_enabled: true, scopable: false },
   { kind: 'storage_no_leader', event: 'storage.no_leader', threshold: null, window: { min: 60, max: 3600, default: 120, integer: true }, min_requests: null, default_enabled: true, scopable: false },
@@ -42,8 +47,8 @@ const KINDS: AlertKindInfo[] = [
   { kind: 'storage_amplification', event: 'storage.amplification', threshold: { min: 10, max: 1000, default: 50, integer: false, unit: 'percent' }, window: { min: 300, max: 86400, default: 1800, integer: true }, min_requests: null, default_enabled: false, scopable: false },
 ]
 
-// Node-level rules: only the platform admin team's org has them.
-const PLATFORM_ONLY = new Set(['node_disk', 'node_offline', 'node_flapping'])
+// Node and mesh rules: only the platform admin team's org has them.
+const PLATFORM_ONLY = new Set(['node_disk', 'node_offline', 'node_flapping', 'mesh_control_down', 'mesh_version_conflict', 'mesh_cert_expiring', 'mesh_api_key_expiring', 'mesh_upgrade_failed'])
 
 // Hosts the mock "resolves" to private addresses, like the panel's outbound guard.
 const PRIVATE_HOST = /^(localhost|.*\.local|.*\.internal|metadata\.google\.internal|10\.\d+\.\d+\.\d+|127\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\[?::1\]?|\[?f[cd][0-9a-f]*:.*)$/i

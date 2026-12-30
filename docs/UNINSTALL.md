@@ -25,7 +25,7 @@ is a **dry run unless you pass `--yes`**, so run it once without `--yes` and rea
 | gVisor and the `runsc` entry in `/etc/docker/daemon.json` | kept | removed when Berth installed gVisor (`--keep-runtime` keeps them) |
 | Registry CA in `/etc/docker/certs.d` | kept | removed |
 | Mesh login (`tailscale` against Berth's Headscale) | kept | `tailscale logout`, only while tailscale uses the login server the agent recorded (`--keep-mesh` skips it) |
-| `berth-headscale` container and its directories | kept | removed |
+| `berth-headscale` container, the old version an upgrade kept (`berth-headscale-prev`), their directories and backups | kept | removed; other nodes still in the mesh lose its control plane |
 | `berth` user | kept | removed when it is the installer's system user |
 
 Keep data to reinstall on the same machine: run the installer again (the same `--data-dir`), then
@@ -180,8 +180,14 @@ docker image ls --filter label=berth.org
 Multiple `--filter label=` options on one Docker command must all match, so run one command per
 label. Remove containers first, then networks, then (purge) volumes and images.
 
-`berth-headscale` (DEPLOYMENT.md 8.3) is a container you started yourself and has no label. The
-script removes it with `--purge` only, and only when its image is `headscale/headscale`.
+The Headscale container (DEPLOYMENT.md 8.3), and `berth-headscale-prev`, the old version an upgrade
+keeps for a rollback, are removed with `--purge` only. The script recognises them by the label
+`berth.headscale` (Berth manages it) or `berth.panel-move` (a panel move created it), or by an
+official Headscale image under those names. It reads another container name from
+`BERTH_HEADSCALE_CONTAINER` or `--headscale-container` in `/etc/berth/panel.env`; a container with
+another name and no label must also mount `/var/lib/berth/headscale` or `/etc/berth/headscale`, so
+a Headscale of your own is left alone. When any of these containers is left alone, cannot be
+removed, or the engine does not answer, the Headscale directories stay too and the script says so.
 
 Pulled images stay. Remove the ones you no longer want yourself, for example
 `docker image rm traefik:v3.8.3 registry:2`, or `docker image prune -a` if nothing else on the host
@@ -279,9 +285,13 @@ Headscale.
 
 On the control node, Headscale is a container you ran (DEPLOYMENT.md 8.3): `berth-headscale`,
 `/etc/berth/headscale/` (config and TLS copy), `/var/lib/berth/headscale/` (its database and
-keys) and `/etc/berth/headscale-api-key`. The purge removes them. Also remove by hand:
+keys) and `/etc/berth/headscale-api-key`. Upgrades add `/var/lib/berth/headscale-backups/` (copies
+with the mesh's private keys) and `/var/lib/berth/headscale-ops/` (their state). The purge first
+stops a running operation (`berth-headscale-op.service`), then removes all of them. Every other
+node still in the mesh loses its control plane for good, so remove the nodes first (section 3);
+the script warns before it starts, in the dry run too. Also remove by hand:
 
-- the `127.0.0.1 mesh.example.com` line you added to `/etc/hosts`;
+- the `127.0.0.1 mesh.example.com` line you added to `/etc/hosts` (one a panel move added is removed by `--purge`);
 - the Certbot certificate and its renewal: `sudo certbot delete --cert-name berth-mesh`, and
   `/etc/berth/mesh-cloudflare.ini` (removed with `/etc/berth` by the purge).
 
@@ -319,6 +329,7 @@ The optional WAF and MoeJS plugin binaries live in the agent's data directory
 | `/var/lib/berth/panel` | `berth.db`, `master.key`, `ca/`, `acme/`, `gate/`, `registry/`, `agent-binaries/`, `updates/`, `backups/` | `berth.db` and `master.key` |
 | `/var/lib/berth/agent` | `node.json` (identity and pinned CA), `mesh.json`, `traefik/dynamic/`, plugin runtimes, journals | `node.json` |
 | `/var/lib/berth/headscale` | Headscale database and keys | `db.sqlite` and `noise_private.key` |
+| `/var/lib/berth/headscale-backups`, `/var/lib/berth/headscale-ops` | copies from Headscale upgrades (with its private keys), state of those operations | none |
 | `/etc/berth` | `install.env`, `panel.env`, `agent.env`, `headscale/`, `headscale-api-key` | none: every entry is deleted except the `recovery/` directory |
 
 The script deletes a data directory only when it holds all of its markers, so a mistyped

@@ -86,11 +86,48 @@ func TestNodeMetricsMixedMinute(t *testing.T) {
 	}
 }
 
+// Headscale is averaged over the minute like the other parts, and stays unset (never 0) while
+// no heartbeat reported it.
+func TestNodeMetricsHeadscale(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	base := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	for _, id := range []string{"mesh", "plain"} {
+		if err := st.System().UpsertNode(ctx, &core.Node{ID: id, Name: id, CreatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	mb := int32(40)
+	m.addNode("mesh", base, &agentpb.Heartbeat{MemoryUsedMb: 1000, Memory: &agentpb.MemoryBreakdown{TotalMb: 4000, HeadscaleMb: &mb}})
+	m.addNode("mesh", base.Add(10*time.Second), &agentpb.Heartbeat{MemoryUsedMb: 1000, Memory: &agentpb.MemoryBreakdown{TotalMb: 4000}})
+	m.addNode("plain", base, &agentpb.Heartbeat{MemoryUsedMb: 1000, Memory: &agentpb.MemoryBreakdown{TotalMb: 4000}})
+	if err := m.flush(ctx, base.Add(time.Minute), false); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := st.System().LatestNodeMetrics(ctx, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := latest["mesh"]; p.HeadscaleMB == nil || *p.HeadscaleMB != 20 || p.OtherMB() != 980 {
+		t.Fatalf("mesh %+v", p)
+	}
+	if p := latest["plain"]; p.HeadscaleMB != nil || p.OtherMB() != 1000 {
+		t.Fatalf("plain %+v", p)
+	}
+}
+
 func TestFitParts(t *testing.T) {
 	p := store.NodeMetricPoint{UsedMB: 1000, WorkloadsMB: 900, BuildkitMB: 300, PanelMB: 0, AgentMB: 0}
 	fitParts(&p)
 	if p.WorkloadsMB != 750 || p.BuildkitMB != 250 {
 		t.Fatalf("got %+v", p)
+	}
+	hs := 300
+	p = store.NodeMetricPoint{UsedMB: 1000, WorkloadsMB: 900, HeadscaleMB: &hs}
+	fitParts(&p)
+	if p.WorkloadsMB != 750 || *p.HeadscaleMB != 250 {
+		t.Fatalf("with Headscale: %d %d", p.WorkloadsMB, *p.HeadscaleMB)
 	}
 	q := store.NodeMetricPoint{UsedMB: 1000, WorkloadsMB: 400}
 	fitParts(&q)

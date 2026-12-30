@@ -427,6 +427,7 @@ type NodeMetricRollupPoint struct {
 	AgentMBAvg       int64     `json:"agent_mb_avg"`
 	PanelMBAvg       int64     `json:"panel_mb_avg"`
 	SystemOtherMBAvg int64     `json:"system_other_mb_avg"`
+	HeadscaleMBAvg   *int64    `json:"headscale_mb_avg"` // nil: never reported in this span
 	SampleCount      int64     `json:"sample_count"`
 }
 

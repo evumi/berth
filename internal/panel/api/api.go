@@ -31,6 +31,7 @@ import (
 	"github.com/evumi/berth/internal/panel/machines"
 	"github.com/evumi/berth/internal/panel/machinetokens"
 	"github.com/evumi/berth/internal/panel/mailer"
+	"github.com/evumi/berth/internal/panel/meshadmin"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
@@ -197,6 +198,8 @@ type Deps struct {
 	PlatformFlags PlatformFlagsService
 	// Updates is the self-update manager (updates.go). Nil: those routes answer 503.
 	Updates Updates
+	// Mesh manages the mesh's Headscale (mesh.go). Nil: those routes answer 503.
+	Mesh Mesh
 	// PanelURL is the effective panel URL (panelurl.Provider): its hostnames are reserved like
 	// PanelHost, its origins accepted like PanelOrigin (old and new during a switch), and it
 	// decides the cookies' Secure flag per request (overriding Secure). Nil: the static fields.
@@ -667,6 +670,20 @@ func (s *server) routes() http.Handler {
 				r.Post("/agents", s.postUpdateAgents)
 			})
 
+			r.Route("/platform/mesh", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.meshCall(func(ctx context.Context, m Mesh, _ string) (*meshadmin.Status, error) { return m.Status(ctx) }))
+				r.Post("/check", s.meshCall(func(ctx context.Context, m Mesh, _ string) (*meshadmin.Status, error) { return m.Check(ctx) }))
+				r.Post("/adopt", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.Adopt(ctx, by) }))
+				r.Post("/release", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.Release(ctx, by) }))
+				r.Post("/upgrade", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.Upgrade(ctx, by) }))
+				r.Post("/rollback", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.Rollback(ctx, by) }))
+				r.Post("/restart", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.Restart(ctx, by) }))
+				r.Put("/certificate", s.putMeshCertificate)
+				r.Post("/api-key/rotate", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.RotateKey(ctx, by) }))
+				r.Post("/setup", s.postMeshSetup)
+				r.Post("/setup/cancel", s.meshCall(func(ctx context.Context, m Mesh, by string) (*meshadmin.Status, error) { return m.CancelSetup(ctx, by) }))
+			})
 			r.Route("/platform/telemetry", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getPlatformTelemetry)

@@ -81,6 +81,9 @@ type Config struct {
 	// restart ends this agent process so the next one starts in its place (run sets it): what a
 	// start-up decision that cannot be revisited in place uses once its cause is gone.
 	restart func()
+	// InPlaceRestart, when it yields, replaces this process with the binary on disk as a
+	// self-update does: the loopback listeners stay open (cmd/berth-agent: ReplaceSignal).
+	InPlaceRestart <-chan struct{}
 	// EdgeAddr is the loopback address of the edge proxy for protected and toolbar hostnames
 	// (ingress nodes; internal/agent/edge). Default 127.0.0.1:18090; "off" disables it.
 	EdgeAddr string

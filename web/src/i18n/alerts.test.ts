@@ -38,6 +38,15 @@ describe.each([['zh', zh], ['en', en], ['ja', ja], ['es', es]] as const)('%s ale
     expect(v.storage_disk('6.2', '10')).toContain('6.2')
     expect(v.storage_amplification('5.8')).toContain('5.8')
   })
+  it('words mesh expiries in days and the days unit', () => {
+    expect(t.alerts.dialog.daysUnit).toBeTruthy()
+    for (const kind of ['mesh_cert_expiring', 'mesh_api_key_expiring']) {
+      expect(incidentValue(t, lang, { kind, value: 13.9, threshold: 14 })).toMatch(/13\D+14/)
+      expect(incidentValue(t, lang, { kind, value: -0.5, threshold: 14 })).toBe(t.alerts.incidents.value.mesh_expired)
+    }
+    expect(incidentValue(t, lang, { kind: 'mesh_control_down', value: 180, threshold: 0 })).toContain('3')
+    for (const kind of ['mesh_version_conflict', 'mesh_upgrade_failed']) expect(incidentValue(t, lang, { kind, value: 0, threshold: 0 })).not.toContain('%')
+  })
   it('labels the alert and monitor audit actions', () => {
     for (const a of ['alerts.rule_create', 'alerts.rule_update', 'alerts.rule_delete', 'alerts.incident_acknowledge', 'uptime.monitor_create', 'uptime.monitor_update', 'uptime.monitor_delete'])
       expect((t.audit.actions as Record<string, string>)[a], a).toBeTruthy()

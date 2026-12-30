@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/panel/disaster"
+	"github.com/evumi/berth/internal/panel/headscale"
 	"github.com/evumi/berth/internal/panel/store/backend"
 )
 
@@ -81,6 +82,9 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	}
 	if command == "move-headscale" {
 		return true, moveHeadscaleCommand(args[1:], out)
+	}
+	if command == "headscale" {
+		return true, headscale.Command(args[1:], out)
 	}
 	if command == "telemetry-backup" || command == "telemetry-restore" {
 		return true, telemetryRecoveryCommand(command, args[1:], out)

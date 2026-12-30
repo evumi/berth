@@ -50,8 +50,11 @@ type Config struct {
 	// JoinTimeout bounds one JoinMesh round trip (default 2 min).
 	JoinTimeout time.Duration
 	HTTPClient  *http.Client
-	Log         *slog.Logger
-	Now         func() time.Time
+	// Paused, while it returns true, holds back what the panel does on its own (policy syncs,
+	// joins): an operation is replacing Headscale. nil: never.
+	Paused func() bool
+	Log    *slog.Logger
+	Now    func() time.Time
 }
 
 // Enabled reports whether a Headscale server is configured.
@@ -85,7 +88,8 @@ type Manager struct {
 	userID   string
 	ready    map[string]string // node id -> tailnet IP the panel verified
 	joining  map[string]bool
-	tun      map[string]bool // from Hello
+	joinErr  map[string]string // why a node's last join failed
+	tun      map[string]bool   // from Hello
 	removed  map[string]bool
 	control  string // control node tailnet IP, "" until known
 	synced   bool   // a Sync has run, so control is authoritative
@@ -133,6 +137,8 @@ func New(cfg Config, nodes NodeStore, agents Sender) (*Manager, error) {
 		ready: map[string]string{}, joining: map[string]bool{}, tun: map[string]bool{}, removed: map[string]bool{},
 	}, nil
 }
+
+func (m *Manager) paused() bool { return m.cfg.Paused != nil && m.cfg.Paused() }
 
 func (c Config) policyOptions() PolicyOptions {
 	return PolicyOptions{User: c.User, PublishedPorts: c.PublishedPorts, ControlPorts: c.ControlPorts, IngressControlPorts: c.IngressControlPorts}
@@ -274,6 +280,9 @@ func (m *Manager) PreAuthKey(ctx context.Context, ingress bool) (key, loginServe
 // current panel nodes and Headscale nodes. The policy is pushed only when it changed.
 func (m *Manager) Sync(ctx context.Context) error {
 	if m == nil {
+		return nil
+	}
+	if m.paused() {
 		return nil
 	}
 	m.syncMu.Lock()
@@ -418,9 +427,32 @@ func (m *Manager) ensureJoined(ctx context.Context, nodeID, backendIP string, tu
 		m.log.Warn("node cannot join the mesh: /dev/net/tun is missing; it receives no work", "node", nodeID)
 		return
 	}
-	if err := m.join(ctx, nodeID); err != nil {
+	if m.paused() {
+		return // Run retries
+	}
+	err = m.join(ctx, nodeID)
+	m.mu.Lock()
+	delete(m.joinErr, nodeID)
+	if err != nil {
+		if m.joinErr == nil {
+			m.joinErr = map[string]string{}
+		}
+		m.joinErr[nodeID] = err.Error()
+	}
+	m.mu.Unlock()
+	if err != nil {
 		m.log.Warn("mesh join failed; will retry", "node", nodeID, "err", err)
 	}
+}
+
+// JoinError is why the node's last attempt to join failed ("": it did not).
+func (m *Manager) JoinError(nodeID string) string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.joinErr[nodeID]
 }
 
 func (m *Manager) markReady(nodeID, ip string) {

@@ -1492,6 +1492,8 @@ export interface BerthNode {
   /** The container engine the agent drives ("docker", "podman") and its version ("" when unknown). */
   container_engine: string
   engine_version: string
+  /** The node's Tailscale client; "" when it has none or its agent does not report it (older panels omit it). */
+  tailscale_version?: string
   cpu_milli: number
   memory_mb: number
   /** Sentences for the operator (relayed mesh, isolation not enforced, no gVisor); always an array. */
@@ -1663,7 +1665,9 @@ export interface NodeMemory {
   registry_mb: number
   agent_mb: number
   panel_mb: number
-  /** The OS and processes Berth does not run (dockerd, tailscaled, Headscale…). */
+  /** The mesh's Headscale; null when the node runs none or its agent cannot tell (then it is in other_mb). */
+  headscale_mb?: number | null
+  /** The OS and processes Berth does not run (dockerd, tailscaled…). */
   other_mb: number
 }
 
@@ -2254,6 +2258,11 @@ export const NOTIFY_EVENTS = [
   'node.disk_high',
   'node.unreachable',
   'node.flapping',
+  'mesh.control_down',
+  'mesh.version_conflict',
+  'mesh.cert_expiring',
+  'mesh.api_key_expiring',
+  'mesh.upgrade_failed',
   'service.edge_no_backend',
   'certificate.expiring',
   'certificate.failed',

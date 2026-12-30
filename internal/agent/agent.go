@@ -118,7 +118,7 @@ type session struct {
 func Run(ctx context.Context, cfg Config, deps Deps) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	err := run(ctx, cfg, deps, func() {
+	restart := func() {
 		// Duplicate the loopback listeners before shutdown closes them, so the next binary
 		// takes them over (cmd/berth-agent execs it with handover.Exec). Forwarded connections
 		// live in the dataplane, which this restart does not touch, unless the next binary
@@ -136,7 +136,15 @@ func Run(ctx context.Context, cfg Config, deps Deps) error {
 			log.Warn("listener handover unavailable; this restart may refuse connections briefly", "err", err)
 		}
 		cancel(ErrRestart)
-	})
+	}
+	go func() {
+		select {
+		case <-cfg.InPlaceRestart:
+			restart()
+		case <-ctx.Done():
+		}
+	}()
+	err := run(ctx, cfg, deps, restart)
 	if errors.Is(context.Cause(ctx), ErrRestart) {
 		return ErrRestart
 	}
@@ -377,6 +385,13 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	// A panel move this node was in the middle of when it restarted goes on.
 	panelMove := newPanelMover(cfg.DataDir)
 	go panelMove.resume(context.WithoutCancel(ctx))
+	// So does an operation on Headscale the machine's restart cut off.
+	headscaleOp := newHeadscaleOps(panelMove, func(name string) {
+		if n, ok := rt.(HeadscaleNamer); ok {
+			n.SetHeadscaleContainer(name)
+		}
+	})
+	go headscaleOp.resume(context.WithoutCancel(ctx))
 	a := &agent{
 		cfg:       cfg,
 		stop:      ctx.Done(),
@@ -462,6 +477,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		config:     cfgSrv,
 		endpoints:  endpoints,
 		panelMove:  panelMove,
+		headscale:  headscaleOp,
 		geo:        geo,
 		waf:        waf,
 		moe:        moe,
@@ -1118,6 +1134,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 	panelAddrs := a.endpoints.pushedList()
 	_, switchErr := a.control.snapshot()
 	backend, _, relayed := a.mesh.snapshot()
+	tsVersion := a.mesh.tailscaleVersion(ctx)
 	iso, isoErr := a.isolation()
 	ext, extErr, extN := a.externalAllowlist()
 	var builderVersion string
@@ -1175,6 +1192,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		PanelEndpointsRetiredSupported: true,
 		PanelEpochSupported:     true,
 		PanelMoveIn:             a.disp.panelMove != nil && a.disp.panelMove.root(),
+		PanelHeadscale:          a.disp.headscale != nil && a.disp.headscale.root(),
+		TailscaleVersion:        tsVersion,
 		MeshControlSupported:    true,
 		MeshControlAddr:         a.endpoints.meshAddr(),
 		ControlDialAddr:         dialAddr,
@@ -1366,6 +1385,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			ExternalPorts:          int32(extN),
 			MeshIp:                 meshIP,
 			MeshRelayed:            relayed,
+			TailscaleVersion:       a.mesh.joiner.Version(),
 			DbIngress:              a.dbIngressStatus(),
 			PublicIp:               a.publicIP(),
 			AtUnix:                 time.Now().Unix(),

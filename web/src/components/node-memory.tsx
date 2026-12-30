@@ -17,9 +17,9 @@ import { Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState } from '@/components/ui/feedback'
 
 /*
- * Node memory by owner. Eight parts fold into four groups so the stack keeps to the app's
+ * Node memory by owner. Up to nine parts fold into four groups so the stack keeps to the app's
  * validated categorical order (--chart-1..4, adjacent pairs checked for CVD in both themes);
- * the table under the chart lists every part.
+ * the table under the chart lists every part the node reports.
  */
 const GROUPS = ['workloads', 'builds', 'berth', 'other'] as const
 type Group = (typeof GROUPS)[number]
@@ -30,8 +30,9 @@ const GROUP_COLOR: Record<Group, string> = {
   other: 'var(--chart-4)',
 }
 
-type Part = 'workloads' | 'buildkit' | 'agent' | 'panel' | 'ingress' | 'proxies' | 'registry' | 'other'
-const PARTS: { part: Part; group: Group; mb: (m: NodeMemory) => number }[] = [
+type Part = 'workloads' | 'buildkit' | 'agent' | 'panel' | 'ingress' | 'proxies' | 'registry' | 'headscale' | 'other'
+/** `mb` is null for a part the node does not report: it gets no row rather than a misleading 0. */
+const PARTS: { part: Part; group: Group; mb: (m: NodeMemory) => number | null }[] = [
   { part: 'workloads', group: 'workloads', mb: (m) => m.workloads_mb },
   { part: 'buildkit', group: 'builds', mb: (m) => m.buildkit_mb },
   { part: 'agent', group: 'berth', mb: (m) => m.agent_mb },
@@ -39,12 +40,13 @@ const PARTS: { part: Part; group: Group; mb: (m: NodeMemory) => number }[] = [
   { part: 'ingress', group: 'berth', mb: (m) => m.ingress_mb },
   { part: 'proxies', group: 'berth', mb: (m) => m.proxies_mb },
   { part: 'registry', group: 'berth', mb: (m) => m.registry_mb },
+  { part: 'headscale', group: 'berth', mb: (m) => m.headscale_mb ?? null },
   { part: 'other', group: 'other', mb: (m) => m.other_mb },
 ]
 
 function groups(m: NodeMemory): Record<Group, number> {
   const g: Record<Group, number> = { workloads: 0, builds: 0, berth: 0, other: 0 }
-  for (const p of PARTS) g[p.group] += p.mb(m)
+  for (const p of PARTS) g[p.group] += p.mb(m) ?? 0
   return g
 }
 
@@ -274,8 +276,12 @@ function MemoryChart({ points, total, lang, label }: { points: NodeMemory[]; tot
   )
 }
 
-function PartsTable({ m }: { m: NodeMemory }) {
+export function PartsTable({ m }: { m: NodeMemory }) {
   const t = useT()
+  const parts = PARTS.flatMap(({ part, group, mb }) => {
+    const v = mb(m)
+    return v === null ? [] : [{ part, group, v }]
+  })
   return (
     <table className="w-full text-sm" data-testid="node-memory-parts">
       <thead>
@@ -286,9 +292,8 @@ function PartsTable({ m }: { m: NodeMemory }) {
         </tr>
       </thead>
       <tbody className="tabular-nums">
-        {PARTS.map(({ part, group, mb }, i) => {
-          const v = mb(m)
-          const first = PARTS[i - 1]?.group !== group
+        {parts.map(({ part, group, v }, i) => {
+          const first = parts[i - 1]?.group !== group
           return (
             <tr key={part} className={cn(first && i > 0 && 'border-t border-border-light')}>
               <td className="py-1.5">

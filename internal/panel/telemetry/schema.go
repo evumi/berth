@@ -3,7 +3,60 @@ package telemetry
 import (
 	"context"
 	"database/sql"
+	"fmt"
 )
+
+// newColumn is a column that a table got after its first release: CREATE TABLE IF NOT EXISTS
+// leaves an older shard's table as it is. Names and types are constants of this package.
+type newColumn struct{ table, name, typ string }
+
+// addColumns adds the columns a shard's tables lack. The check and the change are one
+// transaction that takes the write lock first, so two openers never add a column twice.
+func addColumns(ctx context.Context, db *sql.DB, cols ...newColumn) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if !done {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+	for _, c := range cols {
+		have, err := hasColumn(ctx, conn, c.table, c.name)
+		if err != nil {
+			return err
+		}
+		if have {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.name+` `+c.typ); err != nil {
+			return fmt.Errorf("add %s.%s: %w", c.table, c.name, err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	done = true
+	return nil
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func hasColumn(ctx context.Context, db rowQuerier, table, column string) (bool, error) {
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+		return false, fmt.Errorf("columns of %s: %w", table, err)
+	}
+	return n > 0, nil
+}
 
 func initSystemHotSchema(ctx context.Context, db *sql.DB) error {
 	const ddl = `
@@ -27,6 +80,7 @@ CREATE TABLE IF NOT EXISTS node_metrics_1m (
 	agent_mb        INTEGER NOT NULL DEFAULT 0,
 	panel_mb        INTEGER NOT NULL DEFAULT 0,
 	system_other_mb INTEGER NOT NULL DEFAULT 0,
+	headscale_mb    INTEGER,
 	PRIMARY KEY (node_id, at)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_metrics_1m_at ON node_metrics_1m(at);
@@ -47,6 +101,7 @@ CREATE TABLE IF NOT EXISTS node_metrics_1h (
 	agent_mb_avg        INTEGER NOT NULL DEFAULT 0,
 	panel_mb_avg        INTEGER NOT NULL DEFAULT 0,
 	system_other_mb_avg INTEGER NOT NULL DEFAULT 0,
+	headscale_mb_avg    INTEGER,
 	sample_count        INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (node_id, hour_utc)
 ) WITHOUT ROWID;
@@ -64,8 +119,12 @@ CREATE TABLE IF NOT EXISTS dirty_hours (
 	PRIMARY KEY (dataset, hour_utc)
 ) WITHOUT ROWID;
 `
-	_, err := db.ExecContext(ctx, ddl)
-	return err
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+	return addColumns(ctx, db,
+		newColumn{"node_metrics_1m", "headscale_mb", "INTEGER"},
+		newColumn{"node_metrics_1h", "headscale_mb_avg", "INTEGER"})
 }
 
 func initSystemYearSchema(ctx context.Context, db *sql.DB) error {
@@ -86,13 +145,16 @@ CREATE TABLE IF NOT EXISTS node_metrics_1d (
 	agent_mb_avg        INTEGER NOT NULL DEFAULT 0,
 	panel_mb_avg        INTEGER NOT NULL DEFAULT 0,
 	system_other_mb_avg INTEGER NOT NULL DEFAULT 0,
+	headscale_mb_avg    INTEGER,
 	sample_count        INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (node_id, day_utc)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_metrics_1d_day ON node_metrics_1d(day_utc);
 `
-	_, err := db.ExecContext(ctx, ddl)
-	return err
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+	return addColumns(ctx, db, newColumn{"node_metrics_1d", "headscale_mb_avg", "INTEGER"})
 }
 
 func initOrgHotSchema(ctx context.Context, db *sql.DB) error {

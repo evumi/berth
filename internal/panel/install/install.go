@@ -67,6 +67,11 @@ type Config struct {
 	RegistryAddr func() string
 	// Mesh makes the script require TUN and the tailscale client.
 	Mesh bool
+	// HeadscaleVersion returns the version of the mesh's Headscale as the panel last saw it, ""
+	// for unknown (nil: always unknown). It is read for every request, so it must not block.
+	// With it the script refuses a Tailscale client that this Headscale would cut off from the
+	// older nodes, instead of only warning.
+	HeadscaleVersion func() string
 	// InsecureHTTP accepts an http:// PanelURL on a non-loopback host (panel flag
 	// --insecure-http). The binary would then be downloaded in clear text, so the script
 	// prints a loud warning.
@@ -224,14 +229,29 @@ func (h *Handler) Script() ([]byte, error) {
 		}
 		builderSums[arch] = bs
 	}
+	headscale := ""
+	if h.cfg.HeadscaleVersion != nil {
+		headscale = plainVersion(h.cfg.HeadscaleVersion())
+	}
 	var b bytes.Buffer
 	err := h.tmpl.Execute(&b, map[string]string{
 		"PanelURL": panelURL, "TraefikImage": h.cfg.TraefikImage, "RegistryAddr": reg, "Mesh": mesh,
 		"Insecure": insecure, "SHA256Amd64": sums["amd64"], "SHA256Arm64": sums["arm64"],
 		"BuilderSHA256Amd64": builderSums["amd64"], "BuilderSHA256Arm64": builderSums["arm64"],
-		"TailscaleVersion": core.TailscaleVersion,
+		"TailscaleVersion": core.TailscaleVersion, "TailscaleNewHandshake": core.TailscaleNewHandshake,
+		"HeadscaleVersion": headscale, "HeadscaleFirstMixed": core.HeadscaleFirstMixed,
 	})
 	return b.Bytes(), err
+}
+
+// plainVersion is a version as digits and dots only, "" when it cannot be read: Headscale
+// reports it, so it never reaches the script as it came.
+func plainVersion(v string) string {
+	n, ok := core.ReleaseNumbers(v)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d.%d", n[0], n[1], n[2])
 }
 
 // binarySum returns the SHA-256 of a served binary, or ErrNoBinary.

@@ -52,7 +52,8 @@ func alertKind(kind string) bool {
 	switch kind {
 	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, UptimeDown,
 		OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
-		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
+		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification,
+		MeshControlDown, MeshVersionConflict, MeshCertExpiring, MeshAPIKeyExpiring, MeshUpgradeFailed:
 		return true
 	}
 	return false
@@ -210,6 +211,25 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		if resolved {
 			e.Value = 3.1
 		}
+	case MeshControlDown:
+		e.Value, e.Window, e.Detail = 180, 2*time.Minute, "the health check timed out"
+	case MeshVersionConflict:
+		e.Node, e.Value = "node-example-1, node-example-2", 2
+	case MeshCertExpiring:
+		e.Hostname, e.Value, e.Days, e.Threshold = "mesh.example.com", 7, 7, 14
+		if resolved {
+			e.Value, e.Days = 89, 89
+		}
+	case MeshAPIKeyExpiring:
+		e.Value, e.Days, e.Threshold = 7, 7, 14
+		if resolved {
+			e.Value, e.Days = 89, 89
+		}
+	case MeshUpgradeFailed:
+		e.Node, e.Detail = "node-example", "the new version did not become healthy; the previous one is running again"
+	}
+	if resolved && meshKind(kind) {
+		e.Node, e.Detail = "", ""
 	}
 	return e, nil
 }

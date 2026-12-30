@@ -150,6 +150,11 @@ var widgetSubjects = map[string][2]string{
 	StorageRepairLost:     {"存储副本", "Storage copies"},
 	StorageDiskLow:        {"存储成员磁盘", "Storage member disk"},
 	StorageAmplification:  {"存储占用", "Storage use"},
+	MeshControlDown:       {"组网控制面", "Mesh control plane"},
+	MeshVersionConflict:   {"组网版本冲突", "Mesh version conflict"},
+	MeshCertExpiring:      {"组网证书", "Mesh certificate"},
+	MeshAPIKeyExpiring:    {"组网 API key", "Mesh API key"},
+	MeshUpgradeFailed:     {"组网升级", "Mesh upgrade"},
 }
 
 // widgetFor builds the card for e. link is the https panel page for it, or "".
@@ -321,6 +326,25 @@ func widgetFor(lang string, e Event, link string) widgetData {
 			row("占用 / 对象", "Stored / objects", fmt.Sprintf("%.1f×", e.Value))
 		}
 		window()
+	case MeshControlDown, MeshVersionConflict, MeshCertExpiring, MeshAPIKeyExpiring, MeshUpgradeFailed:
+		hostOnly(meshSubject(e))
+		switch e.Kind {
+		case MeshControlDown:
+			if counted(e.Value) {
+				row("中断时长", "Down for", span(w.zh, e.Value))
+			}
+			row("规则阈值", "Threshold", span(w.zh, e.Window.Seconds()))
+		case MeshCertExpiring, MeshAPIKeyExpiring:
+			if e.Value < 0 {
+				row("剩余时间", "Time left", w.pick("已过期", "Expired"))
+			} else {
+				row("剩余时间", "Time left", daysLeft(w.zh, e.Value))
+			}
+			row("规则阈值", "Threshold", daysLeft(w.zh, e.Threshold))
+		}
+		if e.Node != "" {
+			row("相关节点", "Nodes", truncRunes(e.Node, 100))
+		}
 	case UptimeDown:
 		d.H, d.E = e.Monitor, subject+" · "+e.Hostname
 		if d.H == "" {
@@ -352,6 +376,9 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		if e.Environment == "" && e.Node == "" && e.Monitor == "" {
 			d.E = subject // a removed target's stored name already includes the environment
 		}
+	}
+	if (e.State == StateFiring || e.State == StateReminder) && tone(e) == "warn" {
+		d.T = "warn"
 	}
 	if d.H == "" {
 		d.H = e.Kind

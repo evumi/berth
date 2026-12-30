@@ -4,6 +4,7 @@ import { serviceKindEs } from './service-kind'
 import { staticSiteEs } from './static-site'
 import { nodeMigrationEs } from './node-migration'
 import { panelMoveEs } from './panel-move'
+import { meshEs } from './mesh'
 import { logDrainsEs, logSearchEs } from './log-history'
 import { storageEs } from './storage'
 import { dbOptionsEs } from './db-options'
@@ -20,6 +21,7 @@ export const es: Messages = {
   staticSite: staticSiteEs,
   nodeMigration: nodeMigrationEs,
   panelMove: panelMoveEs,
+  mesh: meshEs,
   storage: storageEs,
   dbOptions: dbOptionsEs,
   pitr: pitrEs,
@@ -406,7 +408,7 @@ export const es: Messages = {
   ingressOutage: {
     ongoing: (node: string, host: string, since: string, n: number) => `El ingress ${node} no alcanza este servicio: 503 para ${host} desde ${since} (${n} ${n === 1 ? 'respuesta' : 'respuestas'}).`,
     ended: (node: string, host: string, since: string, until: string, n: number) => `El ingress ${node} no pudo alcanzar este servicio: 503 para ${host} de ${since} a ${until} (${n} ${n === 1 ? 'respuesta' : 'respuestas'}).`,
-    hint: 'Los contenedores están sanos, pero los visitantes que llegan por ese ingress reciben una página 503. Suele ser el enlace de malla entre los dos nodos.',
+    hint: 'Los contenedores están sanos, pero los visitantes que llegan por ese ingress reciben una página 503. Suele ser el enlace de la red mesh entre los dos nodos.',
     reason: { connect: 'conexión rechazada o inalcanzable', timeout: 'tiempo agotado', status: 'respuesta incorrecta' } as Record<string, string>,
   },
   statusHelp: {
@@ -1103,7 +1105,7 @@ export const es: Messages = {
     routingCrossRegionChip: 'Entre regiones',
     routingCrossRegion: (nodes: string) => `Resuelve a todos los ingress, incluido ${nodes}, lejos de este servicio. Las solicitudes que pasan por ahí son más lentas.`,
     routingPending: 'Cambiando al ingress más cercano en breve.',
-    routingWildcard: 'El nombre de host resuelve a todos los nodos ingress mediante el comodín de la organización, así que parte del tráfico se retransmite entre regiones por la malla. El administrador de la plataforma puede limitar los nombres generados a los ingress cercanos al servicio activando el DNS de ubicación (BERTH_PLACEMENT_DNS, o --placement-dns en el panel).',
+    routingWildcard: 'El nombre de host resuelve a todos los nodos ingress mediante el comodín de la organización, así que parte del tráfico se retransmite entre regiones por la red mesh. El administrador de la plataforma puede limitar los nombres generados a los ingress cercanos al servicio activando el DNS de ubicación (BERTH_PLACEMENT_DNS, o --placement-dns en el panel).',
     dnsNoTargets: 'No hay ninguna dirección de ingress disponible. Contacta con el administrador de la plataforma.',
     states: { verifying: 'Verificando', pending_dns: 'DNS pendiente', invalid_configuration: 'Configuración no válida', issuing_certificate: 'Emitiendo certificado', certificate_active: 'Certificado activo', error: 'Error' },
     dnsTitle: 'Registros DNS',
@@ -1242,9 +1244,10 @@ export const es: Messages = {
       ingress: 'Ingress (Traefik)',
       proxies: 'Proxies este-oeste',
       registry: 'Registro de imágenes',
+      headscale: 'Red mesh (Headscale)',
       other: 'Sistema y otros procesos',
     } as Record<string, string>,
-    otherHint: 'El sistema operativo, dockerd, tailscaled, Headscale y otros procesos que no ejecuta Berth directamente',
+    otherHint: 'El sistema operativo, dockerd, tailscaled y otros procesos que no ejecuta Berth directamente',
     outdated: 'Este nodo ejecuta un agente antiguo, así que solo se conoce el total. Actualiza el agente para ver en qué se usa la memoria.',
     noData: 'Aún no hay datos de memoria',
     noDataBody: 'Aparecerá un gráfico uno o dos minutos después de que el nodo se conecte.',
@@ -1611,7 +1614,7 @@ export const es: Messages = {
       invalid: 'Usa host:puerto, con un puerto del 1 al 65535',
       add: 'Añadir endpoint',
       remove: 'Eliminar endpoint',
-      ingressHint: 'Una dirección con la forma name:443 la atienden los nodos ingress: pasan el TLS de ese nombre al panel sin terminarlo, así los agentes conservan una ruta cuando la malla y el puerto gRPC no responden. Apunta antes el registro DNS de ese nombre a un nodo ingress.',
+      ingressHint: 'Una dirección con la forma name:443 la atienden los nodos ingress: pasan el TLS de ese nombre al panel sin terminarlo, así los agentes conservan una ruta cuando la red mesh y el puerto gRPC no responden. Apunta antes el registro DNS de ese nombre a un nodo ingress.',
       retiredTitle: 'Direcciones retiradas',
       retiredBody: 'Direcciones de un plano de control que ya no existe. Los agentes dejan de usarlas, aunque su propia opción --panel las indique.',
       retiredEndpoint: 'Dirección de panel retirada',
@@ -1987,6 +1990,11 @@ export const es: Messages = {
       'node.disk_high': 'Disco del nodo llenándose',
       'node.unreachable': 'Nodo inalcanzable',
       'node.flapping': 'Conexión del nodo inestable',
+      'mesh.control_down': 'Plano de control de la red mesh caído',
+      'mesh.version_conflict': 'Conflicto de versiones en la red mesh',
+      'mesh.cert_expiring': 'Certificado de la red mesh por caducar',
+      'mesh.api_key_expiring': 'Clave de API de la red mesh por caducar',
+      'mesh.upgrade_failed': 'Actualización de la red mesh fallida',
       'service.edge_no_backend': 'Ingress sin acceso al backend',
       'certificate.expiring': 'Certificado próximo a vencer',
       'certificate.failed': 'Fallo de certificado',
@@ -2517,7 +2525,7 @@ export const es: Messages = {
     closingTitle: 'Cierre del puerto anterior',
     closingBody: (ports: string) => `El puerto ${ports} está cerrado a todo origen y sigue reservado para esta base de datos hasta que se reemplace su contenedor; ninguna otra base de datos lo recibirá mientras tanto.`,
     warnInternalRange:
-      'La lista de permitidos incluye la red interna de Berth (la malla de nodos 100.64.0.0/10 o fd7a:115c:a1e0::/48, o la dirección backend de un nodo): esas direcciones corresponden a los propios nodos y contenedores de la plataforma, no a tus clientes.',
+      'La lista de permitidos incluye la red interna de Berth (la red mesh de nodos 100.64.0.0/10 o fd7a:115c:a1e0::/48, o la dirección backend de un nodo): esas direcciones corresponden a los propios nodos y contenedores de la plataforma, no a tus clientes.',
     closingNotApplied: 'No se pudo indicar al nodo que cierre el puerto anterior ahora; se cerrará cuando se reemplace el contenedor.',
     confirmTitle: (on: boolean) => (on ? '¿Activar el acceso externo y recrear la base de datos?' : '¿Desactivar el acceso externo y recrear la base de datos?'),
     confirmPortTitle: '¿Cambiar el puerto y recrear la base de datos?',

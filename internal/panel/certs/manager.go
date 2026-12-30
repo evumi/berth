@@ -65,6 +65,10 @@ type Config struct {
 	// page custom domains). Unlike ExtraHostsFunc, these go through custom-domain DNS verification
 	// and MaxOrdersPerOrgPerHour, and never report through OnHostStatus.
 	TenantExtraHostsFunc func(ctx context.Context) ([]TenantExtraHost, error)
+	// MeshHostsFunc names the hosts whose certificate Headscale serves itself (a Headscale that
+	// Berth manages). Their certificates have the purpose PurposeMesh: they go to the control
+	// node with MeshCertificate, never into the ingress nodes' routes.
+	MeshHostsFunc func() []string
 	// OnHostStatus, when set, receives the outcome for every panel name (ExtraHosts and
 	// ExtraHostsFunc) after each sync: issued, pending or failed with the CA's error and the
 	// next retry. Tenant names report through their domain rows instead.
@@ -535,6 +539,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		return err
 	}
 	plans := append(m.plans(remaining), managed...)
+	plans = append(plans, m.meshPlans()...)
 	plans = append(plans, m.sandboxPreviewPlans(sandboxRoutes, plans)...)
 	plans = append(plans, m.tenantExtraPlans(ctx, plans)...)
 	m.repairPurposes(ctx, plans, byID)

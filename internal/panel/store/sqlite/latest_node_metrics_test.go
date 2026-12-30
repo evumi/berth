@@ -14,7 +14,7 @@ import (
 
 // latestNodeMetricsReference is the grouped query the per-node seek replaced.
 const latestNodeMetricsReference = `SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
-	m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb
+	m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb, m.headscale_mb
 	FROM node_metrics m
 	JOIN (SELECT node_id, MAX(at) AS max_at FROM node_metrics WHERE at >= ? GROUP BY node_id) latest
 	ON m.node_id = latest.node_id AND m.at = latest.max_at`

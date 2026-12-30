@@ -248,6 +248,8 @@ func (h *headscaleMover) Start(ctx context.Context) error {
 
 // meshMove is what the checks and notes around a move are written from.
 type meshMove struct {
+	// renews: Berth renews the certificate Headscale serves, and goes on where the panel is.
+	renews    bool
 	mc        panelmove.MeshControl
 	container string
 	// publicHost and derpHost are the names the control node's ingress passes to Headscale.
@@ -503,11 +505,21 @@ func (m meshMove) warnings() []string {
 	}
 	out = append(out, what+". The image is loaded on the destination before the switch. At the switch Headscale is stopped here, its data is copied, and it is started on the destination before the new panel; it never runs in both places. Meanwhile, for about a minute, the mesh has no control plane: connections between nodes stay up, node pairs that relay through Headscale's DERP lose each other until it is back. The container and its data stay on this machine, stopped and untouched; \"berth-panel retire --undo\" here starts it again if the move is given up before the new panel took over.")
 	out = append(out, m.dns(m.target, false)...)
-	not := "Not moved with Headscale: whatever renews the TLS certificate of the mesh's names on this machine (for example certbot and its hook), and the host firewall. Set the renewal up on the destination before the certificate expires"
-	if udp {
-		not += ", and open the UDP ports Headscale publishes (STUN, 3478) there"
+	var left, todo []string
+	if !m.renews {
+		left = append(left, "whatever renews the TLS certificate of the mesh's names on this machine (for example certbot and its hook)")
+		todo = append(todo, "set the renewal up on the destination before the certificate expires")
 	}
-	not += ". If Headscale's configuration names this machine's own addresses (derp.server.ipv4 or ipv6), change them in the copy on the destination after the move"
+	left = append(left, "the host firewall")
+	if udp {
+		todo = append(todo, "open the UDP ports Headscale publishes (STUN, 3478) there")
+	}
+	not := "Not moved with Headscale: " + strings.Join(left, ", and ") + "."
+	if len(todo) > 0 {
+		do := strings.Join(todo, ", and ")
+		not += " " + strings.ToUpper(do[:1]) + do[1:] + "."
+	}
+	not += " If Headscale's configuration names this machine's own addresses (derp.server.ipv4 or ipv6), change them in the copy on the destination after the move"
 	return append(out, not+". When this machine is retired, delete Headscale's directories on it: they hold the mesh's private keys.")
 }
 

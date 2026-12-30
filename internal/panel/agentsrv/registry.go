@@ -160,6 +160,7 @@ type conn struct {
 	epochSupported bool
 	// moveIn: the agent can set its node up as the panel's new home (Hello.panel_move_in).
 	moveIn    bool
+	headscale bool
 	endpoints []string
 	retired   []string // the retired list last pushed to the agent
 	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md): whether the agent takes
@@ -1460,6 +1461,16 @@ func (r *Registry) recordGeoStatus(c *conn, hb *agentpb.Heartbeat) {
 	if hb.GetEdge().GetRunning() && len(hb.GetGeoStatusJson()) < 4096 {
 		c.geoStatus = append([]byte(nil), hb.GetGeoStatusJson()...)
 	}
+}
+
+// PanelHeadscale reports whether the node's agent can manage the mesh's Headscale (meshadmin).
+func (r *Registry) PanelHeadscale(nodeID string) bool {
+	for _, c := range r.allConns() {
+		if c.nodeID == nodeID {
+			return c.headscale
+		}
+	}
+	return false
 }
 
 // PanelMoveIn reports whether the node's agent can take the panel (panelmove).

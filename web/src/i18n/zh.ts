@@ -4,6 +4,7 @@ import { serviceKindZh } from './service-kind'
 import { staticSiteZh } from './static-site'
 import { nodeMigrationZh } from './node-migration'
 import { panelMoveZh } from './panel-move'
+import { meshZh } from './mesh'
 import { logDrainsZh, logSearchZh } from './log-history'
 import { storageZh } from './storage'
 import { dbOptionsZh } from './db-options'
@@ -20,6 +21,7 @@ export const zh = {
   staticSite: staticSiteZh,
   nodeMigration: nodeMigrationZh,
   panelMove: panelMoveZh,
+  mesh: meshZh,
   storage: storageZh,
   dbOptions: dbOptionsZh,
   pitr: pitrZh,
@@ -1226,9 +1228,10 @@ export const zh = {
       ingress: '入口（Traefik）',
       proxies: '东西向代理',
       registry: '镜像仓库',
+      headscale: '组网（Headscale）',
       other: '系统与其他进程',
     } as Record<string, string>,
-    otherHint: '操作系统、dockerd、tailscaled、Headscale 等 Berth 不直接管理的进程',
+    otherHint: '操作系统、dockerd、tailscaled 等 Berth 不直接管理的进程',
     outdated: '这台机器的 agent 版本较旧，只能看到总用量。升级 agent 后会显示各部分的占用。',
     noData: '还没有内存数据',
     noDataBody: '节点在线一两分钟后这里就会出现图表。',
@@ -1964,6 +1967,11 @@ export const zh = {
       'node.disk_high': '节点磁盘快满',
       'node.unreachable': '节点失联',
       'node.flapping': '节点连接不稳定',
+      'mesh.control_down': '组网控制面不可用',
+      'mesh.version_conflict': '组网版本冲突',
+      'mesh.cert_expiring': '组网证书即将过期',
+      'mesh.api_key_expiring': '组网 API 密钥即将过期',
+      'mesh.upgrade_failed': '组网升级失败',
       'service.edge_no_backend': '入口连不上后端',
       'certificate.expiring': '证书快过期',
       'certificate.failed': '证书申请失败',

@@ -105,7 +105,7 @@ func enroll(ctx context.Context, args []string) error {
 
 func run(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	cfg := agent.Config{Version: version}
+	cfg := agent.Config{Version: version, InPlaceRestart: replaceRequests(ctx)}
 	fs.StringVar(&cfg.PanelAddr, "panel", "", "panel gRPC address host:port")
 	fs.StringVar(&cfg.DataDir, "data-dir", "/var/lib/berth/agent", "agent data directory")
 	fs.StringVar(&cfg.BackendIP, "backend-ip", "", "address container ports are published on (default 127.0.0.1; mesh IP on multi-node)")
@@ -287,6 +287,27 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("this node is not enrolled yet: run `berth-agent enroll` with the command from the panel")
 	}
 	return err
+}
+
+// replaceMarker is in the text of every agent that answers SIGUSR2 by starting the binary on disk
+// in its own place. The installer looks for it in the running one before it sends the signal,
+// which ends an agent that does not know it.
+const replaceMarker = "BERTH_AGENT_REPLACES_ON_SIGUSR2"
+
+// replaceRequests yields once SIGUSR2 arrives.
+func replaceRequests(ctx context.Context) <-chan struct{} {
+	sig, out := make(chan os.Signal, 1), make(chan struct{})
+	signal.Notify(sig, syscall.SIGUSR2)
+	go func() {
+		defer signal.Stop(sig)
+		select {
+		case <-sig:
+			slog.Info("asked to start the agent binary on disk in place", "marker", replaceMarker)
+			close(out)
+		case <-ctx.Done():
+		}
+	}()
+	return out
 }
 
 // runDataplane runs the forwarder's data plane (ARCHITECTURE §11 "Dataplane process"): the

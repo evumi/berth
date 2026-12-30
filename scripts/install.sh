@@ -1197,7 +1197,9 @@ install_binaries() {
 	prepare_dirs
 
 	PANEL_CHANGED=0
+	# AGENT_CHANGED: another binary. AGENT_RESTART: something only a new process picks up.
 	AGENT_CHANGED=0
+	AGENT_RESTART=0
 	if [ -f "$PANEL_BIN" ] && [ "$(sha_of "$X/berth-panel")" = "$(sha_of "$PANEL_BIN")" ]; then
 		:
 	else
@@ -1295,7 +1297,7 @@ write_config() {
 	if env_file "$PANEL_ENV" BERTH_PANEL_ARGS panel "$pargs"; then PANEL_CHANGED=1; fi
 
 	aargs="run --panel 127.0.0.1:$GRPC_PORT --data-dir $AGENT_DATA --public-ip $PUBLIC_IP --traefik-api $TRAEFIK_API --traefik-metrics $TRAEFIK_METRICS --edge $EDGE_ADDR"
-	if env_file "$AGENT_ENV" BERTH_AGENT_ARGS agent "$aargs"; then AGENT_CHANGED=1; fi
+	if env_file "$AGENT_ENV" BERTH_AGENT_ARGS agent "$aargs"; then AGENT_RESTART=1; fi
 
 	# The panel runs as its own user: it needs no root and no Docker for a single server (the
 	# optional --registry is the only feature that talks to Docker; add the user to the docker
@@ -1378,7 +1380,7 @@ WantedBy=multi-user.target
 UNIT
 
 	# The agent needs root: Docker, iptables isolation rules, /etc/docker/certs.d, tailscale.
-	if write_if_changed "$AGENT_UNIT" 0644 <<UNIT; then AGENT_CHANGED=1; fi
+	if write_if_changed "$AGENT_UNIT" 0644 <<UNIT; then AGENT_RESTART=1; fi
 # Written by the Berth installer (rerunning it rewrites this file).
 [Unit]
 Description=Berth node agent
@@ -1421,7 +1423,7 @@ setup_gvisor() {
 		GVISOR_SOURCE=$GV_SOURCE
 	fi
 	# The agent looks for runsc when it starts.
-	if [ "$GV_NEW" = 1 ]; then AGENT_CHANGED=1; fi
+	if [ "$GV_NEW" = 1 ]; then AGENT_RESTART=1; fi
 }
 
 start_traefik() {
@@ -1541,8 +1543,30 @@ enroll_agent() {
 		--data-dir "$AGENT_DATA" >/dev/null || die "enrollment failed (journalctl -u berth-panel)"
 	JOIN_TOKEN=''
 	rm -f "$f"
-	AGENT_CHANGED=1
+	AGENT_RESTART=1
 	info "registered as $(uname -n)"
+}
+
+# replace_agent has the running agent start the new binary in its own place, as an upgrade from
+# the panel does: its listeners stay open, so requests wait instead of failing. It fails when
+# the running agent or the new one does not know how, or does not do it in time.
+replace_agent() {
+	pid=$(systemctl show -p MainPID --value berth-agent.service)
+	case "$pid" in '' | 0 | *[!0-9]*) return 1 ;; esac
+	# SIGUSR2 ends an agent that does not know it.
+	marker=BERTH_AGENT_REPLACES_ON_SIGUSR2
+	grep -aq "$marker" "/proc/$pid/exe" 2>/dev/null && grep -aq "$marker" "$AGENT_BIN" || return 1
+	kill -USR2 "$pid" || return 1
+	i=0
+	while [ "$i" -lt 20 ]; do
+		sleep 1
+		# The same process, now running the file on disk instead of the one that was replaced.
+		if [ "/proc/$pid/exe" -ef "$AGENT_BIN" ]; then
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
 }
 
 start_agent() {
@@ -1551,7 +1575,8 @@ start_agent() {
 	systemctl enable berth-dataplane.service >/dev/null 2>&1 || die "systemctl enable berth-dataplane failed"
 	systemctl start berth-dataplane.service || die "systemctl start berth-dataplane failed"
 	systemctl enable berth-agent.service >/dev/null 2>&1 || die "systemctl enable berth-agent failed"
-	if [ "$AGENT_CHANGED" = 1 ] || ! systemctl is-active --quiet berth-agent.service; then
+	if ! systemctl is-active --quiet berth-agent.service || [ "$AGENT_RESTART" = 1 ] ||
+		{ [ "$AGENT_CHANGED" = 1 ] && ! replace_agent; }; then
 		systemctl restart berth-agent.service || die "systemctl restart berth-agent failed"
 	fi
 	# The panel pushes routes as soon as the agent is connected: Traefik's config file appearing

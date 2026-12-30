@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -65,6 +66,8 @@ type Runtime struct {
 	extra     map[string]string
 	pulls     *PullLedger
 	resolver  func(ctx context.Context, network string) *ContainerResolver
+
+	headscaleName atomic.Pointer[string] // SetHeadscaleContainer
 
 	locks keyedMutex
 	ports portPicks

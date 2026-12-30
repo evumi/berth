@@ -4,6 +4,7 @@ import { serviceKindJa } from './service-kind'
 import { staticSiteJa } from './static-site'
 import { nodeMigrationJa } from './node-migration'
 import { panelMoveJa } from './panel-move'
+import { meshJa } from './mesh'
 import { logDrainsJa, logSearchJa } from './log-history'
 import { storageJa } from './storage'
 import { dbOptionsJa } from './db-options'
@@ -20,6 +21,7 @@ export const ja: Messages = {
   staticSite: staticSiteJa,
   nodeMigration: nodeMigrationJa,
   panelMove: panelMoveJa,
+  mesh: meshJa,
   storage: storageJa,
   dbOptions: dbOptionsJa,
   pitr: pitrJa,
@@ -1242,9 +1244,10 @@ export const ja: Messages = {
       ingress: 'Ingress (Traefik)',
       proxies: '東西プロキシ',
       registry: 'イメージレジストリ',
+      headscale: 'メッシュ (Headscale)',
       other: 'システムおよびその他のプロセス',
     } as Record<string, string>,
-    otherHint: 'OS、dockerd、tailscaled、Headscaleなど、Berth自体が実行していないプロセス',
+    otherHint: 'OS、dockerd、tailscaledなど、Berth自体が実行していないプロセス',
     outdated: 'このノードのエージェントが古いため、合計使用量のみ取得できます。内訳を見るにはエージェントを更新してください。',
     noData: 'メモリデータはまだありません',
     noDataBody: 'ノードがオンラインになってから1〜2分でグラフが表示されます。',
@@ -1980,6 +1983,11 @@ export const ja: Messages = {
       'node.disk_high': 'ノードのディスク残量低下',
       'node.unreachable': 'ノード接続断',
       'node.flapping': 'ノード接続の不安定',
+      'mesh.control_down': 'メッシュのコントロールプレーン停止',
+      'mesh.version_conflict': 'メッシュのバージョン競合',
+      'mesh.cert_expiring': 'メッシュ証明書の期限切れ間近',
+      'mesh.api_key_expiring': 'メッシュ API キーの期限切れ間近',
+      'mesh.upgrade_failed': 'メッシュのアップグレード失敗',
       'service.edge_no_backend': 'イングレスがバックエンドに届かない',
       'certificate.expiring': '証明書の期限間近',
       'certificate.failed': '証明書の発行失敗',

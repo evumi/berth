@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/demo"
 	"github.com/evumi/berth/internal/panel/logdrains"
 	"github.com/evumi/berth/internal/panel/machines"
+	"github.com/evumi/berth/internal/panel/meshadmin"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
@@ -59,6 +60,8 @@ type Error struct {
 	// Conflicts lists why a deployment region change needs a data migration, for
 	// codeDataMigrationRequired.
 	Conflicts []placement.Conflict
+	// Reason is why the mesh's manager refused, as a code the page can translate.
+	Reason *meshadmin.Reason
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -324,6 +327,8 @@ type errorBody struct {
 		Candidates []string `json:"candidates,omitempty"`
 		// Conflicts is set for codeDataMigrationRequired only.
 		Conflicts []placement.Conflict `json:"conflicts,omitempty"`
+		// Reason is set by the mesh routes only.
+		Reason *meshadmin.Reason `json:"reason,omitempty"`
 	} `json:"error"`
 }
 
@@ -376,5 +381,6 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	b.Error.Code, b.Error.Message, b.Error.Field, b.Error.RequiredScope = e.Code, e.Message, e.Field, e.RequiredScope
 	b.Error.Candidates = e.Candidates
 	b.Error.Conflicts = e.Conflicts
+	b.Error.Reason = e.Reason
 	writeJSON(w, e.Status, b)
 }

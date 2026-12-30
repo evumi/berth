@@ -3,6 +3,7 @@ import { api, ApiError } from './api'
 import { TERMINAL_STATUSES, type ProjectCapabilities, type RunnerJobStatus, type Sandbox, type SandboxStatus, type ServiceEnvStatus, type ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
+import { meshPollInterval } from './mesh'
 import { metricPlaceholder } from './metrics'
 import { domainsRefetchInterval } from './domain-dns'
 import { CELL, cellsBusy, sameQueryOtherCell } from './valkey-cells'
@@ -120,6 +121,7 @@ export const qk = {
   panelMove: ['nodes', 'panel-move'] as const,
   nodeMetrics: (node: string, since: string) => ['nodes', node, 'metrics', since] as const,
   nodeMetricsLastHour: (node: string) => ['nodes', node, 'metrics', 'last-hour'] as const,
+  mesh: ['platform', 'mesh'] as const,
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
   systemStorage: ['platform', 'storage'] as const,
@@ -357,6 +359,8 @@ export const q = {
       refetchInterval: (query) => nodesPollInterval(query.state.data?.items),
     }),
   panelEndpoints: () => queryOptions({ queryKey: qk.panelEndpoints, queryFn: api.panelEndpoints, refetchInterval: 15_000 }),
+  // Platform admins only. Follows a running operation, also while its set-up restarts the panel.
+  mesh: () => queryOptions({ queryKey: qk.mesh, queryFn: api.mesh, retry: false, refetchInterval: (query) => meshPollInterval(query.state.data) }),
   panelBackends: () => queryOptions({ queryKey: qk.panelBackends, queryFn: api.panelBackends }),
   nodeMetrics: (node: string, since: string) =>
     queryOptions({ queryKey: qk.nodeMetrics(node, since), queryFn: () => api.nodeMetrics(node, since), refetchInterval: 60_000 }),

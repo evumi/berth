@@ -27,6 +27,7 @@ import { ErrorState, PageHeader } from '@/components/common'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { useUpdatedPanelReload } from '@/components/app-recovery'
 import { CodeBlock } from '@/components/code-block'
+import { MeshUpgradeCard } from '@/components/mesh-upgrade'
 import { fencedLanguage } from '@/lib/highlight/types'
 import { Badge } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
@@ -87,6 +88,7 @@ function UpdatesBody({ s, away }: { s: UpdateStatus; away: boolean }) {
       )}
       <VersionCard s={s} busy={active || restarting} />
       <NodesCard s={s} busy={active || restarting} />
+      <MeshUpgradeCard />
       <LastResult s={s} />
       <div className="grid min-w-0 gap-6 @[64rem]/updates:grid-cols-2 @[64rem]/updates:items-start">
         <SettingsCard s={s} />

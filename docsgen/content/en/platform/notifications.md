@@ -205,6 +205,11 @@ After a `429` or `5xx` answer Berth tries again, 3 times in total, and waits up 
 | Servers | `node.offline` | A server is offline |
 | Servers | `node.unreachable` | A server cannot be reached |
 | Servers | `node.flapping` | A server keeps disconnecting |
+| Servers | `mesh.control_down` | The mesh control plane is down |
+| Servers | `mesh.version_conflict` | Mesh versions conflict |
+| Servers | `mesh.cert_expiring` | The mesh certificate is about to expire |
+| Servers | `mesh.api_key_expiring` | The mesh API key is about to expire |
+| Servers | `mesh.upgrade_failed` | A mesh upgrade failed |
 | Servers | `node.disk_high` | A disk is filling up |
 | Servers | `service.edge_no_backend` | The ingress cannot reach your program |
 | Certificates and backups | `certificate.expiring` | A certificate is about to expire |

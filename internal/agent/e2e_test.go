@@ -311,7 +311,7 @@ func TestStoppingAgentClosesItsStream(t *testing.T) {
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 			HeartbeatInterval: 50 * time.Millisecond,
 			ReconnectMin:      20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond,
-		}, Deps{Runtime: &fakeRuntime{events: make(chan *agentpb.ContainerEvent, 1)}, Builder: fakeBuilder{}})
+		}, Deps{Runtime: &fakeRuntime{events: make(chan *agentpb.ContainerEvent, 1)}, Builder: fakeBuilder{}, MeshExec: noTailscale{}})
 	}()
 	var s *panelSession
 	select {
@@ -372,7 +372,7 @@ func TestEndToEnd(t *testing.T) {
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 			HeartbeatInterval: 50 * time.Millisecond,
 			ReconnectMin:      20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond,
-		}, Deps{Runtime: rt, Builder: fakeBuilder{}})
+		}, Deps{Runtime: rt, Builder: fakeBuilder{}, MeshExec: noTailscale{}})
 	}()
 
 	var hello *agentpb.Hello
@@ -498,7 +498,7 @@ func TestEndToEnd(t *testing.T) {
 }
 
 func TestRunNotEnrolled(t *testing.T) {
-	err := Run(context.Background(), Config{PanelAddr: "127.0.0.1:1", DataDir: t.TempDir()}, Deps{Runtime: &fakeRuntime{}})
+	err := Run(context.Background(), Config{PanelAddr: "127.0.0.1:1", DataDir: t.TempDir()}, Deps{Runtime: &fakeRuntime{}, MeshExec: noTailscale{}})
 	if !errors.Is(err, ErrNotEnrolled) {
 		t.Fatalf("err %v", err)
 	}

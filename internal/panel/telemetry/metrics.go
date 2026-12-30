@@ -752,13 +752,14 @@ func (s *Store) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoi
 		defer func() { _ = tx.Rollback() }()
 		insStmt, err := tx.PrepareContext(ctx, `INSERT INTO node_metrics_1m(
 			node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb,
-			ingress_mb, proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ingress_mb, proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb, headscale_mb)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(node_id, at) DO UPDATE SET
 				detailed=excluded.detailed, mem_total_mb=excluded.mem_total_mb, mem_used_mb=excluded.mem_used_mb,
 				workloads_mb=excluded.workloads_mb, buildkit_mb=excluded.buildkit_mb, ingress_mb=excluded.ingress_mb,
 				proxies_mb=excluded.proxies_mb, registry_mb=excluded.registry_mb, agent_mb=excluded.agent_mb,
-				panel_mb=excluded.panel_mb, system_other_mb=excluded.system_other_mb`)
+				panel_mb=excluded.panel_mb, system_other_mb=excluded.system_other_mb,
+				headscale_mb=excluded.headscale_mb`)
 		if err != nil {
 			return err
 		}
@@ -775,7 +776,7 @@ func (s *Store) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoi
 			}
 			if _, err := insStmt.ExecContext(ctx,
 				p.NodeID, p.At.UTC().UnixNano(), det, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB,
-				p.IngressMB, p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
+				p.IngressMB, p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB, p.HeadscaleMB); err != nil {
 				return err
 			}
 			if hr := utcHourStart(p.At); hr < curHour && hr >= pruned1m {
@@ -800,7 +801,7 @@ func (s *Store) NodeMetrics1m(ctx context.Context, nodeID string, since time.Tim
 	var out []store.NodeMetricPoint
 	err := s.WithSystemHot(ctx, false, func(db *sql.DB) error {
 		rows, err := db.QueryContext(ctx, `SELECT node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb,
-			buildkit_mb, ingress_mb, proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb
+			buildkit_mb, ingress_mb, proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb, headscale_mb
 			FROM node_metrics_1m WHERE node_id = ? AND at >= ? ORDER BY at ASC`, nodeID, since.UTC().UnixNano())
 		if err != nil {
 			return err
@@ -811,7 +812,7 @@ func (s *Store) NodeMetrics1m(ctx context.Context, nodeID string, since time.Tim
 			var atNS int64
 			var det int
 			if err := rows.Scan(&p.NodeID, &atNS, &det, &p.TotalMB, &p.UsedMB, &p.WorkloadsMB, &p.BuildkitMB,
-				&p.IngressMB, &p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB); err != nil {
+				&p.IngressMB, &p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB, &p.HeadscaleMB); err != nil {
 				return err
 			}
 			p.At = time.Unix(0, atNS).UTC()
@@ -837,7 +838,7 @@ func (s *Store) LatestNodeMetrics(ctx context.Context, since time.Time) (map[str
 			FROM nodes WHERE nid IS NOT NULL
 		)
 		SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb,
-			m.workloads_mb, m.buildkit_mb, m.ingress_mb, m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb
+			m.workloads_mb, m.buildkit_mb, m.ingress_mb, m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb, m.headscale_mb
 		FROM nodes n
 		JOIN node_metrics_1m m
 		  ON m.node_id = n.nid
@@ -852,7 +853,7 @@ func (s *Store) LatestNodeMetrics(ctx context.Context, since time.Time) (map[str
 			var atNS int64
 			var det int
 			if err := rows.Scan(&p.NodeID, &atNS, &det, &p.TotalMB, &p.UsedMB, &p.WorkloadsMB, &p.BuildkitMB,
-				&p.IngressMB, &p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB); err != nil {
+				&p.IngressMB, &p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB, &p.HeadscaleMB); err != nil {
 				return err
 			}
 			p.At = time.Unix(0, atNS).UTC()
@@ -870,7 +871,7 @@ func (s *Store) NodeMetrics1h(ctx context.Context, nodeID string, from, to time.
 	err := s.WithSystemHot(ctx, false, func(db *sql.DB) error {
 		rows, err := db.QueryContext(ctx, `SELECT hour_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
 			workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count
+			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, headscale_mb_avg, sample_count
 			FROM node_metrics_1h WHERE node_id = ? AND hour_utc >= ? AND hour_utc <= ? ORDER BY hour_utc ASC`,
 			nodeID, utcHourStart(from), utcHourStart(to))
 		if err != nil {
@@ -883,7 +884,7 @@ func (s *Store) NodeMetrics1h(ctx context.Context, nodeID string, from, to time.
 			var det int
 			if err := rows.Scan(&hr, &det, &p.TotalMB, &p.UsedMBAvg, &p.UsedMBMax, &p.WorkloadsMBAvg, &p.WorkloadsMBMax,
 				&p.BuildkitMBAvg, &p.IngressMBAvg, &p.ProxiesMBAvg, &p.RegistryMBAvg, &p.AgentMBAvg, &p.PanelMBAvg,
-				&p.SystemOtherMBAvg, &p.SampleCount); err != nil {
+				&p.SystemOtherMBAvg, &p.HeadscaleMBAvg, &p.SampleCount); err != nil {
 				return err
 			}
 			p.NodeID = nodeID
@@ -916,9 +917,15 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 			missingYears = append(missingYears, y)
 			continue
 		}
+		headscale := "headscale_mb_avg"
+		if have, err := hasColumn(ctx, ydb, "node_metrics_1d", headscale); err != nil {
+			return nil, err
+		} else if !have {
+			headscale = "NULL" // written before the column existed, and sealed or not yet reopened
+		}
 		rows, err := ydb.QueryContext(ctx, `SELECT day_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
 			workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count
+			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, `+headscale+`, sample_count
 			FROM node_metrics_1d WHERE node_id = ? AND day_utc >= ? AND day_utc < ? ORDER BY day_utc ASC`,
 			nodeID, fromDay, toDay)
 		if err != nil {
@@ -930,7 +937,7 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 			var det int
 			if err := rows.Scan(&d, &det, &p.TotalMB, &p.UsedMBAvg, &p.UsedMBMax, &p.WorkloadsMBAvg, &p.WorkloadsMBMax,
 				&p.BuildkitMBAvg, &p.IngressMBAvg, &p.ProxiesMBAvg, &p.RegistryMBAvg, &p.AgentMBAvg, &p.PanelMBAvg,
-				&p.SystemOtherMBAvg, &p.SampleCount); err != nil {
+				&p.SystemOtherMBAvg, &p.HeadscaleMBAvg, &p.SampleCount); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -967,7 +974,7 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 				SUM(buildkit_mb_avg * sample_count), SUM(ingress_mb_avg * sample_count),
 				SUM(proxies_mb_avg * sample_count), SUM(registry_mb_avg * sample_count),
 				SUM(agent_mb_avg * sample_count), SUM(panel_mb_avg * sample_count),
-				SUM(system_other_mb_avg * sample_count), SUM(sample_count)
+				SUM(system_other_mb_avg * sample_count), SUM(headscale_mb_avg * sample_count), SUM(sample_count)
 				FROM node_metrics_1h WHERE node_id = ? AND (`)
 			args := appendSecRangeClause(&q, "hour_utc", ranges, []any{nodeID})
 			q.WriteString(`) GROUP BY day_utc`)
@@ -977,7 +984,8 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 			}
 			for rows.Next() {
 				var d, det, total, usedS, usedM, wlS, wlM, bkS, ingS, prxS, regS, agS, panS, othS, samples int64
-				if err := rows.Scan(&d, &det, &total, &usedS, &usedM, &wlS, &wlM, &bkS, &ingS, &prxS, &regS, &agS, &panS, &othS, &samples); err != nil {
+				var hsS *int64
+				if err := rows.Scan(&d, &det, &total, &usedS, &usedM, &wlS, &wlM, &bkS, &ingS, &prxS, &regS, &agS, &panS, &othS, &hsS, &samples); err != nil {
 					_ = rows.Close()
 					return nil, err
 				}
@@ -994,7 +1002,7 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 					BuildkitMBAvg: bkS / samples, IngressMBAvg: ingS / samples,
 					ProxiesMBAvg: prxS / samples, RegistryMBAvg: regS / samples,
 					AgentMBAvg: agS / samples, PanelMBAvg: panS / samples,
-					SystemOtherMBAvg: othS / samples, SampleCount: samples,
+					SystemOtherMBAvg: othS / samples, HeadscaleMBAvg: divided(hsS, samples), SampleCount: samples,
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -1015,6 +1023,16 @@ func (s *Store) NodeMetrics1d(ctx context.Context, nodeID string, from, to time.
 		out = append(out, byDay[d])
 	}
 	return out, nil
+}
+
+// divided is sum / n, nil for a sum over values that were never reported. Headscale's averages
+// are over all samples, like the other parts': only then do the parts add up to the used memory.
+func divided(sum *int64, n int64) *int64 {
+	if sum == nil {
+		return nil
+	}
+	v := *sum / n
+	return &v
 }
 
 // RollupNodeMetrics rolls completed system node_metrics_1m -> 1h -> yearly stats-<YYYY>.db 1d.
@@ -1079,7 +1097,7 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 		if _, err := hdb.ExecContext(ctx, `INSERT INTO node_metrics_1h(
 			node_id, hour_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
 			workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count)
+			registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, headscale_mb_avg, sample_count)
 			SELECT node_id, (at / 3600000000000) * 3600 AS hour_utc,
 				MAX(detailed), MAX(mem_total_mb),
 				CAST(AVG(mem_used_mb) AS INTEGER), MAX(mem_used_mb),
@@ -1087,7 +1105,7 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 				CAST(AVG(buildkit_mb) AS INTEGER), CAST(AVG(ingress_mb) AS INTEGER),
 				CAST(AVG(proxies_mb) AS INTEGER), CAST(AVG(registry_mb) AS INTEGER),
 				CAST(AVG(agent_mb) AS INTEGER), CAST(AVG(panel_mb) AS INTEGER),
-				CAST(AVG(system_other_mb) AS INTEGER), COUNT(*)
+				CAST(AVG(system_other_mb) AS INTEGER), SUM(headscale_mb) / COUNT(*), COUNT(*)
 			FROM node_metrics_1m
 			WHERE at >= ? AND at < ?
 			GROUP BY node_id, hour_utc
@@ -1098,7 +1116,8 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 				buildkit_mb_avg=excluded.buildkit_mb_avg, ingress_mb_avg=excluded.ingress_mb_avg,
 				proxies_mb_avg=excluded.proxies_mb_avg, registry_mb_avg=excluded.registry_mb_avg,
 				agent_mb_avg=excluded.agent_mb_avg, panel_mb_avg=excluded.panel_mb_avg,
-				system_other_mb_avg=excluded.system_other_mb_avg, sample_count=excluded.sample_count`,
+				system_other_mb_avg=excluded.system_other_mb_avg,
+				headscale_mb_avg=excluded.headscale_mb_avg, sample_count=excluded.sample_count`,
 			hr*1e9, (hr+hourSec)*1e9); err != nil {
 			return err
 		}
@@ -1171,7 +1190,7 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 			SUM(buildkit_mb_avg * sample_count), SUM(ingress_mb_avg * sample_count),
 			SUM(proxies_mb_avg * sample_count), SUM(registry_mb_avg * sample_count),
 			SUM(agent_mb_avg * sample_count), SUM(panel_mb_avg * sample_count),
-			SUM(system_other_mb_avg * sample_count), SUM(sample_count)
+			SUM(system_other_mb_avg * sample_count), SUM(headscale_mb_avg * sample_count), SUM(sample_count)
 			FROM node_metrics_1h WHERE hour_utc >= ? AND hour_utc < ?
 			GROUP BY node_id`, day, day+daySec)
 		if err != nil {
@@ -1180,12 +1199,14 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 		type nRow struct {
 			nodeID                                                                string
 			det, total, usedA, usedM, wlA, wlM, bkA, ingA, prxA, regA, agA, panA, othA, samples int64
+			hsA                                                                                 *int64
 		}
 		var batch []nRow
 		for r.Next() {
 			var id string
 			var det, total, usedS, usedM, wlS, wlM, bkS, ingS, prxS, regS, agS, panS, othS, samples int64
-			if err := r.Scan(&id, &det, &total, &usedS, &usedM, &wlS, &wlM, &bkS, &ingS, &prxS, &regS, &agS, &panS, &othS, &samples); err != nil {
+			var hsS *int64
+			if err := r.Scan(&id, &det, &total, &usedS, &usedM, &wlS, &wlM, &bkS, &ingS, &prxS, &regS, &agS, &panS, &othS, &hsS, &samples); err != nil {
 				_ = r.Close()
 				return err
 			}
@@ -1197,6 +1218,7 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 				usedA: usedS / samples, usedM: usedM, wlA: wlS / samples, wlM: wlM,
 				bkA: bkS / samples, ingA: ingS / samples, prxA: prxS / samples,
 				regA: regS / samples, agA: agS / samples, panA: panS / samples, othA: othS / samples,
+				hsA:     divided(hsS, samples),
 				samples: samples,
 			})
 		}
@@ -1218,8 +1240,8 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 			ins1d, err := tx.PrepareContext(ctx, `INSERT INTO node_metrics_1d(
 				node_id, day_utc, detailed, mem_total_mb, mem_used_mb_avg, mem_used_mb_max,
 				workloads_mb_avg, workloads_mb_max, buildkit_mb_avg, ingress_mb_avg, proxies_mb_avg,
-				registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, sample_count)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+				registry_mb_avg, agent_mb_avg, panel_mb_avg, system_other_mb_avg, headscale_mb_avg, sample_count)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 			if err != nil {
 				_ = tx.Rollback()
 				return err
@@ -1227,7 +1249,7 @@ func (s *Store) rollupNodeMetricsLocked(ctx context.Context, now time.Time) erro
 			for _, row := range batch {
 				if _, err := ins1d.ExecContext(ctx,
 					row.nodeID, day, row.det, row.total, row.usedA, row.usedM, row.wlA, row.wlM,
-					row.bkA, row.ingA, row.prxA, row.regA, row.agA, row.panA, row.othA, row.samples); err != nil {
+					row.bkA, row.ingA, row.prxA, row.regA, row.agA, row.panA, row.othA, row.hsA, row.samples); err != nil {
 					_ = ins1d.Close()
 					_ = tx.Rollback()
 					return err

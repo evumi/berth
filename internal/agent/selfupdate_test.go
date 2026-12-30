@@ -57,7 +57,7 @@ func TestUpdateAgentEndToEnd(t *testing.T) {
 			PanelAddr: addr, DataDir: dir, Version: "v0.0.1",
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 			HeartbeatInterval: time.Second, ReconnectMin: 20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond,
-		}, Deps{Runtime: rt, Builder: fakeBuilder{}, SelfUpdate: func(u *selfUpdater) {
+		}, Deps{Runtime: rt, Builder: fakeBuilder{}, MeshExec: noTailscale{}, SelfUpdate: func(u *selfUpdater) {
 			u.exe = func() (string, error) { return exe, nil }
 			u.check = func(_ context.Context, bin string) (string, error) {
 				b, err := os.ReadFile(bin)
