@@ -59,7 +59,12 @@ the same change.
   The image is pinned by multi-arch digest in `core.TraefikImage`; on startup an upgraded agent
   reconciles any running Berth-owned `berth-traefik` still on an earlier digest in
   `core.PreviousTraefikImages` by pulling the new image first, swapping under the ingress lock,
-  and rolling back to the previous image if start fails (unmanaged containers are left alone).
+  and rolling back to the previous image if the new container does not come up and stay up
+  (unmanaged containers are left alone). A failed pull is retried with backoff; meanwhile the old
+  container still takes trusted-proxy and tracing changes. For up to 20 s after agent start a route
+  confirmation waits for the swap, so a fleet update moves to the next ingress node only after
+  this one's new Traefik confirmed its routes (a slower pull no longer holds it). Closing an
+  unfinished promotion never pulls: it reuses the container's image.
 - **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
   tests use the pinned `headscale/headscale` image), `policy.mode: database`, embedded DERP
   (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see

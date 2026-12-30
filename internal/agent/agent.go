@@ -475,7 +475,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 						a.disp.ingress.lease = time.AfterFunc(time.Second, a.disp.ingress.expire)
 					}
 				} else {
-					go a.disp.ingress.reconcileTraefikImage(ctx)
+					a.disp.ingress.startTraefikUpgrade(ctx)
 				}
 				defer a.disp.ingress.close()
 			}

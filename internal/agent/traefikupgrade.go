@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -16,9 +18,29 @@ import (
 )
 
 const (
-	traefikUpgradeTimeout     = 5 * time.Minute
-	traefikUpgradeSwapTimeout = 30 * time.Second
+	traefikUpgradeTimeout = 5 * time.Minute
+	// traefikUpgradeHold bounds how long after agent start a route confirmation waits for the
+	// swap (see awaitTraefikUpgrade): below the panel's 30 s budget for one confirmation.
+	traefikUpgradeHold = 20 * time.Second
+	// traefikUpgradeRetryMax caps the backoff between attempts that failed before the swap.
+	traefikUpgradeRetryMax = time.Hour
 )
+
+// Variables so tests can shorten them.
+var (
+	traefikUpgradeSwapTimeout = 30 * time.Second       // for the swap, and again for a rollback
+	traefikUpgradeRetry       = time.Minute            // first retry delay, doubled each time
+	traefikHealthWait         = 15 * time.Second       // longest wait for the new Traefik's API
+	traefikHealthSettle       = 3 * time.Second        // how long it must stay up when the API cannot tell
+	traefikHealthPoll         = 250 * time.Millisecond // between two looks
+)
+
+// traefikUpgrade is the state of the attempt made at agent start.
+type traefikUpgrade struct {
+	done     chan struct{} // closed when the first attempt is over
+	deadline time.Time     // route confirmations stop waiting for it
+	swapped  bool          // the container was replaced (or rolled back); set before done closes
+}
 
 func traefikImageRef(kind engine.Kind) string {
 	if kind == engine.Podman && !strings.Contains(core.TraefikImage, "/") {
@@ -36,6 +58,11 @@ func isPreviousTraefikImage(img string) bool {
 		}
 	}
 	return false
+}
+
+// isBerthTraefikImage reports whether img is the pinned Traefik image or an earlier one.
+func isBerthTraefikImage(img string) bool {
+	return sameImage(img, core.TraefikImage) || isPreviousTraefikImage(img)
 }
 
 // isUpgradableTraefikContainer reports whether c is a running Berth-managed berth-traefik
@@ -81,13 +108,71 @@ func (p *ingressSetup) ensureTraefikImage(ctx context.Context) error {
 	return nil
 }
 
+// startTraefikUpgrade runs reconcileTraefikImage in the background and retries, with backoff,
+// an attempt that failed before it touched the container. It is called once, before the agent
+// takes commands.
+func (p *ingressSetup) startTraefikUpgrade(ctx context.Context) {
+	if p == nil || p.cli == nil {
+		return
+	}
+	u := &traefikUpgrade{done: make(chan struct{}), deadline: time.Now().Add(traefikUpgradeHold)}
+	p.upgrade = u
+	go func() {
+		swapped, retry := p.reconcileTraefikImage(ctx)
+		u.swapped = swapped
+		close(u.done)
+		for delay := traefikUpgradeRetry; retry; delay = min(delay*2, traefikUpgradeRetryMax) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			_, retry = p.reconcileTraefikImage(ctx)
+		}
+	}()
+}
+
+// upgradePending reports whether the attempt of agent start is still running and may still hold
+// route confirmations.
+func (p *ingressSetup) upgradePending() bool {
+	if p == nil || p.upgrade == nil || !time.Now().Before(p.upgrade.deadline) {
+		return false
+	}
+	select {
+	case <-p.upgrade.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// awaitTraefikUpgrade waits for an attempt that was pending before a route confirmation and
+// reports whether the container was replaced, so the routes must be confirmed again.
+// The panel updates the next ingress node once this one confirms its routes: without the wait
+// the old Traefik would confirm them and several nodes could replace theirs at once. A slow
+// registry stops holding confirmations at the deadline.
+func (p *ingressSetup) awaitTraefikUpgrade(ctx context.Context) bool {
+	u := p.upgrade
+	t := time.NewTimer(time.Until(u.deadline))
+	defer t.Stop()
+	select {
+	case <-u.done:
+		return u.swapped
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	return false
+}
+
 // reconcileTraefikImage upgrades a running Berth-managed berth-traefik container from a previous
 // Berth-pinned image to core.TraefikImage. Pulling happens without holding p.mu so an offline or
 // slow registry neither blocks agent startup nor disrupts the running ingress; the swap runs
-// under p.mu and rolls back to the previous image if the new container fails to create or start.
-func (p *ingressSetup) reconcileTraefikImage(ctx context.Context) {
+// under p.mu and rolls back to the previous image if the new container does not come up.
+// swapped: the container was replaced or rolled back. retry: nothing was touched and a later
+// attempt can succeed; a rollback is not retried, each attempt interrupts the ingress.
+func (p *ingressSetup) reconcileTraefikImage(ctx context.Context) (swapped, retry bool) {
 	if p == nil || p.cli == nil {
-		return
+		return false, false
 	}
 	rctx, cancel := context.WithTimeout(ctx, traefikUpgradeTimeout)
 	defer cancel()
@@ -96,27 +181,32 @@ func (p *ingressSetup) reconcileTraefikImage(ctx context.Context) {
 	if err != nil {
 		if !errdefs.IsNotFound(err) {
 			p.logger().Warn("traefik upgrade: could not inspect container", "name", ingressContainer, "err", err)
+			return false, true
 		}
-		return
+		return false, false
 	}
 	if !isUpgradableTraefikContainer(existing.Container, p.node) {
-		return
+		return false, false
 	}
 	if err := p.ensureTraefikImage(rctx); err != nil {
 		p.logger().Warn("traefik upgrade: could not pull pinned Traefik image; keeping running container",
 			"name", ingressContainer, "current", existing.Container.Config.Image, "target", core.TraefikImage, "err", err)
-		return
+		return false, true
 	}
-	if err := p.swapTraefikImage(ctx); err != nil {
-		p.logger().Warn("traefik upgrade: could not replace container", "name", ingressContainer, "err", err)
+	swapped, err = p.swapTraefikImage(ctx)
+	if err != nil {
+		p.logger().Error("traefik upgrade: could not replace container", "name", ingressContainer, "err", err)
 	}
+	return swapped, err != nil && !swapped
 }
 
-func (p *ingressSetup) swapTraefikImage(ctx context.Context) error {
+// swapTraefikImage replaces the container. swapped is true once the old one was removed,
+// whatever came after.
+func (p *ingressSetup) swapTraefikImage(ctx context.Context) (swapped bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed || p.lease != nil || ctx.Err() != nil {
-		return nil
+		return false, nil
 	}
 	// Once the old container is removed, finish the swap (or roll back) even if the agent begins
 	// shutting down: ingressSetup.close waits on p.mu before closing the container engine client.
@@ -126,13 +216,13 @@ func (p *ingressSetup) swapTraefikImage(ctx context.Context) error {
 	existing, err := p.cli.ContainerInspect(swapCtx, ingressContainer, client.ContainerInspectOptions{})
 	if err != nil {
 		if errdefs.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
+		return false, fmt.Errorf("inspect %s: %w", ingressContainer, err)
 	}
 	c := existing.Container
 	if !isUpgradableTraefikContainer(c, p.node) {
-		return nil
+		return false, nil
 	}
 
 	origCfg := *c.Config
@@ -162,16 +252,25 @@ func (p *ingressSetup) swapTraefikImage(ctx context.Context) error {
 		newCfg.Cmd = traefikTracingArgs(newCfg.Cmd, appliedTracing)
 	}
 
+	// Only a Traefik API that answers now can later prove the new one up.
+	apiUp := p.traefikAPIUp(swapCtx)
 	if _, err := p.cli.ContainerRemove(swapCtx, c.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
-		return fmt.Errorf("remove %s: %w", ingressContainer, err)
+		return false, fmt.Errorf("remove %s: %w", ingressContainer, err)
 	}
 
 	restore := func(cause error) error {
-		restored, rerr := p.cli.ContainerCreate(swapCtx, client.ContainerCreateOptions{Name: ingressContainer, Config: &origCfg, HostConfig: c.HostConfig})
+		// Its own budget: the failure may be swapCtx running out.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), traefikUpgradeSwapTimeout)
+		defer cancel()
+		// By name: a create whose answer was lost still holds it.
+		if _, rerr := p.cli.ContainerRemove(rctx, ingressContainer, client.ContainerRemoveOptions{Force: true}); rerr != nil && !errdefs.IsNotFound(rerr) {
+			return fmt.Errorf("%w (rollback remove failed: %v)", cause, rerr)
+		}
+		restored, rerr := p.cli.ContainerCreate(rctx, client.ContainerCreateOptions{Name: ingressContainer, Config: &origCfg, HostConfig: c.HostConfig})
 		if rerr != nil {
 			return fmt.Errorf("%w (rollback create failed: %v)", cause, rerr)
 		}
-		if _, serr := p.cli.ContainerStart(swapCtx, restored.ID, client.ContainerStartOptions{}); serr != nil {
+		if _, serr := p.cli.ContainerStart(rctx, restored.ID, client.ContainerStartOptions{}); serr != nil {
 			return fmt.Errorf("%w (rollback start failed: %v)", cause, serr)
 		}
 		return fmt.Errorf("%w (rolled back to %s)", cause, origCfg.Image)
@@ -179,11 +278,13 @@ func (p *ingressSetup) swapTraefikImage(ctx context.Context) error {
 
 	created, err := p.cli.ContainerCreate(swapCtx, client.ContainerCreateOptions{Name: ingressContainer, Config: &newCfg, HostConfig: c.HostConfig})
 	if err != nil {
-		return restore(fmt.Errorf("create %s on %s: %w", ingressContainer, newCfg.Image, err))
+		return true, restore(fmt.Errorf("create %s on %s: %w", ingressContainer, newCfg.Image, err))
 	}
 	if _, err := p.cli.ContainerStart(swapCtx, created.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = p.cli.ContainerRemove(swapCtx, created.ID, client.ContainerRemoveOptions{Force: true})
-		return restore(fmt.Errorf("start %s on %s: %w", ingressContainer, newCfg.Image, err))
+		return true, restore(fmt.Errorf("start %s on %s: %w", ingressContainer, newCfg.Image, err))
+	}
+	if err := p.traefikStaysUp(swapCtx, created.ID, apiUp); err != nil {
+		return true, restore(fmt.Errorf("%s on %s did not come up: %w", ingressContainer, newCfg.Image, err))
 	}
 	if p.cfg.DataDir != "" && p.tracingSet {
 		p.tracingApplied = appliedTracing
@@ -191,5 +292,63 @@ func (p *ingressSetup) swapTraefikImage(ctx context.Context) error {
 	p.setHTTP3(slices.Contains(newCfg.Cmd, http3Flag))
 	p.logger().Info("traefik upgrade: recreated container on pinned image",
 		"name", ingressContainer, "from", origCfg.Image, "to", newCfg.Image)
-	return nil
+	return true, nil
+}
+
+// traefikStaysUp watches a just started Traefik: the engine reports a start as soon as the
+// process exists, and one that refuses its configuration or cannot bind a port exits right
+// after. With wantAPI it must also answer on its API, else stay up for traefikHealthSettle.
+func (p *ingressSetup) traefikStaysUp(ctx context.Context, id string, wantAPI bool) error {
+	start := time.Now()
+	for {
+		in, err := p.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+		if err != nil {
+			return fmt.Errorf("inspect: %w", err)
+		}
+		c := in.Container
+		if c.State == nil || !c.State.Running || c.State.Restarting || c.RestartCount > 0 {
+			code := 0
+			if c.State != nil {
+				code = c.State.ExitCode
+			}
+			return fmt.Errorf("it exited after start (exit code %d)", code)
+		}
+		up := time.Since(start)
+		if wantAPI {
+			if p.traefikAPIUp(ctx) {
+				return nil
+			}
+			if up >= traefikHealthWait {
+				return errors.New("its API does not answer")
+			}
+		} else if up >= traefikHealthSettle {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(traefikHealthPoll):
+		}
+	}
+}
+
+// traefikAPIUp reports whether Traefik answers on its loopback API.
+func (p *ingressSetup) traefikAPIUp(ctx context.Context) bool {
+	if p.cfg.TraefikAPI == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.cfg.TraefikAPI, "/")+"/api/version", nil)
+	if err != nil {
+		return false
+	}
+	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	res, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	return res.StatusCode == http.StatusOK
 }

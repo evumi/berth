@@ -828,9 +828,16 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			d.ingress.updateTrustedProxies(deriveTrustedProxies(clientIPFromRoutes(c.Routes)))
 		}
 		d.ingressRoutesReady = false
+		upgrading := d.ingress.upgradePending()
 		r, warn, err := d.routes.Apply(ctx, c.Routes)
 		if err != nil {
 			return fail(err, nil)
+		}
+		if upgrading && d.ingress.awaitTraefikUpgrade(ctx) {
+			// The Traefik that confirmed is gone: ask the one that took its place.
+			if r, warn, err = d.routes.Apply(ctx, c.Routes); err != nil {
+				return fail(err, nil)
+			}
 		}
 		d.ingressRoutesReady = r.GetConfirmed()
 		return &agentpb.CommandResult{Ok: true, Error: warn, Result: &agentpb.CommandResult_Routes{Routes: r}}
