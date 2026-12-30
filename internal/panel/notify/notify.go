@@ -628,16 +628,16 @@ type WebhookPayload struct {
 	Link         string `json:"link,omitempty"`
 	Node         string `json:"node,omitempty"`
 	Hostname     string `json:"hostname,omitempty"`
-	// git.token_expiring only: the connection's name, its provider, the token's expiry date and
-	// the days left (Phase "expired" once past).
+	// git.token_expiring only: the connection's name, its provider and the token's expiry date.
 	Connection string `json:"connection,omitempty"`
 	Provider   string `json:"provider,omitempty"`
 	ExpiresAt  string `json:"expires_at,omitempty"`
-	Days       *int   `json:"days,omitempty"`
+	// Days left, on git.token_expiring and the mesh expiry alerts (Phase "expired" once past).
+	Days *int `json:"days,omitempty"`
 	// Alert rule events only.
 	State      string `json:"state,omitempty"`
 	IncidentID string `json:"incident_id,omitempty"`
-	// Phase of a deployment.release_control event (messages.go ReleasePhases).
+	// Phase of a deployment.release_control event (messages.go ReleasePhases), or "expired".
 	Phase  string `json:"phase,omitempty"`
 	RuleID string `json:"rule_id,omitempty"`
 	// Pointers so an alert event always carries them, including a real 0.
@@ -668,6 +668,9 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 			RuleID: e.RuleID, Phase: e.Phase, Title: title, Message: text, At: now, Test: e.Test}
 		if e.Kind == GitTokenExpiring {
 			p.Connection, p.Provider, p.ExpiresAt, p.Days = e.Connection, e.Provider, e.Expires.UTC().Format("2006-01-02"), &e.Days
+		}
+		if e.Kind == MeshCertExpiring || e.Kind == MeshAPIKeyExpiring {
+			p.Days = &e.Days
 		}
 		if e.State != "" { // alert rule events
 			p.Value, p.Threshold = &e.Value, &e.Threshold

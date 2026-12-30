@@ -4,6 +4,7 @@ import { serviceKindEn } from './service-kind'
 import { staticSiteEn } from './static-site'
 import { nodeMigrationEn } from './node-migration'
 import { panelMoveEn } from './panel-move'
+import { meshEn } from './mesh'
 import { logDrainsEn, logSearchEn } from './log-history'
 import { storageEn } from './storage'
 import { dbOptionsEn } from './db-options'
@@ -20,6 +21,7 @@ export const en: Messages = {
   staticSite: staticSiteEn,
   nodeMigration: nodeMigrationEn,
   panelMove: panelMoveEn,
+  mesh: meshEn,
   storage: storageEn,
   dbOptions: dbOptionsEn,
   pitr: pitrEn,
@@ -1242,9 +1244,10 @@ export const en: Messages = {
       ingress: 'Ingress (Traefik)',
       proxies: 'East-west proxies',
       registry: 'Image registry',
+      headscale: 'Mesh (Headscale)',
       other: 'System and other processes',
     } as Record<string, string>,
-    otherHint: 'The OS, dockerd, tailscaled, Headscale and other processes Berth does not run itself',
+    otherHint: 'The OS, dockerd, tailscaled and other processes Berth does not run itself',
     outdated: 'This node runs an older agent, so only the total is known. Update the agent to see where memory goes.',
     noData: 'No memory data yet',
     noDataBody: 'A chart appears here a minute or two after the node comes online.',
@@ -1980,6 +1983,11 @@ export const en: Messages = {
       'node.disk_high': 'Node disk filling up',
       'node.unreachable': 'Node unreachable',
       'node.flapping': 'Node connection unstable',
+      'mesh.control_down': 'Mesh control plane down',
+      'mesh.version_conflict': 'Mesh version conflict',
+      'mesh.cert_expiring': 'Mesh certificate expiring',
+      'mesh.api_key_expiring': 'Mesh API key expiring',
+      'mesh.upgrade_failed': 'Mesh upgrade failed',
       'service.edge_no_backend': 'Ingress cannot reach backend',
       'certificate.expiring': 'Certificate expiring',
       'certificate.failed': 'Certificate failed',

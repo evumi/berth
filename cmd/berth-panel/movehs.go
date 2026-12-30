@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/evumi/berth/internal/panel/headscale"
 	"github.com/evumi/berth/internal/panel/panelmove"
 	"github.com/evumi/berth/internal/panel/store/backend"
 )
@@ -134,25 +135,9 @@ func (h *headscaleSource) describe(ctx context.Context) (*panelmove.HeadscaleDes
 	if was, err := h.stoppedByMove(ctx); err == nil && was != nil {
 		d.StoppedByMove = true
 	}
-	if len(c.Spec.Mounts) == 0 {
-		d.Unsupported = append(d.Unsupported, "it mounts no host directory, so its database and keys live in the container itself")
-	}
-	for _, root := range c.Spec.Roots() {
-		if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
-			d.Unsupported = append(d.Unsupported, "it mounts "+root)
-		}
-	}
-	if outer, inner := panelmove.NestedHeadscaleRoots(c.Spec.Roots()); outer != "" {
-		d.Unsupported = append(d.Unsupported, "it mounts "+inner+", which lies inside "+outer+", another of its mounts")
-	}
+	why, size := headscale.SpecProblems(c.Spec)
+	d.Unsupported = append(d.Unsupported, why...)
 	if len(d.Unsupported) == 0 {
-		size, err := panelmove.HeadscaleDataSize(c.Spec.Roots())
-		switch {
-		case err != nil:
-			d.Unsupported = append(d.Unsupported, "its directories cannot be copied: "+err.Error())
-		case size > panelmove.MaxHeadscaleData:
-			d.Unsupported = append(d.Unsupported, fmt.Sprintf("its directories hold %d MiB, more than the %d MiB a move carries", size>>20, panelmove.MaxHeadscaleData>>20))
-		}
 		d.DataBytes = size
 	}
 	return d, nil

@@ -61,6 +61,14 @@ const (
 	StorageRepairLost    = "storage.repair_unrecoverable"
 	StorageDiskLow       = "storage.disk_low"
 	StorageAmplification = "storage.amplification"
+	// Mesh control plane alerts (internal/panel/alerts), about the Headscale the nodes join
+	// through. Node lists the nodes concerned and Detail says what happened; the expiry ones set
+	// Days (Phase is PhaseExpired once past) and MeshCertExpiring the certificate's Hostname.
+	MeshControlDown     = "mesh.control_down"
+	MeshVersionConflict = "mesh.version_conflict"
+	MeshCertExpiring    = "mesh.cert_expiring"
+	MeshAPIKeyExpiring  = "mesh.api_key_expiring"
+	MeshUpgradeFailed   = "mesh.upgrade_failed"
 )
 
 // Alert states of Event.State.
@@ -78,7 +86,8 @@ var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ApprovalR
 	ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
 	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, NodeUnreachable, NodeFlapping, EdgeNoBackend, UptimeDown, PitrLag,
 	OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
-	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification}
+	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification,
+	MeshControlDown, MeshVersionConflict, MeshCertExpiring, MeshAPIKeyExpiring, MeshUpgradeFailed}
 
 // ValidKind reports whether k is an event kind.
 func ValidKind(k string) bool {
@@ -99,7 +108,7 @@ type Event struct {
 	DeploymentID string
 	Node         string
 	Hostname     string
-	Days         int    // certificate.expiring, git.token_expiring
+	Days         int    // certificate.expiring, git.token_expiring, mesh.cert_expiring, mesh.api_key_expiring
 	Count        int    // container.crash_loop: exits in the window
 	Detail       string // reason, already scrubbed
 	// Alerts: the incident's state, the observed value against the rule's threshold over its
@@ -300,6 +309,8 @@ func renderClosed(zh bool, e Event, where, env string) (title, text string) {
 		name = e.Project // a storage cluster's alert is about its project
 	}
 	switch {
+	case meshKind(e.Kind):
+		name = meshSubject(e)
 	case e.Node != "":
 		name = e.Node
 	case e.Monitor != "":
@@ -466,6 +477,8 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 		}
 	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		subject, firing, resolved = storageAlertText(zh, e, win)
+	case MeshControlDown, MeshVersionConflict, MeshCertExpiring, MeshAPIKeyExpiring, MeshUpgradeFailed:
+		subject, firing, resolved = meshAlertText(zh, e)
 	case PitrLag:
 		if zh {
 			subject = fmt.Sprintf("时间点恢复归档异常：%s（%s）", where, env)
@@ -776,6 +789,148 @@ func storageAlertText(zh bool, e Event, win string) (subject, firing, resolved s
 			fmt.Sprintf("The storage of %s occupies %s the size of its objects; %d copies should be about %d× (more than %s above that). Old versions, delete markers and unfinished multipart uploads are the usual cause.", proj, ratio(e.Value), e.Count, e.Count, pct(e.Threshold)),
 			fmt.Sprintf("The storage of %s is back to %s the size of its objects.", proj, ratio(e.Value))
 	}
+}
+
+func meshKind(kind string) bool {
+	switch kind {
+	case MeshControlDown, MeshVersionConflict, MeshCertExpiring, MeshAPIKeyExpiring, MeshUpgradeFailed:
+		return true
+	}
+	return false
+}
+
+// meshSubject is what a mesh alert is about: the certificate's host, or Headscale itself.
+func meshSubject(e Event) string {
+	if e.Hostname != "" {
+		return e.Hostname
+	}
+	return "Headscale"
+}
+
+// daysLeft words whole days, rounded down like the other expiry notices.
+func daysLeft(zh bool, v float64) string {
+	n := int(v)
+	switch {
+	case n < 1 && zh:
+		return "不到 1 天"
+	case n < 1:
+		return "less than a day"
+	case zh:
+		return fmt.Sprintf("%d 天", n)
+	case n == 1:
+		return "1 day"
+	}
+	return fmt.Sprintf("%d days", n)
+}
+
+// meshAlertText words the mesh control plane alerts: the title's subject and the sentences for
+// firing and resolved.
+func meshAlertText(zh bool, e Event) (subject, firing, resolved string) {
+	down, limit := span(zh, e.Value), span(zh, e.Window.Seconds())
+	switch e.Kind {
+	case MeshControlDown:
+		if zh {
+			subject = "组网控制面不可用：Headscale"
+			firing = fmt.Sprintf("Headscale 已不可用 %s（规则阈值 %s）。节点之间已建立的连接通常还能用，但节点无法加入组网或重新连接。", down, limit)
+			resolved = fmt.Sprintf("Headscale 已恢复，中断了 %s。", down)
+		} else {
+			subject = "Mesh control plane down: Headscale"
+			firing = fmt.Sprintf("Headscale has been unavailable for %s (rule threshold %s). Links that are already up usually keep working, but nodes cannot join the mesh or reconnect.", down, limit)
+			resolved = fmt.Sprintf("Headscale is available again after %s.", down)
+		}
+	case MeshVersionConflict:
+		if zh {
+			subject = "组网版本冲突：Headscale"
+			firing = "当前的 Headscale 版本无法让新旧两种版本的 Tailscale 节点互通，这些节点之间的连接会中断。请升级 Headscale。"
+			resolved = "Headscale 与各节点的 Tailscale 版本不再冲突。"
+		} else {
+			subject = "Mesh version conflict: Headscale"
+			firing = "This Headscale version cannot connect nodes on newer and older Tailscale versions with each other, so the links between them fail. Upgrade Headscale."
+			resolved = "The Headscale version no longer conflicts with the nodes' Tailscale versions."
+		}
+	case MeshCertExpiring, MeshAPIKeyExpiring:
+		subject, firing, resolved = meshExpiryText(zh, e)
+	default: // MeshUpgradeFailed
+		if zh {
+			subject = "组网升级失败：Headscale"
+			firing = "Headscale 的升级没有完成，请到“节点”页面查看当前状态。"
+			resolved = "Headscale 升级失败的问题已解决。"
+		} else {
+			subject = "Mesh upgrade failed: Headscale"
+			firing = "The Headscale upgrade did not complete. Check its current state on the Nodes page."
+			resolved = "The failed Headscale upgrade has been dealt with."
+		}
+	}
+	if e.Node != "" {
+		if zh {
+			firing += "\n相关节点：" + e.Node
+		} else {
+			firing += "\nNodes: " + e.Node
+		}
+	}
+	return subject, firing, resolved
+}
+
+func meshExpiryText(zh bool, e Event) (subject, firing, resolved string) {
+	expired := e.Value < 0
+	left, limit := daysLeft(zh, e.Value), daysLeft(zh, e.Threshold)
+	// Without a new date (the expiry is no longer known) there are no days to name.
+	renewed := e.Value >= e.Threshold
+	name := meshSubject(e)
+	remain := "剩余 " + left
+	if left == daysLeft(true, 0) { // no space between Chinese words
+		remain = "剩余" + left
+	}
+	if e.Kind == MeshCertExpiring {
+		if zh {
+			subject = "组网证书即将过期：" + name
+			firing = fmt.Sprintf("组网控制面 %s 正在使用的证书%s（阈值 %s）。过期后节点将无法连接 Headscale。", name, remain, limit)
+			if expired {
+				subject = "组网证书已过期：" + name
+				firing = fmt.Sprintf("组网控制面 %s 正在使用的证书已过期，节点无法连接 Headscale。", name)
+			}
+			resolved = fmt.Sprintf("组网控制面 %s 的证书不再临近过期。", name)
+			if renewed {
+				resolved = fmt.Sprintf("组网控制面 %s 正在使用的证书%s。", name, remain)
+			}
+			return subject, firing, resolved
+		}
+		subject = "Mesh certificate expiring: " + name
+		firing = fmt.Sprintf("The certificate the mesh control plane %s is serving has %s left (threshold %s). Once it expires, nodes cannot connect to Headscale.", name, left, limit)
+		if expired {
+			subject = "Mesh certificate expired: " + name
+			firing = fmt.Sprintf("The certificate the mesh control plane %s is serving has expired. Nodes cannot connect to Headscale.", name)
+		}
+		resolved = fmt.Sprintf("The certificate of the mesh control plane %s is no longer about to expire.", name)
+		if renewed {
+			resolved = fmt.Sprintf("The certificate the mesh control plane %s is serving has %s left.", name, left)
+		}
+		return subject, firing, resolved
+	}
+	if zh {
+		subject = "组网 API key 即将过期：" + name
+		firing = fmt.Sprintf("面板访问 Headscale 的 API key %s（阈值 %s）。过期后面板将无法添加节点或管理组网。", remain, limit)
+		if expired {
+			subject = "组网 API key 已过期：" + name
+			firing = "面板访问 Headscale 的 API key 已过期，面板无法添加节点或管理组网。"
+		}
+		resolved = "面板访问 Headscale 的 API key 不再临近过期。"
+		if renewed {
+			resolved = fmt.Sprintf("面板访问 Headscale 的 API key %s。", remain)
+		}
+		return subject, firing, resolved
+	}
+	subject = "Mesh API key expiring: " + name
+	firing = fmt.Sprintf("The API key the panel uses for Headscale has %s left (threshold %s). Once it expires, the panel cannot add nodes or manage the mesh.", left, limit)
+	if expired {
+		subject = "Mesh API key expired: " + name
+		firing = "The API key the panel uses for Headscale has expired. The panel cannot add nodes or manage the mesh."
+	}
+	resolved = "The API key the panel uses for Headscale is no longer about to expire."
+	if renewed {
+		resolved = fmt.Sprintf("The API key the panel uses for Headscale has %s left.", left)
+	}
+	return subject, firing, resolved
 }
 
 func formatErrorSummary(errType, errTitle string) string {

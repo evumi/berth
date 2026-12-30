@@ -16,13 +16,14 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // Client is a minimal Headscale REST client. It is safe for concurrent use.
 type Client struct {
 	base   *url.URL
-	apiKey string
+	apiKey atomic.Pointer[string]
 	hc     *http.Client
 }
 
@@ -33,13 +34,23 @@ func NewClient(baseURL, apiKey string, hc *http.Client) (*Client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return nil, errors.New("mesh: headscale URL must be an http(s) URL without credentials")
 	}
-	if apiKey == "" || strings.ContainsAny(apiKey, "\r\n ") {
-		return nil, errors.New("mesh: a headscale API key is required")
-	}
 	if hc == nil {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Client{base: u, apiKey: apiKey, hc: hc}, nil
+	c := &Client{base: u, hc: hc}
+	if err := c.SetAPIKey(apiKey); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// SetAPIKey replaces the key every later request uses (key rotation).
+func (c *Client) SetAPIKey(key string) error {
+	if key == "" || strings.ContainsAny(key, "\r\n ") {
+		return errors.New("mesh: a headscale API key is required")
+	}
+	c.apiKey.Store(&key)
+	return nil
 }
 
 // APIError is a non-2xx answer. Message comes from Headscale and never contains the API key
@@ -115,7 +126,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+*c.apiKey.Load())
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -263,4 +274,79 @@ func (c *Client) Policy(ctx context.Context) (string, error) {
 // rejects an invalid document with an error, keeping the previous one.
 func (c *Client) SetPolicy(ctx context.Context, policy string) error {
 	return c.do(ctx, http.MethodPut, "/api/v1/policy", nil, map[string]any{"policy": policy}, nil)
+}
+
+// APIKey is v1ApiKey. Prefix is how Headscale names a key without showing it
+// ("hskey-api-<12 characters>-***").
+type APIKey struct {
+	ID         string    `json:"id"`
+	Prefix     string    `json:"prefix"`
+	Expiration time.Time `json:"expiration"`
+}
+
+// Names reports whether k is the key with this plain text.
+func (k APIKey) Names(plain string) bool {
+	prefix := strings.TrimSuffix(k.Prefix, "***")
+	return len(prefix) >= 4 && strings.HasPrefix(plain, prefix)
+}
+
+// APIKeys lists the API keys, without their secrets (GET /api/v1/apikey).
+func (c *Client) APIKeys(ctx context.Context) ([]APIKey, error) {
+	var out struct {
+		APIKeys []APIKey `json:"apiKeys"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/apikey", nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.APIKeys, nil
+}
+
+// CreateAPIKey returns the plain text of a new API key (POST /api/v1/apikey).
+func (c *Client) CreateAPIKey(ctx context.Context, expires time.Time) (string, error) {
+	var out struct {
+		APIKey string `json:"apiKey"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/apikey", nil, map[string]any{"expiration": expires.UTC().Format(time.RFC3339)}, &out); err != nil {
+		return "", err
+	}
+	if out.APIKey == "" {
+		return "", errors.New("headscale: create API key returned no key")
+	}
+	return out.APIKey, nil
+}
+
+// ExpireAPIKey ends a key's validity now (POST /api/v1/apikey/expire).
+func (c *Client) ExpireAPIKey(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/api/v1/apikey/expire", nil, map[string]any{"id": id}, nil)
+}
+
+// Healthy asks GET /health.
+func (c *Client) Healthy(ctx context.Context) error {
+	return c.do(ctx, http.MethodGet, "/health", nil, nil, nil)
+}
+
+// Version is Headscale's version as it reports it, e.g. "v0.29.6+dirty" (GET /version).
+func (c *Client) Version(ctx context.Context) (string, error) {
+	var out struct {
+		Version string `json:"version"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/version", nil, nil, &out); err != nil {
+		return "", err
+	}
+	return out.Version, nil
+}
+
+// PublicKey is Headscale's noise public key, which every node pins ("mkey:<hex>"). v names
+// the client capability the answer depends on; 113 is the oldest Headscale 0.29 serves.
+func (c *Client) PublicKey(ctx context.Context) (string, error) {
+	var out struct {
+		PublicKey string `json:"publicKey"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/key", url.Values{"v": {"113"}}, nil, &out); err != nil {
+		return "", err
+	}
+	if out.PublicKey == "" {
+		return "", errors.New("headscale: /key returned no key")
+	}
+	return out.PublicKey, nil
 }

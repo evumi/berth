@@ -40,7 +40,7 @@ func TestRenderServiceKinds(t *testing.T) {
 			name: "http on the edge",
 			svc:  core.Service{Kind: core.ServiceHTTP, Port: 8080, Public: true},
 			edge: &EdgeHost{Toolbar: true},
-			want: want{middlewares: []string{compressMiddleware}, edge: true},
+			want: want{middlewares: []string{compressMiddleware, restartMiddleware}, edge: true},
 		},
 		{
 			name: "grpc direct",

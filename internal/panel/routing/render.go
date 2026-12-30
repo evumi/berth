@@ -260,6 +260,7 @@ const (
 	redirectMW         = "berth-redirect-https"
 	errorsMiddleware   = "berth-errors"
 	retryMiddleware    = "berth-retry"
+	restartMiddleware  = "berth-restart-wait"
 	compressMiddleware = "berth-compress"
 	tenantTransport    = "berth-backends"
 	grpcTransport      = "berth-backends-grpc"
@@ -433,8 +434,8 @@ var compressSettings = middleware{Compress: &compressMW{
 		"application/x-bzip2", "application/x-xz", "application/pdf"},
 }}
 
-// retryMW is attached only to GET/HEAD routes: no response does not prove that a write
-// never reached the application.
+// retryMW is attached to an application's GET/HEAD routes only: no response does not prove that
+// a write never reached it. restartMiddleware is on every method (addRestartWait).
 type retryMW struct {
 	Attempts        int    `yaml:"attempts"`
 	InitialInterval string `yaml:"initialInterval"`
@@ -711,6 +712,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 		tenantTransport: {MaxIdleConnsPerHost: 256, ForwardingTimeouts: forwardingTimeouts{DialTimeout: "3s", IdleConnTimeout: "4s"}},
 	}
 	d.HTTP.Middlewares[retryMiddleware] = middleware{Retry: &retryMW{Attempts: 2, InitialInterval: "100ms"}}
+	d.HTTP.Middlewares[restartMiddleware] = middleware{Retry: &restartWait}
 	d.HTTP.Middlewares[redirectMW] = middleware{RedirectScheme: &redirectScheme{Scheme: "https", Permanent: true}}
 	d.HTTP.Middlewares[errorsMiddleware] = middleware{Errors: &errorsMW{
 		Status: []string{"502", "504"}, Service: panelService, Query: errorpage.Prefix + "{status}",
@@ -1266,6 +1268,7 @@ func (pr *preparedRender) render(opt Options) (*Rendered, error) {
 
 	ae, expect = renderSandboxPreviewRoutes(in, opt, d, reserved, hosts, ae, expect)
 	expect = renderSandboxDataRoutes(in, opt, d, reserved, hosts, expect)
+	addRestartWait(d, opt)
 
 	if ae != nil {
 		sort.Slice(ae.Hosts, func(a, b int) bool { return ae.Hosts[a].Host < ae.Hosts[b].Host })
@@ -1647,6 +1650,24 @@ func probeHost(domains []core.Domain, sv core.Service, envID string, instCreated
 }
 
 func hostRule(h string) string { return "Host(`" + h + "`)" }
+
+// restartWait keeps asking the node's own agent for about 10 s (Traefik waits 100 to 200 ms
+// between attempts): longer than an agent takes to finish its requests and start again.
+var restartWait = retryMW{Attempts: 70, InitialInterval: "100ms"}
+
+// addRestartWait makes requests wait while the agent restarts: its edge proxy and panel relay
+// listen on this node's loopback, and an upgrade closes both for a moment. Traefik retries only
+// while nothing of the request was sent, so writes are safe, and a refused loopback connection
+// costs nothing. Backends elsewhere never get it: each attempt could take a whole dial timeout.
+// It is the last middleware, so the others see one response.
+func addRestartWait(d doc, opt Options) {
+	for name, r := range d.HTTP.Routers {
+		if r.Service == EdgeService || r.Service == panelService && opt.PanelRelay {
+			r.Middlewares = append(slices.Clone(r.Middlewares), restartMiddleware)
+			d.HTTP.Routers[name] = r
+		}
+	}
+}
 
 // pageRouter answers with a platform page the panel serves under errorpage.Prefix.
 func pageRouter(d doc, opt Options, k errorpage.Kind, rule string, priority int) router {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -49,6 +50,13 @@ func (f *fakeTailscale) Run(_ context.Context, name string, args []string, _ []s
 		return []byte("pong from ing (100.64.0.1) via DERP(berth) in 2ms\ndirect connection not established\n"), errors.New("exit status 1")
 	}
 	return nil, errors.New("unexpected tailscale call")
+}
+
+// noTailscale is a host without the CLI: a developer's own tailscale is never run.
+type noTailscale struct{}
+
+func (noTailscale) Run(context.Context, string, []string, []string) ([]byte, error) {
+	return nil, exec.ErrNotFound
 }
 
 type switchingRuntime struct {
@@ -327,4 +335,89 @@ func TestMeshRuntimeExecRoutesSandboxToJobsAndServiceToCur(t *testing.T) {
 	if jobsHits.Load() != 1 || curHits.Load() != 1 {
 		t.Fatalf("service Exec routed wrong: jobsHits=%d curHits=%d", jobsHits.Load(), curHits.Load())
 	}
+}
+
+// Hello reads the Tailscale version once; heartbeats and later Hellos reuse what the mesh loop
+// read. A node that has Tailscale but did not join reports it too.
+func TestTailscaleVersionReuse(t *testing.T) {
+	ctx := context.Background()
+	ts := &versionExec{version: "1.104.7-t0a1b2c3d4-g5e6f7a8b9"}
+	m := &meshNode{joiner: &mesh.Joiner{Exec: ts}}
+	for range 3 {
+		if v := m.tailscaleVersion(ctx); v != "1.104.7" {
+			t.Fatalf("version %q", v)
+		}
+	}
+	if ts.calls != 1 {
+		t.Fatalf("status ran %d times for Hello, want 1", ts.calls)
+	}
+	ts.version = "1.106.1-t0a1b2c3d4"
+	if err := m.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if v := m.joiner.Version(); v != "1.106.1" || ts.calls != 2 {
+		t.Fatalf("after an upgrade: %q after %d calls", v, ts.calls)
+	}
+	none := &meshNode{joiner: &mesh.Joiner{Exec: noTailscale{}}}
+	if v := none.tailscaleVersion(ctx); v != "" {
+		t.Fatalf("no tailscale: %q", v)
+	}
+	if err := none.refresh(ctx); err != nil {
+		t.Fatalf("a node outside the mesh without tailscale: %v", err)
+	}
+}
+
+type versionExec struct {
+	version string
+	calls   int
+}
+
+func (v *versionExec) Run(context.Context, string, []string, []string) ([]byte, error) {
+	v.calls++
+	return []byte(`{"Version":"` + v.version + `","BackendState":"NeedsLogin","Self":{}}`), nil
+}
+
+// The custom Headscale name also reaches the runtime a later mesh join puts in place.
+func TestMeshRuntimeKeepsTheHeadscaleName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping"):
+			w.Header().Set("Api-Version", "1.47")
+		case strings.HasSuffix(r.URL.Path, "/version"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ApiVersion": "1.47", "Version": "29.0.0"})
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			_ = json.NewEncoder(w).Encode([]container.Summary{{ID: "c1", Names: []string{"/hs"}, Image: "headscale/headscale:0.29.7"}})
+		case strings.HasSuffix(r.URL.Path, "/containers/c1/stats"):
+			_, _ = w.Write([]byte(`{"memory_stats":{"usage":31457280}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	m, err := newMeshRuntime(ctx, docker.Options{
+		Engine:    engine.Config{Kind: engine.Docker, Socket: "tcp://" + srv.Listener.Addr().String()},
+		BackendIP: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	want := func(step string, has bool) {
+		t.Helper()
+		sys, err := m.SystemMemory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sys.HasHeadscale != has || (has && sys.Headscale != 30<<20) {
+			t.Fatalf("%s: %+v", step, sys)
+		}
+	}
+	want("name not known", false)
+	m.SetHeadscaleContainer("hs")
+	want("named", true)
+	if err := m.SetBackendIP(ctx, "100.64.0.7"); err != nil {
+		t.Fatal(err)
+	}
+	want("after a mesh join", true)
 }

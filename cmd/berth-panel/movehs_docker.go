@@ -7,21 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
-	"slices"
-	"sort"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/mount"
-	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/headscale"
 	"github.com/evumi/berth/internal/panel/panelmove"
 )
 
 // headscaleMoveLabel, on the container a move-in created, names the move.
-const headscaleMoveLabel = "berth.panel-move"
+const headscaleMoveLabel = core.HeadscaleMoveLabel
 
 var errNoHeadscale = errors.New("no such container")
 
@@ -67,65 +64,6 @@ func (mobyHeadscale) client() (*client.Client, error) {
 	return cli, nil
 }
 
-// headscaleSpecOf reads how a container runs, and why a move could not run the same one
-// elsewhere. Only what it can reproduce is accepted: host paths, published ports, tmpfs.
-func headscaleSpecOf(c container.InspectResponse) (panelmove.HeadscaleSpec, []string) {
-	var spec panelmove.HeadscaleSpec
-	if c.Config == nil || c.HostConfig == nil {
-		return spec, []string{"Docker did not report how the container is configured"}
-	}
-	var no []string
-	cfg, host := c.Config, c.HostConfig
-	spec = panelmove.HeadscaleSpec{Image: cfg.Image, ImageID: c.Image, Entrypoint: cfg.Entrypoint, Cmd: cfg.Cmd, Env: cfg.Env, User: cfg.User, WorkingDir: cfg.WorkingDir,
-		Tmpfs: host.Tmpfs, ReadOnly: host.ReadonlyRootfs, Restart: string(host.RestartPolicy.Name), RestartMax: host.RestartPolicy.MaximumRetryCount,
-		CapAdd: host.CapAdd, CapDrop: host.CapDrop}
-	if spec.ImageID == "" {
-		no = append(no, "Docker did not report the container's image")
-	}
-	switch mode := string(host.NetworkMode); mode {
-	case "", "default", "bridge":
-		spec.Network = "bridge"
-	case "host":
-		spec.Network = "host"
-	default:
-		no = append(no, "it is attached to the Docker network "+mode)
-	}
-	if host.Privileged {
-		no = append(no, "it runs privileged")
-	}
-	if len(host.VolumesFrom) > 0 {
-		no = append(no, "it takes volumes from another container")
-	}
-	for _, m := range c.Mounts {
-		switch m.Type {
-		case mount.TypeBind:
-			spec.Mounts = append(spec.Mounts, panelmove.HeadscaleMount{Source: m.Source, Target: m.Destination, ReadOnly: !m.RW})
-		case mount.TypeTmpfs:
-			if _, ok := host.Tmpfs[m.Destination]; !ok {
-				no = append(no, "its tmpfs mount at "+m.Destination+" is not a plain --tmpfs")
-			}
-		case mount.TypeVolume:
-			no = append(no, "its data at "+m.Destination+" is in a Docker volume ("+m.Name+"), not a host directory")
-		default:
-			no = append(no, fmt.Sprintf("its mount at %s is of type %s", m.Destination, m.Type))
-		}
-	}
-	sort.Slice(spec.Mounts, func(i, j int) bool { return spec.Mounts[i].Target < spec.Mounts[j].Target })
-	for port, binds := range host.PortBindings {
-		for _, b := range binds {
-			p := panelmove.HeadscalePort{HostPort: b.HostPort, Container: port.String()}
-			if b.HostIP.IsValid() {
-				p.HostIP = b.HostIP.String()
-			}
-			spec.Ports = append(spec.Ports, p)
-		}
-	}
-	sort.Slice(spec.Ports, func(i, j int) bool {
-		return spec.Ports[i].Container+spec.Ports[i].HostPort < spec.Ports[j].Container+spec.Ports[j].HostPort
-	})
-	return spec, no
-}
-
 func (m mobyHeadscale) Inspect(ctx context.Context, name string) (*headscaleContainer, error) {
 	cli, err := m.client()
 	if err != nil {
@@ -141,7 +79,7 @@ func (m mobyHeadscale) Inspect(ctx context.Context, name string) (*headscaleCont
 	}
 	c := ins.Container
 	out := &headscaleContainer{Running: c.State != nil && c.State.Running}
-	out.Spec, out.Unsupported = headscaleSpecOf(c)
+	out.Spec, out.Unsupported = headscale.SpecOf(c)
 	if c.Config != nil {
 		out.MoveID = c.Config.Labels[headscaleMoveLabel]
 	}
@@ -234,40 +172,9 @@ func (m mobyHeadscale) LoadImage(ctx context.Context, r io.Reader) error {
 	return err
 }
 
-// headscaleCreateOptions is the container a spec asks for.
+// headscaleCreateOptions is the container a move creates from a spec.
 func headscaleCreateOptions(name string, spec panelmove.HeadscaleSpec, moveID string) (client.ContainerCreateOptions, error) {
-	cfg := &container.Config{Image: spec.ImageID, Entrypoint: spec.Entrypoint, Cmd: spec.Cmd, Env: spec.Env, User: spec.User, WorkingDir: spec.WorkingDir,
-		Labels: map[string]string{headscaleMoveLabel: moveID}, ExposedPorts: network.PortSet{}}
-	host := &container.HostConfig{ReadonlyRootfs: spec.ReadOnly, Tmpfs: spec.Tmpfs, CapAdd: spec.CapAdd, CapDrop: spec.CapDrop,
-		NetworkMode: container.NetworkMode(spec.Network), PortBindings: network.PortMap{},
-		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyMode(spec.Restart)}}
-	if host.RestartPolicy.Name == container.RestartPolicyOnFailure {
-		host.RestartPolicy.MaximumRetryCount = spec.RestartMax
-	}
-	for _, m := range spec.Mounts {
-		bind := m.Source + ":" + m.Target
-		if m.ReadOnly {
-			bind += ":ro"
-		}
-		if !slices.Contains(host.Binds, bind) {
-			host.Binds = append(host.Binds, bind)
-		}
-	}
-	for _, p := range spec.Ports {
-		port, err := network.ParsePort(p.Container)
-		if err != nil {
-			return client.ContainerCreateOptions{}, fmt.Errorf("port %q: %w", p.Container, err)
-		}
-		b := network.PortBinding{HostPort: p.HostPort}
-		if p.HostIP != "" {
-			if b.HostIP, err = netip.ParseAddr(p.HostIP); err != nil {
-				return client.ContainerCreateOptions{}, fmt.Errorf("port %q: %w", p.Container, err)
-			}
-		}
-		cfg.ExposedPorts[port] = struct{}{}
-		host.PortBindings[port] = append(host.PortBindings[port], b)
-	}
-	return client.ContainerCreateOptions{Name: name, Config: cfg, HostConfig: host}, nil
+	return headscale.CreateOptions(name, spec, map[string]string{headscaleMoveLabel: moveID})
 }
 
 func (m mobyHeadscale) Create(ctx context.Context, name string, spec panelmove.HeadscaleSpec, moveID string) error {

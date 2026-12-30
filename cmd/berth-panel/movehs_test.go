@@ -19,6 +19,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/headscale"
 	"github.com/evumi/berth/internal/panel/panelmove"
 )
 
@@ -425,7 +426,7 @@ func TestHeadscaleSpecRoundTrip(t *testing.T) {
 			{Type: mount.TypeTmpfs, Destination: "/var/run/headscale"},
 		},
 	}
-	spec, no := headscaleSpecOf(ins)
+	spec, no := headscale.SpecOf(ins)
 	if len(no) != 0 {
 		t.Fatalf("the guide's container is not supported: %v", no)
 	}
@@ -469,7 +470,7 @@ func TestHeadscaleSpecRoundTrip(t *testing.T) {
 		c.HostConfig = &hc
 		c.Mounts = slices.Clone(ins.Mounts)
 		change(&c)
-		if _, no := headscaleSpecOf(c); len(no) == 0 {
+		if _, no := headscale.SpecOf(c); len(no) == 0 {
 			t.Errorf("%s: accepted", name)
 		}
 	}

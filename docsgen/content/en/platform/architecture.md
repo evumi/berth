@@ -46,7 +46,7 @@ Solid lines are visitor requests and dashed lines are management. The two paths 
 | `berth-panel` | Control server | The console and the API. Decides which server runs what, gets certificates and sends alerts |
 | Panel database | Control server | Stores projects, settings and encrypted variables. SQLite by default, or PostgreSQL |
 | Image registry | Control server | Stores built images so every server can fetch them |
-| Headscale | Control server | Joins your servers into one encrypted private network |
+| Headscale | Control server | Joins your servers into one [encrypted private network](/docs/platform/mesh) |
 | Traefik | Ingress servers | Receives HTTPS and finds the service for the domain |
 | Berth Edge | Ingress servers | Caching, sign-in protection, firewall and traffic statistics. Also serves static sites directly |
 | `berth-agent` | Every server | Takes instructions from the panel, starts and stops containers, sends back logs and metrics |

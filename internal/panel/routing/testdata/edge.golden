@@ -68,6 +68,7 @@ http:
       middlewares:
         - berth-robots-nx
         - berth-compress
+        - berth-restart-wait
       service: berth-edge
       tls: {}
     dom-dom_shop:
@@ -76,6 +77,7 @@ http:
       rule: Host(`shop.example.org`)
       middlewares:
         - berth-compress
+        - berth-restart-wait
       service: berth-edge
       tls: {}
     wake-dom_pr2:
@@ -85,6 +87,7 @@ http:
       middlewares:
         - berth-robots-nx
         - berth-compress
+        - berth-restart-wait
       service: berth-edge
       tls: {}
   middlewares:
@@ -147,6 +150,10 @@ http:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-restart-wait:
+      retry:
+        attempts: 70
+        initialInterval: 100ms
     berth-retry:
       retry:
         attempts: 2
@@ -156,7 +163,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-7e6aea2a63f8b5676a14823d229ff346319e6ee01d2663859d093d6cc56c40b7:
+    berth-config-13aafdc5f460bfd7c814be8fedb189c70cfa6684fa8fa61df72a64e5eadf6d6f:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

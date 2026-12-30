@@ -43,13 +43,15 @@ type nodeMemory struct {
 	AgentMB        int       `json:"agent_mb"`
 	PanelMB        int       `json:"panel_mb"`
 	OtherMB        int       `json:"other_mb"`
+	// HeadscaleMB is null when the node runs no Headscale or its agent cannot tell.
+	HeadscaleMB *int `json:"headscale_mb"`
 }
 
 func toNodeMemory(p store.NodeMetricPoint) nodeMemory {
 	return nodeMemory{
 		At: p.At, Detailed: p.Detailed, TotalMB: p.TotalMB, UsedMB: p.UsedMB, WorkloadsMB: p.WorkloadsMB,
 		BuildkitMB: p.BuildkitMB, IngressMB: p.IngressMB, ProxiesMB: p.ProxiesMB, RegistryMB: p.RegistryMB,
-		AgentMB: p.AgentMB, PanelMB: p.PanelMB,
+		AgentMB: p.AgentMB, PanelMB: p.PanelMB, HeadscaleMB: p.HeadscaleMB,
 		// other berth.system containers are too small to chart on their own
 		OtherMB: p.OtherMB() + p.SystemOtherMB,
 	}
@@ -317,6 +319,12 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 		out := make([]nodeMemory, 0, len(rollups))
 		for _, p := range rollups {
 			berthOwned := p.WorkloadsMBAvg + p.BuildkitMBAvg + p.IngressMBAvg + p.ProxiesMBAvg + p.RegistryMBAvg + p.AgentMBAvg + p.PanelMBAvg + p.SystemOtherMBAvg
+			var headscale *int
+			if p.HeadscaleMBAvg != nil {
+				mb := int(*p.HeadscaleMBAvg)
+				headscale = &mb
+				berthOwned += *p.HeadscaleMBAvg
+			}
 			unattributed := max(int64(0), p.UsedMBAvg-berthOwned)
 			out = append(out, nodeMemory{
 				At: p.At, Detailed: p.Detailed, TotalMB: int(p.TotalMB),
@@ -325,7 +333,7 @@ func (s *server) nodeMetrics(w http.ResponseWriter, r *http.Request) {
 				BuildkitMB: int(p.BuildkitMBAvg), IngressMB: int(p.IngressMBAvg),
 				ProxiesMB: int(p.ProxiesMBAvg), RegistryMB: int(p.RegistryMBAvg),
 				AgentMB: int(p.AgentMBAvg), PanelMB: int(p.PanelMBAvg),
-				OtherMB: int(unattributed + p.SystemOtherMBAvg),
+				OtherMB: int(unattributed + p.SystemOtherMBAvg), HeadscaleMB: headscale,
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"points": out, "resolution_seconds": resSec, "tier": tier})

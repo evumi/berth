@@ -1957,8 +1957,8 @@ agent). It bypasses panel redirects and preview wake pages, and is intended for 
 readiness probes.
 
 A node is `{id, name, status, ingress, worker, builder, cordoned, arch, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
-version, container_engine, engine_version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
-edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory, usage, control}` (`control`: the live control stream, `null` when the node is not connected: `{path: "mesh" | "public", remote_addr, dial_addr?, switch_error?}`; `path` is derived from the peer address of the live stream (inside the tailnet ranges → `mesh`), `remote_addr` is that address, `dial_addr` the panel address the agent dialed and `switch_error` why its last switch to the mesh address failed, both empty for older agents; docs/CONTROL-PLANE-OVER-MESH.md. `arch`: the agent's `GOARCH`, `""` for older agents; `container_engine`: the engine the agent drives, `"docker"` or `"podman"` (`"docker"` for agents that do not report one), and `engine_version` its version, `""` until the agent reports it; `public_ip`: what the agent detected: its `--public-ip`, a
+version, container_engine, engine_version, tailscale_version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
+edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory, usage, control}` (`control`: the live control stream, `null` when the node is not connected: `{path: "mesh" | "public", remote_addr, dial_addr?, switch_error?}`; `path` is derived from the peer address of the live stream (inside the tailnet ranges → `mesh`), `remote_addr` is that address, `dial_addr` the panel address the agent dialed and `switch_error` why its last switch to the mesh address failed, both empty for older agents; docs/CONTROL-PLANE-OVER-MESH.md. `arch`: the agent's `GOARCH`, `""` for older agents; `container_engine`: the engine the agent drives, `"docker"` or `"podman"` (`"docker"` for agents that do not report one), and `engine_version` its version, `""` until the agent reports it; `tailscale_version`: the node's Tailscale client (`"1.104.7"`), from Hello and heartbeats, `""` when it has none, it cannot be read or the agent is too old to report it; `public_ip`: what the agent detected: its `--public-ip`, a
 public interface address or the cloud metadata external IP, refreshed by heartbeats;
 `public_address`: the admin's override, `""` when unset; `external_*`: whether the agent enforces database external
 port allowlists, why not, and how many external ports it publishes; `edge_proxy`: an ingress
@@ -1983,14 +1983,16 @@ It is not stored: CPU and disk trends are what a client sees while polling the l
 
 `memory` is the node's newest minute of node memory, `null` when it reported none in the last
 5 minutes. Node memory is `{at, detailed, total_mb, used_mb, workloads_mb, buildkit_mb, ingress_mb,
-proxies_mb, registry_mb, agent_mb, panel_mb, other_mb}` (MB, averaged over the minute):
+proxies_mb, registry_mb, agent_mb, panel_mb, headscale_mb, other_mb}` (MB, averaged over the minute):
 `used_mb` is the host's MemTotal − MemAvailable; `workloads_mb` the service containers;
 `buildkit_mb` the buildkitd daemons; `ingress_mb` Traefik; `proxies_mb` the east-west proxies;
 `registry_mb` the panel registry; `agent_mb` and `panel_mb` the resident sets of berth-agent and
-berth-panel (`panel_mb` only on the node the panel runs on); `other_mb` is the rest of `used_mb`
-(the OS, dockerd, tailscaled, Headscale, other processes; never negative). Container values
+berth-panel (`panel_mb` only on the node the panel runs on); `headscale_mb` the mesh's Headscale
+container, `null` when the node runs none or its agent does not report it (its memory is then part
+of `other_mb`); `other_mb` is the rest of `used_mb`
+(the OS, dockerd, tailscaled, other processes; never negative). Container values
 exclude reclaimable page cache, as `docker stats` does. `detailed: false` means the agent is too
-old to report a breakdown: `total_mb` and every part but `panel_mb` are 0 and `other_mb` is
+old to report a breakdown: `total_mb` and every part but `panel_mb` are 0 (`headscale_mb` `null`) and `other_mb` is
 `used_mb − panel_mb`.
 
 `capacity_reported_at` is the time of the last Hello with reported hardware capacity;
@@ -2074,6 +2076,75 @@ fields in older manifests are accepted. Markdown is rendered as escaped text, ne
 `/updates/token` and `/updates/github-installations` are
 removed (404), and `app_installation_id` is no longer accepted in settings. Migration 0050
 clears old stored upgrade credentials. Agents fetch verified binaries from `/downloads/`.
+
+## Mesh (platform admins)
+
+The Headscale the panel talks to: how it does, and, once it is handed over to Berth, its
+upgrades, restarts, certificate and API key. Platform admins only (403 for everyone else). No
+answer ever carries a key, only its prefix. Every write answers with the status: 202 while an
+operation runs, else 200.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/platform/mesh` | → status (below) |
+| POST | `/platform/mesh/check` | no body → status. Reads everything again now, including whether Berth can take the Headscale over |
+| POST | `/platform/mesh/adopt` | no body → status. Hands the running container over to Berth without touching it; also accepts a container that was changed outside Berth (`drift`). 409 while `adoption.reasons` is not empty |
+| POST | `/platform/mesh/release` | no body → status. Hands it back; the container is not touched |
+| POST | `/platform/mesh/upgrade` | `{}` → status. Upgrades to `upgrade.target`; a failure is rolled back. 409 while `upgrade.blocked` is not empty |
+| POST | `/platform/mesh/rollback` | `{}` → status. Returns to `upgrade.previous`, kept until `upgrade.previous_until` |
+| POST | `/platform/mesh/restart` | `{}` → status |
+| PUT | `/platform/mesh/certificate` | `{mode: "files" \| "berth"}` → status. `files`: another tool renews the files; `berth`: Berth issues, installs and renews; sending it again makes Berth write the certificate again after `cert_overwritten`. 409 while `cert_berth_blocked` is set |
+| POST | `/platform/mesh/api-key/rotate` | `{}` → status. Makes a new key and keeps it in the panel's database; with `api_key.source: "environment"` this is how Berth starts keeping the key |
+| POST | `/platform/mesh/setup` | `{domain}` → status. Installs Headscale on the control node; the panel restarts once. 422 `field: domain`, 409 while `setup.blocked` is not empty |
+| POST | `/platform/mesh/setup/cancel` | no body → status. Possible until the step `restart` (409 after). `operation.cancelling` is set until what was installed is removed; then `operation` is `null` |
+
+One operation runs at a time (409 `conflict`). A 409 or 422 of these routes also carries
+`error.reason`, a `Reason` (below). Poll the status while `operation.state` is
+`running`. During a set-up's `restart` step the panel itself is away for some seconds: failed
+requests are expected then.
+
+Status (lists may be `null`):
+
+```
+{
+  mode: "disabled" | "external" | "managed",   // none configured | run by the operator | handed over to Berth
+  config_source: "flags" | "database" | "",    // where the Headscale settings come from; flags win
+  private_network: false,       // several nodes reach each other without a mesh (--backend-ip)
+  login_server: "https://mesh.example.com", container: "berth-headscale",
+  health: "ok" | "down" | "unknown", health_since, health_error,
+  version: "0.29.9",            // "" = could not be read
+  nodes_online: 3, nodes_total: 4,   // meaningless until checked_at is set
+  memory_mb: 48 | null, checked_at,
+  certificates: [{host, not_after, issuer, error, restart_needed}],   // as served; restart_needed: a newer one is on disk
+  cert_mode: "files" | "berth" | "",           // "" unless managed
+  cert_berth_blocked: Reason | null,           // why Berth cannot take the certificate over
+  api_key: {prefix, expires_at, source: "environment" | "database" | "", rotates, error},
+  adoption: {available, reasons: [Reason], checked_at} | null,   // null while managed or disabled
+  drift: Reason | null,         // changed outside Berth: operations are refused until it is adopted again
+  managed_at,
+  upgrade: {available, target, blocked: [Reason], relayed_nodes: [{id, name}], previous, previous_until},
+  operation: {                  // running or last one; null = none yet
+    id, kind: "setup" | "upgrade" | "rollback" | "restart" | "certificate",
+    state: "running" | "done" | "failed" | "rolled_back", step, from, to, error, started_at, finished_at,
+    missing_nodes: [{id, name}],               // in the mesh before, not back after
+    dns?: {name, type, value},                 // the record to add while step is "dns"
+    cancelling?: true
+  } | null,
+  issues: [{code, severity: "info" | "warning" | "critical", message, params?, nodes?: [{id, name}]}],
+  setup: {domain, public_ip, dns_managed, blocked: [Reason], tailscale_command} | null   // only while disabled
+}
+```
+
+A `Reason` is `{code, message, params?}`; `message` is English, for clients that do not know the
+code. `upgrade.relayed_nodes` lose each other while Headscale restarts; direct connections stay up.
+Issues with `nodes` are about those nodes, the others about the whole mesh.
+
+Steps, in order: `setup` preflight, dns, certificate, install, api_key, restart, join;
+`upgrade` prepare, pull, backup, trial, switch, verify, nodes, commit; `rollback` prepare,
+switch, verify, commit; `restart` restart, verify; `certificate` issue, install, restart, verify.
+
+Headscale's own data is not in the panel backup: if its machine is lost, every node has to join
+again.
 
 ## Panel domain (platform admins)
 
@@ -3269,7 +3340,7 @@ of a subject that already settled are dropped. Edits do not notify, so live and 
 update the card, while failed and reminders (when subscribed) also send a one-line reply to it. The card's message id is kept per channel and subject for 30 days (ids only); a card that
 can no longer be edited (deleted, too old) is replaced by a new one, which later states edit.
 
-Events (`events` empty = all 33): `deployment.failed`, `deployment.live`, `deployment.release_control`
+Events (`events` empty = all 41): `deployment.failed`, `deployment.live`, `deployment.release_control`
 (a production release met its release policy, see "Release controls"; the phase is one of
 awaiting approval, approved, rejected, timed out, overridden by an owner, or a push not deployed
 because of a freeze; webhook bodies carry it as `phase`: `awaiting`, `approved`, `rejected`,
@@ -3284,10 +3355,14 @@ every org with instances on the node), `backup.failed`, `database.pitr_lag`, and
 `node.disk_high`, `node.unreachable`, `node.flapping`, `service.edge_no_backend`, `uptime.down`, `service.otel_error_rate`, `service.otel_p95_latency`,
 `service.otel_dropped`, `service.error_new`, `service.error_spike`,
 `storage.member_offline`, `storage.no_quorum`, `storage.no_leader`,
-`storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`). An alert event
+`storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`,
+`mesh.control_down`, `mesh.version_conflict`, `mesh.cert_expiring`, `mesh.api_key_expiring`,
+`mesh.upgrade_failed`). An alert event
 is sent when its incident starts, when it resolves and, with `repeat_seconds`, as a reminder
 while it keeps firing; webhook bodies then also carry `state` (`firing`, `resolved`,
-`reminder`), `incident_id`, `rule_id`, `value` and `threshold`. An acknowledged incident sends no
+`reminder`), `incident_id`, `rule_id`, `value` and `threshold`. The `mesh.*` events name the nodes
+concerned in `node` (comma-separated); `mesh.cert_expiring` and `mesh.api_key_expiring` carry `days`
+(whole days left) and, once past, `phase` `expired`, and the certificate's name is `hostname`. An acknowledged incident sends no
 reminder; when new events reopen it, `firing` is sent again with the same `incident_id`
 (PagerDuty gets a new alert, `dedup_key` `<incident_id>:<n>`, because it pages nobody for a repeated
 trigger; the recovery resolves all of them).
@@ -3326,6 +3401,11 @@ Viewers read; owners change rules; members and owners manage monitors.
 | `node_disk` | `node.disk_high` | percent of the node's data disk used, 1–99 (90); platform admins' org only, never scoped | – | off |
 | `node_offline` | `node.unreachable` | – (a node's control connection to the panel is down; `value` is the seconds away); platform admins' org only, never scoped | 15–3600 (30), multiples of 15 | on |
 | `node_flapping` | `node.flapping` | unclean disconnects of a node within the window, 2–100 (3); platform admins' org only, never scoped | 600–604800 (86400) | on |
+| `mesh_control_down` | `mesh.control_down` | – (Headscale is unavailable; `value` is the seconds it has been); platform admins' org only, never scoped | 60–3600 (120) | on |
+| `mesh_version_conflict` | `mesh.version_conflict` | – (the Headscale version cannot connect the nodes' newer and older Tailscale versions with each other); platform admins' org only, never scoped | – | on |
+| `mesh_cert_expiring` | `mesh.cert_expiring` | days left on the certificate Headscale is serving, 1–60 (14); below it fires; `value` is the days left, negative once expired; one target per host; platform admins' org only, never scoped | – | on |
+| `mesh_api_key_expiring` | `mesh.api_key_expiring` | days left on the API key the panel uses for Headscale, 1–60 (14); `value` as above; platform admins' org only, never scoped | – | on |
+| `mesh_upgrade_failed` | `mesh.upgrade_failed` | – (a Headscale upgrade failed or was rolled back); platform admins' org only, never scoped | – | on |
 | `storage_member_offline` | `storage.member_offline` | – (a storage cluster member whose node is offline, or that does not answer or is not a voter) | 60–3600 (300): grace | on |
 | `storage_no_quorum` | `storage.no_quorum` | – (live members fewer than a majority; the incident's `value` is the live count, `threshold` the majority) | 60–3600 (60): grace | on |
 | `storage_no_leader` | `storage.no_leader` | – (a majority is live but no leader; not reported without a majority) | 60–3600 (120): grace | on |
@@ -3362,6 +3442,16 @@ outage is not part of this one. Incidents of `node_offline` and `edge_no_backend
 stay open for two minutes after the condition ended, so a link that comes and goes sends one
 notice pair rather than one per blip, and their resolved notice carries how long it lasted.
 
+The `mesh_*` kinds watch the Headscale the nodes join through; a panel without a mesh has nothing
+to report for them. `target_name` is `Headscale`, or the certificate's host for
+`mesh_cert_expiring`. While nothing can be said (the panel has not checked yet, an operation runs on
+Headscale, a version cannot be read) an open incident is neither resolved nor repeated.
+`mesh_control_down` stays open for two minutes after Headscale is back, like `node_offline`. On-call
+channels get `mesh_control_down`, `mesh_version_conflict` and `mesh_upgrade_failed` as critical, a
+certificate as a warning and as critical with less than 3 days left, and an API key as a warning
+and as critical once it has expired. That is the severity of the notice being sent: an incident that
+is already open sends another one only as a reminder (`repeat_seconds`).
+
 `window_seconds` is whole minutes, except for the kinds whose bounds say otherwise:
 `GET .../alerts/kinds` gives `window.step` (seconds) for those, and a value that is not a
 multiple of it is 422. `repeat_seconds` is 0 (no reminder, default) or 300–604800. A parameter
@@ -3369,7 +3459,7 @@ a kind does not have is 0 in responses and 422 when sent.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/alerts/kinds` | `{items: [{kind, event, threshold: {min, max, default, integer, unit: count\|percent\|ms} \| null, window: {min, max, default} \| null, min_requests: {min, max, default} \| null, default_enabled, scopable}]}` |
+| GET | `/orgs/{org}/alerts/kinds` | `{items: [{kind, event, threshold: {min, max, default, integer, unit: count\|percent\|ms\|days} \| null, window: {min, max, default} \| null, min_requests: {min, max, default} \| null, default_enabled, scopable}]}` |
 | GET | `/orgs/{org}/alerts/rules` | `{items: [{id, kind, event, project_id, service_id, environment_id, enabled, builtin, threshold, window_seconds, min_requests, repeat_seconds, created_at, updated_at}]}` |
 | POST | `/orgs/{org}/alerts/rules` | owner: `{kind, project_id?, service_id?, environment_id?, enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}` → 201 rule. An override needs `project_id` or `service_id`; `environment_id` needs `service_id`; unset parameters copy the org rule; the same kind and scope twice is 422 `service_id`. Scope ids of another org are 404 |
 | PATCH | `/orgs/{org}/alerts/rules/{rule}` | owner: `{enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}`; kind and scope never change |

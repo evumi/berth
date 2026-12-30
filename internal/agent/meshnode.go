@@ -79,6 +79,8 @@ type meshRuntime struct {
 	cur  *docker.Runtime
 	jobs *docker.Runtime   // jobs have no backend port; keep their journal and watchdog stable
 	old  []*docker.Runtime // kept open: in-flight calls may still use them
+
+	headscale string // SetHeadscaleContainer; a runtime made by SetBackendIP gets it too
 }
 
 func newMeshRuntime(ctx context.Context, opts docker.Options) (*meshRuntime, error) {
@@ -121,6 +123,7 @@ func (m *meshRuntime) SetBackendIP(ctx context.Context, ip string) error {
 	}
 	m.mu.Lock()
 	m.old = append(m.old, m.cur)
+	d.SetHeadscaleContainer(m.headscale)
 	m.cur, m.opts = d, opts
 	m.mu.Unlock()
 	return nil
@@ -318,6 +321,7 @@ var (
 	_ StorageMeter        = (*docker.Runtime)(nil)
 	_ SystemMemoryReader  = (*meshRuntime)(nil)
 	_ SystemMemoryReader  = (*docker.Runtime)(nil)
+	_ HeadscaleNamer      = (*docker.Runtime)(nil)
 	_ ImageWriterVerifier = (*meshRuntime)(nil)
 	_ ImageWriterVerifier = (*docker.Runtime)(nil)
 	_ SandboxRuntime         = (*meshRuntime)(nil)
@@ -371,6 +375,12 @@ func (m *meshRuntime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, err
 func (m *meshRuntime) SystemMemory(ctx context.Context) (docker.SystemMemory, error) {
 	return m.rt().SystemMemory(ctx)
 }
+func (m *meshRuntime) SetHeadscaleContainer(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.headscale = name
+	m.cur.SetHeadscaleContainer(name)
+}
 func (m *meshRuntime) RunEphemeralRunner(ctx context.Context, req *agentpb.RunEphemeralRunner, opts docker.RunnerRuntimeOpts) (*agentpb.EphemeralRunnerResult, error) {
 	return m.rt().RunEphemeralRunner(ctx, req, opts)
 }
@@ -401,6 +411,21 @@ func (m *meshNode) snapshot() (backend, meshIP string, relayed bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.backend, m.meshIP, m.relayed
+}
+
+// helloVersionBudget bounds the status read a Hello may wait for.
+const helloVersionBudget = 3 * time.Second
+
+// tailscaleVersion is the Tailscale version for Hello. Only the first one has to run
+// `tailscale status`; later the mesh loop has read it.
+func (m *meshNode) tailscaleVersion(ctx context.Context) string {
+	if v := m.joiner.Version(); v != "" || m.joiner == nil {
+		return v
+	}
+	ctx, cancel := context.WithTimeout(ctx, helloVersionBudget)
+	defer cancel()
+	_, _ = m.joiner.Status(ctx)
+	return m.joiner.Version()
 }
 
 // join runs `tailscale up`, records the result and moves the backend address to the mesh IP.
@@ -468,6 +493,8 @@ func (m *meshNode) refresh(ctx context.Context) error {
 	joined := m.joined
 	m.mu.Unlock()
 	if !joined {
+		// For the client's version only: a node without Tailscale is no error here.
+		_, _ = m.joiner.Status(ctx)
 		return nil
 	}
 	ip, err := m.joiner.MeshIP(ctx)

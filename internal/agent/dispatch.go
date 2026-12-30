@@ -83,6 +83,7 @@ type dispatcher struct {
 
 	endpoints *panelEndpoints // SetPanelEndpoints; nil: refused
 	panelMove *panelMover     // PanelMoveIn; nil: refused
+	headscale *headscaleOps   // PanelHeadscale; nil: refused
 
 	geo                   *geoplugin.Manager
 	waf                   *wafplugin.Manager
@@ -704,6 +705,16 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return &agentpb.CommandResult{Error: err.Error()}
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PanelMoveJson{PanelMoveJson: out}}
+
+	case *agentpb.PanelMessage_PanelHeadscale:
+		if d.headscale == nil {
+			return &agentpb.CommandResult{Error: "managing Headscale is not available on this node"}
+		}
+		out, err := d.headscale.handle(ctx, c.PanelHeadscale)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_HeadscaleJson{HeadscaleJson: out}}
 
 	case *agentpb.PanelMessage_RemoveOrphanVolume:
 		nc, okNC := d.rt.(NodeCleaner)

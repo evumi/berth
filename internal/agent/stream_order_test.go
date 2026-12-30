@@ -29,7 +29,7 @@ func TestResultFollowsTheOutputOfItsCommand(t *testing.T) {
 		defer close(done)
 		_ = Run(ctx, Config{PanelAddr: addr, DataDir: dir, Version: "test", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 			HeartbeatInterval: 20 * time.Millisecond, ReconnectMin: 20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond},
-			Deps{Runtime: rt, Builder: fakeBuilder{}})
+			Deps{Runtime: rt, Builder: fakeBuilder{}, MeshExec: noTailscale{}})
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 	s := <-p.sessions

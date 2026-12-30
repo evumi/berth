@@ -69,7 +69,7 @@ func TestEdgeListensOnceLoopbackIsThere(t *testing.T) {
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 			HeartbeatInterval: 20 * time.Millisecond,
 			ReconnectMin:      20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond,
-		}, Deps{Runtime: &fakeRuntime{}, Builder: fakeBuilder{}, EdgeListen: lo.listen,
+		}, Deps{Runtime: &fakeRuntime{}, Builder: fakeBuilder{}, MeshExec: noTailscale{}, EdgeListen: lo.listen,
 			EdgeListenRetry: edgeListenRetry{min: 10 * time.Millisecond, max: 20 * time.Millisecond}})
 	}()
 	defer func() {

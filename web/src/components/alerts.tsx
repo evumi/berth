@@ -116,6 +116,16 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.node_offline(fmtSpan(t, i.value * 1000))
     case 'node_flapping':
       return v.node_flapping(i.value, i.threshold)
+    case 'mesh_control_down':
+      return v.mesh_control_down(fmtSpan(t, i.value * 1000))
+    case 'mesh_version_conflict':
+      return v.mesh_version_conflict
+    case 'mesh_cert_expiring':
+    case 'mesh_api_key_expiring':
+      // Whole days, rounded down like the notices.
+      return i.value < 0 ? v.mesh_expired : v.mesh_days_left(Math.floor(i.value), i.threshold)
+    case 'mesh_upgrade_failed':
+      return v.mesh_upgrade_failed
     case 'edge_no_backend': {
       // Which ingress it was is the first thing to know: it names the link.
       const nodes = (i.detail?.ingress_nodes ?? []).map((n) => n.name || n.id).join(', ')
@@ -430,7 +440,9 @@ function RuleDialog({ org, info, rule, catalog, onClose }: { org: string; info: 
       ? t.alerts.dialog.percentUnit
       : info.threshold?.unit === 'ms'
         ? t.alerts.dialog.msUnit
-        : t.alerts.dialog.countUnit
+        : info.threshold?.unit === 'days'
+          ? t.alerts.dialog.daysUnit
+          : t.alerts.dialog.countUnit
   const wm = info.window ? windowMinutes(info.window) : null
   const secondsWindow = !!info.window && windowScale(info.window) === 1
   const repeatChoices: number[] = [...REPEAT_OPTIONS]

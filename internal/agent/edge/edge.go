@@ -790,16 +790,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	protocols.SetUnencryptedHTTP2(true)
 	hs := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, Protocols: &protocols}
 	go s.healthLoop(ctx)
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		<-ctx.Done()
-		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := hs.Shutdown(sc); err != nil {
-			_ = hs.Close()
-		}
-	}()
 	// The counters are saved while serving too: a crash or a kill loses a minute of them, not
 	// everything since the agent started.
 	go func() {
@@ -816,15 +806,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		}
 	}()
 	s.running.Store(true)
-	err := hs.Serve(ln)
+	err := handover.Serve(ctx, hs, ln)
 	cancel()
-	<-stopped
 	// After the last request: what a restart would lose goes to the cache directory.
 	s.rum.close()
 	s.cache.close()
 	s.staticPool.close()
 	s.saveAnalytics()
-	if errors.Is(err, http.ErrServerClosed) {
+	if err == nil {
 		s.setStopped("edge proxy stopped")
 		return nil
 	}

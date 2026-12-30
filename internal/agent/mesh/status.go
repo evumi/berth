@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -46,6 +47,7 @@ func (p Peer) HasTag(tag string) bool {
 
 // Status is the part of `tailscale status --json` (ipnstate.Status) the agent reads.
 type Status struct {
+	Version      string          `json:"Version"`      // tailscaled's: "1.104.7-t0a1b2c3d4-g5e6f7a8b9"
 	BackendState string          `json:"BackendState"` // Running when logged in and up
 	Health       []string        `json:"Health"`       // tailscaled's own warnings (DERP, DNS, ...)
 	Self         Peer            `json:"Self"`
@@ -62,6 +64,9 @@ const (
 func (j *Joiner) Status(ctx context.Context) (*Status, error) {
 	out, err := j.exec().Run(ctx, j.bin(), []string{"status", "--json"}, nil)
 	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			j.setVersion("") // uninstalled; while tailscaled only restarts, the last version stands
+		}
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 300 {
 			msg = msg[:300]
@@ -72,7 +77,28 @@ func (j *Joiner) Status(ctx context.Context) (*Status, error) {
 	if err := json.Unmarshal(out, &st); err != nil {
 		return nil, fmt.Errorf("tailscale status: %w", err)
 	}
+	j.setVersion(clientVersion(st.Version))
 	return &st, nil
+}
+
+func (j *Joiner) setVersion(v string) { j.version.Store(&v) }
+
+// Version is the Tailscale version of the last status read ("1.104.7"). It runs nothing; ""
+// means no status answered yet, or Tailscale is not installed.
+func (j *Joiner) Version() string {
+	if j == nil {
+		return ""
+	}
+	if v := j.version.Load(); v != nil {
+		return *v
+	}
+	return ""
+}
+
+// clientVersion cuts the commit suffixes: "1.104.7-t0a1b2c3d4-g5e6f7a8b9" is "1.104.7".
+func clientVersion(v string) string {
+	v, _, _ = strings.Cut(strings.TrimSpace(v), "-t")
+	return v
 }
 
 // MeshIP returns this node's tailnet IPv4 when tailscaled is up.

@@ -20,6 +20,11 @@ export const ALERT_KINDS = [
   'node_disk',
   'node_offline',
   'node_flapping',
+  'mesh_control_down',
+  'mesh_version_conflict',
+  'mesh_cert_expiring',
+  'mesh_api_key_expiring',
+  'mesh_upgrade_failed',
   'storage_member_offline',
   'storage_no_quorum',
   'storage_no_leader',
@@ -40,7 +45,7 @@ export interface Bounds {
 export interface AlertKindInfo {
   kind: string
   event: string
-  threshold: (Bounds & { integer: boolean; unit: 'count' | 'percent' | 'ms' }) | null
+  threshold: (Bounds & { integer: boolean; unit: 'count' | 'percent' | 'ms' | 'days' }) | null
   window: (Bounds & { integer?: boolean }) | null
   min_requests: Bounds | null
   default_enabled: boolean

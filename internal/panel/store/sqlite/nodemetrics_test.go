@@ -63,3 +63,27 @@ func TestNodeMetricOtherClamped(t *testing.T) {
 		t.Fatalf("other %d", o)
 	}
 }
+
+func TestNodeMetricsHeadscaleRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	sys := db.System()
+	now := time.Now().UTC().Truncate(time.Minute)
+	must(t, sys.UpsertNode(ctx, &core.Node{ID: "n1", Name: "n1", CreatedAt: now}))
+	mb := 40
+	must(t, sys.PutNodeMetrics(ctx, []store.NodeMetricPoint{
+		{NodeID: "n1", At: now.Add(-2 * time.Minute), Detailed: true, UsedMB: 1000},
+		{NodeID: "n1", At: now.Add(-time.Minute), Detailed: true, UsedMB: 1000, HeadscaleMB: &mb},
+	}))
+	got, err := sys.NodeMetrics(ctx, "n1", now.Add(-time.Hour))
+	must(t, err)
+	if len(got) != 2 || got[0].HeadscaleMB != nil || got[0].OtherMB() != 1000 ||
+		got[1].HeadscaleMB == nil || *got[1].HeadscaleMB != 40 || got[1].OtherMB() != 960 {
+		t.Fatalf("got %+v", got)
+	}
+	latest, err := sys.LatestNodeMetrics(ctx, now.Add(-time.Hour))
+	must(t, err)
+	if p := latest["n1"]; p.HeadscaleMB == nil || *p.HeadscaleMB != 40 {
+		t.Fatalf("latest %+v", p)
+	}
+}

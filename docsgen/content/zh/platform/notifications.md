@@ -205,6 +205,11 @@ export function verify(rawBody, headers, secret) {
 | 服务器 | `node.offline` | 服务器离线 |
 | 服务器 | `node.unreachable` | 服务器连不上 |
 | 服务器 | `node.flapping` | 服务器反复掉线 |
+| 服务器 | `mesh.control_down` | 组网控制面不可用 |
+| 服务器 | `mesh.version_conflict` | 组网版本冲突 |
+| 服务器 | `mesh.cert_expiring` | 组网证书快过期 |
+| 服务器 | `mesh.api_key_expiring` | 组网 API 密钥快过期 |
+| 服务器 | `mesh.upgrade_failed` | 组网升级失败 |
 | 服务器 | `node.disk_high` | 磁盘快满 |
 | 服务器 | `service.edge_no_backend` | 入口连不上你的程序 |
 | 证书和备份 | `certificate.expiring` | 证书快过期 |

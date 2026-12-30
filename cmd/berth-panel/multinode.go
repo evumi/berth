@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/install"
 	"github.com/evumi/berth/internal/panel/mesh"
+	"github.com/evumi/berth/internal/panel/meshadmin"
 	"github.com/evumi/berth/internal/panel/registry"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/secrets"
@@ -90,7 +91,7 @@ func portOf(addr string) int {
 	return n
 }
 
-func (m *multiNodeFlags) setup(c config, db *sqlite.DB, srv *agentsrv.Server, box *secrets.Box, log *slog.Logger) (*multiNode, error) {
+func (m *multiNodeFlags) setup(c config, db *sqlite.DB, srv *agentsrv.Server, box *secrets.Box, admin func() *meshadmin.Manager, log *slog.Logger) (*multiNode, error) {
 	out := &multiNode{log: log.With("component", "multinode"), docker: func() (*client.Client, error) { return client.New(client.FromEnv) }}
 	if m.headscaleURL != "" {
 		login := m.loginServer
@@ -113,7 +114,8 @@ func (m *multiNodeFlags) setup(c config, db *sqlite.DB, srv *agentsrv.Server, bo
 			}
 		}
 		mgr, err := mesh.New(mesh.Config{
-			HeadscaleURL: m.headscaleURL, APIKey: os.Getenv("BERTH_HEADSCALE_API_KEY"), LoginServer: login,
+			HeadscaleURL: m.headscaleURL, APIKey: c.mesh.APIKey, LoginServer: login, HTTPClient: c.mesh.HTTPClient(),
+			Paused:         func() bool { return admin().Busy() },
 			PublishedPorts: m.publishedPorts, ControlPorts: control, IngressControlPorts: ingressOnly,
 			// panel relay (routing): ingress nodes must reach the standby panel origins.
 			StandbyPanels: func(ctx context.Context) ([]string, error) { return routing.StoredPanelBackends(ctx, db.System()) },
@@ -151,7 +153,7 @@ func (m *multiNodeFlags) setup(c config, db *sqlite.DB, srv *agentsrv.Server, bo
 	h, err := install.New(install.Config{
 		PanelURL: panelURL, BinDir: m.agentBinaries, Mesh: out.mesh != nil,
 		RegistryAddr: func() string { return out.registry.Addr() },
-		InsecureHTTP: m.insecureHTTP,
+		InsecureHTTP: m.insecureHTTP, HeadscaleVersion: func() string { return admin().Version() },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("installer: %w", err)

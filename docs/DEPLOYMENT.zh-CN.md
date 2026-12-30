@@ -582,6 +582,10 @@ BERTH_AGENT_EXTRA_ARGS=--backend-ip 10.10.0.10
 
 ### 8.2 Headscale 模式：职责与前置条件
 
+**只有一个节点的平台可以直接在页面启用**：节点 → 组网 →「启用组网」。Berth 会在控制节点安装 Headscale、签发并续期证书、创建并轮换 API 密钥；你只需准备 DNS 记录、防火墙规则（UDP 3478 和 41641）和 Tailscale 客户端。面板不再需要 `BERTH_HEADSCALE_*`；`panel.env` 里的设置始终优先于页面上的设置。这样启用时跳过 §8.3，以及 §8.4 里的 API 密钥和环境变量部分。分步指南在面板文档的 `/docs/platform/mesh`。
+
+本节其余内容用于自己安装 Headscale。装好后也可以再交给 Berth 管理（§8.4）。
+
 Berth 自动负责节点注册、发放 Headscale 预授权和管理 ACL；**Headscale 服务、TLS、Tailscale 客户端和主机防火墙由部署者准备**。不要把一个正在服务其他团队的 Headscale 直接交给 Berth 覆写 ACL，使用专用实例。
 
 仓库 Docker 集成测试固定 Headscale `0.29.9`，镜像 digest 见 [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go)。下面沿用该版本的配置结构；升级 Headscale 要对照对应版本配置和 API 重新验证，不盲目拉 `latest`。
@@ -675,7 +679,7 @@ curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:808
 
 容器名、`/etc/berth/headscale` 与 `/var/lib/berth/headscale` 这两个宿主机目录的挂载方式，也是「迁移面板到其他节点」把 Headscale 一并迁走的前提（见 [RECOVERY.md](RECOVERY.md) 的「Headscale 随面板迁移」）：数据放在 Docker 卷里、接自定义网络或以 systemd 服务运行的 Headscale 不能自动随迁。容器改了名字时在 panel 上设置 `BERTH_HEADSCALE_CONTAINER`。证书续期任务和防火墙规则不随迁，换机后要在新机上重新配置。
 
-配置独立的证书续期任务：成功续期后把 `/etc/letsencrypt/live/berth-mesh/fullchain.pem`、`privkey.pem` 更新到上述受限路径，再重启 `berth-headscale` 加载新证书；安排维护窗口并复查 `/health`。保留 Certbot 原凭据文件，并验证续期定时器与 `certbot renew --dry-run`。不要只复制一次证书然后遗漏续期。它不受 Berth 的平台证书自动续期管理。
+配置独立的证书续期任务：成功续期后把 `/etc/letsencrypt/live/berth-mesh/fullchain.pem`、`privkey.pem` 更新到上述受限路径，再重启 `berth-headscale` 加载新证书；安排维护窗口并复查 `/health`。保留 Certbot 原凭据文件，并验证续期定时器与 `certbot renew --dry-run`。不要只复制一次证书然后遗漏续期。除非把证书交给 Berth（§8.4），Berth 不会续期它，只在到期前 14 天告警。
 
 ### 8.4 连接 panel 与 Headscale
 
@@ -696,7 +700,11 @@ sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1
 
 控制节点的 Headscale 达到 0.29.8 后，可以解除锁定（`sudo apt-mark unhold tailscale`），每次只升级一台，确认它与其他节点互通后再升下一台。弹性节点和黄金镜像会安装并锁定同一版本。镜像里已带 Tailscale 的节点会沿用镜像中的版本，因此用旧脚本制作的黄金镜像需要重新制作。
 
-从较早的 0.29 版本升级 Headscale 时，先备份 `/etc/berth/headscale` 和 `/var/lib/berth/headscale`，再用上面的镜像和相同挂载重建容器；停机期间不要重启节点。Berth 不支持 Headscale 0.30，它会对数据库做不可逆的修改。
+节点安装脚本会在改动机器之前检查这一点。面板已知 Headscale 低于 0.29.8 时，脚本拒绝 Tailscale 1.106 或更高版本的机器加入，并给出上面的降级命令；0.29.8 或更高时不提示；面板不知道版本时只给出警告。
+
+**把 Headscale 交给 Berth 管理**：在节点页点「交给 Berth 管理」，之后就能在页面上升级、重启和回滚。这一步不改动机器：容器不重启，节点不重新加入，点「交还」即可撤销。升级时先备份数据，再用副本试运行新版本，约 10 秒完成切换；节点没有恢复时会自动换回旧版本。「证书设置」和「由 Berth 保存 API 密钥」可以把这两项也交给 Berth，之后请停掉自己的续期任务。启动方式与 §8.3 不同的容器可能不能接管，页面会说明原因。
+
+继续自己管理时，从较早的 0.29 版本升级 Headscale，先备份 `/etc/berth/headscale` 和 `/var/lib/berth/headscale`，再用上面的镜像和相同挂载重建容器；停机期间不要重启节点。Berth 不支持 Headscale 0.30，它会对数据库做不可逆的修改。
 
 在控制节点生成 Headscale API Key，把 stdout 重定向到 root-only 文件，避免显示出来：
 
@@ -704,7 +712,7 @@ sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1
 sudo sh -c 'umask 077; docker exec berth-headscale headscale apikeys create --expiration 2160h > /etc/berth/headscale-api-key'
 ```
 
-用安全编辑方式把该值保存到 `/etc/berth/panel.env` 的 `BERTH_HEADSCALE_API_KEY`。到期前轮换。保留已有设置，添加以下环境项：
+用安全编辑方式把该值保存到 `/etc/berth/panel.env` 的 `BERTH_HEADSCALE_API_KEY`。到期前轮换（或按上文交给 Berth 保存）。保留已有设置，添加以下环境项：
 
 ```ini
 BERTH_HEADSCALE_URL=https://mesh.example.com:8085
@@ -851,6 +859,7 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
   - **区域 KV 和队列：** 先升级所有 agent，再把项目切到 `regional`。旧 agent 仍收到 home 单元，行为和 `single` 一样。
   - **WAF：** 发布包现在带 `berth-waf` 插件，`install.sh`（和面板自更新）按 `SHA256SUMS` 校验并装到 `<data-dir>/plugins/bundled/<version>/`。没有任何插件的节点显示 `rules_only`，仍执行自定义规则和限流。
   - **带 ufw 的 Docker 节点：** 升级后的 agent 自己装上 `ACCEPT` 规则，不需要改 ufw。
+- 带 Headscale 管理功能的版本：不需要任何操作。现有 Headscale 保持原样运行，在你交给 Berth（§8.4）之前仍由你管理；面板会开始显示它的状态并发送告警。交给 Berth 之前，先升级控制节点的 agent。
 - 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
 - 带 Traefik v3.8.3 的版本：agent 升级后会自己替换本节点的 `berth-traefik`，不需要手动操作。它会先下载镜像，所以每个入口节点要能访问 Docker Hub。替换时该节点的 80/443 会中断几秒；只有一个入口节点时，请选空闲时段升级。新容器起不来时，agent 会退回原来的镜像，并记录日志 `traefik upgrade: could not replace container`。下载失败时旧 Traefik 继续服务，agent 会自动重试。用 `sudo docker ps --filter name=berth-traefik` 检查（Podman 节点用 `podman`）。你自己运行的 Traefik（`--no-traefik`）不会被改动。
 - 可选 WAF/MoeJS 使用匹配版本的独立签名资产；普通业务服务不需要添加插件依赖。
@@ -872,7 +881,7 @@ sudo systemctl start berth-panel
 
 ### 卸载
 
-按 [UNINSTALL](UNINSTALL.zh-CN.md) 操作：先在面板中移除每个节点（排空、下线、删除），再用 [scripts/uninstall.sh](../scripts/uninstall.sh) 卸载 worker 与 ingress 节点，最后卸载控制节点。脚本不加 `--yes` 时只演练；`--keep-data`（默认）保留数据目录、配置和卷以便重装，`--purge` 一并删除。执行前先备份（[RECOVERY](RECOVERY.md)）。DNS 记录和服务商 Token 需在服务商处手工删除。
+按 [UNINSTALL](UNINSTALL.zh-CN.md) 操作：先在面板中移除每个节点（排空、下线、删除），再用 [scripts/uninstall.sh](../scripts/uninstall.sh) 卸载 worker 与 ingress 节点，最后卸载控制节点。脚本不加 `--yes` 时只演练；`--keep-data`（默认）保留数据目录、配置和卷以便重装，`--purge` 一并删除。在控制节点上，`--purge` 还会删除 Headscale 容器、升级后保留的旧版本（`berth-headscale-prev`）及其数据、配置和备份（`/var/lib/berth/headscale-backups`）：仍在 mesh 中的节点会永久失去组网控制面，脚本在演练时也会给出警告。无法识别的 Headscale 容器会连同数据一起保留。执行前先备份（[RECOVERY](RECOVERY.md)）。DNS 记录和服务商 Token 需在服务商处手工删除。
 
 ## 12. 排错表
 

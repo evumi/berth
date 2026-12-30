@@ -30,6 +30,8 @@ type nodeAgg struct {
 	total, usedDetailed int64
 	detailed            int64
 	b                   [7]int64 // workloads, buildkit, ingress, proxies, registry, agent, system other
+	headscale           int64
+	hasHeadscale        bool // some heartbeat reported it
 }
 
 func (m *metricsAgg) addNode(nodeID string, at time.Time, hb *agentpb.Heartbeat) {
@@ -56,6 +58,10 @@ func (m *metricsAgg) addNode(nodeID string, at time.Time, hb *agentpb.Heartbeat)
 			mb.GetRegistryMb(), mb.GetAgentMb(), mb.GetSystemOtherMb()} {
 			a.b[i] += int64(v)
 		}
+		if mb.HeadscaleMb != nil {
+			a.headscale += int64(mb.GetHeadscaleMb())
+			a.hasHeadscale = true
+		}
 	}
 }
 
@@ -80,6 +86,10 @@ func (m *metricsAgg) flushNodes(ctx context.Context, now time.Time, ready map[no
 			p.TotalMB, p.UsedMB = int(a.total/d), int(a.usedDetailed/d)
 			p.WorkloadsMB, p.BuildkitMB, p.IngressMB = int(a.b[0]/d), int(a.b[1]/d), int(a.b[2]/d)
 			p.ProxiesMB, p.RegistryMB, p.AgentMB, p.SystemOtherMB = int(a.b[3]/d), int(a.b[4]/d), int(a.b[5]/d), int(a.b[6]/d)
+			if a.hasHeadscale {
+				mb := int(a.headscale / d)
+				p.HeadscaleMB = &mb
+			}
 			fitParts(&p)
 		}
 		pts = append(pts, p)
@@ -110,6 +120,9 @@ func (m *metricsAgg) flushNodes(ctx context.Context, now time.Time, ready map[no
 // which the host's total minus available does not.
 func fitParts(p *store.NodeMetricPoint) {
 	parts := []*int{&p.WorkloadsMB, &p.BuildkitMB, &p.IngressMB, &p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB}
+	if p.HeadscaleMB != nil {
+		parts = append(parts, p.HeadscaleMB)
+	}
 	sum := 0
 	for _, v := range parts {
 		sum += *v

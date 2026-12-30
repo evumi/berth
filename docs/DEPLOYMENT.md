@@ -661,6 +661,10 @@ Additional ingress nodes also need control-plane HTTP access. Bind the panel to 
 
 ### 8.2 Headscale responsibilities and prerequisites
 
+**On a platform with one node, set the mesh up from the page**: Nodes → Mesh → "Set up the mesh". Berth installs Headscale on the control node, issues and renews its certificate, and creates and rotates the API key; you provide the DNS record, the firewall rules (UDP 3478 and 41641) and the Tailscale client. The panel then needs no `BERTH_HEADSCALE_*` settings; settings in `panel.env` always win over the ones made from the page. Skip §8.3 and the API key and environment part of §8.4. A step-by-step guide is in the panel's docs (`/docs/platform/mesh`).
+
+The rest of this section is for installing Headscale yourself. It can be handed over to Berth afterwards (§8.4).
+
 Berth handles node registration, Headscale preauthorization, and ACL management. **The operator provisions Headscale, TLS, Tailscale clients, and host firewalls.** Use a dedicated Headscale instance; do not let Berth overwrite ACLs on an instance serving unrelated teams.
 
 Repository Docker integration tests pin Headscale `0.29.9`; see the image digest in [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go). The configuration below follows that version. Recheck configuration and APIs when upgrading Headscale rather than pulling `latest` blindly.
@@ -754,7 +758,7 @@ If the container or data already exists, inspect and reuse it rather than deleti
 
 The container name and the two host directories mounted this way are also what lets "Move the panel to another node" take Headscale along (see "Headscale 随面板迁移" in [RECOVERY.md](RECOVERY.md)): a Headscale that keeps its data in a Docker volume, sits on a network of its own or runs as a systemd service cannot move automatically. Set `BERTH_HEADSCALE_CONTAINER` on the panel if the container has another name. The certificate renewal task and firewall rules do not move; set them up again on the new machine.
 
-Configure a separate certificate-renewal task. After renewal succeeds, copy `/etc/letsencrypt/live/berth-mesh/fullchain.pem` and `privkey.pem` to the restricted paths above, restart `berth-headscale` to load them, and recheck `/health` during a maintenance window. Retain Certbot's credentials file and verify its renewal timer with `certbot renew --dry-run`. A one-time certificate copy is insufficient. Berth's platform certificate renewal does not manage this certificate.
+Configure a separate certificate-renewal task. After renewal succeeds, copy `/etc/letsencrypt/live/berth-mesh/fullchain.pem` and `privkey.pem` to the restricted paths above, restart `berth-headscale` to load them, and recheck `/health` during a maintenance window. Retain Certbot's credentials file and verify its renewal timer with `certbot renew --dry-run`. A one-time certificate copy is insufficient. Berth does not renew this certificate unless you hand it over (§8.4); it warns 14 days before the end.
 
 ### 8.4 Connect the panel to Headscale
 
@@ -775,7 +779,11 @@ sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1
 
 With Headscale 0.29.8 or later on the control node, release the hold (`sudo apt-mark unhold tailscale`) and upgrade one node at a time, checking that it still reaches the others before the next one. Elastic nodes and golden images install and hold the same version. A node whose image already contains Tailscale keeps that version: rebuild golden images made with an earlier script.
 
-To upgrade Headscale from an earlier 0.29 release, back up `/etc/berth/headscale` and `/var/lib/berth/headscale`, then recreate the container with the image above and the same mounts. Do not restart nodes while it is down. Berth does not support Headscale 0.30: it changes the database irreversibly.
+The node installer checks this before it changes anything. When the panel knows its Headscale is older than 0.29.8, the installer refuses a machine with Tailscale 1.106 or later and prints the downgrade command above. With 0.29.8 or later it says nothing, and when the panel does not know the version it only warns.
+
+**Hand Headscale over to Berth** on the Nodes page ("Let Berth manage it") to upgrade, restart and roll it back from the page. This changes nothing on the machine: no restart, no node joins again, and "Hand back" undoes it. An upgrade backs the data up, tries the new version on a copy, switches in about 10 seconds and returns to the old version by itself if the nodes do not come back. "Certificate settings" and "Let Berth keep the API key" hand those two over as well; turn your own renewal job off then. A container that was started another way than in §8.3 may be refused, and the page says why.
+
+To upgrade a Headscale you keep managing yourself from an earlier 0.29 release, back up `/etc/berth/headscale` and `/var/lib/berth/headscale`, then recreate the container with the image above and the same mounts. Do not restart nodes while it is down. Berth does not support Headscale 0.30: it changes the database irreversibly.
 
 On the control node, create a Headscale API key and redirect stdout into a root-only file rather than displaying it:
 
@@ -783,7 +791,7 @@ On the control node, create a Headscale API key and redirect stdout into a root-
 sudo sh -c 'umask 077; docker exec berth-headscale headscale apikeys create --expiration 2160h > /etc/berth/headscale-api-key'
 ```
 
-Use a secure editor to store the value as `BERTH_HEADSCALE_API_KEY` in `/etc/berth/panel.env`, and rotate it before expiry. Preserve existing configuration and add:
+Use a secure editor to store the value as `BERTH_HEADSCALE_API_KEY` in `/etc/berth/panel.env`, and rotate it before expiry (or let Berth keep it, above). Preserve existing configuration and add:
 
 ```ini
 BERTH_HEADSCALE_URL=https://mesh.example.com:8085
@@ -936,6 +944,7 @@ cannot reach Docker Hub needs it loaded first ("Deployment still uses HAProxy af
   - **Regional KV and queues:** upgrade every agent before switching a project to `regional`. An older agent still receives the home cell and acts as in `single` mode.
   - **WAF:** the release archive now carries the `berth-waf` plugin, which `install.sh` (and the panel's self-update) verifies against `SHA256SUMS` and installs under `<data-dir>/plugins/bundled/<version>/`. A node without any plugin shows `rules_only` and still enforces custom rules and rate limits.
   - **Docker nodes with ufw:** the upgraded agent installs the `ACCEPT` rules itself; no change to ufw is needed.
+- Release with managed Headscale: nothing to do. An existing Headscale keeps running as it is and stays yours until you hand it over (§8.4); the panel starts to show its state and to alert on it. Upgrade the control node's agent before handing it over.
 - Panel updates use public R2, checked every 6 hours by default or manually. Upgrade the panel, then agents; verify completion and track offline nodes separately.
 - Release with Traefik v3.8.3: an upgraded agent replaces its node's `berth-traefik` by itself, so there is no manual step. It downloads the image first, so allow each ingress node to reach Docker Hub. The node's ports 80/443 are closed for a few seconds during the swap; with one ingress node, upgrade in a quiet window. If the new container does not come up, the agent goes back to the previous image and logs `traefik upgrade: could not replace container`. If the download fails, the old Traefik keeps serving and the agent retries. Check with `sudo docker ps --filter name=berth-traefik` (`podman` on Podman nodes). A Traefik you run yourself (`--no-traefik`) is left alone.
 - Optional WAF/MoeJS components use matching, separately signed artifacts. Ordinary applications do not need plugin dependencies.
@@ -957,7 +966,7 @@ Adjust paths for the actual installation. This clears the database's domain sett
 
 ### Uninstall
 
-Follow [UNINSTALL](UNINSTALL.md): remove each node from the panel first (drain, take offline, delete), uninstall worker and ingress nodes with [scripts/uninstall.sh](../scripts/uninstall.sh), and uninstall the control node last. The script is a dry run unless given `--yes`; `--keep-data` (the default) keeps data directories, configuration and volumes for a reinstall, `--purge` removes them. Back up first ([RECOVERY](RECOVERY.md)). DNS records and provider tokens are removed at the provider by hand.
+Follow [UNINSTALL](UNINSTALL.md): remove each node from the panel first (drain, take offline, delete), uninstall worker and ingress nodes with [scripts/uninstall.sh](../scripts/uninstall.sh), and uninstall the control node last. The script is a dry run unless given `--yes`; `--keep-data` (the default) keeps data directories, configuration and volumes for a reinstall, `--purge` removes them. On the control node `--purge` also removes the Headscale container, the old version kept after an upgrade (`berth-headscale-prev`), its data, configuration and backups (`/var/lib/berth/headscale-backups`): nodes still in the mesh lose its control plane for good, and the script warns about it in the dry run too. A Headscale container it does not recognise is left alone together with its data. Back up first ([RECOVERY](RECOVERY.md)). DNS records and provider tokens are removed at the provider by hand.
 
 ## 12. Troubleshooting
 

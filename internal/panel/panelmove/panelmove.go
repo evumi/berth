@@ -33,6 +33,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/disaster"
+	"github.com/evumi/berth/internal/panel/maintenance"
 )
 
 // SettingKey is the system setting holding the move (a State). It travels in the snapshots,
@@ -236,6 +237,9 @@ type Config struct {
 	AfterMove func(ctx context.Context, s *State) []string
 	// Headscale takes the Headscale next to this panel along (nil: Headscale is not moved).
 	Headscale HeadscaleMover
+	// Maintenance is held while a move is prepared and while it switches (nil: nothing else to
+	// exclude). In between the stored move itself keeps other work out (Active).
+	Maintenance *maintenance.Lock
 	// RecoverEvery is the pause between attempts to start a Headscale a failed switch left
 	// stopped (default 5 s; negative: no attempts in the background); Log is told why an
 	// attempt failed.
@@ -336,6 +340,11 @@ func (m *Manager) Start(ctx context.Context, nodeID, by string) (*State, string,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	release, err := m.cfg.Maintenance.Acquire(maintenance.PanelMove)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %w", err, core.ErrConflict)
+	}
+	defer release()
 	if cur, err := m.load(ctx); err != nil {
 		return nil, "", err
 	} else if cur != nil {
@@ -899,16 +908,22 @@ func (m *Manager) Switch(ctx context.Context, force bool) (*State, error) {
 	if s.Headscale != "" && !carried {
 		return nil, fmt.Errorf("this move takes Headscale along, and this panel can no longer move it: %w", core.ErrConflict)
 	}
+	release, err := m.cfg.Maintenance.Acquire(maintenance.PanelMove)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", err, core.ErrConflict)
+	}
 	s.Phase, s.SwitchedAt, s.HeadscaleStopped = PhaseSwitching, m.cfg.Now().UTC(), carried
 	// The state first: the final snapshot must carry "switching", so the restored panel
 	// knows it is the destination.
 	if err := m.save(ctx, s); err != nil {
+		release()
 		return nil, err
 	}
 	// A failure from here on leaves this panel running: put the move back to prepared, or it
 	// would be neither switchable nor cancellable. Headscale runs here again first; if it
 	// cannot be started the state keeps saying so, and a cancel tries again.
 	back := func(cause error) (*State, error) {
+		defer release()
 		if s.HeadscaleStopped {
 			if err := m.cfg.Headscale.Start(context.WithoutCancel(ctx)); err != nil {
 				cause = fmt.Errorf("%w; Headscale could not be started on this machine again (%v): the panel keeps trying", cause, err)
@@ -940,6 +955,7 @@ func (m *Manager) Switch(ctx context.Context, force bool) (*State, error) {
 		Reason: fmt.Sprintf("the panel moved to node %s (move %s)", s.TargetNodeName, s.ID)}); err != nil {
 		return back(fmt.Errorf("retire this panel: %w", err))
 	}
+	// The lock is kept: this process ends within seconds and must not begin anything else.
 	return s, nil
 }
 
@@ -1330,4 +1346,11 @@ func MeshListen(dataDir string) string {
 // tests of the target's side that do not run a whole Manager.
 func WriteSidecarForTest(dataDir, id, token, phase string) error {
 	return writeSidecar(dataDir, sidecar{ID: id, AuthHash: hashHex(tokenAuth(token)), Phase: phase})
+}
+
+// Active reports whether a move is prepared or under way (not one this panel already took
+// over from). An error counts as one.
+func (m *Manager) Active(ctx context.Context) bool {
+	s, err := m.load(ctx)
+	return err != nil || (s != nil && s.Phase != PhasePromoted)
 }

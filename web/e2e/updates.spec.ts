@@ -79,7 +79,8 @@ test.describe('updates flows', () => {
   test('release notes remain visible after upgrading to the latest release', async ({ page }) => {
     await prep(page, 'light', 'zh')
     await page.goto(`${ORG}/updates?mock=in&upd=current_notes&admin=1`)
-    await expect(page.getByText('已是最新', { exact: true })).toBeVisible()
+    // The first one is the panel's; Headscale's section has its own.
+    await expect(page.getByText('已是最新', { exact: true }).first()).toBeVisible()
     await expect(page.getByTestId('release-notes')).toContainText('<script>alert("not html")</script>')
     await expect(page.getByRole('button', { name: '升级到 v0.5.0' })).toHaveCount(0)
     await expect(page.locator('a[href="https://github.com/evumi/berth/releases/tag/v0.5.0"]')).toBeVisible()

@@ -28,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/panel/agentchain"
 	"github.com/evumi/berth/internal/panel/agentsrv"
+	"github.com/evumi/berth/internal/panel/alerts"
 	"github.com/evumi/berth/internal/panel/analytics"
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/apitokens"
@@ -57,6 +58,8 @@ import (
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/hostdns"
 	"github.com/evumi/berth/internal/panel/ingress"
+	"github.com/evumi/berth/internal/panel/maintenance"
+	"github.com/evumi/berth/internal/panel/meshadmin"
 	"github.com/evumi/berth/internal/panel/moe"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
@@ -94,6 +97,7 @@ import (
 var version = "dev"
 
 type config struct {
+	mesh                meshadmin.Settings // the effective ones, applyMeshSettings
 	dataDir             string
 	store               storeFlags // --database-url: PostgreSQL instead of SQLite (store.go)
 	templateCatalogURL  string
@@ -593,6 +597,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// (paneldomain.go). Everything that builds panel links at runtime reads it from pu.
 	pu := panelurl.New(panelurl.State{Bootstrap: c.panelURL, Local: "http://" + c.httpAddr})
 	var ghConfigured func() bool
+	// The mesh's settings: from here on c holds the effective ones (meshadmin.go).
+	if err := applyMeshSettings(ctx, &c, db.System(), box); err != nil {
+		return fmt.Errorf("mesh settings: %w", err)
+	}
+	maint := &maintenance.Lock{}
+	var meshAdm *meshadmin.Manager
 	meshHosts, _ := c.edge.passthrough(c.multi.headscaleURL) // validated again below
 	pd := paneldomain.New(paneldomain.Config{
 		Store: db.System(), Provider: pu, Bootstrap: c.panelURL, Local: "http://" + c.httpAddr,
@@ -664,7 +674,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	feedback.Forge = gitConns
 	// ---- end GitLab and Gitea connections ----
 	reg := srv.Registry()
-	mn, err := c.multi.setup(c, db, srv, box, log)
+	mn, err := c.multi.setup(c, db, srv, box, func() *meshadmin.Manager { return meshAdm }, log)
 	if err != nil {
 		return err
 	}
@@ -777,9 +787,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			return urls
 		},
 		BinarySHA256: func() (string, error) { return fileSHA256(moveRuntime.Exe) },
-		Headscale:    moveHeadscaleCfg,
+		Headscale:    moveHeadscaleCfg, Maintenance: maint,
 		Warnings: func(ctx context.Context, s *panelmove.State) []string {
-			return moveWarnings(c, meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true))
+			m := meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true)
+			m.renews = meshAdm.RenewsCertificate()
+			return moveWarnings(c, m)
 		},
 		MoveBlockers: func(ctx context.Context, s *panelmove.State) []string {
 			out := meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true).blockers()
@@ -1065,7 +1077,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	scaleToZeroMgr := scaletozero.New(scaletozero.Config{Store: db, Heartbeats: reg, Controller: orch, PanelHosts: pu.Hosts, Log: log})
 	approvals := approvalSweeper(db, orch, data.notify, log)
 	// ---- end autoscaling and release controls ----
-	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, newAlertMetrics(db, telStore, telMgr.IsMigrated), edgeOutages(reg, db.System().ListNodes), reg.EdgeBackendReporters, c.publicIP, log) // alerts.go
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, newAlertMetrics(db, telStore, telMgr.IsMigrated), edgeOutages(reg, db.System().ListNodes), reg.EdgeBackendReporters, func() []alerts.MeshCondition { return meshAdm.Alerts() }, c.publicIP, log) // alerts.go
 	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
@@ -1120,7 +1132,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Log: log.With("component", "updates"),
 	}, updates.Deps{
 		Store: db, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
-		Guard: guard, Audit: platformAudit(db, log), Restart: func() { cancelRun(errRestart) },
+		Guard: guard, Audit: platformAudit(db, log), Restart: func() { cancelRun(errRestart) }, Maintenance: maint,
 	})
 	// ---- end self-update ----
 
@@ -1277,6 +1289,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			DBCertificateNeeded: orch.DBCertificateNeeded,
 			OnDBCertificate:     orch.OnDBCertificate,
 			DBRecordsWanted:     orch.DBRecordsWanted,
+			MeshHostsFunc:       func() []string { return meshAdm.MeshHosts() },
 			TCPRecordsWanted:    orch.TCPRecordsWanted,
 			// ---- end database platform certificate hooks ----
 		}, db, box, orch)
@@ -1286,6 +1299,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		certReq = certMgr
 		sandboxMgr.SetCerts(certReq)
 	}
+	// ---- the mesh's Headscale (meshadmin.go) ----
+	meshAdm, err = newMeshAdmin(ctx, c, meshAdminDeps{db: db, box: box, reg: reg, mn: mn, metrics: telStore, certs: certMgr, lock: maint, updates: updMgr, moving: moveMgr.Active,
+		panelHosts: func() []string { return append(nonEmpty(panelHost), pu.Hosts()...) }, exe: moveRuntime.Exe, restart: func() { cancelRun(errRestart) }, log: log})
+	if err != nil {
+		return err
+	}
+	// ---- end the mesh's Headscale ----
 	// ---- database external access: external TLS dependencies (owner: orchestrator) ----
 	// certMgr exists only with ACME on; dbCert then wraps its DBCertificate (the shared
 	// *.db.<BaseDomain> certificate, §4.2), read fresh on every call, never cached here. With
@@ -1468,6 +1488,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ProjectFlags:          projFlagsSvc,
 		PlatformFlags:         platFlagsSvc,
 		Updates:               updMgr,
+		Mesh:                  meshAdm,
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		NodeCleanup:           cleanupMgr,
@@ -1567,6 +1588,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 
 	errc := make(chan error, 8)
 	// P1 loops return nil when their feature is off; only real failures stop the panel.
+	go func() { _ = meshAdm.Run(ctx) }()
 	go func() {
 		if err := mn.mesh.Run(ctx); err != nil {
 			errc <- err

@@ -34,19 +34,21 @@ describe('alerts mock contract', () => {
     expect(kinds.map((k) => k.kind)).toEqual([
       'crash_loop', 'oom', 'health_check', 'edge_no_backend', 'uptime', 'http_5xx', 'cpu', 'memory',
       'otel_error_rate', 'otel_p95_latency', 'otel_dropped', 'error_new', 'error_spike', 'node_disk', 'node_offline', 'node_flapping',
+      'mesh_control_down', 'mesh_version_conflict', 'mesh_cert_expiring', 'mesh_api_key_expiring', 'mesh_upgrade_failed',
       'storage_member_offline', 'storage_no_quorum', 'storage_no_leader', 'storage_repair', 'storage_disk', 'storage_amplification',
     ])
     const side = (await call('GET', '/orgs/org_side/alerts/kinds')).body.items as AlertKindInfo[]
     expect(side.map((k) => k.kind)).not.toContain('node_disk')
     expect(side.map((k) => k.kind)).not.toContain('node_offline')
     expect(side.map((k) => k.kind)).not.toContain('node_flapping')
+    expect(side.filter((k) => k.kind.startsWith('mesh_'))).toEqual([])
     expect(side.map((k) => k.kind)).toContain('edge_no_backend')
   })
 
   it('creates the defaults on first read and keeps one built-in per kind', async () => {
     const { call } = setup()
     const rules = (await call('GET', `${ORG}/alerts/rules`)).body.items as AlertRule[]
-    expect(rules.filter((r) => r.builtin)).toHaveLength(22)
+    expect(rules.filter((r) => r.builtin)).toHaveLength(27)
     expect(rules.filter((r) => !r.builtin).length).toBeGreaterThan(0)
     const side = (await call('GET', '/orgs/org_side/alerts/rules')).body.items as AlertRule[]
     expect(side.every((r) => r.builtin)).toBe(true)

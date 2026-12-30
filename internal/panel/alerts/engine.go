@@ -114,6 +114,13 @@ type Config struct {
 	// an agent that does), by id. An open edge_no_backend incident is kept as it is while a
 	// node it was firing on is not among them. Nil: every node is taken to report.
 	EdgeReporting func() map[string]bool
+	// Mesh returns the mesh control plane's conditions as the panel last judged them
+	// (meshadmin.Manager.Alerts); only the platform admins' org has rules for them. The list is
+	// taken literally: a condition that cleared belongs in it with Active false (its recovery
+	// notice goes out), one that is unknown with Unknown, and an open incident whose condition
+	// is not listed is closed as gone, without a notice. Nil: the mesh kinds have no
+	// observations, and their open incidents are kept as they are.
+	Mesh func() []MeshCondition
 	// Interval between evaluations (default 30 s).
 	Interval time.Duration
 	Now      func() time.Time
@@ -276,9 +283,10 @@ type target struct {
 	projectID, serviceID, envID, nodeID, monID string
 	project, service, env                      string // names for messages
 	preview                                    bool
-	host, monitor                              string                     // uptime: URL host and monitor name
+	host, monitor                              string                     // uptime: URL host and monitor name; mesh_cert_expiring: the host
+	note                                       string                     // mesh kinds: what happened, for the firing notices
 	otelAlertScript                            string                     // optional service.OTel.AlertScript
-	nodeName                                   string                     // storage member kinds: the member's node; edge_no_backend: the ingress nodes
+	nodeName                                   string                     // storage member kinds: the member's node; edge_no_backend: the ingress nodes; mesh kinds: the nodes concerned
 	replicas                                   int                        // storage amplification: the cluster's copies
 	count                                      int                        // edge_no_backend: 503 pages answered
 	detail                                     *store.AlertIncidentDetail // what the incident keeps of this observation (nil: nothing)
@@ -421,6 +429,7 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 		}
 		obs = append(obs, m.observeNodes(rules, nodes)...)
 		obs = append(obs, m.observeNodeLinks(ctx, rules, nodes, in.now)...)
+		obs = append(obs, m.observeMesh(rules, open, in.now)...)
 	}
 	obs = append(obs, m.observeStorage(ctx, os, orgID, rules, open, in.now)...)
 	monitors, err := os.UptimeMonitors(ctx)
@@ -1184,8 +1193,9 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 			wasNotified := !inc.NotifiedAt.IsZero()
 			inc.Silenced = anySilenceMatches(silences, inc, now)
 			// These measure how long something was gone: once it is back the observation has
-			// no length of its own, and the resolved notice says how long it lasted.
-			if o.value == 0 && (o.kind == KindNodeOffline || o.kind == KindEdgeNoBackend) {
+			// no length of its own, and the resolved notice says how long it lasted. An expiry
+			// that is no longer known has no days left either.
+			if o.value == 0 && (o.kind == KindNodeOffline || o.kind == KindEdgeNoBackend || o.kind == KindMeshControlDown || meshExpiry(o.kind)) {
 				o.value = inc.Value
 			}
 			keepDetail(inc, o.t.detail)
@@ -1297,6 +1307,16 @@ func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o
 		e.Node = o.t.nodeName
 	case KindStorageAmplification:
 		e.Count = o.t.replicas
+	case KindMeshControlDown, KindMeshVersionConflict, KindMeshCertExpiring, KindMeshAPIKeyExpiring, KindMeshUpgradeFailed:
+		e.Hostname = o.t.host
+		if state == notify.StateFiring || state == notify.StateReminder {
+			e.Node, e.Detail = o.t.nodeName, o.t.note
+		}
+		if meshExpiry(o.kind) {
+			if e.Days = max(int(e.Value), 0); e.Value < 0 {
+				e.Phase = notify.PhaseExpired
+			}
+		}
 	}
 	m.cfg.Log.Info("alert", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)
 	m.cfg.Notify(e)
@@ -1384,6 +1404,10 @@ func (m *Manager) notifyGone(orgID string, inc *store.AlertIncident) {
 		e.Monitor = inc.TargetName
 	case KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification:
 		e.Project = inc.TargetName // "project / node" for a member
+	case KindMeshCertExpiring:
+		e.Hostname = inc.TargetName
+	case KindMeshControlDown, KindMeshVersionConflict, KindMeshAPIKeyExpiring, KindMeshUpgradeFailed:
+		// The notice names Headscale by itself.
 	default:
 		e.Service = inc.TargetName
 	}

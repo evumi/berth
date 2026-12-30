@@ -66,7 +66,7 @@ func TestHelloHeartbeatForwarder(t *testing.T) {
 				_ = Run(ctx, Config{PanelAddr: addr, DataDir: dir, Version: "test",
 					Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 					HeartbeatInterval: 30 * time.Millisecond, ReconnectMin: 20 * time.Millisecond, ReconnectMax: 100 * time.Millisecond,
-				}, Deps{Runtime: &fakeRuntime{events: events}, Builder: fakeBuilder{}, EnvProxies: ep})
+				}, Deps{Runtime: &fakeRuntime{events: events}, Builder: fakeBuilder{}, MeshExec: noTailscale{}, EnvProxies: ep})
 			}()
 			var hello *agentpb.Hello
 			select {

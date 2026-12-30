@@ -95,6 +95,10 @@ http:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-restart-wait:
+      retry:
+        attempts: 70
+        initialInterval: 100ms
     berth-retry:
       retry:
         attempts: 2
@@ -104,7 +108,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-fc3cea4c7451641e6e3531e5fe54766a1938326bc1e957656cfecdcb0b98af02:
+    berth-config-fb81404debdc0bdc5072ec1e1c5944e775a08f566d184839508c2a44db630ea6:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

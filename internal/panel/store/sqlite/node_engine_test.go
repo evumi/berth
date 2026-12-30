@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 )
@@ -51,5 +52,48 @@ func TestExistingNodeMigratesAsDocker(t *testing.T) {
 	must(t, err)
 	if got.ContainerEngine != core.EngineDocker || got.EngineVersion != "" || got.Version != "0.4.0" {
 		t.Fatalf("migrated node %+v", got)
+	}
+}
+
+func TestNodeTailscaleVersionRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	sys := openTest(t).System()
+	n := &core.Node{ID: "worker", Name: "worker", CertSerial: "serial"}
+	must(t, sys.UpsertNode(ctx, n))
+	for _, want := range []string{"", "1.104.7", ""} {
+		n.TailscaleVersion = want
+		must(t, sys.UpdateNodeIfSerial(ctx, n, "serial"))
+		got, err := sys.Node(ctx, n.ID)
+		must(t, err)
+		if got.TailscaleVersion != want {
+			t.Fatalf("update: %q want %q", got.TailscaleVersion, want)
+		}
+	}
+	n.TailscaleVersion = "1.106.1"
+	must(t, sys.UpsertNode(ctx, n))
+	listed, err := sys.ListNodes(ctx)
+	must(t, err)
+	if len(listed) != 1 || listed[0].TailscaleVersion != "1.106.1" {
+		t.Fatalf("upsert: %+v", listed)
+	}
+}
+
+// Rows from before the migration read as "unknown", never as 0 MB.
+func TestHeadscaleTelemetryMigration(t *testing.T) {
+	skipPG(t) // edits the SQLite schema directly
+	db := openTest(t)
+	ctx := context.Background()
+	must(t, db.System().UpsertNode(ctx, &core.Node{ID: "old", CertSerial: "s"}))
+	_, err := db.db.Exec(`ALTER TABLE nodes DROP COLUMN tailscale_version; ALTER TABLE node_metrics DROP COLUMN headscale_mb;
+		INSERT INTO node_metrics(node_id, at, detailed, mem_used_mb) VALUES ('old', 1, 1, 500);
+		DELETE FROM schema_migrations WHERE version = '0128_headscale_telemetry'`)
+	must(t, err)
+	must(t, db.migrate(ctx))
+	n, err := db.System().Node(ctx, "old")
+	must(t, err)
+	pts, err := db.System().NodeMetrics(ctx, "old", time.Unix(0, 0))
+	must(t, err)
+	if n.TailscaleVersion != "" || len(pts) != 1 || pts[0].HeadscaleMB != nil || pts[0].OtherMB() != 500 {
+		t.Fatalf("node %+v, points %+v", n, pts)
 	}
 }

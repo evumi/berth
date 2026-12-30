@@ -98,3 +98,67 @@ func TestEngineWarnings(t *testing.T) {
 		}
 	}
 }
+
+// Tailscale is upgraded without an agent restart, so heartbeats carry the version too; an
+// unchanged one writes nothing, and an agent that sends none leaves no stale version behind.
+func TestTailscaleVersionFollowsTheNode(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	token, _, _, err := h.srv.CreateJoinToken(ctx, false, "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := func(what, want string) {
+		t.Helper()
+		waitFor(t, what, func() bool {
+			n, err := h.st.System().Node(ctx, e.id)
+			return err == nil && n.TailscaleVersion == want && h.srv.Registry().Connected(e.id)
+		})
+	}
+	a, err := h.connect(e, &agentpb.Hello{Version: "new", TailscaleVersion: "1.104.7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored("Hello", "1.104.7")
+	beat := func(v string) {
+		t.Helper()
+		if err := a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: &agentpb.Heartbeat{TailscaleVersion: v}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beat("1.106.1")
+	stored("upgrade", "1.106.1")
+	beat("<b>1</b>")
+	stored("not a version", "")
+	beat("1.106.1")
+	stored("back", "1.106.1")
+	a.cancel()
+	waitFor(t, "disconnect", func() bool { return !h.srv.Registry().Connected(e.id) })
+
+	if _, err := h.connect(e, &agentpb.Hello{Version: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	stored("downgraded agent", "")
+}
+
+func TestUnchangedTailscaleVersionWritesNothing(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	if err := h.st.System().UpsertNode(ctx, &core.Node{ID: "n", CertSerial: "s", TailscaleVersion: "row"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ beat, want string }{{"1.104.7", "row"}, {"1.106.1", "1.106.1"}} {
+		h.srv.recordMesh(ctx, "n", &agentpb.Heartbeat{TailscaleVersion: tc.beat}, Hooks{}, &meshSeen{tailscale: "1.104.7"})
+		n, err := h.st.System().Node(ctx, "n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.TailscaleVersion != tc.want {
+			t.Fatalf("heartbeat %q: row %q, want %q", tc.beat, n.TailscaleVersion, tc.want)
+		}
+	}
+}

@@ -36,8 +36,10 @@ const (
 	ShardKindOTelStatsYear = "otel_stats_year"
 
 	// CurrentSchemaVersion is written to telemetry_meta on newly created shards.
-	// Bumped whenever new tables/indexes are added so existing shards migrate once on open.
-	CurrentSchemaVersion = 2
+	// Bumped whenever new tables, columns or indexes are added so existing shards migrate once
+	// when they are opened for writing. Sealed shards never do: a reader of a yearly table asks
+	// hasColumn for every column that is younger than version 2.
+	CurrentSchemaVersion = 3
 
 	// DefaultSealGrace is how far past UTC Jan 1 00:00 we wait before sealing the prior year
 	// so late-arriving data from Dec 31 finishes rolling up first.

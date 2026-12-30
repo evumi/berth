@@ -51,7 +51,7 @@ func (n *Notifier) mailMessage(ctx context.Context, lang string, e Event, title,
 	add(t("部署", "Deployment"), e.DeploymentID, true)
 	add(t("节点", "Node"), e.Node, false)
 	add(t("主机", "Host"), e.Hostname, true)
-	if e.State != "" {
+	if e.State != "" && e.Kind != MeshVersionConflict && e.Kind != MeshUpgradeFailed { // those two measure nothing
 		add(t("当前值", "Value"), shortNumber(e.Value), true)
 		add(t("阈值", "Threshold"), shortNumber(e.Threshold), true)
 	}

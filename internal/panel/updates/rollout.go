@@ -15,6 +15,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/maintenance"
 	"github.com/evumi/berth/internal/selfupdate"
 )
 
@@ -128,6 +129,10 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 	if m.busy {
 		m.mu.Unlock()
 		return conflict("an upgrade or agent rollout is already running")
+	}
+	if m.release, err = m.d.Maintenance.Acquire(maintenance.Agents); err != nil {
+		m.mu.Unlock()
+		return conflict(err.Error())
 	}
 	m.busy = true
 	m.up = UpgradeStatus{State: StepAgents, Target: target, StartedAt: m.now(), Agents: AgentsStatus{Total: len(pick)}}
@@ -265,6 +270,7 @@ func (m *Manager) runRollout(ctx context.Context, target string, batches [][]cor
 	}
 	m.mu.Lock()
 	m.busy = false
+	m.release()
 	clear(m.rolling)
 	m.up.Agents.Node = ""
 	m.up.FinishedAt = m.now()

@@ -272,8 +272,9 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 	if err := h.db.System().UpsertNode(ctx, node); err != nil {
 		t.Fatal(err)
 	}
+	headscale := 100
 	if err := telStore.PutNodeMetrics(ctx, []store.NodeMetricPoint{{
-		NodeID: node.ID, At: old400d, Detailed: true, TotalMB: 8192, UsedMB: 4096, WorkloadsMB: 2048,
+		NodeID: node.ID, At: old400d, Detailed: true, TotalMB: 8192, UsedMB: 4096, WorkloadsMB: 1948, HeadscaleMB: &headscale,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +291,8 @@ func TestTelemetry3YearAPIsAndPlatformSettings(t *testing.T) {
 		Tier              string       `json:"tier"`
 	}
 	rNodeM.json(t, &nodeM)
-	if nodeM.ResolutionSeconds != 86400 || nodeM.Tier != "warm" || len(nodeM.Points) != 1 || nodeM.Points[0].UsedMBMax != 4096 || nodeM.Points[0].OtherMB != 2048 {
+	if nodeM.ResolutionSeconds != 86400 || nodeM.Tier != "warm" || len(nodeM.Points) != 1 || nodeM.Points[0].UsedMBMax != 4096 || nodeM.Points[0].OtherMB != 2048 ||
+		nodeM.Points[0].HeadscaleMB == nil || *nodeM.Points[0].HeadscaleMB != 100 {
 		t.Fatalf("unexpected node metrics 3y: %+v", nodeM)
 	}
 

@@ -101,6 +101,18 @@ var withoutCommand = map[string]bool{
 	"POST /platform/demo/init":    true,
 	"POST /platform/demo/cleanup": true,
 	// Tiered telemetry retention, WAF 3-year daily trend, and cold Parquet archive export (managed via web UI, `berth api`, or `berth-panel archive`).
+	// The mesh's Headscale is managed on the nodes and updates pages (no command yet).
+	"GET /platform/mesh/":                          true,
+	"POST /platform/mesh/adopt":                    true,
+	"POST /platform/mesh/api-key/rotate":           true,
+	"PUT /platform/mesh/certificate":               true,
+	"POST /platform/mesh/check":                    true,
+	"POST /platform/mesh/release":                  true,
+	"POST /platform/mesh/restart":                  true,
+	"POST /platform/mesh/rollback":                 true,
+	"POST /platform/mesh/setup":                    true,
+	"POST /platform/mesh/setup/cancel":             true,
+	"POST /platform/mesh/upgrade":                  true,
 	"GET /platform/telemetry/":                     true,
 	"PUT /platform/telemetry/":                     true,
 	"POST /platform/telemetry/duckdb/install":      true,

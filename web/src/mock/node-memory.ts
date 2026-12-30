@@ -26,10 +26,11 @@ export function nodeMemoryAt(n: BerthNode, at: number, j: number): NodeMemory | 
     registry_mb: p.old ? 0 : p.panel ? 34 : 0,
     agent_mb: p.old ? 0 : 58,
     panel_mb: p.panel ? p.panel + (j % 7) * 3 : 0,
+    headscale_mb: p.panel ? 31 : null, // the mesh runs next to the panel
     other_mb: 0,
   }
   const system = Math.round(n.memory_mb * 0.07)
-  m.used_mb = workloads + buildkit + ingress + 18 + (p.panel ? 34 : 0) + 58 + m.panel_mb + system
+  m.used_mb = workloads + buildkit + ingress + 18 + (p.panel ? 34 : 0) + (m.headscale_mb ?? 0) + 58 + m.panel_mb + system
   m.other_mb = p.old ? m.used_mb - m.panel_mb : system
   return m
 }

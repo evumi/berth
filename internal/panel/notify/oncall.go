@@ -256,7 +256,7 @@ func (n *Notifier) pagerDutyEvent(ctx context.Context, sec channelSecret, e Even
 	case "warn":
 		sev = "warning"
 	default:
-		if e.Kind == NodeOffline || e.Kind == StorageNoQuorum || e.Kind == ContainerCrashLoop || e.Kind == UptimeDown {
+		if critical(e) {
 			sev = "critical"
 		}
 	}

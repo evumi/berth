@@ -55,7 +55,7 @@ func enrolledAgent(t *testing.T, p *fakePanel, addr string, cfg Config, pushed [
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = Run(ctx, cfg, Deps{Runtime: &fakeRuntime{events: make(chan *agentpb.ContainerEvent)}, Builder: fakeBuilder{}, DialOptions: opts})
+		_ = Run(ctx, cfg, Deps{Runtime: &fakeRuntime{events: make(chan *agentpb.ContainerEvent)}, Builder: fakeBuilder{}, MeshExec: noTailscale{}, DialOptions: opts})
 	}()
 	t.Cleanup(func() {
 		cancel()

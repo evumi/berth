@@ -37,6 +37,13 @@ func TestMemoryBreakdown(t *testing.T) {
 	if got.String() != want.String() {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
+	if got.HeadscaleMb != nil {
+		t.Fatal("a node without Headscale reports a value")
+	}
+	sys.Headscale, sys.HasHeadscale = 33*mib, true
+	if got = memoryBreakdown(n, 51200, stats, sys); got.HeadscaleMb == nil || got.GetHeadscaleMb() != 33 || got.GetSystemOtherMb() != 5 {
+		t.Fatalf("with Headscale: %v", got)
+	}
 }
 
 // The heartbeat goes out without a breakdown when the runtime cannot report system containers.

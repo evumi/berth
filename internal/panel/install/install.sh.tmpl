@@ -375,6 +375,10 @@ if [ ! -c /dev/net/tun ]; then
 	echo "berth install: warning: /dev/net/tun is missing; this node cannot join a mesh later" >&2
 fi
 TS_PINNED='[[.TailscaleVersion]]'
+TS_HANDSHAKE='[[.TailscaleNewHandshake]]'
+# The mesh's Headscale as the panel last saw it, '' when it does not know.
+HEADSCALE_VERSION='[[.HeadscaleVersion]]'
+HEADSCALE_MIXED='[[.HeadscaleFirstMixed]]'
 if [ "$MESH" = 1 ] && ! command -v tailscale >/dev/null 2>&1; then
 	die "the panel runs a node mesh: install the Tailscale client first (https://tailscale.com/download/linux, e.g. curl -fsSL https://tailscale.com/install.sh | TAILSCALE_VERSION=$TS_PINNED sh). The panel logs it in to its own Headscale; do not log in to tailscale.com."
 fi
@@ -386,8 +390,45 @@ warn_tailscale() {
 		echo "berth install: warning: this node runs Tailscale ${TS_HAVE% *}.${TS_HAVE#* }. When the panel's Headscale is older than 0.29.8, it cannot reach nodes running a version before 1.106. Upgrade Headscale first, or install Tailscale $TS_PINNED here (Debian and Ubuntu: apt-get install --allow-downgrades --allow-change-held-packages tailscale=$TS_PINNED)." >&2
 	fi
 }
+# release_numbers prints "major minor patch" of a version such as v1.104.7-t0a1b2c3.
+release_numbers() {
+	RN=$(printf '%s\n' "$1" | sed -n 's/^ *v\{0,1\}\([0-9][0-9]*\.[0-9][0-9.]*\).*/\1/p')
+	[ -n "$RN" ] || return 1
+	IFS=.
+	set -- $RN
+	echo "$1 ${2:-0} ${3:-0}"
+}
+# version_before A B: 0 when release A is older than B, 1 when it is not, 2 when either cannot
+# be read.
+version_before() {
+	VB_A=$(release_numbers "$1") || return 2
+	VB_B=$(release_numbers "$2") || return 2
+	set -- $VB_A $VB_B
+	if [ "$1" -ne "$4" ]; then
+		[ "$1" -lt "$4" ]
+	elif [ "$2" -ne "$5" ]; then
+		[ "$2" -lt "$5" ]
+	else
+		[ "$3" -lt "$6" ]
+	fi
+}
+# check_tailscale refuses a client that the panel's Headscale would cut off from older nodes, and
+# only warns when the panel does not know its Headscale.
+check_tailscale() {
+	if [ -z "$HEADSCALE_VERSION" ]; then
+		warn_tailscale
+		return 0
+	fi
+	version_before "$HEADSCALE_VERSION" "$HEADSCALE_MIXED" || return 0
+	TS_HAVE=$(tailscale version 2>/dev/null | head -n 1)
+	TS_OLDER=0
+	version_before "$TS_HAVE" "$TS_HANDSHAKE" || TS_OLDER=$?
+	# 2: unreadable, and then nothing can be said about it.
+	[ "$TS_OLDER" = 1 ] || return 0
+	die "this node runs Tailscale $(release_numbers "$TS_HAVE" | tr ' ' .) and the mesh's Headscale is $HEADSCALE_VERSION. Under a Headscale older than $HEADSCALE_MIXED, a client from $TS_HANDSHAKE on cannot reach nodes running an older one, so this node was not joined and nothing was changed. Install Tailscale $TS_PINNED here (Debian and Ubuntu: apt-get install --allow-downgrades --allow-change-held-packages tailscale=$TS_PINNED), or upgrade Headscale on the control node, then run this again."
+}
 if [ "$MESH" = 1 ]; then
-	warn_tailscale
+	check_tailscale
 fi
 
 # ---------- agent binary ----------

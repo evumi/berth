@@ -242,6 +242,7 @@ import type {
   Variable,
   VariableInput,
 } from './types'
+import type { MeshCertMode, MeshStatus } from './mesh'
 import type { AlertIncident, AlertKindInfo, AlertRule, AlertRuleInput, AlertRuleParams, AlertSilence, AlertSilenceInput, IncidentState, MonitorInput, UptimeMonitor } from './alerts'
 
 /** Lists may arrive as null from older panels; the UI always gets arrays. */
@@ -260,6 +261,7 @@ import {
   placementConflicts,
   readCSRFCookie,
   readCookie,
+  type ApiErrorReason,
   type ErrorCode,
 } from './http'
 
@@ -389,7 +391,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   const seconds = header === null ? NaN : /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000)
   const retryAfter = Number.isFinite(seconds) ? Math.max(0, seconds) : undefined
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[]; conflicts?: PlacementConflict[] } }
+    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[]; conflicts?: PlacementConflict[]; reason?: ApiErrorReason } }
     if (body?.error) {
       const code = body.error.code && KNOWN_CODES.has(body.error.code) ? (body.error.code as ErrorCode) : fallback
       return new ApiError(
@@ -401,6 +403,7 @@ async function toApiError(res: Response): Promise<ApiError> {
         true,
         body.error.candidates,
         Array.isArray(body.error.conflicts) ? body.error.conflicts : undefined,
+        body.error.reason?.code ? body.error.reason : undefined,
       )
     }
   } catch {
@@ -1019,6 +1022,19 @@ export const api = {
   /** Takes a node out of service; `confirm` must be the node's exact name. */
   offlineNode: (node: string, confirm: string) => request<BerthNode>(`/nodes/${id(node)}/offline`, { method: 'POST', body: { confirm } }),
   onlineNode: (node: string) => request<BerthNode>(`/nodes/${id(node)}/online`, { method: 'POST' }),
+
+  // The node mesh's Headscale (platform admin). 202: an operation started, poll mesh().
+  mesh: () => request<MeshStatus>('/platform/mesh'),
+  checkMesh: () => request<MeshStatus>('/platform/mesh/check', { method: 'POST' }),
+  adoptMesh: () => request<MeshStatus>('/platform/mesh/adopt', { method: 'POST' }),
+  releaseMesh: () => request<MeshStatus>('/platform/mesh/release', { method: 'POST' }),
+  upgradeMesh: () => request<MeshStatus>('/platform/mesh/upgrade', { method: 'POST', body: {} }),
+  rollbackMesh: () => request<MeshStatus>('/platform/mesh/rollback', { method: 'POST', body: {} }),
+  restartMesh: () => request<MeshStatus>('/platform/mesh/restart', { method: 'POST', body: {} }),
+  setMeshCertificate: (mode: MeshCertMode) => request<MeshStatus>('/platform/mesh/certificate', { method: 'PUT', body: { mode } }),
+  rotateMeshKey: () => request<MeshStatus>('/platform/mesh/api-key/rotate', { method: 'POST', body: {} }),
+  setupMesh: (domain: string) => request<MeshStatus>('/platform/mesh/setup', { method: 'POST', body: { domain } }),
+  cancelMeshSetup: () => request<MeshStatus>('/platform/mesh/setup/cancel', { method: 'POST' }),
 
   // Updates (platform admin)
   updates: () => request<UpdateStatus>('/updates'),

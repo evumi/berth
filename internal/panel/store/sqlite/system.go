@@ -249,7 +249,7 @@ func (s *systemStore) UseJoinToken(ctx context.Context, tokenHash []byte, at tim
 // nodeWriteCols are what UpsertNode writes; the offline columns are SetNodeOffline's alone.
 const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip, mesh_relayed, runsc, version, cpu_milli, memory_mb, cert_serial, last_seen, created_at, warnings,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
-	arch, builder, cordoned, short_environment_dns, short_service_dns, container_engine, engine_version,
+	arch, builder, cordoned, short_environment_dns, short_service_dns, container_engine, engine_version, tailscale_version,
 	runner, dedicated_ci, ephemeral, machine_id, cost_tier`
 
 const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error, ingress_backends, database_ingress`
@@ -264,7 +264,7 @@ func scanNode(s scanner) (*core.Node, error) {
 	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
-		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS, &n.ContainerEngine, &n.EngineVersion,
+		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS, &n.ContainerEngine, &n.EngineVersion, &n.TailscaleVersion,
 		&runner, &dedicatedCI, &ephemeral, &n.MachineID, &n.CostTier,
 		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError, &backends, &dbIngress); err != nil {
 		return nil, err
@@ -313,7 +313,7 @@ func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeWriteCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeWriteCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, ingress=excluded.ingress, worker=excluded.worker,
 		backend_ip=excluded.backend_ip, public_ip=excluded.public_ip, mesh_relayed=excluded.mesh_relayed, runsc=excluded.runsc,
 		version=excluded.version, cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb, cert_serial=excluded.cert_serial,
@@ -321,12 +321,13 @@ func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
 		external_allowlist_error=excluded.external_allowlist_error, external_ports=excluded.external_ports,
 		edge_proxy=excluded.edge_proxy, edge_port=excluded.edge_port, capacity_reported_at=excluded.capacity_reported_at,
 		arch=excluded.arch, short_environment_dns=excluded.short_environment_dns, short_service_dns=excluded.short_service_dns,
-		container_engine=excluded.container_engine, engine_version=excluded.engine_version`,
+		container_engine=excluded.container_engine, engine_version=excluded.engine_version,
+		tailscale_version=excluded.tailscale_version`,
 		n.ID, n.Name, n.Status, b2i(n.Ingress), b2i(n.Worker), n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
 		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), ts(n.CreatedAt), string(wj),
 		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, n.PublicAddress, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt),
 		n.Arch, b2i(n.Builder), b2i(n.Cordoned), b2i(n.ShortEnvironmentDNS), b2i(n.ShortServiceDNS),
-		nodeEngine(n.ContainerEngine), n.EngineVersion,
+		nodeEngine(n.ContainerEngine), n.EngineVersion, n.TailscaleVersion,
 		b2i(n.Runner), b2i(n.DedicatedCI), b2i(n.Ephemeral), n.MachineID, n.CostTier)
 	return mapErr(err, "node")
 }
@@ -381,12 +382,12 @@ func (s *systemStore) UpdateNodeIfSerial(ctx context.Context, n *core.Node, seri
 	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET name = ?, status = ?, backend_ip = ?, public_ip = ?,
 		mesh_relayed = ?, runsc = ?, version = ?, cpu_milli = ?, memory_mb = ?, cert_serial = ?, last_seen = ?, warnings = ?,
 		external_allowlist = ?, external_allowlist_error = ?, external_ports = ?, edge_proxy = ?, edge_port = ?, capacity_reported_at = ?,
-		arch = ?, short_environment_dns = ?, short_service_dns = ?, container_engine = ?, engine_version = ?
+		arch = ?, short_environment_dns = ?, short_service_dns = ?, container_engine = ?, engine_version = ?, tailscale_version = ?
 		WHERE id = ? AND cert_serial = ?`,
 		n.Name, n.Status, n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
 		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), string(wj),
 		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt), n.Arch, b2i(n.ShortEnvironmentDNS), b2i(n.ShortServiceDNS),
-		nodeEngine(n.ContainerEngine), n.EngineVersion, n.ID, serial)
+		nodeEngine(n.ContainerEngine), n.EngineVersion, n.TailscaleVersion, n.ID, serial)
 	if err != nil {
 		return mapErr(err, "node")
 	}
@@ -738,7 +739,7 @@ func pruneChunks(ctx context.Context, q querier, query string, args ...any) erro
 }
 
 const nodeMetricCols = `node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb, ingress_mb,
-	proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb`
+	proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb, headscale_mb`
 
 func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoint) error {
 	if len(points) == 0 {
@@ -764,11 +765,12 @@ func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMet
 			rows.Close()
 		}
 		stmt, err := t.q.PrepareContext(ctx, `INSERT INTO node_metrics(`+nodeMetricCols+`)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(node_id, at) DO UPDATE SET detailed = excluded.detailed, mem_total_mb = excluded.mem_total_mb,
 			mem_used_mb = excluded.mem_used_mb, workloads_mb = excluded.workloads_mb, buildkit_mb = excluded.buildkit_mb,
 			ingress_mb = excluded.ingress_mb, proxies_mb = excluded.proxies_mb, registry_mb = excluded.registry_mb,
-			agent_mb = excluded.agent_mb, panel_mb = excluded.panel_mb, system_other_mb = excluded.system_other_mb`)
+			agent_mb = excluded.agent_mb, panel_mb = excluded.panel_mb, system_other_mb = excluded.system_other_mb,
+			headscale_mb = excluded.headscale_mb`)
 		if err != nil {
 			return mapErr(err, "node metrics")
 		}
@@ -780,7 +782,7 @@ func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMet
 			}
 			if _, err := stmt.ExecContext(ctx,
 				p.NodeID, ts(p.At), p.Detailed, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB, p.IngressMB,
-				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
+				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB, p.HeadscaleMB); err != nil {
 				return mapErr(err, "node metrics")
 			}
 		}
@@ -800,7 +802,7 @@ const latestNodeMetricsQuery = `WITH RECURSIVE seen(nid) AS (
 		SELECT (SELECT MIN(node_id) FROM node_metrics WHERE node_id > nid) FROM seen WHERE nid IS NOT NULL
 	)
 	SELECT m.node_id, m.at, m.detailed, m.mem_total_mb, m.mem_used_mb, m.workloads_mb, m.buildkit_mb, m.ingress_mb,
-		m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb
+		m.proxies_mb, m.registry_mb, m.agent_mb, m.panel_mb, m.system_other_mb, m.headscale_mb
 	FROM seen
 	JOIN node_metrics m ON m.node_id = seen.nid
 		AND m.at = (SELECT MAX(at) FROM node_metrics WHERE node_id = seen.nid AND at >= ?)
@@ -829,7 +831,7 @@ func (s *systemStore) queryNodeMetrics(ctx context.Context, query string, args .
 		var p store.NodeMetricPoint
 		var at int64
 		if err := rows.Scan(&p.NodeID, &at, &p.Detailed, &p.TotalMB, &p.UsedMB, &p.WorkloadsMB, &p.BuildkitMB, &p.IngressMB,
-			&p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB); err != nil {
+			&p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB, &p.HeadscaleMB); err != nil {
 			return nil, err
 		}
 		p.At = fromTS(at)

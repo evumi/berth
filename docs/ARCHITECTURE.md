@@ -70,7 +70,9 @@ the same change.
   (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see
   "Multi-ingress routing" in §10; STUN on UDP
   3478 on the control node for endpoint discovery; UDP 41641 on every node for direct encrypted peer traffic). The panel talks to it **only** through
-  the REST API (`/api/v1`, API key from `BERTH_HEADSCALE_API_KEY`); see §10.
+  the REST API (`/api/v1`, API key from `BERTH_HEADSCALE_API_KEY` or, once Berth keeps it,
+  sealed in the panel's database); see §10. Berth can also operate the container ("Managed
+  Headscale" in §10).
 - **Password hashing** uses OWASP's low-memory equivalent Argon2id tier (`m=7 MiB, t=5, p=1`)
   and runs concurrently without any application-layer lock or queue, so multiple users logging in
   at the same time each start password verification immediately while keeping transient heap ~9×
@@ -1488,10 +1490,11 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
   keeps 7 days at 1-minute resolution.
 - Heartbeat `memory` (`MemoryBreakdown`) splits the node's used memory by owner: service
   containers (summed from `ContainerStats`), buildkitd (`berth.buildkit`), Traefik, east-west
-  proxies and the registry (`berth.system`), and the agent's own VmRSS. The panel averages it per
+  proxies and the registry (`berth.system`), the mesh's Headscale (`berth.headscale` or
+  `berth.panel-move`, else by container name and image), and the agent's own VmRSS. The panel averages it per
   node and minute into `node_metrics` (same 7-day pruning), adds its own resident set to the node
   it runs on (`isControlNode`), and leaves the remainder as OS and other processes. Agents that
-  send no breakdown get totals only.
+  send no breakdown get totals only; a node that reports no Headscale has none (NULL), not 0.
 
 ## 8. Data directories
 
@@ -2248,7 +2251,13 @@ inheritable only for the exec, under `syscall.ForkLock` (no helper process forke
 inherits them), and only for a binary that knows the variable (its name is in the binary): an
 older binary would inherit sockets it never closes, so they are closed instead. Existing upgraded WebSocket/SSE
 connections may still disconnect and require client reconnect; bounded queues do not create
-replication or make an arbitrarily long outage seamless. The independent operator-managed
+replication or make an arbitrarily long outage seamless. Before it hands a listener over, a
+server closes its idle keep-alive connections for up to 300 ms (`internal/agent/handover`), or
+Traefik would write a request to a connection that is about to go. `install.sh` upgrades a
+running agent the same way: it sends SIGUSR2 when both binaries know it and falls back to
+`systemctl restart`. For the restarts that remain (a changed unit, a crash), routes whose
+service is the node's edge or panel relay end with the middleware `berth-restart-wait`, which
+redials for about 10 seconds. The independent operator-managed
 handoff proxy remains available for an explicit pause/drain/final-snapshot workflow.
 
 A panel migration remains single-writer: never run the old and new SQLite panels concurrently.
@@ -2380,6 +2389,49 @@ service) stays, and the move only decides how the new panel reaches it
 configuration, and the target probes the address before the switch); with neither, the new
 panel cannot manage the mesh. When it runs on the panel's machine this blocks the switch,
 since that machine could then never be shut down.
+
+### Managed Headscale
+
+`internal/panel/meshadmin` watches the Headscale the panel uses (health, version, certificates,
+API key, Tailscale versions of the nodes) and, once a platform admin hands the container over,
+operates it: upgrade, rollback, restart, certificate, API key, and the one-click set-up on a
+platform without a mesh. API: "Mesh" in [API.md](API.md).
+
+- **Who does what.** The panel is unprivileged, so it decides and shows progress, and root does
+  the work. The agent command `PanelHeadscale` runs `berth-panel headscale` (after checking the
+  program's digest, as `move-headscale`) in the transient unit `berth-headscale-op`. That unit
+  outlives a restart of the panel and of the agent. It keeps a journal in
+  `/var/lib/berth/headscale-ops`, judges the result itself and goes back by itself; the panel
+  only follows the journal. An operation cut off by a crash or a reboot is taken up again by the
+  agent when it starts, and by the panel while it sees one that is interrupted.
+- **Handing over** stores a record (`mesh_managed`: container, fingerprint of how it was
+  created, Headscale's public key, who renews the certificate). It does not touch the container.
+  Before every operation root compares the fingerprint: a container that was changed by hand is
+  `drift`, and nothing runs until an admin accepts it. Only the images pinned in
+  `internal/core/headscale.go` are operated.
+- **Upgrade.** Pull, stop-free backup (`/var/lib/berth/headscale-backups`, the last three), a
+  trial of the new version on a copy without network, then the switch: the old container is
+  stopped and renamed to `<name>-prev`, the new one gets its settings. Root waits for health,
+  the same public key and the nodes that were online. Otherwise the old container is started
+  again. Going back waits for Docker (up to 10 minutes) and stays `running` in the journal until
+  it worked; it is tried again for at least an hour before the operation ends as `failed`. The
+  backup of the database is restored only when the old version exits by itself twice; the journal
+  says so before the first file changes, so an interrupted restore is finished, not skipped. The
+  previous container stays for 7 days for a manual rollback.
+- **Certificate.** With `cert_mode: berth` the certificate manager issues it (HTTP-01 through the
+  ingress, or DNS-01) and root installs it. A file that is neither the one Berth installed last
+  nor the new one means that another tool writes there: Berth stops and says so.
+- **API key.** Kept sealed under its own purpose in `system_settings`; 90 days, replaced 30 days
+  before the end. The new key is tried before it is stored, and the old one expires afterwards.
+  A key Headscale refuses is replaced through root.
+- **Set-up.** The panel restarts once in between, because what depends on a mesh is built at its
+  start. The stored operation continues after it; if the machine does not join within 10
+  minutes, what was installed is removed and the panel restarts without a mesh. Flags always win
+  over the stored settings.
+- **One maintenance at a time.** `internal/panel/maintenance` is held by a panel upgrade, an
+  agent rollout, a panel move and a Headscale operation, so no two of them overlap.
+- Headscale's data is not in the panel's backup.
+
 See [RECOVERY.md](RECOVERY.md) and [HANDOFF.md](HANDOFF.md).
 
 ## 11. East-west traffic and isolation
@@ -7318,6 +7370,12 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   environment status (`ingress_outages`). The incident keeps which ingress nodes it was, the
   hostname and the reason (`alert_incidents.detail`, migration 0124): the status lists only
   ongoing outages and a notice is read once, and which link it was is the question afterwards.
+- **Mesh.** The five `mesh_*` kinds (platform admins' org) read `alerts.Config.Mesh`, the
+  conditions `meshadmin` last judged; the rule adds the window or the days. The list is taken
+  literally: a condition that cleared stays in it as inactive, which sends the recovery notice, and
+  one that is no longer listed (a certificate host that was removed) closes its incident as a
+  vanished target. Until its first check the source reports every condition as unknown, which
+  keeps open incidents as they are.
 - **State machine.** Per (kind, target) an incident row goes firing → resolved; a partial
   unique index allows one firing incident per target. A firing notice is sent only after the
   row is stored, a resolution notice when the condition clears, and a reminder after
