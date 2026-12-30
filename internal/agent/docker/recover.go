@@ -51,6 +51,7 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 		res.OomKilled = s.OOMKilled
 	}
 	res.RestartCount = int32(ins.RestartCount)
+	lost := r.lostNetwork(ins)
 	switch {
 	case ins.Config.Labels[LabelInstance] != inst:
 		res.Outcome = RecoverMismatch
@@ -61,6 +62,28 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 		res.Outcome = RecoverRestarting
 	case ins.State.Paused:
 		res.Outcome = "paused"
+	case ins.State.Running && lost != "" && req.GetInspectOnly():
+		// A check inside the container can still pass: it only needs loopback.
+		res.Outcome = "unhealthy"
+	case ins.State.Running && lost != "":
+		if _, err := repairAliases(ins, req.GetNetworkAliases()); err != nil {
+			return nil, err // before the stop: a repair that cannot work must not end the process
+		}
+		grace := int(req.GetGraceSeconds())
+		if grace <= 0 {
+			grace = defaultStopWait
+		}
+		// Stopped first: connected while running, a container whose restart then failed would
+		// look repaired, and gVisor does not pick up an interface added after its start. An
+		// interruption here leaves an exited container, which recovery starts like any other.
+		if _, err := r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace}); err != nil {
+			return nil, fmt.Errorf("stop container to reconnect its network: %w", err)
+		}
+		repaired, err := r.startReconnected(ctx, ins, req.GetNetworkAliases())
+		if err != nil {
+			return nil, err
+		}
+		res.Outcome, res.NetworkRepaired = RecoverStarted, repaired
 	case ins.State.Running:
 		res.Outcome = RecoverRunning
 		if h := req.GetHealth(); h != nil {
@@ -95,10 +118,11 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 			res.Outcome = "exited"
 			return res, nil
 		}
-		if err := r.startContainer(ctx, ins.ID); err != nil {
-			return nil, fmt.Errorf("start container: %w", err)
+		repaired, err := r.startReconnected(ctx, ins, req.GetNetworkAliases())
+		if err != nil {
+			return nil, err
 		}
-		res.Outcome = RecoverStarted
+		res.Outcome, res.NetworkRepaired = RecoverStarted, repaired
 	}
 	return res, nil
 }

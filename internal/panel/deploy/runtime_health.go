@@ -156,6 +156,10 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if i == nil {
 		return
 	}
+	if o.networkRepairWaiting(i.ID) {
+		o.scheduleNetworkRepair(*i, i.NodeID, i.ContainerID) // runs once this check releases the service
+		return
+	}
 	os := o.store.Org(i.OrgID)
 	svc, err := os.Service(ctx, i.ServiceID)
 	if err != nil || !probed(i) {
@@ -287,6 +291,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		}
 		return
 	}
+	request.NetworkAliases = o.networkAliases(ctx, i)
 	request.InspectOnly = false // agent rechecks health under the instance lock before restarting
 	// The engine's restart emits a stop event: it is Berth's, not an operator's.
 	o.markRestarting(i.NodeID, i.ID, i.ContainerID, o.cfg.Now().Add(time.Duration(int(request.Health.StartTimeoutSeconds)+int(request.GraceSeconds)+15)*time.Second+restartWindow))
@@ -303,8 +308,11 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s runtime recovery failed (attempt %d of %d): %s", i.ID, n, o.cfg.RecoverMaxAttempts, result.GetError()))
 		return
 	}
+	if result.GetRecoverContainer().GetNetworkRepaired() {
+		o.takeNetworkLost(i.ID)
+	}
 	if result.GetRecoverContainer().GetOutcome() == "started" {
-		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed to recover health; Berth restarted it (attempt %d of %d). Waiting for healthy probes before restoring traffic.", i.ID, n, o.cfg.RecoverMaxAttempts))
+		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed to recover health; Berth restarted it (attempt %d of %d). Waiting for healthy probes before restoring traffic.%s", i.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(result.GetRecoverContainer())))
 	} else {
 		o.refundAttempt(i.ID)
 	}

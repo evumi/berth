@@ -552,6 +552,10 @@ message RunningContainer {
   // Published addresses of RunContainer.extra_ports (container port -> host:port), so the
   // panel follows them like backend_addr when Docker picked the host port.
   map<int32, string> extra_backend_addrs = 5;
+  // The container was created on its environment's network but is no longer attached to it (Docker
+  // 29.0 to 29.9 drops the network when a start fails). Running, it reaches nothing and nothing
+  // reaches it; RecoverContainer reconnects it.
+  bool network_lost = 6;
 }
 
 message Heartbeat {
@@ -1618,6 +1622,9 @@ message RecoverContainer {
   CheckHealth health = 3;
   bool inspect_only = 4;
   int32 grace_seconds = 5;
+  // The instance's names on its network, for a container that lost it (network_lost) and was
+  // created before the agent recorded them in a label. Older agents ignore them.
+  repeated string network_aliases = 6;
 }
 
 // RecoverContainerResult: outcome is started | running | restarting | not_found | mismatch.
@@ -1630,6 +1637,8 @@ message RecoverContainerResult {
   int32 exit_code = 3;
   bool oom_killed = 4;
   int32 restart_count = 5;
+  // The container had lost its network and was reconnected before this start.
+  bool network_repaired = 6;
 }
 
 // RemoveContainer force-removes a managed container. With instance_id (and no container_id) it

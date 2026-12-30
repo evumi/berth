@@ -9,6 +9,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -48,6 +49,8 @@ type recovery struct {
 	restartingTill time.Time // Berth's own restart is in flight: the stop event it causes is not an operator's
 	spentReason    string    // the health reason written when the budget ran out; kept while it stays out
 	reasonKind     healthReasonKind
+	networkLost    bool // the container runs without its network: the next attempt restarts it
+	lossReported   bool // a lost network Berth does not repair itself; reported once
 }
 
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
@@ -60,6 +63,102 @@ func (o *Orchestrator) scheduleRecovery(inst core.Instance, nodeID, containerID 
 // attempt does not count against the budget.
 func (o *Orchestrator) scheduleCleanRestart(inst core.Instance, nodeID, containerID string) {
 	o.scheduleRecoveryOf(inst, nodeID, containerID, cleanExitDelay, true)
+}
+
+// scheduleNetworkRepair arms the recovery of a running container that lost its environment
+// network (RunningContainer.network_lost). It counts against the budget like any other.
+func (o *Orchestrator) scheduleNetworkRepair(inst core.Instance, nodeID, containerID string) {
+	o.recoverMu.Lock()
+	r := o.recoveries[inst.ID]
+	if r == nil || r.container != containerID || r.node != nodeID {
+		r = &recovery{node: nodeID, container: containerID}
+		o.recoveries[inst.ID] = r
+	}
+	r.networkLost = true
+	o.recoverMu.Unlock()
+	o.scheduleRecovery(inst, nodeID, containerID, 0)
+}
+
+// takeNetworkLost reads and clears the mark scheduleNetworkRepair left.
+func (o *Orchestrator) takeNetworkLost(instID string) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || !r.networkLost {
+		return false
+	}
+	r.networkLost = false
+	return true
+}
+
+func (o *Orchestrator) markNetworkLost(instID string) {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	if r := o.recoveries[instID]; r != nil {
+		r.networkLost = true
+	}
+}
+
+// networkRepairWaiting reports a repair that was skipped, because a deployment held the service,
+// and that nothing has armed since. The runtime health loop arms it again.
+func (o *Orchestrator) networkRepairWaiting(instID string) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	return r != nil && r.networkLost && r.cancel == nil && !r.stopped && !r.exhausted
+}
+
+// reportLossOnce is true the first time it is called for a container.
+func (o *Orchestrator) reportLossOnce(instID, nodeID, containerID string) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || r.container != containerID || r.node != nodeID {
+		r = &recovery{node: nodeID, container: containerID}
+		o.recoveries[instID] = r
+	}
+	first := !r.lossReported
+	r.lossReported = true
+	return first
+}
+
+// networkAliases are the names a new container of inst would get on its environment's network
+// (appSpec, cluster.go), for one that lost them. nil when they cannot be told.
+func (o *Orchestrator) networkAliases(ctx context.Context, inst *core.Instance) []string {
+	os := o.store.Org(inst.OrgID)
+	svc, err := os.Service(ctx, inst.ServiceID)
+	if err != nil {
+		return nil
+	}
+	env, err := os.Environment(ctx, inst.EnvironmentID)
+	if err != nil {
+		return nil
+	}
+	aliases := []string{svc.Slug}
+	if databases.Replicated(svc) && inst.Member != databases.ProxyMember {
+		aliases = memberAliases(svc, inst.Member)
+	} else if duckdb.PeerAddressed(svc) {
+		aliases = append(aliases, duckdb.InstanceAlias(svc.Slug, inst.ID))
+	}
+	return serviceNetworkAliases(aliases, svc, env)
+}
+
+// memberAliases are a database member's names: its own, and the service's when clients reach
+// members without a proxy.
+func memberAliases(svc *core.Service, m int) []string {
+	aliases := []string{databases.MemberAlias(svc.Slug, m)}
+	if !databases.UsesProxy(svc.Source.DatabaseKind) {
+		aliases = append(aliases, svc.Slug)
+	}
+	return aliases
+}
+
+// networkRepairedNote ends a recovery's timeline entry when the container had lost its network.
+func networkRepairedNote(r *agentpb.RecoverContainerResult) string {
+	if !r.GetNetworkRepaired() {
+		return ""
+	}
+	return " Its environment network was missing and was reconnected (a fault in Docker 29.0 to 29.9 after a failed start; Docker 29.10 fixes it)."
 }
 
 func (o *Orchestrator) scheduleRecoveryOf(inst core.Instance, nodeID, containerID string, delay time.Duration, free bool) {
@@ -354,9 +453,24 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 		}
 		return
 	}
-	res, err := o.agents.Send(rctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RecoverContainer{
-		RecoverContainer: &agentpb.RecoverContainer{InstanceId: inst.ID, ContainerId: containerID},
-	}})
+	req := &agentpb.RecoverContainer{InstanceId: inst.ID, ContainerId: containerID, NetworkAliases: o.networkAliases(rctx, inst)}
+	lost := o.takeNetworkLost(inst.ID)
+	if lost {
+		if svc, err := os.Service(rctx, inst.ServiceID); err == nil {
+			req.GraceSeconds = int32(svc.StopGrace)
+		}
+		// The agent waits up to the stop grace, which may be longer than RunTimeout.
+		wait := o.cfg.RunTimeout + time.Duration(req.GraceSeconds)*time.Second
+		var done context.CancelFunc
+		rctx, done = context.WithTimeout(ctx, wait)
+		defer done()
+		// The restart emits a stop event: it is Berth's, not an operator's.
+		o.markRestarting(inst.NodeID, inst.ID, containerID, o.cfg.Now().Add(wait+restartWindow))
+	}
+	res, err := o.agents.Send(rctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RecoverContainer{RecoverContainer: req}})
+	if lost {
+		o.markRestarting(inst.NodeID, inst.ID, containerID, o.cfg.Now().Add(restartWindow))
+	}
 	if err != nil {
 		// Not delivered (old agent, node away): no attempt was made. The node's next Hello
 		// reports the container again.
@@ -371,26 +485,35 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 		if n == 0 {
 			attempt = "restart after a clean exit"
 		}
-		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-			"Instance %s exited and the container engine did not restart it. Berth could not start it again (%s): %s",
-			inst.ID, attempt, res.GetError()))
+		msg := "Instance %s exited and the container engine did not restart it. Berth could not start it again (%s): %s"
+		if lost {
+			msg = "Instance %s runs without its environment network, so nothing reaches it. Berth could not reconnect it (%s): %s"
+		}
+		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(msg, inst.ID, attempt, res.GetError()))
 		o.log.Warn("container recovery failed", "instance", inst.ID, "attempt", n, "err", res.GetError())
 		// Release the service slot before arming the next attempt, including zero-delay clocks.
 		release()
+		if lost {
+			o.markNetworkLost(inst.ID)
+		}
 		o.scheduleRecovery(*inst, inst.NodeID, containerID, o.recoveryDelay(inst.ID))
 		return
 	}
 	r := res.GetRecoverContainer()
 	switch r.GetOutcome() {
 	case "started":
-		if n == 0 {
+		if r.GetNetworkRepaired() && r.GetState() == "running" {
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-				"Instance %s exited with code 0 after running for at least %s; Berth started it again. A running service that exits cleanly is restarted like Compose's restart: unless-stopped, and this does not count against the restart limit.",
-				inst.ID, cleanExitMinRun))
+				"Instance %s was running without a network; Berth restarted it (attempt %d of %d).%s",
+				inst.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(r)))
+		} else if n == 0 {
+			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+				"Instance %s exited with code 0 after running for at least %s; Berth started it again. A running service that exits cleanly is restarted like Compose's restart: unless-stopped, and this does not count against the restart limit.%s",
+				inst.ID, cleanExitMinRun, networkRepairedNote(r)))
 		} else {
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-				"Instance %s exited with code %d and the container engine did not restart it. Berth started it again (attempt %d of %d).",
-				inst.ID, r.GetExitCode(), n, o.cfg.RecoverMaxAttempts))
+				"Instance %s exited with code %d and the container engine did not restart it. Berth started it again (attempt %d of %d).%s",
+				inst.ID, r.GetExitCode(), n, o.cfg.RecoverMaxAttempts, networkRepairedNote(r)))
 		}
 		o.log.Warn("container recovered", "instance", inst.ID, "node", inst.NodeID, "attempt", n, "exit_code", r.GetExitCode(), "oom_killed", r.GetOomKilled())
 	case "running", "restarting":

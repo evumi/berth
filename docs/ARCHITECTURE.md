@@ -433,6 +433,19 @@ previous live deployment once the new one is live.
    against these attempts (Compose's restart: unless-stopped). An explicit `docker stop` of a serving
    instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
    are never sent the command.
+   **Lost networks.** Docker 29.0 to 29.9 removes a container's network when a start fails
+   (moby/moby#53928), so the next start succeeds with loopback only. The agent compares
+   `HostConfig.NetworkMode` with the attached networks before each recovery start and connects
+   the network again first, under the names in the label `berth.network_aliases` or, for
+   containers created before that label, `RecoverContainer.network_aliases`. A container
+   already running that way is reported in Hello (`RunningContainer.network_lost`) and is
+   reconnected and restarted once within the same attempt budget. Members of Redis and libSQL
+   clusters are only reported on the timeline: they must not come back in place. A node on an affected
+   Docker version carries a warning.
+   To avoid the failed start itself, an agent on a mesh node sets `net.ipv4.ip_nonlocal_bind`
+   (`internal/agent/meshboot.go`), so ports can be published before Tailscale has added the mesh
+   address, and orders `docker.service` after `tailscaled.service`. Docker never waits for the
+   address: the control node's Headscale runs in Docker, and each would wait for the other.
    After a node reboot every instance the reboot left exited is recovered, not one per
    service: recoveries of a service take turns, and an attempt that finds another one waits
    and re-arms instead of being dropped (a deployment still takes precedence). A database

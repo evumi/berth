@@ -681,10 +681,7 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 			r.event(ctx, "", fmt.Sprintf("The PGDATA variable is ignored: Berth keeps this database's data in %s, on its volume.", data[databases.EnvPGDATA]))
 		}
 	}
-	aliases := []string{c.alias(m)}
-	if !databases.UsesProxy(c.kind) {
-		aliases = append(aliases, r.svc.Slug)
-	}
+	aliases := memberAliases(r.svc, m)
 	var vols []*agentpb.VolumeMount
 	for _, v := range r.svc.Volumes {
 		vols = append(vols, &agentpb.VolumeMount{Name: databases.MemberVolume(r.volumeName(v.Name), m), MountPath: v.MountPath})

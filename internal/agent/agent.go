@@ -263,6 +263,17 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if joined {
 		mn.meshIP = cfg.BackendIP
 	}
+	if deps.Runtime == nil && geteuid() == 0 {
+		boot := newMeshBoot(cfg.Engine.EngineKind())
+		mn.prepareBoot = func(ctx context.Context) {
+			if err := boot.ensure(ctx); err != nil {
+				cfg.Logger.Warn("could not prepare the host for a reboot: containers may fail to start before the mesh address exists", "err", err)
+			}
+		}
+		if joined {
+			mn.prepareBoot(ctx)
+		}
+	}
 	routes := &traefik.Writer{
 		Dir:       cfg.TraefikDynamicDir,
 		StateFile: filepath.Join(cfg.DataDir, "traefik", "routes-state.json"),

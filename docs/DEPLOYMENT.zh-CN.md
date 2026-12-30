@@ -888,6 +888,7 @@ sudo systemctl start berth-panel
 | node online 但跨节点 502/503 | backend IP 是否仍 loopback、mesh ACL、后端端口、健康状态 | 先验证入口到实际后端，再重部署测试服务 |
 | 非控制入口的面板/Preview 登录失败 | panel HTTP 是否仅绑定 `127.0.0.1` | 改为入口可达的私网 listener，并限制防火墙 |
 | agent 连不上新域名 | `:7001`、DNS only、endpoint SAN、旧节点支持情况 | 保留旧地址，修复新链路后逐台确认 |
+| 节点重启后容器在运行，但访问不到 | `docker inspect -f '{{json .NetworkSettings.Networks}}' <容器>` 输出 `{}`；Docker 为 29.0 至 29.9 | agent 连上面板后 Berth 会自动补回网络（见部署时间线）；把 Docker 升级到 29.10.0 或更高 |
 | 节点公网域名没有网页 | 节点角色、是否存在 HTTP router | 该字段不是网站；按数据库 TCP 或真正服务域名验证 |
 | mesh 一直未就绪 | tailscaled、TUN、Headscale API Key/ACL、TLS | 检查 panel/agent 日志；不要绕过 mesh 检查强行调度 |
 | 只有 DERP、速度慢 | UDP 41641、STUN、NAT、云安全组 | 修直连并实测；不是换一个域名就能解决 |

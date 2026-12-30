@@ -248,8 +248,22 @@ func (a *autoMoveIn) prepareHeadscale(ctx context.Context, b *panelmove.Bundle, 
 	return nil
 }
 
-// hostPortFree binds the port for a moment.
+// hostPortFree binds the port for a moment. A specific address must be one of this host's: on a
+// mesh node binding any other succeeds too (net.ipv4.ip_nonlocal_bind, internal/agent/meshboot.go).
 func hostPortFree(network, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() {
+		own, err := net.InterfaceAddrs()
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(own, func(a net.Addr) bool { n, ok := a.(*net.IPNet); return ok && n.IP.Equal(ip) }) {
+			return fmt.Errorf("%s is not an address of this node", host)
+		}
+	}
 	switch network {
 	case "udp":
 		c, err := net.ListenPacket("udp", addr)

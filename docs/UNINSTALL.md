@@ -133,6 +133,11 @@ recreates it.
 | `berth-dataplane.service` | both installers, or the agent itself | `/etc/systemd/system/berth-dataplane.service` |
 | `berth-panel.service` | control-node installer, or `berth-panel move-in` | `/etc/systemd/system/berth-panel.service` |
 | `berth-panel-move-in.service` | agent, transient (`systemd-run`) during a panel move | none |
+| `docker.service` (a drop-in) | agent, on mesh nodes | `/etc/systemd/system/docker.service.d/60-berth-mesh.conf` |
+
+On mesh nodes the agent also writes `/etc/sysctl.d/60-berth-mesh.conf`
+(`net.ipv4.ip_nonlocal_bind = 1`). The script removes both files; the running kernel keeps the
+setting until the next reboot.
 
 ```sh
 sudo systemctl stop berth-panel-move-in     # transient: stop only, it cannot be disabled
