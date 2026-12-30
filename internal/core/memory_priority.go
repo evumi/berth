@@ -13,11 +13,13 @@ const (
 
 // OOM score adjustments, in thousandths of the node's memory added to a process's own use. All
 // are positive: Berth's platform containers and the host's processes stay at 0, behind every
-// user container, and a rootless engine may not lower a score.
+// user container, and a rootless engine may not lower a score. The steps are as wide as the range
+// allows: the order of two classes only turns around when the more important container uses about
+// half of the node's memory more than the other, so a large database outlives small services.
 const (
-	OOMScoreHigh   = 100
-	OOMScoreNormal = 400
-	OOMScoreLow    = 800
+	OOMScoreHigh   = 10
+	OOMScoreNormal = 500
+	OOMScoreLow    = 1000
 	// OOMScoreDisposable is for work that can be repeated: builds, sandboxes and CI runners.
 	OOMScoreDisposable = OOMScoreLow
 )

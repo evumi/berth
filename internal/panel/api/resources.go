@@ -8,6 +8,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capacity"
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Capacity reports the same eligible worker inventory used for resource defaults.
@@ -58,7 +59,9 @@ type orgCapacity struct {
 	Allocatable   capacity.Resources `json:"allocatable"`
 	EligibleNodes int                `json:"eligible_nodes"`
 	UnknownNodes  int                `json:"unknown_nodes"`
-	// The eligible workers' measured memory (all teams and the system together); null when unknown.
+	// The eligible workers' measured memory (all teams and the system together), for platform
+	// admins only: next to MemoryUse it would tell a member what the other teams use. Null when
+	// unknown or not an admin.
 	MemoryUsedMB   *int               `json:"memory_used_mb"`
 	MemoryFreeMB   *int               `json:"memory_free_mb"`
 	Planning       capacity.Resources `json:"planning"`
@@ -83,17 +86,22 @@ type memoryUse struct {
 	Reported  int `json:"reported"`
 }
 
-func (s *server) orgMemoryUse(ctx context.Context, orgID string) (memoryUse, error) {
+func (s *server) orgMemoryUse(ctx context.Context, os store.OrgStore) (memoryUse, error) {
 	var out memoryUse
-	insts, err := s.d.Store.System().AllLiveInstances(ctx)
+	projects, err := os.Projects(ctx)
 	if err != nil {
 		return out, err
 	}
+	var insts []core.Instance
+	for _, p := range projects {
+		l, err := os.ProjectServiceInstances(ctx, p.ID)
+		if err != nil {
+			return out, err
+		}
+		insts = append(insts, l...)
+	}
 	byNode := map[string]map[string]int{} // node -> this org's reported instances
 	for _, inst := range insts {
-		if inst.OrgID != orgID {
-			continue
-		}
 		out.Instances++
 		used, seen := byNode[inst.NodeID]
 		if !seen && s.d.EdgeAgents != nil {
@@ -130,7 +138,7 @@ func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	use, err := s.orgMemoryUse(r.Context(), o.ID)
+	use, err := s.orgMemoryUse(r.Context(), s.quotaOrg(os))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -141,6 +149,9 @@ func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
 	// The inherited budget is the planning capacity (as enforced); allocatable is what can
 	// take new work right now.
 	defaults := core.Org{MaxMemoryMB: c.Planning.MemoryMB, MaxCPUMilli: c.Planning.CPUMilli}
+	if !s.isPlatformAdmin(r.Context(), s.user(r).ID) {
+		c.MemoryUsedMB, c.MemoryFreeMB = nil, nil
+	}
 	writeJSON(w, http.StatusOK, quotaView{
 		CPUAccounting: q.CPUAccounting(o),
 		Limits:        limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u, MemoryUse: use,

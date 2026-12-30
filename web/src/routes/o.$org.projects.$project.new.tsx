@@ -10,6 +10,7 @@ import { q, qk } from '@/lib/queries'
 import type { CreateServiceInput, Service, ServiceKind, Strategy } from '@/lib/types'
 import { cn, fmtCpu, fmtMem, generatedHostname, guessName, serviceSlug } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
+import { minMemoryRequest } from '@/lib/resources'
 import { cleanArgs } from '@/lib/command'
 import { credentialMatches } from '@/lib/db-options'
 import { checkApplies, needsCredential, pullHost, useRegistryCheck } from '@/lib/registry-check'
@@ -1015,7 +1016,7 @@ function Advanced({ form, v, org, project }: { form: any; v: Values; org: string
                 {num('cpu', t.wizard.cpu, undefined, { min: 0.01, step: 0.01 })}
                 {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint, { min: 0, max: Math.round(Number(v.cpu) * 1000), step: 1 })}
                 {num('memoryMb', t.wizard.memory, undefined, { min: 64, step: 64 })}
-                {num('memoryRequest', t.wizard.memoryRequest, t.wizard.memoryRequestHint, { min: 0, max: Number(v.memoryMb) || undefined, step: 1 })}
+                {num('memoryRequest', t.wizard.memoryRequest, t.wizard.memoryRequestHint, { min: minMemoryRequest(Number(v.memoryRequest), Number(v.memoryMb)), max: Number(v.memoryMb) || undefined, step: 1 })}
               </div>
               <form.Field name="command">
                 {(f: any) => (

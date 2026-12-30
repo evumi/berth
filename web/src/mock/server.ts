@@ -256,7 +256,7 @@ on('GET', '/orgs/:org', (m) => {
 })
 on('GET', '/orgs/:org/quota', (m) => {
   const o = F.orgs.find((x) => x.id === m[1])
-  return o ? json(200, mockOrgQuota(o, capacityScenario)) : err(404, 'not_found', 'org not found')
+  return o ? json(200, mockOrgQuota(o, capacityScenario, platformAdmin)) : err(404, 'not_found', 'org not found')
 })
 on('PATCH', '/orgs/:org', (m, b) => {
   const o = F.orgs.find((x) => x.id === m[1])

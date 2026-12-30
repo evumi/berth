@@ -17,6 +17,7 @@ import { q, qk } from '@/lib/queries'
 import { ownVolumes, type DuckDB, type DuckDBStorage, type DuckDBWriter, type MemoryPriority, type Service, type Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
+import { minMemoryRequest } from '@/lib/resources'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
 import { isOtelConfigurableService } from '@/lib/otel'
 import { commandPatch } from '@/lib/command'
@@ -295,7 +296,7 @@ function SettingsTab() {
     <form.Field name={name}>
       {(f) => (
         <Field label={label} hint={hint} htmlFor={`s-${name}`}>
-          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? minReplicas : name === 'cpuRequest' || name === 'memoryRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'memoryRequest' ? Number(v.memoryMb) || undefined : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
+          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? minReplicas : name === 'cpuRequest' ? 0 : name === 'memoryRequest' ? minMemoryRequest(Number(v.memoryRequest), Number(v.memoryMb)) : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'memoryRequest' ? Number(v.memoryMb) || undefined : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
         </Field>
       )}
     </form.Field>

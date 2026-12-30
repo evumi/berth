@@ -5498,12 +5498,13 @@ user container gets an `oom_score_adj` when it is created (`core.Service.OOMScor
 | Containers | Score |
 |---|---|
 | Berth's own (Traefik, environment proxies), the agent, the panel, the host | 0 |
-| Databases and their proxies, platform services; `memory_priority: high` | 100 |
-| Other services; `memory_priority: normal` | 400 |
-| Previews (always); `memory_priority: low`; builds, sandboxes, CI runners | 800 |
+| Databases and their proxies, platform services; `memory_priority: high` | 10 |
+| Other services; `memory_priority: normal` | 500 |
+| Previews (always); `memory_priority: low`; builds, sandboxes, CI runners | 1000 |
 
 Higher goes first; the score adds that many thousandths of the node's memory to the process's
-own use, so it is a strong order, not an absolute one. Scores are never negative (a rootless
+own use, so it is a strong order, not an absolute one: it turns around only when a container uses
+about half of the node's memory more than one of the next class. Scores are never negative (a rootless
 engine may not lower one). Older agents ignore the field, and an engine cannot change it on an
 existing container: a container created before the upgrade stays at 0, ahead of redeployed
 databases, until its service is redeployed. The buildkitd container is recreated once idle.

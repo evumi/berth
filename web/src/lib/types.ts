@@ -77,7 +77,7 @@ export interface ClusterCapacity {
   /** In-service workers' allocatable capacity, connected or not: the inherited team budget. Absent on older panels. */
   planning?: ResourceAmounts
   planning_nodes?: number
-  /** Measured memory of the eligible workers; null when one has not reported. */
+  /** Measured memory of the eligible workers; null when one has not reported, or for a team member who is no platform admin. */
   memory_used_mb?: number | null
   memory_free_mb?: number | null
   reserve_percent: number

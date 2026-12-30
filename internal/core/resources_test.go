@@ -36,6 +36,14 @@ func TestMemoryRequest(t *testing.T) {
 	}
 }
 
+// The kernel adds a process's share of the node's memory (in thousandths) to its score: a database
+// using 40% of the node must still outlive a web service using 2%, and that one a preview.
+func TestOOMScoreOrderHoldsForLargeDatabases(t *testing.T) {
+	if OOMScoreHigh+400 >= OOMScoreNormal+20 || OOMScoreNormal+400 >= OOMScoreLow+20 {
+		t.Fatalf("scores %d/%d/%d are too close", OOMScoreHigh, OOMScoreNormal, OOMScoreLow)
+	}
+}
+
 func TestOOMScoreAdj(t *testing.T) {
 	db := Source{Type: SourceDatabase}
 	for _, tt := range []struct {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capacity"
 )
 
 func TestMemoryReservationValidationAndPatch(t *testing.T) {
@@ -72,3 +73,30 @@ func TestQuotaReportsMeasuredMemoryOfThisOrgOnly(t *testing.T) {
 		t.Fatalf("memory use = %+v", q.MemoryUse)
 	}
 }
+
+// The whole cluster's measured memory would tell a member what the other teams use.
+func TestQuotaClusterMemoryIsForPlatformAdmins(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	used, free := 900, 100
+	h.s.d.Capacity = fixedCapacity{capacity.Snapshot{Summary: capacity.Summary{MemoryUsedMB: &used, MemoryFreeMB: &free}}}
+	var q quotaView
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/quota", nil, &q)
+	if q.Capacity.MemoryUsedMB == nil || *q.Capacity.MemoryUsedMB != 900 || q.Capacity.MemoryFreeMB == nil {
+		t.Fatalf("admin capacity = %+v", q.Capacity)
+	}
+	viewer := h.createUser("viewer@example.com", "correct horse battery")
+	must(t, h.db.Org(w.orgA).AddMember(context.Background(), viewer.ID, core.RoleViewer))
+	c := h.login("viewer@example.com", "correct horse battery")
+	q = quotaView{}
+	c.must(200, "GET", "/orgs/"+w.orgA+"/quota", nil, &q)
+	if q.Capacity.MemoryUsedMB != nil || q.Capacity.MemoryFreeMB != nil {
+		t.Fatalf("a viewer sees the cluster's memory: %+v", q.Capacity)
+	}
+}
+
+type fixedCapacity struct{ snap capacity.Snapshot }
+
+func (f fixedCapacity) Inventory(context.Context) (capacity.Snapshot, error) { return f.snap, nil }
+func (f fixedCapacity) Snapshot(context.Context) (capacity.Snapshot, error)  { return f.snap, nil }
+func (f fixedCapacity) Defaults(context.Context) (core.Org, error)           { return core.Org{}, nil }

@@ -3162,7 +3162,8 @@ fallback. A positive explicit org/platform quota is never rewritten when nodes c
 `GET /orgs/{org}/quota` returns `limits` and `defaults` with the four `max_*` fields,
 `usage: {services, memory_mb, memory_request_mb, cpu_milli, cpu_request_milli, previews}`, `cpu_accounting`, `memory_use` and `capacity`. The latter includes only
 `at`, `hardware`, `reserved`, `allocatable`, `eligible_nodes`, `unknown_nodes`, `planning`, `planning_nodes`, `reserve_percent`,
-and the eligible workers' measured `memory_used_mb` / `memory_free_mb` (null when one has not reported);
+and the eligible workers' measured `memory_used_mb` / `memory_free_mb` (platform admins only; null for
+others and when a worker has not reported);
 it exposes neither node identities nor other orgs' allocations. The UI uses this response,
 not its own fallback constants. Quota resource usage is the configured footprint: all services'
 `max(1, replicas)` × per-instance values, regardless of running state (CPU requests for inherited

@@ -184,6 +184,10 @@ func (s *server) checkDemoService(r *http.Request, svc *core.Service) error {
 		if svc.Resources.MemoryMB > demo.MaxServiceMemoryMB {
 			return invalid("resources.memory_mb", fmt.Sprintf("demo mode limits each service to at most %d MB of memory", demo.MaxServiceMemoryMB))
 		}
+		// The quota counts reservations; a smaller one would let a visitor use several times it.
+		if svc.Resources.MemoryRequest() < svc.Resources.MemoryMB {
+			return invalid("resources.memory_request_mb", "demo mode reserves each service's whole memory limit; set memory_request_mb to 0")
+		}
 		if svc.Resources.CPUMilli > demo.MaxServiceCPUMilli {
 			return invalid("resources.cpu_milli", fmt.Sprintf("demo mode limits each service to at most %d mCPU", demo.MaxServiceCPUMilli))
 		}
@@ -205,8 +209,8 @@ func (s *server) clampDemoServiceForImport(r *http.Request, svc *core.Service) {
 	}
 	if svc.Resources.MemoryMB > demo.MaxServiceMemoryMB {
 		svc.Resources.MemoryMB = demo.MaxServiceMemoryMB
-		svc.Resources.MemoryRequestMB = min(svc.Resources.MemoryRequestMB, svc.Resources.MemoryMB)
 	}
+	svc.Resources.MemoryRequestMB = 0 // as checkDemoService: the whole limit
 	if svc.Resources.CPUMilli > demo.MaxServiceCPUMilli {
 		svc.Resources.CPUMilli = demo.MaxServiceCPUMilli
 	}

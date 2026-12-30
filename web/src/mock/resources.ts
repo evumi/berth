@@ -66,7 +66,7 @@ export function mockNodeResources(): NodeResourceList {
   return { at: new Date().toISOString(), summary, items, next: '' }
 }
 
-export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
+export function mockOrgQuota(org: Org, scenario: string, admin: boolean): OrgQuota {
   const snapshot = mockNodeResources()
   const { allocated: _allocated, available: _available, cpu_limit_milli: _limits, ...capacity } = snapshot.summary
   const defaults = {
@@ -115,7 +115,8 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
     cpu_accounting: org.max_cpu_milli > 0 || scenario === 'custom' ? 'limits' : 'requests',
     defaults,
     usage,
-    capacity: { ...capacity, at: snapshot.at },
+    // The panel shows the cluster's measured memory to platform admins only.
+    capacity: { ...capacity, ...(admin ? {} : { memory_used_mb: null, memory_free_mb: null }), at: snapshot.at },
     limits: {
       max_services: org.max_services || defaults.max_services,
       max_static_sites: org.max_static_sites || defaults.max_static_sites,
