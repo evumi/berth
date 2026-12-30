@@ -826,6 +826,7 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
 
 ### 升级与离线安装
 
+- 带内存预留的版本：团队内存配额改按每个服务的预留计算。预留默认等于整个上限，不调低就没有变化。节点内存用完时停容器的先后顺序需要新 agent，并且在创建容器时才设定。升级前创建的容器会**最后**才被停，排在重新部署过的数据库之后，所以 agent 升级完后要**把所有服务重新部署一次，数据库也包括在内**（见 ARCHITECTURE “Memory reservations and OOM priority”）。
 - 带读地址的版本（`POSTGRES_READ_URL`、`MYSQL_READ_URL`、`REDIS_READ_URL`）：PostgreSQL 和 MySQL 的代理脚本变了，所以**升级后每个 PostgreSQL 和 MySQL 数据库的第一次部署会替换一次代理**。这些数据库的客户端在旧代理排空时重连一次，由代理持有的外部端口在新代理健康前拒绝外部连接；请安排好这次部署（见 ARCHITECTURE §16b "Read entries"）。先升级 panel 再升级 agent；`--db-read-max-lag`（默认 30 秒）决定落后的副本何时离开读入口。Redis 读端口由 agent forwarder 提供；仍用 HAProxy 的数据库由 HAProxy 代理提供（没有延迟阈值）。
 - 区域服务、对象存储集群、数据库迁移和 Podman forwarder 的版本（v0.2.1）。先升级 panel，再升级每个 agent；大多数功能需要新 agent，旧 agent 保持旧行为（没有网关、没有区域单元、没有读热备），控制台会按节点说明。
   - **Podman 节点：** agent 升级后 forwarder 开始运行（§7.5）。升级前创建的容器仍用引擎自带的 DNS，算旧容器：**把应用重新部署一次**（数据库在下次部署时）才会切到 forwarder。在那之前复制型 Redis 仍用 HAProxy。
