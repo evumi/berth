@@ -126,7 +126,7 @@ docker image ls --filter label=berth.org
 
 `berth-headscale`（DEPLOYMENT.zh-CN.md 8.3）是你自己启动的容器，没有标签。脚本只在 `--purge` 且其镜像为 `headscale/headscale` 时删除它。
 
-拉取的镜像会保留，不需要的自行删除，例如 `docker image rm traefik:v3.5.4 registry:2`；主机上没有其他需要镜像的东西时可用 `docker image prune -a`。purge 删除带多个 tag 的 Berth 镜像时，先逐个删 tag，再按 ID 删除。
+拉取的镜像会保留，不需要的自行删除，例如 `docker image rm traefik:v3.8.3 registry:2`；主机上没有其他需要镜像的东西时可用 `docker image prune -a`。purge 删除带多个 tag 的 Berth 镜像时，先逐个删 tag，再按 ID 删除。
 
 安装器的 gVisor 检查会拉取 `busybox:1.37`，并创建随后删除的 `berth-gvisor-<tmp>` 网络。安装中断时该网络可能残留；它没有标签，脚本只列出不删除：`docker network ls | grep berth-gvisor-`，再 `docker network rm <名称>`。`busybox:1.37` 没有其他用途时也可删除。
 

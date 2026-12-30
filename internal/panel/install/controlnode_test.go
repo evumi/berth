@@ -50,6 +50,11 @@ func TestControlInstallerPins(t *testing.T) {
 	if !strings.HasSuffix(s, "\nmain \"$@\"\n") {
 		t.Fatal("scripts/install.sh must end with the single main call (a truncated download does nothing)")
 	}
+	pullIdx := strings.Index(s, `docker pull --quiet "$TRAEFIK_IMAGE"`)
+	rmIdx := strings.Index(s, `docker rm -f "$TRAEFIK_NAME"`)
+	if pullIdx < 0 || rmIdx < 0 || pullIdx > rmIdx {
+		t.Fatalf("scripts/install.sh must pull $TRAEFIK_IMAGE before removing $TRAEFIK_NAME (pull=%d rm=%d)", pullIdx, rmIdx)
+	}
 }
 
 func TestControlInstallerSyntax(t *testing.T) {

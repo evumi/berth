@@ -29,12 +29,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 )
 
-const traefikImage = "traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad17675776dc8d37359deae3291895bdaa008c1b9972"
+const traefikImage = core.TraefikImage
 
 func selfSigned(t *testing.T, names ...string) tls.Certificate {
 	t.Helper()

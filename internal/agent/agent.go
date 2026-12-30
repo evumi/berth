@@ -474,6 +474,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 						a.log.Warn("unfinished ingress could not be closed; retrying in background")
 						a.disp.ingress.lease = time.AfterFunc(time.Second, a.disp.ingress.expire)
 					}
+				} else {
+					go a.disp.ingress.reconcileTraefikImage(ctx)
 				}
 				defer a.disp.ingress.close()
 			}

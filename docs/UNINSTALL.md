@@ -179,7 +179,7 @@ label. Remove containers first, then networks, then (purge) volumes and images.
 script removes it with `--purge` only, and only when its image is `headscale/headscale`.
 
 Pulled images stay. Remove the ones you no longer want yourself, for example
-`docker image rm traefik:v3.5.4 registry:2`, or `docker image prune -a` if nothing else on the host
+`docker image rm traefik:v3.8.3 registry:2`, or `docker image prune -a` if nothing else on the host
 needs its images. The purge removes a Berth image with several tags tag by tag, then by ID.
 
 The installers' gVisor check pulls `busybox:1.37` and creates a `berth-gvisor-<tmp>` network that

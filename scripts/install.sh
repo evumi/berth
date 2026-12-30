@@ -23,7 +23,7 @@ RELEASE_URL='https://releases.evumi.dev/berth'
 # minisign public key that signs SHA256SUMS (internal/panel/updates.ReleasePublicKey).
 RELEASE_PUBKEY='RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK'
 # Pinned Traefik for ingress nodes (internal/panel/install.DefaultTraefikImage).
-TRAEFIK_IMAGE='traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad17675776dc8d37359deae3291895bdaa008c1b9972'
+TRAEFIK_IMAGE='traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09'
 
 # Layout. The panel binary lives in a directory owned by the panel's user: its self-update
 # writes the new binary next to the running one (symlinks resolved), renames it into place and
@@ -1462,10 +1462,12 @@ start_traefik() {
 		info "$TRAEFIK_NAME is running with this configuration"
 		return
 	fi
+	if ! docker image inspect "$TRAEFIK_IMAGE" >/dev/null 2>&1; then
+		docker pull --quiet "$TRAEFIK_IMAGE" >/dev/null || die "could not pull $TRAEFIK_IMAGE; the running Traefik, if any, was left alone"
+	fi
 	if docker container inspect "$TRAEFIK_NAME" >/dev/null 2>&1; then
 		docker rm -f "$TRAEFIK_NAME" >/dev/null
 	fi
-	docker pull --quiet "$TRAEFIK_IMAGE" >/dev/null || die "could not pull $TRAEFIK_IMAGE"
 	docker run -d --name "$TRAEFIK_NAME" --restart unless-stopped --network host \
 		--label berth.system=traefik --label "berth.install.config=$conf" \
 		--log-opt max-size=10m --log-opt max-file=3 \

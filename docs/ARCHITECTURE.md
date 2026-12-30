@@ -56,6 +56,10 @@ the same change.
   `berth-dataplane.service`; without systemd the agent starts it as a detached process.
 - **Traefik v3** per ingress node, `network_mode: host`, file provider watching
   `<agent data dir>/traefik/dynamic/`. The agent writes files atomically (temp file + rename).
+  The image is pinned by multi-arch digest in `core.TraefikImage`; on startup an upgraded agent
+  reconciles any running Berth-owned `berth-traefik` still on an earlier digest in
+  `core.PreviousTraefikImages` by pulling the new image first, swapping under the ingress lock,
+  and rolling back to the previous image if start fails (unmanaged containers are left alone).
 - **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
   tests use the pinned `headscale/headscale` image), `policy.mode: database`, embedded DERP
   (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see
