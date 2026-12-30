@@ -533,6 +533,8 @@ type Capabilities struct {
 	// DBReadRoutes: the agent serves DatabaseControl proxy_read and RedisRoute.read_members
 	// (Hello.db_read_routes).
 	DBReadRoutes bool
+	// DBWriteRoute: the agent serves DatabaseControl proxy_route (Hello.db_write_route).
+	DBWriteRoute bool
 	// RegionalCells: understands the per-node EnvKV/EnvQueues backends of regional Valkey cells
 	// and EnvKV.read_backend (Hello.regional_cells). False: it is sent the home cell only.
 	RegionalCells bool
@@ -647,6 +649,11 @@ func (r *Registry) SupportsRegionalCells(nodeID string) bool {
 // SupportsDBReadRoutes reports whether the node's connected agent advertised Hello.db_read_routes.
 func (r *Registry) SupportsDBReadRoutes(nodeID string) bool {
 	return r.Capabilities(nodeID).DBReadRoutes
+}
+
+// SupportsDBWriteRoute reports whether the node's connected agent advertised Hello.db_write_route.
+func (r *Registry) SupportsDBWriteRoute(nodeID string) bool {
+	return r.Capabilities(nodeID).DBWriteRoute
 }
 
 // SupportsDBForwarderExternalTLS reports whether the node's connected agent serves replicated

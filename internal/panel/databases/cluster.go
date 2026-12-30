@@ -682,8 +682,10 @@ func ExternalTLSPort(kind string) int {
 }
 
 // PgBouncerPrimaryFile holds the [databases] line naming the primary. The script writes it only
-// when missing, so a proxy restarted after a switchover keeps the primary the agent set
-// (DatabaseControl rewrites it, then RELOAD).
+// when missing, so a restart normally keeps the primary the agent set (DatabaseControl rewrites
+// it, then RELOAD). Not under gVisor's root overlay, which starts from the image again: the file
+// then names the primary of the container's creation until the panel's write route pass corrects
+// it (deploy/writeroute.go).
 const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 
 // pgbouncerScript defaults to transaction pooling. Session mode retains the backend

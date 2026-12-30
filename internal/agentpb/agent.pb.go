@@ -1224,6 +1224,9 @@ type Hello struct {
 	// RedisRoute.read_members on its forwarder. False (older agents): the panel sends neither, and
 	// the read entries stay on the primary.
 	DbReadRoutes bool `protobuf:"varint,240,opt,name=db_read_routes,json=dbReadRoutes,proto3" json:"db_read_routes,omitempty"`
+	// Understands the DatabaseControl op proxy_route (compare, correct and verify a PgBouncer's
+	// write route). False (older agents): the panel sends proxy_primary once per proxy start.
+	DbWriteRoute bool `protobuf:"varint,241,opt,name=db_write_route,json=dbWriteRoute,proto3" json:"db_write_route,omitempty"`
 	// Serves EdgeHost.storage: a public bucket's domain is an edge storage host (request
 	// allow-list, path rewrite to the bucket, bucket cache defaults; docs/EDGE-CACHE.md "Storage
 	// hosts"). Unset (older agents): the panel keeps routing those domains to its own anonymous
@@ -1792,6 +1795,13 @@ func (x *Hello) GetOtel() bool {
 func (x *Hello) GetDbReadRoutes() bool {
 	if x != nil {
 		return x.DbReadRoutes
+	}
+	return false
+}
+
+func (x *Hello) GetDbWriteRoute() bool {
+	if x != nil {
+		return x.DbWriteRoute
 	}
 	return false
 }
@@ -18777,7 +18787,10 @@ type DatabaseControl struct {
 	Kind          string                 `protobuf:"bytes,6,opt,name=kind,proto3" json:"kind,omitempty"`
 	// status | fence | promote | handover | follow | clone | rs_sync |
 	// proxy_pause | proxy_primary | proxy_resume | probe_user (redis: create the ROLE/PING-only
-	// probe user live, derived from the container's own REDIS_PASSWORD)
+	// probe user live, derived from the container's own REDIS_PASSWORD) |
+	// proxy_route (postgres: compare, correct and verify the proxy's write route, for agents with
+	// Hello.db_write_route; position "quick" trusts the marker of the last verification, and the
+	// result's position is "changed" when the route was wrong)
 	Op            string   `protobuf:"bytes,7,opt,name=op,proto3" json:"op,omitempty"`
 	Target        string   `protobuf:"bytes,8,opt,name=target,proto3" json:"target,omitempty"`      // member alias: the primary (follow, clone, proxy_primary), the new primary (handover)
 	Members       []string `protobuf:"bytes,9,rep,name=members,proto3" json:"members,omitempty"`    // rs_sync: the member aliases of the replica set
@@ -25092,7 +25105,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatch\x12S\n" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutputB\x05\n" +
-	"\x03msg\"\xea\x1e\n" +
+	"\x03msg\"\x91\x1f\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -25170,7 +25183,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\twaf_rules\x18T \x01(\bR\bwafRules\x12$\n" +
 	"\x0ewaf_rate_limit\x18U \x01(\bR\fwafRateLimit\x12\x12\n" +
 	"\x04otel\x18V \x01(\bR\x04otel\x12%\n" +
-	"\x0edb_read_routes\x18\xf0\x01 \x01(\bR\fdbReadRoutes\x12\"\n" +
+	"\x0edb_read_routes\x18\xf0\x01 \x01(\bR\fdbReadRoutes\x12%\n" +
+	"\x0edb_write_route\x18\xf1\x01 \x01(\bR\fdbWriteRoute\x12\"\n" +
 	"\fedge_storage\x18\xdc\x01 \x01(\bR\vedgeStorage\x12\x1e\n" +
 	"\n" +
 	"s3_gateway\x18\xdd\x01 \x01(\bR\ts3Gateway\x12\x18\n" +

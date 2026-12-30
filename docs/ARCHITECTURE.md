@@ -4332,6 +4332,28 @@ replicas, and nothing is relinked. MongoDB (drivers use `readPreference=nearest`
 URL) and libSQL (below) have none. Bound template links, shared preview gateways and every other
 address that has no read route give the read URL the link's one address.
 
+**Write route (PostgreSQL).** `berth-primary.ini` in the proxy's container names the primary. The
+start script writes it from the container's environment, which holds the primary of the container's
+creation, only when it is missing; switchovers and promotions rewrite it (`proxy_primary`). A restart
+can still lose it with the container keeping its ID: gVisor's root overlay starts from the image
+again. The proxy then listens, passes its health check and sends every write to a member that may no
+longer exist. So the route is reconciled, by `deploy/writeroute.go` in the same pass as the read
+entries: when a proxy or member starts, a node reconnects or a deployment ends, and otherwise every
+minute. The target is the recorded primary, and only while no promotion is pending, its node is
+connected and the member itself answers `status` as a primary; in doubt nothing is sent. The pass
+holds the service's deployment slot from reading the record to the last answer, so deployments,
+switchovers and promotions never interleave with it. On the agent `proxy_route` compares the file,
+asks PgBouncer which member the application database and `postgres` are routed to (`SHOW DATABASES`),
+and opens a connection to each through the proxy, of which at least one must reach a writable server
+(a dropped database, or an application pool so full that the probe waits, is no fault of the route). Only a wrong
+file or a wrong loaded route is written and reloaded, then all of it is verified again and recorded in
+`berth-primary.applied`. The minute check (`position` "quick") reads the two files and runs no
+client while they match; the full one runs every 10 minutes, except under a PgBouncer PID 1, which
+does not reap. A failure is retried after 15 s, doubling up to 5 minutes (at once when a container of
+the database starts); the third in a row, the recovery and every correction are on the service's
+timeline. An agent without `Hello.db_write_route` gets `proxy_primary` once per start of the proxy,
+unverified.
+
 **Read-your-writes is not guaranteed on a read URL.** Replication is asynchronous (a round trip
 plus the apply time, normally tens to hundreds of milliseconds, longer in write bursts, and the
 fallback below only bounds it at 30 s by default). A value written through `<KIND>_URL` can be
