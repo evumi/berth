@@ -220,7 +220,10 @@ func TestWarmTargetsAndAsyncReplenishAndSandboxCache(t *testing.T) {
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
-			listCalls.Add(1)
+			// Only lookups of this sandbox: the background replenisher lists the pool whenever it likes.
+			if strings.Contains(r.URL.Query().Get("filters"), LabelSandbox+"=sbx_custom") {
+				listCalls.Add(1)
+			}
 			mu.Lock()
 			var items []container.Summary
 			for _, c := range ctrs {
