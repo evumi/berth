@@ -554,7 +554,7 @@ Service body rules:
     entrypoint keeps its default `respondingTimeouts.readTimeout` of 60 s, which bounds how long
     a client may keep sending on one stream, so client-streaming and bidirectional calls whose
     request side stays open longer are cut (unary and server-streaming calls are not:
-    `writeTimeout` is unlimited). Traefik v3.5 has no separate header-read timeout, so raising
+    `writeTimeout` is unlimited). Traefik v3.8 has no separate header-read timeout, so raising
     or disabling it would remove the TLS-handshake and header deadline (slowloris protection)
     for every tenant; an operator who needs longer request streams can raise
     `--entrypoints.websecure.transport.respondingTimeouts.readTimeout` on their ingress

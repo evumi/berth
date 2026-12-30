@@ -4850,7 +4850,8 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   it on the new binary, which hands them over (§11 "Dataplane process"; a target binary without
   the dataplane takes them back instead). Workers go in batches of 3,
   ingress nodes one at a time and last; a node counts as done when it reconnects on the new
-  version and, for an ingress node, `RefreshNode` confirms its routes. The rollout stops at the
+  version and, for an ingress node, `RefreshNode` confirms its routes (after its Traefik was replaced, when the
+  release pins a newer one: see the Traefik entry in §1). The rollout stops at the
   first failure. Nodes offline during the rollout are updated when they reconnect if automatic
   upgrades are on, else shown "pending". Agents without `self_update` are shown "manual" with a
   one-line command.
@@ -7589,7 +7590,7 @@ HTTP service).
   without an edge proxy closes the same hosts; guarded means protection, a block-mode WAF (CRS and custom
   rules: a custom block rule only blocks where the profile blocks), or any script, whatever the fail mode) gets the `EDGE_UNAVAILABLE` page instead
   of a direct route, so a gRPC route is never silently unguarded. Long request streams:
-  `websecure` keeps Traefik's 60 s `readTimeout` (API.md "kind"), deliberately: Traefik v3.5 has
+  `websecure` keeps Traefik's 60 s `readTimeout` (API.md "kind"), deliberately: Traefik v3.8 has
   no header-read timeout, so it is also the slowloris bound for every tenant. gRPC-Web
   translation is out of scope.
 - **background**: no port, not public, no domains (the API refuses them), no ingress routes
