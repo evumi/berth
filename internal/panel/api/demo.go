@@ -205,6 +205,7 @@ func (s *server) clampDemoServiceForImport(r *http.Request, svc *core.Service) {
 	}
 	if svc.Resources.MemoryMB > demo.MaxServiceMemoryMB {
 		svc.Resources.MemoryMB = demo.MaxServiceMemoryMB
+		svc.Resources.MemoryRequestMB = min(svc.Resources.MemoryRequestMB, svc.Resources.MemoryMB)
 	}
 	if svc.Resources.CPUMilli > demo.MaxServiceCPUMilli {
 		svc.Resources.CPUMilli = demo.MaxServiceCPUMilli

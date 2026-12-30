@@ -1189,6 +1189,7 @@ func applySafe(cur *core.Service, want *core.Service) core.Service {
 	next.Name, next.Kind, next.Port, next.Public, next.Replicas, next.Strategy, next.Canary = want.Name, want.Kind, want.Port, want.Public, want.Replicas, want.Strategy, want.Canary
 	next.Health, next.DrainSecs, next.StopGrace, next.Build, next.ProductionDeploy = want.Health, want.DrainSecs, want.StopGrace, want.Build, want.ProductionDeploy
 	next.Resources.CPUMilli, next.Resources.CPURequestMilli, next.Resources.MemoryMB = want.Resources.CPUMilli, want.Resources.CPURequestMilli, want.Resources.MemoryMB
+	next.Resources.MemoryRequestMB, next.Resources.MemoryPriority = want.Resources.MemoryRequestMB, want.Resources.MemoryPriority
 	next.ExtraPorts = slices.Clone(want.ExtraPorts)
 	next.OTel = cloneServiceOTel(want.OTel)
 	if want.ScaleToZero != nil {

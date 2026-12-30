@@ -139,6 +139,9 @@ type Resources struct {
 	CPUMilli        int `json:"cpu_milli"`
 	CPURequestMilli int `json:"cpu_request_milli,omitempty"`
 	MemoryMB        int `json:"memory_mb"`
+	MemoryRequestMB int `json:"memory_request_mb,omitempty"`
+	// MemoryPriority is low, normal or high; empty: automatic.
+	MemoryPriority core.MemoryPriority `json:"memory_priority,omitempty"`
 }
 
 // Environment holds what an environment adds to its project: variables and domains. Only the

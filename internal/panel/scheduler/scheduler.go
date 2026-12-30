@@ -124,6 +124,14 @@ func (s *Scheduler) Schedulable(n core.Node) bool {
 	return n.Worker && !n.DedicatedCI && !n.Cordoned && n.OfflineState == core.NodeInService && s.online(n)
 }
 
+// MemoryUsedMB is the node memory in use from its latest heartbeat; ok is false without one.
+func (s *Scheduler) MemoryUsedMB(nodeID string) (int, bool) {
+	if s.usage == nil {
+		return 0, false
+	}
+	return s.usage.MemoryUsedMB(nodeID)
+}
+
 // DiskMB is the node's disk from its last heartbeat when the usage source reports one (ok is
 // false for an agent too old to report a disk size).
 func (s *Scheduler) DiskMB(nodeID string) (total, free int, ok bool) {

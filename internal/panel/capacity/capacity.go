@@ -1,5 +1,5 @@
 // Package capacity reports hardware and configured allocation for capacity planning.
-// These figures are not measurements of CPU or memory use.
+// Only the memory_used and memory_free figures are measurements (node heartbeats).
 package capacity
 
 import (
@@ -35,8 +35,12 @@ type Summary struct {
 	Allocatable   Resources      `json:"allocatable"`
 	Allocated     KnownResources `json:"allocated"`
 	Available     KnownResources `json:"available"`
-	EligibleNodes int            `json:"eligible_nodes"`
-	UnknownNodes  int            `json:"unknown_nodes"`
+	// MemoryUsedMB and MemoryFreeMB add up the eligible nodes' measured memory; null when one of
+	// them has not reported it.
+	MemoryUsedMB  *int `json:"memory_used_mb"`
+	MemoryFreeMB  *int `json:"memory_free_mb"`
+	EligibleNodes int  `json:"eligible_nodes"`
+	UnknownNodes  int  `json:"unknown_nodes"`
 	// Planning is the allocatable capacity of every worker that is still in service, whether
 	// or not it is connected or cordoned right now. Inherited team budgets follow it, so a
 	// worker that briefly disconnects or is cordoned for maintenance does not turn every
@@ -67,6 +71,10 @@ type Node struct {
 	// Disk is not part of the CPU and memory budget: placement only avoids a nearly full one.
 	DiskTotalMB *int `json:"disk_total_mb"`
 	DiskFreeMB  *int `json:"disk_free_mb"`
+	// MemoryUsedMB and MemoryFreeMB are the whole node's memory in use and the rest of its
+	// hardware memory, from the last heartbeat; null like the disk.
+	MemoryUsedMB *int `json:"memory_used_mb"`
+	MemoryFreeMB *int `json:"memory_free_mb"`
 }
 
 type Snapshot struct {
@@ -115,6 +123,8 @@ func (s Service) MemoryFree(ctx context.Context) (int, bool) {
 	if s.Clock != nil {
 		now = s.Clock()
 	}
+	// The live heartbeat comes first: with a separate telemetry store, node samples are no longer
+	// written to this one.
 	latest, err := s.Store.System().LatestNodeMetrics(ctx, now.Add(-MemoryFreshness))
 	if err != nil {
 		return 0, false
@@ -122,6 +132,11 @@ func (s Service) MemoryFree(ctx context.Context) (int, bool) {
 	free, n := 0, 0
 	for _, node := range nodes {
 		if !planned(node, KnownResources{positive(node.CPUMilli), positive(node.MemoryMB)}) || s.removing(node.ID) {
+			continue
+		}
+		if _, live, ok := s.memory(node); ok {
+			free += live
+			n++
 			continue
 		}
 		p, ok := latest[node.ID]
@@ -136,6 +151,18 @@ func (s Service) MemoryFree(ctx context.Context) (int, bool) {
 		n++
 	}
 	return free, n > 0
+}
+
+// memory is an online node's measured memory from its last heartbeat.
+func (s Service) memory(n core.Node) (used, free int, ok bool) {
+	m, has := s.Scheduler.(interface {
+		MemoryUsedMB(string) (int, bool)
+	})
+	if !has || n.Status != core.NodeOnline || n.MemoryMB <= 0 {
+		return 0, 0, false
+	}
+	used, ok = m.MemoryUsedMB(n.ID)
+	return used, max(0, n.MemoryMB-used), ok && used > 0
 }
 
 func (s Service) removing(id string) bool { return s.Removing != nil && s.Removing(id) }
@@ -156,7 +183,7 @@ func (s Service) Inventory(ctx context.Context) (Snapshot, error) {
 	return s.inventory(ctx)
 }
 
-// Snapshot sums live instance CPU reservations and memory limits. Starting and draining
+// Snapshot sums live instance CPU and memory reservations. Starting and draining
 // instances count too. Legacy instances lack snapshots and use current service settings.
 func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	snap, err := s.inventory(ctx)
@@ -251,7 +278,7 @@ func (s Service) inventory(ctx context.Context) (Snapshot, error) {
 		now = s.Clock()
 	}
 	out := Snapshot{At: now.UTC(), Nodes: make([]Node, 0, len(nodes)), Summary: Summary{
-		ReservePercent: ReservePercent,
+		ReservePercent: ReservePercent, MemoryUsedMB: new(int), MemoryFreeMB: new(int),
 	}}
 	for _, n := range nodes {
 		r := Node{ID: n.ID, Name: n.Name, Status: n.Status, Worker: n.Worker, Ingress: n.Ingress,
@@ -263,6 +290,9 @@ func (s Service) inventory(ctx context.Context) (Snapshot, error) {
 			if total, free, ok := d.DiskMB(n.ID); ok && total > 0 {
 				r.DiskTotalMB, r.DiskFreeMB = &total, &free
 			}
+		}
+		if used, free, ok := s.memory(n); ok {
+			r.MemoryUsedMB, r.MemoryFreeMB = &used, &free
 		}
 		r.Reserved = KnownResources{reserve(r.Hardware.CPUMilli), reserve(r.Hardware.MemoryMB)}
 		r.Allocatable = KnownResources{remaining(r.Hardware.CPUMilli, r.Reserved.CPUMilli), remaining(r.Hardware.MemoryMB, r.Reserved.MemoryMB)}
@@ -281,6 +311,8 @@ func (s Service) inventory(ctx context.Context) (Snapshot, error) {
 		default:
 			r.Schedulable = true
 			out.Summary.EligibleNodes++
+			sumKnown(&out.Summary.MemoryUsedMB, r.MemoryUsedMB)
+			sumKnown(&out.Summary.MemoryFreeMB, r.MemoryFreeMB)
 			add(&out.Summary.Hardware, Resources{n.CPUMilli, n.MemoryMB})
 			add(&out.Summary.Reserved, Resources{*r.Reserved.CPUMilli, *r.Reserved.MemoryMB})
 			add(&out.Summary.Allocatable, Resources{*r.Allocatable.CPUMilli, *r.Allocatable.MemoryMB})

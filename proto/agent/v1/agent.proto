@@ -1545,6 +1545,9 @@ message RunContainer {
   // (core.ValidRunUser). Empty: the image's USER. Passed to the engine as a field, never through
   // a shell. Agents with Hello.service_config only.
   string user = 40;
+  // oom_score_adj (0-1000) orders containers for the kernel's OOM killer when the node itself is
+  // out of memory: higher goes first. Older agents ignore it and the container stays at 0.
+  int32 oom_score_adj = 41;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container

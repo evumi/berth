@@ -71,8 +71,8 @@ const FALLBACK_EN = {
       fix: 'Lower resource limits or raise the quota in Settings.',
     },
     warnings: {
-      memory: (use: number, limit: number) => `Memory limits total ${use} MB (budget ${limit} MB).`,
-      deployMemory: (svc: string, use: number, limit: number) => `Deploying ${svc}: memory limits total ${use} MB (budget ${limit} MB).`,
+      memory: (use: number, limit: number) => `Memory reservations total ${use} MB (budget ${limit} MB).`,
+      deployMemory: (svc: string, use: number, limit: number) => `Deploying ${svc}: memory reservations total ${use} MB (budget ${limit} MB).`,
       free: (free: number) => `${free} MB free.`,
       short: (adds: number) => `Needs ${adds} MB.`,
     },
@@ -249,11 +249,11 @@ export function quotaText(t: Messages, msg: string): string | undefined {
   // No known worker capacity is not a team using up its quota (current panels).
   if (/no worker with a known capacity is registered/.test(msg)) return q.noCapacity
   // Current panels say "configured ... total"; older ones "services would use" / "services use".
-  m = /cannot deploy (.+?): the org's (?:configured memory limits total|services use) (\d+) MB.*(?:team limit|the limit) is (\d+) MB/.exec(msg)
+  m = /cannot deploy (.+?): the org's (?:configured memory (?:limits|reservations) total|services use) (\d+) MB.*(?:team limit|the limit) is (\d+) MB/.exec(msg)
   if (m) return q.deployMemory(m[1]!, +m[2]!, +m[3]!)
   m = /cannot deploy (.+?): the org's (?:configured CPU totals|services use) (\d+) millicores.*(?:team limit|the limit) is (\d+)/.exec(msg)
   if (m) return q.deployCpu(m[1]!, +m[2]!, +m[3]!)
-  m = /(?:configured memory limits would total|services would use) (\d+) MB.*(?:team limit|the limit) is (\d+) MB/.exec(msg)
+  m = /(?:configured memory (?:limits|reservations) would total|services would use) (\d+) MB.*(?:team limit|the limit) is (\d+) MB/.exec(msg)
   if (m) return q.memory(+m[1]!, +m[2]!)
   m = /(?:configured CPU would total|services would use) (\d+) millicores.*(?:team limit|the limit) is (\d+)/.exec(msg)
   if (m) return q.cpu(+m[1]!, +m[2]!)
@@ -268,7 +268,7 @@ export function quotaText(t: Messages, msg: string): string | undefined {
 export function quotaWarningText(t: Messages, msg: string): string | undefined {
   const w = t.quota.warnings
   const m =
-    /^(?:deploying (.+?): )?the org's configured memory limits (?:would )?total (\d+) MB.*?team memory budget of (\d+) MB derived from worker hardware(?:; workers have (\d+) MB of memory free right now)?(?:, less than the (\d+) MB this change adds)?/.exec(
+    /^(?:deploying (.+?): )?the org's configured memory (?:limits|reservations) (?:would )?total (\d+) MB.*?team memory budget of (\d+) MB derived from worker hardware(?:; workers have (\d+) MB of memory free right now)?(?:, less than the (\d+) MB this change adds)?/.exec(
       msg,
     )
   if (!m) return undefined

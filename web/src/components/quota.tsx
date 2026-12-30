@@ -46,6 +46,8 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   }
   const { usage: u, limits: effective, capacity, cpu_accounting } = query.data
   const cpuUsed = cpu_accounting === 'requests' ? u.cpu_request_milli : u.cpu_milli
+  const memRequest = u.memory_request_mb ?? u.memory_mb
+  const use = query.data.memory_use
   const eff = (
     k:
       | 'max_services'
@@ -65,7 +67,7 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   const overCapacity = [
     { label: `${t.resources.teamQuota} · ${t.quota.memory}`, amount: effective.max_memory_mb - budget.memory_mb, fmt: resourceMemory },
     { label: `${t.resources.teamQuota} · ${t.quota.cpu}`, amount: effective.max_cpu_milli - budget.cpu_milli, fmt: resourceCPU },
-    { label: `${t.resources.configured} · ${t.quota.memory}`, amount: u.memory_mb - budget.memory_mb, fmt: resourceMemory },
+    { label: `${t.resources.configured} · ${t.quota.memory}`, amount: memRequest - budget.memory_mb, fmt: resourceMemory },
     { label: `${t.resources.configured} · ${t.quota.cpu}`, amount: u.cpu_request_milli - budget.cpu_milli, fmt: resourceCPU },
   ].filter((x) => x.amount > 0)
   return (
@@ -82,7 +84,7 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
         />
         <Meter label={t.quota.previews} used={u.previews} fmt={n} {...eff('max_previews')} />
         <Meter label={t.quota.publicPorts} used={u.public_ports ?? 0} fmt={n} {...eff('max_public_ports')} />
-        <Meter label={t.quota.memory} used={u.memory_mb} fmt={resourceMemory} {...eff('max_memory_mb')} />
+        <Meter label={t.quota.memoryRequests} used={memRequest} fmt={resourceMemory} {...eff('max_memory_mb')} />
         <Meter label={cpu_accounting === 'requests' ? t.quota.cpuRequests : t.quota.cpuLimits} used={cpuUsed} fmt={resourceCPU} {...eff('max_cpu_milli')} />
         <Meter
           label={t.quota.staticStorage}
@@ -97,6 +99,12 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
       </div>
       <p className="font-desc text-xs text-description">{cpu_accounting === 'requests' ? t.quota.requestsHint : t.quota.footprintHint}</p>
       <p className="font-desc text-xs text-description">{t.quota.cpuTotals(resourceCPU(u.cpu_request_milli), resourceCPU(u.cpu_milli))}</p>
+      <p className="font-desc text-xs text-description">{t.quota.memoryTotals(resourceMemory(memRequest), resourceMemory(u.memory_mb))}</p>
+      {use && (use.reported > 0 || use.instances === 0) && (
+        <p className="font-desc text-xs text-description" data-testid="memory-use">
+          {use.reported < use.instances ? t.quota.memoryUsedPartial(resourceMemory(use.used_mb), use.reported, use.instances) : t.quota.memoryUsed(resourceMemory(use.used_mb))}
+        </p>
+      )}
       {overCapacity.length > 0 && <Callout title={t.resources.overCapacity}><ul className="flex flex-col gap-1">{overCapacity.map((x) => <li key={x.label}>{t.resources.exceededBy(x.label, x.fmt(x.amount))}</li>)}</ul></Callout>}
       <SettingsCapacity org={org} capacity={capacity} />
     </div>

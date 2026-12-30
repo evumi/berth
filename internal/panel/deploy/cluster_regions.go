@@ -328,7 +328,7 @@ func (c *cluster) preflight(ctx context.Context, n int) error {
 		_, _ = release("", nil)
 		return nil
 	}
-	_, err := r.o.placer.Place(ctx, n, r.svc.Resources.MemoryMB, r.only)
+	_, err := r.o.placer.Place(ctx, n, r.svc.Resources.MemoryRequest(), r.only)
 	return err
 }
 

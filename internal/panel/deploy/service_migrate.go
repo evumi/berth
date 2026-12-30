@@ -239,7 +239,7 @@ func (o *Orchestrator) roomFor(ctx context.Context, svc *core.Service, only []st
 		}
 	} else {
 		// One placement of the group's memory: the node with room for all of it comes first.
-		nodes, err = o.placer.Place(ctx, 1, svc.Resources.MemoryMB*n, only)
+		nodes, err = o.placer.Place(ctx, 1, svc.Resources.MemoryRequest()*n, only)
 	}
 	if err != nil {
 		return core.Node{}, err

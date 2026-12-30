@@ -294,6 +294,8 @@ var serviceFields = []field{
 	num("cpu", "resources.cpu_milli", "CPU limit (milli)"),
 	num("cpu-request", "resources.cpu_request_milli", "CPU reservation (milli, 0 = automatic)"),
 	num("memory", "resources.memory_mb", "Memory limit (MiB)"),
+	num("memory-request", "resources.memory_request_mb", "Memory reservation (MiB, 0 = the whole limit; at least a quarter of it): what the team quota counts"),
+	str("memory-priority", "resources.memory_priority", "Who survives when a node runs out of memory: low, normal, high (\"\" = automatic: databases high)"),
 	str("health-path", "health.path", "HTTP health path (\"\" = TCP connect)"),
 	str("health-grpc-service", "health.grpc_service", "grpc.health.v1 service name for kind grpc (\"\" = the whole server)"),
 	raw("health-command", "health.command", "Liveness argv for kind background as a JSON array, e.g. '[\"/app/check\",\"--queue\",\"a,b\"]' (exec form: no shell, $PORT is not expanded; [] removes it)"),

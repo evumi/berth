@@ -505,7 +505,7 @@ func (c *cluster) placeMode(ctx context.Context, prefer []string, strict bool) (
 				r.mu.Unlock()
 			}
 		} else {
-			nodes, err = r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB, only)
+			nodes, err = r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryRequest(), only)
 		}
 		if err != nil {
 			return core.Node{}, err

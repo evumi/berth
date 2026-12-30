@@ -219,6 +219,6 @@ func (r *run) reserveOn(ctx context.Context, nodeID string) error {
 		r.mu.Unlock()
 		return nil
 	}
-	_, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB, []string{nodeID})
+	_, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryRequest(), []string{nodeID})
 	return err
 }

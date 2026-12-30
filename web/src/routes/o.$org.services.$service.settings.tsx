@@ -14,7 +14,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, Database, GitBranch, Globe, Info, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { ownVolumes, type DuckDB, type DuckDBStorage, type DuckDBWriter, type Service, type Strategy } from '@/lib/types'
+import { ownVolumes, type DuckDB, type DuckDBStorage, type DuckDBWriter, type MemoryPriority, type Service, type Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
@@ -80,6 +80,8 @@ const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {
   cpu: 'resources',
   cpuRequest: 'resources',
   memoryMb: 'resources',
+  memoryRequest: 'resources',
+  memoryPriority: 'resources',
   stateful: 'resources',
   volumeOverlap: 'resources',
 }
@@ -105,6 +107,8 @@ function toValues(s: Service) {
     cpu: String(s.resources.cpu_milli / 1000),
     cpuRequest: String(s.resources.cpu_request_milli || 0),
     memoryMb: String(s.resources.memory_mb),
+    memoryRequest: String(s.resources.memory_request_mb || 0),
+    memoryPriority: (s.resources.memory_priority ?? '') as MemoryPriority | '',
     command: [...(s.command ?? [])],
     entrypoint: [...(s.entrypoint ?? [])],
     public: s.public,
@@ -203,7 +207,7 @@ function SettingsTab() {
         ...(!isStaticNext && (statefulChanged || replicas !== svc.replicas) ? { replicas } : {}),
         ...(!isStaticNext && (statefulChanged || overlapChanged || strategy !== svc.strategy) ? { strategy } : {}),
         canary_percent: !isStaticNext && v.strategy === 'canary' ? Number(v.canaryPercent) || 10 : undefined,
-        ...(!isStaticNext ? { resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 } } : {}),
+        ...(!isStaticNext ? { resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512, memory_request_mb: Math.round(Number(v.memoryRequest) || 0), memory_priority: v.memoryPriority } } : {}),
         // Only a changed argv goes out, so an untouched command is never rewritten.
         command: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.command, v.command),
         entrypoint: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.entrypoint, v.entrypoint),
@@ -287,11 +291,11 @@ function SettingsTab() {
       )}
     </form.Field>
   )
-  const num = (name: 'port' | 'replicas' | 'canaryPercent' | 'cpu' | 'cpuRequest' | 'memoryMb', label: string, hint?: string, disabled?: boolean) => (
+  const num = (name: 'port' | 'replicas' | 'canaryPercent' | 'cpu' | 'cpuRequest' | 'memoryMb' | 'memoryRequest', label: string, hint?: string, disabled?: boolean) => (
     <form.Field name={name}>
       {(f) => (
         <Field label={label} hint={hint} htmlFor={`s-${name}`}>
-          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? minReplicas : name === 'cpuRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
+          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? minReplicas : name === 'cpuRequest' || name === 'memoryRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'memoryRequest' ? Number(v.memoryMb) || undefined : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
         </Field>
       )}
     </form.Field>
@@ -635,6 +639,19 @@ function SettingsTab() {
                     {num('cpu', t.wizard.cpu)}
                     {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
                     {num('memoryMb', t.wizard.memory)}
+                    {num('memoryRequest', t.wizard.memoryRequest, t.wizard.memoryRequestHint)}
+                    <form.Field name="memoryPriority">
+                      {(f) => (
+                        <Field label={t.wizard.memoryPriority} hint={t.wizard.memoryPriorityHint} htmlFor="s-memoryPriority">
+                          <NativeSelect id="s-memoryPriority" disabled={!canWrite} value={f.state.value} onChange={(e) => f.handleChange(e.target.value as MemoryPriority | '')}>
+                            <option value="">{t.wizard.memoryPriorities.auto}</option>
+                            <option value="low">{t.wizard.memoryPriorities.low}</option>
+                            <option value="normal">{t.wizard.memoryPriorities.normal}</option>
+                            <option value="high">{t.wizard.memoryPriorities.high}</option>
+                          </NativeSelect>
+                        </Field>
+                      )}
+                    </form.Field>
                   </div>
                   {stateToggles.length > 0 && toggleList(stateToggles)}
                   {overlapApplies(svc) && v.volumeOverlap && (

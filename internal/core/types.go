@@ -281,12 +281,23 @@ type Resources struct {
 	CPUMilli        int `json:"cpu_milli"`         // 1000 = 1 CPU
 	CPURequestMilli int `json:"cpu_request_milli"` // 0: automatic reservation, capped by CPU limit
 	MemoryMB        int `json:"memory_mb"`
-	// MemoryRequestMB is the memory a placement needs free and capacity counts as allocated;
-	// 0: MemoryMB. MemoryMB stays the container's hard limit (database proxies reserve far
-	// less than their limit). Server-owned and never encoded: a service's resources come from
-	// API bodies and stored rows, and a tenant must not place a 4 GB limit where 16 MB is free.
-	// A proxy instance's reservation is derived from its kind (databases.ProxyAllocation).
-	MemoryRequestMB int `json:"-"`
+	// MemoryRequestMB is the memory reservation: what placement looks for free and what quotas and
+	// capacity count. 0: MemoryMB. MemoryMB stays the container's hard limit. A service's value is
+	// at least MinMemoryRequest of its limit, so a quota still bounds what a team can use. A
+	// proxy instance's reservation is derived from its kind (databases.ProxyAllocation).
+	MemoryRequestMB int `json:"memory_request_mb"`
+	// MemoryPriority decides which containers the kernel kills first when a node (not one
+	// container) runs out of memory; empty: automatic (OOMScoreAdj).
+	MemoryPriority MemoryPriority `json:"memory_priority,omitempty"`
+}
+
+// MemoryRequestShare bounds overcommit: a service's memory limit is at most this many times its
+// reservation.
+const MemoryRequestShare = 4
+
+// MinMemoryRequest is the smallest explicit reservation for a memory limit.
+func MinMemoryRequest(limitMB int) int {
+	return (limitMB + MemoryRequestShare - 1) / MemoryRequestShare
 }
 
 // MemoryRequest is the memory reservation: MemoryRequestMB, capped by the limit, else MemoryMB.

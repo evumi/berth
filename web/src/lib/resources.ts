@@ -4,3 +4,8 @@ import type { Resources } from './types'
 export function cpuRequest(r: Resources): number {
   return r.cpu_request_milli && r.cpu_request_milli > 0 ? r.cpu_request_milli : Math.min(100, r.cpu_milli > 0 ? r.cpu_milli : 1000)
 }
+
+/** Matches core.Resources.MemoryRequest: zero/omitted reserves the whole limit. */
+export function memoryRequest(r: Resources): number {
+  return r.memory_request_mb && r.memory_request_mb > 0 ? Math.min(r.memory_request_mb, r.memory_mb) : r.memory_mb
+}

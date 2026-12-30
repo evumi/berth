@@ -534,6 +534,7 @@ func sandboxCreateOptionsForAt(req *agentpb.CreateSandbox, runtime, networkName 
 		Runtime:        runtime,
 		Tmpfs:          tmpfsMap,
 		Mounts:         mounts,
+		OomScoreAdj:    core.OOMScoreDisposable,
 		Resources: container.Resources{
 			NanoCPUs:   int64(cpuMilli) * 1_000_000,
 			Memory:     memBytes,
@@ -3316,6 +3317,7 @@ func sandboxWarmCreateOptionsForSpec(warmName, image, runtime string, cpuMilli, 
 			ReadonlyRootfs: true,
 			Runtime:        runtime,
 			NetworkMode:    container.NetworkMode("none"),
+			OomScoreAdj:    core.OOMScoreDisposable,
 			Tmpfs: map[string]string{
 				SandboxHomeDir: sandboxHomeTmpfsOpts(diskMB, podman),
 				"/tmp":         fmt.Sprintf("rw,size=%dm,mode=1777,nodev,nosuid,exec", tmpMB),

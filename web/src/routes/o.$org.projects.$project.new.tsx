@@ -81,6 +81,7 @@ function createDefaults() {
     cpu: '1',
     cpuRequest: '0',
     memoryMb: '512',
+    memoryRequest: '0',
     command: [] as string[],
     stateful: false,
     public: true,
@@ -782,7 +783,7 @@ function toInput(v: Values, from: string): CreateServiceInput {
         : background
           ? { command: healthCommand.length ? healthCommand : undefined }
           : { path: v.healthPath.trim() || undefined },
-    resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Math.floor(Number(v.memoryMb) || 512) },
+    resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Math.floor(Number(v.memoryMb) || 512), memory_request_mb: Math.round(Number(v.memoryRequest) || 0) },
     command: cleanArgs(v.command).length ? cleanArgs(v.command) : undefined,
     stateful: v.stateful,
   }
@@ -1014,6 +1015,7 @@ function Advanced({ form, v, org, project }: { form: any; v: Values; org: string
                 {num('cpu', t.wizard.cpu, undefined, { min: 0.01, step: 0.01 })}
                 {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint, { min: 0, max: Math.round(Number(v.cpu) * 1000), step: 1 })}
                 {num('memoryMb', t.wizard.memory, undefined, { min: 64, step: 64 })}
+                {num('memoryRequest', t.wizard.memoryRequest, t.wizard.memoryRequestHint, { min: 0, max: Number(v.memoryMb) || undefined, step: 1 })}
               </div>
               <form.Field name="command">
                 {(f: any) => (
