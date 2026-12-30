@@ -292,6 +292,8 @@ func (r *Runtime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer,
 			State:             string(c.State),
 			BackendAddr:       BackendAddrOf(c, r.backendIP),
 			ExtraBackendAddrs: ExtraAddrsOf(c, r.backendIP),
+			NetworkLost: r.engine.EngineKind() != engine.Podman && c.NetworkSettings != nil &&
+				lostNetworkName(c.HostConfig.NetworkMode, c.NetworkSettings.Networks) != "",
 		})
 	}
 	return out, nil
@@ -638,6 +640,11 @@ func (r *Runtime) startStopped(ctx context.Context, id string, req *agentpb.RunC
 		}
 		return err
 	}
+	if lost := r.lostNetwork(ins.Container); lost != "" {
+		if err := r.reconnect(ctx, ins.Container, lost, req.GetNetworkAliases()); err != nil {
+			return err
+		}
+	}
 	if err := r.startContainer(ctx, id); err != nil {
 		if created {
 			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
@@ -980,8 +987,8 @@ func (r *Runtime) RestartCleanExit(ctx context.Context, containerID string) (boo
 	if st == nil || st.Running || st.Restarting || st.Paused || st.Status != "exited" || st.ExitCode != 0 {
 		return false, nil
 	}
-	if err := r.startContainer(ctx, ins.ID); err != nil {
-		return false, fmt.Errorf("start container: %w", err)
+	if _, err := r.startReconnected(ctx, ins, nil); err != nil {
+		return false, err
 	}
 	return true, nil
 }

@@ -51,6 +51,7 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 		res.OomKilled = s.OOMKilled
 	}
 	res.RestartCount = int32(ins.RestartCount)
+	lost := r.lostNetwork(ins)
 	switch {
 	case ins.Config.Labels[LabelInstance] != inst:
 		res.Outcome = RecoverMismatch
@@ -61,6 +62,25 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 		res.Outcome = RecoverRestarting
 	case ins.State.Paused:
 		res.Outcome = "paused"
+	case ins.State.Running && lost != "" && req.GetInspectOnly():
+		// A check inside the container can still pass: it only needs loopback.
+		res.Outcome = "unhealthy"
+	case ins.State.Running && lost != "":
+		if err := r.reconnect(ctx, ins, lost, req.GetNetworkAliases()); err != nil {
+			return nil, err
+		}
+		grace := int(req.GetGraceSeconds())
+		if grace <= 0 {
+			grace = defaultStopWait
+		}
+		// Published ports are only set up at a start.
+		if _, err := r.cli.ContainerRestart(ctx, ins.ID, client.ContainerRestartOptions{Timeout: &grace}); err != nil {
+			return nil, fmt.Errorf("restart container after reconnecting its network: %w", err)
+		}
+		if err := r.checkReconnected(ctx, ins.ID, lost); err != nil {
+			return nil, err
+		}
+		res.Outcome, res.NetworkRepaired = RecoverStarted, true
 	case ins.State.Running:
 		res.Outcome = RecoverRunning
 		if h := req.GetHealth(); h != nil {
@@ -95,10 +115,11 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 			res.Outcome = "exited"
 			return res, nil
 		}
-		if err := r.startContainer(ctx, ins.ID); err != nil {
-			return nil, fmt.Errorf("start container: %w", err)
+		repaired, err := r.startReconnected(ctx, ins, req.GetNetworkAliases())
+		if err != nil {
+			return nil, err
 		}
-		res.Outcome = RecoverStarted
+		res.Outcome, res.NetworkRepaired = RecoverStarted, repaired
 	}
 	return res, nil
 }

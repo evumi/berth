@@ -545,6 +545,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
 	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, hello.GetEdge())...)
 	n.Warnings = append(n.Warnings, DataplaneWarnings(hello.GetDataplane())...)
+	n.Warnings = append(n.Warnings, EngineWarnings(n.ContainerEngine, n.EngineVersion)...)
 	// The node's lifeMu: the previous stream's teardown either finished (offline row,
 	// OnDisconnect) before this stream's row and registration, or finds itself replaced and does
 	// neither.
@@ -832,6 +833,7 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 	n.Warnings = append(NodeWarnings(n.MeshRelayed, n.Runsc, hb.GetIsolation(), hb.GetIsolationError()),
 		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
 	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, edgeSt)...)
+	n.Warnings = append(n.Warnings, EngineWarnings(n.ContainerEngine, n.EngineVersion)...)
 	if dp != nil {
 		ms.dpDown, ms.dpErr = !dp.GetUp(), dp.GetError()
 	}

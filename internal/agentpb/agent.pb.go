@@ -3296,8 +3296,12 @@ type RunningContainer struct {
 	// Published addresses of RunContainer.extra_ports (container port -> host:port), so the
 	// panel follows them like backend_addr when Docker picked the host port.
 	ExtraBackendAddrs map[int32]string `protobuf:"bytes,5,rep,name=extra_backend_addrs,json=extraBackendAddrs,proto3" json:"extra_backend_addrs,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The container was created on its environment's network but is no longer attached to it (Docker
+	// 29.0 to 29.9 drops the network when a start fails). Running, it reaches nothing and nothing
+	// reaches it; RecoverContainer reconnects it.
+	NetworkLost   bool `protobuf:"varint,6,opt,name=network_lost,json=networkLost,proto3" json:"network_lost,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RunningContainer) Reset() {
@@ -3363,6 +3367,13 @@ func (x *RunningContainer) GetExtraBackendAddrs() map[int32]string {
 		return x.ExtraBackendAddrs
 	}
 	return nil
+}
+
+func (x *RunningContainer) GetNetworkLost() bool {
+	if x != nil {
+		return x.NetworkLost
+	}
+	return false
 }
 
 type Heartbeat struct {
@@ -11791,11 +11802,14 @@ type RecoverContainer struct {
 	InstanceId  string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
 	ContainerId string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
 	// Runtime checks are capability gated; old agents must not silently ignore them.
-	Health        *CheckHealth `protobuf:"bytes,3,opt,name=health,proto3" json:"health,omitempty"`
-	InspectOnly   bool         `protobuf:"varint,4,opt,name=inspect_only,json=inspectOnly,proto3" json:"inspect_only,omitempty"`
-	GraceSeconds  int32        `protobuf:"varint,5,opt,name=grace_seconds,json=graceSeconds,proto3" json:"grace_seconds,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Health       *CheckHealth `protobuf:"bytes,3,opt,name=health,proto3" json:"health,omitempty"`
+	InspectOnly  bool         `protobuf:"varint,4,opt,name=inspect_only,json=inspectOnly,proto3" json:"inspect_only,omitempty"`
+	GraceSeconds int32        `protobuf:"varint,5,opt,name=grace_seconds,json=graceSeconds,proto3" json:"grace_seconds,omitempty"`
+	// The instance's names on its network, for a container that lost it (network_lost) and was
+	// created before the agent recorded them in a label. Older agents ignore them.
+	NetworkAliases []string `protobuf:"bytes,6,rep,name=network_aliases,json=networkAliases,proto3" json:"network_aliases,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RecoverContainer) Reset() {
@@ -11863,19 +11877,28 @@ func (x *RecoverContainer) GetGraceSeconds() int32 {
 	return 0
 }
 
+func (x *RecoverContainer) GetNetworkAliases() []string {
+	if x != nil {
+		return x.NetworkAliases
+	}
+	return nil
+}
+
 // RecoverContainerResult: outcome is started | running | restarting | not_found | mismatch.
 // Health-aware requests also return healthy | unhealthy | exited | paused | changed.
 // A failed start is ok=false with the error. The other fields describe the container as found
 // before any action.
 type RecoverContainerResult struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Outcome       string                 `protobuf:"bytes,1,opt,name=outcome,proto3" json:"outcome,omitempty"`
-	State         string                 `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"` // docker state: exited | running | restarting | ...
-	ExitCode      int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	OomKilled     bool                   `protobuf:"varint,4,opt,name=oom_killed,json=oomKilled,proto3" json:"oom_killed,omitempty"`
-	RestartCount  int32                  `protobuf:"varint,5,opt,name=restart_count,json=restartCount,proto3" json:"restart_count,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Outcome      string                 `protobuf:"bytes,1,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	State        string                 `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"` // docker state: exited | running | restarting | ...
+	ExitCode     int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	OomKilled    bool                   `protobuf:"varint,4,opt,name=oom_killed,json=oomKilled,proto3" json:"oom_killed,omitempty"`
+	RestartCount int32                  `protobuf:"varint,5,opt,name=restart_count,json=restartCount,proto3" json:"restart_count,omitempty"`
+	// The container had lost its network and was reconnected before this start.
+	NetworkRepaired bool `protobuf:"varint,6,opt,name=network_repaired,json=networkRepaired,proto3" json:"network_repaired,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RecoverContainerResult) Reset() {
@@ -11941,6 +11964,13 @@ func (x *RecoverContainerResult) GetRestartCount() int32 {
 		return x.RestartCount
 	}
 	return 0
+}
+
+func (x *RecoverContainerResult) GetNetworkRepaired() bool {
+	if x != nil {
+		return x.NetworkRepaired
+	}
+	return false
 }
 
 // RemoveContainer force-removes a managed container. With instance_id (and no container_id) it
@@ -25310,14 +25340,15 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06misses\x18\x03 \x01(\x03R\x06misses\x12\x15\n" +
 	"\x05bytes\x18\xfc\x02 \x01(\x03R\x05bytes\x12\x19\n" +
 	"\aentries\x18\xfd\x02 \x01(\x03R\aentries\x12\x19\n" +
-	"\astorage\x18\xfe\x02 \x01(\bR\astorage\"\xbe\x02\n" +
+	"\astorage\x18\xfe\x02 \x01(\bR\astorage\"\xe1\x02\n" +
 	"\x10RunningContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12!\n" +
 	"\fbackend_addr\x18\x04 \x01(\tR\vbackendAddr\x12g\n" +
-	"\x13extra_backend_addrs\x18\x05 \x03(\v27.berth.agent.v1.RunningContainer.ExtraBackendAddrsEntryR\x11extraBackendAddrs\x1aD\n" +
+	"\x13extra_backend_addrs\x18\x05 \x03(\v27.berth.agent.v1.RunningContainer.ExtraBackendAddrsEntryR\x11extraBackendAddrs\x12!\n" +
+	"\fnetwork_lost\x18\x06 \x01(\bR\vnetworkLost\x1aD\n" +
 	"\x16ExtraBackendAddrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc9\x0e\n" +
@@ -26084,21 +26115,23 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06ca_pem\x18\x04 \x01(\tR\x05caPem\"W\n" +
 	"\rStopContainer\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12#\n" +
-	"\rgrace_seconds\x18\x02 \x01(\x05R\fgraceSeconds\"\xd3\x01\n" +
+	"\rgrace_seconds\x18\x02 \x01(\x05R\fgraceSeconds\"\xfc\x01\n" +
 	"\x10RecoverContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x123\n" +
 	"\x06health\x18\x03 \x01(\v2\x1b.berth.agent.v1.CheckHealthR\x06health\x12!\n" +
 	"\finspect_only\x18\x04 \x01(\bR\vinspectOnly\x12#\n" +
-	"\rgrace_seconds\x18\x05 \x01(\x05R\fgraceSeconds\"\xa9\x01\n" +
+	"\rgrace_seconds\x18\x05 \x01(\x05R\fgraceSeconds\x12'\n" +
+	"\x0fnetwork_aliases\x18\x06 \x03(\tR\x0enetworkAliases\"\xd4\x01\n" +
 	"\x16RecoverContainerResult\x12\x18\n" +
 	"\aoutcome\x18\x01 \x01(\tR\aoutcome\x12\x14\n" +
 	"\x05state\x18\x02 \x01(\tR\x05state\x12\x1b\n" +
 	"\texit_code\x18\x03 \x01(\x05R\bexitCode\x12\x1d\n" +
 	"\n" +
 	"oom_killed\x18\x04 \x01(\bR\toomKilled\x12#\n" +
-	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount\"\x8a\x01\n" +
+	"\rrestart_count\x18\x05 \x01(\x05R\frestartCount\x12)\n" +
+	"\x10network_repaired\x18\x06 \x01(\bR\x0fnetworkRepaired\"\x8a\x01\n" +
 	"\x0fRemoveContainer\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +

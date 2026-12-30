@@ -86,6 +86,9 @@ sudo bash uninstall.sh --purge --yes
 | `berth-dataplane.service` | 两个安装器，或 agent 自己 | `/etc/systemd/system/berth-dataplane.service` |
 | `berth-panel.service` | 控制节点安装器，或 `berth-panel move-in` | `/etc/systemd/system/berth-panel.service` |
 | `berth-panel-move-in.service` | agent 在面板迁移期间用 `systemd-run` 启动的临时 unit | 无 |
+| `docker.service`（附加配置） | agent，仅 mesh 节点 | `/etc/systemd/system/docker.service.d/60-berth-mesh.conf` |
+
+在 mesh 节点上，agent 还会写入 `/etc/sysctl.d/60-berth-mesh.conf`（`net.ipv4.ip_nonlocal_bind = 1`）。脚本会删除这两个文件；当前内核中的设置保留到下次重启。
 
 ```sh
 sudo systemctl stop berth-panel-move-in     # 临时 unit：只能 stop，不能 disable

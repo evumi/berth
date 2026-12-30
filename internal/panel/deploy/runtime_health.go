@@ -287,6 +287,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		}
 		return
 	}
+	request.NetworkAliases = o.networkAliases(ctx, i)
 	request.InspectOnly = false // agent rechecks health under the instance lock before restarting
 	// The engine's restart emits a stop event: it is Berth's, not an operator's.
 	o.markRestarting(i.NodeID, i.ID, i.ContainerID, o.cfg.Now().Add(time.Duration(int(request.Health.StartTimeoutSeconds)+int(request.GraceSeconds)+15)*time.Second+restartWindow))
@@ -304,7 +305,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		return
 	}
 	if result.GetRecoverContainer().GetOutcome() == "started" {
-		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed to recover health; Berth restarted it (attempt %d of %d). Waiting for healthy probes before restoring traffic.", i.ID, n, o.cfg.RecoverMaxAttempts))
+		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed to recover health; Berth restarted it (attempt %d of %d). Waiting for healthy probes before restoring traffic.%s", i.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(result.GetRecoverContainer())))
 	} else {
 		o.refundAttempt(i.ID)
 	}

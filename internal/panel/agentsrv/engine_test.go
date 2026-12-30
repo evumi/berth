@@ -78,3 +78,23 @@ func TestHelloRecordsContainerEngine(t *testing.T) {
 		waitFor(t, tc.name+" disconnect", func() bool { return !h.srv.Registry().Connected(e.id) })
 	}
 }
+
+func TestEngineWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		kind, version string
+		warn          bool
+	}{
+		{core.EngineDocker, "28.5.2", false},
+		{core.EngineDocker, "29.0.0", true},
+		{core.EngineDocker, "29.9.3", true},
+		{core.EngineDocker, "29.5.2+dfsg1", true},
+		{core.EngineDocker, "29.10.0", false},
+		{core.EngineDocker, "30.0.0", false},
+		{core.EngineDocker, "", false},
+		{core.EnginePodman, "29.1.0", false},
+	} {
+		if got := len(EngineWarnings(tc.kind, tc.version)) > 0; got != tc.warn {
+			t.Errorf("%s %q: warned %v, want %v", tc.kind, tc.version, got, tc.warn)
+		}
+	}
+}

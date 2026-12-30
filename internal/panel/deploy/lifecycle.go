@@ -403,6 +403,8 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	var untracked []string // container ids
 	var exited []core.Instance
 	var exitedCtr []string
+	var cutOff []core.Instance // running without their environment network
+	var cutOffCtr []string
 	if len(hello.GetContainers()) > 0 {
 		live, err := o.store.System().AllLiveInstances(ctx)
 		if err != nil {
@@ -427,6 +429,10 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 					if c.GetState() == "exited" && inst.State == core.InstanceHealthy {
 						exited = append(exited, inst)
 						exitedCtr = append(exitedCtr, c.GetContainerId())
+					}
+					if c.GetNetworkLost() && c.GetState() == "running" && inst.State == core.InstanceHealthy {
+						cutOff = append(cutOff, inst)
+						cutOffCtr = append(cutOffCtr, c.GetContainerId())
 					}
 					continue
 				}
@@ -486,6 +492,17 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 		o.scheduleRecovery(i, node.ID, exitedCtr[k], 0)
 	}
 	o.queueClusterRestarts(ctx, node, members)
+	for k, i := range cutOff {
+		if i.Member != databases.ProxyMember && o.replicatedCluster(ctx, i) {
+			// Bringing such a member back in place could revive a replaced primary, and a
+			// redeploy takes a running one for reachable.
+			o.log.Warn("database member runs without its network; redeploy the database", "node", node.ID, "instance", i.ID)
+			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
+				"Database member %s runs without its environment network, so nothing reaches it. Berth does not reconnect members of a database with automatic failover; stop its container, then redeploy the database.", i.ID))
+			continue
+		}
+		o.scheduleNetworkRepair(i, node.ID, cutOffCtr[k])
+	}
 }
 
 // recoverProxy starts an exited database proxy again on its own node, at once.
@@ -493,14 +510,14 @@ func (o *Orchestrator) recoverProxy(ctx context.Context, inst core.Instance, con
 	rctx, cancel := context.WithTimeout(ctx, o.cfg.RunTimeout)
 	defer cancel()
 	res, err := o.agents.Send(rctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RecoverContainer{
-		RecoverContainer: &agentpb.RecoverContainer{InstanceId: inst.ID, ContainerId: containerID},
+		RecoverContainer: &agentpb.RecoverContainer{InstanceId: inst.ID, ContainerId: containerID, NetworkAliases: o.networkAliases(rctx, &inst)},
 	}})
 	if err != nil || !res.GetOk() {
 		o.log.Warn("database proxy recovery", "instance", inst.ID, "err", err, "result", res.GetError())
 		return
 	}
 	if res.GetRecoverContainer().GetOutcome() == "started" {
-		o.event(ctx, o.store.Org(inst.OrgID), inst.DeploymentID, "", fmt.Sprintf("Database proxy %s exited while its node was away; Berth started it again.", inst.ID))
+		o.event(ctx, o.store.Org(inst.OrgID), inst.DeploymentID, "", fmt.Sprintf("Database proxy %s exited while its node was away; Berth started it again.%s", inst.ID, networkRepairedNote(res.GetRecoverContainer())))
 	}
 }
 

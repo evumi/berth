@@ -422,6 +422,8 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 		labels[LabelHealthcheck] = "1"
 	}
 	labels[LabelImageRef] = req.GetImage()
+	// Always set, for the same reason; empty means a container without names on its network.
+	labels[LabelNetworkAliases] = strings.Join(req.GetNetworkAliases(), ",")
 	delete(labels, LabelExtraPorts)
 	if l := extraPortsLabel(req.GetExtraPorts()); l != "" {
 		labels[LabelExtraPorts] = l

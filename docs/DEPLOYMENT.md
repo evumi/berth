@@ -959,6 +959,7 @@ Follow [UNINSTALL](UNINSTALL.md): remove each node from the panel first (drain, 
 | Node offline after closing public 7001 | Its control path was still `public`, or the reconnect was never confirmed | Reopen 7001 for that node's source IP, wait for `mesh` on the nodes page, confirm a reconnect, then close again |
 | Node stays `public` with a switch error | The reason on the nodes page: control node not a tailscale peer, ACL/route timeout, certificate not covering the mesh address | Join the panel host to the mesh, let the mesh sync push the policy, wait for the panel to reissue its certificate (automatic), then wait for the next probe |
 | Node public domain has no website | Node role, presence of an HTTP router | The field is not a website; test database TCP or a real service domain |
+| Containers run after a reboot but nothing reaches them | `docker inspect -f '{{json .NetworkSettings.Networks}}' <container>` prints `{}`; Docker 29.0 to 29.9 | Berth reconnects them when the agent connects (see the deployment timeline); upgrade Docker to 29.10.0 or later |
 | Mesh never becomes ready | tailscaled, TUN, Headscale API key/ACL, TLS | Inspect panel/agent logs; do not bypass mesh readiness to force scheduling |
 | DERP only, low throughput | UDP 41641, STUN, NAT, cloud security groups | Repair direct connections and measure; changing a domain alone will not help |
 | Image/build download fails | Failing registry, DNS, architecture, trust chain, authorization | Follow §13 separately for Docker, BuildKit, and GitHub downloads |

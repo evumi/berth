@@ -385,6 +385,9 @@ type meshNode struct {
 	joiner  *mesh.Joiner
 	dataDir string
 	rt      Runtime
+	// prepareBoot makes the mesh address safe to publish on at the next boot (meshboot.go);
+	// nil when the agent does not manage the host.
+	prepareBoot func(context.Context)
 
 	mu       sync.Mutex
 	backend  string // current backend IP (what new ports publish on)
@@ -425,6 +428,9 @@ func (m *meshNode) join(ctx context.Context, req *agentpb.JoinMesh, hostname str
 	}
 	if err := saveMeshState(m.dataDir, &meshState{LoginServer: req.GetLoginServer(), MeshIP: ip, JoinedAt: time.Now().UTC()}); err != nil {
 		return nil, fmt.Errorf("save mesh state: %w", err)
+	}
+	if m.prepareBoot != nil {
+		m.prepareBoot(ctx)
 	}
 	if err := m.useBackend(ctx, ip); err != nil {
 		return nil, err

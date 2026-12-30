@@ -1,6 +1,7 @@
 package agentsrv
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -34,6 +35,20 @@ func helloEngine(hello *agentpb.Hello) (engine, version string) {
 		version = ""
 	}
 	return engine, version
+}
+
+// EngineWarnings names a Docker release that drops a container's network when its start fails
+// (moby/moby#53928: 29.0.0 up to 29.10.0). Berth repairs such containers, but only once it sees
+// them.
+func EngineWarnings(kind, version string) []string {
+	var major, minor int
+	if kind != core.EngineDocker {
+		return nil
+	}
+	if n, _ := fmt.Sscanf(version, "%d.%d", &major, &minor); n != 2 || major != 29 || minor >= 10 {
+		return nil
+	}
+	return []string{fmt.Sprintf("Docker %s can start a container without its network after a failed start, for example at boot, which leaves it unreachable until Berth repairs it. Upgrade Docker to 29.10.0 or later; unless live-restore is on, the upgrade restarts the node's containers.", version)}
 }
 
 // engineUnknown is recorded for an engine name that is not a plain identifier.

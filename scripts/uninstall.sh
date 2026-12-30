@@ -343,6 +343,17 @@ stop_services() {
 			run rm -rf -- "$UNIT_DIR/$u.d"
 		fi
 	done
+	# What the agent wrote for a mesh node's next boot (internal/agent/meshboot.go). The running
+	# kernel keeps ip_nonlocal_bind until a reboot: something else may have set it too.
+	for u in /etc/sysctl.d/60-berth-mesh.conf "$UNIT_DIR/docker.service.d/60-berth-mesh.conf"; do
+		if [ -e "$u" ]; then
+			found=1
+			run rm -f -- "$u"
+		fi
+	done
+	if [ -d "$UNIT_DIR/docker.service.d" ] && [ -z "$(ls -A "$UNIT_DIR/docker.service.d")" ]; then
+		run rmdir -- "$UNIT_DIR/docker.service.d"
+	fi
 	# The gVisor API socket of a Podman node; systemd removes it with the service, this covers a crash.
 	if [ "$ENGINE" = podman ] && [ -e /run/berth/podman-runsc.sock ]; then
 		found=1
