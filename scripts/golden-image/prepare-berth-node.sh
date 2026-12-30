@@ -73,13 +73,18 @@ systemctl enable docker
 systemctl restart docker
 runsc --version
 
-# 3. Install Tailscale (used by berth-agent to join the Headscale node mesh)
+# 3. Install Tailscale (used by berth-agent to join the Headscale node mesh). Pinned and held:
+# with a Headscale before 0.29.8, a node on 1.106 or later cannot reach nodes on older versions.
+# Keep the default equal to core.TailscaleVersion (internal/core/tailscale.go; a test checks it).
+TAILSCALE_VERSION="${TAILSCALE_VERSION:-1.104.7}"
 curl -fsSL "https://pkgs.tailscale.com/stable/${ID}/${VERSION_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg 2>/dev/null \
   || curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
 curl -fsSL "https://pkgs.tailscale.com/stable/${ID}/${VERSION_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list 2>/dev/null \
   || echo "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main" > /etc/apt/sources.list.d/tailscale.list
 apt-get update -y
-apt-get install -y --no-install-recommends tailscale
+# The builder may already hold another version, newer or older.
+apt-get install -y --no-install-recommends --allow-downgrades --allow-change-held-packages "tailscale=${TAILSCALE_VERSION}"
+apt-mark hold tailscale
 systemctl enable tailscaled
 
 # 4. Pre-pull the default ephemeral runner base image (optional; set SKIP_PREPULL=1 to skip)

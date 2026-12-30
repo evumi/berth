@@ -43,8 +43,11 @@ import (
 )
 
 const (
-	headscaleImage = "headscale/headscale:0.29.6@sha256:cabe84f0699913dbca9320f0883dca7565dd08df3c5be29edfabbebeff763966"
-	tailscaleImage = "tailscale/tailscale:v1.104.2@sha256:b11583ad2e93e4671128538c88cf11f460444a5d7e449311dd1933a400ab849d"
+	headscaleImage = "headscale/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8"
+	// The version Berth installs (core.TailscaleVersion).
+	tailscaleImage = "tailscale/tailscale:v" + core.TailscaleVersion + "@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4"
+	// The line whose handshake older peers do not answer (juanfont/headscale#3724).
+	tailscaleNewImage = "tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45"
 )
 
 const headscaleConfig = `server_url: https://headscale:8443
@@ -235,6 +238,17 @@ func (a *containerAgents) Send(ctx context.Context, nodeID string, cmd *agentpb.
 }
 
 func TestHeadscaleMeshDocker(t *testing.T) {
+	for _, tc := range []struct{ name, ingress, worker string }{
+		{"pinned", tailscaleImage, tailscaleImage},
+		// A node upgraded ahead of the others must still reach them, and be reached.
+		{"newer ingress", tailscaleNewImage, tailscaleImage},
+		{"newer worker", tailscaleImage, tailscaleNewImage},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testHeadscaleMesh(t, tc.ingress, tc.worker) })
+	}
+}
+
+func testHeadscaleMesh(t *testing.T, ingressImage, workerImage string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cli, err := client.New(client.FromEnv)
@@ -264,7 +278,8 @@ func TestHeadscaleMeshDocker(t *testing.T) {
 		cli.Close()
 	})
 	d.ensureImage(ctx, headscaleImage)
-	d.ensureImage(ctx, tailscaleImage)
+	d.ensureImage(ctx, ingressImage)
+	d.ensureImage(ctx, workerImage)
 
 	netName := "berth-test-mesh-" + d.run
 	if _, err := cli.NetworkCreate(ctx, netName, client.NetworkCreateOptions{Driver: "bridge", Labels: d.labels()}); err != nil {
@@ -321,11 +336,11 @@ func TestHeadscaleMeshDocker(t *testing.T) {
 	}
 
 	// Two tailscaled nodes with TUN, in-memory state, trusting the test CA.
-	startNode := func(name string) string {
+	startNode := func(name, image string) string {
 		r, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 			Name: "berth-test-ts-" + name + "-" + d.run,
 			Config: &container.Config{
-				Image: tailscaleImage, Labels: d.labels(),
+				Image: image, Labels: d.labels(),
 				Entrypoint: []string{"tailscaled"}, Cmd: []string{"--state=mem:", "--tun=tailscale0", "--statedir=/tmp/ts"},
 				Env: []string{"SSL_CERT_FILE=/berth-ca/ca.crt"},
 			},
@@ -346,7 +361,7 @@ func TestHeadscaleMeshDocker(t *testing.T) {
 		}
 		return r.ID
 	}
-	ingCtr, wrkCtr := startNode("ing"), startNode("wrk")
+	ingCtr, wrkCtr := startNode("ing", ingressImage), startNode("wrk", workerImage)
 	time.Sleep(time.Second)
 
 	st := memstore.New()

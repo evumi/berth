@@ -389,6 +389,7 @@ fi
 set -eu
 PANEL_URL='%s'
 BOOT_TOKEN='%s'
+TS_VERSION='%s'
 TMPDIR_BOOT=$(mktemp -d)
 chmod 700 "$TMPDIR_BOOT"
 cleanup() { rm -rf "$TMPDIR_BOOT"; }
@@ -482,12 +483,14 @@ if command -v apt-get >/dev/null 2>&1 && [ -r /etc/os-release ]; then
         APT_PKGS="$APT_PKGS docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
       fi
       if [ "$NEED_MESH" -eq 1 ]; then
+        # The path the downloaded .list names in signed-by: apt rejects the repository otherwise.
+        mkdir -p /usr/share/keyrings
         (
-          curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.noarmor.gpg" -o /etc/apt/keyrings/tailscale-archive-keyring.gpg &&
+          curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg &&
           curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
         ) &
         KEY_PIDS="$KEY_PIDS $!"
-        APT_PKGS="$APT_PKGS tailscale"
+        APT_PKGS="$APT_PKGS tailscale=$TS_VERSION"
       fi
       KEYS_OK=1
       for pid in $KEY_PIDS; do
@@ -526,7 +529,11 @@ if [ "$NEED_MESH" -eq 1 ] && ! command -v tailscale >/dev/null 2>&1; then
   else
     curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://tailscale.com/install.sh -o "$TMPDIR_BOOT/install-tailscale.sh"
   fi
-  sh "$TMPDIR_BOOT/install-tailscale.sh"
+  TAILSCALE_VERSION="$TS_VERSION" sh "$TMPDIR_BOOT/install-tailscale.sh"
+fi
+# A plain apt upgrade must not move this node to a Tailscale line the others cannot talk to.
+if [ "$NEED_MESH" -eq 1 ] && command -v apt-mark >/dev/null 2>&1; then
+  apt-mark hold tailscale >/dev/null 2>&1 || true
 fi
 if [ "$NEED_MESH" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
   systemctl enable --now tailscaled || true
@@ -541,7 +548,7 @@ if [ -n "$BACKEND_IP" ]; then
 fi
 export BERTH_JOIN_TOKEN="$JOIN_TOKEN"
 sh "$INSTALL_SH" "$@"
-`, panelURL, bootstrapToken, vultrVPCBlock), nil
+`, panelURL, bootstrapToken, core.TailscaleVersion, vultrVPCBlock), nil
 }
 
 func validGRPCAddr(s string) bool {

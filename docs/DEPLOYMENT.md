@@ -663,7 +663,7 @@ Additional ingress nodes also need control-plane HTTP access. Bind the panel to 
 
 Berth handles node registration, Headscale preauthorization, and ACL management. **The operator provisions Headscale, TLS, Tailscale clients, and host firewalls.** Use a dedicated Headscale instance; do not let Berth overwrite ACLs on an instance serving unrelated teams.
 
-Repository Docker integration tests pin Headscale `0.29.6`; see the image digest in [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go). The configuration below follows that version. Recheck configuration and APIs when upgrading Headscale rather than pulling `latest` blindly.
+Repository Docker integration tests pin Headscale `0.29.9`; see the image digest in [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go). The configuration below follows that version. Recheck configuration and APIs when upgrading Headscale rather than pulling `latest` blindly.
 
 You may reuse an existing, correctly configured dedicated Headscale instance. Before proceeding, obtain its REST URL, public login URL, API key, `policy.mode: database`, and a full TLS chain trusted by clients.
 
@@ -745,7 +745,7 @@ sudo docker run -d --name berth-headscale --restart unless-stopped \
   -v /etc/berth/headscale:/etc/headscale:ro \
   -v /var/lib/berth/headscale:/var/lib/headscale \
   -p 127.0.0.1:8085:8085 -p 3478:3478/udp \
-  headscale/headscale:0.29.6@sha256:cabe84f0699913dbca9320f0883dca7565dd08df3c5be29edfabbebeff763966 serve
+  headscale/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8 serve
 sudo docker logs --tail 100 berth-headscale
 curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:8085/health
 ```
@@ -759,6 +759,23 @@ Configure a separate certificate-renewal task. After renewal succeeds, copy `/et
 ### 8.4 Connect the panel to Headscale
 
 Install the official Tailscale Linux client on every node, including the control node. Start `tailscaled` and check `/dev/net/tun`. Do not run a tailscale.com sign-in command. See [Tailscale Linux](https://tailscale.com/download/linux) for installation.
+
+Install the version Berth is tested with, then hold it so that a routine `apt upgrade` does not change it:
+
+```sh
+curl -fsSL https://tailscale.com/install.sh | sudo TAILSCALE_VERSION=1.104.7 sh
+sudo apt-mark hold tailscale
+```
+
+**Upgrade Headscale to 0.29.8 or later before any node runs Tailscale 1.106 or later.** An older Headscale gives clients the wrong version of their peers ([juanfont/headscale#3724](https://github.com/juanfont/headscale/pull/3724)): a node on 1.106 then uses a handshake that nodes on older versions never answer, and all traffic between them stops. The usual signs are `ECONNRESET` between services on different nodes and peers in `tailscale status` that send but receive nothing. To recover, upgrade Headscale, or put the node back on 1.104.7:
+
+```sh
+sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1.104.7
+```
+
+With Headscale 0.29.8 or later on the control node, release the hold (`sudo apt-mark unhold tailscale`) and upgrade one node at a time, checking that it still reaches the others before the next one. Elastic nodes and golden images install and hold the same version. A node whose image already contains Tailscale keeps that version: rebuild golden images made with an earlier script.
+
+To upgrade Headscale from an earlier 0.29 release, back up `/etc/berth/headscale` and `/var/lib/berth/headscale`, then recreate the container with the image above and the same mounts. Do not restart nodes while it is down. Berth does not support Headscale 0.30: it changes the database irreversibly.
 
 On the control node, create a Headscale API key and redirect stdout into a root-only file rather than displaying it:
 

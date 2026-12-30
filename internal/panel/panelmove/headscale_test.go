@@ -164,7 +164,7 @@ func (f *fakeMover) Start(context.Context) error {
 
 func movableHeadscale() *HeadscaleDescription {
 	return &HeadscaleDescription{Container: "berth-headscale", Found: true, Running: true,
-		Spec: &HeadscaleSpec{Image: "headscale/headscale:0.29.6", ImageID: "sha256:abc", Mounts: []HeadscaleMount{{Source: "/etc/berth/headscale", Target: "/etc/headscale", ReadOnly: true}}}}
+		Spec: &HeadscaleSpec{Image: "headscale/headscale:0.29.9", ImageID: "sha256:abc", Mounts: []HeadscaleMount{{Source: "/etc/berth/headscale", Target: "/etc/headscale", ReadOnly: true}}}}
 }
 
 // The switch of a move that takes Headscale along stops it before this panel retires, so its

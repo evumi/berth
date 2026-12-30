@@ -229,6 +229,7 @@ func (h *Handler) Script() ([]byte, error) {
 		"PanelURL": panelURL, "TraefikImage": h.cfg.TraefikImage, "RegistryAddr": reg, "Mesh": mesh,
 		"Insecure": insecure, "SHA256Amd64": sums["amd64"], "SHA256Arm64": sums["arm64"],
 		"BuilderSHA256Amd64": builderSums["amd64"], "BuilderSHA256Arm64": builderSums["arm64"],
+		"TailscaleVersion": core.TailscaleVersion,
 	})
 	return b.Bytes(), err
 }
