@@ -773,7 +773,7 @@ sudo apt-mark hold tailscale
 sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1.104.7
 ```
 
-With Headscale 0.29.8 or later on the control node, release the hold (`sudo apt-mark unhold tailscale`) and upgrade one node at a time, checking that it still reaches the others before the next one. Elastic nodes and golden images install and hold the same version.
+With Headscale 0.29.8 or later on the control node, release the hold (`sudo apt-mark unhold tailscale`) and upgrade one node at a time, checking that it still reaches the others before the next one. Elastic nodes and golden images install and hold the same version. A node whose image already contains Tailscale keeps that version: rebuild golden images made with an earlier script.
 
 To upgrade Headscale from an earlier 0.29 release, back up `/etc/berth/headscale` and `/var/lib/berth/headscale`, then recreate the container with the image above and the same mounts. Do not restart nodes while it is down. Berth does not support Headscale 0.30: it changes the database irreversibly.
 

@@ -712,6 +712,7 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 		"https://tailscale.com/install.sh",
 		"TS_VERSION='" + core.TailscaleVersion + "'\n",
 		"APT_PKGS=\"$APT_PKGS tailscale=$TS_VERSION\"",
+		"-o /usr/share/keyrings/tailscale-archive-keyring.gpg", // where the repository's .list looks
 		"TAILSCALE_VERSION=\"$TS_VERSION\" sh ",
 		"apt-mark hold tailscale",
 		"BERTH_JOIN_TOKEN=\"$JOIN_TOKEN\"",

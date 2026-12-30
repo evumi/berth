@@ -82,7 +82,8 @@ curl -fsSL "https://pkgs.tailscale.com/stable/${ID}/${VERSION_CODENAME}.noarmor.
 curl -fsSL "https://pkgs.tailscale.com/stable/${ID}/${VERSION_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list 2>/dev/null \
   || echo "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main" > /etc/apt/sources.list.d/tailscale.list
 apt-get update -y
-apt-get install -y --no-install-recommends "tailscale=${TAILSCALE_VERSION}"
+# The builder may already hold another version, newer or older.
+apt-get install -y --no-install-recommends --allow-downgrades --allow-change-held-packages "tailscale=${TAILSCALE_VERSION}"
 apt-mark hold tailscale
 systemctl enable tailscaled
 

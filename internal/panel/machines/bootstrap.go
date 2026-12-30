@@ -483,8 +483,10 @@ if command -v apt-get >/dev/null 2>&1 && [ -r /etc/os-release ]; then
         APT_PKGS="$APT_PKGS docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
       fi
       if [ "$NEED_MESH" -eq 1 ]; then
+        # The path the downloaded .list names in signed-by: apt rejects the repository otherwise.
+        mkdir -p /usr/share/keyrings
         (
-          curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.noarmor.gpg" -o /etc/apt/keyrings/tailscale-archive-keyring.gpg &&
+          curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg &&
           curl -fsSL "https://pkgs.tailscale.com/stable/${OS_ID}/${OS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
         ) &
         KEY_PIDS="$KEY_PIDS $!"

@@ -694,7 +694,7 @@ sudo apt-mark hold tailscale
 sudo apt-get install --allow-downgrades --allow-change-held-packages tailscale=1.104.7
 ```
 
-控制节点的 Headscale 达到 0.29.8 后，可以解除锁定（`sudo apt-mark unhold tailscale`），每次只升级一台，确认它与其他节点互通后再升下一台。弹性节点和黄金镜像会安装并锁定同一版本。
+控制节点的 Headscale 达到 0.29.8 后，可以解除锁定（`sudo apt-mark unhold tailscale`），每次只升级一台，确认它与其他节点互通后再升下一台。弹性节点和黄金镜像会安装并锁定同一版本。镜像里已带 Tailscale 的节点会沿用镜像中的版本，因此用旧脚本制作的黄金镜像需要重新制作。
 
 从较早的 0.29 版本升级 Headscale 时，先备份 `/etc/berth/headscale` 和 `/var/lib/berth/headscale`，再用上面的镜像和相同挂载重建容器；停机期间不要重启节点。Berth 不支持 Headscale 0.30，它会对数据库做不可逆的修改。
 
