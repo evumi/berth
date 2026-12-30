@@ -155,6 +155,19 @@ func (o *Orchestrator) writeRouteDue(k redisTarget, live []core.Instance, primar
 	return due
 }
 
+// takeNoWorkerSlot keeps a claimed service from counting as a running deployment until the
+// returned function is called: a proxy check only waits for agents, and several run at once.
+func (o *Orchestrator) takeNoWorkerSlot() func() {
+	o.mu.Lock()
+	o.parked++
+	o.mu.Unlock()
+	return func() {
+		o.mu.Lock()
+		o.parked--
+		o.mu.Unlock()
+	}
+}
+
 func (o *Orchestrator) reconcileWriteRoute(ctx context.Context, k redisTarget, live []core.Instance) error {
 	ms, err := k.os.DBMembers(ctx, k.svc.ID, k.env)
 	if err != nil {
@@ -169,15 +182,7 @@ func (o *Orchestrator) reconcileWriteRoute(ctx context.Context, k redisTarget, l
 		return nil // the holder may be moving the primary; the next pass looks again
 	}
 	defer release()
-	// It only waits for agents, so it takes no worker slot from other services' deployments.
-	o.mu.Lock()
-	o.parked++
-	o.mu.Unlock()
-	defer func() {
-		o.mu.Lock()
-		o.parked--
-		o.mu.Unlock()
-	}()
+	defer o.takeNoWorkerSlot()()
 	// Everything is read again: the primary may have moved before the slot was free.
 	now, err := k.os.ServiceInstances(ctx, k.svc.ID, k.env)
 	if err != nil {

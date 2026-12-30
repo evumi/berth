@@ -935,6 +935,9 @@ func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error
 				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
 			}}, nil
 	}
+	if q.GetOp() == "proxy_members" {
+		return planProxySQLMembers(q, env)
+	}
 	if err := needTarget(q); err != nil {
 		return nil, err
 	}

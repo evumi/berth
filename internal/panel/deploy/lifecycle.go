@@ -388,6 +388,7 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	o.helloAt[node.ID] = o.cfg.Now()
 	o.mu.Unlock()
 	o.cancelFailover(node.ID)
+	o.proxyMembersNodeBack(node.ID)
 	// First, and apart from the hello: a Redis primary promoted away from while the node was
 	// offline must stop answering as a primary before anything else reaches it.
 	o.bg.Go(func() { o.fenceRedisUntilDone(node.ID) })
@@ -692,6 +693,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			o.syncPublicTCP(rctx)
 			rcancel()
 		}
+		o.proxyMembersStarted(i)
 		return
 	}
 	if ev.GetAction() == "stop" {

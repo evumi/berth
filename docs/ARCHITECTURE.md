@@ -4403,6 +4403,28 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
   is up, else to the primary (`haproxyRedisTemplate`, `frontend redis_read`). The
   external TLS port has no read route.
 
+**Members of a restarted ProxySQL (MySQL).** The start script lists every member slot, those beyond
+`BERTH_MYSQL_MEMBERS` (the members when the container was created) `OFFLINE_HARD`, and starts ProxySQL
+with `--initial`, so every restart of the container drops what was changed at runtime. A member added
+later is resumed once, when it joins; its proxies are not replaced for it. After a restart it is
+parked again, and the `read_only` monitor does not look at an `OFFLINE_HARD` server: when that member
+is the primary, the proxy has no writer and every write through it waits, then fails. So
+`deploy/proxymembers.go` keeps the recorded members in rotation: when a proxy starts, its node
+reconnects or the member list changes, and otherwise every 5 minutes (`databases.ReadRefresh`). It asks
+the proxy which members it has parked (`DatabaseControl proxy_members`, one read of
+`runtime_mysql_servers`, `OFFLINE_HARD` or absent) and sends `proxy_resume` for those only, the
+primary first; a healthy proxy is only read. It holds the service's deployment slot from reading the
+record to the last answer (at most a minute per check), sends nothing while a promotion is pending, and resumes a member only when
+it is recorded as the primary or a replica (not `syncing`) and itself answers `status` in that role,
+so a former primary that is still writable never becomes a second writer. A member a switchover
+paused is `OFFLINE_SOFT`, not parked, and stays paused. Failures are retried after 2 s, doubling up to
+5 minutes (at once when a member of the database starts); the fifth in a row, the recovery and every
+correction are on the service's timeline. The read list is sent again after a start too. An agent
+without `proxy_members` cannot tell a parked member from a serving one, and resuming the primary
+breaks its running transactions: there each member is resumed once after a start the panel saw, and a
+restart while that agent was disconnected is not noticed until the agent is upgraded or the database's
+proxy starts again.
+
 **Nearest first.** For PostgreSQL and MySQL a proxy on node N in region R reads from, in this
 order: the healthy replicas on N, else those in R, else every healthy replica, else the primary
 (`databases.ReadMembers`; the tier's members are listed comma-separated and PgBouncer
