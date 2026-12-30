@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -29,7 +30,8 @@ func TestHelloRepairsLostNetwork(t *testing.T) {
 	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 		res, err, ok := ra.hook(node, m)
 		if ok {
-			res.GetRecoverContainer().NetworkRepaired = true
+			res.GetRecoverContainer().NetworkRepaired = ra.count() == 1
+			res.GetRecoverContainer().State = map[bool]string{true: "running", false: "exited"}[ra.count() == 1]
 			e.o.OnEvent(node, &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "stop"})
 		}
 		return res, err, ok
@@ -49,6 +51,34 @@ func TestHelloRepairsLostNetwork(t *testing.T) {
 	// Recovery still works afterwards.
 	die(e, "node1", inst, 1)
 	waitRecovers(t, e, ra, 2)
+	if ev := e.events(d.ID); strings.Count(ev, "was running without a network") != 1 {
+		t.Fatalf("a later crash is reported as a lost network:\n%s", ev)
+	}
+}
+
+// A repair skipped because a deployment held the service is made by the health loop later, also
+// for a service without a probe.
+func TestLostNetworkRepairAfterDeployment(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ra, _, inst := liveOne(t, e, "svc_lostd", nil)
+	ctx := context.Background()
+	dep := &core.Deployment{ID: "dep_busy", ProjectID: e.proj, ServiceID: "svc_lostd", EnvironmentID: e.env, Status: core.DeployBuilding, CreatedAt: time.Now()}
+	if err := e.st.Org(e.org).CreateDeployment(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	helloLost(t, e, inst)
+	e.o.bg.Wait()
+	if ra.count() != 0 || !e.o.networkRepairWaiting(inst.ID) {
+		t.Fatalf("sent %d, waiting %v", ra.count(), e.o.networkRepairWaiting(inst.ID))
+	}
+	if err := e.st.Org(e.org).UpdateDeploymentStatus(ctx, dep.ID, core.DeployBuilding, core.DeployFailed, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.o.checkRuntimeHealth(ctx, inst)
+	waitRecovers(t, e, ra, 1)
+	if ra.sent[0].GetInspectOnly() || e.o.networkRepairWaiting(inst.ID) {
+		t.Fatalf("sent %v", ra.sent[0])
+	}
 }
 
 // A repair that keeps failing stops with the budget, and says what is wrong.
@@ -76,11 +106,12 @@ func TestLostNetworkOfDatabase(t *testing.T) {
 	ra := &recoverAgent{outcome: "started"}
 	e.agents.setHook(ra.hook)
 	helloLost(t, e, live[0][0])
+	helloLost(t, e, live[0][0]) // the node reconnects: not reported twice
 	e.o.bg.Wait()
 	if ra.count() != 0 {
 		t.Fatalf("a failover member was restarted in place: %v", ra.sent)
 	}
-	if ev := e.events(d.ID); !strings.Contains(ev, "then redeploy the database") {
+	if ev := e.events(d.ID); strings.Count(ev, "then redeploy the database") != 1 {
 		t.Fatalf("timeline:\n%s", ev)
 	}
 	helloLost(t, e, live[databases.ProxyMember][0])

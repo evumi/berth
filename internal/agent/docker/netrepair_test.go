@@ -25,6 +25,7 @@ type lossyDocker struct {
 	attached  bool
 	labels    map[string]string
 	dropAgain bool // the start loses the network again, as a failed one does
+	stopFails bool
 	calls     []string
 	aliases   []string
 }
@@ -57,7 +58,15 @@ func (d *lossyDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.calls = append(d.calls, "connect "+parts[len(parts)-2]+" "+body.Container)
 		d.aliases, d.attached = body.EndpointConfig.Aliases, true
 		w.WriteHeader(http.StatusOK)
-	case r.Method == http.MethodPost && (strings.HasSuffix(path, "/start") || strings.HasSuffix(path, "/restart")):
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/stop"):
+		d.calls = append(d.calls, "stop t="+r.URL.Query().Get("t"))
+		if d.stopFails {
+			http.Error(w, `{"message":"stuck"}`, http.StatusInternalServerError)
+			return
+		}
+		d.state = "exited"
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/start"):
 		d.calls = append(d.calls, path[strings.LastIndex(path, "/")+1:]+" t="+r.URL.Query().Get("t"))
 		d.state = "running"
 		if d.dropAgain {
@@ -110,9 +119,12 @@ func TestRecoverContainerReconnectsLostNetwork(t *testing.T) {
 			calls: []string{"connect berth-env1 c1", "start t="}},
 		{name: "running", d: &lossyDocker{state: "running", mode: "berth-env1", labels: named},
 			req: &agentpb.RecoverContainer{GraceSeconds: 45}, outcome: RecoverStarted, repaired: true,
-			calls: []string{"connect berth-env1 c1", "restart t=45"}, aliases: []string{"db", "db.internal"}},
+			calls: []string{"stop t=45", "connect berth-env1 c1", "start t="}, aliases: []string{"db", "db.internal"}},
 		{name: "running, default grace", d: &lossyDocker{state: "running", mode: "berth-env1", labels: named}, outcome: RecoverStarted, repaired: true,
-			calls: []string{"connect berth-env1 c1", "restart t=10"}, aliases: []string{"db", "db.internal"}},
+			calls: []string{"stop t=10", "connect berth-env1 c1", "start t="}, aliases: []string{"db", "db.internal"}},
+		{name: "running, the stop fails", d: &lossyDocker{state: "running", mode: "berth-env1", labels: named, stopFails: true},
+			calls: []string{"stop t=10"}, err: "stop container"}, // still reported as lost
+		{name: "running, names unknown", d: &lossyDocker{state: "running", mode: "berth-env1", labels: old}, err: "redeploy the service"},
 		{name: "running, inspect only", d: &lossyDocker{state: "running", mode: "berth-env1", labels: named},
 			req: &agentpb.RecoverContainer{InspectOnly: true}, outcome: "unhealthy"},
 		{name: "lost again at the start", d: &lossyDocker{state: "exited", mode: "berth-env1", labels: named, dropAgain: true},

@@ -50,6 +50,7 @@ type recovery struct {
 	spentReason    string    // the health reason written when the budget ran out; kept while it stays out
 	reasonKind     healthReasonKind
 	networkLost    bool // the container runs without its network: the next attempt restarts it
+	lossReported   bool // a lost network Berth does not repair itself; reported once
 }
 
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
@@ -96,6 +97,29 @@ func (o *Orchestrator) markNetworkLost(instID string) {
 	if r := o.recoveries[instID]; r != nil {
 		r.networkLost = true
 	}
+}
+
+// networkRepairWaiting reports a repair that was skipped, because a deployment held the service,
+// and that nothing has armed since. The runtime health loop arms it again.
+func (o *Orchestrator) networkRepairWaiting(instID string) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	return r != nil && r.networkLost && r.cancel == nil && !r.stopped && !r.exhausted
+}
+
+// reportLossOnce is true the first time it is called for a container.
+func (o *Orchestrator) reportLossOnce(instID, nodeID, containerID string) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || r.container != containerID || r.node != nodeID {
+		r = &recovery{node: nodeID, container: containerID}
+		o.recoveries[instID] = r
+	}
+	first := !r.lossReported
+	r.lossReported = true
+	return first
 }
 
 // networkAliases are the names a new container of inst would get on its environment's network
@@ -435,8 +459,13 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 		if svc, err := os.Service(rctx, inst.ServiceID); err == nil {
 			req.GraceSeconds = int32(svc.StopGrace)
 		}
-		// The engine's restart emits a stop event: it is Berth's, not an operator's.
-		o.markRestarting(inst.NodeID, inst.ID, containerID, o.cfg.Now().Add(o.cfg.RunTimeout+restartWindow))
+		// The agent waits up to the stop grace, which may be longer than RunTimeout.
+		wait := o.cfg.RunTimeout + time.Duration(req.GraceSeconds)*time.Second
+		var done context.CancelFunc
+		rctx, done = context.WithTimeout(ctx, wait)
+		defer done()
+		// The restart emits a stop event: it is Berth's, not an operator's.
+		o.markRestarting(inst.NodeID, inst.ID, containerID, o.cfg.Now().Add(wait+restartWindow))
 	}
 	res, err := o.agents.Send(rctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RecoverContainer{RecoverContainer: req}})
 	if lost {
@@ -473,7 +502,7 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 	r := res.GetRecoverContainer()
 	switch r.GetOutcome() {
 	case "started":
-		if lost {
+		if r.GetNetworkRepaired() && r.GetState() == "running" {
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
 				"Instance %s was running without a network; Berth restarted it (attempt %d of %d).%s",
 				inst.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(r)))

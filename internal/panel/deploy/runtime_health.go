@@ -156,6 +156,10 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if i == nil {
 		return
 	}
+	if o.networkRepairWaiting(i.ID) {
+		o.scheduleNetworkRepair(*i, i.NodeID, i.ContainerID) // runs once this check releases the service
+		return
+	}
 	os := o.store.Org(i.OrgID)
 	svc, err := os.Service(ctx, i.ServiceID)
 	if err != nil || !probed(i) {
@@ -303,6 +307,9 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if !result.GetOk() {
 		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s runtime recovery failed (attempt %d of %d): %s", i.ID, n, o.cfg.RecoverMaxAttempts, result.GetError()))
 		return
+	}
+	if result.GetRecoverContainer().GetNetworkRepaired() {
+		o.takeNetworkLost(i.ID)
 	}
 	if result.GetRecoverContainer().GetOutcome() == "started" {
 		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed to recover health; Berth restarted it (attempt %d of %d). Waiting for healthy probes before restoring traffic.%s", i.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(result.GetRecoverContainer())))

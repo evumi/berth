@@ -352,6 +352,9 @@ func TestMoveInRefusesANodeThatAlreadyHasAHeadscale(t *testing.T) {
 	if err := hostPortFree("tcp", taken); err != nil {
 		t.Fatalf("a free port: %v", err)
 	}
+	if err := hostPortFree("tcp", "192.0.2.1:8085"); err == nil || !strings.Contains(err.Error(), "not an address of this node") {
+		t.Fatalf("another host's address: %v", err)
+	}
 	// An image that is not the one the old panel saved is not loaded.
 	a, docker = newTarget()
 	wrong := *info

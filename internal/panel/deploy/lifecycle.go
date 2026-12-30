@@ -496,6 +496,9 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 		if i.Member != databases.ProxyMember && o.replicatedCluster(ctx, i) {
 			// Bringing such a member back in place could revive a replaced primary, and a
 			// redeploy takes a running one for reachable.
+			if !o.reportLossOnce(i.ID, node.ID, cutOffCtr[k]) {
+				continue
+			}
 			o.log.Warn("database member runs without its network; redeploy the database", "node", node.ID, "instance", i.ID)
 			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
 				"Database member %s runs without its environment network, so nothing reaches it. Berth does not reconnect members of a database with automatic failover; stop its container, then redeploy the database.", i.ID))

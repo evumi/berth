@@ -42,17 +42,26 @@ func (r *Runtime) lostNetwork(ins container.InspectResponse) string {
 	return lostNetworkName(string(ins.HostConfig.NetworkMode), ins.NetworkSettings.Networks)
 }
 
-// reconnect attaches the container to the network it lost, under its recorded aliases, or under
-// aliases when it predates the label. Without either it fails: other services would not resolve
-// a container that then looks repaired.
-func (r *Runtime) reconnect(ctx context.Context, ins container.InspectResponse, name string, aliases []string) error {
+// repairAliases are the container's recorded names, or aliases when it predates the label.
+// Without either it fails: other services would not resolve a container that then looks repaired.
+func repairAliases(ins container.InspectResponse, aliases []string) ([]string, error) {
 	if l, ok := ins.Config.Labels[LabelNetworkAliases]; ok {
-		aliases = nil
-		if l != "" {
-			aliases = strings.Split(l, ",")
+		if l == "" {
+			return nil, nil
 		}
-	} else if len(aliases) == 0 {
-		return errors.New("the container lost its environment network and its names there are not known; redeploy the service")
+		return strings.Split(l, ","), nil
+	}
+	if len(aliases) == 0 {
+		return nil, errors.New("the container lost its environment network and its names there are not known; redeploy the service")
+	}
+	return aliases, nil
+}
+
+// reconnect attaches the stopped container to the network it lost.
+func (r *Runtime) reconnect(ctx context.Context, ins container.InspectResponse, name string, aliases []string) error {
+	aliases, err := repairAliases(ins, aliases)
+	if err != nil {
+		return err
 	}
 	if _, err := r.cli.NetworkConnect(ctx, name, client.NetworkConnectOptions{
 		Container: ins.ID, EndpointConfig: &network.EndpointSettings{Aliases: aliases},
