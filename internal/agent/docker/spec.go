@@ -49,6 +49,7 @@ const (
 	RuntimeGVisor   = "runsc"
 	defaultPids     = 2048
 	defaultStopWait = 10
+	maxStopWait     = 600 // the panel's limit for stop_grace_seconds
 )
 
 // systemEnv are injected by the panel and are not secret; redacting e.g. PORT=8080 would mask
@@ -445,7 +446,11 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	sort.Strings(env)
 
 	pids := int64(defaultPids)
+	// The engine's own wait, when no StopContainer says otherwise (host shutdown, docker stop).
 	stopTimeout := defaultStopWait
+	if g := int(req.GetStopGraceSeconds()); g > 0 {
+		stopTimeout = min(g, maxStopWait)
+	}
 	cfg := &container.Config{
 		Image:       req.GetImage(),
 		Env:         env,

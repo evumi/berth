@@ -1784,7 +1784,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		UseRunsc: node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
 		ExtraPorts: spec.extraPorts, RequiredWriter: required, Otel: otelSpec,
-		ConfigFiles: spec.configFiles, Entrypoint: spec.entrypoint,
+		ConfigFiles: spec.configFiles, Entrypoint: spec.entrypoint, StopGraceSeconds: int32(r.svc.StopGrace),
 	}
 	withHealthcheck(r.svc, runReq)
 	runReq.User = r.svc.User

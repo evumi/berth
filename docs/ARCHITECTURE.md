@@ -618,7 +618,10 @@ previous live deployment once the new one is live.
    crashes without a journal).
 6. **live**: after `drain_seconds` (default 30) the old instances get `StopContainer` (SIGTERM,
    then SIGKILL after `stop_grace_seconds`, default 10, or 30 for a service created with a volume and
-   no explicit value: stateful apps flush journals on SIGTERM) and are removed. The previous deployment becomes
+   no explicit value: stateful apps flush journals on SIGTERM) and are removed. The same grace is the
+   container's own stop timeout (`RunContainer.stop_grace_seconds`), which the engine uses when the
+   node or the daemon shuts down; containers created before that keep 10 s, and the host's service
+   manager can still end the daemon earlier (systemd's default is 90 s). The previous deployment becomes
    `superseded`. Old instances are never stopped while a connected ingress node that must
    confirm has not confirmed the routes that exclude them (an ingress still on the old routes
    would send traffic to a stopped container, whose host port may be reused). The wait never

@@ -11099,9 +11099,13 @@ type RunContainer struct {
 	User string `protobuf:"bytes,40,opt,name=user,proto3" json:"user,omitempty"`
 	// oom_score_adj (0-1000) orders containers for the kernel's OOM killer when the node itself is
 	// out of memory: higher goes first. Older agents ignore it and the container stays at 0.
-	OomScoreAdj   int32 `protobuf:"varint,41,opt,name=oom_score_adj,json=oomScoreAdj,proto3" json:"oom_score_adj,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	OomScoreAdj int32 `protobuf:"varint,41,opt,name=oom_score_adj,json=oomScoreAdj,proto3" json:"oom_score_adj,omitempty"`
+	// stop_grace_seconds is how long the engine itself waits between SIGTERM and SIGKILL when it
+	// stops the container without a StopContainer: a daemon or host shutdown, `docker stop`. 0 (an
+	// older panel): the agent's default of 10. Older agents ignore it.
+	StopGraceSeconds int32 `protobuf:"varint,42,opt,name=stop_grace_seconds,json=stopGraceSeconds,proto3" json:"stop_grace_seconds,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RunContainer) Reset() {
@@ -11375,6 +11379,13 @@ func (x *RunContainer) GetUser() string {
 func (x *RunContainer) GetOomScoreAdj() int32 {
 	if x != nil {
 		return x.OomScoreAdj
+	}
+	return 0
+}
+
+func (x *RunContainer) GetStopGraceSeconds() int32 {
+	if x != nil {
+		return x.StopGraceSeconds
 	}
 	return 0
 }
@@ -26047,7 +26058,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xce\f\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfc\f\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -26089,7 +26100,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"entrypoint\x18  \x03(\tR\n" +
 	"entrypoint\x12\x12\n" +
 	"\x04user\x18( \x01(\tR\x04user\x12\"\n" +
-	"\room_score_adj\x18) \x01(\x05R\voomScoreAdj\x1a6\n" +
+	"\room_score_adj\x18) \x01(\x05R\voomScoreAdj\x12,\n" +
+	"\x12stop_grace_seconds\x18* \x01(\x05R\x10stopGraceSeconds\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +
