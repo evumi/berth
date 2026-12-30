@@ -21,7 +21,7 @@ DNS Provider 和证书申请分两个作用域，都支持下面四种 Provider�
 
 腾讯云使用 `dnspod.tencentcloudapi.com` 云 API，不是 DNSPod 传统 ID/Token API。优先创建只授权所需区域的子账号密钥。区域列表检查可能需要列表权限；测试连接只读取，不会创建 DNS 记录，因此测试通过不等于已验证写权限。
 
-编辑 Provider 时，凭据留空保留原值；阿里云/腾讯云/百度轮换需同时填写两个字段。百度 Provider 另有可选「高级设置」：验证 TXT 的 TTL（300–86400，默认 300 秒）和生效等待超时（30–300，默认 120 秒），与密钥一起加密保存，修改时需重填密钥；轮换密钥时留空则保留原设置。Provider 类型不能就地修改，需新增另一个 Provider。密钥输入默认遮挡，保存或切到其他浏览器标签后清空。每个 Provider 保存（或测试成功）后刷新一次 DNS zone 列表（Cloudflare `/zones`、阿里云 `DescribeDomains`、DNSPod `DescribeDomainList`、百度 `ListZone`，翻页取全，上限 500 个），用于下面的自动匹配；zone 列表是明文元数据，不是凭据，组织/平台页都会展示。
+编辑 Provider 时，凭据留空保留原值；阿里云/腾讯云/百度轮换需同时填写两个字段。百度 Provider 另有可选「高级设置」：验证 TXT 的 TTL（300–86400，默认 300 秒）和生效等待超时（30–300，默认 120 秒），与密钥一起加密保存，修改时需重填密钥；轮换密钥时留空则保留原设置。Provider 类型不能就地修改，需新增另一个 Provider。密钥输入默认遮挡，保存、关闭弹窗或切换 Provider 类型后清空。每个 Provider 保存（或测试成功）后刷新一次 DNS zone 列表（Cloudflare `/zones`、阿里云 `DescribeDomains`、DNSPod `DescribeDomainList`、百度 `ListZone`，翻页取全，上限 500 个），用于下面的自动匹配；zone 列表是明文元数据，不是凭据，组织/平台页都会展示。
 
 ## 按 zone 自动匹配 Provider
 
