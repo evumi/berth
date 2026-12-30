@@ -234,6 +234,14 @@ func (r *Registry) recordControl(c *conn, hb *agentpb.Heartbeat) {
 	c.switchErr = hb.GetControlSwitchError()
 }
 
+// dialed is the address the agent last reported to have dialed. Heartbeats change it
+// (recordControl) until the stream's reader ends, which can be after Connect's loop.
+func (r *Registry) dialed(c *conn) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return c.dialAddr
+}
+
 // sendTimeout bounds one Send on an agent stream. gRPC flow control blocks Send while the
 // agent does not read; past this the stream is torn down so commands queued behind it (for
 // every org on that node) fail fast and the agent reconnects. Stored atomically so tests

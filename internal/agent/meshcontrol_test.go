@@ -405,7 +405,7 @@ func TestControlSwitchFailuresKeepPublicStream(t *testing.T) {
 	p.waitControl("unknown peer reported", nodeID, func(st agentsrv.ControlStatus) bool { return strings.Contains(st.SwitchError, "not a tailscale peer") })
 
 	// The ACL denies the flow (tailscaled drops it: the TCP connect never completes).
-	cli.setPeer("127.0.0.2", true)
+	// Not 127.0.0.2 yet: it is still the announced address, and a retry would switch to it.
 	cli.setPeer("127.0.0.3", true)
 	cli.setPeer("127.0.0.1", true)
 	hole, err := net.Listen("tcp", "127.0.0.1:0")
@@ -472,6 +472,7 @@ func TestControlSwitchFailuresKeepPublicStream(t *testing.T) {
 	}
 
 	// The real address is announced again: the switch goes through and the error clears.
+	cli.setPeer("127.0.0.2", true)
 	p.announce(meshAddr)
 	p.waitControl("switch", nodeID, func(st agentsrv.ControlStatus) bool { return st.DialAddr == meshAddr && st.SwitchError == "" })
 }

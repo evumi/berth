@@ -689,7 +689,7 @@ loop:
 		// The fields say whether the stream died quietly (the network: last message long ago, a
 		// transport error) or was closed (the agent restarting, the panel stopping).
 		attrs := append([]any{"node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),
-			"last_message", quiet.Round(time.Second), "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr},
+			"last_message", quiet.Round(time.Second), "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", s.reg.dialed(c)},
 			s.tcp.Attrs(c.remoteAddr)...)
 		s.log.Log(ctx, disconnectLevel(clean), "node disconnected", attrs...)
 	} else {
