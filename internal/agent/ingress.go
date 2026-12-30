@@ -34,6 +34,10 @@ type ingressSetup struct {
 	lease  *time.Timer
 	closed bool
 
+	// upgrade is the image upgrade begun at agent start (traefikupgrade.go); nil: none. Set
+	// before the agent takes commands.
+	upgrade *traefikUpgrade
+
 	// Trusted-proxies restart (traefiktrust.go): a route push that changes the trusted CIDR
 	// set debounces into a single Traefik recreation, serialized with every other Traefik
 	// mutation above through mu.
@@ -168,6 +172,7 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 			mode = "public"
 		}
 	}
+	image := traefikImageRef(p.cfg.Engine.EngineKind())
 	existing, err := p.cli.ContainerInspect(ctx, ingressContainer, client.ContainerInspectOptions{})
 	if err != nil && !errdefs.IsNotFound(err) {
 		return false, errors.New("cannot inspect Traefik")
@@ -177,7 +182,7 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 		if c.Config == nil || c.Config.Labels[ingressOwner] != p.node {
 			return false, errors.New("port owner already exists; refusing to replace an unmanaged Traefik")
 		}
-		if c.Config.Labels[ingressOwner+".mode"] == mode {
+		if c.Config.Labels[ingressOwner+".mode"] == mode && (!public || !isPreviousTraefikImage(c.Config.Image)) {
 			if c.State == nil || !c.State.Running {
 				if _, err = p.cli.ContainerStart(ctx, c.ID, client.ContainerStartOptions{}); err != nil {
 					return false, errors.New("cannot start Traefik")
@@ -185,6 +190,13 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 			}
 			p.setHTTP3(traefikHTTP3(mode))
 			return p.finish(public, commit)
+		}
+		if !public && isBerthTraefikImage(c.Config.Image) {
+			// Closing runs at agent start, at shutdown and when a probe expires: it must not
+			// wait for a registry. The next opening moves the container to the pinned image.
+			image = c.Config.Image
+		} else if err = p.ensureTraefikImage(ctx); err != nil {
+			return false, err
 		}
 		if _, err = p.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
 			return false, errors.New("cannot replace prepared Traefik")
@@ -208,13 +220,8 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 			return false, errors.New("ingress ports are already occupied (UDP 443, used for HTTP/3)")
 		}
 		pc.Close()
-		pull, e := p.cli.ImagePull(ctx, core.TraefikImage, client.ImagePullOptions{})
-		if e != nil {
-			return false, errors.New("cannot download pinned Traefik image")
-		}
-		defer pull.Close()
-		if e = pull.Wait(ctx); e != nil {
-			return false, errors.New("Traefik image download failed")
+		if err = p.ensureTraefikImage(ctx); err != nil {
+			return false, err
 		}
 	}
 	dir, err := filepath.Abs(p.cfg.TraefikDynamicDir)
@@ -245,7 +252,7 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 	kind := p.cfg.Engine.EngineKind()
 	binds, mounts := ingressDynamicMount(kind, dir)
 	c, err := p.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: ingressContainer,
-		Config:     &container.Config{Image: core.TraefikImage, Entrypoint: entrypoint, Cmd: args, Labels: map[string]string{"berth.system": "traefik", ingressOwner: p.node, ingressOwner + ".mode": mode}},
+		Config:     &container.Config{Image: image, Entrypoint: entrypoint, Cmd: args, Labels: map[string]string{"berth.system": "traefik", ingressOwner: p.node, ingressOwner + ".mode": mode}},
 		HostConfig: &container.HostConfig{NetworkMode: "host", RestartPolicy: restartPolicy, Binds: binds, Mounts: mounts, LogConfig: kind.LogConfig(container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}})},
 	})
 	if err != nil {

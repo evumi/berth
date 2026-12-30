@@ -14,7 +14,6 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/evumi/berth/internal/agent/atomicfile"
-	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/client"
 )
 
@@ -134,8 +133,8 @@ func (p *ingressSetup) recreateTraefikTrustLocked(ctx context.Context, trusted [
 		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
 	}
 	c := existing.Container
-	if c.Config == nil || !sameImage(c.Config.Image, core.TraefikImage) {
-		p.logger().Warn("traefik trust: container is not the pinned Traefik image; leaving it alone", "name", ingressContainer)
+	if c.Config == nil || !isBerthTraefikImage(c.Config.Image) {
+		p.logger().Warn("traefik trust: container does not run Berth's Traefik image; leaving it alone", "name", ingressContainer)
 		return nil
 	}
 	labels := c.Config.Labels
@@ -342,7 +341,7 @@ func (p *ingressSetup) recreateTraefikTracingLocked(ctx context.Context, otlpEnd
 		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
 	}
 	c := existing.Container
-	if c.Config == nil || !sameImage(c.Config.Image, core.TraefikImage) {
+	if c.Config == nil || !isBerthTraefikImage(c.Config.Image) {
 		return nil
 	}
 	labels := c.Config.Labels

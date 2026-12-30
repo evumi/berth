@@ -56,6 +56,15 @@ the same change.
   `berth-dataplane.service`; without systemd the agent starts it as a detached process.
 - **Traefik v3** per ingress node, `network_mode: host`, file provider watching
   `<agent data dir>/traefik/dynamic/`. The agent writes files atomically (temp file + rename).
+  The image is pinned by multi-arch digest in `core.TraefikImage`; on startup an upgraded agent
+  reconciles any running Berth-owned `berth-traefik` still on an earlier digest in
+  `core.PreviousTraefikImages` by pulling the new image first, swapping under the ingress lock,
+  and rolling back to the previous image if the new container does not come up and stay up
+  (unmanaged containers are left alone). A failed pull is retried with backoff; meanwhile the old
+  container still takes trusted-proxy and tracing changes. For up to 20 s after agent start a route
+  confirmation waits for the swap, so a fleet update moves to the next ingress node only after
+  this one's new Traefik confirmed its routes (a slower pull no longer holds it). Closing an
+  unfinished promotion never pulls: it reuses the container's image.
 - **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
   tests use the pinned `headscale/headscale` image), `policy.mode: database`, embedded DERP
   (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see
@@ -4840,7 +4849,8 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   it on the new binary, which hands them over (§11 "Dataplane process"; a target binary without
   the dataplane takes them back instead). Workers go in batches of 3,
   ingress nodes one at a time and last; a node counts as done when it reconnects on the new
-  version and, for an ingress node, `RefreshNode` confirms its routes. The rollout stops at the
+  version and, for an ingress node, `RefreshNode` confirms its routes (after its Traefik was replaced, when the
+  release pins a newer one: see the Traefik entry in §1). The rollout stops at the
   first failure. Nodes offline during the rollout are updated when they reconnect if automatic
   upgrades are on, else shown "pending". Agents without `self_update` are shown "manual" with a
   one-line command.
@@ -7606,7 +7616,7 @@ HTTP service).
   without an edge proxy closes the same hosts; guarded means protection, a block-mode WAF (CRS and custom
   rules: a custom block rule only blocks where the profile blocks), or any script, whatever the fail mode) gets the `EDGE_UNAVAILABLE` page instead
   of a direct route, so a gRPC route is never silently unguarded. Long request streams:
-  `websecure` keeps Traefik's 60 s `readTimeout` (API.md "kind"), deliberately: Traefik v3.5 has
+  `websecure` keeps Traefik's 60 s `readTimeout` (API.md "kind"), deliberately: Traefik v3.8 has
   no header-read timeout, so it is also the slowloris bound for every tenant. gRPC-Web
   translation is out of scope.
 - **background**: no port, not public, no domains (the API refuses them), no ingress routes

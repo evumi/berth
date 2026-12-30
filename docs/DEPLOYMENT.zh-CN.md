@@ -835,6 +835,7 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
   - **WAF：** 发布包现在带 `berth-waf` 插件，`install.sh`（和面板自更新）按 `SHA256SUMS` 校验并装到 `<data-dir>/plugins/bundled/<version>/`。没有任何插件的节点显示 `rules_only`，仍执行自定义规则和限流。
   - **带 ufw 的 Docker 节点：** 升级后的 agent 自己装上 `ACCEPT` 规则，不需要改 ufw。
 - 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
+- 带 Traefik v3.8.3 的版本：agent 升级后会自己替换本节点的 `berth-traefik`，不需要手动操作。它会先下载镜像，所以每个入口节点要能访问 Docker Hub。替换时该节点的 80/443 会中断几秒；只有一个入口节点时，请选空闲时段升级。新容器起不来时，agent 会退回原来的镜像，并记录日志 `traefik upgrade: could not replace container`。下载失败时旧 Traefik 继续服务，agent 会自动重试。用 `sudo docker ps --filter name=berth-traefik` 检查（Podman 节点用 `podman`）。你自己运行的 Traefik（`--no-traefik`）不会被改动。
 - 可选 WAF/MoeJS 使用匹配版本的独立签名资产；普通业务服务不需要添加插件依赖。
 - 通过同版本安装器重跑可修复安装；升级使用新版本脚本与 `--version`。不要无意降级。
 - 离线时准备版本对应的 tar.gz、`SHA256SUMS`、签名和安装器，执行 `sudo sh install.sh --from-dir <目录> --require-signature`。

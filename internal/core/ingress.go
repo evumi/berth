@@ -11,8 +11,14 @@ import (
 // option). An app can leave requests with it out of its access log.
 const HealthUserAgent = "berth-health/1"
 
-// TraefikImage is shared by the installer and in-place node promotion.
-const TraefikImage = "traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad17675776dc8d37359deae3291895bdaa008c1b9972"
+// TraefikImage is shared by the installer, in-place node promotion and agent upgrades.
+const TraefikImage = "traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09"
+
+// PreviousTraefikImages lists earlier Berth-pinned Traefik images that an upgraded agent may
+// replace in place with TraefikImage. Containers on any other image are left alone.
+var PreviousTraefikImages = []string{
+	"traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad17675776dc8d37359deae3291895bdaa008c1b9972",
+}
 
 func ValidIngressPhase(s string) bool {
 	switch s {

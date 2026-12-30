@@ -28,7 +28,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 )
 
-// DefaultTraefikImage is the pinned Traefik for ingress nodes (v3.5.4, manifest list digest).
+// DefaultTraefikImage is the pinned Traefik for ingress nodes (v3.8.3, manifest list digest).
 const DefaultTraefikImage = core.TraefikImage
 
 //go:embed install.sh.tmpl
