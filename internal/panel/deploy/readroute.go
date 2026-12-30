@@ -42,8 +42,12 @@ type readRouteState struct {
 	checked map[string]proxyCheck
 	// fallback: proxy instance -> its list was the primary alone while replicas existed.
 	fallback map[string]bool
-	kick     chan struct{}
-	once     sync.Once
+	// write and writeNoted: proxy instance -> its write route, and whether the timeline says it
+	// fails (writeroute.go).
+	write      map[string]*writeRoute
+	writeNoted map[string]bool
+	kick       chan struct{}
+	once       sync.Once
 }
 
 type readSent struct {
@@ -81,7 +85,7 @@ func readCheckDelay(failures int) time.Duration {
 
 func (s *readRouteState) init() { s.once.Do(func() { s.kick = make(chan struct{}, 1) }) }
 
-// kickReadRoutes runs the pass soon (a deployment ended).
+// kickReadRoutes runs the pass soon (a deployment ended, a proxy or its node came back).
 func (o *Orchestrator) kickReadRoutes() {
 	o.rr.init()
 	select {
@@ -118,6 +122,8 @@ func (o *Orchestrator) readRoutePass(ctx context.Context) {
 		o.log.Warn("read route pass: load instances", "err", err)
 		return
 	}
+	// First, and done before the read lists: it holds each service's slot, which they respect.
+	o.writeRoutePass(ctx, live)
 	for _, kind := range []string{"postgres", "mysql"} {
 		for _, k := range replicatedClusters(ctx, o, live, kind, func(core.Instance) bool { return true }) {
 			if ctx.Err() != nil {
@@ -136,6 +142,8 @@ func (o *Orchestrator) readRoutePass(ctx context.Context) {
 	maps.DeleteFunc(o.rr.sent, func(id string, _ readSent) bool { return !running[id] })
 	maps.DeleteFunc(o.rr.checked, func(id string, _ proxyCheck) bool { return !running[id] })
 	maps.DeleteFunc(o.rr.fallback, func(id string, _ bool) bool { return !running[id] })
+	maps.DeleteFunc(o.rr.write, func(id string, _ *writeRoute) bool { return !running[id] })
+	maps.DeleteFunc(o.rr.writeNoted, func(id string, _ bool) bool { return !running[id] })
 	o.rr.mu.Unlock()
 }
 

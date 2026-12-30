@@ -383,10 +383,12 @@ func (o *Orchestrator) stopInstance(ctx context.Context, os store.OrgStore, i co
 // agentsrv.Hooks.OnHello.
 func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agentpb.Hello) {
 	defer o.Kick() // deployments may be waiting for a node
+	defer o.writeRouteNodeBack(node.ID)
 	o.mu.Lock()
 	o.helloAt[node.ID] = o.cfg.Now()
 	o.mu.Unlock()
 	o.cancelFailover(node.ID)
+	o.proxyMembersNodeBack(node.ID)
 	// First, and apart from the hello: a Redis primary promoted away from while the node was
 	// offline must stop answering as a primary before anything else reaches it.
 	o.bg.Go(func() { o.fenceRedisUntilDone(node.ID) })
@@ -677,6 +679,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	}
 	if ev.GetAction() == "start" {
 		o.noteStart(i.ID)
+		o.writeRouteStarted(i)
 		kind := o.cancelRecovery(nodeID, i.ID, ev.GetContainerId())
 		if i.HealthReason != "" {
 			o.clearStoppedReason(ctx, &i, kind)
@@ -690,6 +693,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			o.syncPublicTCP(rctx)
 			rcancel()
 		}
+		o.proxyMembersStarted(i)
 		return
 	}
 	if ev.GetAction() == "stop" {

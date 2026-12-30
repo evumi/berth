@@ -731,7 +731,6 @@ func (o *Orchestrator) fencePromoted(ctx context.Context, k redisTarget, nodeID 
 		}
 		break
 	}
-	to := databases.MemberAlias(k.svc.Slug, ms[recorded].Ordinal)
 	var errs []error
 	var fenced []int
 	stalePG := false
@@ -764,13 +763,8 @@ func (o *Orchestrator) fencePromoted(ctx context.Context, k redisTarget, nodeID 
 	}
 	// PgBouncer files on the returning node still name the old primary.
 	if kind == "postgres" && (stalePG || o.hasSyncingOn(ms, nodeID)) {
-		for _, i := range live {
-			if i.OrgID == k.svc.OrgID && i.ServiceID == k.svc.ID && i.EnvironmentID == k.env && i.Member == databases.ProxyMember && i.NodeID == nodeID {
-				i := i
-				if _, err := o.memberControl(ctx, kind, &i, "proxy_primary", to, aliases); err != nil {
-					errs = append(errs, fmt.Errorf("repoint the proxy on node %s: %w", nodeID, err))
-				}
-			}
+		if err := o.repointReturned(ctx, k, nodeID, live); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	// A member waiting to be copied again whose node is back (fenced just now, or one that was
@@ -839,6 +833,35 @@ func (o *Orchestrator) queueReseedAfterPromotion(ctx context.Context, k redisTar
 	o.event(ctx, k.os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to replace database member(s) %v with a copy of the new primary, member %d: a forced promotion chose a replica they were ahead of, so their data diverged from it.", members, target))
 	o.Kick()
 	return nil
+}
+
+// repointReturned points the PgBouncers on a returned node at the recorded primary, read again
+// under the service's slot: a switchover since the fence began must not be undone. When a
+// deployment or promotion holds the slot, the write route pass does it afterwards.
+func (o *Orchestrator) repointReturned(ctx context.Context, k redisTarget, nodeID string, live []core.Instance) error {
+	ctx, release, err := o.claimRecoveryWait(ctx, k.any, 10*time.Second)
+	if release == nil {
+		o.kickReadRoutes()
+		return err
+	}
+	defer release()
+	ms, _, aliases, err := redisMembers(ctx, k, live)
+	if err != nil {
+		return err
+	}
+	primary := settledPrimary(ms)
+	if primary < 0 {
+		return nil
+	}
+	var errs []error
+	for _, i := range live {
+		if i.OrgID == k.svc.OrgID && i.ServiceID == k.svc.ID && i.EnvironmentID == k.env && i.Member == databases.ProxyMember && i.NodeID == nodeID {
+			if _, err := o.memberControl(ctx, "postgres", &i, "proxy_primary", databases.MemberAlias(k.svc.Slug, primary), aliases); err != nil {
+				errs = append(errs, fmt.Errorf("repoint the proxy on node %s: %w", nodeID, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // fencePromotedUntilDone retries like fenceRedisUntilDone.

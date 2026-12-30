@@ -336,8 +336,9 @@ type Orchestrator struct {
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
 	exitLogs   map[string]*exitLog  // instance id -> recorded exits (exits.go), guarded by recoverMu
 
-	fw forwarderState // cluster_forwarder.go
-	rr readRouteState // readroute.go
+	fw forwarderState    // cluster_forwarder.go
+	rr readRouteState    // readroute.go
+	pm proxyMembersState // proxymembers.go
 }
 
 var (
@@ -442,7 +443,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(9)
+	rec.Add(10)
 	go func() { defer rec.Done(); o.staticExpiryLoop(ctx) }()
 	go func() { defer rec.Done(); o.migrationLoop(ctx) }()
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
@@ -452,6 +453,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	go func() { defer rec.Done(); o.runtimeHealthLoop(ctx) }()
 	go func() { defer rec.Done(); o.forwarderLoop(ctx) }()
 	go func() { defer rec.Done(); o.readRouteLoop(ctx) }()
+	go func() { defer rec.Done(); o.proxyMembersLoop(ctx) }()
 
 	t := time.NewTicker(o.cfg.PollInterval)
 	defer t.Stop()

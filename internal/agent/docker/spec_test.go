@@ -318,3 +318,19 @@ func TestCreateOptionsHealthcheck(t *testing.T) {
 		t.Fatalf("defaults %+v", hc)
 	}
 }
+
+// The engine's own stop (host or daemon shutdown, docker stop) waits what the service asks for,
+// not only a StopContainer of the panel.
+func TestCreateOptionsStopGrace(t *testing.T) {
+	for _, tc := range []struct {
+		sent int32
+		want int
+	}{{0, 10}, {-5, 10}, {1, 1}, {60, 60}, {600, 600}, {86400, 600}} {
+		req := validReq()
+		req.StopGraceSeconds = tc.sent
+		opts := createOptions(req, netip.MustParseAddr("127.0.0.1"), "runsc")
+		if got := opts.Config.StopTimeout; got == nil || *got != tc.want {
+			t.Errorf("stop_grace_seconds %d: StopTimeout %v, want %d", tc.sent, got, tc.want)
+		}
+	}
+}

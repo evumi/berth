@@ -1205,6 +1205,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		DbForwarderExternalTls:  a.dbForwarder(),
 		DbIngress:               a.dbIngress(),
 		DbReadRoutes:            true,
+		DbWriteRoute:            true,
 		RegionalCells:           true,
 		Dataplane:               dataplaneStatus(),
 		DbForwarderOffReason:    a.dbForwarderOffReason(),

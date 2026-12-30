@@ -179,6 +179,11 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 	// One changing operation per container: two switchovers must not interleave their steps. A
 	// read takes no part: the database page polls status every 15 s, and a poll that met a
 	// running promote used to be refused, or it refused the promote's next step.
+	if q.GetOp() == "proxy_route" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, proxyRouteTimeout)
+		defer cancel()
+	}
 	if !readOnlyOp(q.GetOp()) {
 		release, err := r.lock.acquire(ctx, q.GetContainerId(), opLockWait)
 		if err != nil {
@@ -215,6 +220,12 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 		res, err := proxyRead(ctx, q, env, func(ctx context.Context, s step) ([]byte, error) { return r.exec(ctx, q.GetContainerId(), s) })
 		if err != nil {
 			return nil, fmt.Errorf("%s proxy_read: %w", q.GetKind(), err)
+		}
+		return res, nil
+	case "proxy_route":
+		res, err := proxyRoute(ctx, q, env, func(ctx context.Context, s step) ([]byte, error) { return r.exec(ctx, q.GetContainerId(), s) })
+		if err != nil {
+			return nil, fmt.Errorf("%s proxy_route: %w", q.GetKind(), err)
 		}
 		return res, nil
 	case "external_tls_config":
@@ -373,6 +384,9 @@ func validate(q *agentpb.DatabaseControl) error {
 				return errors.New("invalid database list")
 			}
 		}
+		return nil
+	}
+	if q.GetKind() == "postgres" && q.GetOp() == "proxy_route" && q.GetPosition() == proxyRouteQuick {
 		return nil
 	}
 	if len(q.GetPosition()) > 64<<10 || !gtidRe.MatchString(q.GetPosition()) {
@@ -669,8 +683,7 @@ func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, erro
 		if err := needTarget(q); err != nil {
 			return nil, err
 		}
-		write := step{argv: []string{"dd", "of=" + pgbouncerPrimaryFile, "status=none"}, stdin: "* = host=" + q.GetTarget() + " port=5432\n", timeout: 5 * time.Second}
-		return &op{steps: []step{write, pgbouncerAdmin(env, "RELOAD", 10*time.Second, nil)}}, nil
+		return &op{steps: []step{clearPgPrimaryApplied(), writePgPrimary(q.GetTarget()), pgbouncerAdmin(env, "RELOAD", 10*time.Second, nil)}}, nil
 	case "proxy_config":
 		// The configuration's first line names its version (databases.pgbouncerTemplate).
 		return &op{steps: []step{readFirstLine(pgbouncerConfigFile)},
@@ -921,6 +934,9 @@ func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error
 			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
 				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
 			}}, nil
+	}
+	if q.GetOp() == "proxy_members" {
+		return planProxySQLMembers(q, env)
 	}
 	if err := needTarget(q); err != nil {
 		return nil, err

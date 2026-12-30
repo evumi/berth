@@ -618,7 +618,10 @@ previous live deployment once the new one is live.
    crashes without a journal).
 6. **live**: after `drain_seconds` (default 30) the old instances get `StopContainer` (SIGTERM,
    then SIGKILL after `stop_grace_seconds`, default 10, or 30 for a service created with a volume and
-   no explicit value: stateful apps flush journals on SIGTERM) and are removed. The previous deployment becomes
+   no explicit value: stateful apps flush journals on SIGTERM) and are removed. The same grace is the
+   container's own stop timeout (`RunContainer.stop_grace_seconds`), which the engine uses when the
+   node or the daemon shuts down; containers created before that keep 10 s, and the host's service
+   manager can still end the daemon earlier (systemd's default is 90 s). The previous deployment becomes
    `superseded`. Old instances are never stopped while a connected ingress node that must
    confirm has not confirmed the routes that exclude them (an ingress still on the old routes
    would send traffic to a stopped container, whose host port may be reused). The wait never
@@ -4332,6 +4335,28 @@ replicas, and nothing is relinked. MongoDB (drivers use `readPreference=nearest`
 URL) and libSQL (below) have none. Bound template links, shared preview gateways and every other
 address that has no read route give the read URL the link's one address.
 
+**Write route (PostgreSQL).** `berth-primary.ini` in the proxy's container names the primary. The
+start script writes it from the container's environment, which holds the primary of the container's
+creation, only when it is missing; switchovers and promotions rewrite it (`proxy_primary`). A restart
+can still lose it with the container keeping its ID: gVisor's root overlay starts from the image
+again. The proxy then listens, passes its health check and sends every write to a member that may no
+longer exist. So the route is reconciled, by `deploy/writeroute.go` in the same pass as the read
+entries: when a proxy or member starts, a node reconnects or a deployment ends, and otherwise every
+minute. The target is the recorded primary, and only while no promotion is pending, its node is
+connected and the member itself answers `status` as a primary; in doubt nothing is sent. The pass
+holds the service's deployment slot from reading the record to the last answer, so deployments,
+switchovers and promotions never interleave with it. On the agent `proxy_route` compares the file,
+asks PgBouncer which member the application database and `postgres` are routed to (`SHOW DATABASES`),
+and opens a connection to each through the proxy, of which at least one must reach a writable server
+(a dropped database, or an application pool so full that the probe waits, is no fault of the route). Only a wrong
+file or a wrong loaded route is written and reloaded, then all of it is verified again and recorded in
+`berth-primary.applied`. The minute check (`position` "quick") reads the two files and runs no
+client while they match; the full one runs every 10 minutes, except under a PgBouncer PID 1, which
+does not reap. A failure is retried after 15 s, doubling up to 5 minutes (at once when a container of
+the database starts); the third in a row, the recovery and every correction are on the service's
+timeline. An agent without `Hello.db_write_route` gets `proxy_primary` once per start of the proxy,
+unverified.
+
 **Read-your-writes is not guaranteed on a read URL.** Replication is asynchronous (a round trip
 plus the apply time, normally tens to hundreds of milliseconds, longer in write bursts, and the
 fallback below only bounds it at 30 s by default). A value written through `<KIND>_URL` can be
@@ -4377,6 +4402,28 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
   agent): the proxy script also listens on 6381 and sends a connection to the replicas whose link
   is up, else to the primary (`haproxyRedisTemplate`, `frontend redis_read`). The
   external TLS port has no read route.
+
+**Members of a restarted ProxySQL (MySQL).** The start script lists every member slot, those beyond
+`BERTH_MYSQL_MEMBERS` (the members when the container was created) `OFFLINE_HARD`, and starts ProxySQL
+with `--initial`, so every restart of the container drops what was changed at runtime. A member added
+later is resumed once, when it joins; its proxies are not replaced for it. After a restart it is
+parked again, and the `read_only` monitor does not look at an `OFFLINE_HARD` server: when that member
+is the primary, the proxy has no writer and every write through it waits, then fails. So
+`deploy/proxymembers.go` keeps the recorded members in rotation: when a proxy starts, its node
+reconnects or the member list changes, and otherwise every 5 minutes (`databases.ReadRefresh`). It asks
+the proxy which members it has parked (`DatabaseControl proxy_members`, one read of
+`runtime_mysql_servers`, `OFFLINE_HARD` or absent) and sends `proxy_resume` for those only, the
+primary first; a healthy proxy is only read. It holds the service's deployment slot from reading the
+record to the last answer (at most a minute per check), sends nothing while a promotion is pending, and resumes a member only when
+it is recorded as the primary or a replica (not `syncing`) and itself answers `status` in that role,
+so a former primary that is still writable never becomes a second writer. A member a switchover
+paused is `OFFLINE_SOFT`, not parked, and stays paused. Failures are retried after 2 s, doubling up to
+5 minutes (at once when a member of the database starts); the fifth in a row, the recovery and every
+correction are on the service's timeline. The read list is sent again after a start too. An agent
+without `proxy_members` cannot tell a parked member from a serving one, and resuming the primary
+breaks its running transactions: there each member is resumed once after a start the panel saw, and a
+restart while that agent was disconnected is not noticed until the agent is upgraded or the database's
+proxy starts again.
 
 **Nearest first.** For PostgreSQL and MySQL a proxy on node N in region R reads from, in this
 order: the healthy replicas on N, else those in R, else every healthy replica, else the primary

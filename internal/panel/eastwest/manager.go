@@ -61,6 +61,12 @@ type ReadRouteSupport interface {
 	SupportsDBReadRoutes(nodeID string) bool
 }
 
+// WriteRouteSupport reports whether a node's connected agent keeps a PgBouncer's write route
+// (Hello.db_write_route; agentsrv.Registry).
+type WriteRouteSupport interface {
+	SupportsDBWriteRoute(nodeID string) bool
+}
+
 // DataplaneHealth reports whether a node's dataplane is down (agentsrv.Registry).
 type DataplaneHealth interface {
 	DataplaneDown(nodeID string) bool
@@ -1088,6 +1094,12 @@ func (r Router) SupportsExternalTLS(nodeID string) bool {
 func (r Router) SupportsDBReadRoutes(nodeID string) bool {
 	rr, ok := r.EW.nodes.(ReadRouteSupport)
 	return ok && rr.SupportsDBReadRoutes(nodeID)
+}
+
+// SupportsDBWriteRoute reports whether the node's agent serves DatabaseControl proxy_route.
+func (r Router) SupportsDBWriteRoute(nodeID string) bool {
+	wr, ok := r.EW.nodes.(WriteRouteSupport)
+	return ok && wr.SupportsDBWriteRoute(nodeID)
 }
 
 // DBForwarderStateSource reads a node's connection and forwarder capabilities in one step

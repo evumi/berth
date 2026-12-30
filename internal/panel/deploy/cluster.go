@@ -789,6 +789,8 @@ func databaseControlTimeout(op string) time.Duration {
 		return 2*time.Hour + time.Minute
 	case "rs_sync":
 		return 6 * time.Minute
+	case "proxy_route":
+		return proxyRouteWait
 	default:
 		return controlTimeout
 	}

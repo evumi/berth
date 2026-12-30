@@ -288,6 +288,9 @@ message Hello {
   // RedisRoute.read_members on its forwarder. False (older agents): the panel sends neither, and
   // the read entries stay on the primary.
   bool db_read_routes = 240;
+  // Understands the DatabaseControl op proxy_route (compare, correct and verify a PgBouncer's
+  // write route). False (older agents): the panel sends proxy_primary once per proxy start.
+  bool db_write_route = 241;
   // Serves EdgeHost.storage: a public bucket's domain is an edge storage host (request
   // allow-list, path rewrite to the bucket, bucket cache defaults; docs/EDGE-CACHE.md "Storage
   // hosts"). Unset (older agents): the panel keeps routing those domains to its own anonymous
@@ -1552,6 +1555,10 @@ message RunContainer {
   // oom_score_adj (0-1000) orders containers for the kernel's OOM killer when the node itself is
   // out of memory: higher goes first. Older agents ignore it and the container stays at 0.
   int32 oom_score_adj = 41;
+  // stop_grace_seconds is how long the engine itself waits between SIGTERM and SIGKILL when it
+  // stops the container without a StopContainer: a daemon or host shutdown, `docker stop`. 0 (an
+  // older panel): the agent's default of 10. Older agents ignore it.
+  int32 stop_grace_seconds = 42;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container
@@ -2612,7 +2619,10 @@ message DatabaseControl {
   string kind = 6;
   // status | fence | promote | handover | follow | clone | rs_sync |
   // proxy_pause | proxy_primary | proxy_resume | probe_user (redis: create the ROLE/PING-only
-  // probe user live, derived from the container's own REDIS_PASSWORD)
+  // probe user live, derived from the container's own REDIS_PASSWORD) |
+  // proxy_route (postgres: compare, correct and verify the proxy's write route, for agents with
+  // Hello.db_write_route; position "quick" trusts the marker of the last verification, and the
+  // result's position is "changed" when the route was wrong)
   string op = 7;
   string target = 8;            // member alias: the primary (follow, clone, proxy_primary), the new primary (handover)
   repeated string members = 9;  // rs_sync: the member aliases of the replica set
