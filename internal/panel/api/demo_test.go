@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -326,6 +327,14 @@ func TestDemoModeEndToEndAndGuardrails(t *testing.T) {
 		"source":    map[string]any{"type": "image", "image": "nginx:alpine"},
 	}); r.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("oversized memory = %d, want 422", r.Code)
+	}
+	// The quota counts reservations, so a visitor must reserve the whole limit.
+	if r := visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/projects/"+tempID+"/services", map[string]any{
+		"name": "Overcommit", "kind": "http", "port": 80,
+		"resources": map[string]any{"memory_mb": 1024, "memory_request_mb": 256},
+		"source":    map[string]any{"type": "image", "image": "nginx:alpine"},
+	}); r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body.String(), "memory_request_mb") {
+		t.Fatalf("small reservation = %d (%s), want 422", r.Code, r.Body.String())
 	}
 	if r := visitor.do(t, http.MethodPost, "/orgs/"+loginOut.DemoOrgID+"/projects/"+tempID+"/services", map[string]any{
 		"name": "Many Replicas", "kind": "http", "port": 80, "replicas": 4,

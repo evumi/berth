@@ -20,7 +20,7 @@ for (const width of [1440, 360]) for (const lang of ['zh', 'en'] as const) for (
     const usage = page.getByTestId('quota-usage')
     await expect(usage).toBeVisible()
     await expect(usage.getByRole('meter', { name: t.quota.cpuRequests, exact: true })).toHaveAttribute('aria-valuemax', '1800')
-    await expect(usage.getByRole('meter', { name: t.quota.memory, exact: true })).toHaveAttribute('aria-valuemax', '3133')
+    await expect(usage.getByRole('meter', { name: t.quota.memoryRequests, exact: true })).toHaveAttribute('aria-valuemax', '3133')
     await expect(page.getByTestId('cluster-capacity')).toContainText('3.4 GiB')
     await expect(page.getByTestId('cluster-capacity')).toContainText('2 CPU')
     await expect(page.getByTestId('cluster-capacity')).toContainText('1.8 CPU')
@@ -55,13 +55,13 @@ test('custom backend defaults and explicit quotas stay separate from capacity', 
   await prep(page, 'en', 'light')
   await page.goto(`${ORG}/settings?capacity=custom`)
   await expect(page.getByRole('meter', { name: 'CPU limits', exact: true })).toHaveAttribute('aria-valuemax', '2750')
-  await expect(page.getByRole('meter', { name: 'Memory', exact: true })).toHaveAttribute('aria-valuemax', '6144')
+  await expect(page.getByRole('meter', { name: 'Memory reservations', exact: true })).toHaveAttribute('aria-valuemax', '6144')
   await expect(page.getByText(en.resources.overCapacity, { exact: true })).toBeVisible()
-  await page.getByLabel(en.orgSettings.maxCpu).fill('9000')
+  await page.getByLabel(en.orgSettings.maxCpu, { exact: true }).fill('9000')
   await page.getByRole('button', { name: en.common.save, exact: true }).click()
   await expect(page.getByRole('meter', { name: 'CPU limits', exact: true })).toHaveAttribute('aria-valuemax', '9000')
   await expect(page.getByTestId('cluster-capacity')).toContainText('1.8 CPU')
-  await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveValue('9000')
+  await expect(page.getByLabel(en.orgSettings.maxCpu, { exact: true })).toHaveValue('9000')
   // A newly reporting worker appears on the regular query refresh, without a page reload.
   await page.evaluate(async () => {
     const fixtures = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
@@ -69,7 +69,7 @@ test('custom backend defaults and explicit quotas stay separate from capacity', 
   })
   await expect(page.getByTestId('cluster-capacity')).toContainText('5 CPU', { timeout: 20_000 })
   await expect(page.getByRole('meter', { name: 'CPU limits', exact: true })).toHaveAttribute('aria-valuemax', '9000')
-  await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveValue('9000')
+  await expect(page.getByLabel(en.orgSettings.maxCpu, { exact: true })).toHaveValue('9000')
 })
 
 test('no workers is a real zero budget, not a fixed fallback', async ({ page }) => {
@@ -86,8 +86,10 @@ test('a viewer sees team quotas and safe totals without requesting admin node de
   await page.goto(`${ORG}/settings?capacity=single&admin=0&role=viewer`)
   await expect(page.getByTestId('quota-usage')).toBeVisible()
   await expect(page.getByRole('link', { name: en.resources.viewNodes })).toHaveCount(0)
-  await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveCount(0)
+  await expect(page.getByLabel(en.orgSettings.maxCpu, { exact: true })).toHaveCount(0)
   await expect(page.getByText(en.resources.adminOnly)).toBeVisible()
+  await expect(page.getByTestId('memory-use')).toBeVisible()
+  await expect(page.getByTestId('measured-memory')).toHaveCount(0)
   const gets = await page.evaluate(() => (window as unknown as { __berthMock: { gets: string[] } }).__berthMock.gets)
   expect(gets.some((url) => /^\/nodes(?:\/|$)/.test(url))).toBe(false)
 })
@@ -129,4 +131,27 @@ test('new service sends a separate CPU reservation', async ({ page }) => {
     const rs = (window as unknown as { __berthMock: { requests: { method: string; path: string; body: any }[] } }).__berthMock.requests
     return rs.filter((r) => r.method === 'POST' && r.path.endsWith('/projects/prj_shop/services')).at(-1)?.body.resources
   })).toMatchObject({ cpu_milli: 500, cpu_request_milli: 50 })
+})
+
+
+test('memory reservation and priority are saved separately from the limit', async ({ page }) => {
+  await prep(page, 'zh', 'light')
+  await page.goto(`${ORG}/services/svc_worker/settings?tab=resources`)
+  const request = page.getByLabel(zh.wizard.memoryRequest, { exact: true })
+  await expect(request).toHaveValue('0')
+  await page.getByLabel(zh.wizard.memory, { exact: true }).fill('1024')
+  await request.fill('1025')
+  expect(await request.evaluate((e: HTMLInputElement) => e.validity.rangeOverflow)).toBe(true)
+  await request.fill('255') // the server wants at least a quarter of the limit
+  expect(await request.evaluate((e: HTMLInputElement) => e.validity.rangeUnderflow)).toBe(true)
+  await request.fill('0')
+  expect(await request.evaluate((e: HTMLInputElement) => e.validity.valid)).toBe(true)
+  await request.fill('512')
+  await page.getByLabel(zh.wizard.memoryPriority, { exact: true }).click()
+  await page.getByRole('option', { name: zh.wizard.memoryPriorities.high, exact: true }).click()
+  await page.getByRole('button', { name: zh.common.save, exact: true }).click()
+  await expect.poll(async () => page.evaluate(() => {
+    const rs = (window as unknown as { __berthMock: { requests: { method: string; path: string; body: any }[] } }).__berthMock.requests
+    return rs.filter((r) => r.method === 'PATCH' && r.path.endsWith('/services/svc_worker')).at(-1)?.body.resources
+  })).toMatchObject({ memory_mb: 1024, memory_request_mb: 512, memory_priority: 'high' })
 })

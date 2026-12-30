@@ -14,23 +14,54 @@ func TestCPURequestDefaultsAndExplicitReservation(t *testing.T) {
 	}
 }
 
-// MemoryRequestMB is server-owned (database proxies): a service's resources decoded from an API
-// body or a stored row never carry it, so a tenant cannot lower the memory placement checks
-// below its own limit.
-func TestMemoryRequestIsNotDecoded(t *testing.T) {
-	var r Resources
-	if err := json.Unmarshal([]byte(`{"cpu_milli":500,"memory_mb":4096,"memory_request_mb":16}`), &r); err != nil {
-		t.Fatal(err)
+// Rows stored before memory reservations existed reserve their whole limit.
+func TestMemoryRequest(t *testing.T) {
+	for in, want := range map[string]int{
+		`{"memory_mb":4096}`:                          4096,
+		`{"memory_mb":4096,"memory_request_mb":1024}`: 1024,
+		`{"memory_mb":512,"memory_request_mb":1024}`:  512, // never above the limit
+	} {
+		var r Resources
+		if err := json.Unmarshal([]byte(in), &r); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.MemoryRequest(); got != want {
+			t.Errorf("%s: %d, want %d", in, got, want)
+		}
 	}
-	if r.MemoryRequest() != 4096 {
-		t.Fatalf("memory request %d, want the limit 4096", r.MemoryRequest())
+	for limit, want := range map[int]int{16: 4, 1024: 256, 1025: 257} {
+		if got := MinMemoryRequest(limit); got != want {
+			t.Errorf("MinMemoryRequest(%d) = %d, want %d", limit, got, want)
+		}
 	}
-	b, err := json.Marshal(Resources{MemoryMB: 128, MemoryRequestMB: 32})
-	if err != nil {
-		t.Fatal(err)
+}
+
+// The kernel adds a process's share of the node's memory (in thousandths) to its score: a database
+// using 40% of the node must still outlive a web service using 2%, and that one a preview.
+func TestOOMScoreOrderHoldsForLargeDatabases(t *testing.T) {
+	if OOMScoreHigh+400 >= OOMScoreNormal+20 || OOMScoreNormal+400 >= OOMScoreLow+20 {
+		t.Fatalf("scores %d/%d/%d are too close", OOMScoreHigh, OOMScoreNormal, OOMScoreLow)
 	}
-	if strings.Contains(string(b), "request_mb") {
-		t.Fatalf("encoded %s", b)
+}
+
+func TestOOMScoreAdj(t *testing.T) {
+	db := Source{Type: SourceDatabase}
+	for _, tt := range []struct {
+		name string
+		svc  Service
+		env  EnvKind
+		want int
+	}{
+		{"web", Service{}, EnvProduction, OOMScoreNormal},
+		{"database", Service{Source: db}, EnvProduction, OOMScoreHigh},
+		{"platform", Service{Platform: PlatformValkey}, EnvProduction, OOMScoreHigh},
+		{"explicit low database", Service{Source: db, Resources: Resources{MemoryPriority: MemoryPriorityLow}}, EnvProduction, OOMScoreLow},
+		{"explicit high web", Service{Resources: Resources{MemoryPriority: MemoryPriorityHigh}}, EnvProduction, OOMScoreHigh},
+		{"preview ignores high", Service{Source: db, Resources: Resources{MemoryPriority: MemoryPriorityHigh}}, EnvPreview, OOMScoreLow},
+	} {
+		if got := tt.svc.OOMScoreAdj(tt.env); got != tt.want {
+			t.Errorf("%s: %d, want %d", tt.name, got, tt.want)
+		}
 	}
 }
 

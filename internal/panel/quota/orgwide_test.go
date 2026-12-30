@@ -36,9 +36,10 @@ func usageReference(ctx context.Context, t *testing.T, os store.OrgStore, skip m
 				u.StaticSites++
 				continue
 			}
-			m, c, request := footprint(&svcs[i])
+			m, mr, c, request := footprint(&svcs[i])
 			u.Services++
 			u.MemoryMB += m
+			u.MemoryRequestMB += mr
 			u.CPUMilli += c
 			u.CPURequestMilli += request
 		}

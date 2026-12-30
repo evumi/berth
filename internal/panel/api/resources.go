@@ -8,6 +8,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capacity"
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Capacity reports the same eligible worker inventory used for resource defaults.
@@ -52,12 +53,17 @@ func limitsView(o core.Org) quotaLimits {
 // Only hardware and the planning budget cross the tenant boundary. Other orgs' allocations
 // and node identities remain in the admin-only resource endpoint.
 type orgCapacity struct {
-	At             time.Time          `json:"at"`
-	Hardware       capacity.Resources `json:"hardware"`
-	Reserved       capacity.Resources `json:"reserved"`
-	Allocatable    capacity.Resources `json:"allocatable"`
-	EligibleNodes  int                `json:"eligible_nodes"`
-	UnknownNodes   int                `json:"unknown_nodes"`
+	At            time.Time          `json:"at"`
+	Hardware      capacity.Resources `json:"hardware"`
+	Reserved      capacity.Resources `json:"reserved"`
+	Allocatable   capacity.Resources `json:"allocatable"`
+	EligibleNodes int                `json:"eligible_nodes"`
+	UnknownNodes  int                `json:"unknown_nodes"`
+	// The eligible workers' measured memory (all teams and the system together), for platform
+	// admins only: next to MemoryUse it would tell a member what the other teams use. Null when
+	// unknown or not an admin.
+	MemoryUsedMB   *int               `json:"memory_used_mb"`
+	MemoryFreeMB   *int               `json:"memory_free_mb"`
 	Planning       capacity.Resources `json:"planning"`
 	PlanningNodes  int                `json:"planning_nodes"`
 	ReservePercent int                `json:"reserve_percent"`
@@ -69,6 +75,50 @@ type quotaView struct {
 	Defaults      quotaLimits    `json:"defaults"`
 	Usage         quotapkg.Usage `json:"usage"`
 	Capacity      orgCapacity    `json:"capacity"`
+	MemoryUse     memoryUse      `json:"memory_use"`
+}
+
+// memoryUse is what the org's running instances use now, from their nodes' last heartbeats.
+// Reported below Instances means the sum is partial: an instance just started or its node is away.
+type memoryUse struct {
+	UsedMB    int `json:"used_mb"`
+	Instances int `json:"instances"`
+	Reported  int `json:"reported"`
+}
+
+func (s *server) orgMemoryUse(ctx context.Context, os store.OrgStore) (memoryUse, error) {
+	var out memoryUse
+	projects, err := os.Projects(ctx)
+	if err != nil {
+		return out, err
+	}
+	var insts []core.Instance
+	for _, p := range projects {
+		l, err := os.ProjectServiceInstances(ctx, p.ID)
+		if err != nil {
+			return out, err
+		}
+		insts = append(insts, l...)
+	}
+	byNode := map[string]map[string]int{} // node -> this org's reported instances
+	for _, inst := range insts {
+		out.Instances++
+		used, seen := byNode[inst.NodeID]
+		if !seen && s.d.EdgeAgents != nil {
+			used = map[string]int{}
+			if hb, ok := s.d.EdgeAgents.LastHeartbeat(inst.NodeID); ok {
+				for _, c := range hb.GetContainers() {
+					used[c.GetInstanceId()] = int(c.GetMemoryMb())
+				}
+			}
+			byNode[inst.NodeID] = used
+		}
+		if mb, ok := used[inst.ID]; ok {
+			out.UsedMB += mb
+			out.Reported++
+		}
+	}
+	return out, nil
 }
 
 func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
@@ -88,18 +138,26 @@ func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	use, err := s.orgMemoryUse(r.Context(), s.quotaOrg(os))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	// Resolve both values from one inventory so they cannot describe different node states.
 	q := s.quotaChecker()
 	c := snapshot.Summary
 	// The inherited budget is the planning capacity (as enforced); allocatable is what can
 	// take new work right now.
 	defaults := core.Org{MaxMemoryMB: c.Planning.MemoryMB, MaxCPUMilli: c.Planning.CPUMilli}
+	if !s.isPlatformAdmin(r.Context(), s.user(r).ID) {
+		c.MemoryUsedMB, c.MemoryFreeMB = nil, nil
+	}
 	writeJSON(w, http.StatusOK, quotaView{
 		CPUAccounting: q.CPUAccounting(o),
-		Limits:        limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u,
+		Limits:        limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u, MemoryUse: use,
 		Capacity: orgCapacity{At: snapshot.At, Hardware: c.Hardware, Reserved: c.Reserved, Allocatable: c.Allocatable,
 			EligibleNodes: c.EligibleNodes, UnknownNodes: c.UnknownNodes, Planning: c.Planning, PlanningNodes: c.PlanningNodes,
-			ReservePercent: c.ReservePercent},
+			ReservePercent: c.ReservePercent, MemoryUsedMB: c.MemoryUsedMB, MemoryFreeMB: c.MemoryFreeMB},
 	})
 }
 

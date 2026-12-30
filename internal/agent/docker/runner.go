@@ -14,6 +14,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 const (
@@ -163,6 +164,7 @@ func runnerCreateOptions(req *agentpb.RunEphemeralRunner, hasRunsc bool, opts Ru
 		Binds:         nil,   // NEVER host bind mounts or docker.sock (AGENTS.md Rule 6)
 		Runtime:       runtimeName,
 		NetworkMode:   netMode,
+		OomScoreAdj:   core.OOMScoreDisposable,
 		Resources: container.Resources{
 			NanoCPUs:   int64(cpuMilli) * 1_000_000,
 			Memory:     memBytes,

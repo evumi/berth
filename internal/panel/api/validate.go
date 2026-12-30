@@ -376,12 +376,19 @@ func normalizeService(s *core.Service) error {
 		{"resources.cpu_milli", s.Resources.CPUMilli, 10, 64000},
 		{"resources.cpu_request_milli", s.Resources.CPURequestMilli, 0, s.Resources.CPUMilli},
 		{"resources.memory_mb", s.Resources.MemoryMB, 16, 262144},
+		{"resources.memory_request_mb", s.Resources.MemoryRequestMB, 0, s.Resources.MemoryMB},
 		{"drain_seconds", s.DrainSecs, 0, 3600},
 		{"stop_grace_seconds", s.StopGrace, 0, 600},
 	} {
 		if c.v < c.lo || c.v > c.hi {
 			return invalid(c.field, c.field+" must be between "+itoa(c.lo)+" and "+itoa(c.hi))
 		}
+	}
+	if lo := core.MinMemoryRequest(s.Resources.MemoryMB); s.Resources.MemoryRequestMB > 0 && s.Resources.MemoryRequestMB < lo {
+		return invalid("resources.memory_request_mb", "resources.memory_request_mb must be 0 (the whole limit) or at least a quarter of resources.memory_mb ("+itoa(lo)+")")
+	}
+	if !s.Resources.MemoryPriority.Valid() {
+		return invalid("resources.memory_priority", "resources.memory_priority must be low, normal or high, or empty for automatic")
 	}
 	if len(s.Command) > 64 {
 		return invalid("command", "command has too many arguments")

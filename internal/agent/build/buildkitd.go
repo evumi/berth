@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/buildwire"
+	"github.com/evumi/berth/internal/core"
 )
 
 // Mode selects how buildkitd runs.
@@ -156,7 +157,7 @@ func (m *daemons) baseSpec(mode Mode) daemonSpec {
 }
 
 func (sp daemonSpec) runtimeKey() string {
-	settings := fmt.Sprintf("%q/%q/%t/%t", sp.capAdd, sp.secOpts, sp.unmask, sp.remountCG)
+	settings := fmt.Sprintf("%q/%q/%t/%t/oom=%d", sp.capAdd, sp.secOpts, sp.unmask, sp.remountCG, core.OOMScoreDisposable)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(settings)))
 }
 
@@ -411,6 +412,7 @@ func (m *daemons) createWithCA(ctx context.Context, p pool, mode Mode, sp daemon
 		SecurityOpt:  sp.secOpts,
 		Mounts:       []mount.Mount{{Type: mount.TypeVolume, Source: volume, Target: sp.stateDir}},
 		LogConfig:    m.cfg.Engine.EngineKind().LogConfig(container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}}),
+		OomScoreAdj:  core.OOMScoreDisposable, // build steps inherit it
 		Resources:    m.resources(),
 	}
 	if sp.unmask {

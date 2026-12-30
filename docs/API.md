@@ -1049,7 +1049,7 @@ projects:
     toolbar: {previews, production}                        # optional
     services:
       - {name, slug, source: {type: git|image|compose, repo_url, branch, subdir, dockerfile_path, image, compose_file, compose_service},
-         kind (http|grpc|background; always exported, absent in older files = http), port, public, replicas, strategy, canary_percent, health, resources: {cpu_milli, cpu_request_milli, memory_mb},
+         kind (http|grpc|background; always exported, absent in older files = http), port, public, replicas, strategy, canary_percent, health, resources: {cpu_milli, cpu_request_milli, memory_mb, memory_request_mb?, memory_priority?},
          drain_seconds, stop_grace_seconds, command, entrypoint, user, volumes, volume_overlap, duckdb, instance_addressing,
          deployment_regions, build, production_deploy}
     environments:
@@ -3155,19 +3155,24 @@ then a positive `DefaultQuotas` field. Otherwise service/preview defaults are 50
 `--max-previews` overrides the preview default), and CPU/memory defaults are the sum of online,
 eligible workers' reported capacities after reserving 10% of each resource on each node
 (rounded up to a millicore/MiB). CPU placement enforces requests against this budget; memory
-remains a planning budget. Neither is a measurement of operating-system consumption. With no eligible workers
+reservations are a planning budget. Neither is a measurement of operating-system consumption. With no eligible workers
 with known capacity, the inherited CPU/memory limits are zero, not an arbitrary hardware
 fallback. A positive explicit org/platform quota is never rewritten when nodes change.
 
 `GET /orgs/{org}/quota` returns `limits` and `defaults` with the four `max_*` fields,
-`usage: {services, memory_mb, cpu_milli, cpu_request_milli, previews}`, `cpu_accounting`, and `capacity`. The latter includes only
-`at`, `hardware`, `reserved`, `allocatable`, `eligible_nodes`, `unknown_nodes`, and `reserve_percent`;
+`usage: {services, memory_mb, memory_request_mb, cpu_milli, cpu_request_milli, previews}`, `cpu_accounting`, `memory_use` and `capacity`. The latter includes only
+`at`, `hardware`, `reserved`, `allocatable`, `eligible_nodes`, `unknown_nodes`, `planning`, `planning_nodes`, `reserve_percent`,
+and the eligible workers' measured `memory_used_mb` / `memory_free_mb` (platform admins only; null for
+others and when a worker has not reported);
 it exposes neither node identities nor other orgs' allocations. The UI uses this response,
 not its own fallback constants. Quota resource usage is the configured footprint: all services'
 `max(1, replicas)` × per-instance values, regardless of running state (CPU requests for inherited
-physical budgets, CPU limits for explicit quotas; memory limits); hidden platform-managed
+physical budgets, CPU limits for explicit quotas; memory reservations); hidden platform-managed
 services are excluded consistently in API and background checks. Previews include all
 non-deleted previews, including sleeping and pending ones. These are not real-time metrics.
+`memory_use: {used_mb, instances, reported}` is: what the org's live instances use according to
+their nodes' last heartbeats (a partial sum while `reported` is below `instances`). It never
+decides a quota check.
 
 The admin node resource view estimates allocations from starting/healthy/draining instances
 and immutable instance resource snapshots (legacy rows use current service configuration),
@@ -3183,7 +3188,7 @@ at once), and deployment queueing use the same backend resolver as the quota end
 Violations are 429 `quota_exceeded` with the numbers in `message`. Capacity lookup failures
 are errors, never a silent return to fixed 32 GiB/32 CPU limits.
 
-A memory budget inherited from worker capacity only advises: memory limits are ceilings and
+A memory budget inherited from worker capacity only advises: reservations are not use and
 placement does not admit by memory, so going over it never fails a write or a deployment. The
 request succeeds and, on mutating requests, the response carries `Berth-Warnings`: a JSON array
 of English sentences with the configured total, the budget and, when every planning worker has
@@ -4123,7 +4128,7 @@ Differences from Cloudflare:
 `Service.resources` adds `cpu_request_milli` (millicores). Omitted or `0` inherits
 `min(100, cpu_milli)`; positive values must not exceed the hard CPU limit. `cpu_milli`
 continues to set Docker's hard cap. CPU reservation controls placement and relative CPU weight,
-not measured utilization or a dedicated core. Memory retains its existing limit semantics.
+not measured utilization or a dedicated core.
 
 `GET /orgs/{org}/quota` returns `cpu_accounting: "requests" | "limits"` and both
 `usage.cpu_request_milli` and `usage.cpu_milli`. Only CPU quotas inherited from worker capacity
@@ -4137,6 +4142,26 @@ an immutable `resources` snapshot; legacy instances fall back to their service c
 CPU placement keeps 10% of each worker's reported CPU for platform processes and atomically
 reserves the remainder before starting replicas. Rolling/bluegreen need space for overlap;
 recreate may reuse only the capacity of the instances it will actually stop.
+
+## Memory reservation and priority contract
+
+`Service.resources` also takes `memory_request_mb` (MiB) and `memory_priority`. Both take part in
+PATCH like the other resource fields.
+
+- `memory_request_mb`: omitted or `0` reserves the whole `memory_mb`. Otherwise it must be between
+  a quarter of `memory_mb` (rounded up) and `memory_mb` (422 `resources.memory_request_mb`), also
+  when only the limit changes. Memory quotas, explicit or inherited, count replicas × reservation;
+  `memory_mb` stays the container's hard limit.
+- `memory_priority`: `low`, `normal`, `high`, or `""` (automatic: high for databases and platform
+  services, normal for the rest). When a whole node is out of memory the kernel stops `low`
+  containers first and `high` ones last. Previews always count as `low`. It applies to containers
+  created after the change, on agents that know it.
+
+`GET /orgs/{org}/quota` returns `usage.memory_request_mb` (what the quota counts) next to
+`usage.memory_mb` (the sum of limits). `/nodes/resources` counts reservations in
+`allocated.memory_mb` / `available.memory_mb`, and adds `memory_used_mb` / `memory_free_mb` to
+each node and the summary: the whole node's measured memory from its last heartbeat, null when
+not reported.
 
 ## Organization HTTPS certificates
 

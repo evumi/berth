@@ -92,8 +92,8 @@ func (r *run) jobContainer(ctx context.Context, node core.Node, env map[string]s
 			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID,
 		},
 		CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
-		CpuRequestMilli: int32(r.svc.Resources.CPURequest()),
-		UseRunsc:        node.Runsc, Command: argv, Redact: r.red.Values(), RegistryAuth: r.registryAuth(),
+		CpuRequestMilli: int32(r.svc.Resources.CPURequest()), OomScoreAdj: int32(r.svc.OOMScoreAdj(r.env.Kind)),
+		UseRunsc: node.Runsc, Command: argv, Redact: r.red.Values(), RegistryAuth: r.registryAuth(),
 		LogMaxBytes: r.o.logMaxBytes(ctx), User: r.svc.User,
 		// As `docker compose run`: the service's entrypoint with the job's command as its
 		// arguments, and its config files.

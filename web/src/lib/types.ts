@@ -77,6 +77,9 @@ export interface ClusterCapacity {
   /** In-service workers' allocatable capacity, connected or not: the inherited team budget. Absent on older panels. */
   planning?: ResourceAmounts
   planning_nodes?: number
+  /** Measured memory of the eligible workers; null when one has not reported, or for a team member who is no platform admin. */
+  memory_used_mb?: number | null
+  memory_free_mb?: number | null
   reserve_percent: number
 }
 
@@ -89,6 +92,8 @@ export interface OrgQuota {
     static_sites?: number
     previews: number
     cpu_request_milli: number
+    /** Absent on panels that count memory limits. */
+    memory_request_mb?: number
     static_bytes?: number
     public_ports?: number
     sandboxes?: number
@@ -96,6 +101,8 @@ export interface OrgQuota {
     sandbox_memory_mb?: number
   }
   capacity: ClusterCapacity & { at: string }
+  /** What the team's running instances use now; partial while reported < instances. */
+  memory_use?: { used_mb: number; instances: number; reported: number }
 }
 
 export interface NodeResources {
@@ -117,6 +124,8 @@ export interface NodeResources {
   /** Data disk in MiB from the last heartbeat; null when not reported (offline node, older agent, older panel). */
   disk_total_mb?: number | null
   disk_free_mb?: number | null
+  memory_used_mb?: number | null
+  memory_free_mb?: number | null
 }
 
 export interface NodeResourceList {
@@ -433,10 +442,15 @@ export interface HealthCheck {
   start_timeout_seconds: number
 }
 
+export type MemoryPriority = 'low' | 'normal' | 'high'
+
 export interface Resources {
   cpu_milli: number
   cpu_request_milli?: number
   memory_mb: number
+  /** 0 or absent: the whole limit. */
+  memory_request_mb?: number
+  memory_priority?: MemoryPriority | ''
 }
 
 export interface Volume {

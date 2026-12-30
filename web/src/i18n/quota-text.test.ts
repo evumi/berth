@@ -7,11 +7,17 @@ import { quotaText, quotaWarningText } from './index'
 
 // Server messages from internal/panel/quota: current wording and the one older panels send.
 const current = {
-  memory: "the org's configured memory limits would total 3840 MB (replicas x memory limit, not memory in use); the team limit is 3686 MB",
+  memory: "the org's configured memory reservations would total 3840 MB (replicas x memory reservation, not memory in use); the team limit is 3686 MB",
   cpu: "the org's configured CPU would total 4000 millicores (replicas x CPU reservation); the team limit is 3600 millicores",
-  deployMemory: "cannot deploy queue: the org's configured memory limits total 3840 MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits; the team limit is 3686 MB",
+  deployMemory: "cannot deploy queue: the org's configured memory reservations total 3840 MB (replicas x memory reservation, not memory in use). Reduce replicas or memory reservations; the team limit is 3686 MB",
   deployCpu: "cannot deploy queue: the org's configured CPU totals 4000 millicores (replicas x CPU reservation). Reduce replicas or CPU reservations; the team limit is 3600 millicores",
-  noCapacity: "the org's configured memory limits would total 64 MB (replicas x memory limit, not memory in use); no worker with a known capacity is registered, so the inherited team budget is 0. Connect a worker node and try again",
+  noCapacity: "the org's configured memory reservations would total 64 MB (replicas x memory reservation, not memory in use); no worker with a known capacity is registered, so the inherited team budget is 0. Connect a worker node and try again",
+}
+// Panels before memory reservations counted limits.
+const limits = {
+  ...current,
+  memory: current.memory.replaceAll('reservation', 'limit'),
+  deployMemory: current.deployMemory.replaceAll('memory reservation', 'memory limit'),
 }
 const legacy = {
   memory: "the org's services would use 3840 MB of memory (replicas x memory limit); the limit is 3686 MB",
@@ -23,7 +29,7 @@ const legacy = {
 describe('quotaText', () => {
   for (const [name, t] of [['en', en], ['zh', zh], ['ja', ja], ['es', es]] as const) {
     it(`${name}: current and legacy server messages`, () => {
-      for (const msgs of [current, legacy]) {
+      for (const msgs of [current, limits, legacy]) {
         expect(quotaText(t, msgs.memory)).toBe(t.quota.errors.memory(3840, 3686))
         expect(quotaText(t, msgs.cpu)).toBe(t.quota.errors.cpu(4000, 3600))
         expect(quotaText(t, msgs.deployMemory)).toBe(t.quota.errors.deployMemory('queue', 3840, 3686))
@@ -37,10 +43,10 @@ describe('quotaText', () => {
       const mem = t.quota.errors.memory(1, 2)
       expect(mem).not.toMatch(/would use|要用/)
       const expectedConfigTerm: Record<typeof name, RegExp> = {
-        en: /memory limits.*configuration, not memory in use/i,
-        zh: /内存上限/,
-        ja: /メモリ上限/,
-        es: /límites de memoria configurados/i,
+        en: /memory reservations.*configuration, not memory in use/i,
+        zh: /内存预留/,
+        ja: /メモリ予約/,
+        es: /reservas de memoria configuradas/i,
       }
       const expectedAvailable: Record<typeof name, RegExp> = {
         en: /from configuration, not measured/i,
@@ -57,11 +63,11 @@ describe('quotaText', () => {
 // Advisories from a budget derived from worker hardware (Berth-Warnings), as the panel words them.
 describe('quotaWarningText', () => {
   const save =
-    "the org's configured memory limits would total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware; workers have 1843 MB of memory free right now. Saved anyway: that budget only advises"
+    "the org's configured memory reservations would total 3840 MB (replicas x memory reservation, not memory in use), over the team memory budget of 3523 MB derived from worker hardware; workers have 1843 MB of memory free right now. Saved anyway: that budget only advises"
   const short =
-    "the org's configured memory limits would total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware; workers have 256 MB of memory free right now, less than the 512 MB this change adds, so containers may be OOM-killed under load. Saved anyway: that budget only advises"
+    "the org's configured memory reservations would total 3840 MB (replicas x memory reservation, not memory in use), over the team memory budget of 3523 MB derived from worker hardware; workers have 256 MB of memory free right now, less than the 512 MB this change adds, so containers may be OOM-killed under load. Saved anyway: that budget only advises"
   const deploy =
-    "deploying web: the org's configured memory limits total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware"
+    "deploying web: the org's configured memory reservations total 3840 MB (replicas x memory reservation, not memory in use), over the team memory budget of 3523 MB derived from worker hardware"
 
   it('says the numbers and measured free memory in all languages', () => {
     for (const t of [zh, en, ja, es]) {
@@ -73,6 +79,10 @@ describe('quotaWarningText', () => {
       expect(quotaWarningText(t, deploy)).toContain('web')
       expect(quotaWarningText(t, deploy)).not.toContain('undefined')
     }
+  })
+
+  it('reads warnings of panels that counted limits', () => {
+    expect(quotaWarningText(en, save.replaceAll('reservation', 'limit'))).toBe(quotaWarningText(en, save))
   })
 
   it('leaves unknown messages to the caller', () => {

@@ -1,14 +1,14 @@
 // Package quota enforces per-org limits in one place: number of services, the configured
-// CPU and memory footprint (CPU reservations for inherited capacity; explicit CPU quotas
-// and memory use per-instance limits, multiplied by replicas), and
+// CPU and memory footprint (memory reservations; CPU reservations for inherited capacity and
+// limits for explicit CPU quotas; all per instance, multiplied by replicas), and
 // the number of preview environments. Every path that adds or grows services (service
 // create/update, compose and template import, database create, deployment creation) calls it.
 //
 // An org field of 0 inherits Defaults, then the online worker capacity for resources.
 // Counts default to 50 container services, 100 static sites and 10 non-deleted previews.
 //
-// Memory limits are ceilings, not reservations, and placement does not admit by memory, so a
-// memory budget inherited from worker hardware only advises: going over it saves and deploys
+// A memory reservation defaults to the whole limit, which few services use, and placement does
+// not admit by memory, so a memory budget inherited from worker hardware only advises: going over it saves and deploys
 // with a warning (see WithWarnings) that also reports the workers' measured free memory. An
 // explicit org or panel memory quota still refuses.
 package quota
@@ -169,7 +169,8 @@ func (c Checker) Resolve(ctx context.Context, o *core.Org) (core.Org, error) {
 // Usage is an org's configured footprint.
 type Usage struct {
 	Services         int   `json:"services"`
-	MemoryMB         int   `json:"memory_mb"`
+	MemoryMB         int   `json:"memory_mb"`         // limits
+	MemoryRequestMB  int   `json:"memory_request_mb"` // reservations: what the memory quota counts
 	CPUMilli         int   `json:"cpu_milli"`
 	CPURequestMilli  int   `json:"cpu_request_milli"`
 	Previews         int   `json:"previews"`
@@ -209,17 +210,17 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 	return u, err
 }
 
-func footprint(s *core.Service) (mem, cpu, request int) {
+func footprint(s *core.Service) (mem, memRequest, cpu, request int) {
 	// Zero-container static sites do not consume node container CPU or RAM quotas.
 	if s.Kind == core.ServiceKindStatic {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	r := max(s.Replicas, 1)
 	if s.Autoscale != nil {
 		// An autoscaled service counts at its maximum, so a scale-up never fails on the quota.
 		r = max(r, s.Autoscale.Max)
 	}
-	return r * s.Resources.MemoryMB, r * s.Resources.CPUMilli, r * s.Resources.CPURequest()
+	return r * s.Resources.MemoryMB, r * s.Resources.MemoryRequest(), r * s.Resources.CPUMilli, r * s.Resources.CPURequest()
 }
 
 // CPUAccounting preserves explicit quota policy while allowing idle services to share
@@ -256,9 +257,10 @@ func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage,
 			u.StaticSites++
 			continue
 		}
-		m, c, request := footprint(&svcs[i])
+		m, mr, c, request := footprint(&svcs[i])
 		u.Services++
 		u.MemoryMB += m
+		u.MemoryRequestMB += mr
 		u.CPUMilli += c
 		u.CPURequestMilli += request
 	}
@@ -269,7 +271,7 @@ func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage,
 // exists. Services that already exist (matched by id) are replaced, not added; new services
 // count towards the service limit.
 //
-// A resource dimension (memory limits; CPU in the org's accounting: requests for inherited
+// A resource dimension (memory reservations; CPU in the org's accounting: requests for inherited
 // budgets, limits for explicit quotas) fails only when the resulting org total is over its
 // limit AND at least one service in svcs grows in that dimension (a new service grows from
 // zero). So an org already over a limit can save edits that keep or lower every service's
@@ -308,14 +310,15 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 			}
 			continue
 		}
-		m, cp, request := footprint(s)
+		m, mr, cp, request := footprint(s)
 		u.Services++
 		u.MemoryMB += m
+		u.MemoryRequestMB += mr
 		u.CPUMilli += cp
 		u.CPURequestMilli += request
 		var oldMem, oldCPU int
 		if exists && prev.Kind != core.ServiceKindStatic {
-			pm, pc, pr := footprint(prev)
+			_, pm, pc, pr := footprint(prev)
 			oldMem, oldCPU = pm, pc
 			if requests {
 				oldCPU = pr
@@ -328,8 +331,8 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 		if requests {
 			newCPU = request
 		}
-		memGrows = memGrows || m > oldMem
-		memAdds += m - oldMem
+		memGrows = memGrows || mr > oldMem
+		memAdds += mr - oldMem
 		cpuGrows = cpuGrows || newCPU > oldCPU
 	}
 	cpu, accounting := c.cpuUsage(o, u)
@@ -339,8 +342,8 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 	if added > 0 && u.Services > q.MaxServices {
 		return &Error{fmt.Sprintf("the org has reached its limit of %d services (it has %d; this would add %d)", q.MaxServices, u.Services-added, added)}
 	}
-	if u.MemoryMB > q.MaxMemoryMB && memGrows {
-		what := fmt.Sprintf("the org's configured memory limits would total %d MB (replicas x memory limit, not memory in use)", u.MemoryMB)
+	if u.MemoryRequestMB > q.MaxMemoryMB && memGrows {
+		what := fmt.Sprintf("the org's configured memory reservations would total %d MB (replicas x memory reservation, not memory in use)", u.MemoryRequestMB)
 		if !c.memInherited(o) {
 			return c.resourceError(false, what, q.MaxMemoryMB, "MB")
 		}
@@ -442,11 +445,11 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 		return c.CheckStaticStorage(ctx, os, 0)
 	}
 	cpu, accounting := c.cpuUsage(o, u)
-	if u.MemoryMB > q.MaxMemoryMB {
+	if u.MemoryRequestMB > q.MaxMemoryMB {
 		if !c.memInherited(o) {
-			return c.resourceError(false, fmt.Sprintf("cannot deploy %s: the org's configured memory limits total %d MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits", svc.Name, u.MemoryMB), q.MaxMemoryMB, "MB")
+			return c.resourceError(false, fmt.Sprintf("cannot deploy %s: the org's configured memory reservations total %d MB (replicas x memory reservation, not memory in use). Reduce replicas or memory reservations", svc.Name, u.MemoryRequestMB), q.MaxMemoryMB, "MB")
 		}
-		warn(ctx, fmt.Sprintf("deploying %s: the org's configured memory limits total %d MB (replicas x memory limit, not memory in use), over the team memory budget of %d MB derived from worker hardware%s", svc.Name, u.MemoryMB, q.MaxMemoryMB, c.freeNote(ctx, 0)))
+		warn(ctx, fmt.Sprintf("deploying %s: the org's configured memory reservations total %d MB (replicas x memory reservation, not memory in use), over the team memory budget of %d MB derived from worker hardware%s", svc.Name, u.MemoryRequestMB, q.MaxMemoryMB, c.freeNote(ctx, 0)))
 	}
 	switch {
 	case cpu > q.MaxCPUMilli:

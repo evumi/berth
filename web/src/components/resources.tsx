@@ -44,6 +44,9 @@ export function CapacitySummary({ capacity }: { capacity: ClusterCapacity }) {
         { label: t.resources.reserved, value: capacity.reserved },
         { label: t.resources.allocatable, value: capacity.allocatable },
       ]} />
+      {capacity.memory_used_mb != null && capacity.memory_free_mb != null && capacity.eligible_nodes > 0 && (
+        <p className="font-desc text-sm text-subtitle" data-testid="measured-memory">{t.resources.measuredCluster(resourceMemory(capacity.memory_used_mb), resourceMemory(capacity.memory_free_mb))}</p>
+      )}
       {capacity.unknown_nodes > 0 && <Callout>{t.resources.unknownNodes(capacity.unknown_nodes)}</Callout>}
       {(capacity.planning_nodes ?? 0) > capacity.eligible_nodes && <Callout>{t.resources.notSchedulableNow((capacity.planning_nodes ?? 0) - capacity.eligible_nodes)}</Callout>}
       <p className="font-desc text-xs text-description">{t.resources.reserveHint(capacity.reserve_percent)}</p>
@@ -99,6 +102,7 @@ function NodeResourceDetail({ node: n }: { node: NodeResources }) {
         <dl className="grid gap-2 font-desc text-xs text-description sm:grid-cols-2">
           <div><dt>{t.resources.reported}</dt><dd className="mt-0.5 text-subtitle">{date(n.capacity_reported_at)}</dd></div>
           <div><dt>{t.resources.lastSeen}</dt><dd className="mt-0.5 text-subtitle">{date(n.last_seen)}</dd></div>
+          <div data-testid={`node-memory-${n.id}`}><dt>{t.resources.measuredMemory}</dt><dd className="mt-0.5 text-subtitle">{n.memory_used_mb != null && n.memory_free_mb != null ? t.resources.measuredMemoryValue(resourceMemory(n.memory_used_mb), resourceMemory(n.memory_free_mb)) : t.resources.unknown}</dd></div>
           <div data-testid={`node-disk-${n.id}`}><dt>{t.resources.disk}</dt><dd className="mt-0.5 text-subtitle">{n.disk_total_mb ? t.resources.diskFree(resourceMemory(n.disk_free_mb ?? 0), resourceMemory(n.disk_total_mb)) : t.resources.unknown}</dd></div>
         </dl>
       </div>

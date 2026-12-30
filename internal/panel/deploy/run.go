@@ -1223,11 +1223,11 @@ func (r *run) placeOnce(ctx context.Context, n int, replacement, reserve bool) (
 		}
 	} else {
 		if together {
-			if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB*n, only); err == nil {
+			if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryRequest()*n, only); err == nil {
 				only = []string{first[0].ID}
 			}
 		}
-		nodes, err = r.o.placer.Place(ctx, n, r.svc.Resources.MemoryMB, only)
+		nodes, err = r.o.placer.Place(ctx, n, r.svc.Resources.MemoryRequest(), only)
 	}
 	if err != nil {
 		if extPin != "" {
@@ -1780,8 +1780,8 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		Network: networkName(r.env.ID), NetworkAliases: serviceNetworkAliases(spec.aliases, r.svc, r.env), Env: env,
 		Labels:        labels,
 		ContainerPort: int32(containerPort), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
-		CpuRequestMilli: int32(spec.resources.CPURequest()),
-		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
+		CpuRequestMilli: int32(spec.resources.CPURequest()), OomScoreAdj: int32(r.svc.OOMScoreAdj(r.env.Kind)),
+		UseRunsc: node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
 		ExtraPorts: spec.extraPorts, RequiredWriter: required, Otel: otelSpec,
 		ConfigFiles: spec.configFiles, Entrypoint: spec.entrypoint,

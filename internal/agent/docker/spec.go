@@ -258,6 +258,9 @@ func validateRun(req *agentpb.RunContainer) error {
 	if req.GetCpuRequestMilli() > req.GetCpuMilli() && req.GetCpuMilli() > 0 {
 		return invalid("CPU reservation exceeds CPU limit")
 	}
+	if a := req.GetOomScoreAdj(); a < 0 || a > 1000 {
+		return invalid("OOM score adjustment %d", a)
+	}
 	for k := range req.GetEnv() {
 		if !envKeyRE.MatchString(k) {
 			return invalid("env key %q", k)
@@ -475,6 +478,7 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 		SecurityOpt:   []string{"no-new-privileges:true"},
 		Privileged:    false,
 		Runtime:       runtime,
+		OomScoreAdj:   int(req.GetOomScoreAdj()),
 		Resources: container.Resources{
 			PidsLimit: &pids,
 		},

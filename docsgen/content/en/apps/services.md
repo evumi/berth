@@ -11,6 +11,7 @@ In Berth, every program you run is a **service**: a website, an API, a backgroun
 | Decide which kind of service to create | [Choose a kind](#kinds) |
 | Update the app when you push code | [Deploy on push](#git) |
 | Handle more traffic | [Add copies](#scaling) |
+| Fit more services into the team's memory quota | [Set memory](#memory) |
 | Undo a bad version | [Roll back and pause](#rollback) |
 | Have someone approve releases | [Release approvals](#releases) |
 | Limit what teammates can do | [Roles](#roles) |
@@ -82,6 +83,24 @@ berth service update --org org_example --service svc_example \
 - Your team's quota counts the maximum, so the example above counts as four.
 - A service that keeps data on its own disk cannot add copies this way, because each copy would have different data. Move the data to a database or object storage first.
 - To see when copies were added, or why not, use [service scale-events](/docs/commands/service-scale-events).
+
+## Set memory {#memory}
+
+A service has two memory numbers:
+
+- **Memory limit**: the most one copy may use. A copy that goes over it is stopped and restarted.
+- **Memory reservation**: what the team's memory quota counts, times the number of copies. Left at `0`, the whole limit counts.
+
+If an app normally needs 512 MB and only sometimes reaches 1 GB, reserve 512 and keep the limit at 1024. It then takes 512 MB of the quota instead of 1024:
+
+```bash
+berth service update --org org_example --service svc_example \
+  --memory 1024 --memory-request 512
+```
+
+The reservation must be at least a quarter of the limit. It is a number for planning: it does not set memory aside on the server. If many services go past their reservation at the same moment, a server can run out of memory. The quota page and the nodes page show how much is really in use.
+
+When a whole server runs out of memory, the system stops previews first, then ordinary services, and databases last. To change the order for one service, use **When the node runs out of memory** in its settings, or `--memory-priority low`, `normal` or `high`. It applies from the next deployment.
 
 ## Roll back and pause {#rollback}
 

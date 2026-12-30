@@ -1635,7 +1635,7 @@ never restarts containers because a node joined.
 eligibility (online, connected, not excluded for removal or mesh readiness). The panel wires
 the same service into the API and preview quota checker. CPU/memory defaults are reported
 eligible worker capacity minus a per-node 10% planning reserve, rounded up; explicit platform
-and org limits take precedence and are never rewritten by node changes. CPU requests enforce this reserve during placement; memory remains a planning budget. No eligible known capacity means zero inherited resource quota.
+and org limits take precedence and are never rewritten by node changes. CPU requests enforce this reserve during placement; memory reservations are a planning budget. No eligible known capacity means zero inherited resource quota.
 The API returns the resolved limits and the org's configured footprint, so the web client
 does not duplicate quota defaults. Service/preview count defaults remain policy limits.
 The inherited budget follows `summary.planning`: in-service workers whatever their connection
@@ -1643,8 +1643,8 @@ state, minus nodes being removed only. Mesh readiness holds back placement, not 
 (`capacity.Service.Removing`), so a panel start does not momentarily make it zero.
 
 Node resource details are platform-admin-only; org members see aggregate hardware and the
-planning budget without other tenants' allocations. Admin allocations sum CPU reservations
-and memory limits for starting/healthy/draining instances, including rollout overlap and
+planning budget without other tenants' allocations. Admin allocations sum CPU and memory
+reservations for starting/healthy/draining instances, including rollout overlap and
 previews, not real-time usage. New instances use immutable deployment-time resource snapshots;
 legacy instances fall back to their current service configuration. Available means remaining estimated planning capacity. An
 offline, pending, non-worker, excluded, or unreported node contributes no available capacity;
@@ -4425,9 +4425,8 @@ promoted marker of an in-place promotion (`dd`, `rm`) is a file step without `ti
 Proxy containers reserve far less than their hard limit (`databases.ProxyResources`;
 `core.Resources.MemoryRequestMB` is the memory placement needs free and the capacity view counts,
 `MemoryMB` stays the container limit; `CPURequestMilli` the CPU reservation, `CPUMilli` the
-limit). `MemoryRequestMB` is server-owned and never encoded (`json:"-"`): a service's resources
-come from API bodies and stored rows, so a tenant cannot ask placement for less free memory than
-its own limit, and a proxy instance's reservation is always derived from its kind. Measured with the pinned images and Berth's own scripts on Docker 29 (cgroup v2,
+limit). A proxy instance's reservation is always derived from its kind, not from a request (services
+set their own, see "Memory reservations and OOM priority"). Measured with the pinned images and Berth's own scripts on Docker 29 (cgroup v2,
 `memory.current`/`memory.peak`, RSS from `/proc`), saturating loads (pgbench `-S`, redis-benchmark
 GET, `SELECT 1` loops):
 
@@ -5474,7 +5473,7 @@ project-owned backend paths.
 
 CPU requests (`cpu_request_milli`, default min(100m, hard limit)) are distinct from runtime
 limits. Inherited physical CPU quotas count requests; explicit org/platform CPU quotas keep
-counting limits. Memory quotas are unchanged. The scheduler uses a single cross-org ledger
+counting limits. Memory quotas count memory reservations (below). The scheduler uses a single cross-org ledger
 of live instance snapshots plus pending reservations, retains 10% platform CPU, and persists
 starting allocations before releasing pending holds. Recreate credits are restricted to old
 instances that must stop before successors start; rolling reserves its next batch. New
@@ -5482,6 +5481,33 @@ instances store immutable resources; legacy rows use the current service configu
 redeployed. Docker applies requests as CPU shares and still enforces the original hard cap.
 Protocol field `RunContainer.cpu_request_milli = 19` is additive; old agents retain the cap
 but do not apply the new CPU weight. Existing containers acquire weights on redeploy.
+
+### Memory reservations and OOM priority
+
+`memory_request_mb` (0: the whole `memory_mb`) is what memory quotas, the capacity view and the
+free-memory preference of placement count, so a service that needs 512 MiB and may burst to
+1 GiB uses 512 MiB of a team's quota. The limit stays the container's hard cap. A reservation is
+at least a quarter of the limit (`core.MemoryRequestShare`): an explicit quota therefore still
+bounds a team to four times its value. Reservations are accounting, not a kernel guarantee, and
+nothing is evicted: placement still does not admit by memory.
+
+Overcommitted memory can run out on the node itself, where the kernel picks what to kill. Every
+user container gets an `oom_score_adj` when it is created (`core.Service.OOMScoreAdj`,
+`RunContainer.oom_score_adj = 41`):
+
+| Containers | Score |
+|---|---|
+| Berth's own (Traefik, environment proxies), the agent, the panel, the host | 0 |
+| Databases and their proxies, platform services; `memory_priority: high` | 10 |
+| Other services; `memory_priority: normal` | 500 |
+| Previews (always); `memory_priority: low`; builds, sandboxes, CI runners | 1000 |
+
+Higher goes first; the score adds that many thousandths of the node's memory to the process's
+own use, so it is a strong order, not an absolute one: it turns around only when a container uses
+about half of the node's memory more than one of the next class. Scores are never negative (a rootless
+engine may not lower one). Older agents ignore the field, and an engine cannot change it on an
+existing container: a container created before the upgrade stays at 0, ahead of redeployed
+databases, until its service is redeployed. The buildkitd container is recreated once idle.
 
 ## Organization certificates, explicit reveal and preview data reclamation
 

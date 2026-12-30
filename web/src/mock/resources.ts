@@ -1,6 +1,6 @@
 // Resource scenarios for local UI acceptance; this module never ships in production.
 import type { BerthNode, NodeResourceList, NodeResources, Org, OrgQuota, ResourceAmounts } from '@/lib/types'
-import { cpuRequest } from '@/lib/resources'
+import { cpuRequest, memoryRequest } from '@/lib/resources'
 import * as F from './fixtures'
 
 export function seedCapacityScenario(scenario: string) {
@@ -29,7 +29,7 @@ export function mockNodeResources(): NodeResourceList {
     const allocatable = { cpu_milli: known ? n.cpu_milli - reserved.cpu_milli! : null, memory_mb: known ? n.memory_mb - reserved.memory_mb! : null }
     const allocated = F.instances.filter((i) => i.node_id === n.id && ['starting', 'healthy', 'draining'].includes(i.state)).reduce((sum, i) => {
       const svc = F.services.find((s) => s.id === i.service_id)
-      if (svc) { sum.cpu_milli += cpuRequest(svc.resources); sum.memory_mb += svc.resources.memory_mb }
+      if (svc) { sum.cpu_milli += cpuRequest(svc.resources); sum.memory_mb += memoryRequest(svc.resources) }
       return sum
     }, zero())
     const cpuLimit = F.instances.filter((i) => i.node_id === n.id && ['starting', 'healthy', 'draining'].includes(i.state)).reduce((total, i) => total + (F.services.find((s) => s.id === i.service_id)?.resources.cpu_milli || 0), 0)
@@ -39,10 +39,12 @@ export function mockNodeResources(): NodeResourceList {
       available: schedulable ? { cpu_milli: Math.max(0, allocatable.cpu_milli! - allocated.cpu_milli), memory_mb: Math.max(0, allocatable.memory_mb! - allocated.memory_mb) } : known ? zero() : { cpu_milli: null, memory_mb: null },
       last_seen: n.last_seen.startsWith('0001-') ? null : n.last_seen,
       capacity_reported_at: n.capacity_reported_at ?? null,
+      memory_used_mb: n.status === 'online' && n.memory_mb > 0 ? Math.round(n.memory_mb * 0.45) : null,
+      memory_free_mb: n.status === 'online' && n.memory_mb > 0 ? n.memory_mb - Math.round(n.memory_mb * 0.45) : null,
       disk_total_mb: n.usage?.disk_total_mb || null, disk_free_mb: n.usage?.disk_total_mb ? n.usage.disk_free_mb : null,
     }
   })
-  const summary: NodeResourceList['summary'] = { cpu_limit_milli: 0, hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, planning: { cpu_milli: 0, memory_mb: 0 }, planning_nodes: 0, reserve_percent: 10 }
+  const summary: NodeResourceList['summary'] = { cpu_limit_milli: 0, hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, planning: { cpu_milli: 0, memory_mb: 0 }, planning_nodes: 0, memory_used_mb: 0, memory_free_mb: 0, reserve_percent: 10 }
   for (const n of items) {
     if (n.hardware.cpu_milli == null || n.hardware.memory_mb == null) summary.unknown_nodes++
     // Planning keeps in-service workers whatever their connection state (as the panel does).
@@ -53,6 +55,8 @@ export function mockNodeResources(): NodeResourceList {
     }
     if (!n.schedulable) continue
     summary.eligible_nodes++
+    summary.memory_used_mb! += n.memory_used_mb ?? 0
+    summary.memory_free_mb! += n.memory_free_mb ?? 0
     summary.cpu_limit_milli! += n.cpu_limit_milli || 0
     for (const group of ['hardware', 'reserved', 'allocatable', 'allocated', 'available'] as const) {
       summary[group].cpu_milli! += n[group].cpu_milli ?? 0
@@ -62,7 +66,7 @@ export function mockNodeResources(): NodeResourceList {
   return { at: new Date().toISOString(), summary, items, next: '' }
 }
 
-export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
+export function mockOrgQuota(org: Org, scenario: string, admin: boolean): OrgQuota {
   const snapshot = mockNodeResources()
   const { allocated: _allocated, available: _available, cpu_limit_milli: _limits, ...capacity } = snapshot.summary
   const defaults = {
@@ -85,6 +89,7 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
       cpu_request_milli: u.cpu_request_milli + Math.max(1, s.replicas) * cpuRequest(s.resources),
       cpu_milli: u.cpu_milli + Math.max(1, s.replicas) * s.resources.cpu_milli,
       memory_mb: u.memory_mb + Math.max(1, s.replicas) * s.resources.memory_mb,
+      memory_request_mb: u.memory_request_mb + Math.max(1, s.replicas) * memoryRequest(s.resources),
     }),
     {
       services: 0,
@@ -92,6 +97,7 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
       cpu_request_milli: 0,
       cpu_milli: 0,
       memory_mb: 0,
+      memory_request_mb: 0,
       previews: F.environments.filter((e) => e.org_id === org.id && e.kind === 'preview' && e.status !== 'deleted').length,
       public_ports: 0,
       sandboxes: 1,
@@ -99,11 +105,18 @@ export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
       sandbox_memory_mb: 512,
     },
   )
+  const running = F.instances.filter((i) => ['starting', 'healthy', 'draining'].includes(i.state) && services.some((s) => s.id === i.service_id))
   return {
+    memory_use: {
+      used_mb: running.reduce((n, i) => n + Math.round((services.find((s) => s.id === i.service_id)?.resources.memory_mb ?? 0) * 0.4), 0),
+      instances: running.length,
+      reported: running.length,
+    },
     cpu_accounting: org.max_cpu_milli > 0 || scenario === 'custom' ? 'limits' : 'requests',
     defaults,
     usage,
-    capacity: { ...capacity, at: snapshot.at },
+    // The panel shows the cluster's measured memory to platform admins only.
+    capacity: { ...capacity, ...(admin ? {} : { memory_used_mb: null, memory_free_mb: null }), at: snapshot.at },
     limits: {
       max_services: org.max_services || defaults.max_services,
       max_static_sites: org.max_static_sites || defaults.max_static_sites,
