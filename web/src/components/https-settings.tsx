@@ -340,7 +340,6 @@ function ProviderForm({ scope, org, provider, onClose, onSaved }: { scope: Scope
       onSaved()
     } catch (e) { toastError(t, e) } finally { setSaving(false) }
   }
-  React.useEffect(() => { const clear = () => { if (document.hidden) clearSecrets() }; document.addEventListener('visibilitychange', clear); return () => document.removeEventListener('visibilitychange', clear) }, [])
   return <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void save() }}>
     <Field htmlFor="dns-kind" label={h.provider}><NativeSelect id="dns-kind" value={kind} disabled={!!provider} onChange={(e) => { setKind(e.target.value as DNSProvider['kind']); clearSecrets() }}>{(['cloudflare', 'route53', 'digitalocean', 'hetzner', 'alidns', 'tencentcloud', 'baiducloud'] as const).map((k) => <option key={k} value={k}>{providerName(k)}</option>)}</NativeSelect></Field>
     <Field htmlFor="dns-name" label={h.name}><Input id="dns-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required /></Field>
