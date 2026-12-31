@@ -69,8 +69,10 @@ func (p *ingressSetup) watchTraefik(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	started := make(chan struct{})
 	defer func() { cancel(); <-started }()
-	p.mu.Lock()
+	// Without p.mu: an engine that starts or hangs can take any time to answer, and route pushes
+	// need the lock.
 	res, opened := stops.Subscribe(ctx, p.cli, p.cfg.Engine.EngineKind(), client.Filters{}.Add("container", ingressContainer))
+	p.mu.Lock()
 	p.watched = opened
 	p.mu.Unlock()
 	first, most := ingressStartRetry, ingressStartRetryMax

@@ -1651,6 +1651,10 @@ message RegistryAuth {
 message StopContainer {
   string container_id = 1;
   int32 grace_seconds = 2;
+  // The container must stay down until it is replaced or started by hand: it was stopped to close
+  // a published port. The agent remembers it like an operator's stop (stopped_outside), so a
+  // panel restart does not bring it back. Older agents ignore it.
+  bool keep_stopped = 3;
 }
 
 // RecoverContainer starts a managed container that exited and that Docker is not restarting

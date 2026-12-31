@@ -243,7 +243,7 @@ func (o *Orchestrator) SetPublicPortAllowlist(ctx context.Context, orgID, instan
 		o.stoppedOutside(inst.NodeID, inst.ID, inst.ContainerID)
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RunTimeout)
 		defer cancel()
-		_, stopErr := o.call(sctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Stop{Stop: &agentpb.StopContainer{ContainerId: inst.ContainerID}}})
+		_, stopErr := o.call(sctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Stop{Stop: &agentpb.StopContainer{ContainerId: inst.ContainerID, KeepStopped: true}}})
 		if stopErr != nil {
 			return fmt.Errorf("public port allowlist failed; container closure could not be confirmed: %w", err)
 		}

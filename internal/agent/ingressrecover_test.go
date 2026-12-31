@@ -269,6 +269,26 @@ func TestIngressRecoveryAcrossEngineRestarts(t *testing.T) {
 			e.Boot()
 			up(t, e, 1)
 		}},
+		{"route pushes go on while the engine does not answer", func(t *testing.T, e *enginefake.Engine, p *watchedIngress, _ string) {
+			e.SocketActivated()
+			e.Kill()
+			waitUntil(t, "the agent to connect", e.Waiting)
+			if !p.mu.TryLock() {
+				t.Fatal("the ingress is locked while the engine does not answer")
+			}
+			p.mu.Unlock()
+			e.Boot()
+			up(t, e, 1)
+		}},
+		{"restarted between the ping and the stream", func(t *testing.T, e *enginefake.Engine, _ *watchedIngress, _ string) {
+			e.SocketActivated()
+			e.AfterPing = func() { e.CloseAPI(); e.StopContainers(); e.Kill() }
+			e.DropStreams()
+			waitUntil(t, "the request for events to wait", e.Waiting)
+			time.Sleep(1100 * time.Millisecond) // stops.subscribeMax
+			e.Boot()
+			up(t, e, 1)
+		}},
 		{"other containers take long to stop", func(t *testing.T, e *enginefake.Engine, p *watchedIngress, _ string) {
 			e.CloseAPI()
 			e.StopContainers()

@@ -11938,9 +11938,13 @@ func (x *RegistryAuth) GetCaPem() string {
 }
 
 type StopContainer struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ContainerId   string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
-	GraceSeconds  int32                  `protobuf:"varint,2,opt,name=grace_seconds,json=graceSeconds,proto3" json:"grace_seconds,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId  string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	GraceSeconds int32                  `protobuf:"varint,2,opt,name=grace_seconds,json=graceSeconds,proto3" json:"grace_seconds,omitempty"`
+	// The container must stay down until it is replaced or started by hand: it was stopped to close
+	// a published port. The agent remembers it like an operator's stop (stopped_outside), so a
+	// panel restart does not bring it back. Older agents ignore it.
+	KeepStopped   bool `protobuf:"varint,3,opt,name=keep_stopped,json=keepStopped,proto3" json:"keep_stopped,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11987,6 +11991,13 @@ func (x *StopContainer) GetGraceSeconds() int32 {
 		return x.GraceSeconds
 	}
 	return 0
+}
+
+func (x *StopContainer) GetKeepStopped() bool {
+	if x != nil {
+		return x.KeepStopped
+	}
+	return false
 }
 
 // RecoverContainer starts a managed container that exited and that Docker is not restarting
@@ -26329,10 +26340,11 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06server\x18\x01 \x01(\tR\x06server\x12\x1a\n" +
 	"\busername\x18\x02 \x01(\tR\busername\x12\x1a\n" +
 	"\bpassword\x18\x03 \x01(\tR\bpassword\x12\x15\n" +
-	"\x06ca_pem\x18\x04 \x01(\tR\x05caPem\"W\n" +
+	"\x06ca_pem\x18\x04 \x01(\tR\x05caPem\"z\n" +
 	"\rStopContainer\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12#\n" +
-	"\rgrace_seconds\x18\x02 \x01(\x05R\fgraceSeconds\"\xfc\x01\n" +
+	"\rgrace_seconds\x18\x02 \x01(\x05R\fgraceSeconds\x12!\n" +
+	"\fkeep_stopped\x18\x03 \x01(\bR\vkeepStopped\"\xfc\x01\n" +
 	"\x10RecoverContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +

@@ -65,19 +65,35 @@ func EngineProbe(cfg engine.Config) Probe {
 // otherwise replay as stops of an operator. dockerd answers before it subscribes, so an event
 // could fall between the two if it were not asked for those since opened, which it takes from its
 // memory. opened is zero with Podman: a repeated exit does no harm there, because who stopped a
-// container is read from the container.
+// container is read from the container. The caller ends ctx when it is done with the stream, also
+// after an error.
 func Subscribe(ctx context.Context, cli *client.Client, kind engine.Kind, f client.Filters) (res client.EventsResult, opened time.Time) {
 	opts := client.EventsListOptions{Filters: f.Add("type", string(events.ContainerEventType))}
 	if kind != engine.Podman {
 		if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
-			errs := make(chan error, 1)
-			errs <- err
-			return client.EventsResult{Err: errs}, time.Time{}
+			return failed(err)
 		}
 		opened = time.Now()
 		opts.Since = opened.UTC().Format(time.RFC3339Nano)
 	}
-	return cli.Events(ctx, opts), opened
+	res = cli.Events(ctx, opts)
+	if !opened.IsZero() && time.Since(opened) > subscribeMax {
+		return failed(errLateStream)
+	}
+	return res, opened
+}
+
+// subscribeMax is how long after its ping an engine may take to open the stream. One that takes
+// longer may have been restarted in between, with the request waiting on docker.socket: the new
+// daemon does not know the exits since opened, so they would never be reported.
+const subscribeMax = time.Second
+
+var errLateStream = errors.New("the engine took too long to open the event stream; connecting again")
+
+func failed(err error) (client.EventsResult, time.Time) {
+	errs := make(chan error, 1)
+	errs <- err
+	return client.EventsResult{Err: errs}, time.Time{}
 }
 
 // OnStream reports whether an exit at finished is on the stream Subscribe opened.

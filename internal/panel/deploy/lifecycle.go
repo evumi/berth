@@ -606,9 +606,28 @@ func (o *Orchestrator) sweepLeftovers(ctx context.Context, nodeID string) {
 		default:
 			continue
 		}
+		if o.withdrawnProxy(ctx, i, live) {
+			continue
+		}
 		o.log.Info("stopping a leftover instance of a finished deployment", "instance", i.ID, "deployment", d.ID, "was", i.State)
 		o.stopInstance(ctx, os, i, 10, core.InstanceStopped)
 	}
+}
+
+// withdrawnProxy reports whether i is a database's proxy whose traffic the runtime health check
+// took away, not a leftover. A database keeps its proxies across deployments, so the one of a
+// node may carry a finished deployment; a second one next to a routed proxy is a leftover.
+func (o *Orchestrator) withdrawnProxy(ctx context.Context, i core.Instance, live []core.Instance) bool {
+	if i.Member != databases.ProxyMember || i.State != core.InstanceHealthy {
+		return false
+	}
+	if _, err := o.store.Org(i.OrgID).LiveDeployment(ctx, i.ServiceID, i.EnvironmentID); err != nil {
+		return !errors.Is(err, core.ErrNotFound) // unknown: the next sweep decides
+	}
+	return !slices.ContainsFunc(live, func(x core.Instance) bool {
+		return x.ID != i.ID && x.Member == i.Member && x.ServiceID == i.ServiceID && x.EnvironmentID == i.EnvironmentID &&
+			x.NodeID == i.NodeID && x.State == core.InstanceHealthy && x.Weight > 0
+	})
 }
 
 // adoptAddr records the address a node reports for one of its instances' containers, and those

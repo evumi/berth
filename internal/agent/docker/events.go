@@ -26,6 +26,11 @@ func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // ends the stream when the report fails
 	res, opened := stops.Subscribe(ctx, r.cli, r.engine.EngineKind(), client.Filters{}.Add("label", LabelInstance))
+	select {
+	case err := <-res.Err: // not subscribed: the next call reports what was missed
+		return fmt.Errorf("docker events: %w", err)
+	default:
+	}
 	if err := r.reportMissed(ctx, opened, emit); err != nil {
 		if ctx.Err() != nil {
 			return nil

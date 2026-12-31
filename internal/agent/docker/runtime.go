@@ -923,6 +923,9 @@ func (r *Runtime) StopContainer(ctx context.Context, req *agentpb.StopContainer)
 		r.markPanelStopped(inst)
 	}
 	r.stops.Own(ins.ID)
+	if req.GetKeepStopped() {
+		r.stops.Hold(ins.ID, time.Now()) // before the stop, which may finish after an error
+	}
 	_, err = r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)

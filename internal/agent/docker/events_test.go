@@ -129,6 +129,19 @@ func (a *eventsAgent) expect(t *testing.T, want ...string) {
 	a.mu.Unlock()
 }
 
+// restartWhileSubscribing breaks the stream and restarts the engine, with docker.socket holding
+// its connections, right after it answered the next ping.
+func restartWhileSubscribing(t *testing.T, e *enginefake.Engine, check func()) {
+	t.Helper()
+	e.SocketActivated()
+	e.AfterPing = func() { e.CloseAPI(); e.StopContainers(); e.Kill() }
+	e.DropStreams()
+	within(t, "the request for events to wait", e.Waiting)
+	time.Sleep(1100 * time.Millisecond) // stops.subscribeMax
+	e.Boot()
+	check()
+}
+
 func instance(id string) enginefake.Container {
 	return enginefake.Container{ID: "c-" + id, Name: "berth-" + id, Labels: map[string]string{LabelInstance: id}, Restart: "on-failure"}
 }
@@ -193,6 +206,27 @@ func TestEventsAroundAnEngineRestart(t *testing.T) {
 			a.expect(t, "die web 1")
 			e.Restart()
 			a.expect(t, "die job missed") // the panel has web in hand
+		}},
+		{name: "stopped by Berth to close a port", run: func(t *testing.T, e *enginefake.Engine, a *eventsAgent) {
+			if err := a.StopContainer(t.Context(), &agentpb.StopContainer{ContainerId: "c-web", KeepStopped: true}); err != nil {
+				t.Fatal(err)
+			}
+			a.expect(t, "die web", "stop web")
+			recovered(t, a, "web", RecoverStoppedOutside)
+			e.Restart()
+			a.expect(t, "die job missed")
+			list, err := a.ListManaged(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range list {
+				if got := c.GetStoppedOutside(); got != (c.GetInstanceId() == "web") {
+					t.Errorf("%s stopped outside = %v", c.GetInstanceId(), got)
+				}
+			}
+		}},
+		{name: "restarted between the ping and the stream", run: func(t *testing.T, e *enginefake.Engine, a *eventsAgent) {
+			restartWhileSubscribing(t, e, func() { a.expect(t, "die web missed", "die job missed") })
 		}},
 		{name: "stopped by Berth", run: func(t *testing.T, e *enginefake.Engine, a *eventsAgent) {
 			if err := a.StopContainer(t.Context(), &agentpb.StopContainer{ContainerId: "c-web"}); err != nil {

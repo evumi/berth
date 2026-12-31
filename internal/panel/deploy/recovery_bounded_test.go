@@ -349,14 +349,22 @@ func TestRecoveryDisabled(t *testing.T) {
 func TestRecoveryKeepsAllowlistClosureStopped(t *testing.T) {
 	e := newTestEnv(t, 1)
 	ra, _, inst := liveOne(t, e, "svc_ra", nil)
+	keepStopped := false
 	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 		if m.GetExternalAllowlist() != nil {
 			return nil, errors.New("iptables: permission denied"), true
+		}
+		if s := m.GetStop(); s != nil {
+			keepStopped = s.GetKeepStopped()
 		}
 		return ra.hook(node, m)
 	})
 	if err := e.o.SetExternalAllowlist(t.Context(), e.org, inst.ID, 15432, 5432, []string{"203.0.113.0/24"}, false); err == nil {
 		t.Fatal("allowlist failure not reported")
+	}
+	// The agent keeps it for a restarted panel, which has forgotten.
+	if !keepStopped {
+		t.Fatal("the agent was not told to keep the container stopped")
 	}
 	n, _ := e.st.System().Node(t.Context(), "node1")
 	e.o.OnHello(t.Context(), *n, &agentpb.Hello{NodeId: "node1", Containers: []*agentpb.RunningContainer{

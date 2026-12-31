@@ -37,6 +37,8 @@ type Engine struct {
 	URL string
 	// BeforeSubscribe runs once, when a watcher got its answer but is not subscribed yet.
 	BeforeSubscribe func()
+	// AfterPing runs once, when the engine answered a ping.
+	AfterPing func()
 
 	mu         sync.Mutex
 	up         *sync.Cond // serving or gone changed
@@ -132,6 +134,13 @@ func (e *Engine) Kill() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.serving = false
+	e.dropLocked()
+}
+
+// DropStreams breaks the event streams; the engine serves on.
+func (e *Engine) DropStreams() { e.mu.Lock(); defer e.mu.Unlock(); e.dropLocked() }
+
+func (e *Engine) dropLocked() {
 	for _, s := range e.streams {
 		close(s.end)
 	}
@@ -291,6 +300,11 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p == "/_ping":
 		w.Header().Set("Api-Version", "1.51")
+		if f := e.AfterPing; f != nil {
+			e.AfterPing = nil
+			unlock()
+			f()
+		}
 	case strings.HasSuffix(p, "/events"):
 		s := &stream{filters: filters, msgs: make(chan events.Message, 1000), end: make(chan struct{})}
 		w.WriteHeader(http.StatusOK)
