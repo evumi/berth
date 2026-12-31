@@ -22,6 +22,7 @@ type proxysqlEnv struct {
 	boot    map[string][]string          // proxy container -> members of its creation
 	servers map[string]map[string]string // proxy container -> member -> status
 	old     bool                         // agents without proxy_members
+	silent  bool                         // agents that do not tell which members are paused
 	fail    func(q *agentpb.DatabaseControl) error
 	clock   time.Duration
 }
@@ -99,7 +100,9 @@ func (p *proxysqlEnv) answer(_ string, m *agentpb.PanelMessage) (*agentpb.Comman
 			case "":
 				parked = append(parked, a)
 			case "OFFLINE_SOFT":
-				paused = append(paused, a)
+				if !p.silent {
+					paused = append(paused, a)
+				}
 			}
 		}
 		return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{

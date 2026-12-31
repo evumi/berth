@@ -267,6 +267,7 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	}
 	// The primary serves. Clients of a proxy that an interrupted deployment left paused must not
 	// wait until this one is done with the replicas.
+	r.o.retryProxiesNow(c.proxyList())
 	r.o.resumeLeftBehind(ctx, r)
 	switch {
 	case len(legacy) > 0:

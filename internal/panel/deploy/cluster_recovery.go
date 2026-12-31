@@ -143,7 +143,17 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 	if c.members[p].Role != core.DBPrimary {
 		return errors.New("no primary member to recover")
 	}
-	return c.startMember(ctx, p, false)
+	if err := c.startMember(ctx, p, false); err != nil || c.kind != "mysql" {
+		return err
+	}
+	// The interrupted restart took the primary out of rotation on the proxies. This one finds the
+	// member up to date and would not put it back, and an agent before v0.5.25 does not tell which
+	// members are paused (resumeLeftBehind). Hardly anything runs on it yet that a resume can break.
+	if err := c.releaseHeld(ctx); err != nil {
+		c.mayBePaused(c.proxyList()...)
+		c.r.event(ctx, "", "Warning: a database proxy could not be resumed and may still be paused; Berth keeps trying: "+c.r.red.String(humanize(err)))
+	}
+	return nil
 }
 
 // neverPromoted reports whether a Postgres switchover to member o provably stopped before its

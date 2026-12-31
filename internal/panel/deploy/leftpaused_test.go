@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 )
 
 // pausable lets the proxies of w be paused. It returns the containers paused now.
@@ -220,12 +221,20 @@ func TestWaitingRetryResumesProxies(t *testing.T) {
 func TestRetryResumesProxiesFirst(t *testing.T) {
 	w := newWriteEnv(t, 2)
 	paused := pausable(w, false)
-	w.o.cfg.ReadRouteInterval = time.Hour
+	w.stop() // the loops read cfg
+	w.start(func(c *Config) { c.ReadRouteInterval = time.Hour })
+	proxies := w.proxies()
 	w.set(func() {
-		for _, p := range w.proxies() {
+		for _, p := range proxies {
 			paused[p.ContainerID] = true
 		}
 	})
+	// A pass that could not resume one waits before it tries again; the deployment does not.
+	w.o.rr.mu.Lock()
+	w.o.rr.write = map[string]*writeRoute{proxies[0].ID: {service: "svc_pg", env: w.env, node: proxies[0].NodeID,
+		container: proxies[0].ContainerID, primary: "pg--m0", failures: 1, retry: time.Now().Add(time.Hour)}}
+	w.o.rr.writeNoted = map[string]bool{}
+	w.o.rr.mu.Unlock()
 	inner, replaced := w.agents.hook, 0
 	w.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 		if m.GetRun() != nil {
@@ -244,5 +253,35 @@ func TestRetryResumesProxiesFirst(t *testing.T) {
 	w.wait(w.queue("svc_pg", nil).ID, core.DeployFailed)
 	if replaced == 0 {
 		t.Error("no replica was replaced; this test needs one")
+	}
+}
+
+// A restart in place was interrupted after the primary stopped: the proxies hold it out of rotation.
+// The next deployment starts it and finds it up to date, so nothing after that would put it back,
+// and an agent before v0.5.25 does not say that it is paused.
+func TestRetryPutsMySQLPrimaryBack(t *testing.T) {
+	for _, agent := range []string{"new", "v0.5.24", "without proxy_members"} {
+		t.Run(agent, func(t *testing.T) {
+			p, _ := quietProxySQLEnv(t)
+			p.stop()
+			p.start(func(c *Config) { c.ReadRouteInterval = time.Hour })
+			primary := p.primary()
+			p.set(func() {
+				p.old, p.silent = agent == "without proxy_members", agent == "v0.5.24"
+				for _, srv := range p.servers {
+					srv[primary] = "OFFLINE_SOFT"
+				}
+			})
+			in := p.live("svc_x")[p.primaryOf("svc_x")][0]
+			if err := p.st.Org(p.org).UpdateInstanceRouting(t.Context(), in.ID, "", core.InstanceStopped, 0); err != nil {
+				t.Fatal(err)
+			}
+			p.wait(p.queue("svc_x", nil).ID, core.DeployLive)
+			for _, px := range p.live("svc_x")[databases.ProxyMember] {
+				if got := p.status(px, p.primary()); got != "ONLINE" {
+					t.Errorf("the primary is %q on proxy %s", got, px.ID)
+				}
+			}
+		})
 	}
 }

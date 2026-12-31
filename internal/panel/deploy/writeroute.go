@@ -279,6 +279,25 @@ func (o *Orchestrator) mayBePaused(id string) {
 	o.kickProxyMembers()
 }
 
+// retryProxiesNow ends the wait before the next try for those of ps whose last check failed: what
+// comes next may hold the service for long, and they may be paused.
+func (o *Orchestrator) retryProxiesNow(ps []*core.Instance) {
+	o.rr.mu.Lock()
+	for _, p := range ps {
+		if w := o.rr.write[p.ID]; w != nil {
+			w.retry = time.Time{}
+		}
+	}
+	o.rr.mu.Unlock()
+	o.pm.mu.Lock()
+	for _, p := range ps {
+		if e := o.pm.seen[p.ID]; e != nil {
+			e.retry = time.Time{}
+		}
+	}
+	o.pm.mu.Unlock()
+}
+
 // sendWriteRoute points proxy p at target. The service's slot is held.
 func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core.Instance, target string, aliases []string) error {
 	started := o.cfg.Now()
