@@ -132,6 +132,7 @@ func TestFailedResumeIsTriedAgain(t *testing.T) {
 func TestWaitingRetryResumesProxies(t *testing.T) {
 	w := newWriteEnv(t, 1)
 	paused := pausable(w, false)
+	w.stop() // the loops read cfg
 	w.o.cfg.ReadRouteInterval = time.Hour
 	p := w.proxies()[0]
 	w.set(func() { paused[p.ContainerID] = true })
