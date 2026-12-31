@@ -124,7 +124,7 @@ func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit fun
 		asked  int              // how many of held had arrived when the running probe began
 		answer chan struct{}    // nil: no probe runs
 		quiet  <-chan time.Time // nil: not waiting for a quiet stream
-		latest time.Time        // when that wait ends in any case
+		latest time.Time        // when that wait ends in any case; zero until a message came during it
 	)
 	ask := func() {
 		answered := make(chan struct{})
@@ -135,14 +135,12 @@ func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit fun
 			}
 		})
 	}
-	hold := func(m events.Message) {
-		held = append(held, m)
-		switch {
-		case quiet != nil && time.Now().Before(latest):
-			quiet = time.After(settleTime)
-		case quiet == nil && answer == nil:
-			ask()
+	// settle waits for a quiet stream (again). It always leaves a timer that will fire.
+	settle := func() {
+		if latest.IsZero() {
+			latest = time.Now().Add(settleMax)
 		}
+		quiet = time.After(min(settleTime, time.Until(latest)))
 	}
 	for {
 		select {
@@ -158,10 +156,15 @@ func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit fun
 				emit(m)
 				continue
 			}
-			hold(m)
+			held = append(held, m)
+			if quiet != nil {
+				settle()
+			} else if answer == nil {
+				ask()
+			}
 		case <-answer:
 			answer = nil
-			quiet, latest = time.After(settleTime), time.Now().Add(settleMax)
+			quiet, latest = time.After(settleTime), time.Time{}
 		case <-quiet:
 			// With socket activation a connection made during the shutdown waits for the next
 			// daemon, which may answer it. The stream of the old one has ended by then, but an agent
@@ -173,11 +176,11 @@ func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit fun
 				if !ok {
 					return streamEnd(ctx, nil)
 				}
-				if time.Now().Before(latest) {
-					hold(m)
+				held = append(held, m)
+				if latest.IsZero() || time.Now().Before(latest) {
+					settle()
 					continue
 				}
-				held = append(held, m)
 			default:
 			}
 			quiet = nil

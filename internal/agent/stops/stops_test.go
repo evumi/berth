@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,6 +201,9 @@ func TestForwardAnswerOfTheNextDaemon(t *testing.T) {
 // container stopped.
 func TestForwardReadsBehindTheNextDaemon(t *testing.T) {
 	shortProbes(t)
+	before := settleTime
+	settleTime = 5 * time.Second // the end of the stream comes first, however slow the machine is
+	t.Cleanup(func() { settleTime = before })
 	for range 20 {
 		f := newFakeStream(true)
 		done := make(chan error, 1)
@@ -236,6 +240,28 @@ func TestForwardOnABusyStream(t *testing.T) {
 	}()
 	f.send(events.ActionDie, "a")
 	eventually(t, "the exit", func() bool { f.send(events.ActionStart, "z"); return slices.Contains(f.emitted(), "die a") })
+	cancel()
+	<-done
+}
+
+// However the messages fall around the end of the wait, forwarding goes on.
+func TestForwardNeverStalls(t *testing.T) {
+	shortProbes(t)
+	quietBefore, maxBefore := settleTime, settleMax
+	settleTime, settleMax = 2*time.Microsecond, 20*time.Microsecond
+	t.Cleanup(func() { settleTime, settleMax = quietBefore, maxBefore })
+	f := newFakeStream(true)
+	var emitted, sent atomic.Int64
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Forward(ctx, client.EventsResult{Messages: f.msgs, Err: f.errs}, f.probe, func(events.Message) { emitted.Add(1) })
+	}()
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); sent.Add(1) {
+		f.send(events.ActionDie, "a")
+	}
+	eventually(t, "everything that was sent", func() bool { return emitted.Load() == sent.Load() })
 	cancel()
 	<-done
 }

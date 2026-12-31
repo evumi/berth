@@ -458,7 +458,9 @@ previous live deployment once the new one is live.
    for running requests, and only then stops the containers, while open event streams last to the
    end. So the agent holds an exit back until the engine either accepts a new connection (it was
    not shutting down: the exit and the stop are passed on) or its event stream ends (it was: they
-   are dropped, and the containers are reported as `missed` later). No timeout decides. Podman needs none of
+   are dropped, and the containers are reported as `missed` later). No timeout decides. The next
+   daemon can answer while an agent that was busy still has the old stream to read, so after an
+   answer the stream must also be quiet for 50 ms, waiting 1 s at most. Podman needs none of
    this: it has no daemon that takes containers down, and records a user's stop on the container
    (`StoppedByUser`), which the agent reads.
    A stop by hand is kept in `<agent data dir>/stopped-containers.json` with the container's ID
