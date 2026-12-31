@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,6 +194,76 @@ func TestForwardAnswerOfTheNextDaemon(t *testing.T) {
 	if got := f.emitted(); len(got) != 0 {
 		t.Errorf("emitted %v", got)
 	}
+}
+
+// The agent was busy while Docker restarted: the next daemon answers while events of the old one,
+// and the end of its stream, are still to be read. Taking them for an operator's would leave the
+// container stopped.
+func TestForwardReadsBehindTheNextDaemon(t *testing.T) {
+	shortProbes(t)
+	before := settleTime
+	settleTime = 5 * time.Second // the end of the stream comes first, however slow the machine is
+	t.Cleanup(func() { settleTime = before })
+	for range 20 {
+		f := newFakeStream(true)
+		done := make(chan error, 1)
+		go func() {
+			done <- Forward(t.Context(), client.EventsResult{Messages: f.msgs, Err: f.errs}, f.probe, f.emit)
+		}()
+		for _, id := range []string{"a", "b", "c"} {
+			f.send(events.ActionDie, id)
+			time.Sleep(time.Millisecond)
+			f.send(events.ActionStop, id)
+		}
+		time.Sleep(time.Millisecond)
+		f.errs <- io.ErrUnexpectedEOF
+		if err := <-done; !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v", err)
+		}
+		if got := f.emitted(); len(got) != 0 {
+			t.Fatalf("emitted %v", got)
+		}
+	}
+}
+
+// Events that never pause do not hold back an exit forever.
+func TestForwardOnABusyStream(t *testing.T) {
+	shortProbes(t)
+	before := settleMax
+	settleMax = 100 * time.Millisecond
+	t.Cleanup(func() { settleMax = before })
+	f := newFakeStream(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- Forward(ctx, client.EventsResult{Messages: f.msgs, Err: f.errs}, f.probe, f.emit)
+	}()
+	f.send(events.ActionDie, "a")
+	eventually(t, "the exit", func() bool { f.send(events.ActionStart, "z"); return slices.Contains(f.emitted(), "die a") })
+	cancel()
+	<-done
+}
+
+// However the messages fall around the end of the wait, forwarding goes on.
+func TestForwardNeverStalls(t *testing.T) {
+	shortProbes(t)
+	quietBefore, maxBefore := settleTime, settleMax
+	settleTime, settleMax = 2*time.Microsecond, 20*time.Microsecond
+	t.Cleanup(func() { settleTime, settleMax = quietBefore, maxBefore })
+	f := newFakeStream(true)
+	var emitted, sent atomic.Int64
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Forward(ctx, client.EventsResult{Messages: f.msgs, Err: f.errs}, f.probe, func(events.Message) { emitted.Add(1) })
+	}()
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); sent.Add(1) {
+		f.send(events.ActionDie, "a")
+	}
+	eventually(t, "everything that was sent", func() bool { return emitted.Load() == sent.Load() })
+	cancel()
+	<-done
 }
 
 func TestForwardEndsWithItsContext(t *testing.T) {
