@@ -23,6 +23,7 @@ import (
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/placement"
+	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -95,7 +96,8 @@ func (st *envStatus) setDeployment(d *core.Deployment) {
 }
 
 // setRuntime counts what serves the live deployment and sets runtime_status. ins are the
-// environment's active instances of the service, members its database cluster members.
+// environment's active instances of the service on nodes that serve (onServingNodes), members its
+// database cluster members.
 func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core.Deployment, ins []core.Instance, members []core.DBMember) {
 	// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
 	idle := svc.Paused || (svc.Sleeping && kind == core.EnvProduction)
@@ -117,12 +119,14 @@ func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core
 		primary := slices.ContainsFunc(members, func(m core.DBMember) bool {
 			return m.Role == core.DBPrimary && healthy[m.Ordinal]
 		})
+		// While it is not known who the primary is, writes are fenced or held at the proxies.
+		pending := slices.ContainsFunc(members, func(m core.DBMember) bool { return m.PromotionPending })
 		// Redis may be reached through the agents' forwarders and then has no proxies.
 		kindOf := svc.Source.DatabaseKind
 		needsProxy := kindOf == "postgres" || kindOf == "mysql"
 		switch {
 		case idle:
-		case !primary || (needsProxy && !proxy):
+		case !primary || pending || (needsProxy && !proxy):
 			st.RuntimeStatus = "unhealthy"
 		case st.Instances < svc.ReplicasIn(kind):
 			st.RuntimeStatus = "degraded"
@@ -148,6 +152,20 @@ func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core
 			st.RuntimeStatus = "unhealthy"
 		}
 	}
+}
+
+// onServingNodes leaves out the instances of nodes that are gone, as the route tables do: their
+// rows stay healthy, because nobody is there to report otherwise.
+func onServingNodes(clock presence.Clock, nodes []core.Node, ins []core.Instance) []core.Instance {
+	gone := map[string]bool{}
+	for _, n := range nodes {
+		gone[n.ID] = !clock.Serving(n)
+	}
+	return slices.DeleteFunc(slices.Clone(ins), func(i core.Instance) bool { return gone[i.NodeID] })
+}
+
+func (s *server) presence() presence.Clock {
+	return presence.Clock{Now: s.now, Grace: s.d.NodeOfflineGrace}
 }
 
 type ingressOutage struct {
@@ -257,7 +275,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	ps.outages = s.ingressOutages(ctx)
+	ps.outages, ps.clock = s.ingressOutages(ctx), s.presence()
 	out := make([]serviceView, 0, len(svcs))
 	for _, svc := range svcs {
 		v := serviceView{Service: svc, D2: svc.Platform == core.PlatformD2, Environments: []envStatus{}}
@@ -293,6 +311,7 @@ type projectSummaries struct {
 	nodes    []core.Node
 	nodesSet bool
 	outages  map[svcEnv][]ingressOutage // server.ingressOutages; nil: none
+	clock    presence.Clock
 }
 
 func loadProjectSummaries(ctx context.Context, os store.OrgStore, sys store.SystemStore, projectID string) (*projectSummaries, error) {
@@ -366,7 +385,15 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 	if live := ps.live[k]; live != nil {
 		st.LiveID = live.ID
 		st.StaticFileCount, st.StaticBundleSize = live.StaticFileCount, live.StaticBundleSize
-		st.setRuntime(svc, e.Kind, live, ps.active[k], ps.members[k])
+		ins := ps.active[k]
+		if len(ins) > 0 {
+			nodes, err := ps.nodeList(ctx)
+			if err != nil {
+				return envStatus{}, err
+			}
+			ins = onServingNodes(ps.clock, nodes, ins)
+		}
+		st.setRuntime(svc, e.Kind, live, ins, ps.members[k])
 	}
 	for _, d := range ps.domains[k] {
 		if !d.Generated {
@@ -381,19 +408,20 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 	return st, nil
 }
 
-// hostname is serviceaddress.Hostname over the preloaded instances, with the node list read
-// at most once per listing.
-func (ps *projectSummaries) hostname(ctx context.Context, svc *core.Service, env *core.Environment) (string, error) {
-	return serviceaddress.Choose(svc, env, func() ([]core.Node, error) {
-		if !ps.nodesSet {
-			nodes, err := ps.sys.ListNodes(ctx)
-			if err != nil {
-				return nil, err
-			}
-			ps.nodes, ps.nodesSet = nodes, true
+func (ps *projectSummaries) nodeList(ctx context.Context) ([]core.Node, error) {
+	if !ps.nodesSet {
+		nodes, err := ps.sys.ListNodes(ctx)
+		if err != nil {
+			return nil, err
 		}
-		return ps.nodes, nil
-	}, func() ([]core.Instance, error) { return ps.active[svcEnv{svc.ID, env.ID}], nil })
+		ps.nodes, ps.nodesSet = nodes, true
+	}
+	return ps.nodes, nil
+}
+
+// hostname is serviceaddress.Hostname over the preloaded instances.
+func (ps *projectSummaries) hostname(ctx context.Context, svc *core.Service, env *core.Environment) (string, error) {
+	return serviceaddress.Choose(svc, env, func() ([]core.Node, error) { return ps.nodeList(ctx) }, func() ([]core.Instance, error) { return ps.active[svcEnv{svc.ID, env.ID}], nil })
 }
 
 func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Service, e *core.Environment) (envStatus, error) {
@@ -430,6 +458,13 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 			if members, err = os.DBMembers(ctx, svc.ID, e.ID); err != nil {
 				return st, err
 			}
+		}
+		if len(ins) > 0 {
+			nodes, err := s.d.Store.System().ListNodes(ctx)
+			if err != nil {
+				return st, err
+			}
+			ins = onServingNodes(s.presence(), nodes, ins)
 		}
 		st.setRuntime(svc, e.Kind, live, ins, members)
 	}

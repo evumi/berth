@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 )
@@ -31,6 +32,9 @@ const (
 	writeRouteCheck = time.Minute
 	// writeRouteVerify is how often it is also proven with connections through the proxy.
 	writeRouteVerify = 10 * time.Minute
+	// resumeLimit bounds a look for a pause left behind: with the check after it, the slot must be
+	// free again before a forced promotion stops waiting for it (promotionSlotWait).
+	resumeLimit = 15 * time.Second
 	// writeRouteNote is how many failures in a row put it on the service's timeline.
 	writeRouteNote = 3
 	// writeRouteParallel bounds the databases calibrated at once: one that hangs must not
@@ -230,8 +234,14 @@ func (o *Orchestrator) settleWriteRoute(ctx context.Context, k redisTarget) erro
 // going on, and target is the settled primary, which answers as one. An agent that cannot tell
 // whether the proxy is paused is told to resume it anyway, which changes nothing for one that runs.
 func (o *Orchestrator) resumeLeftPaused(ctx context.Context, k redisTarget, p core.Instance, target string, aliases []string) error {
+	ctx, cancel := context.WithTimeout(ctx, resumeLimit)
+	defer cancel()
 	var act core.ProxyActivity
-	res, err := o.memberControl(ctx, "postgres", &p, "proxy_activity", "", aliases)
+	// The answer looks at every server behind the proxy too: one that hangs must not use up the
+	// time for the resume.
+	ask, stop := context.WithTimeout(ctx, resumeLimit/2)
+	defer stop()
+	res, err := o.memberControl(ask, "postgres", &p, "proxy_activity", "", aliases)
 	if err == nil {
 		err = json.Unmarshal([]byte(res.GetPosition()), &act)
 	}
@@ -280,14 +290,12 @@ func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core
 		w = &writeRoute{service: k.svc.ID, env: k.env, node: p.NodeID, container: p.ContainerID, primary: target}
 		o.rr.write[p.ID] = w
 	}
-	full := w.failures > 0 || w.verified.IsZero() || started.Sub(w.verified) >= writeRouteVerify
+	// Whether it was left paused is asked until it is known once, not with every full check: the
+	// question runs clients in the proxy, which an older one's PgBouncer (PID 1) never reaps.
+	unknown := w.failures > 0 || w.verified.IsZero()
+	full := unknown || started.Sub(w.verified) >= writeRouteVerify
 	o.rr.mu.Unlock()
 
-	if full {
-		if err := o.resumeLeftPaused(ctx, k, p, target, aliases); err != nil {
-			o.log.Warn("write route pass: a proxy may be paused", "service", k.svc.ID, "environment", k.env, "proxy", p.ID, "err", err)
-		}
-	}
 	op, position := "proxy_route", ""
 	if !full {
 		position = "quick"
@@ -297,7 +305,16 @@ func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core
 		// start of the proxy, because each call runs clients in it.
 		op, position = "proxy_primary", ""
 	}
-	res, err := o.memberControlAt(ctx, "postgres", &p, op, target, position, aliases)
+	var res *agentpb.DatabaseControlResult
+	var err error
+	if unknown {
+		if err = o.resumeLeftPaused(ctx, k, p, target, aliases); err != nil {
+			err = fmt.Errorf("it may still be paused: %w", err)
+		}
+	}
+	if err == nil {
+		res, err = o.memberControlAt(ctx, "postgres", &p, op, target, position, aliases)
+	}
 	if err != nil && ctx.Err() != nil {
 		o.rr.mu.Lock()
 		if o.rr.write[p.ID] == w {
@@ -330,7 +347,7 @@ func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core
 	switch {
 	case err != nil:
 		if note {
-			o.serviceEvent(ctx, k.os.OrgID(), k.svc.ID, k.env, fmt.Sprintf("The database proxy on node %s does not reach the primary %s for writes. Berth keeps trying.", p.NodeID, target))
+			o.serviceEvent(ctx, k.os.OrgID(), k.svc.ID, k.env, fmt.Sprintf("The database proxy on node %s does not reach the primary %s for writes, or may still be paused. Berth keeps trying.", p.NodeID, target))
 		}
 		return fmt.Errorf("proxy %s to %s (failure %d): %w", p.ID, target, failures, err)
 	case res.GetPosition() == "changed":

@@ -105,7 +105,7 @@ func describeOpen(acts []core.ProxyActivity) string {
 		parts = append(parts, fmt.Sprintf("database %q has %d open for up to %s (%s)", t.Database, t.Count, time.Duration(t.OldestSeconds)*time.Second, t.Phase))
 	}
 	if hidden > 0 {
-		parts = append(parts, fmt.Sprintf("the database user may not see how long %d more are open", hidden))
+		parts = append(parts, fmt.Sprintf("the server does not tell how long %d more are open (the database user lacks the right to see it, or track_activities is off)", hidden))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -113,9 +113,12 @@ func describeOpen(acts []core.ProxyActivity) string {
 // proxyActivities asks every proxy what a PAUSE would wait for. A proxy that is paused already
 // was left so by an operation that could not finish: its clients are waiting now, and whatever
 // this check decides must not leave them there, so it is released first. The recorded primary is
-// certain here (recoverPrimary settled any pending promotion).
+// certain here (recoverPrimary settled any pending promotion). A proxy that fails does not keep the
+// others from being asked, and released. unsupported collects the agents too old to tell; nil: they
+// were named before.
 func (c *cluster) proxyActivities(ctx context.Context, unsupported map[string]bool) ([]core.ProxyActivity, error) {
 	var acts []core.ProxyActivity
+	var errs []error
 	for _, p := range c.proxyList() {
 		if unsupported[p.ID] {
 			continue
@@ -123,23 +126,33 @@ func (c *cluster) proxyActivities(ctx context.Context, unsupported map[string]bo
 		res, err := c.control(ctx, p, "proxy_activity", "", "")
 		if err != nil {
 			if strings.Contains(err.Error(), "does not support proxy_activity") {
+				if unsupported == nil {
+					continue
+				}
 				unsupported[p.ID] = true
 				c.r.event(ctx, "", fmt.Sprintf("Warning: the agent on node %s is too old to look for open transactions before the database proxy pauses, so one that stays open can make all queries wait for up to 40 s. Update the agent.", nodeName(c.nodes[p.NodeID])))
 				continue
 			}
-			return nil, fmt.Errorf("the open transactions behind database proxy %s could not be checked: %w", p.ID, err)
+			errs = append(errs, fmt.Errorf("the open transactions behind database proxy %s could not be checked: %w", p.ID, err))
+			continue
 		}
 		var act core.ProxyActivity
 		if err := json.Unmarshal([]byte(res.GetPosition()), &act); err != nil {
-			return nil, fmt.Errorf("the open transactions behind database proxy %s could not be checked: unexpected answer", p.ID)
+			errs = append(errs, fmt.Errorf("the open transactions behind database proxy %s could not be checked: unexpected answer", p.ID))
+			continue
 		}
 		if act.Paused {
 			if err := c.resumeProxy(context.WithoutCancel(ctx), p); err != nil {
-				return nil, stillPaused(p, err)
+				c.mayBePaused(p)
+				errs = append(errs, stillPaused(p, err))
+				continue
 			}
 			c.r.event(ctx, "", fmt.Sprintf("Database proxy %s was still paused by an earlier operation; it was resumed.", p.ID))
 		}
 		acts = append(acts, act)
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	return acts, nil
 }
@@ -232,7 +245,7 @@ func (pgEngine) hold(ctx context.Context, c *cluster) error {
 
 // explainPause says what a PAUSE that failed was waiting for, once the queries run again.
 func (c *cluster) explainPause(ctx context.Context, err error) error {
-	acts, aerr := c.proxyActivities(ctx, map[string]bool{})
+	acts, aerr := c.proxyActivities(ctx, nil)
 	if aerr != nil || !hasOlder(acts, int64(holdBudget/time.Second)) {
 		return err
 	}
@@ -248,11 +261,17 @@ func (c *cluster) abandonHold(ctx context.Context, tried []*core.Instance) error
 			return errors.New("promotion outcome is unknown; proxies remain paused")
 		}
 	}
-	var errs []error
-	for _, p := range tried {
-		if err := c.resumeProxy(ctx, p); err != nil {
-			errs = append(errs, stillPaused(p, err))
-			c.r.o.mayBePaused(p.ID)
+	// All at once: the clients of the others must not wait for a proxy whose node is gone.
+	errs := make([]error, len(tried))
+	var wg sync.WaitGroup
+	for i, p := range tried {
+		wg.Go(func() { errs[i] = c.resumeProxy(ctx, p) })
+	}
+	wg.Wait()
+	for i, p := range tried {
+		if err := errs[i]; err != nil {
+			errs[i] = stillPaused(p, err)
+			c.mayBePaused(p)
 			c.r.event(ctx, "", fmt.Sprintf("Error: database proxy %s on node %s could not be resumed and may still be paused: queries through it wait. Berth keeps trying, and resumes it once the node answers.", p.ID, nodeName(c.nodes[p.NodeID])))
 		}
 	}

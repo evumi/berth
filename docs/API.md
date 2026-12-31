@@ -431,17 +431,20 @@ environments receive a code during migration; API identifiers remain unchanged.
 
 `instances` counts healthy live-deployment instances eligible for traffic. For services with
 an application port, `runtime_status` is `unhealthy` when none are available, or `degraded`
-when fewer than the configured replicas are available. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
+when fewer than the configured replicas are available. An instance on a node that is gone
+(disconnected for longer than the offline grace, or taken offline) is not counted. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
 remains the historical latest deployment outcome; it must not be used as current readiness.
 
 `last_failure` is `{deployment_id, at, reason?}`, present only when that latest deployment
 `failed`: `at` is when it finished (else was created), `reason` its `error`, cut after 500
 characters. It does not say the service is down: with `live_deployment_id` and no
-`runtime_status`, the earlier version is still serving.
+`runtime_status`, the earlier version is still serving. Scaling the service afterwards makes the
+live deployment stand for the service again, and `last_failure` goes away.
 
 For a clustered database (PostgreSQL, MySQL, Redis, MongoDB), `instances` counts healthy
 members, of whichever deployment, and no proxies. `runtime_status` is `unhealthy` when the
-primary has no healthy instance, or (PostgreSQL, MySQL) no proxy is healthy, and `degraded`
+primary has no healthy instance, while the outcome of a promotion is not known (writes are held
+until it is), or (PostgreSQL, MySQL) no proxy is healthy, and `degraded`
 when fewer members than the configured replicas are healthy.
 
 `ingress_outages` lists the ingress nodes that right now have no usable backend for one of the

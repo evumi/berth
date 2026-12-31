@@ -253,7 +253,7 @@ function ServiceLayout() {
       )}
       {gate.frozen && !onDeploymentDetail && <FrozenBanner frozen={gate.frozen} />}
       {!onDeploymentDetail && <IngressOutageNotice outages={st?.ingress_outages} />}
-      {showReleaseFailure && <ReleaseFailureNotice org={org} service={svc.id} env={st} envSearch={envSearch} isStatic={isStatic} />}
+      {showReleaseFailure && <ReleaseFailureNotice org={org} service={svc.id} env={st} envSearch={envSearch} isStatic={isStatic} sleeping={env.kind === 'production' && !!svc.sleeping} />}
       <ConfirmDialog
         open={overrideOpen}
         onOpenChange={setOverrideOpen}

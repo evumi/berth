@@ -418,7 +418,7 @@ export const zh = {
     healthy: '新版本能正常响应了',
     switching: '正在把流量切到新版本',
     live: '新版本已经在服务用户',
-    failed: '没成功，旧版本还在正常服务',
+    failed: '部署没有成功',
     rolled_back: '已经退回到之前的版本',
     superseded: '被更新的部署替换了',
     cancelled: '被手动取消了',

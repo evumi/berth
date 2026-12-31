@@ -140,7 +140,7 @@ function OverviewTab() {
               org={org}
               dep={current}
               isCurrentLive={current.id === liveId}
-              oldServes={servingAfterFailedDeploy(summary && serviceStatusFor(summary, env.id), isStatic)}
+              oldServes={servingAfterFailedDeploy(summary && serviceStatusFor(summary, env.id), isStatic) && !hasDatabaseMembers(svc)}
               canWrite={canOperateEnv(env.kind)}
               skipBuild={svc.source.type !== 'git' || (isStatic && !svc.source.repo_url)}
             />

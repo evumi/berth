@@ -89,12 +89,54 @@ func TestLeftPausedProxyIsResumed(t *testing.T) {
 		if got := strings.Count(w.timeline(), "still paused by maintenance"); got != map[bool]int{false: 1, true: 0}[old] {
 			t.Errorf("%d notes on the timeline (agent without proxy_activity: %v)", got, old)
 		}
+		// Nor with the periodic check in full: each call leaves zombies in an older proxy.
 		w.agents.reset()
-		w.advance(2 * time.Minute)
-		w.o.readRoutePass(ctx)
-		if n := len(w.sent("proxy_resume")) + len(w.sent("proxy_activity")); n != 0 {
+		for range 3 {
+			w.advance(writeRouteVerify)
+			w.o.readRoutePass(ctx)
+		}
+		if n := len(w.sent("proxy_resume")) + len(w.sent("proxy_activity")) + len(w.sent("proxy_primary")); n != 0 {
 			t.Errorf("%d operations on a proxy that is known to run", n)
 		}
+		if len(w.sent("proxy_route")) < 3 {
+			t.Error("the periodic check in full did not run")
+		}
+	}
+}
+
+// A resume that fails is tried again within the retry delay, also where the route check that
+// follows succeeds on a paused proxy (an agent that opens no connection for it).
+func TestFailedBackgroundResumeIsTriedAgain(t *testing.T) {
+	w := newWriteEnv(t, 1)
+	paused := pausable(w, false)
+	p := w.proxies()[0]
+	inner, fails := w.agents.hook, 1
+	w.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		q := m.GetDatabaseControl()
+		var fail bool
+		w.set(func() {
+			if fail = q.GetOp() == "proxy_resume" && fails > 0; fail {
+				fails--
+			}
+		})
+		switch {
+		case fail:
+			return nil, errors.New("timed out"), true
+		case q.GetOp() == "proxy_route":
+			return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Ready: true}}}, nil, true
+		}
+		return inner(node, m)
+	})
+	w.set(func() { paused[p.ContainerID] = true })
+	isPaused := func() (is bool) { w.set(func() { is = paused[p.ContainerID] }); return is }
+	w.o.readRoutePass(t.Context())
+	if !isPaused() {
+		t.Fatal("this test needs a resume that fails")
+	}
+	w.advance(time.Minute)
+	w.o.readRoutePass(t.Context())
+	if isPaused() {
+		t.Error("a failed resume was taken for done")
 	}
 }
 

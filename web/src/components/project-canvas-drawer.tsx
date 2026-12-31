@@ -453,7 +453,7 @@ export function ProjectCanvasDrawer({
         </div>
 
         {svc && !svc.paused && (
-          <ReleaseFailureNotice org={org} service={svc.id} env={node.envStatus} envSearch={envSearch} isStatic={isStatic} />
+          <ReleaseFailureNotice org={org} service={svc.id} env={node.envStatus} envSearch={envSearch} isStatic={isStatic} sleeping={node.envStatus?.kind === 'production' && !!svc.sleeping} />
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">

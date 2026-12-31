@@ -4317,7 +4317,7 @@ only a new or changed member count is checked, so an existing two-member cluster
     makes the `PAUSE` time out. So a planned pause gets 12 s (`position` of `proxy_pause`; an agent
     that predates it takes 40 s), and all proxies pause at the same time, so their waits do not add
     up. Then every proxy, including those that hold, is pointed at the unchanged primary and
-    resumed, each up to three times, and the deployment fails naming the databases whose
+    resumed, all at the same time, each up to three times, and the deployment fails naming the databases whose
     transactions were in the way. A proxy that could not be resumed is named in
     the deployment's error and events; the write route pass keeps trying to resume it ("Write
     route" below), and so does the next deployment before it checks anything. A proxy whose primary could not be written, or with a promotion pending, is never
@@ -4475,9 +4475,12 @@ asks PgBouncer which member the application database and `postgres` are routed t
 and opens a connection to each through the proxy, of which at least one must reach a writable server
 (a dropped database, or an application pool so full that the probe waits, is no fault of the route). Only a wrong
 file or a wrong loaded route is written and reloaded, then all of it is verified again and recorded in
-`berth-primary.applied`. Before a full check the pass asks the proxy whether it is paused
-(`proxy_activity`): a deployment that pauses a proxy holds the slot, so a pause found here was left by
-one that did not finish (the panel stopped, the node was away). The proxy is pointed at the primary and
+`berth-primary.applied`. Before the first check of a proxy, and after a failed one, the pass asks it
+whether it is paused (`proxy_activity`): a deployment that pauses a proxy holds the slot, so a pause
+found here was left by one that did not finish (the panel stopped, the node was away). A panel start, a
+returning node, a new container and a resume that failed all make the next check a first one. It is not
+asked every 10 minutes: the question runs clients in the proxy. It has 15 s in all, because a forced
+promotion waits for the slot. The proxy is pointed at the primary and
 resumed, and the timeline says so. The retry of an interrupted deployment does the same while it waits
 for a node, because it holds the slot. The minute check (`position` "quick") reads the two files and runs no
 client while they match; the full one runs every 10 minutes, except under a PgBouncer PID 1, which

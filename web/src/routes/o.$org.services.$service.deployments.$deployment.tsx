@@ -17,6 +17,7 @@ import { cn, fmtBytes, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { can, canCancelDeployment, canDeployEnv, shouldQueryReleasePolicy, useEffectiveProjectRole, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
+import { hasDatabaseMembers } from '@/lib/database-cluster'
 import { servingAfterFailedDeploy } from '@/lib/release-state'
 import { CopyButton, DeployStatusBadge, ErrorState, Segmented } from '@/components/common'
 import { envLabel } from '@/components/preview'
@@ -344,7 +345,7 @@ function Detail({ back }: { back: React.ReactNode }) {
               ) : t.registryHelp.pullFailedOwner}
             </span>
           )}
-          {servingAfterFailedDeploy(st, svc.kind === 'static') && <span className="mt-1 block">{t.deployments.oldStillServing}</span>}
+          {servingAfterFailedDeploy(st, svc.kind === 'static') && !hasDatabaseMembers(svc) && <span className="mt-1 block">{t.deployments.oldStillServing}</span>}
         </Callout>
       )}
 

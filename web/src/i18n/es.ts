@@ -421,7 +421,7 @@ export const es: Messages = {
     healthy: 'La nueva versión responde correctamente',
     switching: 'Dirigiendo el tráfico a la nueva versión',
     live: 'La nueva versión está atendiendo a los usuarios',
-    failed: 'No tuvo éxito; la versión anterior sigue activa',
+    failed: 'El despliegue no se completó',
     rolled_back: 'Se volvió a la versión anterior',
     superseded: 'Reemplazado por un despliegue más reciente',
     cancelled: 'Cancelado manualmente',

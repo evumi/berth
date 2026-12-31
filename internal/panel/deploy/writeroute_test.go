@@ -448,8 +448,8 @@ func TestRepointReturnedReadsTheRecordAgain(t *testing.T) {
 }
 
 func TestProxyRouteWaitFitsAPromotion(t *testing.T) {
-	if d := databaseControlTimeout("proxy_route"); d+promotionStatusTimeout >= promotionSlotWait {
-		t.Fatalf("a route check may hold the slot for %s, a promotion waits %s", d+promotionStatusTimeout, promotionSlotWait)
+	if d := databaseControlTimeout("proxy_route") + resumeLimit + promotionStatusTimeout; d >= promotionSlotWait {
+		t.Fatalf("a route check may hold the slot for %s, a promotion waits %s", d, promotionSlotWait)
 	}
 }
 

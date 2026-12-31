@@ -5,7 +5,8 @@ import { ChevronDown, Clock, FileUp, FolderKanban, FolderPlus, GitPullRequest, S
 import { api } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type { Project, ServiceWithStatus } from '@/lib/types'
-import { envStatusKey, type StatusKey } from '@/lib/release'
+import { envStatusKey } from '@/lib/release'
+import { servingAfterFailedDeploy } from '@/lib/release-state'
 import { useLang, useT, errorText, relTime } from '@/i18n'
 import { formatDemoRemaining, useDemoNow, useDemoText } from '@/i18n/demo'
 import { useTransferText } from '@/i18n/transfer'
@@ -130,7 +131,8 @@ function ProjectsPage() {
 }
 
 // Worst first: what the card's dot shows for the project as a whole.
-const rank: Record<ReturnType<typeof statusTone>, number> = { danger: 4, warn: 3, progress: 2, ok: 1, neutral: 0 }
+type Tone = ReturnType<typeof statusTone>
+const rank: Record<Tone, number> = { danger: 4, warn: 3, progress: 2, ok: 1, neutral: 0 }
 
 function mainService(items: ServiceWithStatus[]): ServiceWithStatus | undefined {
   return items.find((s) => s.source.type !== 'database' && s.public) ?? items.find((s) => s.source.type !== 'database') ?? items[0]
@@ -150,8 +152,12 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
   const previews = visibleEnvs(envs.data?.items ?? []).filter((e) => e.kind === 'preview').length
   const items = services.data?.items ?? []
   const st = items.map((s) => (prod ? serviceStatusFor(s, prod.id) : undefined))
-  const statuses = st.map(envStatusKey)
-  const worst = statuses.reduce<StatusKey | 'none'>((w, s) => (rank[statusTone(s)] > rank[statusTone(w)] ? s : w), 'none')
+  const statuses = st.map((x, i): { tone: Tone; label: string } => {
+    if (x?.runtime_status) return { tone: x.runtime_status === 'unhealthy' ? 'danger' : 'warn', label: t.runtimeStatus[x.runtime_status] }
+    if (servingAfterFailedDeploy(x, items[i]?.kind === 'static')) return { tone: 'warn', label: t.releaseFailure.serving }
+    return { tone: statusTone(envStatusKey(x)), label: t.status[envStatusKey(x)] }
+  })
+  const worst = statuses.reduce((w, s) => (rank[s.tone] > rank[w.tone] ? s : w), { tone: 'neutral', label: t.status.none })
   const last = st.map((x) => x?.updated_at).filter((x): x is string => !!x && !!statuses.length).sort().at(-1)
   const main = mainService(items)
   const domain = st.find((x) => x?.live_deployment_id && x.url)?.url
@@ -187,7 +193,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
           <span className="min-w-0 truncate text-warning-fg" title={t.projects.statusRetry}>{t.projects.loadFailed}</span>
         ) : (
           <>
-            {items.length > 0 && <span className="inline-flex items-center gap-2 text-body"><Dot tone={statusTone(worst)} pulse={statusTone(worst) === 'progress'} />{t.status[worst]}</span>}
+            {items.length > 0 && <span className="inline-flex items-center gap-2 text-body"><Dot tone={worst.tone} pulse={worst.tone === 'progress'} />{worst.label}</span>}
             {failed ? (
               // Stale data stays visible; the failure takes the timestamp's single line so the card never grows.
               <span className="min-w-0 truncate text-warning-fg" title={t.projects.statusStale}>{t.projects.refreshFailed}</span>

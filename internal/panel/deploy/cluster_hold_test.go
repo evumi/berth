@@ -94,6 +94,30 @@ func (w *holdWorld) untouched(before map[int][]core.Instance) {
 	}
 }
 
+// wantPerProxy fails the test unless n proxies got ops, each in this order; the proxies are handled
+// at the same time, so the order between them is open.
+func (w *holdWorld) wantPerProxy(n int, ops ...string) {
+	w.t.Helper()
+	got := map[string][]string{}
+	for _, s := range w.agents.cmds("dbcontrol") {
+		q := s.msg.GetDatabaseControl()
+		switch q.GetOp() {
+		case "proxy_pause", "proxy_resume":
+			got[q.GetContainerId()] = append(got[q.GetContainerId()], q.GetOp())
+		case "proxy_primary":
+			got[q.GetContainerId()] = append(got[q.GetContainerId()], q.GetOp()+">"+q.GetTarget())
+		}
+	}
+	for id, list := range got {
+		if !slices.Equal(list, ops) {
+			w.t.Errorf("proxy %s got %v, want %v", id, list, ops)
+		}
+	}
+	if len(got) != n {
+		w.t.Errorf("%d proxies got commands, want %d", len(got), n)
+	}
+}
+
 // A transaction somebody keeps open (a lease, with a heartbeat or not) refuses the restart before
 // any proxy pauses, however often it is retried.
 func TestHoldRefusedByOpenTransaction(t *testing.T) {
@@ -244,11 +268,68 @@ func TestHoldTimesOutAfterThePreflight(t *testing.T) {
 			t.Fatalf("PAUSE limit %q", q.GetPosition())
 		}
 	}
-	want := []string{"proxy_pause", "proxy_pause", "proxy_pause", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume"}
-	if got := w.controls(); !slices.Equal(got, want) {
-		t.Fatalf("controls %v\nwant %v", got, want)
-	}
+	w.wantPerProxy(3, "proxy_pause", "proxy_primary>pg--m0", "proxy_resume")
 	w.untouched(before)
+}
+
+// After a hold that failed, a proxy whose node hangs does not keep the others waiting for their
+// own resume.
+func TestAbandonedHoldResumesAtOnce(t *testing.T) {
+	w := newHoldWorld(t, 3)
+	hung := w.live("svc_pg")[databases.ProxyMember][0].ContainerID
+	others := make(chan struct{}, 2)
+	var once sync.Once
+	inner := w.agents.hook
+	w.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		q := m.GetDatabaseControl()
+		switch {
+		case q.GetContainerId() == hung && q.GetOp() == "proxy_pause":
+			return nil, errors.New("node away"), true
+		case q.GetContainerId() == hung && q.GetOp() == "proxy_primary":
+			once.Do(func() {
+				for range 2 {
+					select {
+					case <-others:
+					case <-time.After(5 * time.Second):
+						t.Error("the other proxies wait for the one that hangs")
+					}
+				}
+			})
+			return nil, errors.New("node away"), true
+		case q.GetOp() == "proxy_resume":
+			select {
+			case others <- struct{}{}:
+			default:
+			}
+		}
+		return inner(node, m)
+	})
+	w.wait(w.queue("svc_pg", nil).ID, core.DeployFailed)
+}
+
+// A proxy that cannot be asked does not keep the check from releasing the next one.
+func TestCheckReleasesBehindAFailingProxy(t *testing.T) {
+	w := newHoldWorld(t, 2)
+	proxies := w.live("svc_pg")[databases.ProxyMember]
+	resumed := map[string]bool{}
+	w.fail = func(op, container string) error {
+		if op == "proxy_resume" {
+			resumed[container] = true
+		}
+		return nil
+	}
+	w.act = func(_ int, _ time.Duration, container string) (core.ProxyActivity, error) {
+		if container == proxies[0].ContainerID {
+			return core.ProxyActivity{}, errors.New("timed out")
+		}
+		return core.ProxyActivity{Paused: !resumed[container]}, nil
+	}
+	w.wait(w.queue("svc_pg", nil).ID, core.DeployFailed)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !resumed[proxies[1].ContainerID] {
+		t.Error("the second proxy stays paused")
+	}
 }
 
 // A proxy that cannot be resumed is reported in the error and the events, the others are resumed,
@@ -356,12 +437,10 @@ func TestHoldInterrupted(t *testing.T) {
 			if err := c.eng.hold(context.WithoutCancel(wait), c); !errors.Is(err, stopped) {
 				t.Fatalf("hold = %v", err)
 			}
-			want := []string(nil)
 			if during == "proxy_pause" {
-				want = []string{"proxy_pause", "proxy_pause", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume"}
-			}
-			if got := w.controls(); !slices.Equal(got, want) {
-				t.Fatalf("controls %v, want %v", got, want)
+				w.wantPerProxy(2, "proxy_pause", "proxy_primary>pg--m0", "proxy_resume")
+			} else if got := w.controls(); len(got) != 0 {
+				t.Fatalf("controls %v, want none", got)
 			}
 		})
 	}

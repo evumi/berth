@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
+import { isDown } from '@/lib/release-state'
 import type { ServiceEnvStatus } from '@/lib/types'
 import { Button } from './ui/button'
 import { Callout } from './ui/feedback'
@@ -8,18 +9,20 @@ import { Callout } from './ui/feedback'
  * Why and when the last deployment failed. A warning while something still serves; danger when
  * the service is down.
  */
-export function ReleaseFailureNotice({ org, service, env, envSearch, isStatic }: {
+export function ReleaseFailureNotice({ org, service, env, envSearch, isStatic, sleeping }: {
   org: string
   service: string
   env: ServiceEnvStatus | undefined
   envSearch: { env?: string }
   isStatic: boolean
+  /** Scaled to zero: it runs nothing on purpose. */
+  sleeping?: boolean
 }) {
   const t = useT()
   const lang = useLang()
   const failure = env?.last_failure
   if (!failure) return null
-  const down = env.runtime_status === 'unhealthy' || !env.live_deployment_id || (!isStatic && !env.runtime_status && env.instances === 0)
+  const down = isDown(env, isStatic, !!sleeping)
   return (
     <Callout
       tone={down ? 'danger' : 'warn'}
