@@ -147,6 +147,10 @@ func (p *ingressSetup) recreateTraefikTrustLocked(ctx context.Context, trusted [
 	if slices.Equal(newCmd, c.Config.Cmd) {
 		return nil // already applied (e.g. install.sh was re-run with the same file)
 	}
+	held, err := p.stoppedByOperator(ctx, c)
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
+	}
 	cfgCopy := *c.Config
 	cfgCopy.Cmd = newCmd
 	if _, err := p.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
@@ -156,10 +160,7 @@ func (p *ingressSetup) recreateTraefikTrustLocked(ctx context.Context, trusted [
 	if err != nil {
 		return fmt.Errorf("recreate %s: %w", ingressContainer, err)
 	}
-	if _, err := p.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		return fmt.Errorf("start recreated %s: %w", ingressContainer, err)
-	}
-	return nil
+	return p.startReplacement(ctx, held, created.ID)
 }
 
 // sameImage reports whether a container's image reference is the pinned one. The engines
@@ -353,6 +354,10 @@ func (p *ingressSetup) recreateTraefikTracingLocked(ctx context.Context, otlpEnd
 	if slices.Equal(newCmd, c.Config.Cmd) {
 		return nil
 	}
+	held, err := p.stoppedByOperator(ctx, c)
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
+	}
 	cfgCopy := *c.Config
 	cfgCopy.Cmd = newCmd
 	if _, err := p.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
@@ -362,8 +367,5 @@ func (p *ingressSetup) recreateTraefikTracingLocked(ctx context.Context, otlpEnd
 	if err != nil {
 		return fmt.Errorf("recreate %s: %w", ingressContainer, err)
 	}
-	if _, err := p.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		return fmt.Errorf("start recreated %s: %w", ingressContainer, err)
-	}
-	return nil
+	return p.startReplacement(ctx, held, created.ID)
 }

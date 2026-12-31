@@ -207,7 +207,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		r.failures, r.holding = 0, false
 		r.exhausted = false
 		r.spentReason = ""
-		r.attempts = nil
+		r.attempts, r.engine = nil, nil
 		r.reasonKind = reasonNone
 		o.recoverMu.Unlock()
 		o.setHealthReason(ctx, os, i, "") // passing again: the console shows it healthy
@@ -283,7 +283,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if stopped || !due || outcome == "restarting" || ctx.Err() != nil {
 		return
 	}
-	n, ok, report := o.reserveAttempt(i.ID, false)
+	n, ok, report := o.reserveAttempt(i.ID, causeCrash)
 	if !ok {
 		if report {
 			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is still unhealthy: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.", i.ID, n, o.cfg.RecoverWindow))
@@ -315,6 +315,9 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed to recover health; Berth restarted it (attempt %d of %d). Waiting for healthy probes before restoring traffic.%s", i.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(result.GetRecoverContainer())))
 	} else {
 		o.refundAttempt(i.ID)
+		if result.GetRecoverContainer().GetOutcome() == "stopped_outside" {
+			o.noteStoppedOutside(ctx, *i, i.ContainerID)
+		}
 	}
 }
 
@@ -338,7 +341,7 @@ func (o *Orchestrator) UnhealthyInstances() map[string]time.Time {
 func runtimeFailureReason(outcome string, stopped, last bool) string {
 	switch {
 	case stopped:
-		return "Stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it."
+		return stoppedOutsideReason
 	case outcome == "exited":
 		return "The container is not running."
 	case outcome == "restarting":

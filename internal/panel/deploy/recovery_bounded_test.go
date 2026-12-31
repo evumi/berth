@@ -183,6 +183,11 @@ func TestRecoveryGates(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"paused", nil, func(t *testing.T, e *tenv, _ *core.Deployment, inst core.Instance) {
+			if err := e.st.Org(e.org).SetServicePaused(ctx, inst.ServiceID, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"environment sleeping", nil, func(t *testing.T, e *tenv, _ *core.Deployment, _ core.Instance) {
 			if err := e.st.Org(e.org).UpdateEnvironmentStatus(ctx, e.env, core.EnvActive, core.EnvSleeping, "", time.Time{}); err != nil {
 				t.Fatal(err)
@@ -215,6 +220,13 @@ func TestRecoveryGates(t *testing.T) {
 			tt.prep(t, e, d, inst)
 			// The event itself saw a healthy instance: the gate is the re-read at fire time.
 			e.o.scheduleRecovery(inst, "node1", inst.ContainerID, 0)
+			waitRecovers(t, e, ra, 0)
+			if tt.name == "newer deployment queued" {
+				return // tried again until that deployment ended: TestEngineRestartDuringADeployment
+			}
+			// Neither does a restart of the container engine bring it back.
+			missed(e, "node1", inst, 137)
+			e.o.scheduleRecoveryOf(inst, "node1", inst.ContainerID, 0, causeEngine)
 			waitRecovers(t, e, ra, 0)
 		})
 	}

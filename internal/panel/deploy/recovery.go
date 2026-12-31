@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,8 +40,9 @@ type recovery struct {
 	cancel         context.CancelFunc // pending attempt; nil when none is scheduled
 	gen            int                // tells a cancelled attempt from the current one
 	attempts       []time.Time
-	stopped        bool // `docker stop` outside Berth: honoured, never undone
-	exhausted      bool // the budget ran out; reported once
+	engine         []time.Time // starts after the engine came back; not counted as attempts
+	stopped        bool        // `docker stop` outside Berth: honoured, never undone
+	exhausted      bool        // the budget ran out; reported once
 	unhealthySince time.Time
 	nextRestart    time.Time
 	weight         int
@@ -56,13 +58,13 @@ type recovery struct {
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
 // instance must not be recovered any more. Only the instance's own node and container count.
 func (o *Orchestrator) scheduleRecovery(inst core.Instance, nodeID, containerID string, delay time.Duration) {
-	o.scheduleRecoveryOf(inst, nodeID, containerID, delay, false)
+	o.scheduleRecoveryOf(inst, nodeID, containerID, delay, causeCrash)
 }
 
 // scheduleCleanRestart arms the restart of a clean exit (cleanRestart) after cleanExitDelay; the
 // attempt does not count against the budget.
 func (o *Orchestrator) scheduleCleanRestart(inst core.Instance, nodeID, containerID string) {
-	o.scheduleRecoveryOf(inst, nodeID, containerID, cleanExitDelay, true)
+	o.scheduleRecoveryOf(inst, nodeID, containerID, cleanExitDelay, causeCleanExit)
 }
 
 // scheduleNetworkRepair arms the recovery of a running container that lost its environment
@@ -161,7 +163,7 @@ func networkRepairedNote(r *agentpb.RecoverContainerResult) string {
 	return " Its environment network was missing and was reconnected (a fault in Docker 29.0 to 29.9 after a failed start; Docker 29.10 fixes it)."
 }
 
-func (o *Orchestrator) scheduleRecoveryOf(inst core.Instance, nodeID, containerID string, delay time.Duration, free bool) {
+func (o *Orchestrator) scheduleRecoveryOf(inst core.Instance, nodeID, containerID string, delay time.Duration, cause recoveryCause) {
 	if o.cfg.RecoverGrace < 0 || inst.NodeID != nodeID || containerID == "" ||
 		(inst.ContainerID != "" && inst.ContainerID != containerID) {
 		return
@@ -191,7 +193,7 @@ func (o *Orchestrator) scheduleRecoveryOf(inst core.Instance, nodeID, containerI
 		if !o.takeRecovery(inst.ID, gen) {
 			return
 		}
-		o.attemptRecovery(ctx, inst, containerID, free)
+		o.attemptRecovery(ctx, inst, containerID, cause)
 	})
 }
 
@@ -275,7 +277,7 @@ func (o *Orchestrator) pruneRecoveries(live []core.Instance) {
 
 // reserveAttempt counts one attempt against the budget. It returns false, and whether the
 // caller should report that recovery stopped, when the budget is spent.
-func (o *Orchestrator) reserveAttempt(instID string, free bool) (n int, ok, report bool) {
+func (o *Orchestrator) reserveAttempt(instID string, cause recoveryCause) (n int, ok, report bool) {
 	now := o.cfg.Now()
 	o.recoverMu.Lock()
 	defer o.recoverMu.Unlock()
@@ -283,8 +285,17 @@ func (o *Orchestrator) reserveAttempt(instID string, free bool) (n int, ok, repo
 	if r == nil || r.stopped || r.exhausted {
 		return 0, false, false
 	}
-	if free {
-		return 0, true, false // a clean restart (n 0): not counted
+	switch cause {
+	case causeCleanExit:
+		return 0, true, false // not counted (n 0)
+	case causeEngine:
+		// Not counted either, up to a limit of its own: a container whose start brings the
+		// engine down must not do so for ever.
+		r.engine = slices.DeleteFunc(r.engine, func(at time.Time) bool { return now.Sub(at) >= o.cfg.RecoverWindow })
+		if len(r.engine) < o.cfg.RecoverMaxAttempts {
+			r.engine = append(r.engine, now)
+			return 0, true, false
+		}
 	}
 	kept := r.attempts[:0]
 	for _, at := range r.attempts {
@@ -419,7 +430,7 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 }
 
 // attemptRecovery runs one attempt and, when the start itself failed, arms the next one.
-func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, containerID string, free bool) {
+func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, containerID string, cause recoveryCause) {
 	ctx, release, own := o.claimRecovery(ctx, ev)
 	if release == nil {
 		// A reboot exits every instance of a service at once (a database and its proxy): wait for
@@ -427,10 +438,12 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 		if done := o.recoveryInFlight(ev); done != nil {
 			select {
 			case <-done:
-				o.scheduleRecoveryOf(ev, ev.NodeID, containerID, 0, free)
+				o.scheduleRecoveryOf(ev, ev.NodeID, containerID, 0, cause)
 			case <-ctx.Done():
 			}
+			return
 		}
+		o.retryAfterDeployment(ctx, ev, containerID, cause)
 		return
 	}
 	defer release()
@@ -439,10 +452,12 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 	inst, why := o.recoverableRun(rctx, ev, containerID, own)
 	if inst == nil {
 		o.log.Debug("container recovery skipped", "instance", ev.ID, "reason", why)
+		release()
+		o.retryAfterDeployment(ctx, ev, containerID, cause)
 		return
 	}
 	os := o.store.Org(inst.OrgID)
-	n, ok, report := o.reserveAttempt(inst.ID, free)
+	n, ok, report := o.reserveAttempt(inst.ID, cause)
 	if !ok {
 		if report {
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
@@ -484,6 +499,9 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 		attempt := fmt.Sprintf("attempt %d of %d", n, o.cfg.RecoverMaxAttempts)
 		if n == 0 {
 			attempt = "restart after a clean exit"
+			if cause == causeEngine {
+				attempt = "restart after the container engine came back"
+			}
 		}
 		msg := "Instance %s exited and the container engine did not restart it. Berth could not start it again (%s): %s"
 		if lost {
@@ -506,6 +524,10 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
 				"Instance %s was running without a network; Berth restarted it (attempt %d of %d).%s",
 				inst.ID, n, o.cfg.RecoverMaxAttempts, networkRepairedNote(r)))
+		} else if n == 0 && cause == causeEngine {
+			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+				"Instance %s was found stopped after the container engine on its node came back; Berth started it again. This does not count against the restart limit.%s",
+				inst.ID, networkRepairedNote(r)))
 		} else if n == 0 {
 			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
 				"Instance %s exited with code 0 after running for at least %s; Berth started it again. A running service that exits cleanly is restarted like Compose's restart: unless-stopped, and this does not count against the restart limit.%s",
@@ -520,11 +542,25 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 		if n > 0 {
 			o.refundAttempt(inst.ID) // Docker had it in hand
 		}
+	case "stopped_outside":
+		if n > 0 {
+			o.refundAttempt(inst.ID)
+		}
+		o.noteStoppedOutside(rctx, *inst, containerID)
 	default:
 		if n > 0 {
 			o.refundAttempt(inst.ID)
 		}
 		o.log.Info("container recovery found nothing to start", "instance", inst.ID, "outcome", r.GetOutcome())
+	}
+}
+
+// retryAfterDeployment arms a recovery again that a deployment of the service held up: if that
+// deployment fails, the instance is still the one to serve, and nothing else would start it. A
+// crash is left to the engine's and the runtime health loop's restarts, as ever.
+func (o *Orchestrator) retryAfterDeployment(ctx context.Context, ev core.Instance, containerID string, cause recoveryCause) {
+	if cause == causeEngine && o.runCtx.Err() == nil && o.deploymentPending(context.WithoutCancel(ctx), o.store.Org(ev.OrgID), ev) {
+		o.scheduleRecoveryOf(ev, ev.NodeID, containerID, o.cfg.RecoverGrace, cause)
 	}
 }
 

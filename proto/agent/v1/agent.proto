@@ -564,6 +564,9 @@ message RunningContainer {
   // 29.0 to 29.9 drops the network when a start fails). Running, it reaches nothing and nothing
   // reaches it; RecoverContainer reconnects it.
   bool network_lost = 6;
+  // An operator stopped the container (docker stop, podman stop) and nothing started it since:
+  // it must stay down. Older agents never set it.
+  bool stopped_outside = 7;
 }
 
 message Heartbeat {
@@ -983,6 +986,10 @@ message ContainerEvent {
   // without a fixed port). Empty when there is none or it could not be read.
   string backend_addr = 6;
   map<int32, string> extra_backend_addrs = 7; // start: as RunningContainer.extra_backend_addrs
+  // The agent did not see this happen: it found the container like this when it (re)connected to
+  // the engine, which was restarted, crashed or booted with the node. A die is then not a crash
+  // of the application. Older panels read it as an ordinary die or stop.
+  bool missed = 8;
 }
 
 // ExecOutput is terminal output of an exec session (stream_id = the ExecStart request_id),
@@ -1664,6 +1671,7 @@ message RecoverContainer {
 
 // RecoverContainerResult: outcome is started | running | restarting | not_found | mismatch.
 // Health-aware requests also return healthy | unhealthy | exited | paused | changed.
+// stopped_outside: an operator stopped the container, so it was not started.
 // A failed start is ok=false with the error. The other fields describe the container as found
 // before any action.
 message RecoverContainerResult {

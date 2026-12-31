@@ -65,6 +65,14 @@ the same change.
   confirmation waits for the swap, so a fleet update moves to the next ingress node only after
   this one's new Traefik confirmed its routes (a slower pull no longer holds it). Closing an
   unfinished promotion never pulls: it reuses the container's image.
+  The restart policy (`unless-stopped`) does not bring Traefik back after a Docker daemon that was
+  killed: the next daemon stops the containers it finds still running and records that as a manual
+  stop. So the agent starts its own Traefik when it starts and each time it can reach the engine
+  again (`internal/agent/ingressrecover.go`), retrying while the start fails. It leaves alone a
+  Traefik an operator stopped (§3 "Engine restarts and stops by hand"; recorded in
+  `<agent data dir>/ingress-stopped.json`), one whose restart policy an operator changed, a
+  promotion probe, another node's, and one Berth did not make. A change of Traefik's arguments
+  replaces the container; the replacement of a stopped one stays stopped.
 - **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
   tests use the pinned `headscale/headscale` image), `policy.mode: database`, embedded DERP
   (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see
@@ -433,8 +441,34 @@ previous live deployment once the new one is live.
    the instance's health reason and stops until a new deployment. A service container that
    exits with code 0 after running at least a minute is restarted after 3 s without counting
    against these attempts (Compose's restart: unless-stopped). An explicit `docker stop` of a serving
-   instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
+   instance is honoured and noted, not undone (see below for the exception). Agents without `Hello.container_recovery`
    are never sent the command.
+   **Engine restarts and stops by hand** (`internal/agent/stops`, `internal/panel/deploy/enginestop.go`).
+   Docker stops every container when it stops, and those it finds running after it was killed;
+   `on-failure` brings none back, and the agent stays connected to the panel, so no Hello follows.
+   Once the engine serves again, the agent reports each container it finds exited as a `die` with
+   `ContainerEvent.missed`. The panel starts it at once, under all the conditions above. This does
+   not count as a crash or against the 3 attempts, up to 3 times in 30 minutes; after that it
+   does, so a container that takes its engine down cannot do so for ever. A report that meets a
+   deployment of the service is tried again until that ends: if it fails, the old instance is
+   still the one to serve. Redis and libSQL clusters get one redeploy for the node's whole
+   report, as after a Hello.
+   The events of `docker stop` and of a Docker shutdown are the same. The agent tells them apart
+   by the order of the shutdown (the same in Docker 24 to 29): dockerd first closes its API, waits
+   for running requests, and only then stops the containers, while open event streams last to the
+   end. So the agent holds an exit back until the engine either accepts a new connection (it was
+   not shutting down: the exit and the stop are passed on) or its event stream ends (it was: they
+   are dropped, and the containers are reported as `missed` later). No timeout decides. Podman needs none of
+   this: it has no daemon that takes containers down, and records a user's stop on the container
+   (`StoppedByUser`), which the agent reads.
+   A stop by hand is kept in `<agent data dir>/stopped-containers.json` with the container's ID
+   until the container starts or is gone. Hello carries it (`RunningContainer.stopped_outside`), so it
+   also outlives a panel restart, and `RecoverContainer` answers `stopped_outside` instead of
+   starting such a container. Limits, all on Docker: a stop made while the agent is not running, or
+   while it is not connected to Docker, cannot be told from the engine's and is undone; so is one
+   made in the moment before Docker itself begins to shut down. A `docker restart` whose start
+   fails counts as a stop. Mixed versions: an older agent sends neither field and the panel acts
+   as before; an older panel ignores them and handles the later `die` as an ordinary exit.
    **Lost networks.** Docker 29.0 to 29.9 removes a container's network when a start fails
    (moby/moby#53928), so the next start succeeds with loopback only. The agent compares
    `HostConfig.NetworkMode` with the attached networks before each recovery start and connects
@@ -1520,6 +1554,8 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
   container was created, by container id; 0600; §14), `otel.key` (0600 HMAC key for
   deterministic per-instance `botel_` OTLP bridge tokens), `otel-plugin.json` and
   `otel-state.json` (bounded 4 MiB persisted OTel uplink queue across disconnects/restarts),
+  `ingress-stopped.json` and `stopped-containers.json` (containers an operator stopped, by
+  container id; 0600; §3 "Engine restarts and stops by hand"),
   `jobs/` (0700, per-run receipts and permanent removal tombstones, files 0600; §21).
 - Panel `gate/` (0700): `signing.key` (Ed25519 seed of the preview gate key, 0600) and
   `previous.pub` (the key before the last rotation). Agents persist the edge table atomically

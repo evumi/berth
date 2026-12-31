@@ -33,6 +33,7 @@ import (
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/otelplugin"
 	"github.com/evumi/berth/internal/agent/pitr"
+	"github.com/evumi/berth/internal/agent/stops"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agent/volcopy"
@@ -191,6 +192,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			Pulls:       docker.NewPullLedger(filepath.Join(cfg.DataDir, "image-pulls.json"), cfg.Logger),
 			JobStateDir: filepath.Join(cfg.DataDir, "jobs"),
 			Resolver:    resolver.dns,
+			Stops:       stops.Open(filepath.Join(cfg.DataDir, "stopped-containers.json"), cfg.Logger),
 		})
 		if err != nil {
 			return err
@@ -494,7 +496,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			a.otelRecover = recoverFn
 			a.disp.otelRecover = recoverFn
 			if runtime.GOOS == "linux" {
-				a.disp.ingress = &ingressSetup{cfg: cfg, node: ident.NodeID, cli: cli}
+				a.disp.ingress = &ingressSetup{cfg: cfg, node: ident.NodeID, cli: cli, ingressNode: ident.Ingress,
+					stops: stops.Open(filepath.Join(cfg.DataDir, ingressStopsFile), a.log)}
 				otel.SetOnEdgeTracing(a.disp.ingress.updateTracingEndpoint)
 				if ingressPrepared(cfg.DataDir) && !a.disp.ingress.committed() {
 					if _, err := a.disp.ingress.configure(ctx, false, false); err != nil {
@@ -504,6 +507,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 				} else {
 					a.disp.ingress.startTraefikUpgrade(ctx)
 				}
+				a.disp.ingress.startRecovery(ctx)
 				defer a.disp.ingress.close()
 			}
 			vk, browse := &valkey.Runner{Docker: cli}, &dbbrowse.Runner{Docker: cli}
@@ -1517,7 +1521,8 @@ func (a *agent) eventsLoop(ctx context.Context) {
 		if time.Since(start) > time.Minute {
 			attempt = 0
 		}
-		delay := backoff(attempt, time.Second, 30*time.Second)
+		// The containers that went down with the engine wait for this connection.
+		delay := backoff(attempt, time.Second, 5*time.Second)
 		attempt++
 		a.log.Warn("docker events stream ended", "err", err, "retry_in", delay.Round(time.Millisecond))
 		select {

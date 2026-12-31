@@ -403,8 +403,7 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	}
 	changed := false
 	var untracked []string // container ids
-	var exited []core.Instance
-	var exitedCtr []string
+	var exited []exitedInstance
 	var cutOff []core.Instance // running without their environment network
 	var cutOffCtr []string
 	if len(hello.GetContainers()) > 0 {
@@ -429,8 +428,13 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 						changed = true
 					}
 					if c.GetState() == "exited" && inst.State == core.InstanceHealthy {
-						exited = append(exited, inst)
-						exitedCtr = append(exitedCtr, c.GetContainerId())
+						if c.GetStoppedOutside() && inst.NodeID == node.ID && (inst.ContainerID == "" || inst.ContainerID == c.GetContainerId()) {
+							// This panel may not have seen the stop: it restarted since, or the
+							// agent was disconnected.
+							o.noteStoppedOutside(ctx, inst, c.GetContainerId())
+						} else {
+							exited = append(exited, exitedInstance{inst, c.GetContainerId()})
+						}
 					}
 					if c.GetNetworkLost() && c.GetState() == "running" && inst.State == core.InstanceHealthy {
 						cutOff = append(cutOff, inst)
@@ -479,21 +483,15 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	o.sweepTornDown(ctx, node.ID)
 	// Containers that exited while the node was away, or that Docker gave up on: Docker's
 	// own restarts are over by now, so no grace.
-	var members []core.Instance
-	for k, i := range exited {
-		if o.replicatedCluster(ctx, i) {
-			if i.Member != databases.ProxyMember {
-				members = append(members, i)
-				continue
-			}
-			// A cluster's proxy holds no data and follows the primary: started in place, and
-			// first, because the redeploy below keeps proxies and expects them to run.
-			o.recoverProxy(ctx, i, exitedCtr[k])
+	var members []exitedInstance
+	for _, x := range exited {
+		if o.replicatedCluster(ctx, x.Instance) {
+			members = append(members, x)
 			continue
 		}
-		o.scheduleRecovery(i, node.ID, exitedCtr[k], 0)
+		o.scheduleRecovery(x.Instance, node.ID, x.container, 0)
 	}
-	o.queueClusterRestarts(ctx, node, members)
+	o.recoverExitedMembers(ctx, node, members)
 	for k, i := range cutOff {
 		if i.Member != databases.ProxyMember && o.replicatedCluster(ctx, i) {
 			// Bringing such a member back in place could revive a replaced primary, and a
@@ -700,11 +698,12 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 		// The panel drains an instance before it stops it: a stop of a healthy one came
 		// from outside Berth (docker stop, podman stop), and is left as it is.
 		if i.State == core.InstanceHealthy && !o.restartInFlight(nodeID, i.ID, ev.GetContainerId()) {
-			o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
-			o.setHealthReason(ctx, o.store.Org(i.OrgID), &i, "Stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.")
-			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
-				"Instance %s was stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.", i.ID))
+			o.noteStoppedOutside(ctx, i, ev.GetContainerId())
 		}
+		return
+	}
+	if ev.GetMissed() {
+		o.recoverAfterEngine(ctx, i, ev)
 		return
 	}
 	o.recordExit(ctx, i, ev)

@@ -300,7 +300,7 @@ Vultr nrt 五台：控制节点 `ctl`（Ubuntu/Docker），`pod`、`pod2`（Fedo
 
 这些事项不阻塞 0.2.0，已写进发布说明或文档。
 
-- **运维停止不跨面板重启持久化**：`podman stop` / `docker stop` 停下的实例，面板重启后会被重新拉起；需要改存储或协议。
+- **运维停止不跨面板重启持久化**：`podman stop` / `docker stop` 停下的实例，面板重启后会被重新拉起；需要改存储或协议。（后来已改：Agent 会记住它看到的停止，见 ARCHITECTURE.md 的 “Engine restarts and stops by hand”。）
 - **PostgreSQL 面板存储的限制**：不支持面板迁移、面板内自升级和面板备份，需自行 `pg_dump` 并备份 `master.key` 与 `ca/`。
 - **PITR 仅第一阶段**：只支持 PostgreSQL 15–18 的生产环境；MySQL、MongoDB、恢复演练和归档加密未做。
 - **控制节点仍需 Docker**：工作节点和入口节点可以全用 Podman（[#109](https://github.com/evumi/berth/issues/109)，CONTAINER-ENGINE-PLAN 阶段 6）。

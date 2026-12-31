@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/evumi/berth/internal/agent/health"
+	"github.com/evumi/berth/internal/agent/stops"
 
 	"github.com/moby/moby/client"
 
@@ -18,6 +19,8 @@ const (
 	RecoverRestarting = "restarting"
 	RecoverNotFound   = "not_found"
 	RecoverMismatch   = "mismatch"
+	// RecoverStoppedOutside: an operator stopped it, so it stays down.
+	RecoverStoppedOutside = "stopped_outside"
 )
 
 // RecoverContainer starts an exited container of the instance again, unless Docker runs or
@@ -76,6 +79,7 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 		// Stopped first: connected while running, a container whose restart then failed would
 		// look repaired, and gVisor does not pick up an interface added after its start. An
 		// interruption here leaves an exited container, which recovery starts like any other.
+		r.stops.Own(ins.ID)
 		if _, err := r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace}); err != nil {
 			return nil, fmt.Errorf("stop container to reconnect its network: %w", err)
 		}
@@ -107,6 +111,7 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 					return res, nil
 				}
 				grace := max(int(req.GraceSeconds), 1)
+				r.stops.Own(ins.ID)
 				if _, err := r.cli.ContainerRestart(ctx, ins.ID, client.ContainerRestartOptions{Timeout: &grace}); err != nil {
 					return nil, fmt.Errorf("restart unhealthy container: %w", err)
 				}
@@ -116,6 +121,11 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 	default:
 		if req.InspectOnly {
 			res.Outcome = "exited"
+			return res, nil
+		}
+		// The panel may not know: it restarted, or has not handled the stop event yet.
+		if r.stops.Held(ins.ID, stops.ParseTime(ins.State.StartedAt)) {
+			res.Outcome = RecoverStoppedOutside
 			return res, nil
 		}
 		repaired, err := r.startReconnected(ctx, ins, req.GetNetworkAliases())
