@@ -547,6 +547,12 @@ func TestCrossTenant(t *testing.T) {
 		"ProjectServiceInstances": func(t *testing.T) {
 			projectList(t, sb.ProjectServiceInstances, a.project.ID, b.project.ID, noA)
 		},
+		"ProjectDBMembers": func(t *testing.T) {
+			for _, g := range []*graph{a, b} {
+				must(t, db.Org(g.org.ID).PutDBMember(ctx, &core.DBMember{ServiceID: g.service.ID, EnvironmentID: g.prod.ID, NodeID: "node-a", Role: core.DBPrimary}))
+			}
+			projectList(t, sb.ProjectDBMembers, a.project.ID, b.project.ID, noA)
+		},
 		"ProjectDomains": func(t *testing.T) { projectList(t, sb.ProjectDomains, a.project.ID, b.project.ID, noA) },
 		"AddDeployEvent": func(t *testing.T) {
 			notFound(t, sb.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: a.deployment.ID, Message: "evil"}))

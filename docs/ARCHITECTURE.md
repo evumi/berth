@@ -499,7 +499,8 @@ previous live deployment once the new one is live.
    **Runtime health** (`runtime_health.go`). Every 15 seconds (`RuntimeHealthInterval`),
    bounded to four concurrent service checks, the panel checks live application instances
    through agents advertising `runtime_health_recovery`; instances that are failing are
-   rechecked every 3 seconds (`RuntimeHealthRecheck`, at most the interval). Running is not
+   rechecked every 3 seconds (`RuntimeHealthRecheck`, at most the interval), and so is one that
+   started again and waits for its traffic. Running is not
    readiness: a process that exited or is restarting is withdrawn at once (healthy lifecycle
    state, routing weight zero). A routed instance passes a check with one answer in the probe
    window; a withdrawn one needs two in a row to get traffic back. A running process that
@@ -4291,6 +4292,42 @@ only a new or changed member count is checked, so an existing two-member cluster
   commit outcome must be reconciled by the application. A failed primary rewrite leaves that
   proxy held. Agents lacking `proxy_kill` fail the hold before fencing. A settings save does not
   redeploy the database automatically.
+- **Before a pause** (`internal/panel/deploy/cluster_hold.go`): a PgBouncer `PAUSE` waits for the
+  open transactions of every database behind the proxy and holds all new queries meanwhile. One
+  transaction that a service keeps open (a lease or an advisory lock with a heartbeat) would stop
+  every database of the cluster until the `PAUSE` gives up, and again on every retry.
+  So with transaction pooling the panel first asks each proxy, with the read-only control op
+  `proxy_activity`, what a `PAUSE` would wait for, and pauses nothing while the answer is too long:
+  - The agent takes the server connections bound to a client from `SHOW SERVERS` (`active`) and
+    joins them by process ID with `pg_stat_activity.xact_start` on that server. The age of a
+    connection, or of its last request, is never used as a transaction's age. Idle clients and
+    clients waiting for a connection do not count. The answer holds database names, phases
+    (`idle in transaction`, `active`), counts and ages; no SQL text, no user, no address.
+  - With nothing open the panel pauses at once. Otherwise it looks again every 2 s for at most
+    30 s, while queries keep running: a transaction that has just begun may be the start of a long
+    one. At the second look, everything younger than 2 s is ordinary traffic and may be paused;
+    after 10 s of watching, so is everything younger than 10 s, because it began since. A
+    transaction of 10 s or more at the end of the wait refuses the restart or the switchover: the
+    deployment fails, names the databases and says what to do. Nothing was paused, so a retry
+    costs the running queries nothing either.
+  - What cannot be seen is not "nothing": a session whose state the database user may not read,
+    or a proxy that fails to answer three times in a row, refuses as well. An agent that predates
+    the op is the exception: the deployment warns and pauses as before.
+  - The check does not replace the drain. A transaction that begins after it and stays open still
+    makes the `PAUSE` time out. So a planned pause gets 12 s (`position` of `proxy_pause`; an agent
+    that predates it takes 40 s), and all proxies pause at the same time, so their waits do not add
+    up. Then every proxy, including those that hold, is pointed at the unchanged primary and
+    resumed, all at the same time, each up to three times, and the deployment fails naming the databases whose
+    transactions were in the way. A proxy that could not be resumed is named in
+    the deployment's error and events; the write route pass keeps trying to resume it ("Write
+    route" below), and so does the next deployment before it replaces a replica. A proxy whose primary could not be written, or with a promotion pending, is never
+    resumed. A proxy that answers "already paused" counts as drained only once `SHOW SERVERS` is
+    empty.
+  - Berth never ends a session or a transaction to get a pause through. Session pooling has its own
+    contract (above: its clients are disconnected), so the check does not run there. A forced
+    promotion, and the pause before an outdated proxy is retired, do not check either and keep
+    40 s: what is still open then is interrupted, so it gets the longer time. MySQL,
+    Redis and MongoDB are unchanged.
 - **Uncertain promotion**: Postgres and MySQL persist a pending promotion before fencing.
   A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready
   and primary, the deployment fails with the old primary fenced and proxies paused. The marker
@@ -4438,7 +4475,14 @@ asks PgBouncer which member the application database and `postgres` are routed t
 and opens a connection to each through the proxy, of which at least one must reach a writable server
 (a dropped database, or an application pool so full that the probe waits, is no fault of the route). Only a wrong
 file or a wrong loaded route is written and reloaded, then all of it is verified again and recorded in
-`berth-primary.applied`. The minute check (`position` "quick") reads the two files and runs no
+`berth-primary.applied`. Before the first check of a proxy, and after a failed one, the pass asks it
+whether it is paused (`proxy_activity`): a deployment that pauses a proxy holds the slot, so a pause
+found here was left by one that did not finish (the panel stopped, the node was away). A panel start, a
+returning node, a new container and a resume that failed all make the next check a first one. It is not
+asked every 10 minutes: the question runs clients in the proxy. All that is sent to one proxy has 75 s,
+because a forced promotion waits for the slot. The proxy is pointed at the primary and resumed, and the
+timeline says so. A deployment holds the slot, so it does the same itself: while it waits for a node,
+and once the primary serves, before it touches a replica. The minute check (`position` "quick") reads the two files and runs no
 client while they match; the full one runs every 10 minutes, except under a PgBouncer PID 1, which
 does not reap. A failure is retried after 15 s, doubling up to 5 minutes (at once when a container of
 the database starts); the third in a row, the recovery and every correction are on the service's
@@ -4505,7 +4549,8 @@ primary first; a healthy proxy is only read. It holds the service's deployment s
 record to the last answer (at most a minute per check), sends nothing while a promotion is pending, and resumes a member only when
 it is recorded as the primary or a replica (not `syncing`) and itself answers `status` in that role,
 so a former primary that is still writable never becomes a second writer. A member a switchover
-paused is `OFFLINE_SOFT`, not parked, and stays paused. Failures are retried after 2 s, doubling up to
+paused is `OFFLINE_SOFT`; one found so while nothing holds the slot was left by a deployment that did
+not finish, and is resumed the same way (the result's `paused`; an older agent leaves it empty). Failures are retried after 2 s, doubling up to
 5 minutes (at once when a member of the database starts); the fifth in a row, the recovery and every
 correction are on the service's timeline. The read list is sent again after a start too. An agent
 without `proxy_members` cannot tell a parked member from a serving one, and resuming the primary

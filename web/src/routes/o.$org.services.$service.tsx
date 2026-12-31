@@ -18,6 +18,8 @@ import { FrozenBanner, ReleaseNotice, releaseToast, useReleaseGate } from '@/com
 import { useServiceEnv } from '@/components/service-ctx'
 import { PreviewBanner, envLabel, pullRequestUrl } from '@/components/preview'
 import { DeployStatusBadge, IngressOutageNotice } from '@/components/common'
+import { ReleaseFailureNotice } from '@/components/release-failure'
+import { servingAfterFailedDeploy } from '@/lib/release-state'
 import { ResumeServiceButton } from '@/components/service-pause'
 import { WakeServiceButton } from '@/components/scale-to-zero'
 import { SourceIcon, SourceLine } from '@/components/source'
@@ -84,6 +86,8 @@ function ServiceLayout() {
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
   const isWorker = svc.source.type === 'worker'
   const isStatic = svc.kind === 'static'
+  // The overview and a deployment's own page show the failed deployment and its error already.
+  const showReleaseFailure = !onDeploymentDetail && !/\/services\/[^/]+\/?$/.test(path) && !svc.paused
   const staticGit = isStatic && svc.source.type === 'git' && !!svc.source.repo_url
 
   // A CLI or MCP publish does not run a browser mutation. Pick up the new log stream
@@ -154,7 +158,7 @@ function ServiceLayout() {
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
               <h1 className="min-w-0 truncate text-3xl font-medium tracking-[-0.02em] text-title max-sm:text-2xl">{svc.name}</h1>
-              <DeployStatusBadge paused={svc.paused} sleeping={env.kind === 'production' && !!svc.sleeping} runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
+              <DeployStatusBadge paused={svc.paused} sleeping={env.kind === 'production' && !!svc.sleeping} runtimeStatus={st?.runtime_status} servingAfterFailure={servingAfterFailedDeploy(st, isStatic)} status={envStatusKey(st)} />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               <SourceLine kind={svc.kind} source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
@@ -249,6 +253,7 @@ function ServiceLayout() {
       )}
       {gate.frozen && !onDeploymentDetail && <FrozenBanner frozen={gate.frozen} />}
       {!onDeploymentDetail && <IngressOutageNotice outages={st?.ingress_outages} />}
+      {showReleaseFailure && <ReleaseFailureNotice org={org} service={svc.id} env={st} envSearch={envSearch} isStatic={isStatic} sleeping={env.kind === 'production' && !!svc.sleeping} />}
       <ConfirmDialog
         open={overrideOpen}
         onOpenChange={setOverrideOpen}

@@ -42,6 +42,7 @@ import { StaticSummary } from './static-site/workbench'
 import { useLang, useT, type Lang } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { CopyButton, Dot } from './common'
+import { ReleaseFailureNotice } from './release-failure'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { IconInput, Input, NativeSelect } from './ui/input'
@@ -333,8 +334,12 @@ export function ProjectCanvasDrawer({
     return out
   }, [svc, isD2, isPlainDb, isSharedDb, node.sharedDb, allServices, incomingEdges, outgoingEdges, topology.nodes])
 
+  const servingAfterFailure = node.runtimeState === 'running' && !!node.deployFailure
+
   const statusTone =
-    node.runtimeState === 'running'
+    servingAfterFailure
+      ? 'warn'
+      : node.runtimeState === 'running'
       ? 'ok'
       : node.runtimeState === 'building' ||
           node.runtimeState === 'degraded' ||
@@ -345,7 +350,9 @@ export function ProjectCanvasDrawer({
           : 'neutral'
 
   const statusText =
-    node.runtimeState === 'running'
+    servingAfterFailure
+      ? t.releaseFailure.serving
+      : node.runtimeState === 'running'
       ? ct.status.live
       : node.runtimeState === 'building'
         ? ct.status.building
@@ -444,6 +451,10 @@ export function ProjectCanvasDrawer({
             </Button>
           )}
         </div>
+
+        {svc && !svc.paused && (
+          <ReleaseFailureNotice org={org} service={svc.id} env={node.envStatus} envSearch={envSearch} isStatic={isStatic} sleeping={node.envStatus?.kind === 'production' && !!svc.sleeping} />
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-description">

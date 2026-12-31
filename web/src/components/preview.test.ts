@@ -59,6 +59,11 @@ describe('servicePhase', () => {
   ])('%s', (_, e, want) => {
     expect(servicePhase(e && st(e))).toBe(want)
   })
+
+  it('does not call an unhealthy service serving, though instances are counted', () => {
+    expect(servicePhase(st({ status: 'failed', live_deployment_id: 'dep', instances: 1, runtime_status: 'unhealthy' }))).toBe('failed')
+    expect(servicePhase(st({ status: 'live', live_deployment_id: 'dep', instances: 1, runtime_status: 'unhealthy' }))).toBe('unavailable')
+  })
 })
 
 describe('previewReadiness', () => {

@@ -2,6 +2,7 @@ package dbcontrol
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -15,6 +16,7 @@ func TestProxySQLMembersParkedByARestart(t *testing.T) {
 	ro := map[string]bool{"db--m0": true, "db--m1": false, "db--m2": true}
 	p.monitor(ro)
 	p.want(10, "")
+	var paused []string
 	parked := func() string {
 		t.Helper()
 		o, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "proxy_members", Target: "db--m1", Members: []string{"db--m0", "db--m1", "db--m2"}}, env)
@@ -32,6 +34,7 @@ func TestProxySQLMembersParkedByARestart(t *testing.T) {
 		if res.GetReady() != (res.GetPosition() == "") {
 			t.Fatalf("inconsistent answer %+v", res)
 		}
+		paused = res.GetPaused()
 		return res.GetPosition()
 	}
 	if got := parked(); got != "db--m1,db--m2" {
@@ -54,5 +57,13 @@ func TestProxySQLMembersParkedByARestart(t *testing.T) {
 	p.monitor(ro)
 	if got := parked(); got != "" {
 		t.Fatalf("a paused member was reported as parked: %q", got)
+	}
+	if !slices.Equal(paused, []string{"db--m1"}) {
+		t.Fatalf("paused %q", paused)
+	}
+	p.do("proxy_resume", "db--m1")
+	p.monitor(ro)
+	if got := parked(); got != "" || len(paused) != 0 {
+		t.Fatalf("parked %q, paused %q after the resume", got, paused)
 	}
 }

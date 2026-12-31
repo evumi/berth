@@ -59,7 +59,7 @@ func (e *tenv) controls() []string {
 	var out []string
 	for _, s := range e.agents.cmds("dbcontrol") {
 		q := s.msg.GetDatabaseControl()
-		if q.GetOp() == "status" || q.GetOp() == "proxy_config" || q.GetOp() == "proxy_runtime" {
+		if q.GetOp() == "status" || q.GetOp() == "proxy_config" || q.GetOp() == "proxy_runtime" || q.GetOp() == "proxy_activity" {
 			continue
 		}
 		op := q.GetOp()

@@ -12,6 +12,9 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 )
 
+// pgPauseTimeout bounds a PAUSE, and with it how long queries wait for one that cannot finish.
+const pgPauseTimeout = 40 * time.Second
+
 func postgresSessionHold(q *agentpb.DatabaseControl, env map[string]string) bool {
 	return q.GetKind() == "postgres" && (q.GetOp() == "proxy_kill" ||
 		(q.GetOp() == "proxy_pause" && env["BERTH_PG_POOL_MODE"] == "session"))
@@ -20,13 +23,13 @@ func postgresSessionHold(q *agentpb.DatabaseControl, env map[string]string) bool
 // PAUSE installs the global hold before waiting for sessions to disconnect. KILL
 // refuses to run during that hold, but KILL_CLIENT works. Separate KILL then PAUSE
 // commands allow a new wildcard database to acquire a session between commands.
-func holdPostgresSessions(ctx context.Context, env map[string]string, exec func(context.Context, step) ([]byte, error)) error {
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+func holdPostgresSessions(ctx context.Context, env map[string]string, exec execFn) error {
+	ctx, cancel := context.WithTimeout(ctx, pgPauseTimeout)
 	defer cancel()
 	pauseDone := make(chan struct{})
 	var pauseErr error
 	go func() {
-		_, pauseErr = exec(ctx, pgbouncerAdmin(env, "PAUSE", 40*time.Second, contains("already paused")))
+		_, pauseErr = exec(ctx, pgbouncerAdmin(env, "PAUSE", pgPauseTimeout, contains("already paused")))
 		close(pauseDone)
 	}()
 	// Join before releasing the per-container operation lock, including on errors.
@@ -46,16 +49,7 @@ func holdPostgresSessions(ctx context.Context, env map[string]string, exec func(
 		if err != nil {
 			return false, err
 		}
-		rows, err := pgBouncerListing(out, "key", "value")
-		if err != nil {
-			return false, err
-		}
-		for _, row := range rows {
-			if row["key"] == "paused" {
-				return row["value"] == "yes", nil
-			}
-		}
-		return false, errors.New("PgBouncer state is missing pause status")
+		return pgbouncerPaused(out)
 	}); err != nil {
 		return err
 	}
@@ -74,18 +68,47 @@ func holdPostgresSessions(ctx context.Context, env map[string]string, exec func(
 	}
 	// "already paused" only confirms admission is stopped; a previous attempt
 	// may still have sessions draining. Never report success until servers leave.
-	if err := pollPgBouncer(ctx, func() (bool, error) {
+	if err := waitServersGone(ctx, env, exec); err != nil {
+		return err
+	}
+	<-pauseDone
+	return pauseErr
+}
+
+func waitServersGone(ctx context.Context, env map[string]string, exec execFn) error {
+	return pollPgBouncer(ctx, func() (bool, error) {
 		out, err := exec(ctx, pgbouncerCSV(env, "SHOW SERVERS"))
 		if err != nil {
 			return false, err
 		}
 		rows, err := pgBouncerListing(out, "database", "id")
 		return len(rows) == 0, err
-	}); err != nil {
+	})
+}
+
+// holdPostgresTransactions is the hold with transaction pooling: PAUSE returns once every
+// transaction ended. A proxy an earlier attempt left paused refuses the command while its last
+// transactions may still run, so there the empty server list is what proves the drain.
+//
+// position may hold a shorter limit in whole seconds: before planned maintenance the panel has
+// already waited for long transactions, and every query waits as long as the PAUSE does. Without
+// one (an older panel, or a proxy that is about to stop) transactions get the full time.
+func holdPostgresTransactions(ctx context.Context, position string, env map[string]string, exec execFn) error {
+	limit := pgPauseTimeout
+	if n, err := strconv.Atoi(position); err == nil && n > 0 {
+		limit = min(limit, time.Duration(n)*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	already := false
+	pause := pgbouncerAdmin(env, "PAUSE", limit, func(stderr string) bool {
+		already = strings.Contains(stderr, "already paused")
+		return already
+	})
+	if _, err := exec(ctx, pause); err != nil || !already {
 		return err
 	}
-	<-pauseDone
-	return pauseErr
+	return waitServersGone(ctx, env, exec)
 }
 
 // IDs come only from pgBouncerClientIDs. Let psql send separate Query messages

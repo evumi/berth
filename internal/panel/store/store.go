@@ -653,6 +653,8 @@ type OrgStore interface {
 	ServiceInstances(ctx context.Context, serviceID, environmentID string) ([]core.Instance, error)
 	// ProjectServiceInstances is ServiceInstances of every service of the project, all environments.
 	ProjectServiceInstances(ctx context.Context, projectID string) ([]core.Instance, error)
+	// ProjectDBMembers is DBMembers of every service of the project, all environments.
+	ProjectDBMembers(ctx context.Context, projectID string) ([]core.DBMember, error)
 	// DataNodeIDs includes volume pins and database members, even when their containers
 	// are stopped. The machine reconciler must preserve every node that still holds data.
 	DataNodeIDs(ctx context.Context) ([]string, error)

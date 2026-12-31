@@ -22,6 +22,7 @@ type proxysqlEnv struct {
 	boot    map[string][]string          // proxy container -> members of its creation
 	servers map[string]map[string]string // proxy container -> member -> status
 	old     bool                         // agents without proxy_members
+	silent  bool                         // agents that do not tell which members are paused
 	fail    func(q *agentpb.DatabaseControl) error
 	clock   time.Duration
 }
@@ -90,14 +91,22 @@ func (p *proxysqlEnv) answer(_ string, m *agentpb.PanelMessage) (*agentpb.Comman
 		if p.old {
 			return refuse("mysql does not support proxy_members")
 		}
-		var parked []string
+		if q.GetPosition() != "" {
+			return refuse("invalid position") // as the agent does
+		}
+		var parked, paused []string
 		for _, a := range q.GetMembers() {
-			if srv[a] == "" {
+			switch srv[a] {
+			case "":
 				parked = append(parked, a)
+			case "OFFLINE_SOFT":
+				if !p.silent {
+					paused = append(paused, a)
+				}
 			}
 		}
 		return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{
-			DatabaseControl: &agentpb.DatabaseControlResult{Ready: len(parked) == 0, Position: strings.Join(parked, ",")}}}, nil, true
+			DatabaseControl: &agentpb.DatabaseControlResult{Ready: len(parked) == 0, Position: strings.Join(parked, ","), Paused: paused}}}, nil, true
 	case "proxy_resume":
 		srv[q.GetTarget()] = "ONLINE"
 	case "proxy_pause":
@@ -263,15 +272,28 @@ func TestProxyMembersResumeOnlyWhatIsParked(t *testing.T) {
 	}
 }
 
-// What a switchover paused stays paused, and nothing is sent while its outcome is open or while
-// it holds the service.
+// What a switchover paused stays paused while it holds the service, and nothing is sent while its
+// outcome is open. Once nothing holds the service, nobody else resumes what is still paused.
 func TestProxyMembersLeaveSwitchoversAlone(t *testing.T) {
 	p, px := quietProxySQLEnv(t)
 	p.set(func() { p.servers[px.ContainerID][p.primary()] = "OFFLINE_SOFT" })
 	p.advance(databases.ReadRefresh)
+	_, held, _ := p.o.claimRecovery(context.Background(), px)
 	p.pass()
 	if s := p.status(px, p.primary()); s != "OFFLINE_SOFT" {
-		t.Fatalf("a paused member became %q", s)
+		t.Fatalf("a member paused by whoever holds the service became %q", s)
+	}
+	held()
+	p.pass()
+	if s := p.status(px, p.primary()); s != "ONLINE" {
+		t.Fatalf("a member left paused is still %q", s)
+	}
+	// Whoever could not resume it says so, and the next pass looks at once.
+	p.set(func() { p.servers[px.ContainerID][p.primary()] = "OFFLINE_SOFT" })
+	p.o.mayBePaused(px.ID)
+	p.pass()
+	if s := p.status(px, p.primary()); s != "ONLINE" {
+		t.Fatalf("a member that could not be resumed is still %q", s)
 	}
 
 	p.restart(px, true)

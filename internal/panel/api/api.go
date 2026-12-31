@@ -230,6 +230,8 @@ type Deps struct {
 	// IngressOutages lists the periods during which a connected ingress node had no usable
 	// backend for a host (agentsrv.Registry.EdgeBackendOutages). Nil: services carry none.
 	IngressOutages func() []agentsrv.EdgeBackendOutage
+	// NodeOfflineGrace is how long a disconnected node still counts as serving (presence.Clock).
+	NodeOfflineGrace time.Duration
 	// NodeS3Gateway gives each node's object storage gateway counters (agentsrv.Registry). Nil:
 	// nodes carry none.
 	NodeS3Gateway NodeS3Gateway

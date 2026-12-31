@@ -926,6 +926,7 @@ sudo systemctl start berth-panel
 | ufw 或 firewalld 节点上的容器访问 KV、队列、config 或 S3 网关（7300–7306）超时 | agent 版本；`iptables -S BERTH-ISO-IN \| grep 'dport 73'` 每个网桥是否都是 `-j ACCEPT` | 升级 agent（旧版写的是 `RETURN`，之后被宿主机的丢弃策略丢掉）；不要把这些端口对网络开放 |
 | 数据库 multi-ingress 节点一直不就绪，或客户端经它连不上 | 数据库外部访问页里该节点的状态和原因；`ss -ltn` 看端口；宿主机防火墙 | 在该节点防火墙放行外部端口（§2、§7.5）；agent 没有 forwarder 的节点是 `agent_too_old`；DNS 在几秒内跟随就绪状态，已解析的客户端会按 60 秒 TTL 保留旧地址 |
 | PostgreSQL 或 MySQL 主节点所在机器没了，写入挂起或失败 | 数据库页的成员卡片，`GET .../database/promotion` 的 `blockers` | 不会自动切换。过了 `--offline-grace`，由所有者提升一个副本，见 [RECOVERY](RECOVERY.md) §5a。Redis、libSQL 和 MongoDB 自己恢复 |
+| PostgreSQL 部署失败，提示 “open transactions would have made every query behind its proxies wait” | 错误里的数据库名、阶段和时长；是哪个服务一直开着这个事务（通常是租约或 advisory lock） | 没有暂停也没有重启任何东西。在该服务的设置页暂停它，让它自己停下并释放事务，再部署数据库，最后恢复该服务。不要在服务器上直接断开它的连接：它可能正在保护进行中的工作。见 ARCHITECTURE §16b “Before a pause” |
 | 节点回来后，原来的数据库主节点拒绝写入 | 服务时间线里的隔离和排队的复制事件 | 预期行为：原主节点被隔离，并从新主节点重新复制；等面板排的那次部署完成 |
 | 对象存储集群返回 503 或显示 `no_quorum` | 存储页的成员列表和 `storage_*` 告警 | 必须有多数成员在线。把节点恢复，或替换节点已永久丢失的成员；选举期间落到旧 leader 的写入会得到一次 503，由 SDK 重试 |
 | 公开桶域名返回旧对象 | 桶的缓存设置；响应里的 `X-Berth-Cache` | 覆盖和删除不会自动清除缓存：等 TTL 加 stale-while-revalidate，或在存储页按前缀清除；见 [EDGE-CACHE](EDGE-CACHE.md) |

@@ -144,6 +144,27 @@ func (s *orgStore) DBMembers(ctx context.Context, serviceID, environmentID strin
 	return out, rows.Err()
 }
 
+func (s *orgStore) ProjectDBMembers(ctx context.Context, projectID string) ([]core.DBMember, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT service_id, environment_id, ordinal, node_id, role, created_at, promotion_pending FROM db_members
+		WHERE org_id = ? AND `+projectServices+` ORDER BY service_id, environment_id, ordinal`, s.org, s.org, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.DBMember
+	for rows.Next() {
+		m := core.DBMember{OrgID: s.org}
+		var role string
+		var created int64
+		if err := rows.Scan(&m.ServiceID, &m.EnvironmentID, &m.Ordinal, &m.NodeID, &role, &created, &m.PromotionPending); err != nil {
+			return nil, err
+		}
+		m.Role, m.CreatedAt = core.DBRole(role), fromTS(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // PutDBMember upserts the member. The service and environment are checked to be the org's
 // (rule 2): an id of another org is core.ErrNotFound.
 func (s *orgStore) PutDBMember(ctx context.Context, m *core.DBMember) error {

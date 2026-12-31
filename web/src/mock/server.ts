@@ -86,6 +86,12 @@ if (flag('envnames', 'default') === 'long') {
   F.services.find(s => s.id === 'svc_web')!.name = 'rolling-whoami-' + 'long-service-name-'.repeat(8)
 }
 if(flag('preview','default')==='archived'){const e=F.environments.find(e=>e.id==='env_shop_pr38');if(e)e.status='archived'}
+// ?release=failed → the web service's newest production deployment failed while the old one serves
+if (flag('release', 'ok') === 'failed') {
+  const live = F.deployments.find((d) => d.service_id === 'svc_web' && d.environment_id === 'env_shop_prod' && d.status === 'live')!
+  const at = new Date(Date.now() - 12 * 60_000).toISOString()
+  F.deployments.push({ ...live, id: 'dep_release_failed', status: 'failed', error: 'Health check did not pass before the start timeout.', created_at: at, finished_at: at })
+}
 const ghMode = flag('gh', 'connected')
 const logsDown = flag('logs', 'up') === 'down'
 // Retained domains must not make an internal service eligible for HTTP monitoring.
@@ -623,6 +629,9 @@ function summary(s: Service) {
         deployment_id: last?.id,
         live_deployment_id: live?.id,
         updated_at: last ? (last.finished_at ?? last.created_at) : undefined,
+        last_failure: last?.status === 'failed'
+          ? { deployment_id: last.id, at: last.finished_at ?? last.created_at, reason: last.error || undefined }
+          : undefined,
         url: dom ? `https://${dom.hostname}` : undefined,
         instances: live && !s.paused && !(s.sleeping && e.kind === 'production') ? s.replicas : 0,
         // The ingress cannot reach the containers over the mesh: they look healthy, visitors get 503.

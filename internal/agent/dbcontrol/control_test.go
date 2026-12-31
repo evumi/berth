@@ -23,7 +23,7 @@ var env = map[string]string{
 
 func TestPlansKeepSecretsOutOfArgv(t *testing.T) {
 	ops := map[string][]string{
-		"postgres": {"status", "unfence", "fence", "promote", "follow", "proxy_pause", "proxy_resume", "proxy_primary"},
+		"postgres": {"status", "unfence", "fence", "promote", "follow", "proxy_resume", "proxy_primary"},
 		"mysql":    {"status", "fence", "promote", "follow", "clone", "proxy_pause", "proxy_resume", "proxy_offline"},
 		"redis":    {"status", "fence", "handover", "promote", "follow", "proxy_config", "probe_user"},
 		"mongodb":  {"status", "rs_sync", "promote"},
@@ -751,7 +751,7 @@ func TestFileReadsRunWithoutTheTimeoutWrapper(t *testing.T) {
 			t.Errorf("redis %s runs %q under the in-container timeout", op, argv)
 		}
 	}
-	for _, op := range []string{"proxy_pause", "proxy_resume"} {
+	for _, op := range []string{"proxy_resume"} {
 		p, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: op}, env)
 		if err != nil {
 			t.Fatal(err)

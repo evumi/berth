@@ -1506,6 +1506,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
 		IngressOutages:        reg.EdgeBackendOutages,
+		NodeOfflineGrace:      c.multi.offlineGrace,
 		NodeS3Gateway:         reg,
 		EdgeAgents:            reg,
 		Capabilities:          capMgr,

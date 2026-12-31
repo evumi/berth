@@ -405,6 +405,7 @@ export const es: Messages = {
   },
   runtimeStatus: { unhealthy: 'No saludable', degraded: 'Degradado' },
   runtimeStatusHelp: 'Las instancias actuales no han superado las verificaciones de estado. Un despliegue exitoso no garantiza la disponibilidad actual.',
+  releaseFailure: { serving: 'Activo; último despliegue falló', short: 'El último despliegue falló', view: 'Ver despliegue' },
   ingressOutage: {
     ongoing: (node: string, host: string, since: string, n: number) => `El ingress ${node} no alcanza este servicio: 503 para ${host} desde ${since} (${n} ${n === 1 ? 'respuesta' : 'respuestas'}).`,
     ended: (node: string, host: string, since: string, until: string, n: number) => `El ingress ${node} no pudo alcanzar este servicio: 503 para ${host} de ${since} a ${until} (${n} ${n === 1 ? 'respuesta' : 'respuestas'}).`,
@@ -420,7 +421,7 @@ export const es: Messages = {
     healthy: 'La nueva versión responde correctamente',
     switching: 'Dirigiendo el tráfico a la nueva versión',
     live: 'La nueva versión está atendiendo a los usuarios',
-    failed: 'No tuvo éxito; la versión anterior sigue activa',
+    failed: 'El despliegue no se completó',
     rolled_back: 'Se volvió a la versión anterior',
     superseded: 'Reemplazado por un despliegue más reciente',
     cancelled: 'Cancelado manualmente',

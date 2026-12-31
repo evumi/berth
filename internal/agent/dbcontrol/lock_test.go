@@ -81,7 +81,7 @@ func TestReadsDoNotTakeTheOperationLock(t *testing.T) {
 	for _, tc := range []struct {
 		op   string
 		busy bool
-	}{{"status", false}, {"databases", false}, {"proxy_config", false}, {"probe", false}, {"promote", true}, {"fence", true}, {"proxy_pause", true}} {
+	}{{"status", false}, {"databases", false}, {"proxy_config", false}, {"proxy_activity", false}, {"probe", false}, {"promote", true}, {"fence", true}, {"proxy_pause", true}} {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		_, err := r.Control(ctx, &agentpb.DatabaseControl{ContainerId: "c1", Kind: "postgres", Op: tc.op})
 		cancel()

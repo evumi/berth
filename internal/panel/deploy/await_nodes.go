@@ -45,6 +45,7 @@ func (r *run) awaitNodeList(ctx context.Context, bound [][]string) error {
 				unpark, release = r.o.parkSlot() // waiting must not hold a worker slot
 				defer release()
 			}
+			r.o.resumeLeftBehind(ctx, r)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -100,6 +101,27 @@ func (r *run) boundNodes(ctx context.Context) ([][]string, error) {
 		out = append(out, r.only)
 	}
 	return out, nil
+}
+
+// resumeLeftBehind looks for proxies of the run's database that an interrupted deployment left
+// paused, on the nodes that are connected already: this run holds the service's slot, so the
+// passes that would find them do not get in, and their clients would wait as long as the run. A
+// proxy that is known to run is left alone.
+func (o *Orchestrator) resumeLeftBehind(ctx context.Context, r *run) {
+	if r.svc == nil || r.env == nil || !databases.Replicated(r.svc) || o.cfg.ReadRouteInterval < 0 {
+		return
+	}
+	k := redisTarget{os: r.os, svc: r.svc, env: r.env.ID}
+	var err error
+	switch r.svc.Source.DatabaseKind {
+	case "postgres":
+		err = o.settleWriteRoute(ctx, k)
+	case "mysql":
+		err = o.settleMembers(ctx, k)
+	}
+	if err != nil && ctx.Err() == nil {
+		o.log.Warn("resume database proxies left paused", "service", r.svc.ID, "err", err)
+	}
 }
 
 // comingBack names a node to wait for when none of nodes takes work now. "": one does, or none is

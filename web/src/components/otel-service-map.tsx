@@ -19,6 +19,7 @@ import {
   Share2,
 } from 'lucide-react'
 import { useOTelText } from '@/i18n/otel'
+import { servingAfterFailedDeploy } from '@/lib/release-state'
 import {
   fmtDurationMs,
   fmtErrorRate,
@@ -140,11 +141,16 @@ function formatServiceRuntime(
 ): { tone: RuntimeTone; label: string } {
   if (svc.paused) return { tone: 'neutral', label: t.mapPaused }
   if (!env?.status) return { tone: 'neutral', label: t.mapNotDeployed }
-  if (env.runtime_status === 'unhealthy' || env.status === 'failed') {
+  if (env.runtime_status === 'unhealthy') {
     return { tone: 'danger', label: t.mapFailed }
   }
   if (env.runtime_status === 'degraded') {
     return { tone: 'warn', label: t.mapDegraded }
+  }
+  if (env.status === 'failed') {
+    return servingAfterFailedDeploy(env, svc.kind === 'static')
+      ? { tone: 'warn', label: t.mapServingDeployFailed }
+      : { tone: 'danger', label: t.mapFailed }
   }
   if (env.status === 'live' || env.status === 'healthy') {
     const target = Math.max(1, svc.replicas || 1)

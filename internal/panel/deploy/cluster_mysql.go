@@ -92,6 +92,7 @@ func (mysqlEngine) hold(ctx context.Context, c *cluster) error {
 func (mysqlEngine) release(ctx context.Context, c *cluster) error {
 	for _, m := range c.members {
 		if m.PromotionPending {
+			c.mayBePaused(c.proxyList()...)
 			return errors.New("promotion outcome is unknown; proxies remain paused")
 		}
 	}
@@ -100,6 +101,7 @@ func (mysqlEngine) release(ctx context.Context, c *cluster) error {
 	for _, p := range c.proxyList() {
 		for _, a := range aliases {
 			if _, err := c.control(ctx, p, "proxy_resume", a, ""); err != nil {
+				c.mayBePaused(p)
 				errs = append(errs, err)
 			}
 		}

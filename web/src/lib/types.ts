@@ -906,13 +906,15 @@ export interface ServiceEnvStatus {
   static_bundle_size?: number
   /** Current availability, independent of the last deployment outcome. */
   runtime_status?: 'unhealthy' | 'degraded'
+  /** Present when the latest deployment failed; says nothing about whether the service is up. */
+  last_failure?: { deployment_id: string; at: string; reason?: string }
   /** Ingress nodes that answered 503 for this environment although its containers are healthy. */
   ingress_outages?: IngressOutage[]
   /** When the latest deployment finished (or was created, while it runs). */
   updated_at?: string
   /** https URL: first custom domain, else the generated hostname. */
   url?: string
-  /** Healthy instances of the live deployment. */
+  /** Healthy instances of the live deployment; of a clustered database, its healthy members. */
   instances: number
 }
 

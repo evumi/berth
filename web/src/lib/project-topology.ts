@@ -16,6 +16,7 @@ import {
   type SharedDatabase,
 } from './types'
 import { safeHttpUrl } from './utils'
+import { servingAfterFailedDeploy } from './release-state'
 
 export type CanvasNodeKind =
   | 'domain'
@@ -61,6 +62,8 @@ export interface ProjectCanvasNode {
   service?: ServiceWithStatus
   /** Active environment status for the selected project environment. */
   envStatus?: ServiceEnvStatus
+  /** The last deployment failed; runtimeState says separately whether the service is up. */
+  deployFailure?: { deploymentId: string; at: string; reason?: string }
   /** Database metadata when fetched via GET /services/{id}/links. */
   dbView?: DatabaseView
   /** Cross-project shared database metadata when kind === 'shared_database'. */
@@ -218,8 +221,9 @@ export function pickEnvStatus(svc: ServiceWithStatus, environmentId?: string): S
 export function classifyRuntimeState(svc: ServiceWithStatus, env?: ServiceEnvStatus): CanvasRuntimeState {
   if (svc.paused) return 'paused'
   if (!env?.status) return 'idle'
-  if (env.runtime_status === 'unhealthy' || env.status === 'failed') return 'failed'
+  if (env.runtime_status === 'unhealthy') return 'failed'
   if (env.runtime_status === 'degraded') return 'degraded'
+  if (env.status === 'failed') return servingAfterFailedDeploy(env, svc.kind === 'static') ? 'running' : 'failed'
   if (env.status === 'queued' && env.awaiting_approval) return 'awaiting_approval'
   if (ACTIVE_BUILD_STATUSES.has(env.status)) return 'building'
   if (env.status === 'live' || env.status === 'healthy') return 'running'
@@ -485,6 +489,11 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       subtitle: formatServiceSubtitle(svc, locale),
       service: svc,
       envStatus: env,
+      deployFailure: env?.last_failure && {
+        deploymentId: env.last_failure.deployment_id,
+        at: env.last_failure.at,
+        reason: env.last_failure.reason,
+      },
       dbView,
       publicUrl: safeUrl,
       domainHost: host,

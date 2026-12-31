@@ -405,6 +405,7 @@ export const ja: Messages = {
   },
   runtimeStatus: { unhealthy: '異常', degraded: '機能低下' },
   runtimeStatusHelp: '現在のインスタンスがヘルスチェックに合格していません。デプロイ成功は現在の可用性を保証するものではありません。',
+  releaseFailure: { serving: '稼働中。前回のデプロイは失敗しました', short: '前回のデプロイは失敗', view: 'デプロイを表示' },
   ingressOutage: {
     ongoing: (node: string, host: string, since: string, n: number) => `イングレス ${node} がこのサービスに到達できません。${since} から ${host} に 503 を返しています（${n} 件）。`,
     ended: (node: string, host: string, since: string, until: string, n: number) => `イングレス ${node} がこのサービスに到達できませんでした。${since} から ${until} まで ${host} に 503 を返しました（${n} 件）。`,
@@ -420,7 +421,7 @@ export const ja: Messages = {
     healthy: '新しいバージョンが正常に応答しています',
     switching: 'トラフィックを新しいバージョンへ切り替えています',
     live: '新しいバージョンがユーザーへ配信中です',
-    failed: '失敗しました。以前のバージョンが引き続き稼働しています',
+    failed: 'デプロイは成功しませんでした',
     rolled_back: '以前のバージョンへ戻しました',
     superseded: '新しいデプロイに置き換えられました',
     cancelled: '手動でキャンセルされました',

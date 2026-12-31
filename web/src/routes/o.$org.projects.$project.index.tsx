@@ -14,6 +14,7 @@ import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { canEditArchitecture, canWriteEnv, useEffectiveProjectRole, useMe } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { DeployStatusBadge, PageHeader, Segmented } from '@/components/common'
+import { servingAfterFailedDeploy } from '@/lib/release-state'
 import { PreviewBanner, PreviewList, envLabel, pullRequestUrl, visibleEnvs } from '@/components/preview'
 import { ProjectCanvas } from '@/components/project-canvas'
 import { SourceIcon, SourceLine } from '@/components/source'
@@ -338,7 +339,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
             >
               {service.name}
             </Link>
-            <DeployStatusBadge paused={service.paused} sleeping={(!env || env.kind === 'production') && !!service.sleeping} runtimeStatus={st?.runtime_status} status={status} className="relative z-10 -mt-0.5" />
+            <DeployStatusBadge paused={service.paused} sleeping={(!env || env.kind === 'production') && !!service.sleeping} runtimeStatus={st?.runtime_status} servingAfterFailure={servingAfterFailedDeploy(st, isStatic)} status={status} className="relative z-10 -mt-0.5" />
           </div>
           <SourceLine kind={service.kind} source={service.source} className="mt-0.5 flex" />
         </div>
@@ -361,6 +362,8 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
       <div className="mt-auto flex items-center gap-3 border-t border-border-light px-4 py-2.5 font-desc text-sm text-description">
         {isStatic ? <StaticSummary status={st} /> : <span>{t.project.replicas(service.replicas)}</span>}
         {st?.url && internal && <Badge tone="outline">{t.project.internal}</Badge>}
+        {/* The badge above says "degraded"; the failed release is a second fact. */}
+        {st?.runtime_status === 'degraded' && st.last_failure && <span className="text-warning-fg">{t.releaseFailure.short}</span>}
         {st?.updated_at && <span className="ml-auto tabular-nums" title={st.updated_at}>{relTime(lang, st.updated_at)}</span>}
       </div>
     </article>
