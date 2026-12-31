@@ -36,6 +36,10 @@ var (
 	probeTimeout  = 2 * time.Second
 	probeRetry    = 100 * time.Millisecond // first delay between two probes, doubled each time
 	probeRetryMax = 2 * time.Second
+	// settleTime is how long the stream must be quiet after the engine answered (Forward).
+	// settleMax bounds the wait on a stream that is never quiet.
+	settleTime = 50 * time.Millisecond
+	settleMax  = time.Second
 )
 
 // Probe reports nil when the engine serves a new connection.
@@ -108,15 +112,19 @@ var ErrStreamClosed = errors.New("event stream closed")
 // or the stream does (its error). It holds back an exit or a stop, and what follows it, until
 // probe says that the engine still serves. When the stream ends first, the engine was going down
 // and took the containers with it: the held messages are dropped, and the caller finds the
-// exited containers once it is connected again. A nil probe holds nothing back.
+// exited containers once it is connected again. The next engine may answer the probe while the end
+// of this stream is still to be read, so the stream must also be quiet for a moment (settleTime).
+// A nil probe holds nothing back.
 func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit func(events.Message)) error {
 	pctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	var (
 		held   []events.Message
-		asked  int           // how many of held had arrived when the running probe began
-		answer chan struct{} // nil: no probe runs
+		asked  int              // how many of held had arrived when the running probe began
+		answer chan struct{}    // nil: no probe runs
+		quiet  <-chan time.Time // nil: not waiting for a quiet stream
+		latest time.Time        // when that wait ends in any case
 	)
 	ask := func() {
 		answered := make(chan struct{})
@@ -126,6 +134,15 @@ func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit fun
 				close(answered)
 			}
 		})
+	}
+	hold := func(m events.Message) {
+		held = append(held, m)
+		switch {
+		case quiet != nil && time.Now().Before(latest):
+			quiet = time.After(settleTime)
+		case quiet == nil && answer == nil:
+			ask()
+		}
 	}
 	for {
 		select {
@@ -141,19 +158,29 @@ func Forward(ctx context.Context, res client.EventsResult, probe Probe, emit fun
 				emit(m)
 				continue
 			}
-			held = append(held, m)
-			if answer == nil {
-				ask()
-			}
+			hold(m)
 		case <-answer:
 			answer = nil
+			quiet, latest = time.After(settleTime), time.Now().Add(settleMax)
+		case <-quiet:
 			// With socket activation a connection made during the shutdown waits for the next
-			// daemon, which may answer it. The stream of the old one has ended by then.
+			// daemon, which may answer it. The stream of the old one has ended by then, but an agent
+			// that was busy may not have read that far.
 			select {
 			case err := <-res.Err:
 				return streamEnd(ctx, err)
+			case m, ok := <-res.Messages:
+				if !ok {
+					return streamEnd(ctx, nil)
+				}
+				if time.Now().Before(latest) {
+					hold(m)
+					continue
+				}
+				held = append(held, m)
 			default:
 			}
+			quiet = nil
 			n := asked
 			for n < len(held) && !ends(held[n]) {
 				n++
