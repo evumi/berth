@@ -335,6 +335,9 @@ type Orchestrator struct {
 	recoverMu  sync.Mutex           // taken before mu, never while holding it
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
 	exitLogs   map[string]*exitLog  // instance id -> recorded exits (exits.go), guarded by recoverMu
+	// exitedMembers: node id -> database members reported since the last batch (enginestop.go),
+	// guarded by recoverMu.
+	exitedMembers map[string][]exitedInstance
 
 	fw forwarderState    // cluster_forwarder.go
 	rr readRouteState    // readroute.go

@@ -3328,9 +3328,12 @@ type RunningContainer struct {
 	// The container was created on its environment's network but is no longer attached to it (Docker
 	// 29.0 to 29.9 drops the network when a start fails). Running, it reaches nothing and nothing
 	// reaches it; RecoverContainer reconnects it.
-	NetworkLost   bool `protobuf:"varint,6,opt,name=network_lost,json=networkLost,proto3" json:"network_lost,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NetworkLost bool `protobuf:"varint,6,opt,name=network_lost,json=networkLost,proto3" json:"network_lost,omitempty"`
+	// An operator stopped the container (docker stop, podman stop) and nothing started it since:
+	// it must stay down. Older agents never set it.
+	StoppedOutside bool `protobuf:"varint,7,opt,name=stopped_outside,json=stoppedOutside,proto3" json:"stopped_outside,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RunningContainer) Reset() {
@@ -3401,6 +3404,13 @@ func (x *RunningContainer) GetExtraBackendAddrs() map[int32]string {
 func (x *RunningContainer) GetNetworkLost() bool {
 	if x != nil {
 		return x.NetworkLost
+	}
+	return false
+}
+
+func (x *RunningContainer) GetStoppedOutside() bool {
+	if x != nil {
+		return x.StoppedOutside
 	}
 	return false
 }
@@ -6907,8 +6917,12 @@ type ContainerEvent struct {
 	// without a fixed port). Empty when there is none or it could not be read.
 	BackendAddr       string           `protobuf:"bytes,6,opt,name=backend_addr,json=backendAddr,proto3" json:"backend_addr,omitempty"`
 	ExtraBackendAddrs map[int32]string `protobuf:"bytes,7,rep,name=extra_backend_addrs,json=extraBackendAddrs,proto3" json:"extra_backend_addrs,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // start: as RunningContainer.extra_backend_addrs
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The agent did not see this happen: it found the container like this when it (re)connected to
+	// the engine, which was restarted, crashed or booted with the node. A die is then not a crash
+	// of the application. Older panels read it as an ordinary die or stop.
+	Missed        bool `protobuf:"varint,8,opt,name=missed,proto3" json:"missed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ContainerEvent) Reset() {
@@ -6988,6 +7002,13 @@ func (x *ContainerEvent) GetExtraBackendAddrs() map[int32]string {
 		return x.ExtraBackendAddrs
 	}
 	return nil
+}
+
+func (x *ContainerEvent) GetMissed() bool {
+	if x != nil {
+		return x.Missed
+	}
+	return false
 }
 
 // ExecOutput is terminal output of an exec session (stream_id = the ExecStart request_id),
@@ -11917,9 +11938,13 @@ func (x *RegistryAuth) GetCaPem() string {
 }
 
 type StopContainer struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ContainerId   string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
-	GraceSeconds  int32                  `protobuf:"varint,2,opt,name=grace_seconds,json=graceSeconds,proto3" json:"grace_seconds,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId  string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	GraceSeconds int32                  `protobuf:"varint,2,opt,name=grace_seconds,json=graceSeconds,proto3" json:"grace_seconds,omitempty"`
+	// The container must stay down until it is replaced or started by hand: it was stopped to close
+	// a published port. The agent remembers it like an operator's stop (stopped_outside), so a
+	// panel restart does not bring it back. Older agents ignore it.
+	KeepStopped   bool `protobuf:"varint,3,opt,name=keep_stopped,json=keepStopped,proto3" json:"keep_stopped,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11966,6 +11991,13 @@ func (x *StopContainer) GetGraceSeconds() int32 {
 		return x.GraceSeconds
 	}
 	return 0
+}
+
+func (x *StopContainer) GetKeepStopped() bool {
+	if x != nil {
+		return x.KeepStopped
+	}
+	return false
 }
 
 // RecoverContainer starts a managed container that exited and that Docker is not restarting
@@ -12061,6 +12093,7 @@ func (x *RecoverContainer) GetNetworkAliases() []string {
 
 // RecoverContainerResult: outcome is started | running | restarting | not_found | mismatch.
 // Health-aware requests also return healthy | unhealthy | exited | paused | changed.
+// stopped_outside: an operator stopped the container, so it was not started.
 // A failed start is ok=false with the error. The other fields describe the container as found
 // before any action.
 type RecoverContainerResult struct {
@@ -25521,7 +25554,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06misses\x18\x03 \x01(\x03R\x06misses\x12\x15\n" +
 	"\x05bytes\x18\xfc\x02 \x01(\x03R\x05bytes\x12\x19\n" +
 	"\aentries\x18\xfd\x02 \x01(\x03R\aentries\x12\x19\n" +
-	"\astorage\x18\xfe\x02 \x01(\bR\astorage\"\xe1\x02\n" +
+	"\astorage\x18\xfe\x02 \x01(\bR\astorage\"\x8a\x03\n" +
 	"\x10RunningContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
@@ -25529,7 +25562,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12!\n" +
 	"\fbackend_addr\x18\x04 \x01(\tR\vbackendAddr\x12g\n" +
 	"\x13extra_backend_addrs\x18\x05 \x03(\v27.berth.agent.v1.RunningContainer.ExtraBackendAddrsEntryR\x11extraBackendAddrs\x12!\n" +
-	"\fnetwork_lost\x18\x06 \x01(\bR\vnetworkLost\x1aD\n" +
+	"\fnetwork_lost\x18\x06 \x01(\bR\vnetworkLost\x12'\n" +
+	"\x0fstopped_outside\x18\a \x01(\bR\x0estoppedOutside\x1aD\n" +
 	"\x16ExtraBackendAddrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf7\x0e\n" +
@@ -25858,7 +25892,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"atUnixNano\x12\x16\n" +
 	"\x06stderr\x18\x05 \x01(\bR\x06stderr\x12\x12\n" +
 	"\x04data\x18\x06 \x01(\fR\x04data\x12\x10\n" +
-	"\x03eof\x18\a \x01(\bR\x03eof\"\xf2\x02\n" +
+	"\x03eof\x18\a \x01(\bR\x03eof\"\x8a\x03\n" +
 	"\x0eContainerEvent\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
@@ -25867,7 +25901,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\texit_code\x18\x04 \x01(\x05R\bexitCode\x12\x17\n" +
 	"\aat_unix\x18\x05 \x01(\x03R\x06atUnix\x12!\n" +
 	"\fbackend_addr\x18\x06 \x01(\tR\vbackendAddr\x12e\n" +
-	"\x13extra_backend_addrs\x18\a \x03(\v25.berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntryR\x11extraBackendAddrs\x1aD\n" +
+	"\x13extra_backend_addrs\x18\a \x03(\v25.berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntryR\x11extraBackendAddrs\x12\x16\n" +
+	"\x06missed\x18\b \x01(\bR\x06missed\x1aD\n" +
 	"\x16ExtraBackendAddrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb7\x01\n" +
@@ -26305,10 +26340,11 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06server\x18\x01 \x01(\tR\x06server\x12\x1a\n" +
 	"\busername\x18\x02 \x01(\tR\busername\x12\x1a\n" +
 	"\bpassword\x18\x03 \x01(\tR\bpassword\x12\x15\n" +
-	"\x06ca_pem\x18\x04 \x01(\tR\x05caPem\"W\n" +
+	"\x06ca_pem\x18\x04 \x01(\tR\x05caPem\"z\n" +
 	"\rStopContainer\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12#\n" +
-	"\rgrace_seconds\x18\x02 \x01(\x05R\fgraceSeconds\"\xfc\x01\n" +
+	"\rgrace_seconds\x18\x02 \x01(\x05R\fgraceSeconds\x12!\n" +
+	"\fkeep_stopped\x18\x03 \x01(\bR\vkeepStopped\"\xfc\x01\n" +
 	"\x10RecoverContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +

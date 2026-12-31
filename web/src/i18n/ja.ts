@@ -1528,7 +1528,7 @@ export const ja: Messages = {
     },
   },
   nodes: {
-    tabs: { label: 'ノードセクション', nodes: 'ノード', overview: '概要', panel: 'パネルとネットワーク' },
+    tabs: { label: 'ノードセクション', nodes: 'ノード', overview: '概要', mesh: 'メッシュ', panel: 'パネル' },
     title: 'ノード',
     subtitle: 'サービスを実行するマシンです。マシンを追加すると処理能力を増やせます。',
     add: 'ノードを追加',

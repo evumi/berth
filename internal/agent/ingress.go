@@ -16,6 +16,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/agent/engine"
+	"github.com/evumi/berth/internal/agent/stops"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/types/container"
@@ -33,6 +34,15 @@ type ingressSetup struct {
 	cli    *client.Client
 	lease  *time.Timer
 	closed bool
+
+	// ingressNode is whether the node was an ingress node when the agent started.
+	ingressNode bool
+	// stops records an operator's stop of Traefik (ingressrecover.go).
+	stops *stops.Ledger
+	// watched is when the running watch of Traefik's events began.
+	watched time.Time
+	// engineProbe is set by tests; nil: the probe of cfg.Engine.
+	engineProbe stops.Probe
 
 	// upgrade is the image upgrade begun at agent start (traefikupgrade.go); nil: none. Set
 	// before the agent takes commands.

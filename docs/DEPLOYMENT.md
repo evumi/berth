@@ -934,6 +934,32 @@ redeployed by hand. The rollback runs HAProxy again (envproxies and Redis proxie
 needs the pinned HAProxy image: node cleanup never removes it (under any name), but a node that never had it and
 cannot reach Docker Hub needs it loaded first ("Deployment still uses HAProxy after an upgrade").
 
+### Restarting Docker, and stopping a container by hand
+
+After Docker restarts, is upgraded or crashes, Berth brings back what ran before: the agent starts
+the node's Traefik, and the panel starts the service instances and says so on each deployment's
+timeline. This takes a few seconds after Docker answers again and needs no action. Paused and sleeping
+services stay down.
+
+A container you stop yourself (`docker stop` or `podman stop`) stays down, also after a restart of
+Docker, the agent or the panel:
+
+- `berth-traefik`: every site on this node is unreachable until you run `docker start berth-traefik`.
+- A service instance: the console shows "Stopped outside Berth". Start the container again or
+  redeploy the service. To take a service down for longer, pause it in the console instead.
+
+**Exception with Docker:** Berth can only notice your stop while `berth-agent` is running and
+connected to Docker. If you stop the container while the agent is stopped (or just before you stop
+Docker itself), the agent cannot tell who did it and starts the container again. Stop it
+once more while the agent runs. To keep Traefik down in any case, change its restart policy:
+
+```bash
+sudo docker update --restart=no berth-traefik
+```
+
+Undo that with `--restart=unless-stopped` and start the container. Podman records your stop itself
+and has no such exception.
+
 ### Upgrades and offline installation
 
 - Release with memory reservations: team memory quotas count each service's reservation. It defaults to the whole limit, so nothing changes until you lower it. The order in which a node that is out of memory stops containers needs an upgraded agent and is set when a container is created. A container created before the upgrade is stopped **last**, after redeployed databases, so once the agents are upgraded **redeploy every service, databases included** (ARCHITECTURE "Memory reservations and OOM priority").

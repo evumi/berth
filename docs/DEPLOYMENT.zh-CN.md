@@ -849,6 +849,23 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
 
 回退会重新运行 HAProxy（envproxy 和 Redis proxy），每个节点都需要固定版本的 HAProxy 镜像：节点清理从不删除它（无论叫什么名字），但从未有过该镜像且访问不了 Docker Hub 的节点需要先手工导入（见“升级后部署仍使用 HAProxy”）。
 
+### 重启 Docker，以及手动停止容器
+
+Docker 重启、升级或崩溃后，Berth 会把之前在运行的内容恢复：Agent 启动本节点的 Traefik，面板启动服务实例，并在对应部署的时间线上写明。Docker 恢复响应后几秒内完成，不需要操作。已暂停和休眠的服务保持停止。
+
+你自己停掉的容器（`docker stop` 或 `podman stop`）会保持停止，重启 Docker、Agent 或面板都不会把它拉起来：
+
+- `berth-traefik`：在你执行 `docker start berth-traefik` 之前，本节点上的所有站点都无法访问。
+- 服务实例：控制台显示 “Stopped outside Berth”。重新启动该容器，或重新部署服务。想长时间停掉一个服务，请在控制台里暂停它。
+
+**Docker 下的例外：** 只有 `berth-agent` 正在运行并且连着 Docker 时，Berth 才能看到你的停止操作。如果你在 Agent 停止期间停掉容器（或者停掉容器后马上停止 Docker），Agent 无法判断是谁停的，会把它重新启动。请在 Agent 运行时再停一次。如果要让 Traefik 在任何情况下都不启动，请修改它的重启策略：
+
+```bash
+sudo docker update --restart=no berth-traefik
+```
+
+要恢复，改回 `--restart=unless-stopped` 并启动容器。Podman 会自己记录你的停止操作，没有这个例外。
+
 ### 升级与离线安装
 
 - 带内存预留的版本：团队内存配额改按每个服务的预留计算。预留默认等于整个上限，不调低就没有变化。节点内存用完时停容器的先后顺序需要新 agent，并且在创建容器时才设定。升级前创建的容器会**最后**才被停，排在重新部署过的数据库之后，所以 agent 升级完后要**把所有服务重新部署一次，数据库也包括在内**（见 ARCHITECTURE “Memory reservations and OOM priority”）。

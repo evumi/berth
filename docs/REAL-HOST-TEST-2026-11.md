@@ -300,7 +300,7 @@ Still not verified on real hosts: the S3 gateway moving to another member while 
 
 None of these block 0.2.0; they are in the release notes or the docs.
 
-- **Operator stops do not survive a panel restart**: an instance stopped with `podman stop` / `docker stop` is started again after the panel restarts; fixing it needs a storage or protocol change.
+- **Operator stops do not survive a panel restart**: an instance stopped with `podman stop` / `docker stop` is started again after the panel restarts; fixing it needs a storage or protocol change. (Changed since: the agent remembers the stops it sees; see "Engine restarts and stops by hand" in ARCHITECTURE.md.)
 - **Limits of the PostgreSQL panel store**: no panel move, no in-panel self-update and no panel backups; run `pg_dump` yourself and back up `master.key` and `ca/`.
 - **PITR is phase 1 only**: production environments on PostgreSQL 15–18 only; MySQL, MongoDB, restore drills and archive encryption are not done.
 - **The control node still needs Docker**: worker and ingress nodes can all be Podman ([#109](https://github.com/evumi/berth/issues/109), CONTAINER-ENGINE-PLAN phase 6).

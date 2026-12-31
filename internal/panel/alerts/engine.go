@@ -194,8 +194,8 @@ func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }
 // container, not a crash, so it takes the exit back.
 func (m *Manager) ContainerEvent(_ string, ev *agentpb.ContainerEvent) {
 	id := ev.GetInstanceId()
-	if id == "" {
-		return
+	if id == "" || ev.GetMissed() {
+		return // missed: the container went down with its engine, not by itself
 	}
 	now := m.cfg.Now()
 	m.mu.Lock()

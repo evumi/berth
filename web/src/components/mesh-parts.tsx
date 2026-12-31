@@ -21,7 +21,7 @@ export function useMesh(enabled: boolean) {
     if (was.current && !restarting) void qc.invalidateQueries()
     was.current = restarting
   }, [restarting, qc])
-  return { status: query.data, pending: enabled && query.isPending, stale: query.isError && !restarting, restarting }
+  return { status: query.data, pending: enabled && query.isPending, stale: query.isError && !restarting, restarting, error: query.error, refetch: query.refetch }
 }
 
 /** Why the mesh API refused a call, in the page's language when it knows the reason. */

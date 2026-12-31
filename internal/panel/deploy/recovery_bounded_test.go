@@ -183,6 +183,11 @@ func TestRecoveryGates(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"paused", nil, func(t *testing.T, e *tenv, _ *core.Deployment, inst core.Instance) {
+			if err := e.st.Org(e.org).SetServicePaused(ctx, inst.ServiceID, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"environment sleeping", nil, func(t *testing.T, e *tenv, _ *core.Deployment, _ core.Instance) {
 			if err := e.st.Org(e.org).UpdateEnvironmentStatus(ctx, e.env, core.EnvActive, core.EnvSleeping, "", time.Time{}); err != nil {
 				t.Fatal(err)
@@ -215,6 +220,13 @@ func TestRecoveryGates(t *testing.T) {
 			tt.prep(t, e, d, inst)
 			// The event itself saw a healthy instance: the gate is the re-read at fire time.
 			e.o.scheduleRecovery(inst, "node1", inst.ContainerID, 0)
+			waitRecovers(t, e, ra, 0)
+			if tt.name == "newer deployment queued" {
+				return // tried again until that deployment ended: TestEngineRestartDuringADeployment
+			}
+			// Neither does a restart of the container engine bring it back.
+			missed(e, "node1", inst, 137)
+			e.o.scheduleRecoveryOf(inst, "node1", inst.ContainerID, 0, causeEngine)
 			waitRecovers(t, e, ra, 0)
 		})
 	}
@@ -337,14 +349,22 @@ func TestRecoveryDisabled(t *testing.T) {
 func TestRecoveryKeepsAllowlistClosureStopped(t *testing.T) {
 	e := newTestEnv(t, 1)
 	ra, _, inst := liveOne(t, e, "svc_ra", nil)
+	keepStopped := false
 	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 		if m.GetExternalAllowlist() != nil {
 			return nil, errors.New("iptables: permission denied"), true
+		}
+		if s := m.GetStop(); s != nil {
+			keepStopped = s.GetKeepStopped()
 		}
 		return ra.hook(node, m)
 	})
 	if err := e.o.SetExternalAllowlist(t.Context(), e.org, inst.ID, 15432, 5432, []string{"203.0.113.0/24"}, false); err == nil {
 		t.Fatal("allowlist failure not reported")
+	}
+	// The agent keeps it for a restarted panel, which has forgotten.
+	if !keepStopped {
+		t.Fatal("the agent was not told to keep the container stopped")
 	}
 	n, _ := e.st.System().Node(t.Context(), "node1")
 	e.o.OnHello(t.Context(), *n, &agentpb.Hello{NodeId: "node1", Containers: []*agentpb.RunningContainer{

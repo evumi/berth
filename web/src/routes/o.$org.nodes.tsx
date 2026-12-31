@@ -45,12 +45,12 @@ import { Field, Input, Radio } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
 // The node list is the default: it is what most visits are for.
-const NODE_TABS = ['nodes', 'overview', 'panel'] as const
+const NODE_TABS = ['nodes', 'overview', 'mesh', 'panel'] as const
 type NodeTab = (typeof NODE_TABS)[number]
 
 export const Route = createFileRoute('/o/$org/nodes')({
   validateSearch: (s: Record<string, unknown>): { tab?: Exclude<NodeTab, 'nodes'> } =>
-    s.tab === 'overview' || s.tab === 'panel' ? { tab: s.tab } : {},
+    s.tab === 'overview' || s.tab === 'mesh' || s.tab === 'panel' ? { tab: s.tab } : {},
   component: NodesPage,
 })
 
@@ -313,7 +313,7 @@ function MeshAlerts({ org, issues }: { org: string; issues: MeshIssue[] }) {
           title={title}
           action={
             <Button asChild size="sm">
-              <Link to="/o/$org/nodes" params={{ org }} search={{ tab: 'panel' }}>{t.mesh.viewCard}</Link>
+              <Link to="/o/$org/nodes" params={{ org }} search={{ tab: 'mesh' }}>{t.mesh.viewCard}</Link>
             </Button>
           }
         >
@@ -530,8 +530,8 @@ function NodesPage() {
               </Link>
             ))}
           </nav>
-          {/* The mesh card on the panel tab shows them itself. */}
-          {tab !== 'panel' && <MeshAlerts org={org} issues={critical} />}
+          {/* The mesh card shows them itself. */}
+          {tab !== 'mesh' && <MeshAlerts org={org} issues={critical} />}
           {tab === 'overview' && (
             <div className="flex flex-col gap-6">
               {items.length > 0 && <NodeOverview nodes={items} />}
@@ -539,18 +539,22 @@ function NodesPage() {
               <NodeResourcePanel />
             </div>
           )}
+          {tab === 'mesh' && (
+            mesh.status ? (
+              <MeshCard org={org} status={mesh.status} stale={mesh.stale} restarting={mesh.restarting} onSetup={() => setSettingUp(true)} />
+            ) : mesh.error ? (
+              <ErrorState error={mesh.error} onRetry={() => mesh.refetch()} />
+            ) : (
+              <TableSkeleton rows={2} cols={4} />
+            )
+          )}
           {tab === 'panel' && (
             <div className="flex flex-col gap-8">
               <div className="grid items-start gap-8 xl:grid-cols-2">
                 <PanelEndpointsCard nodes={items} />
                 <PanelBackendsCard />
               </div>
-              {mesh.status && (
-                <div className="border-t border-border-light pt-8">
-                  <MeshCard org={org} status={mesh.status} stale={mesh.stale} restarting={mesh.restarting} onSetup={() => setSettingUp(true)} />
-                </div>
-              )}
-              <div className="border-t border-border-light pt-8">
+              <div className="border-t border-border-light pt-8 empty:hidden">
                 <PanelMoveCard nodes={items} />
               </div>
             </div>

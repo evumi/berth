@@ -131,3 +131,53 @@ func TestHelloQueuesRedeployForReplicatedDatabase(t *testing.T) {
 		}
 	}
 }
+
+// The health check takes a restarted proxy out of the routes for a while. A panel restart or a
+// Hello at that moment must not take it for a leftover of the deployment that created it.
+func TestSweepKeepsAWithdrawnProxy(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status core.DeployStatus // of the deployment that created the proxy
+		second bool              // another proxy serves on the node
+		state  core.InstanceState
+		want   core.InstanceState
+	}{
+		{"kept across a deployment", core.DeploySuperseded, false, core.InstanceHealthy, core.InstanceHealthy},
+		{"left serving by a failed deployment", core.DeployFailed, false, core.InstanceHealthy, core.InstanceHealthy},
+		{"next to the proxy that serves", core.DeploySuperseded, true, core.InstanceHealthy, core.InstanceStopped},
+		{"draining", core.DeploySuperseded, false, core.InstanceDraining, core.InstanceStopped},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			e := newTestEnv(t, 1)
+			pgCluster(e, "svc_db1", 1)
+			e.wait(e.queue("svc_db1", nil).ID, core.DeployLive)
+			e.wait(e.queue("svc_db1", nil).ID, core.DeployLive)
+			e.settle()
+			os := e.st.Org(e.org)
+			proxy := e.live("svc_db1")[databases.ProxyMember][0]
+			if err := os.UpdateDeploymentStatus(ctx, proxy.DeploymentID, core.DeploySuperseded, tt.status, "", e.o.cfg.Now()); err != nil && tt.status != core.DeploySuperseded {
+				t.Fatal(err)
+			}
+			if tt.second {
+				other := proxy
+				other.ID, other.ContainerID = "ins_other", "ctr-other"
+				if err := os.CreateInstance(ctx, &other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.UpdateInstanceRouting(ctx, proxy.ID, core.InstanceHealthy, tt.state, 0); err != nil {
+				t.Fatal(err)
+			}
+			e.o.mu.Lock()
+			clear(e.o.inflight) // the restarted panel does not know what earlier deployments started
+			e.o.mu.Unlock()
+			for _, node := range []string{"", "node1"} { // a panel start, a Hello
+				e.o.sweepLeftovers(ctx, node)
+			}
+			if got, err := os.Instance(ctx, proxy.ID); err != nil || got.State != tt.want {
+				t.Fatalf("proxy = %+v, %v; want %s", got, err, tt.want)
+			}
+		})
+	}
+}

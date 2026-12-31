@@ -191,6 +191,15 @@ func TestStopAfterExitIsNotACrash(t *testing.T) {
 	expect(t, w.eval())
 }
 
+// Restarts of the container engine take every container down; none of them crashed.
+func TestEngineRestartsAreNoCrashLoop(t *testing.T) {
+	w := newWorld(t)
+	for range 5 {
+		w.m.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: w.inst.ID, ContainerId: "c1", Action: "die", ExitCode: 137, Missed: true})
+	}
+	expect(t, w.eval())
+}
+
 func TestRestartDoesNotRepeatOrFalselyResolve(t *testing.T) {
 	w := newWorld(t)
 	w.die(3, w.inst.ID)

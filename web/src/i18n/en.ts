@@ -1528,7 +1528,7 @@ export const en: Messages = {
     },
   },
   nodes: {
-    tabs: { label: 'Nodes sections', nodes: 'Nodes', overview: 'Overview', panel: 'Panel & network' },
+    tabs: { label: 'Nodes sections', nodes: 'Nodes', overview: 'Overview', mesh: 'Mesh', panel: 'Panel' },
     title: 'Nodes',
     subtitle: 'The machines that run your services. Add machines to run more.',
     add: 'Add node',

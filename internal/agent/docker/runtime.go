@@ -27,6 +27,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/stops"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -50,6 +51,9 @@ type Options struct {
 	// network (the agent forwarder's DNS, eastwest.Manager.ContainerResolver); nil keeps
 	// Docker's defaults (a legacy container, no berth.resolver label).
 	Resolver func(ctx context.Context, network string) *ContainerResolver
+	// Stops records which containers an operator stopped; shared by every runtime of an agent,
+	// since a mesh join replaces the runtime. nil: this runtime's own, in memory.
+	Stops *stops.Ledger
 	// SnapshotDial limits S3 endpoints reached for sandbox workspace snapshots.
 	SnapshotDial netguard.Policy
 	// SandboxCheckpointDir overrides where gVisor memory checkpoints are stored on disk.
@@ -104,6 +108,8 @@ type Runtime struct {
 
 	removed             ttlSet // instance id -> removed by RemoveInstance (teardown.go)
 	panelStopped        ttlSet // instance id -> stopped by the panel (StopContainer), short-lived
+	stops               *stops.Ledger
+	engineProbe         stops.Probe
 	jobState            *jobJournal
 	jobStop             context.CancelFunc
 	jobDone             chan struct{}
@@ -173,12 +179,16 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	if opts.Stops == nil {
+		opts.Stops = stops.Open("", log)
+	}
 	pulls := opts.Pulls
 	if pulls == nil {
 		pulls = NewPullLedger("", log)
 	}
 	r := &Runtime{
 		cli: cli, engine: opts.Engine, engineInf: inf, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
+		stops: opts.Stops, engineProbe: stops.EngineProbe(opts.Engine),
 		redact: map[string][]string{}, prev: map[string]cpuSample{}, sbxPrev: map[string]sandboxCPUSample{}, snapshotDial: opts.SnapshotDial, warmClaims: map[string]warmClaim{}, sbxCheckpointDir: opts.SandboxCheckpointDir,
 	}
 	if opts.Engine.EngineKind() == engine.Podman {
@@ -290,6 +300,7 @@ func (r *Runtime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer,
 	out := make([]*agentpb.RunningContainer, 0, len(res.Items))
 	for _, c := range res.Items {
 		out = append(out, &agentpb.RunningContainer{
+			StoppedOutside:    r.stoppedOutside(ctx, c),
 			InstanceId:        c.Labels[LabelInstance],
 			ContainerId:       c.ID,
 			State:             string(c.State),
@@ -910,6 +921,10 @@ func (r *Runtime) StopContainer(ctx context.Context, req *agentpb.StopContainer)
 		unlock := r.locks.lock("inst:" + inst)
 		defer unlock()
 		r.markPanelStopped(inst)
+	}
+	r.stops.Own(ins.ID)
+	if req.GetKeepStopped() {
+		r.stops.Hold(ins.ID, time.Now()) // before the stop, which may finish after an error
 	}
 	_, err = r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {

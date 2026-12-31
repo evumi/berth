@@ -13,43 +13,121 @@ import (
 	"github.com/moby/moby/client"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/evumi/berth/internal/agent/stops"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
 // Events forwards lifecycle events of managed containers until ctx ends or the event stream
-// fails (the caller reconnects).
+// fails (the caller reconnects). It first reports the containers that exited unseen, with
+// ContainerEvent.missed: the engine restarts Berth's containers neither after its own restart nor
+// after its crash. Exits a shutdown of the engine causes are not forwarded (stops.Forward); the
+// next call reports them.
 func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)) error {
-	res := r.cli.Events(ctx, client.EventsListOptions{
-		Filters: client.Filters{}.Add("type", string(events.ContainerEventType)).Add("label", LabelInstance),
-	})
-	for {
-		select {
-		case <-ctx.Done():
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // ends the stream when the report fails
+	res, opened := stops.Subscribe(ctx, r.cli, r.engine.EngineKind(), client.Filters{}.Add("label", LabelInstance))
+	select {
+	case err := <-res.Err: // not subscribed: the next call reports what was missed
+		return fmt.Errorf("docker events: %w", err)
+	default:
+	}
+	if err := r.reportMissed(ctx, opened, emit); err != nil {
+		if ctx.Err() != nil {
 			return nil
-		case err := <-res.Err:
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("docker events: %w", err)
-		case m, ok := <-res.Messages:
-			if !ok {
-				return fmt.Errorf("docker events: stream closed")
-			}
-			if ev := toEvent(m); ev != nil {
-				switch ev.Action {
-				case string(events.ActionStart):
-					ev.BackendAddr, ev.ExtraBackendAddrs = r.currentBackend(ctx, ev.ContainerId)
-					r.invalidateCgroupMeta(ev.ContainerId)
-				case string(events.ActionDie), string(events.ActionStop), string(events.ActionOOM):
-					r.invalidateCgroupMeta(ev.ContainerId)
-				}
-				emit(ev)
-				if stop := r.userStop(ctx, ev); stop != nil {
-					emit(stop)
-				}
+		}
+		return fmt.Errorf("docker events: %w", err)
+	}
+	err := stops.Forward(ctx, res, r.engineProbe, func(m events.Message) { r.forwardEvent(ctx, m, emit) })
+	if err != nil {
+		return fmt.Errorf("docker events: %w", err)
+	}
+	return nil
+}
+
+func (r *Runtime) forwardEvent(ctx context.Context, m events.Message, emit func(*agentpb.ContainerEvent)) {
+	ev := toEvent(m)
+	if ev == nil {
+		return
+	}
+	switch ev.Action {
+	case string(events.ActionStart):
+		r.stops.Started(ev.ContainerId)
+		ev.BackendAddr, ev.ExtraBackendAddrs = r.currentBackend(ctx, ev.ContainerId)
+		r.invalidateCgroupMeta(ev.ContainerId)
+	case string(events.ActionDie):
+		r.stops.Exited(ev.ContainerId, stops.EventTime(m))
+		r.invalidateCgroupMeta(ev.ContainerId)
+	case string(events.ActionStop):
+		r.stops.Stopped(ev.ContainerId, stops.EventTime(m))
+		r.invalidateCgroupMeta(ev.ContainerId)
+	case string(events.ActionOOM):
+		r.invalidateCgroupMeta(ev.ContainerId)
+	}
+	emit(ev)
+	if stop := r.userStop(ctx, ev); stop != nil {
+		r.stops.Stopped(ev.ContainerId, stops.EventTime(m))
+		emit(stop)
+	}
+}
+
+// reportMissed emits a die for every exited container whose exit was not forwarded, and on Podman
+// a stop for one that a user stopped meanwhile. Exits from opened on come with the stream. A container an operator stopped is left out: its
+// stop was forwarded, and Hello carries it.
+func (r *Runtime) reportMissed(ctx context.Context, opened time.Time, emit func(*agentpb.ContainerEvent)) error {
+	ctx, cancel := context.WithTimeout(ctx, missedTimeout)
+	defer cancel()
+	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: managedFilter()})
+	if err != nil {
+		return fmt.Errorf("list containers: %w", err)
+	}
+	known := make(map[string]bool, len(res.Items))
+	for _, c := range res.Items {
+		known[c.ID] = true
+	}
+	r.stops.Keep(func(id string) bool { return known[id] })
+	for _, c := range res.Items {
+		if c.State != container.StateExited {
+			continue
+		}
+		ins, found, err := r.inspectManaged(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		if !found || ins.State == nil || ins.State.Status != container.StateExited {
+			continue
+		}
+		finished := stops.ParseTime(ins.State.FinishedAt)
+		if stops.OnStream(opened, finished) {
+			continue // whether it is an operator's stop is not known yet
+		}
+		if r.stops.Held(c.ID, stops.ParseTime(ins.State.StartedAt)) || r.stops.Reported(c.ID, finished) {
+			continue
+		}
+		ev := &agentpb.ContainerEvent{
+			InstanceId: ins.Config.Labels[LabelInstance], ContainerId: c.ID, Action: string(events.ActionDie),
+			ExitCode: int32(ins.State.ExitCode), AtUnix: finished.Unix(), Missed: true,
+		}
+		if !r.stops.IsOwn(c.ID) {
+			if stop := r.userStop(ctx, ev); stop != nil {
+				r.stops.Hold(c.ID, finished)
+				ev = stop
 			}
 		}
+		emit(ev)
 	}
+	return nil
+}
+
+// missedTimeout bounds reportMissed: the event stream is not read meanwhile.
+const missedTimeout = 30 * time.Second
+
+// stoppedOutside reports whether an operator stopped a listed container and it did not run since.
+func (r *Runtime) stoppedOutside(ctx context.Context, c container.Summary) bool {
+	if c.State != container.StateExited || !r.stops.Marked(c.ID) {
+		return false
+	}
+	ins, found, err := r.inspectManaged(ctx, c.ID)
+	return err == nil && found && ins.State != nil && r.stops.Held(c.ID, stops.ParseTime(ins.State.StartedAt))
 }
 
 // currentBackend is the backend address of a container that just started, and those of its

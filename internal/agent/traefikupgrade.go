@@ -117,11 +117,14 @@ func (p *ingressSetup) startTraefikUpgrade(ctx context.Context) {
 	}
 	u := &traefikUpgrade{done: make(chan struct{}), deadline: time.Now().Add(traefikUpgradeHold)}
 	p.upgrade = u
+	delay := traefikUpgradeRetry
 	go func() {
+		// Only a running container is upgraded; startRecovery retries a start that fails here.
+		p.startStoppedTraefik(ctx)
 		swapped, retry := p.reconcileTraefikImage(ctx)
 		u.swapped = swapped
 		close(u.done)
-		for delay := traefikUpgradeRetry; retry; delay = min(delay*2, traefikUpgradeRetryMax) {
+		for ; retry; delay = min(delay*2, traefikUpgradeRetryMax) {
 			select {
 			case <-ctx.Done():
 				return

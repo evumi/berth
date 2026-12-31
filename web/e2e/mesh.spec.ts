@@ -56,10 +56,15 @@ test('issues about one node are shown at that node only', async ({ page }) => {
   await expect(page.getByTestId('mesh-alert')).toHaveCount(0)
   await open(page, 'nodes', 'down')
   await expect(page.getByTestId('mesh-alert')).toHaveCount(1)
+  // It leads to the mesh tab, which has the card and says it there.
+  await page.getByTestId('mesh-alert').getByRole('link').click()
+  await expect(page.getByTestId('nodes-tabs').locator('[aria-current="page"]')).toHaveText(zh.nodes.tabs.mesh)
+  await expect(page.getByTestId('mesh-card')).toBeVisible()
+  await expect(page.getByTestId('mesh-alert')).toHaveCount(0)
 })
 
 test('a cancelled set-up is over once it was taken back, and is no failure', async ({ page }) => {
-  await open(page, 'nodes?tab=panel', 'disabled')
+  await open(page, 'nodes?tab=mesh', 'disabled')
   await page.getByTestId('mesh-setup').click()
   await page.getByTestId('mesh-setup-start').click()
   await page.getByTestId('mesh-setup-cancel').click()
@@ -77,13 +82,13 @@ test('further machines on a private network need their address too', async ({ pa
   await expect(page.getByTestId('add-node-question')).toHaveCount(0)
   await expect(page.locator('#add-node-private-ip')).toBeVisible()
   // The set-up is not for this platform: the card says why instead of offering it.
-  await open(page, 'nodes?tab=panel', 'private')
+  await open(page, 'nodes?tab=mesh', 'private')
   await expect(page.getByTestId('mesh-card')).toContainText(m.reasons.private_network!)
   await expect(page.getByTestId('mesh-setup')).toHaveCount(0)
 })
 
 test('renewal by Berth can be resumed after another tool wrote the certificate', async ({ page }) => {
-  await open(page, 'nodes?tab=panel', 'overwritten')
+  await open(page, 'nodes?tab=mesh', 'overwritten')
   await page.getByTestId('mesh-certificate').click()
   await page.getByRole('dialog').getByRole('button', { name: m.cert.resume }).click()
   await expect(page.getByTestId('mesh-progress')).toBeVisible()
