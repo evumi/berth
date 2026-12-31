@@ -1001,6 +1001,13 @@ func (o scopedOrg) ProjectServiceInstances(ctx context.Context, projectID string
 	return o.OrgStore.ProjectServiceInstances(ctx, projectID)
 }
 
+func (o scopedOrg) ProjectDBMembers(ctx context.Context, projectID string) ([]core.DBMember, error) {
+	if !o.allow(projectID) {
+		return nil, o.projectNotFound(projectID)
+	}
+	return o.OrgStore.ProjectDBMembers(ctx, projectID)
+}
+
 func (o scopedOrg) ShareLinks(ctx context.Context, envID string, since time.Time) ([]core.ShareLink, error) {
 	if _, err := o.envProject(ctx, envID); err != nil {
 		return nil, err

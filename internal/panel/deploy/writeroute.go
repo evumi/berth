@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -183,6 +184,11 @@ func (o *Orchestrator) reconcileWriteRoute(ctx context.Context, k redisTarget, l
 	}
 	defer release()
 	defer o.takeNoWorkerSlot()()
+	return o.settleWriteRoute(ctx, k)
+}
+
+// settleWriteRoute is reconcileWriteRoute for a caller that holds the service's slot.
+func (o *Orchestrator) settleWriteRoute(ctx context.Context, k redisTarget) error {
 	// Everything is read again: the primary may have moved before the slot was free.
 	now, err := k.os.ServiceInstances(ctx, k.svc.ID, k.env)
 	if err != nil {
@@ -193,7 +199,8 @@ func (o *Orchestrator) reconcileWriteRoute(ctx context.Context, k redisTarget, l
 	if err != nil {
 		return err
 	}
-	if primary = settledPrimary(ms); primary < 0 {
+	primary := settledPrimary(ms)
+	if primary < 0 {
 		return nil
 	}
 	target := databases.MemberAlias(k.svc.Slug, primary)
@@ -218,6 +225,43 @@ func (o *Orchestrator) reconcileWriteRoute(ctx context.Context, k redisTarget, l
 	return joinErrs(slices.DeleteFunc(errs, func(err error) bool { return err == nil }))
 }
 
+// resumeLeftPaused resumes a proxy that a deployment paused and did not resume: the panel stopped
+// meanwhile, or the node was away. The caller holds the service's slot, so no maintenance is
+// going on, and target is the settled primary, which answers as one. An agent that cannot tell
+// whether the proxy is paused is told to resume it anyway, which changes nothing for one that runs.
+func (o *Orchestrator) resumeLeftPaused(ctx context.Context, k redisTarget, p core.Instance, target string, aliases []string) error {
+	var act core.ProxyActivity
+	res, err := o.memberControl(ctx, "postgres", &p, "proxy_activity", "", aliases)
+	if err == nil {
+		err = json.Unmarshal([]byte(res.GetPosition()), &act)
+	}
+	if err == nil && !act.Paused {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if _, err := o.memberControl(ctx, "postgres", &p, "proxy_primary", target, aliases); err != nil {
+		return err
+	}
+	if _, err := o.memberControl(ctx, "postgres", &p, "proxy_resume", "", aliases); err != nil {
+		return err
+	}
+	if act.Paused {
+		o.log.Warn("resumed a paused database proxy", "service", k.svc.ID, "environment", k.env, "proxy", p.ID, "node", p.NodeID)
+		o.serviceEvent(ctx, k.os.OrgID(), k.svc.ID, k.env, fmt.Sprintf("The database proxy on node %s was still paused by maintenance that did not finish; Berth resumed it.", p.NodeID))
+	}
+	return nil
+}
+
+// writeRouteUnknown has the next pass look at proxy id in full, a pause included.
+func (o *Orchestrator) writeRouteUnknown(id string) {
+	o.rr.mu.Lock()
+	delete(o.rr.write, id)
+	o.rr.mu.Unlock()
+	o.kickReadRoutes()
+}
+
 // sendWriteRoute points proxy p at target. The service's slot is held.
 func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core.Instance, target string, aliases []string) error {
 	started := o.cfg.Now()
@@ -233,6 +277,11 @@ func (o *Orchestrator) sendWriteRoute(ctx context.Context, k redisTarget, p core
 	full := w.failures > 0 || w.verified.IsZero() || started.Sub(w.verified) >= writeRouteVerify
 	o.rr.mu.Unlock()
 
+	if full {
+		if err := o.resumeLeftPaused(ctx, k, p, target, aliases); err != nil {
+			o.log.Warn("write route pass: a proxy may be paused", "service", k.svc.ID, "environment", k.env, "proxy", p.ID, "err", err)
+		}
+	}
 	op, position := "proxy_route", ""
 	if !full {
 		position = "quick"

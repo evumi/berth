@@ -419,7 +419,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?, ingress_outages?}]`, one entry per non-deleted environment (see below) |
+| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?, last_failure?, ingress_outages?}]`, one entry per non-deleted environment (see below) |
 | POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, entrypoint, user, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. `entrypoint` is an argv (no shell; at most 64 arguments of 4 KiB, a non-empty program): it replaces the image's entrypoint and `command` becomes its arguments; empty uses the image's. It is passed to the agent as the container's entrypoint, so a node agent that predates it refuses the start ("service config refused"). Predeploy and cron command jobs receive the service's files, entrypoint and user. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available, engines?}], next: ""}` (below); `engines` lists the distinct container engines of the region's nodes (`docker`, `podman`), sorted |
@@ -433,6 +433,16 @@ environments receive a code during migration; API identifiers remain unchanged.
 an application port, `runtime_status` is `unhealthy` when none are available, or `degraded`
 when fewer than the configured replicas are available. An instance that carries a `health_reason` (below) is not counted, and makes a no-port service `degraded` too. It is omitted otherwise. `status`
 remains the historical latest deployment outcome; it must not be used as current readiness.
+
+`last_failure` is `{deployment_id, at, reason?}`, present only when that latest deployment
+`failed`: `at` is when it finished (else was created), `reason` its `error`, cut after 500
+characters. It does not say the service is down: with `live_deployment_id` and no
+`runtime_status`, the earlier version is still serving.
+
+For a clustered database (PostgreSQL, MySQL, Redis, MongoDB), `instances` counts healthy
+members, of whichever deployment, and no proxies. `runtime_status` is `unhealthy` when the
+primary has no healthy instance, or (PostgreSQL, MySQL) no proxy is healthy, and `degraded`
+when fewer members than the configured replicas are healthy.
 
 `ingress_outages` lists the ingress nodes that right now have no usable backend for one of the
 environment's hostnames: `[{node_id, node_name, region, host, since, until?, responses,
@@ -486,7 +496,8 @@ Service list `environments[]` entries:
 - `updated_at`: when the latest deployment finished, or when it was created while it is running.
 - `url`: `https://` + the first custom domain, else the generated hostname; absent when the
   service has no domain in that environment.
-- `instances`: healthy instances of the live deployment (0 when nothing is live).
+- `instances`: healthy instances of the live deployment (0 when nothing is live); for a
+  clustered database, its healthy members.
 - `internal_hostname`: stable service/environment DNS name. Production uses
   `svc-<org-slug>-<6-char-service-code>.pro.env-<dns_code>.berth.internal`; preview uses
   `svc-<org-slug>-<6-char-service-code>.env-<dns_code>.berth.internal`.

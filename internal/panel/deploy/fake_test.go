@@ -189,6 +189,8 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 			r.Role = "primary"
 		case "proxy_config":
 			r = &agentpb.DatabaseControlResult{Position: databases.ProxyConfigVersion(c.DatabaseControl.GetKind())}
+		case "proxy_activity":
+			r = &agentpb.DatabaseControlResult{Ready: true, Position: "{}"}
 		case "external_tls_config":
 			f.mu.Lock()
 			r = &agentpb.DatabaseControlResult{Position: f.tlsPrints[c.DatabaseControl.GetContainerId()]}

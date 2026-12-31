@@ -92,7 +92,7 @@ func (p *proxysqlEnv) answer(_ string, m *agentpb.PanelMessage) (*agentpb.Comman
 		}
 		var parked []string
 		for _, a := range q.GetMembers() {
-			if srv[a] == "" {
+			if srv[a] == "" || srv[a] == "OFFLINE_SOFT" && q.GetPosition() == "paused" {
 				parked = append(parked, a)
 			}
 		}
@@ -263,15 +263,21 @@ func TestProxyMembersResumeOnlyWhatIsParked(t *testing.T) {
 	}
 }
 
-// What a switchover paused stays paused, and nothing is sent while its outcome is open or while
-// it holds the service.
+// What a switchover paused stays paused while it holds the service, and nothing is sent while its
+// outcome is open. Once nothing holds the service, nobody else resumes what is still paused.
 func TestProxyMembersLeaveSwitchoversAlone(t *testing.T) {
 	p, px := quietProxySQLEnv(t)
 	p.set(func() { p.servers[px.ContainerID][p.primary()] = "OFFLINE_SOFT" })
 	p.advance(databases.ReadRefresh)
+	_, held, _ := p.o.claimRecovery(context.Background(), px)
 	p.pass()
 	if s := p.status(px, p.primary()); s != "OFFLINE_SOFT" {
-		t.Fatalf("a paused member became %q", s)
+		t.Fatalf("a member paused by whoever holds the service became %q", s)
+	}
+	held()
+	p.pass()
+	if s := p.status(px, p.primary()); s != "ONLINE" {
+		t.Fatalf("a member left paused is still %q", s)
 	}
 
 	p.restart(px, true)

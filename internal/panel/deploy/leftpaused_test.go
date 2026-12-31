@@ -1,0 +1,173 @@
+package deploy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+)
+
+// pausable lets the proxies of w be paused. It returns the containers paused now.
+func pausable(w *writeEnv, old bool) (paused map[string]bool) {
+	paused = map[string]bool{}
+	inner := w.agents.hook
+	w.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		q := m.GetDatabaseControl()
+		reply := func(position, refused string) (*agentpb.CommandResult, error, bool) {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Ok: refused == "", Error: refused, Result: &agentpb.CommandResult_DatabaseControl{
+				DatabaseControl: &agentpb.DatabaseControlResult{Ready: true, Position: position}}}, nil, true
+		}
+		w.mu.Lock()
+		is := paused[q.GetContainerId()]
+		switch q.GetOp() {
+		case "proxy_pause":
+			paused[q.GetContainerId()] = true
+		case "proxy_resume":
+			if w.route[q.GetContainerId()] != "pg--m0" {
+				w.t.Errorf("resumed while it leads to %q", w.route[q.GetContainerId()])
+			}
+			delete(paused, q.GetContainerId())
+		}
+		w.mu.Unlock()
+		switch q.GetOp() {
+		case "proxy_activity":
+			if old {
+				return reply("", "postgres does not support proxy_activity")
+			}
+			raw, _ := json.Marshal(core.ProxyActivity{Paused: is})
+			return reply(string(raw), "")
+		case "proxy_route":
+			if is && q.GetPosition() != "quick" {
+				return reply("", "connect through the proxy: timed out")
+			}
+		}
+		return inner(node, m)
+	})
+	return paused
+}
+
+// A proxy that maintenance left paused is resumed without another deployment, pointed at the
+// recorded primary first.
+func TestLeftPausedProxyIsResumed(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		w := newWriteEnv(t, 1)
+		paused := pausable(w, old)
+		ctx := t.Context()
+		p := w.proxies()[0]
+		w.set(func() { paused[p.ContainerID] = true; w.route[p.ContainerID] = "pg--m9" })
+		isPaused := func() (is bool) { w.set(func() { is = paused[p.ContainerID] }); return is }
+
+		_, release, _ := w.o.claimRecovery(ctx, p)
+		w.o.readRoutePass(ctx)
+		if !isPaused() {
+			t.Fatal("resumed while a deployment holds the service")
+		}
+		release()
+		m := w.members("svc_pg")[0]
+		m.PromotionPending = true
+		if err := w.st.Org(w.org).PutDBMember(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+		w.o.readRoutePass(ctx)
+		if !isPaused() {
+			t.Fatal("resumed while a promotion is pending")
+		}
+		m.PromotionPending = false
+		if err := w.st.Org(w.org).PutDBMember(ctx, &m); err != nil {
+			t.Fatal(err)
+		}
+		w.o.readRoutePass(ctx)
+		if isPaused() {
+			t.Fatalf("still paused (agent without proxy_activity: %v)", old)
+		}
+		if got := strings.Count(w.timeline(), "still paused by maintenance"); got != map[bool]int{false: 1, true: 0}[old] {
+			t.Errorf("%d notes on the timeline (agent without proxy_activity: %v)", got, old)
+		}
+		w.agents.reset()
+		w.advance(2 * time.Minute)
+		w.o.readRoutePass(ctx)
+		if n := len(w.sent("proxy_resume")) + len(w.sent("proxy_activity")); n != 0 {
+			t.Errorf("%d operations on a proxy that is known to run", n)
+		}
+	}
+}
+
+// A deployment that could not resume its proxy leaves it to the next pass, not to the next hour.
+func TestFailedResumeIsTriedAgain(t *testing.T) {
+	w := newWriteEnv(t, 1)
+	paused := pausable(w, false)
+	w.o.readRoutePass(t.Context()) // everything verified: the next look in full is in ten minutes
+	inner, broken := w.agents.hook, true
+	w.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		var fail bool
+		w.set(func() { fail = broken })
+		if q := m.GetDatabaseControl(); fail && slices.Contains([]string{"proxy_primary", "proxy_resume"}, q.GetOp()) {
+			return nil, errors.New("node away"), true
+		}
+		return inner(node, m)
+	})
+	d := w.queue("svc_pg", nil)
+	w.wait(d.ID, core.DeployFailed)
+	w.settle()
+	w.set(func() { broken = false })
+	if len(paused) == 0 {
+		t.Fatal("the deployment left no proxy paused; this test needs one")
+	}
+	w.o.readRoutePass(t.Context())
+	w.set(func() {
+		if len(paused) != 0 {
+			t.Errorf("still paused: %v", paused)
+		}
+	})
+}
+
+// The retry of an interrupted deployment may wait for a node that is away. The proxies on the
+// others are resumed meanwhile, although the retry holds the service.
+func TestWaitingRetryResumesProxies(t *testing.T) {
+	w := newWriteEnv(t, 1)
+	paused := pausable(w, false)
+	w.o.cfg.ReadRouteInterval = time.Hour
+	p := w.proxies()[0]
+	w.set(func() { paused[p.ContainerID] = true })
+	os := w.st.Org(w.org)
+	svc, err := os.Service(t.Context(), "svc_pg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, release, _ := w.o.claimRecovery(t.Context(), p)
+	defer release()
+	away := map[string]string{"node1": "node2", "node2": "node1", "node3": "node1"}[p.NodeID]
+	w.disconnect(away, w.o.cfg.Now())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d, err := os.LiveDeployment(ctx, "svc_pg", w.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := os.Environment(ctx, w.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- (&run{o: w.o, os: os, svc: svc, env: env, dep: d}).awaitNodeList(ctx, [][]string{{away}})
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var left int
+		w.set(func() { left = len(paused) })
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the proxy stays paused while the retry waits")
+		}
+	}
+	cancel()
+	<-done
+}

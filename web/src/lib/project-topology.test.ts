@@ -14,7 +14,8 @@ import {
   formatVolumeSummary,
   pickEnvStatus,
 } from './project-topology'
-import type { DatabaseView, ProjectCapabilities, ServiceWithStatus } from './types'
+import { servingAfterFailedDeploy } from './release-state'
+import type { DatabaseView, ProjectCapabilities, ServiceEnvStatus, ServiceWithStatus } from './types'
 
 function makeService(overrides: Partial<ServiceWithStatus> & Pick<ServiceWithStatus, 'id' | 'name'>): ServiceWithStatus {
   return {
@@ -731,5 +732,35 @@ describe('production database backup plans', () => {
       expect(backupStorageState(true, { ...failed, error: new ApiError(503, 'unavailable', '') })).toBe('error')
       expect(backupStorageState(true, { ...failed, error: new Error('offline') })).toBe('error')
     }
+  })
+})
+
+describe('release state apart from runtime state', () => {
+  const env = (e: Partial<ServiceEnvStatus> = {}): ServiceEnvStatus => ({
+    environment_id: 'env_prod',
+    name: 'production',
+    kind: 'production',
+    status: 'failed',
+    live_deployment_id: 'dep_old',
+    instances: 1,
+    last_failure: { deployment_id: 'dep_new', at: '2026-10-02T00:00:00Z', reason: 'health check failed' },
+    ...e,
+  })
+  const web = makeService({ id: 'svc_web', name: 'web' })
+  const site = makeService({ id: 'site', name: 'site', kind: 'static', port: 0 })
+
+  it.each([
+    ['the old version serves', web, env(), 'running'],
+    ['a static site keeps its live version', site, env({ instances: 0 }), 'running'],
+    ['nothing was ever live', web, env({ live_deployment_id: undefined, instances: 0 }), 'failed'],
+    ['no instance is left', web, env({ instances: 0 }), 'failed'],
+    ['the runtime is unhealthy', web, env({ runtime_status: 'unhealthy' }), 'failed'],
+    ['the runtime is degraded', web, env({ runtime_status: 'degraded' }), 'degraded'],
+    ['the service is paused', { ...web, paused: true }, env({ runtime_status: 'unhealthy' }), 'paused'],
+  ] as const)('%s', (_, svc, status, want) => {
+    expect(classifyRuntimeState(svc, status)).toBe(want)
+    expect(servingAfterFailedDeploy(status, svc.kind === 'static') && !svc.paused).toBe(want === 'running')
+    const node = buildProjectTopology({ services: [{ ...svc, environments: [status] }] }).nodeMap.get(svc.id)
+    expect(node?.deployFailure).toEqual({ deploymentId: 'dep_new', at: '2026-10-02T00:00:00Z', reason: 'health check failed' })
   })
 })

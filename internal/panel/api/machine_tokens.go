@@ -544,6 +544,13 @@ func (o projectOrg) Domains(ctx context.Context, serviceID, envID string) ([]cor
 	return out, nil
 }
 
+func (o projectOrg) ProjectDBMembers(ctx context.Context, projectID string) ([]core.DBMember, error) {
+	if projectID != o.projectID {
+		return nil, fmt.Errorf("project %s: %w", projectID, core.ErrNotFound)
+	}
+	return o.OrgStore.ProjectDBMembers(ctx, projectID)
+}
+
 func (o projectOrg) ProjectDomains(ctx context.Context, projectID string) ([]core.Domain, error) {
 	if projectID != o.projectID {
 		return nil, fmt.Errorf("project %s: %w", projectID, core.ErrNotFound)

@@ -405,6 +405,7 @@ export const en: Messages = {
   },
   runtimeStatus: { unhealthy: 'Unhealthy', degraded: 'Degraded' },
   runtimeStatusHelp: 'Current instances have not passed health checks. A successful deployment does not guarantee current availability.',
+  releaseFailure: { serving: 'Running; last deployment failed', short: 'Last deployment failed', view: 'View deployment' },
   ingressOutage: {
     ongoing: (node: string, host: string, since: string, n: number) => `Ingress ${node} cannot reach this service: 503 for ${host} since ${since} (${n} ${n === 1 ? 'response' : 'responses'}).`,
     ended: (node: string, host: string, since: string, until: string, n: number) => `Ingress ${node} could not reach this service: 503 for ${host} from ${since} to ${until} (${n} ${n === 1 ? 'response' : 'responses'}).`,

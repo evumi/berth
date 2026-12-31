@@ -50,15 +50,104 @@ type envStatus struct {
 	// RuntimeStatus reflects withdrawn instances without rewriting deployment history.
 	RuntimeStatus string `json:"runtime_status,omitempty"`
 	// Instances counts healthy instances still eligible for traffic.
-	Instances        int   `json:"instances"`
-	StaticFileCount  int   `json:"static_file_count,omitempty"`
-	StaticBundleSize int64 `json:"static_bundle_size,omitempty"`
+	Instances int `json:"instances"`
+	// LastFailure: the deployment standing for the service failed. Instances and
+	// RuntimeStatus say whether something still serves.
+	LastFailure      *deployFailure `json:"last_failure,omitempty"`
+	StaticFileCount  int            `json:"static_file_count,omitempty"`
+	StaticBundleSize int64          `json:"static_bundle_size,omitempty"`
 	// IngressOutages: ingress nodes that right now have no usable backend for one of the
 	// environment's hostnames while it has healthy instances. Visitors arriving through such a
 	// node get the platform 503 page; the instances' own health checks run on their node and
 	// do not see it. Ended outages are left to the edge_no_backend incident: listed here they
 	// would follow every restart of the service itself.
 	IngressOutages []ingressOutage `json:"ingress_outages,omitempty"`
+}
+
+type deployFailure struct {
+	DeploymentID string    `json:"deployment_id"`
+	At           time.Time `json:"at"`
+	Reason       string    `json:"reason,omitempty"`
+}
+
+// maxFailureReason bounds, in runes, the text a listing repeats for every environment.
+const maxFailureReason = 500
+
+// setDeployment fills what comes from the deployment standing for the service.
+func (st *envStatus) setDeployment(d *core.Deployment) {
+	if d == nil {
+		return
+	}
+	st.Status, st.DeploymentID, st.AwaitingApproval = d.Status, d.ID, d.AwaitingApproval
+	at := d.CreatedAt
+	if !d.FinishedAt.IsZero() {
+		at = d.FinishedAt
+	}
+	at = at.UTC()
+	st.UpdatedAt = &at
+	if d.Status == core.DeployFailed {
+		reason := d.Error
+		if r := []rune(reason); len(r) > maxFailureReason {
+			reason = string(r[:maxFailureReason]) + "…"
+		}
+		st.LastFailure = &deployFailure{DeploymentID: d.ID, At: at, Reason: reason}
+	}
+}
+
+// setRuntime counts what serves the live deployment and sets runtime_status. ins are the
+// environment's active instances of the service, members its database cluster members.
+func (st *envStatus) setRuntime(svc *core.Service, kind core.EnvKind, live *core.Deployment, ins []core.Instance, members []core.DBMember) {
+	// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
+	idle := svc.Paused || (svc.Sleeping && kind == core.EnvProduction)
+	if databases.IsCluster(svc) && len(members) > 0 {
+		// A failed rolling deployment leaves members of either version serving, so the
+		// deployment does not matter. Proxies run no member and are not replicas.
+		healthy := map[int]bool{}
+		proxy := false
+		for _, in := range ins {
+			switch {
+			case in.State != core.InstanceHealthy || in.HealthReason != "":
+			case in.Member == databases.ProxyMember:
+				proxy = proxy || in.Weight > 0
+			default:
+				healthy[in.Member] = true
+			}
+		}
+		st.Instances = len(healthy)
+		primary := slices.ContainsFunc(members, func(m core.DBMember) bool {
+			return m.Role == core.DBPrimary && healthy[m.Ordinal]
+		})
+		// Redis may be reached through the agents' forwarders and then has no proxies.
+		kindOf := svc.Source.DatabaseKind
+		needsProxy := kindOf == "postgres" || kindOf == "mysql"
+		switch {
+		case idle:
+		case !primary || (needsProxy && !proxy):
+			st.RuntimeStatus = "unhealthy"
+		case st.Instances < svc.ReplicasIn(kind):
+			st.RuntimeStatus = "degraded"
+		}
+		return
+	}
+	// An instance with a health reason (runtime probe failing, restarts spent, stopped
+	// outside Berth) is not counted, and makes a background service degraded as well.
+	failing := false
+	for _, in := range ins {
+		if in.DeploymentID != live.ID || in.State != core.InstanceHealthy {
+			continue
+		}
+		if in.HealthReason != "" {
+			failing = true
+		} else if svc.Port == 0 || in.Weight > 0 {
+			st.Instances++
+		}
+	}
+	if (svc.Port > 0 || failing) && !idle && st.Instances < svc.ReplicasIn(kind) {
+		st.RuntimeStatus = "degraded"
+		if st.Instances == 0 {
+			st.RuntimeStatus = "unhealthy"
+		}
+	}
 }
 
 type ingressOutage struct {
@@ -199,6 +288,7 @@ type projectSummaries struct {
 	latest   map[svcEnv]*core.Deployment
 	live     map[svcEnv]*core.Deployment
 	active   map[svcEnv][]core.Instance // ServiceInstances
+	members  map[svcEnv][]core.DBMember
 	domains  map[svcEnv][]core.Domain
 	nodes    []core.Node
 	nodesSet bool
@@ -222,12 +312,21 @@ func loadProjectSummaries(ctx context.Context, os store.OrgStore, sys store.Syst
 	if err != nil {
 		return nil, err
 	}
-	return indexSummaries(sys, latest, live, ins, doms), nil
+	members, err := os.ProjectDBMembers(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	ps := indexSummaries(sys, latest, live, ins, doms)
+	for _, m := range members {
+		k := svcEnv{m.ServiceID, m.EnvironmentID}
+		ps.members[k] = append(ps.members[k], m)
+	}
+	return ps, nil
 }
 
 func indexSummaries(sys store.SystemStore, latest, live []core.Deployment, ins []core.Instance, doms []core.Domain) *projectSummaries {
 	ps := &projectSummaries{sys: sys, latest: map[svcEnv]*core.Deployment{}, live: map[svcEnv]*core.Deployment{},
-		active: map[svcEnv][]core.Instance{}, domains: map[svcEnv][]core.Domain{}}
+		active: map[svcEnv][]core.Instance{}, members: map[svcEnv][]core.DBMember{}, domains: map[svcEnv][]core.Domain{}}
 	for i := range latest {
 		ps.latest[svcEnv{latest[i].ServiceID, latest[i].EnvironmentID}] = &latest[i]
 	}
@@ -263,36 +362,11 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 		return envStatus{}, err
 	}
 	st := envStatus{EnvironmentID: e.ID, InternalHostname: host, Name: e.Name, Kind: e.Kind}
-	if d := statusDeployment(ps.latest[k], ps.live[k]); d != nil {
-		st.Status, st.DeploymentID, st.AwaitingApproval = d.Status, d.ID, d.AwaitingApproval
-		at := d.CreatedAt
-		if !d.FinishedAt.IsZero() {
-			at = d.FinishedAt
-		}
-		at = at.UTC()
-		st.UpdatedAt = &at
-	}
+	st.setDeployment(statusDeployment(ps.latest[k], ps.live[k]))
 	if live := ps.live[k]; live != nil {
 		st.LiveID = live.ID
 		st.StaticFileCount, st.StaticBundleSize = live.StaticFileCount, live.StaticBundleSize
-		// Healthy instances are active, so the pair's active instances hold every one counted.
-		// An instance with a health reason (runtime probe failing, restarts spent, stopped
-		// outside Berth) is not counted, and makes a background service degraded as well.
-		failing := false
-		for _, in := range ps.active[k] {
-			if in.DeploymentID == live.ID && in.State == core.InstanceHealthy && in.HealthReason != "" {
-				failing = true
-			} else if in.DeploymentID == live.ID && in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
-				st.Instances++
-			}
-		}
-		// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
-		if (svc.Port > 0 || failing) && !svc.Paused && !(svc.Sleeping && e.Kind == core.EnvProduction) && st.Instances < svc.ReplicasIn(e.Kind) {
-			st.RuntimeStatus = "degraded"
-			if st.Instances == 0 {
-				st.RuntimeStatus = "unhealthy"
-			}
-		}
+		st.setRuntime(svc, e.Kind, live, ps.active[k], ps.members[k])
 	}
 	for _, d := range ps.domains[k] {
 		if !d.Generated {
@@ -340,43 +414,24 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 	if len(ds) > 0 {
 		latest = &ds[0]
 	}
-	if errors.Is(err, core.ErrNotFound) {
+	if err != nil {
 		live = nil
 	}
-	if d := statusDeployment(latest, live); d != nil {
-		st.Status, st.DeploymentID, st.AwaitingApproval = d.Status, d.ID, d.AwaitingApproval
-		at := d.CreatedAt
-		if !d.FinishedAt.IsZero() {
-			at = d.FinishedAt
-		}
-		at = at.UTC()
-		st.UpdatedAt = &at
-	}
-	switch {
-	case err == nil:
+	st.setDeployment(statusDeployment(latest, live))
+	if live != nil {
 		st.LiveID = live.ID
 		st.StaticFileCount, st.StaticBundleSize = live.StaticFileCount, live.StaticBundleSize
-		ins, err := os.Instances(ctx, live.ID)
+		ins, err := os.ServiceInstances(ctx, svc.ID, e.ID)
 		if err != nil {
 			return st, err
 		}
-		failing := false
-		for _, in := range ins {
-			if in.State == core.InstanceHealthy && in.HealthReason != "" {
-				failing = true
-			} else if in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
-				st.Instances++
+		var members []core.DBMember
+		if databases.IsCluster(svc) {
+			if members, err = os.DBMembers(ctx, svc.ID, e.ID); err != nil {
+				return st, err
 			}
 		}
-		// A paused or sleeping Scale-to-Zero service runs nothing on purpose: not degraded.
-		if (svc.Port > 0 || failing) && !svc.Paused && !(svc.Sleeping && e.Kind == core.EnvProduction) && st.Instances < svc.ReplicasIn(e.Kind) {
-			st.RuntimeStatus = "degraded"
-			if st.Instances == 0 {
-				st.RuntimeStatus = "unhealthy"
-			}
-		}
-	case !errors.Is(err, core.ErrNotFound):
-		return st, err
+		st.setRuntime(svc, e.Kind, live, ins, members)
 	}
 	doms, err := os.Domains(ctx, svc.ID, e.ID)
 	if err != nil {

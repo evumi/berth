@@ -402,6 +402,7 @@ export const zh = {
   },
   runtimeStatus: { unhealthy: '应用不健康', degraded: '部分实例不健康' },
   runtimeStatusHelp: '当前实例未通过健康检查；部署记录成功不代表应用当前可用。',
+  releaseFailure: { serving: '运行正常，上次部署失败', short: '上次部署失败', view: '查看部署' },
   ingressOutage: {
     ongoing: (node: string, host: string, since: string, n: number) => `入口节点 ${node} 连不上此服务：自 ${since} 起 ${host} 返回 503（已 ${n} 次）。`,
     ended: (node: string, host: string, since: string, until: string, n: number) => `入口节点 ${node} 曾连不上此服务：${since} 至 ${until}，${host} 返回 503（${n} 次）。`,

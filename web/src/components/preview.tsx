@@ -91,7 +91,8 @@ function step(s: DeployStatus): 'queued' | 'building' | 'starting' | undefined {
  */
 export function servicePhase(st: ServiceEnvStatus | undefined, isStatic = false): ServicePhase {
   if (!st?.status) return 'pending'
-  const serving = !!st.live_deployment_id && (isStatic || st.instances > 0)
+  // A database cluster without its primary still counts healthy replicas.
+  const serving = !!st.live_deployment_id && st.runtime_status !== 'unhealthy' && (isStatic || st.instances > 0)
   const s = step(st.status)
   if (s) return serving ? 'updating' : s
   switch (st.status) {

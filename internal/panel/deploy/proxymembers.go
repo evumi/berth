@@ -24,8 +24,9 @@ import (
 //
 // Only recorded members are resumed, only while no promotion is pending, and only one that itself
 // answers in its recorded role: a former primary that is still writable would become a second
-// writer. The service's slot is held from reading the record to the last answer. A paused member
-// (OFFLINE_SOFT) belongs to a switchover and is left alone.
+// writer. The service's slot is held from reading the record to the last answer. A deployment that
+// pauses a member (OFFLINE_SOFT) holds the slot too, so one found paused here was left so by a
+// deployment that did not finish (the panel stopped, the node was away), and is resumed as well.
 
 const (
 	// proxyMembersNote is how many failures in a row (about 30 s) put it on the timeline.
@@ -264,6 +265,11 @@ func (o *Orchestrator) reconcileProxyMembers(ctx context.Context, k redisTarget,
 	}
 	defer release()
 	defer o.takeNoWorkerSlot()()
+	return o.settleMembers(ctx, k)
+}
+
+// settleMembers is reconcileProxyMembers for a caller that holds the service's slot.
+func (o *Orchestrator) settleMembers(ctx context.Context, k redisTarget) error {
 	// Everything is read again: it may have changed before the slot was free.
 	now, err := k.os.ServiceInstances(ctx, k.svc.ID, k.env)
 	if err != nil {
@@ -318,7 +324,7 @@ func (o *Orchestrator) settleProxyMembers(ctx context.Context, k redisTarget, p 
 	cancel()
 	if len(back) > 0 {
 		o.log.Warn("proxy members resumed", "service", k.svc.ID, "environment", k.env, "proxy", p.ID, "node", p.NodeID, "members", back)
-		o.serviceEvent(ctx, k.os.OrgID(), k.svc.ID, k.env, fmt.Sprintf("The database proxy on node %s had %s out of rotation after a restart; Berth put it back.", p.NodeID, strings.Join(back, ", ")))
+		o.serviceEvent(ctx, k.os.OrgID(), k.svc.ID, k.env, fmt.Sprintf("The database proxy on node %s had %s paused or out of rotation; Berth put it back.", p.NodeID, strings.Join(back, ", ")))
 		o.resendReadRoute(p.ID)
 		o.kickReadRoutes() // its read list needs the writer that is back now
 	}
@@ -404,7 +410,7 @@ func (o *Orchestrator) resumeParked(ctx context.Context, p core.Instance, want [
 // its agent is too old to tell.
 func (o *Orchestrator) parkedMembers(ctx context.Context, p core.Instance, want []string) (parked []string, known bool, err error) {
 	// The target is for older agents only: without one they refuse the request for that instead.
-	res, err := o.memberControl(ctx, "mysql", &p, "proxy_members", want[0], want)
+	res, err := o.memberControlAt(ctx, "mysql", &p, "proxy_members", want[0], "paused", want)
 	if err != nil {
 		if strings.Contains(err.Error(), "does not support proxy_members") {
 			return nil, false, nil

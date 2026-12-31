@@ -174,12 +174,16 @@ func TestRuntimeHealthCheckDue(t *testing.T) {
 	e.o.recoveries["inst_stopped"] = &recovery{unhealthySince: now.Add(-time.Second), stopped: true}
 	e.o.recoveries["inst_exhausted"] = &recovery{unhealthySince: now.Add(-time.Hour), exhausted: true}
 	e.o.recoveries["inst_ok"] = &recovery{}
+	e.o.recoveries["withdrawn_started_again"] = &recovery{} // its start cleared the failure
+	e.o.recoveries["withdrawn_stopped"] = &recovery{stopped: true}
 	e.o.recoverMu.Unlock()
 	cases := []struct {
 		id   string
 		last time.Time
 		want bool
 	}{
+		{"withdrawn_started_again", now.Add(-3 * time.Second), true},
+		{"withdrawn_stopped", now.Add(-3 * time.Second), false},
 		{"inst_new", time.Time{}, true},
 		{"inst_ok", now.Add(-3 * time.Second), false},
 		{"inst_ok", now.Add(-15 * time.Second), true},
@@ -189,7 +193,11 @@ func TestRuntimeHealthCheckDue(t *testing.T) {
 		{"inst_exhausted", now.Add(-15 * time.Second), true},
 	}
 	for _, tc := range cases {
-		if got := e.o.healthCheckDue(tc.id, tc.last, now); got != tc.want {
+		i := core.Instance{ID: tc.id, State: core.InstanceHealthy, BackendAddr: "127.0.0.1:1", Weight: 100}
+		if strings.HasPrefix(tc.id, "withdrawn") {
+			i.Weight = 0
+		}
+		if got := e.o.healthCheckDue(i, tc.last, now); got != tc.want {
 			t.Errorf("%s last=%s: due=%v, want %v", tc.id, now.Sub(tc.last), got, tc.want)
 		}
 	}

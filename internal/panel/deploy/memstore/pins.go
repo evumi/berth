@@ -1,6 +1,7 @@
 package memstore
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -154,6 +155,22 @@ func (o *orgStore) DBMembers(ctx context.Context, serviceID, envID string) ([]co
 		return nil, nil
 	}
 	return slices.Clone(o.s.dbMembers[serviceID+"|"+envID]), nil
+}
+
+func (o *orgStore) ProjectDBMembers(ctx context.Context, projectID string) ([]core.DBMember, error) {
+	defer o.lock()()
+	var out []core.DBMember
+	for _, ms := range o.s.dbMembers {
+		for _, m := range ms {
+			if m.OrgID == o.org && o.inProject(m.ServiceID, projectID) {
+				out = append(out, m)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b core.DBMember) int {
+		return cmp.Or(cmp.Compare(a.ServiceID, b.ServiceID), cmp.Compare(a.EnvironmentID, b.EnvironmentID), a.Ordinal-b.Ordinal)
+	})
+	return out, nil
 }
 
 func (o *orgStore) PutDBMember(ctx context.Context, m *core.DBMember) error {

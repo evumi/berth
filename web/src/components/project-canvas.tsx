@@ -1389,7 +1389,9 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                   <span className="inline-flex min-w-0 items-center gap-1.5 font-desc text-subtitle">
                     <Dot
                       tone={
-                        node.runtimeState === 'running'
+                        node.runtimeState === 'running' && node.deployFailure
+                          ? 'warn'
+                          : node.runtimeState === 'running'
                           ? 'ok'
                           : node.runtimeState === 'building' ||
                               node.runtimeState === 'degraded' ||
@@ -1400,8 +1402,10 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                               : 'neutral'
                       }
                     />
-                    <span className="truncate">
-                      {node.runtimeState === 'running'
+                    <span className="truncate" title={node.runtimeState === 'running' && node.deployFailure ? t.releaseFailure.serving : undefined}>
+                      {node.runtimeState === 'running' && node.deployFailure
+                        ? t.releaseFailure.serving
+                        : node.runtimeState === 'running'
                         ? node.kind !== 'static' && (node.kind === 'compose' || node.replicas > 1)
                           ? `${ct.status.running} · ${ct.status.replicas(node.replicas)}`
                           : ct.status.running
@@ -1414,7 +1418,9 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                             : node.runtimeState === 'failed'
                               ? ct.status.failed
                               : node.runtimeState === 'degraded'
-                                ? ct.status.degraded
+                                ? node.deployFailure
+                                  ? `${ct.status.degraded} · ${t.releaseFailure.short}`
+                                  : ct.status.degraded
                                 : ct.status.idle}
                     </span>
                   </span>

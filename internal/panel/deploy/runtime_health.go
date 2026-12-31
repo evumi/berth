@@ -62,7 +62,7 @@ func (o *Orchestrator) runtimeHealthLoop(ctx context.Context) {
 		groups := map[string][]core.Instance{}
 		for _, i := range live {
 			next[i.ID] = checked[i.ID]
-			if !o.healthCheckDue(i.ID, checked[i.ID], now) {
+			if !o.healthCheckDue(i, checked[i.ID], now) {
 				continue
 			}
 			next[i.ID] = now
@@ -94,18 +94,21 @@ func (o *Orchestrator) runtimeHealthLoop(ctx context.Context) {
 	}
 }
 
-// healthCheckDue reports whether instance id should be probed now. A failing instance is
-// probed at the recheck cadence: a withdrawal is confirmed, and traffic restored, within
+// healthCheckDue reports whether instance i should be probed now. A failing instance, and one
+// that waits without traffic for its next checks (its container just started again), is probed at the recheck cadence: a withdrawal is confirmed, and traffic restored, within
 // seconds instead of a whole RuntimeHealthInterval. Once its restart budget is spent nothing
 // is pending any more, so it falls back to the normal interval.
-func (o *Orchestrator) healthCheckDue(id string, last, now time.Time) bool {
+func (o *Orchestrator) healthCheckDue(i core.Instance, last, now time.Time) bool {
 	if last.IsZero() || now.Sub(last) >= o.cfg.RuntimeHealthInterval {
 		return true
 	}
 	o.recoverMu.Lock()
 	defer o.recoverMu.Unlock()
-	r := o.recoveries[id]
-	return r != nil && !r.unhealthySince.IsZero() && !r.stopped && !r.exhausted
+	r := o.recoveries[i.ID]
+	if r != nil && (r.stopped || r.exhausted) {
+		return false
+	}
+	return r != nil && !r.unhealthySince.IsZero() || i.Weight == 0 && i.BackendAddr != "" && i.State == core.InstanceHealthy
 }
 
 // runtimeHealthConfirm is how many consecutive failed checks withdraw a running instance.

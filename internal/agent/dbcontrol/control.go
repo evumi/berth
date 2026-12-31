@@ -206,6 +206,22 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 			}
 			return &agentpb.DatabaseControlResult{Ready: true}, nil
 		}
+		if q.GetKind() == "postgres" {
+			err := holdPostgresTransactions(ctx, q.GetPosition(), env, func(ctx context.Context, s step) ([]byte, error) { return r.exec(ctx, q.GetContainerId(), s) })
+			if err != nil {
+				return nil, fmt.Errorf("postgres proxy_pause: %w", err)
+			}
+			return &agentpb.DatabaseControlResult{Ready: true}, nil
+		}
+	case "proxy_activity":
+		if q.GetKind() != "postgres" {
+			return nil, unsupported(q)
+		}
+		res, err := proxyActivity(ctx, env, func(ctx context.Context, s step) ([]byte, error) { return r.exec(ctx, q.GetContainerId(), s) })
+		if err != nil {
+			return nil, fmt.Errorf("postgres proxy_activity: %w", err)
+		}
+		return res, nil
 	case "proxy_resume":
 		if q.GetKind() == "postgres" {
 			res, err := r.resumePostgresSessions(ctx, q.GetContainerId(), env)
@@ -282,7 +298,7 @@ const opLockWait = 30 * time.Second
 // readOnlyOp lists the operations that only read: they change nothing a switchover depends on.
 func readOnlyOp(op string) bool {
 	switch op {
-	case "status", "databases", "proxy_config", "proxy_runtime", "external_tls_config", "probe":
+	case "status", "databases", "proxy_config", "proxy_runtime", "proxy_activity", "external_tls_config", "probe":
 		return true
 	}
 	return false
@@ -675,8 +691,6 @@ func pgbouncerAdmin(env map[string]string, cmd string, timeout time.Duration, to
 
 func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	switch q.GetOp() {
-	case "proxy_pause":
-		return &op{steps: []step{pgbouncerAdmin(env, "PAUSE", 40*time.Second, contains("already paused"))}}, nil
 	case "proxy_resume":
 		return &op{steps: []step{pgbouncerAdmin(env, "RESUME", 10*time.Second, contains("pooler is not paused"))}}, nil
 	case "proxy_primary":

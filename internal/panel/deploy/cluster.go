@@ -1557,14 +1557,18 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 		}
 		r.event(ctx, "", msg)
 		if err := c.eng.hold(ctx, c); err != nil {
+			var open *openTransactionsError
+			if errors.As(err, &open) {
+				return err // it says what was not done, and why
+			}
 			return fmt.Errorf("the database proxies could not hold queries, so the database was not restarted: %w", err)
 		}
 		err := c.stopMember(ctx, p)
 		if err == nil {
 			err = c.startMember(ctx, p, false)
 		}
-		if rerr := c.eng.release(ctx, c); rerr != nil && err == nil {
-			err = fmt.Errorf("the database proxies could not be released: %w", rerr)
+		if rerr := c.releaseHeld(ctx); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("the database proxies could not be released, so queries through them may still wait: %w", rerr))
 		}
 		return err
 	}
@@ -1650,22 +1654,6 @@ func (pgEngine) joined(ctx context.Context, c *cluster, m int, _ bool) error {
 }
 func (pgEngine) leaving(context.Context, *cluster, int) error { return nil }
 func (pgEngine) switchNote() string                           { return "the proxies hold queries meanwhile." }
-
-func (pgEngine) hold(ctx context.Context, c *cluster) error {
-	op := "proxy_pause"
-	if databases.PostgresPoolMode(c.r.svc) == "session" {
-		// A session may hold locks while idle. Disconnect it so the client learns
-		// that its locks and session state are gone before the primary changes.
-		op = "proxy_kill"
-	}
-	for _, p := range c.proxyList() {
-		if _, err := c.control(ctx, p, op, "", ""); err != nil {
-			_ = pgEngine{}.release(context.WithoutCancel(ctx), c)
-			return err
-		}
-	}
-	return nil
-}
 
 // release points every proxy at the primary and resumes it; it carries on past a failing proxy
 // so the others are not left paused.
