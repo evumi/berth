@@ -22,7 +22,7 @@ for (const lang of ['en', 'zh'] as const) {
     // An offline node has no live stream, so no control row.
     await expect(page.getByTestId('node-control-node_sg1')).toHaveCount(0)
     // The panel's own mesh address lives on the panel tab.
-    await page.getByRole('link', { name: t.nodes.tabs.panel }).click()
+    await page.getByRole('link', { name: t.nodes.tabs.panel, exact: true }).click()
     const card = page.getByTestId('mesh-control')
     await expect(card).toContainText(t.nodes.panel.meshTitle)
     await expect(card).toContainText('100.64.0.1:7001')

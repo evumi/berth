@@ -1535,7 +1535,7 @@ export const es: Messages = {
     },
   },
   nodes: {
-    tabs: { label: 'Secciones de nodos', nodes: 'Nodos', overview: 'Resumen', panel: 'Panel y red' },
+    tabs: { label: 'Secciones de nodos', nodes: 'Nodos', overview: 'Resumen', mesh: 'Red mesh', panel: 'Panel' },
     title: 'Nodos',
     subtitle: 'Las máquinas que ejecutan tus servicios. Añade máquinas para ejecutar más.',
     add: 'Añadir nodo',

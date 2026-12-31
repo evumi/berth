@@ -1511,7 +1511,7 @@ export const zh = {
     },
   },
   nodes: {
-    tabs: { label: '节点页面', nodes: '节点', overview: '概览', panel: '面板与网络' },
+    tabs: { label: '节点页面', nodes: '节点', overview: '概览', mesh: '组网', panel: '面板' },
     title: '节点',
     subtitle: '运行服务的机器。加机器就能跑更多服务。',
     add: '添加节点',
